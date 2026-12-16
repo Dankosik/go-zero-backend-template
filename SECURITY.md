@@ -19,6 +19,8 @@ The adopting team owns its domain names, secrets, registry, issuer, policies, is
 
 ## Repository checks
 
+Every PR profile and main push checks history and the checkout for secrets. Dependency, license and image checks belong to full verification and candidate preparation. The nightly workflow covers changed main revisions and the weekly refresh also checks unchanged source. Inspect the [profile and status](.github/workflows/README.md#profiles) before interpreting a successful result.
+
 Use the locked mise tools and run `just tools`, `just audit-tools` and `just security` from a clean checkout with full history. The scanner driver needs Python 3.11 or later and curl with a working HTTPS trust store. The source check writes `out/reports/security.json` and per-command notices under `out/reports/notices/`. Review the listed non-Go code, third-party notices and base image license terms before redistribution. The template's license only covers the template.
 
 * Gitleaks uses its built-in rules and disables inline allow comments. It scans the checkout and the commits introduced by the PR head or tested revision since the base. Without a base it scans the tested commit's full history. Image checks scan the config and every compressed layer, including files later deleted. Scan evidence again before upload. Detection is heuristic and can miss secrets in binaries or encoded data.

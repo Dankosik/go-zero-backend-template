@@ -3,15 +3,6 @@ set -euo pipefail
 
 action=${1:?expected a verification phase}
 base=${2-}
-part=''
-if [[ $action == hosted ]]; then
-  part=$base
-  base=''
-  case "$part" in
-    ''|source|product|finish) ;;
-    *) echo 'Unknown hosted phase' >&2; exit 2 ;;
-  esac
-fi
 export GOTOOLCHAIN=local GOWORK=off GOENV=off GOFLAGS='' PYTHONDONTWRITEBYTECODE=1
 tool_paths=$(mise bin-paths | paste -sd: -)
 export PATH="$PWD/.tools/bin:$tool_paths:$PATH"
@@ -33,6 +24,9 @@ finish() {
   if [[ $result != 0 ]]; then
     echo "Verification failed during $phase (exit $result)" >&2
     printf '%s\n' "$phase" >out/failed-phase.txt
+    if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+      echo "Failed during $phase (exit $result)." >>"$GITHUB_STEP_SUMMARY"
+    fi
   fi
   if [[ -n "$scratch" ]]; then rm -r -- "$scratch"; fi
   rmdir out/.checking
@@ -43,10 +37,6 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 scratch=$(mktemp -d)
 export REPO_SCRATCH="$scratch"
-if [[ $(uname -sm) == 'Linux x86_64' && $action != source && $action != contracts && $action != security ]]; then
-  export DOCKER_CONFIG="$scratch/docker"
-  bash dev/tools.sh plugins
-fi
 for prior in reports candidate; do
   if [[ $prior == candidate && $action != candidate ]]; then continue; fi
   if [[ -L out/$prior ]]; then echo "Refusing linked $prior" >&2; exit 1; fi
@@ -62,7 +52,34 @@ step() {
   shift
   echo "Checking $phase"
   "$@"
-  printf '%s\n' "$phase" >>"$scratch/phases"
+  if [[ $phase != secrets && $phase != documentation ]]; then
+    printf '%s\n' "$phase" >>"$scratch/phases"
+  fi
+  if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+    echo "- Passed $phase" >>"$GITHUB_STEP_SUMMARY"
+  fi
+}
+
+documentation() {
+  local baseline archive bin
+  baseline=$(jq -r '.base // empty' "$report/inputs.json")
+  if [[ -n "$baseline" ]]; then git diff --check "$baseline" HEAD -- '*.md'; fi
+  bin=lychee
+  if [[ $action == hosted ]]; then
+    archive=lychee-x86_64-unknown-linux-gnu
+    curl -fsSL --retry 2 --max-time 120 --proto '=https' --proto-redir '=https' \
+      -o "$scratch/links.tgz" "https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/$archive.tar.gz"
+    echo "1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a  $scratch/links.tgz" | sha256sum -c
+    tar -xzf "$scratch/links.tgz" -C "$scratch" "$archive/lychee"
+    bin="$scratch/$archive/lychee"
+  fi
+  [[ $("$bin" --version) == 'lychee 0.24.2'* ]] || { echo 'Install Lychee 0.24.2' >&2; exit 1; }
+  git ls-files -z '*.md' ':!dev/templates/*' | xargs -0 "$bin" --offline --include-fragments --no-progress --
+  if [[ $mode == template ]]; then
+    go run ./dev/generator new-project example.org/links "$scratch/links"
+    python3 -IB dev/verify.py check-export "$scratch/links"
+    "$bin" --offline --include-fragments --no-progress "$scratch/links/README.md" "$scratch/links/SECURITY.md"
+  fi
 }
 
 plain() {
@@ -78,7 +95,7 @@ prepare() {
 check_source() {
   just static
   go run ./dev/repo build
-  if [[ $part != source ]]; then go run ./dev/repo linux; fi
+  go run ./dev/repo linux
   go vet -tags foundation ./...
   go vet -tags smoke ./...
   golangci-lint run --timeout=6m ./...
@@ -94,6 +111,32 @@ check_source() {
   python3 dev/verify.py test "$mode" source
 }
 
+if [[ $action == hosted || $action == change ]]; then
+  phase=profile
+  profile=$(python3 -IB dev/verify.py profile "$report")
+  step secrets bash dev/security.sh checkout "$report"
+  if [[ $profile == integrity ]]; then exit 0; fi
+  step documentation documentation
+  case "$profile" in
+    docs) exit 0 ;;
+    service)
+      phase=format
+      files=$(gofmt -l .)
+      if [[ -n "$files" ]]; then printf 'Run just fmt to format\n%s\n' "$files" >&2; exit 1; fi
+      step inventory prepare
+      step service python3 -IB dev/verify.py test "$mode" service
+      exit 0 ;;
+    full) ;;
+    *) exit 2 ;;
+  esac
+fi
+
+if [[ $(uname -sm) == 'Linux x86_64' && $action != source && $action != contracts && $action != security ]]; then
+  phase=plugins
+  export DOCKER_CONFIG="$scratch/docker"
+  bash dev/tools.sh plugins
+fi
+
 case "$action" in
   contracts|security|images|product)
     prepare
@@ -104,27 +147,11 @@ case "$action" in
       product) [[ $mode == template ]]; step product bash dev/product.sh "$report" ;;
     esac
     exit 0 ;;
-  source|pr|hosted|candidate|bootstrap) ;;
+  source|pr|hosted|change|candidate|bootstrap) ;;
   *) echo 'Unknown verification phase' >&2; exit 2 ;;
 esac
 
-publish_part() {
-  phase=reports
-  cp "$scratch/phases" "$report/"
-  bash dev/security.sh reports "$report"
-  exit 0
-}
-
-if [[ $part == product ]]; then
-  if [[ $mode == template ]]; then
-    step product bash dev/product.sh "$report"
-  else
-    touch "$scratch/phases"
-  fi
-  publish_part
-fi
-
-if [[ $part != finish ]]; then step plain plain; fi
+step plain plain
 phase=tools
 just tools
 prepare
@@ -132,32 +159,14 @@ if [[ $action == candidate ]]; then
   jq -e --arg id "${3:?missing target}" '.targets | any(.id == $id)' "$report/plan.json" >/dev/null
   [[ ${4:?missing version} =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 2
 fi
-if [[ $part == finish ]]; then
-  phase="join"
-  for producer in source product; do
-    cmp "$report/inputs.json" "out/$producer/inputs.json"
-  done
-  cmp "$report/plan.json" out/source/plan.json
-  cp out/source/{plain,source}.json "$scratch/"
-  cp out/source/compatibility.json "$report/"
-  cat out/source/phases out/product/phases >"$scratch/phases"
-  if [[ $mode == template ]]; then cp out/product/product.json "$report/"; fi
-  phase=linux
-  go run ./dev/repo linux
-else
-  step source check_source
-  step contracts bash dev/contracts.sh "$report"
-  if [[ $part == source ]]; then
-    cp "$scratch"/{plain,source}.json "$report/"
-    publish_part
-  fi
-fi
+step source check_source
+step contracts bash dev/contracts.sh "$report"
 if [[ $action == source ]]; then exit 0; fi
 
 phase=audit-tools
 just audit-tools
 python3 dev/verify.py tools "$report"
-if [[ $mode == template && $part != finish ]]; then step product bash dev/product.sh "$report"; fi
+if [[ $mode == template ]]; then step product bash dev/product.sh "$report"; fi
 step security bash dev/security.sh source "$report"
 step images bash dev/images.sh verify "$report"
 phase=coverage
