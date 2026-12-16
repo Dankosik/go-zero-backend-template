@@ -206,7 +206,7 @@ Head-sample trusted roots, honor trusted parent decisions and keep unsampled fai
 
 ## Build and operations
 
-[ADR 007](decisions/007-release.md) sets the release boundary. [ADR 009](decisions/009-repository.md) and the [pinned tools](../dev/README.md) describe the implemented stateless subset. The [lock](../mise.lock), [Dockerfile](../build/Dockerfile) and [auxiliary images](../build/images.lock.json) take precedence over research candidates. The verified path uses a shared network namespace for the temporary registry and its builder, Skopeo 1.25.2 for digest-preserving transfer, and one attempt per isolated runner. Neither a container runtime nor a hosted account is needed to compile a product or run unit tests.
+[ADR 007](decisions/007-release.md) sets the release boundary. [ADR 009](decisions/009-repository.md), [ADR 010](decisions/010-build.md) and the [pinned tools](../dev/README.md) describe the implemented stateless subset. The [lock](../mise.lock), [Dockerfile](../build/Dockerfile) and [auxiliary images](../build/images.lock.json) take precedence over research candidates. Buildx Bake exports per-command OCI layouts. Skopeo 1.25.2 copies them to a temporary loopback registry and checks digest preservation. Neither a container runtime nor a hosted account is needed to compile a product or run unit tests.
 
 | Stage | Default and evidence to retain | Alternative or limit |
 | --- | --- | --- |

@@ -4,9 +4,12 @@ This checkout stands alone. The root module uses Go 1.27.5. Run `go build ./...`
 
 ## Start one API
 
-Review `mise.toml`, `mise.lock` and the Just recipes. Install the pinned tools with `mise trust` and `mise install --locked`. Activate mise in the shell or prefix each Just invocation with `mise exec --`.
+Review `mise.toml`, `mise.lock` and the Just recipes. Start with the generation tools. Install the full set with `mise install --locked` before running repository verification.
 
 ```sh
+mise trust
+mise install --locked go just protoc buf jq
+export PATH="$(mise bin-paths | paste -sd: -):$PATH"
 just tools
 just verify-tools
 just add-service solo api

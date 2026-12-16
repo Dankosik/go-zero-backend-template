@@ -21,6 +21,8 @@ The job checks out full history without persisting credentials, installs pinned 
 
 Read `out/reports/inputs.json` for the base, head, commit, tree and attempt. `checks.json` captures named tests and completed phases through image verification. A separate signed `rehearsal.json` records the template transfer test. The status is successful only after all required phases, evidence scanning and upload. PR reports expire after seven days and push reports after 30 days. Inspect the failed phase on an unsuccessful run. A cancelled runner may have no report. For a retry, rerun the entire job on the original commit. A newer merge revision needs a fresh result.
 
+Both template and product runs check the complete plan, phase order, test records, OCI graph and binary hashes with the [evidence verifier](../../dev/evidence.py). Only template runs and explicit candidates rehearse transfer with temporary keys. A saved `checks.json` alone cannot establish that the rehearsal or upload succeeded.
+
 ## Hosting controls
 
 After a verified hosted run, require `repository-required` from GitHub Actions on the protected default branch. Require an up-to-date branch or a merge queue. Retain owner review for workflow, tool, release and exception changes. Use an independent reviewer when the hosting team can supply one. Keep write tokens, private dependencies, persistent runners, production networks and deployment environments out of pull requests. Never execute fork code in a privileged `pull_request_target` or `workflow_run` job.

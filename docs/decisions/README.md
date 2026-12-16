@@ -17,6 +17,7 @@ The [local runtime decisions](foundation.md) and [verification record](../../tes
 | [007](007-release.md) | Accepted direction | Promote independent digests and support adjacent releases with longer retained-data obligations. |
 | [008](008-cache.md) | Accepted direction | Use Valkey and direct go-redis for the optional cache. |
 | [009](009-repository.md) | Accepted | Reconcile Go commands, test isolated service images and transfer the verified digest. |
+| [010](010-build.md) | Accepted | Delegate image batches to Buildx Bake and keep distribution tooling in the template. |
 
 [Prior experiment notes](evidence.md) explain the trade-offs behind these choices. They are historical observations from another checkout and isolated fixtures.
 

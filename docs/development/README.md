@@ -24,7 +24,7 @@ See the [pins and generation policy](../../dev/README.md). Run commands from the
 just new-project example.org/measure ../measure
 cd ../measure
 mise trust
-mise install
+mise install --locked
 just tools
 just add-service maths rpc
 just add-service calc api --rpc-client=maths
@@ -118,7 +118,7 @@ just verify-images
 just pr "$BASE_SHA"
 ```
 
-The last command runs the complete gate. On an initial root commit use `just bootstrap`. The source template also has `just verify-product`. Use `just image S/C`, `just smoke S/C` and `just up S/C` for local iteration without a release. See the [CI policy](../../.github/workflows/README.md), [recovery instructions](../../tests/repository.md) and [candidate guide](../operations/release.md).
+The last command runs the complete gate. On an initial root commit use `just bootstrap`. Only the source template offers `just new-project` and `just verify-product`. Run `just --list` inside the exported project to see its service commands. Use `just image S/C`, `just smoke S/C` and `just up S/C` for local iteration without a release. See the [CI policy](../../.github/workflows/README.md), [recovery instructions](../../tests/repository.md) and [candidate guide](../operations/release.md).
 
 ## Future commands
 

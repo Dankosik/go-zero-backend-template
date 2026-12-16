@@ -4,6 +4,8 @@
 
 ### Repository
 
+* Switched image batches to Buildx Bake with per-command OCI output. Keep the driver, HCL, workflow and evidence verifier together when updating an existing checkout. New products retain service generation and CLI tests, while project creation and distribution tests stay in the template.
+
 * Added command discovery, checked local and Linux builds, isolated non-root images and an offline candidate handoff.
 * Added locked repository tools and read-only GitHub Actions for source, compatibility, product and image verification. Products receive their own workflows and editable probes. Existing checkouts need a reviewed update to pick up these files. No schema migration or automatic deployment is involved.
 
