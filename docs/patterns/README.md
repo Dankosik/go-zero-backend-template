@@ -16,7 +16,7 @@ Priorities express design intent. P0 covers baseline reliability, P1 needs a con
 | [Circuit breaker](research/circuit-breaker.md) | P0 | Framework configuration. Can an open downstream circuit block an otherwise local replay? |
 | Graceful shutdown | P0 | Framework lifecycle and resource ordering. Can a worker access a closed pool? |
 | Timeout budget | P0 | Shared deadline policy. Does a child call leave time for the parent to persist a result? |
-| [Dead-letter handling](../../internal/platform/jetstream/README.md) | P0 | Broker configuration and runbook. Can an operator recover an exhausted message before expiry? |
+| [Dead-letter handling](research/dead-letter-handling.md) | P0 | [Broker integration](../../internal/platform/jetstream/README.md) and runbook. Who owns an exhausted delivery, and can they recover it before expiry without repeating an effect? |
 | Optimistic locking | P1 | Repository example. Is a stale revision rejected without overwriting a winner? |
 | Cursor pagination | P1 | Query and API example. Is order deterministic across ties and concurrent inserts? |
 | Bulkhead | P1 | Framework limits and separate pools or queues. Can one workload exhaust unrelated capacity? |
