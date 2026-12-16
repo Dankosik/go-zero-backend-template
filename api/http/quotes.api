@@ -1,5 +1,10 @@
 syntax = "v1"
 
+info (
+    title: "Quotes"
+    version: "1.0.0"
+)
+
 type QuoteRequest {
     Source      *string `json:"source"`
     Tier        *string `json:"tier"`

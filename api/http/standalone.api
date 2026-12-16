@@ -1,5 +1,10 @@
 syntax = "v1"
 
+info (
+    title: "Standalone"
+    version: "1.0.0"
+)
+
 type DoubleRequest {
     Value *int32 `json:"value"`
 }
