@@ -36,6 +36,8 @@ The driver pulls the executable manifest by digest, checks the static ELF, Go se
 
 ## Recovery and updates
 
+The [verification workflow](../.github/workflows/ci.yml) uses a locked Go cache mount. In the template, focused checks share a single disposable builder and protected main can export per-target layers for later PRs. Runtime-only checks load images by ID and still check the executable, CA bundle, runtime configuration and container behavior. No local image ID supplies release evidence. Full and candidate verification use fresh builders without importing PR layer caches.
+
 The driver removes its builder, registry, network and temporary image references on exit. A failed or interrupted run has no release status. Retry with a fresh run directory. If a local process was killed before cleanup, confirm it is gone before removing the empty `out/local/.image-lock` directory. On disposable CI runners, discard the runner after an unclean cancellation.
 
 Review the two pinned base images in the Dockerfile and the auxiliary digests in [images.lock.json](images.lock.json) together. Verify the supported platform manifests and the [Distroless signature](https://github.com/GoogleContainerTools/distroless#how-do-i-verify-distroless-images), run the full checks and rehearse restoring the saved index. Revert incompatible changes as a group. Keep the previous verified image and matching configuration for recovery.
