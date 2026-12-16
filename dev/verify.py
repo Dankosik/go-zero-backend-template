@@ -205,7 +205,7 @@ def scope(folder):
         template = "".join("{{range ." + field + "}}{{$.Dir}}/{{.}}{{\"\\n\"}}{{end}}"
                            for field in ("GoFiles", "TestGoFiles", "XTestGoFiles"))
         included = output("go", "list", "-mod=readonly", "-f", template, *packages)
-        missing = files - {os.path.relpath(f) for f in included.splitlines() if f}
+        missing = files - {os.path.relpath(Path(f).resolve(strict=True)) for f in included.splitlines() if f}
         require(not missing, f"Changed Go files are inactive: {sorted(missing)}")
         print("Checking " + " ".join(packages), flush=True)
         subprocess.run(["go", "vet", *packages], check=True)
