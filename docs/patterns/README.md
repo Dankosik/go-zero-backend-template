@@ -17,7 +17,7 @@ Priorities express design intent. P0 covers baseline reliability, P1 needs a con
 | [Graceful shutdown](research/graceful-shutdown.md) | P0 | Framework lifecycle and resource ordering. Can a replica leave unfinished work recoverable and keep dependencies open until their last use? |
 | [Timeout budget](research/timeout-budget.md) | P0 | Shared deadline policy. Does a child call leave time for the parent to persist a result? |
 | [Dead-letter handling](research/dead-letter-handling.md) | P0 | [Broker integration](../../internal/platform/jetstream/README.md) and runbook. Who owns an exhausted delivery, and can they recover it before expiry without repeating an effect? |
-| Optimistic locking | P1 | Repository example. Is a stale revision rejected without overwriting a winner? |
+| [Optimistic locking](research/optimistic-locking.md) | P1 | Repository example. Is a stale revision rejected without overwriting the winner? Can two accepted writes break a shared rule? |
 | Cursor pagination | P1 | Query and API example. Is order deterministic across ties and concurrent inserts? |
 | Bulkhead | P1 | Framework limits and separate pools or queues. Can one workload exhaust unrelated capacity? |
 | Request coalescing | P1 | Cache policy. Can concurrent misses share work safely across cancellation and authorization scopes? |
