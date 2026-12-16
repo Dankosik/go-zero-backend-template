@@ -10,4 +10,4 @@ Keep the proposed `redis` capability name. Use Valkey for local provisioning and
 
 [Licensing, client source and pause tests](../technology.md#optional-cache) favor a permissive server profile and explicit TLS and retry controls. The standalone framework adapter currently fails those controls. Both tested direct clients recovered from a pause. The comparison gives no performance ranking. Reuse the framework when it meets the controls or reconsider the client for verified cluster, tracking or pipelining needs.
 
-Test certificate rejection, stale fills, invalidation, bounded load and visibility isolation. If the origin cannot absorb bounded fallback, shed excess reads or define a separate availability contract before making the cache mandatory.
+Test certificate rejection, stale fills, invalidation, bounded load and visibility isolation. If the origin cannot absorb [bounded fallback](../patterns/research/cache-aside.md#who-limits-fallback), shed excess reads or define a separate availability contract before making the cache mandatory.
