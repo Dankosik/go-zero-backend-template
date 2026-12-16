@@ -4,6 +4,10 @@
 
 ## Decision
 
+**Verification amendment, 16 December 2026.** The [profile policy](../../.github/workflows/README.md#profiles) supersedes the original unconditional PR inventory and parallel evidence exchange below. One runner selects checks from the validated merge diff. Only full verification establishes complete distribution evidence. Products keep full PR coverage. Every main push covers its own history, and scheduled full runs compare protected main to the previous successful baseline. Release candidates still require a fresh complete run.
+
+The [parallel PR](https://github.com/Dankosik/go-zero-backend-template/actions/runs/49773123703) spent 26 seconds on documentation and 13 minutes on the isolated product before a further six minutes of final verification. Narrow profiles avoid repeated adoption and image builds. A full PR may take longer on one runner and some failures can first surface on main. Repository maintainers must restore full selection if a shortcut misses a required case. Review new export and embedded inputs against the allowed prose paths. Keep strict branch updates and the existing queue.
+
 One service owns one primary command and may own extra workers. Identify a process by both owner and command. Treat a directory with only documentation as a placeholder. Compare the expected command layout and strict service profiles against active native and static Linux amd64 Go packages. Validate both the module and command of every linked executable. Build developer tools under a separate namespace. Only service processes receive runtime images.
 
 Require the complete inventory behind one status. A filtered developer build can target a single command and its declared peers. Review removed commands against the base. Missing comparison history cannot establish compatibility.
