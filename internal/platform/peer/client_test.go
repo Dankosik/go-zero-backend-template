@@ -24,6 +24,7 @@ func TestClientReservesTimeForCaller(t *testing.T) {
 		call := callBudget(400 * time.Millisecond)
 		for _, tc := range []struct{ parent, want time.Duration }{
 			{time.Second, 400 * time.Millisecond},
+			{425 * time.Millisecond, 375 * time.Millisecond},
 			{200 * time.Millisecond, 150 * time.Millisecond},
 			{50 * time.Millisecond, 0},
 			{10 * time.Millisecond, 0},

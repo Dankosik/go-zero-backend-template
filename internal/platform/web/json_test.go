@@ -91,6 +91,10 @@ func TestDecodeRejectsUnsupportedRepresentation(t *testing.T) {
 	for _, h := range []http.Header{
 		{}, {"Content-Type": {"text/plain"}},
 		{"Content-Type": {"application/json; charset=iso-8859-1"}},
+		{"Content-Type": {"application/json; charset*=bad"}},
+		{"Content-Type": {"application/json; charset*0=utf-; charset*1=8"}},
+		{"Content-Type": {"application/json; charset=iso-8859-1; charset*=utf-8''utf-8"}},
+		{"Content-Type": {"application/json; charset=utf-8; charset=utf-8"}},
 		{"Content-Type": {"application/json", "text/plain"}},
 		{"Content-Type": {"application/json"}, "Content-Encoding": {"gzip"}},
 	} {
@@ -98,7 +102,8 @@ func TestDecodeRejectsUnsupportedRepresentation(t *testing.T) {
 		r.Header = h
 		w := httptest.NewRecorder()
 		if web.Decode(w, r, 256, &input{}) {
-			t.Fatalf("accepted headers %v", h)
+			t.Errorf("accepted headers %v", h)
+			continue
 		}
 		checkProblem(t, w, 415, "unsupported_media_type")
 	}

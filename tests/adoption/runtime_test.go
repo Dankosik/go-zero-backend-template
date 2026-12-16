@@ -29,6 +29,14 @@ func exercise(t *testing.T, bin string) {
 	double(t, calc, http.StatusServiceUnavailable)
 	awaitStatus(t, solo, http.StatusOK)
 	double(t, solo, http.StatusOK)
+	res, err := client.Post("http://"+solo+"/v1/double", "application/json", strings.NewReader(`{"value":-1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 400 {
+		t.Fatalf("expected custom business rule to reject negative inputs, got %d", res.StatusCode)
+	}
 }
 
 func start(t *testing.T, bin, name, peer string) (string, func()) {

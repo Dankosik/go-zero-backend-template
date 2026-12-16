@@ -24,6 +24,7 @@ func TestAdopt(t *testing.T) {
 	head := strings.TrimSpace(run(t, template, "git", "rev-parse", "HEAD"))
 	newProject := []string{"go", "run", "./dev/generator", "new-project", "example.org/acme", product}
 	run(t, template, newProject...)
+	run(t, product, "go", "mod", "tidy", "-diff")
 	generate := func(args ...string) {
 		t.Helper()
 		run(t, product, append([]string{"go", "run", "./dev/generator"}, args...)...)
@@ -35,6 +36,11 @@ func TestAdopt(t *testing.T) {
 	generate("generate")
 	files := snapshot(t, product)
 	checkProduct(t, product, template, head, files)
+	for _, name := range []string{"services/solo/internal/handler/routes.go", "services/solo/internal/types/types.go", "internal/gen/mathsv1/maths.pb.go", "internal/gen/mathsv1/maths_grpc.pb.go", "services/maths/internal/server/mathsserviceserver.go"} {
+		if err := os.Remove(filepath.Join(product, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	generate("generate")
 	generate("check")
 	if !maps.Equal(files, snapshot(t, product)) {
@@ -43,7 +49,10 @@ func TestAdopt(t *testing.T) {
 
 	const logic = "services/solo/internal/logic/doublelogic.go"
 	const contract = "api/http/solo.api"
-	edited := files[logic] + "\nconst ProductCustomization = true\n"
+	edited := strings.Replace(files[logic], "req.Value == nil", "req.Value == nil || *req.Value < 0", 1)
+	if edited == files[logic] {
+		t.Fatal("business edit did not apply")
+	}
 	write(t, product, logic, edited)
 	cmd := exec.CommandContext(t.Context(), newProject[0], newProject[1:]...)
 	cmd.Dir = template
@@ -59,14 +68,30 @@ func TestAdopt(t *testing.T) {
     post /v1/repeat (DoubleRequest) returns (DoubleResponse)
 }
 `)
+	const routes = "services/solo/internal/handler/routes.go"
+	write(t, product, routes, files[routes]+"\n")
+	before = snapshot(t, product)
+	conflict := exec.CommandContext(t.Context(), "go", "run", "./dev/generator", "generate")
+	conflict.Dir = product
+	if out, err := conflict.CombinedOutput(); err == nil || !strings.Contains(string(out), "modified file") || !maps.Equal(before, snapshot(t, product)) {
+		t.Fatalf("regeneration must preserve the entire tree on conflict: %v\n%s", err, out)
+	}
+	write(t, product, routes, files[routes])
+	const schema = "api/proto/maths/v1/maths.proto"
+	extra := strings.Replace(files[schema], "service MathsService {", "service MathsService {\n  rpc Repeat(RepeatRequest) returns (RepeatResponse);", 1)
+	write(t, product, schema, extra+"\nmessage RepeatRequest {}\nmessage RepeatResponse {}\n")
 	generate("generate")
 	generate("check")
 	after := snapshot(t, product)
+	if after["services/maths/internal/logic/repeatlogic.go"] == "" || after["services/maths/internal/logic/doublelogic.go"] != files["services/maths/internal/logic/doublelogic.go"] {
+		t.Fatal("RPC method evolution changed editable logic or omitted the new method")
+	}
 	if after[logic] != edited || after["services/solo/internal/logic/repeatlogic.go"] == "" ||
 		!strings.Contains(after["services/solo/internal/handler/routes.go"], "/v1/repeat") {
 		t.Fatal("extending the API must preserve custom logic and add the new route and logic")
 	}
 	bin := t.TempDir()
+	run(t, product, "go", "mod", "tidy", "-diff")
 	run(t, product, "go", "build", "-o", bin, "./...")
 	run(t, product, "go", "test", "-count=1", "./...")
 	exercise(t, bin)

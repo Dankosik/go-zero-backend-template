@@ -40,6 +40,7 @@ func TestFoundation(t *testing.T) {
 	})
 	t.Run("quotes", func(t *testing.T) {
 		quotes := build(t, "quotes")
+		t.Run("invalidStartup", func(t *testing.T) { checkInvalidStartup(t, quotes) })
 		t.Run("services", func(t *testing.T) {
 			reserved := listen(t)
 			rpc, api := reserved.Addr().String(), address(t)
@@ -50,10 +51,18 @@ func TestFoundation(t *testing.T) {
 			server := start(t, rates, rpc, "")
 			awaitReady(t, api, 200)
 
-			const trace = "4bf92f3577b34da6a3ce929d0e0e4736"
+			const untrusted = "4bf92f3577b34da6a3ce929d0e0e4736"
 			req := quote(t, api, paid)
-			req.Header.Set("Traceparent", "00-"+trace+"-00f067aa0ba902b7-01")
-			send(req).check(t, 200, paidReply)
+			req.Header.Set("Traceparent", "00-"+untrusted+"-00f067aa0ba902b7-01")
+			req.Header.Set("Tracestate", "test="+marker)
+			req.Header.Set("Baggage", "test="+marker)
+			res := send(req)
+			res.check(t, 200, paidReply)
+			parts := strings.Split(res.traceparent, "-")
+			if len(parts) != 4 || len(parts[1]) != 32 || parts[1] == untrusted || parts[3] != "00" {
+				t.Fatal("expected a fresh unsampled HTTP trace")
+			}
+			trace := parts[1]
 			t.Run("http", func(t *testing.T) { checkHTTP(t, api) })
 
 			server.wait(t)

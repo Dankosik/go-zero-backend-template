@@ -144,6 +144,18 @@ func (s *service) bindings(p *plan, fresh bool) error {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("goctl %s: %w\n%s", src, err, out)
 	}
+	if s.Kind == "rpc" {
+		cfg, err := s.template("buf.gen.yaml")
+		if err != nil {
+			return err
+		}
+		generate := exec.Command("buf", "generate", "api/proto", "--template", string(cfg))
+		generate.Dir = stage
+		generate.Env = cmd.Env
+		if out, err := generate.CombinedOutput(); err != nil {
+			return fmt.Errorf("buf %s: %w\n%s", src, err, out)
+		}
+	}
 	old := s.Generated
 	editable := s.Scaffolds
 	s.Scaffolds = nil
@@ -172,12 +184,13 @@ func (s *service) bindings(p *plan, fresh bool) error {
 		}
 		if generated {
 			s.Generated[path] = digest(data)
-		} else {
-			if fresh && rel == "logic/doublelogic.go" {
-				data, err = s.template(s.Kind + "-double.go")
-				if err != nil {
-					return err
-				}
+			if _, err := os.Lstat(path); os.IsNotExist(err) {
+				delete(old, path)
+			}
+		} else if fresh && rel == "logic/doublelogic.go" {
+			data, err = s.template(s.Kind + "-double.go")
+			if err != nil {
+				return err
 			}
 		}
 		return p.add(path, data, old[path])

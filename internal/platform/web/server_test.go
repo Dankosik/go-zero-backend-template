@@ -123,6 +123,8 @@ func TestCallerCancellationReachesHandler(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	serve := mounted(t, nil, rest.Route{Method: "GET", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1")
+		w.Header().Set("X-Private", "secret")
 		cancel()
 		if r.Context().Err() != context.Canceled {
 			t.Fatal("request lost its caller context")
@@ -131,6 +133,18 @@ func TestCallerCancellationReachesHandler(t *testing.T) {
 	w := httptest.NewRecorder()
 	serve(w, httptest.NewRequestWithContext(ctx, "GET", "/", nil))
 	checkProblem(t, w, 408, "request_timeout")
+	if w.Header().Get("Content-Length") != "" || w.Header().Get("X-Private") != "" {
+		t.Fatal("cancellation published pending response headers")
+	}
+}
+
+func TestEarlyHintsDoNotCommitFinalResponse(t *testing.T) {
+	server := httptest.NewServer(mounted(t, nil, rest.Route{Method: "GET", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusEarlyHints)
+		panic("private")
+	}}))
+	defer server.Close()
+	checkResponses(t, server, "GET / HTTP/1.1\r\nHost: local\r\n\r\n", 103, 500)
 }
 
 func TestPanicAfterCommitAbortsWithoutAppendingProblem(t *testing.T) {
@@ -198,23 +212,66 @@ func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
 	web.Options(config())(server.Config)
 	server.Start()
 	defer server.Close()
+	request := "POST / HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{"
+	checkResponses(t, server, request, 408)
+}
+
+func TestAllowUsesCleanedPathAndAllRegisteredMethods(t *testing.T) {
+	serve := mounted(t, nil,
+		rest.Route{Method: "POST", Path: "/input", Handler: http.NotFound},
+		rest.Route{Method: "PUT", Path: "/input/", Handler: http.NotFound},
+	)
+	w := get(serve, "/alias/../input/")
+	checkProblem(t, w, 405, "method_not_allowed")
+	if got := w.Header().Get("Allow"); got != "POST, PUT" {
+		t.Errorf("Allow = %q, want POST, PUT", got)
+	}
+}
+
+func TestProbesRespondBeforeRequestBodyArrives(t *testing.T) {
+	server := httptest.NewUnstartedServer(mounted(t, nil))
+	c := config()
+	c.TimeoutMillis = 2000
+	web.Options(c)(server.Config)
+	server.Start()
+	defer server.Close()
+	for path, framing := range map[string]string{"livez": "Content-Length: 2", "readyz": "Transfer-Encoding: chunked"} {
+		t.Run(path, func(t *testing.T) {
+			request := "GET /" + path + " HTTP/1.1\r\nHost: local\r\n" + framing + "\r\n\r\n"
+			checkResponses(t, server, request, 200)
+		})
+	}
+}
+
+func checkResponses(t *testing.T, server *httptest.Server, request string, statuses ...int) {
+	t.Helper()
 	conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{"); err != nil {
+	if _, err := io.WriteString(conn, request); err != nil {
 		t.Fatal(err)
 	}
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 408 {
-		t.Fatalf("got %s for incomplete upload", resp.Status)
+	reader := bufio.NewReader(conn)
+	for _, status := range statuses {
+		resp, err := http.ReadResponse(reader, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || status == 408 && !bytes.Contains(body, []byte(`"request_timeout"`)) {
+			t.Fatalf("incomplete response for %d: %s (%v)", status, body, err)
+		}
+		if resp.StatusCode != status {
+			t.Fatalf("got %s, expected %d", resp.Status, status)
+		}
+		if status >= 400 && resp.Header.Get("Content-Type") != "application/problem+json" {
+			t.Fatalf("missing problem for %d", status)
+		}
 	}
 }

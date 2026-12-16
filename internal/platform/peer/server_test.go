@@ -25,6 +25,9 @@ func TestRuntimeRejectsInvalidSettingsBeforeStartup(t *testing.T) {
 	if _, err := NewServer("rpc", c, nil); err == nil {
 		t.Error("accepted missing service registration")
 	}
+	if _, err := NewServer(" ", c, func(*grpc.Server) {}); err == nil {
+		t.Error("accepted blank service name")
+	}
 	if conn, err := Connect(c, local.Peer{Target: c.ListenOn, TimeoutMillis: 250}); err == nil {
 		conn.Close()
 		t.Error("accepted a connection to the caller's own listener")

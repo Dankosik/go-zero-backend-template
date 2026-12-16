@@ -4,6 +4,7 @@ package contract_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
@@ -58,15 +59,53 @@ type process struct {
 	signaled bool
 }
 
+func configYAML(profile, addr, peer string) []byte {
+	config := fmt.Sprintf("Profile: %s\nListenOn: %s\nTimeoutMillis: 2000\nMaxBytes: 4096\nMaxConcurrent: 1\n", profile, addr)
+	if peer != "" {
+		config += fmt.Sprintf("Peer:\n  Target: %s\n  TimeoutMillis: %d\n", peer, peerBudget.Milliseconds())
+	}
+	return []byte(config)
+}
+
+func checkInvalidStartup(t *testing.T, bin string) {
+	peer := listen(t)
+	defer peer.Close()
+	addr, target := address(t), peer.Addr().String()
+	for _, tc := range []struct {
+		name string
+		yaml []byte
+	}{
+		{"nonlocalProfile", configYAML(marker, addr, target)},
+		{"wildcardListener", configYAML("local", "0.0.0.0"+strings.TrimPrefix(addr, "127.0.0.1"), target)},
+		{"selfTarget", configYAML("local", addr, addr)},
+		{"missingPeer", configYAML("local", addr, "")},
+		{"malformed", []byte("Profile: [" + marker)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), marker+".yaml")
+			if err := os.WriteFile(path, tc.yaml, 0600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, bin, "-f", path)
+			output, err := cmd.CombinedOutput()
+			if ctx.Err() != nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 {
+				t.Fatalf("want startup refusal with status 1, got %v (context: %v)", err, ctx.Err())
+			}
+			logs := string(output)
+			if strings.TrimSpace(logs) == "" || strings.Contains(logs, marker) || strings.Contains(logs, addr) || strings.Contains(logs, target) || strings.Contains(logs, "0.0.0.0") {
+				t.Error("startup diagnostic missing or disclosed private configuration")
+			}
+		})
+	}
+}
+
 func start(t *testing.T, bin, addr, peer string) *process {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "local.yaml")
-	config := fmt.Sprintf("Profile: local\nListenOn: %s\nTimeoutMillis: 2000\nMaxBytes: 4096\nMaxConcurrent: 1\n", addr)
-	if peer != "" {
-		config += fmt.Sprintf("Peer:\n  Target: %s\n  TimeoutMillis: %d\n", peer, peerBudget.Milliseconds())
-	}
-	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+	if err := os.WriteFile(path, configYAML("local", addr, peer), 0600); err != nil {
 		t.Fatal(err)
 	}
 	p := &process{cmd: exec.Command(bin, "-f", path)}
@@ -137,14 +176,16 @@ func request(t *testing.T, addr, method, path, body string) *http.Request {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+marker)
 	req.Header.Set("Cookie", "session="+marker)
+	req.Header.Set("Idempotency-Key", marker)
 	return req
 }
 
 type response struct {
-	status int
-	media  string
-	body   jsontext.Value
-	err    error
+	status      int
+	media       string
+	body        jsontext.Value
+	err         error
+	traceparent string
 }
 
 func send(req *http.Request) response {
@@ -155,7 +196,10 @@ func send(req *http.Request) response {
 	defer res.Body.Close()
 	body, err := io.ReadAll(res.Body)
 	media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
-	return response{res.StatusCode, media, body, err}
+	if strings.Contains(fmt.Sprint(res.Header), marker) {
+		err = fmt.Errorf("private marker in response headers")
+	}
+	return response{res.StatusCode, media, body, err, res.Header.Get("Traceparent")}
 }
 
 func (r response) check(t *testing.T, status int, want string) {

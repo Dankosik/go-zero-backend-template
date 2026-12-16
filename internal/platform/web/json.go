@@ -31,6 +31,10 @@ func Problem(w http.ResponseWriter, status int) {
 	if problemCodes[status] == "" {
 		status = http.StatusInternalServerError
 	}
+	if status == http.StatusRequestTimeout {
+		clear(w.Header())
+		w.Header().Set("Connection", "close")
+	}
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(status)
 	_ = json.MarshalWrite(w, struct {
@@ -40,7 +44,7 @@ func Problem(w http.ResponseWriter, status int) {
 	}{status, problemCodes[status], http.StatusText(status)})
 }
 
-func Decode(w http.ResponseWriter, r *http.Request, limit int64, dst any) bool {
+func Decode[T any](w http.ResponseWriter, r *http.Request, limit int64, dst *T) bool {
 	if status := decode(w, r, limit, dst); status != 0 {
 		w.Header().Set("Connection", "close")
 		Problem(w, status)
@@ -49,9 +53,8 @@ func Decode(w http.ResponseWriter, r *http.Request, limit int64, dst any) bool {
 	return true
 }
 
-func decode(w http.ResponseWriter, r *http.Request, limit int64, dst any) int {
-	target := reflect.ValueOf(dst)
-	if target.Kind() != reflect.Pointer || target.Elem().Kind() != reflect.Struct || limit <= 0 {
+func decode[T any](w http.ResponseWriter, r *http.Request, limit int64, dst *T) int {
+	if dst == nil || reflect.TypeFor[T]().Kind() != reflect.Struct || limit <= 0 {
 		return http.StatusInternalServerError
 	}
 	if !jsonMediaType(r.Header) {
@@ -70,11 +73,11 @@ func decode(w http.ResponseWriter, r *http.Request, limit int64, dst any) int {
 	if err != nil || jsontext.Value(body).Kind() != jsontext.KindBeginObject {
 		return http.StatusBadRequest
 	}
-	fresh := reflect.New(target.Elem().Type())
-	if err := json.Unmarshal(body, fresh.Interface(), json.RejectUnknownMembers(true)); err != nil {
+	var fresh T
+	if err := json.Unmarshal(body, &fresh, json.RejectUnknownMembers(true)); err != nil {
 		return http.StatusBadRequest
 	}
-	target.Elem().Set(fresh.Elem())
+	*dst = fresh
 	return 0
 }
 
@@ -82,7 +85,11 @@ func jsonMediaType(header http.Header) bool {
 	if len(header.Values("Content-Type")) != 1 || len(header.Values("Content-Encoding")) != 0 {
 		return false
 	}
-	mediaType, params, err := mime.ParseMediaType(header.Get("Content-Type"))
+	value := header.Get("Content-Type")
+	mediaType, params, err := mime.ParseMediaType(value)
+	if strings.Contains(value, "*") || strings.Count(value, ";") != len(params) {
+		return false
+	}
 	return err == nil && mediaType == "application/json" &&
 		(len(params) == 0 || len(params) == 1 && strings.EqualFold(params["charset"], "utf-8"))
 }

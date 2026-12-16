@@ -2,7 +2,8 @@ package main
 
 import (
 	"crypto/sha256"
-	"encoding/json"
+	"debug/buildinfo"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"go/token"
@@ -38,6 +39,27 @@ func verifyTools() error {
 			return fmt.Errorf("require %s %s, got %q (run mise install and just tools)", tool.name, tool.want, got)
 		}
 	}
+	path, err := exec.LookPath("goctl")
+	if err != nil {
+		return err
+	}
+	info, err := buildinfo.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	required := map[string]string{
+		"golang.org/x/net":             "v0.65.0",
+		"go.opentelemetry.io/otel":     "v1.48.0",
+		"go.opentelemetry.io/otel/sdk": "v1.48.0",
+	}
+	for _, dep := range info.Deps {
+		if dep.Replace == nil && required[dep.Path] == dep.Version {
+			delete(required, dep.Path)
+		}
+	}
+	if info.GoVersion != "go1.27.5" || info.Main.Version != "v1.11.0" || len(required) != 0 {
+		return errors.New("goctl build differs from the pinned toolchain or security updates, run just tools")
+	}
 	return nil
 }
 
@@ -59,6 +81,12 @@ func run(args []string) error {
 	if err := module.CheckPath(path); err != nil {
 		return err
 	}
+
+	const lock = ".foundation.lock"
+	if err := os.Mkdir(lock, 0700); err != nil {
+		return fmt.Errorf("exclusive generation requires an unused %s: %w", lock, err)
+	}
+	defer os.Remove(lock)
 
 	var outputs plan
 	switch {
@@ -144,7 +172,7 @@ func loadProfile(modulePath, name string) (service, string, error) {
 	if err != nil {
 		return s, "", err
 	}
-	if err := json.Unmarshal(data, &s); err != nil {
+	if err := json.Unmarshal(data, &s, json.RejectUnknownMembers(true)); err != nil {
 		return s, "", err
 	}
 	if s.Name != name {

@@ -5,9 +5,11 @@ import (
 	"net/http"
 	"net/netip"
 	"path"
+	"strings"
 	"time"
 
 	"example.com/backend/internal/platform/local"
+
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/core/syncx"
@@ -34,9 +36,11 @@ func New(name string, c local.Config, ready func(context.Context) bool) (*rest.S
 	server.Use(admit(c))
 	server.AddRoutes([]rest.Route{
 		{Method: http.MethodGet, Path: "/livez", Handler: func(w http.ResponseWriter, r *http.Request) {
+			closeUnread(w, r)
 			w.WriteHeader(http.StatusOK)
 		}},
 		{Method: http.MethodGet, Path: "/readyz", Handler: func(w http.ResponseWriter, r *http.Request) {
+			closeUnread(w, r)
 			if ready != nil && !ready(r.Context()) || r.Context().Err() != nil || draining() {
 				Problem(w, http.StatusServiceUnavailable)
 				return
@@ -57,14 +61,24 @@ func Options(c local.Config) rest.StartOption {
 		server.MaxHeaderBytes = 16 << 10
 		server.MaxHeaderValueCount = 100
 		server.DisableGeneralOptionsHandler = true
+		router := server.Handler
+		server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Header.Del("Traceparent")
+			r.Header.Del("Tracestate")
+			router.ServeHTTP(w, r)
+		})
+	}
+}
+
+func closeUnread(w http.ResponseWriter, r *http.Request) {
+	if r.ContentLength != 0 {
+		w.Header().Set("Connection", "close")
 	}
 }
 
 func failure(status int) http.HandlerFunc {
 	return observe(func(w http.ResponseWriter, r *http.Request) {
-		if r.ContentLength != 0 {
-			w.Header().Set("Connection", "close")
-		}
+		closeUnread(w, r)
 		Problem(w, status)
 	})
 }
@@ -73,11 +87,13 @@ func methodNotAllowed(server *rest.Server) http.HandlerFunc {
 	reject := failure(http.StatusMethodNotAllowed)
 	return func(w http.ResponseWriter, r *http.Request) {
 		target := path.Clean(r.URL.Path)
+		var methods []string
 		for _, route := range server.Routes() {
-			if route.Path == target {
-				w.Header().Add("Allow", route.Method)
+			if path.Clean(route.Path) == target {
+				methods = append(methods, route.Method)
 			}
 		}
+		w.Header().Set("Allow", strings.Join(methods, ", "))
 		reject(w, r)
 	}
 }
@@ -120,8 +136,11 @@ type response struct {
 }
 
 func (w *response) WriteHeader(status int) {
-	if w.status == 0 {
-		w.ResponseWriter.WriteHeader(status)
+	if w.status != 0 {
+		return
+	}
+	w.ResponseWriter.WriteHeader(status)
+	if status == http.StatusSwitchingProtocols || status >= http.StatusOK {
 		w.status = status
 	}
 }
@@ -145,6 +164,7 @@ func observe(next http.HandlerFunc) http.HandlerFunc {
 				switch {
 				case panicked:
 					clear(w.Header())
+					closeUnread(rw, r)
 					Problem(rw, http.StatusInternalServerError)
 				case r.Context().Err() != nil:
 					Problem(rw, http.StatusRequestTimeout)
