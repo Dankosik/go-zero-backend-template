@@ -12,7 +12,7 @@ The optional profile uses Collector, Prometheus, VictoriaLogs, Tempo and Grafana
 | --- | --- |
 | Services overview | Which build is serving, which replicas are ready and what is failing? |
 | HTTP | How do request rate, latency, failures, overload and cancellations change by route? |
-| RPC | Which peer and operation consume the budget or return errors? |
+| RPC | Which peer and operation consume the budget or return errors? Are [retries delaying recovery](../patterns/research/retry-with-backoff.md#detecting-delayed-recovery)? |
 | PostgreSQL | Are pool waits, saturation, query time or transaction age growing? |
 | Valkey or Redis | Are misses, errors, fallback load and latency changing independently? |
 | JetStream | Which consumer is behind, redelivering or approaching retention limits? |

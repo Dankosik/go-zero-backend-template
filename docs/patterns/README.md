@@ -12,7 +12,7 @@ Priorities express design intent. P0 covers baseline reliability, P1 needs a con
 | [Transactional Inbox](../../internal/platform/inbox/README.md) | P0 | Package. Can redelivery repeat a local effect after a lost ACK? |
 | [Request idempotency](../../internal/platform/idempotency/README.md) | P0 | Shared mechanics and service policy. Does an uncertain request recover its original result? |
 | [Cache-aside](../../internal/platform/cache/README.md) | P0 | Package and Catalog example. Are stale reads and fallback load bounded? |
-| Retry with backoff | P0 | Configure the owner of each attempt. Are retries safe, jittered and bounded without multiplying across layers? |
+| [Retry with backoff](research/retry-with-backoff.md) | P0 | Configure the owner of each attempt. Are retries safe, jittered and bounded without multiplying across layers? |
 | Circuit breaker | P0 | Framework configuration. Can an open downstream circuit block an otherwise local replay? |
 | Graceful shutdown | P0 | Framework lifecycle and resource ordering. Can a worker access a closed pool? |
 | Timeout budget | P0 | Shared deadline policy. Does a child call leave time for the parent to persist a result? |
