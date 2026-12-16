@@ -1,5 +1,7 @@
 # Pattern catalog
 
+See the [verification plan](../../tests/README.md) for failure scenarios.
+
 [Architecture](../architecture/README.md) · [Roadmap](../roadmap.md) · [Reference workflow](../../services/README.md)
 
 Choose the smallest delivery form that teaches and enforces the guarantee. Configure a mature mechanism first. Use a package for repeated coordination. Use a worked service example when the essential decision is a business rule.
