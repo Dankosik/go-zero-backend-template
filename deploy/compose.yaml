@@ -5,6 +5,7 @@ services:
     pull_policy: never
     labels:
       dev.smoke.owner: ${APP_OWNER:?}
+      dev.smoke.purpose: runtime-check
     network_mode: none
     read_only: true
     cap_drop: [ALL]
