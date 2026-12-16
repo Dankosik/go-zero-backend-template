@@ -37,13 +37,15 @@ env:
   GOTELEMETRY: off
   GOMAXPROCS: "4"
 jobs:
-  verify:
-    name: ${{ matrix.part == 'product' && 'isolated-product' || github.event_name == 'schedule' && 'nightly-verification' || github.event_name == 'workflow_dispatch' && 'manual-verification' || github.event_name == 'push' && 'main-integrity' || github.event_name == 'pull_request' && github.base_ref != 'main' && 'branch-verification' || 'repository-required' }}
+  nightly:
+    if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 5
+    outputs:
+      base: ${{ steps.baseline.outputs.base }}
+      unchanged: ${{ steps.baseline.outputs.unchanged }}
     steps:
       - name: Find the last verified main revision
-        if: github.event_name == 'schedule'
         id: baseline
         env:
           GH_TOKEN: ${{ github.token }}
@@ -61,30 +63,33 @@ jobs:
             exit 1
           }
           [[ "$base" =~ ^[0-9a-f]{40}$ ]]
-          echo "NIGHTLY_BASE=$base" >> "$GITHUB_ENV"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
           if [[ "$base" == "$GITHUB_SHA" ]]; then
             echo "unchanged=true" >> "$GITHUB_OUTPUT"
             echo "Full verification already passed on $base." >> "$GITHUB_STEP_SUMMARY"
           fi
+  verify:
+    name: ${{ matrix.part == 'product' && 'isolated-product' || github.event_name == 'schedule' && 'nightly-verification' || github.event_name == 'workflow_dispatch' && 'manual-verification' || github.event_name == 'push' && 'main-integrity' || github.event_name == 'pull_request' && github.base_ref != 'main' && 'branch-verification' || 'repository-required' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-        if: steps.baseline.outputs.unchanged != 'true' || github.event.schedule == '34 3 * * 2'
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
         with:
           version: 2026.12.9
           sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
           cache: false
           install_args: --locked
-        if: steps.baseline.outputs.unchanged != 'true' || github.event.schedule == '34 3 * * 2'
       - name: Select checks for this revision
         id: plan
         shell: bash
         run: |-
           profile=$(python3 -IB dev/verify.py profile)
           echo "profile=$profile" >> "$GITHUB_OUTPUT"
-        if: steps.baseline.outputs.unchanged != 'true'
+        if: needs.nightly.outputs.unchanged != 'true'
       - name: Restore public Go downloads
         id: modules
         if: matrix.part != 'product' && steps.plan.outputs.profile != '' && steps.plan.outputs.profile != 'integrity' && steps.plan.outputs.profile != 'docs' && hashFiles('dev/product.sh') != ''
@@ -109,7 +114,7 @@ jobs:
             if [[ -d "$dir" ]]; then du -sh "$dir"; fi
           done
       - name: Verify the selected profile
-        if: steps.baseline.outputs.unchanged != 'true' && (matrix.part != 'product' || hashFiles('dev/product.sh') != '')
+        if: needs.nightly.outputs.unchanged != 'true' && (matrix.part != 'product' || hashFiles('dev/product.sh') != '')
         env:
           CI_PROFILE: ${{ steps.plan.outputs.profile }}
           CI_PART: ${{ hashFiles('dev/product.sh') != '' && matrix.part || 'serial' }}
@@ -126,7 +131,7 @@ jobs:
         if: matrix.part == 'product' && steps.plan.outputs.profile == 'full' && hashFiles('dev/product.sh') != ''
         name: Publish scanned product receipt
       - name: Refresh advisories on unchanged main
-        if: matrix.part != 'product' && steps.baseline.outputs.unchanged == 'true' && github.event.schedule == '34 3 * * 2'
+        if: matrix.part != 'product' && needs.nightly.outputs.unchanged == 'true' && github.event.schedule == '34 3 * * 2'
         run: |-
           just tools
           just audit-tools
@@ -141,7 +146,7 @@ jobs:
             out/reports/images/*/*/context.sha256
           if-no-files-found: error
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 30 }}
-        if: matrix.part != 'product' && (steps.plan.outputs.profile == 'full' || (steps.baseline.outputs.unchanged == 'true' && github.event.schedule == '34 3 * * 2'))
+        if: matrix.part != 'product' && (steps.plan.outputs.profile == 'full' || (needs.nightly.outputs.unchanged == 'true' && github.event.schedule == '34 3 * * 2'))
       - name: Prepare public module and tool downloads
         if: matrix.part != 'product' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected && steps.plan.outputs.profile == 'full' && steps.modules.outputs.cache-primary-key && !steps.modules.outputs.cache-matched-key
         run: |-
@@ -162,4 +167,8 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        part: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.parallel)) && '["template","product"]' || '["serial"]') }}
+        part: ${{ fromJSON(((github.event_name == 'schedule' && needs.nightly.outputs.unchanged != 'true') || (github.event_name == 'workflow_dispatch' && inputs.parallel)) && '["template","product"]' || '["serial"]') }}
+    needs: nightly
+    if: '!cancelled() && (github.event_name != ''schedule'' || (needs.nightly.result == ''success'' && (needs.nightly.outputs.unchanged != ''true'' || github.event.schedule == ''34 3 * * 2'')))'
+    env:
+      NIGHTLY_BASE: ${{ needs.nightly.outputs.base }}
