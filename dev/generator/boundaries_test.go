@@ -3,10 +3,22 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestRepositoryImportBoundaries(t *testing.T) {
+	t.Chdir("../..")
+	module, err := exec.Command("go", "list", "-m").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkBoundaries(strings.TrimSpace(string(module))); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestImportBoundaries(t *testing.T) {
 	const root = "unit.test/app"

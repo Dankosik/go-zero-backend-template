@@ -54,6 +54,8 @@ Handlers translate input and public problems. Check authorization before reading
 
 ## Verify the product
 
+Use `just test solo` while editing. Run `just verify-change BASE_SHA` on a clean commit with Lychee 0.24.2 installed to reproduce the PR checks. Product PRs receive full verification. Keep the strict `repository-required` status. Main pushes check history and secrets. After enabling protection run Repository manually on main with a distinct known ancestor to seed nightly full verification. Repeat if run history expires. A failed full check blocks candidate preparation until the repair passes.
+
 Review the initial file inventory in `.foundation-files.json`. Its hashes describe the files as delivered before product edits. The module and source commit are in `.foundation.json`. Service contracts and generated hashes live in the service tree. Update the editable black-box checks in `services/<service>/smoke/<command>` as public behavior changes. Run `just build solo` to produce `out/bin/solo/solo/app`.
 
 Initialize Git and commit the project after adding a service. Configure [private reporting](SECURITY.md) and review both workflows and the policies under `dev/policy` before enabling CI. Run the full checks on a Linux amd64 runner with Docker, Compose, Buildx, Python 3.11+, Bash, Git and network access to public tools and advisory databases. Run `just audit-tools` and `just doctor release`. On the first clean root commit run `just bootstrap`. For later changes use `just pr BASE_SHA` with the full prior commit ID available locally. Check `out/reports/checks.json` after success.
