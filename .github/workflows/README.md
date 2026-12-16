@@ -4,7 +4,9 @@
 
 ## Required gate
 
-The [repository workflow](ci.yml) requires `repository-required` on every pull request, merge group and main push. Open, reopen, head updates and a change of base start verification. Editing a title or description gets a separate concurrency group and no required status. It cannot cancel an active check. The [same driver](../../dev/ci.sh) runs locally. No artifact from a pull request is ever promoted.
+The [repository workflow](ci.yml) runs `repository-required` on pull requests into main, merge groups and main pushes. Opening, reopening or pushing to a PR starts verification. Metadata edits do not create a run. Skipping jobs on an edit can leave GitHub waiting for a required status even after the original run passes.
+
+PRs targeting other branches run the same checks as `branch-verification`. After changing the base to main, reopen the PR or push the updated branch to request verification against main. Keep the required status strict. The [same driver](../../dev/ci.sh) runs locally. No artifact from a pull request is ever promoted.
 
 | Event | Tested commit | Baseline |
 | --- | --- | --- |

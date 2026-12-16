@@ -5,7 +5,6 @@ on:
       - opened
       - synchronize
       - reopened
-      - edited
   merge_group:
     types:
       - checks_requested
@@ -23,7 +22,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: verify-${{ github.event_name }}-${{ (github.event.action != 'edited' || github.event.changes.base != null) && github.event.pull_request.number || github.run_id }}
+  group: verify-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   GOWORK: off
@@ -33,7 +32,7 @@ env:
   GOMAXPROCS: "4"
 jobs:
   checks:
-    if: github.event_name != 'schedule' && (github.event.action != 'edited' || github.event.changes.base != null)
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -109,8 +108,8 @@ jobs:
           retention-days: 7
   verify:
     needs: checks
-    if: always() && (github.event.action != 'edited' || github.event.changes.base != null)
-    name: ${{ github.event_name == 'schedule' && 'scheduled-audit' || github.event_name == 'workflow_dispatch' && 'manual-verification' || (github.event.action == 'edited' && !github.event.changes.base) && 'metadata-only' || 'repository-required' }}
+    if: always()
+    name: ${{ github.event_name == 'schedule' && 'scheduled-audit' || github.event_name == 'workflow_dispatch' && 'manual-verification' || github.event_name == 'pull_request' && github.base_ref != 'main' && 'branch-verification' || 'repository-required' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
