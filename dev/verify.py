@@ -188,11 +188,13 @@ def suite(name, args, expected):
 
 def record_tests(mode, stage):
     root = output("go", "list", "-m")
-    required = {(root + "/dev/generator", "TestProjectUsesOnlyCommittedProductFiles"),
-                (root + "/dev/generator", "TestCheckBoundariesIncludesTestImports"),
-                (root + "/dev/repo", "TestRepositoryCLI/inventory"),
-                (root + "/dev/repo", "TestRepositoryCLI/context"),
-                (root + "/dev/repo", "TestRepositoryCLI/embeddedPrivateAsset")}
+    required = {(root + "/dev/generator", "TestCheckBoundariesIncludesTestImports"),
+                (root + "/dev/generator", "TestPlanPreflightsAllOutputsBeforeWriting")}
+    if mode == "template":
+        required.update({(root + "/dev/generator", "TestProjectUsesOnlyCommittedProductFiles"),
+                         (root + "/dev/repo", "TestRepositoryCLI/inventory"),
+                         (root + "/dev/repo", "TestRepositoryCLI/context"),
+                         (root + "/dev/repo", "TestRepositoryCLI/embeddedPrivateAsset")})
     suites = {"ordinary": (["./..."], required)} if stage == "plain" else {
         "race": (["-race", "./..."], required)}
     if mode == "template" and stage != "plain":

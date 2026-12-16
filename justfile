@@ -2,6 +2,8 @@ set default-list
 set positional-arguments
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+import? 'dev/template.just'
+
 export GOBIN := justfile_directory() / ".tools/bin"
 export PATH := GOBIN + ":" + env("PATH")
 export GOTOOLCHAIN := "local"
@@ -23,9 +25,6 @@ verify-tools:
 
 doctor PROFILE="core":
     bash dev/tools.sh "$1"
-
-new-project MODULE DEST:
-    go run ./dev/generator new-project "$@"
 
 # Add an api, rpc or worker service with optional --rpc-client=NAME.
 add-service NAME KIND *options:
@@ -99,9 +98,6 @@ down TARGET="":
 
 verify-images:
     bash dev/ci.sh images
-
-verify-product:
-    bash dev/ci.sh product
 
 # Test the current clean HEAD against an explicit comparison commit.
 pr BASE:

@@ -30,6 +30,7 @@ import (
 		"README.md": {}, "SECURITY.md": {}, "internal/platform/peer/private.key": {},
 		"dev/templates/private.key": {}, "other/main.go": {}, "dev/product.sh": {},
 		"dev/generator/private.go": {}, "internal/platform/peer/private.go": {},
+		"dev/repo/extra.go": {Data: []byte("package main\n")},
 	}
 	for _, name := range projectAssets {
 		if fixture[name] == nil {
@@ -89,7 +90,7 @@ import (
 	}
 	for _, name := range []string{
 		"dev/templates/untracked", "dev/templates/private.key", "dev/product.sh", "internal/platform/peer/private.key", "other", ".git",
-		"dev/generator/private.go", "internal/platform/peer/private.go",
+		"dev/generator/private.go", "internal/platform/peer/private.go", "dev/repo/extra.go",
 		"dev/templates/product.md", "dev/templates/product-security.md", "dev/templates/product-generator.go.tmpl",
 	} {
 		if _, err := os.Lstat(filepath.Join(dst, name)); !errors.Is(err, os.ErrNotExist) {
@@ -116,6 +117,13 @@ import (
 		t.Fatalf("committed symlink error = %v", err)
 	}
 	git("rm", "-q", "dev/templates/link")
+	const entry = "dev/templates/product-generator.go.tmpl"
+	git("rm", "-q", entry)
+	git("commit", "-qm", "missing service commands")
+	if err := newProject("product.invalid/app", "../second"); err == nil || !strings.Contains(err.Error(), entry) {
+		t.Fatalf("missing generator entry error = %v", err)
+	}
+	git("checkout", "HEAD^", "--", entry)
 	const workflow = ".github/workflows/ci.yml"
 	git("rm", "-q", workflow)
 	git("commit", "-qm", "missing workflow")

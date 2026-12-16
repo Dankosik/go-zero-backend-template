@@ -83,6 +83,14 @@ mise trust
 mise install --locked just buf protoc jq
 paths=$(mise bin-paths | paste -sd: -)
 export PATH="$paths:$PATH"
+just --show add-service >/dev/null
+just --show candidate >/dev/null
+for recipe in new-project verify-product; do
+  if just --show "$recipe" >/dev/null 2>&1; then
+    echo "Template recipe leaked into the product: $recipe" >&2
+    exit 1
+  fi
+done
 jq -e --arg revision "$revision" --arg module "$module" \
   '.source_commit==$revision and .module==$module' .foundation.json >/dev/null
 go mod edit -json | jq -e --arg module "$module" \
