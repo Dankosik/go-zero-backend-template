@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"slices"
@@ -33,14 +34,8 @@ func imageContext(module string, t target, dest string) error {
 			return fmt.Errorf("%s: unsupported native objects or cgo", pkg.Dir)
 		}
 		for _, name := range slices.Concat(pkg.GoFiles, pkg.SFiles, pkg.HFiles, pkg.EmbedFiles) {
-			file := path.Join(pkg.Dir, name)
-			for part := range strings.SplitSeq(name, "/") {
-				if strings.HasPrefix(part, ".") || part == "etc" || part == "smoke" || part == "service.profile" {
-					return fmt.Errorf("%s: excluded build input", file)
-				}
-			}
-			switch strings.ToLower(path.Ext(file)) {
-			case ".key", ".pem", ".log", ".env":
+			file := pkg.Dir + "/" + name
+			if !runtimeInput(file) {
 				return fmt.Errorf("%s: excluded build input", file)
 			}
 			files = append(files, file)
@@ -49,7 +44,7 @@ func imageContext(module string, t target, dest string) error {
 	if !found {
 		return fmt.Errorf("%s: missing build inputs", t.ID)
 	}
-	if err := os.Mkdir(dest, 0755); err != nil {
+	if err := os.Mkdir(dest, 0700); err != nil {
 		return err
 	}
 	if err := copyContext(files, dest); err != nil {
@@ -58,12 +53,28 @@ func imageContext(module string, t target, dest string) error {
 	return nil
 }
 
-func copyContext(files []string, dest string) error {
+func runtimeInput(file string) bool {
+	if !fs.ValidPath(file) || strings.ContainsAny(file, "\\\r\n") || strings.HasSuffix(file, "_test.go") {
+		return false
+	}
+	for part := range strings.SplitSeq(strings.ToLower(file), "/") {
+		if strings.HasPrefix(part, ".") || part == "etc" || part == "smoke" || part == "testdata" || part == "service.profile" {
+			return false
+		}
+		switch path.Ext(part) {
+		case ".key", ".pem", ".p12", ".pfx", ".env", ".log":
+			return false
+		}
+	}
+	return true
+}
+
+func copyContext(files []string, dest string) (err error) {
 	root, err := os.OpenRoot(dest)
 	if err != nil {
 		return err
 	}
-	defer root.Close()
+	defer func() { err = errors.Join(err, root.Close()) }()
 	for _, file := range files {
 		data, err := os.ReadFile(file)
 		if err != nil {

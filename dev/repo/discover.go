@@ -59,17 +59,17 @@ func scanSources(tools []string) ([]string, map[string]bool, error) {
 		parts := strings.Split(file, "/")
 		service := len(parts) >= 3 && parts[0] == "services"
 		command := service && parts[2] == "cmd"
-		if entry.IsDir() && entry.Name() == "testdata" && !command && file != "services/testdata" {
-			return filepath.SkipDir
+		if !entry.IsDir() {
+			files[file] = true
+		}
+		if slices.Contains(parts, "testdata") && !command && file != "services/testdata" {
+			return nil
 		}
 		if entry.Name() == ".git" && file != ".git" {
 			return fmt.Errorf("%s: nested Git repository", file)
 		}
 		if entry.Name() == "go.mod" && file != "go.mod" {
 			return fmt.Errorf("%s: nested Go module", file)
-		}
-		if !entry.IsDir() {
-			files[file] = true
 		}
 		if service && (command || strings.EqualFold(parts[2], "service.profile") || parts[2] == "smoke" || strings.HasSuffix(file, ".go")) {
 			owners[parts[1]] = true
@@ -175,7 +175,7 @@ func checkIndex(files map[string]bool) error {
 		if !strings.HasPrefix(header, "100") || !strings.HasSuffix(header, " 0") {
 			return fmt.Errorf("%s: expected a regular tracked file with no merge conflicts", file)
 		}
-		if !files[file] && !strings.Contains("/"+file, "/testdata/") {
+		if !files[file] {
 			return fmt.Errorf("%s: tracked file missing or wrong case", file)
 		}
 	}

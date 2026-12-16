@@ -200,14 +200,28 @@ func TestRepositoryCLI(t *testing.T) {
 			t.Fatalf("context files = %v, %v, want %v", files, err, want)
 		}
 		t.Chdir(dest)
+		t.Setenv("GOPROXY", "off")
 		if got := output(t, "go", "run", "-mod=readonly", "./services/atlas/cmd/worker"); got != "owner=atlas[]" {
 			t.Errorf("context program = %q", got)
 		}
+		t.Setenv("CGO_ENABLED", "0")
+		t.Setenv("GOOS", "linux")
+		t.Setenv("GOARCH", "amd64")
+		out := filepath.Join(t.TempDir(), "app")
+		output(t, "go", "build", "-mod=readonly", "-pgo=off", "-o", out, "./services/atlas/cmd/worker")
+		checkBinary(t, out, "services/atlas/cmd/worker", "linux", "amd64")
+	})
+	t.Run("embeddedPrivateAsset", func(t *testing.T) {
+		services(t)
+		write(t, "internal/report/client.p12", "private")
+		write(t, "internal/report/asset.go", "package report\nimport _ \"embed\"\n//go:embed client.p12\nvar secret []byte\n")
+		reject(t, cli, "client.p12", "context", "atlas/worker", filepath.Join(t.TempDir(), "context"))
 	})
 	t.Run("linkFailure", func(t *testing.T) {
 		services(t)
 		write(t, "services/ledger/cmd/ledger/entry.go", "package main\n")
 		reject(t, cli, "ledger", "build")
+		reject(t, cli, "ledger", "build", "ledger")
 	})
 	testInvalidInventory(t, cli)
 }

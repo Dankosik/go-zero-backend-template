@@ -29,7 +29,7 @@ func (p platform) buildAll(inv inventory) error {
 	return nil
 }
 
-func (p platform) build(module string, t target) error {
+func (p platform) build(module string, t target) (err error) {
 	dir := ""
 	for part := range strings.SplitSeq(p.output+"/"+t.ID, "/") {
 		dir = path.Join(dir, part)
@@ -44,7 +44,7 @@ func (p platform) build(module string, t target) error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(stage)
+	defer func() { err = errors.Join(err, os.RemoveAll(stage)) }()
 	file := stage + "/app"
 	if err := p.goCommand("build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-pgo=off", "-o", file, t.Package).Run(); err != nil {
 		return fmt.Errorf("build %s: %w", t.ID, err)
@@ -60,12 +60,12 @@ func (p platform) build(module string, t target) error {
 	return err
 }
 
-func (p platform) verify(file, module, pkg string) (string, error) {
+func (p platform) verify(file, module, pkg string) (sum string, err error) {
 	f, err := os.Open(file)
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer func() { err = errors.Join(err, f.Close()) }()
 	info, err := buildinfo.Read(f)
 	if err != nil {
 		return "", err
