@@ -18,6 +18,8 @@ Identify the tested commit, base, run and attempt from the CI report. Use a disp
 
 Run `just verify-source BASE_SHA` for the source and contract stages. Use `just audit-tools` before the stand-alone `just security` and `just verify-images` commands. Use `just smoke S/C` for interactive debugging of one group. For the entire gate use `just pr BASE_SHA`. Each separate run creates a new report. A successful focused check cannot fill in a failed full run.
 
+On GitHub, inspect the documentation, source and product jobs before the required job. Compare the two intermediate `inputs.json` files if the join fails. Rerun all jobs together. A missing artifact, a different attempt or plan, or a failed producer must block the final report. For local Markdown checks run Lychee 0.24.2 with `--offline --include-fragments` on tracked Markdown outside `dev/templates` and on the exported README and security guide.
+
 The attempt lock is `out/.checking`. On abrupt interruption, confirm there is no active driver before removing this empty directory. Inspect [container recovery](../deploy/README.md#recovery) before restarting on a persistent host. Previous outputs are moved under `out/previous.*`. Preserve any candidate needed for recovery before deleting your own old runs.
 
 ## Evidence boundaries
