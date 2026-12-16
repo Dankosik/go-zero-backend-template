@@ -108,10 +108,16 @@ PROSE = re.compile(
     rb"decisions/[a-z0-9-]+|technology)|(?:tests|api(?:/(?:events|http))?|services(?:/[a-z0-9]+)?|"
     rb"internal/platform/[a-z0-9-]+)/README)\.md"
 )
-SERVICE = re.compile(
-    rb"services/(?:standalone|quotes|rates)/internal/(?:(?:logic|clients)/[a-z0-9_]+|"
-    rb"handler/(?:quotehandler|doublehandler)(?:_test)?)\.go"
-)
+
+
+def service_tests():
+    policy = json.loads(Path("dev/policy/service-tests.json").read_bytes())
+    require(policy and any(policy.values()), "Missing service test policy")
+    for path, names in policy.items():
+        require(path.endswith(".go") and isinstance(names, list)
+                and all(isinstance(name, str) and name.startswith("Test") for name in names),
+                "Check the editable service files and their required tests")
+    return policy
 
 
 def profile(inputs):
@@ -127,6 +133,8 @@ def profile(inputs):
         return "full", "empty comparison"
     fields = raw.split(b"\0")
     require(fields.pop() == b"" and len(fields) % 2 == 0, "Invalid Git diff")
+    editable = {variant.encode() for name in service_tests()
+                for variant in (name, name.removesuffix(".go") + "_test.go")}
     service = False
     for header, path in zip(fields[::2], fields[1::2], strict=True):
         before, after, old, new, status = header.split()
@@ -135,7 +143,7 @@ def profile(inputs):
             return "full", "deletion, move or file mode change"
         if PROSE.fullmatch(path):
             continue
-        if not SERVICE.fullmatch(path):
+        if path not in editable:
             return "full", "change outside approved paths"
         for oid in ([old, new] if status == b"M" else [new]):
             data = subprocess.check_output(["git", "cat-file", "blob", oid])
@@ -242,6 +250,10 @@ def record_tests(mode, stage):
                 (root + "/dev/repo", "TestRepositoryCLI/inventory"),
                 (root + "/dev/repo", "TestRepositoryCLI/context"),
                 (root + "/dev/repo", "TestRepositoryCLI/embeddedPrivateAsset")}
+    if mode == "template":
+        for path, names in service_tests().items():
+            require(Path(path).is_file(), f"Missing editable service file {path}")
+            required.update((root + "/" + str(Path(path).parent), name) for name in names)
     require(stage in ("plain", "source", "service"), "Unknown test stage")
     suites = {"race": (["-race", "./..."], required)} if stage == "source" else {
         "ordinary": (["./..."], required)}
@@ -301,7 +313,11 @@ def finish(folder):
 
 
 def main(cmd, *args):
-    if cmd == "profile":
+    if cmd == "check-export":
+        files = json.loads(Path(args[0], ".foundation-files.json").read_bytes())["files"]
+        require(not any(PROSE.fullmatch(path.encode()) for path in files),
+                "A documentation shortcut now overlaps the product inventory")
+    elif cmd == "profile":
         inputs = json.loads(Path(args[0], "inputs.json").read_bytes()) if args else revision("hosted")
         name, reason = profile(inputs)
         if args:
@@ -312,9 +328,10 @@ def main(cmd, *args):
                     print(f"### {name} — {reason}\n", file=summary)
                     for field in ("tested", "base", "head"):
                         print(f"* {field} `{inputs[field] or '-'}`", file=summary)
-                    recipe = "pr" if inputs["event"] in ("schedule", "workflow_dispatch") else "verify-change"
                     if inputs["base"] and name != "integrity":
-                        print(f"\nOn the tested checkout run `just {recipe} {inputs['base']}`.\n", file=summary)
+                        print(f"\nOn the tested checkout run `just verify-change {inputs['base']}`.\n", file=summary)
+                        if inputs["event"] in ("schedule", "workflow_dispatch"):
+                            print(f"If local selection is narrow, also run `just pr {inputs['base']}`.\n", file=summary)
         print(name)
     elif cmd == "inputs":
         write(Path(args[0], "inputs.json"), revision(args[1], args[2] or None))
