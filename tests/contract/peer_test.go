@@ -5,14 +5,13 @@ package contract_test
 import (
 	"context"
 	"errors"
-	"net"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
 	"example.com/backend/internal/gen/ratesv1"
+	"example.com/backend/internal/probe"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health"
@@ -135,27 +134,8 @@ func checkPeer(t *testing.T, quotes string) {
 	t.Run("drain", func(t *testing.T) {
 		q := beginQuote(t, quotes)
 		q.api.signal(t)
-		awaitClosed(t, q.addr)
+		probe.WaitClosed(t, q.addr, 1500*time.Millisecond)
 		close(q.peer.release)
 		(<-q.result).check(t, 200, paidReply)
 	})
-}
-
-func awaitClosed(t *testing.T, addr string) {
-	t.Helper()
-	until := time.Now().Add(1500 * time.Millisecond)
-	for {
-		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		if errors.Is(err, syscall.ECONNREFUSED) {
-			return
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		conn.Close()
-		if time.Now().After(until) {
-			t.Fatal("Quotes did not close its listener while draining")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
 }

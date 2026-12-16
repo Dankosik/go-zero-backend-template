@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -117,26 +116,6 @@ func readiness(t *testing.T, status int) {
 	call(t.Context(), "/livez", Post{}).check(t, 200, "")
 }
 
-func waitClosed(t *testing.T) {
-	t.Helper()
-	addr := os.Getenv("SMOKE_ADDR")
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		if errors.Is(err, syscall.ECONNREFUSED) {
-			return
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		conn.Close()
-		if time.Now().After(deadline) {
-			t.Fatal("listener stayed open after TERM")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 type Hold struct {
 	entered chan struct{}
 	release chan struct{}
@@ -213,8 +192,10 @@ func drain(t *testing.T, path string, post Post, register Register) {
 	fmt.Println("SMOKE_TERM")
 	readiness(t, 503)
 	call(t.Context(), path, post).check(t, 503, "unavailable")
-	waitClosed(t)
+	fmt.Println("SMOKE_WAIT_CLOSED")
+	WaitClosed(t, os.Getenv("SMOKE_ADDR"), 2*time.Second)
 	if register != nil {
+		fmt.Println("SMOKE_FINISH_REQUEST")
 		close(h.release)
 		(<-result).check(t, post.Status, post.Want)
 	}
