@@ -132,13 +132,35 @@ func projectGit(args ...string) ([]byte, error) {
 	return out, nil
 }
 
+var projectAssets = []string{
+	"LICENSE", "go.mod", "go.sum", "mise.toml", "mise.lock", "justfile", "buf.yaml",
+	".gitignore", ".dockerignore", ".golangci.yml", ".github/renovate.json",
+	".github/workflows/ci.yml", ".github/workflows/candidate.yml",
+	"build/Dockerfile", "build/images.lock.json", "build/evidence.schema.json", "build/README.md",
+	"deploy/compose.yaml", "deploy/README.md", "docs/operations/release.md",
+	"dev/ci.sh", "dev/images.sh", "dev/smoke.sh", "dev/contracts.sh", "dev/security.sh", "dev/release.sh", "dev/tools.sh",
+	"dev/verify.py", "dev/evidence.py", "dev/security.py", "dev/contracts.py",
+	"dev/internal/probe/plan_test.go", "dev/internal/probe/compose_test.go", "dev/internal/probe/runtime_test.go",
+	"dev/policy/mode", "dev/policy/exceptions.json", "dev/tools/goctl/go.mod.in", "dev/tools/goctl/go.sum.in",
+	"dev/templates/product.md", "dev/templates/product-security.md",
+	"dev/templates/api-double.go.tmpl", "dev/templates/rpc-double.go.tmpl",
+	"dev/templates/api-smoke.go.tmpl", "dev/templates/rpc-smoke.go.tmpl", "dev/templates/worker-smoke.go.tmpl",
+	"dev/templates/buf.gen.yaml.tmpl", "dev/templates/config.go.tmpl", "dev/templates/context.go.tmpl",
+	"dev/templates/main.go.tmpl", "dev/templates/worker.go.tmpl", "dev/templates/worker.yaml.tmpl",
+	"dev/templates/service.api.tmpl", "dev/templates/service.proto.tmpl", "dev/templates/service.yaml.tmpl",
+	"dev/templates/goctl/api/handler.tpl", "dev/templates/goctl/api/logic.tpl",
+	"dev/templates/goctl/rpc/logic.tpl", "dev/templates/goctl/rpc/logic-func.tpl",
+}
+
+var projectPackages = []string{
+	"dev/generator", "dev/repo", "dev/internal/profile", "internal/probe",
+	"internal/platform/local", "internal/platform/web", "internal/platform/peer",
+}
+
 func projectFiles(commit string) (map[string][]byte, error) {
-	required := []string{"LICENSE", "go.mod", "go.sum", ".gitignore", "mise.toml", "justfile", "buf.yaml", "dev/templates/product.md"}
-	packages := map[string]bool{
-		"dev/generator":           false,
-		"internal/platform/local": false,
-		"internal/platform/web":   false,
-		"internal/platform/peer":  false,
+	packages := make(map[string]bool)
+	for _, dir := range projectPackages {
+		packages[dir] = false
 	}
 	tree, err := projectGit("ls-tree", "-rz", "--full-tree", commit)
 	if err != nil {
@@ -147,25 +169,31 @@ func projectFiles(commit string) (map[string][]byte, error) {
 	files := make(map[string][]byte)
 	for line := range strings.SplitSeq(string(tree), "\x00") {
 		header, name, _ := strings.Cut(line, "\t")
+		object, regular := strings.CutPrefix(header, "100644 blob ")
+		if !regular && strings.HasPrefix(name, "dev/templates/") {
+			return nil, fmt.Errorf("expected regular template file %q", name)
+		}
 		dir := path.Dir(name)
 		_, isPackage := packages[dir]
 		if isPackage && path.Ext(name) == ".go" {
 			if !strings.HasSuffix(name, "_test.go") {
 				packages[dir] = true
 			}
-		} else if !slices.Contains(required, name) && !strings.HasPrefix(name, "dev/templates/") {
+		} else if !slices.Contains(projectAssets, name) {
 			continue
 		}
-		object, regular := strings.CutPrefix(header, "100644 blob ")
 		if !regular {
 			return nil, fmt.Errorf("expected regular template file %q", name)
+		}
+		if _, exists := files[name]; exists {
+			return nil, fmt.Errorf("duplicate template file %q", name)
 		}
 		files[name], err = projectGit("cat-file", "blob", object)
 		if err != nil {
 			return nil, err
 		}
 	}
-	for _, name := range required {
+	for _, name := range projectAssets {
 		if _, ok := files[name]; !ok {
 			return nil, fmt.Errorf("missing committed template file %q", name)
 		}
@@ -179,6 +207,15 @@ func projectFiles(commit string) (map[string][]byte, error) {
 }
 
 func configureProject(files map[string][]byte, commit, modulePath string) error {
+	for _, name := range []string{"README.md", "SECURITY.md", ".foundation.json", ".foundation-files.json"} {
+		if _, exists := files[name]; exists {
+			return fmt.Errorf("conflicting product output %q", name)
+		}
+	}
+	if strings.TrimSpace(string(files["dev/policy/mode"])) != "template" {
+		return errors.New("new-project requires the template policy")
+	}
+	files["dev/policy/mode"] = []byte("product\n")
 	mod, err := modfile.Parse("go.mod", files["go.mod"], nil)
 	if err != nil {
 		return err
@@ -220,7 +257,35 @@ func configureProject(files map[string][]byte, commit, modulePath string) error 
 	}
 	files[".foundation.json"] = append(manifest, '\n')
 	files["README.md"] = files["dev/templates/product.md"]
+	files["SECURITY.md"] = files["dev/templates/product-security.md"]
+	index := struct {
+		Version int                     `json:"version"`
+		Profile string                  `json:"profile"`
+		Files   map[string]projectEntry `json:"files"`
+	}{1, "product", make(map[string]projectEntry, len(files))}
+	for name, data := range files {
+		owner := "shared"
+		switch {
+		case name == ".foundation.json":
+			owner = "provenance"
+		case name == "go.mod", name == "go.sum", name == "README.md", name == "SECURITY.md",
+			strings.HasPrefix(name, ".github/"), strings.HasPrefix(name, "dev/policy/"):
+			owner = "product"
+		}
+		index.Files[name] = projectEntry{Mode: "100644", Owner: owner, SHA256: digest(data)}
+	}
+	inventory, err := json.MarshalIndent(index, "", "  ")
+	if err != nil {
+		return err
+	}
+	files[".foundation-files.json"] = append(inventory, '\n')
 	return nil
+}
+
+type projectEntry struct {
+	Mode   string `json:"mode"`
+	Owner  string `json:"owner"`
+	SHA256 string `json:"sha256"`
 }
 
 func projectImports(name string, data []byte, source, target string) ([]byte, error) {
