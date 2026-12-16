@@ -15,7 +15,7 @@ Use go-zero [conf](https://github.com/zeromicro/go-zero/blob/v1.11.0/core/conf/c
 | Profile | Exactly `local`. Both examples and product starters are anonymous. No secret, principal or fixed credential is installed. |
 | ListenOn, Peer.Target | Canonical `127.0.0.1:port`, port 1–65535. Distinct from each other. No wildcard, DNS, registry, proxy or URL. Default API 8080, RPC 8081, reference standalone 8082. |
 | TimeoutMillis | 100–2000 ms. Default API 1000, RPC 500. |
-| Peer.TimeoutMillis | Required for an API with a client. At least 25 ms and at most the parent timeout minus 50 ms. Default 400. Each call reserves 50 ms from the actual remaining deadline too. |
+| Peer.TimeoutMillis | Required for an API with a client. At least 25 ms and at most the parent timeout minus 50 ms. Default 400. Each call reserves 50 ms from the actual [remaining budget](../patterns/research/timeout-budget.md#working-backwards-from-the-deadline) too. |
 | MaxBytes | 256–1048576 inclusive. Default 4096 for the HTTP body or each uncompressed unary message in either direction. Separate HTTP and gRPC header controls. |
 | MaxConcurrent | 1–1024 admitted handlers per process, default 32. Liveness stays available. This is not a TCP connection limit. |
 | Worker | Local profile and IntervalMillis 100–60000, default 1000. One synchronous loop, disposable ticks, no listener. |

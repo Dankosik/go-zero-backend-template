@@ -15,7 +15,7 @@ Priorities express design intent. P0 covers baseline reliability, P1 needs a con
 | Retry with backoff | P0 | Configure the owner of each attempt. Are retries safe, jittered and bounded without multiplying across layers? |
 | Circuit breaker | P0 | Framework configuration. Can an open downstream circuit block an otherwise local replay? |
 | Graceful shutdown | P0 | Framework lifecycle and resource ordering. Can a worker access a closed pool? |
-| Timeout budget | P0 | Shared deadline policy. Does a child call leave time for the parent to persist a result? |
+| [Timeout budget](research/timeout-budget.md) | P0 | Shared deadline policy. Does a child call leave time for the parent to persist a result? |
 | [Dead-letter handling](../../internal/platform/jetstream/README.md) | P0 | Broker configuration and runbook. Can an operator recover an exhausted message before expiry? |
 | Optimistic locking | P1 | Repository example. Is a stale revision rejected without overwriting a winner? |
 | Cursor pagination | P1 | Query and API example. Is order deterministic across ties and concurrent inserts? |
