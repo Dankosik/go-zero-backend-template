@@ -21,6 +21,8 @@ Each command owns `services/S/smoke/C/smoke_test.go`. Edit the tagged `TestSmoke
 
 The driver checks HTTP readiness, liveness and request results, or unary RPC health and the business operation. A dependent API must survive peer loss and recover with the same peer. For a remote operation, a second run uses a controlled peer and a longer local timeout to hold a request across TERM. The probe releases the reply after the listener closes. Workers must log two fresh ticks and a final stop. A single TERM must produce exit 0 within eight seconds without an OOM kill.
 
+During drain the probe waits for a new TCP connection to be refused. A connection can be reset while the listener closes. The probe retries that observation within the original deadline. A reset alone never proves that the listener has stopped. A failed drain reports the last phase without copying response bodies or arbitrary log lines into CI.
+
 ## Recovery
 
 Interactive state and its lock are under `out/local/compose/<key>/`. The key hashes the physical checkout path and command ID. If startup was interrupted, first verify no driver still holds the lock. Remove only that stale, empty `lock` directory. Run `bash dev/smoke.sh down S/C` with the exact ID even if the command has since been removed from the plan. Then run `just up S/C` again.

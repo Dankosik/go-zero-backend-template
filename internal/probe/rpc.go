@@ -45,7 +45,8 @@ func RPC(t *testing.T, check func(context.Context, grpc.ClientConnInterface)) {
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-		waitClosed(t)
+		fmt.Println("SMOKE_WAIT_CLOSED")
+		WaitClosed(t, os.Getenv("SMOKE_ADDR"), 2*time.Second)
 	default:
 		t.Fatal("expected healthy or drain")
 	}

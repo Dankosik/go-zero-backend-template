@@ -85,6 +85,7 @@ func (g group) probe(t *testing.T, bin, id, mode string) {
 		}
 	}()
 	term, pass := false, false
+	phase := "operation"
 	lines := bufio.NewScanner(stdout)
 	for lines.Scan() {
 		line := lines.Text()
@@ -94,7 +95,12 @@ func (g group) probe(t *testing.T, bin, id, mode string) {
 				t.Fatal("unexpected or repeated TERM barrier")
 			}
 			term = true
+			phase = "admission"
 			terminate(t, id)
+		case line == "SMOKE_WAIT_CLOSED":
+			phase = "listener"
+		case line == "SMOKE_FINISH_REQUEST":
+			phase = "in-flight request"
 		case strings.HasPrefix(line, "--- PASS: TestSmoke ("):
 			pass = true
 		case strings.Contains(line, "--- SKIP:"):
@@ -104,7 +110,7 @@ func (g group) probe(t *testing.T, bin, id, mode string) {
 	require(t, lines.Err())
 	err = cmd.Wait()
 	if err != nil || term != (mode == "drain") || !pass {
-		t.Fatalf("%s %s probe failed (%v, TERM=%t, passed=%t)", g.App.ID, mode, err, term, pass)
+		t.Fatalf("%s %s probe failed during %s (%v, TERM=%t, passed=%t)", g.App.ID, mode, phase, err, term, pass)
 	}
 	checkLogs(t, id)
 	t.Logf("%s %s passed", g.App.ID, mode)
