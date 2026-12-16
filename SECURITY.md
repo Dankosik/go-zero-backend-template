@@ -19,7 +19,7 @@ The adopting team owns its domain names, secrets, registry, issuer, policies, is
 
 ## Repository checks
 
-Focused PRs scan changed dependency inputs and selected images. A single verification runner may prepare a fresh Grype snapshot once and copy it to isolated scan directories. Validate the original sync time, database identity and age on every scan. Never restore the snapshot across runs. Only protected main full runs seed public compilation caches. Cold adoption and release workflows stay independent of these caches.
+Focused PRs scan changed dependencies and image build inputs. Changes confined to mounted configuration, Compose or smoke tests exercise runtime behavior without registry transfer or release scans. The runtime result cannot authorize publication. A verification runner may prepare a fresh Grype snapshot once and copy it to isolated scan directories. Validate the original sync time, database identity and age on every scan. Never restore the snapshot across runs. Only protected main full runs seed public compilation and BuildKit caches. Do not include private material in intermediate layers. Cold adoption and release workflows stay independent of these caches.
 
 Every PR profile and main push checks history and the checkout for secrets. Dependency, license and image checks belong to full verification and candidate preparation. The nightly workflow covers changed main revisions and the weekly refresh also checks unchanged source. Inspect the [profile and status](.github/workflows/README.md#profiles) before interpreting a successful result.
 

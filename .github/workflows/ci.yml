@@ -113,12 +113,23 @@ jobs:
           for dir in "$HOME/go-proxy" "$(go env GOCACHE)"; do
             if [[ -d "$dir" ]]; then du -sh "$dir"; fi
           done
+      - name: Look up per-target BuildKit layers
+        id: layers
+        if: ((github.event_name == 'pull_request' || github.event_name == 'merge_group') && (contains(steps.plan.outputs.profile, 'images') || contains(steps.plan.outputs.profile, 'runtime')) && hashFiles('dev/product.sh') != '') || (matrix.part != 'product' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected && steps.plan.outputs.profile == 'full' && hashFiles('dev/product.sh') != '')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bake-cache
+          key: docker-ci-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build/images.lock.json', 'mise.lock', 'go.mod', 'go.sum') }}-${{ hashFiles('build/Dockerfile', 'build/docker-bake.hcl', '.dockerignore', 'internal/**/*.go', 'services/**/cmd/**/*.go', 'services/**/internal/**/*.go') }}
+          restore-keys: docker-ci-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build/images.lock.json', 'mise.lock', 'go.mod', 'go.sum') }}-
+          lookup-only: ${{ steps.plan.outputs.profile == 'full' }}
       - name: Verify the selected profile
         if: needs.nightly.outputs.unchanged != 'true' && (matrix.part != 'product' || hashFiles('dev/product.sh') != '')
         env:
           CI_PROFILE: ${{ steps.plan.outputs.profile }}
           CI_PART: ${{ hashFiles('dev/product.sh') != '' && matrix.part || 'serial' }}
           GH_TOKEN: ${{ matrix.part == 'template' && github.token || '' }}
+          REPO_LAYER_IMPORT: ${{ steps.plan.outputs.profile != 'full' && steps.layers.outputs.cache-matched-key && format('{0}/bake-cache', runner.temp) || '' }}
+          REPO_LAYER_EXPORT: ${{ steps.plan.outputs.profile == 'full' && steps.layers.outputs.cache-primary-key && steps.layers.outputs.cache-hit != 'true' && format('{0}/bake-cache', runner.temp) || '' }}
         run: bash dev/ci.sh hosted
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -164,6 +175,12 @@ jobs:
         with:
           path: ~/.cache/go-build
           key: ${{ steps.compiler.outputs.cache-primary-key }}
+      - name: Save BuildKit layers on verified protected main
+        if: matrix.part != 'product' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected && steps.plan.outputs.profile == 'full' && hashFiles('dev/product.sh') != '' && steps.layers.outputs.cache-primary-key && steps.layers.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bake-cache
+          key: ${{ steps.layers.outputs.cache-primary-key }}
     strategy:
       fail-fast: true
       matrix:
