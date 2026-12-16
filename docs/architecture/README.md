@@ -1,0 +1,89 @@
+# Architecture and ownership
+
+[Project overview](../../README.md) · [Decisions](../decisions/README.md) · [Delivery plan](../roadmap.md)
+
+The product is the path from an empty repository to a maintained backend. A reference service demonstrates that path and gives maintainers a way to break it deliberately in tests.
+
+## Four responsibilities
+
+| Layer | Owns | Delegates |
+| --- | --- | --- |
+| Business services | Use cases, data, transaction boundaries, permissions, public contracts, freshness and the meaning of events | Scheduling, connections, transport plumbing and routine diagnostics |
+| Reusable patterns | Coordination across technologies, including atomic enqueue, replay, deduplication and recovery | Domain decisions and underlying protocols |
+| Technology foundation | go-zero and goctl for service conventions, specialist clients for storage and delivery | Product policy and deployment credentials |
+| Repository infrastructure | Generation, tool versions, local environments, tests, builds, release checks, documentation and upgrades | Runtime domain decisions |
+
+A request enters a go-zero handler, reaches a use case and calls service-owned ports. Adapters implement the ports with configured dependencies. The repository generator assembles this graph ahead of time. The application uses ordinary Go calls.
+
+## Use go-zero first
+
+| Responsibility | First choice | Template responsibility |
+| --- | --- | --- |
+| HTTP | go-zero REST and goctl API generation | Define the public error contract, authorization order, body limits and strict input policy per operation. |
+| RPC | zrpc and goctl RPC scaffolding | Own Protobuf compatibility, deadlines, peer identity, message bounds and response checks. |
+| Configuration and assembly | conf, typed config and ServiceContext | Validate cross-field constraints. Construct only selected resources. Use explicit constructors. |
+| Logging and telemetry | logx, go-zero instrumentation, OpenTelemetry and Prometheus | Select one exporter path per signal, redact sensitive fields and prevent duplicate spans or counters. |
+| Discovery and balancing | go-zero clients with explicit targets or a configured discovery backend | Use simple local addresses by default. Keep a registry optional. |
+| Resilience | go-zero middleware, breaker, rate limits and load shedding | Apply controls at the correct boundary. Keep saved replays independent of an unavailable downstream. |
+| Lifecycle | Framework startup and shutdown facilities | Register resources once. Coordinate the worker, broker, exporter and database shutdown order. |
+
+Use documented options and extension points first. A custom adapter needs a caller, a concrete missing guarantee and a test. Avoid a second HTTP router, configuration language, RPC stack, logger, DI container or scheduler. See [ADR 001](../decisions/001-go-zero.md).
+
+## Repository map
+
+| Path | Owner and rule |
+| --- | --- |
+| [api/](../../api/README.md) | Service-owned HTTP, Protobuf and event contracts. Each contract has one editable source. |
+| [services/](../../services/README.md) | Independent deployables. Each service owns its schema, migrations and private implementation. |
+| [internal/platform/](../../internal/platform/README.md) | Infrastructure integrations and reusable patterns. No application protocols or service imports. |
+| [internal/shared/](../../internal/shared/README.md) | Small domain rules that deliberately evolve together. |
+| [internal/gen/](../../internal/gen/README.md) | Reproducible shared wire bindings. Keep local API types in their service. |
+| [dev/](../../dev/README.md) | Generator inputs, goctl templates, local scripts and developer tasks. |
+| [build/](../../build/README.md) | Shared image construction and runtime contract. |
+| [deploy/](../../deploy/README.md) | Local Compose profiles, dependency setup and optional monitoring assets. |
+| [tests/](../../tests/README.md) | Black-box, infrastructure, recovery and compatibility checks. |
+| [.github/workflows/](../../.github/workflows/README.md) | Hosted checks built from the same commands developers use locally. |
+
+Use one root Go module initially. Each service has a primary executable, optional workers, independent images and a release history. No service imports another service's implementation, reads its tables or migrates its database. Local instances may share a database server with distinct databases and roles. Production placement is an operator decision.
+
+## Service layout
+
+The following is the target for a service that actually needs all these roles. Generate only the applicable parts.
+
+```text
+services/orders/
+├── cmd/
+│   ├── orders/main.go
+│   └── orders-worker/main.go
+├── etc/orders.yaml
+├── internal/
+│   ├── config/
+│   ├── handler/
+│   ├── logic/
+│   ├── svc/
+│   ├── types/
+│   ├── domain/
+│   ├── repository/
+│   ├── clients/
+│   └── consumer/
+├── migrations/
+├── service.profile
+└── README.md
+```
+
+| Path | Role |
+| --- | --- |
+| `cmd`, `etc`, `config` | Select a process, load settings, validate prerequisites and start the framework. Configuration examples contain no real credentials. |
+| `svc` | Compose ServiceContext and inject the dependencies each operation actually needs. Keep infrastructure clients at the edge. |
+| `handler`, `types` | Translate the wire format, authenticate, validate request shape and return public errors. |
+| `logic` | Coordinate a use case, including authorization for the action, transaction scope and dependency failure policy. |
+| `domain` | Extract invariants when they have independent meaning or multiple entry points. Simple operations can stay in logic. |
+| `repository`, `migrations` | Persist owned state and enforce database constraints. Keep transaction-bound writes on one handle. |
+| `clients` | Convert peer responses into local values and check that each reply belongs to the request. |
+| `consumer` | Decode an event and call the same business rules through the Inbox boundary. |
+
+Avoid passing an entire ServiceContext into domain code. A service may use go-zero directly in its adapters. The [generator contract](../../dev/README.md) distinguishes editable scaffolds from regenerated outputs.
+
+## Complete means usable
+
+A capability ships with its configuration, dependency rules, ownership, examples, migration and access needs, telemetry, tests, shutdown behavior and recovery instructions. Removing it must remove its startup requirements. Every guarantee names the component that repairs a failure. No cloud provider, Kubernetes cluster or particular production topology is mandatory.

@@ -1,0 +1,30 @@
+# Capability catalog
+
+[Architecture](../../docs/architecture/README.md) · [Pattern priorities](../../docs/patterns/README.md) · [Service profiles](../../dev/README.md)
+
+A capability is a selectable unit of behavior. It may be a framework configuration, a small Go package or a worked example. These names describe planned responsibilities. They do not imply that a package already exists or that each row needs a separate library.
+
+| Capability | Delivers | The service decides |
+| --- | --- | --- |
+| [postgres](postgres/README.md) | pgx pool, verified connections, migration conventions, transaction ownership and probes | Schema, queries, lock policy and atomic boundary |
+| [redis](redis/README.md) | go-redis client, connection limits, key isolation and diagnostics | Whether to use Redis and which operations tolerate retries |
+| [cache](cache/README.md) | Cache-aside, expiry, miss coalescing and bounded fallback | Freshness, keys, invalidation and authoritative reads |
+| [jetstream](jetstream/README.md) | NATS connections, stored publication, durable subscriptions and recovery signals | Subjects, consumers, ordering requirements and retention objectives |
+| [outbox](outbox/README.md) | Durable publication intent in a PostgreSQL transaction, relay and redrive | Which state transition creates an event and its immutable contents |
+| [inbox](inbox/README.md) | Deduplication of local effects, commit and acknowledgement sequence | Consumer identity and the mutation to apply |
+| [idempotency](idempotency/README.md) | Replay records, conflict handling and uncertain outcome recovery | Key scope, semantic equality, lifetime and terminal outcomes |
+| [jobs](jobs/README.md) | River job execution, delayed work, retries and recovery | Work type, deadlines, external effects and safe repetition |
+| [identity](identity/README.md) | Verified principals and service identity | Authorization for the requested resource and action |
+| [observability](observability/README.md) | Trace propagation, approved fields and common dashboards | Business events, service objectives and business metrics |
+| [testkit](testkit/README.md) | Reusable contract checks and disposable resource setup | Business assertions and expected failure side effects |
+
+## Composition rules
+
+* A stateless HTTP service can run with only its framework and configuration. An RPC client does not imply a local RPC server.
+* Cache-aside selects Redis. Redis alone implies no cache policy. An optional cache must not become a required write dependency.
+* Durable jobs select PostgreSQL and River. A periodic poll can use a simple bounded loop.
+* The reference Outbox selects PostgreSQL, River and a relay with JetStream access. The API process can commit intent while the broker is offline.
+* The reference Inbox selects a durable JetStream subscription and the consuming service's PostgreSQL database. Select Outbox as well only for durable follow-up events.
+* A process gets one pool per database, one lifecycle owner for each connection and one telemetry pipeline. A module requesting an existing resource reuses it.
+
+Every module definition should document its selected dependencies, generated files, required settings, owned data, health policy, shutdown sequence, failure tests and removal path. A change to a default must explain how deployed projects receive it.

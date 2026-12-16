@@ -1,0 +1,33 @@
+# Pattern catalog
+
+[Architecture](../architecture/README.md) · [Roadmap](../roadmap.md) · [Reference workflow](../../services/README.md)
+
+Choose the smallest delivery form that teaches and enforces the guarantee. Configure a mature mechanism first. Use a package for repeated coordination. Use a worked service example when the essential decision is a business rule.
+
+Priorities express design intent. P0 covers baseline reliability, P1 needs a concrete use case, and P2 needs evidence that the extra architecture pays for itself. No row is a claim of implementation.
+
+| Pattern | Priority | Delivery form and acceptance question |
+| --- | --- | --- |
+| [Transactional Outbox](../../internal/platform/outbox/README.md) | P0 | Package. Can a committed change lose its publication obligation? |
+| [Transactional Inbox](../../internal/platform/inbox/README.md) | P0 | Package. Can redelivery repeat a local effect after a lost ACK? |
+| [Request idempotency](../../internal/platform/idempotency/README.md) | P0 | Shared mechanics and service policy. Does an uncertain request recover its original result? |
+| [Cache-aside](../../internal/platform/cache/README.md) | P0 | Package and Catalog example. Are stale reads and fallback load bounded? |
+| Retry with backoff | P0 | Configure the owner of each attempt. Are retries safe, jittered and bounded without multiplying across layers? |
+| Circuit breaker | P0 | Framework configuration. Can an open downstream circuit block an otherwise local replay? |
+| Graceful shutdown | P0 | Framework lifecycle and resource ordering. Can a worker access a closed pool? |
+| Timeout budget | P0 | Shared deadline policy. Does a child call leave time for the parent to persist a result? |
+| [Dead-letter handling](../../internal/platform/jetstream/README.md) | P0 | Broker configuration and runbook. Can an operator recover an exhausted message before expiry? |
+| Optimistic locking | P1 | Repository example. Is a stale revision rejected without overwriting a winner? |
+| Cursor pagination | P1 | Query and API example. Is order deterministic across ties and concurrent inserts? |
+| Bulkhead | P1 | Framework limits and separate pools or queues. Can one workload exhaust unrelated capacity? |
+| Request coalescing | P1 | Cache policy. Can concurrent misses share work safely across cancellation and authorization scopes? |
+| Distributed lock | P1 | Worked example if local constraints cannot coordinate ownership. Can a stale holder still write after lease expiry? |
+| Saga choreography | P1 | Shop example. Can a failed payment release exactly the matching reservation? |
+| Saga orchestration | P2 | Alternative example. Can a coordinator restart and resume compensation from durable state? |
+| CQRS | P2 | Separate projection example. Can a reader detect lag and rebuild safely? |
+| Event sourcing | P2 | Dedicated model. Can historical events reconstruct state through schema evolution? |
+| Change data capture | P2 | Alternative relay. Can operations recover offsets and bound retained database logs? |
+| Multi-tenancy | P2 | Isolation profile. Do reused connections, caches, events and jobs preserve tenant boundaries? |
+| Feature flags | P2 | Release policy. Is there a safe default, rollout owner, rollback and removal date? |
+
+A shop demonstration of one approach does not require every generated product to adopt it. Revisit extraction only when two callers share the same invariant and recovery semantics.

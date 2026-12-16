@@ -1,0 +1,42 @@
+# Verification plan
+
+[Service scenarios](../services/README.md) · [CI design](../.github/workflows/README.md) · [Operations](../docs/operations/README.md)
+
+A guarantee needs a failure that would expose a bad implementation and a positive control that still works. Verify persisted state and what the next caller observes. A successful status alone cannot prove reliable delivery.
+
+## Test ownership
+
+| Location | Scope | Example |
+| --- | --- | --- |
+| Beside the Go package | Business rules, adapters, deterministic clocks, concurrency and leak checks | A changed price prevents a new write. A saved draft replays independently. |
+| `tests/contract` | Mounted HTTP, loopback RPC and event compatibility | Authorization precedence, malformed input, cancellation, limits and stable problem codes. |
+| `tests/integration` | Actual database, broker and cache behavior | Simultaneous inserts, non-owner role denial, cache timeout and broker confirmation. |
+| `tests/e2e` | Interactions between independent images | A confirmed order produces one durable notification request. |
+| `tests/resilience` | Fault injection and recovery | Stop a process after commit but before ACK. Restart and inspect the ledger. |
+| `tests/compatibility` | Release transitions and rollback | Read old persisted jobs and events through a mixed-version deployment. |
+
+Use [testkit](../internal/platform/testkit/README.md) for shared fixtures and assertions. Keep each service's decisive invariants with that service. Per-package unit tests must run without Docker. Name filters, skipped dependencies and build tags must be visible in results.
+
+## Minimum failure matrix
+
+| Intervention | Evidence to inspect |
+| --- | --- |
+| Reject an unauthorized malformed request | No business code runs and no prior result is exposed. Verify rejection before reading an announced body. |
+| Send duplicate JSON keys, unknown fields, a second document or an oversized chunked body | Stable error and zero side effects. Include a valid request exactly at the limit. |
+| Fail Catalog repeatedly and replay a saved draft | Replay still reaches the local lookup. New orders fail within the dependency budget. |
+| Race two equal requests and a conflicting request | One draft and one publication obligation. Equal requests recover the original result. Conflicting input never replaces it. |
+| Drop the commit reply after a real write | Retry with the same key recovers committed state. Also test a confirmed rollback. |
+| Roll back the producer or fail enqueue | Neither draft nor job survives. With a successful commit and offline broker both survive. |
+| Stop the relay after PubAck and before completion | Retry with the same event ID. Verify a duplicate beyond the broker window still applies once locally. |
+| Crash a consumer before commit, then after commit before ACK | First case rolls back and applies on retry. Second case skips the already committed effect. |
+| Exhaust retries on a malformed message | A visible recoverable record survives and authorized redrive keeps the original identity. |
+| Lose a provider response after successful payment | Resolve through the existing provider reference. No second charge and no premature stock release. |
+| Pause Redis or the telemetry collector | Bound waiting, preserve authoritative outcomes and recover after restart. |
+| Send synthetic secret markers through failures | No raw marker in logs, traces, metrics, problem responses or uploaded evidence. |
+| Drain a process with active work | Stop admission first, join or leave work recoverable, then release dependencies. |
+
+## Developer and release checks
+
+The intended `just check` is fast and local. `just test` exercises selected packages. `just integration`, `just e2e` and `just resilience` own increasingly broad behavior. The full `just pr` runs on a known base with independent image, compatibility and starter checks. Record the concrete checks once implemented.
+
+Create a clean product and exercise the real generated binary. Add a component after editing business code. Repeat the operation, force a conflict and verify that failed updates leave the original checkout untouched. Ensure removed modules leave no runtime prerequisite and a product contains no demo-only service, fixture or credential.

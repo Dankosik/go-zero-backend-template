@@ -1,0 +1,42 @@
+# Operations and recovery
+
+[Environment profiles](../../deploy/README.md) · [Security](../../SECURITY.md) · [Failure matrix](../../tests/README.md)
+
+This is the operational contract for future implementations. Record actual commands, alert thresholds, service owners and restoration measurements when each module ships.
+
+## Signals and dashboards
+
+Use optional OpenTelemetry collection. Export metrics to Prometheus, traces to Tempo and structured logs to Loki for exploration in Grafana. Confirm the selected exporter path for each signal and test correlations end to end.
+
+| Dashboard | Questions it must answer |
+| --- | --- |
+| Services overview | Which build is serving, which replicas are ready and what is failing? |
+| HTTP | How do request rate, latency, failures, overload and cancellations change by route? |
+| RPC | Which peer and operation consume the budget or return errors? |
+| PostgreSQL | Are pool waits, saturation, query time or transaction age growing? |
+| Redis | Are misses, errors, fallback load and latency changing independently? |
+| JetStream | Which consumer is behind, redelivering or approaching retention limits? |
+| Outbox | How old is the oldest unsent event? Which jobs have exhausted attempts? |
+| Inbox | Are duplicates, rejected payloads or transaction failures rising? |
+| Jobs | Which queues are delayed, retrying, discarded or running too long? |
+| Go runtime | Are memory, goroutines or garbage collection costs growing? |
+
+Queue depth alone cannot tell an operator whether an old message is stuck. Define service-specific age objectives, remaining capacity and escalation ownership. Never put event IDs, order IDs, user IDs or raw errors into metric labels.
+
+## Lifecycle
+
+Start only after validating required settings. Acquire and register resources incrementally. Unwind partial startup. Liveness answers whether the process can run. Readiness answers whether it can honor the advertised operation. An optional cache outage must not block a healthy authoritative path. A dead worker must not appear ready because its admin port responds.
+
+On shutdown, withdraw readiness, stop accepting new requests and pulls, drain in-flight work within one shared budget, then close clients, flush telemetry and release pools. Do not close a resource underneath a running handler. Leave unfinished durable work eligible for recovery and report deadline exhaustion.
+
+## Incident decisions
+
+| Symptom | First action | Safe recovery condition |
+| --- | --- | --- |
+| Publication backlog grows | Check broker reachability, stream limits, worker health and oldest job. Limit new obligations before storage fills. | Resume with original IDs, verify backlog age falls and reconcile exhausted jobs. |
+| Maximum delivery attempts reached | Locate the retained payload or quarantine copy before expiry. Identify the failing schema or handler. | Repair and redrive under the original logical consumer. Verify ledger and downstream effects. |
+| Payment result unknown | Find the provider operation by stable identity. Keep stock reserved while the outcome is unresolved. | Record a verified result and issue the appropriate next event exactly once in local state. |
+| Cache outage | Bound origin concurrency, bypass cache where safe and monitor dependency pressure. | Restore gradually and verify keys, freshness, latency and error rates. |
+| Broken deployment | Stop the rollout and preserve backlog, images, migration records and evidence. | Roll back only to a binary able to honor current writes and pending events. |
+
+Restore data, deduplication ledgers and publication obligations consistently. A restored consumer can receive messages whose effects already occurred. Reconcile external effects before permitting replay. Rehearse a restore and record recovery time and data-loss bounds before claiming a production objective.
