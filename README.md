@@ -2,7 +2,7 @@
 
 Build and run independent go-zero services in one Go module. Start with a local HTTP operation, call a typed RPC peer or create a product without reference services.
 
-**Working today** — local REST, unary zrpc, service scaffolding, pinned generation and offline business logic. The [roadmap](docs/roadmap.md) separates this foundation from planned persistence, identity, images, CI and deployment. Use only on an isolated development machine.
+**Working today** — local REST, unary zrpc, service scaffolding, pinned generation, independent images and [repository verification](tests/repository.md). The [roadmap](docs/roadmap.md) separates these stateless services from planned persistence, identity and delivery. Keep anonymous operations on an isolated development machine.
 
 ## First request
 
@@ -63,20 +63,32 @@ GitHub's **Use this template** copies the entire reference checkout, including t
 
 ```sh
 mise trust
-mise install
+mise install --locked
 mise exec -- just tools
 mise exec -- just verify-tools
 mise exec -- just new-project example.org/measure ../measure
 cd ../measure
 mise trust
-mise install
+mise install --locked
 mise exec -- just tools
-mise exec -- just add-service maths rpc
-mise exec -- just add-service calc api --rpc-client=maths
+mise exec -- just add-service solo api
 mise exec -- just foundation
+go run ./services/solo/cmd/solo
 ```
 
-The new project includes its own guide, build inputs, tests and provenance. Run `just run maths` and `just run calc` in separate terminals with mise active. The starter API takes the same double request on port 8080.
+The new project includes its own guide, build inputs, workflows, tests and provenance. Send the first request above to port 8080. No database, broker or other service is required. Add an RPC peer or a worker later using the [product guide](dev/templates/product.md).
+
+## Check a service image
+
+With the locked tools active and a local Docker daemon, run these tasks in the new product.
+
+```sh
+just list-targets --json
+just build solo
+just smoke solo
+```
+
+The [smoke check](deploy/README.md) builds a non-root image, exercises real requests on a private loopback network and verifies termination. From this template checkout use `just smoke standalone` or `just smoke quotes`. See [the full PR gate](.github/workflows/README.md) and [offline candidates](docs/operations/release.md). No registry credentials or production deployment are included.
 
 ## Product direction
 
@@ -86,7 +98,7 @@ There are two outputs at different stages.
 
 | Output | What the developer gets |
 | --- | --- |
-| **Clean product** | A chosen module path, local profiles, service scaffolding, generators, checks and source metadata. No sample shop or credentials. Infrastructure integrations and image builds are planned. |
+| **Clean product** | A chosen module path, local profiles, service scaffolding, generators, checks, images and source metadata. No sample shop or credentials. Durable integrations are planned. |
 | **Reference system** | Today the standalone calculation and quote pair demonstrate local and remote behavior. The [shop](services/README.md) is a later milestone. |
 
 ## Start with a decision
@@ -109,4 +121,4 @@ There are two outputs at different stages.
 
 ## Next milestone
 
-Build a non-root image from an independent generated command and run the same checks from a clean checkout in CI. Then prove the transactional producer and consumer path against real infrastructure.
+Add owned PostgreSQL roles, migrations and optional cache behavior before introducing transactional publication and redelivery.

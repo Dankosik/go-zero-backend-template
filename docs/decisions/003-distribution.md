@@ -6,7 +6,7 @@
 
 Start with a single Go module and independent service commands. Keep infrastructure code under `internal/platform`. Use the source repository to demonstrate the complete shop. Generate a clean product with its own module path and selected capabilities. Preserve the MIT notice and record the source revision.
 
-The demonstration must use the same generator and integration paths offered to adopters. A generated product must build and pass CI without shop data, a checkout of the source template or a running generator.
+The demonstration must use the same generator and integration paths offered to adopters. A generated product must build and pass CI without shop data, a checkout of the source template or a running generator. Its own pinned tools run during verification of generated outputs. [ADR 009](009-repository.md) separates template adoption checks from product checks and preserves the distribution inventory for future upgrades.
 
 ## Distribution trade-offs
 

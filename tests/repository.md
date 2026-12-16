@@ -1,0 +1,27 @@
+# Repository acceptance
+
+Run the [developer checks](../docs/development/README.md) on a clean checkout. [Foundation](foundation.md) records the earlier local validation. The repository gate adds the following requirements.
+
+| Question | Positive observation | Failure that must remain visible |
+| --- | --- | --- |
+| What did Go build? | `just list-targets --json` and named files under `out/bin` and `out/linux`. Both tools and all processes link | Missing profile, hidden or disabled command, missing function main, nested module, case drift, wrong peer, shared output name or an embedded credential |
+| Is the distribution independent? | `just verify-product` exports a new module with a single HTTP operation, its own workflow and tool inputs, then a separate worker product | Source checkout, global tool, workspace, local replacement, reference path, service identity or missing dotfile required by the product |
+| Can a user edit it? | `TestAdopt` restores missing bindings and extends HTTP and RPC after an edit | Overwriting customized logic, partially applied conflicts, missing secondary role or a worker that never ticks |
+| Are contracts still usable? | [Compatibility](compatibility/README.md) checks Buf FILE and mixed process pairs with an additive successor | Last schema removed, unknown source, invalid field evolution, broken operation or rollback |
+| Is the image real? | [Image tests](../deploy/README.md) pull by manifest and use the actual executable and its health and business protocols | Wrong identity, root process, replaced binary, missing configuration, stale readiness, failed drain, killed worker or orphaned test resources |
+| Is the scan complete? | The [security policy](../SECURITY.md) records tool versions, inventory, sources, database age and accepted risk | Missing or stale database, unparsed result, hidden finding, stale exception or secret in history or evidence |
+| Can another machine verify it? | [Candidate verification](../docs/operations/release.md) checks the stored graph and restores it through two local registries | New build in place of saved content, wrong key, changed manifest, conflicting version, corrupt checksum or missing target |
+
+## Reproduce a failure
+
+Identify the tested commit, base, run and attempt from the CI report. Use a disposable checkout of that commit, including the original merge commit for a PR. Verify both parents before repeating the comparison. An unavailable merge ref cannot be reconstructed by checking out the contributor head alone.
+
+Run `just verify-source BASE_SHA` for the source and contract stages. Use `just audit-tools` before the stand-alone `just security` and `just verify-images` commands. Use `just smoke S/C` for interactive debugging of one group. For the entire gate use `just pr BASE_SHA`. Each separate run creates a new report. A successful focused check cannot fill in a failed full run.
+
+The attempt lock is `out/.checking`. On abrupt interruption, confirm there is no active driver before removing this empty directory. Inspect [container recovery](../deploy/README.md#recovery) before restarting on a persistent host. Previous outputs are moved under `out/previous.*`. Preserve any candidate needed for recovery before deleting your own old runs.
+
+## Evidence boundaries
+
+The 16 December 2026 development runs exercised a clean module with three services and two repository tools, the independent API product, loopback RPC recovery, termination with active work and a separate worker. The local Docker host was macOS arm64 with Linux amd64 emulation. The executable hashes extracted from the three template images matched the separately linked Linux binaries. Renaming the container test caused the harness to reject the empty selection. A missing service profile, a command disabled by build constraints and a private embedded asset each failed their own check. The [PR and main checks](https://github.com/Dankosik/go-zero-backend-template/actions/workflows/ci.yml) report hosted results per revision.
+
+A status on a merge commit covers that tree. A main push is checked again after a squash merge. Local Docker Desktop or OrbStack runs can exercise the same workflow under emulation. Native Linux amd64 and actual branch protection must be checked on the hosting platform. A copied project needs its own hosted configuration. The adjacent-version tests use fixtures. Durable state, deployments, real signing authority and recovery against live providers have no coverage here.

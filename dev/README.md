@@ -43,16 +43,21 @@ All services render before [publication](generator/publish.go). Existing generat
 | --- | --- |
 | `dev/templates` | Small goctl overrides and project assets needed for layout, trusted defaults and selected capabilities. |
 | `dev/generator` | Resolve inputs, validate dependencies, stage output and present diffs. Use existing tools for protocol generation. |
-| `dev/scripts` (planned) | Local orchestration that spans tools, such as disposable stacks, compatibility matrices and update previews. |
+| [dev/repo](repo) and [profile](internal/profile) | Discover and link commands. Select the Go package files and embedded assets required by each Linux target. |
+| [dev/ci.sh](ci.sh) and [verification](verify.py) | Bind the event, tested revision and named results to a single attempt. Run source, product, security, image and handoff checks. |
 | `service.profile` in a service | Declare the service kind, selected components, peers and commands. Never store credentials here. |
 | Root `justfile` and `mise.toml` | Expose stable commands and tool versions used by developers and CI. |
 
 ## File ownership
 
 * **Regenerated.** Route registration, transport types, server dispatch and shared bindings come from their contracts. Never modify generated output by hand. `just check` compares the files with a fresh render.
-* **Scaffolded once.** Entrypoints, handlers, logic, service context and configuration can acquire product edits. Preserve them on regeneration. Check actual ownership against the pinned goctl release.
+* **Scaffolded once.** Entrypoints, handlers, logic, service context, configuration and black-box probes can acquire product edits. Preserve them on regeneration. Check actual ownership against the pinned goctl release.
 * **Service-owned.** Business rules, migrations, tests and external adapters always require deliberate product changes.
 * **Template-owned.** Build files, workflows, scripts and standard module integration arrive as reviewable versioned changes. Never overwrite local changes silently.
+
+The [distribution list](generator/project.go) selects committed files and packages, rewrites Go imports and replaces the template policy with the product policy. Include new shared inputs here and exercise their installed behavior. The versioned `.foundation-files.json` records hashes of the initial distribution. User edits after adoption are expected. The template's adoption runner and its service fixtures stay outside the product.
+
+Update [mise.toml](../mise.toml), regenerate [mise.lock](../mise.lock) with `mise lock --platform linux-x64,macos-arm64` and review all checksums. The goctl snapshots in [tools/goctl](tools/goctl) are the module and sums of the separate tool build. To update them, initialize an empty temporary module named `tools.local/goctl-build`, select goctl and the reviewed x/net and OTel module overrides with `go get`, then run `go mod download` and `go mod verify`. Copy both manifests to their .in paths, align [tool verification](generator/main.go), [tools.sh](tools.sh) and [build inspection](verify.py), regenerate and run a full gate. Verify the pinned Docker plugin checksums against upstream releases when changing the versions in tools.sh.
 
 ## Compose a service
 

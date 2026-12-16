@@ -55,6 +55,8 @@ Use documented options and extension points first. A custom adapter needs a call
 | [tests/](../../tests/README.md) | Black-box, infrastructure, recovery and compatibility checks. |
 | [.github/workflows/](../../.github/workflows/README.md) | Hosted checks built from the same commands developers use locally. |
 
+[ADR 009](../decisions/009-repository.md) defines the build boundary. Each command owns an independent image and an editable black-box test under `services/<service>/smoke/<command>`. Probes may use shared test support and public bindings. They cannot import the implementation they exercise. A service may have several commands. Repository tools build in a separate namespace and never become deployed processes.
+
 Use one root Go module initially. Each service has a primary executable, optional workers, independent images and a release history. No service imports another service's implementation, reads its tables or migrates its database. Local instances may share a database server with distinct databases and roles. Production placement is an operator decision.
 
 ## Service layout

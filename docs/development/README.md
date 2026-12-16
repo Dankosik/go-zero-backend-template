@@ -10,13 +10,13 @@ Review the tool list before trusting this directory.
 
 ```sh
 mise trust
-mise install
+mise install --locked
 just tools
 just verify-tools
 just check
 ```
 
-See the [pins and generation policy](../../dev/README.md). Run commands from the module root. The generator and the service commands are independent. Avoid running multiple generators against the same checkout.
+See the [pins and generation policy](../../dev/README.md). Run commands from the module root. If unrelated global mise tools interfere with the lock, set `MISE_CONFIG_DIR` to an empty directory in your session before installing. Put the paths printed by `mise bin-paths` before system tools. Avoid running multiple generators against the same checkout.
 
 ## Create and extend a product
 
@@ -101,9 +101,28 @@ Run `just generate`. Implement the new method in `services/maths/internal/logic/
 
 `just fmt` formats Go files. `just build` builds all packages, `just test` runs uncached ordinary tests and `just check` adds tool, formatting, dependency, schema, regeneration, import and vet checks. `just foundation` adds the race detector and the template's [tagged subprocess suites](../../tests/foundation.md) when present. Generated products have their own tests. Review the changes to contracts, profiles, generated files and editable scaffolds together.
 
+## Verify a change
+
+Use `just list-targets` for service/command IDs. `just build S` and `just run S` select the primary command S/S. For another role use its full ID. The native output is `out/bin/S/C/app`. The two repository tools live under `out/bin/_tools/dev`. Use `just test S` to test a specific service. A new process must be a complete Go package in `services/S/cmd/C` with a readable `services/S/etc/C.yaml` and a [probe](../../deploy/README.md). For an extra worker add `{"kind":"worker"}` in `services/S/smoke/C/case.json`. Its command name may contain internal hyphens. Keep the primary profile generator-owned.
+
+Use `just doctor`, `just doctor image` or, after `just audit-tools`, `just doctor release`. The full gate needs Python 3.11+, Bash, Git, curl, a race-capable C compiler, a local Docker daemon with Buildx and Compose, network access to public dependencies and several GB of temporary storage. Linux amd64 installs checked CLI plugins in an isolated configuration. No GitHub token is required locally.
+
+On a clean checkout with full history use a distinct full baseline commit. To reproduce a GitHub pull request, use its exact merge SHA as HEAD and the event's base SHA. Pass that base to each command below.
+
+```sh
+just verify-source "$BASE_SHA"
+just contracts "$BASE_SHA"
+just audit-tools
+just security
+just verify-images
+just pr "$BASE_SHA"
+```
+
+The last command runs the complete gate. On an initial root commit use `just bootstrap`. The source template also has `just verify-product`. Use `just image S/C`, `just smoke S/C` and `just up S/C` for local iteration without a release. See the [CI policy](../../.github/workflows/README.md), [recovery instructions](../../tests/repository.md) and [candidate guide](../operations/release.md).
+
 ## Future commands
 
-The remaining examples describe later stages. Infrastructure selection, add-component, Compose orchestration, the hosted PR gate and an upgrade engine are still planned.
+The remaining examples describe later stages. Infrastructure selection, add-component, durable integration tests and an upgrade engine are still planned.
 
 ### Start a product with infrastructure
 
