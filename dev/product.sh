@@ -3,6 +3,8 @@ set -euo pipefail
 
 if [[ ${1:-} != --isolated ]]; then
   report=${1:?expected an absolute report directory}
+  scope=${2:-full}
+  case "$scope" in full|export|worker|both) ;; *) exit 2 ;; esac
   [[ $report == /* && -d $report && ! -e $report/product.json && ! -L $report/product.json ]]
   changes=$(git status --porcelain --untracked-files=all)
   [[ $(cat dev/policy/mode) == template && -z $changes ]]
@@ -30,16 +32,18 @@ if [[ ${1:-} != --isolated ]]; then
     cd "$stage"
     env -i HOME="$stage/home" TMPDIR="$stage/tmp" PATH="$stage/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
       DOCKER_HOST="$socket" DOCKER_CONFIG="$stage/docker" GOENV=off GOWORK=off GOTOOLCHAIN=local \
-      GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 bash check.sh --isolated "$revision" "$source_root"
+      GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 REPO_GRYPE_SEED="${REPO_GRYPE_SEED:-}" \
+      bash check.sh --isolated "$revision" "$source_root" "$scope"
   )
   [[ $(git rev-parse HEAD) == "$revision" ]]
-  cp "$stage/product.json" "$report/product.json"
+  if [[ $scope == full ]]; then cp "$stage/product.json" "$report/product.json"; fi
   exit 0
 fi
 
 stage=$PWD
 revision=${2:?expected template commit}
 source_root=${3:?expected template path}
+scope=${4:?expected verification scope}
 builder=$(awk '$1=="FROM" && $2=="--platform=$BUILDPLATFORM" {print $3}' measure/build/Dockerfile)
 [[ $builder =~ ^golang:[^@]+@sha256:[a-f0-9]{64}$ ]]
 generation_image=$builder
@@ -137,6 +141,11 @@ plain() (
     go mod verify
     go mod tidy -diff
   '
+  if [[ $scope == export ]]; then
+    mkdir "$stage/clock"
+    git -C "$stage/events" archive HEAD | tar -xf - -C "$stage/clock"
+    args+=(--mount "type=bind,src=$stage/clock,dst=/clock,readonly")
+  fi
   docker run "${args[@]}" --pull never --network none -v "$volume:/go/pkg/mod:ro" -e GOPROXY=off \
     "$builder" bash -euo pipefail -c '
       [[ ! -e .git && ! -e .tools && ! -e .env ]]
@@ -156,6 +165,24 @@ plain() (
       timer=$!
       wait "$pid"
       kill "$timer"
+      if [[ -d /clock ]]; then
+        cd /clock
+        go build -mod=readonly -o /tmp/worker ./services/clock/cmd/clock
+        go test -mod=readonly -tags=smoke -c -o /tmp/probe-worker ./services/clock/smoke/clock
+        /tmp/worker >/tmp/events 2>&1 &
+        pid=$!
+        for ((i=0;i<100;i++)); do
+          if [[ $(grep -c "worker tick" /tmp/events || true) -ge 2 ]]; then break; fi
+          sleep 0.1
+        done
+        kill -TERM "$pid"
+        (sleep 8; kill -KILL "$pid") &
+        timer=$!
+        wait "$pid"
+        kill "$timer"
+        SMOKE_MODE=stopped /tmp/probe-worker -test.v -test.run "^TestSmoke$" </tmp/events | tee /tmp/result
+        grep -q "^--- PASS: TestSmoke " /tmp/result
+      fi
     '
 )
 
@@ -169,19 +196,22 @@ fi
 find "$stage/seed" -type d -exec chmod u+w {} +
 rm -r -- "$stage/seed"
 cd "$stage/measure"
-plain
+if [[ $scope != worker ]]; then plain; fi
+if [[ $scope == export ]]; then exit 0; fi
 mise trust
 mise install --locked
 paths=$(mise bin-paths | paste -sd: -)
 export PATH="$paths:$PATH"
-just bootstrap
-tested=$(git rev-parse HEAD)
-jq -e --arg tested "$tested" '
-  .status=="pass" and .tested==$tested and
-  .phases==["plain","source","contracts","security","images"] and (.tests|length)>0
-' out/reports/checks.json >/dev/null
-jq -e '[.targets[].id]==["meter/meter"]' out/reports/plan.json >/dev/null
-cp out/reports/images/meter/meter/image.json "$stage/meter.json"
+if [[ $scope == full ]]; then
+  just bootstrap
+  tested=$(git rev-parse HEAD)
+  jq -e --arg tested "$tested" '
+    .status=="pass" and .tested==$tested and
+    .phases==["plain","source","contracts","security","images"] and (.tests|length)>0
+  ' out/reports/checks.json >/dev/null
+  jq -e '[.targets[].id]==["meter/meter"]' out/reports/plan.json >/dev/null
+  cp out/reports/images/meter/meter/image.json "$stage/meter.json"
+fi
 
 cd "$stage/events"
 mise trust
@@ -191,6 +221,7 @@ mkdir "$stage/worker" "$REPO_SCRATCH"
 go run ./dev/repo list --json >"$stage/worker/plan.json"
 jq -e '[.targets[].id]==["clock/clock"]' "$stage/worker/plan.json" >/dev/null
 bash dev/images.sh verify "$stage/worker"
+if [[ $scope != full ]]; then exit 0; fi
 worker=$(git rev-parse HEAD)
 jq -es --arg revision "$revision" --arg tested "$tested" --arg worker "$worker" --arg image "$generation_image" '
   select(length==3) | .[0] as $api | .[1] as $job | .[2] as $probe |

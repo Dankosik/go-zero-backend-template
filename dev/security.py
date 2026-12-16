@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import traceback
 import zipfile
@@ -380,12 +381,25 @@ def grype(report, scratch, native, reference, name):
                GRYPE_CHECK_FOR_APP_UPDATE="false")
     receipt = scratch / "grype-database.json"
     if not receipt.exists():
+        start = time.monotonic()
         require(not cache.exists(), "unexpected Grype cache before synchronization")
-        print("Downloading Grype database", flush=True)
-        command("grype", "db", "update", env=env | dict(GRYPE_DB_REQUIRE_UPDATE_CHECK="true"))
+        seed = Path(os.environ.get("REPO_GRYPE_SEED") or scratch / "database")
+        if seed.exists():
+            print("Copying this runner's Grype database", flush=True)
+            shutil.copytree(seed / "grype", cache)
+            shutil.copyfile(seed / receipt.name, receipt)
+        else:
+            print("Downloading Grype database", flush=True)
+            command("grype", "db", "update", env=env | dict(GRYPE_DB_REQUIRE_UPDATE_CHECK="true"))
         snapshot = json.loads(output("grype", "db", "status", "-o", "json", env=env))
         require(snapshot["valid"] is True, "invalid Grype database")
-        write(receipt, dict(synced=now().isoformat(), source=snapshot["from"]))
+        if not receipt.exists():
+            write(receipt, dict(synced=now().isoformat(), source=snapshot["from"]))
+            seed.mkdir(mode=0o700)
+            shutil.copytree(cache, seed / "grype")
+            shutil.copyfile(receipt, seed / receipt.name)
+        require(snapshot["from"] == read(receipt)["source"], "different Grype snapshot")
+        print(f"Grype database ready in {time.monotonic() - start:.1f}s", flush=True)
     snapshot = read(receipt)
     fresh(snapshot["synced"], 6)
     result = json.loads(output("grype", "sbom:" + str(native), "-o", "json",
