@@ -14,7 +14,7 @@ Priorities express design intent. P0 covers baseline reliability, P1 needs a con
 | [Cache-aside](../../internal/platform/cache/README.md) | P0 | Package and Catalog example. Are stale reads and fallback load bounded? |
 | Retry with backoff | P0 | Configure the owner of each attempt. Are retries safe, jittered and bounded without multiplying across layers? |
 | Circuit breaker | P0 | Framework configuration. Can an open downstream circuit block an otherwise local replay? |
-| Graceful shutdown | P0 | Framework lifecycle and resource ordering. Can a worker access a closed pool? |
+| [Graceful shutdown](research/graceful-shutdown.md) | P0 | Framework lifecycle and resource ordering. Can a replica leave unfinished work recoverable and keep dependencies open until their last use? |
 | Timeout budget | P0 | Shared deadline policy. Does a child call leave time for the parent to persist a result? |
 | [Dead-letter handling](../../internal/platform/jetstream/README.md) | P0 | Broker configuration and runbook. Can an operator recover an exhausted message before expiry? |
 | Optimistic locking | P1 | Repository example. Is a stale revision rejected without overwriting a winner? |
