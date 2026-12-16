@@ -17,6 +17,7 @@ ARG COMMAND
 RUN --network=none --mount=type=cache,target=/root/.cache/go-build,sharing=locked \
     GOPROXY=off CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" \
     go build -mod=readonly -pgo=off -trimpath -buildvcs=false -o /out/app "./services/$SERVICE/cmd/$COMMAND" \
+    && test -x /out/app \
     && sha256sum -c /tmp/modules.sha256
 
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
