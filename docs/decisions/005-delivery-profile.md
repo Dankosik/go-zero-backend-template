@@ -12,6 +12,8 @@ Six conditions govern release. Retain unresolved obligations, qualify every main
 
 ## Alternatives and consequences
 
+The [Transactional Outbox study](../patterns/research/transactional-outbox.md) compares polling and log-based relays under the same outage and explains why a relay can resend an event the broker already accepted.
+
 The [disposable checks](../technology.md#disposable-probes) observed recovery after a relay process died following publication and one local effect after omitted ACK. Watermill's SQL forwarding also recovered but waited behind an older open transaction. A dedicated relay adds leasing and cleanup. CDC adds replication and sink repair. Choose either when required sequencing, independent archival or an existing replication platform changes the trade-off.
 
 The default makes no global order, indefinite delivery or remote exactly-once promise. Reopen before allowing an outage longer than retained history or a platform unable to preserve unresolved jobs. The [release gates](../../tests/README.md) still require independent roles, real process recovery, mixed versions and a tested restore.

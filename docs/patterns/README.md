@@ -8,7 +8,7 @@ Priorities express design intent. P0 covers baseline reliability, P1 needs a con
 
 | Pattern | Priority | Delivery form and acceptance question |
 | --- | --- | --- |
-| [Transactional Outbox](../../internal/platform/outbox/README.md) | P0 | Package. Can a committed change lose its publication obligation? |
+| [Transactional Outbox](research/transactional-outbox.md) | P0 | [Publication package](../../internal/platform/outbox/README.md). Can a committed change lose its publication obligation? |
 | [Transactional Inbox](../../internal/platform/inbox/README.md) | P0 | Package. Can redelivery repeat a local effect after a lost ACK? |
 | [Request idempotency](../../internal/platform/idempotency/README.md) | P0 | Shared mechanics and service policy. Does an uncertain request recover its original result? |
 | [Cache-aside](../../internal/platform/cache/README.md) | P0 | Package and Catalog example. Are stale reads and fallback load bounded? |

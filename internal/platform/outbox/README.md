@@ -1,6 +1,6 @@
 # Transactional Outbox
 
-[Catalog](../README.md) · [Delivery decision](../../../docs/decisions/005-delivery-profile.md) · [Orders](../../../services/orders/README.md)
+[Catalog](../README.md) · [Architecture and failure analysis](../../../docs/patterns/research/transactional-outbox.md) · [Delivery decision](../../../docs/decisions/005-delivery-profile.md) · [Orders](../../../services/orders/README.md)
 
 **Promise.** A winning business write and its publication obligation commit together. In the initial design a River job stores that obligation. The service supplies a stable event identity, versioned payload and subject. The relay owns delivery.
 
