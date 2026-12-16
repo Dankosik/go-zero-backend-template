@@ -297,7 +297,7 @@ def verify_checks(folder, files):
         phases.append("product")
         suites.update(("contract", "adoption"))
     cases = {(t["suite"], t["package"], t["name"]) for t in checks["tests"] if t["status"] == "pass"}
-    require(checks["status"] == "pass" and checks["phases"] == phases + ["security", "images", "rehearsal"] and
+    require(checks["status"] == "pass" and checks["phases"] == phases + ["security", "images"] and
             checks["plan"] == files["plan.json"][7:] and
             all(checks[k] == inputs[k] for k in ("tested", "run_id", "attempt")) and
             len(cases) == len(checks["tests"]) and {s for s, _, _ in cases} == suites == checks["suites"].keys() and
@@ -441,6 +441,8 @@ def main(action, directory, *request):
     files = inventory(folder)
     source, expected = verify_inputs(folder, files, action == "rehearse")
     inputs = read(folder / "inputs.json")
+    verify_checks(folder, files)
+    expected.add("checks.json")
     receipt = encoded(dict(**source, trust="test-only", status="pass",
                            controls=["round-trip", "wrong-key", "wrong-manifest", "version-conflict"],
                            evidence=digest(encoded({k: files[k] for k in expected}))))
@@ -459,12 +461,10 @@ def main(action, directory, *request):
     if action == "rehearse":
         return
 
-    verify_checks(folder, files)
     subject, version = inputs["subject"], inputs["version"]
     validate_version(version)
     require(inputs["action"] == "candidate" and inputs["base"] and subject in source["images"] and
             (action == "verify" or request == (subject, version)), "unexpected candidate request")
-    expected.add("checks.json")
     sealed = {"release.json", "SHA256SUMS"}
     check_files(files, expected | sealed if action == "verify" else expected)
     release = encoded(dict(**source, schema=1, trust="test-only", previous="first-release",

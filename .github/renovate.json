@@ -1,0 +1,25 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "automerge": false,
+  "minimumReleaseAge": "3 days",
+  "prConcurrentLimit": 3,
+  "packageRules": [
+    {
+      "matchManagers": ["dockerfile", "docker-compose"],
+      "pinDigests": true
+    },
+    {
+      "matchPackageNames": ["go", "golang", "golang/go"],
+      "groupName": "Go compiler and builder"
+    },
+    {
+      "matchPackageNames": ["github.com/zeromicro/go-zero", "github.com/zeromicro/go-zero/tools/goctl"],
+      "groupName": "go-zero runtime and generation"
+    },
+    {
+      "matchPackageNames": ["syft", "grype", "anchore/syft", "anchore/grype"],
+      "groupName": "image inventory and scanning"
+    }
+  ]
+}

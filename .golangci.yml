@@ -1,0 +1,28 @@
+version: "2"
+linters:
+  default: none
+  enable:
+    - errcheck
+    - staticcheck
+    - unused
+    - ineffassign
+  settings:
+    staticcheck:
+      checks:
+        - SA*
+        - S*
+        - -ST*
+  exclusions:
+    rules:
+      - linters:
+          - errcheck
+        path: _test.go$
+        text: Close|Stop|RemoveAll|Serve|Signal|Kill|Wait
+      - linters:
+          - errcheck
+        path: dev/generator/(main|publish|render).go$
+        text: os.Remove|dst.Close
+      - linters:
+          - errcheck
+        path: internal/platform/web/server.go$
+        text: limit.Return
