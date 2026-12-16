@@ -4,6 +4,8 @@
 
 The reference shop is intended for synthetic data and local identities only. It must refuse deployments that would expose a demonstration identity to real traffic. No operational authentication provider or deployment credentials are included.
 
+The implemented [local foundation](docs/decisions/foundation.md) exposes anonymous operations on 127.0.0.1. Any local process can call them. Use trusted code, local configuration and generator inputs. Nonlocal listeners, remote RPC targets and other profiles are refused. No configuration flag installs authentication. Do not expose the listeners via a proxy or port forwarding. Verify the [pinned tools](dev/README.md) before generation.
+
 ## Before accepting real traffic
 
 * Select a trusted identity provider and validate issuer, audience, token profile, expiry and key rotation. Verify service identities separately. Authorize every resource action and replay using the current policy.

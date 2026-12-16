@@ -1,22 +1,55 @@
 # Generation and tooling
 
-[Proposed commands](../docs/development/README.md) · [Service layout](../docs/architecture/README.md) · [Upgrade model](../docs/decisions/003-distribution.md)
+[Developer commands](../docs/development/README.md) · [Service layout](../docs/architecture/README.md) · [Upgrade model](../docs/decisions/003-distribution.md)
 
 Use Just for developer tasks and mise for pinned tools. Compose [goctl API generation](https://go-zero.dev/reference/cli-guide/api/), [RPC generation](https://go-zero.dev/reference/cli-guide/rpc/) and [custom templates](https://go-zero.dev/reference/cli-guide/template/). Keep a small, reviewed template delta. Avoid a second API parser or scaffolding language.
 
+## Installed foundation
+
+The [Just recipes](../justfile) call the [Go command](generator/main.go). Run from the repository root with a trusted checkout. The generator treats contract sources and installed tools as trusted build inputs. There is one runtime Go module.
+
+| Input | Pin and evidence |
+| --- | --- |
+| Language and build | [Go 1.27.5](https://go.dev/doc/devel/release), unchanged in [go.mod](../go.mod). This patch includes JSON, MIME and HTTP fixes. The code uses strict [json/v2](https://pkg.go.dev/encoding/json/v2). [go-zero](https://github.com/zeromicro/go-zero/blob/v1.11.0/go.mod) and [goctl](https://github.com/zeromicro/go-zero/blob/tools/goctl/v1.11.0/tools/goctl/go.mod) require Go 1.25.0, [gRPC](https://github.com/grpc/grpc-go/blob/v1.86.0/go.mod) requires 1.26.0. The runtime and tool installs were tested on the declared floor. |
+| Runtime | [go-zero 1.11.0](https://github.com/zeromicro/go-zero/releases/tag/v1.11.0), [grpc-go 1.86.0](https://github.com/grpc/grpc-go/releases/tag/v1.86.0), [protobuf-go 1.36.12](https://github.com/protocolbuffers/protobuf-go/releases/tag/v1.36.12). Inspect `go list -m all` for the selected graph. The go-zero module graph includes Redis, etcd, Kubernetes, database and exporter libraries. A module or linked package does not imply a running service. |
+| Task runner | [mise.toml](../mise.toml) pins Just 1.59.0 and the external tool versions. Tested with mise 2026.12.8. `just tools` installs under ignored `.tools/bin`. `just verify-tools` checks the executables and the goctl build graph. |
+| Staging | [goctl 1.11.0](https://github.com/zeromicro/go-zero/releases/tag/tools/goctl/v1.11.0) with [protoc 37.0](https://github.com/protocolbuffers/protobuf/releases/tag/v37.0). The recipe builds the upstream CLI in a disposable module with x/net 0.65.0 and OpenTelemetry API and SDK 1.48.0. These address [x/net](https://pkg.go.dev/vuln/GO-2026-7051), [baggage](https://pkg.go.dev/vuln/GO-2026-6975) and [trace SDK](https://pkg.go.dev/vuln/GO-2026-6974) advisories. A plain versioned goctl install selects different indirect dependencies. |
+| Wire output | [Buf 1.76.0](https://github.com/bufbuild/buf/releases/tag/v1.76.0), local protoc-gen-go 1.36.12 and [protoc-gen-go-grpc 1.6.2](https://github.com/grpc/grpc-go/releases/tag/cmd/protoc-gen-go-grpc/v1.6.2). Buf feeds plugin requests directly, so generated headers can show an unknown protoc version. The separately pinned compiler is used by goctl. |
+
+### Mapping goctl to this repository
+
+The [renderer](generator/render.go) uses a physical temporary directory with private HOME, TMPDIR, module and workspace. goctl can [reformat and back up the API source](https://github.com/zeromicro/go-zero/blob/v1.11.0/tools/goctl/api/gogen/gen.go) and [update a workspace](https://github.com/zeromicro/go-zero/blob/v1.11.0/tools/goctl/util/ctx/gowork.go). Only a copy is exposed. Use one self-contained contract per service in this profile. Keep service names, protobuf package and Go import layout stable.
+
+| Source or upstream file | Published path relative to the project root |
+| --- | --- |
+| `api/http/NAME.api` via `goctl api go` | `services/NAME/internal/handler/routes.go` and `internal/types/types.go` within the same service. New handler and logic files use the [strict templates](templates/goctl/api). |
+| `api/proto/NAME/v1/NAME.proto` via `goctl rpc protoc --client=false` | Server dispatch under `services/NAME/internal/server` and new [unary logic](templates/goctl/rpc). The staged protoc output allows goctl to resolve imports. |
+| Same Protobuf source via [Buf generation](templates/buf.gen.yaml.tmpl) | In private staging only, Buf clears the temporary bindings and writes `internal/gen/NAMEv1`. Publish only those bindings, including the typed client. Avoid a semicolon package alias that goctl can misinterpret. Never run the clean template against a shared output directory. |
+| Top-level goctl main, etc, config and svc | Replace these one-time files with [project templates](templates) for `services/NAME/cmd/NAME/main.go`, `etc/NAME.yaml`, typed config and selected wiring. Double has an editable starter implementation. A worker only needs a main and YAML. |
+
+The peer option reads the existing profile and inspects a Buf descriptor. It never generates a peer server. A compatible Double method is called by the starter. For a different peer, the generator announces that Double remains local and exposes a typed ServiceContext.Peer for a service-owned operation. Selecting a peer requires its health check for full readiness.
+
+### Publication and recovery
+
+`new-project` reads an allowlist of committed Git blobs at HEAD. Create a new directory outside the source tree under an existing parent. Commit template edits before testing distribution. The project includes the MIT notice and `.foundation.json` with source revision, module and generator format. It needs no Git history to add a service. Read the [product guide](templates/product.md).
+
+`service.profile` records peer selection, regenerated SHA-256 digests and one-time goctl paths. Commit it with the contract. Treat it as generator-owned. Updating a profile by hand cannot rewire editable code. The generator does not delete obsolete editable files. Review removed operations and reconcile changed signatures in existing code yourself.
+
+All services render before [publication](generator/publish.go). Existing generated files must match their last digest. Missing generated files can be rebuilt. New outputs cannot replace untracked files. Use a single writer on a local Unix filesystem supporting hard links. The generator takes `.foundation.lock`, checks destination paths and all hashes, then publishes each file by link or rename. Stop other edits during this operation. Rollback on I/O failure is best effort. A power loss can interrupt a multi-file update. Preserve your edits, inspect any reported `.generate-*/old` backups and restore affected paths from the last good revision. Remove a stale lock only after confirming the writer has exited. Regenerate and run checks before committing. For an incompatible upgrade restore the prior pins, templates, module files and generated sources together.
+
 ## Responsibilities
 
-| Planned path | Responsibility |
+| Path | Responsibility |
 | --- | --- |
 | `dev/templates` | Small goctl overrides and project assets needed for layout, trusted defaults and selected capabilities. |
 | `dev/generator` | Resolve inputs, validate dependencies, stage output and present diffs. Use existing tools for protocol generation. |
-| `dev/scripts` | Local orchestration that spans tools, such as disposable stacks, compatibility matrices and update previews. |
+| `dev/scripts` (planned) | Local orchestration that spans tools, such as disposable stacks, compatibility matrices and update previews. |
 | `service.profile` in a service | Declare the service kind, selected components, peers and commands. Never store credentials here. |
 | Root `justfile` and `mise.toml` | Expose stable commands and tool versions used by developers and CI. |
 
 ## File ownership
 
-* **Regenerated.** Route registrations, transport types and shared bindings come from their source contracts. Never modify generated output by hand. CI reproduces them.
+* **Regenerated.** Route registration, transport types, server dispatch and shared bindings come from their contracts. Never modify generated output by hand. `just check` compares the files with a fresh render.
 * **Scaffolded once.** Entrypoints, handlers, logic, service context and configuration can acquire product edits. Preserve them on regeneration. Check actual ownership against the pinned goctl release.
 * **Service-owned.** Business rules, migrations, tests and external adapters always require deliberate product changes.
 * **Template-owned.** Build files, workflows, scripts and standard module integration arrive as reviewable versioned changes. Never overwrite local changes silently.
@@ -25,7 +58,9 @@ Use Just for developer tasks and mise for pinned tools. Compose [goctl API gener
 
 The primary kind is `api`, `rpc` or `worker`. Additional executable roles, such as an Outbox relay, are explicit. A peer client must not silently create a new server. Validate service names, prevent paths escaping the destination, resolve peer owners and reject missing requirements before touching the checkout.
 
-| Option | Planned result |
+Only `--rpc-client=NAME` is implemented today. The following table uses hypothetical service names. Create the peer first.
+
+| Option | Result |
 | --- | --- |
 | `--postgres` | Owned database settings, connection wiring, migration path, roles and integration fixture. |
 | `--redis` | Optional client configuration, local Redis and failure checks. |
@@ -36,7 +71,7 @@ The primary kind is `api`, `rpc` or `worker`. Additional executable roles, such 
 
 Share prerequisites once per owner. Report implied dependencies in the preview. Require an explicit selection of database ownership before introducing a persistent store. A configuration cannot be called complete until its generated project builds, starts, tests and shuts down.
 
-## Safe changes
+## Later component changes
 
 Create a project in a temporary location and refuse to replace a destination. To add a component, render the previous and proposed profiles at the same template version. Apply their difference against the actual edited service only after checking the whole patch. On conflict, report the files and leave the checkout unchanged. Avoid rewriting migration history.
 

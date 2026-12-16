@@ -4,6 +4,17 @@
 
 The product is the path from an empty repository to a maintained backend. A reference service demonstrates that path and gives maintainers a way to break it deliberately in tests.
 
+## Implemented local path
+
+The [standalone API](../../services/standalone/cmd/standalone/main.go) requires only its own YAML configuration. [Quotes](../../services/quotes/cmd/quotes/main.go) and [Rates](../../services/rates/cmd/rates/main.go) run as different processes. Both API commands mount generated routes on go-zero REST. Rates registers the generated unary server on zrpc. A peer selection adds a typed client and a readiness dependency to an API.
+
+1. The [Quote handler](../../services/quotes/internal/handler/quotehandler.go) accepts strict JSON, verifies presence and translates public errors. It assembles the operation with a single lookup function.
+2. The [use case](../../services/quotes/internal/logic/quotelogic.go) checks the source, tier and amount before deciding whether to call out. The free path stays local. Fee arithmetic and rounding are independent of HTTP and RPC.
+3. The [Rates adapter](../../services/quotes/internal/clients/rates.go) calls the shared stub and verifies presence and tier identity. Quotes bounds the rate before multiplication. [Rates logic](../../services/rates/internal/logic/getratelogic.go) owns the price table.
+4. [ServiceContext](../../services/quotes/internal/svc/servicecontext.go) owns one client connection. REST returns from drain before that connection closes. No service imports another service.
+
+[Runtime decisions](../decisions/foundation.md) cover each adjustment to native defaults. [Generation](../../dev/README.md) maps goctl output to these paths. The optional worker is a generated, non-durable tick loop. The other service diagrams describe future applications.
+
 ## Four responsibilities
 
 | Layer | Owns | Delegates |

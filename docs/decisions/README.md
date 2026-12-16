@@ -4,6 +4,8 @@
 
 An accepted direction records what the project intends to build. It says nothing about runtime readiness. A provisional choice has a named verification step before release. Preserve earlier records when a decision changes and link the replacement.
 
+The [local runtime decisions](foundation.md) and [verification record](../../tests/foundation.md) document the implemented go-zero subset and its limits.
+
 | Record | Status | Decision |
 | --- | --- | --- |
 | [001](001-go-zero.md) | Accepted direction | Use go-zero and goctl as the service foundation. |

@@ -1,5 +1,7 @@
 # Reference shop
 
+The [runnable foundation](../README.md#first-request) uses Standalone, Quotes and Rates. They demonstrate the same generator as a clean product. The shop services below remain design work.
+
 [Architecture](../docs/architecture/README.md) · [Event contracts](../api/events/README.md) · [Failure tests](../tests/README.md)
 
 The shop is the teaching and regression environment. A generated product starts without shop services, contracts, sample credentials or seed data. These are service designs. No executable is present yet.

@@ -6,7 +6,7 @@ operation creates a charge or requires a customer identity.
 
 ## Request a quote
 
-Send `POST /v1/quotes` with `Content-Type: application/json` and one JSON object.
+Send `POST /v1/quotes` with `Content-Type: application/json` and one uncompressed UTF-8 JSON object.
 Each of the three fields must appear exactly once, with the spelling shown.
 Unknown fields, nulls and trailing values are invalid. `amount_cents` must be a
 JSON integer from 0 through 1,000,000,000 inclusive. An explicit zero requests a
@@ -56,8 +56,16 @@ internal errors and addresses.
 | HTTP status | `code` | Meaning |
 | ---: | --- | --- |
 | 400 | `invalid_request` | The JSON object or field values violate the contract. |
+| 404 | `not_found` | No route matches the path. |
+| 405 | `method_not_allowed` | The static route uses a different method. See Allow. |
+| 408 | `request_timeout` | The upload timed out or the caller canceled while the connection was still writable. |
 | 413 | `too_large` | The request body exceeds MaxBytes (4,096 bytes by default, inclusive, including whitespace). |
 | 415 | `unsupported_media_type` | The request does not declare a supported JSON media type. |
+| 500 | `internal` | Internal failure before committing a response. |
 | 502 | `invalid_reply` | Rates returned an incomplete, mismatched or out-of-range reply. |
-| 503 | `unavailable` | Quotes could not reach an available Rates service. |
+| 503 | `unavailable` | Admission is full, shutdown has started or Rates is unavailable. |
 | 504 | `timeout` | The rate lookup exceeded its deadline. |
+
+## Standalone calculation
+
+The [independent API](http/standalone.api) takes one required signed 32-bit integer at `POST /v1/double`. It returns twice that value as a signed 64-bit result. The same strict JSON rules apply. Both API operations are anonymous, stateless and safe to repeat. Neither uses an idempotency key.

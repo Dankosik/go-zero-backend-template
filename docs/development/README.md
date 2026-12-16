@@ -2,9 +2,110 @@
 
 [Overview](../../README.md) · [Generator design](../../dev/README.md) · [Local dependencies](../../deploy/README.md)
 
-**Proposed interface only.** No recipes are installed yet. These examples describe the acceptance scenarios for the future CLI. Run them only once the corresponding roadmap item is implemented.
+Start with the [first request](../../README.md#first-request). Go 1.27.5, Git and network access to download modules suffice for normal builds and tests. The services need no running infrastructure. Use a shell with mise active for the following commands, or prefix each Just invocation with `mise exec --`.
 
-## Start a product
+## Set up the tools
+
+Review the tool list before trusting this directory.
+
+```sh
+mise trust
+mise install
+just tools
+just verify-tools
+just check
+```
+
+See the [pins and generation policy](../../dev/README.md). Run commands from the module root. The generator and the service commands are independent. Avoid running multiple generators against the same checkout.
+
+## Create and extend a product
+
+```sh
+just new-project example.org/measure ../measure
+cd ../measure
+mise trust
+mise install
+just tools
+just add-service maths rpc
+just add-service calc api --rpc-client=maths
+just add-service solo api
+just add-service pulse worker
+just generate
+just foundation
+```
+
+Use an unused path under an existing parent outside the template. Use a lowercase service name beginning with a letter, up to 31 ASCII letters and digits, excluding Go keywords, internal, vendor and testdata. Each service gets one primary executable. Selecting a client requires an existing RPC profile. No peer process starts implicitly.
+
+Run `just run maths` and `just run calc` in different terminals. Wait for readiness and call the API.
+
+```sh
+curl -i http://127.0.0.1:8080/readyz
+curl -i -H 'Content-Type: application/json' --data '{"value":5}' http://127.0.0.1:8080/v1/double
+```
+
+The expected response is `{"result":10}`. Stop Maths to exercise a 503. Restart it and wait for readiness. Stop Calc before running `just run solo` on the same default port. Change ListenOn in the corresponding service YAML and update the caller's Peer.Target when moving a peer. To run a worker use `just run pulse`. It logs each tick and stops with Ctrl-C.
+
+## Add an HTTP operation
+
+Add these lines **inside** the existing service block in `api/http/solo.api`.
+
+```text
+    @handler Triple
+    post /v1/triple (DoubleRequest) returns (DoubleResponse)
+```
+
+Run `just generate`. Inspect the new handler, logic and updated routes. The generated handler checks the envelope. Business code decides which fields are required. Replace the editable `Triple` method in `services/solo/internal/logic/triplelogic.go` with the following code. Remove the now unused `errors` import and add `net/http`. The starter's `failure` type is defined beside Double.
+
+```go
+func (l *TripleLogic) Triple(req *types.DoubleRequest) (*types.DoubleResponse, error) {
+    if req.Value == nil {
+        return nil, failure(http.StatusBadRequest)
+    }
+    return &types.DoubleResponse{Result: int64(*req.Value) * 3}, nil
+}
+```
+
+Keep transport translation at the edge for larger features. See [Quotes](../architecture/README.md#implemented-local-path) for a pure use case with one injected lookup. Add focused tests for missing, zero, signed and boundary values. Re-run generation to verify your edit.
+
+```sh
+just fmt
+just generate
+just check
+just run solo
+```
+
+In another terminal expect `{"result":15}` for the first request and a 400 problem for the second.
+
+```sh
+curl -i -H 'Content-Type: application/json' --data '{"value":5}' http://127.0.0.1:8080/v1/triple
+curl -i -H 'Content-Type: application/json' --data '{"value":1,"value":2}' http://127.0.0.1:8080/v1/triple
+```
+
+## Add a unary operation
+
+In `api/proto/maths/v1/maths.proto`, add `rpc Triple(TripleRequest) returns (TripleResponse);` inside MathsService and these messages at file scope.
+
+```proto
+message TripleRequest {
+  optional int32 value = 1;
+}
+
+message TripleResponse {
+  optional int64 result = 1;
+}
+```
+
+Run `just generate`. Implement the new method in `services/maths/internal/logic/triplelogic.go`. Return InvalidArgument for a missing value and construct the explicit result as in Double. Use the generated `Peer.Triple` with the request context in the caller's adapter. Validate the response before exposing it. Keep the existing method for older callers. Run `just schema` and `just foundation`. After committing a baseline with a schema, compare to that revision using `buf breaking --against '.git#branch=YOUR_BASE'`. For releases also exercise real mixed-version calls.
+
+## Routine checks
+
+`just fmt` formats Go files. `just build` builds all packages, `just test` runs uncached ordinary tests and `just check` adds tool, formatting, dependency, schema, regeneration, import and vet checks. `just foundation` adds the race detector and the template's [tagged subprocess suites](../../tests/foundation.md) when present. Generated products have their own tests. Review the changes to contracts, profiles, generated files and editable scaffolds together.
+
+## Future commands
+
+The remaining examples describe later stages. Infrastructure selection, add-component, Compose orchestration, the hosted PR gate and an upgrade engine are still planned.
+
+### Start a product with infrastructure
 
 ```bash
 just new-project github.com/company/marketplace ../marketplace
@@ -17,7 +118,7 @@ just add-service notifications worker --postgres --inbox --jobs
 
 The generated project should contain the selected module path, version record, pinned tools, local configuration, builds, tests, documentation and CI. It should have no shop-specific code. The names above describe independently created services. A service author still defines business contracts and operations.
 
-## Implement a feature
+### Implement a feature
 
 1. Choose the owner of state and the public contract. Define the HTTP operation, RPC method or event schema.
 2. Run the pinned generator. Read the file ownership summary. Implement the operation in the editable logic and service adapters.
@@ -25,7 +126,7 @@ The generated project should contain the selected module path, version record, p
 4. Write a business test and a failure case. Use the existing transport and dependency checks.
 5. Exercise the built service and its neighbors. Review the generated diff before submitting.
 
-## Extend an existing service
+### Extend an existing service
 
 ```bash
 just add-component catalog redis
@@ -34,7 +135,7 @@ just add-component orders outbox
 
 These examples assume services that do not yet have the requested capability. Preview the changes first. Apply explicitly only after inspecting roles, configuration, migration order and conflicts. A repeated request must leave user code intact.
 
-## Run locally
+### Run a local stack
 
 ```bash
 just up
@@ -45,7 +146,7 @@ just observe
 
 Resolve the selected service's actual dependencies. The source template also offers a planned `just demo` for the whole reference shop. The clean product keeps only its own services. Monitoring is optional.
 
-## Check a change
+### Check a release
 
 ```bash
 just check
@@ -58,7 +159,7 @@ just pr "$BASE_SHA"
 
 Set `BASE_SHA` to the full comparison commit before the final command. The [test plan](../../tests/README.md) defines the evidence each command must produce. The [CI design](../../.github/workflows/README.md) uses the same tasks.
 
-## Upgrade a product
+### Upgrade a product
 
 Record the source revision, generator version, options and product module path at creation. Reconstruct the old and new starter from trusted revisions. Compare both against a clean product checkout and present a reviewable three-way patch. Keep the product untouched on conflict. Review later services individually because their scaffolds may have changed.
 

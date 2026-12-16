@@ -4,6 +4,8 @@
 
 A guarantee needs a failure that would expose a bad implementation and a positive control that still works. Verify persisted state and what the next caller observes. A successful status alone cannot prove reliable delivery.
 
+Run [the implemented local checks](foundation.md) for the go-zero slice. The full matrix below also describes future durable services.
+
 ## Test ownership
 
 | Location | Scope | Example |
@@ -37,6 +39,6 @@ Use [testkit](../internal/platform/testkit/README.md) for shared fixtures and as
 
 ## Developer and release checks
 
-The intended `just check` is fast and local. `just test` exercises selected packages. `just integration`, `just e2e` and `just resilience` own increasingly broad behavior. The full `just pr` runs on a known base with independent image, compatibility and starter checks. Record the concrete checks once implemented.
+`just check`, `just test` and `just foundation` are available. Later stages add `just integration`, `just e2e` and `just resilience`. The planned `just pr` will run on a known base with independent image, compatibility and starter checks.
 
 Create a clean product and exercise the real generated binary. Add a component after editing business code. Repeat the operation, force a conflict and verify that failed updates leave the original checkout untouched. Ensure removed modules leave no runtime prerequisite and a product contains no demo-only service, fixture or credential.
