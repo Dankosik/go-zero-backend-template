@@ -4,13 +4,15 @@
 
 ## Decision
 
-Use one pgx transaction for the winning write, replay record and River InsertTx. A versioned job retains the immutable publication obligation. Use a separate queue and publish through nats.go to a named JetStream stream. Acknowledge receipt after the consuming service commits its Inbox entry, local effect and required follow-up. Preserve original bytes and ID across retries.
+Use one pgx transaction for the winning write, replay record and River InsertTx. A versioned job retains the immutable publication obligation. Use a separate queue and publish through nats.go to a named JetStream stream. [Acknowledge receipt](../patterns/research/transactional-inbox.md#what-the-ack-means-in-three-designs) after the consuming service commits its Inbox entry, local effect and required follow-up. Preserve original bytes and ID across retries.
 
 A queue isolates worker capacity. Every maintenance leader in a schema must handle every outstanding kind and apply the same retention settings. Disable automatic removal of unresolved discarded and cancelled jobs. Limit admission before storage exhaustion. Require explicit repair or disposition. The [delivery register](../technology.md#jobs-and-delivery) specifies rescue, retention, poisoning, sequencing and redrive.
 
 Six conditions govern release. Retain unresolved obligations, qualify every maintenance leader, prove separate migrator/application/worker grants, verify replicated delivery and durable quarantine, meet River MPL distribution obligations and pass the full [failure matrix](../../tests/README.md). Passing the design review closes the provisional choice only.
 
 ## Alternatives and consequences
+
+The [Transactional Outbox study](../patterns/research/transactional-outbox.md) compares polling and log-based relays under the same outage and explains why a relay can resend an event the broker already accepted.
 
 The [disposable checks](../technology.md#disposable-probes) observed recovery after a relay process died following publication and one local effect after omitted ACK. Watermill's SQL forwarding also recovered but waited behind an older open transaction. A dedicated relay adds leasing and cleanup. CDC adds replication and sink repair. Choose either when required sequencing, independent archival or an existing replication platform changes the trade-off.
 
