@@ -1,5 +1,5 @@
 Profile: local
 ListenOn: 127.0.0.1:8081
 TimeoutMillis: 500
-MaxConcurrent: 32
+MaxConcurrent: 31
 MaxBytes: 4096
