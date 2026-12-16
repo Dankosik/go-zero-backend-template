@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
@@ -108,7 +107,7 @@ func (w *plannedWrite) preflight(dst *os.Root, dirs map[string]bool) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	if fmt.Sprintf("%x", sha256.Sum256(current)) != w.previous {
+	if digest(current) != w.previous {
 		return false, fmt.Errorf("refusing to overwrite modified file %q", w.path)
 	}
 	w.mode = info.Mode().Perm()

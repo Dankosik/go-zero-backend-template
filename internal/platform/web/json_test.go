@@ -52,6 +52,11 @@ func request(body string) *http.Request {
 }
 
 func TestDecodeRequiresOneStrictObject(t *testing.T) {
+	w := httptest.NewRecorder()
+	if web.Decode(w, request("{}"), 0, &input{}) {
+		t.Fatal("accepted missing body limit")
+	}
+	checkProblem(t, w, 500, "internal")
 	for _, invalid := range []string{
 		"", "null", "[]", "{", "{} null", "{} trailing",
 		`{"Count":1}`, `{"count":1,"extra":2}`, `{"count":1,"count":2}`,

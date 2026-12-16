@@ -210,6 +210,9 @@ func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
 	}})
 	server := httptest.NewUnstartedServer(serve)
 	web.Options(config())(server.Config)
+	if server.Config.WriteTimeout <= server.Config.ReadTimeout || server.Config.IdleTimeout <= 0 || server.Config.IdleTimeout > time.Minute {
+		t.Fatal("expected a bounded idle interval and time to write after a stalled upload")
+	}
 	server.Start()
 	defer server.Close()
 	request := "POST / HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{"

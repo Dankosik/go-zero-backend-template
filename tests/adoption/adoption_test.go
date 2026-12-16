@@ -30,6 +30,8 @@ func TestAdopt(t *testing.T) {
 		run(t, product, append([]string{"go", "run", "./dev/generator"}, args...)...)
 	}
 	generate("add-service", "maths", "rpc")
+	const schema = "api/proto/maths/v1/maths.proto"
+	write(t, product, schema, snapshot(t, product)[schema]+"\n")
 	generate("add-service", "calc", "api", "--rpc-client=maths")
 	generate("add-service", "solo", "api")
 	generate("add-service", "pulse", "worker")
@@ -77,7 +79,6 @@ func TestAdopt(t *testing.T) {
 		t.Fatalf("regeneration must preserve the entire tree on conflict: %v\n%s", err, out)
 	}
 	write(t, product, routes, files[routes])
-	const schema = "api/proto/maths/v1/maths.proto"
 	extra := strings.Replace(files[schema], "service MathsService {", "service MathsService {\n  rpc Repeat(RepeatRequest) returns (RepeatResponse);", 1)
 	write(t, product, schema, extra+"\nmessage RepeatRequest {}\nmessage RepeatResponse {}\n")
 	generate("generate")

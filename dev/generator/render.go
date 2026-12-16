@@ -12,6 +12,11 @@ import (
 	"slices"
 	"strings"
 	"text/template"
+
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/descriptorpb"
 )
 
 func title(name string) string { return strings.ToUpper(name[:1]) + name[1:] }
@@ -38,6 +43,37 @@ func (s service) contract() string {
 	return "api/proto/" + s.Name + "/v1/" + s.Name + ".proto"
 }
 
+func (s service) supportsDouble() (bool, error) {
+	cmd := exec.Command("buf", "build", "api/proto", "--path", s.contract(), "--as-file-descriptor-set", "-o", "-")
+	cmd.Stderr = os.Stderr
+	data, err := cmd.Output()
+	if err != nil {
+		return false, err
+	}
+	var set descriptorpb.FileDescriptorSet
+	if err := proto.Unmarshal(data, &set); err != nil {
+		return false, err
+	}
+	files, err := protodesc.NewFiles(&set)
+	if err != nil {
+		return false, err
+	}
+	name := protoreflect.FullName(s.Name + ".v1." + title(s.Name) + "Service")
+	desc, err := files.FindDescriptorByName(name)
+	svc, ok := desc.(protoreflect.ServiceDescriptor)
+	if err != nil || !ok {
+		return false, fmt.Errorf("expected RPC service %s in %s", name, s.contract())
+	}
+	m := svc.Methods().ByName("Double")
+	if m == nil {
+		return false, nil
+	}
+	in, out := m.Input().Fields().ByName("value"), m.Output().Fields().ByName("result")
+	return !m.IsStreamingClient() && !m.IsStreamingServer() &&
+		m.Input().Name() == "DoubleRequest" && in != nil && in.HasOptionalKeyword() && in.Kind() == protoreflect.Int32Kind &&
+		m.Output().Name() == "DoubleResponse" && out != nil && out.HasOptionalKeyword() && out.Kind() == protoreflect.Int64Kind, nil
+}
+
 func (s service) render(p *plan, previous string) error {
 	dir := "services/" + s.Name + "/"
 	fresh := previous == ""
@@ -46,15 +82,15 @@ func (s service) render(p *plan, previous string) error {
 		if err != nil || peer.Kind != "rpc" {
 			return fmt.Errorf("missing RPC peer %q", s.Client)
 		}
-		actual, err := os.ReadFile(peer.contract())
-		if err != nil {
-			return err
+		if fresh {
+			s.Remote, err = peer.supportsDouble()
+			if err != nil {
+				return err
+			}
+			if !s.Remote {
+				fmt.Printf("%s has a custom contract. Double stays local. Use ServiceContext.Peer for your own operation.\n", peer.Name)
+			}
 		}
-		initial, err := peer.template("service.proto")
-		if err != nil {
-			return err
-		}
-		s.Remote = bytes.Equal(actual, initial)
 	}
 	if fresh {
 		files := map[string]string{
@@ -124,6 +160,13 @@ func (s *service) bindings(p *plan, fresh bool) error {
 	if err := os.WriteFile(filepath.Join(stage, src), input, 0644); err != nil {
 		return err
 	}
+	if err := s.runBindingTools(stage, src, dir); err != nil {
+		return err
+	}
+	return s.collectBindings(p, stage, dir, fresh)
+}
+
+func (s service) runBindingTools(stage, src, dir string) error {
 	home, err := filepath.Abs("dev/templates/goctl")
 	if err != nil {
 		return err
@@ -144,23 +187,28 @@ func (s *service) bindings(p *plan, fresh bool) error {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("goctl %s: %w\n%s", src, err, out)
 	}
-	if s.Kind == "rpc" {
-		cfg, err := s.template("buf.gen.yaml")
-		if err != nil {
-			return err
-		}
-		generate := exec.Command("buf", "generate", "api/proto", "--template", string(cfg))
-		generate.Dir = stage
-		generate.Env = cmd.Env
-		if out, err := generate.CombinedOutput(); err != nil {
-			return fmt.Errorf("buf %s: %w\n%s", src, err, out)
-		}
+	if s.Kind != "rpc" {
+		return nil
 	}
+	cfg, err := s.template("buf.gen.yaml")
+	if err != nil {
+		return err
+	}
+	generate := exec.Command("buf", "generate", "api/proto", "--template", string(cfg))
+	generate.Dir = stage
+	generate.Env = cmd.Env
+	if out, err := generate.CombinedOutput(); err != nil {
+		return fmt.Errorf("buf %s: %w\n%s", src, err, out)
+	}
+	return nil
+}
+
+func (s *service) collectBindings(p *plan, stage, dir string, fresh bool) error {
 	old := s.Generated
 	editable := s.Scaffolds
 	s.Scaffolds = nil
 	s.Generated = map[string]string{}
-	err = fs.WalkDir(os.DirFS(stage), ".", func(path string, d fs.DirEntry, err error) error {
+	err := fs.WalkDir(os.DirFS(stage), ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -169,10 +217,10 @@ func (s *service) bindings(p *plan, fresh bool) error {
 		}
 		rel := strings.TrimPrefix(path, dir+"/internal/")
 		generated := strings.HasPrefix(path, "internal/gen/"+s.Name+"v1/") || strings.HasPrefix(rel, "server/") || rel == "handler/routes.go" || rel == "types/types.go"
-		if !generated && !strings.HasPrefix(rel, "handler/") && !strings.HasPrefix(rel, "logic/") {
-			return nil
-		}
 		if !generated {
+			if !strings.HasPrefix(rel, "handler/") && !strings.HasPrefix(rel, "logic/") {
+				return nil
+			}
 			s.Scaffolds = append(s.Scaffolds, path)
 			if slices.Contains(editable, path) {
 				return nil
