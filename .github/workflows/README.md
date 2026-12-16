@@ -17,13 +17,24 @@ The [repository workflow](ci.yml) starts one read-only Linux job per opened, reo
 
 ## Profiles
 
-The [planner](../../dev/verify.py) compares the event base to the tested tree with rename detection disabled. All profiles check the revision, complete history, contributor commit range and checkout for secrets. A missing baseline, unexpected merge parents or failed comparison blocks the check. Main pushes stop after integrity verification. A squash creates a separate revision. Keep every pushed range.
+The [planner](../../dev/verify.py) checks every entry in the local Git diff from event base to tested tree with rename detection disabled. All profiles check the revision, complete history, contributor commit range and checkout for secrets. A missing baseline, unexpected merge parents or failed comparison blocks the check. Main pushes stop after integrity verification. Keep every pushed range.
 
-* **Docs** covers ordinary Markdown additions and edits in selected catalogs, research articles, decisions, technology notes and module README files. Check changed Markdown whitespace, tracked local links and fragments, and the two exported guides in a fresh project. Remote URLs are outside the check.
-* **Service** adds formatting, command inventory, module tests, import boundaries and the named foundation process cases without race instrumentation. The [service policy](../../dev/policy/service-tests.json) lists editable sources and required ordinary tests. Matching `_test.go` files also qualify. New source paths require full verification until reviewed. Edits to approved prose can accompany them.
-* **Full** covers other changes, including deleted or moved files, modes, unknown paths, empty diffs, generated code, profiles, shared modules, schemas, workflows and distribution inputs. Run source, regeneration, race, compatibility, cold product adoption, security, images and the transfer rehearsal as applicable on one runner. The product receives full PR verification without recursively creating another product.
+One PR runner combines all applicable checks, running shared work once. Every PR checks Markdown whitespace, local links and fragments, including links from untouched files. Template runs verify the exported guides and file inventory. Remote URLs are outside this check.
 
-A passing PR covers its selected profile. See the run summary for the reason, tested revision, phases and first failure. Reproduce the selection with `just verify-change BASE_SHA` on a clean tested checkout. The command needs Lychee 0.24.2. Use `just pr BASE_SHA` for the complete build and release checks. No PR output can authorize a release.
+| Input | Additional checks |
+| --- | --- |
+| Approved Markdown including the root README, changelog and development guides | Docs only. A possible embed or overlap with the actual distribution disqualifies the shortcut. |
+| Handwritten Go in a [known service package](../../dev/policy/service-tests.json) | Verify active source and test files, vet and lint touched packages, check formatting and inventory, build the module, run ordinary tests, import boundaries and named foundation processes. The list of mandatory tests remains independent of new filenames. |
+| Shared local, web and peer code, production Go edits or concurrency-related service tests | Add module-wide race coverage and instrument the process suite. Shared code also exercises an exported consumer. |
+| HTTP, Protobuf, service profiles and generated bindings | Check schema and generator ownership, repeat clean generation, compare against the base and exercise mixed versions. |
+| Generator render, publication and boundary code or existing service templates | Add named adoption cases and independent API and worker exports. Exercise offline startup, a real request and worker termination without bootstrapping another complete repository. |
+| Module inputs | Check locked sums, compatibility, race, the independent export, advisories and notices. Tool pins and installation changes receive full verification. |
+| Runtime config or smoke test | Build, scan and exercise the selected command, its declared peers and consumers of a changed RPC provider. A shared Dockerfile, ignore file, Bake or Compose change covers all targets and a generated worker image. |
+| CI control logic, tooling, release inputs, exporter implementation, generated repositories, unknown changes, deletions, moves, modes and empty diffs | Full verification, including race, adoption, compatibility, complete isolated product bootstrap, security, images, evidence and rehearsal as applicable. |
+
+The focused Go checks also run for schema, generator, dependency and image changes. Inactive service files fail selection. New services, peer changes, unlisted bindings, build directives and generated markers in handwritten packages force full verification. A PR can require several groups, for example `contracts+images+worker`. Only full verification creates a complete receipt.
+
+Read the reason, tested revision, phases and first failure in the job summary. Reproduce the selection with `just verify-change BASE_SHA` on a clean tested checkout with Lychee 0.24.2. Use `just pr BASE_SHA` for the complete build and release checks. No PR output can authorize a release.
 
 ## Background verification and recovery
 
@@ -31,9 +42,13 @@ After installation or lost run history, run **Repository** manually on protected
 
 Inspect `out/reports/inputs.json`, `checks.json` and the applicable rehearsal for a complete run. Scanned reports expire after seven days on PRs and 30 days otherwise. Fast runs write a summary only. Rerun a failed attempt from its original revision. Investigate missed defects before preparing candidates and require a fresh successful full verification of the repair. For a selection defect, route PRs to full until corrected. Revert the workflow, driver and policy together to restore the prior gate.
 
-Only successful full checks on protected main can populate the template's public module download cache. Exact keys include OS, architecture, tool pins and module inputs. Go checks the cached archives through its proxy protocol. Installed binaries, build outputs, advisory databases and candidate data stay outside the cache. Adoption runs cold and generated products start without this cache. Delete a suspect cache from Actions and rerun full verification.
+### Full runs
 
-Both template and product runs check the complete plan, phase order, test records, OCI graph and binary hashes with the [evidence verifier](../../dev/evidence.py). Only template runs and explicit candidates rehearse transfer with temporary keys. A saved `checks.json` alone cannot establish that the rehearsal or upload succeeded.
+PRs, local verification and candidates keep one machine. Scheduled full runs and manual runs with `parallel` enabled overlap the template build with a separate cold adoption runner. Only the scanned input record and product receipt travel to the template runner. The receiver checks the tested tree, comparison, policy, workflow, run and attempt before the [evidence verifier](../../dev/evidence.py) accepts the complete plan, tests, OCI graph and binary hashes. Missing or stale evidence fails the run. Rerun **all jobs** for a fresh attempt. Generated products do not recursively export the template. Only template runs and explicit candidates rehearse transfer with temporary keys. A saved `checks.json` alone cannot establish successful rehearsal or upload.
+
+Only successful full checks on protected main can populate the template's public module downloads and Go build cache. OS, architecture, tool pins and module inputs select exact keys. The Go proxy verifies downloaded archives. Test suites still use `-count=1`. The isolated product and candidate workflows do not restore these caches. Never put credentials or private inputs there. Delete a suspect cache from Actions and rerun full verification. Check the restore and save steps for timing, cache sizes and hits.
+
+Compare the timed subcommands in the logs and sum job intervals separately from elapsed workflow time. On a selection regression, route the affected inputs back to full. Use a serial manual run to diagnose parallel verification, or switch the schedule to the serial matrix entry. Restore the workflow, driver, product and scanner policy together for a complete rollback.
 
 ## Merging several reviews
 

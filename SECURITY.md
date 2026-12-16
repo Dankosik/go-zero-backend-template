@@ -19,6 +19,8 @@ The adopting team owns its domain names, secrets, registry, issuer, policies, is
 
 ## Repository checks
 
+Focused PRs scan changed dependency inputs and selected images. A single verification runner may prepare a fresh Grype snapshot once and copy it to isolated scan directories. Validate the original sync time, database identity and age on every scan. Never restore the snapshot across runs. Only protected main full runs seed public compilation caches. Cold adoption and release workflows stay independent of these caches.
+
 Every PR profile and main push checks history and the checkout for secrets. Dependency, license and image checks belong to full verification and candidate preparation. The nightly workflow covers changed main revisions and the weekly refresh also checks unchanged source. Inspect the [profile and status](.github/workflows/README.md#profiles) before interpreting a successful result.
 
 Use the locked mise tools and run `just tools`, `just audit-tools` and `just security` from a clean checkout with full history. The scanner driver needs Python 3.11 or later and curl with a working HTTPS trust store. The source check writes `out/reports/security.json` and per-command notices under `out/reports/notices/`. Review the listed non-Go code, third-party notices and base image license terms before redistribution. The template's license only covers the template.

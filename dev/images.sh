@@ -244,10 +244,16 @@ case "$mode" in
         mkdir "$out/images"
         echo '{}' > "$out/refs.json"
         start_registry
+        start=$SECONDS
         bake_images "$endpoint/$run"
+        echo "Image build took $((SECONDS-start))s"
+        start=$SECONDS
         while IFS= read -r target; do candidate_image "$target" </dev/null; done < "$tmp/ids"
         while IFS= read -r target; do inspect_image "$target" </dev/null; done < "$tmp/ids"
+        echo "Image checks and scans took $((SECONDS-start))s"
+        start=$SECONDS
         bash dev/smoke.sh verify "$out"
+        echo "Image smoke took $((SECONDS-start))s"
         ;;
     *) die 'expected image [S[/C]] or verify DIR' ;;
 esac

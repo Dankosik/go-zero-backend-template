@@ -4,6 +4,10 @@
 
 ## Decision
 
+**Focused verification amendment, 16 December 2026.** Combine checks for changed behavior on a single PR runner. Test active handwritten files in known service packages, independent of mandatory regression names. Preserve independent offline consumption on changes to shipped code. Reserve recursive product bootstrap and transfer rehearsal for complete checks. Generated repositories keep full PR verification. The [profile table](../../.github/workflows/README.md#profiles) owns current selection and rollback.
+
+The [build PR](https://github.com/Dankosik/go-zero-backend-template/actions/runs/49790837259) spent 12 minutes 23 seconds of 24 minutes 45 seconds verifying generated consumers. Scheduled verification can overlap this work on a second disposable runner. A longer product step can still dominate latency and runner time may increase. Keep the final verifier on the template machine and compare only scanned same-attempt product evidence. A cold product and an independent candidate remain separate from reusable compilation data.
+
 **Verification amendment, 16 December 2026.** The [profile policy](../../.github/workflows/README.md#profiles) supersedes the original unconditional PR inventory and parallel evidence exchange below. One runner selects checks from the validated merge diff. Only full verification establishes complete distribution evidence. Products keep full PR coverage. Every main push covers its own history, and scheduled full runs compare protected main to the previous successful baseline. Release candidates still require a fresh complete run.
 
 The [parallel PR](https://github.com/Dankosik/go-zero-backend-template/actions/runs/49773123703) spent 26 seconds on documentation and 13 minutes on the isolated product before a further six minutes of final verification. Narrow profiles avoid repeated adoption and image builds. A full PR may take longer on one runner and some failures can first surface on main. Repository maintainers must restore full selection if a shortcut misses a required case. Review new export and embedded inputs against the allowed prose paths. Keep strict branch updates and the existing queue.
