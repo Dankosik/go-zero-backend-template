@@ -60,6 +60,12 @@ Initialize Git and commit the project after adding a service. Configure [private
 
 Run `just smoke solo` for one [containerized check](deploy/README.md). Read the [image contract](build/README.md) and [candidate guide](docs/operations/release.md) before preparing a release.
 
+## What the template checks
+
+The template's adoption check adds the first API to a freshly exported project inside a Linux amd64 container. It mounts the product and an empty tool cache. The source checkout, its generators, Docker credentials and the Docker socket stay outside. The check uses the Go image pinned in the Dockerfile and verifies the Linux mise binary against the workflow checksum. It installs the locked generation tools, adds the service and regenerates it twice. A second container exercises a worker project with the same temporary cache.
+
+The plain Go test uses the committed API project and a separate module cache. After downloading dependencies it builds, tests and probes the API with external networking disabled. Product bootstrap and image checks run separately with a local Docker daemon. An emulated run on macOS is development evidence. Use native Linux amd64 for release checks.
+
 ## Limits
 
 Local loopback only. No identity or remote trust. Public operations take one uncompressed UTF-8 JSON object within MaxBytes. Errors use application/problem+json. RPC and HTTP handlers must cooperate with cancellation. Use `-f` with a different YAML file when running binaries directly. The root module, mise.toml, Just recipes and generator checks pin the build inputs. Keep product credentials outside source control.
