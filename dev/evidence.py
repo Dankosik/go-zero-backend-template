@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -56,7 +57,7 @@ def digest(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def inventory(root):
+def inventory(root, *, sealed=False):
     require(root.is_dir() and not root.is_symlink(), "expected an evidence directory")
     files = {}
     total = 0
@@ -69,7 +70,9 @@ def inventory(root):
                     not re.search(r"[\x00-\x1f\\:]", name), f"unsafe path {name!r}")
             info = path.lstat()
             if stat.S_ISDIR(info.st_mode):
+                before = len(files)
                 visit(path)
+                require(not sealed or len(files) > before, f"unexpected empty directory {name}")
                 continue
             require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, f"unsafe file {name}")
             total += info.st_size
@@ -183,7 +186,8 @@ def verify_context(directory, target, manifests, tested, config_hash):
             require(digest(source)[7:] == checksum, f"{name}: differs from tested commit")
 
 
-def verify_inputs(folder, files, rehearse):
+def verify_inputs(folder, files, action):
+    rehearse = action == "rehearse"
     inputs = read(folder / "inputs.json")
     plan = read(folder / "plan.json")
     tools = read(folder / "tools.json")
@@ -193,19 +197,20 @@ def verify_inputs(folder, files, rehearse):
     tested = inputs["tested"]
     source = {k: inputs[k] for k in ("tested", "tree", "repository", "attempt", "run_id")}
     revision = SCHEMA["$defs"]["revision"]["pattern"]
-    require(inputs["schema"] == 1 and inputs["mode"] in ("product", "template") and
+    require(type(inputs["schema"]) is int and inputs["schema"] == 1 and inputs["mode"] in ("product", "template") and
             all(isinstance(source[key], str) and source[key] for key in ("repository", "run_id")) and
             type(inputs["attempt"]) is int and inputs["attempt"] > 0 and
             re.fullmatch(revision, tested) and re.fullmatch(revision, inputs["tree"]) and
             inputs["base"] != tested and
             (inputs["base"] is None or re.fullmatch(revision, inputs["base"])), "invalid run identity")
-    require(plan["schema"] == 1 and plan["tools"] and tools["tools"] and tools["modules"],
+    require(type(plan["schema"]) is int and plan["schema"] == 1 and plan["tools"] and tools["tools"] and tools["modules"],
             "missing tool or module plan")
     require(security["status"] == "pass" and security["tested"] == tested and
             compatibility["status"] == "pass" and compatibility["release"] == "first-release" and
             all(compatibility[key] == inputs[key] for key in ("tested", "tree", "base", "mode")),
             "missing or stale security/compatibility results")
-    expected = {"inputs.json", "plan.json", "tools.json", "refs.json", "security.json", "compatibility.json"}
+    expected = {"inputs.json", "plan.json", "tools.json", "refs.json", "security.json",
+                "compatibility.json", "checks.json"}
     if inputs["mode"] == "template":
         product = read(folder / "product.json")
         require(product["status"] == "pass" and product["source_commit"] == tested,
@@ -220,6 +225,11 @@ def verify_inputs(folder, files, rehearse):
     require(targets and targets.keys() == refs.keys() and len(targets) == len(plan["targets"]) and
             all(re.fullmatch(SCHEMA["$defs"]["id"]["pattern"], k) for k in targets),
             "invalid, missing or duplicate target")
+    subject = inputs["subject"] if inputs["action"] == "candidate" else None
+    if not rehearse or inputs["action"] == "candidate":
+        require(subject in targets and inputs["base"], "expected a candidate request for a planned target")
+        validate_version(inputs["version"])
+    projected = expected.copy()
     records = {k: read(folder / "images" / k / "image.json") for k in targets}
     images = {}
     for key, target in targets.items():
@@ -238,8 +248,18 @@ def verify_inputs(folder, files, rehearse):
         if peers:
             probes.extend(["peer-outage", "peer-recovery"])
         probes.extend(["ticks", "stopped"] if target["kind"] == "worker" else ["drain"])
+        binary, = scan["go"]
+        provenance = files[prefix + "provenance.json"]
+        statement = read(directory / "provenance.json")
+        artifact, = statement["subject"]
         require(image["id"] == smoke["id"] == key and image["revision"] == tested and
+                image["platform"] == PLATFORM and type(image["source_date_epoch"]) is int and
                 (not rehearse or image["source_date_epoch"] == int(epoch)) and
+                all(re.fullmatch(SCHEMA["$defs"]["digest"]["pattern"], value) for value in
+                    (image["digest"], image["manifest"], image["config"], scan["inventory"], scan["spdx"],
+                     "sha256:" + image["binary_sha256"], "sha256:" + smoke["config_sha256"])) and
+                binary["subject"] == "sha256:" + image["binary_sha256"] and binary["target"] == key and
+                statement["predicateType"] == PREDICATE and artifact["digest"] == {"sha256": image["manifest"][7:]} and
                 re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}/[a-z0-9._-]+/" + key, image["repository"]) and
                 image["repository"] + "@" + image["manifest"] == refs[key] == smoke["ref"] and
                 image["manifest"] == scan["manifest"] and scan["status"] == "pass" and
@@ -249,43 +269,50 @@ def verify_inputs(folder, files, rehearse):
                 smoke["peers"] == [{"id": p, "ref": refs[p], "digest": records[p]["digest"],
                                     "config": records[p]["config"]} for p in peers],
                 f"{key}: stale or failed image checks")
-        verify_context(directory, target, tools["manifests"], tested if rehearse else None,
-                       smoke["config_sha256"])
-        version = (directory / "go-version.txt").read_text()
-        require(f"\tpath\t{tools['modules'][0]}/{target['package'][2:]}\n" in version and
-                all(f"\tbuild\t{s}\n" in version for s in ("CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64")),
-                f"{key}: wrong binary build information")
-        blobs, provenance = verify_graph(directory, image)
-        for value in blobs:
-            path = prefix + "oci/blobs/sha256/" + value
-            require(files[path] == "sha256:" + value, f"{path}: corrupt blob")
-            expected.add(path)
-        syft = read(directory / "inventory.syft.json")
-        packages = read(directory / "sbom.spdx.json")["packages"]
-        binary, = scan["go"]
-        require(files[prefix + "provenance.json"] == provenance and
-                files[prefix + "inventory.syft.json"] == scan["inventory"] and
-                files[prefix + "sbom.spdx.json"] == scan["spdx"] and
-                binary["subject"] == "sha256:" + image["binary_sha256"] and binary["target"] == key and
-                syft["artifacts"] and len(syft["artifacts"]) == scan["packages"] and
-                syft["source"]["metadata"]["manifestDigest"] == image["manifest"] and
-                syft["source"]["metadata"]["userInput"] == refs[key] and
-                any(p["name"] == image["repository"] and p["versionInfo"] == image["manifest"] for p in packages),
-                f"{key}: wrong provenance or inventory")
         images[key] = {
             "digest": image["digest"], "manifest": image["manifest"], "config": image["config"],
             "platform": PLATFORM, "binary_sha256": "sha256:" + image["binary_sha256"],
             "inventory": scan["inventory"], "spdx": scan["spdx"], "provenance": provenance,
             "peers": {p: records[p]["digest"] for p in peers},
         }
-        expected.update(prefix + name for name in (
-            "image.json", "context.sha256", "go-version.txt", "security.json", "smoke.json",
-            "inventory.syft.json", "sbom.spdx.json", "provenance.json", "oci/index.json", "oci/oci-layout"))
+        receipts = {prefix + name for name in ("image.json", "security.json", "smoke.json", "provenance.json")}
+        expected.update(receipts)
+        projected.update(receipts)
+        selected = subject is None or key == subject
+        if action == "verify" and not selected:
+            continue
+
+        payload = {prefix + name for name in ("context.sha256", "go-version.txt", "inventory.syft.json",
+                                              "sbom.spdx.json", "oci/index.json", "oci/oci-layout")}
+        verify_context(directory, target, tools["manifests"], tested if rehearse else None,
+                       smoke["config_sha256"])
+        version = (directory / "go-version.txt").read_text()
+        require(f"\tpath\t{tools['modules'][0]}/{target['package'][2:]}\n" in version and
+                all(f"\tbuild\t{s}\n" in version for s in ("CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64")),
+                f"{key}: wrong binary build information")
+        blobs, attested = verify_graph(directory, image)
+        for value in blobs:
+            path = prefix + "oci/blobs/sha256/" + value
+            require(files[path] == "sha256:" + value, f"{path}: corrupt blob")
+            payload.add(path)
+        syft = read(directory / "inventory.syft.json")
+        packages = read(directory / "sbom.spdx.json")["packages"]
+        require(attested == provenance and
+                files[prefix + "inventory.syft.json"] == scan["inventory"] and
+                files[prefix + "sbom.spdx.json"] == scan["spdx"] and
+                syft["artifacts"] and len(syft["artifacts"]) == scan["packages"] and
+                syft["source"]["metadata"]["manifestDigest"] == image["manifest"] and
+                syft["source"]["metadata"]["userInput"] == refs[key] and
+                any(p["name"] == image["repository"] and p["versionInfo"] == image["manifest"] for p in packages),
+                f"{key}: wrong provenance or inventory")
         notices = [name for name in files if name.startswith(f"notices/{key}/")]
         require(notices and len(notices) == security["notices"][key]["files"], f"{key}: missing notices")
-        expected.update(notices)
+        payload.update(notices)
+        expected.update(payload)
+        if selected:
+            projected.update(payload)
     source["images"] = images
-    return source, expected
+    return source, expected, projected
 
 
 def verify_checks(folder, files):
@@ -297,7 +324,8 @@ def verify_checks(folder, files):
         phases.append("product")
         suites.update(("contract", "adoption"))
     cases = {(t["suite"], t["package"], t["name"]) for t in checks["tests"] if t["status"] == "pass"}
-    require(checks["status"] == "pass" and checks["phases"] == phases + ["security", "images"] and
+    require(type(checks["attempt"]) is int and checks["status"] == "pass" and
+            checks["phases"] == phases + ["security", "images"] and
             checks["plan"] == files["plan.json"][7:] and
             all(checks[k] == inputs[k] for k in ("tested", "run_id", "attempt")) and
             len(cases) == len(checks["tests"]) and {s for s, _, _ in cases} == suites == checks["suites"].keys() and
@@ -436,16 +464,36 @@ def validate_version(version):
             "expected vMAJOR.MINOR.PATCH")
 
 
+def copy_candidate(folder, attachments, release, sums):
+    destination = folder.parent / "candidate"
+    destination.mkdir(mode=0o700)
+    for name in sorted(attachments):
+        target = destination / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with (folder / name).open("rb") as src, target.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+    require(inventory(destination) == attachments, "evidence changed while sealing")
+    create(destination / "release.json", release)
+    create(destination / "SHA256SUMS", sums)
+
+
 def main(action, directory, *request):
     folder = Path(directory).absolute()
-    files = inventory(folder)
-    source, expected = verify_inputs(folder, files, action == "rehearse")
+    files = inventory(folder, sealed=action == "verify")
+    source, expected, projected = verify_inputs(folder, files, action)
     inputs = read(folder / "inputs.json")
+    subject, version = inputs["subject"], inputs["version"]
+    if action == "seal":
+        require(request == (subject, version), "unexpected candidate request")
     verify_checks(folder, files)
-    expected.add("checks.json")
-    receipt = encoded(dict(**source, trust="test-only", status="pass",
+    if action == "verify":
+        full = read(folder / "rehearsal.json")["evidence"]
+        require(re.fullmatch(SCHEMA["$defs"]["digest"]["pattern"], full), "missing full evidence digest")
+    else:
+        full = digest(encoded({k: files[k] for k in expected}))
+    receipt = encoded(dict(**source, trust="test-only", status="pass", subject=subject, version=version,
                            controls=["round-trip", "wrong-key", "wrong-manifest", "version-conflict"],
-                           evidence=digest(encoded({k: files[k] for k in expected}))))
+                           evidence=full, attachments=digest(encoded({k: files[k] for k in projected}))))
     with TemporaryDirectory() as work:
         scratch = Path(work)
         run(scratch, "cosign", "trusted-root", "create", "--out", "root.json")
@@ -454,26 +502,29 @@ def main(action, directory, *request):
             rehearse(scratch, folder, source, receipt)
         require((folder / "rehearsal.json").read_bytes() == receipt, "run differs from signed transfer")
         verify_receipt(scratch, folder, folder / "rehearsal.json")
-        expected.update(("rehearsal.json", "rehearsal.pub", "rehearsal.bundle"))
+        signed = {"rehearsal.json", "rehearsal.pub", "rehearsal.bundle"}
+        expected.update(signed)
+        projected.update(signed)
         for key, image in source["images"].items():
+            if action == "verify" and key != subject:
+                continue
             verify_bundle(scratch, folder / "images" / key, image["digest"], folder / "rehearsal.pub")
             expected.add(f"images/{key}/index.bundle")
+            if key == subject:
+                projected.add(f"images/{key}/index.bundle")
     if action == "rehearse":
         return
 
-    subject, version = inputs["subject"], inputs["version"]
-    validate_version(version)
-    require(inputs["action"] == "candidate" and inputs["base"] and subject in source["images"] and
-            (action == "verify" or request == (subject, version)), "unexpected candidate request")
     sealed = {"release.json", "SHA256SUMS"}
     check_files(files, expected | sealed if action == "verify" else expected)
+    attachments = {k: files[k] for k in projected}
+    source["images"] = {subject: source["images"][subject]}
     release = encoded(dict(**source, schema=1, trust="test-only", previous="first-release",
-                           subject=subject, version=version, files={k: files[k] for k in expected}))
+                           subject=subject, version=version, files=attachments))
     files["release.json"] = digest(release)
-    sums = "".join(f"{files[name][7:]}  {name}\n" for name in sorted(expected | {"release.json"})).encode()
+    sums = "".join(f"{files[name][7:]}  {name}\n" for name in sorted(projected | {"release.json"})).encode()
     if action == "seal":
-        create(folder / "release.json", release)
-        create(folder / "SHA256SUMS", sums)
+        copy_candidate(folder, attachments, release, sums)
     else:
         require((folder / "release.json").read_bytes() == release, "invalid release manifest")
         require((folder / "SHA256SUMS").read_bytes() == sums, "invalid checksum set")

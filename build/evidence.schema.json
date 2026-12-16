@@ -18,6 +18,7 @@
     "images": {
       "type": "object",
       "minProperties": 1,
+      "maxProperties": 1,
       "propertyNames": {"$ref": "#/$defs/id"},
       "additionalProperties": {
         "type": "object",
