@@ -4,32 +4,34 @@
 
 ## Required gate
 
-The [repository workflow](ci.yml) runs `repository-required` on pull requests into main, merge groups and main pushes. Opening, reopening or pushing to a PR starts verification. Metadata edits do not create a run. Skipping jobs on an edit can leave GitHub waiting for a required status even after the original run passes.
+The [repository workflow](ci.yml) starts one read-only Linux job per opened, reopened or synchronized PR. A newer revision cancels the previous run for that PR. Pushes to working branches alone and metadata edits do not trigger checks. After retargeting a PR, reopen it or push the updated branch. A draft receives the same checks. Keep the required status strict and avoid workflow path filters.
 
-PRs targeting other branches run the same checks as `branch-verification`. After changing the base to main, reopen the PR or push the updated branch to request verification against main. Keep the required status strict. The [same driver](../../dev/ci.sh) runs locally. No artifact from a pull request is ever promoted.
-
-| Event | Tested commit | Baseline |
+| Event | Status | Tested revision and baseline |
 | --- | --- | --- |
-| Pull request | GitHub merge SHA with both expected parents | Event base SHA. Keep the contributor head separately for history scans |
-| Merge queue | Merge group head | Group base |
-| Push to main | Event after SHA | Event before SHA |
-| First push | Created ref at a real root commit | Explicit bootstrap with full history scan |
-| Manual verification | Selected ref | Required full comparison SHA |
-| Weekly audit | Current default branch | Source and history scan only, separate check name |
+| PR into main | `repository-required` | GitHub merge commit with the expected base and contributor head as parents |
+| PR into another branch | `branch-verification` | Same policy against its own base |
+| Merge group | `repository-required` | Group head against group base |
+| Main push | `main-integrity` | Exact after revision against before. A created root uses full history |
+| Manual | `manual-verification` | Full verification of the selected revision against a supplied ancestor |
+| Nightly | `nightly-verification` | Protected main against its most recent successful nightly or manual main run |
 
-If a ref was recreated with history, a push was forced across histories or a base is unavailable, the gate rejects the comparison. Fetch the actual history and compare against a known ancestor. A replacement branch with no common history needs a maintainer decision about its baseline. A manual diagnostic run does not satisfy the PR check.
+## Profiles
 
-Three read-only jobs check out full history without persisting credentials. They run concurrently on separate ephemeral runners.
+The [planner](../../dev/verify.py) compares the event base to the tested tree with rename detection disabled. All profiles check the revision, complete history, contributor commit range and checkout for secrets. A missing baseline, unexpected merge parents or failed comparison blocks the check. Main pushes stop after integrity verification. A squash creates a separate revision. Keep every pushed range.
 
-* `documentation` checks history and the checkout for secrets, changed Markdown for whitespace errors and local links including fragments with checksum-pinned Lychee. The two document templates resolve from the root of a fresh export. Remote URLs are outside this check. A fast result gives early feedback. Markdown can be a distribution input, so it cannot exempt a revision from the complete gate.
-* `source` builds the native targets, checks regeneration, runs the ordinary, race and applicable tagged suites and verifies compatibility.
-* `product` checks clean API and worker adoption with isolated caches. A generated product records its own mode without recursively exporting the template.
+* **Docs** covers ordinary Markdown additions and edits in selected catalogs, research articles, decisions, technology notes and module README files. Check changed Markdown whitespace, tracked local links and fragments, and the two exported guides in a fresh project. Remote URLs are outside the check.
+* **Service** adds formatting, command inventory, module tests, import boundaries and the named foundation process cases without race instrumentation. Eligible changes are handwritten logic, clients and the two editable HTTP handlers in the reference services, including their tests. Edits to approved prose can accompany them.
+* **Full** covers other changes, including deleted or moved files, modes, unknown paths, empty diffs, generated code, profiles, shared modules, schemas, workflows and distribution inputs. Run source, regeneration, race, compatibility, cold product adoption, security, images and the transfer rehearsal as applicable on one runner. The product receives full PR verification without recursively creating another product.
 
-The required job rejects a failed or skipped matrix. It downloads only the scanned, one-day source and product reports from this run and attempt, compares both input records with the checkout and rechecks the plan. It builds the Linux executables, scans dependencies and images, tests the containers and verifies coverage and the signed rehearsal where applicable. Local runs and offline candidates keep the single-machine path.
+A passing PR covers its selected profile. See the run summary for the reason, tested revision, phases and first failure. Reproduce the selection with `just verify-change BASE_SHA` on a clean tested checkout. The command needs Lychee 0.24.2. Use `just pr BASE_SHA` for the complete build and release checks. No PR output can authorize a release.
 
-Only a successful verification on protected main can populate the template's public Go download cache. OS, architecture, tool pins and module files select the key. An exact hit supplies a file proxy to Go, which still checks modules and rebuilds tools. No installed binaries, build results, scanner databases, adoption inputs or candidate files are restored. Generated projects start without this cache. Delete a suspect cache from Actions and rerun all jobs.
+## Background verification and recovery
 
-Read `out/reports/inputs.json` for the base, head, commit, tree and attempt. `checks.json` captures named tests and completed phases through image verification. A separate signed `rehearsal.json` records the template transfer test. The status is successful only after all required phases, evidence scanning and upload. PR reports expire after seven days and push reports after 30 days. Inspect the failed phase on an unsuccessful run. A cancelled runner may have no report. For a retry, **rerun all jobs** on the original commit. An individual retry cannot use evidence from another attempt. A newer merge revision needs a fresh result.
+After installation or lost run history, run **Repository** manually on protected main with a known, distinct ancestor SHA. A successful full run seeds the schedule. At 03:34 UTC the workflow checks the latest successful manual and scheduled runs on main using read-only Actions metadata. If the revision is unchanged it skips the full build. On Tuesday an unchanged revision still receives the source and advisory audit. A changed revision receives the full check, including fresh scans. A missing baseline or unrelated history requires another successful manual run with a reviewed baseline.
+
+Inspect `out/reports/inputs.json`, `checks.json` and the applicable rehearsal for a complete run. Scanned reports expire after seven days on PRs and 30 days otherwise. Fast runs write a summary only. Rerun a failed attempt from its original revision. Investigate missed defects before preparing candidates and require a fresh successful full verification of the repair. For a selection defect, route PRs to full until corrected. Revert the workflow, driver and policy together to restore the prior gate.
+
+Only successful full checks on protected main can populate the template's public module download cache. Exact keys include OS, architecture, tool pins and module inputs. Go checks the cached archives through its proxy protocol. Installed binaries, build outputs, advisory databases and candidate data stay outside the cache. Adoption runs cold and generated products start without this cache. Delete a suspect cache from Actions and rerun full verification.
 
 ## Merging several reviews
 
