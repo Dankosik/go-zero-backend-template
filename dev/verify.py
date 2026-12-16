@@ -179,12 +179,12 @@ def select_checks(fields, packages):
             checks.update(("dependencies", "contracts", "export", "race"))
             continue
         if path in ("build/Dockerfile", "build/docker-bake.hcl", ".dockerignore", "deploy/compose.yaml"):
-            checks.update(("images", "worker"))
+            checks.update(("runtime" if path == "deploy/compose.yaml" else "images", "worker"))
             images.add("*")
             continue
         config = re.fullmatch(r"services/([a-z][a-z0-9]*)/(?:etc/([a-z0-9-]+)\.yaml|smoke/([a-z0-9-]+)/smoke_test\.go)", path)
         if config:
-            checks.add("images")
+            checks.add("runtime")
             images.add(config[1] + "/" + (config[2] or config[3]))
             if config[3]:
                 smoke.append(path)
@@ -214,6 +214,9 @@ def select_checks(fields, packages):
         active.append(path)
     if not checks:
         return "docs", "documentation only"
+    if "runtime" in checks and checks - {"runtime", "worker"}:
+        checks.remove("runtime")
+        checks.add("images")
     if ENV.get("REPO_SCRATCH"):
         write(Path(ENV["REPO_SCRATCH"], "scope.json"),
               dict(files=sorted(active), smoke=sorted(smoke), images=sorted(images)))

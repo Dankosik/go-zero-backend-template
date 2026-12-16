@@ -4,7 +4,7 @@ set -euo pipefail
 if [[ ${1:-} != --isolated ]]; then
   report=${1:?expected an absolute report directory}
   scope=${2:-full}
-  case "$scope" in full|export|worker|both) ;; *) exit 2 ;; esac
+  case "$scope" in full|export|both) ;; *) exit 2 ;; esac
   [[ $report == /* && -d $report && ! -e $report/product.json && ! -L $report/product.json ]]
   changes=$(git status --porcelain --untracked-files=all)
   [[ $(cat dev/policy/mode) == template && -z $changes ]]
@@ -196,7 +196,7 @@ fi
 find "$stage/seed" -type d -exec chmod u+w {} +
 rm -r -- "$stage/seed"
 cd "$stage/measure"
-if [[ $scope != worker ]]; then plain; fi
+plain
 if [[ $scope == export ]]; then exit 0; fi
 mise trust
 mise install --locked

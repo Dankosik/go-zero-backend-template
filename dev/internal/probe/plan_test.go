@@ -194,13 +194,17 @@ func TestContainers(t *testing.T) {
 	var dir string
 	var plan []byte
 	refsPath := "out/local/refs.json"
+	batch := action == "verify" || action == "runtime"
 	switch action {
-	case "verify":
+	case "verify", "runtime":
 		if !filepath.IsAbs(arg) {
-			t.Fatal("verify requires an absolute directory")
+			t.Fatal("batch verification requires an absolute directory")
 		}
-		dir, refsPath = arg, filepath.Join(arg, "refs.json")
-		plan = read(t, filepath.Join(dir, "plan.json"))
+		if action == "verify" {
+			dir = arg
+		}
+		refsPath = filepath.Join(arg, "refs.json")
+		plan = read(t, filepath.Join(arg, "plan.json"))
 	case "up", "probe", "down", "smoke":
 		if action == "down" && validID.MatchString(arg) {
 			interactive(t, root, target{ID: arg}, action, nil, nil)
@@ -208,7 +212,7 @@ func TestContainers(t *testing.T) {
 		}
 		plan = []byte(run(t, exec.CommandContext(t.Context(), "go", "run", "./dev/repo", "list", "--json")))
 	default:
-		t.Fatal("expected up, probe, down, smoke or verify")
+		t.Fatal("expected up, probe, down, smoke, runtime or verify")
 	}
 	var parsed struct {
 		Targets []target `json:"targets"`
@@ -228,14 +232,14 @@ func TestContainers(t *testing.T) {
 	if action != "down" && action != "probe" {
 		require(t, json.Unmarshal(read(t, refsPath), &refs))
 	}
-	if action != "verify" && !strings.Contains(arg, "/") {
+	if !batch && !strings.Contains(arg, "/") {
 		arg += "/" + arg
 	}
-	if action != "verify" && roles[arg].ID == "" {
+	if !batch && roles[arg].ID == "" {
 		t.Fatal("unknown target")
 	}
 	for _, role := range parsed.Targets {
-		if action != "verify" && role.ID != arg {
+		if !batch && role.ID != arg {
 			continue
 		}
 		t.Run(role.ID, func(t *testing.T) {

@@ -13,6 +13,10 @@ cleanup() {
     local status=$? ref
     trap - EXIT
     set +e
+    if [[ -n $scan_pid ]]; then
+        kill "$scan_pid" 2>/dev/null
+        wait "$scan_pid" 2>/dev/null
+    fi
     if [[ -n $container ]]; then docker rm -fv "$container" >/dev/null || status=1; fi
     if [[ -n $builder ]]; then docker buildx rm "$builder" || status=1; fi
     if [[ -n $registry ]]; then docker rm -fv "$registry" >/dev/null || status=1; fi
@@ -20,6 +24,11 @@ cleanup() {
     while IFS= read -r ref; do
         docker image rm "$ref" >/dev/null || status=1
     done < "$tmp/pulls"
+    while IFS= read -r ref; do
+        if docker image inspect "$ref" >/dev/null 2>&1; then
+            docker image rm "$ref" >/dev/null || status=1
+        fi
+    done < "$tmp/local"
     if [[ -n $lock ]]; then rmdir "$lock" || status=1; fi
     rm -rf "$tmp" || status=1
     exit "$status"
@@ -40,7 +49,7 @@ select_targets() {
     ' "$plan" > "$tmp/ids"
 }
 
-start_registry() {
+start_builder() {
     local registry_image buildkit_image plugins plugin path host engine
     registry_image=$(jq -er '.registry | select(test("^registry:3[.0-9]*@sha256:[0-9a-f]{64}$"))' build/images.lock.json)
     buildkit_image=$(jq -er '.buildkit | select(test("^moby/buildkit:v[0-9.]+@sha256:[0-9a-f]{64}$"))' build/images.lock.json)
@@ -58,41 +67,57 @@ start_registry() {
         path=$(jq -er --arg name "$plugin" '.[] | select(.Name==$name) | .Path' <<< "$plugins")
         ln -s "$path" "$DOCKER_CONFIG/cli-plugins/docker-$plugin"
     done
+    builder="verify-$run"
+    docker buildx create --name "$builder" --driver docker-container \
+        --driver-opt "image=$buildkit_image" --buildkitd-flags=--oci-worker-net=bridge --bootstrap
+    if [[ $mode == runtime ]]; then return; fi
     network=$(docker network create "verify-$run")
     registry=$(docker run --detach --rm --network "$network" --publish 127.0.0.1::5000 "$registry_image")
     endpoint=$(docker port "$registry" 5000/tcp)
     [[ $endpoint =~ ^127\.0\.0\.1:[0-9]+$ ]] || die 'expected a loopback registry'
     curl -fsS --noproxy '*' --retry 8 --retry-all-errors --retry-delay 1 --max-time 3 "http://$endpoint/v2/" >/dev/null
 
-    jq -n --arg layout "$out/images" '{
-        default:[{type:"reject"}], transports:{oci:{($layout):[{type:"insecureAcceptAnything"}]}}
-    }' > "$tmp/policy.json"
-    builder="verify-$run"
-    docker buildx create --name "$builder" --driver docker-container \
-        --driver-opt "image=$buildkit_image" --buildkitd-flags=--oci-worker-net=bridge --bootstrap
 }
 
 bake_images() {
-    local id ctx ids
+    local id ctx ids dest
     local flags=(--provenance=false)
+    local cache=()
     while IFS= read -r id; do
         ctx="$tmp/context/$id"
         mkdir -p "$(dirname "$ctx")" "$out/images/$id"
         "$tmp/repo" context "$id" "$ctx" "$platform" </dev/null
-        if [[ $mode == verify ]]; then
+        if [[ $mode == verify || $mode == check ]]; then
             (cd "$ctx" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$out/images/$id/context.sha256"
+        fi
+        if [[ $mode == verify && -n ${REPO_LAYER_EXPORT:-} ]]; then
+            dest="$REPO_LAYER_EXPORT/$platform/$id"
+            mkdir -p "$dest"
+            cache+=(--allow "fs.write=$dest" --set "${id//\//_}.cache-to=type=local,dest=$dest,mode=max")
+        elif [[ ( $mode == check || $mode == runtime ) && -n ${REPO_LAYER_IMPORT:-} ]]; then
+            dest="$REPO_LAYER_IMPORT/$platform/$id"
+            if [[ -f $dest/index.json ]]; then
+                echo "Importing BuildKit layers for $id"
+                cache+=(--allow "fs.read=$dest" --set "${id//\//_}.cache-from=type=local,src=$dest")
+            fi
         fi
         cp .dockerignore build/Dockerfile "$ctx/"
     done < "$tmp/ids"
     ids=$(paste -sd, "$tmp/ids")
     export COMMANDS="$ids" CONTEXTS="$tmp/context" PLATFORM="$platform" REPOSITORY="$1"
     export SOURCE="$source" REVISION="$revision" SOURCE_DATE_EPOCH="$epoch" LAYOUT=''
-    if [[ $mode == verify ]]; then
+    if [[ $mode != image ]]; then
         docker buildx build --builder "$builder" --check --platform "$platform" "$tmp/context/${ids%%,*}"
+        flags+=(--builder "$builder")
+    fi
+    if [[ $mode == verify || $mode == check ]]; then
         LAYOUT="$out/images"
+        jq -n --arg layout "$LAYOUT" '{
+            default:[{type:"reject"}], transports:{oci:{($layout):[{type:"insecureAcceptAnything"}]}}
+        }' > "$tmp/policy.json"
         flags=(--builder "$builder" --allow "fs.write=$LAYOUT" --metadata-file "$tmp/build.json" "--provenance=mode=min,version=v1")
     fi
-    docker buildx bake -f build/docker-bake.hcl --allow "fs.read=$tmp/context" --sbom=false "${flags[@]}" images
+    docker buildx bake -f build/docker-bake.hcl --allow "fs.read=$tmp/context" --sbom=false "${flags[@]}" ${cache[@]+"${cache[@]}"} images
 }
 
 local_image() {
@@ -166,8 +191,12 @@ elf_headers() {
 inspect_image() {
     local id=$1 dir="$out/images/$1" ref hash
     ref=$(jq -er --arg id "$id" '.[$id]' "$out/refs.json")
-    docker pull --platform "$platform" "$ref"
-    printf '%s\n' "$ref" >> "$tmp/pulls"
+    if [[ $mode == runtime ]]; then
+        [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref") == "$platform" ]] || die 'unexpected image platform'
+    else
+        docker pull --platform "$platform" "$ref"
+        printf '%s\n' "$ref" >> "$tmp/pulls"
+    fi
     container=$(docker create --platform "$platform" --pull=never "$ref")
     docker cp "$container:/app" "$tmp/app"
     docker cp "$container:/etc/ssl/certs/ca-certificates.crt" "$tmp/ca.crt"
@@ -186,15 +215,55 @@ inspect_image() {
     hash=$(sha256sum < "$tmp/app")
     jq --arg hash "${hash%% *}" '.binary_sha256=$hash' "$dir/image.json" > "$dir/image.tmp"
     mv "$dir/image.tmp" "$dir/image.json"
-    REPO_IMAGE_APP="$tmp/app" python3 -IB dev/security.py image "$ref" "$dir"
+    if [[ $mode != runtime ]]; then
+        REPO_IMAGE_APP="$tmp/app" python3 -IB dev/security.py image "$ref" "$dir"
+    fi
     rm "$tmp/app" "$tmp/ca.crt"
 }
 
-[[ $# -ge 1 && $# -le 2 ]] || die 'expected image [S[/C]] or verify DIR'
+check_group() {
+    local out=$1 plan=$1/plan.json start target probe=verify
+    local module revision epoch checkout
+    module=$(go list -m -f '{{.Path}}')
+    revision=$(git rev-parse HEAD)
+    epoch=$(git log -1 --format=%ct)
+    select_targets ""
+    mkdir "$out/images"
+    echo '{}' > "$out/refs.json"
+    start=$SECONDS
+    if [[ $mode == runtime ]]; then
+        probe=runtime
+        checkout="$run"
+        while IFS= read -r target; do
+            printf 'local-%s/%s:local\n' "$checkout" "$target" >> "$tmp/local"
+        done < "$tmp/ids"
+        bake_images "local-$checkout"
+        while IFS= read -r target; do
+            local_image "$target" </dev/null
+        done < "$tmp/ids"
+    else
+        bake_images "$endpoint/$run"
+        while IFS= read -r target; do candidate_image "$target" </dev/null; done < "$tmp/ids"
+    fi
+    echo "Image build took $((SECONDS-start))s"
+    start=$SECONDS
+    if [[ -n $scan_pid ]]; then
+        wait "$scan_pid"
+        scan_pid=''
+        echo "Grype wait took $((SECONDS-start))s"
+    fi
+    while IFS= read -r target; do inspect_image "$target" </dev/null; done < "$tmp/ids"
+    echo "Image checks and scans took $((SECONDS-start))s"
+    start=$SECONDS
+    bash dev/smoke.sh "$probe" "$out"
+    echo "Image smoke took $((SECONDS-start))s"
+}
+
+[[ $# -ge 1 && $# -le 3 ]] || die 'expected image [S[/C]], verify DIR or check|runtime DIR [WORKER]'
 mode=$1
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/images.XXXXXXXX")
-touch "$tmp/pulls"
-container='' builder='' registry='' network='' lock=''
+touch "$tmp/pulls" "$tmp/local"
+container='' builder='' registry='' network='' lock='' scan_pid=''
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -211,6 +280,7 @@ fi
 
 case "$mode" in
     image)
+        [[ $# -le 2 ]] || die 'unexpected image arguments'
         out=out/local
         plan="$tmp/plan.json"
         "$tmp/repo" list --json > "$plan"
@@ -230,30 +300,24 @@ case "$mode" in
         bake_images "local-$checkout"
         while IFS= read -r target; do local_image "$target" </dev/null; done < "$tmp/ids"
         ;;
-    verify)
+    verify|check|runtime)
+        [[ $mode != verify || $# == 2 ]] || die 'unexpected verification arguments'
         [[ ${2:-} == /* && -d $2 ]] || die 'expected a new absolute run directory'
         out=$(cd "$2" && pwd -P)
-        plan="$out/plan.json"
-        select_targets ""
         platform=linux/amd64
         if [[ $(uname -sm) != 'Linux x86_64' || $(docker version --format '{{.Server.Os}}/{{.Server.Arch}}') != "$platform" ]]; then
             echo 'images: cross-platform run for local evidence only, native Linux amd64 CI required' >&2
         fi
-        revision=$(git rev-parse HEAD)
-        epoch=$(git log -1 --format=%ct)
-        mkdir "$out/images"
-        echo '{}' > "$out/refs.json"
-        start_registry
-        start=$SECONDS
-        bake_images "$endpoint/$run"
-        echo "Image build took $((SECONDS-start))s"
-        start=$SECONDS
-        while IFS= read -r target; do candidate_image "$target" </dev/null; done < "$tmp/ids"
-        while IFS= read -r target; do inspect_image "$target" </dev/null; done < "$tmp/ids"
-        echo "Image checks and scans took $((SECONDS-start))s"
-        start=$SECONDS
-        bash dev/smoke.sh verify "$out"
-        echo "Image smoke took $((SECONDS-start))s"
+        if [[ $mode == check ]]; then
+            python3 -IB dev/security.py database "$REPO_SCRATCH" &
+            scan_pid=$!
+        fi
+        start_builder
+        check_group "$out"
+        if [[ -n ${3:-} ]]; then
+            cd "$3"
+            check_group "$REPO_SCRATCH/worker"
+        fi
         ;;
     *) die 'expected image [S[/C]] or verify DIR' ;;
 esac
