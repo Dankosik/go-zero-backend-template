@@ -21,7 +21,7 @@ Priorities express design intent. P0 covers baseline reliability, P1 needs a con
 | [Cursor pagination](research/cursor-pagination.md) | P1 | Query and API example. How does a client resume across ties and concurrent changes, and which view does it read? |
 | Bulkhead | P1 | Framework limits and separate pools or queues. Can one workload exhaust unrelated capacity? |
 | Request coalescing | P1 | Cache policy. Can concurrent misses share work safely across cancellation and authorization scopes? |
-| Distributed lock | P1 | Worked example if local constraints cannot coordinate ownership. Can a stale holder still write after lease expiry? |
+| [Distributed lock](research/distributed-lock.md) | P1 | Worked example if local constraints cannot coordinate ownership. Can a stale holder still write after lease expiry? |
 | Saga choreography | P1 | Shop example. Can a failed payment release exactly the matching reservation? |
 | Saga orchestration | P2 | Alternative example. Can a coordinator restart and resume compensation from durable state? |
 | CQRS | P2 | Separate projection example. Can a reader detect lag and rebuild safely? |
