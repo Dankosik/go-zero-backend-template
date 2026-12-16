@@ -77,6 +77,7 @@ documentation() {
   git ls-files -z '*.md' ':!dev/templates/*' | xargs -0 "$bin" --offline --include-fragments --no-progress --
   if [[ $mode == template ]]; then
     go run ./dev/generator new-project example.org/links "$scratch/links"
+    python3 -IB dev/verify.py check-export "$scratch/links"
     "$bin" --offline --include-fragments --no-progress "$scratch/links/README.md" "$scratch/links/SECURITY.md"
   fi
 }
