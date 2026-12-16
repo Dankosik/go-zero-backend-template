@@ -76,7 +76,6 @@ start_builder() {
     endpoint=$(docker port "$registry" 5000/tcp)
     [[ $endpoint =~ ^127\.0\.0\.1:[0-9]+$ ]] || die 'expected a loopback registry'
     curl -fsS --noproxy '*' --retry 8 --retry-all-errors --retry-delay 1 --max-time 3 "http://$endpoint/v2/" >/dev/null
-
 }
 
 bake_images() {
@@ -248,12 +247,20 @@ check_group() {
     echo "Image build took $((SECONDS-start))s"
     start=$SECONDS
     if [[ -n $scan_pid ]]; then
-        wait "$scan_pid"
+        if ! wait "$scan_pid"; then
+            scan_pid=''
+            die 'Grype database preparation failed'
+        fi
         scan_pid=''
         echo "Grype wait took $((SECONDS-start))s"
+        start=$SECONDS
     fi
     while IFS= read -r target; do inspect_image "$target" </dev/null; done < "$tmp/ids"
-    echo "Image checks and scans took $((SECONDS-start))s"
+    if [[ $mode == runtime ]]; then
+        echo "Image runtime checks took $((SECONDS-start))s"
+    else
+        echo "Image checks and scans took $((SECONDS-start))s"
+    fi
     start=$SECONDS
     bash dev/smoke.sh "$probe" "$out"
     echo "Image smoke took $((SECONDS-start))s"

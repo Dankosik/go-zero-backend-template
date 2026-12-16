@@ -31,7 +31,7 @@ One PR runner combines all applicable checks, running shared work once. Every PR
 | Module inputs | Check locked sums, compatibility, race, the independent export, advisories and notices. Tool pins and installation changes receive full verification. |
 | Mounted config or smoke test | Exercise local Linux image IDs for the selected command, its declared peers and consumers of a changed RPC provider. Check touched smoke packages with their build tag. |
 | Compose only | Check every template command and a generated worker with the actual Compose model and runtime probes. |
-| Dockerfile, ignore file or Bake | Build and scan every template command and a generated worker. Preserve the registry round trip, image identity, layer checks and runtime probes. |
+| Dockerfile, ignore file or Bake | Build and scan every template command and a generated worker. Preserve the registry round trip, image identity, layer checks and runtime probes. Changes to base image declarations require full verification. |
 | CI control logic, tooling, release inputs, exporter implementation, generated repositories, unknown changes, deletions, moves, modes and empty diffs | Full verification, including race, adoption, compatibility, complete isolated product bootstrap, security, images, evidence and rehearsal as applicable. |
 
 The focused Go checks also run for schema, generator and dependency changes. Inactive service files fail selection. New services, peer changes, unlisted bindings, build directives and generated markers in handwritten packages force full verification. A PR can require several groups, for example `contracts+images+worker`. Only full verification creates a complete receipt.

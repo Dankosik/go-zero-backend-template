@@ -179,6 +179,14 @@ def select_checks(fields, packages):
             checks.update(("dependencies", "contracts", "export", "race"))
             continue
         if path in ("build/Dockerfile", "build/docker-bake.hcl", ".dockerignore", "deploy/compose.yaml"):
+            if path == "build/Dockerfile":
+                if status != b"M":
+                    return "full", "new Dockerfile"
+                before_bases, after_bases = (
+                    re.findall(rb"(?im)^[ \t]*FROM[ \t]+.*$", subprocess.check_output(["git", "cat-file", "blob", oid]))
+                    for oid in (old, new))
+                if before_bases != after_bases or any(line.endswith(b"\\") for line in after_bases):
+                    return "full", "Docker base inputs changed"
             checks.update(("runtime" if path == "deploy/compose.yaml" else "images", "worker"))
             images.add("*")
             continue
@@ -219,7 +227,8 @@ def select_checks(fields, packages):
         checks.add("images")
     if ENV.get("REPO_SCRATCH"):
         write(Path(ENV["REPO_SCRATCH"], "scope.json"),
-              dict(files=sorted(active), smoke=sorted(smoke), images=sorted(images)))
+              dict(files=sorted(active), smoke=sorted(smoke), images=sorted(images),
+                   boundary_check=bool(smoke) and checks <= {"runtime", "images", "worker"}))
     return "+".join(sorted(checks)), "combined checks for the tested diff"
 
 
@@ -248,6 +257,9 @@ def scope(folder):
     selected = json.loads((scratch / "scope.json").read_bytes())
     check_packages(set(selected["files"]))
     check_packages(set(selected["smoke"]), smoke=True)
+    if selected["boundary_check"]:
+        suite("boundaries", ["-run", "^TestRepositoryImportBoundaries$", "./dev/generator"],
+              {(output("go", "list", "-m") + "/dev/generator", "TestRepositoryImportBoundaries")})
     wanted = set(selected["images"])
     if wanted:
         plan = json.loads((folder / "plan.json").read_bytes())

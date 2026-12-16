@@ -146,6 +146,7 @@ selected() {
 
 prepare_worker() (
   cd "$scratch/links"
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
   go run ./dev/generator add-service clock worker
   git init -q -b main
   git add --all

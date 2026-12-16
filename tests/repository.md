@@ -18,6 +18,8 @@ For Docker changes compare identical build-instruction, runtime label, Compose, 
 
 Try a wrong entrypoint, UID zero, a missing CA bundle, mismatched peer port, absent smoke case, stalled worker, failed scanner and refused drain. Each must block the relevant check. Verify the builder, local tags and test containers are cleaned up after an interruption. Repeat on an empty cache. Record cache transfer, build, scan wait and smoke time separately. Overlapping database preparation does not add its entire duration to elapsed time.
 
+A smoke-only edit must still pass the ordinary, foundation and smoke import boundary checks. Importing the service's own logic from its black-box probe or removing the smoke build constraint must fail before starting containers.
+
 Identify the tested commit, base, run and attempt from the CI report. Use a disposable checkout of that commit, including the original merge commit for a PR. Verify both parents before repeating the comparison. An unavailable merge ref cannot be reconstructed by checking out the contributor head alone.
 
 Run `just verify-source BASE_SHA` for the source and contract stages. Use `just audit-tools` before the stand-alone `just security` and `just verify-images` commands. Use `just smoke S/C` for interactive debugging of one group. For the entire gate use `just pr BASE_SHA`. Each separate run creates a new report. A successful focused check cannot fill in a failed full run.
