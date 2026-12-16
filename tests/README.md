@@ -32,7 +32,7 @@ Use [testkit](../internal/platform/testkit/README.md) for shared fixtures and as
 | Stop the relay after PubAck and before completion | Retry with the same event ID. Verify a duplicate beyond the broker window still applies once locally. |
 | Crash a consumer before commit, then after commit before ACK | First case rolls back and applies on retry. Second case skips the already committed effect. |
 | Exhaust retries on a malformed message | A visible recoverable record survives and authorized redrive keeps the original identity. |
-| Lose a provider response after successful payment | Resolve through the existing provider reference. No second charge and no premature stock release. |
+| [Lose a provider response after successful payment](../docs/patterns/research/saga-choreography.md#a-successful-charge-with-no-answer) | Resolve through the existing provider reference. No second charge and no premature stock release. |
 | Pause Valkey or the telemetry collector | Bound waiting, preserve authoritative outcomes and recover after restart. Repeat on Redis before advertising compatibility. |
 | Send synthetic secret markers through failures, including 404, overload and RPC errors | No raw marker in logs, traces, metrics, problem responses or uploaded evidence. Inspect source output before collection. |
 | Change River maintenance leader with old job kinds outstanding | Recovery still recognizes every kind. Exhausted and cancelled obligations survive automatic cleanup until explicit disposition. |

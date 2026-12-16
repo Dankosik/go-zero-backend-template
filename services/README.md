@@ -37,7 +37,7 @@ Client → Gateway → Orders → Catalog → optional Valkey
                                                 Orders ← StockReleased ─┘
 ```
 
-Every arrow crossing a database boundary by event uses a producer Outbox and a consumer Inbox where local state changes. The example uses choreography. A future orchestrator would need explicit transition ownership, deadlines and recovery state.
+Every arrow crossing a database boundary by event uses a producer Outbox and a consumer Inbox where local state changes. In this choreography, [Orders directs recovery after a definitive decline](../docs/patterns/research/saga-choreography.md#where-the-shop-directs-recovery). A future orchestrator would need explicit transition ownership, deadlines and recovery state.
 
 ## Failure rehearsal
 
