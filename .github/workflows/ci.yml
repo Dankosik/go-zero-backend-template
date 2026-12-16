@@ -102,7 +102,7 @@ jobs:
           just tools
           just audit-tools
           just security
-          bash dev/security.sh reports "$PWD/out/reports"
+          python3 -IB dev/security.py reports "$PWD/out/reports"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: checks-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}

@@ -62,10 +62,7 @@ func verifyTools() error {
 	return nil
 }
 
-func run(args []string) error {
-	if len(args) == 3 && args[0] == "new-project" {
-		return newProject(args[1], args[2])
-	}
+func runServices(args []string, extraUsage string) error {
 	if err := verifyTools(); err != nil {
 		return err
 	}
@@ -131,7 +128,7 @@ func run(args []string) error {
 		}
 		return nil
 	default:
-		return errors.New("use new-project MODULE DEST, add-service NAME api|rpc|worker [--rpc-client=NAME], generate, check or verify-tools")
+		return errors.New("use " + extraUsage + "add-service NAME api|rpc|worker [--rpc-client=NAME], generate, check or verify-tools")
 	}
 }
 

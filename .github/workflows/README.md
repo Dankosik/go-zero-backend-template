@@ -33,6 +33,8 @@ Inspect `out/reports/inputs.json`, `checks.json` and the applicable rehearsal fo
 
 Only successful full checks on protected main can populate the template's public module download cache. Exact keys include OS, architecture, tool pins and module inputs. Go checks the cached archives through its proxy protocol. Installed binaries, build outputs, advisory databases and candidate data stay outside the cache. Adoption runs cold and generated products start without this cache. Delete a suspect cache from Actions and rerun full verification.
 
+Both template and product runs check the complete plan, phase order, test records, OCI graph and binary hashes with the [evidence verifier](../../dev/evidence.py). Only template runs and explicit candidates rehearse transfer with temporary keys. A saved `checks.json` alone cannot establish that the rehearsal or upload succeeded.
+
 ## Merging several reviews
 
 Prefer a [GitHub merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) on eligible organization repositories. On a personal repository keep strict checks enabled. From a trusted maintainer checkout with authenticated GitHub CLI, inspect `gh pr list --json number,headRefOid`. Pass only reviewed heads to the [local queue](../../dev/merge_queue.py) in the intended order.

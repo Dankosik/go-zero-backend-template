@@ -1,0 +1,29 @@
+# ADR 010 — Build batches and the product boundary
+
+**Accepted, 16 December 2026.** Repository maintainers own build policy and distribution. This refines [003](003-distribution.md) and [009](009-repository.md). The trust boundary in [007](007-release.md) stays in force.
+
+## Decision
+
+Keep plain Go as the first path through a checkout. Just names tasks, Go discovers and links commands, Buildx Bake schedules their container builds and Skopeo transfers the saved bytes. Reuse the same Dockerfile for local and verified images. Keep one verifier for complete runs and offline evidence.
+
+The [product exporter](../../dev/generator/project.go) selects individual committed files. A new helper in a shared directory must earn a place in the distribution. Install the service generator, its checks and the repository CLI tests. Keep the exporter, its tests, adoption fixtures and the two [distribution recipes](../../dev/template.just) at the source. The root Just file uses an [optional import](https://just.systems/man/en/imports.html). An export test checks both the available recipes and the absence of distribution commands.
+
+## What stays in the repository
+
+| Responsibility | Why a generic tool alone is insufficient |
+| --- | --- |
+| [Command inventory](../../dev/repo/discover.go) and [contexts](../../dev/repo/context.go) | A package query sees active packages. The repository must also detect a disabled entrypoint, missing profile, unexpected peer or forbidden embedded asset. The image matrix comes from the resulting plan. |
+| [Image driver](../../dev/images.sh) | Provide curated contexts, isolate temporary resources and reconcile each planned image with its saved digest. No separate list of Bake services or generated HCL. |
+| [Runtime probes](../../dev/internal/probe) | A healthy container alone cannot demonstrate peer recovery, completion of active work during drain or a clean worker stop. Service owners supply the operation. |
+| [Test recording](../../dev/verify.py) and [evidence validation](../../dev/evidence.py) | Record named Go events at execution. Reconcile the plan, phases, actual binary, OCI graph, inventory and probe subjects before accepting a complete run. The same verifier checks sealed attachments without the source checkout. |
+| [Security policy](../../dev/security.py) | Scanners find issues. The project binds results to the tested manifest and enforces database freshness and exception scope. Use [Grype's supported settings](https://oss.anchore.com/docs/reference/grype/configuration/) and database commands instead of reading its private cache files. |
+
+## Alternatives and costs
+
+The [comparison](../../tests/repository-build.md) evaluated the same three services. The sequential driver is a viable fallback for a constrained runner. Bake is already in the pinned Buildx plugin. Its [matrix](https://docs.docker.com/build/bake/matrices/) removes per-process build invocation logic and its [OCI exporter](https://docs.docker.com/build/exporters/oci-docker/) removes the builder's need to share the registry network namespace. The price is a small HCL file, host storage and potentially concurrent compilation. Bake has no authority to decide which services exist.
+
+`ko` produced the same Go binaries and handled the real traffic when given explicit arguments. Adopting it would require changing the startup and asset contracts and providing equivalent build provenance. Adding a postprocessor or maintaining a second image path would increase the work for adopters. Reconsider if these contracts change. Introducing another task engine or release orchestrator would still leave discovery, service behavior and offline trust policy to the repository.
+
+## Updates and reversal
+
+New products receive the new layout. Existing products can keep their previous revision. Compare a fresh export with the recorded distribution and review changes to local recipes, service templates and tests before applying them. Update the image driver, Bake file, workflow, CLI entrypoint, policy scripts and verifier together. No schema or service migration is required. Revert that set together if digest preservation, isolated product creation or runner capacity regresses. Check an existing sealed candidate and a fresh candidate after changing the verifier. A test key cannot authorize publication.

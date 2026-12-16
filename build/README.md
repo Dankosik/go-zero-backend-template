@@ -10,6 +10,8 @@ The [image driver](../dev/images.sh) prints the paths of the resulting `out/loca
 
 Use the driver to prepare a fresh build context for each command. It asks `dev/repo context` for module metadata, selected Go sources and required assets. The [ignore file](../.dockerignore) applies a second filter. Passing the checkout directly to Docker bypasses dependency selection.
 
+The [Bake matrix](docker-bake.hcl) consumes the selected IDs from the checked plan. There is no service list to maintain in HCL. One invocation builds the batch and loads local tags or writes separate OCI layouts. Buildx may schedule targets concurrently. If a batch fails, rerun it before using any local tag.
+
 The [Dockerfile](Dockerfile) checks the Go patch against `go.mod`, downloads and verifies modules in a separate layer and checks both module files for changes. Compilation uses the package directory, disables CGO and network access, and keeps only the Go build cache in a mutable cache mount. The builder uses the Dockerfile frontend bundled with BuildKit. Credentials have no build argument or layer in this workflow.
 
 The runtime adds one root-owned executable at `/app` with mode 0555 to Distroless. It starts as UID and GID 65532 with `/app -f /config/service.yaml`. Mount one readable YAML file there read-only. Keep secrets outside the build context. The source label uses the GitHub repository when available and otherwise the Go module address. The revision label identifies the checkout, with a local marker for interactive builds.
@@ -18,9 +20,9 @@ The runtime adds one root-owned executable at `/app` with mode 0555 to Distroles
 
 Run `just verify-images` from a clean checkout on an isolated Linux amd64 runner with a local Docker socket, Docker Engine 28 or later, Buildx, Compose, curl, Skopeo and the repository security tools. Local cross-platform runs require Linux amd64 emulation, `sort -z` and `sha256sum`. They provide development feedback. Native Linux amd64 CI is required for release evidence. When the host lacks `readelf`, the driver uses the pinned Go image to read the executable with a read-only mount and networking disabled.
 
-The driver requires an assigned run directory and plan. Each run creates a private Docker bridge and an ephemeral registry published only on a random loopback port. A fresh BuildKit container shares the registry network namespace. Its build steps use a separate bridge. Only the builder sees the registry at `127.0.0.1:5000`. The client and scanners use the published loopback port. The temporary Docker configuration contains only CLI plugin links. Skopeo accepts unsigned candidates from that local endpoint during export.
+The driver requires an assigned run directory and plan. Each run creates a private Docker bridge and an ephemeral registry published only on a random loopback port. A fresh BuildKit container uses a bridge for its build steps and writes OCI layouts directly to the host. The builder needs no registry access for export. The temporary Docker configuration contains only CLI plugin links.
 
-Buildx checks the Dockerfile and emits one OCI index per command with SLSA v1 provenance. The commit timestamp supplies `SOURCE_DATE_EPOCH`. Skopeo copies the full index by digest with `--all --preserve-digests`. Each `images/S/C/` directory in the run contains the following evidence.
+Buildx checks the shared Dockerfile separately, then Bake emits one OCI index per command with SLSA v1 provenance. The commit timestamp supplies `SOURCE_DATE_EPOCH`. The driver looks up each expected image name in Buildx metadata and hashes the corresponding index. A temporary Skopeo policy permits unsigned OCI inputs only under the physical image directory for this run. Skopeo copies the full index to the loopback registry with `--all --preserve-digests`. The reported destination digest must match the saved index. Each `images/S/C/` directory in the run contains the following evidence.
 
 | File | Meaning |
 | --- | --- |

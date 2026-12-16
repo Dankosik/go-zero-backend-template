@@ -4,6 +4,7 @@
 
 ### Repository
 
+* Switched image batches to Buildx Bake with per-command OCI output. Keep the driver, HCL, workflow and evidence verifier together when updating an existing checkout. New products retain service generation and CLI tests, while project creation and distribution tests stay in the template.
 * Select docs, service or full checks in one PR job. Reproduce them with `just verify-change BASE_SHA`. Protect main and seed nightly verification with a successful manual full run before relying on scheduled coverage.
 
 * Added command discovery, checked local and Linux builds, isolated non-root images and an offline candidate handoff.

@@ -2,6 +2,8 @@ set default-list
 set positional-arguments
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+import? 'dev/template.just'
+
 export GOBIN := justfile_directory() / ".tools/bin"
 export PATH := GOBIN + ":" + env("PATH")
 export GOTOOLCHAIN := "local"
@@ -23,9 +25,6 @@ verify-tools:
 
 doctor PROFILE="core":
     bash dev/tools.sh "$1"
-
-new-project MODULE DEST:
-    go run ./dev/generator new-project "$@"
 
 # Add an api, rpc or worker service with optional --rpc-client=NAME.
 add-service NAME KIND *options:
@@ -86,22 +85,19 @@ images:
 
 # Build and exercise an isolated process group without publishing any ports.
 smoke TARGET="":
-    @t="$1"; if [[ -z "$t" ]]; then t=$(python3 dev/verify.py single); fi; bash dev/images.sh image "$t"; bash dev/smoke.sh smoke "$t"
+    bash dev/smoke.sh smoke "$1"
 
 up TARGET="":
-    @t="$1"; if [[ -z "$t" ]]; then t=$(python3 dev/verify.py single); fi; bash dev/images.sh image "$t"; bash dev/smoke.sh up "$t"
+    bash dev/smoke.sh up "$1"
 
 probe TARGET="":
-    @t="$1"; if [[ -z "$t" ]]; then t=$(python3 dev/verify.py single); fi; bash dev/smoke.sh probe "$t"
+    bash dev/smoke.sh probe "$1"
 
 down TARGET="":
-    @t="$1"; if [[ -z "$t" ]]; then t=$(python3 dev/verify.py single); fi; bash dev/smoke.sh down "$t"
+    bash dev/smoke.sh down "$1"
 
 verify-images:
     bash dev/ci.sh images
-
-verify-product:
-    bash dev/ci.sh product
 
 # Select the PR checks for the current clean HEAD.
 verify-change BASE:
@@ -120,4 +116,4 @@ candidate TARGET VERSION BASE:
     bash dev/ci.sh candidate "$3" "$1" "$2"
 
 verify-evidence DIR:
-    @paths=$(mise bin-paths | paste -sd: -); PATH="$paths:$PATH" bash dev/release.sh verify "$1"
+    @paths=$(mise bin-paths | paste -sd: -); PATH="$paths:$PATH" python3 -IB dev/evidence.py verify "$1"

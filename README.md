@@ -59,20 +59,22 @@ Restart Rates and wait for readiness to return 200. Stop processes with Ctrl-C. 
 
 ## Create a product
 
-GitHub's **Use this template** copies the entire reference checkout, including the example services. For a clean product, clone this repository as shown above and use `just new-project`. Install mise, review `mise.toml` and choose a new destination outside this repository.
+GitHub's **Use this template** copies the entire reference checkout, including the example services. To export a clean product use Go and Git from the clone above. Pick a new destination outside this repository. If you have Just, `just new-project example.org/measure ../measure` runs the same exporter.
+
+```sh
+go run ./dev/generator new-project example.org/measure ../measure
+cd ../measure
+```
+
+Review `mise.toml` in the new product. Install mise and set up just the generation tools to add the first service.
 
 ```sh
 mise trust
-mise install --locked
-mise exec -- just tools
-mise exec -- just verify-tools
-mise exec -- just new-project example.org/measure ../measure
-cd ../measure
-mise trust
-mise install --locked
-mise exec -- just tools
-mise exec -- just add-service solo api
-mise exec -- just foundation
+mise install --locked go just protoc buf jq
+export PATH="$(mise bin-paths | paste -sd: -):$PATH"
+just tools
+just add-service solo api
+just check
 go run ./services/solo/cmd/solo
 ```
 

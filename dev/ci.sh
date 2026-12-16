@@ -23,6 +23,9 @@ finish() {
   trap - EXIT
   if [[ $result != 0 ]]; then
     echo "Verification failed during $phase (exit $result)" >&2
+    if [[ $phase == evidence && -f $report/checks.json ]]; then
+      mv "$report/checks.json" "$report/checks.incomplete.json"
+    fi
     printf '%s\n' "$phase" >out/failed-phase.txt
     if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
       echo "Failed during $phase (exit $result)." >>"$GITHUB_STEP_SUMMARY"
@@ -45,7 +48,7 @@ for prior in reports candidate; do
   fi
 done
 mkdir "$report"
-python3 dev/verify.py inputs "$report" "$action" "$base"
+python3 -IB dev/verify.py inputs "$report" "$action" "$base"
 mode=$(jq -er .mode "$report/inputs.json")
 step() {
   phase=$1
@@ -84,7 +87,7 @@ documentation() {
 
 plain() {
   go build -mod=readonly ./...
-  python3 dev/verify.py test "$mode" plain
+  python3 -IB dev/verify.py test "$mode" plain
 }
 
 prepare() {
@@ -108,13 +111,13 @@ check_source() {
   git diff --exit-code --quiet HEAD
   just generate
   git diff --exit-code --quiet HEAD
-  python3 dev/verify.py test "$mode" source
+  python3 -IB dev/verify.py test "$mode" source
 }
 
 if [[ $action == hosted || $action == change ]]; then
   phase=profile
   profile=$(python3 -IB dev/verify.py profile "$report")
-  step secrets bash dev/security.sh checkout "$report"
+  step secrets python3 -IB dev/security.py checkout "$report"
   if [[ $profile == integrity ]]; then exit 0; fi
   step documentation documentation
   case "$profile" in
@@ -141,8 +144,8 @@ case "$action" in
   contracts|security|images|product)
     prepare
     case "$action" in
-      contracts) go run ./dev/generator check; step contracts bash dev/contracts.sh "$report" ;;
-      security) step security bash dev/security.sh source "$report" ;;
+      contracts) go run ./dev/generator check; step contracts python3 -IB dev/contracts.py "$report" ;;
+      security) step security python3 -IB dev/security.py source "$report" ;;
       images) step images bash dev/images.sh verify "$report" ;;
       product) [[ $mode == template ]]; step product bash dev/product.sh "$report" ;;
     esac
@@ -160,27 +163,26 @@ if [[ $action == candidate ]]; then
   [[ ${4:?missing version} =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 2
 fi
 step source check_source
-step contracts bash dev/contracts.sh "$report"
+step contracts python3 -IB dev/contracts.py "$report"
 if [[ $action == source ]]; then exit 0; fi
 
 phase=audit-tools
 just audit-tools
-python3 dev/verify.py tools "$report"
+python3 -IB dev/verify.py tools "$report"
 if [[ $mode == template ]]; then step product bash dev/product.sh "$report"; fi
-step security bash dev/security.sh source "$report"
+step security python3 -IB dev/security.py source "$report"
 step images bash dev/images.sh verify "$report"
 phase=coverage
-python3 dev/verify.py finish "$report"
-if [[ $mode == template || $action == candidate ]]; then
-  step rehearsal bash dev/release.sh rehearse "$report"
-fi
+python3 -IB dev/verify.py finish "$report"
+phase=evidence
+python3 -IB dev/evidence.py check "$report"
 if [[ $action == candidate ]]; then
   phase=seal
-  bash dev/release.sh seal "$report" "$3" "$4"
-  bash dev/release.sh verify "$PWD/out/candidate"
-  bash dev/security.sh reports "$PWD/out/candidate"
+  python3 -IB dev/evidence.py seal "$report" "$3" "$4"
+  python3 -IB dev/evidence.py verify "$PWD/out/candidate"
+  python3 -IB dev/security.py reports "$PWD/out/candidate"
   echo "Sealed $PWD/out/candidate"
 fi
 phase=reports
-bash dev/security.sh reports "$report"
+python3 -IB dev/security.py reports "$report"
 echo "Verified $report"

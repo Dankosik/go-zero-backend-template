@@ -28,6 +28,8 @@ The attempt lock is `out/.checking`. On abrupt interruption, confirm there is no
 
 ## Evidence boundaries
 
+The [Stage 2 build comparison](repository-build.md) separates warm export timings, real runtime behavior and the independent product check.
+
 The 16 December 2026 development runs exercised a clean module with three services and two repository tools, the independent API product, loopback RPC recovery, termination with active work and a separate worker. The local Docker host was macOS arm64 with Linux amd64 emulation. The executable hashes extracted from the three template images matched the separately linked Linux binaries. Renaming the container test caused the harness to reject the empty selection. A missing service profile, a command disabled by build constraints and a private embedded asset each failed their own check. The [PR and main checks](https://github.com/Dankosik/go-zero-backend-template/actions/workflows/ci.yml) report hosted results per revision.
 
 A status on a merge commit covers that tree. A main push is checked again after a squash merge. Local Docker Desktop or OrbStack runs can exercise the same workflow under emulation. Native Linux amd64 and actual branch protection must be checked on the hosting platform. A copied project needs its own hosted configuration. The adjacent-version tests use fixtures. Durable state, deployments, real signing authority and recovery against live providers have no coverage here.

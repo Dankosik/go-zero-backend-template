@@ -64,41 +64,39 @@ start_registry() {
     [[ $endpoint =~ ^127\.0\.0\.1:[0-9]+$ ]] || die 'expected a loopback registry'
     curl -fsS --noproxy '*' --retry 8 --retry-all-errors --retry-delay 1 --max-time 3 "http://$endpoint/v2/" >/dev/null
 
-    jq -n --arg endpoint "$endpoint" '{
-        default:[{type:"reject"}], transports:{docker:{($endpoint):[{type:"insecureAcceptAnything"}]}}
+    jq -n --arg layout "$out/images" '{
+        default:[{type:"reject"}], transports:{oci:{($layout):[{type:"insecureAcceptAnything"}]}}
     }' > "$tmp/policy.json"
-    printf '[registry."127.0.0.1:5000"]\n  http = true\n' > "$tmp/buildkitd.toml"
     builder="verify-$run"
     docker buildx create --name "$builder" --driver docker-container \
-        --driver-opt "network=container:$registry" --driver-opt "image=$buildkit_image" \
-        --buildkitd-flags=--oci-worker-net=bridge \
-        --buildkitd-config "$tmp/buildkitd.toml" --bootstrap
+        --driver-opt "image=$buildkit_image" --buildkitd-flags=--oci-worker-net=bridge --bootstrap
 }
 
-build_image() {
-    local id=$1
-    shift
-    local ctx="$tmp/context/$id"
-    mkdir -p "$(dirname "$ctx")"
-    go run ./dev/repo context "$id" "$ctx" "$platform"
+bake_images() {
+    local id ctx ids
+    local flags=(--provenance=false)
+    while IFS= read -r id; do
+        ctx="$tmp/context/$id"
+        mkdir -p "$(dirname "$ctx")" "$out/images/$id"
+        "$tmp/repo" context "$id" "$ctx" "$platform" </dev/null
+        if [[ $mode == verify ]]; then
+            (cd "$ctx" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$out/images/$id/context.sha256"
+        fi
+        cp .dockerignore build/Dockerfile "$ctx/"
+    done < "$tmp/ids"
+    ids=$(paste -sd, "$tmp/ids")
+    export COMMANDS="$ids" CONTEXTS="$tmp/context" PLATFORM="$platform" REPOSITORY="$1"
+    export SOURCE="$source" REVISION="$revision" SOURCE_DATE_EPOCH="$epoch" LAYOUT=''
     if [[ $mode == verify ]]; then
-        (cd "$ctx" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$out/images/$id/context.sha256"
+        docker buildx build --builder "$builder" --check --platform "$platform" "$tmp/context/${ids%%,*}"
+        LAYOUT="$out/images"
+        flags=(--builder "$builder" --allow "fs.write=$LAYOUT" --metadata-file "$tmp/build.json" "--provenance=mode=min,version=v1")
     fi
-    cp .dockerignore "$ctx/"
-    if [[ $mode == verify && ! -e $tmp/dockerfile.checked ]]; then
-        docker buildx build --builder "$builder" --check --platform "$platform" -f build/Dockerfile "$ctx"
-        touch "$tmp/dockerfile.checked"
-    fi
-    docker buildx build -f build/Dockerfile --platform "$platform" --sbom=false \
-        --build-arg "SERVICE=${id%/*}" --build-arg "COMMAND=${id#*/}" \
-        --build-arg "SOURCE=$source" --build-arg "REVISION=$revision" \
-        --build-arg "SOURCE_DATE_EPOCH=$epoch" "$@" "$ctx"
+    docker buildx bake -f build/docker-bake.hcl --allow "fs.read=$tmp/context" --sbom=false "${flags[@]}" images
 }
 
 local_image() {
     local id=$1 dir="$out/images/$1" repo="local-$checkout/$1" image
-    mkdir -p "$dir"
-    build_image "$id" --load --provenance=false --tag "$repo:local"
     image=$(docker image inspect --format '{{.Id}}' "$repo:local")
     [[ $image =~ ^sha256:[a-f0-9]{64}$ ]] || die "missing local image ID for $id"
     jq -n --arg id "$id" --arg repository "$repo" --arg image "$image" \
@@ -122,15 +120,12 @@ blob_path() {
 candidate_image() {
     local id=$1 dir="$out/images/$1" repo="$endpoint/$run/$1"
     local digest index manifest config attestation provenance
-    mkdir -p "$dir"
-    build_image "$id" --builder "$builder" --tag "127.0.0.1:5000/$run/$id:candidate" \
-        --provenance=mode=min,version=v1 --metadata-file "$tmp/build.json" \
-        --output type=registry,oci-mediatypes=true,rewrite-timestamp=true,compression=gzip
-    digest=$(jq -er '."containerimage.digest"' "$tmp/build.json")
+    digest=$(jq -er --arg tag "$repo:candidate" '.[] | select(.["image.name"] == $tag) | .["containerimage.digest"]' "$tmp/build.json")
     index=$(blob_path "$dir" "$digest")
-    skopeo --policy "$tmp/policy.json" copy --all --preserve-digests --src-no-creds --src-tls-verify=false \
-        "docker://$repo@$digest" "oci:$dir/oci:candidate"
     printf '%s  %s\n' "${digest#*:}" "$index" | sha256sum -c -
+    skopeo --policy "$tmp/policy.json" copy --all --preserve-digests --dest-no-creds --dest-tls-verify=false \
+        --digestfile "$tmp/copied" "oci:$dir/oci:candidate" "docker://$repo:candidate"
+    [[ $(cat "$tmp/copied") == "$digest" ]] || die "registry changed the index for $id"
 
     manifest=$(jq -er 'select(.manifests|length==2) | .manifests[] |
         select(.platform.os=="linux" and .platform.architecture=="amd64") | .digest' "$index")
@@ -191,7 +186,7 @@ inspect_image() {
     hash=$(sha256sum < "$tmp/app")
     jq --arg hash "${hash%% *}" '.binary_sha256=$hash' "$dir/image.json" > "$dir/image.tmp"
     mv "$dir/image.tmp" "$dir/image.json"
-    REPO_IMAGE_APP="$tmp/app" bash dev/security.sh image "$ref" "$dir"
+    REPO_IMAGE_APP="$tmp/app" python3 -IB dev/security.py image "$ref" "$dir"
     rm "$tmp/app" "$tmp/ca.crt"
 }
 
@@ -204,6 +199,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 run=$(basename "$tmp" | tr '[:upper:]' '[:lower:]')
+go build -mod=readonly -o "$tmp/repo" ./dev/repo
 module=$(go list -m -f '{{.Path}}')
 awk '$1=="FROM" { print ($2=="--platform=$BUILDPLATFORM" ? $3 : $2) }' build/Dockerfile |
     jq -Rse 'split("\n") | map(select(length>0)) | length == 2 and
@@ -217,7 +213,7 @@ case "$mode" in
     image)
         out=out/local
         plan="$tmp/plan.json"
-        go run ./dev/repo list --json > "$plan"
+        "$tmp/repo" list --json > "$plan"
         select_targets "${2:-}"
         platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
         checkout=$(pwd -P | shasum -a 256 | cut -c 1-16)
@@ -231,11 +227,12 @@ case "$mode" in
         mkdir "$out/.image-lock" || die 'another local image build is active'
         lock="$out/.image-lock"
         if [[ ! -e $out/refs.json ]]; then echo '{}' > "$out/refs.json"; fi
+        bake_images "local-$checkout"
         while IFS= read -r target; do local_image "$target" </dev/null; done < "$tmp/ids"
         ;;
     verify)
         [[ ${2:-} == /* && -d $2 ]] || die 'expected a new absolute run directory'
-        out=$2
+        out=$(cd "$2" && pwd -P)
         plan="$out/plan.json"
         select_targets ""
         platform=linux/amd64
@@ -247,6 +244,7 @@ case "$mode" in
         mkdir "$out/images"
         echo '{}' > "$out/refs.json"
         start_registry
+        bake_images "$endpoint/$run"
         while IFS= read -r target; do candidate_image "$target" </dev/null; done < "$tmp/ids"
         while IFS= read -r target; do inspect_image "$target" </dev/null; done < "$tmp/ids"
         bash dev/smoke.sh verify "$out"
