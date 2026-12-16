@@ -3,6 +3,15 @@ set -euo pipefail
 
 action=${1:?expected a verification phase}
 base=${2-}
+part=''
+if [[ $action == hosted ]]; then
+  part=$base
+  base=''
+  case "$part" in
+    ''|source|product|finish) ;;
+    *) echo 'Unknown hosted phase' >&2; exit 2 ;;
+  esac
+fi
 export GOTOOLCHAIN=local GOWORK=off GOENV=off GOFLAGS='' PYTHONDONTWRITEBYTECODE=1
 tool_paths=$(mise bin-paths | paste -sd: -)
 export PATH="$PWD/.tools/bin:$tool_paths:$PATH"
@@ -69,7 +78,7 @@ prepare() {
 check_source() {
   just static
   go run ./dev/repo build
-  go run ./dev/repo linux
+  if [[ $part != source ]]; then go run ./dev/repo linux; fi
   go vet -tags foundation ./...
   go vet -tags smoke ./...
   golangci-lint run --timeout=6m ./...
@@ -99,7 +108,23 @@ case "$action" in
   *) echo 'Unknown verification phase' >&2; exit 2 ;;
 esac
 
-step plain plain
+publish_part() {
+  phase=reports
+  cp "$scratch/phases" "$report/"
+  bash dev/security.sh reports "$report"
+  exit 0
+}
+
+if [[ $part == product ]]; then
+  if [[ $mode == template ]]; then
+    step product bash dev/product.sh "$report"
+  else
+    touch "$scratch/phases"
+  fi
+  publish_part
+fi
+
+if [[ $part != finish ]]; then step plain plain; fi
 phase=tools
 just tools
 prepare
@@ -107,14 +132,32 @@ if [[ $action == candidate ]]; then
   jq -e --arg id "${3:?missing target}" '.targets | any(.id == $id)' "$report/plan.json" >/dev/null
   [[ ${4:?missing version} =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 2
 fi
-step source check_source
-step contracts bash dev/contracts.sh "$report"
+if [[ $part == finish ]]; then
+  phase="join"
+  for producer in source product; do
+    cmp "$report/inputs.json" "out/$producer/inputs.json"
+  done
+  cmp "$report/plan.json" out/source/plan.json
+  cp out/source/{plain,source}.json "$scratch/"
+  cp out/source/compatibility.json "$report/"
+  cat out/source/phases out/product/phases >"$scratch/phases"
+  if [[ $mode == template ]]; then cp out/product/product.json "$report/"; fi
+  phase=linux
+  go run ./dev/repo linux
+else
+  step source check_source
+  step contracts bash dev/contracts.sh "$report"
+  if [[ $part == source ]]; then
+    cp "$scratch"/{plain,source}.json "$report/"
+    publish_part
+  fi
+fi
 if [[ $action == source ]]; then exit 0; fi
 
 phase=audit-tools
 just audit-tools
 python3 dev/verify.py tools "$report"
-if [[ $mode == template ]]; then step product bash dev/product.sh "$report"; fi
+if [[ $mode == template && $part != finish ]]; then step product bash dev/product.sh "$report"; fi
 step security bash dev/security.sh source "$report"
 step images bash dev/images.sh verify "$report"
 phase=coverage
