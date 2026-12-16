@@ -65,7 +65,7 @@ import (
 		t.Fatal(err)
 	}
 	dst := filepath.Join(root, "product")
-	if err := newProject("product.invalid/app", "../product"); err != nil {
+	if err := run([]string{"new-project", "product.invalid/app", "../product"}); err != nil {
 		t.Fatal(err)
 	}
 	for name, want := range map[string]string{

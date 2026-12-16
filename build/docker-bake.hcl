@@ -20,5 +20,11 @@ target "images" {
     REVISION = REVISION
     SOURCE_DATE_EPOCH = SOURCE_DATE_EPOCH
   }
-  output = LAYOUT == "" ? ["type=docker"] : ["type=oci,tar=false,dest=${LAYOUT}/${id}/oci,rewrite-timestamp=true,compression=gzip"]
+  output = LAYOUT == "" ? [{ type = "docker" }] : [{
+    type = "oci"
+    tar = "false"
+    dest = "${LAYOUT}/${id}/oci"
+    rewrite-timestamp = "true"
+    compression = "gzip"
+  }]
 }

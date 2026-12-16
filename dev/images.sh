@@ -120,7 +120,7 @@ blob_path() {
 candidate_image() {
     local id=$1 dir="$out/images/$1" repo="$endpoint/$run/$1"
     local digest index manifest config attestation provenance
-    digest=$(jq -er --arg key "${id/\//_}" '.[$key]."containerimage.digest"' "$tmp/build.json")
+    digest=$(jq -er --arg tag "$repo:candidate" '.[] | select(.["image.name"] == $tag) | .["containerimage.digest"]' "$tmp/build.json")
     index=$(blob_path "$dir" "$digest")
     printf '%s  %s\n' "${digest#*:}" "$index" | sha256sum -c -
     skopeo --policy "$tmp/policy.json" copy --all --preserve-digests --dest-no-creds --dest-tls-verify=false \
