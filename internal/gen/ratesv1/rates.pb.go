@@ -69,6 +69,7 @@ type GetRateResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Tier          *string                `protobuf:"bytes,1,opt,name=tier,proto3,oneof" json:"tier,omitempty"`
 	RateBps       *int64                 `protobuf:"varint,2,opt,name=rate_bps,json=rateBps,proto3,oneof" json:"rate_bps,omitempty"`
+	Revision      *string                `protobuf:"bytes,3,opt,name=revision,proto3,oneof" json:"revision,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -117,6 +118,13 @@ func (x *GetRateResponse) GetRateBps() int64 {
 	return 0
 }
 
+func (x *GetRateResponse) GetRevision() string {
+	if x != nil && x.Revision != nil {
+		return *x.Revision
+	}
+	return ""
+}
+
 var File_rates_v1_rates_proto protoreflect.FileDescriptor
 
 const file_rates_v1_rates_proto_rawDesc = "" +
@@ -124,12 +132,14 @@ const file_rates_v1_rates_proto_rawDesc = "" +
 	"\x14rates/v1/rates.proto\x12\brates.v1\"2\n" +
 	"\x0eGetRateRequest\x12\x17\n" +
 	"\x04tier\x18\x01 \x01(\tH\x00R\x04tier\x88\x01\x01B\a\n" +
-	"\x05_tier\"`\n" +
+	"\x05_tier\"\x8e\x01\n" +
 	"\x0fGetRateResponse\x12\x17\n" +
 	"\x04tier\x18\x01 \x01(\tH\x00R\x04tier\x88\x01\x01\x12\x1e\n" +
-	"\brate_bps\x18\x02 \x01(\x03H\x01R\arateBps\x88\x01\x01B\a\n" +
+	"\brate_bps\x18\x02 \x01(\x03H\x01R\arateBps\x88\x01\x01\x12\x1f\n" +
+	"\brevision\x18\x03 \x01(\tH\x02R\brevision\x88\x01\x01B\a\n" +
 	"\x05_tierB\v\n" +
-	"\t_rate_bps2N\n" +
+	"\t_rate_bpsB\v\n" +
+	"\t_revision2N\n" +
 	"\fRatesService\x12>\n" +
 	"\aGetRate\x12\x18.rates.v1.GetRateRequest\x1a\x19.rates.v1.GetRateResponseB*Z(example.com/backend/internal/gen/ratesv1b\x06proto3"
 

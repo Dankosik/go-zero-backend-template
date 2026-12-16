@@ -15,4 +15,5 @@ message GetRateRequest {
 message GetRateResponse {
   optional string tier = 1;
   optional int64 rate_bps = 2;
+  optional string revision = 3;
 }
