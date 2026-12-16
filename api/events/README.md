@@ -26,7 +26,7 @@ Reject duplicate or ambiguous headers. Store the original subject, immutable att
 | `inventory.rejected.v1` | Inventory | Orders records unavailable stock. |
 | `payments.succeeded.v1` | Payments | Orders confirms the matching order. |
 | `payments.failed.v1` | Payments | Orders starts compensation after a definitive failure. |
-| `orders.release-requested.v1` | Orders | Inventory releases the matching reservation. This is a directed request. |
+| `orders.release-requested.v1` | Orders | Inventory releases the matching reservation. This is a [directed request](../../docs/patterns/research/saga-choreography.md#where-the-shop-directs-recovery). |
 | `inventory.released.v1` | Inventory | Orders completes cancellation. |
 | `orders.confirmed.v1` | Orders | Notifications schedules delivery. |
 

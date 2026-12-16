@@ -72,6 +72,10 @@ def revision(action, base=None):
                 base = None
         elif event == "workflow_dispatch":
             base = payload["inputs"]["base"]
+        elif event == "schedule":
+            require(ENV["GITHUB_REF"] == "refs/heads/main" and ENV["GITHUB_REF_PROTECTED"] == "true",
+                    "Nightly verification requires protected main")
+            base = commit(ENV["NIGHTLY_BASE"])
         else:
             raise SystemExit("Unsupported GitHub event")
     if action == "candidate" and ENV.get("GITHUB_ACTIONS") == "true":
@@ -97,6 +101,58 @@ def revision(action, base=None):
                 run_id=ENV.get("GITHUB_RUN_ID", "local"), attempt=int(ENV.get("GITHUB_RUN_ATTEMPT", 1)),
                 workflow=ENV.get("GITHUB_WORKFLOW_REF"), workflow_sha=ENV.get("GITHUB_WORKFLOW_SHA"),
                 ref=ENV.get("GITHUB_REF"), policy=digest("dev/policy/mode"))
+
+
+PROSE = re.compile(
+    rb"(?:docs/(?:patterns/research/[a-z0-9-]+|(?:architecture|patterns|operations)/README|"
+    rb"decisions/[a-z0-9-]+|technology)|(?:tests|api(?:/(?:events|http))?|services(?:/[a-z0-9]+)?|"
+    rb"internal/platform/[a-z0-9-]+)/README)\.md"
+)
+
+
+def service_tests():
+    policy = json.loads(Path("dev/policy/service-tests.json").read_bytes())
+    require(policy and any(policy.values()), "Missing service test policy")
+    for path, names in policy.items():
+        require(path.endswith(".go") and isinstance(names, list)
+                and all(isinstance(name, str) and name.startswith("Test") for name in names),
+                "Check the editable service files and their required tests")
+    return policy
+
+
+def profile(inputs):
+    event = inputs["event"]
+    if event == "push":
+        return "integrity", "main push"
+    if inputs["mode"] == "product" or event in ("schedule", "workflow_dispatch"):
+        return "full", "product or explicit full verification"
+    raw = subprocess.check_output([
+        "git", "diff", "--raw", "--no-abbrev", "--no-renames", "-z",
+        inputs["base"], inputs["tested"], "--"])
+    if not raw:
+        return "full", "empty comparison"
+    fields = raw.split(b"\0")
+    require(fields.pop() == b"" and len(fields) % 2 == 0, "Invalid Git diff")
+    editable = {variant.encode() for name in service_tests()
+                for variant in (name, name.removesuffix(".go") + "_test.go")}
+    service = False
+    for header, path in zip(fields[::2], fields[1::2], strict=True):
+        before, after, old, new, status = header.split()
+        if (before, after, status) not in ((b":000000", b"100644", b"A"),
+                                           (b":100644", b"100644", b"M")):
+            return "full", "deletion, move or file mode change"
+        if PROSE.fullmatch(path):
+            continue
+        if path not in editable:
+            return "full", "change outside approved paths"
+        for oid in ([old, new] if status == b"M" else [new]):
+            data = subprocess.check_output(["git", "cat-file", "blob", oid])
+            if re.search(rb"//(?:go:|\s*\+build)|Code generated", data):
+                return "full", "generated source or Go directive"
+        service = True
+    if service:
+        return "service", "editable Go service files"
+    return "docs", "documentation only"
 
 
 def tools():
@@ -190,18 +246,24 @@ def record_tests(mode, stage):
     root = output("go", "list", "-m")
     required = {(root + "/dev/generator", "TestCheckBoundariesIncludesTestImports"),
                 (root + "/dev/generator", "TestPlanPreflightsAllOutputsBeforeWriting"),
+                (root + "/dev/generator", "TestRepositoryImportBoundaries"),
                 (root + "/dev/repo", "TestRepositoryCLI/inventory"),
                 (root + "/dev/repo", "TestRepositoryCLI/context"),
                 (root + "/dev/repo", "TestRepositoryCLI/embeddedPrivateAsset")}
     if mode == "template":
         required.add((root + "/dev/generator", "TestProjectUsesOnlyCommittedProductFiles"))
-    suites = {"ordinary": (["./..."], required)} if stage == "plain" else {
-        "race": (["-race", "./..."], required)}
+        for path, names in service_tests().items():
+            require(Path(path).is_file(), f"Missing editable service file {path}")
+            required.update((root + "/" + str(Path(path).parent), name) for name in names)
+    require(stage in ("plain", "source", "service"), "Unknown test stage")
+    suites = {"race": (["-race", "./..."], required)} if stage == "source" else {
+        "ordinary": (["./..."], required)}
     if mode == "template" and stage != "plain":
         names = Path("dev/policy/contract-tests.txt").read_text().splitlines()
         require(bool(names), "No contract tests required")
-        suites["contract"] = (["-tags", "foundation", "./tests/contract"], {
+        suites["contract" if stage == "source" else "process"] = (["-tags", "foundation", "./tests/contract"], {
             (root + "/tests/contract", name) for name in names})
+    if mode == "template" and stage == "source":
         suites["adoption"] = (["-tags", "foundation", "./tests/adoption"],
                               {(root + "/tests/adoption", "TestAdopt")})
     data = {"tests": [], "suites": {}}
@@ -228,7 +290,27 @@ def finish(folder):
 
 
 def main(cmd, *args):
-    if cmd == "inputs":
+    if cmd == "check-export":
+        files = json.loads(Path(args[0], ".foundation-files.json").read_bytes())["files"]
+        require(not any(PROSE.fullmatch(path.encode()) for path in files),
+                "A documentation shortcut now overlaps the product inventory")
+    elif cmd == "profile":
+        inputs = json.loads(Path(args[0], "inputs.json").read_bytes()) if args else revision("hosted")
+        name, reason = profile(inputs)
+        if args:
+            require(name == ENV.get("CI_PROFILE", name), "Verification profile changed")
+            print(f"Profile {name} ({reason})", file=sys.stderr)
+            if ENV.get("GITHUB_STEP_SUMMARY"):
+                with open(ENV["GITHUB_STEP_SUMMARY"], "a") as summary:
+                    print(f"### {name} — {reason}\n", file=summary)
+                    for field in ("tested", "base", "head"):
+                        print(f"* {field} `{inputs[field] or '-'}`", file=summary)
+                    if inputs["base"] and name != "integrity":
+                        print(f"\nOn the tested checkout run `just verify-change {inputs['base']}`.\n", file=summary)
+                        if inputs["event"] in ("schedule", "workflow_dispatch"):
+                            print(f"If local selection is narrow, also run `just pr {inputs['base']}`.\n", file=summary)
+        print(name)
+    elif cmd == "inputs":
         write(Path(args[0], "inputs.json"), revision(args[1], args[2] or None))
     elif cmd == "tools":
         if args:

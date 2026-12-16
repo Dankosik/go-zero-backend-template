@@ -103,6 +103,8 @@ Run `just generate`. Implement the new method in `services/maths/internal/logic/
 
 ## Verify a change
 
+During iteration run the closest package test or `just test quotes`. Before opening a PR, commit the change and run `just verify-change "$BASE_SHA"` with Lychee 0.24.2 on PATH. The [selection rules](../../.github/workflows/README.md#profiles) use a clean checkout and a full ancestor SHA. Local branch results can differ from GitHub's tested merge when the target moves. Use the original merge commit to reproduce a hosted failure.
+
 Use `just list-targets` for service/command IDs. `just build S` and `just run S` select the primary command S/S. For another role use its full ID. The native output is `out/bin/S/C/app`. The two repository tools live under `out/bin/_tools/dev`. Use `just test S` to test a specific service. A new process must be a complete Go package in `services/S/cmd/C` with a readable `services/S/etc/C.yaml` and a [probe](../../deploy/README.md). For an extra worker add `{"kind":"worker"}` in `services/S/smoke/C/case.json`. Its command name may contain internal hyphens. Keep the primary profile generator-owned.
 
 Use `just doctor`, `just doctor image` or, after `just audit-tools`, `just doctor release`. The full gate needs Python 3.11+, Bash, Git, curl, a race-capable C compiler, a local Docker daemon with Buildx and Compose, network access to public dependencies and several GB of temporary storage. Linux amd64 installs checked CLI plugins in an isolated configuration. No GitHub token is required locally.

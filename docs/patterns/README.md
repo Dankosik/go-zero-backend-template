@@ -17,12 +17,12 @@ Priorities express design intent. P0 covers baseline reliability, P1 needs a con
 | [Graceful shutdown](research/graceful-shutdown.md) | P0 | Framework lifecycle and resource ordering. Can a replica leave unfinished work recoverable and keep dependencies open until their last use? |
 | [Timeout budget](research/timeout-budget.md) | P0 | Shared deadline policy. Does a child call leave time for the parent to persist a result? |
 | [Dead-letter handling](research/dead-letter-handling.md) | P0 | [Broker integration](../../internal/platform/jetstream/README.md) and runbook. Who owns an exhausted delivery, and can they recover it before expiry without repeating an effect? |
-| Optimistic locking | P1 | Repository example. Is a stale revision rejected without overwriting a winner? |
+| [Optimistic locking](research/optimistic-locking.md) | P1 | Repository example. Is a stale revision rejected without overwriting the winner? Can two accepted writes break a shared rule? |
 | [Cursor pagination](research/cursor-pagination.md) | P1 | Query and API example. How does a client resume across ties and concurrent changes, and which view does it read? |
-| Bulkhead | P1 | Framework limits and separate pools or queues. Can one workload exhaust unrelated capacity? |
-| Request coalescing | P1 | Cache policy. Can concurrent misses share work safely across cancellation and authorization scopes? |
+| [Bulkhead](research/bulkhead.md) | P1 | Admission limits and separate pools or queues. Which requests still finish on time when another workload saturates a shared dependency? |
+| [Request coalescing](research/request-coalescing.md) | P1 | Cache policy. Can concurrent misses share work safely across cancellation and authorization scopes? |
 | [Distributed lock](research/distributed-lock.md) | P1 | Worked example if local constraints cannot coordinate ownership. Can a stale holder still write after lease expiry? |
-| Saga choreography | P1 | Shop example. Can a failed payment release exactly the matching reservation? |
+| [Saga choreography](research/saga-choreography.md) | P1 | [Shop checkout](../../services/README.md#two-independent-milestones). What evidence lets Inventory release the matching reservation after a payment failure? |
 | Saga orchestration | P2 | Alternative example. Can a coordinator restart and resume compensation from durable state? |
 | CQRS | P2 | Separate projection example. Can a reader detect lag and rebuild safely? |
 | Event sourcing | P2 | Dedicated model. Can historical events reconstruct state through schema evolution? |

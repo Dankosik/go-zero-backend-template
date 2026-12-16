@@ -90,7 +90,7 @@ just build solo
 just smoke solo
 ```
 
-The [smoke check](deploy/README.md) builds a non-root image, exercises real requests on a private loopback network and verifies termination. From this template checkout use `just smoke standalone` or `just smoke quotes`. See [the full PR gate](.github/workflows/README.md) and [offline candidates](docs/operations/release.md). No registry credentials or production deployment are included.
+The [smoke check](deploy/README.md) builds a non-root image, exercises real requests on a private loopback network and verifies termination. From this template checkout use `just smoke standalone` or `just smoke quotes`. See [PR verification profiles](.github/workflows/README.md) and [offline candidates](docs/operations/release.md). No registry credentials or production deployment are included.
 
 ## Product direction
 

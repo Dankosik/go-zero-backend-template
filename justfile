@@ -99,7 +99,11 @@ down TARGET="":
 verify-images:
     bash dev/ci.sh images
 
-# Test the current clean HEAD against an explicit comparison commit.
+# Select the PR checks for the current clean HEAD.
+verify-change BASE:
+    bash dev/ci.sh change "$1"
+
+# Run the full gate against an explicit comparison commit.
 pr BASE:
     bash dev/ci.sh pr "$1"
 

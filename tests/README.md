@@ -14,7 +14,7 @@ Run [the implemented local checks](foundation.md) for the go-zero slice. The ful
 | `tests/contract` | Mounted HTTP, loopback RPC and event compatibility | Authorization precedence, malformed input, cancellation, limits and stable problem codes. |
 | `tests/integration` | Actual database, broker and cache behavior | Simultaneous inserts, non-owner role denial, cache timeout and broker confirmation. |
 | `tests/e2e` | Interactions between independent images | A confirmed order produces one durable notification request. |
-| `tests/resilience` | Fault injection and recovery | Stop a process after commit but before ACK. Restart and inspect the ledger. |
+| `tests/resilience` | Fault injection and recovery | Stop a process after commit but before ACK. Restart and inspect the ledger. [Slow one workload and measure timely replies for its neighbor](../docs/patterns/research/bulkhead.md#what-would-demonstrate-isolation). |
 | `tests/compatibility` | Release transitions and rollback | Read old persisted jobs and events through a mixed-version deployment. |
 
 Use [testkit](../internal/platform/testkit/README.md) for shared fixtures and assertions. Keep each service's decisive invariants with that service. Per-package unit tests must run without Docker. Name filters, skipped dependencies and build tags must be visible in results.
@@ -32,7 +32,7 @@ Use [testkit](../internal/platform/testkit/README.md) for shared fixtures and as
 | Stop the relay after PubAck and before completion | Retry with the same event ID. Verify a duplicate beyond the broker window still applies once locally. |
 | Crash a consumer before commit, then after commit before ACK | First case rolls back and applies on retry. Second case skips the already committed effect. |
 | Exhaust retries on a malformed message | A visible recoverable record survives and authorized redrive keeps the original identity. |
-| Lose a provider response after successful payment | Resolve through the existing provider reference. No second charge and no premature stock release. |
+| [Lose a provider response after successful payment](../docs/patterns/research/saga-choreography.md#a-successful-charge-with-no-answer) | Resolve through the existing provider reference. No second charge and no premature stock release. |
 | Pause Valkey or the telemetry collector | Bound waiting, preserve authoritative outcomes and recover after restart. Repeat on Redis before advertising compatibility. |
 | Send synthetic secret markers through failures, including 404, overload and RPC errors | No raw marker in logs, traces, metrics, problem responses or uploaded evidence. Inspect source output before collection. |
 | Change River maintenance leader with old job kinds outstanding | Recovery still recognizes every kind. Exhausted and cancelled obligations survive automatic cleanup until explicit disposition. |
