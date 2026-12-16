@@ -14,12 +14,13 @@ func TestProjectUsesOnlyCommittedProductFiles(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "source")
 	fixture := fstest.MapFS{
-		"go.mod":                            {Data: []byte("module source.invalid/base\n")},
-		"dev/policy/mode":                   {Data: []byte("template\n")},
-		"dev/templates/product.md":          {Data: []byte("committed")},
-		"dev/templates/product-security.md": {Data: []byte("private reporting")},
-		".github/workflows/ci.yml":          {Data: []byte("committed workflow")},
-		"internal/platform/peer/rpc_test.go": {Data: []byte(`package peer_test
+		"go.mod":                                  {Data: []byte("module source.invalid/base\n")},
+		"dev/policy/mode":                         {Data: []byte("template\n")},
+		"dev/templates/product.md":                {Data: []byte("committed")},
+		"dev/templates/product-security.md":       {Data: []byte("private reporting")},
+		"dev/templates/product-generator.go.tmpl": {Data: []byte("package main\n")},
+		".github/workflows/ci.yml":                {Data: []byte("committed workflow")},
+		"internal/platform/peer/client_test.go": {Data: []byte(`package peer_test
 
 import (
 	alias "source.invalid/base/internal/platform/local"
@@ -28,6 +29,7 @@ import (
 `)},
 		"README.md": {}, "SECURITY.md": {}, "internal/platform/peer/private.key": {},
 		"dev/templates/private.key": {}, "other/main.go": {}, "dev/product.sh": {},
+		"dev/generator/private.go": {}, "internal/platform/peer/private.go": {},
 	}
 	for _, name := range projectAssets {
 		if fixture[name] == nil {
@@ -36,9 +38,6 @@ import (
 				fixture[name].Data = []byte("package fixture\n")
 			}
 		}
-	}
-	for _, dir := range projectPackages {
-		fixture[dir+"/file.go"] = &fstest.MapFile{Data: []byte("package fixture\n")}
 	}
 	if err := os.CopyFS(src, fixture); err != nil {
 		t.Fatal(err)
@@ -69,13 +68,13 @@ import (
 		t.Fatal(err)
 	}
 	for name, want := range map[string]string{
-		"README.md":                "committed",
-		"SECURITY.md":              "private reporting",
-		"dev/policy/mode":          "product\n",
-		".github/workflows/ci.yml": "committed workflow",
-		"dev/templates/product.md": "committed",
-		"go.mod":                   "module product.invalid/app\n",
-		"internal/platform/peer/rpc_test.go": `package peer_test
+		"README.md":                 "committed",
+		"SECURITY.md":               "private reporting",
+		"dev/policy/mode":           "product\n",
+		".github/workflows/ci.yml":  "committed workflow",
+		"dev/generator/commands.go": "package main\n",
+		"go.mod":                    "module product.invalid/app\n",
+		"internal/platform/peer/client_test.go": `package peer_test
 
 import (
 	alias "product.invalid/app/internal/platform/local"
@@ -88,7 +87,11 @@ import (
 			t.Errorf("%s = %q, %v, want %q", name, data, err, want)
 		}
 	}
-	for _, name := range []string{"dev/templates/untracked", "dev/templates/private.key", "dev/product.sh", "internal/platform/peer/private.key", "other", ".git"} {
+	for _, name := range []string{
+		"dev/templates/untracked", "dev/templates/private.key", "dev/product.sh", "internal/platform/peer/private.key", "other", ".git",
+		"dev/generator/private.go", "internal/platform/peer/private.go",
+		"dev/templates/product.md", "dev/templates/product-security.md", "dev/templates/product-generator.go.tmpl",
+	} {
 		if _, err := os.Lstat(filepath.Join(dst, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("unexpected product path %q, stat error %v", name, err)
 		}

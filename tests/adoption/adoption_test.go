@@ -28,6 +28,15 @@ func TestAdopt(t *testing.T) {
 	newProject := []string{"go", "run", "./dev/generator", "new-project", "example.org/acme", product}
 	run(t, template, newProject...)
 	checkInventory(t, snapshot(t, product))
+	nested := filepath.Join(t.TempDir(), "nested")
+	export := exec.CommandContext(t.Context(), "go", "run", "./dev/generator", "new-project", "example.org/nested", nested)
+	export.Dir = product
+	if out, err := export.CombinedOutput(); err == nil || !strings.Contains(string(out), "add-service") || strings.Contains(string(out), "new-project") {
+		t.Fatalf("product must offer only service generation: %v\n%s", err, out)
+	}
+	if _, err := os.Lstat(nested); !os.IsNotExist(err) {
+		t.Fatalf("unexpected nested product: %v", err)
+	}
 	run(t, product, "go", "mod", "tidy", "-diff")
 	generate := func(args ...string) {
 		t.Helper()
@@ -166,9 +175,24 @@ func checkInventory(t *testing.T, files map[string]string) {
 			t.Errorf("incorrect distribution entry for %s", path)
 		}
 	}
-	for _, name := range []string{"LICENSE", "README.md", "SECURITY.md", ".github/workflows/ci.yml", ".github/workflows/candidate.yml", "build/Dockerfile", "dev/verify.py", "mise.lock"} {
+	for _, name := range []string{
+		"LICENSE", "README.md", "SECURITY.md", ".github/workflows/ci.yml", ".github/workflows/candidate.yml",
+		"build/Dockerfile", "dev/verify.py", "mise.lock",
+		"dev/generator/boundaries_test.go", "dev/generator/publish_test.go", "dev/internal/profile/profile.go",
+		"dev/internal/probe/compose_test.go", "dev/internal/probe/plan_test.go", "dev/internal/probe/runtime_test.go",
+		"internal/platform/local/config_test.go", "internal/platform/peer/client_test.go", "internal/platform/peer/server_test.go",
+		"internal/platform/web/json_test.go", "internal/platform/web/server_test.go",
+	} {
 		if files[name] == "" {
 			t.Errorf("missing required product asset %s", name)
+		}
+	}
+	for _, name := range []string{
+		"dev/generator/project.go", "dev/generator/project_test.go", "dev/repo/cli_test.go",
+		"dev/templates/product.md", "dev/templates/product-security.md", "dev/template.just",
+	} {
+		if _, ok := files[name]; ok {
+			t.Errorf("unexpected template asset %s", name)
 		}
 	}
 	if files["dev/policy/mode"] != "product\n" {
