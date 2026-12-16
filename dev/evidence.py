@@ -1,0 +1,544 @@
+"""Verify the offline candidate format. Only rehearse may talk to a registry."""
+
+import gzip
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tarfile
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMA = json.loads((ROOT / "build/evidence.schema.json").read_text())
+INDEX = "application/vnd.oci.image.index.v1+json"
+MANIFEST = "application/vnd.oci.image.manifest.v1+json"
+PREDICATE = "https://slsa.dev/provenance/v1"
+PLATFORM = "linux/amd64"
+MIB = 1024 * 1024
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def unique(pairs):
+    result = dict(pairs)
+    require(len(pairs) == len(result), "duplicate JSON key")
+    return result
+
+
+def read(path):
+    require(path.stat().st_size <= 64 * MIB, f"{path}: metadata too large")
+    obj = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    require(isinstance(obj, dict), f"{path}: expected object")
+    return obj
+
+
+def encoded(obj):
+    return (json.dumps(obj, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
+
+
+def create(path, content):
+    with path.open("xb") as out:
+        out.write(content)
+
+
+def digest(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def inventory(root, *, sealed=False):
+    require(root.is_dir() and not root.is_symlink(), "expected an evidence directory")
+    files = {}
+    total = 0
+
+    def visit(directory):
+        nonlocal total
+        for path in directory.iterdir():
+            name = path.relative_to(root).as_posix()
+            require(len(path.relative_to(root).parts) <= 64 and
+                    not re.search(r"[\x00-\x1f\\:]", name), f"unsafe path {name!r}")
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                before = len(files)
+                visit(path)
+                require(not sealed or len(files) > before, f"unexpected empty directory {name}")
+                continue
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, f"unsafe file {name}")
+            total += info.st_size
+            require(total <= 4 * 1024 * MIB and len(files) < 100000 and
+                    (info.st_size <= 64 * MIB or "/oci/blobs/sha256/" in name), "candidate too large")
+            with path.open("rb") as stream:
+                files[name] = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+
+    visit(root)
+    return files
+
+
+def verify_graph(directory, image):
+    layout = directory / "oci"
+    require(read(layout / "oci-layout") == {"imageLayoutVersion": "1.0.0"}, "invalid layout")
+    blobs = set()
+
+    def blob(desc, media):
+        value = desc["digest"]
+        require(desc["mediaType"] == media and "urls" not in desc and
+                re.fullmatch(SCHEMA["$defs"]["digest"]["pattern"], value), "invalid OCI descriptor")
+        path = layout / "blobs/sha256" / value[7:]
+        require(type(desc["size"]) is int and desc["size"] == path.stat().st_size,
+                f"{path}: descriptor size mismatch")
+        if "data" in desc:
+            require(desc["data"] == "e30=" and value == digest(b"{}"), "unexpected inline data")
+        blobs.add(value[7:])
+        return path
+
+    def document(desc, media):
+        obj = read(blob(desc, media))
+        require(obj["schemaVersion"] == 2 and obj["mediaType"] == media, "invalid OCI document")
+        return obj
+
+    wrapper = read(layout / "index.json")
+    root, = wrapper["manifests"]
+    require(wrapper["schemaVersion"] == 2 and wrapper.get("mediaType", INDEX) == INDEX and
+            root["annotations"]["org.opencontainers.image.ref.name"] == "candidate" and
+            root["digest"] == image["digest"], "wrong candidate index")
+    index = document(root, INDEX)
+    runtime, proof = sorted(index["manifests"], key=lambda d: d["platform"]["os"])
+    require(runtime["platform"] == {"os": "linux", "architecture": "amd64"} and
+            runtime["digest"] == image["manifest"] and image["platform"] == PLATFORM,
+            "unexpected executable manifest")
+    manifest = document(runtime, MANIFEST)
+    config = read(blob(manifest["config"], "application/vnd.oci.image.config.v1+json"))
+    app = config["config"]
+    require(manifest["config"]["digest"] == image["config"] and
+            config["os"] == "linux" and config["architecture"] == "amd64" and
+            config["rootfs"] == {"type": "layers", "diff_ids": image["rootfs"]} and
+            datetime.fromisoformat(config["created"]).timestamp() == image["source_date_epoch"] and
+            app["Labels"]["org.opencontainers.image.revision"] == image["revision"] and
+            app["User"] == "65532:65532" and app["Entrypoint"] == ["/app"] and
+            app["Cmd"] == ["-f", "/config/service.yaml"], "runtime configuration mismatch")
+
+    layer = None
+    for desc, diff_id in zip(manifest["layers"], image["rootfs"], strict=True):
+        with gzip.open(blob(desc, "application/vnd.oci.image.layer.v1.tar+gzip")) as archive:
+            layer = archive.read(128 * MIB + 1)
+        require(len(layer) <= 128 * MIB and digest(layer) == diff_id, "rootfs layer mismatch")
+    require(layer, "missing application layer")
+    with tarfile.open(fileobj=io.BytesIO(layer), mode="r:") as archive:
+        entry = archive.next()
+        require(entry and entry.name == "app" and entry.isfile() and entry.uid == entry.gid == 0
+                and entry.mode == 0o555 and archive.next() is None, "invalid application layer")
+        with archive.extractfile(entry) as binary:
+            require(hashlib.file_digest(binary, "sha256").hexdigest() == image["binary_sha256"],
+                    "application digest mismatch")
+
+    annotations = proof["annotations"]
+    require(proof["platform"] == {"os": "unknown", "architecture": "unknown"} and
+            annotations["vnd.docker.reference.type"] == "attestation-manifest" and
+            annotations["vnd.docker.reference.digest"] == image["manifest"], "wrong attestation")
+    evidence = document(proof, MANIFEST)
+    require(evidence["artifactType"] == "application/vnd.docker.attestation.manifest.v1+json" and
+            evidence["subject"]["digest"] == image["manifest"] and
+            blob(evidence["subject"], MANIFEST) == blob(runtime, MANIFEST) and
+            read(blob(evidence["config"], "application/vnd.oci.empty.v1+json")) == {},
+            "wrong attestation subject")
+    provenance, = evidence["layers"]
+    statement = read(blob(provenance, "application/vnd.in-toto+json"))
+    subject, = statement["subject"]
+    definition = statement["predicate"]["buildDefinition"]
+    require(provenance["annotations"]["in-toto.io/predicate-type"] == PREDICATE and
+            statement["_type"] == "https://in-toto.io/Statement/v1" and
+            statement["predicateType"] == PREDICATE and
+            subject["digest"] == {"sha256": image["manifest"][7:]} and
+            definition["buildType"] == "https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md" and
+            definition["internalParameters"]["targetPlatform"] == PLATFORM,
+            "expected BuildKit provenance for the tested manifest")
+    return blobs, provenance["digest"]
+
+
+def verify_context(directory, target, manifests, tested, config_hash):
+    service, command = target["id"].split("/")
+    paths = {}
+    for line in (directory / "context.sha256").read_text().splitlines():
+        checksum, name = line.split("  ./", 1)
+        require(re.fullmatch("[0-9a-f]{64}", checksum) and name not in paths and
+                Path(name).as_posix() == name and ".." not in Path(name).parts and
+                (name in ("go.mod", "go.sum") or name.startswith(("internal/", f"services/{service}/"))),
+                f"{directory}: invalid build context path")
+        paths[name] = checksum
+    require(all(paths[key] == manifests[key] for key in ("go.mod", "go.sum")) and
+            any(name.startswith(target["package"][2:] + "/") for name in paths),
+            f"{directory}: missing or stale context inputs")
+    if tested:
+        paths[f"services/{service}/etc/{command}.yaml"] = config_hash
+        for name, checksum in paths.items():
+            source = subprocess.check_output(["git", "cat-file", "blob", f"{tested}:{name}"], cwd=ROOT)
+            require(digest(source)[7:] == checksum, f"{name}: differs from tested commit")
+
+
+def verify_inputs(folder, files, action):
+    rehearse = action == "rehearse"
+    inputs = read(folder / "inputs.json")
+    plan = read(folder / "plan.json")
+    tools = read(folder / "tools.json")
+    refs = read(folder / "refs.json")
+    security = read(folder / "security.json")
+    compatibility = read(folder / "compatibility.json")
+    tested = inputs["tested"]
+    source = {k: inputs[k] for k in ("tested", "tree", "repository", "attempt", "run_id")}
+    revision = SCHEMA["$defs"]["revision"]["pattern"]
+    require(type(inputs["schema"]) is int and inputs["schema"] == 1 and inputs["mode"] in ("product", "template") and
+            all(isinstance(source[key], str) and source[key] for key in ("repository", "run_id")) and
+            type(inputs["attempt"]) is int and inputs["attempt"] > 0 and
+            re.fullmatch(revision, tested) and re.fullmatch(revision, inputs["tree"]) and
+            inputs["base"] != tested and
+            (inputs["base"] is None or re.fullmatch(revision, inputs["base"])), "invalid run identity")
+    require(type(plan["schema"]) is int and plan["schema"] == 1 and plan["tools"] and tools["tools"] and tools["modules"],
+            "missing tool or module plan")
+    require(security["status"] == "pass" and security["tested"] == tested and
+            compatibility["status"] == "pass" and compatibility["release"] == "first-release" and
+            all(compatibility[key] == inputs[key] for key in ("tested", "tree", "base", "mode")),
+            "missing or stale security/compatibility results")
+    expected = {"inputs.json", "plan.json", "tools.json", "refs.json", "security.json",
+                "compatibility.json", "checks.json"}
+    if inputs["mode"] == "template":
+        product = read(folder / "product.json")
+        require(product["status"] == "pass" and product["source_commit"] == tested,
+                "failed or stale product test")
+        expected.add("product.json")
+    if rehearse:
+        tree, epoch = subprocess.check_output(
+            ["git", "show", "-s", "--format=%T%n%ct", tested], cwd=ROOT, text=True).split()
+        require(tree == inputs["tree"], "tree differs from tested commit")
+
+    targets = {t["id"]: t for t in plan["targets"]}
+    require(targets and targets.keys() == refs.keys() and len(targets) == len(plan["targets"]) and
+            all(re.fullmatch(SCHEMA["$defs"]["id"]["pattern"], k) for k in targets),
+            "invalid, missing or duplicate target")
+    subject = inputs["subject"] if inputs["action"] == "candidate" else None
+    if not rehearse or inputs["action"] == "candidate":
+        require(subject in targets and inputs["base"], "expected a candidate request for a planned target")
+        validate_version(inputs["version"])
+    projected = expected.copy()
+    records = {k: read(folder / "images" / k / "image.json") for k in targets}
+    images = {}
+    for key, target in targets.items():
+        owner, command = key.split("/")
+        peers = target["peers"]
+        require(target["kind"] in ("api", "rpc", "worker") and
+                target["package"] == f"./services/{owner}/cmd/{command}" and
+                isinstance(peers, list) and (not peers or (target["kind"] == "api" and
+                len(peers) == 1 and targets[peers[0]]["kind"] == "rpc")), f"{key}: invalid plan")
+        prefix = f"images/{key}/"
+        directory = folder / prefix
+        image = records[key]
+        smoke = read(directory / "smoke.json")
+        scan = read(directory / "security.json")
+        probes = ["startup-refusals", "runtime-inspection", "healthy"]
+        if peers:
+            probes.extend(["peer-outage", "peer-recovery"])
+        probes.extend(["ticks", "stopped"] if target["kind"] == "worker" else ["drain"])
+        binary, = scan["go"]
+        provenance = files[prefix + "provenance.json"]
+        statement = read(directory / "provenance.json")
+        artifact, = statement["subject"]
+        require(image["id"] == smoke["id"] == key and image["revision"] == tested and
+                image["platform"] == PLATFORM and type(image["source_date_epoch"]) is int and
+                (not rehearse or image["source_date_epoch"] == int(epoch)) and
+                all(re.fullmatch(SCHEMA["$defs"]["digest"]["pattern"], value) for value in
+                    (image["digest"], image["manifest"], image["config"], scan["inventory"], scan["spdx"],
+                     "sha256:" + image["binary_sha256"], "sha256:" + smoke["config_sha256"])) and
+                binary["subject"] == "sha256:" + image["binary_sha256"] and binary["target"] == key and
+                statement["predicateType"] == PREDICATE and artifact["digest"] == {"sha256": image["manifest"][7:]} and
+                re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}/[a-z0-9._-]+/" + key, image["repository"]) and
+                image["repository"] + "@" + image["manifest"] == refs[key] == smoke["ref"] and
+                image["manifest"] == scan["manifest"] and scan["status"] == "pass" and
+                smoke["platform"] == PLATFORM and smoke["digest"] == image["digest"] and
+                smoke["config"] == image["config"] and smoke["uid"] == smoke["gid"] == 65532 and
+                type(smoke["exit"]) is int and smoke["exit"] == 0 and smoke["checks"] == probes + ["term", "cleanup"] and
+                smoke["peers"] == [{"id": p, "ref": refs[p], "digest": records[p]["digest"],
+                                    "config": records[p]["config"]} for p in peers],
+                f"{key}: stale or failed image checks")
+        images[key] = {
+            "digest": image["digest"], "manifest": image["manifest"], "config": image["config"],
+            "platform": PLATFORM, "binary_sha256": "sha256:" + image["binary_sha256"],
+            "inventory": scan["inventory"], "spdx": scan["spdx"], "provenance": provenance,
+            "peers": {p: records[p]["digest"] for p in peers},
+        }
+        receipts = {prefix + name for name in ("image.json", "security.json", "smoke.json", "provenance.json")}
+        expected.update(receipts)
+        projected.update(receipts)
+        selected = subject is None or key == subject
+        if action == "verify" and not selected:
+            continue
+
+        payload = {prefix + name for name in ("context.sha256", "go-version.json", "inventory.syft.json",
+                                              "sbom.spdx.json", "oci/index.json", "oci/oci-layout")}
+        verify_context(directory, target, tools["manifests"], tested if rehearse else None,
+                       smoke["config_sha256"])
+        version = read(directory / "go-version.json")
+        settings = unique([(s["Key"], s["Value"]) for s in version["Settings"]])
+        require(version["Main"]["Path"] == tools["modules"][0] and
+                version["Path"] == f"{tools['modules'][0]}/{target['package'][2:]}" and
+                version["GoVersion"] == "go" + tools["tools"]["go"]["version"] and
+                settings["CGO_ENABLED"] == "0" and settings["GOOS"] == "linux" and
+                settings["GOARCH"] == "amd64",
+                f"{key}: wrong binary build information")
+        blobs, attested = verify_graph(directory, image)
+        for value in blobs:
+            path = prefix + "oci/blobs/sha256/" + value
+            require(files[path] == "sha256:" + value, f"{path}: corrupt blob")
+            payload.add(path)
+        syft = read(directory / "inventory.syft.json")
+        packages = read(directory / "sbom.spdx.json")["packages"]
+        require(attested == provenance and
+                files[prefix + "inventory.syft.json"] == scan["inventory"] and
+                files[prefix + "sbom.spdx.json"] == scan["spdx"] and
+                syft["artifacts"] and len(syft["artifacts"]) == scan["packages"] and
+                syft["source"]["metadata"]["manifestDigest"] == image["manifest"] and
+                syft["source"]["metadata"]["userInput"] == refs[key] and
+                any(p["name"] == image["repository"] and p["versionInfo"] == image["manifest"] for p in packages),
+                f"{key}: wrong provenance or inventory")
+        notices = [name for name in files if name.startswith(f"notices/{key}/")]
+        require(notices and len(notices) == security["notices"][key]["files"], f"{key}: missing notices")
+        payload.update(notices)
+        expected.update(payload)
+        if selected:
+            projected.update(payload)
+    source["images"] = images
+    return source, expected, projected
+
+
+def verify_checks(folder, files):
+    inputs = read(folder / "inputs.json")
+    checks = read(folder / "checks.json")
+    phases = ["plain", "source", "contracts"]
+    suites = {"ordinary", "race"}
+    if inputs["mode"] == "template":
+        phases.append("product")
+        suites.update(("contract", "adoption"))
+    cases = {(t["suite"], t["package"], t["name"]) for t in checks["tests"] if t["status"] == "pass"}
+    require(type(checks["attempt"]) is int and checks["status"] == "pass" and
+            checks["phases"] == phases + ["security", "images"] and
+            checks["plan"] == files["plan.json"][7:] and
+            all(checks[k] == inputs[k] for k in ("tested", "run_id", "attempt")) and
+            len(cases) == len(checks["tests"]) and {s for s, _, _ in cases} == suites == checks["suites"].keys() and
+            all(p in checks["suites"][s]["packages"] and n for s, p, n in cases),
+            "incomplete, failed or mismatched checks")
+
+
+@contextmanager
+def local_registry(scratch, name):
+    ref = read(ROOT / "build/images.lock.json")["registry"]
+    require(re.fullmatch(r"registry:3[.0-9]+@sha256:[0-9a-f]{64}", ref), "unpinned registry")
+    host = subprocess.check_output(["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+                                   text=True, timeout=30).strip()
+    require(host.startswith("unix://"), "rehearsal requires a local Docker socket")
+    docker = ["docker", "--host", host]
+    bridge = run(scratch, *docker, "network", "create", f"rehearse-{scratch.name}-{name}").decode().strip()
+    cid = scratch / name
+    try:
+        run(scratch, *docker, "run", "--rm", "-d", "--pull=never", "--cidfile", cid,
+            "--network", bridge, "-e", "OTEL_TRACES_EXPORTER=none", "-p", "127.0.0.1::5000", ref)
+        endpoint = run(scratch, *docker, "port", cid.read_text().strip(), "5000/tcp").decode().strip()
+        require(re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}", endpoint), "expected loopback registry")
+        run(scratch, "curl", "-qfsS", "--noproxy", "*", "--retry", "8", "--retry-all-errors",
+            "--retry-delay", "1", "--max-time", "3", f"http://{endpoint}/v2/")
+        yield endpoint
+    finally:
+        try:
+            if cid.exists() and cid.read_text().strip():
+                run(scratch, *docker, "rm", "-fv", cid.read_text().strip())
+        finally:
+            run(scratch, *docker, "network", "rm", bridge)
+
+
+def run(scratch, *args, reject=None):
+    env = {"PATH": os.environ["PATH"], "HOME": str(scratch), "DOCKER_CONFIG": str(scratch),
+           "HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1",
+           "NO_PROXY": "127.0.0.1", "COSIGN_PASSWORD": ""}
+    result = subprocess.run(args, check=False, cwd=scratch, env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=180)
+    if reject:
+        require(result.returncode == 1 and reject in result.stderr, f"failed negative control: {reject!r}")
+    elif result.returncode:
+        raise ValueError(f"{args[0]} failed: {result.stderr.decode(errors='replace')}")
+    return result.stdout
+
+
+def record_version(path, value):
+    try:
+        create(path, value.encode())
+        return "created"
+    except FileExistsError:
+        return "replay" if path.read_text() == value else "conflict"
+
+
+def transfer(scratch, directory, source, destination, key, image, version):
+    root, manifest = image["digest"], image["manifest"]
+    src = f"docker://{source}/{key}"
+    dst = f"{destination}/{key}"
+    skopeo = ["skopeo", "--policy", "policy.json"]
+    copy = [*skopeo, "copy", "--quiet", "--all", "--preserve-digests"]
+    push = ["--dest-no-creds", "--dest-tls-verify=false"]
+    pull = ["--src-no-creds", "--src-tls-verify=false"]
+    run(scratch, *copy, *push, f"oci:{directory}/oci:candidate", src + ":candidate")
+    run(scratch, *copy, *pull, *push, src + "@" + root, f"docker://{dst}:stage")
+    restored = scratch / "restore" / key
+    restored.parent.mkdir(exist_ok=True, parents=True)
+    run(scratch, *copy, *pull, f"docker://{dst}@{root}", f"oci:{restored}:candidate")
+    expected = inventory(directory / "oci/blobs")
+    require(inventory(restored / "blobs") == expected and
+            read(restored / "index.json")["manifests"][0]["digest"] == root,
+            f"{key}: changed graph on restore")
+    ref = dst + "@" + root
+    bundle = directory / "index.bundle"
+    run(scratch, "cosign", "sign", "-y", "--allow-http-registry", "--key", "cosign.key",
+        "--signing-config", "signing.json", "--bundle", bundle, ref)
+    verify = ["cosign", "verify", "--allow-http-registry", "--insecure-ignore-tlog",
+              "--trusted-root", "root.json", "--key"]
+    run(scratch, *verify, "cosign.pub", ref)
+    run(scratch, *verify, "wrong.pub", ref, reject=b"failed to verify signature")
+    verify_bundle(scratch, directory, manifest, "cosign.pub", reject=b"digests do not match")
+
+    journal = restored.parent / (restored.name + "." + version)
+    require(record_version(journal, root) == "created" and record_version(journal, root) == "replay" and
+            record_version(journal, manifest) == "conflict", "version replay or conflict not detected")
+    actual = run(scratch, *skopeo, "inspect", "--raw", "--no-creds", "--tls-verify=false",
+                 "docker://" + dst + ":stage")
+    require(digest(actual) == journal.read_text(), "staged digest changed")
+    run(scratch, *verify, "cosign.pub", ref)
+
+
+def verify_bundle(scratch, directory, value, public, reject=None):
+    run(scratch, "cosign", "verify-blob-attestation", "--key", public, "--trusted-root", "root.json",
+        "--insecure-ignore-tlog", "--type", "https://sigstore.dev/cosign/sign/v1",
+        "--bundle", directory / "index.bundle", directory / "oci/blobs/sha256" / value[7:], reject=reject)
+
+
+def verify_receipt(scratch, folder, receipt, reject=None):
+    run(scratch, "cosign", "verify-blob", "--key", folder / "rehearsal.pub", "--trusted-root", "root.json",
+        "--insecure-ignore-tlog", "--bundle", folder / "rehearsal.bundle", receipt, reject=reject)
+
+
+def rehearse(scratch, folder, source, receipt):
+    require(":" not in str(folder), "OCI paths cannot contain colons")
+    inputs = read(folder / "inputs.json")
+    version = inputs["version"] if inputs["action"] == "candidate" else "v0.0.0"
+    validate_version(version)
+    run(scratch, "cosign", "signing-config", "create", "--out", "signing.json")
+    run(scratch, "cosign", "generate-key-pair")
+    run(scratch, "cosign", "generate-key-pair", "--output-key-prefix", "wrong")
+    create(folder / "rehearsal.pub", (scratch / "cosign.pub").read_bytes())
+    with local_registry(scratch, "src") as src, local_registry(scratch, "dst") as dst:
+        allow = [{"type": "insecureAcceptAnything"}]
+        policy = {"default": [{"type": "reject"}],
+                  "transports": {"oci": {"": allow}, "docker": {src: allow, dst: allow}}}
+        create(scratch / "policy.json", encoded(policy))
+        for key, image in source["images"].items():
+            print(f"Restoring {key}@{image['digest']} with a test-only key", flush=True)
+            transfer(scratch, folder / "images" / key, src, dst, key, image, version)
+    create(folder / "rehearsal.json", receipt)
+    run(scratch, "cosign", "sign-blob", "-y", "--key", "cosign.key", "--signing-config", "signing.json",
+        "--bundle", folder / "rehearsal.bundle", folder / "rehearsal.json")
+    altered = json.loads(receipt)
+    altered["tested"] = "0" * 40
+    create(scratch / "wrong.json", encoded(altered))
+    verify_receipt(scratch, folder, "wrong.json", reject=b"failed to verify signature")
+
+
+def check_files(files, expected):
+    differences = files.keys() ^ expected
+    require(not differences, f"missing or unexpected files: {sorted(differences)[:5]!r}")
+
+
+def validate_version(version):
+    rule = SCHEMA["properties"]["version"]
+    require(len(version) <= rule["maxLength"] and re.fullmatch(rule["pattern"], version),
+            "expected vMAJOR.MINOR.PATCH")
+
+
+def copy_candidate(folder, attachments, release, sums):
+    destination = folder.parent / "candidate"
+    destination.mkdir(mode=0o700)
+    for name in sorted(attachments):
+        target = destination / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with (folder / name).open("rb") as src, target.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+    require(inventory(destination) == attachments, "evidence changed while sealing")
+    create(destination / "release.json", release)
+    create(destination / "SHA256SUMS", sums)
+
+
+def main(action, directory, *request):
+    folder = Path(directory).absolute()
+    files = inventory(folder, sealed=action == "verify")
+    source, expected, projected = verify_inputs(folder, files, action)
+    inputs = read(folder / "inputs.json")
+    subject, version = inputs["subject"], inputs["version"]
+    if action == "seal":
+        require(request == (subject, version), "unexpected candidate request")
+    verify_checks(folder, files)
+    if action == "verify":
+        full = read(folder / "rehearsal.json")["evidence"]
+        require(re.fullmatch(SCHEMA["$defs"]["digest"]["pattern"], full), "missing full evidence digest")
+    else:
+        full = digest(encoded({k: files[k] for k in expected}))
+    receipt = encoded(dict(**source, trust="test-only", status="pass", subject=subject, version=version,
+                           controls=["round-trip", "wrong-key", "wrong-manifest", "version-conflict"],
+                           evidence=full, attachments=digest(encoded({k: files[k] for k in projected}))))
+    with TemporaryDirectory() as work:
+        scratch = Path(work)
+        run(scratch, "cosign", "trusted-root", "create", "--out", "root.json")
+        if action == "rehearse":
+            check_files(files, expected)
+            rehearse(scratch, folder, source, receipt)
+        require((folder / "rehearsal.json").read_bytes() == receipt, "run differs from signed transfer")
+        verify_receipt(scratch, folder, folder / "rehearsal.json")
+        signed = {"rehearsal.json", "rehearsal.pub", "rehearsal.bundle"}
+        expected.update(signed)
+        projected.update(signed)
+        for key, image in source["images"].items():
+            if action == "verify" and key != subject:
+                continue
+            verify_bundle(scratch, folder / "images" / key, image["digest"], folder / "rehearsal.pub")
+            expected.add(f"images/{key}/index.bundle")
+            if key == subject:
+                projected.add(f"images/{key}/index.bundle")
+    if action == "rehearse":
+        return
+
+    sealed = {"release.json", "SHA256SUMS"}
+    check_files(files, expected | sealed if action == "verify" else expected)
+    attachments = {k: files[k] for k in projected}
+    source["images"] = {subject: source["images"][subject]}
+    release = encoded(dict(**source, schema=1, trust="test-only", previous="first-release",
+                           subject=subject, version=version, files=attachments))
+    files["release.json"] = digest(release)
+    sums = "".join(f"{files[name][7:]}  {name}\n" for name in sorted(projected | {"release.json"})).encode()
+    if action == "seal":
+        copy_candidate(folder, attachments, release, sums)
+    else:
+        require((folder / "release.json").read_bytes() == release, "invalid release manifest")
+        require((folder / "SHA256SUMS").read_bytes() == sums, "invalid checksum set")
+    print(f"{action}: {subject} {version} {source['images'][subject]['digest']} (test-only)")
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        main(*sys.argv[1:])
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, EOFError,
+            RecursionError, tarfile.TarError, subprocess.SubprocessError) as error:
+        sys.exit(f"release: {error}")

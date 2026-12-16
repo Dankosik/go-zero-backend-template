@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ ${1:-} != --isolated ]]; then
+  report=${1:?expected an absolute report directory}
+  [[ $report == /* && -d $report && ! -e $report/product.json && ! -L $report/product.json ]]
+  changes=$(git status --porcelain --untracked-files=all)
+  [[ $(cat dev/policy/mode) == template && -z $changes ]]
+  revision=$(git rev-parse HEAD)
+  stage=$(mktemp -d "${TMPDIR:-/tmp}/product.XXXXXXXX")
+  stage=$(cd "$stage" && pwd -P)
+  trap 'find "$stage" -type d -exec chmod u+w {} +; rm -rf -- "$stage"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  go run ./dev/generator new-project example.org/measure "$stage/measure"
+  go run ./dev/generator new-project example.net/events "$stage/events"
+  cp dev/product.sh "$stage/check.sh"
+  mkdir "$stage/bin" "$stage/home" "$stage/tmp" "$stage/docker" "$stage/docker/cli-plugins" "$stage/seed"
+  for tool in bash git docker mise python3; do
+    ln -s "$(command -v "$tool")" "$stage/bin/$tool"
+  done
+  socket=$(docker context inspect --format '{{(index .Endpoints "docker").Host}}')
+  [[ $socket == unix://* ]] || { echo "Product verification requires a local Docker socket" >&2; exit 1; }
+  for name in buildx compose; do
+    plugin=$(docker info --format '{{json .ClientInfo.Plugins}}' | jq -er --arg name "$name" '.[] | select(.Name==$name) | .Path')
+    ln -s "$plugin" "$stage/docker/cli-plugins/docker-$name"
+  done
+  source_root=$(pwd -P)
+  (
+    cd "$stage"
+    env -i HOME="$stage/home" TMPDIR="$stage/tmp" PATH="$stage/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+      DOCKER_HOST="$socket" DOCKER_CONFIG="$stage/docker" GOENV=off GOWORK=off GOTOOLCHAIN=local \
+      GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 bash check.sh --isolated "$revision" "$source_root"
+  )
+  [[ $(git rev-parse HEAD) == "$revision" ]]
+  cp "$stage/product.json" "$report/product.json"
+  exit 0
+fi
+
+stage=$PWD
+revision=${2:?expected template commit}
+source_root=${3:?expected template path}
+builder=$(awk '$1=="FROM" && $2=="--platform=$BUILDPLATFORM" {print $3}' measure/build/Dockerfile)
+[[ $builder =~ ^golang:[^@]+@sha256:[a-f0-9]{64}$ ]]
+generation_image=$builder
+if [[ $(docker version --format '{{.Server.Arch}}') != amd64 ]]; then
+  generation_image=$(docker buildx imagetools inspect --raw "$builder" | python3 -c '
+import hashlib, json, sys
+ref, digest = sys.argv[1].split("@sha256:")
+index = sys.stdin.buffer.read()
+if hashlib.sha256(index).hexdigest() != digest:
+    raise SystemExit("Unexpected Go builder index")
+manifest, = [m for m in json.loads(index)["manifests"] if
+             m["platform"]["os"] == "linux" and m["platform"]["architecture"] == "amd64"]
+print(ref + "@" + manifest["digest"])
+' "$builder")
+fi
+
+prepare() {
+  docker run --rm -i --platform linux/amd64 --user "$(id -u):$(id -g)" \
+    --cap-drop ALL --security-opt no-new-privileges --workdir /generated/src \
+    --mount "type=bind,src=$PWD,dst=/generated/src" --mount "type=bind,src=$stage/seed,dst=/tmp/generation" \
+    -e HOME=/tmp/generation -e GOPATH=/tmp/generation/go -e GOENV=off -e GOTOOLCHAIN=local -e GOWORK=off \
+    -e GIT_CONFIG_NOSYSTEM=1 -e GIT_TERMINAL_PROMPT=0 -e GOMAXPROCS=4 \
+    "$generation_image" bash -euo pipefail -s -- "$@" "$revision" "$source_root" <<'GENERATE'
+module=$1 name=$2 kind=$3 revision=$4
+[[ $(uname -sm) == 'Linux x86_64' && ! -e "$5/dev/product.sh" && ! -e "$5/.tools" ]]
+[[ ! -e /var/run/docker.sock && ! -e /run/docker.sock && -z ${DOCKER_HOST:-} ]]
+[[ ! -e .git && ! -e .tools && ! -e .env && ! -e dev/product.sh && ! -e services ]]
+[[ $(cat dev/policy/mode) == product ]]
+version=$(awk '$1=="version:" {print $2}' .github/workflows/ci.yml)
+sha=$(awk '$1=="sha256:" {print $2}' .github/workflows/ci.yml)
+[[ $version =~ ^[0-9]{4}\.[0-9]{1,2}\.[0-9]+$ && $sha =~ ^[a-f0-9]{64}$ ]]
+if [[ $kind == api ]]; then
+  [[ -z $(ls -A "$HOME") ]]
+  curl -fsSL --retry 2 --max-time 120 --proto '=https' --proto-redir '=https' \
+    -o "$HOME/mise" "https://github.com/jdx/mise/releases/download/v$version/mise-v$version-linux-x64"
+fi
+printf '%s  %s\n' "$sha" "$HOME/mise" | sha256sum --check
+chmod 0755 "$HOME/mise"
+export PATH="$HOME:$PATH"
+mise trust
+mise install --locked just buf protoc jq
+paths=$(mise bin-paths | paste -sd: -)
+export PATH="$paths:$PATH"
+jq -e --arg revision "$revision" --arg module "$module" \
+  '.source_commit==$revision and .module==$module' .foundation.json >/dev/null
+go mod edit -json | jq -e --arg module "$module" \
+  '.Module.Path==$module and (.Replace|length)==0' >/dev/null
+just tools
+just verify-tools
+just add-service "$name" "$kind"
+git init -q -b main
+git add --all
+git -c user.email=adoption@example.invalid -c user.name=Adoption commit -qm "Initial product"
+for pass in 1 2; do
+  echo "Regeneration $pass for $module"
+  just generate
+  changes=$(git status --porcelain --untracked-files=all)
+  [[ -z $changes ]]
+done
+GENERATE
+  rm -r -- .tools
+  git ls-files -z | python3 -c '
+from pathlib import Path
+import sys
+for name in sys.stdin.buffer.read().split(b"\0")[:-1]:
+    path = Path(name.decode())
+    if path.is_symlink() or path.name == ".env" or path.suffix in (".key", ".pem"):
+        raise SystemExit(f"Unexpected product path {path}")
+    if any(token in name + path.read_bytes() for token in (
+            b"example.com/backend", b"services/quotes/", b"services/rates/", b"rates.v1",
+            b"fee_cents", b"/generated/src", b"/tmp/generation", str(Path.cwd().parent).encode(),
+            sys.argv[1].encode())):
+        raise SystemExit(f"Unexpected template or staging reference in {path}")
+' "$source_root"
+}
+
+plain() (
+  local volume
+  mkdir "$stage/plain"
+  git archive HEAD | tar -xf - -C "$stage/plain"
+  volume=$(docker volume create)
+  trap 'docker volume rm "$volume" >/dev/null' EXIT
+  local args=(--rm --workdir /src --mount "type=bind,src=$stage/plain,dst=/src,readonly"
+    -e GOENV=off -e GOTOOLCHAIN=local -e GOWORK=off)
+  docker run "${args[@]}" -v "$volume:/go/pkg/mod" "$builder" bash -euc '
+    go mod download
+    go mod verify
+    go mod tidy -diff
+  '
+  docker run "${args[@]}" --pull never --network none -v "$volume:/go/pkg/mod:ro" -e GOPROXY=off \
+    "$builder" bash -euo pipefail -c '
+      [[ ! -e .git && ! -e .tools && ! -e .env ]]
+      for tool in goctl just protoc buf; do
+        if command -v "$tool"; then exit 1; fi
+      done
+      go build -mod=readonly ./...
+      go test -mod=readonly -count=1 ./...
+      go build -mod=readonly -o /tmp/meter ./services/meter/cmd/meter
+      /tmp/meter &
+      pid=$!
+      SMOKE_MODE=healthy SMOKE_ADDR=127.0.0.1:8080 go test -mod=readonly -count=1 -tags=smoke \
+        -v -run "^TestSmoke$" ./services/meter/smoke/meter | tee /tmp/probe
+      grep -q "^--- PASS: TestSmoke " /tmp/probe
+      kill -TERM "$pid"
+      (sleep 8; kill -KILL "$pid") &
+      timer=$!
+      wait "$pid"
+      kill "$timer"
+    '
+)
+
+cd "$stage/measure"
+prepare example.org/measure meter api
+cd "$stage/events"
+prepare example.net/events clock worker
+if [[ $(uname -sm) == 'Linux x86_64' ]]; then
+  mv "$stage/seed/go" "$HOME/go"
+fi
+find "$stage/seed" -type d -exec chmod u+w {} +
+rm -r -- "$stage/seed"
+cd "$stage/measure"
+plain
+mise trust
+mise install --locked
+paths=$(mise bin-paths | paste -sd: -)
+export PATH="$paths:$PATH"
+just bootstrap
+tested=$(git rev-parse HEAD)
+jq -e --arg tested "$tested" '
+  .status=="pass" and .tested==$tested and
+  .phases==["plain","source","contracts","security","images"] and (.tests|length)>0
+' out/reports/checks.json >/dev/null
+jq -e '[.targets[].id]==["meter/meter"]' out/reports/plan.json >/dev/null
+cp out/reports/images/meter/meter/image.json "$stage/meter.json"
+
+cd "$stage/events"
+mise trust
+just audit-tools
+export PATH="$PWD/.tools/bin:$PATH" REPO_SCRATCH="$stage/scratch"
+mkdir "$stage/worker" "$REPO_SCRATCH"
+go run ./dev/repo list --json >"$stage/worker/plan.json"
+jq -e '[.targets[].id]==["clock/clock"]' "$stage/worker/plan.json" >/dev/null
+bash dev/images.sh verify "$stage/worker"
+worker=$(git rev-parse HEAD)
+jq -es --arg revision "$revision" --arg tested "$tested" --arg worker "$worker" --arg image "$generation_image" '
+  select(length==3) | .[0] as $api | .[1] as $job | .[2] as $probe |
+  select($api.revision==$tested and $api.id=="meter/meter" and $job.revision==$worker and
+    $job.id=="clock/clock" and $probe.id==$job.id and $probe.exit==0 and $probe.ref==($job.repository+"@"+$job.manifest)) |
+  select([$api.manifest,$job.manifest] | all(test("^sha256:[a-f0-9]{64}$"))) |
+  {status:"pass",source_commit:$revision,modules:["example.org/measure","example.net/events"],
+   targets:[$api,$job] | map({id,revision,manifest}),plain:{network:"none",target:$api.id,probe:"TestSmoke"},
+   generation:{platform:"linux/amd64",image:$image,mounts:["product","scratch"]}}
+' "$stage/meter.json" "$stage/worker/images/clock/clock/image.json" \
+  "$stage/worker/images/clock/clock/smoke.json" >"$stage/product.json"

@@ -3,15 +3,14 @@ package main
 import (
 	"crypto/sha256"
 	"debug/buildinfo"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
+
+	"example.com/backend/dev/internal/profile"
 
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
@@ -91,7 +90,7 @@ func run(args []string) error {
 	var outputs plan
 	switch {
 	case len(args) >= 3 && len(args) <= 4 && args[0] == "add-service":
-		s := service{Module: path, Name: args[1], Kind: args[2]}
+		s := service{Module: path, Service: profile.Service{Name: args[1], Kind: args[2]}}
 		if len(args) == 4 {
 			client, ok := strings.CutPrefix(args[3], "--rpc-client=")
 			if !ok || client == "" {
@@ -99,7 +98,7 @@ func run(args []string) error {
 			}
 			s.Client = client
 		}
-		if err := s.validate(); err != nil {
+		if err := s.Validate(); err != nil {
 			return err
 		}
 		if _, err := os.Lstat("services/" + s.Name); !errors.Is(err, os.ErrNotExist) {
@@ -137,47 +136,17 @@ func run(args []string) error {
 }
 
 type service struct {
-	Module    string            `json:"-"`
-	Name      string            `json:"name"`
-	Kind      string            `json:"kind"`
-	Client    string            `json:"rpcClient,omitempty"`
-	Generated map[string]string `json:"generated,omitempty"`
-	Scaffolds []string          `json:"scaffolds,omitempty"`
-	Remote    bool              `json:"-"`
-}
-
-var validName = regexp.MustCompile("^[a-z][a-z0-9]{0,30}$")
-
-func (s service) validate() error {
-	if !validName.MatchString(s.Name) || token.IsKeyword(s.Name) || s.Name == "internal" || s.Name == "vendor" || s.Name == "testdata" {
-		return fmt.Errorf("invalid service name %q", s.Name)
-	}
-	if s.Kind != "api" && s.Kind != "rpc" && s.Kind != "worker" {
-		return errors.New("expected api, rpc or worker")
-	}
-	if s.Client != "" && (s.Kind != "api" || s.Client == s.Name || !validName.MatchString(s.Client)) {
-		return errors.New("only APIs can select a distinct RPC peer")
-	}
-	return nil
+	profile.Service
+	Module string `json:"-"`
+	Remote bool   `json:"-"`
 }
 
 func digest(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
 
 func loadProfile(modulePath, name string) (service, string, error) {
-	var s service
-	if !validName.MatchString(name) {
-		return s, "", errors.New("invalid profile directory")
-	}
-	data, err := os.ReadFile("services/" + name + "/service.profile")
+	s, data, err := profile.Load(name)
 	if err != nil {
-		return s, "", err
+		return service{}, "", err
 	}
-	if err := json.Unmarshal(data, &s, json.RejectUnknownMembers(true)); err != nil {
-		return s, "", err
-	}
-	if s.Name != name {
-		return s, "", errors.New("profile path mismatch")
-	}
-	s.Module = modulePath
-	return s, digest(data), s.validate()
+	return service{Service: s, Module: modulePath}, digest(data), nil
 }

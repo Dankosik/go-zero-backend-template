@@ -2,27 +2,40 @@
 
 This checkout stands alone. The root module uses Go 1.27.5. Run `go build ./...` and `go test -count=1 ./...` from the root with committed generated files. No running infrastructure is required.
 
-## Start a pair
+## Start one API
 
-After reviewing mise.toml, run `mise trust`, `mise install` and activate mise in the shell or prefix each Just invocation with `mise exec --`.
+Review `mise.toml`, `mise.lock` and the Just recipes. Install the pinned tools with `mise trust` and `mise install --locked`. Activate mise in the shell or prefix each Just invocation with `mise exec --`.
 
 ```sh
 just tools
 just verify-tools
-just add-service maths rpc
-just add-service calc api --rpc-client=maths
-just check
-just run maths
+just add-service solo api
+just generate
+just list-targets
+go build -mod=readonly ./...
+go test -mod=readonly -count=1 ./...
+go run ./services/solo/cmd/solo
 ```
 
-In another terminal run `just run calc`. While both run, try the following.
+In another terminal run the following commands.
 
 ```sh
 curl -i http://127.0.0.1:8080/readyz
 curl -i -H 'Content-Type: application/json' --data '{"value":5}' http://127.0.0.1:8080/v1/double
 ```
 
-Expect HTTP 200 with `{"result":10}`. Stop with Ctrl-C. The API returns 503 when the required peer is down. Its `/livez` stays healthy. For an independent API run `just add-service solo api` and `just run solo`. It also defaults to port 8080. Edit `services/solo/etc/solo.yaml` before running both. For disposable periodic work use `just add-service pulse worker` and `just run pulse`. It logs ticks and provides no durable delivery.
+Expect HTTP 200 with `{"result":10}`. Stop with Ctrl-C. No database or external service is needed.
+
+## Add a pair or a worker
+
+```sh
+just add-service maths rpc
+just add-service calc api --rpc-client=maths
+just check
+just run maths
+```
+
+In another terminal run `just run calc` and repeat the requests above. Both APIs default to port 8080. Edit `services/solo/etc/solo.yaml` before running both. Calc returns 503 when Maths is down. Its `/livez` stays healthy. For disposable periodic work use `just add-service pulse worker` and `just run pulse`. It logs ticks and provides no durable delivery.
 
 ## Add a feature
 
@@ -38,6 +51,20 @@ post /v1/repeat (DoubleRequest) returns (DoubleResponse)
 Run `just generate`. Review the contract diff and implement the new operation in `services/solo/internal/logic/repeatlogic.go`. Return an explicit response. Check required pointer fields before use. Add tests beside the code, then run `just fmt` and `just foundation`. For RPC evolution keep old fields, add optional fields or methods and review compatibility with `buf breaking --against '.git#branch=YOUR_BASE'` after committing a baseline.
 
 Handlers translate input and public problems. Check authorization before reading a protected body. Keep domain decisions independent of the framework. ServiceContext owns selected connections and supplies dependencies. Do not edit generated routes, HTTP types, RPC servers or shared bindings. The generator preserves existing handlers, logic, configuration, commands and service contexts. Review removed operations and reconcile edited signatures manually. Commit service.profile with each generation. Use a single writer. On conflict restore the last generated version from Git and apply the change to the contract instead. Restore the last clean commit on interrupted publication. Review .foundation.json before adopting future template changes.
+
+## Verify the product
+
+Review the initial file inventory in `.foundation-files.json`. Its hashes describe the files as delivered before product edits. The module and source commit are in `.foundation.json`. Service contracts and generated hashes live in the service tree. Update the editable black-box checks in `services/<service>/smoke/<command>` as public behavior changes. Run `just build solo` to produce `out/bin/solo/solo/app`.
+
+Initialize Git and commit the project after adding a service. Configure [private reporting](SECURITY.md) and review both workflows and the policies under `dev/policy` before enabling CI. Run the full checks on a Linux amd64 runner with Docker, Compose, Buildx, Python 3.11+, Bash, Git and network access to public tools and advisory databases. Run `just audit-tools` and `just doctor release`. On the first clean root commit run `just bootstrap`. For later changes use `just pr BASE_SHA` with the full prior commit ID available locally. Check `out/reports/checks.json` after success.
+
+Run `just smoke solo` for one [containerized check](deploy/README.md). Read the [image contract](build/README.md) and [candidate guide](docs/operations/release.md) before preparing a release.
+
+## What the template checks
+
+The template's adoption check adds the first API to a freshly exported project inside a Linux amd64 container. It mounts the product and an empty tool cache. The source checkout, its generators, Docker credentials and the Docker socket stay outside. The check uses the Go image pinned in the Dockerfile and verifies the Linux mise binary against the workflow checksum. It installs the locked generation tools, adds the service and regenerates it twice. A second container exercises a worker project with the same temporary cache.
+
+The plain Go test uses the committed API project and a separate module cache. After downloading dependencies it builds, tests and probes the API with external networking disabled. Product bootstrap and image checks run separately with a local Docker daemon. An emulated run on macOS is development evidence. Use native Linux amd64 for release checks.
 
 ## Limits
 

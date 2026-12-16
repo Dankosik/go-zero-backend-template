@@ -110,6 +110,7 @@ func (s service) render(p *plan, previous string) error {
 		if s.Kind == "worker" {
 			files = map[string]string{"cmd/" + s.Name + "/main.go": "worker.go", "etc/" + s.Name + ".yaml": "worker.yaml"}
 		}
+		files["smoke/"+s.Name+"/smoke_test.go"] = s.Kind + "-smoke.go"
 		for path, name := range files {
 			data, err := s.template(name)
 			if err != nil {

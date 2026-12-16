@@ -3,7 +3,10 @@
 package adoption_test
 
 import (
+	"crypto/sha256"
+	"debug/buildinfo"
 	"encoding/json/v2"
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -24,6 +27,7 @@ func TestAdopt(t *testing.T) {
 	head := strings.TrimSpace(run(t, template, "git", "rev-parse", "HEAD"))
 	newProject := []string{"go", "run", "./dev/generator", "new-project", "example.org/acme", product}
 	run(t, template, newProject...)
+	checkInventory(t, snapshot(t, product))
 	run(t, product, "go", "mod", "tidy", "-diff")
 	generate := func(args ...string) {
 		t.Helper()
@@ -51,11 +55,13 @@ func TestAdopt(t *testing.T) {
 
 	const logic = "services/solo/internal/logic/doublelogic.go"
 	const contract = "api/http/solo.api"
+	const smoke = "services/solo/smoke/solo/smoke_test.go"
 	edited := strings.Replace(files[logic], "req.Value == nil", "req.Value == nil || *req.Value < 0", 1)
 	if edited == files[logic] {
 		t.Fatal("business edit did not apply")
 	}
 	write(t, product, logic, edited)
+	write(t, product, smoke, files[smoke]+"\n")
 	cmd := exec.CommandContext(t.Context(), newProject[0], newProject[1:]...)
 	cmd.Dir = template
 	before := snapshot(t, product)
@@ -87,15 +93,87 @@ func TestAdopt(t *testing.T) {
 	if after["services/b2b/internal/logic/repeatlogic.go"] == "" || after["services/b2b/internal/logic/doublelogic.go"] != files["services/b2b/internal/logic/doublelogic.go"] {
 		t.Fatal("RPC method evolution changed editable logic or omitted the new method")
 	}
-	if after[logic] != edited || after["services/solo/internal/logic/repeatlogic.go"] == "" ||
+	const repeat = "services/solo/internal/logic/repeatlogic.go"
+	if after[logic] != edited || after[smoke] != files[smoke]+"\n" || after[repeat] == "" ||
 		!strings.Contains(after["services/solo/internal/handler/routes.go"], "/v1/repeat") {
-		t.Fatal("extending the API must preserve custom logic and add the new route and logic")
+		t.Fatal("extending the API must preserve custom logic and probes and add the new route and logic")
 	}
+	implementation := strings.Replace(after[repeat], `return nil, errors.New("operation not implemented")`,
+		`if req.Value == nil {
+		return nil, errors.New("missing value")
+	}
+	return &types.DoubleResponse{Result: int64(*req.Value)}, nil`, 1)
+	if implementation == after[repeat] {
+		t.Fatal("new method edit did not apply")
+	}
+	write(t, product, repeat, implementation)
+	generate("generate")
+	generate("check")
 	bin := t.TempDir()
 	run(t, product, "go", "mod", "tidy", "-diff")
 	run(t, product, "go", "build", "-o", bin, "./...")
 	run(t, product, "go", "test", "-count=1", "./...")
 	exercise(t, bin)
+	checkSecondaryCommands(t, product, files)
+}
+
+func checkSecondaryCommands(t *testing.T, product string, files map[string]string) {
+	t.Helper()
+	owners := []string{"solo", "calc"}
+	for _, owner := range owners {
+		root := "services/" + owner
+		for _, name := range []string{"cmd/worker", "smoke/worker"} {
+			if err := os.MkdirAll(filepath.Join(product, root, name), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		command := strings.Replace(files["services/pulse/cmd/pulse/main.go"], "services/pulse/etc/pulse.yaml", root+"/etc/worker.yaml", 1)
+		write(t, product, root+"/cmd/worker/main.go", command)
+		write(t, product, root+"/etc/worker.yaml", files["services/pulse/etc/pulse.yaml"])
+		write(t, product, root+"/smoke/worker/case.json", `{"kind":"worker"}`)
+		write(t, product, root+"/smoke/worker/smoke_test.go", files["services/pulse/smoke/pulse/smoke_test.go"])
+	}
+	run(t, product, "go", "run", "./dev/repo", "build")
+	for _, owner := range owners {
+		info, err := buildinfo.ReadFile(filepath.Join(product, "out/bin", owner, "worker/app"))
+		if err != nil || info.Path != "example.org/acme/services/"+owner+"/cmd/worker" {
+			t.Fatalf("incorrect secondary command for %s: %v, %v", owner, info, err)
+		}
+	}
+}
+
+func checkInventory(t *testing.T, files map[string]string) {
+	t.Helper()
+	var index struct {
+		Version int    `json:"version"`
+		Profile string `json:"profile"`
+		Files   map[string]struct {
+			Mode   string `json:"mode"`
+			Owner  string `json:"owner"`
+			SHA256 string `json:"sha256"`
+		} `json:"files"`
+	}
+	const inventory = ".foundation-files.json"
+	if err := json.Unmarshal([]byte(files[inventory]), &index); err != nil || index.Version != 1 || index.Profile != "product" || len(index.Files) != len(files)-1 {
+		t.Fatalf("invalid distribution inventory: %v", err)
+	}
+	for path, content := range files {
+		if path == inventory {
+			continue
+		}
+		entry := index.Files[path]
+		if entry.Mode != "100644" || entry.Owner == "" || entry.SHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(content))) {
+			t.Errorf("incorrect distribution entry for %s", path)
+		}
+	}
+	for _, name := range []string{"LICENSE", "README.md", "SECURITY.md", ".github/workflows/ci.yml", ".github/workflows/candidate.yml", "build/Dockerfile", "dev/verify.py", "mise.lock"} {
+		if files[name] == "" {
+			t.Errorf("missing required product asset %s", name)
+		}
+	}
+	if files["dev/policy/mode"] != "product\n" {
+		t.Error("product policy missing")
+	}
 }
 
 func run(t *testing.T, dir string, args ...string) string {
@@ -145,8 +223,9 @@ func checkProduct(t *testing.T, dir, template, head string, files map[string]str
 		t.Fatal("product module path was not applied")
 	}
 	for pattern, want := range map[string][]string{
-		"services/*/cmd/*":           {"services/b2b/cmd/b2b", "services/calc/cmd/calc", "services/pulse/cmd/pulse", "services/solo/cmd/solo"},
-		"services/*/internal/server": {"services/b2b/internal/server"},
+		"services/*/cmd/*":                 {"services/b2b/cmd/b2b", "services/calc/cmd/calc", "services/pulse/cmd/pulse", "services/solo/cmd/solo"},
+		"services/*/smoke/*/smoke_test.go": {"services/b2b/smoke/b2b/smoke_test.go", "services/calc/smoke/calc/smoke_test.go", "services/pulse/smoke/pulse/smoke_test.go", "services/solo/smoke/solo/smoke_test.go"},
+		"services/*/internal/server":       {"services/b2b/internal/server"},
 	} {
 		got, err := fs.Glob(os.DirFS(dir), pattern)
 		if err != nil || !slices.Equal(got, want) {

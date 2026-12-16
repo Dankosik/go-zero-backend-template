@@ -17,6 +17,32 @@ The implemented [local foundation](docs/decisions/foundation.md) exposes anonymo
 
 The adopting team owns its domain names, secrets, registry, issuer, policies, isolation, recovery objectives and incident response. Review these settings when generating a product and on every relevant upgrade.
 
+## Repository checks
+
+Use the locked mise tools and run `just tools`, `just audit-tools` and `just security` from a clean checkout with full history. The scanner driver needs Python 3.11 or later and curl with a working HTTPS trust store. The source check writes `out/reports/security.json` and per-command notices under `out/reports/notices/`. Review the listed non-Go code, third-party notices and base image license terms before redistribution. The template's license only covers the template.
+
+* Gitleaks uses its built-in rules and disables inline allow comments. It scans the checkout and the commits introduced by the PR head or tested revision since the base. Without a base it scans the tested commit's full history. Image checks scan the config and every compressed layer, including files later deleted. Scan evidence again before upload. Detection is heuristic and can miss secrets in binaries or encoded data.
+* OSV-Scanner matches both the root and materialized goctl manifests against a local Go database. The reported dependencies must match the requirements in each module. Any affected version blocks until reviewed. Govulncheck checks each Linux command with CGO disabled, native repository tools with their tests, generator binaries and the executable extracted from each image. Symbol findings block even when the JSON command exits successfully. A binary symbol match alone cannot establish that the call is reachable.
+* Syft reads the Linux amd64 child digest from the temporary loopback registry and produces both inventories together. The scan checks the Debian 13 base, Go modules and executable digest. Grype reads the saved native inventory. High, critical, unknown and known-exploited findings block. Service owners review the remaining matches. Review base support separately before promotion and stop using the image if its distribution loses support.
+
+Each verification downloads fresh [Go](https://go.dev/doc/security/vuln/database), [OSV](https://google.github.io/osv-scanner/usage/) and [Grype](https://oss.anchore.com/docs/guides/vulnerability/database/) data as needed. The attempt owns its scratch space. Allow several GB for the Grype database. The reports record sources, sync times and hashes. The Grype hash identifies the downloaded archive. Database timestamps in the future, syncs older than six hours and Grype builds older than 48 hours block verification. Go's content modification time can be older. HTTPS and recorded hashes do not establish an independent vendor signature. No database or raw scanner logs are uploaded. Retry failed downloads with a fresh verification. Keep the release blocked if the data or scanner cannot be trusted.
+
+The Go and OSV ZIP checks accept up to 64 MiB per download, 100,000 unique JSON records, 16 MiB per record and 256 MiB expanded per archive. If a provider changes its layout or exceeds these bounds, review the upstream snapshot before updating the limits.
+
+## Risk acceptance and incident response
+
+Protect changes to the workflows, locks, scanner driver and [exceptions](dev/policy/exceptions.json) with independent owner review. An exception is one JSON object in the array. Copy the exact `scanner`, `target`, `platform`, `subject`, `id`, sorted `aliases`, `component`, `version` and `severity` from the finding. Add `owner`, `exposure`, `reason`, `mitigation`, an HTTPS `issue` link, `approver`, and timezone-aware ISO 8601 `approved` and `expires` timestamps. Critical and unknown severity acceptances last at most 72 hours, others at most 14 days. Remove expired entries. Review authority comes from repository protections. A name in JSON cannot grant approval.
+
+Commit the policy change and repeat verification. The report keeps the actual tested commit, policy hash and, for an image, the scanned manifest digest. Copy the finding's `subject` for approval. A policy edit itself changes the commit and the image revision label.
+
+* Source govulncheck findings use `material`, the SHA-256 of the NUL-terminated records from `git ls-tree -rz --full-tree HEAD` after removing exactly the `dev/policy/exceptions.json` record. Another file or mode change invalidates this scope. The policy must be a regular file matching the tested commit.
+* Binary govulncheck and OSV findings use the SHA-256 of the scanned executable or module manifest respectively.
+* Grype findings use `grype_subject`. Its SHA-256 covers the source material, target, ordered base layer digests, runtime configuration excluding the verified revision label, and the exact binary hash. The final layer must contain only that binary at `/app` with the expected owner and mode. Build timestamps can change. Every new manifest still needs fresh scans and release verification.
+
+Secrets and failed checks cannot be waived here. On a suspected leak, stop promotion, contact the owner privately, revoke or rotate the credential and review history, logs and retained artifacts. Removing the file leaves earlier commits exposed. Scanner diagnostics give the rule, line and a SHA-256 prefix of the path. Investigate on a trusted machine with redaction enabled. Keep the original value out of tickets and reports.
+
+For a new advisory on a published digest, freeze promotion, locate affected inventories and notify owners privately. Review exposure and choose a verified rollback or a patched release with a new digest. If build tooling was compromised, isolate the builder, rotate affected access and repeat verification on a clean trusted runner before resuming.
+
 ## Reporting
 
 Report a suspected vulnerability [privately on GitHub](https://github.com/Dankosik/go-zero-backend-template/security/advisories/new) to the repository maintainer, @Dankosik. Include the affected commit, the observed impact and a minimal reproduction with synthetic data. Keep vulnerability details out of public issues and pull requests. Never include live credentials or customer data.

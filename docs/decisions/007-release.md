@@ -4,7 +4,9 @@
 
 ## Decision
 
-Build an immutable OCI image for each executable. Promote its tested digest with provenance, SBOM and signature verification. Keep ordinary Go development independent of the hosted runner. Test the current and immediately preceding releases together, including both RPC directions, rollback and outstanding work. Support one starter upgrade step at a time through a reviewed three-way patch.
+Build an immutable OCI image for each deployable service command. Build repository tools separately. Promote the tested digest with provenance, SBOM and signature verification. Keep ordinary Go development independent of the hosted runner. Test the current and immediately preceding releases together, including both RPC directions, rollback and outstanding work. Support one starter upgrade step at a time through a reviewed three-way patch.
+
+[ADR 009](009-repository.md) defines the first [offline handoff](../operations/release.md). Its ephemeral signing key has no authority outside the rehearsal. Use the actual preceding service release when one exists. A synthetic predecessor cannot authorize rollback.
 
 A retained event, job, replay record or promised public contract can outlive that window. Keep readers until the longest relevant horizon closes. Expand storage first. When old binaries can no longer read current state, fence writes and repair forward. See [build and recovery](../technology.md#build-and-operations).
 

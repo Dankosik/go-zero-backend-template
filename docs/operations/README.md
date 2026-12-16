@@ -2,7 +2,7 @@
 
 [Environment profiles](../../deploy/README.md) · [Security](../../SECURITY.md) · [Failure matrix](../../tests/README.md)
 
-This is the operational contract for future implementations. Record actual commands, alert thresholds, service owners and restoration measurements when each module ships.
+Use the [candidate and recovery guide](release.md) for stateless images and the [local cleanup procedure](../../deploy/README.md#recovery) after interrupted runs. The following operating model for durable services remains planned. Record actual commands, alert thresholds, service owners and restoration measurements when each module ships.
 
 ## Signals and dashboards
 

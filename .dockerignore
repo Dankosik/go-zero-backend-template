@@ -1,0 +1,17 @@
+**
+!go.mod
+!go.sum
+!internal/**
+!services/**
+**/.*
+**/*_test.go
+**/testdata
+**/etc
+**/smoke
+**/service.profile
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+**/*.env
+**/*.log

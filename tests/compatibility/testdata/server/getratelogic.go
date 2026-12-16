@@ -1,0 +1,42 @@
+package logic
+
+import (
+	"context"
+
+	"example.com/backend/internal/gen/ratesv1"
+	"example.com/backend/services/rates/internal/svc"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+type GetRateLogic struct {
+	ctx context.Context
+}
+
+func NewGetRateLogic(ctx context.Context, _ *svc.ServiceContext) *GetRateLogic {
+	return &GetRateLogic{ctx: ctx}
+}
+
+func (l *GetRateLogic) GetRate(in *ratesv1.GetRateRequest) (*ratesv1.GetRateResponse, error) {
+	if err := l.ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	tier := in.GetTier()
+	rate, ok := paidRate(tier)
+	if !ok {
+		return nil, status.Error(codes.InvalidArgument, "invalid tier")
+	}
+	return &ratesv1.GetRateResponse{Tier: &tier, RateBps: &rate}, nil
+}
+
+func paidRate(tier string) (int64, bool) {
+	switch tier {
+	case "standard":
+		return 100, true
+	case "priority":
+		return 250, true
+	default:
+		return 0, false
+	}
+}

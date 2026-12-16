@@ -13,14 +13,12 @@ import (
 func TestProjectUsesOnlyCommittedProductFiles(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "source")
-	if err := os.CopyFS(src, fstest.MapFS{
-		"go.mod": {Data: []byte("module source.invalid/base\n")},
-		"go.sum": {}, "LICENSE": {}, ".gitignore": {}, "mise.toml": {}, "justfile": {}, "buf.yaml": {},
+	fixture := fstest.MapFS{
+		"go.mod":                            {Data: []byte("module source.invalid/base\n")},
+		"dev/policy/mode":                   {Data: []byte("template\n")},
 		"dev/templates/product.md":          {Data: []byte("committed")},
-		"dev/generator/main.go":             {Data: []byte("package main\n")},
-		"internal/platform/local/config.go": {Data: []byte("package local\n")},
-		"internal/platform/web/http.go":     {Data: []byte("package web\n")},
-		"internal/platform/peer/rpc.go":     {Data: []byte("package peer\n")},
+		"dev/templates/product-security.md": {Data: []byte("private reporting")},
+		".github/workflows/ci.yml":          {Data: []byte("committed workflow")},
 		"internal/platform/peer/rpc_test.go": {Data: []byte(`package peer_test
 
 import (
@@ -28,8 +26,21 @@ import (
 	"source.invalid/baseother"
 )
 `)},
-		"README.md": {}, "internal/platform/peer/private.key": {}, "other/main.go": {},
-	}); err != nil {
+		"README.md": {}, "SECURITY.md": {}, "internal/platform/peer/private.key": {},
+		"dev/templates/private.key": {}, "other/main.go": {}, "dev/product.sh": {},
+	}
+	for _, name := range projectAssets {
+		if fixture[name] == nil {
+			fixture[name] = &fstest.MapFile{}
+			if filepath.Ext(name) == ".go" {
+				fixture[name].Data = []byte("package fixture\n")
+			}
+		}
+	}
+	for _, dir := range projectPackages {
+		fixture[dir+"/file.go"] = &fstest.MapFile{Data: []byte("package fixture\n")}
+	}
+	if err := os.CopyFS(src, fixture); err != nil {
 		t.Fatal(err)
 	}
 	t.Chdir(src)
@@ -59,6 +70,9 @@ import (
 	}
 	for name, want := range map[string]string{
 		"README.md":                "committed",
+		"SECURITY.md":              "private reporting",
+		"dev/policy/mode":          "product\n",
+		".github/workflows/ci.yml": "committed workflow",
 		"dev/templates/product.md": "committed",
 		"go.mod":                   "module product.invalid/app\n",
 		"internal/platform/peer/rpc_test.go": `package peer_test
@@ -74,7 +88,7 @@ import (
 			t.Errorf("%s = %q, %v, want %q", name, data, err, want)
 		}
 	}
-	for _, name := range []string{"dev/templates/untracked", "internal/platform/peer/private.key", "other", ".git"} {
+	for _, name := range []string{"dev/templates/untracked", "dev/templates/private.key", "dev/product.sh", "internal/platform/peer/private.key", "other", ".git"} {
 		if _, err := os.Lstat(filepath.Join(dst, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("unexpected product path %q, stat error %v", name, err)
 		}
@@ -98,8 +112,39 @@ import (
 	if err := newProject("product.invalid/app", "../second"); err == nil || !strings.Contains(err.Error(), "dev/templates/link") {
 		t.Fatalf("committed symlink error = %v", err)
 	}
+	git("rm", "-q", "dev/templates/link")
+	const workflow = ".github/workflows/ci.yml"
+	git("rm", "-q", workflow)
+	git("commit", "-qm", "missing workflow")
+	if err := newProject("product.invalid/app", "../second"); err == nil || !strings.Contains(err.Error(), workflow) {
+		t.Fatalf("missing workflow error = %v", err)
+	}
+	if err := os.Symlink("../../README.md", workflow); err != nil {
+		t.Fatal(err)
+	}
+	git("add", workflow)
+	git("commit", "-qm", "link")
+	if err := newProject("product.invalid/app", "../second"); err == nil || !strings.Contains(err.Error(), workflow) {
+		t.Fatalf("committed symlink error = %v", err)
+	}
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 2 {
 		t.Fatalf("unexpected files after failed creation: %v, %v", entries, err)
+	}
+}
+
+func TestProjectRejectsRecursiveExportAndLocalReplacement(t *testing.T) {
+	for _, test := range []struct{ mode, replace, reason string }{
+		{"product", "", "template policy"},
+		{"template", "replace x.invalid/a => ../a\n", "local replacement"},
+	} {
+		files := map[string][]byte{
+			"dev/policy/mode": []byte(test.mode),
+			"go.mod":          []byte("module source.invalid/base\n" + test.replace),
+		}
+		err := configureProject(files, "test", "product.invalid/app")
+		if err == nil || !strings.Contains(err.Error(), test.reason) {
+			t.Errorf("expected %q, got %v", test.reason, err)
+		}
 	}
 }
 

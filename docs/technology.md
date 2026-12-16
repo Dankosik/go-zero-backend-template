@@ -4,7 +4,7 @@
 
 **Research date — 16 December 2026.** Both reviews examined `584740fe74f154cd71dfe7e2123e06a21b1e04d5`. This decision reconciles them against the implemented foundation at [f87398c](https://github.com/Dankosik/go-zero-backend-template/tree/f87398c4bed64db4f1e26485f233d68ad96faa5b). The [local runtime record](decisions/foundation.md) and [verification record](../tests/foundation.md) describe what works now. Unless marked installed, the choices below are first-release targets.
 
-**Available now** — Standalone, Quotes → Rates, strict HTTP, unary zrpc, a worker scaffold, local product generation and checks. No optional server is required. Next qualify images and CI, then add an Orders database, River publication worker and JetStream with a separate audit database and consumer. Defer the full checkout until recovery works.
+**Available now** — Standalone, Quotes → Rates, strict HTTP, unary zrpc, a worker scaffold, local product generation and [repository verification](../tests/repository.md). No optional server is required for the first operation. Next add an Orders database, River publication worker and JetStream with a separate audit database and consumer. Defer the full checkout until recovery works.
 
 | Scope | Include | Leave out |
 | --- | --- | --- |
@@ -206,7 +206,7 @@ Head-sample trusted roots, honor trusted parent decisions and keep unsampled fai
 
 ## Build and operations
 
-[ADR 007](decisions/007-release.md) sets the release boundary. The following tools are proposed dependencies of repository tasks. Neither a container runtime nor a hosted account is needed to compile a product or run unit tests.
+[ADR 007](decisions/007-release.md) sets the release boundary. [ADR 009](decisions/009-repository.md) and the [pinned tools](../dev/README.md) describe the implemented stateless subset. The [lock](../mise.lock), [Dockerfile](../build/Dockerfile) and [auxiliary images](../build/images.lock.json) take precedence over research candidates. The verified path uses a shared network namespace for the temporary registry and its builder, Skopeo 1.25.2 for digest-preserving transfer, and one attempt per isolated runner. Neither a container runtime nor a hosted account is needed to compile a product or run unit tests.
 
 | Stage | Default and evidence to retain | Alternative or limit |
 | --- | --- | --- |

@@ -1,24 +1,32 @@
-# CI and delivery design
+# Repository verification
 
-[Project overview](../../README.md) · [Verification plan](../../tests/README.md) · [Images](../../build/README.md)
+[Development](../../docs/development/README.md) · [Verification](../../tests/repository.md) · [Image contract](../../build/README.md) · [Release candidates](../../docs/operations/release.md)
 
-This directory contains a specification only. No workflow runs yet.
+## Required gate
 
-Use the same pinned tools and Just tasks locally and in GitHub Actions. Keep ordinary Go builds and unit tests independent of the task runner. Verify pull requests against their real base and capture the tested merge revision. A first push without a previous revision needs an explicit bootstrap path. Comparing an established project only with itself would hide breaking changes.
+The [repository workflow](ci.yml) runs one read-only `repository-required` job on every pull request, merge group and main push. There is no path filter or manually selected service matrix. The [same driver](../../dev/ci.sh) runs locally. No artifact from a pull request is ever promoted.
 
-| Stage | Required evidence |
-| --- | --- |
-| Source and tooling | Formatting, go vet, golangci-lint, ShellCheck, actionlint, zizmor, Gitleaks CLI, go-licenses, module integrity, clean dependency manifests and architecture checks. |
-| Behavior | Fresh unit tests, race detector, named case results, failures and explicit skips. |
-| Contracts | Regenerated output matches committed files. Review HTTP behavior, Protobuf compatibility, event fixtures and migration history against the baseline. |
-| Infrastructure | Disposable PostgreSQL, Valkey and JetStream checks for selected profiles. Include rollback, replay, permissions and recovery. Test Redis separately before claiming compatibility. |
-| Generator | A clean product builds and tests. Component preview leaves edited logic untouched. Regeneration is repeatable and conflicts are safe. |
-| Images | Build every executable and exercise limits and shutdown on the actual digest. Run govulncheck and OSV-Scanner on source inputs. Produce a Syft SBOM and scan it with Grype under the [release policy](../../docs/technology.md#build-and-operations). |
-| Compatibility | Exercise supported old and new clients, servers, persisted state and queued messages, including rollback. |
-| Evidence | Record source and base revisions, tool versions, test inventory, image digests, exact checks and retry attempt. Redact diagnostics. |
+| Event | Tested commit | Baseline |
+| --- | --- | --- |
+| Pull request | GitHub merge SHA with both expected parents | Event base SHA. Keep the contributor head separately for history scans |
+| Merge queue | Merge group head | Group base |
+| Push to main | Event after SHA | Event before SHA |
+| First push | Created ref at a real root commit | Explicit bootstrap with full history scan |
+| Manual verification | Selected ref | Required full comparison SHA |
+| Weekly audit | Current default branch | Source and history scan only, separate check name |
 
-Use read-only permissions for validation, pin actions to full commit SHAs and isolate untrusted changes from publishing credentials. Configure CODEOWNERS and Renovate updates when maintainers and package scopes are known. Shared infrastructure changes must exercise every affected consumer.
+If a ref was recreated with history, a push was forced across histories or a base is unavailable, the gate rejects the comparison. Fetch the actual history and compare against a known ancestor. A replacement branch with no common history needs a maintainer decision about its baseline. A manual diagnostic run does not satisfy the PR check.
 
-Publish images only through a separately authorized release workflow. Promote the tested digest, verify signatures and retain the SBOM and provenance under [ADR 007](../../docs/decisions/007-release.md). A product supplies its registry, deployment target, secrets, approval rules and rollback authority. A successful CI run alone is no evidence of deployment.
+The job checks out full history without persisting credentials, installs pinned tools and runs the shared phases. The template checks isolated product creation as well as its own services. A generated product owns its own commands and compatibility decisions. It does not recursively test template distribution. The build downloads inputs and scanner databases on an ephemeral runner. No cross-run cache or external registry credentials are required.
 
-Reuse the approach in the [original CI workflow](https://github.com/Dankosik/go-backend-template/blob/062751a95e456bb9162ee07db9517a3b5539201c/.github/workflows/ci.yml) and [PR tasks](https://github.com/Dankosik/go-backend-template/blob/062751a95e456bb9162ee07db9517a3b5539201c/justfile). Review every check against the new service layout and go-zero lifecycle.
+Read `out/reports/inputs.json` for the base, head, commit, tree and attempt. `checks.json` captures named tests and completed phases through image verification. A separate signed `rehearsal.json` records the template transfer test. The status is successful only after all required phases, evidence scanning and upload. PR reports expire after seven days and push reports after 30 days. Inspect the failed phase on an unsuccessful run. A cancelled runner may have no report. For a retry, rerun the entire job on the original commit. A newer merge revision needs a fresh result.
+
+## Hosting controls
+
+After a verified hosted run, require `repository-required` from GitHub Actions on the protected default branch. Require an up-to-date branch or a merge queue. Retain owner review for workflow, tool, release and exception changes. Use an independent reviewer when the hosting team can supply one. Keep write tokens, private dependencies, persistent runners, production networks and deployment environments out of pull requests. Never execute fork code in a privileged `pull_request_target` or `workflow_run` job.
+
+Review the [Renovate settings](../renovate.json) and explicitly enable the updater for your organization. Review tool input files, custom image locks and CLI download hashes separately. Reproduce the clean installation and inspect the generation diff after a pin changes. Automation cannot install repository protection or authorize a release for a copied project.
+
+## Candidate
+
+The [manual candidate workflow](candidate.yml) accepts a service/command, a version and a distinct baseline on protected main. It reruns verification, signs and verifies a local rehearsal, and uploads a short-lived archive. It has read-only repository access. A release authority must independently authorize the tested digest and evidence before publication. No workflow deploys a service.

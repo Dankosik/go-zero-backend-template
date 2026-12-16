@@ -44,6 +44,6 @@ Use [testkit](../internal/platform/testkit/README.md) for shared fixtures and as
 
 ## Developer and release checks
 
-`just check`, `just test` and `just foundation` are available. Later stages add `just integration`, `just e2e` and `just resilience`. The planned `just pr` will run on a known base with independent image, compatibility and starter checks.
+`just check`, `just test` and `just foundation` cover local work. [Repository acceptance](repository.md) describes `just pr BASE_SHA`, compatibility fixtures, image probes and the independent product run. Later stages add `just integration`, `just e2e` and `just resilience`.
 
 Create a clean product and exercise the real generated binary. Add a component after editing business code. Repeat the operation, force a conflict and verify that failed updates leave the original checkout untouched. Ensure removed modules leave no runtime prerequisite and a product contains no demo-only service, fixture or credential.

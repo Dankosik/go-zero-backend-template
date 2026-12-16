@@ -1,0 +1,188 @@
+//go:build smoke
+
+package probe_test
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"example.com/backend/internal/probe"
+)
+
+func terminate(t *testing.T, id string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	run(t, exec.CommandContext(ctx, "docker", "kill", "--signal", "TERM", id))
+	code := run(t, exec.CommandContext(ctx, "docker", "wait", id))
+	state := docker(t, "inspect", "--format", "{{.State.ExitCode}} {{.State.OOMKilled}} {{.State.Status}}", id)
+	if code != "0" || state != "0 false exited" {
+		t.Fatalf("expected clean TERM exit, got %s", state)
+	}
+	checkLogs(t, id)
+}
+
+func checkLogs(t *testing.T, id string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	data, err := exec.CommandContext(ctx, "docker", "logs", id).CombinedOutput()
+	require(t, err)
+	if strings.Contains(string(data), probe.Marker) {
+		t.Fatal("sensitive marker in service logs")
+	}
+}
+
+func workerLogs(t *testing.T, id, mode string, interval time.Duration) string {
+	if mode == "stopped" {
+		return docker(t, "logs", id)
+	}
+	start := time.Now().UTC().Format(time.RFC3339Nano)
+	deadline := time.Now().Add(2*interval + 5*time.Second)
+	for {
+		logs := docker(t, "logs", "--since", start, id)
+		if strings.Count(logs, "worker tick") >= 2 {
+			return logs
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("worker made no progress")
+		}
+		time.Sleep(min(time.Second, max(150*time.Millisecond, interval/3)))
+	}
+}
+
+func (g group) probe(t *testing.T, bin, id, mode string) {
+	t.Helper()
+	network := "container:" + id
+	var logs string
+	if g.App.Kind == "worker" {
+		network = "none"
+		logs = workerLogs(t, id, mode, time.Duration(g.App.Interval)*time.Millisecond)
+	}
+	args := append(g.args(network), "--rm", "-i", "--mount", mount(bin, "/probe"), "--entrypoint", "/probe",
+		"-e", "SMOKE_MODE="+mode, "-e", "SMOKE_ADDR="+g.App.Listen, "-e", "SMOKE_PEER="+g.App.Peer,
+		g.App.Ref, "-test.v", "-test.run=^TestSmoke$", "-test.timeout=20s")
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Stdin = strings.NewReader(logs)
+	stdout, err := cmd.StdoutPipe()
+	require(t, err)
+	require(t, cmd.Start())
+	defer func() {
+		if cmd.ProcessState == nil {
+			cancel()
+			_ = cmd.Wait()
+		}
+	}()
+	term, pass := false, false
+	lines := bufio.NewScanner(stdout)
+	for lines.Scan() {
+		line := lines.Text()
+		switch {
+		case line == "SMOKE_TERM":
+			if mode != "drain" || term {
+				t.Fatal("unexpected or repeated TERM barrier")
+			}
+			term = true
+			terminate(t, id)
+		case strings.HasPrefix(line, "--- PASS: TestSmoke ("):
+			pass = true
+		case strings.Contains(line, "--- SKIP:"):
+			t.Error("smoke test skipped")
+		}
+	}
+	require(t, lines.Err())
+	err = cmd.Wait()
+	if err != nil || term != (mode == "drain") || !pass {
+		t.Fatalf("%s %s probe failed (%v, TERM=%t, passed=%t)", g.App.ID, mode, err, term, pass)
+	}
+	checkLogs(t, id)
+	t.Logf("%s %s passed", g.App.ID, mode)
+}
+
+func (g group) invalidStartup(t *testing.T) {
+	invalid := "Profile: local\nListenOn: 0.0.0.0:8080\nTimeoutMillis: 1000\nMaxBytes: 4096\nMaxConcurrent: 32\n"
+	if g.App.Peer != "" {
+		invalid += "Peer:\n  Target: " + g.App.Peer + "\n  TimeoutMillis: 400\n"
+	}
+	if g.App.Kind == "worker" {
+		invalid = "Profile: local\nIntervalMillis: 0\n"
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "invalid.yaml")
+	require(t, os.WriteFile(path, []byte(invalid), 0444))
+	private := filepath.Join(dir, "private.yaml")
+	require(t, os.WriteFile(private, read(t, g.App.File), 0000))
+	for _, file := range []string{"", path, private} {
+		args := g.args("none")
+		args[0] = "create"
+		if file != "" {
+			args = append(args, "--mount", mount(file, configPath))
+		}
+		id := docker(t, append(args, g.App.Ref)...)
+		ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+		out, err := exec.CommandContext(ctx, "docker", "start", "--attach", id).CombinedOutput()
+		cancel()
+		state := docker(t, "inspect", "--format", "{{.State.ExitCode}} {{.State.OOMKilled}} {{.State.Status}}", id)
+		if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 1 || state != "1 false exited" || len(out) == 0 || strings.Contains(string(out), probe.Marker) {
+			t.Fatalf("%s startup with missing or invalid config %q must fail with exit 1 (%v)", g.App.ID, filepath.Base(file), err)
+		}
+		docker(t, "rm", id)
+	}
+}
+
+func (g group) controlled(t *testing.T, bin string) {
+	config := fmt.Sprintf("Profile: local\nListenOn: %s\nTimeoutMillis: 2000\nMaxBytes: 4096\nMaxConcurrent: 32\nPeer:\n  Target: %s\n  TimeoutMillis: 1900\n", g.App.Listen, g.App.Peer)
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require(t, err)
+	g.App.File = filepath.Join(dir, "drain.yaml")
+	g.App.Hash = fmt.Sprintf("%x", sha256.Sum256([]byte(config)))
+	require(t, os.WriteFile(g.App.File, []byte(config), 0444))
+	app := g.up(t)
+	g.probe(t, bin, app, "drain")
+}
+
+func (g group) verify(t *testing.T) evidence {
+	bin := g.compile(t)
+	g.invalidStartup(t)
+	app := g.up(t)
+	result := evidence{image: g.App.image, Platform: g.App.Platform, UID: 65532, GID: 65532, ConfigHash: g.App.Hash,
+		Checks: []string{"startup-refusals", "runtime-inspection", "healthy"}}
+	if g.Peer != nil {
+		peer := g.startPeer(t, app)
+		g.probe(t, bin, app, "healthy")
+		terminate(t, peer)
+		g.probe(t, bin, app, "outage")
+		docker(t, "start", peer)
+		g.inspect(t, peer, *g.Peer, "container:"+app)
+		g.probe(t, bin, app, "healthy")
+		terminate(t, peer)
+		terminate(t, app)
+		g.cleanup(t)
+		g.controlled(t, bin)
+		result.Peers = []image{g.Peer.image}
+		result.Checks = append(result.Checks, "peer-outage", "peer-recovery", "drain")
+	} else {
+		g.probe(t, bin, app, "healthy")
+		if g.App.Kind == "worker" {
+			terminate(t, app)
+			g.probe(t, bin, app, "stopped")
+			result.Checks = append(result.Checks, "ticks", "stopped")
+		} else {
+			g.probe(t, bin, app, "drain")
+			result.Checks = append(result.Checks, "drain")
+		}
+	}
+	result.Checks = append(result.Checks, "term", "cleanup")
+	return result
+}

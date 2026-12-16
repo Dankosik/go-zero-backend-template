@@ -1,11 +1,39 @@
 # Image contract
 
-[CI workflow](../.github/workflows/README.md) · [Runtime environments](../deploy/README.md) · [Build and promotion choices](../docs/technology.md#build-and-operations)
+## Local images
 
-Use a shared, multi-stage Dockerfile with explicit service and command inputs. Discover primary commands and workers from the repository layout. Build one independent image per executable and identify it by source revision and immutable digest.
+Run `just list-targets` to see the service and command pairs. Use `just image S/C` for one command and its declared peers, `just image S` for the primary command `S/S`, or `just images` for all commands. These tasks need Docker with Buildx, Bash, jq and shasum. They load images for the Docker host. The supported cross-build and verification target is Linux amd64.
 
-Pin build and runtime images. Match the Go toolchain to local development and CI. Cache module downloads by the dependency manifests, verify checksums and compile without network access once dependencies are ready. Include only required shared packages and the selected service. Keep build credentials out of layers. Verify cross-platform assumptions before advertising a target.
+The [image driver](../dev/images.sh) prints the paths of the resulting `out/local/images/S/C/image.json` records. The checkout path determines the local tag prefix. The map in `out/local/refs.json` holds local image IDs. Rebuild after changing source. These images may contain uncommitted changes and have no release status.
 
-Use a minimal non-root runtime with only required certificates and assets. Keep writable paths explicit, set resource limits for runtime tests and support a bounded termination window. Configuration arrives at deployment. No real secrets or demonstration identities belong in the image.
+## Build and runtime
 
-Build every discovered command. Run health, request, resource-limit and shutdown checks against the actual built digest. Scan that digest before promotion. Preserve the previous image and its configuration for rollback. The [previous Dockerfile](https://github.com/Dankosik/go-backend-template/blob/062751a95e456bb9162ee07db9517a3b5539201c/build/Dockerfile) is a starting point for the implementation.
+Use the driver to prepare a fresh build context for each command. It asks `dev/repo context` for module metadata, selected Go sources and required assets. The [ignore file](../.dockerignore) applies a second filter. Passing the checkout directly to Docker bypasses dependency selection.
+
+The [Dockerfile](Dockerfile) checks the Go patch against `go.mod`, downloads and verifies modules in a separate layer and checks both module files for changes. Compilation uses the package directory, disables CGO and network access, and keeps only the Go build cache in a mutable cache mount. The builder uses the Dockerfile frontend bundled with BuildKit. Credentials have no build argument or layer in this workflow.
+
+The runtime adds one root-owned executable at `/app` with mode 0555 to Distroless. It starts as UID and GID 65532 with `/app -f /config/service.yaml`. Mount one readable YAML file there read-only. Keep secrets outside the build context. The source label uses the GitHub repository when available and otherwise the Go module address. The revision label identifies the checkout, with a local marker for interactive builds.
+
+## Verification
+
+Run `just verify-images` from a clean checkout on an isolated Linux amd64 runner with a local Docker socket, Docker Engine 28 or later, Buildx, Compose, curl, Skopeo and the repository security tools. Local cross-platform runs require Linux amd64 emulation, `sort -z` and `sha256sum`. They provide development feedback. Native Linux amd64 CI is required for release evidence. When the host lacks `readelf`, the driver uses the pinned Go image to read the executable with a read-only mount and networking disabled.
+
+The driver requires an assigned run directory and plan. Each run creates a private Docker bridge and an ephemeral registry published only on a random loopback port. A fresh BuildKit container shares the registry network namespace. Its build steps use a separate bridge. Only the builder sees the registry at `127.0.0.1:5000`. The client and scanners use the published loopback port. The temporary Docker configuration contains only CLI plugin links. Skopeo accepts unsigned candidates from that local endpoint during export.
+
+Buildx checks the Dockerfile and emits one OCI index per command with SLSA v1 provenance. The commit timestamp supplies `SOURCE_DATE_EPOCH`. Skopeo copies the full index by digest with `--all --preserve-digests`. Each `images/S/C/` directory in the run contains the following evidence.
+
+| File | Meaning |
+| --- | --- |
+| `context.sha256` | Input hashes relative to the curated context, before the secondary ignore file |
+| `oci/` | Complete OCI layout with reference `candidate` |
+| `image.json` | Index digest, Linux amd64 manifest digest, config digest, root filesystem layer IDs, binary hash, revision and epoch |
+| `provenance.json` | Original in-toto statement for that executable manifest |
+| `go-version.json` | Module identity, compiler, dependencies, checksums and settings extracted from the final executable with `go version -m -json` |
+
+The driver pulls the executable manifest by digest, checks the static ELF, Go settings and CA bundle, and passes the same reference to the security and smoke checks. The index may vary with attestation timestamps. Compare binary hashes, root filesystems, configs and executable manifests separately when checking reproducibility.
+
+## Recovery and updates
+
+The driver removes its builder, registry, network and temporary image references on exit. A failed or interrupted run has no release status. Retry with a fresh run directory. If a local process was killed before cleanup, confirm it is gone before removing the empty `out/local/.image-lock` directory. On disposable CI runners, discard the runner after an unclean cancellation.
+
+Review the two pinned base images in the Dockerfile and the auxiliary digests in [images.lock.json](images.lock.json) together. Verify the supported platform manifests and the [Distroless signature](https://github.com/GoogleContainerTools/distroless#how-do-i-verify-distroless-images), run the full checks and rehearse restoring the saved index. Revert incompatible changes as a group. Keep the previous verified image and matching configuration for recovery.

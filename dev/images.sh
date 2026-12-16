@@ -1,0 +1,255 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C GOENV=off GOWORK=off GOTOOLCHAIN=local GOFLAGS=
+export BUILDX_GIT_INFO=false BUILDX_GIT_LABELS=false
+cd "$(dirname "$0")/.."
+
+die() {
+    echo "images: $*" >&2
+    exit 1
+}
+
+cleanup() {
+    local status=$? ref
+    trap - EXIT
+    set +e
+    if [[ -n $container ]]; then docker rm -fv "$container" >/dev/null || status=1; fi
+    if [[ -n $builder ]]; then docker buildx rm "$builder" || status=1; fi
+    if [[ -n $registry ]]; then docker rm -fv "$registry" >/dev/null || status=1; fi
+    if [[ -n $network ]]; then docker network rm "$network" >/dev/null || status=1; fi
+    while IFS= read -r ref; do
+        docker image rm "$ref" >/dev/null || status=1
+    done < "$tmp/pulls"
+    if [[ -n $lock ]]; then rmdir "$lock" || status=1; fi
+    rm -rf "$tmp" || status=1
+    exit "$status"
+}
+
+select_targets() {
+    local selected=$1
+    if [[ -n $selected && $selected != */* ]]; then selected="$selected/$selected"; fi
+    jq -er --arg selected "$selected" '
+        .targets as $targets | INDEX($targets[]; .id) as $index |
+        if ($index | length) != ($targets | length) or ($targets | length) == 0 then
+            error("empty or duplicate image targets")
+        elif $selected == "" then [$targets[].id]
+        elif $index[$selected] then [$selected, $index[$selected].peers[]?] | unique
+        else error("unknown image target") end |
+        .[] | if $index[.] and test("^[a-z][a-z0-9]*/[a-z][a-z0-9-]*\\z") then
+            . else error("invalid image target or peer") end
+    ' "$plan" > "$tmp/ids"
+}
+
+start_registry() {
+    local registry_image buildkit_image plugins plugin path host engine
+    registry_image=$(jq -er '.registry | select(test("^registry:3[.0-9]*@sha256:[0-9a-f]{64}$"))' build/images.lock.json)
+    buildkit_image=$(jq -er '.buildkit | select(test("^moby/buildkit:v[0-9.]+@sha256:[0-9a-f]{64}$"))' build/images.lock.json)
+
+    plugins=$(docker info --format '{{json .ClientInfo.Plugins}}')
+    host=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
+    [[ $host == unix://* ]] || die 'verification requires a local Docker socket'
+    engine=$(docker version --format '{{.Server.Version}}')
+    [[ ${engine%%.*} =~ ^[0-9]+$ && ${engine%%.*} -ge 28 ]] || die 'loopback publishing requires Docker Engine 28+'
+    unset DOCKER_CONTEXT
+    export DOCKER_HOST="$host"
+    export DOCKER_CONFIG="$tmp/docker" BUILDX_CONFIG="$tmp/buildx"
+    mkdir -p "$DOCKER_CONFIG/cli-plugins"
+    for plugin in buildx compose; do
+        path=$(jq -er --arg name "$plugin" '.[] | select(.Name==$name) | .Path' <<< "$plugins")
+        ln -s "$path" "$DOCKER_CONFIG/cli-plugins/docker-$plugin"
+    done
+    network=$(docker network create "verify-$run")
+    registry=$(docker run --detach --rm --network "$network" --publish 127.0.0.1::5000 "$registry_image")
+    endpoint=$(docker port "$registry" 5000/tcp)
+    [[ $endpoint =~ ^127\.0\.0\.1:[0-9]+$ ]] || die 'expected a loopback registry'
+    curl -fsS --noproxy '*' --retry 8 --retry-all-errors --retry-delay 1 --max-time 3 "http://$endpoint/v2/" >/dev/null
+
+    jq -n --arg endpoint "$endpoint" '{
+        default:[{type:"reject"}], transports:{docker:{($endpoint):[{type:"insecureAcceptAnything"}]}}
+    }' > "$tmp/policy.json"
+    printf '[registry."127.0.0.1:5000"]\n  http = true\n' > "$tmp/buildkitd.toml"
+    builder="verify-$run"
+    docker buildx create --name "$builder" --driver docker-container \
+        --driver-opt "network=container:$registry" --driver-opt "image=$buildkit_image" \
+        --buildkitd-flags=--oci-worker-net=bridge \
+        --buildkitd-config "$tmp/buildkitd.toml" --bootstrap
+}
+
+build_image() {
+    local id=$1
+    shift
+    local ctx="$tmp/context/$id"
+    mkdir -p "$(dirname "$ctx")"
+    go run ./dev/repo context "$id" "$ctx" "$platform"
+    if [[ $mode == verify ]]; then
+        (cd "$ctx" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$out/images/$id/context.sha256"
+    fi
+    cp .dockerignore "$ctx/"
+    if [[ $mode == verify && ! -e $tmp/dockerfile.checked ]]; then
+        docker buildx build --builder "$builder" --check --platform "$platform" -f build/Dockerfile "$ctx"
+        touch "$tmp/dockerfile.checked"
+    fi
+    docker buildx build -f build/Dockerfile --platform "$platform" --sbom=false \
+        --build-arg "SERVICE=${id%/*}" --build-arg "COMMAND=${id#*/}" \
+        --build-arg "SOURCE=$source" --build-arg "REVISION=$revision" \
+        --build-arg "SOURCE_DATE_EPOCH=$epoch" "$@" "$ctx"
+}
+
+local_image() {
+    local id=$1 dir="$out/images/$1" repo="local-$checkout/$1" image
+    mkdir -p "$dir"
+    build_image "$id" --load --provenance=false --tag "$repo:local"
+    image=$(docker image inspect --format '{{.Id}}' "$repo:local")
+    [[ $image =~ ^sha256:[a-f0-9]{64}$ ]] || die "missing local image ID for $id"
+    jq -n --arg id "$id" --arg repository "$repo" --arg image "$image" \
+        --arg platform "$platform" --arg revision "$revision" \
+        '{id:$id,repository:$repository,image_id:$image,platform:$platform,revision:$revision,local:true}' \
+        > "$dir/image.json"
+    set_ref "$id" "$image"
+    printf '%s\n' "$dir/image.json"
+}
+
+set_ref() {
+    jq --arg id "$1" --arg ref "$2" '.[$id]=$ref' "$out/refs.json" > "$out/refs.tmp"
+    mv "$out/refs.tmp" "$out/refs.json"
+}
+
+blob_path() {
+    [[ $2 =~ ^sha256:[a-f0-9]{64}$ ]] || die "invalid descriptor digest"
+    printf '%s/oci/blobs/sha256/%s\n' "$1" "${2#*:}"
+}
+
+candidate_image() {
+    local id=$1 dir="$out/images/$1" repo="$endpoint/$run/$1"
+    local digest index manifest config attestation provenance
+    mkdir -p "$dir"
+    build_image "$id" --builder "$builder" --tag "127.0.0.1:5000/$run/$id:candidate" \
+        --provenance=mode=min,version=v1 --metadata-file "$tmp/build.json" \
+        --output type=registry,oci-mediatypes=true,rewrite-timestamp=true,compression=gzip
+    digest=$(jq -er '."containerimage.digest"' "$tmp/build.json")
+    index=$(blob_path "$dir" "$digest")
+    skopeo --policy "$tmp/policy.json" copy --all --preserve-digests --src-no-creds --src-tls-verify=false \
+        "docker://$repo@$digest" "oci:$dir/oci:candidate"
+    printf '%s  %s\n' "${digest#*:}" "$index" | sha256sum -c -
+
+    manifest=$(jq -er 'select(.manifests|length==2) | .manifests[] |
+        select(.platform.os=="linux" and .platform.architecture=="amd64") | .digest' "$index")
+    config=$(jq -er '.config.digest' "$(blob_path "$dir" "$manifest")")
+    attestation=$(jq -er --arg m "$manifest" '.manifests[] | select(
+        .annotations["vnd.docker.reference.digest"]==$m and
+        .annotations["vnd.docker.reference.type"]=="attestation-manifest") | .digest' "$index")
+    provenance=$(jq -er --arg m "$manifest" 'select(.subject.digest==$m and (.layers|length)==1) |
+        .layers[] | select(.mediaType=="application/vnd.in-toto+json") | .digest' "$(blob_path "$dir" "$attestation")")
+    cp "$(blob_path "$dir" "$provenance")" "$dir/provenance.json"
+    jq -e --arg m "${manifest#*:}" '.predicateType=="https://slsa.dev/provenance/v1" and
+        (.subject|length)==1 and .subject[0].digest.sha256==$m' "$dir/provenance.json" >/dev/null
+    jq -e --arg id "$id" --arg repository "$repo" --arg digest "$digest" --arg manifest "$manifest" \
+        --arg config "$config" --arg platform "$platform" --arg revision "$revision" --argjson epoch "$epoch" '
+        select(.architecture=="amd64" and .os=="linux") |
+        {id:$id, repository:$repository, digest:$digest, manifest:$manifest, config:$config,
+        platform:$platform, revision:$revision, source_date_epoch:$epoch, rootfs:.rootfs.diff_ids}
+    ' "$(blob_path "$dir" "$config")" > "$dir/image.json"
+    set_ref "$id" "$repo@$manifest"
+}
+
+elf_headers() {
+    local go_image
+    if command -v readelf >/dev/null; then
+        readelf -hl "$1"
+    else
+        go_image=$(awk '$1=="FROM" && $2=="--platform=$BUILDPLATFORM" {print $3}' build/Dockerfile)
+        if ! docker image inspect "$go_image" >/dev/null 2>&1; then
+            docker pull "$go_image" >&2
+        fi
+        docker run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --user 65532:65532 \
+            --mount "type=bind,source=$1,target=/app,readonly" \
+            --entrypoint readelf "$go_image" -hl /app
+    fi
+}
+
+inspect_image() {
+    local id=$1 dir="$out/images/$1" ref hash
+    ref=$(jq -er --arg id "$id" '.[$id]' "$out/refs.json")
+    docker pull --platform "$platform" "$ref"
+    printf '%s\n' "$ref" >> "$tmp/pulls"
+    container=$(docker create --platform "$platform" --pull=never "$ref")
+    docker cp "$container:/app" "$tmp/app"
+    docker cp "$container:/etc/ssl/certs/ca-certificates.crt" "$tmp/ca.crt"
+    docker rm -v "$container" >/dev/null
+    container=
+    [[ -s $tmp/app && ! -L $tmp/app ]] || die "missing executable in $id"
+    [[ -s $tmp/ca.crt && ! -L $tmp/ca.crt ]] || die "missing CA bundle in $id"
+    (cd "$tmp" && go version -m -json app) | jq -S . > "$dir/go-version.json"
+    jq -e --arg module "$module" --arg pkg "$module/services/${id%/*}/cmd/${id#*/}" '
+        .Main.Path == $module and .Path == $pkg and
+        (.Settings | from_entries | .CGO_ENABLED == "0" and .GOOS == "linux" and .GOARCH == "amd64")
+    ' "$dir/go-version.json" >/dev/null || die "unexpected executable in $id"
+    elf_headers "$tmp/app" > "$tmp/elf"
+    grep -Eq 'Machine: +Advanced Micro Devices X86-64' "$tmp/elf"
+    if grep -Eq 'INTERP|DYNAMIC' "$tmp/elf"; then die "expected a static ELF in $id"; fi
+    hash=$(sha256sum < "$tmp/app")
+    jq --arg hash "${hash%% *}" '.binary_sha256=$hash' "$dir/image.json" > "$dir/image.tmp"
+    mv "$dir/image.tmp" "$dir/image.json"
+    REPO_IMAGE_APP="$tmp/app" bash dev/security.sh image "$ref" "$dir"
+    rm "$tmp/app" "$tmp/ca.crt"
+}
+
+[[ $# -ge 1 && $# -le 2 ]] || die 'expected image [S[/C]] or verify DIR'
+mode=$1
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/images.XXXXXXXX")
+touch "$tmp/pulls"
+container='' builder='' registry='' network='' lock=''
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+run=$(basename "$tmp" | tr '[:upper:]' '[:lower:]')
+module=$(go list -m -f '{{.Path}}')
+awk '$1=="FROM" { print ($2=="--platform=$BUILDPLATFORM" ? $3 : $2) }' build/Dockerfile |
+    jq -Rse 'split("\n") | map(select(length>0)) | length == 2 and
+        all(.[];test(":[^@]+@sha256:[a-f0-9]{64}$"))' >/dev/null || die 'expected two pinned base images'
+source="https://$module"
+if [[ ${GITHUB_REPOSITORY:-} =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]]; then
+    source="https://github.com/$GITHUB_REPOSITORY"
+fi
+
+case "$mode" in
+    image)
+        out=out/local
+        plan="$tmp/plan.json"
+        go run ./dev/repo list --json > "$plan"
+        select_targets "${2:-}"
+        platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
+        checkout=$(pwd -P | shasum -a 256 | cut -c 1-16)
+        revision=local
+        epoch=0
+        if [[ $(git rev-parse --show-toplevel 2>/dev/null || :) == "$(pwd -P)" ]] && git rev-parse --verify HEAD >/dev/null 2>&1; then
+            revision="$(git rev-parse HEAD)-local"
+            epoch=$(git log -1 --format=%ct)
+        fi
+        mkdir -p "$out"
+        mkdir "$out/.image-lock" || die 'another local image build is active'
+        lock="$out/.image-lock"
+        if [[ ! -e $out/refs.json ]]; then echo '{}' > "$out/refs.json"; fi
+        while IFS= read -r target; do local_image "$target" </dev/null; done < "$tmp/ids"
+        ;;
+    verify)
+        [[ ${2:-} == /* && -d $2 ]] || die 'expected a new absolute run directory'
+        out=$2
+        plan="$out/plan.json"
+        select_targets ""
+        platform=linux/amd64
+        if [[ $(uname -sm) != 'Linux x86_64' || $(docker version --format '{{.Server.Os}}/{{.Server.Arch}}') != "$platform" ]]; then
+            echo 'images: cross-platform run for local evidence only, native Linux amd64 CI required' >&2
+        fi
+        revision=$(git rev-parse HEAD)
+        epoch=$(git log -1 --format=%ct)
+        mkdir "$out/images"
+        echo '{}' > "$out/refs.json"
+        start_registry
+        while IFS= read -r target; do candidate_image "$target" </dev/null; done < "$tmp/ids"
+        while IFS= read -r target; do inspect_image "$target" </dev/null; done < "$tmp/ids"
+        bash dev/smoke.sh verify "$out"
+        ;;
+    *) die 'expected image [S[/C]] or verify DIR' ;;
+esac
