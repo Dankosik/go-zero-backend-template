@@ -22,7 +22,7 @@ The shop is the teaching and regression environment. A generated product starts 
 **Full checkout.** A separate explicit placement action moves a draft into the checkout process. The following is the proposed choreography. The initial milestone can ship without it.
 
 ```text
-Client → Gateway → Orders → Catalog → optional Redis
+Client → Gateway → Orders → Catalog → optional Valkey
                      │
                 OrderCreated
                      ↓
@@ -49,7 +49,7 @@ Every arrow crossing a database boundary by event uses a producer Outbox and a c
 | Provider succeeds and its response is lost | Keep payment pending reconciliation. Do not retry with a new provider key or release stock on timeout alone. |
 | Consumer stops after commit | Redelivery finds the committed ledger entry. No second stock mutation or follow-up event. |
 | JetStream is offline | Committed publication obligations remain visible. Resume delivery with their original IDs. |
-| Redis is offline | Fall back within an origin budget. Preserve authoritative decisions and replay. |
+| Cache is offline | Fall back within an origin budget. Preserve authoritative decisions and replay. |
 | Duplicate, delayed or contradictory events arrive | Recheck business state and correlation. Reconcile or quarantine an impossible transition. |
 
 The baseline shop from the [previous template](https://github.com/Dankosik/go-backend-template/tree/062751a95e456bb9162ee07db9517a3b5539201c) also illustrates a small stateless calculation, a mixed HTTP and RPC client, and periodic polling. Preserve those use cases as profile tests when consolidating examples.

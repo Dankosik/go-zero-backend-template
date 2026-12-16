@@ -2,7 +2,7 @@
 
 [Catalog](../README.md) · [Security boundary](../../../SECURITY.md)
 
-Provide a replaceable integration with a chosen identity provider. Keycloak is a possible local OIDC example. Validate access tokens for the configured resource and issuer, enforce audience and expiry, handle key rotation and reject ambiguous identities. Define a separate profile for service credentials.
+Use the [access-token profile](../../../docs/technology.md#contracts-and-trust) with an operator-supplied issuer, golang-jwt/jwt v5 and keyfunc v3 with registered JWKS endpoints. Keycloak is a deferred local OIDC example. Validate access tokens for the configured resource and issuer, enforce audience and expiry, handle key rotation and reject ambiguous identities. Authenticate service peers with mutual TLS 1.3 separately.
 
 Expose a verified principal to the operation. The service checks its resource and action policy on every call, including replay. Never infer identity from a request field. Forward only the context a trusted downstream actually needs.
 

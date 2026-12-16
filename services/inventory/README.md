@@ -2,7 +2,7 @@
 
 [Shop flow](../README.md) · [Inbox](../../internal/platform/inbox/README.md)
 
-Inventory owns stock and reservation state. A read distinguishes zero units from a missing product. A stock lookup cannot reserve units.
+Inventory owns stock and reservation state. A read distinguishes zero units from a missing product. A stock lookup cannot reserve units. Use `cmd/inventory` for read RPC and `cmd/inventory-worker` for durable processing. Omit the server if no reader needs it.
 
 Consume placement events in a local transaction. Use a database constraint and an atomic conditional update or appropriate locking to prevent overselling. Commit the Inbox row, reservation decision and resulting Outbox event together. A rejection is a valid business outcome.
 

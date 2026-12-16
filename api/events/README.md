@@ -1,10 +1,22 @@
 # Event contracts
 
-[Contract map](../README.md) · [Delivery semantics](../../docs/decisions/002-delivery.md)
+[Contract map](../README.md) · [Delivery semantics](../../docs/decisions/005-delivery-profile.md)
 
 A producer owns event meaning. A consumer owns its logical subscription and local effect. Use an immutable event ID, producer, type and version, entity ID, occurrence time and typed payload. Include a revision when order matters. Carry correlation and approved trace context separately. Keep raw HTTP keys and credentials out of messages.
 
-The same event keeps its ID during transport retry or redrive. A new business decision gets a new ID. A consumer must detect inconsistent reuse and unsupported versions. The wire encoding remains open until the first producer and consumer are designed together.
+Use [typed binary Protobuf](../../docs/decisions/004-contracts.md) under `api/events` with Buf lint, FILE compatibility and retained wire fixtures. Encode once and store the bytes as base64 in River job JSON. Preserve bytes, subject and event attributes during retry and redrive. A new business decision gets a new ID.
+
+**NATS mapping.** Use [CloudEvents 1.0.2 attributes](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md). Its [released NATS binding](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/bindings/nats-protocol-binding.md) specifies structured mode only. This template selects binary mode following the [1.0.3 working draft](https://github.com/cloudevents/spec/blob/49337f2c280fc6305844d5bcab37b127de5b8383/cloudevents/bindings/nats-protocol-binding.md). Pin fixtures and verify cross-client header spelling, escaping and decoding before external interoperability claims.
+
+| Field | Contract |
+| --- | --- |
+| `ce-specversion`, `ce-id` | `1.0` and a globally unique `uuid.NewV7()` generated once. `Nats-Msg-Id` must equal `ce-id`. UUID time conveys no commit order. |
+| `ce-source`, `ce-type`, `ce-subject` | Trusted producer URI reference, versioned event type and entity ID. Check against the authorized NATS subject. |
+| `ce-time`, `ce-dataschema`, `ce-datacontenttype` | RFC 3339 UTC, immutable schema URI and `application/protobuf`. |
+| `ce-entityrevision` | Optional monotonic revision. Persist gaps before ACK and obtain missing state from the owner. |
+| `traceparent` | Separate, validated W3C attempt context. Exclude from identity checks. |
+
+Reject duplicate or ambiguous headers. Store the original subject, immutable attributes and SHA-256 of payload bytes. Quarantine inconsistent reuse and unsupported versions before acknowledging. Delivery is independent.
 
 | Proposed subject | Producer | Intended consumer and effect |
 | --- | --- | --- |

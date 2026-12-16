@@ -4,7 +4,7 @@ The template maintainers own these defaults under [ADR 001](001-go-zero.md) and 
 
 ## Integration with the stack review
 
-The parallel technology register and numbered ADR proposals remain with their research owner. The [pins](../../dev/README.md) and service profiles implement the local subset. Buf owns shared bindings. goctl owns scaffolds and dispatch. HTTP inputs include title and version metadata. OpenAPI conversion and comparison, authenticated production trust, exporters and infrastructure are separate work. When integrating the register, preserve its research date and distinguish proposed rollout policy from the checks below.
+The [technology register](../technology.md) records the first-release design. The [pins](../../dev/README.md) and service profiles implement the local subset. Buf owns shared bindings. goctl owns scaffolds and dispatch. HTTP inputs include title and version metadata. OpenAPI conversion and comparison, authenticated production trust, exporters and infrastructure are separate work. The controls below describe the current local profile.
 
 ## What starts
 

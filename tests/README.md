@@ -33,8 +33,13 @@ Use [testkit](../internal/platform/testkit/README.md) for shared fixtures and as
 | Crash a consumer before commit, then after commit before ACK | First case rolls back and applies on retry. Second case skips the already committed effect. |
 | Exhaust retries on a malformed message | A visible recoverable record survives and authorized redrive keeps the original identity. |
 | Lose a provider response after successful payment | Resolve through the existing provider reference. No second charge and no premature stock release. |
-| Pause Redis or the telemetry collector | Bound waiting, preserve authoritative outcomes and recover after restart. |
-| Send synthetic secret markers through failures | No raw marker in logs, traces, metrics, problem responses or uploaded evidence. |
+| Pause Valkey or the telemetry collector | Bound waiting, preserve authoritative outcomes and recover after restart. Repeat on Redis before advertising compatibility. |
+| Send synthetic secret markers through failures, including 404, overload and RPC errors | No raw marker in logs, traces, metrics, problem responses or uploaded evidence. Inspect source output before collection. |
+| Change River maintenance leader with old job kinds outstanding | Recovery still recognizes every kind. Exhausted and cancelled obligations survive automatic cleanup until explicit disposition. |
+| Restore independent stores with outstanding work | Fence effects, reconcile gaps and verify one local result across the [supported window](../docs/decisions/007-release.md). |
+| Delay a draft across process boundaries | Verify trace links, one ingest path per signal, actionable backlog alert delivery and resolution under the [production reference](../docs/technology.md#observability). |
+| Exercise exported signals | Use a disposable Collector file sink for count, traceparent and marker assertions. Verify first delivery shares the trace, retries link to it and Grafana navigates both ways on the complete profile. |
+| Replay changed event bytes or metadata under one identity | Refuse a second effect and retain the evidence in quarantine. Verify a missing advisory cannot hide an unresolved final delivery. |
 | Drain a process with active work | Stop admission first, join or leave work recoverable, then release dependencies. |
 
 ## Developer and release checks

@@ -6,7 +6,7 @@
 
 1. Validate identity, event version and payload before invoking business work.
 2. Begin a local transaction. Attempt to insert the unique pair `(logical_consumer, event_id)`. A preflight lookup alone cannot prevent concurrent duplicates.
-3. On a new pair, perform the business change and any follow-up [Outbox](../outbox/README.md) enqueue in the same transaction. On a committed duplicate, skip the mutation.
+3. On a new pair, store the subject, immutable attributes and `payload_sha256` of the original Protobuf bytes, perform the business change and enqueue any follow-up [Outbox](../outbox/README.md) event in the same transaction. On a committed duplicate, compare all three and skip the mutation. Quarantine conflicting reuse before acknowledging.
 4. Commit before acknowledging. On rollback or uncertain commit, leave the message eligible for redelivery. A lost ACK is safe to retry.
 5. Retain the ledger through all supported replay, restore and delayed-delivery windows. Preserve the logical consumer identity across compatible deployments.
 

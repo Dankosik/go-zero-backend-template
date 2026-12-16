@@ -2,7 +2,9 @@
 
 [Contract map](../README.md) · [Reference Orders](../../services/orders/README.md)
 
-Use goctl API definitions for routes and wire types. Record authorization, body limits, media types, required fields, success and failure status codes, replay behavior and cancellation separately where the specification cannot express them.
+Use goctl API definitions for routes and wire types. Record authorization, body limits, media types, required fields, success and failure status codes, replay behavior and cancellation separately where the specification cannot express them. Derive and validate OpenAPI 3.0.3 from goctl Swagger output and these semantic additions. Check compatibility with oasdiff and mounted behavior under [ADR 004](../../docs/decisions/004-contracts.md).
+
+Require service title and version. Exclude goctl's volatile `x-date` during conversion. Validate the output and compare two independent renders. See the [generation probe](../../docs/technology.md#disposable-probes).
 
 The reference draft endpoint should preserve the earlier shop's strict behavior. Accept exactly one UTF-8 JSON object, reject duplicate, unknown and wrongly cased fields, and distinguish an explicit zero amount from omission. Bound reads even without Content-Length. Authenticate and authorize before exposing a replay. Return a stable problem code without echoing private input.
 

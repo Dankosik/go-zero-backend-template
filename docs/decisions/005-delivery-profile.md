@@ -1,0 +1,17 @@
+# ADR 005 — PostgreSQL publication and independent delivery
+
+**Status — accepted direction, 16 December 2026.** Supersedes the provisional selection in [ADR 002](002-delivery.md). Platform maintainers own the integrations. Service owners set semantics, acceptable delay and recovery windows.
+
+## Decision
+
+Use one pgx transaction for the winning write, replay record and River InsertTx. A versioned job retains the immutable publication obligation. Use a separate queue and publish through nats.go to a named JetStream stream. Acknowledge receipt after the consuming service commits its Inbox entry, local effect and required follow-up. Preserve original bytes and ID across retries.
+
+A queue isolates worker capacity. Every maintenance leader in a schema must handle every outstanding kind and apply the same retention settings. Disable automatic removal of unresolved discarded and cancelled jobs. Limit admission before storage exhaustion. Require explicit repair or disposition. The [delivery register](../technology.md#jobs-and-delivery) specifies rescue, retention, poisoning, sequencing and redrive.
+
+Six conditions govern release. Retain unresolved obligations, qualify every maintenance leader, prove separate migrator/application/worker grants, verify replicated delivery and durable quarantine, meet River MPL distribution obligations and pass the full [failure matrix](../../tests/README.md). Passing the design review closes the provisional choice only.
+
+## Alternatives and consequences
+
+The [disposable checks](../technology.md#disposable-probes) observed recovery after a relay process died following publication and one local effect after omitted ACK. Watermill's SQL forwarding also recovered but waited behind an older open transaction. A dedicated relay adds leasing and cleanup. CDC adds replication and sink repair. Choose either when required sequencing, independent archival or an existing replication platform changes the trade-off.
+
+The default makes no global order, indefinite delivery or remote exactly-once promise. Reopen before allowing an outage longer than retained history or a platform unable to preserve unresolved jobs. The [release gates](../../tests/README.md) still require independent roles, real process recovery, mixed versions and a tested restore.

@@ -110,8 +110,8 @@ The remaining examples describe later stages. Infrastructure selection, add-comp
 ```bash
 just new-project github.com/company/marketplace ../marketplace
 cd ../marketplace
-just add-service catalog rpc --postgres --redis
-just add-service orders api --postgres --rpc-client=catalog --outbox
+just add-service catalog rpc --postgres --cache
+just add-service orders api --postgres --rpc-client=catalog --outbox --idempotency --identity
 just add-service inventory worker --postgres --inbox --outbox
 just add-service notifications worker --postgres --inbox --jobs
 ```
@@ -163,4 +163,4 @@ Set `BASE_SHA` to the full comparison commit before the final command. The [test
 
 Record the source revision, generator version, options and product module path at creation. Reconstruct the old and new starter from trusted revisions. Compare both against a clean product checkout and present a reviewable three-way patch. Keep the product untouched on conflict. Review later services individually because their scaffolds may have changed.
 
-Run the product's verification and compatibility checks before advancing its recorded revision. Keep a rollback commit and the old generator inputs until the new product version is validated. Runtime dependency updates and repository template upgrades have different review paths. See [ADR 003](../decisions/003-distribution.md).
+Run the product's verification and compatibility checks before advancing its recorded revision. Keep a rollback commit and the old generator inputs until the new product version is validated. Runtime dependency updates and repository template upgrades have different review paths. See [ADR 003](../decisions/003-distribution.md). See the [one-step upgrade window](../decisions/007-release.md).

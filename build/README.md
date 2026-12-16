@@ -1,6 +1,6 @@
 # Image contract
 
-[CI workflow](../.github/workflows/README.md) · [Runtime environments](../deploy/README.md)
+[CI workflow](../.github/workflows/README.md) · [Runtime environments](../deploy/README.md) · [Build and promotion choices](../docs/technology.md#build-and-operations)
 
 Use a shared, multi-stage Dockerfile with explicit service and command inputs. Discover primary commands and workers from the repository layout. Build one independent image per executable and identify it by source revision and immutable digest.
 
