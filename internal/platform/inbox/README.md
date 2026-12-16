@@ -1,6 +1,6 @@
 # Transactional Inbox
 
-[Catalog](../README.md) · [Subscription contract](../jetstream/README.md) · [Inventory](../../../services/inventory/README.md)
+[Catalog](../README.md) · [Transactional Inbox study](../../../docs/patterns/research/transactional-inbox.md) · [Subscription contract](../jetstream/README.md) · [Inventory](../../../services/inventory/README.md)
 
 **Promise.** A logical consumer applies the same event at most once to its local PostgreSQL state while its deduplication record is retained. The transport can deliver it many times.
 

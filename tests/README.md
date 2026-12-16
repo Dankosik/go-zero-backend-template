@@ -25,7 +25,7 @@ Use [testkit](../internal/platform/testkit/README.md) for shared fixtures and as
 | --- | --- |
 | Reject an unauthorized malformed request | No business code runs and no prior result is exposed. Verify rejection before reading an announced body. |
 | Send duplicate JSON keys, unknown fields, a second document or an oversized chunked body | Stable error and zero side effects. Include a valid request exactly at the limit. |
-| Fail Catalog repeatedly and replay a saved draft | Replay still reaches the local lookup. New orders fail within the dependency budget. |
+| [Fail Catalog repeatedly and replay a saved draft](../docs/patterns/research/circuit-breaker.md#what-would-demonstrate-isolation) | Replay still reaches the local lookup. New orders fail within the dependency budget. |
 | Race two equal requests and a conflicting request | One draft and one publication obligation. Equal requests recover the original result. Conflicting input never replaces it. |
 | Drop the commit reply after a real write | Retry with the same key recovers committed state. Also test a confirmed rollback. |
 | Roll back the producer or fail enqueue | Neither draft nor job survives. With a successful commit and offline broker both survive. |
@@ -40,7 +40,7 @@ Use [testkit](../internal/platform/testkit/README.md) for shared fixtures and as
 | Delay a draft across process boundaries | Verify trace links, one ingest path per signal, actionable backlog alert delivery and resolution under the [production reference](../docs/technology.md#observability). |
 | Exercise exported signals | Use a disposable Collector file sink for count, traceparent and marker assertions. Verify first delivery shares the trace, retries link to it and Grafana navigates both ways on the complete profile. |
 | Replay changed event bytes or metadata under one identity | Refuse a second effect and retain the evidence in quarantine. Verify a missing advisory cannot hide an unresolved final delivery. |
-| Drain a process with active work | Stop admission first, join or leave work recoverable, then release dependencies. |
+| [Drain a process with active work](../docs/patterns/research/graceful-shutdown.md#how-to-challenge-the-handoff) | Stop admission first, join or leave work recoverable, then release dependencies. |
 
 ## Developer and release checks
 

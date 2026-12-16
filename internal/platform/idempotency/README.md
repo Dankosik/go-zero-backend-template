@@ -1,6 +1,6 @@
 # Request idempotency
 
-[Catalog](../README.md) · [Orders flow](../../../services/orders/README.md)
+[Catalog](../README.md) · [Architectural study](../../../docs/patterns/research/request-idempotency.md) · [Orders flow](../../../services/orders/README.md)
 
 The service defines the operation, authenticated principal, tenant scope where applicable, semantic equality, lifetime and replayable outcomes. A generic HTTP response cache cannot make those decisions.
 

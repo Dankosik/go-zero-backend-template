@@ -12,7 +12,7 @@ The optional profile uses Collector, Prometheus, VictoriaLogs, Tempo and Grafana
 | --- | --- |
 | Services overview | Which build is serving, which replicas are ready and what is failing? |
 | HTTP | How do request rate, latency, failures, overload and cancellations change by route? |
-| RPC | Which peer and operation consume the budget or return errors? |
+| RPC | Which peer and operation consume the budget or return errors? Are [retries delaying recovery](../patterns/research/retry-with-backoff.md#detecting-delayed-recovery)? |
 | PostgreSQL | Are pool waits, saturation, query time or transaction age growing? |
 | Valkey or Redis | Are misses, errors, fallback load and latency changing independently? |
 | JetStream | Which consumer is behind, redelivering or approaching retention limits? |
@@ -28,6 +28,8 @@ Queue depth alone cannot tell an operator whether an old message is stuck. Defin
 Start only after validating required settings. Acquire and register resources incrementally. Unwind partial startup. Liveness answers whether the process can run. Readiness answers whether it can honor the advertised operation. An optional cache outage must not block a healthy authoritative path. A dead worker must not appear ready because its admin port responds.
 
 On shutdown, withdraw readiness, stop accepting new requests and pulls, drain in-flight work within one shared budget, then close clients, flush telemetry and release pools. Do not close a resource underneath a running handler. Leave unfinished durable work eligible for recovery and report deadline exhaustion.
+
+The graceful shutdown study shows how to [budget for overlapping work](../patterns/research/graceful-shutdown.md#how-much-time-is-enough) and [check capacity before the next retirement](../patterns/research/graceful-shutdown.md#deciding-whether-to-retire-another-replica).
 
 ## Incident decisions
 

@@ -8,14 +8,14 @@ Priorities express design intent. P0 covers baseline reliability, P1 needs a con
 
 | Pattern | Priority | Delivery form and acceptance question |
 | --- | --- | --- |
-| [Transactional Outbox](../../internal/platform/outbox/README.md) | P0 | Package. Can a committed change lose its publication obligation? |
-| [Transactional Inbox](../../internal/platform/inbox/README.md) | P0 | Package. Can redelivery repeat a local effect after a lost ACK? |
-| [Request idempotency](../../internal/platform/idempotency/README.md) | P0 | Shared mechanics and service policy. Does an uncertain request recover its original result? |
-| [Cache-aside](../../internal/platform/cache/README.md) | P0 | Package and Catalog example. Are stale reads and fallback load bounded? |
-| Retry with backoff | P0 | Configure the owner of each attempt. Are retries safe, jittered and bounded without multiplying across layers? |
-| Circuit breaker | P0 | Framework configuration. Can an open downstream circuit block an otherwise local replay? |
-| Graceful shutdown | P0 | Framework lifecycle and resource ordering. Can a worker access a closed pool? |
-| Timeout budget | P0 | Shared deadline policy. Does a child call leave time for the parent to persist a result? |
+| [Transactional Outbox](research/transactional-outbox.md) | P0 | [Publication package](../../internal/platform/outbox/README.md). Can a committed change lose its publication obligation? |
+| [Transactional Inbox](research/transactional-inbox.md) | P0 | [Inbox package](../../internal/platform/inbox/README.md). Can redelivery repeat a local effect after a lost ACK? |
+| [Request idempotency](research/request-idempotency.md) | P0 | [Shared mechanics and service policy](../../internal/platform/idempotency/README.md). Can a retry on another replica recover the original result without repeating the effect? |
+| [Cache-aside](../../internal/platform/cache/README.md) | P0 | Package and Catalog example. [Are stale reads and fallback load bounded?](research/cache-aside.md) |
+| [Retry with backoff](research/retry-with-backoff.md) | P0 | Configure the owner of each attempt. Are retries safe, jittered and bounded without multiplying across layers? |
+| [Circuit breaker](research/circuit-breaker.md) | P0 | Framework configuration. Can an open downstream circuit block an otherwise local replay? |
+| [Graceful shutdown](research/graceful-shutdown.md) | P0 | Framework lifecycle and resource ordering. Can a replica leave unfinished work recoverable and keep dependencies open until their last use? |
+| [Timeout budget](research/timeout-budget.md) | P0 | Shared deadline policy. Does a child call leave time for the parent to persist a result? |
 | [Dead-letter handling](research/dead-letter-handling.md) | P0 | [Broker integration](../../internal/platform/jetstream/README.md) and runbook. Who owns an exhausted delivery, and can they recover it before expiry without repeating an effect? |
 | Optimistic locking | P1 | Repository example. Is a stale revision rejected without overwriting a winner? |
 | Cursor pagination | P1 | Query and API example. Is order deterministic across ties and concurrent inserts? |

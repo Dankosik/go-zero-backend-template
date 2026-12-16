@@ -1,6 +1,6 @@
 # Cache-aside
 
-[Catalog](../README.md) · [Valkey and Redis client](../redis/README.md) · [Catalog service](../../../services/catalog/README.md)
+[Catalog](../README.md) · [Valkey and Redis client](../redis/README.md) · [Catalog service](../../../services/catalog/README.md) · [Research on read guarantees and cache loss](../../../docs/patterns/research/cache-aside.md)
 
 Read a versioned key. On a miss, coalesce concurrent fills for that key and cap concurrent requests to the authority. Cache a successful result with bounded TTL jitter. Use short negative caching only for confirmed absence when the service accepts that freshness cost. Never cache a dependency outage as absence.
 
