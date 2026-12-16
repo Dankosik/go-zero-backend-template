@@ -19,7 +19,15 @@ import (
 	"google.golang.org/protobuf/types/descriptorpb"
 )
 
-func title(name string) string { return strings.ToUpper(name[:1]) + name[1:] }
+func title(name string) string {
+	letters := []byte(name)
+	for i, b := range letters {
+		if b >= 'a' && b <= 'z' && (i == 0 || name[i-1] >= '0' && name[i-1] <= '9') {
+			letters[i] = b - 'a' + 'A'
+		}
+	}
+	return string(letters)
+}
 
 func (s service) template(name string) ([]byte, error) {
 	t, err := template.New(name + ".tmpl").Funcs(template.FuncMap{"title": title}).ParseFiles("dev/templates/" + name + ".tmpl")

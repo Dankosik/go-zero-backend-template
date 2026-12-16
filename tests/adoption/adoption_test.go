@@ -29,16 +29,16 @@ func TestAdopt(t *testing.T) {
 		t.Helper()
 		run(t, product, append([]string{"go", "run", "./dev/generator"}, args...)...)
 	}
-	generate("add-service", "maths", "rpc")
-	const schema = "api/proto/maths/v1/maths.proto"
+	generate("add-service", "b2b", "rpc")
+	const schema = "api/proto/b2b/v1/b2b.proto"
 	write(t, product, schema, snapshot(t, product)[schema]+"\n")
-	generate("add-service", "calc", "api", "--rpc-client=maths")
+	generate("add-service", "calc", "api", "--rpc-client=b2b")
 	generate("add-service", "solo", "api")
 	generate("add-service", "pulse", "worker")
 	generate("generate")
 	files := snapshot(t, product)
 	checkProduct(t, product, template, head, files)
-	for _, name := range []string{"services/solo/internal/handler/routes.go", "services/solo/internal/types/types.go", "internal/gen/mathsv1/maths.pb.go", "internal/gen/mathsv1/maths_grpc.pb.go", "services/maths/internal/server/mathsserviceserver.go"} {
+	for _, name := range []string{"services/solo/internal/handler/routes.go", "services/solo/internal/types/types.go", "internal/gen/b2bv1/b2b.pb.go", "internal/gen/b2bv1/b2b_grpc.pb.go", "services/b2b/internal/server/b2bserviceserver.go"} {
 		if err := os.Remove(filepath.Join(product, name)); err != nil {
 			t.Fatal(err)
 		}
@@ -79,12 +79,12 @@ func TestAdopt(t *testing.T) {
 		t.Fatalf("regeneration must preserve the entire tree on conflict: %v\n%s", err, out)
 	}
 	write(t, product, routes, files[routes])
-	extra := strings.Replace(files[schema], "service MathsService {", "service MathsService {\n  rpc Repeat(RepeatRequest) returns (RepeatResponse);", 1)
+	extra := strings.Replace(files[schema], "service B2BService {", "service B2BService {\n  rpc Repeat(RepeatRequest) returns (RepeatResponse);", 1)
 	write(t, product, schema, extra+"\nmessage RepeatRequest {}\nmessage RepeatResponse {}\n")
 	generate("generate")
 	generate("check")
 	after := snapshot(t, product)
-	if after["services/maths/internal/logic/repeatlogic.go"] == "" || after["services/maths/internal/logic/doublelogic.go"] != files["services/maths/internal/logic/doublelogic.go"] {
+	if after["services/b2b/internal/logic/repeatlogic.go"] == "" || after["services/b2b/internal/logic/doublelogic.go"] != files["services/b2b/internal/logic/doublelogic.go"] {
 		t.Fatal("RPC method evolution changed editable logic or omitted the new method")
 	}
 	if after[logic] != edited || after["services/solo/internal/logic/repeatlogic.go"] == "" ||
@@ -145,8 +145,8 @@ func checkProduct(t *testing.T, dir, template, head string, files map[string]str
 		t.Fatal("product module path was not applied")
 	}
 	for pattern, want := range map[string][]string{
-		"services/*/cmd/*":           {"services/calc/cmd/calc", "services/maths/cmd/maths", "services/pulse/cmd/pulse", "services/solo/cmd/solo"},
-		"services/*/internal/server": {"services/maths/internal/server"},
+		"services/*/cmd/*":           {"services/calc/cmd/calc", "services/b2b/cmd/b2b", "services/pulse/cmd/pulse", "services/solo/cmd/solo"},
+		"services/*/internal/server": {"services/b2b/internal/server"},
 	} {
 		got, err := fs.Glob(os.DirFS(dir), pattern)
 		if err != nil || !slices.Equal(got, want) {

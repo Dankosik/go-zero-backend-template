@@ -148,17 +148,25 @@ func TestEarlyHintsDoNotCommitFinalResponse(t *testing.T) {
 }
 
 func TestPanicAfterCommitAbortsWithoutAppendingProblem(t *testing.T) {
-	serve := mounted(t, nil, rest.Route{Method: "GET", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "partial")
-		panic("private")
-	}})
-	w := httptest.NewRecorder()
-	defer func() {
-		if recover() != http.ErrAbortHandler || w.Body.String() != "partial" {
-			t.Fatal("committed response was not safely aborted")
-		}
-	}()
-	serve(w, httptest.NewRequest("GET", "/", nil))
+	for _, prefix := range []string{"", "partial"} {
+		t.Run("committed"+prefix, func(t *testing.T) {
+			serve := mounted(t, nil, rest.Route{Method: "GET", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+				if prefix == "" {
+					w.WriteHeader(http.StatusOK)
+				} else {
+					_, _ = io.WriteString(w, prefix)
+				}
+				panic("private")
+			}})
+			w := httptest.NewRecorder()
+			defer func() {
+				if recover() != http.ErrAbortHandler || w.Body.String() != prefix {
+					t.Fatal("committed response was not safely aborted")
+				}
+			}()
+			serve(w, httptest.NewRequest("GET", "/", nil))
+		})
+	}
 }
 
 func TestMountedRequestsLogOnlySafeFields(t *testing.T) {
@@ -246,6 +254,27 @@ func TestProbesRespondBeforeRequestBodyArrives(t *testing.T) {
 	}
 }
 
+func TestDenyBeforeAnnouncedBodyArrives(t *testing.T) {
+	server := httptest.NewUnstartedServer(mounted(t, nil, rest.Route{Method: "POST", Path: "/protected", Handler: func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			web.Problem(w, 401)
+			return
+		}
+		web.Problem(w, 403)
+	}}))
+	c := config()
+	c.TimeoutMillis = 2000
+	web.Options(c)(server.Config)
+	server.Start()
+	defer server.Close()
+	for _, framing := range []string{"Content-Length: 2", "Transfer-Encoding: chunked"} {
+		start := "POST /protected HTTP/1.1\r\nHost: local\r\n" + framing + "\r\n"
+		checkResponses(t, server, start+"\r\n", 401)
+		checkResponses(t, server, start+"Authorization: Bearer denied\r\n\r\n", 403)
+	}
+}
+
 func checkResponses(t *testing.T, server *httptest.Server, request string, statuses ...int) {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), 2*time.Second)
@@ -272,6 +301,9 @@ func checkResponses(t *testing.T, server *httptest.Server, request string, statu
 		}
 		if resp.StatusCode != status {
 			t.Fatalf("got %s, expected %d", resp.Status, status)
+		}
+		if status == 401 && resp.Header.Get("WWW-Authenticate") != "Bearer" {
+			t.Fatal("missing challenge")
 		}
 		if status >= 400 && resp.Header.Get("Content-Type") != "application/problem+json" {
 			t.Fatalf("missing problem for %d", status)

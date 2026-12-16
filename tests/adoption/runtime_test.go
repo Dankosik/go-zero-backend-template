@@ -19,8 +19,8 @@ import (
 )
 
 func exercise(t *testing.T, bin string) {
-	maths, stop := start(t, bin, "maths", "")
-	calc, _ := start(t, bin, "calc", maths)
+	b2b, stop := start(t, bin, "b2b", "")
+	calc, _ := start(t, bin, "calc", b2b)
 	solo, _ := start(t, bin, "solo", "")
 	awaitStatus(t, calc, http.StatusOK)
 	double(t, calc, http.StatusOK)

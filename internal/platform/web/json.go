@@ -33,6 +33,9 @@ func Problem(w http.ResponseWriter, status int) {
 	}
 	if status == http.StatusRequestTimeout {
 		clear(w.Header())
+	}
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestTimeout:
 		w.Header().Set("Connection", "close")
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
