@@ -69,7 +69,7 @@ case "$1" in
       jq --version
     fi
     if [[ $1 == release ]]; then
-      python3 dev/verify.py tools
+      python3 -IB dev/verify.py tools
     fi
     ;;
   *) echo 'Use install, audit, core, image or release' >&2; exit 2 ;;

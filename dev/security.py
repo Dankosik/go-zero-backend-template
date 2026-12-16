@@ -373,18 +373,24 @@ def grype(report, scratch, native, reference, name):
     env = dict(GRYPE_DB_CACHE_DIR=str(cache), GRYPE_DB_VALIDATE_BY_HASH_ON_START="true",
                GRYPE_DB_VALIDATE_AGE="true", GRYPE_DB_MAX_ALLOWED_BUILT_AGE="48h",
                GRYPE_CHECK_FOR_APP_UPDATE="false")
-    if not (cache / "6/last_update_check").exists():
+    receipt = scratch / "grype-database.json"
+    if not receipt.exists():
+        require(not cache.exists(), "unexpected Grype cache before synchronization")
         print("Downloading Grype database", flush=True)
         command("grype", "db", "update", env=env | dict(GRYPE_DB_REQUIRE_UPDATE_CHECK="true"))
-    synced = (cache / "6/last_update_check").read_text().strip()
-    fresh(synced, 6)
+        snapshot = json.loads(output("grype", "db", "status", "-o", "json", env=env))
+        require(snapshot["valid"] is True, "invalid Grype database")
+        write(receipt, dict(synced=now().isoformat(), source=snapshot["from"]))
+    snapshot = read(receipt)
+    fresh(snapshot["synced"], 6)
     result = json.loads(output("grype", "sbom:" + str(native), "-o", "json",
                                env=env | dict(GRYPE_DB_AUTO_UPDATE="false")))
     db = result["descriptor"]["db"]
     status = db["status"]
     source = urlsplit(status["from"])
     checksum, = parse_qs(source.query)["checksum"]
-    require(status["valid"] is True and status["schemaVersion"].startswith("v6.")
+    require(status["valid"] is True and status["from"] == snapshot["source"]
+            and status["schemaVersion"].startswith("v6.")
             and source.scheme == "https" and source.netloc == "grype.anchore.io"
             and re.fullmatch(r"sha256:[0-9a-f]{64}", checksum), "untrusted Grype database")
     fresh(status["built"], 48)
@@ -394,7 +400,7 @@ def grype(report, scratch, native, reference, name):
             and metadata["userInput"] == reference and metadata["manifestDigest"] == report["manifest"]
             and digest(native) == report["inventory"] and not result.get("ignoredMatches")
             and isinstance(result["matches"], list), "wrong or incomplete Grype inventory")
-    report["grype_db"] = dict(synced=synced, source=source._replace(query="").geturl(),
+    report["grype_db"] = dict(synced=snapshot["synced"], source=source._replace(query="").geturl(),
                               digest=checksum, built=status["built"], schema=status["schemaVersion"],
                               providers=db["providers"])
     for match in result["matches"]:
@@ -423,6 +429,8 @@ def image(report, folder, scratch, reference):
 
 
 def main(action, *args):
+    os.umask(0o077)
+    os.environ.update(GOENV="off", GOWORK="off", GOTOOLCHAIN="local", GOFLAGS="")
     require((action in ("source", "reports") and len(args) == 1) or
             (action == "image" and len(args) == 2), "expected source DIR, reports DIR or image REF DIR")
     folder = Path(args[-1])

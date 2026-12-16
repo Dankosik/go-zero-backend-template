@@ -85,16 +85,16 @@ images:
 
 # Build and exercise an isolated process group without publishing any ports.
 smoke TARGET="":
-    @t="$1"; if [[ -z "$t" ]]; then t=$(python3 dev/verify.py single); fi; bash dev/images.sh image "$t"; bash dev/smoke.sh smoke "$t"
+    bash dev/smoke.sh smoke "$1"
 
 up TARGET="":
-    @t="$1"; if [[ -z "$t" ]]; then t=$(python3 dev/verify.py single); fi; bash dev/images.sh image "$t"; bash dev/smoke.sh up "$t"
+    bash dev/smoke.sh up "$1"
 
 probe TARGET="":
-    @t="$1"; if [[ -z "$t" ]]; then t=$(python3 dev/verify.py single); fi; bash dev/smoke.sh probe "$t"
+    bash dev/smoke.sh probe "$1"
 
 down TARGET="":
-    @t="$1"; if [[ -z "$t" ]]; then t=$(python3 dev/verify.py single); fi; bash dev/smoke.sh down "$t"
+    bash dev/smoke.sh down "$1"
 
 verify-images:
     bash dev/ci.sh images
@@ -112,4 +112,4 @@ candidate TARGET VERSION BASE:
     bash dev/ci.sh candidate "$3" "$1" "$2"
 
 verify-evidence DIR:
-    @paths=$(mise bin-paths | paste -sd: -); PATH="$paths:$PATH" bash dev/release.sh verify "$1"
+    @paths=$(mise bin-paths | paste -sd: -); PATH="$paths:$PATH" python3 -IB dev/evidence.py verify "$1"

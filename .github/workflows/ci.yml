@@ -54,7 +54,7 @@ jobs:
             just tools
             just audit-tools
             just security
-            bash dev/security.sh reports "$PWD/out/reports"
+            python3 -IB dev/security.py reports "$PWD/out/reports"
           else
             bash dev/ci.sh hosted
           fi

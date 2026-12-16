@@ -1,4 +1,4 @@
-"""Verify the offline candidate format. Only rehearse may talk to a registry."""
+"""Validate full runs and sealed candidates. Only the transfer rehearsal uses a registry."""
 
 import gzip
 import hashlib
@@ -187,7 +187,7 @@ def verify_context(directory, target, manifests, tested, config_hash):
 
 
 def verify_inputs(folder, files, action):
-    rehearse = action == "rehearse"
+    local = action == "check"
     inputs = read(folder / "inputs.json")
     plan = read(folder / "plan.json")
     tools = read(folder / "tools.json")
@@ -216,7 +216,7 @@ def verify_inputs(folder, files, action):
         require(product["status"] == "pass" and product["source_commit"] == tested,
                 "failed or stale product test")
         expected.add("product.json")
-    if rehearse:
+    if local:
         tree, epoch = subprocess.check_output(
             ["git", "show", "-s", "--format=%T%n%ct", tested], cwd=ROOT, text=True).split()
         require(tree == inputs["tree"], "tree differs from tested commit")
@@ -226,7 +226,7 @@ def verify_inputs(folder, files, action):
             all(re.fullmatch(SCHEMA["$defs"]["id"]["pattern"], k) for k in targets),
             "invalid, missing or duplicate target")
     subject = inputs["subject"] if inputs["action"] == "candidate" else None
-    if not rehearse or inputs["action"] == "candidate":
+    if not local or inputs["action"] == "candidate":
         require(subject in targets and inputs["base"], "expected a candidate request for a planned target")
         validate_version(inputs["version"])
     projected = expected.copy()
@@ -254,7 +254,7 @@ def verify_inputs(folder, files, action):
         artifact, = statement["subject"]
         require(image["id"] == smoke["id"] == key and image["revision"] == tested and
                 image["platform"] == PLATFORM and type(image["source_date_epoch"]) is int and
-                (not rehearse or image["source_date_epoch"] == int(epoch)) and
+                (not local or image["source_date_epoch"] == int(epoch)) and
                 all(re.fullmatch(SCHEMA["$defs"]["digest"]["pattern"], value) for value in
                     (image["digest"], image["manifest"], image["config"], scan["inventory"], scan["spdx"],
                      "sha256:" + image["binary_sha256"], "sha256:" + smoke["config_sha256"])) and
@@ -284,7 +284,11 @@ def verify_inputs(folder, files, action):
 
         payload = {prefix + name for name in ("context.sha256", "go-version.json", "inventory.syft.json",
                                               "sbom.spdx.json", "oci/index.json", "oci/oci-layout")}
-        verify_context(directory, target, tools["manifests"], tested if rehearse else None,
+        if local:
+            with (ROOT / "out/linux" / key / "app").open("rb") as stream:
+                require(hashlib.file_digest(stream, "sha256").hexdigest() == image["binary_sha256"],
+                        f"{key}: image differs from the direct Linux build")
+        verify_context(directory, target, tools["manifests"], tested if local else None,
                        smoke["config_sha256"])
         version = read(directory / "go-version.json")
         settings = unique([(s["Key"], s["Value"]) for s in version["Settings"]])
@@ -482,6 +486,8 @@ def copy_candidate(folder, attachments, release, sums):
 
 
 def main(action, directory, *request):
+    require((action in ("check", "verify") and not request) or (action == "seal" and len(request) == 2),
+            "expected check DIR, verify DIR or seal DIR SERVICE/COMMAND vX.Y.Z")
     folder = Path(directory).absolute()
     files = inventory(folder, sealed=action == "verify")
     source, expected, projected = verify_inputs(folder, files, action)
@@ -490,6 +496,10 @@ def main(action, directory, *request):
     if action == "seal":
         require(request == (subject, version), "unexpected candidate request")
     verify_checks(folder, files)
+    if action == "check":
+        check_files(files, expected)
+        if inputs["mode"] == "product" and inputs["action"] != "candidate":
+            return
     if action == "verify":
         full = read(folder / "rehearsal.json")["evidence"]
         require(re.fullmatch(SCHEMA["$defs"]["digest"]["pattern"], full), "missing full evidence digest")
@@ -501,8 +511,7 @@ def main(action, directory, *request):
     with TemporaryDirectory() as work:
         scratch = Path(work)
         run(scratch, "cosign", "trusted-root", "create", "--out", "root.json")
-        if action == "rehearse":
-            check_files(files, expected)
+        if action == "check":
             rehearse(scratch, folder, source, receipt)
         require((folder / "rehearsal.json").read_bytes() == receipt, "run differs from signed transfer")
         verify_receipt(scratch, folder, folder / "rehearsal.json")
@@ -516,7 +525,7 @@ def main(action, directory, *request):
             expected.add(f"images/{key}/index.bundle")
             if key == subject:
                 projected.add(f"images/{key}/index.bundle")
-    if action == "rehearse":
+    if action == "check":
         return
 
     sealed = {"release.json", "SHA256SUMS"}
