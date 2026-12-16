@@ -1,0 +1,32 @@
+//go:build smoke
+
+package smoke_test
+
+import (
+	"bufio"
+	"encoding/json/v2"
+	"os"
+	"testing"
+)
+
+func TestSmoke(t *testing.T) {
+	ticks, stopped := 0, false
+	lines := bufio.NewScanner(os.Stdin)
+	for lines.Scan() {
+		var event struct { Content string `json:"content"` }
+		if json.Unmarshal(lines.Bytes(), &event) != nil { continue }
+		switch event.Content {
+		case "worker tick":
+			if stopped { t.Fatal("worker tick after stop") }
+			ticks++
+		case "worker stopped":
+			if stopped { t.Fatal("worker stopped twice") }
+			stopped = true
+		}
+	}
+	if err:=lines.Err(); err!=nil {t.Fatal(err)}
+	mode:=os.Getenv("SMOKE_MODE")
+	if ticks<2 || mode!="healthy" && mode!="stopped" || stopped!=(mode=="stopped") {
+		t.Fatalf("mode %q saw %d ticks, stopped=%t",mode,ticks,stopped)
+	}
+}

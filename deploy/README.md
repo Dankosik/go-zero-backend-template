@@ -1,21 +1,30 @@
-# Environments
+# Isolated local containers
 
-[Developer workflow](../docs/development/README.md) · [Operations](../docs/operations/README.md) · [Security](../SECURITY.md)
+Run `just list-targets` from the [project root](../README.md). Choose an exact service and command, then replace `S/C` below. Use the service name alone when its only command has the same name.
 
-Compose is the local reference environment. A product can deploy its images on a VPS, Kubernetes or managed infrastructure. Keep the choice of production provider outside the core modules.
+```sh
+just up S/C
+just probe S/C
+just down S/C
+just smoke S/C
+```
 
-| Proposed profile | Starts or provisions |
-| --- | --- |
-| `minimal` | The selected stateless process without infrastructure. |
-| `database` | PostgreSQL, per-service databases, separate migration and application roles. |
-| `cache` | Standalone Valkey with an isolated namespace and local limits. |
-| `messaging` | NATS JetStream with persistent stream storage, subjects and consumers. |
-| `observability` | Loopback-only Collector, Prometheus, VictoriaLogs, Tempo and Grafana. Direct local OTLP logs avoid Docker socket access. |
-| `identity` (deferred) | A local OIDC provider and synthetic clients once a concrete issuer example is needed. |
-| `full` | The complete reference system and the dependencies its examples select. |
+`up` runs the selected process and its declared RPC peer, if any. It checks the actual operation before returning. Repeating `up` reuses a healthy group with identical image IDs and configuration hashes. A change replaces that group. `probe` tests the running group and `down` removes it. A disposable `smoke` run uses its own group and checks startup refusals, normal operation and termination.
 
-Resolve transitive dependencies from service profiles. A mixed API may need a peer, its database and a relay. Start shared resources once and wait for actual readiness. Keep application readiness distinct from dependency provisioning.
+## What runs
 
-Plan separate locations for Compose definitions, PostgreSQL bootstrap, stream configuration, Valkey settings and monitoring assets. Bind development ports to loopback. Keep interactive volumes persistent and disposable verification stacks isolated by project, network, ports and volumes. Cleanup must target only the resources created by that run.
+The [Compose file](compose.yaml) starts the application with networking disabled. A peer and a temporary probe can join its network namespace. The only reachable addresses are inside this shared loopback network. There are no published ports or data volumes. Use `just run S/C` for direct access from the host.
 
-A production environment supplies trusted identities, verified TLS, secrets, access controls, retention limits, backups, restore procedures, capacity and alert routing. See the [production reference](../docs/technology.md#observability). The demo profile cannot satisfy those requirements.
+The application retains its image user, entrypoint and arguments. Its only mount is a public, read-only `services/S/etc/C.yaml` at `/config/service.yaml`. The process runs as UID and GID 65532 with a read-only root filesystem, all capabilities dropped, no new privileges, one CPU, 256 MiB and 128 PIDs. Use a local Docker daemon that can bind the checkout and temporary files. Keep secrets and private credentials out of these profiles.
+
+Each command owns `services/S/smoke/C/smoke_test.go`. Edit the tagged `TestSmoke` alongside changes to its wire contract. The [driver](../dev/smoke.sh) compiles it with `go test -c -tags smoke` for the image's Linux architecture and executes it in a separate container. The probe mounts only the test executable. No application binary is replaced. Ordinary `go test ./...` excludes these checks.
+
+The driver checks HTTP readiness, liveness and request results, or unary RPC health and the business operation. A dependent API must survive peer loss and recover with the same peer. For a remote operation, a second run uses a controlled peer and a longer local timeout to hold a request across TERM. The probe releases the reply after the listener closes. Workers must log two fresh ticks and a final stop. A single TERM must produce exit 0 within eight seconds without an OOM kill.
+
+## Recovery
+
+Interactive state and its lock are under `out/local/compose/<key>/`. The key hashes the physical checkout path and command ID. If startup was interrupted, first verify no driver still holds the lock. Remove only that stale, empty `lock` directory. Run `bash dev/smoke.sh down S/C` with the exact ID even if the command has since been removed from the plan. Then run `just up S/C` again.
+
+Disposable runs print a random project and owner before startup. After a hard interruption, inspect `docker ps -a --filter label=dev.smoke.owner=OWNER` and compare the project and full container IDs with that run. Stop and remove only confirmed containers, starting with the peer and probe. On ephemeral CI runners discard the runner if ownership is uncertain. Avoid global prune and keep other projects' volumes intact.
+
+This local environment covers stateless processes. Database provisioning, cache, messaging, observability and identity profiles remain future work. Production deployment, TLS, durable data and access policy belong to the deployment environment.

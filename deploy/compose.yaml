@@ -1,0 +1,22 @@
+services:
+  app:
+    image: ${APP_IMAGE:?}
+    platform: ${APP_PLATFORM:?}
+    pull_policy: never
+    labels:
+      dev.smoke.owner: ${APP_OWNER:?}
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 1.0
+    mem_limit: 256m
+    pids_limit: 128
+    stop_grace_period: 8s
+    volumes:
+      - type: bind
+        source: ${APP_CONFIG:?}
+        target: /config/service.yaml
+        read_only: true
+        bind:
+          create_host_path: false
