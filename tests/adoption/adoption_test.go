@@ -145,7 +145,7 @@ func checkProduct(t *testing.T, dir, template, head string, files map[string]str
 		t.Fatal("product module path was not applied")
 	}
 	for pattern, want := range map[string][]string{
-		"services/*/cmd/*":           {"services/calc/cmd/calc", "services/b2b/cmd/b2b", "services/pulse/cmd/pulse", "services/solo/cmd/solo"},
+		"services/*/cmd/*":           {"services/b2b/cmd/b2b", "services/calc/cmd/calc", "services/pulse/cmd/pulse", "services/solo/cmd/solo"},
 		"services/*/internal/server": {"services/b2b/internal/server"},
 	} {
 		got, err := fs.Glob(os.DirFS(dir), pattern)
