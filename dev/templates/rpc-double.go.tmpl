@@ -1,0 +1,22 @@
+package logic
+
+import (
+ "context"
+
+ "{{.Module}}/internal/gen/{{.Name}}v1"
+ "{{.Module}}/services/{{.Name}}/internal/svc"
+
+ "google.golang.org/grpc/codes"
+ "google.golang.org/grpc/status"
+)
+
+type DoubleLogic struct{}
+
+func NewDoubleLogic(context.Context,*svc.ServiceContext) *DoubleLogic {
+ return &DoubleLogic{}
+}
+
+func (l *DoubleLogic) Double(in *{{.Name}}v1.DoubleRequest) (*{{.Name}}v1.DoubleResponse,error) {
+ if in.Value==nil{return nil,status.Error(codes.InvalidArgument,"missing value")}
+ return &{{.Name}}v1.DoubleResponse{Result:new(int64(*in.Value)*2)},nil
+}

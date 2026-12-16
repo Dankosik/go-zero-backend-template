@@ -1,0 +1,39 @@
+package svc
+
+import (
+ "{{.Module}}/services/{{.Name}}/internal/config"
+ {{if .Client}}
+ "context"
+ "{{.Module}}/internal/gen/{{.Client}}v1"
+ "{{.Module}}/internal/platform/peer"
+ "google.golang.org/grpc"
+ {{end}}
+)
+
+type ServiceContext struct {
+ Config config.Config
+ {{if .Client}}
+ Peer {{.Client}}v1.{{title .Client}}ServiceClient
+ conn *grpc.ClientConn
+ {{end}}
+}
+
+{{if .Client}}
+func NewServiceContext(c config.Config) (*ServiceContext,error) {
+ conn,err:=peer.Connect(c.Config,c.Peer)
+ if err!=nil {return nil,err}
+ return &ServiceContext{Config:c,Peer:{{.Client}}v1.New{{title .Client}}ServiceClient(conn),conn:conn},nil
+}
+
+func (s *ServiceContext) Ready(ctx context.Context) bool {
+ return peer.Ready(ctx,s.conn)
+}
+
+func (s *ServiceContext) Close() error {
+ return s.conn.Close()
+}
+{{else}}
+func NewServiceContext(c config.Config) *ServiceContext {
+ return &ServiceContext{Config:c}
+}
+{{end}}

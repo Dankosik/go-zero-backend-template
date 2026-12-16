@@ -1,0 +1,88 @@
+package web
+
+import (
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"reflect"
+	"strings"
+)
+
+var problemCodes = map[int]string{
+	http.StatusBadRequest:            "invalid_request",
+	http.StatusUnauthorized:          "unauthorized",
+	http.StatusForbidden:             "forbidden",
+	http.StatusNotFound:              "not_found",
+	http.StatusMethodNotAllowed:      "method_not_allowed",
+	http.StatusRequestTimeout:        "request_timeout",
+	http.StatusRequestEntityTooLarge: "too_large",
+	http.StatusUnsupportedMediaType:  "unsupported_media_type",
+	http.StatusInternalServerError:   "internal",
+	http.StatusBadGateway:            "invalid_reply",
+	http.StatusServiceUnavailable:    "unavailable",
+	http.StatusGatewayTimeout:        "timeout",
+}
+
+func Problem(w http.ResponseWriter, status int) {
+	if problemCodes[status] == "" {
+		status = http.StatusInternalServerError
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(status)
+	_ = json.MarshalWrite(w, struct {
+		Status int    `json:"status"`
+		Code   string `json:"code"`
+		Title  string `json:"title"`
+	}{status, problemCodes[status], http.StatusText(status)})
+}
+
+func Decode(w http.ResponseWriter, r *http.Request, limit int64, dst any) bool {
+	if status := decode(w, r, limit, dst); status != 0 {
+		w.Header().Set("Connection", "close")
+		Problem(w, status)
+		return false
+	}
+	return true
+}
+
+func decode(w http.ResponseWriter, r *http.Request, limit int64, dst any) int {
+	target := reflect.ValueOf(dst)
+	if target.Kind() != reflect.Pointer || target.Elem().Kind() != reflect.Struct || limit <= 0 {
+		return http.StatusInternalServerError
+	}
+	if !jsonMediaType(r.Header) {
+		return http.StatusUnsupportedMediaType
+	}
+	if r.ContentLength > limit {
+		return http.StatusRequestEntityTooLarge
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if _, exceeded := errors.AsType[*http.MaxBytesError](err); exceeded {
+		return http.StatusRequestEntityTooLarge
+	}
+	if e, ok := errors.AsType[net.Error](err); ok && e.Timeout() || r.Context().Err() != nil {
+		return http.StatusRequestTimeout
+	}
+	if err != nil || jsontext.Value(body).Kind() != jsontext.KindBeginObject {
+		return http.StatusBadRequest
+	}
+	fresh := reflect.New(target.Elem().Type())
+	if err := json.Unmarshal(body, fresh.Interface(), json.RejectUnknownMembers(true)); err != nil {
+		return http.StatusBadRequest
+	}
+	target.Elem().Set(fresh.Elem())
+	return 0
+}
+
+func jsonMediaType(header http.Header) bool {
+	if len(header.Values("Content-Type")) != 1 || len(header.Values("Content-Encoding")) != 0 {
+		return false
+	}
+	mediaType, params, err := mime.ParseMediaType(header.Get("Content-Type"))
+	return err == nil && mediaType == "application/json" &&
+		(len(params) == 0 || len(params) == 1 && strings.EqualFold(params["charset"], "utf-8"))
+}

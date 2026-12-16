@@ -1,0 +1,198 @@
+//go:build foundation
+
+package contract_test
+
+import (
+	"bytes"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"fmt"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+const (
+	marker     = "foundation-sensitive-probe"
+	peerBudget = 1850 * time.Millisecond
+)
+
+func build(t *testing.T, name string) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), name)
+	cmd := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "./services/"+name+"/cmd/"+name)
+	cmd.Dir = "../.."
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build %s: %v\n%s", name, err, output)
+	}
+	return bin
+}
+
+func listen(t *testing.T) net.Listener {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func address(t *testing.T) string {
+	t.Helper()
+	l := listen(t)
+	defer l.Close()
+	return l.Addr().String()
+}
+
+type process struct {
+	cmd      *exec.Cmd
+	logs     bytes.Buffer
+	signaled bool
+}
+
+func start(t *testing.T, bin, addr, peer string) *process {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "local.yaml")
+	config := fmt.Sprintf("Profile: local\nListenOn: %s\nTimeoutMillis: 2000\nMaxBytes: 4096\nMaxConcurrent: 1\n", addr)
+	if peer != "" {
+		config += fmt.Sprintf("Peer:\n  Target: %s\n  TimeoutMillis: %d\n", peer, peerBudget.Milliseconds())
+	}
+	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := &process{cmd: exec.Command(bin, "-f", path)}
+	p.cmd.Dir = dir
+	p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
+	if err := p.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		p.wait(t)
+		logs := p.logs.String()
+		if strings.Contains(logs, marker) || strings.Contains(logs, "amount_cents") || strings.Contains(logs, "priority") {
+			t.Errorf("%s logged private request data", bin)
+		}
+		if t.Failed() {
+			t.Logf("%s output:\n%s", bin, logs)
+		}
+	})
+	return p
+}
+
+func (p *process) signal(t *testing.T) {
+	t.Helper()
+	p.signaled = true
+	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Errorf("terminate %s: %v", p.cmd.Path, err)
+	}
+}
+
+func (p *process) wait(t *testing.T) {
+	t.Helper()
+	if p.cmd.ProcessState != nil {
+		return
+	}
+	if !p.signaled {
+		p.signal(t)
+	}
+	guard := time.AfterFunc(5*time.Second, func() { p.cmd.Process.Kill() })
+	defer guard.Stop()
+	if err := p.cmd.Wait(); err != nil {
+		t.Errorf("%s failed to exit cleanly within 5s: %v", p.cmd.Path, err)
+	}
+}
+
+func (p *process) span(t *testing.T, trace string) string {
+	t.Helper()
+	for line := range bytes.Lines(p.logs.Bytes()) {
+		var entry struct {
+			Trace string `json:"trace"`
+			Span  string `json:"span"`
+		}
+		if json.Unmarshal(line, &entry) == nil && entry.Trace == trace && len(entry.Span) == 16 {
+			return entry.Span
+		}
+	}
+	t.Fatalf("%s missing trace %s with span", p.cmd.Path, trace)
+	return ""
+}
+
+var client = http.Client{Timeout: 3 * time.Second}
+
+func request(t *testing.T, addr, method, path, body string) *http.Request {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, "http://"+addr+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+marker)
+	req.Header.Set("Cookie", "session="+marker)
+	return req
+}
+
+type response struct {
+	status int
+	media  string
+	body   jsontext.Value
+	err    error
+}
+
+func send(req *http.Request) response {
+	res, err := client.Do(req)
+	if err != nil {
+		return response{err: err}
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
+	return response{res.StatusCode, media, body, err}
+}
+
+func (r response) check(t *testing.T, status int, want string) {
+	t.Helper()
+	if r.err != nil || r.status != status {
+		t.Fatalf("want HTTP %d, got %d %s: %v", status, r.status, r.body, r.err)
+	}
+	if status == http.StatusOK {
+		expected := jsontext.Value(want)
+		if r.media != "application/json" || r.body.Canonicalize() != nil || expected.Canonicalize() != nil || !bytes.Equal(r.body, expected) {
+			t.Fatalf("want JSON %s, got %s %s", want, r.media, r.body)
+		}
+		return
+	}
+	var problem struct {
+		Code   string `json:"code"`
+		Status int    `json:"status"`
+		Title  string `json:"title"`
+	}
+	err := json.Unmarshal(r.body, &problem, json.RejectUnknownMembers(true))
+	if r.media != "application/problem+json" || err != nil || problem.Code != want || problem.Status != status ||
+		problem.Title == "" || strings.Contains(problem.Title, marker) || strings.Contains(problem.Title, "127.0.0.1") {
+		t.Fatalf("want public problem %q, got %s %s: %v", want, r.media, r.body, err)
+	}
+}
+
+func awaitReady(t *testing.T, addr string, status int) {
+	t.Helper()
+	until := time.Now().Add(10 * time.Second)
+	for {
+		r := send(request(t, addr, "GET", "/readyz", ""))
+		if r.err == nil && r.status == status {
+			return
+		}
+		if time.Now().After(until) {
+			t.Fatalf("%s readiness want %d, got %d %s: %v", addr, status, r.status, r.body, r.err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}

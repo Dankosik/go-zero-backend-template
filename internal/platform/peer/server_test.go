@@ -1,0 +1,118 @@
+package peer
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"example.com/backend/internal/platform/local"
+
+	"github.com/zeromicro/go-zero/core/logx/logtest"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func TestRuntimeRejectsInvalidSettingsBeforeStartup(t *testing.T) {
+	c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", MaxBytes: 256, MaxConcurrent: 1, TimeoutMillis: 1000}
+	if _, err := NewServer("rpc", local.Config{}, func(*grpc.Server) {}); err == nil {
+		t.Error("accepted missing configuration")
+	}
+	if _, err := NewServer("rpc", c, nil); err == nil {
+		t.Error("accepted missing service registration")
+	}
+	if conn, err := Connect(c, local.Peer{Target: c.ListenOn, TimeoutMillis: 250}); err == nil {
+		conn.Close()
+		t.Error("accepted a connection to the caller's own listener")
+	}
+	if Ready(t.Context(), nil) {
+		t.Error("missing connection reported ready")
+	}
+}
+
+func TestServerReturnsAndLogsOnlyPublicStatus(t *testing.T) {
+	const private = "private-request"
+	logs := logtest.NewCollector(t)
+	serve := unaryServer(1, time.Second, nil)
+	info := &grpc.UnaryServerInfo{FullMethod: "/example.Service/Read"}
+	for _, tc := range []struct {
+		want   codes.Code
+		handle grpc.UnaryHandler
+	}{
+		{codes.Internal, func(context.Context, any) (any, error) { panic(private) }},
+		{codes.InvalidArgument, func(context.Context, any) (any, error) {
+			return private, status.Error(codes.InvalidArgument, private)
+		}},
+		{codes.Unknown, func(context.Context, any) (any, error) { return private, errors.New(private) }},
+		{codes.OK, func(context.Context, any) (any, error) { return private, nil }},
+	} {
+		logs.Reset()
+		reply, err := serve(t.Context(), private, info, tc.handle)
+		if status.Code(err) != tc.want || err != nil && (reply != nil || strings.Contains(err.Error(), private)) {
+			t.Fatalf("want safe %s, got reply %v, error %v", tc.want, reply, err)
+		}
+		if err == nil && reply != private {
+			t.Errorf("successful reply changed: %v", reply)
+		}
+		var event struct{ Method, Code string }
+		if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
+			t.Fatalf("want one event: %v", err)
+		}
+		if strings.Contains(logs.String(), private) || event.Method != info.FullMethod || event.Code != tc.want.String() {
+			t.Errorf("unexpected event: %s", logs.String())
+		}
+	}
+}
+
+func TestServerHoldsCapacityUntilExpiredHandlerExits(t *testing.T) {
+	logtest.Discard(t)
+	synctest.Test(t, func(t *testing.T) {
+		draining := make(chan struct{})
+		serve := unaryServer(1, time.Second, draining)
+		info := &grpc.UnaryServerInfo{FullMethod: "/example.Service/Read"}
+		expired := make(chan struct{})
+		release := make(chan struct{})
+		result := make(chan error, 1)
+		go func() {
+			_, err := serve(t.Context(), nil, info, func(ctx context.Context, _ any) (any, error) {
+				<-ctx.Done()
+				close(expired)
+				<-release
+				return "late", nil
+			})
+			result <- err
+		}()
+		<-expired
+		synctest.Wait()
+		if len(result) != 0 {
+			t.Error("returned while handler was still running")
+		}
+		check := func(ctx context.Context, want codes.Code) {
+			t.Helper()
+			_, err := serve(ctx, nil, info, func(context.Context, any) (any, error) {
+				if want != codes.OK {
+					t.Errorf("unexpected admission, want %s", want)
+				}
+				return nil, nil
+			})
+			if status.Code(err) != want {
+				t.Errorf("got %v, want %s", err, want)
+			}
+		}
+		check(t.Context(), codes.ResourceExhausted)
+		close(release)
+		if err := <-result; status.Code(err) != codes.DeadlineExceeded {
+			t.Errorf("got %v for late reply", err)
+		}
+		check(t.Context(), codes.OK)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		check(ctx, codes.Canceled)
+		close(draining)
+		check(t.Context(), codes.Unavailable)
+	})
+}

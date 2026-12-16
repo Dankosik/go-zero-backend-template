@@ -1,0 +1,123 @@
+package peer
+
+import (
+	"context"
+	"errors"
+	"net"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"example.com/backend/internal/platform/local"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestClientReservesTimeForCaller(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		call := callBudget(400 * time.Millisecond)
+		for _, tc := range []struct{ parent, want time.Duration }{
+			{time.Second, 400 * time.Millisecond},
+			{200 * time.Millisecond, 150 * time.Millisecond},
+			{50 * time.Millisecond, 0},
+			{10 * time.Millisecond, 0},
+		} {
+			parent, cancel := context.WithTimeout(t.Context(), tc.parent)
+			var budget time.Duration
+			err := call(parent, "", nil, nil, nil, func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+				deadline, ok := ctx.Deadline()
+				if !ok || tc.want == 0 {
+					t.Fatal("sent a request without a budget")
+				}
+				budget = time.Until(deadline)
+				<-ctx.Done()
+				return nil
+			})
+			if budget != tc.want || status.Code(err) != codes.DeadlineExceeded || parent.Err() != nil {
+				t.Errorf("parent %s: budget %s, error %v, parent error %v", tc.parent, budget, err, parent.Err())
+			}
+			cancel()
+		}
+	})
+}
+
+func TestClientHealthLimitsAndCancellation(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	observed := make(chan error, 1)
+	server := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		if check, ok := req.(*healthpb.HealthCheckRequest); ok && check.Service == "block" {
+			cancel()
+			<-ctx.Done()
+			observed <- ctx.Err()
+			return nil, ctx.Err()
+		}
+		return next(ctx, req)
+	}))
+	probe := health.NewServer()
+	healthpb.RegisterHealthServer(server, probe)
+	stopped := make(chan error, 1)
+	go func() { stopped <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		if err := <-stopped; err != nil {
+			t.Error(err)
+		}
+	})
+
+	c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", MaxBytes: 256, MaxConcurrent: 1, TimeoutMillis: 1500}
+	conn, err := Connect(c, local.Peer{Target: listener.Addr().String(), TimeoutMillis: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if !Ready(t.Context(), conn) {
+		t.Fatal("serving peer reported unavailable")
+	}
+	probe.Shutdown()
+	if Ready(t.Context(), conn) {
+		t.Fatal("non-serving peer reported ready")
+	}
+	probe.Resume()
+
+	client := healthpb.NewHealthClient(conn)
+	req := &healthpb.HealthCheckRequest{Service: strings.Repeat("x", 253)}
+	if proto.Size(req) != int(c.MaxBytes) {
+		t.Fatal("expected a request at the exact wire limit")
+	}
+	probe.SetServingStatus(req.Service, healthpb.HealthCheckResponse_SERVING)
+	if _, err := client.Check(t.Context(), req); err != nil {
+		t.Fatalf("at limit: %v", err)
+	}
+	req.Service += "x"
+	if _, err := client.Check(t.Context(), req); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("oversized request: %v", err)
+	}
+	if _, err := client.List(t.Context(), &healthpb.HealthListRequest{}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("oversized response: %v", err)
+	}
+	if _, err := client.Check(t.Context(), &healthpb.HealthCheckRequest{Service: "unknown"}); status.Code(err) != codes.NotFound || strings.Contains(err.Error(), "unknown service") {
+		t.Fatalf("expected redacted status, got %v", err)
+	}
+	if _, err := client.Check(ctx, &healthpb.HealthCheckRequest{Service: "block"}); status.Code(err) != codes.Canceled {
+		t.Fatalf("canceled request: %v", err)
+	}
+	select {
+	case err := <-observed:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("server observed %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancellation did not reach the server")
+	}
+}

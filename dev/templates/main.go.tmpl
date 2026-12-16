@@ -1,0 +1,56 @@
+package main
+
+import (
+ "flag"
+ "fmt"
+ "os"
+
+ "{{.Module}}/services/{{.Name}}/internal/config"
+ "{{.Module}}/services/{{.Name}}/internal/svc"
+ {{if eq .Kind "api"}}
+ "{{.Module}}/internal/platform/web"
+ "{{.Module}}/services/{{.Name}}/internal/handler"
+ {{else}}
+ "{{.Module}}/internal/platform/peer"
+ "{{.Module}}/internal/gen/{{.Name}}v1"
+ "{{.Module}}/services/{{.Name}}/internal/server"
+ "google.golang.org/grpc"
+ {{end}}
+ "github.com/zeromicro/go-zero/core/conf"
+)
+
+func main() {
+ file:=flag.String("f","services/{{.Name}}/etc/{{.Name}}.yaml","service configuration")
+ flag.Parse()
+ if err:=run(*file);err!=nil{
+  fmt.Fprintln(os.Stderr,"{{.Name}} failed to start or close, check configuration and local ports")
+  os.Exit(1)
+ }
+}
+
+func run(file string) {{if .Client}}(err error){{else}}error{{end}} {
+ var c config.Config
+ if err:=conf.Load(file,&c);err!=nil{return err}
+ {{if .Client}}
+ ctx,err:=svc.NewServiceContext(c)
+ if err!=nil{return err}
+ defer func(){if closeErr:=ctx.Close();err==nil{err=closeErr}}()
+ {{else}}
+ ctx:=svc.NewServiceContext(c)
+ {{end}}
+ {{if eq .Kind "api"}}
+ s,err:=web.New("{{.Name}}",c.Config,{{if .Client}}ctx.Ready{{else}}nil{{end}})
+ if err!=nil{return err}
+ defer s.Stop()
+ handler.RegisterHandlers(s,ctx)
+ s.StartWithOpts(web.Options(c.Config))
+ {{else}}
+ s,err:=peer.NewServer("{{.Name}}",c.Config,func(g *grpc.Server){
+  {{.Name}}v1.Register{{title .Name}}ServiceServer(g,server.New{{title .Name}}ServiceServer(ctx))
+ })
+ if err!=nil{return err}
+ defer s.Stop()
+ s.Start()
+ {{end}}
+ return nil
+}

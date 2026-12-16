@@ -12,6 +12,8 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 )
 
+const CallerReserve = 50 * time.Millisecond
+
 type Config struct {
 	Profile       string
 	ListenOn      string
@@ -51,7 +53,7 @@ func (p Peer) Validate(c Config) error {
 	if !loopback(p.Target) || p.Target == c.ListenOn {
 		return errors.New("peer must use a distinct 127.0.0.1:port")
 	}
-	if p.TimeoutMillis < 25 || p.TimeoutMillis > c.TimeoutMillis-50 {
+	if p.TimeoutMillis < 25 || p.TimeoutMillis > c.TimeoutMillis-CallerReserve.Milliseconds() {
 		return errors.New("peer requires at least 25ms and a 50ms caller reserve")
 	}
 	return nil
@@ -62,6 +64,6 @@ func (c Config) Service(name string) service.ServiceConf {
 	return service.ServiceConf{
 		Name: name, Mode: service.DevMode,
 		Log:      logx.LogConf{Mode: "console", Encoding: "json", Level: "info"},
-		Shutdown: proc.ShutdownConf{WrapUpTime: 100 * time.Millisecond, WaitTime: 4 * time.Second},
+		Shutdown: proc.ShutdownConf{WaitTime: 4 * time.Second},
 	}
 }

@@ -1,0 +1,163 @@
+package web
+
+import (
+	"context"
+	"net/http"
+	"net/netip"
+	"path"
+	"time"
+
+	"example.com/backend/internal/platform/local"
+	"github.com/zeromicro/go-zero/core/logx"
+	"github.com/zeromicro/go-zero/core/proc"
+	"github.com/zeromicro/go-zero/core/syncx"
+	"github.com/zeromicro/go-zero/rest"
+	"github.com/zeromicro/go-zero/rest/handler"
+)
+
+func New(name string, c local.Config, ready func(context.Context) bool) (*rest.Server, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	address := netip.MustParseAddrPort(c.ListenOn)
+	server, err := rest.NewServer(rest.RestConf{
+		ServiceConf: c.Service(name),
+		Host:        address.Addr().String(),
+		Port:        int(address.Port()),
+		Middlewares: rest.MiddlewaresConf{Trace: true, Metrics: true, Prometheus: true},
+	}, rest.WithNotFoundHandler(failure(http.StatusNotFound)))
+	if err != nil {
+		return nil, err
+	}
+	traceMethod := handler.TraceHandler(name, "method_not_allowed")
+	rest.WithNotAllowedHandler(traceMethod(methodNotAllowed(server)))(server)
+	server.Use(admit(c))
+	server.AddRoutes([]rest.Route{
+		{Method: http.MethodGet, Path: "/livez", Handler: func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}},
+		{Method: http.MethodGet, Path: "/readyz", Handler: func(w http.ResponseWriter, r *http.Request) {
+			if ready != nil && !ready(r.Context()) || r.Context().Err() != nil || draining() {
+				Problem(w, http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}},
+	})
+	return server, nil
+}
+
+func Options(c local.Config) rest.StartOption {
+	return func(server *http.Server) {
+		timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
+		server.ReadHeaderTimeout = timeout
+		server.ReadTimeout = timeout
+		server.WriteTimeout = timeout + 500*time.Millisecond
+		server.IdleTimeout = 30 * time.Second
+		server.MaxHeaderBytes = 16 << 10
+		server.MaxHeaderValueCount = 100
+		server.DisableGeneralOptionsHandler = true
+	}
+}
+
+func failure(status int) http.HandlerFunc {
+	return observe(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength != 0 {
+			w.Header().Set("Connection", "close")
+		}
+		Problem(w, status)
+	})
+}
+
+func methodNotAllowed(server *rest.Server) http.HandlerFunc {
+	reject := failure(http.StatusMethodNotAllowed)
+	return func(w http.ResponseWriter, r *http.Request) {
+		target := path.Clean(r.URL.Path)
+		for _, route := range server.Routes() {
+			if route.Path == target {
+				w.Header().Add("Allow", route.Method)
+			}
+		}
+		reject(w, r)
+	}
+}
+
+func draining() bool {
+	select {
+	case <-proc.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+func admit(c local.Config) rest.Middleware {
+	limit := syncx.NewLimit(c.MaxConcurrent)
+	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
+	reject := failure(http.StatusServiceUnavailable)
+	return func(next http.HandlerFunc) http.HandlerFunc {
+		serve := observe(next)
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && path.Clean(r.URL.Path) == "/livez" {
+				serve(w, r)
+				return
+			}
+			if draining() || !limit.TryBorrow() {
+				reject(w, r)
+				return
+			}
+			defer limit.Return()
+			ctx, cancel := context.WithTimeout(r.Context(), timeout)
+			defer cancel()
+			serve(w, r.WithContext(ctx))
+		}
+	}
+}
+
+type response struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *response) WriteHeader(status int) {
+	if w.status == 0 {
+		w.ResponseWriter.WriteHeader(status)
+		w.status = status
+	}
+}
+
+func (w *response) Write(body []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(body)
+}
+
+func observe(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		w.Header().Del("Tracestate")
+		rw := &response{ResponseWriter: w}
+		defer func() {
+			panicked := recover() != nil
+			abort := panicked && rw.status != 0
+			if rw.status == 0 {
+				switch {
+				case panicked:
+					clear(w.Header())
+					Problem(rw, http.StatusInternalServerError)
+				case r.Context().Err() != nil:
+					Problem(rw, http.StatusRequestTimeout)
+				default:
+					rw.WriteHeader(http.StatusOK)
+				}
+			}
+			logx.WithContext(r.Context()).WithDuration(time.Since(start)).Infow("http request",
+				logx.Field("status", rw.status), logx.Field("panic", panicked))
+			if abort {
+				panic(http.ErrAbortHandler)
+			}
+		}()
+		next(rw, r)
+	}
+}

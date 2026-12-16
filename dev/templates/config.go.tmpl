@@ -1,0 +1,13 @@
+package config
+
+import "{{.Module}}/internal/platform/local"
+
+type Config struct {
+ local.Config
+ {{if .Client}}Peer local.Peer{{end}}
+}
+{{if .Client}}
+func (c Config) Validate() error {
+ return c.Peer.Validate(c.Config)
+}
+{{end}}

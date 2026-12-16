@@ -1,0 +1,10 @@
+Profile: local
+ListenOn: 127.0.0.1:{{if eq .Kind "api"}}8080{{else}}8081{{end}}
+TimeoutMillis: {{if eq .Kind "api"}}1000{{else}}500{{end}}
+MaxConcurrent: 32
+MaxBytes: 4096
+{{- if .Client}}
+Peer:
+  Target: 127.0.0.1:8081
+  TimeoutMillis: 400
+{{- end}}

@@ -1,0 +1,14 @@
+syntax = "v1"
+
+type DoubleRequest {
+    Value *int32 `json:"value"`
+}
+
+type DoubleResponse {
+    Result int64 `json:"result"`
+}
+
+service standalone-api {
+    @handler Double
+    post /v1/double (DoubleRequest) returns (DoubleResponse)
+}

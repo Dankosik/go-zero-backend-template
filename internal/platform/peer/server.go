@@ -1,0 +1,100 @@
+package peer
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"example.com/backend/internal/platform/local"
+
+	"github.com/zeromicro/go-zero/core/logx"
+	"github.com/zeromicro/go-zero/core/proc"
+	"github.com/zeromicro/go-zero/zrpc"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+const maxHeaderBytes = 8 << 10
+
+func NewServer(name string, c local.Config, register func(*grpc.Server)) (*zrpc.RpcServer, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(name) == "" || register == nil {
+		return nil, errors.New("RPC service requires a name and a registration function")
+	}
+	server, err := zrpc.NewServer(zrpc.RpcServerConf{
+		ServiceConf: c.Service(name),
+		ListenOn:    c.ListenOn,
+		Health:      true,
+		Middlewares: zrpc.ServerMiddlewaresConf{Trace: true, Prometheus: true},
+	}, register)
+	if err != nil {
+		return nil, err
+	}
+
+	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
+	server.AddOptions(
+		grpc.ConnectionTimeout(timeout),
+		grpc.MaxHeaderListSize(maxHeaderBytes),
+		grpc.MaxRecvMsgSize(int(c.MaxBytes)),
+		grpc.MaxSendMsgSize(int(c.MaxBytes)),
+		grpc.MaxConcurrentStreams(uint32(c.MaxConcurrent+1)),
+	)
+	server.AddUnaryInterceptors(unaryServer(c.MaxConcurrent, timeout, proc.Done()))
+	server.AddStreamInterceptors(func(any, grpc.ServerStream, *grpc.StreamServerInfo, grpc.StreamHandler) error {
+		return status.Error(codes.Unimplemented, "streaming is disabled")
+	})
+	return server, nil
+}
+
+func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}) grpc.UnaryServerInterceptor {
+	slots := make(chan struct{}, limit)
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (reply any, err error) {
+		defer func() {
+			if recover() != nil {
+				reply, err = nil, status.Error(codes.Internal, "internal error")
+			}
+			logx.WithContext(ctx).Infow("rpc", logx.Field("method", info.FullMethod), logx.Field("code", status.Code(err).String()))
+		}()
+
+		select {
+		case <-draining:
+			return nil, status.Error(codes.Unavailable, "shutting down")
+		default:
+		}
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		default:
+			return nil, status.Error(codes.ResourceExhausted, "busy")
+		}
+
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		if ctx.Err() != nil {
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+		reply, err = handle(ctx, req)
+		if ctx.Err() != nil {
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+		if err != nil {
+			return nil, publicStatus(err)
+		}
+		return reply, nil
+	}
+}
+
+func publicStatus(err error) error {
+	if err == nil {
+		return nil
+	}
+	code := status.Code(err)
+	if code == codes.Unknown {
+		code = status.FromContextError(err).Code()
+	}
+	return status.Error(code, code.String())
+}
