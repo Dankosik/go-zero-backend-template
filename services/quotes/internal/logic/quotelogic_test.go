@@ -50,6 +50,7 @@ func TestPaidQuote(t *testing.T) {
 		{"priority", 12_345, 250, 308, nil, nil},
 		{"standard", 0, 100, 0, nil, nil},
 		{"standard", 9_999, 1, 0, nil, nil},
+		{"priority", 40, 250, 1, nil, nil},
 		{"priority", 1_000_000_000, 10_000, 1_000_000_000, nil, nil},
 		{"standard", 0, 0, 0, nil, ErrInvalidReply},
 		{"priority", 1, -1, 0, nil, ErrInvalidReply},
