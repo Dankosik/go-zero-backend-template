@@ -54,6 +54,10 @@ case "$1" in
     CGO_ENABLED=0 go install -tags 'containers_image_openpgp exclude_graphdriver_btrfs exclude_graphdriver_devicemapper' go.podman.io/skopeo/cmd/skopeo@v1.25.2
     ;;
   core|image|release)
+    if [[ $1 == release ]]; then
+      paths=$(mise bin-paths | paste -sd: -)
+      export PATH="$PWD/.tools/bin:$paths:$PATH"
+    fi
     go version
     git --version
     just --version

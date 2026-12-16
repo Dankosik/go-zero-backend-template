@@ -79,7 +79,7 @@ def revision(action, base=None):
                 and ENV["GITHUB_REF"] == "refs/heads/main" and tested == ENV["GITHUB_SHA"],
                 "Candidates require a dispatch on main")
         event = "workflow_dispatch"
-    if action not in ("security", "images", "product", "scheduled"):
+    if action not in ("security", "images", "product"):
         if base is None:
             require(not parents and action in ("bootstrap", "hosted"),
                     "Bootstrap requires a genuine root commit. Supply the previous revision.")
@@ -89,7 +89,8 @@ def revision(action, base=None):
     require(not output("git", "status", "--porcelain", "--untracked-files=all"),
             "Verification requires a clean checkout, including untracked files")
     return dict(schema=1, mode=mode, action=action, event=event, tested=tested,
-                subject=ENV.get("REPO_CANDIDATE_ID"), version=ENV.get("REPO_CANDIDATE_VERSION"),
+                subject=ENV.get("REPO_CANDIDATE_ID") if action == "candidate" else None,
+                version=ENV.get("REPO_CANDIDATE_VERSION") if action == "candidate" else None,
                 tree=output("git", "rev-parse", "HEAD^{tree}"), base=base, head=head,
                 repository=ENV.get("GITHUB_REPOSITORY", "local"),
                 repository_id=ENV.get("GITHUB_REPOSITORY_ID"),

@@ -38,9 +38,13 @@ if [[ $(uname -sm) == 'Linux x86_64' && $action != source && $action != contract
   export DOCKER_CONFIG="$scratch/docker"
   bash dev/tools.sh plugins
 fi
-if [[ -e "$report" ]]; then
-  mv "$report" "$(mktemp -d out/previous.XXXXXXXX)/reports"
-fi
+for prior in reports candidate; do
+  if [[ $prior == candidate && $action != candidate ]]; then continue; fi
+  if [[ -L out/$prior ]]; then echo "Refusing linked $prior" >&2; exit 1; fi
+  if [[ -e out/$prior ]]; then
+    mv "out/$prior" "$(mktemp -d out/previous.XXXXXXXX)/$prior"
+  fi
+done
 mkdir "$report"
 python3 dev/verify.py inputs "$report" "$action" "$base"
 mode=$(jq -er .mode "$report/inputs.json")
@@ -121,7 +125,9 @@ fi
 if [[ $action == candidate ]]; then
   phase=seal
   bash dev/release.sh seal "$report" "$3" "$4"
-  bash dev/release.sh verify "$report"
+  bash dev/release.sh verify "$PWD/out/candidate"
+  bash dev/security.sh reports "$PWD/out/candidate"
+  echo "Sealed $PWD/out/candidate"
 fi
 phase=reports
 bash dev/security.sh reports "$report"
