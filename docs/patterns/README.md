@@ -18,7 +18,7 @@ Priorities express design intent. P0 covers baseline reliability, P1 needs a con
 | [Timeout budget](research/timeout-budget.md) | P0 | Shared deadline policy. Does a child call leave time for the parent to persist a result? |
 | [Dead-letter handling](research/dead-letter-handling.md) | P0 | [Broker integration](../../internal/platform/jetstream/README.md) and runbook. Who owns an exhausted delivery, and can they recover it before expiry without repeating an effect? |
 | Optimistic locking | P1 | Repository example. Is a stale revision rejected without overwriting a winner? |
-| Cursor pagination | P1 | Query and API example. Is order deterministic across ties and concurrent inserts? |
+| [Cursor pagination](research/cursor-pagination.md) | P1 | Query and API example. How does a client resume across ties and concurrent changes, and which view does it read? |
 | Bulkhead | P1 | Framework limits and separate pools or queues. Can one workload exhaust unrelated capacity? |
 | [Request coalescing](research/request-coalescing.md) | P1 | Cache policy. Can concurrent misses share work safely across cancellation and authorization scopes? |
 | [Distributed lock](research/distributed-lock.md) | P1 | Worked example if local constraints cannot coordinate ownership. Can a stale holder still write after lease expiry? |
