@@ -17,6 +17,10 @@ func TestImportBoundaries(t *testing.T) {
 		{"services/a", "services/ab/client", true},
 		{"services/a/internal/svc", "services/a", false},
 		{"services/a", "internal/gen/v1", false},
+		{"services/a", "dev/helper", true},
+		{"services/a", "tests", true},
+		{"internal/platform", "dev", true},
+		{"dev/client", "tests/helper", false},
 		{"internal/platform", "services/a", true},
 		{"internal/platform/web", "internal/gen/v1", true},
 		{"internal/platform/web", "internal/shared", false},
@@ -64,5 +68,34 @@ func TestCheckBoundariesIncludesTestImports(t *testing.T) {
 			t.Errorf("%s in package %s: expected cross-service import error, got %v", path, file.pkg, err)
 		}
 		write(path, "package "+file.pkg+"\n")
+	}
+	write("helper/h.go", "package helper\nimport _ \"unit.test/app/services/b\"\n")
+	for _, tc := range []struct{ file, source, tag, profile string }{
+		{"services/a/dep.go", "a", "", "native"},
+		{"internal/platform/web/dep_test.go", "web_test", "foundation", `tags="foundation"`},
+		{"internal/shared/dep_linux_amd64.go", "shared", "!cgo", `tags=""`},
+		{"internal/gen/dep_test.go", "gen", "linux && !cgo && foundation", `tags="foundation"`},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			source := "package " + tc.source + "\nimport _ \"unit.test/app/helper\"\n"
+			if tc.tag != "" {
+				source = "//go:build " + tc.tag + "\n\n" + source
+			}
+			write(tc.file, source)
+			err := checkBoundaries(module)
+			if err == nil || !strings.Contains(err.Error(), tc.profile) ||
+				!strings.Contains(err.Error(), " -> unit.test/app/helper -> unit.test/app/services/b") {
+				t.Errorf("missing dependency path or build profile: %v", err)
+			}
+			if err := os.Remove(tc.file); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	write("helper/h.go", "package helper\n")
+	write("helper/h_test.go", "package helper\nimport _ \"unit.test/app/services/b\"\n")
+	write("services/a/dep.go", "package a\nimport _ \"unit.test/app/helper\"\n")
+	if err := checkBoundaries(module); err != nil {
+		t.Fatalf("helper tests are not dependencies of the service: %v", err)
 	}
 }
