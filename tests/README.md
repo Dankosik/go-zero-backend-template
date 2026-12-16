@@ -36,6 +36,7 @@ Use [testkit](../internal/platform/testkit/README.md) for shared fixtures and as
 | Pause Valkey or the telemetry collector | Bound waiting, preserve authoritative outcomes and recover after restart. Repeat on Redis before advertising compatibility. |
 | Send synthetic secret markers through failures, including 404, overload and RPC errors | No raw marker in logs, traces, metrics, problem responses or uploaded evidence. Inspect source output before collection. |
 | Change River maintenance leader with old job kinds outstanding | Recovery still recognizes every kind. Exhausted and cancelled obligations survive automatic cleanup until explicit disposition. |
+| [Delay a former owner’s write](../docs/patterns/research/distributed-lock.md#how-to-test-the-handoff) when a service uses a lease across systems | After confirmed handoff the resource rejects the old grant and accepts a valid write from the successor. Repeat after resource failover. |
 | Restore independent stores with outstanding work | Fence effects, reconcile gaps and verify one local result across the [supported window](../docs/decisions/007-release.md). |
 | Delay a draft across process boundaries | Verify trace links, one ingest path per signal, actionable backlog alert delivery and resolution under the [production reference](../docs/technology.md#observability). |
 | Exercise exported signals | Use a disposable Collector file sink for count, traceparent and marker assertions. Verify first delivery shares the trace, retries link to it and Grafana navigates both ways on the complete profile. |
