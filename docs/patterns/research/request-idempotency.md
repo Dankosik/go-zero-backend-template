@@ -191,7 +191,7 @@ There are stronger alternatives to treating a forgotten key as fresh. Liskov, Sh
 
 | Approach | Use it when | Remaining question |
 | --- | --- | --- |
-| Resource identity | A caller can name an object before creation, or one irreversible transition is allowed per object. [A revision precondition](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.1) can protect intervening edits. | Did this submission make the change? Can deletion and name reuse admit a stale create? |
+| Resource identity | A caller can name an object before creation, or one irreversible transition is allowed per object. [A revision precondition](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.1) can protect intervening edits. | [Did this submission make the change?](optimistic-locking.md#who-decides-after-a-conflict) Can deletion and name reuse admit a stale create? |
 | Operation identity | Identical purchases may both be legitimate, the owner assigns the resource name, or the original receipt matters. | Can the caller preserve one key per decision? Two new keys can still cause two purchases. |
 | Inquiry and reconciliation | An attributable record exists and the caller can wait. A confirmed match may avoid another write entirely. | Can the caller locate it without the missing reply? Does absence rule out a future commit? |
 

@@ -77,7 +77,7 @@ Yes. Extend the hypothetical catalog so each publisher edits the current edition
 Both grant checks passed in order. The missing constraint is on **what B read**. There are two ways to preserve A’s accepted change.
 
 * **Fence before reading.** B asks R to record 42 without moving the pointer. After durable confirmation B reads the authoritative state at or after that barrier. If A committed first, B sees the removal. If the barrier came first, R rejects A. A lost reply leaves B uncertain until it resolves the barrier at R. A stale replica cannot supply this read.
-* **Check the revision when publishing.** B names the revision it read. R compares it atomically with the pointer change. Step 4 now fails because Spring has been replaced. B can read Summer and reapply the correction. This suffices when any publisher may make a valid edit.
+* **[Check the revision when publishing](optimistic-locking.md#what-makes-the-check-trustworthy).** B names the revision it read. R compares it atomically with the pointer change. Step 4 now fails because Spring has been replaced. B can read Summer and reapply the correction. This suffices when any publisher may make a valid edit.
 
 A fence on each write also leaves a **partially completed operation** visible. If A publishes in one market and loses its lease before publishing in another, B must reconcile the two. A multi-resource handoff needs confirmation from each resource, and a rule for finishing or undoing partial changes. Neither the election nor the confirmations make the changes atomic.
 
