@@ -4,6 +4,8 @@
 
 ### Repository
 
+* Verify mounted settings with local image IDs. Share one focused builder with the generated worker, prepare scans during builds and reuse protected main layers on image PRs. Keep independent installation and release verification separate.
+
 * Combine PR checks for service, schema, generator, dependency and image changes. Verify new Go files are active. Add timed verification, protected build cache seeding and parallel full verification with a same-attempt product receipt.
 
 * Switched image batches to Buildx Bake with per-command OCI output. Keep the driver, HCL, workflow and evidence verifier together when updating an existing checkout. New products retain service generation and CLI tests, while project creation and distribution tests stay in the template.

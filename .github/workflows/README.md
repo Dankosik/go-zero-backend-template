@@ -29,10 +29,22 @@ One PR runner combines all applicable checks, running shared work once. Every PR
 | HTTP, Protobuf, service profiles and generated bindings | Check schema and generator ownership, repeat clean generation, compare against the base and exercise mixed versions. |
 | Generator render, publication and boundary code or existing service templates | Add named adoption cases and independent API and worker exports. Exercise offline startup, a real request and worker termination without bootstrapping another complete repository. |
 | Module inputs | Check locked sums, compatibility, race, the independent export, advisories and notices. Tool pins and installation changes receive full verification. |
-| Runtime config or smoke test | Build, scan and exercise the selected command, its declared peers and consumers of a changed RPC provider. A shared Dockerfile, ignore file, Bake or Compose change covers all targets and a generated worker image. |
+| Mounted config or smoke test | Exercise local Linux image IDs for the selected command, its declared peers and consumers of a changed RPC provider. Check touched smoke packages with their build tag. |
+| Compose only | Check every template command and a generated worker with the actual Compose model and runtime probes. |
+| Dockerfile, ignore file or Bake | Build and scan every template command and a generated worker. Preserve the registry round trip, image identity, layer checks and runtime probes. Changes to base image declarations require full verification. |
 | CI control logic, tooling, release inputs, exporter implementation, generated repositories, unknown changes, deletions, moves, modes and empty diffs | Full verification, including race, adoption, compatibility, complete isolated product bootstrap, security, images, evidence and rehearsal as applicable. |
 
-The focused Go checks also run for schema, generator, dependency and image changes. Inactive service files fail selection. New services, peer changes, unlisted bindings, build directives and generated markers in handwritten packages force full verification. A PR can require several groups, for example `contracts+images+worker`. Only full verification creates a complete receipt.
+The focused Go checks also run for schema, generator and dependency changes. Inactive service files fail selection. New services, peer changes, unlisted bindings, build directives and generated markers in handwritten packages force full verification. A PR can require several groups, for example `contracts+images+worker`. Only full verification creates a complete receipt.
+
+### Docker checks
+
+Pure packaging and mounted-input changes avoid a second native module build and the ordinary and foundation suites. Keep formatting, inventory and real container tests. The `runtime` path resolves local image IDs, checks platform, static executable and CA bundle, then runs the same container assertions as scanned verification. It produces no distribution receipt. A change to build inputs uses `images`. Combining mounted inputs with other executable changes also selects scans and the applicable Go checks.
+
+For `worker` without `export`, generate a real worker after validating the exported guides. Use the runner's locked tools in this fresh checkout and the same disposable builder as the template. The isolated installation, API and worker checks remain mandatory for the combined export case and full verification. The [image driver](../../dev/images.sh) starts database preparation in parallel with a focused scanned build, then waits for success before the first scan.
+
+Focused jobs can restore public BuildKit layers from protected main. Each platform and command has its own local cache index. Bake evaluates current build instructions and curated contexts on every run, even on a cache hit. The workflow never treats an image tag or cache key as proof of the executable. On a miss, build from the pinned base images. Only a successful protected main full run can publish a new cache. Full checks, independent adoption and candidates never import these layers. To recover from a suspect cache, delete the affected `docker-ci-v1-` entries and rerun. Disable the layer lookup and save steps together to stop reuse.
+
+The cache carries its source revision. A focused batch can reuse that ancestor's commit time as `SOURCE_DATE_EPOCH` to avoid invalidating build steps on a configuration-only edit. Keep the revision label bound to the checkout under test. Missing indexes or unrelated history use a fresh build. Full verification and release candidates always use the tested commit's timestamp.
 
 Read the reason, tested revision, phases and first failure in the job summary. Reproduce the selection with `just verify-change BASE_SHA` on a clean tested checkout with Lychee 0.24.2. Use `just pr BASE_SHA` for the complete build and release checks. No PR output can authorize a release.
 

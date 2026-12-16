@@ -14,7 +14,7 @@ ARG TARGETOS
 ARG TARGETARCH
 ARG SERVICE
 ARG COMMAND
-RUN --network=none --mount=type=cache,target=/root/.cache/go-build \
+RUN --network=none --mount=type=cache,target=/root/.cache/go-build,sharing=locked \
     GOPROXY=off CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" \
     go build -mod=readonly -pgo=off -trimpath -buildvcs=false -o /out/app "./services/$SERVICE/cmd/$COMMAND" \
     && sha256sum -c /tmp/modules.sha256

@@ -4,6 +4,12 @@
 
 ## Decision
 
+**Focused Docker checks, 16 December 2026.** The [shared Dockerfile run](https://github.com/Dankosik/go-zero-backend-template/actions/runs/49809416388) spent 230 seconds on the independent worker path and 186 seconds on template images. Runtime probes took 29 seconds combined. Keep the probes and separate the costs of independent installation and transfer from mounted configuration checks. The [CI profile rules](../../.github/workflows/README.md#docker-checks) own selection and cache recovery.
+
+Use one disposable builder for focused template and worker images with separate contexts. A generated worker in the guide export establishes runtime behavior. It cannot prove cold installation. Check the latter on generator edits and full runs. Revert to full verification if a narrow check misses an image, peer, drain or startup failure. Keep the full verifier and candidate build independent of focused cache imports.
+
+Serialize writers to the Go build cache mount within a Bake batch. On the shared Dockerfile patch, template image builds took [132 seconds](https://github.com/Dankosik/go-zero-backend-template/actions/runs/49817878209) and [134 seconds](https://github.com/Dankosik/go-zero-backend-template/actions/runs/49819343941) with a locked mount, compared with [246 seconds](https://github.com/Dankosik/go-zero-backend-template/actions/runs/49817870124) and [186 seconds](https://github.com/Dankosik/go-zero-backend-template/actions/runs/49819355107) with concurrent writers. These are small hosted samples. Recheck both cold and warm behavior if the targets or runner capacity change.
+
 Keep plain Go as the first path through a checkout. Just names tasks, Go discovers and links commands, Buildx Bake schedules their container builds and Skopeo transfers the saved bytes. Reuse the same Dockerfile for local and verified images. Keep one verifier for complete runs and offline evidence.
 
 The [product exporter](../../dev/generator/project.go) selects individual committed files. A new helper in a shared directory must earn a place in the distribution. Install the service generator, its checks and the repository CLI tests. Keep the exporter, its tests, adoption fixtures and the two [distribution recipes](../../dev/template.just) at the source. The root Just file uses an [optional import](https://just.systems/man/en/imports.html). An export test checks both the available recipes and the absence of distribution commands.

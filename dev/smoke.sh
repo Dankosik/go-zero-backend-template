@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 if [ "$#" -ne 2 ]; then
-    echo "usage: bash dev/smoke.sh up|probe|down|smoke S[/C] or verify DIR" >&2
+    echo "usage: bash dev/smoke.sh up|probe|down|smoke S[/C] or runtime|verify DIR" >&2
     exit 2
 fi
 export SMOKE_ACTION="$1" SMOKE_TARGET="$2"
-if [[ -z $SMOKE_TARGET && $1 != verify ]]; then
+if [[ -z $SMOKE_TARGET && $1 != verify && $1 != runtime ]]; then
     SMOKE_TARGET=$(go run ./dev/repo list --json | jq -er '
         .targets | if length == 1 then .[0].id else error("Select a service or service/command") end')
 fi

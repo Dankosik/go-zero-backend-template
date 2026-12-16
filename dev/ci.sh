@@ -144,8 +144,20 @@ selected() {
   [[ +$profile+ == *+"$1"+* ]]
 }
 
+prepare_worker() (
+  cd "$scratch/links"
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  go run ./dev/generator add-service clock worker
+  git init -q -b main
+  git add --all
+  git -c user.email=checks@example.invalid -c user.name=Checks commit -qm 'Worker image input'
+  mkdir "$scratch/worker"
+  go run ./dev/repo list --json >"$scratch/worker/plan.json"
+  jq -e '[.targets[].id] == ["clock/clock"]' "$scratch/worker/plan.json" >/dev/null
+)
+
 focused() {
-  local files consumer=''
+  local files consumer='' worker='' image_mode=check
   phase=format
   files=$(gofmt -l .)
   if [[ -n "$files" ]]; then printf 'Run just fmt to format\n%s\n' "$files" >&2; exit 1; fi
@@ -161,17 +173,30 @@ focused() {
     step tidy go mod tidy -diff
     step modules go mod verify
   fi
-  step build go build -mod=readonly ./...
-  step tests python3 -IB dev/verify.py test "$mode" "$profile"
+  case "$profile" in
+    runtime|runtime+worker|images+worker) ;;
+    *)
+      step build go build -mod=readonly ./...
+      step tests python3 -IB dev/verify.py test "$mode" "$profile" ;;
+  esac
   if selected contracts; then step contracts python3 -IB dev/contracts.py "$report"; fi
   if selected dependencies || selected images; then step audit-tools just audit-tools; fi
   if selected dependencies; then step security python3 -IB dev/security.py source "$report"; fi
   if selected export; then consumer='export'; fi
   if selected worker; then
-    if [[ -n $consumer ]]; then consumer=both; else consumer=worker; fi
+    if [[ -n $consumer ]]; then
+      consumer=both
+    else
+      if ! selected contracts; then step tools just tools; fi
+      step worker prepare_worker
+      worker="$scratch/links"
+    fi
   fi
   if [[ -n $consumer ]]; then step consumer bash dev/product.sh "$report" "$consumer"; fi
-  if selected images; then step images bash dev/images.sh verify "$scratch/images"; fi
+  if selected runtime; then image_mode=runtime; fi
+  if selected images || selected runtime; then
+    step images bash dev/images.sh "$image_mode" "$scratch/images" "$worker"
+  fi
 }
 
 profile=full
@@ -184,7 +209,7 @@ if [[ $action == hosted || $action == change ]]; then
     step documentation documentation
     if [[ $profile == docs ]]; then exit 0; fi
   fi
-  if [[ $profile != full ]] && ! selected images && ! selected export; then
+  if [[ $profile != full ]] && ! selected images && ! selected runtime && ! selected export; then
     focused
     exit 0
   fi

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import shutil
 import subprocess
 import sys
@@ -374,7 +375,7 @@ def inventory(report, folder, reference, binary):
     return native
 
 
-def grype(report, scratch, native, reference, name):
+def grype_database(scratch):
     cache = scratch / "grype"
     env = dict(GRYPE_DB_CACHE_DIR=str(cache), GRYPE_DB_VALIDATE_BY_HASH_ON_START="true",
                GRYPE_DB_VALIDATE_AGE="true", GRYPE_DB_MAX_ALLOWED_BUILT_AGE="48h",
@@ -395,13 +396,20 @@ def grype(report, scratch, native, reference, name):
         require(snapshot["valid"] is True, "invalid Grype database")
         if not receipt.exists():
             write(receipt, dict(synced=now().isoformat(), source=snapshot["from"]))
-            seed.mkdir(mode=0o700)
-            shutil.copytree(cache, seed / "grype")
-            shutil.copyfile(receipt, seed / receipt.name)
+            with tempfile.TemporaryDirectory(dir=seed.parent) as staged:
+                pending = Path(staged)
+                shutil.copytree(cache, pending / "grype")
+                shutil.copyfile(receipt, pending / receipt.name)
+                pending.rename(seed)
         require(snapshot["from"] == read(receipt)["source"], "different Grype snapshot")
         print(f"Grype database ready in {time.monotonic() - start:.1f}s", flush=True)
     snapshot = read(receipt)
     fresh(snapshot["synced"], 6)
+    return env, snapshot
+
+
+def grype(report, scratch, native, reference, name):
+    env, snapshot = grype_database(scratch)
     result = json.loads(output("grype", "sbom:" + str(native), "-o", "json",
                                env=env | dict(GRYPE_DB_AUTO_UPDATE="false")))
     db = result["descriptor"]["db"]
@@ -450,7 +458,7 @@ def image(report, folder, scratch, reference):
 def main(action, *args):
     os.umask(0o077)
     os.environ.update(GOENV="off", GOWORK="off", GOTOOLCHAIN="local", GOFLAGS="")
-    require((action in ("source", "reports", "checkout") and len(args) == 1) or
+    require((action in ("source", "reports", "checkout", "database") and len(args) == 1) or
             (action == "image" and len(args) == 2), "expected source, reports, checkout or image REF")
     folder = Path(args[-1])
     require(folder.is_absolute() and folder.is_dir(), "expected an absolute report directory")
@@ -466,6 +474,12 @@ def main(action, *args):
         scan_checkout(folder, output("git", "rev-parse", "HEAD"))
         return
     scratch = Path(os.environ["REPO_SCRATCH"]).resolve()
+    if action == "database":
+        require(folder.resolve() == scratch, "unexpected database preparation directory")
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+        (scratch / "scanner.yaml").write_text("{}\n")
+        grype_database(scratch)
+        return
     tested = output("git", "rev-parse", "HEAD")
     policy = command("git", "cat-file", "blob", f"{tested}:{POLICY}").stdout
     require(policy == POLICY.read_bytes(), "exception file differs from the tested commit")
