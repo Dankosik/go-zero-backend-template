@@ -256,10 +256,10 @@ def osv(report, scratch):
     require(not manifests and (not result.returncode or report["findings"]), "incomplete OSV scan")
 
 
-def source(report, folder, scratch):
+def scan_checkout(folder, revision):
     inputs = read(folder / "inputs.json")
     tested, base, head = inputs["tested"], inputs["base"], inputs.get("head")
-    require(tested == report["tested"]
+    require(tested == revision
             and output("git", "rev-parse", "--is-shallow-repository") == "false",
             "expected complete history at the tested commit")
     require(all(re.fullmatch("[a-f0-9]{40}", sha) for sha in [tested, base or tested, head or tested]),
@@ -269,6 +269,11 @@ def source(report, folder, scratch):
     require(not Path(".gitleaksignore").exists(), "unexpected local Gitleaks exclusions")
     secrets("commits", ".", history)
     secrets("checkout", ".")
+    return history
+
+
+def source(report, folder, scratch):
+    history = scan_checkout(folder, report["tested"])
     report.update(history=history, go_db=go_database(scratch), notices={})
     osv(report, scratch)
     plan = read(folder / "plan.json")
@@ -423,8 +428,8 @@ def image(report, folder, scratch, reference):
 
 
 def main(action, *args):
-    require((action in ("source", "reports") and len(args) == 1) or
-            (action == "image" and len(args) == 2), "expected source DIR, reports DIR or image REF DIR")
+    require((action in ("source", "reports", "checkout") and len(args) == 1) or
+            (action == "image" and len(args) == 2), "expected source, reports, checkout or image REF")
     folder = Path(args[-1])
     require(folder.is_absolute() and folder.is_dir(), "expected an absolute report directory")
     for key in list(os.environ):
@@ -434,6 +439,9 @@ def main(action, *args):
     require(output("gitleaks", "version") == pins["gitleaks"], "unexpected Gitleaks version")
     if action == "reports":
         secrets("evidence", folder, archives=True)
+        return
+    if action == "checkout":
+        scan_checkout(folder, output("git", "rev-parse", "HEAD"))
         return
     scratch = Path(os.environ["REPO_SCRATCH"]).resolve()
     tested = output("git", "rev-parse", "HEAD")
