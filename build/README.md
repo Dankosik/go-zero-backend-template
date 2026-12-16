@@ -36,7 +36,7 @@ The driver pulls the executable manifest by digest, checks the static ELF, Go se
 
 ## Recovery and updates
 
-The [verification workflow](../.github/workflows/ci.yml) uses a locked Go cache mount. In the template, focused checks share a single disposable builder and protected main can export per-target layers for later PRs. Runtime-only checks load images by ID and still check the executable, CA bundle, runtime configuration and container behavior. No local image ID supplies release evidence. Full and candidate verification use fresh builders without importing PR layer caches.
+The [verification workflow](../.github/workflows/ci.yml) uses a locked Go cache mount. In the template, focused checks share a single disposable builder and protected main can export per-target layers for later PRs. A focused build may use the cache ancestor's timestamp with the actual tested revision label. Runtime-only checks load images by ID and still check the executable, CA bundle, runtime configuration and container behavior. No local image ID supplies release evidence. Full and candidate verification use fresh builders and the tested commit's timestamp without importing PR layer caches.
 
 The driver removes its builder, registry, network and temporary image references on exit. A failed or interrupted run has no release status. Retry with a fresh run directory. If a local process was killed before cleanup, confirm it is gone before removing the empty `out/local/.image-lock` directory. On disposable CI runners, discard the runner after an unclean cancellation.
 
