@@ -1,6 +1,6 @@
 # NATS JetStream
 
-[Catalog](../README.md) · [Event contracts](../../../api/events/README.md) · [Recovery](../../../docs/operations/README.md)
+[Catalog](../README.md) · [Event contracts](../../../api/events/README.md) · [Dead-letter handling study](../../../docs/patterns/research/dead-letter-handling.md#what-the-broker-promises) · [Recovery](../../../docs/operations/README.md)
 
 Use the native nats.go JetStream client. Provision streams, subject permissions, retention, capacity and durable consumer names explicitly. Configure verified connections, authentication, reconnect behavior and bounded shutdown. A deployment identity owns provisioning. Runtime identities publish or consume only approved subjects.
 
