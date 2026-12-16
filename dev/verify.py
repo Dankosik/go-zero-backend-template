@@ -136,8 +136,17 @@ def profile(inputs):
         return "full", "empty comparison"
     fields = raw.split(b"\0")
     require(fields.pop() == b"" and len(fields) % 2 == 0, "Invalid Git diff")
-    checks, active, images = set(), [], set()
     packages = {str(Path(path).parent) for path in service_tests()}
+    name, reason = select_checks(fields, packages)
+    if name == "full" and ENV.get("REPO_SCRATCH"):
+        changed = {os.fsdecode(path) for header, path in zip(fields[::2], fields[1::2], strict=True)
+                   if header.endswith((b" A", b" M")) and path.endswith(b".go")}
+        check_packages({p for p in changed if str(Path(p).parent) in packages}, lint=False)
+    return name, reason
+
+
+def select_checks(fields, packages):
+    checks, active, smoke, images = set(), [], [], set()
     for header, filename in zip(fields[::2], fields[1::2], strict=True):
         before, after, old, new, status = header.split()
         if (before, after, status) not in ((b":000000", b"100644", b"A"),
@@ -149,8 +158,21 @@ def profile(inputs):
                    for directory in Path(path).parents for f in directory.glob("*.go")):
                 return "full", "possible embedded document"
             continue
-        if re.fullmatch(r"api/(?:http/\w+\.api|proto/[\w/]+\.proto)|internal/gen/\w+/\w+\.pb\.go|"
-                        r"services/\w+/(?:service\.profile|internal/(?:handler/routes|types/types|server/\w+)\.go)", path):
+        if re.fullmatch(r"api/(?:http/\w+\.api|proto/[\w/]+\.proto)|services/\w+/service\.profile", path):
+            if path.endswith(".profile"):
+                if status != b"M":
+                    return "full", "new service"
+                previous, current = (json.loads(subprocess.check_output(["git", "cat-file", "blob", oid]))
+                                     for oid in (old, new))
+                if any(previous.get(k) != current.get(k) for k in ("kind", "name", "rpcClient")):
+                    return "full", "service topology changed"
+            checks.add("contracts")
+            continue
+        if re.fullmatch(r"internal/gen/\w+/\w+\.pb\.go|services/\w+/internal/(?:handler/routes|types/types|server/\w+)\.go", path):
+            if status != b"M" or not any(
+                    path in json.loads(p.read_bytes()).get("generated", {})
+                    for p in Path("services").glob("*/service.profile")):
+                return "full", "unrecognized generated output"
             checks.add("contracts")
             continue
         if path in ("go.mod", "go.sum"):
@@ -164,6 +186,8 @@ def profile(inputs):
         if config:
             checks.add("images")
             images.add(config[1] + "/" + (config[2] or config[3]))
+            if config[3]:
+                smoke.append(path)
             continue
         if (path.startswith("dev/templates/") and path.endswith((".tmpl", ".tpl"))
                 and path != "dev/templates/product-generator.go.tmpl" and status == b"M"):
@@ -185,33 +209,42 @@ def profile(inputs):
             data = subprocess.check_output(["git", "cat-file", "blob", oid])
             if re.search(rb"//(?:go:|\s*\+build)|Code generated", data):
                 return "full", "generated source or Go directive"
-            if not path.endswith("_test.go") or re.search(rb"\b(?:go|chan|sync|atomic|context|time)\b", data):
+            if not path.endswith("_test.go") or re.search(rb"\b(?:go|chan|sync|atomic|context|time|Parallel|RunParallel)\b", data):
                 checks.add("race")
         active.append(path)
     if not checks:
         return "docs", "documentation only"
     if ENV.get("REPO_SCRATCH"):
         write(Path(ENV["REPO_SCRATCH"], "scope.json"),
-              dict(files=sorted(active), images=sorted(images)))
+              dict(files=sorted(active), smoke=sorted(smoke), images=sorted(images)))
     return "+".join(sorted(checks)), "combined checks for the tested diff"
+
+
+def check_packages(files, *, smoke=False, lint=True):
+    if not files:
+        return
+    flags = ["-tags=smoke"] if smoke else []
+    packages = sorted({"./" + str(Path(path).parent) for path in files})
+    template = "".join("{{range ." + field + "}}{{$.Dir}}/{{.}}{{\"\\n\"}}{{end}}"
+                       for field in ("GoFiles", "TestGoFiles", "XTestGoFiles"))
+    included = output("go", "list", "-mod=readonly", *flags, "-f", template, *packages)
+    missing = files - {os.path.relpath(Path(f).resolve(strict=True)) for f in included.splitlines() if f}
+    require(not missing, f"Changed Go files are inactive: {sorted(missing)}")
+    if not lint:
+        return
+    print("Checking " + " ".join(packages), flush=True)
+    lint_flags = ["--build-tags=smoke"] if smoke else []
+    for command in (["go", "vet", *flags], ["golangci-lint", "run", "--timeout=6m", *lint_flags]):
+        start = time.monotonic()
+        subprocess.run([*command, *packages], check=True)
+        print(f"Finished {' '.join(command)} in {time.monotonic() - start:.1f}s", flush=True)
 
 
 def scope(folder):
     scratch = Path(ENV["REPO_SCRATCH"])
     selected = json.loads((scratch / "scope.json").read_bytes())
-    files = set(selected["files"])
-    if files:
-        packages = sorted({"./" + str(Path(path).parent) for path in files})
-        template = "".join("{{range ." + field + "}}{{$.Dir}}/{{.}}{{\"\\n\"}}{{end}}"
-                           for field in ("GoFiles", "TestGoFiles", "XTestGoFiles"))
-        included = output("go", "list", "-mod=readonly", "-f", template, *packages)
-        missing = files - {os.path.relpath(Path(f).resolve(strict=True)) for f in included.splitlines() if f}
-        require(not missing, f"Changed Go files are inactive: {sorted(missing)}")
-        print("Checking " + " ".join(packages), flush=True)
-        for command in (["go", "vet"], ["golangci-lint", "run", "--timeout=6m"]):
-            start = time.monotonic()
-            subprocess.run([*command, *packages], check=True)
-            print(f"Finished {command[1]} in {time.monotonic() - start:.1f}s", flush=True)
+    check_packages(set(selected["files"]))
+    check_packages(set(selected["smoke"]), smoke=True)
     wanted = set(selected["images"])
     if wanted:
         plan = json.loads((folder / "plan.json").read_bytes())
@@ -219,6 +252,8 @@ def scope(folder):
         require(wanted - {"*"} <= targets.keys(), "Unknown image target")
         if "*" in wanted:
             wanted = set(targets)
+        consumers = {key for key, t in targets.items() if wanted.intersection(t["peers"] or [])}
+        wanted.update(consumers)
         for key in list(wanted):
             wanted.update(targets[key]["peers"] or [])
         plan["targets"] = [t for t in plan["targets"] if t["id"] in wanted]
@@ -377,8 +412,13 @@ def main(cmd, *args):
         require(inputs == revision("hosted") == json.loads((receipt / "inputs.json").read_bytes()),
                 "Product verification came from a different revision, run or attempt")
         product = json.loads((receipt / "product.json").read_bytes())
+        targets = product["targets"]
         require(product["source_commit"] == inputs["tested"] and product["status"] == "pass"
-                and {t["id"] for t in product["targets"]} == {"meter/meter", "clock/clock"},
+                and len(targets) == 2 and {t["id"] for t in targets} == {"meter/meter", "clock/clock"}
+                and all(re.fullmatch("[0-9a-f]{40}", t["revision"]) and
+                        re.fullmatch("sha256:[0-9a-f]{64}", t["manifest"]) for t in targets)
+                and product["plain"] == dict(network="none", target="meter/meter", probe="TestSmoke")
+                and product["generation"]["platform"] == "linux/amd64",
                 "Incomplete or stale product verification")
         phases = scratch / "phases"
         require(phases.read_text().splitlines() == ["plain", "source", "contracts", "security", "images"],

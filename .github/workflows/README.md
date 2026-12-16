@@ -29,10 +29,10 @@ One PR runner combines all applicable checks, running shared work once. Every PR
 | HTTP, Protobuf, service profiles and generated bindings | Check schema and generator ownership, repeat clean generation, compare against the base and exercise mixed versions. |
 | Generator render, publication and boundary code or existing service templates | Add named adoption cases and independent API and worker exports. Exercise offline startup, a real request and worker termination without bootstrapping another complete repository. |
 | Module inputs | Check locked sums, compatibility, race, the independent export, advisories and notices. Tool pins and installation changes receive full verification. |
-| Runtime config or smoke test | Build, scan and exercise the selected command and its declared peers. A shared Dockerfile, ignore file, Bake or Compose change covers all targets and a generated worker image. |
+| Runtime config or smoke test | Build, scan and exercise the selected command, its declared peers and consumers of a changed RPC provider. A shared Dockerfile, ignore file, Bake or Compose change covers all targets and a generated worker image. |
 | CI control logic, tooling, release inputs, exporter implementation, generated repositories, unknown changes, deletions, moves, modes and empty diffs | Full verification, including race, adoption, compatibility, complete isolated product bootstrap, security, images, evidence and rehearsal as applicable. |
 
-The focused Go checks also run for schema, generator, dependency and image changes. Inactive service files fail selection. Build directives or generated markers in handwritten packages force full verification. A PR can require several groups, for example `contracts+images+worker`. Only full verification creates a complete receipt.
+The focused Go checks also run for schema, generator, dependency and image changes. Inactive service files fail selection. New services, peer changes, unlisted bindings, build directives and generated markers in handwritten packages force full verification. A PR can require several groups, for example `contracts+images+worker`. Only full verification creates a complete receipt.
 
 Read the reason, tested revision, phases and first failure in the job summary. Reproduce the selection with `just verify-change BASE_SHA` on a clean tested checkout with Lychee 0.24.2. Use `just pr BASE_SHA` for the complete build and release checks. No PR output can authorize a release.
 
