@@ -22,7 +22,7 @@ Priorities express design intent. P0 covers baseline reliability, P1 needs a con
 | [Bulkhead](research/bulkhead.md) | P1 | Admission limits and separate pools or queues. Which requests still finish on time when another workload saturates a shared dependency? |
 | [Request coalescing](research/request-coalescing.md) | P1 | Cache policy. Can concurrent misses share work safely across cancellation and authorization scopes? |
 | [Distributed lock](research/distributed-lock.md) | P1 | Worked example if local constraints cannot coordinate ownership. Can a stale holder still write after lease expiry? |
-| Saga choreography | P1 | Shop example. Can a failed payment release exactly the matching reservation? |
+| [Saga choreography](research/saga-choreography.md) | P1 | [Shop checkout](../../services/README.md#two-independent-milestones). What evidence lets Inventory release the matching reservation after a payment failure? |
 | Saga orchestration | P2 | Alternative example. Can a coordinator restart and resume compensation from durable state? |
 | CQRS | P2 | Separate projection example. Can a reader detect lag and rebuild safely? |
 | Event sourcing | P2 | Dedicated model. Can historical events reconstruct state through schema evolution? |
