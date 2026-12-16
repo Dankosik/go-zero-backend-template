@@ -65,7 +65,6 @@ jobs:
             out/reports/*.json
             out/reports/images/*/*/*.json
             out/reports/images/*/*/context.sha256
-            out/reports/images/*/*/go-version.txt
           if-no-files-found: error
           retention-days: ${{ github.event_name == 'push' && 30 || 7 }}
       - name: Record the failed phase

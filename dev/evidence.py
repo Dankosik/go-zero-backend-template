@@ -282,13 +282,17 @@ def verify_inputs(folder, files, action):
         if action == "verify" and not selected:
             continue
 
-        payload = {prefix + name for name in ("context.sha256", "go-version.txt", "inventory.syft.json",
+        payload = {prefix + name for name in ("context.sha256", "go-version.json", "inventory.syft.json",
                                               "sbom.spdx.json", "oci/index.json", "oci/oci-layout")}
         verify_context(directory, target, tools["manifests"], tested if rehearse else None,
                        smoke["config_sha256"])
-        version = (directory / "go-version.txt").read_text()
-        require(f"\tpath\t{tools['modules'][0]}/{target['package'][2:]}\n" in version and
-                all(f"\tbuild\t{s}\n" in version for s in ("CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64")),
+        version = read(directory / "go-version.json")
+        settings = unique([(s["Key"], s["Value"]) for s in version["Settings"]])
+        require(version["Main"]["Path"] == tools["modules"][0] and
+                version["Path"] == f"{tools['modules'][0]}/{target['package'][2:]}" and
+                version["GoVersion"] == "go" + tools["tools"]["go"]["version"] and
+                settings["CGO_ENABLED"] == "0" and settings["GOOS"] == "linux" and
+                settings["GOARCH"] == "amd64",
                 f"{key}: wrong binary build information")
         blobs, attested = verify_graph(directory, image)
         for value in blobs:

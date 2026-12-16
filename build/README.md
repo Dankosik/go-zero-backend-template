@@ -28,7 +28,7 @@ Buildx checks the Dockerfile and emits one OCI index per command with SLSA v1 pr
 | `oci/` | Complete OCI layout with reference `candidate` |
 | `image.json` | Index digest, Linux amd64 manifest digest, config digest, root filesystem layer IDs, binary hash, revision and epoch |
 | `provenance.json` | Original in-toto statement for that executable manifest |
-| `go-version.txt` | Go build information extracted from the final image |
+| `go-version.json` | Module identity, compiler, dependencies, checksums and settings extracted from the final executable with `go version -m -json` |
 
 The driver pulls the executable manifest by digest, checks the static ELF, Go settings and CA bundle, and passes the same reference to the security and smoke checks. The index may vary with attestation timestamps. Compare binary hashes, root filesystems, configs and executable manifests separately when checking reproducibility.
 

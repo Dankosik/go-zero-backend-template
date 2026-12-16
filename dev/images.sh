@@ -169,7 +169,7 @@ elf_headers() {
 }
 
 inspect_image() {
-    local id=$1 dir="$out/images/$1" ref hash setting
+    local id=$1 dir="$out/images/$1" ref hash
     ref=$(jq -er --arg id "$id" '.[$id]' "$out/refs.json")
     docker pull --platform "$platform" "$ref"
     printf '%s\n' "$ref" >> "$tmp/pulls"
@@ -180,11 +180,11 @@ inspect_image() {
     container=
     [[ -s $tmp/app && ! -L $tmp/app ]] || die "missing executable in $id"
     [[ -s $tmp/ca.crt && ! -L $tmp/ca.crt ]] || die "missing CA bundle in $id"
-    (cd "$tmp" && go version -m app) > "$dir/go-version.txt"
-    grep -Fxq "${tab}path${tab}$module/services/${id%/*}/cmd/${id#*/}" "$dir/go-version.txt"
-    for setting in CGO_ENABLED=0 GOOS=linux GOARCH=amd64; do
-        grep -Fxq "${tab}build${tab}$setting" "$dir/go-version.txt"
-    done
+    (cd "$tmp" && go version -m -json app) | jq -S . > "$dir/go-version.json"
+    jq -e --arg module "$module" --arg pkg "$module/services/${id%/*}/cmd/${id#*/}" '
+        .Main.Path == $module and .Path == $pkg and
+        (.Settings | from_entries | .CGO_ENABLED == "0" and .GOOS == "linux" and .GOARCH == "amd64")
+    ' "$dir/go-version.json" >/dev/null || die "unexpected executable in $id"
     elf_headers "$tmp/app" > "$tmp/elf"
     grep -Eq 'Machine: +Advanced Micro Devices X86-64' "$tmp/elf"
     if grep -Eq 'INTERP|DYNAMIC' "$tmp/elf"; then die "expected a static ELF in $id"; fi
@@ -204,7 +204,6 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 run=$(basename "$tmp" | tr '[:upper:]' '[:lower:]')
-tab=$'\t'
 module=$(go list -m -f '{{.Path}}')
 awk '$1=="FROM" { print ($2=="--platform=$BUILDPLATFORM" ? $3 : $2) }' build/Dockerfile |
     jq -Rse 'split("\n") | map(select(length>0)) | length == 2 and
