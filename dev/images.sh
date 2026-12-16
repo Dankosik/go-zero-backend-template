@@ -79,9 +79,16 @@ start_builder() {
 }
 
 bake_images() {
-    local id ctx ids dest
+    local id ctx ids dest seed=''
     local flags=(--provenance=false)
     local cache=()
+    if [[ ( $mode == check || $mode == runtime ) && -n ${REPO_LAYER_IMPORT:-} &&
+          -f $REPO_LAYER_IMPORT/$platform/revision ]]; then
+        seed=$(cat "$REPO_LAYER_IMPORT/$platform/revision")
+        if [[ ! $seed =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$seed" "$revision" 2>/dev/null; then
+            seed=''
+        fi
+    fi
     while IFS= read -r id; do
         ctx="$tmp/context/$id"
         mkdir -p "$(dirname "$ctx")" "$out/images/$id"
@@ -93,9 +100,13 @@ bake_images() {
             dest="$REPO_LAYER_EXPORT/$platform/$id"
             mkdir -p "$dest"
             cache+=(--allow "fs.write=$dest" --set "${id//\//_}.cache-to=type=local,dest=$dest,mode=max")
-        elif [[ ( $mode == check || $mode == runtime ) && -n ${REPO_LAYER_IMPORT:-} ]]; then
+        elif [[ -n $seed ]]; then
             dest="$REPO_LAYER_IMPORT/$platform/$id"
             if [[ -f $dest/index.json ]]; then
+                if [[ ${#cache[@]} == 0 ]]; then
+                    epoch=$(git log -1 --format=%ct "$seed")
+                    echo "Reusing build timestamp from $seed for $revision"
+                fi
                 echo "Importing BuildKit layers for $id"
                 cache+=(--allow "fs.read=$dest" --set "${id//\//_}.cache-from=type=local,src=$dest")
             fi
@@ -117,6 +128,9 @@ bake_images() {
         flags=(--builder "$builder" --allow "fs.write=$LAYOUT" --metadata-file "$tmp/build.json" "--provenance=mode=min,version=v1")
     fi
     docker buildx bake -f build/docker-bake.hcl --allow "fs.read=$tmp/context" --sbom=false "${flags[@]}" ${cache[@]+"${cache[@]}"} images
+    if [[ $mode == verify && -n ${REPO_LAYER_EXPORT:-} ]]; then
+        printf '%s\n' "$revision" > "$REPO_LAYER_EXPORT/$platform/revision"
+    fi
 }
 
 local_image() {
@@ -192,6 +206,8 @@ inspect_image() {
     ref=$(jq -er --arg id "$id" '.[$id]' "$out/refs.json")
     if [[ $mode == runtime ]]; then
         [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref") == "$platform" ]] || die 'unexpected image platform'
+        [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$ref") == "$revision" ]] ||
+            die 'runtime image revision differs from checkout'
     else
         docker pull --platform "$platform" "$ref"
         printf '%s\n' "$ref" >> "$tmp/pulls"
