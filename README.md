@@ -93,6 +93,7 @@ There are two outputs at different stages.
 
 | I want to… | Read |
 | --- | --- |
+| Implement the first release with reviewed versions and trade-offs | [Technology decision register](docs/technology.md) |
 | Understand what belongs in go-zero, the template and my service | [Architecture and ownership](docs/architecture/README.md) |
 | See how a team starts, extends and upgrades a product | [Developer workflow](docs/development/README.md) |
 | Find the right infrastructure component | [Module catalog](internal/platform/README.md) |

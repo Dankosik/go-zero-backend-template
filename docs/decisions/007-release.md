@@ -1,0 +1,15 @@
+# ADR 007 — Independent release and rollback window
+
+**Status — accepted direction, 16 December 2026.** Repository maintainers own build evidence and starter upgrades. Service owners approve runtime migrations. Adopters authorize promotion.
+
+## Decision
+
+Build an immutable OCI image for each executable. Promote its tested digest with provenance, SBOM and signature verification. Keep ordinary Go development independent of the hosted runner. Test the current and immediately preceding releases together, including both RPC directions, rollback and outstanding work. Support one starter upgrade step at a time through a reviewed three-way patch.
+
+A retained event, job, replay record or promised public contract can outlive that window. Keep readers until the longest relevant horizon closes. Expand storage first. When old binaries can no longer read current state, fence writes and repair forward. See [build and recovery](../technology.md#build-and-operations).
+
+Use Syft and Grype for the shared digest inventory and image scan, Cosign for signing, and a separate trusted promotion workflow. Use pgBackRest and the NATS CLI as the self-hosted recovery reference. Keep effects fenced until producer, stream, consumer and provider records reconcile.
+
+## Alternatives and consequences
+
+A shared release train simplifies version tests but couples services. Unlimited version skew makes verification unbounded. Reconsider the window for independent external SDKs, long-lived offline clients or contractual support. Require an owner and a tested compatibility matrix before widening it. Rehearse a restore against outstanding obligations before making loss or recovery promises.

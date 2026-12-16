@@ -6,7 +6,7 @@ This is the operational contract for future implementations. Record actual comma
 
 ## Signals and dashboards
 
-Use optional OpenTelemetry collection. Export metrics to Prometheus, traces to Tempo and structured logs to Loki for exploration in Grafana. Confirm the selected exporter path for each signal and test correlations end to end.
+The optional profile uses Collector, Prometheus, VictoriaLogs, Tempo and Grafana. Collect Go application metrics and traces via OTLP/HTTP. Use local OTLP logs or tail sanitized production stdout once. In the [production reference](../technology.md#observability), Prometheus evaluates rules and Alertmanager delivers notifications. Exercise the [operator walkthrough](../technology.md#operator-walkthrough) and check for duplicate ingestion.
 
 | Dashboard | Questions it must answer |
 | --- | --- |
@@ -14,7 +14,7 @@ Use optional OpenTelemetry collection. Export metrics to Prometheus, traces to T
 | HTTP | How do request rate, latency, failures, overload and cancellations change by route? |
 | RPC | Which peer and operation consume the budget or return errors? |
 | PostgreSQL | Are pool waits, saturation, query time or transaction age growing? |
-| Redis | Are misses, errors, fallback load and latency changing independently? |
+| Valkey or Redis | Are misses, errors, fallback load and latency changing independently? |
 | JetStream | Which consumer is behind, redelivering or approaching retention limits? |
 | Outbox | How old is the oldest unsent event? Which jobs have exhausted attempts? |
 | Inbox | Are duplicates, rejected payloads or transaction failures rising? |
@@ -39,4 +39,4 @@ On shutdown, withdraw readiness, stop accepting new requests and pulls, drain in
 | Cache outage | Bound origin concurrency, bypass cache where safe and monitor dependency pressure. | Restore gradually and verify keys, freshness, latency and error rates. |
 | Broken deployment | Stop the rollout and preserve backlog, images, migration records and evidence. | Roll back only to a binary able to honor current writes and pending events. |
 
-Restore data, deduplication ledgers and publication obligations consistently. A restored consumer can receive messages whose effects already occurred. Reconcile external effects before permitting replay. Rehearse a restore and record recovery time and data-loss bounds before claiming a production objective.
+Restore data, deduplication ledgers and publication obligations consistently. A restored consumer can receive messages whose effects already occurred. Reconcile external effects before permitting replay. Rehearse the [isolated restore sequence](../technology.md#deployment-and-recovery) and record recovery time and data-loss bounds before claiming a production objective.

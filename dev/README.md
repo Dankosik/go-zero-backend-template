@@ -62,14 +62,19 @@ Only `--rpc-client=NAME` is implemented today. The following table uses hypothet
 
 | Option | Result |
 | --- | --- |
-| `--postgres` | Owned database settings, connection wiring, migration path, roles and integration fixture. |
-| `--redis` | Optional client configuration, local Redis and failure checks. |
-| `--rpc-client=catalog` | Typed peer connection, deadlines and shutdown. Depend on the contract only. |
-| `--outbox` | PostgreSQL and River requirements, publication adapter, worker, broker setup, alerts and recovery tests. |
-| `--inbox` | Consumer-owned PostgreSQL ledger, durable subscription, transaction coordination and replay checks. |
-| `--jobs` | River schema owner, typed worker registration, resource limits and retry policy. |
+| `--postgres` | pgx pool, Goose migrations, migrator/application/worker grants as needed, readiness and integration fixtures. |
+| `--redis` | Direct go-redis with local Valkey and verified TLS outside local isolation. |
+| `--cache` | Selects `--redis` and adds scoped singleflight, origin limits and outage tests. |
+| `--rpc-client=catalog` | Installed typed peer connection, deadlines and shutdown. Depend on the contract only. |
+| `--jetstream` | nats.go connection, deployment-owned stream and consumer setup with the NATS CLI. |
+| `--outbox` | Selects PostgreSQL, jobs and JetStream. The API enqueues locally. A separate `cmd/<name>-worker` owns publication, alerts and recovery. |
+| `--inbox` | Selects PostgreSQL and JetStream. Adds consumer ledger, payload digest, quarantine, durable pull and replay checks. |
+| `--jobs` | Selects PostgreSQL. Adds matching rivermigrate, typed workers, maintenance eligibility, budgets and recovery tests. |
+| `--idempotency` | Selects PostgreSQL for scoped replay, conflicts and uncertain commit recovery. |
+| `--identity` | Verified principal, pre-read guard, operation policy hooks and a deterministic JWKS test fixture. |
+| `--observability` | Optional OTLP wiring and shared [diagnostic profile](../docs/technology.md#observability). |
 
-Share prerequisites once per owner. Report implied dependencies in the preview. Require an explicit selection of database ownership before introducing a persistent store. A configuration cannot be called complete until its generated project builds, starts, tests and shuts down.
+Include testkit as test-only support for selected capabilities. Share prerequisites once per owner. Report implied dependencies in the preview. Require an explicit selection of database ownership before introducing a persistent store. A configuration cannot be called complete until its generated project builds, starts, tests and shuts down.
 
 ## Later component changes
 

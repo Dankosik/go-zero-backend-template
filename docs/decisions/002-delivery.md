@@ -1,6 +1,6 @@
 # ADR 002 — Durable event delivery
 
-**Status — provisional selection.** Platform maintainers own the relay and ledger mechanisms. Each service owns event meaning, consumer identity, acceptable delay and recovery policy.
+**Status — superseded by [ADR 005](005-delivery-profile.md) on 16 December 2026.** The original provisional selection follows. Platform maintainers own the relay and ledger mechanisms. Each service owns event meaning, consumer identity, acceptable delay and recovery policy.
 
 ## Decision
 

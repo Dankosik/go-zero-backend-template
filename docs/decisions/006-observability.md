@@ -1,0 +1,15 @@
+# ADR 006 — Optional signal collection and operator profiles
+
+**Status — accepted direction, 16 December 2026.** Platform maintainers own emission and reference dashboards. Operators own access, availability, retention and delivery of alerts.
+
+## Decision
+
+Keep health and sanitized structured stdout in the minimal path. For opt-in export use one OTel SDK pipeline and no duplicate application scrape. Collect OTLP/HTTP metrics and traces. Choose one log input per deployment. Locally send logs via OTLP. In production tail sanitized stdout. Use Collector, Prometheus, VictoriaLogs, Tempo and Grafana for local investigation and the production reference. Prometheus evaluates rules and Alertmanager routes production alerts.
+
+The [signal map and comparison](../technology.md#observability) record the exact modes and assumptions. Ordinary routing switches leave an observed 404 trace exposure. Block export until marker tests cover that path and other framework failures.
+
+## Alternatives and consequences
+
+The opt-in local stack accepts additional processes and a Grafana plugin for the same investigation workflow as production. A single Collector file exporter suffices for CI signal checks. Prefer Loki for object-store log retention. Revisit VictoriaMetrics and vmalert under measured load, and Alloy for an existing discovery fleet. When AGPL components are excluded, qualify alternative visualization and tracing and check the full license inventory.
+
+Before release demonstrate trace-to-log navigation both ways, one ingest path, alert delivery, retention and redaction during exporter outage and recovery. No dashboard availability is required to process a request.

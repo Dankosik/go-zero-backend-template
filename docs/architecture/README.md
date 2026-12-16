@@ -1,6 +1,6 @@
 # Architecture and ownership
 
-[Project overview](../../README.md) · [Decisions](../decisions/README.md) · [Delivery plan](../roadmap.md)
+[Project overview](../../README.md) · [Technology decision register](../technology.md) · [Decisions](../decisions/README.md) · [Delivery plan](../roadmap.md)
 
 The product is the path from an empty repository to a maintained backend. A reference service demonstrates that path and gives maintainers a way to break it deliberately in tests.
 
@@ -33,7 +33,7 @@ A request enters a go-zero handler, reaches a use case and calls service-owned p
 | HTTP | go-zero REST and goctl API generation | Define the public error contract, authorization order, body limits and strict input policy per operation. |
 | RPC | zrpc and goctl RPC scaffolding | Own Protobuf compatibility, deadlines, peer identity, message bounds and response checks. |
 | Configuration and assembly | conf, typed config and ServiceContext | Validate cross-field constraints. Construct only selected resources. Use explicit constructors. |
-| Logging and telemetry | logx, go-zero instrumentation, OpenTelemetry and Prometheus | Select one exporter path per signal, redact sensitive fields and prevent duplicate spans or counters. |
+| Logging and telemetry | logx and unsampled native correlation locally, [OTLP](../decisions/006-observability.md) when export is selected | Select one exporter path per signal, redact sensitive fields and prevent duplicate spans or counters. |
 | Discovery and balancing | go-zero clients with explicit targets or a configured discovery backend | Use simple local addresses by default. Keep a registry optional. |
 | Resilience | go-zero middleware, breaker, rate limits and load shedding | Apply controls at the correct boundary. Keep saved replays independent of an unavailable downstream. |
 | Lifecycle | Framework startup and shutdown facilities | Register resources once. Coordinate the worker, broker, exporter and database shutdown order. |

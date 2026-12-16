@@ -1,6 +1,6 @@
 # Architecture decision records
 
-[Overview](../../README.md) · [Roadmap](../roadmap.md)
+[Overview](../../README.md) · [Roadmap](../roadmap.md) · [Technology decision register](../technology.md)
 
 An accepted direction records what the project intends to build. It says nothing about runtime readiness. A provisional choice has a named verification step before release. Preserve earlier records when a decision changes and link the replacement.
 
@@ -9,8 +9,13 @@ The [local runtime decisions](foundation.md) and [verification record](../../tes
 | Record | Status | Decision |
 | --- | --- | --- |
 | [001](001-go-zero.md) | Accepted direction | Use go-zero and goctl as the service foundation. |
-| [002](002-delivery.md) | Provisionally selected | Use PostgreSQL, River, JetStream and a transactional Inbox for independent events. |
+| [002](002-delivery.md) | Superseded by 005 | Provisional delivery selection and alternatives. |
 | [003](003-distribution.md) | Accepted direction | Start with one module and separate product generation from the reference shop. |
+| [004](004-contracts.md) | Accepted direction | Derive OpenAPI, use Protobuf for RPC and events, verify access tokens separately from login. |
+| [005](005-delivery-profile.md) | Accepted direction | Use PostgreSQL, River, JetStream and a transactional Inbox with explicit recovery limits. |
+| [006](006-observability.md) | Accepted direction | Use optional OTLP export, Prometheus, VictoriaLogs, Tempo, Grafana and Alertmanager. |
+| [007](007-release.md) | Accepted direction | Promote independent digests and support adjacent releases with longer retained-data obligations. |
+| [008](008-cache.md) | Accepted direction | Use Valkey and direct go-redis for the optional cache. |
 
 [Prior experiment notes](evidence.md) explain the trade-offs behind these choices. They are historical observations from another checkout and isolated fixtures.
 
