@@ -6,7 +6,7 @@
 
 One service owns one primary command and may own extra workers. Identify a process by both owner and command. Treat a directory with only documentation as a placeholder. Compare the expected command layout and strict service profiles against active native and static Linux amd64 Go packages. Validate both the module and command of every linked executable. Build developer tools under a separate namespace. Only service processes receive runtime images.
 
-Run the complete inventory in one required job. A filtered developer build can target a single command and its declared peers. Review removed commands against the base. Missing comparison history cannot establish compatibility.
+Require the complete inventory behind one status. A filtered developer build can target a single command and its declared peers. Review removed commands against the base. Missing comparison history cannot establish compatibility.
 
 The local profile remains anonymous and loopback-only. A probe joins the isolated network namespace of the executable. It uses the mounted service configuration, actual operation and termination outcome. Only the test container mounts the probe. No loopback port of a service is forwarded. Infrastructure profiles arrive with their first real dependency and a separate trust decision.
 
@@ -14,7 +14,11 @@ A trusted build records an OCI index, its executable manifest, configuration, la
 
 ## Alternatives and consequences
 
-A manual list drifts and a bare Go wildcard omits inactive commands. A local Git worktree can contain edits absent from the committed distribution. Clean verification therefore uses an exact commit and creates a separate product using the same tooling. The additional cost is a cold install, image pulls and disposable scanner storage. Revisit job splitting after measuring the full gate. Keep a required coverage check across producers if the work is split.
+A manual list drifts and a bare Go wildcard omits inactive commands. A local Git worktree can contain edits absent from the committed distribution. Clean verification therefore uses an exact commit and creates a separate product using the same tooling.
+
+Product adoption took about 12 of 24 minutes in [the first documentation run after the repository changes](https://github.com/Dankosik/go-zero-backend-template/actions/runs/49761358527). Run it alongside source and documentation checks. Accept only matching, scanned evidence from one attempt. Rebuild tools on the final runner and keep the Linux binaries, image comparison and rehearsal together. This trades an additional install for independent runners without transporting executables. Cache public module downloads through the Go proxy protocol only. Keep the cold product test and advisory refresh independent of the cache.
+
+Keep strict branch protection. On personal repositories serialize updates to reviewed heads from a trusted checkout. Revert the workflow and driver together to restore serial verification. Rerun the whole workflow after a rollback.
 
 Publishing ports or adding an HTTP proxy would weaken the local trust boundary. Reconsider separate listeners when a real caller needs routable networking, with authentication and TLS tests. Native libraries, additional architectures and independent SDK consumers need their own runtime and compatibility evidence. Revert locks, profiles, generator inputs, generated files, checks and image configuration together. Existing products adopt such changes through reviewed updates.
 
