@@ -25,7 +25,7 @@ Use [testkit](../internal/platform/testkit/README.md) for shared fixtures and as
 | --- | --- |
 | Reject an unauthorized malformed request | No business code runs and no prior result is exposed. Verify rejection before reading an announced body. |
 | Send duplicate JSON keys, unknown fields, a second document or an oversized chunked body | Stable error and zero side effects. Include a valid request exactly at the limit. |
-| Fail Catalog repeatedly and replay a saved draft | Replay still reaches the local lookup. New orders fail within the dependency budget. |
+| [Fail Catalog repeatedly and replay a saved draft](../docs/patterns/research/circuit-breaker.md#what-would-demonstrate-isolation) | Replay still reaches the local lookup. New orders fail within the dependency budget. |
 | Race two equal requests and a conflicting request | One draft and one publication obligation. Equal requests recover the original result. Conflicting input never replaces it. |
 | Drop the commit reply after a real write | Retry with the same key recovers committed state. Also test a confirmed rollback. |
 | Roll back the producer or fail enqueue | Neither draft nor job survives. With a successful commit and offline broker both survive. |
