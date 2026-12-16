@@ -1,0 +1,8 @@
+{
+  "services/quotes/internal/clients/rates.go": ["TestLookupRate", "TestCanceledLookupDiscardsLateReply"],
+  "services/quotes/internal/handler/quotehandler.go": [],
+  "services/quotes/internal/logic/quotelogic.go": ["TestQuoteWithoutLookup", "TestPaidQuote"],
+  "services/rates/internal/logic/getratelogic.go": ["TestGetRate", "TestGetRateCanceled"],
+  "services/standalone/internal/handler/doublehandler.go": [],
+  "services/standalone/internal/logic/doublelogic.go": []
+}

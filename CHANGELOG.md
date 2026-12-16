@@ -4,6 +4,8 @@
 
 ### Repository
 
+* Select docs, service or full checks in one PR job. Reproduce them with `just verify-change BASE_SHA`. Protect main and seed nightly verification with a successful manual full run before relying on scheduled coverage.
+
 * Added command discovery, checked local and Linux builds, isolated non-root images and an offline candidate handoff.
 * Added locked repository tools and read-only GitHub Actions for source, compatibility, product and image verification. Products receive their own workflows and editable probes. Existing checkouts need a reviewed update to pick up these files. No schema migration or automatic deployment is involved.
 
