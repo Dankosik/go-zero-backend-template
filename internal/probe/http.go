@@ -167,6 +167,9 @@ func HTTP(t *testing.T, path string, healthy, outage []Post, register Register) 
 		readiness(t, 503)
 		healthy = outage
 	case "drain":
+		if len(healthy) == 0 {
+			t.Fatal("no operation to drain")
+		}
 		drain(t, path, healthy[0], register)
 		return
 	default:

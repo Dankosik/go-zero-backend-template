@@ -10,8 +10,8 @@ import (
 	"strings"
 )
 
-func imageContext(module string, t target, dest string) error {
-	packages, err := linux.packages(module, t.Package)
+func (p platform) imageContext(module string, t target, dest string) error {
+	packages, err := p.packages(module, t.Package)
 	if err != nil {
 		return err
 	}

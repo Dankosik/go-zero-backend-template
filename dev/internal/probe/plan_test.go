@@ -229,15 +229,6 @@ func TestContainers(t *testing.T) {
 		require(t, json.Unmarshal(read(t, refsPath), &refs))
 	}
 	if action != "verify" && !strings.Contains(arg, "/") {
-		count := 0
-		for id := range roles {
-			if strings.HasPrefix(id, arg+"/") {
-				count++
-			}
-		}
-		if count != 1 {
-			t.Fatal("use an exact service/command")
-		}
 		arg += "/" + arg
 	}
 	if action != "verify" && roles[arg].ID == "" {

@@ -217,6 +217,20 @@ func TestRepositoryCLI(t *testing.T) {
 		write(t, "internal/report/asset.go", "package report\nimport _ \"embed\"\n//go:embed client.p12\nvar secret []byte\n")
 		reject(t, cli, "client.p12", "context", "atlas/worker", filepath.Join(t.TempDir(), "context"))
 	})
+	t.Run("targetArchitecture", func(t *testing.T) {
+		services(t)
+		const cmd = "services/atlas/cmd/atlas"
+		write(t, cmd+"/feature_linux_amd64.go", "package main\n")
+		write(t, cmd+"/feature_linux_arm64.go", "package main\n")
+		for _, arch := range []string{"amd64", "arm64"} {
+			dest := filepath.Join(t.TempDir(), "context")
+			output(t, cli, "context", "atlas/atlas", dest, "linux/"+arch)
+			files, err := filepath.Glob(filepath.Join(dest, cmd, "feature*.go"))
+			if err != nil || len(files) != 1 || filepath.Base(files[0]) != "feature_linux_"+arch+".go" {
+				t.Fatalf("linux/%s context: %v, %v", arch, files, err)
+			}
+		}
+	})
 	t.Run("linkFailure", func(t *testing.T) {
 		services(t)
 		write(t, "services/ledger/cmd/ledger/entry.go", "package main\n")

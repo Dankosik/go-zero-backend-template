@@ -1,6 +1,6 @@
 # Isolated local containers
 
-Run `just list-targets` from the [project root](../README.md). Choose an exact service and command, then replace `S/C` below. Use the service name alone when its only command has the same name.
+Run `just list-targets` from the [project root](../README.md). Choose an exact service and command, then replace `S/C` below. The service name alone selects its primary command, even when it also owns workers.
 
 ```sh
 just up S/C

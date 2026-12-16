@@ -12,8 +12,13 @@ import (
 	"strings"
 )
 
+func (p platform) goBuild(args ...string) error {
+	flags := []string{"build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-pgo=off"}
+	return p.goCommand(append(flags, args...)...).Run()
+}
+
 func (p platform) buildAll(inv inventory) error {
-	if err := p.goCommand("build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-pgo=off", "./...").Run(); err != nil {
+	if err := p.goBuild("./..."); err != nil {
 		return err
 	}
 	for _, tool := range inv.Tools {
@@ -46,7 +51,7 @@ func (p platform) build(module string, t target) (err error) {
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(stage)) }()
 	file := stage + "/app"
-	if err := p.goCommand("build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-pgo=off", "-o", file, t.Package).Run(); err != nil {
+	if err := p.goBuild("-o", file, t.Package); err != nil {
 		return fmt.Errorf("build %s: %w", t.ID, err)
 	}
 	hash, err := p.verify(file, module, t.Package)

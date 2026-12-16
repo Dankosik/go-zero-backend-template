@@ -19,7 +19,7 @@ func checkBoundaries(modulePath string) error {
 		{"native", nil},
 		{"linux/amd64", []string{"GOOS=linux", "GOARCH=amd64", "GOAMD64=v1", "CGO_ENABLED=0"}},
 	} {
-		for _, tags := range []string{"", "foundation"} {
+		for _, tags := range []string{"", "foundation", "smoke"} {
 			if err := checkImports(modulePath, tags, profile.env); err != nil {
 				return fmt.Errorf("%s tags=%q: %w", profile.name, tags, err)
 			}
@@ -104,6 +104,9 @@ func forbiddenImport(modulePath, from, to string) bool {
 	source := packageOwner(modulePath, from)
 	target := packageOwner(modulePath, to)
 	service := strings.HasPrefix(target, "services/")
+	if service && strings.HasPrefix(from, modulePath+"/"+source+"/smoke/") {
+		return !strings.HasPrefix(to, modulePath+"/"+source+"/smoke/")
+	}
 	if target == "dev" || target == "tests" {
 		return strings.HasPrefix(source, "services/") || strings.HasPrefix(source, "internal/")
 	}

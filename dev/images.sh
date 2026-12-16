@@ -80,7 +80,7 @@ build_image() {
     shift
     local ctx="$tmp/context/$id"
     mkdir -p "$(dirname "$ctx")"
-    go run ./dev/repo context "$id" "$ctx"
+    go run ./dev/repo context "$id" "$ctx" "$platform"
     if [[ $mode == verify ]]; then
         (cd "$ctx" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$out/images/$id/context.sha256"
     fi

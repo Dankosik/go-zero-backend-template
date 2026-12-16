@@ -16,6 +16,9 @@ func TestImportBoundaries(t *testing.T) {
 	}{
 		{"services/a", "services/ab/client", true},
 		{"services/a/internal/svc", "services/a", false},
+		{"services/a/smoke/a", "services/a/internal/logic", true},
+		{"services/a/smoke/a", "internal/gen/v1", false},
+		{"services/a/smoke/a", "internal/probe", false},
 		{"services/a", "internal/gen/v1", false},
 		{"services/a", "dev/helper", true},
 		{"services/a", "tests", true},
@@ -75,6 +78,8 @@ func TestCheckBoundariesIncludesTestImports(t *testing.T) {
 		{"internal/platform/web/dep_test.go", "web_test", "foundation", `tags="foundation"`},
 		{"internal/shared/dep_linux_amd64.go", "shared", "!cgo", `tags=""`},
 		{"internal/gen/dep_test.go", "gen", "linux && !cgo && foundation", `tags="foundation"`},
+		{"services/a/smoke/a/dep_test.go", "probe_test", "linux && !cgo && smoke", `tags="smoke"`},
+		{"services/b/smoke/b/dep_test.go", "probe_test", "smoke", `tags="smoke"`},
 	} {
 		t.Run(tc.file, func(t *testing.T) {
 			source := "package " + tc.source + "\nimport _ \"unit.test/app/helper\"\n"
