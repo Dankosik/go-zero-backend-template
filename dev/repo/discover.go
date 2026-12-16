@@ -71,7 +71,7 @@ func scanSources(tools []string) ([]string, map[string]bool, error) {
 		if !entry.IsDir() {
 			files[file] = true
 		}
-		if service && (command || parts[2] == "service.profile" || parts[2] == "smoke" || strings.HasSuffix(file, ".go")) {
+		if service && (command || strings.EqualFold(parts[2], "service.profile") || parts[2] == "smoke" || strings.HasSuffix(file, ".go")) {
 			owners[parts[1]] = true
 		}
 		if command && len(parts) > 5 && strings.HasSuffix(file, ".go") {
@@ -142,9 +142,6 @@ func discover() (inventory, error) {
 		inv.Targets = append(inv.Targets, commands...)
 	}
 	for _, t := range inv.Targets {
-		if slices.Contains(inv.Tools, t.ID) {
-			return inventory{}, fmt.Errorf("%s: target would overwrite a tool", t.ID)
-		}
 		for _, peer := range t.Peers {
 			service, _, _ := strings.Cut(peer, "/")
 			if kinds[service] != "rpc" {

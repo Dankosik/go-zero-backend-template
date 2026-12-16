@@ -101,6 +101,8 @@ func TestRepositoryCLI(t *testing.T) {
 		services(t)
 		write(t, "services/notes/README.md", "Documentation")
 		write(t, "dev/testdata/demo/entry.go", program)
+		write(t, "internal/report/testdata/fixture.txt", "fixture")
+		write(t, "internal/report/fixture_test.go", "package report\n\nimport _ \"embed\"\n\n//go:embed testdata/fixture.txt\nvar fixture string\n")
 		write(t, "services/atlas/cmd/index-job/task.go", program)
 		write(t, "services/atlas/etc/index-job.yaml", "Profile: local\n")
 		write(t, "services/atlas/smoke/index-job/case.json", `{"kind":"worker"}`)
@@ -128,6 +130,7 @@ func TestRepositoryCLI(t *testing.T) {
 		services(t)
 		reject(t, cli, "atlas/worker", "build", "worker")
 		reject(t, cli, "ledger/worker", "run", "../worker")
+		write(t, "services/atlas/cmd/atlas/default.pgo", "invalid local profile")
 		output(t, cli, "build", "atlas")
 		checkBinary(t, "out/bin/atlas/atlas/app", "services/atlas/cmd/atlas", runtime.GOOS, runtime.GOARCH)
 		for _, path := range []string{"out/bin/atlas/worker", "out/bin/ledger"} {
@@ -149,9 +152,19 @@ func TestRepositoryCLI(t *testing.T) {
 	} {
 		t.Run(platform.command, func(t *testing.T) {
 			services(t)
+			write(t, "dev/generator/default.pgo", "invalid local profile")
+			write(t, "services/dev/service.profile", `{"name":"dev","kind":"worker"}`)
+			write(t, "services/dev/cmd/dev/entry.go", program)
+			write(t, "services/dev/etc/dev.yaml", "Profile: local\n")
+			for _, name := range []string{"generator", "repo"} {
+				write(t, "services/dev/cmd/"+name+"/entry.go", program)
+				write(t, "services/dev/etc/"+name+".yaml", "Profile: local\n")
+				write(t, "services/dev/smoke/"+name+"/case.json", `{"kind":"worker"}`)
+			}
 			output(t, cli, platform.command)
-			for _, tool := range []string{"dev/generator", "dev/repo"} {
-				checkBinary(t, platform.dir+"/"+tool+"/app", tool, platform.os, platform.arch)
+			for _, name := range []string{"generator", "repo"} {
+				checkBinary(t, platform.dir+"/_tools/dev/"+name+"/app", "dev/"+name, platform.os, platform.arch)
+				checkBinary(t, platform.dir+"/dev/"+name+"/app", "services/dev/cmd/"+name, platform.os, platform.arch)
 			}
 			for _, owner := range []string{"atlas", "ledger"} {
 				for _, command := range []string{owner, "worker"} {
@@ -216,6 +229,38 @@ func checkBinary(t *testing.T, file, pkg, goos, arch string) {
 }
 
 func testInvalidInventory(t *testing.T, cli string) {
+	t.Run("testdataDependency", func(t *testing.T) {
+		services(t)
+		const dir = "internal/testdata/report"
+		write(t, dir+"/report.go", "package report\n")
+		write(t, "services/atlas/cmd/atlas/entry.go", "package main\n\nimport _ \"fixture.invalid/app/"+dir+"\"\n\nfunc main() {}\n")
+		dest := filepath.Join(t.TempDir(), "context")
+		reject(t, cli, dir, "context", "atlas/atlas", dest)
+		if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("rejected context left output at %s: %v", dest, err)
+		}
+		reject(t, cli, dir, "list", "--json")
+	})
+	t.Run("testdataEmbed", func(t *testing.T) {
+		services(t)
+		write(t, "internal/report/testdata/fixture.txt", "fixture")
+		write(t, "internal/report/fixture.go", "package report\n\nimport _ \"embed\"\n\n//go:embed testdata/fixture.txt\nvar fixture string\n")
+		reject(t, cli, "internal/report/testdata/fixture.txt", "list", "--json")
+	})
+	for _, file := range []string{"services/atlas/service.profile", "services/atlas/smoke/worker/case.json"} {
+		t.Run("wrongCase/"+filepath.Base(file), func(t *testing.T) {
+			services(t)
+			data, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(file); err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(filepath.Dir(file), strings.ToUpper(filepath.Base(file))), string(data))
+			reject(t, cli, file, "list", "--json")
+		})
+	}
 	t.Run("removedTrackedFile", func(t *testing.T) {
 		services(t)
 		const file = "services/atlas/cmd/worker/value.go"
@@ -255,6 +300,7 @@ func testInvalidInventory(t *testing.T, cli string) {
 		{"missingProfile", "services/atlas/service.profile", "", "services/atlas/service.profile"},
 		{"missingConfig", "services/atlas/etc/worker.yaml", "", "services/atlas/etc/worker.yaml"},
 		{"missingCase", "services/atlas/smoke/worker/case.json", "", "smoke/worker/case.json"},
+		{"wrongCaseProfileOnly", "services/other/Service.profile", `{"name":"other","kind":"worker"}`, "services/other/service.profile"},
 		{"missingTool", "dev/generator/tool.go", "", "dev/generator"},
 		{"unknownKind", "services/atlas/smoke/worker/case.json", `{"kind":"unknown"}`, "smoke/worker/case.json"},
 		{"orphanSmoke", "services/atlas/smoke/missing/case.json", `{"kind":"worker"}`, "smoke/missing"},

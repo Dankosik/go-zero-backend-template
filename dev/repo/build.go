@@ -13,11 +13,11 @@ import (
 )
 
 func (p platform) buildAll(inv inventory) error {
-	if err := p.goCommand("build", "-mod=readonly", "-trimpath", "-buildvcs=false", "./...").Run(); err != nil {
+	if err := p.goCommand("build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-pgo=off", "./...").Run(); err != nil {
 		return err
 	}
 	for _, tool := range inv.Tools {
-		if err := p.build(inv.module, target{ID: tool, Package: "./" + tool}); err != nil {
+		if err := p.build(inv.module, target{ID: "_tools/" + tool, Package: "./" + tool}); err != nil {
 			return err
 		}
 	}
@@ -46,7 +46,7 @@ func (p platform) build(module string, t target) error {
 	}
 	defer os.RemoveAll(stage)
 	file := stage + "/app"
-	if err := p.goCommand("build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-o", file, t.Package).Run(); err != nil {
+	if err := p.goCommand("build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-pgo=off", "-o", file, t.Package).Run(); err != nil {
 		return fmt.Errorf("build %s: %w", t.ID, err)
 	}
 	hash, err := p.verify(file, module, t.Package)

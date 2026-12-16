@@ -50,7 +50,7 @@ type goPackage struct {
 
 func (p platform) packages(module, pattern string) ([]goPackage, error) {
 	const fields = "-json=ImportPath,Dir,Name,Module,Incomplete,Error,DepsErrors,GoFiles,CgoFiles,SFiles,HFiles,SysoFiles,EmbedFiles"
-	cmd := p.goCommand("list", "-mod=readonly", "-buildvcs=false", "-deps", fields, pattern)
+	cmd := p.goCommand("list", "-mod=readonly", "-buildvcs=false", "-pgo=off", "-deps", fields, pattern)
 	data, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("go list %s: %w", pattern, err)
@@ -85,6 +85,14 @@ func (p platform) packages(module, pattern string) ([]goPackage, error) {
 			return nil, fmt.Errorf("%s: unexpected package directory %q", pkg.ImportPath, pkg.Dir)
 		}
 		pkg.Dir = filepath.ToSlash(dir)
+		if slices.Contains(strings.Split(pkg.Dir, "/"), "testdata") {
+			return nil, fmt.Errorf("%s: runtime package in testdata", pkg.Dir)
+		}
+		for _, name := range pkg.EmbedFiles {
+			if slices.Contains(strings.Split(name, "/"), "testdata") {
+				return nil, fmt.Errorf("%s/%s: runtime embed in testdata", pkg.Dir, name)
+			}
+		}
 		packages = append(packages, pkg)
 	}
 }

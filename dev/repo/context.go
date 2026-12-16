@@ -35,7 +35,7 @@ func imageContext(module string, t target, dest string) error {
 		for _, name := range slices.Concat(pkg.GoFiles, pkg.SFiles, pkg.HFiles, pkg.EmbedFiles) {
 			file := path.Join(pkg.Dir, name)
 			for part := range strings.SplitSeq(name, "/") {
-				if strings.HasPrefix(part, ".") || part == "etc" || part == "smoke" || part == "testdata" || part == "service.profile" {
+				if strings.HasPrefix(part, ".") || part == "etc" || part == "smoke" || part == "service.profile" {
 					return fmt.Errorf("%s: excluded build input", file)
 				}
 			}
