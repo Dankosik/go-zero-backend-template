@@ -149,7 +149,7 @@ var projectAssets = []string{
 	"dev/verify.py", "dev/evidence.py", "dev/security.py", "dev/contracts.py",
 	"dev/generator/main.go", "dev/generator/render.go", "dev/generator/boundaries.go", "dev/generator/publish.go",
 	"dev/generator/boundaries_test.go", "dev/generator/publish_test.go",
-	"dev/repo/main.go", "dev/repo/build.go", "dev/repo/context.go", "dev/repo/discover.go", "dev/repo/packages.go",
+	"dev/repo/main.go", "dev/repo/build.go", "dev/repo/context.go", "dev/repo/discover.go", "dev/repo/packages.go", "dev/repo/cli_test.go",
 	"dev/internal/profile/profile.go", "internal/probe/http.go", "internal/probe/listener.go", "internal/probe/rpc.go",
 	"internal/platform/local/config.go", "internal/platform/local/config_test.go",
 	"internal/platform/web/json.go", "internal/platform/web/json_test.go", "internal/platform/web/server.go", "internal/platform/web/server_test.go",

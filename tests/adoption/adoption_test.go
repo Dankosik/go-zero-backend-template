@@ -177,7 +177,7 @@ func checkInventory(t *testing.T, files map[string]string) {
 	}
 	for _, name := range []string{
 		"LICENSE", "README.md", "SECURITY.md", ".github/workflows/ci.yml", ".github/workflows/candidate.yml",
-		"build/Dockerfile", "build/docker-bake.hcl", "dev/verify.py", "mise.lock",
+		"build/Dockerfile", "build/docker-bake.hcl", "dev/verify.py", "mise.lock", "dev/repo/cli_test.go",
 		"dev/generator/boundaries_test.go", "dev/generator/publish_test.go", "dev/internal/profile/profile.go",
 		"dev/internal/probe/compose_test.go", "dev/internal/probe/plan_test.go", "dev/internal/probe/runtime_test.go",
 		"internal/platform/local/config_test.go", "internal/platform/peer/client_test.go", "internal/platform/peer/server_test.go",
@@ -188,7 +188,7 @@ func checkInventory(t *testing.T, files map[string]string) {
 		}
 	}
 	for _, name := range []string{
-		"dev/generator/project.go", "dev/generator/project_test.go", "dev/repo/cli_test.go",
+		"dev/generator/project.go", "dev/generator/project_test.go",
 		"dev/templates/product.md", "dev/templates/product-security.md", "dev/template.just",
 	} {
 		if _, ok := files[name]; ok {

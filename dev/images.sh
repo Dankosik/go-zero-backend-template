@@ -232,7 +232,7 @@ case "$mode" in
         ;;
     verify)
         [[ ${2:-} == /* && -d $2 ]] || die 'expected a new absolute run directory'
-        out=$2
+        out=$(cd "$2" && pwd -P)
         plan="$out/plan.json"
         select_targets ""
         platform=linux/amd64
