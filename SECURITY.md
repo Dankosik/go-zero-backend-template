@@ -19,4 +19,4 @@ The adopting team owns its domain names, secrets, registry, issuer, policies, is
 
 ## Reporting
 
-No private reporting endpoint has been configured for this local project. Before publication, designate a monitored private channel and an owner. Do not include live credentials or customer data in a public issue.
+Report a suspected vulnerability [privately on GitHub](https://github.com/Dankosik/go-zero-backend-template/security/advisories/new) to the repository maintainer, @Dankosik. Include the affected commit, the observed impact and a minimal reproduction with synthetic data. Keep vulnerability details out of public issues and pull requests. Never include live credentials or customer data.

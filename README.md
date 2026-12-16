@@ -9,6 +9,8 @@ Build and run independent go-zero services in one Go module. Start with a local 
 Use Go 1.27.5 from the repository root. The first build downloads Go modules. Generated code is committed.
 
 ```sh
+git clone https://github.com/Dankosik/go-zero-backend-template.git
+cd go-zero-backend-template
 go build ./...
 go test -count=1 ./...
 go run ./services/standalone/cmd/standalone
@@ -57,7 +59,7 @@ Restart Rates and wait for readiness to return 200. Stop processes with Ctrl-C. 
 
 ## Create a product
 
-Install mise. Review `mise.toml`, then run these commands in a committed template checkout. Use a new destination outside this repository.
+GitHub's **Use this template** copies the entire reference checkout, including the example services. For a clean product, clone this repository as shown above and use `just new-project`. Install mise, review `mise.toml` and choose a new destination outside this repository.
 
 ```sh
 mise trust

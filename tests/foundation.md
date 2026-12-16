@@ -29,7 +29,7 @@ PATH="$PWD/.tools/bin:$PATH" go test -race -count=1 -tags foundation ./tests/ado
 
 ## Evidence from 16 December 2026
 
-Local macOS arm64 with cgo, base `584740f`, code candidate `5a3fe5b`. The two independent reviews raised early upload rejection and a generated Go name mismatch. Both fixes passed the focused regressions and subsequent reviews. No hosted runs are implied.
+Local macOS arm64 with cgo. The public commits `c0ca061` and `0c3d05b` have the same file trees as the tested base and code candidate respectively. Publication changed commit email metadata. The two independent reviews raised early upload rejection and a generated Go name mismatch. Both fixes passed the focused regressions and subsequent reviews. No hosted runs are implied.
 
 | Boundary | Evidence and result |
 | --- | --- |
@@ -40,7 +40,7 @@ Local macOS arm64 with cgo, base `584740f`, code candidate `5a3fe5b`. The two in
 | Dependency checks | `go mod tidy -diff`, `go mod verify`, `go vet`, gopls diagnostics, Just formatting and ShellCheck on the rendered recipes passed. govulncheck 1.11.0 reported no vulnerabilities for the source or the three installed generator binaries after pinning. OSV-Scanner 2.7.1 found no issues in the source scan and Gitleaks found no leaks in the checkout scan. These are point-in-time results. |
 | Test sensitivity | Gremlins 0.6.0 with one worker against the base diff killed 180 exercised mutations. Another 222 were outside its ordinary-test coverage, including CLI rendering, generated code and subprocess paths. No surviving exercised mutations or timeouts. This is 44.78% mutant coverage. The separate process and adoption results are behavioral evidence, not mutation coverage. |
 
-An additional manual run from the earlier `8dbf17c` checkout returned 10 for 5 on the standalone API. A priority quote for 12,345 cents returned 250 basis points and a 308-cent fee. Duplicate keys produced 400. Paid calls produced 503 during outage and returned the same fee after restart. Readiness recovered in about one second in this run. SIGINT exited cleanly in about one second per process, including the generated worker after a tick. The [Triple walkthrough](../docs/development/README.md#add-an-http-operation) returned 15 for 5 and 400 for duplicate input. The added unary schema passed Buf FILE comparison against its prior image.
+An additional manual run with the file tree at `a0ef35a` returned 10 for 5 on the standalone API. A priority quote for 12,345 cents returned 250 basis points and a 308-cent fee. Duplicate keys produced 400. Paid calls produced 503 during outage and returned the same fee after restart. Readiness recovered in about one second in this run. SIGINT exited cleanly in about one second per process, including the generated worker after a tick. The [Triple walkthrough](../docs/development/README.md#add-an-http-operation) returned 15 for 5 and 400 for duplicate input. The added unary schema passed Buf FILE comparison against its prior image.
 
 ## Limits
 
