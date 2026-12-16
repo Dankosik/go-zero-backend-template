@@ -44,7 +44,9 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 scratch=$(mktemp -d)
 export REPO_SCRATCH="$scratch"
-if [[ $action != bootstrap || -z ${REPO_GRYPE_SEED:-} ]]; then
+if [[ $action == bootstrap && -n ${REPO_GRYPE_SEED:-} ]]; then
+  [[ ! -e $REPO_GRYPE_SEED && ! -L $REPO_GRYPE_SEED ]] || { echo "Expected a new scanner seed" >&2; exit 1; }
+else
   export REPO_GRYPE_SEED="$scratch/database"
 fi
 for prior in reports candidate; do
@@ -122,7 +124,8 @@ regenerate() {
 }
 
 check_source() {
-  timed static just static
+  timed static just static-inputs
+  timed vet go vet ./...
   timed native go run ./dev/repo build
   timed linux go run ./dev/repo linux
   timed vet-foundation go vet -tags foundation ./...

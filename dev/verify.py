@@ -208,8 +208,10 @@ def scope(folder):
         missing = files - {os.path.relpath(Path(f).resolve(strict=True)) for f in included.splitlines() if f}
         require(not missing, f"Changed Go files are inactive: {sorted(missing)}")
         print("Checking " + " ".join(packages), flush=True)
-        subprocess.run(["go", "vet", *packages], check=True)
-        subprocess.run(["golangci-lint", "run", "--timeout=6m", *packages], check=True)
+        for command in (["go", "vet"], ["golangci-lint", "run", "--timeout=6m"]):
+            start = time.monotonic()
+            subprocess.run([*command, *packages], check=True)
+            print(f"Finished {command[1]} in {time.monotonic() - start:.1f}s", flush=True)
     wanted = set(selected["images"])
     if wanted:
         plan = json.loads((folder / "plan.json").read_bytes())

@@ -55,11 +55,13 @@ schema:
         if [[ -n "$files" ]]; then buf lint; fi; \
     fi
 
-static: verify-tools schema
+static-inputs: verify-tools schema
     @files="$(gofmt -l .)"; if [[ -n "$files" ]]; then printf 'Run just fmt to format\n%s\n' "$files" >&2; exit 1; fi
     go mod tidy -diff
     go mod verify
     go run ./dev/generator check
+
+static: static-inputs
     go vet ./...
 
 check: static test build
