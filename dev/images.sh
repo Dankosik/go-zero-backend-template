@@ -315,6 +315,10 @@ case "$mode" in
         start_builder
         check_group "$out"
         if [[ -n ${3:-} ]]; then
+            docker buildx rm "$builder"
+            builder="worker-$run"
+            docker buildx create --name "$builder" --driver docker-container \
+                --driver-opt "image=$(jq -er .buildkit build/images.lock.json)" --buildkitd-flags=--oci-worker-net=bridge --bootstrap
             cd "$3"
             check_group "$REPO_SCRATCH/worker"
         fi
