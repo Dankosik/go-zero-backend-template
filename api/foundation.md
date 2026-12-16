@@ -1,0 +1,63 @@
+# Quote and rate contracts
+
+The [Quotes HTTP API](http/quotes.api) calculates a fee without storing a quote.
+The [Rates RPC](proto/rates/v1/rates.proto) supplies the paid rates. Neither
+operation creates a charge or requires a customer identity.
+
+## Request a quote
+
+Send `POST /v1/quotes` with `Content-Type: application/json` and one JSON object.
+Each of the three fields must appear exactly once, with the spelling shown.
+Unknown fields, nulls and trailing values are invalid. `amount_cents` must be a
+JSON integer from 0 through 1,000,000,000 inclusive. An explicit zero requests a
+zero fee. Omitting the amount is an error.
+
+| `source` | `tier` | Rate in basis points | Who supplies the rate |
+| --- | --- | ---: | --- |
+| `local` | `free` | 0 | Quotes |
+| `remote` | `standard` | 100 | Rates |
+| `remote` | `priority` | 250 | Rates |
+
+Quotes rejects other combinations before making an RPC. The free tier works
+while Rates is offline. Both paid tiers require a valid reply from Rates, even
+when the amount is zero.
+
+```json
+{"source":"remote","tier":"priority","amount_cents":12345}
+```
+
+On success, Quotes returns HTTP 200 and echoes the validated fields. It computes
+`fee_cents` by multiplying `amount_cents` by `rate_bps` and dividing by 10,000,
+rounding down to whole cents. All five fields appear even when their value is zero.
+
+```json
+{"source":"remote","tier":"priority","amount_cents":12345,"rate_bps":250,"fee_cents":308}
+```
+
+## Look up a paid rate
+
+The unary RPC `/rates.v1.RatesService/GetRate` takes only the requested tier.
+Rates rejects missing or unsupported tiers with `INVALID_ARGUMENT`. It returns
+the same tier and its rate in basis points. Both messages use proto3 `optional`
+for presence tracking. The contract requires every declared field.
+
+Rates owns the paid rate values in the table. Quotes checks that both reply
+fields are present, that the tier matches the request and that the rate is
+between 1 and 10,000 inclusive. It propagates cancellation and bounds the
+lookup by the remaining request deadline. A failed lookup never substitutes
+the free tier.
+
+## HTTP problems
+
+Errors use `application/problem+json`. The numeric `status` matches the HTTP
+status. Branch on `code`. The `title` is a short public description and excludes
+internal errors and addresses.
+
+| HTTP status | `code` | Meaning |
+| ---: | --- | --- |
+| 400 | `invalid_request` | The JSON object or field values violate the contract. |
+| 413 | `too_large` | The request body exceeds MaxBytes (4,096 bytes by default, inclusive, including whitespace). |
+| 415 | `unsupported_media_type` | The request does not declare a supported JSON media type. |
+| 502 | `invalid_reply` | Rates returned an incomplete, mismatched or out-of-range reply. |
+| 503 | `unavailable` | Quotes could not reach an available Rates service. |
+| 504 | `timeout` | The rate lookup exceeded its deadline. |
