@@ -17,6 +17,109 @@ import (
 	"testing"
 )
 
+func TestDoctorProfiles(t *testing.T) {
+	dir := t.TempDir()
+	recipes, err := os.ReadFile("../../justfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir, "justfile", string(recipes))
+	if err := os.Mkdir(filepath.Join(dir, "dev"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir, "dev/tools.sh", `printf '%s' "$1" > dispatched`)
+	for _, profile := range []string{"core", "image", "release"} {
+		run(t, dir, "just", "doctor", profile)
+		if got := snapshot(t, dir)["dispatched"]; got != profile {
+			t.Fatalf("doctor %s dispatched %q", profile, got)
+		}
+	}
+	run(t, dir, "just", "doctor")
+	before := snapshot(t, dir)
+	if got := before["dispatched"]; got != "core" {
+		t.Fatalf("doctor dispatched %q by default", got)
+	}
+	for _, profile := range []string{"install", "audit", "plugins", "unknown", "notcore", "image-extra", ""} {
+		cmd := exec.CommandContext(t.Context(), "just", "doctor", profile)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err == nil || !maps.Equal(before, snapshot(t, dir)) {
+			t.Errorf("doctor %q must fail before dispatch: %v\n%s", profile, err, out)
+		}
+	}
+}
+
+func TestGeneratorToolRequirements(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	full := os.Getenv("PATH")
+	only := func(tools ...string) {
+		t.Helper()
+		t.Setenv("PATH", full)
+		bin := t.TempDir()
+		for _, tool := range tools {
+			path, err := exec.LookPath(tool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(path, filepath.Join(bin, tool)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("PATH", bin)
+	}
+	product := filepath.Join(t.TempDir(), "product")
+	only("go", "git")
+	run(t, "../..", "go", "run", "./dev/generator", "new-project", "example.org/acme", product)
+	reference := filepath.Join(t.TempDir(), "reference")
+	if err := os.CopyFS(reference, os.DirFS(product)); err != nil {
+		t.Fatal(err)
+	}
+	generator := filepath.Join(t.TempDir(), "generator")
+	only("go")
+	run(t, product, "go", "build", "-o", generator, "./dev/generator")
+	missing := func(tool string, args ...string) {
+		t.Helper()
+		before := snapshot(t, product)
+		cmd := exec.CommandContext(t.Context(), generator, args...)
+		cmd.Dir = product
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "require "+tool+":") || !maps.Equal(before, snapshot(t, product)) {
+			t.Fatalf("%v must reject missing %s without changing the product: %v\n%s", args, tool, err, out)
+		}
+	}
+	run(t, product, generator, "add-service", "pulse", "worker")
+	run(t, product, generator, "generate")
+	run(t, product, generator, "check")
+	missing("goctl", "add-service", "solo", "api")
+	only()
+	missing("go", "add-service", "batch", "worker")
+	only("go", "goctl", "sh", "cp")
+	run(t, product, generator, "verify-tools", "--api")
+	run(t, product, generator, "add-service", "solo", "api")
+	run(t, product, generator, "generate")
+	run(t, product, generator, "check")
+	missing("buf", "verify-tools")
+	t.Setenv("PATH", full)
+	run(t, reference, generator, "add-service", "pulse", "worker")
+	run(t, reference, generator, "add-service", "solo", "api")
+	if !maps.Equal(snapshot(t, product), snapshot(t, reference)) {
+		t.Fatal("worker and API outputs differ with the full generator set")
+	}
+	tools := []string{"go", "goctl", "sh", "cp"}
+	for _, tool := range []string{"buf", "protoc", "protoc-gen-go", "protoc-gen-go-grpc"} {
+		only(tools...)
+		missing(tool, "add-service", "maths", "rpc")
+		tools = append(tools, tool)
+	}
+	t.Setenv("PATH", full)
+	run(t, product, generator, "add-service", "maths", "rpc")
+	only("go", "goctl", "sh", "cp")
+	missing("buf", "add-service", "calc", "api", "--rpc-client=maths")
+	only("go", "goctl", "sh", "cp", "buf")
+	run(t, product, generator, "add-service", "calc", "api", "--rpc-client=maths")
+	missing("protoc", "generate")
+	missing("protoc", "check")
+}
+
 func TestAdopt(t *testing.T) {
 	t.Setenv("GOWORK", "off")
 	template, err := filepath.Abs("../..")
