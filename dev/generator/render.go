@@ -215,6 +215,7 @@ func (s service) runBindingTools(stage, src, dir string) error {
 func (s *service) collectBindings(p *plan, stage, dir string, fresh bool) error {
 	old := s.Generated
 	editable := s.Scaffolds
+	wire := "internal/gen/" + s.Name + "v1"
 	s.Scaffolds = nil
 	s.Generated = map[string]string{}
 	err := fs.WalkDir(os.DirFS(stage), ".", func(path string, d fs.DirEntry, err error) error {
@@ -225,7 +226,7 @@ func (s *service) collectBindings(p *plan, stage, dir string, fresh bool) error 
 			return nil
 		}
 		rel := strings.TrimPrefix(path, dir+"/internal/")
-		generated := strings.HasPrefix(path, "internal/gen/"+s.Name+"v1/") || strings.HasPrefix(rel, "server/") || rel == "handler/routes.go" || rel == "types/types.go"
+		generated := strings.HasPrefix(path, wire+"/") || strings.HasPrefix(rel, "server/") || rel == "handler/routes.go" || rel == "types/types.go"
 		if !generated {
 			if !strings.HasPrefix(rel, "handler/") && !strings.HasPrefix(rel, "logic/") {
 				return nil
@@ -261,5 +262,13 @@ func (s *service) collectBindings(p *plan, stage, dir string, fresh bool) error 
 		}
 	}
 	slices.Sort(s.Scaffolds)
-	return nil
+	if s.Kind != "rpc" {
+		return nil
+	}
+	return walkOptional(wire, func(path string, entry fs.DirEntry) error {
+		if !entry.IsDir() && strings.HasSuffix(path, ".go") && s.Generated[path] == "" {
+			return fmt.Errorf("unexpected generated output %s, review the contract", path)
+		}
+		return nil
+	})
 }

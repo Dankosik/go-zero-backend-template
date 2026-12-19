@@ -37,6 +37,10 @@ Before computing the initial file hashes, the exporter sets the product mode and
 
 `service.profile` records peer selection, regenerated SHA-256 digests and one-time goctl paths. Commit it with the contract. Treat it as generator-owned. Updating a profile by hand cannot rewire editable code. The generator does not delete obsolete editable files. Review removed operations and reconcile changed signatures in existing code yourself.
 
+Before rendering, `generate` and `check` use the [same ownership rules](internal/profile/profile.go) as the repository inventory. A service profile, command or smoke directory, service Go source or HTTP or RPC contract identifies an owner. Documentation alone creates no service. Restore a missing `services/NAME/service.profile` from the last good revision. Discovery needs neither a Git index nor a successful build, so generation can repair missing routes and bindings.
+
+Each RPC owner reserves `internal/gen/NAMEv1` for generated Go bindings. Unexpected Go files there block publication. Review them against the contract and move handwritten code out of that directory. The generator leaves these files in place. Handlers and logic can share directories with generated code.
+
 All services render before [publication](generator/publish.go). Existing generated files must match their last digest. Missing generated files can be rebuilt. New outputs cannot replace untracked files. Use a single writer on a local Unix filesystem supporting hard links. The generator takes `.foundation.lock`, checks destination paths and all hashes, then publishes each file by link or rename. Stop other edits during this operation. Rollback on I/O failure is best effort. A power loss can interrupt a multi-file update. Preserve your edits, inspect any reported `.generate-*/old` backups and restore affected paths from the last good revision. Remove a stale lock only after confirming the writer has exited. Regenerate and run checks before committing. For an incompatible upgrade restore the prior pins, templates, module files and generated sources together.
 
 ## Responsibilities

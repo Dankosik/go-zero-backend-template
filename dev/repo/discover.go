@@ -7,7 +7,6 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
-	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -41,7 +40,7 @@ func (t target) config() string {
 }
 
 func scanSources(tools []string) ([]string, map[string]bool, error) {
-	owners, files := make(map[string]bool), make(map[string]bool)
+	owners, files := make(profile.Owners), make(map[string]bool)
 	err := filepath.WalkDir(".", func(file string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -71,17 +70,9 @@ func scanSources(tools []string) ([]string, map[string]bool, error) {
 		if entry.Name() == "go.mod" && file != "go.mod" {
 			return fmt.Errorf("%s: nested Go module", file)
 		}
-		if service && (command || strings.EqualFold(parts[2], "service.profile") || parts[2] == "smoke" || strings.HasSuffix(file, ".go")) {
-			owners[parts[1]] = true
-		}
+		owners.Observe(parts, !entry.IsDir())
 		if command && len(parts) > 5 && strings.HasSuffix(file, ".go") {
 			return fmt.Errorf("%s: nested command package", file)
-		}
-		if api, ok := strings.CutPrefix(file, "api/http/"); ok && strings.HasSuffix(api, ".api") {
-			owners[strings.TrimSuffix(api, ".api")] = true
-		}
-		if strings.HasPrefix(file, "api/proto/") && strings.HasSuffix(file, ".proto") {
-			owners[parts[2]] = true
 		}
 		if entry.IsDir() || !strings.HasSuffix(file, ".go") || strings.HasSuffix(file, "_test.go") {
 			return nil
@@ -101,7 +92,8 @@ func scanSources(tools []string) ([]string, map[string]bool, error) {
 	if err := checkIndex(files); err != nil {
 		return nil, nil, err
 	}
-	return slices.Sorted(maps.Keys(owners)), files, nil
+	names, err := owners.Names()
+	return names, files, err
 }
 
 func discover() (inventory, error) {
@@ -127,9 +119,6 @@ func discover() (inventory, error) {
 	}
 	kinds := make(map[string]string)
 	for _, owner := range owners {
-		if !files["services/"+owner+"/service.profile"] {
-			return inventory{}, fmt.Errorf("services/%s/service.profile: missing profile", owner)
-		}
 		s, _, err := profile.Load(owner)
 		if err != nil {
 			return inventory{}, fmt.Errorf("services/%s/service.profile: %w", owner, err)

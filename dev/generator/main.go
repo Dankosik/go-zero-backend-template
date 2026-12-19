@@ -5,6 +5,7 @@ import (
 	"debug/buildinfo"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -107,12 +108,13 @@ func runServices(args []string, extraUsage string) error {
 		return outputs.apply(".", false)
 	case len(args) == 1 && (args[0] == "generate" || args[0] == "check"):
 		check := args[0] == "check"
-		profiles, err := filepath.Glob("services/*/service.profile")
+		owners, err := discoverOwners()
 		if err != nil {
 			return err
 		}
-		for _, file := range profiles {
-			s, hash, err := loadProfile(path, filepath.Base(filepath.Dir(file)))
+		for _, owner := range owners {
+			file := "services/" + owner + "/service.profile"
+			s, hash, err := loadProfile(path, owner)
 			if err != nil {
 				return fmt.Errorf("%s: %w", file, err)
 			}
@@ -130,6 +132,35 @@ func runServices(args []string, extraUsage string) error {
 	default:
 		return errors.New("use " + extraUsage + "add-service NAME api|rpc|worker [--rpc-client=NAME], generate, check or verify-tools")
 	}
+}
+
+func discoverOwners() ([]string, error) {
+	owners := make(profile.Owners)
+	for _, root := range []string{"services", "api/http", "api/proto"} {
+		err := walkOptional(root, func(file string, entry fs.DirEntry) error {
+			owners.Observe(strings.Split(file, "/"), !entry.IsDir())
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return owners.Names()
+}
+
+func walkOptional(root string, visit func(string, fs.DirEntry) error) error {
+	return filepath.WalkDir(root, func(file string, entry fs.DirEntry, err error) error {
+		if file == root && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() && !entry.Type().IsRegular() {
+			return fmt.Errorf("%s: symlinks and special files are unsupported", file)
+		}
+		return visit(filepath.ToSlash(file), entry)
+	})
 }
 
 type service struct {
