@@ -58,6 +58,7 @@ type group struct {
 	App                         process
 	Peer                        *process
 	AppContainer, PeerContainer string
+	Starting                    bool
 }
 
 func require(t *testing.T, err error) {

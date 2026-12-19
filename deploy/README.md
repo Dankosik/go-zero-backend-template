@@ -27,7 +27,9 @@ During drain the probe waits for a new TCP connection to be refused. A connectio
 
 ## Recovery
 
-Interactive state and its lock are under `out/local/compose/<key>/`. The key hashes the physical checkout path and command ID. After a hard interruption such as SIGKILL, first verify no driver still holds the lock. Remove only that stale, empty `lock` directory. Keep `state.json`. Run `just down S/C` with the exact ID even if the command has since been removed from the plan. If Docker refused cleanup, fix the reported conflict or daemon error and retry the same command. Then run `just up S/C` again.
+Interactive state and its lock are under `out/local/compose/<key>/`. The key hashes the physical checkout path and command ID. After a hard interruption such as SIGKILL, first verify no driver still holds the lock. Remove only that stale, empty `lock` directory. Keep `state.json`. A failed startup leaves `Starting` set until recovery.
+
+A Docker create request can finish after the client times out. Even an empty first `docker ps` can miss a late container. Once the daemon responds, recheck `docker ps -a --no-trunc --filter label=dev.smoke.owner=OWNER` using the recorded owner. A late peer must match `Project`, `Owner`, `Peer.ImageID` and network `container:APP_ID` with the full `AppContainer` from the state. Keep the startup log for this comparison. Run `just down S/C` with the exact ID even if the command has left the plan. If Docker refused cleanup, fix the reported conflict or daemon error and retry the same command. Then run `just up S/C` again.
 
 Docker removes a started probe when it exits. SIGKILL between creation and startup can leave a probe in the `created` state. If `down` reports a leftover, inspect `docker ps -a --no-trunc --filter label=dev.smoke.owner=OWNER` using the owner from `state.json`. Check the full probe ID from the log with `docker inspect ID`. Confirm that `dev.smoke.owner`, `dev.smoke.project` and the image match `Owner`, `Project` and `App.ImageID` in the state. Check for `dev.smoke.role=probe` and the `/probe` entrypoint. Remove only that confirmed container with `docker rm ID` and retry `just down S/C`.
 

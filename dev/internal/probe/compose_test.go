@@ -65,7 +65,7 @@ func (g *group) up(t *testing.T) string {
 		app.Entrypoint != nil || app.Command != nil || app.User != "" {
 		t.Fatal("unexpected Compose configuration")
 	}
-	t.Logf("%s uses %s", g.App.ID, g.App.File)
+	t.Logf("%s uses %s image %s project %s owner %s", g.App.ID, g.App.File, g.App.ImageID, g.Project, g.Owner)
 	g.compose(t, "up", "--detach", "--no-build", "--pull", "never", "app")
 	id := g.containerID(t, false)
 	g.AppContainer = id
@@ -85,6 +85,10 @@ func (g group) containerID(t *testing.T, peer bool) string {
 	if id != "" && (!validDigest.MatchString("sha256:"+id) || want != "" && id != want ||
 		docker(t, "inspect", "--format", "{{.Image}}", id) != imageID) {
 		t.Fatalf("unexpected container for %s in %s, refusing to use it", role, g.Project)
+	}
+	if id != "" && peer && g.AppContainer != "" &&
+		docker(t, "inspect", "--format", "{{.HostConfig.NetworkMode}}", id) != "container:"+g.AppContainer {
+		t.Fatalf("peer in %s belongs to a different application container", g.Project)
 	}
 	return id
 }
@@ -133,7 +137,7 @@ func mount(source, target string) string {
 
 func (g *group) startPeer(t *testing.T, appID string) string {
 	network := "container:" + appID
-	t.Logf("%s uses %s", g.Peer.ID, g.Peer.File)
+	t.Logf("%s uses %s image %s network %s", g.Peer.ID, g.Peer.File, g.Peer.ImageID, network)
 	args := append(g.args("run", network), "-d", "--label", "dev.smoke.role=peer", "--mount", mount(g.Peer.File, configPath), g.Peer.Ref)
 	id := docker(t, args...)
 	g.PeerContainer = id
@@ -198,6 +202,9 @@ func (g group) interactive(ctx context.Context, t *testing.T, action, file strin
 		if saved.Project != g.Project || !regexp.MustCompile(`^[a-z2-7]{26}$`).MatchString(saved.Owner) {
 			t.Fatal("invalid group ownership")
 		}
+		if saved.Starting && action != "down" {
+			t.Fatalf("incomplete startup, check deploy/README.md before running just down %s", saved.App.ID)
+		}
 		if action == "down" || action == "up" && (g.App != saved.App || !reflect.DeepEqual(g.Peer, saved.Peer)) {
 			t.Logf("removing %s on request or because image/config changed", g.Project)
 			saved.cleanup(t)
@@ -224,22 +231,30 @@ func (g group) interactive(ctx context.Context, t *testing.T, action, file strin
 		t.Fatal("start the group first")
 	}
 	g.ensureUnused(t)
+	bin := g.compile(ctx, t)
+	g.Starting = true
 	write(t, file, g)
 	t.Cleanup(func() {
 		if t.Failed() {
+			t.Logf("keeping %s for recovery with just down %s, see deploy/README.md", file, g.App.ID)
 			g.cleanup(t)
-			require(t, os.Remove(file))
 		}
 	})
-	bin := g.compile(ctx, t)
+	save := func() {
+		next := file + "." + g.Owner
+		write(t, next, g)
+		require(t, os.Rename(next, file))
+	}
 	app := g.up(t)
+	save()
 	if g.Peer != nil {
 		g.startPeer(t, app)
+		save()
 	}
-	next := file + "." + g.Owner
-	write(t, next, g)
-	require(t, os.Rename(next, file))
 	g.probe(ctx, t, bin, app, "healthy")
+	require(t, ctx.Err())
+	g.Starting = false
+	save()
 	t.Logf("healthy, run just probe %s", g.App.ID)
 }
 
