@@ -1,0 +1,201 @@
+//go:build data
+
+package repository
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"example.org/library/internal/platform/postgres"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type renameTrace struct {
+	pid         uint32
+	commands    []string
+	state       string
+	afterUpdate func(context.Context, *pgx.Conn)
+	disconnect  bool
+	bounded     bool
+	rolledBack  bool
+}
+
+func (r *renameTrace) TraceQueryStart(ctx context.Context, c *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	verb := strings.ToUpper(strings.Fields(data.SQL)[0])
+	if verb == "SELECT" && c.PgConn().TxStatus() == 'I' {
+		return ctx
+	}
+	if r.pid == 0 {
+		r.pid = c.PgConn().PID()
+	}
+	if r.pid != c.PgConn().PID() {
+		r.commands = append(r.commands, "changed connection")
+	}
+	r.commands = append(r.commands, verb)
+	if verb == "ROLLBACK" {
+		end, ok := ctx.Deadline()
+		left := time.Until(end)
+		r.bounded = ok && ctx.Err() == nil && left > 0 && left <= 100*time.Millisecond
+		if r.disconnect {
+			_ = c.Close(ctx)
+		}
+	}
+	return ctx
+}
+
+func (r *renameTrace) TraceQueryEnd(ctx context.Context, c *pgx.Conn, data pgx.TraceQueryEndData) {
+	if p, ok := errors.AsType[*pgconn.PgError](data.Err); ok {
+		r.state = p.Code
+	}
+	if data.Err == nil && data.CommandTag.String() == "ROLLBACK" {
+		r.rolledBack = c.PgConn().TxStatus() == 'I'
+	}
+	if data.Err == nil && data.CommandTag.Update() && data.CommandTag.RowsAffected() == 1 && r.afterUpdate != nil {
+		r.afterUpdate(ctx, c)
+	}
+}
+
+func TestRollback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	base, err := postgres.NewPool(ctx, "notes", postgres.Config{
+		Address: "127.0.0.1:5432", Database: "notes", User: "notes_app", MaxConns: 1,
+		PasswordFile: "/run/probe/notes_app", CAFile: "/run/probe/ca.crt",
+	})
+	if err != nil {
+		t.Fatal("application configuration failed")
+	}
+	cfg := base.Config()
+	base.Close()
+	operator := cfg.ConnConfig.Copy()
+	password, err := os.ReadFile("/run/probe/postgres")
+	if err != nil {
+		t.Fatal("operator credentials unavailable")
+	}
+	operator.User, operator.Password = "postgres", string(password)
+	observer, err := pgx.ConnectConfig(ctx, operator)
+	if err != nil {
+		t.Fatal("observer connection failed")
+	}
+	defer observer.Close(ctx)
+	var trace renameTrace
+	cfg.ConnConfig.Tracer = &trace
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal("application pool failed")
+	}
+	defer pool.Close()
+	notes := Notes{DB: pool, SpaceID: 1}
+	if pool.Ping(ctx) != nil {
+		t.Fatal("application login failed")
+	}
+	if _, err := observer.Exec(ctx, `INSERT INTO app.note(space_id,id,title) SELECT 1,id,'before' FROM generate_series(40,49) id;
+ CREATE FUNCTION app.reject_rename() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+    RAISE EXCEPTION USING ERRCODE=NEW.title, MESSAGE='rejected edit', SCHEMA='app', TABLE='note', CONSTRAINT='note_confirmed';
+ END;
+ $$;
+ CREATE TRIGGER reject_update BEFORE UPDATE ON app.note FOR EACH ROW
+    WHEN (NEW.id BETWEEN 40 AND 49 AND NEW.title='55P03') EXECUTE FUNCTION app.reject_rename();
+ CREATE CONSTRAINT TRIGGER reject_commit AFTER UPDATE ON app.note DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+    WHEN (NEW.id BETWEEN 40 AND 49 AND NEW.title IN ('23514','40001','40P01','40003','08007')) EXECUTE FUNCTION app.reject_rename();`); err != nil {
+		t.Fatal("could not prepare rollback cases")
+	}
+	defer func() {
+		if _, err := observer.Exec(ctx, `DROP TRIGGER reject_update ON app.note; DROP TRIGGER reject_commit ON app.note; DROP FUNCTION app.reject_rename()`); err != nil {
+			t.Error("could not remove rollback fixtures")
+		}
+	}()
+
+	for i, tc := range []struct {
+		name, state, end string
+		want             error
+	}{
+		{"panic", "", "ROLLBACK", nil},
+		{"cancel", "", "ROLLBACK", context.Canceled},
+		{"stale", "", "ROLLBACK", ErrConflict},
+		{"update", "55P03", "ROLLBACK", ErrUnavailable},
+		{"constraint", "23514", "COMMIT", ErrAborted},
+		{"serialization", "40001", "COMMIT", ErrUnavailable},
+		{"deadlock", "40P01", "COMMIT", ErrUnavailable},
+		{"unknown_statement", "40003", "COMMIT", ErrOutcomeUnknown},
+		{"unknown_transaction", "08007", "COMMIT", ErrOutcomeUnknown},
+		{"aborted", "22012", "SELECT COMMIT", ErrAborted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := int64(40 + i)
+			edit := Edit{ID: id, Actor: 7, Expected: 1, Op: [16]byte{byte(id)}, Title: tc.name}
+			call, stop := context.WithCancel(ctx)
+			defer stop()
+			trace = renameTrace{}
+			var wantPanic any
+			switch tc.name {
+			case "panic":
+				wantPanic = errors.New("stop after update")
+				trace.afterUpdate = func(context.Context, *pgx.Conn) { panic(wantPanic) }
+			case "cancel":
+				trace.afterUpdate = func(context.Context, *pgx.Conn) { stop() }
+			case "stale":
+				edit.Expected = 2
+			case "aborted":
+				trace.afterUpdate = func(ctx context.Context, c *pgx.Conn) { _, _ = c.Exec(ctx, "SELECT 1 / 0") }
+			default:
+				edit.Title = tc.state
+			}
+			var got EditResult
+			var failure error
+			var caught any
+			func() {
+				defer func() { caught = recover() }()
+				got, failure = notes.Rename(call, edit)
+			}()
+			if caught != wantPanic || got != (EditResult{}) || !errors.Is(failure, tc.want) {
+				t.Fatalf("unexpected outcome %s, panic=%t, provisional result=%t", outcome(failure), caught != nil, got != (EditResult{}))
+			}
+			if strings.Join(trace.commands, " ") != "BEGIN INSERT UPDATE "+tc.end || trace.state != tc.state {
+				t.Fatal("unexpected transaction sequence or server error")
+			}
+			if tc.end == "ROLLBACK" && !trace.bounded || tc.end != "COMMIT" && !trace.rolledBack {
+				t.Fatal("missing bounded cleanup or rollback confirmation")
+			}
+			pid := trace.pid
+			var ok bool
+			if err := observer.QueryRow(ctx, `SELECT title='before' AND revision=1 AND NOT EXISTS(SELECT FROM app.edit WHERE space_id=1 AND note_id=$1)
+    FROM app.note WHERE space_id=1 AND id=$1`, id).Scan(&ok); err != nil || !ok {
+				t.Fatal("failed attempt changed durable data")
+			}
+			edit.Expected, edit.Title = 1, "after"
+			trace = renameTrace{}
+			got, failure = notes.Rename(ctx, edit)
+			if failure != nil || got != (EditResult{Revision: 2, Changed: true}) || trace.pid != pid ||
+				strings.Join(trace.commands, " ") != "BEGIN INSERT UPDATE COMMIT" {
+				t.Fatal("expected one successful write on the same connection")
+			}
+			if tc.name == "cancel" {
+				trace = renameTrace{disconnect: true}
+				got, failure = notes.Rename(ctx, edit)
+				if failure != nil || got != (EditResult{Revision: 2}) || !trace.bounded || trace.rolledBack ||
+					strings.Join(trace.commands, " ") != "BEGIN INSERT SELECT ROLLBACK" || pool.Ping(ctx) != nil {
+					t.Fatal("cleanup failure changed the replay outcome or exhausted the pool")
+				}
+				trace = renameTrace{}
+				got, failure = notes.Rename(ctx, edit)
+				if failure != nil || got != (EditResult{Revision: 2}) || trace.pid == pid || !trace.rolledBack ||
+					strings.Join(trace.commands, " ") != "BEGIN INSERT SELECT ROLLBACK" {
+					t.Fatal("expected a replay on a replacement connection")
+				}
+			}
+			if err := observer.QueryRow(ctx, `SELECT title='after' AND revision=2 AND (SELECT count(*)=1 FROM app.edit WHERE space_id=1 AND note_id=$1)
+    FROM app.note WHERE space_id=1 AND id=$1`, id).Scan(&ok); err != nil || !ok {
+				t.Fatal("expected exactly one durable change")
+			}
+		})
+	}
+}

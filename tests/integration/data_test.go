@@ -83,6 +83,7 @@ func (l *lab) generate(t *testing.T) {
 		t.Fatal("unexpected postgres tooling")
 	}
 	l.compile(t, l.product, l.scratch+"/migrate", "build", "./dev/migrate")
+	l.compile(t, l.product, l.scratch+"/rollback", "test", "-c", "-tags=data", "./services/notes/internal/repository")
 	l.compile(t, l.root, l.scratch+"/case", "test", "-c", "-tags=data", "./tests/integration/probe")
 }
 
@@ -203,7 +204,11 @@ func (l *lab) probe(t *testing.T, name string) {
 
 func (l *lab) startProbe(t *testing.T, name string) string {
 	t.Helper()
-	return l.start(t, "65532:65532", "/case", []string{"--mount", bind(l.scratch+"/case", "/case"),
+	path := l.scratch + "/case"
+	if name == "TestRollback" {
+		path = l.scratch + "/rollback"
+	}
+	return l.start(t, "65532:65532", "/case", []string{"--mount", bind(path, "/case"),
 		"--mount", bind(l.scratch+"/probe", "/run/probe")}, l.runtime, "-test.v", "-test.timeout=45s", "-test.run=^"+name+"$")
 }
 
@@ -214,6 +219,15 @@ func result(t *testing.T, id, name string) {
 	if out != "0" || bytes.Count(logs, []byte("=== RUN   "+name+"\n")) != 1 || bytes.Count(logs, []byte("--- PASS: "+name+" (")) != 1 ||
 		bytes.Contains(logs, []byte("--- SKIP:")) || !bytes.HasSuffix(bytes.TrimSpace(logs), []byte("PASS")) {
 		t.Fatalf("required isolated probe %s failed: %s", name, logs)
+	}
+	required := map[string][]string{
+		"TestRollback": {"panic", "cancel", "stale", "update", "constraint", "serialization", "deadlock", "unknown_statement", "unknown_transaction", "aborted"},
+		"TestStock":    {"last_unit_commit", "last_unit_rollback", "multiple_items"},
+	}
+	for _, sub := range required[name] {
+		if bytes.Count(logs, []byte("--- PASS: "+name+"/"+sub+" (")) != 1 {
+			t.Fatalf("missing required isolated case %s/%s", name, sub)
+		}
 	}
 }
 
@@ -272,6 +286,7 @@ func TestData(t *testing.T) {
 	}
 	t.Run("sessions", func(t *testing.T) { l.probe(t, "TestSessions") })
 	t.Run("stock", func(t *testing.T) { l.probe(t, "TestStock") })
+	t.Run("rollback", func(t *testing.T) { l.probe(t, "TestRollback") })
 	api := l.serve(t)
 	t.Run("readiness", func(t *testing.T) { l.probe(t, "TestReadiness") })
 	second := l.another(t, "8083", false)

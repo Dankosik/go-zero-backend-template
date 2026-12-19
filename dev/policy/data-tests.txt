@@ -5,6 +5,7 @@ TestData/roles
 TestData/sessions
 TestData/readiness
 TestData/stock
+TestData/rollback
 TestData/edits
 TestData/input
 TestData/cancel

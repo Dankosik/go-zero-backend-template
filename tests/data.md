@@ -25,6 +25,8 @@ The [fault probe](integration/probe/disconnect_test.go) forwards opaque TLS byte
 
 The [stock exercise](integration/probe/stock_test.go) checks last-unit commit and rollback, opposite input orders, foreign keys, missing and repeated items, integer overflow and concurrent release. Its schema is disposable. There is no shop dependency in a generated product.
 
+The [single-slot exercise](adoption/testdata/notes/services/notes/internal/repository/rename_test.go) uses the exported repository against PostgreSQL. Observe the actual driver calls and backend IDs during cancellation, panic, a failed last statement, CAS loss, server rejection at commit and a damaged connection. Require a live bounded rollback context, the original committed data on a separate connection and a successful next call. A replay issues no new UPDATE or COMMIT. The injected SQLSTATE tests exercise classification. The socket tests independently exercise actual reply loss.
+
 To disable the new write path stop admitting edits and retain both tables. Preserve authorization and a protected reconciliation route for outstanding operation keys. The previous reader can use the expanded schema. Keep the original application grants and journal until the owner closes the recovery window.
 
 ## Recovery and evidence
