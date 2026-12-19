@@ -27,7 +27,18 @@ func TestAdopt(t *testing.T) {
 	head := strings.TrimSpace(run(t, template, "git", "rev-parse", "HEAD"))
 	newProject := []string{"go", "run", "./dev/generator", "new-project", "example.org/acme", product}
 	run(t, template, newProject...)
-	checkInventory(t, snapshot(t, product))
+	initial := snapshot(t, product)
+	checkInventory(t, initial)
+	if initial["LICENSE"] != run(t, template, "git", "show", head+":LICENSE") {
+		t.Fatal("export changed the committed license")
+	}
+	run(t, product, "go", "mod", "tidy", "-diff")
+	run(t, product, "go", "build", "-mod=readonly", "./...")
+	run(t, product, "go", "test", "-mod=readonly", "-count=1", "./...")
+	rejectInventory(t, product, "no services found")
+	if !maps.Equal(initial, snapshot(t, product)) {
+		t.Fatal("checking a product before its first service changed the export")
+	}
 	nested := filepath.Join(t.TempDir(), "nested")
 	export := exec.CommandContext(t.Context(), "go", "run", "./dev/generator", "new-project", "example.org/nested", nested)
 	export.Dir = product
@@ -37,12 +48,23 @@ func TestAdopt(t *testing.T) {
 	if _, err := os.Lstat(nested); !os.IsNotExist(err) {
 		t.Fatalf("unexpected nested product: %v", err)
 	}
-	run(t, product, "go", "mod", "tidy", "-diff")
 	generate := func(args ...string) {
 		t.Helper()
 		run(t, product, append([]string{"go", "run", "./dev/generator"}, args...)...)
 	}
 	generate("add-service", "b2b", "rpc")
+	if got := run(t, product, "go", "run", "./dev/repo", "list"); got != "b2b/b2b\n" {
+		t.Fatalf("unexpected first target: %q", got)
+	}
+	primary := filepath.Join(product, "services/b2b/cmd/b2b")
+	removed := filepath.Join(filepath.Dir(product), "removed")
+	if err := os.Rename(primary, removed); err != nil {
+		t.Fatal(err)
+	}
+	rejectInventory(t, product, "services/b2b/cmd/b2b: missing primary command")
+	if err := os.Rename(removed, primary); err != nil {
+		t.Fatal(err)
+	}
 	const schema = "api/proto/b2b/v1/b2b.proto"
 	write(t, product, schema, snapshot(t, product)[schema]+"\n")
 	generate("add-service", "calc", "api", "--rpc-client=b2b")
@@ -71,6 +93,9 @@ func TestAdopt(t *testing.T) {
 	}
 	write(t, product, logic, edited)
 	write(t, product, smoke, files[smoke]+"\n")
+	const policy = "dev/policy/exceptions.json"
+	const decision = `[{"owner":"acme","id":"EXAMPLE-2"}]`
+	write(t, product, policy, decision)
 	cmd := exec.CommandContext(t.Context(), newProject[0], newProject[1:]...)
 	cmd.Dir = template
 	before := snapshot(t, product)
@@ -103,9 +128,11 @@ func TestAdopt(t *testing.T) {
 		t.Fatal("RPC method evolution changed editable logic or omitted the new method")
 	}
 	const repeat = "services/solo/internal/logic/repeatlogic.go"
-	if after[logic] != edited || after[smoke] != files[smoke]+"\n" || after[repeat] == "" ||
-		!strings.Contains(after["services/solo/internal/handler/routes.go"], "/v1/repeat") {
-		t.Fatal("extending the API must preserve custom logic and probes and add the new route and logic")
+	if after[policy] != decision {
+		t.Fatal("regeneration changed the product's exception policy")
+	}
+	if after[logic] != edited || after[smoke] != files[smoke]+"\n" || after[repeat] == "" {
+		t.Fatal("extending the API must preserve custom logic and probes and add the new logic")
 	}
 	implementation := strings.Replace(after[repeat], `return nil, errors.New("operation not implemented")`,
 		`if req.Value == nil {
@@ -124,6 +151,15 @@ func TestAdopt(t *testing.T) {
 	run(t, product, "go", "test", "-count=1", "./...")
 	exercise(t, bin)
 	checkSecondaryCommands(t, product, files)
+}
+
+func rejectInventory(t *testing.T, product, diagnostic string) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "go", "run", "./dev/repo", "list", "--json")
+	cmd.Dir = product
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), diagnostic) {
+		t.Fatalf("expected inventory failure %q, got %v\n%s", diagnostic, err, out)
+	}
 }
 
 func checkSecondaryCommands(t *testing.T, product string, files map[string]string) {
@@ -171,8 +207,16 @@ func checkInventory(t *testing.T, files map[string]string) {
 			continue
 		}
 		entry := index.Files[path]
-		if entry.Mode != "100644" || entry.Owner == "" || entry.SHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(content))) {
-			t.Errorf("incorrect distribution entry for %s", path)
+		owner := "shared"
+		switch path {
+		case ".foundation.json":
+			owner = "provenance"
+		case "go.mod", "go.sum", "README.md", "SECURITY.md", "dev/policy/mode", "dev/policy/exceptions.json",
+			".github/renovate.json", ".github/workflows/ci.yml", ".github/workflows/candidate.yml":
+			owner = "product"
+		}
+		if entry.Mode != "100644" || entry.Owner != owner || entry.SHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(content))) {
+			t.Errorf("incorrect distribution entry for %s (expected owner %s): %+v", path, owner, entry)
 		}
 	}
 	for _, name := range []string{
@@ -197,6 +241,9 @@ func checkInventory(t *testing.T, files map[string]string) {
 	}
 	if files["dev/policy/mode"] != "product\n" {
 		t.Error("product policy missing")
+	}
+	if files["dev/policy/exceptions.json"] != "[]\n" {
+		t.Error("new products must start with an empty exception policy")
 	}
 }
 
