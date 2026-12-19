@@ -252,6 +252,18 @@ def check_packages(files, *, smoke=False, lint=True):
         print(f"Finished {' '.join(command)} in {time.monotonic() - start:.1f}s", flush=True)
 
 
+def active_smoke(folder):
+    inputs = json.loads((folder / "inputs.json").read_bytes())
+    revisions = [inputs["tested"]]
+    if inputs["base"]:
+        revisions.insert(0, inputs["base"])
+    paths = subprocess.check_output([
+        "git", "diff-tree", "--root", "--no-commit-id", "-r", "--no-renames", "--diff-filter=AMT",
+        "--name-only", "-z", *revisions, "--", "internal/probe/*.go", "dev/internal/probe/*.go",
+        "services/*/smoke/*.go"])
+    check_packages({os.fsdecode(p) for p in paths.split(b"\0") if p}, smoke=True, lint=False)
+
+
 def scope(folder):
     scratch = Path(ENV["REPO_SCRATCH"])
     selected = json.loads((scratch / "scope.json").read_bytes())
@@ -448,6 +460,8 @@ def main(cmd, *args):
                     "Product guide no longer matches its template")
         require(not any(PROSE.fullmatch(path) for path in files.keys() - {"README.md", "SECURITY.md"}),
                 "A documentation shortcut now overlaps the product inventory")
+    elif cmd == "active-smoke":
+        active_smoke(Path(args[0]))
     elif cmd == "scope":
         scope(Path(args[0]))
     elif cmd == "profile":

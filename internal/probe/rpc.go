@@ -22,7 +22,11 @@ func RPC(t *testing.T, check func(context.Context, grpc.ClientConnInterface)) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("close RPC probe: %v", err)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	health := healthpb.NewHealthClient(conn)
