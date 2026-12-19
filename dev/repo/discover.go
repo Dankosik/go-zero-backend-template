@@ -22,18 +22,19 @@ import (
 )
 
 type inventory struct {
-	Schema  int      `json:"schema"`
-	Tools   []string `json:"tools"`
-	Targets []target `json:"targets"`
-	module  string
+	Schema    int      `json:"schema"`
+	Tools     []string `json:"tools"`
+	Targets   []target `json:"targets"`
+	module    string
+	installed dataSources
 }
 
 type target struct {
-	ID       string   `json:"id"`
-	Package  string   `json:"package"`
-	Kind     string   `json:"kind"`
-	Peers    []string `json:"peers"`
-	postgres bool
+	ID      string   `json:"id"`
+	Package string   `json:"package"`
+	Kind    string   `json:"kind"`
+	Peers   []string `json:"peers"`
+	data    dataSources
 }
 
 func (t target) config() string {
@@ -103,11 +104,11 @@ func (inv *inventory) scanSources() ([]string, map[string]bool, error) {
 	if err := checkIndex(files); err != nil {
 		return nil, nil, err
 	}
-	postgres, err := postgresInstalled(files)
+	inv.installed, err = installedData(files)
 	if err != nil {
 		return nil, nil, err
 	}
-	if postgres {
+	if inv.installed&postgres != 0 {
 		inv.Tools = append(inv.Tools, "dev/migrate")
 	}
 	for _, file := range mains {

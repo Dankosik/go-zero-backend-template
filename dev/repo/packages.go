@@ -48,6 +48,7 @@ type goPackage struct {
 	GoFiles, CgoFiles     []string
 	SFiles, HFiles        []string
 	SysoFiles, EmbedFiles []string
+	data                  dataSources
 }
 
 func (p platform) packages(module, pattern string) ([]goPackage, error) {
@@ -62,6 +63,10 @@ func (p platform) packages(module, pattern string) ([]goPackage, error) {
 		return nil, err
 	}
 	var packages []goPackage
+	imports := make(map[string]dataSources)
+	for _, feature := range dataFeatures {
+		imports[path.Join(module, feature.dir)] = feature.source
+	}
 	dec := jsontext.NewDecoder(bytes.NewReader(data))
 	for {
 		var pkg goPackage
@@ -78,6 +83,13 @@ func (p platform) packages(module, pattern string) ([]goPackage, error) {
 		}
 		if pkg.Module.Replace != nil {
 			return nil, fmt.Errorf("%s: unexpected replacement for %s", pkg.ImportPath, pkg.Module.Path)
+		}
+		pkg.data = imports[pkg.ImportPath]
+		for _, dep := range pkg.Imports {
+			pkg.data |= imports[dep]
+		}
+		if pkg.data != 0 {
+			imports[pkg.ImportPath] = pkg.data
 		}
 		if !pkg.Module.Main {
 			continue
@@ -100,37 +112,34 @@ func (p platform) packages(module, pattern string) ([]goPackage, error) {
 }
 
 func (p platform) check(inv inventory) error {
-	expected := make(map[string]bool)
+	expected := make(map[string]target)
 	for _, tool := range inv.Tools {
-		expected[tool] = true
+		expected[tool] = target{}
 	}
 	for _, t := range inv.Targets {
-		expected[strings.TrimPrefix(t.Package, "./")] = true
+		expected[strings.TrimPrefix(t.Package, "./")] = t
 	}
 	packages, err := p.packages(inv.module, "./...")
 	if err != nil {
 		return err
 	}
-	postgres := make(map[string]bool)
 	for _, pkg := range packages {
-		postgres[pkg.ImportPath] = pkg.Dir == postgresPackage || slices.ContainsFunc(pkg.Imports, func(dep string) bool {
-			return postgres[dep]
-		})
 		if pkg.Name != "main" || len(pkg.GoFiles)+len(pkg.CgoFiles) == 0 {
 			continue
 		}
-		if !expected[pkg.Dir] {
+		t, ok := expected[pkg.Dir]
+		if !ok {
 			return fmt.Errorf("%s: unexpected main package", pkg.Dir)
+		}
+		if t.ID != "" {
+			if err := t.checkDataImports(pkg.data); err != nil {
+				return err
+			}
 		}
 		delete(expected, pkg.Dir)
 	}
 	if len(expected) != 0 {
 		return fmt.Errorf("missing active main package for %s", strings.Join(slices.Sorted(maps.Keys(expected)), ", "))
-	}
-	for _, t := range inv.Targets {
-		if err := t.checkPostgres(postgres[path.Join(inv.module, t.Package)]); err != nil {
-			return err
-		}
 	}
 	return nil
 }
