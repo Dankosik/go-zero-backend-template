@@ -201,8 +201,15 @@ def main(cmd, *args):
     if cmd == "join":
         folder, scratch = Path(args[0]), Path(ENV["REPO_SCRATCH"])
         receipt = scratch / "product"
+        require({f.name for f in receipt.iterdir()} == {"inputs.json", "product.json"}
+                and all(f.is_file() and not f.is_symlink() for f in receipt.iterdir()),
+                "Expected only the scanned inputs and product receipt")
         inputs = json.loads((folder / "inputs.json").read_bytes())
-        require(inputs == revision("hosted") == json.loads((receipt / "inputs.json").read_bytes()),
+        require(inputs == revision("hosted") == json.loads((receipt / "inputs.json").read_bytes())
+                and inputs["mode"] == "template" and inputs["event"] == "workflow_dispatch"
+                and inputs["workflow"] == f'{inputs["repository"]}/.github/workflows/ci.yml@{inputs["ref"]}'
+                and inputs["workflow_sha"] == inputs["tested"] and inputs["attempt"] > 0
+                and inputs["repository_id"] and inputs["run_id"].isdigit(),
                 "Product verification came from a different revision, run or attempt")
         product = json.loads((receipt / "product.json").read_bytes())
         targets = product["targets"]
@@ -211,7 +218,9 @@ def main(cmd, *args):
                 and all(re.fullmatch("[0-9a-f]{40}", t["revision"]) and
                         re.fullmatch("sha256:[0-9a-f]{64}", t["manifest"]) for t in targets)
                 and product["plain"] == dict(network="none", target="meter/meter", probe="TestSmoke")
-                and product["generation"]["platform"] == "linux/amd64",
+                and product["modules"] == ["example.org/measure", "example.net/events"]
+                and product["generation"]["platform"] == "linux/amd64"
+                and product["generation"]["mounts"] == ["product", "scratch"],
                 "Incomplete or stale product verification")
         phases = scratch / "phases"
         require(phases.read_text().splitlines() == ["plain", "source", "contracts", "security", "images"],

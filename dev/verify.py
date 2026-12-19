@@ -102,6 +102,10 @@ def revision(action, base=None):
                 base = None
         elif event == "workflow_dispatch":
             base = payload["inputs"]["base"]
+            if "CI_PART" in ENV:
+                parallel = mode == "template" and payload["inputs"].get("parallel") in ("true", True)
+                require(ENV["CI_PART"] in (("product", "template") if parallel else ("serial",)),
+                        "Unexpected verification part for this dispatch")
         elif event == "schedule":
             require(ENV["GITHUB_REF"] == "refs/heads/main" and ENV["GITHUB_REF_PROTECTED"] == "true",
                     "Nightly verification requires protected main")

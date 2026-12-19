@@ -76,18 +76,30 @@ focused() {
 }
 
 join_product() {
-  local artifact deadline count
+  local artifact deadline state count
   local report=$1 scratch=${REPO_SCRATCH:?}
   artifact="product-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
   export GH_TOKEN=${2:?Missing receipt token}
   deadline=$((SECONDS+2400))
   while true; do
-    count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$artifact" --jq '.total_count')
-    if [[ $count == 1 ]]; then break; fi
-    [[ $count == 0 ]] || { echo 'Ambiguous product receipt' >&2; exit 1; }
-    (( SECONDS < deadline )) || { echo 'Missing product receipt' >&2; exit 1; }
+    state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" |
+      jq -er '[.jobs[] | select(.name == "isolated-product")] |
+        if length == 0 then "absent"
+        elif length != 1 or (.[0].run_attempt | tostring) != env.GITHUB_RUN_ATTEMPT or
+             (.[0].run_id | tostring) != env.GITHUB_RUN_ID or .[0].head_sha != env.GITHUB_SHA
+        then error("Unexpected isolated product job")
+        elif .[0].status == "completed" then .[0].conclusion
+        else "pending" end')
+    case "$state" in
+      success) break ;;
+      pending|absent) ;;
+      *) echo "Isolated product job ended with $state" >&2; exit 1 ;;
+    esac
+    (( SECONDS < deadline )) || { echo "Isolated product job still $state" >&2; exit 1; }
     sleep 10
   done
+  count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$artifact" --jq '.total_count')
+  [[ $count == 1 ]] || { echo 'Missing or ambiguous product receipt' >&2; exit 1; }
   gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$artifact" --dir "$scratch/product"
   unset GH_TOKEN
   python3 -IB dev/verify.py join "$report"

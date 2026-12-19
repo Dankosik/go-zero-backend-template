@@ -66,7 +66,7 @@ if [[ $mode == template ]]; then
 fi
 if [[ $part != serial ]]; then
   [[ $mode == template && ( $part == product || $part == template ) ]]
-  [[ $GITHUB_EVENT_NAME == schedule || $GITHUB_EVENT_NAME == workflow_dispatch ]]
+  [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]
 fi
 timed() {
   local task=$1 start=$SECONDS
