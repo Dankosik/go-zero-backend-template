@@ -28,12 +28,22 @@ finish() {
   trap - EXIT
   if [[ $result != 0 ]]; then
     echo "Verification failed during $phase (exit $result)" >&2
+    case "$action" in
+      hosted) retry='Rerun all jobs for this revision and check the recorded base and head.' ;;
+      candidate) retry="just candidate \"\$TARGET\" \"\$VERSION\" \"\$BASE_SHA\"" ;;
+      change|source) retry="just verify-$action \"\$BASE_SHA\"" ;;
+      pr|contracts) retry="just $action \"\$BASE_SHA\"" ;;
+      images|product) retry="just verify-$action" ;;
+      security|bootstrap) retry="just $action" ;;
+      *) retry='Check the requested phase.' ;;
+    esac
+    printf 'Retry from a clean checkout: %s\n' "$retry" >&2
     if [[ $phase == evidence && -f $report/checks.json ]]; then
       mv "$report/checks.json" "$report/checks.incomplete.json"
     fi
     printf '%s\n' "$phase" >out/failed-phase.txt
     if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
-      echo "Failed during $phase (exit $result)." >>"$GITHUB_STEP_SUMMARY"
+      printf 'Failed during %s (exit %s). %s\n' "$phase" "$result" "$retry" >>"$GITHUB_STEP_SUMMARY"
     fi
   fi
   if [[ -n "$scratch" ]]; then rm -r -- "$scratch"; fi
@@ -101,6 +111,19 @@ documentation() {
   if [[ $mode == template ]]; then template_guides "$bin"; fi
 }
 
+scanned=''
+scan_checkout() {
+  scanned=$(python3 -IB dev/security.py checkout "$report")
+}
+
+scan_source() {
+  if [[ -n $scanned ]]; then
+    python3 -IB dev/security.py source-after-checkout "$scanned" "$report"
+  else
+    python3 -IB dev/security.py source "$report"
+  fi
+}
+
 plain() {
   timed build go build -mod=readonly ./...
   python3 -IB dev/verify.py test "$mode" plain
@@ -145,7 +168,7 @@ if [[ $action == hosted || $action == change ]]; then
   phase=profile
   profile=$(python3 -IB dev/verify.py profile "$report")
   if [[ $part != product ]]; then
-    step secrets python3 -IB dev/security.py checkout "$report"
+    step secrets scan_checkout
     if [[ $profile == integrity ]]; then exit 0; fi
     step documentation documentation
     if [[ $profile == docs ]]; then exit 0; fi
@@ -181,7 +204,7 @@ case "$action" in
     prepare
     case "$action" in
       contracts) go run ./dev/generator check; step contracts python3 -IB dev/contracts.py "$report" ;;
-      security) step security python3 -IB dev/security.py source "$report" ;;
+      security) step security scan_source ;;
       images) step images bash dev/images.sh verify "$report" ;;
       product) [[ $mode == template ]]; step product bash dev/product.sh "$report" ;;
     esac
@@ -209,7 +232,7 @@ phase=audit-tools
 timed audit-tools just audit-tools
 python3 -IB dev/verify.py tools "$report"
 if [[ $mode == template && $part != template ]]; then step product bash dev/product.sh "$report"; fi
-step security python3 -IB dev/security.py source "$report"
+step security scan_source
 step images bash dev/images.sh verify "$report"
 if [[ $part == template ]]; then
   phase=receipt

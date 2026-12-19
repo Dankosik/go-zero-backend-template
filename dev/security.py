@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 
 LINUX = dict(GOOS="linux", GOARCH="amd64", GOAMD64="v1", CGO_ENABLED="0")
 POLICY = Path("dev/policy/exceptions.json")
+SEVERITIES = ("Negligible", "Low", "Medium", "High", "Critical", "Unknown")
 GO_DB = "https://vuln.go.dev/vulndb.zip"
 OSV_DB = "https://osv-vulnerabilities.storage.googleapis.com/Go/all.zip"
 
@@ -35,8 +36,14 @@ def digest(path):
         return "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def unique(pairs):
+    data = dict(pairs)
+    require(len(data) == len(pairs), "duplicate JSON key")
+    return data
+
+
 def read(path):
-    return json.loads(path.read_bytes())
+    return json.loads(path.read_bytes(), object_pairs_hook=unique)
 
 
 def write(path, data):
@@ -58,8 +65,11 @@ def command(*args, env=None, exits=(0,)):
     if args[0] in ("syft", "grype"):
         config = Path(os.environ["REPO_SCRATCH"], "scanner.yaml")
         args = (args[0], "--config", config, *args[1:])
-    process = subprocess.run(args, env=os.environ | (env or {}), check=False,
-                             capture_output=True, timeout=600, stdin=subprocess.DEVNULL)
+    try:
+        process = subprocess.run(args, env=os.environ | (env or {}), check=False,
+                                 capture_output=True, timeout=600, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SystemExit(f"security blocked: {args[0]} {type(exc).__name__}") from None
     require(process.returncode in exits,
             f"{args[0]} exited {process.returncode}, retry from a clean checkout")
     return process
@@ -80,13 +90,14 @@ def source_material(tested):
 
 
 def exceptions(data):
-    entries = json.loads(data)
+    entries = json.loads(data, object_pairs_hook=unique)
     require(isinstance(entries, list), "expected an array of exceptions")
     for item in entries:
         fields = {"id", "aliases", "component", "version", "target", "platform", "subject",
                   "scanner", "severity", "owner", "exposure", "reason", "mitigation",
                   "issue", "approver", "approved", "expires"}
         require(item.keys() == fields and isinstance(item["aliases"], list) and
+                item["severity"] in SEVERITIES and
                 all(isinstance(item[key], str) and item[key].strip() for key in fields - {"aliases"})
                 and re.fullmatch("sha256:[0-9a-f]{64}", item["subject"])
                 and item["issue"].startswith("https://"), "invalid exception scope or owner")
@@ -122,7 +133,7 @@ def secrets(scope, directory, history=None, archives=False):
         process = command("gitleaks", *options, "--no-banner", "--redact", "--ignore-gitleaks-allow",
                           "--config", config, "--gitleaks-ignore-path", ignore, "--report-format",
                           "json", "--report-path", "-", directory, exits=(0, 1))
-        leaks = json.loads(process.stdout)
+        leaks = json.loads(process.stdout, object_pairs_hook=unique)
         require(isinstance(leaks, list), "invalid Gitleaks response")
         for leak in leaks:
             rule = leak["RuleID"]
@@ -169,7 +180,7 @@ def go_database(scratch):
 
 
 def events(text):
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(object_pairs_hook=unique)
     pos = 0
     while pos < len(text):
         entry, pos = decoder.raw_decode(text, pos)
@@ -245,7 +256,7 @@ def osv(report, scratch):
                      "--all-packages", "--all-vulns", "--format=json", "--config", config, *args,
                      env={"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": str(cache)}, exits=(0, 1))
     report["manifests"] = {}
-    for item in json.loads(result.stdout)["results"]:
+    for item in json.loads(result.stdout, object_pairs_hook=unique)["results"]:
         path = Path(item["source"]["path"]).resolve()
         name = manifests.pop(path)
         mod = json.loads(output("go", "mod", "edit", "-json", path))
@@ -264,7 +275,7 @@ def osv(report, scratch):
     require(not manifests and (not result.returncode or report["findings"]), "incomplete OSV scan")
 
 
-def scan_checkout(folder, revision):
+def scan_checkout(folder, revision, previous=None):
     inputs = read(folder / "inputs.json")
     tested, base, head = inputs["tested"], inputs["base"], inputs.get("head")
     require(tested == revision
@@ -275,13 +286,19 @@ def scan_checkout(folder, revision):
     history = f"{base}..{head or tested}" if base else tested
     require(output("git", "rev-list", "--count", history) != "0", "empty commit range")
     require(not Path(".gitleaksignore").exists(), "unexpected local Gitleaks exclusions")
-    secrets("commits", ".", history)
+    identity = hashlib.sha256(json.dumps([os.environ.get("REPO_SCRATCH"), inputs, history],
+                                         sort_keys=True).encode()).hexdigest()
+    if previous is None:
+        secrets("commits", ".", history)
+    else:
+        require(os.environ.get("REPO_SCRATCH") and previous == identity,
+                "checkout scan belongs to a different attempt or history")
     secrets("checkout", ".")
-    return history
+    return history, identity
 
 
-def source(report, folder, scratch):
-    history = scan_checkout(folder, report["tested"])
+def source(report, folder, scratch, previous):
+    history, _ = scan_checkout(folder, report["tested"], previous)
     command("go", "run", "./dev/generator", "verify-tools", "govulncheck")
     report.update(history=history, go_db=go_database(scratch), notices={})
     osv(report, scratch)
@@ -291,7 +308,8 @@ def source(report, folder, scratch):
     for tool in plan["tools"]:
         go_scan(report, scratch, tool, "./" + tool, native, tests=True)
     go_scan(report, scratch, "dev/tools", "tool", native)
-    for name in ("goctl", "protoc-gen-go", "protoc-gen-go-grpc"):
+    generators = ("goctl", "protoc-gen-go", "protoc-gen-go-grpc")
+    for name in generators:
         go_scan(report, scratch, name, shutil.which(name), native, binary=True)
     for target in plan["targets"]:
         name, package = target["id"], target["package"]
@@ -305,6 +323,11 @@ def source(report, folder, scratch):
         files = [p for p in destination.rglob("*") if p.is_file()]
         require(files and not any(p.is_symlink() for p in files), "incomplete license notices")
         report["notices"][name] = dict(files=len(files), non_go_review=libraries)
+    targets = [t["id"] for t in plan["targets"]]
+    required = Counter(("source", t) for t in plan["tools"] + ["dev/tools"] + targets)
+    required.update(("binary", t) for t in generators)
+    require(Counter((s["mode"], s["target"]) for s in report["go"]) == required
+            and len(targets) == len(report["notices"]), "incomplete source scans or notices")
 
 
 def layer_scan(folder, report, name):
@@ -419,7 +442,7 @@ def grype_database(scratch):
 def grype(report, scratch, native, reference, name):
     env, snapshot = grype_database(scratch)
     result = json.loads(output("grype", "sbom:" + str(native), "-o", "json",
-                               env=env | dict(GRYPE_DB_AUTO_UPDATE="false")))
+                               env=env | dict(GRYPE_DB_AUTO_UPDATE="false")), object_pairs_hook=unique)
     db = result["descriptor"]["db"]
     status = db["status"]
     source = urlsplit(status["from"])
@@ -441,6 +464,7 @@ def grype(report, scratch, native, reference, name):
     for match in result["matches"]:
         artifact, vuln = match["artifact"], match["vulnerability"]
         severity = vuln["severity"]
+        require(severity in SEVERITIES, "unrecognized Grype severity")
         related = match["relatedVulnerabilities"] or []
         exploited = any(v.get("knownExploited") for v in [vuln, *related])
         finding(report, scanner="grype", target=name, platform="linux/amd64", subject=report["grype_subject"],
@@ -466,6 +490,9 @@ def image(report, folder, scratch, reference):
 def main(action, *args):
     os.umask(0o077)
     os.environ.update(GOENV="off", GOWORK="off", GOTOOLCHAIN="local", GOFLAGS="")
+    previous = None
+    if action == "source-after-checkout" and len(args) == 2:
+        previous, action, args = args[0], "source", args[1:]
     require((action in ("source", "reports", "checkout", "database") and len(args) == 1) or
             (action == "image" and len(args) == 2), "expected source, reports, checkout or image REF")
     folder = Path(args[-1])
@@ -479,7 +506,8 @@ def main(action, *args):
         secrets("evidence", folder, archives=True)
         return
     if action == "checkout":
-        scan_checkout(folder, output("git", "rev-parse", "HEAD"))
+        _, identity = scan_checkout(folder, output("git", "rev-parse", "HEAD"))
+        print(identity)
         return
     scratch = Path(os.environ["REPO_SCRATCH"]).resolve()
     if action == "database":
@@ -503,7 +531,7 @@ def main(action, *args):
         require(licenses["Main"]["Path"] == "github.com/google/go-licenses/v2"
                 and licenses["Main"]["Version"] == "v2.0.1", "unexpected go-licenses build")
         report["versions"].update({"osv-scanner": pins["osv-scanner"], "go-licenses": "2.0.1"})
-        source(report, folder, scratch)
+        source(report, folder, scratch, previous)
     else:
         report["versions"].update(syft=pins["syft"], grype=pins["grype"])
         image(report, folder, scratch, args[0])

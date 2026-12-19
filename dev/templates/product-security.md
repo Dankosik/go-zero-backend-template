@@ -6,6 +6,8 @@ Use the product owner's private channel for security issues. If no channel is li
 
 The default services are for isolated local use. Review authentication, transport protection and operations before exposing a service. Keep credentials outside Git, build contexts and verification artifacts.
 
+Run `just security` on a clean revision after installing the verification tools. It scans history and the working checkout. A single PR invocation can reuse its own check of the identical commit range while rescanning the mutable checkout. Repeat a failed check from the original revision. Scanner failures and secrets cannot be waived. Keep scanner diagnostics and proxy credentials out of shared reports.
+
 ## Risk acceptance
 
 The product security owner is responsible for [scanner exceptions](dev/policy/exceptions.json). New products start with an empty array (`[]`). Configure repository protections to require independent approval of policy changes. An approver name in JSON cannot enforce review.

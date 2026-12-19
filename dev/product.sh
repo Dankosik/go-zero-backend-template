@@ -57,7 +57,7 @@ focused() {
   esac
   if selected contracts; then step contracts python3 -IB dev/contracts.py "$report"; fi
   if selected dependencies || selected images; then step audit-tools just audit-tools; fi
-  if selected dependencies; then step security python3 -IB dev/security.py source "$report"; fi
+  if selected dependencies; then step security scan_source; fi
   if selected export; then consumer='export'; fi
   if selected worker; then
     if [[ -n $consumer ]]; then

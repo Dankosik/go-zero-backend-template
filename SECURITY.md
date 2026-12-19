@@ -19,6 +19,10 @@ The adopting team owns its domain names, secrets, registry, issuer, policies, is
 
 ## Repository checks
 
+The driver scans the immutable commit range once within a single invocation. It keeps the identity of the checked inputs, range and scratch directory in shell memory until the source audit. A changed identity blocks the audit. Each phase still scans the working directory, and image layers, configuration and reports have their own checks. A standalone `just security` always scans history and the checkout. Never reuse a previous result to skip a new attempt.
+
+On failure use the phase and the command printed by the driver. Set `BASE_SHA` to the original full ancestor. A hosted PR uses its event base and contributor head for the history scan, while a local comparison ends at the tested commit. Rerun the whole hosted attempt to reproduce its range. Avoid sharing raw scanner output, private paths or proxy settings. Restore the earlier driver and scanner together to repeat every scan if the identity cannot be established.
+
 Focused PRs scan changed dependencies and image build inputs. Changes confined to mounted configuration, Compose or smoke tests exercise runtime behavior without registry transfer or release scans. The runtime result cannot authorize publication. A verification runner may prepare a fresh Grype snapshot once and copy it to isolated scan directories. Validate the original sync time, database identity and age on every scan. Never restore the snapshot across runs. Only protected main full runs seed public compilation and BuildKit caches. Do not include private material in intermediate layers. Cold adoption and release workflows stay independent of these caches.
 
 Every PR profile and main push checks history and the checkout for secrets. Dependency, license and image checks belong to full verification and candidate preparation. The nightly workflow covers changed main revisions and the weekly refresh also checks unchanged source. Inspect the [profile and status](.github/workflows/README.md#profiles) before interpreting a successful result.
