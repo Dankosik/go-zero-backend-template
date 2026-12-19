@@ -200,7 +200,7 @@ plain
 if [[ $scope == export ]]; then exit 0; fi
 mise trust
 mise install --locked
-paths=$(mise bin-paths | paste -sd: -)
+paths=$(python3 -IB dev/verify.py tool-path)
 export PATH="$paths:$PATH"
 if [[ $scope == full ]]; then
   just bootstrap

@@ -8,7 +8,7 @@ if [[ $action == hosted ]]; then part=${CI_PART:-serial}; fi
 receipt_token=${GH_TOKEN:-}
 unset GH_TOKEN
 export GOTOOLCHAIN=local GOWORK=off GOENV=off GOFLAGS='' PYTHONDONTWRITEBYTECODE=1
-tool_paths=$(mise bin-paths | paste -sd: -)
+tool_paths=$(python3 -IB dev/verify.py tool-path)
 export PATH="$PWD/.tools/bin:$tool_paths:$PATH"
 if [[ $action == candidate ]]; then
   export REPO_CANDIDATE_ID=${3:?missing target} REPO_CANDIDATE_VERSION=${4:?missing version}
@@ -85,19 +85,13 @@ step() {
 }
 
 documentation() {
-  local baseline archive bin
+  local baseline bin version
   baseline=$(jq -r '.base // empty' "$report/inputs.json")
   if [[ -n "$baseline" ]]; then git diff --check "$baseline" HEAD -- '*.md'; fi
-  bin=lychee
-  if [[ $action == hosted ]]; then
-    archive=lychee-x86_64-unknown-linux-gnu
-    curl -fsSL --retry 2 --max-time 120 --proto '=https' --proto-redir '=https' \
-      -o "$scratch/links.tgz" "https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/$archive.tar.gz"
-    echo "1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a  $scratch/links.tgz" | sha256sum -c
-    tar -xzf "$scratch/links.tgz" -C "$scratch" "$archive/lychee"
-    bin="$scratch/$archive/lychee"
-  fi
-  [[ $("$bin" --version) == 'lychee 0.24.2'* ]] || { echo 'Install Lychee 0.24.2' >&2; exit 1; }
+  bin=$(mise which lychee)
+  version=$(mise current lychee)
+  [[ $bin -ef $(command -v lychee) && $("$bin" --version) == "lychee $version" ]] ||
+    { echo 'Run mise install --locked lychee and check PATH' >&2; exit 1; }
   git ls-files -z '*.md' ':!dev/templates/*' | xargs -0 "$bin" --offline --include-fragments --no-progress --
   if [[ $mode == template ]]; then
     go run ./dev/generator new-project example.org/links "$scratch/links"

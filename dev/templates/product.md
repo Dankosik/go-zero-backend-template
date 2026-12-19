@@ -73,6 +73,8 @@ If generation reports a missing `services/NAME/service.profile`, restore that pr
 
 Run `just --list` for the grouped commands. `just generate` checks the tools needed by the project's profiles before rendering. `just verify-tools` checks the full generator set. For image and smoke commands add the locked jq. Before repository verification run `mise install --locked` and put the directories from `mise bin-paths` on PATH. Use `just doctor` for the core setup or `just doctor image` for Docker and jq.
 
+Use `mise lock --check --platform linux-x64,macos-arm64` to check the platform records after updating the tool list. Keep required private proxy settings in the local environment and out of shared logs.
+
 Use `just test solo` while editing. Run `just verify-change BASE_SHA` on a clean commit with Lychee 0.24.2 installed to reproduce the PR checks. Product PRs receive full verification. Keep the strict `repository-required` status. Main pushes check history and secrets. After enabling protection run Repository manually on main with a distinct known ancestor to seed nightly full verification. Repeat if run history expires. A failed full check blocks candidate preparation until the repair passes.
 
 Review the initial file inventory in `.foundation-files.json`. Its hashes describe the files as delivered before product edits. The module and source commit are in `.foundation.json`. Service contracts and generated hashes live in the service tree. Update the editable black-box checks in `services/<service>/smoke/<command>` as public behavior changes. Run `just build solo` to produce `out/bin/solo/solo/app`.

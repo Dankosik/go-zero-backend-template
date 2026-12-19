@@ -8,6 +8,8 @@ Start with the [first request](../../README.md#first-request). Go 1.27.5, Git an
 
 For a standalone API use the [short product setup](../../README.md#create-a-product). Workers can start with `go run ./dev/generator add-service pulse worker`. For this template, RPC generation or `just check`, review the tool list and use the full generator set.
 
+The full installation below includes Lychee for offline link and fragment checks. Install only `go just protoc buf` with `mise install --locked go just protoc buf` for generation. Keep an organization's required Go proxy settings in the process environment for isolated builds. Do not copy private endpoints or credentials into the repository or verification logs.
+
 ```sh
 mise trust
 mise install --locked go just protoc buf

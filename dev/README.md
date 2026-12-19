@@ -6,6 +6,8 @@ Use Just for developer tasks and mise for pinned tools. Compose [goctl API gener
 
 ## Installed foundation
 
+Install the generation tools with `mise install --locked go just protoc buf` after reviewing and trusting the checkout. The full `mise install --locked` also installs Lychee for documentation checks. CI and release diagnostics validate the tool list, HTTPS sources and complete checksums for both supported platforms before constructing PATH. Run `mise lock --check --platform linux-x64,macos-arm64` after a pin update. Compare actual executable paths and hashes with `just doctor release` after installing the audit tools.
+
 The [Just recipes](../justfile) call the [Go command](generator/main.go). Run from the repository root with a trusted checkout. The generator treats contract sources and installed tools as trusted build inputs. There is one runtime Go module.
 
 | Input | Pin and evidence |

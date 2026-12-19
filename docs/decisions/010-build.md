@@ -4,6 +4,8 @@
 
 ## Decision
 
+**Locked link checker, 20 December 2026.** Install Lychee through the same two-platform mise lock as other verification tools. Keep the generation-only installation independent. Verify the tool inventory, archive sources and digests before using the locked paths. File hashes in the report identify installed executables separately from download checksums. Revert the lock, installer and verifier together if a supported platform loses a verified archive.
+
 **Focused Docker checks, 16 December 2026.** The [shared Dockerfile run](https://github.com/Dankosik/go-zero-backend-template/actions/runs/49809416388) spent 230 seconds on the independent worker path and 186 seconds on template images. Runtime probes took 29 seconds combined. Keep the probes and separate the costs of independent installation and transfer from mounted configuration checks. The [CI profile rules](../../.github/workflows/README.md#docker-checks) own selection and cache recovery.
 
 Use one disposable builder for focused template and worker images with separate contexts. A generated worker in the guide export establishes runtime behavior. It cannot prove cold installation. Check the latter on generator edits and full runs. Revert to full verification if a narrow check misses an image, peer, drain or startup failure. Keep the full verifier and candidate build independent of focused cache imports.

@@ -46,7 +46,7 @@ Focused jobs can restore public BuildKit layers from protected main. Each platfo
 
 The cache carries its source revision. A focused batch can reuse that ancestor's commit time as `SOURCE_DATE_EPOCH` to avoid invalidating build steps on a configuration-only edit. Keep the revision label bound to the checkout under test. Missing indexes or unrelated history use a fresh build. Full verification and release candidates always use the tested commit's timestamp.
 
-Read the reason, tested revision, phases and first failure in the job summary. Reproduce the selection with `just verify-change BASE_SHA` on a clean tested checkout with Lychee 0.24.2. Use `just pr BASE_SHA` for the complete build and release checks. No PR output can authorize a release.
+Read the reason, tested revision, phases and first failure in the job summary. Reproduce the selection with `just verify-change BASE_SHA` on a clean tested checkout after `mise install --locked`. The same lock supplies Lychee locally and in the workflow. Use `just pr BASE_SHA` for the complete build and release checks. No PR output can authorize a release.
 
 ## Background verification and recovery
 

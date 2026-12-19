@@ -3,6 +3,10 @@ set -euo pipefail
 
 export GOWORK=off GOTOOLCHAIN=local GOENV=off GOFLAGS=''
 root=$PWD
+if [[ $1 == release ]]; then
+  paths=$(python3 -IB dev/verify.py tool-path)
+  export PATH="$root/.tools/bin:$paths:$PATH"
+fi
 go_version=$(awk '$1 == "go" {print $2}' go.mod)
 [[ $(go env GOVERSION) == "go$go_version" ]] || { echo "Use Go $go_version" >&2; exit 1; }
 
@@ -59,10 +63,6 @@ case "$1" in
     CGO_ENABLED=0 go install -tags 'containers_image_openpgp exclude_graphdriver_btrfs exclude_graphdriver_devicemapper' go.podman.io/skopeo/cmd/skopeo@v1.25.2
     ;;
   core|image|release)
-    if [[ $1 == release ]]; then
-      paths=$(mise bin-paths | paste -sd: -)
-      export PATH="$PWD/.tools/bin:$paths:$PATH"
-    fi
     go version
     git --version
     just --version

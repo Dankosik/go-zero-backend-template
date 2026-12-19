@@ -290,19 +290,29 @@ def scope(folder):
         print("Selected images " + " ".join(sorted(wanted)), flush=True)
 
 
-def tools():
+def locked_tools():
     pins = tomllib.loads(Path("mise.toml").read_text())["tools"]
     locked = tomllib.loads(Path("mise.lock").read_text())["tools"]
-    require(pins.keys() == locked.keys(), "mise.lock differs from the declared tools")
-    versions = {}
+    expected = {"go", "just", "protoc", "buf", "golangci-lint", "actionlint", "shellcheck", "zizmor",
+                "gitleaks", "osv-scanner", "syft", "grype", "cosign", "jq", "lychee"}
+    require(pins.keys() == locked.keys() == expected, "Unexpected tool set in mise.toml or mise.lock")
     for name, version in pins.items():
         entry, = locked[name]
         require(entry["version"] == version, f"mise.lock does not pin {name}")
         for platform in ("linux-x64", "macos-arm64"):
-            record = entry["platforms." + platform]
-            require(record["url"].startswith("https://") and
-                    re.fullmatch(r"sha(256|512):[0-9a-f]+", record["checksum"]),
+            record = entry.get("platforms." + platform, {})
+            require(record.get("url", "").startswith("https://") and
+                    record.get("url_api", "https://").startswith("https://") and
+                    re.fullmatch(r"sha256:[0-9a-f]{64}|sha512:[0-9a-f]{128}", record.get("checksum", "")),
                     f"Unverified installation source for {name} on {platform}")
+    output("mise", "lock", "--check", "--platform", "linux-x64,macos-arm64")
+    return pins
+
+
+def tools():
+    pins = locked_tools()
+    versions = {}
+    for name, version in pins.items():
         exe = shutil.which(name)
         require(exe and Path(exe).samefile(output("mise", "which", name)),
                 f"Unexpected {name} on PATH, use the locked mise tools")
@@ -482,6 +492,11 @@ def main(cmd, *args):
         print(name)
     elif cmd == "inputs":
         write(Path(args[0], "inputs.json"), revision(args[1], args[2] or None))
+    elif cmd == "tool-path":
+        locked_tools()
+        paths = output("mise", "bin-paths").splitlines()
+        require(paths and all(Path(p).is_absolute() for p in paths), "Expected absolute mise tool directories")
+        print(os.pathsep.join(paths))
     elif cmd == "tools":
         if args:
             write(Path(args[0], "tools.json"), tools())
