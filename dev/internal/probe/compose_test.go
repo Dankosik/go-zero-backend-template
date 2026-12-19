@@ -120,8 +120,8 @@ func (g group) cleanup(t *testing.T) {
 	g.ensureUnused(t)
 }
 
-func (g group) args(network string) []string {
-	return []string{"run", "--platform", g.App.Platform, "--pull=never", "--network=" + network,
+func (g group) args(action, network string) []string {
+	return []string{action, "--platform", g.App.Platform, "--pull=never", "--network=" + network,
 		"--label", ownerLabel + g.Owner, "--label", "dev.smoke.project=" + g.Project,
 		"--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
 		"--cpus=1", "--memory=256m", "--pids-limit=128"}
@@ -134,7 +134,7 @@ func mount(source, target string) string {
 func (g *group) startPeer(t *testing.T, appID string) string {
 	network := "container:" + appID
 	t.Logf("%s uses %s", g.Peer.ID, g.Peer.File)
-	args := append(g.args(network), "-d", "--label", "dev.smoke.role=peer", "--mount", mount(g.Peer.File, configPath), g.Peer.Ref)
+	args := append(g.args("run", network), "-d", "--label", "dev.smoke.role=peer", "--mount", mount(g.Peer.File, configPath), g.Peer.Ref)
 	id := docker(t, args...)
 	g.PeerContainer = id
 	g.inspect(t, id, *g.Peer, network)

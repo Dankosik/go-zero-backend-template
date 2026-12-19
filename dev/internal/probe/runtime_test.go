@@ -42,13 +42,14 @@ func checkLogs(t *testing.T, id string) {
 	}
 }
 
-func workerLogs(t *testing.T, id, mode string, interval time.Duration) string {
+func workerLogs(ctx context.Context, t *testing.T, id, mode string, interval time.Duration) string {
 	if mode == "stopped" {
 		return docker(t, "logs", id)
 	}
 	start := time.Now().UTC().Format(time.RFC3339Nano)
 	deadline := time.Now().Add(2*interval + 5*time.Second)
 	for {
+		require(t, ctx.Err())
 		logs := docker(t, "logs", "--since", start, id)
 		if strings.Count(logs, "worker tick") >= 2 {
 			return logs
@@ -61,7 +62,6 @@ func workerLogs(t *testing.T, id, mode string, interval time.Duration) string {
 }
 
 func create(t *testing.T, args []string) string {
-	args[0] = "create"
 	id := docker(t, args...)
 	if !validDigest.MatchString("sha256:" + id) {
 		t.Fatal("expected a full container ID")
@@ -75,13 +75,20 @@ func (g group) probe(ctx context.Context, t *testing.T, bin, id, mode string) {
 	var logs string
 	if g.App.Kind == "worker" {
 		network = "none"
-		logs = workerLogs(t, id, mode, time.Duration(g.App.Interval)*time.Millisecond)
+		logs = workerLogs(ctx, t, id, mode, time.Duration(g.App.Interval)*time.Millisecond)
 	}
-	args := append(g.args(network), "-i", "--mount", mount(bin, "/probe"), "--entrypoint", "/probe",
+	args := append(g.args("create", network), "--rm", "-i", "--label", "dev.smoke.role=probe",
+		"--mount", mount(bin, "/probe"), "--entrypoint", "/probe",
 		"-e", "SMOKE_MODE="+mode, "-e", "SMOKE_ADDR="+g.App.Listen, "-e", "SMOKE_PEER="+g.App.Peer,
 		g.App.Ref, "-test.v", "-test.run=^TestSmoke$", "-test.timeout=20s")
 	probeID := create(t, args)
-	defer docker(t, "rm", "-f", probeID)
+	t.Logf("probe %s for %s owner %s", probeID, g.Project, g.Owner)
+	defer func() {
+		if t.Failed() && docker(t, "ps", "-aq", "--no-trunc", "--filter", "id="+probeID,
+			"--filter", "label="+ownerLabel+g.Owner, "--filter", "label=dev.smoke.project="+g.Project) == probeID {
+			docker(t, "rm", "-f", probeID)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "docker", "start", "-ai", probeID)
@@ -141,7 +148,7 @@ func (g group) invalidStartup(ctx context.Context, t *testing.T) {
 	private := filepath.Join(dir, "private.yaml")
 	require(t, os.WriteFile(private, read(t, g.App.File), 0000))
 	check := func(file string) {
-		args := g.args("none")
+		args := append(g.args("create", "none"), "--label", "dev.smoke.role=startup")
 		if file != "" {
 			args = append(args, "--mount", mount(file, configPath))
 		}
