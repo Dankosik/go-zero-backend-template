@@ -239,9 +239,17 @@ def check_packages(files, *, smoke=False, lint=True):
     packages = sorted({"./" + str(Path(path).parent) for path in files})
     template = "".join("{{range ." + field + "}}{{$.Dir}}/{{.}}{{\"\\n\"}}{{end}}"
                        for field in ("GoFiles", "TestGoFiles", "XTestGoFiles"))
-    included = output("go", "list", "-mod=readonly", *flags, "-f", template, *packages)
-    missing = files - {os.path.relpath(Path(f).resolve(strict=True)) for f in included.splitlines() if f}
-    require(not missing, f"Changed Go files are inactive: {sorted(missing)}")
+    builds = [(files, ENV)]
+    if smoke:
+        probes = {p for p in files if not p.startswith("dev/internal/probe/")}
+        if probes:
+            builds.append((probes, ENV | dict(GOOS="linux", GOARCH="amd64", GOAMD64="v1", CGO_ENABLED="0")))
+    for changed, env in builds:
+        dirs = sorted({"./" + str(Path(path).parent) for path in changed})
+        included = subprocess.check_output(["go", "list", "-mod=readonly", *flags, "-f", template, *dirs],
+                                           env=env, text=True)
+        missing = changed - {os.path.relpath(Path(f).resolve(strict=True)) for f in included.splitlines() if f}
+        require(not missing, f"Changed Go files are inactive: {sorted(missing)}")
     if not lint:
         return
     print("Checking " + " ".join(packages), flush=True)

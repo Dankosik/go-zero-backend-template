@@ -22,6 +22,8 @@ A smoke-only edit must still pass the ordinary, foundation and smoke import boun
 
 Check a changed probe both alone and with a workflow edit. Full source verification compares the tested tree with its base and requires changed files in the service, shared and container probe directories to participate in the smoke build. On a root commit it checks the whole probe tree. It runs vet and lint separately for ordinary, foundation and smoke builds. An ignored `os.Stat` result in a file guarded by `smoke && !foundation` must fail smoke lint even when the other two builds pass. Repeat with `golangci-lint run --timeout=6m --build-tags=smoke ./...` on the tested checkout.
 
+Service probes and shared helpers must also participate in the static Linux amd64 smoke build with CGO disabled. A file guarded by `smoke && cgo` can participate in native lint and disappear from the executable probe. The host-side container driver only has to be active on the host.
+
 Identify the tested commit, base, run and attempt from the CI report. Use a disposable checkout of that commit, including the original merge commit for a PR. Verify both parents before repeating the comparison. An unavailable merge ref cannot be reconstructed by checking out the contributor head alone.
 
 Run `just verify-source BASE_SHA` for the source and contract stages. Use `just audit-tools` before the stand-alone `just security` and `just verify-images` commands. Use `just smoke S/C` for interactive debugging of one group. For the entire gate use `just pr BASE_SHA`. Each separate run creates a new report. A successful focused check cannot fill in a failed full run.
