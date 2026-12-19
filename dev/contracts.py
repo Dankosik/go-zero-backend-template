@@ -149,6 +149,8 @@ def main(folder):
         require(len(git("rev-list", "--parents", "-n1", "HEAD").split()) == 1,
                 "Only a root commit can bootstrap contracts")
     old, new = snapshot(inputs["base"]), snapshot(inputs["tested"])
+    if inputs["base"] is not None:
+        git("merge-base", "--is-ancestor", inputs["base"], inputs["tested"])
     report.update(check_targets(plan, old, new))
     report["rpc"] = check_proto(*(contracts(files, "api/proto/", ".proto") for files in (old, new)))
     report["http"] = check_http(*(contracts(files, "api/http/", ".api") for files in (old, new)))

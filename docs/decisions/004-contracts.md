@@ -4,6 +4,8 @@
 
 ## Decision
 
+**Schema verification, 20 December 2026.** Require the same STANDARD lint without comment exemptions in development and in the committed-tree check. Keep an independent FILE policy for the ancestor comparison so edits to the checkout configuration cannot waive compatibility. Validate Git success before interpreting an empty status after each render. Revert the local settings and generation checks together while retaining the independent policy.
+
 Use go-zero API definitions for HTTP. Generate Swagger 2, convert it to OpenAPI 3.0.3 and add only semantics missing from the source language. Use Protobuf for RPC and typed, versioned binary events. Buf owns shared wire generation and compatibility checks. Use goctl for service scaffolding. Keep generated and editable paths separate.
 
 Verify actual mounted behavior and old consumers independently of generated diffs. The [contract register](../technology.md#contracts-and-trust) records tools, security boundaries and evidence. A login token alone does not grant API access. Each service authorizes its own action, including replay.
