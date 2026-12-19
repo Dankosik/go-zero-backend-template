@@ -2,7 +2,10 @@ package main_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"debug/buildinfo"
+	"debug/elf"
+	"encoding/binary"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
@@ -256,6 +259,7 @@ func TestRepositoryCLI(t *testing.T) {
 		reject(t, cli, "ledger", "build", "ledger")
 	})
 	testImagePlans(t, cli)
+	t.Run("inspect", func(t *testing.T) { testInspect(t, cli) })
 	testInvalidInventory(t, cli)
 }
 
@@ -358,6 +362,114 @@ func testImagePlans(t *testing.T, cli string) {
 			services(t)
 			write(t, "plan.json", tc.data)
 			rejectBatch(t, cli, tc.diagnostic, "--focus", "plan.json")
+		})
+	}
+}
+
+func testInspect(t *testing.T, cli string) {
+	newModule(t)
+	const pkg = "services/atlas/cmd/worker"
+	write(t, pkg+"/entry.go", program)
+	t.Setenv("GOFLAGS", "")
+	t.Setenv("GOOS", "linux")
+	t.Setenv("GOARCH", "amd64")
+	t.Setenv("GOAMD64", "v1")
+	t.Setenv("CGO_ENABLED", "0")
+	output(t, "go", "build", "-mod=readonly", "-trimpath", "-o", "image/app", "./"+pkg)
+	app, err := os.ReadFile("image/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"inspect", "fixture.invalid/app", "atlas/worker", "image"}
+	t.Run("caBundle", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		write(t, "image/app", string(app))
+		reject(t, cli, "ca.crt", args...)
+		write(t, "image/ca.crt", "")
+		reject(t, cli, "nonempty regular file for ca.crt", args...)
+		if err := os.Remove("image/ca.crt"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("app", "image/ca.crt"); err != nil {
+			t.Fatal(err)
+		}
+		reject(t, cli, "nonempty regular file for ca.crt", args...)
+	})
+	write(t, "image/ca.crt", "bundle")
+	t.Run("metadata", func(t *testing.T) {
+		version := output(t, "go", "version", "-m", "-json", "image/app")
+		want := jsontext.Value(fmt.Sprintf(`{"BuildInfo":%s,"SHA256":"%x"}`, version, sha256.Sum256(app)))
+		got := jsontext.Value(output(t, cli, args...))
+		if got.Canonicalize() != nil || want.Canonicalize() != nil || !bytes.Equal(got, want) {
+			t.Errorf("inspect = %s, want %s", got, want)
+		}
+		write(t, "out/linux/atlas/worker/app", "stale")
+		again := jsontext.Value(output(t, cli, args...))
+		if again.Canonicalize() != nil || !bytes.Equal(again, want) {
+			t.Errorf("inspect with stale direct build = %s, want %s", again, want)
+		}
+	})
+	t.Run("identity", func(t *testing.T) {
+		reject(t, cli, "unexpected Go module", "inspect", "fixture.invalid/app/", "atlas/worker", "image")
+		reject(t, cli, "unexpected Go module", "inspect", "fixture.invalid/app", "ledger/worker", "image")
+		reject(t, cli, "invalid image target", "inspect", "fixture.invalid/app", "atlas/./worker", "image")
+	})
+	rejectApp := func(t *testing.T, data []byte, diagnostic string) {
+		t.Helper()
+		if err := os.WriteFile("image/app", data, 0755); err != nil {
+			t.Fatal(err)
+		}
+		reject(t, cli, diagnostic, args...)
+	}
+	for _, tc := range []struct{ name, from, to, diagnostic string }{
+		{"toolchain", runtime.Version(), strings.Repeat("x", len(runtime.Version())), "expected Go toolchain"},
+		{"os", "GOOS=linux", "GOOS=plan9", "expected a linux/amd64"},
+		{"arch", "GOARCH=amd64", "GOARCH=arm64", "expected a linux/amd64"},
+		{"cpu", "GOAMD64=v1", "GOAMD64=v2", "GOAMD64=v1"},
+		{"cgo", "CGO_ENABLED=0", "CGO_ENABLED=1", "CGO_ENABLED=0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := bytes.ReplaceAll(app, []byte(tc.from), []byte(tc.to))
+			rejectApp(t, data, tc.diagnostic)
+		})
+	}
+	var header elf.Header64
+	if _, err := binary.Decode(app, binary.LittleEndian, &header); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("truncated", func(t *testing.T) {
+		rejectApp(t, app[:header.Ehsize], "unrecognized file format")
+	})
+	for _, tc := range []struct {
+		name    string
+		machine elf.Machine
+		kind    elf.Type
+	}{
+		{"machine", elf.EM_AARCH64, elf.ET_EXEC},
+		{"type", elf.EM_X86_64, elf.ET_DYN},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := bytes.Clone(app)
+			h := header
+			h.Machine, h.Type = uint16(tc.machine), uint16(tc.kind)
+			if _, err := binary.Encode(data, binary.LittleEndian, h); err != nil {
+				t.Fatal(err)
+			}
+			rejectApp(t, data, "expected EM_X86_64 ET_EXEC")
+		})
+	}
+	for _, segment := range []elf.ProgType{elf.PT_INTERP, elf.PT_DYNAMIC} {
+		t.Run(segment.String(), func(t *testing.T) {
+			data := bytes.Clone(app)
+			for i := range header.Phnum {
+				entry := data[header.Phoff+uint64(i)*uint64(header.Phentsize):]
+				if binary.LittleEndian.Uint32(entry) == uint32(elf.PT_NOTE) {
+					binary.LittleEndian.PutUint32(entry, uint32(segment))
+					rejectApp(t, data, "unexpected ELF segment "+segment.String())
+					return
+				}
+			}
+			t.Fatal("Go executable has no PT_NOTE to replace")
 		})
 	}
 }
