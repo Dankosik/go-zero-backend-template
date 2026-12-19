@@ -187,21 +187,22 @@ func TestRepositoryCLI(t *testing.T) {
 		write(t, "services/atlas/cmd/worker/.env", "private")
 		write(t, "internal/report/report_test.go", "package report_test\n")
 		write(t, "internal/report/local.key", "private")
+		write(t, "internal/report/size.h", "#define SIZE 0\n")
+		write(t, "internal/report/marker_linux_amd64.go", "package report\nfunc marker()\nfunc init() { marker() }\n")
+		write(t, "internal/report/marker_linux_amd64.s", "#include \"size.h\"\nTEXT ·marker(SB), 0, $SIZE-0\n\tRET\n")
 		dest := filepath.Join(t.TempDir(), "build context")
 		output(t, cli, "context", "atlas/worker", dest)
 		reject(t, cli, dest, "context", "ledger/worker", dest)
-		var files []string
-		err := fs.WalkDir(os.DirFS(dest), ".", func(path string, entry fs.DirEntry, err error) error {
-			if err == nil && !entry.IsDir() {
-				files = append(files, path)
-			}
-			return err
-		})
-		want := []string{"go.mod", "go.sum", "internal/report/label.txt", "internal/report/report.go",
+		want := []string{"go.mod", "go.sum", "internal/report/label.txt", "internal/report/marker_linux_amd64.go",
+			"internal/report/marker_linux_amd64.s", "internal/report/report.go", "internal/report/size.h",
 			"services/atlas/cmd/worker/entry.go", "services/atlas/cmd/worker/value.go"}
-		if err != nil || !slices.Equal(files, want) {
-			t.Fatalf("context files = %v, %v, want %v", files, err, want)
+		checkContext(t, dest, want)
+		batch := filepath.Join(t.TempDir(), "build contexts")
+		if got := output(t, cli, "contexts", batch, "linux/amd64", "atlas/worker"); got != "atlas/worker\n" {
+			t.Fatalf("worker selection = %q", got)
 		}
+		reject(t, cli, batch, "contexts", batch, "linux/amd64", "ledger/worker")
+		checkContext(t, filepath.Join(batch, "atlas/worker"), want)
 		t.Chdir(dest)
 		t.Setenv("GOPROXY", "off")
 		if got := output(t, "go", "run", "-mod=readonly", "./services/atlas/cmd/worker"); got != "owner=atlas[]" {
@@ -219,6 +220,19 @@ func TestRepositoryCLI(t *testing.T) {
 		write(t, "internal/report/client.p12", "private")
 		write(t, "internal/report/asset.go", "package report\nimport _ \"embed\"\n//go:embed client.p12\nvar secret []byte\n")
 		reject(t, cli, "client.p12", "context", "atlas/worker", filepath.Join(t.TempDir(), "context"))
+		rejectBatch(t, cli, "atlas/worker: internal/report/client.p12")
+	})
+	t.Run("foreignPackage", func(t *testing.T) {
+		services(t)
+		write(t, "services/ledger/public/report.go", "package public\n")
+		write(t, "services/atlas/cmd/atlas/import.go", "package main\nimport _ \"fixture.invalid/app/services/ledger/public\"\n")
+		rejectBatch(t, cli, "services/ledger/public: package outside", "atlas")
+	})
+	t.Run("linuxUnimportedPackage", func(t *testing.T) {
+		services(t)
+		write(t, "internal/unused/check_linux_amd64.go", "//go:build !cgo\n\npackage unused\nvar _ = missingOnLinux\n")
+		output(t, cli, "list")
+		reject(t, cli, "undefined: missingOnLinux", "linux")
 	})
 	t.Run("targetArchitecture", func(t *testing.T) {
 		services(t)
@@ -228,10 +242,11 @@ func TestRepositoryCLI(t *testing.T) {
 		for _, arch := range []string{"amd64", "arm64"} {
 			dest := filepath.Join(t.TempDir(), "context")
 			output(t, cli, "context", "atlas/atlas", dest, "linux/"+arch)
-			files, err := filepath.Glob(filepath.Join(dest, cmd, "feature*.go"))
-			if err != nil || len(files) != 1 || filepath.Base(files[0]) != "feature_linux_"+arch+".go" {
-				t.Fatalf("linux/%s context: %v, %v", arch, files, err)
-			}
+			batch := filepath.Join(t.TempDir(), "batch")
+			output(t, cli, "contexts", batch, "linux/"+arch, "atlas")
+			want := []string{"go.mod", "go.sum", cmd + "/entry.go", cmd + "/feature_linux_" + arch + ".go"}
+			checkContext(t, dest, want)
+			checkContext(t, filepath.Join(batch, "atlas/atlas"), want)
 		}
 	})
 	t.Run("linkFailure", func(t *testing.T) {
@@ -240,7 +255,105 @@ func TestRepositoryCLI(t *testing.T) {
 		reject(t, cli, "ledger", "build")
 		reject(t, cli, "ledger", "build", "ledger")
 	})
+	testImagePlans(t, cli)
 	testInvalidInventory(t, cli)
+}
+
+func checkContext(t *testing.T, dest string, want []string) {
+	t.Helper()
+	var files []string
+	err := fs.WalkDir(os.DirFS(dest), ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		files = append(files, path)
+		source, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(filepath.Join(dest, path))
+		if err == nil && !bytes.Equal(data, source) {
+			t.Errorf("%s: bytes differ from %s", dest, path)
+		}
+		return err
+	})
+	if err != nil || !slices.Equal(files, want) {
+		t.Fatalf("%s files = %v, %v, want %v", dest, files, err, want)
+	}
+}
+
+func rejectBatch(t *testing.T, cli, diagnostic string, args ...string) {
+	t.Helper()
+	dest := filepath.Join(t.TempDir(), "batch")
+	reject(t, cli, diagnostic, append([]string{"contexts", dest, "linux/amd64"}, args...)...)
+	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected batch left output at %s: %v", dest, err)
+	}
+}
+
+func testImagePlans(t *testing.T, cli string) {
+	const app = `{"id":"atlas/atlas","package":"./services/atlas/cmd/atlas","kind":"api","peers":["ledger/ledger"]}`
+	const peer = `{"id":"ledger/ledger","package":"./services/ledger/cmd/ledger","kind":"rpc","peers":[]}`
+	plan := func(targets ...string) string {
+		return `{"schema":1,"tools":["dev/generator","dev/repo"],"targets":[` + strings.Join(targets, ",") + "]}"
+	}
+	t.Run("imageSelection", func(t *testing.T) {
+		services(t)
+		write(t, "full.json", output(t, cli, "list", "--json"))
+		write(t, "group.json", plan(app, peer))
+		const all = "atlas/atlas\natlas/worker\nledger/ledger\nledger/worker\n"
+		const group = "atlas/atlas\nledger/ledger\n"
+		for _, tc := range []struct{ args, want string }{
+			{"", all}, {"--plan full.json", all}, {"--focus group.json", group},
+			{"atlas", group}, {"atlas/atlas", group}, {"ledger/worker", "ledger/worker\n"},
+		} {
+			dest := filepath.Join(t.TempDir(), "batch")
+			args := append([]string{"contexts", dest, "linux/amd64"}, strings.Fields(tc.args)...)
+			if got := output(t, cli, args...); got != tc.want {
+				t.Fatalf("contexts %q = %q, want %q", tc.args, got, tc.want)
+			}
+			dirs, err := filepath.Glob(filepath.Join(dest, "*", "*"))
+			if err != nil || len(dirs) != len(strings.Fields(tc.want)) {
+				t.Fatalf("contexts %q created %v: %v", tc.args, dirs, err)
+			}
+			for _, id := range strings.Fields(tc.want) {
+				owner, command, _ := strings.Cut(id, "/")
+				dir := "services/" + owner + "/cmd/" + command
+				files := []string{"go.mod", "go.sum"}
+				if command == "worker" {
+					files = append(files, "internal/report/label.txt", "internal/report/report.go", dir+"/entry.go", dir+"/value.go")
+				} else {
+					files = append(files, dir+"/entry.go")
+				}
+				checkContext(t, filepath.Join(dest, id), files)
+			}
+		}
+		rejectBatch(t, cli, "unknown target", "worker")
+		rejectBatch(t, cli, "differs from current inventory", "--plan", "group.json")
+	})
+	t.Run("stalePlan", func(t *testing.T) {
+		services(t)
+		write(t, "full.json", output(t, cli, "list", "--json"))
+		write(t, "group.json", plan(app, peer))
+		write(t, "services/atlas/service.profile", `{"name":"atlas","kind":"api"}`)
+		rejectBatch(t, cli, "differs from current inventory", "--plan", "full.json")
+		rejectBatch(t, cli, "differs from current inventory", "--focus", "group.json")
+	})
+	for _, tc := range []struct{ name, data, diagnostic string }{
+		{"missingPeer", plan(app), "missing peer"},
+		{"duplicateID", plan(app, peer, peer), "duplicate image target"},
+		{"wrongOrder", plan(peer, app), "differs from current inventory"},
+		{"unknownID", plan(peer, strings.ReplaceAll(peer, "ledger", "absent")), "differs from current inventory"},
+		{"unknownSchema", strings.Replace(plan(peer), `"schema":1`, `"schema":2`, 1), "differs from current inventory"},
+		{"staleTools", strings.Replace(plan(peer), "dev/repo", "dev/absent", 1), "differs from current inventory"},
+		{"emptyFocus", plan(), "differs from current inventory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			services(t)
+			write(t, "plan.json", tc.data)
+			rejectBatch(t, cli, tc.diagnostic, "--focus", "plan.json")
+		})
+	}
 }
 
 func checkBinary(t *testing.T, file, pkg, goos, arch string) {
