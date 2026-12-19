@@ -285,6 +285,28 @@ func TestCacheRecovery(t *testing.T) {
 	op := operator(t)
 	ctx := t.Context()
 	observer := session(t, "postgres")
+	start := time.Now()
+	for i, endpoint := range []string{api, replica} {
+		id := 81 + i
+		for {
+			before := reads(t, observer)
+			request(ctx, endpoint, display, item(id)).expect(t, 200, representation(id))
+			if reads(t, observer) != before+1 {
+				t.Fatal("expected one source read per cold request during recovery")
+			}
+			if op.PTTL(ctx, key(id)).Val() > 0 {
+				break
+			}
+			if time.Since(start) > 4*time.Second {
+				t.Fatal("application connection pool did not recover")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		request(ctx, endpoint, "/readyz", "").expect(t, 200, "")
+	}
+	if op.Exists(ctx, key(80)).Val() != 0 {
+		t.Fatal("recovery control was already warm")
+	}
 	before := reads(t, observer)
 	request(ctx, api, display, item(80)).expect(t, 200, representation(80))
 	if op.PTTL(ctx, key(80)).Val() <= 0 {
