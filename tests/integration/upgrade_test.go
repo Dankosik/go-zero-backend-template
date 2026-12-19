@@ -1,0 +1,281 @@
+//go:build data
+
+package integration_test
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json/v2"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func (l *lab) commit(t *testing.T) string {
+	t.Helper()
+	date := run(t, l.root, "git", "log", "-1", "--format=%cI", "--", "tests/adoption/testdata/notes")
+	t.Setenv("GIT_AUTHOR_DATE", date)
+	t.Setenv("GIT_COMMITTER_DATE", date)
+	run(t, l.product, "git", "add", "--all")
+	run(t, l.product, "git", "-c", "user.name=Fixture", "-c", "user.email=data@example.invalid", "commit", "-qm", "Data fixture")
+	return run(t, l.product, "git", "rev-parse", "HEAD")
+}
+
+type delivery struct {
+	path, revision, image, hash string
+}
+
+func (l *lab) successor(t *testing.T) (*lab, delivery) {
+	t.Helper()
+	n := *l
+	n.product = l.scratch + "/successor"
+	run(t, l.root, "git", "clone", "-q", "--no-local", l.product, n.product)
+	base := run(t, n.product, "git", "rev-parse", "HEAD")
+	edit := func(file, before, after string) {
+		t.Helper()
+		path := n.product + "/" + file
+		s := string(read(t, path))
+		if strings.Count(s, before) != 1 {
+			t.Fatalf("expected a single application edit in %s", file)
+		}
+		write(t, path, []byte(strings.Replace(s, before, after, 1)))
+	}
+	edit("api/http/notes.api", "type GetNoteResponse {", "type GetNoteResponse {\n    Subtitle *string `json:\"subtitle\"`")
+	const repo = "services/notes/internal/repository/notes.go"
+	edit(repo, "type Note struct {", "type Note struct {\n    Subtitle *string")
+	edit(repo, "SELECT space_id, id, title, revision FROM app.note", "SELECT space_id, id, title, revision, subtitle FROM app.note")
+	edit(repo, "SELECT title, revision FROM app.note", "SELECT title, revision, subtitle FROM app.note")
+	edit(repo, "Scan(&note.Title, &note.Revision)", "Scan(&note.Title, &note.Revision, &note.Subtitle)")
+	edit("services/notes/internal/logic/getnotelogic.go", "Title: note.Title, Revision: note.Revision", "Title: note.Title, Revision: note.Revision, Subtitle: note.Subtitle")
+	for _, file := range []string{"services/notes/migrations/00003_subtitle.sql", "services/notes/verify.sql"} {
+		write(t, n.product+"/"+file, read(t, l.root+"/tests/adoption/testdata/notes/"+file))
+	}
+	run(t, n.product, "gofmt", "-w", repo, "services/notes/internal/logic/getnotelogic.go")
+	run(t, n.product, "just", "generate")
+	revision := n.commit(t)
+	run(t, n.product, "just", "check-migrations", base)
+	n.buildImage(t)
+	d := delivery{path: l.scratch + "/release", revision: revision, image: n.manifest(t, revision)}
+	d.hash = run(t, n.product, "just", "migration-bundle", "notes/notes", d.image, d.path)
+	if d.hash != fmt.Sprintf("sha256:%x", sha256.Sum256(read(t, d.path+"/manifest.json"))) {
+		t.Fatal("missing manifest identity")
+	}
+	return &n, d
+}
+
+func (l *lab) manifest(t *testing.T, revision string) string {
+	t.Helper()
+	if docker(t, "image", "inspect", "--format", `{{index .Config.Labels "org.opencontainers.image.revision"}}`, l.app) != revision+"-local" {
+		t.Fatal("image revision differs from generated product")
+	}
+	archive := t.TempDir() + "/image.tar"
+	docker(t, "image", "save", "--output", archive, l.app)
+	extract := func(name string) []byte {
+		data, err := exec.CommandContext(t.Context(), "tar", "-xOf", archive, name).Output()
+		check(t, err)
+		return data
+	}
+	type descriptor struct {
+		Digest string `json:"digest"`
+	}
+	var index struct {
+		Manifests []descriptor `json:"manifests"`
+	}
+	check(t, json.Unmarshal(extract("index.json"), &index))
+	if len(index.Manifests) != 1 {
+		t.Fatal("expected one exported image manifest")
+	}
+	digest := index.Manifests[0].Digest
+	if !strings.HasPrefix(digest, "sha256:") || !idPattern.MatchString(digest[7:]) {
+		t.Fatal("missing manifest digest")
+	}
+	data := extract("blobs/sha256/" + digest[7:])
+	var manifest struct {
+		Config descriptor `json:"config"`
+	}
+	check(t, json.Unmarshal(data, &manifest))
+	if digest != fmt.Sprintf("sha256:%x", sha256.Sum256(data)) || manifest.Config.Digest != l.app {
+		t.Fatal("image manifest does not describe the tested image")
+	}
+	return digest
+}
+
+func (l *lab) releaseJob(t *testing.T, d delivery) string {
+	t.Helper()
+	return l.start(t, "65532:65532", "/release/migrate", []string{"--platform", "linux/amd64", "--workdir", "/release",
+		"--mount", bind(d.path, "/release"), "--mount", bind(l.scratch+"/notes_migrator", "/run/migration"),
+		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS=127.0.0.1:5432"}, l.runtime,
+		"notes", "--release", d.revision, d.image, d.hash)
+}
+
+func (l *lab) rejectDelivery(t *testing.T, d delivery) {
+	t.Helper()
+	reject := func(bad delivery) {
+		t.Helper()
+		if got := expectExit(t, l.releaseJob(t, bad), 1); got != "migration_bundle" && got != "migration_sources" {
+			t.Fatal("bundle did not fail before admission")
+		}
+	}
+	bad := d
+	bad.image = "sha256:" + strings.Repeat("a", 64)
+	reject(bad)
+	bad = d
+	bad.revision = strings.Repeat("b", 40)
+	reject(bad)
+	bad = d
+	bad.hash = "sha256:" + strings.Repeat("c", 64)
+	reject(bad)
+	dir := d.path + "/services/notes/migrations/"
+	file := dir + "00003_subtitle.sql"
+	original := read(t, file)
+	write(t, file, append(original, '\n'))
+	reject(d)
+	check(t, os.Remove(file))
+	reject(d)
+	write(t, file, original)
+	extra := dir + "00004_extra.sql"
+	write(t, extra, []byte("-- +goose Up\nSELECT 1;\n"))
+	reject(d)
+	check(t, os.Remove(extra))
+	checkFile := d.path + "/services/notes/verify.sql"
+	verifier := read(t, checkFile)
+	write(t, checkFile, []byte("SELECT true;"))
+	reject(d)
+	write(t, checkFile, verifier)
+	if got := l.psql(t, "notes", "SELECT count(*) FROM migrations.release_file;"); got != "2" {
+		t.Fatal("invalid bundle changed admission ledger")
+	}
+}
+
+func waitLog(t *testing.T, id, needle string) {
+	t.Helper()
+	end := time.Now().Add(20 * time.Second)
+	for {
+		if strings.Contains(docker(t, "logs", id), needle) {
+			return
+		}
+		if time.Now().After(end) || docker(t, "inspect", "--format", "{{.State.Running}}", id) != "true" {
+			t.Fatalf("missing barrier %s", needle)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func (l *lab) upgrade(t *testing.T) {
+	next, d := l.successor(t)
+	t.Run("bundle", func(t *testing.T) { l.rejectDelivery(t, d) })
+	for _, name := range []string{"TestDDLTimeout", "TestLostLock"} {
+		if !t.Run(name, func(t *testing.T) {
+			observer := l.startProbe(t, name)
+			waitLog(t, observer, "table held")
+			start := time.Now()
+			got := expectExit(t, l.releaseJob(t, d), 1)
+			if time.Since(start) > 35*time.Second || got != "migration_failed" && got != "migration_session" {
+				t.Fatal("DDL failure missing or outside job deadline")
+			}
+			result(t, observer, name)
+		}) {
+			return
+		}
+	}
+	if !t.Run("concurrent", func(t *testing.T) {
+		observer := l.startProbe(t, "TestUpgrade")
+		waitLog(t, observer, "old reader ready")
+		a, b := l.releaseJob(t, d), l.releaseJob(t, d)
+		replies := []string{expectExit(t, a, 0), expectExit(t, b, 0)}
+		slices.Sort(replies)
+		if !slices.Equal(replies, []string{"applied=0", "applied=1"}) {
+			t.Fatal("expected a single applied migration")
+		}
+		result(t, observer, "TestUpgrade")
+		l.migrate(t, "migration_history")
+	}) {
+		return
+	}
+	t.Run("compatible", func(t *testing.T) {
+		app := next.another(t, "8086", false)
+		l.probe(t, "TestAdjacent")
+		stop(t, app)
+		old := l.another(t, "8085", false)
+		l.probe(t, "TestReturn")
+		stop(t, old)
+	})
+	t.Run("postconditions", func(t *testing.T) {
+		l.psql(t, "notes", "REVOKE SELECT (subtitle) ON app.note FROM notes_app;")
+		if expectExit(t, l.releaseJob(t, d), 1) != "migration_postconditions" {
+			t.Fatal("empty Up hid a missing grant")
+		}
+		l.psql(t, "notes", "GRANT SELECT (subtitle) ON app.note TO notes_app;")
+		if expectExit(t, l.releaseJob(t, d), 0) != "applied=0" {
+			t.Fatal("repaired deployment did not verify")
+		}
+	})
+	t.Run("appendOnly", func(t *testing.T) {
+		base := run(t, next.product, "git", "rev-parse", "HEAD")
+		file := next.product + "/services/notes/migrations/00001_notes.sql"
+		write(t, file, append(read(t, file), '\n'))
+		next.commit(t)
+		cmd := exec.CommandContext(t.Context(), "just", "check-migrations", base)
+		cmd.Dir = next.product
+		if out, err := cmd.CombinedOutput(); err == nil || !bytes.Contains(out, []byte("applied migration inputs changed")) {
+			t.Fatal("changed SQL did not stop comparison")
+		}
+	})
+	t.Run("faults", func(t *testing.T) { l.rehearseFailures(t, d) })
+}
+
+func (l *lab) rehearseFailures(t *testing.T, d delivery) {
+	t.Helper()
+	dir := l.product + "/services/notes/migrations"
+	file := filepath.Join(dir, "00003_subtitle.sql")
+	write(t, file, read(t, d.path+"/services/notes/migrations/00003_subtitle.sql"))
+	l.migrate(t, "applied=0")
+	contents := read(t, file)
+	write(t, file, append(contents, '\n'))
+	l.migrate(t, "migration_history")
+	write(t, file, contents)
+	fourth := filepath.Join(dir, "00004_regular.sql")
+	for _, up := range []string{"-- +goose enVSuB On\nSELECT 1;", "BEGIN;\nSELECT 1;\nCOMMIT;", "SELECT 1; -- marker\nCOMMIT;", "-- +goose StatementBegin\nSELECT 1;", "-- empty"} {
+		write(t, fourth, []byte("-- +goose Up\n"+up+"\n"))
+		l.migrate(t, "migration_sources")
+	}
+	l.assertDB(t, "SELECT count(*)=3 FROM migrations.release_file")
+	write(t, fourth, []byte("-- +goose Up\nCREATE TABLE app.marker(v bigint);\nINSERT INTO app.marker SELECT 1/count(*) FROM app.note WHERE id=90;\n"))
+	l.migrate(t, "migration_failed")
+	l.assertDB(t, "SELECT to_regclass('app.marker') IS NULL AND (SELECT max(version_id)=3 FROM migrations.goose_db_version) AND (SELECT max(version)=4 FROM migrations.release_file)")
+	l.psql(t, "notes", "INSERT INTO app.note(space_id,id,title) VALUES(1,90,'marker');")
+	l.migrate(t, "applied=1")
+	write(t, filepath.Join(dir, "00005_concurrent.sql"), []byte("-- +goose NO TRANSACTION\n-- +goose Up\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_revision ON app.note (revision);\n"))
+	l.psql(t, "notes", `CREATE FUNCTION migrations.abort_ledger() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN RAISE EXCEPTION 'fixture rollback'; END;
+ $$;
+ CREATE TRIGGER abort_ledger BEFORE INSERT ON migrations.goose_db_version FOR EACH ROW WHEN (NEW.version_id=5) EXECUTE FUNCTION migrations.abort_ledger();`)
+	l.migrate(t, "migration_failed")
+	l.assertDB(t, `SELECT indisvalid AND indisready AND NOT indisunique AND indpred IS NULL
+   AND pg_get_indexdef(indexrelid,1,true)='revision'
+   AND NOT EXISTS(SELECT FROM pg_constraint WHERE conindid=indexrelid)
+   AND (SELECT max(version_id)=4 FROM migrations.goose_db_version)
+   FROM pg_index WHERE indexrelid='app.idx_revision'::regclass AND indrelid='app.note'::regclass`)
+	l.psql(t, "notes", "DROP TRIGGER abort_ledger ON migrations.goose_db_version; DROP FUNCTION migrations.abort_ledger();")
+	l.migrate(t, "migration_history")
+	l.psql(t, "notes", "DROP INDEX CONCURRENTLY app.idx_revision;")
+	l.migrate(t, "applied=1")
+	write(t, filepath.Join(dir, "00006_duplicate.sql"), []byte("-- +goose NO TRANSACTION\n-- +goose Up\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_duplicated ON app.note (revision);\n"))
+	l.migrate(t, "migration_failed")
+	l.assertDB(t, `SELECT NOT indisvalid AND indisunique AND (SELECT max(version_id)=5 FROM migrations.goose_db_version)
+   FROM pg_index WHERE indexrelid='app.idx_duplicated'::regclass`)
+	l.migrate(t, "migration_history")
+	l.psql(t, "notes", "DROP INDEX CONCURRENTLY app.idx_duplicated;")
+}
+
+func (l *lab) assertDB(t *testing.T, sql string) {
+	t.Helper()
+	if l.psql(t, "notes", sql+";") != "t" {
+		t.Fatal("unexpected catalog or persisted values")
+	}
+}

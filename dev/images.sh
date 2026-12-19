@@ -126,8 +126,6 @@ bake_images() {
             default:[{type:"reject"}], transports:{oci:{($layout):[{type:"insecureAcceptAnything"}]}}
         }' > "$tmp/policy.json"
         flags=(--builder "$builder" --allow "fs.write=$LAYOUT" --metadata-file "$tmp/build.json" "--provenance=mode=min,version=v1")
-    elif [[ $mode == image ]]; then
-        flags+=(--metadata-file "$tmp/build.json")
     fi
     docker buildx bake -f build/docker-bake.hcl --allow "fs.read=$tmp/context" --sbom=false "${flags[@]}" ${cache[@]+"${cache[@]}"} images
     if [[ $mode == verify && -n ${REPO_LAYER_EXPORT:-} ]]; then
@@ -136,18 +134,12 @@ bake_images() {
 }
 
 local_image() {
-    local id=$1 dir="$out/images/$1" repo="local-$checkout/$1" image digest=''
+    local id=$1 dir="$out/images/$1" repo="local-$checkout/$1" image
     image=$(docker image inspect --format '{{.Id}}' "$repo:local")
     [[ $image =~ ^sha256:[a-f0-9]{64}$ ]] || die "missing local image ID for $id"
-    if [[ $mode == image ]]; then
-        digest=$(jq -er --arg key "${id//\//_}" --arg image "$image" '
-            .[$key] | select(.["containerimage.config.digest"]==$image)
-            | .["containerimage.digest"] | select(test("^sha256:[a-f0-9]{64}$"))' "$tmp/build.json")
-    fi
     jq -n --arg id "$id" --arg repository "$repo" --arg image "$image" \
-        --arg platform "$platform" --arg revision "$revision" --arg digest "$digest" \
-        '{id:$id,repository:$repository,image_id:$image,platform:$platform,revision:$revision,local:true} +
-          (if $digest=="" then {} else {build_digest:$digest} end)' \
+        --arg platform "$platform" --arg revision "$revision" \
+        '{id:$id,repository:$repository,image_id:$image,platform:$platform,revision:$revision,local:true}' \
         > "$dir/image.json"
     set_ref "$id" "$image"
     printf '%s\n' "$dir/image.json"

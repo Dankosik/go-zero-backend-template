@@ -15,3 +15,12 @@ TestData/delayedRead
 TestData/commitLoss
 TestData/reconcile
 TestData/inFlight
+TestData/upgrade
+TestData/upgrade/bundle
+TestData/upgrade/TestDDLTimeout
+TestData/upgrade/TestLostLock
+TestData/upgrade/concurrent
+TestData/upgrade/compatible
+TestData/upgrade/postconditions
+TestData/upgrade/appendOnly
+TestData/upgrade/faults

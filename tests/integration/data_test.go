@@ -67,7 +67,9 @@ func (l *lab) generate(t *testing.T) {
 		if d.Name() == "service.profile" || !d.Type().IsRegular() {
 			t.Fatalf("invalid fixture %s", d.Name())
 		}
-		install(strings.TrimPrefix(path, fixture+"/"))
+		if d.Name() != "00003_subtitle.sql" && d.Name() != "verify.sql" {
+			install(strings.TrimPrefix(path, fixture+"/"))
+		}
 		return nil
 	}))
 	run(t, l.product, "just", "generate")
@@ -156,7 +158,7 @@ func (l *lab) migrate(t *testing.T, expect string) {
 		code = 1
 	}
 	if got := expectExit(t, id, code); got != expect {
-		if !regexp.MustCompile("^(postgres_config|postgres_target|migration_(usage|sources|timeout|failed)|applied=[0-9]+)$").MatchString(got) {
+		if !regexp.MustCompile("^(postgres_config|postgres_target|migration_(usage|sources|timeout|failed|history|postconditions|bundle|session)|applied=[0-9]+)$").MatchString(got) {
 			got = "unexpected output"
 		}
 		t.Fatalf("expected migration outcome %s, got %s", expect, got)
@@ -247,6 +249,8 @@ func (l *lab) disconnect(t *testing.T, name string) {
 }
 
 func TestData(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	l := newLab(t)
 	l.secrets(t)
 	write(t, l.scratch+"/notes_app/access", []byte("allow"))
@@ -255,6 +259,8 @@ func TestData(t *testing.T) {
 	}) {
 		return
 	}
+	run(t, l.product, "git", "init", "-q", "-b", "main")
+	l.commit(t)
 	l.buildImage(t)
 	l.startPostgres(t)
 	if !t.Run("bootstrap", func(t *testing.T) {
@@ -320,5 +326,6 @@ func TestData(t *testing.T) {
 	})
 	t.Run("inFlight", func(t *testing.T) { l.disconnect(t, "TestInFlight") })
 	stop(t, second)
+	t.Run("upgrade", l.upgrade)
 	stop(t, api)
 }

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,7 +39,9 @@ def git(*args):
 
 def squawk():
     label, sha = SQUAWK[platform.system(), platform.machine()]
-    tool = Path(".tools/bin/squawk").absolute()
+    tool = Path(shutil.which("squawk") or ".tools/bin/squawk").absolute()
+    if not tool.exists() or digest(tool.read_bytes()) != "sha256:" + sha:
+        tool = Path(".tools/bin/squawk").absolute()
     if not tool.exists():
         tool.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=tool.parent) as work:
