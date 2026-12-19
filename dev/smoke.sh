@@ -21,7 +21,7 @@ go test -tags smoke -count=1 -timeout 30m -json -run '^TestContainers$' ./dev/in
 jq -se --argjson expected "$expected" --arg action "$1" '
     [.[] | select(.Test and (.Action == "run" or .Action == "pass"))] as $cases |
     [$cases[] | select(.Action == "run") | .Test] as $runs |
-    [$runs[] | select(endswith("/isolated"))] as $groups |
+    [$runs[] | select(test("^TestContainers/[^/]+/[^/]+/isolated$"))] as $groups |
     $runs[0] == "TestContainers"
     and ($cases | group_by(.Test) | all(.[]; map(.Action) == ["run","pass"]))
     and (if $expected != null then ($groups | sort) == $expected

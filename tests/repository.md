@@ -40,6 +40,9 @@ The attempt lock is `out/.checking`. On abrupt interruption, confirm there is no
 
 ## Evidence boundaries
 
+Run `python3 -IB tests/verification/test_smoke.py` to exercise the batch result filter with real Go test events. A command named `isolated` must produce one nested probe. The filter rejects a passing parent with an omitted child or a missing planned group. This fixture checks event handling. Container behavior requires the image checks.
+
+
 Full template verification checks changed handwritten service, platform and generator packages for active inputs before the ordinary build. Repeat an inactive platform change alone and with a workflow edit. Both must fail. Batch container tests must finish one isolated run per planned ID. A passing parent, duplicate run or omitted target cannot stand in for the plan. Exact interactive teardown can run without an inventory.
 
 The template's full source check runs the process tests twice. The ordinary run catches issues specific to normal binaries. `GOFLAGS=-race` instruments the contract tests and the services they build. Both runs must finish every required case and package. Reproduce with `go test -mod=readonly -count=1 -tags foundation ./tests/contract`, then prefix that command with `GOFLAGS=-race`. The v1 report keeps the instrumented contract suite. The ordinary process check is a prerequisite for source success.

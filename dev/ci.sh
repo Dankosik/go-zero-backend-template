@@ -144,6 +144,7 @@ regenerate() {
 }
 
 check_source() {
+  if [[ $mode == template ]]; then timed smoke-results python3 -IB tests/verification/test_smoke.py; fi
   timed static just static-inputs
   timed vet go vet ./...
   timed native go run ./dev/repo build
