@@ -321,9 +321,9 @@ func checkGeneratorTools(t *testing.T, product string, files map[string]string) 
 	generator := filepath.Join(t.TempDir(), "generator")
 	run(t, product, "go", "build", "-mod=readonly", "-o", generator, "./dev/generator")
 	run(t, product, generator, "verify-tools")
-	reject := func(t *testing.T, reason string) {
+	reject := func(t *testing.T, reason string, names ...string) {
 		t.Helper()
-		cmd := exec.CommandContext(t.Context(), generator, "verify-tools")
+		cmd := exec.CommandContext(t.Context(), generator, append([]string{"verify-tools"}, names...)...)
 		cmd.Dir = product
 		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), reason) {
 			t.Fatalf("verify-tools: expected failure mentioning %q, got %v\n%s", reason, err, out)
@@ -361,6 +361,12 @@ func checkGeneratorTools(t *testing.T, product string, files map[string]string) 
 		}
 		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 		reject(t, "protoc-gen-go: package or Go version differs")
+		if err := os.Symlink(grpc, filepath.Join(bin, "protoc-gen-go-grpc")); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin)
+		run(t, product, generator, "verify-tools", "protoc-gen-go-grpc")
+		reject(t, "protoc-gen-go: package or Go version differs", "protoc-gen-go", "protoc-gen-go-grpc")
 	})
 }
 

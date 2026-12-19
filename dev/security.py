@@ -299,7 +299,16 @@ def scan_checkout(folder, revision, previous=None):
 
 def source(report, folder, scratch, previous):
     history, _ = scan_checkout(folder, report["tested"], previous)
-    command("go", "run", "./dev/generator", "verify-tools", "govulncheck")
+    generators = ("goctl", "protoc-gen-go", "protoc-gen-go-grpc")
+    tools = {name: Path(".tools/bin", name) for name in (*generators, "govulncheck")}
+    for name, exe in tools.items():
+        require(exe.is_file() and exe.samefile(shutil.which(name) or "."),
+                f"expected project tool {name}, run just tools and just audit-tools before just security")
+    checked = command("go", "run", "./dev/generator", "verify-tools", *tools, exits=(0, 1))
+    if checked.returncode:
+        target = next((name for name in tools if checked.stderr.startswith((name + ":").encode())), "Go tool")
+        raise SystemExit(f"security blocked: {target} verification failed, run just tools and just audit-tools "
+                         "then retry just security")
     report.update(history=history, go_db=go_database(scratch), notices={})
     osv(report, scratch)
     plan = read(folder / "plan.json")
@@ -308,9 +317,8 @@ def source(report, folder, scratch, previous):
     for tool in plan["tools"]:
         go_scan(report, scratch, tool, "./" + tool, native, tests=True)
     go_scan(report, scratch, "dev/tools", "tool", native)
-    generators = ("goctl", "protoc-gen-go", "protoc-gen-go-grpc")
     for name in generators:
-        go_scan(report, scratch, name, shutil.which(name), native, binary=True)
+        go_scan(report, scratch, name, tools[name], native, binary=True)
     for target in plan["targets"]:
         name, package = target["id"], target["package"]
         require(re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_-]+", name) and package.startswith("./services/"),

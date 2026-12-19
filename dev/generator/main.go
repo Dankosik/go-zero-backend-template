@@ -23,14 +23,19 @@ func main() {
 }
 
 func runServices(args []string, extraUsage string) error {
-	if len(args) == 2 && args[0] == "verify-tools" && args[1] == "govulncheck" {
-		return verifyGoTools("govulncheck")
-	}
-	if len(args) == 1 && args[0] == "verify-tools" {
-		return verifyTools(rpcTools)
-	}
-	if len(args) == 2 && args[0] == "verify-tools" && args[1] == "--api" {
-		return verifyTools(apiTools)
+	if len(args) > 0 && args[0] == "verify-tools" {
+		if len(args) == 1 {
+			return verifyTools(rpcTools)
+		}
+		if len(args) == 2 && args[1] == "--api" {
+			return verifyTools(apiTools)
+		}
+		for _, name := range args[1:] {
+			if toolPackages[name] == "" {
+				return fmt.Errorf("unknown Go tool %q", name)
+			}
+		}
+		return verifyGoTools(args[1:]...)
 	}
 	mod, err := os.ReadFile("go.mod")
 	if err != nil {
