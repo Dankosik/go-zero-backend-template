@@ -150,39 +150,45 @@ func (l *lab) releaseJob(t *testing.T, d delivery) string {
 }
 
 func (l *lab) rejectDelivery(t *testing.T, d delivery) {
-	t.Helper()
-	reject := func(bad delivery) {
+	reject := func(name string, bad delivery) {
 		t.Helper()
+		t.Log("reject", name)
 		if got := expectExit(t, l.releaseJob(t, bad), 1); got != "migration_bundle" && got != "migration_sources" {
 			t.Fatal("bundle did not fail before admission")
 		}
 	}
 	bad := d
 	bad.image = "sha256:" + strings.Repeat("a", 64)
-	reject(bad)
+	reject("wrong digest", bad)
 	bad = d
 	bad.revision = strings.Repeat("b", 40)
-	reject(bad)
+	reject("wrong revision", bad)
 	bad = d
 	bad.hash = "sha256:" + strings.Repeat("c", 64)
-	reject(bad)
-	dir := d.path + "/services/notes/migrations/"
-	file := dir + "00003_subtitle.sql"
-	original := read(t, file)
-	write(t, file, append(original, '\n'))
-	reject(d)
-	check(t, os.Remove(file))
-	reject(d)
-	write(t, file, original)
-	extra := dir + "00004_extra.sql"
-	write(t, extra, []byte("-- +goose Up\nSELECT 1;\n"))
-	reject(d)
-	check(t, os.Remove(extra))
-	checkFile := d.path + "/services/notes/verify.sql"
-	verifier := read(t, checkFile)
-	write(t, checkFile, []byte("SELECT true;"))
-	reject(d)
-	write(t, checkFile, verifier)
+	reject("wrong manifest", bad)
+	for _, name := range []string{"modified", "missing", "extra", "verification", "binary"} {
+		bad = d
+		bad.path = l.scratch + "/invalid-" + name
+		check(t, os.CopyFS(bad.path, os.DirFS(d.path)))
+		dir := bad.path + "/services/notes/migrations/"
+		file := dir + "00003_subtitle.sql"
+		switch name {
+		case "modified":
+			write(t, file, append(read(t, file), '\n'))
+		case "missing":
+			check(t, os.Remove(file))
+		case "extra":
+			write(t, dir+"00004_extra.sql", []byte("-- +goose Up\nSELECT 1;\n"))
+		case "verification":
+			write(t, bad.path+"/services/notes/verify.sql", []byte("SELECT true;"))
+		case "binary":
+			binary := bad.path + "/migrate"
+			check(t, os.Chmod(binary, 0755))
+			write(t, binary, append(read(t, binary), 0))
+			check(t, os.Chmod(binary, 0555))
+		}
+		reject(name, bad)
+	}
 	if got := l.psql(t, "notes", "SELECT count(*) FROM migrations.release_file;"); got != "2" {
 		t.Fatal("invalid bundle changed admission ledger")
 	}
@@ -204,14 +210,19 @@ func waitLog(t *testing.T, id, needle string) {
 
 func (l *lab) upgrade(t *testing.T) {
 	next, d := l.successor(t)
-	t.Run("bundle", func(t *testing.T) { l.rejectDelivery(t, d) })
+	if !t.Run("bundle", func(t *testing.T) { l.rejectDelivery(t, d) }) {
+		return
+	}
 	for _, name := range []string{"TestDDLTimeout", "TestLostLock"} {
 		if !t.Run(name, func(t *testing.T) {
 			observer := l.startProbe(t, name)
 			waitLog(t, observer, "table held")
-			start := time.Now()
-			got := expectExit(t, l.releaseJob(t, d), 1)
-			if time.Since(start) > 35*time.Second || got != "migration_failed" && got != "migration_session" {
+			job := l.releaseJob(t, d)
+			got := expectExit(t, job, 1)
+			var state struct{ StartedAt, FinishedAt time.Time }
+			check(t, json.Unmarshal([]byte(docker(t, "inspect", "--format", "{{json .State}}", job)), &state))
+			runtime := state.FinishedAt.Sub(state.StartedAt)
+			if runtime <= 0 || runtime > 35*time.Second || got != "migration_failed" && got != "migration_session" {
 				t.Fatal("DDL failure missing or outside job deadline")
 			}
 			result(t, observer, name)
@@ -285,7 +296,6 @@ func (l *lab) upgrade(t *testing.T) {
 }
 
 func (l *lab) rehearseFailures(t *testing.T, d delivery) {
-	t.Helper()
 	dir := l.product + "/services/notes/migrations"
 	file := filepath.Join(dir, "00003_subtitle.sql")
 	write(t, file, read(t, d.path+"/services/notes/migrations/00003_subtitle.sql"))
@@ -310,6 +320,9 @@ func (l *lab) rehearseFailures(t *testing.T, d delivery) {
  BEGIN RAISE EXCEPTION 'fixture rollback'; END;
  $$;
  CREATE TRIGGER abort_ledger BEFORE INSERT ON migrations.goose_db_version FOR EACH ROW WHEN (NEW.version_id=5) EXECUTE FUNCTION migrations.abort_ledger();`)
+	l.migrate(t, "migration_postconditions")
+	l.assertDB(t, "SELECT to_regclass('app.idx_revision') IS NULL")
+	l.psql(t, "notes", "ALTER FUNCTION migrations.abort_ledger() OWNER TO notes_migrator; REVOKE EXECUTE ON FUNCTION migrations.abort_ledger() FROM PUBLIC;")
 	l.migrate(t, "migration_failed")
 	l.assertDB(t, `SELECT indisvalid AND indisready AND NOT indisunique AND indpred IS NULL
    AND pg_get_indexdef(indexrelid,1,true)='revision'

@@ -12,6 +12,8 @@ Ship a separate Goose command only with the PostgreSQL selection. An operator ad
 
 ## Alternatives and consequences
 
+The [source check](../../dev/migrations.py) compares recorded files against the base and lints their Up portions with Squawk 2.75.0. [The runner](../../dev/migrate/history.go) records each admitted version, name, hash and first admitting manifest before applying SQL. On an empty database it creates both the source ledger and Goose's initial journal row inside a single transaction using the Goose store. The checked object list and owner-supplied verification query accompany the release. Preserve the externally approved manifest even after a failed attempt. The owner's ability to change database objects makes this an audit aid, never an independent trust root.
+
 A subcommand in every service would simplify packaging but ship DDL code in the request process. A separate lock connection can disappear while DDL continues. A shared application schema couples releases, privilege changes and recovery across services. Independent databases keep the application contract local. Backup and failover on a shared server still need a cluster recovery plan.
 
 On a failed rollout stop new writers and preserve applied history. Restore a compatible binary only while it understands all current data and obligations. Correct the schema with a later migration. For lost data fence writes, restore a copy in isolation, reconcile later changes and privileges, then choose a recovery point with the owner. Never run automatic Down.

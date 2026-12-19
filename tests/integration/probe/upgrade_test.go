@@ -36,11 +36,15 @@ func ddlWaiter(t *testing.T, terminate bool) {
     JOIN pg_locks l ON a.pid=l.pid AND l.locktype='advisory' AND l.granted
     WHERE a.usename='notes_migrator' AND a.wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(a.pid))
     AND a.query ILIKE '%ALTER TABLE app.note%')`, holder.PgConn().PID())
+	started := time.Now()
 	if terminate {
 		assertSQL(t, observer, `SELECT pg_terminate_backend(pid,2000) FROM pg_stat_activity WHERE usename='notes_migrator'
     AND $1=ANY(pg_blocking_pids(pid))`, holder.PgConn().PID())
 	}
 	waitForSQL(t, observer, `SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE usename='notes_migrator')`)
+	if !terminate && time.Since(started) > 5*time.Second {
+		t.Fatal("DDL wait exceeded statement bound")
+	}
 	execSQL(t, holder, "ROLLBACK")
 	assertSQL(t, observer, `SELECT NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='app.note'::regclass AND attname='subtitle')
     AND (SELECT array_agg(version_id ORDER BY id)=ARRAY[0,1,2]::bigint[] FROM migrations.goose_db_version)

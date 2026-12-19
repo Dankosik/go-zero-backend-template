@@ -49,6 +49,12 @@ func (l *lab) generate(t *testing.T) {
 	t.Helper()
 	run(t, l.root, "just", "new-project", "example.org/library", l.product, "--postgres")
 	run(t, l.product, "just", "--show", "migrate")
+	migrate := exec.CommandContext(t.Context(), "just", "migrate", "notes")
+	migrate.Dir = l.product
+	migrate.Env = append(migrate.Environ(), "DATA_ADDRESS=", "DATA_CA_FILE=", "DATA_PASSWORD_FILE=")
+	if msg, err := migrate.CombinedOutput(); err == nil || !bytes.Contains(msg, []byte("postgres_config")) {
+		t.Fatal("migration recipe must call the configuration-checked job")
+	}
 	for _, file := range []string{"services", "tests/adoption", "dev/product.sh", "dev/generator/project.go", "dev/template.just"} {
 		if _, err := os.Lstat(l.product + "/" + file); !os.IsNotExist(err) {
 			t.Fatalf("unexpected %s in clean product", file)

@@ -29,6 +29,26 @@ Run the last command from a trusted checkout with the matching schema, Python 3.
 
 ## Handoff and recovery
 
+### PostgreSQL artifacts
+
+For a selected database command the `dev/migrations.py` tool builds a separate Linux amd64 executable from the tested tree. The candidate carries `images/S/C/migration` with that binary, its manifest, the owner's ordered SQL and one verification SELECT. The manifest binds S/C, the product commit, the application index digest, the command hash and all input hashes. The evidence verifier checks these against the plan, source comparison, Linux build and attachments. It checks the executable mode as well. A local Docker image ID, a manifest digest and an attested index are different identities.
+
+Keep the trusted manifest digest with the approval record before running any code. Verify it and the executable externally. Reject a stale release even when its schema is identical. Serialize the entire rollout per database. In the verified, read-only migration directory run the following using the operator-provided environment for the migration login.
+
+```sh
+./migrate "$owner" --release "$revision" "$image_digest" "$manifest_digest"
+```
+
+Inspect the version journal in order, admitted input hashes, object definitions, current grants, both application versions and readiness before permitting new writes. The SQL advisory lock ends before this operator decision. A command exit alone cannot establish compatibility. Preserve earlier applied SQL, source records and the release manifest on failure. Never substitute freshly compiled bytes for the tested binary.
+
+### Rollback and repair
+
+* **Open transaction.** A failed ordinary migration rolls back its own changes. Earlier commits and the admission records remain. Inspect both ledgers and the catalog before retrying the same bytes. An uncertain connection outcome requires a new authoritative observation.
+* **Compatible application.** Stop new writers and restore the previous digest and configuration while it can still read every stored field and outstanding receipt. The first incompatible write closes this window, even if an old column still exists.
+* **Schema correction.** Prefer a later corrective migration for an already applied step. Never apply automatic Down. If a pending file itself needs replacement, stop rollout and require an operator-reviewed repair of the admitted plan. The runner refuses to silently substitute it.
+* **Concurrent index.** Inspect the relation, definition, predicate, uniqueness, dependencies and indisvalid, indisready and indislive. An invalid unique index can still affect writes. An index without its version blocks the next run even when valid. If there are no dependent constraints or writers and rebuild cost is approved, remove only that residue using DROP INDEX CONCURRENTLY, then retry the unchanged file. Otherwise preserve enforcement and obtain an owner repair plan. Never infer success from the name.
+* **Lost state.** Fence writes, restore a backup and WAL to an isolated cluster, reconcile surviving obligations, keys, grants and subsequent writes, then authorize recovery. Invalidate previous cache namespaces. A fixture upgrade gives no recovery point or recovery time guarantee.
+
 Before any external write, a release owner must independently authenticate the protected workflow, repository, tested commit, exact run and attempt, result, immutable artifact ID and archive hash. Use a separately trusted key or an approved issuer and exact signer identity. Bind the target, version, D and evidence hashes to the signed handoff. Recheck scanner freshness, exceptions, compatibility and builder policy. No external publisher, production credentials or deployment are included.
 
 If a check fails or a transfer is interrupted, preserve the failed attempt for diagnosis. Start a fresh attempt and rerun all gates. Never splice in a previous report. Recover an existing candidate only from its full retained graph. A rebuild produces a new candidate.
