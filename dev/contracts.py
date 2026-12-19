@@ -79,16 +79,22 @@ def contracts(files, prefix, extension):
             if path.startswith(prefix) and path.endswith(extension)}
 
 
+def contract_path(service, kind):
+    if kind == "api":
+        return f"api/http/{service}.api"
+    if kind == "rpc":
+        return f"api/proto/{service}/v1/{service}.proto"
+    return None
+
+
 def check_sources(plan, files):
     expected = set()
     for target in plan["targets"]:
         service, command = target["id"].split("/")
         if command != service:
             continue
-        if target["kind"] == "api":
-            expected.add(f"api/http/{service}.api")
-        if target["kind"] == "rpc":
-            expected.add(f"api/proto/{service}/v1/{service}.proto")
+        if source := contract_path(service, target["kind"]):
+            expected.add(source)
     actual = {name for name in files if name.startswith("api/") and name.endswith((".api", ".proto"))}
     require(actual == expected, f"Unregistered or missing contract sources: {sorted(actual ^ expected)}")
 

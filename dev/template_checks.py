@@ -6,11 +6,12 @@ import re
 import subprocess
 import time
 
-from verify import ENV, active_packages, output, require, revision, suite, write
+from contracts import contract_path
+from verify import ENV, active_packages, require, revision, write
 
 
 PROSE = re.compile(
-    r"(?:README|CHANGELOG|AGENTS|SECURITY|\.github/workflows/README|dev/README|"
+    r"(?:CHANGELOG|AGENTS|\.github/workflows/README|dev/README|"
     r"docs/(?:patterns/research/[a-z0-9-]+|(?:architecture|development|patterns|operations)/README|"
     r"decisions/(?:[a-z0-9-]+|README)|technology|roadmap)|api/foundation|tests/(?:repository(?:-build)?|foundation)|"
     r"(?:tests(?:/compatibility)?|api(?:/(?:events|http|proto))?|services(?:/[a-z0-9]+)?|"
@@ -28,6 +29,19 @@ def service_tests():
     return policy
 
 
+def contract_files():
+    sources, generated = set(), set()
+    for path in Path("services").glob("*/service.profile"):
+        require(path.is_file() and not path.is_symlink(), f"Expected a regular profile: {path}")
+        data = json.loads(path.read_bytes())
+        name = path.parent.name
+        require(data["name"] == name, f"Profile owner mismatch: {path}")
+        if source := contract_path(name, data["kind"]):
+            sources.add(source)
+        generated.update(data.get("generated", {}))
+    return sources, generated
+
+
 def profile(inputs):
     raw = subprocess.check_output([
         "git", "diff", "--raw", "--no-abbrev", "--no-renames", "-z",
@@ -37,16 +51,10 @@ def profile(inputs):
     fields = raw.split(b"\0")
     require(fields.pop() == b"" and len(fields) % 2 == 0, "Invalid Git diff")
     packages = {str(Path(path).parent) for path in service_tests()}
-    name, reason = select_checks(fields, packages)
-    if name == "full" and ENV.get("REPO_SCRATCH"):
-        changed = {os.fsdecode(path) for header, path in zip(fields[::2], fields[1::2], strict=True)
-                   if header.endswith((b" A", b" M")) and path.endswith(b".go")}
-        check_packages({p for p in changed if str(Path(p).parent) in packages}, lint=False)
-    return name, reason
-
-
-def select_checks(fields, packages):
-    checks, active, smoke, images = set(), [], [], set()
+    sources, generated = contract_files()
+    kinds, images = set(), set()
+    active, smoke = [], []
+    image_mode = "runtime"
     for header, filename in zip(fields[::2], fields[1::2], strict=True):
         before, after, old, new, status = header.split()
         if (before, after, status) not in ((b":000000", b"100644", b"A"),
@@ -58,84 +66,72 @@ def select_checks(fields, packages):
                    for directory in Path(path).parents for f in directory.glob("*.go")):
                 return "full", "possible embedded document"
             continue
-        if re.fullmatch(r"api/(?:http/\w+\.api|proto/[\w/]+\.proto)|services/\w+/service\.profile", path):
-            if path.endswith(".profile"):
-                if status != b"M":
-                    return "full", "new service"
-                previous, current = (json.loads(subprocess.check_output(["git", "cat-file", "blob", oid]))
-                                     for oid in (old, new))
-                if any(previous.get(k) != current.get(k) for k in ("kind", "name", "rpcClient")):
-                    return "full", "service topology changed"
-            checks.add("contracts")
+        if status == b"M" and (path in sources or path in generated):
+            kinds.add("contracts")
+            if path in generated:
+                active.append(path)
             continue
-        if re.fullmatch(r"internal/gen/\w+/\w+\.pb\.go|services/\w+/internal/(?:handler/routes|types/types|server/\w+)\.go", path):
-            if status != b"M" or not any(
-                    path in json.loads(p.read_bytes()).get("generated", {})
-                    for p in Path("services").glob("*/service.profile")):
-                return "full", "unrecognized generated output"
-            checks.add("contracts")
+        if status == b"M" and re.fullmatch(r"services/[a-z][a-z0-9]*/service\.profile", path):
+            previous, current = (json.loads(subprocess.check_output(["git", "cat-file", "blob", oid]))
+                                 for oid in (old, new))
+            if previous.pop("generated", {}).keys() != current.pop("generated", {}).keys() or previous != current:
+                return "full", "service topology or ownership changed"
+            kinds.add("contracts")
             continue
-        if path in ("go.mod", "go.sum"):
-            checks.update(("dependencies", "contracts", "export", "race"))
-            continue
-        if path in ("build/Dockerfile", "build/docker-bake.hcl", ".dockerignore", "deploy/compose.yaml"):
+        if status == b"M" and path in ("build/Dockerfile", "build/docker-bake.hcl", ".dockerignore", "deploy/compose.yaml"):
             if path == "build/Dockerfile":
-                if status != b"M":
-                    return "full", "new Dockerfile"
                 before_bases, after_bases = (
                     re.findall(rb"(?im)^[ \t]*FROM[ \t]+.*$", subprocess.check_output(["git", "cat-file", "blob", oid]))
                     for oid in (old, new))
                 if before_bases != after_bases or any(line.endswith(b"\\") for line in after_bases):
                     return "full", "Docker base inputs changed"
-            checks.update(("runtime" if path == "deploy/compose.yaml" else "images", "worker"))
+            kinds.add("images")
             images.add("*")
+            if path != "deploy/compose.yaml":
+                image_mode = "check"
             continue
         config = re.fullmatch(r"services/([a-z][a-z0-9]*)/(?:etc/([a-z0-9-]+)\.yaml|smoke/([a-z0-9-]+)/smoke_test\.go)", path)
-        if config:
-            checks.add("runtime")
+        if status == b"M" and config:
+            kinds.add("images")
             images.add(config[1] + "/" + (config[2] or config[3]))
             if config[3]:
                 smoke.append(path)
             continue
-        if (path.startswith("dev/templates/") and path.endswith((".tmpl", ".tpl"))
-                and path != "dev/templates/product-generator.go.tmpl" and status == b"M"):
-            checks.update(("contracts", "adoption", "export"))
+        if (status == b"M" and path.startswith("dev/templates/") and path.endswith((".tmpl", ".tpl"))
+                and path != "dev/templates/product-generator.go.tmpl"):
+            kinds.add("generation")
             continue
         if not re.fullmatch(r"[\w/]+/[a-zA-Z0-9][a-zA-Z0-9_]*\.go", path, re.ASCII):
             return "full", "change outside approved paths"
         directory = str(Path(path).parent)
         if directory in packages:
-            checks.add("service")
-        elif directory in ("internal/platform/local", "internal/platform/web", "internal/platform/peer"):
-            checks.update(("service", "race", "export"))
+            kinds.add("service")
         elif directory == "dev/generator" and Path(path).name in (
                 "render.go", "publish.go", "publish_test.go", "boundaries.go", "boundaries_test.go"):
-            checks.update(("contracts", "adoption", "export"))
+            kinds.add("generation")
         else:
             return "full", "unknown package or distribution code"
         for oid in ([old, new] if status == b"M" else [new]):
             data = subprocess.check_output(["git", "cat-file", "blob", oid])
             if re.search(rb"//(?:go:|\s*\+build)|Code generated", data):
                 return "full", "generated source or Go directive"
-            if not path.endswith("_test.go") or re.search(rb"\b(?:go|chan|sync|atomic|context|time|Parallel|RunParallel)\b", data):
-                checks.add("race")
         active.append(path)
-    if not checks:
+    if not kinds:
         return "docs", "documentation only"
-    if "runtime" in checks and checks - {"runtime", "worker"}:
-        checks.remove("runtime")
-        checks.add("images")
+    if len(kinds) != 1:
+        return "full", "mixed changes"
+    name, = kinds
     if ENV.get("REPO_SCRATCH"):
         write(Path(ENV["REPO_SCRATCH"], "scope.json"),
               dict(files=sorted(active), smoke=sorted(smoke), images=sorted(images),
-                   boundary_check=bool(smoke) and checks <= {"runtime", "images", "worker"}))
-    return "+".join(sorted(checks)), "combined checks for the tested diff"
+                   image_mode=image_mode if images else None))
+    return name, f"{name} inputs with optional documentation"
 
 
-def check_packages(files, *, smoke=False, lint=True):
+def check_packages(files, *, smoke=False):
     flags = ["-tags=smoke"] if smoke else []
     packages = active_packages(files, smoke=smoke)
-    if not packages or not lint:
+    if not packages:
         return
     print("Checking " + " ".join(packages), flush=True)
     lint_flags = ["--build-tags=smoke"] if smoke else []
@@ -156,9 +152,6 @@ def scope(folder):
     selected = json.loads((scratch / "scope.json").read_bytes())
     check_packages(set(selected["files"]))
     check_packages(set(selected["smoke"]), smoke=True)
-    if selected["boundary_check"]:
-        suite("boundaries", ["-run", "^TestRepositoryImportBoundaries$", "./dev/generator"],
-              {(output("go", "list", "-m") + "/dev/generator", "TestRepositoryImportBoundaries")})
     wanted = set(selected["images"])
     if wanted:
         plan = json.loads((folder / "plan.json").read_bytes())
@@ -182,13 +175,12 @@ def test_suites(root, stage, required):
     for path, names in service_tests().items():
         require(Path(path).is_file(), f"Missing editable service file {path}")
         required.update((root + "/" + str(Path(path).parent), name) for name in names)
-    focused = stage.split("+")
-    require(stage in ("plain", "source") or set(focused) <= {
-        "service", "race", "contracts", "adoption", "export", "images", "worker", "dependencies"
-    }, "Unknown test stage")
-    suites = {"race": (["-race", "./..."], required)} if stage == "source" else {
-        "ordinary": (["./..."], required)}
-    if "race" in focused:
+    require(stage in ("plain", "source", "service", "contracts", "generation", "images"),
+            "Unknown test stage")
+    suites = {}
+    if stage != "source":
+        suites["ordinary"] = (["./..."], required)
+    if stage in ("source", "service", "generation"):
         suites["race"] = (["-race", "./..."], required)
     if stage != "plain":
         names = Path("dev/policy/contract-tests.txt").read_text().splitlines()
@@ -197,7 +189,7 @@ def test_suites(root, stage, required):
             (root + "/tests/contract", name) for name in names})
         if "race" in suites:
             suites["contract"] = suites["process"]
-    if stage == "source" or "adoption" in focused:
+    if stage in ("source", "generation"):
         suites["adoption"] = (["-tags", "foundation", "./tests/adoption"],
                               {(root + "/tests/adoption", "TestAdopt")})
     return suites
@@ -239,7 +231,7 @@ def main(cmd, *args):
         for guide, source in (("README.md", "product.md"), ("SECURITY.md", "product-security.md")):
             require((root / guide).read_bytes() == Path("dev/templates", source).read_bytes(),
                     "Product guide no longer matches its template")
-        require(not any(PROSE.fullmatch(path) for path in files.keys() - {"README.md", "SECURITY.md"}),
+        require(not any(PROSE.fullmatch(path) for path in files),
                 "A documentation shortcut now overlaps the product inventory")
     elif cmd == "scope":
         scope(Path(args[0]))

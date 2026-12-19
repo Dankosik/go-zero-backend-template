@@ -165,7 +165,7 @@ jobs:
           done
       - name: Look up per-target BuildKit layers
         id: layers
-        if: ((github.event_name == 'pull_request' || github.event_name == 'merge_group') && (contains(steps.plan.outputs.profile, 'images') || contains(steps.plan.outputs.profile, 'runtime')) && steps.plan.outputs.mode == 'template') || (matrix.part == 'serial' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected && steps.plan.outputs.profile == 'full' && steps.plan.outputs.mode == 'template')
+        if: ((github.event_name == 'pull_request' || github.event_name == 'merge_group') && steps.plan.outputs.profile == 'images' && steps.plan.outputs.mode == 'template') || (matrix.part == 'serial' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected && steps.plan.outputs.profile == 'full' && steps.plan.outputs.mode == 'template')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bake-cache

@@ -34,6 +34,8 @@ Run `just verify-source BASE_SHA` for the source and contract stages. Use `just 
 
 On GitHub inspect the [selected checks](../.github/workflows/README.md#profiles) and first failure. Reproduce with `just verify-change BASE_SHA` on the tested checkout. Repeat a new handwritten test, an additive Protobuf change with regenerated bindings, a generator edit and a shared Dockerfile edit on the old and new workflow. Compare stable patch IDs. Track elapsed time, job durations including cancellations and queue delay separately. Keep cache hits, runner count and unrelated revisions visible.
 
+Run `python3 -IB tests/verification/test_profiles.py` for the template's profile and reverse-consumer regressions. Use a service test without concurrency-related words and require race coverage. Pair that test with approved prose and retain the same profile. A schema plus Dockerfile, or a worker template plus Dockerfile, requires full verification. A plain README change that overlaps a product destination also goes through full verification.
+
 * Break an inbound link or a fragment and require the documentation check to fail. Check the exported inventory against prose shortcuts.
 * Remove the name of `TestPaidQuote`, add an inactive file or import another service and observe the failure. Keep the [required service cases](../dev/policy/service-tests.json) current when moving packages or renaming tests.
 * Drop a generated file or break an RPC schema. Verify generation or compatibility catches it. Test a worker that cannot start and require actual ticks and shutdown from the independent consumer.

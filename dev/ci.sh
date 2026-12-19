@@ -156,15 +156,15 @@ check_source() {
   zizmor --offline --min-severity medium .github/workflows
   shellcheck dev/*.sh
   just --fmt --unstable --check
+  if [[ $mode == template ]]; then timed profiles python3 -IB tests/verification/test_profiles.py; fi
   regenerate
   python3 -IB dev/verify.py test "$mode" source
 }
 
-
 profile=full
-if [[ $action == hosted || $action == change ]]; then
+if [[ $action == hosted || $action == change || $action == pr ]]; then
   phase=profile
-  profile=$(python3 -IB dev/verify.py profile "$report")
+  if [[ $action != pr ]]; then profile=$(python3 -IB dev/verify.py profile "$report"); fi
   if [[ $part != product ]]; then
     step secrets scan_checkout
     if [[ $profile == integrity ]]; then exit 0; fi

@@ -8,13 +8,8 @@ template_guides() {
   "$bin" --offline --include-fragments --no-progress "$scratch/links/README.md" "$scratch/links/SECURITY.md"
 }
 
-selected() {
-  [[ +$profile+ == *+"$1"+* ]]
-}
-
 needs_docker() {
-  local profile=$1
-  selected images || selected runtime || selected export
+  [[ $1 == generation || $1 == images ]]
 }
 
 prepare_worker() (
@@ -31,43 +26,40 @@ prepare_worker() (
 )
 
 focused() {
-  local files worker='' image_mode=check
+  local files worker='' image_mode smoke_count shared
   local profile=$1 report=$2 scratch=${REPO_SCRATCH:?}
   files=$(gofmt -l .)
   if [[ -n "$files" ]]; then printf 'Run just fmt to format\n%s\n' "$files" >&2; exit 1; fi
   step inventory prepare
   step scope python3 -IB dev/verify.py scope "$report"
-  if selected contracts; then
-    step tools just tools
-    step schema just schema
-    step bindings go run ./dev/generator check
-    step regeneration regenerate
-  fi
-  if selected dependencies; then
-    step tidy go mod tidy -diff
-    step modules go mod verify
-    step tools-tidy go -C dev/tools mod tidy -diff
-    step tools-modules go -C dev/tools mod verify
-  fi
   case "$profile" in
-    runtime|runtime+worker|images+worker) ;;
-    *)
-      step build go build -mod=readonly ./...
-      step tests python3 -IB dev/verify.py test template "$profile" ;;
+    contracts|generation)
+      step tools just tools
+      step schema just schema
+      step bindings go run ./dev/generator check
+      step regeneration regenerate ;;
+    images)
+      image_mode=$(jq -er '.image_mode | select(. == "runtime" or . == "check")' "$scratch/scope.json")
+      smoke_count=$(jq -er '.smoke | length' "$scratch/scope.json")
+      shared=$(jq -er '.images | contains(["*"]) | tostring' "$scratch/scope.json") ;;
+    service) ;;
+    *) echo "Unexpected verification profile" >&2; exit 1 ;;
   esac
-  if selected contracts; then step contracts python3 -IB dev/contracts.py "$report"; fi
-  if selected dependencies || selected images; then step audit-tools just audit-tools; fi
-  if selected dependencies; then step security scan_source; fi
-  if selected export; then
-    local consumer=export
-    if selected worker; then consumer=both; fi
-    step consumer bash dev/product.sh "$report" "$consumer"
-  elif selected worker; then
-    step worker prepare_worker
-    worker="$scratch/links"
+  if [[ $profile != images || $smoke_count != 0 ]]; then
+    step build go build -mod=readonly ./...
+    step tests python3 -IB dev/verify.py test template "$profile"
   fi
-  if selected runtime; then image_mode=runtime; fi
-  if selected images || selected runtime; then
+  if [[ $profile == contracts || $profile == generation ]]; then
+    step contracts python3 -IB dev/contracts.py "$report"
+  fi
+  if [[ $profile == generation ]]; then
+    step consumer bash dev/product.sh "$report" export
+  elif [[ $profile == images ]]; then
+    if [[ $image_mode == check ]]; then step audit-tools just audit-tools; fi
+    if [[ $shared == true ]]; then
+      step worker prepare_worker
+      worker="$scratch/links"
+    fi
     step images bash dev/images.sh "$image_mode" "$scratch/images" "$worker"
   fi
 }
@@ -107,7 +99,7 @@ if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 if [[ ${1:-} != --isolated ]]; then
   report=${1:?expected an absolute report directory}
   scope=${2:-full}
-  case "$scope" in full|export|both) ;; *) exit 2 ;; esac
+  case "$scope" in full|export) ;; *) exit 2 ;; esac
   [[ $report == /* && -d $report && ! -e $report/product.json && ! -L $report/product.json ]]
   changes=$(git status --porcelain --untracked-files=all)
   [[ $(cat dev/policy/mode) == template && -z $changes ]]
@@ -315,16 +307,14 @@ mise trust
 mise install --locked
 paths=$(python3 -IB dev/verify.py tool-path)
 export PATH="$paths:$PATH"
-if [[ $scope == full ]]; then
-  just bootstrap
-  tested=$(git rev-parse HEAD)
-  jq -e --arg tested "$tested" '
-    .status=="pass" and .tested==$tested and
-    .phases==["plain","source","contracts","security","images"] and (.tests|length)>0
-  ' out/reports/checks.json >/dev/null
-  jq -e '[.targets[].id]==["meter/meter"]' out/reports/plan.json >/dev/null
-  cp out/reports/images/meter/meter/image.json "$stage/meter.json"
-fi
+just bootstrap
+tested=$(git rev-parse HEAD)
+jq -e --arg tested "$tested" '
+  .status=="pass" and .tested==$tested and
+  .phases==["plain","source","contracts","security","images"] and (.tests|length)>0
+' out/reports/checks.json >/dev/null
+jq -e '[.targets[].id]==["meter/meter"]' out/reports/plan.json >/dev/null
+cp out/reports/images/meter/meter/image.json "$stage/meter.json"
 
 cd "$stage/events"
 mise trust
@@ -334,7 +324,6 @@ mkdir "$stage/worker" "$REPO_SCRATCH"
 go run ./dev/repo list --json >"$stage/worker/plan.json"
 jq -e '[.targets[].id]==["clock/clock"]' "$stage/worker/plan.json" >/dev/null
 bash dev/images.sh verify "$stage/worker"
-if [[ $scope != full ]]; then exit 0; fi
 worker=$(git rev-parse HEAD)
 jq -es --arg revision "$revision" --arg tested "$tested" --arg worker "$worker" --arg image "$generation_image" '
   select(length==3) | .[0] as $api | .[1] as $job | .[2] as $probe |

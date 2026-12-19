@@ -8,7 +8,7 @@ Start with the [first request](../../README.md#first-request). Go 1.27.5, Git an
 
 For a standalone API use the [short product setup](../../README.md#create-a-product). Workers can start with `go run ./dev/generator add-service pulse worker`. For this template, RPC generation or `just check`, review the tool list and use the full generator set.
 
-The full installation below includes Lychee for offline link and fragment checks. Install only `go just protoc buf` with `mise install --locked go just protoc buf` for generation. Keep an organization's required Go proxy settings in the process environment for isolated builds. Do not copy private endpoints or credentials into the repository or verification logs.
+The following install selects the generators. The full `mise install --locked` also provides Lychee for offline link and fragment checks. Keep required Go proxy settings in the process environment for isolated builds. Do not copy private endpoints or credentials into the repository or verification logs.
 
 ```sh
 mise trust
@@ -106,7 +106,7 @@ Run `just generate`. Implement the new method in `services/maths/internal/logic/
 
 ## Verify a change
 
-During iteration run the closest package test or `just test quotes`. Before opening a PR, commit the change and run `just verify-change "$BASE_SHA"` with the locked mise tools on PATH. The [selection rules](../../.github/workflows/README.md#profiles) use a clean checkout and a full ancestor SHA. Local branch results can differ from GitHub's tested merge when the target moves. Use the original merge commit to reproduce a hosted failure.
+During iteration run the closest package test or `just test quotes`. Commit the change before reproducing CI. On a clean checkout use `just verify-change "$BASE_SHA"` to apply the [profile rules](../../.github/workflows/README.md#profiles), or `just pr "$BASE_SHA"` for all phases including documentation. Use the exact tested merge and the event base when investigating a PR. A local scan uses `base..tested` while the hosted PR uses `base..head` and also checks the merge checkout.
 
 Use `just list-targets` for service/command IDs. `just build S` and `just run S` select the primary command S/S. For another role use its full ID. The native output is `out/bin/S/C/app`. The two repository tools live under `out/bin/_tools/dev`. Use `just test S` to test a specific service. A new process must be a complete Go package in `services/S/cmd/C` with a readable `services/S/etc/C.yaml` and a [probe](../../deploy/README.md). For an extra worker add `{"kind":"worker"}` in `services/S/smoke/C/case.json`. Its command name may contain internal hyphens. Keep the primary profile generator-owned.
 
