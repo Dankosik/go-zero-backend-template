@@ -165,6 +165,9 @@ func checkTarget(database, user string, migrator bool) func(context.Context, *pg
 			JOIN pg_catalog.pg_database d ON d.datname = current_database()
 			WHERE r.rolname = session_user`, database, user, migrator).Scan(&ok)
 		if err != nil || !ok {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return ErrTarget
 		}
 		return nil

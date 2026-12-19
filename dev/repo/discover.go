@@ -29,10 +29,11 @@ type inventory struct {
 }
 
 type target struct {
-	ID      string   `json:"id"`
-	Package string   `json:"package"`
-	Kind    string   `json:"kind"`
-	Peers   []string `json:"peers"`
+	ID       string   `json:"id"`
+	Package  string   `json:"package"`
+	Kind     string   `json:"kind"`
+	Peers    []string `json:"peers"`
+	postgres bool
 }
 
 func (t target) config() string {
@@ -40,8 +41,9 @@ func (t target) config() string {
 	return "services/" + service + "/etc/" + command + ".yaml"
 }
 
-func scanSources(tools []string) ([]string, map[string]bool, error) {
+func (inv *inventory) scanSources() ([]string, map[string]bool, error) {
 	owners, files := make(map[string]bool), make(map[string]bool)
+	var mains []string
 	err := filepath.WalkDir(".", func(file string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -71,7 +73,7 @@ func scanSources(tools []string) ([]string, map[string]bool, error) {
 		if entry.Name() == "go.mod" && file != "go.mod" {
 			return fmt.Errorf("%s: nested Go module", file)
 		}
-		if service && (command || strings.EqualFold(parts[2], "service.profile") || parts[2] == "smoke" || strings.HasSuffix(file, ".go")) {
+		if service && (command || strings.EqualFold(parts[2], "service.profile") || parts[2] == "smoke" || parts[2] == "migrations" || strings.HasSuffix(file, ".go")) {
 			owners[parts[1]] = true
 		}
 		if command && len(parts) > 5 && strings.HasSuffix(file, ".go") {
@@ -90,8 +92,8 @@ func scanSources(tools []string) ([]string, map[string]bool, error) {
 		if err != nil {
 			return err
 		}
-		if pkg.Name.Name == "main" && !(command && len(parts) == 5) && !slices.Contains(tools, path.Dir(file)) {
-			return fmt.Errorf("%s: unregistered main package", file)
+		if pkg.Name.Name == "main" && !(command && len(parts) == 5) {
+			mains = append(mains, file)
 		}
 		return nil
 	})
@@ -101,12 +103,24 @@ func scanSources(tools []string) ([]string, map[string]bool, error) {
 	if err := checkIndex(files); err != nil {
 		return nil, nil, err
 	}
+	postgres, err := postgresInstalled(files)
+	if err != nil {
+		return nil, nil, err
+	}
+	if postgres {
+		inv.Tools = append(inv.Tools, "dev/migrate")
+	}
+	for _, file := range mains {
+		if !slices.Contains(inv.Tools, path.Dir(file)) {
+			return nil, nil, fmt.Errorf("%s: unregistered main package", file)
+		}
+	}
 	return slices.Sorted(maps.Keys(owners)), files, nil
 }
 
 func discover() (inventory, error) {
 	inv := inventory{Schema: 1, Tools: []string{"dev/generator", "dev/repo"}}
-	owners, files, err := scanSources(inv.Tools)
+	owners, files, err := inv.scanSources()
 	if err != nil {
 		return inventory{}, err
 	}
@@ -140,6 +154,9 @@ func discover() (inventory, error) {
 			return inventory{}, err
 		}
 		inv.Targets = append(inv.Targets, commands...)
+	}
+	if err := inv.checkData(files); err != nil {
+		return inventory{}, err
 	}
 	for _, t := range inv.Targets {
 		for _, peer := range t.Peers {

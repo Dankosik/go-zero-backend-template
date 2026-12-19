@@ -79,6 +79,9 @@ func migrate(ctx context.Context, owner string) (applied int, err error) {
 	if err != nil || len(provider.ListSources()) != len(files) {
 		return 0, errSources
 	}
+	if _, err := provider.GetDBVersion(ctx); err != nil {
+		return 0, err
+	}
 	results, err := provider.Up(ctx)
 	return len(results), err
 }
