@@ -48,13 +48,14 @@ func TestEdits(t *testing.T) {
 	awaitReady(t, api)
 	awaitReady(t, replica)
 	observer := session(t, "postgres")
-	execSQL(t, observer, "INSERT INTO app.note(space_id,id,title) VALUES(1,10,'ten'),(1,11,'eleven'),(1,12,'twelve'),(1,13,'thirteen')")
+	execSQL(t, observer, "INSERT INTO app.note(space_id,id,title) VALUES(1,10,'ten'),(1,11,'eleven'),(1,12,'twelve'),(1,13,'thirteen'),(2,10,'private')")
 	input := change(10, 1, 1, "accepted")
 	for _, got := range raceEdits(t, observer, 10, input, input) {
 		got.expect(t, 200, `{"revision":2}`)
 	}
 	assertSQL(t, observer, `SELECT title='accepted' AND revision=2 AND (SELECT count(*)=1 FROM app.edit WHERE space_id=1 AND actor=7 AND note_id=10 AND expected=1 AND title='accepted')
     FROM app.note WHERE space_id=1 AND id=10`)
+	assertSQL(t, observer, "SELECT revision=1 AND title='private' FROM app.note WHERE space_id=2 AND id=10")
 	for _, mismatch := range []string{change(10, 1, 1, "different"), change(10, 2, 1, "accepted"), change(11, 1, 1, "accepted")} {
 		request(ctx, api, rename, mismatch).expect(t, 409, "conflict")
 	}
@@ -86,6 +87,7 @@ func TestInput(t *testing.T) {
 		"{}", `{"actor":7,` + valid[1:], `{"space_id":1,` + valid[1:], `{"id":15,` + valid[1:], valid + "{}", strings.Replace(valid, "exact", "bad\\u0000", 1),
 		strings.Replace(valid, `"id":15`, `"ID":15`, 1), strings.Replace(valid, `"expected":1`, `"expected":null`, 1),
 		strings.Replace(valid, "0000000f", "wrong", 1), strings.Replace(valid, "0000000f-4c17-41d9-bc14-c391a1c99901", "00000000-0000-0000-0000-000000000000", 1),
+		strings.Replace(valid, "0000000f", "0000000F", 1), strings.ReplaceAll(valid, "-", ""),
 		change(0, 1, 15, "invalid"), change(id, 0, 15, "invalid"), change(id, 1, 15, ""), change(id, 1, 15, strings.Repeat("ü", 257)),
 		strings.Replace(valid, `"expected":1`, `"expected":9223372036854775807`, 1),
 	} {

@@ -96,6 +96,21 @@ func TestRollback(t *testing.T) {
 	if pool.Ping(ctx) != nil {
 		t.Fatal("application login failed")
 	}
+	if _, err := observer.Exec(ctx, "INSERT INTO app.note(space_id,id,title) VALUES(1,60,'one'),(2,60,'two')"); err != nil {
+		t.Fatal("could not seed scope controls")
+	}
+	for _, scope := range []struct{ space, actor, expected int64 }{{1, 7, 1}, {2, 7, 1}, {1, 8, 2}} {
+		scoped := Notes{DB: pool, SpaceID: scope.space}
+		input := Edit{ID: 60, Actor: scope.actor, Expected: scope.expected, Op: [16]byte{60}, Title: "scoped"}
+		got, err := scoped.Rename(ctx, input)
+		if err != nil || !got.Changed || got.Revision != scope.expected+1 {
+			t.Fatal("operation key was shared across identities")
+		}
+		repeated, err := scoped.Rename(ctx, input)
+		if err != nil || repeated.Changed || repeated.Revision != got.Revision {
+			t.Fatal("replay chose a receipt from another scope")
+		}
+	}
 	if _, err := observer.Exec(ctx, `INSERT INTO app.note(space_id,id,title) SELECT 1,id,'before' FROM generate_series(40,49) id;
  CREATE FUNCTION app.reject_rename() RETURNS trigger LANGUAGE plpgsql AS $$
  BEGIN

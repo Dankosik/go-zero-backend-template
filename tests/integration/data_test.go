@@ -292,7 +292,19 @@ func TestData(t *testing.T) {
 	second := l.another(t, "8083", false)
 	t.Run("edits", func(t *testing.T) { l.probe(t, "TestEdits") })
 	t.Run("input", func(t *testing.T) { l.probe(t, "TestInput") })
-	t.Run("cancel", func(t *testing.T) { l.probe(t, "TestCancelEdit") })
+	t.Run("cancel", func(t *testing.T) {
+		l.probe(t, "TestCancelEdit")
+		for line := range strings.Lines(docker(t, "logs", api)) {
+			var event struct {
+				Phase   string `json:"phase"`
+				Outcome string `json:"outcome"`
+			}
+			if json.Unmarshal([]byte(line), &event) == nil && event.Phase == "write" && event.Outcome == "canceled" {
+				return
+			}
+		}
+		t.Fatal("cancellation did not reach the blocked SQL write")
+	})
 	write(t, l.scratch+"/notes_app/access", []byte("deny"))
 	t.Run("denied", func(t *testing.T) { l.probe(t, "TestDenied") })
 	write(t, l.scratch+"/notes_app/access", []byte("allow"))
@@ -300,6 +312,8 @@ func TestData(t *testing.T) {
 	t.Run("delayedRead", func(t *testing.T) { l.disconnect(t, "TestDelayedRead") })
 	t.Run("commitLoss", func(t *testing.T) {
 		l.disconnect(t, "TestCommitLoss")
+	})
+	t.Run("reconcile", func(t *testing.T) {
 		restarted := l.another(t, "8085", false)
 		l.probe(t, "TestReconcile")
 		stop(t, restarted)

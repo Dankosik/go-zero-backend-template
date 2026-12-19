@@ -13,4 +13,5 @@ TestData/denied
 TestData/deferred
 TestData/delayedRead
 TestData/commitLoss
+TestData/reconcile
 TestData/inFlight
