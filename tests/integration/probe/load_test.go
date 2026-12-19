@@ -3,6 +3,7 @@
 package probe_test
 
 import (
+	"encoding/json/v2"
 	"fmt"
 	"slices"
 	"testing"
@@ -45,6 +46,7 @@ func TestOffline(t *testing.T) {
 	}
 	for step, many := range []bool{false, true} {
 		time.Sleep(150 * time.Millisecond)
+		note := 90 + step
 		type sample struct {
 			r   reply
 			id  int
@@ -69,10 +71,6 @@ func TestOffline(t *testing.T) {
 				results <- sample{r, id, time.Since(scheduled)}
 			}()
 			if i == 48 {
-				note := 90
-				if many {
-					note = 91
-				}
 				go func() { results <- sample{r: request(ctx, api, rename, change(note, 1, note, "committed")), id: -1} }()
 				go func() { results <- sample{r: request(ctx, replica, "/readyz", ""), id: -2} }()
 			}
@@ -82,6 +80,20 @@ func TestOffline(t *testing.T) {
 			got := <-results
 			switch got.id {
 			case -1:
+				if got.r.status != 200 {
+					var problem struct {
+						Code string `json:"code"`
+					}
+					code := "other"
+					if json.Unmarshal([]byte(got.r.body), &problem) == nil && slices.Contains([]string{"internal", "unavailable", "conflict", "outcome_unknown", "timeout"}, problem.Code) {
+						code = problem.Code
+					}
+					var persisted bool
+					if err := observer.QueryRow(ctx, "SELECT EXISTS(SELECT FROM app.edit WHERE space_id=1 AND note_id=$1)", note).Scan(&persisted); err != nil {
+						t.Fatal("cannot reconcile failed write during cache outage")
+					}
+					t.Fatalf("write during outage returned HTTP %d (%s), receipt present=%t", got.r.status, code, persisted)
+				}
 				got.r.expect(t, 200, `{"revision":2}`)
 				continue
 			case -2:
@@ -108,10 +120,7 @@ func TestOffline(t *testing.T) {
 		if ok == 0 || rejected == 0 || calls != ok || calls > int(40*elapsed.Seconds())+6 || times[len(times)-1] >= time.Second {
 			t.Fatal("unbounded, slow or unavailable fallback", summary)
 		}
-		note := 90
-		if many {
-			note = 91
-		}
 		request(ctx, api, "/v1/notes/get", item(note)).expect(t, 200, `{"title":"committed","revision":2}`)
+		assertSQL(t, observer, "SELECT count(*)=1 AND bool_and(expected=1 AND title='committed') FROM app.edit WHERE space_id=1 AND note_id=$1 AND actor=7", note)
 	}
 }

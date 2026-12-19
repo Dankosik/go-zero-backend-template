@@ -61,8 +61,16 @@ func TestCache(t *testing.T) {
 	for line := range strings.Lines(logs) {
 		var event struct {
 			Outcome string `json:"outcome"`
+			Phase   string `json:"phase"`
+			Panic   bool   `json:"panic"`
 		}
 		if json.Unmarshal([]byte(line), &event) == nil {
+			if event.Panic {
+				t.Error("unexpected application panic during cache operation")
+			}
+			if (event.Phase == "commit" || event.Phase == "write") && (event.Outcome == "outcome_unknown" || event.Outcome == "aborted" || event.Outcome == "failed" || event.Outcome == "timeout") {
+				t.Errorf("unexpected write outcome: %s %s", event.Phase, event.Outcome)
+			}
 			counts[event.Outcome]++
 		}
 	}
