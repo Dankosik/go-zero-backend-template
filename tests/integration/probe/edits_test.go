@@ -10,8 +10,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 const (
@@ -27,20 +25,30 @@ func change(id, expected, key int, title string) string {
 	return fmt.Sprintf(`{"id":%d,"expected":%d,"op":"%08x-4c17-41d9-bc14-c391a1c99901","title":%s}`, id, expected, key, encoded)
 }
 
-func raceEdits(t *testing.T, observer *pgx.Conn, id int, a, b string) [2]reply {
+func raceEdits(t *testing.T, id int, a, b string) [2]reply {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	blocker := session(t, "postgres")
 	execSQL(t, blocker, "BEGIN")
 	assertSQL(t, blocker, "SELECT revision=1 FROM app.note WHERE space_id=1 AND id=$1 FOR NO KEY UPDATE", id)
-	done := make(chan reply, 2)
-	go func() { done <- request(ctx, api, rename, a) }()
-	held(t, observer, "notes_app", 1)
-	go func() { done <- request(ctx, replica, rename, b) }()
-	held(t, observer, "notes_app", 2)
-	execSQL(t, blocker, "ROLLBACK")
-	return [2]reply{<-done, <-done}
+	first, second := make(chan reply, 1), make(chan reply, 1)
+	go func() { first <- request(ctx, api, rename, a) }()
+	go func() { second <- request(ctx, replica, rename, b) }()
+	execSQL(t, blocker, `SET LOCAL statement_timeout='1s';
+DO $$
+BEGIN
+    LOOP
+        PERFORM pg_stat_clear_snapshot();
+        EXIT WHEN (SELECT count(*)=2 FROM pg_stat_activity
+           WHERE usename='notes_app' AND wait_event_type='Lock'
+             AND cardinality(pg_blocking_pids(pid))>0);
+        PERFORM pg_sleep(0.001);
+    END LOOP;
+END;
+$$;
+ROLLBACK;`)
+	return [2]reply{<-first, <-second}
 }
 
 func TestEdits(t *testing.T) {
@@ -50,7 +58,7 @@ func TestEdits(t *testing.T) {
 	observer := session(t, "postgres")
 	execSQL(t, observer, "INSERT INTO app.note(space_id,id,title) VALUES(1,10,'ten'),(1,11,'eleven'),(1,12,'twelve'),(1,13,'thirteen'),(2,10,'private')")
 	input := change(10, 1, 1, "accepted")
-	for _, got := range raceEdits(t, observer, 10, input, input) {
+	for _, got := range raceEdits(t, 10, input, input) {
 		got.expect(t, 200, `{"revision":2}`)
 	}
 	assertSQL(t, observer, `SELECT title='accepted' AND revision=2 AND (SELECT count(*)=1 FROM app.edit WHERE space_id=1 AND actor=7 AND note_id=10 AND expected=1 AND title='accepted')
@@ -64,14 +72,16 @@ func TestEdits(t *testing.T) {
 	assertSQL(t, observer, `SELECT title='later' AND revision=3 AND (SELECT count(*)=2 FROM app.edit WHERE note_id=10)
     FROM app.note WHERE space_id=1 AND id=10`)
 	for _, trial := range []struct{ id, key int }{{11, 4}, {12, 3}} {
-		results := raceEdits(t, observer, trial.id, change(trial.id, 1, 3+10*trial.id, "winner"), change(trial.id, 1, trial.key+10*trial.id, "loser"))
+		results := raceEdits(t, trial.id, change(trial.id, 1, 3+10*trial.id, "one"), change(trial.id, 1, trial.key+10*trial.id, "two"))
+		winner := "one"
 		if results[0].status == 409 {
+			winner = "two"
 			results[0], results[1] = results[1], results[0]
 		}
 		results[0].expect(t, 200, `{"revision":2}`)
 		results[1].expect(t, 409, "conflict")
-		assertSQL(t, observer, `SELECT title='winner' AND revision=2 AND (SELECT count(*)=1 AND bool_and(title='winner') FROM app.edit WHERE note_id=$1)
-    FROM app.note WHERE space_id=1 AND id=$1`, trial.id)
+		assertSQL(t, observer, `SELECT title=$2 AND revision=2 AND (SELECT count(*)=1 AND bool_and(title=$2) FROM app.edit WHERE note_id=$1)
+    FROM app.note WHERE space_id=1 AND id=$1`, trial.id, winner)
 	}
 	request(ctx, replica, rename, change(13, 2, 13, "wrong")).expect(t, 409, "conflict")
 	assertSQL(t, observer, "SELECT NOT EXISTS(SELECT FROM app.edit WHERE note_id=13)")

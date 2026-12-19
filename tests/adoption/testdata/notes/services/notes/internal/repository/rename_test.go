@@ -99,9 +99,12 @@ func TestRollback(t *testing.T) {
 	if _, err := observer.Exec(ctx, "INSERT INTO app.note(space_id,id,title) VALUES(1,60,'one'),(2,60,'two')"); err != nil {
 		t.Fatal("could not seed scope controls")
 	}
-	for _, scope := range []struct{ space, actor, expected int64 }{{1, 7, 1}, {2, 7, 1}, {1, 8, 2}} {
+	for _, scope := range []struct {
+		space, actor, expected int64
+		title                  string
+	}{{1, 7, 1, "first"}, {2, 7, 1, "other space"}, {1, 8, 2, "other actor"}} {
 		scoped := Notes{DB: pool, SpaceID: scope.space}
-		input := Edit{ID: 60, Actor: scope.actor, Expected: scope.expected, Op: [16]byte{60}, Title: "scoped"}
+		input := Edit{ID: 60, Actor: scope.actor, Expected: scope.expected, Op: [16]byte{60}, Title: scope.title}
 		got, err := scoped.Rename(ctx, input)
 		if err != nil || !got.Changed || got.Revision != scope.expected+1 {
 			t.Fatal("operation key was shared across identities")
