@@ -117,9 +117,11 @@ prepare() {
 }
 
 regenerate() {
+  local changes
   for pass in 1 2; do
     timed "generate-$pass" just generate
-    [[ -z $(git status --porcelain --untracked-files=all) ]] || { echo "Generation changed the checkout" >&2; exit 1; }
+    changes=$(git status --porcelain --untracked-files=all) || return "$?"
+    [[ -z $changes ]] || { echo "Generation changed the checkout" >&2; exit 1; }
   done
 }
 
