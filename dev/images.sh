@@ -34,21 +34,6 @@ cleanup() {
     exit "$status"
 }
 
-select_targets() {
-    local selected=$1
-    if [[ -n $selected && $selected != */* ]]; then selected="$selected/$selected"; fi
-    jq -er --arg selected "$selected" '
-        .targets as $targets | INDEX($targets[]; .id) as $index |
-        if ($index | length) != ($targets | length) or ($targets | length) == 0 then
-            error("empty or duplicate image targets")
-        elif $selected == "" then [$targets[].id]
-        elif $index[$selected] then [$selected, $index[$selected].peers[]?] | unique
-        else error("unknown image target") end |
-        .[] | if $index[.] and test("^[a-z][a-z0-9]*/[a-z][a-z0-9-]*\\z") then
-            . else error("invalid image target or peer") end
-    ' "$plan" > "$tmp/ids"
-}
-
 start_builder() {
     local registry_image buildkit_image plugins plugin path host engine
     registry_image=$(jq -er '.registry | select(test("^registry:3[.0-9]*@sha256:[0-9a-f]{64}$"))' build/images.lock.json)
@@ -90,9 +75,8 @@ bake_images() {
         fi
     fi
     while IFS= read -r id; do
-        ctx="$tmp/context/$id"
-        mkdir -p "$(dirname "$ctx")" "$out/images/$id"
-        "$tmp/repo" context "$id" "$ctx" "$platform" </dev/null
+        ctx="$contexts/$id"
+        mkdir -p "$out/images/$id"
         if [[ $mode == verify || $mode == check ]]; then
             (cd "$ctx" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$out/images/$id/context.sha256"
         fi
@@ -114,10 +98,10 @@ bake_images() {
         cp .dockerignore build/Dockerfile "$ctx/"
     done < "$tmp/ids"
     ids=$(paste -sd, "$tmp/ids")
-    export COMMANDS="$ids" CONTEXTS="$tmp/context" PLATFORM="$platform" REPOSITORY="$1"
+    export COMMANDS="$ids" CONTEXTS="$contexts" PLATFORM="$platform" REPOSITORY="$1"
     export SOURCE="$source" REVISION="$revision" SOURCE_DATE_EPOCH="$epoch" LAYOUT=''
     if [[ $mode != image ]]; then
-        docker buildx build --builder "$builder" --check --platform "$platform" "$tmp/context/${ids%%,*}"
+        docker buildx build --builder "$builder" --check --platform "$platform" "$contexts/${ids%%,*}"
         flags+=(--builder "$builder")
     fi
     if [[ $mode == verify || $mode == check ]]; then
@@ -127,7 +111,7 @@ bake_images() {
         }' > "$tmp/policy.json"
         flags=(--builder "$builder" --allow "fs.write=$LAYOUT" --metadata-file "$tmp/build.json" "--provenance=mode=min,version=v1")
     fi
-    docker buildx bake -f build/docker-bake.hcl --allow "fs.read=$tmp/context" --sbom=false "${flags[@]}" ${cache[@]+"${cache[@]}"} images
+    docker buildx bake -f build/docker-bake.hcl --allow "fs.read=$contexts" --sbom=false "${flags[@]}" ${cache[@]+"${cache[@]}"} images
     if [[ $mode == verify && -n ${REPO_LAYER_EXPORT:-} ]]; then
         printf '%s\n' "$revision" > "$REPO_LAYER_EXPORT/$platform/revision"
     fi
@@ -237,12 +221,12 @@ inspect_image() {
 }
 
 check_group() {
-    local out=$1 plan=$1/plan.json start target probe=verify
+    local out=$1 start target probe=verify
     local module revision epoch checkout
     module=$(go list -m -f '{{.Path}}')
     revision=$(git rev-parse HEAD)
     epoch=$(git log -1 --format=%ct)
-    select_targets ""
+    "$tmp/repo" contexts "$contexts" "$platform" "$2" "$out/plan.json" > "$tmp/ids"
     mkdir "$out/images"
     echo '{}' > "$out/refs.json"
     start=$SECONDS
@@ -285,6 +269,7 @@ check_group() {
 [[ $# -ge 1 && $# -le 3 ]] || die 'expected image [S[/C]], verify DIR or check|runtime DIR [WORKER]'
 mode=$1
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/images.XXXXXXXX")
+contexts="$tmp/context"
 touch "$tmp/pulls" "$tmp/local"
 container='' builder='' registry='' network='' lock='' scan_pid=''
 trap cleanup EXIT
@@ -305,10 +290,8 @@ case "$mode" in
     image)
         [[ $# -le 2 ]] || die 'unexpected image arguments'
         out=out/local
-        plan="$tmp/plan.json"
-        "$tmp/repo" list --json > "$plan"
-        select_targets "${2:-}"
         platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
+        "$tmp/repo" contexts "$contexts" "$platform" "${@:2}" > "$tmp/ids"
         checkout=$(pwd -P | shasum -a 256 | cut -c 1-16)
         revision=local
         epoch=0
@@ -336,10 +319,15 @@ case "$mode" in
             scan_pid=$!
         fi
         start_builder
-        check_group "$out"
+        if [[ $mode == verify ]]; then
+            check_group "$out" --plan
+        else
+            check_group "$out" --focus
+        fi
         if [[ -n ${3:-} ]]; then
             cd "$3"
-            check_group "$REPO_SCRATCH/worker"
+            contexts="$tmp/worker-context"
+            check_group "$REPO_SCRATCH/worker" --plan
         fi
         ;;
     *) die 'expected image [S[/C]] or verify DIR' ;;

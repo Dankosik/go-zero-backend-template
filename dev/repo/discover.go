@@ -190,7 +190,7 @@ func serviceCommands(s profile.Service, files map[string]bool) ([]target, error)
 		if !entry.IsDir() || !commandName.MatchString(name) || name == "vendor" || name == "testdata" || name == "internal" {
 			return nil, fmt.Errorf("%s: invalid command directory", dir)
 		}
-		t := target{ID: s.Name + "/" + name, Package: "./" + dir, Kind: s.Kind}
+		t := target{ID: s.Name + "/" + name, Package: "./" + dir, Kind: s.Kind, Peers: []string{}}
 		if name == s.Name {
 			if s.Client != "" {
 				t.Peers = []string{s.Client + "/" + s.Client}

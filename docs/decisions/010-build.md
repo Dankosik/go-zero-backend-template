@@ -14,6 +14,8 @@ Serialize writers to the Go build cache mount within a Bake batch. On the shared
 
 Keep plain Go as the first path through a checkout. Just names tasks, Go discovers and links commands, Buildx Bake schedules their container builds and Skopeo transfers the saved bytes. Reuse the same Dockerfile for local and verified images. Keep one verifier for complete runs and offline evidence.
 
+Discover commands once per image batch and discard the inventory after use. The CLI selects the local command and peers or checks the saved CI plan against that discovery. Full checks require the complete inventory. Focused checks retain the planner's ordered subset and require all peers. Each command still needs its own platform-specific dependency query to keep unrelated inputs out of its context. The generated worker has a separate checkout and inventory even when it shares a builder.
+
 The [product exporter](../../dev/generator/project.go) selects individual committed files. A new helper in a shared directory must earn a place in the distribution. Install the service generator, its checks and the repository CLI tests. Keep the exporter, its tests, adoption fixtures and the two [distribution recipes](../../dev/template.just) at the source. The root Just file uses an [optional import](https://just.systems/man/en/imports.html). An export test checks both the available recipes and the absence of distribution commands.
 
 ## What stays in the repository
@@ -33,5 +35,7 @@ The [comparison](../../tests/repository-build.md) evaluated the same three servi
 `ko` produced the same Go binaries and handled the real traffic when given explicit arguments. Adopting it would require changing the startup and asset contracts and providing equivalent build provenance. Adding a postprocessor or maintaining a second image path would increase the work for adopters. Reconsider if these contracts change. Introducing another task engine or release orchestrator would still leave discovery, service behavior and offline trust policy to the repository.
 
 ## Updates and reversal
+
+If batch preparation changes the selected IDs or context bytes, revert the CLI and image driver together to preparing one context at a time. Keep the same Bake matrix, Dockerfile and evidence layout.
 
 New products receive the new layout. Existing products can keep their previous revision. Compare a fresh export with the recorded distribution and review changes to local recipes, service templates and tests before applying them. Update the image driver, Bake file, workflow, CLI entrypoint, policy scripts and verifier together. No schema or service migration is required. Revert that set together if digest preservation, isolated product creation or runner capacity regresses. Check an existing sealed candidate and a fresh candidate after changing the verifier. A test key cannot authorize publication.

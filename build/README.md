@@ -8,7 +8,9 @@ The [image driver](../dev/images.sh) prints the paths of the resulting `out/loca
 
 ## Build and runtime
 
-Use the driver to prepare a fresh build context for each command. It asks `dev/repo context` for module metadata, selected Go sources and required assets. The [ignore file](../.dockerignore) applies a second filter. Passing the checkout directly to Docker bypasses dependency selection.
+The driver asks `dev/repo contexts` to discover commands once per batch. For each selected command it queries the target platform's dependencies and copies module metadata, active Go sources, assembly files, headers and allowed embedded assets into a separate directory. The [ignore file](../.dockerignore) applies a second filter. Passing the checkout directly to Docker bypasses dependency selection.
+
+To inspect the inputs without Docker, run `go run ./dev/repo contexts DEST linux/amd64 [S[/C]]` with a new destination. Omit the selection for all commands. The command writes each context under `DEST/S/C` and prints the IDs after the entire batch succeeds. For one command without peers, use `go run ./dev/repo context S/C DEST [linux/amd64|linux/arm64]`. Both forms support Linux amd64 and arm64.
 
 The [Bake matrix](docker-bake.hcl) consumes the selected IDs from the checked plan. There is no service list to maintain in HCL. One invocation builds the batch and loads local tags or writes separate OCI layouts. Buildx may schedule targets concurrently. If a batch fails, rerun it before using any local tag.
 
@@ -20,7 +22,9 @@ The runtime adds one root-owned executable at `/app` with mode 0555 to Distroles
 
 Run `just verify-images` from a clean checkout on an isolated Linux amd64 runner with a local Docker socket, Docker Engine 28 or later, Buildx, Compose, curl, Skopeo and the repository security tools. Local cross-platform runs require Linux amd64 emulation, `sort -z` and `sha256sum`. They provide development feedback. Native Linux amd64 CI is required for release evidence. When the host lacks `readelf`, the driver uses the pinned Go image to read the executable with a read-only mount and networking disabled.
 
-The driver requires an assigned run directory and plan. Each run creates a private Docker bridge and an ephemeral registry published only on a random loopback port. A fresh BuildKit container uses a bridge for its build steps and writes OCI layouts directly to the host. The builder needs no registry access for export. The temporary Docker configuration contains only CLI plugin links.
+The driver requires an assigned run directory and plan. It uses `contexts DEST linux/amd64 --plan FILE` to compare the saved plan with the complete current inventory. Focused checks use `--focus FILE` for an ordered subset including all declared peers. Both modes reject stale records, unknown or duplicate IDs and missing peers before Bake. On a mismatch, check the selected checkout and repeat verification with a fresh plan.
+
+Each run creates a private Docker bridge and an ephemeral registry published only on a random loopback port. A fresh BuildKit container uses a bridge for its build steps and writes OCI layouts directly to the host. The builder needs no registry access for export. The temporary Docker configuration contains only CLI plugin links.
 
 Buildx checks the shared Dockerfile separately, then Bake emits one OCI index per command with SLSA v1 provenance. The commit timestamp supplies `SOURCE_DATE_EPOCH`. The driver looks up each expected image name in Buildx metadata and hashes the corresponding index. A temporary Skopeo policy permits unsigned OCI inputs only under the physical image directory for this run. Skopeo copies the full index to the loopback registry with `--all --preserve-digests`. The reported destination digest must match the saved index. Each `images/S/C/` directory in the run contains the following evidence.
 

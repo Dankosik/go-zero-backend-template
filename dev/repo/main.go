@@ -21,8 +21,9 @@ func run(args []string) error {
 	case len(args) == 1 && (args[0] == "list" || args[0] == "build" || args[0] == "linux"):
 	case len(args) == 2 && (args[0] == "run" || args[0] == "build" || args[0] == "list" && args[1] == "--json"):
 	case (len(args) == 3 || len(args) == 4) && args[0] == "context" && strings.Contains(args[1], "/"):
+	case len(args) >= 3 && len(args) <= 5 && args[0] == "contexts" && (len(args) != 5 || args[3] == "--plan" || args[3] == "--focus"):
 	default:
-		return errors.New("use list [--json], build [S[/C]], run S[/C], linux or context S/C DEST [linux/amd64|linux/arm64]")
+		return errors.New("use list [--json], build [S[/C]], run S[/C], linux, context S/C DEST [PLATFORM] or contexts DEST PLATFORM [S[/C] | --plan FILE | --focus FILE]")
 	}
 	inv, err := discover()
 	if err != nil {
@@ -46,6 +47,16 @@ func run(args []string) error {
 		return nil
 	case "linux":
 		return linux.buildAll(inv)
+	case "contexts":
+		p, err := imagePlatform(args[2])
+		if err != nil {
+			return err
+		}
+		targets, err := inv.imageTargets(args[3:])
+		if err != nil {
+			return err
+		}
+		return p.imageContexts(inv.module, targets, args[1])
 	case "build":
 		if len(args) == 1 {
 			return native.buildAll(inv)
@@ -56,17 +67,14 @@ func run(args []string) error {
 		return err
 	}
 	if args[0] == "context" {
-		target := linux
+		p := linux
 		if len(args) == 4 {
-			switch args[3] {
-			case "linux/amd64":
-			case "linux/arm64":
-				target.arch = "arm64"
-			default:
-				return fmt.Errorf("unsupported image platform %q", args[3])
+			p, err = imagePlatform(args[3])
+			if err != nil {
+				return err
 			}
 		}
-		return target.imageContext(inv.module, t, args[2])
+		return p.imageContext(inv.module, t, args[2])
 	}
 	if err := native.build(inv.module, t); err != nil {
 		return err

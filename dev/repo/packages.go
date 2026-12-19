@@ -24,6 +24,18 @@ var (
 	linux  = platform{"linux", "amd64", "0", "out/linux"}
 )
 
+func imagePlatform(name string) (platform, error) {
+	p := linux
+	switch name {
+	case "linux/amd64":
+	case "linux/arm64":
+		p.arch = "arm64"
+	default:
+		return platform{}, fmt.Errorf("unsupported image platform %q", name)
+	}
+	return p, nil
+}
+
 func (p platform) goCommand(args ...string) *exec.Cmd {
 	cmd := exec.Command("go", args...)
 	cmd.Stderr = os.Stderr
