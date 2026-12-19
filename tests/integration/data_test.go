@@ -52,6 +52,7 @@ func (l *lab) generate(t *testing.T) {
 		}
 	}
 	run(t, l.product, "just", "add-service", "notes", "api")
+	run(t, l.product, "just", "add-service", "solo", "api")
 	fixture := l.root + "/tests/adoption/testdata/notes"
 	install := func(name string) { write(t, l.product+"/"+name, read(t, fixture+"/"+name)) }
 	install("api/http/notes.api")
@@ -69,15 +70,7 @@ func (l *lab) generate(t *testing.T) {
 	run(t, l.product, "just", "generate")
 	run(t, l.product, "go", "mod", "tidy", "-diff")
 	run(t, l.product, "go", "run", "./dev/generator", "check")
-	tool := l.product + "/dev/migrate/main.go"
-	check(t, os.Rename(tool, tool+".removed"))
-	cmd := exec.CommandContext(t.Context(), "just", "list-targets", "--json")
-	cmd.Dir = l.product
-	out, err := cmd.CombinedOutput()
-	if err == nil || !bytes.Contains(out, []byte("dev/migrate")) {
-		t.Fatal("missing migration tool did not stop inventory")
-	}
-	check(t, os.Rename(tool+".removed", tool))
+	l.rejectMismatches(t)
 	plan := run(t, l.product, "just", "list-targets", "--json")
 	var inv struct {
 		Tools []string `json:"tools"`
@@ -88,6 +81,39 @@ func (l *lab) generate(t *testing.T) {
 	}
 	l.compile(t, l.product, l.scratch+"/migrate", "build", "./dev/migrate")
 	l.compile(t, l.root, l.scratch+"/case", "test", "-c", "-tags=data", "./tests/integration/probe")
+}
+
+func (l *lab) rejectMismatches(t *testing.T) {
+	t.Helper()
+	reject := func(diagnostic string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "just", "list-targets", "--json")
+		cmd.Dir = l.product
+		out, err := cmd.CombinedOutput()
+		if err == nil || !bytes.Contains(out, []byte(diagnostic)) {
+			t.Fatalf("inventory did not reject %s", diagnostic)
+		}
+	}
+	for _, file := range []string{"dev/migrate/main.go", "dev/postgres.just", "services/notes/migrations"} {
+		path := l.product + "/" + file
+		check(t, os.Rename(path, path+".removed"))
+		reject(file)
+		check(t, os.Rename(path+".removed", path))
+	}
+	api := l.product + "/services/notes/etc/notes.yaml"
+	solo := l.product + "/services/solo/etc/solo.yaml"
+	config, plain := read(t, api), read(t, solo)
+	write(t, api, plain)
+	reject("notes/notes imports")
+	write(t, api, config)
+	write(t, solo, config)
+	reject("services/solo/migrations")
+	sql := l.product + "/services/solo/migrations/00001_solo.sql"
+	write(t, sql, []byte("-- +goose Up\nSELECT 1;\n"))
+	reject("solo/solo imports")
+	check(t, os.Remove(sql))
+	check(t, os.Remove(filepath.Dir(sql)))
+	write(t, solo, plain)
 }
 
 func (l *lab) buildImage(t *testing.T) {
@@ -103,15 +129,15 @@ func (l *lab) buildImage(t *testing.T) {
 		t.Fatal("invalid image record")
 	}
 	tag := image.Repo + ":local"
-	if docker(t, "image", "inspect", "--format", "{{.Id}} {{.Config.User}}", tag) != image.ID+" 65532:65532" {
-		t.Fatal("expected non-root image at the built ID")
-	}
 	t.Cleanup(func() {
 		got, err := exec.Command("docker", "image", "inspect", "--format", "{{.Id}}", tag).Output()
 		if err != nil || strings.TrimSpace(string(got)) != image.ID || exec.Command("docker", "image", "rm", tag).Run() != nil {
 			t.Error("could not retire owned image tag")
 		}
 	})
+	if docker(t, "image", "inspect", "--format", "{{.Id}} {{.Config.User}}", tag) != image.ID+" 65532:65532" {
+		t.Fatal("expected non-root image at the built ID")
+	}
 	l.app = image.ID
 }
 

@@ -382,6 +382,7 @@ def record_tests(mode, stage):
         require(mode == "template" and names and len(names) == len(set(names)), "Invalid data test policy")
         cases, meta = suite("data", ["-tags", "data", "-timeout", "15m", "./tests/integration"],
                             {(root + "/tests/integration", name) for name in names})
+        meta["required"] = names
         write(Path(ENV["REPO_SCRATCH"], "data.json"), dict(tests=cases, suites={"data": meta}))
         return
     required = {(root + "/dev/generator", "TestCheckBoundariesIncludesTestImports"),

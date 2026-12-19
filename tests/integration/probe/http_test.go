@@ -98,6 +98,7 @@ func TestReadiness(t *testing.T) {
 	const body = `{"id":1}`
 	const want = `{"title":"first","revision":1}`
 	request(ctx, api, path, body).expect(t, 200, want)
+	request(ctx, api, path, `{"id":2}`).expect(t, 200, `{"title":"second","revision":1}`)
 	request(ctx, api, path, `{"id":3}`).expect(t, 404, "not_found")
 	request(ctx, api, path, `{"id":1,"id":2}`).expect(t, 400, "invalid_request")
 	request(ctx, api, path, `{"space_id":2,"id":1}`).expect(t, 400, "invalid_request")
