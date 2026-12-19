@@ -23,7 +23,10 @@ func (l *GetNoteLogic) GetNote(req *types.GetNoteRequest) (*types.GetNoteRespons
 	if req.ID <= 0 {
 		return nil, failure(http.StatusBadRequest)
 	}
-	note, err := l.notes.Get(l.ctx, req.ID)
+	return noteResponse(l.notes.Get(l.ctx, req.ID))
+}
+
+func noteResponse(note repository.Note, err error) (*types.GetNoteResponse, error) {
 	if errors.Is(err, repository.ErrNotFound) {
 		return nil, failure(http.StatusNotFound)
 	}

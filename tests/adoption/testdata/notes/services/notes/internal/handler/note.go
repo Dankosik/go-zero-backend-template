@@ -12,12 +12,16 @@ import (
 )
 
 func decodeNote[T any](w http.ResponseWriter, r *http.Request, maxBytes int64, req *T) bool {
+	return allowNote(w) && web.Decode(w, r, maxBytes, req)
+}
+
+func allowNote(w http.ResponseWriter) bool {
 	access, err := os.ReadFile("/run/notes/access")
 	if err != nil || string(access) != "allow" {
 		web.Problem(w, http.StatusForbidden)
 		return false
 	}
-	return web.Decode(w, r, maxBytes, req)
+	return true
 }
 
 func writeNote(w http.ResponseWriter, r *http.Request, resp any, err error) {

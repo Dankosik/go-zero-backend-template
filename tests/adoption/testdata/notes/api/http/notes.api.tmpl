@@ -39,6 +39,11 @@ service notes-api {
 
     @handler GetNote
     post /v1/notes/get (GetNoteRequest) returns (GetNoteResponse)
+{{- if .Cache}}
+
+    @handler DisplayNote
+    post /v1/notes/display (GetNoteRequest) returns (GetNoteResponse)
+{{- end}}
 
     @handler RenameNote
     post /v1/notes/rename (RenameNoteRequest) returns (RenameNoteResponse)
