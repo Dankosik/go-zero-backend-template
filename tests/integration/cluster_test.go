@@ -84,7 +84,9 @@ func (l *lab) secrets(t *testing.T, cache bool) {
 		case "notes_app", "notes_migrator", "postgres":
 			dir := l.scratch + "/" + who
 			write(t, dir+"/password", password)
-			write(t, dir+"/ca.crt", crt)
+			if who != "postgres" {
+				write(t, dir+"/ca.crt", crt)
+			}
 		}
 	}
 	write(t, l.scratch+"/probe/ca.crt", crt)

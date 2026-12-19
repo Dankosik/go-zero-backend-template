@@ -13,6 +13,15 @@ func TestOffline(t *testing.T) {
 	ctx := t.Context()
 	observer := session(t, "postgres")
 	blocker := session(t, "postgres")
+	warm := make(chan reply, 8)
+	for range 4 {
+		for _, endpoint := range []string{api, replica} {
+			go func() { warm <- request(ctx, endpoint, "/v1/notes/get", item(5)) }()
+		}
+	}
+	for range 8 {
+		(<-warm).expect(t, 200, representation(5))
+	}
 	before := reads(t, observer)
 	execSQL(t, blocker, "BEGIN; LOCK TABLE app.note IN ACCESS EXCLUSIVE MODE")
 	done := make(chan reply, 4)
@@ -34,7 +43,7 @@ func TestOffline(t *testing.T) {
 		request(ctx, endpoint, "/readyz", "").expect(t, 200, "")
 		request(ctx, endpoint, "/v1/notes/get", item(5)).expect(t, 200, representation(5))
 	}
-	for _, many := range []bool{false, true} {
+	for step, many := range []bool{false, true} {
 		time.Sleep(150 * time.Millisecond)
 		type sample struct {
 			r   reply
@@ -47,7 +56,8 @@ func TestOffline(t *testing.T) {
 		var times []time.Duration
 		start := time.Now()
 		for i := range total {
-			scheduled := start.Add(time.Duration(i/4) * 10 * time.Millisecond)
+			interval := 10 * time.Millisecond / time.Duration(step+1)
+			scheduled := start.Add(time.Duration(i/4) * interval)
 			time.Sleep(time.Until(scheduled))
 			go func() {
 				address := []string{api, replica}[i%2]

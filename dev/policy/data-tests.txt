@@ -20,6 +20,7 @@ TestCache/client
 TestCache/display
 TestCache/access
 TestCache/pause
+TestCache/deniedWrites
 TestCache/preview
 TestCache/outage
 TestCache/recovery

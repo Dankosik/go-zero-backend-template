@@ -81,12 +81,14 @@ func held(t *testing.T, admin *pgx.Conn, who string, n int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
+	peak := 0
 	for {
 		var count int
 		err := admin.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE usename=$1 AND wait_event_type='Lock' AND cardinality(pg_blocking_pids(pid))>0`, who).Scan(&count)
 		if err != nil || ctx.Err() != nil {
-			t.Fatalf("expected %d observed lock waiters, found %d", n, count)
+			t.Fatalf("expected %d observed lock waiters, peak %d", n, peak)
 		}
+		peak = max(peak, count)
 		if count >= n {
 			return
 		}

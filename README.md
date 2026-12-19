@@ -86,6 +86,10 @@ From the template checkout run `just new-project example.org/library ../library 
 
 Follow the [product instructions](dev/templates/product.md#select-postgresql) to set up a new local database. To exercise a complete example on disposable storage run the [data checks](tests/data.md) from the template. The example stays in the test suite.
 
+## Add a display cache
+
+Use `just new-project example.org/library ../library --postgres --cache` to install both integrations or choose only `--cache`. The [product guide](dev/templates/product.md#select-a-cache) describes setup. A [public display](internal/platform/cache/README.md) can tolerate short staleness. Use a separate authoritative operation for current state.
+
 ## Check a service image
 
 With the locked tools active and a local Docker daemon, run these tasks in the new product.

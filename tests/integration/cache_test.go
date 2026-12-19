@@ -47,6 +47,7 @@ func TestCache(t *testing.T) {
 	t.Run("access", func(t *testing.T) { l.probe(t, "TestCacheDenied") })
 	write(t, l.scratch+"/notes_app/access", []byte("allow"))
 	t.Run("pause", func(t *testing.T) { l.probe(t, "TestPause") })
+	t.Run("deniedWrites", func(t *testing.T) { l.probe(t, "TestCacheWriteFailure") })
 	t.Run("preview", func(t *testing.T) { l.probe(t, "TestPreview") })
 	stop(t, cache)
 	t.Run("outage", func(t *testing.T) { l.probe(t, "TestOffline") })
@@ -62,7 +63,7 @@ func TestCache(t *testing.T) {
 			counts[event.Outcome]++
 		}
 	}
-	for _, name := range []string{"cache_hit", "cache_empty", "cache_miss", "cache_invalid", "cache_stale", "cache_set", "cache_del", "cache_timeout", "cache_error", "source_start", "source_rejected", "display_capacity"} {
+	for _, name := range []string{"cache_hit", "cache_empty", "cache_miss", "cache_invalid", "cache_stale", "cache_set", "cache_del", "cache_set_failed", "cache_del_failed", "cache_timeout", "cache_error", "source_start", "source_rejected", "display_capacity"} {
 		if counts[name] == 0 {
 			t.Errorf("missing observed display outcome %s", name)
 		}

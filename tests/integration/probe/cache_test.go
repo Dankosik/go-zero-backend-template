@@ -211,8 +211,56 @@ func TestDisplay(t *testing.T) {
 }
 
 func TestCacheDenied(t *testing.T) {
+	op := operator(t)
+	dto := fmt.Sprintf(`{"format":1,"id":1,"space_id":1,"visibility":"public","locale":"ru","revision":2,"title":"revised","sampled_before_ms":%d}`, time.Now().UnixMilli())
+	if op.Set(t.Context(), key(1), dto, time.Minute).Err() != nil {
+		t.Fatal("missing warm denial control")
+	}
 	request(t.Context(), api, display, item(1)).expect(t, 403, "forbidden")
 	request(t.Context(), replica, display, "{").expect(t, 403, "forbidden")
+}
+
+func TestCacheWriteFailure(t *testing.T) {
+	ctx := t.Context()
+	op := operator(t)
+	request(ctx, api, display, item(75)).expect(t, 200, representation(75))
+	old, err := op.Get(ctx, key(75)).Result()
+	if err != nil {
+		t.Fatal("missing initial fill")
+	}
+	if op.Do(ctx, "ACL", "SETUSER", "notes_display", "-del", "-set").Err() != nil {
+		t.Fatal("could not withhold cache writes")
+	}
+	defer func() {
+		if op.Do(ctx, "ACL", "SETUSER", "notes_display", "+del", "+set").Err() != nil || op.Do(ctx, "ACL", "LOG", "RESET").Err() != nil {
+			t.Error("could not restore cache writes")
+		}
+	}()
+	req := change(75, 1, 75, "owner")
+	request(ctx, replica, rename, req).expect(t, 200, `{"revision":2}`)
+	request(ctx, api, "/v1/notes/get", item(75)).expect(t, 200, `{"title":"owner","revision":2}`)
+	if got, err := op.Get(ctx, key(75)).Result(); err != nil || got != old {
+		t.Fatal("expected a retained old snapshot after denied DEL")
+	}
+	if !op.Expire(ctx, key(75), time.Minute).Val() {
+		t.Fatal("could not retain old entry for the age test")
+	}
+	var record struct {
+		Sample int64 `json:"sampled_before_ms"`
+	}
+	if json.Unmarshal([]byte(old), &record) != nil || record.Sample <= 0 {
+		t.Fatal("expected original sample")
+	}
+	time.Sleep(time.Until(time.UnixMilli(record.Sample + 1949)))
+	request(ctx, api, display, item(75)).expect(t, 200, `{"title":"owner","revision":2}`)
+	if value, err := op.Get(ctx, key(75)).Result(); err != nil || value != old {
+		t.Fatal("expected denied SET")
+	}
+	request(ctx, replica, rename, req).expect(t, 200, `{"revision":2}`)
+	entries, err := op.Do(ctx, "ACL", "LOG", 10).Slice()
+	if err != nil || len(entries) != 2 {
+		t.Fatal("expected only the two deliberate cache denials")
+	}
 }
 
 func TestPause(t *testing.T) {
