@@ -65,29 +65,39 @@ func verifyVersion(name, flag, want string) error {
 	return nil
 }
 
-func verifyGoTools(names ...string) error {
-	const manifest = "dev/tools/go.mod"
-	data, err := os.ReadFile(manifest)
+const toolManifest = "dev/tools/go.mod"
+
+var toolPackages = map[string]string{
+	"goctl":              "github.com/zeromicro/go-zero/tools/goctl",
+	"protoc-gen-go":      "google.golang.org/protobuf/cmd/protoc-gen-go",
+	"protoc-gen-go-grpc": "google.golang.org/grpc/cmd/protoc-gen-go-grpc",
+	"govulncheck":        "golang.org/x/vuln/cmd/govulncheck",
+}
+
+func parseToolModule(data []byte) (*modfile.File, error) {
+	mod, err := modfile.Parse(toolManifest, data, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	mod, err := modfile.Parse(manifest, data, nil)
-	if err != nil {
-		return err
+	if mod.Module == nil || mod.Go == nil || len(mod.Replace) != 0 || len(mod.Tool) != len(toolPackages) {
+		return nil, errors.New("dev/tools/go.mod: expected four pinned tools without replacements")
 	}
-	packages := map[string]string{
-		"goctl":              "github.com/zeromicro/go-zero/tools/goctl",
-		"protoc-gen-go":      "google.golang.org/protobuf/cmd/protoc-gen-go",
-		"protoc-gen-go-grpc": "google.golang.org/grpc/cmd/protoc-gen-go-grpc",
-		"govulncheck":        "golang.org/x/vuln/cmd/govulncheck",
-	}
-	if mod.Module == nil || mod.Go == nil || len(mod.Replace) != 0 || len(mod.Tool) != len(packages) {
-		return errors.New("dev/tools/go.mod: expected four pinned tools without replacements")
-	}
-	for _, pkg := range packages {
+	for _, pkg := range toolPackages {
 		if !slices.ContainsFunc(mod.Tool, func(t *modfile.Tool) bool { return t.Path == pkg }) {
-			return fmt.Errorf("%s: missing tool %s", manifest, pkg)
+			return nil, fmt.Errorf("%s: missing tool %s", toolManifest, pkg)
 		}
+	}
+	return mod, nil
+}
+
+func verifyGoTools(names ...string) error {
+	data, err := os.ReadFile(toolManifest)
+	if err != nil {
+		return err
+	}
+	mod, err := parseToolModule(data)
+	if err != nil {
+		return err
 	}
 	versions := make(map[string]string)
 	for _, dep := range mod.Require {
@@ -107,9 +117,9 @@ func verifyGoTools(names ...string) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
-		if info.Path != packages[name] || info.GoVersion != "go"+mod.Go.Version ||
+		if info.Path != toolPackages[name] || info.GoVersion != "go"+mod.Go.Version ||
 			info.Main.Path != info.Path && info.Main.Path+"/cmd/"+name != info.Path {
-			return fmt.Errorf("%s: package or Go version differs from %s", name, manifest)
+			return fmt.Errorf("%s: package or Go version differs from %s", name, toolManifest)
 		}
 		for _, dep := range append(info.Deps, &info.Main) {
 			if dep.Replace != nil || versions[dep.Path] != dep.Version ||

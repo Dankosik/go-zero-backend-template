@@ -17,12 +17,17 @@ func TestProjectUsesOnlyCommittedProductFiles(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "source")
 	const policy = "dev/policy/exceptions.json"
+	tools, err := os.ReadFile("../tools/go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
 	fixture := fstest.MapFS{
 		"go.mod":                            {Data: []byte("module source.invalid/base\n")},
+		"dev/tools/go.mod":                  {Data: tools},
 		"dev/policy/mode":                   {Data: []byte("template\n")},
-		policy:                              {Data: []byte(`[{"owner":"template","id":"EXAMPLE-1"}]`)},
 		"dev/templates/product.md":          {Data: []byte("committed")},
 		"dev/templates/product-security.md": {Data: []byte("private reporting")},
+		policy:                              {Data: []byte(`[{"owner":"template","id":"EXAMPLE-1"}]`)},
 		"dev/templates/product-generator.go.tmpl": {Data: []byte("package main\n")},
 		".github/workflows/ci.yml":                {Data: []byte("committed workflow")},
 		"internal/platform/peer/client_test.go": {Data: []byte(`package peer_test
@@ -127,6 +132,24 @@ import (
 			t.Errorf("accepted product module %q", module)
 		}
 	}
+	t.Run("committedToolReplacement", func(t *testing.T) {
+		const manifest = "dev/tools/go.mod"
+		if err := os.WriteFile(manifest, append(tools, "\nreplace golang.org/x/net => ../local\n"...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git("add", manifest)
+		git("commit", "-qm", "local tool dependency")
+		if err := os.WriteFile(manifest, tools, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git("add", manifest)
+		if err := newProject("product.invalid/app", "../second"); err == nil || !strings.Contains(err.Error(), manifest) {
+			t.Fatalf("committed tool replacement error = %v", err)
+		}
+		if _, err := os.Lstat("../second"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected product after invalid tool graph: %v", err)
+		}
+	})
 	if err := os.Symlink("../main.go", "dev/templates/link"); err != nil {
 		t.Fatal(err)
 	}

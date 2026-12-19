@@ -155,7 +155,7 @@ var projectAssets = []string{
 	"internal/platform/web/json.go", "internal/platform/web/json_test.go", "internal/platform/web/server.go", "internal/platform/web/server_test.go",
 	"internal/platform/peer/client.go", "internal/platform/peer/client_test.go", "internal/platform/peer/server.go", "internal/platform/peer/server_test.go",
 	"dev/internal/probe/plan_test.go", "dev/internal/probe/compose_test.go", "dev/internal/probe/runtime_test.go",
-	"dev/policy/mode", "dev/policy/exceptions.json", "dev/tools/go.mod", "dev/tools/go.sum",
+	"dev/policy/mode", "dev/policy/exceptions.json", toolManifest, "dev/tools/go.sum",
 	"dev/templates/api-double.go.tmpl", "dev/templates/rpc-double.go.tmpl",
 	"dev/templates/api-smoke.go.tmpl", "dev/templates/rpc-smoke.go.tmpl", "dev/templates/worker-smoke.go.tmpl",
 	"dev/templates/buf.gen.yaml.tmpl", "dev/templates/config.go.tmpl", "dev/templates/context.go.tmpl",
@@ -231,6 +231,9 @@ func configureProject(files map[string][]byte, commit, modulePath string) error 
 		if replacement.New.Version == "" {
 			return errors.New("template module has a local replacement")
 		}
+	}
+	if _, err := parseToolModule(files[toolManifest]); err != nil {
+		return err
 	}
 	if err := mod.AddModuleStmt(modulePath); err != nil {
 		return err

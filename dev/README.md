@@ -35,7 +35,7 @@ The peer option reads the existing profile and inspects a Buf descriptor. It nev
 
 ### Publication and recovery
 
-`new-project` reads an allowlist of committed Git blobs at HEAD. Create a new directory outside the source tree under an existing parent. Commit template edits before testing distribution. The project includes the MIT notice and `.foundation.json` with source revision, module and generator format. It needs no Git history to add a service. Read the [product guide](templates/product.md).
+`new-project` reads an allowlist of committed Git blobs at HEAD. It rejects a local replacement in the runtime module and any replacement in the tool module before creating the project. Create a new directory outside the source tree under an existing parent. Commit template edits before testing distribution. The project includes the MIT notice and `.foundation.json` with source revision, module and generator format. It needs no Git history to add a service. Read the [product guide](templates/product.md).
 
 Before computing the initial file hashes, the exporter sets the product mode and initializes `dev/policy/exceptions.json` to `[]`. The [product security owner](templates/product-security.md#risk-acceptance) reviews exceptions independently. Leave existing product policies intact when upgrading or reverting the exporter.
 
