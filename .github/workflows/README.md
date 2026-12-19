@@ -76,7 +76,7 @@ This command updates and squash-merges live PRs. It only updates the next same-r
 
 After a verified hosted run, require `repository-required` from GitHub Actions on the protected default branch. Require an up-to-date branch or a merge queue. Retain owner review for workflow, tool, release and exception changes. Use an independent reviewer when the hosting team can supply one. Keep write tokens, private dependencies, persistent runners, production networks and deployment environments out of pull requests. Never execute fork code in a privileged `pull_request_target` or `workflow_run` job.
 
-Review the [Renovate settings](../renovate.json) and explicitly enable the updater for your organization. Review tool input files, custom image locks and CLI download hashes separately. Reproduce the clean installation and inspect the generation diff after a pin changes. Automation cannot install repository protection or authorize a release for a copied project.
+Review the [Renovate settings](../renovate.json) and explicitly enable the updater for your organization. Both Go cache keys include [the tool manifest](../../dev/tools/go.mod) and [sums](../../dev/tools/go.sum). Review the four tool directives and indirect x/net and OpenTelemetry updates alongside the runtime graph. Check custom image locks and CLI download hashes separately. Reproduce the clean installation and inspect the generation diff after a pin changes. Automation cannot install repository protection or authorize a release for a copied project.
 
 ## Candidate
 

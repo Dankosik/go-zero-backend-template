@@ -96,7 +96,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go-proxy
-          key: public-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'dev/tools/goctl/*.in', 'dev/tools.sh', 'mise.lock') }}
+          key: public-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'dev/tools/go.mod', 'dev/tools/go.sum', 'dev/tools.sh', 'mise.lock') }}
       - name: Use cached archives through Go checksum verification
         if: steps.modules.outputs.cache-hit == 'true'
         run: echo "GOPROXY=file://$HOME/go-proxy,https://proxy.golang.org,direct" >> "$GITHUB_ENV"
@@ -106,7 +106,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'dev/tools/goctl/*.in', 'dev/tools.sh', 'mise.lock') }}
+          key: go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'dev/tools/go.mod', 'dev/tools/go.sum', 'dev/tools.sh', 'mise.lock') }}
       - name: Measure restored cache sizes
         if: matrix.part != 'product' && steps.plan.outputs.profile != '' && steps.plan.outputs.profile != 'integrity' && steps.plan.outputs.profile != 'docs' && hashFiles('dev/product.sh') != ''
         run: |-

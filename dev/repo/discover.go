@@ -61,14 +61,17 @@ func scanSources(tools []string) ([]string, map[string]bool, error) {
 		if !entry.IsDir() {
 			files[file] = true
 		}
+		if entry.Name() == "go.mod" && file != "go.mod" && file != "dev/tools/go.mod" {
+			return fmt.Errorf("%s: nested Go module", file)
+		}
+		if strings.HasPrefix(file, "dev/tools/") && strings.HasSuffix(file, ".go") {
+			return fmt.Errorf("%s: the tools module must contain declarations only", file)
+		}
 		if slices.Contains(parts, "testdata") && !command && file != "services/testdata" {
 			return nil
 		}
 		if entry.Name() == ".git" && file != ".git" {
 			return fmt.Errorf("%s: nested Git repository", file)
-		}
-		if entry.Name() == "go.mod" && file != "go.mod" {
-			return fmt.Errorf("%s: nested Go module", file)
 		}
 		owners.Observe(parts, !entry.IsDir())
 		if command && len(parts) > 5 && strings.HasSuffix(file, ".go") {

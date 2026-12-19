@@ -79,6 +79,8 @@ Use `just test solo` while editing. Run `just verify-change BASE_SHA` on a clean
 
 Review the initial file inventory in `.foundation-files.json`. Its hashes describe the files as delivered before product edits. The module and source commit are in `.foundation.json`. Service contracts and generated hashes live in the service tree. Update the editable black-box checks in `services/<service>/smoke/<command>` as public behavior changes. Run `just build solo` to produce `out/bin/solo/solo/app`.
 
+The only nested module is [dev/tools](dev/tools/go.mod). Keep it free of Go source and replacements. It pins goctl, both Protobuf plugins and govulncheck separately from the service graph. Review `go -C dev/tools list tool`, update the tool module and its sums together, then rerun `just tools`, `just audit-tools` and `just check`. From a clean commit, run `just security` to scan both modules, the four tool targets and installed generator binaries.
+
 Initialize Git and commit the project after adding a service. Configure [private reporting](SECURITY.md) and review both workflows and the policies under `dev/policy` before enabling CI. Assign a product security owner for [risk acceptance](SECURITY.md#risk-acceptance). The product starts with no scanner exceptions.
 
 Run the full checks on a Linux amd64 runner with Docker, Compose, Buildx, Python 3.11+, Bash, Git and network access to public tools and advisory databases. Run `just audit-tools` and `just doctor release`. On the first clean root commit run `just bootstrap`. For later changes use `just pr BASE_SHA` with the full prior commit ID available locally. Check `out/reports/checks.json` after success.

@@ -317,20 +317,24 @@ def tools():
         require(exe and Path(exe).samefile(output("mise", "which", name)),
                 f"Unexpected {name} on PATH, use the locked mise tools")
         versions[name] = dict(version=version, sha256=digest(exe))
-    for name, module, version in (
-        ("goctl", "github.com/zeromicro/go-zero/tools/goctl", "v1.11.0"),
-        ("protoc-gen-go", "google.golang.org/protobuf", "v1.36.12"),
-        ("protoc-gen-go-grpc", "google.golang.org/grpc/cmd/protoc-gen-go-grpc", "v1.6.2"),
-        ("go-licenses", "github.com/google/go-licenses/v2", "v2.0.1"),
-        ("govulncheck", "golang.org/x/vuln", "v1.11.0"),
-        ("skopeo", "go.podman.io/skopeo", "v1.25.2"),
-    ):
+    declared = output("go", "-C", "dev/tools", "list", "-mod=readonly",
+                      "-f", "{{.ImportPath}} {{.Module.Path}} {{.Module.Version}}", "tool")
+    commands = [(Path(pkg).name, pkg, module, version)
+                for pkg, module, version in (line.split() for line in declared.splitlines())]
+    require({c[0] for c in commands} == {"goctl", "protoc-gen-go", "protoc-gen-go-grpc", "govulncheck"}
+            and len(commands) == 4, "Unexpected Go tool declarations")
+    commands.extend([
+        ("go-licenses", "github.com/google/go-licenses/v2", "github.com/google/go-licenses/v2", "v2.0.1"),
+        ("skopeo", "go.podman.io/skopeo/cmd/skopeo", "go.podman.io/skopeo", "v1.25.2"),
+    ])
+    for name, pkg, module, version in commands:
         exe = Path(".tools/bin", name)
         require(exe.is_file() and exe.samefile(shutil.which(name) or "."),
                 f"Missing project tool {name}, run just tools and just audit-tools")
-        info = output("go", "version", "-m", str(exe)).splitlines()
-        require(info[0].endswith("go" + pins["go"]) and
-                any(line.split()[:3] == ["mod", module, version] for line in info),
+        info = json.loads(output("go", "version", "-m", "-json", str(exe)))
+        require(info["GoVersion"] == "go" + pins["go"] and info["Path"] == pkg and
+                info["Main"]["Path"] == module and info["Main"]["Version"] == version
+                and not info["Main"].get("Replace"),
                 f"{name} has unexpected build information")
         versions[name] = dict(version=version, sha256=digest(exe))
     versions["docker"] = output("docker", "version", "--format", "{{.Server.Version}}")
@@ -339,10 +343,11 @@ def tools():
     versions["mise"] = output("mise", "--version")
     versions["python"] = sys.version.split()[0]
     manifests = {p: digest(p) for p in ("go.mod", "go.sum", "mise.toml", "mise.lock",
-                                        "dev/tools/goctl/go.mod.in", "dev/tools/goctl/go.sum.in",
+                                        "dev/tools/go.mod", "dev/tools/go.sum",
                                         "build/Dockerfile", "build/docker-bake.hcl", "build/images.lock.json")}
-    return dict(tools=versions, manifests=manifests, modules=output("go", "list", "-mod=readonly",
-                                                                  "-m", "all").splitlines())
+    return dict(tools=versions, manifests=manifests,
+                modules=output("go", "list", "-mod=readonly", "-m", "all").splitlines(),
+                tool_modules=output("go", "-C", "dev/tools", "list", "-mod=readonly", "-m", "all").splitlines())
 
 
 def suite(name, args, expected):

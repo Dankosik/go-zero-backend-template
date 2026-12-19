@@ -2,12 +2,10 @@ package main
 
 import (
 	"crypto/sha256"
-	"debug/buildinfo"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -24,80 +22,10 @@ func main() {
 	}
 }
 
-type toolset int
-
-const (
-	goOnly toolset = iota
-	apiTools
-	peerTools
-	rpcTools
-)
-
-func (s service) tools() toolset {
-	switch {
-	case s.Kind == "rpc":
-		return rpcTools
-	case s.Client != "":
-		return peerTools
-	case s.Kind == "api":
-		return apiTools
-	default:
-		return goOnly
-	}
-}
-
-func verifyTools(need toolset) error {
-	for _, tool := range []struct {
-		set              toolset
-		name, flag, want string
-	}{
-		{goOnly, "go", "version", "go version go1.27.5 "},
-		{apiTools, "goctl", "--version", "goctl version 1.11.0 "},
-		{peerTools, "buf", "--version", "1.76.0"},
-		{rpcTools, "protoc", "--version", "libprotoc 37.0"},
-		{rpcTools, "protoc-gen-go", "--version", "protoc-gen-go v1.36.12"},
-		{rpcTools, "protoc-gen-go-grpc", "--version", "protoc-gen-go-grpc 1.6.2"},
-	} {
-		if tool.set > need {
-			continue
-		}
-		out, err := exec.Command(tool.name, tool.flag).Output()
-		if err != nil {
-			return fmt.Errorf("require %s: %w", tool.name, err)
-		}
-		got := strings.TrimSpace(string(out))
-		if !(got == tool.want || strings.HasSuffix(tool.want, " ") && strings.HasPrefix(got, tool.want)) {
-			return fmt.Errorf("require %s reporting %q, got %q", tool.name, strings.TrimSpace(tool.want), got)
-		}
-	}
-	if need == goOnly {
-		return nil
-	}
-	path, err := exec.LookPath("goctl")
-	if err != nil {
-		return err
-	}
-	info, err := buildinfo.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("verify goctl build: %w", err)
-	}
-	required := map[string]string{
-		"golang.org/x/net":             "v0.65.0",
-		"go.opentelemetry.io/otel":     "v1.48.0",
-		"go.opentelemetry.io/otel/sdk": "v1.48.0",
-	}
-	for _, dep := range info.Deps {
-		if dep.Replace == nil && required[dep.Path] == dep.Version {
-			delete(required, dep.Path)
-		}
-	}
-	if info.GoVersion != "go1.27.5" || info.Main.Version != "v1.11.0" || len(required) != 0 {
-		return errors.New("goctl build differs from the pinned toolchain or security updates, run just tools --api")
-	}
-	return nil
-}
-
 func runServices(args []string, extraUsage string) error {
+	if len(args) == 2 && args[0] == "verify-tools" && args[1] == "govulncheck" {
+		return verifyGoTools("govulncheck")
+	}
 	if len(args) == 1 && args[0] == "verify-tools" {
 		return verifyTools(rpcTools)
 	}

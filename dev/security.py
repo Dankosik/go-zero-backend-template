@@ -188,6 +188,8 @@ def go_scan(report, scratch, name, path, profile, *, binary=False, tests=False):
     args = ["govulncheck", "-db", database, "-format=json", "-scan=symbol", "-mode=" + mode]
     if tests:
         args.append("-test")
+    if path == "tool":
+        args = ["go", "-C", "dev/tools", "tool", *args]
     messages = list(events(output(*args, path, env=profile)))
     config, = [v for k, v in messages if k == "config"]
     inventory, = [v for k, v in messages if k == "SBOM"]
@@ -198,12 +200,20 @@ def go_scan(report, scratch, name, path, profile, *, binary=False, tests=False):
             and config["scan_level"] == "symbol" and config["scan_mode"] == mode,
             "unexpected Go scan configuration")
     info = json.loads(output("go", "version", "-m", "-json", path)) if binary else None
-    root = info["Main"]["Path"] if binary else output("go", "list", "-mod=readonly", path, env=profile)
-    require(root in inventory["roots"] and inventory["modules"] and
+    if path == "tool":
+        roots = output("go", "-C", "dev/tools", "list", "-mod=readonly", "tool", env=profile).splitlines()
+        require(len(roots) == 4 and sorted(inventory["roots"]) == sorted(roots),
+                "Go scan missed declared tools")
+        root = path
+    else:
+        root = info["Main"]["Path"] if binary else output("go", "list", "-mod=readonly", path, env=profile)
+        require(root in inventory["roots"], "Go scan missed " + name)
+    require(inventory["modules"] and
             inventory["go_version"] == output("go", "env", "GOVERSION"), "Go scan missed " + name)
     subject = digest(Path(path)) if binary else report["tested"]
     report["go"].append(dict(mode=mode, target=name, subject=subject, profile=profile, tests=tests,
-                             root=root, version=inventory["go_version"], modules=len(inventory["modules"])))
+                             root=root, roots=inventory["roots"], version=inventory["go_version"],
+                             modules=len(inventory["modules"])))
     advisories = {v["id"]: v for k, v in messages if k == "osv"}
     matches = {}
     for kind, event in messages:
@@ -227,11 +237,7 @@ def osv(report, scratch):
         check_archive(database, r"[a-zA-Z0-9_-]+\.json")
         require(any(name.startswith("GO-") for name in database.namelist())
                 and database.testzip() is None, "invalid OSV snapshot")
-    folder = scratch / "goctl"
-    folder.mkdir()
-    for name in ("go.mod", "go.sum"):
-        shutil.copyfile(Path("dev/tools/goctl", name + ".in"), folder / name)
-    manifests = {Path("go.mod").resolve(): "go.mod", folder / "go.mod": "dev/tools/goctl/go.mod.in"}
+    manifests = {Path(name).resolve(): name for name in ("go.mod", "dev/tools/go.mod")}
     config = scratch / "osv.toml"
     config.touch(exist_ok=False)
     args = [arg for path in manifests for arg in ("--lockfile", path)]
@@ -276,6 +282,7 @@ def scan_checkout(folder, revision):
 
 def source(report, folder, scratch):
     history = scan_checkout(folder, report["tested"])
+    command("go", "run", "./dev/generator", "verify-tools", "govulncheck")
     report.update(history=history, go_db=go_database(scratch), notices={})
     osv(report, scratch)
     plan = read(folder / "plan.json")
@@ -283,6 +290,7 @@ def source(report, folder, scratch):
     require(plan["tools"] and plan["targets"], "empty Go scan plan")
     for tool in plan["tools"]:
         go_scan(report, scratch, tool, "./" + tool, native, tests=True)
+    go_scan(report, scratch, "dev/tools", "tool", native)
     for name in ("goctl", "protoc-gen-go", "protoc-gen-go-grpc"):
         go_scan(report, scratch, name, shutil.which(name), native, binary=True)
     for target in plan["targets"]:
@@ -483,9 +491,11 @@ def main(action, *args):
     tested = output("git", "rev-parse", "HEAD")
     policy = command("git", "cat-file", "blob", f"{tested}:{POLICY}").stdout
     require(policy == POLICY.read_bytes(), "exception file differs from the tested commit")
+    scanner_version = output("go", "-C", "dev/tools", "list", "-mod=readonly", "-m",
+                             "-f", "{{.Version}}", "golang.org/x/vuln")
     report = dict(policy=exceptions(policy), go=[], findings=[], tested=tested,
                   material=source_material(tested),
-                  versions={"gitleaks": pins["gitleaks"], "govulncheck": "1.11.0"})
+                  versions={"gitleaks": pins["gitleaks"], "govulncheck": scanner_version.removeprefix("v")})
     if action == "source":
         require(output("osv-scanner", "--version").splitlines()[0] ==
                 "osv-scanner version: " + pins["osv-scanner"], "unexpected OSV scanner")

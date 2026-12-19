@@ -10,7 +10,7 @@ The [local runtime decisions](foundation.md) and [verification record](../../tes
 | --- | --- | --- |
 | [001](001-go-zero.md) | Accepted direction | Use go-zero and goctl as the service foundation. |
 | [002](002-delivery.md) | Superseded by 005 | Provisional delivery selection and alternatives. |
-| [003](003-distribution.md) | Accepted direction | Start with one module and separate product generation from the reference shop. |
+| [003](003-distribution.md) | Accepted direction | Keep one runtime module, isolate the tool graph and separate product generation from the reference shop. |
 | [004](004-contracts.md) | Accepted direction | Derive OpenAPI, use Protobuf for RPC and events, verify access tokens separately from login. |
 | [005](005-delivery-profile.md) | Accepted direction | Use PostgreSQL, River, JetStream and a transactional Inbox with explicit recovery limits. |
 | [006](006-observability.md) | Accepted direction | Use optional OTLP export, Prometheus, VictoriaLogs, Tempo, Grafana and Alertmanager. |

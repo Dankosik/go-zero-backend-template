@@ -170,6 +170,8 @@ focused() {
   if selected dependencies; then
     step tidy go mod tidy -diff
     step modules go mod verify
+    step tools-tidy go -C dev/tools mod tidy -diff
+    step tools-modules go -C dev/tools mod verify
   fi
   case "$profile" in
     runtime|runtime+worker|images+worker) ;;

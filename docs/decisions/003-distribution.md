@@ -1,10 +1,12 @@
-# ADR 003 — One module and two outputs
+# ADR 003 — One runtime module and two outputs
 
 **Status — accepted direction.** Template maintainers own the generator and updates. Product teams own their adopted checkout, release schedule and deployment.
 
 ## Decision
 
-Start with a single Go module and independent service commands. Keep infrastructure code under `internal/platform`. Use the source repository to demonstrate the complete shop. Generate a clean product with its own module path and selected capabilities. Preserve the MIT notice and record the source revision.
+Start with a single runtime Go module and independent service commands. Keep infrastructure code under `internal/platform`. Use the source repository to demonstrate the complete shop. Generate a clean product with its own module path and selected capabilities. Preserve the MIT notice and record the source revision.
+
+Allow one nested [tool module](../../dev/tools/go.mod). It contains declarations and checksums for goctl, the two Protobuf plugins and govulncheck. Keeping their build graph separate lets the product update its runtime dependencies independently. Root `./...` checks skip this module, so verify both graphs and scan all four `tool` targets explicitly. Export both manifests with their installer and verification policy. Keep executable plugins on PATH for goctl and Buf and scan the installed generators.
 
 The demonstration must use the same generator and integration paths offered to adopters. A generated product must build and pass CI without shop data, a checkout of the source template or a running generator. Its own pinned tools run during verification of generated outputs. [ADR 009](009-repository.md) separates template adoption checks from product checks and preserves the distribution inventory for future upgrades.
 
