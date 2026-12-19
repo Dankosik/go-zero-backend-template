@@ -159,8 +159,15 @@ def main(folder):
         fixture = subprocess.check_output([sys.executable, "-IB", "tests/compatibility/reference.py"])
         report["fixture"] = json.loads(fixture)
         require(report["fixture"]["status"] == "pass", "Incomplete compatibility fixture")
+    migrations = dict(status="not_applicable", reason="No database")
+    if "dev/migrate" in plan["tools"]:
+        migrations = json.loads(subprocess.check_output([
+            sys.executable, "-IB", "dev/migrations.py", "check", inputs["base"] or ""]))
+    else:
+        require(not any("/migrations/" in path for path in old.keys() | new.keys()),
+                "Restore migration history and its tool before verification")
     report.update(schema=1, release="first-release", status="pass", rollback_authorized=False,
-                  migrations=dict(status="not_applicable", reason="No database"),
+                  migrations=migrations,
                   events=dict(status="not_applicable", reason="No messaging"),
                   jobs=dict(status="not_applicable", reason="No durable jobs"))
     with receipt.open("x") as f:

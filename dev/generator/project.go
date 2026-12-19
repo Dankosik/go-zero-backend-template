@@ -176,7 +176,8 @@ var projectAssets = []string{
 }
 
 var postgresAssets = []string{
-	"dev/migrate/main.go", "dev/postgres.just", "deploy/postgres.sql",
+	"dev/migrate/main.go", "dev/migrate/history.go", "dev/migrate/manifest.go",
+	"dev/postgres.just", "dev/migrations.py", "deploy/postgres.sql",
 	"internal/platform/postgres/pool.go", "internal/platform/postgres/pool_test.go",
 }
 

@@ -284,6 +284,26 @@ def verify_inputs(folder, files, action):
 
         payload = {prefix + name for name in ("context.sha256", "go-version.json", "inventory.syft.json",
                                               "sbom.spdx.json", "oci/index.json", "oci/oci-layout")}
+        if target.get("postgres"):
+            package = prefix + "migration/"
+            schema = "services/" + owner
+            manifest = read(folder / package / "manifest.json")
+            migrations = compatibility["migrations"]
+            require(migrations["status"] == "pass" and
+                    manifest == dict(owner=owner, target=key, revision=tested, image=image["digest"],
+                                     binary=files[package + "migrate"], check=files[package + schema + "/verify.sql"],
+                                     files=migrations["owners"][schema]),
+                    f"{key}: migration package differs from the admitted image or source")
+            payload.update(package + name for name in ("migrate", "manifest.json", schema + "/verify.sql"))
+            require(manifest["files"], "Missing service SQL")
+            for entry in manifest["files"]:
+                path = package + schema + "/migrations/" + entry["name"]
+                require(files[path] == entry["sha256"], f"{key}: SQL hash mismatch")
+                payload.add(path)
+            if local:
+                require(digest((ROOT / "out/linux/_tools/dev/migrate/app").read_bytes()) == manifest["binary"]
+                        and digest((ROOT / schema / "verify.sql").read_bytes()) == manifest["check"],
+                        f"{key}: migration binary or postconditions differ from source build")
         if local:
             with (ROOT / "out/linux" / key / "app").open("rb") as stream:
                 require(hashlib.file_digest(stream, "sha256").hexdigest() == image["binary_sha256"],

@@ -183,6 +183,9 @@ candidate_image() {
         platform:$platform, revision:$revision, source_date_epoch:$epoch, rootfs:.rootfs.diff_ids}
     ' "$(blob_path "$dir" "$config")" > "$dir/image.json"
     set_ref "$id" "$repo@$manifest"
+    if jq -e --arg id "$id" '.targets[] | select(.id==$id and .postgres==true)' "$plan" >/dev/null; then
+        python3 -IB dev/migrations.py package "$id" "$digest" "$dir/migration"
+    fi
 }
 
 elf_headers() {
