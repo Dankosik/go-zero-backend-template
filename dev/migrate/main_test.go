@@ -8,6 +8,7 @@ import (
 func TestMigrationInput(t *testing.T) {
 	for _, valid := range []string{
 		"-- +goose Up\nCREATE TABLE app.example (id bigint);\n",
+		"-- +goose Up\nUPDATE app.example SET title = CASE\n WHEN title = '' THEN 'n/a' ELSE title\n END;\n",
 		"-- note\n-- +goose Up\nSELECT 1;\n-- +goose Down\nSELECT 2;\n",
 		"-- +goose Up\n-- +goose StatementBegin\nSELECT 1;\n-- +goose StatementEnd\n",
 	} {

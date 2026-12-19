@@ -153,6 +153,8 @@ func (l *lab) buildImage(t *testing.T) {
 	l.app = image.ID
 }
 
+var migrationOutcome = regexp.MustCompile("^(postgres_config|postgres_target|migration_(usage|sources|timeout|failed|history|postconditions|bundle|session)|applied=[0-9]+)$")
+
 func (l *lab) migrate(t *testing.T, expect string) {
 	t.Helper()
 	id := l.start(t, "65532:65532", "/migrate", []string{"--workdir", "/", "--mount", bind(l.scratch+"/migrate", "/migrate"),
@@ -164,7 +166,7 @@ func (l *lab) migrate(t *testing.T, expect string) {
 		code = 1
 	}
 	if got := expectExit(t, id, code); got != expect {
-		if !regexp.MustCompile("^(postgres_config|postgres_target|migration_(usage|sources|timeout|failed|history|postconditions|bundle|session)|applied=[0-9]+)$").MatchString(got) {
+		if !migrationOutcome.MatchString(got) {
 			got = "unexpected output"
 		}
 		t.Fatalf("expected migration outcome %s, got %s", expect, got)

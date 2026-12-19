@@ -143,7 +143,14 @@ func (l *lab) manifest(t *testing.T, revision string) string {
 
 func (l *lab) releaseJob(t *testing.T, d delivery) string {
 	t.Helper()
-	return l.start(t, "65532:65532", "/release/migrate", []string{"--platform", "linux/amd64", "--workdir", "/release",
+	id := l.prepareJob(t, d)
+	docker(t, "start", id)
+	return id
+}
+
+func (l *lab) prepareJob(t *testing.T, d delivery) string {
+	t.Helper()
+	return l.create(t, "65532:65532", "/release/migrate", []string{"--platform", "linux/amd64", "--workdir", "/release",
 		"--mount", bind(d.path, "/release"), "--mount", bind(l.scratch+"/notes_migrator", "/run/migration"),
 		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS=127.0.0.1:5432"}, d.runtime,
 		"notes", "--release", d.revision, d.image, d.hash)
@@ -215,9 +222,10 @@ func (l *lab) upgrade(t *testing.T) {
 	}
 	for _, name := range []string{"TestDDLTimeout", "TestLostLock"} {
 		if !t.Run(name, func(t *testing.T) {
+			job := l.prepareJob(t, d)
 			observer := l.startProbe(t, name)
 			waitLog(t, observer, "table held")
-			job := l.releaseJob(t, d)
+			docker(t, "start", job)
 			got := expectExit(t, job, 1)
 			var state struct{ StartedAt, FinishedAt time.Time }
 			check(t, json.Unmarshal([]byte(docker(t, "inspect", "--format", "{{json .State}}", job)), &state))
@@ -230,10 +238,11 @@ func (l *lab) upgrade(t *testing.T) {
 			return
 		}
 	}
+	a, b := l.prepareJob(t, d), l.prepareJob(t, d)
 	observer := l.startProbe(t, "TestUpgrade")
 	if !t.Run("concurrent", func(t *testing.T) {
 		waitLog(t, observer, "old reader ready")
-		a, b := l.releaseJob(t, d), l.releaseJob(t, d)
+		docker(t, "start", a, b)
 		replies := []string{expectExit(t, a, 0), expectExit(t, b, 0)}
 		slices.Sort(replies)
 		if !slices.Equal(replies, []string{"applied=0", "applied=1"}) {
@@ -272,11 +281,21 @@ func (l *lab) upgrade(t *testing.T) {
 		}
 	})
 	t.Run("postconditions", func(t *testing.T) {
-		l.psql(t, "notes", "REVOKE SELECT (subtitle) ON app.note FROM notes_app;")
-		if expectExit(t, l.releaseJob(t, d), 1) != "migration_postconditions" {
-			t.Fatal("empty Up hid a missing grant")
+		for _, change := range []struct{ apply, restore string }{
+			{"REVOKE SELECT (subtitle) ON app.note FROM notes_app", "GRANT SELECT (subtitle) ON app.note TO notes_app"},
+			{"GRANT UPDATE (space_id) ON app.note TO notes_app", "REVOKE UPDATE (space_id) ON app.note FROM notes_app"},
+			{"GRANT INSERT (space_id,id,title) ON app.note TO notes_app", "REVOKE INSERT (space_id,id,title) ON app.note FROM notes_app"},
+			{"GRANT UPDATE (title) ON app.edit TO notes_app", "REVOKE UPDATE (title) ON app.edit FROM notes_app"},
+			{"ALTER TABLE app.note DROP CONSTRAINT note_pkey, ADD PRIMARY KEY (space_id,id,title)", "ALTER TABLE app.note DROP CONSTRAINT note_pkey, ADD PRIMARY KEY (space_id,id)"},
+			{"ALTER TABLE app.edit DROP CONSTRAINT edit_pkey, ADD PRIMARY KEY (space_id,actor,op,note_id)", "ALTER TABLE app.edit DROP CONSTRAINT edit_pkey, ADD PRIMARY KEY (space_id,actor,op)"},
+		} {
+			l.psql(t, "notes", change.apply+";")
+			got := expectExit(t, l.releaseJob(t, d), 1)
+			l.psql(t, "notes", change.restore+";")
+			if got != "migration_postconditions" {
+				t.Fatal("empty Up hid a grant or primary-key change")
+			}
 		}
-		l.psql(t, "notes", "GRANT SELECT (subtitle) ON app.note TO notes_app;")
 		if expectExit(t, l.releaseJob(t, d), 0) != "applied=0" {
 			t.Fatal("repaired deployment did not verify")
 		}
@@ -333,12 +352,19 @@ func (l *lab) rehearseFailures(t *testing.T, d delivery) {
 	l.migrate(t, "migration_history")
 	l.psql(t, "notes", "DROP INDEX CONCURRENTLY app.idx_revision;")
 	l.migrate(t, "applied=1")
-	write(t, filepath.Join(dir, "00006_duplicate.sql"), []byte("-- +goose NO TRANSACTION\n-- +goose Up\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_duplicated ON app.note (revision);\n"))
+	l.psql(t, "notes", "INSERT INTO app.marker(v) SELECT v FROM app.marker;")
+	write(t, filepath.Join(dir, "00006_duplicate.sql"), []byte("-- +goose NO TRANSACTION\n-- +goose Up\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_duplicated ON app.marker (v);\n"))
 	l.migrate(t, "migration_failed")
 	l.assertDB(t, `SELECT NOT indisvalid AND indisunique AND (SELECT max(version_id)=5 FROM migrations.goose_db_version)
    FROM pg_index WHERE indexrelid='app.idx_duplicated'::regclass`)
 	l.migrate(t, "migration_history")
 	l.psql(t, "notes", "DROP INDEX CONCURRENTLY app.idx_duplicated;")
+	l.psql(t, "notes", "DELETE FROM app.marker WHERE ctid=(SELECT ctid FROM app.marker LIMIT 1);")
+	l.migrate(t, "applied=1")
+	write(t, filepath.Join(dir, "00007_first.sql"), []byte("-- +goose NO TRANSACTION\n-- +goose Up\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pair ON app.note (title);\n"))
+	write(t, filepath.Join(dir, "00008_second.sql"), []byte("-- +goose NO TRANSACTION\n-- +goose Up\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_pair ON app.note (revision);\n"))
+	l.migrate(t, "migration_history")
+	l.assertDB(t, `SELECT indisvalid AND NOT indisunique AND pg_get_indexdef(indexrelid,1,true)='title' AND (SELECT max(version_id)=7 FROM migrations.goose_db_version) FROM pg_index WHERE indexrelid='app.idx_pair'::regclass`)
 }
 
 func (l *lab) assertDB(t *testing.T, sql string) {

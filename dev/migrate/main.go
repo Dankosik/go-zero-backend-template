@@ -123,16 +123,20 @@ func migrate(ctx context.Context, owner string, args []string) (applied int, err
 	if _, err := provider.GetDBVersion(ctx); err != nil {
 		return 0, err
 	}
-	results, err := provider.Up(ctx)
-	if err != nil {
-		return 0, err
-	}
-	for _, result := range results {
-		if result.Empty {
-			return 0, errSources
+	for {
+		result, err := provider.UpByOne(ctx)
+		if err == goose.ErrNoNextVersion {
+			break
 		}
+		if err != nil {
+			return applied, err
+		}
+		if result.Empty {
+			return applied, errSources
+		}
+		applied++
 	}
-	return len(results), guard.verify(ctx, db, checkSQL)
+	return applied, guard.verify(ctx, db, checkSQL)
 }
 
 func migrationFiles(owner string) (files fstest.MapFS, err error) {
@@ -170,7 +174,7 @@ func migrationFiles(owner string) (files fstest.MapFS, err error) {
 }
 
 var (
-	transactionSQL = regexp.MustCompile(`(?im)(^|;)\s*(begin|commit|end|rollback|abort|start\s+transaction|prepare\s+transaction|savepoint|release|set\s+transaction)\b`)
+	transactionSQL = regexp.MustCompile(`(?i)(^|;)(?:\s|--[^\n]*\n)*(begin|commit|end|rollback|abort|start\s+transaction|prepare\s+transaction|savepoint|release|set\s+transaction)\b`)
 	indexSQL       = regexp.MustCompile(`(?is)^create\s+(?:unique\s+)?index\s+concurrently\s+(?:if\s+not\s+exists\s+)?([a-z][a-z0-9_]{0,62})\s+on\s+app\.[a-z][a-z0-9_]*\s*[^;]+;\s*$`)
 )
 

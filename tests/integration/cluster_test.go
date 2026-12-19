@@ -113,6 +113,13 @@ var idPattern = regexp.MustCompile("^[a-f0-9]{64}$")
 
 func (l *lab) start(t *testing.T, uid, entry string, options []string, image string, args ...string) string {
 	t.Helper()
+	id := l.create(t, uid, entry, options, image, args...)
+	docker(t, "start", id)
+	return id
+}
+
+func (l *lab) create(t *testing.T, uid, entry string, options []string, image string, args ...string) string {
+	t.Helper()
 	network := "none"
 	if l.network != "" {
 		network = "container:" + l.network
@@ -156,7 +163,6 @@ func (l *lab) start(t *testing.T, uid, entry string, options []string, image str
 			t.Fatalf("unexpected mount at %s", m.Destination)
 		}
 	}
-	docker(t, "start", id)
 	return id
 }
 
@@ -176,7 +182,11 @@ func expectExit(t *testing.T, id string, code int) string {
 	status, out, err := waitOutput(ctx, id)
 	check(t, err)
 	if status != fmt.Sprint(code) {
-		t.Fatalf("expected exit %d, got %s", code, status)
+		info := "unspecified"
+		if token := strings.TrimSpace(string(out)); migrationOutcome.MatchString(token) {
+			info = token
+		}
+		t.Fatalf("expected exit %d, got %s (%s)", code, status, info)
 	}
 	return strings.TrimSpace(string(out))
 }
