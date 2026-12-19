@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -22,6 +23,14 @@ import (
 var errSources = errors.New("migration_sources")
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--check" {
+		data, err := io.ReadAll(os.Stdin)
+		if _, ok := validateUp(data); err != nil || !ok {
+			fmt.Fprintln(os.Stderr, "migration_sources")
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) != 2 && len(os.Args) != 6 {
 		fmt.Fprintln(os.Stderr, "migration_usage")
 		os.Exit(2)
@@ -89,10 +98,19 @@ func migrate(ctx context.Context, owner string, args []string) (applied int, err
 	if err != nil {
 		return 0, err
 	}
-	guard := &releaseLock{SessionLocker: locker, files: sources, release: release}
+	guard := &releaseLock{SessionLocker: locker, files: sources, release: release, indexes: make(map[int64]string)}
+	for _, file := range sources {
+		index, ok := validateUp(files[file.Name].Data)
+		if !ok {
+			return 0, errSources
+		}
+		if index != "" {
+			guard.indexes[file.Version] = index
+		}
+	}
 	provider, err := goose.NewProvider(goose.DialectPostgres, db, files,
 		goose.WithDisableGlobalRegistry(true),
-		goose.WithTableName("migrations.goose_db_version"),
+		goose.WithTableName(journalTable),
 		goose.WithSessionLocker(guard))
 	if err != nil || len(provider.ListSources()) != len(files) {
 		return 0, errSources
@@ -143,7 +161,7 @@ func migrationFiles(owner string) (files fstest.MapFS, err error) {
 			return nil, errSources
 		}
 		data, err := root.ReadFile(name)
-		if err != nil || !validAnnotations(data) {
+		if err != nil {
 			return nil, errSources
 		}
 		files[name] = &fstest.MapFile{Data: data}
@@ -152,45 +170,49 @@ func migrationFiles(owner string) (files fstest.MapFS, err error) {
 }
 
 var (
-	transactionSQL = regexp.MustCompile(`(?i)(^|;)\s*(begin|commit|end|rollback|abort|start\s+transaction|prepare\s+transaction|savepoint|release|set\s+transaction)\b`)
-	indexSQL       = regexp.MustCompile(`(?is)^create\s+(unique\s+)?index\s+concurrently\s+[^;]+;\s*$`)
+	transactionSQL = regexp.MustCompile(`(?im)(^|;)\s*(begin|commit|end|rollback|abort|start\s+transaction|prepare\s+transaction|savepoint|release|set\s+transaction)\b`)
+	indexSQL       = regexp.MustCompile(`(?is)^create\s+(?:unique\s+)?index\s+concurrently\s+(?:if\s+not\s+exists\s+)?([a-z][a-z0-9_]{0,62})\s+on\s+app\.[a-z][a-z0-9_]*\s*[^;]+;\s*$`)
 )
 
-func validAnnotations(data []byte) bool {
-	up, down, concurrent := false, false, false
+func validateUp(data []byte) (string, bool) {
+	var up, down, concurrent, block bool
 	var body strings.Builder
 	for line := range bytes.Lines(data) {
 		text := strings.TrimSpace(string(line))
 		if strings.HasPrefix(text, "--") && strings.Contains(strings.ToLower(text), "+goose") {
+			if !bytes.HasPrefix(line, []byte("--")) {
+				return "", false
+			}
 			switch text {
 			case "-- +goose Up":
 				if up {
-					return false
+					return "", false
 				}
 				up = true
 			case "-- +goose Down":
-				if !up || down {
-					return false
+				if !up || down || block {
+					return "", false
 				}
 				down = true
 			case "-- +goose NO TRANSACTION":
 				if up || concurrent {
-					return false
+					return "", false
 				}
 				concurrent = true
 			case "-- +goose StatementBegin", "-- +goose StatementEnd":
-				if !up || concurrent {
-					return false
+				if !up || concurrent || block == strings.HasSuffix(text, "Begin") {
+					return "", false
 				}
+				block = !block
 			default:
-				return false
+				return "", false
 			}
 		}
 		if text == "" || strings.HasPrefix(text, "--") {
 			continue
 		}
-		if !up || strings.Contains(text, "/*") {
-			return false
+		if !up || strings.Contains(text, "/*") || strings.Contains(strings.ToLower(text), "+goose") {
+			return "", false
 		}
 		if !down {
 			body.WriteString(text)
@@ -198,5 +220,15 @@ func validAnnotations(data []byte) bool {
 		}
 	}
 	sql := strings.TrimSpace(body.String())
-	return up && strings.HasSuffix(sql, ";") && strings.Trim(sql, "; \t\r\n") != "" && !transactionSQL.MatchString(sql) && (!concurrent || indexSQL.MatchString(sql))
+	if !up || block || !strings.HasSuffix(sql, ";") || strings.Trim(sql, "; \t\r\n") == "" || transactionSQL.MatchString(sql) {
+		return "", false
+	}
+	if concurrent {
+		m := indexSQL.FindStringSubmatch(sql)
+		if m == nil {
+			return "", false
+		}
+		return "app." + strings.ToLower(m[1]), true
+	}
+	return "", true
 }

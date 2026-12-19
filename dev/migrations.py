@@ -18,8 +18,6 @@ SQUAWK = {
 TRANSACTION = {"BEGIN", "COMMIT_TRANSACTION", "ROLLBACK_TRANSACTION", "PREPARE_TRANSACTION",
                "SAVEPOINT_CREATE", "ROLLBACK_TO_SAVEPOINT", "RELEASE_SAVEPOINT", "SET_TRANSACTION",
                "COMMIT_PREPARED", "ROLLBACK_PREPARED"}
-ANNOTATIONS = {"-- +goose Up", "-- +goose Down", "-- +goose StatementBegin",
-               "-- +goose StatementEnd", "-- +goose NO TRANSACTION"}
 TARGET = r"[a-z][a-z0-9]{0,30}"
 FILE = re.compile(r"([0-9]{5})_[a-z][a-z0-9_]*\.sql")
 FIXTURE = "tests/adoption/testdata/"
@@ -66,19 +64,17 @@ def parse(tool, file):
 
 
 def lint(tool, name, data):
-    text = data.decode()
-    tags = [s.strip() for s in text.splitlines() if s.lstrip().startswith("--") and "+goose" in s.lower()]
-    require(set(tags) <= ANNOTATIONS and tags.count("-- +goose Up") == 1
-            and tags.count("-- +goose Down") <= 1, f"{name}: unsupported Goose directives")
-    non_tx = "-- +goose NO TRANSACTION" in tags
-    up = text.split("-- +goose Down", 1)[0]
+    validated = subprocess.run(["go", "run", "./dev/migrate", "--check"], input=data, capture_output=True)
+    require(validated.returncode == 0, f"{name}: unsupported migration source")
+    lines = [line.rstrip() for line in data.decode().splitlines()]
+    non_tx = "-- +goose NO TRANSACTION" in lines
+    up = "\n".join(lines[:lines.index("-- +goose Down")] if "-- +goose Down" in lines else lines)
     with tempfile.TemporaryDirectory() as work:
         file = Path(work, name).absolute()
         file.write_text(up)
         kinds = parse(tool, file)
         require(not TRANSACTION.intersection(kinds), f"{name}: Goose owns transaction boundaries")
-        require(not non_tx or (kinds == ["CREATE_INDEX"] and tags[0] == "-- +goose NO TRANSACTION"
-                and re.search(r"(?im)^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+", up)),
+        require(not non_tx or kinds == ["CREATE_INDEX"],
                 f"{name}: expected one concurrent index")
         file.write_text("SET lock_timeout='1s';\nSET statement_timeout='5s';\n" + up)
         mode = "--no-assume-in-transaction" if non_tx else "--assume-in-transaction"
@@ -162,6 +158,7 @@ def package(target, image, dest):
                         "-o", binary, "./dev/migrate"], check=True,
                        env=os.environ | dict(GOOS="linux", GOARCH="amd64", GOAMD64="v1", CGO_ENABLED="0",
                                              GOWORK="off", GOENV="off", GOFLAGS="", GOTOOLCHAIN="local"))
+        binary.chmod(0o555)
         manifest = dict(owner=owner, target=target, revision=revision, image=image,
                         binary=digest(binary.read_bytes()), check=digest(check_sql), files=files)
         raw = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()

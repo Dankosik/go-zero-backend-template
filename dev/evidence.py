@@ -287,6 +287,8 @@ def verify_inputs(folder, files, action):
         if target.get("postgres"):
             package = prefix + "migration/"
             schema = "services/" + owner
+            require(stat.S_IMODE((folder / package / "migrate").stat().st_mode) == 0o555,
+                    f"{key}: migration command mode changed")
             manifest = read(folder / package / "manifest.json")
             migrations = compatibility["migrations"]
             require(migrations["status"] == "pass" and
@@ -509,6 +511,8 @@ def copy_candidate(folder, attachments, release, sums):
         target.parent.mkdir(parents=True, exist_ok=True)
         with (folder / name).open("rb") as src, target.open("xb") as dst:
             shutil.copyfileobj(src, dst)
+        if name.endswith("/migration/migrate"):
+            target.chmod(0o555)
     require(inventory(destination) == attachments, "evidence changed while sealing")
     create(destination / "release.json", release)
     create(destination / "SHA256SUMS", sums)

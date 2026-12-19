@@ -6,8 +6,11 @@ import (
 	"errors"
 	"time"
 
+	"github.com/pressly/goose/v3/database"
 	"github.com/pressly/goose/v3/lock"
 )
+
+const journalTable = "migrations.goose_db_version"
 
 var (
 	errHistory        = errors.New("migration_history")
@@ -19,6 +22,7 @@ type releaseLock struct {
 	lock.SessionLocker
 	files   []source
 	release string
+	indexes map[int64]string
 }
 
 func failure(ctx context.Context, kind error) error {
@@ -84,33 +88,21 @@ func (g *releaseLock) inspect(ctx context.Context, conn *sql.Conn, complete bool
 	if err != nil || journal != ledger || (!journal && (complete || !empty)) {
 		return failure(ctx, errHistory)
 	}
-	if !ledger {
-		_, err = tx.ExecContext(ctx, `CREATE TABLE migrations.release_file (
-			version bigint PRIMARY KEY CHECK (version > 0),
-			name text NOT NULL UNIQUE,
-			sha256 text NOT NULL,
-			release text NOT NULL
-		);
-		REVOKE ALL ON migrations.release_file FROM PUBLIC;
-		REVOKE UPDATE, DELETE, TRUNCATE, TRIGGER, REFERENCES, MAINTAIN ON migrations.release_file FROM CURRENT_USER`)
-		if err != nil {
-			return failure(ctx, errHistory)
-		}
+	if !ledger && !initializeHistory(ctx, tx) {
+		return failure(ctx, errHistory)
 	}
 	if !privateHistory(ctx, tx) {
 		return failure(ctx, errHistory)
 	}
-	admitted := 0
-	if journal {
-		var ok bool
-		admitted, ok = g.prefix(ctx, tx, complete)
-		if !ok {
-			return failure(ctx, errHistory)
-		}
+	admitted, ok := g.prefix(ctx, tx, !ledger, complete)
+	if !ok {
+		return failure(ctx, errHistory)
+	}
+	if !validObjects(ctx, tx) {
+		return failure(ctx, errPostconditions)
 	}
 	if complete {
-		if !validObjects(ctx, tx) || (checkSQL == "" && g.release != "local") ||
-			(checkSQL != "" && !passes(ctx, tx, checkSQL)) {
+		if (checkSQL == "" && g.release != "local") || (checkSQL != "" && !passes(ctx, tx, checkSQL)) {
 			return failure(ctx, errPostconditions)
 		}
 		return ctx.Err()
@@ -129,6 +121,23 @@ func (g *releaseLock) inspect(ctx context.Context, conn *sql.Conn, complete bool
 	return nil
 }
 
+func initializeHistory(ctx context.Context, tx *sql.Tx) bool {
+	store, err := database.NewStore(database.DialectPostgres, journalTable)
+	if err != nil || store.CreateVersionTable(ctx, tx) != nil ||
+		store.Insert(ctx, tx, database.InsertRequest{Version: 0}) != nil {
+		return false
+	}
+	_, err = tx.ExecContext(ctx, `CREATE TABLE migrations.release_file (
+		version bigint PRIMARY KEY CHECK (version > 0),
+		name text NOT NULL UNIQUE,
+		sha256 text NOT NULL,
+		release text NOT NULL
+	);
+	REVOKE ALL ON migrations.release_file FROM PUBLIC;
+	REVOKE UPDATE, DELETE, TRUNCATE, TRIGGER, REFERENCES, MAINTAIN ON migrations.release_file FROM CURRENT_USER`)
+	return err == nil
+}
+
 func privateHistory(ctx context.Context, tx *sql.Tx) bool {
 	var ok bool
 	err := tx.QueryRowContext(ctx, `SELECT
@@ -145,7 +154,7 @@ func privateHistory(ctx context.Context, tx *sql.Tx) bool {
 	return err == nil && ok
 }
 
-func (g *releaseLock) prefix(ctx context.Context, tx *sql.Tx, complete bool) (int, bool) {
+func (g *releaseLock) prefix(ctx context.Context, tx *sql.Tx, fresh, complete bool) (int, bool) {
 	admitted, ok := readRows(ctx, tx, `SELECT version, name, sha256, release
 		FROM migrations.release_file ORDER BY version`, func(i int, row *sql.Rows) bool {
 		var file source
@@ -153,7 +162,7 @@ func (g *releaseLock) prefix(ctx context.Context, tx *sql.Tx, complete bool) (in
 		return row.Scan(&file.Version, &file.Name, &file.SHA256, &release) == nil &&
 			i < len(g.files) && file == g.files[i] && (release == "local" || digestName.MatchString(release))
 	})
-	if !ok || admitted == 0 || (complete && admitted != len(g.files)) {
+	if !ok || (admitted == 0 && !fresh) || (complete && admitted != len(g.files)) {
 		return 0, false
 	}
 	count, ok := readRows(ctx, tx, `SELECT version_id, is_applied
@@ -168,7 +177,19 @@ func (g *releaseLock) prefix(ctx context.Context, tx *sql.Tx, complete bool) (in
 		}
 		return version == g.files[i-1].Version
 	})
-	return admitted, ok && count > 0 && (!complete || count == admitted+1)
+	if !ok || count == 0 || (complete && count != admitted+1) {
+		return 0, false
+	}
+	for _, file := range g.files[count-1:] {
+		if index, exists := g.indexes[file.Version]; exists {
+			var absent bool
+			err := tx.QueryRowContext(ctx, `SELECT to_regclass($1) IS NULL`, index).Scan(&absent)
+			if err != nil || !absent {
+				return 0, false
+			}
+		}
+	}
+	return admitted, true
 }
 
 func readRows(ctx context.Context, tx *sql.Tx, query string, valid func(int, *sql.Rows) bool) (int, bool) {
