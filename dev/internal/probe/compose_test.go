@@ -234,17 +234,24 @@ func (g group) interactive(ctx context.Context, t *testing.T, action, file strin
 	bin := g.compile(ctx, t)
 	g.Starting = true
 	write(t, file, g)
-	t.Cleanup(func() {
-		if t.Failed() {
-			t.Logf("keeping %s for recovery with just down %s, see deploy/README.md", file, g.App.ID)
-			g.cleanup(t)
-		}
-	})
 	save := func() {
 		next := file + "." + g.Owner
 		write(t, next, g)
 		require(t, os.Rename(next, file))
 	}
+	t.Cleanup(func() {
+		if err := ctx.Err(); err != nil && !t.Failed() {
+			t.Error(err)
+		}
+		if t.Failed() {
+			t.Logf("keeping %s for recovery with just down %s, see deploy/README.md", file, g.App.ID)
+			defer g.cleanup(t)
+			if !g.Starting {
+				g.Starting = true
+				save()
+			}
+		}
+	})
 	app := g.up(t)
 	save()
 	if g.Peer != nil {

@@ -273,13 +273,14 @@ func TestContainers(t *testing.T) {
 			g.Project = "smoke-" + g.Owner
 			g.load(t, dir, refs, roles, role)
 			var result evidence
-			if t.Run("isolated", func(t *testing.T) {
+			passed := t.Run("isolated", func(t *testing.T) {
 				t.Logf("%s owner %s", g.Project, g.Owner)
 				g.ensureUnused(t)
 				t.Cleanup(func() { g.cleanup(t) })
 				result = g.verify(ctx, t)
-				require(t, ctx.Err())
-			}) && dir != "" {
+			})
+			require(t, ctx.Err())
+			if passed && dir != "" {
 				write(t, filepath.Join(dir, "images", role.ID, "smoke.json"), result)
 			}
 		})
