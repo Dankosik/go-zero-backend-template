@@ -30,6 +30,10 @@ jobs:
       GOTELEMETRY: off
       GOMAXPROCS: "4"
     steps:
+      - name: Require protected main before checkout
+        run: |-
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_REF_PROTECTED" = true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -46,8 +50,6 @@ jobs:
           VERSION: ${{ inputs.version }}
           BASE: ${{ inputs.base }}
         run: |-
-          test "$GITHUB_REF" = refs/heads/main
-          test "$GITHUB_REF_PROTECTED" = true
           just candidate "$TARGET" "$VERSION" "$BASE"
           tar -C out -cf "$RUNNER_TEMP/candidate.tar" candidate
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

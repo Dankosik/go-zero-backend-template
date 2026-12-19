@@ -81,8 +81,8 @@ def revision(action, base=None):
             raise SystemExit("Unsupported GitHub event")
     if action == "candidate" and ENV.get("GITHUB_ACTIONS") == "true":
         require(ENV["GITHUB_EVENT_NAME"] == "workflow_dispatch"
-                and ENV["GITHUB_REF"] == "refs/heads/main" and tested == ENV["GITHUB_SHA"],
-                "Candidates require a dispatch on main")
+                and ENV["GITHUB_REF"] == "refs/heads/main" and ENV["GITHUB_REF_PROTECTED"] == "true"
+                and tested == ENV["GITHUB_SHA"], "Candidates require a dispatch on protected main")
         event = "workflow_dispatch"
     if action not in ("security", "images", "product"):
         if base is None:

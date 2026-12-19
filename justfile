@@ -155,4 +155,8 @@ candidate TARGET VERSION BASE:
 
 [group("release")]
 verify-evidence DIR:
-    @paths=$(mise bin-paths | paste -sd: -); PATH="$paths:$PATH" python3 -IB dev/evidence.py verify "$1"
+    @if ! command -v cosign >/dev/null; then \
+        command -v mise >/dev/null || { echo 'Put a trusted Cosign on PATH' >&2; exit 1; }; \
+        bin=$(mise which cosign); export PATH="${bin%/*}:$PATH"; \
+    fi; \
+    python3 -IB dev/evidence.py verify "$1"

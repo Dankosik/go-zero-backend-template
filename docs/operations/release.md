@@ -16,7 +16,13 @@ Choose the complete target ID from the plan. Supply the full commit ID of a dist
 
 The full run checks and rehearses every target in `out/reports`. Sealing copies the selected command's OCI layout, signature bundle, license notices, build records and inventories into a fresh sibling directory, `out/candidate`. Only this directory goes into the candidate archive. It also contains shared run evidence and four small records per other command, including peers — image identity, smoke results, security results and provenance. Those records let a receiver check the tested combination without distributing the other executables. Request a separate candidate to ship another command.
 
-Run the last command from a trusted checkout with the matching schema, Python 3.11+ and the pinned Cosign on PATH. It reads a directory offline. It never starts the images, runs a script from the package or pulls a tag. Use a private, read-only snapshot with no concurrent writer. If transporting an archive, have the receiver enforce size limits and reject duplicate entries, links, absolute paths and traversal **before** extraction. The directory check cannot reconstruct overwritten archive entries.
+The existing `just verify-evidence DIR` uses Cosign on PATH or looks up an installed copy with mise. On a separate machine put trusted Python 3.11+ and Cosign 3.1.6 on PATH. From a separately trusted revision copy only `dev/evidence.py` and `build/evidence.schema.json`, preserving those paths. Run the following in that directory with the extracted candidate elsewhere.
+
+```sh
+python3 -IB dev/evidence.py verify "$CANDIDATE_DIR"
+```
+
+The verifier works offline without an application checkout, Just, mise or Docker. It never starts the images, runs a script from the package or pulls a tag. Use a private, read-only snapshot with no concurrent writer. If transporting an archive, have the receiver enforce size limits and reject duplicate entries, links, absolute paths and traversal **before** extraction. The directory check cannot reconstruct overwritten archive entries.
 
 ## What verification covers
 

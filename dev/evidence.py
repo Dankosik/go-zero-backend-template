@@ -486,6 +486,11 @@ def copy_candidate(folder, attachments, release, sums):
 
 
 def main(action, directory, *request):
+    if action == "request":
+        require(len(request) == 1 and re.fullmatch(SCHEMA["$defs"]["id"]["pattern"], directory),
+                "expected a full service/command ID")
+        validate_version(request[0])
+        return
     require((action in ("check", "verify") and not request) or (action == "seal" and len(request) == 2),
             "expected check DIR, verify DIR or seal DIR SERVICE/COMMAND vX.Y.Z")
     folder = Path(directory).absolute()

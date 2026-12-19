@@ -8,11 +8,12 @@ if [[ $action == hosted ]]; then part=${CI_PART:-serial}; fi
 receipt_token=${GH_TOKEN:-}
 unset GH_TOKEN
 export GOTOOLCHAIN=local GOWORK=off GOENV=off GOFLAGS='' PYTHONDONTWRITEBYTECODE=1
-tool_paths=$(python3 -IB dev/verify.py tool-path)
-export PATH="$PWD/.tools/bin:$tool_paths:$PATH"
 if [[ $action == candidate ]]; then
   export REPO_CANDIDATE_ID=${3:?missing target} REPO_CANDIDATE_VERSION=${4:?missing version}
+  python3 -IB dev/evidence.py request "$REPO_CANDIDATE_ID" "$REPO_CANDIDATE_VERSION"
 fi
+tool_paths=$(python3 -IB dev/verify.py tool-path)
+export PATH="$PWD/.tools/bin:$tool_paths:$PATH"
 unset GOOS GOARCH GOEXPERIMENT GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 export GIT_NO_REPLACE_OBJECTS=1
 
@@ -215,6 +216,13 @@ if [[ $action == hosted || $action == change ]]; then
   fi
 fi
 
+if [[ $action == candidate ]]; then
+  phase=target
+  prepare
+  jq -e --arg id "$REPO_CANDIDATE_ID" '.targets | any(.id == $id)' "$report/plan.json" >/dev/null ||
+    { echo "Unknown candidate target. Run just list-targets --json" >&2; exit 2; }
+fi
+
 if [[ $(uname -sm) == 'Linux x86_64' && $action != source && $action != contracts && $action != security ]]; then
   phase=plugins
   export DOCKER_CONFIG="$scratch/docker"
@@ -250,11 +258,7 @@ fi
 step plain plain
 phase=tools
 timed tools just tools
-prepare
-if [[ $action == candidate ]]; then
-  jq -e --arg id "${3:?missing target}" '.targets | any(.id == $id)' "$report/plan.json" >/dev/null
-  [[ ${4:?missing version} =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 2
-fi
+if [[ $action != candidate ]]; then prepare; fi
 step source check_source
 step contracts python3 -IB dev/contracts.py "$report"
 if [[ $action == source ]]; then exit 0; fi
