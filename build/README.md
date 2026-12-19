@@ -4,15 +4,21 @@
 
 Run `just list-targets` to see the service and command pairs. Use `just image S/C` for one command and its declared peers, `just image S` for the primary command `S/S`, or `just images` for all commands. These tasks need Docker with Buildx, Bash, jq and shasum. They load images for the Docker host. The supported cross-build and verification target is Linux amd64.
 
-The [image driver](../dev/images.sh) prints the paths of the resulting `out/local/images/S/C/image.json` records. The checkout path determines the local tag prefix. The map in `out/local/refs.json` holds local image IDs. Rebuild after changing source. These images may contain uncommitted changes and have no release status.
+The [image driver](../dev/images.sh) prints the paths of the resulting `out/local/images/S/C/image.json` records. The checkout path determines the local tag prefix. Rebuild after changing source. These images may contain uncommitted changes and have no release status.
+
+Local builds in one checkout serialize tag updates. The driver checks every selected Docker image ID against its Bake target before replacing `out/local/refs.json` in one rename. A failed build or inspection leaves the previous map intact. Entries outside the selection survive a successful update. Tags can change during a failed build, so rerun the build before using them.
+
+Each `just up` and `just smoke` gets its own plan and ID map from that build. The driver releases the build lock before [running containers](../deploy/README.md). Another build can update the shared map during a probe. Local IDs only identify images in the local daemon. Release verification still requires the retained OCI index and the exact runnable manifest.
 
 ## Build and runtime
+
+The batch root contains `plan.json` for exactly the selected commands. Each Bake target sees only its own subdirectory. Interactive startup takes its private plan and IDs from the same batch.
 
 The driver asks `dev/repo contexts` to discover commands once per batch. For each selected command it queries the target platform's dependencies and copies module metadata, active Go sources, assembly files, headers and allowed embedded assets into a separate directory. The [ignore file](../.dockerignore) applies a second filter. Passing the checkout directly to Docker bypasses dependency selection.
 
 To inspect the inputs without Docker, run `go run ./dev/repo contexts DEST linux/amd64 [S[/C]]` with a new destination. Omit the selection for all commands. The command writes each context under `DEST/S/C` and prints the IDs after the entire batch succeeds. For one command without peers, use `go run ./dev/repo context S/C DEST [linux/amd64|linux/arm64]`. Both forms support Linux amd64 and arm64.
 
-The [Bake matrix](docker-bake.hcl) consumes the selected IDs from the checked plan. There is no service list to maintain in HCL. One invocation builds the batch and loads local tags or writes separate OCI layouts. Buildx may schedule targets concurrently. If a batch fails, rerun it before using any local tag.
+The [Bake matrix](docker-bake.hcl) consumes the selected IDs from the checked plan. There is no service list to maintain in HCL. One invocation builds the batch and loads local tags or writes separate OCI layouts. Buildx may schedule targets concurrently.
 
 The [Dockerfile](Dockerfile) checks the Go patch against `go.mod`, downloads and verifies modules in a separate layer and checks both module files for changes. Compilation uses the package directory, disables CGO and network access, and keeps only the Go build cache in a mutable cache mount. The builder uses the Dockerfile frontend bundled with BuildKit. Credentials have no build argument or layer in this workflow.
 

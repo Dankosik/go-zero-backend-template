@@ -11,6 +11,8 @@ just smoke S/C
 
 `up` runs the selected process and its declared RPC peer, if any. It checks the actual operation before returning. Repeating `up` reuses a healthy group with identical image IDs and configuration hashes. A change replaces that group. `probe` tests the running group and `down` removes it. A disposable `smoke` run uses its own group and checks startup refusals, normal operation and termination.
 
+Concurrent starts use the [image IDs selected by their own build](../build/README.md#local-images). Interactive commands serialize access to one group. Disposable runs can probe the same target concurrently. The driver records the full application and peer container IDs for interactive use. Cleanup checks the owner, project, role, image and available container IDs before removing each process. It leaves unrelated containers, networks and volumes alone.
+
 ## What runs
 
 The [Compose file](compose.yaml) starts the application with networking disabled. A peer and a temporary probe can join its network namespace. The only reachable addresses are inside this shared loopback network. There are no published ports or data volumes. Use `just run S/C` for direct access from the host.
@@ -25,8 +27,8 @@ During drain the probe waits for a new TCP connection to be refused. A connectio
 
 ## Recovery
 
-Interactive state and its lock are under `out/local/compose/<key>/`. The key hashes the physical checkout path and command ID. If startup was interrupted, first verify no driver still holds the lock. Remove only that stale, empty `lock` directory. Run `bash dev/smoke.sh down S/C` with the exact ID even if the command has since been removed from the plan. Then run `just up S/C` again.
+Interactive state and its lock are under `out/local/compose/<key>/`. The key hashes the physical checkout path and command ID. After a hard interruption such as SIGKILL, first verify no driver still holds the lock. Remove only that stale, empty `lock` directory. Keep `state.json`. Run `just down S/C` with the exact ID even if the command has since been removed from the plan. If Docker refused cleanup, fix the reported conflict or daemon error and retry the same command. Then run `just up S/C` again.
 
-Disposable runs print a random project and owner before startup. After a hard interruption, inspect `docker ps -a --filter label=dev.smoke.owner=OWNER` and compare the project and full container IDs with that run. Stop and remove only confirmed containers, starting with the peer and probe. On ephemeral CI runners discard the runner if ownership is uncertain. Avoid global prune and keep other projects' volumes intact.
+Disposable runs print a random project and owner before startup. After a hard interruption, inspect `docker ps -a --no-trunc --filter label=dev.smoke.owner=OWNER` and compare each full ID, image and project with that run. The app carries `com.docker.compose.project`. The peer and temporary probes carry `dev.smoke.project`. Stop and remove only confirmed containers by ID, starting with the probe and peer. On ephemeral CI runners discard the runner if ownership is uncertain. Avoid global prune and keep other projects' volumes intact.
 
 This local environment covers stateless processes. Database provisioning, cache, messaging, observability and identity profiles remain future work. Production deployment, TLS, durable data and access policy belong to the deployment environment.

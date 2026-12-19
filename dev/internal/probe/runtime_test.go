@@ -60,7 +60,16 @@ func workerLogs(t *testing.T, id, mode string, interval time.Duration) string {
 	}
 }
 
-func (g group) probe(t *testing.T, bin, id, mode string) {
+func create(t *testing.T, args []string) string {
+	args[0] = "create"
+	id := docker(t, args...)
+	if !validDigest.MatchString("sha256:" + id) {
+		t.Fatal("expected a full container ID")
+	}
+	return id
+}
+
+func (g group) probe(ctx context.Context, t *testing.T, bin, id, mode string) {
 	t.Helper()
 	network := "container:" + id
 	var logs string
@@ -68,12 +77,14 @@ func (g group) probe(t *testing.T, bin, id, mode string) {
 		network = "none"
 		logs = workerLogs(t, id, mode, time.Duration(g.App.Interval)*time.Millisecond)
 	}
-	args := append(g.args(network), "--rm", "-i", "--mount", mount(bin, "/probe"), "--entrypoint", "/probe",
+	args := append(g.args(network), "-i", "--mount", mount(bin, "/probe"), "--entrypoint", "/probe",
 		"-e", "SMOKE_MODE="+mode, "-e", "SMOKE_ADDR="+g.App.Listen, "-e", "SMOKE_PEER="+g.App.Peer,
 		g.App.Ref, "-test.v", "-test.run=^TestSmoke$", "-test.timeout=20s")
-	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	probeID := create(t, args)
+	defer docker(t, "rm", "-f", probeID)
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd := exec.CommandContext(ctx, "docker", "start", "-ai", probeID)
 	cmd.Stdin = strings.NewReader(logs)
 	stdout, err := cmd.StdoutPipe()
 	require(t, err)
@@ -116,7 +127,7 @@ func (g group) probe(t *testing.T, bin, id, mode string) {
 	t.Logf("%s %s passed", g.App.ID, mode)
 }
 
-func (g group) invalidStartup(t *testing.T) {
+func (g group) invalidStartup(ctx context.Context, t *testing.T) {
 	invalid := "Profile: local\nListenOn: 0.0.0.0:8080\nTimeoutMillis: 1000\nMaxBytes: 4096\nMaxConcurrent: 32\n"
 	if g.App.Peer != "" {
 		invalid += "Peer:\n  Target: " + g.App.Peer + "\n  TimeoutMillis: 400\n"
@@ -129,63 +140,66 @@ func (g group) invalidStartup(t *testing.T) {
 	require(t, os.WriteFile(path, []byte(invalid), 0444))
 	private := filepath.Join(dir, "private.yaml")
 	require(t, os.WriteFile(private, read(t, g.App.File), 0000))
-	for _, file := range []string{"", path, private} {
+	check := func(file string) {
 		args := g.args("none")
-		args[0] = "create"
 		if file != "" {
 			args = append(args, "--mount", mount(file, configPath))
 		}
-		id := docker(t, append(args, g.App.Ref)...)
-		ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+		id := create(t, append(args, g.App.Ref))
+		defer docker(t, "rm", "-f", id)
+		ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 		out, err := exec.CommandContext(ctx, "docker", "start", "--attach", id).CombinedOutput()
 		cancel()
 		state := docker(t, "inspect", "--format", "{{.State.ExitCode}} {{.State.OOMKilled}} {{.State.Status}}", id)
 		if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 1 || state != "1 false exited" || len(out) == 0 || strings.Contains(string(out), probe.Marker) {
 			t.Fatalf("%s startup with missing or invalid config %q must fail with exit 1 (%v)", g.App.ID, filepath.Base(file), err)
 		}
-		docker(t, "rm", id)
 	}
+	check("")
+	check(path)
+	check(private)
 }
 
-func (g group) controlled(t *testing.T, bin string) {
+func (g *group) controlled(ctx context.Context, t *testing.T, bin string) {
 	config := fmt.Sprintf("Profile: local\nListenOn: %s\nTimeoutMillis: 2000\nMaxBytes: 4096\nMaxConcurrent: 32\nPeer:\n  Target: %s\n  TimeoutMillis: 1900\n", g.App.Listen, g.App.Peer)
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	require(t, err)
 	g.App.File = filepath.Join(dir, "drain.yaml")
 	g.App.Hash = fmt.Sprintf("%x", sha256.Sum256([]byte(config)))
 	require(t, os.WriteFile(g.App.File, []byte(config), 0444))
+	g.AppContainer, g.PeerContainer, g.Peer = "", "", nil
 	app := g.up(t)
-	g.probe(t, bin, app, "drain")
+	g.probe(ctx, t, bin, app, "drain")
 }
 
-func (g group) verify(t *testing.T) evidence {
-	bin := g.compile(t)
-	g.invalidStartup(t)
+func (g *group) verify(ctx context.Context, t *testing.T) evidence {
+	bin := g.compile(ctx, t)
+	g.invalidStartup(ctx, t)
 	app := g.up(t)
 	result := evidence{image: g.App.image, Platform: g.App.Platform, UID: 65532, GID: 65532, ConfigHash: g.App.Hash,
 		Checks: []string{"startup-refusals", "runtime-inspection", "healthy"}}
 	if g.Peer != nil {
 		peer := g.startPeer(t, app)
-		g.probe(t, bin, app, "healthy")
+		g.probe(ctx, t, bin, app, "healthy")
 		terminate(t, peer)
-		g.probe(t, bin, app, "outage")
+		g.probe(ctx, t, bin, app, "outage")
 		docker(t, "start", peer)
 		g.inspect(t, peer, *g.Peer, "container:"+app)
-		g.probe(t, bin, app, "healthy")
+		g.probe(ctx, t, bin, app, "healthy")
 		terminate(t, peer)
 		terminate(t, app)
-		g.cleanup(t)
-		g.controlled(t, bin)
 		result.Peers = []image{g.Peer.image}
+		g.cleanup(t)
+		g.controlled(ctx, t, bin)
 		result.Checks = append(result.Checks, "peer-outage", "peer-recovery", "drain")
 	} else {
-		g.probe(t, bin, app, "healthy")
+		g.probe(ctx, t, bin, app, "healthy")
 		if g.App.Kind == "worker" {
 			terminate(t, app)
-			g.probe(t, bin, app, "stopped")
+			g.probe(ctx, t, bin, app, "stopped")
 			result.Checks = append(result.Checks, "ticks", "stopped")
 		} else {
-			g.probe(t, bin, app, "drain")
+			g.probe(ctx, t, bin, app, "drain")
 			result.Checks = append(result.Checks, "drain")
 		}
 	}

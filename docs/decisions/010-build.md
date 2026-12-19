@@ -6,6 +6,8 @@
 
 **Locked link checker, 20 December 2026.** Install Lychee through the same two-platform mise lock as other verification tools. Keep the generation-only installation independent. Verify the tool inventory, archive sources and digests before using the locked paths. File hashes in the report identify installed executables separately from download checksums. Revert the lock, installer and verifier together if a supported platform loses a verified archive.
 
+**Local image groups, 20 December 2026.** A second build can replace both checkout tags between a build and its probe. Updating one shared reference at a time also exposes a mixed group when inspection of a peer fails. Serialize local tag writers, check every selected ID against Bake metadata and replace the shared map once. Hand each startup its own plan and selected IDs before releasing the writer lock. Interactive state tracks container IDs so a label collision cannot authorize project-wide removal. Keep cleanup deadlines independent of probe cancellation.
+
 **Focused Docker checks, 16 December 2026.** The [shared Dockerfile run](https://github.com/Dankosik/go-zero-backend-template/actions/runs/49809416388) spent 230 seconds on the independent worker path and 186 seconds on template images. Runtime probes took 29 seconds combined. Keep the probes and separate the costs of independent installation and transfer from mounted configuration checks. The [CI profile rules](../../.github/workflows/README.md#docker-checks) own selection and cache recovery.
 
 Use one disposable builder for focused template and worker images with separate contexts. A generated worker in the guide export establishes runtime behavior. It cannot prove cold installation. Check the latter on generator edits and full runs. Revert to full verification if a narrow check misses an image, peer, drain or startup failure. Keep the full verifier and candidate build independent of focused cache imports.
@@ -37,5 +39,7 @@ The [comparison](../../tests/repository-build.md) evaluated the same three servi
 ## Updates and reversal
 
 If batch preparation changes the selected IDs or context bytes, revert the CLI and image driver together to preparing one context at a time. Keep the same Bake matrix, Dockerfile and evidence layout.
+
+To reverse the local handoff, revert the image writer, smoke wrapper and probe reader together. The shared map and interactive group keys are unchanged. Use `just down S/C` for each running group before rollback. Follow [targeted recovery](../../deploy/README.md#recovery) for interrupted runs.
 
 New products receive the new layout. Existing products can keep their previous revision. Compare a fresh export with the recorded distribution and review changes to local recipes, service templates and tests before applying them. Update the image driver, Bake file, workflow, CLI entrypoint, policy scripts and verifier together. No schema or service migration is required. Revert that set together if digest preservation, isolated product creation or runner capacity regresses. Check an existing sealed candidate and a fresh candidate after changing the verifier. A test key cannot authorize publication.

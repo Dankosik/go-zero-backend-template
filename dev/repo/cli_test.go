@@ -312,6 +312,12 @@ func testImagePlans(t *testing.T, cli string) {
 			if got := output(t, cli, args...); got != tc.want {
 				t.Fatalf("contexts %q = %q, want %q", tc.args, got, tc.want)
 			}
+			if tc.want == group {
+				data, err := os.ReadFile(filepath.Join(dest, "plan.json"))
+				if err != nil || string(data) != plan(app, peer) {
+					t.Fatalf("group plan = %s, %v", data, err)
+				}
+			}
 			dirs, err := filepath.Glob(filepath.Join(dest, "*", "*"))
 			if err != nil || len(dirs) != len(strings.Fields(tc.want)) {
 				t.Fatalf("contexts %q created %v: %v", tc.args, dirs, err)

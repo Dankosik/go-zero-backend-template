@@ -56,7 +56,8 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		return p.imageContexts(inv.module, targets, args[1])
+		inv.Targets = targets
+		return p.imageContexts(inv, args[1])
 	case "build":
 		if len(args) == 1 {
 			return native.buildAll(inv)

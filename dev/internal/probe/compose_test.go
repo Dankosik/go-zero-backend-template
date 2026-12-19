@@ -38,7 +38,7 @@ func (g group) compose(t *testing.T, action ...string) string {
 	return run(t, cmd)
 }
 
-func (g group) up(t *testing.T) string {
+func (g *group) up(t *testing.T) string {
 	var model struct {
 		Name     string `json:"name"`
 		Services map[string]struct {
@@ -67,13 +67,26 @@ func (g group) up(t *testing.T) string {
 	}
 	t.Logf("%s uses %s", g.App.ID, g.App.File)
 	g.compose(t, "up", "--detach", "--no-build", "--pull", "never", "app")
-	id := g.appID(t)
+	id := g.containerID(t, false)
+	g.AppContainer = id
 	g.inspect(t, id, g.App, "none")
 	return id
 }
 
-func (g group) appID(t *testing.T) string {
-	return docker(t, "ps", "--no-trunc", "--quiet", "--filter", "label="+ownerLabel+g.Owner, "--filter", "label=com.docker.compose.project="+g.Project)
+func (g group) containerID(t *testing.T, peer bool) string {
+	project, role := "com.docker.compose.project=", "com.docker.compose.service=app"
+	want, imageID := g.AppContainer, g.App.ImageID
+	if peer {
+		project, role = "dev.smoke.project=", "dev.smoke.role=peer"
+		want, imageID = g.PeerContainer, g.Peer.ImageID
+	}
+	id := docker(t, "ps", "-aq", "--no-trunc", "--filter", "label="+ownerLabel+g.Owner,
+		"--filter", "label="+project+g.Project, "--filter", "label="+role)
+	if id != "" && (!validDigest.MatchString("sha256:"+id) || want != "" && id != want ||
+		docker(t, "inspect", "--format", "{{.Image}}", id) != imageID) {
+		t.Fatalf("unexpected container for %s in %s, refusing to use it", role, g.Project)
+	}
+	return id
 }
 
 func (g group) containers(t *testing.T, label string) []string {
@@ -85,32 +98,25 @@ func (g group) ensureUnused(t *testing.T) {
 	if len(g.containers(t, project)) != 0 || len(g.containers(t, ownerLabel+g.Owner)) != 0 ||
 		docker(t, "network", "ls", "-q", "--filter", "label="+project) != "" ||
 		docker(t, "volume", "ls", "-q", "--filter", "label="+project) != "" {
-		t.Fatalf("refusing to reuse resources for %s", g.Project)
+		t.Fatalf("conflicting or leftover resources for project %s owner %s, see deploy/README.md", g.Project, g.Owner)
 	}
 }
 
 func (g group) cleanup(t *testing.T) {
-	owned := g.containers(t, ownerLabel+g.Owner)
-	project := g.containers(t, "com.docker.compose.project="+g.Project)
-	for _, id := range project {
-		if !slices.Contains(owned, id) {
-			t.Fatalf("foreign container in %s, refusing cleanup", g.Project)
+	remove := func(id string) {
+		if id == "" {
+			return
 		}
-	}
-	for _, id := range owned {
-		if !slices.Contains(project, id) {
-			if docker(t, "inspect", "--format", `{{index .Config.Labels "dev.smoke.project"}}`, id) != g.Project {
-				t.Fatal("foreign container shares the owner label, refusing cleanup")
-			}
-			if !t.Failed() && docker(t, "inspect", "--format", "{{.State.Running}}", id) == "true" {
-				docker(t, "stop", "--timeout", "8", id)
-			}
-			docker(t, "rm", "-f", id)
+		t.Logf("removing %s from %s owner %s", id, g.Project, g.Owner)
+		if !t.Failed() && docker(t, "inspect", "--format", "{{.State.Running}}", id) == "true" {
+			docker(t, "stop", "--timeout", "8", id)
 		}
+		docker(t, "rm", "-f", id)
 	}
-	if len(project) > 0 {
-		g.compose(t, "down", "--timeout", "8")
+	if g.Peer != nil {
+		remove(g.containerID(t, true))
 	}
+	remove(g.containerID(t, false))
 	g.ensureUnused(t)
 }
 
@@ -125,11 +131,12 @@ func mount(source, target string) string {
 	return "type=bind,source=" + source + ",target=" + target + ",readonly"
 }
 
-func (g group) startPeer(t *testing.T, appID string) string {
+func (g *group) startPeer(t *testing.T, appID string) string {
 	network := "container:" + appID
 	t.Logf("%s uses %s", g.Peer.ID, g.Peer.File)
 	args := append(g.args(network), "-d", "--label", "dev.smoke.role=peer", "--mount", mount(g.Peer.File, configPath), g.Peer.Ref)
 	id := docker(t, args...)
+	g.PeerContainer = id
 	g.inspect(t, id, *g.Peer, network)
 	return id
 }
@@ -182,7 +189,7 @@ func (g group) inspect(t *testing.T, id string, p process, network string) {
 	t.Fatalf("%s PID 1 must run with UID and GID 65532", p.ID)
 }
 
-func (g group) interactive(t *testing.T, action, file string) {
+func (g group) interactive(ctx context.Context, t *testing.T, action, file string) {
 	var saved group
 	data, err := os.ReadFile(file)
 	switch {
@@ -191,8 +198,7 @@ func (g group) interactive(t *testing.T, action, file string) {
 		if saved.Project != g.Project || !regexp.MustCompile(`^[a-z2-7]{26}$`).MatchString(saved.Owner) {
 			t.Fatal("invalid group ownership")
 		}
-		g.Owner = saved.Owner
-		if action == "down" || action == "up" && !reflect.DeepEqual(g, saved) {
+		if action == "down" || action == "up" && (g.App != saved.App || !reflect.DeepEqual(g.Peer, saved.Peer)) {
 			t.Logf("removing %s on request or because image/config changed", g.Project)
 			saved.cleanup(t)
 			require(t, os.Remove(file))
@@ -201,13 +207,13 @@ func (g group) interactive(t *testing.T, action, file string) {
 			}
 			break
 		}
-		app := saved.appID(t)
+		app := saved.containerID(t, false)
 		saved.inspect(t, app, saved.App, "none")
 		if saved.Peer != nil {
-			id := docker(t, "ps", "--no-trunc", "--quiet", "--filter", "label="+ownerLabel+saved.Owner, "--filter", "label=dev.smoke.role=peer")
+			id := saved.containerID(t, true)
 			saved.inspect(t, id, *saved.Peer, "container:"+app)
 		}
-		saved.probe(t, saved.compile(t), app, "healthy")
+		saved.probe(ctx, t, saved.compile(ctx, t), app, "healthy")
 		t.Logf("healthy, run just probe %s", saved.App.ID)
 		return
 	case !errors.Is(err, os.ErrNotExist):
@@ -225,19 +231,22 @@ func (g group) interactive(t *testing.T, action, file string) {
 			require(t, os.Remove(file))
 		}
 	})
-	bin := g.compile(t)
+	bin := g.compile(ctx, t)
 	app := g.up(t)
 	if g.Peer != nil {
 		g.startPeer(t, app)
 	}
-	g.probe(t, bin, app, "healthy")
+	next := file + "." + g.Owner
+	write(t, next, g)
+	require(t, os.Rename(next, file))
+	g.probe(ctx, t, bin, app, "healthy")
 	t.Logf("healthy, run just probe %s", g.App.ID)
 }
 
-func (g group) compile(t *testing.T) string {
+func (g group) compile(ctx context.Context, t *testing.T) string {
 	service, command, _ := strings.Cut(g.App.ID, "/")
 	bin := filepath.Join(t.TempDir(), "probe")
-	cmd := exec.CommandContext(t.Context(), "go", "test", "-c", "-mod=readonly", "-tags", "smoke", "-o", bin, "./services/"+service+"/smoke/"+command)
+	cmd := exec.CommandContext(ctx, "go", "test", "-c", "-mod=readonly", "-tags", "smoke", "-o", bin, "./services/"+service+"/smoke/"+command)
 	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+strings.TrimPrefix(g.App.Platform, "linux/"), "CGO_ENABLED=0")
 	cmd.Stderr = os.Stderr
 	run(t, cmd)

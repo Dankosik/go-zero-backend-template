@@ -17,6 +17,12 @@ func (inv inventory) imageTargets(args []string) ([]target, error) {
 		return inv.Targets, nil
 	}
 	if len(args) == 1 {
+		if args[0] == "" {
+			if len(inv.Targets) != 1 {
+				return nil, errors.New("select a service or service/command")
+			}
+			return inv.Targets, nil
+		}
 		app, err := inv.selectTarget(args[0])
 		if err != nil {
 			return nil, err
@@ -62,7 +68,7 @@ func (inv inventory) imageTargets(args []string) ([]target, error) {
 	return selected, nil
 }
 
-func (p platform) imageContexts(module string, targets []target, dest string) (err error) {
+func (p platform) imageContexts(inv inventory, dest string) (err error) {
 	if err := os.Mkdir(dest, 0700); err != nil {
 		return err
 	}
@@ -72,15 +78,22 @@ func (p platform) imageContexts(module string, targets []target, dest string) (e
 		}
 	}()
 	var ids []string
-	for _, t := range targets {
+	for _, t := range inv.Targets {
 		dir := path.Join(dest, t.ID)
 		if err := os.MkdirAll(path.Dir(dir), 0700); err != nil {
 			return err
 		}
-		if err := p.imageContext(module, t, dir); err != nil {
+		if err := p.imageContext(inv.module, t, dir); err != nil {
 			return fmt.Errorf("%s: %w", t.ID, err)
 		}
 		ids = append(ids, t.ID)
+	}
+	plan, err := json.Marshal(inv)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(path.Join(dest, "plan.json"), plan, 0600); err != nil {
+		return err
 	}
 	_, err = fmt.Println(strings.Join(ids, "\n"))
 	return err

@@ -11,10 +11,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -52,9 +54,10 @@ type process struct {
 }
 
 type group struct {
-	Project, Owner string
-	App            process
-	Peer           *process
+	Project, Owner              string
+	App                         process
+	Peer                        *process
+	AppContainer, PeerContainer string
 }
 
 func require(t *testing.T, err error) {
@@ -184,6 +187,8 @@ func resolve(t *testing.T, dir string, ref string, role target) process {
 }
 
 func TestContainers(t *testing.T) {
+	ctx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	t.Chdir("../../..")
 	root, err := os.Getwd()
 	require(t, err)
@@ -193,7 +198,7 @@ func TestContainers(t *testing.T) {
 	action, arg := os.Getenv("SMOKE_ACTION"), os.Getenv("SMOKE_TARGET")
 	var dir string
 	var plan []byte
-	refsPath := "out/local/refs.json"
+	var refsPath string
 	batch := action == "verify" || action == "runtime"
 	switch action {
 	case "verify", "runtime":
@@ -205,12 +210,20 @@ func TestContainers(t *testing.T) {
 		}
 		refsPath = filepath.Join(arg, "refs.json")
 		plan = read(t, filepath.Join(arg, "plan.json"))
-	case "up", "probe", "down", "smoke":
+	case "up", "smoke":
+		snapshot := os.Getenv("SMOKE_SNAPSHOT")
+		if !filepath.IsAbs(snapshot) {
+			t.Fatal("local startup requires an image snapshot")
+		}
+		refsPath = filepath.Join(snapshot, "refs.json")
+		plan = read(t, filepath.Join(snapshot, "plan.json"))
+	case "probe", "down":
 		if action == "down" && validID.MatchString(arg) {
-			interactive(t, root, target{ID: arg}, action, nil, nil)
+			interactive(ctx, t, root, target{ID: arg}, action, nil, nil)
+			require(t, ctx.Err())
 			return
 		}
-		plan = []byte(run(t, exec.CommandContext(t.Context(), "go", "run", "./dev/repo", "list", "--json")))
+		plan = []byte(run(t, exec.CommandContext(ctx, "go", "run", "./dev/repo", "list", "--json")))
 	default:
 		t.Fatal("expected up, probe, down, smoke, runtime or verify")
 	}
@@ -229,8 +242,11 @@ func TestContainers(t *testing.T) {
 		t.Fatal("empty smoke plan")
 	}
 	var refs map[string]string
-	if action != "down" && action != "probe" {
+	if refsPath != "" {
 		require(t, json.Unmarshal(read(t, refsPath), &refs))
+	}
+	if !batch && arg == "" && len(parsed.Targets) == 1 {
+		arg = parsed.Targets[0].ID
 	}
 	if !batch && !strings.Contains(arg, "/") {
 		arg += "/" + arg
@@ -238,13 +254,18 @@ func TestContainers(t *testing.T) {
 	if !batch && roles[arg].ID == "" {
 		t.Fatal("unknown target")
 	}
+	if !batch && refsPath != "" && len(refs) != 1+len(roles[arg].Peers) {
+		t.Fatal("local image snapshot does not match the requested group")
+	}
 	for _, role := range parsed.Targets {
 		if !batch && role.ID != arg {
 			continue
 		}
 		t.Run(role.ID, func(t *testing.T) {
+			require(t, ctx.Err())
 			if action == "up" || action == "probe" || action == "down" {
-				interactive(t, root, role, action, refs, roles)
+				interactive(ctx, t, root, role, action, refs, roles)
+				require(t, ctx.Err())
 				return
 			}
 			g := group{Owner: strings.ToLower(rand.Text())}
@@ -255,7 +276,8 @@ func TestContainers(t *testing.T) {
 				t.Logf("%s owner %s", g.Project, g.Owner)
 				g.ensureUnused(t)
 				t.Cleanup(func() { g.cleanup(t) })
-				result = g.verify(t)
+				result = g.verify(ctx, t)
+				require(t, ctx.Err())
 			}) && dir != "" {
 				write(t, filepath.Join(dir, "images", role.ID, "smoke.json"), result)
 			}
@@ -263,18 +285,32 @@ func TestContainers(t *testing.T) {
 	}
 }
 
-func interactive(t *testing.T, root string, role target, action string, refs map[string]string, roles map[string]target) {
+func interactive(ctx context.Context, t *testing.T, root string, role target, action string, refs map[string]string, roles map[string]target) {
 	key := fmt.Sprintf("%x", sha256.Sum256([]byte(root+"\x00"+role.ID)))[:24]
 	g := group{Project: "local-" + key, Owner: strings.ToLower(rand.Text())}
 	state := filepath.Join("out", "local", "compose", key)
 	require(t, os.MkdirAll(state, 0700))
 	lock := filepath.Join(state, "lock")
-	require(t, os.Mkdir(lock, 0700))
+	deadline := time.After(3 * time.Minute)
+	for {
+		err := os.Mkdir(lock, 0700)
+		if !errors.Is(err, os.ErrExist) {
+			require(t, err)
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-deadline:
+			t.Fatalf("timed out waiting for %s, see deploy/README.md", lock)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 	t.Cleanup(func() { require(t, os.Remove(lock)) })
 	if action == "up" {
 		g.load(t, "", refs, roles, role)
 	}
-	g.interactive(t, action, filepath.Join(state, "state.json"))
+	g.interactive(ctx, t, action, filepath.Join(state, "state.json"))
 }
 
 func (g *group) load(t *testing.T, dir string, refs map[string]string, roles map[string]target, role target) {

@@ -5,15 +5,13 @@ if [ "$#" -ne 2 ]; then
     exit 2
 fi
 export SMOKE_ACTION="$1" SMOKE_TARGET="$2"
-if [[ -z $SMOKE_TARGET && $1 != verify && $1 != runtime ]]; then
-    SMOKE_TARGET=$(go run ./dev/repo list --json | jq -er '
-        .targets | if length == 1 then .[0].id else error("Select a service or service/command") end')
-fi
+work=$(mktemp -d "${TMPDIR:-/tmp}/smoke.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+events="$work/events"
 if [[ $1 == up || $1 == smoke ]]; then
-    bash dev/images.sh image "$SMOKE_TARGET"
+    export SMOKE_SNAPSHOT="$work/images"
+    bash dev/images.sh image "$SMOKE_TARGET" "$SMOKE_SNAPSHOT"
 fi
-events=$(mktemp)
-trap 'rm -- "$events"' EXIT
 go test -tags smoke -count=1 -timeout 30m -json -run '^TestContainers$' ./dev/internal/probe |
     tee "$events" | jq --unbuffered -jr 'select(.Action == "output" or .Action == "build-output") | .Output'
 jq -se '

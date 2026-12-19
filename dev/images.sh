@@ -100,7 +100,9 @@ bake_images() {
     ids=$(paste -sd, "$tmp/ids")
     export COMMANDS="$ids" CONTEXTS="$contexts" PLATFORM="$platform" REPOSITORY="$1"
     export SOURCE="$source" REVISION="$revision" SOURCE_DATE_EPOCH="$epoch" LAYOUT=''
-    if [[ $mode != image ]]; then
+    if [[ $mode == image ]]; then
+        flags+=(--metadata-file "$tmp/build.json")
+    else
         docker buildx build --builder "$builder" --check --platform "$platform" "$contexts/${ids%%,*}"
         flags+=(--builder "$builder")
     fi
@@ -121,12 +123,39 @@ local_image() {
     local id=$1 dir="$out/images/$1" repo="local-$checkout/$1" image
     image=$(docker image inspect --format '{{.Id}}' "$repo:local")
     [[ $image =~ ^sha256:[a-f0-9]{64}$ ]] || die "missing local image ID for $id"
+    if [[ $mode == image ]]; then
+        jq -e --arg key "${id//\//_}" --arg image "$image" '
+            .[$key] | .["containerimage.config.digest"] == $image or .["containerimage.digest"] == $image
+        ' "$tmp/build.json" >/dev/null || die "local image ID for $id differs from this build"
+    fi
     jq -n --arg id "$id" --arg repository "$repo" --arg image "$image" \
         --arg platform "$platform" --arg revision "$revision" \
         '{id:$id,repository:$repository,image_id:$image,platform:$platform,revision:$revision,local:true}' \
         > "$dir/image.json"
     set_ref "$id" "$image"
-    printf '%s\n' "$dir/image.json"
+    if [[ $mode == runtime ]]; then printf '%s\n' "$dir/image.json"; fi
+}
+
+publish_local() {
+    local snapshot=$1 target dir state=out/local
+    if [[ -n $snapshot ]]; then
+        mkdir "$snapshot"
+        cp "$plan" "$out/refs.json" "$snapshot/"
+    fi
+    if [[ -e $state/refs.json ]]; then
+        jq -se 'if length == 2 and all(.[]; type == "object") then add
+            else error("invalid local image map") end' "$state/refs.json" "$out/refs.json" > "$state/refs.tmp"
+    else
+        cp "$out/refs.json" "$state/refs.tmp"
+    fi
+    while IFS= read -r target; do
+        dir="$state/images/$target"
+        mkdir -p "$dir"
+        cp "$out/images/$target/image.json" "$dir/image.tmp"
+        mv "$dir/image.tmp" "$dir/image.json"
+        printf '%s\n' "$dir/image.json"
+    done < "$tmp/ids"
+    mv "$state/refs.tmp" "$state/refs.json"
 }
 
 set_ref() {
@@ -226,10 +255,10 @@ check_group() {
     module=$(go list -m -f '{{.Path}}')
     revision=$(git rev-parse HEAD)
     epoch=$(git log -1 --format=%ct)
+    start=$SECONDS
     "$tmp/repo" contexts "$contexts" "$platform" "$2" "$out/plan.json" > "$tmp/ids"
     mkdir "$out/images"
     echo '{}' > "$out/refs.json"
-    start=$SECONDS
     if [[ $mode == runtime ]]; then
         probe=runtime
         checkout="$run"
@@ -288,10 +317,11 @@ fi
 
 case "$mode" in
     image)
-        [[ $# -le 2 ]] || die 'unexpected image arguments'
-        out=out/local
+        [[ $# -le 2 || $3 == /* ]] || die 'expected an absolute snapshot path for one group'
+        out="$tmp"
+        plan="$contexts/plan.json"
         platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
-        "$tmp/repo" contexts "$contexts" "$platform" "${@:2}" > "$tmp/ids"
+        "$tmp/repo" contexts "$contexts" "$platform" "${@:2:1}" > "$tmp/ids"
         checkout=$(pwd -P | shasum -a 256 | cut -c 1-16)
         revision=local
         epoch=0
@@ -299,12 +329,20 @@ case "$mode" in
             revision="$(git rev-parse HEAD)-local"
             epoch=$(git log -1 --format=%ct)
         fi
-        mkdir -p "$out"
-        mkdir "$out/.image-lock" || die 'another local image build is active'
-        lock="$out/.image-lock"
-        if [[ ! -e $out/refs.json ]]; then echo '{}' > "$out/refs.json"; fi
+        mkdir -p out/local
+        deadline=$((SECONDS+1800))
+        if ! mkdir out/local/.image-lock 2>/dev/null; then
+            echo 'Waiting for out/local/.image-lock (see build/README.md for recovery)' >&2
+            until mkdir out/local/.image-lock 2>/dev/null; do
+                (( SECONDS < deadline )) || die 'timed out waiting for out/local/.image-lock'
+                sleep 0.2
+            done
+        fi
+        lock=out/local/.image-lock
+        echo '{}' > "$out/refs.json"
         bake_images "local-$checkout"
         while IFS= read -r target; do local_image "$target" </dev/null; done < "$tmp/ids"
+        publish_local "${3:-}"
         ;;
     verify|check|runtime)
         [[ $mode != verify || $# == 2 ]] || die 'unexpected verification arguments'
