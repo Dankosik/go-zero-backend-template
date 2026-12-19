@@ -28,6 +28,7 @@ case "$1" in
     docker compose version
     ;;
   install)
+    [[ $# == 1 || ( $# == 2 && $2 == --api ) ]] || { echo 'Use install [--api]' >&2; exit 2; }
     mkdir -p .tools/bin
     stage=$(mktemp -d "$root/.tools/install.XXXXXXXX")
     trap 'rm -r -- "$stage"' EXIT
@@ -39,10 +40,14 @@ case "$1" in
     go -C "$stage" install -mod=readonly github.com/zeromicro/go-zero/tools/goctl
     cmp dev/tools/goctl/go.mod.in "$stage/go.mod"
     cmp dev/tools/goctl/go.sum.in "$stage/go.sum"
-    go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
-    go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
-    PATH="$GOBIN:$PATH" go run ./dev/generator verify-tools
-    for tool in goctl protoc-gen-go protoc-gen-go-grpc; do
+    tools=(goctl)
+    if [[ $# == 1 ]]; then
+      go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+      go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
+      tools+=(protoc-gen-go protoc-gen-go-grpc)
+    fi
+    PATH="$GOBIN:$PATH" go run ./dev/generator verify-tools "${@:2}"
+    for tool in "${tools[@]}"; do
       mv "$GOBIN/$tool" .tools/bin/
     done
     ;;

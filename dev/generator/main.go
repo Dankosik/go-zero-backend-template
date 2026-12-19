@@ -24,20 +24,54 @@ func main() {
 	}
 }
 
-func verifyTools() error {
-	for _, tool := range []struct{ name, flag, want string }{
-		{"go", "version", "go version go1.27.5 "},
-		{"goctl", "--version", "goctl version 1.11.0 "},
-		{"protoc", "--version", "libprotoc 37.0"},
-		{"protoc-gen-go", "--version", "protoc-gen-go v1.36.12"},
-		{"protoc-gen-go-grpc", "--version", "protoc-gen-go-grpc 1.6.2"},
-		{"buf", "--version", "1.76.0"},
+type toolset int
+
+const (
+	goOnly toolset = iota
+	apiTools
+	peerTools
+	rpcTools
+)
+
+func (s service) tools() toolset {
+	switch {
+	case s.Kind == "rpc":
+		return rpcTools
+	case s.Client != "":
+		return peerTools
+	case s.Kind == "api":
+		return apiTools
+	default:
+		return goOnly
+	}
+}
+
+func verifyTools(need toolset) error {
+	for _, tool := range []struct {
+		set              toolset
+		name, flag, want string
+	}{
+		{goOnly, "go", "version", "go version go1.27.5 "},
+		{apiTools, "goctl", "--version", "goctl version 1.11.0 "},
+		{peerTools, "buf", "--version", "1.76.0"},
+		{rpcTools, "protoc", "--version", "libprotoc 37.0"},
+		{rpcTools, "protoc-gen-go", "--version", "protoc-gen-go v1.36.12"},
+		{rpcTools, "protoc-gen-go-grpc", "--version", "protoc-gen-go-grpc 1.6.2"},
 	} {
-		out, err := exec.Command(tool.name, tool.flag).Output()
-		got := strings.TrimSpace(string(out))
-		if err != nil || !(got == tool.want || strings.HasSuffix(tool.want, " ") && strings.HasPrefix(got, tool.want)) {
-			return fmt.Errorf("require %s %s, got %q (run mise install and just tools)", tool.name, tool.want, got)
+		if tool.set > need {
+			continue
 		}
+		out, err := exec.Command(tool.name, tool.flag).Output()
+		if err != nil {
+			return fmt.Errorf("require %s: %w", tool.name, err)
+		}
+		got := strings.TrimSpace(string(out))
+		if !(got == tool.want || strings.HasSuffix(tool.want, " ") && strings.HasPrefix(got, tool.want)) {
+			return fmt.Errorf("require %s reporting %q, got %q", tool.name, strings.TrimSpace(tool.want), got)
+		}
+	}
+	if need == goOnly {
+		return nil
 	}
 	path, err := exec.LookPath("goctl")
 	if err != nil {
@@ -45,7 +79,7 @@ func verifyTools() error {
 	}
 	info, err := buildinfo.ReadFile(path)
 	if err != nil {
-		return err
+		return fmt.Errorf("verify goctl build: %w", err)
 	}
 	required := map[string]string{
 		"golang.org/x/net":             "v0.65.0",
@@ -58,17 +92,17 @@ func verifyTools() error {
 		}
 	}
 	if info.GoVersion != "go1.27.5" || info.Main.Version != "v1.11.0" || len(required) != 0 {
-		return errors.New("goctl build differs from the pinned toolchain or security updates, run just tools")
+		return errors.New("goctl build differs from the pinned toolchain or security updates, run just tools --api")
 	}
 	return nil
 }
 
 func runServices(args []string, extraUsage string) error {
-	if err := verifyTools(); err != nil {
-		return err
-	}
 	if len(args) == 1 && args[0] == "verify-tools" {
-		return nil
+		return verifyTools(rpcTools)
+	}
+	if len(args) == 2 && args[0] == "verify-tools" && args[1] == "--api" {
+		return verifyTools(apiTools)
 	}
 	mod, err := os.ReadFile("go.mod")
 	if err != nil {
@@ -102,6 +136,9 @@ func runServices(args []string, extraUsage string) error {
 		if _, err := os.Lstat("services/" + s.Name); !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("service directory unavailable: %s", s.Name)
 		}
+		if err := verifyTools(s.tools()); err != nil {
+			return err
+		}
 		if err := s.render(&outputs, ""); err != nil {
 			return err
 		}
@@ -112,14 +149,27 @@ func runServices(args []string, extraUsage string) error {
 		if err != nil {
 			return err
 		}
+		type input struct {
+			service    service
+			file, hash string
+		}
+		var inputs []input
+		need := goOnly
 		for _, owner := range owners {
 			file := "services/" + owner + "/service.profile"
 			s, hash, err := loadProfile(path, owner)
 			if err != nil {
 				return fmt.Errorf("%s: %w", file, err)
 			}
-			if err := s.render(&outputs, hash); err != nil {
-				return fmt.Errorf("%s: %w", file, err)
+			need = max(need, s.tools())
+			inputs = append(inputs, input{s, file, hash})
+		}
+		if err := verifyTools(need); err != nil {
+			return err
+		}
+		for _, in := range inputs {
+			if err := in.service.render(&outputs, in.hash); err != nil {
+				return fmt.Errorf("%s: %w", in.file, err)
 			}
 		}
 		if err := outputs.apply(".", check); err != nil {
@@ -130,7 +180,7 @@ func runServices(args []string, extraUsage string) error {
 		}
 		return nil
 	default:
-		return errors.New("use " + extraUsage + "add-service NAME api|rpc|worker [--rpc-client=NAME], generate, check or verify-tools")
+		return errors.New("use " + extraUsage + "add-service NAME api|rpc|worker [--rpc-client=NAME], generate, check or verify-tools [--api]")
 	}
 }
 

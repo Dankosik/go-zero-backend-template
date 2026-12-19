@@ -2,17 +2,17 @@
 
 [Overview](../../README.md) · [Generator design](../../dev/README.md) · [Local dependencies](../../deploy/README.md)
 
-Start with the [first request](../../README.md#first-request). Go 1.27.5, Git and network access to download modules suffice for normal builds and tests. The services need no running infrastructure. Use a shell with mise active for the following commands, or prefix each Just invocation with `mise exec --`.
+Start with the [first request](../../README.md#first-request). Go 1.27.5, Git and network access to download modules suffice for normal builds and tests. The services need no running infrastructure. Run `just --list` to see development, setup and verification commands.
 
 ## Set up the tools
 
-Review the tool list before trusting this directory.
+For a standalone API use the [short product setup](../../README.md#create-a-product). Workers can start with `go run ./dev/generator add-service pulse worker`. For this template, RPC generation or `just check`, review the tool list and use the full generator set.
 
 ```sh
 mise trust
-mise install --locked
+mise install --locked go just protoc buf
+export PATH="$(mise bin-paths go just protoc buf | paste -sd: -):$PATH"
 just tools
-just verify-tools
 just check
 ```
 
@@ -24,7 +24,8 @@ See the [pins and generation policy](../../dev/README.md). Run commands from the
 just new-project example.org/measure ../measure
 cd ../measure
 mise trust
-mise install --locked
+mise install --locked go just protoc buf
+export PATH="$(mise bin-paths go just protoc buf | paste -sd: -):$PATH"
 just tools
 just add-service maths rpc
 just add-service calc api --rpc-client=maths
@@ -107,7 +108,7 @@ During iteration run the closest package test or `just test quotes`. Before open
 
 Use `just list-targets` for service/command IDs. `just build S` and `just run S` select the primary command S/S. For another role use its full ID. The native output is `out/bin/S/C/app`. The two repository tools live under `out/bin/_tools/dev`. Use `just test S` to test a specific service. A new process must be a complete Go package in `services/S/cmd/C` with a readable `services/S/etc/C.yaml` and a [probe](../../deploy/README.md). For an extra worker add `{"kind":"worker"}` in `services/S/smoke/C/case.json`. Its command name may contain internal hyphens. Keep the primary profile generator-owned.
 
-Use `just doctor`, `just doctor image` or, after `just audit-tools`, `just doctor release`. The full gate needs Python 3.11+, Bash, Git, curl, a race-capable C compiler, a local Docker daemon with Buildx and Compose, network access to public dependencies and several GB of temporary storage. Linux amd64 installs checked CLI plugins in an isolated configuration. No GitHub token is required locally.
+Before repository verification run `mise install --locked` and activate the full set. Use `just doctor` for the core setup including the full generators, `just doctor image` for additional Docker and jq checks or, after `just audit-tools`, `just doctor release`. The full gate needs Python 3.11+, Bash, Git, curl, a race-capable C compiler, a local Docker daemon with Buildx and Compose, network access to public dependencies and several GB of temporary storage. Linux amd64 installs checked CLI plugins in an isolated configuration. No GitHub token is required locally.
 
 On a clean checkout with full history use a distinct full baseline commit. To reproduce a GitHub pull request, use its exact merge SHA as HEAD and the event's base SHA. Pass that base to each command below.
 

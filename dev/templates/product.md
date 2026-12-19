@@ -12,17 +12,14 @@ These commands also work with committed generated files and require no running i
 
 ## Start one API
 
-Review `mise.toml`, `mise.lock` and the Just recipes. Start with the generation tools. Install the full set with `mise install --locked` before running repository verification.
+Review `mise.toml`, `mise.lock` and the Just recipes. A standalone API uses Go, the checked goctl build and standard Unix utilities. The commands below use mise, Just and Bash. Allow downloads for the initial tool and module installation.
 
 ```sh
 mise trust
-mise install --locked go just protoc buf jq
-export PATH="$(mise bin-paths | paste -sd: -):$PATH"
-just tools
-just verify-tools
+mise install --locked go just
+export PATH="$(mise bin-paths go just | paste -sd: -):$PATH"
+just tools --api
 just add-service solo api
-just generate
-just list-targets
 go build -mod=readonly ./...
 go test -mod=readonly -count=1 ./...
 go run ./services/solo/cmd/solo
@@ -39,14 +36,21 @@ Expect HTTP 200 with `{"result":10}`. Stop with Ctrl-C. No database or external 
 
 ## Add a pair or a worker
 
+For a worker, Go with the module dependencies is enough. Run `go run ./dev/generator add-service pulse worker` and `go run ./services/pulse/cmd/pulse`. With Just, use `just add-service pulse worker` and `just run pulse`. The worker logs ticks and provides no durable delivery.
+
+An API that selects an existing RPC peer also needs Buf to read its descriptor. Creating the RPC service itself, regenerating a project that includes one and running `just check` need the full generator set. Use the same setup for `just foundation`.
+
 ```sh
+mise install --locked go just protoc buf
+export PATH="$(mise bin-paths go just protoc buf | paste -sd: -):$PATH"
+just tools
 just add-service maths rpc
 just add-service calc api --rpc-client=maths
 just check
 just run maths
 ```
 
-In another terminal run `just run calc` and repeat the requests above. Both APIs default to port 8080. Edit `services/solo/etc/solo.yaml` before running both. Calc returns 503 when Maths is down. Its `/livez` stays healthy. For disposable periodic work use `just add-service pulse worker` and `just run pulse`. It logs ticks and provides no durable delivery.
+In another terminal run `just run calc` and repeat the requests above. Both APIs default to port 8080. Edit `services/solo/etc/solo.yaml` before running both. Calc returns 503 when Maths is down. Its `/livez` stays healthy.
 
 ## Add a feature
 
@@ -66,6 +70,8 @@ Handlers translate input and public problems. Check authorization before reading
 If generation reports a missing `services/NAME/service.profile`, restore that profile from your last good revision or backup. Commands, smoke directories, Go source and contracts all identify services. A README alone is fine. Run `just generate` to rebuild missing routes or bindings even if the project cannot compile yet. An unexpected Go file under an RPC service's `internal/gen/NAMEv1` blocks generation. Review it and move handwritten code elsewhere. The generator never removes it.
 
 ## Verify the product
+
+Run `just --list` for the grouped commands. `just generate` checks the tools needed by the project's profiles before rendering. `just verify-tools` checks the full generator set. For image and smoke commands add the locked jq. Before repository verification run `mise install --locked` and put the directories from `mise bin-paths` on PATH. Use `just doctor` for the core setup or `just doctor image` for Docker and jq.
 
 Use `just test solo` while editing. Run `just verify-change BASE_SHA` on a clean commit with Lychee 0.24.2 installed to reproduce the PR checks. Product PRs receive full verification. Keep the strict `repository-required` status. Main pushes check history and secrets. After enabling protection run Repository manually on main with a distinct known ancestor to seed nightly full verification. Repeat if run history expires. A failed full check blocks candidate preparation until the repair passes.
 

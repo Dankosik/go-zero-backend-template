@@ -18,6 +18,8 @@ The [Just recipes](../justfile) call the [Go command](generator/main.go). Run fr
 
 ### Mapping goctl to this repository
 
+`just tools --api` verifies and installs only goctl. Add Buf when choosing an RPC peer. For RPC scaffolding and the complete checks, install the locked protoc and Buf, then run `just tools` to install goctl and both plugins. Both paths verify staged executables before moving them to `.tools/bin`. A worker needs only Go and its modules. The generator checks the requested service on addition and the combined requirements of all profiles before regeneration.
+
 The [renderer](generator/render.go) uses a physical temporary directory with private HOME, TMPDIR, module and workspace. goctl can [reformat and back up the API source](https://github.com/zeromicro/go-zero/blob/v1.11.0/tools/goctl/api/gogen/gen.go) and [update a workspace](https://github.com/zeromicro/go-zero/blob/v1.11.0/tools/goctl/util/ctx/gowork.go). Only a copy is exposed. Use one self-contained contract per service in this profile. Keep service names, protobuf package and Go import layout stable.
 
 | Source or upstream file | Published path relative to the project root |

@@ -66,25 +66,27 @@ go run ./dev/generator new-project example.org/measure ../measure
 cd ../measure
 ```
 
-Review `mise.toml` in the new product. Install mise and set up just the generation tools to add the first service.
+Review `mise.toml`, `mise.lock` and the Just recipes in the product. With mise, Bash and standard Unix utilities, install Go, Just and the checked goctl build for one API. The first install needs access to dependencies.
 
 ```sh
 mise trust
-mise install --locked go just protoc buf jq
-export PATH="$(mise bin-paths | paste -sd: -):$PATH"
-just tools
+mise install --locked go just
+export PATH="$(mise bin-paths go just | paste -sd: -):$PATH"
+just tools --api
 just add-service solo api
-just check
+go test -mod=readonly -count=1 ./...
 go run ./services/solo/cmd/solo
 ```
 
-The new project includes its own guide, build inputs, workflows, tests and provenance. Send the first request above to port 8080. No database, broker or other service is required. Add an RPC peer or a worker later using the [product guide](dev/templates/product.md).
+Send the first request above to port 8080. For a worker, Go and the module dependencies suffice. The [product guide](dev/templates/product.md) covers workers, RPC peers and the full generator installation for `just check`.
 
 ## Check a service image
 
-With the locked tools active and a local Docker daemon, run these tasks in the new product.
+Image and smoke commands also use jq and a local Docker daemon with Buildx and Compose.
 
 ```sh
+mise install --locked jq
+export PATH="$(mise bin-paths jq | paste -sd: -):$PATH"
 just list-targets --json
 just build solo
 just smoke solo
