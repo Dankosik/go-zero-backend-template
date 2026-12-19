@@ -63,10 +63,12 @@ func call(ctx context.Context, path string, post Post) response {
 	if err != nil {
 		return response{err: err}
 	}
-	defer res.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(res.Body, 65537))
-	if len(body) > 65536 || bytes.Contains(body, []byte(Marker)) || strings.Contains(fmt.Sprint(res.Header), Marker) {
+	if err == nil && (len(body) > 65536 || bytes.Contains(body, []byte(Marker)) || strings.Contains(fmt.Sprint(res.Header), Marker)) {
 		err = errors.New("oversized response or sensitive marker disclosed")
+	}
+	if closeErr := res.Body.Close(); err == nil {
+		err = closeErr
 	}
 	media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	return response{res.StatusCode, media, body, err}
@@ -174,8 +176,19 @@ func drain(t *testing.T, path string, post Post, register Register) {
 		if register != nil {
 			register(server, h)
 		}
-		t.Cleanup(server.Stop)
-		go server.Serve(listener)
+		stopped := make(chan error, 1)
+		go func() { stopped <- server.Serve(listener) }()
+		t.Cleanup(func() {
+			server.Stop()
+			select {
+			case err := <-stopped:
+				if err != nil {
+					t.Errorf("controlled peer: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Error("controlled peer did not stop")
+			}
+		})
 	}
 	readiness(t, 200)
 	result := make(chan response, 1)

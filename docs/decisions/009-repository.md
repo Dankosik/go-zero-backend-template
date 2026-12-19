@@ -4,6 +4,8 @@
 
 ## Decision
 
+**Smoke coverage, 20 December 2026.** Full source checks require changed smoke files to be active and lint the entire smoke build, including the shared probe helpers. Keep ordinary, foundation and smoke tags separate. Combining tags excludes files with negative constraints. Vet alone misses unchecked results. Revert the probe changes and the gate together if a supported build stops working.
+
 **Focused verification amendment, 16 December 2026.** Combine checks for changed behavior on a single PR runner. Test active handwritten files in known service packages, independent of mandatory regression names. Preserve independent offline consumption on changes to shipped code. Reserve recursive product bootstrap and transfer rehearsal for complete checks. Generated repositories keep full PR verification. The [profile table](../../.github/workflows/README.md#profiles) owns current selection and rollback.
 
 The [build PR](https://github.com/Dankosik/go-zero-backend-template/actions/runs/49790837259) spent 12 minutes 23 seconds of 24 minutes 45 seconds verifying generated consumers. Scheduled verification can overlap this work on a second disposable runner. A longer product step can still dominate latency and runner time may increase. Keep the final verifier on the template machine and compare only scanned same-attempt product evidence. A cold product and an independent candidate remain separate from reusable compilation data.
