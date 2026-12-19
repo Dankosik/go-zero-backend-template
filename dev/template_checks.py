@@ -134,7 +134,7 @@ def select_checks(fields, packages):
 
 def check_packages(files, *, smoke=False, lint=True):
     flags = ["-tags=smoke"] if smoke else []
-    packages = active_packages(files, flags)
+    packages = active_packages(files, smoke=smoke)
     if not packages or not lint:
         return
     print("Checking " + " ".join(packages), flush=True)

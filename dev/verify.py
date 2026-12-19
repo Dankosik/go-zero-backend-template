@@ -146,15 +146,24 @@ def profile(inputs):
     return template().profile(inputs)
 
 
-def active_packages(files, flags):
+def active_packages(files, *, smoke=False):
     if not files:
         return []
+    flags = ["-tags=smoke"] if smoke else []
     packages = sorted({"./" + str(Path(path).parent) for path in files})
     template = "".join("{{range ." + field + "}}{{$.Dir}}/{{.}}{{\"\\n\"}}{{end}}"
                        for field in ("GoFiles", "TestGoFiles", "XTestGoFiles"))
-    included = output("go", "list", "-mod=readonly", *flags, "-f", template, *packages)
-    missing = files - {os.path.relpath(Path(f).resolve(strict=True)) for f in included.splitlines() if f}
-    require(not missing, f"Changed Go files are inactive: {sorted(missing)}")
+    builds = [(files, ENV)]
+    if smoke:
+        probes = {p for p in files if not p.startswith("dev/internal/probe/")}
+        if probes:
+            builds.append((probes, ENV | dict(GOOS="linux", GOARCH="amd64", GOAMD64="v1", CGO_ENABLED="0")))
+    for changed, env in builds:
+        dirs = sorted({"./" + str(Path(path).parent) for path in changed})
+        included = subprocess.check_output(["go", "list", "-mod=readonly", *flags, "-f", template, *dirs],
+                                           env=env, text=True)
+        missing = changed - {os.path.relpath(Path(f).resolve(strict=True)) for f in included.splitlines() if f}
+        require(not missing, f"Changed Go files are inactive: {sorted(missing)}")
     return packages
 
 
@@ -167,7 +176,7 @@ def active_smoke(folder):
         "git", "diff-tree", "--root", "--no-commit-id", "-r", "--no-renames", "--diff-filter=AMT",
         "--name-only", "-z", *revisions, "--", "internal/probe/*.go", "dev/internal/probe/*.go",
         "services/*/smoke/*.go"])
-    active_packages({os.fsdecode(p) for p in paths.split(b"\0") if p}, ["-tags=smoke"])
+    active_packages({os.fsdecode(p) for p in paths.split(b"\0") if p}, smoke=True)
 
 
 def locked_tools():
