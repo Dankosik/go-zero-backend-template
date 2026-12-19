@@ -68,6 +68,7 @@ func TestAdopt(t *testing.T) {
 	const schema = "api/proto/b2b/v1/b2b.proto"
 	write(t, product, schema, snapshot(t, product)[schema]+"\n")
 	generate("add-service", "calc", "api", "--rpc-client=b2b")
+	checkGenerationGuards(t, product)
 	generate("add-service", "solo", "api")
 	generate("add-service", "pulse", "worker")
 	generate("generate")
@@ -96,9 +97,13 @@ func TestAdopt(t *testing.T) {
 	const policy = "dev/policy/exceptions.json"
 	const decision = `[{"owner":"acme","id":"EXAMPLE-2"}]`
 	write(t, product, policy, decision)
+	before := snapshot(t, product)
+	generate("generate")
+	if !maps.Equal(before, snapshot(t, product)) {
+		t.Fatal("regeneration changed the product after an edit to logic or smoke tests")
+	}
 	cmd := exec.CommandContext(t.Context(), newProject[0], newProject[1:]...)
 	cmd.Dir = template
-	before := snapshot(t, product)
 	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "already exists") || !maps.Equal(before, snapshot(t, product)) {
 		t.Fatalf("new-project must reject an existing product without changes: %v\n%s", err, out)
 	}
@@ -112,12 +117,7 @@ func TestAdopt(t *testing.T) {
 `)
 	const routes = "services/solo/internal/handler/routes.go"
 	write(t, product, routes, files[routes]+"\n")
-	before = snapshot(t, product)
-	conflict := exec.CommandContext(t.Context(), "go", "run", "./dev/generator", "generate")
-	conflict.Dir = product
-	if out, err := conflict.CombinedOutput(); err == nil || !strings.Contains(string(out), "modified file") || !maps.Equal(before, snapshot(t, product)) {
-		t.Fatalf("regeneration must preserve the entire tree on conflict: %v\n%s", err, out)
-	}
+	rejectGeneration(t, product, fmt.Sprintf("modified file %q", routes), "generate")
 	write(t, product, routes, files[routes])
 	extra := strings.Replace(files[schema], "service B2BService {", "service B2BService {\n  rpc Repeat(RepeatRequest) returns (RepeatResponse);", 1)
 	write(t, product, schema, extra+"\nmessage RepeatRequest {}\nmessage RepeatResponse {}\n")
@@ -159,6 +159,56 @@ func rejectInventory(t *testing.T, product, diagnostic string) {
 	cmd.Dir = product
 	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), diagnostic) {
 		t.Fatalf("expected inventory failure %q, got %v\n%s", diagnostic, err, out)
+	}
+}
+
+func checkGenerationGuards(t *testing.T, product string) {
+	t.Helper()
+	if err := os.Mkdir(filepath.Join(product, "services/notes"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, product, "services/notes/README.md", "Documentation")
+	write(t, product, "services/calc/internal/handler/custom.go", "package handler\n")
+	write(t, product, "internal/gen/b2bv1/README.md", "Wire contract")
+	files := snapshot(t, product)
+	remove := func(path string) {
+		t.Helper()
+		if err := os.Remove(filepath.Join(product, path)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rejectGeneration(t, product, `missing RPC peer "lost"`, "add-service", "other", "api", "--rpc-client=lost")
+	const extra = "internal/gen/b2bv1/unexpected.pb.go"
+	write(t, product, extra, "package b2bv1\n")
+	for _, command := range []string{"check", "generate"} {
+		rejectGeneration(t, product, "unexpected generated output "+extra, command)
+	}
+	remove(extra)
+
+	const profile = "services/calc/service.profile"
+	remove(profile)
+	rejectGeneration(t, product, profile+": missing profile", "check")
+	remove("internal/gen/b2bv1/b2b.pb.go")
+	rejectGeneration(t, product, profile+": missing profile", "generate")
+	write(t, product, profile, files[profile])
+
+	run(t, product, "go", "run", "./dev/generator", "generate")
+	if !maps.Equal(files, snapshot(t, product)) {
+		t.Fatal("expected only the missing RPC binding to be restored")
+	}
+}
+
+func rejectGeneration(t *testing.T, product, diagnostic string, args ...string) {
+	t.Helper()
+	before := snapshot(t, product)
+	cmd := exec.CommandContext(t.Context(), "go", append([]string{"run", "./dev/generator"}, args...)...)
+	cmd.Dir = product
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), diagnostic) {
+		t.Errorf("%s: expected failure mentioning %q, got %v\n%s", cmd, diagnostic, err, out)
+	}
+	if !maps.Equal(before, snapshot(t, product)) {
+		t.Fatalf("%s changed product files on failure", cmd)
 	}
 }
 
