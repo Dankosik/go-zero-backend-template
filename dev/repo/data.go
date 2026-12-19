@@ -46,7 +46,7 @@ func postgresInstalled(files map[string]bool) (bool, error) {
 		return false, errors.New("dev/policy/mode: expected template or product")
 	}
 	for _, file := range []string{
-		"dev/migrate/main.go", "dev/migrate/history.go", "dev/migrate/manifest.go",
+		"dev/migrate/main.go", "dev/migrate/main_test.go", "dev/migrate/history.go", "dev/migrate/manifest.go",
 		"dev/postgres.just", "dev/migrations.py", "deploy/postgres.sql",
 		"internal/platform/postgres/pool.go", "internal/platform/postgres/pool_test.go",
 	} {

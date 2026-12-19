@@ -27,7 +27,43 @@ func (l *lab) commit(t *testing.T) string {
 }
 
 type delivery struct {
-	path, revision, image, hash string
+	path, revision, image, hash, runtime string
+}
+
+func (l *lab) migrationRuntime(t *testing.T) string {
+	t.Helper()
+	if l.arch == "amd64" {
+		return l.runtime
+	}
+	ref, indexDigest, _ := strings.Cut(l.runtime, "@")
+	raw, err := exec.CommandContext(t.Context(), "docker", "buildx", "imagetools", "inspect", "--raw", l.runtime).Output()
+	check(t, err)
+	if fmt.Sprintf("sha256:%x", sha256.Sum256(raw)) != indexDigest {
+		t.Fatal("static runtime index digest mismatch")
+	}
+	var index struct {
+		Manifests []struct {
+			Digest   string `json:"digest"`
+			Platform struct {
+				OS   string `json:"os"`
+				Arch string `json:"architecture"`
+			} `json:"platform"`
+		} `json:"manifests"`
+	}
+	check(t, json.Unmarshal(raw, &index))
+	var child string
+	for _, m := range index.Manifests {
+		if m.Platform.OS == "linux" && m.Platform.Arch == "amd64" {
+			if child != "" || !strings.HasPrefix(m.Digest, "sha256:") || !idPattern.MatchString(m.Digest[7:]) {
+				t.Fatal("ambiguous migration platform")
+			}
+			child = m.Digest
+		}
+	}
+	if child == "" {
+		t.Fatal("missing migration platform")
+	}
+	return ref + "@" + child
 }
 
 func (l *lab) successor(t *testing.T) (*lab, delivery) {
@@ -60,7 +96,7 @@ func (l *lab) successor(t *testing.T) (*lab, delivery) {
 	revision := n.commit(t)
 	run(t, n.product, "just", "check-migrations", base)
 	n.buildImage(t)
-	d := delivery{path: l.scratch + "/release", revision: revision, image: n.manifest(t, revision)}
+	d := delivery{path: l.scratch + "/release", revision: revision, image: n.manifest(t, revision), runtime: l.migrationRuntime(t)}
 	d.hash = run(t, n.product, "just", "migration-bundle", "notes/notes", d.image, d.path)
 	if d.hash != fmt.Sprintf("sha256:%x", sha256.Sum256(read(t, d.path+"/manifest.json"))) {
 		t.Fatal("missing manifest identity")
@@ -109,7 +145,7 @@ func (l *lab) releaseJob(t *testing.T, d delivery) string {
 	t.Helper()
 	return l.start(t, "65532:65532", "/release/migrate", []string{"--platform", "linux/amd64", "--workdir", "/release",
 		"--mount", bind(d.path, "/release"), "--mount", bind(l.scratch+"/notes_migrator", "/run/migration"),
-		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS=127.0.0.1:5432"}, l.runtime,
+		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS=127.0.0.1:5432"}, d.runtime,
 		"notes", "--release", d.revision, d.image, d.hash)
 }
 
@@ -183,8 +219,8 @@ func (l *lab) upgrade(t *testing.T) {
 			return
 		}
 	}
+	observer := l.startProbe(t, "TestUpgrade")
 	if !t.Run("concurrent", func(t *testing.T) {
-		observer := l.startProbe(t, "TestUpgrade")
 		waitLog(t, observer, "old reader ready")
 		a, b := l.releaseJob(t, d), l.releaseJob(t, d)
 		replies := []string{expectExit(t, a, 0), expectExit(t, b, 0)}
@@ -192,7 +228,7 @@ func (l *lab) upgrade(t *testing.T) {
 		if !slices.Equal(replies, []string{"applied=0", "applied=1"}) {
 			t.Fatal("expected a single applied migration")
 		}
-		result(t, observer, "TestUpgrade")
+		waitLog(t, observer, "expanded schema ready")
 		l.migrate(t, "migration_history")
 	}) {
 		return
@@ -200,10 +236,29 @@ func (l *lab) upgrade(t *testing.T) {
 	t.Run("compatible", func(t *testing.T) {
 		app := next.another(t, "8086", false)
 		l.probe(t, "TestAdjacent")
+		result(t, observer, "TestUpgrade")
 		stop(t, app)
 		old := l.another(t, "8085", false)
 		l.probe(t, "TestReturn")
 		stop(t, old)
+	})
+	t.Run("history", func(t *testing.T) {
+		for _, change := range []struct{ apply, restore string }{
+			{"UPDATE migrations.goose_db_version SET is_applied=false WHERE version_id=2", "UPDATE migrations.goose_db_version SET is_applied=true WHERE version_id=2"},
+			{"UPDATE migrations.goose_db_version SET version_id=9 WHERE version_id=1", "UPDATE migrations.goose_db_version SET version_id=1 WHERE version_id=9"},
+			{"INSERT INTO migrations.goose_db_version(version_id,is_applied) VALUES(3,true)", "DELETE FROM migrations.goose_db_version WHERE id=(SELECT max(id) FROM migrations.goose_db_version)"},
+			{"ALTER TABLE migrations.goose_db_version RENAME TO missing", "ALTER TABLE migrations.missing RENAME TO goose_db_version"},
+		} {
+			l.psql(t, "notes", change.apply+";")
+			got := expectExit(t, l.releaseJob(t, d), 1)
+			l.psql(t, "notes", change.restore+";")
+			if got != "migration_history" {
+				t.Fatal("corrupt migration prefix did not block release")
+			}
+		}
+		if expectExit(t, l.releaseJob(t, d), 0) != "applied=0" {
+			t.Fatal("repaired history was not accepted")
+		}
 	})
 	t.Run("postconditions", func(t *testing.T) {
 		l.psql(t, "notes", "REVOKE SELECT (subtitle) ON app.note FROM notes_app;")
@@ -240,7 +295,7 @@ func (l *lab) rehearseFailures(t *testing.T, d delivery) {
 	l.migrate(t, "migration_history")
 	write(t, file, contents)
 	fourth := filepath.Join(dir, "00004_regular.sql")
-	for _, up := range []string{"-- +goose enVSuB On\nSELECT 1;", "BEGIN;\nSELECT 1;\nCOMMIT;", "SELECT 1; -- marker\nCOMMIT;", "-- +goose StatementBegin\nSELECT 1;", "-- empty"} {
+	for _, up := range []string{"-- +goose enVSuB On\nSELECT 1;", "BEGIN;\nSELECT 1;\nCOMMIT;", "SELECT 1; -- marker\nCOMMIT;", "-- +goose StatementBegin\nSELECT 1;", "-- empty", "  -- +goose StatementBegin\nSELECT 1;\n-- +goose StatementEnd", "SELECT 1; -- +goose Down\nCOMMIT;"} {
 		write(t, fourth, []byte("-- +goose Up\n"+up+"\n"))
 		l.migrate(t, "migration_sources")
 	}

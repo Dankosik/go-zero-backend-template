@@ -21,6 +21,7 @@ TestData/upgrade/TestDDLTimeout
 TestData/upgrade/TestLostLock
 TestData/upgrade/concurrent
 TestData/upgrade/compatible
+TestData/upgrade/history
 TestData/upgrade/postconditions
 TestData/upgrade/appendOnly
 TestData/upgrade/faults

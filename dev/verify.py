@@ -396,6 +396,9 @@ def record_tests(mode, stage):
         for path, names in service_tests().items():
             require(Path(path).is_file(), f"Missing editable service file {path}")
             required.update((root + "/" + str(Path(path).parent), name) for name in names)
+    if mode == "template" or json.loads(Path(".foundation.json").read_bytes()).get("postgres") == "true":
+        required.update({(root + "/dev/migrate", "TestMigrationInput"),
+                         (root + "/dev/migrate", "TestMigrationVersions")})
     focused = stage.split("+")
     require(stage in ("plain", "source") or set(focused) <= {
         "service", "race", "contracts", "adoption", "export", "images", "worker", "dependencies"

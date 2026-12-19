@@ -66,10 +66,18 @@ func TestUpgrade(t *testing.T) {
 	observer := session(t, "postgres")
 	ctx := t.Context()
 	execSQL(t, observer, "INSERT INTO app.note(space_id,id,title) VALUES(1,70,'old')")
-	if _, err := old.Prepare(ctx, "old_projection", "SELECT title='old' AND revision=1 FROM app.note WHERE space_id=$1 AND id=$2"); err != nil {
+	if _, err := old.Prepare(ctx, "old_projection", "SELECT title,revision FROM app.note WHERE space_id=$1 AND id=$2"); err != nil {
 		t.Fatal("old statement preparation failed")
 	}
-	assertSQL(t, old, "old_projection", 1, 70)
+	project := func(title string, revision int64) {
+		t.Helper()
+		var got string
+		var version int64
+		if err := old.QueryRow(ctx, "old_projection", 1, 70).Scan(&got, &version); err != nil || got != title || version != revision {
+			t.Fatal("old prepared statement lost its shape or saw stale values")
+		}
+	}
+	project("old", 1)
 	request(ctx, api, rename, change(70, 1, 70, "prior")).expect(t, 200, `{"revision":2}`)
 	before := originalFields(t, observer)
 	execSQL(t, observer, "SELECT pg_advisory_lock($1)", int64(lock.DefaultLockID))
@@ -80,14 +88,14 @@ func TestUpgrade(t *testing.T) {
 	if before != originalFields(t, observer) {
 		t.Fatal("upgrade modified a previous value or key")
 	}
-	var prior bool
-	if err := old.QueryRow(ctx, "old_projection", 1, 70).Scan(&prior); err != nil || prior {
-		t.Fatal("old prepared statement lost its shape or saw stale values")
-	}
+	project("prior", 2)
 	assertSQL(t, old, "SELECT count(*)=1 FROM pg_prepared_statements WHERE name='old_projection'")
 	assertSQL(t, old, "SELECT subtitle IS NULL AND title='prior' AND revision=2 FROM app.note WHERE id=70 AND space_id=1")
 	assertSQL(t, observer, "SELECT array_agg(version_id ORDER BY id)=ARRAY[0,1,2,3]::bigint[] AND bool_and(is_applied) FROM migrations.goose_db_version")
 	request(ctx, api, "/v1/notes/get", `{"id":70}`).expect(t, 200, `{"title":"prior","revision":2}`)
+	t.Log("expanded schema ready")
+	waitForSQL(t, observer, "SELECT revision=4 FROM app.note WHERE space_id=1 AND id=70")
+	project("old again", 4)
 }
 
 func TestAdjacent(t *testing.T) {
