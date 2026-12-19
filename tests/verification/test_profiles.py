@@ -56,13 +56,35 @@ class Profiles(unittest.TestCase):
         self.select("full", api, docker)
         self.select("full", "services/quotes/smoke/quotes/smoke_test.go", ".github/workflows/ci.yml")
 
+    def test_embedded_document(self):
+        self.select("docs", "docs/roadmap.md")
+        (self.repo / "guide.go").write_text(
+            'package guide\n\nimport _ "embed"\n\n//go:embed docs/roadmap.md\nvar text string\n')
+        self.command("git", "add", "--", "guide.go")
+        self.command("git", "commit", "-qm", "Embed the guide")
+        self.select("full", "docs/roadmap.md")
+
+    def test_document_mode(self):
+        path = "docs/roadmap.md"
+        self.command("git", "config", "core.filemode", "true")
+        (self.repo / path).chmod(0o755)
+        self.command("git", "add", "--", path)
+        self.assertIn("100644 => 100755", self.command("git", "diff", "--cached", "--summary"))
+        self.select("full")
+
     def test_rpc_consumer(self):
         folder = self.select("images", "services/rates/etc/rates.yaml")
-        plan = self.command("go", "run", "./dev/repo", "list", "--json")
-        (folder / "plan.json").write_text(plan)
+        plan = json.loads(self.command("go", "run", "./dev/repo", "list", "--json"))
+        (folder / "plan.json").write_text(json.dumps(plan))
         self.command("python3", "-IB", "dev/verify.py", "scope", folder)
         selected = json.loads((folder / "images/plan.json").read_bytes())
-        self.assertEqual([target["id"] for target in selected["targets"]], ["quotes/quotes", "rates/rates"])
+        targets = {target["id"] for target in selected["targets"]}
+        self.assertIn("quotes/quotes", targets)
+        self.assertIn("rates/rates", targets)
+        self.assertNotIn("standalone/standalone", targets)
+        for target in plan["targets"]:
+            if "rates/rates" in target["peers"]:
+                self.assertIn(target["id"], targets)
 
 
 if __name__ == "__main__":
