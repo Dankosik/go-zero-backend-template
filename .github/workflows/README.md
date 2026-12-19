@@ -17,7 +17,7 @@ The [repository workflow](ci.yml) starts one read-only Linux job per opened, reo
 
 ## Profiles
 
-The [planner](../../dev/verify.py) checks every entry in the local Git diff from event base to tested tree with rename detection disabled. All profiles check the revision, complete history, contributor commit range and checkout for secrets. A missing baseline, unexpected merge parents or failed comparison blocks the check. Main pushes stop after integrity verification. Keep every pushed range.
+The [shared verifier](../../dev/verify.py) validates mode and provenance. Products run full PR checks without loading the template's [planner](../../dev/template_checks.py). In the template the planner checks every entry in the local Git diff from event base to tested tree with rename detection disabled. All profiles check the revision, complete history, contributor commit range and checkout for secrets. A missing baseline, unexpected merge parents or failed comparison blocks the check. Main pushes stop after integrity verification. Keep every pushed range.
 
 One PR runner combines all applicable checks, running shared work once. Every PR checks Markdown whitespace, local links and fragments, including links from untouched files. Template runs verify the exported guides and file inventory. Remote URLs are outside this check.
 

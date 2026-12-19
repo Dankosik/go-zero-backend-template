@@ -1,6 +1,100 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+template_guides() {
+  local bin=$1 scratch=${REPO_SCRATCH:?}
+  go run ./dev/generator new-project example.org/links "$scratch/links"
+  python3 -IB dev/verify.py check-export "$scratch/links"
+  "$bin" --offline --include-fragments --no-progress "$scratch/links/README.md" "$scratch/links/SECURITY.md"
+}
+
+selected() {
+  [[ +$profile+ == *+"$1"+* ]]
+}
+
+needs_docker() {
+  local profile=$1
+  selected images || selected runtime || selected export
+}
+
+prepare_worker() (
+  local scratch=${REPO_SCRATCH:?}
+  cd "$scratch/links"
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  go run ./dev/generator add-service clock worker
+  git init -q -b main
+  git add --all
+  git -c user.email=checks@example.invalid -c user.name=Checks commit -qm 'Worker image input'
+  mkdir "$scratch/worker"
+  go run ./dev/repo list --json >"$scratch/worker/plan.json"
+  jq -e '[.targets[].id] == ["clock/clock"]' "$scratch/worker/plan.json" >/dev/null
+)
+
+focused() {
+  local files consumer='' worker='' image_mode=check
+  local profile=$1 report=$2 scratch=${REPO_SCRATCH:?}
+  files=$(gofmt -l .)
+  if [[ -n "$files" ]]; then printf 'Run just fmt to format\n%s\n' "$files" >&2; exit 1; fi
+  step inventory prepare
+  step scope python3 -IB dev/verify.py scope "$report"
+  if selected contracts; then
+    step tools just tools
+    step schema just schema
+    step bindings go run ./dev/generator check
+    step regeneration regenerate
+  fi
+  if selected dependencies; then
+    step tidy go mod tidy -diff
+    step modules go mod verify
+    step tools-tidy go -C dev/tools mod tidy -diff
+    step tools-modules go -C dev/tools mod verify
+  fi
+  case "$profile" in
+    runtime|runtime+worker|images+worker) ;;
+    *)
+      step build go build -mod=readonly ./...
+      step tests python3 -IB dev/verify.py test template "$profile" ;;
+  esac
+  if selected contracts; then step contracts python3 -IB dev/contracts.py "$report"; fi
+  if selected dependencies || selected images; then step audit-tools just audit-tools; fi
+  if selected dependencies; then step security python3 -IB dev/security.py source "$report"; fi
+  if selected export; then consumer='export'; fi
+  if selected worker; then
+    if [[ -n $consumer ]]; then
+      consumer=both
+    else
+      if ! selected contracts; then step tools just tools; fi
+      step worker prepare_worker
+      worker="$scratch/links"
+    fi
+  fi
+  if [[ -n $consumer ]]; then step consumer bash dev/product.sh "$report" "$consumer"; fi
+  if selected runtime; then image_mode=runtime; fi
+  if selected images || selected runtime; then
+    step images bash dev/images.sh "$image_mode" "$scratch/images" "$worker"
+  fi
+}
+
+join_product() {
+  local artifact deadline count
+  local report=$1 scratch=${REPO_SCRATCH:?}
+  artifact="product-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+  export GH_TOKEN=${2:?Missing receipt token}
+  deadline=$((SECONDS+2400))
+  while true; do
+    count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$artifact" --jq '.total_count')
+    if [[ $count == 1 ]]; then break; fi
+    [[ $count == 0 ]] || { echo 'Ambiguous product receipt' >&2; exit 1; }
+    (( SECONDS < deadline )) || { echo 'Missing product receipt' >&2; exit 1; }
+    sleep 10
+  done
+  gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$artifact" --dir "$scratch/product"
+  unset GH_TOKEN
+  python3 -IB dev/verify.py join "$report"
+}
+
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
+
 if [[ ${1:-} != --isolated ]]; then
   report=${1:?expected an absolute report directory}
   scope=${2:-full}
@@ -72,8 +166,16 @@ module=$1 name=$2 kind=$3 revision=$4
 [[ ! -e /var/run/docker.sock && ! -e /run/docker.sock && -z ${DOCKER_HOST:-} ]]
 [[ ! -e .git && ! -e .tools && ! -e .env && ! -e dev/product.sh && ! -e services ]]
 [[ $(cat dev/policy/mode) == product ]]
-version=$(awk '$1=="version:" {print $2}' .github/workflows/ci.yml)
-sha=$(awk '$1=="sha256:" {print $2}' .github/workflows/ci.yml)
+pin=$(awk '
+  /^      - / {
+    mise = ($2 == "uses:" && $3 ~ /^jdx\/mise-action@[a-f0-9]+$/ && length($3) == length("jdx/mise-action@") + 40)
+    actions += mise
+  }
+  mise && /^          version: / { version = $2; versions++ }
+  mise && /^          sha256: / { sha = $2; hashes++ }
+  END { if (actions != 1 || versions != 1 || hashes != 1) exit 1; print version, sha }
+' .github/workflows/ci.yml) || { echo "Expected one pinned mise-action toolchain" >&2; exit 1; }
+read -r version sha <<<"$pin"
 [[ $version =~ ^[0-9]{4}\.[0-9]{1,2}\.[0-9]+$ && $sha =~ ^[a-f0-9]{64}$ ]]
 if [[ $kind == api ]]; then
   [[ -z $(ls -A "$HOME") ]]

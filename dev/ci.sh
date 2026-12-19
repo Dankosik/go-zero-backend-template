@@ -60,6 +60,10 @@ done
 mkdir "$report"
 python3 -IB dev/verify.py inputs "$report" "$action" "$base"
 mode=$(jq -er .mode "$report/inputs.json")
+if [[ $mode == template ]]; then
+  # shellcheck source=/dev/null
+  source dev/product.sh
+fi
 if [[ $part != serial ]]; then
   [[ $mode == template && ( $part == product || $part == template ) ]]
   [[ $GITHUB_EVENT_NAME == schedule || $GITHUB_EVENT_NAME == workflow_dispatch ]]
@@ -94,11 +98,7 @@ documentation() {
   [[ $bin -ef $(command -v lychee) && $("$bin" --version) == "lychee $version" ]] ||
     { echo 'Run mise install --locked lychee and check PATH' >&2; exit 1; }
   git ls-files -z '*.md' ':!dev/templates/*' | xargs -0 "$bin" --offline --include-fragments --no-progress --
-  if [[ $mode == template ]]; then
-    go run ./dev/generator new-project example.org/links "$scratch/links"
-    python3 -IB dev/verify.py check-export "$scratch/links"
-    "$bin" --offline --include-fragments --no-progress "$scratch/links/README.md" "$scratch/links/SECURITY.md"
-  fi
+  if [[ $mode == template ]]; then template_guides "$bin"; fi
 }
 
 plain() {
@@ -139,66 +139,6 @@ check_source() {
   python3 -IB dev/verify.py test "$mode" source
 }
 
-selected() {
-  [[ +$profile+ == *+"$1"+* ]]
-}
-
-prepare_worker() (
-  cd "$scratch/links"
-  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-  go run ./dev/generator add-service clock worker
-  git init -q -b main
-  git add --all
-  git -c user.email=checks@example.invalid -c user.name=Checks commit -qm 'Worker image input'
-  mkdir "$scratch/worker"
-  go run ./dev/repo list --json >"$scratch/worker/plan.json"
-  jq -e '[.targets[].id] == ["clock/clock"]' "$scratch/worker/plan.json" >/dev/null
-)
-
-focused() {
-  local files consumer='' worker='' image_mode=check
-  phase=format
-  files=$(gofmt -l .)
-  if [[ -n "$files" ]]; then printf 'Run just fmt to format\n%s\n' "$files" >&2; exit 1; fi
-  step inventory prepare
-  step scope python3 -IB dev/verify.py scope "$report"
-  if selected contracts; then
-    step tools just tools
-    step schema just schema
-    step bindings go run ./dev/generator check
-    step regeneration regenerate
-  fi
-  if selected dependencies; then
-    step tidy go mod tidy -diff
-    step modules go mod verify
-    step tools-tidy go -C dev/tools mod tidy -diff
-    step tools-modules go -C dev/tools mod verify
-  fi
-  case "$profile" in
-    runtime|runtime+worker|images+worker) ;;
-    *)
-      step build go build -mod=readonly ./...
-      step tests python3 -IB dev/verify.py test "$mode" "$profile" ;;
-  esac
-  if selected contracts; then step contracts python3 -IB dev/contracts.py "$report"; fi
-  if selected dependencies || selected images; then step audit-tools just audit-tools; fi
-  if selected dependencies; then step security python3 -IB dev/security.py source "$report"; fi
-  if selected export; then consumer='export'; fi
-  if selected worker; then
-    if [[ -n $consumer ]]; then
-      consumer=both
-    else
-      if ! selected contracts; then step tools just tools; fi
-      step worker prepare_worker
-      worker="$scratch/links"
-    fi
-  fi
-  if [[ -n $consumer ]]; then step consumer bash dev/product.sh "$report" "$consumer"; fi
-  if selected runtime; then image_mode=runtime; fi
-  if selected images || selected runtime; then
-    step images bash dev/images.sh "$image_mode" "$scratch/images" "$worker"
-  fi
-}
 
 profile=full
 if [[ $action == hosted || $action == change ]]; then
@@ -210,8 +150,9 @@ if [[ $action == hosted || $action == change ]]; then
     step documentation documentation
     if [[ $profile == docs ]]; then exit 0; fi
   fi
-  if [[ $profile != full ]] && ! selected images && ! selected runtime && ! selected export; then
-    focused
+  if [[ $profile != full ]] && ! needs_docker "$profile"; then
+    phase=format
+    focused "$profile" "$report"
     exit 0
   fi
 fi
@@ -230,7 +171,8 @@ if [[ $(uname -sm) == 'Linux x86_64' && $action != source && $action != contract
 fi
 
 if [[ $profile != full ]]; then
-  focused
+  phase=format
+  focused "$profile" "$report"
   exit 0
 fi
 
@@ -271,20 +213,7 @@ step security python3 -IB dev/security.py source "$report"
 step images bash dev/images.sh verify "$report"
 if [[ $part == template ]]; then
   phase=receipt
-  [[ $mode == template && $action == hosted && -n "$receipt_token" ]]
-  artifact="product-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-  export GH_TOKEN="$receipt_token"
-  deadline=$((SECONDS+2400))
-  while true; do
-    count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$artifact" --jq '.total_count')
-    if [[ $count == 1 ]]; then break; fi
-    [[ $count == 0 ]] || { echo 'Ambiguous product receipt' >&2; exit 1; }
-    (( SECONDS < deadline )) || { echo 'Missing product receipt' >&2; exit 1; }
-    sleep 10
-  done
-  gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$artifact" --dir "$scratch/product"
-  unset GH_TOKEN
-  python3 -IB dev/verify.py join "$report"
+  join_product "$report" "$receipt_token"
 fi
 phase=coverage
 python3 -IB dev/verify.py finish "$report"

@@ -49,6 +49,8 @@ All services render before [publication](generator/publish.go). Existing generat
 
 ## Responsibilities
 
+The [verification driver](ci.sh) and [recorder](verify.py) run in both checkouts. The source template alone loads [focused checks and reference test names](template_checks.py) and [independent adoption](product.sh). A missing template policy blocks verification. Products require matching module, provenance and distribution metadata and take the complete PR path. They do not generate or wait for another product. Keep the two mode-specific inputs outside the distribution allowlist.
+
 | Path | Responsibility |
 | --- | --- |
 | `dev/templates` | Small goctl overrides and project assets needed for layout, trusted defaults and selected capabilities. |

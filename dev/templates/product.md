@@ -75,6 +75,8 @@ Run `just --list` for the grouped commands. `just generate` checks the tools nee
 
 Use `mise lock --check --platform linux-x64,macos-arm64` to check the platform records after updating the tool list. Keep required private proxy settings in the local environment and out of shared logs.
 
+Product PRs run the complete verification for this repository. No source-template checkout, companion runner or second export is needed. Keep `dev/policy/mode` set to `product`. Preserve the source revision, module name and initial inventory in `.foundation.json` and `.foundation-files.json` during normal development. Review them together when upgrading the starter.
+
 Use `just test solo` while editing. Run `just verify-change BASE_SHA` on a clean commit with Lychee 0.24.2 installed to reproduce the PR checks. Product PRs receive full verification. Keep the strict `repository-required` status. Main pushes check history and secrets. After enabling protection run Repository manually on main with a distinct known ancestor to seed nightly full verification. Repeat if run history expires. A failed full check blocks candidate preparation until the repair passes.
 
 Review the initial file inventory in `.foundation-files.json`. Its hashes describe the files as delivered before product edits. The module and source commit are in `.foundation.json`. Service contracts and generated hashes live in the service tree. Update the editable black-box checks in `services/<service>/smoke/<command>` as public behavior changes. Run `just build solo` to produce `out/bin/solo/solo/app`.

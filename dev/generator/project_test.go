@@ -39,6 +39,7 @@ import (
 `)},
 		"README.md": {}, "SECURITY.md": {}, "internal/platform/peer/private.key": {},
 		"dev/templates/private.key": {}, "other/main.go": {}, "dev/product.sh": {},
+		"dev/template_checks.py": {}, "dev/policy/service-tests.json": {}, "dev/policy/contract-tests.txt": {},
 		"dev/generator/private.go": {}, "internal/platform/peer/private.go": {},
 		"dev/repo/extra.go": {Data: []byte("package main\n")},
 	}
@@ -115,6 +116,7 @@ import (
 	for _, name := range []string{
 		"dev/templates/untracked", "dev/templates/private.key", "dev/product.sh", "internal/platform/peer/private.key", "other", ".git",
 		"dev/generator/private.go", "internal/platform/peer/private.go", "dev/repo/extra.go",
+		"dev/template_checks.py", "dev/policy/service-tests.json", "dev/policy/contract-tests.txt",
 		"dev/templates/product.md", "dev/templates/product-security.md", "dev/templates/product-generator.go.tmpl",
 	} {
 		if _, err := os.Lstat(filepath.Join(dst, name)); !errors.Is(err, os.ErrNotExist) {
