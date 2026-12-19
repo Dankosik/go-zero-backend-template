@@ -151,7 +151,7 @@ def data_input(path):
         return True
     if path.startswith(("tests/adoption/testdata/", "tests/integration/", "dev/migrate/")):
         return True
-    if path.startswith(("internal/platform/postgres/", "internal/platform/web/", "internal/platform/local/",
+    if path.startswith(("internal/platform/postgres/", "internal/platform/redis/", "internal/platform/web/", "internal/platform/local/",
                         "dev/generator/", "dev/repo/")) and path.endswith(".go"):
         return True
     if path.startswith(("dev/templates/goctl/api/", "dev/templates/api-", "dev/templates/main.",
@@ -161,7 +161,7 @@ def data_input(path):
     if owner and not PROSE.fullmatch(path):
         root = Path("services", owner[1])
         return (root / "migrations").exists() or any(
-            re.search(rb"(?im)^postgres\s*:", config.read_bytes()) for config in (root / "etc").glob("*.yaml"))
+            re.search(rb"(?im)^(?:postgres|cache)\s*:", config.read_bytes()) for config in (root / "etc").glob("*.yaml"))
     return False
 
 
@@ -396,6 +396,9 @@ def record_tests(mode, stage):
         for path, names in service_tests().items():
             require(Path(path).is_file(), f"Missing editable service file {path}")
             required.update((root + "/" + str(Path(path).parent), name) for name in names)
+    if mode == "template" or json.loads(Path(".foundation.json").read_bytes()).get("cache") == "true":
+        required.update({(root + "/internal/platform/redis", "TestNewClientPinsAddressCredentialsAndTrust"),
+                         (root + "/internal/platform/redis", "TestNewClientBoundsEachPoolIndependently")})
     focused = stage.split("+")
     require(stage in ("plain", "source") or set(focused) <= {
         "service", "race", "contracts", "adoption", "export", "images", "worker", "dependencies"

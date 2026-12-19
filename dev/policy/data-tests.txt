@@ -15,3 +15,11 @@ TestData/delayedRead
 TestData/commitLoss
 TestData/reconcile
 TestData/inFlight
+TestCache
+TestCache/client
+TestCache/display
+TestCache/access
+TestCache/pause
+TestCache/preview
+TestCache/outage
+TestCache/recovery

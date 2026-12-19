@@ -1,0 +1,250 @@
+//go:build data
+
+package probe_test
+
+import (
+	"context"
+	"crypto/x509"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	cache "example.com/backend/internal/platform/redis"
+	"github.com/jackc/pgx/v5"
+	"github.com/redis/go-redis/v9"
+)
+
+const display = "/v1/notes/display"
+
+func key(id int) string { return fmt.Sprintf("local:notes:display:v1:1:public:ru:%d", id) }
+
+func cacheConfig() cache.Config {
+	return cache.Config{
+		Address: "127.0.0.1:6380", User: "notes_display", PasswordFile: "/run/probe/notes_display", CAFile: trust, MaxConns: 2,
+	}
+}
+
+func openCache(t *testing.T, cfg cache.Config) *redis.Client {
+	t.Helper()
+	c, err := cache.NewClient("notes", cfg)
+	if err != nil {
+		t.Fatal("cache configuration rejected")
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+func operator(t *testing.T) *redis.Client {
+	t.Helper()
+	cfg := *openCache(t, cacheConfig()).Options()
+	password, err := os.ReadFile("/run/probe/valkey_admin")
+	if err != nil {
+		t.Fatal("operator credential unavailable")
+	}
+	cfg.Username = "operator"
+	cfg.Password = string(password)
+	cfg.MaxRetries = -1
+	cfg.ReadTimeout = time.Second
+	cfg.WriteTimeout = time.Second
+	c := redis.NewClient(&cfg)
+	t.Cleanup(func() { _ = c.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for c.Ping(ctx).Err() != nil {
+		if ctx.Err() != nil {
+			t.Fatal("Valkey not accepting authenticated TLS connections")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return c
+}
+
+func checkACL(t *testing.T, c *redis.Client) {
+	t.Helper()
+	rows, err := c.Do(t.Context(), "ACL", "LOG", 10).Slice()
+	if err != nil || len(rows) != 0 {
+		t.Fatal("unexpected denials for authorized traffic")
+	}
+}
+
+func TestValkey(t *testing.T) {
+	op := operator(t)
+	ctx := t.Context()
+	server, err := op.Info(ctx, "server").Result()
+	if err != nil || !strings.Contains(server, "valkey_version:9.2.2") {
+		t.Fatal("wrong Valkey server")
+	}
+	client := openCache(t, cacheConfig())
+	k := key(100)
+	if !errors.Is(client.Get(ctx, k).Err(), redis.Nil) {
+		t.Fatal("expected a cold authenticated miss")
+	}
+	if client.Set(ctx, k, "", time.Second).Err() != nil {
+		t.Fatal("SET denied")
+	}
+	if value, err := client.Get(ctx, k).Result(); err != nil || value != "" {
+		t.Fatal("empty value is not a miss")
+	}
+	if op.PTTL(ctx, k).Val() <= 0 || client.Del(ctx, k).Val() != 1 {
+		t.Fatal("expiration or deletion failed")
+	}
+	checkACL(t, op)
+	bad := cacheConfig()
+	bad.Address = "127.0.0.2:6380"
+	if _, ok := errors.AsType[x509.HostnameError](openCache(t, bad).Get(ctx, k).Err()); !ok {
+		t.Fatal("wrong IP was not rejected by TLS")
+	}
+	bad = cacheConfig()
+	bad.CAFile = "/run/probe/other.crt"
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](openCache(t, bad).Get(ctx, k).Err()); !ok {
+		t.Fatal("untrusted CA was not rejected")
+	}
+	for _, err := range []error{client.Get(ctx, "local:other:display:v1:1:public:ru:1").Err(), client.Do(ctx, "INCR", k).Err()} {
+		if err == nil || !strings.HasPrefix(err.Error(), "NOPERM") {
+			t.Fatal("expected a specific ACL denial")
+		}
+	}
+	bad = cacheConfig()
+	bad.PasswordFile = "/run/probe/valkey_admin"
+	if err := openCache(t, bad).Get(ctx, k).Err(); err == nil || !strings.Contains(err.Error(), "WRONGPASS") {
+		t.Fatal("expected a password rejection")
+	}
+	if op.Do(ctx, "ACL", "LOG", "RESET").Err() != nil {
+		t.Fatal("ACL log reset failed")
+	}
+}
+
+func reads(t *testing.T, c *pgx.Conn) int {
+	t.Helper()
+	var n int
+	if err := c.QueryRow(t.Context(), `SELECT coalesce(sum(calls),0)::bigint FROM public.pg_stat_statements
+ WHERE userid='notes_app'::regrole AND query ILIKE 'SELECT title, revision%FROM app.note%'`).Scan(&n); err != nil {
+		t.Fatal("read accounting unavailable")
+	}
+	return n
+}
+
+func item(id int) string           { return fmt.Sprintf(`{"id":%d}`, id) }
+func representation(id int) string { return fmt.Sprintf(`{"title":"item-%d","revision":1}`, id) }
+func TestDisplay(t *testing.T) {
+	ctx := t.Context()
+	awaitReady(t, api)
+	awaitReady(t, replica)
+	op := operator(t)
+	observer := session(t, "postgres")
+	execSQL(t, observer, "SELECT public.pg_stat_statements_reset()")
+	request(ctx, api, display, item(1)).expect(t, 200, representation(1))
+	if reads(t, observer) != 1 {
+		t.Fatal("cold miss did not cause exactly one source read")
+	}
+	raw, err := op.Get(ctx, key(1)).Bytes()
+	if err != nil || op.PTTL(ctx, key(1)).Val() <= 0 || op.PTTL(ctx, key(1)).Val() > 1949*time.Millisecond {
+		t.Fatal("missing bounded fill")
+	}
+	execSQL(t, observer, "BEGIN; LOCK TABLE app.note IN ACCESS EXCLUSIVE MODE")
+	request(ctx, replica, display, item(1)).expect(t, 200, representation(1))
+	execSQL(t, observer, "ROLLBACK")
+	if reads(t, observer) != 1 {
+		t.Fatal("cache hit entered SQL")
+	}
+	for _, invalid := range []string{"", "{}", "bad", strings.Repeat("x", 4097), "format", "space_id", "visibility", "locale", "id", "title", "revision", "unknown", "future", "old"} {
+		value := invalid
+		var dto map[string]any
+		if json.Unmarshal(raw, &dto) != nil {
+			t.Fatal("stored representation cannot be decoded")
+		}
+		dto["title"] = "wrong"
+		dto["sampled_before_ms"] = time.Now().UnixMilli()
+		switch invalid {
+		case "format", "id", "space_id":
+			dto[invalid] = 2
+		case "visibility", "locale", "unknown":
+			dto[invalid] = "private"
+		case "title":
+			delete(dto, "title")
+		case "revision":
+			dto["revision"] = 0
+		case "old":
+			dto["sampled_before_ms"] = time.Now().UnixMilli() - 1949
+		case "future":
+			dto["sampled_before_ms"] = time.Now().UnixMilli() + 60000
+		default:
+			dto = nil
+		}
+		if dto != nil {
+			encoded, err := json.Marshal(dto)
+			if err != nil {
+				t.Fatal("fixture encoding failed")
+			}
+			value = string(encoded)
+		}
+		if op.Set(ctx, key(1), value, time.Minute).Err() != nil {
+			t.Fatal("fixture SET failed")
+		}
+		before := reads(t, observer)
+		request(ctx, api, display, item(1)).expect(t, 200, representation(1))
+		if reads(t, observer) != before+1 {
+			t.Fatal("invalid entry did not use authoritative data")
+		}
+		time.Sleep(55 * time.Millisecond)
+	}
+	body := change(1, 1, 100, "revised")
+	request(ctx, replica, rename, body).expect(t, 200, `{"revision":2}`)
+	if !errors.Is(op.Get(ctx, key(1)).Err(), redis.Nil) {
+		t.Fatal("successful new write did not delete the display")
+	}
+	request(ctx, api, display, item(1)).expect(t, 200, `{"title":"revised","revision":2}`)
+	current, err := op.Get(ctx, key(1)).Result()
+	if err != nil {
+		t.Fatal("missing new display")
+	}
+	request(ctx, replica, rename, body).expect(t, 200, `{"revision":2}`)
+	request(ctx, api, rename, change(1, 1, 101, "rejected")).expect(t, 409, "conflict")
+	if after, err := op.Get(ctx, key(1)).Result(); err != nil || after != current {
+		t.Fatal("replay or conflict invalidated the fresh display")
+	}
+	checkACL(t, op)
+}
+
+func TestCacheDenied(t *testing.T) {
+	request(t.Context(), api, display, item(1)).expect(t, 403, "forbidden")
+	request(t.Context(), replica, display, "{").expect(t, 403, "forbidden")
+}
+
+func TestPause(t *testing.T) {
+	ctx := t.Context()
+	op := operator(t)
+	for _, id := range []int{2, 3} {
+		request(ctx, api, display, item(id)).expect(t, 200, representation(id))
+	}
+	if op.ClientPause(ctx, 230*time.Millisecond).Err() != nil {
+		t.Fatal("could not pause cache")
+	}
+	request(ctx, api, display, item(2)).expect(t, 200, representation(2))
+	if op.Ping(ctx).Err() != nil {
+		t.Fatal("cache did not resume")
+	}
+	request(ctx, api, display, item(3)).expect(t, 200, representation(3))
+	request(ctx, api, display, item(2)).expect(t, 200, representation(2))
+	checkACL(t, op)
+}
+
+func TestCacheRecovery(t *testing.T) {
+	op := operator(t)
+	ctx := t.Context()
+	observer := session(t, "postgres")
+	before := reads(t, observer)
+	request(ctx, api, display, item(80)).expect(t, 200, representation(80))
+	if op.PTTL(ctx, key(80)).Val() <= 0 {
+		t.Fatal("process did not resume filling cache")
+	}
+	request(ctx, replica, display, item(80)).expect(t, 200, representation(80))
+	if reads(t, observer) != before+1 {
+		t.Fatal("cache hits did not recover across replicas")
+	}
+	checkACL(t, op)
+}

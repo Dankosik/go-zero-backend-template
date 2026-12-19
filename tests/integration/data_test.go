@@ -45,9 +45,13 @@ func (l *lab) compile(t *testing.T, dir, output string, args ...string) {
 	}
 }
 
-func (l *lab) generate(t *testing.T) {
+func (l *lab) generate(t *testing.T, cache bool) {
 	t.Helper()
-	run(t, l.root, "just", "new-project", "example.org/library", l.product, "--postgres")
+	args := []string{"just", "new-project", "example.org/library", l.product, "--postgres"}
+	if cache {
+		args = append(args, "--cache")
+	}
+	run(t, l.root, args...)
 	run(t, l.product, "just", "--show", "migrate")
 	for _, file := range []string{"services", "tests/adoption", "dev/product.sh", "dev/generator/project.go", "dev/template.just"} {
 		if _, err := os.Lstat(l.product + "/" + file); !os.IsNotExist(err) {
@@ -56,20 +60,7 @@ func (l *lab) generate(t *testing.T) {
 	}
 	run(t, l.product, "just", "add-service", "notes", "api")
 	run(t, l.product, "just", "add-service", "solo", "api")
-	fixture := l.root + "/tests/adoption/testdata/notes"
-	install := func(name string) { write(t, l.product+"/"+name, read(t, fixture+"/"+name)) }
-	install("api/http/notes.api")
-	run(t, l.product, "just", "generate")
-	check(t, filepath.WalkDir(fixture, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		if d.Name() == "service.profile" || !d.Type().IsRegular() {
-			t.Fatalf("invalid fixture %s", d.Name())
-		}
-		install(strings.TrimPrefix(path, fixture+"/"))
-		return nil
-	}))
+	l.installNotes(t, cache)
 	run(t, l.product, "just", "generate")
 	run(t, l.product, "go", "mod", "tidy", "-diff")
 	run(t, l.product, "go", "run", "./dev/generator", "check")
@@ -205,7 +196,7 @@ func (l *lab) probe(t *testing.T, name string) {
 func (l *lab) startProbe(t *testing.T, name string) string {
 	t.Helper()
 	path := l.scratch + "/case"
-	if name == "TestRollback" {
+	if name == "TestRollback" || name == "TestPreview" {
 		path = l.scratch + "/rollback"
 	}
 	return l.start(t, "65532:65532", "/case", []string{"--mount", bind(path, "/case"),
@@ -223,10 +214,20 @@ func result(t *testing.T, id, name string) {
 	required := map[string][]string{
 		"TestRollback": {"panic", "cancel", "stale", "update", "constraint", "serialization", "deadlock", "unknown_statement", "unknown_transaction", "aborted"},
 		"TestStock":    {"last_unit_commit", "last_unit_rollback", "multiple_items"},
+		"TestPreview":  {"late_set", "future", "expired", "identity", "untrusted", "late_get", "cancel_get", "stale_source", "pools"},
 	}
 	for _, sub := range required[name] {
 		if bytes.Count(logs, []byte("--- PASS: "+name+"/"+sub+" (")) != 1 {
 			t.Fatalf("missing required isolated case %s/%s", name, sub)
+		}
+	}
+	if name == "TestOffline" {
+		reports := regexp.MustCompile(`display load many=(true|false) sent=\d+ ok=\d+ shed=\d+ sql=\d+ elapsed_ms=\d+ p95_ms=\d+ p99_ms=\d+`).FindAllString(string(logs), -1)
+		if len(reports) != 2 {
+			t.Fatal("missing display load results")
+		}
+		for _, report := range reports {
+			t.Log(report)
 		}
 	}
 }
@@ -248,10 +249,10 @@ func (l *lab) disconnect(t *testing.T, name string) {
 
 func TestData(t *testing.T) {
 	l := newLab(t)
-	l.secrets(t)
+	l.secrets(t, false)
 	write(t, l.scratch+"/notes_app/access", []byte("allow"))
 	if !t.Run("export", func(t *testing.T) {
-		l.generate(t)
+		l.generate(t, false)
 	}) {
 		return
 	}

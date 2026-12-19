@@ -67,7 +67,7 @@ func docker(t *testing.T, args ...string) string {
 	return run(t, "", append([]string{"docker"}, args...)...)
 }
 
-func (l *lab) secrets(t *testing.T) {
+func (l *lab) secrets(t *testing.T, cache bool) {
 	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	check(t, err)
@@ -93,16 +93,23 @@ func (l *lab) secrets(t *testing.T) {
 	other, err := x509.CreateCertificate(rand.Reader, ca, ca, &otherKey.PublicKey, otherKey)
 	check(t, err)
 	write(t, l.scratch+"/probe/other.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: other}))
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	check(t, err)
-	cert := &x509.Certificate{SerialNumber: big.NewInt(2), IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
-		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, NotBefore: ca.NotBefore, NotAfter: ca.NotAfter}
-	signed, err := x509.CreateCertificate(rand.Reader, cert, ca, &key.PublicKey, caKey)
-	check(t, err)
-	private, err := x509.MarshalPKCS8PrivateKey(key)
-	check(t, err)
-	write(t, l.scratch+"/postgres/server.key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: private}))
-	write(t, l.scratch+"/postgres/server.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: signed}))
+	servers := []string{"postgres"}
+	if cache {
+		servers = append(servers, "valkey")
+	}
+	for i, server := range servers {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		check(t, err)
+		cert := &x509.Certificate{SerialNumber: big.NewInt(2 + int64(i)), IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, NotBefore: ca.NotBefore, NotAfter: ca.NotAfter}
+		signed, err := x509.CreateCertificate(rand.Reader, cert, ca, &key.PublicKey, caKey)
+		check(t, err)
+		private, err := x509.MarshalPKCS8PrivateKey(key)
+		check(t, err)
+		write(t, l.scratch+"/"+server+"/server.key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: private}))
+		write(t, l.scratch+"/"+server+"/server.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: signed}))
+		write(t, l.scratch+"/"+server+"/ca.crt", crt)
+	}
 }
 
 func bind(src, dst string) string {
@@ -201,7 +208,7 @@ func (l *lab) startPostgres(t *testing.T) {
 		"--mount", bind(l.scratch+"/postgres", "/server"), "-e", "POSTGRES_PASSWORD_FILE=/server/password"}, pgImage,
 		"-euc", `cp /server/server.key /tmp/key
 chmod 0600 /tmp/key
-exec docker-entrypoint.sh postgres -c listen_addresses=127.0.0.1,127.0.0.2 -c hba_file=/server/pg_hba.conf -c ssl=on -c ssl_cert_file=/server/server.crt -c ssl_key_file=/tmp/key -c log_min_error_statement=panic -c log_error_verbosity=terse`)
+exec docker-entrypoint.sh postgres -c listen_addresses=127.0.0.1,127.0.0.2 -c hba_file=/server/pg_hba.conf -c ssl=on -c ssl_cert_file=/server/server.crt -c ssl_key_file=/tmp/key -c shared_preload_libraries=pg_stat_statements -c log_min_error_statement=panic -c log_error_verbosity=terse`)
 	l.waitPostgres(t)
 	sql := string(read(t, l.product+"/deploy/postgres.sql"))
 	for _, owner := range []string{"notes", "neighbor"} {
