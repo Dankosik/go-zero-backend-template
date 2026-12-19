@@ -142,6 +142,7 @@ func TestAdopt(t *testing.T) {
 	if !maps.Equal(initial, snapshot(t, product)) {
 		t.Fatal("checking a product before its first service changed the export")
 	}
+	t.Run("generatorTools", func(t *testing.T) { checkGeneratorTools(t, product, initial) })
 	nested := filepath.Join(t.TempDir(), "nested")
 	export := exec.CommandContext(t.Context(), "go", "run", "./dev/generator", "new-project", "example.org/nested", nested)
 	export.Dir = product
@@ -315,6 +316,54 @@ func rejectGeneration(t *testing.T, product, diagnostic string, args ...string) 
 	}
 }
 
+func checkGeneratorTools(t *testing.T, product string, files map[string]string) {
+	t.Helper()
+	generator := filepath.Join(t.TempDir(), "generator")
+	run(t, product, "go", "build", "-mod=readonly", "-o", generator, "./dev/generator")
+	run(t, product, generator, "verify-tools")
+	reject := func(t *testing.T, reason string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), generator, "verify-tools")
+		cmd.Dir = product
+		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), reason) {
+			t.Fatalf("verify-tools: expected failure mentioning %q, got %v\n%s", reason, err, out)
+		}
+	}
+	for _, tc := range []struct {
+		name, reason string
+		edits        []string
+	}{
+		{"wrongVersion", "goctl: unverified module golang.org/x/net", []string{"-require=golang.org/x/net@v0.0.0"}},
+		{"replacement", "without replacements", []string{"-replace=go.opentelemetry.io/otel=../otel"}},
+		{"wrongTool", "missing tool golang.org/x/vuln/cmd/govulncheck", []string{"-droptool=golang.org/x/vuln/cmd/govulncheck", "-tool=fixture.invalid/other"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const mod = "dev/tools/go.mod"
+			t.Cleanup(func() { write(t, product, mod, files[mod]) })
+			run(t, product, append([]string{"go", "-C", "dev/tools", "mod", "edit"}, tc.edits...)...)
+			reject(t, tc.reason)
+		})
+	}
+	t.Run("missingChecksum", func(t *testing.T) {
+		const sum = "dev/tools/go.sum"
+		t.Cleanup(func() { write(t, product, sum, files[sum]) })
+		write(t, product, sum, strings.ReplaceAll(files[sum], "go.opentelemetry.io/otel/sdk ", "fixture.invalid/other "))
+		reject(t, "goctl: unverified module go.opentelemetry.io/otel/sdk")
+	})
+	t.Run("swappedPlugin", func(t *testing.T) {
+		grpc, err := exec.LookPath("protoc-gen-go-grpc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bin := t.TempDir()
+		if err := os.Symlink(grpc, filepath.Join(bin, "protoc-gen-go")); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		reject(t, "protoc-gen-go: package or Go version differs")
+	})
+}
+
 func checkSecondaryCommands(t *testing.T, product string, files map[string]string) {
 	t.Helper()
 	owners := []string{"solo", "calc"}
@@ -375,6 +424,7 @@ func checkInventory(t *testing.T, files map[string]string) {
 	for _, name := range []string{
 		"LICENSE", "README.md", "SECURITY.md", ".github/workflows/ci.yml", ".github/workflows/candidate.yml",
 		"build/Dockerfile", "build/docker-bake.hcl", "dev/verify.py", "mise.lock", "dev/repo/cli_test.go",
+		"dev/tools/go.mod", "dev/tools/go.sum", "dev/generator/tools.go",
 		"dev/generator/boundaries_test.go", "dev/generator/publish_test.go", "dev/internal/profile/profile.go",
 		"dev/internal/probe/compose_test.go", "dev/internal/probe/plan_test.go", "dev/internal/probe/runtime_test.go",
 		"internal/platform/local/config_test.go", "internal/platform/peer/client_test.go", "internal/platform/peer/server_test.go",
@@ -386,6 +436,7 @@ func checkInventory(t *testing.T, files map[string]string) {
 	}
 	for _, name := range []string{
 		"dev/generator/project.go", "dev/generator/project_test.go",
+		"dev/tools/goctl/go.mod.in", "dev/tools/goctl/go.sum.in",
 		"dev/templates/product.md", "dev/templates/product-security.md", "dev/template.just",
 	} {
 		if _, ok := files[name]; ok {

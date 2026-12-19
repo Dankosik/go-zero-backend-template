@@ -44,6 +44,8 @@ func newModule(t *testing.T) {
 func services(t *testing.T) {
 	t.Helper()
 	newModule(t)
+	write(t, "dev/tools/go.mod", "module fixture.invalid/tools\n\ngo 1.27\n")
+	write(t, "dev/tools/go.sum", "")
 	write(t, "services/atlas/service.profile", `{"name":"atlas","kind":"api","rpcClient":"ledger"}`)
 	write(t, "services/ledger/service.profile", `{"name":"ledger","kind":"rpc"}`)
 	write(t, "internal/report/report.go", `package report
@@ -345,6 +347,9 @@ func testInvalidInventory(t *testing.T, cli string) {
 		{"nestedCommand", "services/atlas/cmd/worker/nested/entry.go", "package nested\n", "cmd/worker/nested"},
 		{"notMain", "services/atlas/cmd/atlas/entry.go", "package atlas\n", "services/atlas/cmd/atlas"},
 		{"nestedModule", "services/atlas/go.mod", "module fixture.invalid/nested\n", "services/atlas/go.mod"},
+		{"nestedToolModule", "dev/tools/other/go.mod", module, "dev/tools/other/go.mod: nested Go module"},
+		{"testdataModule", "dev/testdata/demo/go.mod", module, "dev/testdata/demo/go.mod: nested Go module"},
+		{"toolSource", "dev/tools/other/library.go", "package other\n", "dev/tools/other/library.go: the tools module must contain declarations only"},
 		{"ignore", "go.mod", module + "\nignore ./services/atlas\n", "go.mod"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
