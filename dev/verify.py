@@ -353,16 +353,17 @@ def tools():
 def suite(name, args, expected):
     started = time.monotonic()
     command = ["go", "test", "-mod=readonly", "-count=1", "-json", *args]
-    print("+", *command, flush=True)
     events = Path(ENV["REPO_SCRATCH"], name + ".jsonl")
     env = ENV.copy()
-    if name == "contract":
-        env["GOFLAGS"] = "-race"
+    env["GOFLAGS"] = "-race" if name == "contract" else ""
+    print("+", "GOFLAGS=" + env["GOFLAGS"], *command, flush=True)
     with events.open("xb") as log:
         process = subprocess.run(command, env=env, stdout=log)
-    runs, passed, packages, empty = set(), set(), set(), set()
+    opened, packages, empty = set(), set(), set()
+    runs, passed = set(), set()
     with events.open() as log:
         for line in log:
+            require(line.endswith("\n"), f"Truncated test output for {name}")
             event = json.loads(line)
             action = event["Action"]
             package, test = event.get("Package"), event.get("Test")
@@ -370,12 +371,17 @@ def suite(name, args, expected):
                 raise SystemExit(f"{name} failed in {package or event.get('ImportPath')} {test or ''}. "
                                  "Reproduce with the command above.")
             if not test:
-                if action == "pass":
-                    packages.add(package)
-                if action == "skip":
-                    empty.add(package)
+                if action == "start":
+                    require(package and package not in opened | packages | empty,
+                            f"Duplicate or missing package in {name}: {package}")
+                    opened.add(package)
+                elif action in ("pass", "skip"):
+                    require(package in opened, f"Unexpected package result in {name}: {package}")
+                    opened.remove(package)
+                    (packages if action == "pass" else empty).add(package)
                 continue
             key = (package, test)
+            require(package in opened, f"Test outside package run: {key}")
             if action == "run":
                 require(key not in runs, f"Duplicate case {key}")
                 runs.add(key)
@@ -384,7 +390,7 @@ def suite(name, args, expected):
                 passed.add(key)
             require(action != "skip", f"Unexpected skip {key}")
     process.check_returncode()
-    require(passed and passed == runs and all(pkg in packages for pkg, _ in runs),
+    require(not opened and passed and passed == runs and all(pkg in packages for pkg, _ in runs),
             f"Missing terminal results for {name}")
     require(expected <= passed, f"Missing required {name} tests: {sorted(expected - passed)}")
     print(f"{name}: {len(passed)} named passes, {len(empty)} packages without tests "
@@ -417,15 +423,19 @@ def record_tests(mode, stage):
         suites["race"] = (["-race", "./..."], required)
     if mode == "template" and stage != "plain":
         names = Path("dev/policy/contract-tests.txt").read_text().splitlines()
-        require(bool(names), "No contract tests required")
-        suites["contract" if "race" in suites else "process"] = (["-tags", "foundation", "./tests/contract"], {
+        require(names and all(names) and len(names) == len(set(names)), "Missing or duplicate contract tests")
+        suites["process"] = (["-tags", "foundation", "./tests/contract"], {
             (root + "/tests/contract", name) for name in names})
+        if "race" in suites:
+            suites["contract"] = suites["process"]
     if mode == "template" and (stage == "source" or "adoption" in focused):
         suites["adoption"] = (["-tags", "foundation", "./tests/adoption"],
                               {(root + "/tests/adoption", "TestAdopt")})
     data = {"tests": [], "suites": {}}
     for name, (args, required) in suites.items():
         cases, meta = suite(name, args, required)
+        if name == "process" and stage == "source":
+            continue
         data["tests"].extend(cases)
         data["suites"][name] = meta
     write(Path(ENV["REPO_SCRATCH"], stage + ".json"), data)

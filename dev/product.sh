@@ -141,48 +141,49 @@ plain() (
     go mod verify
     go mod tidy -diff
   '
-  if [[ $scope == export ]]; then
-    mkdir "$stage/clock"
-    git -C "$stage/events" archive HEAD | tar -xf - -C "$stage/clock"
-    args+=(--mount "type=bind,src=$stage/clock,dst=/clock,readonly")
-  fi
+  mkdir "$stage/clock"
+  git -C "$stage/events" archive HEAD | tar -xf - -C "$stage/clock"
+  args+=(--mount "type=bind,src=$stage/clock,dst=/clock,readonly")
   docker run "${args[@]}" --pull never --network none -v "$volume:/go/pkg/mod:ro" -e GOPROXY=off \
     "$builder" bash -euo pipefail -c '
       [[ ! -e .git && ! -e .tools && ! -e .env ]]
       for tool in goctl just protoc buf; do
         if command -v "$tool"; then exit 1; fi
       done
+      require_smoke() {
+        tee /tmp/probe
+        [[ $(grep -c "^=== RUN   TestSmoke$" /tmp/probe) == 1 &&
+           $(grep -c "^--- PASS: TestSmoke (" /tmp/probe) == 1 ]] &&
+          ! grep -q -- "--- SKIP:" /tmp/probe ||
+          { echo "Missing, duplicate or skipped TestSmoke in $PWD" >&2; exit 1; }
+      }
+      stop_service() {
+        kill -TERM "$pid"
+        (sleep 8; kill -KILL "$pid") &
+        timer=$!
+        wait "$pid"
+        kill "$timer"
+      }
       go build -mod=readonly ./...
       go test -mod=readonly -count=1 ./...
       go build -mod=readonly -o /tmp/meter ./services/meter/cmd/meter
       /tmp/meter &
       pid=$!
       SMOKE_MODE=healthy SMOKE_ADDR=127.0.0.1:8080 go test -mod=readonly -count=1 -tags=smoke \
-        -v -run "^TestSmoke$" ./services/meter/smoke/meter | tee /tmp/probe
-      grep -q "^--- PASS: TestSmoke " /tmp/probe
-      kill -TERM "$pid"
-      (sleep 8; kill -KILL "$pid") &
-      timer=$!
-      wait "$pid"
-      kill "$timer"
-      if [[ -d /clock ]]; then
-        cd /clock
-        go build -mod=readonly -o /tmp/worker ./services/clock/cmd/clock
-        go test -mod=readonly -tags=smoke -c -o /tmp/probe-worker ./services/clock/smoke/clock
-        /tmp/worker >/tmp/events 2>&1 &
-        pid=$!
-        for ((i=0;i<100;i++)); do
-          if [[ $(grep -c "worker tick" /tmp/events || true) -ge 2 ]]; then break; fi
-          sleep 0.1
-        done
-        kill -TERM "$pid"
-        (sleep 8; kill -KILL "$pid") &
-        timer=$!
-        wait "$pid"
-        kill "$timer"
-        SMOKE_MODE=stopped /tmp/probe-worker -test.v -test.run "^TestSmoke$" </tmp/events | tee /tmp/result
-        grep -q "^--- PASS: TestSmoke " /tmp/result
-      fi
+        -v -run "^TestSmoke$" ./services/meter/smoke/meter | require_smoke
+      stop_service
+      cd /clock
+      go build -mod=readonly -o /tmp/worker ./services/clock/cmd/clock
+      go test -mod=readonly -tags=smoke -c -o /tmp/probe-worker ./services/clock/smoke/clock
+      /tmp/worker >/tmp/events 2>&1 &
+      pid=$!
+      for ((i=0;i<100;i++)); do
+        if [[ $(grep -c "worker tick" /tmp/events || true) -ge 2 ]]; then break; fi
+        sleep 0.1
+      done
+      stop_service
+      ((i < 100)) || { echo "Worker did not emit two ticks" >&2; exit 1; }
+      SMOKE_MODE=stopped /tmp/probe-worker -test.v -test.timeout=20s -test.run "^TestSmoke$" </tmp/events | require_smoke
     '
 )
 

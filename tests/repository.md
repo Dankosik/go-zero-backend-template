@@ -38,6 +38,10 @@ The attempt lock is `out/.checking`. On abrupt interruption, confirm there is no
 
 ## Evidence boundaries
 
+The template's full source check runs the process tests twice. The ordinary run catches issues specific to normal binaries. `GOFLAGS=-race` instruments the contract tests and the services they build. Both runs must finish every required case and package. Reproduce with `go test -mod=readonly -count=1 -tags foundation ./tests/contract`, then prefix that command with `GOFLAGS=-race`. The v1 report keeps the instrumented contract suite. The ordinary process check is a prerequisite for source success.
+
+After fetching modules, independent adoption runs both the API and the worker without external networking. Require a real HTTP result, two worker ticks, the stopped event and clean exits. The full template also checks the worker image and bootstraps the API product. Exercise the negative paths by removing a required case, skipping a smoke test, suppressing worker ticks or blocking shutdown.
+
 The [Stage 2 build comparison](repository-build.md) separates warm export timings, real runtime behavior and the independent product check.
 
 The 16 December 2026 development runs exercised a clean module with three services and two repository tools, the independent API product, loopback RPC recovery, termination with active work and a separate worker. The local Docker host was macOS arm64 with Linux amd64 emulation. The executable hashes extracted from the three template images matched the separately linked Linux binaries. Renaming the container test caused the harness to reject the empty selection. A missing service profile, a command disabled by build constraints and a private embedded asset each failed their own check. The [PR and main checks](https://github.com/Dankosik/go-zero-backend-template/actions/workflows/ci.yml) report hosted results per revision.
