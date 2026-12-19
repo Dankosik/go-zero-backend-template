@@ -158,6 +158,9 @@ func (l *lab) start(t *testing.T, uid, entry string, options []string, image str
 		t.Fatal("unexpected data namespace or privileges")
 	}
 	for _, m := range state.Mounts {
+		if entry == "/case" && m.Type == "bind" && m.Destination == "/grant" && m.Source == l.scratch+"/notes_app/access" && m.RW {
+			continue
+		}
 		if m.Type == "volume" && image == pgImage && m.Destination == "/var/lib/postgresql" {
 			continue
 		}

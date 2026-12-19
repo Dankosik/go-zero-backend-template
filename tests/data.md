@@ -35,6 +35,8 @@ To disable the new write path stop admitting edits and retain both tables. Prese
 
 The [cache matrix](integration/cache_test.go) uses the same service inputs with the display extension enabled. Both processes keep their authoritative read and write paths. Exercise TLS name and CA refusals, password denial, the exact Valkey ACL and no unexpected ACL log entries on the positive path. Count actual SELECT calls with pg_stat_statements. A valid hit must succeed even while the database table is blocked. Distinguish a miss, empty data, invalid fields, wrong scope, expired or future samples and an outage.
 
+The permission probe alone can write the synthetic grant file. Wait for 100 Continue to prove admission to body decoding, revoke access and require 403. The application always sees a read-only mount. A slow authorization check must finish before the final age decision.
+
 Coordinate the old SELECT, a committed edit, DEL and a late SET. Observe the released lease before SET and the original timestamp after it. Hold a GET response across its deadline, cancel a caller and exhaust both single-slot pools. Reject a slow source result. Deny SET and DEL independently of the database outcome. Extend a stale key's TTL and require the newer source value once its sample expires.
 
 Pause and stop Valkey. Use fixed arrival times across both processes, both repeated and distinct keys, and an independent active write and readiness request. Observe four blocked reads, fast refusal and the recovered replicas filling and hitting the cache. Read the sent, served, refused, SQL, p95 and p99 observations together. This local workload tests admission and failure recovery. It establishes no fleet quota, production SLO or Redis compatibility.

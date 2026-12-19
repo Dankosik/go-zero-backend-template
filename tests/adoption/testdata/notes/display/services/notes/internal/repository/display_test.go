@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	goredis "github.com/redis/go-redis/v9"
+	"golang.org/x/time/rate"
 )
 
 type previewTrace struct {
@@ -68,7 +69,7 @@ func (p *previewTrace) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook
 
 func (p *previewTrace) show(t *testing.T, ctx context.Context, v *Preview, id int64, want Note, wantErr error, events string) {
 	t.Helper()
-	got, err := v.Show(ctx, id)
+	got, err := v.Show(ctx, id, func() bool { return true })
 	if got != want || !errors.Is(err, wantErr) || strings.Join(p.events, " ") != events {
 		t.Fatalf("unexpected display outcome %s, matching note=%t, observed steps=%v", outcome(err), got == want, p.events)
 	}
@@ -223,6 +224,71 @@ func TestPreview(t *testing.T) {
 		})
 	}
 
+	t.Run("permission", func(t *testing.T) {
+		seed(t, "valid")
+		view := NewPreview(notes, cache, true)
+		allowed := true
+		trace.afterGet = func(context.Context) { allowed = false }
+		got, err := view.Show(ctx, 141, func() bool { return allowed })
+		if got != (Note{}) || err != ErrPermission || allowed || strings.Join(trace.events, " ") != "get" {
+			t.Fatal("revocation during GET exposed a display")
+		}
+		seed(t, "valid")
+		view = NewPreview(notes, cache, false)
+		allowed = true
+		trace.afterSelect = func() { allowed = false }
+		got, err = view.Show(ctx, 141, func() bool { return allowed })
+		if got != (Note{}) || err != ErrPermission || allowed {
+			t.Fatal("revocation during SELECT exposed a display")
+		}
+	})
+	t.Run("final_age", func(t *testing.T) {
+		seed(t, "valid")
+		view := NewPreview(notes, cache, true)
+		recheck := 0
+		got, err := view.Show(ctx, 141, func() bool {
+			recheck++
+			if recheck == 1 {
+				time.Sleep(2 * time.Second)
+			}
+			return true
+		})
+		if err != nil || got != before || recheck != 2 || strings.Join(trace.events, " ") != "get source set" {
+			t.Fatal("entry that expired during reauthorization was not replaced by a fresh source read")
+		}
+	})
+	t.Run("admission", func(t *testing.T) {
+		seed(t, "valid")
+		view := NewPreview(notes, cache, true)
+		for range 2 {
+			if !view.slots.TryBorrow() {
+				t.Fatal("missing display slots")
+			}
+		}
+		trace.show(t, ctx, view, 141, Note{}, ErrUnavailable, "")
+		changed := EditResult{Changed: true, Revision: 10}
+		view.Invalidate(ctx, 141, changed)
+		_ = view.slots.Return()
+		_ = view.slots.Return()
+		short, stop := context.WithTimeout(ctx, 20*time.Millisecond)
+		view.Invalidate(short, 141, changed)
+		stop()
+		view.Invalidate(short, 141, changed)
+		if len(trace.events) > 0 || witness.Get(ctx, displayKey(1, 141)).Err() != nil {
+			t.Fatal("cache work escaped its admission budget")
+		}
+		view.Invalidate(ctx, 141, changed)
+		if strings.Join(trace.events, " ") != "del" || !errors.Is(witness.Get(ctx, displayKey(1, 141)).Err(), goredis.Nil) {
+			t.Fatal("admitted DEL did not run")
+		}
+		trace.events = nil
+		view.starts = rate.NewLimiter(0, 0)
+		acquires := reader.Stat().AcquireCount()
+		trace.show(t, ctx, view, 141, Note{}, ErrUnavailable, "get")
+		if reader.Stat().AcquireCount() != acquires {
+			t.Fatal("source rate refusal occurred after pool checkout")
+		}
+	})
 	t.Run("stale_source", func(t *testing.T) {
 		trace = previewTrace{reader: reader, afterSet: func() { <-time.After(2 * time.Second) }}
 		trace.show(t, ctx, NewPreview(notes, cache, true), 142, Note{}, ErrUnavailable, "get source set")

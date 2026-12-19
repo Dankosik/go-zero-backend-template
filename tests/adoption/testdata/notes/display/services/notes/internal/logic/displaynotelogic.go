@@ -22,5 +22,9 @@ func (l *DisplayNoteLogic) DisplayNote(req *types.GetNoteRequest) (*types.GetNot
 	if req.ID <= 0 {
 		return nil, failure(http.StatusBadRequest)
 	}
-	return noteResponse(l.preview.Show(l.ctx, req.ID))
+	note, err := l.preview.Show(l.ctx, req.ID, svc.Allowed)
+	if err == repository.ErrPermission {
+		return nil, failure(http.StatusForbidden)
+	}
+	return noteResponse(note, err)
 }

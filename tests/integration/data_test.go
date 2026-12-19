@@ -199,8 +199,11 @@ func (l *lab) startProbe(t *testing.T, name string) string {
 	if name == "TestRollback" || name == "TestPreview" {
 		path = l.scratch + "/rollback"
 	}
-	return l.start(t, "65532:65532", "/case", []string{"--mount", bind(path, "/case"),
-		"--mount", bind(l.scratch+"/probe", "/run/probe")}, l.runtime, "-test.v", "-test.timeout=45s", "-test.run=^"+name+"$")
+	mounts := []string{"--mount", bind(path, "/case"), "--mount", bind(l.scratch+"/probe", "/run/probe")}
+	if name == "TestRevoked" {
+		mounts = append(mounts, "--mount", "type=bind,src="+l.scratch+"/notes_app/access,dst=/grant")
+	}
+	return l.start(t, "65532:65532", "/case", mounts, l.runtime, "-test.v", "-test.timeout=45s", "-test.run=^"+name+"$")
 }
 
 func result(t *testing.T, id, name string) {
@@ -214,7 +217,7 @@ func result(t *testing.T, id, name string) {
 	required := map[string][]string{
 		"TestRollback": {"panic", "cancel", "stale", "update", "constraint", "serialization", "deadlock", "unknown_statement", "unknown_transaction", "aborted"},
 		"TestStock":    {"last_unit_commit", "last_unit_rollback", "multiple_items"},
-		"TestPreview":  {"late_set", "future", "expired", "identity", "untrusted", "late_get", "cancel_get", "stale_source", "pools"},
+		"TestPreview":  {"late_set", "future", "expired", "identity", "untrusted", "late_get", "cancel_get", "permission", "final_age", "admission", "stale_source", "pools"},
 	}
 	for _, sub := range required[name] {
 		if bytes.Count(logs, []byte("--- PASS: "+name+"/"+sub+" (")) != 1 {

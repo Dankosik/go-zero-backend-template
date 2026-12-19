@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json/v2"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 )
@@ -30,6 +31,7 @@ func TestCache(t *testing.T) {
 	l := newLab(t)
 	l.secrets(t, true)
 	write(t, l.scratch+"/notes_app/access", []byte("allow"))
+	check(t, os.Chmod(l.scratch+"/notes_app/access", 0666))
 	l.generate(t, true)
 	l.buildImage(t)
 	l.startPostgres(t)
@@ -43,6 +45,7 @@ func TestCache(t *testing.T) {
 	}
 	a, b := l.serve(t), l.another(t, "8083", false)
 	t.Run("display", func(t *testing.T) { l.probe(t, "TestDisplay") })
+	t.Run("revoked", func(t *testing.T) { l.probe(t, "TestRevoked") })
 	write(t, l.scratch+"/notes_app/access", []byte("closed"))
 	t.Run("access", func(t *testing.T) { l.probe(t, "TestCacheDenied") })
 	write(t, l.scratch+"/notes_app/access", []byte("allow"))

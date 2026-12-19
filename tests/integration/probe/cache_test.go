@@ -3,11 +3,14 @@
 package probe_test
 
 import (
+	"bufio"
 	"context"
 	"crypto/x509"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -220,6 +223,38 @@ func TestCacheDenied(t *testing.T) {
 	request(t.Context(), replica, display, "{").expect(t, 403, "forbidden")
 }
 
+func TestRevoked(t *testing.T) {
+	conn, err := net.DialTimeout("tcp4", "127.0.0.1:8080", time.Second)
+	if err != nil {
+		t.Fatal("display endpoint unavailable")
+	}
+	defer conn.Close()
+	if conn.SetDeadline(time.Now().Add(2*time.Second)) != nil {
+		t.Fatal("cannot bound test connection")
+	}
+	body := item(1)
+	if _, err := fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: %d\r\n\r\n", display, len(body)); err != nil {
+		t.Fatal("cannot send display headers")
+	}
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, nil)
+	if err != nil || resp.StatusCode != 100 {
+		t.Fatal("display did not admit request to body decoding")
+	}
+	resp.Body.Close()
+	if err := os.WriteFile("/grant", []byte("closed"), 0600); err != nil {
+		t.Fatal("cannot revoke fixture permission")
+	}
+	if _, err := conn.Write([]byte(body)); err != nil {
+		t.Fatal("cannot complete request")
+	}
+	resp, err = http.ReadResponse(reader, nil)
+	if err != nil || resp.StatusCode != 403 {
+		t.Fatal("permission changed during request but display was served")
+	}
+	resp.Body.Close()
+}
+
 func TestCacheWriteFailure(t *testing.T) {
 	ctx := t.Context()
 	op := operator(t)
@@ -266,18 +301,26 @@ func TestCacheWriteFailure(t *testing.T) {
 func TestPause(t *testing.T) {
 	ctx := t.Context()
 	op := operator(t)
+	observer := session(t, "postgres")
 	for _, id := range []int{2, 3} {
 		request(ctx, api, display, item(id)).expect(t, 200, representation(id))
 	}
+	before := reads(t, observer)
 	if op.ClientPause(ctx, 230*time.Millisecond).Err() != nil {
 		t.Fatal("could not pause cache")
 	}
 	request(ctx, api, display, item(2)).expect(t, 200, representation(2))
+	if reads(t, observer) != before+1 {
+		t.Fatal("paused read did not use exactly one authoritative fallback")
+	}
 	if op.Ping(ctx).Err() != nil {
 		t.Fatal("cache did not resume")
 	}
 	request(ctx, api, display, item(3)).expect(t, 200, representation(3))
 	request(ctx, api, display, item(2)).expect(t, 200, representation(2))
+	if reads(t, observer) != before+1 {
+		t.Fatal("source fallback masked interleaved cache replies")
+	}
 	checkACL(t, op)
 }
 

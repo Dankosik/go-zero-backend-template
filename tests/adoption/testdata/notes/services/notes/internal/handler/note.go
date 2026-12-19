@@ -3,25 +3,20 @@ package handler
 import (
 	"errors"
 	"net/http"
-	"os"
 
 	"example.org/library/internal/platform/web"
 	"example.org/library/services/notes/internal/repository"
+	"example.org/library/services/notes/internal/svc"
 
 	"github.com/zeromicro/go-zero/rest/httpx"
 )
 
 func decodeNote[T any](w http.ResponseWriter, r *http.Request, maxBytes int64, req *T) bool {
-	return allowNote(w) && web.Decode(w, r, maxBytes, req)
-}
-
-func allowNote(w http.ResponseWriter) bool {
-	access, err := os.ReadFile("/run/notes/access")
-	if err != nil || string(access) != "allow" {
+	if !svc.Allowed() {
 		web.Problem(w, http.StatusForbidden)
 		return false
 	}
-	return true
+	return web.Decode(w, r, maxBytes, req)
 }
 
 func writeNote(w http.ResponseWriter, r *http.Request, resp any, err error) {

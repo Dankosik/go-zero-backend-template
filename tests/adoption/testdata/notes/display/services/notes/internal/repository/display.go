@@ -37,6 +37,8 @@ type Preview struct {
 	starts       *rate.Limiter
 }
 
+var ErrPermission = errors.New("display permission denied")
+
 func NewPreview(notes Notes, cache *redis.Client, trustedClock bool) *Preview {
 	return &Preview{
 		notes: notes, cache: cache, trustedClock: trustedClock,
@@ -88,7 +90,7 @@ func displayEvent(ctx context.Context, start time.Time, outcome string) {
 	logx.WithContext(ctx).WithDuration(time.Since(start)).Infow("notes display", logx.Field("outcome", outcome))
 }
 
-func (p *Preview) Show(ctx context.Context, id int64) (Note, error) {
+func (p *Preview) Show(ctx context.Context, id int64, allowed func() bool) (Note, error) {
 	start := time.Now()
 	if err := ctx.Err(); err != nil {
 		return Note{}, err
@@ -105,6 +107,9 @@ func (p *Preview) Show(ctx context.Context, id int64) (Note, error) {
 		var entry *displayEntry
 		entry, fill = p.lookup(ctx, key, id)
 		if entry != nil {
+			if !allowed() {
+				return Note{}, ErrPermission
+			}
 			if err := ctx.Err(); err != nil {
 				return Note{}, err
 			}
@@ -133,6 +138,9 @@ func (p *Preview) Show(ctx context.Context, id int64) (Note, error) {
 	}
 	if fill && err == nil {
 		p.store(ctx, key, id, note, sample.UnixMilli())
+	}
+	if !allowed() {
+		return Note{}, ErrPermission
 	}
 	if ctx.Err() != nil {
 		return Note{}, ctx.Err()

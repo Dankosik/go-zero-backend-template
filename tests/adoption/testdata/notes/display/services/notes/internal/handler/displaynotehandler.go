@@ -15,9 +15,6 @@ func DisplayNoteHandler(s *svc.ServiceContext) http.HandlerFunc {
 			return
 		}
 		resp, err := logic.NewDisplayNoteLogic(r.Context(), s).DisplayNote(&req)
-		if !allowNote(w) {
-			return
-		}
 		writeNote(w, r, resp, err)
 	}
 }

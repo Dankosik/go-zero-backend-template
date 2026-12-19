@@ -18,6 +18,7 @@ TestData/inFlight
 TestCache
 TestCache/client
 TestCache/display
+TestCache/revoked
 TestCache/access
 TestCache/pause
 TestCache/deniedWrites
