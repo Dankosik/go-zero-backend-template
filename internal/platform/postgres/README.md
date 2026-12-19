@@ -24,6 +24,8 @@ The migration command uses a 30-second job deadline, 35-second process ceiling, 
 
 ## Further boundaries
 
+The [edit exercise](../../../tests/data.md#atomic-edits) uses explicit Read Committed. Keep 75 ms within the operation for COMMIT. Give rollback up to 100 ms under an independent cleanup context after cancellation, release the lease and report cleanup failure separately. A rollback-only result, an unsent commit or a recognized rejected deferred constraint proves this attempt did not commit. SQLSTATE 40001 and 40P01 abort the whole transaction. No automatic retry is installed. Unknown errors after dispatch, including 40003 and 08007, require reconciliation with the same operation key. Do not expose provisional RETURNING data.
+
 **Connection contract.** Validate endpoints and pool limits, use verified TLS outside isolated local development, bound acquisition and query time, expose pool pressure and check readiness with the actual application role. Give migrations a separate identity. Keep DDL privileges out of serving processes.
 
 **Transaction contract.** The use case chooses the atomic change. The repository supplies one transaction to every participating write, including Inbox and Outbox. Keep unrelated network calls outside the lease. Roll back uncommitted work with a bounded cleanup context. Never fall back to a pool during an active transaction. On an uncertain commit, reconcile by stable operation identity before allowing another effect.

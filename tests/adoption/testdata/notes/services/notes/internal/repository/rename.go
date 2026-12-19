@@ -53,9 +53,6 @@ func (n Notes) Rename(parent context.Context, edit Edit) (EditResult, error) {
 
 	start = time.Now()
 	result, err := save(work, tx, n.SpaceID, edit)
-	if err != nil {
-		err = commandFailure(work, err)
-	}
 	n.observe(work, "write", start, err)
 	if err != nil {
 		return EditResult{}, err
@@ -92,7 +89,7 @@ func save(ctx context.Context, tx pgx.Tx, spaceID int64, edit Edit) (EditResult,
 		ON CONFLICT (space_id, actor, op) DO NOTHING`,
 		spaceID, edit.Actor, op, edit.ID, edit.Expected, edit.Title)
 	if err != nil {
-		return EditResult{}, err
+		return EditResult{}, commandFailure(ctx, err)
 	}
 	if tag.RowsAffected() == 0 {
 		var id, expected int64
@@ -103,7 +100,7 @@ func save(ctx context.Context, tx pgx.Tx, spaceID int64, edit Edit) (EditResult,
 			return EditResult{}, ErrOutcomeUnknown
 		}
 		if err != nil {
-			return EditResult{}, err
+			return EditResult{}, commandFailure(ctx, err)
 		}
 		if id != edit.ID || expected != edit.Expected || title != edit.Title {
 			return EditResult{}, ErrConflict
@@ -119,7 +116,7 @@ func save(ctx context.Context, tx pgx.Tx, spaceID int64, edit Edit) (EditResult,
 		return EditResult{}, ErrConflict
 	}
 	if err != nil {
-		return EditResult{}, err
+		return EditResult{}, commandFailure(ctx, err)
 	}
 	if revision != edit.Expected+1 {
 		return EditResult{}, ErrInvariant

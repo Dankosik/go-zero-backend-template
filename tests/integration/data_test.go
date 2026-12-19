@@ -11,6 +11,9 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
+
+	"gopkg.in/yaml.v2"
 )
 
 func newLab(t *testing.T) *lab {
@@ -161,14 +164,51 @@ func (l *lab) migrate(t *testing.T, expect string) {
 
 func (l *lab) serve(t *testing.T) string {
 	t.Helper()
+	return l.service(t, l.product+"/services/notes/etc/notes.yaml")
+}
+
+func (l *lab) service(t *testing.T, config string) string {
+	t.Helper()
 	return l.start(t, "65532:65532", "/app", []string{"--mount", bind(l.scratch+"/notes_app", "/run/notes"),
-		"--mount", bind(l.product+"/services/notes/etc/notes.yaml", "/config/service.yaml")}, l.app, "-f", "/config/service.yaml")
+		"--mount", bind(config, "/config/service.yaml")}, l.app, "-f", "/config/service.yaml")
+}
+
+func (l *lab) another(t *testing.T, port string, fault bool) string {
+	t.Helper()
+	var cfg map[string]any
+	check(t, yaml.UnmarshalStrict(read(t, l.product+"/services/notes/etc/notes.yaml"), &cfg))
+	cfg["ListenOn"] = "127.0.0.1:" + port
+	if fault {
+		db := cfg["Postgres"].(map[any]any)
+		db["Address"] = "127.0.0.1:55432"
+		db["MaxConns"] = 1
+	}
+	data, err := yaml.Marshal(cfg)
+	check(t, err)
+	path := l.scratch + "/" + port + ".yaml"
+	write(t, path, data)
+	return l.service(t, path)
+}
+
+func stop(t *testing.T, id string) string {
+	t.Helper()
+	docker(t, "stop", "--time", "8", id)
+	return expectExit(t, id, 0)
 }
 
 func (l *lab) probe(t *testing.T, name string) {
 	t.Helper()
-	id := l.start(t, "65532:65532", "/case", []string{"--mount", bind(l.scratch+"/case", "/case"),
+	result(t, l.startProbe(t, name), name)
+}
+
+func (l *lab) startProbe(t *testing.T, name string) string {
+	t.Helper()
+	return l.start(t, "65532:65532", "/case", []string{"--mount", bind(l.scratch+"/case", "/case"),
 		"--mount", bind(l.scratch+"/probe", "/run/probe")}, l.runtime, "-test.v", "-test.timeout=45s", "-test.run=^"+name+"$")
+}
+
+func result(t *testing.T, id, name string) {
+	t.Helper()
 	out, logs, err := waitOutput(t.Context(), id)
 	check(t, err)
 	if out != "0" || bytes.Count(logs, []byte("=== RUN   "+name+"\n")) != 1 || bytes.Count(logs, []byte("--- PASS: "+name+" (")) != 1 ||
@@ -177,9 +217,25 @@ func (l *lab) probe(t *testing.T, name string) {
 	}
 }
 
+func (l *lab) disconnect(t *testing.T, name string) {
+	t.Helper()
+	probe := l.startProbe(t, name)
+	end := time.Now().Add(10 * time.Second)
+	for !strings.Contains(docker(t, "logs", probe), "database endpoint ready") {
+		if time.Now().After(end) {
+			t.Fatal("database probe unavailable")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	app := l.another(t, "8084", true)
+	result(t, probe, name)
+	stop(t, app)
+}
+
 func TestData(t *testing.T) {
 	l := newLab(t)
 	l.secrets(t)
+	write(t, l.scratch+"/notes_app/access", []byte("allow"))
 	if !t.Run("export", func(t *testing.T) {
 		l.generate(t)
 	}) {
@@ -200,6 +256,11 @@ func TestData(t *testing.T) {
 			t.Fatal("rejected migration session modified database")
 		}
 		l.psql(t, "notes", "REVOKE TEMP ON DATABASE notes FROM notes_migrator;")
+		edit := l.product + "/services/notes/migrations/00002_edits.sql"
+		check(t, os.Rename(edit, l.scratch+"/edits.sql"))
+		l.migrate(t, "applied=1")
+		l.migrate(t, "applied=0")
+		check(t, os.Rename(l.scratch+"/edits.sql", edit))
 		l.migrate(t, "applied=1")
 		l.migrate(t, "applied=0")
 		l.psql(t, "notes", "GRANT CONNECT ON DATABASE notes TO notes_app; INSERT INTO app.note(space_id,id,title) VALUES (1,1,'first'),(1,2,'second'),(2,1,'private');")
@@ -210,8 +271,25 @@ func TestData(t *testing.T) {
 		return
 	}
 	t.Run("sessions", func(t *testing.T) { l.probe(t, "TestSessions") })
+	t.Run("stock", func(t *testing.T) { l.probe(t, "TestStock") })
 	api := l.serve(t)
 	t.Run("readiness", func(t *testing.T) { l.probe(t, "TestReadiness") })
-	docker(t, "stop", "--time", "8", api)
-	expectExit(t, api, 0)
+	second := l.another(t, "8083", false)
+	t.Run("edits", func(t *testing.T) { l.probe(t, "TestEdits") })
+	t.Run("input", func(t *testing.T) { l.probe(t, "TestInput") })
+	t.Run("cancel", func(t *testing.T) { l.probe(t, "TestCancelEdit") })
+	write(t, l.scratch+"/notes_app/access", []byte("deny"))
+	t.Run("denied", func(t *testing.T) { l.probe(t, "TestDenied") })
+	write(t, l.scratch+"/notes_app/access", []byte("allow"))
+	t.Run("deferred", func(t *testing.T) { l.probe(t, "TestDeferred") })
+	t.Run("delayedRead", func(t *testing.T) { l.disconnect(t, "TestDelayedRead") })
+	t.Run("commitLoss", func(t *testing.T) {
+		l.disconnect(t, "TestCommitLoss")
+		restarted := l.another(t, "8085", false)
+		l.probe(t, "TestReconcile")
+		stop(t, restarted)
+	})
+	t.Run("inFlight", func(t *testing.T) { l.disconnect(t, "TestInFlight") })
+	stop(t, second)
+	stop(t, api)
 }

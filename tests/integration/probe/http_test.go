@@ -48,7 +48,11 @@ func (r reply) expect(t *testing.T, status int, body string) {
 		t.Fatalf("expected HTTP %d, got %d (%T)", status, r.status, r.err)
 	}
 	if status >= 400 {
-		body = fmt.Sprintf(`{"status":%d,"code":%q,"title":%q}`, status, body, http.StatusText(status))
+		title := http.StatusText(status)
+		if body == "outcome_unknown" {
+			title = "Retry only the original request with the same operation key"
+		}
+		body = fmt.Sprintf(`{"status":%d,"code":%q,"title":%q}`, status, body, title)
 	}
 	if r.body != body {
 		got, want := jsontext.Value(r.body), jsontext.Value(body)
@@ -108,6 +112,10 @@ func TestReadiness(t *testing.T) {
 	request(ctx, api, "/livez", "").expect(t, 200, "")
 	request(ctx, api, path, body).expect(t, 503, "unavailable")
 	execSQL(t, admin, "GRANT SELECT (space_id) ON app.note TO notes_app")
+	request(ctx, api, "/readyz", "").expect(t, 200, "")
+	execSQL(t, admin, "REVOKE INSERT ON app.edit FROM notes_app")
+	request(ctx, api, "/readyz", "").expect(t, 503, "unavailable")
+	execSQL(t, admin, "GRANT INSERT ON app.edit TO notes_app")
 	request(ctx, api, "/readyz", "").expect(t, 200, "")
 	request(ctx, api, path, body).expect(t, 200, want)
 	blocker := session(t, "postgres")

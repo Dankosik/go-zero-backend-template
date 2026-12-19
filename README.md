@@ -129,4 +129,4 @@ There are two outputs at different stages.
 
 ## Next milestone
 
-Verify atomic edits, compatible upgrades and optional display caching before introducing transactional publication and redelivery.
+Verify compatible upgrades and optional display caching before introducing transactional publication and redelivery.

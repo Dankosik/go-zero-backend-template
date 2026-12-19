@@ -17,6 +17,16 @@ The full template gate requires the [named cases](../dev/policy/data-tests.txt).
 4. Force a new physical session for each changed login setting. Reject a wrong authority and an incorrect IP SAN with distinct TLS failures. Observe the rejected migrator through pg_stat_activity while the process remains alive.
 5. The public test operation `POST /v1/notes/get` accepts strict JSON such as `{"id":1}`. The isolated service chooses space 1. Check the returned title and revision. Revoke SELECT on space_id used only in the predicate. Require readiness to change from 200 to 503 and back to 200 without restarting, with liveness available. Hold a real table lock, observe the blocked backend, require a bounded refusal and a successful next read.
 
+## Atomic edits
+
+The [HTTP contract](../api/foundation.md#disposable-data-api) uses a test permission file mounted read-only. Change it between requests and require a replay denial before decoding. The two processes use separate pools. A blocking transaction and a third observer establish real overlap through pg_blocking_pids. Check exact replies and stored fields for a repeated edit, conflicting input, two writers on one revision, a canceled request and a replay after another change. The fixture installs version 1 first, repeats the job and then grants the new privileges in version 2.
+
+The [fault probe](integration/probe/disconnect_test.go) forwards opaque TLS bytes inside the isolated namespace. A deferred trigger provides a barrier during COMMIT. In one case observe a durable receipt and discard the server reply. The HTTP client must receive `outcome_unknown`. A fresh process resolves the same command. In the other case cut the response path before the transaction completes. Observe an absent receipt on the primary and a second attempt waiting on the original key before releasing the barrier. A failed COMMIT never supplies a provisional revision.
+
+The [stock exercise](integration/probe/stock_test.go) checks last-unit commit and rollback, opposite input orders, foreign keys, missing and repeated items, integer overflow and concurrent release. Its schema is disposable. There is no shop dependency in a generated product.
+
+To disable the new write path stop admitting edits and retain both tables. Preserve authorization and a protected reconciliation route for outstanding operation keys. The previous reader can use the expanded schema. Keep the original application grants and journal until the owner closes the recovery window.
+
 ## Recovery and evidence
 
 Use the [PostgreSQL procedure](../internal/platform/postgres/README.md) to investigate target refusals. A failed gate stops handoff. Preserve the last compatible application and data history. Recreate only the disposable test cluster. The [network owner](integration/cluster_test.go) outlives the stores. Cleanup removes containers by exact ID and checks the local image tag still refers to the built image. For interrupted runs verify the namespace and test mounts first.

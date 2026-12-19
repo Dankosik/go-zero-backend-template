@@ -86,7 +86,7 @@ func assertSQL(t *testing.T, c *pgx.Conn, sql string, args ...any) {
 func TestRoles(t *testing.T) {
 	app := session(t, "notes_app")
 	owner := session(t, "notes_migrator")
-	assertSQL(t, owner, `SELECT array_agg(version_id ORDER BY id)=ARRAY[0,1]::bigint[] AND bool_and(is_applied) FROM migrations.goose_db_version`)
+	assertSQL(t, owner, `SELECT array_agg(version_id ORDER BY id)=ARRAY[0,1,2]::bigint[] AND bool_and(is_applied) FROM migrations.goose_db_version`)
 	assertSQL(t, app, `SELECT title='first' AND revision=1 FROM app.note WHERE space_id=1 AND id=1`)
 	assertSQL(t, owner, `SELECT datdba='postgres'::regrole AND
 		(SELECT count(*)=2 AND bool_and(nspowner='postgres'::regrole) FROM pg_namespace WHERE nspname IN ('app','migrations'))
@@ -103,7 +103,8 @@ func TestRoles(t *testing.T) {
 	assertSQL(t, app, "SELECT NOT has_table_privilege('app.note','MAINTAIN') AND NOT has_schema_privilege('migrations','USAGE')")
 	for _, stmt := range []string{"ALTER TABLE app.note ADD COLUMN extra int", "CREATE TABLE app.extra(i int)", "CREATE FUNCTION app.extra() RETURNS int LANGUAGE sql AS 'SELECT 1'",
 		"SELECT version_id FROM migrations.goose_db_version", "DELETE FROM app.note", "TRUNCATE app.note",
-		"INSERT INTO app.note(space_id,id,title) VALUES(3,3,'extra')", "UPDATE app.note SET title=title",
+		"INSERT INTO app.note(space_id,id,title) VALUES(3,3,'extra')", "UPDATE app.note SET space_id=space_id",
+		"UPDATE app.edit SET title='other'", "DELETE FROM app.edit", "TRUNCATE app.edit",
 		"SELECT id FROM app.future", "SELECT app.future_value()", "SELECT setval('app.future_id_seq',100)", "SELECT nextval('app.future_id_seq')"} {
 		_, err := app.Exec(t.Context(), stmt)
 		if sqlState(err) != "42501" {
