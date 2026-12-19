@@ -22,10 +22,24 @@ type GetNoteResponse {
     Revision int64 `json:"revision"`
 }
 
+type RenameNoteRequest {
+    ID *int64 `json:"id"`
+    Expected *int64 `json:"expected"`
+    Op *string `json:"op"`
+    Title *string `json:"title"`
+}
+
+type RenameNoteResponse {
+    Revision int64 `json:"revision"`
+}
+
 service notes-api {
     @handler Double
     post /v1/double (DoubleRequest) returns (DoubleResponse)
 
     @handler GetNote
     post /v1/notes/get (GetNoteRequest) returns (GetNoteResponse)
+
+    @handler RenameNote
+    post /v1/notes/rename (RenameNoteRequest) returns (RenameNoteResponse)
 }

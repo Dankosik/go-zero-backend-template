@@ -12,9 +12,10 @@ import (
 type ServiceContext struct {
 	Config config.Config
 	Notes  repository.Notes
+	Actor  int64
 }
 
-func NewServiceContext(c config.Config, spaceID int64) (*ServiceContext, error) {
+func NewServiceContext(c config.Config, spaceID, actor int64) (*ServiceContext, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
@@ -24,7 +25,7 @@ func NewServiceContext(c config.Config, spaceID int64) (*ServiceContext, error) 
 	if err != nil {
 		return nil, err
 	}
-	s := &ServiceContext{Config: c, Notes: repository.Notes{DB: pool, SpaceID: spaceID}}
+	s := &ServiceContext{Config: c, Actor: actor, Notes: repository.Notes{DB: pool, SpaceID: spaceID}}
 	if err := s.Notes.Check(ctx); err != nil {
 		s.Close()
 		return nil, err
