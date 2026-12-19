@@ -144,7 +144,6 @@ regenerate() {
 }
 
 check_source() {
-  timed active-smoke python3 -IB dev/verify.py active-smoke "$report"
   timed static just static-inputs
   timed vet go vet ./...
   timed native go run ./dev/repo build
@@ -220,6 +219,8 @@ if [[ $part == product ]]; then
   exit 0
 fi
 
+phase=activity
+timed active-sources python3 -IB dev/verify.py active-sources "$report"
 step plain plain
 phase=tools
 timed tools just tools

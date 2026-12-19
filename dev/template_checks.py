@@ -145,6 +145,12 @@ def check_packages(files, *, smoke=False, lint=True):
         print(f"Finished {' '.join(command)} in {time.monotonic() - start:.1f}s", flush=True)
 
 
+def active_sources(files):
+    dirs = {str(Path(path).parent) for path in service_tests()}
+    dirs.update(("internal/platform/local", "internal/platform/web", "internal/platform/peer", "dev/generator"))
+    active_packages({p for p in files if str(Path(p).parent) in dirs})
+
+
 def scope(folder):
     scratch = Path(ENV["REPO_SCRATCH"])
     selected = json.loads((scratch / "scope.json").read_bytes())

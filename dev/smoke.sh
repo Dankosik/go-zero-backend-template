@@ -12,10 +12,22 @@ if [[ $1 == up || $1 == smoke ]]; then
     export SMOKE_SNAPSHOT="$work/images"
     bash dev/images.sh image "$SMOKE_TARGET" "$SMOKE_SNAPSHOT"
 fi
+expected=null
+if [[ $1 == runtime || $1 == verify ]]; then
+    expected=$(jq -ce '[.targets[].id | "TestContainers/" + . + "/isolated"] | sort | select(length > 0)' "$2/plan.json")
+fi
 go test -tags smoke -count=1 -timeout 30m -json -run '^TestContainers$' ./dev/internal/probe |
     tee "$events" | jq --unbuffered -jr 'select(.Action == "output" or .Action == "build-output") | .Output'
-jq -se '
-    [.[] | select(.Test == "TestContainers") | .Action | select(. == "run" or . == "pass")] == ["run","pass"]
+jq -se --argjson expected "$expected" --arg action "$1" '
+    [.[] | select(.Test and (.Action == "run" or .Action == "pass"))] as $cases |
+    [$cases[] | select(.Action == "run") | .Test] as $runs |
+    [$runs[] | select(endswith("/isolated"))] as $groups |
+    $runs[0] == "TestContainers"
+    and ($cases | group_by(.Test) | all(.[]; map(.Action) == ["run","pass"]))
+    and (if $expected != null then ($groups | sort) == $expected
+         elif $action == "smoke" then ($groups | length) == 1
+         elif $action == "down" then true
+         else ($runs | length) > 1 end)
     and [.[] | select(.Test == null) | .Action | select(. == "start" or . == "pass")] == ["start","pass"]
     and all(.[]; .Action != "skip" and .Action != "fail" and .Action != "build-fail")
-' "$events" >/dev/null || { echo "Missing or skipped TestContainers outcome" >&2; exit 1; }
+' "$events" >/dev/null || { echo "Missing, duplicate or skipped TestContainers outcome for $1" >&2; exit 1; }

@@ -40,6 +40,8 @@ The attempt lock is `out/.checking`. On abrupt interruption, confirm there is no
 
 ## Evidence boundaries
 
+Full template verification checks changed handwritten service, platform and generator packages for active inputs before the ordinary build. Repeat an inactive platform change alone and with a workflow edit. Both must fail. Batch container tests must finish one isolated run per planned ID. A passing parent, duplicate run or omitted target cannot stand in for the plan. Exact interactive teardown can run without an inventory.
+
 The template's full source check runs the process tests twice. The ordinary run catches issues specific to normal binaries. `GOFLAGS=-race` instruments the contract tests and the services they build. Both runs must finish every required case and package. Reproduce with `go test -mod=readonly -count=1 -tags foundation ./tests/contract`, then prefix that command with `GOFLAGS=-race`. The v1 report keeps the instrumented contract suite. The ordinary process check is a prerequisite for source success.
 
 After fetching modules, independent adoption runs both the API and the worker without external networking. Require a real HTTP result, two worker ticks, the stopped event and clean exits. The full template also checks the worker image and bootstraps the API product. Exercise the negative paths by removing a required case, skipping a smoke test, suppressing worker ticks or blocking shutdown.

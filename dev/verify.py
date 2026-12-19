@@ -167,16 +167,17 @@ def active_packages(files, *, smoke=False):
     return packages
 
 
-def active_smoke(folder):
+def active_sources(folder):
     inputs = json.loads((folder / "inputs.json").read_bytes())
-    revisions = [inputs["tested"]]
-    if inputs["base"]:
-        revisions.insert(0, inputs["base"])
-    paths = subprocess.check_output([
+    revisions = [inputs["tested"]] if not inputs["base"] else [inputs["base"], inputs["tested"]]
+    changed = subprocess.check_output([
         "git", "diff-tree", "--root", "--no-commit-id", "-r", "--no-renames", "--diff-filter=AMT",
-        "--name-only", "-z", *revisions, "--", "internal/probe/*.go", "dev/internal/probe/*.go",
-        "services/*/smoke/*.go"])
-    active_packages({os.fsdecode(p) for p in paths.split(b"\0") if p}, smoke=True)
+        "--name-only", "-z", *revisions, "--", "*.go"])
+    files = {os.fsdecode(p) for p in changed.split(b"\0") if p}
+    if inputs["mode"] == "template":
+        template().active_sources(files)
+    active_packages({p for p in files if re.match(r"(?:(?:dev/)?internal/probe|services/[^/]+/smoke)/", p)},
+                    smoke=True)
 
 
 def locked_tools():
@@ -332,8 +333,8 @@ def finish(folder):
 def main(cmd, *args):
     if cmd in ("join", "check-export", "scope"):
         template().main(cmd, *args)
-    elif cmd == "active-smoke":
-        active_smoke(Path(args[0]))
+    elif cmd == "active-sources":
+        active_sources(Path(args[0]))
     elif cmd == "profile":
         inputs = json.loads(Path(args[0], "inputs.json").read_bytes()) if args else revision("hosted")
         name, reason = profile(inputs)
