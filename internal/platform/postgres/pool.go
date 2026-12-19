@@ -154,6 +154,9 @@ func checkTarget(database, user string, migrator bool) func(context.Context, *pg
 			AND r.rolcanlogin AND NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
 			AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid)
 			AND d.datdba <> r.oid AND has_database_privilege(d.oid, 'CONNECT')
+			AND ($3 OR NOT EXISTS (SELECT FROM pg_catalog.pg_shdepend dep
+				WHERE dep.dbid = d.oid AND dep.refclassid = 'pg_catalog.pg_authid'::regclass
+				AND dep.refobjid = r.oid AND dep.deptype = 'o'))
 			AND NOT has_database_privilege(d.oid, 'CREATE,TEMPORARY')
 			AND NOT EXISTS (SELECT FROM pg_catalog.pg_namespace n
 				WHERE n.nspowner = r.oid OR (n.nspname NOT IN ('app', 'migrations') AND has_schema_privilege(n.oid, 'CREATE')))

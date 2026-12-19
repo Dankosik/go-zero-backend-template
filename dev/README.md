@@ -63,11 +63,11 @@ Update [mise.toml](../mise.toml), regenerate [mise.lock](../mise.lock) with `mis
 
 The primary kind is `api`, `rpc` or `worker`. Additional executable roles, such as an Outbox relay, are explicit. A peer client must not silently create a new server. Validate service names, prevent paths escaping the destination, resolve peer owners and reject missing requirements before touching the checkout.
 
-Only `--rpc-client=NAME` is implemented today. The following table uses hypothetical service names. Create the peer first.
+`add-service` supports `--rpc-client=NAME`. Create the peer first. Select `--postgres` on **new-project** to install the integration. The [product guide](templates/product.md#select-postgresql) describes the editable wiring. Other options below describe planned work.
 
 | Option | Result |
 | --- | --- |
-| `--postgres` | pgx pool, Goose migrations, migrator/application/worker grants as needed, readiness and integration fixtures. |
+| `--postgres` | Optional export of the pgx constructor, Goose tool, operator SQL and recipe. Each command opts in through its actual imports and Postgres YAML. The owner supplies migrations. |
 | `--redis` | Direct go-redis with local Valkey and verified TLS outside local isolation. |
 | `--cache` | Selects `--redis` and adds scoped singleflight, origin limits and outage tests. |
 | `--rpc-client=catalog` | Installed typed peer connection, deadlines and shutdown. Depend on the contract only. |

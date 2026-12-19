@@ -78,6 +78,8 @@ An OIDC ID token serves the login client. For an optional browser backend use [g
 
 ### PostgreSQL profile
 
+The [local implementation](../internal/platform/postgres/README.md) uses verified TLS, SCRAM and named grants. [ADR 011](decisions/011-postgres.md) separates operator ownership of the database and schemas from ownership of the objects created by the migrator. The [data checks](../tests/data.md) describe the exercised subset. Worker grants and durable scheduling remain future work.
+
 Use [PostgreSQL 18.7](https://www.postgresql.org/support/versioning/) on the supported 18 line (scheduled end November 2030). Each service owns a database, owner/migration role and restricted runtime roles. A shared server is sufficient locally. No cross-service SQL or distributed transaction. A stateless service omits this entire profile.
 
 | Choice | Why it fits | Alternative and reversal |

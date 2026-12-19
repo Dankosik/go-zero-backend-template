@@ -2,7 +2,7 @@
 
 Build and run independent go-zero services in one Go module. Start with a local HTTP operation, call a typed RPC peer or create a product without reference services.
 
-**Working today** — local REST, unary zrpc, service scaffolding, pinned generation, independent images and [repository verification](tests/repository.md). The [roadmap](docs/roadmap.md) separates these stateless services from planned persistence, identity and delivery. Keep anonymous operations on an isolated development machine.
+**Working today** — local REST, unary zrpc, service scaffolding, pinned generation, independent images, [repository verification](tests/repository.md) and an optional [PostgreSQL profile](internal/platform/postgres/README.md). The [roadmap](docs/roadmap.md) records remaining work. Keep anonymous operations on an isolated development machine.
 
 ## First request
 
@@ -80,6 +80,12 @@ go run ./services/solo/cmd/solo
 
 The new project includes its own guide, build inputs, workflows, tests and provenance. Send the first request above to port 8080. No database, broker or other service is required. Add an RPC peer or a worker later using the [product guide](dev/templates/product.md).
 
+## Add a database to one service
+
+From the template checkout run `just new-project example.org/library ../library --postgres`. This includes the PostgreSQL constructor, provisioning SQL and migration command. Create the API as above and edit its configuration, ServiceContext, logic and SQL. Other commands keep their own resource requirements.
+
+Follow the [product instructions](dev/templates/product.md#select-postgresql) to set up a new local database. To exercise a complete example on disposable storage run the [data checks](tests/data.md) from the template. The example stays in the test suite.
+
 ## Check a service image
 
 With the locked tools active and a local Docker daemon, run these tasks in the new product.
@@ -100,7 +106,7 @@ There are two outputs at different stages.
 
 | Output | What the developer gets |
 | --- | --- |
-| **Clean product** | A chosen module path, local profiles, service scaffolding, generators, checks, images and source metadata. No sample shop or credentials. Durable integrations are planned. |
+| **Clean product** | A chosen module path, local profiles, service scaffolding, generators, checks, images and source metadata. Select PostgreSQL at export. No sample shop or credentials. |
 | **Reference system** | Today the standalone calculation and quote pair demonstrate local and remote behavior. The [shop](services/README.md) is a later milestone. |
 
 ## Start with a decision
@@ -123,4 +129,4 @@ There are two outputs at different stages.
 
 ## Next milestone
 
-Add owned PostgreSQL roles, migrations and optional cache behavior before introducing transactional publication and redelivery.
+Verify atomic edits, compatible upgrades and optional display caching before introducing transactional publication and redelivery.

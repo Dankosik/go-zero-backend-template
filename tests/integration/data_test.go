@@ -1,0 +1,192 @@
+//go:build data
+
+package integration_test
+
+import (
+	"bytes"
+	"encoding/json/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+func newLab(t *testing.T) *lab {
+	t.Helper()
+	root, err := filepath.Abs("../..")
+	check(t, err)
+	if !strings.HasPrefix(docker(t, "context", "inspect", "--format", "{{(index .Endpoints \"docker\").Host}}"), "unix://") {
+		t.Fatal("data verification requires a local Docker socket")
+	}
+	arch := docker(t, "version", "--format", "{{.Server.Arch}}")
+	if arch != "amd64" && arch != "arm64" {
+		t.Fatal("expected linux/amd64 or linux/arm64")
+	}
+	base := regexp.MustCompile("(?m)^FROM (gcr.io/distroless/static-[^@ ]+@sha256:[a-f0-9]{64})$").FindSubmatch(read(t, root+"/build/Dockerfile"))
+	if base == nil {
+		t.Fatal("missing pinned static runtime")
+	}
+	return &lab{root: root, product: t.TempDir() + "/library", scratch: t.TempDir(), arch: arch, runtime: string(base[1])}
+}
+
+func (l *lab) compile(t *testing.T, dir, output string, args ...string) {
+	t.Helper()
+	flags := []string{args[0], "-mod=readonly", "-buildvcs=false", "-trimpath", "-pgo=off", "-o", output}
+	cmd := exec.CommandContext(t.Context(), "go", append(flags, args[1:]...)...)
+	cmd.Dir = dir
+	cmd.Env = append(cmd.Environ(), "GOOS=linux", "GOARCH="+l.arch, "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compile %s: %v\n%s", args, err, out)
+	}
+}
+
+func (l *lab) generate(t *testing.T) {
+	t.Helper()
+	run(t, l.root, "just", "new-project", "example.org/library", l.product, "--postgres")
+	run(t, l.product, "just", "--show", "migrate")
+	for _, file := range []string{"services", "tests/adoption", "dev/product.sh", "dev/generator/project.go", "dev/template.just"} {
+		if _, err := os.Lstat(l.product + "/" + file); !os.IsNotExist(err) {
+			t.Fatalf("unexpected %s in clean product", file)
+		}
+	}
+	run(t, l.product, "just", "add-service", "notes", "api")
+	fixture := l.root + "/tests/adoption/testdata/notes"
+	install := func(name string) { write(t, l.product+"/"+name, read(t, fixture+"/"+name)) }
+	install("api/http/notes.api")
+	run(t, l.product, "just", "generate")
+	check(t, filepath.WalkDir(fixture, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		if d.Name() == "service.profile" || !d.Type().IsRegular() {
+			t.Fatalf("invalid fixture %s", d.Name())
+		}
+		install(strings.TrimPrefix(path, fixture+"/"))
+		return nil
+	}))
+	run(t, l.product, "just", "generate")
+	run(t, l.product, "go", "mod", "tidy", "-diff")
+	run(t, l.product, "go", "run", "./dev/generator", "check")
+	tool := l.product + "/dev/migrate/main.go"
+	check(t, os.Rename(tool, tool+".removed"))
+	cmd := exec.CommandContext(t.Context(), "just", "list-targets", "--json")
+	cmd.Dir = l.product
+	out, err := cmd.CombinedOutput()
+	if err == nil || !bytes.Contains(out, []byte("dev/migrate")) {
+		t.Fatal("missing migration tool did not stop inventory")
+	}
+	check(t, os.Rename(tool+".removed", tool))
+	plan := run(t, l.product, "just", "list-targets", "--json")
+	var inv struct {
+		Tools []string `json:"tools"`
+	}
+	check(t, json.Unmarshal([]byte(plan), &inv))
+	if strings.Join(inv.Tools, ",") != "dev/generator,dev/repo,dev/migrate" {
+		t.Fatal("unexpected postgres tooling")
+	}
+	l.compile(t, l.product, l.scratch+"/migrate", "build", "./dev/migrate")
+	l.compile(t, l.root, l.scratch+"/case", "test", "-c", "-tags=data", "./tests/integration/probe")
+}
+
+func (l *lab) buildImage(t *testing.T) {
+	t.Helper()
+	run(t, l.product, "just", "image", "notes")
+	var image struct {
+		ID       string `json:"image_id"`
+		Repo     string `json:"repository"`
+		Platform string `json:"platform"`
+	}
+	check(t, json.Unmarshal(read(t, l.product+"/out/local/images/notes/notes/image.json"), &image))
+	if !strings.HasPrefix(image.Repo, "local-") || !strings.HasSuffix(image.Repo, "/notes/notes") || image.Platform != "linux/"+l.arch || !strings.HasPrefix(image.ID, "sha256:") || !idPattern.MatchString(image.ID[7:]) {
+		t.Fatal("invalid image record")
+	}
+	tag := image.Repo + ":local"
+	if docker(t, "image", "inspect", "--format", "{{.Id}} {{.Config.User}}", tag) != image.ID+" 65532:65532" {
+		t.Fatal("expected non-root image at the built ID")
+	}
+	t.Cleanup(func() {
+		got, err := exec.Command("docker", "image", "inspect", "--format", "{{.Id}}", tag).Output()
+		if err != nil || strings.TrimSpace(string(got)) != image.ID || exec.Command("docker", "image", "rm", tag).Run() != nil {
+			t.Error("could not retire owned image tag")
+		}
+	})
+	l.app = image.ID
+}
+
+func (l *lab) migrate(t *testing.T, expect string) {
+	t.Helper()
+	id := l.start(t, "65532:65532", "/migrate", []string{"--workdir", "/", "--mount", bind(l.scratch+"/migrate", "/migrate"),
+		"--mount", bind(l.scratch+"/notes_migrator", "/run/migration"),
+		"--mount", bind(l.product+"/services/notes/migrations", "/services/notes/migrations"),
+		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS=127.0.0.1:5432"}, l.runtime, "notes")
+	code := 0
+	if !strings.HasPrefix(expect, "applied=") {
+		code = 1
+	}
+	if got := expectExit(t, id, code); got != expect {
+		if !regexp.MustCompile("^(postgres_config|postgres_target|migration_(usage|sources|timeout|failed)|applied=[0-9]+)$").MatchString(got) {
+			got = "unexpected output"
+		}
+		t.Fatalf("expected migration outcome %s, got %s", expect, got)
+	}
+}
+
+func (l *lab) serve(t *testing.T) string {
+	t.Helper()
+	return l.start(t, "65532:65532", "/app", []string{"--mount", bind(l.scratch+"/notes_app", "/run/notes"),
+		"--mount", bind(l.product+"/services/notes/etc/notes.yaml", "/config/service.yaml")}, l.app, "-f", "/config/service.yaml")
+}
+
+func (l *lab) probe(t *testing.T, name string) {
+	t.Helper()
+	id := l.start(t, "65532:65532", "/case", []string{"--mount", bind(l.scratch+"/case", "/case"),
+		"--mount", bind(l.scratch+"/probe", "/run/probe")}, l.runtime, "-test.v", "-test.timeout=45s", "-test.run=^"+name+"$")
+	out := docker(t, "wait", id)
+	logs, err := exec.CommandContext(t.Context(), "docker", "logs", id).CombinedOutput()
+	check(t, err)
+	if out != "0" || bytes.Count(logs, []byte("=== RUN   "+name+"\n")) != 1 || bytes.Count(logs, []byte("--- PASS: "+name+" (")) != 1 ||
+		bytes.Contains(logs, []byte("--- SKIP:")) || !bytes.HasSuffix(bytes.TrimSpace(logs), []byte("PASS")) {
+		t.Fatalf("required isolated probe %s failed: %s", name, logs)
+	}
+}
+
+func TestData(t *testing.T) {
+	l := newLab(t)
+	l.secrets(t)
+	if !t.Run("export", func(t *testing.T) {
+		l.generate(t)
+	}) {
+		return
+	}
+	l.buildImage(t)
+	l.startPostgres(t)
+	if !t.Run("bootstrap", func(t *testing.T) {
+		l.psql(t, "notes", "GRANT CONNECT ON DATABASE notes TO notes_app;")
+		expectExit(t, l.serve(t), 1)
+		l.psql(t, "notes", "REVOKE CONNECT ON DATABASE notes FROM notes_app;")
+		if l.psql(t, "notes", "SELECT to_regclass('app.note') IS NULL AND to_regclass('migrations.goose_db_version') IS NULL;") != "t" {
+			t.Fatal("API performed DDL")
+		}
+		l.psql(t, "notes", "GRANT TEMP ON DATABASE notes TO notes_migrator;")
+		l.migrate(t, "postgres_target")
+		if l.psql(t, "notes", "SELECT to_regclass('app.note') IS NULL AND to_regclass('migrations.goose_db_version') IS NULL;") != "t" {
+			t.Fatal("rejected migration session modified database")
+		}
+		l.psql(t, "notes", "REVOKE TEMP ON DATABASE notes FROM notes_migrator;")
+		l.migrate(t, "applied=1")
+		l.migrate(t, "applied=0")
+		l.psql(t, "notes", "GRANT CONNECT ON DATABASE notes TO notes_app; INSERT INTO app.note(space_id,id,title) VALUES (1,1,'first'),(1,2,'second'),(2,1,'private');")
+	}) {
+		return
+	}
+	if !t.Run("roles", func(t *testing.T) { l.probe(t, "TestRoles") }) {
+		return
+	}
+	t.Run("sessions", func(t *testing.T) { l.probe(t, "TestSessions") })
+	api := l.serve(t)
+	t.Run("readiness", func(t *testing.T) { l.probe(t, "TestReadiness") })
+	docker(t, "stop", "--time", "8", api)
+	expectExit(t, api, 0)
+}

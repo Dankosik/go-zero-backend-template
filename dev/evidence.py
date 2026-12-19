@@ -329,8 +329,8 @@ def verify_checks(folder, files):
     phases = ["plain", "source", "contracts"]
     suites = {"ordinary", "race"}
     if inputs["mode"] == "template":
-        phases.append("product")
-        suites.update(("contract", "adoption"))
+        phases.extend(("data", "product"))
+        suites.update(("contract", "adoption", "data"))
     cases = {(t["suite"], t["package"], t["name"]) for t in checks["tests"] if t["status"] == "pass"}
     require(type(checks["attempt"]) is int and checks["status"] == "pass" and
             checks["phases"] == phases + ["security", "images"] and

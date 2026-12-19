@@ -145,6 +145,26 @@ def profile(inputs):
     return name, reason
 
 
+def data_input(path):
+    if path.endswith(".sql") or path in {"go.mod", "go.sum", "build/Dockerfile", "build/docker-bake.hcl",
+                                       ".dockerignore", "justfile", "dev/postgres.just"}:
+        return True
+    if path.startswith(("tests/adoption/testdata/", "tests/integration/", "dev/migrate/")):
+        return True
+    if path.startswith(("internal/platform/postgres/", "internal/platform/web/", "internal/platform/local/",
+                        "dev/generator/", "dev/repo/")) and path.endswith(".go"):
+        return True
+    if path.startswith(("dev/templates/goctl/api/", "dev/templates/api-", "dev/templates/main.",
+                        "dev/templates/service.", "dev/templates/config.", "dev/templates/context.")):
+        return True
+    owner = re.match(r"services/([a-z][a-z0-9]*)/", path)
+    if owner and not PROSE.fullmatch(path):
+        root = Path("services", owner[1])
+        return (root / "migrations").exists() or any(
+            re.search(rb"(?im)^postgres\s*:", config.read_bytes()) for config in (root / "etc").glob("*.yaml"))
+    return False
+
+
 def select_checks(fields, packages):
     checks, active, smoke, images = set(), [], [], set()
     for header, filename in zip(fields[::2], fields[1::2], strict=True):
@@ -153,6 +173,8 @@ def select_checks(fields, packages):
                                            (b":100644", b"100644", b"M")):
             return "full", "deletion, move or file mode change"
         path = os.fsdecode(filename)
+        if data_input(path):
+            return "full", "data runtime, distribution or verification input"
         if PROSE.fullmatch(path):
             if any(b"//go:embed" in f.read_bytes()
                    for directory in Path(path).parents for f in directory.glob("*.go")):
@@ -175,19 +197,8 @@ def select_checks(fields, packages):
                 return "full", "unrecognized generated output"
             checks.add("contracts")
             continue
-        if path in ("go.mod", "go.sum"):
-            checks.update(("dependencies", "contracts", "export", "race"))
-            continue
-        if path in ("build/Dockerfile", "build/docker-bake.hcl", ".dockerignore", "deploy/compose.yaml"):
-            if path == "build/Dockerfile":
-                if status != b"M":
-                    return "full", "new Dockerfile"
-                before_bases, after_bases = (
-                    re.findall(rb"(?im)^[ \t]*FROM[ \t]+.*$", subprocess.check_output(["git", "cat-file", "blob", oid]))
-                    for oid in (old, new))
-                if before_bases != after_bases or any(line.endswith(b"\\") for line in after_bases):
-                    return "full", "Docker base inputs changed"
-            checks.update(("runtime" if path == "deploy/compose.yaml" else "images", "worker"))
+        if path == "deploy/compose.yaml":
+            checks.update(("runtime", "worker"))
             images.add("*")
             continue
         config = re.fullmatch(r"services/([a-z][a-z0-9]*)/(?:etc/([a-z0-9-]+)\.yaml|smoke/([a-z0-9-]+)/smoke_test\.go)", path)
@@ -206,11 +217,8 @@ def select_checks(fields, packages):
         directory = str(Path(path).parent)
         if directory in packages:
             checks.add("service")
-        elif directory in ("internal/platform/local", "internal/platform/web", "internal/platform/peer"):
+        elif directory == "internal/platform/peer":
             checks.update(("service", "race", "export"))
-        elif directory == "dev/generator" and Path(path).name in (
-                "render.go", "publish.go", "publish_test.go", "boundaries.go", "boundaries_test.go"):
-            checks.update(("contracts", "adoption", "export"))
         else:
             return "full", "unknown package or distribution code"
         for oid in ([old, new] if status == b"M" else [new]):
@@ -369,6 +377,13 @@ def suite(name, args, expected):
 
 def record_tests(mode, stage):
     root = output("go", "list", "-m")
+    if stage == "data":
+        names = Path("dev/policy/data-tests.txt").read_text().splitlines()
+        require(mode == "template" and names and len(names) == len(set(names)), "Invalid data test policy")
+        cases, meta = suite("data", ["-tags", "data", "-timeout", "15m", "./tests/integration"],
+                            {(root + "/tests/integration", name) for name in names})
+        write(Path(ENV["REPO_SCRATCH"], "data.json"), dict(tests=cases, suites={"data": meta}))
+        return
     required = {(root + "/dev/generator", "TestCheckBoundariesIncludesTestImports"),
                 (root + "/dev/generator", "TestPlanPreflightsAllOutputsBeforeWriting"),
                 (root + "/dev/generator", "TestRepositoryImportBoundaries"),
@@ -412,7 +427,7 @@ def finish(folder):
     phases = (scratch / "phases").read_text().splitlines()
     checks = dict(tested=inputs["tested"], attempt=inputs["attempt"], run_id=inputs["run_id"],
                   status="pass", phases=phases, tests=[], suites={}, plan=digest(folder / "plan.json"))
-    for name in ("plain", "source"):
+    for name in (["plain", "source", "data"] if inputs["mode"] == "template" else ["plain", "source"]):
         data = json.loads((scratch / (name + ".json")).read_bytes())
         checks["tests"].extend(data["tests"])
         checks["suites"].update(data["suites"])
@@ -436,10 +451,10 @@ def main(cmd, *args):
                 and product["generation"]["platform"] == "linux/amd64",
                 "Incomplete or stale product verification")
         phases = scratch / "phases"
-        require(phases.read_text().splitlines() == ["plain", "source", "contracts", "security", "images"],
+        require(phases.read_text().splitlines() == ["plain", "source", "contracts", "data", "security", "images"],
                 "Incomplete parallel template verification")
         write(folder / "product.json", product)
-        phases.write_text("plain\nsource\ncontracts\nproduct\nsecurity\nimages\n")
+        phases.write_text("plain\nsource\ncontracts\ndata\nproduct\nsecurity\nimages\n")
     elif cmd == "check-export":
         root = Path(args[0])
         files = json.loads((root / ".foundation-files.json").read_bytes())["files"]

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"maps"
 	"math/big"
 	"net"
@@ -18,12 +19,12 @@ import (
 	"example.com/backend/internal/platform/postgres"
 )
 
-const filePassword = " literal+%?&user=other@host "
+const filePassword = " pgxTestCanary+%?&user=other@host "
 
 func testFile(t *testing.T, name, contents string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name)
-	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -67,11 +68,22 @@ func testConfig(t *testing.T) (context.Context, postgres.Config, *x509.Certifica
 }
 
 func TestNewPoolUsesOnlyTheConfiguredApplicationSession(t *testing.T) {
-	ctx, cfg, ca := testConfig(t)
-	cfg.MaxConns = 3
-	for _, host := range []string{"127.0.0.1", "::1"} {
-		t.Run(host, func(t *testing.T) {
-			cfg.Address = net.JoinHostPort(host, "55432")
+	ctx, base, ca := testConfig(t)
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	for _, tc := range []struct {
+		host, ending string
+		validSAN     bool
+	}{
+		{"127.0.0.1", "\r\n", true},
+		{"::1", "\n", true},
+		{"127.0.0.2", "", false},
+	} {
+		t.Run(tc.host, func(t *testing.T) {
+			cfg := base
+			cfg.MaxConns = 3
+			cfg.Address = net.JoinHostPort(tc.host, "55432")
+			cfg.PasswordFile = testFile(t, "password", filePassword+tc.ending)
 			pool, err := postgres.NewPool(ctx, "ledger2", cfg)
 			if err != nil {
 				t.Fatal(err)
@@ -82,20 +94,28 @@ func TestNewPoolUsesOnlyTheConfiguredApplicationSession(t *testing.T) {
 				t.Fatal("expected a lazy pool with a three-connection limit")
 			}
 			conn := p.ConnConfig
-			if conn.Host != host || conn.Port != 55432 || conn.Database != cfg.Database || conn.User != cfg.User || len(conn.Fallbacks) != 0 {
+			if conn.Host != tc.host || conn.Port != 55432 || conn.Database != cfg.Database || conn.User != cfg.User || len(conn.Fallbacks) != 0 {
 				t.Fatal("unexpected application target or fallback")
 			}
-			if conn.Password != filePassword || strings.Contains(p.ConnString(), "literal") || conn.RequireAuth != "scram-sha-256" || conn.SSLCertMode != "disable" {
-				t.Fatal("expected SCRAM with the literal file password kept out of the DSN")
+			if conn.Password != filePassword || strings.Contains(p.ConnString(), "pgxTestCanary") {
+				t.Fatal("expected the literal file password kept out of the DSN")
+			}
+			if conn.RequireAuth != "scram-sha-256" || conn.SSLCertMode != "disable" {
+				t.Fatal("expected SCRAM without client certificates")
 			}
 			secure := conn.TLSConfig
-			if secure == nil || secure.InsecureSkipVerify || secure.ServerName != host || secure.RootCAs == nil {
+			if secure == nil || secure.InsecureSkipVerify || secure.ServerName != tc.host || !roots.Equal(secure.RootCAs) {
 				t.Fatal("expected TLS with certificate and host verification")
 			}
-			if _, err := ca.Verify(x509.VerifyOptions{Roots: secure.RootCAs, DNSName: secure.ServerName}); err != nil {
-				t.Fatal(err)
+			_, err = ca.Verify(x509.VerifyOptions{Roots: secure.RootCAs, DNSName: secure.ServerName})
+			if tc.validSAN && err != nil || !tc.validSAN && !errors.As(err, new(x509.HostnameError)) {
+				t.Fatalf("certificate verification for %s returned %v", tc.host, err)
 			}
-			want := map[string]string{"lock_timeout": "75ms", "statement_timeout": "250ms", "idle_in_transaction_session_timeout": "2s"}
+			want := map[string]string{
+				"lock_timeout":                        "75ms",
+				"statement_timeout":                   "250ms",
+				"idle_in_transaction_session_timeout": "2s",
+			}
 			if conn.ConnectTimeout != 500*time.Millisecond || !maps.Equal(conn.RuntimeParams, want) {
 				t.Fatalf("connect timeout %v, session settings %v", conn.ConnectTimeout, conn.RuntimeParams)
 			}
@@ -105,17 +125,9 @@ func TestNewPoolUsesOnlyTheConfiguredApplicationSession(t *testing.T) {
 
 func TestNewMigrationDBRequiresOneMigratorSession(t *testing.T) {
 	ctx, cfg, _ := testConfig(t)
-	if db, err := postgres.NewMigrationDB(ctx, "ledger2", cfg); db != nil || err != postgres.ErrConfig {
-		t.Fatalf("migration with application role returned %v", err)
-	}
 	cfg.User = "ledger2_migrator"
-	if pool, err := postgres.NewPool(ctx, "ledger2", cfg); pool != nil || err != postgres.ErrConfig {
-		t.Fatalf("application with migration role returned %v", err)
-	}
 	cfg.MaxConns = 2
-	if db, err := postgres.NewMigrationDB(ctx, "ledger2", cfg); db != nil || err != postgres.ErrConfig {
-		t.Fatalf("migration with two connections returned %v", err)
-	}
+	requireMigrationRefusal(t, ctx, "ledger2", cfg, postgres.ErrConfig)
 	cfg.MaxConns = 1
 	db, err := postgres.NewMigrationDB(ctx, "ledger2", cfg)
 	if err != nil {
@@ -127,15 +139,49 @@ func TestNewMigrationDBRequiresOneMigratorSession(t *testing.T) {
 	}
 }
 
+func requirePoolRefusal(t *testing.T, ctx context.Context, owner string, cfg postgres.Config, want error) {
+	t.Helper()
+	pool, err := postgres.NewPool(ctx, owner, cfg)
+	if pool != nil {
+		pool.Close()
+	}
+	if pool != nil || err != want {
+		t.Errorf("NewPool returned handle=%t, error=%v, want nil and %v", pool != nil, err, want)
+	}
+}
+
+func requireMigrationRefusal(t *testing.T, ctx context.Context, owner string, cfg postgres.Config, want error) {
+	t.Helper()
+	db, err := postgres.NewMigrationDB(ctx, owner, cfg)
+	if db != nil {
+		db.Close()
+	}
+	if db != nil || err != want {
+		t.Errorf("NewMigrationDB returned handle=%t, error=%v, want nil and %v", db != nil, err, want)
+	}
+}
+
 func requireRefusal(t *testing.T, ctx context.Context, owner string, cfg postgres.Config, want error) {
 	t.Helper()
 	cfg.User = owner + "_app"
-	if pool, err := postgres.NewPool(ctx, owner, cfg); pool != nil || err != want {
-		t.Errorf("NewPool returned handle=%t, error=%v, want nil and %v", pool != nil, err, want)
-	}
+	requirePoolRefusal(t, ctx, owner, cfg, want)
 	cfg.User = owner + "_migrator"
-	if db, err := postgres.NewMigrationDB(ctx, owner, cfg); db != nil || err != want {
-		t.Errorf("NewMigrationDB returned handle=%t, error=%v, want nil and %v", db != nil, err, want)
+	requireMigrationRefusal(t, ctx, owner, cfg, want)
+}
+
+func TestConstructorsRequireTheSelectedOwnerAndRole(t *testing.T) {
+	ctx, base, _ := testConfig(t)
+	for _, user := range []string{"", "postgres", "other_app", "other_migrator", "ledger2_app", "ledger2_migrator"} {
+		t.Run("user_"+user, func(t *testing.T) {
+			cfg := base
+			cfg.User = user
+			if user != "ledger2_app" {
+				requirePoolRefusal(t, ctx, cfg.Database, cfg, postgres.ErrConfig)
+			}
+			if user != "ledger2_migrator" {
+				requireMigrationRefusal(t, ctx, cfg.Database, cfg, postgres.ErrConfig)
+			}
+		})
 	}
 }
 
@@ -160,7 +206,10 @@ func TestConstructorsRejectInvalidTargets(t *testing.T) {
 			requireRefusal(t, ctx, owner, cfg, postgres.ErrConfig)
 		})
 	}
-	for _, addr := range []string{"", "localhost:5432", "192.0.2.1:5432", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:05432", "[::1%lo0]:5432", "127.0.0.1:5432?sslmode=disable"} {
+	for _, addr := range []string{
+		"", "localhost:5432", "192.0.2.1:5432", "127.0.0.1", "127.0.0.1:0",
+		"127.0.0.1:05432", "[::1%lo0]:5432", "127.0.0.1:5432?sslmode=disable",
+	} {
 		t.Run("address_"+addr, func(t *testing.T) {
 			cfg := base
 			cfg.Address = addr

@@ -2,7 +2,27 @@
 
 [Catalog](../README.md) · [Durability decisions](../../../docs/decisions/005-delivery-profile.md) · [Database choices](../../../docs/technology.md#postgresql-profile)
 
-Use pgx and pgxpool for native PostgreSQL access. Use Goose for service migrations. Adopt sqlc when typed queries remove repeated mapping work. Each service owns its schema, indexes, query semantics and concurrency rules.
+The [product guide](../../../dev/templates/product.md#select-postgresql) covers a fresh export. [ADR 011](../../../docs/decisions/011-postgres.md) fixes the ownership and recovery rules. The [disposable example](../../../tests/data.md) includes an editable ServiceContext, startup, readiness and a parameterized query. Keep service names permanent once objects or grants exist.
+
+## What runs
+
+| Principal | Responsibilities and limits |
+| --- | --- |
+| Operator | Run [provisioning](../../../deploy/postgres.sql) once on a fresh cluster. Own the database and both schemas. Restrict neighboring databases, administrative sockets, HBA and backups separately. Inspect partial creation before retrying. |
+| SERVICE_migrator | Use a separate SCRAM login and the [one-shot command](../../../dev/migrate/main.go). Own created objects, including migrations.goose_db_version. Explicitly grant column access in the same migration. Keep global default EXECUTE on new routines revoked. Audit existing functions separately. |
+| SERVICE_app | Connect only after initial grants are ready. Use the [pool](pool.go) and explicit app-qualified SQL. No schema creation, temporary objects, journal access, additional memberships or broad future grants. |
+
+Use numeric loopback, a single endpoint and a CA file that verifies the server's IP SAN. Keep PG-prefixed environment variables out of the service and job. The constructor rejects conflicting settings, invalid credentials and fallbacks. Each new session checks actual identity, primary status, privileges and search path. A changed grant on an old connection needs a real projection check. Test a new connection during rotation, replace processes deliberately and then retire the previous credentials and trust. A single password change can require a coordinated cutover.
+
+## Budgets and diagnosis
+
+Start with four slots per application process and one for the migrator. Budget old and new processes, other clients, maintenance and reserved slots against the actual primary limit. Measure under the target workload. No floor forces idle connections. The example allows 500 ms per connection, a two-second startup, 150 ms for readiness, 50 ms for Acquire within a 450 ms operation and a 50 ms response reserve under the parent deadline. Application sessions use 75 ms lock, 250 ms statement and two-second idle transaction timeouts. These are local trial values.
+
+Compare acquired, idle and constructing counts with cancellations, empty-pool wait time and per-phase results. Inspect active sessions and blockers privately. Never log query arguments, raw driver errors or credentials. A timeout does not establish that a server operation stopped.
+
+The migration command uses a 30-second job deadline, 35-second process ceiling, one-second lock and five-second statement timeouts. A locked GetDBVersion initializes the Goose ledger before Up can check for pending files. Each SQL application holds the session lock. Release ordering belongs to the operator. On target refusal check identity and privileges before another attempt. On a SQL failure inspect the ledger and catalog, preserve committed data, stop the rollout and recover with the prior compatible binary or a later correction.
+
+## Further boundaries
 
 **Connection contract.** Validate endpoints and pool limits, use verified TLS outside isolated local development, bound acquisition and query time, expose pool pressure and check readiness with the actual application role. Give migrations a separate identity. Keep DDL privileges out of serving processes.
 

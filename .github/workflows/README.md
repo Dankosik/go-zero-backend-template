@@ -23,15 +23,16 @@ One PR runner combines all applicable checks, running shared work once. Every PR
 
 | Input | Additional checks |
 | --- | --- |
+| Data and its build inputs | Full verification takes precedence, including mixed changes. This covers SQL, selected adapters and configuration, shared web and local runtime code, module files, generator and API templates, build inputs and the [data fixtures](../../tests/data.md). |
 | Approved Markdown including the root README, changelog and development guides | Docs only. A possible embed or overlap with the actual distribution disqualifies the shortcut. |
 | Handwritten Go in a [known service package](../../dev/policy/service-tests.json) | Verify active source and test files, vet and lint touched packages, check formatting and inventory, build the module, run ordinary tests, import boundaries and named foundation processes. The list of mandatory tests remains independent of new filenames. |
 | Shared local, web and peer code, production Go edits or concurrency-related service tests | Add module-wide race coverage and instrument the process suite. Shared code also exercises an exported consumer. |
 | HTTP, Protobuf, service profiles and generated bindings | Check schema and generator ownership, repeat clean generation, compare against the base and exercise mixed versions. |
 | Generator render, publication and boundary code or existing service templates | Add named adoption cases and independent API and worker exports. Exercise offline startup, a real request and worker termination without bootstrapping another complete repository. |
-| Module inputs | Check locked sums, compatibility, race, the independent export, advisories and notices. Tool pins and installation changes receive full verification. |
+| Module inputs | Full checks include locked sums, compatibility, race, the independent export, advisories and notices. Tool pins and installation changes receive full verification. |
 | Mounted config or smoke test | Exercise local Linux image IDs for the selected command, its declared peers and consumers of a changed RPC provider. Check touched smoke packages with their build tag. |
 | Compose only | Check every template command and a generated worker with the actual Compose model and runtime probes. |
-| Dockerfile, ignore file or Bake | Build and scan every template command and a generated worker. Preserve the registry round trip, image identity, layer checks and runtime probes. Changes to base image declarations require full verification. |
+| Dockerfile, ignore file or Bake | Full checks include the data image, every template command and a generated worker. Preserve the registry round trip, image identity, layer checks and runtime probes. |
 | CI control logic, tooling, release inputs, exporter implementation, generated repositories, unknown changes, deletions, moves, modes and empty diffs | Full verification, including race, adoption, compatibility, complete isolated product bootstrap, security, images, evidence and rehearsal as applicable. |
 
 The focused Go checks also run for schema, generator and dependency changes. Inactive service files fail selection. New services, peer changes, unlisted bindings, build directives and generated markers in handwritten packages force full verification. A PR can require several groups, for example `contracts+images+worker`. Only full verification creates a complete receipt.

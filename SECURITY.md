@@ -19,6 +19,8 @@ The adopting team owns its domain names, secrets, registry, issuer, policies, is
 
 ## Repository checks
 
+The [database profile](internal/platform/postgres/README.md) requires verified TLS and SCRAM even in the fixture. The operator owns trust roots, server login rules and password files. Each service needs a separate database and independent migration and application logins. The test namespace uses only synthetic credentials. Keep the administrative socket private to the disposable server. Never pass application, migration or operator secrets to a neighboring process. Review privileges and new certificate connections before retiring old sessions.
+
 Focused PRs scan changed dependencies and image build inputs. Changes confined to mounted configuration, Compose or smoke tests exercise runtime behavior without registry transfer or release scans. The runtime result cannot authorize publication. A verification runner may prepare a fresh Grype snapshot once and copy it to isolated scan directories. Validate the original sync time, database identity and age on every scan. Never restore the snapshot across runs. Only protected main full runs seed public compilation and BuildKit caches. Do not include private material in intermediate layers. Cold adoption and release workflows stay independent of these caches.
 
 Every PR profile and main push checks history and the checkout for secrets. Dependency, license and image checks belong to full verification and candidate preparation. The nightly workflow covers changed main revisions and the weekly refresh also checks unchanged source. Inspect the [profile and status](.github/workflows/README.md#profiles) before interpreting a successful result.

@@ -86,7 +86,7 @@ func migrate(ctx context.Context, owner string) (applied int, err error) {
 	return len(results), err
 }
 
-func migrationFiles(owner string) (fstest.MapFS, error) {
+func migrationFiles(owner string) (files fstest.MapFS, err error) {
 	var dir string
 	for _, part := range []string{"services", owner, "migrations"} {
 		dir = filepath.Join(dir, part)
@@ -99,12 +99,12 @@ func migrationFiles(owner string) (fstest.MapFS, error) {
 	if err != nil {
 		return nil, errSources
 	}
-	defer root.Close()
+	defer func() { err = errors.Join(err, root.Close()) }()
 	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil || len(entries) == 0 {
 		return nil, errSources
 	}
-	files := make(fstest.MapFS, len(entries))
+	files = make(fstest.MapFS, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
 		info, err := entry.Info()

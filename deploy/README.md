@@ -1,5 +1,7 @@
 # Isolated local containers
 
+The stateless Compose model below stays isolated. Database tests use a separate network owner with networking disabled. Only the selected stores, service, job and probes join its loopback. No ports are forwarded. Each job runs under its own non-root user and gets read-only mounts for its inputs. Keep the namespace owner alive until all children have exited. After interruption check exact container IDs, mount paths and network ownership before removing just those containers and their disposable volumes.
+
 Run `just list-targets` from the [project root](../README.md). Choose an exact service and command, then replace `S/C` below. The service name alone selects its primary command, even when it also owns workers.
 
 ```sh
