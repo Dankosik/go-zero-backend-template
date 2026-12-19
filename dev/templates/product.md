@@ -1,6 +1,14 @@
 # Local Go services
 
-This checkout stands alone. The root module uses Go 1.27.5. Run `go build ./...` and `go test -count=1 ./...` from the root with committed generated files. No running infrastructure is required.
+This checkout stands alone. With Go 1.27.5, check the fresh export from the root before adding any services.
+
+```sh
+go mod tidy -diff
+go build -mod=readonly ./...
+go test -mod=readonly -count=1 ./...
+```
+
+These commands also work with committed generated files and require no running infrastructure. Until you add a service, `just list-targets` reports `no services found`. Repository checks and release preparation require at least one service command.
 
 ## Start one API
 
@@ -61,7 +69,9 @@ Use `just test solo` while editing. Run `just verify-change BASE_SHA` on a clean
 
 Review the initial file inventory in `.foundation-files.json`. Its hashes describe the files as delivered before product edits. The module and source commit are in `.foundation.json`. Service contracts and generated hashes live in the service tree. Update the editable black-box checks in `services/<service>/smoke/<command>` as public behavior changes. Run `just build solo` to produce `out/bin/solo/solo/app`.
 
-Initialize Git and commit the project after adding a service. Configure [private reporting](SECURITY.md) and review both workflows and the policies under `dev/policy` before enabling CI. Run the full checks on a Linux amd64 runner with Docker, Compose, Buildx, Python 3.11+, Bash, Git and network access to public tools and advisory databases. Run `just audit-tools` and `just doctor release`. On the first clean root commit run `just bootstrap`. For later changes use `just pr BASE_SHA` with the full prior commit ID available locally. Check `out/reports/checks.json` after success.
+Initialize Git and commit the project after adding a service. Configure [private reporting](SECURITY.md) and review both workflows and the policies under `dev/policy` before enabling CI. Assign a product security owner for [risk acceptance](SECURITY.md#risk-acceptance). The product starts with no scanner exceptions.
+
+Run the full checks on a Linux amd64 runner with Docker, Compose, Buildx, Python 3.11+, Bash, Git and network access to public tools and advisory databases. Run `just audit-tools` and `just doctor release`. On the first clean root commit run `just bootstrap`. For later changes use `just pr BASE_SHA` with the full prior commit ID available locally. Check `out/reports/checks.json` after success.
 
 Run `just smoke solo` for one [containerized check](deploy/README.md). Read the [image contract](build/README.md) and [candidate guide](docs/operations/release.md) before preparing a release.
 

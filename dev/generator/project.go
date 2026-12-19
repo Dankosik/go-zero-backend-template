@@ -215,6 +215,7 @@ func configureProject(files map[string][]byte, commit, modulePath string) error 
 		return errors.New("new-project requires the template policy")
 	}
 	files["dev/policy/mode"] = []byte("product\n")
+	files["dev/policy/exceptions.json"] = []byte("[]\n")
 	mod, err := modfile.Parse("go.mod", files["go.mod"], nil)
 	if err != nil {
 		return err

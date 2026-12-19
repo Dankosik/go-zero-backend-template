@@ -8,6 +8,8 @@ Start with a single Go module and independent service commands. Keep infrastruct
 
 The demonstration must use the same generator and integration paths offered to adopters. A generated product must build and pass CI without shop data, a checkout of the source template or a running generator. Its own pinned tools run during verification of generated outputs. [ADR 009](009-repository.md) separates template adoption checks from product checks and preserves the distribution inventory for future upgrades.
 
+Risk acceptance belongs to the product team. A shared tool manifest can have the same digest in both repositories, so copying an exception could accept a finding without product approval. Initialize new products with an empty, product-owned [exception policy](../../dev/templates/product-security.md#risk-acceptance) and record its delivered hash in `.foundation-files.json`. Changes to the exporter affect future exports only.
+
 ## Distribution trade-offs
 
 | Model | Benefit | Cost |
