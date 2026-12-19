@@ -18,12 +18,18 @@ func main() {
 
 func run(args []string) error {
 	switch {
+	case len(args) == 4 && args[0] == "inspect":
+		binary, err := inspectImage(args[1], args[2], args[3])
+		if err != nil {
+			return fmt.Errorf("inspect %s: %w", args[2], err)
+		}
+		return printJSON(binary)
 	case len(args) == 1 && (args[0] == "list" || args[0] == "build" || args[0] == "linux"):
 	case len(args) == 2 && (args[0] == "run" || args[0] == "build" || args[0] == "list" && args[1] == "--json"):
 	case (len(args) == 3 || len(args) == 4) && args[0] == "context" && strings.Contains(args[1], "/"):
 	case len(args) >= 3 && len(args) <= 5 && args[0] == "contexts" && (len(args) != 5 || args[3] == "--plan" || args[3] == "--focus"):
 	default:
-		return errors.New("use list [--json], build [S[/C]], run S[/C], linux, context S/C DEST [PLATFORM] or contexts DEST PLATFORM [S[/C] | --plan FILE | --focus FILE]")
+		return errors.New("use list [--json], build [S[/C]], run S[/C], linux, context S/C DEST [PLATFORM], contexts DEST PLATFORM [S[/C] | --plan FILE | --focus FILE] or inspect MODULE S/C DIR")
 	}
 	inv, err := discover()
 	if err != nil {
@@ -32,12 +38,7 @@ func run(args []string) error {
 	switch args[0] {
 	case "list":
 		if len(args) == 2 {
-			data, err := json.Marshal(inv)
-			if err != nil {
-				return err
-			}
-			_, err = fmt.Println(string(data))
-			return err
+			return printJSON(inv)
 		}
 		for _, t := range inv.Targets {
 			if _, err := fmt.Println(t.ID); err != nil {
@@ -85,6 +86,15 @@ func run(args []string) error {
 		return syscall.Exec(app, []string{app, "-f", t.config()}, os.Environ())
 	}
 	return nil
+}
+
+func printJSON(value any) error {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Println(string(data))
+	return err
 }
 
 func (inv inventory) selectTarget(name string) (target, error) {

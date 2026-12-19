@@ -26,7 +26,7 @@ The runtime adds one root-owned executable at `/app` with mode 0555 to Distroles
 
 ## Verification
 
-Run `just verify-images` from a clean checkout on an isolated Linux amd64 runner with a local Docker socket, Docker Engine 28 or later, Buildx, Compose, curl, Skopeo and the repository security tools. Local cross-platform runs require Linux amd64 emulation, `sort -z` and `sha256sum`. They provide development feedback. Native Linux amd64 CI is required for release evidence. When the host lacks `readelf`, the driver uses the pinned Go image to read the executable with a read-only mount and networking disabled.
+Run `just verify-images` from a clean checkout on an isolated Linux amd64 runner with a local Docker socket, Docker Engine 28 or later, Buildx, Compose, curl, Skopeo and the repository security tools. Local cross-platform runs require Linux amd64 emulation, `sort -z` and `sha256sum`. They provide development feedback. Native Linux amd64 CI is required for release evidence.
 
 The driver requires an assigned run directory and plan. It uses `contexts DEST linux/amd64 --plan FILE` to compare the saved plan with the complete current inventory. Focused checks use `--focus FILE` for an ordered subset including all declared peers. Both modes reject stale records, unknown or duplicate IDs and missing peers before Bake. On a mismatch, check the selected checkout and repeat verification with a fresh plan.
 
@@ -40,9 +40,13 @@ Buildx checks the shared Dockerfile separately, then Bake emits one OCI index pe
 | `oci/` | Complete OCI layout with reference `candidate` |
 | `image.json` | Index digest, Linux amd64 manifest digest, config digest, root filesystem layer IDs, binary hash, revision and epoch |
 | `provenance.json` | Original in-toto statement for that executable manifest |
-| `go-version.json` | Module identity, compiler, dependencies, checksums and settings extracted from the final executable with `go version -m -json` |
+| `go-version.json` | Module identity, compiler, dependencies, checksums and settings from the final executable in `go version -m -json` format |
 
-The driver pulls the executable manifest by digest, checks the static ELF, Go settings and CA bundle, and passes the same reference to the security and smoke checks. The index may vary with attestation timestamps. Compare binary hashes, root filesystems, configs and executable manifests separately when checking reproducibility.
+The driver pulls the executable manifest by digest and extracts `/app` and the CA bundle into a private directory as `app` and `ca.crt`. Both must be nonempty regular files. To repeat the file inspection on an extracted pair, run `go run ./dev/repo inspect "$(go list -m)" S/C DIR`. It returns the executable's Go build information and SHA-256. The security scanner reads that same executable, and the smoke checks use the same manifest.
+
+Direct builds and image inspection check the module, command package, Go toolchain version and target platform. The Linux verification target requires `CGO_ENABLED=0`, `GOAMD64=v1` and an `EM_X86_64` ELF of type `ET_EXEC` without `PT_INTERP` or `PT_DYNAMIC`. Full verification compares the extracted hash with the direct Linux build from the same run. Standalone image checks, focused checks and worker acceptance ignore any previous `out/linux` files.
+
+The index may vary with attestation timestamps. Compare binary hashes, root filesystems, configs and executable manifests separately when checking reproducibility.
 
 ## Recovery and updates
 

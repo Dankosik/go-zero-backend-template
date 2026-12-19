@@ -198,22 +198,6 @@ candidate_image() {
     set_ref "$id" "$repo@$manifest"
 }
 
-elf_headers() {
-    local go_image
-    if command -v readelf >/dev/null; then
-        readelf -hl "$1"
-    else
-        go_image=$(awk '$1=="FROM" && $2=="--platform=$BUILDPLATFORM" {print $3}' build/Dockerfile)
-        if ! docker image inspect "$go_image" >/dev/null 2>&1; then
-            docker pull "$go_image" >&2
-        fi
-        docker run --rm --pull=never --network=none --read-only --cap-drop=ALL \
-            --security-opt=no-new-privileges --user 65532:65532 \
-            --mount "type=bind,source=$1,target=/app,readonly" \
-            --entrypoint readelf "$go_image" -hl /app
-    fi
-}
-
 inspect_image() {
     local id=$1 dir="$out/images/$1" ref hash
     ref=$(jq -er --arg id "$id" '.[$id]' "$out/refs.json")
@@ -230,18 +214,10 @@ inspect_image() {
     docker cp "$container:/etc/ssl/certs/ca-certificates.crt" "$tmp/ca.crt"
     docker rm -v "$container" >/dev/null
     container=
-    [[ -s $tmp/app && ! -L $tmp/app ]] || die "missing executable in $id"
-    [[ -s $tmp/ca.crt && ! -L $tmp/ca.crt ]] || die "missing CA bundle in $id"
-    (cd "$tmp" && go version -m -json app) | jq -S . > "$dir/go-version.json"
-    jq -e --arg module "$module" --arg pkg "$module/services/${id%/*}/cmd/${id#*/}" '
-        .Main.Path == $module and .Path == $pkg and
-        (.Settings | from_entries | .CGO_ENABLED == "0" and .GOOS == "linux" and .GOARCH == "amd64")
-    ' "$dir/go-version.json" >/dev/null || die "unexpected executable in $id"
-    elf_headers "$tmp/app" > "$tmp/elf"
-    grep -Eq 'Machine: +Advanced Micro Devices X86-64' "$tmp/elf"
-    if grep -Eq 'INTERP|DYNAMIC' "$tmp/elf"; then die "expected a static ELF in $id"; fi
-    hash=$(sha256sum < "$tmp/app")
-    jq --arg hash "${hash%% *}" '.binary_sha256=$hash' "$dir/image.json" > "$dir/image.tmp"
+    "$tmp/repo" inspect "$module" "$id" "$tmp" > "$tmp/inspection.json"
+    jq -eS .BuildInfo "$tmp/inspection.json" > "$dir/go-version.json"
+    hash=$(jq -er .SHA256 "$tmp/inspection.json")
+    jq --arg hash "$hash" '.binary_sha256=$hash' "$dir/image.json" > "$dir/image.tmp"
     mv "$dir/image.tmp" "$dir/image.json"
     if [[ $mode != runtime ]]; then
         REPO_IMAGE_APP="$tmp/app" python3 -IB dev/security.py image "$ref" "$dir"
