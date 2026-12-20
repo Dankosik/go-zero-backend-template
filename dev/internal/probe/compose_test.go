@@ -149,6 +149,18 @@ func (g group) peerNetwork(appID string) string {
 	return "container:" + appID
 }
 
+func createContainer(t *testing.T, budget time.Duration, args []string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), budget)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Cancel = nil
+	cmd.WaitDelay = 45 * time.Second
+	id := run(t, cmd)
+	require(t, ctx.Err())
+	return id
+}
+
 func (g group) launch(t *testing.T, p process, network, role string) string {
 	t.Helper()
 	t.Logf("%s configuration sha256=%s", p.ID, p.Hash)
@@ -156,7 +168,7 @@ func (g group) launch(t *testing.T, p process, network, role string) string {
 	for destination, source := range p.Secrets {
 		args = append(args, "--mount", mount(source, destination))
 	}
-	id := docker(t, append(args, p.Ref)...)
+	id := createContainer(t, 20*time.Second, append(args, p.Ref))
 	g.inspect(t, id, p, network)
 	return id
 }

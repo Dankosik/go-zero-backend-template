@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -158,7 +159,13 @@ func waitOutput(ctx context.Context, id string) (string, []byte, error) {
 		return "", nil, err
 	}
 	logs, err := exec.CommandContext(ctx, "docker", "logs", id).CombinedOutput()
-	return strings.TrimSpace(string(status)), logs, err
+	if err != nil {
+		return "", nil, err
+	}
+	if bytes.Contains(logs, []byte(probe.Marker)) {
+		return "", nil, errors.New("sensitive marker in process output")
+	}
+	return strings.TrimSpace(string(status)), logs, nil
 }
 
 func expectExit(t *testing.T, id string, code int) string {
@@ -167,9 +174,6 @@ func expectExit(t *testing.T, id string, code int) string {
 	defer cancel()
 	status, out, err := waitOutput(ctx, id)
 	check(t, err)
-	if bytes.Contains(out, []byte(probe.Marker)) {
-		t.Fatal("sensitive marker in process output")
-	}
 	if status != fmt.Sprint(code) {
 		info := "unspecified"
 		if token := strings.TrimSpace(string(out)); migrationOutcome.MatchString(token) {

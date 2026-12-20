@@ -94,6 +94,8 @@ This record covers the local profile and temporary signing key. Require native L
 
 ## Recovery and evidence
 
+Both the stateless and data smoke runs require a local image record, the expected checkout and command tag, the observed ID, a non-root identity, and successful health and drain probes. A marked output fails the check. A failed smoke can still leave a built image. Only retire its tag after matching the checkout and rechecking the ID. If the record is unavailable, preserve the tag until you establish ownership. See [container recovery](../deploy/README.md#recovery) for a delayed Docker response.
+
 Use the [PostgreSQL procedure](../internal/platform/postgres/README.md) to investigate target refusals. A failed gate stops handoff. Preserve the last compatible application and data history. Recreate only the disposable test cluster. The [network owner](integration/cluster_test.go) outlives the stores. Cleanup removes containers by exact ID and checks the local image tag still refers to the built image. For interrupted runs verify the namespace and test mounts first.
 
 Check the tested tree, base, run, attempt and named results in `out/reports`. Local Docker runs test the daemon's architecture. A local pass cannot establish hosted merge-commit status, native release-platform behavior, production access policy, recovery objectives or workload capacity.

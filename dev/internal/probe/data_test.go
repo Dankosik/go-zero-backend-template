@@ -24,7 +24,7 @@ func (g group) needsStores() bool {
 	return g.App.Postgres || g.App.Cache || g.Peer != nil && (g.Peer.Postgres || g.Peer.Cache)
 }
 
-func (g group) dependency(t *testing.T, user, entrypoint, image string, args ...string) string {
+func (g group) dependency(t *testing.T, user, entrypoint string, options []string, image string, args ...string) string {
 	t.Helper()
 	network := g.Network
 	if network == "" {
@@ -33,10 +33,10 @@ func (g group) dependency(t *testing.T, user, entrypoint, image string, args ...
 	create := []string{"create", "--user", user, "--entrypoint", entrypoint, "--network", network,
 		"--label", ownerLabel + g.Owner, "--label", "dev.smoke.project=" + g.Project,
 		"--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit=128", "--memory=256m", "--cpus=1"}
+	create = append(create, options...)
+	create = append(create, image)
 	create = append(create, args...)
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-	defer cancel()
-	id := run(t, exec.CommandContext(ctx, "docker", create...))
+	id := createContainer(t, 2*time.Minute, create)
 	if !validDigest.MatchString("sha256:" + id) {
 		t.Fatal("failed to create disposable data dependency")
 	}
@@ -127,7 +127,6 @@ func (g group) provision(t *testing.T, pg, root, owner string, p *process) {
 
 func (g group) valkey(t *testing.T, root string, roles []*process) {
 	t.Helper()
-	acl := "user default off\n"
 	passwords := map[string][]byte{}
 	for _, p := range roles {
 		if !p.Cache {
@@ -139,23 +138,24 @@ func (g group) valkey(t *testing.T, root string, roles []*process) {
 		}
 		require(t, conf.LoadFromYamlBytes(read(t, p.File), &cfg))
 		c := cfg.Cache
-		if c.User != owner+"_display" || c.Address != "127.0.0.1:6380" {
-			t.Fatalf("%s: expected the owner's loopback display ACL", p.ID)
+		if c.User != owner+"_display" || c.Address != "127.0.0.1:6380" || passwords[owner] != nil {
+			t.Fatalf("%s: expected one loopback display ACL per owner", p.ID)
 		}
 		password := probe.Password()
 		passwords[owner] = password
-		acl += strings.TrimPrefix(probe.DisplayACL(owner, password), "user default off\n")
 		path := filepath.Join(root, c.User)
 		require(t, os.WriteFile(path, password, 0444))
 		p.secret(t, c.PasswordFile, path)
 		p.secret(t, c.CAFile, filepath.Join(root, "ca.crt"))
 	}
 	dir := filepath.Join(root, "valkey")
-	require(t, os.WriteFile(filepath.Join(dir, "users.acl"), []byte(acl), 0444))
+	require(t, os.WriteFile(filepath.Join(dir, "users.acl"), []byte(probe.DisplayACL(passwords)), 0444))
 	confPath, err := filepath.Abs("deploy/valkey.conf")
 	require(t, err)
-	id := g.dependency(t, "999:1000", "valkey-server", probe.ValkeyImage,
-		"--label", "dev.smoke.role=valkey", "--mount", mount(dir, "/server"), "--mount", mount(confPath, "/valkey.conf"), "--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777", probe.ValkeyImage, "/valkey.conf")
+	id := g.dependency(t, "999:1000", "valkey-server", []string{
+		"--label", "dev.smoke.role=valkey", "--mount", mount(dir, "/server"),
+		"--mount", mount(confPath, "/valkey.conf"), "--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777",
+	}, probe.ValkeyImage, "/valkey.conf")
 	for owner, password := range passwords {
 		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 		key := "local:" + owner + ":display:smoke"
@@ -208,13 +208,15 @@ func (g *group) stores(t *testing.T) []string {
 	}
 	ca := probe.IssueTLS(t, root, servers...)
 	require(t, os.WriteFile(filepath.Join(root, "ca.crt"), ca, 0444))
-	g.Network = "container:" + g.dependency(t, "65532:65532", "sleep", image, image, "3600")
+	g.Network = "container:" + g.dependency(t, "65532:65532", "sleep", nil, image, "3600")
 	if pg {
 		server := filepath.Join(root, "postgres")
 		require(t, os.WriteFile(filepath.Join(server, "password"), probe.Password(), 0444))
 		require(t, os.WriteFile(filepath.Join(server, "pg_hba.conf"), []byte(probe.HostAuthentication), 0444))
-		id := g.dependency(t, "999:999", "bash", probe.PostgresImage, "--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777", "--tmpfs", "/var/run/postgresql:rw,noexec,nosuid,uid=999,gid=999,mode=0700",
-			"--label", "dev.smoke.role=postgres", "--mount", mount(server, "/server"), "-e", "POSTGRES_PASSWORD_FILE=/server/password", probe.PostgresImage, "-euc", probe.PostgresStartup)
+		id := g.dependency(t, "999:999", "bash", []string{
+			"--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777", "--tmpfs", "/var/run/postgresql:rw,noexec,nosuid,uid=999,gid=999,mode=0700",
+			"--label", "dev.smoke.role=postgres", "--mount", mount(server, "/server"), "-e", "POSTGRES_PASSWORD_FILE=/server/password",
+		}, probe.PostgresImage, "-euc", probe.PostgresStartup)
 		probe.WaitPostgres(t, id)
 		for _, p := range roles {
 			if p.Postgres {

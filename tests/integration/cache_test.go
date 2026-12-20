@@ -22,7 +22,7 @@ func (l *lab) cachePasswords(t *testing.T) {
 	write(t, l.scratch+"/notes_app/cache", display)
 	write(t, l.scratch+"/probe/notes_display", display)
 	write(t, l.scratch+"/probe/valkey_admin", admin)
-	acl := probe.DisplayACL("notes", display) + fmt.Sprintf("user operator on #%x ~* &* +@all\n", sha256.Sum256(admin))
+	acl := probe.DisplayACL(map[string][]byte{"notes": display}) + fmt.Sprintf("user operator on #%x ~* &* +@all\n", sha256.Sum256(admin))
 	write(t, l.scratch+"/valkey/users.acl", []byte(acl))
 }
 

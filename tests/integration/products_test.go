@@ -215,15 +215,7 @@ func (l *lab) solo(t *testing.T) {
 	t.Helper()
 	run(t, l.product, "just", "build", "solo")
 	run(t, l.product, "just", "test", "solo")
-	cmd := exec.CommandContext(t.Context(), "just", "smoke", "solo")
-	cmd.Dir = l.product
-	output, err := cmd.CombinedOutput()
-	if _, stat := os.Stat(l.product + "/out/local/images/solo/solo/image.json"); stat == nil {
-		l.built(t, "solo")
-	}
-	if err != nil || !bytes.Contains(output, []byte("solo/solo healthy passed")) || !bytes.Contains(output, []byte("solo/solo drain passed")) {
-		t.Fatalf("stateless image did not serve and drain: %v", err)
-	}
+	l.smokeProduct(t, "solo")
 }
 
 func TestProducts(t *testing.T) {

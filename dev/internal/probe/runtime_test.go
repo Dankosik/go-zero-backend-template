@@ -147,7 +147,7 @@ func (g group) invalidStartup(t *testing.T) {
 		if file != "" {
 			args = append(args, "--mount", mount(file, configPath))
 		}
-		id := docker(t, append(args, g.App.Ref)...)
+		id := createContainer(t, 20*time.Second, append(args, g.App.Ref))
 		ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 		out, err := exec.CommandContext(ctx, "docker", "start", "--attach", id).CombinedOutput()
 		cancel()

@@ -14,11 +14,13 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -74,8 +76,12 @@ func Password() []byte {
 	return []byte(Marker + "-" + rand.Text())
 }
 
-func DisplayACL(owner string, password []byte) string {
-	return fmt.Sprintf("user default off\nuser %s_display on #%x ~local:%s:display:* -@all +get +set +del\n", owner, sha256.Sum256(password), owner)
+func DisplayACL(passwords map[string][]byte) string {
+	acl := "user default off\n"
+	for _, owner := range slices.Sorted(maps.Keys(passwords)) {
+		acl += fmt.Sprintf("user %s_display on #%x ~local:%s:display:* -@all +get +set +del\n", owner, sha256.Sum256(passwords[owner]), owner)
+	}
+	return acl
 }
 
 func PSQL(t *testing.T, id, database, sql string, opts ...string) string {

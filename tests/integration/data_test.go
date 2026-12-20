@@ -4,7 +4,9 @@ package integration_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json/v2"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -172,13 +174,15 @@ func (l *lab) rejectMismatches(t *testing.T, c composition) {
 	run(t, l.product, "just", "list-targets", "--json")
 }
 
-func (l *lab) buildImage(t *testing.T) {
+func (l *lab) smokeProduct(t *testing.T, name string) (string, []byte) {
 	t.Helper()
-	cmd := exec.CommandContext(t.Context(), "just", "smoke", "notes")
+	id := name + "/" + name
+	cmd := exec.CommandContext(t.Context(), "just", "smoke", name)
 	cmd.Dir = l.product
 	out, err := cmd.CombinedOutput()
-	if _, stat := os.Stat(l.product + "/out/local/images/notes/notes/image.json"); stat == nil {
-		l.app = l.built(t, "notes")
+	var image string
+	if _, stat := os.Stat(l.product + "/out/local/images/" + id + "/image.json"); err == nil || stat == nil {
+		image = l.built(t, name)
 	}
 	if bytes.Contains(out, []byte(probe.Marker)) {
 		t.Fatal("sensitive marker in product smoke output")
@@ -186,15 +190,22 @@ func (l *lab) buildImage(t *testing.T) {
 	if err != nil {
 		location := regexp.MustCompile(`[a-z]+_test\.go:[0-9]+:`).FindAll(out, -1)
 		if len(location) > 0 {
-			t.Fatalf("product image smoke failed at %s", location[len(location)-1])
+			t.Fatalf("%s product image smoke failed at %s", id, location[len(location)-1])
 		}
-		t.Fatalf("product image build or smoke failed: %v", err)
+		t.Fatalf("%s product image build or smoke failed: %v", id, err)
 	}
-	for _, text := range []string{"notes/notes healthy passed", "notes/notes drain passed"} {
-		if !bytes.Contains(out, []byte(text)) {
-			t.Fatalf("missing product smoke control %s", text)
+	for _, step := range []string{"healthy", "drain"} {
+		if !bytes.Contains(out, []byte(id+" "+step+" passed")) {
+			t.Fatalf("missing product smoke control %s %s", id, step)
 		}
 	}
+	return image, out
+}
+
+func (l *lab) buildImage(t *testing.T) {
+	t.Helper()
+	var out []byte
+	l.app, out = l.smokeProduct(t, "notes")
 	var selected map[string]string
 	check(t, json.Unmarshal(read(t, l.product+"/.foundation.json"), &selected))
 	for feature, msg := range map[string]string{"postgres": "notes/notes isolated PostgreSQL applied=", "cache": "notes isolated Valkey ready"} {
@@ -212,9 +223,13 @@ func (l *lab) built(t *testing.T, name string) string {
 		Platform string `json:"platform"`
 	}
 	id := name + "/" + name
-	check(t, json.Unmarshal(read(t, l.product+"/out/local/images/"+id+"/image.json"), &image))
-	if !strings.HasPrefix(image.Repo, "local-") || !strings.HasSuffix(image.Repo, "/"+id) || image.Platform != "linux/"+l.arch || !strings.HasPrefix(image.ID, "sha256:") || !idPattern.MatchString(image.ID[7:]) {
-		t.Fatal("invalid image record")
+	root, err := filepath.EvalSymlinks(l.product)
+	check(t, err)
+	checkout := sha256.Sum256([]byte(root + "\n"))
+	repo := fmt.Sprintf("local-%x/%s", checkout[:8], id)
+	record, err := os.ReadFile(l.product + "/out/local/images/" + id + "/image.json")
+	if err != nil || json.Unmarshal(record, &image) != nil || image.Repo != repo || image.Platform != "linux/"+l.arch || !strings.HasPrefix(image.ID, "sha256:") || !idPattern.MatchString(image.ID[7:]) {
+		t.Fatal("missing or invalid product image record")
 	}
 	tag := image.Repo + ":local"
 	t.Cleanup(func() {
@@ -324,9 +339,6 @@ func result(t *testing.T, id, name string) {
 	t.Helper()
 	out, logs, err := waitOutput(t.Context(), id)
 	check(t, err)
-	if bytes.Contains(logs, []byte(probe.Marker)) {
-		t.Fatal("sensitive marker in isolated probe output")
-	}
 	if out != "0" || bytes.Count(logs, []byte("=== RUN   "+name+"\n")) != 1 || bytes.Count(logs, []byte("--- PASS: "+name+" (")) != 1 ||
 		bytes.Contains(logs, []byte("--- SKIP:")) || !bytes.HasSuffix(bytes.TrimSpace(logs), []byte("PASS")) {
 		t.Fatalf("required isolated probe %s failed: %s", name, logs)

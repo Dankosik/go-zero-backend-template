@@ -35,6 +35,8 @@ During drain the probe waits for a new TCP connection to be refused. A connectio
 
 ## Recovery
 
+The driver rejects a late container creation even when Docker eventually returns a valid ID. After the 20-second application limit or the two-minute store limit it allows up to 45 seconds for the Docker request to finish before checking the run's ownership labels. If the daemon remains stalled beyond that window, check for late containers when it recovers.
+
 Interactive state and its lock are under `out/local/compose/<key>/`. The key hashes the physical checkout path and command ID. If startup was interrupted, first verify no driver still holds the lock. Remove only that stale, empty `lock` directory. Run `bash dev/smoke.sh down S/C` with the exact ID even if the command has since been removed from the plan. Then run `just up S/C` again.
 
 Disposable runs print a random project and owner before startup. After a hard interruption, inspect `docker ps -a --filter label=dev.smoke.owner=OWNER` and compare the project and full container IDs with that run. Stop and remove only confirmed containers, starting with the peer and probe. On ephemeral CI runners discard the runner if ownership is uncertain. Avoid global prune and keep other projects' volumes intact.
