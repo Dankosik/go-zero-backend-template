@@ -22,6 +22,7 @@ import (
 
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs"
+	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/outbox"
 	"example.com/backend/internal/platform/outbox/relay"
 	"example.com/backend/internal/platform/outbox/repair"
@@ -212,15 +213,13 @@ func TestExhaustedPublicationRepair(t *testing.T) {
 	invoke(before, "")
 	interrupted := before
 	interrupted.ID = uuid.NewString()
-	var evidence repair.Evidence
-	check(t, db.QueryRow(ctx, `SELECT stream_created_at, first_seq::bigint, last_seq::bigint
-		FROM app.publication_repair WHERE approval_id=$1`, before.ID).Scan(&evidence.Created, &evidence.First, &evidence.Last))
+	evidence := checkRetryEvidence(t, ctx, db, cfg.JetStream, before, accepted, cancelled)
 	conn, err := pgx.Connect(ctx, c.DSN("orders_worker"))
 	check(t, err)
 	defer conn.Close(ctx)
 	tx, err := conn.Begin(ctx)
 	check(t, err)
-	check(t, record(ctx, tx, interrupted, [32]byte(binding), evidence))
+	check(t, record(ctx, tx, interrupted, evidence))
 	check(t, conn.Close(ctx))
 	waitFor(t, db, `SELECT state='discarded' AND NOT EXISTS
 		(SELECT FROM app.publication_repair WHERE action='retry') FROM app.river_job WHERE id=$1`, before.JobID)
@@ -235,4 +234,74 @@ func TestExhaustedPublicationRepair(t *testing.T) {
 		AND count(*) FILTER (WHERE action='dispose' AND dependent_outcome<>'' AND j.state=r.prior_state::app.river_job_state)=2
 		FROM app.publication_repair r JOIN app.river_job j ON r.job_id=j.id JOIN app.draft_request d
 		ON d.publication_job_id=r.job_id AND d.event_id=r.event_id AND d.publication_binding=r.binding`)
+}
+
+func checkRetryEvidence(t *testing.T, ctx context.Context, db *pgx.Conn, cfg jetstream.Config, before, accepted, cancelled approval) repair.Evidence {
+	t.Helper()
+	reader, err := jetstream.Open(ctx, cfg)
+	check(t, err)
+	defer reader.Conn.Close()
+	load := func(a approval) outbox.PublishEventV1 {
+		t.Helper()
+		var pub outbox.PublishEventV1
+		check(t, db.QueryRow(ctx, "SELECT args FROM app.river_job WHERE id=$1", a.JobID).Scan(&pub))
+		return pub
+	}
+	inspect := func(pub outbox.PublishEventV1) repair.Evidence {
+		t.Helper()
+		e, err := repair.Inspect(ctx, reader.JS, pub)
+		check(t, err)
+		return e
+	}
+	pub := load(before)
+	missing := inspect(pub)
+	found := inspect(load(accepted))
+	other := load(cancelled)
+	unrelated := inspect(other)
+	pub.Subject = "orders.changed.v1"
+	changed := inspect(pub)
+	if missing.Accepted != 0 || found.Accepted != 1 || unrelated.Accepted != 0 || changed.Accepted != 0 {
+		t.Fatal("unexpected publication history")
+	}
+	client, err := enqueue.NewInserter()
+	check(t, err)
+	refuse := func(name string, job int64, evidence repair.Evidence, alter func(*repair.Case)) {
+		t.Run(name, func(t *testing.T) {
+			tx, err := db.Begin(ctx)
+			check(t, err)
+			defer func() { check(t, tx.Rollback(ctx)) }()
+			c, err := repair.Lock(ctx, tx, job)
+			check(t, err)
+			if alter != nil {
+				alter(&c)
+			}
+			if err := c.Retry(ctx, client, evidence); !errors.Is(err, repair.ErrIneligible) {
+				t.Errorf("want retry ineligible, got %v", err)
+			}
+			var unchanged bool
+			check(t, tx.QueryRow(ctx, `SELECT state='discarded' AND finalized_at IS NOT NULL AND attempt=1 AND max_attempts=1
+				FROM app.river_job WHERE id=$1`, job).Scan(&unchanged))
+			if !unchanged {
+				t.Fatal("refusal changed the job or retry budget")
+			}
+		})
+	}
+	refuse("reconstructed", before.JobID, repair.Evidence{Created: missing.Created, First: missing.First, Last: missing.Last}, nil)
+	refuse("different event", before.JobID, unrelated, nil)
+	refuse("same event id different binding", before.JobID, changed, nil)
+	refuse("substituted publication", before.JobID, unrelated, func(c *repair.Case) { c.Publication = other })
+	refuse("changed locked headers", before.JobID, missing, func(c *repair.Case) { c.Publication.ImmutableAttributes["ce-type"][0] = "changed" })
+	refuse("changed locked state", before.JobID, missing, func(c *repair.Case) { c.State = "cancelled" })
+	refuse("changed locked attempt", before.JobID, missing, func(c *repair.Case) { c.Attempt++ })
+	refuse("already accepted", accepted.JobID, found, nil)
+	found.Accepted = 0
+	refuse("cleared acceptance", accepted.JobID, found, nil)
+	created, first, last := missing, missing, missing
+	created.Created = created.Created.Add(time.Second)
+	first.First++
+	last.Last++
+	refuse("changed generation", before.JobID, created, nil)
+	refuse("changed first sequence", before.JobID, first, nil)
+	refuse("changed last sequence", before.JobID, last, nil)
+	return missing
 }

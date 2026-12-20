@@ -131,13 +131,13 @@ func run(ctx context.Context, file string) (repair.Evidence, error) {
 		defer cancel()
 		_ = tx.Rollback(cleanup)
 	}()
-	if err := record(ctx, tx, a, pub.Binding(), evidence); err != nil {
+	if err := record(ctx, tx, a, evidence); err != nil {
 		return repair.Evidence{}, err
 	}
 	return evidence, tx.Commit(ctx)
 }
 
-func record(ctx context.Context, tx pgx.Tx, a approval, binding [32]byte, evidence repair.Evidence) error {
+func record(ctx context.Context, tx pgx.Tx, a approval, evidence repair.Evidence) error {
 	c, err := repair.Lock(ctx, tx, a.JobID)
 	if errors.Is(err, outbox.ErrInvalid) {
 		return repair.ErrIneligible
@@ -145,8 +145,7 @@ func record(ctx context.Context, tx pgx.Tx, a approval, binding [32]byte, eviden
 	if err != nil {
 		return err
 	}
-	if a.State != c.State || a.Attempt != c.Attempt || a.EventID != c.Publication.EventID ||
-		c.Publication.Binding() != binding {
+	if a.State != c.State || a.Attempt != c.Attempt || a.EventID != c.Publication.EventID || !c.Matches(evidence) {
 		return repair.ErrIneligible
 	}
 	if err := obligation.Check(ctx, tx, a.JobID, c.Publication); err != nil {
@@ -174,6 +173,7 @@ func record(ctx context.Context, tx pgx.Tx, a approval, binding [32]byte, eviden
 			return err
 		}
 	}
+	binding := c.Publication.Binding()
 	_, err = tx.Exec(ctx, `INSERT INTO app.publication_repair
 		(approval_id, job_id, event_id, binding, prior_state, attempt, actor, action, reason,
 		 dependent_outcome, stream_created_at, first_seq, last_seq, accepted_seq, confirmed_metadata)

@@ -13,7 +13,10 @@ import (
 	"example.com/backend/internal/platform/outbox"
 )
 
-var errNotAuthorized = errors.New("publication_not_authorized")
+var (
+	errNotAuthorized = errors.New("publication_not_authorized")
+	errConfiguration = errors.New("publication_worker_incomplete")
+)
 
 type Worker struct {
 	river.WorkerDefaults[outbox.PublishEventV1]
@@ -27,14 +30,21 @@ type confirmation struct {
 	Duplicate bool   `json:"duplicate"`
 }
 
+func (w *Worker) ValidateWorker() error {
+	if w == nil || w.Authorize == nil || w.Publish == nil {
+		return errConfiguration
+	}
+	return nil
+}
+
 func (w *Worker) Work(ctx context.Context, job *river.Job[outbox.PublishEventV1]) error {
 	pub := job.Args
 	msg, err := pub.Message()
 	if err != nil || job.Queue != outbox.Queue {
 		return outbox.ErrInvalid
 	}
-	if w.Authorize == nil {
-		return errNotAuthorized
+	if err := w.ValidateWorker(); err != nil {
+		return err
 	}
 	err = w.Authorize(ctx, job.ID, pub)
 	if ctx.Err() == context.Canceled && (err == nil || errors.Is(err, context.Canceled)) {

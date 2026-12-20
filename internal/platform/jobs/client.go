@@ -49,6 +49,7 @@ type Registry struct {
 	workers *river.Workers
 	queues  map[string]river.QueueConfig
 	kinds   []string
+	checks  []func() error
 }
 
 func NewRegistry() *Registry {
@@ -66,6 +67,9 @@ func Register[T river.JobArgs](r *Registry, queue string, maxWorkers int, worker
 		panic(ErrRegistry)
 	}
 	river.AddWorker(r.workers, boundedWorker[T]{worker})
+	if v, ok := worker.(interface{ ValidateWorker() error }); ok {
+		r.checks = append(r.checks, v.ValidateWorker)
+	}
 	r.queues[queue] = river.QueueConfig{MaxWorkers: maxWorkers}
 	var args T
 	r.kinds = append(r.kinds, args.Kind())
@@ -80,6 +84,11 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	}
 	if r == nil || len(r.kinds) == 0 {
 		return ErrRegistry
+	}
+	for _, check := range r.checks {
+		if check() != nil {
+			return ErrRegistry
+		}
 	}
 	cfg := config()
 	cfg.Workers, cfg.Queues = r.workers, r.queues

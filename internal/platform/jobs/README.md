@@ -13,6 +13,8 @@ An external call may succeed before the worker dies. Reuse the original provider
 
 ## Leader policy and rollout
 
+Workers can implement `ValidateWorker() error` to check required dependencies. `Run` checks these workers before opening the queue, starting maintenance or claiming jobs. Any failure returns `ErrRegistry` for the whole process. Complete wiring before startup and leave it unchanged while the worker is running.
+
 Every eligible worker uses schema `app`, a generated River client ID and the following local settings. Size production windows from measured outage, repair and replay requirements.
 
 | Setting | Local behavior |

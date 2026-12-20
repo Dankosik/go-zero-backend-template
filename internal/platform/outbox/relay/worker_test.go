@@ -30,10 +30,16 @@ func TestRelayRefusesUnconfirmedOrUnauthorizedPublication(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		job := &river.Job[outbox.PublishEventV1]{JobRow: &rivertype.JobRow{ID: 2, Queue: outbox.Queue}, Args: pub}
-		w := relay.Worker{Authorize: func(ctx context.Context, _ int64, _ outbox.PublishEventV1) error {
-			cancel()
-			return ctx.Err()
-		}}
+		w := relay.Worker{
+			Authorize: func(ctx context.Context, _ int64, _ outbox.PublishEventV1) error {
+				cancel()
+				return ctx.Err()
+			},
+			Publish: func(context.Context, string, *nats.Msg) (*jetstream.PubAck, error) {
+				t.Fatal("publisher entered during interrupted authorization")
+				return nil, nil
+			},
+		}
 		if err := w.Work(ctx, job); err != context.Canceled {
 			t.Fatalf("interrupted authorization returned %v", err)
 		}

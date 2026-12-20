@@ -14,17 +14,20 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/outbox"
 	"example.com/backend/internal/platform/outbox/repair"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/adoption/testdata/messaging/services/orders/rehearsal"
+	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
 func TestPublicationRepairDatabaseErrors(t *testing.T) {
 	c := pgtest.Start(t)
 	c.Provision(t, "../../../..", "orders", "app,worker")
+	s := broker.Start(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	app, err := postgres.NewPool(ctx, "orders", c.Config("orders_app"))
@@ -45,6 +48,11 @@ func TestPublicationRepairDatabaseErrors(t *testing.T) {
 	check(t, admin.QueryRow(ctx, `UPDATE app.river_job SET state='discarded', finalized_at=now()
 		WHERE kind=$1 RETURNING id, args`, outbox.Kind).Scan(&a.JobID, &pub))
 	a.EventID = pub.EventID
+	reader, err := jetstream.Open(ctx, s.Config(broker.Recovery))
+	check(t, err)
+	evidence, err := repair.Inspect(ctx, reader.JS, pub)
+	reader.Conn.Close()
+	check(t, err)
 	dir := t.TempDir()
 	cfg := config{Postgres: workerCfg, Operator: a.Actor, ApprovalFile: dir + "/approval.json"}
 	raw, err := json.Marshal(cfg)
@@ -79,7 +87,7 @@ func TestPublicationRepairDatabaseErrors(t *testing.T) {
 		tx, err := worker.Begin(ctx)
 		check(t, err)
 		defer func() { check(t, tx.Rollback(ctx)) }()
-		requireIneligible(t, record(ctx, tx, missing, pub.Binding(), repair.Evidence{}))
+		requireIneligible(t, record(ctx, tx, missing, evidence))
 	})
 	t.Run("preflight query failures", func(t *testing.T) {
 		for _, table := range []string{"river_job", "draft_request"} {
@@ -103,7 +111,7 @@ func TestPublicationRepairDatabaseErrors(t *testing.T) {
 		tx, err := worker.Begin(ctx)
 		check(t, err)
 		defer func() { check(t, tx.Rollback(ctx)) }()
-		requireSQLState(t, record(ctx, tx, a, pub.Binding(), repair.Evidence{}), "55P03")
+		requireSQLState(t, record(ctx, tx, a, evidence), "55P03")
 	})
 	t.Run("disposition query failure", func(t *testing.T) {
 		tx, err := admin.Begin(ctx)
@@ -111,7 +119,34 @@ func TestPublicationRepairDatabaseErrors(t *testing.T) {
 		defer func() { check(t, tx.Rollback(ctx)) }()
 		_, err = tx.Exec(ctx, "ALTER TABLE app.publication_repair RENAME TO unavailable")
 		check(t, err)
-		requireSQLState(t, record(ctx, tx, a, pub.Binding(), repair.Evidence{}), "42P01")
+		requireSQLState(t, record(ctx, tx, a, evidence), "42P01")
+	})
+	for _, action := range []string{"inspect", "dispose"} {
+		t.Run(action+" requires inspection", func(t *testing.T) {
+			tx, err := worker.Begin(ctx)
+			check(t, err)
+			defer func() { check(t, tx.Rollback(ctx)) }()
+			request := a
+			request.Action = action
+			reconstructed := repair.Evidence{Created: evidence.Created, First: evidence.First, Last: evidence.Last}
+			requireIneligible(t, record(ctx, tx, request, reconstructed))
+		})
+	}
+	t.Run("cleared confirmation", func(t *testing.T) {
+		tx, err := admin.Begin(ctx)
+		check(t, err)
+		defer func() { check(t, tx.Rollback(ctx)) }()
+		_, err = tx.Exec(ctx, `UPDATE app.river_job SET metadata='{"publication":{"stream":"ORDERS","sequence":1}}' WHERE id=$1`, a.JobID)
+		check(t, err)
+		locked, err := repair.Lock(ctx, tx, a.JobID)
+		check(t, err)
+		if !locked.Confirmed {
+			t.Fatal("missed prior confirmation")
+		}
+		locked.Confirmed = false
+		client, err := enqueue.NewInserter()
+		check(t, err)
+		requireIneligible(t, locked.Retry(ctx, client, evidence))
 	})
 	t.Run("retry transaction closed", func(t *testing.T) {
 		tx, err := worker.Begin(ctx)
@@ -121,7 +156,7 @@ func TestPublicationRepairDatabaseErrors(t *testing.T) {
 		check(t, tx.Rollback(ctx))
 		client, err := enqueue.NewInserter()
 		check(t, err)
-		err = locked.Retry(ctx, client, repair.Evidence{Created: time.Now()})
+		err = locked.Retry(ctx, client, evidence)
 		if !errors.Is(err, pgx.ErrTxClosed) || errors.Is(err, repair.ErrIneligible) {
 			t.Fatalf("want closed transaction distinct from ineligibility, got %v", err)
 		}
