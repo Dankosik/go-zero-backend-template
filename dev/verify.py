@@ -307,7 +307,7 @@ def suite(name, args, expected):
             and passed == runs and all(pkg in packages for pkg, _ in runs),
             f"Missing terminal results for {name}")
     require(expected <= passed, f"Missing required {name} tests: {sorted(expected - passed)}")
-    print(f"{name}: {len(passed)} named passes in {len(packages)} packages, {len(empty)} packages without tests "
+    print(f"{name}: named passes={len(passed)}, packages passed={len(packages)}, packages without tests={len(empty)} "
           f"({time.monotonic() - started:.1f}s)", flush=True)
     return ([dict(suite=name, package=p, name=t, status="pass") for p, t in sorted(passed)],
             dict(command=command, packages=sorted(packages), without_tests=sorted(empty),

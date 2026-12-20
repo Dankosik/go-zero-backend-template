@@ -70,7 +70,7 @@ For PostgreSQL exports the [migration command](migrate/main.go) and [packager](m
 ## File ownership
 
 * **Regenerated.** Route registration, transport types, server dispatch and shared bindings come from their contracts. Never modify generated output by hand. `just check` compares the files with a fresh render.
-* **Scaffolded once.** Entrypoints, handlers, logic, service context, configuration and black-box probes can acquire product edits. Preserve them on regeneration. Check actual ownership against the pinned goctl release.
+* **Scaffolded once.** Entrypoints, handlers, logic, service context, configuration, the [HTTP operation test](templates/product.md#check-the-first-business-edit) and black-box probes can acquire product edits. Preserve them on regeneration. Check actual ownership against the pinned goctl release.
 * **Service-owned.** Business rules, migrations, tests and external adapters always require deliberate product changes.
 * **Template-owned.** Build files, workflows, scripts and standard module integration arrive as reviewable versioned changes. Never overwrite local changes silently.
 

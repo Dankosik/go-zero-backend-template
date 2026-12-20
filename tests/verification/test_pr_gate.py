@@ -141,6 +141,8 @@ class GoScopeResolution(unittest.TestCase):
             self.assertIn("./services/standalone/cmd/standalone", scope["test_pkgs"])
             self.assertNotIn("./services/rates/internal/logic", scope["test_pkgs"])
             self.assertEqual(scope["plain_lint_pkgs"], ["./services/standalone/internal/logic"])
+            self.assertEqual(verify.service_cases("template", scope["module_path"], scope["test_pkgs"]),
+                             {(scope["module_path"] + "/services/standalone/internal/handler", "TestHTTPOperation")})
         finally:
             os.chdir(cwd)
 
@@ -171,6 +173,92 @@ class GoScopeResolution(unittest.TestCase):
             self.assertEqual(scope["test_pkgs"], [])
         finally:
             os.chdir(cwd)
+
+
+class GoResults(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.root / "go.mod").write_text("module example.org/unit\n\ngo 1.27.5\n")
+        (self.root / "logic.go").write_text("package unit\n")
+        self.handler = "services/billing/internal/handler"
+        folder = self.root / self.handler
+        folder.mkdir(parents=True)
+        (folder.parent.parent / "service.profile").write_text('{"name":"billing","kind":"api"}')
+        (folder / "handler.go").write_text("package handler\n")
+        self.tests = folder / "operation_test.go"
+        self.other = 'package handler\nimport "testing"\nfunc TestOther(t *testing.T) {}\n'
+
+    def suite(self, packages, reject=None, replay=None, code=0):
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = os.environ | dict(REPO_SCRATCH=str(scratch), GOWORK="off")
+        if replay is not None:
+            (self.root / "stream").write_text(replay)
+            go = self.root / "go"
+            go.write_text(f"#!/bin/sh\ncat stream\nexit {code}\n")
+            go.chmod(0o755)
+            env["PATH"] = str(self.root) + os.pathsep + env["PATH"]
+        result = subprocess.run([
+            sys.executable, "-IB", "-c",
+            f"import sys, json; sys.path.insert(0, {str(ROOT / 'dev')!r}); import verify; "
+            "packages = sys.argv[1:]; "
+            "expected = verify.service_cases('product', 'example.org/unit', packages); "
+            "print(json.dumps(verify.suite('race', packages, expected)))",
+            *packages,
+        ], cwd=self.root, env=env, text=True, capture_output=True)
+        if reject:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(reject, result.stderr)
+            return
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cases, meta = json.loads(result.stdout.splitlines()[-1])
+        self.assertIn(f"named passes={len(cases)}", result.stdout)
+        return cases, meta, (scratch / "race.jsonl").read_text()
+
+    def test_scoped_packages_and_required_operation(self):
+        cases, meta, _ = self.suite(["."])
+        self.assertEqual(cases, [])
+        self.assertEqual(meta["packages"], [])
+        self.assertEqual(meta["without_tests"], ["example.org/unit"])
+        self.suite(["./" + self.handler], "Missing required race tests")
+        self.tests.write_text(self.other)
+        self.suite(["./..."], "Missing required race tests")
+        self.tests.write_text(self.other + "func TestHTTPOperation(t *testing.T) { t.SkipNow() }\n")
+        self.suite(["./..."], "Unexpected skip")
+        self.tests.write_text(self.other + "func TestHTTPOperation(t *testing.T) {}\n")
+        cases, meta, _ = self.suite([".", "./" + self.handler])
+        self.assertEqual({case["name"] for case in cases}, {"TestOther", "TestHTTPOperation"})
+        self.assertEqual(meta["packages"], ["example.org/unit/" + self.handler])
+        self.assertEqual(meta["without_tests"], ["example.org/unit"])
+
+    def test_handler_test_addition_and_deletion_select_the_case(self):
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(self.root)
+        self.tests.write_text(self.other)
+        for status in ("A", "D"):
+            with self.subTest(status=status):
+                if status == "D":
+                    self.tests.unlink()
+                plan = pr_gate.classify_changes("product", [(status, str(self.tests.relative_to(self.root)))])
+                scope = pr_gate.resolve_go_scope(plan["changed_go"], plan["go_full_tests"])
+                self.assertEqual(scope["test_pkgs"], ["./" + self.handler] if status == "A" else ["./..."])
+                self.suite(scope["test_pkgs"], "Missing required race tests")
+
+    def test_duplicate_or_unfinished_named_test(self):
+        self.tests.write_text(self.other + "func TestHTTPOperation(t *testing.T) {}\n")
+        _, _, stream = self.suite(["./..."])
+        passed = next(line for line in stream.splitlines(keepends=True)
+                      if json.loads(line).get("Test") == "TestOther" and json.loads(line)["Action"] == "pass")
+        self.suite(["./..."], "Unexpected result", stream.replace(passed, passed * 2))
+        self.suite(["./..."], "Missing terminal results", stream.replace(passed, ""))
+
+    def test_reject_incomplete_duplicate_and_unsuccessful_streams(self):
+        _, _, stream = self.suite(["."])
+        self.suite(["."], "Missing terminal results", "")
+        self.suite(["."], "Missing terminal results", "".join(stream.splitlines(keepends=True)[:-1]))
+        self.suite(["."], "Truncated test output", stream.rstrip())
+        self.suite(["."], "Duplicate or missing package", stream + stream)
+        self.suite(["."], "non-zero exit status 1", stream, code=1)
 
 
 class MessagingShardsAndFailureOutput(unittest.TestCase):

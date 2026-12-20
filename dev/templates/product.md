@@ -35,6 +35,20 @@ curl -i -H 'Content-Type: application/json' --data '{"value":5}' http://127.0.0.
 
 Expect HTTP 200 with `{"result":10}`. Stop with Ctrl-C. No database or external service is needed.
 
+### Check the first business edit
+
+Edit `services/solo/internal/logic/doublelogic.go` and run the HTTP test from the project root.
+
+```sh
+go test -mod=readonly -count=1 -v -run '^TestHTTPOperation$' ./services/solo/internal/handler
+```
+
+The test posts `{"value":5}` to the real handler in memory and expects HTTP 200 with `{"result":10}`. Changing the multiplier to 3 should report 15 instead of 10. For a remote operation the test supplies a fixed RPC reply and checks the forwarded value. It needs no running peer or store. The separate image smoke probe exercises the built command.
+
+Look for `--- PASS: TestHTTPOperation`. The PR gate requires that case in each selected API handler package. Full verification through `dev/verify.py` requires it for every API. When retiring Double, keep the test name and replace its request, handler and expected response with a real operation from that service. Update the image probe separately.
+
+For an existing API, create a matching service in a disposable export of the new starter, including the same peer and store options. Compare `services/NAME/internal/handler/operation_test.go` with your own tests. Add the case to an existing test file or copy it to a new file, adjusting imports, wiring and assertions before adopting the gate. Regeneration leaves existing tests untouched and does not backfill them.
+
 ## Add a pair or a worker
 
 For a worker, Go with the module dependencies is enough. Run `go run ./dev/generator add-service pulse worker` and `go run ./services/pulse/cmd/pulse`. With Just, use `just add-service pulse worker` and `just run pulse`. The worker logs ticks and provides no durable delivery.
