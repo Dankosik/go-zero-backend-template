@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 
@@ -26,16 +27,14 @@ type input struct {
 
 func Register(server *rest.Server, drafts *logic.Drafts, limit int64, permissionFile string) {
 	server.AddRoutes([]rest.Route{{Method: http.MethodPost, Path: "/v1/drafts", Handler: func(w http.ResponseWriter, r *http.Request) {
-		if len(r.Header.Values("Authorization")) != 1 || r.Header.Get("Authorization") != "Bearer fixture-buyer" {
+		auth := r.Header.Values("Authorization")
+		if len(auth) != 1 || auth[0] != "Bearer fixture-buyer" {
 			web.Problem(w, http.StatusUnauthorized)
 			return
 		}
-		if permissionFile != "" {
-			grant, err := os.ReadFile(permissionFile)
-			if err != nil || string(grant) != "allow" {
-				web.Problem(w, http.StatusForbidden)
-				return
-			}
+		if permissionFile != "" && !hasGrant(permissionFile) {
+			web.Problem(w, http.StatusForbidden)
+			return
 		}
 		key, err := idempotency.Key(r.Header)
 		if err != nil {
@@ -85,4 +84,16 @@ func Register(server *rest.Server, drafts *logic.Drafts, limit int64, permission
 			web.DependencyUnavailable(w)
 		}
 	}}})
+}
+
+func hasGrant(path string) bool {
+	const allow = "allow"
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	var grant [len(allow) + 1]byte
+	n, err := io.ReadFull(file, grant[:])
+	closeErr := file.Close()
+	return err == io.ErrUnexpectedEOF && closeErr == nil && string(grant[:n]) == allow
 }

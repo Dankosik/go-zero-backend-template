@@ -177,7 +177,12 @@ func TestExhaustedPublicationRepair(t *testing.T) {
 		check(t, os.WriteFile(cfg.ApprovalFile, data, 0600))
 		cmd := exec.CommandContext(ctx, dir+"/repair", "-f", dir+"/config.json")
 		out, err := cmd.CombinedOutput()
-		if (expected == "") != (err != nil) || !bytes.Contains(out, []byte(expected)) || bytes.Contains(out, []byte(a.EventID)) {
+		failed := expected == ""
+		if failed {
+			expected = "publication repair unconfirmed, check authorization and decision history\n"
+		}
+		if failed != (err != nil) || (failed && string(out) != expected) ||
+			!bytes.Contains(out, []byte(expected)) || bytes.Contains(out, []byte(a.EventID)) {
 			t.Fatalf("repair %s: %v %s", a.Action, err, out)
 		}
 	}

@@ -114,9 +114,12 @@ func (g *Gate) PermitCommit() bool {
 }
 
 func (g *Gate) permit() bool {
-	if now := time.Now(); g.status.Limit > 0 && g.policy.FreshMS > 0 && !g.status.fresh(now, g.policy.FreshMS) {
-		g.status.Limit, g.status.Remaining = 0, 0
-		g.closedAt = now
+	if g.status.Limit > 0 && g.policy.FreshMS > 0 {
+		now := time.Now()
+		if !g.status.fresh(now, g.policy.FreshMS) {
+			g.status.Limit, g.status.Remaining = 0, 0
+			g.closedAt = now
+		}
 	}
 	return g.status.Limit > 0
 }

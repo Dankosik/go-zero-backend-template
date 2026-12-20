@@ -95,8 +95,11 @@ func Lock(ctx context.Context, tx pgx.Tx, jobID int64) (Case, error) {
 	err := tx.QueryRow(ctx, `SELECT state::text, attempt, metadata ? 'publication', args
 		FROM app.river_job WHERE id=$1 AND kind=$2 AND queue=$3 AND state IN ('cancelled', 'discarded')
 		FOR UPDATE`, jobID, outbox.Kind, outbox.Queue).Scan(&c.State, &c.Attempt, &c.Confirmed, &c.Publication)
-	if err != nil {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return Case{}, ErrIneligible
+	}
+	if err != nil {
+		return Case{}, err
 	}
 	if _, err := c.Publication.Message(); err != nil {
 		return Case{}, err
@@ -109,7 +112,13 @@ func (c Case) Retry(ctx context.Context, client *river.Client[pgx.Tx], evidence 
 		return ErrIneligible
 	}
 	job, err := client.JobRetryTx(ctx, c.locked, c.jobID)
-	if err != nil || job.ID != c.jobID || job.State != rivertype.JobStateAvailable ||
+	if errors.Is(err, rivertype.ErrNotFound) {
+		return ErrIneligible
+	}
+	if err != nil {
+		return err
+	}
+	if job.ID != c.jobID || job.State != rivertype.JobStateAvailable ||
 		job.Kind != outbox.Kind || job.Queue != outbox.Queue || job.Attempt != c.Attempt ||
 		job.FinalizedAt != nil || job.MaxAttempts <= job.Attempt {
 		return ErrIneligible

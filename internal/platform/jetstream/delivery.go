@@ -15,7 +15,11 @@ var (
 )
 
 func (c *Client) Publish(ctx context.Context, stream string, msg *nats.Msg) (*js.PubAck, error) {
-	if stream == "" || msg.Header.Get(js.MsgIDHeader) == "" || msg.Header.Get(js.MsgIDHeader) != msg.Header.Get("ce-id") {
+	if stream == "" {
+		return nil, ErrConfig
+	}
+	id := msg.Header.Get(js.MsgIDHeader)
+	if id == "" || id != msg.Header.Get("ce-id") {
 		return nil, ErrConfig
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)

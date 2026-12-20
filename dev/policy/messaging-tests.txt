@@ -42,6 +42,8 @@ tests/adoption/testdata/messaging/services/audit/internal/consumer TestAuditInbo
 tests/adoption/testdata/messaging/services/audit/internal/consumer TestAuditDelivery
 tests/adoption/testdata/messaging/services/orders/cmd/orders-repair TestExhaustedPublicationRepair
 tests/adoption/testdata/messaging/services/orders/cmd/orders-repair TestLostPublishConfirmation
+tests/adoption/testdata/messaging/services/orders/cmd/orders-repair TestPublicationRepairDatabaseErrors
+tests/adoption/testdata/messaging/services/orders/cmd/orders-repair TestPublicationRepairDatabaseErrors/conflicting_job_lock
 tests/adoption/testdata/messaging/services/orders/internal/expiry TestRetainedExpiryArguments
 tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrokerlessExpiryRecovery
 tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrokerlessExpiryRecovery/rollback_and_restart
@@ -56,6 +58,7 @@ tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrok
 tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrokerlessExpiryRecovery/drain_and_overlap
 tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrokerlessExpiryRecovery/forced_exit
 tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrokerlessExpiryRecovery/panic_redaction
+tests/adoption/testdata/messaging/services/orders/internal/handler TestDraftAccess
 tests/adoption/testdata/messaging/services/orders/internal/handler TestOrdersReplay
 tests/adoption/testdata/messaging/services/orders/internal/pressure TestPressureStopsBeforeCommit
 tests/adoption/testdata/messaging/services/orders/internal/pressure TestPressureStopsBeforeCommit/probe_expired

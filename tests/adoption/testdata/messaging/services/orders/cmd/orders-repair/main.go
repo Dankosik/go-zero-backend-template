@@ -99,8 +99,20 @@ func run(ctx context.Context, file string) (repair.Evidence, error) {
 	err = pool.QueryRow(ctx, `SELECT args FROM app.river_job
 		WHERE id=$1 AND kind=$2 AND queue=$3 AND state=$4 AND attempt=$5`,
 		a.JobID, outbox.Kind, outbox.Queue, a.State, a.Attempt).Scan(&pub)
-	if err != nil || a.EventID != pub.EventID || obligation.Check(ctx, pool, a.JobID, pub) != nil {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return repair.Evidence{}, repair.ErrIneligible
+	}
+	if err != nil {
+		return repair.Evidence{}, err
+	}
+	if a.EventID != pub.EventID {
+		return repair.Evidence{}, repair.ErrIneligible
+	}
+	if err := obligation.Check(ctx, pool, a.JobID, pub); err != nil {
+		if errors.Is(err, obligation.ErrInvalid) {
+			return repair.Evidence{}, repair.ErrIneligible
+		}
+		return repair.Evidence{}, err
 	}
 	client, err := jetstream.Open(ctx, cfg.JetStream)
 	if err != nil {
@@ -127,15 +139,30 @@ func run(ctx context.Context, file string) (repair.Evidence, error) {
 
 func record(ctx context.Context, tx pgx.Tx, a approval, binding [32]byte, evidence repair.Evidence) error {
 	c, err := repair.Lock(ctx, tx, a.JobID)
-	if err != nil || a.State != c.State || a.Attempt != c.Attempt || a.EventID != c.Publication.EventID ||
-		c.Publication.Binding() != binding || obligation.Check(ctx, tx, a.JobID, c.Publication) != nil {
+	if errors.Is(err, outbox.ErrInvalid) {
 		return repair.ErrIneligible
+	}
+	if err != nil {
+		return err
+	}
+	if a.State != c.State || a.Attempt != c.Attempt || a.EventID != c.Publication.EventID ||
+		c.Publication.Binding() != binding {
+		return repair.ErrIneligible
+	}
+	if err := obligation.Check(ctx, tx, a.JobID, c.Publication); err != nil {
+		if errors.Is(err, obligation.ErrInvalid) {
+			return repair.ErrIneligible
+		}
+		return err
 	}
 	var blocked bool
 	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM app.publication_repair
 		WHERE job_id=$1 AND (action='dispose' OR ($2 AND (accepted_seq>0 OR confirmed_metadata))))`,
 		a.JobID, a.Action == "retry").Scan(&blocked)
-	if err != nil || blocked {
+	if err != nil {
+		return err
+	}
+	if blocked {
 		return repair.ErrIneligible
 	}
 	if a.Action == "retry" {

@@ -1,0 +1,129 @@
+//go:build messaging
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"example.com/backend/internal/platform/jobs/enqueue"
+	"example.com/backend/internal/platform/outbox"
+	"example.com/backend/internal/platform/outbox/repair"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/tests/adoption/testdata/messaging/services/orders/rehearsal"
+	"example.com/backend/tests/fixtures/pgtest"
+)
+
+func TestPublicationRepairDatabaseErrors(t *testing.T) {
+	c := pgtest.Start(t)
+	c.Provision(t, "../../../..", "orders", "app,worker")
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	app, err := postgres.NewPool(ctx, "orders", c.Config("orders_app"))
+	check(t, err)
+	defer app.Close()
+	check(t, rehearsal.Save(ctx, app, uuid.NewString()))
+	admin, err := pgx.Connect(ctx, c.AdminDSN("orders"))
+	check(t, err)
+	defer admin.Close(ctx)
+	workerCfg := c.Config("orders_worker")
+	worker, err := postgres.NewWorkerPool(ctx, "orders", workerCfg)
+	check(t, err)
+	defer worker.Close()
+
+	a := approval{ID: uuid.NewString(), State: "discarded", Actor: "dispatch",
+		Action: "dispose", Reason: "exhausted", DependentOutcome: "owner accepted missing delivery"}
+	var pub outbox.PublishEventV1
+	check(t, admin.QueryRow(ctx, `UPDATE app.river_job SET state='discarded', finalized_at=now()
+		WHERE kind=$1 RETURNING id, args`, outbox.Kind).Scan(&a.JobID, &pub))
+	a.EventID = pub.EventID
+	dir := t.TempDir()
+	cfg := config{Postgres: workerCfg, Operator: a.Actor, ApprovalFile: dir + "/approval.json"}
+	raw, err := json.Marshal(cfg)
+	check(t, err)
+	check(t, os.WriteFile(dir+"/config.json", raw, 0600))
+	preflight := func(t *testing.T, a approval) error {
+		t.Helper()
+		raw, err := json.Marshal(a)
+		check(t, err)
+		check(t, os.WriteFile(cfg.ApprovalFile, raw, 0600))
+		_, err = run(ctx, dir+"/config.json")
+		return err
+	}
+	requireIneligible := func(t *testing.T, err error) {
+		t.Helper()
+		if !errors.Is(err, repair.ErrIneligible) {
+			t.Fatalf("want ineligible, got %v", err)
+		}
+	}
+	requireSQLState := func(t *testing.T, err error, code string) {
+		t.Helper()
+		pgErr, ok := errors.AsType[*pgconn.PgError](err)
+		if !ok || pgErr.Code != code || errors.Is(err, repair.ErrIneligible) {
+			t.Fatalf("want SQLSTATE %s distinct from ineligibility, got %v", code, err)
+		}
+	}
+
+	t.Run("absent job", func(t *testing.T) {
+		missing := a
+		missing.JobID++
+		requireIneligible(t, preflight(t, missing))
+		tx, err := worker.Begin(ctx)
+		check(t, err)
+		defer func() { check(t, tx.Rollback(ctx)) }()
+		requireIneligible(t, record(ctx, tx, missing, pub.Binding(), repair.Evidence{}))
+	})
+	t.Run("preflight query failures", func(t *testing.T) {
+		for _, table := range []string{"river_job", "draft_request"} {
+			t.Run(table, func(t *testing.T) {
+				_, err := admin.Exec(ctx, "ALTER TABLE app."+table+" RENAME TO unavailable")
+				check(t, err)
+				defer func() {
+					_, err := admin.Exec(ctx, "ALTER TABLE app.unavailable RENAME TO "+table)
+					check(t, err)
+				}()
+				requireSQLState(t, preflight(t, a), "42P01")
+			})
+		}
+	})
+	t.Run("conflicting job lock", func(t *testing.T) {
+		holder, err := admin.Begin(ctx)
+		check(t, err)
+		defer func() { check(t, holder.Rollback(ctx)) }()
+		_, err = holder.Exec(ctx, "SELECT id FROM app.river_job WHERE id=$1 FOR UPDATE", a.JobID)
+		check(t, err)
+		tx, err := worker.Begin(ctx)
+		check(t, err)
+		defer func() { check(t, tx.Rollback(ctx)) }()
+		requireSQLState(t, record(ctx, tx, a, pub.Binding(), repair.Evidence{}), "55P03")
+	})
+	t.Run("disposition query failure", func(t *testing.T) {
+		tx, err := admin.Begin(ctx)
+		check(t, err)
+		defer func() { check(t, tx.Rollback(ctx)) }()
+		_, err = tx.Exec(ctx, "ALTER TABLE app.publication_repair RENAME TO unavailable")
+		check(t, err)
+		requireSQLState(t, record(ctx, tx, a, pub.Binding(), repair.Evidence{}), "42P01")
+	})
+	t.Run("retry transaction closed", func(t *testing.T) {
+		tx, err := worker.Begin(ctx)
+		check(t, err)
+		locked, err := repair.Lock(ctx, tx, a.JobID)
+		check(t, err)
+		check(t, tx.Rollback(ctx))
+		client, err := enqueue.NewInserter()
+		check(t, err)
+		err = locked.Retry(ctx, client, repair.Evidence{Created: time.Now()})
+		if !errors.Is(err, pgx.ErrTxClosed) || errors.Is(err, repair.ErrIneligible) {
+			t.Fatalf("want closed transaction distinct from ineligibility, got %v", err)
+		}
+	})
+}
