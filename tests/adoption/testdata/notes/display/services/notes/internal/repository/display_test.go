@@ -273,7 +273,9 @@ func TestPreview(t *testing.T) {
 		short, stop := context.WithTimeout(ctx, 20*time.Millisecond)
 		view.Invalidate(short, 141, changed)
 		stop()
-		view.Invalidate(short, 141, changed)
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		view.Invalidate(canceled, 141, changed)
 		if len(trace.events) > 0 || witness.Get(ctx, displayKey(1, 141)).Err() != nil {
 			t.Fatal("cache work escaped its admission budget")
 		}
