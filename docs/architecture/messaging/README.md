@@ -120,3 +120,5 @@ There is no global exactly-once transaction across stores or providers. The desi
 | Unlimited MaxDeliver | Avoids the finite last delivery, still needs poison handling and expiry protection | The finite retry decision in ADR 005 is reopened |
 
 Compare the [Outbox study](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/patterns/research/transactional-outbox.md) with [Zalando's experience of replication slots and runaway WAL](https://engineering.zalando.com/posts/2025/12/contributing-to-debezium.html). The [incident.io investigation](https://incident.io/blog/intermittent-downtime) also shows how a crashing event handler can take down web traffic in a shared process. Their best-effort purge was acceptable for their workload. Required publications here must remain recoverable.
+
+<!-- load-test messaging doc -->
