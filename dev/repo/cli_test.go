@@ -426,8 +426,8 @@ func testInspect(t *testing.T, cli string) {
 		{"toolchain", runtime.Version(), strings.Repeat("x", len(runtime.Version())), "expected Go toolchain"},
 		{"os", "GOOS=linux", "GOOS=plan9", "expected a linux/amd64"},
 		{"arch", "GOARCH=amd64", "GOARCH=arm64", "expected a linux/amd64"},
-		{"cpu", "GOAMD64=v1", "GOAMD64=v2", "GOAMD64=v1"},
-		{"cgo", "CGO_ENABLED=0", "CGO_ENABLED=1", "CGO_ENABLED=0"},
+		{"cpu", "GOAMD64=v1", "GOAMD64=v2", `expected CGO_ENABLED=0 and GOAMD64=v1, got CGO_ENABLED="0" and GOAMD64="v2"`},
+		{"cgo", "CGO_ENABLED=0", "CGO_ENABLED=1", `expected CGO_ENABLED=0 and GOAMD64=v1, got CGO_ENABLED="1" and GOAMD64="v1"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := bytes.ReplaceAll(app, []byte(tc.from), []byte(tc.to))

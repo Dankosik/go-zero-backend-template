@@ -116,7 +116,8 @@ func (p platform) verify(file, module, pkg string) (result *executable, err erro
 	}
 	if p == linux {
 		if settings["CGO_ENABLED"] != "0" || settings["GOAMD64"] != "v1" {
-			return nil, errors.New("expected CGO_ENABLED=0 and GOAMD64=v1")
+			return nil, fmt.Errorf("expected CGO_ENABLED=0 and GOAMD64=v1, got CGO_ENABLED=%q and GOAMD64=%q",
+				settings["CGO_ENABLED"], settings["GOAMD64"])
 		}
 		bin, err := elf.NewFile(f)
 		if err != nil {

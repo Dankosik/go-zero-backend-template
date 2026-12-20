@@ -2,7 +2,6 @@ package main
 
 import (
 	"debug/buildinfo"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -35,17 +34,24 @@ func (s service) tools() toolset {
 	}
 }
 
+type versionMatch uint8
+
+const (
+	versionExact versionMatch = iota
+	versionPrefix
+)
+
 func verifyTools(need toolset) error {
-	if err := verifyVersion("go", "version", "go version go1.27.5 "); err != nil || need == goOnly {
+	if err := verifyVersion("go", "version", "go version go1.27.5", versionPrefix); err != nil || need == goOnly {
 		return err
 	}
 	if need >= peerTools {
-		if err := verifyVersion("buf", "--version", "1.76.0"); err != nil {
+		if err := verifyVersion("buf", "--version", "1.76.0", versionExact); err != nil {
 			return err
 		}
 	}
 	if need == rpcTools {
-		if err := verifyVersion("protoc", "--version", "libprotoc 37.0"); err != nil {
+		if err := verifyVersion("protoc", "--version", "libprotoc 37.0", versionExact); err != nil {
 			return err
 		}
 		return verifyGoTools("goctl", "protoc-gen-go", "protoc-gen-go-grpc")
@@ -53,13 +59,18 @@ func verifyTools(need toolset) error {
 	return verifyGoTools("goctl")
 }
 
-func verifyVersion(name, flag, want string) error {
+func verifyVersion(name, flag, want string, match versionMatch) error {
 	out, err := exec.Command(name, flag).Output()
 	got := strings.TrimSpace(string(out))
 	if err != nil {
 		return fmt.Errorf("require %s: %w", name, err)
 	}
-	if !(got == want || strings.HasSuffix(want, " ") && strings.HasPrefix(got, want)) {
+	matched := got == want
+	if match == versionPrefix {
+		want += " "
+		matched = strings.HasPrefix(got, want)
+	}
+	if !matched {
 		return fmt.Errorf("require %s %s, got %q (run mise install and just tools)", name, want, got)
 	}
 	return nil
@@ -80,7 +91,7 @@ func parseToolModule(data []byte) (*modfile.File, error) {
 		return nil, err
 	}
 	if mod.Module == nil || mod.Go == nil || len(mod.Replace) != 0 || len(mod.Tool) != len(toolPackages) {
-		return nil, errors.New("dev/tools/go.mod: expected four pinned tools without replacements")
+		return nil, fmt.Errorf("%s: expected %d pinned tools without replacements", toolManifest, len(toolPackages))
 	}
 	for _, pkg := range toolPackages {
 		if !slices.ContainsFunc(mod.Tool, func(t *modfile.Tool) bool { return t.Path == pkg }) {
@@ -109,41 +120,51 @@ func verifyGoTools(names ...string) error {
 	}
 	sums := strings.Split(string(data), "\n")
 	for _, name := range names {
-		path, err := exec.LookPath(name)
-		if err != nil {
-			return fmt.Errorf("require %s: %w", name, err)
-		}
-		info, err := buildinfo.ReadFile(path)
-		if err != nil {
-			return fmt.Errorf("%s: %w", name, err)
-		}
-		if info.Path != toolPackages[name] || info.GoVersion != "go"+mod.Go.Version ||
-			info.Main.Path != info.Path && info.Main.Path+"/cmd/"+name != info.Path {
-			return fmt.Errorf("%s: package or Go version differs from %s", name, toolManifest)
-		}
-		for _, dep := range append(info.Deps, &info.Main) {
-			if dep.Replace != nil || versions[dep.Path] != dep.Version ||
-				!slices.Contains(sums, dep.Path+" "+dep.Version+" "+dep.Sum) {
-				return fmt.Errorf("%s: unverified module %s %s, reinstall from dev/tools", name, dep.Path, dep.Version)
-			}
-		}
-		want := name + " " + strings.TrimPrefix(info.Main.Version, "v")
-		switch name {
-		case "goctl":
-			for _, pkg := range []string{"golang.org/x/net", "go.opentelemetry.io/otel", "go.opentelemetry.io/otel/sdk"} {
-				if !slices.ContainsFunc(info.Deps, func(d *debug.Module) bool { return d.Path == pkg }) {
-					return fmt.Errorf("goctl: missing linked module %s", pkg)
-				}
-			}
-			want = "goctl version " + strings.TrimPrefix(info.Main.Version, "v") + " "
-		case "protoc-gen-go":
-			want = name + " " + info.Main.Version
-		case "govulncheck":
-			continue
-		}
-		if err := verifyVersion(name, "--version", want); err != nil {
+		if err := verifyGoTool(name, "go"+mod.Go.Version, versions, sums); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func verifyGoTool(name, goVersion string, versions map[string]string, sums []string) error {
+	path, err := exec.LookPath(name)
+	if err != nil {
+		return fmt.Errorf("require %s: %w", name, err)
+	}
+	info, err := buildinfo.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	const mismatch = "%s: package or Go version differs from " + toolManifest
+	if want := toolPackages[name]; info.Path != want {
+		return fmt.Errorf(mismatch+", expected package %q, got %q", name, want, info.Path)
+	}
+	if info.GoVersion != goVersion {
+		return fmt.Errorf(mismatch+", expected Go version %q, got %q", name, goVersion, info.GoVersion)
+	}
+	if info.Main.Path != info.Path && info.Main.Path+"/cmd/"+name != info.Path {
+		return fmt.Errorf(mismatch+", main module %q does not match package %q", name, info.Main.Path, info.Path)
+	}
+	for _, dep := range append(info.Deps, &info.Main) {
+		if dep.Replace != nil || versions[dep.Path] != dep.Version ||
+			!slices.Contains(sums, dep.Path+" "+dep.Version+" "+dep.Sum) {
+			return fmt.Errorf("%s: unverified module %s %s, reinstall from dev/tools", name, dep.Path, dep.Version)
+		}
+	}
+	switch name {
+	case "goctl":
+		for _, pkg := range []string{"golang.org/x/net", "go.opentelemetry.io/otel", "go.opentelemetry.io/otel/sdk"} {
+			if !slices.ContainsFunc(info.Deps, func(d *debug.Module) bool { return d.Path == pkg }) {
+				return fmt.Errorf("goctl: missing linked module %s", pkg)
+			}
+		}
+		return verifyVersion(name, "--version", "goctl version "+strings.TrimPrefix(info.Main.Version, "v"), versionPrefix)
+	case "protoc-gen-go":
+		return verifyVersion(name, "--version", name+" "+info.Main.Version, versionExact)
+	case "govulncheck":
+		return nil
+	default:
+		return verifyVersion(name, "--version", name+" "+strings.TrimPrefix(info.Main.Version, "v"), versionExact)
+	}
 }

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -343,7 +344,8 @@ func checkGeneratorTools(t *testing.T, product string, files map[string]string) 
 		edits        []string
 	}{
 		{"wrongVersion", "goctl: unverified module golang.org/x/net", []string{"-require=golang.org/x/net@v0.0.0"}},
-		{"replacement", "without replacements", []string{"-replace=go.opentelemetry.io/otel=../otel"}},
+		{"replacement", "expected 4 pinned tools without replacements", []string{"-replace=go.opentelemetry.io/otel=../otel"}},
+		{"wrongGoVersion", fmt.Sprintf(`goctl: package or Go version differs from dev/tools/go.mod, expected Go version "go1.26.0", got %q`, runtime.Version()), []string{"-go=1.26.0"}},
 		{"wrongTool", "missing tool golang.org/x/vuln/cmd/govulncheck", []string{"-droptool=golang.org/x/vuln/cmd/govulncheck", "-tool=fixture.invalid/other"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -369,7 +371,7 @@ func checkGeneratorTools(t *testing.T, product string, files map[string]string) 
 			t.Fatal(err)
 		}
 		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-		reject(t, "protoc-gen-go: package or Go version differs")
+		reject(t, `protoc-gen-go: package or Go version differs from dev/tools/go.mod, expected package "google.golang.org/protobuf/cmd/protoc-gen-go", got "google.golang.org/grpc/cmd/protoc-gen-go-grpc"`)
 		if err := os.Symlink(grpc, filepath.Join(bin, "protoc-gen-go-grpc")); err != nil {
 			t.Fatal(err)
 		}
