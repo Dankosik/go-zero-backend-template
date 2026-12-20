@@ -2,11 +2,13 @@
 
 ## Product principles
 
-**Solve common microservice problems once so teams can launch products faster.** Build a toolkit of tested, ready-to-use reference implementations. Keep useful patterns available even when individual products omit them.
+**Production first, agent-assisted development.** Start with a real user action and the server behavior it requires. Measure success by how quickly someone can use the deployed product.
 
-Developers should be able to select a capability, configure it and write business logic. Share implementations and generate service-specific wiring. A simplification fails if each service must rebuild the same infrastructure.
+AI agents can wire packages and edit configuration. Solve recurring engineering problems once in tested, reusable server components. Keep business decisions in each service and useful patterns available to other products.
 
-Read the [product vision](docs/vision.md) when explaining the project or deciding its scope or architecture. Use plain terms in the user’s language. Show what a developer can build, what the toolkit handles, what they still own and what remains planned.
+Exercise the same server code in development and production. Add a CLI, generator or abstraction only for a demonstrated benefit over direct integration with existing tools. A test fixture is never the product deliverable.
+
+Read the [product vision](docs/vision.md) when explaining the project or deciding its scope or architecture. Use plain terms in the user’s language. Distinguish what users can do today from what is planned.
 
 ## Repository rules
 

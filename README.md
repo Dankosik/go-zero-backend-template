@@ -1,6 +1,6 @@
 # Go Zero Backend Template
 
-Build Go backends with go-zero and tested implementations of common microservice patterns. Choose what each service needs and generate the wiring. Services share packages in one Go module and keep their own data and release schedules.
+Build Go backends with go-zero and tested implementations of common microservice patterns. Start with what a user needs to do. AI agents can assemble services from shared packages in one Go module. Each service owns its data, business rules and release schedule.
 
 **New here?** Read the [product vision](docs/vision.md) to see how a team could build invitations, then reuse the same components for bookings. See the [roadmap](docs/roadmap.md#current-state) for what has been demonstrated. To try the code, [run a request](#first-request) or [create a clean product](#create-a-product).
 
@@ -152,4 +152,4 @@ Selecting [Outbox](internal/platform/outbox/README.md) should bring the migratio
 
 ## Next milestone
 
-The [next milestone](docs/roadmap.md#delivery-order) is a working invitation flow. An administrator signs in, invites a colleague and sees the email in a local mailbox. A second product will reuse the same components to confirm a booking. The [Messaging release gates](tests/messaging-release.md) remain open.
+The [next milestone](docs/roadmap.md#delivery-order) is a working invitation flow. An administrator signs in through the product, creates an invitation and can retrieve it after a lost reply. The next step is delivery through a mail provider, followed by reuse in a booking product. The [Messaging release gates](tests/messaging-release.md) remain open.
