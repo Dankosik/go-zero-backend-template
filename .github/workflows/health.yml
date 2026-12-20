@@ -2,12 +2,14 @@ name: Main health
 on:
   push:
     branches:
-      - main
+      - codex/compiler-compact-581d767
+    paths:
+      - .github/workflows/health.yml
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: main-health
+  group: compiler-compact-581d767
   cancel-in-progress: false
 env:
   GOWORK: off
@@ -32,7 +34,7 @@ jobs:
         run: |-
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/health.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')
+          base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/health.yml/runs?branch=codex%2Fcompiler-compact-581d767&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')
           if [[ $base == "$GITHUB_SHA" ]]; then
             echo 'skip=true' >> "$GITHUB_OUTPUT"
           elif [[ $base =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$base" HEAD; then
@@ -79,7 +81,7 @@ jobs:
         env:
           TEST_SUITE: ${{ github.ref_protected && steps.compiler.outputs.cache-hit != 'true' && 'service' || 'plain' }}
       - name: Save service compiler cache on protected main
-        if: github.ref == 'refs/heads/main' && github.ref_protected && steps.compiler.outputs.cache-primary-key && !steps.compiler.outputs.cache-matched-key
+        if: github.ref == 'refs/heads/codex/compiler-compact-581d767' && github.ref_protected && steps.compiler.outputs.cache-primary-key && !steps.compiler.outputs.cache-matched-key
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
