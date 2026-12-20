@@ -14,6 +14,8 @@ Run the [developer checks](../docs/development/README.md) on a clean checkout. [
 
 ## Reproduce a failure
 
+For a focused Dockerfile change, repeat `just verify-change "$BASE_SHA"` with `TMPDIR` set to an absolute symlink to a new temporary directory. Check all three reference images and the generated worker for scans and successful container probes. With the same Skopeo policy, a byte-identical copy in a sibling directory must still be rejected.
+
 For Docker changes compare identical build-instruction, runtime label, Compose, RPC configuration and mixed generator/build patches. Check the requested and actual IDs in each batch. For mounted inputs require no registry or release receipt. For build changes require scans of the built images. On a generator plus Dockerfile change require independent adoption as well.
 
 Try a wrong entrypoint, UID zero, a missing CA bundle, mismatched peer port, absent smoke case, stalled worker, failed scanner and refused drain. Each must block the relevant check. Verify the builder, local tags and test containers are cleaned up after an interruption. Repeat on an empty cache. Record cache transfer, build, scan wait and smoke time separately. Overlapping database preparation does not add its entire duration to elapsed time.

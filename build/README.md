@@ -26,6 +26,8 @@ The runtime adds one root-owned executable at `/app` with mode 0555 to Distroles
 
 ## Verification
 
+Resolve each group's output directory to its physical path before preparing the plan, Bake output and Skopeo policy. This also applies to an independent worker under a symlinked temporary directory. If Skopeo rejects that input, compare the policy scope with the physical layout path and retry in a fresh directory. Keep the default rejection and the separate scope for each group.
+
 Run `just verify-images` from a clean checkout on an isolated Linux amd64 runner with a local Docker socket, Docker Engine 28 or later, Buildx, Compose, curl, Skopeo and the repository security tools. Local cross-platform runs require Linux amd64 emulation, `sort -z` and `sha256sum`. They provide development feedback. Native Linux amd64 CI is required for release evidence.
 
 The driver requires an assigned run directory and plan. It uses `contexts DEST linux/amd64 --plan FILE` to compare the saved plan with the complete current inventory. Focused checks use `--focus FILE` for an ordered subset including all declared peers. Both modes reject stale records, unknown or duplicate IDs and missing peers before Bake. On a mismatch, check the selected checkout and repeat verification with a fresh plan.

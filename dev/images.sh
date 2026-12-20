@@ -226,8 +226,9 @@ inspect_image() {
 }
 
 check_group() {
-    local out=$1 start target probe=verify
+    local out start target probe=verify
     local module revision epoch checkout
+    out=$(cd "$1" && pwd -P)
     module=$(go list -m -f '{{.Path}}')
     revision=$(git rev-parse HEAD)
     epoch=$(git log -1 --format=%ct)
@@ -323,7 +324,6 @@ case "$mode" in
     verify|check|runtime)
         [[ $mode != verify || $# == 2 ]] || die 'unexpected verification arguments'
         [[ ${2:-} == /* && -d $2 ]] || die 'expected a new absolute run directory'
-        out=$(cd "$2" && pwd -P)
         platform=linux/amd64
         if [[ $(uname -sm) != 'Linux x86_64' || $(docker version --format '{{.Server.Os}}/{{.Server.Arch}}') != "$platform" ]]; then
             echo 'images: cross-platform run for local evidence only, native Linux amd64 CI required' >&2
@@ -334,9 +334,9 @@ case "$mode" in
         fi
         start_builder
         if [[ $mode == verify ]]; then
-            check_group "$out" --plan
+            check_group "$2" --plan
         else
-            check_group "$out" --focus
+            check_group "$2" --focus
         fi
         if [[ -n ${3:-} ]]; then
             cd "$3"
