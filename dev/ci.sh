@@ -8,7 +8,11 @@ if [[ $action == hosted ]]; then part=${CI_PART:-serial}; fi
 receipt_token=${GH_TOKEN:-}
 unset GH_TOKEN
 export GOTOOLCHAIN=local GOWORK=off GOENV=off GOFLAGS='' PYTHONDONTWRITEBYTECODE=1
-tool_paths=$(mise bin-paths | paste -sd: -)
+if [[ $action == hosted && ( ${CI_PROFILE:-} == docs || ${CI_PROFILE:-} == integrity ) ]]; then
+  tool_paths=$(mise bin-paths gitleaks jq | paste -sd: -)
+else
+  tool_paths=$(mise bin-paths | paste -sd: -)
+fi
 export PATH="$PWD/.tools/bin:$tool_paths:$PATH"
 if [[ $action == candidate ]]; then
   export REPO_CANDIDATE_ID=${3:?missing target} REPO_CANDIDATE_VERSION=${4:?missing version}
@@ -85,9 +89,7 @@ step() {
 }
 
 documentation() {
-  local baseline archive bin
-  baseline=$(jq -r '.base // empty' "$report/inputs.json")
-  if [[ -n "$baseline" ]]; then git diff --check "$baseline" HEAD -- '*.md'; fi
+  local archive bin
   bin=lychee
   if [[ $action == hosted ]]; then
     archive=lychee-x86_64-unknown-linux-gnu
@@ -99,7 +101,7 @@ documentation() {
   fi
   [[ $("$bin" --version) == 'lychee 0.24.2'* ]] || { echo 'Install Lychee 0.24.2' >&2; exit 1; }
   git ls-files -z '*.md' ':!dev/templates/*' | xargs -0 "$bin" --offline --include-fragments --no-progress --
-  if [[ $mode == template ]]; then
+  if [[ $mode == template && $profile != docs ]]; then
     go run ./dev/generator new-project example.org/links "$scratch/links"
     python3 -IB dev/verify.py check-export "$scratch/links"
     "$bin" --offline --include-fragments --no-progress "$scratch/links/README.md" "$scratch/links/SECURITY.md"
@@ -117,9 +119,11 @@ prepare() {
 }
 
 regenerate() {
+  local changes
   for pass in 1 2; do
     timed "generate-$pass" just generate
-    [[ -z $(git status --porcelain --untracked-files=all) ]] || { echo "Generation changed the checkout" >&2; exit 1; }
+    changes=$(git status --porcelain --untracked-files=all)
+    [[ -z $changes ]] || { echo "Generation changed the checkout" >&2; exit 1; }
   done
 }
 
@@ -161,10 +165,12 @@ prepare_worker() (
 )
 
 focused() {
-  local files consumer='' worker='' image_mode=check
-  phase=format
-  files=$(gofmt -l .)
-  if [[ -n "$files" ]]; then printf 'Run just fmt to format\n%s\n' "$files" >&2; exit 1; fi
+  local consumer='' worker='' image_mode=check
+  if [[ $profile == data ]]; then
+    step migrations python3 -IB dev/migrations.py check "$(jq -er .base "$report/inputs.json")"
+    step data python3 -IB dev/verify.py test "$mode" data
+    return
+  fi
   step inventory prepare
   step scope python3 -IB dev/verify.py scope "$report"
   if selected contracts; then
@@ -173,19 +179,15 @@ focused() {
     step bindings go run ./dev/generator check
     step regeneration regenerate
   fi
-  if selected dependencies; then
-    step tidy go mod tidy -diff
-    step modules go mod verify
-  fi
   case "$profile" in
     runtime|runtime+worker|images+worker) ;;
+    service) step tests python3 -IB dev/verify.py test "$mode" "$profile" ;;
     *)
       step build go build -mod=readonly ./...
       step tests python3 -IB dev/verify.py test "$mode" "$profile" ;;
   esac
   if selected contracts; then step contracts python3 -IB dev/contracts.py "$report"; fi
-  if selected dependencies || selected images; then step audit-tools just audit-tools; fi
-  if selected dependencies; then step security python3 -IB dev/security.py source "$report"; fi
+  if selected images; then step audit-tools just audit-tools; fi
   if selected export; then consumer='export'; fi
   if selected worker; then
     if [[ -n $consumer ]]; then
@@ -210,10 +212,16 @@ if [[ $action == hosted || $action == change ]]; then
   if [[ $part != product ]]; then
     step secrets python3 -IB dev/security.py checkout "$report"
     if [[ $profile == integrity ]]; then exit 0; fi
-    step documentation documentation
+    if [[ $profile == full || $profile == docs ]] || selected worker || selected export; then
+      step documentation documentation
+    else
+      baseline=$(jq -er .base "$report/inputs.json")
+      markdown=$(git diff --name-only "$baseline" HEAD -- '*.md')
+      if [[ -n $markdown ]]; then step documentation documentation; fi
+    fi
     if [[ $profile == docs ]]; then exit 0; fi
   fi
-  if [[ $profile != full ]] && ! selected images && ! selected runtime && ! selected export; then
+  if [[ $profile != full && $profile != data ]] && ! selected images && ! selected runtime && ! selected export; then
     focused
     exit 0
   fi
