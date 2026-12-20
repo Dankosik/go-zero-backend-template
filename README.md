@@ -153,3 +153,5 @@ There are two outputs at different stages.
 ## Next milestone
 
 Close the [Messaging release gates](tests/messaging-release.md) before relying on the profile in a deployment.
+
+<!-- load-test readme marker -->
