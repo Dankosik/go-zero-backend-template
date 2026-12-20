@@ -77,6 +77,23 @@ class ContractHistory(unittest.TestCase):
         self.commit()
         self.check(second, "Restore migration history and its tool")
 
+    def test_template_keeps_service_migrations_immutable(self):
+        write("dev/policy/mode", "template\n")
+        migration = Path("services/web/migrations/00001_initial.sql")
+        fixture = Path("tests/adoption/testdata/shop/services/web/migrations/00001_initial.sql")
+        for path in (migration, fixture):
+            write(path, "-- +goose Up\nSELECT 1;\n")
+        git("add", "tests")
+        base = self.commit()
+        for path in (migration, fixture):
+            write(path, "-- +goose Up\nSELECT 2;\n")
+        git("add", "tests")
+        self.commit()
+        result = subprocess.run([sys.executable, "-IB", GATE.with_name("migrations.py"), "check", base],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stderr.strip(), "services/web: applied migration inputs changed")
+
     def test_retained_examples(self):
         first = self.commit()
         self.assertEqual(self.check(None)["jobs"]["status"], "not_applicable")

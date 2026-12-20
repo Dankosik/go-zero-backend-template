@@ -118,7 +118,10 @@ def sources(commit):
 def check(base):
     old, new = sources(base), sources("HEAD")
     for owner, files in old.items():
-        require(new.get(owner, [])[:len(files)] == files, f"{owner}: applied migration inputs changed")
+        if owner.startswith(FIXTURE):
+            require(owner in new, f"{owner}: missing fixture migrations")
+        else:
+            require(new.get(owner, [])[:len(files)] == files, f"{owner}: applied migration inputs changed")
     tool = squawk() if new else None
     for owner, files in new.items():
         for entry in files:
