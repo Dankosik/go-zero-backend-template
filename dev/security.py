@@ -355,11 +355,17 @@ def inventory(report, folder, reference, binary):
     native = folder / "inventory.syft.json"
     spdx = folder / "sbom.spdx.json"
     env = dict(SYFT_REGISTRY_INSECURE_USE_HTTP="true", SYFT_CHECK_FOR_APP_UPDATE="false",
+               SYFT_GOLANG_LOCAL_MOD_CACHE_DIR="/nonexistent/go/pkg/mod",
+               SYFT_JAVA_MAVEN_LOCAL_REPOSITORY_DIR="/nonexistent/.m2/repository",
                SYFT_GOLANG_CAPTURE_SYMBOLS="all", SYFT_FORMAT_PRETTY="true")
     command("syft", "scan", "--from", "registry", reference, "-o", "syft-json=" + str(native),
             "-o", "spdx-json=" + str(spdx), env=env)
     data = read(native)
     metadata = data["source"]["metadata"]
+    packages = data["descriptor"]["configuration"]["packages"]
+    require(packages["golang"]["local-mod-cache-dir"] == env["SYFT_GOLANG_LOCAL_MOD_CACHE_DIR"]
+            and packages["java-archive"]["maven-localrepository-dir"] == env["SYFT_JAVA_MAVEN_LOCAL_REPOSITORY_DIR"],
+            "Syft recorded machine-specific cache paths")
     require(data["descriptor"]["name"] == "syft"
             and data["descriptor"]["version"] == report["versions"]["syft"]
             and data["source"]["type"] == "image" and metadata["userInput"] == reference

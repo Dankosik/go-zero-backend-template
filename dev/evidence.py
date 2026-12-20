@@ -369,6 +369,10 @@ def verify_inputs(folder, files, action):
             require(files[path] == "sha256:" + value, f"{path}: corrupt blob")
             payload.add(path)
         syft = read(directory / "inventory.syft.json")
+        catalog = syft["descriptor"]["configuration"]["packages"]
+        require(catalog["golang"]["local-mod-cache-dir"] == "/nonexistent/go/pkg/mod"
+                and catalog["java-archive"]["maven-localrepository-dir"] == "/nonexistent/.m2/repository",
+                f"{key}: machine-specific inventory paths")
         packages = read(directory / "sbom.spdx.json")["packages"]
         require(attested == provenance and
                 files[prefix + "inventory.syft.json"] == scan["inventory"] and

@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -172,7 +173,13 @@ func (p *Preview) lookup(ctx context.Context, key string, id int64) (hit *displa
 		displayEvent(ctx, start, "cache_miss")
 		return nil, true
 	case err != nil:
-		displayEvent(ctx, start, "cache_error")
+		outcome := "cache_error"
+		if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+			outcome = "cache_tls"
+		} else if redis.HasErrorPrefix(err, "WRONGPASS") || redis.HasErrorPrefix(err, "NOAUTH") || redis.HasErrorPrefix(err, "NOPERM") {
+			outcome = "cache_auth"
+		}
+		displayEvent(ctx, start, outcome)
 		return nil, false
 	case n == 0:
 		displayEvent(ctx, start, "cache_empty")

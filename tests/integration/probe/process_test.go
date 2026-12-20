@@ -90,6 +90,38 @@ func TestEngineRestored(t *testing.T) {
 	request(t.Context(), replica, "/v1/notes/get", item(201)).expect(t, 200, `{"title":"reconnected","revision":2}`)
 }
 
+func TestCurrentCredentials(t *testing.T) {
+	awaitReady(t, api)
+	request(t.Context(), api, "/v1/notes/get", item(208)).expect(t, 200, representation(208))
+}
+
+func TestStaleRoots(t *testing.T) {
+	ctx := t.Context()
+	request(ctx, api, "/livez", "").expect(t, 200, "")
+	request(ctx, api, "/readyz", "").expect(t, 503, "unavailable")
+	request(ctx, api, display, item(210)).expect(t, 503, "unavailable")
+	request(ctx, api, "/livez", "").expect(t, 200, "")
+}
+
+func TestStaleACL(t *testing.T) {
+	ctx := t.Context()
+	op := operator(t)
+	awaitReady(t, api)
+	checkACL(t, op)
+	request(ctx, api, display, item(209)).expect(t, 200, representation(209))
+	request(ctx, api, "/readyz", "").expect(t, 200, "")
+	if count, err := op.Exists(ctx, key(209)).Result(); err != nil || count != 0 {
+		t.Fatal("old cache login filled an application key")
+	}
+	denied, err := op.Do(ctx, "ACL", "LOG", 10).Slice()
+	if err != nil || len(denied) == 0 {
+		t.Fatal("cache fallback lacked a rejected login")
+	}
+	if op.Do(ctx, "ACL", "LOG", "RESET").Err() != nil {
+		t.Fatal("cannot clear expected cache login failure")
+	}
+}
+
 func TestNewLogins(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
