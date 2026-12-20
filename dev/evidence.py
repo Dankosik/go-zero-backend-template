@@ -277,6 +277,13 @@ def verify_inputs(folder, files, action):
         image = records[key]
         smoke = read(directory / "smoke.json")
         scan = read(directory / "security.json")
+        if target.get("postgres"):
+            require(image["migration_manifest"] == smoke["migration_manifest"] and
+                    re.fullmatch(SCHEMA["$defs"]["digest"]["pattern"], image["migration_manifest"]),
+                    f"{key}: migration smoke identity mismatch")
+        else:
+            require("migration_manifest" not in image and "migration_manifest" not in smoke,
+                    f"{key}: unexpected migration identity")
         probes = ["startup-refusals", "runtime-inspection", "healthy"]
         for component, check in (("postgres", "postgres-migration"), ("cache", "valkey-acl")):
             if any(targets[item].get(component) for item in [key, *peers]):
@@ -328,6 +335,7 @@ def verify_inputs(folder, files, action):
             manifest = read(folder / package / "manifest.json")
             migrations = compatibility["migrations"]
             require(migrations["status"] == "pass" and manifest["binary"] == migration_digest and
+                    files[package + "manifest.json"] == image["migration_manifest"] and
                     manifest == dict(owner=owner, target=key, revision=tested, image=image["digest"],
                                      binary=files[package + "migrate"], check=files[package + schema + "/verify.sql"],
                                      files=migrations["owners"][schema]),

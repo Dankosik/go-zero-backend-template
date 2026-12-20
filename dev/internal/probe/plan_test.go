@@ -38,13 +38,14 @@ type image struct {
 
 type evidence struct {
 	image
-	Platform   string   `json:"platform"`
-	ConfigHash string   `json:"config_sha256"`
-	Exit       int      `json:"exit"`
-	UID        int      `json:"uid"`
-	GID        int      `json:"gid"`
-	Checks     []string `json:"checks"`
-	Peers      []image  `json:"peers"`
+	Platform          string   `json:"platform"`
+	ConfigHash        string   `json:"config_sha256"`
+	Exit              int      `json:"exit"`
+	UID               int      `json:"uid"`
+	GID               int      `json:"gid"`
+	Checks            []string `json:"checks"`
+	Peers             []image  `json:"peers"`
+	MigrationManifest string   `json:"migration_manifest,omitzero"`
 }
 
 type process struct {
@@ -54,6 +55,7 @@ type process struct {
 	Postgres, Cache                                   bool
 	Secrets                                           map[string]string `json:"-"`
 	Migration                                         string            `json:"-"`
+	MigrationManifest                                 string            `json:"-"`
 }
 
 type group struct {
@@ -124,12 +126,13 @@ func resolve(t *testing.T, dir string, ref string, role target) process {
 	p := process{image: image{ID: id, Ref: ref}, Kind: role.Kind, Postgres: role.Postgres, Cache: role.Cache}
 	if dir != "" {
 		var record struct {
-			ID         string `json:"id"`
-			Digest     string `json:"digest"`
-			Manifest   string `json:"manifest"`
-			Repository string `json:"repository"`
-			Config     string `json:"config"`
-			Platform   string `json:"platform"`
+			ID                string `json:"id"`
+			Digest            string `json:"digest"`
+			Manifest          string `json:"manifest"`
+			Repository        string `json:"repository"`
+			Config            string `json:"config"`
+			Platform          string `json:"platform"`
+			MigrationManifest string `json:"migration_manifest"`
 		}
 		require(t, json.Unmarshal(read(t, filepath.Join(dir, "images", id, "image.json")), &record))
 		if record.ID != id || record.Platform != "linux/amd64" || record.Repository == "" || strings.HasPrefix(ref, "-") ||
@@ -139,7 +142,13 @@ func resolve(t *testing.T, dir string, ref string, role target) process {
 		}
 		p.Digest, p.Config = record.Digest, record.Config
 		if p.Postgres {
+			if !validDigest.MatchString(record.MigrationManifest) {
+				t.Fatal("expected the packaged migration manifest digest")
+			}
+			p.MigrationManifest = record.MigrationManifest
 			p.Migration = filepath.Join(dir, "images", id, "migration")
+		} else if record.MigrationManifest != "" {
+			t.Fatal("unexpected migration manifest on a command without PostgreSQL")
 		}
 	} else if !validDigest.MatchString(ref) {
 		t.Fatalf("%s requires a local image ID", id)

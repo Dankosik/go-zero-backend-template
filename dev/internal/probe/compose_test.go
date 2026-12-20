@@ -68,7 +68,7 @@ func (g group) up(t *testing.T) string {
 		app.Entrypoint != nil || app.Command != nil || app.User != "" {
 		t.Fatal("unexpected Compose configuration")
 	}
-	t.Logf("%s uses %s", g.App.ID, g.App.File)
+	t.Logf("%s configuration sha256=%s", g.App.ID, g.App.Hash)
 	g.compose(t, "up", "--detach", "--no-build", "--pull", "never", "app")
 	id := g.appID(t)
 	g.inspect(t, id, g.App, "none")
@@ -141,7 +141,7 @@ func (g group) peerNetwork(appID string) string {
 
 func (g group) launch(t *testing.T, p process, network, role string) string {
 	t.Helper()
-	t.Logf("%s uses %s", p.ID, p.File)
+	t.Logf("%s configuration sha256=%s", p.ID, p.Hash)
 	args := append(g.args(network), "-d", "--label", "dev.smoke.role="+role, "--mount", mount(p.File, configPath))
 	for destination, source := range p.Secrets {
 		args = append(args, "--mount", mount(source, destination))

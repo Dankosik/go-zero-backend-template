@@ -110,6 +110,9 @@ func (g group) provision(t *testing.T, pg, root, owner string, p *process) {
 	} else {
 		revision := run(t, exec.CommandContext(t.Context(), "git", "rev-parse", "HEAD"))
 		manifest := fmt.Sprintf("sha256:%x", sha256.Sum256(read(t, filepath.Join(p.Migration, "manifest.json"))))
+		if manifest != p.MigrationManifest {
+			t.Fatal("migration manifest changed after packaging")
+		}
 		args = append(args, "--workdir", "/release", "--entrypoint", "/release/migrate", "--mount", mount(p.Migration, "/release"), p.Ref, owner, "--release", revision, p.Digest, manifest)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)

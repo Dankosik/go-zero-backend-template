@@ -42,8 +42,8 @@ func request(ctx context.Context, address, path, body string) reply {
 	if err != nil {
 		return reply{err: err}
 	}
-	defer r.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(r.Body, 8192))
+	err = errors.Join(err, r.Body.Close())
 	if bytes.Contains(data, []byte(probe.Marker)) || strings.Contains(fmt.Sprint(r.Header, r.Trailer), probe.Marker) {
 		return reply{err: errors.New("sensitive marker in response")}
 	}

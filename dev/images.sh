@@ -157,7 +157,7 @@ blob_path() {
 
 candidate_image() {
     local id=$1 dir="$out/images/$1" repo="$endpoint/$run/$1"
-    local digest index manifest config attestation provenance
+    local digest index manifest config attestation provenance migration
     digest=$(jq -er --arg tag "$repo:candidate" '.[] | select(.["image.name"] == $tag) | .["containerimage.digest"]' "$tmp/build.json")
     index=$(blob_path "$dir" "$digest")
     printf '%s  %s\n' "${digest#*:}" "$index" | sha256sum -c -
@@ -184,7 +184,10 @@ candidate_image() {
     ' "$(blob_path "$dir" "$config")" > "$dir/image.json"
     set_ref "$id" "$repo@$manifest"
     if jq -e --arg id "$id" '.targets[] | select(.id==$id and .postgres==true)' "$plan" >/dev/null; then
-        python3 -IB dev/migrations.py package "$id" "$digest" "$dir/migration"
+        migration=$(python3 -IB dev/migrations.py package "$id" "$digest" "$dir/migration")
+        [[ $migration =~ ^sha256:[a-f0-9]{64}$ ]] || die "missing migration manifest for $id"
+        jq --arg hash "$migration" '.migration_manifest=$hash' "$dir/image.json" > "$dir/image.tmp"
+        mv "$dir/image.tmp" "$dir/image.json"
     fi
 }
 

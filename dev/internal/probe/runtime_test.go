@@ -4,6 +4,7 @@ package probe_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -75,6 +76,8 @@ func (g group) probe(t *testing.T, bin, id, mode string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "docker", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	cmd.Stdin = strings.NewReader(logs)
 	stdout, err := cmd.StdoutPipe()
 	require(t, err)
@@ -90,6 +93,9 @@ func (g group) probe(t *testing.T, bin, id, mode string) {
 	lines := bufio.NewScanner(stdout)
 	for lines.Scan() {
 		line := lines.Text()
+		if strings.Contains(line, probe.Marker) {
+			t.Error("sensitive marker in smoke probe output")
+		}
 		switch {
 		case line == "SMOKE_TERM":
 			if mode != "drain" || term {
@@ -110,6 +116,9 @@ func (g group) probe(t *testing.T, bin, id, mode string) {
 	}
 	require(t, lines.Err())
 	err = cmd.Wait()
+	if bytes.Contains(stderr.Bytes(), []byte(probe.Marker)) {
+		t.Error("sensitive marker in smoke probe stderr")
+	}
 	if err != nil || term != (mode == "drain") || !pass {
 		t.Fatalf("%s %s probe failed during %s (%v, TERM=%t, passed=%t)", g.App.ID, mode, phase, err, term, pass)
 	}
@@ -174,7 +183,8 @@ func (g group) verify(t *testing.T) evidence {
 	stores := g.stores(t)
 	app := g.up(t)
 	result := evidence{image: g.App.image, Platform: g.App.Platform, UID: 65532, GID: 65532, ConfigHash: g.App.Hash,
-		Checks: append([]string{"startup-refusals", "runtime-inspection", "healthy"}, stores...)}
+		MigrationManifest: g.App.MigrationManifest,
+		Checks:            append([]string{"startup-refusals", "runtime-inspection", "healthy"}, stores...)}
 	if g.Peer != nil {
 		peer := g.startPeer(t, app)
 		g.probe(t, bin, app, "healthy")

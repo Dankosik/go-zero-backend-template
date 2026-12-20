@@ -409,9 +409,16 @@ def record_tests(mode, stage):
     if mode == "template" or selected.get("postgres") == "true":
         required.update({(root + "/dev/migrate", "TestMigrationInput"),
                          (root + "/dev/migrate", "TestMigrationVersions")})
+        required.update((root + "/internal/platform/postgres", name) for name in (
+            "TestNewPoolUsesOnlyTheConfiguredApplicationSession", "TestNewMigrationDBRequiresOneMigratorSession",
+            "TestConstructorsRequireTheSelectedOwnerAndRole", "TestConstructorsRequireLiveBoundedContext",
+            "TestConstructorsRejectInvalidTargets", "TestConstructorsRejectInvalidFiles",
+            "TestConstructorsRejectAmbientPostgresSettings"))
     if mode == "template" or selected.get("cache") == "true":
-        required.update({(root + "/internal/platform/redis", "TestNewClientPinsAddressCredentialsAndTrust"),
-                         (root + "/internal/platform/redis", "TestNewClientBoundsEachPoolIndependently")})
+        required.update((root + "/internal/platform/redis", name) for name in (
+            "TestNewClientPinsAddressCredentialsAndTrust", "TestNewClientBoundsEachPoolIndependently",
+            "TestNewClientUsesOneBoundedAttempt", "TestNewClientRejectsInvalidTargets",
+            "TestNewClientRequiresExternalCAAndSingleLinePassword"))
     focused = stage.split("+")
     require(stage in ("plain", "source") or set(focused) <= {
         "service", "race", "contracts", "adoption", "export", "images", "worker", "dependencies"
