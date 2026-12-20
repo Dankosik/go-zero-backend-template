@@ -14,6 +14,8 @@ Six conditions govern release. Retain unresolved obligations, qualify every main
 
 ## Alternatives and consequences
 
+An operator can close a recovered transition only with matching evidence for its required continuation. If cleanup removed the River job, keep the case unresolved until the owner can establish the outcome. A retained mismatch is a conflict. An unavailable database or a failed lock requires a separate diagnosis before another repair attempt.
+
 The [Transactional Outbox study](../patterns/research/transactional-outbox.md) compares polling and log-based relays under the same outage and explains why a relay can resend an event the broker already accepted.
 
 The [disposable checks](../technology.md#disposable-probes) observed recovery after a relay process died following publication and one local effect after omitted ACK. Watermill's SQL forwarding also recovered but waited behind an older open transaction. A dedicated relay adds leasing and cleanup. CDC adds replication and sink repair. Choose either when required sequencing, independent archival or an existing replication platform changes the trade-off.

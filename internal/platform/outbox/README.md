@@ -24,4 +24,6 @@ Do not routinely cancel required publications. A discarded or cancelled job can 
 
 Under the owner transaction use `repair.Lock` to recheck the same exhausted job. Revalidate the decision, previous dispositions, operator approval and any prior confirmation under the lock. For an eligible retry, call the locked case's `Retry` on the same transaction and save the authorization and evidence before committing. For disposition, record affected dependents and keep the original job. A lost commit reply requires inspection of the decision journal before another intervention. Keep the approved reader and worker registry deployed until every retained obligation can be resolved.
 
+`repair.ErrIneligible` indicates a missing eligible job or a failed eligibility condition. A failed query, lock timeout or transaction error retains its cause for the caller. Roll back failed work and inspect the decision journal before a new attempt. Keep database diagnostics out of the public command output.
+
 The [disposable rehearsal](../../../tests/compatibility/jobs/README.md) includes the Orders decision journal and one-shot repair command. Production access control, archival and approval policy remain with the owner.

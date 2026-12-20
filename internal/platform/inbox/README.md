@@ -6,6 +6,8 @@
 
 ## Local transaction
 
+Run [CheckPermissions](ready.go) under the worker login before starting pulls. It checks read and insert access to both tables and the two column updates used by the quarantine upsert. Check service-owned effects and follow-ups separately under the same startup deadline. If the check fails, restore access before consuming another delivery attempt.
+
 Use the [schema](schema.sql) in the owner's ordered migration history. Replace `__OWNER__` with that service's name and keep the committed migration immutable. The subscriber binds a pre-provisioned durable with `jetstream.Client.Bind` and passes it to [Run](subscriber.go). Supply a stable logical name shared by every replica and a stream generation agreed with the recovery operator.
 
 1. Call [Process](process.go) once per delivery. In its callback validate the trusted subject, producer binding and payload before business work. Return `ErrInvalid` or `ErrIncompatible` for permanently malformed data or unsupported contracts.
