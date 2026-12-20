@@ -66,7 +66,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'dev/tools/goctl/*.in', 'dev/tools.sh', 'mise.lock') }}
+          key: go-plain-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'dev/tools/goctl/*.in', 'dev/tools.sh', 'mise.lock') }}
       - name: Build and run all named ordinary tests
         shell: bash
         run: |-
@@ -76,3 +76,9 @@ jobs:
           go build -mod=readonly ./...
           python3 -IB dev/verify.py test template plain
         if: steps.range.outputs.skip != 'true'
+      - name: Save ordinary Go build cache on protected main
+        if: github.ref == 'refs/heads/main' && github.ref_protected && steps.compiler.outputs.cache-primary-key && !steps.compiler.outputs.cache-matched-key
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.compiler.outputs.cache-primary-key }}
