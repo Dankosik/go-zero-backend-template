@@ -27,19 +27,28 @@ func TestAttemptCorrelation(t *testing.T) {
 	ctx, cancel := context.WithDeadline(t.Context(), deadline)
 	send, first := StartAttempt(ctx, "publish", parent, false)
 	first.End()
-	_, delivery := StartAttempt(t.Context(), "receive", Traceparent(send), false)
+	message := Message{Header: map[string][]string{"TraceParent": {Traceparent(send)}}}
+	_, delivery := message.StartAttempt(t.Context(), "receive", false)
 	delivery.End()
-	_, retry := StartAttempt(send, "retry", parent, true)
+	message.Header["TraceParent"] = []string{parent}
+	_, retry := message.StartAttempt(send, "retry", true)
 	retry.End()
-	_, invalid := StartAttempt(send, "invalid", "00-00000000000000000000000000000000-ab426f9f223a4044-01", false)
-	invalid.End()
+	for _, message := range []Message{
+		{},
+		{Header: map[string][]string{"traceparent": {"00-00000000000000000000000000000000-ab426f9f223a4044-01"}}},
+		{Header: map[string][]string{"traceparent": {parent, parent}}},
+		{Header: map[string][]string{"traceparent": {parent}, "TraceParent": {parent}}},
+	} {
+		_, invalid := message.StartAttempt(send, "invalid", false)
+		invalid.End()
+	}
 	cancel()
 	if got, ok := send.Deadline(); !ok || !got.Equal(deadline) || send.Err() != context.Canceled {
 		t.Fatal("remote parent lost the caller's deadline or cancellation")
 	}
 
 	spans := recorder.Ended()
-	if len(spans) != 5 {
+	if len(spans) != 8 {
 		t.Fatalf("got %d spans", len(spans))
 	}
 	for i := 1; i <= 2; i++ {
@@ -53,7 +62,9 @@ func TestAttemptCorrelation(t *testing.T) {
 		len(links) != 1 || links[0].SpanContext.SpanID() != request.SpanContext().SpanID() {
 		t.Fatal("retry must start a new trace linked to the original decision")
 	}
-	if spans[4].Parent().IsValid() || len(spans[4].Links()) != 0 {
-		t.Fatal("malformed remote context inherited local work")
+	for _, span := range spans[4:] {
+		if span.Parent().IsValid() || len(span.Links()) != 0 {
+			t.Fatal("missing or malformed remote context inherited local work")
+		}
 	}
 }

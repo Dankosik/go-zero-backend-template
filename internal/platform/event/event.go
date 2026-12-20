@@ -73,14 +73,18 @@ func (b Binding) Encode(id, entity string, revision int64, at time.Time, data []
 	if revision != 0 {
 		m.Header["ce-entityrevision"] = []string{strconv.FormatInt(revision, 10)}
 	}
-	if _, err := b.Parse(m); err != nil {
+	if _, err := b.parse(m, false); err != nil {
 		return Message{}, err
 	}
 	return m, nil
 }
 
 func (b Binding) Parse(m Message) (Identity, error) {
-	id, err := Parse(m)
+	return b.parse(m, true)
+}
+
+func (b Binding) parse(m Message, hashPayload bool) (Identity, error) {
+	id, err := parse(m, hashPayload)
 	if err != nil {
 		return Identity{}, err
 	}
@@ -94,10 +98,14 @@ func (b Binding) Parse(m Message) (Identity, error) {
 }
 
 func Parse(m Message) (Identity, error) {
+	return parse(m, true)
+}
+
+func parse(m Message, hashPayload bool) (Identity, error) {
 	if !validSubject(m.Subject) {
 		return Identity{}, ErrInvalid
 	}
-	h, err := attributes(m.Header)
+	h, timeRaw, err := attributes(m.Header)
 	if err != nil {
 		return Identity{}, err
 	}
@@ -134,18 +142,21 @@ func Parse(m Message) (Identity, error) {
 	if v, ok := h["traceparent"]; ok && !parseTraceparent(v).IsValid() {
 		return Identity{}, ErrInvalid
 	}
-	return Identity{
+	id := Identity{
 		Subject:     m.Subject,
 		ID:          h["ce-id"],
 		CausationID: h["ce-causationid"],
 		Source:      h["ce-source"],
 		Type:        h["ce-type"],
 		Entity:      h["ce-subject"],
-		TimeRaw:     single(m.Header, "ce-time"),
+		TimeRaw:     timeRaw,
 		Schema:      h["ce-dataschema"],
 		Revision:    revision,
-		SHA256:      fmt.Sprintf("%x", sha256.Sum256(m.Data)),
-	}, nil
+	}
+	if hashPayload {
+		id.SHA256 = fmt.Sprintf("%x", sha256.Sum256(m.Data))
+	}
+	return id, nil
 }
 
 func validSubject(subject string) bool {
@@ -161,6 +172,9 @@ func validID(s string) bool {
 
 func ExtractID(m Message) string {
 	s := single(m.Header, "ce-id")
+	if !printable(s) {
+		return ""
+	}
 	id, err := decodeAttribute(s)
 	if err != nil || !validID(id) || single(m.Header, "Nats-Msg-Id") != id {
 		return ""

@@ -21,11 +21,7 @@ func Check(ctx context.Context, db reader, jobID int64, pub outbox.PublishEventV
 	if pub.Destination != drafted.Destination {
 		return ErrInvalid
 	}
-	msg, err := pub.Message()
-	if err != nil {
-		return ErrInvalid
-	}
-	_, payload, err := drafted.Decode(msg)
+	payload, err := drafted.DecodePublication(pub)
 	if err != nil {
 		return ErrInvalid
 	}

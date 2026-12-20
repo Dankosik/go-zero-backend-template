@@ -62,7 +62,7 @@ func Run(ctx context.Context, consumer js.Consumer, logicalConsumer, generation 
 func consume(parent context.Context, msg js.Msg, d Delivery, retry bool, handle func(context.Context, Delivery) error) (failure error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), HandlerBudget)
 	defer cancel()
-	ctx, span := event.StartAttempt(ctx, "inbox.receive", d.Message.Traceparent(), retry)
+	ctx, span := d.Message.StartAttempt(ctx, "inbox.receive", retry)
 	defer span.End()
 	defer func() {
 		if recover() != nil {

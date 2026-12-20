@@ -50,6 +50,15 @@ func TestBinaryProfile(t *testing.T) {
 	if got, err := b.Parse(legacy); err != nil || got == id || got.TimeRaw != legacy.Header["ce-time"][0] {
 		t.Fatalf("raw occurrence lost %+v, error %v", got, err)
 	}
+	delete(legacy.Header, "ce-time")
+	legacy.Header["Ce-Time"] = []string{"%32026-12-20T23:02:03.123456Z"}
+	if got, err := b.Parse(legacy); err != nil || got.TimeRaw != legacy.Header["Ce-Time"][0] {
+		t.Fatalf("escaped raw occurrence lost %+v, error %v", got, err)
+	}
+	legacy.Header["ce-time"] = []string{id.TimeRaw}
+	if _, err := b.Parse(legacy); !errors.Is(err, event.ErrInvalid) {
+		t.Fatalf("duplicate time accepted, error %v", err)
+	}
 	for _, invalid := range []string{"", "literal space", "€", `in"valid`, `"unclosed`, `"in"valid"`, `"trailing\"`,
 		"%", "%f", "%XX", "%C0%A0", "%ED%A0%80", "%00", "%7f", "%C2%91", "value\r\nInjected: value"} {
 		m := message

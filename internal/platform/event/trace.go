@@ -23,6 +23,10 @@ func parseTraceparent(s string) trace.SpanContext {
 	return trace.SpanContextFromContext(ctx)
 }
 
+func (m Message) StartAttempt(ctx context.Context, name string, retry bool) (context.Context, trace.Span) {
+	return StartAttempt(ctx, name, single(m.Header, "traceparent"), retry)
+}
+
 func StartAttempt(ctx context.Context, name, parent string, retry bool) (context.Context, trace.Span) {
 	tracer := otel.Tracer("messaging")
 	remote := parseTraceparent(parent)
