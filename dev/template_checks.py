@@ -15,7 +15,7 @@ PROSE = re.compile(
     r"docs/(?:patterns/research/[a-z0-9-]+|(?:architecture|development|patterns|operations)/README|"
     r"decisions/(?:[a-z0-9-]+|README)|technology|roadmap)|api/foundation|tests/(?:repository(?:-build)?|foundation)|"
     r"(?:tests(?:/compatibility)?|api(?:/(?:events|http|proto))?|services(?:/[a-z0-9]+)?|"
-    r"internal/(?:shared|gen|platform(?:/[a-z0-9-]+)?))/README)\.md"
+    r"internal/(?:shared|gen|platform(?:/(?:cache|identity|inbox|observability|outbox|postgres|redis|testkit))?))/README)\.md"
 )
 
 

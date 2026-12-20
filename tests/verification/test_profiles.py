@@ -58,6 +58,9 @@ class Profiles(unittest.TestCase):
         self.select("full", "dev/templates/durable-smoke.go.tmpl")
         self.select("full", "dev/templates/buf.events.yaml.tmpl")
         self.select("full", "dev/policy/messaging-tests.txt")
+        for component in ("event", "idempotency", "jetstream", "jobs"):
+            self.select("full", f"internal/platform/{component}/README.md")
+        self.select("docs", "internal/platform/testkit/README.md")
         self.select("full", "tests/adoption/testdata/messaging/services/orders/migrations/00001_drafts.sql")
         self.select("data", "tests/adoption/testdata/notes/services/notes/migrations/00001_notes.sql")
         self.select("full", worker, docker)
