@@ -188,16 +188,17 @@ def locked_tools():
     expected = {"go", "just", "protoc", "buf", "golangci-lint", "actionlint", "shellcheck", "zizmor",
                 "gitleaks", "osv-scanner", "syft", "grype", "cosign", "jq", "lychee"}
     require(pins.keys() == locked.keys() == expected, "Unexpected tool set in mise.toml or mise.lock")
+    platforms = ("linux-x64", "macos-arm64")
     for name, version in pins.items():
         entry, = locked[name]
         require(entry["version"] == version, f"mise.lock does not pin {name}")
-        for platform in ("linux-x64", "macos-arm64"):
+        for platform in platforms:
             record = entry.get("platforms." + platform, {})
             require(record.get("url", "").startswith("https://") and
                     record.get("url_api", "https://").startswith("https://") and
                     re.fullmatch(r"sha256:[0-9a-f]{64}|sha512:[0-9a-f]{128}", record.get("checksum", "")),
                     f"Unverified installation source for {name} on {platform}")
-    output("mise", "lock", "--check", "--platform", "linux-x64,macos-arm64")
+    output("mise", "lock", "--check", "--platform", ",".join(platforms))
     return pins
 
 
