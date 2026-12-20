@@ -93,7 +93,7 @@ just add-worker reminders relay --outbox
 just list-targets --json
 ```
 
-In the reverse order, use `just add-worker reminders local --preview --jobs`, review the diff and repeat without `--preview`. Use a single command per queue and scale it with replicas. A worker cannot fetch both queues. An API, RPC service or Inbox subscriber selecting both gets two executors, `NAME-jobs` for local work and `NAME-worker` for publication. The subscriber itself only inserts follow-up work.
+In the reverse order, use `just add-worker reminders local --preview --jobs`, review the diff and repeat without `--preview`. Use a single command per queue and scale it with replicas. The generator rejects a single executor selecting both queues. An API, RPC service or Inbox subscriber selecting both gets two executors, `NAME-jobs` for local work and `NAME-worker` for publication. The subscriber receives both the job inserter and the publication callback for its transaction.
 
 Review the change to `services/NAME/internal/jobregistry/registry.go` and rebuild **both** commands. This generated file gives each leader the other queue's argument types for rescue. The local process uses only PostgreSQL. Give broker credentials to the relay and start it when JetStream is available. If an older product lacks the registry, compare a fresh scaffold with the edited commands and adopt the registry and its calls together before adding a queue. Split any combined executor first. Preserve callbacks and applied SQL.
 

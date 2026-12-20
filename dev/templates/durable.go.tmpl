@@ -27,7 +27,7 @@ import (
  {{else if .Has "inbox"}}
  "{{.Module}}/internal/platform/inbox"
  "github.com/jackc/pgx/v5"
- {{if and (.Has "jobs") (not (.Has "outbox"))}}"github.com/riverqueue/river"{{end}}
+ {{if .Has "jobs"}}"github.com/riverqueue/river"{{end}}
  {{else}}
  "{{.Module}}/services/{{.Name}}/internal/jobregistry"
  {{if .Has "outbox"}}"{{.Module}}/internal/platform/outbox/relay"{{end}}
@@ -113,12 +113,8 @@ func run(ctx context.Context,file string{{if .Reconcile}},register bool,start ui
   return inbox.Process(ctx,pool,d,func(ctx context.Context,tx pgx.Tx,d inbox.Delivery) error {
    {{if .Has "outbox"}}
    enqueue:=func(pub outbox.PublishEventV1)(int64,error){return outbox.Enqueue(ctx,tx,inserter,pub)}
-   return apply(ctx,tx,d,enqueue)
-   {{else if .Has "jobs"}}
-   return apply(ctx,tx,d,inserter)
-   {{else}}
-   return apply(ctx,tx,d)
    {{end}}
+   return apply(ctx,tx,d{{if .Has "jobs"}},inserter{{end}}{{if .Has "outbox"}},enqueue{{end}})
   })
  })
  {{else}}
@@ -137,7 +133,7 @@ func run(ctx context.Context,file string{{if .Reconcile}},register bool,start ui
 }
 
 {{if and (.Has "inbox") (not .Reconcile)}}
-func apply(ctx context.Context,tx pgx.Tx,d inbox.Delivery{{if .Has "outbox"}},enqueue func(outbox.PublishEventV1)(int64,error){{else if .Has "jobs"}},inserter *river.Client[pgx.Tx]{{end}}) error {
+func apply(ctx context.Context,tx pgx.Tx,d inbox.Delivery{{if .Has "jobs"}},inserter *river.Client[pgx.Tx]{{end}}{{if .Has "outbox"}},enqueue func(outbox.PublishEventV1)(int64,error){{end}}) error {
  return errors.New("define validation and the local effect with inbox.ApplyTx")
 }
 {{else if not .Reconcile}}

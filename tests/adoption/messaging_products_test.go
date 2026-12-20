@@ -135,6 +135,10 @@ func TestMessagingProducts(t *testing.T) {
 			template.command(t, "", append([]string{"go", "run", "./dev/generator", "new-project", "example.org/acme", string(product)}, strings.Fields(tc.options)...)...)
 			product.verifyExport(t, template, strings.Fields(tc.keys))
 			product.command(t, "", append([]string{"just", "add-service"}, strings.Fields(tc.command)...)...)
+			if tc.name == "followup" {
+				product.command(t, "", "just", "add-service", "alerts", "worker", "--inbox", "--jobs", "--outbox")
+				product.command(t, "", "just", "generate")
+			}
 			product.command(t, "", "just", "list-targets", "--json")
 			product.command(t, "", "go", "mod", "tidy", "-diff")
 			if tc.name == "mixed" {
