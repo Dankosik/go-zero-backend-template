@@ -67,7 +67,7 @@ func scanSources(tools []string) ([]string, map[string]bool, error) {
 		if strings.HasPrefix(file, "dev/tools/") && strings.HasSuffix(file, ".go") {
 			return fmt.Errorf("%s: the tools module must contain declarations only", file)
 		}
-		if slices.Contains(parts, "testdata") && !command && file != "services/testdata" {
+		if !command && slices.Contains(parts, "testdata") {
 			return nil
 		}
 		if entry.Name() == ".git" && file != ".git" {

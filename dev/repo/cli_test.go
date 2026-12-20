@@ -106,6 +106,7 @@ func TestRepositoryCLI(t *testing.T) {
 		services(t)
 		write(t, "services/notes/README.md", "Documentation")
 		write(t, "services/examples/testdata/example.go", program)
+		write(t, "services/testdata/example.go", program)
 		write(t, "dev/testdata/demo/entry.go", program)
 		write(t, "internal/report/testdata/fixture.txt", "fixture")
 		write(t, "internal/report/fixture_test.go", "package report\n\nimport _ \"embed\"\n\n//go:embed testdata/fixture.txt\nvar fixture string\n")
@@ -561,6 +562,7 @@ func testInvalidInventory(t *testing.T, cli string) {
 	for _, tc := range []struct{ name, file, contents, diagnostic string }{
 		{"missingProfile", "services/atlas/service.profile", "", "services/atlas/service.profile: missing profile"},
 		{"commandWithoutProfile", "services/other/cmd/other/README.md", "Command", "services/other/service.profile: missing profile"},
+		{"commandInTestdata", "services/testdata/cmd/job/main.go", program, "services/testdata/service.profile: missing profile"},
 		{"smokeWithoutProfile", "services/other/smoke/other/case.json", `{"kind":"worker"}`, "services/other/service.profile: missing profile"},
 		{"sourceWithoutProfile", "services/other/internal/logic.go", "package internal\n", "services/other/service.profile: missing profile"},
 		{"apiWithoutProfile", "api/http/other.api", `syntax = "v1"`, "services/other/service.profile: missing profile"},
