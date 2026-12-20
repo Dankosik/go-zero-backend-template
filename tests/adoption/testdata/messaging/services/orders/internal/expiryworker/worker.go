@@ -38,7 +38,11 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[expiry.DraftExpiryChec
 	if err != nil {
 		return errFailure
 	}
+	commitReturned := false
 	defer func() {
+		if commitReturned {
+			return
+		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
 		defer cancel()
 		_ = tx.Rollback(cleanup)
@@ -50,7 +54,9 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[expiry.DraftExpiryChec
 	if err != nil || done.State != rivertype.JobStateCompleted {
 		return errFailure
 	}
-	if err := tx.Commit(ctx); err != nil {
+	err = tx.Commit(ctx)
+	commitReturned = true
+	if err != nil {
 		var confirmed bool
 		err = w.Pool.QueryRow(ctx, `SELECT EXISTS (
 			SELECT FROM app.river_job j, app.order_draft d
@@ -95,7 +101,8 @@ func expire(ctx context.Context, tx pgx.Tx, check expiry.DraftExpiryCheck) error
 		check.Revision = revision
 		var covered bool
 		err = tx.QueryRow(ctx, `SELECT EXISTS (
-			SELECT FROM app.river_job WHERE queue='default' AND kind=$1 AND args=$2::jsonb
+			SELECT FROM app.river_job WHERE queue='default' AND kind=$1
+				AND args @> $2::jsonb AND args=$2::jsonb
 				AND state IN ('scheduled','available','running','retryable')
 		)`, check.Kind(), check).Scan(&covered)
 		if err == nil && covered {

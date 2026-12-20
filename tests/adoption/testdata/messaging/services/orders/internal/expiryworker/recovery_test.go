@@ -322,8 +322,11 @@ func (l *lab) early(t *testing.T) {
 func (l *lab) uncovered(t *testing.T) {
 	l.save(t, time.Now().Add(-time.Minute), true)
 	l.exec(t, "UPDATE app.order_draft SET revision=5; UPDATE app.river_job SET max_attempts=1")
+	l.exec(t, `INSERT INTO app.river_job (kind, queue, args, max_attempts, state, scheduled_at)
+		SELECT kind, queue, args || '{"revision":5,"other":true}'::jsonb, max_attempts, 'scheduled', now()+interval '1 hour'
+		FROM app.river_job`)
 	l.start(t, nil)
-	l.await(t, `SELECT state='discarded' FROM app.river_job`)
+	l.await(t, `SELECT state='discarded' FROM app.river_job WHERE args->>'revision'='4'`)
 	l.assert(t, `SELECT status='draft' AND revision=5 FROM app.order_draft`)
 }
 

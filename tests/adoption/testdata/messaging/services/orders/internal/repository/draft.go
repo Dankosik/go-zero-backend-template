@@ -83,7 +83,11 @@ func (s Store) Save(ctx context.Context, req Request, permit func() bool) (Respo
 	if err != nil {
 		return Response{}, err
 	}
+	commitReturned := false
 	defer func() {
+		if commitReturned {
+			return
+		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
 		defer cancel()
 		_ = tx.Rollback(cleanup)
@@ -125,7 +129,9 @@ func (s Store) Save(ctx context.Context, req Request, permit func() bool) (Respo
 	if err := ctx.Err(); err != nil {
 		return Response{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	err = tx.Commit(ctx)
+	commitReturned = true
+	if err != nil {
 		return Response{}, commitFailure(err)
 	}
 	return result, nil

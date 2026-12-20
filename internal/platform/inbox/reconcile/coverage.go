@@ -48,26 +48,33 @@ func (p *scan) complete(ctx context.Context, prior coverage, state js.StreamStat
 		}
 	}
 	for _, seq := range state.Deleted {
-		if seq >= from && seq <= p.report.ThroughSequence {
-			p.unverified = append(p.unverified, int64(seq))
+		if !p.observed[seq].IsZero() {
+			delete(p.observed, seq)
+		} else if seq < from || seq > p.report.ThroughSequence {
+			continue
 		}
+		p.unverified = append(p.unverified, int64(seq))
 	}
 	var verified []int64
+	var earliest time.Time
 	pending := []int64{}
 	for seq, deadline := range p.observed {
 		switch {
 		case deadline.IsZero():
 			verified = append(verified, int64(seq))
-		case seq < state.FirstSeq || slices.Contains(state.Deleted, seq):
+		case seq < state.FirstSeq:
 			p.unverified = append(p.unverified, int64(seq))
 		default:
 			pending = append(pending, int64(seq))
-			if p.report.EarliestDeadline == nil || deadline.Before(*p.report.EarliestDeadline) {
-				p.report.EarliestDeadline = &deadline
+			if earliest.IsZero() || deadline.Before(earliest) {
+				earliest = deadline
 			}
 		}
 	}
 	slices.Sort(pending)
+	if !earliest.IsZero() {
+		p.report.EarliestDeadline = &earliest
+	}
 	p.report.Pending = len(pending)
 	return inbox.Transact(ctx, p.pool, func(tx pgx.Tx) error {
 		p.report.DurationMS = time.Since(began).Milliseconds()
@@ -91,9 +98,11 @@ func (p *scan) complete(ctx context.Context, prior coverage, state js.StreamStat
 	})
 }
 
-const recordGaps = `WITH suspect(span) AS (
+const recordGaps = `WITH candidates(span) AS (
 	SELECT int8range($4,$5)
 	UNION ALL SELECT int8range(seq,seq,'[]') FROM unnest($6::bigint[]) AS seq
+), suspect AS (
+	SELECT range_agg(span) AS spans FROM candidates
 ), covered(seq) AS (
 	SELECT unnest($7::bigint[])
 	UNION ALL SELECT stream_sequence FROM app.inbox
@@ -101,8 +110,9 @@ const recordGaps = `WITH suspect(span) AS (
 	UNION ALL SELECT stream_sequence FROM app.inbox_quarantine
 		WHERE logical_consumer=$1 AND stream_generation=$2 AND stream=$3
 ), gaps AS (
-	SELECT range_agg(span) - coalesce(
-		(SELECT range_agg(int8range(seq,seq,'[]')) FROM covered), '{}'::int8multirange) AS spans
+	SELECT spans - coalesce(
+		(SELECT range_agg(int8range(seq,seq,'[]')) FROM covered WHERE spans @> seq),
+		'{}'::int8multirange) AS spans
 	FROM suspect
 )
 INSERT INTO app.inbox_reconcile_gaps

@@ -15,6 +15,7 @@ internal/platform/jetstream TestEffectivePullBudget
 internal/platform/jetstream TestPublishRequiresStableIdentity
 internal/platform/jobs TestProducerOnlyParticipatesInCallerTransaction
 internal/platform/jobs TestWorkerRefusesEmptyRegistryAndEarlyStop
+internal/platform/outbox TestPublicationMessage
 internal/platform/outbox/relay TestRelayRefusesUnconfirmedOrUnauthorizedPublication
 internal/platform/web TestRecordedSpansExcludeUntrustedRequestData
 tests/adoption TestEditedComponent
@@ -107,6 +108,7 @@ tests/messaging/database TestRiverMigration/populated
 tests/messaging/database TestRiverPrivileges
 tests/messaging/database TestWorkerRoles
 tests/resilience TestReconcileLostFinalDelivery
+tests/resilience TestReconcileDeletionDuringPass
 tests/resilience TestReconcileUnverifiedHistory
 tests/resilience TestReplicatedDelivery
 tests/resilience TestStaggeredRestore

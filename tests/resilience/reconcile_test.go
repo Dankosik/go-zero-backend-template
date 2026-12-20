@@ -3,6 +3,7 @@
 package resilience_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -240,6 +241,49 @@ func (h history) send(t *testing.T, m event.Message, seq uint64) {
 	requireHistory(t, err)
 	if ack.Duplicate || ack.Sequence != seq {
 		t.Fatalf("publication at %d: %+v", seq, ack)
+	}
+}
+
+func TestReconcileDeletionDuringPass(t *testing.T) {
+	h := newHistory(t)
+	stream, err := h.admin.JS.Stream(h.ctx, h.sub.Stream)
+	requireHistory(t, err)
+	h.publish(t, "orders.amended.v1", 1)
+	h.publish(t, h.sub.Filter, 2)
+	middle := h.publish(t, h.sub.Filter, 3)
+	h.publish(t, h.sub.Filter, 4)
+	h.publish(t, "orders.amended.v1", 5)
+	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 1))
+	initial, err := h.sub.Scan(h.ctx, h.pool, h.recovery.JS, time.Minute)
+	requireHistory(t, err)
+	if initial.Pending != 3 || initial.EarliestDeadline == nil {
+		t.Fatalf("initial processing window: %+v", initial)
+	}
+	d := inbox.Delivery{LogicalConsumer: h.sub.LogicalConsumer, Stream: h.sub.Stream,
+		Generation: h.sub.Generation, Sequence: 3, Message: middle}
+	tx, err := h.pool.Begin(h.ctx)
+	requireHistory(t, err)
+	defer func() { _ = tx.Rollback(h.ctx) }()
+	requireHistory(t, inbox.CaptureTx(h.ctx, tx, d, inbox.Exhausted))
+	requireHistory(t, tx.Commit(h.ctx))
+	reader, err := js.New(h.recovery.Conn, js.WithClientTrace(&js.ClientTrace{
+		RequestSent: func(subject string, request []byte) {
+			if subject == "$JS.API.STREAM.INFO.ORDERS" && bytes.Contains(request, []byte("deleted_details")) {
+				requireHistory(t, stream.Purge(h.ctx, js.WithPurgeSubject(h.sub.Filter)))
+			}
+		},
+	}))
+	requireHistory(t, err)
+	report, err := h.sub.Scan(h.ctx, h.pool, reader, time.Minute)
+	requireHistory(t, err)
+	if report.Pending != 0 || report.EarliestDeadline != nil || report.OpenRanges != 2 {
+		t.Fatalf("deleted pending deliveries: %+v", report)
+	}
+	var missing int
+	requireHistory(t, h.pool.QueryRow(h.ctx, `SELECT count(*) FROM app.inbox_reconcile_gaps
+		WHERE from_sequence=to_sequence AND from_sequence IN (2,4)`).Scan(&missing))
+	if missing != 2 {
+		t.Fatal("expected only the two unverified positions surrounding the capture")
 	}
 }
 

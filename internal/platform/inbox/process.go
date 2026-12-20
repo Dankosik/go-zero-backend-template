@@ -44,7 +44,11 @@ func Transact(ctx context.Context, pool *pgxpool.Pool, work func(pgx.Tx) error) 
 	if err != nil {
 		return err
 	}
+	commitReturned := false
 	defer func() {
+		if commitReturned {
+			return
+		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
 		defer cancel()
 		_ = tx.Rollback(cleanup)
@@ -52,7 +56,9 @@ func Transact(ctx context.Context, pool *pgxpool.Pool, work func(pgx.Tx) error) 
 	if err := work(tx); err != nil {
 		return err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	err = tx.Commit(ctx)
+	commitReturned = true
+	if err != nil {
 		if errors.Is(err, pgx.ErrTxCommitRollback) {
 			return err
 		}
