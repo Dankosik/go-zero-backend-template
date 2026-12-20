@@ -17,7 +17,7 @@ def read(*args):
 def inspect(number):
     return read("pr", "view", number, "--json",
                 "state,isDraft,isCrossRepository,baseRefName,headRefOid,"
-                "mergeStateStatus,statusCheckRollup")
+                "mergeStateStatus,reviewDecision,statusCheckRollup")
 
 
 def drain(heads):
@@ -27,7 +27,6 @@ def drain(heads):
     while heads:
         if time.monotonic() >= deadline:
             sys.exit(f"Timed out. Reconcile open PRs {list(heads)} and parked PRs {parked}")
-        base = read("api", REPO + "/git/ref/heads/" + BASE)["object"]["sha"]
         stale = None
         for number in [turn] if turn else list(heads):
             head = heads[number]
@@ -41,6 +40,8 @@ def drain(heads):
                 reason = "expected an open, ready PR in this repository into " + BASE
             elif state == "DIRTY":
                 reason = "resolve conflicts and review again"
+            elif pr["reviewDecision"] in ("CHANGES_REQUESTED", "REVIEW_REQUIRED"):
+                reason = "complete review before integrating"
             elif current != head:
                 if pending and [p["sha"] for p in read(
                         "api", REPO + "/git/commits/" + current)["parents"]] == [head, pending]:
@@ -62,9 +63,15 @@ def drain(heads):
             if state == "BEHIND" and stale is None:
                 stale = number
             if state == "CLEAN" and len(checks) == 1 and checks[0].get("conclusion") == "SUCCESS":
+                base = read("api", REPO + "/git/ref/heads/" + BASE)["object"]["sha"]
                 if read("api", REPO + f"/compare/{base}...{head}", "--jq", ".behind_by"):
                     stale = number
                     continue
+                runs = read("api", REPO + f"/commits/{base}/check-runs?per_page=100")["check_runs"]
+                for run in runs:
+                    if (run["name"] in ("main-integrity", "main-health") and run["app"]["id"] == 15368
+                            and run["conclusion"] in ("failure", "timed_out", "action_required")):
+                        sys.exit(f"Repair {run['name']} on {base} before integrating more work")
                 subprocess.run(["gh", "pr", "merge", number, "--squash",
                                 "--match-head-commit", head], check=True, timeout=90)
                 if not read("api", REPO + "/pulls/" + number)["merged"]:
@@ -74,7 +81,11 @@ def drain(heads):
                 deadline = time.monotonic() + 5400
                 break
         else:
-            if stale and read("api", REPO + f"/compare/{base}...{heads[stale]}", "--jq", ".behind_by"):
+            if stale:
+                base = read("api", REPO + "/git/ref/heads/" + BASE)["object"]["sha"]
+                if not read("api", REPO + f"/compare/{base}...{heads[stale]}", "--jq", ".behind_by"):
+                    time.sleep(3)
+                    continue
                 subprocess.run(["gh", "api", REPO + f"/pulls/{stale}/update-branch", "--method", "PUT",
                                 "-f", "expected_head_sha=" + heads[stale]], check=True, timeout=45)
                 turn, pending = stale, base

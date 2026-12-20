@@ -12,6 +12,7 @@ The [repository workflow](ci.yml) starts one read-only Linux job per opened, reo
 | PR into another branch | `branch-verification` | Same policy against its own base |
 | Merge group | `repository-required` | Group head against group base |
 | Main push | `main-integrity` | Exact after revision against before. A created root uses full history |
+| Main push, template only | [`main-health`](health.yml) | Build and ordinary tests since the previous successful health run. Intermediate pending runs can coalesce. |
 | Manual | `manual-verification` | Full verification of the selected revision against a supplied ancestor |
 | Nightly | `nightly-verification` | Protected main against its most recent successful nightly or manual main run |
 
@@ -19,13 +20,14 @@ The [repository workflow](ci.yml) starts one read-only Linux job per opened, reo
 
 The [planner](../../dev/verify.py) checks every entry in the local Git diff from event base to tested tree with rename detection disabled. All profiles check the revision, complete history, contributor commit range and checkout for secrets. A missing baseline, unexpected merge parents or failed comparison blocks the check. Main pushes stop after integrity verification. Keep every pushed range.
 
-One PR runner combines all applicable checks, running shared work once. Every PR checks Markdown whitespace, local links and fragments, including links from untouched files. Template runs verify the exported guides and file inventory. Remote URLs are outside this check.
+One PR runner combines applicable checks. Plan before installing tools. Prose and integrity need only locked Gitleaks and jq from mise. Markdown changes check local links and fragments across the repository, including links from untouched files. Export, worker and full checks also verify the exported guides and inventory. Keep formatting local with `just fmt`. Full verification still checks Go formatting and broad lint.
 
 | Input | Additional checks |
 | --- | --- |
-| Data and its build inputs | Full verification takes precedence, including mixed changes and removal of the final data section from a command's YAML. This covers SQL, selected adapters and configuration, shared web and local runtime code, module files, generator and API templates, build inputs and the [data fixtures](../../tests/data.md). |
-| Approved Markdown including the root README, changelog and development guides | Docs only. A possible embed or overlap with the actual distribution disqualifies the shortcut. |
-| Handwritten Go in a [known service package](../../dev/policy/service-tests.json) | Verify active source and test files, vet and lint touched packages, check formatting and inventory, build the module, run ordinary tests, import boundaries and named foundation processes. The list of mandatory tests remains independent of new filenames. |
+| Adoption fixture migration SQL alone or with approved prose | Check the immutable SQL prefix against the actual base, lint migrations and run the entire named [data suite](../../tests/data.md), including real upgrades and recovery. No unrelated distribution rehearsal. |
+| Other data and build inputs | Full verification takes precedence, including mixed executable changes and removal of the final data section from a command's YAML. This covers service SQL, selected adapters, configuration, shared web and local code, module files, generator, API templates and build inputs. |
+| Approved Markdown including the root README, changelog and development guides | Check links without bootstrapping a consumer. A possible embed forces full. Changes to the allowlist or exporter require full checks of distribution overlap. |
+| Handwritten Go in a [known service package](../../dev/policy/service-tests.json) | Verify active files and inventory, vet and lint touched packages, run ordinary tests and import boundaries. Only test-only changes without concurrency signals can omit the separate build and process suite. Mandatory names remain independent of new filenames. |
 | Shared peer code, production Go edits or concurrency-related service tests outside the data paths | Add module-wide race coverage and instrument the process suite. Shared code also exercises an exported consumer. |
 | HTTP, Protobuf, service profiles and generated bindings | Check schema and generator ownership, repeat clean generation, compare against the base and exercise mixed versions. |
 | Existing service templates outside the data paths | Add named adoption cases and independent API and worker exports. Exercise offline startup, a real request and worker termination without bootstrapping another complete repository. |
@@ -39,7 +41,7 @@ The focused Go checks also run for schema, generator and dependency changes. Ina
 
 ### Docker checks
 
-Pure packaging and mounted-input changes avoid a second native module build and the ordinary and foundation suites. Keep formatting, inventory and real container tests. The `runtime` path resolves local image IDs, checks platform, static executable and CA bundle, then runs the same container assertions as scanned verification. It produces no distribution receipt. A change to build inputs uses `images`. Combining mounted inputs with other executable changes also selects scans and the applicable Go checks.
+Stateless mounted inputs and Compose avoid a second native module build and the ordinary and foundation suites. Keep inventory and real container tests. The `runtime` path resolves local image IDs, checks platform, static executable and CA bundle, then runs the same container assertions as scanned verification. It produces no distribution receipt. Shared build inputs require full verification. Combining mounted inputs with other executable changes also selects scans and the applicable Go checks.
 
 For `worker` without `export`, generate a real worker after validating the exported guides. Use the runner's locked tools in this fresh checkout and the same disposable builder as the template. The isolated installation, API and worker checks remain mandatory for the combined export case and full verification. The [image driver](../../dev/images.sh) starts database preparation in parallel with a focused scanned build, then waits for success before the first scan.
 
@@ -50,6 +52,10 @@ The cache carries its source revision. A focused batch can reuse that ancestor's
 Read the reason, tested revision, phases and first failure in the job summary. Reproduce the selection with `just verify-change BASE_SHA` on a clean tested checkout with Lychee 0.24.2. Use `just pr BASE_SHA` for the complete build and release checks. No PR output can authorize a release.
 
 ## Background verification and recovery
+
+Each push keeps its integrity check. Main health has one running check and one pending slot. A newer pending run replaces the older pending one. The next check compares the entire range since the last successful health run so a later documentation push covers preceding code changes. A prose-only range skips compilation. Without an available ancestor, build the whole module and run all named ordinary tests. Health cannot advance the nightly baseline, write caches or produce a release receipt.
+
+On a regression stop normal integration and candidate preparation. Reproduce the failing range and restore full selection if a focused check missed the defect. Revert the affected change or submit a repair through the strict PR check. Preserve applied SQL and repair it with a later migration. Verify the repaired tip in full before resuming.
 
 After installation or lost run history, run **Repository** manually on protected main with a known, distinct ancestor SHA. A successful full run seeds the schedule. At 03:34 UTC the workflow checks the latest successful manual and scheduled runs on main using read-only Actions metadata. If the revision is unchanged it skips the full build. On Tuesday an unchanged revision still receives the source and advisory audit. A changed revision receives the full check, including fresh scans. A missing baseline or unrelated history requires another successful manual run with a reviewed baseline.
 
@@ -67,13 +73,15 @@ Compare the timed subcommands in the logs and sum job intervals separately from 
 
 ## Merging several reviews
 
-Prefer a [GitHub merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) on eligible organization repositories. On a personal repository keep strict checks enabled. From a trusted maintainer checkout with authenticated GitHub CLI, inspect `gh pr list --json number,headRefOid`. Pass only reviewed heads to the [local queue](../../dev/merge_queue.py) in the intended order.
+Prefer a [GitHub merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) on eligible organization repositories. On a personal repository keep strict checks enabled. Use one maintainer to integrate work. Agents push substantive revisions and leave base refreshes to that maintainer. From a trusted checkout inspect `gh pr list --json number,headRefOid`. Pass only independently mergeable, reviewed heads to the [local queue](../../dev/merge_queue.py) in priority order.
 
 ```sh
 python3 -I dev/merge_queue.py "$FIRST_NUMBER@$FIRST_SHA" "$SECOND_NUMBER@$SECOND_SHA"
 ```
 
-This command updates and squash-merges live PRs. It only updates the next same-repository branch when behind main and checks the update's two parents. An unexpected head, conflict, failed required status or timeout stops the queue. Inspect GitHub before resuming with the remaining reviewed heads. Stop with Ctrl-C to leave pending PRs alone. Already submitted updates or merges may complete. Never run this command from a contributor checkout or a workflow.
+This command updates and squash-merges live PRs. It prefers current green heads and refreshes one stale branch at a time against the live main ref. It verifies both update parents and pins the expected head on each write. Conflicts, missing approvals, failed checks and unexpected revisions are set aside. Other independent heads continue. The command exits unsuccessfully if any were set aside. A failed main check, timeout or ambiguous write stops the queue. Inspect the actual branch, PR and checks before resuming. Ctrl-C leaves unsubmitted work alone. Already submitted writes may complete. Never run this command from a contributor checkout or a workflow.
+
+Keep dependent changes out of that list. When they share a rollback unit, review the constituent commits and submit their combined tip as one PR against current main. Review conflict resolutions and check the whole diff. Otherwise land prerequisites first. Never wait for unrelated PRs to fill a batch.
 
 ## Hosting controls
 
