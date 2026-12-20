@@ -6,14 +6,14 @@ Use a periodic loop for a harmless read when missing a tick is acceptable. Wait 
 
 1. Apply the approved River and service migrations to the owner's database. Keep separate application and worker logins. Serving processes never migrate. Reserve worker backends for the queue, maintenance, local effects and one River listener outside the pool limit.
 2. In the producer's service context create one [enqueue.NewInserter](enqueue/client.go). It has no pool. Use `InsertTx(ctx, tx, args, opts)` on the same pgx transaction as the decision. Set `ScheduledAt` from the saved deadline. Roll back every participating write on failure. Reconcile an unknown commit through the original operation identity on the primary.
-3. Give each persisted argument shape a stable kind and a compatibility fixture. In the worker command use [jobs.NewRegistry and jobs.Register](client.go) for every retained kind. Specify one positive concurrency limit per queue. Duplicate kinds or conflicting limits are programming errors. Use a separate queue for publication when selected.
+3. Give each persisted argument shape a stable kind and a compatibility fixture. Use [jobs.Register](client.go) for the kinds this process executes and `jobs.RegisterMaintenance[T]` for retained types on other queues. Registering for maintenance supplies the same River decoder and aliases without enabling another queue. Use the same default retry policy in both roles. Specify one positive concurrency limit per executable queue. Duplicate kinds or conflicting limits are programming errors.
 4. Call `jobs.Run(ctx, pool, registry)` with the worker pool and the process lifetime context. The caller owns the pool. Finish registration before starting. Check state, revision and database time inside the local effect transaction. Use `river.JobCompleteTx[*riverpgxv5.Driver]`, verify the returned state is completed and commit. A stale claim may finish only after proving the obligation has ended or a successor covers it.
 
 An external call may succeed before the worker dies. Reuse the original provider key, confirm its outcome and reconcile uncertainty independently. A completion flag alone cannot establish what happened remotely.
 
 ## Leader policy and rollout
 
-Workers can implement `ValidateWorker() error` to check required dependencies. `Run` checks these workers before opening the queue, starting maintenance or claiming jobs. Any failure returns `ErrRegistry` for the whole process. Complete wiring before startup and leave it unchanged while the worker is running.
+Workers can implement `ValidateWorker() error` to check required dependencies. `Run` checks these workers before opening the queue, starting maintenance or claiming jobs. Any failure or a registry with no executable queue returns `ErrRegistry` for the whole process. Complete wiring before startup and leave it unchanged while the worker is running.
 
 Every eligible worker uses schema `app`, a generated River client ID and the following local settings. Size production windows from measured outage, repair and replay requirements.
 

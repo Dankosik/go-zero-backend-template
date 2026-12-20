@@ -20,7 +20,9 @@ The [Just recipes](../justfile) call the [Go command](generator/main.go). Run fr
 
 ### Mapping goctl to this repository
 
-`just tools --api` verifies and installs only goctl. Add Buf when choosing an RPC peer. For RPC scaffolding and the complete checks, install the locked protoc and Buf, then run `just tools` to install goctl and both plugins. Both paths verify staged executables before moving them to `.tools/bin`. A worker needs only Go and its modules until it owns event schemas. Any producer with event schemas also needs Buf and protoc-gen-go. The generator checks the requested service on addition and the combined requirements of all profiles before regeneration.
+`just tools --api` verifies and installs only goctl. Add Buf when choosing an existing RPC peer. To create an RPC service, install the locked protoc and Buf, then run `just tools` to install goctl and both plugins. Both paths verify staged executables before moving them to `.tools/bin`. A worker needs only Go and its modules until it owns event schemas. Event schemas add Buf and protoc-gen-go.
+
+`just add-service` checks the requested service. `just generate` and `just check` use the [generator](generator/main.go) to check the combined requirements of all profiles and event schemas before rendering. Neither command installs missing tools. Full CI runs `just verify-tools` before the shared source checks, even for an HTTP-only export.
 
 The [renderer](generator/render.go) uses a physical temporary directory with private HOME, TMPDIR, module and workspace. goctl can [reformat and back up the API source](https://github.com/zeromicro/go-zero/blob/v1.11.0/tools/goctl/api/gogen/gen.go) and [update a workspace](https://github.com/zeromicro/go-zero/blob/v1.11.0/tools/goctl/util/ctx/gowork.go). Only a copy is exposed to goctl. Use one self-contained HTTP or RPC contract per primary service. Any producer can also own versioned event schemas. Keep service names, protobuf package and Go import layout stable.
 
@@ -34,7 +36,7 @@ The [renderer](generator/render.go) uses a physical temporary directory with pri
 
 Use `just schema` to lint each nonempty module. A bare workspace-wide `buf lint` expects both modules to have schemas. Keep event definitions self-contained within the producer and independent of RPC. `just contracts BASE_SHA` checks the two histories separately.
 
-The peer option reads the existing profile and inspects a Buf descriptor. It never generates a peer server. A compatible Double method is called by the starter. For a different peer, the generator announces that Double remains local and exposes a typed ServiceContext.Peer for a service-owned operation. Selecting a peer requires its health check for full readiness except on an API with local receipt replay. That API checks PostgreSQL independently of peer availability.
+The peer option reads the existing profile and inspects a Buf descriptor. It never generates a peer server. A compatible Double method makes the starter call the peer and check its health for readiness, including with `--idempotency`. For a different contract the generator announces that Double stays local. The starter keeps a typed `ServiceContext.Peer` for future operations and omits the unused peer from readiness. Both variants check any required PostgreSQL pool. Revisit readiness and the smoke case together when adding a remote operation or implementing local replay.
 
 ### Publication and recovery
 
@@ -68,7 +70,7 @@ For PostgreSQL exports the [migration command](migrate/main.go) and [packager](m
 ## File ownership
 
 * **Regenerated.** Route registration, transport types, server dispatch and shared bindings come from their contracts. Never modify generated output by hand. `just check` compares the files with a fresh render.
-* **Scaffolded once.** Entrypoints, handlers, logic, service context, configuration and black-box probes can acquire product edits. Preserve them on regeneration. Check actual ownership against the pinned goctl release.
+* **Scaffolded once.** Entrypoints, handlers, logic, service context, configuration, the [HTTP operation test](templates/product.md#check-the-first-business-edit) and black-box probes can acquire product edits. Preserve them on regeneration. Check actual ownership against the pinned goctl release.
 * **Service-owned.** Business rules, migrations, tests and external adapters always require deliberate product changes.
 * **Template-owned.** Build files, workflows, scripts and standard module integration arrive as reviewable versioned changes. Never overwrite local changes silently.
 
@@ -98,10 +100,12 @@ The primary kind is `api`, `rpc` or `worker`. Additional executable roles, such 
 | `--jetstream` | nats.go connection, deployment-owned stream and consumer setup with the NATS CLI. |
 | `--outbox` | Selects PostgreSQL, jobs and JetStream. API and RPC producers get a transactional enqueue helper. A separate `cmd/<name>-worker` hosts the relay. The author supplies the destination policy and recovery authorization. |
 | `--inbox` | Selects PostgreSQL and JetStream. Adds consumer ledger, payload digest, quarantine, durable pull and replay checks. |
-| `--jobs` | Selects PostgreSQL. Adds matching rivermigrate, typed workers, maintenance eligibility, budgets and recovery tests. |
+| `--jobs` | Selects PostgreSQL. Adds matching rivermigrate, typed work and a separate `cmd/<name>-jobs` for producers. A primary local worker keeps its own name. |
 | `--idempotency` | Selects PostgreSQL and supplies a receipt migration and key parser. The API author defines trusted scope, input equality, saved results and recovery. |
 | `--identity` | Verified principal, pre-read guard, operation policy hooks and a deterministic JWKS test fixture. |
 | `--observability` | Optional OTLP wiring and shared [diagnostic profile](../docs/technology.md#observability). |
+
+The [worker generator](generator/workers.go) resolves each owner's River executors from command cases. It checks the current `internal/jobregistry/registry.go` against those cases before changing the registry. Restore a missing registry from the reviewed revision. Keep callbacks in the editable commands. [Add the second queue](templates/product.md#add-publication-to-an-existing-jobs-worker) before enabling new writers.
 
 Include testkit as test-only support for selected capabilities. Share prerequisites once per owner. Report implied dependencies in the preview. Require an explicit selection of database ownership before introducing a persistent store. A configuration cannot be called complete until its generated project builds, starts, tests and shuts down.
 

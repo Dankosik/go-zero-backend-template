@@ -74,11 +74,11 @@ mise install --locked go just
 export PATH="$(mise bin-paths go just | paste -sd: -):$PATH"
 just tools --api
 just add-service solo api
-go test -mod=readonly -count=1 ./...
+just check
 go run ./services/solo/cmd/solo
 ```
 
-Send the first request above to port 8080. For a worker, Go and the module dependencies suffice. The [product guide](dev/templates/product.md) covers workers, RPC peers and the full generator installation for `just check`.
+Send the first request above to port 8080. A timer worker needs only Go and its modules. `just check` uses the tools required by all services and event schemas in the product. Follow the product guide before adding [RPC](dev/templates/product.md#add-a-pair-or-a-worker) or [event schemas](dev/templates/product.md#add-an-event-schema).
 
 ## Choose data integrations
 

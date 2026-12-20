@@ -14,12 +14,14 @@ if DEV_DIR not in sys.path:
     sys.path.insert(0, DEV_DIR)
 
 import contracts
+import security
 import verify
 
 ENV = os.environ
 CHECK_ORDER = (
     "secrets",
     "docs",
+    "policy",
     "workflows",
     "python_checks",
     "go",
@@ -28,6 +30,7 @@ CHECK_ORDER = (
     "process_contracts",
     "docker",
 )
+GO_CHECKS = {"python_checks", "go", "contracts", "migrations", "process_contracts", "docker"}
 BUILD_TAG_LINE = re.compile(r"^//go:build\s+(.+)$")
 
 
@@ -106,20 +109,24 @@ def parse_raw_diff(raw):
 
 
 def classify_changes(mode, entries, has_migrations_tool=True):
-    flags = {name: False for name in CHECK_ORDER}
-    flags["secrets"] = True
+    selected = {"secrets"}
     go_mod = False
     go_full_tests = False
     lint_all = False
-    changed_go = []
+    changed_go = set()
     docker_targets = set()
     compatibility_tests = False
     mise_changed = False
 
     for status, path in entries:
+        required = set()
         is_md = path.endswith(".md")
         if is_md:
-            flags["docs"] = True
+            required.add("docs")
+        if path == str(security.POLICY):
+            required.add("policy")
+        if mode == "template" and path == "dev/policy/contract-tests.txt":
+            required.add("process_contracts")
         if path in {"mise.toml", "mise.lock"}:
             mise_changed = True
         if (
@@ -127,42 +134,38 @@ def classify_changes(mode, entries, has_migrations_tool=True):
             or path in {"justfile", "mise.toml", "mise.lock"}
             or (path.startswith("dev/") and path.endswith((".sh", ".just")))
         ):
-            flags["workflows"] = True
+            required.add("workflows")
         if mode == "template" and (
             (path.startswith("dev/") and path.endswith(".py"))
             or path.startswith("tests/verification/")
             or (path.startswith("tests/compatibility/") and path.endswith(".py"))
         ):
-            flags["python_checks"] = True
+            required.add("python_checks")
         if path in {"go.mod", "go.sum", "dev/tools/go.mod", "dev/tools/go.sum", "mise.toml", "mise.lock"}:
             go_mod = True
-            flags["go"] = True
+            required.add("go")
             go_full_tests = True
         if path in {"dev/pr_gate.py", "dev/verify.py", ".golangci.yml", "dev/policy/mode"}:
-            flags["go"] = True
+            required.add("go")
             go_full_tests = True
             if path == ".golangci.yml":
                 lint_all = True
         if path.endswith(".go"):
-            flags["go"] = True
-            changed_go.append((status, path))
+            required.add("go")
+            changed_go.add((status, path))
             if status == "D":
                 go_full_tests = True
         if re.fullmatch(r"services/[^/]+/service\.profile", path):
-            flags["go"] = True
-            flags["contracts"] = True
+            required.update(("go", "contracts"))
             if mode == "template":
-                flags["process_contracts"] = True
+                required.add("process_contracts")
         if not is_md and (
             path.startswith(("api/", "dev/templates/", "dev/generator/", "tests/compatibility/"))
-            or path == "buf.yaml"
+            or path in {"buf.yaml", "dev/contracts.py"}
         ):
-            flags["contracts"] = True
+            required.add("contracts")
             if path.startswith("tests/compatibility/") or path == "dev/contracts.py":
                 compatibility_tests = True
-        if path == "dev/contracts.py":
-            flags["contracts"] = True
-            compatibility_tests = True
         is_migration = bool(
             re.search(r"/migrations/[^/]+\.sql$", path)
             or re.fullmatch(r"services/[^/]+/(?:postgres\.json|verify\.sql)", path)
@@ -170,14 +173,21 @@ def classify_changes(mode, entries, has_migrations_tool=True):
             or path.startswith("dev/migrate/")
         )
         if has_migrations_tool and not is_md and is_migration:
-            flags["migrations"] = True
+            required.add("migrations")
+
+        if path in {"deploy/postgres.sql", "deploy/valkey.conf"}:
+            required.add("go")
+            go_full_tests = True
+            if mode == "product":
+                required.add("docker")
+                docker_targets.add("*")
 
         smoke_or_cfg = re.fullmatch(
             r"services/([a-z][a-z0-9]*)/(?:etc/([a-z0-9-]+)\.yaml|smoke/([a-z0-9-]+)/.+)",
             path,
         )
         if not is_md and smoke_or_cfg:
-            flags["docker"] = True
+            required.add("docker")
             docker_targets.add(f"{smoke_or_cfg[1]}/{smoke_or_cfg[2] or smoke_or_cfg[3]}")
         elif not is_md and (
             path
@@ -192,7 +202,7 @@ def classify_changes(mode, entries, has_migrations_tool=True):
             }
             or path.startswith(("internal/probe/", "dev/internal/probe/"))
         ):
-            flags["docker"] = True
+            required.add("docker")
             docker_targets.add("*")
 
         if (
@@ -215,29 +225,31 @@ def classify_changes(mode, entries, has_migrations_tool=True):
                 or path in {"go.mod", "go.sum"}
             )
         ):
-            flags["process_contracts"] = True
+            required.add("process_contracts")
+        if not required:
+            required.add("go")
+            go_full_tests = True
+        selected.update(required)
 
-    if not any(flags[name] for name in CHECK_ORDER if name != "secrets"):
-        flags["go"] = True
+    if not entries:
+        selected.add("go")
         go_full_tests = True
 
+    flags = {name: name in selected for name in CHECK_ORDER}
     checks = [name for name in CHECK_ORDER if flags[name]]
     mise_tools = select_mise_tools(flags, go_mod)
-    needs_go = any(
-        flags[name] for name in ("go", "contracts", "migrations", "process_contracts", "docker")
-    )
     return dict(
         checks=checks,
         flags=flags,
         go_mod=go_mod,
         go_full_tests=go_full_tests,
         lint_all=lint_all,
-        changed_go=changed_go,
+        changed_go=sorted(changed_go),
         docker_targets=sorted(docker_targets),
         compatibility_tests=compatibility_tests,
         mise_changed=mise_changed,
         mise_tools=mise_tools,
-        needs_go_cache=needs_go,
+        needs_go_cache=bool(selected & GO_CHECKS),
         needs_tools_cache=flags["contracts"] or flags["migrations"],
         needs_docker_cache=flags["docker"],
     )
@@ -247,7 +259,7 @@ def select_mise_tools(flags, go_mod):
     tools = ["gitleaks", "jq"]
     if flags["docs"]:
         tools.append("lychee")
-    if any(flags[name] for name in ("go", "contracts", "migrations", "process_contracts", "docker")):
+    if any(flags[name] for name in GO_CHECKS):
         tools.append("go")
     if flags["go"]:
         tools.append("golangci-lint")
@@ -495,6 +507,12 @@ def run_docs(plan, scratch):
         )
 
 
+def run_policy():
+    policy = security.POLICY
+    verify.require(policy.is_file() and not policy.is_symlink(), f"Expected a regular {policy}")
+    security.exceptions(policy.read_bytes())
+
+
 def run_workflows(plan):
     run_cmd("actionlint")
     run_cmd("zizmor", "--offline", "--min-severity", "medium", ".github/workflows")
@@ -554,7 +572,8 @@ def run_go(plan, scratch):
     if scope["test_pkgs"]:
         ENV["REPO_SCRATCH"] = str(scratch)
         print("Testing packages: " + " ".join(scope["test_pkgs"]), flush=True)
-        verify.suite("race", ["-race", *scope["test_pkgs"]], set())
+        expected = verify.service_cases(plan["inputs"]["mode"], scope["module_path"], scope["test_pkgs"])
+        verify.suite("race", ["-race", *scope["test_pkgs"]], expected)
 
     if plan["go_mod"] and not plan["allow_dirty"]:
         report = scratch / "lockfiles"
@@ -616,9 +635,19 @@ def run_process_contracts(plan, scratch):
         return
     ENV["REPO_SCRATCH"] = str(scratch)
     root = verify.output("go", "list", "-m")
-    names = Path("dev/policy/contract-tests.txt").read_text().splitlines()
-    expected = {(root + "/tests/contract", name) for name in names}
+    expected = verify.template().contract_tests(root)
     verify.suite("contract", ["-tags", "foundation", "./tests/contract"], expected)
+
+
+def select_runtime_images(targets, requested):
+    selected = set(requested)
+    if not selected or "*" in selected or selected - targets.keys():
+        return set(targets)
+    consumers = {key for key, target in targets.items() if selected.intersection(target.get("peers") or [])}
+    selected.update(consumers)
+    for key in list(selected):
+        selected.update(targets[key].get("peers") or [])
+    return selected
 
 
 def run_docker(plan, scratch):
@@ -630,17 +659,7 @@ def run_docker(plan, scratch):
         run_cmd("bash", "dev/tools.sh", "plugins")
     listed = json.loads(run_cmd("go", "run", "./dev/repo", "list", "--json", capture=True).stdout)
     targets = {t["id"]: t for t in listed["targets"]}
-    wanted = set(plan["docker_targets"])
-    if not wanted or "*" in wanted:
-        selected = set(targets)
-    else:
-        selected = wanted & targets.keys()
-        if not selected:
-            selected = set(targets)
-        consumers = {key for key, t in targets.items() if selected.intersection(t.get("peers") or [])}
-        selected.update(consumers)
-        for key in list(selected):
-            selected.update(targets[key].get("peers") or [])
+    selected = select_runtime_images(targets, plan["docker_targets"])
     listed["targets"] = [t for t in listed["targets"] if t["id"] in selected]
     images_dir = scratch / "images"
     images_dir.mkdir(exist_ok=True)
@@ -664,6 +683,7 @@ def execute_plan(plan):
         runners = {
             "secrets": lambda: run_secrets(plan, scratch),
             "docs": lambda: run_docs(plan, scratch),
+            "policy": run_policy,
             "workflows": lambda: run_workflows(plan),
             "python_checks": run_python_checks,
             "go": lambda: run_go(plan, scratch),

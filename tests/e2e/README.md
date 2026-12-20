@@ -5,17 +5,20 @@ Run from the root of a clean template checkout with the [repository toolchain](.
 ```sh
 just tools
 bash dev/tools.sh messaging
-export PATH="$PWD/.tools/bin:$PATH"
+export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local
 go test -count=1 -tags=messaging -v ./tests/e2e
 ```
 
-Each case exports a fresh product, adds Solo and [installs disposable services](../adoption/messaging.go). Buf regenerates Catalog and event bindings under the product module. Go builds independent host executables. The [database fixture](../fixtures/pgtest/cluster.go) starts PostgreSQL 18.7 in Docker, publishes a random loopback port and provisions separate Orders and Audit databases. Orders has application and worker logins. Audit has a worker login. Both use a separate migrator. The [broker fixture](../fixtures/broker/server.go) starts a single file-backed JetStream server and provisions two durable subscriptions. The service processes receive only their own settings and credentials.
+Each case exports a fresh product and builds independent host executables. [TestGeneratedReadiness](generated_readiness_test.go) starts generated APIs with Maths absent, starts and stops Maths, then checks recovery on the same APIs. It covers remote Double with and without idempotency, local Double with a custom peer, and loss of required PostgreSQL access. It needs no broker.
+
+The shop cases add Solo and [install disposable services](../adoption/messaging.go). Buf regenerates Catalog and event bindings under the product module. The [database fixture](../fixtures/pgtest/cluster.go) starts PostgreSQL 18.7 in Docker, publishes a random loopback port and provisions separate Orders and Audit databases. Orders has application and worker logins. Audit has a worker login. Both use a separate migrator. The [broker fixture](../fixtures/broker/server.go) starts a single file-backed JetStream server and provisions two durable subscriptions. The service processes receive only their own settings and credentials.
 
 ## What to inspect
 
 | Case | Intervention and decisive observations |
 | --- | --- |
-| [TestMessagingDraftDelivery](messaging_test.go) | Stop JetStream, force enqueue to fail and observe a rollback. Race equal requests on two API processes. Hold the winning PostgreSQL reply at COMMIT and wait for independent evidence of the decision before dropping it. Expect 500 `outcome_unknown` and a successful replay. Verify one saved result, one publication and a separate expiry check. Change the quantity, then stop Catalog. A replay works and a fresh intent fails within budget. |
+| [TestMessagingReadiness](messaging_readiness_test.go) | Start Orders with Catalog stopped and an empty receipt table. Revoke read access to a replay filter column. The API login can still ping PostgreSQL, but readiness fails and a new process refuses startup. Restore access and verify readiness on the original process. Check the worker and Audit grants separately. |
+| [TestMessagingDraftDelivery](messaging_test.go) | Stop JetStream, force enqueue to fail and observe a rollback. Race equal requests on two API processes. Hold the winning PostgreSQL reply at COMMIT and wait for independent evidence of the decision before dropping it. Expect 500 `outcome_unknown` and a successful replay. Verify one saved result, one publication and a separate expiry check. Stop Catalog. Orders stays ready, rejects another caller and replays the buyer's exact 201 response. A fresh intent fails within budget. Recheck the draft, receipt and both jobs. |
 | [TestMessagingShutdown](messaging_shutdown_test.go) | Interrupt startup and work. Stop a relay before publishing and replace it. Hold a committed Audit reply across SIGTERM while another worker starts. Recover the unacknowledged delivery. Occupy both durable slots and kill Audit before COMMIT on the final attempt. Verify rollback, successful delivery of the other message and independent capture of the original bytes. |
 | [TestMessagingPressure](pressure_test.go) | Exercise [admission and recovery](../../docs/architecture/messaging/operations.md) with two API processes, a constrained stream, filesystem and WAL samples, and a Solo neighbor. Stop capacity samples and require new writes to fail while replay stays available. With fresh samples, deny a status write on one replica and verify a new receipt and publication job through a separate connection. |
 

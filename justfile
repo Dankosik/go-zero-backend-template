@@ -24,9 +24,12 @@ tools api="":
 audit-tools:
     bash dev/tools.sh audit
 
-[group("setup")]
-verify-tools:
+_verify-just:
     @test "{{ just_version() }}" = "1.59.0" || { echo "expected just 1.59.0, found {{ just_version() }}" >&2; exit 1; }
+
+# Verify the complete generator set, including RPC tools.
+[group("setup")]
+verify-tools: _verify-just
     go run ./dev/generator verify-tools
 
 # Diagnose the core, image or release setup.
@@ -79,20 +82,22 @@ schema:
         fi; \
     done
 
+_check-generated: _verify-just
+    go run ./dev/generator check
+
 [group("verification")]
-static-inputs: verify-tools schema
+static-inputs: _check-generated schema
     @files="$(gofmt -l .)"; if [[ -n "$files" ]]; then printf 'Run just fmt to format\n%s\n' "$files" >&2; exit 1; fi
     go mod tidy -diff
     go mod verify
     go -C dev/tools mod tidy -diff
     go -C dev/tools mod verify
-    go run ./dev/generator check
 
 [group("verification")]
 static: static-inputs
     go vet ./...
 
-# Check all generators, sources, tests and builds.
+# Check the project's generated files, sources, tests and builds.
 [group("development")]
 check: static test build
 

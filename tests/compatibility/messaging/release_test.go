@@ -93,8 +93,13 @@ func (r *reviewer) Work(ctx context.Context, job *river.Job[review]) error {
 }
 
 func registry(pool *pgxpool.Pool, publisher *jetstream.Client) *jobs.Registry {
-	r := jobs.NewRegistry()
+	r := relayRegistry(pool, publisher)
 	orders.RegisterExpiry(r, pool)
+	return r
+}
+
+func relayRegistry(pool *pgxpool.Pool, publisher *jetstream.Client) *jobs.Registry {
+	r := jobs.NewRegistry()
 	jobs.Register(r, outbox.Queue, 2, &relay.Worker{
 		Publish: publisher.Publish,
 		Authorize: func(ctx context.Context, id int64, pub outbox.PublishEventV1) error {
@@ -219,6 +224,13 @@ func TestMixedMessagingReleases(t *testing.T) {
 	publisher, err := jetstream.Open(ctx, b.Config(broker.Publisher))
 	check(t, err)
 	t.Cleanup(publisher.Conn.Close)
+	partial, stopPartial := context.WithTimeout(ctx, 5*time.Second)
+	defer stopPartial()
+	if err := jobs.Run(partial, worker, relayRegistry(worker, publisher)); !errors.Is(err, jobs.ErrUnknownKind) {
+		t.Fatalf("relay without retained expiry registration returned %v", err)
+	}
+	assert(t, db, `SELECT count(*)=2 AND bool_and(attempt=0 AND state='available')
+		AND NOT EXISTS (SELECT FROM app.river_leader) FROM app.river_job`)
 	candidateID, stop := candidate(t, db, worker, publisher)
 	await(t, db, `SELECT (SELECT count(*) FROM app.river_job WHERE state='completed')=2
 		AND EXISTS (SELECT FROM app.order_draft WHERE status='expired' AND revision=5)

@@ -13,7 +13,7 @@ export PATH="$PWD/.tools/bin:$PATH"
 python3 -IB dev/component.py preview ../acme records outbox "$approved" ../records-plan
 ```
 
-For an existing API, `jobs`, `outbox` and `idempotency` merge the generated service wiring. Jobs and Outbox add a separate `records-worker`. Inbox uses `inbox` with an existing owner to add `records-inbox` and a bounded `records-reconcile`. The exporter resolves prerequisites, retaining independent cache selection. Review the installed selectors and dependency changes in the patch. A repeated selection on the same committed result yields an empty patch.
+For an existing API, `jobs`, `outbox` and `idempotency` merge the generated service wiring. Jobs adds `records-jobs` and Outbox adds `records-worker`. Review the shared [River registry and rollout order](templates/product.md#add-publication-to-an-existing-jobs-worker) before adding the second queue. Inbox uses `inbox` with an existing owner to add `records-inbox` and a bounded `records-reconcile`. The exporter resolves prerequisites, retaining independent cache selection. Review the installed selectors and dependency changes in the patch. A repeated selection on the same committed result yields an empty patch.
 
 The installer recreates the previous starter, verifies both provenance files and compares the previous and proposed exports and scaffolds with the edited product. A missing input, overlapping edit, migration collision or incompatible dependency stops preview. Keep the checkout intact and reconcile the reported conflict in a separate reviewed change. Do not repair provenance by copying a newer hash.
 
