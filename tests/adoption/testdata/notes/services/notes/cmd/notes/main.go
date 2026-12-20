@@ -28,8 +28,8 @@ func run(file string) error {
 		return err
 	}
 
-	const publicSpaceID = 1
-	ctx, err := svc.NewServiceContext(c, publicSpaceID)
+	const publicSpaceID, fixtureActor = 1, 7
+	ctx, err := svc.NewServiceContext(c, publicSpaceID, fixtureActor)
 	if err != nil {
 		return err
 	}

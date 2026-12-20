@@ -27,7 +27,7 @@ func checkProblem(t *testing.T, w *httptest.ResponseRecorder, status int, code s
 func TestProblem(t *testing.T) {
 	for status, code := range map[int]string{
 		400: "invalid_request", 401: "unauthorized", 403: "forbidden", 404: "not_found",
-		405: "method_not_allowed", 408: "request_timeout", 413: "too_large",
+		405: "method_not_allowed", 408: "request_timeout", 409: "conflict", 413: "too_large",
 		415: "unsupported_media_type", 500: "internal", 502: "invalid_reply",
 		503: "unavailable", 504: "timeout",
 	} {
@@ -38,6 +38,9 @@ func TestProblem(t *testing.T) {
 	w := httptest.NewRecorder()
 	web.Problem(w, 999)
 	checkProblem(t, w, 500, "internal")
+	w = httptest.NewRecorder()
+	web.OutcomeUnknown(w)
+	checkProblem(t, w, 500, "outcome_unknown")
 }
 
 type input struct {

@@ -4,3 +4,14 @@ TestData/bootstrap
 TestData/roles
 TestData/sessions
 TestData/readiness
+TestData/stock
+TestData/rollback
+TestData/edits
+TestData/input
+TestData/cancel
+TestData/denied
+TestData/deferred
+TestData/delayedRead
+TestData/commitLoss
+TestData/reconcile
+TestData/inFlight
