@@ -25,6 +25,8 @@ type renameTrace struct {
 	disconnect  bool
 	bounded     bool
 	rolledBack  bool
+	updateEnd   time.Time
+	commitEnd   time.Time
 }
 
 func (r *renameTrace) TraceQueryStart(ctx context.Context, c *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
@@ -39,6 +41,12 @@ func (r *renameTrace) TraceQueryStart(ctx context.Context, c *pgx.Conn, data pgx
 		r.commands = append(r.commands, "changed connection")
 	}
 	r.commands = append(r.commands, verb)
+	switch verb {
+	case "UPDATE":
+		r.updateEnd, _ = ctx.Deadline()
+	case "COMMIT":
+		r.commitEnd, _ = ctx.Deadline()
+	}
 	if verb == "ROLLBACK" {
 		end, ok := ctx.Deadline()
 		left := time.Until(end)
@@ -212,10 +220,16 @@ func TestRollback(t *testing.T) {
 			}
 			edit.Expected, edit.Title = 1, "after"
 			trace = renameTrace{}
-			got, failure = notes.Rename(ctx, edit)
+			bounded, finish := context.WithTimeout(ctx, 1200*time.Millisecond)
+			deadline, _ := bounded.Deadline()
+			got, failure = notes.Rename(bounded, edit)
+			finish()
 			if failure != nil || got != (EditResult{Revision: 2, Changed: true}) || trace.pid != pid ||
 				strings.Join(trace.commands, " ") != "BEGIN SET INSERT UPDATE COMMIT" {
 				t.Fatal("expected one successful write on the same connection")
+			}
+			if trace.commitEnd.Sub(trace.updateEnd) != 550*time.Millisecond || deadline.Sub(trace.commitEnd) != 50*time.Millisecond {
+				t.Fatal("lost the commit or response reserve")
 			}
 			if tc.name == "cancel" {
 				trace = renameTrace{disconnect: true}
