@@ -156,11 +156,11 @@ func (l *lab) create(t *testing.T, uid, entry string, options []string, image st
 func waitOutput(ctx context.Context, id string) (string, []byte, error) {
 	status, err := exec.CommandContext(ctx, "docker", "wait", id).Output()
 	if err != nil {
-		return "", nil, err
+		return "", nil, fmt.Errorf("docker wait: %w", err)
 	}
 	logs, err := exec.CommandContext(ctx, "docker", "logs", id).CombinedOutput()
 	if err != nil {
-		return "", nil, err
+		return "", nil, fmt.Errorf("docker logs: %w", err)
 	}
 	if bytes.Contains(logs, []byte(probe.Marker)) {
 		return "", nil, errors.New("sensitive marker in process output")

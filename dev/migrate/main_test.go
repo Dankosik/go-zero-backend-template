@@ -83,7 +83,7 @@ func TestMigrationVersions(t *testing.T) {
 			t.Fatalf("migration snapshot changed for %s", name)
 		}
 	}
-	for _, extra := range []string{"00001_different.sql", "00000_zero.sql", "1_alias.sql", "00003_comment.SQL", "readme"} {
+	for _, extra := range []string{"00001_different.sql", "00000_zero.sql", "1_alias.sql", "3_alias.sql", "00003_comment.SQL", "readme"} {
 		write(extra, first)
 		reject(extra)
 		if err := os.Remove(dir + extra); err != nil {
