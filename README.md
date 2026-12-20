@@ -152,4 +152,4 @@ There are two outputs at different stages.
 
 ## Next milestone
 
-Close the [Messaging release gates](tests/messaging-release.md) before relying on the profile in a deployment.
+The [next milestone](docs/roadmap.md#delivery-order) is a working invitation flow. An administrator signs in, invites a colleague and sees the email in a local mailbox. A second product will reuse the same components to confirm a booking. The [Messaging release gates](tests/messaging-release.md) remain open.
