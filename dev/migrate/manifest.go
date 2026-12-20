@@ -10,9 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
-	"testing/fstest"
 )
 
 type source struct {
@@ -33,37 +31,11 @@ type manifest struct {
 
 var (
 	errBundle  = errors.New("migration_bundle")
-	fileName   = regexp.MustCompile(`^([0-9]{5})_[a-z][a-z0-9_]*\.sql$`)
 	commitName = regexp.MustCompile(`^[a-f0-9]{40}$`)
 	digestName = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 )
 
 func digest(b []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(b)) }
-
-func catalog(files fstest.MapFS) ([]source, error) {
-	var entries []source
-	for name, file := range files {
-		match := fileName.FindStringSubmatch(name)
-		if match == nil {
-			return nil, errSources
-		}
-		version, err := strconv.ParseInt(match[1], 10, 64)
-		if err != nil || version == 0 {
-			return nil, errSources
-		}
-		entries = append(entries, source{version, name, digest(file.Data)})
-	}
-	slices.SortFunc(entries, func(a, b source) int { return strings.Compare(a.Name, b.Name) })
-	for i := 1; i < len(entries); i++ {
-		if entries[i].Version == entries[i-1].Version {
-			return nil, errSources
-		}
-	}
-	if len(entries) == 0 {
-		return nil, errSources
-	}
-	return entries, nil
-}
 
 func executableDigest() (string, error) {
 	path, err := os.Executable()

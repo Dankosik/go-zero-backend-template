@@ -1,8 +1,11 @@
 package main
 
 import (
+	"errors"
+	"io/fs"
+	"os"
+	"slices"
 	"testing"
-	"testing/fstest"
 )
 
 func TestMigrationInput(t *testing.T) {
@@ -43,16 +46,52 @@ func TestMigrationInput(t *testing.T) {
 }
 
 func TestMigrationVersions(t *testing.T) {
-	files := fstest.MapFS{"00002_two.sql": {}, "00001_one.sql": {}}
-	ordered, err := catalog(files)
-	if err != nil || len(ordered) != 2 || ordered[0].Version != 1 || ordered[1].Version != 2 {
-		t.Fatal("expected ordered SQL")
+	t.Chdir(t.TempDir())
+	const dir = "services/ledger/migrations/"
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, contents string) {
+		t.Helper()
+		if err := os.WriteFile(dir+name, []byte(contents), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reject := func(name string) {
+		t.Helper()
+		if _, _, err := migrationFiles("ledger"); !errors.Is(err, errSources) {
+			t.Fatalf("expected migration_sources for %s, got %v", name, err)
+		}
+	}
+	reject("empty directory")
+	const first = "-- +goose Up\nSELECT 1;\n"
+	const second = "-- +goose Up\nSELECT 2;\n"
+	write("00002_two.sql", second)
+	write("00001_one.sql", first)
+	files, ordered, err := migrationFiles("ledger")
+	want := []source{
+		{1, "00001_one.sql", "sha256:b8b6e57be9b7245d97c4cd5cb483e27984439516eca0777bf189ef204c44bf51"},
+		{2, "00002_two.sql", "sha256:0f96af4144cd406998e2c38184095ddb8c1d5b6ff4c5d8b558df7722a85647a7"},
+	}
+	if err != nil || !slices.Equal(ordered, want) {
+		t.Fatalf("expected ordered SQL with original digests, got %v, %v", ordered, err)
+	}
+	write("00001_one.sql", second)
+	for name, body := range map[string]string{"00001_one.sql": first, "00002_two.sql": second} {
+		got, err := fs.ReadFile(files, name)
+		if err != nil || string(got) != body {
+			t.Fatalf("migration snapshot changed for %s", name)
+		}
 	}
 	for _, extra := range []string{"00001_different.sql", "00000_zero.sql", "1_alias.sql", "00003_comment.SQL", "readme"} {
-		files[extra] = &fstest.MapFile{}
-		if _, err := catalog(files); err == nil {
-			t.Errorf("accepted %q", extra)
+		write(extra, first)
+		reject(extra)
+		if err := os.Remove(dir + extra); err != nil {
+			t.Fatal(err)
 		}
-		delete(files, extra)
 	}
+	if err := os.Symlink("00001_one.sql", dir+"00003_link.sql"); err != nil {
+		t.Fatal(err)
+	}
+	reject("linked SQL")
 }

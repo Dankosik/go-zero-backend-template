@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing/fstest"
 	"time"
@@ -20,7 +21,10 @@ import (
 	"example.com/backend/internal/platform/postgres"
 )
 
-var errSources = errors.New("migration_sources")
+var (
+	errSources = errors.New("migration_sources")
+	fileName   = regexp.MustCompile(`^([0-9]{5})_[a-z][a-z0-9_]*\.sql$`)
+)
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--check" {
@@ -82,11 +86,7 @@ func migrate(ctx context.Context, owner string, args []string) (applied int, err
 		return 0, err
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
-	files, err := migrationFiles(owner)
-	if err != nil {
-		return 0, err
-	}
-	sources, err := catalog(files)
+	files, sources, err := migrationFiles(owner)
 	if err != nil {
 		return 0, err
 	}
@@ -112,10 +112,14 @@ func migrate(ctx context.Context, owner string, args []string) (applied int, err
 		goose.WithDisableGlobalRegistry(true),
 		goose.WithTableName(journalTable),
 		goose.WithSessionLocker(guard))
-	if err != nil || len(provider.ListSources()) != len(files) {
+	if err != nil {
 		return 0, errSources
 	}
-	for i, entry := range provider.ListSources() {
+	listed := provider.ListSources()
+	if len(listed) != len(sources) {
+		return 0, errSources
+	}
+	for i, entry := range listed {
 		if entry.Path != sources[i].Name || entry.Version != sources[i].Version {
 			return 0, errSources
 		}
@@ -139,38 +143,47 @@ func migrate(ctx context.Context, owner string, args []string) (applied int, err
 	return applied, guard.verify(ctx, db, checkSQL)
 }
 
-func migrationFiles(owner string) (files fstest.MapFS, err error) {
+func migrationFiles(owner string) (files fstest.MapFS, sources []source, err error) {
 	var dir string
 	for _, part := range []string{"services", owner, "migrations"} {
 		dir = filepath.Join(dir, part)
 		info, err := os.Lstat(dir)
 		if err != nil || !info.IsDir() {
-			return nil, errSources
+			return nil, nil, errSources
 		}
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return nil, errSources
+		return nil, nil, errSources
 	}
 	defer func() { err = errors.Join(err, root.Close()) }()
 	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil || len(entries) == 0 {
-		return nil, errSources
+		return nil, nil, errSources
 	}
 	files = make(fstest.MapFS, len(entries))
-	for _, entry := range entries {
+	sources = make([]source, len(entries))
+	var previous int64
+	for i, entry := range entries {
 		name := entry.Name()
+		match := fileName.FindStringSubmatch(name)
 		info, err := entry.Info()
-		if err != nil || !info.Mode().IsRegular() || filepath.Ext(name) != ".sql" {
-			return nil, errSources
+		if err != nil || !info.Mode().IsRegular() || match == nil {
+			return nil, nil, errSources
+		}
+		version, err := strconv.ParseInt(match[1], 10, 64)
+		if err != nil || version <= previous {
+			return nil, nil, errSources
 		}
 		data, err := root.ReadFile(name)
 		if err != nil {
-			return nil, errSources
+			return nil, nil, errSources
 		}
 		files[name] = &fstest.MapFile{Data: data}
+		sources[i] = source{version, name, digest(data)}
+		previous = version
 	}
-	return files, nil
+	return files, sources, nil
 }
 
 var (
