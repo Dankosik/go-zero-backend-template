@@ -18,6 +18,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"example.com/backend/internal/probe"
 )
 
 const ownerLabel = "dev.smoke.owner="
@@ -105,7 +107,11 @@ func (g group) cleanup(t *testing.T) {
 			if docker(t, "inspect", "--format", `{{index .Config.Labels "dev.smoke.project"}}`, id) != g.Project {
 				t.Fatal("foreign container shares the owner label, refusing cleanup")
 			}
-			if !t.Failed() && docker(t, "inspect", "--format", "{{.State.Running}}", id) == "true" {
+			if docker(t, "inspect", "--format", `{{index .Config.Labels "dev.smoke.role"}}`, id) == "postgres" {
+				if err := probe.StopPostgres(id); err != nil {
+					t.Error(err)
+				}
+			} else if !t.Failed() && docker(t, "inspect", "--format", "{{.State.Running}}", id) == "true" {
 				docker(t, "stop", "--timeout", "8", id)
 			}
 			docker(t, "rm", "-fv", id)

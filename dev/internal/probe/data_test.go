@@ -214,7 +214,7 @@ func (g *group) stores(t *testing.T) []string {
 		require(t, os.WriteFile(filepath.Join(server, "password"), probe.Password(), 0444))
 		require(t, os.WriteFile(filepath.Join(server, "pg_hba.conf"), []byte(probe.HostAuthentication), 0444))
 		id := g.dependency(t, "999:999", "bash", probe.PostgresImage, "--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777", "--tmpfs", "/var/run/postgresql:rw,noexec,nosuid,uid=999,gid=999,mode=0700",
-			"--mount", mount(server, "/server"), "-e", "POSTGRES_PASSWORD_FILE=/server/password", probe.PostgresImage, "-euc", probe.PostgresStartup)
+			"--label", "dev.smoke.role=postgres", "--mount", mount(server, "/server"), "-e", "POSTGRES_PASSWORD_FILE=/server/password", probe.PostgresImage, "-euc", probe.PostgresStartup)
 		probe.WaitPostgres(t, id)
 		for _, p := range roles {
 			if p.Postgres {

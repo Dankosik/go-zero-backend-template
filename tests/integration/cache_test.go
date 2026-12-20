@@ -65,14 +65,18 @@ func TestCache(t *testing.T) {
 	docker(t, "start", cache)
 	t.Run("recovery", func(t *testing.T) { l.probe(t, "TestCacheRecovery") })
 	l.psql(t, "notes", "INSERT INTO app.note(space_id,id,title) SELECT 1,id,'item-'||id FROM generate_series(201,210) id;")
-	t.Run("restart", func(t *testing.T) {
+	if !t.Run("restart", func(t *testing.T) {
 		l.exerciseRestart(t)
 		if instance(t, a) != beforeA || instance(t, b) != beforeB {
 			t.Fatal("application restarted with a store")
 		}
-	})
+	}) {
+		return
+	}
 	logs := stop(t, a) + "\n" + stop(t, b)
-	t.Run("rotation", func(t *testing.T) { l.rotate(t, cache) })
+	if !t.Run("rotation", func(t *testing.T) { l.rotate(t, cache) }) {
+		return
+	}
 	t.Run("markers", func(t *testing.T) {
 		app := l.serve(t)
 		l.probe(t, "TestMarkers")
@@ -104,7 +108,7 @@ func TestCache(t *testing.T) {
 	})
 	t.Run("solo", func(t *testing.T) {
 		stop(t, cache)
-		stop(t, l.pg)
+		check(t, probe.StopPostgres(l.pg))
 		for _, id := range []string{l.pg, cache} {
 			if docker(t, "inspect", "--format", "{{.State.Running}}", id) != "false" {
 				t.Fatal("neighbor still running")

@@ -3,6 +3,7 @@
 package probe
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -11,6 +12,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -89,6 +91,23 @@ func PSQL(t *testing.T, id, database, sql string, opts ...string) string {
 		t.Fatalf("operator step failed in %s: %v", database, err)
 	}
 	return strings.TrimSpace(string(out))
+}
+
+func StopPostgres(id string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(ctx, "docker", "stop", "--timeout", "45", id).Run(); err != nil {
+		return fmt.Errorf("stop PostgreSQL: %w", err)
+	}
+	state, err := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}", id).Output()
+	if err != nil || strings.TrimSpace(string(state)) != "exited 0 false" {
+		return errors.New("PostgreSQL failed to finish a clean shutdown")
+	}
+	logs, err := exec.CommandContext(ctx, "docker", "logs", id).CombinedOutput()
+	if err != nil || bytes.Contains(logs, []byte(Marker)) {
+		return errors.New("missing or sensitive PostgreSQL output")
+	}
+	return nil
 }
 
 func WaitPostgres(t *testing.T, id string) {

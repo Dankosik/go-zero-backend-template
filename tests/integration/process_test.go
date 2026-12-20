@@ -23,7 +23,7 @@ func instance(t *testing.T, id string) string {
 
 func (l *lab) exerciseRestart(t *testing.T) {
 	t.Helper()
-	stop(t, l.pg)
+	check(t, probe.StopPostgres(l.pg))
 	l.probe(t, "TestEngineOffline")
 	docker(t, "start", l.pg)
 	probe.WaitPostgres(t, l.pg)
@@ -54,7 +54,7 @@ func (l *lab) rotate(t *testing.T, cache string) {
 		t.Fatal("expected the original authenticated database session")
 	}
 	stop(t, cache)
-	stop(t, l.pg)
+	check(t, probe.StopPostgres(l.pg))
 	crt := probe.IssueTLS(t, l.scratch, "postgres", "valkey")
 	for _, dir := range []string{"probe", "notes_app", "notes_migrator"} {
 		write(t, l.scratch+"/"+dir+"/ca.crt", crt)
