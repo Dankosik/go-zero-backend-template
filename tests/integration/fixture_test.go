@@ -43,7 +43,7 @@ func (l *lab) installNotes(t *testing.T, cache bool) {
 			return err
 		}
 		if d.IsDir() {
-			if path == "upgrade" || path == "display" && !cache {
+			if path == "display" && !cache {
 				return fs.SkipDir
 			}
 			return nil

@@ -51,9 +51,7 @@ func (l *RenameNoteLogic) RenameNote(req *types.RenameNoteRequest) (*types.Renam
 		return nil, err
 	}
 	{{- if .Cache}}
-	if result.Changed {
-		l.preview.Invalidate(l.ctx, *req.ID, result)
-	}
+	l.preview.Invalidate(l.ctx, *req.ID, result)
 	{{- end}}
 	return &types.RenameNoteResponse{Revision: result.Revision}, nil
 }

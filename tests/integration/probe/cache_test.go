@@ -145,7 +145,11 @@ func TestDisplay(t *testing.T) {
 		t.Fatal("cold miss did not cause exactly one source read")
 	}
 	raw, err := op.Get(ctx, key(1)).Bytes()
-	if err != nil || op.PTTL(ctx, key(1)).Val() <= 0 || op.PTTL(ctx, key(1)).Val() > 1949*time.Millisecond {
+	if err != nil {
+		t.Fatal("missing cached display")
+	}
+	ttl, err := op.PTTL(ctx, key(1)).Result()
+	if err != nil || ttl <= 0 || ttl > 1949*time.Millisecond {
 		t.Fatal("missing bounded fill")
 	}
 	execSQL(t, observer, "BEGIN; LOCK TABLE app.note IN ACCESS EXCLUSIVE MODE")
