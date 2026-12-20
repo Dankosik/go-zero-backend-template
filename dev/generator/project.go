@@ -36,13 +36,16 @@ func run(args []string) error {
 }
 
 func newProject(modulePath, destination string, options ...string) error {
+	var keys []string
 	for i, option := range options {
-		if key, ok := strings.CutPrefix(option, "--"); !ok || profile.DataAssets(key) == nil {
-			return errors.New("unknown project option, expected --postgres or --cache")
+		key, ok := strings.CutPrefix(option, "--")
+		if !ok || profile.DataAssets(key) == nil {
+			return fmt.Errorf("unknown project option at position %d, expected --postgres or --cache", i+1)
 		}
-		if slices.Contains(options[:i], option) {
+		if slices.Contains(keys, key) {
 			return fmt.Errorf("expected at most one %s option", option)
 		}
+		keys = append(keys, key)
 	}
 	if err := module.CheckPath(modulePath); err != nil {
 		return err
@@ -63,11 +66,11 @@ func newProject(modulePath, destination string, options ...string) error {
 	if _, err := projectGit("diff", "--quiet", "--no-ext-diff", commit, "--", "dev/generator/project.go", "dev/internal/profile/assets.go"); err != nil {
 		return errors.New("commit the project exporter and component selection before exporting")
 	}
-	files, err := projectFiles(commit, options)
+	files, err := projectFiles(commit, keys)
 	if err != nil {
 		return err
 	}
-	if err := configureProject(files, commit, modulePath, options...); err != nil {
+	if err := configureProject(files, commit, modulePath, keys...); err != nil {
 		return err
 	}
 	var p plan
@@ -186,7 +189,7 @@ var projectAssets = []string{
 	"dev/templates/goctl/rpc/logic.tpl", "dev/templates/goctl/rpc/logic-func.tpl",
 }
 
-func projectFiles(commit string, options []string) (map[string][]byte, error) {
+func projectFiles(commit string, keys []string) (map[string][]byte, error) {
 	assets := map[string]string{
 		"dev/templates/product.md":                "README.md",
 		"dev/templates/product-security.md":       "SECURITY.md",
@@ -195,8 +198,8 @@ func projectFiles(commit string, options []string) (map[string][]byte, error) {
 	for _, name := range projectAssets {
 		assets[name] = name
 	}
-	for _, option := range options {
-		for _, name := range profile.DataAssets(strings.TrimPrefix(option, "--")) {
+	for _, key := range keys {
+		for _, name := range profile.DataAssets(key) {
 			assets[name] = name
 		}
 	}
@@ -245,7 +248,7 @@ func projectModule(data []byte) (*modfile.File, error) {
 	return mod, nil
 }
 
-func configureProject(files map[string][]byte, commit, modulePath string, options ...string) error {
+func configureProject(files map[string][]byte, commit, modulePath string, keys ...string) error {
 	for _, name := range []string{".foundation.json", ".foundation-files.json"} {
 		if _, exists := files[name]; exists {
 			return fmt.Errorf("conflicting product output %q", name)
@@ -283,8 +286,8 @@ func configureProject(files map[string][]byte, commit, modulePath string, option
 		"module":            modulePath,
 		"generator_version": profile.GeneratorVersion,
 	}
-	for _, option := range options {
-		provenance[strings.TrimPrefix(option, "--")] = "true"
+	for _, key := range keys {
+		provenance[key] = "true"
 	}
 	manifest, err := json.MarshalIndent(provenance, "", "  ")
 	if err != nil {

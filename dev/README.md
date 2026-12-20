@@ -84,6 +84,8 @@ Include testkit as test-only support for selected capabilities. Share prerequisi
 
 ## Later component changes
 
+An unknown `new-project` option is identified by its position after the destination, starting at 1. Its value stays out of the error. Pass `--postgres` and `--cache` at most once each, in either order. The exporter uses the same component keys for the installed files and `.foundation.json`.
+
 The [component files](internal/profile/assets.go) have one owner shared by the exporter and inventory reader. The exporter rejects incompatible module replacements and ignore directives, runs Go module resolution in the staged product and computes the delivery inventory from the resulting files. The [live command check](repo/data.go) validates the module, origin format, generation version and selected files. Presence of an indirect dependency never starts a service. Initial hashes describe delivery. They do not freeze editable files after adoption.
 
 Create a project in a temporary location and refuse to replace a destination. To add a component, render the previous and proposed profiles at the same template version. Apply their difference against the actual edited service only after checking the whole patch. On conflict, report the files and leave the checkout unchanged. Avoid rewriting migration history.
