@@ -23,6 +23,7 @@ internal/platform/outbox TestPublicationMessage
 internal/platform/outbox/relay TestRelayRefusesUnconfirmedOrUnauthorizedPublication
 internal/platform/outbox/relay TestRelayRefusesUnconfirmedOrUnauthorizedPublication/interrupted_authorization
 internal/platform/outbox/relay TestRelayRefusesUnconfirmedOrUnauthorizedPublication/cancelled_after_authorization
+internal/platform/outbox/relay TestIncompleteRelayRefusedBeforeStartup
 internal/platform/web TestRecordedSpansExcludeUntrustedRequestData
 tests/adoption TestEditedComponent
 tests/adoption TestMessagingProducts
@@ -120,7 +121,6 @@ tests/messaging/database TestRiverMigration/before_goose
 tests/messaging/database TestRiverMigration/populated
 tests/messaging/database TestRiverPrivileges
 tests/messaging/database TestWorkerRoles
-tests/messaging/database TestIncompleteRelayRefusedBeforeStartup
 tests/messaging/database TestRecoveryConstraints
 tests/messaging/database TestRecoveryConstraints/audit/active_attempt
 tests/messaging/database TestRecoveryConstraints/audit/case_state
