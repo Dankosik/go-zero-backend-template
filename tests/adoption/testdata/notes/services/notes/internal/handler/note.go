@@ -1,0 +1,30 @@
+package handler
+
+import (
+	"net/http"
+
+	"example.org/library/internal/platform/web"
+	"example.org/library/services/notes/internal/svc"
+
+	"github.com/zeromicro/go-zero/rest/httpx"
+)
+
+func decodeNote[T any](w http.ResponseWriter, r *http.Request, maxBytes int64, req *T) bool {
+	if !svc.Allowed() {
+		web.Problem(w, http.StatusForbidden)
+		return false
+	}
+	return web.Decode(w, r, maxBytes, req)
+}
+
+func writeNote(w http.ResponseWriter, r *http.Request, resp any, err error) {
+	if err == nil {
+		httpx.OkJsonCtx(r.Context(), w, resp)
+		return
+	}
+	if problem, ok := err.(interface{ HTTPStatus() int }); ok {
+		web.Problem(w, problem.HTTPStatus())
+		return
+	}
+	web.Problem(w, http.StatusInternalServerError)
+}

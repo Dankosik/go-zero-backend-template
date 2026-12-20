@@ -8,6 +8,8 @@ Run [the implemented local checks](foundation.md) for the go-zero slice. The ful
 
 ## Test ownership
 
+The [data checks](data.md) run outside ordinary unit tests. They create a fresh product from committed inputs and use an isolated loopback network. Missing Docker, omitted required tests and skipped cases fail the full template check.
+
 | Location | Scope | Example |
 | --- | --- | --- |
 | Beside the Go package | Business rules, adapters, deterministic clocks, concurrency and leak checks | A changed price prevents a new write. A saved draft replays independently. |

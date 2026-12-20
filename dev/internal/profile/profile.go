@@ -52,7 +52,7 @@ func (owners Owners) Observe(parts []string, regular bool) {
 	last := parts[len(parts)-1]
 	var name string
 	switch {
-	case parts[0] == "services" && (command || strings.EqualFold(parts[2], "service.profile") || parts[2] == "smoke" || strings.HasSuffix(last, ".go")):
+	case parts[0] == "services" && (command || strings.EqualFold(parts[2], "service.profile") || parts[2] == "smoke" || parts[2] == "migrations" || strings.HasSuffix(last, ".go")):
 		name = parts[1]
 	case parts[0] == "api" && parts[1] == "http" && strings.HasSuffix(last, ".api"):
 		name = strings.TrimSuffix(strings.Join(parts[2:], "/"), ".api")

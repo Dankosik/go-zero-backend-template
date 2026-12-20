@@ -114,6 +114,9 @@ func (p platform) imageContext(module string, t target, dest string) error {
 			return fmt.Errorf("%s: excluded package", pkg.Dir)
 		}
 		if "./"+pkg.Dir == t.Package && pkg.Name == "main" {
+			if err := t.checkDataImports(pkg.importedData); err != nil {
+				return err
+			}
 			found = true
 		}
 		if len(pkg.SysoFiles) != 0 || len(pkg.CgoFiles) != 0 {

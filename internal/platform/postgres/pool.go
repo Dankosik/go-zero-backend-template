@@ -1,0 +1,178 @@
+package postgres
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/netip"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
+)
+
+type Config struct {
+	Address      string
+	Database     string
+	User         string
+	PasswordFile string
+	CAFile       string
+	MaxConns     int32
+}
+
+const maxPostgresBackends = 1<<18 - 1
+
+var (
+	ErrConfig = errors.New("postgres_config")
+	ErrTarget = errors.New("postgres_target")
+	ownerName = regexp.MustCompile("^[a-z][a-z0-9]{0,30}$")
+)
+
+func NewPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
+	pool, err := connectionConfig(ctx, owner, owner+"_app", cfg)
+	if err != nil {
+		return nil, err
+	}
+	params := pool.ConnConfig.RuntimeParams
+	params["lock_timeout"] = "75ms"
+	params["statement_timeout"] = "250ms"
+	params["idle_in_transaction_session_timeout"] = "2s"
+	pool.AfterConnect = checkTarget(owner, owner+"_app", false)
+	return pgxpool.NewWithConfig(ctx, pool)
+}
+
+func NewMigrationDB(ctx context.Context, owner string, cfg Config) (*sql.DB, error) {
+	if cfg.MaxConns != 1 {
+		return nil, ErrConfig
+	}
+	pool, err := connectionConfig(ctx, owner, owner+"_migrator", cfg)
+	if err != nil {
+		return nil, err
+	}
+	params := pool.ConnConfig.RuntimeParams
+	params["lock_timeout"] = "1s"
+	params["statement_timeout"] = "5s"
+	check := checkTarget(owner, owner+"_migrator", true)
+	db := stdlib.OpenDB(*pool.ConnConfig, stdlib.OptionAfterConnect(func(ctx context.Context, conn *pgx.Conn) error {
+		if err := check(ctx, conn); err != nil {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
+			defer cancel()
+			return errors.Join(err, conn.Close(cleanup))
+		}
+		return nil
+	}))
+	db.SetMaxOpenConns(1)
+	return db, nil
+}
+
+func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgxpool.Config, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, ok := ctx.Deadline(); !ok || !ownerName.MatchString(owner) || cfg.Database != owner || cfg.User != user ||
+		cfg.MaxConns < 1 || cfg.MaxConns > maxPostgresBackends {
+		return nil, ErrConfig
+	}
+	address, err := netip.ParseAddrPort(cfg.Address)
+	if err != nil || !address.Addr().IsLoopback() || address.Addr().Zone() != "" || address.Port() == 0 || address.String() != cfg.Address {
+		return nil, ErrConfig
+	}
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(entry, "PG") {
+			return nil, ErrConfig
+		}
+	}
+	if cfg.CAFile == "system" || !regularFile(cfg.CAFile) || !regularFile(cfg.PasswordFile) {
+		return nil, ErrConfig
+	}
+	params := url.Values{
+		"sslmode":      {"verify-full"},
+		"sslrootcert":  {cfg.CAFile},
+		"sslcertmode":  {"disable"},
+		"passfile":     {""},
+		"require_auth": {"scram-sha-256"},
+	}
+	dsn := url.URL{
+		Scheme:   "postgres",
+		Host:     address.String(),
+		User:     url.User(user),
+		Path:     "/" + owner,
+		RawQuery: strings.ReplaceAll(params.Encode(), "+", "%20"),
+	}
+	pool, err := pgxpool.ParseConfig(dsn.String())
+	if err != nil {
+		return nil, ErrConfig
+	}
+	conn := pool.ConnConfig
+	if conn.Host != address.Addr().String() || conn.Port != address.Port() || conn.Database != owner || conn.User != user ||
+		len(conn.Fallbacks) != 0 || conn.TLSConfig == nil || conn.TLSConfig.InsecureSkipVerify ||
+		conn.TLSConfig.ServerName != conn.Host || conn.TLSConfig.RootCAs == nil || conn.SSLCertMode != "disable" {
+		return nil, ErrConfig
+	}
+	secret, err := os.ReadFile(cfg.PasswordFile)
+	if err != nil {
+		return nil, ErrConfig
+	}
+	password := string(secret)
+	if line, ok := strings.CutSuffix(password, "\n"); ok {
+		password = strings.TrimSuffix(line, "\r")
+	}
+	if strings.TrimSpace(password) == "" || strings.ContainsAny(password, "\x00\r\n") {
+		return nil, ErrConfig
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	conn.Password = password
+	conn.ConnectTimeout = 500 * time.Millisecond
+	pool.MaxConns = cfg.MaxConns
+	pool.MinConns = 0
+	pool.MinIdleConns = 0
+	return pool, nil
+}
+
+func regularFile(name string) bool {
+	info, err := os.Stat(name)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func checkTarget(database, user string, migrator bool) func(context.Context, *pgx.Conn) error {
+	return func(parent context.Context, conn *pgx.Conn) error {
+		ctx, cancel := context.WithTimeout(parent, 250*time.Millisecond)
+		defer cancel()
+		var ok bool
+		err := conn.QueryRow(ctx, `SELECT current_database()::text = $1
+			AND session_user::text = $2 AND current_user::text = $2
+			AND current_setting('search_path') = 'app, pg_temp'
+			AND current_schemas(false) = ARRAY['app']::name[]
+			AND NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean
+			AND r.rolcanlogin AND NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
+			AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid)
+			AND d.datdba <> r.oid AND has_database_privilege(d.oid, 'CONNECT')
+			AND ($3 OR NOT EXISTS (SELECT FROM pg_catalog.pg_shdepend dep
+				WHERE dep.dbid = d.oid AND dep.refclassid = 'pg_catalog.pg_authid'::regclass
+				AND dep.refobjid = r.oid AND dep.deptype = 'o'))
+			AND NOT has_database_privilege(d.oid, 'CREATE,TEMPORARY')
+			AND NOT EXISTS (SELECT FROM pg_catalog.pg_namespace n
+				WHERE n.nspowner = r.oid OR (n.nspname NOT IN ('app', 'migrations') AND has_schema_privilege(n.oid, 'CREATE')))
+			AND has_schema_privilege('app', 'USAGE')
+			AND has_schema_privilege('app', 'CREATE') = $3
+			AND has_schema_privilege('migrations', 'USAGE') = $3
+			AND has_schema_privilege('migrations', 'CREATE') = $3
+			FROM pg_catalog.pg_roles r
+			JOIN pg_catalog.pg_database d ON d.datname = current_database()
+			WHERE r.rolname = session_user`, database, user, migrator).Scan(&ok)
+		if err != nil || !ok {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return ErrTarget
+		}
+		return nil
+	}
+}

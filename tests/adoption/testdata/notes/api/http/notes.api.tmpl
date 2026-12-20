@@ -1,0 +1,54 @@
+syntax = "v1"
+
+info (
+    title: "Notes"
+    version: "1.0.0"
+)
+
+type DoubleRequest {
+    Value *int32 `json:"value"`
+}
+
+type DoubleResponse {
+    Result int64 `json:"result"`
+}
+
+type GetNoteRequest {
+    ID int64 `json:"id"`
+}
+
+type GetNoteResponse {
+    Title string `json:"title"`
+    Revision int64 `json:"revision"`
+}
+{{- if .Postgres}}
+
+type RenameNoteRequest {
+    ID *int64 `json:"id"`
+    Expected *int64 `json:"expected"`
+    Op *string `json:"op"`
+    Title *string `json:"title"`
+}
+
+type RenameNoteResponse {
+    Revision int64 `json:"revision"`
+}
+{{- end}}
+
+service notes-api {
+    @handler Double
+    post /v1/double (DoubleRequest) returns (DoubleResponse)
+
+    @handler GetNote
+    post /v1/notes/get (GetNoteRequest) returns (GetNoteResponse)
+{{- if .Cache}}
+
+    @handler DisplayNote
+    post /v1/notes/display (GetNoteRequest) returns (GetNoteResponse)
+{{- end}}
+{{- if .Postgres}}
+
+    @handler RenameNote
+    post /v1/notes/rename (RenameNoteRequest) returns (RenameNoteResponse)
+{{- end}}
+}

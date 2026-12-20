@@ -48,7 +48,7 @@ def repository_mode():
     if mode == "template":
         require(not provenance.exists() and not index.exists(), "Template cannot have product provenance")
         for name in ("dev/template_checks.py", "dev/product.sh", "dev/policy/service-tests.json",
-                     "dev/policy/contract-tests.txt"):
+                     "dev/policy/contract-tests.txt", "dev/policy/data-tests.txt"):
             require(Path(name).is_file() and not Path(name).is_symlink(), f"Missing template input: {name}")
     else:
         require(mode == "product" and provenance.is_file() and index.is_file()
@@ -295,6 +295,14 @@ def suite(name, args, expected):
 
 def record_tests(mode, stage):
     root = output("go", "list", "-m")
+    if stage == "data":
+        names = Path("dev/policy/data-tests.txt").read_text().splitlines()
+        require(mode == "template" and names and len(names) == len(set(names)), "Invalid data test policy")
+        cases, meta = suite("data", ["-tags", "data", "-timeout", "15m", "./tests/integration"],
+                            {(root + "/tests/integration", name) for name in names})
+        meta["required"] = names
+        write(Path(ENV["REPO_SCRATCH"], "data.json"), dict(tests=cases, suites={"data": meta}))
+        return
     required = {(root + "/dev/generator", "TestCheckBoundariesIncludesTestImports"),
                 (root + "/dev/generator", "TestPlanPreflightsAllOutputsBeforeWriting"),
                 (root + "/dev/generator", "TestRepositoryImportBoundaries"),
@@ -302,6 +310,20 @@ def record_tests(mode, stage):
                 (root + "/dev/repo", "TestRepositoryCLI/context"),
                 (root + "/dev/repo", "TestRepositoryCLI/embeddedPrivateAsset")}
     require(mode == repository_mode(), "Test mode differs from the checkout")
+    selected = {} if mode == "template" else json.loads(Path(".foundation.json").read_bytes())
+    if mode == "template" or selected.get("postgres") == "true":
+        required.update({(root + "/dev/migrate", "TestMigrationInput"),
+                         (root + "/dev/migrate", "TestMigrationVersions")})
+        required.update((root + "/internal/platform/postgres", name) for name in (
+            "TestNewPoolUsesOnlyTheConfiguredApplicationSession", "TestNewMigrationDBRequiresOneMigratorSession",
+            "TestConstructorsRequireTheSelectedOwnerAndRole", "TestConstructorsRequireLiveBoundedContext",
+            "TestConstructorsRejectInvalidTargets", "TestConstructorsRejectInvalidFiles",
+            "TestConstructorsRejectAmbientPostgresSettings"))
+    if mode == "template" or selected.get("cache") == "true":
+        required.update((root + "/internal/platform/redis", name) for name in (
+            "TestNewClientPinsAddressCredentialsAndTrust", "TestNewClientBoundsEachPoolIndependently",
+            "TestNewClientUsesOneBoundedAttempt", "TestNewClientRejectsInvalidTargets",
+            "TestNewClientRequiresExternalCAAndSingleLinePassword"))
     if mode == "template":
         suites = template().test_suites(root, stage, required)
     else:
@@ -326,7 +348,7 @@ def finish(folder):
     phases = (scratch / "phases").read_text().splitlines()
     checks = dict(tested=inputs["tested"], attempt=inputs["attempt"], run_id=inputs["run_id"],
                   status="pass", phases=phases, tests=[], suites={}, plan=digest(folder / "plan.json"))
-    for name in ("plain", "source"):
+    for name in (["plain", "source", "data"] if inputs["mode"] == "template" else ["plain", "source"]):
         data = json.loads((scratch / (name + ".json")).read_bytes())
         checks["tests"].extend(data["tests"])
         checks["suites"].update(data["suites"])

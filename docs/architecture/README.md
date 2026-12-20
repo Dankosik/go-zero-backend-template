@@ -17,6 +17,8 @@ The [standalone API](../../services/standalone/cmd/standalone/main.go) requires 
 
 ## Four responsibilities
 
+The [data profile](../decisions/011-postgres.md) adds an optional connection constructor and a separately built tool. The [temporary service](../../tests/adoption/testdata/notes) demonstrates the editable wiring. A concrete adapter owns the service SQL. ServiceContext owns shutdown. Keep pool access out of transaction participants and do not import logic from the adapter. Generated logic already depends on the service context.
+
 | Layer | Owns | Delegates |
 | --- | --- | --- |
 | Business services | Use cases, data, transaction boundaries, permissions, public contracts, freshness and the meaning of events | Scheduling, connections, transport plumbing and routine diagnostics |

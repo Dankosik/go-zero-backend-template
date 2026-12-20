@@ -21,17 +21,20 @@ import (
 )
 
 type inventory struct {
-	Schema  int      `json:"schema"`
-	Tools   []string `json:"tools"`
-	Targets []target `json:"targets"`
-	module  string
+	Schema    int      `json:"schema"`
+	Tools     []string `json:"tools"`
+	Targets   []target `json:"targets"`
+	module    string
+	installed dataSources
 }
 
 type target struct {
-	ID      string   `json:"id"`
-	Package string   `json:"package"`
-	Kind    string   `json:"kind"`
-	Peers   []string `json:"peers"`
+	ID       string   `json:"id"`
+	Package  string   `json:"package"`
+	Kind     string   `json:"kind"`
+	Peers    []string `json:"peers"`
+	Postgres bool     `json:"postgres,omitzero"`
+	Cache    bool     `json:"cache,omitzero"`
 }
 
 func (t target) config() string {
@@ -39,8 +42,9 @@ func (t target) config() string {
 	return "services/" + service + "/etc/" + command + ".yaml"
 }
 
-func scanSources(tools []string) ([]string, map[string]bool, error) {
+func (inv *inventory) scanSources() ([]string, map[string]bool, error) {
 	owners, files := make(profile.Owners), make(map[string]bool)
+	var mains []string
 	err := filepath.WalkDir(".", func(file string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -84,8 +88,8 @@ func scanSources(tools []string) ([]string, map[string]bool, error) {
 		if err != nil {
 			return err
 		}
-		if pkg.Name.Name == "main" && !(command && len(parts) == 5) && !slices.Contains(tools, path.Dir(file)) {
-			return fmt.Errorf("%s: unregistered main package", file)
+		if pkg.Name.Name == "main" && !(command && len(parts) == 5) {
+			mains = append(mains, file)
 		}
 		return nil
 	})
@@ -95,13 +99,25 @@ func scanSources(tools []string) ([]string, map[string]bool, error) {
 	if err := checkIndex(files); err != nil {
 		return nil, nil, err
 	}
+	inv.installed, err = installedData(files)
+	if err != nil {
+		return nil, nil, err
+	}
+	if inv.installed&postgres != 0 {
+		inv.Tools = append(inv.Tools, "dev/migrate")
+	}
+	for _, file := range mains {
+		if !slices.Contains(inv.Tools, path.Dir(file)) {
+			return nil, nil, fmt.Errorf("%s: unregistered main package", file)
+		}
+	}
 	names, err := owners.Names()
 	return names, files, err
 }
 
 func discover() (inventory, error) {
 	inv := inventory{Schema: 1, Tools: []string{"dev/generator", "dev/repo"}}
-	owners, files, err := scanSources(inv.Tools)
+	owners, files, err := inv.scanSources()
 	if err != nil {
 		return inventory{}, err
 	}
@@ -132,6 +148,9 @@ func discover() (inventory, error) {
 			return inventory{}, err
 		}
 		inv.Targets = append(inv.Targets, commands...)
+	}
+	if err := inv.checkData(files); err != nil {
+		return inventory{}, err
 	}
 	for _, t := range inv.Targets {
 		for _, peer := range t.Peers {

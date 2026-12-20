@@ -12,6 +12,8 @@ These commands also work with committed generated files and require no running i
 
 ## Start one API
 
+Review `.foundation.json` for the source revision, module path, generator version and selected components. A selected feature has the value `"true"`. No flag in the service profile activates a store. Each binary's transitive imports of the platform packages must match its Postgres and Cache YAML sections. The inventory rejects an incoherent combination before startup. Check the initial distribution hashes before editing. A different module, missing tool or unknown selector needs a reviewed repair.
+
 Review `mise.toml`, `mise.lock` and the Just recipes. A standalone API uses Go, the checked goctl build and standard Unix utilities. The commands below use mise, Just and Bash. Allow downloads for the initial tool and module installation.
 
 ```sh
@@ -67,7 +69,78 @@ Run `just generate`. Review the contract diff and implement the new operation in
 
 Handlers translate input and public problems. Check authorization before reading a protected body. Keep domain decisions independent of the framework. ServiceContext owns selected connections and supplies dependencies. Do not edit generated routes, HTTP types, RPC servers or shared bindings. The generator preserves existing handlers, logic, configuration, commands and service contexts. Review removed operations and reconcile edited signatures manually. Commit service.profile with each generation. Use a single writer. On conflict restore the last generated version from Git and apply the change to the contract instead. Restore the last clean commit on interrupted publication. Review .foundation.json before adopting future template changes.
 
-If generation reports a missing `services/NAME/service.profile`, restore that profile from your last good revision or backup. Commands, smoke directories, Go source and contracts all identify services. A README alone is fine. Run `just generate` to rebuild missing routes or bindings even if the project cannot compile yet. An unexpected Go file under an RPC service's `internal/gen/NAMEv1` blocks generation. Review it and move handwritten code elsewhere. The generator never removes it.
+If generation reports a missing `services/NAME/service.profile`, restore that profile from your last good revision or backup. Commands, smoke directories, migrations, Go source and contracts all identify services. A README alone is fine. Run `just generate` to rebuild missing routes or bindings even if the project cannot compile yet. An unexpected Go file under an RPC service's `internal/gen/NAMEv1` blocks generation. Review it and move handwritten code elsewhere. The generator never removes it.
+
+## Select PostgreSQL
+
+Only an export made with `--postgres` has the constructor, `deploy/postgres.sql`, `dev/migrate` and `just migrate`. Other commands need no credentials. Check `.foundation.json` and `just --show migrate` before using this path. Use the same lowercase identifier for the service and its new database. The example below uses `ledger`. It assumes a dedicated local PostgreSQL 18.7 cluster with TLS, a trusted IP certificate, SCRAM and restricted access to other databases.
+
+1. Run `just add-service ledger api`. Edit the HTTP contract, run `just generate` and implement the new operation in the editable scaffold. Keep service.profile generated. Add a `Postgres postgres.Config` field to the command config and the mapping below to its YAML. Use the module's `internal/platform/postgres` package. Supply files only to the process that needs them.
+2. In ServiceContext call `postgres.NewPool(ctx, "ledger", c.Postgres)` under a two-second startup deadline. Keep the pool private. Check the real projection, including columns used for filtering, under the application role before serving. On failure close the pool. Recheck under the request deadline at readiness. Keep liveness independent. Use manual parameterized SQL with a fixed schema. Bound Acquire separately inside the total operation deadline. Release after Scan. Drain active requests before closing the pool and stop logging last.
+3. On a fresh cluster an operator runs `psql -X -v owner=ledger -d postgres -f deploy/postgres.sql` as the provisioning identity. This creates a new database and two logins without passwords. Provision distinct SCRAM passwords through a protected channel such as interactive psql `\password ledger_migrator` and `\password ledger_app`. Never add a password to the command line. Review login policy and existing PUBLIC grants on all other databases. The script does not change neighboring databases.
+4. Create `services/ledger/migrations/00001_initial.sql` with `-- +goose Up`, qualified DDL and only the required grants to `ledger_app`. Run the following in a clean environment without PG-prefixed variables. Use a protected migrator password file. Set the application password file separately. After a successful first install the operator runs `GRANT CONNECT ON DATABASE ledger TO ledger_app;` and tests a new login. No automatic migration runs in the API.
+
+```yaml
+Postgres:
+  Address: 127.0.0.1:5432
+  Database: ledger
+  User: ledger_app
+  PasswordFile: /run/ledger/password
+  CAFile: /run/ledger/ca.crt
+  MaxConns: 4
+```
+
+```sh
+export DATA_ADDRESS=127.0.0.1:5432
+export DATA_CA_FILE=/run/migration/ca.crt
+export DATA_PASSWORD_FILE=/run/migration/password
+just migrate ledger
+just list-targets --json
+just check
+```
+
+Expect an applied count and zero on an unchanged repeat. A target refusal means the database, login, primary status, privileges or search path needs review. A failed migration can leave earlier files committed. Stop rollout, inspect `migrations.goose_db_version` as migrator and preserve data and applied SQL. Return only to an application that still understands the stored values. Add a correction in a later migration. Never automatically apply Down.
+
+## Make a retry safe
+
+Define authorization, the accepted response and the lifetime of an operation key before accepting writes. Check current access on every call, including replay. Take the principal and resource scope from a trusted source. The local scaffold supplies no authentication.
+
+1. Reserve connection time, a commit budget and a caller response margin under one deadline. Acquire once, start an explicit Read Committed transaction and pass the same `pgx.Tx` to each write.
+2. Claim a unique operation key within the authorized scope. Save the original intent and enough data to reconstruct the accepted result. After an insert conflict, read the winner in a separate statement. Reject different intent. Return an accepted replay without another update or commit.
+3. Use a conditional update on the expected revision. A stale revision rolls back the claim. Only a confirmed commit makes the new result available. Roll back unfinished work with an independent, bounded cleanup context before returning the connection.
+4. On an uncertain commit with a working HTTP connection use `web.OutcomeUnknown`. Resolve the same key against the primary. A missing row can mean the first transaction is still in flight. Any retry must go through the same unique claim. Retain the receipt throughout the retry and recovery window.
+
+## Package a schema change
+
+Use five digits, an underscore and a lowercase name ending in .sql. Version zero is reserved. Preserve every committed migration and append higher versions. Start an ordinary file with `-- +goose Up` on its own unindented line. Write complete semicolon-terminated statements. Keep transaction control with Goose. Environment expansion, block comments and ambiguous directives are outside this profile. Use a separate `-- +goose NO TRANSACTION` before Up only for one concurrent index on an app table, with a simple unqualified index name. Review the definition and residue before retrying.
+
+Commit a `services/ledger/verify.sql` containing a single read-only SELECT that returns exactly one boolean. Check the required columns, constraint definitions, indexes and effective application rights. The full contract step compares the previous SQL prefix and runs the pinned Squawk 2.75.0 for PostgreSQL 18. The first use needs Python 3.11+, curl and access to the release binary. The tool verifies its SHA-256 before use.
+
+```sh
+just check-migrations "$base"
+just migration-bundle ledger/ledger "$image_digest" ../ledger-schema
+```
+
+Use the real digest from the tested image. The command stages a new migration directory. Keep the externally approved manifest digest and immutable SQL even if rollout fails. A local package only rehearses the handoff. See [schema release and recovery](docs/operations/release.md#postgresql-artifacts) before any deployment.
+
+## Select a cache
+
+An export with `--cache` includes the direct client in `internal/platform/redis` and `deploy/valkey.conf`. It can stand alone. Check the command's imports and add the matching Cache mapping only to that command. For a service called ledger use the following local values.
+
+```yaml
+Cache:
+  Address: 127.0.0.1:6380
+  User: ledger_display
+  PasswordFile: /run/ledger/cache
+  CAFile: /run/ledger/ca.crt
+  MaxConns: 2
+```
+
+Mount the CA, server certificate and key and a private users.acl at the paths in the server configuration. Disable the default login and use a separate operator. Start the application ACL with no commands and no keys. Grant GET, SET and DEL for the exact display prefix only. Use Valkey 9.2.2 on an isolated loopback. Provision each secret separately. Keep cache data disposable.
+
+Use `redis.NewClient("ledger", c.Cache)` once per process. Close after the last request. Keep the optional store out of readiness. Bound concurrency before GET and rate before the source. Never issue SET with zero lifetime. Check access, representation identity, size and sample age after waiting. Use the time before an authoritative read. Include clock error in the bound. If the bound cannot be established, bypass reuse and keep the same source limits. Return 503 on insufficient source capacity or freshness.
+
+Release the database connection before optional cache writes. Only a confirmed new change may trigger a best-effort DEL. Replays, uncertain outcomes and shutdown skip it. Keep prices for purchase, stock, permissions and operation receipts outside the display cache. Change the prefix after incompatible changes or a lost source history.
 
 ## Verify the product
 
@@ -88,6 +161,14 @@ Initialize Git and commit the project after adding a service. Configure [private
 Run the full checks on a Linux amd64 runner with Docker, Compose, Buildx, Python 3.11+, Bash, Git and network access to public tools and advisory databases. Run `just audit-tools` and `just doctor release`. On the first clean root commit run `just bootstrap`. For later changes use `just pr BASE_SHA` with the full prior commit ID available locally. Check `out/reports/checks.json` after success.
 
 Run `just smoke solo` for one [containerized check](deploy/README.md). Read the [image contract](build/README.md) and [candidate guide](docs/operations/release.md) before preparing a release.
+
+For a data service use the [isolated data smoke](deploy/README.md#data-commands) with its exact command ID. The driver provisions its own short-lived credentials and fresh stores. A full release check additionally requires the committed schema verification query. Interactive Compose groups are stateless. Supply your own protected local resources to `just run` for direct use.
+
+On SIGTERM refuse new operations and readiness while keeping liveness available until the listener closes. Let accepted work complete or roll back under its deadline. Skip optional cache writes as soon as shutdown is observed. Close the cache and then the pool only after the final handler has returned. Stop the REST server's logging last. After a forced exit, verify server sessions and reconcile by the original operation key.
+
+## Recover a product edit
+
+For a failed export keep the last intact project. Recreate a separate export from its recorded revision and selection. Compare the module, policy, constructor, migration tools and recipes as one set. Restore consistent inputs, keep your editable logic and every applied migration, regenerate twice and exercise the resulting binaries. Review conflicts before applying changes. Preserve existing database and operation history throughout.
 
 ## What the template checks
 

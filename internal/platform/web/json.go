@@ -19,6 +19,7 @@ var problemCodes = map[int]string{
 	http.StatusNotFound:              "not_found",
 	http.StatusMethodNotAllowed:      "method_not_allowed",
 	http.StatusRequestTimeout:        "request_timeout",
+	http.StatusConflict:              "conflict",
 	http.StatusRequestEntityTooLarge: "too_large",
 	http.StatusUnsupportedMediaType:  "unsupported_media_type",
 	http.StatusInternalServerError:   "internal",
@@ -38,13 +39,21 @@ func Problem(w http.ResponseWriter, status int) {
 	case http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestTimeout:
 		w.Header().Set("Connection", "close")
 	}
+	writeProblem(w, status, problemCodes[status], http.StatusText(status))
+}
+
+func OutcomeUnknown(w http.ResponseWriter) {
+	writeProblem(w, http.StatusInternalServerError, "outcome_unknown", "Retry only the original request with the same operation key")
+}
+
+func writeProblem(w http.ResponseWriter, status int, code, title string) {
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(status)
 	_ = json.MarshalWrite(w, struct {
 		Status int    `json:"status"`
 		Code   string `json:"code"`
 		Title  string `json:"title"`
-	}{status, problemCodes[status], http.StatusText(status)})
+	}{status, code, title})
 }
 
 func Decode[T any](w http.ResponseWriter, r *http.Request, limit int64, dst *T) bool {

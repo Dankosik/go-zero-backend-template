@@ -4,7 +4,8 @@ Run the [developer checks](../docs/development/README.md) on a clean checkout. [
 
 | Question | Positive observation | Failure that must remain visible |
 | --- | --- | --- |
-| What did Go build? | `just list-targets --json` and named files under `out/bin` and `out/linux`. Both tools and all processes link | Missing profile, hidden or disabled command, missing function main, nested module, case drift, wrong peer, shared output name or an embedded credential |
+| What did Go build? | `just list-targets --json` and named files under `out/bin` and `out/linux`. Every selected tool and process links | Missing profile, hidden or disabled command, missing function main, nested module, case drift, wrong peer, shared output name or an embedded credential |
+| Does the [data product](data.md) work? | Fresh export, matching YAML and command imports, real TLS logins, separate migration and a read through a Linux service image | Application DDL, missing tool, wrong identity, skipped probe or a successful ping without access to the actual query |
 | Is the distribution independent? | `just verify-product` exports a new module with a single HTTP operation, its own workflow and tool inputs, then a separate worker product | Source checkout, global tool, workspace, local replacement, reference path, service identity or missing dotfile required by the product |
 | Can a user edit it? | `TestAdopt` restores missing bindings and extends HTTP and RPC after an edit | Overwriting customized logic, partially applied conflicts, missing secondary role or a worker that never ticks |
 | Are contracts still usable? | [Compatibility](compatibility/README.md) checks Buf FILE and mixed process pairs with an additive successor | Last schema removed, unknown source, invalid field evolution, broken operation or rollback |
@@ -14,11 +15,11 @@ Run the [developer checks](../docs/development/README.md) on a clean checkout. [
 
 ## Reproduce a failure
 
-On macOS, check that `mktemp -d` returns a directory under the system alias `/var/` and that `pwd -P` inside it starts with `/private/var/`. Remove the empty test directory. For a focused Dockerfile change, run `just verify-change "$BASE_SHA"` with this default temporary directory behavior. Check for scans and successful container probes on all three reference images and the generated worker. Test a custom symlink directly with Skopeo. Its policy must name the physical image directory and still reject a byte-identical copy in a sibling directory. The project exporter rejects arbitrary symlinks in destination paths.
+On macOS, check that `mktemp -d` returns a directory under the system alias `/var/` and that `pwd -P` inside it starts with `/private/var/`. Remove the empty test directory. For a Dockerfile change, run `just verify-change "$BASE_SHA"` with this default temporary directory behavior. Require full checks, including scans and successful container probes on all three reference images, the worker and the data fixture. Test a custom symlink directly with Skopeo. Its policy must name the physical image directory and still reject a byte-identical copy in a sibling directory. The project exporter rejects arbitrary symlinks in destination paths.
 
 Run `GOPRIVATE=module-marker.invalid GONOPROXY=route-marker.invalid just verify-images` from a clean checkout. In each native Syft inventory, check that neither marker nor the host cache paths appear in the descriptor. For the same manifest, compare Go symbols, packages, files, relationships and the SPDX package set. Grype must consume the exact saved inventory. On a disposable copy remove one Syft override and confirm that the image scan rejects inherited settings before sealing.
 
-For Docker changes compare identical build-instruction, runtime label, Compose, RPC configuration and mixed generator/build patches. Check the requested and actual IDs in each batch. For mounted inputs require no registry or release receipt. For build changes require scans of the built images. On a generator plus Dockerfile change require independent adoption as well.
+For Docker changes compare identical build-instruction, runtime label, Compose, RPC configuration and mixed generator/build patches. Check the requested and actual IDs in each batch. For stateless mounted inputs require no registry or release receipt. For build changes require scans of the built images. On a generator plus Dockerfile change require independent adoption as well.
 
 Try a wrong entrypoint, UID zero, a missing CA bundle, mismatched peer port, absent smoke case, stalled worker, failed scanner and refused drain. Each must block the relevant check. Verify the builder, local tags and test containers are cleaned up after an interruption. Repeat on an empty cache. Record cache transfer, build, scan wait and smoke time separately. Overlapping database preparation does not add its entire duration to elapsed time.
 
@@ -53,6 +54,12 @@ Full template verification checks changed handwritten service, platform and gene
 The template's full source check runs the process tests twice. The ordinary run catches issues specific to normal binaries. `GOFLAGS=-race` instruments the contract tests and the services they build. Both runs must finish every required case and package. Reproduce with `go test -mod=readonly -count=1 -tags foundation ./tests/contract`, then prefix that command with `GOFLAGS=-race`. The v1 report keeps the instrumented contract suite. The ordinary process check is a prerequisite for source success.
 
 After fetching modules, independent adoption runs both the API and the worker without external networking. Require a real HTTP result, two worker ticks, the stopped event and clean exits. The full template also checks the worker image and bootstraps the API product. Exercise the negative paths by removing a required case, skipping a smoke test, suppressing worker ticks or blocking shutdown.
+
+The [data controls](integration/policy_test.go) exercise the real selector on separate Git comparisons, including a known Go file, SQL, adding and removing a data configuration and mixed changes. They also require the named test recorder to reject an omitted case or skip and the product runner to fail without Docker. A smoke marker split across two read buffers must still block the evidence check.
+
+For a database release compare the executable SHA-256 and every migration notice with security.json. Check the manifest identity in image.json and smoke.json, then inspect the [schema handoff](../docs/operations/release.md#postgresql-artifacts). Repeat verification on copies with a changed binary, SQL, notice or digest. Do not repair a partial report by copying individual successes from another run.
+
+The [four export variants](data.md#product-matrix) additionally check per-command dependencies. The recorded source SHA must match the template checkout during export. Later product checks can verify its shape and the declared composition locally. Authenticate provenance externally before release. On failed regeneration restore the matching tool and input set, preserving product edits and historical SQL.
 
 The [Stage 2 build comparison](repository-build.md) separates warm export timings, real runtime behavior and the independent product check.
 

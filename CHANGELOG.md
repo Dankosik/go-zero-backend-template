@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Data
+
+* Select `--postgres` and `--cache` independently on a new export. Each command declares only the connections it uses. Existing projects keep their editable code and adopt changes through review.
+* Run PostgreSQL migrations separately with restricted logins and a checked source history. Package service SQL, a verification query and the scanned Linux executable with a matching image. Never run automatic Down on application data.
+* Exercise authorized edits and replay, populated upgrades, optional Valkey reads, credential replacement and shutdown against [disposable stores](tests/data.md). The reference operations remain test inputs. A rehearsal gives no production rollback approval.
+
 ### Repository
 
 * Verify mounted settings with local image IDs. Share one focused builder with the generated worker, prepare scans during builds and reuse protected main layers on image PRs. Keep independent installation and release verification separate.

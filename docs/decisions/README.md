@@ -18,6 +18,7 @@ The [local runtime decisions](foundation.md) and [verification record](../../tes
 | [008](008-cache.md) | Accepted direction | Use Valkey and direct go-redis for the optional cache. |
 | [009](009-repository.md) | Accepted | Reconcile Go commands, test isolated service images and transfer the verified digest. |
 | [010](010-build.md) | Accepted | Delegate image batches to Buildx Bake and keep distribution tooling in the template. |
+| [011](011-postgres.md) | Accepted for local data | Separate schema releases from request processes and keep grants, transactions and recovery with the service owner. |
 
 [Prior experiment notes](evidence.md) explain the trade-offs behind these choices. They are historical observations from another checkout and isolated fixtures.
 

@@ -24,7 +24,7 @@ func RPC(t *testing.T, check func(context.Context, grpc.ClientConnInterface)) {
 	}
 	defer func() {
 		if err := conn.Close(); err != nil {
-			t.Errorf("close RPC probe: %v", err)
+			t.Error("RPC smoke connection did not close cleanly")
 		}
 	}()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)

@@ -35,7 +35,7 @@ The peer option reads the existing profile and inspects a Buf descriptor. It nev
 
 ### Publication and recovery
 
-`new-project` reads an allowlist of committed Git blobs at HEAD. It rejects a local replacement in the runtime module and any replacement in the tool module before creating the project. Create a new directory outside the source tree under an existing parent. Commit template edits before testing distribution. The project includes the MIT notice and `.foundation.json` with source revision, module and generator format. It needs no Git history to add a service. Read the [product guide](templates/product.md).
+`new-project` reads an allowlist of committed Git blobs at HEAD. The exporter rejects replacements and ignore directives in the service module and replacements in the tool module. Create a new directory outside the source tree under an existing parent. Commit template edits before testing distribution. Staged or unstaged differences in `dev/generator/project.go` or `dev/internal/profile/assets.go` stop the export before staging. Unrelated edits remain outside the delivered inputs. The project includes the MIT notice and `.foundation.json` with source revision, module and generator format. It needs no Git history to add a service. Read the [product guide](templates/product.md).
 
 Before computing the initial file hashes, the exporter sets the product mode and initializes `dev/policy/exceptions.json` to `[]`. The [product security owner](templates/product-security.md#risk-acceptance) reviews exceptions independently. Leave existing product policies intact when upgrading or reverting the exporter.
 
@@ -50,6 +50,8 @@ All services render before [publication](generator/publish.go). Existing generat
 ## Responsibilities
 
 The [verification driver](ci.sh) and [recorder](verify.py) run in both checkouts. The source template alone loads [focused checks and reference test names](template_checks.py) and [independent adoption](product.sh). A missing template policy blocks verification. Products require matching module, provenance and distribution metadata and take the complete PR path. They do not generate or wait for another product. Keep the two mode-specific inputs outside the distribution allowlist.
+
+For PostgreSQL exports the [migration command](migrate/main.go) and [packager](migrations.py) accompany the component. `just check-migrations BASE_SHA` checks the committed append-only prefix and lint policy. Packaging uses the actual command inventory and service-owned verify.sql. See [release and recovery](../docs/operations/release.md#postgresql-artifacts).
 
 | Path | Responsibility |
 | --- | --- |
@@ -83,13 +85,12 @@ Run `just tools`, `just audit-tools`, `just verify-tools` and `just check`. The 
 
 The primary kind is `api`, `rpc` or `worker`. Additional executable roles, such as an Outbox relay, are explicit. A peer client must not silently create a new server. Validate service names, prevent paths escaping the destination, resolve peer owners and reject missing requirements before touching the checkout.
 
-Only `--rpc-client=NAME` is implemented today. The following table uses hypothetical service names. Create the peer first.
+`add-service` supports `--rpc-client=NAME`. Create the peer first. Select `--postgres` and `--cache` independently on **new-project**. The [product guide](templates/product.md#select-postgresql) describes the editable wiring. Other options below describe planned work.
 
 | Option | Result |
 | --- | --- |
-| `--postgres` | pgx pool, Goose migrations, migrator/application/worker grants as needed, readiness and integration fixtures. |
-| `--redis` | Direct go-redis with local Valkey and verified TLS outside local isolation. |
-| `--cache` | Selects `--redis` and adds scoped singleflight, origin limits and outage tests. |
+| `--postgres` | Optional export of the pgx constructor, Goose tool, operator SQL and recipe. Each command opts in through its actual imports and Postgres YAML. The owner supplies migrations. |
+| `--cache` | Direct go-redis with verified TLS, standalone Valkey configuration and client tests. The service defines display freshness and admission. |
 | `--rpc-client=catalog` | Installed typed peer connection, deadlines and shutdown. Depend on the contract only. |
 | `--jetstream` | nats.go connection, deployment-owned stream and consumer setup with the NATS CLI. |
 | `--outbox` | Selects PostgreSQL, jobs and JetStream. The API enqueues locally. A separate `cmd/<name>-worker` owns publication, alerts and recovery. |
@@ -102,6 +103,10 @@ Only `--rpc-client=NAME` is implemented today. The following table uses hypothet
 Include testkit as test-only support for selected capabilities. Share prerequisites once per owner. Report implied dependencies in the preview. Require an explicit selection of database ownership before introducing a persistent store. A configuration cannot be called complete until its generated project builds, starts, tests and shuts down.
 
 ## Later component changes
+
+An unknown `new-project` option is identified by its position after the destination, starting at 1. Its value stays out of the error. Pass `--postgres` and `--cache` at most once each, in either order. The exporter uses the same component keys for the installed files and `.foundation.json`.
+
+The [component files](internal/profile/assets.go) have one owner shared by the exporter and inventory reader. The exporter rejects incompatible module replacements and ignore directives, runs Go module resolution in the staged product and computes the delivery inventory from the resulting files. The [live command check](repo/data.go) validates the module, origin format, generation version and selected files. Presence of an indirect dependency never starts a service. Initial hashes describe delivery. They do not freeze editable files after adoption.
 
 Create a project in a temporary location and refuse to replace a destination. To add a component, render the previous and proposed profiles at the same template version. Apply their difference against the actual edited service only after checking the whole patch. On conflict, report the files and leave the checkout unchanged. Avoid rewriting migration history.
 

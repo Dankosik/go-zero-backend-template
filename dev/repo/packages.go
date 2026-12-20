@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -55,13 +56,15 @@ type goPackage struct {
 	Incomplete            bool
 	Error                 *struct{}
 	DepsErrors            []struct{}
+	Imports               []string
 	GoFiles, CgoFiles     []string
 	SFiles, HFiles        []string
 	SysoFiles, EmbedFiles []string
+	importedData          dataSources
 }
 
 func (p platform) packages(module, pattern string) ([]goPackage, error) {
-	const fields = "-json=ImportPath,Dir,Name,Module,Incomplete,Error,DepsErrors,GoFiles,CgoFiles,SFiles,HFiles,SysoFiles,EmbedFiles"
+	const fields = "-json=ImportPath,Dir,Name,Module,Incomplete,Error,DepsErrors,Imports,GoFiles,CgoFiles,SFiles,HFiles,SysoFiles,EmbedFiles"
 	cmd := p.goCommand("list", "-mod=readonly", "-buildvcs=false", "-pgo=off", "-deps", fields, pattern)
 	data, err := cmd.Output()
 	if err != nil {
@@ -72,6 +75,10 @@ func (p platform) packages(module, pattern string) ([]goPackage, error) {
 		return nil, err
 	}
 	var packages []goPackage
+	imports := make(map[string]dataSources)
+	for _, feature := range dataFeatures {
+		imports[path.Join(module, feature.dir)] = feature.source
+	}
 	dec := jsontext.NewDecoder(bytes.NewReader(data))
 	for {
 		var pkg goPackage
@@ -88,6 +95,13 @@ func (p platform) packages(module, pattern string) ([]goPackage, error) {
 		}
 		if pkg.Module.Replace != nil {
 			return nil, fmt.Errorf("%s: unexpected replacement for %s", pkg.ImportPath, pkg.Module.Path)
+		}
+		pkg.importedData = imports[pkg.ImportPath]
+		for _, dep := range pkg.Imports {
+			pkg.importedData |= imports[dep]
+		}
+		if pkg.importedData != 0 {
+			imports[pkg.ImportPath] = pkg.importedData
 		}
 		if !pkg.Module.Main {
 			continue
@@ -110,12 +124,12 @@ func (p platform) packages(module, pattern string) ([]goPackage, error) {
 }
 
 func (p platform) check(inv inventory) error {
-	expected := make(map[string]bool)
+	expected := make(map[string]target)
 	for _, tool := range inv.Tools {
-		expected[tool] = true
+		expected[tool] = target{}
 	}
 	for _, t := range inv.Targets {
-		expected[strings.TrimPrefix(t.Package, "./")] = true
+		expected[strings.TrimPrefix(t.Package, "./")] = t
 	}
 	packages, err := p.packages(inv.module, "./...")
 	if err != nil {
@@ -125,8 +139,14 @@ func (p platform) check(inv inventory) error {
 		if pkg.Name != "main" || len(pkg.GoFiles)+len(pkg.CgoFiles) == 0 {
 			continue
 		}
-		if !expected[pkg.Dir] {
+		t, ok := expected[pkg.Dir]
+		if !ok {
 			return fmt.Errorf("%s: unexpected main package", pkg.Dir)
+		}
+		if t.ID != "" {
+			if err := t.checkDataImports(pkg.importedData); err != nil {
+				return err
+			}
 		}
 		delete(expected, pkg.Dir)
 	}

@@ -444,6 +444,7 @@ func checkInventory(t *testing.T, files map[string]string) {
 		"dev/tools/go.mod", "dev/tools/go.sum", "dev/generator/tools.go",
 		"dev/generator/boundaries_test.go", "dev/generator/publish_test.go", "dev/internal/profile/profile.go",
 		"dev/internal/probe/compose_test.go", "dev/internal/probe/plan_test.go", "dev/internal/probe/runtime_test.go",
+		"dev/internal/probe/data_test.go", "internal/probe/stores.go", "internal/probe/request.go",
 		"internal/platform/local/config_test.go", "internal/platform/peer/client_test.go", "internal/platform/peer/server_test.go",
 		"internal/platform/web/json_test.go", "internal/platform/web/server_test.go",
 	} {
@@ -456,6 +457,8 @@ func checkInventory(t *testing.T, files map[string]string) {
 		"dev/tools/goctl/go.mod.in", "dev/tools/goctl/go.sum.in",
 		"dev/templates/product.md", "dev/templates/product-security.md", "dev/template.just",
 		"dev/product.sh", "dev/template_checks.py", "dev/policy/service-tests.json", "dev/policy/contract-tests.txt",
+		"dev/migrate/main.go", "dev/postgres.just", "dev/migrations.py", "deploy/postgres.sql", "internal/platform/postgres/pool.go",
+		"internal/platform/redis/client.go", "deploy/valkey.conf",
 	} {
 		if _, ok := files[name]; ok {
 			t.Errorf("unexpected template asset %s", name)

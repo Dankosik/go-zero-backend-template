@@ -125,9 +125,15 @@ just pr "$BASE_SHA"
 
 The last command runs the complete gate. On an initial root commit use `just bootstrap`. Only the source template offers `just new-project` and `just verify-product`. Run `just --list` inside the exported project to see its service commands. Use `just image S/C`, `just smoke S/C` and `just up S/C` for local iteration without a release. See the [CI policy](../../.github/workflows/README.md), [recovery instructions](../../tests/repository.md) and [candidate guide](../operations/release.md).
 
+## Choose a new product
+
+Use the [export options](../../README.md#choose-data-integrations) once, from the template root. Install generation tools in the new product. Run `just add-service solo api` and then add any stateful service. The latter owns its SQL and editable wiring. Check the per-command result with `just list-targets --json` and the [data checks](../../tests/data.md). A Go module dependency alone never activates a store. Test the edited logic and preserve the original bytes of every migration.
+
+An export failure leaves the destination unpublished. For an existing product compare two fresh exports under different names. Apply a reviewed change to the original input set, selected integrations, metadata and toolchain together. On conflict stop and preserve product edits. Never copy a fresh export over a live project.
+
 ## Future commands
 
-The remaining examples describe later stages. Infrastructure selection, add-component, durable integration tests and an upgrade engine are still planned.
+The remaining examples describe later stages. Service-level component flags, add-component, messaging tests and an automated upgrade engine are still planned.
 
 ### Start a product with infrastructure
 
@@ -188,3 +194,9 @@ Set `BASE_SHA` to the full comparison commit before the final command. The [test
 Record the source revision, generator version, options and product module path at creation. Reconstruct the old and new starter from trusted revisions. Compare both against a clean product checkout and present a reviewable three-way patch. Keep the product untouched on conflict. Review later services individually because their scaffolds may have changed.
 
 Run the product's verification and compatibility checks before advancing its recorded revision. Keep a rollback commit and the old generator inputs until the new product version is validated. Runtime dependency updates and repository template upgrades have different review paths. See [ADR 003](../decisions/003-distribution.md). See the [one-step upgrade window](../decisions/007-release.md).
+
+## Adopt PostgreSQL
+
+Start with a [new export](../../README.md#add-a-database-to-one-service). Keep the service profile under generator control. Change the API contract, generate the editable stubs, implement the handler, logic and persistence, then regenerate twice. Compare existing SQL and edited scaffolds byte for byte. Follow the [operating procedure](../../internal/platform/postgres/README.md) before starting a writer. For existing products compare two clean exports, review the patch and keep a copy of every service-owned file.
+
+Run `just smoke S/C` for the [isolated store checks](../../deploy/README.md#data-commands). A new service owns its smoke operation and SQL. Use `just run S/C` for an explicitly provisioned local environment. A neighboring API should still pass its own build, tests and smoke run while the stores are stopped. See the [process tests](../../tests/data.md#process-failures) for shutdown, login replacement and retry evidence.

@@ -3,6 +3,7 @@ set positional-arguments
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 import? 'dev/template.just'
+import? 'dev/postgres.just'
 
 export GOBIN := justfile_directory() / ".tools/bin"
 export PATH := GOBIN + ":" + env("PATH")
