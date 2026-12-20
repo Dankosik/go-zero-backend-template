@@ -102,12 +102,9 @@ func (s service) addWorker(p *plan, name string, options []string, installed map
 	}
 	dir := "services/" + s.Name + "/"
 	if _, err := os.Lstat(dir + "cmd/" + name); err == nil {
-		var existing profile.WorkerCase
-		data, err := os.ReadFile(dir + "smoke/" + name + "/case.json")
-		if err != nil || json.Unmarshal(data, &existing, json.RejectUnknownMembers(true)) != nil ||
-			existing.Kind != "worker" || existing.Once || !slices.Equal(existing.Features, worker.Features) ||
-			len(worker.Features) == 0 && (existing.Mode != "" && existing.Mode != "ticker" || existing.Role != "") ||
-			len(worker.Features) > 0 && (existing.Mode != "durable" || existing.Role != "worker") {
+		existing, err := s.LoadWorkerCase(name)
+		if err != nil || existing.Once || !slices.Equal(existing.Features, worker.Features) ||
+			len(worker.Features) == 0 && existing.Mode != "ticker" {
 			return fmt.Errorf("%s: incompatible existing worker", name)
 		}
 		for _, f := range []string{"cmd/" + name + "/main.go", "etc/" + name + ".yaml", "smoke/" + name + "/smoke_test.go"} {
@@ -210,7 +207,7 @@ func (s service) worker(p *plan) error {
 	if err != nil {
 		return err
 	}
-	if err := p.add(dir+"smoke/"+name+"/case.json", append(data, '\n'), ""); err != nil {
+	if err := p.add(s.WorkerCasePath(name), append(data, '\n'), ""); err != nil {
 		return err
 	}
 	return s.files(p, files)

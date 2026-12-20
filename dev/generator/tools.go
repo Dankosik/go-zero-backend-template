@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 
+	"example.com/backend/dev/internal/profile"
+
 	"golang.org/x/mod/modfile"
 )
 
@@ -41,8 +43,11 @@ const (
 	versionPrefix
 )
 
-func verifyTools(need toolset, events bool) error {
-	if err := verifyVersion("go", "version", "go version go1.27.5", versionPrefix); err != nil || need == goOnly && !events {
+func verifyTools(goVersion string, need toolset, events bool) error {
+	if goVersion == "" {
+		return fmt.Errorf("go.mod: missing go directive")
+	}
+	if err := verifyVersion("go", "version", "go version go"+goVersion, versionPrefix); err != nil || need == goOnly && !events {
 		return err
 	}
 	if need >= peerTools || events {
@@ -54,19 +59,23 @@ func verifyTools(need toolset, events bool) error {
 		if err := verifyVersion("protoc", "--version", "libprotoc 37.0", versionExact); err != nil {
 			return err
 		}
-		return verifyGoTools("goctl", "protoc-gen-go", "protoc-gen-go-grpc")
+		return verifyGoTools(goVersion, "goctl", "protoc-gen-go", "protoc-gen-go-grpc")
 	}
 	if need == goOnly {
-		return verifyGoTools("protoc-gen-go")
+		return verifyGoTools(goVersion, "protoc-gen-go")
 	}
 	if events {
-		return verifyGoTools("goctl", "protoc-gen-go")
+		return verifyGoTools(goVersion, "goctl", "protoc-gen-go")
 	}
-	return verifyGoTools("goctl")
+	return verifyGoTools(goVersion, "goctl")
 }
 
 func verifyVersion(name, flag, want string, match versionMatch) error {
-	out, err := exec.Command(name, flag).Output()
+	cmd := exec.Command(name, flag)
+	if name == "go" {
+		profile.ConfigureGo(cmd)
+	}
+	out, err := cmd.Output()
 	got := strings.TrimSpace(string(out))
 	if err != nil {
 		return fmt.Errorf("require %s: %w", name, err)
@@ -107,7 +116,7 @@ func parseToolModule(data []byte) (*modfile.File, error) {
 	return mod, nil
 }
 
-func verifyGoTools(names ...string) error {
+func verifyGoTools(goVersion string, names ...string) error {
 	data, err := os.ReadFile(toolManifest)
 	if err != nil {
 		return err
@@ -115,6 +124,9 @@ func verifyGoTools(names ...string) error {
 	mod, err := parseToolModule(data)
 	if err != nil {
 		return err
+	}
+	if mod.Go.Version != goVersion {
+		return fmt.Errorf("%s: Go version %q differs from go.mod %q", toolManifest, mod.Go.Version, goVersion)
 	}
 	versions := make(map[string]string)
 	for _, dep := range mod.Require {

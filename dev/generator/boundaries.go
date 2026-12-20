@@ -5,34 +5,32 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
 	"slices"
 	"strings"
+
+	"example.com/backend/dev/internal/profile"
 )
 
 func checkBoundaries(modulePath string) error {
-	for _, profile := range []struct {
-		name string
-		env  []string
+	for _, build := range []struct {
+		name   string
+		target profile.GoTarget
 	}{
-		{"native", nil},
-		{"linux/amd64", []string{"GOOS=linux", "GOARCH=amd64", "GOAMD64=v1", "CGO_ENABLED=0"}},
+		{"native", profile.NativeGo()},
+		{"linux/amd64", profile.LinuxAMD64()},
 	} {
 		for _, tags := range []string{"", "foundation", "smoke", "data", "messaging"} {
-			if err := checkImports(modulePath, tags, profile.env); err != nil {
-				return fmt.Errorf("%s tags=%q: %w", profile.name, tags, err)
+			if err := checkImports(modulePath, tags, build.target); err != nil {
+				return fmt.Errorf("%s tags=%q: %w", build.name, tags, err)
 			}
 		}
 	}
 	return nil
 }
 
-func checkImports(modulePath, tags string, env []string) error {
-	cmd := exec.Command("go", "list", "-mod=readonly", "-deps", "-test", "-tags="+tags,
+func checkImports(modulePath, tags string, target profile.GoTarget) error {
+	cmd := target.Command("list", "-deps", "-test", "-tags="+tags,
 		"-json=Name,ImportPath,ForTest,Imports,Error,DepsErrors,Module,Incomplete", "./...")
-	cmd.Env = append(append(cmd.Environ(), "GOFLAGS=", "GOWORK=off"), env...)
-	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("go list: %w", err)

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"go/parser"
@@ -176,7 +175,7 @@ func discover() (inventory, error) {
 	}
 	for _, p := range []platform{native, linux} {
 		if err := p.check(inv); err != nil {
-			return inventory{}, fmt.Errorf("%s/%s: %w", p.os, p.arch, err)
+			return inventory{}, fmt.Errorf("%s/%s: %w", p.OS, p.Arch, err)
 		}
 	}
 	return inv, nil
@@ -231,36 +230,14 @@ func serviceCommands(s profile.Service, files map[string]bool) ([]target, error)
 			t.Kind = "worker"
 		}
 		if t.Kind == "worker" {
-			file := root + "/smoke/" + name + "/case.json"
+			file := s.WorkerCasePath(name)
 			t.Mode = "ticker"
 			if files[file] {
-				data, err := os.ReadFile(file)
+				smoke, err := s.LoadWorkerCase(name)
 				if err != nil {
 					return nil, err
 				}
-				var smoke profile.WorkerCase
-				if err := json.Unmarshal(data, &smoke, json.RejectUnknownMembers(true)); err != nil {
-					return nil, fmt.Errorf("%s: %w", file, err)
-				}
-				if smoke.Kind != "worker" || name == s.Name && !slices.Equal(s.Features, smoke.Features) {
-					return nil, fmt.Errorf("%s: expected worker kind and matching service features", file)
-				}
-				switch smoke.Mode {
-				case "", "ticker":
-					if smoke.Role != "" || smoke.Once || len(smoke.Features) != 0 {
-						return nil, fmt.Errorf("%s: ticker workers cannot select durable options", file)
-					}
-				case "durable":
-					if smoke.Role != "worker" {
-						return nil, fmt.Errorf("%s: durable workers require worker role", file)
-					}
-					if err := (profile.Service{Name: s.Name, Kind: "worker", Features: smoke.Features}).Validate(); err != nil {
-						return nil, fmt.Errorf("%s: %w", file, err)
-					}
-					t.Mode, t.Role, t.Once, t.features = smoke.Mode, smoke.Role, smoke.Once, smoke.Features
-				default:
-					return nil, fmt.Errorf("%s: expected ticker or durable mode", file)
-				}
+				t.Mode, t.Role, t.Once, t.features = smoke.Mode, smoke.Role, smoke.Once, smoke.Features
 			} else if name != s.Name || len(s.Features) > 0 {
 				return nil, fmt.Errorf("%s: missing %s", dir, file)
 			}

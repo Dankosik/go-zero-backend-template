@@ -16,8 +16,7 @@ import (
 )
 
 func (p platform) goBuild(args ...string) error {
-	flags := []string{"build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-pgo=off"}
-	return p.goCommand(append(flags, args...)...).Run()
+	return p.Command("build", append([]string{"-trimpath"}, args...)...).Run()
 }
 
 func (p platform) buildAll(inv inventory) error {
@@ -113,8 +112,8 @@ func (p platform) verify(file, module, pkg string) (result *executable, err erro
 		}
 		settings[setting.Key] = setting.Value
 	}
-	if settings["GOOS"] != p.os || settings["GOARCH"] != p.arch {
-		return nil, fmt.Errorf("expected a %s/%s Go executable", p.os, p.arch)
+	if settings["GOOS"] != p.OS || settings["GOARCH"] != p.Arch {
+		return nil, fmt.Errorf("expected a %s/%s Go executable", p.OS, p.Arch)
 	}
 	if p == linux {
 		if settings["CGO_ENABLED"] != "0" || settings["GOAMD64"] != "v1" {

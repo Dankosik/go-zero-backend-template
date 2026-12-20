@@ -8,6 +8,7 @@ import (
 	"go/format"
 	"go/parser"
 	"go/token"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -55,7 +56,7 @@ func newProject(modulePath, destination string, options ...string) error {
 	if err != nil {
 		return err
 	}
-	head, err := projectGit("rev-parse", "--show-prefix", "--verify", "HEAD^{commit}")
+	head, err := projectGit(nil, "rev-parse", "--show-prefix", "--verify", "HEAD^{commit}")
 	if err != nil {
 		return err
 	}
@@ -64,7 +65,7 @@ func newProject(modulePath, destination string, options ...string) error {
 		return errors.New("run new-project from the template repository root")
 	}
 	commit = strings.TrimSpace(commit)
-	if _, err := projectGit("diff", "--quiet", "--no-ext-diff", commit, "--", "dev/generator/project.go", "dev/internal/profile/assets.go"); err != nil {
+	if _, err := projectGit(nil, "diff", "--quiet", "--no-ext-diff", commit, "--", "dev/generator/project.go", "dev/internal/profile/assets.go"); err != nil {
 		return errors.New("commit the project exporter and component selection before exporting")
 	}
 	files, err := projectFiles(commit, keys)
@@ -155,8 +156,10 @@ func projectDestination(destination string) (string, error) {
 	return target, nil
 }
 
-func projectGit(args ...string) ([]byte, error) {
-	out, err := exec.Command("git", append([]string{"--no-replace-objects"}, args...)...).Output()
+func projectGit(input io.Reader, args ...string) ([]byte, error) {
+	cmd := exec.Command("git", append([]string{"--no-replace-objects"}, args...)...)
+	cmd.Stdin = input
+	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("reading committed template with git %s: %w", args[0], err)
 	}
@@ -207,11 +210,14 @@ func projectFiles(commit string, keys []string) (map[string][]byte, error) {
 			assets[name] = name
 		}
 	}
-	tree, err := projectGit("ls-tree", "-rz", "--full-tree", commit)
+	tree, err := projectGit(nil, "ls-tree", "-rz", "--full-tree", commit)
 	if err != nil {
 		return nil, err
 	}
-	files := make(map[string][]byte)
+	type blob struct{ target, oid string }
+	files := make(map[string][]byte, len(assets))
+	var blobs []blob
+	var input bytes.Buffer
 	for line := range strings.SplitSeq(string(tree), "\x00") {
 		header, name, _ := strings.Cut(line, "\t")
 		target, selected := assets[name]
@@ -225,15 +231,32 @@ func projectFiles(commit string, keys []string) (map[string][]byte, error) {
 		if _, exists := files[target]; exists {
 			return nil, fmt.Errorf("duplicate product file %q", target)
 		}
-		files[target], err = projectGit("cat-file", "blob", object)
-		if err != nil {
-			return nil, err
-		}
+		files[target] = nil
+		blobs = append(blobs, blob{target, object})
+		input.WriteString(object)
+		input.WriteByte('\n')
 	}
 	for name, target := range assets {
 		if _, ok := files[target]; !ok {
 			return nil, fmt.Errorf("missing committed template file %q", name)
 		}
+	}
+	batch, err := projectGit(&input, "cat-file", "--batch")
+	if err != nil {
+		return nil, err
+	}
+	for _, blob := range blobs {
+		header, body, ok := bytes.Cut(batch, []byte{'\n'})
+		rawSize, matches := strings.CutPrefix(string(header), blob.oid+" blob ")
+		size, err := strconv.Atoi(rawSize)
+		if !ok || !matches || err != nil || size < 0 || size >= len(body) || body[size] != '\n' {
+			return nil, fmt.Errorf("invalid git blob for %q", blob.target)
+		}
+		files[blob.target] = body[:size:size]
+		batch = body[size+1:]
+	}
+	if len(batch) != 0 {
+		return nil, errors.New("unexpected trailing data from git cat-file")
 	}
 	return files, nil
 }
@@ -308,8 +331,8 @@ func configureProject(files map[string][]byte, commit, modulePath string, keys .
 func finishProject(stage string, files map[string][]byte) error {
 	cmd := exec.Command("go", "mod", "tidy")
 	cmd.Dir = stage
-	cmd.Env = append(cmd.Environ(), "GOWORK=off", "GOENV=off", "GOFLAGS=", "GOTOOLCHAIN=local")
 	cmd.Stderr = os.Stderr
+	profile.ConfigureGo(cmd)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("go mod tidy in product: %w", err)
 	}

@@ -7,10 +7,34 @@ import (
 	"go/token"
 	"maps"
 	"os"
+	"os/exec"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 )
+
+func ConfigureGo(cmd *exec.Cmd) {
+	cmd.Env = append(cmd.Environ(), "GOWORK=off", "GOENV=off", "GOTOOLCHAIN=local", "GOFLAGS=", "GOEXPERIMENT=")
+}
+
+type GoTarget struct {
+	OS, Arch string
+	cgo      string
+}
+
+func NativeGo() GoTarget { return GoTarget{runtime.GOOS, runtime.GOARCH, ""} }
+
+func LinuxAMD64() GoTarget { return GoTarget{"linux", "amd64", "0"} }
+
+func (t GoTarget) Command(action string, args ...string) *exec.Cmd {
+	flags := []string{action, "-mod=readonly", "-buildvcs=false", "-pgo=off"}
+	cmd := exec.Command("go", append(flags, args...)...)
+	cmd.Stderr = os.Stderr
+	ConfigureGo(cmd)
+	cmd.Env = append(cmd.Env, "GOOS="+t.OS, "GOARCH="+t.Arch, "GOAMD64=v1", "CGO_ENABLED="+t.cgo)
+	return cmd
+}
 
 type Service struct {
 	Name      string            `json:"name"`
@@ -39,6 +63,46 @@ type WorkerCase struct {
 	Role     string   `json:"role,omitempty"`
 	Once     bool     `json:"once,omitzero"`
 	Features []string `json:"features,omitempty"`
+}
+
+func (s Service) WorkerCasePath(command string) string {
+	return "services/" + s.Name + "/smoke/" + command + "/case.json"
+}
+
+func (s Service) LoadWorkerCase(command string) (WorkerCase, error) {
+	file := s.WorkerCasePath(command)
+	info, err := os.Lstat(file)
+	if err != nil || !info.Mode().IsRegular() {
+		return WorkerCase{}, fmt.Errorf("%s: expected a regular file", file)
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return WorkerCase{}, err
+	}
+	var c WorkerCase
+	if err := json.Unmarshal(data, &c, json.RejectUnknownMembers(true)); err != nil {
+		return WorkerCase{}, fmt.Errorf("%s: %w", file, err)
+	}
+	if c.Kind != "worker" || command == s.Name && !slices.Equal(s.Features, c.Features) {
+		return WorkerCase{}, fmt.Errorf("%s: expected worker kind and matching service features", file)
+	}
+	switch c.Mode {
+	case "", "ticker":
+		if c.Role != "" || c.Once || len(c.Features) != 0 {
+			return WorkerCase{}, fmt.Errorf("%s: ticker workers cannot select durable options", file)
+		}
+		c.Mode = "ticker"
+	case "durable":
+		if c.Role != "worker" {
+			return WorkerCase{}, fmt.Errorf("%s: durable workers require worker role", file)
+		}
+		if err := (Service{Name: s.Name, Kind: "worker", Features: c.Features}).Validate(); err != nil {
+			return WorkerCase{}, fmt.Errorf("%s: %w", file, err)
+		}
+	default:
+		return WorkerCase{}, fmt.Errorf("%s: expected ticker or durable mode", file)
+	}
+	return c, nil
 }
 
 type Database struct {

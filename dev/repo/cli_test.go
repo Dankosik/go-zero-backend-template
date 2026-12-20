@@ -148,6 +148,20 @@ func TestRepositoryCLI(t *testing.T) {
 		write(t, "api/events/absent/events/v1/closed.proto", "syntax = \"proto3\"; package absent.events.v1; message Closed {}")
 		reject(t, cli, "services/absent/service.profile", "list")
 	})
+	t.Run("primaryWorkerCase", func(t *testing.T) {
+		newModule(t)
+		const file = "services/atlas/smoke/atlas/case.json"
+		write(t, "services/atlas/service.profile", `{"name":"atlas","kind":"worker"}`)
+		write(t, "services/atlas/cmd/atlas/entry.go", program)
+		write(t, "services/atlas/etc/atlas.yaml", "Profile: local\n")
+		if got := output(t, cli, "list", "--json"); !strings.Contains(got, `"mode":"ticker"`) {
+			t.Fatalf("missing legacy ticker in %s", got)
+		}
+		write(t, "services/atlas/service.profile", `{"name":"atlas","kind":"worker","features":["inbox"]}`)
+		reject(t, cli, "missing "+file, "list")
+		write(t, file, `{"kind":"worker","mode":"durable","role":"worker","features":["jobs"]}`)
+		reject(t, cli, file+": expected worker kind and matching service features", "list")
+	})
 	t.Run("transitiveCacheImport", func(t *testing.T) {
 		services(t)
 		provenance(t, `{"module":"fixture.invalid/app","generator_version":"1","source_commit":"0123456789012345678901234567890123456789","cache":"true"}`)
@@ -609,6 +623,10 @@ func testInvalidInventory(t *testing.T, cli string) {
 		{"swappedWorker", "services/atlas/smoke/worker/case.json", `{"kind":"worker","mode":"durable","role":"app"}`, "worker role"},
 		{"durableWithoutPostgres", "services/atlas/smoke/worker/case.json", `{"kind":"worker","mode":"durable","role":"worker"}`, "durable worker mode"},
 		{"tickerWithResources", "services/atlas/smoke/worker/case.json", `{"kind":"worker","role":"worker"}`, "ticker workers"},
+		{"tickerOnce", "services/atlas/smoke/worker/case.json", `{"kind":"worker","once":true}`, "ticker workers"},
+		{"invalidWorkerMode", "services/atlas/smoke/worker/case.json", `{"kind":"worker","mode":"unknown"}`, "expected ticker or durable mode"},
+		{"invalidWorkerFeature", "services/atlas/smoke/worker/case.json", `{"kind":"worker","mode":"durable","role":"worker","features":["idempotency"]}`, "request idempotency requires an API"},
+		{"unknownWorkerField", "services/atlas/smoke/worker/case.json", `{"kind":"worker","extra":true}`, "unknown"},
 		{"undeclaredFeature", "services/atlas/service.profile", `{"name":"atlas","kind":"api","features":["outbox"]}`, "missing --outbox"},
 		{"wrongCaseProfileOnly", "services/other/Service.profile", `{"name":"other","kind":"worker"}`, "services/other/service.profile"},
 		{"missingTool", "dev/generator/tool.go", "", "dev/generator"},
