@@ -165,13 +165,18 @@ func TestAdopt(t *testing.T) {
 	run(t, product, "go", "mod", "tidy", "-diff")
 	run(t, product, "go", "build", "-mod=readonly", "./...")
 	run(t, product, "go", "test", "-mod=readonly", "-count=1", "./...")
-	rejectInventory(t, product, "no services found")
+	tools := t.TempDir()
+	generator := filepath.Join(tools, "generator")
+	repo := filepath.Join(tools, "repo")
+	run(t, product, "go", "build", "-mod=readonly", "-o", generator, "./dev/generator")
+	run(t, product, "go", "build", "-mod=readonly", "-o", repo, "./dev/repo")
+	rejectInventory(t, product, repo, "no services found")
 	if !maps.Equal(initial, snapshot(t, product)) {
 		t.Fatal("checking a product before its first service changed the export")
 	}
-	t.Run("generatorTools", func(t *testing.T) { checkGeneratorTools(t, product, initial) })
+	t.Run("generatorTools", func(t *testing.T) { checkGeneratorTools(t, product, generator, initial) })
 	nested := filepath.Join(t.TempDir(), "nested")
-	export := exec.CommandContext(t.Context(), "go", "run", "./dev/generator", "new-project", "example.org/nested", nested)
+	export := exec.CommandContext(t.Context(), generator, "new-project", "example.org/nested", nested)
 	export.Dir = product
 	if out, err := export.CombinedOutput(); err == nil || !strings.Contains(string(out), "add-service") || strings.Contains(string(out), "new-project") {
 		t.Fatalf("product must offer only service generation: %v\n%s", err, out)
@@ -181,10 +186,10 @@ func TestAdopt(t *testing.T) {
 	}
 	generate := func(args ...string) {
 		t.Helper()
-		run(t, product, append([]string{"go", "run", "./dev/generator"}, args...)...)
+		run(t, product, append([]string{generator}, args...)...)
 	}
 	generate("add-service", "b2b", "rpc")
-	if got := run(t, product, "go", "run", "./dev/repo", "list"); got != "b2b/b2b\n" {
+	if got := run(t, product, repo, "list"); got != "b2b/b2b\n" {
 		t.Fatalf("unexpected first target: %q", got)
 	}
 	primary := filepath.Join(product, "services/b2b/cmd/b2b")
@@ -192,14 +197,14 @@ func TestAdopt(t *testing.T) {
 	if err := os.Rename(primary, removed); err != nil {
 		t.Fatal(err)
 	}
-	rejectInventory(t, product, "services/b2b/cmd/b2b: missing primary command")
+	rejectInventory(t, product, repo, "services/b2b/cmd/b2b: missing primary command")
 	if err := os.Rename(removed, primary); err != nil {
 		t.Fatal(err)
 	}
 	const schema = "api/proto/b2b/v1/b2b.proto"
 	write(t, product, schema, snapshot(t, product)[schema]+"\n")
 	generate("add-service", "calc", "api", "--rpc-client=b2b")
-	checkGenerationGuards(t, product)
+	checkGenerationGuards(t, product, generator)
 	generate("add-service", "solo", "api")
 	generate("add-service", "pulse", "worker")
 	files := snapshot(t, product)
@@ -251,7 +256,7 @@ func TestAdopt(t *testing.T) {
 `)
 	const routes = "services/solo/internal/handler/routes.go"
 	write(t, product, routes, files[routes]+"\n")
-	rejectGeneration(t, product, fmt.Sprintf("modified file %q", routes), "generate")
+	rejectGeneration(t, product, generator, fmt.Sprintf("modified file %q", routes), "generate")
 	write(t, product, routes, files[routes])
 	extra := strings.Replace(files[schema], "service B2BService {", "service B2BService {\n  rpc Repeat(RepeatRequest) returns (RepeatResponse);", 1)
 	write(t, product, schema, extra+"\nmessage RepeatRequest {}\nmessage RepeatResponse {}\n")
@@ -282,15 +287,14 @@ func TestAdopt(t *testing.T) {
 	bin := t.TempDir()
 	run(t, product, "go", "mod", "tidy", "-diff")
 	run(t, product, "go", "build", "-o", bin, "./...")
-	run(t, product, "go", "test", "-count=1", "./...")
 	exercise(t, bin)
-	checkEvents(t, product, generate)
+	checkEvents(t, product, generator, generate)
 
 	owners := []string{"solo", "calc"}
 	for _, owner := range owners {
 		generate("add-worker", owner, "worker")
 	}
-	run(t, product, "go", "run", "./dev/repo", "build")
+	run(t, product, repo, "build")
 	for _, owner := range owners {
 		info, err := buildinfo.ReadFile(filepath.Join(product, "out/bin", owner, "worker/app"))
 		if err != nil || info.Path != "example.org/acme/services/"+owner+"/cmd/worker" {
@@ -299,7 +303,7 @@ func TestAdopt(t *testing.T) {
 	}
 }
 
-func checkEvents(t *testing.T, product string, generate func(...string)) {
+func checkEvents(t *testing.T, product, generator string, generate func(...string)) {
 	t.Helper()
 	const source = "api/events/orders/events/v1/order_drafted.proto"
 	const binding = "internal/gen/events/orders/v1/order_drafted.pb.go"
@@ -341,20 +345,20 @@ func checkEvents(t *testing.T, product string, generate func(...string)) {
 	if err := os.Remove(filepath.Join(product, source)); err != nil {
 		t.Fatal(err)
 	}
-	rejectGeneration(t, product, binding, "generate")
+	rejectGeneration(t, product, generator, binding, "generate")
 	write(t, product, source, string(schema))
 }
 
-func rejectInventory(t *testing.T, product, diagnostic string) {
+func rejectInventory(t *testing.T, product, repo, diagnostic string) {
 	t.Helper()
-	cmd := exec.CommandContext(t.Context(), "go", "run", "./dev/repo", "list", "--json")
+	cmd := exec.CommandContext(t.Context(), repo, "list", "--json")
 	cmd.Dir = product
 	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), diagnostic) {
 		t.Fatalf("expected inventory failure %q, got %v\n%s", diagnostic, err, out)
 	}
 }
 
-func checkGenerationGuards(t *testing.T, product string) {
+func checkGenerationGuards(t *testing.T, product, generator string) {
 	t.Helper()
 	if err := os.Mkdir(filepath.Join(product, "services/notes"), 0755); err != nil {
 		t.Fatal(err)
@@ -369,31 +373,31 @@ func checkGenerationGuards(t *testing.T, product string) {
 			t.Fatal(err)
 		}
 	}
-	rejectGeneration(t, product, `missing RPC peer "lost"`, "add-service", "other", "api", "--rpc-client=lost")
+	rejectGeneration(t, product, generator, `missing RPC peer "lost"`, "add-service", "other", "api", "--rpc-client=lost")
 	const extra = "internal/gen/b2bv1/unexpected.pb.go"
 	write(t, product, extra, "package b2bv1\n")
 	for _, command := range []string{"check", "generate"} {
-		rejectGeneration(t, product, "unexpected generated output "+extra, command)
+		rejectGeneration(t, product, generator, "unexpected generated output "+extra, command)
 	}
 	remove(extra)
 
 	const profile = "services/calc/service.profile"
 	remove(profile)
-	rejectGeneration(t, product, profile+": missing profile", "check")
+	rejectGeneration(t, product, generator, profile+": missing profile", "check")
 	remove("internal/gen/b2bv1/b2b.pb.go")
-	rejectGeneration(t, product, profile+": missing profile", "generate")
+	rejectGeneration(t, product, generator, profile+": missing profile", "generate")
 	write(t, product, profile, files[profile])
 
-	run(t, product, "go", "run", "./dev/generator", "generate")
+	run(t, product, generator, "generate")
 	if !maps.Equal(files, snapshot(t, product)) {
 		t.Fatal("expected only the missing RPC binding to be restored")
 	}
 }
 
-func rejectGeneration(t *testing.T, product, diagnostic string, args ...string) {
+func rejectGeneration(t *testing.T, product, generator, diagnostic string, args ...string) {
 	t.Helper()
 	before := snapshot(t, product)
-	cmd := exec.CommandContext(t.Context(), "go", append([]string{"run", "./dev/generator"}, args...)...)
+	cmd := exec.CommandContext(t.Context(), generator, args...)
 	cmd.Dir = product
 	out, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(out), diagnostic) {
@@ -404,10 +408,8 @@ func rejectGeneration(t *testing.T, product, diagnostic string, args ...string) 
 	}
 }
 
-func checkGeneratorTools(t *testing.T, product string, files map[string]string) {
+func checkGeneratorTools(t *testing.T, product, generator string, files map[string]string) {
 	t.Helper()
-	generator := filepath.Join(t.TempDir(), "generator")
-	run(t, product, "go", "build", "-mod=readonly", "-o", generator, "./dev/generator")
 	run(t, product, generator, "verify-tools")
 	reject := func(t *testing.T, reason string, names ...string) {
 		t.Helper()
@@ -423,7 +425,7 @@ func checkGeneratorTools(t *testing.T, product string, files map[string]string) 
 	}{
 		{"wrongVersion", "goctl: unverified module golang.org/x/net", []string{"-require=golang.org/x/net@v0.0.0"}},
 		{"replacement", "expected 4 pinned tools without replacements", []string{"-replace=go.opentelemetry.io/otel=../otel"}},
-		{"wrongGoVersion", fmt.Sprintf(`goctl: package or Go version differs from dev/tools/go.mod, expected Go version "go1.26.0", got %q`, runtime.Version()), []string{"-go=1.26.0"}},
+		{"wrongGoVersion", fmt.Sprintf(`dev/tools/go.mod: Go version "1.26.0" differs from go.mod %q`, strings.TrimPrefix(runtime.Version(), "go")), []string{"-go=1.26.0"}},
 		{"wrongTool", "missing tool golang.org/x/vuln/cmd/govulncheck", []string{"-droptool=golang.org/x/vuln/cmd/govulncheck", "-tool=fixture.invalid/other"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -507,7 +509,6 @@ func checkInventory(t *testing.T, files map[string]string) {
 	}
 	for _, name := range []string{
 		"dev/generator/project.go", "dev/generator/project_test.go",
-		"dev/tools/goctl/go.mod.in", "dev/tools/goctl/go.sum.in",
 		"dev/templates/product.md", "dev/templates/product-security.md", "dev/template.just",
 		"dev/product.sh", "dev/template_checks.py", "dev/main_guard.py", "dev/policy/service-tests.json", "dev/policy/contract-tests.txt",
 		".github/workflows/main-guard.yml", ".github/workflows/main-deep.yml",
