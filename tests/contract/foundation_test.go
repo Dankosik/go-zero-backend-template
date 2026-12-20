@@ -41,11 +41,9 @@ func TestFoundation(t *testing.T) {
 		checkRPC(t, addr)
 	})
 	t.Run("quotes", func(t *testing.T) {
-		t.Parallel()
 		quotes := build(t, "quotes")
 		t.Run("invalidStartup", func(t *testing.T) { checkInvalidStartup(t, quotes) })
 		t.Run("services", func(t *testing.T) {
-			t.Parallel()
 			reserved := listen(t)
 			rpc, api := reserved.Addr().String(), address(t)
 			reserved.Close()
@@ -95,10 +93,8 @@ func TestFoundation(t *testing.T) {
 				t.Error("Quotes and Rates reused the same span")
 			}
 		})
-		t.Run("controlledPeer", func(t *testing.T) {
-			t.Parallel()
-			checkPeer(t, quotes)
-		})
+		t.Parallel()
+		t.Run("controlledPeer", func(t *testing.T) { checkPeer(t, quotes) })
 	})
 }
 
