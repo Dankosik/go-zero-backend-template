@@ -4,6 +4,8 @@ This checkout stands alone. The root module uses Go 1.27.5. Run `go build ./...`
 
 ## Start one API
 
+Review `.foundation.json` for the source revision, module path, generator version and selected components. A selected feature has the value `"true"`. No flag in the service profile activates a store. Each binary's transitive imports of the platform packages must match its Postgres and Cache YAML sections. The inventory rejects an incoherent combination before startup. Check the initial distribution hashes before editing. A different module, missing tool or unknown selector needs a reviewed repair.
+
 Review `mise.toml`, `mise.lock` and the Just recipes. Start with the generation tools. Install the full set with `mise install --locked` before running repository verification.
 
 ```sh
@@ -126,6 +128,10 @@ Review the initial file inventory in `.foundation-files.json`. Its hashes descri
 Initialize Git and commit the project after adding a service. Configure [private reporting](SECURITY.md) and review both workflows and the policies under `dev/policy` before enabling CI. Run the full checks on a Linux amd64 runner with Docker, Compose, Buildx, Python 3.11+, Bash, Git and network access to public tools and advisory databases. Run `just audit-tools` and `just doctor release`. On the first clean root commit run `just bootstrap`. For later changes use `just pr BASE_SHA` with the full prior commit ID available locally. Check `out/reports/checks.json` after success.
 
 Run `just smoke solo` for one [containerized check](deploy/README.md). Read the [image contract](build/README.md) and [candidate guide](docs/operations/release.md) before preparing a release.
+
+## Recover a product edit
+
+For a failed export keep the last intact project. Recreate a separate export from its recorded revision and selection. Compare the module, policy, constructor, migration tools and recipes as one set. Restore consistent inputs, keep your editable logic and every applied migration, regenerate twice and exercise the resulting binaries. Review conflicts before applying changes. Preserve existing database and operation history throughout.
 
 ## What the template checks
 

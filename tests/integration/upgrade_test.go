@@ -71,6 +71,7 @@ func (l *lab) successor(t *testing.T) (*lab, delivery) {
 	n := *l
 	n.product = l.scratch + "/successor"
 	run(t, l.root, "git", "clone", "-q", "--no-local", l.product, n.product)
+	run(t, n.product, "just", "tools")
 	base := run(t, n.product, "git", "rev-parse", "HEAD")
 	edit := func(file, before, after string) {
 		t.Helper()

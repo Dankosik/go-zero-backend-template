@@ -103,6 +103,33 @@ import (
 			t.Error("created a product inside the source checkout")
 		}
 	})
+	t.Run("failed staging", func(t *testing.T) {
+		t.Setenv("GOPROXY", "off")
+		const path = "internal/platform/peer/client_test.go"
+		if err := os.WriteFile(path, []byte("package peer_test\nimport _ \"unavailable.invalid/staging\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		git("commit", "-qm", "unresolvable import", "--", path)
+		err := newProject("source.invalid/baseother", "../failed")
+		if err == nil || !strings.Contains(err.Error(), "go mod tidy in product") {
+			t.Fatalf("expected a staging error, got %v", err)
+		}
+		if entries, err := os.ReadDir(root); err != nil || len(entries) != 2 {
+			t.Fatal("failed staging left files or published a partial product")
+		}
+		git("checkout", "HEAD^", "--", path)
+		git("commit", "-qm", "restore fixture", "--", path)
+	})
+	for _, bad := range [][]string{{"--cache", "--cache"}, {"--postgres", "--postgres"}, {"--unknown"}, {"cache"}} {
+		if err := newProject("source.invalid/baseother", "../failed", bad...); err == nil || !strings.Contains(err.Error(), "option") {
+			t.Fatalf("invalid selection accepted or failed too late: %v", err)
+		}
+	}
+	for _, flag := range []string{"--postgres", "--cache"} {
+		if err := newProject("source.invalid/baseother", "../failed", flag); err == nil || !strings.Contains(err.Error(), "missing committed template file") {
+			t.Fatalf("missing component asset accepted: %v", err)
+		}
+	}
 	for _, module := range []string{"bad path", "source.invalid/base"} {
 		if err := newProject(module, "../second"); err == nil {
 			t.Errorf("accepted product module %q", module)
@@ -147,6 +174,8 @@ func TestProjectRejectsRecursiveExportAndLocalReplacement(t *testing.T) {
 	for _, test := range []struct{ mode, replace, reason string }{
 		{"product", "", "template policy"},
 		{"template", "replace x.invalid/a => ../a\n", "local replacement"},
+		{"template", "replace x.invalid/a => x.invalid/b v1.2.3\n", "versioned replacements"},
+		{"template", "ignore ./services\n", "ignore directives"},
 	} {
 		files := map[string][]byte{
 			"dev/policy/mode": []byte(test.mode),

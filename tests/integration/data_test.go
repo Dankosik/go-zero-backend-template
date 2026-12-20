@@ -18,6 +18,10 @@ import (
 
 func newLab(t *testing.T) *lab {
 	t.Helper()
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOENV", "off")
+	t.Setenv("GOFLAGS", "")
+	t.Setenv("GOTOOLCHAIN", "local")
 	root, err := filepath.Abs("../..")
 	check(t, err)
 	if !strings.HasPrefix(docker(t, "context", "inspect", "--format", "{{(index .Endpoints \"docker\").Host}}"), "unix://") {
@@ -70,6 +74,12 @@ func (l *lab) generate(t *testing.T, c composition) {
 		}
 	}
 	run(t, l.product, "just", "tools")
+	for _, binary := range []string{"goctl", "protoc-gen-go", "protoc-gen-go-grpc"} {
+		info, err := os.Lstat(filepath.Join(l.product, ".tools/bin", binary))
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+			t.Fatalf("product did not install its own %s", binary)
+		}
+	}
 	run(t, l.product, "just", "add-service", "solo", "api")
 	if c != (composition{}) {
 		run(t, l.product, "just", "add-service", "notes", "api")

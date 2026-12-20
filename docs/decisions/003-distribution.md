@@ -10,6 +10,8 @@ The demonstration must use the same generator and integration paths offered to a
 
 ## Distribution trade-offs
 
+In the installed data profile, select integrations only when exporting a new product. One committed file list drives distribution and command inventory. Each command's YAML and active transitive imports must agree. Keep the clean export independent of the adoption fixture. The [four-product check](../../tests/data.md#product-matrix) exercises preservation, rejection and recovery. Revisit this rule when an adopter needs a supported upgrade of an edited product.
+
 | Model | Benefit | Cost |
 | --- | --- | --- |
 | Copy every file forever | Complete product control | Repeated fixes across diverging copies |

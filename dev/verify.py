@@ -392,7 +392,9 @@ def record_tests(mode, stage):
                 (root + "/dev/repo", "TestRepositoryCLI/context"),
                 (root + "/dev/repo", "TestRepositoryCLI/embeddedPrivateAsset")}
     if mode == "template":
-        required.add((root + "/dev/generator", "TestProjectUsesOnlyCommittedProductFiles"))
+        required.update({(root + "/dev/generator", "TestProjectUsesOnlyCommittedProductFiles"),
+                         (root + "/dev/generator", "TestProjectUsesOnlyCommittedProductFiles/failed_staging"),
+                         (root + "/dev/generator", "TestProjectRejectsRecursiveExportAndLocalReplacement")})
         for path, names in service_tests().items():
             require(Path(path).is_file(), f"Missing editable service file {path}")
             required.update((root + "/" + str(Path(path).parent), name) for name in names)

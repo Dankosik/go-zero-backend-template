@@ -38,7 +38,7 @@ func run(args []string) error {
 func newProject(modulePath, destination string, options ...string) error {
 	for i, option := range options {
 		if key, ok := strings.CutPrefix(option, "--"); !ok || profile.DataAssets(key) == nil {
-			return fmt.Errorf("unknown project option %q, expected --postgres or --cache", option)
+			return errors.New("unknown project option, expected --postgres or --cache")
 		}
 		if slices.Contains(options[:i], option) {
 			return fmt.Errorf("expected at most one %s option", option)

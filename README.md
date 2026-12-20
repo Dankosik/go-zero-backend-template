@@ -80,13 +80,24 @@ go run ./services/solo/cmd/solo
 
 The new project includes its own guide, build inputs, workflows, tests and provenance. Send the first request above to port 8080. No database, broker or other service is required. Add an RPC peer or a worker later using the [product guide](dev/templates/product.md).
 
-## Add a database to one service
+## Choose data integrations
+
+Choose the files for a **new** product at export. Each process still owns its configuration, startup and shutdown. An ordinary API can coexist with a database-backed service without credentials or network access to its stores.
+
+| Export options | Installed components |
+| --- | --- |
+| None | Stateless service tools and local checks |
+| `--postgres` | PostgreSQL constructor, provisioning SQL, Goose tool, migration policy and release packaging |
+| `--cache` | Valkey configuration and the direct go-redis client. No migration tool |
+| `--postgres --cache` | Both integrations, independently wired per command |
+
+### Add a database to one service
 
 From the template checkout run `just new-project example.org/library ../library --postgres`. This includes the PostgreSQL constructor, provisioning SQL and migration command. Create the API as above and edit its configuration, ServiceContext, logic and SQL. Other commands keep their own resource requirements.
 
 Follow the [product instructions](dev/templates/product.md#select-postgresql) to set up a new local database. To exercise a complete example on disposable storage run the [data checks](tests/data.md) from the template. The example stays in the test suite.
 
-## Add a display cache
+### Add a display cache
 
 Use `just new-project example.org/library ../library --postgres --cache` to install both integrations or choose only `--cache`. The [product guide](dev/templates/product.md#select-a-cache) describes setup. A [public display](internal/platform/cache/README.md) can tolerate short staleness. Use a separate authoritative operation for current state.
 
@@ -110,7 +121,7 @@ There are two outputs at different stages.
 
 | Output | What the developer gets |
 | --- | --- |
-| **Clean product** | A chosen module path, local profiles, service scaffolding, generators, checks, images and source metadata. Select PostgreSQL at export. No sample shop or credentials. |
+| **Clean product** | A chosen module path, local profiles, service scaffolding, generators, checks, images and source metadata. Select PostgreSQL and cache independently at export. No sample shop or credentials. |
 | **Reference system** | Today the standalone calculation and quote pair demonstrate local and remote behavior. The [shop](services/README.md) is a later milestone. |
 
 ## Start with a decision
@@ -133,4 +144,4 @@ There are two outputs at different stages.
 
 ## Next milestone
 
-Verify compatible upgrades and optional display caching before introducing transactional publication and redelivery.
+Verify process faults and the complete data release before introducing transactional publication and redelivery.

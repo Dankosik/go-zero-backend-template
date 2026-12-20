@@ -122,9 +122,15 @@ just pr "$BASE_SHA"
 
 The last command runs the complete gate. On an initial root commit use `just bootstrap`. Only the source template offers `just new-project` and `just verify-product`. Run `just --list` inside the exported project to see its service commands. Use `just image S/C`, `just smoke S/C` and `just up S/C` for local iteration without a release. See the [CI policy](../../.github/workflows/README.md), [recovery instructions](../../tests/repository.md) and [candidate guide](../operations/release.md).
 
+## Choose a new product
+
+Use the [export options](../../README.md#choose-data-integrations) once, from the template root. Install generation tools in the new product. Run `just add-service solo api` and then add any stateful service. The latter owns its SQL and editable wiring. Check the per-command result with `just list-targets --json` and the [data checks](../../tests/data.md). A Go module dependency alone never activates a store. Test the edited logic and preserve the original bytes of every migration.
+
+An export failure leaves the destination unpublished. For an existing product compare two fresh exports under different names. Apply a reviewed change to the original input set, selected integrations, metadata and toolchain together. On conflict stop and preserve product edits. Never copy a fresh export over a live project.
+
 ## Future commands
 
-The remaining examples describe later stages. Infrastructure selection, add-component, durable integration tests and an upgrade engine are still planned.
+The remaining examples describe later stages. Service-level component flags, add-component, messaging tests and an automated upgrade engine are still planned.
 
 ### Start a product with infrastructure
 

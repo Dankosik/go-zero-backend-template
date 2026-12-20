@@ -119,6 +119,13 @@ func (l *lab) regenerate(t *testing.T) {
 		t.Fatal("Double input guard missing")
 	}
 	write(t, file, []byte(strings.Replace(body, "req.Value == nil", "req.Value == nil || *req.Value > 1000", 1)))
+	smoke := l.product + "/services/solo/smoke/solo/smoke_test.go"
+	const list = "healthy := []probe.Post{"
+	input := string(read(t, smoke))
+	if strings.Count(input, list) != 1 {
+		t.Fatal("missing service-owned smoke cases")
+	}
+	write(t, smoke, []byte(strings.Replace(input, list, list+"\n\t\t{Body: `{\"value\":1001}`, Status: 400, Want: \"invalid_request\"},", 1)))
 	before := l.serviceFiles(t)
 	for range 2 {
 		run(t, l.product, "just", "generate")
@@ -161,7 +168,7 @@ func (l *lab) checkCommands(t *testing.T, c composition) {
 		delete(expected, target.ID)
 		var cfg map[string]any
 		check(t, yaml.UnmarshalStrict(read(t, l.product+"/services/"+owner+"/etc/"+command+".yaml"), &cfg))
-		for _, arch := range []string{"amd64", l.arch} {
+		for _, arch := range slices.Compact([]string{"amd64", l.arch}) {
 			cmd := exec.CommandContext(t.Context(), "go", "list", "-mod=readonly", "-deps", target.Package)
 			cmd.Dir = l.product
 			cmd.Env = append(cmd.Environ(), "GOOS=linux", "GOARCH="+arch, "CGO_ENABLED=0")

@@ -84,6 +84,8 @@ Include testkit as test-only support for selected capabilities. Share prerequisi
 
 ## Later component changes
 
+The [component files](internal/profile/assets.go) have one owner shared by the exporter and inventory reader. The exporter rejects incompatible module replacements and ignore directives, runs Go module resolution in the staged product and computes the delivery inventory from the resulting files. The [live command check](repo/data.go) validates the module, origin format, generation version and selected files. Presence of an indirect dependency never starts a service. Initial hashes describe delivery. They do not freeze editable files after adoption.
+
 Create a project in a temporary location and refuse to replace a destination. To add a component, render the previous and proposed profiles at the same template version. Apply their difference against the actual edited service only after checking the whole patch. On conflict, report the files and leave the checkout unchanged. Avoid rewriting migration history.
 
 Preserve a plain Go build from committed generated files. No running generator, Docker daemon or tool installer should be needed to run a unit test. The [source recipe for previewing a component](https://github.com/Dankosik/go-backend-template/blob/062751a95e456bb9162ee07db9517a3b5539201c/dev/add-component.sh) illustrates the behavior to carry forward.
