@@ -222,22 +222,22 @@ func (l *lab) checkLocalRefs(t *testing.T) {
 	t.Helper()
 	run(t, l.product, "just", "add-service", "mirror", "api")
 	image, _ := l.smokeProduct(t, "mirror")
-	file := l.product + "/out/local/refs.json"
-	original := read(t, file)
 	var refs map[string]string
-	check(t, json.Unmarshal(original, &refs))
+	check(t, json.Unmarshal(read(t, l.product+"/out/local/refs.json"), &refs))
 	if refs["mirror/mirror"] != image || refs["solo/solo"] == "" || refs["solo/solo"] == image {
 		t.Fatal("expected two distinct product images")
 	}
-	refs["mirror/mirror"] = refs["solo/solo"]
-	swapped, err := json.Marshal(refs)
+	snapshot := filepath.Join(t.TempDir(), "snapshot")
+	run(t, l.product, "go", "run", "./dev/repo", "contexts", snapshot, "linux/"+l.arch, "mirror/mirror")
+	const record = "/images/mirror/mirror/image.json"
+	write(t, snapshot+record, read(t, l.product+"/out/local"+record))
+	swapped, err := json.Marshal(map[string]string{"mirror/mirror": refs["solo/solo"]})
 	check(t, err)
-	write(t, file, swapped)
+	write(t, snapshot+"/refs.json", swapped)
 	cmd := exec.CommandContext(t.Context(), "go", "test", "-count=1", "-tags=smoke", "-run", "^TestContainers$", "-v", "./dev/internal/probe")
 	cmd.Dir = l.product
-	cmd.Env = append(cmd.Environ(), "SMOKE_ACTION=smoke", "SMOKE_TARGET=mirror/mirror")
+	cmd.Env = append(cmd.Environ(), "SMOKE_ACTION=smoke", "SMOKE_TARGET=mirror/mirror", "SMOKE_SNAPSHOT="+snapshot)
 	out, err := cmd.CombinedOutput()
-	write(t, file, original)
 	if err == nil || !bytes.Contains(out, []byte("mirror/mirror local image reference mismatch")) || bytes.Contains(out, []byte("mirror/mirror/isolated")) {
 		t.Fatalf("expected rejection before startup, healthy=%t drain=%t", bytes.Contains(out, []byte("mirror/mirror healthy passed")), bytes.Contains(out, []byte("mirror/mirror drain passed")))
 	}

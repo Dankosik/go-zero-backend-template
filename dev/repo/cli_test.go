@@ -2,7 +2,10 @@ package main_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"debug/buildinfo"
+	"debug/elf"
+	"encoding/binary"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
@@ -46,6 +49,8 @@ func newModule(t *testing.T) {
 func services(t *testing.T) {
 	t.Helper()
 	newModule(t)
+	write(t, "dev/tools/go.mod", "module fixture.invalid/tools\n\ngo 1.27\n")
+	write(t, "dev/tools/go.sum", "")
 	write(t, "services/atlas/service.profile", `{"name":"atlas","kind":"api","rpcClient":"ledger"}`)
 	write(t, "services/ledger/service.profile", `{"name":"ledger","kind":"rpc"}`)
 	write(t, "internal/report/report.go", `package report
@@ -102,6 +107,8 @@ func TestRepositoryCLI(t *testing.T) {
 	t.Run("inventory", func(t *testing.T) {
 		services(t)
 		write(t, "services/planned/README.md", "Documentation")
+		write(t, "services/examples/testdata/example.go", program)
+		write(t, "services/testdata/example.go", program)
 		write(t, "dev/testdata/demo/entry.go", program)
 		write(t, "internal/report/testdata/fixture.txt", "fixture")
 		write(t, "internal/report/fixture_test.go", "package report\n\nimport _ \"embed\"\n\n//go:embed testdata/fixture.txt\nvar fixture string\n")
@@ -204,21 +211,22 @@ func TestRepositoryCLI(t *testing.T) {
 		write(t, "services/atlas/cmd/worker/.env", "private")
 		write(t, "internal/report/report_test.go", "package report_test\n")
 		write(t, "internal/report/local.key", "private")
+		write(t, "internal/report/size.h", "#define SIZE 0\n")
+		write(t, "internal/report/marker_linux_amd64.go", "package report\nfunc marker()\nfunc init() { marker() }\n")
+		write(t, "internal/report/marker_linux_amd64.s", "#include \"size.h\"\nTEXT ·marker(SB), 0, $SIZE-0\n\tRET\n")
 		dest := filepath.Join(t.TempDir(), "build context")
 		output(t, cli, "context", "atlas/worker", dest)
 		reject(t, cli, dest, "context", "ledger/worker", dest)
-		var files []string
-		err := fs.WalkDir(os.DirFS(dest), ".", func(path string, entry fs.DirEntry, err error) error {
-			if err == nil && !entry.IsDir() {
-				files = append(files, path)
-			}
-			return err
-		})
-		want := []string{"go.mod", "go.sum", "internal/report/label.txt", "internal/report/report.go",
+		want := []string{"go.mod", "go.sum", "internal/report/label.txt", "internal/report/marker_linux_amd64.go",
+			"internal/report/marker_linux_amd64.s", "internal/report/report.go", "internal/report/size.h",
 			"services/atlas/cmd/worker/entry.go", "services/atlas/cmd/worker/value.go"}
-		if err != nil || !slices.Equal(files, want) {
-			t.Fatalf("context files = %v, %v, want %v", files, err, want)
+		checkContext(t, dest, want)
+		batch := filepath.Join(t.TempDir(), "build contexts")
+		if got := output(t, cli, "contexts", batch, "linux/amd64", "atlas/worker"); got != "atlas/worker\n" {
+			t.Fatalf("worker selection = %q", got)
 		}
+		reject(t, cli, batch, "contexts", batch, "linux/amd64", "ledger/worker")
+		checkContext(t, filepath.Join(batch, "atlas/worker"), want)
 		t.Chdir(dest)
 		t.Setenv("GOPROXY", "off")
 		if got := output(t, "go", "run", "-mod=readonly", "./services/atlas/cmd/worker"); got != "owner=atlas[]" {
@@ -236,6 +244,19 @@ func TestRepositoryCLI(t *testing.T) {
 		write(t, "internal/report/client.p12", "private")
 		write(t, "internal/report/asset.go", "package report\nimport _ \"embed\"\n//go:embed client.p12\nvar secret []byte\n")
 		reject(t, cli, "client.p12", "context", "atlas/worker", filepath.Join(t.TempDir(), "context"))
+		rejectBatch(t, cli, "atlas/worker: internal/report/client.p12")
+	})
+	t.Run("foreignPackage", func(t *testing.T) {
+		services(t)
+		write(t, "services/ledger/public/report.go", "package public\n")
+		write(t, "services/atlas/cmd/atlas/import.go", "package main\nimport _ \"fixture.invalid/app/services/ledger/public\"\n")
+		rejectBatch(t, cli, "services/ledger/public: package outside", "atlas")
+	})
+	t.Run("linuxUnimportedPackage", func(t *testing.T) {
+		services(t)
+		write(t, "internal/unused/check_linux_amd64.go", "//go:build !cgo\n\npackage unused\nvar _ = missingOnLinux\n")
+		output(t, cli, "list")
+		reject(t, cli, "undefined: missingOnLinux", "linux")
 	})
 	t.Run("targetArchitecture", func(t *testing.T) {
 		services(t)
@@ -245,10 +266,11 @@ func TestRepositoryCLI(t *testing.T) {
 		for _, arch := range []string{"amd64", "arm64"} {
 			dest := filepath.Join(t.TempDir(), "context")
 			output(t, cli, "context", "atlas/atlas", dest, "linux/"+arch)
-			files, err := filepath.Glob(filepath.Join(dest, cmd, "feature*.go"))
-			if err != nil || len(files) != 1 || filepath.Base(files[0]) != "feature_linux_"+arch+".go" {
-				t.Fatalf("linux/%s context: %v, %v", arch, files, err)
-			}
+			batch := filepath.Join(t.TempDir(), "batch")
+			output(t, cli, "contexts", batch, "linux/"+arch, "atlas")
+			want := []string{"go.mod", "go.sum", cmd + "/entry.go", cmd + "/feature_linux_" + arch + ".go"}
+			checkContext(t, dest, want)
+			checkContext(t, filepath.Join(batch, "atlas/atlas"), want)
 		}
 	})
 	t.Run("linkFailure", func(t *testing.T) {
@@ -257,7 +279,220 @@ func TestRepositoryCLI(t *testing.T) {
 		reject(t, cli, "ledger", "build")
 		reject(t, cli, "ledger", "build", "ledger")
 	})
+	testImagePlans(t, cli)
+	t.Run("inspect", func(t *testing.T) { testInspect(t, cli) })
 	testInvalidInventory(t, cli)
+}
+
+func checkContext(t *testing.T, dest string, want []string) {
+	t.Helper()
+	var files []string
+	err := fs.WalkDir(os.DirFS(dest), ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		files = append(files, path)
+		source, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(filepath.Join(dest, path))
+		if err == nil && !bytes.Equal(data, source) {
+			t.Errorf("%s: bytes differ from %s", dest, path)
+		}
+		return err
+	})
+	if err != nil || !slices.Equal(files, want) {
+		t.Fatalf("%s files = %v, %v, want %v", dest, files, err, want)
+	}
+}
+
+func rejectBatch(t *testing.T, cli, diagnostic string, args ...string) {
+	t.Helper()
+	dest := filepath.Join(t.TempDir(), "batch")
+	reject(t, cli, diagnostic, append([]string{"contexts", dest, "linux/amd64"}, args...)...)
+	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected batch left output at %s: %v", dest, err)
+	}
+}
+
+func testImagePlans(t *testing.T, cli string) {
+	const app = `{"id":"atlas/atlas","package":"./services/atlas/cmd/atlas","kind":"api","peers":["ledger/ledger"]}`
+	const peer = `{"id":"ledger/ledger","package":"./services/ledger/cmd/ledger","kind":"rpc","peers":[]}`
+	plan := func(targets ...string) string {
+		return `{"schema":1,"tools":["dev/generator","dev/repo"],"targets":[` + strings.Join(targets, ",") + "]}"
+	}
+	t.Run("imageSelection", func(t *testing.T) {
+		services(t)
+		write(t, "full.json", output(t, cli, "list", "--json"))
+		write(t, "group.json", plan(app, peer))
+		const all = "atlas/atlas\natlas/worker\nledger/ledger\nledger/worker\n"
+		const group = "atlas/atlas\nledger/ledger\n"
+		for _, tc := range []struct{ args, want string }{
+			{"", all}, {"--plan full.json", all}, {"--focus group.json", group},
+			{"atlas", group}, {"atlas/atlas", group}, {"ledger/worker", "ledger/worker\n"},
+		} {
+			dest := filepath.Join(t.TempDir(), "batch")
+			args := append([]string{"contexts", dest, "linux/amd64"}, strings.Fields(tc.args)...)
+			if got := output(t, cli, args...); got != tc.want {
+				t.Fatalf("contexts %q = %q, want %q", tc.args, got, tc.want)
+			}
+			if tc.want == group {
+				data, err := os.ReadFile(filepath.Join(dest, "plan.json"))
+				if err != nil || string(data) != plan(app, peer) {
+					t.Fatalf("group plan = %s, %v", data, err)
+				}
+			}
+			dirs, err := filepath.Glob(filepath.Join(dest, "*", "*"))
+			if err != nil || len(dirs) != len(strings.Fields(tc.want)) {
+				t.Fatalf("contexts %q created %v: %v", tc.args, dirs, err)
+			}
+			for _, id := range strings.Fields(tc.want) {
+				owner, command, _ := strings.Cut(id, "/")
+				dir := "services/" + owner + "/cmd/" + command
+				files := []string{"go.mod", "go.sum"}
+				if command == "worker" {
+					files = append(files, "internal/report/label.txt", "internal/report/report.go", dir+"/entry.go", dir+"/value.go")
+				} else {
+					files = append(files, dir+"/entry.go")
+				}
+				checkContext(t, filepath.Join(dest, id), files)
+			}
+		}
+		rejectBatch(t, cli, "unknown target", "worker")
+		rejectBatch(t, cli, "differs from current inventory", "--plan", "group.json")
+	})
+	t.Run("stalePlan", func(t *testing.T) {
+		services(t)
+		write(t, "full.json", output(t, cli, "list", "--json"))
+		write(t, "group.json", plan(app, peer))
+		write(t, "services/atlas/service.profile", `{"name":"atlas","kind":"api"}`)
+		rejectBatch(t, cli, "differs from current inventory", "--plan", "full.json")
+		rejectBatch(t, cli, "differs from current inventory", "--focus", "group.json")
+	})
+	for _, tc := range []struct{ name, data, diagnostic string }{
+		{"missingPeer", plan(app), "missing peer"},
+		{"duplicateID", plan(app, peer, peer), "duplicate image target"},
+		{"wrongOrder", plan(peer, app), "differs from current inventory"},
+		{"unknownID", plan(peer, strings.ReplaceAll(peer, "ledger", "absent")), "differs from current inventory"},
+		{"unknownSchema", strings.Replace(plan(peer), `"schema":1`, `"schema":2`, 1), "differs from current inventory"},
+		{"staleTools", strings.Replace(plan(peer), "dev/repo", "dev/absent", 1), "differs from current inventory"},
+		{"emptyFocus", plan(), "differs from current inventory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			services(t)
+			write(t, "plan.json", tc.data)
+			rejectBatch(t, cli, tc.diagnostic, "--focus", "plan.json")
+		})
+	}
+}
+
+func testInspect(t *testing.T, cli string) {
+	newModule(t)
+	const pkg = "services/atlas/cmd/worker"
+	write(t, pkg+"/entry.go", program)
+	t.Setenv("GOFLAGS", "")
+	t.Setenv("GOOS", "linux")
+	t.Setenv("GOARCH", "amd64")
+	t.Setenv("GOAMD64", "v1")
+	t.Setenv("CGO_ENABLED", "0")
+	output(t, "go", "build", "-mod=readonly", "-trimpath", "-o", "image/app", "./"+pkg)
+	app, err := os.ReadFile("image/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"inspect", "fixture.invalid/app", "atlas/worker", "image"}
+	t.Run("caBundle", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		write(t, "image/app", string(app))
+		reject(t, cli, "ca.crt", args...)
+		write(t, "image/ca.crt", "")
+		reject(t, cli, "nonempty regular file for ca.crt", args...)
+		if err := os.Remove("image/ca.crt"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("app", "image/ca.crt"); err != nil {
+			t.Fatal(err)
+		}
+		reject(t, cli, "nonempty regular file for ca.crt", args...)
+	})
+	write(t, "image/ca.crt", "bundle")
+	t.Run("metadata", func(t *testing.T) {
+		version := output(t, "go", "version", "-m", "-json", "image/app")
+		want := jsontext.Value(fmt.Sprintf(`{"BuildInfo":%s,"SHA256":"%x"}`, version, sha256.Sum256(app)))
+		got := jsontext.Value(output(t, cli, args...))
+		if got.Canonicalize() != nil || want.Canonicalize() != nil || !bytes.Equal(got, want) {
+			t.Errorf("inspect = %s, want %s", got, want)
+		}
+		write(t, "out/linux/atlas/worker/app", "stale")
+		again := jsontext.Value(output(t, cli, args...))
+		if again.Canonicalize() != nil || !bytes.Equal(again, want) {
+			t.Errorf("inspect with stale direct build = %s, want %s", again, want)
+		}
+	})
+	t.Run("identity", func(t *testing.T) {
+		reject(t, cli, "unexpected Go module", "inspect", "fixture.invalid/app/", "atlas/worker", "image")
+		reject(t, cli, "unexpected Go module", "inspect", "fixture.invalid/app", "ledger/worker", "image")
+		reject(t, cli, "invalid image target", "inspect", "fixture.invalid/app", "atlas/./worker", "image")
+	})
+	rejectApp := func(t *testing.T, data []byte, diagnostic string) {
+		t.Helper()
+		if err := os.WriteFile("image/app", data, 0755); err != nil {
+			t.Fatal(err)
+		}
+		reject(t, cli, diagnostic, args...)
+	}
+	for _, tc := range []struct{ name, from, to, diagnostic string }{
+		{"toolchain", runtime.Version(), strings.Repeat("x", len(runtime.Version())), "expected Go toolchain"},
+		{"os", "GOOS=linux", "GOOS=plan9", "expected a linux/amd64"},
+		{"arch", "GOARCH=amd64", "GOARCH=arm64", "expected a linux/amd64"},
+		{"cpu", "GOAMD64=v1", "GOAMD64=v2", `expected CGO_ENABLED=0 and GOAMD64=v1, got CGO_ENABLED="0" and GOAMD64="v2"`},
+		{"cgo", "CGO_ENABLED=0", "CGO_ENABLED=1", `expected CGO_ENABLED=0 and GOAMD64=v1, got CGO_ENABLED="1" and GOAMD64="v1"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := bytes.ReplaceAll(app, []byte(tc.from), []byte(tc.to))
+			rejectApp(t, data, tc.diagnostic)
+		})
+	}
+	var header elf.Header64
+	if _, err := binary.Decode(app, binary.LittleEndian, &header); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("truncated", func(t *testing.T) {
+		rejectApp(t, app[:header.Ehsize], "unrecognized file format")
+	})
+	for _, tc := range []struct {
+		name    string
+		machine elf.Machine
+		kind    elf.Type
+	}{
+		{"machine", elf.EM_AARCH64, elf.ET_EXEC},
+		{"type", elf.EM_X86_64, elf.ET_DYN},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := bytes.Clone(app)
+			h := header
+			h.Machine, h.Type = uint16(tc.machine), uint16(tc.kind)
+			if _, err := binary.Encode(data, binary.LittleEndian, h); err != nil {
+				t.Fatal(err)
+			}
+			rejectApp(t, data, "expected EM_X86_64 ET_EXEC")
+		})
+	}
+	for _, segment := range []elf.ProgType{elf.PT_INTERP, elf.PT_DYNAMIC} {
+		t.Run(segment.String(), func(t *testing.T) {
+			data := bytes.Clone(app)
+			for i := range header.Phnum {
+				entry := data[header.Phoff+uint64(i)*uint64(header.Phentsize):]
+				if binary.LittleEndian.Uint32(entry) == uint32(elf.PT_NOTE) {
+					binary.LittleEndian.PutUint32(entry, uint32(segment))
+					rejectApp(t, data, "unexpected ELF segment "+segment.String())
+					return
+				}
+			}
+			t.Fatal("Go executable has no PT_NOTE to replace")
+		})
+	}
 }
 
 func checkBinary(t *testing.T, file, pkg, goos, arch string) {
@@ -345,7 +580,13 @@ func testInvalidInventory(t *testing.T, cli string) {
 	})
 	const hidden = "//go:build auditprobe\n\n" + program
 	for _, tc := range []struct{ name, file, contents, diagnostic string }{
-		{"missingProfile", "services/atlas/service.profile", "", "services/atlas/service.profile"},
+		{"missingProfile", "services/atlas/service.profile", "", "services/atlas/service.profile: missing profile"},
+		{"commandWithoutProfile", "services/other/cmd/other/README.md", "Command", "services/other/service.profile: missing profile"},
+		{"commandInTestdata", "services/testdata/cmd/job/main.go", program, "services/testdata/service.profile: missing profile"},
+		{"smokeWithoutProfile", "services/other/smoke/other/case.json", `{"kind":"worker"}`, "services/other/service.profile: missing profile"},
+		{"sourceWithoutProfile", "services/other/internal/logic.go", "package internal\n", "services/other/service.profile: missing profile"},
+		{"apiWithoutProfile", "api/http/other.api", `syntax = "v1"`, "services/other/service.profile: missing profile"},
+		{"protoWithoutProfile", "api/proto/other/v1/other.proto", `syntax = "proto3";`, "services/other/service.profile: missing profile"},
 		{"missingConfig", "services/atlas/etc/worker.yaml", "", "services/atlas/etc/worker.yaml"},
 		{"missingCase", "services/atlas/smoke/worker/case.json", "", "smoke/worker/case.json"},
 		{"wrongCaseProfileOnly", "services/other/Service.profile", `{"name":"other","kind":"worker"}`, "services/other/service.profile"},
@@ -359,6 +600,9 @@ func testInvalidInventory(t *testing.T, cli string) {
 		{"nestedCommand", "services/atlas/cmd/worker/nested/entry.go", "package nested\n", "cmd/worker/nested"},
 		{"notMain", "services/atlas/cmd/atlas/entry.go", "package atlas\n", "services/atlas/cmd/atlas"},
 		{"nestedModule", "services/atlas/go.mod", "module fixture.invalid/nested\n", "services/atlas/go.mod"},
+		{"nestedToolModule", "dev/tools/other/go.mod", module, "dev/tools/other/go.mod: nested Go module"},
+		{"testdataModule", "dev/testdata/demo/go.mod", module, "dev/testdata/demo/go.mod: nested Go module"},
+		{"toolSource", "dev/tools/other/library.go", "package other\n", "dev/tools/other/library.go: the tools module must contain declarations only"},
 		{"ignore", "go.mod", module + "\nignore ./services/atlas\n", "go.mod"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

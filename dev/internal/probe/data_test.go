@@ -24,7 +24,7 @@ func (g group) needsStores() bool {
 	return g.App.Postgres || g.App.Cache || g.Peer != nil && (g.Peer.Postgres || g.Peer.Cache)
 }
 
-func (g group) dependency(t *testing.T, user, entrypoint string, options []string, image string, args ...string) string {
+func (g *group) dependency(t *testing.T, user, entrypoint string, options []string, image string, args ...string) string {
 	t.Helper()
 	network := g.Network
 	if network == "" {
@@ -40,6 +40,7 @@ func (g group) dependency(t *testing.T, user, entrypoint string, options []strin
 	if !validDigest.MatchString("sha256:" + id) {
 		t.Fatal("failed to create disposable data dependency")
 	}
+	g.storeIDs = append(g.storeIDs, id)
 	var c struct {
 		Config     struct{ User, Image string }
 		HostConfig struct {
@@ -95,7 +96,7 @@ func (g group) provision(t *testing.T, pg, root, owner string, p *process) {
 	}
 	p.secret(t, c.PasswordFile, filepath.Join(root, c.User))
 	p.secret(t, c.CAFile, filepath.Join(root, "ca.crt"))
-	args := append(g.args(g.Network), "--rm", "--mount", mount(filepath.Join(root, owner+"_migrator"), "/run/migration/password"),
+	args := append(g.args("run", g.Network), "--rm", "--mount", mount(filepath.Join(root, owner+"_migrator"), "/run/migration/password"),
 		"--mount", mount(filepath.Join(root, "ca.crt"), "/run/migration/ca.crt"),
 		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS="+c.Address)
 	if p.Migration == "" {
@@ -125,7 +126,7 @@ func (g group) provision(t *testing.T, pg, root, owner string, p *process) {
 	t.Logf("%s isolated PostgreSQL %s", p.ID, bytes.TrimSpace(output))
 }
 
-func (g group) valkey(t *testing.T, root string, roles []*process) {
+func (g *group) valkey(t *testing.T, root string, roles []*process) {
 	t.Helper()
 	passwords := map[string][]byte{}
 	for _, p := range roles {

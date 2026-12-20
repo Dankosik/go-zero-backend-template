@@ -4,6 +4,8 @@ Run `just contracts <base-commit>` from a clean checkout after installing the [p
 
 ## What the repository checks
 
+Use `just schema` for local STANDARD lint. Inline lint ignores cannot suppress a violation. Run `just contracts <base-commit>` against a distinct ancestor for the independent policy and mixed-version checks. Full source and focused regeneration both run `just generate` twice. Each pass requires a successful Git status and a clean checkout, including untracked outputs. If Git fails, repair checkout access and rerun from the tested revision.
+
 * Compare the command directories and RPC client profiles from both Git trees with the tested target plan. Removed commands and changed peers need owner review. Removing a process from Git never stops a deployment.
 * The generator currently supports one source per primary command. An API owns `api/http/S.api`, an RPC provider owns `api/proto/S/v1/S.proto`, and workers have none. A second source or version needs generator and gate support together.
 * Read the baseline as data. Build descriptors from regular Git blobs in fresh directories. Enforce STANDARD lint and FILE compatibility independently of changes to the checkout's Buf configuration. A first schema starts a baseline. No schemas on either side is explicit in the report. Removal of a supported schema blocks the gate.

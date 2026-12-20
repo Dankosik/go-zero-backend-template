@@ -1,7 +1,10 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,11 +16,18 @@ import (
 func TestProjectUsesOnlyCommittedProductFiles(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "source")
+	const policy = "dev/policy/exceptions.json"
+	tools, err := os.ReadFile("../tools/go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
 	fixture := fstest.MapFS{
-		"go.mod":                                  {Data: []byte("module source.invalid/base\n\ngo 1.27.5\n")},
-		"dev/policy/mode":                         {Data: []byte("template\n")},
-		"dev/templates/product.md":                {Data: []byte("committed")},
-		"dev/templates/product-security.md":       {Data: []byte("private reporting")},
+		"go.mod":                            {Data: []byte("module source.invalid/base\n\ngo 1.27.5\n")},
+		"dev/tools/go.mod":                  {Data: tools},
+		"dev/policy/mode":                   {Data: []byte("template\n")},
+		"dev/templates/product.md":          {Data: []byte("committed")},
+		"dev/templates/product-security.md": {Data: []byte("private reporting")},
+		policy:                              {Data: []byte(`[{"owner":"template","id":"EXAMPLE-1"}]`)},
 		"dev/templates/product-generator.go.tmpl": {Data: []byte("package main\n")},
 		".github/workflows/ci.yml":                {Data: []byte("committed workflow")},
 		"internal/platform/peer/client_test.go": {Data: []byte(`package peer_test
@@ -29,6 +39,7 @@ import (
 `)},
 		"README.md": {}, "SECURITY.md": {}, "internal/platform/peer/private.key": {},
 		"dev/templates/private.key": {}, "other/main.go": {}, "dev/product.sh": {},
+		"dev/template_checks.py": {}, "dev/policy/service-tests.json": {}, "dev/policy/contract-tests.txt": {},
 		"dev/generator/private.go": {}, "internal/platform/peer/private.go": {},
 		"dev/repo/extra.go": {Data: []byte("package main\n")},
 	}
@@ -72,6 +83,7 @@ import (
 		"README.md":                 "committed",
 		"SECURITY.md":               "private reporting",
 		"dev/policy/mode":           "product\n",
+		policy:                      "[]\n",
 		".github/workflows/ci.yml":  "committed workflow",
 		"dev/generator/commands.go": "package main\n",
 		"go.mod":                    "module source.invalid/baseother\n\ngo 1.27.5\n",
@@ -88,9 +100,23 @@ import (
 			t.Errorf("%s = %q, %v, want %q", name, data, err, want)
 		}
 	}
+	var index struct {
+		Files map[string]projectEntry `json:"files"`
+	}
+	data, err := os.ReadFile(filepath.Join(dst, ".foundation-files.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &index); err != nil {
+		t.Fatal(err)
+	}
+	if entry := index.Files[policy]; entry.Owner != "product" || entry.SHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte("[]\n"))) {
+		t.Errorf("expected the product's empty exception policy in the index, got %+v", entry)
+	}
 	for _, name := range []string{
 		"dev/templates/untracked", "dev/templates/private.key", "dev/product.sh", "internal/platform/peer/private.key", "other", ".git",
 		"dev/generator/private.go", "internal/platform/peer/private.go", "dev/repo/extra.go",
+		"dev/template_checks.py", "dev/policy/service-tests.json", "dev/policy/contract-tests.txt",
 		"dev/templates/product.md", "dev/templates/product-security.md", "dev/templates/product-generator.go.tmpl",
 	} {
 		if _, err := os.Lstat(filepath.Join(dst, name)); !errors.Is(err, os.ErrNotExist) {
@@ -148,6 +174,24 @@ import (
 			t.Errorf("accepted product module %q", module)
 		}
 	}
+	t.Run("committedToolReplacement", func(t *testing.T) {
+		const manifest = "dev/tools/go.mod"
+		if err := os.WriteFile(manifest, append(tools, "\nreplace golang.org/x/net => ../local\n"...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git("add", manifest)
+		git("commit", "-qm", "local tool dependency")
+		if err := os.WriteFile(manifest, tools, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git("add", manifest)
+		if err := newProject("product.invalid/app", "../second"); err == nil || !strings.Contains(err.Error(), manifest) {
+			t.Fatalf("committed tool replacement error = %v", err)
+		}
+		if _, err := os.Lstat("../second"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected product after invalid tool graph: %v", err)
+		}
+	})
 	if err := os.Symlink("../main.go", "dev/templates/link"); err != nil {
 		t.Fatal(err)
 	}

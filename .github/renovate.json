@@ -18,6 +18,17 @@
       "groupName": "go-zero runtime and generation"
     },
     {
+      "matchManagers": ["gomod"],
+      "matchFileNames": ["dev/tools/go.mod"],
+      "matchPackageNames": ["golang.org/x/net", "go.opentelemetry.io/otel", "go.opentelemetry.io/otel/sdk"],
+      "enabled": true
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchFileNames": ["dev/tools/go.mod"],
+      "postUpdateOptions": ["gomodTidy"]
+    },
+    {
       "matchPackageNames": ["syft", "grype", "anchore/syft", "anchore/grype"],
       "groupName": "image inventory and scanning"
     }

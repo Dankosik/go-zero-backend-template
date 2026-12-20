@@ -22,7 +22,8 @@ func policyFixture(t *testing.T, paths ...string) string {
 	t.Setenv("CI_PROFILE", "")
 	check(t, os.Unsetenv("CI_PROFILE"))
 	dir := t.TempDir()
-	for _, file := range append(paths, "dev/policy/mode", "dev/policy/service-tests.json", "dev/verify.py") {
+	for _, file := range append(paths, "dev/policy/mode", "dev/policy/service-tests.json", "dev/policy/contract-tests.txt",
+		"dev/policy/data-tests.txt", "dev/verify.py", "dev/contracts.py", "dev/template_checks.py", "dev/product.sh") {
 		write(t, dir+"/"+file, read(t, "../../"+file))
 	}
 	return dir
@@ -36,7 +37,7 @@ func TestPolicy(t *testing.T) {
 		const cfg = "services/standalone/etc/standalone.yaml"
 		const service = "services/standalone/internal/logic/doublelogic.go"
 		const postgres = "internal/platform/postgres/pool.go"
-		dir := policyFixture(t, sql, input, platform, cfg, service, postgres, "README.md")
+		dir := policyFixture(t, sql, input, platform, cfg, service, postgres, "README.md", "docs/roadmap.md")
 		run(t, dir, "git", "init", "-b", "test", "-q")
 		commit := func() string {
 			run(t, dir, "git", "add", "--all")
@@ -49,9 +50,11 @@ func TestPolicy(t *testing.T) {
 			files      []string
 		}{
 			{"sql", "data", []string{sql}}, {"platform", "full", []string{platform}}, {"postgres", "full", []string{postgres}},
-			{"sqlDocs", "data", []string{sql, "README.md"}}, {"sqlRuntime", "full", []string{sql, cfg}},
+			{"sqlDocs", "data", []string{sql, "docs/roadmap.md"}}, {"sqlDistribution", "full", []string{sql, "README.md"}},
+			{"sqlRuntime", "full", []string{sql, cfg}},
 			{"configuration", "full", []string{input}}, {"mixed", "full", []string{sql, service}},
-			{"docs", "docs", []string{"README.md"}}, {"stateless", "race+service", []string{service}}, {"listener", "runtime", []string{cfg}},
+			{"docs", "docs", []string{"docs/roadmap.md"}}, {"readme", "full", []string{"README.md"}},
+			{"stateless", "service", []string{service}}, {"listener", "images", []string{cfg}},
 			{"attach", "full", []string{cfg}}, {"detach", "full", []string{cfg}},
 		} {
 			for _, file := range test.files {

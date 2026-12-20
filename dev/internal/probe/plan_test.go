@@ -11,10 +11,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -59,10 +61,13 @@ type process struct {
 }
 
 type group struct {
-	Project, Owner string
-	App            process
-	Peer           *process
-	Network        string `json:"-"`
+	Project, Owner              string
+	App                         process
+	Peer                        *process
+	AppContainer, PeerContainer string
+	Starting                    bool
+	Network                     string `json:"-"`
+	storeIDs                    []string
 }
 
 func require(t *testing.T, err error) {
@@ -122,9 +127,10 @@ func (c runtimeConfig) valid() bool {
 }
 
 type imageSet struct {
-	dir    string
-	refs   map[string]string
-	verify bool
+	dir      string
+	refs     map[string]string
+	verify   bool
+	snapshot bool
 }
 
 func (s imageSet) resolve(t *testing.T, role target) process {
@@ -178,7 +184,7 @@ func (s imageSet) resolve(t *testing.T, role target) process {
 		t.Fatalf("%s requires a non-root Linux image with the configured /app entrypoint and arguments", id)
 	}
 	if !s.verify {
-		if img.ID != ref || p.Platform != record.Platform || !slices.Contains(img.RepoTags, record.Repository+":local") {
+		if img.ID != ref || p.Platform != record.Platform || !s.snapshot && !slices.Contains(img.RepoTags, record.Repository+":local") {
 			t.Fatalf("%s local image does not match the recorded tag and platform", id)
 		}
 	} else if p.Platform != "linux/amd64" || !slices.Contains(img.RepoDigests, ref) || img.ID != p.Config && !strings.HasSuffix(ref, "@"+img.ID) {
@@ -215,6 +221,8 @@ func (s imageSet) resolve(t *testing.T, role target) process {
 }
 
 func TestContainers(t *testing.T) {
+	ctx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	t.Chdir("../../..")
 	root, err := os.Getwd()
 	require(t, err)
@@ -222,7 +230,7 @@ func TestContainers(t *testing.T) {
 	require(t, err)
 	t.Chdir(root)
 	action, arg := os.Getenv("SMOKE_ACTION"), os.Getenv("SMOKE_TARGET")
-	images := imageSet{dir: "out/local", verify: action == "verify"}
+	images := imageSet{verify: action == "verify"}
 	var plan []byte
 	batch := action == "verify" || action == "runtime"
 	switch action {
@@ -232,12 +240,20 @@ func TestContainers(t *testing.T) {
 		}
 		images.dir = arg
 		plan = read(t, filepath.Join(arg, "plan.json"))
-	case "up", "probe", "down", "smoke":
+	case "up", "smoke":
+		snapshot := os.Getenv("SMOKE_SNAPSHOT")
+		if !filepath.IsAbs(snapshot) {
+			t.Fatal("local startup requires an image snapshot")
+		}
+		images.dir, images.snapshot = snapshot, true
+		plan = read(t, filepath.Join(snapshot, "plan.json"))
+	case "probe", "down":
 		if action == "down" && validID.MatchString(arg) {
-			interactive(t, root, target{ID: arg}, action, images, nil)
+			interactive(ctx, t, root, target{ID: arg}, action, images, nil)
+			require(t, ctx.Err())
 			return
 		}
-		plan = []byte(run(t, exec.CommandContext(t.Context(), "go", "run", "./dev/repo", "list", "--json")))
+		plan = []byte(run(t, exec.CommandContext(ctx, "go", "run", "./dev/repo", "list", "--json")))
 	default:
 		t.Fatal("expected up, probe, down, smoke, runtime or verify")
 	}
@@ -260,44 +276,70 @@ func TestContainers(t *testing.T) {
 			t.Fatal("invalid image references")
 		}
 	}
-	if !batch && !strings.Contains(arg, "/") {
-		arg += "/" + arg
-	}
-	if !batch && roles[arg].ID == "" {
-		t.Fatal("unknown target")
-	}
-	for _, role := range parsed.Targets {
-		if !batch && role.ID != arg {
-			continue
+	targets := parsed.Targets
+	if !batch {
+		if arg == "" && len(targets) == 1 {
+			arg = targets[0].ID
 		}
+		if !strings.Contains(arg, "/") {
+			arg += "/" + arg
+		}
+		role, ok := roles[arg]
+		if !ok {
+			t.Fatal("unknown target")
+		}
+		if images.snapshot && len(images.refs) != 1+len(role.Peers) {
+			t.Fatal("local image snapshot does not match the requested group")
+		}
+		targets = []target{role}
+	}
+	for _, role := range targets {
 		t.Run(role.ID, func(t *testing.T) {
+			require(t, ctx.Err())
 			if action == "up" || action == "probe" || action == "down" {
-				interactive(t, root, role, action, images, roles)
+				interactive(ctx, t, root, role, action, images, roles)
+				require(t, ctx.Err())
 				return
 			}
 			g := group{Owner: strings.ToLower(rand.Text())}
 			g.Project = "smoke-" + g.Owner
 			g.load(t, images, roles, role)
 			var result evidence
-			if t.Run("isolated", func(t *testing.T) {
+			passed := t.Run("isolated", func(t *testing.T) {
 				t.Logf("%s owner %s", g.Project, g.Owner)
 				g.ensureUnused(t)
 				t.Cleanup(func() { g.cleanup(t) })
-				result = g.verify(t)
-			}) && images.verify {
+				result = g.verify(ctx, t)
+			})
+			require(t, ctx.Err())
+			if passed && images.verify {
 				write(t, filepath.Join(images.dir, "images", role.ID, "smoke.json"), result)
 			}
 		})
 	}
 }
 
-func interactive(t *testing.T, root string, role target, action string, images imageSet, roles map[string]target) {
+func interactive(ctx context.Context, t *testing.T, root string, role target, action string, images imageSet, roles map[string]target) {
 	key := fmt.Sprintf("%x", sha256.Sum256([]byte(root+"\x00"+role.ID)))[:24]
 	g := group{Project: "local-" + key, Owner: strings.ToLower(rand.Text())}
 	state := filepath.Join("out", "local", "compose", key)
 	require(t, os.MkdirAll(state, 0700))
 	lock := filepath.Join(state, "lock")
-	require(t, os.Mkdir(lock, 0700))
+	deadline := time.After(3 * time.Minute)
+	for {
+		err := os.Mkdir(lock, 0700)
+		if !errors.Is(err, os.ErrExist) {
+			require(t, err)
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-deadline:
+			t.Fatalf("timed out waiting for %s, see deploy/README.md", lock)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 	t.Cleanup(func() { require(t, os.Remove(lock)) })
 	if action == "up" {
 		g.load(t, images, roles, role)
@@ -305,7 +347,7 @@ func interactive(t *testing.T, root string, role target, action string, images i
 			t.Fatal("data commands use just smoke for disposable stores or just run with provisioned credentials")
 		}
 	}
-	g.interactive(t, action, filepath.Join(state, "state.json"))
+	g.interactive(ctx, t, action, filepath.Join(state, "state.json"))
 }
 
 func (g *group) load(t *testing.T, images imageSet, roles map[string]target, role target) {

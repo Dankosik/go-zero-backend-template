@@ -210,9 +210,8 @@ def check_migrator(security, files, local, include):
     return scan["subject"], set(actual)
 
 
-def verify_inputs(folder, files, action):
+def verify_inputs(folder, files, inputs, action):
     local = action == "check"
-    inputs = read(folder / "inputs.json")
     plan = read(folder / "plan.json")
     tools = read(folder / "tools.json")
     refs = read(folder / "refs.json")
@@ -254,6 +253,10 @@ def verify_inputs(folder, files, action):
         require(subject in targets and inputs["base"], "expected a candidate request for a planned target")
         validate_version(inputs["version"])
     projected = expected.copy()
+    legacy_template = (action == "verify" and inputs["mode"] == "template"
+                       and plan["tools"] == ["dev/generator", "dev/repo"]
+                       and compatibility["migrations"]["status"] == "not_applicable"
+                       and not any(t.get("postgres") or t.get("cache") for t in targets.values()))
     migration_digest = None
     require("dev/migrate" in plan["tools"] or not any(t.get("postgres") for t in targets.values()),
             "PostgreSQL target missing its migration tool")
@@ -369,10 +372,11 @@ def verify_inputs(folder, files, action):
             require(files[path] == "sha256:" + value, f"{path}: corrupt blob")
             payload.add(path)
         syft = read(directory / "inventory.syft.json")
-        catalog = syft["descriptor"]["configuration"]["packages"]
-        require(catalog["golang"]["local-mod-cache-dir"] == "/nonexistent/go/pkg/mod"
-                and catalog["java-archive"]["maven-localrepository-dir"] == "/nonexistent/.m2/repository",
-                f"{key}: machine-specific inventory paths")
+        if not legacy_template:
+            catalog = syft["descriptor"]["configuration"]["packages"]
+            require(catalog["golang"]["local-mod-cache-dir"] == "/nonexistent/go/pkg/mod"
+                    and catalog["java-archive"]["maven-localrepository-dir"] == "/nonexistent/.m2/repository",
+                    f"{key}: machine-specific inventory paths")
         packages = read(directory / "sbom.spdx.json")["packages"]
         require(attested == provenance and
                 files[prefix + "inventory.syft.json"] == scan["inventory"] and
@@ -389,17 +393,16 @@ def verify_inputs(folder, files, action):
         if selected:
             projected.update(payload)
     source["images"] = images
-    return source, expected, projected
+    return source, expected, projected, legacy_template
 
 
-def verify_checks(folder, files, *, sealed=False):
-    inputs = read(folder / "inputs.json")
+def verify_checks(folder, files, inputs, *, sealed, legacy_template):
     checks = read(folder / "checks.json")
     phases = ["plain", "source", "contracts"]
     suites = {"ordinary", "race"}
-    if inputs["mode"] == "template":
-        phases.extend(("data", "product"))
-        suites.update(("contract", "adoption", "data"))
+    if inputs["mode"] == "template" and not legacy_template:
+        phases.append("data")
+        suites.add("data")
         required = checks["suites"]["data"]["required"]
         package = read(folder / "tools.json")["modules"][0] + "/tests/integration"
         passed = {t["name"] for t in checks["tests"] if t["suite"] == "data"
@@ -409,6 +412,9 @@ def verify_checks(folder, files, *, sealed=False):
         if not sealed:
             require(required == (ROOT / "dev/policy/data-tests.txt").read_text().splitlines(),
                     "data test policy differs from tested checkout")
+    if inputs["mode"] == "template":
+        phases.append("product")
+        suites.update(("contract", "adoption"))
     cases = {(t["suite"], t["package"], t["name"]) for t in checks["tests"] if t["status"] == "pass"}
     require(type(checks["attempt"]) is int and checks["status"] == "pass" and
             checks["phases"] == phases + ["security", "images"] and
@@ -513,11 +519,8 @@ def verify_receipt(scratch, folder, receipt, reject=None):
         "--insecure-ignore-tlog", "--bundle", folder / "rehearsal.bundle", receipt, reject=reject)
 
 
-def rehearse(scratch, folder, source, receipt):
+def rehearse(scratch, folder, source, receipt, version):
     require(":" not in str(folder), "OCI paths cannot contain colons")
-    inputs = read(folder / "inputs.json")
-    version = inputs["version"] if inputs["action"] == "candidate" else "v0.0.0"
-    validate_version(version)
     run(scratch, "cosign", "signing-config", "create", "--out", "signing.json")
     run(scratch, "cosign", "generate-key-pair")
     run(scratch, "cosign", "generate-key-pair", "--output-key-prefix", "wrong")
@@ -566,16 +569,21 @@ def copy_candidate(folder, attachments, release, sums):
 
 
 def main(action, directory, *request):
+    if action == "request":
+        require(len(request) == 1 and re.fullmatch(SCHEMA["$defs"]["id"]["pattern"], directory),
+                "expected a full service/command ID")
+        validate_version(request[0])
+        return
     require((action in ("check", "verify") and not request) or (action == "seal" and len(request) == 2),
             "expected check DIR, verify DIR or seal DIR SERVICE/COMMAND vX.Y.Z")
     folder = Path(directory).absolute()
     files = inventory(folder, sealed=action == "verify")
-    source, expected, projected = verify_inputs(folder, files, action)
     inputs = read(folder / "inputs.json")
+    source, expected, projected, legacy_template = verify_inputs(folder, files, inputs, action)
     subject, version = inputs["subject"], inputs["version"]
     if action == "seal":
         require(request == (subject, version), "unexpected candidate request")
-    verify_checks(folder, files, sealed=action == "verify")
+    verify_checks(folder, files, inputs, sealed=action == "verify", legacy_template=legacy_template)
     if action == "check":
         check_files(files, expected)
         if inputs["mode"] == "product" and inputs["action"] != "candidate":
@@ -592,7 +600,7 @@ def main(action, directory, *request):
         scratch = Path(work)
         run(scratch, "cosign", "trusted-root", "create", "--out", "root.json")
         if action == "check":
-            rehearse(scratch, folder, source, receipt)
+            rehearse(scratch, folder, source, receipt, version if inputs["action"] == "candidate" else "v0.0.0")
         require((folder / "rehearsal.json").read_bytes() == receipt, "run differs from signed transfer")
         verify_receipt(scratch, folder, folder / "rehearsal.json")
         signed = {"rehearsal.json", "rehearsal.pub", "rehearsal.bundle"}

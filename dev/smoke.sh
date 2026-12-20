@@ -5,18 +5,30 @@ if [ "$#" -ne 2 ]; then
     exit 2
 fi
 export SMOKE_ACTION="$1" SMOKE_TARGET="$2"
-if [[ -z $SMOKE_TARGET && $1 != verify && $1 != runtime ]]; then
-    SMOKE_TARGET=$(go run ./dev/repo list --json | jq -er '
-        .targets | if length == 1 then .[0].id else error("Select a service or service/command") end')
-fi
+work=$(mktemp -d "${TMPDIR:-/tmp}/smoke.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+events="$work/events"
 if [[ $1 == up || $1 == smoke ]]; then
-    bash dev/images.sh image "$SMOKE_TARGET"
+    export SMOKE_SNAPSHOT="$work/images"
+    bash dev/images.sh image "$SMOKE_TARGET" "$SMOKE_SNAPSHOT"
 fi
-events=$(mktemp)
-trap 'rm -- "$events"' EXIT
+expected=null
+if [[ $1 == runtime || $1 == verify ]]; then
+    expected=$(jq -ce '[.targets[].id | "TestContainers/" + .] | select(length > 0)' "$2/plan.json")
+fi
 go test -tags smoke -count=1 -timeout 30m -json -run '^TestContainers$' ./dev/internal/probe |
     tee "$events" | jq --unbuffered -jr 'select(.Action == "output" or .Action == "build-output") | .Output'
-jq -se '
-    [.[] | select(.Test == "TestContainers") | .Action | select(. == "run" or . == "pass")] == ["run","pass"]
-    and all(.[]; .Action != "skip" and .Action != "fail")
-' "$events" >/dev/null || { echo "Missing or skipped TestContainers outcome" >&2; exit 1; }
+jq -se --argjson expected "$expected" --arg action "$1" '
+    [.[] | select(.Test and (.Action == "run" or .Action == "pass"))] as $cases |
+    [$cases[] | select(.Action == "run") | .Test] as $runs |
+    $runs[0] == "TestContainers"
+    and ($cases | group_by(.Test) | all(.[]; map(.Action) == ["run","pass"]))
+    and (if $expected != null or $action == "smoke" then
+              ($expected // [$runs[1] // ""]) as $targets |
+              all($targets[]; test("^TestContainers/[^/]+/[^/]+$"))
+              and ($runs[1:] | sort) == ([$targets[] | ., . + "/isolated"] | sort)
+         elif $action == "down" then true
+         else ($runs | length) > 1 end)
+    and [.[] | select(.Test == null) | .Action | select(. == "start" or . == "pass")] == ["start","pass"]
+    and all(.[]; .Action != "skip" and .Action != "fail" and .Action != "build-fail")
+' "$events" >/dev/null || { echo "Missing, duplicate or skipped TestContainers outcome for $1" >&2; exit 1; }
