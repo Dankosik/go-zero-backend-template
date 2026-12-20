@@ -1,9 +1,6 @@
 package pressure
 
 import (
-	"encoding/json/v2"
-	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -116,29 +113,6 @@ func TestPressureRequestChecksFreshnessIndependently(t *testing.T) {
 	if g.observe(now, current, "").Limit == 0 || g.Allow() || g.PermitCommit() {
 		t.Fatal("stalled sampler left a live permit")
 	}
-}
-
-func TestPressureDiagnosticsIndependentOfCapacity(t *testing.T) {
-	g, current := newFixture(time.Now())
-	current.ObservedAt = current.ObservedAt.UTC()
-	state := g.observe(time.Now(), current, "")
-	path := filepath.Join(t.TempDir(), "status.json")
-	if !writeStatus(path, state) {
-		t.Fatal("cannot read status")
-	}
-	var observed struct {
-		FreeBytes, WALBytes int64
-		Reason              string
-	}
-	data, err := os.ReadFile(path)
-	if err != nil || json.Unmarshal(data, &observed) != nil || observed.Reason != "recovering" ||
-		observed.FreeBytes != current.FreeBytes || observed.WALBytes != current.WALBytes {
-		t.Fatalf("status unavailable %v", err)
-	}
-	if writeStatus(filepath.Join(path, "blocked"), state) || !g.Allow() || !g.PermitCommit() {
-		t.Fatal("failed diagnostic output blocked commits")
-	}
-	g.Release()
 }
 
 func TestPressureOptionalProbeStillBoundsConcurrentMisses(t *testing.T) {

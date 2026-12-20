@@ -188,6 +188,9 @@ func createContainer(t *testing.T, budget time.Duration, args []string) string {
 	cmd.WaitDelay = 45 * time.Second
 	id := run(t, cmd)
 	require(t, ctx.Err())
+	if !validDigest.MatchString("sha256:" + id) {
+		t.Fatal("expected a full container ID")
+	}
 	return id
 }
 

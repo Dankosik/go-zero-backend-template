@@ -215,7 +215,7 @@ func config(t *testing.T, fields map[string]any) string {
 	return path
 }
 
-func (l *lab) startOrders(t *testing.T, cfg postgres.Config, env map[string]string) string {
+func (l *lab) startOrders(t *testing.T, cfg postgres.Config, env map[string]string) (string, *process) {
 	t.Helper()
 	addr := freeAddr(t)
 	path := config(t, map[string]any{
@@ -225,7 +225,7 @@ func (l *lab) startOrders(t *testing.T, cfg postgres.Config, env map[string]stri
 	})
 	p := l.start(t, "orders", env, "-f", path)
 	p.listening(t, addr)
-	return addr
+	return addr, p
 }
 
 func (l *lab) startRelay(t *testing.T, env map[string]string) *process {

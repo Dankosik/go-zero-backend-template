@@ -8,6 +8,7 @@ import (
 	"encoding/json/v2"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -92,11 +93,11 @@ func TestMessagingPressure(t *testing.T) {
 	measureFree := storageObserver(t, l.pg.Container)
 	initialFree := measureFree()
 	var sampled time.Time
-	var wal, segment int64
+	var free, wal, segment int64
 	refresh := func() {
 		t.Helper()
 		sampled = time.Now().UTC()
-		free := measureFree()
+		free = measureFree()
 		check(t, admin.QueryRow(ctx, `SELECT sum(size)::bigint, pg_size_bytes(current_setting('wal_segment_size')) FROM pg_ls_waldir()`).Scan(&wal, &segment))
 		data, err := json.Marshal(map[string]any{"ObservedAt": sampled, "FreeBytes": free, "WALBytes": wal})
 		check(t, err)
@@ -110,6 +111,7 @@ func TestMessagingPressure(t *testing.T) {
 	cfg := l.pg.Config("orders_app")
 	cfg.MaxConns = 4
 	var paths, addrs [2]string
+	var replicas [2]*process
 	for i := range paths {
 		paths[i] = t.TempDir() + "/status.json"
 		settings := config(t, map[string]any{
@@ -120,7 +122,7 @@ func TestMessagingPressure(t *testing.T) {
 			"CloseBacklog": backlog, "ReopenBacklog": 1,
 			"Replicas": len(paths), "OtherConnections": 2*(int(l.pg.Config("orders_worker").MaxConns)+1) + 1, "ReserveConnections": 3,
 		})
-		addrs[i] = l.startOrders(t, cfg, map[string]string{"ORDERS_PRESSURE_CONFIG": settings})
+		addrs[i], replicas[i] = l.startOrders(t, cfg, map[string]string{"ORDERS_PRESSURE_CONFIG": settings})
 	}
 	feed := true
 	state := func(i int) pressureReport {
@@ -152,8 +154,19 @@ func TestMessagingPressure(t *testing.T) {
 		}
 	}
 	key := uuid.NewString()
-	first := request(ctx, addrs[0], key, draftBody)
-	first.expect(t, 201, "draftId")
+	var first reply
+	refresh()
+	if !t.Run("diagnostic_write_failure", func(t *testing.T) {
+		dir := filepath.Dir(paths[0])
+		offline := filepath.Join(t.TempDir(), "offline")
+		check(t, os.Rename(dir, offline))
+		replicas[0].await(t, "pressure_status_unavailable")
+		first = request(ctx, addrs[0], key, draftBody)
+		first.expect(t, 201, "draftId")
+		check(t, os.Rename(offline, dir))
+	}) {
+		return
+	}
 	relay := l.startRelay(t, nil)
 	await(t, "seed published", func() bool {
 		s := state(0)
@@ -211,6 +224,9 @@ func TestMessagingPressure(t *testing.T) {
 	refresh()
 	await(t, "fresh storage before WAL", func() bool { return state(0).ObservedAt.Equal(sampled) })
 	before := state(0)
+	if before.FreeBytes != free || before.WALBytes != wal {
+		t.Fatal("status differs from the observed disk and WAL sample")
+	}
 	_, err = admin.Exec(ctx, `CREATE TABLE public.pressure_growth (id integer);
 		SELECT pg_switch_wal(); INSERT INTO public.pressure_growth VALUES (1);
 		SELECT pg_switch_wal(); INSERT INTO public.pressure_growth VALUES (2);

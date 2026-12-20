@@ -73,7 +73,6 @@ tests/adoption/testdata/messaging/services/orders/internal/pressure TestPressure
 tests/adoption/testdata/messaging/services/orders/internal/pressure TestPressureStopsBeforeCommit/full
 tests/adoption/testdata/messaging/services/orders/internal/pressure TestPressureReopensOnDrainAndLimitsStarts
 tests/adoption/testdata/messaging/services/orders/internal/pressure TestPressureRequestChecksFreshnessIndependently
-tests/adoption/testdata/messaging/services/orders/internal/pressure TestPressureDiagnosticsIndependentOfCapacity
 tests/adoption/testdata/messaging/services/orders/internal/pressure TestPressureOptionalProbeStillBoundsConcurrentMisses
 tests/adoption/testdata/messaging/services/projection TestProjectionContinuation
 tests/adoption/testdata/messaging/services/projection TestProjectionRepairAfterRestart
@@ -83,6 +82,7 @@ tests/compatibility/messaging TestMixedMessagingReleases
 tests/e2e TestMessagingDraftDelivery
 tests/e2e TestMessagingShutdown
 tests/e2e TestMessagingPressure
+tests/e2e TestMessagingPressure/diagnostic_write_failure
 tests/integration TestMessagingSmokeImages
 tests/integration/jetstream TestDeliveryAndReconnect
 tests/integration/jetstream TestScopedIdentities

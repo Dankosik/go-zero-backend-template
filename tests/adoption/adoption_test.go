@@ -285,7 +285,18 @@ func TestAdopt(t *testing.T) {
 	run(t, product, "go", "test", "-count=1", "./...")
 	exercise(t, bin)
 	checkEvents(t, product, generate)
-	checkSecondaryCommands(t, product, files)
+
+	owners := []string{"solo", "calc"}
+	for _, owner := range owners {
+		generate("add-worker", owner, "worker")
+	}
+	run(t, product, "go", "run", "./dev/repo", "build")
+	for _, owner := range owners {
+		info, err := buildinfo.ReadFile(filepath.Join(product, "out/bin", owner, "worker/app"))
+		if err != nil || info.Path != "example.org/acme/services/"+owner+"/cmd/worker" {
+			t.Fatalf("incorrect secondary command for %s: %v, %v", owner, info, err)
+		}
+	}
 }
 
 func checkEvents(t *testing.T, product string, generate func(...string)) {
@@ -446,31 +457,6 @@ func checkGeneratorTools(t *testing.T, product string, files map[string]string) 
 		run(t, product, generator, "verify-tools", "protoc-gen-go-grpc")
 		reject(t, "protoc-gen-go: package or Go version differs", "protoc-gen-go", "protoc-gen-go-grpc")
 	})
-}
-
-func checkSecondaryCommands(t *testing.T, product string, files map[string]string) {
-	t.Helper()
-	owners := []string{"solo", "calc"}
-	for _, owner := range owners {
-		root := "services/" + owner
-		for _, name := range []string{"cmd/worker", "smoke/worker"} {
-			if err := os.MkdirAll(filepath.Join(product, root, name), 0755); err != nil {
-				t.Fatal(err)
-			}
-		}
-		command := strings.Replace(files["services/pulse/cmd/pulse/main.go"], "services/pulse/etc/pulse.yaml", root+"/etc/worker.yaml", 1)
-		write(t, product, root+"/cmd/worker/main.go", command)
-		write(t, product, root+"/etc/worker.yaml", files["services/pulse/etc/pulse.yaml"])
-		write(t, product, root+"/smoke/worker/case.json", `{"kind":"worker"}`)
-		write(t, product, root+"/smoke/worker/smoke_test.go", files["services/pulse/smoke/pulse/smoke_test.go"])
-	}
-	run(t, product, "go", "run", "./dev/repo", "build")
-	for _, owner := range owners {
-		info, err := buildinfo.ReadFile(filepath.Join(product, "out/bin", owner, "worker/app"))
-		if err != nil || info.Path != "example.org/acme/services/"+owner+"/cmd/worker" {
-			t.Fatalf("incorrect secondary command for %s: %v, %v", owner, info, err)
-		}
-	}
 }
 
 func checkInventory(t *testing.T, files map[string]string) {
