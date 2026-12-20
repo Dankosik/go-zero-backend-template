@@ -7,9 +7,9 @@ import (
 )
 
 func TestDoubleWidensBeforeMultiplication(t *testing.T) {
-	n := int32(2147483647)
+	n := int32(-2147483648)
 	result, err := (&DoubleLogic{}).Double(&types.DoubleRequest{Value: &n})
-	if err != nil || result.Result != 4294967294 {
+	if err != nil || result.Result != -4294967296 {
 		t.Fatalf("double = %+v, %v", result, err)
 	}
 }
