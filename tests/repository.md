@@ -4,7 +4,8 @@ Run the [developer checks](../docs/development/README.md) on a clean checkout. [
 
 | Question | Positive observation | Failure that must remain visible |
 | --- | --- | --- |
-| What did Go build? | `just list-targets --json` and named files under `out/bin` and `out/linux`. Both tools and all processes link | Missing profile, hidden or disabled command, missing function main, nested module, case drift, wrong peer, shared output name or an embedded credential |
+| What did Go build? | `just list-targets --json` and named files under `out/bin` and `out/linux`. Every selected tool and process links | Missing profile, hidden or disabled command, missing function main, nested module, case drift, wrong peer, shared output name or an embedded credential |
+| Does the [data product](data.md) work? | Fresh export, matching YAML and command imports, real TLS logins, separate migration and a read through a Linux service image | Application DDL, missing tool, wrong identity, skipped probe or a successful ping without access to the actual query |
 | Is the distribution independent? | `just verify-product` exports a new module with a single HTTP operation, its own workflow and tool inputs, then a separate worker product | Source checkout, global tool, workspace, local replacement, reference path, service identity or missing dotfile required by the product |
 | Can a user edit it? | `TestAdopt` restores missing bindings and extends HTTP and RPC after an edit | Overwriting customized logic, partially applied conflicts, missing secondary role or a worker that never ticks |
 | Are contracts still usable? | [Compatibility](compatibility/README.md) checks Buf FILE and mixed process pairs with an additive successor | Last schema removed, unknown source, invalid field evolution, broken operation or rollback |

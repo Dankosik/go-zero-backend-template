@@ -1,0 +1,19 @@
+# ADR 011 — Service-owned PostgreSQL data and schema releases
+
+**Accepted for the local data profile.** Service owners approve schema and transaction changes. Operators control provisioning, release order, credentials and recovery. This extends [003](003-distribution.md), [005](005-delivery-profile.md) and [007](007-release.md). The [build boundary](010-build.md) and [local network policy](009-repository.md) still apply.
+
+## Decision
+
+Give each service a database. The operator owns the database and schemas `app` and `migrations`. A stable migration login owns the objects it creates there. Each migration grants specific operations on specific objects to the runtime login. Use direct logins without administrative attributes or additional memberships. Check each connection and audit effective privileges after changes, including inherited defaults on new objects.
+
+Use one native pgx pool per process, role and purpose. The service defines its atomic operation. Its adapter passes the same `pgx.Tx` to each participating write. An operation that promises safe replay records the accepted outcome in that transaction. Readiness checks the required projection under the serving login. Startup never applies schema changes.
+
+Ship a separate Goose command only with the PostgreSQL selection. An operator admits one immutable release per database, including source, application digest, migrator and ordered SQL. Run it before admitting new writers. The session that runs the SQL holds the advisory lock. Check the actual history, schema and permissions and rehearse both readers and writers across the rollback window. Until there is a previous release the [data checks](../../tests/data.md) use a fixture. A rehearsal cannot authorize a production release.
+
+## Alternatives and consequences
+
+A subcommand in every service would simplify packaging but ship DDL code in the request process. A separate lock connection can disappear while DDL continues. A shared application schema couples releases, privilege changes and recovery across services. Independent databases keep the application contract local. Backup and failover on a shared server still need a cluster recovery plan.
+
+On a failed rollout stop new writers and preserve applied history. Restore a compatible binary only while it understands all current data and obligations. Correct the schema with a later migration. For lost data fence writes, restore a copy in isolation, reconcile later changes and privileges, then choose a recovery point with the owner. Never run automatic Down.
+
+Revisit this decision if ownership, transaction boundaries, release serialization or recovery history changes. See the [operator procedure](../../internal/platform/postgres/README.md) and [verification matrix](../../tests/data.md) for what the current profile exercises.

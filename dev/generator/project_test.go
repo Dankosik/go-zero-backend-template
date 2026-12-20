@@ -14,7 +14,7 @@ func TestProjectUsesOnlyCommittedProductFiles(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "source")
 	fixture := fstest.MapFS{
-		"go.mod":                                  {Data: []byte("module source.invalid/base\n")},
+		"go.mod":                                  {Data: []byte("module source.invalid/base\n\ngo 1.27.5\n")},
 		"dev/policy/mode":                         {Data: []byte("template\n")},
 		"dev/templates/product.md":                {Data: []byte("committed")},
 		"dev/templates/product-security.md":       {Data: []byte("private reporting")},
@@ -24,7 +24,7 @@ func TestProjectUsesOnlyCommittedProductFiles(t *testing.T) {
 
 import (
 	alias "source.invalid/base/internal/platform/local"
-	"source.invalid/baseother"
+	"source.invalid/baseother/internal/platform/web"
 )
 `)},
 		"README.md": {}, "SECURITY.md": {}, "internal/platform/peer/private.key": {},
@@ -65,7 +65,7 @@ import (
 		t.Fatal(err)
 	}
 	dst := filepath.Join(root, "product")
-	if err := run([]string{"new-project", "product.invalid/app", "../product"}); err != nil {
+	if err := run([]string{"new-project", "source.invalid/baseother", "../product"}); err != nil {
 		t.Fatal(err)
 	}
 	for name, want := range map[string]string{
@@ -74,12 +74,12 @@ import (
 		"dev/policy/mode":           "product\n",
 		".github/workflows/ci.yml":  "committed workflow",
 		"dev/generator/commands.go": "package main\n",
-		"go.mod":                    "module product.invalid/app\n",
+		"go.mod":                    "module source.invalid/baseother\n\ngo 1.27.5\n",
 		"internal/platform/peer/client_test.go": `package peer_test
 
 import (
-	alias "product.invalid/app/internal/platform/local"
-	"source.invalid/baseother"
+	alias "source.invalid/baseother/internal/platform/local"
+	"source.invalid/baseother/internal/platform/web"
 )
 `,
 	} {

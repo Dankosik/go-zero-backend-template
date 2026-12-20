@@ -37,6 +37,8 @@ func newModule(t *testing.T) {
 	t.Chdir(t.TempDir())
 	write(t, "go.mod", module)
 	write(t, "go.sum", "")
+	write(t, "dev/policy/mode", "product\n")
+	write(t, ".foundation.json", `{"module":"fixture.invalid/app","generator_version":"1","source_commit":"0123456789012345678901234567890123456789"}`)
 	write(t, "dev/generator/tool.go", program)
 	write(t, "dev/repo/tool.go", program)
 }
@@ -99,7 +101,7 @@ func TestRepositoryCLI(t *testing.T) {
 	output(t, "go", "build", "-mod=readonly", "-o", cli, ".")
 	t.Run("inventory", func(t *testing.T) {
 		services(t)
-		write(t, "services/notes/README.md", "Documentation")
+		write(t, "services/planned/README.md", "Documentation")
 		write(t, "dev/testdata/demo/entry.go", program)
 		write(t, "internal/report/testdata/fixture.txt", "fixture")
 		write(t, "internal/report/fixture_test.go", "package report\n\nimport _ \"embed\"\n\n//go:embed testdata/fixture.txt\nvar fixture string\n")

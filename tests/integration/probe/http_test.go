@@ -1,0 +1,125 @@
+//go:build data
+
+package probe_test
+
+import (
+	"context"
+	"encoding/json/jsontext"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+const api = "http://127.0.0.1:8080"
+
+type reply struct {
+	status int
+	body   string
+	err    error
+}
+
+func request(ctx context.Context, address, path, body string) reply {
+	method := http.MethodPost
+	if body == "" {
+		method = http.MethodGet
+	}
+	req, err := http.NewRequestWithContext(ctx, method, address+path, strings.NewReader(body))
+	if err != nil {
+		return reply{err: err}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	r, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return reply{err: err}
+	}
+	defer r.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(r.Body, 8192))
+	return reply{r.StatusCode, strings.TrimSpace(string(data)), err}
+}
+
+func (r reply) expect(t *testing.T, status int, body string) {
+	t.Helper()
+	if r.err != nil || r.status != status {
+		t.Fatalf("expected HTTP %d, got %d (%T)", status, r.status, r.err)
+	}
+	if status >= 400 {
+		body = fmt.Sprintf(`{"status":%d,"code":%q,"title":%q}`, status, body, http.StatusText(status))
+	}
+	if r.body != body {
+		got, want := jsontext.Value(r.body), jsontext.Value(body)
+		if got.Canonicalize() != nil || want.Canonicalize() != nil || string(got) != string(want) {
+			t.Fatalf("unexpected HTTP %d representation", r.status)
+		}
+	}
+}
+
+func awaitReady(t *testing.T, address string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for {
+		if r := request(ctx, address, "/readyz", ""); r.err == nil && r.status == 200 {
+			return
+		}
+		if ctx.Err() != nil {
+			t.Fatal("API did not become ready")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func held(t *testing.T, admin *pgx.Conn, who string, n int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	for {
+		var count int
+		err := admin.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE usename=$1 AND wait_event_type='Lock' AND cardinality(pg_blocking_pids(pid))>0`, who).Scan(&count)
+		if err != nil || ctx.Err() != nil {
+			t.Fatalf("expected %d observed lock waiters, found %d", n, count)
+		}
+		if count >= n {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestReadiness(t *testing.T) {
+	admin := session(t, "postgres")
+	awaitReady(t, api)
+	ctx := t.Context()
+	const path = "/v1/notes/get"
+	const body = `{"id":1}`
+	const want = `{"title":"first","revision":1}`
+	request(ctx, api, path, body).expect(t, 200, want)
+	request(ctx, api, path, `{"id":2}`).expect(t, 200, `{"title":"second","revision":1}`)
+	request(ctx, api, path, `{"id":3}`).expect(t, 404, "not_found")
+	request(ctx, api, path, `{"id":1,"id":2}`).expect(t, 400, "invalid_request")
+	request(ctx, api, path, `{"space_id":2,"id":1}`).expect(t, 400, "invalid_request")
+	assertSQL(t, admin, `SELECT EXISTS (SELECT FROM pg_stat_activity a JOIN pg_stat_ssl s USING(pid) WHERE a.usename='notes_app' AND s.ssl)`)
+	execSQL(t, admin, "REVOKE SELECT (space_id) ON app.note FROM notes_app")
+	request(ctx, api, "/readyz", "").expect(t, 503, "unavailable")
+	request(ctx, api, "/livez", "").expect(t, 200, "")
+	request(ctx, api, path, body).expect(t, 503, "unavailable")
+	execSQL(t, admin, "GRANT SELECT (space_id) ON app.note TO notes_app")
+	request(ctx, api, "/readyz", "").expect(t, 200, "")
+	request(ctx, api, path, body).expect(t, 200, want)
+	blocker := session(t, "postgres")
+	execSQL(t, blocker, "BEGIN; LOCK TABLE app.note IN ACCESS EXCLUSIVE MODE")
+	done := make(chan reply, 1)
+	start := time.Now()
+	go func() { done <- request(ctx, api, path, body) }()
+	held(t, admin, "notes_app", 1)
+	(<-done).expect(t, 503, "unavailable")
+	if time.Since(start) > time.Second {
+		t.Fatal("SQL lock wait exceeded request budget")
+	}
+	execSQL(t, blocker, "ROLLBACK")
+	request(ctx, api, path, body).expect(t, 200, want)
+}

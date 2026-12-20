@@ -55,6 +55,36 @@ Run `just generate`. Review the contract diff and implement the new operation in
 
 Handlers translate input and public problems. Check authorization before reading a protected body. Keep domain decisions independent of the framework. ServiceContext owns selected connections and supplies dependencies. Do not edit generated routes, HTTP types, RPC servers or shared bindings. The generator preserves existing handlers, logic, configuration, commands and service contexts. Review removed operations and reconcile edited signatures manually. Commit service.profile with each generation. Use a single writer. On conflict restore the last generated version from Git and apply the change to the contract instead. Restore the last clean commit on interrupted publication. Review .foundation.json before adopting future template changes.
 
+## Select PostgreSQL
+
+Only an export made with `--postgres` has the constructor, `deploy/postgres.sql`, `dev/migrate` and `just migrate`. Other commands need no credentials. Check `.foundation.json` and `just --show migrate` before using this path. Use the same lowercase identifier for the service and its new database. The example below uses `ledger`. It assumes a dedicated local PostgreSQL 18.7 cluster with TLS, a trusted IP certificate, SCRAM and restricted access to other databases.
+
+1. Run `just add-service ledger api`. Edit the HTTP contract, run `just generate` and implement the new operation in the editable scaffold. Keep service.profile generated. Add a `Postgres postgres.Config` field to the command config and the mapping below to its YAML. Use the module's `internal/platform/postgres` package. Supply files only to the process that needs them.
+2. In ServiceContext call `postgres.NewPool(ctx, "ledger", c.Postgres)` under a two-second startup deadline. Keep the pool private. Check the real projection, including columns used for filtering, under the application role before serving. On failure close the pool. Recheck under the request deadline at readiness. Keep liveness independent. Use manual parameterized SQL with a fixed schema. Bound Acquire separately inside the total operation deadline. Release after Scan. Drain active requests before closing the pool and stop logging last.
+3. On a fresh cluster an operator runs `psql -X -v owner=ledger -d postgres -f deploy/postgres.sql` as the provisioning identity. This creates a new database and two logins without passwords. Provision distinct SCRAM passwords through a protected channel such as interactive psql `\password ledger_migrator` and `\password ledger_app`. Never add a password to the command line. Review login policy and existing PUBLIC grants on all other databases. The script does not change neighboring databases.
+4. Create `services/ledger/migrations/00001_initial.sql` with `-- +goose Up`, qualified DDL and only the required grants to `ledger_app`. Run the following in a clean environment without PG-prefixed variables. Use a protected migrator password file. Set the application password file separately. After a successful first install the operator runs `GRANT CONNECT ON DATABASE ledger TO ledger_app;` and tests a new login. No automatic migration runs in the API.
+
+```yaml
+Postgres:
+  Address: 127.0.0.1:5432
+  Database: ledger
+  User: ledger_app
+  PasswordFile: /run/ledger/password
+  CAFile: /run/ledger/ca.crt
+  MaxConns: 4
+```
+
+```sh
+export DATA_ADDRESS=127.0.0.1:5432
+export DATA_CA_FILE=/run/migration/ca.crt
+export DATA_PASSWORD_FILE=/run/migration/password
+just migrate ledger
+just list-targets --json
+just check
+```
+
+Expect an applied count and zero on an unchanged repeat. A target refusal means the database, login, primary status, privileges or search path needs review. A failed migration can leave earlier files committed. Stop rollout, inspect `migrations.goose_db_version` as migrator and preserve data and applied SQL. Return only to an application that still understands the stored values. Add a correction in a later migration. Never automatically apply Down.
+
 ## Verify the product
 
 Use `just test solo` while editing. Run `just verify-change BASE_SHA` on a clean commit with Lychee 0.24.2 installed to reproduce the PR checks. Product PRs receive full verification. Keep the strict `repository-required` status. Main pushes check history and secrets. After enabling protection run Repository manually on main with a distinct known ancestor to seed nightly full verification. Repeat if run history expires. A failed full check blocks candidate preparation until the repair passes.

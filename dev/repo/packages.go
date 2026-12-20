@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -43,13 +44,14 @@ type goPackage struct {
 	Incomplete            bool
 	Error                 *struct{}
 	DepsErrors            []struct{}
+	Imports               []string
 	GoFiles, CgoFiles     []string
 	SFiles, HFiles        []string
 	SysoFiles, EmbedFiles []string
 }
 
 func (p platform) packages(module, pattern string) ([]goPackage, error) {
-	const fields = "-json=ImportPath,Dir,Name,Module,Incomplete,Error,DepsErrors,GoFiles,CgoFiles,SFiles,HFiles,SysoFiles,EmbedFiles"
+	const fields = "-json=ImportPath,Dir,Name,Module,Incomplete,Error,DepsErrors,Imports,GoFiles,CgoFiles,SFiles,HFiles,SysoFiles,EmbedFiles"
 	cmd := p.goCommand("list", "-mod=readonly", "-buildvcs=false", "-pgo=off", "-deps", fields, pattern)
 	data, err := cmd.Output()
 	if err != nil {
@@ -109,7 +111,11 @@ func (p platform) check(inv inventory) error {
 	if err != nil {
 		return err
 	}
+	postgres := make(map[string]bool)
 	for _, pkg := range packages {
+		postgres[pkg.ImportPath] = pkg.Dir == postgresPackage || slices.ContainsFunc(pkg.Imports, func(dep string) bool {
+			return postgres[dep]
+		})
 		if pkg.Name != "main" || len(pkg.GoFiles)+len(pkg.CgoFiles) == 0 {
 			continue
 		}
@@ -120,6 +126,11 @@ func (p platform) check(inv inventory) error {
 	}
 	if len(expected) != 0 {
 		return fmt.Errorf("missing active main package for %s", strings.Join(slices.Sorted(maps.Keys(expected)), ", "))
+	}
+	for _, t := range inv.Targets {
+		if err := t.checkPostgres(postgres[path.Join(inv.module, t.Package)]); err != nil {
+			return err
+		}
 	}
 	return nil
 }

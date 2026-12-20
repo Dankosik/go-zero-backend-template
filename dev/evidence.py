@@ -323,14 +323,23 @@ def verify_inputs(folder, files, action):
     return source, expected, projected
 
 
-def verify_checks(folder, files):
+def verify_checks(folder, files, *, sealed=False):
     inputs = read(folder / "inputs.json")
     checks = read(folder / "checks.json")
     phases = ["plain", "source", "contracts"]
     suites = {"ordinary", "race"}
     if inputs["mode"] == "template":
-        phases.append("product")
-        suites.update(("contract", "adoption"))
+        phases.extend(("data", "product"))
+        suites.update(("contract", "adoption", "data"))
+        required = checks["suites"]["data"]["required"]
+        package = read(folder / "tools.json")["modules"][0] + "/tests/integration"
+        passed = {t["name"] for t in checks["tests"] if t["suite"] == "data"
+                  and t["package"] == package and t["status"] == "pass"}
+        require(required and len(set(required)) == len(required) and set(required) <= passed,
+                "incomplete named data checks")
+        if not sealed:
+            require(required == (ROOT / "dev/policy/data-tests.txt").read_text().splitlines(),
+                    "data test policy differs from tested checkout")
     cases = {(t["suite"], t["package"], t["name"]) for t in checks["tests"] if t["status"] == "pass"}
     require(type(checks["attempt"]) is int and checks["status"] == "pass" and
             checks["phases"] == phases + ["security", "images"] and
@@ -495,7 +504,7 @@ def main(action, directory, *request):
     subject, version = inputs["subject"], inputs["version"]
     if action == "seal":
         require(request == (subject, version), "unexpected candidate request")
-    verify_checks(folder, files)
+    verify_checks(folder, files, sealed=action == "verify")
     if action == "check":
         check_files(files, expected)
         if inputs["mode"] == "product" and inputs["action"] != "candidate":

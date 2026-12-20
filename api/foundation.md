@@ -6,6 +6,8 @@ operation creates a charge or requires a customer identity.
 
 ## Request a quote
 
+The [disposable data API](../tests/data.md) has its own contract. Quotes, Rates and Standalone remain independent of it and of all data services.
+
 Send `POST /v1/quotes` with `Content-Type: application/json` and one uncompressed UTF-8 JSON object.
 Each of the three fields must appear exactly once, with the spelling shown.
 Unknown fields, nulls and trailing values are invalid. `amount_cents` must be a

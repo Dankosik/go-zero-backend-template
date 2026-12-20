@@ -185,3 +185,7 @@ Set `BASE_SHA` to the full comparison commit before the final command. The [test
 Record the source revision, generator version, options and product module path at creation. Reconstruct the old and new starter from trusted revisions. Compare both against a clean product checkout and present a reviewable three-way patch. Keep the product untouched on conflict. Review later services individually because their scaffolds may have changed.
 
 Run the product's verification and compatibility checks before advancing its recorded revision. Keep a rollback commit and the old generator inputs until the new product version is validated. Runtime dependency updates and repository template upgrades have different review paths. See [ADR 003](../decisions/003-distribution.md). See the [one-step upgrade window](../decisions/007-release.md).
+
+## Adopt PostgreSQL
+
+Start with a [new export](../../README.md#add-a-database-to-one-service). Keep the service profile under generator control. Change the API contract, generate the editable stubs, implement the handler, logic and persistence, then regenerate twice. Compare existing SQL and edited scaffolds byte for byte. Follow the [operating procedure](../../internal/platform/postgres/README.md) before starting a writer. For existing products compare two clean exports, review the patch and keep a copy of every service-owned file.

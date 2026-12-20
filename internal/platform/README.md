@@ -20,6 +20,8 @@ A capability is a selectable unit of behavior. It may be a framework configurati
 
 ## Composition rules
 
+The [PostgreSQL constructor](postgres/pool.go) ships with `new-project --postgres`. The generator stages the selected module outside the template, tidies dependencies with workspace discovery disabled and then hashes the product files. The [inventory check](../../dev/repo/data.go) compares each command's transitive imports with its mounted configuration. A transitive Go module dependency alone selects no resources.
+
 * A stateless HTTP service can run with only its framework and configuration. An RPC client does not imply a local RPC server.
 * Cache-aside selects the `redis` client capability. The client alone implies no cache policy. An optional cache must not become a required write dependency.
 * Durable jobs select PostgreSQL and River. A periodic poll can use a simple bounded loop.

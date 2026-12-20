@@ -18,7 +18,11 @@ func (p platform) imageContext(module string, t target, dest string) error {
 	service, _, _ := strings.Cut(t.ID, "/")
 	files := []string{"go.mod", "go.sum"}
 	found := false
+	postgres := false
 	for _, pkg := range packages {
+		if pkg.Dir == postgresPackage {
+			postgres = true
+		}
 		local, owned := strings.CutPrefix(pkg.Dir, "services/"+service+"/")
 		if !strings.HasPrefix(pkg.Dir, "internal/") && !owned {
 			return fmt.Errorf("%s: package outside the build context of %s", pkg.Dir, t.ID)
@@ -43,6 +47,9 @@ func (p platform) imageContext(module string, t target, dest string) error {
 	}
 	if !found {
 		return fmt.Errorf("%s: missing build inputs", t.ID)
+	}
+	if err := t.checkPostgres(postgres); err != nil {
+		return err
 	}
 	if err := os.Mkdir(dest, 0700); err != nil {
 		return err
