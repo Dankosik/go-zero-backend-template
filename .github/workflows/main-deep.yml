@@ -63,7 +63,7 @@ jobs:
           version: 2026.12.9
           sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
           cache: false
-          install_args: --locked go just jq
+          install_args: --locked go just protoc buf jq
       - name: Restore public Go module downloads
         id: modules
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -91,6 +91,9 @@ jobs:
           export DOCKER_CONFIG="$scratch/docker"
           export PATH="$PWD/.tools/bin:$PATH"
           bash dev/tools.sh plugins
+          if ! go run ./dev/generator verify-tools >/dev/null 2>&1; then
+            bash dev/tools.sh install
+          fi
           if [[ -n $DEEP_BASE ]]; then
             python3 -IB dev/migrations.py check "$DEEP_BASE"
           fi
@@ -113,7 +116,7 @@ jobs:
           version: 2026.12.9
           sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
           cache: false
-          install_args: --locked go just jq
+          install_args: --locked go just protoc buf jq
       - name: Restore public Go module downloads
         id: modules
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -140,6 +143,9 @@ jobs:
           trap 'rm -rf "$scratch"' EXIT
           export REPO_SCRATCH="$scratch"
           export PATH="$PWD/.tools/bin:$PATH"
+          if ! go run ./dev/generator verify-tools >/dev/null 2>&1; then
+            bash dev/tools.sh install
+          fi
           if [[ ! -x .tools/bin/nats-server || ! -x .tools/bin/nats ]]; then
             bash dev/tools.sh messaging
           fi
