@@ -35,7 +35,7 @@ type WorkerCase struct {
 	Kind     string   `json:"kind"`
 	Mode     string   `json:"mode,omitempty"`
 	Role     string   `json:"role,omitempty"`
-	Once     bool     `json:"once,omitempty"`
+	Once     bool     `json:"once,omitzero"`
 	Features []string `json:"features,omitempty"`
 }
 

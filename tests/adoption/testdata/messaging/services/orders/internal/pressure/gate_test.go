@@ -15,7 +15,7 @@ import (
 func newFixture(now time.Time) (*Gate, sample) {
 	p := policy{
 		IntervalMS: 100, FreshMS: 1000, MaxAgeMS: 4000,
-		ReserveBytes: 10000, MarginBytes: 1000, MaxWALBytes: 10000,
+		ReserveBytes: 10000, MarginBytes: 1000, MaxWALBytes: 10000, WALMarginBytes: 1000,
 		CloseBacklog: 8, ReopenBacklog: 2, ReserveConnections: 2,
 	}
 	g := &Gate{maxLimit: 3, policy: p, status: status{ProjectedConnections: 20}}

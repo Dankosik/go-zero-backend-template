@@ -1,6 +1,6 @@
 # PostgreSQL ownership and River schema release
 
-[Stage 4 guide](README.md) · [ADR 011](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/decisions/011-postgres.md) · [PostgreSQL procedure](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/internal/platform/postgres/README.md) · [Release gates](verification.md)
+[Stage 4 guide](README.md) · [ADR 011](../../decisions/011-postgres.md) · [PostgreSQL procedure](../../../internal/platform/postgres/README.md) · [Release gates](verification.md)
 
 Keep a database per service. The operator owns the database and schemas `app` and `migrations`. A stable migration login owns created objects. Only the approved release executable applies DDL. Keep direct logins, verified targets, a restricted search path and least privilege on new objects. Do not copy application credentials into workers.
 
@@ -41,11 +41,11 @@ Serialize releases per database outside the SQL lock as well. Bind the admitted 
 
 ## First integration experiment
 
-**Proposed, unverified.** [The current runner](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/dev/migrate/main.go#L77-L145) uses a single-connection `database/sql` pool, a session locker, sequential UpByOne and a final verification. A separate lock connection can disappear while DDL continues. A nested checkout can deadlock on a pool of one. A maximum of one connection also allows replacement of that physical session after failure.
+**Local implementation.** [The runner](../../../dev/migrate/main.go) now holds the session lock across admission, native River migrations, sequential Goose UpByOne and final verification. A separate lock connection can disappear while DDL continues. A nested checkout can deadlock on a pool of one. A maximum of one connection alone allows replacement of that physical session after failure.
 
-Qualify a migration-only pgxpool with one physical session. Perform the existing migrator identity and target checks before use. Acquire the same advisory lock on the executing session and fail this attempt on loss of that session. Use [stdlib.OpenDBFromPool](https://github.com/jackc/pgx/blob/v5.13.0/stdlib/sql.go#L246-L255) for Goose and the same underlying pool for riverpgxv5. Invoke the phases sequentially, releasing every borrower before its successor. Preserve Goose's inner guard. Reentrant [PostgreSQL session locks](https://www.postgresql.org/docs/18/explicit-locking.html#ADVISORY-LOCKS) require matching unlocks. Close both handles in ownership order.
+[NewMigrationPool](../../../internal/platform/postgres/pool.go) accepts one verified session and prevents replacement. [stdlib.OpenDBFromPool](https://github.com/jackc/pgx/blob/v5.13.0/stdlib/sql.go#L246-L255) lets Goose and riverpgxv5 borrow this session sequentially. Goose retains its inner guard. Reentrant [PostgreSQL session locks](https://www.postgresql.org/docs/18/explicit-locking.html#ADVISORY-LOCKS) require matching unlocks. The tool closes the SQL handle before the underlying pool.
 
-Prove the backend PID, lock ownership throughout DDL, mutual exclusion against another runner, no hang at pool size one and refusal to continue on a replacement connection. Kill the executing session and restart under the same approved manifest. Repeat on a populated Stage 3 database, on a fresh database and after each partially successful phase. Only implementation evidence can settle whether to keep this integration.
+The [disposable rehearsal](../../../tests/messaging/database/migration_test.go) checks the backend PID and lock during DDL. It interrupts bootstrap, admission, versions 4–6 and the interval before dependent Goose SQL. It competes for the same lock, verifies the committed prefix and resumes the same synthetic package. A second scenario adds River to a populated application database. Repeat with the product's actual predecessor before deployment.
 
 ### Preserve per-version commits
 
@@ -55,13 +55,13 @@ If the shared-session mechanism is too complex or fails the experiment, review [
 
 ## Logins and grants
 
-[Provisioning](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/deploy/postgres.sql) currently defines `<owner>_app` and `<owner>_migrator`. [NewPool](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/internal/platform/postgres/pool.go#L35-L46) requires the application name. Add a typed worker constructor using the same validation, identity, primary, TLS, SCRAM and privilege checks. Keep default PUBLIC routine grants revoked. Use a distinct worker secret in local setup, probes and releases. An audit-only service may need only a migrator and worker.
+[Provisioning](../../../deploy/postgres.sql) creates the migrator and selected runtime roles. [NewPool and NewWorkerPool](../../../internal/platform/postgres/pool.go) enforce the corresponding login with the same validation, primary, TLS, SCRAM and privilege checks. Keep default PUBLIC routine grants revoked. Use a distinct worker secret in local setup, probes and releases.
 
 ### Validate the selected roles
 
 The release declares the expected runtime roles for each owner. Check the union of command requirements, with a separate secret for each login. Orders uses `orders_app` and `orders_worker`. Consumer-only Audit can select just `audit_worker` alongside its migrator. Preserve the existing application profile for Stage 3 packages.
 
-[privateHistory](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/dev/migrate/history.go#L141-L154) currently calls has_schema_privilege by the constructed `_app` name. A missing named role causes a lookup error. Resolve the declared roles, fail on any missing required login and check migration isolation for each. Check unexpected grants, ownership, memberships and PUBLIC defaults even when `_app` is intentionally absent. Exercise both the worker-only success and a deliberately missing required role. Provisioning, the role constructors, manifest admission, smoke setup and verification must agree.
+[privateHistory](../../../dev/migrate/history.go) resolves the declared roles, rejects a missing login and checks migration isolation for each. It checks unexpected grants, ownership, memberships and PUBLIC defaults even when `_app` is intentionally absent. Provisioning, the role constructors, manifest admission, smoke setup and verification must agree.
 
 | Identity | Positive case | Negative case |
 | --- | --- | --- |
@@ -76,7 +76,7 @@ The release declares the expected runtime roles for each owner. Check the union 
 
 [riverpgxv5 insert SQL](https://github.com/riverqueue/river/blob/v0.51.2/riverdriver/riverpgxv5/internal/dbsqlc/river_job.sql#L278-L337) uses nextval, `ON CONFLICT DO UPDATE SET kind = river_job.kind` and returns the job row. Even a normal insert without configured uniqueness uses this path. [PostgreSQL INSERT privileges](https://www.postgresql.org/docs/18/sql-insert.html) require permissions for read and update expressions.
 
-Start qualification with schema and `river_job_id_seq` usage, INSERT on the required job columns, necessary SELECT, column UPDATE on `kind`, execution of required routines including `river_job_state_in_bitmask` and actual notification access. Verify the resolved client SQL with the final default privileges. These candidate grants still require qualification. A column grant may also let the application change a pre-existing kind. If the product cannot trust that authority, qualify further database restrictions or revisit publication storage.
+The [grant migration](../../../dev/templates/river.sql) allows schema and `river_job_id_seq` usage, INSERT on the required job columns, SELECT, column UPDATE on `kind` and execution of `river_job_state_in_bitmask`. The [role exercise](../../../tests/messaging/database/database_test.go) revokes and restores each required right around real InsertTx calls. Revoking the function breaks conflict index inference on PostgreSQL 18.7. The column grant also lets the application change a pre-existing kind through SQL. If the product cannot trust that authority, qualify further database restrictions or revisit publication storage.
 
 [River migration 004](https://github.com/riverqueue/river/blob/v0.51.2/riverdriver/riverpgxv5/migration/main/004_pending_and_more.up.sql#L23-L24) drops the notification trigger and `river_job_notify()`. Do not grant or require that removed function on the final schema. Inspect the routines the pinned version actually uses, including the bitmask function and the client's notification path. Test the real application insertion with and without the candidate column grant. Verify it still cannot delete jobs, rewrite payloads, change job state or maintain queues.
 

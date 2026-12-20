@@ -3,6 +3,7 @@
 package e2e_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/json/v2"
 	"os"
@@ -20,11 +21,55 @@ import (
 )
 
 type pressureReport struct {
-	Reason                                                        string
-	Limit, Rejected, ProbeErrors                                  int
-	Pending, Completed, Scheduled, Overdue                        int
-	Sessions, WorkerSessions, ProjectedConnections                int
-	OldestMS, AllocatedBytes, WALGrowthBytes, FreeBytes, WALBytes int64
+	Reason                                                  string
+	Limit, Rejected, ProbeErrors                            int
+	Pending, Completed, Scheduled, Overdue                  int
+	Sessions, WorkerSessions, ProjectedConnections          int
+	OldestMS, AllocatedBytes, LSNBytes, FreeBytes, WALBytes int64
+	WALAlerts                                               int64
+	ObservedAt                                              time.Time
+}
+
+func storageObserver(t *testing.T, container string) func() int64 {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "docker", "exec", "-i", container, "sh", "-ec",
+		`while read -r line; do df -Pk "$PGDATA" "$PGDATA/pg_wal"; done`)
+	input, err := cmd.StdinPipe()
+	check(t, err)
+	out, err := cmd.StdoutPipe()
+	check(t, err)
+	check(t, cmd.Start())
+	t.Cleanup(func() {
+		input.Close()
+		cmd.Wait()
+	})
+	rows := bufio.NewScanner(out)
+	return func() int64 {
+		t.Helper()
+		_, err := input.Write([]byte("sample\n"))
+		check(t, err)
+		if !rows.Scan() || !strings.HasPrefix(rows.Text(), "Filesystem") {
+			t.Fatal("expected data and WAL filesystems")
+		}
+		var free int64
+		for i := range 2 {
+			if !rows.Scan() {
+				check(t, rows.Err())
+				t.Fatal("missing filesystem statistics")
+			}
+			fields := strings.Fields(rows.Text())
+			if len(fields) < 6 {
+				t.Fatal("malformed filesystem statistics")
+			}
+			kb, err := strconv.ParseInt(fields[3], 10, 64)
+			check(t, err)
+			if i == 0 || free > kb*1024 {
+				free = kb * 1024
+			}
+		}
+		check(t, rows.Err())
+		return free
+	}
 }
 
 func TestMessagingPressure(t *testing.T) {
@@ -44,30 +89,14 @@ func TestMessagingPressure(t *testing.T) {
 	check(t, err)
 
 	probe := t.TempDir() + "/capacity.json"
+	measureFree := storageObserver(t, l.pg.Container)
+	initialFree := measureFree()
 	var sampled time.Time
 	var wal, segment int64
 	refresh := func() {
 		t.Helper()
 		sampled = time.Now().UTC()
-		out, err := exec.CommandContext(ctx, "docker", "exec", l.pg.Container, "sh", "-ec",
-			`df -Pk "$PGDATA" "$PGDATA/pg_wal"`).Output()
-		check(t, err)
-		var free int64
-		rows := strings.Split(strings.TrimSpace(string(out)), "\n")
-		if len(rows) != 3 {
-			t.Fatal("expected data and WAL filesystems")
-		}
-		for i, line := range rows[1:] {
-			fields := strings.Fields(line)
-			if len(fields) < 6 {
-				t.Fatal("missing filesystem statistics")
-			}
-			kb, err := strconv.ParseInt(fields[3], 10, 64)
-			check(t, err)
-			if i == 0 || free > kb*1024 {
-				free = kb * 1024
-			}
-		}
+		free := measureFree()
 		check(t, admin.QueryRow(ctx, `SELECT sum(size)::bigint, pg_size_bytes(current_setting('wal_segment_size')) FROM pg_ls_waldir()`).Scan(&wal, &segment))
 		data, err := json.Marshal(map[string]any{"ObservedAt": sampled, "FreeBytes": free, "WALBytes": wal})
 		check(t, err)
@@ -86,7 +115,8 @@ func TestMessagingPressure(t *testing.T) {
 		settings := config(t, map[string]any{
 			"ProbeFile": probe, "StatusFile": paths[i], "IntervalMS": interval,
 			"FreshMS": fresh.Milliseconds(), "MaxAgeMS": int64(60000),
-			"ReserveBytes": 4 * segment, "MarginBytes": segment, "MaxWALBytes": wal + 16*segment,
+			"ReserveBytes": initialFree / 4, "MarginBytes": initialFree / 16,
+			"WALMarginBytes": segment, "MaxWALBytes": wal + 16*segment,
 			"CloseBacklog": backlog, "ReopenBacklog": 1,
 			"Replicas": len(paths), "OtherConnections": 2*(int(l.pg.Config("orders_worker").MaxConns)+1) + 1, "ReserveConnections": 3,
 		})
@@ -177,17 +207,22 @@ func TestMessagingPressure(t *testing.T) {
 		t.Fatalf("expected one recovering slot, got %+v", saved)
 	}
 	wait(0, "open")
+	feed = false
+	refresh()
+	await(t, "fresh storage before WAL", func() bool { return state(0).ObservedAt.Equal(sampled) })
 	before := state(0)
 	_, err = admin.Exec(ctx, `CREATE TABLE public.pressure_growth (id integer);
 		SELECT pg_switch_wal(); INSERT INTO public.pressure_growth VALUES (1);
 		SELECT pg_switch_wal(); INSERT INTO public.pressure_growth VALUES (2);
 		SELECT pg_switch_wal()`)
 	check(t, err)
-	burst := wait(0, "wal")
-	if burst.WALGrowthBytes < segment || burst.AllocatedBytes != before.AllocatedBytes || burst.Pending != 0 {
+	await(t, "WAL alert", func() bool { return state(0).WALAlerts > before.WALAlerts })
+	burst := state(0)
+	if burst.Limit != 0 || burst.ProbeErrors != before.ProbeErrors || burst.LSNBytes-before.LSNBytes < segment || burst.AllocatedBytes != before.AllocatedBytes || burst.Pending != 0 {
 		t.Fatalf("expected independent WAL pressure, got %+v", burst)
 	}
 	request(ctx, addrs[0], uuid.NewString(), draftBody).expect(t, 503, "dependency_unavailable")
+	feed = true
 	refresh()
 	for i := range addrs {
 		wait(i, "open")
@@ -245,7 +280,7 @@ func TestMessagingPressure(t *testing.T) {
 	}
 	seconds := time.Since(started).Seconds()
 	t.Logf("interval=%dms segment=%d WAL burst=%d free=%d sessions=%d oldest=%dms -> %dms allocated=%d -> %d useful rate=%.2f/s live=%.2f/s spare=%.2f/s",
-		interval, segment, burst.WALGrowthBytes, shut.FreeBytes, drained.Sessions,
+		interval, segment, burst.LSNBytes-before.LSNBytes, shut.FreeBytes, drained.Sessions,
 		shut.OldestMS, drained.OldestMS, shut.AllocatedBytes, drained.AllocatedBytes, (backlog+1)/seconds, 1/seconds, backlog/seconds)
 	runner.stop(t)
 	scan := l.start(t, "audit-reconcile", nil, "-f", l.auditConfig(t, l.pg.Config("audit_worker"), broker.Recovery),

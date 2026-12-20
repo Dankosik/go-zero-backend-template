@@ -46,6 +46,10 @@ The [Messaging controls](compatibility/test_checks.py) use a disposable Go modul
 
 For a database release compare the executable SHA-256 and every migration notice with security.json. Check the manifest identity in image.json and smoke.json, then inspect the [schema handoff](../docs/operations/release.md#postgresql-artifacts). Repeat verification on copies with a changed binary, SQL, notice or digest. Do not repair a partial report by copying individual successes from another run.
 
+Run `go test -tags messaging -count=1 -timeout 15m -run '^TestMessagingSmokeImages$' ./tests/integration` with the locked generation tools and a local Docker daemon. The [image check](integration/messaging_images_test.go) exports a product, adds Solo and installs an isolated fixture. It builds six images. Catalog and Solo have no stores. Orders accepts drafts with JetStream offline. Its relay must publish those exact drafts from the same database. Audit uses a separate database and a test publisher, then the recovery image must finish a pass with Audit stopped. This check covers each owner's images separately. The independent process test covers the full path across owners. Repair and redrive require explicit operator decisions and have their own tests.
+
+The [smoke driver](../deploy/README.md#durable-workers) writes `runtime.json` for each locally built image in a batch. The test validates these records against the actual inventory and rejects removed checks, a changed role and tick evidence for a durable worker. Candidate verification separately requires `smoke.json` for the admitted image and migration digests.
+
 The [four export variants](data.md#product-matrix) additionally check per-command dependencies. The recorded source SHA must match the template checkout during export. Later product checks can verify its shape and the declared composition locally. Authenticate provenance externally before release. On failed regeneration restore the matching tool and input set, preserving product edits and historical SQL.
 
 The [Stage 2 build comparison](repository-build.md) separates warm export timings, real runtime behavior and the independent product check.

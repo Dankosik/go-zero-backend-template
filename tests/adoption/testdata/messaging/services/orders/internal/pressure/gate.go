@@ -31,11 +31,11 @@ func (p policy) valid() bool {
 
 type status struct {
 	sample
-	Reason                        string
-	Limit, Remaining, Active      int
+	Reason                           string
+	Limit, Remaining, Active         int
 	Rejected, ProbeErrors, WALAlerts int64
-	ProjectedConnections          int64
-	WALGrowthBytes, DiskLossBytes int64
+	ProjectedConnections             int64
+	WALGrowthBytes, DiskLossBytes    int64
 }
 
 type Gate struct {
