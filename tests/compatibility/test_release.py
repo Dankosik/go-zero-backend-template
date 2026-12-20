@@ -55,13 +55,17 @@ class Histories(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         module = "example.org/history"
         package = module + "/tests/integration"
-        (root / "tools.json").write_text(json.dumps(dict(modules=[module])))
         inputs = dict(mode="template", tested="1" * 40, tree="2" * 40, base="3" * 40,
                       run_id="17", attempt=2)
         plan = dict(tools=["dev/generator", "dev/repo"], targets=[dict(id="solo/solo")])
         report = dict(migrations=dict(status="not_applicable"), events={}, jobs={})
         files = {"plan.json": "sha256:" + "a" * 64}
         suites = {name: dict(packages=[package]) for name in ("ordinary", "race", "contract", "adoption")}
+
+        def verify(receipt, *, sealed):
+            (root / "checks.json").write_text(json.dumps(receipt))
+            gate["verify_checks"](*gate["read_checks"](root), module, files, inputs, sealed=sealed, stage=stage)
+
         for stage in ("pre-data", "data"):
             phases = ["plain", "source", "contracts"]
             if stage == "data":
@@ -71,18 +75,21 @@ class Histories(unittest.TestCase):
             checks = dict(tested=inputs["tested"], run_id="17", attempt=2, status="pass", plan="a" * 64,
                           phases=phases + ["product", "security", "images"], suites=suites,
                           tests=[dict(suite=s, package=package, name="TestOne", status="pass") for s in suites])
-            (root / "checks.json").write_text(json.dumps(checks))
             self.assertEqual(gate["evidence_stage"]("verify", inputs, plan, report, files), stage)
-            gate["verify_checks"](root, files, inputs, sealed=True, stage=stage)
+            verify(checks, sealed=True)
             for action in ("check", "seal"):
                 self.assertEqual(gate["evidence_stage"](action, inputs, plan, report, files), "messaging")
             with self.assertRaisesRegex(ValueError, "mixed legacy checks"):
-                gate["verify_checks"](root, files, inputs, sealed=False, stage=stage)
+                verify(checks, sealed=False)
+            for key in ("tree", "base"):
+                with self.assertRaisesRegex(ValueError, "mixed legacy checks"):
+                    verify(checks | {key: inputs[key]}, sealed=True)
         plan["targets"][0]["mode"] = "durable"
         with self.assertRaisesRegex(ValueError, "missing recovery"):
             gate["evidence_stage"]("verify", inputs, plan, report, files)
 
     def test_command_reader_must_have_run(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         module = "example.org/tasks"
         targets = {"reminders/worker": dict(jobs=True, jetstream=True)}
         task = dict(sha256="sha256:" + "a" * 64)
@@ -96,11 +103,15 @@ class Histories(unittest.TestCase):
                  for name in ("TestRetainedEvent", "TestRetainedTask")]
 
         def verify():
-            gate["check_histories"](report, targets, dict(tests=tests), module)
+            (root / "checks.json").write_text(json.dumps(dict(tests=tests)))
+            _, cases = gate["read_checks"](root)
+            gate["check_histories"](report, targets, cases, module)
 
         verify()
         for test in tests:
-            for key, value in (("status", "skip"), ("package", module + "/services/other/cmd/worker")):
+            for key, value in (("status", "skip"), ("suite", "race"),
+                               ("package", module + "/services/reminders2/cmd/worker"),
+                               ("package", "example.org/other/services/reminders/cmd/worker")):
                 before, test[key] = test[key], value
                 with self.assertRaisesRegex(ValueError, "reader result"):
                     verify()
