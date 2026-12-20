@@ -199,7 +199,7 @@ candidate_image() {
 }
 
 inspect_image() {
-    local id=$1 dir="$out/images/$1" ref hash
+    local id=$1 dir="$out/images/$1" ref
     ref=$(jq -er --arg id "$id" '.[$id]' "$out/refs.json")
     if [[ $mode == runtime ]]; then
         [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref") == "$platform" ]] || die 'unexpected image platform'
@@ -216,8 +216,8 @@ inspect_image() {
     container=
     "$tmp/repo" inspect "$module" "$id" "$tmp" > "$tmp/inspection.json"
     jq -eS .BuildInfo "$tmp/inspection.json" > "$dir/go-version.json"
-    hash=$(jq -er .SHA256 "$tmp/inspection.json")
-    jq --arg hash "$hash" '.binary_sha256=$hash' "$dir/image.json" > "$dir/image.tmp"
+    jq -e --slurpfile inspection "$tmp/inspection.json" \
+        '.binary_sha256 = ($inspection[0].SHA256 // error("missing executable hash"))' "$dir/image.json" > "$dir/image.tmp"
     mv "$dir/image.tmp" "$dir/image.json"
     if [[ $mode != runtime ]]; then
         REPO_IMAGE_APP="$tmp/app" python3 -IB dev/security.py image "$ref" "$dir"
