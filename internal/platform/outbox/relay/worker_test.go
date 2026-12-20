@@ -26,6 +26,36 @@ func TestRelayRefusesUnconfirmedOrUnauthorizedPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("interrupted authorization", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		job := &river.Job[outbox.PublishEventV1]{JobRow: &rivertype.JobRow{ID: 2, Queue: outbox.Queue}, Args: pub}
+		w := relay.Worker{Authorize: func(ctx context.Context, _ int64, _ outbox.PublishEventV1) error {
+			cancel()
+			return ctx.Err()
+		}}
+		if err := w.Work(ctx, job); err != context.Canceled {
+			t.Fatalf("interrupted authorization returned %v", err)
+		}
+	})
+	t.Run("cancelled after authorization", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		job := &river.Job[outbox.PublishEventV1]{JobRow: &rivertype.JobRow{ID: 2, Queue: outbox.Queue}, Args: pub}
+		w := relay.Worker{
+			Authorize: func(context.Context, int64, outbox.PublishEventV1) error {
+				cancel()
+				return nil
+			},
+			Publish: func(context.Context, string, *nats.Msg) (*jetstream.PubAck, error) {
+				t.Fatal("publisher entered after cancellation")
+				return nil, nil
+			},
+		}
+		if err := w.Work(ctx, job); err != context.Canceled {
+			t.Fatalf("cancelled before publish: %v", err)
+		}
+	})
 	for _, tc := range []struct {
 		name   string
 		revoke bool

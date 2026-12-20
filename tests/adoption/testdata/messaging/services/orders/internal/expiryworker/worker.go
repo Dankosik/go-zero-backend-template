@@ -36,7 +36,7 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[expiry.DraftExpiryChec
 	defer span.End()
 	tx, err := w.Pool.Begin(ctx)
 	if err != nil {
-		return errFailure
+		return preCommitError(ctx, err, errFailure)
 	}
 	commitReturned := false
 	defer func() {
@@ -52,7 +52,7 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[expiry.DraftExpiryChec
 	}
 	done, err := river.JobCompleteTx[*riverpgxv5.Driver](ctx, tx, job)
 	if err != nil || done.State != rivertype.JobStateCompleted {
-		return errFailure
+		return preCommitError(ctx, err, errFailure)
 	}
 	err = tx.Commit(ctx)
 	commitReturned = true
@@ -71,6 +71,13 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[expiry.DraftExpiryChec
 	return nil
 }
 
+func preCommitError(ctx context.Context, err, fallback error) error {
+	if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	return fallback
+}
+
 func expire(ctx context.Context, tx pgx.Tx, check expiry.DraftExpiryCheck) error {
 	if check.Revision < 1 {
 		return errReconcile
@@ -79,7 +86,7 @@ func expire(ctx context.Context, tx pgx.Tx, check expiry.DraftExpiryCheck) error
 		WHERE tenant_id=$1 AND draft_id=$2 AND revision=$3 AND status='draft' AND expires_at <= now()`,
 		check.TenantID, check.DraftID, check.Revision)
 	if err != nil {
-		return errFailure
+		return preCommitError(ctx, err, errFailure)
 	}
 	if tag.RowsAffected() == 1 {
 		return nil
@@ -91,7 +98,7 @@ func expire(ctx context.Context, tx pgx.Tx, check expiry.DraftExpiryCheck) error
 		WHERE tenant_id=$1 AND draft_id=$2 FOR UPDATE`, check.TenantID, check.DraftID).
 		Scan(&status, &revision, &deadline)
 	if err != nil || revision < check.Revision {
-		return errReconcile
+		return preCommitError(ctx, err, errReconcile)
 	}
 	switch status {
 	case "cancelled", "expired":
@@ -107,7 +114,10 @@ func expire(ctx context.Context, tx pgx.Tx, check expiry.DraftExpiryCheck) error
 				AND args @> $2::jsonb AND args=$2::jsonb
 				AND state IN ('scheduled','available','running','retryable')
 		)`, check.Kind(), check).Scan(&covered)
-		if err == nil && covered {
+		if err != nil {
+			return preCommitError(ctx, err, errReconcile)
+		}
+		if covered {
 			return nil
 		}
 	}

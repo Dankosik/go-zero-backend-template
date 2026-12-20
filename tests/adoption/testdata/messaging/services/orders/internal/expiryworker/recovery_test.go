@@ -484,6 +484,12 @@ func (l *lab) turnover(t *testing.T) {
 func (l *lab) drain(t *testing.T) {
 	l.save(t, time.Now().Add(-time.Minute), true)
 	l.exec(t, "UPDATE app.river_job SET max_attempts=1")
+	cfg := l.c.Config("orders_worker")
+	cfg.MaxConns = 1
+	worker := &expiryworker.Worker{Pool: workerPool(t, cfg)}
+	held, err := worker.Pool.Acquire(t.Context())
+	check(t, err)
+	defer held.Release()
 	started, cancelled := make(chan struct{}), make(chan struct{})
 	stop := l.start(t, river.WorkFunc(func(ctx context.Context, job *river.Job[expiry.DraftExpiryCheck]) error {
 		deadline, ok := ctx.Deadline()
@@ -495,9 +501,9 @@ func (l *lab) drain(t *testing.T) {
 			return context.Canceled
 		}
 		close(started)
-		<-ctx.Done()
+		err := worker.Work(ctx, job)
 		close(cancelled)
-		return ctx.Err()
+		return err
 	}))
 	select {
 	case <-started:

@@ -12,6 +12,8 @@
 
 Use a separate publication queue with bounded capacity and monitored age. Apply [schema-wide rescue and retention](../../../docs/technology.md#jobs-and-delivery) on all eligible leaders. Preserve exhausted and cancelled jobs until an operator resolves them. Prevent accidental cancellation and alert before storage exhaustion. A worker backlog can survive broker downtime only within that capacity. Keep an audit archive separately when required.
 
+An interrupted authorization can return the attempt to River before sending. Once the relay calls the publisher, a missing confirmation consumes an attempt even during shutdown. The broker may have accepted the message. Keep the same publication identity on retry.
+
 ## Enqueue and deliver
 
 The producer calls `New(destination, msg)` once after encoding the winning decision. Supply the actual stream name and an event with the producer's approved headers. The v1 argument preserves original binary data as base64, the SHA-256 digest, the subject, the event ID, multivalue immutable headers and optional trace context. `Enqueue(ctx, tx, client, pub)` validates these fields and returns the job ID from River InsertTx. Store the returned ID, the event ID and `pub.Binding()` beside the accepted decision on the same transaction. The binding is SHA-256 over the v1 JSON encoding with the trace field omitted. Keep that representation stable while retained jobs exist.

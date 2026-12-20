@@ -21,7 +21,11 @@ func TestRecoveryConstraints(t *testing.T) {
 				original_payload,payload_sha256,failure_class,failure_code)
 				VALUES ('consumer','ORDERS','g1',1,'orders.drafted.v1','','',repeat('0',64),'unresolved','missing')`)
 			t.Run("case_state", func(t *testing.T) {
-				for _, value := range []string{"invalid", "redrive_requested", "outcome_unknown", "resolved_redriven"} {
+				_, err := db.Exec(t.Context(), "UPDATE app.inbox_quarantine SET resolution_state='invalid', redrive_id=gen_random_uuid()")
+				if state(err) != "23514" {
+					t.Errorf("unknown state with an attempt returned SQLSTATE %q", state(err))
+				}
+				for _, value := range []string{"redrive_requested", "outcome_unknown", "resolved_redriven"} {
 					_, err := db.Exec(t.Context(), "UPDATE app.inbox_quarantine SET resolution_state=$1, redrive_id=NULL", value)
 					if state(err) != "23514" {
 						t.Errorf("state %q without attempt returned SQLSTATE %q", value, state(err))

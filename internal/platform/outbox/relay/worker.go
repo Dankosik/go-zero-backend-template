@@ -13,6 +13,8 @@ import (
 	"example.com/backend/internal/platform/outbox"
 )
 
+var errNotAuthorized = errors.New("publication_not_authorized")
+
 type Worker struct {
 	river.WorkerDefaults[outbox.PublishEventV1]
 	Authorize func(ctx context.Context, jobID int64, pub outbox.PublishEventV1) error
@@ -31,8 +33,15 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[outbox.PublishEventV1]
 	if err != nil || job.Queue != outbox.Queue {
 		return outbox.ErrInvalid
 	}
-	if w.Authorize == nil || w.Authorize(ctx, job.ID, pub) != nil {
-		return errors.New("publication_not_authorized")
+	if w.Authorize == nil {
+		return errNotAuthorized
+	}
+	err = w.Authorize(ctx, job.ID, pub)
+	if ctx.Err() == context.Canceled && (err == nil || errors.Is(err, context.Canceled)) {
+		return context.Canceled
+	}
+	if err != nil {
+		return errNotAuthorized
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
