@@ -21,9 +21,11 @@ Each case exports a fresh product, adds Solo and [installs disposable services](
 
 The delivery rehearsal arms a test-only marker before starting the relay. The marker fires after PubAck and before River completion. After SIGKILL the test verifies the unfinished job and original stream entry. It ages only the abandoned claim's `attempted_at` by two minutes to exercise rescue. River elects the replacement leader and retries the persisted job. Elapsed test time cannot establish the real rescue interval.
 
-The subscriber fault holds the database reply while a separate connection confirms the receipt and audit entry. The test kills Audit before ACK, observes redelivery, republishes after the stream's duplicate window and starts a second logical subscriber. A PostgreSQL sequence counts attempted audit inserts even across rollback. The final Solo request runs with both stores stopped.
+The subscriber fault holds the database reply while a separate connection confirms the receipt and audit entry. The test kills Audit before ACK, observes redelivery, republishes after the stream's duplicate window and starts a second logical subscriber. A PostgreSQL sequence counts attempted audit inserts even across rollback. The test compares the originating HTTP trace with the saved job, first stream entry and Audit intake log. It requires distinct spans and rejects the client-supplied trace ID. The final Solo request runs with both stores stopped.
 
-The shutdown rehearsal starts a replacement relay with publication permission revoked. The job must remain retryable and the stream empty until an authorized worker takes over. A second pull client fills JetStream's outstanding delivery limit. Audit fetches one message at a time. Its local processing loop has no prefetch queue. Reconciliation checks retained evidence for the final attempt independently of subscriber progress.
+The shutdown rehearsal starts a replacement relay with publication permission revoked. The job must remain retryable and the stream empty until an authorized worker takes over. While the Audit COMMIT reply remains withheld, the old process must admit no new work and report an uncertain outcome. The test accepts either a completed drain or go-zero's bounded forced exit, records which occurred and requires a clean drain of the replacement.
+
+A second pull client fills JetStream's outstanding delivery limit. Audit fetches one message at a time. Its local processing loop has no prefetch queue. Reconciliation checks retained evidence for the final attempt independently of subscriber progress.
 
 ## Evidence limits
 

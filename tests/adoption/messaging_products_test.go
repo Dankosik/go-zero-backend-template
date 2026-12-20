@@ -205,6 +205,8 @@ func (root exportedProduct) edit(t *testing.T) {
 	}
 	write(".foundation.json", files[".foundation.json"]+"\n")
 	root.command(t, ".foundation.json", "just", "list-targets", "--json")
+	root.command(t, ".foundation.json", "just", "generate")
+	root.command(t, ".foundation.json", "just", "add-worker", "records", "untracked")
 	write(".foundation.json", files[".foundation.json"])
 	for _, dep := range []string{"github.com/nats-io/nats.go", "github.com/riverqueue/river/rivermigrate"} {
 		file := "services/records/internal/svc/accidental.go"

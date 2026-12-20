@@ -16,7 +16,7 @@ import (
 	"gopkg.in/yaml.v2"
 )
 
-func (s *service) configure(options []string) error {
+func (s *service) configure(options []string, installed map[string]bool) error {
 	for _, option := range options {
 		if peer, ok := strings.CutPrefix(option, "--rpc-client="); ok {
 			if peer == "" || s.Client != "" {
@@ -33,15 +33,13 @@ func (s *service) configure(options []string) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
-	if len(s.Features) > 0 {
-		installed, err := profile.Installed(s.Module)
-		if err != nil {
-			return err
-		}
-		for _, key := range profile.Resolve(s.Features) {
-			if !installed[key] {
-				return fmt.Errorf("missing --%s, install the component before adding a service", key)
-			}
+	return s.checkSelection(installed)
+}
+
+func (s service) checkSelection(installed map[string]bool) error {
+	for _, key := range s.Features {
+		if !installed[key] {
+			return fmt.Errorf("missing --%s, install the component before adding a service", key)
 		}
 	}
 	return nil
@@ -90,7 +88,7 @@ func (s service) scaffold(p *plan) error {
 	return nil
 }
 
-func (s service) addWorker(p *plan, name string, options []string) error {
+func (s service) addWorker(p *plan, name string, options []string, installed map[string]bool) error {
 	if !profile.ValidCommand(name) || name == s.Name {
 		return errors.New("expected a distinct worker command name")
 	}
@@ -99,7 +97,7 @@ func (s service) addWorker(p *plan, name string, options []string) error {
 		options = slices.Delete(options, i, i+1)
 	}
 	worker := service{Module: s.Module, Service: profile.Service{Name: s.Name, Kind: "worker"}}
-	if err := worker.configure(options); err != nil {
+	if err := worker.configure(options, installed); err != nil {
 		return err
 	}
 	dir := "services/" + s.Name + "/"

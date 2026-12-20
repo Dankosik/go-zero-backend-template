@@ -84,6 +84,10 @@ func runServices(args []string, extraUsage string) error {
 	}
 	defer os.Remove(lock)
 
+	installed, err := profile.Installed(path)
+	if err != nil {
+		return err
+	}
 	var outputs plan
 	switch {
 	case len(args) >= 3 && args[0] == "add-worker":
@@ -91,13 +95,13 @@ func runServices(args []string, extraUsage string) error {
 		if err != nil {
 			return err
 		}
-		if err := owner.addWorker(&outputs, args[2], args[3:]); err != nil {
+		if err := owner.addWorker(&outputs, args[2], args[3:], installed); err != nil {
 			return err
 		}
 		return outputs.apply(".", false)
 	case len(args) >= 3 && args[0] == "add-service":
 		s := service{Module: path, Service: profile.Service{Name: args[1], Kind: args[2]}}
-		if err := s.configure(args[3:]); err != nil {
+		if err := s.configure(args[3:], installed); err != nil {
 			return err
 		}
 		if _, err := os.Lstat("services/" + s.Name); !errors.Is(err, os.ErrNotExist) {
@@ -120,6 +124,9 @@ func runServices(args []string, extraUsage string) error {
 		for _, file := range profiles {
 			s, hash, err := loadProfile(path, filepath.Base(filepath.Dir(file)))
 			if err != nil {
+				return fmt.Errorf("%s: %w", file, err)
+			}
+			if err := s.checkSelection(installed); err != nil {
 				return fmt.Errorf("%s: %w", file, err)
 			}
 			s.EventVersions = events[s.Name]
