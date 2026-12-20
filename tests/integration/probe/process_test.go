@@ -21,6 +21,7 @@ import (
 
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/probe"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -35,11 +36,17 @@ GRANT USAGE ON SEQUENCE app.signal_count TO notes_app;
 CREATE FUNCTION app.raise_signal() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  PERFORM nextval('app.signal_count');
- RAISE EXCEPTION '%', NEW.title;
+ RAISE EXCEPTION 'discarded request fixture' USING DETAIL=NEW.title;
 END; $$;
 CREATE TRIGGER mark BEFORE INSERT ON app.edit FOR EACH ROW EXECUTE FUNCTION app.raise_signal();`)
+	control := session(t, "notes_app")
+	_, err := control.Exec(ctx, `INSERT INTO app.edit(space_id,actor,op,note_id,expected,title)
+ VALUES(1,7,'000000ff-4c17-41d9-bc14-c391a1c99901',207,1,$1)`, probe.Marker)
+	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "P0001" || pg.Detail != probe.Marker || pg.Message != "discarded request fixture" {
+		t.Fatal("the driver did not receive the marked server error")
+	}
 	request(ctx, api, rename, change(207, 1, 207, probe.Marker)).expect(t, 500, "internal")
-	assertSQL(t, admin, `SELECT is_called AND last_value=1 AND NOT EXISTS(SELECT FROM app.edit WHERE note_id=207) AND
+	assertSQL(t, admin, `SELECT is_called AND last_value=2 AND NOT EXISTS(SELECT FROM app.edit WHERE note_id=207) AND
  (SELECT revision=1 FROM app.note WHERE space_id=1 AND id=207) FROM app.signal_count`)
 	execSQL(t, admin, "DROP TRIGGER mark ON app.edit; DROP FUNCTION app.raise_signal(); DROP SEQUENCE app.signal_count")
 	for range 32 {
@@ -212,6 +219,9 @@ func TestTerm(t *testing.T) {
 	observer := session(t, "postgres")
 	blocker := session(t, "postgres")
 	request(ctx, api, display, item(206)).expect(t, 200, representation(206))
+	if ttl, err := op.PTTL(ctx, key(206)).Result(); err != nil || ttl <= 0 {
+		t.Fatal("normal SET missed its positive control before TERM")
+	}
 	request(ctx, api, rename, change(206, 1, 206, "control")).expect(t, 200, `{"revision":2}`)
 	if n, err := op.Exists(ctx, key(206), key(203)).Result(); err != nil || n != 0 {
 		t.Fatal("expected cold keys after normal invalidation")

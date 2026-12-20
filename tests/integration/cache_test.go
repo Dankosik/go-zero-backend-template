@@ -76,6 +76,9 @@ func TestCache(t *testing.T) {
 		app := l.serve(t)
 		l.probe(t, "TestMarkers")
 		output := stop(t, app)
+		if strings.Contains(output, "discarded request fixture") || strings.Contains(output, "P0001") {
+			t.Fatal("driver error text leaked into application output")
+		}
 		for line := range strings.Lines(output) {
 			var event struct {
 				Phase   string `json:"phase"`
@@ -96,7 +99,9 @@ func TestCache(t *testing.T) {
 	})
 	t.Run("solo", func(t *testing.T) {
 		stop(t, cache)
-		stop(t, l.pg)
+		if !strings.Contains(stop(t, l.pg), "discarded request fixture") {
+			t.Fatal("missing server-side positive control for the redaction probe")
+		}
 		for _, id := range []string{l.pg, cache} {
 			if docker(t, "inspect", "--format", "{{.State.Running}}", id) != "false" {
 				t.Fatal("neighbor still running")
