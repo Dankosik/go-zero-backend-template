@@ -62,7 +62,11 @@ func printable(s string) bool {
 }
 
 func validAttribute(s string) bool {
-	return s != "" && utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) == -1
+	return s != "" && validAttributeText(s)
+}
+
+func validAttributeText(s string) bool {
+	return utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) == -1
 }
 
 func needsEscape(b byte) bool {
@@ -118,7 +122,7 @@ func decodeAttribute(s string) (string, error) {
 		return "", ErrInvalid
 	}
 	value, err := url.PathUnescape(s)
-	if err != nil || !validAttribute(value) {
+	if err != nil || !validAttributeText(value) {
 		return "", ErrInvalid
 	}
 	return value, nil

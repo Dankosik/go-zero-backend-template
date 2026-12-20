@@ -119,6 +119,18 @@ func TestBinaryProfile(t *testing.T) {
 			t.Errorf("propagated invalid trace context %q", tc.values)
 		}
 	}
+	for _, key := range []string{"ce-entityrevision", "ce-causationid"} {
+		m := message
+		m.Header = maps.Clone(message.Header)
+		m.Header[key] = []string{""}
+		if _, err := b.Parse(m); !errors.Is(err, event.ErrInvalid) {
+			t.Errorf("empty %s returned %v", key, err)
+		}
+		m.Header["ce-specversion"] = []string{"2.0"}
+		if _, err := b.Parse(m); !errors.Is(err, event.ErrUnsupported) {
+			t.Errorf("unsupported version with empty %s returned %v", key, err)
+		}
+	}
 	for _, subject := range []string{"", "a..b", ".*", "a.>", "a.b\n", "a. b", "other.events.v1"} {
 		m := message
 		m.Subject = subject
