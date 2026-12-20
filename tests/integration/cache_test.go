@@ -50,6 +50,13 @@ func TestCache(t *testing.T) {
 	if !t.Run("client", func(t *testing.T) { l.probe(t, "TestValkey") }) {
 		return
 	}
+	t.Run("close", func(t *testing.T) {
+		bin := l.scratch + "/clients"
+		l.compile(t, l.product, bin, "test", "-c", "-tags=data", "./services/notes/internal/svc")
+		id := l.start(t, "65532:65532", "/case", []string{"--mount", bind(bin, "/case"), "--mount", bind(l.scratch+"/notes_app", "/run/notes"),
+			"--mount", bind(l.product+"/services/notes/etc/notes.yaml", "/config/service.yaml")}, l.runtime, "-test.v", "-test.timeout=15s", "-test.run=^TestCloseClients$")
+		result(t, id, "TestCloseClients")
+	})
 	a, b := l.serve(t), l.another(t, "8083", false)
 	beforeA, beforeB := instance(t, a), instance(t, b)
 	t.Run("display", func(t *testing.T) { l.probe(t, "TestDisplay") })

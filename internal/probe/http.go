@@ -7,10 +7,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
-	"errors"
 	"fmt"
-	"io"
-	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -30,57 +27,21 @@ type Post struct {
 	Want   string
 }
 
-type response struct {
-	status int
-	media  string
-	body   jsontext.Value
-	err    error
+func call(ctx context.Context, path string, post Post) HTTPResult {
+	return Send(ctx, "http://"+os.Getenv("SMOKE_ADDR")+path, post.Body, post.Media, 65536)
 }
 
-var client = http.Client{
-	Timeout:       3 * time.Second,
-	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-}
-
-func call(ctx context.Context, path string, post Post) response {
-	method := http.MethodGet
-	if post.Body != "" {
-		method = http.MethodPost
-	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://"+os.Getenv("SMOKE_ADDR")+path, strings.NewReader(post.Body))
-	if err != nil {
-		return response{err: err}
-	}
-	if post.Media == "" {
-		post.Media = "application/json"
-	}
-	req.Header.Set("Content-Type", post.Media)
-	req.Header.Set("Authorization", "Bearer "+Marker)
-	req.Header.Set("Cookie", "session="+Marker)
-	res, err := client.Do(req)
-	if err != nil {
-		return response{err: err}
-	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, 65537))
-	err = errors.Join(err, res.Body.Close())
-	if len(body) > 65536 || bytes.Contains(body, []byte(Marker)) || strings.Contains(fmt.Sprint(res.Header, res.Trailer), Marker) {
-		err = errors.New("oversized response or sensitive marker disclosed")
-	}
-	media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
-	return response{res.StatusCode, media, body, err}
-}
-
-func (r response) check(t *testing.T, status int, want string) {
+func (r HTTPResult) check(t *testing.T, status int, want string) {
 	t.Helper()
-	if r.err != nil || r.status != status {
-		t.Fatalf("want HTTP %d, got %d (%v)", status, r.status, r.err)
+	if r.Err != nil || r.Status != status {
+		t.Fatalf("want HTTP %d, got %d (%T)", status, r.Status, r.Err)
 	}
 	if status == http.StatusOK {
 		if want == "" {
 			return
 		}
 		expected := jsontext.Value(want)
-		if r.media != "application/json" || r.body.Canonicalize() != nil || expected.Canonicalize() != nil || !bytes.Equal(r.body, expected) {
+		if r.Media != "application/json" || r.Body.Canonicalize() != nil || expected.Canonicalize() != nil || !bytes.Equal(r.Body, expected) {
 			t.Fatal("unexpected success media type or business response")
 		}
 		return
@@ -90,7 +51,7 @@ func (r response) check(t *testing.T, status int, want string) {
 		Title  string `json:"title"`
 		Status int    `json:"status"`
 	}
-	if r.media != "application/problem+json" || json.Unmarshal(r.body, &problem, json.RejectUnknownMembers(true)) != nil ||
+	if r.Media != "application/problem+json" || json.Unmarshal(r.Body, &problem, json.RejectUnknownMembers(true)) != nil ||
 		problem.Code != want || problem.Status != status || problem.Title == "" || strings.Contains(problem.Title, "127.0.0.1") {
 		t.Fatalf("expected public problem %q", want)
 	}
@@ -102,15 +63,9 @@ func readiness(t *testing.T, status int) {
 	if status == http.StatusServiceUnavailable {
 		want = "unavailable"
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		r := call(t.Context(), "/readyz", Post{})
-		if r.status == status || time.Now().After(deadline) {
-			r.check(t, status, want)
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	WaitReady(ctx, "http://"+os.Getenv("SMOKE_ADDR"), status, 65536).check(t, status, want)
 	call(t.Context(), "/livez", Post{}).check(t, 200, "")
 }
 
@@ -182,7 +137,7 @@ func drain(t *testing.T, path string, post Post, register Register) {
 		})
 	}
 	readiness(t, 200)
-	result := make(chan response, 1)
+	result := make(chan HTTPResult, 1)
 	if register != nil {
 		go func() { result <- call(t.Context(), path, post) }()
 		select {

@@ -1,0 +1,89 @@
+//go:build data
+
+package svc
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"example.org/library/services/notes/internal/config"
+	"github.com/redis/go-redis/v9"
+	"github.com/zeromicro/go-zero/core/conf"
+)
+
+func TestCloseClients(t *testing.T) {
+	var c config.Config
+	if conf.Load("/config/service.yaml", &c) != nil {
+		t.Fatal("missing service settings")
+	}
+	s, err := NewServiceContext(c, 1, 7)
+	if err != nil {
+		t.Fatal("client setup failed")
+	}
+	pool, cache := s.Notes.DB, s.cache
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	const key = "local:notes:display:closing"
+	if err := cache.Get(ctx, key).Err(); !errors.Is(err, redis.Nil) {
+		t.Fatal("expected an authenticated miss before close")
+	}
+	lease, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal("expected an active lease")
+	}
+	defer lease.Release()
+	next, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal("expected spare pool capacity")
+	}
+	next.Release()
+	done := make(chan error, 1)
+	go func() { done <- s.Close() }()
+	for {
+		select {
+		case <-done:
+			t.Fatal("close returned while the database lease was active")
+		default:
+		}
+		next, err = pool.Acquire(ctx)
+		if err != nil {
+			break
+		}
+		next.Release()
+		time.Sleep(time.Millisecond)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("database pool did not close admission")
+	}
+	if err := cache.Get(ctx, key).Err(); !errors.Is(err, redis.ErrClosed) {
+		t.Fatal("cache client still usable after pool admission closed")
+	}
+	var alive bool
+	if lease.QueryRow(ctx, "SELECT current_user='notes_app'").Scan(&alive) != nil || !alive {
+		t.Fatal("client shutdown interrupted an active lease")
+	}
+	select {
+	case <-done:
+		t.Fatal("close returned before release")
+	default:
+	}
+	lease.Release()
+	select {
+	case err := <-done:
+		if err != nil || pool.Stat().TotalConns() != 0 {
+			t.Fatal("service failed to release clients")
+		}
+	case <-ctx.Done():
+		t.Fatal("close did not finish after release")
+	}
+	next, err = pool.Acquire(ctx)
+	if err == nil {
+		next.Release()
+		t.Fatal("closed pool accepted another user")
+	}
+	if ctx.Err() != nil {
+		t.Fatal("pool rejection depended on expiration")
+	}
+}

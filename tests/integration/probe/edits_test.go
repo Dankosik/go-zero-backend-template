@@ -5,6 +5,7 @@ package probe_test
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -130,7 +131,7 @@ func TestCancelEdit(t *testing.T) {
 	go func() { done <- request(ctx, api, rename, body) }()
 	held(t, observer, "notes_app", 1)
 	cancel()
-	if r := <-done; r.err == nil {
+	if r := <-done; r.status != 0 || !errors.Is(r.err, context.Canceled) {
 		t.Fatal("canceled request unexpectedly completed")
 	}
 	wait, stop := context.WithTimeout(t.Context(), time.Second)

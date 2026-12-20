@@ -107,12 +107,16 @@ func (g group) cleanup(t *testing.T) {
 			if docker(t, "inspect", "--format", `{{index .Config.Labels "dev.smoke.project"}}`, id) != g.Project {
 				t.Fatal("foreign container shares the owner label, refusing cleanup")
 			}
-			if docker(t, "inspect", "--format", `{{index .Config.Labels "dev.smoke.role"}}`, id) == "postgres" {
+			role := docker(t, "inspect", "--format", `{{index .Config.Labels "dev.smoke.role"}}`, id)
+			if role == "postgres" {
 				if err := probe.StopPostgres(id); err != nil {
 					t.Error(err)
 				}
 			} else if !t.Failed() && docker(t, "inspect", "--format", "{{.State.Running}}", id) == "true" {
 				docker(t, "stop", "--timeout", "8", id)
+			}
+			if role == "valkey" {
+				checkLogs(t, id)
 			}
 			docker(t, "rm", "-fv", id)
 		}

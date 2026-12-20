@@ -155,7 +155,7 @@ func (g group) valkey(t *testing.T, root string, roles []*process) {
 	confPath, err := filepath.Abs("deploy/valkey.conf")
 	require(t, err)
 	id := g.dependency(t, "999:1000", "valkey-server", probe.ValkeyImage,
-		"--mount", mount(dir, "/server"), "--mount", mount(confPath, "/valkey.conf"), "--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777", probe.ValkeyImage, "/valkey.conf")
+		"--label", "dev.smoke.role=valkey", "--mount", mount(dir, "/server"), "--mount", mount(confPath, "/valkey.conf"), "--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777", probe.ValkeyImage, "/valkey.conf")
 	for owner, password := range passwords {
 		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 		key := "local:" + owner + ":display:smoke"

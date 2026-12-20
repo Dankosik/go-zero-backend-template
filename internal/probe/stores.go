@@ -25,7 +25,6 @@ import (
 )
 
 const (
-	Marker             = "smoke-sensitive-probe"
 	PostgresImage      = "postgres:18.7-bookworm@sha256:d010eedf02d9fddccef1645e12d6ea4154b2b412606e130bc2149740613fcbc0"
 	ValkeyImage        = "valkey/valkey:9.2.2-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a"
 	HostAuthentication = "local all postgres trust\nhostssl all all 127.0.0.0/8 scram-sha-256\n"

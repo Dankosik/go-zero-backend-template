@@ -72,11 +72,15 @@ Rotate the application and migration passwords, display ACL, server certificates
 
 For signal timing the [Linux controller](integration/probe/process_test.go) and one app share the private PID namespace of the long-lived network owner. Only the exact application command can receive a signal. Both processes run under UID 65532 without capabilities. Ordinary image smoke separately checks PID 1, entrypoint, resources and mounts.
 
+The [client close check](adoption/testdata/notes/display/services/notes/internal/svc/servicecontext_test.go) keeps its process alive. Prime a real cache connection, reserve a database lease and confirm there is spare capacity. While Close waits for the lease, the cache must already reject work and the database must stop new acquisition. Verify that the outstanding query can still finish. Return the lease and require the pool to close. Removing either client close must fail this check even if every shutdown event is still printed.
+
 1. Establish successful SET and DEL controls and capture Valkey command counters. Hold a real table lock. Observe the waiting write and display read on PostgreSQL. Send TERM and require a refused new request and readiness 503 while liveness is 200. Verify both operations are still blocked before releasing them.
 2. Compare the completed read, committed value and single receipt. Require both optional writes to be skipped, unchanged SET and DEL counters, the last HTTP user before client close events, then cache, pool and logger in order. Require exit 0 without an OOM kill and no application sessions.
 3. Hold the conditional update of another command, drain admission and force SIGKILL. Require a lost response, exit 137 without OOM, no false clean shutdown, no surviving session and no partial effect. Retry the original keys after restart and check one stored result for each intent. This tests a forced interruption. It makes no promise that an arbitrary hung socket can close gracefully.
 
 Only the local go-zero development mode is supported. Exercise marked headers, a 404 path, rejected bodies, a driver error, bad cache data, cache failures, canceled requests and full admission. Send a fixed public error to the server log and pass the marker in the database error detail. An independent application login verifies the driver received it. Inspect HTTP bodies, headers, trailers, stdout, stderr and the [evidence inventory](../dev/evidence.py). No telemetry exporter or other operating mode is enabled. Requalify all output channels when adding one.
+
+The [response controls](integration/probe/response_test.go) supply a marked 503 followed by a valid 200. The first reply must stop the check. Preserve the observed HTTP status on disclosure or oversize, inspect trailers, and refuse redirects. An unsafe response cannot count as a lost connection during forced exit. Inspect both streams of each store and service before removing its container.
 
 ## Recovery and evidence
 

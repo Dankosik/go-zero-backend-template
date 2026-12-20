@@ -412,6 +412,7 @@ func TestData(t *testing.T) {
 		return
 	}
 	t.Run("sessions", func(t *testing.T) { l.probe(t, "TestSessions") })
+	t.Run("responses", func(t *testing.T) { l.probe(t, "TestResponseGuard") })
 	t.Run("stock", func(t *testing.T) { l.probe(t, "TestStock") })
 	t.Run("rollback", func(t *testing.T) { l.probe(t, "TestRollback") })
 	api := l.serve(t)
@@ -449,4 +450,5 @@ func TestData(t *testing.T) {
 	stop(t, second)
 	t.Run("upgrade", l.upgrade)
 	stop(t, api)
+	check(t, probe.StopPostgres(l.pg))
 }

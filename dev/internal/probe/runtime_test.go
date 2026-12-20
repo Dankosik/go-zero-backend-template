@@ -38,9 +38,11 @@ func checkLogs(t *testing.T, id string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	data, err := exec.CommandContext(ctx, "docker", "logs", id).CombinedOutput()
-	require(t, err)
+	if err != nil {
+		t.Errorf("cannot inspect process output: %v", err)
+	}
 	if strings.Contains(string(data), probe.Marker) {
-		t.Fatal("sensitive marker in service logs")
+		t.Error("sensitive marker in process logs")
 	}
 }
 

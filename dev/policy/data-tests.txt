@@ -3,6 +3,7 @@ TestData/export
 TestData/bootstrap
 TestData/roles
 TestData/sessions
+TestData/responses
 TestData/readiness
 TestData/stock
 TestData/rollback
@@ -27,6 +28,7 @@ TestData/upgrade/appendOnly
 TestData/upgrade/faults
 TestCache
 TestCache/client
+TestCache/close
 TestCache/display
 TestCache/revoked
 TestCache/access
