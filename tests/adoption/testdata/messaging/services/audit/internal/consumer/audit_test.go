@@ -67,9 +67,9 @@ func expectSQL(t *testing.T, db *pgx.Conn, query string, args ...any) {
 	}
 }
 
-func awaitWaiter(t *testing.T, db *pgx.Conn, lock string) {
+func awaitWaiter(t *testing.T, db *pgx.Conn, lock string, timeout time.Duration) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		var waiting bool
 		check(t, db.QueryRow(t.Context(), `SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND locktype=$1)`, lock).Scan(&waiting))
@@ -97,7 +97,7 @@ func TestAuditInbox(t *testing.T) {
 	duplicate.Message.Header["traceparent"] = []string{"00-fcc31d49bcc1eb725ad9875816378ef5-6d3dbac50ca480ed-01"}
 	result := make(chan error, 1)
 	go func() { result <- inbox.Process(ctx, pool, duplicate, consumer.Apply) }()
-	awaitWaiter(t, admin, "transactionid")
+	awaitWaiter(t, admin, "transactionid", 3*time.Second)
 	check(t, tx.Commit(ctx))
 	check(t, <-result)
 	other := winner

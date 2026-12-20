@@ -74,6 +74,8 @@ Use `AUDIT_ORDER_DRAFTED` as a durable name and `audit.order_drafted` as the log
 
 Validate the **effective** server configuration after provisioning. For finite MaxDeliver reject a longer BackOff list and ensure its first interval covers the admitted processing budget, including buffered wait, or qualify bounded progress signals. Check that the selected pull limits, MaxAckPending and available database slots are compatible across replicas. Use measured bounds from [operations](operations.md). Do not use bare NAK for transient backoff.
 
+The Inbox sets the negative acknowledgement delay explicitly. Delivery one uses the first BackOff entry. Later deliveries use the corresponding entry or repeat the last one. Without BackOff the worker uses AckWait. The worker subtracts up to 10% jitter without going below the handler budget. Include processing time and each delay when sizing the reconciliation window.
+
 ## Local commit and duplicate handling
 
 | Subscriber-owned object | Required data |

@@ -10,6 +10,7 @@ internal/platform/event TestEncodeContract
 internal/platform/event TestHeaderEvidence
 internal/platform/event TestAttemptCorrelation
 internal/platform/idempotency TestKey
+internal/platform/inbox TestRetryDelayFollowsDurable
 internal/platform/inbox/redrive TestApprovalRequired
 internal/platform/jetstream TestConfigRequiresOneTLSAuthorityAndRoleInbox
 internal/platform/jetstream TestEffectivePullBudget
@@ -87,6 +88,8 @@ tests/adoption/testdata/messaging/services/orders/internal/pressure TestPressure
 tests/adoption/testdata/messaging/services/orders/internal/pressure TestPressureOptionalProbeStillBoundsConcurrentMisses
 tests/adoption/testdata/messaging/services/projection TestProjectionContinuation
 tests/adoption/testdata/messaging/services/projection TestProjectionRepairTie
+tests/adoption/testdata/messaging/services/projection TestProjectionRepairEvidence
+tests/adoption/testdata/messaging/services/projection TestProjectionRepairRetry
 tests/adoption/testdata/messaging/services/projection TestProjectionRepairAfterRestart
 tests/compatibility/events TestRetainedIdentities
 tests/compatibility/jobs TestRetainedPublication
@@ -115,6 +118,7 @@ tests/messaging/database TestRiverMigration/before_goose
 tests/messaging/database TestRiverMigration/populated
 tests/messaging/database TestRiverPrivileges
 tests/messaging/database TestWorkerRoles
+tests/messaging/database TestIncompleteRelayRefusedBeforeStartup
 tests/messaging/database TestRecoveryConstraints
 tests/messaging/database TestRecoveryConstraints/audit/active_attempt
 tests/messaging/database TestRecoveryConstraints/audit/case_state

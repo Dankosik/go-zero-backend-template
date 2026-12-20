@@ -3,6 +3,7 @@ package inbox
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"time"
 
 	"example.com/backend/internal/platform/event"
@@ -55,16 +56,28 @@ func Run(ctx context.Context, consumer js.Consumer, logicalConsumer, generation 
 		if ctx.Err() != nil {
 			return nil
 		}
-		if err := consume(ctx, msg, d, md.NumDelivered > 1, handle); err != nil {
+		if err := consume(ctx, msg, d, &info.Config, md.NumDelivered, handle); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func consume(parent context.Context, msg js.Msg, d Delivery, retry bool, handle func(context.Context, Delivery) error) (failure error) {
+func retryDelay(cfg *js.ConsumerConfig, attempt uint64) time.Duration {
+	delay := cfg.AckWait
+	if n := len(cfg.BackOff); n != 0 {
+		delay = cfg.BackOff[min(attempt, uint64(n))-1]
+	}
+	if delay <= HandlerBudget {
+		return HandlerBudget
+	}
+	return delay - rand.N(min(delay/10, delay-HandlerBudget))
+}
+
+func consume(parent context.Context, msg js.Msg, d Delivery, cfg *js.ConsumerConfig, attempt uint64, handle func(context.Context, Delivery) error) (failure error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), HandlerBudget)
 	defer cancel()
+	retry := attempt > 1
 	ctx, span := d.Message.StartAttempt(ctx, "inbox.receive", retry)
 	defer span.End()
 	defer func() {
@@ -96,7 +109,7 @@ func consume(parent context.Context, msg js.Msg, d Delivery, retry bool, handle 
 	case errors.Is(err, ErrUncertain):
 		logger.Error("inbox_uncertain")
 	default:
-		if msg.NakWithDelay(time.Second) != nil {
+		if msg.NakWithDelay(retryDelay(cfg, attempt)) != nil {
 			logger.Error("inbox_retry_uncertain")
 			return nil
 		}

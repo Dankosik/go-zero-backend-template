@@ -18,7 +18,7 @@ Use the [schema](schema.sql) in the owner's ordered migration history. Replace `
 | Observed outcome | Broker action |
 | --- | --- |
 | Commit confirmed, including a verified duplicate | Bounded `DoubleAck`. A lost reply leaves the effect intact. |
-| Known failure with attempts remaining | `NakWithDelay` for one second. |
+| Known failure with attempts remaining | `NakWithDelay` uses the current delivery's BackOff interval, repeating the last entry or falling back to AckWait. Jitter shortens the delay by up to 10% while preserving the handler budget. |
 | Invalid, incompatible or conflicting event, or failure on the final delivery | Roll back the failed application. [Capture](quarantine.go) the original in a new transaction and send `Term` only after a confirmed commit. |
 | Unknown application or capture commit | No acknowledgement. Check the original identity on redelivery or during [reconciliation](reconcile/README.md). |
 | Handler panic | Roll back open work, return a classified error and leave the delivery recoverable. |
