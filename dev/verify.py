@@ -179,7 +179,7 @@ def select_checks(fields, packages):
                                            (b":100644", b"100644", b"M")):
             return "full", "deletion, move or file mode change"
         path = os.fsdecode(filename)
-        if re.fullmatch(r"tests/adoption/testdata/notes/services/notes/migrations/[^/]+\.sql", path):
+        if re.fullmatch(r"tests/adoption/testdata/([a-z][a-z0-9]*)/services/\1/migrations/[^/]+\.sql", path):
             checks.add("data")
             continue
         if data_input(path, old):
