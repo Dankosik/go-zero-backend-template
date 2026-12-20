@@ -35,7 +35,8 @@ CREATE TABLE app.inbox_quarantine (
     last_seen_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     attempt_count bigint NOT NULL DEFAULT 1,
     recovery_deadline timestamptz,
-    resolution_state text NOT NULL DEFAULT 'investigating',
+    resolution_state text NOT NULL DEFAULT 'investigating' CHECK (resolution_state IN
+        ('investigating', 'redrive_requested', 'outcome_unknown', 'resolved_redriven', 'resolved_discarded')),
     UNIQUE (logical_consumer, stream, stream_generation, stream_sequence)
 );
 

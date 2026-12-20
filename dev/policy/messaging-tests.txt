@@ -16,6 +16,8 @@ internal/platform/jetstream TestEffectivePullBudget
 internal/platform/jetstream TestPublishRequiresStableIdentity
 internal/platform/jobs TestProducerOnlyParticipatesInCallerTransaction
 internal/platform/jobs TestWorkerRefusesEmptyRegistryAndEarlyStop
+internal/platform/jobs TestLateAdmissionWaitsForRiverStopWithinDrain
+internal/platform/jobs TestAdmissionDistinguishesInterruptionFromWorkerFailure
 internal/platform/outbox TestPublicationMessage
 internal/platform/outbox/relay TestRelayRefusesUnconfirmedOrUnauthorizedPublication
 internal/platform/web TestRecordedSpansExcludeUntrustedRequestData
@@ -56,8 +58,10 @@ tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrok
 tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrokerlessExpiryRecovery/completion_rejected
 tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrokerlessExpiryRecovery/partial_registry
 tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrokerlessExpiryRecovery/lost_completion_reply
+tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrokerlessExpiryRecovery/cancelled_completion_reply
 tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrokerlessExpiryRecovery/leader_turnover_and_cleanup
 tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrokerlessExpiryRecovery/drain_and_overlap
+tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrokerlessExpiryRecovery/job_cancel_redaction
 tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrokerlessExpiryRecovery/forced_exit
 tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrokerlessExpiryRecovery/panic_redaction
 tests/adoption/testdata/messaging/services/orders/internal/handler TestDraftAccess
@@ -80,6 +84,7 @@ tests/adoption/testdata/messaging/services/orders/internal/pressure TestPressure
 tests/adoption/testdata/messaging/services/orders/internal/pressure TestPressureRequestChecksFreshnessIndependently
 tests/adoption/testdata/messaging/services/orders/internal/pressure TestPressureOptionalProbeStillBoundsConcurrentMisses
 tests/adoption/testdata/messaging/services/projection TestProjectionContinuation
+tests/adoption/testdata/messaging/services/projection TestProjectionRepairTie
 tests/adoption/testdata/messaging/services/projection TestProjectionRepairAfterRestart
 tests/compatibility/events TestRetainedIdentities
 tests/compatibility/jobs TestRetainedPublication
@@ -108,6 +113,12 @@ tests/messaging/database TestRiverMigration/before_goose
 tests/messaging/database TestRiverMigration/populated
 tests/messaging/database TestRiverPrivileges
 tests/messaging/database TestWorkerRoles
+tests/messaging/database TestRecoveryConstraints
+tests/messaging/database TestRecoveryConstraints/audit/active_attempt
+tests/messaging/database TestRecoveryConstraints/audit/case_state
+tests/messaging/database TestRecoveryConstraints/audit/audit_values
+tests/messaging/database TestRecoveryConstraints/projection/active_attempt
+tests/messaging/database TestRecoveryConstraints/projection/case_state
 tests/resilience TestReconcileLostFinalDelivery
 tests/resilience TestReconcileSourceChecks
 tests/resilience TestReconcileLateEvidence

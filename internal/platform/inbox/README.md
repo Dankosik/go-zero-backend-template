@@ -27,6 +27,8 @@ Preserve every exposed header spelling and value, including repeats, in the reve
 
 For read-only reconciliation, `Match` and `MatchQuarantine` also accept the worker pool. A read outside the transaction cannot authorize a write. Recheck the evidence inside the transaction that will capture the delivery.
 
+The [recovery schema](redrive/schema.sql) permits one unfinished attempt per quarantine case. A requested, uncertain or successfully redriven case must retain its attempt ID. Investigation and discard can retain the last ID. The operator still locks the case and verifies the recorded decision before changing its state. When adopting these rules in an existing database, inspect open attempts and append a migration to the owner's history.
+
 ## Shutdown and retention
 
 Each loop owns one pull, bounded by one message, the durable byte limit and a one-second fetch timeout. There is no prefetch queue. Cancellation stops new pulls. The final cancellation check admits a delivery on the same goroutine that owns the loop. The handler then has up to 1.5 seconds of the two-second delivery budget, leaving time for acknowledgement. The caller waits for `Run`, drains the broker through actual connection closure and then closes the database pool. A forced exit can strand a final attempt. Schedule reconciliation independently within the retained stream window.

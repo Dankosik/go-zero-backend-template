@@ -113,7 +113,8 @@ const recordGaps = `WITH candidates(span) AS (
 		WHERE logical_consumer=$1 AND stream_generation=$2 AND stream=$3
 ), gaps AS (
 	SELECT spans - coalesce(
-		(SELECT range_agg(int8range(seq,seq,'[]')) FROM covered WHERE spans @> seq),
+		(SELECT range_agg(int8range(seq,seq,'[]')) FROM covered
+			WHERE seq >= lower(spans) AND seq < upper(spans) AND spans @> seq),
 		'{}'::int8multirange) AS spans
 	FROM suspect
 )

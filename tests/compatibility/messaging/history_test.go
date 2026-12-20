@@ -52,7 +52,7 @@ func expand(t *testing.T, c *pgtest.Cluster) {
 		t.Fatalf("expand orders: %v %s", err, out)
 	}
 	out, err = c.Migration(t, shop, "projection").CombinedOutput()
-	if err != nil || string(out) != "applied=2\n" {
+	if err != nil || string(out) != "applied=1\n" {
 		t.Fatalf("expand projection: %v %s", err, out)
 	}
 	assert(t, inspect(t, c, "projection"), `SELECT indisvalid AND indisready FROM pg_index
@@ -63,7 +63,6 @@ func expand(t *testing.T, c *pgtest.Cluster) {
 func previousHistory(t *testing.T, c *pgtest.Cluster, store orders.Store) {
 	root := stage(t, "projection")
 	check(t, os.Remove(root+"/services/projection/migrations/00004_redrive.sql"))
-	check(t, os.Remove(root+"/services/projection/migrations/00005_pending.sql"))
 	c.Provision(t, root, "projection", "worker")
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

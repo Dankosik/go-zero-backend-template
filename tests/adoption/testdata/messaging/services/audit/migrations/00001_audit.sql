@@ -35,7 +35,8 @@ CREATE TABLE app.inbox_quarantine (
     last_seen_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     attempt_count bigint NOT NULL DEFAULT 1,
     recovery_deadline timestamptz,
-    resolution_state text NOT NULL DEFAULT 'investigating',
+    resolution_state text NOT NULL DEFAULT 'investigating' CHECK (resolution_state IN
+        ('investigating', 'redrive_requested', 'outcome_unknown', 'resolved_redriven', 'resolved_discarded')),
     UNIQUE (logical_consumer, stream, stream_generation, stream_sequence)
 );
 
@@ -47,10 +48,10 @@ CREATE TABLE app.audit_entry (
     event_id uuid NOT NULL,
     draft_id uuid NOT NULL,
     product_id uuid NOT NULL,
-    quantity bigint NOT NULL,
-    amount_minor bigint NOT NULL,
-    currency text NOT NULL,
-    offer_revision bigint NOT NULL,
+    quantity bigint NOT NULL CHECK (quantity BETWEEN 1 AND 2147483647),
+    amount_minor bigint NOT NULL CHECK (amount_minor >= 0),
+    currency text NOT NULL CHECK (currency = 'USD'),
+    offer_revision bigint NOT NULL CHECK (offer_revision > 0),
     PRIMARY KEY (logical_consumer, event_id),
     FOREIGN KEY (logical_consumer, event_id) REFERENCES app.inbox (logical_consumer, event_id)
 );

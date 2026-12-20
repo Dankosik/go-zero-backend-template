@@ -19,7 +19,7 @@ func (s *Store) Repair(ctx context.Context, logical string) (bool, error) {
 			c.revision, c.delivery FROM app.projection_changes c
 			JOIN app.projection p USING (logical_consumer, entity)
 			WHERE c.logical_consumer=$1 AND c.status='pending' AND c.revision-1=p.revision
-			ORDER BY c.received_at LIMIT 1 FOR UPDATE OF c SKIP LOCKED`, logical).
+			ORDER BY c.received_at, c.event_id LIMIT 1 FOR UPDATE OF c SKIP LOCKED`, logical).
 			Scan(&consumer, &eventID, &entity, &revision, &d)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil

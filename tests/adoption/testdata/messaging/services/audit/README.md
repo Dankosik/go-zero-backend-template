@@ -2,6 +2,8 @@
 
 This adoption fixture consumes `orders.drafted.v1` from the `ORDERS` stream. It writes one append-only draft snapshot per logical subscriber and event ID in the [same transaction](internal/consumer/audit.go) as its [Inbox](../../../../../../internal/platform/inbox/README.md) receipt. It needs its own PostgreSQL database and JetStream durable. It has no River queue or Orders database access.
 
+The database enforces the same draft limits as the consumer. Quantity fits a positive int32, the USD amount can be zero and the offer revision must be positive. The worker cannot edit an accepted snapshot.
+
 ## Rehearse locally
 
 Use the repository Go toolchain and a local Docker daemon. Run from the repository root.

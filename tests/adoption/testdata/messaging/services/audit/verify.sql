@@ -4,6 +4,11 @@ AND has_table_privilege('audit_worker', 'app.audit_entry', 'SELECT')
 AND has_table_privilege('audit_worker', 'app.audit_entry', 'INSERT')
 AND has_table_privilege('audit_worker', 'app.inbox_quarantine', 'SELECT')
 AND has_table_privilege('audit_worker', 'app.inbox_quarantine', 'INSERT')
+AND EXISTS (SELECT FROM pg_catalog.pg_index
+            WHERE indexrelid='app.inbox_recovery_active_case'::regclass
+              AND indrelid='app.inbox_recovery'::regclass AND indisvalid AND indisready AND indisunique
+              AND indnkeyatts=1 AND pg_get_indexdef(indexrelid,1,true)='quarantine_id'
+              AND pg_get_expr(indpred,indrelid)='(finished_at IS NULL)')
 AND has_column_privilege('audit_worker', 'app.inbox_quarantine', 'last_seen_at', 'UPDATE')
 AND has_column_privilege('audit_worker', 'app.inbox_quarantine', 'attempt_count', 'UPDATE')
 AND has_column_privilege('audit_worker', 'app.inbox_quarantine', 'resolution_state', 'UPDATE')
