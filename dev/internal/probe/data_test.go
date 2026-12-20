@@ -83,11 +83,8 @@ func (p *process) secret(t *testing.T, dest, source string) {
 
 func (g group) provision(t *testing.T, pg, root, owner string, commands []*process) {
 	t.Helper()
-	policy, data, err := profile.LoadDatabase(owner)
+	policy, err := profile.EffectiveDatabase(owner)
 	require(t, err)
-	if data == nil {
-		policy.Roles = []string{"app"}
-	}
 	probe.PSQL(t, pg, "postgres", string(read(t, "deploy/postgres.sql")), "-v", "owner="+owner, "-v", "roles="+strings.Join(policy.Roles, ","))
 	for _, role := range append(policy.Roles, "migrator") {
 		login := owner + "_" + role

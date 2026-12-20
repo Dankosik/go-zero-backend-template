@@ -10,7 +10,6 @@ import (
 
 	"example.com/backend/dev/internal/profile"
 
-	"golang.org/x/mod/modfile"
 	"gopkg.in/yaml.v2"
 )
 
@@ -40,29 +39,6 @@ var dataFeatures = []struct {
 	{jetstream, "JetStream", "internal/platform/jetstream"},
 }
 
-func installedData() (dataSources, error) {
-	mod, err := os.ReadFile("go.mod")
-	if err != nil {
-		return 0, err
-	}
-	assets, err := profile.Installed(modfile.ModulePath(mod))
-	if err != nil {
-		return 0, err
-	}
-	var selected dataSources
-	for _, feature := range dataFeatures {
-		if assets[strings.ToLower(feature.section)] {
-			selected |= feature.source
-		}
-	}
-	for key, flag := range messaging {
-		if assets[key] {
-			selected |= flag
-		}
-	}
-	return selected, nil
-}
-
 var messaging = map[string]dataSources{"jobs": river, "outbox": outbox, "inbox": inbox, "idempotency": idempotency}
 
 func (inv *inventory) checkData(files map[string]bool) error {
@@ -72,7 +48,7 @@ func (inv *inventory) checkData(files map[string]bool) error {
 		if len(parts) != 4 || parts[0] != "services" || parts[2] != "migrations" || !strings.HasSuffix(file, ".sql") {
 			continue
 		}
-		if inv.installed&postgres == 0 {
+		if !inv.installed["postgres"] {
 			return fmt.Errorf("%s: migrations require Postgres selection", file)
 		}
 		migrations[parts[1]] = true
@@ -83,7 +59,7 @@ func (inv *inventory) checkData(files map[string]bool) error {
 			return err
 		}
 		for _, key := range t.features {
-			if inv.installed&messaging[key] == 0 {
+			if !inv.installed[key] {
 				return fmt.Errorf("%s: missing --%s in the product export", t.ID, key)
 			}
 		}
@@ -98,17 +74,14 @@ func (inv *inventory) checkData(files map[string]bool) error {
 			if !migrations[service] {
 				return fmt.Errorf("%s: Postgres requires SQL in services/%s/migrations", t.config(), service)
 			}
-			db, data, err := profile.LoadDatabase(service)
+			db, err := profile.EffectiveDatabase(service)
 			if err != nil {
 				return err
-			}
-			if data == nil {
-				db.Roles = []string{"app"}
 			}
 			if t.Role == "" {
 				t.Role = "app"
 			}
-			if !slices.Contains(db.Roles, t.Role) || db.River && inv.installed&river == 0 {
+			if !slices.Contains(db.Roles, t.Role) || db.River && !inv.installed["jobs"] {
 				return fmt.Errorf("%s: database role or River selection disagrees with services/%s/postgres.json", t.ID, service)
 			}
 			t.river = db.River
@@ -121,7 +94,7 @@ func (inv *inventory) checkData(files map[string]bool) error {
 	return nil
 }
 
-func (t target) configuredData(installed dataSources) (dataSources, error) {
+func (t target) configuredData(installed map[string]bool) (dataSources, error) {
 	file := t.config()
 	data, err := os.ReadFile(file)
 	if err != nil {
@@ -143,8 +116,8 @@ func (t target) configuredData(installed dataSources) (dataSources, error) {
 			if key != feature.section || !ok {
 				return 0, fmt.Errorf("%s: expected a %s mapping", file, feature.section)
 			}
-			if installed&feature.source == 0 {
-				return 0, fmt.Errorf("%s: %s requires --%s in the product export", file, feature.section, strings.ToLower(feature.section))
+			if option := strings.ToLower(feature.section); !installed[option] {
+				return 0, fmt.Errorf("%s: %s requires --%s in the product export", file, feature.section, option)
 			}
 			if feature.source == postgres {
 				owner, _, _ := strings.Cut(t.ID, "/")

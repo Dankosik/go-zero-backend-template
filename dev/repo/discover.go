@@ -24,7 +24,7 @@ type inventory struct {
 	Tools     []string `json:"tools"`
 	Targets   []target `json:"targets"`
 	module    string
-	installed dataSources
+	installed map[string]bool
 }
 
 type target struct {
@@ -110,11 +110,15 @@ func (inv *inventory) scanSources() ([]string, map[string]bool, error) {
 	if err := checkIndex(files); err != nil {
 		return nil, nil, err
 	}
-	inv.installed, err = installedData()
+	data, err := os.ReadFile("go.mod")
 	if err != nil {
 		return nil, nil, err
 	}
-	if inv.installed&postgres != 0 {
+	inv.installed, err = profile.Installed(modfile.ModulePath(data))
+	if err != nil {
+		return nil, nil, err
+	}
+	if inv.installed["postgres"] {
 		inv.Tools = append(inv.Tools, "dev/migrate")
 	}
 	for _, file := range mains {
@@ -123,7 +127,18 @@ func (inv *inventory) scanSources() ([]string, map[string]bool, error) {
 		}
 	}
 	names, err := owners.Names()
-	return names, files, err
+	if err != nil {
+		return nil, nil, err
+	}
+	mod, err := modfile.Parse("go.mod", data, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if mod.Module == nil || len(mod.Ignore) != 0 || len(mod.Replace) != 0 {
+		return nil, nil, errors.New("go.mod: expected a single module without ignore or replace directives")
+	}
+	inv.module = mod.Module.Mod.Path
+	return names, files, nil
 }
 
 func discover() (inventory, error) {
@@ -132,18 +147,6 @@ func discover() (inventory, error) {
 	if err != nil {
 		return inventory{}, err
 	}
-	data, err := os.ReadFile("go.mod")
-	if err != nil {
-		return inventory{}, err
-	}
-	mod, err := modfile.Parse("go.mod", data, nil)
-	if err != nil {
-		return inventory{}, err
-	}
-	if mod.Module == nil || len(mod.Ignore) != 0 || len(mod.Replace) != 0 {
-		return inventory{}, errors.New("go.mod: expected a single module without ignore or replace directives")
-	}
-	inv.module = mod.Module.Mod.Path
 	if len(owners) == 0 {
 		return inventory{}, errors.New("no services found, run just add-service solo api")
 	}

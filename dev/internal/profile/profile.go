@@ -74,6 +74,14 @@ func LoadDatabase(name string) (Database, []byte, error) {
 	return db, data, nil
 }
 
+func EffectiveDatabase(name string) (Database, error) {
+	db, data, err := LoadDatabase(name)
+	if err == nil && data == nil {
+		db.Roles = []string{"app"}
+	}
+	return db, err
+}
+
 func validService(name string) bool {
 	return validName.MatchString(name) && !token.IsKeyword(name) && name != "internal" && name != "vendor" && name != "testdata"
 }

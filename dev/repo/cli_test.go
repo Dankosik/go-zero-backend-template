@@ -601,6 +601,9 @@ func testInvalidInventory(t *testing.T, cli string) {
 		{"apiWithoutProfile", "api/http/other.api", `syntax = "v1"`, "services/other/service.profile: missing profile"},
 		{"protoWithoutProfile", "api/proto/other/v1/other.proto", `syntax = "proto3";`, "services/other/service.profile: missing profile"},
 		{"missingConfig", "services/atlas/etc/worker.yaml", "", "services/atlas/etc/worker.yaml"},
+		{"duplicateSection", "services/atlas/etc/atlas.yaml", "Cache: {}\nCache: {}\n", "expected one YAML mapping with unique keys"},
+		{"uninstalledSection", "services/atlas/etc/atlas.yaml", "Postgres: {}\n", "Postgres requires --postgres"},
+		{"uninstalledMigration", "services/atlas/migrations/00001_create.sql", "-- +goose Up\nSELECT 1;\n", "migrations require Postgres selection"},
 		{"missingCase", "services/atlas/smoke/worker/case.json", "", "smoke/worker/case.json"},
 		{"staleProvenance", ".foundation.json", `{"module":"fixture.invalid/app","generator_version":"1","source_commit":"1123456789012345678901234567890123456789"}`, "stale"},
 		{"swappedWorker", "services/atlas/smoke/worker/case.json", `{"kind":"worker","mode":"durable","role":"app"}`, "worker role"},
@@ -622,6 +625,7 @@ func testInvalidInventory(t *testing.T, cli string) {
 		{"testdataModule", "dev/testdata/demo/go.mod", module, "dev/testdata/demo/go.mod: nested Go module"},
 		{"toolSource", "dev/tools/other/library.go", "package other\n", "dev/tools/other/library.go: the tools module must contain declarations only"},
 		{"ignore", "go.mod", module + "\nignore ./services/atlas\n", "go.mod"},
+		{"provenanceBeforeSyntax", "go.mod", "module fixture.invalid/other\ninvalid\n", ".foundation.json: module must match go.mod"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			services(t)

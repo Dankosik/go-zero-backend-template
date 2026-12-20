@@ -63,12 +63,9 @@ func releaseProfile(roles []string, enabled bool) (Profile, error) {
 }
 
 func localProfile(owner string) (Profile, error) {
-	selection, data, err := profile.LoadDatabase(owner)
+	selection, err := profile.EffectiveDatabase(owner)
 	if err != nil {
 		return Profile{}, errBundle
-	}
-	if data == nil {
-		return releaseProfile([]string{"app"}, false)
 	}
 	return releaseProfile(selection.Roles, selection.River)
 }
