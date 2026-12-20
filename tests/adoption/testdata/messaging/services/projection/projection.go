@@ -195,20 +195,27 @@ func (s *Store) Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, e
 	}
 	var continuation string
 	var binding, args []byte
-	err = tx.QueryRow(ctx, `SELECT c.continuation_id::text, c.publication_binding, j.args
+	var jobMatches *bool
+	err = tx.QueryRow(ctx, `SELECT c.continuation_id::text, c.publication_binding, j.args, j.kind=$5 AND j.queue=$6
 		FROM app.projection_changes c JOIN app.projection p USING (logical_consumer, entity)
-		JOIN app.river_job j ON j.id=c.publication_job_id
+		LEFT JOIN app.river_job j ON j.id=c.publication_job_id
 		WHERE c.logical_consumer=$1 AND c.event_id=$2 AND c.entity=$3 AND c.revision=$4
-		AND c.status='applied' AND j.kind=$5 AND j.queue=$6 AND p.product_id=$7
+		AND c.status='applied' AND p.product_id=$7
 		AND (p.revision>c.revision OR (p.revision=c.revision AND p.quantity=$8))`,
 		d.LogicalConsumer, id.ID, id.Entity, id.Revision, outbox.Kind, outbox.Queue,
 		payload.ProductId, payload.GetQuantity()).
-		Scan(&continuation, &binding, &args)
+		Scan(&continuation, &binding, &args, &jobMatches)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, inbox.ErrConflict
 	}
 	if err != nil {
 		return false, err
+	}
+	if jobMatches == nil {
+		return false, inbox.ErrUncertain
+	}
+	if !*jobMatches {
+		return false, inbox.ErrConflict
 	}
 	var pub outbox.PublishEventV1
 	if json.Unmarshal(args, &pub) != nil {

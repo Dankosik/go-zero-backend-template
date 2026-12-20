@@ -123,18 +123,27 @@ func TestProjectionContinuation(t *testing.T) {
 		AND (SELECT revision=1 AND quantity=2 FROM app.projection)`)
 
 	d := inbox.Delivery{Message: first, LogicalConsumer: logical, Stream: "ORDERS", Generation: "test", Sequence: 1}
-	for _, missing := range []string{"", "DELETE FROM app.projection", "DELETE FROM app.river_job"} {
+	for _, proof := range []struct {
+		change string
+		want   error
+	}{
+		{},
+		{"DELETE FROM app.projection", inbox.ErrConflict},
+		{"UPDATE app.river_job SET kind='other'", inbox.ErrConflict},
+		{"UPDATE app.river_job SET queue='other'", inbox.ErrConflict},
+		{"UPDATE app.river_job SET args=args || '{\"destination\":\"OTHER\"}'::jsonb", inbox.ErrConflict},
+		{"DELETE FROM app.river_job", inbox.ErrUncertain},
+	} {
 		tx, err := admin.Begin(ctx)
 		check(t, err)
-		if missing != "" {
-			_, err = tx.Exec(ctx, missing)
+		if proof.change != "" {
+			_, err = tx.Exec(ctx, proof.change)
 			check(t, err)
 		}
 		matched, err := store.Match(ctx, tx, d)
 		check(t, tx.Rollback(ctx))
-		wantMatch := missing == ""
-		if matched != wantMatch || wantMatch && err != nil || !wantMatch && !errors.Is(err, inbox.ErrConflict) {
-			t.Fatalf("recovery proof after %q: matched=%v, error=%v", missing, matched, err)
+		if matched != (proof.want == nil) || !errors.Is(err, proof.want) {
+			t.Fatalf("recovery proof after %q: matched=%v, error=%v, want %v", proof.change, matched, err, proof.want)
 		}
 	}
 

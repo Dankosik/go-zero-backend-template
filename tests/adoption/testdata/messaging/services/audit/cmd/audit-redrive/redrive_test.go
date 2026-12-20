@@ -207,10 +207,31 @@ func TestRedriveContinuation(t *testing.T) {
 		AND (SELECT count(*)=2 FROM app.inbox_quarantine WHERE resolution_state='resolved_redriven')
 		AND (SELECT count(*)=1 FROM app.projection_changes c JOIN app.river_job j ON j.id=c.publication_job_id
 			WHERE c.event_id=$1 AND c.status='applied' AND c.continuation_id IS NOT NULL)`, report.EventID)
+	d.Sequence++
+	open := capture(t, pool, d, inbox.Exhausted)
+	_, err = admin.Exec(ctx, `CREATE FUNCTION app.interrupt_commit() RETURNS trigger LANGUAGE plpgsql
+		AS $$ BEGIN RAISE SQLSTATE '40003'; END $$;
+		CREATE CONSTRAINT TRIGGER interrupt_commit AFTER UPDATE ON app.inbox_quarantine
+		DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+		WHEN (NEW.resolution_state='resolved_redriven') EXECUTE FUNCTION app.interrupt_commit()`)
+	check(t, err)
+	if _, err := redrive.Run(ctx, pool, open, h); !errors.Is(err, inbox.ErrUncertain) {
+		t.Fatalf("commit error: %v", err)
+	}
 	_, err = admin.Exec(ctx, "DELETE FROM app.river_job")
 	check(t, err)
+	open.ID, open.AttemptID, open.Action, open.Budget = uuid.NewString(), open.ID, "reconcile", 0
+	if _, err := redrive.Run(ctx, pool, open, h); !errors.Is(err, inbox.ErrUncertain) {
+		t.Fatalf("reconcile with a missing continuation: %v", err)
+	}
+	verify(t, pool, `SELECT resolution_state='outcome_unknown' AND redrive_id=$1
+		AND (SELECT result='outcome_unknown' AND finished_at IS NULL FROM app.inbox_recovery WHERE decision_id=$1)
+		AND NOT EXISTS (SELECT FROM app.inbox_recovery WHERE decision_id=$3)
+		AND (SELECT count(*)=1 FROM app.inbox)
+		AND NOT EXISTS (SELECT FROM app.river_job)
+		FROM app.inbox_quarantine WHERE quarantine_id=$2`, open.AttemptID, open.CaseID, open.ID)
 	a.ID, a.AttemptID, a.Action, a.Budget = uuid.NewString(), a.ID, "reconcile", 0
-	if _, err := redrive.Run(ctx, pool, a, h); err == nil {
-		t.Fatal("verified a missing continuation")
+	if _, err := redrive.Run(ctx, pool, a, h); !errors.Is(err, inbox.ErrUncertain) {
+		t.Fatalf("reconcile a closed case with a missing continuation: %v", err)
 	}
 }
