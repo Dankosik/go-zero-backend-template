@@ -375,4 +375,5 @@ def main(cmd, *args):
 
 
 if __name__ == "__main__":
+    ENV["GIT_NO_REPLACE_OBJECTS"] = "1"
     main(*sys.argv[1:])

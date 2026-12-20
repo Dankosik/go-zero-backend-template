@@ -56,6 +56,26 @@ class Profiles(unittest.TestCase):
         self.select("full", api, docker)
         self.select("full", "services/quotes/smoke/quotes/smoke_test.go", ".github/workflows/ci.yml")
 
+    def test_original_git_objects(self):
+        self.env.pop("GIT_NO_REPLACE_OBJECTS", None)
+        path = "services/quotes/internal/logic/quotelogic_test.go"
+        folder = self.select("service", path)
+        inputs = json.loads((folder / "inputs.json").read_bytes())
+        self.env.pop("REPO_SCRATCH")
+        blob = self.command("git", "rev-parse", "HEAD:" + path)
+        smoke = self.command("git", "rev-parse", "HEAD:services/quotes/smoke/quotes/smoke_test.go")
+        self.command("git", "replace", blob, smoke)
+        with self.subTest(replacement="service source"):
+            self.assertIn("//go:build smoke", self.command("git", "cat-file", "blob", blob))
+            self.assertEqual(self.command("python3", "-IB", "dev/verify.py", "profile", folder), "service")
+        self.command("git", "replace", "-d", blob)
+        root = self.command("git", "commit-tree", "HEAD^{tree}", "-m", "Unrelated root")
+        self.command("git", "replace", inputs["tested"], root)
+        with self.subTest(replacement="parents"):
+            second = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.work)))
+            self.command("python3", "-IB", "dev/verify.py", "inputs", second, "change", inputs["base"])
+            self.assertEqual(json.loads((second / "inputs.json").read_bytes()), inputs)
+
     def test_embedded_document(self):
         self.select("docs", "docs/roadmap.md")
         (self.repo / "guide.go").write_text(

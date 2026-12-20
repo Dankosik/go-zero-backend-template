@@ -4,7 +4,7 @@
 
 ## Decision
 
-**Bounded verification profiles, 20 December 2026.** The [profile table](../../.github/workflows/README.md#profiles) replaces the combined selection rules below. Pick one verified path after checking the exact Git inputs. Service changes always receive race coverage. Use full verification for mixed or unrecognized changes and all product PRs. Keep the distinction between mounted runtime checks and scanned builds. Both local PR commands check documentation. If a focused profile misses a case, require full for that class, then restore the selector, driver and workflow together after the regression passes.
+**Bounded verification profiles, 20 December 2026.** The [profile table](../../.github/workflows/README.md#profiles) replaces the combined selection rules below. Select one path using the recorded Git objects. Ignore local replacement refs when reading the commit, parents, diff and blobs. Service changes always receive race coverage. Use full verification for mixed or unrecognized changes and all product PRs. Keep the distinction between mounted runtime checks and scanned builds. Both local PR commands check documentation. If a focused profile misses a case, require full for that class, then restore the selector, driver and workflow together after the regression passes.
 
 **Smoke coverage, 20 December 2026.** Full source checks require changed smoke files to be active and lint the entire smoke build, including the shared probe helpers. Keep ordinary, foundation and smoke tags separate. Combining tags excludes files with negative constraints. Vet alone misses unchecked results. Revert the probe changes and the gate together if a supported build stops working.
 

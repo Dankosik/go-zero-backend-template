@@ -6,7 +6,7 @@ import re
 import subprocess
 import time
 
-from contracts import contract_path
+from contracts import contract_path, git
 from verify import ENV, active_packages, require, revision, write
 
 
@@ -43,9 +43,7 @@ def contract_files():
 
 
 def profile(inputs):
-    raw = subprocess.check_output([
-        "git", "diff", "--raw", "--no-abbrev", "--no-renames", "-z",
-        inputs["base"], inputs["tested"], "--"])
+    raw = git("diff", "--raw", "--no-abbrev", "--no-renames", "-z", inputs["base"], inputs["tested"], "--")
     if not raw:
         return "full", "empty comparison"
     fields = raw.split(b"\0")
@@ -72,8 +70,7 @@ def profile(inputs):
                 active.append(path)
             continue
         if status == b"M" and re.fullmatch(r"services/[a-z][a-z0-9]*/service\.profile", path):
-            previous, current = (json.loads(subprocess.check_output(["git", "cat-file", "blob", oid]))
-                                 for oid in (old, new))
+            previous, current = (json.loads(git("cat-file", "blob", oid)) for oid in (old, new))
             if previous.pop("generated", {}).keys() != current.pop("generated", {}).keys() or previous != current:
                 return "full", "service topology or ownership changed"
             kinds.add("contracts")
@@ -81,7 +78,7 @@ def profile(inputs):
         if status == b"M" and path in ("build/Dockerfile", "build/docker-bake.hcl", ".dockerignore", "deploy/compose.yaml"):
             if path == "build/Dockerfile":
                 before_bases, after_bases = (
-                    re.findall(rb"(?im)^[ \t]*FROM[ \t]+.*$", subprocess.check_output(["git", "cat-file", "blob", oid]))
+                    re.findall(rb"(?im)^[ \t]*FROM[ \t]+.*$", git("cat-file", "blob", oid))
                     for oid in (old, new))
                 if before_bases != after_bases or any(line.endswith(b"\\") for line in after_bases):
                     return "full", "Docker base inputs changed"
@@ -112,7 +109,7 @@ def profile(inputs):
         else:
             return "full", "unknown package or distribution code"
         for oid in ([old, new] if status == b"M" else [new]):
-            data = subprocess.check_output(["git", "cat-file", "blob", oid])
+            data = git("cat-file", "blob", oid)
             if re.search(rb"//(?:go:|\s*\+build)|Code generated", data):
                 return "full", "generated source or Go directive"
         active.append(path)
