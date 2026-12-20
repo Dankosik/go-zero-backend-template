@@ -48,7 +48,7 @@ type goPackage struct {
 	GoFiles, CgoFiles     []string
 	SFiles, HFiles        []string
 	SysoFiles, EmbedFiles []string
-	data                  dataSources
+	importedData          dataSources
 }
 
 func (p platform) packages(module, pattern string) ([]goPackage, error) {
@@ -84,12 +84,12 @@ func (p platform) packages(module, pattern string) ([]goPackage, error) {
 		if pkg.Module.Replace != nil {
 			return nil, fmt.Errorf("%s: unexpected replacement for %s", pkg.ImportPath, pkg.Module.Path)
 		}
-		pkg.data = imports[pkg.ImportPath]
+		pkg.importedData = imports[pkg.ImportPath]
 		for _, dep := range pkg.Imports {
-			pkg.data |= imports[dep]
+			pkg.importedData |= imports[dep]
 		}
-		if pkg.data != 0 {
-			imports[pkg.ImportPath] = pkg.data
+		if pkg.importedData != 0 {
+			imports[pkg.ImportPath] = pkg.importedData
 		}
 		if !pkg.Module.Main {
 			continue
@@ -132,7 +132,7 @@ func (p platform) check(inv inventory) error {
 			return fmt.Errorf("%s: unexpected main package", pkg.Dir)
 		}
 		if t.ID != "" {
-			if err := t.checkDataImports(pkg.data); err != nil {
+			if err := t.checkDataImports(pkg.importedData); err != nil {
 				return err
 			}
 		}
