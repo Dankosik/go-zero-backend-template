@@ -29,6 +29,7 @@ import (
  "github.com/jackc/pgx/v5"
  {{if and (.Has "jobs") (not (.Has "outbox"))}}"github.com/riverqueue/river"{{end}}
  {{else}}
+ "{{.Module}}/services/{{.Name}}/internal/jobregistry"
  {{if .Has "outbox"}}"{{.Module}}/internal/platform/outbox/relay"{{end}}
  {{if .Has "jobs"}}
  "{{.Module}}/services/{{.Name}}/internal/tasks"
@@ -121,11 +122,12 @@ func run(ctx context.Context,file string{{if .Reconcile}},register bool,start ui
   })
  })
  {{else}}
- registry:=jobs.NewRegistry()
  {{if .Has "jobs"}}
+ registry:=jobregistry.Local()
  jobs.Register(registry,"default",2,&taskWorker{})
  {{end}}
  {{if .Has "outbox"}}
+ registry:=jobregistry.Relay()
  jobs.Register(registry,outbox.Queue,2,&relay.Worker{Authorize:authorize,Publish:client.Publish})
  {{end}}
  err=jobs.Run(ctx,pool,registry)

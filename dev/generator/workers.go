@@ -62,6 +62,11 @@ func (s service) files(p *plan, templates map[string]string) error {
 
 func (s service) scaffold(p *plan) error {
 	dir := "services/" + s.Name + "/"
+	if s.River() {
+		if err := s.registry(p, s); err != nil {
+			return err
+		}
+	}
 	if s.Kind != "worker" {
 		if err := s.files(p, map[string]string{
 			dir + "cmd/" + s.Name + "/main.go":         "main.go",
@@ -113,11 +118,17 @@ func (s service) addWorker(p *plan, name string, options []string, installed map
 				return fmt.Errorf("%s: expected existing worker file", dir+f)
 			}
 		}
+		if worker.River() {
+			return s.registry(p, service{})
+		}
 		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if len(worker.Features) > 0 {
+		if err := s.registry(p, worker); err != nil {
+			return err
+		}
 		cfg, err := os.ReadFile(dir + "etc/" + s.Name + ".yaml")
 		if err != nil {
 			return err
@@ -131,6 +142,68 @@ func (s service) addWorker(p *plan, name string, options []string, installed map
 		}
 	}
 	return worker.workers(p, name)
+}
+
+func (s service) registry(p *plan, addition service) error {
+	db, _, err := profile.LoadDatabase(s.Name)
+	if err != nil {
+		return err
+	}
+	if !db.River && !addition.River() {
+		return nil
+	}
+	dir := "services/" + s.Name + "/"
+	file := dir + "internal/jobregistry/registry.go"
+	layout := service{Module: s.Module, Service: profile.Service{Name: s.Name}}
+	previous := ""
+	if db.River {
+		commands, err := os.ReadDir(dir + "cmd")
+		if err != nil {
+			return err
+		}
+		for _, entry := range commands {
+			if entry.Name() == s.Name && s.Kind != "worker" {
+				continue
+			}
+			c, err := s.LoadWorkerCase(entry.Name())
+			if err != nil {
+				return err
+			}
+			if slices.Contains(c.Features, "inbox") {
+				continue
+			}
+			for _, feature := range c.Features {
+				if layout.Has(feature) {
+					return fmt.Errorf("%s: duplicate %s worker, run replicas of one command", s.Name, feature)
+				}
+				layout.Features = append(layout.Features, feature)
+			}
+		}
+		if !layout.River() {
+			return fmt.Errorf("%s: River requires a jobs or publication worker", s.Name)
+		}
+		current, err := layout.template("registry.go")
+		if err != nil {
+			return err
+		}
+		previous = digest(current)
+	}
+	for _, feature := range []string{"jobs", "outbox"} {
+		if addition.Has(feature) {
+			if layout.Has(feature) {
+				return fmt.Errorf("%s: duplicate %s worker, run replicas of one command", s.Name, feature)
+			}
+			layout.Features = append(layout.Features, feature)
+		}
+		if s.Has(feature) && !layout.Has(feature) {
+			return fmt.Errorf("%s: missing %s worker", s.Name, feature)
+		}
+	}
+	data, err := layout.template("registry.go")
+	if err != nil {
+		return err
+	}
+	return p.add(file, data, previous)
 }
 
 func previewWorker(changes []plannedWrite) error {
@@ -164,11 +237,11 @@ func previewWorker(changes []plannedWrite) error {
 }
 
 func (s service) workers(p *plan, name string) error {
-	s.Command = name
-	if err := s.worker(p); err != nil {
-		return err
-	}
 	if s.Has("inbox") {
+		s.Command = name
+		if err := s.worker(p); err != nil {
+			return err
+		}
 		recovery := s
 		recovery.Command = s.Name + "-reconcile"
 		recovery.Features = []string{"inbox"}
@@ -176,11 +249,26 @@ func (s service) workers(p *plan, name string) error {
 		if err := recovery.worker(p); err != nil {
 			return err
 		}
-		if s.River() {
-			s.Command = s.Name + "-worker"
-			s.Features = slices.DeleteFunc(slices.Clone(s.Features), func(key string) bool { return key == "inbox" })
-			return s.worker(p)
+		if !s.River() {
+			return nil
 		}
+		name = s.Name + "-worker"
+	} else if s.Kind == "worker" {
+		s.Command = name
+		return s.worker(p)
+	}
+	if s.Has("jobs") {
+		local := s
+		local.Command = s.Name + "-jobs"
+		local.Features = []string{"jobs"}
+		if err := local.worker(p); err != nil {
+			return err
+		}
+	}
+	if s.Has("outbox") {
+		s.Command = name
+		s.Features = []string{"outbox"}
+		return s.worker(p)
 	}
 	return nil
 }

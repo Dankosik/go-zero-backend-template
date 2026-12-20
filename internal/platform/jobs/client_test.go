@@ -32,6 +32,11 @@ func TestWorkerRefusesEmptyRegistryAndEarlyStop(t *testing.T) {
 	if err := jobs.Run(t.Context(), nil, registry); !errors.Is(err, jobs.ErrRegistry) {
 		t.Fatalf("empty registry returned %v", err)
 	}
+	maintenance := jobs.NewRegistry()
+	jobs.RegisterMaintenance[args](maintenance)
+	if err := jobs.Run(t.Context(), nil, maintenance); !errors.Is(err, jobs.ErrRegistry) {
+		t.Fatalf("registry without an executable queue returned %v", err)
+	}
 	jobs.Register(registry, "default", 1, river.WorkFunc(func(context.Context, *river.Job[args]) error {
 		t.Error("work admitted during stop")
 		return nil

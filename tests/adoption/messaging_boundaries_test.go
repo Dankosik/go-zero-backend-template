@@ -62,7 +62,7 @@ func (root exportedProduct) boundaries(t *testing.T) {
 		t.Fatalf("single build included other commands: %s", selected)
 	}
 	t.Setenv("SMOKE_ACTION", "smoke")
-	if selected := prepare("records/records-worker"); selected != "records/receive\nrecords/records\nrecords/records-reconcile\nrecords/records-worker" {
+	if selected := prepare("records/records-worker"); selected != "records/receive\nrecords/records\nrecords/records-jobs\nrecords/records-reconcile\nrecords/records-worker" {
 		t.Fatalf("smoke requires exactly the owner's database commands: %s", selected)
 	}
 }

@@ -99,6 +99,9 @@ func (s Service) LoadWorkerCase(command string) (WorkerCase, error) {
 		if err := (Service{Name: s.Name, Kind: "worker", Features: c.Features}).Validate(); err != nil {
 			return WorkerCase{}, fmt.Errorf("%s: %w", file, err)
 		}
+		if c.Once && !slices.Equal(c.Features, []string{"inbox"}) {
+			return WorkerCase{}, fmt.Errorf("%s: only Inbox reconciliation runs once", file)
+		}
 	default:
 		return WorkerCase{}, fmt.Errorf("%s: expected ticker or durable mode", file)
 	}
@@ -169,6 +172,9 @@ func (s Service) Validate() error {
 	}
 	if s.Client != "" && (s.Kind != "api" || s.Client == s.Name || !validService(s.Client)) {
 		return errors.New("only APIs can select a distinct RPC peer")
+	}
+	if s.Kind == "worker" && s.Has("jobs") && s.Has("outbox") && !s.Has("inbox") {
+		return errors.New("local jobs and publication require separate commands, select --jobs and add a relay with --outbox")
 	}
 	for i, feature := range s.Features {
 		if slices.Contains(s.Features[:i], feature) {
