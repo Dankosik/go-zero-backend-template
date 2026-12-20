@@ -10,6 +10,8 @@ Allow one nested [tool module](../../dev/tools/go.mod). It contains declarations
 
 The demonstration must use the same generator and integration paths offered to adopters. A generated product must build and pass CI without shop data, a checkout of the source template or a running generator. Its own pinned tools run during verification of generated outputs. [ADR 009](009-repository.md) separates template adoption checks from product checks and preserves the distribution inventory for future upgrades.
 
+Isolated verification uses a private home and stops mise configuration discovery at the staging directory. A temporary directory inside another project can otherwise inherit tools missing from the product lock.
+
 Risk acceptance belongs to the product team. A shared tool manifest can have the same digest in both repositories, so copying an exception could accept a finding without product approval. Initialize new products with an empty, product-owned [exception policy](../../dev/templates/product-security.md#risk-acceptance) and record its delivered hash in `.foundation-files.json`. Changes to the exporter affect future exports only.
 
 Export uses Go and Git. Scope local generation to the tools each operation uses. Workers need Go, APIs add the checked goctl build, peer selection adds Buf and RPC generation requires the full set. Check the combined requirements before rendering and retain full validation for repository verification. If a generator starts using an unchecked tool, temporarily restore full validation before generation. Keep diagnostics separate from installation and restrict `doctor` to core, image and release.

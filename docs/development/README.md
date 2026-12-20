@@ -18,7 +18,7 @@ just tools
 just check
 ```
 
-See the [pins and generation policy](../../dev/README.md). Run commands from the module root. If unrelated global mise tools interfere with the lock, set `MISE_CONFIG_DIR` to an empty directory in your session before installing. Put the paths printed by `mise bin-paths` before system tools. Avoid running multiple generators against the same checkout.
+See the [pins and generation policy](../../dev/README.md). Run commands from the module root. If unrelated global mise tools interfere with the lock, set `MISE_CONFIG_DIR` to an empty directory in your session before installing. For settings inherited from a parent directory, set `MISE_CEILING_PATHS` to the absolute path of the project’s parent. Put the paths printed by `mise bin-paths` before system tools. Avoid running multiple generators against the same checkout.
 
 ## Create and extend a product
 

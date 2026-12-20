@@ -73,6 +73,8 @@ Update [mise.toml](../mise.toml), regenerate [mise.lock](../mise.lock) with `mis
 
 ### Updating the Go tools
 
+The [product check](product.sh) installs tools in a fresh home and sets `MISE_CEILING_PATHS` to the staging directory. To check isolation, run `just verify-product` with `TMPDIR` inside a directory containing an unrelated mise configuration. Keep the product lock unchanged.
+
 The only nested module is [dev/tools](tools). It has no Go source files. Run `go -C dev/tools list tool` to see the four commands. Use `go -C dev/tools get -tool PACKAGE@VERSION` for a reviewed update and `go -C dev/tools mod tidy` to refresh its [sums](tools/go.sum). Review the selected x/net and OpenTelemetry versions before committing. Keep go-licenses and Skopeo separate because of their build dependencies and Skopeo's build tags.
 
 Run `just tools`, `just audit-tools`, `just verify-tools` and `just check`. The installer stages each selection in a temporary GOBIN and [checks](generator/tools.go) the module-built binaries against the tool declarations, versions and sums before publication. Inspect `go version -m -json .tools/bin/goctl` and the plugin builds. A common Go directive can change compatibility settings and linked dependencies even when the command version stays fixed. Regenerate twice, check for drift and run full verification, including both module graphs, security and an independent product. To undo the module migration, revert both manifests, installation, verification, export and CI configuration together.

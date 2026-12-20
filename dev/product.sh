@@ -137,6 +137,7 @@ if [[ ${1:-} != --isolated ]]; then
   (
     cd "$stage"
     env -i HOME="$stage/home" TMPDIR="$stage/tmp" PATH="$stage/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+      MISE_CEILING_PATHS="$stage" \
       DOCKER_HOST="$socket" DOCKER_CONFIG="$stage/docker" GOENV=off GOWORK=off GOTOOLCHAIN=local \
       GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 REPO_GRYPE_SEED="${REPO_GRYPE_SEED:-}" \
       bash check.sh --isolated "$revision" "$source_root" "$scope"
