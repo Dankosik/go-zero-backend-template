@@ -91,7 +91,6 @@ func (s service) scaffold(p *plan) error {
 	case s.Kind == "worker":
 		return s.workers(p, s.Name)
 	case s.River():
-		s.Features = slices.DeleteFunc(slices.Clone(s.Features), func(key string) bool { return key == "idempotency" })
 		return s.workers(p, s.Name+"-worker")
 	}
 	return nil
@@ -153,13 +152,20 @@ func (s service) registry(p *plan, addition service) error {
 	if err != nil {
 		return err
 	}
-	if !db.River && !addition.River() {
+	if !db.River && !addition.River() && !s.River() {
 		return nil
 	}
 	dir := "services/" + s.Name + "/"
 	file := dir + "internal/jobregistry/registry.go"
 	layout := service{Module: s.Module, Service: profile.Service{Name: s.Name}}
-	previous := ""
+	include := func(feature string) error {
+		if layout.Has(feature) {
+			return fmt.Errorf("%s: duplicate %s worker, run replicas of one command", s.Name, feature)
+		}
+		layout.Features = append(layout.Features, feature)
+		return nil
+	}
+	required := slices.Clone(s.Features)
 	if db.River {
 		commands, err := os.ReadDir(dir + "cmd")
 		if err != nil {
@@ -174,32 +180,27 @@ func (s service) registry(p *plan, addition service) error {
 				return err
 			}
 			if slices.Contains(c.Features, "inbox") {
+				required = append(required, c.Features...)
 				continue
 			}
 			for _, feature := range c.Features {
-				if layout.Has(feature) {
-					return fmt.Errorf("%s: duplicate %s worker, run replicas of one command", s.Name, feature)
+				if err := include(feature); err != nil {
+					return err
 				}
-				layout.Features = append(layout.Features, feature)
 			}
 		}
 		if !layout.River() {
 			return fmt.Errorf("%s: River requires a jobs or publication worker", s.Name)
 		}
-		current, err := layout.template("registry.go")
-		if err != nil {
-			return err
-		}
-		previous = digest(current)
 	}
+	prior := layout
 	for _, feature := range []string{"jobs", "outbox"} {
 		if addition.Has(feature) {
-			if layout.Has(feature) {
-				return fmt.Errorf("%s: duplicate %s worker, run replicas of one command", s.Name, feature)
+			if err := include(feature); err != nil {
+				return err
 			}
-			layout.Features = append(layout.Features, feature)
 		}
-		if s.Has(feature) && !layout.Has(feature) {
+		if slices.Contains(required, feature) && !layout.Has(feature) {
 			return fmt.Errorf("%s: missing %s worker", s.Name, feature)
 		}
 	}
@@ -207,7 +208,17 @@ func (s service) registry(p *plan, addition service) error {
 	if err != nil {
 		return err
 	}
-	return p.add(file, data, previous)
+	if !db.River {
+		return p.add(file, data, "")
+	}
+	if !addition.River() {
+		return p.add(file, data, digest(data))
+	}
+	current, err := prior.template("registry.go")
+	if err != nil {
+		return err
+	}
+	return p.add(file, data, digest(current))
 }
 
 func previewWorker(changes []plannedWrite) error {

@@ -100,10 +100,12 @@ The primary kind is `api`, `rpc` or `worker`. Additional executable roles, such 
 | `--jetstream` | nats.go connection, deployment-owned stream and consumer setup with the NATS CLI. |
 | `--outbox` | Selects PostgreSQL, jobs and JetStream. API and RPC producers get a transactional enqueue helper. A separate `cmd/<name>-worker` hosts the relay. The author supplies the destination policy and recovery authorization. |
 | `--inbox` | Selects PostgreSQL and JetStream. Adds consumer ledger, payload digest, quarantine, durable pull and replay checks. |
-| `--jobs` | Selects PostgreSQL. Adds matching rivermigrate, typed workers, maintenance eligibility, budgets and recovery tests. |
+| `--jobs` | Selects PostgreSQL. Adds matching rivermigrate, typed work and a separate `cmd/<name>-jobs` for producers. A primary local worker keeps its own name. |
 | `--idempotency` | Selects PostgreSQL and supplies a receipt migration and key parser. The API author defines trusted scope, input equality, saved results and recovery. |
 | `--identity` | Verified principal, pre-read guard, operation policy hooks and a deterministic JWKS test fixture. |
 | `--observability` | Optional OTLP wiring and shared [diagnostic profile](../docs/technology.md#observability). |
+
+The [worker generator](generator/workers.go) resolves each owner's River executors from command cases. It checks the current `internal/jobregistry/registry.go` against those cases before changing the registry. Restore a missing registry from the reviewed revision. Keep callbacks in the editable commands. [Add the second queue](templates/product.md#add-publication-to-an-existing-jobs-worker) before enabling new writers.
 
 Include testkit as test-only support for selected capabilities. Share prerequisites once per owner. Report implied dependencies in the preview. Require an explicit selection of database ownership before introducing a persistent store. A configuration cannot be called complete until its generated project builds, starts, tests and shuts down.
 

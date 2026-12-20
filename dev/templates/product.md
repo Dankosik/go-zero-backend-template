@@ -69,6 +69,22 @@ Use one row at a time with an unused service name. The API still serves the samp
 
 To attach a command to an existing owner, use `just add-worker records poll` for a disposable ticker. For a durable consumer run `just add-worker records receive --preview --inbox`. Review the planned files, roles and smoke cases. Remove `--preview` to apply. A repeated identical selection preserves the edited files. A conflicting selection requires manual review. This operation adds commands and append-only migrations. It leaves the existing serving code and its resource requirements intact. Check `just list-targets --json` and review each new command, YAML, smoke case, database policy and SQL file.
 
+### Add publication to an existing jobs worker
+
+With Outbox installed, keep the edited `reminders` worker and add a separate publisher in the same service.
+
+```sh
+just add-worker reminders relay --preview --outbox
+just add-worker reminders relay --outbox
+just list-targets --json
+```
+
+In the reverse order, use `just add-worker reminders local --preview --jobs`, review the diff and repeat without `--preview`. Use a single command per queue and scale it with replicas. A worker cannot fetch both queues. An API, RPC service or Inbox subscriber selecting both gets two executors, `NAME-jobs` for local work and `NAME-worker` for publication. The subscriber itself only inserts follow-up work.
+
+Review the change to `services/NAME/internal/jobregistry/registry.go` and rebuild **both** commands. This generated file gives each leader the other queue's argument types for rescue. The local process uses only PostgreSQL. Give broker credentials to the relay and start it when JetStream is available. If an older product lacks the registry, compare a fresh scaffold with the edited commands and adopt the registry and its calls together before adding a queue. Split any combined executor first. Preserve callbacks and applied SQL.
+
+Deploy compatible readers on every replica before allowing inserts of a new kind. Keep aliases, decoders and matching retry settings for every version that can be retried or restored. Stop old replicas even if the table is empty. Before rollback stop incompatible writers, reconcile outstanding work and keep compatible workers running until the rollback version can handle all retained history.
+
 ### Wire and provision
 
 1. Review `services/NAME/postgres.json`. On a fresh database use [the PostgreSQL instructions](#select-postgresql), adding `-v roles=worker` for a worker-only owner or `-v roles=app,worker` for a producer and relay. Use the same values as the policy. Provide separate credentials for the migrator and each role. Apply `just migrate NAME` once per owner, verify grants, then grant CONNECT to each runtime role. The migration tool installs River only for owners selecting it. Keep applied SQL unchanged and append higher versions. For an existing database, provision only missing roles and privileges before applying the upgrade.
