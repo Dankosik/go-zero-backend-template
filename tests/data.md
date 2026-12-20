@@ -94,6 +94,8 @@ This record covers the local profile and temporary signing key. Require native L
 
 ## Recovery and evidence
 
+The minimal product builds two compatible stateless APIs. Swap only the second command's ID in `out/local/refs.json`, leaving both tags and image records intact. Require the driver to reject the swap before starting the isolated group. After smoke, the product test checks the selected reference against the recorded ID again. Release verification continues to use the admitted manifest digest.
+
 Both the stateless and data smoke runs require a local image record, the expected checkout and command tag, the observed ID, a non-root identity, and successful health and drain probes. A marked output fails the check. A failed smoke can still leave a built image. Only retire its tag after matching the checkout and rechecking the ID. If the record is unavailable, preserve the tag until you establish ownership. See [container recovery](../deploy/README.md#recovery) for a delayed Docker response.
 
 Use the [PostgreSQL procedure](../internal/platform/postgres/README.md) to investigate target refusals. A failed gate stops handoff. Preserve the last compatible application and data history. Recreate only the disposable test cluster. The [network owner](integration/cluster_test.go) outlives the stores. Cleanup removes containers by exact ID and checks the local image tag still refers to the built image. For interrupted runs verify the namespace and test mounts first.

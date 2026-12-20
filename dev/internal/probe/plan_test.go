@@ -121,20 +121,32 @@ func (c runtimeConfig) valid() bool {
 	return c.User == "65532:65532" && slices.Equal(c.Entrypoint, []string{"/app"}) && slices.Equal(c.Cmd, []string{"-f", configPath})
 }
 
-func resolve(t *testing.T, dir string, ref string, role target) process {
+type imageSet struct {
+	dir    string
+	refs   map[string]string
+	verify bool
+}
+
+func (s imageSet) resolve(t *testing.T, role target) process {
 	id := role.ID
+	ref := s.refs[id]
 	p := process{image: image{ID: id, Ref: ref}, Kind: role.Kind, Postgres: role.Postgres, Cache: role.Cache}
-	if dir != "" {
-		var record struct {
-			ID                string `json:"id"`
-			Digest            string `json:"digest"`
-			Manifest          string `json:"manifest"`
-			Repository        string `json:"repository"`
-			Config            string `json:"config"`
-			Platform          string `json:"platform"`
-			MigrationManifest string `json:"migration_manifest"`
-		}
-		require(t, json.Unmarshal(read(t, filepath.Join(dir, "images", id, "image.json")), &record))
+	var record struct {
+		ID                string `json:"id"`
+		ImageID           string `json:"image_id"`
+		Local             bool   `json:"local"`
+		Digest            string `json:"digest"`
+		Manifest          string `json:"manifest"`
+		Repository        string `json:"repository"`
+		Config            string `json:"config"`
+		Platform          string `json:"platform"`
+		MigrationManifest string `json:"migration_manifest"`
+	}
+	dir := filepath.Join(s.dir, "images", id)
+	if json.Unmarshal(read(t, filepath.Join(dir, "image.json")), &record) != nil {
+		t.Fatalf("%s invalid image record", id)
+	}
+	if s.verify {
 		if record.ID != id || record.Platform != "linux/amd64" || record.Repository == "" || strings.HasPrefix(ref, "-") ||
 			!validDigest.MatchString(record.Digest) || !validDigest.MatchString(record.Manifest) || !validDigest.MatchString(record.Config) ||
 			ref != record.Repository+"@"+record.Manifest {
@@ -146,27 +158,28 @@ func resolve(t *testing.T, dir string, ref string, role target) process {
 				t.Fatal("expected the packaged migration manifest digest")
 			}
 			p.MigrationManifest = record.MigrationManifest
-			p.Migration = filepath.Join(dir, "images", id, "migration")
+			p.Migration = filepath.Join(dir, "migration")
 		} else if record.MigrationManifest != "" {
 			t.Fatal("unexpected migration manifest on a command without PostgreSQL")
 		}
-	} else if !validDigest.MatchString(ref) {
-		t.Fatalf("%s requires a local image ID", id)
+	} else if !record.Local || record.ID != id || !validDigest.MatchString(ref) || ref != record.ImageID ||
+		!strings.HasPrefix(record.Repository, "local-") || !strings.HasSuffix(record.Repository, "/"+id) {
+		t.Fatalf("%s local image reference mismatch", id)
 	}
 	var img struct {
-		ID               string `json:"Id"`
-		Os, Architecture string
-		Config           runtimeConfig
-		RepoDigests      []string
+		ID                    string `json:"Id"`
+		Os, Architecture      string
+		Config                runtimeConfig
+		RepoDigests, RepoTags []string
 	}
 	require(t, json.Unmarshal([]byte(docker(t, "image", "inspect", "--format", "{{json .}}", ref)), &img))
 	p.ImageID, p.Platform = img.ID, img.Os+"/"+img.Architecture
 	if !img.Config.valid() || img.Os != "linux" || !validDigest.MatchString(img.ID) {
 		t.Fatalf("%s requires a non-root Linux image with the configured /app entrypoint and arguments", id)
 	}
-	if dir == "" {
-		if img.ID != ref {
-			t.Fatal("local image ID changed")
+	if !s.verify {
+		if img.ID != ref || p.Platform != record.Platform || !slices.Contains(img.RepoTags, record.Repository+":local") {
+			t.Fatalf("%s local image does not match the recorded tag and platform", id)
 		}
 	} else if p.Platform != "linux/amd64" || !slices.Contains(img.RepoDigests, ref) || img.ID != p.Config && !strings.HasSuffix(ref, "@"+img.ID) {
 		t.Fatalf("%s pulled image does not match manifest/config", id)
@@ -209,23 +222,19 @@ func TestContainers(t *testing.T) {
 	require(t, err)
 	t.Chdir(root)
 	action, arg := os.Getenv("SMOKE_ACTION"), os.Getenv("SMOKE_TARGET")
-	var dir string
+	images := imageSet{dir: "out/local", verify: action == "verify"}
 	var plan []byte
-	refsPath := "out/local/refs.json"
 	batch := action == "verify" || action == "runtime"
 	switch action {
 	case "verify", "runtime":
 		if !filepath.IsAbs(arg) {
 			t.Fatal("batch verification requires an absolute directory")
 		}
-		if action == "verify" {
-			dir = arg
-		}
-		refsPath = filepath.Join(arg, "refs.json")
+		images.dir = arg
 		plan = read(t, filepath.Join(arg, "plan.json"))
 	case "up", "probe", "down", "smoke":
 		if action == "down" && validID.MatchString(arg) {
-			interactive(t, root, target{ID: arg}, action, nil, nil)
+			interactive(t, root, target{ID: arg}, action, images, nil)
 			return
 		}
 		plan = []byte(run(t, exec.CommandContext(t.Context(), "go", "run", "./dev/repo", "list", "--json")))
@@ -246,9 +255,10 @@ func TestContainers(t *testing.T) {
 	if len(roles) == 0 {
 		t.Fatal("empty smoke plan")
 	}
-	var refs map[string]string
 	if action != "down" && action != "probe" {
-		require(t, json.Unmarshal(read(t, refsPath), &refs))
+		if json.Unmarshal(read(t, filepath.Join(images.dir, "refs.json")), &images.refs) != nil || images.refs == nil {
+			t.Fatal("invalid image references")
+		}
 	}
 	if !batch && !strings.Contains(arg, "/") {
 		arg += "/" + arg
@@ -262,26 +272,26 @@ func TestContainers(t *testing.T) {
 		}
 		t.Run(role.ID, func(t *testing.T) {
 			if action == "up" || action == "probe" || action == "down" {
-				interactive(t, root, role, action, refs, roles)
+				interactive(t, root, role, action, images, roles)
 				return
 			}
 			g := group{Owner: strings.ToLower(rand.Text())}
 			g.Project = "smoke-" + g.Owner
-			g.load(t, dir, refs, roles, role)
+			g.load(t, images, roles, role)
 			var result evidence
 			if t.Run("isolated", func(t *testing.T) {
 				t.Logf("%s owner %s", g.Project, g.Owner)
 				g.ensureUnused(t)
 				t.Cleanup(func() { g.cleanup(t) })
 				result = g.verify(t)
-			}) && dir != "" {
-				write(t, filepath.Join(dir, "images", role.ID, "smoke.json"), result)
+			}) && images.verify {
+				write(t, filepath.Join(images.dir, "images", role.ID, "smoke.json"), result)
 			}
 		})
 	}
 }
 
-func interactive(t *testing.T, root string, role target, action string, refs map[string]string, roles map[string]target) {
+func interactive(t *testing.T, root string, role target, action string, images imageSet, roles map[string]target) {
 	key := fmt.Sprintf("%x", sha256.Sum256([]byte(root+"\x00"+role.ID)))[:24]
 	g := group{Project: "local-" + key, Owner: strings.ToLower(rand.Text())}
 	state := filepath.Join("out", "local", "compose", key)
@@ -290,7 +300,7 @@ func interactive(t *testing.T, root string, role target, action string, refs map
 	require(t, os.Mkdir(lock, 0700))
 	t.Cleanup(func() { require(t, os.Remove(lock)) })
 	if action == "up" {
-		g.load(t, "", refs, roles, role)
+		g.load(t, images, roles, role)
 		if g.needsStores() {
 			t.Fatal("data commands use just smoke for disposable stores or just run with provisioned credentials")
 		}
@@ -298,14 +308,14 @@ func interactive(t *testing.T, root string, role target, action string, refs map
 	g.interactive(t, action, filepath.Join(state, "state.json"))
 }
 
-func (g *group) load(t *testing.T, dir string, refs map[string]string, roles map[string]target, role target) {
-	g.App = resolve(t, dir, refs[role.ID], role)
+func (g *group) load(t *testing.T, images imageSet, roles map[string]target, role target) {
+	g.App = images.resolve(t, role)
 	if len(role.Peers) == 1 {
 		id := role.Peers[0]
 		if role.Kind != "api" || roles[id].Kind != "rpc" {
 			t.Fatal("expected one RPC peer of an API")
 		}
-		peer := resolve(t, dir, refs[id], roles[id])
+		peer := images.resolve(t, roles[id])
 		if peer.Listen != g.App.Peer || peer.Platform != g.App.Platform {
 			t.Fatal("peer address or platform mismatch")
 		}

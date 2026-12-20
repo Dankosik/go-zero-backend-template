@@ -13,6 +13,8 @@ just smoke S/C
 
 `up` runs the selected process and its declared RPC peer, if any. It checks the actual operation before returning. Repeating `up` reuses a healthy group with identical image IDs and configuration hashes. A change replaces that group. `probe` tests the running group and `down` removes it. A disposable `smoke` run uses its own group and checks startup refusals, normal operation and termination.
 
+Before starting a group, `smoke`, `up` and the local runtime check match the selected command and any RPC peer in `refs.json` against their own `image.json` records. Docker must report the same ID, local tag and platform. On a mismatch, rebuild the affected command and its peer in the same checkout. Do not repair the records by editing IDs. The local checkout and daemon must be trusted.
+
 ## Data commands
 
 Use `just smoke S/C` after wiring a selected command. It builds the real non-root image and supplies short-lived test files under the configured `/run/` paths. The test only supports a local Docker socket and the documented loopback ports. No host database, cache, password or service identity participates. The service-owned probe must exercise an operation on a fresh installation. Provide any additional synthetic seed or access policy inside the isolated test boundary.
@@ -35,7 +37,7 @@ During drain the probe waits for a new TCP connection to be refused. A connectio
 
 ## Recovery
 
-The driver rejects a late container creation even when Docker eventually returns a valid ID. After the 20-second application limit or the two-minute store limit it allows up to 45 seconds for the Docker request to finish before checking the run's ownership labels. If the daemon remains stalled beyond that window, check for late containers when it recovers.
+For direct `docker create` and detached `docker run`, a late ID still fails the check. After the 20-second application limit or the two-minute store limit the driver allows up to 45 seconds for Docker to finish before checking the run's ownership labels. Stateless Compose startup has its own 30-second limit. If the daemon remains stalled, check for late containers when it recovers.
 
 Interactive state and its lock are under `out/local/compose/<key>/`. The key hashes the physical checkout path and command ID. If startup was interrupted, first verify no driver still holds the lock. Remove only that stale, empty `lock` directory. Run `bash dev/smoke.sh down S/C` with the exact ID even if the command has since been removed from the plan. Then run `just up S/C` again.
 

@@ -238,6 +238,10 @@ func (l *lab) built(t *testing.T, name string) string {
 			t.Error("could not retire owned image tag")
 		}
 	})
+	var refs map[string]string
+	if json.Unmarshal(read(t, l.product+"/out/local/refs.json"), &refs) != nil || refs[id] != image.ID {
+		t.Fatalf("%s local image reference mismatch", id)
+	}
 	if docker(t, "image", "inspect", "--format", "{{.Id}} {{.Config.User}}", tag) != image.ID+" 65532:65532" {
 		t.Fatal("expected non-root image at the built ID")
 	}
