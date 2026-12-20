@@ -160,16 +160,23 @@ func (l *lab) start(t *testing.T, uid, entry string, options []string, image str
 	return id
 }
 
+func waitOutput(ctx context.Context, id string) (string, []byte, error) {
+	status, err := exec.CommandContext(ctx, "docker", "wait", id).Output()
+	if err != nil {
+		return "", nil, err
+	}
+	logs, err := exec.CommandContext(ctx, "docker", "logs", id).CombinedOutput()
+	return strings.TrimSpace(string(status)), logs, err
+}
+
 func expectExit(t *testing.T, id string, code int) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-	result, err := exec.CommandContext(ctx, "docker", "wait", id).Output()
+	status, out, err := waitOutput(ctx, id)
 	check(t, err)
-	out, err := exec.CommandContext(ctx, "docker", "logs", id).CombinedOutput()
-	check(t, err)
-	if strings.TrimSpace(string(result)) != fmt.Sprint(code) {
-		t.Fatalf("expected exit %d, got %s", code, bytes.TrimSpace(result))
+	if status != fmt.Sprint(code) {
+		t.Fatalf("expected exit %d, got %s", code, status)
 	}
 	return strings.TrimSpace(string(out))
 }

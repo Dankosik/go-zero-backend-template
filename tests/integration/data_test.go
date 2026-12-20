@@ -169,8 +169,7 @@ func (l *lab) probe(t *testing.T, name string) {
 	t.Helper()
 	id := l.start(t, "65532:65532", "/case", []string{"--mount", bind(l.scratch+"/case", "/case"),
 		"--mount", bind(l.scratch+"/probe", "/run/probe")}, l.runtime, "-test.v", "-test.timeout=45s", "-test.run=^"+name+"$")
-	out := docker(t, "wait", id)
-	logs, err := exec.CommandContext(t.Context(), "docker", "logs", id).CombinedOutput()
+	out, logs, err := waitOutput(t.Context(), id)
 	check(t, err)
 	if out != "0" || bytes.Count(logs, []byte("=== RUN   "+name+"\n")) != 1 || bytes.Count(logs, []byte("--- PASS: "+name+" (")) != 1 ||
 		bytes.Contains(logs, []byte("--- SKIP:")) || !bytes.HasSuffix(bytes.TrimSpace(logs), []byte("PASS")) {
