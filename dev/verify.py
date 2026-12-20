@@ -179,6 +179,9 @@ def select_checks(fields, packages):
                                            (b":100644", b"100644", b"M")):
             return "full", "deletion, move or file mode change"
         path = os.fsdecode(filename)
+        if re.fullmatch(r"tests/adoption/testdata/([a-z][a-z0-9]*)/services/\1/migrations/[^/]+\.sql", path):
+            checks.add("data")
+            continue
         if data_input(path, old):
             return "full", "data runtime, distribution or verification input"
         if PROSE.fullmatch(path):
@@ -236,6 +239,8 @@ def select_checks(fields, packages):
         active.append(path)
     if not checks:
         return "docs", "documentation only"
+    if "data" in checks and len(checks) != 1:
+        return "full", "fixture SQL combined with executable changes"
     if "runtime" in checks and checks - {"runtime", "worker"}:
         checks.remove("runtime")
         checks.add("images")
@@ -421,13 +426,13 @@ def record_tests(mode, stage):
             "TestNewClientRequiresExternalCAAndSingleLinePassword"))
     focused = stage.split("+")
     require(stage in ("plain", "source") or set(focused) <= {
-        "service", "race", "contracts", "adoption", "export", "images", "worker", "dependencies"
+        "service", "race", "contracts", "adoption", "export", "images", "worker"
     }, "Unknown test stage")
     suites = {"race": (["-race", "./..."], required)} if stage == "source" else {
         "ordinary": (["./..."], required)}
     if "race" in focused:
         suites["race"] = (["-race", "./..."], required)
-    if mode == "template" and stage != "plain":
+    if mode == "template" and stage not in ("plain", "service"):
         names = Path("dev/policy/contract-tests.txt").read_text().splitlines()
         require(bool(names), "No contract tests required")
         suites["contract" if "race" in suites else "process"] = (["-tags", "foundation", "./tests/contract"], {

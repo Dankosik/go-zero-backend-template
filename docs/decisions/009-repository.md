@@ -4,6 +4,10 @@
 
 ## Decision
 
+**Concurrent integration amendment, 20 December 2026.** A maintainer serializes updates to reviewed heads against the live base ref. A PR's recorded base can lag the branch after another merge. Keep current green heads moving and set aside conflicting or changed revisions. The [queue procedure](../../.github/workflows/README.md#merging-several-reviews) covers dependencies and recovery.
+
+Prose uses a locked minimal install. Test-only service edits without concurrency signals keep ordinary named tests and package checks. Isolated fixture SQL keeps history, lint and real data tests. Mixed SQL and executable changes retain full verification. A separate coalesced build on main covers the range since its own last success. Every integrity range, nightly baseline and candidate remains independent. Restore the previous planner, driver and workflow together if selection misses a defect. Revert the maintainer command separately if queue behavior regresses.
+
 **Data verification amendment.** Changes to the [data paths](../../.github/workflows/README.md#profiles) require a full run, even when mixed with stateless inputs or removing a store. Exercise data commands on a private loopback with fresh credentials and disposable volumes. The [migration handoff](011-postgres.md) binds the scan, notices, job and actual SQL to the tested application. Keep ordinary Go tests independent of Docker.
 
 **Focused verification amendment, 16 December 2026.** Combine checks for changed behavior on a single PR runner. Test active handwritten files in known service packages, independent of mandatory regression names. Preserve independent offline consumption on changes to shipped code. Reserve recursive product bootstrap and transfer rehearsal for complete checks. Generated repositories keep full PR verification. The [profile table](../../.github/workflows/README.md#profiles) owns current selection and rollback.
