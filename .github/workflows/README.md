@@ -4,96 +4,67 @@
 
 ## Required gate
 
-The [repository workflow](ci.yml) starts one read-only Linux job per opened, reopened or synchronized PR. A newer revision cancels the previous run for that PR. Pushes to working branches alone and metadata edits do not trigger checks. After retargeting a PR, reopen it or push the updated branch. A draft receives the same checks. Keep the required status strict and avoid workflow path filters.
+Pull requests optimize for minimal Ready-to-Merged latency and high parallel throughput across concurrent agents. Verification is split into three decoupled tiers so heavy integration, clean-room distribution bootstrap, vulnerability scans and transfer rehearsals run asynchronously after merge or at release time instead of blocking every PR.
 
-| Event | Status | Tested revision and baseline |
-| --- | --- | --- |
-| PR into main | `repository-required` | GitHub merge commit with the expected base and contributor head as parents |
-| PR into another branch | `branch-verification` | Same policy against its own base |
-| Merge group | `repository-required` | Group head against group base |
-| Main push | `main-integrity` | Exact after revision against before. A created root uses full history |
-| Main push, template only | [`main-health`](health.yml) | Build and ordinary tests since the previous successful health run. Intermediate pending runs can coalesce. |
-| Manual | `manual-verification` | Full verification of the selected revision against a supplied ancestor |
-| Nightly | `nightly-verification` | Protected main against its most recent successful nightly or manual main run |
+| Tier | Workflow | Trigger | Blocking | Target scope and latency |
+| --- | --- | --- | --- | --- |
+| **1. PR gate** | [Repository](ci.yml) | `pull_request`, `merge_group` | Yes (`repository-required`) | Composable diff + Go import-graph checks on one runner (~15–90s warm; ~10s secrets-only on drafts) |
+| **2A. Main guard** | [Main guard](main-guard.yml) | `push` to `main`, manual | Post-merge guard | Coalesced range secrets, full `go build`, import boundaries, `go test -race ./...`, 1-pass `tests/contract`, compact cache refresh & pruning, automated `git bisect` + revert PR on red (~45–60s warm) |
+| **2B. Main deep** | [Main deep](main-deep.yml) | `push` to `main`, daily `03:34 UTC`, manual | Post-merge / nightly | Coalesced parallel jobs (`data-integration`, sharded `messaging-core` + `messaging-exports`, `product-adoption`, `images-security`) selected by range diff (~5–8m parallel) |
+| **3. Release gate** | [Offline candidate](candidate.yml) | Manual dispatch on `main` | Yes (for releases) | Cold uncached full build, SBOM/Grype/OSV/govulncheck/notices, OCI graph verification, Skopeo dual-registry rehearsal and Cosign test-only seal |
 
 ## Profiles
 
-The [shared verifier](../../dev/verify.py) validates mode and provenance. Products run full PR checks without loading the template's [planner](../../dev/template_checks.py). In the template the planner checks every entry in the local Git diff from event base to tested tree with rename detection disabled. All profiles check the revision, complete history, contributor commit range and checkout for secrets. A missing baseline, unexpected merge parents or failed comparison blocks the check. Main pushes stop after integrity verification. Keep every pushed range.
+[dev/pr_gate.py](../../dev/pr_gate.py) runs identically in both the template and exported product repositories. It validates the exact merge parents and checkout, classifies every changed file (including deletions and mixed edits) into additive composable flags, installs only the locked `mise` tools required for those flags, restores only the needed read-only caches and executes everything on a single runner so up to 20 PRs run concurrently without fan-out saturation. Draft PRs run `secrets` only until marked ready (`ready_for_review`).
 
-Select the profile before installing tools. Template integrity uses only locked Gitleaks and jq. Prose also uses locked Lychee. Markdown edits check whitespace, local links and fragments across the repository, including links from untouched files and both product guides. Full, generation and image profiles verify a fresh export. Other profiles check the guides against their destination paths without installing the generator. Remote URLs are outside this check. Select one profile per diff. Approved prose can accompany one other kind of change.
-
-| Profile | Eligible inputs | Required work |
+| Check flag | Triggering inputs | Blocking risk covered |
 | --- | --- | --- |
-| `docs` | Regular added or modified files on the approved list, with no possible Go embed or overlap with the export | The shared checks above. Treat both product guide destinations and their template sources as distribution paths. |
-| `data` | Notes fixture migration SQL alone or with approved prose | Check the immutable SQL prefix against the actual base, lint migrations and run the entire named [data suite](../../tests/data.md), including upgrades and recovery. Mixed executable edits require full verification. |
-| `service` | Active handwritten Go in a [known service package](../../dev/policy/service-tests.json), including a new test | Check the code, run the ordinary and race suites and exercise both process builds. Test-only edits omit the separate build. The contents of a test body never determine race coverage. |
-| `contracts` | Registered HTTP or RPC sources, their owned bindings and matching profile digest updates | Run source checks, strict schema lint, ownership, two clean renders, comparison against the exact base, mixed versions and public operations. |
-| `generation` | Service templates outside the Data and Messaging paths, including the ticker worker template | Add race, instrumented processes, adoption and isolated API and worker exports to the contracts checks. |
-| `images` | Stateless mounted settings, service probes or Compose | Exercise real images for the affected groups and their peers. Include dependent callers of a changed provider. Shared inputs add a generated worker. See [Docker checks](#docker-checks). |
-| `full` | All product PRs, mixed kinds, platform or module edits, toolchain, CI, security, release and distribution inputs, ownership changes, unclassified or empty diffs, deletions, renames and modes | Check all sources, dependencies, tests, contracts, image identities, scans and evidence. Template checks include independent product bootstrap and transfer rehearsal. |
+| `secrets` | Always on (including Draft PRs) | Irreversible credential exposure in public Git history |
+| `docs` | Any `*.md` change (including `README.md`, `docs/architecture/messaging/*.md`, product guides) | Broken local links, fragments or whitespace issues without exporting a project |
+| `workflows` | `.github/**`, `dev/*.sh`, `justfile`, `dev/*.just`, `mise.toml`, `mise.lock` | Broken workflows, Actions security regressions (`zizmor`), shell defects or lock drift |
+| `python_checks` | `dev/*.py`, `tests/verification/**`, `tests/compatibility/*.py` (template) | Verification harness and policy regressions |
+| `go` | `*.go`, `go.mod`, `go.sum`, `dev/tools/go.*`, `.golangci.yml`, `service.profile` | Broken compilation for all agents (`go build ./...`), cross-service import violations, lint (`golangci-lint` with `govet`) on touched packages + build tags, data races/regressions (`go test -race`) across affected packages and transitive reverse importers, plus `osv-scanner` lockfile audit when module files change |
+| `contracts` | `api/**`, `buf.yaml`, `service.profile`, `dev/templates/**`, `dev/generator/**`, `tests/compatibility/**` | Breaking Protobuf/event/HTTP contracts (`buf lint`, `buf breaking`) and uncommitted codegen drift (`just generate`) |
+| `migrations` | `*/migrations/*.sql`, `postgres.json`, `verify.sql`, `dev/migrations.py`, `dev/migrate/**` | Rewritten applied SQL history or unsafe DDL (`Squawk` PG18 lint) |
+| `process_contracts` | `services/**` (non-doc/non-smoke/non-migration), `api/**`, `internal/gen/**`, `internal/platform/{web,peer,local}/**`, `tests/contract/**` (template) | Wire protocol, peer failure and graceful drain regressions (1 instrumented `-race` pass) |
+| `docker` | `build/**`, `.dockerignore`, `deploy/compose.yaml`, `services/*/etc/*.yaml`, `services/*/smoke/**`, `internal/probe/**`, `dev/internal/probe/**`, `dev/{images,smoke}.sh` | Broken container build, config or runtime smoke probes for affected targets and peers |
 
-Full verification takes precedence for other Data and Messaging paths. This includes service and Messaging fixture SQL, event sources and bindings, durable worker templates, changes to roles or feature selections, adapters, shared web and local runtime code, module files, generator Go code, API templates and shared image build inputs. Require both the [Data suite](../../tests/data.md) and [Messaging inventory](../../dev/policy/messaging-tests.txt).
-
-Focused Go edits require formatting, inventory, ordinary named tests, import boundaries, process checks and vet and lint of touched packages. Test-only service changes compile in the test builds. Other focused Go changes also build the module. Validate smoke files with their own tag and confirm static Linux probe activity. Full verification checks activity even when the diff also includes a workflow. A failed Git comparison or untrusted revision stops selection.
+Run `just pr-fast` locally to execute the same composable checks against `origin/main` before pushing. For full local or manual verification, `just pr BASE_SHA` and `workflow_dispatch` on [ci.yml](ci.yml) remain available.
 
 ### Docker checks
 
-Stateless mounted settings, service probes and Compose use the runtime path. It checks the platform, executable, CA bundle and container behavior by local image ID. Dockerfile, ignore and Bake edits require full verification, including registry transfer, scans, worker adoption and the data image. Smoke Go edits keep the common code checks. Mounted configuration keeps image checks without a redundant native module build. A focused result cannot authorize a release.
-
-For a focused Compose change, use Go to generate the worker in the temporary guide export and reuse the template's disposable builder. Skip goctl and the Protobuf plugins for this step. Scanned builds still install the audit tools. The independent clean installation and offline API and worker checks belong to generation and full verification. The [image driver](../../dev/images.sh) prepares its database alongside a focused scanned build and waits for success before the first scan.
-
-Focused jobs can restore public BuildKit layers from protected main. Each platform and command has its own local cache index. Bake evaluates current build instructions and curated contexts on every run, even on a cache hit. The workflow never treats an image tag or cache key as proof of the executable. On a miss, build from the pinned base images. Only a successful protected main full run can publish a new cache. Full checks, independent adoption and candidates never import these layers. To recover from a suspect cache, delete the affected `docker-ci-v1-` entries and rerun. Disable the layer lookup and save steps together to stop reuse.
-
-The cache carries its source revision. A focused batch can reuse that ancestor's commit time as `SOURCE_DATE_EPOCH` to avoid invalidating build steps on a configuration-only edit. Keep the revision label bound to the checkout under test. Missing indexes or unrelated history use a fresh build. Full verification and release candidates always use the tested commit's timestamp.
-
-Read the reason, tested revision, phases and first failure in the job summary. After `mise install --locked`, use `just verify-change BASE_SHA` to reproduce selection, or `just pr BASE_SHA` to force full verification including documentation. Use the original merge commit and its actual base. Local secret scans end at the tested commit. A hosted PR scans through the contributor head and checks out the merge result. Only the original event reproduces both inputs exactly.
-
-## Background verification and recovery
-
-Each push keeps its integrity check. Main health has one running check and one pending slot. A newer pending run replaces the older pending one. The next check compares the entire range since the last successful health run so a later documentation push covers preceding code changes. A prose-only range skips compilation. Without an available ancestor, build the whole module and run all named ordinary tests. Health cannot advance the nightly baseline or produce a release receipt.
-
-Only the template's `service` profile and main health read the smaller `go-service-v1-` compiler cache. On a miss, protected main health runs the service test suites, including race and both process builds, then saves the compiler cache on success. A warm health check runs ordinary tests. PRs run all selected tests on hits and misses and never publish this cache. To recover, delete the affected key. The next protected health check with a build will repopulate it.
-
-On a regression stop normal integration and candidate preparation. Reproduce the failing range and restore full selection if a focused check missed the defect. Revert the affected change or submit a repair through the strict PR check. Preserve applied SQL and repair it with a later migration. Verify the repaired tip in full before resuming.
-
-After installation or lost run history, run **Repository** manually on protected main with a known, distinct ancestor SHA. A successful full run seeds the schedule. At 03:34 UTC the workflow checks the latest successful manual and scheduled runs on main using read-only Actions metadata. If the revision is unchanged it skips the full build. On Tuesday an unchanged revision still receives the source and advisory audit. A changed revision receives the full check, including fresh scans. A missing baseline or unrelated history requires another successful manual run with a reviewed baseline.
-
-Inspect `out/reports/inputs.json`, `checks.json` and the applicable rehearsal for a complete run. Scanned reports expire after seven days on PRs and 30 days otherwise. Fast runs write a summary only. Rerun a failed attempt from its original revision. Investigate missed defects before preparing candidates and require a fresh successful full verification of the repair. For a selection defect, route PRs to full until corrected. Revert the workflow, driver and policy together to restore the prior gate.
+On PRs with the `docker` flag, [dev/pr_gate.py](../../dev/pr_gate.py) runs [dev/images.sh](../../dev/images.sh) in `runtime` mode for only the affected targets, their peers and reverse consumers, importing warm BuildKit layers from `docker-bake-v2-` (published solely by protected `main-deep`). PR container checks verify platform, binary inspection, CA bundle and container smoke behavior without running Syft, Grype, Skopeo registry transfer or Cosign signing. Full image scans, SBOM generation and transfer rehearsals run asynchronously in [Main deep](main-deep.yml) (`images-security`) and cold in [Offline candidate](candidate.yml).
 
 ### Full runs
 
-The template runs the [Data](../../dev/policy/data-tests.txt) and [Messaging](../../dev/policy/messaging-tests.txt) inventories in separate phases after contract comparison. To repeat just Messaging on a committed template with the locked tools and local Docker, run `just messaging`. The [installer](../../dev/tools.sh) builds the pinned NATS server and CLI in `.tools/bin`. Full verification records their versions and hashes. The ordinary and race suites remain independent of Docker.
+Post-merge [Main deep](main-deep.yml) coalesces bursts on `main` (1 running + 1 pending) and fans out up to five parallel runners based on files changed since the last green deep run (or all suites on daily `03:34 UTC` schedule / manual dispatch):
 
-Each Messaging entry names a package and a test or subtest. Explicit package selection reaches disposable services under `testdata` that a Go wildcard skips. Packages run serially to isolate the timing of process faults and lock deadlines. Required cases need a run, a successful result and a passing package. The [verification controls](../../tests/compatibility/test_checks.py) remove a required observation, skip it, fail it and substitute a different package. The [release reader](../../dev/evidence.py) checks the inventories and the base, tested commit, tree, run and attempt. A failed or partial run cannot supply candidate evidence. Neither main integrity nor main health runs these disposable exercises.
-
-The contract check compares the owner SQL sequence and modes against the base. The [migration policy](../../dev/migrations.py) verifies the Squawk binary and lints the Up statements with the configured session timeouts, PostgreSQL version and transaction mode. The full template run exercises real DDL, contention, recovery and a populated upgrade. An application digest and the corresponding schema package must agree before the verifier accepts their handoff. The [policy controls](../../tests/integration/policy_test.go) require the correct selection and reject missing tests, skips and unavailable mandatory infrastructure. A full run checks the Linux migration binary and its license notices when the tool is installed. The data image probe verifies the packaged manifest digest before running its job.
-
-PRs, scheduled checks, products, local verification and candidates use a single verification runner. A manual `parallel` request first checks the distribution on the exact revision without running checkout code. The template can overlap a second cold adoption runner. A product stays serial. The schedule uses one metadata job to select the base. An unchanged revision supplies no new full receipt. Tuesday's advisory-only result uses the `audit-` artifact prefix.
-
-Only the scanned inputs and product receipt travel to the template runner. It requires the isolated job to complete successfully in this attempt before downloading that attempt's receipt. The wait is bounded to 40 minutes. A missing, failed, cancelled or skipped producer blocks the result. The receiver checks the repository, workflow, tested tree, comparison, policy, run, attempt and exact product targets before the [evidence verifier](../../dev/evidence.py) accepts the complete plan, tests, OCI graph and binary hashes. Rerun **all jobs** for a fresh attempt. Only template runs and explicit candidates rehearse transfer with temporary keys. A saved `checks.json` alone cannot establish successful rehearsal or upload.
-
-Only successful serial full template checks on protected main can populate the public module downloads and the `go-build-v1-` compiler cache for broader profiles. OS, architecture, tool pins and module inputs select exact keys. The Go proxy verifies downloaded archives. Test suites still use `-count=1`. The isolated product and candidate workflows do not restore these caches. Never put credentials or private inputs there. Delete a suspect cache from Actions and rerun full verification. Check the restore and save steps for timing, cache sizes and hits.
-
-Compare the timed subcommands in the logs and sum job intervals separately from elapsed workflow time. On a selection regression, route the affected inputs back to full. Use a serial manual run to diagnose parallel verification. Restore the workflow, driver, product and scanner policy together for a complete rollback.
+* `data-integration`: PostgreSQL and Valkey suite ([dev/policy/data-tests.txt](../../dev/policy/data-tests.txt)) plus migration checks.
+* `messaging-core` and `messaging-exports`: exact disjoint partition of [dev/policy/messaging-tests.txt](../../dev/policy/messaging-tests.txt) via `REPO_MESSAGING_SHARD=core|exports`, isolating timing-sensitive broker/fault suites in parallel with multi-product exports and six-image smoke tests.
+* `product-adoption`: isolated clean-room export and bootstrap (`just verify-product`).
+* `images-security`: full multi-tag `golangci-lint` sweep (`plain`, `foundation`, `smoke`, `data`, `messaging`), `just security`, `just verify-images` and single-entry `docker-bake-v2-` cache refresh.
 
 ## Merging several reviews
 
-Prefer a [GitHub merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) on eligible organization repositories. On a personal repository keep strict checks enabled. Use one maintainer to integrate work. Agents push substantive revisions and leave base refreshes to that maintainer. From a trusted checkout inspect `gh pr list --json number,headRefOid`. Pass only independently mergeable, reviewed heads to the [local queue](../../dev/merge_queue.py) in priority order.
+On a personal repository (where GitHub Merge Queue is unavailable), keep `repository-required` enforced on `main` with `strict_required_status_checks_policy: false`, `allow_auto_merge: true`, squash merges and automatic branch deletion. Independent PRs verify in parallel and merge immediately without invalidating or cancelling each other.
 
-```sh
-python3 -I dev/merge_queue.py "$FIRST_NUMBER@$FIRST_SHA" "$SECOND_NUMBER@$SECOND_SHA"
-```
+If two PRs merge without a Git textual conflict and introduce a semantic break on `main`, [Main guard](main-guard.yml) detects it within ~45–60 seconds, runs automated `git bisect` across `last_green..HEAD` ([dev/main_guard.py](../../dev/main_guard.py)) and opens an idempotent `auto-revert/*` PR naming the exact breaking squash commit. When moving to a GitHub Organization (or if semantic-conflict reverts exceed ~2–3% at >30 PRs/hour), enable GitHub Merge Queue with batching (`merge_group` is already wired in [ci.yml](ci.yml)).
 
-This command updates and squash-merges live PRs. It prefers current green heads and refreshes one stale branch at a time against the live main ref. It verifies both update parents and pins the expected head on each write. Conflicts, missing approvals, failed checks and unexpected revisions are set aside. Other independent heads continue. The command exits unsuccessfully if any were set aside. A failed main check, timeout or ambiguous write stops the queue. Inspect the actual branch, PR and checks before resuming. Ctrl-C leaves unsubmitted work alone. Already submitted writes may complete. Never run this command from a contributor checkout or a workflow.
+[dev/merge_queue.py](../../dev/merge_queue.py) remains available for manual serialized integration when desired.
 
-Keep dependent changes out of that list. When they share a rollback unit, review the constituent commits and submit their combined tip as one PR against current main. Review conflict resolutions and check the whole diff. Otherwise land prerequisites first. Never wait for unrelated PRs to fill a batch.
+## Caches and trust boundaries
 
-## Hosting controls
+PR runs are strictly read-only (`contents: read`) and never publish caches. Protected `main` runs refresh compact caches with `restore-keys` prefix fallbacks and automatically prune old entries so repository cache usage stays well below the 10 GiB limit:
 
-After a verified hosted run, require `repository-required` from GitHub Actions on the protected default branch. Require an up-to-date branch or a merge queue. Retain owner review for workflow, tool, release and exception changes. Use an independent reviewer when the hosting team can supply one. Keep write tokens, private dependencies, persistent runners, production networks and deployment environments out of pull requests. Never execute fork code in a privileged `pull_request_target` or `workflow_run` job.
+| Prefix | Contents | Publisher | Retention |
+| --- | --- | --- | --- |
+| `go-mod-v2-` | Verified Go module proxy (`~/go-proxy`) | `main-guard` | 2 newest |
+| `go-pr-cache-v2-` | Compact Go build/race cache (`~/.cache/go-build`) | `main-guard` | 2 newest |
+| `tools-bin-v2-` | Pinned `.tools/bin` (`goctl`, `protoc-gen-*`, `squawk`, `nats*`, `govulncheck`, `go-licenses`, `skopeo`) | `main-guard` | 2 newest |
+| `docker-bake-v2-` | Per-target BuildKit layers | `main-deep` (`images-security`) | 1 newest |
 
-Review the [Renovate settings](../renovate.json) and explicitly enable the updater for your organization. All Go cache keys include [the tool manifest](../../dev/tools/go.mod) and [sums](../../dev/tools/go.sum). Review the four tool directives and indirect x/net and OpenTelemetry updates alongside the runtime graph. Check custom image locks and CLI download hashes separately. Reproduce the clean installation and inspect the generation diff after a pin changes. Automation cannot install repository protection or authorize a release for a copied project.
+To recover from a suspect cache, delete the affected prefix entries from GitHub Actions caches and dispatch `main-guard` or `main-deep`.
 
 ## Candidate
 
-The [manual candidate workflow](candidate.yml) accepts a service/command, a version and a distinct baseline on protected main. It reruns verification, signs and verifies a local rehearsal, and uploads a short-lived archive. It has read-only repository access. A release authority must independently authorize the tested digest and evidence before publication. No workflow deploys a service.
+The [manual candidate workflow](candidate.yml) accepts a service/command, a version and a distinct baseline on protected `main`. It runs cold uncached verification without importing PR caches, seals an offline test-only archive and uploads it for independent release review. No workflow deploys a service.

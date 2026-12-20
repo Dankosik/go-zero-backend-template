@@ -173,7 +173,7 @@ var projectAssets = []string{
 	"build/Dockerfile", "build/docker-bake.hcl", "build/images.lock.json", "build/evidence.schema.json", "build/README.md",
 	"deploy/compose.yaml", "deploy/README.md", "docs/operations/release.md",
 	"dev/ci.sh", "dev/images.sh", "dev/smoke.sh", "dev/tools.sh",
-	"dev/verify.py", "dev/evidence.py", "dev/security.py", "dev/contracts.py",
+	"dev/verify.py", "dev/pr_gate.py", "dev/evidence.py", "dev/security.py", "dev/contracts.py",
 	"dev/generator/workers.go",
 	"dev/generator/main.go", "dev/generator/tools.go", "dev/generator/render.go", "dev/generator/boundaries.go", "dev/generator/publish.go",
 	"dev/generator/boundaries_test.go", "dev/generator/publish_test.go",

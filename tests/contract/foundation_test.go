@@ -26,6 +26,7 @@ const (
 
 func TestFoundation(t *testing.T) {
 	t.Run("standalone", func(t *testing.T) {
+		t.Parallel()
 		bin := build(t, "standalone")
 		addr := address(t)
 		start(t, bin, addr, "")
@@ -34,6 +35,7 @@ func TestFoundation(t *testing.T) {
 	})
 	rates := build(t, "rates")
 	t.Run("rates", func(t *testing.T) {
+		t.Parallel()
 		addr := address(t)
 		start(t, rates, addr, "")
 		checkRPC(t, addr)
@@ -91,6 +93,7 @@ func TestFoundation(t *testing.T) {
 				t.Error("Quotes and Rates reused the same span")
 			}
 		})
+		t.Parallel()
 		t.Run("controlledPeer", func(t *testing.T) { checkPeer(t, quotes) })
 	})
 }

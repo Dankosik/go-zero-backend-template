@@ -493,7 +493,7 @@ func checkInventory(t *testing.T, files map[string]string) {
 	}
 	for _, name := range []string{
 		"LICENSE", "README.md", "SECURITY.md", ".github/workflows/ci.yml", ".github/workflows/candidate.yml",
-		"build/Dockerfile", "build/docker-bake.hcl", "dev/verify.py", "mise.lock", "dev/repo/cli_test.go",
+		"build/Dockerfile", "build/docker-bake.hcl", "dev/verify.py", "dev/pr_gate.py", "mise.lock", "dev/repo/cli_test.go",
 		"dev/tools/go.mod", "dev/tools/go.sum", "dev/generator/tools.go",
 		"dev/generator/boundaries_test.go", "dev/generator/publish_test.go", "dev/internal/profile/profile.go",
 		"dev/internal/probe/compose_test.go", "dev/internal/probe/plan_test.go", "dev/internal/probe/runtime_test.go",
@@ -509,7 +509,8 @@ func checkInventory(t *testing.T, files map[string]string) {
 		"dev/generator/project.go", "dev/generator/project_test.go",
 		"dev/tools/goctl/go.mod.in", "dev/tools/goctl/go.sum.in",
 		"dev/templates/product.md", "dev/templates/product-security.md", "dev/template.just",
-		"dev/product.sh", "dev/template_checks.py", "dev/policy/service-tests.json", "dev/policy/contract-tests.txt",
+		"dev/product.sh", "dev/template_checks.py", "dev/main_guard.py", "dev/policy/service-tests.json", "dev/policy/contract-tests.txt",
+		".github/workflows/main-guard.yml", ".github/workflows/main-deep.yml",
 		"dev/migrate/main.go", "dev/postgres.just", "dev/migrations.py", "deploy/postgres.sql", "internal/platform/postgres/pool.go",
 		"internal/platform/redis/client.go", "deploy/valkey.conf",
 	} {

@@ -142,6 +142,11 @@ down TARGET="":
 verify-images:
     bash dev/ci.sh images
 
+# Run the fast composable PR checks locally against BASE (supports dirty working trees).
+[group("verification")]
+pr-fast BASE="origin/main":
+    python3 -IB dev/pr_gate.py run --allow-dirty "$1"
+
 # Select the PR checks for the current clean HEAD.
 [group("verification")]
 verify-change BASE:

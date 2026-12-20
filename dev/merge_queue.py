@@ -69,7 +69,7 @@ def drain(heads):
                     continue
                 runs = read("api", REPO + f"/commits/{base}/check-runs?per_page=100")["check_runs"]
                 for run in runs:
-                    if (run["name"] in ("main-integrity", "main-health") and run["app"]["id"] == 15368
+                    if (run["name"] in ("main-guard", "main-integrity", "main-health") and run["app"]["id"] == 15368
                             and run["conclusion"] in ("failure", "timed_out", "action_required")):
                         sys.exit(f"Repair {run['name']} on {base} before integrating more work")
                 subprocess.run(["gh", "pr", "merge", number, "--squash",

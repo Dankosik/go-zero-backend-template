@@ -527,9 +527,9 @@ def image(report, folder, scratch, reference):
 def main(action, *args):
     os.umask(0o077)
     os.environ.update(GOENV="off", GOWORK="off", GOTOOLCHAIN="local", GOFLAGS="")
-    require((action in ("source", "reports", "checkout", "database") and len(args) == 1) or
+    require((action in ("source", "reports", "checkout", "database", "lockfiles") and len(args) == 1) or
             (action in ("source-after-checkout", "image") and len(args) == 2),
-            "expected source, reports, checkout or image REF")
+            "expected source, reports, checkout, database, lockfiles or image REF")
     folder = Path(args[-1])
     require(folder.is_absolute() and folder.is_dir(), "expected an absolute report directory")
     for key in list(os.environ):
@@ -550,6 +550,22 @@ def main(action, *args):
         signal.signal(signal.SIGTERM, signal.default_int_handler)
         (scratch / "scanner.yaml").write_text("{}\n")
         grype_database(scratch)
+        return
+    if action == "lockfiles":
+        require(output("osv-scanner", "--version").splitlines()[0] ==
+                "osv-scanner version: " + pins["osv-scanner"], "unexpected OSV scanner")
+        tested = output("git", "rev-parse", "HEAD")
+        policy = command("git", "cat-file", "blob", f"{tested}:{POLICY}").stdout
+        require(policy == POLICY.read_bytes(), "exception file differs from the tested commit")
+        report = dict(policy=exceptions(policy), findings=[], tested=tested,
+                      versions={"osv-scanner": pins["osv-scanner"]})
+        osv(report, scratch)
+        blocked = [f for f in report["findings"] if f["decision"] == "block"]
+        report.pop("policy")
+        report.update(policy="sha256:" + hashlib.sha256(policy).hexdigest(),
+                      status="blocked" if blocked else "pass")
+        write(folder / "lockfiles.json", report)
+        require(not blocked, f"{len(blocked)} unresolved lockfile findings, review lockfiles.json")
         return
     tested = output("git", "rev-parse", "HEAD")
     policy = command("git", "cat-file", "blob", f"{tested}:{POLICY}").stdout
