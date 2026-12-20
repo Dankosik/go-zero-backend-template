@@ -6,12 +6,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 
 	"example.com/backend/internal/platform/event"
+	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/outbox"
 	"example.com/backend/internal/platform/outbox/relay"
 )
@@ -101,5 +103,23 @@ func TestRelayRefusesUnconfirmedOrUnauthorizedPublication(t *testing.T) {
 				t.Fatalf("got %v after %d sends", err, sends)
 			}
 		})
+	}
+}
+
+func TestIncompleteRelayRefusedBeforeStartup(t *testing.T) {
+	pool, err := pgxpool.New(t.Context(), "postgres://127.0.0.1:1/orders?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.Close()
+	for _, worker := range []*relay.Worker{
+		{Authorize: func(context.Context, int64, outbox.PublishEventV1) error { return nil }},
+		{Publish: func(context.Context, string, *nats.Msg) (*jetstream.PubAck, error) { return nil, nil }},
+	} {
+		registry := jobs.NewRegistry()
+		jobs.Register(registry, outbox.Queue, 1, worker)
+		if err := jobs.Run(t.Context(), pool, registry); !errors.Is(err, jobs.ErrRegistry) {
+			t.Errorf("incomplete relay accepted at startup: %v", err)
+		}
 	}
 }

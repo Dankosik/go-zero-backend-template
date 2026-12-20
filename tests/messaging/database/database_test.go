@@ -13,14 +13,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 
-	"example.com/backend/internal/platform/jobs"
-	"example.com/backend/internal/platform/outbox"
-	"example.com/backend/internal/platform/outbox/relay"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/pgtest"
 )
@@ -146,25 +141,6 @@ func TestWorkerRoles(t *testing.T) {
 type task struct{}
 
 func (task) Kind() string { return "test_task" }
-
-func TestIncompleteRelayRefusedBeforeStartup(t *testing.T) {
-	c := pgtest.Start(t)
-	c.Provision(t, fixture, "orders", "app,worker")
-	pool := openPool(t, c, "orders_worker")
-	for _, worker := range []*relay.Worker{
-		{Authorize: func(context.Context, int64, outbox.PublishEventV1) error { return nil }},
-		{Publish: func(context.Context, string, *nats.Msg) (*jetstream.PubAck, error) { return nil, nil }},
-	} {
-		registry := jobs.NewRegistry()
-		jobs.Register(registry, outbox.Queue, 1, worker)
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-		err := jobs.Run(ctx, pool, registry)
-		cancel()
-		if !errors.Is(err, jobs.ErrRegistry) {
-			t.Errorf("incomplete relay accepted at startup: %v", err)
-		}
-	}
-}
 
 func TestRiverPrivileges(t *testing.T) {
 	c := pgtest.Start(t)
