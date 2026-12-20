@@ -28,6 +28,8 @@ The local profile remains anonymous and loopback-only. A probe joins the isolate
 
 A trusted build records an OCI index, its executable manifest, configuration, layers and BuildKit provenance. The Syft inventory used by Grype is a separate signed-rehearsal input. The test-only handoff cannot authorize production. An operator must bind the candidate to an independent release identity and policy.
 
+Syft can record the host's Go and Maven cache paths and private module routing even when those lookups are disabled. Set neutral values for those inactive fields only in the Syft process. Check the recorded settings before Grype consumes the original inventory. Preserve the bytes of signed v1 archives and review older metadata before sharing.
+
 ## Alternatives and consequences
 
 A manual list drifts and a bare Go wildcard omits inactive commands. A local Git worktree can contain edits absent from the committed distribution. Clean verification therefore uses an exact commit and creates a separate product using the same tooling.

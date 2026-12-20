@@ -35,6 +35,8 @@ The verifier works offline without an application checkout, Just, mise or Docker
 
 ## Handoff and recovery
 
+Review older native Syft inventories for local cache paths and private proxy rules before transfer. A successful signature check alone cannot establish that the metadata is safe to share. If private settings appear, withhold the archive, preserve it privately and produce a new candidate under a fresh version. Editing a signed file invalidates the transfer.
+
 Before any external write, a release owner must independently authenticate the protected workflow, repository, tested commit, exact run and attempt, result, immutable artifact ID and archive hash. Use a separately trusted key or an approved issuer and exact signer identity. Bind the target, version, D and evidence hashes to the signed handoff. Recheck scanner freshness, exceptions, compatibility and builder policy. No external publisher, production credentials or deployment are included.
 
 If a check fails or a transfer is interrupted, preserve the failed attempt for diagnosis. Start a fresh attempt and rerun all gates. Never splice in a previous report. Recover an existing candidate only from its full retained graph. A rebuild produces a new candidate.

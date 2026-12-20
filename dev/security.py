@@ -379,6 +379,8 @@ def inventory(report, folder, reference, binary):
     native = folder / "inventory.syft.json"
     spdx = folder / "sbom.spdx.json"
     env = dict(SYFT_REGISTRY_INSECURE_USE_HTTP="true", SYFT_CHECK_FOR_APP_UPDATE="false",
+               SYFT_GOLANG_LOCAL_MOD_CACHE_DIR=".", SYFT_JAVA_MAVEN_LOCAL_REPOSITORY_DIR=".",
+               SYFT_GOLANG_PROXY="direct", SYFT_GOLANG_NO_PROXY="none",
                SYFT_GOLANG_CAPTURE_SYMBOLS="all", SYFT_FORMAT_PRETTY="true")
     command("syft", "scan", "--from", "registry", reference, "-o", "syft-json=" + str(native),
             "-o", "spdx-json=" + str(spdx), env=env)
@@ -389,6 +391,12 @@ def inventory(report, folder, reference, binary):
             and data["source"]["type"] == "image" and metadata["userInput"] == reference
             and metadata["manifestDigest"] == report["manifest"] and metadata["os"] == "linux"
             and metadata["architecture"] == "amd64", "wrong Syft subject")
+    settings = data["descriptor"]["configuration"]["packages"]
+    go, java = settings["golang"], settings["java-archive"]
+    require(go["local-mod-cache-dir"] == java["maven-localrepository-dir"] == "."
+            and go["proxies"] == ["direct"] and go["no-proxy"] == ["none"]
+            and go["search-local-mod-cache-licenses"] is False and go["search-remote-licenses"] is False
+            and java["use-maven-localrepository"] is False, "unexpected host settings in Syft inventory")
     distro = data["distro"]
     require(distro["id"] == "debian" and distro["versionID"].split(".")[0] == "13",
             "unrecognized runtime distribution")

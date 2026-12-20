@@ -6,6 +6,8 @@ Use the product owner's private channel for security issues. If no channel is li
 
 The default services are for isolated local use. Review authentication, transport protection and operations before exposing a service. Keep credentials outside Git, build contexts and verification artifacts.
 
+The image scan keeps host cache paths and Go proxy rules out of the Syft settings it records. Review old inventories before sharing a bundle. If they contain private settings, retain the original privately and create a fresh candidate with a new version.
+
 Run `just security` on a clean revision after installing the verification tools. It scans history and the working checkout. A single PR invocation can reuse its own check of the identical commit range while rescanning the mutable checkout. Repeat a failed check from the original revision. Scanner failures and secrets cannot be waived. Keep scanner diagnostics and proxy credentials out of shared reports.
 
 ## Risk acceptance
