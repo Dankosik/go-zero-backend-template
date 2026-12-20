@@ -14,7 +14,7 @@ These commands also work with committed generated files and require no running i
 
 Review `.foundation.json` for the source revision, module path, generator version and selected components. A selected feature has the value `"true"`. Each binary's transitive imports must match its own Postgres, Cache and JetStream YAML sections. The inventory checks the installed files and the original provenance digest before startup. Preserve both provenance files and check the distribution hashes before editing.
 
-Review `mise.toml`, `mise.lock` and the Just recipes. A standalone API uses Go, the checked goctl build and standard Unix utilities. The commands below use mise, Just and Bash. Allow downloads for the initial tool and module installation.
+Review `mise.toml`, `mise.lock` and the Just recipes. A standalone API uses Go, the checked goctl build and standard Unix utilities. The commands below use mise, Just, Git and Bash. Allow downloads for the initial tool and module installation.
 
 ```sh
 mise trust
@@ -22,8 +22,7 @@ mise install --locked go just
 export PATH="$(mise bin-paths go just | paste -sd: -):$PATH"
 just tools --api
 just add-service solo api
-go build -mod=readonly ./...
-go test -mod=readonly -count=1 ./...
+just check
 go run ./services/solo/cmd/solo
 ```
 
@@ -40,7 +39,7 @@ Expect HTTP 200 with `{"result":10}`. Stop with Ctrl-C. No database or external 
 
 For a worker, Go with the module dependencies is enough. Run `go run ./dev/generator add-service pulse worker` and `go run ./services/pulse/cmd/pulse`. With Just, use `just add-service pulse worker` and `just run pulse`. The worker logs ticks and provides no durable delivery.
 
-An API that selects an existing RPC peer also needs Buf to read its descriptor. Creating the RPC service itself, regenerating a project that includes one and running `just check` need the full generator set. Use the same setup for `just foundation`.
+Adding an API against an existing RPC peer requires goctl and Buf to read the peer's descriptor. Creating an RPC service requires the full generator set. Use the same setup for `just generate` and `just check` whenever the project contains an RPC service.
 
 ```sh
 mise install --locked go just protoc buf
@@ -193,7 +192,9 @@ Release the database connection before optional cache writes. Only a confirmed n
 
 ## Verify the product
 
-Run `just --list` for the grouped commands. `just generate` checks the tools needed by the project's profiles before rendering. `just verify-tools` checks the full generator set. For image and smoke commands add the locked jq. Before repository verification run `mise install --locked` and put the directories from `mise bin-paths` on PATH. Use `just doctor` for the core setup or `just doctor image` for Docker and jq.
+Run `just --list` for the grouped commands. `just generate` and `just check` verify the tools needed by all service profiles and event schemas. Neither command installs missing generators. For a timer worker use Go, Just, Git, Bash and standard Unix utilities. For standalone APIs add `just tools --api`. Event schemas add Buf and protoc-gen-go. For RPC or explicit `just verify-tools`, use the [full generator setup](#add-a-pair-or-a-worker).
+
+For image and smoke commands add the locked jq. Before full repository verification run `mise install --locked`, put the directories from `mise bin-paths` on PATH and run `just tools`. Use `just doctor` for the full generator setup or `just doctor image` for Docker and jq.
 
 Use `mise lock --check --platform linux-x64,macos-arm64` to check the platform records after updating the tool list. Keep required private proxy settings in the local environment and out of shared logs.
 

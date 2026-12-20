@@ -20,7 +20,9 @@ The [Just recipes](../justfile) call the [Go command](generator/main.go). Run fr
 
 ### Mapping goctl to this repository
 
-`just tools --api` verifies and installs only goctl. Add Buf when choosing an RPC peer. For RPC scaffolding and the complete checks, install the locked protoc and Buf, then run `just tools` to install goctl and both plugins. Both paths verify staged executables before moving them to `.tools/bin`. A worker needs only Go and its modules until it owns event schemas. Any producer with event schemas also needs Buf and protoc-gen-go. The generator checks the requested service on addition and the combined requirements of all profiles before regeneration.
+`just tools --api` verifies and installs only goctl. Add Buf when choosing an existing RPC peer. To create an RPC service, install the locked protoc and Buf, then run `just tools` to install goctl and both plugins. Both paths verify staged executables before moving them to `.tools/bin`. A worker needs only Go and its modules until it owns event schemas. Event schemas add Buf and protoc-gen-go.
+
+`just add-service` checks the requested service. `just generate` and `just check` use the [generator](generator/main.go) to check the combined requirements of all profiles and event schemas before rendering. Neither command installs missing tools. Full CI runs `just verify-tools` before the shared source checks, even for an HTTP-only export.
 
 The [renderer](generator/render.go) uses a physical temporary directory with private HOME, TMPDIR, module and workspace. goctl can [reformat and back up the API source](https://github.com/zeromicro/go-zero/blob/v1.11.0/tools/goctl/api/gogen/gen.go) and [update a workspace](https://github.com/zeromicro/go-zero/blob/v1.11.0/tools/goctl/util/ctx/gowork.go). Only a copy is exposed to goctl. Use one self-contained HTTP or RPC contract per primary service. Any producer can also own versioned event schemas. Keep service names, protobuf package and Go import layout stable.
 

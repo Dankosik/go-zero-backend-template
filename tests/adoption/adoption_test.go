@@ -51,8 +51,13 @@ func TestDoctorProfiles(t *testing.T) {
 
 func TestGeneratorToolRequirements(t *testing.T) {
 	t.Setenv("GOWORK", "off")
+	for _, name := range []string{"GOCACHE", "GOMODCACHE"} {
+		t.Setenv(name, strings.TrimSpace(run(t, "../..", "go", "env", name)))
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("MISE_CEILING_PATHS", os.TempDir())
 	full := os.Getenv("PATH")
-	only := func(tools ...string) {
+	only := func(t *testing.T, tools ...string) {
 		t.Helper()
 		t.Setenv("PATH", full)
 		bin := t.TempDir()
@@ -67,84 +72,113 @@ func TestGeneratorToolRequirements(t *testing.T) {
 		}
 		t.Setenv("PATH", bin)
 	}
-	product := filepath.Join(t.TempDir(), "product")
-	only("go", "git")
-	run(t, "../..", "go", "run", "./dev/generator", "new-project", "example.org/acme", product)
-	reference := filepath.Join(t.TempDir(), "reference")
-	if err := os.CopyFS(reference, os.DirFS(product)); err != nil {
-		t.Fatal(err)
-	}
-	generator := filepath.Join(t.TempDir(), "generator")
-	only("go")
-	run(t, product, "go", "build", "-o", generator, "./dev/generator")
-	missing := func(tool string, args ...string) {
+	host := []string{"go", "gofmt", "git", "just", "bash", "sh", "cp", "find", "awk", "cksum", "mkdir", "mktemp", "mv", "rm"}
+	export := func(t *testing.T) string {
 		t.Helper()
-		before := snapshot(t, product)
-		cmd := exec.CommandContext(t.Context(), generator, args...)
-		cmd.Dir = product
-		out, err := cmd.CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "require "+tool+":") || !maps.Equal(before, snapshot(t, product)) {
-			t.Fatalf("%v must reject missing %s without changing the product: %v\n%s", args, tool, err, out)
-		}
+		product := filepath.Join(t.TempDir(), "product")
+		only(t, "go", "git")
+		run(t, "../..", "go", "run", "./dev/generator", "new-project", "example.org/acme", product)
+		only(t, host...)
+		return product
 	}
-	run(t, product, generator, "add-service", "pulse", "worker")
-	run(t, product, generator, "generate")
-	run(t, product, generator, "check")
-	const profile = "services/pulse/service.profile"
-	const source = "api/events/pulse/events/v1/tick.proto"
-	worker := snapshot(t, product)
-	if err := os.MkdirAll(filepath.Dir(filepath.Join(product, source)), 0755); err != nil {
-		t.Fatal(err)
-	}
-	write(t, product, source, `syntax = "proto3"; package pulse.events.v1; message Tick {}`)
-	missing("buf", "generate")
-	only("go", "buf")
-	missing("protoc-gen-go", "generate")
-	only("go", "buf", "protoc-gen-go")
-	run(t, product, generator, "generate")
-	run(t, product, generator, "check")
-	for _, path := range []string{source, "internal/gen/events/pulse/v1/tick.pb.go"} {
-		if err := os.Remove(filepath.Join(product, path)); err != nil {
+
+	t.Run("worker", func(t *testing.T) {
+		product := export(t)
+		generator := filepath.Join(t.TempDir(), "generator")
+		only(t, "go")
+		run(t, product, "go", "build", "-o", generator, "./dev/generator")
+		only(t)
+		rejectGeneration(t, product, generator, "require go:", "add-service", "pulse", "worker")
+		only(t, "go")
+		run(t, product, generator, "add-service", "pulse", "worker")
+		run(t, product, generator, "generate")
+		run(t, product, generator, "check")
+		only(t, host...)
+		run(t, product, "just", "check")
+	})
+
+	t.Run("events", func(t *testing.T) {
+		product := export(t)
+		run(t, product, "just", "add-service", "pulse", "worker")
+		const source = "api/events/pulse/events/v1/tick.proto"
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(product, source)), 0755); err != nil {
 			t.Fatal(err)
 		}
-	}
-	write(t, product, profile, worker[profile])
-	only("go")
-	missing("goctl", "add-service", "solo", "api")
-	only()
-	missing("go", "add-service", "batch", "worker")
-	api := []string{"go", "goctl", "sh", "cp"}
-	only(api...)
-	run(t, product, generator, "verify-tools", "--api")
-	run(t, product, generator, "add-service", "solo", "api")
-	run(t, product, generator, "generate")
-	run(t, product, generator, "check")
-	t.Setenv("PATH", full)
-	run(t, reference, generator, "add-service", "pulse", "worker")
-	run(t, reference, generator, "add-service", "solo", "api")
-	if !maps.Equal(snapshot(t, product), snapshot(t, reference)) {
-		t.Fatal("worker and API outputs differ with the full generator set")
-	}
-	rpc := []string{"buf", "protoc", "protoc-gen-go", "protoc-gen-go-grpc"}
-	for i, tool := range rpc {
-		only(slices.Concat(api, rpc[:i], rpc[i+1:])...)
-		missing(tool, "verify-tools")
-		missing(tool, "add-service", "maths", "rpc")
-	}
-	t.Setenv("PATH", full)
-	run(t, product, generator, "add-service", "maths", "rpc")
-	only(api...)
-	missing("buf", "add-service", "calc", "api", "--rpc-client=maths")
-	only(append(api, "buf")...)
-	run(t, product, generator, "add-service", "calc", "api", "--rpc-client=maths")
-	only(append(api, "buf", "protoc-gen-go", "protoc-gen-go-grpc")...)
-	missing("protoc", "generate")
-	missing("protoc", "check")
-	if err := os.Remove(filepath.Join(product, "api/http/calc.api")); err != nil {
-		t.Fatal(err)
-	}
-	missing("protoc", "generate")
-	missing("protoc", "check")
+		write(t, product, source, `syntax = "proto3"; package pulse.events.v1; message Tick {}`)
+		rejectGeneration(t, product, "just", "require buf:", "generate")
+		only(t, append(host, "buf")...)
+		rejectGeneration(t, product, "just", "require protoc-gen-go:", "check")
+		only(t, append(host, "buf", "protoc-gen-go")...)
+		run(t, product, "just", "generate")
+		run(t, product, "just", "static-inputs")
+	})
+
+	t.Run("http", func(t *testing.T) {
+		product, reference := export(t), export(t)
+		rejectGeneration(t, product, "just", "require goctl:", "add-service", "solo", "api")
+		run(t, product, "just", "tools", "--api")
+		run(t, product, "just", "add-service", "solo", "api")
+		bin := filepath.Join(product, ".tools/bin")
+		installed, err := os.ReadDir(bin)
+		if err != nil || len(installed) != 1 || installed[0].Name() != "goctl" {
+			t.Fatalf("expected only goctl, got %v: %v", installed, err)
+		}
+		saved := filepath.Join(t.TempDir(), "goctl")
+		if err := os.Rename(filepath.Join(bin, "goctl"), saved); err != nil {
+			t.Fatal(err)
+		}
+		rejectGeneration(t, product, "just", "require goctl:", "check")
+		t.Setenv("PATH", full)
+		run(t, reference, "just", "verify-tools")
+		run(t, reference, "just", "add-service", "solo", "api")
+		if !maps.Equal(snapshot(t, product), snapshot(t, reference)) {
+			t.Fatal("HTTP output differs with the full generator set")
+		}
+		only(t, host...)
+		t.Setenv("PATH", filepath.Dir(saved)+string(os.PathListSeparator)+os.Getenv("PATH"))
+		rejectGeneration(t, product, "just", "require buf:", "verify-tools")
+		if err := os.Remove(filepath.Join(product, "services/solo/internal/handler/routes.go")); err != nil {
+			t.Fatal(err)
+		}
+		rejectGeneration(t, product, "just", "generation would change", "check")
+		run(t, product, "just", "generate")
+		if err := os.Rename(saved, filepath.Join(bin, "goctl")); err != nil {
+			t.Fatal(err)
+		}
+		run(t, product, "just", "check")
+	})
+
+	t.Run("rpc", func(t *testing.T) {
+		product := export(t)
+		rpc := []string{"goctl", "buf", "protoc", "protoc-gen-go", "protoc-gen-go-grpc"}
+		for i, tool := range rpc {
+			only(t, slices.Concat(host, rpc[:i], rpc[i+1:])...)
+			rejectGeneration(t, product, "just", "require "+tool+":", "verify-tools")
+			rejectGeneration(t, product, "just", "require "+tool+":", "add-service", "maths", "rpc")
+		}
+		only(t, append(host, rpc...)...)
+		run(t, product, "just", "add-service", "maths", "rpc")
+		only(t, append(host, "goctl")...)
+		rejectGeneration(t, product, "just", "require buf:", "add-service", "calc", "api", "--rpc-client=maths")
+		only(t, append(host, "buf")...)
+		rejectGeneration(t, product, "just", "require goctl:", "add-service", "calc", "api", "--rpc-client=maths")
+		only(t, append(host, "goctl", "buf")...)
+		run(t, product, "just", "add-service", "calc", "api", "--rpc-client=maths")
+		for i, tool := range rpc {
+			only(t, slices.Concat(host, rpc[:i], rpc[i+1:])...)
+			rejectGeneration(t, product, "just", "require "+tool+":", "generate")
+			rejectGeneration(t, product, "just", "require "+tool+":", "check")
+		}
+		only(t, append(host, rpc...)...)
+		run(t, product, "just", "generate")
+		run(t, product, "just", "static-inputs")
+		if err := os.Remove(filepath.Join(product, "api/http/calc.api")); err != nil {
+			t.Fatal(err)
+		}
+		only(t, append(host, "goctl", "buf")...)
+		rejectGeneration(t, product, "just", "require protoc:", "generate")
+		rejectGeneration(t, product, "just", "require protoc:", "check")
+	})
 }
 
 func TestAdopt(t *testing.T) {
