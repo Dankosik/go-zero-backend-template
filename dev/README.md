@@ -39,6 +39,8 @@ All services render before [publication](generator/publish.go). Existing generat
 
 ## Responsibilities
 
+For PostgreSQL exports the [migration command](migrate/main.go) and [packager](migrations.py) accompany the component. `just check-migrations BASE_SHA` checks the committed append-only prefix and lint policy. Packaging uses the actual command inventory and service-owned verify.sql. See [release and recovery](../docs/operations/release.md#postgresql-artifacts).
+
 | Path | Responsibility |
 | --- | --- |
 | `dev/templates` | Small goctl overrides and project assets needed for layout, trusted defaults and selected capabilities. |

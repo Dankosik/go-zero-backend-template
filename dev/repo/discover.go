@@ -33,7 +33,7 @@ type target struct {
 	Package  string   `json:"package"`
 	Kind     string   `json:"kind"`
 	Peers    []string `json:"peers"`
-	postgres bool
+	Postgres bool     `json:"postgres,omitzero"`
 }
 
 func (t target) config() string {

@@ -46,7 +46,8 @@ func postgresInstalled(files map[string]bool) (bool, error) {
 		return false, errors.New("dev/policy/mode: expected template or product")
 	}
 	for _, file := range []string{
-		"dev/migrate/main.go", "dev/postgres.just", "deploy/postgres.sql",
+		"dev/migrate/main.go", "dev/migrate/main_test.go", "dev/migrate/history.go", "dev/migrate/manifest.go",
+		"dev/postgres.just", "dev/migrations.py", "deploy/postgres.sql",
 		"internal/platform/postgres/pool.go", "internal/platform/postgres/pool_test.go",
 	} {
 		if files[file] != selected {
@@ -83,7 +84,7 @@ func (inv *inventory) checkData(files map[string]bool) error {
 				return fmt.Errorf("%s: Postgres requires SQL in services/%s/migrations", t.config(), service)
 			}
 		}
-		inv.Targets[i].postgres = configured
+		inv.Targets[i].Postgres = configured
 	}
 	return nil
 }
@@ -111,7 +112,7 @@ func postgresConfigured(file string) (bool, error) {
 }
 
 func (t target) checkPostgres(imported bool) error {
-	if t.postgres != imported {
+	if t.Postgres != imported {
 		return fmt.Errorf("%s: Postgres section must match %s imports of %s", t.config(), t.ID, postgresPackage)
 	}
 	return nil
