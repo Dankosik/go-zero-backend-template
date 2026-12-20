@@ -21,11 +21,13 @@ go test -tags messaging -count=1 -timeout=15m -run '^TestMessaging(Readiness|Dra
 | Question | Where to inspect |
 | --- | --- |
 | What does the migration session own? | [Worker access and grants](messaging/database/database_test.go), [interrupted migration](messaging/database/migration_test.go), [existing Data matrix](data.md) |
-| What survives without a broker? | [Scheduled expiry across replacement](adoption/testdata/messaging/services/orders/internal/expiryworker/recovery_test.go) |
+| What survives without a broker? | [Scheduled expiry across replacement](adoption/testdata/messaging/services/orders/internal/expiryworker/recovery_test.go), [exported local jobs and publication](adoption/worker_recovery_test.go) |
 | What can a sender or subscriber repeat? | [Orders](adoption/testdata/messaging/services/orders/README.md), [wire](compatibility/events/), [job arguments](compatibility/jobs/), [transport](integration/jetstream/), [process rehearsal](e2e/) |
 | Who resolves missing work? | [Last delivery](resilience/reconcile_test.go), [redrive](adoption/testdata/messaging/services/audit/cmd/audit-redrive/), [revision gaps](adoption/testdata/messaging/services/projection/), [exhausted publications](adoption/testdata/messaging/services/orders/cmd/orders-repair/) |
 | Can the product stand alone? | [Fresh products](adoption/messaging_products_test.go), [import and login denials](adoption/messaging_boundaries_test.go), [image probes](integration/messaging_images_test.go), [edited products](adoption/component_test.go) |
 | Is recovery still safe after a release? | [Mixed readers](compatibility/messaging/README.md), [staggered restore](../docs/operations/restore.md) and [offline evidence](../docs/operations/release.md) |
+
+`TestWorkerRecovery` adds a relay after committing scheduled work. It kills actual claimants, moves their attempt timestamps back two minutes to trigger rescue and observes succession in PostgreSQL. It verifies the original publication in JetStream and checks both commands refuse an unknown retained kind. This tests recovery behavior without measuring the production recovery interval.
 
 The shop schemas, actors and interruption points live only in disposable fixtures. Fresh products install editable scaffolds. The owner supplies authorization, intent equality, SQL, handlers, routing, worker permissions and actual effect assertions. A generated durable smoke test refuses to pass until that owner supplies the probe. A ticker can prove liveness only for disposable periodic work.
 

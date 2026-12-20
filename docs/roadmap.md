@@ -22,7 +22,7 @@ Start with [current evidence](#current-state) and the [criteria for reuse](#when
 
 | Available evidence | Remaining gap |
 | --- | --- |
-| [Foundation](../tests/foundation.md) and [Repository](../tests/repository.md) cover local HTTP, a typed zrpc pair, generation, clean exports, images and an offline handoff. | Exercise the first business edit, additional routes and multiple peers in a generated product. |
+| [Foundation](../tests/foundation.md) and [Repository](../tests/repository.md) cover local HTTP, a typed zrpc pair, generation, clean exports, the [first business edit](../tests/adoption/adoption_test.go), images and an offline handoff. | Exercise additional protected operations and multiple peers in a generated product. |
 | [Data](../tests/data.md#local-qualification) covers disposable PostgreSQL, concurrent edits, schema upgrades and optional Valkey reads. | Package the repeatable write and replay mechanics for adopters. Verify upgrades with the real predecessor when available. |
 | [Messaging](architecture/messaging/qualification.md) includes local jobs, Orders → Audit, redelivery and recovery exercises. [Component preview](../dev/component.md) handles selected changes to edited products. | [Generated services](../dev/templates/product.md#add-a-durable-command) still require owners to implement technical callbacks as well as business effects. [Messaging promotion remains on hold](../tests/messaging-release.md). |
 | [Identity](../internal/platform/identity/README.md), [Notifications](../services/notifications/README.md) and the [shop](../services/README.md) describe intended behavior. | Sign-in, reusable authorization, mail delivery, invitations, bookings and full checkout below are planned work. The disposable shop fixture exercises a narrower path. |
@@ -45,7 +45,7 @@ Use the [existing verification layers](../tests/README.md#test-ownership). The t
 
 ## P0 Repair the first development loop
 
-Start with P0.1 and P0.2 so the next service edit gets a trustworthy result. P0.3 protects mixed workers, P0.4 protects peer-dependent operations and P0.5 shortens setup. Each can proceed independently. Reproduce the failure before changing the implementation.
+**Implemented and exercised locally.** The [adoption checks](../tests/adoption/adoption_test.go) cover editable HTTP assertions and isolated tool selection. The [PR gate tests](../tests/verification/test_pr_gate.py) check mixed diffs and required results. The [worker rehearsal](../tests/adoption/worker_recovery_test.go) uses exported processes, PostgreSQL and JetStream. Compare [generated readiness](../tests/e2e/generated_readiness_test.go) with [Orders replay](../tests/e2e/messaging_test.go). The task pages below retain the original failure reproductions. Hosted checks and deployment qualification remain separate.
 
 | Task | Change | Acceptance |
 | --- | --- | --- |
