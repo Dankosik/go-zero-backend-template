@@ -35,6 +35,12 @@ TestCache/deniedWrites
 TestCache/preview
 TestCache/outage
 TestCache/recovery
+TestCache/restart
+TestCache/rotation
+TestCache/markers
+TestCache/term
+TestCache/kill
+TestCache/afterKill
 TestCache/solo
 TestProducts
 TestProducts/minimal

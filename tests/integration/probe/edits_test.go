@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"example.com/backend/internal/probe"
 )
 
 const (
@@ -121,7 +123,7 @@ func TestCancelEdit(t *testing.T) {
 	execSQL(t, observer, "INSERT INTO app.note(space_id,id,title) VALUES(1,50,'initial')")
 	execSQL(t, blocker, "BEGIN")
 	assertSQL(t, blocker, "SELECT revision=1 FROM app.note WHERE space_id=1 AND id=50 FOR NO KEY UPDATE")
-	body := change(50, 1, 50, "new")
+	body := change(50, 1, 50, probe.Marker)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan reply, 1)

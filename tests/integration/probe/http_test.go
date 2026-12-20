@@ -3,8 +3,10 @@
 package probe_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/jsontext"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"example.com/backend/internal/probe"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -33,12 +36,17 @@ func request(ctx context.Context, address, path, body string) reply {
 		return reply{err: err}
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+probe.Marker)
+	req.Header.Set("Cookie", "session="+probe.Marker)
 	r, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return reply{err: err}
 	}
 	defer r.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(r.Body, 8192))
+	if bytes.Contains(data, []byte(probe.Marker)) || strings.Contains(fmt.Sprint(r.Header, r.Trailer), probe.Marker) {
+		return reply{err: errors.New("sensitive marker in response")}
+	}
 	return reply{r.StatusCode, strings.TrimSpace(string(data)), err}
 }
 

@@ -3,26 +3,31 @@
 package integration_test
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json/v2"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
+
+	"example.com/backend/internal/probe"
 )
 
-const valkeyImage = "valkey/valkey:9.2.2-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a"
+const valkeyImage = probe.ValkeyImage
 
-func (l *lab) startCache(t *testing.T) string {
+func (l *lab) cachePasswords(t *testing.T) {
 	t.Helper()
-	display, admin := []byte(rand.Text()), []byte(rand.Text())
+	display, admin := probe.Password(), probe.Password()
 	write(t, l.scratch+"/notes_app/cache", display)
 	write(t, l.scratch+"/probe/notes_display", display)
 	write(t, l.scratch+"/probe/valkey_admin", admin)
-	acl := fmt.Sprintf("user default off\nuser notes_display on #%x ~local:notes:display:* -@all +get +set +del\nuser operator on #%x ~* &* +@all\n",
-		sha256.Sum256(display), sha256.Sum256(admin))
+	acl := probe.DisplayACL("notes", display) + fmt.Sprintf("user operator on #%x ~* &* +@all\n", sha256.Sum256(admin))
 	write(t, l.scratch+"/valkey/users.acl", []byte(acl))
+}
+
+func (l *lab) startCache(t *testing.T) string {
+	t.Helper()
+	l.cachePasswords(t)
 	return l.start(t, "999:1000", "valkey-server", []string{"--mount", bind(l.scratch+"/valkey", "/server"),
 		"--mount", bind(l.product+"/deploy/valkey.conf", "/valkey.conf"), "--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777", "--memory", "128m"}, valkeyImage, "/valkey.conf")
 }
@@ -45,6 +50,7 @@ func TestCache(t *testing.T) {
 		return
 	}
 	a, b := l.serve(t), l.another(t, "8083", false)
+	beforeA, beforeB := instance(t, a), instance(t, b)
 	t.Run("display", func(t *testing.T) { l.probe(t, "TestDisplay") })
 	t.Run("revoked", func(t *testing.T) { l.probe(t, "TestRevoked") })
 	write(t, l.scratch+"/notes_app/access", []byte("closed"))
@@ -57,7 +63,37 @@ func TestCache(t *testing.T) {
 	t.Run("outage", func(t *testing.T) { l.probe(t, "TestOffline") })
 	docker(t, "start", cache)
 	t.Run("recovery", func(t *testing.T) { l.probe(t, "TestCacheRecovery") })
+	l.psql(t, "notes", "INSERT INTO app.note(space_id,id,title) SELECT 1,id,'item-'||id FROM generate_series(201,210) id;")
+	t.Run("restart", func(t *testing.T) {
+		l.exerciseRestart(t)
+		if instance(t, a) != beforeA || instance(t, b) != beforeB {
+			t.Fatal("application restarted with a store")
+		}
+	})
 	logs := stop(t, a) + "\n" + stop(t, b)
+	t.Run("rotation", func(t *testing.T) { l.rotate(t, cache) })
+	t.Run("markers", func(t *testing.T) {
+		app := l.serve(t)
+		l.probe(t, "TestMarkers")
+		output := stop(t, app)
+		for line := range strings.Lines(output) {
+			var event struct {
+				Phase   string `json:"phase"`
+				Outcome string `json:"outcome"`
+			}
+			if json.Unmarshal([]byte(line), &event) == nil && event.Phase == "write" && event.Outcome == "failed" {
+				return
+			}
+		}
+		t.Fatal("expected a classified SQL failure in process output")
+	})
+	t.Run("term", func(t *testing.T) { l.blocked(t, "TestTerm", 0) })
+	t.Run("kill", func(t *testing.T) { l.blocked(t, "TestKill", 137) })
+	t.Run("afterKill", func(t *testing.T) {
+		replacement := l.serve(t)
+		l.probe(t, "TestAfterKill")
+		stop(t, replacement)
+	})
 	t.Run("solo", func(t *testing.T) {
 		stop(t, cache)
 		stop(t, l.pg)

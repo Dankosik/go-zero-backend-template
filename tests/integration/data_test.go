@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"example.com/backend/internal/probe"
 	"gopkg.in/yaml.v2"
 )
 
@@ -229,10 +230,10 @@ func (l *lab) serve(t *testing.T) string {
 	return id
 }
 
-func (l *lab) prepareService(t *testing.T, config string) string {
+func (l *lab) prepareService(t *testing.T, config string, options ...string) string {
 	t.Helper()
-	return l.create(t, "65532:65532", "/app", []string{"--mount", bind(l.scratch+"/notes_app", "/run/notes"),
-		"--mount", bind(config, "/config/service.yaml")}, l.app, "-f", "/config/service.yaml")
+	return l.create(t, "65532:65532", "/app", append(options, "--mount", bind(l.scratch+"/notes_app", "/run/notes"),
+		"--mount", bind(config, "/config/service.yaml")), l.app, "-f", "/config/service.yaml")
 }
 
 func (l *lab) another(t *testing.T, port string, fault bool) string {
@@ -287,6 +288,9 @@ func (l *lab) prepareProbe(t *testing.T, name string) string {
 	if name == "TestRevoked" {
 		mounts = append(mounts, "--mount", "type=bind,src="+l.scratch+"/notes_app/access,dst=/grant")
 	}
+	if name == "TestTerm" || name == "TestKill" {
+		mounts = append(mounts, "--pid", "container:"+l.network)
+	}
 	return l.create(t, "65532:65532", "/case", mounts, l.runtime, "-test.v", "-test.timeout=45s", "-test.run=^"+name+"$")
 }
 
@@ -294,6 +298,9 @@ func result(t *testing.T, id, name string) {
 	t.Helper()
 	out, logs, err := waitOutput(t.Context(), id)
 	check(t, err)
+	if bytes.Contains(logs, []byte(probe.Marker)) {
+		t.Fatal("sensitive marker in isolated probe output")
+	}
 	if out != "0" || bytes.Count(logs, []byte("=== RUN   "+name+"\n")) != 1 || bytes.Count(logs, []byte("--- PASS: "+name+" (")) != 1 ||
 		bytes.Contains(logs, []byte("--- SKIP:")) || !bytes.HasSuffix(bytes.TrimSpace(logs), []byte("PASS")) {
 		t.Fatalf("required isolated probe %s failed: %s", name, logs)

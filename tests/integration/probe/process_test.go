@@ -1,0 +1,290 @@
+//go:build data
+
+package probe_test
+
+import (
+	"bufio"
+	"context"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/probe"
+	"github.com/redis/go-redis/v9"
+)
+
+func TestMarkers(t *testing.T) {
+	ctx := t.Context()
+	awaitReady(t, api)
+	request(ctx, api, "/missing/"+probe.Marker, "").expect(t, 404, "not_found")
+	request(ctx, api, rename, `{"extra":"`+probe.Marker+`"}`).expect(t, 400, "invalid_request")
+	admin := session(t, "postgres")
+	execSQL(t, admin, `CREATE SEQUENCE app.signal_count;
+GRANT USAGE ON SEQUENCE app.signal_count TO notes_app;
+CREATE FUNCTION app.raise_signal() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM nextval('app.signal_count');
+ RAISE EXCEPTION '%', NEW.title;
+END; $$;
+CREATE TRIGGER mark BEFORE INSERT ON app.edit FOR EACH ROW EXECUTE FUNCTION app.raise_signal();`)
+	request(ctx, api, rename, change(207, 1, 207, probe.Marker)).expect(t, 500, "internal")
+	assertSQL(t, admin, `SELECT is_called AND last_value=1 AND NOT EXISTS(SELECT FROM app.edit WHERE note_id=207) AND
+ (SELECT revision=1 FROM app.note WHERE space_id=1 AND id=207) FROM app.signal_count`)
+	execSQL(t, admin, "DROP TRIGGER mark ON app.edit; DROP FUNCTION app.raise_signal(); DROP SEQUENCE app.signal_count")
+	for range 32 {
+		conn, err := net.DialTimeout("tcp4", "127.0.0.1:8080", time.Second)
+		if err != nil {
+			t.Fatal("overload connection failed")
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		if conn.SetDeadline(time.Now().Add(time.Second)) != nil {
+			t.Fatal("cannot bound pressure control")
+		}
+		if _, err := fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Type: application/json\r\nAuthorization: Bearer %s\r\nExpect: 100-continue\r\nContent-Length: 128\r\n\r\n", rename, probe.Marker); err != nil {
+			t.Fatal("cannot hold body decoding")
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil || resp.StatusCode != 100 || strings.Contains(fmt.Sprint(resp.Header), probe.Marker) {
+			t.Fatal("overload control did not reach decoding")
+		}
+		resp.Body.Close()
+	}
+	request(ctx, api, rename, change(207, 1, 207, probe.Marker)).expect(t, 503, "unavailable")
+	request(ctx, api, "/readyz", "").expect(t, 503, "unavailable")
+	request(ctx, api, "/livez", "").expect(t, 200, "")
+}
+
+func TestEngineOffline(t *testing.T) {
+	for _, endpoint := range []string{api, replica} {
+		request(t.Context(), endpoint, "/livez", "").expect(t, 200, "")
+		request(t.Context(), endpoint, "/readyz", "").expect(t, 503, "unavailable")
+		request(t.Context(), endpoint, "/v1/notes/get", item(5)).expect(t, 503, "unavailable")
+		request(t.Context(), endpoint, "/livez", "").expect(t, 200, "")
+	}
+}
+
+func TestEngineRestored(t *testing.T) {
+	for _, endpoint := range []string{api, replica} {
+		awaitReady(t, endpoint)
+		request(t.Context(), endpoint, "/v1/notes/get", item(5)).expect(t, 200, representation(5))
+	}
+	request(t.Context(), api, rename, change(201, 1, 201, "reconnected")).expect(t, 200, `{"revision":2}`)
+	request(t.Context(), replica, "/v1/notes/get", item(201)).expect(t, 200, `{"title":"reconnected","revision":2}`)
+}
+
+func TestNewLogins(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for _, role := range []string{"notes_app", "notes_migrator"} {
+		session(t, role)
+		login := func(cfg postgres.Config) error {
+			if role == "notes_app" {
+				return connect(ctx, cfg)
+			}
+			job, err := postgres.NewMigrationDB(ctx, "notes", cfg)
+			if err != nil {
+				return err
+			}
+			defer job.Close()
+			return job.PingContext(ctx)
+		}
+		cfg := database(role)
+		if err := login(cfg); err != nil {
+			t.Fatalf("new database login failed: %s", sqlState(err))
+		}
+		wrong := cfg
+		wrong.PasswordFile = "/run/probe/old_" + role
+		if code := sqlState(login(wrong)); code != "28P01" {
+			t.Fatalf("old database credential: expected 28P01, got %s", code)
+		}
+		wrong = cfg
+		wrong.CAFile = "/run/probe/old_ca.crt"
+		if _, ok := errors.AsType[x509.UnknownAuthorityError](login(wrong)); !ok {
+			t.Fatal("old database CA accepted or unexpected error")
+		}
+	}
+	op := operator(t)
+	cfg := cacheConfig()
+	if err := openCache(t, cfg).Get(ctx, key(202)).Err(); !errors.Is(err, redis.Nil) {
+		t.Fatal("fresh cache credentials did not permit a cold GET")
+	}
+	wrong := cfg
+	wrong.PasswordFile = "/run/probe/old_notes_display"
+	if err := openCache(t, wrong).Get(ctx, key(202)).Err(); err == nil || !strings.Contains(err.Error(), "WRONGPASS") {
+		t.Fatal("old cache credential did not receive WRONGPASS")
+	}
+	wrong = cfg
+	wrong.CAFile = "/run/probe/old_ca.crt"
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](openCache(t, wrong).Get(ctx, key(202)).Err()); !ok {
+		t.Fatal("old cache CA accepted or unexpected error")
+	}
+	if op.Do(ctx, "ACL", "LOG", "RESET").Err() != nil {
+		t.Fatal("cannot reset expected ACL failures")
+	}
+	awaitReady(t, api)
+	request(ctx, api, display, item(202)).expect(t, 200, representation(202))
+	if op.PTTL(ctx, key(202)).Val() <= 0 {
+		t.Fatal("replacement process failed to refill cache")
+	}
+	checkACL(t, op)
+}
+
+func appPID(t *testing.T) int {
+	t.Helper()
+	matches, err := filepath.Glob("/proc/[0-9]*/cmdline")
+	if err != nil {
+		t.Fatal("cannot inspect test PID namespace")
+	}
+	pid := 0
+	for _, path := range matches {
+		cmd, err := os.ReadFile(path)
+		if err != nil || string(cmd) != "/app\x00-f\x00/config/service.yaml\x00" {
+			continue
+		}
+		found, err := strconv.Atoi(filepath.Base(filepath.Dir(path)))
+		if err != nil || found <= 1 || pid != 0 {
+			t.Fatal("unexpected application processes in private namespace")
+		}
+		pid = found
+	}
+	if pid == 0 {
+		t.Fatal("missing application in private namespace")
+	}
+	return pid
+}
+
+func signalAndCheckDrain(t *testing.T, pid int) {
+	t.Helper()
+	if syscall.Kill(pid, syscall.SIGTERM) != nil {
+		t.Fatal("could not send TERM to application")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
+	defer cancel()
+	for {
+		r := request(ctx, api, "/v1/double", `{"value":7}`)
+		if r.status == 503 {
+			r.expect(t, 503, "unavailable")
+			break
+		}
+		r.expect(t, 200, `{"result":14}`)
+	}
+	request(ctx, api, "/readyz", "").expect(t, 503, "unavailable")
+	request(ctx, api, "/livez", "").expect(t, 200, "")
+}
+
+func writes(t *testing.T, op *redis.Client) [2]int {
+	t.Helper()
+	stats, err := op.Info(t.Context(), "commandstats").Result()
+	if err != nil {
+		t.Fatal("no command statistics")
+	}
+	var calls [2]int
+	for i, name := range []string{"set", "del"} {
+		pattern := regexp.MustCompile("(?m)^cmdstat_" + name + ":calls=([0-9]+),")
+		match := pattern.FindStringSubmatch(stats)
+		if len(match) != 2 {
+			t.Fatalf("no %s control in command statistics", name)
+		}
+		calls[i], err = strconv.Atoi(match[1])
+		if err != nil || calls[i] <= 0 {
+			t.Fatal("invalid command counter")
+		}
+	}
+	return calls
+}
+
+func TestTerm(t *testing.T) {
+	ctx := t.Context()
+	awaitReady(t, api)
+	pid := appPID(t)
+	op := operator(t)
+	observer := session(t, "postgres")
+	blocker := session(t, "postgres")
+	request(ctx, api, display, item(206)).expect(t, 200, representation(206))
+	request(ctx, api, rename, change(206, 1, 206, "control")).expect(t, 200, `{"revision":2}`)
+	if n, err := op.Exists(ctx, key(206), key(203)).Result(); err != nil || n != 0 {
+		t.Fatal("expected cold keys after normal invalidation")
+	}
+	before := writes(t, op)
+	execSQL(t, blocker, "BEGIN; LOCK TABLE app.note IN ACCESS EXCLUSIVE MODE")
+	edit, show := make(chan reply, 1), make(chan reply, 1)
+	go func() { edit <- request(ctx, api, rename, change(204, 1, 204, "drained")) }()
+	held(t, observer, "notes_app", 1)
+	go func() { show <- request(ctx, api, display, item(203)) }()
+	held(t, observer, "notes_app", 2)
+	signalAndCheckDrain(t, pid)
+	assertSQL(t, observer, `SELECT count(*)=2 AND bool_or(query LIKE 'UPDATE app.note%') AND bool_or(query LIKE 'SELECT title,%')
+ FROM pg_stat_activity WHERE usename='notes_app' AND wait_event_type='Lock' AND cardinality(pg_blocking_pids(pid))>0`)
+	execSQL(t, blocker, "ROLLBACK")
+	(<-show).expect(t, 200, representation(203))
+	(<-edit).expect(t, 200, `{"revision":2}`)
+	assertSQL(t, observer, `SELECT title='drained' AND revision=2 AND (SELECT count(*)=1 FROM app.edit WHERE note_id=204 AND title='drained')
+ FROM app.note WHERE space_id=1 AND id=204`)
+	if after := writes(t, op); after != before {
+		t.Fatal("optional SET or DEL ran after the drain barrier")
+	}
+}
+
+func TestKill(t *testing.T) {
+	awaitReady(t, api)
+	pid := appPID(t)
+	observer := session(t, "postgres")
+	blocker := session(t, "postgres")
+	execSQL(t, blocker, "BEGIN")
+	assertSQL(t, blocker, "SELECT revision=1 FROM app.note WHERE space_id=1 AND id=205 FOR NO KEY UPDATE")
+	edit := make(chan reply, 1)
+	go func() { edit <- request(t.Context(), api, rename, change(205, 1, 205, "retry")) }()
+	held(t, observer, "notes_app", 1)
+	signalAndCheckDrain(t, pid)
+	assertSQL(t, observer, `SELECT count(*)=1 FROM pg_stat_activity WHERE usename='notes_app' AND wait_event_type='Lock' AND query LIKE 'UPDATE app.note%' AND cardinality(pg_blocking_pids(pid))>0`)
+	if syscall.Kill(pid, syscall.SIGKILL) != nil {
+		t.Fatal("failed to force stop blocked process")
+	}
+	if r := <-edit; r.err == nil || r.status != 0 {
+		t.Fatal("killed process incorrectly acknowledged write")
+	}
+	execSQL(t, blocker, "ROLLBACK")
+	bound, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for {
+		var active bool
+		err := observer.QueryRow(bound, "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE usename='notes_app')").Scan(&active)
+		if err != nil {
+			t.Fatal("application session survived process death")
+		}
+		if !active {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	assertSQL(t, observer, `SELECT revision=1 AND NOT EXISTS(SELECT FROM app.edit WHERE note_id=205)
+ FROM app.note WHERE space_id=1 AND id=205`)
+}
+
+func TestAfterKill(t *testing.T) {
+	awaitReady(t, api)
+	ctx := t.Context()
+	observer := session(t, "postgres")
+	for _, test := range []struct {
+		id    int
+		title string
+	}{{204, "drained"}, {205, "retry"}} {
+		for range 2 {
+			request(ctx, api, rename, change(test.id, 1, test.id, test.title)).expect(t, 200, `{"revision":2}`)
+		}
+		assertSQL(t, observer, `SELECT title=$2 AND revision=2 AND (SELECT count(*)=1 AND bool_and(title=$2) FROM app.edit WHERE note_id=$1)
+   FROM app.note WHERE space_id=1 AND id=$1`, test.id, test.title)
+		request(ctx, api, "/v1/notes/get", item(test.id)).expect(t, 200, fmt.Sprintf(`{"title":%q,"revision":2}`, test.title))
+	}
+}
