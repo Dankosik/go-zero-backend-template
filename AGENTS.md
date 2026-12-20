@@ -24,6 +24,16 @@ return db.Transaction(ctx, func(tx pgx.Tx) error {
 
 Here `Publish` records the obligation in the same transaction. If enqueueing fails, the order rolls back. After commit, the shared relay handles delivery and retries with the same event ID. Consumers must tolerate redelivery.
 
+## Branches and parallel agents
+
+* **Keep primary `main` read-only for development.** Check the root, `git status -sb` and `git worktree list`. Reuse your assigned checkout. For new work, run `git fetch origin main` and use `origin/main` or the explicitly assigned integration SHA as the base.
+* **One branch and checkout per concurrent writer.** Prefer independent clones to avoid shared Git locks. After a local clone, point `origin` back to the server and fetch again. For linked worktrees use `git worktree add --no-track -b codex/<task> <sibling-path> <base>`. Isolate ports, Compose projects and databases. Readers may share a checkout.
+* **Assign ownership before editing.** Specify each writer’s base SHA, branch, path and non-overlapping file scope. Assign shared contracts, generated bindings, migrations and module files to one writer per change. Integrate prerequisites first. Coordinate any overlap before continuing.
+* **Only the owner syncs a branch.** Stage only your edits. Save progress in local commits. Never use `git stash` across linked worktrees or disturb another session’s changes.
+* **Check drift** before final validation, PR creation and merge with `git fetch origin main` and `git rev-list --left-right --count origin/main...HEAD`. Rebase an outdated private branch before first push. On published or shared branches, merge the base for overlapping changes without rewriting history. Leave unrelated drift alone on open PRs.
+* **Integrate related commits one at a time.** Return the SHA, changed paths, checks and gaps. Resolve conflicts in source contracts and regenerate affected bindings. The coordinator reruns affected checks on the combined tree. [Independent PRs](.github/workflows/README.md#merging-several-reviews) may proceed in parallel.
+* **Publish and merge only when authorized.** Push with `git push origin HEAD:refs/heads/<branch>` without `-u`. Squash after required checks pass and verify the intended PR revision landed. Only the coordinator updates clean local `main` after fetching, using `git merge --ff-only origin/main`. From outside the task checkout, retire only your own clean, idle workspace and merged branch with the tool that created them.
+
 ## Repository guidance
 
 Read the [project status](README.md), [ownership rules](docs/architecture/README.md) and [roadmap](docs/roadmap.md) before changing an affected module. The design describes planned behavior. Check the actual implementation and available commands before claiming support.
