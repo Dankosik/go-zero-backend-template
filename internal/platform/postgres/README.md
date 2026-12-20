@@ -16,6 +16,8 @@ Use numeric loopback, a single endpoint and a CA file that verifies the server's
 
 ## Budgets and diagnosis
 
+See the [incident procedure](../../../docs/operations/README.md#database-and-cache-incidents) for restart, rotation and shutdown. An updated file alone does not refresh the credentials or trust in an existing pool. Check new connections with both positive and negative controls. Graceful close waits for every lease. If the process is killed, reconcile in-flight work before authorizing a second effect.
+
 Start with four slots per application process and one for the migrator. Budget old and new processes, other clients, maintenance and reserved slots against the actual primary limit. Measure under the target workload. No floor forces idle connections. The example allows 500 ms per connection, a two-second startup, 150 ms for readiness, 50 ms for Acquire within a 450 ms operation and a 50 ms response reserve under the parent deadline. Application sessions use 75 ms lock, 250 ms statement and two-second idle transaction timeouts. These are local trial values.
 
 Compare acquired, idle and constructing counts with cancellations, empty-pool wait time and per-phase results. Inspect active sessions and blockers privately. Never log query arguments, raw driver errors or credentials. A timeout does not establish that a server operation stopped.

@@ -37,6 +37,10 @@ The attempt lock is `out/.checking`. On abrupt interruption, confirm there is no
 
 ## Evidence boundaries
 
+The [data controls](integration/policy_test.go) exercise the real selector on separate Git comparisons, including a known Go file, SQL, adding and removing a data configuration and mixed changes. They also require the named test recorder to reject an omitted case or skip and the product runner to fail without Docker. A smoke marker split across two read buffers must still block the evidence check.
+
+For a database release compare the executable SHA-256 and every migration notice with security.json. Check the manifest identity in image.json and smoke.json, then inspect the [schema handoff](../docs/operations/release.md#postgresql-artifacts). Repeat verification on copies with a changed binary, SQL, notice or digest. Do not repair a partial report by copying individual successes from another run.
+
 The [four export variants](data.md#product-matrix) additionally check per-command dependencies. The recorded source SHA must match the template checkout during export. Later product checks can verify its shape and the declared composition locally. Authenticate provenance externally before release. On failed regeneration restore the matching tool and input set, preserving product edits and historical SQL.
 
 The [Stage 2 build comparison](repository-build.md) separates warm export timings, real runtime behavior and the independent product check.

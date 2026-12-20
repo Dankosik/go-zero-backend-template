@@ -6,12 +6,12 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"example.com/backend/internal/probe"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -24,22 +24,8 @@ type reply struct {
 }
 
 func request(ctx context.Context, address, path, body string) reply {
-	method := http.MethodPost
-	if body == "" {
-		method = http.MethodGet
-	}
-	req, err := http.NewRequestWithContext(ctx, method, address+path, strings.NewReader(body))
-	if err != nil {
-		return reply{err: err}
-	}
-	req.Header.Set("Content-Type", "application/json")
-	r, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return reply{err: err}
-	}
-	defer r.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(r.Body, 8192))
-	return reply{r.StatusCode, strings.TrimSpace(string(data)), err}
+	r := probe.Send(ctx, address+path, body, "application/json", 8192)
+	return reply{r.Status, strings.TrimSpace(string(r.Body)), r.Err}
 }
 
 func (r reply) expect(t *testing.T, status int, body string) {
@@ -66,14 +52,9 @@ func awaitReady(t *testing.T, address string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	for {
-		if r := request(ctx, address, "/readyz", ""); r.err == nil && r.status == 200 {
-			return
-		}
-		if ctx.Err() != nil {
-			t.Fatal("API did not become ready")
-		}
-		time.Sleep(10 * time.Millisecond)
+	r := probe.WaitReady(ctx, address, 200, 8192)
+	if r.Err != nil || r.Status != 200 {
+		t.Fatalf("API readiness failed, HTTP %d (%T)", r.Status, r.Err)
 	}
 }
 

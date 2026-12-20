@@ -201,7 +201,7 @@ func waitLog(t *testing.T, id, needle string) {
 			return
 		}
 		if time.Now().After(end) || docker(t, "inspect", "--format", "{{.State.Running}}", id) != "true" {
-			t.Fatalf("missing barrier %s in isolated observer: %s", needle, docker(t, "logs", id))
+			t.Fatalf("missing barrier %s in isolated observer", needle)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}

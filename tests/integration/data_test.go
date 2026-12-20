@@ -4,7 +4,9 @@ package integration_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json/v2"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"example.com/backend/internal/probe"
 	"gopkg.in/yaml.v2"
 )
 
@@ -171,10 +174,45 @@ func (l *lab) rejectMismatches(t *testing.T, c composition) {
 	run(t, l.product, "just", "list-targets", "--json")
 }
 
+func (l *lab) smokeProduct(t *testing.T, name string) (string, []byte) {
+	t.Helper()
+	id := name + "/" + name
+	cmd := exec.CommandContext(t.Context(), "just", "smoke", name)
+	cmd.Dir = l.product
+	out, err := cmd.CombinedOutput()
+	var image string
+	if _, stat := os.Stat(l.product + "/out/local/images/" + id + "/image.json"); err == nil || stat == nil {
+		image = l.built(t, name)
+	}
+	if bytes.Contains(out, []byte(probe.Marker)) {
+		t.Fatal("sensitive marker in product smoke output")
+	}
+	if err != nil {
+		location := regexp.MustCompile(`[a-z]+_test\.go:[0-9]+:`).FindAll(out, -1)
+		if len(location) > 0 && bytes.Contains(out, []byte("--- FAIL: TestContainers")) {
+			t.Fatalf("%s product image smoke failed at %s %v", id, location[len(location)-1], err)
+		}
+		t.Fatalf("%s product image build or smoke failed: %v", id, err)
+	}
+	for _, step := range []string{"healthy", "drain"} {
+		if !bytes.Contains(out, []byte(id+" "+step+" passed")) {
+			t.Fatalf("missing product smoke control %s %s", id, step)
+		}
+	}
+	return image, out
+}
+
 func (l *lab) buildImage(t *testing.T) {
 	t.Helper()
-	run(t, l.product, "just", "image", "notes")
-	l.app = l.built(t, "notes")
+	var out []byte
+	l.app, out = l.smokeProduct(t, "notes")
+	var selected map[string]string
+	check(t, json.Unmarshal(read(t, l.product+"/.foundation.json"), &selected))
+	for feature, msg := range map[string]string{"postgres": "notes/notes isolated PostgreSQL applied=", "cache": "notes isolated Valkey ready"} {
+		if bytes.Contains(out, []byte(msg)) != (selected[feature] == "true") {
+			t.Fatalf("product smoke did not match %s selection", feature)
+		}
+	}
 }
 
 func (l *lab) built(t *testing.T, name string) string {
@@ -185,9 +223,13 @@ func (l *lab) built(t *testing.T, name string) string {
 		Platform string `json:"platform"`
 	}
 	id := name + "/" + name
-	check(t, json.Unmarshal(read(t, l.product+"/out/local/images/"+id+"/image.json"), &image))
-	if !strings.HasPrefix(image.Repo, "local-") || !strings.HasSuffix(image.Repo, "/"+id) || image.Platform != "linux/"+l.arch || !strings.HasPrefix(image.ID, "sha256:") || !idPattern.MatchString(image.ID[7:]) {
-		t.Fatal("invalid image record")
+	root, err := filepath.EvalSymlinks(l.product)
+	check(t, err)
+	checkout := sha256.Sum256([]byte(root + "\n"))
+	repo := fmt.Sprintf("local-%x/%s", checkout[:8], id)
+	record, err := os.ReadFile(l.product + "/out/local/images/" + id + "/image.json")
+	if err != nil || json.Unmarshal(record, &image) != nil || image.Repo != repo || image.Platform != "linux/"+l.arch || !strings.HasPrefix(image.ID, "sha256:") || !idPattern.MatchString(image.ID[7:]) {
+		t.Fatal("missing or invalid product image record")
 	}
 	tag := image.Repo + ":local"
 	t.Cleanup(func() {
@@ -196,6 +238,10 @@ func (l *lab) built(t *testing.T, name string) string {
 			t.Error("could not retire owned image tag")
 		}
 	})
+	var refs map[string]string
+	if json.Unmarshal(read(t, l.product+"/out/local/refs.json"), &refs) != nil || refs[id] != image.ID {
+		t.Fatalf("%s local image reference mismatch", id)
+	}
 	if docker(t, "image", "inspect", "--format", "{{.Id}} {{.Config.User}}", tag) != image.ID+" 65532:65532" {
 		t.Fatal("expected non-root image at the built ID")
 	}
@@ -229,10 +275,10 @@ func (l *lab) serve(t *testing.T) string {
 	return id
 }
 
-func (l *lab) prepareService(t *testing.T, config string) string {
+func (l *lab) prepareService(t *testing.T, config string, options ...string) string {
 	t.Helper()
-	return l.create(t, "65532:65532", "/app", []string{"--mount", bind(l.scratch+"/notes_app", "/run/notes"),
-		"--mount", bind(config, "/config/service.yaml")}, l.app, "-f", "/config/service.yaml")
+	return l.create(t, "65532:65532", "/app", append(options, "--mount", bind(l.scratch+"/notes_app", "/run/notes"),
+		"--mount", bind(config, "/config/service.yaml")), l.app, "-f", "/config/service.yaml")
 }
 
 func (l *lab) another(t *testing.T, port string, fault bool) string {
@@ -286,6 +332,9 @@ func (l *lab) prepareProbe(t *testing.T, name string) string {
 	mounts := []string{"--mount", bind(path, "/case"), "--mount", bind(l.scratch+"/probe", "/run/probe")}
 	if name == "TestRevoked" {
 		mounts = append(mounts, "--mount", "type=bind,src="+l.scratch+"/notes_app/access,dst=/grant")
+	}
+	if name == "TestTerm" || name == "TestKill" {
+		mounts = append(mounts, "--pid", "container:"+l.network)
 	}
 	return l.create(t, "65532:65532", "/case", mounts, l.runtime, "-test.v", "-test.timeout=45s", "-test.run=^"+name+"$")
 }
@@ -379,6 +428,7 @@ func TestData(t *testing.T) {
 		return
 	}
 	t.Run("sessions", func(t *testing.T) { l.probe(t, "TestSessions") })
+	t.Run("responses", func(t *testing.T) { l.probe(t, "TestResponseGuard") })
 	t.Run("stock", func(t *testing.T) { l.probe(t, "TestStock") })
 	t.Run("rollback", func(t *testing.T) { l.probe(t, "TestRollback") })
 	api := l.serve(t)
@@ -416,4 +466,5 @@ func TestData(t *testing.T) {
 	stop(t, second)
 	t.Run("upgrade", l.upgrade)
 	stop(t, api)
+	check(t, probe.StopPostgres(l.pg))
 }

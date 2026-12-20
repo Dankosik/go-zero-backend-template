@@ -4,6 +4,7 @@ package probe_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"example.com/backend/internal/probe"
+	"gopkg.in/yaml.v2"
 )
 
 func terminate(t *testing.T, id string) {
@@ -33,12 +35,14 @@ func terminate(t *testing.T, id string) {
 
 func checkLogs(t *testing.T, id string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
 	defer cancel()
 	data, err := exec.CommandContext(ctx, "docker", "logs", id).CombinedOutput()
-	require(t, err)
+	if err != nil {
+		t.Errorf("cannot inspect process output: %v", err)
+	}
 	if strings.Contains(string(data), probe.Marker) {
-		t.Fatal("sensitive marker in service logs")
+		t.Error("sensitive marker in process logs")
 	}
 }
 
@@ -74,6 +78,8 @@ func (g group) probe(t *testing.T, bin, id, mode string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "docker", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	cmd.Stdin = strings.NewReader(logs)
 	stdout, err := cmd.StdoutPipe()
 	require(t, err)
@@ -89,6 +95,9 @@ func (g group) probe(t *testing.T, bin, id, mode string) {
 	lines := bufio.NewScanner(stdout)
 	for lines.Scan() {
 		line := lines.Text()
+		if strings.Contains(line, probe.Marker) {
+			t.Error("sensitive marker in smoke probe output")
+		}
 		switch {
 		case line == "SMOKE_TERM":
 			if mode != "drain" || term {
@@ -109,6 +118,9 @@ func (g group) probe(t *testing.T, bin, id, mode string) {
 	}
 	require(t, lines.Err())
 	err = cmd.Wait()
+	if bytes.Contains(stderr.Bytes(), []byte(probe.Marker)) {
+		t.Error("sensitive marker in smoke probe stderr")
+	}
 	if err != nil || term != (mode == "drain") || !pass {
 		t.Fatalf("%s %s probe failed during %s (%v, TERM=%t, passed=%t)", g.App.ID, mode, phase, err, term, pass)
 	}
@@ -135,7 +147,7 @@ func (g group) invalidStartup(t *testing.T) {
 		if file != "" {
 			args = append(args, "--mount", mount(file, configPath))
 		}
-		id := docker(t, append(args, g.App.Ref)...)
+		id := createContainer(t, 20*time.Second, append(args, g.App.Ref))
 		ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 		out, err := exec.CommandContext(ctx, "docker", "start", "--attach", id).CombinedOutput()
 		cancel()
@@ -149,6 +161,15 @@ func (g group) invalidStartup(t *testing.T) {
 
 func (g group) controlled(t *testing.T, bin string) {
 	config := fmt.Sprintf("Profile: local\nListenOn: %s\nTimeoutMillis: 2000\nMaxBytes: 4096\nMaxConcurrent: 32\nPeer:\n  Target: %s\n  TimeoutMillis: 1900\n", g.App.Listen, g.App.Peer)
+	if g.Network != "" {
+		var values map[string]any
+		require(t, yaml.UnmarshalStrict(read(t, g.App.File), &values))
+		values["TimeoutMillis"] = 2000
+		values["Peer"] = map[string]any{"Target": g.App.Peer, "TimeoutMillis": 1900}
+		data, err := yaml.Marshal(values)
+		require(t, err)
+		config = string(data)
+	}
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	require(t, err)
 	g.App.File = filepath.Join(dir, "drain.yaml")
@@ -161,20 +182,24 @@ func (g group) controlled(t *testing.T, bin string) {
 func (g group) verify(t *testing.T) evidence {
 	bin := g.compile(t)
 	g.invalidStartup(t)
+	stores := g.stores(t)
 	app := g.up(t)
 	result := evidence{image: g.App.image, Platform: g.App.Platform, UID: 65532, GID: 65532, ConfigHash: g.App.Hash,
-		Checks: []string{"startup-refusals", "runtime-inspection", "healthy"}}
+		MigrationManifest: g.App.MigrationManifest,
+		Checks:            append([]string{"startup-refusals", "runtime-inspection", "healthy"}, stores...)}
 	if g.Peer != nil {
 		peer := g.startPeer(t, app)
 		g.probe(t, bin, app, "healthy")
 		terminate(t, peer)
 		g.probe(t, bin, app, "outage")
 		docker(t, "start", peer)
-		g.inspect(t, peer, *g.Peer, "container:"+app)
+		g.inspect(t, peer, *g.Peer, g.peerNetwork(app))
 		g.probe(t, bin, app, "healthy")
 		terminate(t, peer)
 		terminate(t, app)
-		g.cleanup(t)
+		if g.Network == "" {
+			g.cleanup(t)
+		}
 		g.controlled(t, bin)
 		result.Peers = []image{g.Peer.image}
 		result.Checks = append(result.Checks, "peer-outage", "peer-recovery", "drain")

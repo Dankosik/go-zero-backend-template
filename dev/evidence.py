@@ -24,6 +24,7 @@ MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 PREDICATE = "https://slsa.dev/provenance/v1"
 PLATFORM = "linux/amd64"
 MIB = 1024 * 1024
+PROBE_MARKER = b"smoke-sensitive-probe"
 
 
 def require(ok, message):
@@ -78,8 +79,14 @@ def inventory(root, *, sealed=False):
             total += info.st_size
             require(total <= 4 * 1024 * MIB and len(files) < 100000 and
                     (info.st_size <= 64 * MIB or "/oci/blobs/sha256/" in name), "candidate too large")
+            checksum = hashlib.sha256()
             with path.open("rb") as stream:
-                files[name] = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+                overlap = b""
+                while chunk := stream.read(MIB):
+                    require(PROBE_MARKER not in overlap + chunk, "sensitive smoke marker in evidence")
+                    checksum.update(chunk)
+                    overlap = chunk[1 - len(PROBE_MARKER):]
+            files[name] = "sha256:" + checksum.hexdigest()
 
     visit(root)
     return files
@@ -186,6 +193,23 @@ def verify_context(directory, target, manifests, tested, config_hash):
             require(digest(source)[7:] == checksum, f"{name}: differs from tested commit")
 
 
+def check_migrator(security, files, local, include):
+    tool = "_tools/dev/migrate"
+    scan, = [entry for entry in security["go"] if entry["target"] == tool]
+    require(scan["mode"] == "binary" and not scan["tests"] and
+            scan["profile"] == dict(GOOS="linux", GOARCH="amd64", GOAMD64="v1", CGO_ENABLED="0")
+            and re.fullmatch(SCHEMA["$defs"]["digest"]["pattern"], scan["subject"]),
+            "expected the scanned Linux migration binary")
+    if local:
+        require(digest((ROOT / "out/linux" / tool / "app").read_bytes()) == scan["subject"],
+                "migration scan subject differs from the direct Linux build")
+    record = security["notices"][tool]
+    actual = {name: value for name, value in files.items() if name.startswith(f"notices/{tool}/")}
+    require(record["files"] == len(record["digests"]) > 0 and
+            actual == (record["digests"] if include else {}), "missing or altered migration license notices")
+    return scan["subject"], set(actual)
+
+
 def verify_inputs(folder, files, action):
     local = action == "check"
     inputs = read(folder / "inputs.json")
@@ -230,6 +254,15 @@ def verify_inputs(folder, files, action):
         require(subject in targets and inputs["base"], "expected a candidate request for a planned target")
         validate_version(inputs["version"])
     projected = expected.copy()
+    migration_digest = None
+    require("dev/migrate" in plan["tools"] or not any(t.get("postgres") for t in targets.values()),
+            "PostgreSQL target missing its migration tool")
+    if "dev/migrate" in plan["tools"]:
+        ship = bool(subject and targets[subject].get("postgres"))
+        migration_digest, licenses = check_migrator(security, files, local, action != "verify" or ship)
+        expected.update(licenses)
+        if ship:
+            projected.update(licenses)
     records = {k: read(folder / "images" / k / "image.json") for k in targets}
     images = {}
     for key, target in targets.items():
@@ -244,7 +277,17 @@ def verify_inputs(folder, files, action):
         image = records[key]
         smoke = read(directory / "smoke.json")
         scan = read(directory / "security.json")
+        if target.get("postgres"):
+            require(image["migration_manifest"] == smoke["migration_manifest"] and
+                    re.fullmatch(SCHEMA["$defs"]["digest"]["pattern"], image["migration_manifest"]),
+                    f"{key}: migration smoke identity mismatch")
+        else:
+            require("migration_manifest" not in image and "migration_manifest" not in smoke,
+                    f"{key}: unexpected migration identity")
         probes = ["startup-refusals", "runtime-inspection", "healthy"]
+        for component, check in (("postgres", "postgres-migration"), ("cache", "valkey-acl")):
+            if any(targets[item].get(component) for item in [key, *peers]):
+                probes.append(check)
         if peers:
             probes.extend(["peer-outage", "peer-recovery"])
         probes.extend(["ticks", "stopped"] if target["kind"] == "worker" else ["drain"])
@@ -291,7 +334,8 @@ def verify_inputs(folder, files, action):
                     f"{key}: migration command mode changed")
             manifest = read(folder / package / "manifest.json")
             migrations = compatibility["migrations"]
-            require(migrations["status"] == "pass" and
+            require(migrations["status"] == "pass" and manifest["binary"] == migration_digest and
+                    files[package + "manifest.json"] == image["migration_manifest"] and
                     manifest == dict(owner=owner, target=key, revision=tested, image=image["digest"],
                                      binary=files[package + "migrate"], check=files[package + schema + "/verify.sql"],
                                      files=migrations["owners"][schema]),
@@ -303,9 +347,8 @@ def verify_inputs(folder, files, action):
                 require(files[path] == entry["sha256"], f"{key}: SQL hash mismatch")
                 payload.add(path)
             if local:
-                require(digest((ROOT / "out/linux/_tools/dev/migrate/app").read_bytes()) == manifest["binary"]
-                        and digest((ROOT / schema / "verify.sql").read_bytes()) == manifest["check"],
-                        f"{key}: migration binary or postconditions differ from source build")
+                require(digest((ROOT / schema / "verify.sql").read_bytes()) == manifest["check"],
+                        f"{key}: postconditions differ from source build")
         if local:
             with (ROOT / "out/linux" / key / "app").open("rb") as stream:
                 require(hashlib.file_digest(stream, "sha256").hexdigest() == image["binary_sha256"],
@@ -326,6 +369,10 @@ def verify_inputs(folder, files, action):
             require(files[path] == "sha256:" + value, f"{path}: corrupt blob")
             payload.add(path)
         syft = read(directory / "inventory.syft.json")
+        catalog = syft["descriptor"]["configuration"]["packages"]
+        require(catalog["golang"]["local-mod-cache-dir"] == "/nonexistent/go/pkg/mod"
+                and catalog["java-archive"]["maven-localrepository-dir"] == "/nonexistent/.m2/repository",
+                f"{key}: machine-specific inventory paths")
         packages = read(directory / "sbom.spdx.json")["packages"]
         require(attested == provenance and
                 files[prefix + "inventory.syft.json"] == scan["inventory"] and

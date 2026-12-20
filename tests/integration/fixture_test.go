@@ -54,7 +54,7 @@ func (l *lab) installNotes(t *testing.T, c composition) {
 		if path == contract || d.Name() == "00003_subtitle.sql" || d.Name() == "verify.sql" {
 			return nil
 		}
-		if !c.Postgres && (strings.HasPrefix(d.Name(), "rename") || d.Name() == "display_test.go" || d.Name() == "invalidate.go") {
+		if !c.Postgres && (strings.HasPrefix(d.Name(), "rename") || d.Name() == "display_test.go" || d.Name() == "servicecontext_test.go" || d.Name() == "invalidate.go") {
 			return nil
 		}
 		install(path)

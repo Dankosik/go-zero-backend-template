@@ -195,3 +195,5 @@ Run the product's verification and compatibility checks before advancing its rec
 ## Adopt PostgreSQL
 
 Start with a [new export](../../README.md#add-a-database-to-one-service). Keep the service profile under generator control. Change the API contract, generate the editable stubs, implement the handler, logic and persistence, then regenerate twice. Compare existing SQL and edited scaffolds byte for byte. Follow the [operating procedure](../../internal/platform/postgres/README.md) before starting a writer. For existing products compare two clean exports, review the patch and keep a copy of every service-owned file.
+
+Run `just smoke S/C` for the [isolated store checks](../../deploy/README.md#data-commands). A new service owns its smoke operation and SQL. Use `just run S/C` for an explicitly provisioned local environment. A neighboring API should still pass its own build, tests and smoke run while the stores are stopped. See the [process tests](../../tests/data.md#process-failures) for shutdown, login replacement and retry evidence.

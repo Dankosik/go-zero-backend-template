@@ -13,6 +13,16 @@ just smoke S/C
 
 `up` runs the selected process and its declared RPC peer, if any. It checks the actual operation before returning. Repeating `up` reuses a healthy group with identical image IDs and configuration hashes. A change replaces that group. `probe` tests the running group and `down` removes it. A disposable `smoke` run uses its own group and checks startup refusals, normal operation and termination.
 
+Before starting a group, `smoke`, `up` and the local runtime check match the selected command and any RPC peer in `refs.json` against their own `image.json` records. Docker must report the same ID, local tag and platform. On a mismatch, rebuild the affected command and its peer in the same checkout. Do not repair the records by editing IDs. The local checkout and daemon must be trusted.
+
+## Data commands
+
+Use `just smoke S/C` after wiring a selected command. It builds the real non-root image and supplies short-lived test files under the configured `/run/` paths. The test only supports a local Docker socket and the documented loopback ports. No host database, cache, password or service identity participates. The service-owned probe must exercise an operation on a fresh installation. Provide any additional synthetic seed or access policy inside the isolated test boundary.
+
+* With PostgreSQL, the owner is the service name. The driver starts the pinned server, checks TLS-only host authentication and runs the operator SQL. A separate migration process must install at least one version before the driver grants CONNECT to the application. In candidate verification it runs the packaged job against the recorded revision, image digest and migration manifest. A local smoke run builds a temporary job from current source.
+* With Valkey, the driver issues a separate display credential for the service and limits its commands to GET, SET and DEL under `local:S:display:*`. It verifies the authenticated TLS exchange, a positive lifetime and the returned value. The application receives only its own secret files and the CA. A cache outage does not remove readiness in the sample.
+* The test also prepares dependencies declared by an RPC peer. Stateless commands, including siblings in the same project, do not start stores. Interactive `up` and `probe` retain the stateless Compose contract. Use `just run S/C` with provisioned local resources for a long-lived data command.
+
 ## What runs
 
 The [Compose file](compose.yaml) starts the application with networking disabled. A peer and a temporary probe can join its network namespace. The only reachable addresses are inside this shared loopback network. There are no published ports or data volumes. Use `just run S/C` for direct access from the host.
@@ -27,8 +37,10 @@ During drain the probe waits for a new TCP connection to be refused. A connectio
 
 ## Recovery
 
+For direct `docker create` and detached `docker run`, a late ID still fails the check. After the 20-second application limit or the two-minute store limit the driver allows up to 45 seconds for Docker to finish before checking the run's ownership labels. Stateless Compose startup has its own 30-second limit. If the daemon remains stalled, check for late containers when it recovers.
+
 Interactive state and its lock are under `out/local/compose/<key>/`. The key hashes the physical checkout path and command ID. If startup was interrupted, first verify no driver still holds the lock. Remove only that stale, empty `lock` directory. Run `bash dev/smoke.sh down S/C` with the exact ID even if the command has since been removed from the plan. Then run `just up S/C` again.
 
 Disposable runs print a random project and owner before startup. After a hard interruption, inspect `docker ps -a --filter label=dev.smoke.owner=OWNER` and compare the project and full container IDs with that run. Stop and remove only confirmed containers, starting with the peer and probe. On ephemeral CI runners discard the runner if ownership is uncertain. Avoid global prune and keep other projects' volumes intact.
 
-This local environment covers stateless processes. Database provisioning, cache, messaging, observability and identity profiles remain future work. Production deployment, TLS, durable data and access policy belong to the deployment environment.
+For a failed data smoke run inspect the recorded owner, network mode and the database volume of the matching container. Remove only those disposable containers and their own anonymous volumes, with the network owner last. A new run starts from an empty database. Preserve independently provisioned data and migration history. Production deployment, workload identities, trust, storage and recovery belong to the operator.

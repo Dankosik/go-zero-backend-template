@@ -145,7 +145,10 @@ def profile(inputs):
     return name, reason
 
 
-def data_input(path):
+DATA_SECTION = re.compile(rb"""(?i)(?:^|[\s,{])["']?(?:postgres|cache)["']?\s*:""")
+
+
+def data_input(path, old):
     if path.endswith(".sql") or path in {"go.mod", "go.sum", "build/Dockerfile", "build/docker-bake.hcl",
                                        ".dockerignore", "justfile", "dev/postgres.just"}:
         return True
@@ -160,8 +163,11 @@ def data_input(path):
     owner = re.match(r"services/([a-z][a-z0-9]*)/", path)
     if owner and not PROSE.fullmatch(path):
         root = Path("services", owner[1])
+        if old.strip(b"0") and re.fullmatch(r"services/\w+/etc/[^/]+\.yaml", path):
+            if DATA_SECTION.search(subprocess.check_output(["git", "cat-file", "blob", old])):
+                return True
         return (root / "migrations").exists() or any(
-            re.search(rb"(?im)^(?:postgres|cache)\s*:", config.read_bytes()) for config in (root / "etc").glob("*.yaml"))
+            DATA_SECTION.search(config.read_bytes()) for config in (root / "etc").glob("*.yaml"))
     return False
 
 
@@ -173,7 +179,7 @@ def select_checks(fields, packages):
                                            (b":100644", b"100644", b"M")):
             return "full", "deletion, move or file mode change"
         path = os.fsdecode(filename)
-        if data_input(path):
+        if data_input(path, old):
             return "full", "data runtime, distribution or verification input"
         if PROSE.fullmatch(path):
             if any(b"//go:embed" in f.read_bytes()
@@ -403,9 +409,16 @@ def record_tests(mode, stage):
     if mode == "template" or selected.get("postgres") == "true":
         required.update({(root + "/dev/migrate", "TestMigrationInput"),
                          (root + "/dev/migrate", "TestMigrationVersions")})
+        required.update((root + "/internal/platform/postgres", name) for name in (
+            "TestNewPoolUsesOnlyTheConfiguredApplicationSession", "TestNewMigrationDBRequiresOneMigratorSession",
+            "TestConstructorsRequireTheSelectedOwnerAndRole", "TestConstructorsRequireLiveBoundedContext",
+            "TestConstructorsRejectInvalidTargets", "TestConstructorsRejectInvalidFiles",
+            "TestConstructorsRejectAmbientPostgresSettings"))
     if mode == "template" or selected.get("cache") == "true":
-        required.update({(root + "/internal/platform/redis", "TestNewClientPinsAddressCredentialsAndTrust"),
-                         (root + "/internal/platform/redis", "TestNewClientBoundsEachPoolIndependently")})
+        required.update((root + "/internal/platform/redis", name) for name in (
+            "TestNewClientPinsAddressCredentialsAndTrust", "TestNewClientBoundsEachPoolIndependently",
+            "TestNewClientUsesOneBoundedAttempt", "TestNewClientRejectsInvalidTargets",
+            "TestNewClientRequiresExternalCAAndSingleLinePassword"))
     focused = stage.split("+")
     require(stage in ("plain", "source") or set(focused) <= {
         "service", "race", "contracts", "adoption", "export", "images", "worker", "dependencies"

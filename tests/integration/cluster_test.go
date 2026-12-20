@@ -5,15 +5,9 @@ package integration_test
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/x509"
 	"encoding/json/v2"
-	"encoding/pem"
+	"errors"
 	"fmt"
-	"math/big"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,9 +15,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"example.com/backend/internal/probe"
 )
 
-const pgImage = "postgres:18.7-bookworm@sha256:d010eedf02d9fddccef1645e12d6ea4154b2b412606e130bc2149740613fcbc0"
+const pgImage = probe.PostgresImage
 
 type lab struct {
 	root, product, scratch, arch, network, pg, runtime, app string
@@ -69,54 +65,28 @@ func docker(t *testing.T, args ...string) string {
 
 func (l *lab) secrets(t *testing.T, c composition) {
 	t.Helper()
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	check(t, err)
-	now := time.Now()
-	ca := &x509.Certificate{SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true,
-		KeyUsage: x509.KeyUsageCertSign, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour)}
-	der, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
-	check(t, err)
-	crt := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	var servers []string
 	if c.Postgres {
 		servers = append(servers, "postgres")
 		for _, who := range []string{"postgres", "notes_app", "notes_migrator", "neighbor_app", "neighbor_migrator"} {
-			password := []byte(rand.Text())
+			password := probe.Password()
 			write(t, l.scratch+"/probe/"+who, password)
 			switch who {
 			case "notes_app", "notes_migrator", "postgres":
-				dir := l.scratch + "/" + who
-				write(t, dir+"/password", password)
-				if who != "postgres" {
-					write(t, dir+"/ca.crt", crt)
-				}
+				write(t, l.scratch+"/"+who+"/password", password)
 			}
 		}
-	} else {
-		write(t, l.scratch+"/notes_app/ca.crt", crt)
 	}
-	write(t, l.scratch+"/probe/ca.crt", crt)
-	otherKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	check(t, err)
-	other, err := x509.CreateCertificate(rand.Reader, ca, ca, &otherKey.PublicKey, otherKey)
-	check(t, err)
-	write(t, l.scratch+"/probe/other.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: other}))
 	if c.Cache {
 		servers = append(servers, "valkey")
 	}
-	for i, server := range servers {
-		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		check(t, err)
-		cert := &x509.Certificate{SerialNumber: big.NewInt(2 + int64(i)), IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
-			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, NotBefore: ca.NotBefore, NotAfter: ca.NotAfter}
-		signed, err := x509.CreateCertificate(rand.Reader, cert, ca, &key.PublicKey, caKey)
-		check(t, err)
-		private, err := x509.MarshalPKCS8PrivateKey(key)
-		check(t, err)
-		write(t, l.scratch+"/"+server+"/server.key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: private}))
-		write(t, l.scratch+"/"+server+"/server.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: signed}))
-		write(t, l.scratch+"/"+server+"/ca.crt", crt)
+	crt := probe.IssueTLS(t, l.scratch, servers...)
+	write(t, l.scratch+"/probe/ca.crt", crt)
+	write(t, l.scratch+"/notes_app/ca.crt", crt)
+	if c.Postgres {
+		write(t, l.scratch+"/notes_migrator/ca.crt", crt)
 	}
+	write(t, l.scratch+"/probe/other.crt", probe.IssueTLS(t, l.scratch))
 }
 
 func bind(src, dst string) string {
@@ -186,10 +156,16 @@ func (l *lab) create(t *testing.T, uid, entry string, options []string, image st
 func waitOutput(ctx context.Context, id string) (string, []byte, error) {
 	status, err := exec.CommandContext(ctx, "docker", "wait", id).Output()
 	if err != nil {
-		return "", nil, err
+		return "", nil, fmt.Errorf("docker wait: %w", err)
 	}
 	logs, err := exec.CommandContext(ctx, "docker", "logs", id).CombinedOutput()
-	return strings.TrimSpace(string(status)), logs, err
+	if err != nil {
+		return "", nil, fmt.Errorf("docker logs: %w", err)
+	}
+	if bytes.Contains(logs, []byte(probe.Marker)) {
+		return "", nil, errors.New("sensitive marker in process output")
+	}
+	return strings.TrimSpace(string(status)), logs, nil
 }
 
 func expectExit(t *testing.T, id string, code int) string {
@@ -210,26 +186,17 @@ func expectExit(t *testing.T, id string, code int) string {
 
 func (l *lab) psql(t *testing.T, database, sql string, opts ...string) string {
 	t.Helper()
-	args := []string{"exec", "-i", l.pg, "psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database}
-	cmd := exec.CommandContext(t.Context(), "docker", append(args, opts...)...)
-	cmd.Stdin = strings.NewReader(sql + "\n")
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("operator step failed in %s: %v", database, err)
-	}
-	return strings.TrimSpace(string(out))
+	return probe.PSQL(t, l.pg, database, sql, opts...)
 }
 
 func (l *lab) startPostgres(t *testing.T) {
 	t.Helper()
-	write(t, l.scratch+"/postgres/pg_hba.conf", []byte("local all postgres trust\nhostssl all all 127.0.0.0/8 scram-sha-256\n"))
+	write(t, l.scratch+"/postgres/pg_hba.conf", []byte(probe.HostAuthentication))
 	l.network = l.start(t, "65532:65532", "sleep", nil, pgImage, "infinity")
 	l.pg = l.start(t, "999:999", "bash", []string{"--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777", "--tmpfs", "/var/run/postgresql:rw,noexec,nosuid,uid=999,gid=999,mode=0700",
 		"--mount", bind(l.scratch+"/postgres", "/server"), "-e", "POSTGRES_PASSWORD_FILE=/server/password"}, pgImage,
-		"-euc", `cp /server/server.key /tmp/key
-chmod 0600 /tmp/key
-exec docker-entrypoint.sh postgres -c listen_addresses=127.0.0.1,127.0.0.2 -c hba_file=/server/pg_hba.conf -c ssl=on -c ssl_cert_file=/server/server.crt -c ssl_key_file=/tmp/key -c shared_preload_libraries=pg_stat_statements -c log_min_error_statement=panic -c log_error_verbosity=terse`)
-	l.waitPostgres(t)
+		"-euc", probe.PostgresStartup)
+	probe.WaitPostgres(t, l.pg)
 	sql := string(read(t, l.product+"/deploy/postgres.sql"))
 	for _, owner := range []string{"notes", "neighbor"} {
 		l.psql(t, "postgres", sql, "-v", "owner="+owner)
@@ -239,24 +206,4 @@ exec docker-entrypoint.sh postgres -c listen_addresses=127.0.0.1,127.0.0.2 -c hb
 		}
 	}
 	l.psql(t, "postgres", "GRANT CONNECT ON DATABASE neighbor TO neighbor_app;")
-}
-
-func (l *lab) waitPostgres(t *testing.T) {
-	t.Helper()
-	deadline := time.Now().Add(45 * time.Second)
-	for {
-		if exec.CommandContext(t.Context(), "docker", "exec", l.pg, "pg_isready", "-U", "postgres", "-h", "127.0.0.1", "-q").Run() == nil {
-			break
-		}
-		if time.Now().After(deadline) || docker(t, "inspect", "--format", "{{.State.Running}}", l.pg) != "true" {
-			t.Fatal("PostgreSQL did not accept TCP connections")
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if l.psql(t, "postgres", "SHOW server_version_num;") != "180007" {
-		t.Fatal("expected PostgreSQL 18.7")
-	}
-	if l.psql(t, "postgres", "SELECT count(*)=1 AND bool_and(type='hostssl' AND auth_method='scram-sha-256') FROM pg_hba_file_rules WHERE type LIKE 'host%';") != "t" {
-		t.Fatal("expected verified password authentication over TLS")
-	}
 }

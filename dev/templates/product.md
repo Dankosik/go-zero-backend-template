@@ -87,6 +87,15 @@ just check
 
 Expect an applied count and zero on an unchanged repeat. A target refusal means the database, login, primary status, privileges or search path needs review. A failed migration can leave earlier files committed. Stop rollout, inspect `migrations.goose_db_version` as migrator and preserve data and applied SQL. Return only to an application that still understands the stored values. Add a correction in a later migration. Never automatically apply Down.
 
+## Make a retry safe
+
+Define authorization, the accepted response and the lifetime of an operation key before accepting writes. Check current access on every call, including replay. Take the principal and resource scope from a trusted source. The local scaffold supplies no authentication.
+
+1. Reserve connection time, a commit budget and a caller response margin under one deadline. Acquire once, start an explicit Read Committed transaction and pass the same `pgx.Tx` to each write.
+2. Claim a unique operation key within the authorized scope. Save the original intent and enough data to reconstruct the accepted result. After an insert conflict, read the winner in a separate statement. Reject different intent. Return an accepted replay without another update or commit.
+3. Use a conditional update on the expected revision. A stale revision rolls back the claim. Only a confirmed commit makes the new result available. Roll back unfinished work with an independent, bounded cleanup context before returning the connection.
+4. On an uncertain commit with a working HTTP connection use `web.OutcomeUnknown`. Resolve the same key against the primary. A missing row can mean the first transaction is still in flight. Any retry must go through the same unique claim. Retain the receipt throughout the retry and recovery window.
+
 ## Package a schema change
 
 Use five digits, an underscore and a lowercase name ending in .sql. Version zero is reserved. Preserve every committed migration and append higher versions. Start an ordinary file with `-- +goose Up` on its own unindented line. Write complete semicolon-terminated statements. Keep transaction control with Goose. Environment expansion, block comments and ambiguous directives are outside this profile. Use a separate `-- +goose NO TRANSACTION` before Up only for one concurrent index on an app table, with a simple unqualified index name. Review the definition and residue before retrying.
@@ -128,6 +137,10 @@ Review the initial file inventory in `.foundation-files.json`. Its hashes descri
 Initialize Git and commit the project after adding a service. Configure [private reporting](SECURITY.md) and review both workflows and the policies under `dev/policy` before enabling CI. Run the full checks on a Linux amd64 runner with Docker, Compose, Buildx, Python 3.11+, Bash, Git and network access to public tools and advisory databases. Run `just audit-tools` and `just doctor release`. On the first clean root commit run `just bootstrap`. For later changes use `just pr BASE_SHA` with the full prior commit ID available locally. Check `out/reports/checks.json` after success.
 
 Run `just smoke solo` for one [containerized check](deploy/README.md). Read the [image contract](build/README.md) and [candidate guide](docs/operations/release.md) before preparing a release.
+
+For a data service use the [isolated data smoke](deploy/README.md#data-commands) with its exact command ID. The driver provisions its own short-lived credentials and fresh stores. A full release check additionally requires the committed schema verification query. Interactive Compose groups are stateless. Supply your own protected local resources to `just run` for direct use.
+
+On SIGTERM refuse new operations and readiness while keeping liveness available until the listener closes. Let accepted work complete or roll back under its deadline. Skip optional cache writes as soon as shutdown is observed. Close the cache and then the pool only after the final handler has returned. Stop the REST server's logging last. After a forced exit, verify server sessions and reconcile by the original operation key.
 
 ## Recover a product edit
 

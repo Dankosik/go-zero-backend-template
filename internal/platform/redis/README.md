@@ -10,6 +10,8 @@ The foreground command has retries disabled and one dial attempt. The client can
 
 Use the isolated cache only for disposable payloads. The local profile has a 32 MiB eviction threshold within 128 MiB of container memory, allkeys-lru and no persistence. Never store coordination or durable obligations there.
 
+On rotation expect the old process to retain its configured trust. The [credential exercise](../../../tests/data.md#process-failures) checks that a new connection rejects a retired CA or password. Distinguish `cache_tls` from `cache_auth`, `cache_timeout` and other `cache_error` reads. Recheck the operator's certificate chain, IP SAN and login rules without exposing driver text. Keep the source limits active while replacing processes.
+
 Set `MaintNotificationsConfig.Mode` to `maintnotifications.ModeDisabled` for portability, `ContextTimeoutEnabled=true`, `MaxRetries=-1` and `DialerRetries=1`. Bound dialing, pool wait, reads and writes. Make retries explicit. A lost reply to a counter increment can hide a completed mutation. Never replay a non-idempotent command blindly. Distinguish a missing key from an outage and emit bounded connection and command metrics without keys or values.
 
 Exercise a hit, miss, paused server, recovery, failed certificate verification and shutdown. An unavailable cache allows bounded fallback. A mandatory coordination use case needs its own failure policy. Keep durable work out of an evictable cache.

@@ -53,6 +53,7 @@ func (l *lab) checkExport(t *testing.T, c composition) {
 		"internal/platform/redis/client.go": c.Cache, "internal/platform/redis/client_test.go": c.Cache, "deploy/valkey.conf": c.Cache,
 		"dev/generator/project.go": false, "dev/templates/product.md": false, "dev/template.just": false, "dev/product.sh": false,
 		"dev/generator/commands.go": true, "dev/repo/main.go": true, "go.mod": true, "go.sum": true,
+		"internal/probe/stores.go": true, "internal/probe/request.go": true, "dev/internal/probe/data_test.go": true,
 	} {
 		if _, ok := installed.Files[path]; ok != included {
 			t.Fatalf("incorrect selection of %s", path)
@@ -204,20 +205,41 @@ func (l *lab) checkCommands(t *testing.T, c composition) {
 		args = append(args, "./dev/migrate")
 	}
 	run(t, l.product, args...)
+	if c != (composition{}) {
+		run(t, l.product, "go", "vet", "-tags=data", "./services/notes/...")
+		run(t, l.product, "golangci-lint", "run", "--timeout=6m", "--build-tags=data", "--output.text.path=stderr", "./services/notes/...")
+	}
 }
 
 func (l *lab) solo(t *testing.T) {
 	t.Helper()
 	run(t, l.product, "just", "build", "solo")
 	run(t, l.product, "just", "test", "solo")
-	cmd := exec.CommandContext(t.Context(), "just", "smoke", "solo")
-	cmd.Dir = l.product
-	output, err := cmd.CombinedOutput()
-	if _, stat := os.Stat(l.product + "/out/local/images/solo/solo/image.json"); stat == nil {
-		l.built(t, "solo")
+	l.smokeProduct(t, "solo")
+}
+
+func (l *lab) checkLocalRefs(t *testing.T) {
+	t.Helper()
+	run(t, l.product, "just", "add-service", "mirror", "api")
+	image, _ := l.smokeProduct(t, "mirror")
+	file := l.product + "/out/local/refs.json"
+	original := read(t, file)
+	var refs map[string]string
+	check(t, json.Unmarshal(original, &refs))
+	if refs["mirror/mirror"] != image || refs["solo/solo"] == "" || refs["solo/solo"] == image {
+		t.Fatal("expected two distinct product images")
 	}
-	if err != nil || !bytes.Contains(output, []byte("solo/solo healthy passed")) || !bytes.Contains(output, []byte("solo/solo drain passed")) {
-		t.Fatalf("stateless image did not serve and drain: %v", err)
+	refs["mirror/mirror"] = refs["solo/solo"]
+	swapped, err := json.Marshal(refs)
+	check(t, err)
+	write(t, file, swapped)
+	cmd := exec.CommandContext(t.Context(), "go", "test", "-count=1", "-tags=smoke", "-run", "^TestContainers$", "-v", "./dev/internal/probe")
+	cmd.Dir = l.product
+	cmd.Env = append(cmd.Environ(), "SMOKE_ACTION=smoke", "SMOKE_TARGET=mirror/mirror")
+	out, err := cmd.CombinedOutput()
+	write(t, file, original)
+	if err == nil || !bytes.Contains(out, []byte("mirror/mirror local image reference mismatch")) || bytes.Contains(out, []byte("mirror/mirror/isolated")) {
+		t.Fatalf("expected rejection before startup, healthy=%t drain=%t", bytes.Contains(out, []byte("mirror/mirror healthy passed")), bytes.Contains(out, []byte("mirror/mirror drain passed")))
 	}
 }
 
@@ -226,6 +248,7 @@ func TestProducts(t *testing.T) {
 		l := newLab(t)
 		l.generate(t, composition{})
 		l.solo(t)
+		l.checkLocalRefs(t)
 	})
 	t.Run("cacheOnly", func(t *testing.T) {
 		c := composition{Cache: true}

@@ -274,6 +274,18 @@ def scan_checkout(folder, revision):
     return history
 
 
+def notices(report, folder, name, package):
+    destination = folder / "notices" / name
+    proc = command("go-licenses", "save", "--save_path", destination, package,
+                   env=LINUX | {"GOROOT": output("go", "env", "GOROOT")})
+    libraries = re.findall(r'"([^"\n]+)" contains non-Go code', proc.stderr.decode())
+    files = [p for p in destination.rglob("*") if p.is_file()]
+    require(files and not any(p.is_symlink() for p in files), "incomplete license notices")
+    report["notices"][name] = dict(files=len(files), non_go_review=libraries)
+    if name == "_tools/dev/migrate":
+        report["notices"][name]["digests"] = {p.relative_to(folder).as_posix(): digest(p) for p in files}
+
+
 def source(report, folder, scratch):
     history = scan_checkout(folder, report["tested"])
     report.update(history=history, go_db=go_database(scratch), notices={})
@@ -283,6 +295,15 @@ def source(report, folder, scratch):
     require(plan["tools"] and plan["targets"], "empty Go scan plan")
     for tool in plan["tools"]:
         go_scan(report, scratch, tool, "./" + tool, native, tests=True)
+    if "dev/migrate" in plan["tools"]:
+        name, package = "_tools/dev/migrate", "./dev/migrate"
+        binary = scratch / "migration-linux-amd64"
+        command("go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-pgo=off",
+                "-o", binary, package, env=LINUX)
+        info = go_scan(report, scratch, name, binary, LINUX, binary=True)
+        require(info["Path"] == output("go", "list", "-mod=readonly", package, env=LINUX),
+                "migration scan did not cover the expected command")
+        notices(report, folder, name, package)
     for name in ("goctl", "protoc-gen-go", "protoc-gen-go-grpc"):
         go_scan(report, scratch, name, shutil.which(name), native, binary=True)
     for target in plan["targets"]:
@@ -290,13 +311,7 @@ def source(report, folder, scratch):
         require(re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_-]+", name) and package.startswith("./services/"),
                 "unexpected deployable")
         go_scan(report, scratch, name, package, LINUX)
-        destination = folder / "notices" / name
-        proc = command("go-licenses", "save", "--save_path", destination, package,
-                       env=LINUX | {"GOROOT": output("go", "env", "GOROOT")})
-        libraries = re.findall(r'"([^"\n]+)" contains non-Go code', proc.stderr.decode())
-        files = [p for p in destination.rglob("*") if p.is_file()]
-        require(files and not any(p.is_symlink() for p in files), "incomplete license notices")
-        report["notices"][name] = dict(files=len(files), non_go_review=libraries)
+        notices(report, folder, name, package)
 
 
 def layer_scan(folder, report, name):
@@ -340,11 +355,17 @@ def inventory(report, folder, reference, binary):
     native = folder / "inventory.syft.json"
     spdx = folder / "sbom.spdx.json"
     env = dict(SYFT_REGISTRY_INSECURE_USE_HTTP="true", SYFT_CHECK_FOR_APP_UPDATE="false",
+               SYFT_GOLANG_LOCAL_MOD_CACHE_DIR="/nonexistent/go/pkg/mod",
+               SYFT_JAVA_MAVEN_LOCAL_REPOSITORY_DIR="/nonexistent/.m2/repository",
                SYFT_GOLANG_CAPTURE_SYMBOLS="all", SYFT_FORMAT_PRETTY="true")
     command("syft", "scan", "--from", "registry", reference, "-o", "syft-json=" + str(native),
             "-o", "spdx-json=" + str(spdx), env=env)
     data = read(native)
     metadata = data["source"]["metadata"]
+    packages = data["descriptor"]["configuration"]["packages"]
+    require(packages["golang"]["local-mod-cache-dir"] == env["SYFT_GOLANG_LOCAL_MOD_CACHE_DIR"]
+            and packages["java-archive"]["maven-localrepository-dir"] == env["SYFT_JAVA_MAVEN_LOCAL_REPOSITORY_DIR"],
+            "Syft recorded machine-specific cache paths")
     require(data["descriptor"]["name"] == "syft"
             and data["descriptor"]["version"] == report["versions"]["syft"]
             and data["source"]["type"] == "image" and metadata["userInput"] == reference

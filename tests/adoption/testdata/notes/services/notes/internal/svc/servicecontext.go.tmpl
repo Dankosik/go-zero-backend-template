@@ -1,6 +1,7 @@
 package svc
 
 import (
+	"errors"
 	{{- if .Postgres}}
 	"context"
 	"time"
@@ -15,8 +16,8 @@ import (
 	{{- if .Cache}}
 
 	goredis "github.com/redis/go-redis/v9"
-	"github.com/zeromicro/go-zero/core/logx"
 	{{- end}}
+	"github.com/zeromicro/go-zero/core/logx"
 )
 
 type ServiceContext struct {
@@ -44,8 +45,7 @@ func NewServiceContext(c config.Config, spaceID{{if .Postgres}}, actor{{end}} in
 	}
 	s := &ServiceContext{Config: c, Actor: actor, Notes: repository.Notes{DB: pool, SpaceID: spaceID}}
 	if err := s.Notes.Check(ctx); err != nil {
-		s.Close()
-		return nil, err
+		return nil, errors.Join(err, s.Close())
 	}
 	{{- else}}
 	s := &ServiceContext{Config: c, Notes: repository.Notes{SpaceID: spaceID}}
@@ -53,8 +53,7 @@ func NewServiceContext(c config.Config, spaceID{{if .Postgres}}, actor{{end}} in
 	{{- if .Cache}}
 	cache, err := redis.NewClient("notes", c.Cache)
 	if err != nil {
-		s.Close()
-		return nil, err
+		return nil, errors.Join(err, s.Close())
 	}
 	s.cache = cache
 	s.Preview = repository.NewPreview(s.Notes, s.cache, c.TrustedClock)
@@ -70,15 +69,20 @@ func (s *ServiceContext) Ready(parent context.Context) bool {
 }
 {{- end}}
 
-func (s *ServiceContext) Close() {
+func (s *ServiceContext) Close() error {
+	var err error
 	{{- if .Cache}}
 	if s.cache != nil {
-		if err := s.cache.Close(); err != nil {
-			logx.Error("notes cache close failed")
+		if err = s.cache.Close(); err != nil {
+			logx.Errorw("notes shutdown", logx.Field("phase", "cache_close_failed"))
+		} else {
+			logx.Infow("notes shutdown", logx.Field("phase", "cache_closed"))
 		}
 	}
 	{{- end}}
 	{{- if .Postgres}}
 	s.Notes.DB.Close()
+	logx.Infow("notes shutdown", logx.Field("phase", "postgres_closed"))
 	{{- end}}
+	return err
 }
