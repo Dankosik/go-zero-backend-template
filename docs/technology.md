@@ -236,7 +236,7 @@ Head-sample trusted roots, honor trusted parent decisions and keep unsampled fai
 
 ## Decision coverage
 
-The [eight roadmap stages](roadmap.md) map to Foundation, Build and operations, Data and cache, Jobs and delivery, the [shop](../services/README.md), Observability, generator ownership, and [failure and compatibility checks](../tests/README.md), respectively. These are implementation obligations.
+The [stage map](roadmap.md#stage-map) links the eight design areas to the [delivery priorities](roadmap.md#delivery-order). Each capability includes generation, diagnostics and [failure checks](../tests/README.md) from its first use. The priorities below describe when a pattern is warranted.
 
 | [Catalog](patterns/README.md) group | Delivery form now | Requirement that changes it |
 | --- | --- | --- |
