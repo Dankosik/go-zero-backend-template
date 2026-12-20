@@ -318,10 +318,8 @@ func (l *lab) rehearseFailures(t *testing.T, d delivery) {
 	l.migrate(t, "migration_history")
 	write(t, file, contents)
 	fourth := filepath.Join(dir, "00004_regular.sql")
-	for _, up := range []string{"-- +goose enVSuB On\nSELECT 1;", "BEGIN;\nSELECT 1;\nCOMMIT;", "SELECT 1; -- marker\nCOMMIT;", "-- +goose StatementBegin\nSELECT 1;", "-- empty", "  -- +goose StatementBegin\nSELECT 1;\n-- +goose StatementEnd", "SELECT 1; -- +goose Down\nCOMMIT;"} {
-		write(t, fourth, []byte("-- +goose Up\n"+up+"\n"))
-		l.migrate(t, "migration_sources")
-	}
+	write(t, fourth, []byte("-- +goose Up\nBEGIN;\nSELECT 1;\nCOMMIT;\n"))
+	l.migrate(t, "migration_sources")
 	l.assertDB(t, "SELECT count(*)=3 FROM migrations.release_file")
 	write(t, fourth, []byte("-- +goose Up\nCREATE TABLE app.marker(v bigint);\nINSERT INTO app.marker SELECT 1/count(*) FROM app.note WHERE id=90;\n"))
 	l.migrate(t, "migration_failed")

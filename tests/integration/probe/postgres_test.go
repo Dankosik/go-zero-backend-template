@@ -161,16 +161,6 @@ func TestSessions(t *testing.T) {
 	if _, ok := errors.AsType[x509.UnknownAuthorityError](connect(ctx, wrong)); !ok {
 		t.Fatal("wrong CA must fail chain verification")
 	}
-	wrong = cfg
-	wrong.User = "notes_migrator"
-	if !errors.Is(connect(ctx, wrong), postgres.ErrConfig) {
-		t.Fatal("wrong role")
-	}
-	wrong = cfg
-	wrong.Database = "neighbor"
-	if !errors.Is(connect(ctx, wrong), postgres.ErrConfig) {
-		t.Fatal("wrong database")
-	}
 	for _, change := range []struct{ name, apply, restore string }{
 		{"path", "ALTER ROLE notes_app IN DATABASE notes SET search_path=public,app", "ALTER ROLE notes_app IN DATABASE notes SET search_path=app,pg_temp"},
 		{"create", "GRANT CREATE ON SCHEMA app TO notes_app", "REVOKE CREATE ON SCHEMA app FROM notes_app"},

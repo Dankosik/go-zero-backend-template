@@ -1,13 +1,15 @@
 //go:build data
 
-package probe_test
+package integration_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"example.com/backend/internal/probe"
 )
@@ -36,17 +38,21 @@ func TestResponseGuard(t *testing.T) {
 	}))
 	defer server.Close()
 	for path, status := range map[string]int{"/body": 500, "/oversize": 200, "/trailer": 200} {
-		r := request(t.Context(), server.URL, path, "")
-		if r.status != status || r.err == nil || r.body != "" {
+		r := probe.Send(t.Context(), server.URL+path, "", "application/json", 8192)
+		if r.Status != status || r.Err == nil || len(r.Body) != 0 {
 			t.Fatalf("marker or length check lost the response boundary for %s", path)
 		}
 	}
-	if r := request(t.Context(), server.URL, "/redirect", ""); r.status != 302 {
+	if r := probe.Send(t.Context(), server.URL+"/redirect", "", "application/json", 8192); r.Status != 302 {
 		t.Fatal("probe followed a redirect")
 	}
 	r := probe.WaitReady(t.Context(), server.URL, 200, 8192)
 	if r.Status != 503 || r.Err == nil || count.Load() != 1 {
 		t.Fatal("retried through a marked 503")
 	}
-	awaitReady(t, server.URL)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if ready := probe.WaitReady(ctx, server.URL, 200, 8192); ready.Err != nil || ready.Status != 200 {
+		t.Fatalf("API readiness failed, HTTP %d (%T)", ready.Status, ready.Err)
+	}
 }

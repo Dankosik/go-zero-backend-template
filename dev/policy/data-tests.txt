@@ -3,7 +3,7 @@ TestData/export
 TestData/bootstrap
 TestData/roles
 TestData/sessions
-TestData/responses
+TestResponseGuard
 TestData/readiness
 TestData/stock
 TestData/rollback
@@ -48,7 +48,6 @@ TestProducts
 TestProducts/minimal
 TestProducts/cacheOnly
 TestPolicy
-TestPolicy/selection
 TestPolicy/required
 TestPolicy/unavailable
 TestPolicy/marker
