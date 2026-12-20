@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -10,11 +12,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing/fstest"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
 
@@ -24,9 +29,24 @@ import (
 var (
 	errSources = errors.New("migration_sources")
 	fileName   = regexp.MustCompile(`^([0-9]{5})_[a-z][a-z0-9_]*\.sql$`)
+	river      *riverBackend
 )
 
+type riverBackend struct {
+	plan   func() (*riverRelease, error)
+	apply  func(context.Context, *pgxpool.Pool, *riverRelease) error
+	verify func(context.Context, *sql.Tx, Profile, bool) error
+}
+
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "--plan" {
+		p, err := localProfile(os.Args[2])
+		if err != nil || json.MarshalWrite(os.Stdout, p) != nil {
+			fmt.Fprintln(os.Stderr, "migration_bundle")
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "--check" {
 		data, err := io.ReadAll(os.Stdin)
 		if _, ok := validateUp(data); err != nil || !ok {
@@ -50,6 +70,8 @@ func main() {
 	if err != nil {
 		code := "migration_failed"
 		switch {
+		case errors.Is(err, errSession):
+			code = "migration_session"
 		case errors.Is(err, postgres.ErrConfig):
 			code = "postgres_config"
 		case errors.Is(err, postgres.ErrTarget):
@@ -62,8 +84,6 @@ func main() {
 			code = "migration_history"
 		case errors.Is(err, errPostconditions):
 			code = "migration_postconditions"
-		case errors.Is(err, errSession):
-			code = "migration_session"
 		case errors.Is(err, context.DeadlineExceeded):
 			code = "migration_timeout"
 		}
@@ -74,7 +94,7 @@ func main() {
 }
 
 func migrate(ctx context.Context, owner string, args []string) (applied int, err error) {
-	db, err := postgres.NewMigrationDB(ctx, owner, postgres.Config{
+	pool, err := postgres.NewMigrationPool(ctx, owner, postgres.Config{
 		Address:      os.Getenv("DATA_ADDRESS"),
 		Database:     owner,
 		User:         owner + "_migrator",
@@ -85,20 +105,28 @@ func migrate(ctx context.Context, owner string, args []string) (applied int, err
 	if err != nil {
 		return 0, err
 	}
+	defer pool.Close()
+	db := stdlib.OpenDBFromPool(pool)
 	defer func() { err = errors.Join(err, db.Close()) }()
 	files, sources, err := migrationFiles(owner)
 	if err != nil {
 		return 0, err
 	}
-	release, checkSQL, err := admission(owner, sources, args)
+	var profile Profile
+	release, checkSQL, err := profile.admission(owner, sources, args)
 	if err != nil {
 		return 0, err
+	}
+	if profile.River != nil && !slices.ContainsFunc(sources, func(file source) bool {
+		return strings.HasSuffix(file.Name, "_river.sql")
+	}) {
+		return 0, errSources
 	}
 	locker, err := lock.NewPostgresSessionLocker(lock.WithLockTimeout(1, 10), lock.WithUnlockTimeout(1, 2))
 	if err != nil {
 		return 0, err
 	}
-	guard := &releaseLock{SessionLocker: locker, files: sources, release: release, indexes: make(map[int64]string)}
+	guard := &releaseLock{SessionLocker: locker, profile: profile, files: sources, release: release, indexes: make(map[int64]string)}
 	for _, file := range sources {
 		index, ok := validateUp(files[file.Name].Data)
 		if !ok {
@@ -122,6 +150,15 @@ func migrate(ctx context.Context, owner string, args []string) (applied int, err
 	for i, entry := range listed {
 		if entry.Path != sources[i].Name || entry.Version != sources[i].Version {
 			return 0, errSources
+		}
+	}
+	if err := guard.begin(ctx, db); err != nil {
+		return 0, err
+	}
+	defer func() { err = errors.Join(err, guard.end(ctx, db)) }()
+	if profile.River != nil {
+		if err := river.apply(ctx, pool, profile.River); err != nil {
+			return 0, err
 		}
 	}
 	if _, err := provider.GetDBVersion(ctx); err != nil {

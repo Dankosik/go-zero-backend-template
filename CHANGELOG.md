@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Messaging
+
+* Select request idempotency, durable local jobs, transactional publication and independent subscriptions. Use `add-worker` for additional commands and the [component preview](dev/component.md) to review an upgrade after editing a product.
+* Declare database logins per owner. The migration release admits River on the same protected session as Goose. Provision worker credentials separately and retain applied history across rollback.
+* Run [Messaging checks](tests/messaging.md) to exercise interruption, duplicate delivery, repair and restore. Review the [release decision](tests/messaging-release.md) before promotion.
+
 ### Data
 
 * Select `--postgres` and `--cache` independently on a new export. Each command declares only the connections it uses. Existing projects keep their editable code and adopt changes through review.

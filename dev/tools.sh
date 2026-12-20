@@ -16,6 +16,11 @@ plugin() {
   mv "$file.download" "$file"
 }
 
+install_messaging_tools() {
+  go install github.com/nats-io/nats-server/v2@v2.15.4
+  go install github.com/nats-io/natscli/nats@v0.5.2
+}
+
 case "$1" in
   plugins)
     [[ $(uname -sm) == 'Linux x86_64' && ${DOCKER_CONFIG:-} == "${REPO_SCRATCH:?}/docker" ]] || exit 2
@@ -46,6 +51,24 @@ case "$1" in
       mv "$GOBIN/$tool" .tools/bin/
     done
     ;;
+  messaging)
+    export GOBIN="$root/.tools/bin"
+    mkdir -p "$GOBIN"
+    install_messaging_tools
+    ;;
+  messaging-linux)
+    [[ $2 == amd64 || $2 == arm64 ]] || { echo 'Expected amd64 or arm64' >&2; exit 2; }
+    dest="$root/.tools/bin/linux-$2"
+    mkdir -p "$dest"
+    stage=$(mktemp -d "$root/.tools/nats.XXXXXXXX")
+    trap 'rm -r -- "$stage"' EXIT
+    GOMODCACHE=$(go env GOMODCACHE)
+    export GOMODCACHE GOPATH="$stage" GOBIN='' GOOS=linux GOARCH="$2" CGO_ENABLED=0
+    install_messaging_tools
+    bin="$stage/bin"
+    if [[ -d "$bin/linux_$2" ]]; then bin="$bin/linux_$2"; fi
+    mv "$bin/nats" "$bin/nats-server" "$dest/"
+    ;;
   audit)
     export GOBIN="$root/.tools/bin"
     mkdir -p "$GOBIN"
@@ -72,5 +95,5 @@ case "$1" in
       python3 -IB dev/verify.py tools
     fi
     ;;
-  *) echo 'Use install, audit, core, image or release' >&2; exit 2 ;;
+  *) echo 'Use install, messaging, messaging-linux, audit, core, image or release' >&2; exit 2 ;;
 esac

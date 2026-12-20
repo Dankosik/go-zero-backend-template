@@ -6,6 +6,7 @@ Run the [developer checks](../docs/development/README.md) on a clean checkout. [
 | --- | --- | --- |
 | What did Go build? | `just list-targets --json` and named files under `out/bin` and `out/linux`. Every selected tool and process links | Missing profile, hidden or disabled command, missing function main, nested module, case drift, wrong peer, shared output name or an embedded credential |
 | Does the [data product](data.md) work? | Fresh export, matching YAML and command imports, real TLS logins, separate migration and a read through a Linux service image | Application DDL, missing tool, wrong identity, skipped probe or a successful ping without access to the actual query |
+| Was Messaging exercised? | `just messaging` runs the [named packages and cases](../dev/policy/messaging-tests.txt) with disposable PostgreSQL and JetStream. Check both the saved outcome and the next delivery. | Missing infrastructure, skipped case, changed package, duplicate effect, lost durable work or an incompatible retained reader |
 | Is the distribution independent? | `just verify-product` exports a new module with a single HTTP operation, its own workflow and tool inputs, then a separate worker product | Source checkout, global tool, workspace, local replacement, reference path, service identity or missing dotfile required by the product |
 | Can a user edit it? | `TestAdopt` restores missing bindings and extends HTTP and RPC after an edit | Overwriting customized logic, partially applied conflicts, missing secondary role or a worker that never ticks |
 | Are contracts still usable? | [Compatibility](compatibility/README.md) checks Buf FILE and mixed process pairs with an additive successor | Last schema removed, unknown source, invalid field evolution, broken operation or rollback |
@@ -39,7 +40,9 @@ The attempt lock is `out/.checking`. On abrupt interruption, confirm there is no
 
 ## Evidence boundaries
 
-The [data controls](integration/policy_test.go) exercise the real selector on separate Git comparisons, including a known Go file, SQL, adding and removing a data configuration and mixed changes. They also require the named test recorder to reject an omitted case or skip and the product runner to fail without Docker. A smoke marker split across two read buffers must still block the evidence check.
+The [selection controls](integration/policy_test.go) exercise separate Git comparisons for a known Go file, event schema, fixture SQL, mixed changes, distribution inputs and adding or removing a data or broker configuration. They also require the named test recorder to reject an omitted case or skip and the product runner to fail without Docker. A smoke marker split across two read buffers must still block the evidence check.
+
+The [Messaging controls](compatibility/test_checks.py) use a disposable Go module to check subtest selection under `testdata`. They challenge the release reader with missing, skipped, misplaced and stale results. A complete template run must include both Data and Messaging in `out/reports/checks.json`. Compare suite names, packages and pass records with the checked-out policies. Check the [workflow](../.github/workflows/README.md#required-gate) on the tested merge separately from main integrity and main health. Only the full candidate procedure seals a handoff for a specific digest.
 
 For a database release compare the executable SHA-256 and every migration notice with security.json. Check the manifest identity in image.json and smoke.json, then inspect the [schema handoff](../docs/operations/release.md#postgresql-artifacts). Repeat verification on copies with a changed binary, SQL, notice or digest. Do not repair a partial report by copying individual successes from another run.
 

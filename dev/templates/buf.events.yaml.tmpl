@@ -1,0 +1,9 @@
+version: v2
+plugins:
+  - local: protoc-gen-go
+    out: internal/gen/events
+    opt:
+      - module={{.Module}}/internal/gen/events
+      {{- range $path, $version := .EventVersions }}
+      - M{{$path}}={{$.Module}}/internal/gen/events/{{$.Name}}/{{$version}};{{$.Name}}events{{$version}}
+      {{- end }}

@@ -1,4 +1,4 @@
-//go:build smoke || data
+//go:build smoke || data || messaging
 
 package probe
 

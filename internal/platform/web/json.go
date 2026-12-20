@@ -46,6 +46,22 @@ func OutcomeUnknown(w http.ResponseWriter) {
 	writeProblem(w, http.StatusInternalServerError, "outcome_unknown", "Retry only the original request with the same operation key")
 }
 
+func PayloadMismatch(w http.ResponseWriter) {
+	writeProblem(w, http.StatusUnprocessableEntity, "idempotency_payload_mismatch", "The operation key is bound to another request")
+}
+
+func InProgress(w http.ResponseWriter) {
+	writeProblem(w, http.StatusConflict, "idempotency_in_progress", "Retry the same request later")
+}
+
+func VersionConflict(w http.ResponseWriter) {
+	writeProblem(w, http.StatusConflict, "version_conflict", "Check the latest version before retrying")
+}
+
+func DependencyUnavailable(w http.ResponseWriter) {
+	writeProblem(w, http.StatusServiceUnavailable, "dependency_unavailable", "A dependency is unavailable")
+}
+
 func writeProblem(w http.ResponseWriter, status int, code, title string) {
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(status)

@@ -8,11 +8,24 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/core/service"
+	"github.com/zeromicro/go-zero/core/trace"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 )
 
 const CallerReserve = 50 * time.Millisecond
+
+func StartWorkerTrace(name string) func() {
+	trace.StartAgent(trace.Config{Name: name})
+	LimitTraceErrors()
+	return trace.StopAgent
+}
+
+func LimitTraceErrors() {
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {
+		logx.Error("telemetry delivery failed")
+	}))
+}
 
 type Config struct {
 	Profile       string

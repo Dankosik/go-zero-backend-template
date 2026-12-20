@@ -123,18 +123,18 @@ func TestNewPoolUsesOnlyTheConfiguredApplicationSession(t *testing.T) {
 	}
 }
 
-func TestNewMigrationDBRequiresOneMigratorSession(t *testing.T) {
+func TestNewMigrationPoolRequiresOneMigratorSession(t *testing.T) {
 	ctx, cfg, _ := testConfig(t)
 	cfg.User = "ledger2_migrator"
 	cfg.MaxConns = 2
 	requireMigrationRefusal(t, ctx, "ledger2", cfg, postgres.ErrConfig)
 	cfg.MaxConns = 1
-	db, err := postgres.NewMigrationDB(ctx, "ledger2", cfg)
+	db, err := postgres.NewMigrationPool(ctx, "ledger2", cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if stats := db.Stats(); stats.MaxOpenConnections != 1 || stats.OpenConnections != 0 {
+	if stats := db.Stat(); stats.MaxConns() != 1 || stats.TotalConns() != 0 {
 		t.Fatalf("expected a lazy single-session migration handle, got %+v", stats)
 	}
 }
@@ -152,12 +152,12 @@ func requirePoolRefusal(t *testing.T, ctx context.Context, owner string, cfg pos
 
 func requireMigrationRefusal(t *testing.T, ctx context.Context, owner string, cfg postgres.Config, want error) {
 	t.Helper()
-	db, err := postgres.NewMigrationDB(ctx, owner, cfg)
+	db, err := postgres.NewMigrationPool(ctx, owner, cfg)
 	if db != nil {
 		db.Close()
 	}
 	if db != nil || err != want {
-		t.Errorf("NewMigrationDB returned handle=%t, error=%v, want nil and %v", db != nil, err, want)
+		t.Errorf("NewMigrationPool returned handle=%t, error=%v, want nil and %v", db != nil, err, want)
 	}
 }
 
@@ -165,13 +165,20 @@ func requireRefusal(t *testing.T, ctx context.Context, owner string, cfg postgre
 	t.Helper()
 	cfg.User = owner + "_app"
 	requirePoolRefusal(t, ctx, owner, cfg, want)
+	cfg.User = owner + "_worker"
+	if pool, err := postgres.NewWorkerPool(ctx, owner, cfg); pool != nil || err != want {
+		if pool != nil {
+			pool.Close()
+		}
+		t.Errorf("NewWorkerPool returned handle=%t, error=%v, want nil and %v", pool != nil, err, want)
+	}
 	cfg.User = owner + "_migrator"
 	requireMigrationRefusal(t, ctx, owner, cfg, want)
 }
 
 func TestConstructorsRequireTheSelectedOwnerAndRole(t *testing.T) {
 	ctx, base, _ := testConfig(t)
-	for _, user := range []string{"", "postgres", "other_app", "other_migrator", "ledger2_app", "ledger2_migrator"} {
+	for _, user := range []string{"", "postgres", "other_app", "other_migrator", "ledger2_app", "ledger2_migrator", "ledger2_worker"} {
 		t.Run("user_"+user, func(t *testing.T) {
 			cfg := base
 			cfg.User = user

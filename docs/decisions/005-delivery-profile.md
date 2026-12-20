@@ -4,6 +4,8 @@
 
 ## Decision
 
+The [Messaging acceptance boundaries](../architecture/messaging/ownership.md) assign the local transaction and recovery checks. A retained publication binds its destination and original bytes. A subscriber keeps raw event time and identifies quarantine evidence by subscription, stream generation and sequence. A final delivery can disappear without a usable advisory. [Independent reconciliation and controlled redrive](../architecture/messaging/recovery.md) belong to the subscriber. Verify detection and capture within the actual retained window before relying on recovery.
+
 Use one pgx transaction for the winning write, replay record and River InsertTx. A versioned job retains the immutable publication obligation. Use a separate queue and publish through nats.go to a named JetStream stream. [Acknowledge receipt](../patterns/research/transactional-inbox.md#what-the-ack-means-in-three-designs) after the consuming service commits its Inbox entry, local effect and required follow-up. Preserve original bytes and ID across retries.
 
 A queue isolates worker capacity. Every maintenance leader in a schema must handle every outstanding kind and apply the same retention settings. Disable automatic removal of unresolved discarded and cancelled jobs. Limit admission before storage exhaustion. Require explicit repair or disposition. The [delivery register](../technology.md#jobs-and-delivery) specifies rescue, retention, poisoning, sequencing and redrive.

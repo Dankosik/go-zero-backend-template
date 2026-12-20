@@ -1,0 +1,26 @@
+Profile: local
+Postgres:
+  Address: 127.0.0.1:5432
+  Database: {{.Name}}
+  User: {{.Name}}_worker
+  PasswordFile: /run/{{.Name}}_worker/password
+  CAFile: /run/{{.Name}}_worker/ca.crt
+  MaxConns: 12
+{{- if or (.Has "inbox") (.Has "outbox")}}
+JetStream:
+  URL: tls://127.0.0.1:4222
+  CAFile: /run/{{.Command}}/broker-ca.crt
+  CertFile: /run/{{.Command}}/broker.crt
+  KeyFile: /run/{{.Command}}/broker.key
+  InboxPrefix: _INBOX.{{.Command}}
+{{- end}}
+{{- if .Has "inbox"}}
+Stream: EVENTS
+Subject: records.created.v1
+Durable: {{.Name}}
+LogicalConsumer: {{.Name}}
+Generation: initial
+{{- if .Reconcile}}
+WindowSeconds: 300
+{{- end}}
+{{- end}}

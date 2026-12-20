@@ -42,7 +42,11 @@ select_targets() {
         if ($index | length) != ($targets | length) or ($targets | length) == 0 then
             error("empty or duplicate image targets")
         elif $selected == "" then [$targets[].id]
-        elif $index[$selected] then [$selected, $index[$selected].peers[]?] | unique
+        elif $index[$selected] then
+            [$targets[] | select(.id == $selected or
+              (env.SMOKE_ACTION == "smoke" and $index[$selected].postgres and .postgres and
+               (.id | split("/")[0]) == ($selected | split("/")[0]))) |
+             .id, .peers[]?] | unique
         else error("unknown image target") end |
         .[] | if $index[.] and test("^[a-z][a-z0-9]*/[a-z][a-z0-9-]*\\z") then
             . else error("invalid image target or peer") end

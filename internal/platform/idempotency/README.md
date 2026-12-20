@@ -1,15 +1,14 @@
 # Request idempotency
 
-[Catalog](../README.md) · [Architectural study](../../../docs/patterns/research/request-idempotency.md) · [Orders flow](../../../services/orders/README.md)
-
 The service defines the operation, authenticated principal, tenant scope where applicable, semantic equality, lifetime and replayable outcomes. A generic HTTP response cache cannot make those decisions.
 
-The [temporary data API](../../../api/foundation.md#disposable-data-api) demonstrates one operation-specific policy. Its [transaction](../../../tests/adoption/testdata/notes/services/notes/internal/repository/rename.go) saves the input with a primary key on space, actor and operation UUID. Only a winning conditional update may commit. The accepted revision is exactly the saved expected revision plus one. Under Read Committed a losing insert uses another statement to read the winner and rolls back its own empty attempt. Only successful edits occupy a key. The fixture never expires successful receipts or reuses identities. Choose the retention period and field privacy policy before adapting it.
+## Wire a protected write
 
-If a lookup finds no receipt, the previous commit might still be running. Reenter through the same unique constraint. Stop retries and reconcile surviving records after a loss of history. Never use a cache to decide this.
+1. Authenticate and authorize the operation before reading a protected body. Derive tenant and principal from trusted credentials and set a stable operation name. Call `idempotency.Key(r.Header)` for a single quoted, nonzero UUID. Reject key errors with 400. Validate the body and check access to the requested resource before disclosing a result.
+2. Read [the receipt](schema.sql) on the primary under all four key columns. Compare normalized intent using the saved comparison version. Return the saved status and versioned business fields on equality. On mismatch return 422 without exposing the prior input. JSONB preserves semantic values. Use a byte column instead for a byte-for-byte response contract.
+3. On a miss, check capacity and obtain any external snapshot before starting the transaction. Prepare the historical result, then insert the receipt using `ON CONFLICT DO NOTHING RETURNING idempotency_key` under Read Committed. If the result needs database-assigned values, elect the winner with the same unique scope on the business row first. Only the winner writes the remaining state and enqueues any required jobs on the same transaction. Commit after every participant succeeds.
+4. A loser reads the committed row in a **new statement** and compares as above. Treat a missing row or uncertain commit as unresolved. Retry under the original identity. Reserve 409 in-progress for positive evidence of concurrent execution of that intent. A lock timeout alone cannot establish that fact.
 
-Authorize every attempt before revealing a result. Validate exactly one key and the full input. Bind the key to the caller, operation and normalized business values. Look up a committed result before calling a volatile dependency. Return the original snapshot on an equal retry. Reject a conflicting request without changing the saved record.
+Adapt the scaffold before first application. Include service-specific references and publication evidence where required, restrict the allowed statuses and add owner checks to `verify.sql`. Runtime credentials can insert and read receipts. They cannot change or delete accepted decisions. Keep old readers through all retry and restore windows.
 
-On a miss, use a database constraint to elect a winner. Persist the business state, replay identity and required event together. A concurrent loser compares with the committed result. An uncertain commit requires reconciliation with the same key. Keep public errors stable and exclude raw keys from telemetry.
-
-Test changed permissions, different buyers, concurrent writes, changed input, lost commit replies and a successful replay with Catalog offline. Idempotency tracks caller intent. [Inbox](../inbox/README.md) tracks event delivery.
+Test changed permissions, different principals, concurrent writes, conflicting input, lost commit replies and a successful replay with the downstream offline. Keep raw keys out of telemetry. After a loss of history stop retries and reconcile surviving records before resuming.

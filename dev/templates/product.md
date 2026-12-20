@@ -4,7 +4,7 @@ This checkout stands alone. The root module uses Go 1.27.5. Run `go build ./...`
 
 ## Start one API
 
-Review `.foundation.json` for the source revision, module path, generator version and selected components. A selected feature has the value `"true"`. No flag in the service profile activates a store. Each binary's transitive imports of the platform packages must match its Postgres and Cache YAML sections. The inventory rejects an incoherent combination before startup. Check the initial distribution hashes before editing. A different module, missing tool or unknown selector needs a reviewed repair.
+Review `.foundation.json` for the source revision, module path, generator version and selected components. A selected feature has the value `"true"`. Each binary's transitive imports must match its own Postgres, Cache and JetStream YAML sections. The inventory checks the installed files and the original provenance digest before startup. Preserve both provenance files and check the distribution hashes before editing.
 
 Review `mise.toml`, `mise.lock` and the Just recipes. Start with the generation tools. Install the full set with `mise install --locked` before running repository verification.
 
@@ -42,6 +42,39 @@ just run maths
 
 In another terminal run `just run calc` and repeat the requests above. Both APIs default to port 8080. Edit `services/solo/etc/solo.yaml` before running both. Calc returns 503 when Maths is down. Its `/livez` stays healthy. For disposable periodic work use `just add-service pulse worker` and `just run pulse`. It logs ticks and provides no durable delivery.
 
+## Add a durable command
+
+The starter's `new-project` command accepts the following options in any combination. Cache remains independent. Each command selects its own resources. Only the installed options and their prerequisites can be used when adding services.
+
+| Export option | Includes | First use in this product |
+| --- | --- | --- |
+| `--idempotency` | PostgreSQL, key validation and a receipt migration | `just add-service records api --idempotency` |
+| `--jobs` | PostgreSQL, River migration support, grants and a typed job | `just add-service reminders worker --jobs` |
+| `--jetstream` | Wire bindings, broker client and provisioning guide | Use the client from a durable worker with its own PostgreSQL selection |
+| `--outbox` | Jobs, JetStream, transactional enqueue, separate relay and repair helpers | `just add-service records api --outbox --idempotency` if both options are installed |
+| `--inbox` | PostgreSQL, JetStream, receipt and quarantine SQL, redrive helpers and reconciliation command | `just add-service history worker --inbox` |
+
+Use one row at a time with an unused service name. The API still serves the sample calculation. You own the protected write, authorization, event, result and smoke assertions. The generated job, publication authorization and subscriber callbacks return errors until you implement them. **Finish those callbacks and probes before admitting real work.** Ordinary builds and tests require no running infrastructure.
+
+To attach a command to an existing owner, use `just add-worker records poll` for a disposable ticker. For a durable consumer run `just add-worker records receive --preview --inbox`. Review the planned files, roles and smoke cases. Remove `--preview` to apply. A repeated identical selection preserves the edited files. A conflicting selection requires manual review. This operation adds commands and append-only migrations. It leaves the existing serving code and its resource requirements intact. Check `just list-targets --json` and review each new command, YAML, smoke case, database policy and SQL file.
+
+### Wire and provision
+
+1. Review `services/NAME/postgres.json`. On a fresh database use [the PostgreSQL instructions](#select-postgresql), adding `-v roles=worker` for a worker-only owner or `-v roles=app,worker` for a producer and relay. Use the same values as the policy. Provide separate credentials for the migrator and each role. Apply `just migrate NAME` once per owner, verify grants, then grant CONNECT to each runtime role. The migration tool installs River only for owners selecting it. Keep applied SQL unchanged and append higher versions. For an existing database, provision only missing roles and privileges before applying the upgrade.
+2. With `--idempotency`, the editable context exposes `RequestKey`. Check authenticated access before reading a protected request. Use a scoped key and compare normalized intent against the receipt before any peer lookup. The generated readiness check permits local replay during peer outage. Replace the sample operation and probe with [a protected write](#make-a-retry-safe) and verify replay under failure.
+3. With `--jobs`, use the service's `internal/tasks` type and `Jobs.InsertTx` on the winning transaction. Implement the job under the worker's deadline. Keep the compatibility sample in `tests/compatibility/jobs` and the associated reader test. All potential maintenance leaders must recognize every retained kind.
+4. With `--outbox`, build a versioned event, call `ServiceContext.Enqueue` on that same transaction and save the job ID and immutable binding. The worker must check the authorized destination, producer, subject and binding. Configure certificates and streams following `deploy/nats/README.md`. Only the worker gets broker credentials. Start `just run records` and `just run records/records-worker` separately.
+5. With `--inbox`, set stream, subject, durable, logical consumer and generation in both worker configurations. In `apply`, validate the event and call `inbox.ApplyTx` to commit the effect and receipt together. A required follow-up uses `--inbox --outbox` on the same worker selection. Enqueue through the supplied callback inside the effect transaction. The relay runs separately. Give the recovery command its own read-only broker identity.
+6. Supply the owner verification query, broker definitions and [durable probes](deploy/README.md#durable-workers). The generated durable smoke test deliberately fails until it observes a real effect. Exercise restart, ambiguous commit, broker outage, redelivery, exhaustion and termination before enabling writers.
+
+### Recover and retire
+
+Register the approved stream generation once with `go run ./services/history/cmd/history-reconcile -init -start 1`. Replace 1 with the agreed inclusive start sequence. Schedule `just run history/history-reconcile` independently of `just run history`. Each bounded pass records coverage and prints a report. Alert on stale completion, unreadable advisories, open ranges, rising quarantine and a shrinking interval to the earliest expiry. Reconcile retained originals and producer records before changing a stream generation. Use `internal/platform/inbox/redrive` only with a trusted operator approval, a finite budget and the service's own matching and effect callbacks.
+
+Watch the oldest waiting job and retained cancelled or discarded work. For failed publication, inspect retained stream evidence with `internal/platform/outbox/repair`, then lock and compare the original job before an approved retry. An unexplained gap needs investigation. Preserve the same event identity and bytes throughout.
+
+For missing components, start from a committed product. From a trusted starter checkout with the recorded baseline and approved successor, run `python3 -IB dev/component.py preview ../acme records outbox "$approved" ../records-plan`. Review the staged product, permissions, installation and return patches following the starter's `dev/component.md`. After deployment, stop new obligations, reconcile jobs and quarantine, and close replay and restore windows before removing credentials or commands. Preserve migration history.
+
 ## Add a feature
 
 Choose a lowercase service name beginning with a letter, using at most 31 letters and digits. Select an existing RPC peer when creating an API. The generator injects one typed client. For a customized peer implement the business call explicitly in the new service. Service and protobuf package names are fixed at creation.
@@ -53,13 +86,29 @@ Edit the appropriate file under `api/http` or `api/proto`. Start with a static J
 post /v1/repeat (DoubleRequest) returns (DoubleResponse)
 ```
 
-Run `just generate`. Review the contract diff and implement the new operation in `services/solo/internal/logic/repeatlogic.go`. Return an explicit response. Check required pointer fields before use. Add tests beside the code, then run `just fmt` and `just foundation`. For RPC evolution keep old fields, add optional fields or methods and review compatibility with `buf breaking --against '.git#branch=YOUR_BASE'` after committing a baseline.
+Run `just generate`. Review the contract diff and implement the new operation in `services/solo/internal/logic/repeatlogic.go`. Return an explicit response. Check required pointer fields before use. Add tests beside the code, then run `just fmt` and `just foundation`. For RPC evolution keep old fields, add optional fields or methods and review compatibility with `just contracts BASE_SHA` after committing the change.
 
 Handlers translate input and public problems. Check authorization before reading a protected body. Keep domain decisions independent of the framework. ServiceContext owns selected connections and supplies dependencies. Do not edit generated routes, HTTP types, RPC servers or shared bindings. The generator preserves existing handlers, logic, configuration, commands and service contexts. Review removed operations and reconcile edited signatures manually. Commit service.profile with each generation. Use a single writer. On conflict restore the last generated version from Git and apply the change to the contract instead. Restore the last clean commit on interrupted publication. Review .foundation.json before adopting future template changes.
 
+## Add an event schema
+
+Use the name of the service that produces the event. For example, after creating `ledger`, add `api/events/ledger/events/v1/entry_recorded.proto`.
+
+```protobuf
+syntax = "proto3";
+
+package ledger.events.v1;
+
+message EntryRecorded {
+  string entry_id = 1;
+}
+```
+
+Run `just schema` to lint each nonempty Protobuf module. Run `just generate` and commit the source, `internal/gen/events/ledger/v1/entry_recorded.pb.go` and `services/ledger/service.profile`. The generator supplies the Go import path under your module and the package name `ledgereventsv1`. Check the committed change against the previous commit with `just contracts BASE_SHA`. Preserve the source and readers while any supported release, retry or recovery path can use them.
+
 ## Select PostgreSQL
 
-Only an export made with `--postgres` has the constructor, `deploy/postgres.sql`, `dev/migrate` and `just migrate`. Other commands need no credentials. Check `.foundation.json` and `just --show migrate` before using this path. Use the same lowercase identifier for the service and its new database. The example below uses `ledger`. It assumes a dedicated local PostgreSQL 18.7 cluster with TLS, a trusted IP certificate, SCRAM and restricted access to other databases.
+An explicit or implied `--postgres` selection installs the constructor, `deploy/postgres.sql`, `dev/migrate` and `just migrate`. Other commands need no credentials. Check `.foundation.json` and `just --show migrate` before using this path. Use the same lowercase identifier for the service and its new database. The example below uses `ledger`. It assumes a dedicated local PostgreSQL 18.7 cluster with TLS, a trusted IP certificate, SCRAM and restricted access to other databases.
 
 1. Run `just add-service ledger api`. Edit the HTTP contract, run `just generate` and implement the new operation in the editable scaffold. Keep service.profile generated. Add a `Postgres postgres.Config` field to the command config and the mapping below to its YAML. Use the module's `internal/platform/postgres` package. Supply files only to the process that needs them.
 2. In ServiceContext call `postgres.NewPool(ctx, "ledger", c.Postgres)` under a two-second startup deadline. Keep the pool private. Check the real projection, including columns used for filtering, under the application role before serving. On failure close the pool. Recheck under the request deadline at readiness. Keep liveness independent. Use manual parameterized SQL with a fixed schema. Bound Acquire separately inside the total operation deadline. Release after Scan. Drain active requests before closing the pool and stop logging last.
@@ -134,7 +183,7 @@ Use `just test solo` while editing. Run `just verify-change BASE_SHA` on a clean
 
 Review the initial file inventory in `.foundation-files.json`. Its hashes describe the files as delivered before product edits. The module and source commit are in `.foundation.json`. Service contracts and generated hashes live in the service tree. Update the editable black-box checks in `services/<service>/smoke/<command>` as public behavior changes. Run `just build solo` to produce `out/bin/solo/solo/app`.
 
-Initialize Git and commit the project after adding a service. Configure [private reporting](SECURITY.md) and review both workflows and the policies under `dev/policy` before enabling CI. Run the full checks on a Linux amd64 runner with Docker, Compose, Buildx, Python 3.11+, Bash, Git and network access to public tools and advisory databases. Run `just audit-tools` and `just doctor release`. On the first clean root commit run `just bootstrap`. For later changes use `just pr BASE_SHA` with the full prior commit ID available locally. Check `out/reports/checks.json` after success.
+Initialize Git and commit the project after adding a service. Configure [private reporting](SECURITY.md) and review both workflows and the policies under `dev/policy` before enabling CI. Run the full checks on a Linux amd64 runner with Docker, Compose, Buildx, Python 3.11+, Bash, Git and network access to public tools and advisory databases. Run `just audit-tools`. For a JetStream selection, also run `bash dev/tools.sh messaging` to install the pinned NATS server and CLI. Then run `just doctor release`. On the first clean root commit run `just bootstrap`. For later changes use `just pr BASE_SHA` with the full prior commit ID available locally. Check `out/reports/checks.json` after success.
 
 Run `just smoke solo` for one [containerized check](deploy/README.md). Read the [image contract](build/README.md) and [candidate guide](docs/operations/release.md) before preparing a release.
 

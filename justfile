@@ -4,6 +4,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 import? 'dev/template.just'
 import? 'dev/postgres.just'
+import? 'dev/messaging.just'
 
 export GOBIN := justfile_directory() / ".tools/bin"
 export PATH := GOBIN + ":" + env("PATH")
@@ -27,9 +28,13 @@ verify-tools:
 doctor PROFILE="core":
     bash dev/tools.sh "$1"
 
-# Add an api, rpc or worker service with optional --rpc-client=NAME.
+# Create a service with optional peer and installed messaging components.
 add-service NAME KIND *options:
     go run ./dev/generator add-service "$@"
+
+# Attach a ticker or select --jobs, --outbox or --inbox.
+add-worker NAME COMMAND *options:
+    go run ./dev/generator add-worker "$@"
 
 generate:
     go run ./dev/generator generate
@@ -51,10 +56,12 @@ test SERVICE="":
     if [[ -n "$1" ]]; then go test -count=1 "./services/$1/..."; else go test -count=1 ./...; fi
 
 schema:
-    @if [[ -d api/proto ]]; then \
-        files="$(find api/proto -name '*.proto' -print)"; \
-        if [[ -n "$files" ]]; then buf lint; fi; \
-    fi
+    @for module in api/proto api/events; do \
+        if [[ -d "$module" ]]; then \
+            files="$(find "$module" -name '*.proto' -print)"; \
+            if [[ -n "$files" ]]; then buf lint "$module"; fi; \
+        fi; \
+    done
 
 static-inputs: verify-tools schema
     @files="$(gofmt -l .)"; if [[ -n "$files" ]]; then printf 'Run just fmt to format\n%s\n' "$files" >&2; exit 1; fi

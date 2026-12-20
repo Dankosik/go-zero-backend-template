@@ -13,7 +13,7 @@ import (
 )
 
 func main() {
-	configFile := flag.String("f", "services/{{.Name}}/etc/{{.Name}}.yaml", "configuration file")
+	configFile := flag.String("f", "services/{{.Name}}/etc/{{.Command}}.yaml", "configuration file")
 	flag.Parse()
 
 	var c struct {
@@ -26,7 +26,7 @@ func main() {
 	if c.Profile != "local" || c.IntervalMillis < 100 || c.IntervalMillis > 60000 {
 		log.Fatal("worker requires local profile and IntervalMillis in 100..60000")
 	}
-	if err := (local.Config{}).Service("{{.Name}}").SetUp(); err != nil {
+	if err := (local.Config{}).Service("{{.Command}}").SetUp(); err != nil {
 		log.Fatal("worker setup failed")
 	}
 	defer logx.Close()

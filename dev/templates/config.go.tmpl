@@ -1,10 +1,18 @@
 package config
 
+{{if .Features}}
+import (
+ "{{.Module}}/internal/platform/local"
+ "{{.Module}}/internal/platform/postgres"
+)
+{{else}}
 import "{{.Module}}/internal/platform/local"
+{{end}}
 
 type Config struct {
  local.Config
  {{if .Client}}Peer local.Peer{{end}}
+ {{if .Features}}Postgres postgres.Config{{end}}
 }
 {{if .Client}}
 func (c Config) Validate() error {

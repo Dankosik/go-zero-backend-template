@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -30,12 +29,19 @@ type inventory struct {
 }
 
 type target struct {
-	ID       string   `json:"id"`
-	Package  string   `json:"package"`
-	Kind     string   `json:"kind"`
-	Peers    []string `json:"peers"`
-	Postgres bool     `json:"postgres,omitzero"`
-	Cache    bool     `json:"cache,omitzero"`
+	ID        string   `json:"id"`
+	Package   string   `json:"package"`
+	Kind      string   `json:"kind"`
+	Peers     []string `json:"peers"`
+	Postgres  bool     `json:"postgres,omitzero"`
+	Cache     bool     `json:"cache,omitzero"`
+	Mode      string   `json:"mode,omitzero"`
+	Role      string   `json:"role,omitzero"`
+	Once      bool     `json:"once,omitzero"`
+	Jobs      bool     `json:"jobs,omitzero"`
+	JetStream bool     `json:"jetstream,omitzero"`
+	features  []string
+	river     bool
 }
 
 func (t target) config() string {
@@ -65,6 +71,13 @@ func (inv *inventory) scanSources() ([]string, map[string]bool, error) {
 		command := service && parts[2] == "cmd"
 		if !entry.IsDir() {
 			files[file] = true
+		}
+		if !entry.IsDir() && strings.HasPrefix(file, "api/events/") && strings.HasSuffix(file, ".proto") {
+			owner, _, err := profile.EventSource(file)
+			if err != nil {
+				return err
+			}
+			owners[owner] = true
 		}
 		if slices.Contains(parts, "testdata") && !command && file != "services/testdata" {
 			return nil
@@ -105,7 +118,7 @@ func (inv *inventory) scanSources() ([]string, map[string]bool, error) {
 	if err := checkIndex(files); err != nil {
 		return nil, nil, err
 	}
-	inv.installed, err = installedData(files)
+	inv.installed, err = installedData()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -201,8 +214,6 @@ func checkIndex(files map[string]bool) error {
 	return nil
 }
 
-var commandName = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`)
-
 func serviceCommands(s profile.Service, files map[string]bool) ([]target, error) {
 	root := "services/" + s.Name
 	entries, err := os.ReadDir(root + "/cmd")
@@ -214,33 +225,52 @@ func serviceCommands(s profile.Service, files map[string]bool) ([]target, error)
 	for _, entry := range entries {
 		name := entry.Name()
 		dir := root + "/cmd/" + name
-		if !entry.IsDir() || !commandName.MatchString(name) || name == "vendor" || name == "testdata" || name == "internal" {
+		if !entry.IsDir() || !profile.ValidCommand(name) {
 			return nil, fmt.Errorf("%s: invalid command directory", dir)
 		}
 		t := target{ID: s.Name + "/" + name, Package: "./" + dir, Kind: s.Kind}
 		if name == s.Name {
+			t.features = s.Features
 			if s.Client != "" {
 				t.Peers = []string{s.Client + "/" + s.Client}
 			}
 		} else {
+			t.Kind = "worker"
+		}
+		if t.Kind == "worker" {
 			file := root + "/smoke/" + name + "/case.json"
-			if !files[file] {
+			t.Mode = "ticker"
+			if files[file] {
+				data, err := os.ReadFile(file)
+				if err != nil {
+					return nil, err
+				}
+				var smoke profile.WorkerCase
+				if err := json.Unmarshal(data, &smoke, json.RejectUnknownMembers(true)); err != nil {
+					return nil, fmt.Errorf("%s: %w", file, err)
+				}
+				if smoke.Kind != "worker" || name == s.Name && !slices.Equal(s.Features, smoke.Features) {
+					return nil, fmt.Errorf("%s: expected worker kind and matching service features", file)
+				}
+				switch smoke.Mode {
+				case "", "ticker":
+					if smoke.Role != "" || smoke.Once || len(smoke.Features) != 0 {
+						return nil, fmt.Errorf("%s: ticker workers cannot select durable options", file)
+					}
+				case "durable":
+					if smoke.Role != "worker" {
+						return nil, fmt.Errorf("%s: durable workers require worker role", file)
+					}
+					if err := (profile.Service{Name: s.Name, Kind: "worker", Features: smoke.Features}).Validate(); err != nil {
+						return nil, fmt.Errorf("%s: %w", file, err)
+					}
+					t.Mode, t.Role, t.Once, t.features = smoke.Mode, smoke.Role, smoke.Once, smoke.Features
+				default:
+					return nil, fmt.Errorf("%s: expected ticker or durable mode", file)
+				}
+			} else if name != s.Name || len(s.Features) > 0 {
 				return nil, fmt.Errorf("%s: missing %s", dir, file)
 			}
-			data, err := os.ReadFile(file)
-			if err != nil {
-				return nil, err
-			}
-			var smoke struct {
-				Kind string `json:"kind"`
-			}
-			if err := json.Unmarshal(data, &smoke, json.RejectUnknownMembers(true)); err != nil {
-				return nil, fmt.Errorf("%s: %w", file, err)
-			}
-			if smoke.Kind != "worker" {
-				return nil, fmt.Errorf("%s: expected worker kind", file)
-			}
-			t.Kind = smoke.Kind
 		}
 		if !files[t.config()] {
 			return nil, fmt.Errorf("%s: missing command configuration", t.config())

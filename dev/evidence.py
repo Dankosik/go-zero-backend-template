@@ -1,5 +1,6 @@
 """Validate full runs and sealed candidates. Only the transfer rehearsal uses a registry."""
 
+import base64
 import gzip
 import hashlib
 import io
@@ -193,7 +194,39 @@ def verify_context(directory, target, manifests, tested, config_hash):
             require(digest(source)[7:] == checksum, f"{name}: differs from tested commit")
 
 
-def check_migrator(security, files, local, include):
+def check_distribution(folder, files, security, binary, include=True):
+    target = binary["target"]
+    prefix = f"notices/{target}/"
+    record = security["notices"][target]
+    actual = {name: value for name, value in files.items() if name.startswith(prefix)}
+    require(record["files"] == len(record["digests"]) > 0 and
+            actual == (record["digests"] if include else {}),
+            f"{target}: missing or altered notices")
+    if not include:
+        return set()
+
+    covered = unique([(d["Path"], d) for d in binary["dependencies"]
+                      if d["Path"].startswith("github.com/riverqueue/")])
+    roots = {}
+    for path in actual:
+        if path.startswith(prefix + "github.com/riverqueue/") and path.endswith("/go.mod"):
+            module, = re.findall(r"^module\s+(\S+)", (folder / path).read_text(), re.MULTILINE)
+            roots[path.removesuffix("go.mod")] = module
+    require(len(roots) == len(covered) and set(roots.values()) == covered.keys(),
+            f"{target}: missing or unexpected River source")
+    for root, module in roots.items():
+        dep = covered[module]
+        require("Replace" not in dep and root + "LICENSE" in actual,
+                f"{target}: expected original licensed source for {module}")
+        nested = tuple(r for r in roots if r != root and r.startswith(root))
+        lines = "".join(f"{actual[path][7:]}  {module}@{dep['Version']}/{path[len(root):]}\n"
+                        for path in sorted(actual) if path.startswith(root) and not path.startswith(nested))
+        checksum = base64.b64encode(hashlib.sha256(lines.encode()).digest()).decode()
+        require(dep["Sum"] == "h1:" + checksum, f"{target}: source differs from {module}@{dep['Version']}")
+    return set(actual)
+
+
+def check_migrator(folder, security, files, local, include):
     tool = "_tools/dev/migrate"
     scan, = [entry for entry in security["go"] if entry["target"] == tool]
     require(scan["mode"] == "binary" and not scan["tests"] and
@@ -203,11 +236,64 @@ def check_migrator(security, files, local, include):
     if local:
         require(digest((ROOT / "out/linux" / tool / "app").read_bytes()) == scan["subject"],
                 "migration scan subject differs from the direct Linux build")
-    record = security["notices"][tool]
-    actual = {name: value for name, value in files.items() if name.startswith(f"notices/{tool}/")}
-    require(record["files"] == len(record["digests"]) > 0 and
-            actual == (record["digests"] if include else {}), "missing or altered migration license notices")
-    return scan["subject"], set(actual)
+    return scan, check_distribution(folder, files, security, scan, include)
+
+
+def check_histories(compatibility, targets, checks, module):
+    require(compatibility["rollback_authorized"] is False, "first release cannot authorize rollback")
+    for family, feature, reader in (("jobs", "jobs", "TestRetainedTask"),
+                                    ("events", "jetstream", "TestRetainedEvent")):
+        history = compatibility[family]
+        fixtures = history.get("fixtures", {})
+        require(history["status"] in ("new_baseline", "pass", "not_applicable"),
+                f"failed {family} history")
+        owners = {key.split("/")[0] for key, target in targets.items() if target.get(feature)}
+        if compatibility["mode"] == "template":
+            require(fixtures, f"missing template {family} fixtures")
+        if fixtures or owners:
+            require(history["status"] != "not_applicable" and fixtures and
+                    all(re.fullmatch(SCHEMA["$defs"]["digest"]["pattern"], fixture["sha256"])
+                        for fixture in fixtures.values()), f"missing or failed {family} history")
+            if family == "events":
+                require(all(all(isinstance(row[k], str) and row[k] for k in ("subject", "type", "schema"))
+                            for row in fixtures.values()), "missing event binding")
+        if compatibility["mode"] == "product":
+            owners.update(name.split("_")[0] for name in fixtures)
+            for owner in owners:
+                require(any(name.startswith(owner + "_") for name in fixtures) and
+                        any(t["status"] == "pass" and t["suite"] == "ordinary" and t["name"] == reader and
+                            t["package"].startswith(f"{module}/services/{owner}/") for t in checks["tests"]),
+                        f"{owner}: missing retained {family} fixture or reader result")
+
+
+def verify_smoke(target, targets, smoke):
+    key = target["id"]
+    mode = target.get("mode")
+    durable = mode == "durable"
+    worker = target["kind"] == "worker"
+    role = ("worker" if durable else "app") if target.get("postgres") else None
+    require((mode in ("ticker", "durable") if worker else mode is None)
+            and (not worker or durable == bool(target.get("postgres")))
+            and (not target.get("jobs") or target.get("postgres"))
+            and (durable or not (target.get("once") or target.get("jetstream")))
+            and mode == smoke.get("mode") and role == target.get("role") == smoke.get("role"),
+            f"{key}: invalid smoke mode or database role")
+    checks = ["startup-refusals", "runtime-inspection"]
+    if not durable:
+        checks.append("healthy")
+    for component, check in (("postgres", "postgres-migration"), ("cache", "valkey-acl"),
+                             ("jetstream", "jetstream-mtls")):
+        if any(targets[item].get(component) for item in [key, *target["peers"]]):
+            checks.append(check)
+    if target["peers"]:
+        checks.extend(["peer-outage", "peer-recovery"])
+    if durable:
+        checks.extend(["durable-effect", "completed-pass" if target.get("once") else "stopped"])
+    else:
+        checks.extend(["ticks", "stopped"] if worker else ["drain"])
+    if not target.get("once"):
+        checks.append("term")
+    require(smoke["checks"] == checks + ["cleanup"], f"{key}: incomplete smoke checks")
 
 
 def verify_inputs(folder, files, action):
@@ -253,13 +339,16 @@ def verify_inputs(folder, files, action):
     if not local or inputs["action"] == "candidate":
         require(subject in targets and inputs["base"], "expected a candidate request for a planned target")
         validate_version(inputs["version"])
+        require(compatibility["recovery"] == files["recovery.md"], "missing or altered recovery procedure")
+        expected.add("recovery.md")
+    check_histories(compatibility, targets, read(folder / "checks.json"), tools["modules"][0])
     projected = expected.copy()
-    migration_digest = None
+    migrator = None
     require("dev/migrate" in plan["tools"] or not any(t.get("postgres") for t in targets.values()),
             "PostgreSQL target missing its migration tool")
     if "dev/migrate" in plan["tools"]:
         ship = bool(subject and targets[subject].get("postgres"))
-        migration_digest, licenses = check_migrator(security, files, local, action != "verify" or ship)
+        migrator, licenses = check_migrator(folder, security, files, local, action != "verify" or ship)
         expected.update(licenses)
         if ship:
             projected.update(licenses)
@@ -284,13 +373,7 @@ def verify_inputs(folder, files, action):
         else:
             require("migration_manifest" not in image and "migration_manifest" not in smoke,
                     f"{key}: unexpected migration identity")
-        probes = ["startup-refusals", "runtime-inspection", "healthy"]
-        for component, check in (("postgres", "postgres-migration"), ("cache", "valkey-acl")):
-            if any(targets[item].get(component) for item in [key, *peers]):
-                probes.append(check)
-        if peers:
-            probes.extend(["peer-outage", "peer-recovery"])
-        probes.extend(["ticks", "stopped"] if target["kind"] == "worker" else ["drain"])
+        verify_smoke(target, targets, smoke)
         binary, = scan["go"]
         provenance = files[prefix + "provenance.json"]
         statement = read(directory / "provenance.json")
@@ -302,13 +385,14 @@ def verify_inputs(folder, files, action):
                     (image["digest"], image["manifest"], image["config"], scan["inventory"], scan["spdx"],
                      "sha256:" + image["binary_sha256"], "sha256:" + smoke["config_sha256"])) and
                 binary["subject"] == "sha256:" + image["binary_sha256"] and binary["target"] == key and
+                binary["mode"] == "binary" and scan["tested"] == tested and
                 statement["predicateType"] == PREDICATE and artifact["digest"] == {"sha256": image["manifest"][7:]} and
                 re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}/[a-z0-9._-]+/" + key, image["repository"]) and
                 image["repository"] + "@" + image["manifest"] == refs[key] == smoke["ref"] and
                 image["manifest"] == scan["manifest"] and scan["status"] == "pass" and
                 smoke["platform"] == PLATFORM and smoke["digest"] == image["digest"] and
                 smoke["config"] == image["config"] and smoke["uid"] == smoke["gid"] == 65532 and
-                type(smoke["exit"]) is int and smoke["exit"] == 0 and smoke["checks"] == probes + ["term", "cleanup"] and
+                type(smoke["exit"]) is int and smoke["exit"] == 0 and
                 smoke["peers"] == [{"id": p, "ref": refs[p], "digest": records[p]["digest"],
                                     "config": records[p]["config"]} for p in peers],
                 f"{key}: stale or failed image checks")
@@ -334,12 +418,21 @@ def verify_inputs(folder, files, action):
                     f"{key}: migration command mode changed")
             manifest = read(folder / package / "manifest.json")
             migrations = compatibility["migrations"]
-            require(migrations["status"] == "pass" and manifest["binary"] == migration_digest and
+            profile = migrations["profiles"][schema]
+            require(migrations["status"] == "pass" and manifest["binary"] == migrator["subject"] and
+                    target["role"] in profile["roles"] and
                     files[package + "manifest.json"] == image["migration_manifest"] and
                     manifest == dict(owner=owner, target=key, revision=tested, image=image["digest"],
                                      binary=files[package + "migrate"], check=files[package + schema + "/verify.sql"],
-                                     files=migrations["owners"][schema]),
+                                     files=migrations["owners"][schema], **profile),
                     f"{key}: migration package differs from the admitted image or source")
+            if "river" in profile:
+                for executable in [migrator, binary] if target.get("jobs") else [migrator]:
+                    require(any(d["Path"] == "github.com/riverqueue/river" and
+                                d["Version"] == profile["river"]["module"] for d in executable["dependencies"]),
+                            f"{key}: executable differs from River profile")
+            else:
+                require(not target.get("jobs"), f"{key}: jobs require River migrations")
             payload.update(package + name for name in ("migrate", "manifest.json", schema + "/verify.sql"))
             require(manifest["files"], "Missing service SQL")
             for entry in manifest["files"]:
@@ -347,8 +440,10 @@ def verify_inputs(folder, files, action):
                 require(files[path] == entry["sha256"], f"{key}: SQL hash mismatch")
                 payload.add(path)
             if local:
-                require(digest((ROOT / schema / "verify.sql").read_bytes()) == manifest["check"],
-                        f"{key}: postconditions differ from source build")
+                approved = subprocess.check_output(["go", "run", "./dev/migrate", "--plan", owner], cwd=ROOT)
+                require(json.loads(approved) == profile and
+                        digest((ROOT / schema / "verify.sql").read_bytes()) == manifest["check"],
+                        f"{key}: migration profile or postconditions differ from source build")
         if local:
             with (ROOT / "out/linux" / key / "app").open("rb") as stream:
                 require(hashlib.file_digest(stream, "sha256").hexdigest() == image["binary_sha256"],
@@ -358,6 +453,7 @@ def verify_inputs(folder, files, action):
         version = read(directory / "go-version.json")
         settings = unique([(s["Key"], s["Value"]) for s in version["Settings"]])
         require(version["Main"]["Path"] == tools["modules"][0] and
+                version.get("Deps", []) == binary["dependencies"] and
                 version["Path"] == f"{tools['modules'][0]}/{target['package'][2:]}" and
                 version["GoVersion"] == "go" + tools["tools"]["go"]["version"] and
                 settings["CGO_ENABLED"] == "0" and settings["GOOS"] == "linux" and
@@ -382,9 +478,7 @@ def verify_inputs(folder, files, action):
                 syft["source"]["metadata"]["userInput"] == refs[key] and
                 any(p["name"] == image["repository"] and p["versionInfo"] == image["manifest"] for p in packages),
                 f"{key}: wrong provenance or inventory")
-        notices = [name for name in files if name.startswith(f"notices/{key}/")]
-        require(notices and len(notices) == security["notices"][key]["files"], f"{key}: missing notices")
-        payload.update(notices)
+        payload.update(check_distribution(folder, files, security, binary))
         expected.update(payload)
         if selected:
             projected.update(payload)
@@ -398,22 +492,25 @@ def verify_checks(folder, files, *, sealed=False):
     phases = ["plain", "source", "contracts"]
     suites = {"ordinary", "race"}
     if inputs["mode"] == "template":
-        phases.extend(("data", "product"))
-        suites.update(("contract", "adoption", "data"))
-        required = checks["suites"]["data"]["required"]
-        package = read(folder / "tools.json")["modules"][0] + "/tests/integration"
-        passed = {t["name"] for t in checks["tests"] if t["suite"] == "data"
-                  and t["package"] == package and t["status"] == "pass"}
-        require(required and len(set(required)) == len(required) and set(required) <= passed,
-                "incomplete named data checks")
-        if not sealed:
-            require(required == (ROOT / "dev/policy/data-tests.txt").read_text().splitlines(),
-                    "data test policy differs from tested checkout")
+        phases.extend(("data", "messaging", "product"))
+        suites.update(("contract", "adoption", "data", "messaging"))
+        module = read(folder / "tools.json")["modules"][0]
+        for suite in ("data", "messaging"):
+            required = checks["suites"][suite]["required"]
+            names = (["tests/integration " + name for name in required] if suite == "data" else required)
+            passed = {t["package"] + " " + t["name"] for t in checks["tests"]
+                      if t["suite"] == suite and t["status"] == "pass"}
+            require(required and len(set(required)) == len(required) and
+                    all(module + "/" + name in passed for name in names),
+                    f"incomplete named {suite} checks")
+            if not sealed:
+                require(required == (ROOT / f"dev/policy/{suite}-tests.txt").read_text().splitlines(),
+                        f"{suite} test policy differs from tested checkout")
     cases = {(t["suite"], t["package"], t["name"]) for t in checks["tests"] if t["status"] == "pass"}
     require(type(checks["attempt"]) is int and checks["status"] == "pass" and
             checks["phases"] == phases + ["security", "images"] and
             checks["plan"] == files["plan.json"][7:] and
-            all(checks[k] == inputs[k] for k in ("tested", "run_id", "attempt")) and
+            all(checks[k] == inputs[k] for k in ("tested", "tree", "base", "run_id", "attempt")) and
             len(cases) == len(checks["tests"]) and {s for s, _, _ in cases} == suites == checks["suites"].keys() and
             all(p in checks["suites"][s]["packages"] and n for s, p, n in cases),
             "incomplete, failed or mismatched checks")

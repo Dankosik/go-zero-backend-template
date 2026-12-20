@@ -32,7 +32,8 @@ def snapshot(commit):
         return files
     require(re.fullmatch("[0-9a-f]{40}", commit) and
             git("cat-file", "-t", commit) == b"commit\n", "Expected a full commit SHA")
-    tree = git("ls-tree", "-rz", commit, "--", "api/http", "api/proto", "services")
+    tree = git("ls-tree", "-rz", commit, "--", "api/http", "api/proto", "api/events", "services",
+               "tests/compatibility/jobs", "tests/compatibility/events")
     for record in tree.decode().split("\0"):
         if not record:
             continue
@@ -63,6 +64,11 @@ def commands(files):
 def check_targets(plan, old, new):
     targets = {t["id"]: t for t in plan["targets"]}
     before, after = commands(old), commands(new)
+    for files, owners in ((old, before), (new, after)):
+        for path in contracts(files, "api/events/", ".proto"):
+            event = re.fullmatch(r"([a-z][a-z0-9]*)/events/v[1-9][0-9]*/[a-z][a-z0-9_]*\.proto", path)
+            require(event and f"{event[1]}/{event[1]}" in owners,
+                    f"Unregistered event contract or missing producer: api/events/{path}")
     require(after and len(targets) == len(plan["targets"]) and targets.keys() == after.keys(),
             "Plan and committed commands differ")
     for name, peers in after.items():
@@ -81,6 +87,32 @@ def contracts(files, prefix, extension):
             if path.startswith(prefix) and path.endswith(extension)}
 
 
+def retained(family, old, new):
+    prefix = f"tests/compatibility/{family}/"
+    before, after = (contracts(files, prefix, ".json") for files in (old, new))
+    for path, oid in before.items():
+        require(after.get(path) == oid, f"{prefix}{path}: retained history removed or rewritten")
+    if not after:
+        return dict(status="not_applicable", reason=f"No retained {family}")
+    fixtures = {}
+    for path, oid in after.items():
+        name = path.removesuffix(".json")
+        raw = git("cat-file", "blob", oid)
+        obj = json.loads(raw)
+        require(isinstance(obj, dict) and obj and re.fullmatch(r"[a-z][a-z0-9_]*", name),
+                f"Expected a named retained {family} object")
+        record = dict(sha256="sha256:" + hashlib.sha256(raw).hexdigest())
+        if family == "events":
+            message = obj["current"]
+            record.update(subject=message["Subject"], type=message["Header"]["ce-type"][0],
+                          schema=message["Header"]["ce-dataschema"][0])
+        elif "envelope_version" in obj:
+            record.update(destination=obj["destination"], subject=obj["subject"],
+                          version=obj["envelope_version"])
+        fixtures[name] = record
+    return dict(status="pass" if before else "new_baseline", fixtures=fixtures)
+
+
 def check_sources(plan, files):
     expected = set()
     for target in plan["targets"]:
@@ -91,7 +123,8 @@ def check_sources(plan, files):
             expected.add(f"api/http/{service}.api")
         if target["kind"] == "rpc":
             expected.add(f"api/proto/{service}/v1/{service}.proto")
-    actual = {name for name in files if name.startswith("api/") and name.endswith((".api", ".proto"))}
+    actual = {name for name in files if name.startswith("api/") and name.endswith((".api", ".proto"))
+              and not (name.startswith("api/events/") and name.endswith(".proto"))}
     require(actual == expected, f"Unregistered or missing contract sources: {sorted(actual ^ expected)}")
 
 
@@ -151,11 +184,28 @@ def main(folder):
     old, new = snapshot(inputs["base"]), snapshot(inputs["tested"])
     report.update(check_targets(plan, old, new))
     report["rpc"] = check_proto(*(contracts(files, "api/proto/", ".proto") for files in (old, new)))
+    before, after = (contracts(files, "api/events/", ".proto") for files in (old, new))
+    report["events"] = check_proto(before, after)
+    wire = retained("events", old, new)
+    if "fixtures" in wire:
+        if report["events"]["status"] == "not_applicable":
+            report["events"] = dict(status=wire["status"], protobuf="not_applicable")
+        report["events"]["fixtures"] = wire["fixtures"]
+    report["jobs"] = retained("jobs", old, new)
+    if inputs.get("action") == "candidate":
+        recovery = git("cat-file", "blob", inputs["tested"] + ":docs/operations/release.md")
+        require(recovery.strip(), "Missing recovery procedure")
+        with (folder / "recovery.md").open("xb") as f:
+            f.write(recovery)
+        report["recovery"] = "sha256:" + hashlib.sha256(recovery).hexdigest()
+    report["events"]["owner_review_required"] = sorted(
+        "api/events/" + path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
     report["http"] = check_http(*(contracts(files, "api/http/", ".api") for files in (old, new)))
     check_sources(plan, new)
     report["fixture"] = dict(status="not_applicable", reason="Product owns its release fixtures")
     if inputs["mode"] == "template":
         subprocess.run([sys.executable, "-IB", "tests/compatibility/test_contracts.py"], check=True)
+        subprocess.run([sys.executable, "-IB", "tests/compatibility/test_release.py"], check=True)
         fixture = subprocess.check_output([sys.executable, "-IB", "tests/compatibility/reference.py"])
         report["fixture"] = json.loads(fixture)
         require(report["fixture"]["status"] == "pass", "Incomplete compatibility fixture")
@@ -167,9 +217,7 @@ def main(folder):
         require(not any("/migrations/" in path for path in old.keys() | new.keys()),
                 "Restore migration history and its tool before verification")
     report.update(schema=1, release="first-release", status="pass", rollback_authorized=False,
-                  migrations=migrations,
-                  events=dict(status="not_applicable", reason="No messaging"),
-                  jobs=dict(status="not_applicable", reason="No durable jobs"))
+                  migrations=migrations)
     with receipt.open("x") as f:
         json.dump(report, f, sort_keys=True, indent=2)
         f.write("\n")

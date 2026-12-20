@@ -1,0 +1,21 @@
+package tasks
+
+import (
+	"encoding/json"
+	"os"
+	"testing"
+)
+
+func TestRetainedTask(t *testing.T) {
+	raw, err := os.ReadFile("../../../../tests/compatibility/jobs/{{.Name}}_task_v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var task Task
+	if err := json.Unmarshal(raw, &task); err != nil {
+		t.Fatal(err)
+	}
+	if task.Kind() != "{{.Name}}_task_v1" || task.Operation != "reconcile" {
+		t.Fatal("retained job no longer requests reconciliation")
+	}
+}

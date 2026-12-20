@@ -1,0 +1,16 @@
+{
+  "Subject": "orders.amended.v1",
+  "Header": {
+    "Nats-Msg-Id": ["019ff8c0-7260-7c88-9a0f-1e886dd9ea31"],
+    "ce-id": ["019ff8c0-7260-7c88-9a0f-1e886dd9ea31"],
+    "ce-specversion": ["1.0"],
+    "ce-source": ["urn:example:orders"],
+    "ce-type": ["example.orders.amended.v1"],
+    "ce-subject": ["018f6be9-72e8-724f-810a-6181444396ed"],
+    "ce-time": ["2026-12-19T13:14:16.876543000Z"],
+    "ce-dataschema": ["urn:example:orders:drafted:v1"],
+    "ce-datacontenttype": ["application/protobuf"],
+    "ce-entityrevision": ["2"]
+  },
+  "Data": "OAQKJDAxOGY2YmU5LTcyZTgtNzI0Zi04MTBhLTYxODE0NDQzOTZlZBIkYzNlYTgxNzQtYmRhOC00ZDU4LWEyNzAtOGM4ZmUzNTM2MjhhGAMgACoDVVNEMAc="
+}

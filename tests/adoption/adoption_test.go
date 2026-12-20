@@ -123,7 +123,59 @@ func TestAdopt(t *testing.T) {
 	run(t, product, "go", "build", "-o", bin, "./...")
 	run(t, product, "go", "test", "-count=1", "./...")
 	exercise(t, bin)
+	checkEvents(t, product, generate)
 	checkSecondaryCommands(t, product, files)
+}
+
+func checkEvents(t *testing.T, product string, generate func(...string)) {
+	t.Helper()
+	const source = "api/events/orders/events/v1/order_drafted.proto"
+	const binding = "internal/gen/events/orders/v1/order_drafted.pb.go"
+	before := snapshot(t, product)
+	if before[source] != "" || before[binding] != "" {
+		t.Fatal("shop events leaked into the product")
+	}
+	generate("add-service", "orders", "api")
+	schema, err := os.ReadFile(filepath.Join("testdata/messaging", source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(product, source)), 0755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, product, source, string(schema))
+	generate("generate")
+	first := snapshot(t, product)
+	for name, content := range before {
+		if first[name] != content {
+			t.Fatalf("adding events changed %s", name)
+		}
+	}
+	fixture, err := os.ReadFile(filepath.Join("testdata/messaging", binding))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first[binding] != string(fixture) {
+		t.Fatal("product generation differs from the committed OrderDrafted fixture")
+	}
+	if err := os.Remove(filepath.Join(product, binding)); err != nil {
+		t.Fatal(err)
+	}
+	generate("generate")
+	if !maps.Equal(first, snapshot(t, product)) {
+		t.Fatal("regeneration changed the event product")
+	}
+	generate("check")
+	if err := os.Remove(filepath.Join(product, source)); err != nil {
+		t.Fatal(err)
+	}
+	removed := snapshot(t, product)
+	cmd := exec.CommandContext(t.Context(), "go", "run", "./dev/generator", "generate")
+	cmd.Dir = product
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), binding) || !maps.Equal(removed, snapshot(t, product)) {
+		t.Fatalf("missing source must preserve bindings and profiles: %v\n%s", err, out)
+	}
+	write(t, product, source, string(schema))
 }
 
 func checkSecondaryCommands(t *testing.T, product string, files map[string]string) {

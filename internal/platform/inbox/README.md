@@ -4,12 +4,31 @@
 
 **Promise.** A logical consumer applies the same event at most once to its local PostgreSQL state while its deduplication record is retained. The transport can deliver it many times.
 
-1. Validate identity, event version and payload before invoking business work.
-2. Begin a local transaction. Attempt to insert the unique pair `(logical_consumer, event_id)`. A preflight lookup alone cannot prevent concurrent duplicates.
-3. On a new pair, store the subject, immutable attributes and `payload_sha256` of the original Protobuf bytes, perform the business change and enqueue any follow-up [Outbox](../outbox/README.md) event in the same transaction. On a committed duplicate, compare all three and skip the mutation. Quarantine conflicting reuse before acknowledging.
-4. Commit before acknowledging. On rollback or uncertain commit, leave the message eligible for redelivery. A lost ACK is safe to retry.
-5. Retain the ledger through all supported replay, restore and delayed-delivery windows. Preserve the logical consumer identity across compatible deployments.
+## Local transaction
+
+Use the [schema](schema.sql) in the owner's ordered migration history. Replace `__OWNER__` with that service's name and keep the committed migration immutable. The subscriber binds a pre-provisioned durable with `jetstream.Client.Bind` and passes it to [Run](subscriber.go). Supply a stable logical name shared by every replica and a stream generation agreed with the recovery operator.
+
+1. Call [Process](process.go) once per delivery. In its callback validate the trusted subject, producer binding and payload before business work. Return `ErrInvalid` or `ErrIncompatible` for permanently malformed data or unsupported contracts.
+2. Call [ApplyTx](inbox.go) with the decoded identity. It attempts `INSERT … ON CONFLICT DO NOTHING` on the unique pair `(logical_consumer, event_id)`. On a new pair run the business mutation and any mandatory [Outbox](../outbox/README.md) enqueue on the supplied transaction. Return every failure to the caller. A subscriber that parks a revision gap must save the full pending event separately before returning success.
+3. If another transaction won, the next statement sees the committed receipt at Read Committed. Compare the subject, immutable attributes including the original `ce-time` spelling, and SHA-256 of the original bytes. A match skips the mutation. Delivery coordinates and trace context may change.
+4. Return the result of `Process` directly to `Run`. Keep the commit, rollback and broker acknowledgements outside the application callback.
+
+| Observed outcome | Broker action |
+| --- | --- |
+| Commit confirmed, including a verified duplicate | Bounded `DoubleAck`. A lost reply leaves the effect intact. |
+| Known failure with attempts remaining | `NakWithDelay` for one second. |
+| Invalid, incompatible or conflicting event, or failure on the final delivery | Roll back the failed application. [Capture](quarantine.go) the original in a new transaction and send `Term` only after a confirmed commit. |
+| Unknown application or capture commit | No acknowledgement. Check the original identity on redelivery or during [reconciliation](reconcile/README.md). |
+| Handler panic | Roll back open work, return a classified error and leave the delivery recoverable. |
+
+Preserve every exposed header spelling and value, including repeats, in the reversible header encoding. Malformed input can have a null event ID. The quarantine key uses logical consumer, stream, generation and stream sequence. A repeated capture checks the original evidence before updating observation time and count. A different body at the same coordinates requires investigation. Inspect and repair through the affected subscriber. A public republish could wake other consumers.
+
+## Shutdown and retention
+
+Each loop owns one pull, bounded by one message, the durable byte limit and a one-second fetch timeout. There is no prefetch queue. Cancellation stops new pulls. The final cancellation check admits a delivery on the same goroutine that owns the loop. The handler then has up to 1.5 seconds of the two-second delivery budget, leaving time for acknowledgement. The caller waits for `Run`, drains the broker through actual connection closure and then closes the database pool. A forced exit can strand a final attempt. Schedule reconciliation independently within the retained stream window.
+
+Retain receipts through all supported replay, restore and delayed-delivery windows. Protect stored content and limit access to the owner and authorized operators. Retain unresolved copies even after the broker record expires.
 
 A new consumer name deliberately opens a new processing history. Treat that change as a data migration. For external effects, use provider idempotency and reconciliation. The local ledger alone cannot make a remote charge atomic.
 
-Verify simultaneous duplicate deliveries, failure after ledger insertion, commit without ACK, delayed replay and a second independent consumer of the same event.
+The [Audit fixture](../../../tests/adoption/testdata/messaging/services/audit/README.md) exercises simultaneous duplicates, rollback, physical evidence conflicts, lost replies and actual broker redelivery.

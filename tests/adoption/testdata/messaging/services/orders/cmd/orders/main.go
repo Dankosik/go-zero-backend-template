@@ -1,0 +1,51 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+
+	"example.com/backend/internal/platform/local"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/web"
+	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/handler"
+	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/svc"
+
+	"github.com/zeromicro/go-zero/core/conf"
+)
+
+type config struct {
+	local.Config
+	Peer     local.Peer
+	Postgres postgres.Config
+}
+
+func main() {
+	file := flag.String("f", "services/orders/etc/orders.yaml", "service configuration")
+	flag.Parse()
+	if err := run(*file); err != nil {
+		fmt.Fprintln(os.Stderr, "orders startup or shutdown failed")
+		os.Exit(1)
+	}
+}
+
+func run(file string) (err error) {
+	var c config
+	if err := conf.Load(file, &c); err != nil {
+		return err
+	}
+	service, err := svc.New(c.Config, c.Peer, c.Postgres)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, service.Close()) }()
+	s, err := web.New("orders", c.Config, service.Ready)
+	if err != nil {
+		return err
+	}
+	defer s.Stop()
+	handler.Register(s, service.Drafts, c.MaxBytes, os.Getenv("ORDERS_ACCESS_FILE"))
+	s.StartWithOpts(web.Options(c.Config))
+	return nil
+}

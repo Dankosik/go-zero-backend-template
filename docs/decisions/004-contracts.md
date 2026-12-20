@@ -4,7 +4,11 @@
 
 ## Decision
 
+For the disposable Messaging fixture, use the [Orders equality and response rules](../architecture/messaging/draft.md#http-outcomes-for-orders) and [binary event profile](../architecture/messaging/contracts.md). Preserve raw occurrence time, original Protobuf bytes and the original destination on resend. Reject ambiguous attributes and compare the retained identity independently of attempt traces. Keep the existing Notes conflict contract.
+
 Use go-zero API definitions for HTTP. Generate Swagger 2, convert it to OpenAPI 3.0.3 and add only semantics missing from the source language. Use Protobuf for RPC and typed, versioned binary events. Buf owns shared wire generation and compatibility checks. Use goctl for service scaffolding. Keep generated and editable paths separate.
+
+The producer owns `api/events/NAME/events/vN` and the generated bindings in `internal/gen/events/NAME/vN`. Keep events and RPC in separate Buf modules. Each uses STANDARD lint and FILE compatibility against its own committed history, including when the other module has no contracts.
 
 Verify actual mounted behavior and old consumers independently of generated diffs. The [contract register](../technology.md#contracts-and-trust) records tools, security boundaries and evidence. A login token alone does not grant API access. Each service authorizes its own action, including replay.
 

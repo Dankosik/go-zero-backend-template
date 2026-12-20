@@ -4,9 +4,11 @@
 
 ## Decision
 
+**Messaging verification amendment.** Fixture SQL can alter grants, recovery and the durable queue schema. Limit the isolated Data route to Notes migrations. Messaging and unknown fixture migrations require full verification against the actual base, including Data and Messaging. Event contracts, delivery components and their distribution inputs follow the same route. Keep the two [named inventories](../../.github/workflows/README.md#full-runs) independent and require both before sealing a template run. Keep ordinary Go tests Docker-free. Roll back the planner, driver and evidence reader together.
+
 **Concurrent integration amendment, 20 December 2026.** A maintainer serializes updates to reviewed heads against the live base ref. A PR's recorded base can lag the branch after another merge. Keep current green heads moving and set aside conflicting or changed revisions. The [queue procedure](../../.github/workflows/README.md#merging-several-reviews) covers dependencies and recovery.
 
-Prose uses a locked minimal install. Test-only service edits without concurrency signals keep ordinary named tests and package checks. Isolated fixture SQL keeps history, lint and real data tests. Mixed SQL and executable changes retain full verification. A separate coalesced build on main covers the range since its own last success. Every integrity range, nightly baseline and candidate remains independent. Restore the previous planner, driver and workflow together if selection misses a defect. Revert the maintainer command separately if queue behavior regresses.
+Prose uses a locked minimal install. Test-only service edits without concurrency signals keep ordinary named tests and package checks. Mixed SQL and executable changes retain full verification. A separate coalesced build on main covers the range since its own last success. Every integrity range, nightly baseline and candidate remains independent. Restore the previous planner, driver and workflow together if selection misses a defect. Revert the maintainer command separately if queue behavior regresses.
 
 **Data verification amendment.** Changes to the [data paths](../../.github/workflows/README.md#profiles) require a full run, even when mixed with stateless inputs or removing a store. Exercise data commands on a private loopback with fresh credentials and disposable volumes. The [migration handoff](011-postgres.md) binds the scan, notices, job and actual SQL to the tested application. Keep ordinary Go tests independent of Docker.
 

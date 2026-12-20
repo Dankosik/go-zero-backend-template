@@ -1,0 +1,149 @@
+package main
+
+import (
+ "context"
+ "errors"
+ {{if .Reconcile}}"encoding/json"{{end}}
+ "flag"
+ "fmt"
+ "os"
+ "os/signal"
+ "syscall"
+ "time"
+
+ "{{.Module}}/internal/platform/local"
+ "{{.Module}}/internal/platform/postgres"
+ {{if or (.Has "outbox") (.Has "inbox")}}
+ "{{.Module}}/internal/platform/jetstream"
+ {{end}}
+ {{if .River}}
+ {{if .Has "inbox"}}"{{.Module}}/internal/platform/jobs/enqueue"{{else}}"{{.Module}}/internal/platform/jobs"{{end}}
+ {{end}}
+ {{if .Has "outbox"}}
+ "{{.Module}}/internal/platform/outbox"
+ {{end}}
+ {{if .Reconcile}}
+ "{{.Module}}/internal/platform/inbox/reconcile"
+ {{else if .Has "inbox"}}
+ "{{.Module}}/internal/platform/inbox"
+ "github.com/jackc/pgx/v5"
+ {{if and (.Has "jobs") (not (.Has "outbox"))}}"github.com/riverqueue/river"{{end}}
+ {{else}}
+ {{if .Has "outbox"}}"{{.Module}}/internal/platform/outbox/relay"{{end}}
+ {{if .Has "jobs"}}
+ "{{.Module}}/services/{{.Name}}/internal/tasks"
+ "github.com/riverqueue/river"
+ {{end}}
+ {{end}}
+ "github.com/zeromicro/go-zero/core/conf"
+)
+
+type config struct {
+ Profile string
+ Postgres postgres.Config
+ {{if or (.Has "outbox") (.Has "inbox")}}JetStream jetstream.Config{{end}}
+ {{if .Has "inbox"}}
+ Stream string
+ Subject string
+ Durable string
+ LogicalConsumer string
+ Generation string
+ {{if .Reconcile}}WindowSeconds uint32{{end}}
+ {{end}}
+}
+
+func main() {
+ file:=flag.String("f","services/{{.Name}}/etc/{{.Command}}.yaml","worker configuration")
+ {{if .Reconcile}}
+ register:=flag.Bool("init",false,"register an approved generation before the first scan")
+ start:=flag.Uint64("start",0,"inclusive sequence for registration")
+ {{end}}
+ flag.Parse()
+ ctx,stop:=signal.NotifyContext(context.Background(),os.Interrupt,syscall.SIGTERM)
+ defer stop()
+ if err:=run(ctx,*file{{if .Reconcile}},*register,*start{{end}});err!=nil{
+  fmt.Fprintln(os.Stderr,"{{.Command}} failed, check configuration and worker dependencies")
+  os.Exit(1)
+ }
+}
+
+func run(ctx context.Context,file string{{if .Reconcile}},register bool,start uint64{{end}}) (err error) {
+ defer local.StartWorkerTrace("{{.Command}}")()
+ var c config
+ if err:=conf.Load(file,&c);err!=nil || c.Profile!="local"{return errors.New("invalid local worker configuration")}
+ startup,cancel:=context.WithTimeout(ctx,5*time.Second)
+ defer cancel()
+ pool,err:=postgres.NewWorkerPool(startup,"{{.Name}}",c.Postgres)
+ if err!=nil{return err}
+ defer pool.Close()
+ if err:=pool.Ping(startup);err!=nil{return err}
+ {{if or (.Has "outbox") (.Has "inbox")}}
+ client,err:=jetstream.Open(startup,c.JetStream)
+ if err!=nil{return err}
+ defer func(){
+  shutdown,cancel:=context.WithTimeout(context.Background(),4*time.Second)
+  defer cancel()
+  err=errors.Join(err,client.Drain(shutdown))
+ }()
+ {{end}}
+ {{if .Reconcile}}
+ subscription:=reconcile.Subscription{LogicalConsumer:c.LogicalConsumer,Stream:c.Stream,Generation:c.Generation,Filter:c.Subject,Durable:c.Durable}
+ if register!=(start>0){return reconcile.ErrSubscription}
+ if register{
+  if err:=subscription.Register(startup,pool,client.JS,start);err!=nil{return err}
+ }
+ scan,stop:=context.WithTimeout(ctx,30*time.Second)
+ defer stop()
+ report,err:=subscription.Scan(scan,pool,client.JS,time.Duration(c.WindowSeconds)*time.Second)
+ if err!=nil{return err}
+ return json.NewEncoder(os.Stdout).Encode(report)
+ {{else if .Has "inbox"}}
+ consumer,err:=client.Bind(startup,c.Stream,c.Durable,c.Subject,inbox.HandlerBudget)
+ if err!=nil{return err}
+ {{if .River}}
+ inserter,err:=enqueue.NewInserter()
+ if err!=nil{return err}
+ {{end}}
+ return inbox.Run(ctx,consumer,c.LogicalConsumer,c.Generation,func(ctx context.Context, d inbox.Delivery) error {
+  return inbox.Process(ctx,pool,d,func(ctx context.Context,tx pgx.Tx,d inbox.Delivery) error {
+   {{if .Has "outbox"}}
+   enqueue:=func(pub outbox.PublishEventV1)(int64,error){return outbox.Enqueue(ctx,tx,inserter,pub)}
+   return apply(ctx,tx,d,enqueue)
+   {{else if .Has "jobs"}}
+   return apply(ctx,tx,d,inserter)
+   {{else}}
+   return apply(ctx,tx,d)
+   {{end}}
+  })
+ })
+ {{else}}
+ registry:=jobs.NewRegistry()
+ {{if .Has "jobs"}}
+ jobs.Register(registry,"default",2,&taskWorker{})
+ {{end}}
+ {{if .Has "outbox"}}
+ jobs.Register(registry,outbox.Queue,2,&relay.Worker{Authorize:authorize,Publish:client.Publish})
+ {{end}}
+ err=jobs.Run(ctx,pool,registry)
+ if errors.Is(err,jobs.ErrDrainTimeout){os.Exit(1)}
+ return err
+ {{end}}
+}
+
+{{if and (.Has "inbox") (not .Reconcile)}}
+func apply(ctx context.Context,tx pgx.Tx,d inbox.Delivery{{if .Has "outbox"}},enqueue func(outbox.PublishEventV1)(int64,error){{else if .Has "jobs"}},inserter *river.Client[pgx.Tx]{{end}}) error {
+ return errors.New("define validation and the local effect with inbox.ApplyTx")
+}
+{{else if not .Reconcile}}
+{{if .Has "jobs"}}
+type taskWorker struct { river.WorkerDefaults[tasks.Task] }
+func (w *taskWorker) Work(ctx context.Context, job *river.Job[tasks.Task]) error {
+ return errors.New("define a replay-safe local task")
+}
+{{end}}
+{{if .Has "outbox"}}
+func authorize(ctx context.Context,id int64,pub outbox.PublishEventV1) error {
+ return errors.New("check destination, subject and binding against the local publication record")
+}
+{{end}}
+{{end}}

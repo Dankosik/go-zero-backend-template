@@ -7,15 +7,18 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"example.com/backend/dev/internal/profile"
 	"example.com/backend/internal/probe"
 	"github.com/zeromicro/go-zero/core/conf"
 )
@@ -77,27 +80,45 @@ func (p *process) secret(t *testing.T, dest, source string) {
 	p.Secrets[dest] = source
 }
 
-func (g group) provision(t *testing.T, pg, root, owner string, p *process) {
+func (g group) provision(t *testing.T, pg, root, owner string, commands []*process) {
 	t.Helper()
-	var cfg struct {
-		Postgres struct{ Address, Database, User, PasswordFile, CAFile string }
+	policy, data, err := profile.LoadDatabase(owner)
+	require(t, err)
+	if data == nil {
+		policy.Roles = []string{"app"}
 	}
-	require(t, conf.LoadFromYamlBytes(read(t, p.File), &cfg))
-	c := cfg.Postgres
-	if c.Address != "127.0.0.1:5432" || c.Database != owner || c.User != owner+"_app" {
-		t.Fatalf("%s: expected the owner's loopback database and application login", p.ID)
-	}
-	probe.PSQL(t, pg, "postgres", string(read(t, "deploy/postgres.sql")), "-v", "owner="+owner)
-	for _, role := range []string{c.User, owner + "_migrator"} {
+	probe.PSQL(t, pg, "postgres", string(read(t, "deploy/postgres.sql")), "-v", "owner="+owner, "-v", "roles="+strings.Join(policy.Roles, ","))
+	for _, role := range append(policy.Roles, "migrator") {
+		login := owner + "_" + role
 		password := probe.Password()
-		require(t, os.WriteFile(filepath.Join(root, role), password, 0444))
-		probe.PSQL(t, pg, "postgres", fmt.Sprintf("ALTER ROLE \"%s\" PASSWORD '%s';", role, password))
+		require(t, os.WriteFile(filepath.Join(root, login), password, 0444))
+		probe.PSQL(t, pg, "postgres", fmt.Sprintf("ALTER ROLE \"%s\" PASSWORD '%s';", login, password))
 	}
-	p.secret(t, c.PasswordFile, filepath.Join(root, c.User))
-	p.secret(t, c.CAFile, filepath.Join(root, "ca.crt"))
+	for i, p := range commands {
+		var cfg struct {
+			Postgres struct{ Address, Database, User, PasswordFile, CAFile string }
+		}
+		require(t, conf.LoadFromYamlBytes(read(t, p.File), &cfg))
+		c := cfg.Postgres
+		if c.Address != "127.0.0.1:5432" || c.Database != owner || !slices.Contains(policy.Roles, p.Role) || c.User != owner+"_"+p.Role {
+			t.Fatalf("%s: expected the owner's loopback database and %s login", p.ID, p.Role)
+		}
+		p.secret(t, c.PasswordFile, filepath.Join(root, c.User))
+		p.secret(t, c.CAFile, filepath.Join(root, "ca.crt"))
+		if i == 0 || p.Migration != "" {
+			g.migrate(t, root, owner, p, i == 0)
+		}
+	}
+	for _, role := range policy.Roles {
+		probe.PSQL(t, pg, "postgres", fmt.Sprintf("GRANT CONNECT ON DATABASE \"%s\" TO \"%s_%s\";", owner, owner, role))
+	}
+}
+
+func (g group) migrate(t *testing.T, root, owner string, p *process, first bool) {
+	t.Helper()
 	args := append(g.args(g.Network), "--rm", "--mount", mount(filepath.Join(root, owner+"_migrator"), "/run/migration/password"),
 		"--mount", mount(filepath.Join(root, "ca.crt"), "/run/migration/ca.crt"),
-		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS="+c.Address)
+		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS=127.0.0.1:5432")
 	if p.Migration == "" {
 		job := filepath.Join(root, owner+"-migrate")
 		build := exec.CommandContext(t.Context(), "go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-pgo=off", "-o", job, "./dev/migrate")
@@ -106,7 +127,14 @@ func (g group) provision(t *testing.T, pg, root, owner string, p *process) {
 		require(t, os.Chmod(job, 0555))
 		sql, err := filepath.Abs(filepath.Join("services", owner, "migrations"))
 		require(t, err)
-		args = append(args, "--workdir", "/", "--entrypoint", "/migrate", "--mount", mount(job, "/migrate"), "--mount", mount(sql, "/services/"+owner+"/migrations"), p.Ref, owner)
+		args = append(args, "--workdir", "/", "--entrypoint", "/migrate", "--mount", mount(job, "/migrate"), "--mount", mount(sql, "/services/"+owner+"/migrations"))
+		policy := filepath.Join(filepath.Dir(sql), "postgres.json")
+		if _, err := os.Stat(policy); err == nil {
+			args = append(args, "--mount", mount(policy, "/services/"+owner+"/postgres.json"))
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		args = append(args, p.Ref, owner)
 	} else {
 		revision := run(t, exec.CommandContext(t.Context(), "git", "rev-parse", "HEAD"))
 		manifest := fmt.Sprintf("sha256:%x", sha256.Sum256(read(t, filepath.Join(p.Migration, "manifest.json"))))
@@ -117,11 +145,12 @@ func (g group) provision(t *testing.T, pg, root, owner string, p *process) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
-	if err != nil || !regexp.MustCompile("^applied=[1-9][0-9]*\n$").Match(output) {
-		t.Fatalf("%s migration job failed to install a new schema", p.ID)
+	args[0] = "create"
+	id := createContainer(t, 45*time.Second, args)
+	output, err := exec.CommandContext(ctx, "docker", "start", "--attach", id).CombinedOutput()
+	if err != nil || first && !regexp.MustCompile("^applied=[1-9][0-9]*\n$").Match(output) || !first && string(output) != "applied=0\n" {
+		t.Fatalf("%s migration job failed to verify a single schema installation (%v)", p.ID, err)
 	}
-	probe.PSQL(t, pg, "postgres", fmt.Sprintf("GRANT CONNECT ON DATABASE \"%s\" TO \"%s\";", owner, c.User))
 	t.Logf("%s isolated PostgreSQL %s", p.ID, bytes.TrimSpace(output))
 }
 
@@ -138,13 +167,14 @@ func (g group) valkey(t *testing.T, root string, roles []*process) {
 		}
 		require(t, conf.LoadFromYamlBytes(read(t, p.File), &cfg))
 		c := cfg.Cache
-		if c.User != owner+"_display" || c.Address != "127.0.0.1:6380" || passwords[owner] != nil {
+		if c.User != owner+"_display" || c.Address != "127.0.0.1:6380" {
 			t.Fatalf("%s: expected one loopback display ACL per owner", p.ID)
 		}
-		password := probe.Password()
-		passwords[owner] = password
 		path := filepath.Join(root, c.User)
-		require(t, os.WriteFile(path, password, 0444))
+		if passwords[owner] == nil {
+			passwords[owner] = probe.Password()
+			require(t, os.WriteFile(path, passwords[owner], 0444))
+		}
 		p.secret(t, c.PasswordFile, path)
 		p.secret(t, c.CAFile, filepath.Join(root, "ca.crt"))
 	}
@@ -177,9 +207,9 @@ func (g group) valkey(t *testing.T, root string, roles []*process) {
 	}
 }
 
-func (g *group) stores(t *testing.T) []string {
+func (g *group) stores(t *testing.T, commands []group) func() {
 	t.Helper()
-	if !g.needsStores() {
+	if !commands[0].needsStores() {
 		return nil
 	}
 	if !strings.HasPrefix(docker(t, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"), "unix://") {
@@ -187,9 +217,12 @@ func (g *group) stores(t *testing.T) []string {
 	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	require(t, err)
-	roles := []*process{&g.App}
-	if g.Peer != nil {
-		roles = append(roles, g.Peer)
+	var roles []*process
+	for i := range commands {
+		roles = append(roles, &commands[i].App)
+		if commands[i].Peer != nil {
+			roles = append(roles, commands[i].Peer)
+		}
 	}
 	pg, cache := false, false
 	for _, p := range roles {
@@ -197,7 +230,7 @@ func (g *group) stores(t *testing.T) []string {
 		pg = pg || p.Postgres
 		cache = cache || p.Cache
 	}
-	var servers, checks []string
+	var servers []string
 	image := probe.ValkeyImage
 	if pg {
 		servers = append(servers, "postgres")
@@ -218,17 +251,19 @@ func (g *group) stores(t *testing.T) []string {
 			"--label", "dev.smoke.role=postgres", "--mount", mount(server, "/server"), "-e", "POSTGRES_PASSWORD_FILE=/server/password",
 		}, probe.PostgresImage, "-euc", probe.PostgresStartup)
 		probe.WaitPostgres(t, id)
+		owners := map[string][]*process{}
 		for _, p := range roles {
 			if p.Postgres {
 				owner, _, _ := strings.Cut(p.ID, "/")
-				g.provision(t, id, root, owner, p)
+				owners[owner] = append(owners[owner], p)
 			}
 		}
-		checks = append(checks, "postgres-migration")
+		for owner, members := range owners {
+			g.provision(t, id, root, owner, members)
+		}
 	}
 	if cache {
 		g.valkey(t, root, roles)
-		checks = append(checks, "valkey-acl")
 	}
-	return checks
+	return func() { g.broker(t, root, roles) }
 }

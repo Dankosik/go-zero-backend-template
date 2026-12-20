@@ -1,0 +1,211 @@
+//go:build messaging
+
+package database_test
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json/v2"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"example.com/backend/tests/fixtures/pgtest"
+)
+
+const observeDDL = `CREATE TABLE public.observed(pid integer, command text);
+CREATE TABLE public.barrier(needle text);
+CREATE FUNCTION public.observe() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+ IF session_user = current_database() || '_migrator' THEN
+  IF NOT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()
+                 AND granted AND classid=0 AND objid=4097083626) THEN
+    RAISE EXCEPTION 'executing session has no Goose lock';
+  END IF;
+  INSERT INTO public.observed VALUES(pg_backend_pid(), current_query());
+  IF EXISTS (SELECT FROM public.barrier WHERE strpos(lower(current_query()), needle)>0) THEN
+    PERFORM pg_sleep(4);
+  END IF;
+ END IF;
+END; $$;
+CREATE EVENT TRIGGER record_ddl ON ddl_command_start EXECUTE FUNCTION public.observe();`
+
+func waitFor(t *testing.T, c *pgx.Conn, statement string) int {
+	t.Helper()
+	end := time.Now().Add(3 * time.Second)
+	for time.Now().Before(end) {
+		var pid int
+		check(t, c.QueryRow(t.Context(), statement).Scan(&pid))
+		if pid != 0 {
+			return pid
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("migration barrier not reached: %s", statement)
+	return 0
+}
+
+func read(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	check(t, err)
+	return data
+}
+
+func write(t *testing.T, path, body string) {
+	t.Helper()
+	check(t, os.MkdirAll(filepath.Dir(path), 0755))
+	check(t, os.WriteFile(path, []byte(body), 0644))
+}
+
+func hash(data []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(data)) }
+
+func bundle(t *testing.T, c *pgtest.Cluster, root string) func() *exec.Cmd {
+	t.Helper()
+	cmd := c.Migration(t, root, "orders")
+	plan := exec.CommandContext(t.Context(), cmd.Path, "--plan", "orders")
+	plan.Dir = root
+	raw, err := plan.Output()
+	check(t, err)
+	var m map[string]any
+	check(t, json.Unmarshal(raw, &m))
+	path := root + "/services/orders"
+	entries, err := os.ReadDir(path + "/migrations")
+	check(t, err)
+	var files []map[string]any
+	for i, entry := range entries {
+		files = append(files, map[string]any{"name": entry.Name(), "version": i + 1, "sha256": hash(read(t, path+"/migrations/"+entry.Name()))})
+	}
+	revision, image := strings.Repeat("a", 40), hash([]byte("image"))
+	m["owner"], m["target"], m["revision"], m["image"] = "orders", "orders/orders", revision, image
+	m["binary"], m["check"], m["files"] = hash(read(t, cmd.Path)), hash(read(t, path+"/verify.sql")), files
+	data, err := json.Marshal(m)
+	check(t, err)
+	write(t, root+"/manifest.json", string(data))
+	return func() *exec.Cmd {
+		cmd := c.Migration(t, root, "orders")
+		cmd.Args = append(cmd.Args, "--release", revision, image, hash(data))
+		return cmd
+	}
+}
+
+func TestRiverMigration(t *testing.T) {
+	c := pgtest.Start(t)
+	root := t.TempDir()
+	path := root + "/services/orders"
+	write(t, path+"/migrations/00001_initial.sql", "-- +goose Up\nCREATE TABLE app.initial(id bigint PRIMARY KEY);\nGRANT SELECT ON app.initial TO orders_app;\n")
+	write(t, path+"/migrations/00002_river.sql", string(read(t, fixture+"/services/orders/migrations/00002_river.sql")))
+	write(t, path+"/postgres.json", `{"roles":["app","worker"],"river":true}`)
+	write(t, path+"/verify.sql", "SELECT has_table_privilege('orders_app','app.initial','SELECT');")
+	c.Prepare(t, "orders", "app,worker")
+	run := bundle(t, c, root)
+	admin := connect(t, c.AdminDSN("orders"))
+	sql(t, admin, observeDDL)
+	for _, step := range []struct {
+		label, needle string
+		version       int
+	}{
+		{"bootstrap", "create table migrations.release_file", -1},
+		{"admitted", "river_migration(", 0},
+		{"enum", "river_migration_old", 4},
+		{"migration_line", "river_job_state_in_bitmask", 5},
+		{"bitmask", "river_notification", 6},
+		{"before_goose", "create table app.initial", 8},
+	} {
+		if !t.Run(step.label, func(t *testing.T) {
+			sql(t, admin, "INSERT INTO public.barrier VALUES ('"+step.needle+"')")
+			cmd := run()
+			var out bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &out, &out
+			check(t, cmd.Start())
+			pid := waitFor(t, admin, `SELECT coalesce(max(pid),0) FROM pg_stat_activity WHERE usename='orders_migrator' AND wait_event='PgSleep'`)
+			assert(t, admin, fmt.Sprintf("SELECT count(*)=1 AND bool_and(pid=%d) FROM pg_locks WHERE locktype='advisory' AND granted AND objid=4097083626", pid))
+			if step.version == 4 {
+				other := run()
+				check(t, other.Start())
+				waitFor(t, admin, `SELECT coalesce(max(pid),0) FROM pg_stat_activity WHERE usename='orders_migrator' AND query LIKE '%pg_try_advisory_lock%' AND state='idle'`)
+				assert(t, admin, "SELECT count(*)=1 FROM pg_locks WHERE locktype='advisory' AND granted AND objid=4097083626")
+				check(t, other.Process.Kill())
+				if other.Wait() == nil {
+					t.Fatal("competing release passed protected DDL")
+				}
+			}
+			assert(t, admin, fmt.Sprintf("SELECT pg_terminate_backend(%d, 1000)", pid))
+			if cmd.Wait() == nil || !strings.Contains(out.String(), "migration_session") {
+				t.Fatalf("lost backend unexpectedly continued: %s", out.String())
+			}
+			sql(t, admin, "DELETE FROM public.barrier")
+			fresh := connect(t, c.AdminDSN("orders"))
+			if step.version < 0 {
+				assert(t, fresh, "SELECT to_regclass('migrations.goose_db_version') IS NULL AND to_regclass('migrations.release_file') IS NULL")
+				return
+			}
+			assert(t, fresh, "SELECT count(*)=2 AND (SELECT max(version_id)=0 FROM migrations.goose_db_version) FROM migrations.release_file")
+			if step.version == 0 {
+				assert(t, fresh, "SELECT to_regclass('app.river_migration') IS NULL")
+				original := read(t, root+"/manifest.json")
+				changed := append(original, '\n')
+				write(t, root+"/manifest.json", string(changed))
+				replacement := run()
+				replacement.Args[len(replacement.Args)-1] = hash(changed)
+				migration(t, replacement, "migration_history")
+				write(t, root+"/manifest.json", string(original))
+			} else {
+				assert(t, fresh, fmt.Sprintf("SELECT array_agg(version ORDER BY version)=ARRAY(SELECT generate_series(1,%d)::bigint) FROM app.river_migration", step.version))
+			}
+			assert(t, fresh, "SELECT to_regclass('app.initial') IS NULL")
+		}) {
+			return
+		}
+	}
+	migration(t, run(), "applied=2")
+	migration(t, run(), "applied=0")
+	assert(t, admin, "SELECT count(*)=8 AND bool_and(line='main') FROM app.river_migration")
+	for _, change := range []struct{ apply, restore, expected string }{
+		{"DELETE FROM app.river_migration WHERE version=4", "INSERT INTO app.river_migration(line,version) VALUES('main',4)", "migration_history"},
+		{"DELETE FROM app.river_migration WHERE version=8", "INSERT INTO app.river_migration(line,version) VALUES('main',8)", "migration_history"},
+		{"INSERT INTO app.river_migration(line,version) VALUES('other',9)", "DELETE FROM app.river_migration WHERE line='other'", "migration_history"},
+		{"ALTER INDEX app.river_job_unique_idx RENAME TO gone", "ALTER INDEX app.gone RENAME TO river_job_unique_idx", "migration_history"},
+		{"GRANT UPDATE(args) ON app.river_job TO orders_app", "REVOKE UPDATE(args) ON app.river_job FROM orders_app", "migration_postconditions"},
+		{"GRANT SELECT ON app.river_queue TO PUBLIC", "REVOKE SELECT ON app.river_queue FROM PUBLIC", "migration_postconditions"},
+		{"REVOKE SELECT ON app.initial FROM orders_app", "GRANT SELECT ON app.initial TO orders_app", "migration_postconditions"},
+	} {
+		sql(t, admin, change.apply)
+		migration(t, run(), change.expected)
+		sql(t, admin, change.restore)
+	}
+	migration(t, run(), "applied=0")
+	t.Run("populated", func(t *testing.T) { populated(t, c) })
+}
+
+func populated(t *testing.T, c *pgtest.Cluster) {
+	root := t.TempDir()
+	path := root + "/services/archive"
+	write(t, path+"/migrations/00001_initial.sql", "-- +goose Up\nCREATE TABLE app.saved(id bigint PRIMARY KEY);\nINSERT INTO app.saved VALUES(42);\n")
+	c.Prepare(t, "archive", "app,worker")
+	admin := connect(t, c.AdminDSN("archive"))
+	sql(t, admin, "REVOKE USAGE ON SCHEMA app FROM archive_worker")
+	run := func() *exec.Cmd { return c.Migration(t, root, "archive") }
+	migration(t, run(), "applied=1")
+	assert(t, admin, "SELECT to_regclass('app.river_job') IS NULL")
+	sql(t, admin, "GRANT USAGE ON SCHEMA app TO archive_worker")
+	sql(t, admin, observeDDL)
+	grant := string(read(t, "../../../dev/templates/river.sql"))
+	grant = strings.NewReplacer("__APP__", "archive_app", "__OWNER__", "archive").Replace(grant)
+	write(t, path+"/migrations/00002_river.sql", grant)
+	write(t, path+"/postgres.json", `{"roles":["app","worker"],"river":true}`)
+	migration(t, run(), "applied=1")
+	migration(t, run(), "applied=0")
+	fresh := connect(t, c.AdminDSN("archive"))
+	assert(t, fresh, "SELECT count(*)=1 AND bool_and(id=42) FROM app.saved")
+	assert(t, fresh, "SELECT count(DISTINCT pid)=1 AND bool_or(command LIKE '%river_migration%') AND bool_or(command LIKE '%GRANT USAGE%') FROM public.observed")
+	assert(t, fresh, "SELECT count(*)=8 FROM app.river_migration")
+	write(t, path+"/postgres.json", `{"roles":["app","worker"],"river":false}`)
+	migration(t, run(), "migration_history")
+}

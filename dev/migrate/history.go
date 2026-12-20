@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/pressly/goose/v3/database"
@@ -20,9 +21,28 @@ var (
 
 type releaseLock struct {
 	lock.SessionLocker
+	profile Profile
 	files   []source
 	release string
 	indexes map[int64]string
+}
+
+func (g *releaseLock) begin(ctx context.Context, db *sql.DB) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	return errors.Join(g.SessionLock(ctx, conn), conn.Close())
+}
+
+func (g *releaseLock) end(ctx context.Context, db *sql.DB) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	conn, err := db.Conn(cleanup)
+	if err != nil {
+		return errSession
+	}
+	return errors.Join(g.SessionUnlock(cleanup, conn), conn.Close())
 }
 
 func failure(ctx context.Context, kind error) error {
@@ -61,10 +81,6 @@ func (g *releaseLock) verify(ctx context.Context, db *sql.DB, checkSQL string) (
 			err = errors.Join(err, errSession)
 		}
 	}()
-	if err := g.SessionLocker.SessionLock(ctx, conn); err != nil {
-		return failure(ctx, errSession)
-	}
-	defer func() { err = errors.Join(err, g.SessionUnlock(ctx, conn)) }()
 	return g.inspect(ctx, conn, true, checkSQL)
 }
 
@@ -91,7 +107,7 @@ func (g *releaseLock) inspect(ctx context.Context, conn *sql.Conn, complete bool
 	if !ledger && !initializeHistory(ctx, tx) {
 		return failure(ctx, errHistory)
 	}
-	if !privateHistory(ctx, tx) {
+	if !privateHistory(ctx, tx, g.profile.Roles) {
 		return failure(ctx, errHistory)
 	}
 	admitted, ok := g.prefix(ctx, tx, !ledger, complete)
@@ -100,6 +116,11 @@ func (g *releaseLock) inspect(ctx context.Context, conn *sql.Conn, complete bool
 	}
 	if !validObjects(ctx, tx) {
 		return failure(ctx, errPostconditions)
+	}
+	if g.profile.River != nil {
+		if err := river.verify(ctx, tx, g.profile, complete); err != nil {
+			return failure(ctx, err)
+		}
 	}
 	if complete {
 		if (checkSQL == "" && g.release != "local") || (checkSQL != "" && !passes(ctx, tx, checkSQL)) {
@@ -138,10 +159,31 @@ func initializeHistory(ctx context.Context, tx *sql.Tx) bool {
 	return err == nil
 }
 
-func privateHistory(ctx context.Context, tx *sql.Tx) bool {
+func privateHistory(ctx context.Context, tx *sql.Tx, roles []string) bool {
 	var ok bool
-	err := tx.QueryRowContext(ctx, `SELECT
-		NOT has_schema_privilege((current_database() || '_app')::name, 'migrations', 'USAGE,CREATE')
+	err := tx.QueryRowContext(ctx, `WITH runtime AS (
+			SELECT r.oid FROM unnest(string_to_array($1, ',')) suffix
+			JOIN pg_catalog.pg_roles r ON r.rolname = current_database() || '_' || suffix
+			JOIN pg_catalog.pg_database d ON d.datname = current_database()
+			WHERE r.rolcanlogin AND NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
+				AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid)
+				AND d.datdba <> r.oid AND NOT has_database_privilege(r.oid, d.oid, 'CREATE,TEMPORARY')
+				AND NOT EXISTS (SELECT FROM pg_catalog.pg_shdepend dep
+					WHERE dep.dbid = d.oid AND dep.refclassid = 'pg_catalog.pg_authid'::regclass
+						AND dep.refobjid = r.oid AND dep.deptype = 'o')
+				AND has_schema_privilege(r.oid, 'app', 'USAGE')
+				AND NOT has_schema_privilege(r.oid, 'migrations', 'USAGE,CREATE')
+				AND NOT EXISTS (SELECT FROM pg_catalog.pg_namespace n WHERE has_schema_privilege(r.oid, n.oid, 'CREATE'))
+		)
+		SELECT (SELECT count(*) FROM runtime) = $2
+		AND NOT EXISTS (SELECT FROM pg_catalog.pg_namespace n, aclexplode(n.nspacl) a
+			WHERE n.nspname IN ('app', 'migrations') AND a.grantee NOT IN (n.nspowner, session_user::regrole)
+				AND (n.nspname = 'migrations' OR a.grantee NOT IN (SELECT oid FROM runtime) OR a.is_grantable))
+		AND EXISTS (SELECT FROM pg_catalog.pg_default_acl
+			WHERE defaclrole = session_user::regrole AND defaclnamespace = 0 AND defaclobjtype = 'f')
+		AND NOT EXISTS (SELECT FROM pg_catalog.pg_default_acl d, aclexplode(d.defaclacl) a
+			WHERE d.defaclrole = session_user::regrole AND a.grantee <> d.defaclrole
+				AND d.defaclnamespace IN (0, 'app'::regnamespace, 'migrations'::regnamespace))
 		AND NOT has_table_privilege('migrations.release_file', 'UPDATE,DELETE,TRUNCATE')
 		AND NOT EXISTS (SELECT FROM pg_catalog.pg_class c
 			WHERE c.relnamespace = 'migrations'::regnamespace
@@ -150,17 +192,21 @@ func privateHistory(ctx context.Context, tx *sql.Tx) bool {
 					AND (c.relkind <> 'r' OR c.relpersistence <> 'p' OR c.relrowsecurity))
 				OR EXISTS (SELECT FROM aclexplode(c.relacl) a WHERE a.grantee <> c.relowner)
 				OR EXISTS (SELECT FROM pg_catalog.pg_attribute col, aclexplode(col.attacl) a
-					WHERE col.attrelid = c.oid AND a.grantee <> c.relowner)))`).Scan(&ok)
+					WHERE col.attrelid = c.oid AND a.grantee <> c.relowner)))`, strings.Join(roles, ","), len(roles)).Scan(&ok)
 	return err == nil && ok
 }
 
 func (g *releaseLock) prefix(ctx context.Context, tx *sql.Tx, fresh, complete bool) (int, bool) {
+	var releases []string
 	admitted, ok := readRows(ctx, tx, `SELECT version, name, sha256, release
 		FROM migrations.release_file ORDER BY version`, func(i int, row *sql.Rows) bool {
 		var file source
 		var release string
-		return row.Scan(&file.Version, &file.Name, &file.SHA256, &release) == nil &&
-			i < len(g.files) && file == g.files[i] && (release == "local" || digestName.MatchString(release))
+		if row.Scan(&file.Version, &file.Name, &file.SHA256, &release) != nil {
+			return false
+		}
+		releases = append(releases, release)
+		return i < len(g.files) && file == g.files[i] && (release == "local" || digestName.MatchString(release))
 	})
 	if !ok || (admitted == 0 && !fresh) || (complete && admitted != len(g.files)) {
 		return 0, false
@@ -178,6 +224,14 @@ func (g *releaseLock) prefix(ctx context.Context, tx *sql.Tx, fresh, complete bo
 		return version == g.files[i-1].Version
 	})
 	if !ok || count == 0 || (complete && count != admitted+1) {
+		return 0, false
+	}
+	for _, release := range releases[count-1:] {
+		if release != g.release {
+			return 0, false
+		}
+	}
+	if g.profile.River == nil && !passes(ctx, tx, "SELECT to_regclass('app.river_migration') IS NULL") {
 		return 0, false
 	}
 	for _, file := range g.files[count-1:] {

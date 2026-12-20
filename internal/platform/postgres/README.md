@@ -11,6 +11,25 @@ The [product guide](../../../dev/templates/product.md#select-postgresql) covers 
 | Operator | Run [provisioning](../../../deploy/postgres.sql) once on a fresh cluster. Own the database and both schemas. Restrict neighboring databases, administrative sockets, HBA and backups separately. Inspect partial creation before retrying. |
 | SERVICE_migrator | Use a separate SCRAM login and the [one-shot command](../../../dev/migrate/main.go). Own created objects, including migrations.goose_db_version. Explicitly grant column access in the same migration. Keep global default EXECUTE on new routines revoked. Audit existing functions separately. |
 | SERVICE_app | Connect only after initial grants are ready. Use the [pool](pool.go) and explicit app-qualified SQL. No schema creation, temporary objects, journal access, additional memberships or broad future grants. |
+| SERVICE_worker | Use `NewWorkerPool` with a dedicated SCRAM secret. Apply the same target checks as the API. Grant only the business projections and queue operations this service needs. |
+
+### Select and add a worker
+
+The default PostgreSQL selection keeps the application login alone. With a database-backed worker commit `services/SERVICE/postgres.json` with the union of command roles. For example, use `{"roles":["app","worker"],"river":true}` for shared jobs, or `{"roles":["worker"],"river":false}` for a standalone subscriber. Inspect the migration plan with `go run ./dev/migrate --plan SERVICE`. The release manifest binds this role list to the selected command, image and SQL. Every command sharing the database must agree on the same plan.
+
+On a **fresh** installation pass `-v roles=app,worker` or `-v roles=worker` alongside `-v owner=SERVICE` to [postgres.sql](../../../deploy/postgres.sql). Assign a separate password to each login over a protected channel. Keep runtime CONNECT disabled until the grants and postconditions pass. Grant CONNECT only to the selected logins and check their first real queries and denied operations.
+
+On an **existing** application database, first verify the previous ledger, grants and application compatibility. Take a recoverable backup. As operator, add the missing worker login while keeping its access to the database disabled. For a database called `ledger`, execute these steps once in that database.
+
+```sql
+BEGIN;
+CREATE ROLE ledger_worker LOGIN;
+GRANT USAGE ON SCHEMA app TO ledger_worker;
+ALTER ROLE ledger_worker IN DATABASE ledger SET search_path = app, pg_temp;
+COMMIT;
+```
+
+Give it a new SCRAM password. Keep the application role and every applied SQL file intact. Append the new worker grants to the service migrations and use the same release procedure as for a new database. Reconcile any partially completed provisioning before retrying.
 
 Use numeric loopback, a single endpoint and a CA file that verifies the server's IP SAN. Keep PG-prefixed environment variables out of the service and job. The constructor rejects conflicting settings, invalid credentials and fallbacks. Each new session checks actual identity, primary status, privileges and search path. A changed grant on an old connection needs a real projection check. Test a new connection during rotation, replace processes deliberately and then retire the previous credentials and trust. A single password change can require a coordinated cutover.
 
@@ -22,7 +41,17 @@ Start with four slots per application process and one for the migrator. Budget o
 
 Compare acquired, idle and constructing counts with cancellations, empty-pool wait time and per-phase results. Inspect active sessions and blockers privately. Never log query arguments, raw driver errors or credentials. A timeout does not establish that a server operation stopped.
 
-The migration command uses a 30-second job deadline, 35-second process ceiling, one-second lock and five-second statement timeouts. The lock guard uses the Goose store to create its journal and zero version before Up checks for pending files. Each SQL application holds the session lock. Release ordering belongs to the operator. On target refusal check identity and privileges before another attempt. On a SQL failure inspect the ledger and catalog, preserve committed data, stop the rollout and recover with the prior compatible binary or a later correction.
+The migration command uses a 30-second job deadline, 35-second process ceiling, one-second lock and five-second statement timeouts. `NewMigrationPool` admits one verified PostgreSQL session. Losing that session ends the attempt. The Goose session lock covers admission, River, each application migration and final checks. The native driver and Goose borrow that session sequentially. Release ordering belongs to the operator. On target refusal check identity and privileges before another attempt.
+
+### River schema release
+
+The optional jobs export pins River and riverpgxv5 to v0.51.2. The manifest binds line `main`, target 8 and the ordered upstream Up SQL hashes. The tool commits the initial Goose journal and source ledger before creating any River objects. Native River then applies each version in its own transaction before dependent application SQL. Version 4 adds the enum value used in version 6. Keep these commit boundaries. Goose owns the service grants, including the additive `NNNNN_river.sql`. The reported applied count covers Goose files only.
+
+After an interruption keep writers on the compatible generation. Preserve the approved manifest and every applied version. Inspect the Goose journal, admitted hashes, `app.river_migration` ordered by version, actual relations, indexes and grants from a fresh session. The first four River versions predate the line column. Resume the same approved package only after the history agrees with the catalog. A source change, hole, downgrade, unexpected line or damaged prefix requires operator reconciliation. Resolve incompatible changes through a later corrective migration. Never automatically apply Down.
+
+River's enqueue SQL returns all job columns and uses an upsert that requires UPDATE on `kind`. A trusted producer can therefore read all jobs in its own database and could change an existing kind through direct SQL. Keep payloads free of secrets. Reject this integration where that authority exceeds the trust boundary. The API cannot change existing arguments or state, delete jobs or administer queues. The worker can enqueue, claim, retry, finish, lead and clean up rows. It cannot change arguments or run table maintenance. The operator owns index maintenance. A recovery command using the same worker login relies on operator authorization and audited application logic. That login has the underlying DML rights.
+
+Run `go test -count=1 -tags messaging ./tests/messaging/database` in the template for the [disposable PostgreSQL checks](../../../tests/messaging/database). They use synthetic histories and an isolated PostgreSQL 18.7 server. They do not prove compatibility of a deployed predecessor, production lock duration or capacity.
 
 ## Further boundaries
 

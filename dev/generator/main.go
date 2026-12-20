@@ -86,16 +86,18 @@ func runServices(args []string, extraUsage string) error {
 
 	var outputs plan
 	switch {
-	case len(args) >= 3 && len(args) <= 4 && args[0] == "add-service":
-		s := service{Module: path, Service: profile.Service{Name: args[1], Kind: args[2]}}
-		if len(args) == 4 {
-			client, ok := strings.CutPrefix(args[3], "--rpc-client=")
-			if !ok || client == "" {
-				return errors.New("expected --rpc-client=name")
-			}
-			s.Client = client
+	case len(args) >= 3 && args[0] == "add-worker":
+		owner, _, err := loadProfile(path, args[1])
+		if err != nil {
+			return err
 		}
-		if err := s.Validate(); err != nil {
+		if err := owner.addWorker(&outputs, args[2], args[3:]); err != nil {
+			return err
+		}
+		return outputs.apply(".", false)
+	case len(args) >= 3 && args[0] == "add-service":
+		s := service{Module: path, Service: profile.Service{Name: args[1], Kind: args[2]}}
+		if err := s.configure(args[3:]); err != nil {
 			return err
 		}
 		if _, err := os.Lstat("services/" + s.Name); !errors.Is(err, os.ErrNotExist) {
@@ -111,14 +113,23 @@ func runServices(args []string, extraUsage string) error {
 		if err != nil {
 			return err
 		}
+		events, err := eventVersions()
+		if err != nil {
+			return err
+		}
 		for _, file := range profiles {
 			s, hash, err := loadProfile(path, filepath.Base(filepath.Dir(file)))
 			if err != nil {
 				return fmt.Errorf("%s: %w", file, err)
 			}
+			s.EventVersions = events[s.Name]
+			delete(events, s.Name)
 			if err := s.render(&outputs, hash); err != nil {
 				return fmt.Errorf("%s: %w", file, err)
 			}
+		}
+		for owner := range events {
+			return fmt.Errorf("api/events/%s: missing producer service.profile", owner)
 		}
 		if err := outputs.apply(".", check); err != nil {
 			return err
@@ -128,14 +139,17 @@ func runServices(args []string, extraUsage string) error {
 		}
 		return nil
 	default:
-		return errors.New("use " + extraUsage + "add-service NAME api|rpc|worker [--rpc-client=NAME], generate, check or verify-tools")
+		return errors.New("use " + extraUsage + "add-service NAME api|rpc|worker [--rpc-client=NAME] [--jobs] [--outbox] [--inbox] [--idempotency], add-worker NAME COMMAND [--jobs] [--outbox] [--inbox] [--preview], generate, check or verify-tools")
 	}
 }
 
 type service struct {
 	profile.Service
-	Module string `json:"-"`
-	Remote bool   `json:"-"`
+	Module        string            `json:"-"`
+	Remote        bool              `json:"-"`
+	Command       string            `json:"-"`
+	Reconcile     bool              `json:"-"`
+	EventVersions map[string]string `json:"-"`
 }
 
 func digest(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }

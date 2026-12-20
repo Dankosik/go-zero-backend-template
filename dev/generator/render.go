@@ -13,6 +13,8 @@ import (
 	"strings"
 	"text/template"
 
+	"example.com/backend/dev/internal/profile"
+
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -82,6 +84,31 @@ func (s service) supportsDouble() (bool, error) {
 		m.Output().Name() == "DoubleResponse" && out != nil && out.HasOptionalKeyword() && out.Kind() == protoreflect.Int64Kind, nil
 }
 
+func eventVersions() (map[string]map[string]string, error) {
+	versions := make(map[string]map[string]string)
+	err := filepath.WalkDir("api/events", func(path string, entry fs.DirEntry, err error) error {
+		if path == "api/events" && os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || !strings.HasSuffix(path, ".proto") {
+			return nil
+		}
+		owner, version, err := profile.EventSource(path)
+		if err != nil {
+			return err
+		}
+		if versions[owner] == nil {
+			versions[owner] = make(map[string]string)
+		}
+		versions[owner][strings.TrimPrefix(path, "api/events/")] = version
+		return nil
+	})
+	return versions, err
+}
+
 func (s service) render(p *plan, previous string) error {
 	dir := "services/" + s.Name + "/"
 	fresh := previous == ""
@@ -101,27 +128,11 @@ func (s service) render(p *plan, previous string) error {
 		}
 	}
 	if fresh {
-		files := map[string]string{
-			"cmd/" + s.Name + "/main.go":     "main.go",
-			"etc/" + s.Name + ".yaml":        "service.yaml",
-			"internal/config/config.go":      "config.go",
-			"internal/svc/servicecontext.go": "context.go",
-		}
-		if s.Kind == "worker" {
-			files = map[string]string{"cmd/" + s.Name + "/main.go": "worker.go", "etc/" + s.Name + ".yaml": "worker.yaml"}
-		}
-		files["smoke/"+s.Name+"/smoke_test.go"] = s.Kind + "-smoke.go"
-		for path, name := range files {
-			data, err := s.template(name)
-			if err != nil {
-				return fmt.Errorf("%s: %w", name, err)
-			}
-			if err := p.add(dir+path, data, ""); err != nil {
-				return err
-			}
+		if err := s.scaffold(p); err != nil {
+			return err
 		}
 	}
-	if s.Kind != "worker" {
+	if s.Kind != "worker" || len(s.EventVersions) != 0 || len(s.Generated) != 0 {
 		if err := s.bindings(p, fresh); err != nil {
 			return err
 		}
@@ -134,6 +145,36 @@ func (s service) render(p *plan, previous string) error {
 }
 
 func (s *service) bindings(p *plan, fresh bool) error {
+	stage, err := os.MkdirTemp("", "foundation-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	stage, err = filepath.EvalSymlinks(stage)
+	if err != nil {
+		return err
+	}
+	dir := "services/" + s.Name
+	if s.Kind != "worker" {
+		if err := s.stageService(p, stage, dir, fresh); err != nil {
+			return err
+		}
+	}
+	if len(s.EventVersions) != 0 {
+		cfg, err := s.template("buf.events.yaml")
+		if err != nil {
+			return err
+		}
+		generate := exec.Command("buf", "generate", "api/events", "--path", "api/events/"+s.Name, "--template", string(cfg), "--output", stage)
+		generate.Env = append(generate.Environ(), "HOME="+stage, "TMPDIR="+stage)
+		if out, err := generate.CombinedOutput(); err != nil {
+			return fmt.Errorf("buf events %s: %w\n%s", s.Name, err, out)
+		}
+	}
+	return s.collectBindings(p, stage, dir, fresh)
+}
+
+func (s service) stageService(p *plan, stage, dir string, fresh bool) error {
 	src := s.contract()
 	var input []byte
 	var err error
@@ -148,16 +189,6 @@ func (s *service) bindings(p *plan, fresh bool) error {
 	if err != nil {
 		return err
 	}
-	stage, err := os.MkdirTemp("", "foundation-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(stage)
-	stage, err = filepath.EvalSymlinks(stage)
-	if err != nil {
-		return err
-	}
-	dir := "services/" + s.Name
 	for _, d := range []string{dir, filepath.Dir(src), "internal/gen"} {
 		if err := os.MkdirAll(filepath.Join(stage, d), 0755); err != nil {
 			return err
@@ -169,10 +200,7 @@ func (s *service) bindings(p *plan, fresh bool) error {
 	if err := os.WriteFile(filepath.Join(stage, src), input, 0644); err != nil {
 		return err
 	}
-	if err := s.runBindingTools(stage, src, dir); err != nil {
-		return err
-	}
-	return s.collectBindings(p, stage, dir, fresh)
+	return s.runBindingTools(stage, src, dir)
 }
 
 func (s service) runBindingTools(stage, src, dir string) error {
@@ -225,7 +253,9 @@ func (s *service) collectBindings(p *plan, stage, dir string, fresh bool) error 
 			return nil
 		}
 		rel := strings.TrimPrefix(path, dir+"/internal/")
-		generated := strings.HasPrefix(path, "internal/gen/"+s.Name+"v1/") || strings.HasPrefix(rel, "server/") || rel == "handler/routes.go" || rel == "types/types.go"
+		generated := strings.HasPrefix(path, "internal/gen/"+s.Name+"v1/") ||
+			strings.HasPrefix(path, "internal/gen/events/"+s.Name+"/") ||
+			strings.HasPrefix(rel, "server/") || rel == "handler/routes.go" || rel == "types/types.go"
 		if !generated {
 			if !strings.HasPrefix(rel, "handler/") && !strings.HasPrefix(rel, "logic/") {
 				return nil

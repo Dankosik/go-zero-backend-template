@@ -1,0 +1,153 @@
+//go:build messaging
+
+package pgtest
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net/netip"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/probe"
+)
+
+type Cluster struct {
+	Container string
+	address   string
+	root      string
+	dir       string
+	passwords map[string]string
+}
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func run(t *testing.T, dir string, name string, args ...string) string {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), name, args...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("%s %s: %v", name, args[0], err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func Start(t *testing.T) *Cluster {
+	t.Helper()
+	if !strings.HasPrefix(run(t, "", "docker", "context", "inspect", "--format", "{{(index .Endpoints \"docker\").Host}}"), "unix://") {
+		t.Fatal("messaging verification requires a local Docker socket")
+	}
+	raw := probe.Password()
+	c := &Cluster{
+		root: filepath.Dir(run(t, "", "go", "env", "GOMOD")), dir: t.TempDir(),
+		passwords: map[string]string{"postgres": string(raw)},
+	}
+	probe.IssueTLS(t, c.dir, "postgres")
+	server := c.dir + "/postgres"
+	check(t, os.WriteFile(server+"/password", raw, 0644))
+	hba := strings.Replace(probe.HostAuthentication, "127.0.0.0/8", "0.0.0.0/0", 1)
+	check(t, os.WriteFile(server+"/pg_hba.conf", []byte(hba), 0644))
+	startup := strings.Replace(probe.PostgresStartup, "127.0.0.1,127.0.0.2", "0.0.0.0", 1)
+	c.Container = run(t, "", "docker", "create", "--publish", "127.0.0.1::5432", "--user", "999:999",
+		"--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only",
+		"--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777", "--tmpfs", "/var/run/postgresql:rw,noexec,nosuid,uid=999,gid=999,mode=0700",
+		"--mount", "type=bind,src="+server+",dst=/server,readonly", "-e", "POSTGRES_PASSWORD_FILE=/server/password",
+		"--entrypoint", "bash", probe.PostgresImage, "-euc", startup)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := exec.CommandContext(ctx, "docker", "rm", "-fv", c.Container).Run(); err != nil {
+			t.Errorf("remove messaging database: %v", err)
+		}
+	})
+	run(t, "", "docker", "start", c.Container)
+	c.address = run(t, "", "docker", "port", c.Container, "5432/tcp")
+	addr, err := netip.ParseAddrPort(c.address)
+	if err != nil || !addr.Addr().IsLoopback() {
+		t.Fatal("expected a single loopback PostgreSQL port")
+	}
+	probe.WaitPostgres(t, c.Container)
+	return c
+}
+
+func (c *Cluster) Stop(t *testing.T) {
+	t.Helper()
+	check(t, probe.StopPostgres(c.Container))
+}
+
+func (c *Cluster) Prepare(t *testing.T, owner, roles string) {
+	t.Helper()
+	sql, err := os.ReadFile(c.root + "/deploy/postgres.sql")
+	check(t, err)
+	probe.PSQL(t, c.Container, "postgres", string(sql), "-v", "owner="+owner, "-v", "roles="+roles)
+	var grants strings.Builder
+	for _, role := range strings.Split(roles+",migrator", ",") {
+		login := owner + "_" + role
+		pw := probe.Password()
+		c.passwords[login] = string(pw)
+		check(t, os.WriteFile(c.dir+"/"+login, pw, 0600))
+		fmt.Fprintf(&grants, "ALTER ROLE %s PASSWORD '%s'; GRANT CONNECT ON DATABASE %s TO %s;\n", login, pw, owner, login)
+	}
+	probe.PSQL(t, c.Container, "postgres", grants.String())
+}
+
+func (c *Cluster) Migration(t *testing.T, root, owner string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), c.dir+"/migrate", owner)
+	cmd.Dir = root
+	cfg := c.Config(owner + "_migrator")
+	cmd.Env = []string{"DATA_ADDRESS=" + cfg.Address, "DATA_PASSWORD_FILE=" + cfg.PasswordFile, "DATA_CA_FILE=" + cfg.CAFile}
+	if _, err := os.Stat(cmd.Path); os.IsNotExist(err) {
+		source := c.root
+		if _, err := os.Stat(filepath.Join(root, "go.mod")); err == nil {
+			source = root
+		}
+		run(t, source, "go", "build", "-o", cmd.Path, "./dev/migrate")
+	}
+	return cmd
+}
+
+func (c *Cluster) Provision(t *testing.T, root, owner, roles string) {
+	t.Helper()
+	c.Prepare(t, owner, roles)
+	out, err := c.Migration(t, root, owner).CombinedOutput()
+	if bytes.Contains(out, []byte(probe.Marker)) {
+		t.Fatal("credential in migration output")
+	}
+	if err != nil {
+		t.Fatalf("migrate %s: %v: %s", owner, err, out)
+	}
+}
+
+func (c *Cluster) Config(login string) postgres.Config {
+	owner, _, _ := strings.Cut(login, "_")
+	return postgres.Config{Address: c.address, Database: owner, User: login, PasswordFile: c.dir + "/" + login, CAFile: c.dir + "/postgres/ca.crt", MaxConns: 8}
+}
+
+func (c *Cluster) DSN(login string) string {
+	return c.dsn(login, c.Config(login).Database)
+}
+
+func (c *Cluster) AdminDSN(owner string) string {
+	return c.dsn("postgres", owner)
+}
+
+func (c *Cluster) dsn(login, owner string) string {
+	u := url.URL{Scheme: "postgres", Host: c.address, Path: "/" + owner, User: url.UserPassword(login, c.passwords[login])}
+	q := url.Values{"sslmode": {"verify-full"}, "sslrootcert": {c.Config(login).CAFile}, "sslcertmode": {"disable"}, "require_auth": {"scram-sha-256"}}
+	u.RawQuery = q.Encode()
+	return u.String()
+}

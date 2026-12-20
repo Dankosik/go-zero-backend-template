@@ -1,0 +1,75 @@
+package mtls
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+func Write(dir string, roles ...string) error {
+	now := time.Now()
+	ca := &x509.Certificate{
+		Subject:   pkix.Name{CommonName: "Disposable test CA"},
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		SerialNumber: big.NewInt(1), KeyUsage: x509.KeyUsageCertSign,
+		IsCA: true, BasicConstraintsValid: true,
+	}
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	raw, err := x509.CreateCertificate(rand.Reader, ca, ca, pub, key)
+	if err != nil {
+		return err
+	}
+	if err := write(dir, "ca.pem", "CERTIFICATE", raw); err != nil {
+		return err
+	}
+	for i, name := range append([]string{"server"}, roles...) {
+		if !filepath.IsLocal(name) || filepath.Base(name) != name || name == "ca" || (name == "server" && i != 0) {
+			return errors.New("invalid certificate name")
+		}
+		leaf := &x509.Certificate{
+			SerialNumber: big.NewInt(int64(i) + 2),
+			Subject:      pkix.Name{CommonName: name},
+			NotBefore:    ca.NotBefore, NotAfter: ca.NotAfter,
+			KeyUsage:    x509.KeyUsageDigitalSignature,
+			ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}
+		if i == 0 {
+			leaf.IPAddresses = []net.IP{net.IPv4(127, 0, 0, 1)}
+			leaf.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+		}
+		public, private, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return err
+		}
+		cert, err := x509.CreateCertificate(rand.Reader, leaf, ca, public, key)
+		if err != nil {
+			return err
+		}
+		if err := write(dir, name+".pem", "CERTIFICATE", cert); err != nil {
+			return err
+		}
+		pkcs8, err := x509.MarshalPKCS8PrivateKey(private)
+		if err != nil {
+			return err
+		}
+		if err := write(dir, name+".key", "PRIVATE KEY", pkcs8); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func write(dir, name, kind string, data []byte) error {
+	return os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0600)
+}

@@ -2,18 +2,17 @@ package postgres
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/jackc/pgx/v5/stdlib"
 )
 
 type Config struct {
@@ -34,7 +33,15 @@ var (
 )
 
 func NewPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
-	pool, err := connectionConfig(ctx, owner, owner+"_app", cfg)
+	return runtimePool(ctx, owner, owner+"_app", cfg)
+}
+
+func NewWorkerPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
+	return runtimePool(ctx, owner, owner+"_worker", cfg)
+}
+
+func runtimePool(ctx context.Context, owner, login string, cfg Config) (*pgxpool.Pool, error) {
+	pool, err := connectionConfig(ctx, owner, login, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -42,11 +49,11 @@ func NewPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, erro
 	params["lock_timeout"] = "75ms"
 	params["statement_timeout"] = "250ms"
 	params["idle_in_transaction_session_timeout"] = "2s"
-	pool.AfterConnect = checkTarget(owner, owner+"_app", false)
+	pool.AfterConnect = checkTarget(owner, login, false)
 	return pgxpool.NewWithConfig(ctx, pool)
 }
 
-func NewMigrationDB(ctx context.Context, owner string, cfg Config) (*sql.DB, error) {
+func NewMigrationPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
 	if cfg.MaxConns != 1 {
 		return nil, ErrConfig
 	}
@@ -57,17 +64,22 @@ func NewMigrationDB(ctx context.Context, owner string, cfg Config) (*sql.DB, err
 	params := pool.ConnConfig.RuntimeParams
 	params["lock_timeout"] = "1s"
 	params["statement_timeout"] = "5s"
-	check := checkTarget(owner, owner+"_migrator", true)
-	db := stdlib.OpenDB(*pool.ConnConfig, stdlib.OptionAfterConnect(func(ctx context.Context, conn *pgx.Conn) error {
-		if err := check(ctx, conn); err != nil {
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
-			defer cancel()
-			return errors.Join(err, conn.Close(cleanup))
+	var opened atomic.Bool
+	pool.BeforeConnect = func(context.Context, *pgx.ConnConfig) error {
+		if opened.Load() {
+			return ErrTarget
 		}
 		return nil
-	}))
-	db.SetMaxOpenConns(1)
-	return db, nil
+	}
+	check := checkTarget(owner, owner+"_migrator", true)
+	pool.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		if err := check(ctx, conn); err != nil {
+			return err
+		}
+		opened.Store(true)
+		return nil
+	}
+	return pgxpool.NewWithConfig(ctx, pool)
 }
 
 func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgxpool.Config, error) {

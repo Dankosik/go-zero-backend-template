@@ -2,7 +2,7 @@
 
 [Catalog](../README.md) · [Architecture and failure analysis](../../../docs/patterns/research/transactional-outbox.md) · [Delivery decision](../../../docs/decisions/005-delivery-profile.md) · [Orders](../../../services/orders/README.md)
 
-**Promise.** A winning business write and its publication obligation commit together. In the initial design a River job stores that obligation. The service supplies a stable event identity, versioned payload and subject. The relay owns delivery.
+**Promise.** A winning business write and its publication obligation commit together. A River job stores that obligation. The service supplies a stable event identity, versioned payload and subject. The relay owns delivery.
 
 1. Validate and authorize the operation. Read any replay record before calling a remote dependency.
 2. Write the new state in a PostgreSQL transaction. Only the transaction that creates the state enqueues the event through River InsertTx on that same handle.
@@ -12,4 +12,16 @@
 
 Use a separate publication queue with bounded capacity and monitored age. Apply [schema-wide rescue and retention](../../../docs/technology.md#jobs-and-delivery) on all eligible leaders. Preserve exhausted and cancelled jobs until an operator resolves them. Prevent accidental cancellation and alert before storage exhaustion. A worker backlog can survive broker downtime only within that capacity. Keep an audit archive separately when required.
 
-Verify rollback, competing inserts, offline broker, restart after publication, retries beyond the broker window and redrive after exhaustion. No global or per-entity ordering follows from concurrent workers. Use a separate sequencing design when ordering is contractual.
+## Enqueue and deliver
+
+The producer calls `New(destination, msg)` once after encoding the winning decision. Supply the actual stream name and an event with the producer's approved headers. The v1 argument preserves original binary data as base64, the SHA-256 digest, the subject, the event ID, multivalue immutable headers and optional trace context. `Enqueue(ctx, tx, client, pub)` validates these fields and returns the job ID from River InsertTx. Store the returned ID, the event ID and `pub.Binding()` beside the accepted decision on the same transaction. The binding is SHA-256 over the v1 JSON encoding with the trace field omitted. Keep that representation stable while retained jobs exist.
+
+The worker registers `relay.Worker` on `outbox.Queue` with bounded concurrency. Its required `Authorize` callback checks the original stream's current permission, the producer-specific payload and the binding in the owner's decision. If any check fails the worker sends nothing. Supply the platform JetStream client's `Publish` method. The relay sends outside SQL and retains the stream, positive sequence and duplicate flag in River metadata on confirmation. The delivery must still be safe to repeat across process loss and beyond the broker duplicate window. Concurrent workers provide no per-entity ordering.
+
+## Investigate a final claim
+
+Do not routinely cancel required publications. A discarded or cancelled job can represent work that never ran or a publication already observed by subscribers. Stop competing repairs, exclude earlier claimants and verify the producer's decision. Compare retained history with `repair.Inspect` outside SQL. This small-stream procedure requires a stable interval, a trusted stream generation and exact read access. An unavailable record, conflicting content or moving interval prevents automatic action. An accepted sequence of zero means that the surviving range contains no match. Check archives, subscriber outcomes and any external consequences separately.
+
+Under the owner transaction use `repair.Lock` to recheck the same exhausted job. Revalidate the decision, previous dispositions, operator approval and any prior confirmation under the lock. For an eligible retry, call the locked case's `Retry` on the same transaction and save the authorization and evidence before committing. For disposition, record affected dependents and keep the original job. A lost commit reply requires inspection of the decision journal before another intervention. Keep the approved reader and worker registry deployed until every retained obligation can be resolved.
+
+The [disposable rehearsal](../../../tests/compatibility/jobs/README.md) includes the Orders decision journal and one-shot repair command. Production access control, archival and approval policy remain with the owner.

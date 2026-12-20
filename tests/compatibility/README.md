@@ -5,7 +5,7 @@ Run `just contracts <base-commit>` from a clean checkout after installing the [p
 ## What the repository checks
 
 * Compare the command directories and RPC client profiles from both Git trees with the tested target plan. Removed commands and changed peers need owner review. Removing a process from Git never stops a deployment.
-* The generator currently supports one source per primary command. An API owns `api/http/S.api`, an RPC provider owns `api/proto/S/v1/S.proto`, and workers have none. A second source or version needs generator and gate support together.
+* An API owns `api/http/S.api` and an RPC provider owns `api/proto/S/v1/S.proto`. Any producer, including a worker, can also own `api/events/S/events/vN/*.proto`. The gate checks the producer against primary commands in both trees and reports changed event paths for review. RPC and event compatibility use separate descriptor images so the loss of the last event cannot hide behind an unchanged RPC.
 * Read the baseline as data. Build descriptors from regular Git blobs in fresh directories. Enforce STANDARD lint and FILE compatibility independently of changes to the checkout's Buf configuration. A first schema starts a baseline. No schemas on either side is explicit in the report. Removal of a supported schema blocks the gate.
 * Report new or changed HTTP source blob IDs for owner review. The examples below exercise concrete wire behavior. No general OpenAPI diff or automated approval is implied.
 

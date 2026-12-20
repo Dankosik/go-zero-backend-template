@@ -1,0 +1,7 @@
+package tasks
+
+type Task struct {
+ Operation string `json:"operation"`
+}
+
+func (Task) Kind() string { return "{{.Name}}_task_v1" }

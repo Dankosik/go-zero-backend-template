@@ -137,6 +137,9 @@ check_source() {
   if [[ $mode == template ]]; then
     timed vet-data go vet -tags data ./...
     timed lint-data golangci-lint run --timeout=6m --build-tags=data ./tests/integration/...
+    timed vet-messaging go vet -tags messaging ./... ./tests/adoption/testdata/messaging/...
+    timed lint-messaging golangci-lint run --timeout=6m --build-tags=messaging ./tests/... ./tests/adoption/testdata/messaging/...
+    timed test-verification python3 -IB tests/compatibility/test_checks.py
   fi
   timed lint golangci-lint run --timeout=6m ./...
   timed lint-foundation golangci-lint run --timeout=6m --build-tags=foundation ./...
@@ -244,7 +247,9 @@ case "$action" in
     case "$action" in
       contracts) go run ./dev/generator check; step contracts python3 -IB dev/contracts.py "$report" ;;
       security) step security python3 -IB dev/security.py source "$report" ;;
-      images) step images bash dev/images.sh verify "$report" ;;
+      images)
+        if [[ -d deploy/nats ]]; then timed messaging-tools bash dev/tools.sh messaging; fi
+        step images bash dev/images.sh verify "$report" ;;
       product) [[ $mode == template ]]; step product bash dev/product.sh "$report" ;;
     esac
     exit 0 ;;
@@ -272,6 +277,8 @@ step contracts python3 -IB dev/contracts.py "$report"
 if [[ $action == source ]]; then exit 0; fi
 
 if [[ $mode == template ]]; then step data python3 -IB dev/verify.py test "$mode" data; fi
+if [[ -d deploy/nats ]]; then timed messaging-tools bash dev/tools.sh messaging; fi
+if [[ $mode == template ]]; then step messaging python3 -IB dev/verify.py test "$mode" messaging; fi
 phase=audit-tools
 timed audit-tools just audit-tools
 python3 -IB dev/verify.py tools "$report"

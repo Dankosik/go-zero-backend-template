@@ -18,16 +18,19 @@ The [Just recipes](../justfile) call the [Go command](generator/main.go). Run fr
 
 ### Mapping goctl to this repository
 
-The [renderer](generator/render.go) uses a physical temporary directory with private HOME, TMPDIR, module and workspace. goctl can [reformat and back up the API source](https://github.com/zeromicro/go-zero/blob/v1.11.0/tools/goctl/api/gogen/gen.go) and [update a workspace](https://github.com/zeromicro/go-zero/blob/v1.11.0/tools/goctl/util/ctx/gowork.go). Only a copy is exposed. Use one self-contained contract per service in this profile. Keep service names, protobuf package and Go import layout stable.
+The [renderer](generator/render.go) uses a physical temporary directory with private HOME, TMPDIR, module and workspace. goctl can [reformat and back up the API source](https://github.com/zeromicro/go-zero/blob/v1.11.0/tools/goctl/api/gogen/gen.go) and [update a workspace](https://github.com/zeromicro/go-zero/blob/v1.11.0/tools/goctl/util/ctx/gowork.go). Only a copy is exposed to goctl. Use one self-contained HTTP or RPC contract per primary service. Any producer can also own versioned event schemas. Keep service names, protobuf package and Go import layout stable.
 
 | Source or upstream file | Published path relative to the project root |
 | --- | --- |
 | `api/http/NAME.api` via `goctl api go` | `services/NAME/internal/handler/routes.go` and `internal/types/types.go` within the same service. New handler and logic files use the [strict templates](templates/goctl/api). |
 | `api/proto/NAME/v1/NAME.proto` via `goctl rpc protoc --client=false` | Server dispatch under `services/NAME/internal/server` and new [unary logic](templates/goctl/rpc). The staged protoc output allows goctl to resolve imports. |
 | Same Protobuf source via [Buf generation](templates/buf.gen.yaml.tmpl) | In private staging only, Buf clears the temporary bindings and writes `internal/gen/NAMEv1`. Publish only those bindings, including the typed client. Avoid a semicolon package alias that goctl can misinterpret. Never run the clean template against a shared output directory. |
-| Top-level goctl main, etc, config and svc | Replace these one-time files with [project templates](templates) for `services/NAME/cmd/NAME/main.go`, `etc/NAME.yaml`, typed config and selected wiring. Double has an editable starter implementation. A worker only needs a main and YAML. |
+| `api/events/NAME/events/vN/*.proto` via [Buf](templates/buf.events.yaml.tmpl) | Generate `internal/gen/events/NAME/vN/*.pb.go` into staging after the RPC clean step. Pass the selected module path and the Go package `NAMEeventsvN` through the plugin's [file mapping](https://protobuf.dev/reference/go/go-generated/#package). No gRPC stubs are generated for events. |
+| Top-level goctl main, etc, config and svc | Replace these one-time files with [project templates](templates) for `services/NAME/cmd/NAME/main.go`, `etc/NAME.yaml`, typed config and selected wiring. Double has an editable starter implementation. Workers get their own command, YAML and smoke case. |
 
-The peer option reads the existing profile and inspects a Buf descriptor. It never generates a peer server. A compatible Double method is called by the starter. For a different peer, the generator announces that Double remains local and exposes a typed ServiceContext.Peer for a service-owned operation. Selecting a peer requires its health check for full readiness.
+Use `just schema` to lint each nonempty module. A bare workspace-wide `buf lint` expects both modules to have schemas. Keep event definitions self-contained within the producer and independent of RPC. `just contracts BASE_SHA` checks the two histories separately.
+
+The peer option reads the existing profile and inspects a Buf descriptor. It never generates a peer server. A compatible Double method is called by the starter. For a different peer, the generator announces that Double remains local and exposes a typed ServiceContext.Peer for a service-owned operation. Selecting a peer requires its health check for full readiness except on an API with local receipt replay. That API checks PostgreSQL independently of peer availability.
 
 ### Publication and recovery
 
@@ -65,7 +68,7 @@ Update [mise.toml](../mise.toml), regenerate [mise.lock](../mise.lock) with `mis
 
 The primary kind is `api`, `rpc` or `worker`. Additional executable roles, such as an Outbox relay, are explicit. A peer client must not silently create a new server. Validate service names, prevent paths escaping the destination, resolve peer owners and reject missing requirements before touching the checkout.
 
-`add-service` supports `--rpc-client=NAME`. Create the peer first. Select `--postgres` and `--cache` independently on **new-project**. The [product guide](templates/product.md#select-postgresql) describes the editable wiring. Other options below describe planned work.
+`add-service` supports `--rpc-client=NAME`. Create the peer first. Select the shared assets on **new-project** and use [the product guide](templates/product.md#add-a-durable-command) to wire a command. The exporter resolves implied prerequisites into `.foundation.json`. Cache stays independent. The service profile records the primary selection. Each worker case names its mode and, for durable work, its role. Secondary workers use `just add-worker NAME COMMAND` with optional `--jobs`, `--outbox` or `--inbox`. Omit all three to create a ticker. Identity and observability remain planned.
 
 | Option | Result |
 | --- | --- |
@@ -73,10 +76,10 @@ The primary kind is `api`, `rpc` or `worker`. Additional executable roles, such 
 | `--cache` | Direct go-redis with verified TLS, standalone Valkey configuration and client tests. The service defines display freshness and admission. |
 | `--rpc-client=catalog` | Installed typed peer connection, deadlines and shutdown. Depend on the contract only. |
 | `--jetstream` | nats.go connection, deployment-owned stream and consumer setup with the NATS CLI. |
-| `--outbox` | Selects PostgreSQL, jobs and JetStream. The API enqueues locally. A separate `cmd/<name>-worker` owns publication, alerts and recovery. |
+| `--outbox` | Selects PostgreSQL, jobs and JetStream. API and RPC producers get a transactional enqueue helper. A separate `cmd/<name>-worker` hosts the relay. The author supplies the destination policy and recovery authorization. |
 | `--inbox` | Selects PostgreSQL and JetStream. Adds consumer ledger, payload digest, quarantine, durable pull and replay checks. |
 | `--jobs` | Selects PostgreSQL. Adds matching rivermigrate, typed workers, maintenance eligibility, budgets and recovery tests. |
-| `--idempotency` | Selects PostgreSQL for scoped replay, conflicts and uncertain commit recovery. |
+| `--idempotency` | Selects PostgreSQL and supplies a receipt migration and key parser. The API author defines trusted scope, input equality, saved results and recovery. |
 | `--identity` | Verified principal, pre-read guard, operation policy hooks and a deterministic JWKS test fixture. |
 | `--observability` | Optional OTLP wiring and shared [diagnostic profile](../docs/technology.md#observability). |
 
@@ -88,6 +91,6 @@ An unknown `new-project` option is identified by its position after the destinat
 
 The [component files](internal/profile/assets.go) have one owner shared by the exporter and inventory reader. The exporter rejects incompatible module replacements and ignore directives, runs Go module resolution in the staged product and computes the delivery inventory from the resulting files. The [live command check](repo/data.go) validates the module, origin format, generation version and selected files. Presence of an indirect dependency never starts a service. Initial hashes describe delivery. They do not freeze editable files after adoption.
 
-Create a project in a temporary location and refuse to replace a destination. To add a component, render the previous and proposed profiles at the same template version. Apply their difference against the actual edited service only after checking the whole patch. On conflict, report the files and leave the checkout unchanged. Avoid rewriting migration history.
+Use the [component guide](component.md) to add Messaging to a committed product. Preview recreates the old export, renders the approved starter and tests the merged product in isolation. Review the patch and the return procedure before staging it. Keep applied migrations through rollback and retirement.
 
-Preserve a plain Go build from committed generated files. No running generator, Docker daemon or tool installer should be needed to run a unit test. The [source recipe for previewing a component](https://github.com/Dankosik/go-backend-template/blob/062751a95e456bb9162ee07db9517a3b5539201c/dev/add-component.sh) illustrates the behavior to carry forward.
+Preserve a plain Go build from committed generated files. No running generator, Docker daemon or tool installer should be needed to run a unit test.

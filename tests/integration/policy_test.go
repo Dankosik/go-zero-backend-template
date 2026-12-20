@@ -31,12 +31,19 @@ func policyFixture(t *testing.T, paths ...string) string {
 func TestPolicy(t *testing.T) {
 	t.Run("selection", func(t *testing.T) {
 		const sql = "tests/adoption/testdata/notes/services/notes/migrations/00001_notes.sql"
+		const messagingSQL = "tests/adoption/testdata/messaging/services/orders/migrations/00001_drafts.sql"
 		const input = "tests/adoption/testdata/notes/services/notes/etc/notes.yaml.tmpl"
 		const platform = "internal/platform/web/json.go"
 		const cfg = "services/standalone/etc/standalone.yaml"
 		const service = "services/standalone/internal/logic/doublelogic.go"
+		const profile = "services/standalone/service.profile"
 		const postgres = "internal/platform/postgres/pool.go"
-		dir := policyFixture(t, sql, input, platform, cfg, service, postgres, "README.md")
+		const event = "api/events/demo/events/v1/saved.proto"
+		const generation = "dev/templates/buf.gen.yaml.tmpl"
+		const rpc = "dev/templates/rpc-smoke.go.tmpl"
+		const distribution = "dev/evidence.py"
+		dir := policyFixture(t, sql, messagingSQL, input, platform, cfg, service, profile, postgres, generation, rpc, distribution, "README.md")
+		write(t, dir+"/"+event, []byte("syntax = \"proto3\";\n"))
 		run(t, dir, "git", "init", "-b", "test", "-q")
 		commit := func() string {
 			run(t, dir, "git", "add", "--all")
@@ -50,16 +57,26 @@ func TestPolicy(t *testing.T) {
 		}{
 			{"sql", "data", []string{sql}}, {"platform", "full", []string{platform}}, {"postgres", "full", []string{postgres}},
 			{"sqlDocs", "data", []string{sql, "README.md"}}, {"sqlRuntime", "full", []string{sql, cfg}},
+			{"messagingSQL", "full", []string{messagingSQL}}, {"messagingMixed", "full", []string{messagingSQL, service}},
+			{"event", "full", []string{event}}, {"generation", "full", []string{generation}}, {"distribution", "full", []string{distribution}},
+			{"rpc", "adoption+contracts+export", []string{rpc}},
 			{"configuration", "full", []string{input}}, {"mixed", "full", []string{sql, service}},
 			{"docs", "docs", []string{"README.md"}}, {"stateless", "race+service", []string{service}}, {"listener", "runtime", []string{cfg}},
 			{"attach", "full", []string{cfg}}, {"detach", "full", []string{cfg}},
+			{"broker", "full", []string{cfg}}, {"removeBroker", "full", []string{cfg}},
+			{"features", "full", []string{profile}}, {"removeFeatures", "full", []string{profile}},
 		} {
 			for _, file := range test.files {
-				contents := read(t, "../../"+file)
+				contents := read(t, dir+"/"+file)
 				switch test.name {
 				case "attach":
 					contents = append(contents, []byte("\nCache:\n  MaxConns: 2\n")...)
-				case "detach":
+				case "broker":
+					contents = append(contents, []byte("\nJetStream:\n  Name: worker\n")...)
+				case "features":
+					contents = bytes.Replace(contents, []byte("{"), []byte("{\"features\":[\"jobs\"],"), 1)
+				case "detach", "removeBroker", "removeFeatures":
+					contents = read(t, "../../"+file)
 				default:
 					contents = append(contents, '\n')
 				}
@@ -71,7 +88,8 @@ func TestPolicy(t *testing.T) {
 			if got := run(t, dir, "python3", "-IB", "dev/verify.py", "profile", dest); got != test.want {
 				t.Fatalf("%s chose %s instead of %s", test.name, got, test.want)
 			}
-			if test.name == "attach" || test.name == "detach" {
+			switch test.name {
+			case "attach", "detach", "broker", "removeBroker", "features", "removeFeatures":
 				base = end
 				continue
 			}

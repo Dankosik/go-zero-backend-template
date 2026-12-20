@@ -8,6 +8,8 @@ Run [the implemented local checks](foundation.md) for the go-zero slice. The ful
 
 ## Test ownership
 
+The [Messaging checks](messaging.md) exercise [acceptance boundaries](../docs/architecture/messaging/ownership.md) from request to delivery and repair. Check the [qualification record](../docs/architecture/messaging/qualification.md) for measured coverage before drawing release conclusions.
+
 The [data checks](data.md) run outside ordinary unit tests. They create a fresh product from committed inputs and use an isolated loopback network. Missing Docker, omitted required tests and skipped cases fail the full template check.
 
 | Location | Scope | Example |

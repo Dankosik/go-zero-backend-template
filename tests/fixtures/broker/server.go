@@ -1,0 +1,190 @@
+//go:build messaging
+
+package broker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"example.com/backend/internal/platform/jetstream"
+	"example.com/backend/internal/platform/testkit/mtls"
+)
+
+const (
+	Publisher            = "orders_pub"
+	Subscriber           = "audit_sub"
+	Secondary            = "second_sub"
+	Recovery             = "audit_recovery"
+	Provisioner          = "js_provisioner"
+	ProjectionPublisher  = "projection_pub"
+	ProjectionSubscriber = "projection_sub"
+	ProjectionRecovery   = "projection_recovery"
+)
+
+type Server struct {
+	dir     string
+	address string
+	cmd     *exec.Cmd
+	done    chan error
+}
+
+func Start(t testing.TB) *Server {
+	t.Helper()
+	return start(t, false)
+}
+
+func StartProjection(t testing.TB) *Server {
+	t.Helper()
+	return start(t, true)
+}
+
+func start(t testing.TB, projection bool) *Server {
+	t.Helper()
+	s := &Server{dir: t.TempDir()}
+	for name, version := range map[string]string{"nats-server": "nats-server: v2.15.4", "nats": "v0.5.2"} {
+		if output, err := s.run(t, name, "--version"); err != nil || strings.TrimSpace(string(output)) != version {
+			t.Fatalf("require %s %s on PATH, run bash dev/tools.sh messaging: %v", name, version, err)
+		}
+	}
+	_, file, _, _ := runtime.Caller(0)
+	source := filepath.Join(filepath.Dir(file), "../../../deploy/nats/testdata")
+	if err := os.CopyFS(s.dir, os.DirFS(source)); err != nil {
+		t.Fatal(err)
+	}
+	roles := []string{Publisher, Subscriber, Secondary, Recovery, Provisioner}
+	if projection {
+		roles = append(roles, ProjectionPublisher, ProjectionSubscriber, ProjectionRecovery)
+		if err := os.Rename(filepath.Join(s.dir, "publication-projection.conf"), filepath.Join(s.dir, "publication.conf")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mtls.Write(s.dir, roles...); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Stop(t) })
+	s.Restart(t)
+	s.provision(t, "stream", "add", "--config=orders.json")
+	s.provision(t, "stream", "add", "--config=advisories.json")
+	s.provision(t, "consumer", "add", "ORDERS", "--config=audit.json")
+	s.provision(t, "consumer", "add", "ORDERS", "--config=second.json")
+	if projection {
+		c, err := jetstream.Open(t.Context(), s.Config(Provisioner))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Conn.Close()
+		stream, err := c.JS.Stream(t.Context(), "ORDERS")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := stream.CachedInfo().Config
+		cfg.Subjects = append(cfg.Subjects, "orders.amended.v1")
+		if _, err := c.JS.UpdateStream(t.Context(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		s.provision(t, "stream", "add", "--config=projections.json")
+		s.provision(t, "consumer", "add", "ORDERS", "--config=projection.json")
+	}
+	return s
+}
+
+func (s *Server) Config(role string) jetstream.Config {
+	return jetstream.Config{
+		URL: s.address, CAFile: filepath.Join(s.dir, "ca.pem"),
+		CertFile: filepath.Join(s.dir, role+".pem"), KeyFile: filepath.Join(s.dir, role+".key"),
+		InboxPrefix: "_INBOX." + role,
+	}
+}
+
+func (s *Server) run(t testing.TB, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = s.dir
+	cmd.Env = []string{"HOME=" + s.dir}
+	return cmd.CombinedOutput()
+}
+
+func (s *Server) provision(t testing.TB, args ...string) {
+	t.Helper()
+	cfg := s.Config(Provisioner)
+	flags := []string{"--no-context", "--server", cfg.URL, "--tlscert", cfg.CertFile, "--tlskey", cfg.KeyFile, "--tlsca", cfg.CAFile, "--inbox-prefix", cfg.InboxPrefix}
+	if out, err := s.run(t, "nats", append(flags, args...)...); err != nil {
+		t.Fatalf("provision %v: %v %s", args, err, out)
+	}
+}
+
+func (s *Server) Restart(t testing.TB) {
+	t.Helper()
+	s.Stop(t)
+	port := "-1"
+	if s.address != "" {
+		u, err := url.Parse(s.address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		port = u.Port()
+	}
+	cmd := exec.Command("nats-server", "-c", "nats.conf", "--ports_file_dir", ".")
+	cmd.Dir = s.dir
+	cmd.Env = []string{"NATS_STORE=store", "NATS_PORT=" + port}
+	var startup bytes.Buffer
+	cmd.Stderr = &startup
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	s.cmd = cmd
+	done := make(chan error, 1)
+	s.done = done
+	go func() { done <- cmd.Wait() }()
+	path := filepath.Join(s.dir, fmt.Sprintf("nats-server_%d.ports", cmd.Process.Pid))
+	deadline := time.After(8 * time.Second)
+	for {
+		var ports struct{ Nats []string }
+		if b, err := os.ReadFile(path); err == nil && json.Unmarshal(b, &ports) == nil && len(ports.Nats) == 1 {
+			s.address = ports.Nats[0]
+			return
+		}
+		select {
+		case err := <-done:
+			s.cmd = nil
+			t.Fatalf("broker startup: %v %s", err, startup.Bytes())
+		case <-deadline:
+			t.Fatal("broker did not report a port")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func (s *Server) Stop(t testing.TB) {
+	t.Helper()
+	if s.cmd == nil {
+		return
+	}
+	p := s.cmd.Process
+	s.cmd = nil
+	if err := p.Signal(os.Interrupt); err != nil {
+		t.Error(err)
+	}
+	select {
+	case err := <-s.done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		if err := p.Kill(); err != nil {
+			t.Error(err)
+		}
+		t.Errorf("broker failed to stop: %v", <-s.done)
+	}
+}

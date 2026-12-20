@@ -18,5 +18,8 @@ go test -tags smoke -count=1 -timeout 30m -json -run '^TestContainers$' ./dev/in
     tee "$events" | jq --unbuffered -jr 'select(.Action == "output" or .Action == "build-output") | .Output'
 jq -se '
     [.[] | select(.Test == "TestContainers") | .Action | select(. == "run" or . == "pass")] == ["run","pass"]
+    and (if env.SMOKE_ACTION | IN("verify","runtime","smoke") then
+        any(.[]; .Action == "pass" and ((.Test // "") | endswith("/isolated")))
+    else true end)
     and all(.[]; .Action != "skip" and .Action != "fail")
 ' "$events" >/dev/null || { echo "Missing or skipped TestContainers outcome" >&2; exit 1; }

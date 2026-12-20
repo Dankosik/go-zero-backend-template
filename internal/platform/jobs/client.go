@@ -1,0 +1,133 @@
+package jobs
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"time"
+
+	"example.com/backend/internal/platform/jobs/enqueue"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverpgxv5"
+	"github.com/riverqueue/river/rivertype"
+	"github.com/zeromicro/go-zero/core/logx"
+)
+
+var (
+	ErrRegistry     = errors.New("job_registry_invalid")
+	ErrUnknownKind  = errors.New("job_kind_unregistered")
+	ErrDrainTimeout = errors.New("job_drain_timeout")
+	errStartup      = errors.New("job_startup_failed")
+	errFailed       = errors.New("job_failed")
+	errPanic        = errors.New("job_panic")
+)
+
+func config() *river.Config {
+	return &river.Config{
+		Schema:                      "app",
+		Logger:                      slog.New(slog.DiscardHandler),
+		MaxAttempts:                 enqueue.MaxAttempts,
+		JobTimeout:                  10 * time.Second,
+		RescueStuckJobsAfter:        time.Minute,
+		SoftStopTimeout:             time.Second,
+		CancelledJobRetentionPeriod: -1,
+		DiscardedJobRetentionPeriod: -1,
+		CompletedJobRetentionPeriod: 7 * 24 * time.Hour,
+		ReindexerIndexNames:         []string{},
+	}
+}
+
+type Registry struct {
+	workers *river.Workers
+	queues  map[string]river.QueueConfig
+	kinds   []string
+}
+
+func NewRegistry() *Registry {
+	return &Registry{workers: river.NewWorkers(), queues: make(map[string]river.QueueConfig)}
+}
+
+type boundedWorker[T river.JobArgs] struct {
+	river.Worker[T]
+}
+
+func (boundedWorker[T]) Timeout(*river.Job[T]) time.Duration { return 0 }
+
+func Register[T river.JobArgs](r *Registry, queue string, maxWorkers int, worker river.Worker[T]) {
+	if old, ok := r.queues[queue]; ok && old.MaxWorkers != maxWorkers {
+		panic(ErrRegistry)
+	}
+	river.AddWorker(r.workers, boundedWorker[T]{worker})
+	r.queues[queue] = river.QueueConfig{MaxWorkers: maxWorkers}
+	var args T
+	r.kinds = append(r.kinds, args.Kind())
+	if aliases, ok := any(args).(river.JobArgsWithKindAliases); ok {
+		r.kinds = append(r.kinds, aliases.KindAliases()...)
+	}
+}
+
+func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r == nil || len(r.kinds) == 0 {
+		return ErrRegistry
+	}
+	cfg := config()
+	cfg.Workers, cfg.Queues = r.workers, r.queues
+	cfg.FetchOnlyKnownKinds = true
+	cfg.Plugins = []rivertype.Plugin{&admission{parent: ctx}}
+	client, err := river.NewClient(riverpgxv5.New(pool), cfg)
+	if err != nil {
+		return ErrRegistry
+	}
+	var unknown bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT FROM app.river_job WHERE kind <> ALL($1::text[])
+	)`, r.kinds).Scan(&unknown); err != nil {
+		return errStartup
+	}
+	if unknown {
+		return ErrUnknownKind
+	}
+	if err := client.Start(ctx); err != nil {
+		return errStartup
+	}
+	select {
+	case <-client.Stopped():
+		return nil
+	case <-ctx.Done():
+	}
+	select {
+	case <-client.Stopped():
+		return nil
+	case <-time.After(3 * time.Second):
+		return ErrDrainTimeout
+	}
+}
+
+type admission struct {
+	river.MiddlewareDefaults
+	parent context.Context
+}
+
+func (a admission) Work(ctx context.Context, job *rivertype.JobRow, next func(context.Context) error) (err error) {
+	if a.parent.Err() != nil {
+		return context.Canceled
+	}
+	start := time.Now()
+	defer func() {
+		outcome := "success"
+		if recover() != nil {
+			outcome, err = "panic", errPanic
+		} else if err != nil {
+			outcome, err = "failed", errFailed
+		}
+		logx.WithContext(ctx).WithDuration(time.Since(start)).Infow("river attempt",
+			logx.Field("queue", job.Queue), logx.Field("kind", job.Kind),
+			logx.Field("attempt", job.Attempt), logx.Field("outcome", outcome),
+			logx.Field("overdue_ms", max(0, start.Sub(job.ScheduledAt).Milliseconds())))
+	}()
+	return next(ctx)
+}

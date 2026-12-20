@@ -1,0 +1,91 @@
+{
+  "current": {
+    "Subject": "orders.drafted.v1",
+    "Header": {
+      "Nats-Msg-Id": ["019ff8c0-7248-795e-8260-53bec31e66a1"],
+      "ce-id": ["019ff8c0-7248-795e-8260-53bec31e66a1"],
+      "ce-specversion": ["1.0"],
+      "ce-source": ["urn:example:orders"],
+      "ce-type": ["example.orders.drafted.v1"],
+      "ce-subject": ["018f6be9-72e8-724f-810a-6181444396ef"],
+      "ce-time": ["2026-12-20T12:30:45.123456Z"],
+      "ce-dataschema": ["urn:example:orders:drafted:v1"],
+      "ce-datacontenttype": ["application/protobuf"],
+      "ce-entityrevision": ["1"]
+    },
+    "Data": "CiQwMThmNmJlOS03MmU4LTcyNGYtODEwYS02MTgxNDQ0Mzk2ZWYSJGMzZWE4MTc0LWJkYTgtNGQ1OC1hMjcwLThjOGZlMzUzNjI4YRgCIAAqA1VTRDAH"
+  },
+  "legacy": {
+    "Subject": "orders.drafted.v1",
+    "Header": {
+      "Nats-Msg-Id": ["019ff8c0-725f-7c88-9a0f-1e886dd9ea31"],
+      "ce-id": ["019ff8c0-725f-7c88-9a0f-1e886dd9ea31"],
+      "ce-specversion": ["1.0"],
+      "ce-source": ["urn:example:orders"],
+      "ce-type": ["example.orders.drafted.v1"],
+      "ce-subject": ["018f6be9-72e8-724f-810a-6181444396ed"],
+      "ce-time": ["2026-12-19T13:14:15.876543000Z"],
+      "ce-dataschema": ["urn:example:orders:drafted:v1"],
+      "ce-datacontenttype": ["application/protobuf"],
+      "ce-entityrevision": ["1"],
+      "traceparent": ["00-70f41cff335247e68c0badca91335392-81fb10f4b24dc377-01"],
+      "Fixture-Received-At": ["2026-12-19T13:14:16Z"]
+    },
+    "Data": "OAQKJDAxOGY2YmU5LTcyZTgtNzI0Zi04MTBhLTYxODE0NDQzOTZlZBIkYzNlYTgxNzQtYmRhOC00ZDU4LWEyNzAtOGM4ZmUzNTM2MjhhGAIgACoDVVNEMAc="
+  },
+  "duplicate": {
+    "Subject": "orders.drafted.v1",
+    "Header": {
+      "Nats-Msg-Id": ["019ff8c0-725f-7c88-9a0f-1e886dd9ea31"],
+      "ce-id": ["019ff8c0-725f-7c88-9a0f-1e886dd9ea31"],
+      "ce-specversion": ["1.0"],
+      "ce-source": ["urn:example:orders"],
+      "ce-type": ["example.orders.drafted.v1"],
+      "ce-subject": ["018f6be9-72e8-724f-810a-6181444396ed"],
+      "ce-time": ["2026-12-19T13:14:15.876543000Z"],
+      "ce-dataschema": ["urn:example:orders:drafted:v1"],
+      "ce-datacontenttype": ["application/protobuf"],
+      "ce-entityrevision": ["1"],
+      "traceparent": ["00-f0c9980aca0b4915bf7dccba125d65b2-ab426f9f223a4044-01"],
+      "Fixture-Received-At": ["2026-12-20T15:00:00Z"]
+    },
+    "Data": "OAQKJDAxOGY2YmU5LTcyZTgtNzI0Zi04MTBhLTYxODE0NDQzOTZlZBIkYzNlYTgxNzQtYmRhOC00ZDU4LWEyNzAtOGM4ZmUzNTM2MjhhGAIgACoDVVNEMAc="
+  },
+  "conflict": {
+    "Subject": "orders.drafted.v1",
+    "Header": {
+      "Nats-Msg-Id": ["019ff8c0-725f-7c88-9a0f-1e886dd9ea31"],
+      "ce-id": ["019ff8c0-725f-7c88-9a0f-1e886dd9ea31"],
+      "ce-specversion": ["1.0"],
+      "ce-source": ["urn:example:orders"],
+      "ce-type": ["example.orders.drafted.v1"],
+      "ce-subject": ["018f6be9-72e8-724f-810a-6181444396ed"],
+      "ce-time": ["2026-12-19T13:14:15.876543Z"],
+      "ce-dataschema": ["urn:example:orders:drafted:v1"],
+      "ce-datacontenttype": ["application/protobuf"],
+      "ce-entityrevision": ["1"],
+      "traceparent": ["00-70f41cff335247e68c0badca91335392-81fb10f4b24dc377-01"],
+      "Fixture-Received-At": ["2026-12-19T13:14:16Z"]
+    },
+    "Data": "OAQKJDAxOGY2YmU5LTcyZTgtNzI0Zi04MTBhLTYxODE0NDQzOTZlZBIkYzNlYTgxNzQtYmRhOC00ZDU4LWEyNzAtOGM4ZmUzNTM2MjhhGAIgACoDVVNEMAc="
+  },
+  "ambiguous": {
+    "Subject": "orders.drafted.v1",
+    "Header": {
+      "Nats-Msg-Id": ["019ff8c0-725f-7c88-9a0f-1e886dd9ea31"],
+      "ce-id": ["019ff8c0-725f-7c88-9a0f-1e886dd9ea31"],
+      "ce-specversion": ["1.0"],
+      "ce-source": ["urn:example:orders"],
+      "ce-type": ["example.orders.drafted.v1","example.orders.drafted.v1"],
+      "ce-subject": ["018f6be9-72e8-724f-810a-6181444396ed"],
+      "ce-time": ["2026-12-19T13:14:15.876543000Z"],
+      "ce-dataschema": ["urn:example:orders:drafted:v1"],
+      "ce-datacontenttype": ["application/protobuf"],
+      "ce-entityrevision": ["1"],
+      "traceparent": ["00-70f41cff335247e68c0badca91335392-81fb10f4b24dc377-01"],
+      "Fixture-Received-At": ["2026-12-19T13:14:16Z"],
+      "Ce-Id": ["019ff8c0-725f-7c88-9a0f-1e886dd9ea31"]
+    },
+    "Data": "OAQKJDAxOGY2YmU5LTcyZTgtNzI0Zi04MTBhLTYxODE0NDQzOTZlZBIkYzNlYTgxNzQtYmRhOC00ZDU4LWEyNzAtOGM4ZmUzNTM2MjhhGAIgACoDVVNEMAc="
+  }
+}

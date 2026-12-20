@@ -2,6 +2,7 @@ package main_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"debug/buildinfo"
 	"encoding/json/jsontext"
 	"errors"
@@ -32,13 +33,19 @@ func write(t *testing.T, name, data string) {
 	}
 }
 
+func provenance(t *testing.T, data string) {
+	t.Helper()
+	write(t, ".foundation.json", data)
+	write(t, ".foundation-files.json", fmt.Sprintf(`{"version":1,"profile":"product","files":{".foundation.json":{"sha256":"%x"}}}`, sha256.Sum256([]byte(data))))
+}
+
 func newModule(t *testing.T) {
 	t.Helper()
 	t.Chdir(t.TempDir())
 	write(t, "go.mod", module)
 	write(t, "go.sum", "")
 	write(t, "dev/policy/mode", "product\n")
-	write(t, ".foundation.json", `{"module":"fixture.invalid/app","generator_version":"1","source_commit":"0123456789012345678901234567890123456789"}`)
+	provenance(t, `{"module":"fixture.invalid/app","generator_version":"1","source_commit":"0123456789012345678901234567890123456789"}`)
 	write(t, "dev/generator/tool.go", program)
 	write(t, "dev/repo/tool.go", program)
 }
@@ -119,18 +126,25 @@ func TestRepositoryCLI(t *testing.T) {
 		got := jsontext.Value(raw)
 		want := jsontext.Value(`{"schema":1,"tools":["dev/generator","dev/repo"],"targets":[
 			{"id":"atlas/atlas","package":"./services/atlas/cmd/atlas","kind":"api","peers":["ledger/ledger"]},
-			{"id":"atlas/index-job","package":"./services/atlas/cmd/index-job","kind":"worker","peers":[]},
-			{"id":"atlas/worker","package":"./services/atlas/cmd/worker","kind":"worker","peers":[]},
+			{"id":"atlas/index-job","package":"./services/atlas/cmd/index-job","kind":"worker","peers":[],"mode":"ticker"},
+			{"id":"atlas/worker","package":"./services/atlas/cmd/worker","kind":"worker","peers":[],"mode":"ticker"},
 			{"id":"ledger/ledger","package":"./services/ledger/cmd/ledger","kind":"rpc","peers":[]},
-			{"id":"ledger/worker","package":"./services/ledger/cmd/worker","kind":"worker","peers":[]}
+			{"id":"ledger/worker","package":"./services/ledger/cmd/worker","kind":"worker","peers":[],"mode":"ticker"}
 		]}`)
 		if got.Canonicalize() != nil || want.Canonicalize() != nil || !bytes.Equal(got, want) {
 			t.Errorf("list --json = %s, want %s", raw, want)
 		}
 	})
+	t.Run("eventOwner", func(t *testing.T) {
+		services(t)
+		write(t, "api/events/atlas/events/v1/opened.proto", "syntax = \"proto3\"; package atlas.events.v1; message Opened {}")
+		output(t, cli, "list")
+		write(t, "api/events/absent/events/v1/closed.proto", "syntax = \"proto3\"; package absent.events.v1; message Closed {}")
+		reject(t, cli, "services/absent/service.profile", "list")
+	})
 	t.Run("transitiveCacheImport", func(t *testing.T) {
 		services(t)
-		write(t, ".foundation.json", `{"module":"fixture.invalid/app","generator_version":"1","source_commit":"0123456789012345678901234567890123456789","cache":"true"}`)
+		provenance(t, `{"module":"fixture.invalid/app","generator_version":"1","source_commit":"0123456789012345678901234567890123456789","cache":"true"}`)
 		write(t, "deploy/valkey.conf", "")
 		write(t, "internal/platform/redis/client.go", "package redis\n")
 		write(t, "internal/platform/redis/client_test.go", "package redis\n")
@@ -348,6 +362,11 @@ func testInvalidInventory(t *testing.T, cli string) {
 		{"missingProfile", "services/atlas/service.profile", "", "services/atlas/service.profile"},
 		{"missingConfig", "services/atlas/etc/worker.yaml", "", "services/atlas/etc/worker.yaml"},
 		{"missingCase", "services/atlas/smoke/worker/case.json", "", "smoke/worker/case.json"},
+		{"staleProvenance", ".foundation.json", `{"module":"fixture.invalid/app","generator_version":"1","source_commit":"1123456789012345678901234567890123456789"}`, "stale"},
+		{"swappedWorker", "services/atlas/smoke/worker/case.json", `{"kind":"worker","mode":"durable","role":"app"}`, "worker role"},
+		{"durableWithoutPostgres", "services/atlas/smoke/worker/case.json", `{"kind":"worker","mode":"durable","role":"worker"}`, "durable worker mode"},
+		{"tickerWithResources", "services/atlas/smoke/worker/case.json", `{"kind":"worker","role":"worker"}`, "ticker workers"},
+		{"undeclaredFeature", "services/atlas/service.profile", `{"name":"atlas","kind":"api","features":["outbox"]}`, "missing --outbox"},
 		{"wrongCaseProfileOnly", "services/other/Service.profile", `{"name":"other","kind":"worker"}`, "services/other/service.profile"},
 		{"missingTool", "dev/generator/tool.go", "", "dev/generator"},
 		{"unknownKind", "services/atlas/smoke/worker/case.json", `{"kind":"unknown"}`, "smoke/worker/case.json"},
