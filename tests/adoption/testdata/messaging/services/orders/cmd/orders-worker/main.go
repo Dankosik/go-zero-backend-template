@@ -53,7 +53,8 @@ func run(ctx context.Context, file string) (err error) {
 		return err
 	}
 	defer pool.Close()
-	if err := pool.Ping(startup); err != nil {
+	if _, err := pool.Exec(startup, `SELECT publication_binding, publication_job_id, event_id, draft_id
+        FROM app.draft_request WHERE false`); err != nil {
 		return err
 	}
 	client, err := jetstream.Open(startup, c.JetStream)

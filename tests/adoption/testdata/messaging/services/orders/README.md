@@ -23,7 +23,7 @@ curl -i http://127.0.0.1:8080/v1/drafts \
 
 The fixture accepts a positive int32 quantity and a nonnegative expected unit amount in USD minor units. Explicit zero is an offer check. Missing or null amount fails validation. The synthetic grant covers this product only. If configured, `ORDERS_ACCESS_FILE` must contain exactly `allow` on each attempt. Catalog appends one line per lookup to `CATALOG_CALLS` when configured.
 
-An authorized retry reads the saved decision on the primary before requesting capacity or calling Catalog. The API stays ready while only Catalog is down. On a miss, the API reserves 900 ms of its 1,800 ms request budget for persistence and the response. The Catalog lookup has a separate 400 ms cap. The accepted price is the peer snapshot at lookup time. Placement would require its own decision.
+An authorized retry reads the saved decision on the primary before requesting capacity or calling Catalog. Startup and `/readyz` execute a bounded, zero-row query under the API login to check access to the columns used for replay. An empty receipt table passes. The API stays ready while only Catalog is down. On a miss, the API reserves 900 ms of its 1,800 ms request budget for persistence and the response. The Catalog lookup has a separate 400 ms cap. The accepted price is the peer snapshot at lookup time. Placement would require its own decision.
 
 The API claims the creation key on the draft under Read Committed. The claim covers tenant, principal and key for this one operation. A losing insert reads the receipt in a subsequent statement and rolls back its empty transaction. The winner stores a draft with a 30-minute deadline, one immutable publication job, one scheduled expiry job and a receipt in one transaction. The receipt binds the operation, comparison and response versions, input, 201 result, event ID, publication job ID and independent digest. Only job history holds the wire bytes. The fixture retains successful receipts indefinitely. An edit or expiry leaves the historical reply unchanged.
 
@@ -41,7 +41,7 @@ The API claims the creation key on the draft under Read Committed. The claim cov
 
 ## Publication
 
-[orders-worker](cmd/orders-worker/main.go) loads its own [PostgreSQL and JetStream settings](etc/orders-worker.yaml). It registers both retained kinds. Before each send it checks the saved route, typed payload and digest against the immutable receipt. The API has neither broker access nor a worker registry. A failed or uncertain send stays subject to River retry and recovery. Investigate retained exhausted jobs through [orders-repair](cmd/orders-repair/main.go).
+[orders-worker](cmd/orders-worker/main.go) loads its own [PostgreSQL and JetStream settings](etc/orders-worker.yaml). Before starting the shared River process, it checks that the worker login can read the columns used to look up the publication binding. If this check fails, the process exits before taking publication or draft expiry jobs. Before each send it checks the saved route, typed payload and digest against the immutable receipt. The API has neither broker access nor a worker registry. A failed or uncertain send stays subject to River retry and recovery. Investigate retained exhausted jobs through [orders-repair](cmd/orders-repair/main.go).
 
 The process tests set `RELAY_BEFORE_PUBLISH_FILE` or `RELAY_PUBACK_FILE` to pause the worker at a publication boundary, and `RELAY_REVOKE_ORDERS=1` to deny authorization. These controls belong only to the disposable fixture.
 

@@ -218,14 +218,18 @@ func config(t *testing.T, fields map[string]any) string {
 func (l *lab) startOrders(t *testing.T, cfg postgres.Config, env map[string]string) (string, *process) {
 	t.Helper()
 	addr := freeAddr(t)
-	path := config(t, map[string]any{
+	p := l.start(t, "orders", env, "-f", l.ordersConfig(t, cfg, addr))
+	p.listening(t, addr)
+	return addr, p
+}
+
+func (l *lab) ordersConfig(t *testing.T, cfg postgres.Config, addr string) string {
+	t.Helper()
+	return config(t, map[string]any{
 		"Postgres": cfg, "Profile": "local", "ListenOn": addr, "TimeoutMillis": 1800,
 		"MaxConcurrent": 32, "MaxBytes": 4096,
 		"Peer": map[string]any{"Target": l.catalog, "TimeoutMillis": 400},
 	})
-	p := l.start(t, "orders", env, "-f", path)
-	p.listening(t, addr)
-	return addr, p
 }
 
 func (l *lab) startRelay(t *testing.T, env map[string]string) *process {
