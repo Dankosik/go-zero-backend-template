@@ -45,3 +45,8 @@ TestCache/solo
 TestProducts
 TestProducts/minimal
 TestProducts/cacheOnly
+TestPolicy
+TestPolicy/selection
+TestPolicy/required
+TestPolicy/unavailable
+TestPolicy/marker
