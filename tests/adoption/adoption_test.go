@@ -259,13 +259,22 @@ func TestAdopt(t *testing.T) {
 	}
 
 	const logic = "services/solo/internal/logic/doublelogic.go"
+	const operation = "services/solo/internal/handler/operation_test.go"
 	const contract = "api/http/solo.api"
 	const smoke = "services/solo/smoke/solo/smoke_test.go"
+	write(t, product, logic, strings.Replace(files[logic], "* 2", "* 3", 1))
+	wrong := exec.CommandContext(t.Context(), "go", "test", "-mod=readonly", "-count=1", "./services/solo/internal/handler")
+	wrong.Dir = product
+	if out, err := wrong.CombinedOutput(); err == nil || !strings.Contains(string(out), `got 200 {"result":15}, want 200 {"result":10}`) {
+		t.Fatalf("the HTTP test must reject the wrong answer: %v\n%s", err, out)
+	}
 	edited := strings.Replace(files[logic], "req.Value == nil", "req.Value == nil || *req.Value < 0", 1)
-	if edited == files[logic] {
+	assertion := strings.NewReplacer(`{"value":5}`, `{"value":7}`, `{"result":10}`, `{"result":14}`).Replace(files[operation])
+	if edited == files[logic] || assertion == files[operation] {
 		t.Fatal("business edit did not apply")
 	}
 	write(t, product, logic, edited)
+	write(t, product, operation, assertion)
 	write(t, product, smoke, files[smoke]+"\n")
 	const policy = "dev/policy/exceptions.json"
 	const decision = `[{"owner":"acme","id":"EXAMPLE-2"}]`
@@ -304,7 +313,7 @@ func TestAdopt(t *testing.T) {
 	if after[policy] != decision {
 		t.Fatal("regeneration changed the product's exception policy")
 	}
-	if after[logic] != edited || after[smoke] != files[smoke]+"\n" || after[repeat] == "" {
+	if after[logic] != edited || after[operation] != assertion || after[smoke] != files[smoke]+"\n" || after[repeat] == "" {
 		t.Fatal("extending the API must preserve custom logic and probes and add the new logic")
 	}
 	implementation := strings.Replace(after[repeat], `return nil, errors.New("operation not implemented")`,
@@ -318,6 +327,14 @@ func TestAdopt(t *testing.T) {
 	write(t, product, repeat, implementation)
 	generate("generate")
 	generate("check")
+	if regenerated := snapshot(t, product); regenerated[logic] != edited || regenerated[operation] != assertion {
+		t.Fatal("regeneration lost the edited HTTP operation or its test")
+	}
+	tests := run(t, product, "go", "test", "-mod=readonly", "-count=1", "-v", "-run", "^TestHTTPOperation$",
+		"./services/solo/internal/handler", "./services/calc/internal/handler")
+	if strings.Count(tests, "--- PASS: TestHTTPOperation ") != 2 {
+		t.Fatalf("expected the local and peer-backed HTTP cases to pass:\n%s", tests)
+	}
 	bin := t.TempDir()
 	run(t, product, "go", "mod", "tidy", "-diff")
 	run(t, product, "go", "build", "-o", bin, "./...")

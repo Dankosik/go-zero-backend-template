@@ -195,9 +195,6 @@ def test_suites(root, stage, required):
                      (root + "/dev/generator", "TestProjectUsesOnlyCommittedProductFiles/dirty_component_selection"),
                      (root + "/dev/generator", "TestProjectUsesOnlyCommittedProductFiles/failed_staging"),
                      (root + "/dev/generator", "TestProjectRejectsRecursiveExportAndLocalReplacement")})
-    for path, names in service_tests().items():
-        require(Path(path).is_file(), f"Missing editable service file {path}")
-        required.update((root + "/" + str(Path(path).parent), name) for name in names)
     require(stage in ("plain", "source", "service", "contracts", "generation", "images"),
             "Unknown test stage")
     suites = {}

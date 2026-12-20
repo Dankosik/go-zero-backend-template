@@ -554,7 +554,8 @@ def run_go(plan, scratch):
     if scope["test_pkgs"]:
         ENV["REPO_SCRATCH"] = str(scratch)
         print("Testing packages: " + " ".join(scope["test_pkgs"]), flush=True)
-        verify.suite("race", ["-race", *scope["test_pkgs"]], set())
+        expected = verify.service_cases(plan["inputs"]["mode"], scope["module_path"], scope["test_pkgs"])
+        verify.suite("race", ["-race", *scope["test_pkgs"]], expected)
 
     if plan["go_mod"] and not plan["allow_dirty"]:
         report = scratch / "lockfiles"

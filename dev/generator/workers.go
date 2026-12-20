@@ -68,13 +68,17 @@ func (s service) scaffold(p *plan) error {
 		}
 	}
 	if s.Kind != "worker" {
-		if err := s.files(p, map[string]string{
+		files := map[string]string{
 			dir + "cmd/" + s.Name + "/main.go":         "main.go",
 			dir + "etc/" + s.Name + ".yaml":            "service.yaml",
 			dir + "internal/config/config.go":          "config.go",
 			dir + "internal/svc/servicecontext.go":     "context.go",
 			dir + "smoke/" + s.Name + "/smoke_test.go": s.Kind + "-smoke.go",
-		}); err != nil {
+		}
+		if s.Kind == "api" {
+			files[dir+"internal/handler/operation_test.go"] = "api-operation_test.go"
+		}
+		if err := s.files(p, files); err != nil {
 			return err
 		}
 	}
