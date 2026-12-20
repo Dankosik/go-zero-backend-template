@@ -89,6 +89,8 @@ tests/adoption/testdata/messaging/services/orders/internal/pressure TestPressure
 tests/adoption/testdata/messaging/services/projection TestProjectionContinuation
 tests/adoption/testdata/messaging/services/projection TestProjectionRepairTie
 tests/adoption/testdata/messaging/services/projection TestProjectionRepairEvidence
+tests/adoption/testdata/messaging/services/projection TestProjectionRepairEvidence/redelivery
+tests/adoption/testdata/messaging/services/projection TestProjectionRepairEvidence/changed_quantity
 tests/adoption/testdata/messaging/services/projection TestProjectionRepairRetry
 tests/adoption/testdata/messaging/services/projection TestProjectionRepairAfterRestart
 tests/compatibility/events TestRetainedIdentities

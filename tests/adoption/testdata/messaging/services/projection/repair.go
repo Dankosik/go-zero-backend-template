@@ -32,10 +32,16 @@ func (s *Store) Repair(ctx context.Context, logical string) (bool, error) {
 		}
 		found = true
 		block := func(reason inbox.Reason) error {
-			blocked = reason
-			_, err := tx.Exec(ctx, `UPDATE app.projection_changes SET status='conflict'
+			tag, err := tx.Exec(ctx, `UPDATE app.projection_changes SET status='conflict'
 				WHERE logical_consumer=$1 AND event_id=$2`, logical, eventID)
-			return err
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() != 1 {
+				return inbox.ErrConflict
+			}
+			blocked = reason
+			return nil
 		}
 		d, ok := retainedDelivery(raw, logical)
 		if !ok {
@@ -61,6 +67,12 @@ func (s *Store) Repair(ctx context.Context, logical string) (bool, error) {
 			return block(inbox.Conflict)
 		}
 		if reason == "" {
+			if _, err := inbox.MatchQuarantine(ctx, tx, d); err != nil {
+				if errors.Is(err, inbox.ErrConflict) {
+					return block(inbox.Conflict)
+				}
+				return err
+			}
 			err = pgx.BeginFunc(ctx, tx, func(sub pgx.Tx) error {
 				return s.advance(ctx, sub, d, id, payload)
 			})
@@ -70,6 +82,9 @@ func (s *Store) Repair(ctx context.Context, logical string) (bool, error) {
 			reason = inbox.Conflict
 		}
 		if err := inbox.CaptureTx(ctx, tx, d, reason); err != nil {
+			if errors.Is(err, inbox.ErrQuarantineMismatch) {
+				return block(inbox.Conflict)
+			}
 			return err
 		}
 		return block(reason)

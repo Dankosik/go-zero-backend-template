@@ -9,6 +9,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+var ErrQuarantineMismatch = errors.New("inconsistent delivery at quarantine coordinates")
+
 type Reason string
 
 const (
@@ -52,7 +54,7 @@ func CaptureTx(ctx context.Context, tx pgx.Tx, d Delivery, reason Reason) error 
 		return err
 	}
 	if tag.RowsAffected() != 1 {
-		return errors.New("inconsistent delivery at quarantine coordinates")
+		return ErrQuarantineMismatch
 	}
 	return nil
 }

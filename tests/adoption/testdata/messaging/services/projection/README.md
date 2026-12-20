@@ -33,6 +33,8 @@ Repair checks the stored subscription, `ORDERS` stream, nonempty generation and 
 
 If the stored copy cannot be read or its identity or source coordinates cannot be established, the journal alone retains the evidence. Never assign the copy to another subscriber or borrow coordinates from a replay. Reconcile with the producer and subscription owner before restoring trusted history.
 
+If a redelivery has already put a different copy in quarantine at the same stream coordinates, preserve both copies. Repair marks the journal row as a conflict and leaves the existing quarantine evidence intact, even when both payloads decode successfully.
+
 ### Retry a scan
 
 The fixture creates a partial index on pending changes alongside the change journal. Repair selects the oldest available successor and breaks receipt-time ties by event ID. Locked rows are skipped, so concurrent workers can still finish in a different order.

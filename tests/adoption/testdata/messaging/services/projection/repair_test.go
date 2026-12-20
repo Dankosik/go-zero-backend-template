@@ -4,6 +4,7 @@ package projection_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -23,10 +24,14 @@ func TestProjectionRepairEvidence(t *testing.T) {
 	admin, err := pgx.Connect(ctx, cluster.AdminDSN("projection"))
 	check(t, err)
 	defer admin.Close(ctx)
+	changed, err := json.Marshal(message(t, entity, 2, 3).Data)
+	check(t, err)
 	for _, tc := range []struct {
 		name, path, value, reason string
 	}{
 		{"payload", "{Message,Data}", `"AQ=="`, "invalid"},
+		{"redelivery", "{Message,Data}", `"AQ=="`, "conflict"},
+		{"changed_quantity", "{Message,Data}", string(changed), "conflict"},
 		{"schema", "{Message,Header,ce-dataschema,0}", `"urn:example:orders:drafted:v2"`, "incompatible"},
 		{"consumer", "{LogicalConsumer}", `"another.consumer"`, ""},
 		{"revision", "{Message,Header,ce-entityrevision,0}", `"3"`, ""},
@@ -53,6 +58,12 @@ func TestProjectionRepairEvidence(t *testing.T) {
 			if !errors.Is(err, inbox.ErrConflict) {
 				t.Fatalf("replayed against inconsistent journal: %v", err)
 			}
+			if tc.reason == "conflict" {
+				d.Sequence = 1
+				if err := inbox.Process(ctx, pool, d, store.Apply); !errors.Is(err, inbox.ErrQuarantined) {
+					t.Fatalf("original delivery not quarantined: %v", err)
+				}
+			}
 			for i, want := range []bool{true, true, false} {
 				if got, err := store.Repair(ctx, consumer); err != nil || got != want {
 					t.Fatalf("repair %d: progress=%v err=%v, want progress=%v", i, got, err, want)
@@ -70,7 +81,11 @@ func TestProjectionRepairEvidence(t *testing.T) {
 				AND NOT EXISTS (SELECT FROM app.inbox WHERE event_id=$2)
 				AND NOT EXISTS (SELECT FROM app.inbox_quarantine WHERE logical_consumer='another.consumer')`,
 				retained, event.ExtractID(bad), consumer, entity, event.ExtractID(good))
-			if tc.reason == "" {
+			if tc.reason == "conflict" {
+				inspect(t, cluster, `SELECT failure_code='conflict' AND stream_sequence=1 AND attempt_count=1
+					AND event_id=$2 AND original_payload=$3 FROM app.inbox_quarantine
+					WHERE logical_consumer=$1`, consumer, event.ExtractID(bad), bad.Data)
+			} else if tc.reason == "" {
 				inspect(t, cluster, `SELECT NOT EXISTS (SELECT FROM app.inbox_quarantine WHERE logical_consumer=$1)`, consumer)
 			} else {
 				inspect(t, cluster, `SELECT failure_code=$1 AND stream='ORDERS' AND stream_generation='test'
@@ -109,7 +124,7 @@ func TestProjectionRepairRetry(t *testing.T) {
 	check(t, err)
 	lock, err := pool.Begin(ctx)
 	check(t, err)
-	defer lock.Rollback(ctx)
+	defer func() { _ = lock.Rollback(ctx) }()
 	_, err = lock.Exec(ctx, "SELECT FROM app.projection FOR UPDATE")
 	check(t, err)
 	run, cancel := context.WithCancel(ctx)
