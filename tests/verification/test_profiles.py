@@ -23,6 +23,14 @@ class Profiles(unittest.TestCase):
         return subprocess.check_output(args, cwd=self.repo if self.repo.exists() else None,
                                        env=self.env, text=True).strip()
 
+    def check_profile(self, expected, old, label):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.work)))
+        self.env["REPO_SCRATCH"] = str(folder)
+        self.command("python3", "-IB", "dev/verify.py", "inputs", folder, "change", old)
+        profile = self.command("python3", "-IB", "dev/verify.py", "profile", folder)
+        self.assertEqual(profile, expected, label)
+        return folder
+
     def select(self, expected, *paths):
         old = self.command("git", "rev-parse", "HEAD")
         for name in paths:
@@ -31,12 +39,16 @@ class Profiles(unittest.TestCase):
         if paths:
             self.command("git", "add", "--", *paths)
         self.command("git", "commit", "-qm", "Profile fixture", "--allow-empty")
-        folder = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.work)))
-        self.env["REPO_SCRATCH"] = str(folder)
-        self.command("python3", "-IB", "dev/verify.py", "inputs", folder, "change", old)
-        profile = self.command("python3", "-IB", "dev/verify.py", "profile", folder)
-        self.assertEqual(profile, expected, paths)
-        return folder
+        return self.check_profile(expected, old, paths)
+
+    def commit_edit(self, expected, name, content):
+        old = self.command("git", "rev-parse", "HEAD")
+        target = self.repo / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+        self.command("git", "add", "--", name)
+        self.command("git", "commit", "-qm", "Profile fixture")
+        return self.check_profile(expected, old, name)
 
     def test_selection(self):
         docs = "docs/roadmap.md"
@@ -61,11 +73,30 @@ class Profiles(unittest.TestCase):
         for component in ("event", "idempotency", "jetstream", "jobs"):
             self.select("full", f"internal/platform/{component}/README.md")
         self.select("docs", "internal/platform/testkit/README.md")
+        sql = "tests/adoption/testdata/notes/services/notes/migrations/00001_notes.sql"
         self.select("full", "tests/adoption/testdata/messaging/services/orders/migrations/00001_drafts.sql")
-        self.select("data", "tests/adoption/testdata/notes/services/notes/migrations/00001_notes.sql")
+        self.select("data", sql)
+        self.select("data", sql, docs)
+        self.select("full", sql, "services/standalone/internal/logic/doublelogic.go")
+        self.select("full", "tests/adoption/testdata/notes/services/notes/etc/notes.yaml.tmpl")
+        self.select("full", "internal/platform/web/json.go")
+        self.select("full", "internal/platform/postgres/pool.go")
+        self.select("full", "dev/evidence.py")
         self.select("full", worker, docker)
         self.select("full", api, docker)
         self.select("full", "services/quotes/smoke/quotes/smoke_test.go", ".github/workflows/ci.yml")
+
+    def test_data_and_topology_selection(self):
+        cfg = "services/standalone/etc/standalone.yaml"
+        profile = "services/standalone/service.profile"
+        original_cfg = (self.repo / cfg).read_text()
+        original_profile = (self.repo / profile).read_text()
+        self.commit_edit("full", "api/events/demo/events/v1/saved.proto", 'syntax = "proto3";\n')
+        for section in ("\nCache:\n  MaxConns: 2\n", "\nJetStream:\n  Name: worker\n"):
+            self.commit_edit("full", cfg, original_cfg + section)
+            self.commit_edit("full", cfg, original_cfg)
+        self.commit_edit("full", profile, original_profile.replace("{", '{"features":["jobs"],', 1))
+        self.commit_edit("full", profile, original_profile)
 
     def test_original_git_objects(self):
         self.env.pop("GIT_NO_REPLACE_OBJECTS", None)

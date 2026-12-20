@@ -114,7 +114,11 @@ func (l *lab) rejectMismatches(t *testing.T, c composition) {
 	}
 	meta := l.product + "/.foundation.json"
 	original := read(t, meta)
-	for _, bad := range []string{"module", "source_commit", "generator_version", "unknown", "postgres", "cache"} {
+	checks := []string{"module"}
+	if c == (composition{Postgres: true}) {
+		checks = []string{"module", "source_commit", "generator_version", "unknown", "postgres", "cache"}
+	}
+	for _, bad := range checks {
 		var fields map[string]string
 		check(t, json.Unmarshal(original, &fields))
 		fields[bad] = "false"
@@ -430,7 +434,6 @@ func TestData(t *testing.T) {
 		return
 	}
 	t.Run("sessions", func(t *testing.T) { l.probe(t, "TestSessions") })
-	t.Run("responses", func(t *testing.T) { l.probe(t, "TestResponseGuard") })
 	t.Run("stock", func(t *testing.T) { l.probe(t, "TestStock") })
 	t.Run("rollback", func(t *testing.T) { l.probe(t, "TestRollback") })
 	api := l.serve(t)

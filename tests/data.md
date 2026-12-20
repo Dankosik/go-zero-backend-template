@@ -80,7 +80,7 @@ The [client close check](adoption/testdata/notes/display/services/notes/internal
 
 Only the local go-zero development mode is supported. Exercise marked headers, a 404 path, rejected bodies, a driver error, bad cache data, cache failures, canceled requests and full admission. Send a fixed public error to the server log and pass the marker in the database error detail. An independent application login verifies the driver received it. Inspect HTTP bodies, headers, trailers, stdout, stderr and the [evidence inventory](../dev/evidence.py). No telemetry exporter or other operating mode is enabled. Requalify all output channels when adding one.
 
-The [response controls](integration/probe/response_test.go) supply a marked 503 followed by a valid 200. The first reply must stop the check. Preserve the observed HTTP status on disclosure or oversize, inspect trailers, and refuse redirects. An unsafe response cannot count as a lost connection during forced exit. Inspect both streams of each store and service before removing its container.
+The [response controls](integration/response_test.go) supply a marked 503 followed by a valid 200. The first reply must stop the check. Preserve the observed HTTP status on disclosure or oversize, inspect trailers, and refuse redirects. An unsafe response cannot count as a lost connection during forced exit. Inspect both streams of each store and service before removing its container.
 
 ## Local qualification
 
