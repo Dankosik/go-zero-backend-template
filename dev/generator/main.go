@@ -25,10 +25,10 @@ func main() {
 func runServices(args []string, extraUsage string) error {
 	if len(args) > 0 && args[0] == "verify-tools" {
 		if len(args) == 1 {
-			return verifyTools(rpcTools)
+			return verifyTools(rpcTools, false)
 		}
 		if len(args) == 2 && args[1] == "--api" {
-			return verifyTools(apiTools)
+			return verifyTools(apiTools, false)
 		}
 		for _, name := range args[1:] {
 			if toolPackages[name] == "" {
@@ -59,7 +59,7 @@ func runServices(args []string, extraUsage string) error {
 	var outputs plan
 	switch {
 	case len(args) >= 3 && args[0] == "add-worker":
-		if err := verifyTools(goOnly); err != nil {
+		if err := verifyTools(goOnly, false); err != nil {
 			return err
 		}
 		owner, _, err := loadProfile(path, args[1])
@@ -78,7 +78,7 @@ func runServices(args []string, extraUsage string) error {
 		if _, err := os.Lstat("services/" + s.Name); !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("service directory unavailable: %s", s.Name)
 		}
-		if err := verifyTools(s.tools()); err != nil {
+		if err := verifyTools(s.tools(), false); err != nil {
 			return err
 		}
 		if err := s.render(&outputs, ""); err != nil {
@@ -87,15 +87,10 @@ func runServices(args []string, extraUsage string) error {
 		return outputs.apply(".", false)
 	case len(args) == 1 && (args[0] == "generate" || args[0] == "check"):
 		check := args[0] == "check"
-		owners, err := discoverOwners()
+		owners, events, err := discoverOwners()
 		if err != nil {
 			return err
 		}
-		events, err := eventVersions()
-		if err != nil {
-			return err
-		}
-		hasEvents := len(events) != 0
 		type input struct {
 			service    service
 			file, hash string
@@ -112,25 +107,11 @@ func runServices(args []string, extraUsage string) error {
 				return fmt.Errorf("%s: %w", file, err)
 			}
 			s.EventVersions = events[owner]
-			delete(events, owner)
 			need = max(need, s.tools())
 			inputs = append(inputs, input{s, file, hash})
 		}
-		for owner := range events {
-			return fmt.Errorf("api/events/%s: missing services/%s/service.profile", owner, owner)
-		}
-		if err := verifyTools(need); err != nil {
+		if err := verifyTools(need, len(events) != 0); err != nil {
 			return err
-		}
-		if hasEvents && need != rpcTools {
-			if need < peerTools {
-				if err := verifyVersion("buf", "--version", "1.76.0", versionExact); err != nil {
-					return err
-				}
-			}
-			if err := verifyGoTools("protoc-gen-go"); err != nil {
-				return err
-			}
 		}
 		for _, in := range inputs {
 			if err := in.service.render(&outputs, in.hash); err != nil {
@@ -149,18 +130,30 @@ func runServices(args []string, extraUsage string) error {
 	}
 }
 
-func discoverOwners() ([]string, error) {
+func discoverOwners() ([]string, map[string]map[string]string, error) {
 	owners := make(profile.Owners)
-	for _, root := range []string{"services", "api/http", "api/proto"} {
+	events := make(map[string]map[string]string)
+	for _, root := range []string{"services", "api/http", "api/proto", "api/events"} {
 		err := walkOptional(root, func(file string, entry fs.DirEntry) error {
 			owners.Observe(strings.Split(file, "/"), !entry.IsDir())
+			if root == "api/events" && !entry.IsDir() && strings.HasSuffix(file, ".proto") {
+				owner, version, err := profile.EventSource(file)
+				if err != nil {
+					return err
+				}
+				if events[owner] == nil {
+					events[owner] = make(map[string]string)
+				}
+				events[owner][strings.TrimPrefix(file, "api/events/")] = version
+			}
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return owners.Names()
+	names, err := owners.Names()
+	return names, events, err
 }
 
 func walkOptional(root string, visit func(string, fs.DirEntry) error) error {

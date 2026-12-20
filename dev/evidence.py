@@ -519,6 +519,11 @@ def verify_inputs(folder, files, inputs, action):
 
 def verify_checks(folder, files, inputs, *, sealed, stage):
     checks = read(folder / "checks.json")
+    identity = ["tested", "run_id", "attempt"]
+    if stage == "messaging":
+        identity.extend(("tree", "base"))
+    else:
+        require(sealed and "tree" not in checks and "base" not in checks, "mixed legacy checks")
     phases = ["plain", "source", "contracts"]
     suites = {"ordinary", "race"}
     if inputs["mode"] == "template":
@@ -537,11 +542,6 @@ def verify_checks(folder, files, inputs, *, sealed, stage):
             if not sealed:
                 require(required == (ROOT / f"dev/policy/{suite}-tests.txt").read_text().splitlines(),
                         f"{suite} test policy differs from tested checkout")
-    identity = ["tested", "run_id", "attempt"]
-    if stage == "messaging":
-        identity.extend(("tree", "base"))
-    else:
-        require(sealed and "tree" not in checks and "base" not in checks, "mixed legacy checks")
     cases = {(t["suite"], t["package"], t["name"]) for t in checks["tests"] if t["status"] == "pass"}
     require(type(checks["attempt"]) is int and checks["status"] == "pass" and
             checks["phases"] == phases + ["security", "images"] and

@@ -41,11 +41,11 @@ const (
 	versionPrefix
 )
 
-func verifyTools(need toolset) error {
-	if err := verifyVersion("go", "version", "go version go1.27.5", versionPrefix); err != nil || need == goOnly {
+func verifyTools(need toolset, events bool) error {
+	if err := verifyVersion("go", "version", "go version go1.27.5", versionPrefix); err != nil || need == goOnly && !events {
 		return err
 	}
-	if need >= peerTools {
+	if need >= peerTools || events {
 		if err := verifyVersion("buf", "--version", "1.76.0", versionExact); err != nil {
 			return err
 		}
@@ -55,6 +55,12 @@ func verifyTools(need toolset) error {
 			return err
 		}
 		return verifyGoTools("goctl", "protoc-gen-go", "protoc-gen-go-grpc")
+	}
+	if need == goOnly {
+		return verifyGoTools("protoc-gen-go")
+	}
+	if events {
+		return verifyGoTools("goctl", "protoc-gen-go")
 	}
 	return verifyGoTools("goctl")
 }

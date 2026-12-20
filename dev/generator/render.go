@@ -13,8 +13,6 @@ import (
 	"strings"
 	"text/template"
 
-	"example.com/backend/dev/internal/profile"
-
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -84,25 +82,6 @@ func (s service) supportsDouble() (bool, error) {
 		m.Output().Name() == "DoubleResponse" && out != nil && out.HasOptionalKeyword() && out.Kind() == protoreflect.Int64Kind, nil
 }
 
-func eventVersions() (map[string]map[string]string, error) {
-	versions := make(map[string]map[string]string)
-	err := walkOptional("api/events", func(path string, entry fs.DirEntry) error {
-		if entry.IsDir() || !strings.HasSuffix(path, ".proto") {
-			return nil
-		}
-		owner, version, err := profile.EventSource(path)
-		if err != nil {
-			return err
-		}
-		if versions[owner] == nil {
-			versions[owner] = make(map[string]string)
-		}
-		versions[owner][strings.TrimPrefix(path, "api/events/")] = version
-		return nil
-	})
-	return versions, err
-}
-
 func (s service) render(p *plan, previous string) error {
 	dir := "services/" + s.Name + "/"
 	fresh := previous == ""
@@ -126,10 +105,8 @@ func (s service) render(p *plan, previous string) error {
 			return err
 		}
 	}
-	if s.Kind != "worker" || len(s.EventVersions) != 0 || len(s.Generated) != 0 {
-		if err := s.bindings(p, fresh); err != nil {
-			return err
-		}
+	if err := s.bindings(p, fresh); err != nil {
+		return err
 	}
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
