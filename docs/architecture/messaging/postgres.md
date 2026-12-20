@@ -45,6 +45,8 @@ Serialize releases per database outside the SQL lock as well. Bind the admitted 
 
 [NewMigrationPool](../../../internal/platform/postgres/pool.go) accepts one verified session and prevents replacement. [stdlib.OpenDBFromPool](https://github.com/jackc/pgx/blob/v5.13.0/stdlib/sql.go#L246-L255) lets Goose and riverpgxv5 borrow this session sequentially. Goose retains its inner guard. Reentrant [PostgreSQL session locks](https://www.postgresql.org/docs/18/explicit-locking.html#ADVISORY-LOCKS) require matching unlocks. The tool closes the SQL handle before the underlying pool.
 
+Keep the [`GetDBVersion` call](../../../dev/migrate/main.go) before the first `UpByOne`. It rechecks the journal under the session guard after River finishes. Goose 3.30.2 can initialize a missing journal while checking for pending migrations. In a disposable database where the journal was renamed during River setup, the guarded read returned `migration_history`. Removing the read let Goose recreate the journal and apply all three service migrations.
+
 The [disposable rehearsal](../../../tests/messaging/database/migration_test.go) checks the backend PID and lock during DDL. It interrupts bootstrap, admission, versions 4–6 and the interval before dependent Goose SQL. It competes for the same lock, verifies the committed prefix and resumes the same synthetic package. A second scenario adds River to a populated application database. Repeat with the product's actual predecessor before deployment.
 
 ### Preserve per-version commits

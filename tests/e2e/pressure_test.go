@@ -154,19 +154,8 @@ func TestMessagingPressure(t *testing.T) {
 		}
 	}
 	key := uuid.NewString()
-	var first reply
-	refresh()
-	if !t.Run("diagnostic_write_failure", func(t *testing.T) {
-		dir := filepath.Dir(paths[0])
-		offline := filepath.Join(t.TempDir(), "offline")
-		check(t, os.Rename(dir, offline))
-		replicas[0].await(t, "pressure_status_unavailable")
-		first = request(ctx, addrs[0], key, draftBody)
-		first.expect(t, 201, "draftId")
-		check(t, os.Rename(offline, dir))
-	}) {
-		return
-	}
+	first := request(ctx, addrs[0], key, draftBody)
+	first.expect(t, 201, "draftId")
 	relay := l.startRelay(t, nil)
 	await(t, "seed published", func() bool {
 		s := state(0)
@@ -311,4 +300,20 @@ func TestMessagingPressure(t *testing.T) {
 		t.Fatal("empty producer queue concealed unresolved subscriber work")
 	}
 	t.Logf("Audit pending=%d coverage=%d remaining retention=%s", pending, through, earliest.Sub(completed))
+
+	refresh()
+	await(t, "fresh capacity after reconciliation", func() bool {
+		s := state(0)
+		return s.Reason == "open" && s.ObservedAt.Equal(sampled)
+	})
+	t.Run("diagnostic_write_failure", func(t *testing.T) {
+		check(t, os.Rename(filepath.Dir(paths[0]), filepath.Join(t.TempDir(), "offline")))
+		replicas[0].await(t, "pressure_status_unavailable")
+		id := uuid.NewString()
+		saved := request(t.Context(), addrs[0], id, draftBody)
+		saved.expect(t, 201, "draftId")
+		assertSQL(t, l.admin(t, "orders"), `SELECT count(*)=1 FROM app.draft_request r
+			JOIN app.river_job j ON j.id=r.publication_job_id
+			WHERE r.idempotency_key=$1 AND r.response=$2::jsonb AND j.state='available'`, id, saved.body)
+	})
 }
