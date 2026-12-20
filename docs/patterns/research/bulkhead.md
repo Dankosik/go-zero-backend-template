@@ -186,3 +186,5 @@ None of the reports measures the price model’s deadline through one fully occu
 If work has similar cost and value and callers tolerate the same losses, start with one bounded queue, a total concurrency limit and early refusal. If only previews threaten checkout and the store is the sole bottleneck, a single store-wide preview cap can preserve checkout capacity without two worker pools.
 
 Use a [circuit breaker](circuit-breaker.md#why-the-first-failure-can-arrive-too-late) when earlier outcomes predict that another call will be futile. A bulkhead is useful when checkout must still run **before the first slow call fails**. Separate another resource only when its contention or failure can still defeat the promised outcome.
+
+Record saturation and rejection counts separately for each pool.
