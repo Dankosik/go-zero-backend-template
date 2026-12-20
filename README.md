@@ -2,7 +2,7 @@
 
 Build and run independent go-zero services in one Go module. Start with a local HTTP operation, call a typed RPC peer or create a product without reference services.
 
-**Working today** — local REST, unary zrpc, service scaffolding, pinned generation, independent images, [repository verification](tests/repository.md) and an optional [PostgreSQL profile](internal/platform/postgres/README.md). The [roadmap](docs/roadmap.md) records remaining work. Keep anonymous operations on an isolated development machine.
+**Working today** — local REST, unary zrpc, service scaffolding, pinned generation, independent images, [repository verification](tests/repository.md) and optional [PostgreSQL](internal/platform/postgres/README.md) and [Valkey](internal/platform/redis/README.md) integrations. The [data checks](tests/data.md) exercise one service through concurrent edits, schema changes, outages and process replacement. Keep anonymous operations on an isolated development machine. See the [roadmap](docs/roadmap.md) for what remains open.
 
 ## First request
 
@@ -111,7 +111,7 @@ just build solo
 just smoke solo
 ```
 
-The [smoke check](deploy/README.md) builds a non-root image, exercises real requests on a private loopback network and verifies termination. From this template checkout use `just smoke standalone` or `just smoke quotes`. See [PR verification profiles](.github/workflows/README.md) and [offline candidates](docs/operations/release.md). No registry credentials or production deployment are included.
+The [smoke check](deploy/README.md) builds a non-root image, exercises real requests on a private loopback network and verifies termination. For a configured data command, the same recipe creates disposable stores and runs the migration job in isolation. From this template checkout use `just smoke standalone` or `just smoke quotes`. See [PR verification profiles](.github/workflows/README.md) and [offline candidates](docs/operations/release.md). No registry credentials or production deployment are included.
 
 ## Product direction
 

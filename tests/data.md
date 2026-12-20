@@ -22,6 +22,8 @@ The [product exercises](integration/products_test.go) start outside the source c
 
 The [export tests](../dev/generator/project_test.go) force failed module resolution and conflicting destinations and require no partial output. The distribution tools, private test inputs and sample identities stay in the template. The normal cold API and worker adoption check still runs separately.
 
+Each data command goes through the product's own `just smoke` before the fault exercises reuse its inspected image ID. The smoke driver sees the committed configuration and fresh per-process files. It supplies no test identity. The separate operation tests explicitly authorize their temporary service through the fixture mount. A built image without positive smoke results cannot pass.
+
 ## From export to HTTP
 
 1. Export `example.org/library` outside the checkout with PostgreSQL. Verify the migration tool and recipe. Remove the tool and require inventory failure. The [single input set](adoption/testdata/notes) never enters a clean distribution. Run `just add-service notes api`, install the contract, generate, copy the editable files and SQL, then generate again. No manual service.profile edit is permitted.
@@ -61,6 +63,20 @@ The permission probe alone can write the synthetic grant file. Wait for 100 Cont
 Coordinate the old SELECT, a committed edit, DEL and a late SET. Observe the released lease before SET and the original timestamp after it. Hold a GET response across its deadline, cancel a caller and exhaust both single-slot pools. Reject a slow source result. Deny SET and DEL independently of the database outcome. Extend a stale key's TTL and require the newer source value once its sample expires.
 
 Pause and stop Valkey. Use fixed arrival times across both processes, both repeated and distinct keys, and an independent active write and readiness request. Observe four blocked reads, fast refusal and the recovered replicas filling and hitting the cache. Read the sent, served, refused, SQL, p95 and p99 observations together. This local workload tests admission and failure recovery. It establishes no fleet quota, production SLO or Redis compatibility.
+
+## Process failures
+
+The [lifecycle exercise](integration/process_test.go) uses the product's compiled Linux image. Compare the container IDs, start times, PIDs and restart counts while stopping and restoring Valkey and PostgreSQL. With PostgreSQL offline require live 200, ready 503 and a refused authoritative read. After recovery read through both processes and verify a new write from the other process. Allow a disposable PostgreSQL instance up to 45 seconds for its own shutdown checkpoint and require exit zero without an OOM kill. Keep the eight-second service deadline separate.
+
+Rotate the application and migration passwords, display ACL, server certificates and CA on disposable stores. Observe an authenticated session across a password change, then require fresh connections. Check the old password against the new trust root and the old root with the new credentials independently. An outdated application must remain live without silently adopting new trust. A wrong cache credential alone still permits authorized reads and readiness. Replace the process under controlled conditions. Check the real migration job reports zero changes and the new application can populate the cache.
+
+For signal timing the [Linux controller](integration/probe/process_test.go) and one app share the private PID namespace of the long-lived network owner. Only the exact application command can receive a signal. Both processes run under UID 65532 without capabilities. Ordinary image smoke separately checks PID 1, entrypoint, resources and mounts.
+
+1. Establish successful SET and DEL controls and capture Valkey command counters. Hold a real table lock. Observe the waiting write and display read on PostgreSQL. Send TERM and require a refused new request and readiness 503 while liveness is 200. Verify both operations are still blocked before releasing them.
+2. Compare the completed read, committed value and single receipt. Require both optional writes to be skipped, unchanged SET and DEL counters, the last HTTP user before client close events, then cache, pool and logger in order. Require exit 0 without an OOM kill and no application sessions.
+3. Hold the conditional update of another command, drain admission and force SIGKILL. Require a lost response, exit 137 without OOM, no false clean shutdown, no surviving session and no partial effect. Retry the original keys after restart and check one stored result for each intent. This tests a forced interruption. It makes no promise that an arbitrary hung socket can close gracefully.
+
+Only the local go-zero development mode is supported. Exercise marked headers, a 404 path, rejected bodies, a driver error, bad cache data, cache failures, canceled requests and full admission. Send a fixed public error to the server log and pass the marker in the database error detail. An independent application login verifies the driver received it. Inspect HTTP bodies, headers, trailers, stdout, stderr and the [evidence inventory](../dev/evidence.py). No telemetry exporter or other operating mode is enabled. Requalify all output channels when adding one.
 
 ## Recovery and evidence
 

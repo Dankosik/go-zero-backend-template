@@ -12,6 +12,8 @@ Ship a separate Goose command only with the PostgreSQL selection. An operator ad
 
 ## Alternatives and consequences
 
+The [release check](../operations/release.md#postgresql-artifacts) compares the migration executable to its Linux build and binary scan, verifies its notices and binds the manifest from packaging to the image smoke result. A missing proof stops the handoff. The local signing rehearsal establishes no production authority.
+
 Before each pending file the Goose provider acquires its session lock and checks for existing objects under any pending concurrent index name. Repeating this check with UpByOne prevents a prior file in the same batch from masking a different definition through IF NOT EXISTS. A valid index with no matching version still requires operator reconciliation.
 
 The [source check](../../dev/migrations.py) compares recorded files against the base and lints their Up portions with Squawk 2.75.0. [The runner](../../dev/migrate/history.go) records each admitted version, name, hash and first admitting manifest before applying SQL. On an empty database it creates both the source ledger and Goose's initial journal row inside a single transaction using the Goose store. The checked object list and owner-supplied verification query accompany the release. Preserve the externally approved manifest even after a failed attempt. The owner's ability to change database objects makes this an audit aid, never an independent trust root.

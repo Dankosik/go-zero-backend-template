@@ -31,6 +31,10 @@ Run the last command from a trusted checkout with the matching schema, Python 3.
 
 ### PostgreSQL artifacts
 
+The source gate builds a static Linux amd64 migration command and scans the executable. Check its recorded subject under `_tools/dev/migrate` in security.json. The direct Linux build, the packaged executable and this subject must agree. The verifier compares SHA-256 for each delivered notice under `notices/_tools/dev/migrate/`. These notices accompany a selected PostgreSQL command. Sealing a stateless sibling omits the migration payload and its notices.
+
+The image record and smoke result must carry the same migration manifest digest. The image probe runs the packaged job in a separate process against fresh storage. It stops before execution if the manifest changed after packaging. The offline verifier rechecks the digest against the actual manifest and reconstructs its file inventory. Missing or inconsistent evidence blocks handoff. Preserve the last verified release, investigate the failed phase and repeat the entire check on a clean revision.
+
 For a selected database command the `dev/migrations.py` tool builds a separate Linux amd64 executable from the tested tree. The candidate carries `images/S/C/migration` with that binary, its manifest, the owner's ordered SQL and one verification SELECT. The manifest binds S/C, the product commit, the application index digest, the command hash and all input hashes. The evidence verifier checks these against the plan, source comparison, Linux build and attachments. It checks the executable mode as well. A local Docker image ID, a manifest digest and an attested index are different identities.
 
 Keep the trusted manifest digest with the approval record before running any code. Verify it and the executable externally. Reject a stale release even when its schema is identical. Serialize the entire rollout per database. In the verified, read-only migration directory run the following using the operator-provided environment for the migration login.

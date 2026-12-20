@@ -2,7 +2,16 @@
 
 [Environment profiles](../../deploy/README.md) · [Security](../../SECURITY.md) · [Failure matrix](../../tests/README.md)
 
-Use the [candidate and recovery guide](release.md) for stateless images and the [local cleanup procedure](../../deploy/README.md#recovery) after interrupted runs. The following operating model for durable services remains planned. Record actual commands, alert thresholds, service owners and restoration measurements when each module ships.
+Use the [candidate and recovery guide](release.md) for service images and migration packages. Follow the [local cleanup procedure](../../deploy/README.md#recovery) after interrupted runs. The local profile implements the data checks below. Production dashboards, delivery and restoration measurements depend on the deployment environment.
+
+## Database and cache incidents
+
+* **Database unavailable.** Compare readiness, liveness, connection and acquisition failures with server-side sessions and blockers. Check the configured database, primary state, grant changes, login rules and certificate chain. A new successful request should restore readiness without a process restart. Investigate an uncertain commit through the same authorized key on the primary.
+* **Cache unavailable.** Check the configured trust root, IP SAN and ACL separately from network timeouts. Keep the application ready when only optional reuse fails. Monitor actual source starts, rejections and remaining capacity for writes. Disable reuse if the clock bound or history is uncertain. Retain the same admission limits.
+* **Credential rotation.** Prepare new files and trust roots through the operator's secret channel. Test a new connection under each required identity. An existing database session can survive a password change. With only one password coordinate a cutover and plan for a readiness gap. Replace processes deliberately, verify new connections and remove previous access. Keep the prior authorized set available for recovery until the cutover is confirmed.
+* **Shutdown.** On TERM expect new work and readiness to stop before liveness. Wait for admitted work, then inspect client close phases and process exit. The local one-second preparation interval is part of the four-second process budget. Keep the supervisor deadline beyond that budget with room for cleanup. A stuck handler or socket can outlive a graceful attempt. After forced exit check sessions and reconcile commands on a new process. Verify the same intent and one durable result.
+
+See the [real process checks](../../tests/data.md#process-failures) for the scope of the rehearsal. Recovery from lost data also requires fencing writes, an isolated restore and reconciliation with the owner before opening traffic. Change cache namespaces after a discontinuity in source history.
 
 ## Signals and dashboards
 
