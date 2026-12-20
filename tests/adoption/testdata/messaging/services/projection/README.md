@@ -25,6 +25,8 @@ Use `New` with a pool connected as `projection_worker`. The caller owns the pool
 
 Preserve the projection, change journal, Inbox, quarantine, recovery decisions and River history together. Fence both workers before restoring. Keep the previous reader available while rollback may need to read these deliveries and job versions. This fixture has no automatic gap expiry or owner history fetch.
 
+Migration 00005 builds a partial index on pending changes in consumer and receipt order. It runs concurrently outside a transaction so that a populated journal can continue to accept deliveries. Each transition into or out of the pending set adds index maintenance. If the build is interrupted, inspect the index and migration journal before retrying. Follow the [release recovery procedure](../../../../../../docs/operations/release.md). Older readers can continue using the expanded schema.
+
 ## Rehearse locally
 
 Use the repository’s Go toolchain, Docker and pinned `nats` and `nats-server` binaries on PATH. From the repository root run

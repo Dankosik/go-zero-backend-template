@@ -12,6 +12,9 @@ AND has_table_privilege('projection_worker', 'app.pending_event', 'SELECT')
 AND has_column_privilege('projection_worker', 'app.projection_changes', 'publication_binding', 'UPDATE')
 AND NOT has_column_privilege('projection_worker', 'app.projection_changes', 'delivery', 'UPDATE')
 AND NOT has_table_privilege('projection_worker', 'app.projection_changes', 'DELETE,TRUNCATE')
+AND EXISTS (SELECT FROM pg_catalog.pg_index
+            WHERE indexrelid='app.projection_changes_pending'::regclass
+              AND indrelid='app.projection_changes'::regclass AND indisvalid AND indisready)
 AND EXISTS (SELECT FROM pg_catalog.pg_constraint
             WHERE conrelid='app.projection_changes'::regclass AND contype='p'
               AND convalidated AND NOT condeferrable

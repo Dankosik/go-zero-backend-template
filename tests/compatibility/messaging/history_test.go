@@ -47,17 +47,23 @@ func expand(t *testing.T, c *pgtest.Cluster) {
 	root := stage(t, "orders")
 	script := "00004_review.sql"
 	check(t, os.WriteFile(root+"/services/orders/migrations/"+script, read(t, "testdata/"+script), 0600))
-	for owner, path := range map[string]string{"orders": root, "projection": shop} {
-		out, err := c.Migration(t, path, owner).CombinedOutput()
-		if err != nil || string(out) != "applied=1\n" {
-			t.Fatalf("expand %s: %v %s", owner, err, out)
-		}
+	out, err := c.Migration(t, root, "orders").CombinedOutput()
+	if err != nil || string(out) != "applied=1\n" {
+		t.Fatalf("expand orders: %v %s", err, out)
 	}
+	out, err = c.Migration(t, shop, "projection").CombinedOutput()
+	if err != nil || string(out) != "applied=2\n" {
+		t.Fatalf("expand projection: %v %s", err, out)
+	}
+	assert(t, inspect(t, c, "projection"), `SELECT indisvalid AND indisready FROM pg_index
+		WHERE indexrelid='app.projection_changes_pending'::regclass
+		AND indrelid='app.projection_changes'::regclass`)
 }
 
 func previousHistory(t *testing.T, c *pgtest.Cluster, store orders.Store) {
 	root := stage(t, "projection")
 	check(t, os.Remove(root+"/services/projection/migrations/00004_redrive.sql"))
+	check(t, os.Remove(root+"/services/projection/migrations/00005_pending.sql"))
 	c.Provision(t, root, "projection", "worker")
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
