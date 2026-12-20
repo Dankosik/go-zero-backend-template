@@ -20,6 +20,16 @@ plugin() {
   mv "$file.download" "$file"
 }
 
+has_go_tool() {
+  local bin=$1 mod=$2 ver=$3
+  [[ -x $bin ]] || return 1
+  go version -m "$bin" 2>/dev/null | awk -v gv="go$go_version" -v m="$mod" -v v="$ver" '
+    NR == 1 { ok_go = ($2 == gv) }
+    $1 == "mod" && $2 == m && $3 == v { ok_mod = 1 }
+    END { exit !(ok_go && ok_mod) }
+  '
+}
+
 install_messaging_tools() {
   go install github.com/nats-io/nats-server/v2@v2.15.4
   go install github.com/nats-io/natscli/nats@v0.5.2
@@ -63,6 +73,10 @@ case "$1" in
   messaging)
     export GOBIN="$root/.tools/bin"
     mkdir -p "$GOBIN"
+    if has_go_tool "$GOBIN/nats-server" github.com/nats-io/nats-server/v2 v2.15.4 &&
+       has_go_tool "$GOBIN/nats" github.com/nats-io/natscli v0.5.2; then
+      exit 0
+    fi
     install_messaging_tools
     ;;
   messaging-linux)
