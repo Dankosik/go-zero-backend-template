@@ -87,6 +87,7 @@ func TestRollback(t *testing.T) {
 	defer observer.Close(ctx)
 	var trace renameTrace
 	cfg.ConnConfig.Tracer = &trace
+	cfg.ConnConfig.RuntimeParams["default_transaction_isolation"] = "repeatable read"
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatal("application pool failed")
@@ -95,6 +96,14 @@ func TestRollback(t *testing.T) {
 	notes := Notes{DB: pool, SpaceID: 1}
 	if pool.Ping(ctx) != nil {
 		t.Fatal("application login failed")
+	}
+	trace = renameTrace{}
+	short, stop := context.WithTimeout(ctx, 400*time.Millisecond)
+	before := pool.Stat().AcquireCount()
+	empty, failure := notes.Rename(short, Edit{Actor: 7, ID: 60, Expected: 1, Op: [16]byte{61}, Title: "short"})
+	stop()
+	if !errors.Is(failure, context.DeadlineExceeded) || empty != (EditResult{}) || pool.Stat().AcquireCount() != before || len(trace.commands) != 0 {
+		t.Fatal("started work without the commit reserve")
 	}
 	if _, err := observer.Exec(ctx, "INSERT INTO app.note(space_id,id,title) VALUES(1,60,'one'),(2,60,'two')"); err != nil {
 		t.Fatal("could not seed scope controls")
@@ -107,7 +116,7 @@ func TestRollback(t *testing.T) {
 		input := Edit{ID: 60, Actor: scope.actor, Expected: scope.expected, Op: [16]byte{60}, Title: scope.title}
 		got, err := scoped.Rename(ctx, input)
 		if err != nil || !got.Changed || got.Revision != scope.expected+1 {
-			t.Fatal("operation key was shared across identities")
+			t.Fatalf("independent operation failed, outcome=%s changed=%t", outcome(err), got.Changed)
 		}
 		repeated, err := scoped.Rename(ctx, input)
 		if err != nil || repeated.Changed || repeated.Revision != got.Revision {
@@ -115,6 +124,17 @@ func TestRollback(t *testing.T) {
 		}
 	}
 	if _, err := observer.Exec(ctx, `INSERT INTO app.note(space_id,id,title) SELECT 1,id,'before' FROM generate_series(40,49) id;
+ CREATE FUNCTION app.require_edit_settings() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed'
+       OR current_setting('lock_timeout') <> '650ms'
+       OR current_setting('statement_timeout') <> '750ms' THEN
+        RAISE EXCEPTION 'missing transaction settings';
+    END IF;
+    RETURN NEW;
+ END;
+ $$;
+ CREATE TRIGGER check_settings BEFORE INSERT ON app.edit FOR EACH ROW EXECUTE FUNCTION app.require_edit_settings();
  CREATE FUNCTION app.reject_rename() RETURNS trigger LANGUAGE plpgsql AS $$
  BEGIN
     RAISE EXCEPTION USING ERRCODE=NEW.title, MESSAGE='rejected edit', SCHEMA='app', TABLE='note', CONSTRAINT='note_confirmed';
@@ -127,7 +147,8 @@ func TestRollback(t *testing.T) {
 		t.Fatal("could not prepare rollback cases")
 	}
 	defer func() {
-		if _, err := observer.Exec(ctx, `DROP TRIGGER reject_update ON app.note; DROP TRIGGER reject_commit ON app.note; DROP FUNCTION app.reject_rename()`); err != nil {
+		if _, err := observer.Exec(ctx, `DROP TRIGGER reject_update ON app.note; DROP TRIGGER reject_commit ON app.note; DROP FUNCTION app.reject_rename();
+ DROP TRIGGER check_settings ON app.edit; DROP FUNCTION app.require_edit_settings()`); err != nil {
 			t.Error("could not remove rollback fixtures")
 		}
 	}()
@@ -177,7 +198,7 @@ func TestRollback(t *testing.T) {
 			if caught != wantPanic || got != (EditResult{}) || !errors.Is(failure, tc.want) {
 				t.Fatalf("unexpected outcome %s, panic=%t, provisional result=%t", outcome(failure), caught != nil, got != (EditResult{}))
 			}
-			if strings.Join(trace.commands, " ") != "BEGIN INSERT UPDATE "+tc.end || trace.state != tc.state {
+			if strings.Join(trace.commands, " ") != "BEGIN SET INSERT UPDATE "+tc.end || trace.state != tc.state {
 				t.Fatal("unexpected transaction sequence or server error")
 			}
 			if tc.end == "ROLLBACK" && !trace.bounded || tc.end != "COMMIT" && !trace.rolledBack {
@@ -193,26 +214,30 @@ func TestRollback(t *testing.T) {
 			trace = renameTrace{}
 			got, failure = notes.Rename(ctx, edit)
 			if failure != nil || got != (EditResult{Revision: 2, Changed: true}) || trace.pid != pid ||
-				strings.Join(trace.commands, " ") != "BEGIN INSERT UPDATE COMMIT" {
+				strings.Join(trace.commands, " ") != "BEGIN SET INSERT UPDATE COMMIT" {
 				t.Fatal("expected one successful write on the same connection")
 			}
 			if tc.name == "cancel" {
 				trace = renameTrace{disconnect: true}
 				got, failure = notes.Rename(ctx, edit)
 				if failure != nil || got != (EditResult{Revision: 2}) || !trace.bounded || trace.rolledBack ||
-					strings.Join(trace.commands, " ") != "BEGIN INSERT SELECT ROLLBACK" || pool.Ping(ctx) != nil {
+					strings.Join(trace.commands, " ") != "BEGIN SET INSERT SELECT ROLLBACK" || pool.Ping(ctx) != nil {
 					t.Fatal("cleanup failure changed the replay outcome or exhausted the pool")
 				}
 				trace = renameTrace{}
 				got, failure = notes.Rename(ctx, edit)
 				if failure != nil || got != (EditResult{Revision: 2}) || trace.pid == pid || !trace.rolledBack ||
-					strings.Join(trace.commands, " ") != "BEGIN INSERT SELECT ROLLBACK" {
+					strings.Join(trace.commands, " ") != "BEGIN SET INSERT SELECT ROLLBACK" {
 					t.Fatal("expected a replay on a replacement connection")
 				}
 			}
 			if err := observer.QueryRow(ctx, `SELECT title='after' AND revision=2 AND (SELECT count(*)=1 FROM app.edit WHERE space_id=1 AND note_id=$1)
     FROM app.note WHERE space_id=1 AND id=$1`, id).Scan(&ok); err != nil || !ok {
 				t.Fatal("expected exactly one durable change")
+			}
+			if err := pool.QueryRow(ctx, `SELECT current_setting('transaction_isolation')='repeatable read'
+ AND current_setting('lock_timeout')='75ms' AND current_setting('statement_timeout')='250ms'`).Scan(&ok); err != nil || !ok {
+				t.Fatal("write settings escaped the transaction")
 			}
 		})
 	}

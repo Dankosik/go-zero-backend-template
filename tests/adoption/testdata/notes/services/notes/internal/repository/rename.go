@@ -30,10 +30,10 @@ type EditResult struct {
 }
 
 func (n Notes) Rename(parent context.Context, edit Edit) (EditResult, error) {
-	op, cancel := operationContext(parent)
+	op, cancel := operationContext(parent, 1350*time.Millisecond)
 	defer cancel()
 	end, _ := op.Deadline()
-	work, stop := context.WithDeadline(op, end.Add(-75*time.Millisecond))
+	work, stop := context.WithDeadline(op, end.Add(-550*time.Millisecond))
 	defer stop()
 	conn, err := n.acquire(work)
 	if err != nil {
@@ -83,6 +83,9 @@ func (n Notes) rollback(parent context.Context, tx pgx.Tx) {
 }
 
 func save(ctx context.Context, tx pgx.Tx, spaceID int64, edit Edit) (EditResult, error) {
+	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout='650ms'; SET LOCAL statement_timeout='750ms'`); err != nil {
+		return EditResult{}, commandFailure(ctx, err)
+	}
 	op := pgtype.UUID{Bytes: edit.Op, Valid: true}
 	tag, err := tx.Exec(ctx, `INSERT INTO app.edit (space_id, actor, op, note_id, expected, title)
 		VALUES ($1, $2, $3, $4, $5, $6)

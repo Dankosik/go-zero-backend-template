@@ -47,8 +47,8 @@ func (n Notes) Check(ctx context.Context) error {
 	return err
 }
 
-func operationContext(parent context.Context) (context.Context, context.CancelFunc) {
-	deadline := time.Now().Add(450 * time.Millisecond)
+func operationContext(parent context.Context, maximum time.Duration) (context.Context, context.CancelFunc) {
+	deadline := time.Now().Add(maximum)
 	if limit, ok := parent.Deadline(); ok && limit.Add(-local.CallerReserve).Before(deadline) {
 		deadline = limit.Add(-local.CallerReserve)
 	}
@@ -78,7 +78,7 @@ func (n Notes) acquire(ctx context.Context) (*pgxpool.Conn, error) {
 }
 
 func (n Notes) Get(parent context.Context, id int64) (Note, error) {
-	ctx, cancel := operationContext(parent)
+	ctx, cancel := operationContext(parent, 450*time.Millisecond)
 	defer cancel()
 	conn, err := n.acquire(ctx)
 	if err != nil {
