@@ -1,7 +1,6 @@
 package event
 
 import (
-	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -13,8 +12,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
-	"go.opentelemetry.io/otel/propagation"
-	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -134,7 +131,7 @@ func Parse(m Message) (Identity, error) {
 			return Identity{}, ErrInvalid
 		}
 	}
-	if v, ok := h["traceparent"]; ok && !validTraceparent(v) {
+	if v, ok := h["traceparent"]; ok && !parseTraceparent(v).IsValid() {
 		return Identity{}, ErrInvalid
 	}
 	return Identity{
@@ -173,18 +170,10 @@ func ExtractID(m Message) string {
 
 func (m Message) Traceparent() string {
 	s := single(m.Header, "traceparent")
-	if !validTraceparent(s) {
+	if !parseTraceparent(s).IsValid() {
 		return ""
 	}
 	return s
-}
-
-func validTraceparent(s string) bool {
-	if len(s) != 55 || !strings.HasPrefix(s, "00-") {
-		return false
-	}
-	ctx := propagation.TraceContext{}.Extract(context.Background(), propagation.MapCarrier{"traceparent": s})
-	return trace.SpanContextFromContext(ctx).IsValid()
 }
 
 func single(h map[string][]string, key string) string {

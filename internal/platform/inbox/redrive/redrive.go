@@ -47,6 +47,11 @@ func Run(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler) (Report
 		if err != nil {
 			return err
 		}
+		err = tx.QueryRow(ctx, `SELECT count(*),coalesce(min(budget),0) FROM app.inbox_recovery
+			WHERE quarantine_id=$1 AND action='redrive' AND result<>'refused'`, a.CaseID).Scan(&report.Starts, &report.Budget)
+		if err != nil {
+			return err
+		}
 		result, err := report.decide(ctx, tx, a, h)
 		if err != nil {
 			return err
@@ -136,11 +141,6 @@ func lock(ctx context.Context, tx pgx.Tx, a Approval) (Report, error) {
 	err := tx.QueryRow(ctx, `SELECT resolution_state, failure_code, coalesce(event_id::text,''), coalesce(redrive_id::text,'')
 		FROM app.inbox_quarantine WHERE quarantine_id=$1 AND logical_consumer=$2 FOR UPDATE`, a.CaseID, a.Consumer).
 		Scan(&r.State, &r.Failure, &r.EventID, &r.AttemptID)
-	if err != nil {
-		return Report{}, err
-	}
-	err = tx.QueryRow(ctx, `SELECT count(*),coalesce(min(budget),0) FROM app.inbox_recovery
-		WHERE quarantine_id=$1 AND action='redrive' AND result<>'refused'`, a.CaseID).Scan(&r.Starts, &r.Budget)
 	return r, err
 }
 

@@ -2,6 +2,7 @@ package event
 
 import (
 	"context"
+	"strings"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
@@ -14,14 +15,22 @@ func Traceparent(ctx context.Context) string {
 	return carrier["traceparent"]
 }
 
+func parseTraceparent(s string) trace.SpanContext {
+	if len(s) != 55 || !strings.HasPrefix(s, "00-") {
+		return trace.SpanContext{}
+	}
+	ctx := propagation.TraceContext{}.Extract(context.Background(), propagation.MapCarrier{"traceparent": s})
+	return trace.SpanContextFromContext(ctx)
+}
+
 func StartAttempt(ctx context.Context, name, parent string, retry bool) (context.Context, trace.Span) {
 	tracer := otel.Tracer("messaging")
-	if !validTraceparent(parent) {
+	remote := parseTraceparent(parent)
+	if !remote.IsValid() {
 		return tracer.Start(ctx, name, trace.WithNewRoot())
 	}
-	remote := propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{"traceparent": parent})
 	if !retry {
-		return tracer.Start(remote, name)
+		return tracer.Start(trace.ContextWithRemoteSpanContext(ctx, remote), name)
 	}
-	return tracer.Start(ctx, name, trace.WithNewRoot(), trace.WithLinks(trace.LinkFromContext(remote)))
+	return tracer.Start(ctx, name, trace.WithNewRoot(), trace.WithLinks(trace.Link{SpanContext: remote}))
 }

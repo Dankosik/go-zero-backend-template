@@ -1,7 +1,9 @@
 package event
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -21,14 +23,20 @@ func TestAttemptCorrelation(t *testing.T) {
 	http, request := provider.Tracer("api").Start(t.Context(), "create")
 	request.End()
 	parent := Traceparent(http)
-	send, first := StartAttempt(t.Context(), "publish", parent, false)
+	deadline := time.Now().Add(time.Minute)
+	ctx, cancel := context.WithDeadline(t.Context(), deadline)
+	send, first := StartAttempt(ctx, "publish", parent, false)
 	first.End()
 	_, delivery := StartAttempt(t.Context(), "receive", Traceparent(send), false)
 	delivery.End()
 	_, retry := StartAttempt(send, "retry", parent, true)
 	retry.End()
-	_, invalid := StartAttempt(send, "invalid", "invalid", false)
+	_, invalid := StartAttempt(send, "invalid", "00-00000000000000000000000000000000-ab426f9f223a4044-01", false)
 	invalid.End()
+	cancel()
+	if got, ok := send.Deadline(); !ok || !got.Equal(deadline) || send.Err() != context.Canceled {
+		t.Fatal("remote parent lost the caller's deadline or cancellation")
+	}
 
 	spans := recorder.Ended()
 	if len(spans) != 5 {

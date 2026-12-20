@@ -97,6 +97,7 @@ func TestBinaryProfile(t *testing.T) {
 		{"ce-time", []string{"2026-12-20T23:02:03,123456Z"}, event.ErrInvalid},
 		{"ce-time", []string{"2026-12-20T23:02:03.123456+00:00"}, event.ErrInvalid},
 		{"traceparent", []string{"00-00000000000000000000000000000000-ab426f9f223a4044-01"}, event.ErrInvalid},
+		{"traceparent", []string{"01-f0c9980aca0b4915bf7dccba125d65b2-ab426f9f223a4044-01"}, event.ErrInvalid},
 		{"traceparent", []string{"00-f0c9980aca0b4915bf7dccba125d65b2-ab426f9f223a4044-01-"}, event.ErrInvalid},
 	} {
 		m := message
