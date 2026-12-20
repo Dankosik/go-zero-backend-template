@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"go/token"
+	"maps"
 	"os"
 	"regexp"
+	"slices"
+	"strings"
 )
 
 type Service struct {
@@ -34,6 +37,42 @@ func (s Service) Validate() error {
 		return errors.New("only APIs can select a distinct RPC peer")
 	}
 	return nil
+}
+
+type Owners map[string]bool
+
+func (owners Owners) Observe(parts []string, regular bool) {
+	if len(parts) < 3 {
+		return
+	}
+	command := parts[0] == "services" && parts[2] == "cmd"
+	if !command && slices.Contains(parts, "testdata") {
+		return
+	}
+	last := parts[len(parts)-1]
+	var name string
+	switch {
+	case parts[0] == "services" && (command || strings.EqualFold(parts[2], "service.profile") || parts[2] == "smoke" || parts[2] == "migrations" || strings.HasSuffix(last, ".go")):
+		name = parts[1]
+	case parts[0] == "api" && parts[1] == "http" && strings.HasSuffix(last, ".api"):
+		name = strings.TrimSuffix(strings.Join(parts[2:], "/"), ".api")
+	case parts[0] == "api" && parts[1] == "proto" && strings.HasSuffix(last, ".proto"):
+		name = parts[2]
+	default:
+		return
+	}
+	present := regular && len(parts) == 3 && parts[0] == "services" && parts[2] == "service.profile"
+	owners[name] = owners[name] || present
+}
+
+func (owners Owners) Names() ([]string, error) {
+	names := slices.Sorted(maps.Keys(owners))
+	for _, name := range names {
+		if !owners[name] {
+			return nil, fmt.Errorf("services/%s/service.profile: missing profile", name)
+		}
+	}
+	return names, nil
 }
 
 func Load(name string) (Service, []byte, error) {

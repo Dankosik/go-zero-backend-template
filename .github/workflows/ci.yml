@@ -38,12 +38,13 @@ env:
   GOMAXPROCS: "4"
 jobs:
   nightly:
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.parallel)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       base: ${{ steps.baseline.outputs.base }}
       unchanged: ${{ steps.baseline.outputs.unchanged }}
+      mode: ${{ steps.distribution.outputs.mode }}
     steps:
       - name: Find the last verified main revision
         id: baseline
@@ -68,11 +69,54 @@ jobs:
             echo "unchanged=true" >> "$GITHUB_OUTPUT"
             echo "Full verification already passed on $base." >> "$GITHUB_STEP_SUMMARY"
           fi
+        if: github.event_name == 'schedule'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+        if: github.event_name == 'workflow_dispatch' && inputs.parallel
+      - name: Check the requested distribution
+        id: distribution
+        if: github.event_name == 'workflow_dispatch' && inputs.parallel
+        run: |-
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mode=$(cat dev/policy/mode)
+          case "$mode" in
+            template)
+              test ! -e .foundation.json
+              test ! -e .foundation-files.json
+              test -f dev/product.sh
+              ;;
+            product)
+              jq -e '.source_commit | test("^[0-9a-f]{40}$")' .foundation.json >/dev/null
+              jq -e '.version == 1 and .profile == "product"' .foundation-files.json >/dev/null
+              test ! -e dev/product.sh
+              ;;
+            *) exit 1 ;;
+          esac
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
   verify:
     name: ${{ matrix.part == 'product' && 'isolated-product' || github.event_name == 'schedule' && 'nightly-verification' || github.event_name == 'workflow_dispatch' && 'manual-verification' || github.event_name == 'push' && 'main-integrity' || github.event_name == 'pull_request' && github.base_ref != 'main' && 'branch-verification' || 'repository-required' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
+      - name: Check the preparation result
+        env:
+          PREPARED: ${{ needs.nightly.result }}
+          PARALLEL_REQUEST: ${{ github.event_name == 'workflow_dispatch' && inputs.parallel }}
+          MODE: ${{ needs.nightly.outputs.mode }}
+          PART: ${{ matrix.part }}
+        run: |-
+          set -euo pipefail
+          if [[ $GITHUB_EVENT_NAME == schedule ]]; then
+            [[ $PREPARED == success && $NIGHTLY_BASE =~ ^[0-9a-f]{40}$ && $PART == serial ]]
+          elif [[ $PARALLEL_REQUEST == true ]]; then
+            [[ $PREPARED == success ]]
+            case "$MODE:$PART" in template:template|template:product|product:serial) ;; *) exit 1 ;; esac
+          else
+            [[ $PREPARED == skipped && $PART == serial ]]
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -81,41 +125,52 @@ jobs:
         id: plan
         shell: bash
         run: |-
-          profile=$(python3 -IB dev/verify.py profile)
+          set -euo pipefail
+          mode=$(cat dev/policy/mode)
+          if [[ $mode == product ]]; then
+            profile=full
+            if [[ $GITHUB_EVENT_NAME == push ]]; then profile=integrity; fi
+          else
+            profile=$(python3 -IB dev/verify.py profile)
+          fi
+          [[ -z $PLANNED_MODE || $mode == "$PLANNED_MODE" ]]
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "profile=$profile" >> "$GITHUB_OUTPUT"
         if: needs.nightly.outputs.unchanged != 'true'
+        env:
+          PLANNED_MODE: ${{ needs.nightly.outputs.mode }}
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
         with:
           version: 2026.12.9
           sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
           cache: false
-          install_args: ${{ (steps.plan.outputs.profile == 'docs' || steps.plan.outputs.profile == 'integrity') && '--locked gitleaks jq' || '--locked' }}
+          install_args: ${{ steps.plan.outputs.profile == 'docs' && '--locked gitleaks jq lychee' || steps.plan.outputs.profile == 'integrity' && steps.plan.outputs.mode == 'template' && '--locked gitleaks jq' || '--locked' }}
       - name: Restore public Go downloads
         id: modules
-        if: matrix.part != 'product' && steps.plan.outputs.profile != '' && steps.plan.outputs.profile != 'integrity' && steps.plan.outputs.profile != 'docs' && hashFiles('dev/product.sh') != ''
+        if: matrix.part != 'product' && steps.plan.outputs.profile != '' && steps.plan.outputs.profile != 'integrity' && steps.plan.outputs.profile != 'docs' && steps.plan.outputs.mode == 'template'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go-proxy
-          key: public-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'dev/tools/goctl/*.in', 'dev/tools.sh', 'mise.lock') }}
+          key: public-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'dev/tools/go.mod', 'dev/tools/go.sum', 'dev/tools.sh', 'mise.lock') }}
       - name: Use cached archives through Go checksum verification
         if: steps.modules.outputs.cache-hit == 'true'
         run: echo "GOPROXY=file://$HOME/go-proxy,https://proxy.golang.org,direct" >> "$GITHUB_ENV"
       - name: Restore compiler cache for the template
         id: compiler
-        if: matrix.part != 'product' && steps.plan.outputs.profile != '' && steps.plan.outputs.profile != 'integrity' && steps.plan.outputs.profile != 'docs' && hashFiles('dev/product.sh') != ''
+        if: matrix.part != 'product' && steps.plan.outputs.profile != '' && steps.plan.outputs.profile != 'integrity' && steps.plan.outputs.profile != 'docs' && steps.plan.outputs.mode == 'template'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
-          key: ${{ steps.plan.outputs.profile == 'service' && 'go-plain-v1' || 'go-build-v1' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'dev/tools/goctl/*.in', 'dev/tools.sh', 'mise.lock') }}
+          key: ${{ steps.plan.outputs.profile == 'service' && 'go-service-v1' || 'go-build-v1' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'dev/tools/go.mod', 'dev/tools/go.sum', 'dev/tools.sh', 'mise.lock') }}
       - name: Measure restored cache sizes
-        if: matrix.part != 'product' && steps.plan.outputs.profile != '' && steps.plan.outputs.profile != 'integrity' && steps.plan.outputs.profile != 'docs' && hashFiles('dev/product.sh') != ''
+        if: matrix.part != 'product' && steps.plan.outputs.profile != '' && steps.plan.outputs.profile != 'integrity' && steps.plan.outputs.profile != 'docs' && steps.plan.outputs.mode == 'template'
         run: |-
           for dir in "$HOME/go-proxy" "$(go env GOCACHE)"; do
             if [[ -d "$dir" ]]; then du -sh "$dir"; fi
           done
       - name: Look up per-target BuildKit layers
         id: layers
-        if: ((github.event_name == 'pull_request' || github.event_name == 'merge_group') && (contains(steps.plan.outputs.profile, 'images') || contains(steps.plan.outputs.profile, 'runtime')) && hashFiles('dev/product.sh') != '') || (matrix.part != 'product' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected && steps.plan.outputs.profile == 'full' && hashFiles('dev/product.sh') != '')
+        if: ((github.event_name == 'pull_request' || github.event_name == 'merge_group') && steps.plan.outputs.profile == 'images' && steps.plan.outputs.mode == 'template') || (matrix.part == 'serial' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected && steps.plan.outputs.profile == 'full' && steps.plan.outputs.mode == 'template')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bake-cache
@@ -123,14 +178,15 @@ jobs:
           restore-keys: docker-ci-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build/images.lock.json', 'mise.lock', 'go.mod', 'go.sum') }}-
           lookup-only: ${{ steps.plan.outputs.profile == 'full' }}
       - name: Verify the selected profile
-        if: needs.nightly.outputs.unchanged != 'true' && (matrix.part != 'product' || hashFiles('dev/product.sh') != '')
+        if: needs.nightly.outputs.unchanged != 'true' && steps.plan.outcome == 'success'
         env:
           CI_PROFILE: ${{ steps.plan.outputs.profile }}
-          CI_PART: ${{ hashFiles('dev/product.sh') != '' && matrix.part || 'serial' }}
+          CI_PART: ${{ matrix.part }}
           GH_TOKEN: ${{ matrix.part == 'template' && github.token || '' }}
           REPO_LAYER_IMPORT: ${{ steps.plan.outputs.profile != 'full' && steps.layers.outputs.cache-matched-key && format('{0}/bake-cache', runner.temp) || '' }}
           REPO_LAYER_EXPORT: ${{ steps.plan.outputs.profile == 'full' && steps.layers.outputs.cache-primary-key && steps.layers.outputs.cache-hit != 'true' && format('{0}/bake-cache', runner.temp) || '' }}
         run: bash dev/ci.sh hosted
+        id: check
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: product-${{ github.run_id }}-${{ github.run_attempt }}
@@ -139,8 +195,9 @@ jobs:
             out/reports/product.json
           if-no-files-found: error
           retention-days: 1
-        if: matrix.part == 'product' && steps.plan.outputs.profile == 'full' && hashFiles('dev/product.sh') != ''
+        if: matrix.part == 'product' && steps.check.outcome == 'success' && steps.plan.outputs.profile == 'full'
         name: Publish scanned product receipt
+        id: receipt
       - name: Refresh advisories on unchanged main
         if: matrix.part != 'product' && needs.nightly.outputs.unchanged == 'true' && github.event.schedule == '34 3 * * 2'
         run: |-
@@ -148,44 +205,69 @@ jobs:
           just audit-tools
           just security
           python3 -IB dev/security.py reports "$PWD/out/reports"
+        id: audit
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: checks-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ steps.audit.outcome == 'success' && 'audit' || 'checks' }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |-
             out/reports/*.json
             out/reports/images/*/*/*.json
             out/reports/images/*/*/context.sha256
           if-no-files-found: error
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 30 }}
-        if: matrix.part != 'product' && (steps.plan.outputs.profile == 'full' || (needs.nightly.outputs.unchanged == 'true' && github.event.schedule == '34 3 * * 2'))
+        if: matrix.part != 'product' && ((steps.check.outcome == 'success' && steps.plan.outputs.profile == 'full') || steps.audit.outcome == 'success')
+        id: report
+      - name: Confirm required results before caching
+        env:
+          PART: ${{ matrix.part }}
+          UNCHANGED: ${{ needs.nightly.outputs.unchanged }}
+          PLAN: ${{ steps.plan.outcome }}
+          PROFILE: ${{ steps.plan.outputs.profile }}
+          CHECK: ${{ steps.check.outcome }}
+          AUDIT: ${{ steps.audit.outcome }}
+          RECEIPT: ${{ steps.receipt.outcome }}
+          REPORT: ${{ steps.report.outcome }}
+        run: |-
+          set -euo pipefail
+          if [[ $UNCHANGED == true ]]; then
+            [[ $PART == serial && $AUDIT == success && $REPORT == success ]]
+          else
+            [[ $PLAN == success && -n $PROFILE && $CHECK == success ]]
+            case "$PART" in
+              product) [[ $PROFILE == full && $RECEIPT == success ]] ;;
+              template) [[ $PROFILE == full && $REPORT == success ]] ;;
+              serial) [[ $PROFILE != full || $REPORT == success ]] ;;
+              *) exit 1 ;;
+            esac
+          fi
       - name: Prepare public module and tool downloads
-        if: matrix.part != 'product' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected && steps.plan.outputs.profile == 'full' && steps.modules.outputs.cache-primary-key && !steps.modules.outputs.cache-matched-key
+        if: matrix.part == 'serial' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected && steps.plan.outputs.profile == 'full' && steps.plan.outputs.mode == 'template' && steps.modules.outputs.cache-primary-key && !steps.modules.outputs.cache-matched-key
         run: |-
           cp -R "$(go env GOMODCACHE)/cache/download" "$HOME/go-proxy"
           du -sh "$HOME/go-proxy" "$(go env GOCACHE)"
       - name: Save verified downloads on protected main
-        if: matrix.part != 'product' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected && steps.plan.outputs.profile == 'full' && steps.modules.outputs.cache-primary-key && !steps.modules.outputs.cache-matched-key
+        if: matrix.part == 'serial' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected && steps.plan.outputs.profile == 'full' && steps.plan.outputs.mode == 'template' && steps.modules.outputs.cache-primary-key && !steps.modules.outputs.cache-matched-key
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go-proxy
           key: ${{ steps.modules.outputs.cache-primary-key }}
       - name: Save compiler cache on verified protected main
-        if: matrix.part != 'product' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected && steps.plan.outputs.profile == 'full' && steps.modules.outputs.cache-primary-key && !steps.compiler.outputs.cache-matched-key
+        if: matrix.part == 'serial' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected && steps.plan.outputs.profile == 'full' && steps.plan.outputs.mode == 'template' && steps.modules.outputs.cache-primary-key && !steps.compiler.outputs.cache-matched-key
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
           key: ${{ steps.compiler.outputs.cache-primary-key }}
       - name: Save BuildKit layers on verified protected main
-        if: matrix.part != 'product' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected && steps.plan.outputs.profile == 'full' && hashFiles('dev/product.sh') != '' && steps.layers.outputs.cache-primary-key && steps.layers.outputs.cache-hit != 'true'
+        if: matrix.part == 'serial' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected && steps.plan.outputs.profile == 'full' && steps.plan.outputs.mode == 'template' && steps.layers.outputs.cache-primary-key && steps.layers.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bake-cache
           key: ${{ steps.layers.outputs.cache-primary-key }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
-        part: ${{ fromJSON(((github.event_name == 'schedule' && needs.nightly.outputs.unchanged != 'true') || (github.event_name == 'workflow_dispatch' && inputs.parallel)) && '["template","product"]' || '["serial"]') }}
+        part: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.parallel && needs.nightly.outputs.mode == 'template' && '["template","product"]' || '["serial"]') }}
     needs: nightly
-    if: '!cancelled() && (github.event_name != ''schedule'' || (needs.nightly.result == ''success'' && (needs.nightly.outputs.unchanged != ''true'' || github.event.schedule == ''34 3 * * 2'')))'
+    if: '!cancelled() && (needs.nightly.outputs.unchanged != ''true'' || github.event.schedule == ''34 3 * * 2'')'
     env:
       NIGHTLY_BASE: ${{ needs.nightly.outputs.base }}
