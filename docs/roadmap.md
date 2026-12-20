@@ -36,3 +36,5 @@ Generation and tests begin with the first slice. Later stages broaden coverage. 
 Consider a local OIDC example, broader Saga workflows, alternative deployment profiles, Kubernetes manifests, CDC and versioned shared libraries only when actual consumers justify them. The [pattern catalog](patterns/README.md) records the remaining options.
 
 The [technology decision register](technology.md) selects binary Protobuf events with CloudEvents attributes, independent delivery with explicit gap handling and an adjacent-release upgrade window. Adopters own recovery objectives, provider trust, release registry and any stronger ordering requirements. Verify each contract before release.
+
+<!-- load-test mixed marker -->
