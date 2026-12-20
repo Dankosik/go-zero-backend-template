@@ -92,30 +92,36 @@ func TestGeneratorToolRequirements(t *testing.T) {
 	missing("goctl", "add-service", "solo", "api")
 	only()
 	missing("go", "add-service", "batch", "worker")
-	only("go", "goctl", "sh", "cp")
+	api := []string{"go", "goctl", "sh", "cp"}
+	only(api...)
 	run(t, product, generator, "verify-tools", "--api")
 	run(t, product, generator, "add-service", "solo", "api")
 	run(t, product, generator, "generate")
 	run(t, product, generator, "check")
-	missing("buf", "verify-tools")
 	t.Setenv("PATH", full)
 	run(t, reference, generator, "add-service", "pulse", "worker")
 	run(t, reference, generator, "add-service", "solo", "api")
 	if !maps.Equal(snapshot(t, product), snapshot(t, reference)) {
 		t.Fatal("worker and API outputs differ with the full generator set")
 	}
-	tools := []string{"go", "goctl", "sh", "cp"}
-	for _, tool := range []string{"buf", "protoc", "protoc-gen-go", "protoc-gen-go-grpc"} {
-		only(tools...)
+	rpc := []string{"buf", "protoc", "protoc-gen-go", "protoc-gen-go-grpc"}
+	for i, tool := range rpc {
+		only(slices.Concat(api, rpc[:i], rpc[i+1:])...)
+		missing(tool, "verify-tools")
 		missing(tool, "add-service", "maths", "rpc")
-		tools = append(tools, tool)
 	}
 	t.Setenv("PATH", full)
 	run(t, product, generator, "add-service", "maths", "rpc")
-	only("go", "goctl", "sh", "cp")
+	only(api...)
 	missing("buf", "add-service", "calc", "api", "--rpc-client=maths")
-	only("go", "goctl", "sh", "cp", "buf")
+	only(append(api, "buf")...)
 	run(t, product, generator, "add-service", "calc", "api", "--rpc-client=maths")
+	only(append(api, "buf", "protoc-gen-go", "protoc-gen-go-grpc")...)
+	missing("protoc", "generate")
+	missing("protoc", "check")
+	if err := os.Remove(filepath.Join(product, "api/http/calc.api")); err != nil {
+		t.Fatal(err)
+	}
 	missing("protoc", "generate")
 	missing("protoc", "check")
 }

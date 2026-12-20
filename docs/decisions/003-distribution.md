@@ -14,7 +14,7 @@ Isolated verification uses a private home and stops mise configuration discovery
 
 Risk acceptance belongs to the product team. A shared tool manifest can have the same digest in both repositories, so copying an exception could accept a finding without product approval. Initialize new products with an empty, product-owned [exception policy](../../dev/templates/product-security.md#risk-acceptance) and record its delivered hash in `.foundation-files.json`. Changes to the exporter affect future exports only.
 
-Export uses Go and Git. Scope local generation to the tools each operation uses. Workers need Go, APIs add the checked goctl build, peer selection adds Buf and RPC generation requires the full set. Check the combined requirements before rendering and retain full validation for repository verification. If a generator starts using an unchecked tool, temporarily restore full validation before generation. Keep diagnostics separate from installation and restrict `doctor` to core, image and release.
+Export uses Go and Git. Scope local generation to the tools each operation uses. Workers need Go, including the worker generated for a shared image check. APIs add the checked goctl build, peer selection adds Buf and RPC generation requires the full set. Check the combined requirements before rendering and retain full validation for repository verification. If a generator starts using an unchecked tool, temporarily restore full validation before generation. Keep diagnostics separate from installation and restrict `doctor` to core, image and release.
 
 ## Distribution trade-offs
 

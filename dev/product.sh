@@ -63,7 +63,6 @@ focused() {
     if selected worker; then consumer=both; fi
     step consumer bash dev/product.sh "$report" "$consumer"
   elif selected worker; then
-    if ! selected contracts; then step tools just tools; fi
     step worker prepare_worker
     worker="$scratch/links"
   fi
