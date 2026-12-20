@@ -44,8 +44,7 @@ The attempt lock is `out/.checking`. On abrupt interruption, confirm there is no
 
 ## Evidence boundaries
 
-Run `python3 -IB tests/verification/test_smoke.py` to exercise the batch result filter with real Go test events. A command named `isolated` must produce one nested probe. The filter rejects a passing parent with an omitted child or a missing planned group. This fixture checks event handling. Container behavior requires the image checks.
-
+Run `python3 -IB tests/verification/test_smoke.py` to exercise the batch result filter with real Go test events. Each planned command, including a command named `isolated`, must run once with one nested probe. Reject an omitted child, a missing group and a second run even when Go renames it `isolated#01`. This fixture checks event handling. Container behavior requires the image checks.
 
 Full template verification checks changed handwritten service, platform and generator packages for active inputs before the ordinary build. Repeat an inactive platform change alone and with a workflow edit. Both must fail. Batch container tests must finish one isolated run per planned ID. A passing parent, duplicate run or omitted target cannot stand in for the plan. Exact interactive teardown can run without an inventory.
 

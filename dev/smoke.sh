@@ -14,18 +14,18 @@ if [[ $1 == up || $1 == smoke ]]; then
 fi
 expected=null
 if [[ $1 == runtime || $1 == verify ]]; then
-    expected=$(jq -ce '[.targets[].id | "TestContainers/" + . + "/isolated"] | sort | select(length > 0)' "$2/plan.json")
+    expected=$(jq -ce '[.targets[].id | "TestContainers/" + . | ., . + "/isolated"] | sort | select(length > 0)' "$2/plan.json")
 fi
 go test -tags smoke -count=1 -timeout 30m -json -run '^TestContainers$' ./dev/internal/probe |
     tee "$events" | jq --unbuffered -jr 'select(.Action == "output" or .Action == "build-output") | .Output'
 jq -se --argjson expected "$expected" --arg action "$1" '
     [.[] | select(.Test and (.Action == "run" or .Action == "pass"))] as $cases |
     [$cases[] | select(.Action == "run") | .Test] as $runs |
-    [$runs[] | select(test("^TestContainers/[^/]+/[^/]+/isolated$"))] as $groups |
     $runs[0] == "TestContainers"
     and ($cases | group_by(.Test) | all(.[]; map(.Action) == ["run","pass"]))
-    and (if $expected != null then ($groups | sort) == $expected
-         elif $action == "smoke" then ($groups | length) == 1
+    and (if $expected != null then ($runs[1:] | sort) == $expected
+         elif $action == "smoke" then ($runs | length) == 3 and ($runs[1] | test("^TestContainers/[^/]+/[^/]+$"))
+              and $runs[2] == ($runs[1] + "/isolated")
          elif $action == "down" then true
          else ($runs | length) > 1 end)
     and [.[] | select(.Test == null) | .Action | select(. == "start" or . == "pass")] == ["start","pass"]

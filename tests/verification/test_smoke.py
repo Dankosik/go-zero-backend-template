@@ -11,12 +11,17 @@ PROBE = """package probe_test
 
 import (
 	"os"
+	"strconv"
 	"testing"
 )
 
 func TestContainers(t *testing.T) {
 	t.Run("orders/isolated", func(t *testing.T) {
-		if os.Getenv("OMIT_PROBE") == "" {
+		count, err := strconv.Atoi(os.Getenv("PROBE_COUNT"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range count {
 			t.Run("isolated", func(t *testing.T) {})
 		}
 	})
@@ -32,16 +37,22 @@ class BatchResults(unittest.TestCase):
             pkg = root / "dev/internal/probe"
             pkg.mkdir(parents=True)
             (pkg / "probe_test.go").write_text(PROBE)
-            for omit, ids in (("", ["orders/isolated"]), ("yes", ["orders/isolated"]),
-                              ("", ["orders/isolated", "other/other"])):
-                with self.subTest(omit=omit, ids=ids):
+            for action, count, ids in (("runtime", 1, ["orders/isolated"]),
+                                       ("verify", 1, ["orders/isolated"]),
+                                       ("runtime", 0, ["orders/isolated"]),
+                                       ("runtime", 1, ["orders/isolated", "other/other"]),
+                                       ("runtime", 2, ["orders/isolated"]),
+                                       ("verify", 2, ["orders/isolated"])):
+                with self.subTest(action=action, count=count, ids=ids):
                     plan = {"targets": [{"id": name} for name in ids]}
                     (root / "plan.json").write_text(json.dumps(plan))
-                    result = subprocess.run(["bash", DRIVER, "runtime", root], cwd=root,
-                                            env=os.environ | {"GOWORK": "off", "OMIT_PROBE": omit},
+                    result = subprocess.run(["bash", DRIVER, action, root], cwd=root,
+                                            env=os.environ | {"GOWORK": "off", "PROBE_COUNT": str(count)},
                                             capture_output=True, text=True)
                     self.assertIn("--- PASS: TestContainers ", result.stdout)
-                    if omit or len(ids) != 1:
+                    if count == 2:
+                        self.assertIn("--- PASS: TestContainers/orders/isolated/isolated#01 ", result.stdout)
+                    if count != 1 or len(ids) != 1:
                         self.assertNotEqual(result.returncode, 0)
                         self.assertIn("TestContainers outcome", result.stderr)
                     else:
