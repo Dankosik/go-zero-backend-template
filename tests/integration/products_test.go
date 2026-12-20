@@ -48,8 +48,9 @@ func (l *lab) checkExport(t *testing.T, c composition) {
 	}
 	for path, included := range map[string]bool{
 		"dev/postgres.just": c.Postgres, "dev/migrations.py": c.Postgres, "dev/migrate/main.go": c.Postgres, "dev/migrate/history.go": c.Postgres,
+		"dev/migrate/main_test.go": c.Postgres, "dev/migrate/manifest.go": c.Postgres, "internal/platform/postgres/pool_test.go": c.Postgres,
 		"deploy/postgres.sql": c.Postgres, "internal/platform/postgres/pool.go": c.Postgres,
-		"internal/platform/redis/client.go": c.Cache, "deploy/valkey.conf": c.Cache,
+		"internal/platform/redis/client.go": c.Cache, "internal/platform/redis/client_test.go": c.Cache, "deploy/valkey.conf": c.Cache,
 		"dev/generator/project.go": false, "dev/templates/product.md": false, "dev/template.just": false, "dev/product.sh": false,
 		"dev/generator/commands.go": true, "dev/repo/main.go": true, "go.mod": true, "go.sum": true,
 	} {
@@ -198,7 +199,11 @@ func (l *lab) checkCommands(t *testing.T, c composition) {
 		}
 	}
 	run(t, l.product, "go", "build", "-mod=readonly", "./...")
-	run(t, l.product, "go", "test", "-count=1", "-mod=readonly", "./internal/platform/...", "./services/...")
+	args := []string{"go", "test", "-count=1", "-mod=readonly", "./internal/platform/...", "./services/..."}
+	if c.Postgres {
+		args = append(args, "./dev/migrate")
+	}
+	run(t, l.product, args...)
 }
 
 func (l *lab) solo(t *testing.T) {
@@ -233,7 +238,18 @@ func TestProducts(t *testing.T) {
 		cache := l.startCache(t)
 		app := l.serve(t)
 		l.probe(t, "TestCacheOnly")
-		stop(t, app)
+		var hits int
+		for line := range strings.Lines(stop(t, app)) {
+			var event struct {
+				Outcome string `json:"outcome"`
+			}
+			if json.Unmarshal([]byte(line), &event) == nil && event.Outcome == "cache_hit" {
+				hits++
+			}
+		}
+		if hits != 1 {
+			t.Fatalf("expected a single warm cache-only response, got %d", hits)
+		}
 		stop(t, cache)
 	})
 }

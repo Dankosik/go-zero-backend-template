@@ -60,6 +60,9 @@ func newProject(modulePath, destination string, options ...string) error {
 		return errors.New("run new-project from the template repository root")
 	}
 	commit = strings.TrimSpace(commit)
+	if _, err := projectGit("diff", "--quiet", "--no-ext-diff", commit, "--", "dev/generator/project.go", "dev/internal/profile/assets.go"); err != nil {
+		return errors.New("commit the project exporter and component selection before exporting")
+	}
 	files, err := projectFiles(commit, options)
 	if err != nil {
 		return err

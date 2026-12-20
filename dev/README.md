@@ -31,7 +31,7 @@ The peer option reads the existing profile and inspects a Buf descriptor. It nev
 
 ### Publication and recovery
 
-`new-project` reads an allowlist of committed Git blobs at HEAD. Create a new directory outside the source tree under an existing parent. Commit template edits before testing distribution. The project includes the MIT notice and `.foundation.json` with source revision, module and generator format. It needs no Git history to add a service. Read the [product guide](templates/product.md).
+`new-project` reads an allowlist of committed Git blobs at HEAD. Create a new directory outside the source tree under an existing parent. Commit template edits before testing distribution. Staged or unstaged differences in `dev/generator/project.go` or `dev/internal/profile/assets.go` stop the export before staging. Unrelated edits remain outside the delivered inputs. The project includes the MIT notice and `.foundation.json` with source revision, module and generator format. It needs no Git history to add a service. Read the [product guide](templates/product.md).
 
 `service.profile` records peer selection, regenerated SHA-256 digests and one-time goctl paths. Commit it with the contract. Treat it as generator-owned. Updating a profile by hand cannot rewire editable code. The generator does not delete obsolete editable files. Review removed operations and reconcile changed signatures in existing code yourself.
 

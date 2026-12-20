@@ -103,6 +103,24 @@ import (
 			t.Error("created a product inside the source checkout")
 		}
 	})
+	t.Run("dirty component selection", func(t *testing.T) {
+		const path = "dev/internal/profile/assets.go"
+		if err := os.WriteFile(path, []byte("package fixture\nconst GeneratorVersion = \"changed\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		for _, stage := range []bool{false, true} {
+			if stage {
+				git("add", path)
+			}
+			if err := newProject("source.invalid/baseother", "../drift"); err == nil || !strings.Contains(err.Error(), "component selection") {
+				t.Fatalf("dirty selector published or failed for another reason: %v", err)
+			}
+			if _, err := os.Lstat("../drift"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("selector drift left a product")
+			}
+		}
+		git("checkout", "HEAD", "--", path)
+	})
 	t.Run("failed staging", func(t *testing.T) {
 		t.Setenv("GOPROXY", "off")
 		const path = "internal/platform/peer/client_test.go"

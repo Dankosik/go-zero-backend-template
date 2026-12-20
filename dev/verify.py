@@ -393,6 +393,7 @@ def record_tests(mode, stage):
                 (root + "/dev/repo", "TestRepositoryCLI/embeddedPrivateAsset")}
     if mode == "template":
         required.update({(root + "/dev/generator", "TestProjectUsesOnlyCommittedProductFiles"),
+                         (root + "/dev/generator", "TestProjectUsesOnlyCommittedProductFiles/dirty_component_selection"),
                          (root + "/dev/generator", "TestProjectUsesOnlyCommittedProductFiles/failed_staging"),
                          (root + "/dev/generator", "TestProjectRejectsRecursiveExportAndLocalReplacement")})
         for path, names in service_tests().items():
