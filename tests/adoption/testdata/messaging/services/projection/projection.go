@@ -219,7 +219,7 @@ func (s *Store) Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, e
 	}
 	var pub outbox.PublishEventV1
 	if json.Unmarshal(args, &pub) != nil {
-		return false, outbox.ErrInvalid
+		return false, inbox.ErrConflict
 	}
 	digest := pub.Binding()
 	if continuation != pub.EventID || !bytes.Equal(binding, digest[:]) {

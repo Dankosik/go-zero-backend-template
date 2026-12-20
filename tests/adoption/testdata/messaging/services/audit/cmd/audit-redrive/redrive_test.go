@@ -13,6 +13,7 @@ import (
 
 	"example.com/backend/internal/platform/inbox"
 	"example.com/backend/internal/platform/inbox/redrive"
+	"example.com/backend/internal/platform/outbox"
 	"example.com/backend/tests/adoption/testdata/messaging/internal/drafted"
 	v1 "example.com/backend/tests/adoption/testdata/messaging/internal/gen/events/orders/v1"
 	"example.com/backend/tests/adoption/testdata/messaging/services/audit/internal/consumer"
@@ -234,4 +235,13 @@ func TestRedriveContinuation(t *testing.T) {
 	if _, err := redrive.Run(ctx, pool, a, h); !errors.Is(err, inbox.ErrUncertain) {
 		t.Fatalf("reconcile a closed case with a missing continuation: %v", err)
 	}
+	_, err = admin.Exec(ctx, `INSERT INTO app.river_job (id,kind,queue,args,max_attempts)
+		SELECT publication_job_id,$1,$2,'[]'::jsonb,1 FROM app.projection_changes`, outbox.Kind, outbox.Queue)
+	check(t, err)
+	if _, err := redrive.Run(ctx, pool, open, h); !errors.Is(err, redrive.ErrDenied) {
+		t.Fatalf("reconcile a malformed continuation: %v", err)
+	}
+	verify(t, pool, `SELECT resolution_state='investigating'
+		AND (SELECT result='conflict' AND finished_at IS NOT NULL FROM app.inbox_recovery WHERE decision_id=$1)
+		FROM app.inbox_quarantine WHERE quarantine_id=$2`, open.AttemptID, open.CaseID)
 }

@@ -131,6 +131,7 @@ func TestProjectionContinuation(t *testing.T) {
 		{"DELETE FROM app.projection", inbox.ErrConflict},
 		{"UPDATE app.river_job SET kind='other'", inbox.ErrConflict},
 		{"UPDATE app.river_job SET queue='other'", inbox.ErrConflict},
+		{"UPDATE app.river_job SET args='[]'::jsonb", inbox.ErrConflict},
 		{"UPDATE app.river_job SET args=args || '{\"destination\":\"OTHER\"}'::jsonb", inbox.ErrConflict},
 		{"DELETE FROM app.river_job", inbox.ErrUncertain},
 	} {
