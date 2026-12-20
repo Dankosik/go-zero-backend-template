@@ -175,16 +175,25 @@ func (l *lab) migrate(t *testing.T, expect string) {
 
 func (l *lab) serve(t *testing.T) string {
 	t.Helper()
-	return l.service(t, l.product+"/services/notes/etc/notes.yaml")
+	id := l.prepareService(t, l.product+"/services/notes/etc/notes.yaml")
+	docker(t, "start", id)
+	return id
 }
 
-func (l *lab) service(t *testing.T, config string) string {
+func (l *lab) prepareService(t *testing.T, config string) string {
 	t.Helper()
-	return l.start(t, "65532:65532", "/app", []string{"--mount", bind(l.scratch+"/notes_app", "/run/notes"),
+	return l.create(t, "65532:65532", "/app", []string{"--mount", bind(l.scratch+"/notes_app", "/run/notes"),
 		"--mount", bind(config, "/config/service.yaml")}, l.app, "-f", "/config/service.yaml")
 }
 
 func (l *lab) another(t *testing.T, port string, fault bool) string {
+	t.Helper()
+	id := l.prepareReplica(t, port, fault)
+	docker(t, "start", id)
+	return id
+}
+
+func (l *lab) prepareReplica(t *testing.T, port string, fault bool) string {
 	t.Helper()
 	var cfg map[string]any
 	check(t, yaml.UnmarshalStrict(read(t, l.product+"/services/notes/etc/notes.yaml"), &cfg))
@@ -198,7 +207,7 @@ func (l *lab) another(t *testing.T, port string, fault bool) string {
 	check(t, err)
 	path := l.scratch + "/" + port + ".yaml"
 	write(t, path, data)
-	return l.service(t, path)
+	return l.prepareService(t, path)
 }
 
 func stop(t *testing.T, id string) string {
@@ -214,11 +223,18 @@ func (l *lab) probe(t *testing.T, name string) {
 
 func (l *lab) startProbe(t *testing.T, name string) string {
 	t.Helper()
+	id := l.prepareProbe(t, name)
+	docker(t, "start", id)
+	return id
+}
+
+func (l *lab) prepareProbe(t *testing.T, name string) string {
+	t.Helper()
 	path := l.scratch + "/case"
 	if name == "TestRollback" {
 		path = l.scratch + "/rollback"
 	}
-	return l.start(t, "65532:65532", "/case", []string{"--mount", bind(path, "/case"),
+	return l.create(t, "65532:65532", "/case", []string{"--mount", bind(path, "/case"),
 		"--mount", bind(l.scratch+"/probe", "/run/probe")}, l.runtime, "-test.v", "-test.timeout=45s", "-test.run=^"+name+"$")
 }
 
@@ -243,6 +259,7 @@ func result(t *testing.T, id, name string) {
 
 func (l *lab) disconnect(t *testing.T, name string) {
 	t.Helper()
+	app := l.prepareReplica(t, "8084", true)
 	probe := l.startProbe(t, name)
 	end := time.Now().Add(10 * time.Second)
 	for !strings.Contains(docker(t, "logs", probe), "database endpoint ready") {
@@ -251,7 +268,7 @@ func (l *lab) disconnect(t *testing.T, name string) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	app := l.another(t, "8084", true)
+	docker(t, "start", app)
 	result(t, probe, name)
 	stop(t, app)
 }

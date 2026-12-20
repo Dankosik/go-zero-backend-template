@@ -209,7 +209,7 @@ func waitLog(t *testing.T, id, needle string) {
 			return
 		}
 		if time.Now().After(end) || docker(t, "inspect", "--format", "{{.State.Running}}", id) != "true" {
-			t.Fatalf("missing barrier %s", needle)
+			t.Fatalf("missing barrier %s in isolated observer: %s", needle, docker(t, "logs", id))
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -238,25 +238,27 @@ func (l *lab) upgrade(t *testing.T) {
 			return
 		}
 	}
+	app := next.prepareReplica(t, "8086", false)
+	adjacent := l.prepareProbe(t, "TestAdjacent")
 	a, b := l.prepareJob(t, d), l.prepareJob(t, d)
 	observer := l.startProbe(t, "TestUpgrade")
 	if !t.Run("concurrent", func(t *testing.T) {
 		waitLog(t, observer, "old reader ready")
 		docker(t, "start", a, b)
+		waitLog(t, observer, "expanded schema ready")
 		replies := []string{expectExit(t, a, 0), expectExit(t, b, 0)}
 		slices.Sort(replies)
 		if !slices.Equal(replies, []string{"applied=0", "applied=1"}) {
 			t.Fatal("expected a single applied migration")
 		}
-		waitLog(t, observer, "expanded schema ready")
-		l.migrate(t, "migration_history")
 	}) {
 		return
 	}
 	t.Run("compatible", func(t *testing.T) {
-		app := next.another(t, "8086", false)
-		l.probe(t, "TestAdjacent")
+		docker(t, "start", app, adjacent)
+		result(t, adjacent, "TestAdjacent")
 		result(t, observer, "TestUpgrade")
+		l.migrate(t, "migration_history")
 		stop(t, app)
 		old := l.another(t, "8085", false)
 		l.probe(t, "TestReturn")
