@@ -25,7 +25,7 @@ import (
 )
 
 func run(args []string) error {
-	const usage = "new-project MODULE DEST [--postgres] [--cache]"
+	const usage = "new-project MODULE DEST [--postgres] [--cache] [--idempotency] [--jobs] [--jetstream] [--outbox] [--inbox]"
 	if len(args) > 0 && args[0] == "new-project" {
 		if len(args) < 3 {
 			return errors.New("use " + usage)
@@ -40,13 +40,14 @@ func newProject(modulePath, destination string, options ...string) error {
 	for i, option := range options {
 		key, ok := strings.CutPrefix(option, "--")
 		if !ok || profile.DataAssets(key) == nil {
-			return fmt.Errorf("unknown project option at position %d, expected --postgres or --cache", i+1)
+			return fmt.Errorf("unknown project option at position %d, expected --%s", i+1, strings.Join(profile.Components, ", --"))
 		}
 		if slices.Contains(keys, key) {
 			return fmt.Errorf("expected at most one %s option", option)
 		}
 		keys = append(keys, key)
 	}
+	keys = profile.Resolve(keys)
 	if err := module.CheckPath(modulePath); err != nil {
 		return err
 	}
@@ -170,6 +171,7 @@ var projectAssets = []string{
 	"deploy/compose.yaml", "deploy/README.md", "docs/operations/release.md",
 	"dev/ci.sh", "dev/images.sh", "dev/smoke.sh", "dev/tools.sh",
 	"dev/verify.py", "dev/evidence.py", "dev/security.py", "dev/contracts.py",
+	"dev/generator/workers.go",
 	"dev/generator/main.go", "dev/generator/tools.go", "dev/generator/render.go", "dev/generator/boundaries.go", "dev/generator/publish.go",
 	"dev/generator/boundaries_test.go", "dev/generator/publish_test.go",
 	"dev/repo/main.go", "dev/repo/build.go", "dev/repo/context.go", "dev/repo/discover.go", "dev/repo/packages.go", "dev/repo/data.go", "dev/repo/cli_test.go",
@@ -179,10 +181,12 @@ var projectAssets = []string{
 	"internal/platform/web/json.go", "internal/platform/web/json_test.go", "internal/platform/web/server.go", "internal/platform/web/server_test.go",
 	"internal/platform/peer/client.go", "internal/platform/peer/client_test.go", "internal/platform/peer/server.go", "internal/platform/peer/server_test.go",
 	"dev/internal/probe/plan_test.go", "dev/internal/probe/compose_test.go", "dev/internal/probe/runtime_test.go", "dev/internal/probe/data_test.go",
+	"dev/internal/probe/jetstream_test.go", "dev/internal/probe/owner_test.go", "internal/platform/testkit/mtls/cert.go",
 	"dev/policy/mode", "dev/policy/exceptions.json", toolManifest, "dev/tools/go.sum",
 	"dev/templates/api-double.go.tmpl", "dev/templates/rpc-double.go.tmpl",
 	"dev/templates/api-smoke.go.tmpl", "dev/templates/rpc-smoke.go.tmpl", "dev/templates/worker-smoke.go.tmpl",
 	"dev/templates/buf.gen.yaml.tmpl", "dev/templates/config.go.tmpl", "dev/templates/context.go.tmpl",
+	"dev/templates/buf.events.yaml.tmpl",
 	"dev/templates/main.go.tmpl", "dev/templates/worker.go.tmpl", "dev/templates/worker.yaml.tmpl",
 	"dev/templates/service.api.tmpl", "dev/templates/service.proto.tmpl", "dev/templates/service.yaml.tmpl",
 	"dev/templates/goctl/api/handler.tpl", "dev/templates/goctl/api/logic.tpl",

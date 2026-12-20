@@ -151,6 +151,8 @@ func (l *lab) rejectMismatches(t *testing.T, c composition) {
 	write(t, api, config)
 	write(t, solo, config)
 	if c.Postgres {
+		reject("owner's database and app login")
+		write(t, solo, bytes.ReplaceAll(config, []byte("notes"), []byte("solo")))
 		reject("services/solo/migrations")
 		sql := l.product + "/services/solo/migrations/00001_solo.sql"
 		write(t, sql, []byte("-- +goose Up\nSELECT 1;\n"))

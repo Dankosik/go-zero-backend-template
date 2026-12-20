@@ -37,6 +37,8 @@ Use [public problems](../../api/foundation.md) without raw input, panic values, 
 
 ## Signals and recovery
 
+The HTTP integration passes only the registered method, route template, protocol and permitted trace context to the native trace handler. The go-zero router accepts fixed names for rejected routes through its router extension point. This avoids collecting request targets, client addresses and arbitrary headers, including on 404 and 405. A recorded-span test covers these paths. [Worker shutdown](../architecture/messaging/operations.md#startup-and-shutdown) also requires closing admission, joining registered work and observing broker closure before releasing dependencies.
+
 Use one logx JSON completion event per HTTP or unary handler, with status, trace and span identifiers. The RPC code describes the handler outcome. A send can still fail after that point. Disable the native HTTP dump and recovery logs and the RPC payload, duration and recovery logs. Use the supported trace handlers with only W3C TraceContext propagation. Strip external parent and state at HTTP ingress, start a fresh unsampled trace, and propagate to the peer. Keep telemetry destinations empty. No exporter, scrape endpoint or collector runs. The native [404 tracer](https://github.com/zeromicro/go-zero/blob/v1.11.0/rest/engine.go) can use raw paths. Require fresh redaction tests on recorded spans before enabling sampling or export.
 
 `GET /livez` means the process can respond. `GET /readyz` also requires admission and a successful bounded health check for the configured peer. A 503 here describes the full advertised API. A direct local quote can still succeed. Restart the peer on the configured address. The client reconnects without restarting the API.

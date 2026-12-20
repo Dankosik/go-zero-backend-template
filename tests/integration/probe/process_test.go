@@ -131,12 +131,12 @@ func TestNewLogins(t *testing.T) {
 			if role == "notes_app" {
 				return connect(ctx, cfg)
 			}
-			job, err := postgres.NewMigrationDB(ctx, "notes", cfg)
+			job, err := postgres.NewMigrationPool(ctx, "notes", cfg)
 			if err != nil {
 				return err
 			}
 			defer job.Close()
-			return job.PingContext(ctx)
+			return job.Ping(ctx)
 		}
 		cfg := database(role)
 		if err := login(cfg); err != nil {

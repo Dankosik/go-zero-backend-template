@@ -10,6 +10,7 @@ A capability is a selectable unit of behavior. It may be a framework configurati
 | [redis](redis/README.md) | go-redis client, local Valkey, connection limits, key isolation and diagnostics | Whether to use the store and which operations tolerate retries |
 | [cache](cache/README.md) | Cache-aside, sample-age checks, expiry and bounded fallback | Freshness, keys, invalidation and authoritative reads |
 | [jetstream](jetstream/README.md) | NATS connections, stored publication, durable subscriptions and recovery signals | Subjects, consumers, ordering requirements and retention objectives |
+| [event](event/README.md) | Binary CloudEvents mapping, retained header evidence and attempt correlation | Typed payload, producer and subject ownership, schema and revision semantics |
 | [outbox](outbox/README.md) | Durable publication intent in a PostgreSQL transaction, relay and redrive | Which state transition creates an event and its immutable contents |
 | [inbox](inbox/README.md) | Deduplication of local effects, commit and acknowledgement sequence | Consumer identity and the mutation to apply |
 | [idempotency](idempotency/README.md) | Replay records, conflict handling and uncertain outcome recovery | Key scope, semantic equality, lifetime and terminal outcomes |

@@ -1,0 +1,394 @@
+//go:build messaging
+
+package jetstream_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nats-io/nats.go"
+	js "github.com/nats-io/nats.go/jetstream"
+
+	"example.com/backend/internal/platform/jetstream"
+	"example.com/backend/internal/platform/testkit/mtls"
+	"example.com/backend/tests/fixtures/broker"
+)
+
+const (
+	stream  = "ORDERS"
+	subject = "orders.drafted.v1"
+	durable = "AUDIT_ORDER_DRAFTED"
+)
+
+func open(t *testing.T, s *broker.Server, role string) *jetstream.Client {
+	t.Helper()
+	c, err := jetstream.Open(t.Context(), s.Config(role))
+	if err != nil {
+		t.Fatal(role, err)
+	}
+	t.Cleanup(c.Conn.Close)
+	return c
+}
+
+func message(id string) *nats.Msg {
+	msg := nats.NewMsg(subject)
+	msg.Header.Set(js.MsgIDHeader, id)
+	msg.Header.Set("ce-id", id)
+	msg.Data = []byte("fixture-" + id)
+	return msg
+}
+
+func TestDeliveryAndReconnect(t *testing.T) {
+	s := broker.Start(t)
+	pub := open(t, s, broker.Publisher)
+	sub := open(t, s, broker.Subscriber)
+	second := open(t, s, broker.Secondary)
+	ctx := t.Context()
+	if _, err := pub.Publish(ctx, "WRONG", message("1")); !errors.Is(err, jetstream.ErrUnconfirmed) {
+		t.Fatal("wrong stream", err)
+	}
+	for _, repeat := range []bool{false, true} {
+		ack, err := pub.Publish(ctx, stream, message("1"))
+		if err != nil || ack.Stream != stream || ack.Sequence != 1 || ack.Duplicate != repeat {
+			t.Fatal("publish", ack, err)
+		}
+	}
+	consumer, err := sub.Bind(ctx, stream, durable, subject, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscriber, err := second.Bind(ctx, stream, "SECOND_ORDER_DRAFTED", subject, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []js.Consumer{consumer, subscriber} {
+		msg, err := c.Next(js.FetchMaxWait(time.Second))
+		if err != nil || string(msg.Data()) != "fixture-1" {
+			t.Fatal("pull", err)
+		}
+		if err := msg.DoubleAck(ctx); err != nil {
+			t.Fatal(err)
+		}
+		info, err := c.Info(ctx)
+		if err != nil || info.AckFloor.Stream != 1 || info.NumAckPending != 0 {
+			t.Fatal("ack progress", err)
+		}
+	}
+	changed := pub.Conn.StatusChanged(nats.RECONNECTING, nats.CONNECTED)
+	defer pub.Conn.RemoveStatusListener(changed)
+	s.Stop(t)
+	waitStatus(t, changed, nats.RECONNECTING)
+	if _, err := pub.Publish(ctx, stream, message("offline")); !errors.Is(err, jetstream.ErrUnconfirmed) {
+		t.Fatal("offline publish", err)
+	}
+	previous := s.Config(broker.Publisher)
+	dir := filepath.Dir(previous.CAFile)
+	for _, path := range []*string{&previous.CertFile, &previous.KeyFile} {
+		if err := os.Rename(*path, *path+".old"); err != nil {
+			t.Fatal(err)
+		}
+		*path += ".old"
+	}
+	if err := mtls.Write(dir, broker.Publisher, broker.Subscriber, broker.Secondary, broker.Recovery, broker.Provisioner); err != nil {
+		t.Fatal(err)
+	}
+	s.Restart(t)
+	waitStatus(t, changed, nats.CONNECTED)
+	if stale, err := jetstream.Open(ctx, previous); err == nil {
+		stale.Conn.Close()
+		t.Fatal("server accepted expired trust after rotation")
+	}
+	ack, err := pub.Publish(ctx, stream, message("2"))
+	if err != nil || ack.Sequence != 2 {
+		t.Fatal("reconnected", ack, err)
+	}
+	recovery := open(t, s, broker.Recovery)
+	history, err := recovery.JS.Stream(ctx, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := history.Consumer(ctx, durable)
+	if err != nil || reopened.CachedInfo().AckFloor.Stream != 1 {
+		t.Fatal("lost durable progress", err)
+	}
+	first, err := history.GetMsg(ctx, 1)
+	if err != nil || string(first.Data) != "fixture-1" {
+		t.Fatal("retained history", err)
+	}
+	time.Sleep(time.Until(first.Time.Add(history.CachedInfo().Config.Duplicates)))
+	repeat, err := pub.Publish(ctx, stream, message("1"))
+	if err != nil || repeat.Sequence != 3 || repeat.Duplicate {
+		t.Fatal("repeat outside duplicate window", repeat, err)
+	}
+}
+
+func waitStatus(t *testing.T, changes <-chan nats.Status, want nats.Status) {
+	t.Helper()
+	select {
+	case status := <-changes:
+		if status != want {
+			t.Fatalf("got %s, want %s", status, want)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("connection never became", want)
+	}
+}
+
+func TestScopedIdentities(t *testing.T) {
+	s := broker.StartProjection(t)
+	ctx := t.Context()
+	cfg := s.Config(broker.Publisher)
+	cfg.InboxPrefix = s.Config(broker.Subscriber).InboxPrefix
+	if c, err := jetstream.Open(ctx, cfg); err == nil {
+		c.Conn.Close()
+		t.Fatal("foreign reply prefix accepted")
+	}
+	dir := t.TempDir()
+	if err := mtls.Write(dir, broker.Publisher); err != nil {
+		t.Fatal(err)
+	}
+	unknown := s.Config(broker.Publisher)
+	unknown.CertFile, unknown.KeyFile = dir+"/orders_pub.pem", dir+"/orders_pub.key"
+	wrongCA := s.Config(broker.Publisher)
+	wrongCA.CAFile = dir + "/ca.pem"
+	wrongName := s.Config(broker.Publisher)
+	wrongName.URL = strings.Replace(wrongName.URL, "127.0.0.1", "localhost", 1)
+	for _, bad := range []jetstream.Config{unknown, wrongCA, wrongName} {
+		if c, err := jetstream.Open(ctx, bad); err == nil {
+			c.Conn.Close()
+			t.Fatal("unverified TLS identity")
+		}
+	}
+	for _, tt := range []struct{ role, target string }{
+		{broker.Publisher, "orders.cancelled.v1"},
+		{broker.Publisher, "$JS.API.STREAM.PURGE.ORDERS"},
+		{broker.Publisher, "$JS.API.STREAM.MSG.GET.ORDERS"},
+		{broker.Subscriber, subject},
+		{broker.Subscriber, "$JS.API.CONSUMER.DELETE.ORDERS." + durable},
+		{broker.Subscriber, "$JS.API.CONSUMER.MSG.NEXT.ORDERS.SECOND_ORDER_DRAFTED"},
+		{broker.Subscriber, "$JS.ACK.ORDERS.SECOND_ORDER_DRAFTED.1.1.1.1.1"},
+		{broker.Recovery, "$JS.API.CONSUMER.CREATE.ORDERS.COPY"},
+		{broker.Recovery, "$JS.API.STREAM.MSG.GET.PROJECTIONS"},
+		{broker.Recovery, "$JS.API.DIRECT.GET.ORDERS"},
+		{broker.Recovery, subject},
+	} {
+		c := open(t, s, tt.role)
+		if err := c.Conn.Publish(tt.target, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Conn.FlushTimeout(time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Conn.LastError(); !errors.Is(err, nats.ErrPermissionViolation) {
+			t.Fatalf("%s could send to %s: %v", tt.role, tt.target, err)
+		}
+	}
+	pub := open(t, s, broker.ProjectionPublisher)
+	msg := message("projection")
+	msg.Subject = "projection.applied.v1"
+	if _, err := pub.Publish(ctx, "PROJECTIONS", msg); err != nil {
+		t.Fatal(err)
+	}
+	approved := open(t, s, broker.ProjectionRecovery)
+	projections, err := approved.JS.Stream(ctx, "PROJECTIONS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := projections.GetMsg(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStreamCapacity(t *testing.T) {
+	s := broker.Start(t)
+	ctx := t.Context()
+	pub := open(t, s, broker.Publisher)
+	reader := open(t, s, broker.Recovery)
+	history, err := reader.JS.Stream(ctx, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := history.CachedInfo().Config
+	if cfg.Retention != js.LimitsPolicy || cfg.Discard != js.DiscardNew || cfg.Storage != js.FileStorage || cfg.Replicas != 1 ||
+		cfg.MaxMsgs != 256 || cfg.MaxAge != time.Hour || cfg.MaxBytes != 16<<20 || cfg.MaxMsgSize != 65536 || cfg.AllowDirect || cfg.Duplicates != 2*time.Second {
+		t.Fatalf("effective stream limits: %+v", cfg)
+	}
+	for i := int64(1); i <= cfg.MaxMsgs; i++ {
+		ack, err := pub.Publish(ctx, stream, message(fmt.Sprint(i)))
+		if err != nil || ack.Sequence != uint64(i) {
+			t.Fatal("fill", i, err)
+		}
+	}
+	_, err = pub.JS.PublishMsg(ctx, message("over"), js.WithExpectStream(stream), js.WithRetryAttempts(0))
+	var status *js.APIError
+	if !errors.As(err, &status) || !strings.Contains(status.Description, "maximum messages exceeded") {
+		t.Fatal("expected capacity rejection", err)
+	}
+	if _, err := pub.Publish(ctx, stream, message("over")); !errors.Is(err, jetstream.ErrUnconfirmed) {
+		t.Fatal("full stream", err)
+	}
+	history, err = open(t, s, broker.Recovery).JS.Stream(ctx, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := history.CachedInfo()
+	if info.State.FirstSeq != 1 || info.State.LastSeq != uint64(cfg.MaxMsgs) || info.State.Msgs != uint64(cfg.MaxMsgs) {
+		t.Fatal("history changed", err)
+	}
+	first, err := history.GetMsg(ctx, 1)
+	if err != nil || string(first.Data) != "fixture-1" {
+		t.Fatal("oldest message evicted", err)
+	}
+}
+
+func TestConsumerDrift(t *testing.T) {
+	s := broker.Start(t)
+	ctx := t.Context()
+	sub := open(t, s, broker.Subscriber)
+	consumer, err := sub.Bind(ctx, stream, durable, subject, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := consumer.CachedInfo().Config
+	admin := open(t, s, broker.Provisioner)
+	for _, change := range []func(*js.ConsumerConfig){
+		func(c *js.ConsumerConfig) { c.MaxDeliver = -1; c.BackOff = nil },
+		func(c *js.ConsumerConfig) {
+			c.AckWait = 10 * time.Millisecond
+			c.BackOff = []time.Duration{c.AckWait, time.Second}
+		},
+		func(c *js.ConsumerConfig) { c.MaxAckPending = 3 },
+		func(c *js.ConsumerConfig) { c.MaxRequestBatch = 2 },
+		func(c *js.ConsumerConfig) { c.MaxRequestMaxBytes = 0 },
+	} {
+		drift := cfg
+		change(&drift)
+		if _, err := admin.JS.UpdateConsumer(ctx, stream, drift); err != nil {
+			t.Fatal("unable to inject drift", err)
+		}
+		if _, err := sub.Bind(ctx, stream, durable, subject, time.Second); !errors.Is(err, jetstream.ErrConsumer) {
+			t.Fatal("accepted incompatible consumer", err)
+		}
+	}
+	if _, err := admin.JS.UpdateConsumer(ctx, stream, cfg); err != nil {
+		t.Fatal(err)
+	}
+	pub := open(t, s, broker.Publisher)
+	if _, err := pub.Publish(ctx, stream, message("exhausted")); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 1; attempt <= cfg.MaxDeliver; attempt++ {
+		msg, err := consumer.Next(js.FetchMaxWait(time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta, err := msg.Metadata()
+		if err != nil || meta.NumDelivered != uint64(attempt) {
+			t.Fatal("redelivery", attempt, err)
+		}
+		if attempt < cfg.MaxDeliver {
+			if err := msg.NakWithDelay(10 * time.Millisecond); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	reader := open(t, s, broker.Recovery)
+	alerts, err := reader.JS.Stream(ctx, "JS_ADVISORIES")
+	if err != nil {
+		t.Fatal(err)
+	}
+	timeout, cancel := context.WithTimeout(ctx, 7*time.Second)
+	defer cancel()
+	for {
+		alert, err := alerts.GetMsg(timeout, 1)
+		if errors.Is(err, js.ErrMsgNotFound) && timeout.Err() == nil {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		var event struct {
+			Stream   string
+			Consumer string
+			Sequence uint64 `json:"stream_seq"`
+		}
+		if err != nil || json.Unmarshal(alert.Data, &event) != nil || event.Stream != stream || event.Consumer != durable || event.Sequence != 1 {
+			t.Fatal("advisory not retained", event, err)
+		}
+		break
+	}
+}
+
+func TestDrain(t *testing.T) {
+	s := broker.Start(t)
+	for _, force := range []bool{false, true} {
+		pub := open(t, s, broker.Publisher)
+		gate := make(chan struct{})
+		started := make(chan struct{})
+		callbackDone := make(chan struct{})
+		inbox := pub.Conn.NewInbox()
+		if _, err := pub.Conn.Subscribe(inbox, func(*nats.Msg) {
+			close(started)
+			<-gate
+			close(callbackDone)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		msg := message(fmt.Sprint(force))
+		msg.Reply = inbox
+		if err := pub.Conn.PublishMsg(msg); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("publish confirmation callback did not run")
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		done := make(chan error, 1)
+		go func() { done <- pub.Drain(ctx) }()
+		for !pub.Conn.IsDraining() && ctx.Err() == nil {
+			time.Sleep(time.Millisecond)
+		}
+		if !pub.Conn.IsDraining() {
+			cancel()
+			close(gate)
+			t.Fatal("connection never paused in drain for the active callback")
+		}
+		select {
+		case err := <-done:
+			cancel()
+			close(gate)
+			t.Fatal("Drain returned during the active callback", err)
+		default:
+		}
+		if force {
+			cancel()
+			err := <-done
+			close(gate)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatal("forced drain", err)
+			}
+		} else {
+			close(gate)
+			err := <-done
+			cancel()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		select {
+		case <-callbackDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("callback did not exit")
+		}
+		if !pub.Conn.IsClosed() {
+			t.Fatal("Drain returned before close")
+		}
+	}
+}

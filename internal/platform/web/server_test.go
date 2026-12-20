@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,9 @@ import (
 	"example.com/backend/internal/platform/web"
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/rest"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func config() local.Config {
@@ -208,6 +212,73 @@ func TestMountedRequestsLogOnlySafeFields(t *testing.T) {
 		}
 		if strings.Count(logs.String(), traceID) != 1 {
 			t.Fatalf("expected one correlated log for %d, got %s", tc.status, logs.String())
+		}
+	}
+}
+
+type unavailableExporter struct{}
+
+func (unavailableExporter) ExportSpans(context.Context, []sdktrace.ReadOnlySpan) error {
+	return errors.New("private-marker")
+}
+
+func (unavailableExporter) Shutdown(context.Context) error { return nil }
+
+func TestRecordedSpansExcludeUntrustedRequestData(t *testing.T) {
+	mounted(t, nil)
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder), sdktrace.WithSyncer(unavailableExporter{}))
+	defer func() {
+		if err := provider.Shutdown(t.Context()); err != nil {
+			t.Error(err)
+		}
+	}()
+	defer otel.SetTracerProvider(otel.GetTracerProvider())
+	otel.SetTracerProvider(provider)
+	const marker = "private-marker"
+	var logs bytes.Buffer
+	defer logx.SetWriter(logx.Reset())
+	logx.SetWriter(logx.NewWriter(&logs))
+	var server http.Server
+	serve := mounted(t, nil, rest.Route{Method: "GET", Path: "/items/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("q") != marker || r.Header.Get("Authorization") != marker || r.Host != marker {
+			t.Error("observability changed the handler input")
+		}
+		overload := get(server.Handler.ServeHTTP, "/items/"+marker)
+		checkProblem(t, overload, 503, "unavailable")
+		w.WriteHeader(204)
+	}})
+	server.Handler = serve
+	web.Options(config())(&server)
+	for _, tc := range []struct {
+		target, method string
+		status         int
+	}{
+		{"/" + marker, "GET", 404},
+		{"/items/" + marker, marker, 405},
+		{"/items/" + marker, "GET", 204},
+	} {
+		r := httptest.NewRequest(tc.method, tc.target+"?q="+marker, nil)
+		r.Host = marker
+		for _, k := range []string{"User-Agent", "Authorization", "X-Forwarded-For", "Cookie", "Idempotency-Key", "Baggage"} {
+			r.Header.Set(k, marker)
+		}
+		w := httptest.NewRecorder()
+		server.Handler.ServeHTTP(w, r)
+		if w.Code != tc.status {
+			t.Errorf("got %d, want %d", w.Code, tc.status)
+		}
+	}
+	spans := recorder.Ended()
+	if strings.Contains(logs.String(), marker) || !strings.Contains(logs.String(), "telemetry delivery failed") {
+		t.Fatal("expected a classified export failure without private data")
+	}
+	if len(spans) != 4 {
+		t.Fatalf("got %d spans, want one per request", len(spans))
+	}
+	for _, span := range spans {
+		if strings.Contains(fmt.Sprint(span.Name(), span.Attributes(), span.Status(), span.Events()), marker) {
+			t.Error("found private marker in recorded span")
 		}
 	}
 }

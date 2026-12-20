@@ -1,0 +1,146 @@
+package event_test
+
+import (
+	"bytes"
+	"errors"
+	"maps"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"example.com/backend/internal/platform/event"
+)
+
+func TestBinaryProfile(t *testing.T) {
+	b := event.Binding{
+		Subject: "accounts.created.v1",
+		Source:  "urn:example:accounts",
+		Type:    "example.accounts.created.v1",
+		Schema:  "https://example.org/account%20created/v1",
+	}
+	const eventID = "019ff8c0-7248-795e-8260-53bec31e66a1"
+	const parentID = "019ff8c0-725f-7c88-9a0f-1e886dd9ea31"
+	const entity = `"€" + %21 😀`
+	at := time.Date(2026, 12, 21, 1, 2, 3, 123456999, time.FixedZone("local", 3600*2))
+	message, err := b.Encode(eventID, entity, 2, at, []byte{8, 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if message.Header["ce-subject"][0] != "%22%E2%82%AC%22%20+%20%2521%20%F0%9F%98%80" ||
+		message.Header["ce-dataschema"][0] != "https://example.org/account%2520created/v1" {
+		t.Fatalf("incorrect escaping %v", message.Header)
+	}
+	message.Header["ce-causationid"] = []string{parentID}
+	id, err := b.Parse(message)
+	if err != nil || id.Entity != entity || id.Revision != 2 || id.CausationID != parentID ||
+		id.TimeRaw != "2026-12-20T23:02:03.123456Z" || event.ExtractID(message) != eventID {
+		t.Fatalf("identity %+v, error %v", id, err)
+	}
+	legacy := message
+	legacy.Header = maps.Clone(message.Header)
+	legacy.Header["Ce-Subject"] = []string{`"\"%e2%82%ac\" + %2521 %f0%9f%98%80"`}
+	delete(legacy.Header, "ce-subject")
+	legacy.Header["ce-source"] = []string{"%75rn:example:accounts"}
+	legacy.Header["Traceparent"] = []string{"00-f0c9980aca0b4915bf7dccba125d65b2-ab426f9f223a4044-01"}
+	if got, err := b.Parse(legacy); err != nil || got != id || legacy.Traceparent() != legacy.Header["Traceparent"][0] {
+		t.Fatalf("historical headers %+v, error %v", got, err)
+	}
+	legacy.Header["ce-time"] = []string{`"2026-12-20T23:02:03.123456Z"`}
+	if got, err := b.Parse(legacy); err != nil || got == id || got.TimeRaw != legacy.Header["ce-time"][0] {
+		t.Fatalf("raw occurrence lost %+v, error %v", got, err)
+	}
+	for _, invalid := range []string{"", "literal space", "€", `in"valid`, `"unclosed`, `"in"valid"`, `"trailing\"`,
+		"%", "%f", "%XX", "%C0%A0", "%ED%A0%80", "%00", "%7f", "%C2%91", "value\r\nInjected: value"} {
+		m := message
+		m.Header = maps.Clone(message.Header)
+		m.Header["ce-subject"] = []string{invalid}
+		if _, err := b.Parse(m); !errors.Is(err, event.ErrInvalid) {
+			t.Errorf("subject %q returned %v", invalid, err)
+		}
+	}
+	for _, invalid := range []string{strings.ToUpper(eventID), "019ff8c0-7248-495e-8260-53bec31e66a1",
+		"019ff8c0-7248-795e-6260-53bec31e66a1", "urn:uuid:" + eventID, strings.ReplaceAll(eventID, "-", "")} {
+		if _, err := b.Encode(invalid, entity, 1, at, message.Data); !errors.Is(err, event.ErrInvalid) {
+			t.Errorf("id %q returned %v", invalid, err)
+		}
+	}
+	for key := range message.Header {
+		m := message
+		m.Header = maps.Clone(message.Header)
+		delete(m.Header, key)
+		optional := key == "ce-entityrevision" || key == "ce-causationid"
+		if _, err := b.Parse(m); (err == nil) != optional {
+			t.Errorf("missing %s returned %v", key, err)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		values []string
+		want   error
+	}{
+		{"Ce-Id", []string{eventID}, event.ErrInvalid},
+		{"nats-msg-id", []string{eventID}, event.ErrInvalid},
+		{"Nats-Msg-Id", []string{parentID}, event.ErrInvalid},
+		{"ce-source", []string{b.Source, b.Source}, event.ErrInvalid},
+		{"ce-source", []string{"urn:example:someoneelse"}, event.ErrInvalid},
+		{"ce-type", []string{"example.accounts.created.v2"}, event.ErrUnsupported},
+		{"ce-specversion", []string{"2.0"}, event.ErrUnsupported},
+		{"ce-unknown", []string{"true"}, event.ErrUnsupported},
+		{"ce-datacontenttype", []string{"application/json"}, event.ErrUnsupported},
+		{"ce-dataschema", []string{"urn:other"}, event.ErrUnsupported},
+		{"Content-Type", []string{"Application/CloudEvents+JSON"}, event.ErrUnsupported},
+		{"ce-entityrevision", []string{"0"}, event.ErrInvalid},
+		{"ce-entityrevision", []string{"01"}, event.ErrInvalid},
+		{"ce-entityrevision", []string{"9223372036854775808"}, event.ErrInvalid},
+		{"ce-causationid", []string{eventID}, event.ErrInvalid},
+		{"ce-time", []string{"2026-12-20T23:02:03,123456Z"}, event.ErrInvalid},
+		{"ce-time", []string{"2026-12-20T23:02:03.123456+00:00"}, event.ErrInvalid},
+		{"traceparent", []string{"00-00000000000000000000000000000000-ab426f9f223a4044-01"}, event.ErrInvalid},
+		{"traceparent", []string{"00-f0c9980aca0b4915bf7dccba125d65b2-ab426f9f223a4044-01-"}, event.ErrInvalid},
+	} {
+		m := message
+		m.Header = maps.Clone(message.Header)
+		m.Header[tc.name] = tc.values
+		if _, err := b.Parse(m); !errors.Is(err, tc.want) {
+			t.Errorf("%s %q returned %v, want %v", tc.name, tc.values, err, tc.want)
+		}
+		if tc.name == "traceparent" && m.Traceparent() != "" {
+			t.Errorf("propagated invalid trace context %q", tc.values)
+		}
+	}
+	for _, subject := range []string{"", "a..b", ".*", "a.>", "a.b\n", "a. b", "other.events.v1"} {
+		m := message
+		m.Subject = subject
+		if _, err := b.Parse(m); !errors.Is(err, event.ErrInvalid) {
+			t.Errorf("subject %q returned %v", subject, err)
+		}
+	}
+}
+
+func TestHeaderEvidence(t *testing.T) {
+	header := map[string][]string{
+		"Ce-id":   {"first", "second", "first"},
+		"ce-ID":   {"other"},
+		"bad\xff": {"\x00\x80", "", "\r\n"},
+		"empty":   {},
+		"nil":     nil,
+	}
+	raw, err := event.MarshalHeader(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := event.UnmarshalHeader(raw)
+	if err != nil || !reflect.DeepEqual(restored, header) {
+		t.Fatalf("restored %#v, error %v", restored, err)
+	}
+	again, err := event.MarshalHeader(restored)
+	if err != nil || !bytes.Equal(again, raw) {
+		t.Fatalf("unstable evidence %q vs %q, error %v", raw, again, err)
+	}
+	for _, invalid := range []string{`{"!":[]}`, `{"YQ==":[null]}`, `{"YQ==":["!"]}`, `false`} {
+		if _, err := event.UnmarshalHeader([]byte(invalid)); err == nil {
+			t.Fatalf("accepted corrupted headers %q", invalid)
+		}
+	}
+}

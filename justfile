@@ -4,6 +4,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 import? 'dev/template.just'
 import? 'dev/postgres.just'
+import? 'dev/messaging.just'
 
 export GOBIN := justfile_directory() / ".tools/bin"
 export PATH := GOBIN + ":" + env("PATH")
@@ -34,10 +35,15 @@ verify-tools:
 doctor PROFILE="core":
     bash dev/tools.sh "$1"
 
-# Add an api, rpc or worker service with optional --rpc-client=NAME.
+# Create a service with optional peer and installed messaging components.
 [group("development")]
 add-service NAME KIND *options:
     go run ./dev/generator add-service "$@"
+
+# Attach a ticker or select --jobs, --outbox or --inbox.
+[group("development")]
+add-worker NAME COMMAND *options:
+    go run ./dev/generator add-worker "$@"
 
 [group("development")]
 generate:
@@ -66,10 +72,12 @@ test SERVICE="":
 
 [group("verification")]
 schema:
-    @if [[ -d api/proto ]]; then \
-        files="$(find api/proto -name '*.proto' -print)"; \
-        if [[ -n "$files" ]]; then buf lint; fi; \
-    fi
+    @for module in api/proto api/events; do \
+        if [[ -d "$module" ]]; then \
+            files="$(find "$module" -name '*.proto' -print)"; \
+            if [[ -n "$files" ]]; then buf lint "$module"; fi; \
+        fi; \
+    done
 
 [group("verification")]
 static-inputs: verify-tools schema

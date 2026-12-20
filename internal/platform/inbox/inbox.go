@@ -1,0 +1,72 @@
+package inbox
+
+import (
+	"context"
+	"errors"
+
+	"example.com/backend/internal/platform/event"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/zeromicro/go-zero/core/logx"
+)
+
+var (
+	ErrConflict     = errors.New("inbox identity conflict")
+	ErrInvalid      = event.ErrInvalid
+	ErrIncompatible = event.ErrUnsupported
+)
+
+type Delivery struct {
+	LogicalConsumer string
+	Stream          string
+	Generation      string
+	Sequence        uint64
+	Message         event.Message
+	Final           bool
+}
+
+func ApplyTx(ctx context.Context, tx pgx.Tx, d Delivery, id event.Identity, effect func(context.Context, pgx.Tx) error) error {
+	tag, err := tx.Exec(ctx, `INSERT INTO app.inbox
+        (logical_consumer, event_id, subject, ce_source, ce_type, ce_subject,
+        ce_time_raw, ce_dataschema, ce_entityrevision, ce_causationid, payload_sha256,
+        stream, stream_generation, stream_sequence)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+        ON CONFLICT (logical_consumer, event_id) DO NOTHING`,
+		d.LogicalConsumer, id.ID, id.Subject, id.Source, id.Type, id.Entity,
+		id.TimeRaw, id.Schema, id.Revision, id.CausationID, id.SHA256,
+		d.Stream, d.Generation, d.Sequence)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 1 {
+		return effect(ctx, tx)
+	}
+	found, err := Match(ctx, tx, d.LogicalConsumer, id)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return pgx.ErrNoRows
+	}
+	logx.WithContext(ctx).Info("inbox_duplicate")
+	return nil
+}
+
+func Match(ctx context.Context, tx pgx.Tx, logicalConsumer string, id event.Identity) (bool, error) {
+	var saved event.Identity
+	err := tx.QueryRow(ctx, `SELECT event_id::text, subject, ce_source, ce_type, ce_subject,
+        ce_time_raw, ce_dataschema, ce_entityrevision, ce_causationid, payload_sha256
+        FROM app.inbox WHERE logical_consumer=$1 AND event_id=$2`, logicalConsumer, id.ID).
+		Scan(&saved.ID, &saved.Subject, &saved.Source, &saved.Type, &saved.Entity,
+			&saved.TimeRaw, &saved.Schema, &saved.Revision, &saved.CausationID, &saved.SHA256)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if saved != id {
+		return false, ErrConflict
+	}
+	return true, nil
+}

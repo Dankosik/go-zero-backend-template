@@ -1,36 +1,115 @@
 package svc
 
 import (
+ {{- if .Features}}
+ "context"
+ {{- if .Has "idempotency"}}
+ "net/http"
+ {{- end}}
+ "time"
+
+ {{- if .River}}
+ "github.com/jackc/pgx/v5"
+ "github.com/riverqueue/river"
+ {{- end}}
+ "github.com/jackc/pgx/v5/pgxpool"
+ {{- if .Client}}
+ "google.golang.org/grpc"
+ {{- end}}
+
+ "{{.Module}}/internal/platform/postgres"
+ {{- if .Has "idempotency"}}
+ "{{.Module}}/internal/platform/idempotency"
+ {{- end}}
+ {{- if .River}}
+ "{{.Module}}/internal/platform/jobs/enqueue"
+ {{- end}}
+ {{- if .Has "outbox"}}
+ "{{.Module}}/internal/platform/outbox"
+ {{- end}}
+ {{- end}}
  "{{.Module}}/services/{{.Name}}/internal/config"
  {{if .Client}}
+ {{- if not .Features}}
  "context"
+ {{- end}}
  "{{.Module}}/internal/gen/{{.Client}}v1"
  "{{.Module}}/internal/platform/peer"
+ {{- if not .Features}}
  "google.golang.org/grpc"
+ {{- end}}
  {{end}}
 )
 
 type ServiceContext struct {
  Config config.Config
+ {{- if .Features}}
+ Pool *pgxpool.Pool
+ {{- end}}
+ {{- if .Has "idempotency"}}
+ RequestKey func(http.Header)(string,error)
+ {{- end}}
+ {{- if .River}}
+ Jobs *river.Client[pgx.Tx]
+ {{- end}}
  {{if .Client}}
  Peer {{.Client}}v1.{{title .Client}}ServiceClient
  conn *grpc.ClientConn
  {{end}}
 }
 
-{{if .Client}}
+{{if or .Client .Features}}
 func NewServiceContext(c config.Config) (*ServiceContext,error) {
+ {{- if .Features}}
+ s:=&ServiceContext{Config:c}
+ {{if .Has "idempotency"}}s.RequestKey=idempotency.Key{{end}}
+ {{if .River}}
+ inserter,err:=enqueue.NewInserter()
+ if err!=nil{return nil,err}
+ s.Jobs=inserter
+ {{end}}
+ ctx,cancel:=context.WithTimeout(context.Background(),2*time.Second)
+ defer cancel()
+ pool,err:=postgres.NewPool(ctx,"{{.Name}}",c.Postgres)
+ if err!=nil{return nil,err}
+ if err:=pool.Ping(ctx);err!=nil{pool.Close();return nil,err}
+ s.Pool=pool
+ {{if .Client}}
+ conn,err:=peer.Connect(c.Config,c.Peer)
+ if err!=nil {
+  pool.Close()
+  return nil,err
+ }
+ s.Peer={{.Client}}v1.New{{title .Client}}ServiceClient(conn)
+ s.conn=conn
+ {{end}}
+ return s,nil
+ {{- else}}
  conn,err:=peer.Connect(c.Config,c.Peer)
  if err!=nil {return nil,err}
  return &ServiceContext{Config:c,Peer:{{.Client}}v1.New{{title .Client}}ServiceClient(conn),conn:conn},nil
+ {{- end}}
 }
 
+{{if .Has "outbox"}}
+func (s *ServiceContext) Enqueue(ctx context.Context,tx pgx.Tx,pub outbox.PublishEventV1)(int64,error){
+ return outbox.Enqueue(ctx,tx,s.Jobs,pub)
+}
+{{end}}
+
 func (s *ServiceContext) Ready(ctx context.Context) bool {
- return peer.Ready(ctx,s.conn)
+ {{- if and .Client (not (.Has "idempotency"))}}
+ return {{if .Features}}s.Pool.Ping(ctx)==nil && {{end}}peer.Ready(ctx,s.conn)
+ {{- else}}
+ return s.Pool.Ping(ctx)==nil
+ {{- end}}
 }
 
 func (s *ServiceContext) Close() error {
- return s.conn.Close()
+ {{- if .Features}}
+ s.Pool.Close()
+ {{- end}}
+ {{if .Client}}return s.conn.Close(){{else}}return nil{{end}}
 }
 {{else}}
 func NewServiceContext(c config.Config) *ServiceContext {

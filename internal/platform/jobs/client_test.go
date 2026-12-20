@@ -1,0 +1,44 @@
+package jobs_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"example.com/backend/internal/platform/jobs"
+	"example.com/backend/internal/platform/jobs/enqueue"
+	"github.com/riverqueue/river"
+)
+
+type args struct{}
+
+func (args) Kind() string { return "test_work_v1" }
+
+func TestProducerOnlyParticipatesInCallerTransaction(t *testing.T) {
+	client, err := enqueue.NewInserter()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Insert(t.Context(), args{}, nil); err == nil {
+		t.Fatal("insert outside the caller transaction succeeded")
+	}
+	if err := client.Start(t.Context()); err == nil {
+		t.Fatal("producer admitted as a worker")
+	}
+}
+
+func TestWorkerRefusesEmptyRegistryAndEarlyStop(t *testing.T) {
+	registry := jobs.NewRegistry()
+	if err := jobs.Run(t.Context(), nil, registry); !errors.Is(err, jobs.ErrRegistry) {
+		t.Fatalf("empty registry returned %v", err)
+	}
+	jobs.Register(registry, "default", 1, river.WorkFunc(func(context.Context, *river.Job[args]) error {
+		t.Error("work admitted during stop")
+		return nil
+	}))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := jobs.Run(ctx, nil, registry); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-cancelled start returned %v", err)
+	}
+}

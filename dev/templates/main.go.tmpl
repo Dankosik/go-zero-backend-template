@@ -28,10 +28,10 @@ func main() {
  }
 }
 
-func run(file string) {{if .Client}}(err error){{else}}error{{end}} {
+func run(file string) {{if or .Client .Features}}(err error){{else}}error{{end}} {
  var c config.Config
  if err:=conf.Load(file,&c);err!=nil{return err}
- {{if .Client}}
+ {{if or .Client .Features}}
  ctx,err:=svc.NewServiceContext(c)
  if err!=nil{return err}
  defer func(){if closeErr:=ctx.Close();err==nil{err=closeErr}}()
@@ -39,7 +39,7 @@ func run(file string) {{if .Client}}(err error){{else}}error{{end}} {
  ctx:=svc.NewServiceContext(c)
  {{end}}
  {{if eq .Kind "api"}}
- s,err:=web.New("{{.Name}}",c.Config,{{if .Client}}ctx.Ready{{else}}nil{{end}})
+ s,err:=web.New("{{.Name}}",c.Config,{{if or .Client .Features}}ctx.Ready{{else}}nil{{end}})
  if err!=nil{return err}
  defer s.Stop()
  handler.RegisterHandlers(s,ctx)

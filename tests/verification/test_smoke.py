@@ -12,19 +12,22 @@ PROBE = """package probe_test
 import (
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 )
 
 func TestContainers(t *testing.T) {
-	t.Run(os.Getenv("PROBE_ID"), func(t *testing.T) {
-		count, err := strconv.Atoi(os.Getenv("PROBE_COUNT"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for range count {
-			t.Run("isolated", func(t *testing.T) {})
-		}
-	})
+	count, err := strconv.Atoi(os.Getenv("PROBE_COUNT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range strings.Split(os.Getenv("PROBE_ID"), ",") {
+		t.Run(id, func(t *testing.T) {
+			for range count {
+				t.Run("isolated", func(t *testing.T) {})
+			}
+		})
+	}
 }
 """
 
@@ -37,8 +40,11 @@ class BatchResults(unittest.TestCase):
             pkg = root / "dev/internal/probe"
             pkg.mkdir(parents=True)
             (pkg / "probe_test.go").write_text(PROBE)
-            (root / "dev/images.sh").write_text('[[ $1 == image && $2 == orders/isolated ]]\n')
+            (root / "dev/images.sh").write_text(
+                '[[ $1 == image && $2 == orders/isolated ]] && mkdir "$3" && cp plan.json "$3/"\n')
             target = "orders/isolated"
+            owner = ["catalog/catalog", "orders/orders", target]
+            grouped = "orders/orders," + target
             cases = [
                 ("runtime", [target], target, 1, True),
                 ("verify", [target], target, 1, True),
@@ -48,13 +54,18 @@ class BatchResults(unittest.TestCase):
                 ("runtime", ["orders"], "orders", 1, False),
                 ("runtime", [target], target, 2, False),
                 ("verify", [target], target, 2, False),
-                ("smoke", [], target, 1, True),
-                ("smoke", [], target, 0, False),
-                ("smoke", [], target, 2, False),
+                ("smoke", [target], target, 1, True),
+                ("smoke", [target], target, 0, False),
+                ("smoke", [target], target, 2, False),
+                ("smoke", owner, grouped, 1, True),
+                ("smoke", owner, target, 1, False),
+                ("smoke", owner, ",".join(owner), 1, False),
+                ("verify", owner, ",".join(owner), 1, True),
+                ("runtime", owner, grouped, 1, False),
             ]
             for action, ids, actual, count, success in cases:
                 with self.subTest(action=action, count=count, ids=ids, actual=actual):
-                    plan = {"targets": [{"id": name} for name in ids]}
+                    plan = {"targets": [{"id": name, "postgres": ids == owner} for name in ids]}
                     (root / "plan.json").write_text(json.dumps(plan))
                     args = ["bash", DRIVER, action, target if action == "smoke" else root]
                     env = os.environ | {"GOWORK": "off", "PROBE_ID": actual, "PROBE_COUNT": str(count)}

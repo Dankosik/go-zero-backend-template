@@ -1,0 +1,69 @@
+package relay_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
+
+	"example.com/backend/internal/platform/event"
+	"example.com/backend/internal/platform/outbox"
+	"example.com/backend/internal/platform/outbox/relay"
+)
+
+func TestRelayRefusesUnconfirmedOrUnauthorizedPublication(t *testing.T) {
+	binding := event.Binding{Subject: "meters.reading.v1", Source: "urn:meters", Type: "reading.v1", Schema: "urn:reading:v1"}
+	m, err := binding.Encode("019b9523-d718-7871-9e50-8abedb47bcb7", "meter", 1, time.Now(), []byte{8, 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := outbox.New("METERS", m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		revoke bool
+		ack    *jetstream.PubAck
+		err    error
+	}{
+		{name: "revoked", revoke: true},
+		{name: "missing"},
+		{name: "wrong stream", ack: &jetstream.PubAck{Stream: "NEXT", Sequence: 1}},
+		{name: "zero sequence", ack: &jetstream.PubAck{Stream: "METERS", Duplicate: true}},
+		{name: "uncertain", ack: &jetstream.PubAck{Stream: "METERS", Sequence: 1}, err: errors.New("private marker")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := &river.Job[outbox.PublishEventV1]{JobRow: &rivertype.JobRow{ID: 2, Queue: outbox.Queue}, Args: pub}
+			var sends int
+			w := relay.Worker{
+				Authorize: func(_ context.Context, id int64, stored outbox.PublishEventV1) error {
+					if tc.revoke || id != 2 || stored.Binding() != pub.Binding() {
+						return errors.New("private marker")
+					}
+					return nil
+				},
+				Publish: func(ctx context.Context, destination string, msg *nats.Msg) (*jetstream.PubAck, error) {
+					sends++
+					if _, ok := ctx.Deadline(); !ok || destination != "METERS" || msg.Subject != m.Subject ||
+						msg.Header.Get("Nats-Msg-Id") != pub.EventID || string(msg.Data) != string(m.Data) {
+						t.Fatal("unbounded attempt or publication changed")
+					}
+					return tc.ack, tc.err
+				},
+			}
+			want, count := "publication_unconfirmed", 1
+			if tc.revoke {
+				want, count = "publication_not_authorized", 0
+			}
+			if err := w.Work(t.Context(), job); err == nil || err.Error() != want || sends != count {
+				t.Fatalf("got %v after %d sends", err, sends)
+			}
+		})
+	}
+}

@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package orders.events.v1;
+
+message OrderDrafted {
+  string draft_id = 1;
+  string product_id = 2;
+  optional int32 quantity = 3;
+  optional int64 amount_minor = 4;
+  string currency = 5;
+  optional int64 offer_revision = 6;
+}

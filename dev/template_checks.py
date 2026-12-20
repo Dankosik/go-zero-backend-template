@@ -15,24 +15,29 @@ PROSE = re.compile(
     r"docs/(?:patterns/research/[a-z0-9-]+|(?:architecture|development|patterns|operations)/README|"
     r"decisions/(?:[a-z0-9-]+|README)|technology|roadmap)|api/foundation|tests/(?:repository(?:-build)?|foundation)|"
     r"(?:tests(?:/compatibility)?|api(?:/(?:events|http|proto))?|services(?:/[a-z0-9]+)?|"
-    r"internal/(?:shared|gen|platform(?:/[a-z0-9-]+)?))/README)\.md"
+    r"internal/(?:shared|gen|platform(?:/(?:cache|identity|inbox|observability|outbox|postgres|redis|testkit))?))/README)\.md"
 )
 
 
-DATA_SECTION = re.compile(rb"""(?i)(?:^|[\s,{])["']?(?:postgres|cache)["']?\s*:""")
+DATA_SECTION = re.compile(
+    rb"""(?i)(?:^|[\s,{])["']?(?:postgres|cache|jobs|outbox|inbox|jetstream|messaging)["']?\s*:""")
 
 
 def data_input(path, old):
     if path.endswith(".sql") or path in {"go.mod", "go.sum", "build/Dockerfile", "build/docker-bake.hcl",
                                        ".dockerignore", "justfile", "dev/postgres.just"}:
         return True
-    if path.startswith(("tests/adoption/testdata/", "tests/integration/", "dev/migrate/")):
+    if path.startswith(("tests/adoption/testdata/", "tests/integration/", "dev/migrate/",
+                        "internal/gen/events/")):
+        return True
+    if path.startswith("api/events/") and path.endswith(".proto"):
         return True
     if path.startswith(("internal/platform/postgres/", "internal/platform/redis/", "internal/platform/web/", "internal/platform/local/",
                         "dev/generator/", "dev/repo/")) and path.endswith(".go"):
         return True
     if path.startswith(("dev/templates/goctl/api/", "dev/templates/api-", "dev/templates/main.",
-                        "dev/templates/service.", "dev/templates/config.", "dev/templates/context.")):
+                        "dev/templates/service.", "dev/templates/config.", "dev/templates/context.",
+                        "dev/templates/durable", "dev/templates/task", "dev/templates/buf.")):
         return True
     owner = re.match(r"services/([a-z][a-z0-9]*)/", path)
     if owner and not PROSE.fullmatch(path):
@@ -40,7 +45,7 @@ def data_input(path, old):
         if old.strip(b"0") and re.fullmatch(r"services/\w+/etc/[^/]+\.yaml", path):
             if DATA_SECTION.search(git("cat-file", "blob", old)):
                 return True
-        return (root / "migrations").exists() or any(
+        return (root / "migrations").exists() or (root / "postgres.json").exists() or any(
             DATA_SECTION.search(config.read_bytes()) for config in (root / "etc").glob("*.yaml"))
     return False
 
@@ -84,11 +89,11 @@ def profile(inputs):
                                            (b":100644", b"100644", b"M")):
             return "full", "deletion, move or file mode change"
         path = os.fsdecode(filename)
-        if re.fullmatch(r"tests/adoption/testdata/([a-z][a-z0-9]*)/services/\1/migrations/[^/]+\.sql", path):
+        if re.fullmatch(r"tests/adoption/testdata/(notes)/services/\1/migrations/[^/]+\.sql", path):
             kinds.add("data")
             continue
         if data_input(path, old):
-            return "full", "data runtime, distribution or verification input"
+            return "full", "data, messaging, distribution or verification input"
         if PROSE.fullmatch(path):
             if any(b"//go:embed" in f.read_bytes()
                    for directory in Path(path).parents for f in directory.glob("*.go")):
@@ -239,10 +244,11 @@ def main(cmd, *args):
                 and product["generation"]["mounts"] == ["product", "scratch"],
                 "Incomplete or stale product verification")
         phases = scratch / "phases"
-        require(phases.read_text().splitlines() == ["plain", "source", "contracts", "data", "security", "images"],
+        require(phases.read_text().splitlines() == [
+            "plain", "source", "contracts", "data", "messaging", "security", "images"],
                 "Incomplete parallel template verification")
         write(folder / "product.json", product)
-        phases.write_text("plain\nsource\ncontracts\ndata\nproduct\nsecurity\nimages\n")
+        phases.write_text("plain\nsource\ncontracts\ndata\nmessaging\nproduct\nsecurity\nimages\n")
     elif cmd == "check-export":
         root = Path(args[0])
         files = json.loads((root / ".foundation-files.json").read_bytes())["files"]

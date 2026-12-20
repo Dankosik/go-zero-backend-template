@@ -132,6 +132,10 @@ func (g group) removeProcesses(t *testing.T) {
 
 func (g group) cleanup(t *testing.T) {
 	g.removeProcesses(t)
+	g.cleanupStores(t)
+}
+
+func (g group) cleanupStores(t *testing.T) {
 	for _, id := range slices.Backward(g.storeIDs) {
 		if docker(t, "ps", "-aq", "--no-trunc", "--filter", "id="+id, "--filter", "label="+ownerLabel+g.Owner,
 			"--filter", "label=dev.smoke.project="+g.Project) != id {
@@ -145,7 +149,7 @@ func (g group) cleanup(t *testing.T) {
 		} else if !t.Failed() && docker(t, "inspect", "--format", "{{.State.Running}}", id) == "true" {
 			docker(t, "stop", "--timeout", "8", id)
 		}
-		if role == "valkey" {
+		if role == "valkey" || role == "nats" {
 			checkLogs(t, id)
 		}
 		docker(t, "rm", "-fv", id)
@@ -200,6 +204,9 @@ func (g *group) launch(t *testing.T, p process, network, role string) string {
 	} else {
 		g.AppContainer = id
 	}
+	if p.Once && docker(t, "wait", id) != "0" {
+		t.Fatal("one-shot worker did not complete successfully")
+	}
 	g.inspect(t, id, p, network)
 	return id
 }
@@ -245,12 +252,16 @@ func (g group) inspect(t *testing.T, id string, p process, network string) {
 		delete(files, binding.Destination)
 	}
 	if c.Image != p.ImageID || c.Config.Image != p.Ref || !c.Config.valid() || c.Path != "/app" || !slices.Equal(c.Args, c.Config.Cmd) ||
-		!c.State.Running || c.State.OOMKilled || c.Config.Labels["dev.smoke.owner"] != g.Owner ||
+		c.State.Running == p.Once || c.State.OOMKilled || c.Config.Labels["dev.smoke.owner"] != g.Owner ||
 		len(files) != 0 || h.PublishAllPorts ||
 		!h.ReadonlyRootfs || h.Privileged || h.NetworkMode != network || len(h.PortBindings) > 0 || len(h.CapAdd) > 0 ||
 		!slices.Equal(h.CapDrop, []string{"ALL"}) || !slices.Contains(h.SecurityOpt, "no-new-privileges:true") ||
 		h.Memory != 256<<20 || h.NanoCpus != 1e9 || h.PidsLimit != 128 || fmt.Sprintf("%x", sha256.Sum256(read(t, p.File))) != p.Hash {
 		t.Fatalf("%s runtime image, config, network or isolation mismatch", p.ID)
+	}
+	if p.Once {
+		checkLogs(t, id)
+		return
 	}
 	ps := docker(t, "top", id, "-eo", "pid,user,group")
 	for line := range strings.SplitSeq(ps, "\n") {

@@ -1,0 +1,153 @@
+package event
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"net/url"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+func attributes(header map[string][]string) (map[string]string, error) {
+	h := make(map[string]string, len(header))
+	for name, values := range header {
+		if name == "" || !printable(name) || strings.ContainsAny(name, " :") || len(values) != 1 || !printable(values[0]) {
+			return nil, ErrInvalid
+		}
+		key := strings.ToLower(name)
+		if _, exists := h[key]; exists {
+			return nil, ErrInvalid
+		}
+		value := values[0]
+		switch key {
+		case "ce-specversion", "ce-id", "ce-source", "ce-type", "ce-subject", "ce-time", "ce-dataschema",
+			"ce-datacontenttype", "ce-entityrevision", "ce-causationid":
+			decoded, err := decodeAttribute(value)
+			if err != nil {
+				return nil, err
+			}
+			value = decoded
+		case "content-type":
+			if !strings.EqualFold(value, contentType) {
+				return nil, ErrUnsupported
+			}
+		default:
+			if strings.HasPrefix(key, "ce-") {
+				return nil, ErrUnsupported
+			}
+		}
+		h[key] = value
+	}
+	for _, key := range []string{"ce-specversion", "ce-id", "ce-source", "ce-type", "ce-subject", "ce-time",
+		"ce-dataschema", "ce-datacontenttype", "nats-msg-id"} {
+		if h[key] == "" {
+			return nil, ErrInvalid
+		}
+	}
+	return h, nil
+}
+
+func printable(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < ' ' || s[i] > '~' {
+			return false
+		}
+	}
+	return true
+}
+
+func encodeAttribute(s string) string {
+	const hex = "0123456789ABCDEF"
+	var encoded strings.Builder
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < '!' || b > '~' || b == '"' || b == '%' {
+			encoded.WriteByte('%')
+			encoded.WriteByte(hex[b>>4])
+			encoded.WriteByte(hex[b&15])
+		} else {
+			encoded.WriteByte(b)
+		}
+	}
+	return encoded.String()
+}
+
+func decodeAttribute(s string) (string, error) {
+	if !printable(s) {
+		return "", ErrInvalid
+	}
+	if strings.HasPrefix(s, `"`) {
+		if len(s) < 2 || s[len(s)-1] != '"' {
+			return "", ErrInvalid
+		}
+		var unquoted strings.Builder
+		for i := 1; i < len(s)-1; i++ {
+			switch s[i] {
+			case '\\':
+				i++
+				if i == len(s)-1 {
+					return "", ErrInvalid
+				}
+			case '"':
+				return "", ErrInvalid
+			}
+			unquoted.WriteByte(s[i])
+		}
+		s = unquoted.String()
+	} else if strings.ContainsAny(s, ` "`) {
+		return "", ErrInvalid
+	}
+	value, err := url.PathUnescape(s)
+	if err != nil || !utf8.ValidString(value) || strings.IndexFunc(value, unicode.IsControl) != -1 {
+		return "", ErrInvalid
+	}
+	return value, nil
+}
+
+func MarshalHeader(header map[string][]string) ([]byte, error) {
+	if header == nil {
+		return json.Marshal(nil)
+	}
+	wire := make(map[string][][]byte, len(header))
+	for name, values := range header {
+		var raw [][]byte
+		if values != nil {
+			raw = make([][]byte, len(values))
+			for i, value := range values {
+				raw[i] = []byte(value)
+			}
+		}
+		wire[base64.StdEncoding.EncodeToString([]byte(name))] = raw
+	}
+	return json.Marshal(wire)
+}
+
+func UnmarshalHeader(raw []byte) (map[string][]string, error) {
+	var wire map[string][][]byte
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return nil, ErrInvalid
+	}
+	if wire == nil {
+		return nil, nil
+	}
+	header := make(map[string][]string, len(wire))
+	for key, bytes := range wire {
+		name, err := base64.StdEncoding.DecodeString(key)
+		if err != nil || base64.StdEncoding.EncodeToString(name) != key {
+			return nil, ErrInvalid
+		}
+		var values []string
+		if bytes != nil {
+			values = make([]string, len(bytes))
+			for i, value := range bytes {
+				if value == nil {
+					return nil, ErrInvalid
+				}
+				values[i] = string(value)
+			}
+		}
+		header[string(name)] = values
+	}
+	return header, nil
+}

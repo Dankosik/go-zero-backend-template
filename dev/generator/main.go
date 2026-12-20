@@ -25,10 +25,10 @@ func main() {
 func runServices(args []string, extraUsage string) error {
 	if len(args) > 0 && args[0] == "verify-tools" {
 		if len(args) == 1 {
-			return verifyTools(rpcTools)
+			return verifyTools(rpcTools, false)
 		}
 		if len(args) == 2 && args[1] == "--api" {
-			return verifyTools(apiTools)
+			return verifyTools(apiTools, false)
 		}
 		for _, name := range args[1:] {
 			if toolPackages[name] == "" {
@@ -52,24 +52,33 @@ func runServices(args []string, extraUsage string) error {
 	}
 	defer os.Remove(lock)
 
+	installed, err := profile.Installed(path)
+	if err != nil {
+		return err
+	}
 	var outputs plan
 	switch {
-	case len(args) >= 3 && len(args) <= 4 && args[0] == "add-service":
-		s := service{Module: path, Service: profile.Service{Name: args[1], Kind: args[2]}}
-		if len(args) == 4 {
-			client, ok := strings.CutPrefix(args[3], "--rpc-client=")
-			if !ok || client == "" {
-				return errors.New("expected --rpc-client=name")
-			}
-			s.Client = client
+	case len(args) >= 3 && args[0] == "add-worker":
+		if err := verifyTools(goOnly, false); err != nil {
+			return err
 		}
-		if err := s.Validate(); err != nil {
+		owner, _, err := loadProfile(path, args[1])
+		if err != nil {
+			return err
+		}
+		if err := owner.addWorker(&outputs, args[2], args[3:], installed); err != nil {
+			return err
+		}
+		return outputs.apply(".", false)
+	case len(args) >= 3 && args[0] == "add-service":
+		s := service{Module: path, Service: profile.Service{Name: args[1], Kind: args[2]}}
+		if err := s.configure(args[3:], installed); err != nil {
 			return err
 		}
 		if _, err := os.Lstat("services/" + s.Name); !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("service directory unavailable: %s", s.Name)
 		}
-		if err := verifyTools(s.tools()); err != nil {
+		if err := verifyTools(s.tools(), false); err != nil {
 			return err
 		}
 		if err := s.render(&outputs, ""); err != nil {
@@ -78,7 +87,7 @@ func runServices(args []string, extraUsage string) error {
 		return outputs.apply(".", false)
 	case len(args) == 1 && (args[0] == "generate" || args[0] == "check"):
 		check := args[0] == "check"
-		owners, err := discoverOwners()
+		owners, events, err := discoverOwners()
 		if err != nil {
 			return err
 		}
@@ -94,10 +103,14 @@ func runServices(args []string, extraUsage string) error {
 			if err != nil {
 				return fmt.Errorf("%s: %w", file, err)
 			}
+			if err := s.checkSelection(installed); err != nil {
+				return fmt.Errorf("%s: %w", file, err)
+			}
+			s.EventVersions = events[owner]
 			need = max(need, s.tools())
 			inputs = append(inputs, input{s, file, hash})
 		}
-		if err := verifyTools(need); err != nil {
+		if err := verifyTools(need, len(events) != 0); err != nil {
 			return err
 		}
 		for _, in := range inputs {
@@ -113,22 +126,34 @@ func runServices(args []string, extraUsage string) error {
 		}
 		return nil
 	default:
-		return errors.New("use " + extraUsage + "add-service NAME api|rpc|worker [--rpc-client=NAME], generate, check or verify-tools [--api]")
+		return errors.New("use " + extraUsage + "add-service NAME api|rpc|worker [--rpc-client=NAME] [--jobs] [--outbox] [--inbox] [--idempotency], add-worker NAME COMMAND [--jobs] [--outbox] [--inbox] [--preview], generate, check or verify-tools [--api]")
 	}
 }
 
-func discoverOwners() ([]string, error) {
+func discoverOwners() ([]string, map[string]map[string]string, error) {
 	owners := make(profile.Owners)
-	for _, root := range []string{"services", "api/http", "api/proto"} {
+	events := make(map[string]map[string]string)
+	for _, root := range []string{"services", "api/http", "api/proto", "api/events"} {
 		err := walkOptional(root, func(file string, entry fs.DirEntry) error {
 			owners.Observe(strings.Split(file, "/"), !entry.IsDir())
+			if root == "api/events" && !entry.IsDir() && strings.HasSuffix(file, ".proto") {
+				owner, version, err := profile.EventSource(file)
+				if err != nil {
+					return err
+				}
+				if events[owner] == nil {
+					events[owner] = make(map[string]string)
+				}
+				events[owner][strings.TrimPrefix(file, "api/events/")] = version
+			}
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return owners.Names()
+	names, err := owners.Names()
+	return names, events, err
 }
 
 func walkOptional(root string, visit func(string, fs.DirEntry) error) error {
@@ -148,8 +173,11 @@ func walkOptional(root string, visit func(string, fs.DirEntry) error) error {
 
 type service struct {
 	profile.Service
-	Module string `json:"-"`
-	Remote bool   `json:"-"`
+	Module        string            `json:"-"`
+	Remote        bool              `json:"-"`
+	Command       string            `json:"-"`
+	Reconcile     bool              `json:"-"`
+	EventVersions map[string]string `json:"-"`
 }
 
 func digest(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }

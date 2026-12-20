@@ -75,7 +75,18 @@ func (p platform) packages(module, pattern string) ([]goPackage, error) {
 		return nil, err
 	}
 	var packages []goPackage
-	imports := make(map[string]dataSources)
+	imports := map[string]dataSources{
+		"github.com/pressly/goose/v3":              migration,
+		"github.com/riverqueue/river/rivermigrate": migration,
+		"github.com/riverqueue/river":              river,
+		"github.com/jackc/pgx/v5":                  pgx,
+		"github.com/nats-io/nats.go":               nats,
+		module + "/internal/platform/outbox/relay": relay,
+		module + "/internal/platform/jobs":         executor,
+		module + "/internal/platform/inbox":        inbox,
+		module + "/internal/platform/outbox":       outbox,
+		module + "/internal/platform/idempotency":  idempotency,
+	}
 	for _, feature := range dataFeatures {
 		imports[path.Join(module, feature.dir)] = feature.source
 	}
@@ -124,12 +135,12 @@ func (p platform) packages(module, pattern string) ([]goPackage, error) {
 }
 
 func (p platform) check(inv inventory) error {
-	expected := make(map[string]target)
+	expected := make(map[string]*target)
 	for _, tool := range inv.Tools {
-		expected[tool] = target{}
+		expected[tool] = nil
 	}
-	for _, t := range inv.Targets {
-		expected[strings.TrimPrefix(t.Package, "./")] = t
+	for i, t := range inv.Targets {
+		expected[strings.TrimPrefix(t.Package, "./")] = &inv.Targets[i]
 	}
 	packages, err := p.packages(inv.module, "./...")
 	if err != nil {
@@ -143,10 +154,15 @@ func (p platform) check(inv inventory) error {
 		if !ok {
 			return fmt.Errorf("%s: unexpected main package", pkg.Dir)
 		}
-		if t.ID != "" {
+		if t != nil {
 			if err := t.checkDataImports(pkg.importedData); err != nil {
 				return err
 			}
+			jobs := pkg.importedData&river != 0
+			if p == linux && t.Jobs != jobs {
+				return fmt.Errorf("%s: platform-specific River dependency", t.ID)
+			}
+			t.Jobs = jobs
 		}
 		delete(expected, pkg.Dir)
 	}

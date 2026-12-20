@@ -98,19 +98,21 @@ message TripleResponse {
 }
 ```
 
-Run `just generate`. Implement the new method in `services/maths/internal/logic/triplelogic.go`. Return InvalidArgument for a missing value and construct the explicit result as in Double. Use the generated `Peer.Triple` with the request context in the caller's adapter. Validate the response before exposing it. Keep the existing method for older callers. Run `just schema` and `just foundation`. After committing a baseline with a schema, compare to that revision using `buf breaking --against '.git#branch=YOUR_BASE'`. For releases also exercise real mixed-version calls.
+Run `just generate`. Implement the new method in `services/maths/internal/logic/triplelogic.go`. Return InvalidArgument for a missing value and construct the explicit result as in Double. Use the generated `Peer.Triple` with the request context in the caller's adapter. Validate the response before exposing it. Keep the existing method for older callers. Run `just schema` and `just foundation`. After committing the changes, compare to a prior revision using `just contracts BASE_SHA`. For releases also exercise real mixed-version calls.
 
 ## Routine checks
 
 `just fmt` formats Go files. `just build` builds all packages, `just test` runs uncached ordinary tests and `just check` adds tool, formatting, dependency, schema, regeneration, import and vet checks. `just foundation` adds the race detector and the template's [tagged subprocess suites](../../tests/foundation.md) when present. Generated products have their own tests. Review the changes to contracts, profiles, generated files and editable scaffolds together.
 
+On a committed template with local Docker, run `just messaging` to install the pinned generators and broker tools and exercise the [required Messaging cases](../../dev/policy/messaging-tests.txt). Use the [Data procedure](../../tests/data.md) separately for Notes and the four Data exports. Both inventories are required for full template verification. During iteration, with the tools active, run an individual case such as `PATH="$PWD/.tools/bin:$PATH" go test -count=1 -tags messaging -run '^TestDeliveryAndReconnect$' ./tests/integration/jetstream`.
+
 ## Verify a change
 
 During iteration run the closest package test or `just test quotes`. Commit the change before reproducing CI. On a clean checkout use `just verify-change "$BASE_SHA"` to apply the [profile rules](../../.github/workflows/README.md#profiles), or `just pr "$BASE_SHA"` for all phases including documentation. Use the exact tested merge and the event base when investigating a PR. A local scan uses `base..tested` while the hosted PR uses `base..head` and also checks the merge checkout.
 
-Use `just list-targets` for service/command IDs. `just build S` and `just run S` select the primary command S/S. For another role use its full ID. The native output is `out/bin/S/C/app`. The two repository tools live under `out/bin/_tools/dev`. Use `just test S` to test a specific service. A new process must be a complete Go package in `services/S/cmd/C` with a readable `services/S/etc/C.yaml` and a [probe](../../deploy/README.md). For an extra worker add `{"kind":"worker"}` in `services/S/smoke/C/case.json`. Its command name may contain internal hyphens. Keep the primary profile generator-owned.
+Use `just list-targets` for service/command IDs. `just build S` and `just run S` select the primary command S/S. For another role use its full ID. The native output is `out/bin/S/C/app`. Repository tools live under `out/bin/_tools/dev`. Use `just test S` to test a specific service. A new process must be a complete Go package in `services/S/cmd/C` with a readable `services/S/etc/C.yaml` and a [probe](../../deploy/README.md). Use `just add-worker S C` for a disposable ticker or select a [durable command](../../dev/templates/product.md#add-a-durable-command). Keep the primary profile generator-owned.
 
-Before repository verification run `mise install --locked` and activate the full set. Use `just doctor` for the core setup including the full generators, `just doctor image` for additional Docker and jq checks or, after `just audit-tools`, `just doctor release`. The full gate needs Python 3.11+, Bash, Git, curl, a race-capable C compiler, a local Docker daemon with Buildx and Compose, network access to public dependencies and several GB of temporary storage. Linux amd64 installs checked CLI plugins in an isolated configuration. No GitHub token is required locally.
+Before repository verification run `mise install --locked` and activate the full set. Use `just doctor` for generation and `just doctor image` for local containers. Before `just doctor release`, run `just audit-tools`. For the template or a product with JetStream, also run `bash dev/tools.sh messaging` to install the pinned server and CLI. The full gate installs these tools itself. It needs Python 3.11+, Bash, Git, curl, a race-capable C compiler, a local Docker daemon with Buildx and Compose, network access to public dependencies and several GB of temporary storage. Linux amd64 installs checked CLI plugins in an isolated configuration. No GitHub token is required locally.
 
 On a clean checkout with full history use a distinct full baseline commit. To reproduce a GitHub pull request, use its exact merge SHA as HEAD and the event's base SHA. Pass that base to each command below.
 
@@ -131,22 +133,28 @@ Use the [export options](../../README.md#choose-data-integrations) once, from th
 
 An export failure leaves the destination unpublished. For an existing product compare two fresh exports under different names. Apply a reviewed change to the original input set, selected integrations, metadata and toolchain together. On conflict stop and preserve product edits. Never copy a fresh export over a live project.
 
-## Future commands
+## Add durable messaging
 
-The remaining examples describe later stages. Service-level component flags, add-component, messaging tests and an automated upgrade engine are still planned.
-
-### Start a product with infrastructure
+For a new product, select the shared assets at export. Then choose the processes that use them. This example gives one owner an API, a publication worker, a consumer and a reconciliation command.
 
 ```bash
-just new-project github.com/company/marketplace ../marketplace
-cd ../marketplace
-just add-service catalog rpc --postgres --cache
-just add-service orders api --postgres --rpc-client=catalog --outbox --idempotency --identity
-just add-service inventory worker --postgres --inbox --outbox
-just add-service notifications worker --postgres --inbox --jobs
+just new-project example.org/records ../records --outbox --inbox --idempotency
+cd ../records
+mise trust
+mise install --locked
+just tools
+just add-service records api --outbox --idempotency
+just add-worker records receive --preview --inbox
 ```
 
-The generated project should contain the selected module path, version record, pinned tools, local configuration, builds, tests, documentation and CI. It should have no shop-specific code. The names above describe independently created services. A service author still defines business contracts and operations.
+Inspect the planned SQL, durable worker roles and smoke cases. Apply the change and check the command inventory.
+
+```bash
+just add-worker records receive --inbox
+just list-targets --json
+```
+
+Expect `records/records`, `records/records-worker`, `records/receive` and `records/records-reconcile`. The service author defines the business operation, event contract and recovery policy. For an edited product missing a component, follow the [preview, installation and return procedure](../../dev/component.md). Preserve applied migrations and resolve outstanding work before retiring any command.
 
 ### Implement a feature
 
@@ -156,14 +164,9 @@ The generated project should contain the selected module path, version record, p
 4. Write a business test and a failure case. Use the existing transport and dependency checks.
 5. Exercise the built service and its neighbors. Review the generated diff before submitting.
 
-### Extend an existing service
+## Future commands
 
-```bash
-just add-component catalog redis
-just add-component orders outbox
-```
-
-These examples assume services that do not yet have the requested capability. Preview the changes first. Apply explicitly only after inspecting roles, configuration, migration order and conflicts. A repeated request must leave user code intact.
+The following examples describe later stages. Separate integration, end-to-end and resilience recipes and an automated upgrade engine remain planned.
 
 ### Run a local stack
 

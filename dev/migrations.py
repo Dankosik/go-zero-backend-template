@@ -126,7 +126,21 @@ def check(base):
             data = path.read_bytes()
             require(not path.is_symlink() and digest(data) == entry["sha256"], "SQL differs from HEAD")
             lint(tool, path.name, data)
-    return dict(status="pass" if new else "not_applicable", owners=new, squawk=VERSION if new else None)
+    profiles = {}
+    for root in new:
+        if root.startswith(FIXTURE):
+            continue
+        path = Path(root, "postgres.json")
+        committed = git("ls-tree", "HEAD", "--", str(path))
+        require(bool(committed) == path.exists() and
+                (not committed or path.read_bytes() == git("show", f"HEAD:{path}")),
+                "PostgreSQL selection differs from HEAD")
+        profiles[root] = json.loads(subprocess.check_output(
+            ["go", "run", "./dev/migrate", "--plan", Path(root).name]))
+        require("river" not in profiles[root] or any(f["name"].endswith("_river.sql") for f in new[root]),
+                f"{root}: expected the River grant migration")
+    return dict(status="pass" if new else "not_applicable", owners=new, profiles=profiles,
+                squawk=VERSION if new else None)
 
 
 def package(target, image, dest):
@@ -139,7 +153,12 @@ def package(target, image, dest):
     require(any(t["id"] == target and t.get("postgres") is True for t in plan["targets"]),
             "Command has no verified database selection")
     root = Path("services", owner)
-    files = check(None)["owners"][str(root)]
+    checked = check(None)
+    files = checked["owners"][str(root)]
+    profile = checked["profiles"][str(root)]
+    roles = {t["role"] for t in plan["targets"]
+             if t["id"].partition("/")[0] == owner and t.get("postgres")}
+    require(sorted(roles) == profile["roles"], "Database logins disagree with owner commands")
     check_sql = git("show", f"HEAD:{root}/verify.sql")
     require(check_sql == (root / "verify.sql").read_bytes() and
             parse(squawk(), (root / "verify.sql").absolute()) == ["SELECT"],
@@ -163,7 +182,7 @@ def package(target, image, dest):
                                              GOWORK="off", GOENV="off", GOFLAGS="", GOTOOLCHAIN="local"))
         binary.chmod(0o555)
         manifest = dict(owner=owner, target=target, revision=revision, image=image,
-                        binary=digest(binary.read_bytes()), check=digest(check_sql), files=files)
+                        binary=digest(binary.read_bytes()), check=digest(check_sql), files=files, **profile)
         raw = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
         (stage / "manifest.json").write_bytes(raw)
         require(git("rev-parse", "HEAD").decode().strip() == revision and

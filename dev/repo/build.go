@@ -11,6 +11,8 @@ import (
 	"path"
 	"runtime"
 	"strings"
+
+	"example.com/backend/dev/internal/profile"
 )
 
 func (p platform) goBuild(args ...string) error {
@@ -73,7 +75,7 @@ type executable struct {
 
 func inspectImage(module, id, dir string) (*executable, error) {
 	service, command, ok := strings.Cut(id, "/")
-	if !ok || !commandName.MatchString(service) || !commandName.MatchString(command) {
+	if !ok || !profile.ValidCommand(service) || !profile.ValidCommand(command) {
 		return nil, fmt.Errorf("invalid image target %q", id)
 	}
 	for _, name := range []string{"app", "ca.crt"} {

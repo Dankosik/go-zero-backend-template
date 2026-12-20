@@ -2,7 +2,7 @@
 
 Build and run independent go-zero services in one Go module. Start with a local HTTP operation, call a typed RPC peer or create a product without reference services.
 
-**Working today** — local REST, unary zrpc, service scaffolding, pinned generation, independent images, [repository verification](tests/repository.md) and optional [PostgreSQL](internal/platform/postgres/README.md) and [Valkey](internal/platform/redis/README.md) integrations. The [data checks](tests/data.md) exercise one service through concurrent edits, schema changes, outages and process replacement. Keep anonymous operations on an isolated development machine. See the [roadmap](docs/roadmap.md) for what remains open.
+**Working today** — local REST, unary zrpc, service scaffolding, pinned generation, independent images, [repository verification](tests/repository.md) and optional [PostgreSQL](internal/platform/postgres/README.md) and [Valkey](internal/platform/redis/README.md) integrations. The [data checks](tests/data.md) exercise one service through concurrent edits, schema changes, outages and process replacement. [Messaging](tests/messaging.md) adds local durable jobs and a disposable event delivery rehearsal. Keep anonymous operations on an isolated development machine. See the [roadmap](docs/roadmap.md) for what remains open.
 
 ## First request
 
@@ -90,6 +90,12 @@ Choose the files for a **new** product at export. Each process still owns its co
 | `--postgres` | PostgreSQL constructor, provisioning SQL, Goose tool, migration policy and release packaging |
 | `--cache` | Valkey configuration and the direct go-redis client. No migration tool |
 | `--postgres --cache` | Both integrations, independently wired per command |
+| `--idempotency` | PostgreSQL, request key validation and a receipt migration |
+| `--jobs` | PostgreSQL, River, worker grants and a scheduled work scaffold |
+| `--outbox` | Jobs, event encoding, transactional enqueue and a separate JetStream relay |
+| `--inbox` | PostgreSQL, JetStream subscriber, quarantine and reconciliation. Add `--outbox` for required publications |
+
+Select resources again on each service. See the [durable command walkthrough](dev/templates/product.md#add-a-durable-command) for owner-supplied handlers, grants, verification queries and smoke probes. For an edited product, [preview the installation](dev/component.md) from a trusted starter revision.
 
 ### Add a database to one service
 
@@ -123,7 +129,7 @@ There are two outputs at different stages.
 
 | Output | What the developer gets |
 | --- | --- |
-| **Clean product** | A chosen module path, local profiles, service scaffolding, generators, checks, images and source metadata. Select PostgreSQL and cache independently at export. No sample shop or credentials. |
+| **Clean product** | A chosen module path, local profiles, service scaffolding, generators, checks, images and source metadata. Select storage, cache and messaging at export. No sample shop or credentials. |
 | **Reference system** | Today the standalone calculation and quote pair demonstrate local and remote behavior. The [shop](services/README.md) is a later milestone. |
 
 ## Start with a decision
@@ -146,4 +152,4 @@ There are two outputs at different stages.
 
 ## Next milestone
 
-Verify process faults and the complete data release before introducing transactional publication and redelivery.
+Close the [Messaging release gates](tests/messaging-release.md) before relying on the profile in a deployment.

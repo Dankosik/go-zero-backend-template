@@ -1,0 +1,13 @@
+Postgres:
+  Address: 127.0.0.1:5432
+  Database: orders
+  User: orders_worker
+  PasswordFile: /run/orders-worker/password
+  CAFile: /run/orders-worker/ca.crt
+  MaxConns: 8
+JetStream:
+  URL: tls://127.0.0.1:4222
+  CAFile: /run/broker/ca.crt
+  CertFile: /run/broker/client.crt
+  KeyFile: /run/broker/client.key
+  InboxPrefix: _INBOX.orders_pub

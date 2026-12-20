@@ -225,6 +225,8 @@ def go_scan(report, scratch, name, path, profile, *, binary=False, tests=False):
     report["go"].append(dict(mode=mode, target=name, subject=subject, profile=profile, tests=tests,
                              root=root, roots=inventory["roots"], version=inventory["go_version"],
                              modules=len(inventory["modules"])))
+    if binary and "/" in name:
+        report["go"][-1]["dependencies"] = info.get("Deps", [])
     advisories = {v["id"]: v for k, v in messages if k == "osv"}
     matches = {}
     for kind, event in messages:
@@ -304,9 +306,8 @@ def notices(report, folder, name, package):
     libraries = re.findall(r'"([^"\n]+)" contains non-Go code', proc.stderr.decode())
     files = [p for p in destination.rglob("*") if p.is_file()]
     require(files and not any(p.is_symlink() for p in files), "incomplete license notices")
-    report["notices"][name] = dict(files=len(files), non_go_review=libraries)
-    if name == "_tools/dev/migrate":
-        report["notices"][name]["digests"] = {p.relative_to(folder).as_posix(): digest(p) for p in files}
+    report["notices"][name] = dict(files=len(files), non_go_review=libraries,
+                                   digests={p.relative_to(folder).as_posix(): digest(p) for p in files})
 
 
 def source(report, folder, scratch, previous):

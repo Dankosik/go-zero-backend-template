@@ -1,0 +1,16 @@
+Postgres:
+  Address: 127.0.0.1:5432
+  Database: audit
+  User: audit_worker
+  PasswordFile: /run/audit/password
+  CAFile: /run/audit/ca.crt
+  MaxConns: 1
+JetStream:
+  URL: tls://127.0.0.1:4222
+  CAFile: /run/audit/broker/ca.crt
+  CertFile: /run/audit/broker/client.crt
+  KeyFile: /run/audit/broker/client.key
+  InboxPrefix: _INBOX.audit_sub
+LogicalConsumer: audit.order_drafted
+Durable: AUDIT_ORDER_DRAFTED
+Generation: g1

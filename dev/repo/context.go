@@ -27,9 +27,20 @@ func (inv inventory) imageTargets(args []string) ([]target, error) {
 		if err != nil {
 			return nil, err
 		}
+		ids := map[string]bool{}
+		owner, _, _ := strings.Cut(app.ID, "/")
+		shared := app.Postgres && os.Getenv("SMOKE_ACTION") == "smoke"
+		for _, t := range inv.Targets {
+			if t.ID == app.ID || shared && t.Postgres && strings.HasPrefix(t.ID, owner+"/") {
+				ids[t.ID] = true
+				for _, peer := range t.Peers {
+					ids[peer] = true
+				}
+			}
+		}
 		var group []target
 		for _, t := range inv.Targets {
-			if t.ID == app.ID || slices.Contains(app.Peers, t.ID) {
+			if ids[t.ID] {
 				group = append(group, t)
 			}
 		}
@@ -62,10 +73,16 @@ func (inv inventory) imageTargets(args []string) ([]target, error) {
 		}
 		selected = append(selected, t)
 	}
-	if plan.Schema != inv.Schema || !slices.Equal(plan.Tools, inv.Tools) || len(selected) == 0 || !reflect.DeepEqual(plan.Targets, selected) {
+	if plan.Schema != inv.Schema || !slices.Equal(plan.Tools, inv.Tools) || len(selected) == 0 || !slices.EqualFunc(plan.Targets, selected, matchesPlan) {
 		return nil, fmt.Errorf("%s: image plan differs from current inventory", args[1])
 	}
 	return selected, nil
+}
+
+func matchesPlan(planned, actual target) bool {
+	actual.features = nil
+	actual.river = false
+	return reflect.DeepEqual(planned, actual)
 }
 
 func (p platform) imageContexts(inv inventory, dest string) (err error) {

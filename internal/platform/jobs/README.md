@@ -1,13 +1,45 @@
-# Background work
+# Durable local jobs
 
-[Catalog](../README.md) · [Outbox](../outbox/README.md) · [Notifications](../../../services/notifications/README.md)
+Use a periodic loop for a harmless read when missing a tick is acceptable. Wait after each completed call. For a required action, save the operation identity, expected state and deadline in the owner's database. Each replica of the durable worker can run River maintenance.
 
-| Need | Mechanism | Failure owner |
-| --- | --- | --- |
-| Repeat a harmless read | Bounded periodic loop | Each replica may run it. A missed tick can wait for the next interval. |
-| Schedule durable local work | River, with InsertTx when linked to a write | The service owns job kind, schema, deadline and safe retry. |
-| React to another service's event | Durable JetStream consumer and Inbox | The subscription owns acknowledgement and replay. |
+## Enqueue and execute
 
-Use separate queue capacity for ordinary work and event publication. Define retry delay, jitter, timeout, concurrency, stalled-worker rescue, cancellation and retention for each job class. A periodic loop waits for completion before starting another run. Stop acquisition before shutdown. Report overdue or failed work.
+1. Apply the approved River and service migrations to the owner's database. Keep separate application and worker logins. Serving processes never migrate. Reserve worker backends for the queue, maintenance, local effects and one River listener outside the pool limit.
+2. In the producer's service context create one [enqueue.NewInserter](enqueue/client.go). It has no pool. Use `InsertTx(ctx, tx, args, opts)` on the same pgx transaction as the decision. Set `ScheduledAt` from the saved deadline. Roll back every participating write on failure. Reconcile an unknown commit through the original operation identity on the primary.
+3. Give each persisted argument shape a stable kind and a compatibility fixture. In the worker command use [jobs.NewRegistry and jobs.Register](client.go) for every retained kind. Specify one positive concurrency limit per queue. Duplicate kinds or conflicting limits are programming errors. Use a separate queue for publication when selected.
+4. Call `jobs.Run(ctx, pool, registry)` with the worker pool and the process lifetime context. The caller owns the pool. Finish registration before starting. Check state, revision and database time inside the local effect transaction. Use `river.JobCompleteTx[*riverpgxv5.Driver]`, verify the returned state is completed and commit. A stale claim may finish only after proving the obligation has ended or a successor covers it.
 
-An external call can succeed before a worker crashes. Reuse a provider key and reconcile ambiguous outcomes. Test scheduled execution after restart, exhausted attempts, worker interruption and safe replay. Every maintenance leader must recognize outstanding kinds across queues. Preserve job decoders through the entire supported restore and redrive horizon under [ADR 005](../../../docs/decisions/005-delivery-profile.md).
+An external call may succeed before the worker dies. Reuse the original provider key, confirm its outcome and reconcile uncertainty independently. A completion flag alone cannot establish what happened remotely.
+
+## Leader policy and rollout
+
+Every eligible worker uses schema `app`, a generated River client ID and the following local settings. Size production windows from measured outage, repair and replay requirements.
+
+| Setting | Local behavior |
+| --- | --- |
+| Attempts | Ten by default including the first claim. River owns the fourth-power retry delay with jitter. Avoid snoozing because it restores attempts. |
+| Timeouts | Each registered worker inherits the ten-second client timeout even if its own method would disable it. Rescue starts considering running jobs after one minute. |
+| Cleanup | Keep completed jobs for seven days. Cancelled and discarded retention each use the literal duration `-1`. Operators own deliberate disposition and deletion. |
+| Indexes | A non-nil empty reindex list leaves maintenance privileges with the database owner. |
+| Shutdown | Process cancellation stops fetching. River grants one second to finish before cancelling attempt contexts. The caller waits up to three seconds for actual termination. |
+
+Before entering leader election, startup checks all retained job kinds against registered kinds and aliases. `ErrUnknownKind` requires a compatible binary. This check is a snapshot. Stop or upgrade every incompatible replica before enabling a writer that introduces a new kind. Retain decoders across the full supported restore and manual retry window. Roll back only to a binary able to read everything still recoverable. A fetch filter alone cannot protect schema-wide rescue.
+
+On cancellation the admission check rejects work that has yet to enter the worker. River already tracks each admitted execution and joins it before closing `Stopped()`. Release dependencies after a normal return. On `ErrDrainTimeout` terminate the process immediately without running dependency cleanup. An executor may still be using those resources. Allow enough supervisor grace for shutdown and any additional connection drain.
+
+## Detect and repair stalled work
+
+The worker logs queue, kind, attempt, duration, overdue milliseconds and a bounded outcome. Panics and errors become classified failures before River records the attempt. Inspect the owner database independently because a crash may suppress a final log. This query shows the local backlog without exporting job arguments or identifiers.
+
+```sql
+SELECT EXISTS (SELECT FROM app.river_leader WHERE expires_at > now()) AS leader_present;
+
+SELECT queue, kind, state, count(*) AS jobs,
+       max(now() - scheduled_at) FILTER (WHERE scheduled_at <= now()) AS oldest_due,
+       max(now() - attempted_at) FILTER (WHERE state = 'running') AS longest_running
+FROM app.river_job
+WHERE state <> 'completed'
+GROUP BY queue, kind, state;
+```
+
+Check leader presence, compatible registrations, queue capacity, role grants and database health when overdue age grows. A last claim can exhaust attempts before execution. Inspect the original business decision and any external evidence first. For authorized retries, save the repair decision and `JobRetryTx` on the same transaction. Retain unresolved history and close admission before exhausting storage. Never infer a successful effect from an empty queue.

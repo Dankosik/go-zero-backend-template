@@ -1,0 +1,21 @@
+{
+  "envelope_version": 1,
+  "destination": "ORDERS",
+  "event_id": "019b9523-d718-7871-9e50-8abedb47bcb7",
+  "subject": "orders.drafted.v1",
+  "immutable_attributes": {
+    "ce-id": ["019b9523-d718-7871-9e50-8abedb47bcb7"],
+    "Nats-Msg-Id": ["019b9523-d718-7871-9e50-8abedb47bcb7"],
+    "ce-specversion": ["1.0"],
+    "ce-source": ["urn:example:orders"],
+    "ce-type": ["example.orders.drafted.v1"],
+    "ce-subject": ["019b9523-bb75-7370-be43-7d3fe8c3ae37"],
+    "ce-time": ["2026-12-20T12:30:45.123456789Z"],
+    "ce-dataschema": ["urn:example:orders:drafted:v1"],
+    "ce-datacontenttype": ["application/protobuf"],
+    "ce-entityrevision": ["1"]
+  },
+  "payload_base64": "CiQwMTliOTUyMy1iYjc1LTczNzAtYmU0My03ZDNmZThjM2FlMzcSJDAxOWI5NTIzLWQ1NjAtNzIzMS1iZmIxLWM1MWU0ZmI1MTNmNRgCIGQqA1VTRDAH",
+  "payload_sha256": "d1873d4c9471914155decb7558a9a2fe7d9fb8f53b7a3c98842fae6597847cae",
+  "approved_traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+}

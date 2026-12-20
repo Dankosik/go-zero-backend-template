@@ -164,7 +164,7 @@ import (
 		git("checkout", "HEAD^", "--", path)
 		git("commit", "-qm", "restore fixture", "--", path)
 	})
-	for _, flag := range []string{"--postgres", "--cache"} {
+	for _, flag := range []string{"--postgres", "--cache", "--idempotency", "--jobs", "--jetstream", "--outbox", "--inbox"} {
 		if err := newProject("source.invalid/baseother", "../failed", flag); err == nil || !strings.Contains(err.Error(), "missing committed template file") {
 			t.Fatalf("missing component asset accepted: %v", err)
 		}
@@ -228,14 +228,15 @@ import (
 }
 
 func TestProjectOptionDiagnostics(t *testing.T) {
+	const options = ", expected --postgres, --cache, --idempotency, --jobs, --jetstream, --outbox, --inbox"
 	for _, tc := range []struct {
 		options []string
 		want    string
 	}{
-		{[]string{"cache"}, "unknown project option at position 1, expected --postgres or --cache"},
-		{[]string{"--unknown"}, "unknown project option at position 1, expected --postgres or --cache"},
-		{[]string{"--cache", "--private=value"}, "unknown project option at position 2, expected --postgres or --cache"},
-		{[]string{"--postgres", "--cache", "--unknown"}, "unknown project option at position 3, expected --postgres or --cache"},
+		{[]string{"cache"}, "unknown project option at position 1" + options},
+		{[]string{"--unknown"}, "unknown project option at position 1" + options},
+		{[]string{"--cache", "--private=value"}, "unknown project option at position 2" + options},
+		{[]string{"--postgres", "--cache", "--unknown"}, "unknown project option at position 3" + options},
 		{[]string{"--cache", "--cache", "--unknown"}, "expected at most one --cache option"},
 		{[]string{"--postgres", "--postgres"}, "expected at most one --postgres option"},
 	} {

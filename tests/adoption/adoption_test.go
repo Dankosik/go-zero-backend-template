@@ -90,6 +90,26 @@ func TestGeneratorToolRequirements(t *testing.T) {
 	run(t, product, generator, "add-service", "pulse", "worker")
 	run(t, product, generator, "generate")
 	run(t, product, generator, "check")
+	const profile = "services/pulse/service.profile"
+	const source = "api/events/pulse/events/v1/tick.proto"
+	worker := snapshot(t, product)
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(product, source)), 0755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, product, source, `syntax = "proto3"; package pulse.events.v1; message Tick {}`)
+	missing("buf", "generate")
+	only("go", "buf")
+	missing("protoc-gen-go", "generate")
+	only("go", "buf", "protoc-gen-go")
+	run(t, product, generator, "generate")
+	run(t, product, generator, "check")
+	for _, path := range []string{source, "internal/gen/events/pulse/v1/tick.pb.go"} {
+		if err := os.Remove(filepath.Join(product, path)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, product, profile, worker[profile])
+	only("go")
 	missing("goctl", "add-service", "solo", "api")
 	only()
 	missing("go", "add-service", "batch", "worker")
@@ -264,7 +284,54 @@ func TestAdopt(t *testing.T) {
 	run(t, product, "go", "build", "-o", bin, "./...")
 	run(t, product, "go", "test", "-count=1", "./...")
 	exercise(t, bin)
+	checkEvents(t, product, generate)
 	checkSecondaryCommands(t, product, files)
+}
+
+func checkEvents(t *testing.T, product string, generate func(...string)) {
+	t.Helper()
+	const source = "api/events/orders/events/v1/order_drafted.proto"
+	const binding = "internal/gen/events/orders/v1/order_drafted.pb.go"
+	before := snapshot(t, product)
+	if before[source] != "" || before[binding] != "" {
+		t.Fatal("shop events leaked into the product")
+	}
+	generate("add-service", "orders", "api")
+	schema, err := os.ReadFile(filepath.Join("testdata/messaging", source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(product, source)), 0755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, product, source, string(schema))
+	generate("generate")
+	first := snapshot(t, product)
+	for name, content := range before {
+		if first[name] != content {
+			t.Fatalf("adding events changed %s", name)
+		}
+	}
+	fixture, err := os.ReadFile(filepath.Join("testdata/messaging", binding))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first[binding] != string(fixture) {
+		t.Fatal("product generation differs from the committed OrderDrafted fixture")
+	}
+	if err := os.Remove(filepath.Join(product, binding)); err != nil {
+		t.Fatal(err)
+	}
+	generate("generate")
+	if !maps.Equal(first, snapshot(t, product)) {
+		t.Fatal("regeneration changed the event product")
+	}
+	generate("check")
+	if err := os.Remove(filepath.Join(product, source)); err != nil {
+		t.Fatal(err)
+	}
+	rejectGeneration(t, product, binding, "generate")
+	write(t, product, source, string(schema))
 }
 
 func rejectInventory(t *testing.T, product, diagnostic string) {

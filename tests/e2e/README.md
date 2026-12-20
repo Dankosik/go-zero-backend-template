@@ -1,0 +1,32 @@
+# Messaging process rehearsals
+
+Run from the root of a clean template checkout with the [repository toolchain](../../docs/development/README.md), a local Docker daemon and a writable temporary directory outside the checkout. The exporter reads committed assets. Rehearse a committed revision to keep the tested services and exported platform in sync.
+
+```sh
+just tools
+bash dev/tools.sh messaging
+export PATH="$PWD/.tools/bin:$PATH"
+go test -count=1 -tags=messaging -v ./tests/e2e
+```
+
+Each case exports a fresh product, adds Solo and [installs disposable services](../adoption/messaging.go). Buf regenerates Catalog and event bindings under the product module. Go builds independent host executables. The [database fixture](../fixtures/pgtest/cluster.go) starts PostgreSQL 18.7 in Docker, publishes a random loopback port and provisions separate Orders and Audit databases. Orders has application and worker logins. Audit has a worker login. Both use a separate migrator. The [broker fixture](../fixtures/broker/server.go) starts a single file-backed JetStream server and provisions two durable subscriptions. The service processes receive only their own settings and credentials.
+
+## What to inspect
+
+| Case | Intervention and decisive observations |
+| --- | --- |
+| [TestMessagingDraftDelivery](messaging_test.go) | Stop JetStream, force enqueue to fail and observe a rollback. Race equal requests on two API processes. Hold the winning PostgreSQL reply at COMMIT and wait for independent evidence of the decision before dropping it. Expect 500 `outcome_unknown` and a successful replay. Verify one saved result, one publication and a separate expiry check. Change the quantity, then stop Catalog. A replay works and a fresh intent fails within budget. |
+| [TestMessagingShutdown](messaging_shutdown_test.go) | Interrupt startup and work. Stop a relay before publishing and replace it. Hold a committed Audit reply across SIGTERM while another worker starts. Recover the unacknowledged delivery. Occupy both durable slots and kill Audit before COMMIT on the final attempt. Verify rollback, successful delivery of the other message and independent capture of the original bytes. |
+| [TestMessagingPressure](pressure_test.go) | Exercise [admission and recovery](../../docs/architecture/messaging/operations.md) with two API processes, a constrained stream, filesystem and WAL samples, and a Solo neighbor. |
+
+The delivery rehearsal arms a test-only marker before starting the relay. The marker fires after PubAck and before River completion. After SIGKILL the test verifies the unfinished job and original stream entry. It ages only the abandoned claim's `attempted_at` by two minutes to exercise rescue. River elects the replacement leader and retries the persisted job. Elapsed test time cannot establish the real rescue interval.
+
+The subscriber fault holds the database reply while a separate connection confirms the receipt and audit entry. The test kills Audit before ACK, observes redelivery, republishes after the stream's duplicate window and starts a second logical subscriber. A PostgreSQL sequence counts attempted audit inserts even across rollback. The test compares the originating HTTP trace with the saved job, first stream entry and Audit intake log. It requires distinct spans and rejects the client-supplied trace ID. The final Solo request runs with both stores stopped.
+
+The shutdown rehearsal starts a replacement relay with publication permission revoked. The job must remain retryable and the stream empty until an authorized worker takes over. While the Audit COMMIT reply remains withheld, the old process must admit no new work and report an uncertain outcome. The test accepts either a completed drain or go-zero's bounded forced exit, records which occurred and requires a clean drain of the replacement.
+
+A second pull client fills JetStream's outstanding delivery limit. Audit fetches one message at a time. Its local processing loop has no prefetch queue. Reconciliation checks retained evidence for the final attempt independently of subscriber progress.
+
+## Evidence limits
+
+Credentials, trusted test principals, process markers and database barriers stay in the disposable run. The tests inspect application output and HTTP responses for synthetic secrets. Local trace IDs demonstrate correlation without an external collector. These runs cover single-host processes with disposable storage. Image qualification, replicated durability, trace export, alert delivery and production recovery times need their [own evidence](../../docs/architecture/messaging/verification.md).

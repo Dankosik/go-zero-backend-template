@@ -1,0 +1,15 @@
+Profile: local
+ListenOn: 127.0.0.1:8080
+TimeoutMillis: 1800
+MaxBytes: 4096
+MaxConcurrent: 32
+Peer:
+  Target: 127.0.0.1:8090
+  TimeoutMillis: 400
+Postgres:
+  Address: 127.0.0.1:5432
+  Database: orders
+  User: orders_app
+  PasswordFile: /run/orders/password
+  CAFile: /run/orders/ca.crt
+  MaxConns: 8

@@ -1,0 +1,383 @@
+//go:build messaging
+
+package resilience_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nats-io/nats.go"
+	js "github.com/nats-io/nats.go/jetstream"
+
+	"example.com/backend/internal/platform/event"
+	"example.com/backend/internal/platform/inbox"
+	"example.com/backend/internal/platform/inbox/reconcile"
+	"example.com/backend/internal/platform/jetstream"
+	"example.com/backend/tests/adoption/testdata/messaging/services/audit/rehearsal"
+	"example.com/backend/tests/fixtures/broker"
+	"example.com/backend/tests/fixtures/pgtest"
+)
+
+type history struct {
+	ctx                                    context.Context
+	owner                                  *pgtest.Cluster
+	pool                                   *pgxpool.Pool
+	server                                 *broker.Server
+	recovery, publisher, subscriber, admin *jetstream.Client
+	sub                                    reconcile.Subscription
+}
+
+func requireHistory(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newHistory(t *testing.T) history {
+	t.Helper()
+	owner := pgtest.Start(t)
+	owner.Provision(t, "../adoption/testdata/messaging", "audit", "worker")
+	pool, err := pgxpool.New(t.Context(), owner.DSN("audit_worker"))
+	requireHistory(t, err)
+	t.Cleanup(pool.Close)
+	server := broker.StartProjection(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	t.Cleanup(cancel)
+	connect := func(role string) *jetstream.Client {
+		c, err := jetstream.Open(ctx, server.Config(role))
+		requireHistory(t, err)
+		t.Cleanup(c.Conn.Close)
+		return c
+	}
+	return history{
+		ctx: ctx, owner: owner, pool: pool, server: server,
+		admin: connect(broker.Provisioner), subscriber: connect(broker.Subscriber),
+		recovery: connect(broker.Recovery), publisher: connect(broker.Publisher),
+		sub: reconcile.Subscription{LogicalConsumer: "audit.order_drafted", Stream: "ORDERS",
+			Generation: "g1", Filter: "orders.drafted.v1", Durable: "AUDIT_ORDER_DRAFTED"},
+	}
+}
+
+func (h history) command(t *testing.T) func(...string) reconcile.Report {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "reconcile")
+	config := filepath.Join(dir, "recovery.json")
+	cfg, err := json.Marshal(map[string]any{
+		"Postgres": h.owner.Config("audit_worker"), "JetStream": h.server.Config(broker.Recovery),
+		"LogicalConsumer": h.sub.LogicalConsumer, "Generation": h.sub.Generation, "Durable": h.sub.Durable,
+	})
+	requireHistory(t, err)
+	requireHistory(t, os.WriteFile(config, cfg, 0600))
+	build := exec.CommandContext(h.ctx, "go", "build", "-o", path, "../adoption/testdata/messaging/services/audit/cmd/audit-reconcile")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build audit-reconcile: %v %s", err, out)
+	}
+	return func(args ...string) reconcile.Report {
+		t.Helper()
+		out, err := exec.CommandContext(h.ctx, path, append([]string{"-f", config}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("audit-reconcile: %v %s", err, out)
+		}
+		var report reconcile.Report
+		requireHistory(t, json.Unmarshal(out, &report))
+		return report
+	}
+}
+
+func fetchDelivery(t *testing.T, c js.Consumer, seq, attempt uint64) js.Msg {
+	t.Helper()
+	batch, err := c.Fetch(1, js.FetchMaxWait(time.Second), js.FetchMaxBytes(c.CachedInfo().Config.MaxRequestMaxBytes))
+	requireHistory(t, err)
+	m := <-batch.Messages()
+	if m == nil {
+		t.Fatalf("no delivery of %d after %d attempts: %v", seq, attempt, batch.Error())
+	}
+	md, err := m.Metadata()
+	requireHistory(t, err)
+	if md.Sequence.Stream != seq || md.NumDelivered != attempt {
+		t.Fatalf("wrong delivery: %+v", md)
+	}
+	return m
+}
+
+func (h history) exhaust(t *testing.T, c js.Consumer, seq uint64) js.Stream {
+	t.Helper()
+	limit := uint64(c.CachedInfo().Config.MaxDeliver)
+	for attempt := uint64(1); attempt <= limit; attempt++ {
+		msg := fetchDelivery(t, c, seq, attempt)
+		if attempt < limit {
+			requireHistory(t, msg.Nak())
+		}
+	}
+	alerts, err := h.admin.JS.Stream(h.ctx, "JS_ADVISORIES")
+	requireHistory(t, err)
+	for {
+		info, err := alerts.Info(h.ctx)
+		requireHistory(t, err)
+		if info.State.Msgs == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	current, err := c.Info(h.ctx)
+	requireHistory(t, err)
+	if current.AckFloor.Stream != 0 || current.NumAckPending != 1 || current.NumPending != 0 {
+		t.Fatalf("expected stalled ACK floor and only the earlier delivery pending: %+v", current)
+	}
+	return alerts
+}
+
+func TestReconcileLostFinalDelivery(t *testing.T) {
+	h := newHistory(t)
+	run := h.command(t)
+	var messages map[string]event.Message
+	raw, err := os.ReadFile("../compatibility/events/drafted.json")
+	requireHistory(t, err)
+	requireHistory(t, json.Unmarshal(raw, &messages))
+	h.send(t, messages["legacy"], 1)
+	h.send(t, messages["current"], 2)
+	initial := run("-init", "-start", "1", "-window", "5m")
+	if initial.Pending != 2 || initial.EarliestDeadline == nil || initial.Captured != 0 {
+		t.Fatalf("normal processing grace: %+v", initial)
+	}
+	c, err := h.subscriber.JS.Consumer(h.ctx, h.sub.Stream, h.sub.Durable)
+	requireHistory(t, err)
+	requireHistory(t, fetchDelivery(t, c, 1, 1).NakWithDelay(time.Minute))
+	alerts := h.exhaust(t, c, 2)
+	h.subscriber.Conn.Close()
+	requireHistory(t, alerts.Purge(h.ctx))
+	late, err := h.pool.Begin(h.ctx)
+	requireHistory(t, err)
+	defer func() { _ = late.Rollback(h.ctx) }()
+	d := inbox.Delivery{LogicalConsumer: h.sub.LogicalConsumer, Stream: h.sub.Stream, Generation: h.sub.Generation,
+		Sequence: 1, Message: messages["legacy"]}
+	requireHistory(t, rehearsal.Apply(h.ctx, late, d))
+	report := run("-window", "1ms")
+	if report.Captured != 2 || report.Pending != 0 || report.Advisories != 0 || !report.AdvisoriesAvailable || report.OpenRanges != 0 {
+		t.Fatalf("missed final delivery: %+v", report)
+	}
+	var same bool
+	requireHistory(t, h.pool.QueryRow(h.ctx, "SELECT original_payload=$1 AND failure_code='missing' FROM app.inbox_quarantine WHERE stream_sequence=2", messages["current"].Data).Scan(&same))
+	if !same {
+		t.Fatal("original sequence 2 missing or misclassified")
+	}
+	requireHistory(t, late.Commit(h.ctx))
+	h.send(t, messages["duplicate"], 3)
+	d.Message = messages["duplicate"]
+	d.Sequence = 3
+	requireHistory(t, inbox.Process(h.ctx, h.pool, d, rehearsal.Apply))
+	report = run("-window", "1ms")
+	if report.Captured != 0 || report.Pending != 0 || report.ThroughSequence != 3 {
+		t.Fatalf("replayed sequence after late commit: %+v", report)
+	}
+	var effects, copies int
+	requireHistory(t, h.pool.QueryRow(h.ctx, "SELECT (SELECT count(*) FROM app.audit_entry),(SELECT count(*) FROM app.inbox_quarantine)").Scan(&effects, &copies))
+	if effects != 1 || copies != 2 {
+		t.Fatalf("late commit: %d effects, %d copies", effects, copies)
+	}
+	again, err := jetstream.Open(h.ctx, h.server.Config(broker.Subscriber))
+	requireHistory(t, err)
+	defer again.Conn.Close()
+	c, err = again.JS.Consumer(h.ctx, h.sub.Stream, h.sub.Durable)
+	requireHistory(t, err)
+	requireHistory(t, fetchDelivery(t, c, 3, 1).DoubleAck(h.ctx))
+	h.publish(t, h.sub.Filter, 4)
+	h.exhaust(t, c, 4)
+	h.send(t, messages["conflict"], 5)
+	report = run("-window", "5m")
+	if report.Advisories != 1 || report.Captured != 1 || report.Pending != 1 {
+		t.Fatalf("expected exact lookup of exhausted sequence: %+v", report)
+	}
+	report = run("-window", "1ms")
+	if report.Captured != 1 || report.Pending != 0 {
+		t.Fatalf("unresolved conflict: %+v", report)
+	}
+	requireHistory(t, h.pool.QueryRow(h.ctx, "SELECT failure_code='conflict' FROM app.inbox_quarantine WHERE stream_sequence=5").Scan(&same))
+	if !same {
+		t.Fatal("conflicting duplicate was counted as applied")
+	}
+	stream, err := h.admin.JS.Stream(h.ctx, h.sub.Stream)
+	requireHistory(t, err)
+	requireHistory(t, h.admin.JS.DeleteStream(h.ctx, h.sub.Stream))
+	_, err = h.admin.JS.CreateStream(h.ctx, stream.CachedInfo().Config)
+	requireHistory(t, err)
+	for seq := uint64(1); seq <= 4; seq++ {
+		h.publish(t, h.sub.Filter, seq)
+	}
+	h.sub.Generation = "replacement"
+	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 4))
+	report, err = h.sub.Scan(h.ctx, h.pool, h.recovery.JS, time.Minute)
+	requireHistory(t, err)
+	if report.Pending != 1 || report.Captured != 0 || report.UnverifiedAdvisories != 1 {
+		t.Fatalf("advisory from previous generation: %+v", report)
+	}
+}
+
+func (h history) publish(t *testing.T, subject string, seq uint64) event.Message {
+	t.Helper()
+	id, err := uuid.NewV7()
+	requireHistory(t, err)
+	binding := event.Binding{Subject: subject, Source: "/orders", Type: "orders.test.v1", Schema: "urn:test:v1"}
+	m, err := binding.Encode(id.String(), "orders/1", 1, time.Now(), []byte{8, 1})
+	requireHistory(t, err)
+	h.send(t, m, seq)
+	return m
+}
+
+func (h history) send(t *testing.T, m event.Message, seq uint64) {
+	t.Helper()
+	ack, err := h.publisher.JS.PublishMsg(h.ctx, &nats.Msg{Subject: m.Subject, Header: m.Header, Data: m.Data})
+	requireHistory(t, err)
+	if ack.Duplicate || ack.Sequence != seq {
+		t.Fatalf("publication at %d: %+v", seq, ack)
+	}
+}
+
+func TestReconcileUnverifiedHistory(t *testing.T) {
+	h := newHistory(t)
+	stream, err := h.admin.JS.Stream(h.ctx, h.sub.Stream)
+	requireHistory(t, err)
+	cfg := stream.CachedInfo().Config
+	originalAge := cfg.MaxAge
+	cfg.MaxAge = time.Second
+	cfg.Duplicates = 200 * time.Millisecond
+	_, err = h.admin.JS.UpdateStream(h.ctx, cfg)
+	requireHistory(t, err)
+	h.publish(t, h.sub.Filter, 1)
+	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 2))
+	if err := h.sub.Register(h.ctx, h.pool, h.recovery.JS, 1); err == nil {
+		t.Fatal("changed subscription start")
+	}
+	h.publish(t, h.sub.Filter, 2)
+	h.publish(t, h.sub.Filter, 3)
+	expired := false
+	reader, err := js.New(h.recovery.Conn, js.WithClientTrace(&js.ClientTrace{
+		RequestSent: func(subject string, _ []byte) {
+			if h.pool.Stat().AcquiredConns() != 0 {
+				t.Fatal("broker read held a database connection")
+			}
+			if expired || subject != "$JS.API.STREAM.MSG.GET.ORDERS" {
+				return
+			}
+			for {
+				info, err := stream.Info(h.ctx)
+				requireHistory(t, err)
+				if info.State.FirstSeq == 4 {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			expired = true
+			cfg.MaxAge = originalAge
+			_, err := h.admin.JS.UpdateStream(h.ctx, cfg)
+			requireHistory(t, err)
+			h.publish(t, "orders.amended.v1", 4)
+			h.publish(t, h.sub.Filter, 5)
+		},
+	}))
+	requireHistory(t, err)
+	report, err := h.sub.Scan(h.ctx, h.pool, reader, time.Microsecond)
+	requireHistory(t, err)
+	if !expired || report.ThroughSequence != 3 || report.OpenRanges != 1 || report.OldestOpenAt == nil || report.Captured != 0 {
+		t.Fatalf("expiry and fixed bound: %+v", report)
+	}
+	for i := 1; i >= 0; i-- {
+		report, err = h.sub.Scan(h.ctx, h.pool, h.recovery.JS, time.Microsecond)
+		requireHistory(t, err)
+		if report.ThroughSequence != 5 || report.OpenRanges != 1 || report.Captured != i {
+			t.Fatalf("filtered scan: %+v", report)
+		}
+	}
+	var first, last int
+	requireHistory(t, h.pool.QueryRow(h.ctx, "SELECT from_sequence,to_sequence FROM app.inbox_reconcile_gaps WHERE state='open'").Scan(&first, &last))
+	if first != 2 || last != 3 {
+		t.Fatalf("lost subscription bounds %d..%d", first, last)
+	}
+	disposition := "UPDATE app.inbox_reconcile_gaps SET state='disposed',resolved_by='operator',resolved_at=clock_timestamp(),note='producer history unavailable' WHERE state='open'"
+	if _, err := h.pool.Exec(h.ctx, disposition); err == nil {
+		t.Fatal("worker disposed unresolved history")
+	}
+	owner, err := pgxpool.New(h.ctx, h.owner.DSN("audit_migrator"))
+	requireHistory(t, err)
+	defer owner.Close()
+	tag, err := owner.Exec(h.ctx, disposition)
+	requireHistory(t, err)
+	if tag.RowsAffected() != 1 {
+		t.Fatal("expected one disposition")
+	}
+	requireHistory(t, h.admin.JS.DeleteStream(h.ctx, h.sub.Stream))
+	_, err = h.admin.JS.CreateStream(h.ctx, cfg)
+	requireHistory(t, err)
+	for seq := uint64(1); seq <= 5; seq++ {
+		h.publish(t, h.sub.Filter, seq)
+	}
+	if _, err := h.sub.Scan(h.ctx, h.pool, h.recovery.JS, time.Microsecond); !errors.Is(err, reconcile.ErrGeneration) {
+		t.Fatalf("reused source generation: %v", err)
+	}
+	h.sub.Generation = "g2"
+	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 5))
+	report, err = h.sub.Scan(h.ctx, h.pool, h.recovery.JS, time.Microsecond)
+	requireHistory(t, err)
+	if report.Captured != 1 || report.OpenRanges != 0 {
+		t.Fatalf("new source: %+v", report)
+	}
+	var copies int
+	requireHistory(t, h.pool.QueryRow(h.ctx, "SELECT count(DISTINCT stream_generation) FROM app.inbox_quarantine WHERE stream_sequence=5").Scan(&copies))
+	if copies != 2 {
+		t.Fatal("one generation overwrote another")
+	}
+	h.publish(t, h.sub.Filter, 6)
+	middle := h.publish(t, h.sub.Filter, 7)
+	h.publish(t, h.sub.Filter, 8)
+	report, err = h.sub.Scan(h.ctx, h.pool, h.recovery.JS, time.Minute)
+	requireHistory(t, err)
+	if report.Pending != 3 || report.ThroughSequence != 8 {
+		t.Fatalf("normal processing window: %+v", report)
+	}
+	d := inbox.Delivery{LogicalConsumer: h.sub.LogicalConsumer, Stream: h.sub.Stream, Generation: h.sub.Generation,
+		Sequence: 7, Message: middle}
+	tx, err := h.pool.Begin(h.ctx)
+	requireHistory(t, err)
+	defer func() { _ = tx.Rollback(h.ctx) }()
+	requireHistory(t, inbox.CaptureTx(h.ctx, tx, d, inbox.Exhausted))
+	requireHistory(t, tx.Commit(h.ctx))
+	requireHistory(t, stream.Purge(h.ctx))
+	h.publish(t, h.sub.Filter, 9)
+	ctx, cancel := context.WithCancel(h.ctx)
+	defer cancel()
+	reader, err = js.New(h.recovery.Conn, js.WithClientTrace(&js.ClientTrace{
+		RequestSent: func(subject string, _ []byte) {
+			if subject == "$JS.API.STREAM.MSG.GET.ORDERS" {
+				cancel()
+			}
+		},
+	}))
+	requireHistory(t, err)
+	if _, err := h.sub.Scan(ctx, h.pool, reader, time.Minute); err == nil {
+		t.Fatal("inaccessible source reported as a successful scan")
+	}
+	var retained bool
+	requireHistory(t, h.pool.QueryRow(h.ctx, "SELECT through_sequence=8 AND pending_sequences=ARRAY[6,7,8]::bigint[] AND pass_count=2 FROM app.inbox_subscription WHERE stream_generation='g2'").Scan(&retained))
+	if !retained {
+		t.Fatal("interrupted scan advanced coverage")
+	}
+	report, err = h.sub.Scan(h.ctx, h.pool, h.recovery.JS, time.Minute)
+	requireHistory(t, err)
+	if report.OpenRanges != 2 || report.Pending != 1 || report.ThroughSequence != 9 {
+		t.Fatalf("previously pending positions: %+v", report)
+	}
+	requireHistory(t, h.pool.QueryRow(h.ctx, "SELECT count(*) FROM app.inbox_reconcile_gaps WHERE stream_generation='g2' AND from_sequence=to_sequence AND from_sequence IN (6,8)").Scan(&copies))
+	if copies != 2 {
+		t.Fatal("unverified ranges included a proven capture or lost an earlier pending position")
+	}
+}

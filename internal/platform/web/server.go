@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"path"
 	"strings"
 	"time"
@@ -15,24 +16,51 @@ import (
 	"github.com/zeromicro/go-zero/core/syncx"
 	"github.com/zeromicro/go-zero/rest"
 	"github.com/zeromicro/go-zero/rest/handler"
+	"github.com/zeromicro/go-zero/rest/httpx"
+	"github.com/zeromicro/go-zero/rest/router"
 )
+
+type tracedRouter struct {
+	httpx.Router
+	name string
+}
+
+func (rt tracedRouter) Handle(method, route string, next http.Handler) error {
+	return rt.Router.Handle(method, route, rt.trace(method, route, next))
+}
+
+func (rt tracedRouter) trace(method, route string, next http.Handler) http.Handler {
+	wrap := handler.TraceHandler(rt.name, route)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		safe := &http.Request{
+			Method: method, URL: &url.URL{Path: route}, RequestURI: route,
+			ProtoMajor: r.ProtoMajor, ProtoMinor: r.ProtoMinor, TLS: r.TLS,
+			Header: http.Header{"Traceparent": r.Header.Values("Traceparent")},
+		}
+		wrap(http.HandlerFunc(func(w http.ResponseWriter, traced *http.Request) {
+			next.ServeHTTP(w, r.WithContext(traced.Context()))
+		})).ServeHTTP(w, safe.WithContext(r.Context()))
+	})
+}
 
 func New(name string, c local.Config, ready func(context.Context) bool) (*rest.Server, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
 	address := netip.MustParseAddrPort(c.ListenOn)
+	routes := tracedRouter{Router: router.NewRouter(), name: name}
+	routes.SetNotFoundHandler(routes.trace("OTHER", "not_found", failure(http.StatusNotFound)))
 	server, err := rest.NewServer(rest.RestConf{
 		ServiceConf: c.Service(name),
 		Host:        address.Addr().String(),
 		Port:        int(address.Port()),
-		Middlewares: rest.MiddlewaresConf{Trace: true, Metrics: true, Prometheus: true},
-	}, rest.WithNotFoundHandler(failure(http.StatusNotFound)))
+		Middlewares: rest.MiddlewaresConf{Metrics: true, Prometheus: true},
+	}, rest.WithRouter(routes))
 	if err != nil {
 		return nil, err
 	}
-	traceMethod := handler.TraceHandler(name, "method_not_allowed")
-	rest.WithNotAllowedHandler(traceMethod(methodNotAllowed(server)))(server)
+	local.LimitTraceErrors()
+	routes.SetNotAllowedHandler(routes.trace("OTHER", "method_not_allowed", methodNotAllowed(server)))
 	server.Use(admit(c))
 	server.AddRoutes([]rest.Route{
 		{Method: http.MethodGet, Path: "/livez", Handler: func(w http.ResponseWriter, r *http.Request) {
@@ -65,6 +93,7 @@ func Options(c local.Config) rest.StartOption {
 		server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.Header.Del("Traceparent")
 			r.Header.Del("Tracestate")
+			r.Header.Del("Baggage")
 			router.ServeHTTP(w, r)
 		})
 	}

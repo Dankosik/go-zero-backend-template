@@ -77,14 +77,25 @@ func (g group) probe(ctx context.Context, t *testing.T, bin, id, mode string) {
 	t.Helper()
 	network := "container:" + id
 	var logs string
-	if g.App.Kind == "worker" {
+	if g.App.Mode == "ticker" {
 		network = "none"
 		logs = workerLogs(ctx, t, id, mode, time.Duration(g.App.Interval)*time.Millisecond)
+	} else if g.App.Mode == "durable" {
+		network = g.Network
 	}
 	args := append(g.args("create", network), "--rm", "-i", "--label", "dev.smoke.role=probe",
 		"--mount", mount(bin, "/probe"), "--entrypoint", "/probe",
-		"-e", "SMOKE_MODE="+mode, "-e", "SMOKE_ADDR="+g.App.Listen, "-e", "SMOKE_PEER="+g.App.Peer,
-		g.App.Ref, "-test.v", "-test.run=^TestSmoke$", "-test.timeout=20s")
+		"-e", "SMOKE_MODE="+mode, "-e", "SMOKE_ADDR="+g.App.Listen, "-e", "SMOKE_PEER="+g.App.Peer)
+	if g.App.Mode == "durable" {
+		args = append(args, "--mount", mount(g.App.File, configPath))
+		for dst, src := range g.App.Secrets {
+			args = append(args, "--mount", mount(src, dst))
+		}
+		if g.App.Observer != "" {
+			args = append(args, "--mount", mount(g.App.Observer, "/observer"))
+		}
+	}
+	args = append(args, g.App.Ref, "-test.v", "-test.run=^TestSmoke$", "-test.timeout=20s")
 	probeID := create(t, args)
 	t.Logf("probe %s for %s owner %s", probeID, g.Project, g.Owner)
 	defer func() {
@@ -108,7 +119,7 @@ func (g group) probe(ctx context.Context, t *testing.T, bin, id, mode string) {
 			_ = cmd.Wait()
 		}
 	}()
-	term, pass := false, false
+	term, pass, effect := false, false, false
 	phase := "operation"
 	lines := bufio.NewScanner(stdout)
 	for lines.Scan() {
@@ -117,6 +128,11 @@ func (g group) probe(ctx context.Context, t *testing.T, bin, id, mode string) {
 			t.Error("sensitive marker in smoke probe output")
 		}
 		switch {
+		case line == "SMOKE_EFFECT":
+			if mode != "effect" || effect {
+				t.Fatal("unexpected or repeated durable effect")
+			}
+			effect = true
 		case line == "SMOKE_TERM":
 			if mode != "drain" || term {
 				t.Fatal("unexpected or repeated TERM barrier")
@@ -139,10 +155,12 @@ func (g group) probe(ctx context.Context, t *testing.T, bin, id, mode string) {
 	if bytes.Contains(stderr.Bytes(), []byte(probe.Marker)) {
 		t.Error("sensitive marker in smoke probe stderr")
 	}
-	if err != nil || term != (mode == "drain") || !pass {
+	if err != nil || term != (mode == "drain") || effect != (mode == "effect") || !pass {
 		t.Fatalf("%s %s probe failed during %s (%v, TERM=%t, passed=%t)", g.App.ID, mode, phase, err, term, pass)
 	}
-	checkLogs(t, id)
+	if id != "" {
+		checkLogs(t, id)
+	}
 	t.Logf("%s %s passed", g.App.ID, mode)
 }
 
@@ -203,11 +221,37 @@ func (g *group) controlled(ctx context.Context, t *testing.T, bin string) {
 func (g *group) verify(ctx context.Context, t *testing.T) evidence {
 	bin := g.compile(ctx, t)
 	g.invalidStartup(ctx, t)
-	stores := g.stores(t)
+	if g.App.Once {
+		g.probe(ctx, t, bin, "", "setup")
+	}
 	app := g.up(t)
 	result := evidence{image: g.App.image, Platform: g.App.Platform, UID: 65532, GID: 65532, ConfigHash: g.App.Hash,
-		MigrationManifest: g.App.MigrationManifest,
-		Checks:            append([]string{"startup-refusals", "runtime-inspection", "healthy"}, stores...)}
+		MigrationManifest: g.App.MigrationManifest, Mode: g.App.Mode, Role: g.App.Role,
+		Checks: []string{"startup-refusals", "runtime-inspection"}}
+	if g.App.Mode != "durable" {
+		result.Checks = append(result.Checks, "healthy")
+	}
+	if g.App.Postgres || g.Peer != nil && g.Peer.Postgres {
+		result.Checks = append(result.Checks, "postgres-migration")
+	}
+	if g.App.Cache || g.Peer != nil && g.Peer.Cache {
+		result.Checks = append(result.Checks, "valkey-acl")
+	}
+	if g.App.JetStream {
+		result.Checks = append(result.Checks, "jetstream-mtls")
+	}
+	if g.App.Mode == "durable" {
+		g.probe(ctx, t, bin, app, "effect")
+		result.Checks = append(result.Checks, "durable-effect")
+		if g.App.Once {
+			result.Checks = append(result.Checks, "completed-pass", "cleanup")
+			return result
+		}
+		terminate(t, app)
+		g.probe(ctx, t, bin, app, "stopped")
+		result.Checks = append(result.Checks, "stopped", "term", "cleanup")
+		return result
+	}
 	if g.Peer != nil {
 		peer := g.startPeer(t, app)
 		g.probe(ctx, t, bin, app, "healthy")

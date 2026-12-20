@@ -14,7 +14,8 @@ import (
 )
 
 type plan struct {
-	writes []plannedWrite
+	writes  []plannedWrite
+	preview bool
 }
 
 type plannedWrite struct {
@@ -67,6 +68,9 @@ func (p *plan) apply(root string, check bool) error {
 		if changed {
 			changes = append(changes, w)
 		}
+	}
+	if p.preview {
+		return previewWorker(changes)
 	}
 	if len(changes) == 0 {
 		return nil

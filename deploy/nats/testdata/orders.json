@@ -1,0 +1,16 @@
+{
+  "name": "ORDERS",
+  "subjects": [
+    "orders.drafted.v1"
+  ],
+  "retention": "limits",
+  "storage": "file",
+  "num_replicas": 1,
+  "discard": "new",
+  "max_age": 3600000000000,
+  "max_bytes": 16777216,
+  "max_msgs": 256,
+  "max_msg_size": 65536,
+  "duplicate_window": 2000000000,
+  "allow_direct": false
+}

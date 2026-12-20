@@ -18,7 +18,9 @@ Export uses Go and Git. Scope local generation to the tools each operation uses.
 
 ## Distribution trade-offs
 
-In the installed data profile, select integrations only when exporting a new product. One committed file list drives distribution and command inventory. Each command's YAML and active transitive imports must agree. Keep the clean export independent of the adoption fixture. The [four-product check](../../tests/data.md#product-matrix) exercises preservation, rejection and recovery. Revisit this rule when an adopter needs a supported upgrade of an edited product.
+One committed file list drives distribution and command inventory. Each command's YAML and active transitive imports must agree. Keep the clean export independent of the adoption fixture. The [four-product check](../../tests/data.md#product-matrix) exercises preservation, rejection and recovery.
+
+For [Messaging adoption](../../dev/component.md), use a verified local starter checkout and an independently approved full successor SHA. Reconstruct the prior release from product provenance and check the original distribution inventory. The installer stages a reviewed three-way patch with the corresponding return patch. A product does not carry the full exporter. Reconsider a signed payload if adopters cannot retain starter commits. A file digest alone cannot recover the input for a merge.
 
 | Model | Benefit | Cost |
 | --- | --- | --- |

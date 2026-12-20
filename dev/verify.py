@@ -48,7 +48,7 @@ def repository_mode():
     if mode == "template":
         require(not provenance.exists() and not index.exists(), "Template cannot have product provenance")
         for name in ("dev/template_checks.py", "dev/product.sh", "dev/policy/service-tests.json",
-                     "dev/policy/contract-tests.txt", "dev/policy/data-tests.txt"):
+                     "dev/policy/contract-tests.txt", "dev/policy/data-tests.txt", "dev/policy/messaging-tests.txt"):
             require(Path(name).is_file() and not Path(name).is_symlink(), f"Missing template input: {name}")
     else:
         require(mode == "product" and provenance.is_file() and index.is_file()
@@ -220,10 +220,15 @@ def tools():
         ("go-licenses", "github.com/google/go-licenses/v2", "github.com/google/go-licenses/v2", "v2.0.1"),
         ("skopeo", "go.podman.io/skopeo/cmd/skopeo", "go.podman.io/skopeo", "v1.25.2"),
     ])
+    if Path("deploy/nats").is_dir():
+        commands.extend([
+            ("nats-server", "github.com/nats-io/nats-server/v2", "github.com/nats-io/nats-server/v2", "v2.15.4"),
+            ("nats", "github.com/nats-io/natscli/nats", "github.com/nats-io/natscli", "v0.5.2"),
+        ])
     for name, pkg, module, version in commands:
         exe = Path(".tools/bin", name)
         require(exe.is_file() and exe.samefile(shutil.which(name) or "."),
-                f"Missing project tool {name}, run just tools and just audit-tools")
+                f"Missing project tool {name}, check dev/tools.sh")
         info = json.loads(output("go", "version", "-m", "-json", str(exe)))
         require(info["GoVersion"] == "go" + pins["go"] and info["Path"] == pkg and
                 info["Main"]["Path"] == module and info["Main"]["Version"] == version
@@ -293,15 +298,31 @@ def suite(name, args, expected):
                  goflags=env.get("GOFLAGS", "")))
 
 
+def messaging_tests():
+    names = Path("dev/policy/messaging-tests.txt").read_text().splitlines()
+    require(names and len(names) == len(set(names)) and all(
+        re.fullmatch(r"(?:tests|internal|dev)(?:/[\w-]+)+ Test\w+(?:/[\w.-]+)*", line)
+        for line in names), "Invalid messaging test policy")
+    return names
+
+
 def record_tests(mode, stage):
     root = output("go", "list", "-m")
-    if stage == "data":
-        names = Path("dev/policy/data-tests.txt").read_text().splitlines()
-        require(mode == "template" and names and len(names) == len(set(names)), "Invalid data test policy")
-        cases, meta = suite("data", ["-tags", "data", "-timeout", "15m", "./tests/integration"],
-                            {(root + "/tests/integration", name) for name in names})
+    if stage in ("data", "messaging"):
+        require(mode == "template", "Integration inventories belong to the template")
+        if stage == "data":
+            names = Path("dev/policy/data-tests.txt").read_text().splitlines()
+            require(names and len(names) == len(set(names)), "Invalid data test policy")
+            required = [("tests/integration", name) for name in names]
+        else:
+            names = messaging_tests()
+            required = [line.split() for line in names]
+        packages = sorted({"./" + package for package, _ in required})
+        flags = ["-p=1"] if stage == "messaging" else []
+        cases, meta = suite(stage, ["-tags", stage, "-timeout", "15m", *flags, *packages],
+                            {(root + "/" + package, name) for package, name in required})
         meta["required"] = names
-        write(Path(ENV["REPO_SCRATCH"], "data.json"), dict(tests=cases, suites={"data": meta}))
+        write(Path(ENV["REPO_SCRATCH"], stage + ".json"), dict(tests=cases, suites={stage: meta}))
         return
     required = {(root + "/dev/generator", "TestCheckBoundariesIncludesTestImports"),
                 (root + "/dev/generator", "TestPlanPreflightsAllOutputsBeforeWriting"),
@@ -315,7 +336,7 @@ def record_tests(mode, stage):
         required.update({(root + "/dev/migrate", "TestMigrationInput"),
                          (root + "/dev/migrate", "TestMigrationVersions")})
         required.update((root + "/internal/platform/postgres", name) for name in (
-            "TestNewPoolUsesOnlyTheConfiguredApplicationSession", "TestNewMigrationDBRequiresOneMigratorSession",
+            "TestNewPoolUsesOnlyTheConfiguredApplicationSession", "TestNewMigrationPoolRequiresOneMigratorSession",
             "TestConstructorsRequireTheSelectedOwnerAndRole", "TestConstructorsRequireLiveBoundedContext",
             "TestConstructorsRejectInvalidTargets", "TestConstructorsRejectInvalidFiles",
             "TestConstructorsRejectAmbientPostgresSettings"))
@@ -346,9 +367,13 @@ def finish(folder):
             "Checkout or verification context changed during the run")
     scratch = Path(ENV["REPO_SCRATCH"])
     phases = (scratch / "phases").read_text().splitlines()
-    checks = dict(tested=inputs["tested"], attempt=inputs["attempt"], run_id=inputs["run_id"],
+    checks = dict(tested=inputs["tested"], tree=inputs["tree"], base=inputs["base"],
+                  attempt=inputs["attempt"], run_id=inputs["run_id"],
                   status="pass", phases=phases, tests=[], suites={}, plan=digest(folder / "plan.json"))
-    for name in (["plain", "source", "data"] if inputs["mode"] == "template" else ["plain", "source"]):
+    stages = ["plain", "source"]
+    if inputs["mode"] == "template":
+        stages.extend(("data", "messaging"))
+    for name in stages:
         data = json.loads((scratch / (name + ".json")).read_bytes())
         checks["tests"].extend(data["tests"])
         checks["suites"].update(data["suites"])

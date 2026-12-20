@@ -4,6 +4,8 @@
 
 ## Decision
 
+The [Messaging signal contract](../architecture/messaging/operations.md#minimum-signals-and-data-protection) includes capacity sample age, open recovery ranges, the oldest unresolved work and interrupted redrive attempts. Group observations by controlled outcomes. A signal outage cannot decide a business transaction. Keep diagnostic export disabled until the complete marker, outage and navigation checks pass.
+
 Keep health and sanitized structured stdout in the minimal path. For opt-in export use one OTel SDK pipeline and no duplicate application scrape. Collect OTLP/HTTP metrics and traces. Choose one log input per deployment. Locally send logs via OTLP. In production tail sanitized stdout. Use Collector, Prometheus, VictoriaLogs, Tempo and Grafana for local investigation and the production reference. Prometheus evaluates rules and Alertmanager routes production alerts.
 
 The [signal map and comparison](../technology.md#observability) record the exact modes and assumptions. Ordinary routing switches leave an observed 404 trace exposure. Block export until marker tests cover that path and other framework failures.

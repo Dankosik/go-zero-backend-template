@@ -24,11 +24,16 @@ import (
 )
 
 type target struct {
-	ID       string   `json:"id"`
-	Kind     string   `json:"kind"`
-	Peers    []string `json:"peers"`
-	Postgres bool     `json:"postgres"`
-	Cache    bool     `json:"cache"`
+	ID        string   `json:"id"`
+	Kind      string   `json:"kind"`
+	Peers     []string `json:"peers"`
+	Postgres  bool     `json:"postgres"`
+	Cache     bool     `json:"cache"`
+	Mode      string   `json:"mode"`
+	Role      string   `json:"role"`
+	JetStream bool     `json:"jetstream"`
+	Jobs      bool     `json:"jobs"`
+	Once      bool     `json:"once"`
 }
 
 type image struct {
@@ -48,6 +53,8 @@ type evidence struct {
 	Checks            []string `json:"checks"`
 	Peers             []image  `json:"peers"`
 	MigrationManifest string   `json:"migration_manifest,omitzero"`
+	Mode              string   `json:"mode,omitzero"`
+	Role              string   `json:"role,omitzero"`
 }
 
 type process struct {
@@ -55,6 +62,9 @@ type process struct {
 	Kind, Platform, ImageID, File, Hash, Listen, Peer string
 	Interval                                          int64
 	Postgres, Cache                                   bool
+	Mode, Role                                        string
+	JetStream, Once                                   bool
+	Observer                                          string            `json:"-"`
 	Secrets                                           map[string]string `json:"-"`
 	Migration                                         string            `json:"-"`
 	MigrationManifest                                 string            `json:"-"`
@@ -136,7 +146,8 @@ type imageSet struct {
 func (s imageSet) resolve(t *testing.T, role target) process {
 	id := role.ID
 	ref := s.refs[id]
-	p := process{image: image{ID: id, Ref: ref}, Kind: role.Kind, Postgres: role.Postgres, Cache: role.Cache}
+	p := process{image: image{ID: id, Ref: ref}, Kind: role.Kind, Postgres: role.Postgres, Cache: role.Cache,
+		Mode: role.Mode, Role: role.Role, JetStream: role.JetStream, Once: role.Once}
 	var record struct {
 		ID                string `json:"id"`
 		ImageID           string `json:"image_id"`
@@ -200,14 +211,14 @@ func (s imageSet) resolve(t *testing.T, role target) process {
 	}
 	data := read(t, path)
 	p.File, p.Hash = path, fmt.Sprintf("%x", sha256.Sum256(data))
-	if p.Kind == "worker" {
+	if p.Mode == "ticker" {
 		var config struct{ IntervalMillis int64 }
 		require(t, conf.LoadFromYamlBytes(data, &config))
 		if config.IntervalMillis < 100 || config.IntervalMillis > 60000 {
 			t.Fatal("invalid worker interval")
 		}
 		p.Interval = config.IntervalMillis
-	} else {
+	} else if p.Kind != "worker" {
 		var config struct{ ListenOn string }
 		require(t, conf.LoadFromYamlBytes(data, &config))
 		p.Listen = config.ListenOn
@@ -263,7 +274,7 @@ func TestContainers(t *testing.T) {
 	require(t, json.Unmarshal(plan, &parsed))
 	roles := make(map[string]target)
 	for _, role := range parsed.Targets {
-		if !validID.MatchString(role.ID) || roles[role.ID].ID != "" || !slices.Contains([]string{"api", "rpc", "worker"}, role.Kind) || len(role.Peers) > 1 {
+		if !validID.MatchString(role.ID) || roles[role.ID].ID != "" || !role.valid() || len(role.Peers) > 1 {
 			t.Fatal("invalid or duplicate smoke target")
 		}
 		roles[role.ID] = role
@@ -288,35 +299,88 @@ func TestContainers(t *testing.T) {
 		if !ok {
 			t.Fatal("unknown target")
 		}
-		if images.snapshot && len(images.refs) != 1+len(role.Peers) {
-			t.Fatal("local image snapshot does not match the requested group")
+		if images.snapshot {
+			planned := map[string]bool{}
+			for _, member := range ownerCommands(parsed.Targets, role) {
+				planned[member.ID] = true
+				for _, peer := range member.Peers {
+					planned[peer] = true
+				}
+			}
+			if len(images.refs) != len(planned) || len(roles) != len(planned) {
+				t.Fatal("local image snapshot does not match the requested group")
+			}
+			for id := range planned {
+				if roles[id].ID != id || images.refs[id] == "" {
+					t.Fatal("missing local image in snapshot")
+				}
+			}
 		}
 		targets = []target{role}
 	}
+	visited := map[string]bool{}
 	for _, role := range targets {
-		t.Run(role.ID, func(t *testing.T) {
-			require(t, ctx.Err())
-			if action == "up" || action == "probe" || action == "down" {
+		require(t, ctx.Err())
+		if action == "up" || action == "probe" || action == "down" {
+			t.Run(role.ID, func(t *testing.T) {
 				interactive(ctx, t, root, role, action, images, roles)
 				require(t, ctx.Err())
-				return
-			}
-			g := group{Owner: strings.ToLower(rand.Text())}
-			g.Project = "smoke-" + g.Owner
-			g.load(t, images, roles, role)
-			var result evidence
-			passed := t.Run("isolated", func(t *testing.T) {
-				t.Logf("%s owner %s", g.Project, g.Owner)
-				g.ensureUnused(t)
-				t.Cleanup(func() { g.cleanup(t) })
-				result = g.verify(ctx, t)
 			})
-			require(t, ctx.Err())
-			if passed && images.verify {
-				write(t, filepath.Join(images.dir, "images", role.ID, "smoke.json"), result)
+			continue
+		}
+		if visited[role.ID] {
+			continue
+		}
+		members := ownerCommands(parsed.Targets, role)
+		shared := group{Owner: strings.ToLower(rand.Text())}
+		shared.Project = "smoke-" + shared.Owner
+		commands := make([]group, len(members))
+		for i, member := range members {
+			visited[member.ID] = true
+			commands[i] = shared
+			commands[i].load(t, images, roles, member)
+		}
+		results := shared.exercise(ctx, t, commands)
+		require(t, ctx.Err())
+		if batch && !t.Failed() {
+			name := "runtime.json"
+			if images.verify {
+				name = "smoke.json"
 			}
-		})
+			for _, result := range results {
+				write(t, filepath.Join(images.dir, "images", result.ID, name), result)
+			}
+		}
 	}
+}
+
+func (g *group) exercise(ctx context.Context, t *testing.T, commands []group) []evidence {
+	t.Helper()
+	t.Logf("%s owner %s", g.Project, g.Owner)
+	g.App = commands[0].App
+	g.ensureUnused(t)
+	defer func() { g.cleanupStores(t) }()
+	startBroker := g.stores(t, commands)
+	var results []evidence
+	for i := range commands {
+		require(t, ctx.Err())
+		command := &commands[i]
+		if command.App.JetStream && startBroker != nil {
+			startBroker()
+			startBroker = nil
+		}
+		command.Network = g.Network
+		if !t.Run(command.App.ID, func(t *testing.T) {
+			t.Run("isolated", func(t *testing.T) {
+				t.Cleanup(func() { command.removeProcesses(t) })
+				results = append(results, command.verify(ctx, t))
+				require(t, ctx.Err())
+			})
+		}) {
+			break
+		}
+	}
+	return results
 }
 
 func interactive(ctx context.Context, t *testing.T, root string, role target, action string, images imageSet, roles map[string]target) {

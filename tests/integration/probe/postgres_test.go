@@ -189,13 +189,13 @@ func TestSessions(t *testing.T) {
 			t.Fatalf("repaired login failed: %T", err)
 		}
 	}
-	db, err := postgres.NewMigrationDB(ctx, "notes", database("notes_migrator"))
+	db, err := postgres.NewMigrationPool(ctx, "notes", database("notes_migrator"))
 	if err != nil {
 		t.Fatal("expected migrator client")
 	}
 	defer db.Close()
 	execSQL(t, admin, "GRANT TEMP ON DATABASE notes TO notes_migrator")
-	if !errors.Is(db.PingContext(ctx), postgres.ErrTarget) {
+	if !errors.Is(db.Ping(ctx), postgres.ErrTarget) {
 		t.Fatal("excessive migration privileges accepted")
 	}
 	until := time.Now().Add(time.Second)
@@ -214,7 +214,7 @@ func TestSessions(t *testing.T) {
 	}
 	execSQL(t, admin, "REVOKE TEMP ON DATABASE notes FROM notes_migrator")
 	var pid int
-	if err := db.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+	if err := db.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
 		t.Fatal("repaired migration login failed")
 	}
 	assertSQL(t, admin, "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE usename='notes_migrator' AND pid=$1)", pid)

@@ -17,6 +17,8 @@ message Record {
 }
 """
 HTTP = Path("api/http/web.api")
+EVENT = Path("api/events/web/events/v1/recorded.proto")
+EVENT_SCHEMA = SCHEMA.replace("demo.v1", "web.events.v1")
 
 
 def write(path, data):
@@ -74,6 +76,29 @@ class ContractHistory(unittest.TestCase):
         migration.unlink()
         self.commit()
         self.check(second, "Restore migration history and its tool")
+
+    def test_retained_examples(self):
+        first = self.commit()
+        self.assertEqual(self.check(None)["jobs"]["status"], "not_applicable")
+        task = Path("tests/compatibility/jobs/web_task_v1.json")
+        wire = Path("tests/compatibility/events/web_created_v1.json")
+        write(task, '{"operation":"reconcile"}')
+        write(wire, json.dumps(dict(current=dict(Subject="web.created.v1", Data="CAE=",
+              Header={"ce-type": ["web.created.v1"], "ce-dataschema": ["urn:web:created:v1"]}))))
+        git("add", "tests")
+        second = self.commit()
+        report = self.check(first)
+        self.assertEqual(report["jobs"]["status"], "new_baseline")
+        self.assertEqual(report["events"]["fixtures"][wire.stem]["subject"], "web.created.v1")
+        write(task, '{"operation":"delete"}')
+        git("add", "tests")
+        self.commit()
+        self.check(second, "retained history removed or rewritten")
+        write(task, '{"operation":"reconcile"}')
+        wire.unlink()
+        git("add", "tests")
+        self.commit()
+        self.check(second, "retained history removed or rewritten")
 
     def test_proto_lifecycle(self):
         first = self.commit()
@@ -133,6 +158,47 @@ class ContractHistory(unittest.TestCase):
         HTTP.unlink()
         self.commit()
         self.check(second, "HTTP contract removal")
+
+    def test_event_history(self):
+        first = self.commit()
+        self.assertEqual(self.check(None)["events"]["status"], "not_applicable")
+        write(EVENT, EVENT_SCHEMA)
+        second = self.commit()
+        self.assertEqual(self.check(first)["events"]["status"], "new_baseline")
+        write(EVENT, EVENT_SCHEMA.replace("}", "  optional string note = 2;\n}"))
+        third = self.commit()
+        write(EVENT, EVENT_SCHEMA)
+        report = self.check(second)
+        self.assertEqual(report["events"]["status"], "pass")
+        self.assertNotEqual(report["events"]["base"], report["events"]["tested"])
+        self.assertEqual(report["events"]["owner_review_required"], [str(EVENT)])
+        self.assertEqual(report["rpc"]["status"], "not_applicable")
+        self.assertEqual(report["http"]["status"], "unchanged")
+        write(EVENT, EVENT_SCHEMA.replace("value", "renamed"))
+        self.commit()
+        self.check(second, "changed name")
+        EVENT.unlink()
+        self.commit()
+        self.check(third, "last Protobuf")
+
+    def test_event_owner(self):
+        first = self.commit()
+        orphan = Path("api/events/absent/events/v1/recorded.proto")
+        write(orphan, EVENT_SCHEMA.replace("web.events", "absent.events"))
+        second = self.commit()
+        self.check(first, "absent")
+        orphan.unlink()
+        self.commit()
+        self.check(second, "absent")
+
+    def test_event_removal_with_sibling(self):
+        write(EVENT, EVENT_SCHEMA)
+        write(EVENT.with_name("archived.proto"), EVENT_SCHEMA.replace("Record", "Archived"))
+        first = self.commit()
+        self.assertEqual(self.check(None)["events"]["status"], "new_baseline")
+        EVENT.unlink()
+        self.commit()
+        self.check(first, "recorded.proto")
 
 
 if __name__ == "__main__":

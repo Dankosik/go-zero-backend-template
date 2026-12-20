@@ -6,6 +6,8 @@ Use the [candidate and recovery guide](release.md) for service images and migrat
 
 ## Database and cache incidents
 
+For a delivery incident, [inspect the surviving publisher and subscriber evidence](../architecture/messaging/recovery.md) before retrying. Follow the [independent restore procedure](restore.md) if any store has moved back in time.
+
 * **Database unavailable.** Compare readiness, liveness, connection and acquisition failures with server-side sessions and blockers. Check the configured database, primary state, grant changes, login rules and certificate chain. A new successful request should restore readiness without a process restart. Investigate an uncertain commit through the same authorized key on the primary.
 * **Cache unavailable.** Check the configured trust root, IP SAN and ACL separately from network timeouts. Keep the application ready when only optional reuse fails. Monitor actual source starts, rejections and remaining capacity for writes. Disable reuse if the clock bound or history is uncertain. Retain the same admission limits.
 * **Credential rotation.** Prepare new files and trust roots through the operator's secret channel. Test a new connection under each required identity. An existing database session can survive a password change. With only one password coordinate a cutover and plan for a readiness gap. Replace processes deliberately, verify new connections and remove previous access. Keep the prior authorized set available for recovery until the cutover is confirmed.
