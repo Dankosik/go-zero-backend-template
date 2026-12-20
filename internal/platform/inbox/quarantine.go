@@ -58,3 +58,25 @@ func CaptureTx(ctx context.Context, tx pgx.Tx, d Delivery, reason Reason) error 
 	}
 	return nil
 }
+
+func MatchQuarantine(ctx context.Context, tx pgx.Tx, d Delivery) (bool, error) {
+	headers, err := event.MarshalHeader(d.Message.Header)
+	if err != nil {
+		return false, err
+	}
+	var same bool
+	err = tx.QueryRow(ctx, `SELECT subject=$5 AND original_headers=$6 AND original_payload=coalesce($7::bytea,''::bytea)
+		AND payload_sha256=encode(sha256(original_payload),'hex') FROM app.inbox_quarantine
+		WHERE logical_consumer=$1 AND stream=$2 AND stream_generation=$3 AND stream_sequence=$4`,
+		d.LogicalConsumer, d.Stream, d.Generation, d.Sequence, d.Message.Subject, headers, d.Message.Data).Scan(&same)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !same {
+		return false, ErrConflict
+	}
+	return true, nil
+}

@@ -43,32 +43,32 @@ func (p *scan) complete(ctx context.Context, prior coverage, state js.StreamStat
 	from := max(prior.start, prior.through+1)
 	end := max(from, min(p.report.ThroughSequence+1, state.FirstSeq))
 	for _, seq := range prior.pending {
-		if _, ok := p.observed[uint64(seq)]; !ok {
+		if !p.seen(uint64(seq)) {
 			p.unverified = append(p.unverified, seq)
 		}
 	}
 	for _, seq := range state.Deleted {
-		if !p.observed[seq].IsZero() {
-			delete(p.observed, seq)
+		if _, ok := p.pending[seq]; ok {
+			delete(p.pending, seq)
 		} else if seq < from || seq > p.report.ThroughSequence {
 			continue
 		}
 		p.unverified = append(p.unverified, int64(seq))
 	}
-	var verified []int64
+	verified := make([]int64, 0, len(p.verified))
+	for seq := range p.verified {
+		verified = append(verified, int64(seq))
+	}
 	var earliest time.Time
-	pending := []int64{}
-	for seq, deadline := range p.observed {
-		switch {
-		case deadline.IsZero():
-			verified = append(verified, int64(seq))
-		case seq < state.FirstSeq:
+	pending := make([]int64, 0, len(p.pending))
+	for seq, deadline := range p.pending {
+		if seq < state.FirstSeq {
 			p.unverified = append(p.unverified, int64(seq))
-		default:
-			pending = append(pending, int64(seq))
-			if earliest.IsZero() || deadline.Before(earliest) {
-				earliest = deadline
-			}
+			continue
+		}
+		pending = append(pending, int64(seq))
+		if earliest.IsZero() || deadline.Before(earliest) {
+			earliest = deadline
 		}
 	}
 	slices.Sort(pending)

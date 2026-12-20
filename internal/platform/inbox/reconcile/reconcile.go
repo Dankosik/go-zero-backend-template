@@ -91,7 +91,8 @@ func (s Subscription) Scan(ctx context.Context, pool *pgxpool.Pool, broker js.Je
 	pass := scan{
 		Subscription: s, pool: pool, stream: stream, source: info, window: window,
 		report:   Report{Generation: s.Generation, ThroughSequence: info.State.LastSeq},
-		observed: make(map[uint64]time.Time),
+		verified: make(map[uint64]struct{}),
+		pending:  make(map[uint64]time.Time),
 	}
 	alerts, err := pass.advisories(ctx, broker, prior.start)
 	pass.report.AdvisoriesAvailable = err == nil
@@ -137,8 +138,17 @@ type scan struct {
 	source     *js.StreamInfo
 	window     time.Duration
 	report     Report
-	observed   map[uint64]time.Time
+	verified   map[uint64]struct{}
+	pending    map[uint64]time.Time
 	unverified []int64
+}
+
+func (p *scan) seen(seq uint64) bool {
+	if _, ok := p.verified[seq]; ok {
+		return true
+	}
+	_, ok := p.pending[seq]
+	return ok
 }
 
 func (p *scan) sameSource(info *js.StreamInfo) bool {
@@ -202,7 +212,7 @@ func (p *scan) advisories(ctx context.Context, broker js.JetStream, start uint64
 }
 
 func (p *scan) inspect(ctx context.Context, msg *js.RawStreamMsg, exhausted bool) error {
-	if _, ok := p.observed[msg.Sequence]; ok {
+	if p.seen(msg.Sequence) {
 		return nil
 	}
 	info, err := p.stream.Info(ctx)
@@ -214,7 +224,7 @@ func (p *scan) inspect(ctx context.Context, msg *js.RawStreamMsg, exhausted bool
 	}
 	d := inbox.Delivery{LogicalConsumer: p.LogicalConsumer, Stream: p.Stream, Generation: p.Generation, Sequence: msg.Sequence,
 		Message: event.Message{Subject: msg.Subject, Header: msg.Header, Data: msg.Data}}
-	var deadline time.Time
+	var pending bool
 	err = inbox.Transact(ctx, p.pool, func(tx pgx.Tx) error {
 		reason := inbox.Missing
 		if exhausted {
@@ -237,12 +247,15 @@ func (p *scan) inspect(ctx context.Context, msg *js.RawStreamMsg, exhausted bool
 				return err
 			}
 		}
-		saved, err := captured(ctx, tx, d)
+		saved, err := inbox.MatchQuarantine(ctx, tx, d)
+		if errors.Is(err, inbox.ErrConflict) {
+			return ErrGeneration
+		}
 		if saved || err != nil {
 			return err
 		}
 		if !exhausted && time.Since(msg.Time) < p.window {
-			deadline = msg.Time.Add(info.Config.MaxAge)
+			pending = true
 			return nil
 		}
 		if err := inbox.CaptureTx(ctx, tx, d, reason); err != nil {
@@ -251,27 +264,13 @@ func (p *scan) inspect(ctx context.Context, msg *js.RawStreamMsg, exhausted bool
 		p.report.Captured++
 		return nil
 	})
-	if err == nil {
-		p.observed[msg.Sequence] = deadline
-	}
-	return err
-}
-
-func captured(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {
-	headers, err := event.MarshalHeader(d.Message.Header)
 	if err != nil {
-		return false, err
+		return err
 	}
-	var same bool
-	err = tx.QueryRow(ctx, `SELECT subject=$5 AND original_headers=$6 AND original_payload=coalesce($7::bytea,''::bytea)
-		AND payload_sha256=encode(sha256(original_payload),'hex') FROM app.inbox_quarantine
-		WHERE logical_consumer=$1 AND stream=$2 AND stream_generation=$3 AND stream_sequence=$4`,
-		d.LogicalConsumer, d.Stream, d.Generation, d.Sequence, d.Message.Subject, headers, d.Message.Data).Scan(&same)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
+	if pending {
+		p.pending[msg.Sequence] = msg.Time.Add(info.Config.MaxAge)
+	} else {
+		p.verified[msg.Sequence] = struct{}{}
 	}
-	if err == nil && !same {
-		return false, ErrGeneration
-	}
-	return same, err
+	return nil
 }
