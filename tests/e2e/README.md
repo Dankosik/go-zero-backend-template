@@ -9,7 +9,9 @@ export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=
 go test -count=1 -tags=messaging -v ./tests/e2e
 ```
 
-Each case exports a fresh product, adds Solo and [installs disposable services](../adoption/messaging.go). Buf regenerates Catalog and event bindings under the product module. Go builds independent host executables. The [database fixture](../fixtures/pgtest/cluster.go) starts PostgreSQL 18.7 in Docker, publishes a random loopback port and provisions separate Orders and Audit databases. Orders has application and worker logins. Audit has a worker login. Both use a separate migrator. The [broker fixture](../fixtures/broker/server.go) starts a single file-backed JetStream server and provisions two durable subscriptions. The service processes receive only their own settings and credentials.
+Each case exports a fresh product and builds independent host executables. [TestGeneratedReadiness](generated_readiness_test.go) starts generated APIs with Maths absent, starts and stops Maths, then checks recovery on the same APIs. It covers remote Double with and without idempotency, local Double with a custom peer, and loss of required PostgreSQL access. It needs no broker.
+
+The shop cases add Solo and [install disposable services](../adoption/messaging.go). Buf regenerates Catalog and event bindings under the product module. The [database fixture](../fixtures/pgtest/cluster.go) starts PostgreSQL 18.7 in Docker, publishes a random loopback port and provisions separate Orders and Audit databases. Orders has application and worker logins. Audit has a worker login. Both use a separate migrator. The [broker fixture](../fixtures/broker/server.go) starts a single file-backed JetStream server and provisions two durable subscriptions. The service processes receive only their own settings and credentials.
 
 ## What to inspect
 

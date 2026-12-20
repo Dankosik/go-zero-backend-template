@@ -36,7 +36,7 @@ The [renderer](generator/render.go) uses a physical temporary directory with pri
 
 Use `just schema` to lint each nonempty module. A bare workspace-wide `buf lint` expects both modules to have schemas. Keep event definitions self-contained within the producer and independent of RPC. `just contracts BASE_SHA` checks the two histories separately.
 
-The peer option reads the existing profile and inspects a Buf descriptor. It never generates a peer server. A compatible Double method is called by the starter. For a different peer, the generator announces that Double remains local and exposes a typed ServiceContext.Peer for a service-owned operation. Selecting a peer requires its health check for full readiness except on an API with local receipt replay. That API checks PostgreSQL independently of peer availability.
+The peer option reads the existing profile and inspects a Buf descriptor. It never generates a peer server. A compatible Double method makes the starter call the peer and check its health for readiness, including with `--idempotency`. For a different contract the generator announces that Double stays local. The starter keeps a typed `ServiceContext.Peer` for future operations and omits the unused peer from readiness. Both variants check any required PostgreSQL pool. Revisit readiness and the smoke case together when adding a remote operation or implementing local replay.
 
 ### Publication and recovery
 
