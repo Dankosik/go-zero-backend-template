@@ -186,7 +186,7 @@ var projectAssets = []string{
 	"dev/internal/probe/plan_test.go", "dev/internal/probe/compose_test.go", "dev/internal/probe/runtime_test.go", "dev/internal/probe/data_test.go",
 	"dev/internal/probe/jetstream_test.go", "dev/internal/probe/owner_test.go", "internal/platform/testkit/mtls/cert.go",
 	"dev/policy/mode", "dev/policy/exceptions.json", toolManifest, "dev/tools/go.sum",
-	"dev/templates/api-double.go.tmpl", "dev/templates/rpc-double.go.tmpl",
+	"dev/templates/api-double.go.tmpl", "dev/templates/api-operation_test.go.tmpl", "dev/templates/rpc-double.go.tmpl",
 	"dev/templates/api-smoke.go.tmpl", "dev/templates/rpc-smoke.go.tmpl", "dev/templates/worker-smoke.go.tmpl",
 	"dev/templates/buf.gen.yaml.tmpl", "dev/templates/config.go.tmpl", "dev/templates/context.go.tmpl",
 	"dev/templates/buf.events.yaml.tmpl",

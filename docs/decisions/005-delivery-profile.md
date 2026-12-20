@@ -10,6 +10,8 @@ Use one pgx transaction for the winning write, replay record and River InsertTx.
 
 A queue isolates worker capacity. Every maintenance leader in a schema must handle every outstanding kind and apply the same retention settings. Disable automatic removal of unresolved discarded and cancelled jobs. Limit admission before storage exhaustion. Require explicit repair or disposition. The [delivery register](../technology.md#jobs-and-delivery) specifies rescue, retention, poisoning, sequencing and redrive.
 
+Generated services run local jobs and publication in separate commands. Each command registers the other queue's retained argument types for maintenance and fetches only its own queue. This lets PostgreSQL scheduling and rescue start during a broker outage. Rebuild and replace every eligible leader before enabling new writers. See the [worker upgrade procedure](../../dev/templates/product.md#add-publication-to-an-existing-jobs-worker).
+
 Check relay wiring before admitting any jobs. A retry of an exhausted publication requires the original inspection result for the locked publication. Reinspect after a restart. For transient subscriber failures, derive the negative acknowledgement delay from the durable delivery schedule with bounded jitter. An uncertain commit remains eligible for broker timeout redelivery.
 
 Preserve River's distinction between an interrupted attempt, an explicit job cancellation and a failed attempt while removing worker error details. A worker that loses the commit response checks durable state under a separate bounded deadline. An interruption alone cannot establish that the transaction rolled back.

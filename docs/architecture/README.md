@@ -8,7 +8,7 @@ The product is the path from an empty repository to a maintained backend. A refe
 
 For Stage 4, follow the [Messaging guide](messaging/README.md) and [acceptance boundaries](messaging/ownership.md). Keep [qualification evidence](messaging/qualification.md) separate from the design.
 
-The [standalone API](../../services/standalone/cmd/standalone/main.go) requires only its own YAML configuration. [Quotes](../../services/quotes/cmd/quotes/main.go) and [Rates](../../services/rates/cmd/rates/main.go) run as different processes. Both API commands mount generated routes on go-zero REST. Rates registers the generated unary server on zrpc. A peer selection adds a typed client and a readiness dependency to an API.
+The [standalone API](../../services/standalone/cmd/standalone/main.go) requires only its own YAML configuration. [Quotes](../../services/quotes/cmd/quotes/main.go) and [Rates](../../services/rates/cmd/rates/main.go) run as different processes. Both API commands mount generated routes on go-zero REST. Rates registers the generated unary server on zrpc. Selecting a peer adds a typed client. Each API owns the [readiness checks](../decisions/foundation.md#signals-and-recovery) for the operations it serves.
 
 1. The [Quote handler](../../services/quotes/internal/handler/quotehandler.go) accepts strict JSON, verifies presence and translates public errors. It assembles the operation with a single lookup function.
 2. The [use case](../../services/quotes/internal/logic/quotelogic.go) checks the source, tier and amount before deciding whether to call out. The free path stays local. Fee arithmetic and rounding are independent of HTTP and RPC.

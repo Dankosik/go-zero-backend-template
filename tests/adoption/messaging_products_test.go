@@ -135,6 +135,10 @@ func TestMessagingProducts(t *testing.T) {
 			template.command(t, "", append([]string{"go", "run", "./dev/generator", "new-project", "example.org/acme", string(product)}, strings.Fields(tc.options)...)...)
 			product.verifyExport(t, template, strings.Fields(tc.keys))
 			product.command(t, "", append([]string{"just", "add-service"}, strings.Fields(tc.command)...)...)
+			if tc.name == "followup" {
+				product.command(t, "", "just", "add-service", "alerts", "worker", "--inbox", "--jobs", "--outbox")
+				product.command(t, "", "just", "generate")
+			}
 			product.command(t, "", "just", "list-targets", "--json")
 			product.command(t, "", "go", "mod", "tidy", "-diff")
 			if tc.name == "mixed" {
@@ -152,8 +156,44 @@ func TestMessagingProducts(t *testing.T) {
 					t.Fatal("missing component changed the product")
 				}
 			}
+			if tc.name == "outbox" {
+				product.addLocalJobs(t)
+			}
 		})
 	}
+}
+
+func (root exportedProduct) addLocalJobs(t *testing.T) {
+	t.Helper()
+	const registry = "services/records/internal/jobregistry/registry.go"
+	before := root.snapshot(t)
+	for _, preview := range []string{"--preview", ""} {
+		args := strings.Fields("just add-worker records second --outbox " + preview)
+		root.command(t, "duplicate outbox worker", args...)
+	}
+	preview := root.command(t, "", "just", "add-worker", "records", "local", "--preview", "--jobs")
+	if !strings.Contains(preview, registry) || !maps.Equal(before, root.snapshot(t)) {
+		t.Fatal("rejected addition or preview changed product or omitted registry update")
+	}
+	root.command(t, "", "just", "add-worker", "records", "local", "--jobs")
+	after := root.snapshot(t)
+	for name, content := range before {
+		if name != registry && after[name] != content {
+			t.Fatalf("adding local execution changed %s", name)
+		}
+	}
+	root.command(t, "", "just", "add-worker", "records", "local", "--jobs")
+	for range 2 {
+		root.command(t, "", "just", "generate")
+	}
+	if !maps.Equal(after, root.snapshot(t)) {
+		t.Fatal("repeat changed installed workers")
+	}
+	commands := root.command(t, "", "go", "run", "./dev/repo", "list")
+	if commands != "records/local\nrecords/records\nrecords/records-worker" {
+		t.Fatalf("unexpected commands: %s", commands)
+	}
+	root.command(t, "", "go", "build", "-mod=readonly", "./services/records/...")
 }
 
 func (root exportedProduct) edit(t *testing.T) {

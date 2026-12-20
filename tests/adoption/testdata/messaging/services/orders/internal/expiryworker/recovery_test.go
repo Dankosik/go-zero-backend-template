@@ -350,6 +350,11 @@ func (l *lab) rejected(t *testing.T) {
 	l.exec(t, `DROP TRIGGER reject_expiry ON app.river_job; DROP FUNCTION app.reject_expiry()`)
 }
 
+type restoredCheck expiry.DraftExpiryCheck
+
+func (restoredCheck) Kind() string          { return "other_v3" }
+func (restoredCheck) KindAliases() []string { return []string{"other_v2"} }
+
 func (l *lab) partial(t *testing.T) {
 	l.save(t, time.Now().Add(-time.Minute), true)
 	l.exec(t, `UPDATE app.river_job SET kind='other_v2', queue='other',
@@ -363,6 +368,16 @@ func (l *lab) partial(t *testing.T) {
 		t.Fatalf("partial registry returned %v", err)
 	}
 	l.assert(t, `SELECT state='running' AND attempt=1 AND NOT EXISTS (SELECT FROM app.river_leader) FROM app.river_job`)
+	jobs.RegisterMaintenance[restoredCheck](r)
+	run, stop := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- jobs.Run(run, pool, r) }()
+	defer func() {
+		stop()
+		check(t, <-done)
+	}()
+	l.await(t, `SELECT state='available' AND attempt=1 AND kind='other_v2' AND queue='other'
+		AND finalized_at IS NULL AND cardinality(errors)=1 FROM app.river_job`)
 }
 
 func (l *lab) exec(t *testing.T, sql string, args ...any) {

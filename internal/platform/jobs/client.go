@@ -66,11 +66,21 @@ func Register[T river.JobArgs](r *Registry, queue string, maxWorkers int, worker
 	if old, ok := r.queues[queue]; ok && old.MaxWorkers != maxWorkers {
 		panic(ErrRegistry)
 	}
-	river.AddWorker(r.workers, boundedWorker[T]{worker})
+	registerKind(r, worker)
 	if v, ok := worker.(interface{ ValidateWorker() error }); ok {
 		r.checks = append(r.checks, v.ValidateWorker)
 	}
 	r.queues[queue] = river.QueueConfig{MaxWorkers: maxWorkers}
+}
+
+func RegisterMaintenance[T river.JobArgs](r *Registry) {
+	registerKind(r, river.WorkFunc(func(context.Context, *river.Job[T]) error {
+		return ErrRegistry
+	}))
+}
+
+func registerKind[T river.JobArgs](r *Registry, worker river.Worker[T]) {
+	river.AddWorker(r.workers, boundedWorker[T]{worker})
 	var args T
 	r.kinds = append(r.kinds, args.Kind())
 	if aliases, ok := any(args).(river.JobArgsWithKindAliases); ok {
@@ -82,7 +92,7 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if r == nil || len(r.kinds) == 0 {
+	if r == nil || len(r.queues) == 0 {
 		return ErrRegistry
 	}
 	for _, check := range r.checks {

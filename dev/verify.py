@@ -303,14 +303,29 @@ def suite(name, args, expected):
                 passed.add(key)
             require(action != "skip", f"Unexpected skip {key}")
     process.check_returncode()
-    require(not opened and passed and passed == runs and all(pkg in packages for pkg, _ in runs),
+    require(not opened and (passed or (empty and not packages))
+            and passed == runs and all(pkg in packages for pkg, _ in runs),
             f"Missing terminal results for {name}")
     require(expected <= passed, f"Missing required {name} tests: {sorted(expected - passed)}")
-    print(f"{name}: {len(passed)} named passes, {len(empty)} packages without tests "
+    print(f"{name}: named passes={len(passed)}, packages passed={len(packages)}, packages without tests={len(empty)} "
           f"({time.monotonic() - started:.1f}s)", flush=True)
     return ([dict(suite=name, package=p, name=t, status="pass") for p, t in sorted(passed)],
             dict(command=command, packages=sorted(packages), without_tests=sorted(empty),
                  goflags=env.get("GOFLAGS", "")))
+
+
+def service_cases(mode, root, packages):
+    if mode == "template":
+        policy = template().service_tests()
+        for path in policy:
+            require(Path(path).is_file(), f"Missing editable service file {path}")
+        cases = [(Path(path).parent, name) for path, names in policy.items() for name in names]
+    else:
+        cases = [(profile.parent / "internal/handler", "TestHTTPOperation")
+                 for profile in Path("services").glob("*/service.profile")
+                 if json.loads(profile.read_bytes())["kind"] == "api"]
+    return {(f"{root}/{directory}", name) for directory, name in cases
+            if "./..." in packages or f"./{directory}" in packages}
 
 
 def messaging_tests(shard=None):
@@ -356,6 +371,7 @@ def record_tests(mode, stage):
                 (root + "/dev/repo", "TestRepositoryCLI/context"),
                 (root + "/dev/repo", "TestRepositoryCLI/embeddedPrivateAsset")}
     require(mode == repository_mode(), "Test mode differs from the checkout")
+    required.update(service_cases(mode, root, ["./..."]))
     selected = {} if mode == "template" else json.loads(Path(".foundation.json").read_bytes())
     if mode == "template" or selected.get("postgres") == "true":
         required.update({(root + "/dev/migrate", "TestMigrationInput"),

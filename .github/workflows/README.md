@@ -15,19 +15,26 @@ Pull requests optimize for minimal Ready-to-Merged latency and high parallel thr
 
 ## Profiles
 
-[dev/pr_gate.py](../../dev/pr_gate.py) runs identically in both the template and exported product repositories. It validates the exact merge parents and checkout, classifies every changed file (including deletions and mixed edits) into additive composable flags, installs only the locked `mise` tools required for those flags, restores only the needed read-only caches and executes everything on a single runner so up to 20 PRs run concurrently without fan-out saturation. Draft PRs run `secrets` only until marked ready (`ready_for_review`).
+The template and exported products share [dev/pr_gate.py](../../dev/pr_gate.py). It validates the merge parents and checkout, then selects checks for the repository mode and each changed path, including deletions. The workflow installs locked `mise` tools and restores read-only caches for the combined plan on one runner. Draft PRs run `secrets` only until marked ready (`ready_for_review`).
 
 | Check flag | Triggering inputs | Blocking risk covered |
 | --- | --- | --- |
 | `secrets` | Always on (including Draft PRs) | Irreversible credential exposure in public Git history |
 | `docs` | Any `*.md` change (including `README.md`, `docs/architecture/messaging/*.md`, product guides) | Broken local links, fragments or whitespace issues without exporting a project |
+| `policy` | `dev/policy/exceptions.json` | The [policy reader](../../dev/security.py) checks this repository's exception fields, scope and expiration. Scanner runs still decide whether a finding matches an exception. |
 | `workflows` | `.github/**`, `dev/*.sh`, `justfile`, `dev/*.just`, `mise.toml`, `mise.lock` | Broken workflows, Actions security regressions (`zizmor`), shell defects or lock drift |
 | `python_checks` | `dev/*.py`, `tests/verification/**`, `tests/compatibility/*.py` (template) | Verification harness and policy regressions |
 | `go` | `*.go`, `go.mod`, `go.sum`, `dev/tools/go.*`, `.golangci.yml`, `service.profile` | Broken compilation for all agents (`go build ./...`), cross-service import violations, lint (`golangci-lint` with `govet`) on touched packages + build tags, data races/regressions (`go test -race`) across affected packages and transitive reverse importers, plus `osv-scanner` lockfile audit when module files change |
 | `contracts` | `api/**`, `buf.yaml`, `service.profile`, `dev/templates/**`, `dev/generator/**`, `tests/compatibility/**` | Breaking Protobuf/event/HTTP contracts (`buf lint`, `buf breaking`) and uncommitted codegen drift (`just generate`) |
 | `migrations` | `*/migrations/*.sql`, `postgres.json`, `verify.sql`, `dev/migrations.py`, `dev/migrate/**` | Rewritten applied SQL history or unsafe DDL (`Squawk` PG18 lint) |
-| `process_contracts` | `services/**` (non-doc/non-smoke/non-migration), `api/**`, `internal/gen/**`, `internal/platform/{web,peer,local}/**`, `tests/contract/**` (template) | Wire protocol, peer failure and graceful drain regressions (1 instrumented `-race` pass) |
-| `docker` | `build/**`, `.dockerignore`, `deploy/compose.yaml`, `services/*/etc/*.yaml`, `services/*/smoke/**`, `internal/probe/**`, `dev/internal/probe/**`, `dev/{images,smoke}.sh` | Broken container build, config or runtime smoke probes for affected targets and peers |
+| `process_contracts` | `services/**` (non-doc/non-smoke/non-migration), `api/**`, `internal/gen/**`, `internal/platform/{web,peer,local}/**`, `tests/contract/**`, `dev/policy/contract-tests.txt` (template) | The instrumented `-race` pass must include every required wire protocol, peer failure and graceful drain case. |
+| `docker` | `build/Dockerfile`, `build/docker-bake.hcl`, `build/images.lock.json`, `.dockerignore`, `deploy/compose.yaml`, `services/*/etc/*.yaml`, `services/*/smoke/**`, `internal/probe/**`, `dev/internal/probe/**`, `dev/{images,smoke}.sh`, product store inputs below | Broken container build, config or runtime smoke probes for affected targets and peers |
+
+The gate combines requirements per path and runs each phase once. An unrecognized input or an empty comparison selects full Go race tests. Adding a README or a scoped Go edit keeps that coverage. A README alone runs secrets and docs. Markdown under a workflow or verification directory also keeps that directory's checks.
+
+The starter's `deploy/postgres.sql` provisions a fresh database. Service-owned SQL history has a separate migration check. Changes to the bootstrap script or `deploy/valkey.conf` keep full Go tests. In the starter, [Data integration](../../tests/data.md) exercises the actual stores after merge. In products these shared inputs also select runtime smoke for all targets. A command must consume the store for smoke to run its setup. An unused store has no runtime coverage.
+
+Changes to `dev/policy/data-tests.txt` and `dev/policy/messaging-tests.txt` keep full Go tests on PRs. [Main deep](main-deep.yml) enforces the named cases after merge in `data-integration` or both Messaging shards. Products omit these inventories, the process inventory and Main deep. A passing Go run alone establishes no store or integration results.
 
 Run `just pr-fast` locally to execute the same composable checks against `origin/main` before pushing. For full local or manual verification, `just pr BASE_SHA` and `workflow_dispatch` on [ci.yml](ci.yml) remain available.
 

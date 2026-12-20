@@ -80,7 +80,7 @@ def is_ancestor(base, head):
 def changed_files(base, head):
     if not base:
         return []
-    out = git_out("diff", "--name-only", base, head)
+    out = git_out("diff", "--name-only", "--no-renames", base, head)
     return [line for line in out.splitlines() if line]
 
 

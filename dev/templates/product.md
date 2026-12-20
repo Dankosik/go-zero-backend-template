@@ -14,7 +14,7 @@ These commands also work with committed generated files and require no running i
 
 Review `.foundation.json` for the source revision, module path, generator version and selected components. A selected feature has the value `"true"`. Each binary's transitive imports must match its own Postgres, Cache and JetStream YAML sections. The inventory checks the installed files and the original provenance digest before startup. Preserve both provenance files and check the distribution hashes before editing.
 
-Review `mise.toml`, `mise.lock` and the Just recipes. A standalone API uses Go, the checked goctl build and standard Unix utilities. The commands below use mise, Just and Bash. Allow downloads for the initial tool and module installation.
+Review `mise.toml`, `mise.lock` and the Just recipes. A standalone API uses Go, the checked goctl build and standard Unix utilities. The commands below use mise, Just, Git and Bash. Allow downloads for the initial tool and module installation.
 
 ```sh
 mise trust
@@ -22,8 +22,7 @@ mise install --locked go just
 export PATH="$(mise bin-paths go just | paste -sd: -):$PATH"
 just tools --api
 just add-service solo api
-go build -mod=readonly ./...
-go test -mod=readonly -count=1 ./...
+just check
 go run ./services/solo/cmd/solo
 ```
 
@@ -36,11 +35,25 @@ curl -i -H 'Content-Type: application/json' --data '{"value":5}' http://127.0.0.
 
 Expect HTTP 200 with `{"result":10}`. Stop with Ctrl-C. No database or external service is needed.
 
+### Check the first business edit
+
+Edit `services/solo/internal/logic/doublelogic.go` and run the HTTP test from the project root.
+
+```sh
+go test -mod=readonly -count=1 -v -run '^TestHTTPOperation$' ./services/solo/internal/handler
+```
+
+The test posts `{"value":5}` to the real handler in memory and expects HTTP 200 with `{"result":10}`. Changing the multiplier to 3 should report 15 instead of 10. For a remote operation the test supplies a fixed RPC reply and checks the forwarded value. It needs no running peer or store. The separate image smoke probe exercises the built command.
+
+Look for `--- PASS: TestHTTPOperation`. The PR gate requires that case in each selected API handler package. Full verification through `dev/verify.py` requires it for every API. When retiring Double, keep the test name and replace its request, handler and expected response with a real operation from that service. Update the image probe separately.
+
+For an existing API, create a matching service in a disposable export of the new starter, including the same peer and store options. Compare `services/NAME/internal/handler/operation_test.go` with your own tests. Add the case to an existing test file or copy it to a new file, adjusting imports, wiring and assertions before adopting the gate. Regeneration leaves existing tests untouched and does not backfill them.
+
 ## Add a pair or a worker
 
 For a worker, Go with the module dependencies is enough. Run `go run ./dev/generator add-service pulse worker` and `go run ./services/pulse/cmd/pulse`. With Just, use `just add-service pulse worker` and `just run pulse`. The worker logs ticks and provides no durable delivery.
 
-An API that selects an existing RPC peer also needs Buf to read its descriptor. Creating the RPC service itself, regenerating a project that includes one and running `just check` need the full generator set. Use the same setup for `just foundation`.
+Adding an API against an existing RPC peer requires goctl and Buf to read the peer's descriptor. Creating an RPC service requires the full generator set. Use the same setup for `just generate` and `just check` whenever the project contains an RPC service.
 
 ```sh
 mise install --locked go just protoc buf
@@ -70,10 +83,26 @@ Use one row at a time with an unused service name. The API still serves the samp
 
 To attach a command to an existing owner, use `just add-worker records poll` for a disposable ticker. For a durable consumer run `just add-worker records receive --preview --inbox`. Review the planned files, roles and smoke cases. Remove `--preview` to apply. A repeated identical selection preserves the edited files. A conflicting selection requires manual review. This operation adds commands and append-only migrations. It leaves the existing serving code and its resource requirements intact. Check `just list-targets --json` and review each new command, YAML, smoke case, database policy and SQL file.
 
+### Add publication to an existing jobs worker
+
+With Outbox installed, keep the edited `reminders` worker and add a separate publisher in the same service.
+
+```sh
+just add-worker reminders relay --preview --outbox
+just add-worker reminders relay --outbox
+just list-targets --json
+```
+
+In the reverse order, use `just add-worker reminders local --preview --jobs`, review the diff and repeat without `--preview`. Use a single command per queue and scale it with replicas. The generator rejects a single executor selecting both queues. An API, RPC service or Inbox subscriber selecting both gets two executors, `NAME-jobs` for local work and `NAME-worker` for publication. The subscriber receives both the job inserter and the publication callback for its transaction.
+
+Review the change to `services/NAME/internal/jobregistry/registry.go` and rebuild **both** commands. This generated file gives each leader the other queue's argument types for rescue. The local process uses only PostgreSQL. Give broker credentials to the relay and start it when JetStream is available. If an older product lacks the registry, compare a fresh scaffold with the edited commands and adopt the registry and its calls together before adding a queue. Split any combined executor first. Preserve callbacks and applied SQL.
+
+Deploy compatible readers on every replica before allowing inserts of a new kind. Keep aliases, decoders and matching retry settings for every version that can be retried or restored. Stop old replicas even if the table is empty. Before rollback stop incompatible writers, reconcile outstanding work and keep compatible workers running until the rollback version can handle all retained history.
+
 ### Wire and provision
 
 1. Review `services/NAME/postgres.json`. On a fresh database use [the PostgreSQL instructions](#select-postgresql), adding `-v roles=worker` for a worker-only owner or `-v roles=app,worker` for a producer and relay. Use the same values as the policy. Provide separate credentials for the migrator and each role. Apply `just migrate NAME` once per owner, verify grants, then grant CONNECT to each runtime role. The migration tool installs River only for owners selecting it. Keep applied SQL unchanged and append higher versions. For an existing database, provision only missing roles and privileges before applying the upgrade.
-2. With `--idempotency`, the editable context exposes `RequestKey`. Check authenticated access before reading a protected request. Use a scoped key and compare normalized intent against the receipt before any peer lookup. The generated readiness check permits local replay during peer outage. Replace the sample operation and probe with [a protected write](#make-a-retry-safe) and verify replay under failure.
+2. With `--idempotency`, the editable context exposes `RequestKey` and checks PostgreSQL. Double still calls a compatible RPC peer for every valid request and requires its health check. To support local replay, implement [a protected write](#make-a-retry-safe). Authorize the caller and compare the scoped key and normalized intent with the saved receipt before any peer lookup. Check the replay columns and lookup permissions under the serving login at startup and on each readiness probe. Keep the API ready during peer loss only when it can serve that path.
 3. With `--jobs`, use the service's `internal/tasks` type and `Jobs.InsertTx` on the winning transaction. Implement the job under the worker's deadline. Keep the compatibility sample in `tests/compatibility/jobs` and the associated reader test. All potential maintenance leaders must recognize every retained kind.
 4. With `--outbox`, build a versioned event, call `ServiceContext.Enqueue` on that same transaction and save the job ID and immutable binding. The worker must check the authorized destination, producer, subject and binding. Configure certificates and streams following `deploy/nats/README.md`. Only the worker gets broker credentials. Start `just run records` and `just run records/records-worker` separately.
 5. With `--inbox`, set stream, subject, durable, logical consumer and generation in both worker configurations. The worker checks Inbox and quarantine grants before pulling. Add `inbox.CheckPermissions` to existing editable consumers and check your own effect tables under the same startup deadline. In `apply`, validate the event and call `inbox.ApplyTx` to commit the effect and receipt together. A required follow-up uses `--inbox --outbox` on the same worker selection. Enqueue through the supplied callback inside the effect transaction. The relay runs separately. Give the recovery command its own read-only broker identity.
@@ -193,7 +222,9 @@ Release the database connection before optional cache writes. Only a confirmed n
 
 ## Verify the product
 
-Run `just --list` for the grouped commands. `just generate` checks the tools needed by the project's profiles before rendering. `just verify-tools` checks the full generator set. For image and smoke commands add the locked jq. Before repository verification run `mise install --locked` and put the directories from `mise bin-paths` on PATH. Use `just doctor` for the core setup or `just doctor image` for Docker and jq.
+Run `just --list` for the grouped commands. `just generate` and `just check` verify the tools needed by all service profiles and event schemas. Neither command installs missing generators. For a timer worker use Go, Just, Git, Bash and standard Unix utilities. For standalone APIs add `just tools --api`. Event schemas add Buf and protoc-gen-go. For RPC or explicit `just verify-tools`, use the [full generator setup](#add-a-pair-or-a-worker).
+
+For image and smoke commands add the locked jq. Before full repository verification run `mise install --locked`, put the directories from `mise bin-paths` on PATH and run `just tools`. Use `just doctor` for the full generator setup or `just doctor image` for Docker and jq.
 
 Use `mise lock --check --platform linux-x64,macos-arm64` to check the platform records after updating the tool list. Keep required private proxy settings in the local environment and out of shared logs.
 
@@ -211,7 +242,11 @@ Run the full checks on a Linux amd64 runner with Docker, Compose, Buildx, Python
 
 Run `just smoke solo` for one [containerized check](deploy/README.md). Read the [image contract](build/README.md) and [candidate guide](docs/operations/release.md) before preparing a release.
 
-With `--idempotency` and an RPC peer, local replay can be ready before the peer accepts calls. The generated smoke test marks the first read-only `Double` calculation with `WaitForPeer`. Only a valid `503 unavailable` response can delay that check during startup, recovery or entry into the drain test. The outage and post-TERM checks run once. Leave the flag off for writes. For an existing editable smoke test, opt in only on a calculation that is safe to repeat.
+When upgrading an existing API, review three files under `services/NAME/` together. Check the dependencies in `internal/svc/servicecontext.go`, the readiness callback in `cmd/NAME/main.go` and the outage expectations in `smoke/NAME/smoke_test.go`. Regenerating bindings preserves these files. Remove `WaitForPeer` from older probes. Poll readiness before making a request and fail on an unexpected response. Never retry a write to wait for startup.
+
+* For remote Double require `peer.Ready` alongside any required pool check and use `probe.HTTP`. With the peer down expect 200 from `/livez` and 503 from both `/readyz` and Double, even with `--idempotency`. Restart the peer and verify recovery without restarting the API.
+* If a custom RPC contract leaves Double local, keep the typed client but omit its health check. Use `probe.HTTPWithLocalOperation` to expect 200 from readiness and Double during the outage. Keep checks for any required database.
+* For a service with real local replay, replace the older `HTTPWithLocalReplay` probe with `HTTPWithLocalOperation` or a service-owned probe. Verify that an authorized retry returns the saved result and a new intent fails within budget during peer loss. Deny a required replay read and verify readiness closes.
 
 For a data service use the [isolated data smoke](deploy/README.md#data-commands) with its exact command ID. The driver provisions its own short-lived credentials and fresh stores. A full release check additionally requires the committed schema verification query. Interactive Compose groups are stateless. Supply your own protected local resources to `just run` for direct use.
 

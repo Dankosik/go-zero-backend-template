@@ -34,6 +34,7 @@ tests/adoption TestMessagingProducts/followup
 tests/adoption TestMessagingProducts/idempotency
 tests/adoption TestMessagingProducts/mixed
 tests/adoption TestMessagingProducts/mixed/boundaries
+tests/adoption TestWorkerRecovery
 tests/adoption/testdata/messaging/internal/drafted TestOrderDrafted
 tests/adoption/testdata/messaging/internal/drafted TestRetainedOrders
 tests/adoption/testdata/messaging/services/audit/cmd/audit-redrive TestRedriveInterruption
@@ -98,6 +99,7 @@ tests/compatibility/events TestRetainedIdentities
 tests/compatibility/jobs TestRetainedPublication
 tests/compatibility/messaging TestMixedMessagingReleases
 tests/e2e TestMessagingDraftDelivery
+tests/e2e TestGeneratedReadiness
 tests/e2e TestMessagingReadiness
 tests/e2e TestMessagingReadiness/orders_replay
 tests/e2e TestMessagingReadiness/orders_worker_binding

@@ -51,6 +51,7 @@ func DataAssets(feature string) []string {
 	case "jobs":
 		return []string{
 			"dev/templates/task.go.tmpl", "dev/templates/task.json.tmpl", "dev/templates/task_test.go.tmpl",
+			"dev/templates/registry.go.tmpl",
 			"dev/templates/durable.go.tmpl", "dev/templates/durable.yaml.tmpl", "dev/templates/durable-smoke.go.tmpl",
 			"dev/migrate/river.go", "dev/migrate/river_test.go", "dev/templates/river.sql",
 			"internal/platform/jobs/enqueue/client.go",

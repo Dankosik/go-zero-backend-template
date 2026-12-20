@@ -106,6 +106,8 @@ func (s service) render(p *plan, previous string) error {
 		if err := s.scaffold(p); err != nil {
 			return err
 		}
+	} else if err := s.registry(p, service{}); err != nil {
+		return err
 	}
 	if err := s.bindings(p, fresh); err != nil {
 		return err

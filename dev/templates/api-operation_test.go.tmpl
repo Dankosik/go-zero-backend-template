@@ -1,0 +1,51 @@
+package handler
+
+import (
+	{{if .Remote}}"context"
+	{{end}}"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"{{.Module}}/services/{{.Name}}/internal/svc"
+	{{- if .Remote}}
+	pb "{{.Module}}/internal/gen/{{.Client}}v1"
+
+	"google.golang.org/grpc"
+	{{- end}}
+)
+
+{{if .Remote -}}
+type doublePeer struct {
+	pb.{{title .Client}}ServiceClient
+	request *pb.DoubleRequest
+}
+
+func (p *doublePeer) Double(_ context.Context, req *pb.DoubleRequest, _ ...grpc.CallOption) (*pb.DoubleResponse, error) {
+	p.request = req
+	return &pb.DoubleResponse{Result: new(int64(10))}, nil
+}
+
+{{end -}}
+func TestHTTPOperation(t *testing.T) {
+	s := &svc.ServiceContext{}
+	s.Config.MaxBytes = 4096
+	{{- if .Remote}}
+	peer := &doublePeer{}
+	s.Peer = peer
+	{{- end}}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/double", strings.NewReader(`{"value":5}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	DoubleHandler(s)(w, req)
+
+	{{if .Remote -}}
+	if peer.request.GetValue() != 5 {
+		t.Fatalf("expected peer request for 5, got %v", peer.request)
+	}
+	{{end -}}
+	const want = `{"result":10}`
+	if got := strings.TrimSpace(w.Body.String()); w.Code != http.StatusOK || got != want {
+		t.Fatalf("POST /v1/double: got %d %s, want 200 %s", w.Code, got, want)
+	}
+}
