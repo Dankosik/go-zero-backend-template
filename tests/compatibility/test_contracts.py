@@ -52,7 +52,8 @@ class ContractHistory(unittest.TestCase):
             inputs = dict(tested=git("rev-parse", "HEAD"), tree=git("rev-parse", "HEAD^{tree}"),
                           base=base, mode="product")
             write(folder / "inputs.json", json.dumps(inputs))
-            write(folder / "plan.json", json.dumps(dict(targets=self.targets)))
+            write(folder / "plan.json", json.dumps(dict(schema=1, tools=["dev/generator", "dev/repo"],
+                                                        targets=self.targets)))
             result = subprocess.run([sys.executable, "-IB", GATE, folder], capture_output=True, text=True)
             receipt = folder / "compatibility.json"
             if failure:
@@ -62,6 +63,17 @@ class ContractHistory(unittest.TestCase):
                 return None
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
             return json.loads(receipt.read_bytes())
+
+    def test_migrations_require_the_tool_even_after_removal(self):
+        first = self.commit()
+        self.assertEqual(self.check(None)["migrations"]["status"], "not_applicable")
+        migration = Path("services/web/migrations/00001_initial.sql")
+        write(migration, "-- +goose Up\nSELECT 1;\n")
+        second = self.commit()
+        self.check(first, "Restore migration history and its tool")
+        migration.unlink()
+        self.commit()
+        self.check(second, "Restore migration history and its tool")
 
     def test_proto_lifecycle(self):
         first = self.commit()
