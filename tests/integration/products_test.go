@@ -53,6 +53,7 @@ func (l *lab) checkExport(t *testing.T, c composition) {
 		"internal/platform/redis/client.go": c.Cache, "internal/platform/redis/client_test.go": c.Cache, "deploy/valkey.conf": c.Cache,
 		"dev/generator/project.go": false, "dev/templates/product.md": false, "dev/template.just": false, "dev/product.sh": false,
 		"dev/generator/commands.go": true, "dev/repo/main.go": true, "go.mod": true, "go.sum": true,
+		"internal/probe/stores.go": true, "dev/internal/probe/data_test.go": true,
 	} {
 		if _, ok := installed.Files[path]; ok != included {
 			t.Fatalf("incorrect selection of %s", path)

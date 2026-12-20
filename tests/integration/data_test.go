@@ -174,8 +174,34 @@ func (l *lab) rejectMismatches(t *testing.T, c composition) {
 
 func (l *lab) buildImage(t *testing.T) {
 	t.Helper()
-	run(t, l.product, "just", "image", "notes")
-	l.app = l.built(t, "notes")
+	cmd := exec.CommandContext(t.Context(), "just", "smoke", "notes")
+	cmd.Dir = l.product
+	out, err := cmd.CombinedOutput()
+	if _, stat := os.Stat(l.product + "/out/local/images/notes/notes/image.json"); stat == nil {
+		l.app = l.built(t, "notes")
+	}
+	if bytes.Contains(out, []byte(probe.Marker)) {
+		t.Fatal("sensitive marker in product smoke output")
+	}
+	if err != nil {
+		location := regexp.MustCompile(`[a-z]+_test\.go:[0-9]+:`).FindAll(out, -1)
+		if len(location) > 0 {
+			t.Fatalf("product image smoke failed at %s", location[len(location)-1])
+		}
+		t.Fatalf("product image build or smoke failed: %v", err)
+	}
+	for _, text := range []string{"notes/notes healthy passed", "notes/notes drain passed"} {
+		if !bytes.Contains(out, []byte(text)) {
+			t.Fatalf("missing product smoke control %s", text)
+		}
+	}
+	var selected map[string]string
+	check(t, json.Unmarshal(read(t, l.product+"/.foundation.json"), &selected))
+	for feature, msg := range map[string]string{"postgres": "notes/notes isolated PostgreSQL applied=", "cache": "notes isolated Valkey ready"} {
+		if bytes.Contains(out, []byte(msg)) != (selected[feature] == "true") {
+			t.Fatalf("product smoke did not match %s selection", feature)
+		}
+	}
 }
 
 func (l *lab) built(t *testing.T, name string) string {

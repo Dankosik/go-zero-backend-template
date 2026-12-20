@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
 	"math/big"
@@ -47,7 +48,7 @@ func IssueTLS(t *testing.T, root string, servers ...string) []byte {
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	check(t, err)
 	now := time.Now()
-	ca := &x509.Certificate{SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true,
+	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Disposable smoke authority"}, IsCA: true, BasicConstraintsValid: true,
 		KeyUsage: x509.KeyUsageCertSign, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour)}
 	der, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
 	check(t, err)
@@ -55,7 +56,7 @@ func IssueTLS(t *testing.T, root string, servers ...string) []byte {
 	for i, server := range servers {
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		check(t, err)
-		cert := &x509.Certificate{SerialNumber: big.NewInt(2 + int64(i)), IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+		cert := &x509.Certificate{SerialNumber: big.NewInt(2 + int64(i)), Subject: pkix.Name{CommonName: server}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
 			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, NotBefore: ca.NotBefore, NotAfter: ca.NotAfter}
 		signed, err := x509.CreateCertificate(rand.Reader, cert, ca, &key.PublicKey, caKey)
 		check(t, err)
