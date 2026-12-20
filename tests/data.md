@@ -82,6 +82,16 @@ Only the local go-zero development mode is supported. Exercise marked headers, a
 
 The [response controls](integration/probe/response_test.go) supply a marked 503 followed by a valid 200. The first reply must stop the check. Preserve the observed HTTP status on disclosure or oversize, inspect trailers, and refuse redirects. An unsafe response cannot count as a lost connection during forced exit. Inspect both streams of each store and service before removing its container.
 
+## Local qualification
+
+On 20 December 2026 the implementation at `c5a44c30d7bca681fe57811f8e5a1660b5c79599` passed `just check`, `just foundation` and all 54 required Data cases in one uncached integration run. The host used macOS arm64 with a local Linux engine. The API and stores ran in separate containers. The two signal cases observed exit 0 and forced exit 137 respectively. The checks included actual credential changes and a separate in-process test of both client closes.
+
+With Valkey stopped, two instances received 120 display requests per trial. The repeated-key trial served 14, refused 106 and issued 14 source reads. The multiple-key trial served 8, refused 112 and issued 8 source reads. The p99 times across accepted and refused display requests were 6 ms and 4 ms respectively. Both concurrent edits and readiness checks succeeded. These observations exercise a deliberately small admission budget on disposable storage.
+
+An exported fixture at `0e86b90ffb19e46b70531c84b1e9a7b9b388037c` passed `just candidate notes/notes v0.1.0 BASE_SHA` and offline verification. Its Linux amd64 image ran under emulation. The migration manifest matched the packaged job, three ordered SQL files, service postconditions and application index. The checked binary matched the direct build and ten migration notices were present. On disposable copies the verifier refused a wrong image digest, missing or altered notices, changed SQL or postconditions, a different binary or scan subject, lost execute permissions, a stale manifest, an inconsistent smoke digest, a skipped case and a marker in evidence. The intact copy verified again.
+
+This record covers the local profile and temporary signing key. Require native Linux amd64 verification, the hosted merge result and the actual previous application before making a release decision. A real operator must also qualify identity, network and trust policy, clock error, capacity, receipt retention, failover and a restore against agreed recovery objectives.
+
 ## Recovery and evidence
 
 Use the [PostgreSQL procedure](../internal/platform/postgres/README.md) to investigate target refusals. A failed gate stops handoff. Preserve the last compatible application and data history. Recreate only the disposable test cluster. The [network owner](integration/cluster_test.go) outlives the stores. Cleanup removes containers by exact ID and checks the local image tag still refers to the built image. For interrupted runs verify the namespace and test mounts first.
