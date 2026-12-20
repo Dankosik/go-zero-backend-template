@@ -180,6 +180,7 @@ func checkInventory(t *testing.T, files map[string]string) {
 		"build/Dockerfile", "build/docker-bake.hcl", "dev/verify.py", "mise.lock", "dev/repo/cli_test.go",
 		"dev/generator/boundaries_test.go", "dev/generator/publish_test.go", "dev/internal/profile/profile.go",
 		"dev/internal/probe/compose_test.go", "dev/internal/probe/plan_test.go", "dev/internal/probe/runtime_test.go",
+		"dev/internal/probe/data_test.go", "internal/probe/stores.go",
 		"internal/platform/local/config_test.go", "internal/platform/peer/client_test.go", "internal/platform/peer/server_test.go",
 		"internal/platform/web/json_test.go", "internal/platform/web/server_test.go",
 	} {

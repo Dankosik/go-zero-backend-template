@@ -178,7 +178,7 @@ var projectAssets = []string{
 	"internal/platform/local/config.go", "internal/platform/local/config_test.go",
 	"internal/platform/web/json.go", "internal/platform/web/json_test.go", "internal/platform/web/server.go", "internal/platform/web/server_test.go",
 	"internal/platform/peer/client.go", "internal/platform/peer/client_test.go", "internal/platform/peer/server.go", "internal/platform/peer/server_test.go",
-	"dev/internal/probe/plan_test.go", "dev/internal/probe/compose_test.go", "dev/internal/probe/runtime_test.go",
+	"dev/internal/probe/plan_test.go", "dev/internal/probe/compose_test.go", "dev/internal/probe/runtime_test.go", "dev/internal/probe/data_test.go",
 	"dev/policy/mode", "dev/policy/exceptions.json", "dev/tools/goctl/go.mod.in", "dev/tools/goctl/go.sum.in",
 	"dev/templates/api-double.go.tmpl", "dev/templates/rpc-double.go.tmpl",
 	"dev/templates/api-smoke.go.tmpl", "dev/templates/rpc-smoke.go.tmpl", "dev/templates/worker-smoke.go.tmpl",

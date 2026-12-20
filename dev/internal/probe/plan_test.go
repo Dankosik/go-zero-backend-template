@@ -22,9 +22,11 @@ import (
 )
 
 type target struct {
-	ID    string   `json:"id"`
-	Kind  string   `json:"kind"`
-	Peers []string `json:"peers"`
+	ID       string   `json:"id"`
+	Kind     string   `json:"kind"`
+	Peers    []string `json:"peers"`
+	Postgres bool     `json:"postgres"`
+	Cache    bool     `json:"cache"`
 }
 
 type image struct {
@@ -49,12 +51,16 @@ type process struct {
 	image
 	Kind, Platform, ImageID, File, Hash, Listen, Peer string
 	Interval                                          int64
+	Postgres, Cache                                   bool
+	Secrets                                           map[string]string `json:"-"`
+	Migration                                         string            `json:"-"`
 }
 
 type group struct {
 	Project, Owner string
 	App            process
 	Peer           *process
+	Network        string `json:"-"`
 }
 
 func require(t *testing.T, err error) {
@@ -115,7 +121,7 @@ func (c runtimeConfig) valid() bool {
 
 func resolve(t *testing.T, dir string, ref string, role target) process {
 	id := role.ID
-	p := process{image: image{ID: id, Ref: ref}, Kind: role.Kind}
+	p := process{image: image{ID: id, Ref: ref}, Kind: role.Kind, Postgres: role.Postgres, Cache: role.Cache}
 	if dir != "" {
 		var record struct {
 			ID         string `json:"id"`
@@ -132,6 +138,9 @@ func resolve(t *testing.T, dir string, ref string, role target) process {
 			t.Fatalf("%s image evidence does not identify the planned Linux manifest", id)
 		}
 		p.Digest, p.Config = record.Digest, record.Config
+		if p.Postgres {
+			p.Migration = filepath.Join(dir, "images", id, "migration")
+		}
 	} else if !validDigest.MatchString(ref) {
 		t.Fatalf("%s requires a local image ID", id)
 	}
@@ -273,6 +282,9 @@ func interactive(t *testing.T, root string, role target, action string, refs map
 	t.Cleanup(func() { require(t, os.Remove(lock)) })
 	if action == "up" {
 		g.load(t, "", refs, roles, role)
+		if g.needsStores() {
+			t.Fatal("data commands use just smoke for disposable stores or just run with provisioned credentials")
+		}
 	}
 	g.interactive(t, action, filepath.Join(state, "state.json"))
 }

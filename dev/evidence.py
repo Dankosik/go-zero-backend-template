@@ -278,6 +278,9 @@ def verify_inputs(folder, files, action):
         smoke = read(directory / "smoke.json")
         scan = read(directory / "security.json")
         probes = ["startup-refusals", "runtime-inspection", "healthy"]
+        for component, check in (("postgres", "postgres-migration"), ("cache", "valkey-acl")):
+            if any(targets[item].get(component) for item in [key, *peers]):
+                probes.append(check)
         if peers:
             probes.extend(["peer-outage", "peer-recovery"])
         probes.extend(["ticks", "stopped"] if target["kind"] == "worker" else ["drain"])

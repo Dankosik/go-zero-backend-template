@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -79,6 +80,10 @@ func TestCache(t *testing.T) {
 		if strings.Contains(output, "discarded request fixture") || strings.Contains(output, "P0001") {
 			t.Fatal("driver error text leaked into application output")
 		}
+		server, err := exec.CommandContext(t.Context(), "docker", "logs", l.pg).CombinedOutput()
+		if err != nil || !strings.Contains(string(server), "discarded request fixture") || strings.Contains(string(server), probe.Marker) {
+			t.Fatal("expected only the fixed diagnostic in PostgreSQL output")
+		}
 		for line := range strings.Lines(output) {
 			var event struct {
 				Phase   string `json:"phase"`
@@ -99,9 +104,7 @@ func TestCache(t *testing.T) {
 	})
 	t.Run("solo", func(t *testing.T) {
 		stop(t, cache)
-		if !strings.Contains(stop(t, l.pg), "discarded request fixture") {
-			t.Fatal("missing server-side positive control for the redaction probe")
-		}
+		stop(t, l.pg)
 		for _, id := range []string{l.pg, cache} {
 			if docker(t, "inspect", "--format", "{{.State.Running}}", id) != "false" {
 				t.Fatal("neighbor still running")

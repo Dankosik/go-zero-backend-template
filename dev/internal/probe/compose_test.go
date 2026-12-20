@@ -39,6 +39,9 @@ func (g group) compose(t *testing.T, action ...string) string {
 }
 
 func (g group) up(t *testing.T) string {
+	if g.Network != "" {
+		return g.launch(t, g.App, g.Network, "app")
+	}
 	var model struct {
 		Name     string `json:"name"`
 		Services map[string]struct {
@@ -105,7 +108,7 @@ func (g group) cleanup(t *testing.T) {
 			if !t.Failed() && docker(t, "inspect", "--format", "{{.State.Running}}", id) == "true" {
 				docker(t, "stop", "--timeout", "8", id)
 			}
-			docker(t, "rm", "-f", id)
+			docker(t, "rm", "-fv", id)
 		}
 	}
 	if len(project) > 0 {
@@ -126,11 +129,25 @@ func mount(source, target string) string {
 }
 
 func (g group) startPeer(t *testing.T, appID string) string {
-	network := "container:" + appID
-	t.Logf("%s uses %s", g.Peer.ID, g.Peer.File)
-	args := append(g.args(network), "-d", "--label", "dev.smoke.role=peer", "--mount", mount(g.Peer.File, configPath), g.Peer.Ref)
-	id := docker(t, args...)
-	g.inspect(t, id, *g.Peer, network)
+	return g.launch(t, *g.Peer, g.peerNetwork(appID), "peer")
+}
+
+func (g group) peerNetwork(appID string) string {
+	if g.Network != "" {
+		return g.Network
+	}
+	return "container:" + appID
+}
+
+func (g group) launch(t *testing.T, p process, network, role string) string {
+	t.Helper()
+	t.Logf("%s uses %s", p.ID, p.File)
+	args := append(g.args(network), "-d", "--label", "dev.smoke.role="+role, "--mount", mount(p.File, configPath))
+	for destination, source := range p.Secrets {
+		args = append(args, "--mount", mount(source, destination))
+	}
+	id := docker(t, append(args, p.Ref)...)
+	g.inspect(t, id, p, network)
 	return id
 }
 
@@ -155,18 +172,28 @@ func (g group) inspect(t *testing.T, id string, p process, network string) {
 			RW                        bool
 		}
 		HostConfig struct {
-			Privileged, ReadonlyRootfs   bool
-			CapAdd, CapDrop, SecurityOpt []string
-			Memory, NanoCpus, PidsLimit  int64
-			NetworkMode                  string
-			PortBindings                 map[string]any
+			Privileged, ReadonlyRootfs, PublishAllPorts bool
+			CapAdd, CapDrop, SecurityOpt                []string
+			Memory, NanoCpus, PidsLimit                 int64
+			NetworkMode                                 string
+			PortBindings                                map[string]any
 		}
 	}
 	require(t, json.Unmarshal([]byte(docker(t, "inspect", "--format", "{{json .}}", id)), &c))
 	h := c.HostConfig
+	files := map[string]string{configPath: p.File}
+	for dst, src := range p.Secrets {
+		files[dst] = src
+	}
+	for _, binding := range c.Mounts {
+		if binding.Type != "bind" || binding.RW || binding.Source == "" || files[binding.Destination] != binding.Source {
+			t.Fatalf("%s has unexpected runtime files", p.ID)
+		}
+		delete(files, binding.Destination)
+	}
 	if c.Image != p.ImageID || c.Config.Image != p.Ref || !c.Config.valid() || c.Path != "/app" || !slices.Equal(c.Args, c.Config.Cmd) ||
 		!c.State.Running || c.State.OOMKilled || c.Config.Labels["dev.smoke.owner"] != g.Owner ||
-		len(c.Mounts) != 1 || c.Mounts[0].Type != "bind" || c.Mounts[0].Source != p.File || c.Mounts[0].Destination != configPath || c.Mounts[0].RW ||
+		len(files) != 0 || h.PublishAllPorts ||
 		!h.ReadonlyRootfs || h.Privileged || h.NetworkMode != network || len(h.PortBindings) > 0 || len(h.CapAdd) > 0 ||
 		!slices.Equal(h.CapDrop, []string{"ALL"}) || !slices.Contains(h.SecurityOpt, "no-new-privileges:true") ||
 		h.Memory != 256<<20 || h.NanoCpus != 1e9 || h.PidsLimit != 128 || fmt.Sprintf("%x", sha256.Sum256(read(t, p.File))) != p.Hash {

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"example.com/backend/internal/probe"
+	"gopkg.in/yaml.v2"
 )
 
 func terminate(t *testing.T, id string) {
@@ -149,6 +150,15 @@ func (g group) invalidStartup(t *testing.T) {
 
 func (g group) controlled(t *testing.T, bin string) {
 	config := fmt.Sprintf("Profile: local\nListenOn: %s\nTimeoutMillis: 2000\nMaxBytes: 4096\nMaxConcurrent: 32\nPeer:\n  Target: %s\n  TimeoutMillis: 1900\n", g.App.Listen, g.App.Peer)
+	if g.Network != "" {
+		var values map[string]any
+		require(t, yaml.UnmarshalStrict(read(t, g.App.File), &values))
+		values["TimeoutMillis"] = 2000
+		values["Peer"] = map[string]any{"Target": g.App.Peer, "TimeoutMillis": 1900}
+		data, err := yaml.Marshal(values)
+		require(t, err)
+		config = string(data)
+	}
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	require(t, err)
 	g.App.File = filepath.Join(dir, "drain.yaml")
@@ -161,20 +171,23 @@ func (g group) controlled(t *testing.T, bin string) {
 func (g group) verify(t *testing.T) evidence {
 	bin := g.compile(t)
 	g.invalidStartup(t)
+	stores := g.stores(t)
 	app := g.up(t)
 	result := evidence{image: g.App.image, Platform: g.App.Platform, UID: 65532, GID: 65532, ConfigHash: g.App.Hash,
-		Checks: []string{"startup-refusals", "runtime-inspection", "healthy"}}
+		Checks: append([]string{"startup-refusals", "runtime-inspection", "healthy"}, stores...)}
 	if g.Peer != nil {
 		peer := g.startPeer(t, app)
 		g.probe(t, bin, app, "healthy")
 		terminate(t, peer)
 		g.probe(t, bin, app, "outage")
 		docker(t, "start", peer)
-		g.inspect(t, peer, *g.Peer, "container:"+app)
+		g.inspect(t, peer, *g.Peer, g.peerNetwork(app))
 		g.probe(t, bin, app, "healthy")
 		terminate(t, peer)
 		terminate(t, app)
-		g.cleanup(t)
+		if g.Network == "" {
+			g.cleanup(t)
+		}
 		g.controlled(t, bin)
 		result.Peers = []image{g.Peer.image}
 		result.Checks = append(result.Checks, "peer-outage", "peer-recovery", "drain")
