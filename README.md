@@ -1,8 +1,10 @@
 # Go Zero Backend Template
 
-Build and run independent go-zero services in one Go module. Start with a local HTTP operation, call a typed RPC peer or create a product without reference services.
+Build Go backends with go-zero and tested implementations of common microservice patterns. Choose what each service needs and generate the wiring. Services share packages in one Go module and keep their own data and release schedules.
 
-**Working today** — local REST, unary zrpc, service scaffolding, pinned generation, independent images, [repository verification](tests/repository.md) and optional [PostgreSQL](internal/platform/postgres/README.md) and [Valkey](internal/platform/redis/README.md) integrations. The [data checks](tests/data.md) exercise one service through concurrent edits, schema changes, outages and process replacement. [Messaging](tests/messaging.md) adds local durable jobs and a disposable event delivery rehearsal. Keep anonymous operations on an isolated development machine. See the [roadmap](docs/roadmap.md) for what remains open.
+**New here?** Read the [product vision](docs/vision.md) to see how a team could build invitations, then reuse the same components for bookings. See the [roadmap](docs/roadmap.md#current-state) for what has been demonstrated. To try the code, [run a request](#first-request) or [create a clean product](#create-a-product).
+
+**Working today** — local REST, unary zrpc, service scaffolding, pinned generation, independent images, [repository verification](tests/repository.md) and optional [PostgreSQL](internal/platform/postgres/README.md) and [Valkey](internal/platform/redis/README.md) integrations. The [data checks](tests/data.md) exercise one service through concurrent edits, schema changes, outages and process replacement. [Messaging](tests/messaging.md) adds local durable jobs and a disposable event delivery rehearsal. Keep anonymous operations on an isolated development machine.
 
 ## First request
 
@@ -123,9 +125,7 @@ The [smoke check](deploy/README.md) builds a non-root image, exercises real requ
 
 ## Product direction
 
-A team starts a product, selects the infrastructure it needs and writes its first business operation. Adding a durable event should bring the database migration, publisher, recovery procedure, telemetry and failure tests with it. An HTTP-only service should start without a database, broker, cache or monitoring stack.
-
-There are two outputs at different stages.
+Selecting [Outbox](internal/platform/outbox/README.md) should bring the migration, publisher, recovery procedure, diagnostics and failure tests together. Today the [generated product](dev/templates/product.md#add-a-durable-command) still asks the developer to implement publication authorization and verify the effect. An unrelated HTTP-only service can run without the database or broker.
 
 | Output | What the developer gets |
 | --- | --- |
