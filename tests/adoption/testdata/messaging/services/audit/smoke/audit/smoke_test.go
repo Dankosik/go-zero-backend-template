@@ -15,7 +15,7 @@ import (
 
 func TestSmoke(t *testing.T) {
 	ctx, pool, publisher := smoke.Worker(t, "audit", "orders_pub")
-	const id = "00000000-0000-4000-8000-000000000003"
+	const id = "0194f5c5-1234-7000-8000-000000000003"
 	const draft = "00000000-0000-4000-8000-000000000004"
 	if publisher != nil {
 		m, err := drafted.Encode(id, time.Now(), &v1.OrderDrafted{DraftId: draft, ProductId: "00000000-0000-4000-8000-000000000001", Quantity: new(int32(1)), AmountMinor: new(int64(100)), Currency: "USD", OfferRevision: new(int64(7))})

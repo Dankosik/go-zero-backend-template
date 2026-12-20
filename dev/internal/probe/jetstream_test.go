@@ -95,14 +95,14 @@ func (g group) broker(t *testing.T, root string, commands []*process) {
 	}
 	provision := func(file string, args ...string) {
 		t.Helper()
-		flags := append(g.args(g.Network), "--rm", "--entrypoint", "/nats", "--mount", mount(filepath.Join(bin, "nats"), "/nats"),
+		flags := append(g.args(g.Network), "--entrypoint", "/nats", "--mount", mount(filepath.Join(bin, "nats"), "/nats"),
 			"--mount", mount(file, "/resource.json"), "--mount", mount(filepath.Join(certs, "ca.pem"), "/ca.pem"),
 			"--mount", mount(filepath.Join(certs, "js_provisioner.pem"), "/client.pem"),
 			"--mount", mount(filepath.Join(certs, "js_provisioner.key"), "/client.key"),
 			"-e", "HOME=/tmp", "--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777", g.App.Ref,
 			"--no-context", "--server", "tls://127.0.0.1:4222", "--tlscert", "/client.pem",
 			"--tlskey", "/client.key", "--tlsca", "/ca.pem", "--inbox-prefix", "_INBOX.js_provisioner")
-		docker(t, append(append(flags, args...), "--config=/resource.json")...)
+		runJob(t, 20*time.Second, append(append(flags, args...), "--config=/resource.json"))
 	}
 	streams, err := filepath.Glob(filepath.Join(server, "streams", "*.json"))
 	require(t, err)

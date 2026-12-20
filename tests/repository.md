@@ -50,6 +50,8 @@ Run `go test -tags messaging -count=1 -timeout 15m -run '^TestMessagingSmokeImag
 
 The [smoke driver](../deploy/README.md#durable-workers) writes `runtime.json` for each locally built image in a batch. The test validates these records against the actual inventory and rejects removed checks, a changed role and tick evidence for a durable worker. Candidate verification separately requires `smoke.json` for the admitted image and migration digests.
 
+The Orders drain case holds Catalog across TERM until readiness and a new request both return 503. It then releases the offer, requires HTTP 201 for the original draft and waits for listener closure. This order preserves the 900 ms database reserve inside the two-second request budget. The independent quote and generated API checks still hold their RPCs until listener closure.
+
 The [four export variants](data.md#product-matrix) additionally check per-command dependencies. The recorded source SHA must match the template checkout during export. Later product checks can verify its shape and the declared composition locally. Authenticate provenance externally before release. On failed regeneration restore the matching tool and input set, preserving product edits and historical SQL.
 
 The [Stage 2 build comparison](repository-build.md) separates warm export timings, real runtime behavior and the independent product check.

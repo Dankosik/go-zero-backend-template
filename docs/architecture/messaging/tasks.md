@@ -154,6 +154,8 @@ For each task, include the owning code, documentation and observable regression 
 
 ## Deployment owner · Separate from local completion
 
+See the [deployment handoff](qualification.md#deployment-handoff) and [owner evidence record](../../../tests/messaging-release.md#deployment-owner-record). Local completion leaves this gate open.
+
 - [ ] **M29 · Qualify a specific deployment before making production claims.** Use an authorized environment and the intended failure domains, real predecessor, trust roots, registry, provider and operator procedures. Keep this evidence separate from disposable runs and hosted CI.
   - **Requires** M28's exact candidate and open evidence list, plus owner-approved workload, retention, privacy, access, latency, outage, RPO and RTO requirements.
   - **Accept** verify actual predecessor rollback, credential rotation and alert delivery. Measure replicated sync policies, failover, useful catch-up under surge, restore and provider reconciliation at representative volumes. Record measured bounds, residual risks, MPL distribution review and approval status. Leave unmet gates open.

@@ -113,6 +113,13 @@ plain() {
   python3 -IB dev/verify.py test "$mode" plain
 }
 
+messaging_tools() {
+  if [[ -d deploy/nats ]]; then
+    phase=messaging-tools
+    timed "$phase" bash dev/tools.sh messaging
+  fi
+}
+
 prepare() {
   go run ./dev/repo list --json >"$report/plan.json"
   jq -e '.targets | length > 0' "$report/plan.json" >/dev/null
@@ -247,9 +254,7 @@ case "$action" in
     case "$action" in
       contracts) go run ./dev/generator check; step contracts python3 -IB dev/contracts.py "$report" ;;
       security) step security python3 -IB dev/security.py source "$report" ;;
-      images)
-        if [[ -d deploy/nats ]]; then timed messaging-tools bash dev/tools.sh messaging; fi
-        step images bash dev/images.sh verify "$report" ;;
+      images) messaging_tools; step images bash dev/images.sh verify "$report" ;;
       product) [[ $mode == template ]]; step product bash dev/product.sh "$report" ;;
     esac
     exit 0 ;;
@@ -277,7 +282,7 @@ step contracts python3 -IB dev/contracts.py "$report"
 if [[ $action == source ]]; then exit 0; fi
 
 if [[ $mode == template ]]; then step data python3 -IB dev/verify.py test "$mode" data; fi
-if [[ -d deploy/nats ]]; then timed messaging-tools bash dev/tools.sh messaging; fi
+messaging_tools
 if [[ $mode == template ]]; then step messaging python3 -IB dev/verify.py test "$mode" messaging; fi
 phase=audit-tools
 timed audit-tools just audit-tools

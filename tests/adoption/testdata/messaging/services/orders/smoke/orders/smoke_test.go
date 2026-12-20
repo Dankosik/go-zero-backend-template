@@ -121,13 +121,13 @@ func TestSmoke(t *testing.T) {
 		if probe.WaitReady(ctx, "http://"+addr, 503, 65536).Status != 503 || send(ctx, known) != 503 {
 			t.Fatal("draining API admitted a request")
 		}
-		fmt.Println("SMOKE_WAIT_CLOSED")
-		probe.WaitClosed(t, addr, 2*time.Second)
 		close(peer.release)
 		fmt.Println("SMOKE_FINISH_REQUEST")
 		if status := <-result; status != 201 {
 			t.Fatalf("in-flight request: HTTP %d", status)
 		}
+		fmt.Println("SMOKE_WAIT_CLOSED")
+		probe.WaitClosed(t, addr, 2*time.Second)
 	default:
 		t.Fatal("unexpected smoke mode")
 	}

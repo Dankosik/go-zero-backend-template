@@ -116,7 +116,7 @@ func (g group) provision(t *testing.T, pg, root, owner string, commands []*proce
 
 func (g group) migrate(t *testing.T, root, owner string, p *process, first bool) {
 	t.Helper()
-	args := append(g.args(g.Network), "--rm", "--mount", mount(filepath.Join(root, owner+"_migrator"), "/run/migration/password"),
+	args := append(g.args(g.Network), "--mount", mount(filepath.Join(root, owner+"_migrator"), "/run/migration/password"),
 		"--mount", mount(filepath.Join(root, "ca.crt"), "/run/migration/ca.crt"),
 		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS=127.0.0.1:5432")
 	if p.Migration == "" {
@@ -143,15 +143,23 @@ func (g group) migrate(t *testing.T, root, owner string, p *process, first bool)
 		}
 		args = append(args, "--workdir", "/release", "--entrypoint", "/release/migrate", "--mount", mount(p.Migration, "/release"), p.Ref, owner, "--release", revision, p.Digest, manifest)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-	defer cancel()
-	args[0] = "create"
-	id := createContainer(t, 45*time.Second, args)
-	output, err := exec.CommandContext(ctx, "docker", "start", "--attach", id).CombinedOutput()
-	if err != nil || first && !regexp.MustCompile("^applied=[1-9][0-9]*\n$").Match(output) || !first && string(output) != "applied=0\n" {
-		t.Fatalf("%s migration job failed to verify a single schema installation (%v)", p.ID, err)
+	output := runJob(t, 45*time.Second, args)
+	if first && !regexp.MustCompile("^applied=[1-9][0-9]*\n$").Match(output) || !first && string(output) != "applied=0\n" {
+		t.Fatalf("%s migration job failed to verify a single schema installation", p.ID)
 	}
 	t.Logf("%s isolated PostgreSQL %s", p.ID, bytes.TrimSpace(output))
+}
+
+func runJob(t *testing.T, budget time.Duration, args []string) []byte {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), budget)
+	defer cancel()
+	args[0] = "create"
+	id := createContainer(t, budget, args)
+	out, err := exec.CommandContext(ctx, "docker", "start", "--attach", id).CombinedOutput()
+	require(t, err)
+	docker(t, "rm", "-v", id)
+	return out
 }
 
 func (g group) valkey(t *testing.T, root string, roles []*process) {

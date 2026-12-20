@@ -78,7 +78,7 @@ func TestMessagingSmokeImages(t *testing.T) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		prefix := "local-" + fmt.Sprintf("%x", sha256.Sum256([]byte(product)))[:16]
+		prefix := "local-" + fmt.Sprintf("%x", sha256.Sum256([]byte(product+"\n")))[:16]
 		for _, id := range ids {
 			tag := prefix + "/" + id + ":local"
 			if exec.CommandContext(ctx, "docker", "image", "inspect", tag).Run() == nil {
