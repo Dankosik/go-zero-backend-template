@@ -52,9 +52,13 @@ func ApplyTx(ctx context.Context, tx pgx.Tx, d Delivery, id event.Identity, effe
 	return nil
 }
 
-func Match(ctx context.Context, tx pgx.Tx, logicalConsumer string, id event.Identity) (bool, error) {
+type RowQuerier interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func Match(ctx context.Context, db RowQuerier, logicalConsumer string, id event.Identity) (bool, error) {
 	var saved event.Identity
-	err := tx.QueryRow(ctx, `SELECT event_id::text, subject, ce_source, ce_type, ce_subject,
+	err := db.QueryRow(ctx, `SELECT event_id::text, subject, ce_source, ce_type, ce_subject,
         ce_time_raw, ce_dataschema, ce_entityrevision, ce_causationid, payload_sha256
         FROM app.inbox WHERE logical_consumer=$1 AND event_id=$2`, logicalConsumer, id.ID).
 		Scan(&saved.ID, &saved.Subject, &saved.Source, &saved.Type, &saved.Entity,

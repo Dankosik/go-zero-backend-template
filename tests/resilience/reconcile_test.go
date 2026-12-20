@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
@@ -241,6 +242,123 @@ func (h history) send(t *testing.T, m event.Message, seq uint64) {
 	requireHistory(t, err)
 	if ack.Duplicate || ack.Sequence != seq {
 		t.Fatalf("publication at %d: %+v", seq, ack)
+	}
+}
+
+func TestReconcileSourceChecks(t *testing.T) {
+	h := newHistory(t)
+	stream, err := h.recovery.JS.Stream(h.ctx, h.sub.Stream)
+	requireHistory(t, err)
+	h.publish(t, h.sub.Filter, 1)
+	h.publish(t, h.sub.Filter, 2)
+	first, err := stream.GetMsg(h.ctx, 1)
+	requireHistory(t, err)
+	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 1))
+	cfg := stream.CachedInfo().Config
+	cfg.MaxAge /= 2
+	var sourceReads int
+	reader, err := js.New(h.recovery.Conn, js.WithClientTrace(&js.ClientTrace{
+		RequestSent: func(subject string, request []byte) {
+			if h.pool.Stat().AcquiredConns() != 0 {
+				t.Fatal("broker call held a database connection")
+			}
+			if subject != "$JS.API.STREAM.INFO.ORDERS" {
+				return
+			}
+			if bytes.Contains(request, []byte("deleted_details")) {
+				_, err := h.admin.JS.UpdateStream(h.ctx, cfg)
+				requireHistory(t, err)
+				return
+			}
+			sourceReads++
+		},
+	}))
+	requireHistory(t, err)
+	report, err := h.sub.Scan(h.ctx, h.pool, reader, time.Minute)
+	requireHistory(t, err)
+	if report.Pending != 2 || report.EarliestDeadline == nil || !report.EarliestDeadline.Equal(first.Time.Add(cfg.MaxAge)) {
+		t.Fatalf("pending deadline ignored final retention: %+v", report)
+	}
+	if sourceReads != 1 {
+		t.Fatalf("got %d stream info requests before final coverage, want only the initial read", sourceReads)
+	}
+
+	var fetched, replaced bool
+	reader, err = js.New(h.recovery.Conn, js.WithClientTrace(&js.ClientTrace{
+		RequestSent: func(subject string, _ []byte) {
+			if h.pool.Stat().AcquiredConns() != 0 {
+				t.Fatal("source validation held a database connection")
+			}
+			if subject == "$JS.API.STREAM.MSG.GET.ORDERS" {
+				fetched = true
+			}
+			if fetched && !replaced && subject == "$JS.API.STREAM.INFO.ORDERS" {
+				replaced = true
+				requireHistory(t, h.admin.JS.DeleteStream(h.ctx, h.sub.Stream))
+				_, err := h.admin.JS.CreateStream(h.ctx, cfg)
+				requireHistory(t, err)
+				h.publish(t, h.sub.Filter, 1)
+				h.publish(t, h.sub.Filter, 2)
+			}
+		},
+	}))
+	requireHistory(t, err)
+	if _, err := h.sub.Scan(h.ctx, h.pool, reader, 0); !replaced || !errors.Is(err, reconcile.ErrGeneration) {
+		t.Fatalf("replacement during capture: replaced=%v, err=%v", replaced, err)
+	}
+	var unchanged bool
+	requireHistory(t, h.pool.QueryRow(h.ctx, `SELECT pass_count=1 AND pending_sequences=ARRAY[1,2]::bigint[]
+		AND NOT EXISTS (SELECT FROM app.inbox_quarantine) FROM app.inbox_subscription`).Scan(&unchanged))
+	if !unchanged {
+		t.Fatal("source replacement changed custody or progress")
+	}
+}
+
+func TestReconcileLateEvidence(t *testing.T) {
+	h := newHistory(t)
+	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 1))
+	var messages map[string]event.Message
+	raw, err := os.ReadFile("../compatibility/events/drafted.json")
+	requireHistory(t, err)
+	requireHistory(t, json.Unmarshal(raw, &messages))
+	originals := []event.Message{messages["legacy"], messages["current"]}
+	for i, m := range originals {
+		h.send(t, m, uint64(i+1))
+	}
+	var fetched, committed int
+	reader, err := js.New(h.recovery.Conn, js.WithClientTrace(&js.ClientTrace{
+		RequestSent: func(subject string, request []byte) {
+			if subject == "$JS.API.STREAM.MSG.GET.ORDERS" {
+				fetched++
+			}
+			if subject != "$JS.API.STREAM.INFO.ORDERS" || fetched == committed || bytes.Contains(request, []byte("deleted_details")) {
+				return
+			}
+			if fetched != committed+1 || fetched > len(originals) {
+				t.Fatalf("unexpected capture check after %d reads and %d commits", fetched, committed)
+			}
+			d := inbox.Delivery{LogicalConsumer: h.sub.LogicalConsumer, Stream: h.sub.Stream,
+				Generation: h.sub.Generation, Sequence: uint64(fetched), Message: originals[fetched-1]}
+			requireHistory(t, inbox.Transact(h.ctx, h.pool, func(tx pgx.Tx) error {
+				if d.Sequence == 1 {
+					return rehearsal.Apply(h.ctx, tx, d)
+				}
+				return inbox.CaptureTx(h.ctx, tx, d, inbox.Exhausted)
+			}))
+			committed++
+		},
+	}))
+	requireHistory(t, err)
+	report, err := h.sub.Scan(h.ctx, h.pool, reader, 0)
+	requireHistory(t, err)
+	if committed != 2 || report.Captured != 0 || report.Pending != 0 || report.ThroughSequence != 2 {
+		t.Fatalf("concurrent custody lost: committed=%d, report=%+v", committed, report)
+	}
+	var intact bool
+	requireHistory(t, h.pool.QueryRow(h.ctx, `SELECT (SELECT count(*)=1 FROM app.audit_entry)
+		AND (SELECT count(*)=1 AND bool_and(stream_sequence=2 AND attempt_count=1) FROM app.inbox_quarantine)`).Scan(&intact))
+	if !intact {
+		t.Fatal("late receipt or quarantine was captured again")
 	}
 }
 

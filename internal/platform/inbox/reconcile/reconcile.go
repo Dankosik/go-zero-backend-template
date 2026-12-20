@@ -125,7 +125,10 @@ func (s Subscription) Scan(ctx context.Context, pool *pgxpool.Pool, broker js.Je
 	if !pass.sameSource(final) || final.State.Lost != nil || final.State.NumDeleted != len(final.State.Deleted) {
 		return Report{}, ErrGeneration
 	}
-	if err := pass.complete(ctx, prior, final.State, began); err != nil {
+	if window >= final.Config.MaxAge {
+		return Report{}, ErrSubscription
+	}
+	if err := pass.complete(ctx, prior, final, began); err != nil {
 		return Report{}, err
 	}
 	return pass.report, nil
@@ -215,48 +218,38 @@ func (p *scan) inspect(ctx context.Context, msg *js.RawStreamMsg, exhausted bool
 	if p.seen(msg.Sequence) {
 		return nil
 	}
-	info, err := p.stream.Info(ctx)
-	if err != nil {
-		return err
-	}
-	if !p.sameSource(info) || msg.Subject != p.Filter {
+	if msg.Subject != p.Filter {
 		return ErrGeneration
 	}
 	d := inbox.Delivery{LogicalConsumer: p.LogicalConsumer, Stream: p.Stream, Generation: p.Generation, Sequence: msg.Sequence,
 		Message: event.Message{Subject: msg.Subject, Header: msg.Header, Data: msg.Data}}
-	var pending bool
+	id, parseErr := event.Parse(d.Message)
+	reason, err := captureReason(ctx, p.pool, d, id, parseErr)
+	if err != nil {
+		return err
+	}
+	if reason == "" {
+		p.verified[msg.Sequence] = struct{}{}
+		return nil
+	}
+	if !exhausted && time.Since(msg.Time) < p.window {
+		p.pending[msg.Sequence] = msg.Time
+		return nil
+	}
+	info, err := p.stream.Info(ctx)
+	if err != nil {
+		return err
+	}
+	if !p.sameSource(info) {
+		return ErrGeneration
+	}
 	err = inbox.Transact(ctx, p.pool, func(tx pgx.Tx) error {
-		reason := inbox.Missing
-		if exhausted {
-			reason = inbox.Exhausted
-		}
-		id, err := event.Parse(d.Message)
-		switch {
-		case errors.Is(err, event.ErrUnsupported):
-			reason = inbox.Incompatible
-		case err != nil:
-			reason = inbox.Invalid
-		default:
-			matches, err := inbox.Match(ctx, tx, p.LogicalConsumer, id)
-			if matches {
-				return nil
-			}
-			if errors.Is(err, inbox.ErrConflict) {
-				reason = inbox.Conflict
-			} else if err != nil {
-				return err
-			}
-		}
-		saved, err := inbox.MatchQuarantine(ctx, tx, d)
-		if errors.Is(err, inbox.ErrConflict) {
-			return ErrGeneration
-		}
-		if saved || err != nil {
+		reason, err := captureReason(ctx, tx, d, id, parseErr)
+		if err != nil || reason == "" {
 			return err
 		}
-		if !exhausted && time.Since(msg.Time) < p.window {
-			pending = true
-			return nil
+		if exhausted && reason == inbox.Missing {
+			reason = inbox.Exhausted
 		}
 		if err := inbox.CaptureTx(ctx, tx, d, reason); err != nil {
 			return err
@@ -264,13 +257,36 @@ func (p *scan) inspect(ctx context.Context, msg *js.RawStreamMsg, exhausted bool
 		p.report.Captured++
 		return nil
 	})
-	if err != nil {
-		return err
-	}
-	if pending {
-		p.pending[msg.Sequence] = msg.Time.Add(info.Config.MaxAge)
-	} else {
+	if err == nil {
 		p.verified[msg.Sequence] = struct{}{}
 	}
-	return nil
+	return err
+}
+
+func captureReason(ctx context.Context, db inbox.RowQuerier, d inbox.Delivery, id event.Identity, parseErr error) (inbox.Reason, error) {
+	reason := inbox.Missing
+	switch {
+	case errors.Is(parseErr, event.ErrUnsupported):
+		reason = inbox.Incompatible
+	case parseErr != nil:
+		reason = inbox.Invalid
+	default:
+		matched, err := inbox.Match(ctx, db, d.LogicalConsumer, id)
+		if matched {
+			return "", nil
+		}
+		if errors.Is(err, inbox.ErrConflict) {
+			reason = inbox.Conflict
+		} else if err != nil {
+			return "", err
+		}
+	}
+	saved, err := inbox.MatchQuarantine(ctx, db, d)
+	if errors.Is(err, inbox.ErrConflict) {
+		return "", ErrGeneration
+	}
+	if err != nil || saved {
+		return "", err
+	}
+	return reason, nil
 }

@@ -110,10 +110,14 @@ func decode[T any](w http.ResponseWriter, r *http.Request, limit int64, dst *T) 
 }
 
 func jsonMediaType(header http.Header) bool {
-	if len(header.Values("Content-Type")) != 1 || len(header.Values("Content-Encoding")) != 0 {
+	values := header.Values("Content-Type")
+	if len(values) != 1 || len(header.Values("Content-Encoding")) != 0 {
 		return false
 	}
-	value := header.Get("Content-Type")
+	value := values[0]
+	if value == "application/json" {
+		return true
+	}
 	mediaType, params, err := mime.ParseMediaType(value)
 	if strings.Contains(value, "*") || strings.Count(value, ";") != len(params) {
 		return false

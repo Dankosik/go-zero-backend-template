@@ -2,8 +2,8 @@ package event
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
-	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
@@ -52,7 +52,13 @@ type Identity struct {
 }
 
 func (b Binding) Encode(id, entity string, revision int64, at time.Time, data []byte) (Message, error) {
-	if at.IsZero() {
+	at = at.UTC().Truncate(time.Microsecond)
+	if year := at.Year(); at.IsZero() || year < 0 || year > 9999 {
+		return Message{}, ErrInvalid
+	}
+	if !validSubject(b.Subject) || !validID(id) || revision < 0 ||
+		!validAttribute(b.Source) || !validAttribute(b.Type) || !validAttribute(entity) ||
+		!validAttribute(b.Schema) || !validReferences(b.Source, b.Schema) {
 		return Message{}, ErrInvalid
 	}
 	m := Message{
@@ -64,7 +70,7 @@ func (b Binding) Encode(id, entity string, revision int64, at time.Time, data []
 			"ce-source":          {encodeAttribute(b.Source)},
 			"ce-type":            {encodeAttribute(b.Type)},
 			"ce-subject":         {encodeAttribute(entity)},
-			"ce-time":            {at.UTC().Truncate(time.Microsecond).Format(microseconds)},
+			"ce-time":            {at.Format(microseconds)},
 			"ce-dataschema":      {encodeAttribute(b.Schema)},
 			"ce-datacontenttype": {contentType},
 		},
@@ -73,18 +79,11 @@ func (b Binding) Encode(id, entity string, revision int64, at time.Time, data []
 	if revision != 0 {
 		m.Header["ce-entityrevision"] = []string{strconv.FormatInt(revision, 10)}
 	}
-	if _, err := b.parse(m, false); err != nil {
-		return Message{}, err
-	}
 	return m, nil
 }
 
 func (b Binding) Parse(m Message) (Identity, error) {
-	return b.parse(m, true)
-}
-
-func (b Binding) parse(m Message, hashPayload bool) (Identity, error) {
-	id, err := parse(m, hashPayload)
+	id, err := Parse(m)
 	if err != nil {
 		return Identity{}, err
 	}
@@ -98,10 +97,6 @@ func (b Binding) parse(m Message, hashPayload bool) (Identity, error) {
 }
 
 func Parse(m Message) (Identity, error) {
-	return parse(m, true)
-}
-
-func parse(m Message, hashPayload bool) (Identity, error) {
 	if !validSubject(m.Subject) {
 		return Identity{}, ErrInvalid
 	}
@@ -118,10 +113,7 @@ func parse(m Message, hashPayload bool) (Identity, error) {
 	if cause, ok := h["ce-causationid"]; ok && (!validID(cause) || cause == h["ce-id"]) {
 		return Identity{}, ErrInvalid
 	}
-	if _, err := url.Parse(h["ce-source"]); err != nil {
-		return Identity{}, ErrInvalid
-	}
-	if schema, err := url.Parse(h["ce-dataschema"]); err != nil || !schema.IsAbs() {
+	if !validReferences(h["ce-source"], h["ce-dataschema"]) {
 		return Identity{}, ErrInvalid
 	}
 	raw := h["ce-time"]
@@ -129,7 +121,8 @@ func parse(m Message, hashPayload bool) (Identity, error) {
 	if len(raw) == len(nanoseconds) {
 		layout = nanoseconds
 	}
-	if at, err := time.Parse(layout, raw); err != nil || at.IsZero() || at.Format(layout) != raw {
+	var formatted [len(nanoseconds)]byte
+	if at, err := time.Parse(layout, raw); err != nil || at.IsZero() || string(at.AppendFormat(formatted[:0], layout)) != raw {
 		return Identity{}, ErrInvalid
 	}
 	var revision int64
@@ -142,7 +135,7 @@ func parse(m Message, hashPayload bool) (Identity, error) {
 	if v, ok := h["traceparent"]; ok && !parseTraceparent(v).IsValid() {
 		return Identity{}, ErrInvalid
 	}
-	id := Identity{
+	return Identity{
 		Subject:     m.Subject,
 		ID:          h["ce-id"],
 		CausationID: h["ce-causationid"],
@@ -152,11 +145,23 @@ func parse(m Message, hashPayload bool) (Identity, error) {
 		TimeRaw:     timeRaw,
 		Schema:      h["ce-dataschema"],
 		Revision:    revision,
+		SHA256:      m.PayloadSHA256(),
+	}, nil
+}
+
+func (m Message) PayloadSHA256() string {
+	sum := sha256.Sum256(m.Data)
+	var digest [sha256.Size * 2]byte
+	hex.Encode(digest[:], sum[:])
+	return string(digest[:])
+}
+
+func validReferences(source, schema string) bool {
+	if _, err := url.Parse(source); err != nil {
+		return false
 	}
-	if hashPayload {
-		id.SHA256 = fmt.Sprintf("%x", sha256.Sum256(m.Data))
-	}
-	return id, nil
+	u, err := url.Parse(schema)
+	return err == nil && u.IsAbs()
 }
 
 func validSubject(subject string) bool {
@@ -166,8 +171,11 @@ func validSubject(subject string) bool {
 }
 
 func validID(s string) bool {
+	if len(s) != 36 || strings.ContainsAny(s, "ABCDEF") {
+		return false
+	}
 	id, err := uuid.Parse(s)
-	return err == nil && id.Version() == 7 && id.Variant() == uuid.RFC4122 && id.String() == s
+	return err == nil && id.Version() == 7 && id.Variant() == uuid.RFC4122
 }
 
 func ExtractID(m Message) string {

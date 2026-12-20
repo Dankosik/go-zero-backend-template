@@ -25,6 +25,8 @@ Use the [schema](schema.sql) in the owner's ordered migration history. Replace `
 
 Preserve every exposed header spelling and value, including repeats, in the reversible header encoding. Malformed input can have a null event ID. The quarantine key uses logical consumer, stream, generation and stream sequence. A repeated capture checks the original evidence before updating observation time and count. A different body at the same coordinates requires investigation. Inspect and repair through the affected subscriber. A public republish could wake other consumers.
 
+For read-only reconciliation, `Match` and `MatchQuarantine` also accept the worker pool. A read outside the transaction cannot authorize a write. Recheck the evidence inside the transaction that will capture the delivery.
+
 ## Shutdown and retention
 
 Each loop owns one pull, bounded by one message, the durable byte limit and a one-second fetch timeout. There is no prefetch queue. Cancellation stops new pulls. The final cancellation check admits a delivery on the same goroutine that owns the loop. The handler then has up to 1.5 seconds of the two-second delivery budget, leaving time for acknowledgement. The caller waits for `Run`, drains the broker through actual connection closure and then closes the database pool. A forced exit can strand a final attempt. Schedule reconciliation independently within the retained stream window.

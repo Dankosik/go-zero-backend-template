@@ -128,6 +128,55 @@ func TestBinaryProfile(t *testing.T) {
 	}
 }
 
+func TestEncodeContract(t *testing.T) {
+	const id = "019ff8c0-7248-795e-8260-53bec31e66a1"
+	b := event.Binding{Subject: "accounts.created.v1", Source: "/accounts", Type: "created", Schema: "urn:created"}
+	at := time.Date(2026, 12, 21, 1, 2, 3, 123456999, time.UTC)
+	for _, invalid := range []string{"", "\xff", "name\n", "\u0091"} {
+		for _, field := range []string{"source", "schema", "type", "entity"} {
+			changed, entity := b, "account"
+			switch field {
+			case "source":
+				changed.Source = invalid
+			case "schema":
+				changed.Schema = invalid
+			case "type":
+				changed.Type = invalid
+			case "entity":
+				entity = invalid
+			}
+			if _, err := changed.Encode(id, entity, 0, at, nil); !errors.Is(err, event.ErrInvalid) {
+				t.Errorf("accepted %s %q: %v", field, invalid, err)
+			}
+		}
+	}
+	for _, invalid := range []time.Time{time.Time{}, time.Time{}.Add(time.Nanosecond), at.AddDate(10000, 0, 0), at.AddDate(-3000, 0, 0)} {
+		if _, err := b.Encode(id, "account", 1, invalid, nil); !errors.Is(err, event.ErrInvalid) {
+			t.Errorf("accepted timestamp %v: %v", invalid, err)
+		}
+	}
+	if _, err := b.Encode(id, "account", -1, at, nil); !errors.Is(err, event.ErrInvalid) {
+		t.Fatal("negative revision accepted")
+	}
+	m, err := b.Encode(id, "account", 0, at, []byte("abc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := b.Parse(m)
+	if err != nil || identity.TimeRaw != "2026-12-21T01:02:03.123456Z" || identity.Revision != 0 ||
+		identity.SHA256 != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
+		t.Fatalf("wrong encoding: %+v, %v", identity, err)
+	}
+	b.Schema = "/relative"
+	if _, err := b.Encode(id, "account", 0, at, nil); !errors.Is(err, event.ErrInvalid) {
+		t.Fatal("relative schema accepted")
+	}
+	b.Schema, b.Source = "urn:created", "/invalid%zz"
+	if _, err := b.Encode(id, "account", 0, at, nil); !errors.Is(err, event.ErrInvalid) {
+		t.Fatal("invalid source accepted")
+	}
+}
+
 func TestHeaderEvidence(t *testing.T) {
 	header := map[string][]string{
 		"Ce-id":   {"first", "second", "first"},

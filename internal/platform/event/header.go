@@ -61,12 +61,30 @@ func printable(s string) bool {
 	return true
 }
 
+func validAttribute(s string) bool {
+	return s != "" && utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) == -1
+}
+
+func needsEscape(b byte) bool {
+	return b < '!' || b > '~' || b == '"' || b == '%'
+}
+
 func encodeAttribute(s string) string {
 	const hex = "0123456789ABCDEF"
+	escapes := 0
+	for i := 0; i < len(s); i++ {
+		if needsEscape(s[i]) {
+			escapes++
+		}
+	}
+	if escapes == 0 {
+		return s
+	}
 	var encoded strings.Builder
+	encoded.Grow(len(s) + 2*escapes)
 	for i := 0; i < len(s); i++ {
 		b := s[i]
-		if b < '!' || b > '~' || b == '"' || b == '%' {
+		if needsEscape(b) {
 			encoded.WriteByte('%')
 			encoded.WriteByte(hex[b>>4])
 			encoded.WriteByte(hex[b&15])
@@ -100,7 +118,7 @@ func decodeAttribute(s string) (string, error) {
 		return "", ErrInvalid
 	}
 	value, err := url.PathUnescape(s)
-	if err != nil || !utf8.ValidString(value) || strings.IndexFunc(value, unicode.IsControl) != -1 {
+	if err != nil || !validAttribute(value) {
 		return "", ErrInvalid
 	}
 	return value, nil

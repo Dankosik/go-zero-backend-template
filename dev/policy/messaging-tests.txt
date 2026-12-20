@@ -6,6 +6,7 @@ dev/migrate TestReleaseRejectsChangesToRiverInputs/file
 dev/migrate TestReleaseRejectsChangesToRiverInputs/order
 dev/migrate TestReleaseRejectsChangesToRiverInputs/worker
 internal/platform/event TestBinaryProfile
+internal/platform/event TestEncodeContract
 internal/platform/event TestHeaderEvidence
 internal/platform/event TestAttemptCorrelation
 internal/platform/idempotency TestKey
@@ -108,6 +109,8 @@ tests/messaging/database TestRiverMigration/populated
 tests/messaging/database TestRiverPrivileges
 tests/messaging/database TestWorkerRoles
 tests/resilience TestReconcileLostFinalDelivery
+tests/resilience TestReconcileSourceChecks
+tests/resilience TestReconcileLateEvidence
 tests/resilience TestReconcileDeletionDuringPass
 tests/resilience TestReconcileUnverifiedHistory
 tests/resilience TestReplicatedDelivery

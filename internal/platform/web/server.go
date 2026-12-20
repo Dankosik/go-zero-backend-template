@@ -31,19 +31,22 @@ func (rt sanitizedTraceRouter) Handle(method, route string, next http.Handler) e
 
 func (rt sanitizedTraceRouter) trace(method, route string, next http.Handler) http.Handler {
 	wrap := handler.TraceHandler(rt.name, route)
+	routeURL := &url.URL{Path: route}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		safe := sanitizedTraceRequest(method, route, r)
+		safe := sanitizedTraceRequest(method, routeURL, r)
 		wrap(http.HandlerFunc(func(w http.ResponseWriter, traced *http.Request) {
 			next.ServeHTTP(w, r.WithContext(traced.Context()))
 		})).ServeHTTP(w, safe)
 	})
 }
 
-func sanitizedTraceRequest(method, route string, r *http.Request) *http.Request {
+func sanitizedTraceRequest(method string, route *url.URL, r *http.Request) *http.Request {
 	safe := &http.Request{
-		Method: method, URL: &url.URL{Path: route}, RequestURI: route,
+		Method: method, URL: route, RequestURI: route.Path,
 		ProtoMajor: r.ProtoMajor, ProtoMinor: r.ProtoMinor, TLS: r.TLS,
-		Header: http.Header{"Traceparent": r.Header.Values("Traceparent")},
+	}
+	if parent := r.Header.Values("Traceparent"); len(parent) > 0 {
+		safe.Header = http.Header{"Traceparent": parent}
 	}
 	return safe.WithContext(r.Context())
 }

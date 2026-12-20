@@ -2,7 +2,7 @@
 
 The producer owns a `Binding` with the exact broker subject, trusted source, versioned type and immutable schema URI. Bind a receiver to the expected values in code. The transport must authenticate publishers and enforce subject permissions separately.
 
-1. Validate the typed payload and serialize it once. Allocate a canonical lowercase UUIDv7 for this occurrence. Call `Binding.Encode` with the event ID, entity ID, revision, occurrence time and original Protobuf bytes. A zero revision omits the optional attribute. Keep the returned bytes and headers unchanged for retries, apart from attempt context.
+1. Validate the typed payload and serialize it once. Allocate a canonical lowercase UUIDv7 for this occurrence. Call `Binding.Encode` with the event ID, entity ID, revision, occurrence time and original Protobuf bytes. A zero revision omits the optional attribute. The message retains the payload and may reuse unescaped strings. Keep the returned bytes and headers unchanged for retries, apart from attempt context.
 2. At the receiver, call `Binding.Parse` before decoding the body. The package function `Parse` alone checks the shared envelope without matching a producer. Let the service verify typed field presence, ranges, entity consistency and permitted revisions before applying an effect.
 3. Compare the entire returned `Identity` on repeated IDs. It includes the subject, attributes, original `ce-time` spelling and lowercase SHA-256 of the received bytes. The local receipt also needs a stable subscription key. Trace context, broker sequence and delivery attempts stay outside identity.
 

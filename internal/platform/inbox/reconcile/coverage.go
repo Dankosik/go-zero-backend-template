@@ -39,7 +39,8 @@ func (s Subscription) coverage(ctx context.Context, pool *pgxpool.Pool, created 
 	return prior, nil
 }
 
-func (p *scan) complete(ctx context.Context, prior coverage, state js.StreamState, began time.Time) error {
+func (p *scan) complete(ctx context.Context, prior coverage, final *js.StreamInfo, began time.Time) error {
+	state := final.State
 	from := max(prior.start, prior.through+1)
 	end := max(from, min(p.report.ThroughSequence+1, state.FirstSeq))
 	for _, seq := range prior.pending {
@@ -61,19 +62,20 @@ func (p *scan) complete(ctx context.Context, prior coverage, state js.StreamStat
 	}
 	var earliest time.Time
 	pending := make([]int64, 0, len(p.pending))
-	for seq, deadline := range p.pending {
+	for seq, storedAt := range p.pending {
 		if seq < state.FirstSeq {
 			p.unverified = append(p.unverified, int64(seq))
 			continue
 		}
 		pending = append(pending, int64(seq))
-		if earliest.IsZero() || deadline.Before(earliest) {
-			earliest = deadline
+		if earliest.IsZero() || storedAt.Before(earliest) {
+			earliest = storedAt
 		}
 	}
 	slices.Sort(pending)
 	if !earliest.IsZero() {
-		p.report.EarliestDeadline = &earliest
+		deadline := earliest.Add(final.Config.MaxAge)
+		p.report.EarliestDeadline = &deadline
 	}
 	p.report.Pending = len(pending)
 	return inbox.Transact(ctx, p.pool, func(tx pgx.Tx) error {
