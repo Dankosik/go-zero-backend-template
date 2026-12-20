@@ -174,7 +174,7 @@ var projectAssets = []string{
 	"dev/generator/boundaries_test.go", "dev/generator/publish_test.go",
 	"dev/repo/main.go", "dev/repo/build.go", "dev/repo/context.go", "dev/repo/discover.go", "dev/repo/packages.go", "dev/repo/data.go", "dev/repo/cli_test.go",
 	"dev/internal/profile/profile.go", "dev/internal/profile/assets.go",
-	"internal/probe/http.go", "internal/probe/listener.go", "internal/probe/rpc.go",
+	"internal/probe/http.go", "internal/probe/listener.go", "internal/probe/rpc.go", "internal/probe/stores.go",
 	"internal/platform/local/config.go", "internal/platform/local/config_test.go",
 	"internal/platform/web/json.go", "internal/platform/web/json_test.go", "internal/platform/web/server.go", "internal/platform/web/server_test.go",
 	"internal/platform/peer/client.go", "internal/platform/peer/client_test.go", "internal/platform/peer/server.go", "internal/platform/peer/server_test.go",
