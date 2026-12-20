@@ -173,11 +173,6 @@ if [[ $action == hosted || $action == change ]]; then
     step documentation documentation
     if [[ $profile == docs ]]; then exit 0; fi
   fi
-  if [[ $profile != full ]] && ! needs_docker "$profile"; then
-    phase=format
-    focused "$profile" "$report"
-    exit 0
-  fi
 fi
 
 if [[ $action == candidate ]]; then
@@ -187,7 +182,8 @@ if [[ $action == candidate ]]; then
     { echo "Unknown candidate target. Run just list-targets --json" >&2; exit 2; }
 fi
 
-if [[ $(uname -sm) == 'Linux x86_64' && $action != source && $action != contracts && $action != security ]]; then
+if { [[ $profile == full ]] || needs_docker "$profile"; } &&
+    [[ $(uname -sm) == 'Linux x86_64' && $action != source && $action != contracts && $action != security ]]; then
   phase=plugins
   export DOCKER_CONFIG="$scratch/docker"
   timed plugins bash dev/tools.sh plugins

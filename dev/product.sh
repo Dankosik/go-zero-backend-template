@@ -31,7 +31,7 @@ prepare_worker() (
 )
 
 focused() {
-  local files consumer='' worker='' image_mode=check
+  local files worker='' image_mode=check
   local profile=$1 report=$2 scratch=${REPO_SCRATCH:?}
   files=$(gofmt -l .)
   if [[ -n "$files" ]]; then printf 'Run just fmt to format\n%s\n' "$files" >&2; exit 1; fi
@@ -58,17 +58,15 @@ focused() {
   if selected contracts; then step contracts python3 -IB dev/contracts.py "$report"; fi
   if selected dependencies || selected images; then step audit-tools just audit-tools; fi
   if selected dependencies; then step security scan_source; fi
-  if selected export; then consumer='export'; fi
-  if selected worker; then
-    if [[ -n $consumer ]]; then
-      consumer=both
-    else
-      if ! selected contracts; then step tools just tools; fi
-      step worker prepare_worker
-      worker="$scratch/links"
-    fi
+  if selected export; then
+    local consumer=export
+    if selected worker; then consumer=both; fi
+    step consumer bash dev/product.sh "$report" "$consumer"
+  elif selected worker; then
+    if ! selected contracts; then step tools just tools; fi
+    step worker prepare_worker
+    worker="$scratch/links"
   fi
-  if [[ -n $consumer ]]; then step consumer bash dev/product.sh "$report" "$consumer"; fi
   if selected runtime; then image_mode=runtime; fi
   if selected images || selected runtime; then
     step images bash dev/images.sh "$image_mode" "$scratch/images" "$worker"
