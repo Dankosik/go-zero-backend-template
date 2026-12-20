@@ -15,8 +15,8 @@ import (
 
 type Worker struct {
 	river.WorkerDefaults[outbox.PublishEventV1]
-	Authorize func(context.Context, int64, outbox.PublishEventV1) error
-	Publish   func(context.Context, string, *nats.Msg) (*jetstream.PubAck, error)
+	Authorize func(ctx context.Context, jobID int64, pub outbox.PublishEventV1) error
+	Publish   func(ctx context.Context, stream string, msg *nats.Msg) (*jetstream.PubAck, error)
 }
 
 type confirmation struct {

@@ -23,6 +23,11 @@ var (
 	errPanic        = errors.New("job_panic")
 )
 
+const (
+	retainIndefinitely   time.Duration = -1
+	inheritClientTimeout time.Duration = 0
+)
+
 func config() *river.Config {
 	return &river.Config{
 		Schema:                      "app",
@@ -31,8 +36,8 @@ func config() *river.Config {
 		JobTimeout:                  10 * time.Second,
 		RescueStuckJobsAfter:        time.Minute,
 		SoftStopTimeout:             time.Second,
-		CancelledJobRetentionPeriod: -1,
-		DiscardedJobRetentionPeriod: -1,
+		CancelledJobRetentionPeriod: retainIndefinitely,
+		DiscardedJobRetentionPeriod: retainIndefinitely,
 		CompletedJobRetentionPeriod: 7 * 24 * time.Hour,
 		ReindexerIndexNames:         []string{},
 	}
@@ -52,7 +57,7 @@ type boundedWorker[T river.JobArgs] struct {
 	river.Worker[T]
 }
 
-func (boundedWorker[T]) Timeout(*river.Job[T]) time.Duration { return 0 }
+func (boundedWorker[T]) Timeout(*river.Job[T]) time.Duration { return inheritClientTimeout }
 
 func Register[T river.JobArgs](r *Registry, queue string, maxWorkers int, worker river.Worker[T]) {
 	if old, ok := r.queues[queue]; ok && old.MaxWorkers != maxWorkers {

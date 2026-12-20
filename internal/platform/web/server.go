@@ -20,27 +20,32 @@ import (
 	"github.com/zeromicro/go-zero/rest/router"
 )
 
-type tracedRouter struct {
+type sanitizedTraceRouter struct {
 	httpx.Router
 	name string
 }
 
-func (rt tracedRouter) Handle(method, route string, next http.Handler) error {
+func (rt sanitizedTraceRouter) Handle(method, route string, next http.Handler) error {
 	return rt.Router.Handle(method, route, rt.trace(method, route, next))
 }
 
-func (rt tracedRouter) trace(method, route string, next http.Handler) http.Handler {
+func (rt sanitizedTraceRouter) trace(method, route string, next http.Handler) http.Handler {
 	wrap := handler.TraceHandler(rt.name, route)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		safe := &http.Request{
-			Method: method, URL: &url.URL{Path: route}, RequestURI: route,
-			ProtoMajor: r.ProtoMajor, ProtoMinor: r.ProtoMinor, TLS: r.TLS,
-			Header: http.Header{"Traceparent": r.Header.Values("Traceparent")},
-		}
+		safe := sanitizedTraceRequest(method, route, r)
 		wrap(http.HandlerFunc(func(w http.ResponseWriter, traced *http.Request) {
 			next.ServeHTTP(w, r.WithContext(traced.Context()))
-		})).ServeHTTP(w, safe.WithContext(r.Context()))
+		})).ServeHTTP(w, safe)
 	})
+}
+
+func sanitizedTraceRequest(method, route string, r *http.Request) *http.Request {
+	safe := &http.Request{
+		Method: method, URL: &url.URL{Path: route}, RequestURI: route,
+		ProtoMajor: r.ProtoMajor, ProtoMinor: r.ProtoMinor, TLS: r.TLS,
+		Header: http.Header{"Traceparent": r.Header.Values("Traceparent")},
+	}
+	return safe.WithContext(r.Context())
 }
 
 func New(name string, c local.Config, ready func(context.Context) bool) (*rest.Server, error) {
@@ -48,7 +53,7 @@ func New(name string, c local.Config, ready func(context.Context) bool) (*rest.S
 		return nil, err
 	}
 	address := netip.MustParseAddrPort(c.ListenOn)
-	routes := tracedRouter{Router: router.NewRouter(), name: name}
+	routes := sanitizedTraceRouter{Router: router.NewRouter(), name: name}
 	routes.SetNotFoundHandler(routes.trace("OTHER", "not_found", failure(http.StatusNotFound)))
 	server, err := rest.NewServer(rest.RestConf{
 		ServiceConf: c.Service(name),
@@ -59,7 +64,7 @@ func New(name string, c local.Config, ready func(context.Context) bool) (*rest.S
 	if err != nil {
 		return nil, err
 	}
-	local.LimitTraceErrors()
+	local.RedactTraceErrors()
 	routes.SetNotAllowedHandler(routes.trace("OTHER", "method_not_allowed", methodNotAllowed(server)))
 	server.Use(admit(c))
 	server.AddRoutes([]rest.Route{

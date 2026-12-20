@@ -11,7 +11,10 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 )
 
-const HandlerBudget = 2 * time.Second
+const (
+	HandlerBudget = 2 * time.Second
+	ackReserve    = 500 * time.Millisecond
+)
 
 func Run(ctx context.Context, consumer js.Consumer, logicalConsumer, generation string, handle func(context.Context, Delivery) error) error {
 	info := consumer.CachedInfo()
@@ -74,7 +77,7 @@ func consume(parent context.Context, msg js.Msg, d Delivery, retry bool, handle 
 	if retry {
 		logger.Info("inbox_redelivery")
 	}
-	work, stop := context.WithTimeout(ctx, HandlerBudget-500*time.Millisecond)
+	work, stop := context.WithTimeout(ctx, HandlerBudget-ackReserve)
 	defer stop()
 	err := handle(work, d)
 	switch {

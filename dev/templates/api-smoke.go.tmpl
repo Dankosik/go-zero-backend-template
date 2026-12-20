@@ -39,10 +39,10 @@ func TestSmoke(t *testing.T) {
 	}
 	{{if .Remote}}
 	outage:=[]probe.Post{ {Body:positive.Body,Status:503,Want:"unavailable"} }
-	probe.{{if .Has "idempotency"}}HTTPWithLocalReplay{{else}}HTTP{{end}}(t,"/v1/double",healthy,outage,func(server *grpc.Server,h *probe.Hold){
+	probe.{{if .Has "idempotency"}}HTTPReadyDuringOutage{{else}}HTTP{{end}}(t,"/v1/double",healthy,outage,func(server *grpc.Server,h *probe.Hold){
 		pb.Register{{title .Client}}ServiceServer(server,controlledPeer{hold:h})
 	})
 	{{else}}
-	probe.{{if and .Client (.Has "idempotency")}}HTTPWithLocalReplay{{else}}HTTP{{end}}(t,"/v1/double",healthy,[]probe.Post{positive},nil)
+	probe.{{if and .Client (.Has "idempotency")}}HTTPReadyDuringOutage{{else}}HTTP{{end}}(t,"/v1/double",healthy,[]probe.Post{positive},nil)
 	{{end}}
 }

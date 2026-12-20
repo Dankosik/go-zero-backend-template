@@ -17,11 +17,11 @@ const CallerReserve = 50 * time.Millisecond
 
 func StartWorkerTrace(name string) func() {
 	trace.StartAgent(trace.Config{Name: name})
-	LimitTraceErrors()
+	RedactTraceErrors()
 	return trace.StopAgent
 }
 
-func LimitTraceErrors() {
+func RedactTraceErrors() {
 	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {
 		logx.Error("telemetry delivery failed")
 	}))

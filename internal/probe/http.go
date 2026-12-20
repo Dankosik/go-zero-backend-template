@@ -95,7 +95,7 @@ func HTTP(t *testing.T, path string, healthy, outage []Post, register Register) 
 	httpProbe(t, path, healthy, outage, register, http.StatusServiceUnavailable)
 }
 
-func HTTPWithLocalReplay(t *testing.T, path string, healthy, outage []Post, register Register) {
+func HTTPReadyDuringOutage(t *testing.T, path string, healthy, outage []Post, register Register) {
 	t.Helper()
 	httpProbe(t, path, healthy, outage, register, http.StatusOK)
 }
