@@ -196,6 +196,27 @@ func TestAdoptedRule(t *testing.T) {
 	component("Stale product revision", "return", product, plan, digest)
 	clean(product, installed)
 
+	mixed := root + "/mixed"
+	git(root, "clone", "-q", "--no-hardlinks", product, mixed)
+	const relay = "/services/records/cmd/records-worker/main.go"
+	edit(mixed+relay, "check destination, subject and binding", "verify the immutable binding")
+	edited := commit(mixed)
+	result = component("", "preview", mixed, "records", "jobs", approved, root+"/jobs")
+	clean(mixed, edited)
+	lines = strings.Split(result, "\n")
+	component("", "apply", mixed, root+"/jobs", lines[len(lines)-1])
+	if diff := git(mixed, "diff", "--cached", "--name-only", "--", strings.TrimPrefix(relay, "/"), "services/records/migrations"); diff != "" {
+		t.Fatalf("jobs installation touched the edited relay or migration history: %s", diff)
+	}
+	mixedSHA := commit(mixed)
+	if got := command(mixed, "", "go", "run", "./dev/repo", "list"); got != "records/records\nrecords/records-jobs\nrecords/records-worker\nsolo/solo" {
+		t.Fatalf("unexpected mixed commands: %s", got)
+	}
+	for range 2 {
+		command(mixed, "", "go", "run", "./dev/generator", "generate")
+		clean(mixed, mixedSHA)
+	}
+
 	cluster := pgtest.Start(t)
 	cluster.Prepare(t, "records", "app")
 	migrate := func(dir string) {
