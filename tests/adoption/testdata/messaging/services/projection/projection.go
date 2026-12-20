@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/google/uuid"
@@ -77,6 +78,16 @@ func New(pool *pgxpool.Pool) (*Store, error) {
 	return &Store{pool: pool, inserter: client}, nil
 }
 
+func retainedDelivery(raw []byte, logical string) (inbox.Delivery, bool) {
+	var d inbox.Delivery
+	if json.Unmarshal(raw, &d) != nil || logical == "" || d.LogicalConsumer != logical ||
+		d.Stream != drafted.Destination || d.Generation == "" || d.Sequence == 0 || d.Sequence > math.MaxInt64 ||
+		d.Message.Data == nil {
+		return inbox.Delivery{}, false
+	}
+	return d, true
+}
+
 func (s *Store) Apply(ctx context.Context, tx pgx.Tx, d inbox.Delivery) error {
 	id, payload, err := decode(d)
 	if err != nil {
@@ -89,15 +100,20 @@ func (s *Store) Apply(ctx context.Context, tx pgx.Tx, d inbox.Delivery) error {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		var original inbox.Delivery
+		var raw []byte
 		var status string
 		err := tx.QueryRow(ctx, `SELECT delivery, status FROM app.projection_changes
-			WHERE logical_consumer=$1 AND event_id=$2 FOR UPDATE`, d.LogicalConsumer, id.ID).Scan(&original, &status)
+			WHERE logical_consumer=$1 AND event_id=$2 AND entity=$3 AND revision=$4 FOR UPDATE`,
+			d.LogicalConsumer, id.ID, id.Entity, id.Revision).Scan(&raw, &status)
 		if errors.Is(err, pgx.ErrNoRows) || status == "conflict" {
 			return inbox.ErrConflict
 		}
 		if err != nil {
 			return err
+		}
+		original, ok := retainedDelivery(raw, d.LogicalConsumer)
+		if !ok {
+			return inbox.ErrConflict
 		}
 		saved, _, err := decode(original)
 		if err != nil || saved != id {
