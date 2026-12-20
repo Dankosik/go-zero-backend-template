@@ -85,6 +85,19 @@ just check
 
 Expect an applied count and zero on an unchanged repeat. A target refusal means the database, login, primary status, privileges or search path needs review. A failed migration can leave earlier files committed. Stop rollout, inspect `migrations.goose_db_version` as migrator and preserve data and applied SQL. Return only to an application that still understands the stored values. Add a correction in a later migration. Never automatically apply Down.
 
+## Package a schema change
+
+Use five digits, an underscore and a lowercase name ending in .sql. Version zero is reserved. Preserve every committed migration and append higher versions. Start an ordinary file with `-- +goose Up` on its own unindented line. Write complete semicolon-terminated statements. Keep transaction control with Goose. Environment expansion, block comments and ambiguous directives are outside this profile. Use a separate `-- +goose NO TRANSACTION` before Up only for one concurrent index on an app table, with a simple unqualified index name. Review the definition and residue before retrying.
+
+Commit a `services/ledger/verify.sql` containing a single read-only SELECT that returns exactly one boolean. Check the required columns, constraint definitions, indexes and effective application rights. The full contract step compares the previous SQL prefix and runs the pinned Squawk 2.75.0 for PostgreSQL 18. The first use needs Python 3.11+, curl and access to the release binary. The tool verifies its SHA-256 before use.
+
+```sh
+just check-migrations "$base"
+just migration-bundle ledger/ledger "$image_digest" ../ledger-schema
+```
+
+Use the real digest from the tested image. The command stages a new migration directory. Keep the externally approved manifest digest and immutable SQL even if rollout fails. A local package only rehearses the handoff. See [schema release and recovery](docs/operations/release.md#postgresql-artifacts) before any deployment.
+
 ## Select a cache
 
 An export with `--cache` includes the direct client in `internal/platform/redis` and `deploy/valkey.conf`. It can stand alone. Check the command's imports and add the matching Cache mapping only to that command. For a service called ledger use the following local values.

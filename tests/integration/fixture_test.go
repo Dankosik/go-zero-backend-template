@@ -51,7 +51,7 @@ func (l *lab) installNotes(t *testing.T, cache bool) {
 		if strings.TrimSuffix(d.Name(), ".tmpl") == "service.profile" || !d.Type().IsRegular() {
 			t.Fatalf("invalid fixture %s", path)
 		}
-		if path != contract {
+		if path != contract && d.Name() != "00003_subtitle.sql" && d.Name() != "verify.sql" {
 			install(path)
 		}
 		return nil

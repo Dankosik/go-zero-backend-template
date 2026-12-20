@@ -53,6 +53,12 @@ func (l *lab) generate(t *testing.T, cache bool) {
 	}
 	run(t, l.root, args...)
 	run(t, l.product, "just", "--show", "migrate")
+	migrate := exec.CommandContext(t.Context(), "just", "migrate", "notes")
+	migrate.Dir = l.product
+	migrate.Env = append(migrate.Environ(), "DATA_ADDRESS=", "DATA_CA_FILE=", "DATA_PASSWORD_FILE=")
+	if msg, err := migrate.CombinedOutput(); err == nil || !bytes.Contains(msg, []byte("postgres_config")) {
+		t.Fatal("migration recipe must call the configuration-checked job")
+	}
 	for _, file := range []string{"services", "tests/adoption", "dev/product.sh", "dev/generator/project.go", "dev/template.just"} {
 		if _, err := os.Lstat(l.product + "/" + file); !os.IsNotExist(err) {
 			t.Fatalf("unexpected %s in clean product", file)
@@ -136,6 +142,8 @@ func (l *lab) buildImage(t *testing.T) {
 	l.app = image.ID
 }
 
+var migrationOutcome = regexp.MustCompile("^(postgres_config|postgres_target|migration_(usage|sources|timeout|failed|history|postconditions|bundle|session)|applied=[0-9]+)$")
+
 func (l *lab) migrate(t *testing.T, expect string) {
 	t.Helper()
 	id := l.start(t, "65532:65532", "/migrate", []string{"--workdir", "/", "--mount", bind(l.scratch+"/migrate", "/migrate"),
@@ -147,7 +155,7 @@ func (l *lab) migrate(t *testing.T, expect string) {
 		code = 1
 	}
 	if got := expectExit(t, id, code); got != expect {
-		if !regexp.MustCompile("^(postgres_config|postgres_target|migration_(usage|sources|timeout|failed)|applied=[0-9]+)$").MatchString(got) {
+		if !migrationOutcome.MatchString(got) {
 			got = "unexpected output"
 		}
 		t.Fatalf("expected migration outcome %s, got %s", expect, got)
@@ -156,16 +164,25 @@ func (l *lab) migrate(t *testing.T, expect string) {
 
 func (l *lab) serve(t *testing.T) string {
 	t.Helper()
-	return l.service(t, l.product+"/services/notes/etc/notes.yaml")
+	id := l.prepareService(t, l.product+"/services/notes/etc/notes.yaml")
+	docker(t, "start", id)
+	return id
 }
 
-func (l *lab) service(t *testing.T, config string) string {
+func (l *lab) prepareService(t *testing.T, config string) string {
 	t.Helper()
-	return l.start(t, "65532:65532", "/app", []string{"--mount", bind(l.scratch+"/notes_app", "/run/notes"),
+	return l.create(t, "65532:65532", "/app", []string{"--mount", bind(l.scratch+"/notes_app", "/run/notes"),
 		"--mount", bind(config, "/config/service.yaml")}, l.app, "-f", "/config/service.yaml")
 }
 
 func (l *lab) another(t *testing.T, port string, fault bool) string {
+	t.Helper()
+	id := l.prepareReplica(t, port, fault)
+	docker(t, "start", id)
+	return id
+}
+
+func (l *lab) prepareReplica(t *testing.T, port string, fault bool) string {
 	t.Helper()
 	var cfg map[string]any
 	check(t, yaml.UnmarshalStrict(read(t, l.product+"/services/notes/etc/notes.yaml"), &cfg))
@@ -179,7 +196,7 @@ func (l *lab) another(t *testing.T, port string, fault bool) string {
 	check(t, err)
 	path := l.scratch + "/" + port + ".yaml"
 	write(t, path, data)
-	return l.service(t, path)
+	return l.prepareService(t, path)
 }
 
 func stop(t *testing.T, id string) string {
@@ -195,6 +212,13 @@ func (l *lab) probe(t *testing.T, name string) {
 
 func (l *lab) startProbe(t *testing.T, name string) string {
 	t.Helper()
+	id := l.prepareProbe(t, name)
+	docker(t, "start", id)
+	return id
+}
+
+func (l *lab) prepareProbe(t *testing.T, name string) string {
+	t.Helper()
 	path := l.scratch + "/case"
 	if name == "TestRollback" || name == "TestPreview" {
 		path = l.scratch + "/rollback"
@@ -203,7 +227,7 @@ func (l *lab) startProbe(t *testing.T, name string) string {
 	if name == "TestRevoked" {
 		mounts = append(mounts, "--mount", "type=bind,src="+l.scratch+"/notes_app/access,dst=/grant")
 	}
-	return l.start(t, "65532:65532", "/case", mounts, l.runtime, "-test.v", "-test.timeout=45s", "-test.run=^"+name+"$")
+	return l.create(t, "65532:65532", "/case", mounts, l.runtime, "-test.v", "-test.timeout=45s", "-test.run=^"+name+"$")
 }
 
 func result(t *testing.T, id, name string) {
@@ -237,6 +261,7 @@ func result(t *testing.T, id, name string) {
 
 func (l *lab) disconnect(t *testing.T, name string) {
 	t.Helper()
+	app := l.prepareReplica(t, "8084", true)
 	probe := l.startProbe(t, name)
 	end := time.Now().Add(10 * time.Second)
 	for !strings.Contains(docker(t, "logs", probe), "database endpoint ready") {
@@ -245,12 +270,14 @@ func (l *lab) disconnect(t *testing.T, name string) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	app := l.another(t, "8084", true)
+	docker(t, "start", app)
 	result(t, probe, name)
 	stop(t, app)
 }
 
 func TestData(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	l := newLab(t)
 	l.secrets(t, false)
 	write(t, l.scratch+"/notes_app/access", []byte("allow"))
@@ -259,6 +286,8 @@ func TestData(t *testing.T) {
 	}) {
 		return
 	}
+	run(t, l.product, "git", "init", "-q", "-b", "main")
+	l.commit(t)
 	l.buildImage(t)
 	l.startPostgres(t)
 	if !t.Run("bootstrap", func(t *testing.T) {
@@ -324,5 +353,6 @@ func TestData(t *testing.T) {
 	})
 	t.Run("inFlight", func(t *testing.T) { l.disconnect(t, "TestInFlight") })
 	stop(t, second)
+	t.Run("upgrade", l.upgrade)
 	stop(t, api)
 }

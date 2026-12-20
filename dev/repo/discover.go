@@ -30,11 +30,12 @@ type inventory struct {
 }
 
 type target struct {
-	ID      string   `json:"id"`
-	Package string   `json:"package"`
-	Kind    string   `json:"kind"`
-	Peers   []string `json:"peers"`
-	data    dataSources
+	ID       string   `json:"id"`
+	Package  string   `json:"package"`
+	Kind     string   `json:"kind"`
+	Peers    []string `json:"peers"`
+	Postgres bool     `json:"postgres,omitzero"`
+	Cache    bool     `json:"cache,omitzero"`
 }
 
 func (t target) config() string {

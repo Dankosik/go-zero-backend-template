@@ -25,7 +25,8 @@ var dataFeatures = []struct {
 	files        []string
 }{
 	{postgres, "Postgres", "internal/platform/postgres", []string{
-		"dev/migrate/main.go", "dev/postgres.just", "deploy/postgres.sql",
+		"dev/migrate/main.go", "dev/migrate/main_test.go", "dev/migrate/history.go", "dev/migrate/manifest.go",
+		"dev/postgres.just", "dev/migrations.py", "deploy/postgres.sql",
 		"internal/platform/postgres/pool.go", "internal/platform/postgres/pool_test.go",
 	}},
 	{cache, "Cache", "internal/platform/redis", []string{
@@ -99,7 +100,8 @@ func (inv *inventory) checkData(files map[string]bool) error {
 				return fmt.Errorf("%s: Postgres requires SQL in services/%s/migrations", t.config(), service)
 			}
 		}
-		inv.Targets[i].data = configured
+		inv.Targets[i].Postgres = configured&postgres != 0
+		inv.Targets[i].Cache = configured&cache != 0
 	}
 	return nil
 }
@@ -135,7 +137,8 @@ func configuredData(file string, installed dataSources) (dataSources, error) {
 
 func (t target) checkDataImports(imported dataSources) error {
 	for _, feature := range dataFeatures {
-		if t.data&feature.source != imported&feature.source {
+		selected := feature.source == postgres && t.Postgres || feature.source == cache && t.Cache
+		if selected != (imported&feature.source != 0) {
 			return fmt.Errorf("%s: %s section must match %s imports of %s", t.config(), feature.section, t.ID, feature.dir)
 		}
 	}

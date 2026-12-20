@@ -31,6 +31,14 @@ The [single-slot exercise](adoption/testdata/notes/services/notes/internal/repos
 
 To disable the new write path stop admitting edits and retain both tables. Preserve authorization and a protected reconciliation route for outstanding operation keys. The previous reader can use the expanded schema. Keep the original application grants and journal until the owner closes the recovery window.
 
+## Schema upgrade rehearsal
+
+The [upgrade check](integration/upgrade_test.go) builds two revisions of the same disposable service. There is no previously published Notes release. Start the predecessor with versions 1 and 2, commit writes and keep an explicit prepared projection alive. Version 3 adds a nullable subtitle. Compare all original fields, keys and receipts before and after the migration, exercise both binaries on shared rows, check a non-null value survives old writes and start the old image again. Repeat with the actual preceding service release before authorizing a rollback.
+
+Use the manifest from the locally saved OCI image and verify its config digest against the image actually launched. The release rehearsal runs the packaged Linux amd64 migrator and the exact SQL. The candidate workflow separately checks the attested index. Tamper with the binary, SQL, verification query, commit, image digest and manifest identity. Remove a file, add an unlisted one, change the applied prefix in Git and corrupt the synthetic journal. Every mismatch must stop handoff.
+
+Two concurrent migrators must both reach the database before the test releases the advisory lock. Observe the DDL backend holding that same lock, then exercise lock timeout and session loss. Check the remaining catalog and both ledgers. Repeat with an ordinary migration failing after DDL, a completed concurrent index followed by failed version insertion and an invalid unique index. Verify refusal to proceed on an apparently successful empty Up after a grant is withdrawn.
+
 ## Optional display
 
 The [cache matrix](integration/cache_test.go) uses the same service inputs with the display extension enabled. Both processes keep their authoritative read and write paths. Exercise TLS name and CA refusals, password denial, the exact Valkey ACL and no unexpected ACL log entries on the positive path. Count actual SELECT calls with pg_stat_statements. A valid hit must succeed even while the database table is blocked. Distinguish a miss, empty data, invalid fields, wrong scope, expired or future samples and an outage.
