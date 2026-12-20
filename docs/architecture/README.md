@@ -15,7 +15,7 @@ The [standalone API](../../services/standalone/cmd/standalone/main.go) requires 
 3. The [Rates adapter](../../services/quotes/internal/clients/rates.go) calls the shared stub and verifies presence and tier identity. Quotes bounds the rate before multiplication. [Rates logic](../../services/rates/internal/logic/getratelogic.go) owns the price table.
 4. [ServiceContext](../../services/quotes/internal/svc/servicecontext.go) owns one client connection. REST returns from drain before that connection closes. No service imports another service.
 
-[Runtime decisions](../decisions/foundation.md) cover each adjustment to native defaults. [Generation](../../dev/README.md) maps goctl output to these paths. The optional worker is a generated, non-durable tick loop. The other service diagrams describe future applications.
+[Runtime decisions](../decisions/foundation.md) cover each adjustment to native defaults. [Generation](../../dev/README.md) maps goctl output to these paths. A worker defaults to a disposable tick loop. A selected durable worker has its own configuration, database login and owner-defined effect probe. The shop remains a disposable adoption fixture.
 
 ## Four responsibilities
 

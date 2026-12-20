@@ -2,13 +2,13 @@
 
 **Design and local implementation, 20 December 2026.** See the [acceptance boundaries](ownership.md) and [qualification record](qualification.md) for current evidence. The design describes intended behavior. A service can choose durable jobs, publication, a subscription or a combination. A neighboring API must still build, test and run without storage or broker credentials. The shop is a way to challenge these promises. It stays out of product exports.
 
-**First change.** Establish the [verification contract](verification.md) and qualify [worker grants and River migrations](postgres.md) on the existing Data path. Then save a draft with a [scheduled expiry check](jobs.md#draft-expiry), stop every process and restart after the deadline. Prove a single transition and show that an extension defeats an obsolete worker without NATS. The [14-PR plan](implementation.md) gives dependencies, exit criteria and rollback for each step.
+**First run.** Start with [the local checks](../../../tests/messaging.md). Verify [worker grants and River migrations](postgres.md), then exercise [scheduled expiry](jobs.md#draft-expiry) with the broker absent. The [process rehearsal](../../../tests/e2e/README.md) adds separate Orders, Catalog, relay, Audit and reconciliation commands. The [14-PR plan](implementation.md) gives dependencies, exit criteria and rollback for each step.
 
 ## Reading map
 
 Use the [Stage 4 task checklist](tasks.md) to pick an implementation task, find its prerequisites and check its result.
 
-Start with the [second design review and decision record](review.md) for what changed, which alternatives were rejected and what evidence would reopen them. The section numbers below refer to the first review. These pages incorporate the follow-up decisions and remain a design for future implementation.
+Start with the [second design review and decision record](review.md) for what changed, which alternatives were rejected and what evidence would reopen them. The section numbers below refer to the first review. For current behavior use the implementation, the named checks and their recorded outcomes.
 
 | Design question | Read | Review sections |
 | --- | --- | --- |

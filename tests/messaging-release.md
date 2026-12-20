@@ -14,7 +14,7 @@ On 20 December 2026 a disposable `--jobs` product at fixture commit `9523e0aa798
 
 The run passed 131 ordinary and 131 race cases, installed two SQL migrations with the worker-only runtime role and River main at version 8, and sealed 777 attachments at OCI index `sha256:1c87fc8cfc8becb46c3e9cac8fae1c022619876c86bb4480b769de734e490f78`. The offline verifier matched five River Go modules per executable in 372 worker and 358 migration notice and source files. It refused all 14 alterations and accepted the restored copy. A fresh export also verified the same candidate after the task reader moved to the owner's internal package.
 
-This rehearsal covers the jobs-only handoff. The template's full Messaging run, broker-backed product candidates, a native release runner and the actual predecessor each need separate evidence.
+This rehearsal covers the jobs-only handoff. The [integrated local inventories](../docs/architecture/messaging/qualification.md#integrated-runs) cover the template and its disposable broker-backed processes. Broker-backed product candidates, a native release runner and the actual predecessor each need separate evidence.
 
 ## Six ADR 005 gates
 
