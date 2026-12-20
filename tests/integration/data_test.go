@@ -189,8 +189,8 @@ func (l *lab) smokeProduct(t *testing.T, name string) (string, []byte) {
 	}
 	if err != nil {
 		location := regexp.MustCompile(`[a-z]+_test\.go:[0-9]+:`).FindAll(out, -1)
-		if len(location) > 0 {
-			t.Fatalf("%s product image smoke failed at %s", id, location[len(location)-1])
+		if len(location) > 0 && bytes.Contains(out, []byte("--- FAIL: TestContainers")) {
+			t.Fatalf("%s product image smoke failed at %s %v", id, location[len(location)-1], err)
 		}
 		t.Fatalf("%s product image build or smoke failed: %v", id, err)
 	}
