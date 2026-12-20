@@ -5,7 +5,9 @@ package probe_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -51,16 +53,13 @@ func (k stockKey) reserve(lines ...stockLine) stockAction {
 			return errInvalidLines
 		}
 		totals := make(map[int32]int64)
-		var skus []int32
 		for _, line := range lines {
 			if line.Quantity <= 0 || totals[line.SKU] > math.MaxInt64-line.Quantity {
 				return errInvalidLines
 			}
-			if totals[line.SKU] == 0 {
-				skus = append(skus, line.SKU)
-			}
 			totals[line.SKU] += line.Quantity
 		}
+		skus := slices.Collect(maps.Keys(totals))
 		rows, err := tx.Query(ctx, `SELECT sku,available FROM stock_probe.item
  WHERE space_id=$1 AND sku=ANY($2) ORDER BY sku FOR NO KEY UPDATE`, k.space, skus)
 		if err != nil {

@@ -161,8 +161,6 @@ func commitFailure(err error) error {
 			if p.SeverityUnlocalized == "ERROR" && p.SchemaName == "app" && p.TableName == "note" && p.ConstraintName == "note_confirmed" {
 				return ErrAborted
 			}
-		case "40003", "08007":
-			return ErrOutcomeUnknown
 		}
 	}
 	return ErrOutcomeUnknown
