@@ -186,9 +186,8 @@ def verify_context(directory, target, manifests, tested, config_hash):
             require(digest(source)[7:] == checksum, f"{name}: differs from tested commit")
 
 
-def verify_inputs(folder, files, action):
+def verify_inputs(folder, files, inputs, action):
     local = action == "check"
-    inputs = read(folder / "inputs.json")
     plan = read(folder / "plan.json")
     tools = read(folder / "tools.json")
     refs = read(folder / "refs.json")
@@ -323,8 +322,7 @@ def verify_inputs(folder, files, action):
     return source, expected, projected
 
 
-def verify_checks(folder, files):
-    inputs = read(folder / "inputs.json")
+def verify_checks(folder, files, inputs):
     checks = read(folder / "checks.json")
     phases = ["plain", "source", "contracts"]
     suites = {"ordinary", "race"}
@@ -435,11 +433,8 @@ def verify_receipt(scratch, folder, receipt, reject=None):
         "--insecure-ignore-tlog", "--bundle", folder / "rehearsal.bundle", receipt, reject=reject)
 
 
-def rehearse(scratch, folder, source, receipt):
+def rehearse(scratch, folder, source, receipt, version):
     require(":" not in str(folder), "OCI paths cannot contain colons")
-    inputs = read(folder / "inputs.json")
-    version = inputs["version"] if inputs["action"] == "candidate" else "v0.0.0"
-    validate_version(version)
     run(scratch, "cosign", "signing-config", "create", "--out", "signing.json")
     run(scratch, "cosign", "generate-key-pair")
     run(scratch, "cosign", "generate-key-pair", "--output-key-prefix", "wrong")
@@ -495,12 +490,12 @@ def main(action, directory, *request):
             "expected check DIR, verify DIR or seal DIR SERVICE/COMMAND vX.Y.Z")
     folder = Path(directory).absolute()
     files = inventory(folder, sealed=action == "verify")
-    source, expected, projected = verify_inputs(folder, files, action)
     inputs = read(folder / "inputs.json")
+    source, expected, projected = verify_inputs(folder, files, inputs, action)
     subject, version = inputs["subject"], inputs["version"]
     if action == "seal":
         require(request == (subject, version), "unexpected candidate request")
-    verify_checks(folder, files)
+    verify_checks(folder, files, inputs)
     if action == "check":
         check_files(files, expected)
         if inputs["mode"] == "product" and inputs["action"] != "candidate":
@@ -517,7 +512,7 @@ def main(action, directory, *request):
         scratch = Path(work)
         run(scratch, "cosign", "trusted-root", "create", "--out", "root.json")
         if action == "check":
-            rehearse(scratch, folder, source, receipt)
+            rehearse(scratch, folder, source, receipt, version if inputs["action"] == "candidate" else "v0.0.0")
         require((folder / "rehearsal.json").read_bytes() == receipt, "run differs from signed transfer")
         verify_receipt(scratch, folder, folder / "rehearsal.json")
         signed = {"rehearsal.json", "rehearsal.pub", "rehearsal.bundle"}
