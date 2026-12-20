@@ -365,3 +365,20 @@ func TestCacheRecovery(t *testing.T) {
 	}
 	checkACL(t, op)
 }
+
+func TestCacheOnly(t *testing.T) {
+	ctx := t.Context()
+	awaitReady(t, api)
+	op := operator(t)
+	if !errors.Is(op.Get(ctx, key(1)).Err(), redis.Nil) {
+		t.Fatal("expected cold key")
+	}
+	request(ctx, api, display, item(1)).expect(t, 200, `{"title":"local","revision":1}`)
+	if op.PTTL(ctx, key(1)).Val() <= 0 {
+		t.Fatal("missing real Valkey display")
+	}
+	request(ctx, api, display, item(1)).expect(t, 200, `{"title":"local","revision":1}`)
+	request(ctx, api, "/v1/notes/get", item(2)).expect(t, 404, "not_found")
+	request(ctx, api, rename, change(1, 1, 1, "not allowed")).expect(t, 404, "not_found")
+	checkACL(t, op)
+}

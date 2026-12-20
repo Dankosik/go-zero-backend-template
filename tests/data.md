@@ -9,6 +9,19 @@ go test -count=1 -tags=data -timeout 15m -v ./tests/integration
 
 The full template gate requires the [named cases](../dev/policy/data-tests.txt). It rejects a skip or missing case. The [outer test](integration/data_test.go) checks the selected Linux probe actually ran. A probe timeout, unavailable real dependency or missing positive control fails the gate. Use `just verify-change BASE_SHA` to exercise routing and `just pr BASE_SHA` on a clean revision for complete verification. The local image by itself carries no release authority.
 
+## Product matrix
+
+The [product exercises](integration/products_test.go) start outside the source checkout. Each export checks its module, commit, file hashes, selected tools and absent fixtures before adding services. The product installs its own generators. After an edit to business logic and the corresponding HTTP expectation, generate twice and compare every service file, including SQL and service.profile. Compare the command plan, YAML and actual Linux dependency graph. Remove a selected asset or falsify a declaration and require rejection.
+
+| Selection | Exercise |
+| --- | --- |
+| Minimal | Generate, build and test Solo and exercise the edited HTTP operation and drain without data configuration. |
+| PostgreSQL | Migrate and upgrade the real database, read and rename without a cache. |
+| Cache | Serve the fixture's immutable public source, populate a real Valkey over TLS and read the display. No PostgreSQL server, write operation or migration tool is installed. |
+| Both | Run two processes, exercise authoritative and display paths, stop both stores and run Solo from that same product. |
+
+The [export tests](../dev/generator/project_test.go) force failed module resolution and conflicting destinations and require no partial output. The distribution tools, private test inputs and sample identities stay in the template. The normal cold API and worker adoption check still runs separately.
+
 ## From export to HTTP
 
 1. Export `example.org/library` outside the checkout with PostgreSQL. Verify the migration tool and recipe. Remove the tool and require inventory failure. The [single input set](adoption/testdata/notes) never enters a clean distribution. Run `just add-service notes api`, install the contract, generate, copy the editable files and SQL, then generate again. No manual service.profile edit is permitted.

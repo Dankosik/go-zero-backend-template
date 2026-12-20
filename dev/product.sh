@@ -89,14 +89,16 @@ paths=$(mise bin-paths | paste -sd: -)
 export PATH="$paths:$PATH"
 just --show add-service >/dev/null
 just --show candidate >/dev/null
-for recipe in new-project verify-product; do
+for recipe in new-project verify-product migrate check-migrations migration-bundle; do
   if just --show "$recipe" >/dev/null 2>&1; then
-    echo "Template recipe leaked into the product: $recipe" >&2
+    echo "Unexpected recipe in the minimal export: $recipe" >&2
     exit 1
   fi
 done
+[[ ! -e dev/migrate && ! -e dev/postgres.just && ! -e dev/migrations.py && ! -e deploy/valkey.conf ]]
+[[ ! -e internal/platform/postgres && ! -e internal/platform/redis ]]
 jq -e --arg revision "$revision" --arg module "$module" \
-  '.source_commit==$revision and .module==$module' .foundation.json >/dev/null
+  '.=={source_commit:$revision,module:$module,generator_version:"1"}' .foundation.json >/dev/null
 go mod edit -json | jq -e --arg module "$module" \
   '.Module.Path==$module and (.Replace|length)==0' >/dev/null
 just tools

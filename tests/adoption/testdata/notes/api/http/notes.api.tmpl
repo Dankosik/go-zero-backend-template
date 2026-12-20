@@ -21,6 +21,7 @@ type GetNoteResponse {
     Title string `json:"title"`
     Revision int64 `json:"revision"`
 }
+{{- if .Postgres}}
 
 type RenameNoteRequest {
     ID *int64 `json:"id"`
@@ -32,6 +33,7 @@ type RenameNoteRequest {
 type RenameNoteResponse {
     Revision int64 `json:"revision"`
 }
+{{- end}}
 
 service notes-api {
     @handler Double
@@ -44,7 +46,9 @@ service notes-api {
     @handler DisplayNote
     post /v1/notes/display (GetNoteRequest) returns (GetNoteResponse)
 {{- end}}
+{{- if .Postgres}}
 
     @handler RenameNote
     post /v1/notes/rename (RenameNoteRequest) returns (RenameNoteResponse)
+{{- end}}
 }

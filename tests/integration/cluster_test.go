@@ -67,7 +67,7 @@ func docker(t *testing.T, args ...string) string {
 	return run(t, "", append([]string{"docker"}, args...)...)
 }
 
-func (l *lab) secrets(t *testing.T, cache bool) {
+func (l *lab) secrets(t *testing.T, c composition) {
 	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	check(t, err)
@@ -77,17 +77,23 @@ func (l *lab) secrets(t *testing.T, cache bool) {
 	der, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
 	check(t, err)
 	crt := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	for _, who := range []string{"postgres", "notes_app", "notes_migrator", "neighbor_app", "neighbor_migrator"} {
-		password := []byte(rand.Text())
-		write(t, l.scratch+"/probe/"+who, password)
-		switch who {
-		case "notes_app", "notes_migrator", "postgres":
-			dir := l.scratch + "/" + who
-			write(t, dir+"/password", password)
-			if who != "postgres" {
-				write(t, dir+"/ca.crt", crt)
+	var servers []string
+	if c.Postgres {
+		servers = append(servers, "postgres")
+		for _, who := range []string{"postgres", "notes_app", "notes_migrator", "neighbor_app", "neighbor_migrator"} {
+			password := []byte(rand.Text())
+			write(t, l.scratch+"/probe/"+who, password)
+			switch who {
+			case "notes_app", "notes_migrator", "postgres":
+				dir := l.scratch + "/" + who
+				write(t, dir+"/password", password)
+				if who != "postgres" {
+					write(t, dir+"/ca.crt", crt)
+				}
 			}
 		}
+	} else {
+		write(t, l.scratch+"/notes_app/ca.crt", crt)
 	}
 	write(t, l.scratch+"/probe/ca.crt", crt)
 	otherKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -95,8 +101,7 @@ func (l *lab) secrets(t *testing.T, cache bool) {
 	other, err := x509.CreateCertificate(rand.Reader, ca, ca, &otherKey.PublicKey, otherKey)
 	check(t, err)
 	write(t, l.scratch+"/probe/other.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: other}))
-	servers := []string{"postgres"}
-	if cache {
+	if c.Cache {
 		servers = append(servers, "valkey")
 	}
 	for i, server := range servers {

@@ -71,23 +71,15 @@ func (l *lab) successor(t *testing.T) (*lab, delivery) {
 	n := *l
 	n.product = l.scratch + "/successor"
 	run(t, l.root, "git", "clone", "-q", "--no-local", l.product, n.product)
+	run(t, n.product, "just", "tools")
 	base := run(t, n.product, "git", "rev-parse", "HEAD")
-	edit := func(file, before, after string) {
-		t.Helper()
-		path := n.product + "/" + file
-		s := string(read(t, path))
-		if strings.Count(s, before) != 1 {
-			t.Fatalf("expected a single application edit in %s", file)
-		}
-		write(t, path, []byte(strings.Replace(s, before, after, 1)))
-	}
-	edit("api/http/notes.api", "type GetNoteResponse {", "type GetNoteResponse {\n    Subtitle *string `json:\"subtitle\"`")
+	n.edit(t, "api/http/notes.api", "type GetNoteResponse {", "type GetNoteResponse {\n    Subtitle *string `json:\"subtitle\"`")
 	const repo = "services/notes/internal/repository/notes.go"
-	edit(repo, "type Note struct {", "type Note struct {\n    Subtitle *string")
-	edit(repo, "SELECT space_id, id, title, revision FROM app.note", "SELECT space_id, id, title, revision, subtitle FROM app.note")
-	edit(repo, "SELECT title, revision FROM app.note", "SELECT title, revision, subtitle FROM app.note")
-	edit(repo, "Scan(&note.Title, &note.Revision)", "Scan(&note.Title, &note.Revision, &note.Subtitle)")
-	edit("services/notes/internal/logic/getnotelogic.go", "Title: note.Title, Revision: note.Revision", "Title: note.Title, Revision: note.Revision, Subtitle: note.Subtitle")
+	n.edit(t, repo, "type Note struct {", "type Note struct {\n    Subtitle *string")
+	n.edit(t, repo, "SELECT space_id, id, title, revision FROM app.note", "SELECT space_id, id, title, revision, subtitle FROM app.note")
+	n.edit(t, repo, "SELECT title, revision FROM app.note", "SELECT title, revision, subtitle FROM app.note")
+	n.edit(t, repo, "Scan(&note.Title, &note.Revision)", "Scan(&note.Title, &note.Revision, &note.Subtitle)")
+	n.edit(t, "services/notes/internal/logic/getnotelogic.go", "Title: note.Title, Revision: note.Revision", "Title: note.Title, Revision: note.Revision, Subtitle: note.Subtitle")
 	for _, file := range []string{"services/notes/migrations/00003_subtitle.sql", "services/notes/verify.sql"} {
 		write(t, n.product+"/"+file, read(t, l.root+"/tests/adoption/testdata/notes/"+file))
 	}

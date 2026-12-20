@@ -31,7 +31,7 @@ The peer option reads the existing profile and inspects a Buf descriptor. It nev
 
 ### Publication and recovery
 
-`new-project` reads an allowlist of committed Git blobs at HEAD. Create a new directory outside the source tree under an existing parent. Commit template edits before testing distribution. The project includes the MIT notice and `.foundation.json` with source revision, module and generator format. It needs no Git history to add a service. Read the [product guide](templates/product.md).
+`new-project` reads an allowlist of committed Git blobs at HEAD. Create a new directory outside the source tree under an existing parent. Commit template edits before testing distribution. Staged or unstaged differences in `dev/generator/project.go` or `dev/internal/profile/assets.go` stop the export before staging. Unrelated edits remain outside the delivered inputs. The project includes the MIT notice and `.foundation.json` with source revision, module and generator format. It needs no Git history to add a service. Read the [product guide](templates/product.md).
 
 `service.profile` records peer selection, regenerated SHA-256 digests and one-time goctl paths. Commit it with the contract. Treat it as generator-owned. Updating a profile by hand cannot rewire editable code. The generator does not delete obsolete editable files. Review removed operations and reconcile changed signatures in existing code yourself.
 
@@ -83,6 +83,10 @@ The primary kind is `api`, `rpc` or `worker`. Additional executable roles, such 
 Include testkit as test-only support for selected capabilities. Share prerequisites once per owner. Report implied dependencies in the preview. Require an explicit selection of database ownership before introducing a persistent store. A configuration cannot be called complete until its generated project builds, starts, tests and shuts down.
 
 ## Later component changes
+
+An unknown `new-project` option is identified by its position after the destination, starting at 1. Its value stays out of the error. Pass `--postgres` and `--cache` at most once each, in either order. The exporter uses the same component keys for the installed files and `.foundation.json`.
+
+The [component files](internal/profile/assets.go) have one owner shared by the exporter and inventory reader. The exporter rejects incompatible module replacements and ignore directives, runs Go module resolution in the staged product and computes the delivery inventory from the resulting files. The [live command check](repo/data.go) validates the module, origin format, generation version and selected files. Presence of an indirect dependency never starts a service. Initial hashes describe delivery. They do not freeze editable files after adoption.
 
 Create a project in a temporary location and refuse to replace a destination. To add a component, render the previous and proposed profiles at the same template version. Apply their difference against the actual edited service only after checking the whole patch. On conflict, report the files and leave the checkout unchanged. Avoid rewriting migration history.
 

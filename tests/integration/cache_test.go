@@ -29,10 +29,11 @@ func (l *lab) startCache(t *testing.T) string {
 
 func TestCache(t *testing.T) {
 	l := newLab(t)
-	l.secrets(t, true)
+	c := composition{Postgres: true, Cache: true}
+	l.secrets(t, c)
 	write(t, l.scratch+"/notes_app/access", []byte("allow"))
 	check(t, os.Chmod(l.scratch+"/notes_app/access", 0666))
-	l.generate(t, true)
+	l.generate(t, c)
 	l.buildImage(t)
 	l.startPostgres(t)
 	l.migrate(t, "applied=2")
@@ -57,6 +58,16 @@ func TestCache(t *testing.T) {
 	docker(t, "start", cache)
 	t.Run("recovery", func(t *testing.T) { l.probe(t, "TestCacheRecovery") })
 	logs := stop(t, a) + "\n" + stop(t, b)
+	t.Run("solo", func(t *testing.T) {
+		stop(t, cache)
+		stop(t, l.pg)
+		for _, id := range []string{l.pg, cache} {
+			if docker(t, "inspect", "--format", "{{.State.Running}}", id) != "false" {
+				t.Fatal("neighbor still running")
+			}
+		}
+		l.solo(t)
+	})
 	counts := map[string]int{}
 	for line := range strings.Lines(logs) {
 		var event struct {

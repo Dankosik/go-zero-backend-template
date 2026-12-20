@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 
+	"example.com/backend/dev/internal/profile"
+
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
 )
@@ -34,13 +36,16 @@ func run(args []string) error {
 }
 
 func newProject(modulePath, destination string, options ...string) error {
+	var keys []string
 	for i, option := range options {
-		if _, ok := optionalAssets[option]; !ok {
-			return fmt.Errorf("unknown project option %q, expected --postgres or --cache", option)
+		key, ok := strings.CutPrefix(option, "--")
+		if !ok || profile.DataAssets(key) == nil {
+			return fmt.Errorf("unknown project option at position %d, expected --postgres or --cache", i+1)
 		}
-		if slices.Contains(options[:i], option) {
+		if slices.Contains(keys, key) {
 			return fmt.Errorf("expected at most one %s option", option)
 		}
+		keys = append(keys, key)
 	}
 	if err := module.CheckPath(modulePath); err != nil {
 		return err
@@ -58,11 +63,14 @@ func newProject(modulePath, destination string, options ...string) error {
 		return errors.New("run new-project from the template repository root")
 	}
 	commit = strings.TrimSpace(commit)
-	files, err := projectFiles(commit, options)
+	if _, err := projectGit("diff", "--quiet", "--no-ext-diff", commit, "--", "dev/generator/project.go", "dev/internal/profile/assets.go"); err != nil {
+		return errors.New("commit the project exporter and component selection before exporting")
+	}
+	files, err := projectFiles(commit, keys)
 	if err != nil {
 		return err
 	}
-	if err := configureProject(files, commit, modulePath, options...); err != nil {
+	if err := configureProject(files, commit, modulePath, keys...); err != nil {
 		return err
 	}
 	var p plan
@@ -165,7 +173,8 @@ var projectAssets = []string{
 	"dev/generator/main.go", "dev/generator/render.go", "dev/generator/boundaries.go", "dev/generator/publish.go",
 	"dev/generator/boundaries_test.go", "dev/generator/publish_test.go",
 	"dev/repo/main.go", "dev/repo/build.go", "dev/repo/context.go", "dev/repo/discover.go", "dev/repo/packages.go", "dev/repo/data.go", "dev/repo/cli_test.go",
-	"dev/internal/profile/profile.go", "internal/probe/http.go", "internal/probe/listener.go", "internal/probe/rpc.go",
+	"dev/internal/profile/profile.go", "dev/internal/profile/assets.go",
+	"internal/probe/http.go", "internal/probe/listener.go", "internal/probe/rpc.go",
 	"internal/platform/local/config.go", "internal/platform/local/config_test.go",
 	"internal/platform/web/json.go", "internal/platform/web/json_test.go", "internal/platform/web/server.go", "internal/platform/web/server_test.go",
 	"internal/platform/peer/client.go", "internal/platform/peer/client_test.go", "internal/platform/peer/server.go", "internal/platform/peer/server_test.go",
@@ -180,18 +189,7 @@ var projectAssets = []string{
 	"dev/templates/goctl/rpc/logic.tpl", "dev/templates/goctl/rpc/logic-func.tpl",
 }
 
-var optionalAssets = map[string][]string{
-	"--postgres": {
-		"dev/migrate/main.go", "dev/migrate/main_test.go", "dev/migrate/history.go", "dev/migrate/manifest.go",
-		"dev/postgres.just", "dev/migrations.py", "deploy/postgres.sql",
-		"internal/platform/postgres/pool.go", "internal/platform/postgres/pool_test.go",
-	},
-	"--cache": {
-		"internal/platform/redis/client.go", "internal/platform/redis/client_test.go", "deploy/valkey.conf",
-	},
-}
-
-func projectFiles(commit string, options []string) (map[string][]byte, error) {
+func projectFiles(commit string, keys []string) (map[string][]byte, error) {
 	assets := map[string]string{
 		"dev/templates/product.md":                "README.md",
 		"dev/templates/product-security.md":       "SECURITY.md",
@@ -200,8 +198,8 @@ func projectFiles(commit string, options []string) (map[string][]byte, error) {
 	for _, name := range projectAssets {
 		assets[name] = name
 	}
-	for _, option := range options {
-		for _, name := range optionalAssets[option] {
+	for _, key := range keys {
+		for _, name := range profile.DataAssets(key) {
 			assets[name] = name
 		}
 	}
@@ -236,7 +234,21 @@ func projectFiles(commit string, options []string) (map[string][]byte, error) {
 	return files, nil
 }
 
-func configureProject(files map[string][]byte, commit, modulePath string, options ...string) error {
+func projectModule(data []byte) (*modfile.File, error) {
+	mod, err := modfile.Parse("go.mod", data, nil)
+	if err != nil {
+		return nil, err
+	}
+	if mod.Module == nil || module.CheckPath(mod.Module.Mod.Path) != nil {
+		return nil, errors.New("go.mod: invalid module path")
+	}
+	if len(mod.Replace) != 0 || len(mod.Ignore) != 0 {
+		return nil, errors.New("go.mod: local replacements, versioned replacements and ignore directives are unsupported")
+	}
+	return mod, nil
+}
+
+func configureProject(files map[string][]byte, commit, modulePath string, keys ...string) error {
 	for _, name := range []string{".foundation.json", ".foundation-files.json"} {
 		if _, exists := files[name]; exists {
 			return fmt.Errorf("conflicting product output %q", name)
@@ -246,21 +258,13 @@ func configureProject(files map[string][]byte, commit, modulePath string, option
 		return errors.New("new-project requires the template policy")
 	}
 	files["dev/policy/mode"] = []byte("product\n")
-	mod, err := modfile.Parse("go.mod", files["go.mod"], nil)
+	mod, err := projectModule(files["go.mod"])
 	if err != nil {
 		return err
-	}
-	if mod.Module == nil || module.CheckPath(mod.Module.Mod.Path) != nil {
-		return errors.New("invalid template module")
 	}
 	source := mod.Module.Mod.Path
 	if modulePath == source {
 		return errors.New("product module must differ from the template module")
-	}
-	for _, replacement := range mod.Replace {
-		if replacement.New.Version == "" {
-			return errors.New("template module has a local replacement")
-		}
 	}
 	if err := mod.AddModuleStmt(modulePath); err != nil {
 		return err
@@ -280,10 +284,10 @@ func configureProject(files map[string][]byte, commit, modulePath string, option
 	provenance := map[string]string{
 		"source_commit":     commit,
 		"module":            modulePath,
-		"generator_version": "1",
+		"generator_version": profile.GeneratorVersion,
 	}
-	for _, option := range options {
-		provenance[strings.TrimPrefix(option, "--")] = "true"
+	for _, key := range keys {
+		provenance[key] = "true"
 	}
 	manifest, err := json.MarshalIndent(provenance, "", "  ")
 	if err != nil {
@@ -310,6 +314,15 @@ func finishProject(stage string, files map[string][]byte) error {
 		data, err := os.ReadFile(filepath.Join(stage, name))
 		if err != nil {
 			return err
+		}
+		if name == "go.mod" {
+			mod, err := projectModule(data)
+			if err != nil {
+				return err
+			}
+			if _, err := profile.ParseProvenance(files[".foundation.json"], mod.Module.Mod.Path); err != nil {
+				return err
+			}
 		}
 		owner := "shared"
 		switch {

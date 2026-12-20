@@ -103,6 +103,46 @@ import (
 			t.Error("created a product inside the source checkout")
 		}
 	})
+	t.Run("dirty component selection", func(t *testing.T) {
+		const path = "dev/internal/profile/assets.go"
+		if err := os.WriteFile(path, []byte("package fixture\nconst GeneratorVersion = \"changed\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		for _, stage := range []bool{false, true} {
+			if stage {
+				git("add", path)
+			}
+			if err := newProject("source.invalid/baseother", "../drift"); err == nil || !strings.Contains(err.Error(), "component selection") {
+				t.Fatalf("dirty selector published or failed for another reason: %v", err)
+			}
+			if _, err := os.Lstat("../drift"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("selector drift left a product")
+			}
+		}
+		git("checkout", "HEAD", "--", path)
+	})
+	t.Run("failed staging", func(t *testing.T) {
+		t.Setenv("GOPROXY", "off")
+		const path = "internal/platform/peer/client_test.go"
+		if err := os.WriteFile(path, []byte("package peer_test\nimport _ \"unavailable.invalid/staging\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		git("commit", "-qm", "unresolvable import", "--", path)
+		err := newProject("source.invalid/baseother", "../failed")
+		if err == nil || !strings.Contains(err.Error(), "go mod tidy in product") {
+			t.Fatalf("expected a staging error, got %v", err)
+		}
+		if entries, err := os.ReadDir(root); err != nil || len(entries) != 2 {
+			t.Fatal("failed staging left files or published a partial product")
+		}
+		git("checkout", "HEAD^", "--", path)
+		git("commit", "-qm", "restore fixture", "--", path)
+	})
+	for _, flag := range []string{"--postgres", "--cache"} {
+		if err := newProject("source.invalid/baseother", "../failed", flag); err == nil || !strings.Contains(err.Error(), "missing committed template file") {
+			t.Fatalf("missing component asset accepted: %v", err)
+		}
+	}
 	for _, module := range []string{"bad path", "source.invalid/base"} {
 		if err := newProject(module, "../second"); err == nil {
 			t.Errorf("accepted product module %q", module)
@@ -143,10 +183,35 @@ import (
 	}
 }
 
+func TestProjectOptionDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		options []string
+		want    string
+	}{
+		{[]string{"cache"}, "unknown project option at position 1, expected --postgres or --cache"},
+		{[]string{"--unknown"}, "unknown project option at position 1, expected --postgres or --cache"},
+		{[]string{"--cache", "--private=value"}, "unknown project option at position 2, expected --postgres or --cache"},
+		{[]string{"--postgres", "--cache", "--unknown"}, "unknown project option at position 3, expected --postgres or --cache"},
+		{[]string{"--cache", "--cache", "--unknown"}, "expected at most one --cache option"},
+		{[]string{"--postgres", "--postgres"}, "expected at most one --postgres option"},
+	} {
+		dst := filepath.Join(t.TempDir(), "product")
+		args := append([]string{"new-project", "example.org/library", dst}, tc.options...)
+		if err := run(args); err == nil || err.Error() != tc.want {
+			t.Errorf("expected %q without echoing unknown input", tc.want)
+		}
+		if _, err := os.Lstat(dst); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("invalid options left a product")
+		}
+	}
+}
+
 func TestProjectRejectsRecursiveExportAndLocalReplacement(t *testing.T) {
 	for _, test := range []struct{ mode, replace, reason string }{
 		{"product", "", "template policy"},
 		{"template", "replace x.invalid/a => ../a\n", "local replacement"},
+		{"template", "replace x.invalid/a => x.invalid/b v1.2.3\n", "versioned replacements"},
+		{"template", "ignore ./services\n", "ignore directives"},
 	} {
 		files := map[string][]byte{
 			"dev/policy/mode": []byte(test.mode),

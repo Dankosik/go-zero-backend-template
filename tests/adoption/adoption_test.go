@@ -190,7 +190,8 @@ func checkInventory(t *testing.T, files map[string]string) {
 	for _, name := range []string{
 		"dev/generator/project.go", "dev/generator/project_test.go",
 		"dev/templates/product.md", "dev/templates/product-security.md", "dev/template.just",
-		"dev/migrate/main.go", "dev/postgres.just", "deploy/postgres.sql", "internal/platform/postgres/pool.go",
+		"dev/migrate/main.go", "dev/postgres.just", "dev/migrations.py", "deploy/postgres.sql", "internal/platform/postgres/pool.go",
+		"internal/platform/redis/client.go", "deploy/valkey.conf",
 	} {
 		if _, ok := files[name]; ok {
 			t.Errorf("unexpected template asset %s", name)
