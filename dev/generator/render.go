@@ -243,8 +243,10 @@ func (s *service) collectBindings(p *plan, stage, dir string, fresh bool) error 
 		}
 		if generated {
 			s.Generated[path] = digest(data)
-			if _, err := os.Lstat(path); os.IsNotExist(err) {
-				delete(old, path)
+			if _, tracked := old[path]; tracked {
+				if _, err := os.Lstat(path); os.IsNotExist(err) {
+					delete(old, path)
+				}
 			}
 		} else if fresh && rel == "logic/doublelogic.go" {
 			data, err = s.template(s.Kind + "-double.go")

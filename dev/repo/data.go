@@ -31,12 +31,12 @@ const (
 )
 
 var dataFeatures = []struct {
-	source       dataSources
-	section, dir string
+	source               dataSources
+	section, option, dir string
 }{
-	{postgres, "Postgres", "internal/platform/postgres"},
-	{cache, "Cache", "internal/platform/redis"},
-	{jetstream, "JetStream", "internal/platform/jetstream"},
+	{postgres, "Postgres", "postgres", "internal/platform/postgres"},
+	{cache, "Cache", "cache", "internal/platform/redis"},
+	{jetstream, "JetStream", "jetstream", "internal/platform/jetstream"},
 }
 
 var messaging = map[string]dataSources{"jobs": river, "outbox": outbox, "inbox": inbox, "idempotency": idempotency}
@@ -116,8 +116,8 @@ func (t target) configuredData(installed map[string]bool) (dataSources, error) {
 			if key != feature.section || !ok {
 				return 0, fmt.Errorf("%s: expected a %s mapping", file, feature.section)
 			}
-			if option := strings.ToLower(feature.section); !installed[option] {
-				return 0, fmt.Errorf("%s: %s requires --%s in the product export", file, feature.section, option)
+			if !installed[feature.option] {
+				return 0, fmt.Errorf("%s: %s requires --%s in the product export", file, feature.section, feature.option)
 			}
 			if feature.source == postgres {
 				owner, _, _ := strings.Cut(t.ID, "/")

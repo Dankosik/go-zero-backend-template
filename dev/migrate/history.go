@@ -197,7 +197,7 @@ func privateHistory(ctx context.Context, tx *sql.Tx, roles []string) bool {
 }
 
 func (g *releaseLock) prefix(ctx context.Context, tx *sql.Tx, fresh, complete bool) (int, bool) {
-	var releases []string
+	lastOtherRelease := -1
 	admitted, ok := readRows(ctx, tx, `SELECT version, name, sha256, release
 		FROM migrations.release_file ORDER BY version`, func(i int, row *sql.Rows) bool {
 		var file source
@@ -205,7 +205,9 @@ func (g *releaseLock) prefix(ctx context.Context, tx *sql.Tx, fresh, complete bo
 		if row.Scan(&file.Version, &file.Name, &file.SHA256, &release) != nil {
 			return false
 		}
-		releases = append(releases, release)
+		if !complete && release != g.release {
+			lastOtherRelease = i
+		}
 		return i < len(g.files) && file == g.files[i] && (release == "local" || digestName.MatchString(release))
 	})
 	if !ok || (admitted == 0 && !fresh) || (complete && admitted != len(g.files)) {
@@ -226,10 +228,8 @@ func (g *releaseLock) prefix(ctx context.Context, tx *sql.Tx, fresh, complete bo
 	if !ok || count == 0 || (complete && count != admitted+1) {
 		return 0, false
 	}
-	for _, release := range releases[count-1:] {
-		if release != g.release {
-			return 0, false
-		}
+	if lastOtherRelease >= count-1 {
+		return 0, false
 	}
 	if g.profile.River == nil && !passes(ctx, tx, "SELECT to_regclass('app.river_migration') IS NULL") {
 		return 0, false
