@@ -26,6 +26,8 @@ var (
 const (
 	retainIndefinitely   time.Duration = -1
 	inheritClientTimeout time.Duration = 0
+	softStopTimeout                    = time.Second
+	drainTimeout                       = 3 * time.Second
 )
 
 func config() *river.Config {
@@ -35,7 +37,7 @@ func config() *river.Config {
 		MaxAttempts:                 enqueue.MaxAttempts,
 		JobTimeout:                  10 * time.Second,
 		RescueStuckJobsAfter:        time.Minute,
-		SoftStopTimeout:             time.Second,
+		SoftStopTimeout:             softStopTimeout,
 		CancelledJobRetentionPeriod: retainIndefinitely,
 		DiscardedJobRetentionPeriod: retainIndefinitely,
 		CompletedJobRetentionPeriod: 7 * 24 * time.Hour,
@@ -107,7 +109,7 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	select {
 	case <-client.Stopped():
 		return nil
-	case <-time.After(3 * time.Second):
+	case <-time.After(drainTimeout):
 		return ErrDrainTimeout
 	}
 }
@@ -119,7 +121,12 @@ type admission struct {
 
 func (a admission) Work(ctx context.Context, job *rivertype.JobRow, next func(context.Context) error) (err error) {
 	if a.parent.Err() != nil {
-		return context.Canceled
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(drainTimeout - softStopTimeout):
+			return errFailed
+		}
 	}
 	start := time.Now()
 	defer func() {
@@ -127,7 +134,7 @@ func (a admission) Work(ctx context.Context, job *rivertype.JobRow, next func(co
 		if recover() != nil {
 			outcome, err = "panic", errPanic
 		} else if err != nil {
-			outcome, err = "failed", errFailed
+			outcome, err = classifyFailure(ctx, err)
 		}
 		logx.WithContext(ctx).WithDuration(time.Since(start)).Infow("river attempt",
 			logx.Field("queue", job.Queue), logx.Field("kind", job.Kind),
@@ -135,4 +142,16 @@ func (a admission) Work(ctx context.Context, job *rivertype.JobRow, next func(co
 			logx.Field("overdue_ms", max(0, start.Sub(job.ScheduledAt).Milliseconds())))
 	}()
 	return next(ctx)
+}
+
+func classifyFailure(ctx context.Context, err error) (string, error) {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if _, ok := err.(*river.JobCancelError); ok {
+			return "cancelled", river.JobCancel(errFailed)
+		}
+		if ctx.Err() == context.Canceled && (err == context.Canceled || err == context.Cause(ctx)) {
+			return "interrupted", context.Canceled
+		}
+	}
+	return "failed", errFailed
 }

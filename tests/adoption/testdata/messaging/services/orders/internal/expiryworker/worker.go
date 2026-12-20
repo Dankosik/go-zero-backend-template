@@ -57,8 +57,10 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[expiry.DraftExpiryChec
 	err = tx.Commit(ctx)
 	commitReturned = true
 	if err != nil {
+		confirm, cancel := context.WithTimeout(context.WithoutCancel(ctx), 250*time.Millisecond)
+		defer cancel()
 		var confirmed bool
-		err = w.Pool.QueryRow(ctx, `SELECT EXISTS (
+		err = w.Pool.QueryRow(confirm, `SELECT EXISTS (
 			SELECT FROM app.river_job j, app.order_draft d
 			WHERE j.id=$1 AND j.state='completed' AND d.tenant_id=$2 AND d.draft_id=$3 AND d.revision >= $4
 		)`, job.ID, job.Args.TenantID, job.Args.DraftID, job.Args.Revision).Scan(&confirmed)

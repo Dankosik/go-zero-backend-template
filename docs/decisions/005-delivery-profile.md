@@ -10,6 +10,8 @@ Use one pgx transaction for the winning write, replay record and River InsertTx.
 
 A queue isolates worker capacity. Every maintenance leader in a schema must handle every outstanding kind and apply the same retention settings. Disable automatic removal of unresolved discarded and cancelled jobs. Limit admission before storage exhaustion. Require explicit repair or disposition. The [delivery register](../technology.md#jobs-and-delivery) specifies rescue, retention, poisoning, sequencing and redrive.
 
+Preserve River's distinction between an interrupted attempt, an explicit job cancellation and a failed attempt while removing worker error details. A worker that loses the commit response checks durable state under a separate bounded deadline. An interruption alone cannot establish that the transaction rolled back.
+
 Six conditions govern release. Retain unresolved obligations, qualify every maintenance leader, prove separate migrator/application/worker grants, verify replicated delivery and durable quarantine, meet River MPL distribution obligations and pass the full [failure matrix](../../tests/README.md). Passing the design review closes the provisional choice only.
 
 ## Alternatives and consequences

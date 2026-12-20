@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -198,10 +199,12 @@ func TestBrokerlessExpiryRecovery(t *testing.T) {
 		{"missing_successor", l.uncovered},
 		{"completion_rejected", l.rejected},
 		{"partial_registry", l.partial},
-		{"lost_completion_reply", l.lostCompletion},
+		{"lost_completion_reply", func(t *testing.T) { l.lostCompletion(t, false) }},
+		{"cancelled_completion_reply", func(t *testing.T) { l.lostCompletion(t, true) }},
 		{"leader_turnover_and_cleanup", l.turnover},
 		{"drain_and_overlap", l.drain},
 		{"forced_exit", l.forced},
+		{"job_cancel_redaction", l.jobCancelRedaction},
 		{"panic_redaction", l.panicRedaction},
 	} {
 		_, err := db.Exec(t.Context(), "TRUNCATE app.order_draft, app.river_job, app.river_leader CASCADE")
@@ -391,32 +394,41 @@ func (l *lab) unblock(t *testing.T) {
 	l.exec(t, `DROP TRIGGER hold_expiry ON app.order_draft; DROP FUNCTION app.hold_expiry()`)
 }
 
-func (l *lab) lostCompletion(t *testing.T) {
+func (l *lab) lostCompletion(t *testing.T, stopWorker bool) {
 	l.save(t, time.Now().Add(-time.Minute), true)
 	l.blockCommit(t)
 	gate := l.c.Gate(t, "orders_worker")
 	pool := workerPool(t, gate.Config)
 	worker := &expiryworker.Worker{Pool: pool}
 	returned := make(chan error, 1)
-	l.start(t, river.WorkFunc(func(ctx context.Context, job *river.Job[expiry.DraftExpiryCheck]) error {
+	stop := l.start(t, river.WorkFunc(func(ctx context.Context, job *river.Job[expiry.DraftExpiryCheck]) error {
 		err := worker.Work(ctx, job)
 		returned <- err
 		return err
 	}))
+	defer gate.Release()
 	l.await(t, waitingCommit)
 	gate.Hold()
 	l.unblock(t)
 	gate.Wait(t)
 	l.assert(t, `SELECT status='expired' AND revision=5 AND (SELECT state='completed' FROM app.river_job)
 		FROM app.order_draft`)
-	gate.Drop()
+	if stopWorker {
+		stop()
+		gate.Wait(t)
+		gate.Release()
+	} else {
+		gate.Drop()
+	}
 	select {
 	case err := <-returned:
-		if err == nil {
+		if stopWorker {
+			check(t, err)
+		} else if err == nil {
 			t.Fatal("completion reported without reply or a working connection for reconciliation")
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("worker never returned after dropped commit reply")
+		t.Fatal("worker never returned after lost commit reply")
 	}
 }
 
@@ -471,6 +483,7 @@ func (l *lab) turnover(t *testing.T) {
 
 func (l *lab) drain(t *testing.T) {
 	l.save(t, time.Now().Add(-time.Minute), true)
+	l.exec(t, "UPDATE app.river_job SET max_attempts=1")
 	started, cancelled := make(chan struct{}), make(chan struct{})
 	stop := l.start(t, river.WorkFunc(func(ctx context.Context, job *river.Job[expiry.DraftExpiryCheck]) error {
 		deadline, ok := ctx.Deadline()
@@ -501,7 +514,9 @@ func (l *lab) drain(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("worker never received cancellation")
 	}
-	l.await(t, `SELECT count(*)=2 AND max(attempt)=2 AND min(attempt)=1 FROM app.river_job WHERE state='completed'`)
+	l.await(t, `SELECT count(*)=2 FROM app.river_job WHERE finalized_at IS NOT NULL`)
+	l.assert(t, `SELECT bool_and(state='completed' AND attempt=1 AND coalesce(cardinality(errors),0)=0)
+		AND max(cardinality(attempted_by))=2 FROM app.river_job`)
 	l.assert(t, `SELECT count(*)=2 FROM app.order_draft WHERE status='expired' AND revision=5`)
 }
 
@@ -516,6 +531,16 @@ func (l *lab) forced(t *testing.T) {
 		t.Fatalf("worker failed to report the drain timeout: %v", err)
 	}
 	l.assert(t, `SELECT state='running' AND attempt=1 AND (SELECT status='draft' FROM app.order_draft) FROM app.river_job`)
+}
+
+func (l *lab) jobCancelRedaction(t *testing.T) {
+	l.save(t, time.Now().Add(-time.Minute), true)
+	l.start(t, river.WorkFunc(func(context.Context, *river.Job[expiry.DraftExpiryCheck]) error {
+		return fmt.Errorf("EXPIRY_SECRET_MARKER: %w", river.JobCancel(errors.New("EXPIRY_SECRET_MARKER")))
+	}))
+	l.await(t, `SELECT coalesce(cardinality(errors),0)>0 FROM app.river_job`)
+	l.assert(t, `SELECT state='cancelled' AND attempt=1 AND errors::text NOT LIKE '%EXPIRY_SECRET_MARKER%'
+		FROM app.river_job`)
 }
 
 func (l *lab) panicRedaction(t *testing.T) {
