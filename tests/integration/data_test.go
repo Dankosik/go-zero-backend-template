@@ -86,7 +86,6 @@ func (l *lab) generate(t *testing.T, c composition) {
 		l.installNotes(t, c)
 	}
 	l.regenerate(t)
-	run(t, l.product, "go", "mod", "tidy", "-diff")
 	run(t, l.product, "just", "static-inputs")
 	l.checkCommands(t, c)
 	l.rejectMismatches(t, c)

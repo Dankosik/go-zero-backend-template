@@ -112,21 +112,21 @@ func (l *lab) serviceFiles(t *testing.T) map[string][32]byte {
 	return files
 }
 
+func (l *lab) edit(t *testing.T, file, before, after string) {
+	t.Helper()
+	path := l.product + "/" + file
+	s := string(read(t, path))
+	if strings.Count(s, before) != 1 {
+		t.Fatalf("expected a single application edit in %s", file)
+	}
+	write(t, path, []byte(strings.Replace(s, before, after, 1)))
+}
+
 func (l *lab) regenerate(t *testing.T) {
 	t.Helper()
-	file := l.product + "/services/solo/internal/logic/doublelogic.go"
-	body := string(read(t, file))
-	if strings.Count(body, "req.Value == nil") != 1 {
-		t.Fatal("Double input guard missing")
-	}
-	write(t, file, []byte(strings.Replace(body, "req.Value == nil", "req.Value == nil || *req.Value > 1000", 1)))
-	smoke := l.product + "/services/solo/smoke/solo/smoke_test.go"
+	l.edit(t, "services/solo/internal/logic/doublelogic.go", "req.Value == nil", "req.Value == nil || *req.Value > 1000")
 	const list = "healthy := []probe.Post{"
-	input := string(read(t, smoke))
-	if strings.Count(input, list) != 1 {
-		t.Fatal("missing service-owned smoke cases")
-	}
-	write(t, smoke, []byte(strings.Replace(input, list, list+"\n\t\t{Body: `{\"value\":1001}`, Status: 400, Want: \"invalid_request\"},", 1)))
+	l.edit(t, "services/solo/smoke/solo/smoke_test.go", list, list+"\n\t\t{Body: `{\"value\":1001}`, Status: 400, Want: \"invalid_request\"},")
 	before := l.serviceFiles(t)
 	for range 2 {
 		run(t, l.product, "just", "generate")
