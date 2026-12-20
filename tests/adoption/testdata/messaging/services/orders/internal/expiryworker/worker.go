@@ -36,9 +36,13 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[expiry.DraftExpiryChec
 	defer span.End()
 	tx, err := w.Pool.Begin(ctx)
 	if err != nil {
-		return errFailure
+		return preCommitError(ctx, err, errFailure)
 	}
+	commitReturned := false
 	defer func() {
+		if commitReturned {
+			return
+		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
 		defer cancel()
 		_ = tx.Rollback(cleanup)
@@ -48,11 +52,15 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[expiry.DraftExpiryChec
 	}
 	done, err := river.JobCompleteTx[*riverpgxv5.Driver](ctx, tx, job)
 	if err != nil || done.State != rivertype.JobStateCompleted {
-		return errFailure
+		return preCommitError(ctx, err, errFailure)
 	}
-	if err := tx.Commit(ctx); err != nil {
+	err = tx.Commit(ctx)
+	commitReturned = true
+	if err != nil {
+		confirm, cancel := context.WithTimeout(context.WithoutCancel(ctx), 250*time.Millisecond)
+		defer cancel()
 		var confirmed bool
-		err = w.Pool.QueryRow(ctx, `SELECT EXISTS (
+		err = w.Pool.QueryRow(confirm, `SELECT EXISTS (
 			SELECT FROM app.river_job j, app.order_draft d
 			WHERE j.id=$1 AND j.state='completed' AND d.tenant_id=$2 AND d.draft_id=$3 AND d.revision >= $4
 		)`, job.ID, job.Args.TenantID, job.Args.DraftID, job.Args.Revision).Scan(&confirmed)
@@ -63,6 +71,13 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[expiry.DraftExpiryChec
 	return nil
 }
 
+func preCommitError(ctx context.Context, err, fallback error) error {
+	if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	return fallback
+}
+
 func expire(ctx context.Context, tx pgx.Tx, check expiry.DraftExpiryCheck) error {
 	if check.Revision < 1 {
 		return errReconcile
@@ -71,7 +86,7 @@ func expire(ctx context.Context, tx pgx.Tx, check expiry.DraftExpiryCheck) error
 		WHERE tenant_id=$1 AND draft_id=$2 AND revision=$3 AND status='draft' AND expires_at <= now()`,
 		check.TenantID, check.DraftID, check.Revision)
 	if err != nil {
-		return errFailure
+		return preCommitError(ctx, err, errFailure)
 	}
 	if tag.RowsAffected() == 1 {
 		return nil
@@ -83,7 +98,7 @@ func expire(ctx context.Context, tx pgx.Tx, check expiry.DraftExpiryCheck) error
 		WHERE tenant_id=$1 AND draft_id=$2 FOR UPDATE`, check.TenantID, check.DraftID).
 		Scan(&status, &revision, &deadline)
 	if err != nil || revision < check.Revision {
-		return errReconcile
+		return preCommitError(ctx, err, errReconcile)
 	}
 	switch status {
 	case "cancelled", "expired":
@@ -95,10 +110,14 @@ func expire(ctx context.Context, tx pgx.Tx, check expiry.DraftExpiryCheck) error
 		check.Revision = revision
 		var covered bool
 		err = tx.QueryRow(ctx, `SELECT EXISTS (
-			SELECT FROM app.river_job WHERE queue='default' AND kind=$1 AND args=$2::jsonb
+			SELECT FROM app.river_job WHERE queue='default' AND kind=$1
+				AND args @> $2::jsonb AND args=$2::jsonb
 				AND state IN ('scheduled','available','running','retryable')
 		)`, check.Kind(), check).Scan(&covered)
-		if err == nil && covered {
+		if err != nil {
+			return preCommitError(ctx, err, errReconcile)
+		}
+		if covered {
 			return nil
 		}
 	}

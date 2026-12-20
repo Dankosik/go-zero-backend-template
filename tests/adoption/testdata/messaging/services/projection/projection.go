@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/google/uuid"
@@ -77,6 +78,16 @@ func New(pool *pgxpool.Pool) (*Store, error) {
 	return &Store{pool: pool, inserter: client}, nil
 }
 
+func retainedDelivery(raw []byte, logical string) (inbox.Delivery, bool) {
+	var d inbox.Delivery
+	if json.Unmarshal(raw, &d) != nil || logical == "" || d.LogicalConsumer != logical ||
+		d.Stream != drafted.Destination || d.Generation == "" || d.Sequence == 0 || d.Sequence > math.MaxInt64 ||
+		d.Message.Data == nil {
+		return inbox.Delivery{}, false
+	}
+	return d, true
+}
+
 func (s *Store) Apply(ctx context.Context, tx pgx.Tx, d inbox.Delivery) error {
 	id, payload, err := decode(d)
 	if err != nil {
@@ -89,15 +100,20 @@ func (s *Store) Apply(ctx context.Context, tx pgx.Tx, d inbox.Delivery) error {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		var original inbox.Delivery
+		var raw []byte
 		var status string
 		err := tx.QueryRow(ctx, `SELECT delivery, status FROM app.projection_changes
-			WHERE logical_consumer=$1 AND event_id=$2 FOR UPDATE`, d.LogicalConsumer, id.ID).Scan(&original, &status)
+			WHERE logical_consumer=$1 AND event_id=$2 AND entity=$3 AND revision=$4 FOR UPDATE`,
+			d.LogicalConsumer, id.ID, id.Entity, id.Revision).Scan(&raw, &status)
 		if errors.Is(err, pgx.ErrNoRows) || status == "conflict" {
 			return inbox.ErrConflict
 		}
 		if err != nil {
 			return err
+		}
+		original, ok := retainedDelivery(raw, d.LogicalConsumer)
+		if !ok {
+			return inbox.ErrConflict
 		}
 		saved, _, err := decode(original)
 		if err != nil || saved != id {
@@ -195,24 +211,31 @@ func (s *Store) Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, e
 	}
 	var continuation string
 	var binding, args []byte
-	err = tx.QueryRow(ctx, `SELECT c.continuation_id::text, c.publication_binding, j.args
+	var jobMatches *bool
+	err = tx.QueryRow(ctx, `SELECT c.continuation_id::text, c.publication_binding, j.args, j.kind=$5 AND j.queue=$6
 		FROM app.projection_changes c JOIN app.projection p USING (logical_consumer, entity)
-		JOIN app.river_job j ON j.id=c.publication_job_id
+		LEFT JOIN app.river_job j ON j.id=c.publication_job_id
 		WHERE c.logical_consumer=$1 AND c.event_id=$2 AND c.entity=$3 AND c.revision=$4
-		AND c.status='applied' AND j.kind=$5 AND j.queue=$6 AND p.product_id=$7
+		AND c.status='applied' AND p.product_id=$7
 		AND (p.revision>c.revision OR (p.revision=c.revision AND p.quantity=$8))`,
 		d.LogicalConsumer, id.ID, id.Entity, id.Revision, outbox.Kind, outbox.Queue,
 		payload.ProductId, payload.GetQuantity()).
-		Scan(&continuation, &binding, &args)
+		Scan(&continuation, &binding, &args, &jobMatches)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, inbox.ErrConflict
 	}
 	if err != nil {
 		return false, err
 	}
+	if jobMatches == nil {
+		return false, inbox.ErrUncertain
+	}
+	if !*jobMatches {
+		return false, inbox.ErrConflict
+	}
 	var pub outbox.PublishEventV1
 	if json.Unmarshal(args, &pub) != nil {
-		return false, outbox.ErrInvalid
+		return false, inbox.ErrConflict
 	}
 	digest := pub.Binding()
 	if continuation != pub.EventID || !bytes.Equal(binding, digest[:]) {

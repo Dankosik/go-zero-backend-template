@@ -17,6 +17,7 @@ func TestProjectUsesOnlyCommittedProductFiles(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "source")
 	const policy = "dev/policy/exceptions.json"
+	const blob = "committed\n\x00\xff\ncontent without final newline"
 	tools, err := os.ReadFile("../tools/go.mod")
 	if err != nil {
 		t.Fatal(err)
@@ -25,7 +26,7 @@ func TestProjectUsesOnlyCommittedProductFiles(t *testing.T) {
 		"go.mod":                            {Data: []byte("module source.invalid/base\n\ngo 1.27.5\n")},
 		"dev/tools/go.mod":                  {Data: tools},
 		"dev/policy/mode":                   {Data: []byte("template\n")},
-		"dev/templates/product.md":          {Data: []byte("committed")},
+		"dev/templates/product.md":          {Data: []byte(blob)},
 		"dev/templates/product-security.md": {Data: []byte("private reporting")},
 		policy:                              {Data: []byte(`[{"owner":"template","id":"EXAMPLE-1"}]`)},
 		"dev/templates/product-generator.go.tmpl": {Data: []byte("package main\n")},
@@ -68,6 +69,7 @@ import (
 	git("config", "user.email", "test@invalid")
 	git("add", "--all")
 	git("commit", "-qm", "source")
+	git("replace", "HEAD:dev/templates/product.md", "HEAD:dev/templates/product-security.md")
 	if err := os.WriteFile("dev/templates/product.md", []byte("changed"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +82,7 @@ import (
 		t.Fatal(err)
 	}
 	for name, want := range map[string]string{
-		"README.md":                 "committed",
+		"README.md":                 blob,
 		"SECURITY.md":               "private reporting",
 		"dev/policy/mode":           "product\n",
 		policy:                      "[]\n",

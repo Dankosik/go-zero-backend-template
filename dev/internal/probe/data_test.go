@@ -40,9 +40,6 @@ func (g *group) dependency(t *testing.T, user, entrypoint string, options []stri
 	create = append(create, image)
 	create = append(create, args...)
 	id := createContainer(t, 2*time.Minute, create)
-	if !validDigest.MatchString("sha256:" + id) {
-		t.Fatal("failed to create disposable data dependency")
-	}
 	g.storeIDs = append(g.storeIDs, id)
 	var c struct {
 		Config     struct{ User, Image string }
@@ -83,11 +80,8 @@ func (p *process) secret(t *testing.T, dest, source string) {
 
 func (g group) provision(t *testing.T, pg, root, owner string, commands []*process) {
 	t.Helper()
-	policy, data, err := profile.LoadDatabase(owner)
+	policy, err := profile.EffectiveDatabase(owner)
 	require(t, err)
-	if data == nil {
-		policy.Roles = []string{"app"}
-	}
 	probe.PSQL(t, pg, "postgres", string(read(t, "deploy/postgres.sql")), "-v", "owner="+owner, "-v", "roles="+strings.Join(policy.Roles, ","))
 	for _, role := range append(policy.Roles, "migrator") {
 		login := owner + "_" + role
@@ -156,9 +150,6 @@ func runJob(t *testing.T, budget time.Duration, args []string) []byte {
 	ctx, cancel := context.WithTimeout(t.Context(), budget)
 	defer cancel()
 	id := createContainer(t, budget, args)
-	if !validDigest.MatchString("sha256:" + id) {
-		t.Fatal("expected a full job container ID")
-	}
 	defer docker(t, "rm", "-fv", id)
 	out, err := exec.CommandContext(ctx, "docker", "start", "--attach", id).CombinedOutput()
 	require(t, err)

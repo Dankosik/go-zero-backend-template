@@ -166,7 +166,7 @@ func (l *lab) finalDelivery(t *testing.T, addr string, sub jetstream.Consumer, s
 func TestMessagingShutdown(t *testing.T) {
 	l := newLab(t)
 	l.partialStartup(t)
-	addr := l.startOrders(t, l.pg.Config("orders_app"), nil)
+	addr, _ := l.startOrders(t, l.pg.Config("orders_app"), nil)
 	stream, err := l.connect(t, broker.Recovery).JS.Stream(t.Context(), "ORDERS")
 	check(t, err)
 	sub, err := l.connect(t, broker.Subscriber).JS.Consumer(t.Context(), "ORDERS", auditDurable)

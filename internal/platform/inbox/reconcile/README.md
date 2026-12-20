@@ -38,14 +38,16 @@ The worker can open a range. Only the owner can close it. Consult producer recor
 
 ## Coverage and failure boundaries
 
-The small-history implementation supports one exact subject and a bounded Limits stream. It inspects retained maximum-delivery advisories using exact sequence reads. If advisory access fails, it still attempts the independent scan. The scan walks the entire retained filter up to the captured LastSeq. The ACK floor and pending counters play no part. Broker requests run outside database transactions. A short transaction compares immutable receipt data and quarantine evidence before capture. The Audit fixture has no parked business revisions.
+The small-history implementation supports one exact subject and a bounded Limits stream. It inspects retained maximum-delivery advisories using exact sequence reads. If advisory access fails, it still attempts the independent scan. The scan walks the entire retained filter up to the captured LastSeq. The ACK floor and pending counters play no part. The Audit fixture has no parked business revisions.
 
-The final read checks FirstSeq, deleted positions and stream creation time. The coverage transaction preserves previously pending positions that became unavailable, excludes proven decisions and records unverified intervals. It rejects a competing completion based on older coverage. Retry an interrupted scan under the same registration.
+The scan reads receipts and quarantine copies without opening a transaction for each delivery. Before capturing an unresolved message it checks the stream generation again, then rechecks both stores inside the write transaction. A late commit can therefore prevent a redundant capture. Broker requests run outside database transactions. A pass that needs many captures performs additional reads. Include this case when measuring the recovery budget.
+
+The final read checks FirstSeq, deleted positions and stream creation time. Its MaxAge determines the earliest pending expiry. If that retention period no longer covers the processing window, the pass fails without advancing coverage. The coverage transaction preserves previously pending positions that became unavailable, excludes proven decisions and records unverified intervals. It rejects a competing completion based on older coverage. Retry an interrupted scan under the same registration.
 
 Stream recreation or sequence regression invalidates prior coverage. Fence stale writers, reconcile both histories and register a new operator-assigned generation. Restored messages can predate the recreated stream. The scan checks those originals under the new registration and treats earlier advisories as unverified. After a divergent restore the operator must change the generation even if the automatic checks cannot detect a change. See [independent restore](../../../../docs/architecture/messaging/recovery.md#restore-independently-backed-up-stores).
 
-Run the two [recovery tests](../../../../tests/resilience/reconcile_test.go) with Docker and the pinned NATS tools on PATH.
+Run the [recovery tests](../../../../tests/resilience/reconcile_test.go) with Docker and the pinned NATS tools on PATH.
 
 ```sh
-go test -count=1 -race -tags messaging -run '^TestReconcile(LostFinalDelivery|UnverifiedHistory)$' ./tests/resilience
+go test -count=1 -race -tags messaging -run '^TestReconcile' ./tests/resilience
 ```

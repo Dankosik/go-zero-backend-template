@@ -9,32 +9,36 @@ import (
 	"unicode/utf8"
 )
 
-func attributes(header map[string][]string) (map[string]string, error) {
+func attributes(header map[string][]string) (map[string]string, string, error) {
 	h := make(map[string]string, len(header))
+	var timeRaw string
 	for name, values := range header {
 		if name == "" || !printable(name) || strings.ContainsAny(name, " :") || len(values) != 1 || !printable(values[0]) {
-			return nil, ErrInvalid
+			return nil, "", ErrInvalid
 		}
 		key := strings.ToLower(name)
 		if _, exists := h[key]; exists {
-			return nil, ErrInvalid
+			return nil, "", ErrInvalid
 		}
 		value := values[0]
+		if key == "ce-time" {
+			timeRaw = value
+		}
 		switch key {
 		case "ce-specversion", "ce-id", "ce-source", "ce-type", "ce-subject", "ce-time", "ce-dataschema",
 			"ce-datacontenttype", "ce-entityrevision", "ce-causationid":
 			decoded, err := decodeAttribute(value)
 			if err != nil {
-				return nil, err
+				return nil, "", err
 			}
 			value = decoded
 		case "content-type":
 			if !strings.EqualFold(value, contentType) {
-				return nil, ErrUnsupported
+				return nil, "", ErrUnsupported
 			}
 		default:
 			if strings.HasPrefix(key, "ce-") {
-				return nil, ErrUnsupported
+				return nil, "", ErrUnsupported
 			}
 		}
 		h[key] = value
@@ -42,10 +46,10 @@ func attributes(header map[string][]string) (map[string]string, error) {
 	for _, key := range []string{"ce-specversion", "ce-id", "ce-source", "ce-type", "ce-subject", "ce-time",
 		"ce-dataschema", "ce-datacontenttype", "nats-msg-id"} {
 		if h[key] == "" {
-			return nil, ErrInvalid
+			return nil, "", ErrInvalid
 		}
 	}
-	return h, nil
+	return h, timeRaw, nil
 }
 
 func printable(s string) bool {
@@ -57,12 +61,34 @@ func printable(s string) bool {
 	return true
 }
 
+func validAttribute(s string) bool {
+	return s != "" && validAttributeText(s)
+}
+
+func validAttributeText(s string) bool {
+	return utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) == -1
+}
+
+func needsEscape(b byte) bool {
+	return b < '!' || b > '~' || b == '"' || b == '%'
+}
+
 func encodeAttribute(s string) string {
 	const hex = "0123456789ABCDEF"
+	escapes := 0
+	for i := 0; i < len(s); i++ {
+		if needsEscape(s[i]) {
+			escapes++
+		}
+	}
+	if escapes == 0 {
+		return s
+	}
 	var encoded strings.Builder
+	encoded.Grow(len(s) + 2*escapes)
 	for i := 0; i < len(s); i++ {
 		b := s[i]
-		if b < '!' || b > '~' || b == '"' || b == '%' {
+		if needsEscape(b) {
 			encoded.WriteByte('%')
 			encoded.WriteByte(hex[b>>4])
 			encoded.WriteByte(hex[b&15])
@@ -74,9 +100,6 @@ func encodeAttribute(s string) string {
 }
 
 func decodeAttribute(s string) (string, error) {
-	if !printable(s) {
-		return "", ErrInvalid
-	}
 	if strings.HasPrefix(s, `"`) {
 		if len(s) < 2 || s[len(s)-1] != '"' {
 			return "", ErrInvalid
@@ -99,7 +122,7 @@ func decodeAttribute(s string) (string, error) {
 		return "", ErrInvalid
 	}
 	value, err := url.PathUnescape(s)
-	if err != nil || !utf8.ValidString(value) || strings.IndexFunc(value, unicode.IsControl) != -1 {
+	if err != nil || !validAttributeText(value) {
 		return "", ErrInvalid
 	}
 	return value, nil

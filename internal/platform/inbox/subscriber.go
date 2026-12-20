@@ -3,6 +3,7 @@ package inbox
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"time"
 
 	"example.com/backend/internal/platform/event"
@@ -11,7 +12,10 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 )
 
-const HandlerBudget = 2 * time.Second
+const (
+	HandlerBudget = 2 * time.Second
+	ackReserve    = 500 * time.Millisecond
+)
 
 func Run(ctx context.Context, consumer js.Consumer, logicalConsumer, generation string, handle func(context.Context, Delivery) error) error {
 	info := consumer.CachedInfo()
@@ -52,17 +56,29 @@ func Run(ctx context.Context, consumer js.Consumer, logicalConsumer, generation 
 		if ctx.Err() != nil {
 			return nil
 		}
-		if err := consume(ctx, msg, d, md.NumDelivered > 1, handle); err != nil {
+		if err := consume(ctx, msg, d, &info.Config, md.NumDelivered, handle); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func consume(parent context.Context, msg js.Msg, d Delivery, retry bool, handle func(context.Context, Delivery) error) (failure error) {
+func retryDelay(cfg *js.ConsumerConfig, attempt uint64) time.Duration {
+	delay := cfg.AckWait
+	if n := len(cfg.BackOff); n != 0 {
+		delay = cfg.BackOff[min(attempt, uint64(n))-1]
+	}
+	if delay <= HandlerBudget {
+		return HandlerBudget
+	}
+	return delay - rand.N(min(delay/10, delay-HandlerBudget))
+}
+
+func consume(parent context.Context, msg js.Msg, d Delivery, cfg *js.ConsumerConfig, attempt uint64, handle func(context.Context, Delivery) error) (failure error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), HandlerBudget)
 	defer cancel()
-	ctx, span := event.StartAttempt(ctx, "inbox.receive", d.Message.Traceparent(), retry)
+	retry := attempt > 1
+	ctx, span := d.Message.StartAttempt(ctx, "inbox.receive", retry)
 	defer span.End()
 	defer func() {
 		if recover() != nil {
@@ -74,7 +90,7 @@ func consume(parent context.Context, msg js.Msg, d Delivery, retry bool, handle 
 	if retry {
 		logger.Info("inbox_redelivery")
 	}
-	work, stop := context.WithTimeout(ctx, HandlerBudget-500*time.Millisecond)
+	work, stop := context.WithTimeout(ctx, HandlerBudget-ackReserve)
 	defer stop()
 	err := handle(work, d)
 	switch {
@@ -93,7 +109,7 @@ func consume(parent context.Context, msg js.Msg, d Delivery, retry bool, handle 
 	case errors.Is(err, ErrUncertain):
 		logger.Error("inbox_uncertain")
 	default:
-		if msg.NakWithDelay(time.Second) != nil {
+		if msg.NakWithDelay(retryDelay(cfg, attempt)) != nil {
 			logger.Error("inbox_retry_uncertain")
 			return nil
 		}

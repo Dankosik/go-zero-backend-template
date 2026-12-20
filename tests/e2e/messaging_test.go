@@ -79,8 +79,8 @@ func (l *lab) offlineDraft(t *testing.T) outbox.PublishEventV1 {
 	ctx := t.Context()
 	db := l.admin(t, "orders")
 	gate := l.pg.Gate(t, "orders_app")
-	first := l.startOrders(t, gate.Config, nil)
-	other := l.startOrders(t, l.pg.Config("orders_app"), nil)
+	first, _ := l.startOrders(t, gate.Config, nil)
+	other, _ := l.startOrders(t, l.pg.Config("orders_app"), nil)
 	missing := probe.Send(ctx, "http://"+first+"/missing?secret="+probe.Marker, "", "", 4096)
 	if missing.Err != nil || missing.Status != 404 {
 		t.Fatal("expected sanitized 404 response")

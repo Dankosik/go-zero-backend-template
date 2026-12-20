@@ -9,6 +9,13 @@ import (
 
 var ErrDenied = errors.New("recovery_denied")
 
+const (
+	ActionInspect   = "inspect"
+	ActionRedrive   = "redrive"
+	ActionReconcile = "reconcile"
+	ActionDiscard   = "discard"
+)
+
 type Approval struct {
 	ID         string
 	Actor      string
@@ -27,19 +34,19 @@ func (a Approval) Validate() error {
 		return ErrDenied
 	}
 	switch a.Action {
-	case "inspect":
+	case ActionInspect:
 		if a.Budget == 0 && a.AttemptID == "" && a.Dependents == "" {
 			return nil
 		}
-	case "redrive":
+	case ActionRedrive:
 		if a.Budget > 0 && a.AttemptID == "" && a.Dependents == "" {
 			return nil
 		}
-	case "reconcile":
+	case ActionReconcile:
 		if a.Budget == 0 && validID(a.AttemptID) && a.Dependents == "" {
 			return nil
 		}
-	case "discard":
+	case ActionDiscard:
 		if a.Budget == 0 && a.AttemptID == "" && strings.TrimSpace(a.Dependents) != "" {
 			return nil
 		}

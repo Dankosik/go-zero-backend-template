@@ -76,7 +76,11 @@ func run(ctx context.Context,file string{{if .Reconcile}},register bool,start ui
  pool,err:=postgres.NewWorkerPool(startup,"{{.Name}}",c.Postgres)
  if err!=nil{return err}
  defer pool.Close()
+ {{if and (.Has "inbox") (not .Reconcile)}}
+ if err:=inbox.CheckPermissions(startup,pool);err!=nil{return err}
+ {{else}}
  if err:=pool.Ping(startup);err!=nil{return err}
+ {{end}}
  {{if or (.Has "outbox") (.Has "inbox")}}
  client,err:=jetstream.Open(startup,c.JetStream)
  if err!=nil{return err}

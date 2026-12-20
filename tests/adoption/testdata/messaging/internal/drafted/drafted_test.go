@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"example.com/backend/internal/platform/event"
+	"example.com/backend/internal/platform/outbox"
 	"example.com/backend/tests/adoption/testdata/messaging/internal/drafted"
 	v1 "example.com/backend/tests/adoption/testdata/messaging/internal/gen/events/orders/v1"
 
@@ -37,6 +38,13 @@ func TestOrderDrafted(t *testing.T) {
 	}
 	if _, got, err := drafted.Decode(message); err != nil || !proto.Equal(got, snapshot()) {
 		t.Fatalf("explicit zero amount %v, error %v", got, err)
+	}
+	pub, err := outbox.New(drafted.Destination, message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := drafted.DecodePublication(pub); err != nil || !proto.Equal(got, snapshot()) {
+		t.Fatalf("publication yielded %v, error %v", got, err)
 	}
 	for name, mutate := range map[string]func(*v1.OrderDrafted){
 		"missing draft":        func(p *v1.OrderDrafted) { p.DraftId = "" },
@@ -77,6 +85,13 @@ func TestOrderDrafted(t *testing.T) {
 		mutate(&m)
 		if _, _, err := drafted.Decode(m); !errors.Is(err, event.ErrInvalid) {
 			t.Errorf("reader accepted %s, error %v", name, err)
+		}
+		pub, err := outbox.New(drafted.Destination, m)
+		if err != nil {
+			t.Fatalf("publication fixture %s returned %v", name, err)
+		}
+		if _, err := drafted.DecodePublication(pub); err == nil {
+			t.Errorf("publication reader accepted %s", name)
 		}
 	}
 }

@@ -98,9 +98,9 @@ func TestAuditDelivery(t *testing.T) {
 	gate, blocked := throughGate(t, cluster)
 	completed := make(chan error, 1)
 	go func() { completed <- once(ctx, sub, blocked, nil) }()
-	awaitWaiter(t, admin, "advisory")
-	if time.Since(start) < 800*time.Millisecond {
-		t.Fatal("transient failure redelivered immediately")
+	awaitWaiter(t, admin, "advisory", sub.CachedInfo().Config.AckWait+inbox.HandlerBudget)
+	if elapsed := time.Since(start); elapsed < inbox.HandlerBudget {
+		t.Fatalf("transient failure retried after %s, before the handler budget", elapsed)
 	}
 	expectSQL(t, admin, `SELECT NOT EXISTS(SELECT FROM app.inbox_quarantine)`)
 	gate.Hold()

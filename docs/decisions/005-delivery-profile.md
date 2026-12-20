@@ -10,9 +10,15 @@ Use one pgx transaction for the winning write, replay record and River InsertTx.
 
 A queue isolates worker capacity. Every maintenance leader in a schema must handle every outstanding kind and apply the same retention settings. Disable automatic removal of unresolved discarded and cancelled jobs. Limit admission before storage exhaustion. Require explicit repair or disposition. The [delivery register](../technology.md#jobs-and-delivery) specifies rescue, retention, poisoning, sequencing and redrive.
 
+Check relay wiring before admitting any jobs. A retry of an exhausted publication requires the original inspection result for the locked publication. Reinspect after a restart. For transient subscriber failures, derive the negative acknowledgement delay from the durable delivery schedule with bounded jitter. An uncertain commit remains eligible for broker timeout redelivery.
+
+Preserve River's distinction between an interrupted attempt, an explicit job cancellation and a failed attempt while removing worker error details. A worker that loses the commit response checks durable state under a separate bounded deadline. An interruption alone cannot establish that the transaction rolled back.
+
 Six conditions govern release. Retain unresolved obligations, qualify every maintenance leader, prove separate migrator/application/worker grants, verify replicated delivery and durable quarantine, meet River MPL distribution obligations and pass the full [failure matrix](../../tests/README.md). Passing the design review closes the provisional choice only.
 
 ## Alternatives and consequences
+
+An operator can close a recovered transition only with matching evidence for its required continuation. If cleanup removed the River job, keep the case unresolved until the owner can establish the outcome. A retained mismatch is a conflict. An unavailable database or a failed lock requires a separate diagnosis before another repair attempt.
 
 The [Transactional Outbox study](../patterns/research/transactional-outbox.md) compares polling and log-based relays under the same outage and explains why a relay can resend an event the broker already accepted.
 

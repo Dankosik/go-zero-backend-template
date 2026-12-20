@@ -28,15 +28,21 @@ func (inv inventory) imageTargets(args []string) ([]target, error) {
 			return nil, err
 		}
 		ids := map[string]bool{}
-		owner, _, _ := strings.Cut(app.ID, "/")
-		shared := app.Postgres && os.Getenv("SMOKE_ACTION") == "smoke"
-		for _, t := range inv.Targets {
-			if t.ID == app.ID || shared && t.Postgres && strings.HasPrefix(t.ID, owner+"/") {
-				ids[t.ID] = true
-				for _, peer := range t.Peers {
-					ids[peer] = true
+		add := func(t target) {
+			ids[t.ID] = true
+			for _, peer := range t.Peers {
+				ids[peer] = true
+			}
+		}
+		if app.Postgres && os.Getenv("SMOKE_ACTION") == "smoke" {
+			owner, _, _ := strings.Cut(app.ID, "/")
+			for _, t := range inv.Targets {
+				if t.ID == app.ID || t.Postgres && strings.HasPrefix(t.ID, owner+"/") {
+					add(t)
 				}
 			}
+		} else {
+			add(app)
 		}
 		var group []target
 		for _, t := range inv.Targets {

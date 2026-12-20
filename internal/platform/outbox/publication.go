@@ -43,10 +43,13 @@ func New(destination string, msg event.Message) (PublishEventV1, error) {
 		return PublishEventV1{}, ErrInvalid
 	}
 	headers := make(map[string][]string, len(msg.Header))
+	var traceparent string
 	for key, values := range msg.Header {
-		if !strings.EqualFold(key, "traceparent") {
-			headers[key] = slices.Clone(values)
+		if key == "traceparent" {
+			traceparent = values[0]
+			continue
 		}
+		headers[key] = slices.Clone(values)
 	}
 	return PublishEventV1{
 		EnvelopeVersion:     1,
@@ -56,7 +59,7 @@ func New(destination string, msg event.Message) (PublishEventV1, error) {
 		ImmutableAttributes: headers,
 		PayloadBase64:       base64.StdEncoding.EncodeToString(msg.Data),
 		PayloadSHA256:       id.SHA256,
-		ApprovedTraceparent: msg.Traceparent(),
+		ApprovedTraceparent: traceparent,
 	}, nil
 }
 
@@ -81,33 +84,45 @@ func (pub PublishEventV1) Binding() [32]byte {
 }
 
 func (pub PublishEventV1) Message() (event.Message, error) {
+	msg, _, err := pub.message(event.Parse, true)
+	return msg, err
+}
+
+func (pub PublishEventV1) BoundMessage(binding event.Binding) (event.Message, event.Identity, error) {
+	return pub.message(binding.Parse, true)
+}
+
+func (pub PublishEventV1) message(parse func(event.Message) (event.Identity, error), cloneHeaders bool) (event.Message, event.Identity, error) {
 	if pub.EnvelopeVersion != 1 || !validDestination(pub.Destination) {
-		return event.Message{}, ErrInvalid
+		return event.Message{}, event.Identity{}, ErrInvalid
 	}
 	data, err := base64.StdEncoding.Strict().DecodeString(pub.PayloadBase64)
 	if err != nil || strings.ContainsAny(pub.PayloadBase64, "\r\n") {
-		return event.Message{}, ErrInvalid
+		return event.Message{}, event.Identity{}, ErrInvalid
 	}
 	headers := make(map[string][]string, len(pub.ImmutableAttributes)+1)
 	for key, values := range pub.ImmutableAttributes {
 		if strings.EqualFold(key, "traceparent") {
-			return event.Message{}, ErrInvalid
+			return event.Message{}, event.Identity{}, ErrInvalid
 		}
-		headers[key] = slices.Clone(values)
+		if cloneHeaders {
+			values = slices.Clone(values)
+		}
+		headers[key] = values
 	}
 	if pub.ApprovedTraceparent != "" {
 		headers["traceparent"] = []string{pub.ApprovedTraceparent}
 	}
 	msg := event.Message{Subject: pub.Subject, Header: headers, Data: data}
-	id, err := event.Parse(msg)
+	id, err := parse(msg)
 	if err != nil || id.ID != pub.EventID || id.SHA256 != pub.PayloadSHA256 || !producerHeaders(headers, id.ID) {
-		return event.Message{}, ErrInvalid
+		return event.Message{}, event.Identity{}, ErrInvalid
 	}
-	return msg, nil
+	return msg, id, nil
 }
 
 func Enqueue(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], pub PublishEventV1) (int64, error) {
-	if _, err := pub.Message(); err != nil {
+	if _, _, err := pub.message(event.Parse, false); err != nil {
 		return 0, err
 	}
 	result, err := client.InsertTx(ctx, tx, pub, &river.InsertOpts{Queue: Queue})

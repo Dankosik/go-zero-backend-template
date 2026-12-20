@@ -8,21 +8,22 @@ import (
 	"io"
 	"maps"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
+
+	"example.com/backend/dev/internal/profile"
 )
 
 type platform struct {
-	os, arch, cgo, output string
+	profile.GoTarget
+	output string
 }
 
 var (
-	native = platform{runtime.GOOS, runtime.GOARCH, "", "out/bin"}
-	linux  = platform{"linux", "amd64", "0", "out/linux"}
+	native = platform{profile.NativeGo(), "out/bin"}
+	linux  = platform{profile.LinuxAMD64(), "out/linux"}
 )
 
 func imagePlatform(name string) (platform, error) {
@@ -30,20 +31,11 @@ func imagePlatform(name string) (platform, error) {
 	switch name {
 	case "linux/amd64":
 	case "linux/arm64":
-		p.arch = "arm64"
+		p.Arch = "arm64"
 	default:
 		return platform{}, fmt.Errorf("unsupported image platform %q", name)
 	}
 	return p, nil
-}
-
-func (p platform) goCommand(args ...string) *exec.Cmd {
-	cmd := exec.Command("go", args...)
-	cmd.Stderr = os.Stderr
-	cmd.Env = append(os.Environ(),
-		"GOWORK=off", "GOENV=off", "GOTOOLCHAIN=local", "GOFLAGS=", "GOEXPERIMENT=",
-		"GOOS="+p.os, "GOARCH="+p.arch, "GOAMD64=v1", "CGO_ENABLED="+p.cgo)
-	return cmd
 }
 
 type goPackage struct {
@@ -65,7 +57,7 @@ type goPackage struct {
 
 func (p platform) packages(module, pattern string) ([]goPackage, error) {
 	const fields = "-json=ImportPath,Dir,Name,Module,Incomplete,Error,DepsErrors,Imports,GoFiles,CgoFiles,SFiles,HFiles,SysoFiles,EmbedFiles"
-	cmd := p.goCommand("list", "-mod=readonly", "-buildvcs=false", "-pgo=off", "-deps", fields, pattern)
+	cmd := p.Command("list", "-deps", fields, pattern)
 	data, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("go list %s: %w", pattern, err)

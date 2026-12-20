@@ -12,7 +12,11 @@
 
 Use a separate publication queue with bounded capacity and monitored age. Apply [schema-wide rescue and retention](../../../docs/technology.md#jobs-and-delivery) on all eligible leaders. Preserve exhausted and cancelled jobs until an operator resolves them. Prevent accidental cancellation and alert before storage exhaustion. A worker backlog can survive broker downtime only within that capacity. Keep an audit archive separately when required.
 
+An interrupted authorization can return the attempt to River before sending. Once the relay calls the publisher, a missing confirmation consumes an attempt even during shutdown. The broker may have accepted the message. Keep the same publication identity on retry.
+
 ## Enqueue and deliver
+
+Set both `Authorize` and `Publish` before calling `jobs.Run`. An incomplete relay prevents the registry from starting, including other queues in that process.
 
 The producer calls `New(destination, msg)` once after encoding the winning decision. Supply the actual stream name and an event with the producer's approved headers. The v1 argument preserves original binary data as base64, the SHA-256 digest, the subject, the event ID, multivalue immutable headers and optional trace context. `Enqueue(ctx, tx, client, pub)` validates these fields and returns the job ID from River InsertTx. Store the returned ID, the event ID and `pub.Binding()` beside the accepted decision on the same transaction. The binding is SHA-256 over the v1 JSON encoding with the trace field omitted. Keep that representation stable while retained jobs exist.
 
@@ -22,6 +26,10 @@ The worker registers `relay.Worker` on `outbox.Queue` with bounded concurrency. 
 
 Do not routinely cancel required publications. A discarded or cancelled job can represent work that never ran or a publication already observed by subscribers. Stop competing repairs, exclude earlier claimants and verify the producer's decision. Compare retained history with `repair.Inspect` outside SQL. This small-stream procedure requires a stable interval, a trusted stream generation and exact read access. An unavailable record, conflicting content or moving interval prevents automatic action. An accepted sequence of zero means that the surviving range contains no match. Check archives, subscriber outcomes and any external consequences separately.
 
-Under the owner transaction use `repair.Lock` to recheck the same exhausted job. Revalidate the decision, previous dispositions, operator approval and any prior confirmation under the lock. For an eligible retry, call the locked case's `Retry` on the same transaction and save the authorization and evidence before committing. For disposition, record affected dependents and keep the original job. A lost commit reply requires inspection of the decision journal before another intervention. Keep the approved reader and worker registry deployed until every retained obligation can be resolved.
+Under the owner transaction use `repair.Lock` to recheck the same exhausted job. Pass the successful inspection result unchanged to `Case.Matches` before recording a review or disposition. It checks the locked job and its `pub.Binding()` against the inspected publication, stream creation time, sequence bounds and accepted sequence. Journal fields alone cannot authorize a repair. After restarting, inspect the stream again outside SQL.
+
+Revalidate the decision, previous dispositions, operator approval and any prior confirmation under the lock. For an eligible retry, call the locked case's `Retry` on the same transaction and save the authorization and evidence before committing. `Retry` repeats the match check and refuses prior confirmation or a positive accepted sequence before changing the job. For disposition, record affected dependents and keep the original job. A lost commit reply requires inspection of the decision journal before another intervention. Keep the approved reader and worker registry deployed until every retained obligation can be resolved.
+
+`repair.ErrIneligible` indicates a missing eligible job or a failed eligibility condition. A failed query, lock timeout or transaction error retains its cause for the caller. Roll back failed work and inspect the decision journal before a new attempt. Keep database diagnostics out of the public command output.
 
 The [disposable rehearsal](../../../tests/compatibility/jobs/README.md) includes the Orders decision journal and one-shot repair command. Production access control, archival and approval policy remain with the owner.

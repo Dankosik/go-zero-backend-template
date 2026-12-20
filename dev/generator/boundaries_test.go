@@ -3,15 +3,17 @@ package main
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"example.com/backend/dev/internal/profile"
 )
 
 func TestRepositoryImportBoundaries(t *testing.T) {
 	t.Chdir("../..")
-	module, err := exec.Command("go", "list", "-m").Output()
+	module, err := profile.NativeGo().Command("list", "-m").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +60,13 @@ func TestImportBoundaries(t *testing.T) {
 func TestCheckBoundariesIncludesTestImports(t *testing.T) {
 	const module = "unit.test/app"
 	t.Chdir(t.TempDir())
-	t.Setenv("GOWORK", "off")
+	t.Setenv("GOWORK", filepath.Join(t.TempDir(), "missing.work"))
+	t.Setenv("GOENV", filepath.Join(t.TempDir(), "go.env"))
+	t.Setenv("GOFLAGS", "-invalid")
+	t.Setenv("GOTOOLCHAIN", "invalid")
+	t.Setenv("GOEXPERIMENT", "invalid")
+	t.Setenv("GOOS", "plan9")
+	t.Setenv("GOARCH", "386")
 	write := func(name, content string) {
 		t.Helper()
 		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
@@ -69,6 +77,7 @@ func TestCheckBoundariesIncludesTestImports(t *testing.T) {
 		}
 	}
 	write("go.mod", "module "+module+"\n")
+	write(os.Getenv("GOENV"), "GOCACHE=relative\n")
 	write("services/a/a.go", "package a\n")
 	write("services/b/b.go", "package b\n")
 	if err := checkBoundaries(module); err != nil {
@@ -88,12 +97,14 @@ func TestCheckBoundariesIncludesTestImports(t *testing.T) {
 	write("helper/h.go", "package helper\nimport _ \"unit.test/app/services/b\"\n")
 	for _, tc := range []struct{ file, source, tag, profile string }{
 		{"services/a/dep.go", "a", "", "native"},
+		{"services/a/native.go", "a", runtime.GOOS + " && " + runtime.GOARCH, "native"},
 		{"internal/platform/web/dep_test.go", "web_test", "foundation", `tags="foundation"`},
 		{"internal/shared/dep_linux_amd64.go", "shared", "!cgo", `tags=""`},
 		{"internal/gen/dep_test.go", "gen", "linux && !cgo && foundation", `tags="foundation"`},
 		{"services/a/smoke/a/dep_test.go", "probe_test", "linux && !cgo && smoke", `tags="smoke"`},
 		{"services/b/smoke/b/dep_test.go", "probe_test", "smoke", `tags="smoke"`},
 		{"internal/platform/postgres/dep_test.go", "postgres_test", "data", `tags="data"`},
+		{"internal/platform/inbox/dep_test.go", "inbox_test", "messaging", `tags="messaging"`},
 	} {
 		t.Run(tc.file, func(t *testing.T) {
 			source := "package " + tc.source + "\nimport _ \"unit.test/app/helper\"\n"

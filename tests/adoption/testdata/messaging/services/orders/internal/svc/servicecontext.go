@@ -32,7 +32,8 @@ func New(config local.Config, remote local.Peer, db postgres.Config) (*ServiceCo
 	if err != nil {
 		return nil, err
 	}
-	if err := pool.Ping(ctx); err != nil {
+	store := repository.Store{Pool: pool, Inserter: client}
+	if err := store.CheckReplay(ctx); err != nil {
 		pool.Close()
 		return nil, err
 	}
@@ -48,13 +49,15 @@ func New(config local.Config, remote local.Peer, db postgres.Config) (*ServiceCo
 		return nil, err
 	}
 	return &ServiceContext{conn: conn, Drafts: &logic.Drafts{
-		Store: repository.Store{Pool: pool, Inserter: client},
+		Store: store,
 		Gate:  gate, Catalog: catalogv1.NewCatalogServiceClient(conn),
 	}}, nil
 }
 
 func (s *ServiceContext) Ready(ctx context.Context) bool {
-	return s.Drafts.Store.Pool.Ping(ctx) == nil
+	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	return s.Drafts.Store.CheckReplay(ctx) == nil
 }
 
 func (s *ServiceContext) Close() error {

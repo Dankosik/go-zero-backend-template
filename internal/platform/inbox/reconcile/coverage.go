@@ -39,35 +39,44 @@ func (s Subscription) coverage(ctx context.Context, pool *pgxpool.Pool, created 
 	return prior, nil
 }
 
-func (p *scan) complete(ctx context.Context, prior coverage, state js.StreamState, began time.Time) error {
+func (p *scan) complete(ctx context.Context, prior coverage, final *js.StreamInfo, began time.Time) error {
+	state := final.State
 	from := max(prior.start, prior.through+1)
 	end := max(from, min(p.report.ThroughSequence+1, state.FirstSeq))
 	for _, seq := range prior.pending {
-		if _, ok := p.observed[uint64(seq)]; !ok {
+		if !p.seen(uint64(seq)) {
 			p.unverified = append(p.unverified, seq)
 		}
 	}
 	for _, seq := range state.Deleted {
-		if seq >= from && seq <= p.report.ThroughSequence {
-			p.unverified = append(p.unverified, int64(seq))
+		if _, ok := p.pending[seq]; ok {
+			delete(p.pending, seq)
+		} else if seq < from || seq > p.report.ThroughSequence {
+			continue
 		}
+		p.unverified = append(p.unverified, int64(seq))
 	}
-	var verified []int64
-	pending := []int64{}
-	for seq, deadline := range p.observed {
-		switch {
-		case deadline.IsZero():
-			verified = append(verified, int64(seq))
-		case seq < state.FirstSeq || slices.Contains(state.Deleted, seq):
+	verified := make([]int64, 0, len(p.verified))
+	for seq := range p.verified {
+		verified = append(verified, int64(seq))
+	}
+	var earliest time.Time
+	pending := make([]int64, 0, len(p.pending))
+	for seq, storedAt := range p.pending {
+		if seq < state.FirstSeq {
 			p.unverified = append(p.unverified, int64(seq))
-		default:
-			pending = append(pending, int64(seq))
-			if p.report.EarliestDeadline == nil || deadline.Before(*p.report.EarliestDeadline) {
-				p.report.EarliestDeadline = &deadline
-			}
+			continue
+		}
+		pending = append(pending, int64(seq))
+		if earliest.IsZero() || storedAt.Before(earliest) {
+			earliest = storedAt
 		}
 	}
 	slices.Sort(pending)
+	if !earliest.IsZero() {
+		deadline := earliest.Add(final.Config.MaxAge)
+		p.report.EarliestDeadline = &deadline
+	}
 	p.report.Pending = len(pending)
 	return inbox.Transact(ctx, p.pool, func(tx pgx.Tx) error {
 		p.report.DurationMS = time.Since(began).Milliseconds()
@@ -91,9 +100,11 @@ func (p *scan) complete(ctx context.Context, prior coverage, state js.StreamStat
 	})
 }
 
-const recordGaps = `WITH suspect(span) AS (
+const recordGaps = `WITH candidates(span) AS (
 	SELECT int8range($4,$5)
 	UNION ALL SELECT int8range(seq,seq,'[]') FROM unnest($6::bigint[]) AS seq
+), suspect AS (
+	SELECT range_agg(span) AS spans FROM candidates
 ), covered(seq) AS (
 	SELECT unnest($7::bigint[])
 	UNION ALL SELECT stream_sequence FROM app.inbox
@@ -101,8 +112,10 @@ const recordGaps = `WITH suspect(span) AS (
 	UNION ALL SELECT stream_sequence FROM app.inbox_quarantine
 		WHERE logical_consumer=$1 AND stream_generation=$2 AND stream=$3
 ), gaps AS (
-	SELECT range_agg(span) - coalesce(
-		(SELECT range_agg(int8range(seq,seq,'[]')) FROM covered), '{}'::int8multirange) AS spans
+	SELECT spans - coalesce(
+		(SELECT range_agg(int8range(seq,seq,'[]')) FROM covered
+			WHERE seq >= lower(spans) AND seq < upper(spans) AND spans @> seq),
+		'{}'::int8multirange) AS spans
 	FROM suspect
 )
 INSERT INTO app.inbox_reconcile_gaps

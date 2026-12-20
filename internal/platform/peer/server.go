@@ -34,7 +34,7 @@ func NewServer(name string, c local.Config, register func(*grpc.Server)) (*zrpc.
 	if err != nil {
 		return nil, err
 	}
-	local.LimitTraceErrors()
+	local.RedactTraceErrors()
 
 	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
 	server.AddOptions(

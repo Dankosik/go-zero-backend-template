@@ -50,6 +50,15 @@ func TestBinaryProfile(t *testing.T) {
 	if got, err := b.Parse(legacy); err != nil || got == id || got.TimeRaw != legacy.Header["ce-time"][0] {
 		t.Fatalf("raw occurrence lost %+v, error %v", got, err)
 	}
+	delete(legacy.Header, "ce-time")
+	legacy.Header["Ce-Time"] = []string{"%32026-12-20T23:02:03.123456Z"}
+	if got, err := b.Parse(legacy); err != nil || got.TimeRaw != legacy.Header["Ce-Time"][0] {
+		t.Fatalf("escaped raw occurrence lost %+v, error %v", got, err)
+	}
+	legacy.Header["ce-time"] = []string{id.TimeRaw}
+	if _, err := b.Parse(legacy); !errors.Is(err, event.ErrInvalid) {
+		t.Fatalf("duplicate time accepted, error %v", err)
+	}
 	for _, invalid := range []string{"", "literal space", "€", `in"valid`, `"unclosed`, `"in"valid"`, `"trailing\"`,
 		"%", "%f", "%XX", "%C0%A0", "%ED%A0%80", "%00", "%7f", "%C2%91", "value\r\nInjected: value"} {
 		m := message
@@ -97,6 +106,7 @@ func TestBinaryProfile(t *testing.T) {
 		{"ce-time", []string{"2026-12-20T23:02:03,123456Z"}, event.ErrInvalid},
 		{"ce-time", []string{"2026-12-20T23:02:03.123456+00:00"}, event.ErrInvalid},
 		{"traceparent", []string{"00-00000000000000000000000000000000-ab426f9f223a4044-01"}, event.ErrInvalid},
+		{"traceparent", []string{"01-f0c9980aca0b4915bf7dccba125d65b2-ab426f9f223a4044-01"}, event.ErrInvalid},
 		{"traceparent", []string{"00-f0c9980aca0b4915bf7dccba125d65b2-ab426f9f223a4044-01-"}, event.ErrInvalid},
 	} {
 		m := message
@@ -109,12 +119,73 @@ func TestBinaryProfile(t *testing.T) {
 			t.Errorf("propagated invalid trace context %q", tc.values)
 		}
 	}
+	for _, key := range []string{"ce-entityrevision", "ce-causationid"} {
+		m := message
+		m.Header = maps.Clone(message.Header)
+		m.Header[key] = []string{""}
+		if _, err := b.Parse(m); !errors.Is(err, event.ErrInvalid) {
+			t.Errorf("empty %s returned %v", key, err)
+		}
+		m.Header["ce-specversion"] = []string{"2.0"}
+		if _, err := b.Parse(m); !errors.Is(err, event.ErrUnsupported) {
+			t.Errorf("unsupported version with empty %s returned %v", key, err)
+		}
+	}
 	for _, subject := range []string{"", "a..b", ".*", "a.>", "a.b\n", "a. b", "other.events.v1"} {
 		m := message
 		m.Subject = subject
 		if _, err := b.Parse(m); !errors.Is(err, event.ErrInvalid) {
 			t.Errorf("subject %q returned %v", subject, err)
 		}
+	}
+}
+
+func TestEncodeContract(t *testing.T) {
+	const id = "019ff8c0-7248-795e-8260-53bec31e66a1"
+	b := event.Binding{Subject: "accounts.created.v1", Source: "/accounts", Type: "created", Schema: "urn:created"}
+	at := time.Date(2026, 12, 21, 1, 2, 3, 123456999, time.UTC)
+	for _, invalid := range []string{"", "\xff", "name\n", "\u0091"} {
+		for _, field := range []string{"source", "schema", "type", "entity"} {
+			changed, entity := b, "account"
+			switch field {
+			case "source":
+				changed.Source = invalid
+			case "schema":
+				changed.Schema = invalid
+			case "type":
+				changed.Type = invalid
+			case "entity":
+				entity = invalid
+			}
+			if _, err := changed.Encode(id, entity, 0, at, nil); !errors.Is(err, event.ErrInvalid) {
+				t.Errorf("accepted %s %q: %v", field, invalid, err)
+			}
+		}
+	}
+	for _, invalid := range []time.Time{time.Time{}, time.Time{}.Add(time.Nanosecond), at.AddDate(10000, 0, 0), at.AddDate(-3000, 0, 0)} {
+		if _, err := b.Encode(id, "account", 1, invalid, nil); !errors.Is(err, event.ErrInvalid) {
+			t.Errorf("accepted timestamp %v: %v", invalid, err)
+		}
+	}
+	if _, err := b.Encode(id, "account", -1, at, nil); !errors.Is(err, event.ErrInvalid) {
+		t.Fatal("negative revision accepted")
+	}
+	m, err := b.Encode(id, "account", 0, at, []byte("abc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := b.Parse(m)
+	if err != nil || identity.TimeRaw != "2026-12-21T01:02:03.123456Z" || identity.Revision != 0 ||
+		identity.SHA256 != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
+		t.Fatalf("wrong encoding: %+v, %v", identity, err)
+	}
+	b.Schema = "/relative"
+	if _, err := b.Encode(id, "account", 0, at, nil); !errors.Is(err, event.ErrInvalid) {
+		t.Fatal("relative schema accepted")
+	}
+	b.Schema, b.Source = "urn:created", "/invalid%zz"
+	if _, err := b.Encode(id, "account", 0, at, nil); !errors.Is(err, event.ErrInvalid) {
+		t.Fatal("invalid source accepted")
 	}
 }
 

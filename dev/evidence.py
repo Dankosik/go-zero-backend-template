@@ -243,7 +243,13 @@ def check_migrator(folder, security, files, local, include, *, legacy):
     return scan, check_distribution(folder, files, security, scan, include, legacy=legacy)
 
 
-def check_histories(compatibility, targets, checks, module):
+def read_checks(folder):
+    checks = read(folder / "checks.json")
+    cases = {(t["suite"], t["package"], t["name"]) for t in checks["tests"] if t["status"] == "pass"}
+    return checks, cases
+
+
+def check_histories(compatibility, targets, cases, module):
     require(compatibility["rollback_authorized"] is False, "first release cannot authorize rollback")
     for family, feature, reader in (("jobs", "jobs", "TestRetainedTask"),
                                     ("events", "jetstream", "TestRetainedEvent")):
@@ -265,8 +271,8 @@ def check_histories(compatibility, targets, checks, module):
             owners.update(name.split("_")[0] for name in fixtures)
             for owner in owners:
                 require(any(name.startswith(owner + "_") for name in fixtures) and
-                        any(t["status"] == "pass" and t["suite"] == "ordinary" and t["name"] == reader and
-                            t["package"].startswith(f"{module}/services/{owner}/") for t in checks["tests"]),
+                        any(suite == "ordinary" and name == reader and package.startswith(f"{module}/services/{owner}/")
+                            for suite, package, name in cases),
                         f"{owner}: missing retained {family} fixture or reader result")
 
 
@@ -316,7 +322,7 @@ def evidence_stage(action, inputs, plan, compatibility, files):
     return "data"
 
 
-def verify_inputs(folder, files, inputs, action):
+def verify_inputs(folder, files, inputs, action, request):
     local = action == "check"
     plan = read(folder / "plan.json")
     tools = read(folder / "tools.json")
@@ -363,8 +369,10 @@ def verify_inputs(folder, files, inputs, action):
         if not legacy:
             require(compatibility["recovery"] == files["recovery.md"], "missing or altered recovery procedure")
             expected.add("recovery.md")
+    module = tools["modules"][0]
     if not legacy:
-        check_histories(compatibility, targets, read(folder / "checks.json"), tools["modules"][0])
+        checks, cases = read_checks(folder)
+        check_histories(compatibility, targets, cases, module)
     projected = expected.copy()
     migrator = None
     require("dev/migrate" in plan["tools"] or not any(t.get("postgres") for t in targets.values()),
@@ -482,9 +490,9 @@ def verify_inputs(folder, files, inputs, action):
                        smoke["config_sha256"])
         version = read(directory / "go-version.json")
         settings = unique([(s["Key"], s["Value"]) for s in version["Settings"]])
-        require(version["Main"]["Path"] == tools["modules"][0] and
+        require(version["Main"]["Path"] == module and
                 (legacy or version.get("Deps", []) == binary["dependencies"]) and
-                version["Path"] == f"{tools['modules'][0]}/{target['package'][2:]}" and
+                version["Path"] == f"{module}/{target['package'][2:]}" and
                 version["GoVersion"] == "go" + tools["tools"]["go"]["version"] and
                 settings["CGO_ENABLED"] == "0" and settings["GOOS"] == "linux" and
                 settings["GOARCH"] == "amd64",
@@ -513,12 +521,16 @@ def verify_inputs(folder, files, inputs, action):
         expected.update(payload)
         if selected:
             projected.update(payload)
+    if action == "seal":
+        require(request == (subject, inputs["version"]), "unexpected candidate request")
+    if legacy:
+        checks, cases = read_checks(folder)
+    verify_checks(checks, cases, module, files, inputs, sealed=action == "verify", stage=stage)
     source["images"] = images
-    return source, expected, projected, stage
+    return source, expected, projected
 
 
-def verify_checks(folder, files, inputs, *, sealed, stage):
-    checks = read(folder / "checks.json")
+def verify_checks(checks, cases, module, files, inputs, *, sealed, stage):
     identity = ["tested", "run_id", "attempt"]
     if stage == "messaging":
         identity.extend(("tree", "base"))
@@ -530,25 +542,26 @@ def verify_checks(folder, files, inputs, *, sealed, stage):
         required_suites = {"pre-data": (), "data": ("data",), "messaging": ("data", "messaging")}[stage]
         phases.extend((*required_suites, "product"))
         suites.update(("contract", "adoption", *required_suites))
-        module = read(folder / "tools.json")["modules"][0]
         for suite in required_suites:
             required = checks["suites"][suite]["required"]
-            names = (["tests/integration " + name for name in required] if suite == "data" else required)
-            passed = {t["package"] + " " + t["name"] for t in checks["tests"]
-                      if t["suite"] == suite and t["status"] == "pass"}
-            require(required and len(set(required)) == len(required) and
-                    all(module + "/" + name in passed for name in names),
-                    f"incomplete named {suite} checks")
+            incomplete = f"incomplete named {suite} checks"
+            require(required and len(set(required)) == len(required), incomplete)
+            for entry in required:
+                if suite == "data":
+                    package, name = "tests/integration", entry
+                else:
+                    package, _, name = entry.partition(" ")
+                require((suite, module + "/" + package, name) in cases, incomplete)
             if not sealed:
                 require(required == (ROOT / f"dev/policy/{suite}-tests.txt").read_text().splitlines(),
                         f"{suite} test policy differs from tested checkout")
-    cases = {(t["suite"], t["package"], t["name"]) for t in checks["tests"] if t["status"] == "pass"}
     require(type(checks["attempt"]) is int and checks["status"] == "pass" and
             checks["phases"] == phases + ["security", "images"] and
             checks["plan"] == files["plan.json"][7:] and
             all(checks[k] == inputs[k] for k in identity) and
             len(cases) == len(checks["tests"]) and {s for s, _, _ in cases} == suites == checks["suites"].keys() and
-            all(p in checks["suites"][s]["packages"] and n for s, p, n in cases),
+            all(isinstance(p, str) and p in checks["suites"][s]["packages"] and
+                isinstance(n, str) and n for s, p, n in cases),
             "incomplete, failed or mismatched checks")
 
 
@@ -706,11 +719,8 @@ def main(action, directory, *request):
     folder = Path(directory).absolute()
     files = inventory(folder, sealed=action == "verify")
     inputs = read(folder / "inputs.json")
-    source, expected, projected, stage = verify_inputs(folder, files, inputs, action)
+    source, expected, projected = verify_inputs(folder, files, inputs, action, request)
     subject, version = inputs["subject"], inputs["version"]
-    if action == "seal":
-        require(request == (subject, version), "unexpected candidate request")
-    verify_checks(folder, files, inputs, sealed=action == "verify", stage=stage)
     if action == "check":
         check_files(files, expected)
         if inputs["mode"] == "product" and inputs["action"] != "candidate":

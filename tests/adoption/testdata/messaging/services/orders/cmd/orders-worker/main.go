@@ -53,7 +53,7 @@ func run(ctx context.Context, file string) (err error) {
 		return err
 	}
 	defer pool.Close()
-	if err := pool.Ping(startup); err != nil {
+	if err := obligation.CheckAccess(startup, pool); err != nil {
 		return err
 	}
 	client, err := jetstream.Open(startup, c.JetStream)

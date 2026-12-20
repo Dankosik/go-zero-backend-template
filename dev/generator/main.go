@@ -23,25 +23,40 @@ func main() {
 }
 
 func runServices(args []string, extraUsage string) error {
-	if len(args) > 0 && args[0] == "verify-tools" {
-		if len(args) == 1 {
-			return verifyTools(rpcTools, false)
-		}
-		if len(args) == 2 && args[1] == "--api" {
-			return verifyTools(apiTools, false)
-		}
+	verify := len(args) > 0 && args[0] == "verify-tools"
+	apiOnly := len(args) == 2 && args[1] == "--api"
+	if verify && !apiOnly {
 		for _, name := range args[1:] {
 			if toolPackages[name] == "" {
 				return fmt.Errorf("unknown Go tool %q", name)
 			}
 		}
-		return verifyGoTools(args[1:]...)
 	}
-	mod, err := os.ReadFile("go.mod")
+	data, err := os.ReadFile("go.mod")
 	if err != nil {
 		return err
 	}
-	path := modfile.ModulePath(mod)
+	mod, err := modfile.Parse("go.mod", data, nil)
+	if err != nil {
+		return err
+	}
+	var goVersion string
+	if mod.Go != nil {
+		goVersion = mod.Go.Version
+	}
+	if verify {
+		if len(args) == 1 {
+			return verifyTools(goVersion, rpcTools, false)
+		}
+		if apiOnly {
+			return verifyTools(goVersion, apiTools, false)
+		}
+		return verifyGoTools(goVersion, args[1:]...)
+	}
+	if mod.Module == nil {
+		return errors.New("go.mod: missing module directive")
+	}
+	path := mod.Module.Mod.Path
 	if err := module.CheckPath(path); err != nil {
 		return err
 	}
@@ -59,7 +74,7 @@ func runServices(args []string, extraUsage string) error {
 	var outputs plan
 	switch {
 	case len(args) >= 3 && args[0] == "add-worker":
-		if err := verifyTools(goOnly, false); err != nil {
+		if err := verifyTools(goVersion, goOnly, false); err != nil {
 			return err
 		}
 		owner, _, err := loadProfile(path, args[1])
@@ -71,14 +86,14 @@ func runServices(args []string, extraUsage string) error {
 		}
 		return outputs.apply(".", false)
 	case len(args) >= 3 && args[0] == "add-service":
-		s := service{Module: path, Service: profile.Service{Name: args[1], Kind: args[2]}}
+		s := service{Module: path, goVersion: goVersion, Service: profile.Service{Name: args[1], Kind: args[2]}}
 		if err := s.configure(args[3:], installed); err != nil {
 			return err
 		}
 		if _, err := os.Lstat("services/" + s.Name); !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("service directory unavailable: %s", s.Name)
 		}
-		if err := verifyTools(s.tools(), false); err != nil {
+		if err := verifyTools(goVersion, s.tools(), false); err != nil {
 			return err
 		}
 		if err := s.render(&outputs, ""); err != nil {
@@ -106,11 +121,12 @@ func runServices(args []string, extraUsage string) error {
 			if err := s.checkSelection(installed); err != nil {
 				return fmt.Errorf("%s: %w", file, err)
 			}
+			s.goVersion = goVersion
 			s.EventVersions = events[owner]
 			need = max(need, s.tools())
 			inputs = append(inputs, input{s, file, hash})
 		}
-		if err := verifyTools(need, len(events) != 0); err != nil {
+		if err := verifyTools(goVersion, need, len(events) != 0); err != nil {
 			return err
 		}
 		for _, in := range inputs {
@@ -173,6 +189,7 @@ func walkOptional(root string, visit func(string, fs.DirEntry) error) error {
 
 type service struct {
 	profile.Service
+	goVersion     string
 	Module        string            `json:"-"`
 	Remote        bool              `json:"-"`
 	Command       string            `json:"-"`

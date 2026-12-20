@@ -26,6 +26,9 @@ CREATE TABLE app.projection_changes (
     CHECK ((status = 'applied') = (publication_binding IS NOT NULL))
 );
 
+CREATE INDEX projection_changes_pending ON app.projection_changes (logical_consumer, received_at)
+    WHERE status='pending';
+
 CREATE VIEW app.pending_event AS
     SELECT logical_consumer, event_id, entity, revision, delivery, received_at,
            'missing_predecessor'::text AS cause, revision - 1 AS expected_predecessor

@@ -33,6 +33,9 @@ func Schedule(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], chec
 		opts.Metadata, _ = json.Marshal(map[string]string{"traceparent": parent})
 	}
 	if _, err := client.InsertTx(ctx, tx, check, opts); err != nil {
+		if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+			return context.Canceled
+		}
 		return ErrSchedule
 	}
 	return nil

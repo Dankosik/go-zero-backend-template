@@ -6,6 +6,8 @@
 
 ## Local transaction
 
+Run [CheckPermissions](ready.go) under the worker login before starting pulls. It checks read and insert access to both tables and the two column updates used by the quarantine upsert. Check service-owned effects and follow-ups separately under the same startup deadline. If the check fails, restore access before consuming another delivery attempt.
+
 Use the [schema](schema.sql) in the owner's ordered migration history. Replace `__OWNER__` with that service's name and keep the committed migration immutable. The subscriber binds a pre-provisioned durable with `jetstream.Client.Bind` and passes it to [Run](subscriber.go). Supply a stable logical name shared by every replica and a stream generation agreed with the recovery operator.
 
 1. Call [Process](process.go) once per delivery. In its callback validate the trusted subject, producer binding and payload before business work. Return `ErrInvalid` or `ErrIncompatible` for permanently malformed data or unsupported contracts.
@@ -16,12 +18,16 @@ Use the [schema](schema.sql) in the owner's ordered migration history. Replace `
 | Observed outcome | Broker action |
 | --- | --- |
 | Commit confirmed, including a verified duplicate | Bounded `DoubleAck`. A lost reply leaves the effect intact. |
-| Known failure with attempts remaining | `NakWithDelay` for one second. |
+| Known failure with attempts remaining | `NakWithDelay` uses the current delivery's BackOff interval, repeating the last entry or falling back to AckWait. Jitter shortens the delay by up to 10% while preserving the handler budget. |
 | Invalid, incompatible or conflicting event, or failure on the final delivery | Roll back the failed application. [Capture](quarantine.go) the original in a new transaction and send `Term` only after a confirmed commit. |
 | Unknown application or capture commit | No acknowledgement. Check the original identity on redelivery or during [reconciliation](reconcile/README.md). |
 | Handler panic | Roll back open work, return a classified error and leave the delivery recoverable. |
 
 Preserve every exposed header spelling and value, including repeats, in the reversible header encoding. Malformed input can have a null event ID. The quarantine key uses logical consumer, stream, generation and stream sequence. A repeated capture checks the original evidence before updating observation time and count. A different body at the same coordinates requires investigation. Inspect and repair through the affected subscriber. A public republish could wake other consumers.
+
+For read-only reconciliation, `Match` and `MatchQuarantine` also accept the worker pool. A read outside the transaction cannot authorize a write. Recheck the evidence inside the transaction that will capture the delivery.
+
+The [recovery schema](redrive/schema.sql) permits one unfinished attempt per quarantine case. A requested, uncertain or successfully redriven case must retain its attempt ID. Investigation and discard can retain the last ID. The operator still locks the case and verifies the recorded decision before changing its state. When adopting these rules in an existing database, inspect open attempts and append a migration to the owner's history.
 
 ## Shutdown and retention
 

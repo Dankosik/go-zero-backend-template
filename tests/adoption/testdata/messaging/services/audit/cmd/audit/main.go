@@ -66,12 +66,11 @@ func run(ctx context.Context, file string) (err error) {
 		return err
 	}
 	defer pool.Close()
+	if err := inbox.CheckPermissions(startup, pool); err != nil {
+		return err
+	}
 	var ready bool
-	err = pool.QueryRow(startup, `SELECT has_table_privilege('app.inbox', 'INSERT')
-        AND has_table_privilege('app.inbox', 'SELECT')
-        AND has_table_privilege('app.audit_entry', 'INSERT')
-        AND has_table_privilege('app.inbox_quarantine', 'INSERT')
-        AND has_column_privilege('app.inbox_quarantine', 'attempt_count', 'UPDATE')`).Scan(&ready)
+	err = pool.QueryRow(startup, `SELECT has_table_privilege('app.audit_entry', 'INSERT')`).Scan(&ready)
 	if err != nil || !ready {
 		return errors.New("audit schema unavailable")
 	}

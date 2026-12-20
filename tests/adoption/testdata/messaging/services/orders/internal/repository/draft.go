@@ -50,6 +50,15 @@ type Store struct {
 	Inserter *river.Client[pgx.Tx]
 }
 
+const lookupSQL = `SELECT comparison_version, intent, response_version, http_status, response
+        FROM app.draft_request WHERE tenant_id=$1 AND principal_id=$2
+        AND operation='create_draft' AND idempotency_key=$3`
+
+func (s Store) CheckReplay(ctx context.Context) error {
+	_, err := s.Pool.Exec(ctx, lookupSQL+" LIMIT 0", nil, nil, nil)
+	return err
+}
+
 func (s Store) Lookup(ctx context.Context, req Request) (Response, error) {
 	return lookup(ctx, s.Pool, req)
 }
@@ -62,9 +71,7 @@ func lookup(ctx context.Context, db reader, req Request) (Response, error) {
 	var comparison, representation, status int
 	var intent Intent
 	var result Response
-	err := db.QueryRow(ctx, `SELECT comparison_version, intent, response_version, http_status, response
-        FROM app.draft_request WHERE tenant_id=$1 AND principal_id=$2
-        AND operation='create_draft' AND idempotency_key=$3`,
+	err := db.QueryRow(ctx, lookupSQL,
 		req.TenantID, req.PrincipalID, req.Key).Scan(&comparison, &intent, &representation, &status, &result)
 	if err != nil {
 		return Response{}, err
@@ -83,7 +90,11 @@ func (s Store) Save(ctx context.Context, req Request, permit func() bool) (Respo
 	if err != nil {
 		return Response{}, err
 	}
+	commitReturned := false
 	defer func() {
+		if commitReturned {
+			return
+		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
 		defer cancel()
 		_ = tx.Rollback(cleanup)
@@ -125,7 +136,9 @@ func (s Store) Save(ctx context.Context, req Request, permit func() bool) (Respo
 	if err := ctx.Err(); err != nil {
 		return Response{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	err = tx.Commit(ctx)
+	commitReturned = true
+	if err != nil {
 		return Response{}, commitFailure(err)
 	}
 	return result, nil

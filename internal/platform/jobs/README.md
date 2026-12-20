@@ -13,6 +13,8 @@ An external call may succeed before the worker dies. Reuse the original provider
 
 ## Leader policy and rollout
 
+Workers can implement `ValidateWorker() error` to check required dependencies. `Run` checks these workers before opening the queue, starting maintenance or claiming jobs. Any failure returns `ErrRegistry` for the whole process. Complete wiring before startup and leave it unchanged while the worker is running.
+
 Every eligible worker uses schema `app`, a generated River client ID and the following local settings. Size production windows from measured outage, repair and replay requirements.
 
 | Setting | Local behavior |
@@ -25,11 +27,13 @@ Every eligible worker uses schema `app`, a generated River client ID and the fol
 
 Before entering leader election, startup checks all retained job kinds against registered kinds and aliases. `ErrUnknownKind` requires a compatible binary. This check is a snapshot. Stop or upgrade every incompatible replica before enabling a writer that introduces a new kind. Retain decoders across the full supported restore and manual retry window. Roll back only to a binary able to read everything still recoverable. A fetch filter alone cannot protect schema-wide rescue.
 
-On cancellation the admission check rejects work that has yet to enter the worker. River already tracks each admitted execution and joins it before closing `Stopped()`. Release dependencies after a normal return. On `ErrDrainTimeout` terminate the process immediately without running dependency cleanup. An executor may still be using those resources. Allow enough supervisor grace for shutdown and any additional connection drain.
+On shutdown, a claim that reaches admission after process cancellation skips the worker and waits up to two seconds for River to cancel its attempt context. If cancellation never arrives, the claim fails normally. Workers interrupted by shutdown should return `ctx.Err()` or `context.Cause(ctx)`. River then makes the job available again without spending an attempt or recording a failure, even on the last claim.
+
+River tracks each admitted execution and joins it before closing `Stopped()`. Release dependencies after a normal return. On `ErrDrainTimeout` terminate the process immediately without running dependency cleanup. An executor may still be using those resources. Allow enough supervisor grace for shutdown and any additional connection drain.
 
 ## Detect and repair stalled work
 
-The worker logs queue, kind, attempt, duration, overdue milliseconds and a bounded outcome. Panics and errors become classified failures before River records the attempt. Inspect the owner database independently because a crash may suppress a final log. This query shows the local backlog without exporting job arguments or identifiers.
+The worker logs queue, kind, attempt, duration, overdue milliseconds and a bounded outcome. A worker can return `river.JobCancel(err)` to cancel the job permanently. The worker middleware preserves cancellation and shutdown signals through single-error wrappers and removes private error text. Joined errors count as ordinary failures. Inspect the owner database independently because a crash may suppress a final log. This query shows the local backlog without exporting job arguments or identifiers.
 
 ```sql
 SELECT EXISTS (SELECT FROM app.river_leader WHERE expires_at > now()) AS leader_present;

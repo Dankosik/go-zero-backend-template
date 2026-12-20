@@ -13,6 +13,8 @@ import (
 	"strings"
 	"text/template"
 
+	"example.com/backend/dev/internal/profile"
+
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -137,7 +139,8 @@ func (s *service) bindings(p *plan, fresh bool) error {
 			return err
 		}
 		generate := exec.Command("buf", "generate", "api/events", "--path", "api/events/"+s.Name, "--template", string(cfg), "--output", stage)
-		generate.Env = append(generate.Environ(), "HOME="+stage, "TMPDIR="+stage)
+		profile.ConfigureGo(generate)
+		generate.Env = append(generate.Env, "HOME="+stage, "TMPDIR="+stage)
 		if out, err := generate.CombinedOutput(); err != nil {
 			return fmt.Errorf("buf events %s: %w\n%s", s.Name, err, out)
 		}
@@ -165,7 +168,7 @@ func (s service) stageService(p *plan, stage, dir string, fresh bool) error {
 			return err
 		}
 	}
-	if err := os.WriteFile(filepath.Join(stage, "go.mod"), []byte("module "+s.Module+"\n\ngo 1.27.5\n"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(stage, "go.mod"), []byte("module "+s.Module+"\n\ngo "+s.goVersion+"\n"), 0644); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(stage, src), input, 0644); err != nil {
@@ -188,10 +191,11 @@ func (s service) runBindingTools(stage, src, dir string) error {
 	cmd := exec.Command("goctl", append(args, "--home", home)...)
 	cmd.Dir = stage
 	work := filepath.Join(stage, "go.work")
-	if err := os.WriteFile(work, []byte("go 1.27.5\nuse .\n"), 0600); err != nil {
+	if err := os.WriteFile(work, []byte("go "+s.goVersion+"\nuse .\n"), 0600); err != nil {
 		return err
 	}
-	cmd.Env = append(cmd.Environ(), "GOWORK="+work, "HOME="+stage, "TMPDIR="+stage)
+	profile.ConfigureGo(cmd)
+	cmd.Env = append(cmd.Env, "GOWORK="+work, "HOME="+stage, "TMPDIR="+stage)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("goctl %s: %w\n%s", src, err, out)
 	}
@@ -243,8 +247,10 @@ func (s *service) collectBindings(p *plan, stage, dir string, fresh bool) error 
 		}
 		if generated {
 			s.Generated[path] = digest(data)
-			if _, err := os.Lstat(path); os.IsNotExist(err) {
-				delete(old, path)
+			if _, tracked := old[path]; tracked {
+				if _, err := os.Lstat(path); os.IsNotExist(err) {
+					delete(old, path)
+				}
 			}
 		} else if fresh && rel == "logic/doublelogic.go" {
 			data, err = s.template(s.Kind + "-double.go")

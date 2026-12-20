@@ -86,6 +86,33 @@ func inspect(t *testing.T, c *pgtest.Cluster, sql string, args ...any) {
 	}
 }
 
+func TestProjectionRepairTie(t *testing.T) {
+	ctx := t.Context()
+	cluster := db(t)
+	pool, store := worker(t, cluster.Config("projection_worker"))
+	first := message(t, entity, 2, 2)
+	second := message(t, other, 2, 2)
+	if event.ExtractID(first) > event.ExtractID(second) {
+		first, second = second, first
+	}
+	for i, m := range []event.Message{second, first, message(t, entity, 1, 1), message(t, other, 1, 1)} {
+		d := inbox.Delivery{Message: m, LogicalConsumer: logical, Stream: "ORDERS", Generation: "test", Sequence: uint64(i + 1)}
+		check(t, inbox.Process(ctx, pool, d, store.Apply))
+	}
+	admin, err := pgx.Connect(ctx, cluster.AdminDSN("projection"))
+	check(t, err)
+	defer admin.Close(ctx)
+	_, err = admin.Exec(ctx, "UPDATE app.projection_changes SET received_at=now() WHERE status='pending'")
+	check(t, err)
+	repaired, err := store.Repair(ctx, logical)
+	check(t, err)
+	if !repaired {
+		t.Fatal("neither ready successor was applied")
+	}
+	inspect(t, cluster, `SELECT (SELECT event_id=$1 FROM app.inbox WHERE ce_entityrevision=2)
+		AND (SELECT event_id=$2 FROM app.pending_event)`, event.ExtractID(first), event.ExtractID(second))
+}
+
 func TestProjectionContinuation(t *testing.T) {
 	ctx := t.Context()
 	cluster := db(t)
@@ -123,18 +150,28 @@ func TestProjectionContinuation(t *testing.T) {
 		AND (SELECT revision=1 AND quantity=2 FROM app.projection)`)
 
 	d := inbox.Delivery{Message: first, LogicalConsumer: logical, Stream: "ORDERS", Generation: "test", Sequence: 1}
-	for _, missing := range []string{"", "DELETE FROM app.projection", "DELETE FROM app.river_job"} {
+	for _, proof := range []struct {
+		change string
+		want   error
+	}{
+		{},
+		{"DELETE FROM app.projection", inbox.ErrConflict},
+		{"UPDATE app.river_job SET kind='other'", inbox.ErrConflict},
+		{"UPDATE app.river_job SET queue='other'", inbox.ErrConflict},
+		{"UPDATE app.river_job SET args='[]'::jsonb", inbox.ErrConflict},
+		{"UPDATE app.river_job SET args=args || '{\"destination\":\"OTHER\"}'::jsonb", inbox.ErrConflict},
+		{"DELETE FROM app.river_job", inbox.ErrUncertain},
+	} {
 		tx, err := admin.Begin(ctx)
 		check(t, err)
-		if missing != "" {
-			_, err = tx.Exec(ctx, missing)
+		if proof.change != "" {
+			_, err = tx.Exec(ctx, proof.change)
 			check(t, err)
 		}
 		matched, err := store.Match(ctx, tx, d)
 		check(t, tx.Rollback(ctx))
-		wantMatch := missing == ""
-		if matched != wantMatch || wantMatch && err != nil || !wantMatch && !errors.Is(err, inbox.ErrConflict) {
-			t.Fatalf("recovery proof after %q: matched=%v, error=%v", missing, matched, err)
+		if matched != (proof.want == nil) || !errors.Is(err, proof.want) {
+			t.Fatalf("recovery proof after %q: matched=%v, error=%v, want %v", proof.change, matched, err, proof.want)
 		}
 	}
 

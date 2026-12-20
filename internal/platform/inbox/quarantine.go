@@ -2,14 +2,14 @@ package inbox
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
-	"fmt"
 
 	"example.com/backend/internal/platform/event"
 
 	"github.com/jackc/pgx/v5"
 )
+
+var ErrQuarantineMismatch = errors.New("inconsistent delivery at quarantine coordinates")
 
 type Reason string
 
@@ -39,7 +39,7 @@ func CaptureTx(ctx context.Context, tx pgx.Tx, d Delivery, reason Reason) error 
 	if err != nil {
 		return err
 	}
-	digest := fmt.Sprintf("%x", sha256.Sum256(d.Message.Data))
+	digest := d.Message.PayloadSHA256()
 	tag, err := tx.Exec(ctx, `INSERT INTO app.inbox_quarantine AS q
         (logical_consumer, stream, stream_generation, stream_sequence, subject,
          original_headers, original_payload, payload_sha256, event_id, failure_class, failure_code)
@@ -54,7 +54,29 @@ func CaptureTx(ctx context.Context, tx pgx.Tx, d Delivery, reason Reason) error 
 		return err
 	}
 	if tag.RowsAffected() != 1 {
-		return errors.New("inconsistent delivery at quarantine coordinates")
+		return ErrQuarantineMismatch
 	}
 	return nil
+}
+
+func MatchQuarantine(ctx context.Context, db RowQuerier, d Delivery) (bool, error) {
+	headers, err := event.MarshalHeader(d.Message.Header)
+	if err != nil {
+		return false, err
+	}
+	var same bool
+	err = db.QueryRow(ctx, `SELECT subject=$5 AND original_headers=$6 AND original_payload=coalesce($7::bytea,''::bytea)
+		AND payload_sha256=encode(sha256(original_payload),'hex') FROM app.inbox_quarantine
+		WHERE logical_consumer=$1 AND stream=$2 AND stream_generation=$3 AND stream_sequence=$4`,
+		d.LogicalConsumer, d.Stream, d.Generation, d.Sequence, d.Message.Subject, headers, d.Message.Data).Scan(&same)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !same {
+		return false, ErrConflict
+	}
+	return true, nil
 }

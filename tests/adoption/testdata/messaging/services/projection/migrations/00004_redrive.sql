@@ -1,5 +1,6 @@
 -- +goose Up
-ALTER TABLE app.inbox_quarantine ADD COLUMN redrive_id uuid;
+ALTER TABLE app.inbox_quarantine ADD COLUMN redrive_id uuid
+    CHECK (redrive_id IS NOT NULL OR resolution_state IN ('investigating', 'resolved_discarded'));
 
 CREATE TABLE app.inbox_recovery (
     decision_id uuid PRIMARY KEY,
@@ -21,5 +22,7 @@ CREATE TABLE app.inbox_recovery (
 );
 
 CREATE INDEX inbox_recovery_case ON app.inbox_recovery (quarantine_id);
+CREATE UNIQUE INDEX inbox_recovery_active_case ON app.inbox_recovery (quarantine_id)
+    WHERE finished_at IS NULL;
 GRANT SELECT, INSERT, UPDATE (result, finished_at) ON app.inbox_recovery TO projection_worker;
 GRANT UPDATE (resolution_state, redrive_id) ON app.inbox_quarantine TO projection_worker;

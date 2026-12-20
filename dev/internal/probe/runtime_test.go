@@ -65,14 +65,6 @@ func workerLogs(ctx context.Context, t *testing.T, id, mode string, interval tim
 	}
 }
 
-func create(t *testing.T, args []string) string {
-	id := createContainer(t, 20*time.Second, args)
-	if !validDigest.MatchString("sha256:" + id) {
-		t.Fatal("expected a full container ID")
-	}
-	return id
-}
-
 func (g group) probe(ctx context.Context, t *testing.T, bin, id, mode string) {
 	t.Helper()
 	network := "container:" + id
@@ -96,7 +88,7 @@ func (g group) probe(ctx context.Context, t *testing.T, bin, id, mode string) {
 		}
 	}
 	args = append(args, g.App.Ref, "-test.v", "-test.run=^TestSmoke$", "-test.timeout=20s")
-	probeID := create(t, args)
+	probeID := createContainer(t, 20*time.Second, args)
 	t.Logf("probe %s for %s owner %s", probeID, g.Project, g.Owner)
 	defer func() {
 		if t.Failed() && docker(t, "ps", "-aq", "--no-trunc", "--filter", "id="+probeID,
@@ -182,7 +174,7 @@ func (g group) invalidStartup(ctx context.Context, t *testing.T) {
 		if file != "" {
 			args = append(args, "--mount", mount(file, configPath))
 		}
-		id := create(t, append(args, g.App.Ref))
+		id := createContainer(t, 20*time.Second, append(args, g.App.Ref))
 		defer docker(t, "rm", "-f", id)
 		ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 		out, err := exec.CommandContext(ctx, "docker", "start", "--attach", id).CombinedOutput()

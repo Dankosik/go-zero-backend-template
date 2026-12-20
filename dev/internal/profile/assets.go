@@ -75,6 +75,7 @@ func DataAssets(feature string) []string {
 			"dev/templates/durable.go.tmpl", "dev/templates/durable.yaml.tmpl", "dev/templates/durable-smoke.go.tmpl",
 			"internal/platform/inbox/schema.sql", "internal/platform/inbox/inbox.go",
 			"internal/platform/inbox/process.go", "internal/platform/inbox/subscriber.go", "internal/platform/inbox/quarantine.go",
+			"internal/platform/inbox/ready.go",
 			"internal/platform/inbox/reconcile/coverage.go", "internal/platform/inbox/redrive/approval.go",
 			"internal/platform/inbox/redrive/redrive_test.go",
 			"internal/platform/inbox/reconcile/reconcile.go", "internal/platform/inbox/reconcile/schema.sql",
