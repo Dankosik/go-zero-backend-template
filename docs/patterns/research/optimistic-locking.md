@@ -214,3 +214,5 @@ If the only instruction is to grant three seats when capacity allows, let one au
 For infrequent changes spanning several records, even coarse coordination can be adequate. [Martin Fowler’s 2013 description of Gap’s purchase order system](https://martinfowler.com/articles/gap-scms-po/fallback.html) reports rare conflicts on versioned purchase orders and a single global write lock for changes across aggregates. He credits small update volumes for its success in the first year. That is a workload judgment, with no numerical threshold to import.
 
 **What remains unresolved for a new workload** is how often decisions about the same state overlap, how costly a lost attempt is and who can authorize a different outcome. Check the boundary with two questions. Can two proposals each pass and jointly break a rule? If one loses, can the recipient explain exactly why the next proposal is still the actor’s choice?
+
+A revision conflict requires a new decision based on the current state.
