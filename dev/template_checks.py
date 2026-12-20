@@ -50,6 +50,12 @@ def data_input(path, old):
     return False
 
 
+def contract_tests(root):
+    names = Path("dev/policy/contract-tests.txt").read_text().splitlines()
+    require(names and all(names) and len(names) == len(set(names)), "Missing or duplicate contract tests")
+    return {(root + "/tests/contract", name) for name in names}
+
+
 def service_tests():
     policy = json.loads(Path("dev/policy/service-tests.json").read_bytes())
     require(policy and any(policy.values()), "Missing service test policy")
@@ -203,10 +209,7 @@ def test_suites(root, stage, required):
     if stage in ("source", "service", "generation"):
         suites["race"] = (["-race", "./..."], required)
     if stage != "plain":
-        names = Path("dev/policy/contract-tests.txt").read_text().splitlines()
-        require(names and all(names) and len(names) == len(set(names)), "Missing or duplicate contract tests")
-        suites["process"] = (["-tags", "foundation", "./tests/contract"], {
-            (root + "/tests/contract", name) for name in names})
+        suites["process"] = (["-tags", "foundation", "./tests/contract"], contract_tests(root))
         if "race" in suites:
             suites["contract"] = suites["process"]
     if stage in ("source", "generation"):

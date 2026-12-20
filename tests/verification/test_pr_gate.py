@@ -1,4 +1,5 @@
 """Falsifiable tests for the composable PR gate, failure output capture, messaging shards and main-guard bisect."""
+from contextlib import chdir
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,77 @@ import verify
 
 
 class ComposableSelection(unittest.TestCase):
-    def test_all_markdown_paths_select_docs_only(self):
+    def test_policy_and_store_owners_survive_readme_in_either_order(self):
+        readme = ("M", "README.md")
+        for path, check, deep in (
+            ("deploy/postgres.sql", "go", {"run_data", "run_images_security"}),
+            ("deploy/valkey.conf", "go", {"run_data", "run_images_security"}),
+            ("dev/policy/exceptions.json", "policy", {"run_images_security"}),
+            ("dev/policy/contract-tests.txt", "process_contracts", set()),
+            ("dev/policy/data-tests.txt", "go", {"run_data"}),
+            ("dev/policy/messaging-tests.txt", "go", {"run_messaging"}),
+        ):
+            change = ("M", path)
+            modes = ("template",) if path.endswith("-tests.txt") else ("template", "product")
+            for entries in ([change], [change, readme], [readme, change]):
+                jobs = main_guard.classify_deep([name for _, name in entries])
+                self.assertEqual({name for name, run in jobs.items() if run}, deep, path)
+                for mode in modes:
+                    with self.subTest(path=path, entries=entries, mode=mode):
+                        plan = pr_gate.classify_changes(mode, entries)
+                        docs = ["docs"] if readme in entries else []
+                        smoke = mode == "product" and path.startswith("deploy/")
+                        self.assertEqual(plan["checks"], ["secrets", *docs, check] + (["docker"] if smoke else []))
+                        self.assertEqual(plan["go_full_tests"], check == "go")
+                        self.assertEqual(plan["needs_go_cache"], check != "policy")
+                        self.assertFalse(plan["needs_tools_cache"])
+                        self.assertEqual(plan["needs_docker_cache"], smoke)
+                        self.assertEqual(plan["docker_targets"], ["*"] if smoke else [])
+
+    def test_unowned_paths_keep_full_tests_with_other_inputs(self):
+        change = ("M", "internal/platform/outbox/publication.go")
+        for mode in ("template", "product"):
+            empty = pr_gate.classify_changes(mode, [])
+            self.assertEqual(empty["checks"], ["secrets", "go"])
+            self.assertTrue(empty["go_full_tests"])
+            for other in (("D", "unknown.conf"), ("M", "go.sum")):
+                entries = [change, ("M", ".github/workflows/ci.yml"), other, change]
+                plan = pr_gate.classify_changes(mode, entries)
+                self.assertEqual(plan, pr_gate.classify_changes(mode, entries[::-1]))
+                checks = ["secrets", "workflows", "go"]
+                if mode == "template" and other[1] == "go.sum":
+                    checks.append("process_contracts")
+                self.assertEqual(plan["checks"], checks)
+                self.assertTrue(plan["go_full_tests"])
+                self.assertEqual(plan["changed_go"], [change])
+                self.assertIn("actionlint", plan["mise_tools"])
+                self.assertEqual("osv-scanner" in plan["mise_tools"], other[1] == "go.sum")
+
+    def test_mixed_contracts_images_and_migrations_keep_their_scope(self):
+        entries = [
+            ("M", "tests/compatibility/test_checks.py"),
+            ("A", "services/notes/migrations/00002_edits.sql"),
+            ("M", "services/rates/etc/rates.yaml"),
+            ("M", "services/standalone/etc/standalone.yaml"),
+        ]
+        plan = pr_gate.classify_changes("template", entries)
+        self.assertEqual(plan["checks"], ["secrets", "python_checks", "contracts", "migrations", "docker"])
+        self.assertTrue(plan["compatibility_tests"])
+        self.assertEqual(plan["docker_targets"], ["rates/rates", "standalone/standalone"])
+        self.assertTrue(plan["needs_go_cache"] and plan["needs_tools_cache"] and plan["needs_docker_cache"])
+        self.assertIn("buf", plan["mise_tools"])
+        shared = pr_gate.classify_changes("template", [("M", "build/Dockerfile"), *entries])
+        self.assertIn("*", shared["docker_targets"])
+
+    def test_markdown_retains_other_owners_and_their_tools(self):
+        workflow = pr_gate.classify_changes("template", [("M", ".github/workflows/README.md")])
+        self.assertEqual(workflow["checks"], ["secrets", "docs", "workflows"])
+        verification = pr_gate.classify_changes("template", [("A", "tests/verification/README.md")])
+        self.assertEqual(verification["checks"], ["secrets", "docs", "python_checks"])
+        self.assertIn("go", verification["mise_tools"].split())
+        self.assertTrue(verification["needs_go_cache"])
+
+    def test_ordinary_markdown_paths_select_docs_only(self):
         for path in (
             "README.md",
             "docs/roadmap.md",
@@ -107,6 +178,18 @@ class ComposableSelection(unittest.TestCase):
         self.assertEqual(df_plan["checks"], ["secrets", "docker"])
         self.assertEqual(df_plan["docker_targets"], ["*"])
 
+    def test_removed_image_target_preserves_fallback_alongside_known_target(self):
+        inventory = json.loads(subprocess.check_output(
+            ["go", "run", "./dev/repo", "list", "--json"], cwd=ROOT))
+        targets = {target["id"]: target for target in inventory["targets"]}
+        rates = ("M", "services/rates/etc/rates.yaml")
+        selected = pr_gate.select_runtime_images(targets, ["rates/rates"])
+        self.assertTrue({"rates/rates", "quotes/quotes"} <= selected)
+        self.assertNotIn("standalone/standalone", selected)
+        for change in (("D", "services/old/etc/old.yaml"), ("M", "build/Dockerfile")):
+            plan = pr_gate.classify_changes("template", [change, rates])
+            self.assertEqual(pr_gate.select_runtime_images(targets, plan["docker_targets"]), set(targets))
+
     def test_product_mode_omits_template_only_checks(self):
         plan = pr_gate.classify_changes(
             "product",
@@ -128,6 +211,18 @@ class ComposableSelection(unittest.TestCase):
 
 
 class GoScopeResolution(unittest.TestCase):
+    def test_module_change_keeps_full_tests_and_both_lint_scopes(self):
+        plan = pr_gate.classify_changes("template", [
+            ("M", "go.sum"),
+            ("M", "tests/contract/peer_test.go"),
+            ("M", "services/standalone/internal/logic/doublelogic.go"),
+        ])
+        with chdir(ROOT):
+            scope = pr_gate.resolve_go_scope(plan["changed_go"], plan["go_full_tests"])
+        self.assertEqual(scope["test_pkgs"], ["./..."])
+        self.assertEqual(scope["plain_lint_pkgs"], ["./services/standalone/internal/logic"])
+        self.assertEqual(scope["tagged_lint_pkgs"]["foundation"], ["./tests/contract"])
+
     def test_isolated_service_does_not_pull_unrelated_service(self):
         cwd = os.getcwd()
         os.chdir(ROOT)
@@ -305,6 +400,29 @@ class MessagingShardsAndFailureOutput(unittest.TestCase):
 
 
 class MainGuardBisectAndDeepPlan(unittest.TestCase):
+    def test_renaming_store_input_to_markdown_keeps_data_coverage(self):
+        with tempfile.TemporaryDirectory() as work, chdir(work):
+            env = os.environ | dict(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+            def git(*args):
+                subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+                               env=env, check=True)
+
+            git("init", "-q", "-b", "main")
+            Path("deploy").mkdir()
+            source = Path("deploy/postgres.sql")
+            source.write_text("SELECT 1;\n")
+            git("add", str(source))
+            git("commit", "-qm", "base")
+            git("mv", str(source), "README.md")
+            before = pr_gate.diff_entries("HEAD", "HEAD", allow_dirty=True)
+            git("commit", "-qm", "move")
+            after = pr_gate.diff_entries("HEAD^", "HEAD")
+            self.assertEqual(before, after)
+            self.assertTrue(pr_gate.classify_changes("template", after)["go_full_tests"])
+            files = main_guard.changed_files("HEAD^", "HEAD")
+            self.assertTrue(main_guard.classify_deep(files)["run_data"])
+
     def test_find_culprit_isolates_breaking_commit(self):
         with tempfile.TemporaryDirectory() as work:
             repo = Path(work, "repo")
