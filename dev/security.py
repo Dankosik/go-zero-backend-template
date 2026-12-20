@@ -506,11 +506,9 @@ def image(report, folder, scratch, reference):
 def main(action, *args):
     os.umask(0o077)
     os.environ.update(GOENV="off", GOWORK="off", GOTOOLCHAIN="local", GOFLAGS="")
-    previous = None
-    if action == "source-after-checkout" and len(args) == 2:
-        previous, action, args = args[0], "source", args[1:]
     require((action in ("source", "reports", "checkout", "database") and len(args) == 1) or
-            (action == "image" and len(args) == 2), "expected source, reports, checkout or image REF")
+            (action in ("source-after-checkout", "image") and len(args) == 2),
+            "expected source, reports, checkout or image REF")
     folder = Path(args[-1])
     require(folder.is_absolute() and folder.is_dir(), "expected an absolute report directory")
     for key in list(os.environ):
@@ -540,14 +538,14 @@ def main(action, *args):
     report = dict(policy=exceptions(policy), go=[], findings=[], tested=tested,
                   material=source_material(tested),
                   versions={"gitleaks": pins["gitleaks"], "govulncheck": scanner_version.removeprefix("v")})
-    if action == "source":
+    if action in ("source", "source-after-checkout"):
         require(output("osv-scanner", "--version").splitlines()[0] ==
                 "osv-scanner version: " + pins["osv-scanner"], "unexpected OSV scanner")
         licenses = json.loads(output("go", "version", "-m", "-json", shutil.which("go-licenses")))
         require(licenses["Main"]["Path"] == "github.com/google/go-licenses/v2"
                 and licenses["Main"]["Version"] == "v2.0.1", "unexpected go-licenses build")
         report["versions"].update({"osv-scanner": pins["osv-scanner"], "go-licenses": "2.0.1"})
-        source(report, folder, scratch, previous)
+        source(report, folder, scratch, args[0] if action == "source-after-checkout" else None)
     else:
         report["versions"].update(syft=pins["syft"], grype=pins["grype"])
         image(report, folder, scratch, args[0])

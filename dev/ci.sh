@@ -111,17 +111,15 @@ documentation() {
   if [[ $mode == template ]]; then template_guides "$bin"; fi
 }
 
-scanned=''
+source_scan=(source)
 scan_checkout() {
-  scanned=$(python3 -IB dev/security.py checkout "$report")
+  local identity
+  identity=$(python3 -IB dev/security.py checkout "$report")
+  source_scan=(source-after-checkout "$identity")
 }
 
 scan_source() {
-  if [[ -n $scanned ]]; then
-    python3 -IB dev/security.py source-after-checkout "$scanned" "$report"
-  else
-    python3 -IB dev/security.py source "$report"
-  fi
+  python3 -IB dev/security.py "${source_scan[@]}" "$report"
 }
 
 plain() {
