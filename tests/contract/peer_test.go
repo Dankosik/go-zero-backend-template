@@ -100,22 +100,26 @@ func beginQuote(t *testing.T, quotes string) pendingQuote {
 
 func checkPeer(t *testing.T, quotes string) {
 	t.Run("unavailable", func(t *testing.T) {
+		t.Parallel()
 		q := beginQuote(t, quotes)
 		q.peer.reply, q.peer.err = nil, status.Error(codes.Unavailable, marker)
 		close(q.peer.release)
 		(<-q.result).check(t, 503, "unavailable")
 	})
 	t.Run("invalidReply", func(t *testing.T) {
+		t.Parallel()
 		q := beginQuote(t, quotes)
 		q.peer.reply.Tier = new(marker)
 		close(q.peer.release)
 		(<-q.result).check(t, 502, "invalid_reply")
 	})
 	t.Run("timeout", func(t *testing.T) {
+		t.Parallel()
 		q := beginQuote(t, quotes)
 		(<-q.result).check(t, 504, "timeout")
 	})
 	t.Run("overloadAndCancel", func(t *testing.T) {
+		t.Parallel()
 		q := beginQuote(t, quotes)
 		send(quote(t, q.addr, free)).check(t, 503, "unavailable")
 		q.cancel()
@@ -132,6 +136,7 @@ func checkPeer(t *testing.T, quotes string) {
 		}
 	})
 	t.Run("drain", func(t *testing.T) {
+		t.Parallel()
 		q := beginQuote(t, quotes)
 		q.api.signal(t)
 		probe.WaitClosed(t, q.addr, 1500*time.Millisecond)
