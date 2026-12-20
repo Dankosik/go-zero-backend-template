@@ -14,7 +14,8 @@ bash dev/tools.sh messaging
 export PATH="$PWD/.tools/bin:$PATH"
 go test -tags messaging -count=1 -p=1 -timeout=15m ./tests/messaging/database
 go test -tags messaging -count=1 -timeout=15m ./tests/adoption/testdata/messaging/services/orders/internal/expiryworker
-go test -tags messaging -count=1 -timeout=15m -run '^TestMessagingDraftDelivery$' ./tests/e2e
+go test -tags messaging -count=1 -timeout=15m -run '^TestOrdersReplay$' ./tests/adoption/testdata/messaging/services/orders/internal/handler
+go test -tags messaging -count=1 -timeout=15m -run '^TestMessaging(Readiness|DraftDelivery)$' ./tests/e2e
 ```
 
 | Question | Where to inspect |

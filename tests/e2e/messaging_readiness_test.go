@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"example.com/backend/tests/fixtures/broker"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestMessagingReadiness(t *testing.T) {
@@ -35,6 +37,10 @@ func TestMessagingReadiness(t *testing.T) {
 		execSQL(t, db, `REVOKE SELECT ON app.draft_request FROM orders_app;
             GRANT SELECT (comparison_version, intent, response_version, http_status, response,
                           tenant_id, principal_id, idempotency_key) ON app.draft_request TO orders_app`)
+		app, err := pgx.Connect(t.Context(), l.pg.DSN("orders_app"))
+		check(t, err)
+		defer app.Close(t.Context())
+		check(t, app.Ping(t.Context()))
 		status(http.StatusServiceUnavailable)
 		path := l.ordersConfig(t, cfg, freeAddr(t))
 		failed := l.start(t, "orders", nil, "-f", path)

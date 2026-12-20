@@ -102,10 +102,12 @@ func (l *lab) offlineDraft(t *testing.T) outbox.PublishEventV1 {
 	release()
 	gate.Wait(t)
 	observer := l.admin(t, "orders")
-	assertSQL(t, observer, `SELECT (SELECT count(*)=1 FROM app.order_draft) AND (SELECT count(*)=1 FROM app.draft_request)
+	const singleDecision = `SELECT (SELECT count(*)=1 FROM app.order_draft) AND (SELECT count(*)=1 FROM app.draft_request)
+    AND (SELECT count(*)=2 FROM app.river_job)
     AND (SELECT count(*)=1 FROM app.river_job WHERE kind='publish_event_v1' AND queue='publish' AND state='available')
     AND (SELECT count(*)=1 FROM app.river_job r JOIN app.order_draft d ON r.args->>'draft_id'=d.draft_id::text
-      WHERE kind='order_draft_expiry_v1' AND state='scheduled' AND scheduled_at=d.expires_at)`)
+      WHERE kind='order_draft_expiry_v1' AND state='scheduled' AND scheduled_at=d.expires_at)`
+	assertSQL(t, observer, singleDecision)
 	gate.Drop()
 	unknown := <-lost
 	unknown.expect(t, 500, "outcome_unknown")
@@ -120,21 +122,35 @@ func (l *lab) offlineDraft(t *testing.T) outbox.PublishEventV1 {
 	assertSQL(t, observer, `SELECT position($1 in args::text)=0 AND position($2 in args::text)=0 FROM app.river_job WHERE queue='publish'`, probe.Marker, buyer)
 	calls, err := os.ReadFile(l.calls)
 	check(t, err)
-	request(ctx, other, key, strings.Replace(draftBody, `"quantity":1`, `"quantity":2`, 1)).expect(t, 422, "idempotency_payload_mismatch")
+	changed := strings.Replace(draftBody, `"quantity":1`, `"quantity":2`, 1)
+	request(ctx, other, key, changed).expect(t, 422, "idempotency_payload_mismatch")
 	request(ctx, other, key, draftBody).expect(t, 201, accepted.body)
+	l.peer.stop(t)
+	ready := probe.Send(ctx, "http://"+other+"/readyz", "", "", 4096)
+	if ready.Err != nil || ready.Status != 200 {
+		t.Fatal("Orders lost replay readiness when Catalog stopped")
+	}
+	denied := requestAs(ctx, other, key, draftBody, probe.Marker)
+	denied.expect(t, 401, "unauthorized")
+	if strings.Contains(denied.body, "draftId") {
+		t.Fatal("unauthorized caller received saved draft details")
+	}
+	replayed := request(ctx, other, key, draftBody)
+	replayed.expect(t, 201, "draftId")
+	if replayed.body != accepted.body {
+		t.Fatal("offline replay changed the saved response")
+	}
 	after, err := os.ReadFile(l.calls)
 	check(t, err)
 	if len(calls) == 0 || !bytes.Equal(calls, after) {
 		t.Fatal("replay or conflict reached Catalog")
 	}
-	l.peer.stop(t)
-	request(ctx, other, key, draftBody).expect(t, 201, accepted.body)
 	started := time.Now()
-	request(ctx, other, nextKey, draftBody).expect(t, 503, "unavailable")
+	request(ctx, other, nextKey, changed).expect(t, 503, "dependency_unavailable")
 	if time.Since(started) > 2*time.Second {
 		t.Fatal("Catalog outage escaped request budget")
 	}
-	assertSQL(t, observer, "SELECT (SELECT count(*)=1 FROM app.order_draft) AND (SELECT count(*)=2 FROM app.river_job)")
+	assertSQL(t, observer, singleDecision)
 	return job
 }
 

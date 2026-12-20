@@ -279,12 +279,16 @@ func (r reply) expect(t *testing.T, status int, contains string) {
 }
 
 func request(ctx context.Context, address, key, body string) reply {
+	return requestAs(ctx, address, key, body, buyer)
+}
+
+func requestAs(ctx context.Context, address, key, body, token string) reply {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+address+"/v1/drafts", strings.NewReader(body))
 	if err != nil {
 		return reply{err: err}
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+buyer)
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Cookie", "secret="+probe.Marker)
 	req.Header.Set("Traceparent", "00-"+untrustedTrace+"-00f067aa0ba902b7-01")
 	req.Header.Set("Tracestate", "test="+probe.Marker)
