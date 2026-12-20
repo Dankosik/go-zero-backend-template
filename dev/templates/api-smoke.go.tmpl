@@ -28,6 +28,9 @@ func (p controlledPeer) Double(ctx context.Context,req *pb.DoubleRequest)(*pb.Do
 
 func TestSmoke(t *testing.T) {
 	positive:=probe.Post{Body:`{"value":5}`,Status:200,Want:`{"result":10}`}
+	{{- if and .Remote (.Has "idempotency")}}
+	positive.WaitForPeer=true
+	{{- end}}
 	healthy:=[]probe.Post{
 		positive,
 		{Body:`{"value":0}`,Status:200,Want:`{"result":0}`},

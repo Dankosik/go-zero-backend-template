@@ -211,6 +211,8 @@ Run the full checks on a Linux amd64 runner with Docker, Compose, Buildx, Python
 
 Run `just smoke solo` for one [containerized check](deploy/README.md). Read the [image contract](build/README.md) and [candidate guide](docs/operations/release.md) before preparing a release.
 
+With `--idempotency` and an RPC peer, local replay can be ready before the peer accepts calls. The generated smoke test marks the first read-only `Double` calculation with `WaitForPeer`. Only a valid `503 unavailable` response can delay that check during startup, recovery or entry into the drain test. The outage and post-TERM checks run once. Leave the flag off for writes. For an existing editable smoke test, opt in only on a calculation that is safe to repeat.
+
 For a data service use the [isolated data smoke](deploy/README.md#data-commands) with its exact command ID. The driver provisions its own short-lived credentials and fresh stores. A full release check additionally requires the committed schema verification query. Interactive Compose groups are stateless. Supply your own protected local resources to `just run` for direct use.
 
 On SIGTERM refuse new operations and readiness while keeping liveness available until the listener closes. Let accepted work complete or roll back under its deadline. Skip optional cache writes as soon as shutdown is observed. Close the cache and then the pool only after the final handler has returned. Stop the REST server's logging last. After a forced exit, verify server sessions and reconcile by the original operation key.
