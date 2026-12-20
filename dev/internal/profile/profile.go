@@ -96,11 +96,12 @@ func (s Service) LoadWorkerCase(command string) (WorkerCase, error) {
 		if c.Role != "worker" {
 			return WorkerCase{}, fmt.Errorf("%s: durable workers require worker role", file)
 		}
-		if err := (Service{Name: s.Name, Kind: "worker", Features: c.Features}).Validate(); err != nil {
+		worker := Service{Name: s.Name, Kind: "worker", Features: c.Features}
+		if err := worker.Validate(); err != nil {
 			return WorkerCase{}, fmt.Errorf("%s: %w", file, err)
 		}
-		if c.Once && !slices.Equal(c.Features, []string{"inbox"}) {
-			return WorkerCase{}, fmt.Errorf("%s: only Inbox reconciliation runs once", file)
+		if c.Once && (worker.Has("jobs") || worker.Has("outbox")) {
+			return WorkerCase{}, fmt.Errorf("%s: jobs and publication require long-running workers", file)
 		}
 	default:
 		return WorkerCase{}, fmt.Errorf("%s: expected ticker or durable mode", file)
