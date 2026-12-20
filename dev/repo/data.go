@@ -2,13 +2,15 @@ package main
 
 import (
 	"bytes"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 
+	"example.com/backend/dev/internal/profile"
+
+	"golang.org/x/mod/modfile"
 	"gopkg.in/yaml.v2"
 )
 
@@ -22,16 +24,9 @@ const (
 var dataFeatures = []struct {
 	source       dataSources
 	section, dir string
-	files        []string
 }{
-	{postgres, "Postgres", "internal/platform/postgres", []string{
-		"dev/migrate/main.go", "dev/migrate/main_test.go", "dev/migrate/history.go", "dev/migrate/manifest.go",
-		"dev/postgres.just", "dev/migrations.py", "deploy/postgres.sql",
-		"internal/platform/postgres/pool.go", "internal/platform/postgres/pool_test.go",
-	}},
-	{cache, "Cache", "internal/platform/redis", []string{
-		"internal/platform/redis/client.go", "internal/platform/redis/client_test.go", "deploy/valkey.conf",
-	}},
+	{postgres, "Postgres", "internal/platform/postgres"},
+	{cache, "Cache", "internal/platform/redis"},
 }
 
 func installedData(files map[string]bool) (dataSources, error) {
@@ -43,16 +38,24 @@ func installedData(files map[string]bool) (dataSources, error) {
 	var provenance map[string]string
 	switch mode {
 	case "template":
-		if files[".foundation.json"] {
-			return 0, errors.New("template policy conflicts with .foundation.json")
+		if files[".foundation.json"] || files[".foundation-files.json"] {
+			return 0, errors.New("template policy conflicts with .foundation.json or .foundation-files.json")
 		}
 	case "product":
+		if !files[".foundation.json"] {
+			return 0, errors.New(".foundation.json: missing product provenance")
+		}
 		data, err := os.ReadFile(".foundation.json")
 		if err != nil {
 			return 0, err
 		}
-		if err := json.Unmarshal(data, &provenance); err != nil || provenance == nil {
-			return 0, errors.New(".foundation.json: invalid product provenance")
+		mod, err := os.ReadFile("go.mod")
+		if err != nil {
+			return 0, err
+		}
+		provenance, err = profile.ParseProvenance(data, modfile.ModulePath(mod))
+		if err != nil {
+			return 0, err
 		}
 	default:
 		return 0, errors.New("dev/policy/mode: expected template or product")
@@ -60,12 +63,8 @@ func installedData(files map[string]bool) (dataSources, error) {
 	var selected dataSources
 	for _, feature := range dataFeatures {
 		key := strings.ToLower(feature.section)
-		value, declared := provenance[key]
-		if declared && value != "true" {
-			return 0, fmt.Errorf(".foundation.json: %s must be \"true\" when selected", key)
-		}
-		enabled := mode == "template" || declared
-		for _, file := range feature.files {
+		enabled := mode == "template" || provenance[key] == "true"
+		for _, file := range profile.DataAssets(key) {
 			if files[file] != enabled {
 				return 0, fmt.Errorf("%s: file presence disagrees with %s selection", file, feature.section)
 			}

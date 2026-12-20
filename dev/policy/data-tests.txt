@@ -35,3 +35,7 @@ TestCache/deniedWrites
 TestCache/preview
 TestCache/outage
 TestCache/recovery
+TestCache/solo
+TestProducts
+TestProducts/minimal
+TestProducts/cacheOnly

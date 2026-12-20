@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	{{- if .Postgres}}
 	"time"
 
 	"example.org/library/internal/platform/local"
@@ -12,12 +13,18 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/core/logx"
+	{{- end}}
 )
 
-var ErrNotFound = errors.New("note not found")
+var (
+	ErrNotFound = errors.New("note not found")
+	ErrUnavailable = errors.New("notes unavailable")
+)
 
 type Notes struct {
+	{{- if .Postgres}}
 	DB      *pgxpool.Pool
+	{{- end}}
 	SpaceID int64
 }
 
@@ -25,6 +32,7 @@ type Note struct {
 	Title    string
 	Revision int64
 }
+{{- if .Postgres}}
 
 func (n Notes) Check(ctx context.Context) error {
 	start := time.Now()
@@ -144,3 +152,15 @@ func outcome(err error) string {
 	}
 	return "failed"
 }
+{{- else}}
+
+func (Notes) Get(ctx context.Context, id int64) (Note, error) {
+	if err := ctx.Err(); err != nil {
+		return Note{}, err
+	}
+	if id != 1 {
+		return Note{}, ErrNotFound
+	}
+	return Note{Title: "local", Revision: 1}, nil
+}
+{{- end}}

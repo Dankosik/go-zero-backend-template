@@ -13,7 +13,6 @@ import (
 var (
 	ErrConflict       = errors.New("note edit conflict")
 	ErrInvariant      = errors.New("unexpected note revision")
-	ErrUnavailable    = errors.New("notes unavailable")
 	ErrAborted        = errors.New("note edit aborted")
 	ErrOutcomeUnknown = errors.New("note edit outcome unknown")
 )

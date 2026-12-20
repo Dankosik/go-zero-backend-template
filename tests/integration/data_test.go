@@ -45,46 +45,51 @@ func (l *lab) compile(t *testing.T, dir, output string, args ...string) {
 	}
 }
 
-func (l *lab) generate(t *testing.T, cache bool) {
-	t.Helper()
-	args := []string{"just", "new-project", "example.org/library", l.product, "--postgres"}
-	if cache {
-		args = append(args, "--cache")
-	}
-	run(t, l.root, args...)
-	run(t, l.product, "just", "--show", "migrate")
-	migrate := exec.CommandContext(t.Context(), "just", "migrate", "notes")
-	migrate.Dir = l.product
-	migrate.Env = append(migrate.Environ(), "DATA_ADDRESS=", "DATA_CA_FILE=", "DATA_PASSWORD_FILE=")
-	if msg, err := migrate.CombinedOutput(); err == nil || !bytes.Contains(msg, []byte("postgres_config")) {
-		t.Fatal("migration recipe must call the configuration-checked job")
-	}
-	for _, file := range []string{"services", "tests/adoption", "dev/product.sh", "dev/generator/project.go", "dev/template.just"} {
-		if _, err := os.Lstat(l.product + "/" + file); !os.IsNotExist(err) {
-			t.Fatalf("unexpected %s in clean product", file)
-		}
-	}
-	run(t, l.product, "just", "add-service", "notes", "api")
-	run(t, l.product, "just", "add-service", "solo", "api")
-	l.installNotes(t, cache)
-	run(t, l.product, "just", "generate")
-	run(t, l.product, "go", "mod", "tidy", "-diff")
-	run(t, l.product, "go", "run", "./dev/generator", "check")
-	l.rejectMismatches(t)
-	plan := run(t, l.product, "just", "list-targets", "--json")
-	var inv struct {
-		Tools []string `json:"tools"`
-	}
-	check(t, json.Unmarshal([]byte(plan), &inv))
-	if strings.Join(inv.Tools, ",") != "dev/generator,dev/repo,dev/migrate" {
-		t.Fatal("unexpected postgres tooling")
-	}
-	l.compile(t, l.product, l.scratch+"/migrate", "build", "./dev/migrate")
-	l.compile(t, l.product, l.scratch+"/rollback", "test", "-c", "-tags=data", "./services/notes/internal/repository")
-	l.compile(t, l.root, l.scratch+"/case", "test", "-c", "-tags=data", "./tests/integration/probe")
+type composition struct {
+	Postgres bool `json:"postgres"`
+	Cache    bool `json:"cache"`
 }
 
-func (l *lab) rejectMismatches(t *testing.T) {
+func (l *lab) generate(t *testing.T, c composition) {
+	t.Helper()
+	args := []string{"just", "new-project", "example.org/library", l.product}
+	if c.Cache {
+		args = append(args, "--cache")
+	}
+	if c.Postgres {
+		args = append(args, "--postgres")
+	}
+	run(t, l.root, args...)
+	l.checkExport(t, c)
+	if c.Postgres {
+		migrate := exec.CommandContext(t.Context(), "just", "migrate", "notes")
+		migrate.Dir = l.product
+		migrate.Env = append(migrate.Environ(), "DATA_ADDRESS=", "DATA_CA_FILE=", "DATA_PASSWORD_FILE=")
+		if msg, err := migrate.CombinedOutput(); err == nil || !bytes.Contains(msg, []byte("postgres_config")) {
+			t.Fatal("migration recipe must call the configuration-checked job")
+		}
+	}
+	run(t, l.product, "just", "tools")
+	run(t, l.product, "just", "add-service", "solo", "api")
+	if c != (composition{}) {
+		run(t, l.product, "just", "add-service", "notes", "api")
+		l.installNotes(t, c)
+	}
+	l.regenerate(t)
+	run(t, l.product, "go", "mod", "tidy", "-diff")
+	run(t, l.product, "just", "static-inputs")
+	l.checkCommands(t, c)
+	l.rejectMismatches(t, c)
+	if c.Postgres {
+		l.compile(t, l.product, l.scratch+"/migrate", "build", "./dev/migrate")
+		l.compile(t, l.product, l.scratch+"/rollback", "test", "-c", "-tags=data", "./services/notes/internal/repository")
+	}
+	if c != (composition{}) {
+		l.compile(t, l.root, l.scratch+"/case", "test", "-c", "-tags=data", "./tests/integration/probe")
+	}
+}
+
+func (l *lab) rejectMismatches(t *testing.T, c composition) {
 	t.Helper()
 	reject := func(diagnostic string) {
 		t.Helper()
@@ -95,11 +100,36 @@ func (l *lab) rejectMismatches(t *testing.T) {
 			t.Fatalf("inventory did not reject %s", diagnostic)
 		}
 	}
-	for _, file := range []string{"dev/migrate/main.go", "dev/postgres.just", "services/notes/migrations"} {
+	meta := l.product + "/.foundation.json"
+	original := read(t, meta)
+	for _, bad := range []string{"module", "source_commit", "generator_version", "unknown", "postgres", "cache"} {
+		var fields map[string]string
+		check(t, json.Unmarshal(original, &fields))
+		fields[bad] = "false"
+		if bad == "module" {
+			fields[bad] = "example.org/different"
+		}
+		data, err := json.Marshal(fields)
+		check(t, err)
+		write(t, meta, data)
+		reject(".foundation.json")
+	}
+	write(t, meta, original)
+	var assets []string
+	if c.Cache {
+		assets = append(assets, "internal/platform/redis/client.go", "deploy/valkey.conf")
+	}
+	if c.Postgres {
+		assets = append(assets, "dev/migrate/main.go", "dev/postgres.just", "services/notes/migrations")
+	}
+	for _, file := range assets {
 		path := l.product + "/" + file
 		check(t, os.Rename(path, path+".removed"))
 		reject(file)
 		check(t, os.Rename(path+".removed", path))
+	}
+	if c == (composition{}) {
+		return
 	}
 	api := l.product + "/services/notes/etc/notes.yaml"
 	solo := l.product + "/services/solo/etc/solo.yaml"
@@ -108,25 +138,46 @@ func (l *lab) rejectMismatches(t *testing.T) {
 	reject("notes/notes imports")
 	write(t, api, config)
 	write(t, solo, config)
-	reject("services/solo/migrations")
-	sql := l.product + "/services/solo/migrations/00001_solo.sql"
-	write(t, sql, []byte("-- +goose Up\nSELECT 1;\n"))
-	reject("solo/solo imports")
-	check(t, os.Remove(sql))
-	check(t, os.Remove(filepath.Dir(sql)))
+	if c.Postgres {
+		reject("services/solo/migrations")
+		sql := l.product + "/services/solo/migrations/00001_solo.sql"
+		write(t, sql, []byte("-- +goose Up\nSELECT 1;\n"))
+		reject("solo/solo imports")
+		check(t, os.Remove(sql))
+		check(t, os.Remove(filepath.Dir(sql)))
+	} else {
+		reject("solo/solo imports")
+	}
 	write(t, solo, plain)
+	if !c.Postgres {
+		write(t, solo, append(plain, []byte("Postgres: {}\n")...))
+		reject("--postgres")
+		write(t, solo, plain)
+	}
+	if !c.Cache {
+		write(t, solo, append(plain, []byte("Cache: {}\n")...))
+		reject("--cache")
+		write(t, solo, plain)
+	}
+	run(t, l.product, "just", "list-targets", "--json")
 }
 
 func (l *lab) buildImage(t *testing.T) {
 	t.Helper()
 	run(t, l.product, "just", "image", "notes")
+	l.app = l.built(t, "notes")
+}
+
+func (l *lab) built(t *testing.T, name string) string {
+	t.Helper()
 	var image struct {
 		ID       string `json:"image_id"`
 		Repo     string `json:"repository"`
 		Platform string `json:"platform"`
 	}
-	check(t, json.Unmarshal(read(t, l.product+"/out/local/images/notes/notes/image.json"), &image))
-	if !strings.HasPrefix(image.Repo, "local-") || !strings.HasSuffix(image.Repo, "/notes/notes") || image.Platform != "linux/"+l.arch || !strings.HasPrefix(image.ID, "sha256:") || !idPattern.MatchString(image.ID[7:]) {
+	id := name + "/" + name
+	check(t, json.Unmarshal(read(t, l.product+"/out/local/images/"+id+"/image.json"), &image))
+	if !strings.HasPrefix(image.Repo, "local-") || !strings.HasSuffix(image.Repo, "/"+id) || image.Platform != "linux/"+l.arch || !strings.HasPrefix(image.ID, "sha256:") || !idPattern.MatchString(image.ID[7:]) {
 		t.Fatal("invalid image record")
 	}
 	tag := image.Repo + ":local"
@@ -139,7 +190,7 @@ func (l *lab) buildImage(t *testing.T) {
 	if docker(t, "image", "inspect", "--format", "{{.Id}} {{.Config.User}}", tag) != image.ID+" 65532:65532" {
 		t.Fatal("expected non-root image at the built ID")
 	}
-	l.app = image.ID
+	return image.ID
 }
 
 var migrationOutcome = regexp.MustCompile("^(postgres_config|postgres_target|migration_(usage|sources|timeout|failed|history|postconditions|bundle|session)|applied=[0-9]+)$")
@@ -279,10 +330,11 @@ func TestData(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	l := newLab(t)
-	l.secrets(t, false)
+	c := composition{Postgres: true}
+	l.secrets(t, c)
 	write(t, l.scratch+"/notes_app/access", []byte("allow"))
 	if !t.Run("export", func(t *testing.T) {
-		l.generate(t, false)
+		l.generate(t, c)
 	}) {
 		return
 	}

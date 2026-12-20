@@ -12,7 +12,7 @@ import (
 	"text/template"
 )
 
-func (l *lab) installNotes(t *testing.T, cache bool) {
+func (l *lab) installNotes(t *testing.T, c composition) {
 	t.Helper()
 	fixture := os.DirFS(l.root + "/tests/adoption/testdata/notes")
 	install := func(path string) {
@@ -25,7 +25,7 @@ func (l *lab) installNotes(t *testing.T, cache bool) {
 			tmpl, err := template.New(path).Parse(string(data))
 			check(t, err)
 			var b bytes.Buffer
-			check(t, tmpl.Execute(&b, struct{ Cache bool }{cache}))
+			check(t, tmpl.Execute(&b, c))
 			data = b.Bytes()
 			if strings.HasSuffix(name, ".go") {
 				data, err = format.Source(data)
@@ -43,7 +43,7 @@ func (l *lab) installNotes(t *testing.T, cache bool) {
 			return err
 		}
 		if d.IsDir() {
-			if path == "display" && !cache {
+			if path == "display" && !c.Cache || path == "services/notes/migrations" && !c.Postgres {
 				return fs.SkipDir
 			}
 			return nil
@@ -51,12 +51,16 @@ func (l *lab) installNotes(t *testing.T, cache bool) {
 		if strings.TrimSuffix(d.Name(), ".tmpl") == "service.profile" || !d.Type().IsRegular() {
 			t.Fatalf("invalid fixture %s", path)
 		}
-		if path != contract && d.Name() != "00003_subtitle.sql" && d.Name() != "verify.sql" {
-			install(path)
+		if path == contract || d.Name() == "00003_subtitle.sql" || d.Name() == "verify.sql" {
+			return nil
 		}
+		if !c.Postgres && (strings.HasPrefix(d.Name(), "rename") || d.Name() == "display_test.go" || d.Name() == "invalidate.go") {
+			return nil
+		}
+		install(path)
 		return nil
 	}))
-	if cache {
+	if c.Cache {
 		run(t, l.product, "go", "mod", "tidy")
 	}
 }
