@@ -12,7 +12,11 @@ if [[ $action == candidate ]]; then
   export REPO_CANDIDATE_ID=${3:?missing target} REPO_CANDIDATE_VERSION=${4:?missing version}
   python3 -IB dev/evidence.py request "$REPO_CANDIDATE_ID" "$REPO_CANDIDATE_VERSION"
 fi
-tool_paths=$(python3 -IB dev/verify.py tool-path)
+case "$action:${CI_PROFILE:-}" in
+  hosted:docs) tool_paths=$(python3 -IB dev/verify.py tool-path gitleaks jq lychee) ;;
+  hosted:integrity) tool_paths=$(python3 -IB dev/verify.py tool-path gitleaks jq) ;;
+  *) tool_paths=$(python3 -IB dev/verify.py tool-path) ;;
+esac
 export PATH="$PWD/.tools/bin:$tool_paths:$PATH"
 unset GOOS GOARCH GOEXPERIMENT GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 export GIT_NO_REPLACE_OBJECTS=1
@@ -108,7 +112,7 @@ documentation() {
   [[ $bin -ef $(command -v lychee) && $("$bin" --version) == "lychee $version" ]] ||
     { echo 'Run mise install --locked lychee and check PATH' >&2; exit 1; }
   git ls-files -z '*.md' ':!dev/templates/*' | xargs -0 "$bin" --offline --include-fragments --no-progress --
-  if [[ $mode == template ]]; then template_guides "$bin"; fi
+  if [[ $mode == template ]]; then template_guides "$bin" "$profile"; fi
 }
 
 scanned=''
@@ -172,7 +176,13 @@ if [[ $action == hosted || $action == change || $action == pr ]]; then
   if [[ $part != product ]]; then
     step secrets scan_checkout
     if [[ $profile == integrity ]]; then exit 0; fi
-    step documentation documentation
+    if [[ $profile == full || $profile == docs || $profile == generation || $profile == images ]]; then
+      step documentation documentation
+    else
+      baseline=$(jq -er .base "$report/inputs.json")
+      markdown=$(git diff --name-only "$baseline" HEAD -- '*.md')
+      if [[ -n $markdown ]]; then step documentation documentation; fi
+    fi
     if [[ $profile == docs ]]; then exit 0; fi
   fi
 fi

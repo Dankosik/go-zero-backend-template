@@ -2,14 +2,21 @@
 set -euo pipefail
 
 template_guides() {
-  local bin=$1 scratch=${REPO_SCRATCH:?}
-  go run ./dev/generator new-project example.org/links "$scratch/links"
-  python3 -IB dev/verify.py check-export "$scratch/links"
+  local bin=$1 profile=$2 scratch=${REPO_SCRATCH:?}
+  if [[ $profile == full || $profile == generation || $profile == images ]]; then
+    go run ./dev/generator new-project example.org/links "$scratch/links"
+    python3 -IB dev/verify.py check-export "$scratch/links"
+  else
+    mkdir "$scratch/links"
+    git archive HEAD build deploy docs dev | tar -xf - -C "$scratch/links"
+    cp dev/templates/product.md "$scratch/links/README.md"
+    cp dev/templates/product-security.md "$scratch/links/SECURITY.md"
+  fi
   "$bin" --offline --include-fragments --no-progress "$scratch/links/README.md" "$scratch/links/SECURITY.md"
 }
 
 needs_docker() {
-  [[ $1 == generation || $1 == images ]]
+  [[ $1 == generation || $1 == images || $1 == data ]]
 }
 
 prepare_worker() (
@@ -28,6 +35,13 @@ prepare_worker() (
 focused() {
   local files worker='' image_mode smoke_count shared
   local profile=$1 report=$2 scratch=${REPO_SCRATCH:?}
+  if [[ $profile == data ]]; then
+    local baseline
+    baseline=$(jq -er .base "$report/inputs.json")
+    step migrations python3 -IB dev/migrations.py check "$baseline"
+    step data python3 -IB dev/verify.py test template data
+    return
+  fi
   files=$(gofmt -l .)
   if [[ -n "$files" ]]; then printf 'Run just fmt to format\n%s\n' "$files" >&2; exit 1; fi
   step inventory prepare
@@ -46,7 +60,9 @@ focused() {
     *) echo "Unexpected verification profile" >&2; exit 1 ;;
   esac
   if [[ $profile != images || $smoke_count != 0 ]]; then
-    step build go build -mod=readonly ./...
+    if [[ $profile != service ]] || ! jq -e '.files | length > 0 and all(.[]; endswith("_test.go"))' "$scratch/scope.json" >/dev/null; then
+      step build go build -mod=readonly ./...
+    fi
     step tests python3 -IB dev/verify.py test template "$profile"
   fi
   if [[ $profile == contracts || $profile == generation ]]; then

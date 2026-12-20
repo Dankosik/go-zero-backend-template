@@ -12,6 +12,7 @@ The [repository workflow](ci.yml) starts one read-only Linux job per opened, reo
 | PR into another branch | `branch-verification` | Same policy against its own base |
 | Merge group | `repository-required` | Group head against group base |
 | Main push | `main-integrity` | Exact after revision against before. A created root uses full history |
+| Main push, template only | [`main-health`](health.yml) | Build and ordinary tests since the previous successful health run. Intermediate pending runs can coalesce. |
 | Manual | `manual-verification` | Full verification of the selected revision against a supplied ancestor |
 | Nightly | `nightly-verification` | Protected main against its most recent successful nightly or manual main run |
 
@@ -19,20 +20,21 @@ The [repository workflow](ci.yml) starts one read-only Linux job per opened, reo
 
 The [shared verifier](../../dev/verify.py) validates mode and provenance. Products run full PR checks without loading the template's [planner](../../dev/template_checks.py). In the template the planner checks every entry in the local Git diff from event base to tested tree with rename detection disabled. All profiles check the revision, complete history, contributor commit range and checkout for secrets. A missing baseline, unexpected merge parents or failed comparison blocks the check. Main pushes stop after integrity verification. Keep every pushed range.
 
-Every PR checks Markdown whitespace, local links and fragments, including links from untouched files. Template runs also verify a fresh export and both product guides. Remote URLs are outside this check. Select one profile per diff. Approved prose can accompany one other kind of change.
+Select the profile before installing tools. Template integrity uses only locked Gitleaks and jq. Prose also uses locked Lychee. Markdown edits check whitespace, local links and fragments across the repository, including links from untouched files and both product guides. Full, generation and image profiles verify a fresh export. Other profiles check the guides against their destination paths without installing the generator. Remote URLs are outside this check. Select one profile per diff. Approved prose can accompany one other kind of change.
 
 | Profile | Eligible inputs | Required work |
 | --- | --- | --- |
 | `docs` | Regular added or modified files on the approved list, with no possible Go embed or overlap with the export | The shared checks above. Treat both product guide destinations and their template sources as distribution paths. |
-| `service` | Active handwritten Go in a [known service package](../../dev/policy/service-tests.json), including a new test | Check the code, run the ordinary and race suites and exercise both process builds. The contents of a test body never determine race coverage. |
+| `data` | Adoption fixture migration SQL alone or with approved prose | Check the immutable SQL prefix against the actual base, lint migrations and run the entire named [data suite](../../tests/data.md), including upgrades and recovery. Mixed executable edits require full verification. |
+| `service` | Active handwritten Go in a [known service package](../../dev/policy/service-tests.json), including a new test | Check the code, run the ordinary and race suites and exercise both process builds. Test-only edits omit the separate build. The contents of a test body never determine race coverage. |
 | `contracts` | Registered HTTP or RPC sources, their owned bindings and matching profile digest updates | Run source checks, strict schema lint, ownership, two clean renders, comparison against the exact base, mixed versions and public operations. |
 | `generation` | Service templates outside the data paths, including the worker template | Add race, instrumented processes, adoption and isolated API and worker exports to the contracts checks. |
 | `images` | Stateless mounted settings, service probes or Compose | Exercise real images for the affected groups and their peers. Include dependent callers of a changed provider. Shared inputs add a generated worker. See [Docker checks](#docker-checks). |
 | `full` | All product PRs, mixed kinds, platform or module edits, toolchain, CI, security, release and distribution inputs, ownership changes, unclassified or empty diffs, deletions, renames and modes | Check all sources, dependencies, tests, contracts, image identities, scans and evidence. Template checks include independent product bootstrap and transfer rehearsal. |
 
-Full verification takes precedence for data paths. This includes SQL, adding or removing a data configuration, adapters, shared web and local runtime code, module files, generator Go code, API templates, shared image build inputs and the [data fixtures](../../tests/data.md).
+Full verification takes precedence for other data paths. This includes service SQL, adding or removing a data configuration, adapters, shared web and local runtime code, module files, generator Go code, API templates, shared image build inputs and the [data fixtures](../../tests/data.md).
 
-Every focused code change requires formatting, inventory, a module build, ordinary named tests, import boundaries, process checks and vet and lint of touched Go packages. Validate smoke files with their own tag and confirm static Linux probe activity. Full verification checks activity even when the diff also includes a workflow. A failed Git comparison or untrusted revision stops selection.
+Focused Go edits require formatting, inventory, ordinary named tests, import boundaries, process checks and vet and lint of touched packages. Test-only service changes compile in the test builds. Other focused Go changes also build the module. Validate smoke files with their own tag and confirm static Linux probe activity. Full verification checks activity even when the diff also includes a workflow. A failed Git comparison or untrusted revision stops selection.
 
 ### Docker checks
 
@@ -47,6 +49,10 @@ The cache carries its source revision. A focused batch can reuse that ancestor's
 Read the reason, tested revision, phases and first failure in the job summary. After `mise install --locked`, use `just verify-change BASE_SHA` to reproduce selection, or `just pr BASE_SHA` to force full verification including documentation. Use the original merge commit and its actual base. Local secret scans end at the tested commit. A hosted PR scans through the contributor head and checks out the merge result. Only the original event reproduces both inputs exactly.
 
 ## Background verification and recovery
+
+Each push keeps its integrity check. Main health has one running check and one pending slot. A newer pending run replaces the older pending one. The next check compares the entire range since the last successful health run so a later documentation push covers preceding code changes. A prose-only range skips compilation. Without an available ancestor, build the whole module and run all named ordinary tests. Health cannot advance the nightly baseline, write caches or produce a release receipt.
+
+On a regression stop normal integration and candidate preparation. Reproduce the failing range and restore full selection if a focused check missed the defect. Revert the affected change or submit a repair through the strict PR check. Preserve applied SQL and repair it with a later migration. Verify the repaired tip in full before resuming.
 
 After installation or lost run history, run **Repository** manually on protected main with a known, distinct ancestor SHA. A successful full run seeds the schedule. At 03:34 UTC the workflow checks the latest successful manual and scheduled runs on main using read-only Actions metadata. If the revision is unchanged it skips the full build. On Tuesday an unchanged revision still receives the source and advisory audit. A changed revision receives the full check, including fresh scans. A missing baseline or unrelated history requires another successful manual run with a reviewed baseline.
 
@@ -66,13 +72,15 @@ Compare the timed subcommands in the logs and sum job intervals separately from 
 
 ## Merging several reviews
 
-Prefer a [GitHub merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) on eligible organization repositories. On a personal repository keep strict checks enabled. From a trusted maintainer checkout with authenticated GitHub CLI, inspect `gh pr list --json number,headRefOid`. Pass only reviewed heads to the [local queue](../../dev/merge_queue.py) in the intended order.
+Prefer a [GitHub merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) on eligible organization repositories. On a personal repository keep strict checks enabled. Use one maintainer to integrate work. Agents push substantive revisions and leave base refreshes to that maintainer. From a trusted checkout inspect `gh pr list --json number,headRefOid`. Pass only independently mergeable, reviewed heads to the [local queue](../../dev/merge_queue.py) in priority order.
 
 ```sh
 python3 -I dev/merge_queue.py "$FIRST_NUMBER@$FIRST_SHA" "$SECOND_NUMBER@$SECOND_SHA"
 ```
 
-This command updates and squash-merges live PRs. It only updates the next same-repository branch when behind main and checks the update's two parents. An unexpected head, conflict, failed required status or timeout stops the queue. Inspect GitHub before resuming with the remaining reviewed heads. Stop with Ctrl-C to leave pending PRs alone. Already submitted updates or merges may complete. Never run this command from a contributor checkout or a workflow.
+This command updates and squash-merges live PRs. It prefers current green heads and refreshes one stale branch at a time against the live main ref. It verifies both update parents and pins the expected head on each write. Conflicts, missing approvals, failed checks and unexpected revisions are set aside. Other independent heads continue. The command exits unsuccessfully if any were set aside. A failed main check, timeout or ambiguous write stops the queue. Inspect the actual branch, PR and checks before resuming. Ctrl-C leaves unsubmitted work alone. Already submitted writes may complete. Never run this command from a contributor checkout or a workflow.
+
+Keep dependent changes out of that list. When they share a rollback unit, review the constituent commits and submit their combined tip as one PR against current main. Review conflict resolutions and check the whole diff. Otherwise land prerequisites first. Never wait for unrelated PRs to fill a batch.
 
 ## Hosting controls
 

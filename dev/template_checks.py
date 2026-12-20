@@ -84,6 +84,9 @@ def profile(inputs):
                                            (b":100644", b"100644", b"M")):
             return "full", "deletion, move or file mode change"
         path = os.fsdecode(filename)
+        if re.fullmatch(r"tests/adoption/testdata/([a-z][a-z0-9]*)/services/\1/migrations/[^/]+\.sql", path):
+            kinds.add("data")
+            continue
         if data_input(path, old):
             return "full", "data runtime, distribution or verification input"
         if PROSE.fullmatch(path):

@@ -49,7 +49,9 @@ func TestPolicy(t *testing.T) {
 			name, want string
 			files      []string
 		}{
-			{"sql", "full", []string{sql}}, {"platform", "full", []string{platform}}, {"postgres", "full", []string{postgres}},
+			{"sql", "data", []string{sql}}, {"platform", "full", []string{platform}}, {"postgres", "full", []string{postgres}},
+			{"sqlDocs", "data", []string{sql, "docs/roadmap.md"}}, {"sqlDistribution", "full", []string{sql, "README.md"}},
+			{"sqlRuntime", "full", []string{sql, cfg}},
 			{"configuration", "full", []string{input}}, {"mixed", "full", []string{sql, service}},
 			{"docs", "docs", []string{"docs/roadmap.md"}}, {"readme", "full", []string{"README.md"}},
 			{"stateless", "service", []string{service}}, {"listener", "images", []string{cfg}},

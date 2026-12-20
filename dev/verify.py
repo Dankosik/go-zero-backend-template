@@ -379,8 +379,9 @@ def main(cmd, *args):
     elif cmd == "inputs":
         write(Path(args[0], "inputs.json"), revision(args[1], args[2] or None))
     elif cmd == "tool-path":
-        locked_tools()
-        paths = output("mise", "bin-paths").splitlines()
+        pins = locked_tools()
+        require(set(args) <= pins.keys(), "Unknown tool selection")
+        paths = output("mise", "bin-paths", *args).splitlines()
         require(paths and all(Path(p).is_absolute() for p in paths), "Expected absolute mise tool directories")
         print(os.pathsep.join(paths))
     elif cmd == "tools":
