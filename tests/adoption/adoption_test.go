@@ -175,8 +175,11 @@ func TestAdopt(t *testing.T) {
 	checkGenerationGuards(t, product)
 	generate("add-service", "solo", "api")
 	generate("add-service", "pulse", "worker")
-	generate("generate")
 	files := snapshot(t, product)
+	generate("generate")
+	if !maps.Equal(files, snapshot(t, product)) {
+		t.Fatal("first regeneration changed the product created by add-service")
+	}
 	checkProduct(t, product, template, head, files)
 	for _, name := range []string{"services/solo/internal/handler/routes.go", "services/solo/internal/types/types.go", "internal/gen/b2bv1/b2b.pb.go", "internal/gen/b2bv1/b2b_grpc.pb.go", "services/b2b/internal/server/b2bserviceserver.go"} {
 		if err := os.Remove(filepath.Join(product, name)); err != nil {
