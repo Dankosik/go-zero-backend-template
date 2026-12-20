@@ -66,9 +66,6 @@ class ContractHistory(unittest.TestCase):
     def test_proto_lifecycle(self):
         first = self.commit()
         self.assertEqual(self.check(None)["rpc"]["status"], "not_applicable")
-        write(HTTP, 'syntax = "v1"\n\n')
-        self.commit()
-        self.assertEqual(self.check(first)["rpc"]["status"], "not_applicable")
         write(PROTO, SCHEMA)
         write("services/demo/cmd/demo/service.go", "package main\n")
         write("services/demo/service.profile", '{"name":"demo","kind":"rpc"}')
@@ -105,6 +102,7 @@ class ContractHistory(unittest.TestCase):
         write(HTTP, 'syntax = "v1"\n\n')
         second = self.commit()
         report = self.check(first)
+        self.assertEqual(report["rpc"]["status"], "not_applicable")
         self.assertEqual(report["removed"], ["web/worker"])
         self.assertEqual(report["http"]["owner_review_required"], ["web.api"])
         self.assertEqual(report["http"]["changed_blobs"]["web.api"], {

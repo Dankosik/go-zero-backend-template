@@ -28,8 +28,6 @@ def git(*args):
 
 def snapshot(commit):
     files = {}
-    if commit is None:
-        return files
     require(re.fullmatch("[0-9a-f]{40}", commit) and
             git("cat-file", "-t", commit) == b"commit\n", "Expected a full commit SHA")
     tree = git("ls-tree", "-rz", commit, "--", "api/http", "api/proto", "services")
@@ -142,15 +140,17 @@ def main(folder):
     plan = json.loads((folder / "plan.json").read_bytes())
     report = {key: inputs[key] for key in ("tested", "tree", "base", "mode")}
     require(inputs["mode"] in ("product", "template"), "Unknown repository mode")
-    require(inputs["base"] != inputs["tested"] and
-            git("rev-parse", "HEAD", "HEAD^{tree}").decode().split() == [inputs["tested"], inputs["tree"]],
+    base, tested = inputs["base"], inputs["tested"]
+    require(base != tested and
+            git("rev-parse", "HEAD", "HEAD^{tree}").decode().split() == [tested, inputs["tree"]],
             "Expected the tested commit, its tree and a distinct baseline")
-    if inputs["base"] is None:
+    if base is None:
         require(len(git("rev-list", "--parents", "-n1", "HEAD").split()) == 1,
                 "Only a root commit can bootstrap contracts")
-    old, new = snapshot(inputs["base"]), snapshot(inputs["tested"])
-    if inputs["base"] is not None:
-        git("merge-base", "--is-ancestor", inputs["base"], inputs["tested"])
+        old, new = {}, snapshot(tested)
+    else:
+        old, new = snapshot(base), snapshot(tested)
+        git("merge-base", "--is-ancestor", base, tested)
     report.update(check_targets(plan, old, new))
     report["rpc"] = check_proto(*(contracts(files, "api/proto/", ".proto") for files in (old, new)))
     report["http"] = check_http(*(contracts(files, "api/http/", ".api") for files in (old, new)))
