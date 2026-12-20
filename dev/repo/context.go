@@ -77,7 +77,6 @@ func (p platform) imageContexts(inv inventory, dest string) (err error) {
 			err = errors.Join(err, os.RemoveAll(dest))
 		}
 	}()
-	var ids []string
 	for _, t := range inv.Targets {
 		dir := path.Join(dest, t.ID)
 		if err := os.MkdirAll(path.Dir(dir), 0700); err != nil {
@@ -86,7 +85,6 @@ func (p platform) imageContexts(inv inventory, dest string) (err error) {
 		if err := p.imageContext(inv.module, t, dir); err != nil {
 			return fmt.Errorf("%s: %w", t.ID, err)
 		}
-		ids = append(ids, t.ID)
 	}
 	plan, err := json.Marshal(inv)
 	if err != nil {
@@ -95,8 +93,7 @@ func (p platform) imageContexts(inv inventory, dest string) (err error) {
 	if err := os.WriteFile(path.Join(dest, "plan.json"), plan, 0600); err != nil {
 		return err
 	}
-	_, err = fmt.Println(strings.Join(ids, "\n"))
-	return err
+	return printTargetIDs(inv.Targets)
 }
 
 func (p platform) imageContext(module string, t target, dest string) error {

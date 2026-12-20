@@ -40,12 +40,7 @@ func run(args []string) error {
 		if len(args) == 2 {
 			return printJSON(inv)
 		}
-		for _, t := range inv.Targets {
-			if _, err := fmt.Println(t.ID); err != nil {
-				return err
-			}
-		}
-		return nil
+		return printTargetIDs(inv.Targets)
 	case "linux":
 		return linux.buildAll(inv)
 	case "contexts":
@@ -94,6 +89,16 @@ func printJSON(value any) error {
 		return err
 	}
 	_, err = fmt.Println(string(data))
+	return err
+}
+
+func printTargetIDs(targets []target) error {
+	var ids strings.Builder
+	for _, t := range targets {
+		ids.WriteString(t.ID)
+		ids.WriteByte('\n')
+	}
+	_, err := fmt.Print(ids.String())
 	return err
 }
 
