@@ -22,6 +22,22 @@ The producer calls `New(destination, msg)` once after encoding the winning decis
 
 The worker registers `relay.Worker` on `outbox.Queue` with bounded concurrency. Its required `Authorize` callback checks the original stream's current permission, the producer-specific payload and the binding in the owner's decision. If any check fails the worker sends nothing. Supply the platform JetStream client's `Publish` method. The relay sends outside SQL and retains the stream, positive sequence and duplicate flag in River metadata on confirmation. The delivery must still be safe to repeat across process loss and beyond the broker duplicate window. Concurrent workers provide no per-entity ordering.
 
+## Service author experience
+
+The service decides when to emit an event and what it means. This pseudocode illustrates the intended call site. Use [Enqueue and deliver](#enqueue-and-deliver) for the current API.
+
+```go
+return db.Transaction(ctx, func(tx pgx.Tx) error {
+    if err := orders.Create(ctx, tx, order); err != nil {
+        return err
+    }
+
+    return outbox.Publish(ctx, tx, OrderCreated{OrderID: order.ID})
+})
+```
+
+Here `Publish` records the obligation in the same transaction. If enqueueing fails, the order rolls back. After commit, the shared relay handles delivery and retries with the same event ID. Consumers must tolerate redelivery.
+
 ## Investigate a final claim
 
 Do not routinely cancel required publications. A discarded or cancelled job can represent work that never ran or a publication already observed by subscribers. Stop competing repairs, exclude earlier claimants and verify the producer's decision. Compare retained history with `repair.Inspect` outside SQL. This small-stream procedure requires a stable interval, a trusted stream generation and exact read access. An unavailable record, conflicting content or moving interval prevents automatic action. An accepted sequence of zero means that the surviving range contains no match. Check archives, subscriber outcomes and any external consequences separately.
