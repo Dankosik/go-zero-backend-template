@@ -205,6 +205,10 @@ func (l *lab) checkCommands(t *testing.T, c composition) {
 		args = append(args, "./dev/migrate")
 	}
 	run(t, l.product, args...)
+	if c != (composition{}) {
+		run(t, l.product, "go", "vet", "-tags=data", "./services/notes/...")
+		run(t, l.product, "golangci-lint", "run", "--timeout=6m", "--build-tags=data", "--output.text.path=stderr", "./services/notes/...")
+	}
 }
 
 func (l *lab) solo(t *testing.T) {

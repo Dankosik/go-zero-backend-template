@@ -22,7 +22,7 @@ The [product exercises](integration/products_test.go) start outside the source c
 
 The [export tests](../dev/generator/project_test.go) force failed module resolution and conflicting destinations and require no partial output. The distribution tools, private test inputs and sample identities stay in the template. The normal cold API and worker adoption check still runs separately.
 
-Each data command goes through the product's own `just smoke` before the fault exercises reuse its inspected image ID. The smoke driver sees the committed configuration and fresh per-process files. It supplies no test identity. The separate operation tests explicitly authorize their temporary service through the fixture mount. A built image without positive smoke results cannot pass.
+The generated service also runs vet and the locked linter with its data tests enabled. Each data command goes through the product's own `just smoke` before the fault exercises reuse its inspected image ID. The smoke driver sees the committed configuration and fresh per-process files. It supplies no test identity. The separate operation tests explicitly authorize their temporary service through the fixture mount. A built image without positive smoke results cannot pass.
 
 ## From export to HTTP
 

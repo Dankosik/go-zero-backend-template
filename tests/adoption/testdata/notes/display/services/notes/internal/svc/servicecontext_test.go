@@ -43,8 +43,8 @@ func TestCloseClients(t *testing.T) {
 	go func() { done <- s.Close() }()
 	for {
 		select {
-		case <-done:
-			t.Fatal("close returned while the database lease was active")
+		case err := <-done:
+			t.Fatalf("close returned while the database lease was active (success=%t)", err == nil)
 		default:
 		}
 		next, err = pool.Acquire(ctx)
@@ -65,8 +65,8 @@ func TestCloseClients(t *testing.T) {
 		t.Fatal("client shutdown interrupted an active lease")
 	}
 	select {
-	case <-done:
-		t.Fatal("close returned before release")
+	case err := <-done:
+		t.Fatalf("close returned before release (success=%t)", err == nil)
 	default:
 	}
 	lease.Release()
