@@ -14,7 +14,7 @@ Run the [developer checks](../docs/development/README.md) on a clean checkout. [
 
 ## Reproduce a failure
 
-For a focused Dockerfile change, repeat `just verify-change "$BASE_SHA"` with `TMPDIR` set to an absolute symlink to a new temporary directory. Check all three reference images and the generated worker for scans and successful container probes. With the same Skopeo policy, a byte-identical copy in a sibling directory must still be rejected.
+On macOS, check that `mktemp -d` returns a directory under the system alias `/var/` and that `pwd -P` inside it starts with `/private/var/`. Remove the empty test directory. For a focused Dockerfile change, run `just verify-change "$BASE_SHA"` with this default temporary directory behavior. Check for scans and successful container probes on all three reference images and the generated worker. Test a custom symlink directly with Skopeo. Its policy must name the physical image directory and still reject a byte-identical copy in a sibling directory. The project exporter rejects arbitrary symlinks in destination paths.
 
 For Docker changes compare identical build-instruction, runtime label, Compose, RPC configuration and mixed generator/build patches. Check the requested and actual IDs in each batch. For mounted inputs require no registry or release receipt. For build changes require scans of the built images. On a generator plus Dockerfile change require independent adoption as well.
 
