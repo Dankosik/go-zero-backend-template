@@ -128,6 +128,24 @@ func TestRepositoryCLI(t *testing.T) {
 			t.Errorf("list --json = %s, want %s", raw, want)
 		}
 	})
+	t.Run("transitiveCacheImport", func(t *testing.T) {
+		services(t)
+		write(t, ".foundation.json", `{"module":"fixture.invalid/app","generator_version":"1","source_commit":"0123456789012345678901234567890123456789","cache":"true"}`)
+		write(t, "deploy/valkey.conf", "")
+		write(t, "internal/platform/redis/client.go", "package redis\n")
+		write(t, "internal/platform/redis/client_test.go", "package redis\n")
+		write(t, "internal/view/view.go", "package view\nimport _ \"fixture.invalid/app/internal/platform/redis\"\n")
+		write(t, "services/atlas/cmd/atlas/entry.go", "package main\nimport _ \"fixture.invalid/app/internal/view\"\nfunc main() {}\n")
+		const config = "services/atlas/etc/atlas.yaml"
+		write(t, config, "Cache: {}\n")
+		output(t, cli, "list", "--json")
+		output(t, cli, "context", "atlas/atlas", filepath.Join(t.TempDir(), "image"))
+		write(t, config, "Profile: local\n")
+		reject(t, cli, "Cache section must match atlas/atlas imports", "list", "--json")
+		write(t, config, "Cache: {}\n")
+		write(t, "services/atlas/etc/worker.yaml", "Cache: {}\n")
+		reject(t, cli, "Cache section must match atlas/worker imports", "list", "--json")
+	})
 	t.Run("selection", func(t *testing.T) {
 		services(t)
 		reject(t, cli, "atlas/worker", "build", "worker")

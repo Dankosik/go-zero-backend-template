@@ -8,7 +8,7 @@ A capability is a selectable unit of behavior. It may be a framework configurati
 | --- | --- | --- |
 | [postgres](postgres/README.md) | pgx pool, verified connections, migration conventions, transaction ownership and probes | Schema, queries, lock policy and atomic boundary |
 | [redis](redis/README.md) | go-redis client, local Valkey, connection limits, key isolation and diagnostics | Whether to use the store and which operations tolerate retries |
-| [cache](cache/README.md) | Cache-aside, expiry, miss coalescing and bounded fallback | Freshness, keys, invalidation and authoritative reads |
+| [cache](cache/README.md) | Cache-aside, sample-age checks, expiry and bounded fallback | Freshness, keys, invalidation and authoritative reads |
 | [jetstream](jetstream/README.md) | NATS connections, stored publication, durable subscriptions and recovery signals | Subjects, consumers, ordering requirements and retention objectives |
 | [outbox](outbox/README.md) | Durable publication intent in a PostgreSQL transaction, relay and redrive | Which state transition creates an event and its immutable contents |
 | [inbox](inbox/README.md) | Deduplication of local effects, commit and acknowledgement sequence | Consumer identity and the mutation to apply |

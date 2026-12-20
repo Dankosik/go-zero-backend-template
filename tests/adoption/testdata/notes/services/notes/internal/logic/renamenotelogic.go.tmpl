@@ -19,10 +19,13 @@ type RenameNoteLogic struct {
 	ctx   context.Context
 	notes repository.Notes
 	actor int64
+	{{- if .Cache}}
+	preview *repository.Preview
+	{{- end}}
 }
 
 func NewRenameNoteLogic(ctx context.Context, s *svc.ServiceContext) *RenameNoteLogic {
-	return &RenameNoteLogic{ctx: ctx, notes: s.Notes, actor: s.Actor}
+	return &RenameNoteLogic{ctx: ctx, notes: s.Notes, actor: s.Actor{{if .Cache}}, preview: s.Preview{{end}}}
 }
 
 func (l *RenameNoteLogic) RenameNote(req *types.RenameNoteRequest) (*types.RenameNoteResponse, error) {
@@ -47,5 +50,8 @@ func (l *RenameNoteLogic) RenameNote(req *types.RenameNoteRequest) (*types.Renam
 	case err != nil:
 		return nil, err
 	}
+	{{- if .Cache}}
+	l.preview.Invalidate(l.ctx, *req.ID, result)
+	{{- end}}
 	return &types.RenameNoteResponse{Revision: result.Revision}, nil
 }

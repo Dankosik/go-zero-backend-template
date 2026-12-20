@@ -10,3 +10,12 @@ Postgres:
   PasswordFile: /run/notes/password
   CAFile: /run/notes/ca.crt
   MaxConns: 4
+{{- if .Cache}}
+Cache:
+  Address: 127.0.0.1:6380
+  User: notes_display
+  PasswordFile: /run/notes/cache
+  CAFile: /run/notes/ca.crt
+  MaxConns: 2
+TrustedClock: true
+{{- end}}

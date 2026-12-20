@@ -65,13 +65,12 @@ Update [mise.toml](../mise.toml), regenerate [mise.lock](../mise.lock) with `mis
 
 The primary kind is `api`, `rpc` or `worker`. Additional executable roles, such as an Outbox relay, are explicit. A peer client must not silently create a new server. Validate service names, prevent paths escaping the destination, resolve peer owners and reject missing requirements before touching the checkout.
 
-`add-service` supports `--rpc-client=NAME`. Create the peer first. Select `--postgres` on **new-project** to install the integration. The [product guide](templates/product.md#select-postgresql) describes the editable wiring. Other options below describe planned work.
+`add-service` supports `--rpc-client=NAME`. Create the peer first. Select `--postgres` and `--cache` independently on **new-project**. The [product guide](templates/product.md#select-postgresql) describes the editable wiring. Other options below describe planned work.
 
 | Option | Result |
 | --- | --- |
 | `--postgres` | Optional export of the pgx constructor, Goose tool, operator SQL and recipe. Each command opts in through its actual imports and Postgres YAML. The owner supplies migrations. |
-| `--redis` | Direct go-redis with local Valkey and verified TLS outside local isolation. |
-| `--cache` | Selects `--redis` and adds scoped singleflight, origin limits and outage tests. |
+| `--cache` | Direct go-redis with verified TLS, standalone Valkey configuration and client tests. The service defines display freshness and admission. |
 | `--rpc-client=catalog` | Installed typed peer connection, deadlines and shutdown. Depend on the contract only. |
 | `--jetstream` | nats.go connection, deployment-owned stream and consumer setup with the NATS CLI. |
 | `--outbox` | Selects PostgreSQL, jobs and JetStream. The API enqueues locally. A separate `cmd/<name>-worker` owns publication, alerts and recovery. |

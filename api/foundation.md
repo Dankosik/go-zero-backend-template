@@ -6,9 +6,10 @@ operation creates a charge or requires a customer identity.
 
 ## Disposable data API
 
-[Notes](../tests/adoption/testdata/notes/api/http/notes.api) runs only in an isolated test product. Its process supplies a test space and actor and reads current permission before decoding each protected request, including a replay. A missing grant returns 403. The fixture supplies no identity mechanism for real traffic. Quotes, Rates and Standalone keep their existing contracts.
+[Notes](../tests/adoption/testdata/notes/api/http/notes.api.tmpl) runs only in an isolated test product. Its process supplies a test space and actor and reads current permission before decoding each protected request, including a replay. A missing grant returns 403. The fixture supplies no identity mechanism for real traffic. Quotes, Rates and Standalone keep their existing contracts.
 
 * `POST /v1/notes/get` takes one positive `id` and returns the current title and revision from the primary. A missing row returns 404.
+* With the cache selected, `POST /v1/notes/display` accepts the same shape. It can show an older public title within the [declared limit](../internal/platform/cache/README.md). It can return 503 under admission pressure. A cache outage alone leaves the API ready.
 * `POST /v1/notes/rename` takes a positive `id`, a positive `expected` revision below the maximum signed 64-bit integer, a nonzero lowercase canonical UUID `op` and a UTF-8 `title` of 1–512 bytes without NUL. Keep the key and exact input before sending. A success returns 200 with the accepted revision. A later successful change cannot alter that reply.
 * A revision conflict or reused key with a different input returns 409 `conflict`. Resource refusal returns 503. A known timeout can return 504. A lost commit reply returns 500 `outcome_unknown` while HTTP still works. After this response or a lost transport, reconcile at the primary and use only the identical request and key. Ordinary 500 remains `internal`.
 

@@ -23,7 +23,7 @@ import (
 )
 
 func run(args []string) error {
-	const usage = "new-project MODULE DEST [--postgres]"
+	const usage = "new-project MODULE DEST [--postgres] [--cache]"
 	if len(args) > 0 && args[0] == "new-project" {
 		if len(args) < 3 {
 			return errors.New("use " + usage)
@@ -34,8 +34,13 @@ func run(args []string) error {
 }
 
 func newProject(modulePath, destination string, options ...string) error {
-	if len(options) > 1 || len(options) == 1 && options[0] != "--postgres" {
-		return errors.New("expected at most one --postgres option")
+	for i, option := range options {
+		if _, ok := optionalAssets[option]; !ok {
+			return fmt.Errorf("unknown project option %q, expected --postgres or --cache", option)
+		}
+		if slices.Contains(options[:i], option) {
+			return fmt.Errorf("expected at most one %s option", option)
+		}
 	}
 	if err := module.CheckPath(modulePath); err != nil {
 		return err
@@ -53,11 +58,11 @@ func newProject(modulePath, destination string, options ...string) error {
 		return errors.New("run new-project from the template repository root")
 	}
 	commit = strings.TrimSpace(commit)
-	files, err := projectFiles(commit, len(options) != 0)
+	files, err := projectFiles(commit, options)
 	if err != nil {
 		return err
 	}
-	if err := configureProject(files, commit, modulePath); err != nil {
+	if err := configureProject(files, commit, modulePath, options...); err != nil {
 		return err
 	}
 	var p plan
@@ -175,13 +180,18 @@ var projectAssets = []string{
 	"dev/templates/goctl/rpc/logic.tpl", "dev/templates/goctl/rpc/logic-func.tpl",
 }
 
-var postgresAssets = []string{
-	"dev/migrate/main.go", "dev/migrate/main_test.go", "dev/migrate/history.go", "dev/migrate/manifest.go",
-	"dev/postgres.just", "dev/migrations.py", "deploy/postgres.sql",
-	"internal/platform/postgres/pool.go", "internal/platform/postgres/pool_test.go",
+var optionalAssets = map[string][]string{
+	"--postgres": {
+		"dev/migrate/main.go", "dev/migrate/main_test.go", "dev/migrate/history.go", "dev/migrate/manifest.go",
+		"dev/postgres.just", "dev/migrations.py", "deploy/postgres.sql",
+		"internal/platform/postgres/pool.go", "internal/platform/postgres/pool_test.go",
+	},
+	"--cache": {
+		"internal/platform/redis/client.go", "internal/platform/redis/client_test.go", "deploy/valkey.conf",
+	},
 }
 
-func projectFiles(commit string, postgres bool) (map[string][]byte, error) {
+func projectFiles(commit string, options []string) (map[string][]byte, error) {
 	assets := map[string]string{
 		"dev/templates/product.md":                "README.md",
 		"dev/templates/product-security.md":       "SECURITY.md",
@@ -190,8 +200,8 @@ func projectFiles(commit string, postgres bool) (map[string][]byte, error) {
 	for _, name := range projectAssets {
 		assets[name] = name
 	}
-	if postgres {
-		for _, name := range postgresAssets {
+	for _, option := range options {
+		for _, name := range optionalAssets[option] {
 			assets[name] = name
 		}
 	}
@@ -226,7 +236,7 @@ func projectFiles(commit string, postgres bool) (map[string][]byte, error) {
 	return files, nil
 }
 
-func configureProject(files map[string][]byte, commit, modulePath string) error {
+func configureProject(files map[string][]byte, commit, modulePath string, options ...string) error {
 	for _, name := range []string{".foundation.json", ".foundation-files.json"} {
 		if _, exists := files[name]; exists {
 			return fmt.Errorf("conflicting product output %q", name)
@@ -272,8 +282,8 @@ func configureProject(files map[string][]byte, commit, modulePath string) error 
 		"module":            modulePath,
 		"generator_version": "1",
 	}
-	if _, selected := files["dev/postgres.just"]; selected {
-		provenance["postgres"] = "true"
+	for _, option := range options {
+		provenance[strings.TrimPrefix(option, "--")] = "true"
 	}
 	manifest, err := json.MarshalIndent(provenance, "", "  ")
 	if err != nil {

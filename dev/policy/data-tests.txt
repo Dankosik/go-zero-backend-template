@@ -25,3 +25,13 @@ TestData/upgrade/history
 TestData/upgrade/postconditions
 TestData/upgrade/appendOnly
 TestData/upgrade/faults
+TestCache
+TestCache/client
+TestCache/display
+TestCache/revoked
+TestCache/access
+TestCache/pause
+TestCache/deniedWrites
+TestCache/preview
+TestCache/outage
+TestCache/recovery

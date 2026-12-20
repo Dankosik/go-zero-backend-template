@@ -39,6 +39,16 @@ Use the manifest from the locally saved OCI image and verify its config digest a
 
 Two concurrent migrators must both reach the database before the test releases the advisory lock. Observe the DDL backend holding that same lock, then exercise lock timeout and session loss. Check the remaining catalog and both ledgers. Repeat with an ordinary migration failing after DDL, a completed concurrent index followed by failed version insertion and an invalid unique index. Verify refusal to proceed on an apparently successful empty Up after a grant is withdrawn.
 
+## Optional display
+
+The [cache matrix](integration/cache_test.go) uses the same service inputs with the display extension enabled. Both processes keep their authoritative read and write paths. Exercise TLS name and CA refusals, password denial, the exact Valkey ACL and no unexpected ACL log entries on the positive path. Count actual SELECT calls with pg_stat_statements. A valid hit must succeed even while the database table is blocked. Distinguish a miss, empty data, invalid fields, wrong scope, expired or future samples and an outage.
+
+The permission probe alone can write the synthetic grant file. Wait for 100 Continue to prove admission to body decoding, revoke access and require 403. The application always sees a read-only mount. A slow authorization check must finish before the final age decision.
+
+Coordinate the old SELECT, a committed edit, DEL and a late SET. Observe the released lease before SET and the original timestamp after it. Hold a GET response across its deadline, cancel a caller and exhaust both single-slot pools. Reject a slow source result. Deny SET and DEL independently of the database outcome. Extend a stale key's TTL and require the newer source value once its sample expires.
+
+Pause and stop Valkey. Use fixed arrival times across both processes, both repeated and distinct keys, and an independent active write and readiness request. Observe four blocked reads, fast refusal and the recovered replicas filling and hitting the cache. Read the sent, served, refused, SQL, p95 and p99 observations together. This local workload tests admission and failure recovery. It establishes no fleet quota, production SLO or Redis compatibility.
+
 ## Recovery and evidence
 
 Use the [PostgreSQL procedure](../internal/platform/postgres/README.md) to investigate target refusals. A failed gate stops handoff. Preserve the last compatible application and data history. Recreate only the disposable test cluster. The [network owner](integration/cluster_test.go) outlives the stores. Cleanup removes containers by exact ID and checks the local image tag still refers to the built image. For interrupted runs verify the namespace and test mounts first.

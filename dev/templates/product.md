@@ -98,6 +98,25 @@ just migration-bundle ledger/ledger "$image_digest" ../ledger-schema
 
 Use the real digest from the tested image. The command stages a new migration directory. Keep the externally approved manifest digest and immutable SQL even if rollout fails. A local package only rehearses the handoff. See [schema release and recovery](docs/operations/release.md#postgresql-artifacts) before any deployment.
 
+## Select a cache
+
+An export with `--cache` includes the direct client in `internal/platform/redis` and `deploy/valkey.conf`. It can stand alone. Check the command's imports and add the matching Cache mapping only to that command. For a service called ledger use the following local values.
+
+```yaml
+Cache:
+  Address: 127.0.0.1:6380
+  User: ledger_display
+  PasswordFile: /run/ledger/cache
+  CAFile: /run/ledger/ca.crt
+  MaxConns: 2
+```
+
+Mount the CA, server certificate and key and a private users.acl at the paths in the server configuration. Disable the default login and use a separate operator. Start the application ACL with no commands and no keys. Grant GET, SET and DEL for the exact display prefix only. Use Valkey 9.2.2 on an isolated loopback. Provision each secret separately. Keep cache data disposable.
+
+Use `redis.NewClient("ledger", c.Cache)` once per process. Close after the last request. Keep the optional store out of readiness. Bound concurrency before GET and rate before the source. Never issue SET with zero lifetime. Check access, representation identity, size and sample age after waiting. Use the time before an authoritative read. Include clock error in the bound. If the bound cannot be established, bypass reuse and keep the same source limits. Return 503 on insufficient source capacity or freshness.
+
+Release the database connection before optional cache writes. Only a confirmed new change may trigger a best-effort DEL. Replays, uncertain outcomes and shutdown skip it. Keep prices for purchase, stock, permissions and operation receipts outside the display cache. Change the prefix after incompatible changes or a lost source history.
+
 ## Verify the product
 
 Use `just test solo` while editing. Run `just verify-change BASE_SHA` on a clean commit with Lychee 0.24.2 installed to reproduce the PR checks. Product PRs receive full verification. Keep the strict `repository-required` status. Main pushes check history and secrets. After enabling protection run Repository manually on main with a distinct known ancestor to seed nightly full verification. Repeat if run history expires. A failed full check blocks candidate preparation until the repair passes.

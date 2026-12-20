@@ -5,14 +5,26 @@ import (
 	"time"
 
 	"example.org/library/internal/platform/postgres"
+	{{- if .Cache}}
+	"example.org/library/internal/platform/redis"
+	{{- end}}
 	"example.org/library/services/notes/internal/config"
 	"example.org/library/services/notes/internal/repository"
+	{{- if .Cache}}
+
+	goredis "github.com/redis/go-redis/v9"
+	"github.com/zeromicro/go-zero/core/logx"
+	{{- end}}
 )
 
 type ServiceContext struct {
 	Config config.Config
 	Notes  repository.Notes
 	Actor  int64
+	{{- if .Cache}}
+	Preview *repository.Preview
+	cache *goredis.Client
+	{{- end}}
 }
 
 func NewServiceContext(c config.Config, spaceID, actor int64) (*ServiceContext, error) {
@@ -30,6 +42,14 @@ func NewServiceContext(c config.Config, spaceID, actor int64) (*ServiceContext, 
 		s.Close()
 		return nil, err
 	}
+	{{- if .Cache}}
+	s.cache, err = redis.NewClient("notes", c.Cache)
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+	s.Preview = repository.NewPreview(s.Notes, s.cache, c.TrustedClock)
+	{{- end}}
 	return s, nil
 }
 
@@ -40,5 +60,12 @@ func (s *ServiceContext) Ready(parent context.Context) bool {
 }
 
 func (s *ServiceContext) Close() {
+	{{- if .Cache}}
+	if s.cache != nil {
+		if err := s.cache.Close(); err != nil {
+			logx.Error("notes cache close failed")
+		}
+	}
+	{{- end}}
 	s.Notes.DB.Close()
 }

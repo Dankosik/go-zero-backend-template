@@ -3,9 +3,16 @@ package config
 import (
 	"example.org/library/internal/platform/local"
 	"example.org/library/internal/platform/postgres"
+	{{- if .Cache}}
+	"example.org/library/internal/platform/redis"
+	{{- end}}
 )
 
 type Config struct {
 	local.Config
 	Postgres postgres.Config
+	{{- if .Cache}}
+	Cache redis.Config
+	TrustedClock bool
+	{{- end}}
 }
