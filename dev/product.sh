@@ -1,10 +1,121 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+template_guides() {
+  local bin=$1 profile=$2 scratch=${REPO_SCRATCH:?}
+  if [[ $profile == full || $profile == generation || $profile == images ]]; then
+    go run ./dev/generator new-project example.org/links "$scratch/links"
+    python3 -IB dev/verify.py check-export "$scratch/links"
+  else
+    mkdir "$scratch/links"
+    git archive HEAD build deploy docs dev | tar -xf - -C "$scratch/links"
+    cp dev/templates/product.md "$scratch/links/README.md"
+    cp dev/templates/product-security.md "$scratch/links/SECURITY.md"
+  fi
+  "$bin" --offline --include-fragments --no-progress "$scratch/links/README.md" "$scratch/links/SECURITY.md"
+}
+
+needs_docker() {
+  [[ $1 == generation || $1 == images || $1 == data ]]
+}
+
+prepare_worker() (
+  local scratch=${REPO_SCRATCH:?}
+  cd "$scratch/links"
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  go run ./dev/generator add-service clock worker
+  git init -q -b main
+  git add --all
+  git -c user.email=checks@example.invalid -c user.name=Checks commit -qm 'Worker image input'
+  mkdir "$scratch/worker"
+  go run ./dev/repo list --json >"$scratch/worker/plan.json"
+  jq -e '[.targets[].id] == ["clock/clock"]' "$scratch/worker/plan.json" >/dev/null
+)
+
+focused() {
+  local files worker='' image_mode smoke_count shared
+  local profile=$1 report=$2 scratch=${REPO_SCRATCH:?}
+  if [[ $profile == data ]]; then
+    local baseline
+    baseline=$(jq -er .base "$report/inputs.json")
+    step migrations python3 -IB dev/migrations.py check "$baseline"
+    step data python3 -IB dev/verify.py test template data
+    return
+  fi
+  files=$(gofmt -l .)
+  if [[ -n "$files" ]]; then printf 'Run just fmt to format\n%s\n' "$files" >&2; exit 1; fi
+  step inventory prepare
+  step scope python3 -IB dev/verify.py scope "$report"
+  case "$profile" in
+    contracts|generation)
+      step tools just tools
+      step schema just schema
+      step bindings go run ./dev/generator check
+      step regeneration regenerate ;;
+    images)
+      image_mode=$(jq -er '.image_mode | select(. == "runtime" or . == "check")' "$scratch/scope.json")
+      smoke_count=$(jq -er '.smoke | length' "$scratch/scope.json")
+      shared=$(jq -er '.images | contains(["*"]) | tostring' "$scratch/scope.json") ;;
+    service) ;;
+    *) echo "Unexpected verification profile" >&2; exit 1 ;;
+  esac
+  if [[ $profile != images || $smoke_count != 0 ]]; then
+    if [[ $profile != service ]] || ! jq -e '.files | length > 0 and all(.[]; endswith("_test.go"))' "$scratch/scope.json" >/dev/null; then
+      step build go build -mod=readonly ./...
+    fi
+    step tests python3 -IB dev/verify.py test template "$profile"
+  fi
+  if [[ $profile == contracts || $profile == generation ]]; then
+    step contracts python3 -IB dev/contracts.py "$report"
+  fi
+  if [[ $profile == generation ]]; then
+    step consumer bash dev/product.sh "$report" export
+  elif [[ $profile == images ]]; then
+    if [[ $image_mode == check ]]; then step audit-tools just audit-tools; fi
+    if [[ $shared == true ]]; then
+      step worker prepare_worker
+      worker="$scratch/links"
+    fi
+    step images bash dev/images.sh "$image_mode" "$scratch/images" "$worker"
+  fi
+}
+
+join_product() {
+  local artifact deadline state count
+  local report=$1 scratch=${REPO_SCRATCH:?}
+  artifact="product-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+  export GH_TOKEN=${2:?Missing receipt token}
+  deadline=$((SECONDS+2400))
+  while true; do
+    state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" |
+      jq -er '[.jobs[] | select(.name == "isolated-product")] |
+        if length == 0 then "absent"
+        elif length != 1 or (.[0].run_attempt | tostring) != env.GITHUB_RUN_ATTEMPT or
+             (.[0].run_id | tostring) != env.GITHUB_RUN_ID or .[0].head_sha != env.GITHUB_SHA
+        then error("Unexpected isolated product job")
+        elif .[0].status == "completed" then .[0].conclusion
+        else "pending" end')
+    case "$state" in
+      success) break ;;
+      pending|absent) ;;
+      *) echo "Isolated product job ended with $state" >&2; exit 1 ;;
+    esac
+    (( SECONDS < deadline )) || { echo "Isolated product job still $state" >&2; exit 1; }
+    sleep 10
+  done
+  count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$artifact" --jq '.total_count')
+  [[ $count == 1 ]] || { echo 'Missing or ambiguous product receipt' >&2; exit 1; }
+  gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$artifact" --dir "$scratch/product"
+  unset GH_TOKEN
+  python3 -IB dev/verify.py join "$report"
+}
+
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
+
 if [[ ${1:-} != --isolated ]]; then
   report=${1:?expected an absolute report directory}
   scope=${2:-full}
-  case "$scope" in full|export|both) ;; *) exit 2 ;; esac
+  case "$scope" in full|export) ;; *) exit 2 ;; esac
   [[ $report == /* && -d $report && ! -e $report/product.json && ! -L $report/product.json ]]
   changes=$(git status --porcelain --untracked-files=all)
   [[ $(cat dev/policy/mode) == template && -z $changes ]]
@@ -31,6 +142,7 @@ if [[ ${1:-} != --isolated ]]; then
   (
     cd "$stage"
     env -i HOME="$stage/home" TMPDIR="$stage/tmp" PATH="$stage/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+      MISE_CEILING_PATHS="$stage" \
       DOCKER_HOST="$socket" DOCKER_CONFIG="$stage/docker" GOENV=off GOWORK=off GOTOOLCHAIN=local \
       GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 REPO_GRYPE_SEED="${REPO_GRYPE_SEED:-}" \
       bash check.sh --isolated "$revision" "$source_root" "$scope"
@@ -72,8 +184,16 @@ module=$1 name=$2 kind=$3 revision=$4
 [[ ! -e /var/run/docker.sock && ! -e /run/docker.sock && -z ${DOCKER_HOST:-} ]]
 [[ ! -e .git && ! -e .tools && ! -e .env && ! -e dev/product.sh && ! -e services ]]
 [[ $(cat dev/policy/mode) == product ]]
-version=$(awk '$1=="version:" {print $2}' .github/workflows/ci.yml)
-sha=$(awk '$1=="sha256:" {print $2}' .github/workflows/ci.yml)
+pin=$(awk '
+  /^      - / {
+    mise = ($2 == "uses:" && $3 ~ /^jdx\/mise-action@[a-f0-9]+$/ && length($3) == length("jdx/mise-action@") + 40)
+    actions += mise
+  }
+  mise && /^          version: / { version = $2; versions++ }
+  mise && /^          sha256: / { sha = $2; hashes++ }
+  END { if (actions != 1 || versions != 1 || hashes != 1) exit 1; print version, sha }
+' .github/workflows/ci.yml) || { echo "Expected one pinned mise-action toolchain" >&2; exit 1; }
+read -r version sha <<<"$pin"
 [[ $version =~ ^[0-9]{4}\.[0-9]{1,2}\.[0-9]+$ && $sha =~ ^[a-f0-9]{64}$ ]]
 if [[ $kind == api ]]; then
   [[ -z $(ls -A "$HOME") ]]
@@ -143,48 +263,49 @@ plain() (
     go mod verify
     go mod tidy -diff
   '
-  if [[ $scope == export ]]; then
-    mkdir "$stage/clock"
-    git -C "$stage/events" archive HEAD | tar -xf - -C "$stage/clock"
-    args+=(--mount "type=bind,src=$stage/clock,dst=/clock,readonly")
-  fi
+  mkdir "$stage/clock"
+  git -C "$stage/events" archive HEAD | tar -xf - -C "$stage/clock"
+  args+=(--mount "type=bind,src=$stage/clock,dst=/clock,readonly")
   docker run "${args[@]}" --pull never --network none -v "$volume:/go/pkg/mod:ro" -e GOPROXY=off \
     "$builder" bash -euo pipefail -c '
       [[ ! -e .git && ! -e .tools && ! -e .env ]]
       for tool in goctl just protoc buf; do
         if command -v "$tool"; then exit 1; fi
       done
+      require_smoke() {
+        tee /tmp/probe
+        [[ $(grep -c "^=== RUN   TestSmoke$" /tmp/probe) == 1 &&
+           $(grep -c "^--- PASS: TestSmoke (" /tmp/probe) == 1 ]] &&
+          ! grep -q -- "--- SKIP:" /tmp/probe ||
+          { echo "Missing, duplicate or skipped TestSmoke in $PWD" >&2; exit 1; }
+      }
+      stop_service() {
+        kill -TERM "$pid"
+        (sleep 8; kill -KILL "$pid") &
+        timer=$!
+        wait "$pid"
+        kill "$timer"
+      }
       go build -mod=readonly ./...
       go test -mod=readonly -count=1 ./...
       go build -mod=readonly -o /tmp/meter ./services/meter/cmd/meter
       /tmp/meter &
       pid=$!
       SMOKE_MODE=healthy SMOKE_ADDR=127.0.0.1:8080 go test -mod=readonly -count=1 -tags=smoke \
-        -v -run "^TestSmoke$" ./services/meter/smoke/meter | tee /tmp/probe
-      grep -q "^--- PASS: TestSmoke " /tmp/probe
-      kill -TERM "$pid"
-      (sleep 8; kill -KILL "$pid") &
-      timer=$!
-      wait "$pid"
-      kill "$timer"
-      if [[ -d /clock ]]; then
-        cd /clock
-        go build -mod=readonly -o /tmp/worker ./services/clock/cmd/clock
-        go test -mod=readonly -tags=smoke -c -o /tmp/probe-worker ./services/clock/smoke/clock
-        /tmp/worker >/tmp/events 2>&1 &
-        pid=$!
-        for ((i=0;i<100;i++)); do
-          if [[ $(grep -c "worker tick" /tmp/events || true) -ge 2 ]]; then break; fi
-          sleep 0.1
-        done
-        kill -TERM "$pid"
-        (sleep 8; kill -KILL "$pid") &
-        timer=$!
-        wait "$pid"
-        kill "$timer"
-        SMOKE_MODE=stopped /tmp/probe-worker -test.v -test.run "^TestSmoke$" </tmp/events | tee /tmp/result
-        grep -q "^--- PASS: TestSmoke " /tmp/result
-      fi
+        -v -run "^TestSmoke$" ./services/meter/smoke/meter | require_smoke
+      stop_service
+      cd /clock
+      go build -mod=readonly -o /tmp/worker ./services/clock/cmd/clock
+      go test -mod=readonly -tags=smoke -c -o /tmp/probe-worker ./services/clock/smoke/clock
+      /tmp/worker >/tmp/events 2>&1 &
+      pid=$!
+      for ((i=0;i<100;i++)); do
+        if [[ $(grep -c "worker tick" /tmp/events || true) -ge 2 ]]; then break; fi
+        sleep 0.1
+      done
+      stop_service
+      ((i < 100)) || { echo "Worker did not emit two ticks" >&2; exit 1; }
+      SMOKE_MODE=stopped /tmp/probe-worker -test.v -test.timeout=20s -test.run "^TestSmoke$" </tmp/events | require_smoke
     '
 )
 
@@ -202,18 +323,16 @@ plain
 if [[ $scope == export ]]; then exit 0; fi
 mise trust
 mise install --locked
-paths=$(mise bin-paths | paste -sd: -)
+paths=$(python3 -IB dev/verify.py tool-path)
 export PATH="$paths:$PATH"
-if [[ $scope == full ]]; then
-  just bootstrap
-  tested=$(git rev-parse HEAD)
-  jq -e --arg tested "$tested" '
-    .status=="pass" and .tested==$tested and
-    .phases==["plain","source","contracts","security","images"] and (.tests|length)>0
-  ' out/reports/checks.json >/dev/null
-  jq -e '[.targets[].id]==["meter/meter"]' out/reports/plan.json >/dev/null
-  cp out/reports/images/meter/meter/image.json "$stage/meter.json"
-fi
+just bootstrap
+tested=$(git rev-parse HEAD)
+jq -e --arg tested "$tested" '
+  .status=="pass" and .tested==$tested and
+  .phases==["plain","source","contracts","security","images"] and (.tests|length)>0
+' out/reports/checks.json >/dev/null
+jq -e '[.targets[].id]==["meter/meter"]' out/reports/plan.json >/dev/null
+cp out/reports/images/meter/meter/image.json "$stage/meter.json"
 
 cd "$stage/events"
 mise trust
@@ -223,7 +342,6 @@ mkdir "$stage/worker" "$REPO_SCRATCH"
 go run ./dev/repo list --json >"$stage/worker/plan.json"
 jq -e '[.targets[].id]==["clock/clock"]' "$stage/worker/plan.json" >/dev/null
 bash dev/images.sh verify "$stage/worker"
-if [[ $scope != full ]]; then exit 0; fi
 worker=$(git rev-parse HEAD)
 jq -es --arg revision "$revision" --arg tested "$tested" --arg worker "$worker" --arg image "$generation_image" '
   select(length==3) | .[0] as $api | .[1] as $job | .[2] as $probe |

@@ -3,6 +3,10 @@ set -euo pipefail
 
 export GOWORK=off GOTOOLCHAIN=local GOENV=off GOFLAGS=''
 root=$PWD
+if [[ $1 == release ]]; then
+  paths=$(python3 -IB dev/verify.py tool-path)
+  export PATH="$root/.tools/bin:$paths:$PATH"
+fi
 go_version=$(awk '$1 == "go" {print $2}' go.mod)
 [[ $(go env GOVERSION) == "go$go_version" ]] || { echo "Use Go $go_version" >&2; exit 1; }
 
@@ -32,24 +36,29 @@ case "$1" in
     docker buildx version
     docker compose version
     ;;
-  install)
+  install|audit)
+    [[ $# == 1 || ( $1 == install && $# == 2 && $2 == --api ) ]] || { echo 'Use install [--api] or audit' >&2; exit 2; }
     mkdir -p .tools/bin
     stage=$(mktemp -d "$root/.tools/install.XXXXXXXX")
     trap 'rm -r -- "$stage"' EXIT
     export GOBIN="$stage/bin"
-    cp dev/tools/goctl/go.mod.in "$stage/go.mod"
-    cp dev/tools/goctl/go.sum.in "$stage/go.sum"
-    go -C "$stage" mod download
-    go -C "$stage" mod verify
-    go -C "$stage" install -mod=readonly github.com/zeromicro/go-zero/tools/goctl
-    cmp dev/tools/goctl/go.mod.in "$stage/go.mod"
-    cmp dev/tools/goctl/go.sum.in "$stage/go.sum"
-    go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
-    go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
-    PATH="$GOBIN:$PATH" go run ./dev/generator verify-tools
-    for tool in goctl protoc-gen-go protoc-gen-go-grpc; do
-      mv "$GOBIN/$tool" .tools/bin/
-    done
+    inputs=$(cksum dev/tools/go.mod dev/tools/go.sum)
+    if [[ $1 == install ]]; then
+      tools=(github.com/zeromicro/go-zero/tools/goctl)
+      if [[ $# == 1 ]]; then
+        tools+=(google.golang.org/protobuf/cmd/protoc-gen-go google.golang.org/grpc/cmd/protoc-gen-go-grpc)
+      fi
+      go -C dev/tools install -mod=readonly "${tools[@]}"
+      PATH="$GOBIN:$PATH" go run ./dev/generator verify-tools "${@:2}"
+    else
+      go -C dev/tools install -mod=readonly golang.org/x/vuln/cmd/govulncheck
+      PATH="$GOBIN:$PATH" go run ./dev/generator verify-tools govulncheck
+      go install github.com/google/go-licenses/v2@v2.0.1
+      CGO_ENABLED=0 go install -tags 'containers_image_openpgp exclude_graphdriver_btrfs exclude_graphdriver_devicemapper' go.podman.io/skopeo/cmd/skopeo@v1.25.2
+    fi
+    go -C dev/tools mod verify
+    [[ $(cksum dev/tools/go.mod dev/tools/go.sum) == "$inputs" ]] || { echo 'Tool manifests changed during installation' >&2; exit 1; }
+    mv "$GOBIN"/* .tools/bin/
     ;;
   messaging)
     export GOBIN="$root/.tools/bin"
@@ -69,18 +78,7 @@ case "$1" in
     if [[ -d "$bin/linux_$2" ]]; then bin="$bin/linux_$2"; fi
     mv "$bin/nats" "$bin/nats-server" "$dest/"
     ;;
-  audit)
-    export GOBIN="$root/.tools/bin"
-    mkdir -p "$GOBIN"
-    go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
-    go install github.com/google/go-licenses/v2@v2.0.1
-    CGO_ENABLED=0 go install -tags 'containers_image_openpgp exclude_graphdriver_btrfs exclude_graphdriver_devicemapper' go.podman.io/skopeo/cmd/skopeo@v1.25.2
-    ;;
   core|image|release)
-    if [[ $1 == release ]]; then
-      paths=$(mise bin-paths | paste -sd: -)
-      export PATH="$PWD/.tools/bin:$paths:$PATH"
-    fi
     go version
     git --version
     just --version

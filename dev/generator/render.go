@@ -86,13 +86,7 @@ func (s service) supportsDouble() (bool, error) {
 
 func eventVersions() (map[string]map[string]string, error) {
 	versions := make(map[string]map[string]string)
-	err := filepath.WalkDir("api/events", func(path string, entry fs.DirEntry, err error) error {
-		if path == "api/events" && os.IsNotExist(err) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
+	err := walkOptional("api/events", func(path string, entry fs.DirEntry) error {
 		if entry.IsDir() || !strings.HasSuffix(path, ".proto") {
 			return nil
 		}
@@ -243,6 +237,7 @@ func (s service) runBindingTools(stage, src, dir string) error {
 func (s *service) collectBindings(p *plan, stage, dir string, fresh bool) error {
 	old := s.Generated
 	editable := s.Scaffolds
+	wire := "internal/gen/" + s.Name + "v1"
 	s.Scaffolds = nil
 	s.Generated = map[string]string{}
 	err := fs.WalkDir(os.DirFS(stage), ".", func(path string, d fs.DirEntry, err error) error {
@@ -253,7 +248,7 @@ func (s *service) collectBindings(p *plan, stage, dir string, fresh bool) error 
 			return nil
 		}
 		rel := strings.TrimPrefix(path, dir+"/internal/")
-		generated := strings.HasPrefix(path, "internal/gen/"+s.Name+"v1/") ||
+		generated := strings.HasPrefix(path, wire+"/") ||
 			strings.HasPrefix(path, "internal/gen/events/"+s.Name+"/") ||
 			strings.HasPrefix(rel, "server/") || rel == "handler/routes.go" || rel == "types/types.go"
 		if !generated {
@@ -291,5 +286,16 @@ func (s *service) collectBindings(p *plan, stage, dir string, fresh bool) error 
 		}
 	}
 	slices.Sort(s.Scaffolds)
-	return nil
+	validate := func(path string, entry fs.DirEntry) error {
+		if !entry.IsDir() && strings.HasSuffix(path, ".go") && s.Generated[path] == "" {
+			return fmt.Errorf("unexpected generated output %s, review the contract", path)
+		}
+		return nil
+	}
+	if s.Kind == "rpc" {
+		if err := walkOptional(wire, validate); err != nil {
+			return err
+		}
+	}
+	return walkOptional("internal/gen/events/"+s.Name, validate)
 }

@@ -19,7 +19,7 @@ import (
 	"github.com/zeromicro/go-zero/core/conf"
 )
 
-func (g group) broker(t *testing.T, root string, commands []*process) {
+func (g *group) broker(t *testing.T, root string, commands []*process) {
 	t.Helper()
 	arch := strings.TrimPrefix(g.App.Platform, "linux/")
 	run(t, exec.CommandContext(t.Context(), "bash", "dev/tools.sh", "messaging-linux", arch))
@@ -95,7 +95,7 @@ func (g group) broker(t *testing.T, root string, commands []*process) {
 	}
 	provision := func(file string, args ...string) {
 		t.Helper()
-		flags := append(g.args(g.Network), "--entrypoint", "/nats", "--mount", mount(filepath.Join(bin, "nats"), "/nats"),
+		flags := append(g.args("create", g.Network), "--label", "dev.smoke.role=provision", "--entrypoint", "/nats", "--mount", mount(filepath.Join(bin, "nats"), "/nats"),
 			"--mount", mount(file, "/resource.json"), "--mount", mount(filepath.Join(certs, "ca.pem"), "/ca.pem"),
 			"--mount", mount(filepath.Join(certs, "js_provisioner.pem"), "/client.pem"),
 			"--mount", mount(filepath.Join(certs, "js_provisioner.key"), "/client.key"),

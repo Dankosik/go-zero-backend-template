@@ -6,6 +6,8 @@
 
 For Messaging, require [readers before writers](../architecture/messaging/contracts.md#mixed-releases), including maintenance leaders and recovery commands. Retain the old destination, job arguments and quarantine readers. A restored stream needs a proven generation boundary before reusing progress. Check the [six release conditions](../architecture/messaging/verification.md#six-adr-005-release-gates) independently.
 
+**Offline receipt, 20 December 2026.** Check the full candidate ID and version against the release schema before running build and audit work. Require a dispatch on protected main before hosted setup. A receiver can use a separately trusted verifier, schema, Python and Cosign. Keep the sealed v1 bytes and scope unchanged. Restore the earlier invocation and producer together if a transfer becomes unreadable, preserving the original evidence.
+
 Build an immutable OCI image for each deployable service command. Build repository tools separately. Promote the tested digest with provenance, SBOM and signature verification. Keep ordinary Go development independent of the hosted runner. Test the current and immediately preceding releases together, including both RPC directions, rollback and outstanding work. Support one starter upgrade step at a time through a reviewed three-way patch.
 
 [ADR 009](009-repository.md) defines the first [offline handoff](../operations/release.md). Its ephemeral signing key has no authority outside the rehearsal. Use the actual preceding service release when one exists. A synthetic predecessor cannot authorize rollback.

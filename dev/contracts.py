@@ -28,8 +28,6 @@ def git(*args):
 
 def snapshot(commit):
     files = {}
-    if commit is None:
-        return files
     require(re.fullmatch("[0-9a-f]{40}", commit) and
             git("cat-file", "-t", commit) == b"commit\n", "Expected a full commit SHA")
     tree = git("ls-tree", "-rz", commit, "--", "api/http", "api/proto", "api/events", "services",
@@ -113,18 +111,24 @@ def retained(family, old, new):
     return dict(status="pass" if before else "new_baseline", fixtures=fixtures)
 
 
+def contract_path(service, kind):
+    if kind == "api":
+        return f"api/http/{service}.api"
+    if kind == "rpc":
+        return f"api/proto/{service}/v1/{service}.proto"
+    return None
+
+
 def check_sources(plan, files):
     expected = set()
     for target in plan["targets"]:
         service, command = target["id"].split("/")
         if command != service:
             continue
-        if target["kind"] == "api":
-            expected.add(f"api/http/{service}.api")
-        if target["kind"] == "rpc":
-            expected.add(f"api/proto/{service}/v1/{service}.proto")
-    actual = {name for name in files if name.startswith("api/") and name.endswith((".api", ".proto"))
-              and not (name.startswith("api/events/") and name.endswith(".proto"))}
+        if source := contract_path(service, target["kind"]):
+            expected.add(source)
+    expected.update("api/events/" + path for path in contracts(files, "api/events/", ".proto"))
+    actual = {name for name in files if name.startswith("api/") and name.endswith((".api", ".proto"))}
     require(actual == expected, f"Unregistered or missing contract sources: {sorted(actual ^ expected)}")
 
 
@@ -175,13 +179,17 @@ def main(folder):
     plan = json.loads((folder / "plan.json").read_bytes())
     report = {key: inputs[key] for key in ("tested", "tree", "base", "mode")}
     require(inputs["mode"] in ("product", "template"), "Unknown repository mode")
-    require(inputs["base"] != inputs["tested"] and
-            git("rev-parse", "HEAD", "HEAD^{tree}").decode().split() == [inputs["tested"], inputs["tree"]],
+    base, tested = inputs["base"], inputs["tested"]
+    require(base != tested and
+            git("rev-parse", "HEAD", "HEAD^{tree}").decode().split() == [tested, inputs["tree"]],
             "Expected the tested commit, its tree and a distinct baseline")
-    if inputs["base"] is None:
+    if base is None:
         require(len(git("rev-list", "--parents", "-n1", "HEAD").split()) == 1,
                 "Only a root commit can bootstrap contracts")
-    old, new = snapshot(inputs["base"]), snapshot(inputs["tested"])
+        old, new = {}, snapshot(tested)
+    else:
+        old, new = snapshot(base), snapshot(tested)
+        git("merge-base", "--is-ancestor", base, tested)
     report.update(check_targets(plan, old, new))
     report["rpc"] = check_proto(*(contracts(files, "api/proto/", ".proto") for files in (old, new)))
     before, after = (contracts(files, "api/events/", ".proto") for files in (old, new))

@@ -27,7 +27,7 @@ func (g group) needsStores() bool {
 	return g.App.Postgres || g.App.Cache || g.Peer != nil && (g.Peer.Postgres || g.Peer.Cache)
 }
 
-func (g group) dependency(t *testing.T, user, entrypoint string, options []string, image string, args ...string) string {
+func (g *group) dependency(t *testing.T, user, entrypoint string, options []string, image string, args ...string) string {
 	t.Helper()
 	network := g.Network
 	if network == "" {
@@ -43,6 +43,7 @@ func (g group) dependency(t *testing.T, user, entrypoint string, options []strin
 	if !validDigest.MatchString("sha256:" + id) {
 		t.Fatal("failed to create disposable data dependency")
 	}
+	g.storeIDs = append(g.storeIDs, id)
 	var c struct {
 		Config     struct{ User, Image string }
 		HostConfig struct {
@@ -116,7 +117,7 @@ func (g group) provision(t *testing.T, pg, root, owner string, commands []*proce
 
 func (g group) migrate(t *testing.T, root, owner string, p *process, first bool) {
 	t.Helper()
-	args := append(g.args(g.Network), "--mount", mount(filepath.Join(root, owner+"_migrator"), "/run/migration/password"),
+	args := append(g.args("create", g.Network), "--label", "dev.smoke.role=migration", "--mount", mount(filepath.Join(root, owner+"_migrator"), "/run/migration/password"),
 		"--mount", mount(filepath.Join(root, "ca.crt"), "/run/migration/ca.crt"),
 		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS=127.0.0.1:5432")
 	if p.Migration == "" {
@@ -154,15 +155,17 @@ func runJob(t *testing.T, budget time.Duration, args []string) []byte {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), budget)
 	defer cancel()
-	args[0] = "create"
 	id := createContainer(t, budget, args)
+	if !validDigest.MatchString("sha256:" + id) {
+		t.Fatal("expected a full job container ID")
+	}
+	defer docker(t, "rm", "-fv", id)
 	out, err := exec.CommandContext(ctx, "docker", "start", "--attach", id).CombinedOutput()
 	require(t, err)
-	docker(t, "rm", "-v", id)
 	return out
 }
 
-func (g group) valkey(t *testing.T, root string, roles []*process) {
+func (g *group) valkey(t *testing.T, root string, roles []*process) {
 	t.Helper()
 	passwords := map[string][]byte{}
 	for _, p := range roles {

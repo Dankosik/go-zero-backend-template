@@ -7,7 +7,6 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
-	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -50,7 +49,7 @@ func (t target) config() string {
 }
 
 func (inv *inventory) scanSources() ([]string, map[string]bool, error) {
-	owners, files := make(map[string]bool), make(map[string]bool)
+	owners, files := make(profile.Owners), make(map[string]bool)
 	var mains []string
 	err := filepath.WalkDir(".", func(file string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -73,32 +72,25 @@ func (inv *inventory) scanSources() ([]string, map[string]bool, error) {
 			files[file] = true
 		}
 		if !entry.IsDir() && strings.HasPrefix(file, "api/events/") && strings.HasSuffix(file, ".proto") {
-			owner, _, err := profile.EventSource(file)
-			if err != nil {
+			if _, _, err := profile.EventSource(file); err != nil {
 				return err
 			}
-			owners[owner] = true
 		}
-		if slices.Contains(parts, "testdata") && !command && file != "services/testdata" {
+		if entry.Name() == "go.mod" && file != "go.mod" && file != "dev/tools/go.mod" {
+			return fmt.Errorf("%s: nested Go module", file)
+		}
+		if strings.HasPrefix(file, "dev/tools/") && strings.HasSuffix(file, ".go") {
+			return fmt.Errorf("%s: the tools module must contain declarations only", file)
+		}
+		if !command && slices.Contains(parts, "testdata") {
 			return nil
 		}
 		if entry.Name() == ".git" && file != ".git" {
 			return fmt.Errorf("%s: nested Git repository", file)
 		}
-		if entry.Name() == "go.mod" && file != "go.mod" {
-			return fmt.Errorf("%s: nested Go module", file)
-		}
-		if service && (command || strings.EqualFold(parts[2], "service.profile") || parts[2] == "smoke" || parts[2] == "migrations" || strings.HasSuffix(file, ".go")) {
-			owners[parts[1]] = true
-		}
+		owners.Observe(parts, !entry.IsDir())
 		if command && len(parts) > 5 && strings.HasSuffix(file, ".go") {
 			return fmt.Errorf("%s: nested command package", file)
-		}
-		if api, ok := strings.CutPrefix(file, "api/http/"); ok && strings.HasSuffix(api, ".api") {
-			owners[strings.TrimSuffix(api, ".api")] = true
-		}
-		if strings.HasPrefix(file, "api/proto/") && strings.HasSuffix(file, ".proto") {
-			owners[parts[2]] = true
 		}
 		if entry.IsDir() || !strings.HasSuffix(file, ".go") || strings.HasSuffix(file, "_test.go") {
 			return nil
@@ -130,7 +122,8 @@ func (inv *inventory) scanSources() ([]string, map[string]bool, error) {
 			return nil, nil, fmt.Errorf("%s: unregistered main package", file)
 		}
 	}
-	return slices.Sorted(maps.Keys(owners)), files, nil
+	names, err := owners.Names()
+	return names, files, err
 }
 
 func discover() (inventory, error) {
@@ -156,9 +149,6 @@ func discover() (inventory, error) {
 	}
 	kinds := make(map[string]string)
 	for _, owner := range owners {
-		if !files["services/"+owner+"/service.profile"] {
-			return inventory{}, fmt.Errorf("services/%s/service.profile: missing profile", owner)
-		}
 		s, _, err := profile.Load(owner)
 		if err != nil {
 			return inventory{}, fmt.Errorf("services/%s/service.profile: %w", owner, err)
@@ -228,7 +218,7 @@ func serviceCommands(s profile.Service, files map[string]bool) ([]target, error)
 		if !entry.IsDir() || !profile.ValidCommand(name) {
 			return nil, fmt.Errorf("%s: invalid command directory", dir)
 		}
-		t := target{ID: s.Name + "/" + name, Package: "./" + dir, Kind: s.Kind}
+		t := target{ID: s.Name + "/" + name, Package: "./" + dir, Kind: s.Kind, Peers: []string{}}
 		if name == s.Name {
 			t.features = s.Features
 			if s.Client != "" {

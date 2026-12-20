@@ -22,7 +22,8 @@ func policyFixture(t *testing.T, paths ...string) string {
 	t.Setenv("CI_PROFILE", "")
 	check(t, os.Unsetenv("CI_PROFILE"))
 	dir := t.TempDir()
-	for _, file := range append(paths, "dev/policy/mode", "dev/policy/service-tests.json", "dev/verify.py") {
+	for _, file := range append(paths, "dev/policy/mode", "dev/policy/service-tests.json", "dev/policy/contract-tests.txt",
+		"dev/policy/data-tests.txt", "dev/policy/messaging-tests.txt", "dev/verify.py", "dev/contracts.py", "dev/template_checks.py", "dev/product.sh") {
 		write(t, dir+"/"+file, read(t, "../../"+file))
 	}
 	return dir
@@ -42,7 +43,7 @@ func TestPolicy(t *testing.T) {
 		const generation = "dev/templates/buf.gen.yaml.tmpl"
 		const rpc = "dev/templates/rpc-smoke.go.tmpl"
 		const distribution = "dev/evidence.py"
-		dir := policyFixture(t, sql, messagingSQL, input, platform, cfg, service, profile, postgres, generation, rpc, distribution, "README.md")
+		dir := policyFixture(t, sql, messagingSQL, input, platform, cfg, service, profile, postgres, generation, rpc, distribution, "README.md", "docs/roadmap.md")
 		write(t, dir+"/"+event, []byte("syntax = \"proto3\";\n"))
 		run(t, dir, "git", "init", "-b", "test", "-q")
 		commit := func() string {
@@ -56,12 +57,14 @@ func TestPolicy(t *testing.T) {
 			files      []string
 		}{
 			{"sql", "data", []string{sql}}, {"platform", "full", []string{platform}}, {"postgres", "full", []string{postgres}},
-			{"sqlDocs", "data", []string{sql, "README.md"}}, {"sqlRuntime", "full", []string{sql, cfg}},
+			{"sqlDocs", "data", []string{sql, "docs/roadmap.md"}}, {"sqlDistribution", "full", []string{sql, "README.md"}},
+			{"sqlRuntime", "full", []string{sql, cfg}},
 			{"messagingSQL", "full", []string{messagingSQL}}, {"messagingMixed", "full", []string{messagingSQL, service}},
 			{"event", "full", []string{event}}, {"generation", "full", []string{generation}}, {"distribution", "full", []string{distribution}},
-			{"rpc", "adoption+contracts+export", []string{rpc}},
+			{"rpc", "generation", []string{rpc}},
 			{"configuration", "full", []string{input}}, {"mixed", "full", []string{sql, service}},
-			{"docs", "docs", []string{"README.md"}}, {"stateless", "race+service", []string{service}}, {"listener", "runtime", []string{cfg}},
+			{"docs", "docs", []string{"docs/roadmap.md"}}, {"readme", "full", []string{"README.md"}},
+			{"stateless", "service", []string{service}}, {"listener", "images", []string{cfg}},
 			{"attach", "full", []string{cfg}}, {"detach", "full", []string{cfg}},
 			{"broker", "full", []string{cfg}}, {"removeBroker", "full", []string{cfg}},
 			{"features", "full", []string{profile}}, {"removeFeatures", "full", []string{profile}},

@@ -172,7 +172,7 @@ var projectAssets = []string{
 	"dev/ci.sh", "dev/images.sh", "dev/smoke.sh", "dev/tools.sh",
 	"dev/verify.py", "dev/evidence.py", "dev/security.py", "dev/contracts.py",
 	"dev/generator/workers.go",
-	"dev/generator/main.go", "dev/generator/render.go", "dev/generator/boundaries.go", "dev/generator/publish.go",
+	"dev/generator/main.go", "dev/generator/tools.go", "dev/generator/render.go", "dev/generator/boundaries.go", "dev/generator/publish.go",
 	"dev/generator/boundaries_test.go", "dev/generator/publish_test.go",
 	"dev/repo/main.go", "dev/repo/build.go", "dev/repo/context.go", "dev/repo/discover.go", "dev/repo/packages.go", "dev/repo/data.go", "dev/repo/cli_test.go",
 	"dev/internal/profile/profile.go", "dev/internal/profile/assets.go",
@@ -182,7 +182,7 @@ var projectAssets = []string{
 	"internal/platform/peer/client.go", "internal/platform/peer/client_test.go", "internal/platform/peer/server.go", "internal/platform/peer/server_test.go",
 	"dev/internal/probe/plan_test.go", "dev/internal/probe/compose_test.go", "dev/internal/probe/runtime_test.go", "dev/internal/probe/data_test.go",
 	"dev/internal/probe/jetstream_test.go", "dev/internal/probe/owner_test.go", "internal/platform/testkit/mtls/cert.go",
-	"dev/policy/mode", "dev/policy/exceptions.json", "dev/tools/goctl/go.mod.in", "dev/tools/goctl/go.sum.in",
+	"dev/policy/mode", "dev/policy/exceptions.json", toolManifest, "dev/tools/go.sum",
 	"dev/templates/api-double.go.tmpl", "dev/templates/rpc-double.go.tmpl",
 	"dev/templates/api-smoke.go.tmpl", "dev/templates/rpc-smoke.go.tmpl", "dev/templates/worker-smoke.go.tmpl",
 	"dev/templates/buf.gen.yaml.tmpl", "dev/templates/config.go.tmpl", "dev/templates/context.go.tmpl",
@@ -262,6 +262,7 @@ func configureProject(files map[string][]byte, commit, modulePath string, keys .
 		return errors.New("new-project requires the template policy")
 	}
 	files["dev/policy/mode"] = []byte("product\n")
+	files["dev/policy/exceptions.json"] = []byte("[]\n")
 	mod, err := projectModule(files["go.mod"])
 	if err != nil {
 		return err
@@ -269,6 +270,9 @@ func configureProject(files map[string][]byte, commit, modulePath string, keys .
 	source := mod.Module.Mod.Path
 	if modulePath == source {
 		return errors.New("product module must differ from the template module")
+	}
+	if _, err := parseToolModule(files[toolManifest]); err != nil {
+		return err
 	}
 	if err := mod.AddModuleStmt(modulePath); err != nil {
 		return err

@@ -18,11 +18,18 @@ func main() {
 
 func run(args []string) error {
 	switch {
+	case len(args) == 4 && args[0] == "inspect":
+		binary, err := inspectImage(args[1], args[2], args[3])
+		if err != nil {
+			return fmt.Errorf("inspect %s: %w", args[2], err)
+		}
+		return printJSON(binary)
 	case len(args) == 1 && (args[0] == "list" || args[0] == "build" || args[0] == "linux"):
 	case len(args) == 2 && (args[0] == "run" || args[0] == "build" || args[0] == "list" && args[1] == "--json"):
 	case (len(args) == 3 || len(args) == 4) && args[0] == "context" && strings.Contains(args[1], "/"):
+	case len(args) >= 3 && len(args) <= 5 && args[0] == "contexts" && (len(args) != 5 || args[3] == "--plan" || args[3] == "--focus"):
 	default:
-		return errors.New("use list [--json], build [S[/C]], run S[/C], linux or context S/C DEST [linux/amd64|linux/arm64]")
+		return errors.New("use list [--json], build [S[/C]], run S[/C], linux, context S/C DEST [PLATFORM], contexts DEST PLATFORM [S[/C] | --plan FILE | --focus FILE] or inspect MODULE S/C DIR")
 	}
 	inv, err := discover()
 	if err != nil {
@@ -31,21 +38,22 @@ func run(args []string) error {
 	switch args[0] {
 	case "list":
 		if len(args) == 2 {
-			data, err := json.Marshal(inv)
-			if err != nil {
-				return err
-			}
-			_, err = fmt.Println(string(data))
-			return err
+			return printJSON(inv)
 		}
-		for _, t := range inv.Targets {
-			if _, err := fmt.Println(t.ID); err != nil {
-				return err
-			}
-		}
-		return nil
+		return printTargetIDs(inv.Targets)
 	case "linux":
 		return linux.buildAll(inv)
+	case "contexts":
+		p, err := imagePlatform(args[2])
+		if err != nil {
+			return err
+		}
+		targets, err := inv.imageTargets(args[3:])
+		if err != nil {
+			return err
+		}
+		inv.Targets = targets
+		return p.imageContexts(inv, args[1])
 	case "build":
 		if len(args) == 1 {
 			return native.buildAll(inv)
@@ -56,17 +64,14 @@ func run(args []string) error {
 		return err
 	}
 	if args[0] == "context" {
-		target := linux
+		p := linux
 		if len(args) == 4 {
-			switch args[3] {
-			case "linux/amd64":
-			case "linux/arm64":
-				target.arch = "arm64"
-			default:
-				return fmt.Errorf("unsupported image platform %q", args[3])
+			p, err = imagePlatform(args[3])
+			if err != nil {
+				return err
 			}
 		}
-		return target.imageContext(inv.module, t, args[2])
+		return p.imageContext(inv.module, t, args[2])
 	}
 	if err := native.build(inv.module, t); err != nil {
 		return err
@@ -76,6 +81,25 @@ func run(args []string) error {
 		return syscall.Exec(app, []string{app, "-f", t.config()}, os.Environ())
 	}
 	return nil
+}
+
+func printJSON(value any) error {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Println(string(data))
+	return err
+}
+
+func printTargetIDs(targets []target) error {
+	var ids strings.Builder
+	for _, t := range targets {
+		ids.WriteString(t.ID)
+		ids.WriteByte('\n')
+	}
+	_, err := fmt.Print(ids.String())
+	return err
 }
 
 func (inv inventory) selectTarget(name string) (target, error) {

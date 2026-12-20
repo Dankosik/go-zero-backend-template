@@ -61,7 +61,8 @@ class MessagingChecks(unittest.TestCase):
 
         def verify(receipt):
             (self.root / "checks.json").write_text(json.dumps(receipt))
-            verify_checks(self.root, {"plan.json": "sha256:" + checks["plan"]}, sealed=True)
+            verify_checks(self.root, {"plan.json": "sha256:" + checks["plan"]},
+                          dict(mode="template", **identity), sealed=True, stage="messaging")
 
         verify(checks)
         for key in identity:

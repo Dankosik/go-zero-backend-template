@@ -141,8 +141,13 @@ func drain(t *testing.T, path string, post Post, register Register) {
 		go func() { stopped <- server.Serve(listener) }()
 		t.Cleanup(func() {
 			server.Stop()
-			if err := <-stopped; err != nil {
-				t.Error("controlled peer did not serve through shutdown")
+			select {
+			case err := <-stopped:
+				if err != nil {
+					t.Error("controlled peer did not serve through shutdown")
+				}
+			case <-time.After(2 * time.Second):
+				t.Error("controlled peer did not stop")
 			}
 		})
 	}

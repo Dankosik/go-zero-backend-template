@@ -51,6 +51,37 @@ class Distribution(unittest.TestCase):
 
 
 class Histories(unittest.TestCase):
+    def test_only_readers_accept_earlier_template_receipts(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        module = "example.org/history"
+        package = module + "/tests/integration"
+        (root / "tools.json").write_text(json.dumps(dict(modules=[module])))
+        inputs = dict(mode="template", tested="1" * 40, tree="2" * 40, base="3" * 40,
+                      run_id="17", attempt=2)
+        plan = dict(tools=["dev/generator", "dev/repo"], targets=[dict(id="solo/solo")])
+        report = dict(migrations=dict(status="not_applicable"), events={}, jobs={})
+        files = {"plan.json": "sha256:" + "a" * 64}
+        suites = {name: dict(packages=[package]) for name in ("ordinary", "race", "contract", "adoption")}
+        for stage in ("pre-data", "data"):
+            phases = ["plain", "source", "contracts"]
+            if stage == "data":
+                plan["tools"].append("dev/migrate")
+                phases.append("data")
+                suites["data"] = dict(packages=[package], required=["TestOne"])
+            checks = dict(tested=inputs["tested"], run_id="17", attempt=2, status="pass", plan="a" * 64,
+                          phases=phases + ["product", "security", "images"], suites=suites,
+                          tests=[dict(suite=s, package=package, name="TestOne", status="pass") for s in suites])
+            (root / "checks.json").write_text(json.dumps(checks))
+            self.assertEqual(gate["evidence_stage"]("verify", inputs, plan, report, files), stage)
+            gate["verify_checks"](root, files, inputs, sealed=True, stage=stage)
+            for action in ("check", "seal"):
+                self.assertEqual(gate["evidence_stage"](action, inputs, plan, report, files), "messaging")
+            with self.assertRaisesRegex(ValueError, "mixed legacy checks"):
+                gate["verify_checks"](root, files, inputs, sealed=False, stage=stage)
+        plan["targets"][0]["mode"] = "durable"
+        with self.assertRaisesRegex(ValueError, "missing recovery"):
+            gate["evidence_stage"]("verify", inputs, plan, report, files)
+
     def test_command_reader_must_have_run(self):
         module = "example.org/tasks"
         targets = {"reminders/worker": dict(jobs=True, jetstream=True)}

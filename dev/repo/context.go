@@ -1,14 +1,117 @@
 package main
 
 import (
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path"
+	"reflect"
 	"slices"
 	"strings"
 )
+
+func (inv inventory) imageTargets(args []string) ([]target, error) {
+	if len(args) == 0 {
+		return inv.Targets, nil
+	}
+	if len(args) == 1 {
+		if args[0] == "" {
+			if len(inv.Targets) != 1 {
+				return nil, errors.New("select a service or service/command")
+			}
+			return inv.Targets, nil
+		}
+		app, err := inv.selectTarget(args[0])
+		if err != nil {
+			return nil, err
+		}
+		ids := map[string]bool{}
+		owner, _, _ := strings.Cut(app.ID, "/")
+		shared := app.Postgres && os.Getenv("SMOKE_ACTION") == "smoke"
+		for _, t := range inv.Targets {
+			if t.ID == app.ID || shared && t.Postgres && strings.HasPrefix(t.ID, owner+"/") {
+				ids[t.ID] = true
+				for _, peer := range t.Peers {
+					ids[peer] = true
+				}
+			}
+		}
+		var group []target
+		for _, t := range inv.Targets {
+			if ids[t.ID] {
+				group = append(group, t)
+			}
+		}
+		return group, nil
+	}
+	data, err := os.ReadFile(args[1])
+	if err != nil {
+		return nil, err
+	}
+	var plan inventory
+	if err := json.Unmarshal(data, &plan, json.RejectUnknownMembers(true)); err != nil {
+		return nil, fmt.Errorf("%s: %w", args[1], err)
+	}
+	ids := make(map[string]bool)
+	for _, t := range plan.Targets {
+		if ids[t.ID] {
+			return nil, fmt.Errorf("%s: duplicate image target %q", args[1], t.ID)
+		}
+		ids[t.ID] = true
+	}
+	var selected []target
+	for _, t := range inv.Targets {
+		if args[0] == "--focus" && !ids[t.ID] {
+			continue
+		}
+		for _, peer := range t.Peers {
+			if !ids[peer] {
+				return nil, fmt.Errorf("%s: %s missing peer %q", args[1], t.ID, peer)
+			}
+		}
+		selected = append(selected, t)
+	}
+	if plan.Schema != inv.Schema || !slices.Equal(plan.Tools, inv.Tools) || len(selected) == 0 || !slices.EqualFunc(plan.Targets, selected, matchesPlan) {
+		return nil, fmt.Errorf("%s: image plan differs from current inventory", args[1])
+	}
+	return selected, nil
+}
+
+func matchesPlan(planned, actual target) bool {
+	actual.features = nil
+	actual.river = false
+	return reflect.DeepEqual(planned, actual)
+}
+
+func (p platform) imageContexts(inv inventory, dest string) (err error) {
+	if err := os.Mkdir(dest, 0700); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, os.RemoveAll(dest))
+		}
+	}()
+	for _, t := range inv.Targets {
+		dir := path.Join(dest, t.ID)
+		if err := os.MkdirAll(path.Dir(dir), 0700); err != nil {
+			return err
+		}
+		if err := p.imageContext(inv.module, t, dir); err != nil {
+			return fmt.Errorf("%s: %w", t.ID, err)
+		}
+	}
+	plan, err := json.Marshal(inv)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(path.Join(dest, "plan.json"), plan, 0600); err != nil {
+		return err
+	}
+	return printTargetIDs(inv.Targets)
+}
 
 func (p platform) imageContext(module string, t target, dest string) error {
 	packages, err := p.packages(module, t.Package)

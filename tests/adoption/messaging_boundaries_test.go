@@ -47,5 +47,22 @@ func (root exportedProduct) boundaries(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	root.command(t, "", "just", "list-targets", "--json")
+	plan := root.command(t, "", "just", "list-targets", "--json")
+	file := filepath.Join(t.TempDir(), "plan.json")
+	if err := os.WriteFile(file, []byte(plan), 0600); err != nil {
+		t.Fatal(err)
+	}
+	prepare := func(args ...string) string {
+		t.Helper()
+		return root.command(t, "", append([]string{"go", "run", "./dev/repo", "contexts", filepath.Join(t.TempDir(), "batch"), "linux/amd64"}, args...)...)
+	}
+	prepare("--plan", file)
+	t.Setenv("SMOKE_ACTION", "")
+	if selected := prepare("records/records-worker"); selected != "records/records-worker" {
+		t.Fatalf("single build included other commands: %s", selected)
+	}
+	t.Setenv("SMOKE_ACTION", "smoke")
+	if selected := prepare("records/records-worker"); selected != "records/receive\nrecords/records\nrecords/records-reconcile\nrecords/records-worker" {
+		t.Fatalf("smoke requires exactly the owner's database commands: %s", selected)
+	}
 }

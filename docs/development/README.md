@@ -2,21 +2,23 @@
 
 [Overview](../../README.md) · [Generator design](../../dev/README.md) · [Local dependencies](../../deploy/README.md)
 
-Start with the [first request](../../README.md#first-request). Go 1.27.5, Git and network access to download modules suffice for normal builds and tests. The services need no running infrastructure. Use a shell with mise active for the following commands, or prefix each Just invocation with `mise exec --`.
+Start with the [first request](../../README.md#first-request). Go 1.27.5, Git and network access to download modules suffice for normal builds and tests. The services need no running infrastructure. Run `just --list` to see development, setup and verification commands.
 
 ## Set up the tools
 
-Review the tool list before trusting this directory.
+For a standalone API use the [short product setup](../../README.md#create-a-product). Workers can start with `go run ./dev/generator add-service pulse worker`. For this template, RPC generation or `just check`, review the tool list and use the full generator set.
+
+The following install selects the generators. The full `mise install --locked` also provides Lychee for offline link and fragment checks. Keep required Go proxy settings in the process environment for isolated builds. Do not copy private endpoints or credentials into the repository or verification logs.
 
 ```sh
 mise trust
-mise install --locked
+mise install --locked go just protoc buf
+export PATH="$(mise bin-paths go just protoc buf | paste -sd: -):$PATH"
 just tools
-just verify-tools
 just check
 ```
 
-See the [pins and generation policy](../../dev/README.md). Run commands from the module root. If unrelated global mise tools interfere with the lock, set `MISE_CONFIG_DIR` to an empty directory in your session before installing. Put the paths printed by `mise bin-paths` before system tools. Avoid running multiple generators against the same checkout.
+See the [pins and generation policy](../../dev/README.md). Run commands from the module root. If unrelated global mise tools interfere with the lock, set `MISE_CONFIG_DIR` to an empty directory in your session before installing. For settings inherited from a parent directory, set `MISE_CEILING_PATHS` to the absolute path of the project’s parent. Put the paths printed by `mise bin-paths` before system tools. Avoid running multiple generators against the same checkout.
 
 ## Create and extend a product
 
@@ -24,7 +26,8 @@ See the [pins and generation policy](../../dev/README.md). Run commands from the
 just new-project example.org/measure ../measure
 cd ../measure
 mise trust
-mise install --locked
+mise install --locked go just protoc buf
+export PATH="$(mise bin-paths go just protoc buf | paste -sd: -):$PATH"
 just tools
 just add-service maths rpc
 just add-service calc api --rpc-client=maths
@@ -105,11 +108,11 @@ On a committed template with local Docker, run `just messaging` to install the p
 
 ## Verify a change
 
-During iteration run the closest package test or `just test quotes`. Before opening a PR, commit the change and run `just verify-change "$BASE_SHA"` with Lychee 0.24.2 on PATH. The [selection rules](../../.github/workflows/README.md#profiles) use a clean checkout and a full ancestor SHA. Local branch results can differ from GitHub's tested merge when the target moves. Use the original merge commit to reproduce a hosted failure.
+During iteration run the closest package test or `just test quotes`. Commit the change before reproducing CI. On a clean checkout use `just verify-change "$BASE_SHA"` to apply the [profile rules](../../.github/workflows/README.md#profiles), or `just pr "$BASE_SHA"` for all phases including documentation. Use the exact tested merge and the event base when investigating a PR. A local scan uses `base..tested` while the hosted PR uses `base..head` and also checks the merge checkout.
 
 Use `just list-targets` for service/command IDs. `just build S` and `just run S` select the primary command S/S. For another role use its full ID. The native output is `out/bin/S/C/app`. Repository tools live under `out/bin/_tools/dev`. Use `just test S` to test a specific service. A new process must be a complete Go package in `services/S/cmd/C` with a readable `services/S/etc/C.yaml` and a [probe](../../deploy/README.md). Use `just add-worker S C` for a disposable ticker or select a [durable command](../../dev/templates/product.md#add-a-durable-command). Keep the primary profile generator-owned.
 
-Use `just doctor` for generation and `just doctor image` for local containers. Before `just doctor release`, run `just audit-tools`. For the template or a product with JetStream, also run `bash dev/tools.sh messaging` to install the pinned server and CLI. The full gate installs these tools itself. It needs Python 3.11+, Bash, Git, curl, a race-capable C compiler, a local Docker daemon with Buildx and Compose, network access to public dependencies and several GB of temporary storage. Linux amd64 installs checked CLI plugins in an isolated configuration. No GitHub token is required locally.
+Before repository verification run `mise install --locked` and activate the full set. Use `just doctor` for generation and `just doctor image` for local containers. Before `just doctor release`, run `just audit-tools`. For the template or a product with JetStream, also run `bash dev/tools.sh messaging` to install the pinned server and CLI. The full gate installs these tools itself. It needs Python 3.11+, Bash, Git, curl, a race-capable C compiler, a local Docker daemon with Buildx and Compose, network access to public dependencies and several GB of temporary storage. Linux amd64 installs checked CLI plugins in an isolated configuration. No GitHub token is required locally.
 
 On a clean checkout with full history use a distinct full baseline commit. To reproduce a GitHub pull request, use its exact merge SHA as HEAD and the event's base SHA. Pass that base to each command below.
 

@@ -12,10 +12,140 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func TestDoctorProfiles(t *testing.T) {
+	dir := t.TempDir()
+	recipes, err := os.ReadFile("../../justfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir, "justfile", string(recipes))
+	if err := os.Mkdir(filepath.Join(dir, "dev"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir, "dev/tools.sh", `printf '%s' "$1" > dispatched`)
+	for _, profile := range []string{"core", "image", "release"} {
+		run(t, dir, "just", "doctor", profile)
+		if got := snapshot(t, dir)["dispatched"]; got != profile {
+			t.Fatalf("doctor %s dispatched %q", profile, got)
+		}
+	}
+	run(t, dir, "just", "doctor")
+	before := snapshot(t, dir)
+	if got := before["dispatched"]; got != "core" {
+		t.Fatalf("doctor dispatched %q by default", got)
+	}
+	for _, profile := range []string{"install", "audit", "plugins", "unknown", "notcore", "image-extra", ""} {
+		cmd := exec.CommandContext(t.Context(), "just", "doctor", profile)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err == nil || !maps.Equal(before, snapshot(t, dir)) {
+			t.Errorf("doctor %q must fail before dispatch: %v\n%s", profile, err, out)
+		}
+	}
+}
+
+func TestGeneratorToolRequirements(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	full := os.Getenv("PATH")
+	only := func(tools ...string) {
+		t.Helper()
+		t.Setenv("PATH", full)
+		bin := t.TempDir()
+		for _, tool := range tools {
+			path, err := exec.LookPath(tool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(path, filepath.Join(bin, tool)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("PATH", bin)
+	}
+	product := filepath.Join(t.TempDir(), "product")
+	only("go", "git")
+	run(t, "../..", "go", "run", "./dev/generator", "new-project", "example.org/acme", product)
+	reference := filepath.Join(t.TempDir(), "reference")
+	if err := os.CopyFS(reference, os.DirFS(product)); err != nil {
+		t.Fatal(err)
+	}
+	generator := filepath.Join(t.TempDir(), "generator")
+	only("go")
+	run(t, product, "go", "build", "-o", generator, "./dev/generator")
+	missing := func(tool string, args ...string) {
+		t.Helper()
+		before := snapshot(t, product)
+		cmd := exec.CommandContext(t.Context(), generator, args...)
+		cmd.Dir = product
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "require "+tool+":") || !maps.Equal(before, snapshot(t, product)) {
+			t.Fatalf("%v must reject missing %s without changing the product: %v\n%s", args, tool, err, out)
+		}
+	}
+	run(t, product, generator, "add-service", "pulse", "worker")
+	run(t, product, generator, "generate")
+	run(t, product, generator, "check")
+	const profile = "services/pulse/service.profile"
+	const source = "api/events/pulse/events/v1/tick.proto"
+	worker := snapshot(t, product)
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(product, source)), 0755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, product, source, `syntax = "proto3"; package pulse.events.v1; message Tick {}`)
+	missing("buf", "generate")
+	only("go", "buf")
+	missing("protoc-gen-go", "generate")
+	only("go", "buf", "protoc-gen-go")
+	run(t, product, generator, "generate")
+	run(t, product, generator, "check")
+	for _, path := range []string{source, "internal/gen/events/pulse/v1/tick.pb.go"} {
+		if err := os.Remove(filepath.Join(product, path)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, product, profile, worker[profile])
+	only("go")
+	missing("goctl", "add-service", "solo", "api")
+	only()
+	missing("go", "add-service", "batch", "worker")
+	api := []string{"go", "goctl", "sh", "cp"}
+	only(api...)
+	run(t, product, generator, "verify-tools", "--api")
+	run(t, product, generator, "add-service", "solo", "api")
+	run(t, product, generator, "generate")
+	run(t, product, generator, "check")
+	t.Setenv("PATH", full)
+	run(t, reference, generator, "add-service", "pulse", "worker")
+	run(t, reference, generator, "add-service", "solo", "api")
+	if !maps.Equal(snapshot(t, product), snapshot(t, reference)) {
+		t.Fatal("worker and API outputs differ with the full generator set")
+	}
+	rpc := []string{"buf", "protoc", "protoc-gen-go", "protoc-gen-go-grpc"}
+	for i, tool := range rpc {
+		only(slices.Concat(api, rpc[:i], rpc[i+1:])...)
+		missing(tool, "verify-tools")
+		missing(tool, "add-service", "maths", "rpc")
+	}
+	t.Setenv("PATH", full)
+	run(t, product, generator, "add-service", "maths", "rpc")
+	only(api...)
+	missing("buf", "add-service", "calc", "api", "--rpc-client=maths")
+	only(append(api, "buf")...)
+	run(t, product, generator, "add-service", "calc", "api", "--rpc-client=maths")
+	only(append(api, "buf", "protoc-gen-go", "protoc-gen-go-grpc")...)
+	missing("protoc", "generate")
+	missing("protoc", "check")
+	if err := os.Remove(filepath.Join(product, "api/http/calc.api")); err != nil {
+		t.Fatal(err)
+	}
+	missing("protoc", "generate")
+	missing("protoc", "check")
+}
 
 func TestAdopt(t *testing.T) {
 	t.Setenv("GOWORK", "off")
@@ -27,7 +157,19 @@ func TestAdopt(t *testing.T) {
 	head := strings.TrimSpace(run(t, template, "git", "rev-parse", "HEAD"))
 	newProject := []string{"go", "run", "./dev/generator", "new-project", "example.org/acme", product}
 	run(t, template, newProject...)
-	checkInventory(t, snapshot(t, product))
+	initial := snapshot(t, product)
+	checkInventory(t, initial)
+	if initial["LICENSE"] != run(t, template, "git", "show", head+":LICENSE") {
+		t.Fatal("export changed the committed license")
+	}
+	run(t, product, "go", "mod", "tidy", "-diff")
+	run(t, product, "go", "build", "-mod=readonly", "./...")
+	run(t, product, "go", "test", "-mod=readonly", "-count=1", "./...")
+	rejectInventory(t, product, "no services found")
+	if !maps.Equal(initial, snapshot(t, product)) {
+		t.Fatal("checking a product before its first service changed the export")
+	}
+	t.Run("generatorTools", func(t *testing.T) { checkGeneratorTools(t, product, initial) })
 	nested := filepath.Join(t.TempDir(), "nested")
 	export := exec.CommandContext(t.Context(), "go", "run", "./dev/generator", "new-project", "example.org/nested", nested)
 	export.Dir = product
@@ -37,19 +179,34 @@ func TestAdopt(t *testing.T) {
 	if _, err := os.Lstat(nested); !os.IsNotExist(err) {
 		t.Fatalf("unexpected nested product: %v", err)
 	}
-	run(t, product, "go", "mod", "tidy", "-diff")
 	generate := func(args ...string) {
 		t.Helper()
 		run(t, product, append([]string{"go", "run", "./dev/generator"}, args...)...)
 	}
 	generate("add-service", "b2b", "rpc")
+	if got := run(t, product, "go", "run", "./dev/repo", "list"); got != "b2b/b2b\n" {
+		t.Fatalf("unexpected first target: %q", got)
+	}
+	primary := filepath.Join(product, "services/b2b/cmd/b2b")
+	removed := filepath.Join(filepath.Dir(product), "removed")
+	if err := os.Rename(primary, removed); err != nil {
+		t.Fatal(err)
+	}
+	rejectInventory(t, product, "services/b2b/cmd/b2b: missing primary command")
+	if err := os.Rename(removed, primary); err != nil {
+		t.Fatal(err)
+	}
 	const schema = "api/proto/b2b/v1/b2b.proto"
 	write(t, product, schema, snapshot(t, product)[schema]+"\n")
 	generate("add-service", "calc", "api", "--rpc-client=b2b")
+	checkGenerationGuards(t, product)
 	generate("add-service", "solo", "api")
 	generate("add-service", "pulse", "worker")
-	generate("generate")
 	files := snapshot(t, product)
+	generate("generate")
+	if !maps.Equal(files, snapshot(t, product)) {
+		t.Fatal("first regeneration changed the product created by add-service")
+	}
 	checkProduct(t, product, template, head, files)
 	for _, name := range []string{"services/solo/internal/handler/routes.go", "services/solo/internal/types/types.go", "internal/gen/b2bv1/b2b.pb.go", "internal/gen/b2bv1/b2b_grpc.pb.go", "services/b2b/internal/server/b2bserviceserver.go"} {
 		if err := os.Remove(filepath.Join(product, name)); err != nil {
@@ -71,9 +228,16 @@ func TestAdopt(t *testing.T) {
 	}
 	write(t, product, logic, edited)
 	write(t, product, smoke, files[smoke]+"\n")
+	const policy = "dev/policy/exceptions.json"
+	const decision = `[{"owner":"acme","id":"EXAMPLE-2"}]`
+	write(t, product, policy, decision)
+	before := snapshot(t, product)
+	generate("generate")
+	if !maps.Equal(before, snapshot(t, product)) {
+		t.Fatal("regeneration changed the product after an edit to logic or smoke tests")
+	}
 	cmd := exec.CommandContext(t.Context(), newProject[0], newProject[1:]...)
 	cmd.Dir = template
-	before := snapshot(t, product)
 	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "already exists") || !maps.Equal(before, snapshot(t, product)) {
 		t.Fatalf("new-project must reject an existing product without changes: %v\n%s", err, out)
 	}
@@ -87,12 +251,7 @@ func TestAdopt(t *testing.T) {
 `)
 	const routes = "services/solo/internal/handler/routes.go"
 	write(t, product, routes, files[routes]+"\n")
-	before = snapshot(t, product)
-	conflict := exec.CommandContext(t.Context(), "go", "run", "./dev/generator", "generate")
-	conflict.Dir = product
-	if out, err := conflict.CombinedOutput(); err == nil || !strings.Contains(string(out), "modified file") || !maps.Equal(before, snapshot(t, product)) {
-		t.Fatalf("regeneration must preserve the entire tree on conflict: %v\n%s", err, out)
-	}
+	rejectGeneration(t, product, fmt.Sprintf("modified file %q", routes), "generate")
 	write(t, product, routes, files[routes])
 	extra := strings.Replace(files[schema], "service B2BService {", "service B2BService {\n  rpc Repeat(RepeatRequest) returns (RepeatResponse);", 1)
 	write(t, product, schema, extra+"\nmessage RepeatRequest {}\nmessage RepeatResponse {}\n")
@@ -103,9 +262,11 @@ func TestAdopt(t *testing.T) {
 		t.Fatal("RPC method evolution changed editable logic or omitted the new method")
 	}
 	const repeat = "services/solo/internal/logic/repeatlogic.go"
-	if after[logic] != edited || after[smoke] != files[smoke]+"\n" || after[repeat] == "" ||
-		!strings.Contains(after["services/solo/internal/handler/routes.go"], "/v1/repeat") {
-		t.Fatal("extending the API must preserve custom logic and probes and add the new route and logic")
+	if after[policy] != decision {
+		t.Fatal("regeneration changed the product's exception policy")
+	}
+	if after[logic] != edited || after[smoke] != files[smoke]+"\n" || after[repeat] == "" {
+		t.Fatal("extending the API must preserve custom logic and probes and add the new logic")
 	}
 	implementation := strings.Replace(after[repeat], `return nil, errors.New("operation not implemented")`,
 		`if req.Value == nil {
@@ -169,13 +330,122 @@ func checkEvents(t *testing.T, product string, generate func(...string)) {
 	if err := os.Remove(filepath.Join(product, source)); err != nil {
 		t.Fatal(err)
 	}
-	removed := snapshot(t, product)
-	cmd := exec.CommandContext(t.Context(), "go", "run", "./dev/generator", "generate")
-	cmd.Dir = product
-	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), binding) || !maps.Equal(removed, snapshot(t, product)) {
-		t.Fatalf("missing source must preserve bindings and profiles: %v\n%s", err, out)
-	}
+	rejectGeneration(t, product, binding, "generate")
 	write(t, product, source, string(schema))
+}
+
+func rejectInventory(t *testing.T, product, diagnostic string) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "go", "run", "./dev/repo", "list", "--json")
+	cmd.Dir = product
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), diagnostic) {
+		t.Fatalf("expected inventory failure %q, got %v\n%s", diagnostic, err, out)
+	}
+}
+
+func checkGenerationGuards(t *testing.T, product string) {
+	t.Helper()
+	if err := os.Mkdir(filepath.Join(product, "services/notes"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, product, "services/notes/README.md", "Documentation")
+	write(t, product, "services/calc/internal/handler/custom.go", "package handler\n")
+	write(t, product, "internal/gen/b2bv1/README.md", "Wire contract")
+	files := snapshot(t, product)
+	remove := func(path string) {
+		t.Helper()
+		if err := os.Remove(filepath.Join(product, path)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rejectGeneration(t, product, `missing RPC peer "lost"`, "add-service", "other", "api", "--rpc-client=lost")
+	const extra = "internal/gen/b2bv1/unexpected.pb.go"
+	write(t, product, extra, "package b2bv1\n")
+	for _, command := range []string{"check", "generate"} {
+		rejectGeneration(t, product, "unexpected generated output "+extra, command)
+	}
+	remove(extra)
+
+	const profile = "services/calc/service.profile"
+	remove(profile)
+	rejectGeneration(t, product, profile+": missing profile", "check")
+	remove("internal/gen/b2bv1/b2b.pb.go")
+	rejectGeneration(t, product, profile+": missing profile", "generate")
+	write(t, product, profile, files[profile])
+
+	run(t, product, "go", "run", "./dev/generator", "generate")
+	if !maps.Equal(files, snapshot(t, product)) {
+		t.Fatal("expected only the missing RPC binding to be restored")
+	}
+}
+
+func rejectGeneration(t *testing.T, product, diagnostic string, args ...string) {
+	t.Helper()
+	before := snapshot(t, product)
+	cmd := exec.CommandContext(t.Context(), "go", append([]string{"run", "./dev/generator"}, args...)...)
+	cmd.Dir = product
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), diagnostic) {
+		t.Errorf("%s: expected failure mentioning %q, got %v\n%s", cmd, diagnostic, err, out)
+	}
+	if !maps.Equal(before, snapshot(t, product)) {
+		t.Fatalf("%s changed product files on failure", cmd)
+	}
+}
+
+func checkGeneratorTools(t *testing.T, product string, files map[string]string) {
+	t.Helper()
+	generator := filepath.Join(t.TempDir(), "generator")
+	run(t, product, "go", "build", "-mod=readonly", "-o", generator, "./dev/generator")
+	run(t, product, generator, "verify-tools")
+	reject := func(t *testing.T, reason string, names ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), generator, append([]string{"verify-tools"}, names...)...)
+		cmd.Dir = product
+		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), reason) {
+			t.Fatalf("verify-tools: expected failure mentioning %q, got %v\n%s", reason, err, out)
+		}
+	}
+	for _, tc := range []struct {
+		name, reason string
+		edits        []string
+	}{
+		{"wrongVersion", "goctl: unverified module golang.org/x/net", []string{"-require=golang.org/x/net@v0.0.0"}},
+		{"replacement", "expected 4 pinned tools without replacements", []string{"-replace=go.opentelemetry.io/otel=../otel"}},
+		{"wrongGoVersion", fmt.Sprintf(`goctl: package or Go version differs from dev/tools/go.mod, expected Go version "go1.26.0", got %q`, runtime.Version()), []string{"-go=1.26.0"}},
+		{"wrongTool", "missing tool golang.org/x/vuln/cmd/govulncheck", []string{"-droptool=golang.org/x/vuln/cmd/govulncheck", "-tool=fixture.invalid/other"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const mod = "dev/tools/go.mod"
+			t.Cleanup(func() { write(t, product, mod, files[mod]) })
+			run(t, product, append([]string{"go", "-C", "dev/tools", "mod", "edit"}, tc.edits...)...)
+			reject(t, tc.reason)
+		})
+	}
+	t.Run("missingChecksum", func(t *testing.T) {
+		const sum = "dev/tools/go.sum"
+		t.Cleanup(func() { write(t, product, sum, files[sum]) })
+		write(t, product, sum, strings.ReplaceAll(files[sum], "go.opentelemetry.io/otel/sdk ", "fixture.invalid/other "))
+		reject(t, "goctl: unverified module go.opentelemetry.io/otel/sdk")
+	})
+	t.Run("swappedPlugin", func(t *testing.T) {
+		grpc, err := exec.LookPath("protoc-gen-go-grpc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bin := t.TempDir()
+		if err := os.Symlink(grpc, filepath.Join(bin, "protoc-gen-go")); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		reject(t, `protoc-gen-go: package or Go version differs from dev/tools/go.mod, expected package "google.golang.org/protobuf/cmd/protoc-gen-go", got "google.golang.org/grpc/cmd/protoc-gen-go-grpc"`)
+		if err := os.Symlink(grpc, filepath.Join(bin, "protoc-gen-go-grpc")); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin)
+		run(t, product, generator, "verify-tools", "protoc-gen-go-grpc")
+		reject(t, "protoc-gen-go: package or Go version differs", "protoc-gen-go", "protoc-gen-go-grpc")
+	})
 }
 
 func checkSecondaryCommands(t *testing.T, product string, files map[string]string) {
@@ -223,13 +493,22 @@ func checkInventory(t *testing.T, files map[string]string) {
 			continue
 		}
 		entry := index.Files[path]
-		if entry.Mode != "100644" || entry.Owner == "" || entry.SHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(content))) {
-			t.Errorf("incorrect distribution entry for %s", path)
+		owner := "shared"
+		switch path {
+		case ".foundation.json":
+			owner = "provenance"
+		case "go.mod", "go.sum", "README.md", "SECURITY.md", "dev/policy/mode", "dev/policy/exceptions.json",
+			".github/renovate.json", ".github/workflows/ci.yml", ".github/workflows/candidate.yml":
+			owner = "product"
+		}
+		if entry.Mode != "100644" || entry.Owner != owner || entry.SHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(content))) {
+			t.Errorf("incorrect distribution entry for %s (expected owner %s): %+v", path, owner, entry)
 		}
 	}
 	for _, name := range []string{
 		"LICENSE", "README.md", "SECURITY.md", ".github/workflows/ci.yml", ".github/workflows/candidate.yml",
 		"build/Dockerfile", "build/docker-bake.hcl", "dev/verify.py", "mise.lock", "dev/repo/cli_test.go",
+		"dev/tools/go.mod", "dev/tools/go.sum", "dev/generator/tools.go",
 		"dev/generator/boundaries_test.go", "dev/generator/publish_test.go", "dev/internal/profile/profile.go",
 		"dev/internal/probe/compose_test.go", "dev/internal/probe/plan_test.go", "dev/internal/probe/runtime_test.go",
 		"dev/internal/probe/data_test.go", "internal/probe/stores.go", "internal/probe/request.go",
@@ -242,7 +521,9 @@ func checkInventory(t *testing.T, files map[string]string) {
 	}
 	for _, name := range []string{
 		"dev/generator/project.go", "dev/generator/project_test.go",
+		"dev/tools/goctl/go.mod.in", "dev/tools/goctl/go.sum.in",
 		"dev/templates/product.md", "dev/templates/product-security.md", "dev/template.just",
+		"dev/product.sh", "dev/template_checks.py", "dev/policy/service-tests.json", "dev/policy/contract-tests.txt",
 		"dev/migrate/main.go", "dev/postgres.just", "dev/migrations.py", "deploy/postgres.sql", "internal/platform/postgres/pool.go",
 		"internal/platform/redis/client.go", "deploy/valkey.conf",
 	} {
@@ -252,6 +533,9 @@ func checkInventory(t *testing.T, files map[string]string) {
 	}
 	if files["dev/policy/mode"] != "product\n" {
 		t.Error("product policy missing")
+	}
+	if files["dev/policy/exceptions.json"] != "[]\n" {
+		t.Error("new products must start with an empty exception policy")
 	}
 }
 

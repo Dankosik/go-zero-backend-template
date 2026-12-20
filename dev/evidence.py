@@ -194,16 +194,20 @@ def verify_context(directory, target, manifests, tested, config_hash):
             require(digest(source)[7:] == checksum, f"{name}: differs from tested commit")
 
 
-def check_distribution(folder, files, security, binary, include=True):
+def check_distribution(folder, files, security, binary, include=True, *, legacy=False):
     target = binary["target"]
     prefix = f"notices/{target}/"
     record = security["notices"][target]
     actual = {name: value for name, value in files.items() if name.startswith(prefix)}
+    if legacy and target != "_tools/dev/migrate":
+        require("digests" not in record and "dependencies" not in binary and
+                len(actual) == record["files"] > 0, f"{target}: missing or mixed legacy notices")
+        return set(actual)
     require(record["files"] == len(record["digests"]) > 0 and
             actual == (record["digests"] if include else {}),
             f"{target}: missing or altered notices")
-    if not include:
-        return set()
+    if not include or legacy:
+        return set(actual)
 
     covered = unique([(d["Path"], d) for d in binary["dependencies"]
                       if d["Path"].startswith("github.com/riverqueue/")])
@@ -226,7 +230,7 @@ def check_distribution(folder, files, security, binary, include=True):
     return set(actual)
 
 
-def check_migrator(folder, security, files, local, include):
+def check_migrator(folder, security, files, local, include, *, legacy):
     tool = "_tools/dev/migrate"
     scan, = [entry for entry in security["go"] if entry["target"] == tool]
     require(scan["mode"] == "binary" and not scan["tests"] and
@@ -236,7 +240,7 @@ def check_migrator(folder, security, files, local, include):
     if local:
         require(digest((ROOT / "out/linux" / tool / "app").read_bytes()) == scan["subject"],
                 "migration scan subject differs from the direct Linux build")
-    return scan, check_distribution(folder, files, security, scan, include)
+    return scan, check_distribution(folder, files, security, scan, include, legacy=legacy)
 
 
 def check_histories(compatibility, targets, checks, module):
@@ -296,9 +300,24 @@ def verify_smoke(target, targets, smoke):
     require(smoke["checks"] == checks + ["cleanup"], f"{key}: incomplete smoke checks")
 
 
-def verify_inputs(folder, files, action):
+def evidence_stage(action, inputs, plan, compatibility, files):
+    if action != "verify" or "recovery" in compatibility or "recovery.md" in files:
+        return "messaging"
+    require(not any({"mode", "role", "jobs", "jetstream", "once"} & t.keys() for t in plan["targets"])
+            and "profiles" not in compatibility["migrations"]
+            and all("fixtures" not in compatibility[k] for k in ("jobs", "events")),
+            "missing recovery procedure for Messaging evidence")
+    if inputs["mode"] == "template" and "dev/migrate" not in plan["tools"]:
+        require(plan["tools"] == ["dev/generator", "dev/repo"] and
+                compatibility["migrations"]["status"] == "not_applicable" and
+                not any(t.get("postgres") or t.get("cache") for t in plan["targets"]),
+                "inconsistent pre-Data template archive")
+        return "pre-data"
+    return "data"
+
+
+def verify_inputs(folder, files, inputs, action):
     local = action == "check"
-    inputs = read(folder / "inputs.json")
     plan = read(folder / "plan.json")
     tools = read(folder / "tools.json")
     refs = read(folder / "refs.json")
@@ -336,19 +355,24 @@ def verify_inputs(folder, files, action):
             all(re.fullmatch(SCHEMA["$defs"]["id"]["pattern"], k) for k in targets),
             "invalid, missing or duplicate target")
     subject = inputs["subject"] if inputs["action"] == "candidate" else None
+    stage = evidence_stage(action, inputs, plan, compatibility, files)
+    legacy = stage != "messaging"
     if not local or inputs["action"] == "candidate":
         require(subject in targets and inputs["base"], "expected a candidate request for a planned target")
         validate_version(inputs["version"])
-        require(compatibility["recovery"] == files["recovery.md"], "missing or altered recovery procedure")
-        expected.add("recovery.md")
-    check_histories(compatibility, targets, read(folder / "checks.json"), tools["modules"][0])
+        if not legacy:
+            require(compatibility["recovery"] == files["recovery.md"], "missing or altered recovery procedure")
+            expected.add("recovery.md")
+    if not legacy:
+        check_histories(compatibility, targets, read(folder / "checks.json"), tools["modules"][0])
     projected = expected.copy()
     migrator = None
     require("dev/migrate" in plan["tools"] or not any(t.get("postgres") for t in targets.values()),
             "PostgreSQL target missing its migration tool")
     if "dev/migrate" in plan["tools"]:
         ship = bool(subject and targets[subject].get("postgres"))
-        migrator, licenses = check_migrator(folder, security, files, local, action != "verify" or ship)
+        migrator, licenses = check_migrator(folder, security, files, local, action != "verify" or ship,
+                                           legacy=legacy)
         expected.update(licenses)
         if ship:
             projected.update(licenses)
@@ -373,7 +397,13 @@ def verify_inputs(folder, files, action):
         else:
             require("migration_manifest" not in image and "migration_manifest" not in smoke,
                     f"{key}: unexpected migration identity")
-        verify_smoke(target, targets, smoke)
+        if legacy:
+            require("mode" not in smoke and "role" not in smoke, f"{key}: mixed legacy smoke evidence")
+            defaults = dict(mode="ticker" if target["kind"] == "worker" else None,
+                            role="app" if target.get("postgres") else None)
+            verify_smoke(target | defaults, targets, smoke | defaults)
+        else:
+            verify_smoke(target, targets, smoke)
         binary, = scan["go"]
         provenance = files[prefix + "provenance.json"]
         statement = read(directory / "provenance.json")
@@ -418,9 +448,9 @@ def verify_inputs(folder, files, action):
                     f"{key}: migration command mode changed")
             manifest = read(folder / package / "manifest.json")
             migrations = compatibility["migrations"]
-            profile = migrations["profiles"][schema]
+            profile = {} if legacy else migrations["profiles"][schema]
             require(migrations["status"] == "pass" and manifest["binary"] == migrator["subject"] and
-                    target["role"] in profile["roles"] and
+                    (legacy or target["role"] in profile["roles"]) and
                     files[package + "manifest.json"] == image["migration_manifest"] and
                     manifest == dict(owner=owner, target=key, revision=tested, image=image["digest"],
                                      binary=files[package + "migrate"], check=files[package + schema + "/verify.sql"],
@@ -453,7 +483,7 @@ def verify_inputs(folder, files, action):
         version = read(directory / "go-version.json")
         settings = unique([(s["Key"], s["Value"]) for s in version["Settings"]])
         require(version["Main"]["Path"] == tools["modules"][0] and
-                version.get("Deps", []) == binary["dependencies"] and
+                (legacy or version.get("Deps", []) == binary["dependencies"]) and
                 version["Path"] == f"{tools['modules'][0]}/{target['package'][2:]}" and
                 version["GoVersion"] == "go" + tools["tools"]["go"]["version"] and
                 settings["CGO_ENABLED"] == "0" and settings["GOOS"] == "linux" and
@@ -465,10 +495,11 @@ def verify_inputs(folder, files, action):
             require(files[path] == "sha256:" + value, f"{path}: corrupt blob")
             payload.add(path)
         syft = read(directory / "inventory.syft.json")
-        catalog = syft["descriptor"]["configuration"]["packages"]
-        require(catalog["golang"]["local-mod-cache-dir"] == "/nonexistent/go/pkg/mod"
-                and catalog["java-archive"]["maven-localrepository-dir"] == "/nonexistent/.m2/repository",
-                f"{key}: machine-specific inventory paths")
+        if stage != "pre-data":
+            catalog = syft["descriptor"]["configuration"]["packages"]
+            require(catalog["golang"]["local-mod-cache-dir"] == "/nonexistent/go/pkg/mod"
+                    and catalog["java-archive"]["maven-localrepository-dir"] == "/nonexistent/.m2/repository",
+                    f"{key}: machine-specific inventory paths")
         packages = read(directory / "sbom.spdx.json")["packages"]
         require(attested == provenance and
                 files[prefix + "inventory.syft.json"] == scan["inventory"] and
@@ -478,24 +509,24 @@ def verify_inputs(folder, files, action):
                 syft["source"]["metadata"]["userInput"] == refs[key] and
                 any(p["name"] == image["repository"] and p["versionInfo"] == image["manifest"] for p in packages),
                 f"{key}: wrong provenance or inventory")
-        payload.update(check_distribution(folder, files, security, binary))
+        payload.update(check_distribution(folder, files, security, binary, legacy=legacy))
         expected.update(payload)
         if selected:
             projected.update(payload)
     source["images"] = images
-    return source, expected, projected
+    return source, expected, projected, stage
 
 
-def verify_checks(folder, files, *, sealed=False):
-    inputs = read(folder / "inputs.json")
+def verify_checks(folder, files, inputs, *, sealed, stage):
     checks = read(folder / "checks.json")
     phases = ["plain", "source", "contracts"]
     suites = {"ordinary", "race"}
     if inputs["mode"] == "template":
-        phases.extend(("data", "messaging", "product"))
-        suites.update(("contract", "adoption", "data", "messaging"))
+        required_suites = {"pre-data": (), "data": ("data",), "messaging": ("data", "messaging")}[stage]
+        phases.extend((*required_suites, "product"))
+        suites.update(("contract", "adoption", *required_suites))
         module = read(folder / "tools.json")["modules"][0]
-        for suite in ("data", "messaging"):
+        for suite in required_suites:
             required = checks["suites"][suite]["required"]
             names = (["tests/integration " + name for name in required] if suite == "data" else required)
             passed = {t["package"] + " " + t["name"] for t in checks["tests"]
@@ -506,11 +537,16 @@ def verify_checks(folder, files, *, sealed=False):
             if not sealed:
                 require(required == (ROOT / f"dev/policy/{suite}-tests.txt").read_text().splitlines(),
                         f"{suite} test policy differs from tested checkout")
+    identity = ["tested", "run_id", "attempt"]
+    if stage == "messaging":
+        identity.extend(("tree", "base"))
+    else:
+        require(sealed and "tree" not in checks and "base" not in checks, "mixed legacy checks")
     cases = {(t["suite"], t["package"], t["name"]) for t in checks["tests"] if t["status"] == "pass"}
     require(type(checks["attempt"]) is int and checks["status"] == "pass" and
             checks["phases"] == phases + ["security", "images"] and
             checks["plan"] == files["plan.json"][7:] and
-            all(checks[k] == inputs[k] for k in ("tested", "tree", "base", "run_id", "attempt")) and
+            all(checks[k] == inputs[k] for k in identity) and
             len(cases) == len(checks["tests"]) and {s for s, _, _ in cases} == suites == checks["suites"].keys() and
             all(p in checks["suites"][s]["packages"] and n for s, p, n in cases),
             "incomplete, failed or mismatched checks")
@@ -610,11 +646,8 @@ def verify_receipt(scratch, folder, receipt, reject=None):
         "--insecure-ignore-tlog", "--bundle", folder / "rehearsal.bundle", receipt, reject=reject)
 
 
-def rehearse(scratch, folder, source, receipt):
+def rehearse(scratch, folder, source, receipt, version):
     require(":" not in str(folder), "OCI paths cannot contain colons")
-    inputs = read(folder / "inputs.json")
-    version = inputs["version"] if inputs["action"] == "candidate" else "v0.0.0"
-    validate_version(version)
     run(scratch, "cosign", "signing-config", "create", "--out", "signing.json")
     run(scratch, "cosign", "generate-key-pair")
     run(scratch, "cosign", "generate-key-pair", "--output-key-prefix", "wrong")
@@ -663,16 +696,21 @@ def copy_candidate(folder, attachments, release, sums):
 
 
 def main(action, directory, *request):
+    if action == "request":
+        require(len(request) == 1 and re.fullmatch(SCHEMA["$defs"]["id"]["pattern"], directory),
+                "expected a full service/command ID")
+        validate_version(request[0])
+        return
     require((action in ("check", "verify") and not request) or (action == "seal" and len(request) == 2),
             "expected check DIR, verify DIR or seal DIR SERVICE/COMMAND vX.Y.Z")
     folder = Path(directory).absolute()
     files = inventory(folder, sealed=action == "verify")
-    source, expected, projected = verify_inputs(folder, files, action)
     inputs = read(folder / "inputs.json")
+    source, expected, projected, stage = verify_inputs(folder, files, inputs, action)
     subject, version = inputs["subject"], inputs["version"]
     if action == "seal":
         require(request == (subject, version), "unexpected candidate request")
-    verify_checks(folder, files, sealed=action == "verify")
+    verify_checks(folder, files, inputs, sealed=action == "verify", stage=stage)
     if action == "check":
         check_files(files, expected)
         if inputs["mode"] == "product" and inputs["action"] != "candidate":
@@ -689,7 +727,7 @@ def main(action, directory, *request):
         scratch = Path(work)
         run(scratch, "cosign", "trusted-root", "create", "--out", "root.json")
         if action == "check":
-            rehearse(scratch, folder, source, receipt)
+            rehearse(scratch, folder, source, receipt, version if inputs["action"] == "candidate" else "v0.0.0")
         require((folder / "rehearsal.json").read_bytes() == receipt, "run differs from signed transfer")
         verify_receipt(scratch, folder, folder / "rehearsal.json")
         signed = {"rehearsal.json", "rehearsal.pub", "rehearsal.bundle"}
