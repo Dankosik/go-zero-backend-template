@@ -51,24 +51,25 @@ func check(t *testing.T, err error) {
 	}
 }
 
+func runGo(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "go", args...)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go %v: %v\n%s", args, err, out)
+	}
+}
+
 func newLab(t *testing.T) *lab {
 	t.Helper()
 	t.Setenv("GOWORK", "off")
 	const module = "example.org/rehearsal"
 	l := &lab{root: t.TempDir() + "/product", bin: t.TempDir(), calls: t.TempDir() + "/calls"}
-	run := func(dir string, args ...string) {
-		t.Helper()
-		cmd := exec.CommandContext(t.Context(), "go", args...)
-		cmd.Dir = dir
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("go %s: %v\n%s", args[0], err, out)
-		}
-	}
-	run("../..", "run", "./dev/generator", "new-project", module, l.root, "--outbox", "--inbox", "--idempotency")
-	run(l.root, "run", "./dev/generator", "add-service", "solo", "api")
+	runGo(t, "../..", "run", "./dev/generator", "new-project", module, l.root, "--outbox", "--inbox", "--idempotency")
+	runGo(t, l.root, "run", "./dev/generator", "add-service", "solo", "api")
 	adoption.InstallMessaging(t, l.root, module)
-	run(l.root, "mod", "tidy")
-	run(l.root, "build", "-mod=readonly", "-o", l.bin,
+	runGo(t, l.root, "mod", "tidy")
+	runGo(t, l.root, "build", "-mod=readonly", "-o", l.bin,
 		"./services/solo/cmd/solo", "./services/catalog/cmd/catalog",
 		"./services/orders/cmd/orders", "./services/orders/cmd/orders-worker",
 		"./services/audit/cmd/audit", "./services/audit/cmd/audit-reconcile")

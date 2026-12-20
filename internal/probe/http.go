@@ -21,11 +21,10 @@ import (
 )
 
 type Post struct {
-	Body        string
-	Media       string
-	Status      int
-	Want        string
-	WaitForPeer bool
+	Body   string
+	Media  string
+	Status int
+	Want   string
 }
 
 func call(ctx context.Context, path string, post Post) HTTPResult {
@@ -55,21 +54,6 @@ func (r HTTPResult) check(t *testing.T, status int, want string) {
 	if r.Media != "application/problem+json" || json.Unmarshal(r.Body, &problem, json.RejectUnknownMembers(true)) != nil ||
 		problem.Code != want || problem.Status != status || problem.Title == "" || strings.Contains(problem.Title, "127.0.0.1") {
 		t.Fatalf("expected public problem %q", want)
-	}
-}
-
-func (post Post) retryPeer(t *testing.T, ctx context.Context, result HTTPResult) bool {
-	t.Helper()
-	if !post.WaitForPeer || post.Status != http.StatusOK || result.Status != http.StatusServiceUnavailable {
-		return false
-	}
-	result.check(t, http.StatusServiceUnavailable, "unavailable")
-	select {
-	case <-ctx.Done():
-		t.Fatal("RPC peer did not become ready before the probe deadline")
-		return false
-	case <-time.After(100 * time.Millisecond):
-		return true
 	}
 }
 
@@ -111,7 +95,7 @@ func HTTP(t *testing.T, path string, healthy, outage []Post, register Register) 
 	httpProbe(t, path, healthy, outage, register, http.StatusServiceUnavailable)
 }
 
-func HTTPWithLocalReplay(t *testing.T, path string, healthy, outage []Post, register Register) {
+func HTTPWithLocalOperation(t *testing.T, path string, healthy, outage []Post, register Register) {
 	t.Helper()
 	httpProbe(t, path, healthy, outage, register, http.StatusOK)
 }
@@ -136,17 +120,6 @@ func httpProbe(t *testing.T, path string, healthy, outage []Post, register Regis
 	}
 	if len(healthy) == 0 {
 		t.Fatal("no operations to check")
-	}
-	if mode == "healthy" && healthy[0].WaitForPeer {
-		post := healthy[0]
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		r := call(ctx, path, post)
-		for post.retryPeer(t, ctx, r) {
-			r = call(ctx, path, post)
-		}
-		r.check(t, post.Status, post.Want)
-		healthy = healthy[1:]
 	}
 	for _, post := range healthy {
 		call(t.Context(), path, post).check(t, post.Status, post.Want)
@@ -184,19 +157,13 @@ func drain(t *testing.T, path string, post Post, register Register) {
 	if register != nil {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 		defer cancel()
-	connect:
-		for {
-			go func() { result <- call(t.Context(), path, post) }()
-			select {
-			case <-h.entered:
-				break connect
-			case r := <-result:
-				if !post.retryPeer(t, ctx, r) {
-					t.Fatal("operation completed before reaching controlled peer")
-				}
-			case <-ctx.Done():
-				t.Fatal("controlled RPC did not start")
-			}
+		go func() { result <- call(t.Context(), path, post) }()
+		select {
+		case <-h.entered:
+		case <-result:
+			t.Fatal("operation completed before reaching controlled peer")
+		case <-ctx.Done():
+			t.Fatal("controlled RPC did not start")
 		}
 	}
 	fmt.Println("SMOKE_TERM")
