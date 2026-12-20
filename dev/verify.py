@@ -259,13 +259,28 @@ def suite(name, args, expected):
         process = subprocess.run(command, env=env, stdout=log)
     opened, packages, empty = set(), set(), set()
     runs, passed = set(), set()
+    outputs = {}
+    pkg_outputs = {}
     with events.open() as log:
         for line in log:
             require(line.endswith("\n"), f"Truncated test output for {name}")
             event = json.loads(line)
             action = event["Action"]
-            package, test = event.get("Package"), event.get("Test")
+            package, test = event.get("Package") or event.get("ImportPath"), event.get("Test")
+            if action in ("output", "build-output") and event.get("Output"):
+                if test:
+                    outputs.setdefault((package, test), []).append(event["Output"])
+                elif package:
+                    pkg_outputs.setdefault(package, []).append(event["Output"])
             if action in ("fail", "build-fail"):
+                detail = outputs.get((package, test)) if test else pkg_outputs.get(package)
+                if detail:
+                    excerpt = "".join(detail[-120:]).rstrip()
+                    print(excerpt, file=sys.stderr, flush=True)
+                    if ENV.get("GITHUB_STEP_SUMMARY"):
+                        with open(ENV["GITHUB_STEP_SUMMARY"], "a") as summary:
+                            print(f"\n### Failure in `{name}` (`{package or ''} {test or ''}`)\n```text\n{excerpt}\n```\n",
+                                  file=summary)
                 raise SystemExit(f"{name} failed in {package or event.get('ImportPath')} {test or ''}. "
                                  "Reproduce with the command above.")
             if not test:
@@ -298,12 +313,22 @@ def suite(name, args, expected):
                  goflags=env.get("GOFLAGS", "")))
 
 
-def messaging_tests():
+def messaging_tests(shard=None):
     names = Path("dev/policy/messaging-tests.txt").read_text().splitlines()
     require(names and len(names) == len(set(names)) and all(
         re.fullmatch(r"(?:tests|internal|dev)(?:/[\w-]+)+ Test\w+(?:/[\w.-]+)*", line)
         for line in names), "Invalid messaging test policy")
-    return names
+    if not shard:
+        return names
+    export_pkgs = {"tests/adoption", "tests/integration"}
+    if shard == "exports":
+        selected = [line for line in names if line.split()[0] in export_pkgs]
+    elif shard == "core":
+        selected = [line for line in names if line.split()[0] not in export_pkgs]
+    else:
+        raise SystemExit(f"Unknown messaging shard {shard!r}")
+    require(selected, f"Empty messaging shard {shard!r}")
+    return selected
 
 
 def record_tests(mode, stage):
@@ -315,7 +340,7 @@ def record_tests(mode, stage):
             require(names and len(names) == len(set(names)), "Invalid data test policy")
             required = [("tests/integration", name) for name in names]
         else:
-            names = messaging_tests()
+            names = messaging_tests(ENV.get("REPO_MESSAGING_SHARD") or None)
             required = [line.split() for line in names]
         packages = sorted({"./" + package for package, _ in required})
         flags = ["-p=1"] if stage == "messaging" else []
