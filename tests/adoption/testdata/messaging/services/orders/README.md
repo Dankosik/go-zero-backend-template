@@ -25,6 +25,8 @@ The fixture accepts a positive int32 quantity and a nonnegative expected unit am
 
 An authorized retry reads the saved decision on the primary before requesting capacity or calling Catalog. Startup and `/readyz` execute a bounded, zero-row query under the API login to check access to the columns used for replay. An empty receipt table passes. The API stays ready while only Catalog is down. On a miss, the API reserves 900 ms of its 1,800 ms request budget for persistence and the response. The Catalog lookup has a separate 400 ms cap. The accepted price is the peer snapshot at lookup time. Placement would require its own decision.
 
+The [Orders image probe](smoke/orders/smoke_test.go) checks the saved key and a new intent once each during a Catalog outage. During startup and drain setup, Catalog may still be connecting after Orders reports ready. Only an explicit 503 permits another attempt within the probe deadline, with the same buyer, key and payload. The durable receipt makes that retry safe. Keep this policy specific to operations with verified replay.
+
 The API claims the creation key on the draft under Read Committed. The claim covers tenant, principal and key for this one operation. A losing insert reads the receipt in a subsequent statement and rolls back its empty transaction. The winner stores a draft with a 30-minute deadline, one immutable publication job, one scheduled expiry job and a receipt in one transaction. The receipt binds the operation, comparison and response versions, input, 201 result, event ID, publication job ID and independent digest. Only job history holds the wire bytes. The fixture retains successful receipts indefinitely. An edit or expiry leaves the historical reply unchanged.
 
 | Status | Meaning |

@@ -5,7 +5,7 @@ Run from the root of a clean template checkout with the [repository toolchain](.
 ```sh
 just tools
 bash dev/tools.sh messaging
-export PATH="$PWD/.tools/bin:$PATH"
+export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local
 go test -count=1 -tags=messaging -v ./tests/e2e
 ```
 

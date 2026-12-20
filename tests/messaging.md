@@ -6,12 +6,12 @@ From a committed template with the [locked development tools](../docs/developmen
 
 ## Reproduce a failure
 
-For a focused run, install the same tools first. The adoption tests export the committed code. Commit the selected change in an isolated branch before comparing generated products.
+For a focused run, install the same tools and use the Go settings from the [justfile](../justfile). The broker fixture uses the source path to locate its configuration, so a global `-trimpath` flag prevents startup. The adoption tests export the committed code. Commit the selected change in an isolated branch before comparing generated products.
 
 ```sh
 just tools
 bash dev/tools.sh messaging
-export PATH="$PWD/.tools/bin:$PATH"
+export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local
 go test -tags messaging -count=1 -p=1 -timeout=15m ./tests/messaging/database
 go test -tags messaging -count=1 -timeout=15m ./tests/adoption/testdata/messaging/services/orders/internal/expiryworker
 go test -tags messaging -count=1 -timeout=15m -run '^TestOrdersReplay$' ./tests/adoption/testdata/messaging/services/orders/internal/handler
