@@ -246,22 +246,24 @@ func TestContainers(t *testing.T) {
 	if refsPath != "" {
 		require(t, json.Unmarshal(read(t, refsPath), &refs))
 	}
-	if !batch && arg == "" && len(parsed.Targets) == 1 {
-		arg = parsed.Targets[0].ID
-	}
-	if !batch && !strings.Contains(arg, "/") {
-		arg += "/" + arg
-	}
-	if !batch && roles[arg].ID == "" {
-		t.Fatal("unknown target")
-	}
-	if !batch && refsPath != "" && len(refs) != 1+len(roles[arg].Peers) {
-		t.Fatal("local image snapshot does not match the requested group")
-	}
-	for _, role := range parsed.Targets {
-		if !batch && role.ID != arg {
-			continue
+	targets := parsed.Targets
+	if !batch {
+		if arg == "" && len(targets) == 1 {
+			arg = targets[0].ID
 		}
+		if !strings.Contains(arg, "/") {
+			arg += "/" + arg
+		}
+		role, ok := roles[arg]
+		if !ok {
+			t.Fatal("unknown target")
+		}
+		if refsPath != "" && len(refs) != 1+len(role.Peers) {
+			t.Fatal("local image snapshot does not match the requested group")
+		}
+		targets = []target{role}
+	}
+	for _, role := range targets {
 		t.Run(role.ID, func(t *testing.T) {
 			require(t, ctx.Err())
 			if action == "up" || action == "probe" || action == "down" {

@@ -93,13 +93,12 @@ func (g group) containerID(t *testing.T, peer bool) string {
 	return id
 }
 
-func (g group) containers(t *testing.T, label string) []string {
-	return strings.Fields(docker(t, "ps", "-aq", "--no-trunc", "--filter", "label="+label))
-}
-
 func (g group) ensureUnused(t *testing.T) {
+	hasContainers := func(label string) bool {
+		return docker(t, "ps", "-aq", "--no-trunc", "--filter", "label="+label) != ""
+	}
 	project := "com.docker.compose.project=" + g.Project
-	if len(g.containers(t, project)) != 0 || len(g.containers(t, ownerLabel+g.Owner)) != 0 ||
+	if hasContainers(project) || hasContainers(ownerLabel+g.Owner) ||
 		docker(t, "network", "ls", "-q", "--filter", "label="+project) != "" ||
 		docker(t, "volume", "ls", "-q", "--filter", "label="+project) != "" {
 		t.Fatalf("conflicting or leftover resources for project %s owner %s, see deploy/README.md", g.Project, g.Owner)
