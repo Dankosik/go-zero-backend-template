@@ -217,3 +217,5 @@ These cases were selected to compare mechanisms. The [Huang et al. incident surv
 **Choose the simplest adequate policy.** When only one attempt fits, make one call and surface the result or uncertainty. For rare independent losses with ample spare capacity, one owner with a small limit and a deadline may suffice. A shared budget earns its coordination cost when many reasonable callers can collectively prevent recovery. A durable handoff is useful only when the caller can accept delay and someone owns the outstanding work.
 
 **Evidence still needed for a new workload.** Measure spare capacity during partial failure, the cost of late work and rejection, and the chance of reaching a healthy alternative after failure. Verify how long the authority protects a repeated intent. The incident reports supply neither universal alarm thresholds nor a guarantee that a safe retry will finish in time.
+
+Count physical attempts as well as successful logical requests.
