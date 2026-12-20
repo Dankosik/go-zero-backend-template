@@ -35,7 +35,7 @@ func terminate(t *testing.T, id string) {
 
 func checkLogs(t *testing.T, id string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
 	defer cancel()
 	data, err := exec.CommandContext(ctx, "docker", "logs", id).CombinedOutput()
 	if err != nil {
