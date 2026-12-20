@@ -40,6 +40,8 @@ Run `python3 -IB tests/verification/test_profiles.py` for the template's profile
 
 For concurrent integration, use separate protected bases with the same required context and strict updates. Open the same independent patches together, record each Ready timestamp and squash merge time and verify the resulting trees. Count successful changes divided by the interval from first Ready to last merge. Include replaced jobs in runner seconds. Report a manual recovery separately. Challenge the queue with a failed check, a changed head and a conflict. They must leave the corresponding PR unmerged. For main health, let a newer prose push replace a pending code push. The next health run must still exercise the code.
 
+For compiler cache comparisons use the same service edits on both bases. Seed the compact key through a successful protected health build and time that cold run separately. Confirm exact keys, archive sizes, module and compiler restore times, ordinary and race results and both process suites. Compare total runner seconds and the full merge window. Full checks must still use the larger compiler cache. Failed or prose-only health checks must never publish a compiler cache.
+
 * Break an inbound link or a fragment and require the documentation check to fail. Check the exported inventory against prose shortcuts.
 * Remove the name of `TestPaidQuote`, add an inactive file or import another service and observe the failure. Keep the [required service cases](../dev/policy/service-tests.json) current when moving packages or renaming tests.
 * Drop a generated file or break an RPC schema. Verify generation or compatibility catches it. Test a worker that cannot start and require actual ticks and shutdown from the independent consumer.
