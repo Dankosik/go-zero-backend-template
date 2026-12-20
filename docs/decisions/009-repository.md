@@ -4,6 +4,8 @@
 
 ## Decision
 
+**Compiler cache amendment, 20 December 2026.** The [ordinary service run](https://github.com/Dankosik/go-zero-backend-template/actions/runs/50627956623) spent 43 seconds restoring the full compiler cache and 7 seconds running tests. Publish the existing ordinary build from successful protected main health checks under a separate key. Only the exact service profile and main health read it. This adds one cache per input set and a cold build on the first miss. The [full verification policy](../../.github/workflows/README.md#full-runs) retains ownership of public downloads and the larger cache. Revert both workflows together to return to a single compiler cache.
+
 **Concurrent integration amendment, 20 December 2026.** A maintainer serializes updates to reviewed heads against the live base ref. A PR's recorded base can lag the branch after another merge. Keep current green heads moving and set aside conflicting or changed revisions. The [queue procedure](../../.github/workflows/README.md#merging-several-reviews) covers dependencies and recovery.
 
 Prose uses a locked minimal install. Test-only service edits without concurrency signals keep ordinary named tests and package checks. Isolated fixture SQL keeps history, lint and real data tests. Mixed SQL and executable changes retain full verification. A separate coalesced build on main covers the range since its own last success. Every integrity range, nightly baseline and candidate remains independent. Restore the previous planner, driver and workflow together if selection misses a defect. Revert the maintainer command separately if queue behavior regresses.
