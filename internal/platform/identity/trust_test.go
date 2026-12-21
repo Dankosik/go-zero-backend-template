@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -54,6 +55,7 @@ func (k signingKey) sign(t *testing.T, typ string, c jwt.MapClaims) string {
 
 type keySource struct {
 	cfg      identity.Config
+	cert     *x509.Certificate
 	handler  atomic.Value
 	requests atomic.Int32
 	clock    atomic.Int64
@@ -74,7 +76,8 @@ func newKeySource(t *testing.T) *keySource {
 	}))
 	t.Cleanup(server.Close)
 	roots := x509.NewCertPool()
-	roots.AddCert(server.Certificate())
+	s.cert = server.Certificate()
+	roots.AddCert(s.cert)
 	s.clock.Store(time.Now().Unix())
 	s.cfg = identity.Config{
 		Issuer: server.URL + "/realms/test", Roots: roots, MaxAge: 2 * time.Minute, RefreshInterval: time.Minute,
@@ -218,14 +221,17 @@ func TestKeyOutageHasBoundedTrustAndColdRecovery(t *testing.T) {
 	unknown := k
 	unknown.public.KID = "unknown"
 	missing := unknown.sign(t, "JWT", s.claims("JWT"))
-	if _, err := trust.ID(t.Context(), missing, "web", "nonce", "access", false); !errors.Is(err, identity.ErrUnavailable) {
+	if _, err := trust.ID(t.Context(), missing, "web", "nonce", "access", false); !errors.Is(err, identity.ErrRefreshLimited) {
 		t.Fatalf("unconfirmed absence = %v", err)
 	}
 	s.handle(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("{")) })
 	s.clock.Add(59)
 	check(nil)
 	s.clock.Add(1)
-	check(identity.ErrUnavailable)
+	if _, err := trust.ID(t.Context(), missing, "web", "nonce", "access", false); err != identity.ErrUnavailable {
+		t.Fatalf("failed refresh = %v", err)
+	}
+	check(identity.ErrRefreshLimited)
 	if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrRefreshLimited) {
 		t.Fatalf("expired readiness = %v", err)
 	}
@@ -281,6 +287,38 @@ func TestJWKSRejectsRedirectAndOversizeBody(t *testing.T) {
 	}
 }
 
+func TestTrustFreezesTheConfiguredRoots(t *testing.T) {
+	s := newKeySource(t)
+	key := newSigningKey(t, "key")
+	s.publish(key.public)
+	ca := &x509.Certificate{SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true}
+	der, err := x509.CreateCertificate(rand.Reader, ca, ca, &key.private.PublicKey, key.private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelated, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.Roots = x509.NewCertPool()
+	s.cfg.Roots.AddCert(unrelated)
+	trust := s.trust(t)
+	s.cfg.Roots.AddCert(s.cert)
+	if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
+		t.Fatalf("untrusted source = %v", err)
+	}
+	if resp, err := trust.Client().Get(trust.Issuer() + "/protocol/openid-connect/certs"); err == nil {
+		resp.Body.Close()
+		t.Fatal("client accepted trust added after setup")
+	}
+	if s.requests.Load() != 0 {
+		t.Fatal("untrusted provider received an HTTP request")
+	}
+	if err := s.trust(t).Ready(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestConcurrentMissesShareOneBoundedFetch(t *testing.T) {
 	s := newKeySource(t)
 	trust := s.trust(t)
@@ -291,14 +329,23 @@ func TestConcurrentMissesShareOneBoundedFetch(t *testing.T) {
 	}
 	key.public.KID = "new"
 	token := key.sign(t, "JWT", s.claims("JWT"))
-	started := make(chan struct{}, 1)
-	s.handle(func(w http.ResponseWriter, _ *http.Request) {
-		started <- struct{}{}
+	started, release := make(chan struct{}, 1), make(chan struct{})
+	s.handle(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
 		time.Sleep(100 * time.Millisecond)
 		_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{key.public}})
 	})
 	s.clock.Add(60)
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	first := make(chan error, 1)
 	go func() {
 		_, err := trust.ID(ctx, token, "web", "nonce", "access", false)
@@ -321,6 +368,7 @@ func TestConcurrentMissesShareOneBoundedFetch(t *testing.T) {
 	if err := <-first; !errors.Is(err, identity.ErrUnavailable) {
 		t.Fatalf("canceled caller = %v", err)
 	}
+	close(release)
 	for range n {
 		if err := <-results; err != nil {
 			t.Fatal(err)

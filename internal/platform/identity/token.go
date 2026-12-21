@@ -33,12 +33,13 @@ func (t *Trust) Access(ctx context.Context, raw string, p Profile) (Access, erro
 	c := token.Claims.(jwt.MapClaims)
 	aud, _ := c.GetAudience()
 	exp, _ := c.GetExpirationTime()
+	iat, _ := c.GetIssuedAt()
 	sub, _ := c["sub"].(string)
 	id, _ := c["jti"].(string)
 	sid, _ := c["sid"].(string)
 	_, hasSID := c["sid"]
 	if len(aud) != 1 || !validName(sub) || !validName(id) || c["client_id"] != p.ClientID ||
-		!clientMatches(c, p.ClientID) || c["iat"] == nil || (hasSID && !validName(sid)) {
+		!clientMatches(c, p.ClientID) || iat == nil || iat.Unix() <= 0 || (hasSID && !validName(sid)) {
 		return Access{}, ErrInvalid
 	}
 	scope, _ := c["scope"].(string)
@@ -80,7 +81,7 @@ func (t *Trust) validOIDC(c jwt.MapClaims, clientID string) bool {
 		return false
 	}
 	iat, err := c.GetIssuedAt()
-	if err != nil || iat == nil || iat.After(now) {
+	if err != nil || iat == nil || iat.Unix() <= 0 || iat.After(now) {
 		return false
 	}
 	exp, err := c.GetExpirationTime()
@@ -98,11 +99,11 @@ func (t *Trust) ID(ctx context.Context, raw, clientID, nonce, accessToken string
 	}
 	token, err := v.Verify(ctx, raw)
 	var c jwt.MapClaims
-	if err != nil || token.Claims(&c) != nil || !t.validOIDC(c, clientID) || !validName(token.Subject) {
+	if err != nil || token.Claims(&c) != nil || !t.validOIDC(c, clientID) {
 		return Identity{}, ErrInvalid
 	}
 	sid, _ := c["sid"].(string)
-	if !validName(sid) {
+	if !validName(sid) || !validName(token.Subject) || c["sub"] != token.Subject {
 		return Identity{}, ErrInvalid
 	}
 	if _, present := c["nonce"]; !refresh || present {
@@ -123,10 +124,14 @@ func (t *Trust) Logout(ctx context.Context, raw, clientID string) (Identity, err
 	}
 	token, err := v.VerifyLogout(ctx, raw)
 	var c jwt.MapClaims
-	if err != nil || token.Claims(&c) != nil || !t.validOIDC(c, clientID) || !validName(token.TokenID) || !validName(token.SessionID) {
+	if err != nil || token.Claims(&c) != nil || !t.validOIDC(c, clientID) {
 		return Identity{}, ErrInvalid
 	}
-	if _, present := c["sub"]; present && !validName(token.Subject) {
+	if !validName(token.TokenID) || c["jti"] != token.TokenID || !validName(token.SessionID) || c["sid"] != token.SessionID {
+		return Identity{}, ErrInvalid
+	}
+	sub, _ := c["sub"].(string)
+	if _, present := c["sub"]; sub != token.Subject || (present && !validName(sub)) {
 		return Identity{}, ErrInvalid
 	}
 	events, _ := c["events"].(map[string]any)

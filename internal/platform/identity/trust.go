@@ -104,15 +104,18 @@ func (t *Trust) Close() {
 }
 
 func (t *Trust) Ready(ctx context.Context) error {
-	_, _, err := t.snapshot(ctx)
-	return err
+	keys, refreshErr := t.snapshot(ctx)
+	if keys != nil {
+		return nil
+	}
+	return refreshErr
 }
 
-func (t *Trust) snapshot(ctx context.Context) (keyfunc.Keyfunc, bool, error) {
+func (t *Trust) snapshot(ctx context.Context) (keyfunc.Keyfunc, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.ctx.Err() != nil || ctx.Err() != nil {
-		return nil, false, ErrUnavailable
+	if t.ctx == nil || t.ctx.Err() != nil || ctx.Err() != nil {
+		return nil, ErrUnavailable
 	}
 	if t.pending == nil && !t.cfg.Now().Before(t.nextAttempt) {
 		t.pending = make(chan struct{})
@@ -128,15 +131,19 @@ func (t *Trust) snapshot(ctx context.Context) (keyfunc.Keyfunc, bool, error) {
 		t.mu.Lock()
 	}
 	if t.ctx.Err() != nil || ctx.Err() != nil {
-		return nil, false, ErrUnavailable
+		return nil, ErrUnavailable
 	}
-	if t.keys == nil || !t.cfg.Now().Before(t.validUntil) {
-		if pending == nil && t.failed {
-			return nil, false, ErrRefreshLimited
-		}
-		return nil, false, ErrUnavailable
+	keys := t.keys
+	if !t.cfg.Now().Before(t.validUntil) {
+		keys = nil
 	}
-	return t.keys, t.failed, nil
+	if pending == nil && t.failed {
+		return keys, ErrRefreshLimited
+	}
+	if t.failed || keys == nil {
+		return keys, ErrUnavailable
+	}
+	return keys, nil
 }
 
 func (t *Trust) refresh() {
