@@ -14,7 +14,7 @@ The backend deliverable includes the server code, client contract, buildable ima
 
 ## What works today
 
-Try local REST, the Quotes → Rates RPC pair, [browser sign-in and Bearer authentication](internal/platform/identity/README.md), [data checks](tests/data.md) with PostgreSQL and optional Valkey, or the [Messaging rehearsals](tests/messaging.md) with River and JetStream. Keep anonymous operations on an isolated development machine. See [current capabilities and gaps](docs/roadmap.md#current-state) before relying on an integration.
+Try local REST, the Quotes → Rates RPC pair, [data checks](tests/data.md) with PostgreSQL and optional Valkey, or the [Messaging rehearsals](tests/messaging.md) with River and JetStream. Keep anonymous operations on an isolated development machine. See [current capabilities and gaps](docs/roadmap.md#current-state) before relying on an integration.
 
 For HTTPS, verified PostgreSQL connections and optional mutual TLS, see the [protected runtime exercise](tests/foundation.md#protected-runtime) and [operator inputs](docs/operations/README.md#protected-service-runtime). Its test credentials stay in disposable fixtures.
 
@@ -73,15 +73,18 @@ Restart Rates and wait for readiness to return 200. Stop processes with Ctrl-C. 
 
 ## Create a product
 
-Follow the [source adoption guide](docs/development/README.md#use-a-pattern-in-a-product). Choose the problem first, then take the relevant source, configuration and tests into your own module.
+Follow the [source adoption guide](docs/development/README.md#use-a-pattern-in-a-product). Start with a caller below. Take the relevant source, configuration, SQL and tests into your module. Keep synthetic identities and fault controls in tests.
 
-| I need to… | Start with | Verify |
-| --- | --- | --- |
-| Authenticate browsers or APIs | [Identity](internal/platform/identity/README.md) and [Invitations](tests/adoption/testdata/invitations/README.md) | [Authentication tests](tests/authentication/) and [Booking adoption](tests/adoption/testdata/booking/README.md) |
-| Store a change safely | [PostgreSQL](internal/platform/postgres/README.md) and [request idempotency](internal/platform/idempotency/README.md) | [Concurrent edits and lost replies](tests/data.md#atomic-edits) |
-| Run work after a restart | [River jobs](internal/platform/jobs/README.md) | [A delayed task without a broker](tests/adoption/testdata/messaging/services/orders/internal/expiryworker/README.md) |
-| Notify another service after commit | [Outbox](internal/platform/outbox/README.md) and [Inbox](internal/platform/inbox/README.md) | [Delivery and redelivery](tests/e2e/README.md) |
-| Speed up display reads | [Cache-aside](internal/platform/cache/README.md) | [Stale reads and fallback](tests/data.md#optional-display) |
+| I need to… | Reusable component | See it in use | Verify |
+| --- | --- | --- | --- |
+| Authenticate browsers or APIs | [Identity](internal/platform/identity/README.md) | [Browser sign-in](tests/adoption/testdata/invitations/README.md) and [Booking](tests/adoption/testdata/booking/README.md) | [Authentication tests](tests/authentication/) |
+| Check current access on a retry | [Authorization and replay](tests/authorization.md) | [Invitations](tests/adoption/invitations/internal/svc/replay.go) | [Lost replies and revocation](tests/adoption/invitations/internal/handler/authorization_test.go) |
+| Protect an HTTP operation | [HTTP handling](internal/platform/web/) | [Invitations handler](tests/adoption/invitations/internal/handler/invitations.go) | [Mounted test and adoption steps](docs/development/README.md#take-the-protected-operation) |
+| Store a change safely | [PostgreSQL](internal/platform/postgres/README.md) | [Notes edit](tests/adoption/testdata/notes/services/notes/cmd/notes/rename.go) | [Concurrent edits and lost replies](tests/data.md#atomic-edits) |
+| Replay a saved result | [Request idempotency](internal/platform/idempotency/README.md) | [Receipt lookup and write](tests/e2e/receipt_test.go) | [Replay after restart](tests/e2e/README.md) |
+| Run work after a restart | [River jobs](internal/platform/jobs/README.md) | [Schedule expiry](tests/adoption/testdata/messaging/services/orders/internal/expiry/schedule.go) | [A delayed task without a broker](tests/adoption/testdata/messaging/services/orders/internal/expiryworker/README.md) |
+| Notify another service after commit | [Outbox](internal/platform/outbox/README.md) and [Inbox](internal/platform/inbox/README.md) | [Orders write](tests/adoption/testdata/messaging/services/orders/internal/repository/draft.go) and [Audit consumer](tests/adoption/testdata/messaging/services/audit/internal/consumer/audit.go) | [Delivery and redelivery](tests/e2e/README.md) |
+| Speed up display reads | [Redis client](internal/platform/redis/README.md) | [Notes cache-aside](tests/adoption/testdata/notes/services/notes/cmd/notes/display.go) | [Stale reads and fallback](tests/data.md#optional-display) |
 
 ## Change a contract
 

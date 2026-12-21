@@ -22,9 +22,21 @@ Start with a user action. An administrator signs in and invites a colleague. The
 
 Ten products can have ten different account models. Each should be able to reuse the same technical approach to verifying a caller.
 
+## Design for the next service
+
+Start with the call site. What should the service author write to complete a real user action? Leave the business decision, transaction boundary and handling of meaningful outcomes visible. A shorter call is useful only if the caller can still tell what committed and what is safe to repeat.
+
+Use the next example to challenge the design. If an agent has to reconstruct the same failure handling from another service, the toolkit may be missing a reusable mechanism. If two callers use the same few Go statements but own different decisions, keep those decisions local.
+
+For example, [Notes](../tests/adoption/testdata/notes/services/notes/cmd/notes/rename.go) and [Orders](../tests/adoption/testdata/messaging/services/orders/internal/repository/draft.go) both use [the PostgreSQL transaction helpers](../internal/platform/postgres/transaction.go). If a timeout hides the outcome of a commit, both need the same classification. A fix to that classification belongs in one place. Notes still decides what constitutes a changed revision. Orders still decides when to record a draft and its publication obligation.
+
+Ask where a correction would have to land. When several callers need the same fix, first look for a native API that handles the case. If it leaves a gap, share that behavior in an internal package. Keep different failure policies visible at the call site.
+
 ## How agents assemble a backend
 
 Copy the needed source, configuration, migration inputs and tests. Wire them with ordinary Go. Use goctl, Buf and protoc for contract-derived code. The resulting product owns its copy and can build, test and evolve without the original checkout.
+
+An agent starting at the [adoption guide](development/README.md#use-a-pattern-in-a-product) should be able to identify the reusable code, see a real caller and find a check of that same implementation. Keep synthetic identities and fault injection visibly separate from what the product takes. A passing test demonstrates behavior. The remaining work in the next service tells us how much of the problem we solved.
 
 Prefer go-zero where it reduces total work. Use native APIs directly. For example, configure logging, correlation and redaction once and let callers use the logger’s own API. A PostgreSQL package can set up pools while business operations use native pgx transactions.
 

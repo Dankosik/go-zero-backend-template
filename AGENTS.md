@@ -2,20 +2,22 @@
 
 ## Product principles
 
-**Give an AI agent tested backend implementations it can take into an independent product.** The agent writes product-specific business logic and connects the selected components. Support both monoliths and microservices.
+**Start with a real user action and the Go code the next agent should write.** Make tested components easy to find, copy and verify in monoliths and microservices.
 
-Design for reliable operation in a typical commercial application. Prefer self-hostable open source, native APIs and go-zero where it helps. Share recurring technical work in internal Go packages. Use standard contract generators. Do not build a custom project generator, central SDK or template updater.
+Use the smallest test or example that exposes the failure. When callers repeat a technical decision, share the mechanism if one fix should cover them all. Keep business rules explicit.
 
-Prove each pattern with an integration test or the smallest working example that exposes its failure modes. The template has no backward compatibility requirement. Remove superseded mechanisms completely. Protect actual product data and obligations.
+Prefer self-hostable open source, native APIs and go-zero where useful. Use standard contract generators. No custom project generator, central SDK or template updater.
 
-Read the [product vision](docs/vision.md) for scope and architecture decisions. Explain the outcome and remaining gaps in the user’s language. Distinguish current behavior from plans.
+Challenge requirements against the [product vision](docs/vision.md). Remove obsolete paths completely. Protect product data and obligations. The template has no compatibility requirement.
+
+Before claiming readiness, explain what the next service reuses, what it must still implement and why.
 
 ## Engineering skills
 
-Before writing or modifying Go code, every agent, including each subagent, must read and apply `production-go:go-coder`. Follow its guidance on which related skills and references to use for the change.
+Before writing or editing Go, all agents and subagents must read and apply `production-go:go-coder` and its applicable references and skills.
 
 ## Repository rules
 
-* Keep only lasting, repository-wide guidance here. Write project materials in English. Put priorities in the [roadmap](docs/roadmap.md).
-* Keep primary `main` read-only for development. Use an isolated checkout per writer. Follow the [branch workflow](docs/development/contributing.md#branches-and-parallel-agents) for parallel work and integration. Publish and merge only when authorized.
-* Follow the [implementation and verification rules](docs/development/contributing.md#implementation-and-verification) when changing a module.
+* Keep only lasting rules here. Write project materials in English. Distinguish results from plans in the user’s language.
+* Keep `main` read-only during development. Isolate each writer. Follow the [branch workflow](docs/development/contributing.md#branches-and-parallel-agents). Publish and merge only when authorized.
+* Follow the [implementation and verification rules](docs/development/contributing.md#implementation-and-verification) for module changes.

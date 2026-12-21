@@ -28,10 +28,14 @@ Evidence applies to the revision and environment tested. Local checks, hosted CI
 
 ## When a capability is ready
 
-1. A real request or background job exercises the same server code that a product would ship. The test observes the effect and the caller’s result.
-2. An agent can integrate the source into an edited product without rebuilding the technical mechanism or bringing unrelated infrastructure.
-3. A representative failure produces a diagnosable outcome and a safe next action. A positive control still succeeds.
-4. A second use changes the business rule while keeping the technical implementation. The package can be fixed once within a product.
+Judge [reuse in the next service](vision.md#design-for-the-next-service) alongside the behavior checks.
+
+1. **Find and adopt.** From the guide, a new agent can locate the source, dependencies, configuration and working example. It is clear what to copy, what the product supplies and which pieces are test-only.
+2. **Verify the effect.** A real request or job exercises the implementation the product takes. Check the caller’s result and the actual effect. A representative failure is diagnosable and has a safe next action. A positive control still succeeds.
+3. **Change the business rule.** A second use keeps the same technical mechanism without introducing unrelated infrastructure. Identify any repeated technical decisions and explain why they remain with the caller.
+4. **Locate the fix.** A correction to shared behavior has one implementation within the product. Verify it through the affected callers. Independent products can port it selectively.
+
+Use existing callers and checks where possible. If only a fixture was exercised, state which parts of adoption or production use remain unverified.
 
 ## P0 Repair the first development loop
 
