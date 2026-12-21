@@ -93,7 +93,7 @@ func TestRefreshSingleSenderAndLogout(t *testing.T) {
 func TestRefreshBeforeSend(t *testing.T) {
 	f := newSessionTest(t)
 	b := f.replica(t)
-	f.cfg.RefreshTimeout = 250 * time.Millisecond
+	f.cfg.RefreshTimeout = 500 * time.Millisecond
 	a := f.replica(t)
 	cookie := f.login(t, a, "device-a", nil)
 	f.provider.Advance(6 * time.Minute)
@@ -102,11 +102,43 @@ func TestRefreshBeforeSend(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.oauth.Endpoint.TokenURL = "https://" + l.Addr().String() + "/token"
+	assertCleared := func(t *testing.T) {
+		t.Helper()
+		var cleared bool
+		if err := f.pool.QueryRow(t.Context(),
+			"SELECT refreshing_until IS NULL FROM identity_sessions WHERE cookie_hash=$1", cookieHash(cookie)).Scan(&cleared); err != nil || !cleared {
+			t.Fatalf("refresh claim remained set after pre-send failure (%v)", err)
+		}
+	}
 	t.Run("handshake timeout", func(t *testing.T) {
-		defer l.Close()
+		accepted := make(chan net.Conn, 1)
+		go func() {
+			conn, err := l.Accept()
+			if err == nil {
+				accepted <- conn
+			}
+			close(accepted)
+		}()
+		defer func() {
+			_ = l.Close()
+			if conn := <-accepted; conn != nil {
+				_ = conn.Close()
+			}
+		}()
 		f.check(t, a, cookie, false, identity.ErrUnavailable)
+		select {
+		case conn, ok := <-accepted:
+			if !ok || conn == nil {
+				t.Fatal("refresh never reached stalled TLS listener")
+			}
+			_ = conn.Close()
+		case <-time.After(time.Second):
+			t.Fatal("refresh never dialed stalled TLS listener")
+		}
+		assertCleared(t)
 	})
 	f.check(t, a, cookie, false, identity.ErrUnavailable)
+	assertCleared(t)
 	rotated := rotatedPair(t, f.provider)
 	f.provider.Refresh(func(w http.ResponseWriter, r *http.Request) {
 		if r.PostForm.Get("refresh_token") != "refresh-secret" {
