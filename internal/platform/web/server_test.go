@@ -47,6 +47,11 @@ func mountConfig(t *testing.T, c local.Config, ready func(context.Context) bool,
 	if err != nil {
 		t.Fatal(err)
 	}
+	return mountRoutes(t, server, routes...)
+}
+
+func mountRoutes(t *testing.T, server *web.Server, routes ...rest.Route) http.HandlerFunc {
+	t.Helper()
 	server.Routes.AddRoutes(routes)
 	router, err := rest.NewServerless(server.Routes)
 	if err != nil {
@@ -657,7 +662,11 @@ func TestUploadAfterAccessCheck(t *testing.T) {
 func TestParentReadDeadline(t *testing.T) {
 	c := config()
 	c.TimeoutMillis = 2000
-	server := httptest.NewUnstartedServer(mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+	api, err := web.NewNoStore("test", c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewUnstartedServer(mountRoutes(t, api, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
 		if web.Decode(w, r, c.MaxBytes, &input{}) {
 			t.Error("accepted incomplete upload")
 		}
@@ -671,7 +680,10 @@ func TestParentReadDeadline(t *testing.T) {
 	})
 	server.Start()
 	defer server.Close()
-	checkResponses(t, server, "POST / HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{", 408)
+	h := checkResponses(t, server, "POST / HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{", 408)
+	if got := h.Values("Cache-Control"); !slices.Equal(got, []string{"no-store"}) {
+		t.Fatalf("upload timeout: Cache-Control = %q, want no-store", got)
+	}
 }
 
 func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
@@ -693,7 +705,9 @@ func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
 	server.Start()
 	defer server.Close()
 	request := "POST / HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{"
-	checkResponses(t, server, request, 408)
+	if got := checkResponses(t, server, request, 408).Values("Cache-Control"); len(got) != 0 {
+		t.Errorf("unexpected Cache-Control on upload timeout: %q", got)
+	}
 	checkResponses(t, server, request+"}", 500)
 }
 
@@ -766,6 +780,9 @@ func TestAllowUsesCleanedPathAndAllRegisteredMethods(t *testing.T) {
 			t.Errorf("unexpected problem content type %q", res.Header.Get("Content-Type"))
 		}
 		checkAllow(t, res.Header, tc.allow...)
+		if got := res.Header.Values("Cache-Control"); len(got) != 0 {
+			t.Errorf("unexpected Cache-Control on 405: %q", got)
+		}
 	}
 }
 
@@ -947,15 +964,17 @@ func TestRejectionAfterUploadKeepsConnection(t *testing.T) {
 	checkReply(t, reader, 200)
 }
 
-func checkResponses(t *testing.T, server *httptest.Server, request string, statuses ...int) {
+func checkResponses(t *testing.T, server *httptest.Server, request string, statuses ...int) http.Header {
 	t.Helper()
 	conn := connect(t, server)
 	defer conn.Close()
 	send(t, conn, request)
 	reader := bufio.NewReader(conn)
+	var h http.Header
 	for _, status := range statuses {
-		checkReply(t, reader, status)
+		h = checkReply(t, reader, status)
 	}
+	return h
 }
 
 func connect(t *testing.T, server *httptest.Server) net.Conn {
@@ -978,7 +997,7 @@ func send(t *testing.T, conn net.Conn, request string) {
 	}
 }
 
-func checkReply(t *testing.T, reader *bufio.Reader, status int) {
+func checkReply(t *testing.T, reader *bufio.Reader, status int) http.Header {
 	t.Helper()
 	resp, err := http.ReadResponse(reader, nil)
 	if err != nil {
@@ -1006,4 +1025,5 @@ func checkReply(t *testing.T, reader *bufio.Reader, status int) {
 			t.Fatalf("invalid problem for %d: %s", status, body)
 		}
 	}
+	return resp.Header
 }

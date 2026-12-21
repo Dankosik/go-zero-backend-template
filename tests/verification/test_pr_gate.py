@@ -137,6 +137,20 @@ class ComposableSelection(unittest.TestCase):
         )
         self.assertEqual(plan["checks"], ["secrets", "go", "process_contracts"])
 
+    def test_booking_database_checks_follow_the_example_and_runtime(self):
+        for path in ("tests/adoption/testdata/booking/schema.sql",
+                     "tests/adoption/testdata/booking/internal/handler/reservations.go",
+                     "internal/platform/identity/browser/routes.go",
+                     "internal/platform/web/server.go", "internal/platform/postgres/transaction.go",
+                     "tests/fixtures/pgtest/cluster.go", "go.mod"):
+            with self.subTest(path=path):
+                plan = pr_gate.classify_changes([("M", "README.md"), ("M", path)])
+                self.assertIn("go", plan["checks"])
+                self.assertTrue(plan["booking"])
+                self.assertTrue(main_guard.classify_deep([path])["run_messaging"])
+        for path in ("tests/adoption/testdata/booking/README.md", "services/quotes/internal/logic/quotelogic.go"):
+            self.assertFalse(pr_gate.classify_changes([("M", path)])["booking"])
+
     def test_client_fixture_selects_process_contracts_on_its_own(self):
         prefix = "tests/adoption/testdata/messaging/clients/services/calculations/"
         for path, checks in (("cmd/calculations/main.go", ["go", "process_contracts"]),
@@ -455,6 +469,7 @@ class MessagingShardsAndFailureOutput(unittest.TestCase):
                 "go", "list", "-mod=readonly", "-tags=messaging", "-f",
                 "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}",
                 "./tests/...", "./tests/adoption/testdata/messaging/...", "./tests/adoption/testdata/notes/...",
+                "./tests/adoption/testdata/booking/...",
             )
             tested = {line.split()[0] for line in full if line.startswith("tests/")}
             self.assertEqual({pkg.removeprefix(module + "/") for pkg in packages.split()}, tested)

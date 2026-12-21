@@ -9,7 +9,30 @@ type ReservationCount {
     Count int64 `json:"count"`
 }
 
+type CreateReservationRequest {
+    Room string `json:"room"`
+}
+
+type Created {
+    ID string `json:"id"`
+}
+
+type GetReservationRequest {
+    ID string `path:"id"`
+}
+
+type Reservation {
+    ID   string `json:"id"`
+    Room string `json:"room"`
+}
+
 service booking-api {
     @handler Count
     get /v1/reservations/count returns (ReservationCount)
+
+    @handler CreateReservation
+    post /v1/reservations (CreateReservationRequest) returns (Created)
+
+    @handler GetReservation
+    get /v1/reservations/:id (GetReservationRequest) returns (Reservation)
 }

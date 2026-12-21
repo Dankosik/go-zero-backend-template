@@ -39,8 +39,16 @@ func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpoo
 	if err != nil {
 		return nil, err
 	}
-	server, err := web.New("booking", c, func(ctx context.Context) bool {
-		return readySite(ctx, pool)
+	server, err := web.NewNoStore("booking", c, func(ctx context.Context) bool {
+		if !browser.Ready(ctx, pool) {
+			return false
+		}
+		var canRegister bool
+		if err := pool.QueryRow(ctx, "SELECT has_table_privilege('customers', 'INSERT')").Scan(&canRegister); err != nil || !canRegister {
+			return false
+		}
+		_, err := pool.Exec(ctx, reservationProjection)
+		return err == nil
 	})
 	if err != nil {
 		return nil, err
@@ -64,15 +72,19 @@ func NewAPI(c local.Config, profile identity.Profile, scope string, trust *ident
 	if err != nil {
 		return nil, err
 	}
-	server, err := web.New("booking-api", c, func(ctx context.Context) bool {
-		return readyAPI(ctx, trust, pool)
+	server, err := web.NewNoStore("booking-api", c, func(ctx context.Context) bool {
+		if trust.Ready(ctx) != nil {
+			return false
+		}
+		_, err := pool.Exec(ctx, reservationProjection+" FOR UPDATE OF m")
+		return err == nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	server.Routes.Use(bearer)
 	resolve := customers(pool)
-	handler.RegisterHandlers(server.Routes, &svc.ServiceContext{Pool: pool, Customer: func(ctx context.Context) (uuid.UUID, error) {
+	handler.RegisterHandlers(server.Routes, &svc.ServiceContext{Pool: pool, MaxBytes: c.MaxBytes, Customer: func(ctx context.Context) (uuid.UUID, error) {
 		caller, ok := identity.Caller(ctx)
 		if !ok {
 			return uuid.Nil, identity.ErrInvalid
@@ -82,27 +94,7 @@ func NewAPI(c local.Config, profile identity.Profile, scope string, trust *ident
 	return server, nil
 }
 
-func readySite(ctx context.Context, pool *pgxpool.Pool) bool {
-	if !browser.Ready(ctx, pool) {
-		return false
-	}
-	var ok bool
-	err := pool.QueryRow(ctx, `SELECT has_table_privilege('customers', 'SELECT')
-		AND has_table_privilege('customers', 'INSERT')
-		AND has_table_privilege('reservations', 'SELECT')
-		AND NOT EXISTS (SELECT account_id, issuer, subject FROM customers WHERE false)
-		AND NOT EXISTS (SELECT customer_id FROM reservations WHERE false)`).Scan(&ok)
-	return err == nil && ok
-}
-
-func readyAPI(ctx context.Context, trust *identity.Trust, pool *pgxpool.Pool) bool {
-	if trust.Ready(ctx) != nil {
-		return false
-	}
-	var ok bool
-	err := pool.QueryRow(ctx, `SELECT has_table_privilege('customers', 'SELECT')
-		AND has_table_privilege('reservations', 'SELECT')
-		AND NOT EXISTS (SELECT account_id, issuer, subject FROM customers WHERE false)
-		AND NOT EXISTS (SELECT customer_id FROM reservations WHERE false)`).Scan(&ok)
-	return err == nil && ok
-}
+const reservationProjection = `SELECT c.account_id, c.issuer, c.subject,
+	m.customer_id, m.office, m.rooms, m.manages,
+	r.reservation_id, r.customer_id, r.office, r.room, r.request_key
+	FROM customers c CROSS JOIN office_staff m CROSS JOIN reservations r LIMIT 0`

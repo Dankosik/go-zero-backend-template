@@ -9,5 +9,6 @@ import (
 
 type ServiceContext struct {
 	Pool     *pgxpool.Pool
+	MaxBytes int64
 	Customer func(context.Context) (uuid.UUID, error)
 }

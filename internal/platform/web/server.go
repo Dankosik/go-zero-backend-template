@@ -86,6 +86,7 @@ type Server struct {
 	Routes   *rest.Server
 	config   local.Server
 	identity *tls.Certificate
+	noStore  bool
 }
 
 type TLS struct {
@@ -105,6 +106,15 @@ func New(name string, c local.Config, ready func(context.Context) bool) (*Server
 		return nil, err
 	}
 	return newServer(rest.RestConf{ServiceConf: c.Service(name)}, c.Server(), nil, nil, ready)
+}
+
+func NewNoStore(name string, c local.Config, ready func(context.Context) bool) (*Server, error) {
+	s, err := New(name, c, ready)
+	if err != nil {
+		return nil, err
+	}
+	s.noStore = true
+	return s, nil
 }
 
 func NewProtected(ctx context.Context, name string, c local.Server, files TLS, verifier Verifier, ready func(context.Context) bool) (*Server, error) {
@@ -147,8 +157,9 @@ func NewProtected(ctx context.Context, name string, c local.Server, files TLS, v
 
 func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, verifier *Verifier, ready func(context.Context) bool) (*Server, error) {
 	address := netip.MustParseAddrPort(c.ListenOn)
-	admission := admit(c, verifier)
-	onMiss := observe
+	s := &Server{config: c, identity: identity, noStore: verifier != nil}
+	admission := s.admit(verifier)
+	onMiss := s.observe
 	if verifier != nil {
 		onMiss = admission
 	}
@@ -178,7 +189,8 @@ func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, veri
 			w.WriteHeader(http.StatusOK)
 		}},
 	})
-	return &Server{Routes: server, config: c, identity: identity}, nil
+	s.Routes = server
+	return s, nil
 }
 
 func IsHealthProbe(r *http.Request) bool {
@@ -227,15 +239,15 @@ func (v Verifier) protect(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func admit(c local.Server, verifier *Verifier) rest.Middleware {
-	limit := syncx.NewLimit(c.MaxConcurrent)
-	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
-	reject := observe(failure(http.StatusServiceUnavailable))
+func (s *Server) admit(verifier *Verifier) rest.Middleware {
+	limit := syncx.NewLimit(s.config.MaxConcurrent)
+	timeout := time.Duration(s.config.TimeoutMillis) * time.Millisecond
+	reject := s.observe(failure(http.StatusServiceUnavailable))
 	return func(next http.HandlerFunc) http.HandlerFunc {
-		probe := observe(next)
+		probe := s.observe(next)
 		serve := probe
 		if verifier != nil {
-			serve = observe(verifier.protect(next))
+			serve = s.observe(verifier.protect(next))
 		}
 		return func(w http.ResponseWriter, r *http.Request) {
 			var getPath string
@@ -269,6 +281,8 @@ type response struct {
 	http.ResponseWriter
 	status        int
 	code          string
+	access        []logx.LogField
+	noStore       bool
 	unreadBody    bool
 	informational bool
 	writeFailed   bool
@@ -287,7 +301,16 @@ func observedResponse(w http.ResponseWriter) *response {
 	}
 }
 
+func ObserveAccess(w http.ResponseWriter, callerKind, reason string) {
+	if rw := observedResponse(w); rw != nil && rw.status == 0 {
+		rw.access = local.AccessFields(callerKind, reason)
+	}
+}
+
 func (w *response) prepareFinal() {
+	if w.noStore {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if w.unreadBody {
 		w.Header().Set("Connection", "close")
 	}
@@ -323,11 +346,11 @@ func (w *response) Write(body []byte) (int, error) {
 	return n, err
 }
 
-func observe(next http.HandlerFunc) http.HandlerFunc {
+func (s *Server) observe(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		w.Header().Del("Tracestate")
-		rw := &response{ResponseWriter: w, unreadBody: r.ProtoMajor == 1 && r.ContentLength != 0}
+		rw := &response{ResponseWriter: w, noStore: s.noStore, unreadBody: r.ProtoMajor == 1 && r.ContentLength != 0}
 		defer func() {
 			panicked := recover() != nil
 			abort := panicked && rw.status != 0
@@ -347,6 +370,7 @@ func observe(next http.HandlerFunc) http.HandlerFunc {
 			if rw.code != "" {
 				logger = logger.WithFields(logx.Field("code", rw.code))
 			}
+			logger = logger.WithFields(rw.access...)
 			logger.Infow("http request", logx.Field("status", rw.status), logx.Field("panic", panicked), logx.Field("write_failed", rw.writeFailed))
 			if abort {
 				panic(http.ErrAbortHandler)

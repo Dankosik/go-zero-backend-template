@@ -32,6 +32,8 @@ For a clean local comparison, inspect `python3 -IB dev/pr_gate.py plan BASE_SHA`
 
 The PR gate keeps full Go tests for the PostgreSQL bootstrap script, Valkey configuration and Data or Messaging inventories. [Main deep](main-deep.yml) uses real stores and requires the named cases after merge. The PostgreSQL bootstrap also feeds the Messaging tests. A service migration has its own history check.
 
+The Go step also runs [Booking](../../tests/adoption/testdata/booking/README.md) with disposable PostgreSQL when the example, its authentication, storage or HTTP dependencies, the database fixture, module files or the required inventory change. It checks the same named cases as the Messaging suite. The explicit package matters because Go omits directories named `testdata` from `./...`.
+
 ### Docker checks
 
 The PR gate calls [the image driver](../../dev/images.sh) in `runtime` mode. It includes the changed targets, consumers, commands sharing the owner's PostgreSQL database and required peers. A shared build input or an unrecognized target selects all commands. These checks cover platform, binary identity, CA certificates and container smoke behavior. The full image checks add SBOMs, vulnerability scans, provenance, notices and verification against the tested checkout.

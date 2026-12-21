@@ -51,7 +51,11 @@ func TestServerReturnsAndLogsOnlyPublicStatus(t *testing.T) {
 			return private, status.Error(codes.InvalidArgument, private)
 		}},
 		{codes.Unknown, func(context.Context, any) (any, error) { return private, errors.New(private) }},
-		{codes.OK, func(context.Context, any) (any, error) { return private, nil }},
+		{codes.OK, func(ctx context.Context, _ any) (any, error) {
+			ObserveAccess(ctx, "service", "allowed")
+			ObserveAccess(ctx, private, private)
+			return private, nil
+		}},
 	} {
 		logs.Reset()
 		reply, err := serve(t.Context(), private, info, tc.handle)
@@ -65,7 +69,8 @@ func TestServerReturnsAndLogsOnlyPublicStatus(t *testing.T) {
 		if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
 			t.Fatalf("want one event: %v", err)
 		}
-		if strings.Contains(logs.String(), private) || event.Method != info.FullMethod || event.Code != tc.want.String() {
+		if strings.Contains(logs.String(), private) || strings.Contains(logs.String(), "access_reason") ||
+			strings.Contains(logs.String(), "caller_kind") || event.Method != info.FullMethod || event.Code != tc.want.String() {
 			t.Errorf("unexpected event: %s", logs.String())
 		}
 	}

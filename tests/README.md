@@ -8,6 +8,8 @@ Run [the implemented local checks](foundation.md) for the go-zero slice. The ful
 
 ## Test ownership
 
+[Authorization](authorization.md) exercises the mounted Invitations contract, concurrent revocation, lost replies and access to a saved decision. It also covers method grants over mTLS and the standalone Booking example.
+
 The [Messaging checks](messaging.md) exercise [acceptance boundaries](../docs/architecture/messaging/ownership.md) from request to delivery and repair. Check the [qualification record](../docs/architecture/messaging/qualification.md) for measured coverage before drawing release conclusions.
 
 The [data checks](data.md) run outside ordinary unit tests. They exercise explicit example processes on an isolated loopback network. Missing Docker, omitted required tests and skipped cases fail the full repository check.

@@ -2,11 +2,13 @@
 
 [goctl input](../tests/adoption/invitations.api) · [Handlers](../tests/adoption/invitations/internal/handler/invitations.go) · [Mounted operation test](../tests/adoption/invitations/internal/handler/operation_test.go) · [Adopt the example](../docs/development/README.md#take-the-protected-operation)
 
-An administrator invites a colleague and reads the invitation by ID. The [PostgreSQL exercise](../tests/data.md#durable-invitations) uses HTTPS, a disposable verifier and a durable write. The mounted operation test separately models replay in memory. A product supplies the API origin, access tokens, current permissions and replay policy. Keep automatic write retries disabled until the owner has verified recovery across instances.
+An administrator invites a colleague and reads the invitation by ID. The [Bearer example](../tests/adoption/invitations/internal/svc/bearer.go) serves one configured team. The server maps the token's verified issuer and subject to an existing account and checks current team membership. Send one access token for this API and omit the browser session cookie. Neither the request body nor an extra header selects the team.
+
+The [authorization tests](../tests/authorization.md) use a local issuer and disposable PostgreSQL data. The separate [PostgreSQL release exercise](../tests/data.md#durable-invitations) uses HTTPS, a disposable verifier and a durable write. A product supplies its API origin, issuer, account links, membership administration and replay window. Keep automatic write retries disabled until the owner has verified recovery across instances.
 
 ## Create an invitation
 
-Before submitting, save the original input and generate one random, nonzero UUID for this action. Keep the same key across a double click or an interrupted submission. Send one access token and one `Idempotency-Key` with literal double quotes around the UUID.
+Creating an invitation requires both `invitations.create` and `invitations.get` scopes and active membership with permission to invite and read. Before submitting, save the original input and generate one random, nonzero UUID for this action. Keep the same key across a double click or an interrupted submission. Send one `Idempotency-Key` with literal double quotes around the UUID.
 
 ```http
 POST /v1/invitations HTTP/1.1
@@ -19,7 +21,9 @@ Content-Length: 29
 {"email":"alex@example.test"}
 ```
 
-In a browser let the transport set the host and length. Send one uncompressed UTF-8 JSON object of at most 4,096 bytes including whitespace. A deployment can set a lower limit. Exceeding either limit returns 413 `too_large`, including for chunked uploads. Use a single `application/json` content type with optional `charset=utf-8`. Omit `Content-Encoding`. The only member is `email`, a nonempty string containing one bare address without a display name. Exact spelling matters. Duplicates, extra fields, `null`, wrong types, malformed UTF-8 and trailing documents fail validation. The server derives the principal and organization from trusted information.
+In a browser let the transport set the host and length. Send one uncompressed UTF-8 JSON object of at most 4,096 bytes including whitespace. A deployment can set a lower limit. Exceeding either limit returns 413 `too_large`, including for chunked uploads. Use a single `application/json` content type with optional `charset=utf-8`. Omit `Content-Encoding`.
+
+The only member is `email`, a nonempty string containing one bare address without a display name. Duplicates, extra fields, `null`, wrong types, malformed UTF-8 and trailing documents fail validation. The example permits the `example.test` domain, ignoring domain case for this permission check. A valid address outside it returns 403 before creation or replay. Preserve the exact address spelling for retries.
 
 ```http
 HTTP/1.1 201 Created
@@ -50,15 +54,19 @@ Cache-Control: no-store
 {"id":"2155b307-ffc6-4d60-90e6-dfc62701be85","email":"alex@example.test"}
 ```
 
+GET requires the `invitations.get` scope and active membership with read permission. Losing only the permission to invite leaves this read available. The server denies the action with 403 before validating the ID. After admission, only the author can read a visible invitation in the selected team. Another author's, another team's, hidden and missing invitations all return the same 404. This includes a revocation committed before the final [visibility query](../tests/adoption/invitations/internal/svc/invitation.go).
+
 GET returns the current representation. If a read fails transiently, retry the read with valid access and a bounded delay. Keep the known ID. A failed read does not require another creation.
 
 ## Recover a submission
 
-Keep the original path, key, input, user and organization together. An access token can be renewed for the same caller. While a write is uncertain, never substitute a new key. Stop and ask the owner to reconcile if the key is lost, the caller or organization changes, the replay window expires or history is unavailable. A failed retry cannot undo an earlier write.
+Keep the original path, key, input, account and team together. An access token can be renewed for the same caller. While a write is uncertain, never substitute a new key. Stop and ask the owner to reconcile if the key is lost, the caller or team changes, the replay window expires or history is unavailable. A failed retry cannot undo an earlier write.
 
-Both routes require authentication and current action permission before parsing the request. The health probes `/livez` and `/readyz` remain accessible without a token. The operation must check the target before a write or disclosure, including a target known only from a prior decision.
+Both routes check authentication and current action permission before parsing the request. POST checks the key before reading the body. An early rejection with an unread HTTP/1.x body closes the connection. Protected successes and problems carry `Cache-Control: no-store`. The health probes `/livez` and `/readyz` remain accessible without a token.
 
-The [replay model](../tests/adoption/invitations/internal/handler/operation_test.go) returns the original 201, ID and `Location` for an authorized replay with the same intent. Another caller or organization cannot retrieve that decision with the same key. The model compares the decoded address within the caller, organization and create operation. The PostgreSQL fixture only enforces uniqueness within the caller and organization. Reusing the key can return `500 internal` without creating another row. P1.7 owns durable replay, intent equality and retention.
+Each replay must [recheck access to the original invitation](../tests/adoption/invitations/internal/svc/replay.go) before comparing addresses. If access has been revoked, POST returns 403 even for a different permitted address. Restoring access within the replay window allows the same intent to recover the original 201, ID and `Location`. Another account or team cannot retrieve that decision with the same key. The product owns intent equality and retention.
+
+The PostgreSQL release fixture only enforces uniqueness within the caller and organization. Reusing its key can return `500 internal` without creating another row. P1.7 owns the integration of durable replay with the release path.
 
 Application errors use `application/problem+json`. Match the numeric `status` to the HTTP status, choose the action by `code` and display localized text. For example, a lost commit acknowledgement can produce this response.
 
@@ -70,8 +78,8 @@ Application errors use `application/problem+json`. Match the numeric `status` to
 | --- | --- | --- |
 | 400 | `invalid_request` | Correct the ID, key, headers, JSON or address before submitting. |
 | 401 | `unauthorized` | Expect `WWW-Authenticate: Bearer`. A rejected token can include `error="invalid_token"`. Renew access within the original scope. |
-| 403 | `forbidden` | Action or resource access was denied. Stop and hide prior results, including on replay. |
-| 404 | `not_found` | Check the path and ID. The route or an accessible invitation was missing. |
+| 403 | `forbidden` | The action, team, recipient or replay was denied. Stop and hide prior results. |
+| 404 | `not_found` | Check the path and ID. Treat a missing or hidden invitation alike and clear the displayed result. |
 | 405 | `method_not_allowed` | Use a method from `Allow`. HEAD carries no body. |
 | 408 | `request_timeout` | The upload did not finish in time. Keep the same submission and key. |
 | 409 | `idempotency_in_progress` | The same intent is confirmed in progress. Wait before retrying. Lock delay alone is insufficient evidence. |

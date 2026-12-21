@@ -11,12 +11,15 @@ import (
 
 	"example.com/backend/internal/platform/identity"
 	"example.com/backend/internal/platform/identity/browser"
+	"example.com/backend/internal/platform/local"
+	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/adoption/testdata/booking/internal/handler"
 	"example.com/backend/tests/adoption/testdata/booking/internal/svc"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zeromicro/go-zero/rest"
 )
 
 func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
@@ -80,18 +83,26 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 		}
 	})
 	t.Run("customer-unavailable", func(t *testing.T) {
-		h := handler.CountHandler(&svc.ServiceContext{
+		server, err := web.NewNoStore("booking", local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", MaxConcurrent: 1, TimeoutMillis: 1000, MaxBytes: 4096}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		handler.RegisterHandlers(server.Routes, &svc.ServiceContext{
 			Customer: func(context.Context) (uuid.UUID, error) { return uuid.Nil, errors.New("db down") },
 		})
+		routes, err := rest.NewServerless(server.Routes)
+		if err != nil {
+			t.Fatal(err)
+		}
 		w := httptest.NewRecorder()
-		h(w, httptest.NewRequest(http.MethodGet, "/v1/reservations/count", strings.NewReader("{}")))
+		routes.Serve(w, httptest.NewRequest(http.MethodGet, "/v1/reservations/count", strings.NewReader("{}")))
 		var problem struct {
 			Status int    `json:"status"`
 			Code   string `json:"code"`
 		}
 		if w.Code != http.StatusServiceUnavailable ||
 			w.Header().Get("Content-Type") != "application/problem+json" ||
-			w.Header().Get("Connection") != "close" ||
+			w.Result().Header.Get("Connection") != "close" ||
 			json.Unmarshal(w.Body.Bytes(), &problem) != nil ||
 			problem.Status != http.StatusServiceUnavailable || problem.Code != "dependency_unavailable" {
 			t.Fatalf("got status=%d conn=%q body=%q, want 503 dependency_unavailable with Connection: close",

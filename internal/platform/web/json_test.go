@@ -46,6 +46,9 @@ func TestProblem(t *testing.T) {
 	} {
 		w := httptest.NewRecorder()
 		web.Problem(w, status)
+		if w.Result().Header.Get("Cache-Control") != "" {
+			t.Fatal("ordinary problem unexpectedly overrides the application's cache policy")
+		}
 		checkProblem(t, w, status, code)
 		cause := statusError(status)
 		for _, err := range []error{cause, fmt.Errorf("private-marker: %w", cause)} {

@@ -37,12 +37,18 @@ func CreateInvitationHandler(s *svc.ServiceContext) http.HandlerFunc {
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
+		if !svc.CanInviteEmail(*req.Email) {
+			web.ObserveAccess(w, "user", "resource_denied")
+			web.Problem(w, http.StatusForbidden)
+			return
+		}
 
 		created, err := s.Create(r.Context(), actor, key, *req.Email)
 		if err != nil {
 			problem(w, err)
 			return
 		}
+		web.ObserveAccess(w, "user", "allowed")
 		web.JSON(w, http.StatusCreated, created, "/v1/invitations/"+created.ID)
 	}
 }
@@ -71,10 +77,14 @@ func GetInvitationHandler(s *svc.ServiceContext) http.HandlerFunc {
 		}
 
 		invitation, err := s.Get(r.Context(), actor, req.ID)
+		if errors.Is(err, svc.ErrForbidden) {
+			err = svc.ErrNotFound
+		}
 		if err != nil {
 			problem(w, err)
 			return
 		}
+		web.ObserveAccess(w, "user", "allowed")
 		web.JSON(w, http.StatusOK, invitation, "")
 	}
 }
@@ -84,18 +94,33 @@ func problem(w http.ResponseWriter, err error) {
 	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
 		web.OutcomeUnknown(w)
 	case errors.Is(err, idempotency.ErrMismatch):
+		web.ObserveAccess(w, "user", "allowed")
 		web.PayloadMismatch(w)
 	case errors.Is(err, svc.ErrInProgress):
 		web.InProgress(w)
+	case errors.Is(err, svc.ErrMissingCaller):
+		web.ObserveAccess(w, "unknown", "missing_caller")
+		web.Problem(w, http.StatusInternalServerError)
+	case errors.Is(err, svc.ErrReplayDenied):
+		web.ObserveAccess(w, "user", "replay_denied")
+		web.Problem(w, http.StatusForbidden)
 	case errors.Is(err, svc.ErrForbidden):
+		web.ObserveAccess(w, "user", "action_denied")
 		web.Problem(w, http.StatusForbidden)
 	case errors.Is(err, svc.ErrNotFound):
+		web.ObserveAccess(w, "user", "resource_denied")
 		web.Problem(w, http.StatusNotFound)
 	case errors.Is(err, svc.ErrInvalidReply):
 		web.Problem(w, http.StatusBadGateway)
 	case errors.Is(err, svc.ErrDependencyUnavailable):
+		if errors.Is(err, svc.ErrSourceUnavailable) {
+			web.ObserveAccess(w, "user", "source_unavailable")
+		}
 		web.DependencyUnavailable(w)
 	case errors.Is(err, svc.ErrDependencyTimeout):
+		if errors.Is(err, svc.ErrSourceTimeout) {
+			web.ObserveAccess(w, "user", "source_timeout")
+		}
 		web.Problem(w, http.StatusGatewayTimeout)
 	default:
 		web.Problem(w, http.StatusInternalServerError)

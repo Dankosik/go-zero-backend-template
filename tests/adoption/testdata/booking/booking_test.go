@@ -1,4 +1,4 @@
-//go:build auth
+//go:build auth || messaging
 
 package booking_test
 
@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -31,18 +32,13 @@ const (
 )
 
 func TestBooking(t *testing.T) {
+	setupDatabase(t)
 	pool := identitytest.Pool(t)
 	const sql = "../../../../internal/platform/identity/browser/"
 	identitytest.Apply(t, pool, sql+"schema.sql", sql+"attempts.sql", "schema.sql")
-	p := identitytest.New(t, "booking-web", "booking-api", "booking.read")
-	trust, err := identity.NewTrust(identity.Config{
-		Issuer: p.Issuer, Roots: p.Roots, Now: p.Now, MaxBytes: 64 << 10,
-		RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second,
-	})
-	check(t, err)
-	t.Cleanup(trust.Close)
+	p, trust := issuer(t)
 	key := make([]byte, 32)
-	_, err = rand.Read(key)
+	_, err := rand.Read(key)
 	check(t, err)
 	cfg := browser.Config{
 		Origin: origin, ClientID: "booking-web", Audience: "booking-api", Scope: "booking.read",
@@ -69,6 +65,12 @@ func TestBooking(t *testing.T) {
 		r.Header.Set("Authorization", "Bearer "+p.Access(t, subject, "device-a", audience))
 		return r
 	}
+	for _, serve := range []http.HandlerFunc{site.Serve, api.Serve} {
+		w := expect(t, serve, httptest.NewRequest(http.MethodDelete, reservations, nil), http.StatusMethodNotAllowed)
+		if w.Result().Header.Get("Cache-Control") != "no-store" {
+			t.Error("method rejection allowed caching")
+		}
+	}
 	expect(t, site.Serve, get(t, operation, nil), 401)
 	expect(t, api.Serve, bearer("booking-api"), 403)
 	a := callback(t, site.Serve, p, "device-a")
@@ -86,8 +88,12 @@ func TestBooking(t *testing.T) {
 	}
 	_, err = pool.Exec(t.Context(), `WITH other AS (
 		INSERT INTO customers (issuer, subject) VALUES ($1, 'other') RETURNING account_id
-	) INSERT INTO reservations (customer_id)
-		SELECT account_id FROM other UNION ALL SELECT $2::uuid UNION ALL SELECT $2::uuid`, p.Issuer, id)
+	), staff AS (
+		INSERT INTO office_staff (customer_id, office, rooms)
+		VALUES ($2, 'west', '{R1,R2}') RETURNING customer_id
+	) INSERT INTO reservations (customer_id, office, room, request_key)
+		SELECT account_id, 'west', 'R3', gen_random_uuid() FROM other UNION ALL
+		SELECT customer_id, 'west', unnest('{R1,R2}'::text[]), gen_random_uuid() FROM staff`, p.Issuer, id)
 	check(t, err)
 	ownReservation(t, expect(t, site.Serve, get(t, operation, first), 200))
 	ownReservation(t, expect(t, api.Serve, bearer("booking-api"), 200))
@@ -123,7 +129,7 @@ func TestBooking(t *testing.T) {
 	expect(t, site.Serve, get(t, "/readyz", nil), 200)
 	expect(t, api.Serve, get(t, "/readyz", nil), 200)
 
-	_, err = pool.Exec(t.Context(), "DELETE FROM reservations; DELETE FROM customers")
+	_, err = pool.Exec(t.Context(), "DELETE FROM reservations; DELETE FROM office_staff; DELETE FROM customers")
 	check(t, err)
 	expect(t, site.Serve, get(t, "/auth/session", again), 403)
 	var remaining int
@@ -144,7 +150,7 @@ func TestBooking(t *testing.T) {
 		"; GRANT USAGE ON SCHEMA "+schema+" TO "+role+
 		"; GRANT SELECT, INSERT, UPDATE, DELETE ON identity_attempts, identity_sessions TO "+role+
 		"; GRANT SELECT, INSERT ON customers TO "+role+
-		"; GRANT SELECT ON reservations TO "+role)
+		"; GRANT SELECT ON reservations, office_staff TO "+role)
 	check(t, err)
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -168,6 +174,7 @@ func TestBooking(t *testing.T) {
 		priv, table string
 	}{
 		{"INSERT", "customers"},
+		{"SELECT", "office_staff"},
 		{"DELETE", "identity_sessions"},
 		{"UPDATE", "identity_attempts"},
 	} {
@@ -178,6 +185,59 @@ func TestBooking(t *testing.T) {
 		check(t, err)
 		expect(t, roleSite.Serve, get(t, "/readyz", nil), 200)
 	}
+}
+
+type expiredUpload struct{}
+
+func (expiredUpload) Read([]byte) (int, error) {
+	return 0, os.ErrDeadlineExceeded
+}
+
+func TestBookingReadiness(t *testing.T) {
+	setupDatabase(t)
+	o := newOffice(t)
+	probe := func(status int) {
+		t.Helper()
+		expect(t, o.serve, get(t, "/livez", nil), 200)
+		expect(t, o.serve, get(t, "/readyz", nil), status)
+	}
+	probe(200)
+	r := httptest.NewRequest(http.MethodPost, reservations, expiredUpload{})
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Idempotency-Key", `"`+requestKey+`"`)
+	r.Header.Set("Authorization", "Bearer "+o.provider.SignAccess(t, map[string]any{
+		"sub": "employee", "scope": "booking.read booking.write",
+	}))
+	if w := expect(t, o.serve, r, 408); w.Result().Header.Get("Cache-Control") != "no-store" {
+		t.Error("upload timeout allowed caching")
+	}
+	for _, grant := range []string{"UPDATE (lock_anchor) ON office_staff", "SELECT ON office_staff", "SELECT ON reservations", "SELECT ON customers"} {
+		_, err := o.owner.Exec(t.Context(), "REVOKE "+grant+" FROM "+o.role)
+		check(t, err)
+		probe(503)
+		_, err = o.owner.Exec(t.Context(), "GRANT "+grant+" TO "+o.role)
+		check(t, err)
+		probe(200)
+	}
+	location := o.reserve(t)
+	_, err := o.owner.Exec(t.Context(), "REVOKE INSERT ON reservations FROM "+o.role)
+	check(t, err)
+	probe(200)
+	if o.reserve(t) != location {
+		t.Fatal("failed to replay with INSERT unavailable")
+	}
+}
+
+func issuer(t *testing.T) (*identitytest.Provider, *identity.Trust) {
+	t.Helper()
+	p := identitytest.New(t, "booking-web", "booking-api", "booking.read")
+	trust, err := identity.NewTrust(identity.Config{
+		Issuer: p.Issuer, Roots: p.Roots, Now: p.Now, MaxBytes: 64 << 10,
+		RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second,
+	})
+	check(t, err)
+	t.Cleanup(trust.Close)
+	return p, trust
 }
 
 func concurrentLogin(t *testing.T, serve http.HandlerFunc, pool *pgxpool.Pool, a, b *http.Request) (*http.Cookie, *http.Cookie) {

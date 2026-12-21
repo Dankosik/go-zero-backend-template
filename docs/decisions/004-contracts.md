@@ -20,6 +20,10 @@ Keep the [Invitations specification](../../tests/adoption/invitations.api) besid
 
 Verify actual mounted behavior and old consumers independently of generated diffs. The [contract register](../technology.md#contracts-and-trust) records tools, security boundaries and evidence. A login token alone does not grant API access. Each service authorizes its own action, including replay.
 
+In [Invitations](../../api/invitations.md), deny a disallowed action with 403 before parsing the key, body or ID. After read admission, return the same 404 for absent, hidden and foreign objects. This replaces the earlier 403 for a hidden GET. On a POST retry, check the original invitation before disclosing either a saved result or an intent mismatch. A denied replay returns 403. Protected servers send `Cache-Control: no-store` even on early rejection and timeout. Clients must discard inaccessible results.
+
+The resource owner [locks and rechecks membership](../../tests/authorization.md#revocation-and-recovery) on the transaction recording the effect. Successful authentication, service transport trust and an operation key cannot replace this decision. If access history is uncertain, close the affected operation until the owner reconciles it. A rollback must still honor committed revocations.
+
 Use [CloudEvents attributes and the template NATS mapping](../../api/events/README.md) with UUIDv7 identities and immutable Protobuf payloads. Treat this as a versioned interoperability contract. Use jwt/v5 and jwkset through the shared issuer trust source for API access, with separate browser OIDC login and logout support over x/oauth2 when a browser client needs it. Require verified mutual TLS between deployed services. Retain the current loopback-only foundation until the trust profile is implemented and tested.
 
 ## Alternatives and consequences

@@ -15,6 +15,16 @@ func RegisterHandlers(server *rest.Server, serverCtx *svc.ServiceContext) {
 	server.AddRoutes(
 		[]rest.Route{
 			{
+				Method:  http.MethodPost,
+				Path:    "/v1/reservations",
+				Handler: CreateReservationHandler(serverCtx),
+			},
+			{
+				Method:  http.MethodGet,
+				Path:    "/v1/reservations/:id",
+				Handler: GetReservationHandler(serverCtx),
+			},
+			{
 				Method:  http.MethodGet,
 				Path:    "/v1/reservations/count",
 				Handler: CountHandler(serverCtx),

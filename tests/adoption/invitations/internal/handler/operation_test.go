@@ -23,6 +23,7 @@ import (
 	"example.com/backend/tests/adoption/invitations/internal/types"
 
 	"github.com/google/uuid"
+	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
 )
 
@@ -85,12 +86,9 @@ func (m *model) create(ctx context.Context, who svc.Actor, key, email string) (t
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.creates++
-	if email == "restricted@example.test" {
-		return types.Created{}, svc.ErrForbidden
-	}
 	if saved, ok := m.records[scope]; ok {
 		if saved.ID == m.revoked {
-			return types.Created{}, svc.ErrForbidden
+			return types.Created{}, svc.ErrReplayDenied
 		}
 		if saved.Email != email {
 			return types.Created{}, idempotency.ErrMismatch
@@ -168,28 +166,34 @@ func startServerWithLimit(t *testing.T, maxBytes int64) (*httptest.Server, *mode
 		active:     make(map[idempotency.Scope]string),
 		checkQuota: func(ctx context.Context) error { return ctx.Err() },
 	}
-	cfg := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", MaxConcurrent: 2, MaxBytes: maxBytes, TimeoutMillis: 2000}
-	server, err := web.New("invitations", cfg, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler.RegisterHandlers(server.Routes, &svc.ServiceContext{
-		MaxBytes:  cfg.MaxBytes,
+	service := &svc.ServiceContext{
+		MaxBytes:  maxBytes,
 		Auth:      authenticate,
 		Authorize: authorize,
 		Create:    m.create,
 		Get:       m.get,
-	})
+	}
+	return mountInvitations(t, service, nil, &m.bodyReads), m
+}
+
+func mountInvitations(t *testing.T, service *svc.ServiceContext, ready func(context.Context) bool, reads *atomic.Int32) *httptest.Server {
+	t.Helper()
+	cfg := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", MaxConcurrent: 2, MaxBytes: service.MaxBytes, TimeoutMillis: 2000}
+	server, err := web.NewNoStore("invitations", cfg, ready)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler.RegisterHandlers(server.Routes, service)
 	router, err := rest.NewServerless(server.Routes)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.Body = observedBody{r.Body, &m.bodyReads}
+		r.Body = observedBody{r.Body, reads}
 		router.Serve(w, r)
 	}))
 	t.Cleanup(s.Close)
-	return s, m
+	return s
 }
 
 func request(t *testing.T, s *httptest.Server, method, path, body string) *http.Request {
@@ -214,6 +218,7 @@ func post(t *testing.T, s *httptest.Server, body string) *http.Request {
 type reply struct {
 	header http.Header
 	body   []byte
+	closed bool
 }
 
 func send(t *testing.T, s *httptest.Server, r *http.Request, status int, code string) reply {
@@ -222,20 +227,46 @@ func send(t *testing.T, s *httptest.Server, r *http.Request, status int, code st
 	if err != nil {
 		t.Fatal(err)
 	}
+	return checkResponse(t, res, status, code)
+}
+
+func checkResponse(t *testing.T, res *http.Response, status int, code string) reply {
+	t.Helper()
+	r := res.Request
 	defer res.Body.Close()
 	body, err := io.ReadAll(res.Body)
 	if err != nil || res.StatusCode != status {
 		t.Fatalf("%s %s: got %d %s %v, want %d %s", r.Method, r.URL.Path, res.StatusCode, body, err, status, code)
 	}
 	h := res.Header
+	protected := strings.HasPrefix(r.URL.Path, collection)
+	if protected && !slices.Equal(h.Values("Cache-Control"), []string{"no-store"}) {
+		t.Fatal("protected response permits caching")
+	}
 	if status < 400 {
-		if strings.HasPrefix(r.URL.Path, collection) && (h.Get("Content-Type") != "application/json; charset=utf-8" || h.Get("Cache-Control") != "no-store") {
+		if protected && h.Get("Content-Type") != "application/json; charset=utf-8" {
 			t.Fatalf("success headers: %v", h)
 		}
-		return reply{h, body}
+		return reply{h, body, res.Close}
 	}
-	if h.Get("Content-Type") != "application/problem+json" || len(h.Values("Location")) != 0 || strings.Contains(string(body), email) {
+	if h.Get("Content-Type") != "application/problem+json" || len(h.Values("Location")) != 0 {
 		t.Fatalf("unsafe problem: %v %s", h, body)
+	}
+	wire := fmt.Sprint(h) + string(body)
+	if id, err := idempotency.Key(r.Header); err == nil && strings.Contains(wire, id) {
+		t.Fatal("echoed the operation key")
+	}
+	if strings.Contains(wire, "second@example.test") || strings.Contains(wire, "guest@outside.test") {
+		t.Fatal("echoed the recipient")
+	}
+	for _, private := range []string{email, "alex@outside.test", strings.Trim(key, `"`), "app.invitations", "app.team_members", "action_denied", "resource_denied", "replay_denied", "source_unavailable", "source_timeout", "missing_caller"} {
+		if strings.Contains(wire, private) {
+			t.Fatal("private invitation data in the public problem")
+		}
+	}
+	target := strings.TrimPrefix(r.URL.Path, collection+"/")
+	if _, err := uuid.Parse(target); err == nil && strings.Contains(wire, target) {
+		t.Fatal("echoed the requested invitation ID")
 	}
 	if status == 401 && h.Get("WWW-Authenticate") != "Bearer" {
 		t.Fatalf("challenge: %v", h)
@@ -252,10 +283,25 @@ func send(t *testing.T, s *httptest.Server, r *http.Request, status int, code st
 		if len(body) != 0 {
 			t.Fatalf("HEAD returned %s", body)
 		}
-	} else if json.Unmarshal(body, &problem, json.RejectUnknownMembers(true)) != nil || problem.Status != status || problem.Code != code || problem.Title == "" {
+	} else if json.Unmarshal(body, &problem, json.RejectUnknownMembers(true)) != nil || problem.Status != status || problem.Code != code || problem.Title != problemTitle(status, code) {
 		t.Fatalf("got problem %s, want %d %s", body, status, code)
 	}
-	return reply{h, body}
+	return reply{h, body, res.Close}
+}
+
+func problemTitle(status int, code string) string {
+	switch code {
+	case "dependency_unavailable":
+		return "A dependency is unavailable"
+	case "idempotency_in_progress":
+		return "Retry the same request later"
+	case "idempotency_payload_mismatch":
+		return "The operation key is bound to another request"
+	case "outcome_unknown":
+		return "Retry only the original request with the same operation key"
+	default:
+		return http.StatusText(status)
+	}
 }
 
 func create(t *testing.T, s *httptest.Server, r *http.Request) string {
@@ -311,18 +357,23 @@ func TestChecksBeforeBody(t *testing.T) {
 		}
 		r.Header["Authorization"] = tc.auth
 		r.Header.Del("Idempotency-Key")
-		send(t, s, r, tc.status, tc.code)
+		if !send(t, s, r, tc.status, tc.code).closed && r.ContentLength != 0 {
+			t.Fatal("kept the HTTP/1.1 connection open with an unread body")
+		}
 	}
 	for _, keys := range [][]string{nil, {key, key}, {`"00000000-0000-0000-0000-000000000000"`}, {strings.Trim(key, `"`)}, {`"not-a-uuid"`}} {
 		r := post(t, s, payload)
 		r.Header["Idempotency-Key"] = keys
-		send(t, s, r, 400, "invalid_request")
+		if !send(t, s, r, 400, "invalid_request").closed {
+			t.Fatal("kept the HTTP/1.1 connection open after key rejection")
+		}
 	}
 	m.expect(t, 0, 0, 0, 0)
 	if m.bodyReads.Load() != 0 {
 		t.Fatal("read a protected body before access and key checks passed")
 	}
 	create(t, s, post(t, s, payload))
+	m.expect(t, 1, 0, 1, 1)
 	if m.bodyReads.Load() == 0 {
 		t.Fatal("positive control did not observe a body read")
 	}
@@ -333,6 +384,7 @@ func TestCreateInput(t *testing.T) {
 	for _, body := range []string{
 		`{`, `{}`, `{"email":""}`, `{"email":null}`, `{"email":42}`, `{"email":"invalid"}`,
 		`{"email":"Alex <alex@example.test>"}`, `{"email":"alex@example.test,pat@example.test"}`,
+		`{"email":"<alex@example.test>"}`, `{"email":" alex@example.test "}`,
 		`{"email":"alex@example.test","email":"pat@example.test"}`,
 		`{"email":"alex@example.test","tenant":"other"}`, `{"Email":"alex@example.test"}`,
 		payload + payload, `{"email":"` + "\xff" + `@example.test"}`,
@@ -400,6 +452,29 @@ func TestReadInputAndRouting(t *testing.T) {
 	m.expect(t, 0, 1, 0, 0)
 }
 
+func TestQuotaFailureIsNotAnAccessSourceFailure(t *testing.T) {
+	s, m := startServer(t)
+	logs := logtest.NewCollector(t)
+	defer s.Close()
+	for _, tc := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{svc.ErrDependencyUnavailable, 503, "dependency_unavailable"},
+		{svc.ErrDependencyTimeout, 504, "timeout"},
+	} {
+		m.mu.Lock()
+		m.checkQuota = func(context.Context) error { return tc.err }
+		m.mu.Unlock()
+		send(t, s, post(t, s, payload), tc.status, tc.code)
+	}
+	s.Close()
+	if strings.Count(logs.String(), "http request") != 2 || strings.Contains(logs.String(), "source_") {
+		t.Fatal("quota problems must remain distinct from unavailable permissions")
+	}
+}
+
 func TestOperationErrors(t *testing.T) {
 	s, m := startServer(t)
 	for i, tc := range []struct {
@@ -458,28 +533,31 @@ func TestRecoverWithoutResponseBody(t *testing.T) {
 
 func TestCurrentAccessAndScope(t *testing.T) {
 	s, m := startServer(t)
-	send(t, s, post(t, s, `{"email":"restricted@example.test"}`), 403, "forbidden")
-	m.expect(t, 1, 0, 0, 0)
+	send(t, s, post(t, s, `{"email":"alex@outside.test"}`), 403, "forbidden")
+	m.expect(t, 0, 0, 0, 0)
+	if m.bodyReads.Load() == 0 {
+		t.Fatal("expected the recipient check after reading the request")
+	}
 	id := create(t, s, post(t, s, payload))
 	path := collection + "/" + id
 	for _, token := range []string{"Bearer colleague", "Bearer another-tenant"} {
 		read := request(t, s, "GET", path, "")
 		read.Header.Set("Authorization", token)
-		send(t, s, read, 403, "forbidden").hides(t, id)
+		send(t, s, read, 404, "not_found").hides(t, id)
 		write := post(t, s, payload)
 		write.Header.Set("Authorization", token)
 		if create(t, s, write) == id {
 			t.Fatal("returned another scope's result")
 		}
 	}
-	m.expect(t, 4, 2, 3, 3)
+	m.expect(t, 3, 2, 3, 3)
 
 	m.mu.Lock()
 	m.revoked = id
 	m.mu.Unlock()
-	send(t, s, request(t, s, "GET", path, ""), 403, "forbidden").hides(t, id)
+	send(t, s, request(t, s, "GET", path, ""), 404, "not_found").hides(t, id)
 	send(t, s, post(t, s, payload), 403, "forbidden").hides(t, id)
-	m.expect(t, 5, 3, 3, 3)
+	m.expect(t, 4, 3, 3, 3)
 }
 
 func TestInProgressAndOverload(t *testing.T) {
