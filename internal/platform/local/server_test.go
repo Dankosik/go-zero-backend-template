@@ -1,0 +1,56 @@
+package local
+
+import (
+	"math"
+	"testing"
+	"time"
+)
+
+func TestServerValidate(t *testing.T) {
+	c := Server{ListenOn: "0.0.0.0:443", TimeoutMillis: 5000, ShutdownWaitMillis: 7000, MaxBytes: 512, MaxConcurrent: 8}
+	for _, address := range []string{"0.0.0.0:443", "127.0.0.1:1", "[::]:443", "[2001:db8::1]:65535"} {
+		server := c
+		server.ListenOn = address
+		if err := server.Validate(); err != nil {
+			t.Errorf("%s: %v", address, err)
+		}
+	}
+	if wait := c.Service("app").Shutdown.WaitTime; wait != 7*time.Second {
+		t.Errorf("shutdown wait %v", wait)
+	}
+	for name, invalidate := range map[string]func(*Server){
+		"implicit wildcard": func(c *Server) { c.ListenOn = ":443" },
+		"hostname":          func(c *Server) { c.ListenOn = "example.org:443" },
+		"port zero":         func(c *Server) { c.ListenOn = "[::1]:0" },
+		"scope":             func(c *Server) { c.ListenOn = "[::1%lo0]:443" },
+		"invalid operation": func(c *Server) { c.TimeoutMillis = math.MaxInt64 },
+		"negative shutdown": func(c *Server) { c.ShutdownWaitMillis = math.MinInt64 },
+		"shutdown overflow": func(c *Server) { c.ShutdownWaitMillis = time.Duration(math.MaxInt64).Milliseconds() + 1 },
+		"short drain":       func(c *Server) { c.ShutdownWaitMillis-- },
+	} {
+		server := c
+		invalidate(&server)
+		if server.Validate() == nil {
+			t.Errorf("accepted %s", name)
+		}
+	}
+}
+
+func TestPeerValidateServer(t *testing.T) {
+	c := Server{ListenOn: "0.0.0.0:443", TimeoutMillis: 5000, ShutdownWaitMillis: 7000, MaxBytes: 512, MaxConcurrent: 8}
+	p := Peer{Target: "peer.internal:443", TimeoutMillis: 4950}
+	if err := p.ValidateServer(c); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"127.0.0.1:443", "localhost:443", "[::1]:443", "0.0.0.0:8443"} {
+		peer := p
+		peer.Target = target
+		if peer.ValidateServer(c) == nil {
+			t.Errorf("accepted %s", target)
+		}
+	}
+	p.TimeoutMillis++
+	if p.ValidateServer(c) == nil {
+		t.Error("accepted insufficient caller reserve")
+	}
+}
