@@ -46,26 +46,9 @@ func (n Notes) Check(ctx context.Context) error {
 	return err
 }
 
-func operationContext(parent context.Context, maximum time.Duration) (context.Context, context.CancelFunc) {
-	deadline := time.Now().Add(maximum)
-	if limit, ok := parent.Deadline(); ok && limit.Add(-local.CallerReserve).Before(deadline) {
-		deadline = limit.Add(-local.CallerReserve)
-	}
-	return context.WithDeadline(parent, deadline)
-}
-
 func (n Notes) acquire(ctx context.Context) (*pgxpool.Conn, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	start := time.Now()
-	wait, cancelWait := context.WithTimeout(ctx, 50*time.Millisecond)
-	conn, err := n.DB.Acquire(wait)
-	if err == nil && wait.Err() != nil {
-		conn.Release()
-		err = wait.Err()
-	}
-	cancelWait()
+	conn, err := postgres.Acquire(ctx, n.DB, 50*time.Millisecond)
 	n.observe(ctx, "acquire", start, err)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -86,18 +69,19 @@ func (n Notes) Get(parent context.Context, id int64) (Note, error) {
 		}
 		return Note{Title: "local", Revision: 1}, nil
 	}
-	ctx, cancel := operationContext(parent, 450*time.Millisecond)
+	ctx, cancel := local.OperationContext(parent, 450*time.Millisecond)
 	defer cancel()
 	conn, err := n.acquire(ctx)
 	if err != nil {
 		return Note{}, err
 	}
 	defer conn.Release()
+	start := time.Now()
 	if err := ctx.Err(); err != nil {
+		n.observe(ctx, "before_get", start, err)
 		return Note{}, err
 	}
 
-	start := time.Now()
 	var note Note
 	err = note.scan(conn.QueryRow(ctx, `SELECT `+projection+` FROM app.note
 		WHERE space_id = $1 AND id = $2`, n.SpaceID, id))
