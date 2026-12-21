@@ -2,6 +2,9 @@ package web
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
+	"log"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -12,6 +15,7 @@ import (
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
+	"github.com/zeromicro/go-zero/core/service"
 	"github.com/zeromicro/go-zero/core/syncx"
 	"github.com/zeromicro/go-zero/rest"
 	"github.com/zeromicro/go-zero/rest/handler"
@@ -75,16 +79,55 @@ func sanitizedTraceRequest(method string, route *url.URL, r *http.Request) *http
 	return safe.WithContext(r.Context())
 }
 
-func New(name string, c local.Config, ready func(context.Context) bool) (*rest.Server, error) {
+type Server struct {
+	Routes   *rest.Server
+	config   local.Server
+	identity *tls.Certificate
+}
+
+type TLS struct {
+	CertFile string
+	KeyFile  string
+}
+
+type Verifier struct {
+	Ready        func(context.Context) bool
+	Authenticate func(*http.Request) *http.Request
+}
+
+var ErrTrust = errors.New("trust_unavailable")
+
+func New(name string, c local.Config, ready func(context.Context) bool) (*Server, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
+	return newServer(c.Service(name), c.Server(), nil, nil, ready)
+}
+
+func NewProtected(ctx context.Context, name string, c local.Server, files TLS, verifier Verifier, ready func(context.Context) bool) (*Server, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	if verifier.Ready == nil || verifier.Authenticate == nil || !verifier.Ready(ctx) {
+		return nil, ErrTrust
+	}
+	cert, err := tls.LoadX509KeyPair(files.CertFile, files.KeyFile)
+	if err != nil || cert.Leaf == nil || time.Now().Before(cert.Leaf.NotBefore) || !time.Now().Before(cert.Leaf.NotAfter) {
+		return nil, ErrTrust
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return newServer(c.Service(name), c, &cert, &verifier, ready)
+}
+
+func newServer(sc service.ServiceConf, c local.Server, identity *tls.Certificate, verifier *Verifier, ready func(context.Context) bool) (*Server, error) {
 	address := netip.MustParseAddrPort(c.ListenOn)
-	routes := sanitizedTraceRouter{Router: router.NewRouter(), name: name}
+	routes := sanitizedTraceRouter{Router: router.NewRouter(), name: sc.Name}
 	routes.notAllowed = routes.trace("OTHER", "method_not_allowed", failure(http.StatusMethodNotAllowed))
 	routes.SetNotFoundHandler(routes.trace("OTHER", "not_found", failure(http.StatusNotFound)))
 	server, err := rest.NewServer(rest.RestConf{
-		ServiceConf: c.Service(name),
+		ServiceConf: sc,
 		Host:        address.Addr().String(),
 		Port:        int(address.Port()),
 		Middlewares: rest.MiddlewaresConf{Metrics: true, Prometheus: true},
@@ -93,7 +136,7 @@ func New(name string, c local.Config, ready func(context.Context) bool) (*rest.S
 		return nil, err
 	}
 	local.RedactTraceErrors()
-	server.Use(admit(c))
+	server.Use(admit(c, verifier))
 	server.AddRoutes([]rest.Route{
 		{Method: http.MethodGet, Path: "/livez", Handler: func(w http.ResponseWriter, r *http.Request) {
 			closeUnread(w, r)
@@ -101,20 +144,30 @@ func New(name string, c local.Config, ready func(context.Context) bool) (*rest.S
 		}},
 		{Method: http.MethodGet, Path: "/readyz", Handler: func(w http.ResponseWriter, r *http.Request) {
 			closeUnread(w, r)
-			if ready != nil && !ready(r.Context()) || r.Context().Err() != nil || draining() {
+			ctx, cancel := context.WithTimeout(r.Context(), 250*time.Millisecond)
+			defer cancel()
+			if verifier != nil && !verifier.Ready(ctx) || ready != nil && !ready(ctx) || ctx.Err() != nil || draining() {
 				Problem(w, http.StatusServiceUnavailable)
 				return
 			}
 			w.WriteHeader(http.StatusOK)
 		}},
 	})
-	return server, nil
+	return &Server{Routes: server, config: c, identity: identity}, nil
 }
 
-func Options(c local.Config) rest.StartOption {
+type transportLog struct{}
+
+func (transportLog) Write(p []byte) (int, error) {
+	logx.Error("http_transport_error")
+	return len(p), nil
+}
+
+func Options(c local.Server) rest.StartOption {
 	return func(server *http.Server) {
 		timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
-		server.ReadHeaderTimeout = timeout
+		server.ErrorLog = log.New(transportLog{}, "", 0)
+		server.ReadHeaderTimeout = min(timeout, time.Second)
 		server.ReadTimeout = timeout
 		server.WriteTimeout = timeout + 500*time.Millisecond
 		server.IdleTimeout = 30 * time.Second
@@ -153,7 +206,7 @@ func draining() bool {
 	}
 }
 
-func admit(c local.Config) rest.Middleware {
+func admit(c local.Server, verifier *Verifier) rest.Middleware {
 	limit := syncx.NewLimit(c.MaxConcurrent)
 	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
 	reject := failure(http.StatusServiceUnavailable)
@@ -171,7 +224,21 @@ func admit(c local.Config) rest.Middleware {
 			defer limit.Return()
 			ctx, cancel := context.WithTimeout(r.Context(), timeout)
 			defer cancel()
-			serve(w, r.WithContext(ctx))
+			r = r.WithContext(ctx)
+			if verifier != nil && !(r.Method == http.MethodGet && path.Clean(r.URL.Path) == "/readyz") {
+				if !verifier.Ready(ctx) {
+					reject(w, r)
+					return
+				}
+				authenticated := verifier.Authenticate(r)
+				if authenticated == nil {
+					w.Header().Set("WWW-Authenticate", "Bearer")
+					failure(http.StatusUnauthorized)(w, r)
+					return
+				}
+				r = authenticated
+			}
+			serve(w, r)
 		}
 	}
 }

@@ -40,8 +40,8 @@ func mounted(t *testing.T, ready func(context.Context) bool, routes ...rest.Rout
 	if err != nil {
 		t.Fatal(err)
 	}
-	server.AddRoutes(routes)
-	router, err := rest.NewServerless(server)
+	server.Routes.AddRoutes(routes)
+	router, err := rest.NewServerless(server.Routes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +293,7 @@ func TestRecordedSpansExcludeUntrustedRequestData(t *testing.T) {
 		w.WriteHeader(204)
 	}})
 	server.Handler = serve
-	web.Options(config())(&server)
+	web.Options(config().Server())(&server)
 	for _, tc := range []struct {
 		target, method string
 		status         int
@@ -345,7 +345,7 @@ func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
 		}
 	}})
 	server := httptest.NewUnstartedServer(serve)
-	web.Options(config())(server.Config)
+	web.Options(config().Server())(server.Config)
 	if server.Config.WriteTimeout <= server.Config.ReadTimeout || server.Config.IdleTimeout <= 0 || server.Config.IdleTimeout > time.Minute {
 		t.Fatal("expected a bounded idle interval and time to write after a stalled upload")
 	}
@@ -354,6 +354,16 @@ func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
 	request := "POST / HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{"
 	checkResponses(t, server, request, 408)
 	checkResponses(t, server, request+"}", 500)
+}
+
+func TestHeaderDeadlineIndependentOfLongerOperations(t *testing.T) {
+	c := config()
+	c.TimeoutMillis = 2000
+	var server http.Server
+	web.Options(c.Server())(&server)
+	if server.ReadHeaderTimeout != time.Second || server.ReadTimeout != 2*time.Second {
+		t.Fatal("operation budget extended header reads")
+	}
 }
 
 func TestAllowUsesCleanedPathAndAllRegisteredMethods(t *testing.T) {
@@ -383,7 +393,7 @@ func TestAllowUsesCleanedPathAndAllRegisteredMethods(t *testing.T) {
 	}
 
 	server := httptest.NewUnstartedServer(serve)
-	web.Options(config())(server.Config)
+	web.Options(config().Server())(server.Config)
 	server.Start()
 	defer server.Close()
 	for _, tc := range []struct {
@@ -429,7 +439,7 @@ func TestProbesRespondBeforeRequestBodyArrives(t *testing.T) {
 	server := httptest.NewUnstartedServer(mounted(t, nil))
 	c := config()
 	c.TimeoutMillis = 2000
-	web.Options(c)(server.Config)
+	web.Options(c.Server())(server.Config)
 	server.Start()
 	defer server.Close()
 	for path, framing := range map[string]string{"livez": "Content-Length: 2", "readyz": "Transfer-Encoding: chunked"} {
@@ -451,7 +461,7 @@ func TestDenyBeforeAnnouncedBodyArrives(t *testing.T) {
 	}}))
 	c := config()
 	c.TimeoutMillis = 2000
-	web.Options(c)(server.Config)
+	web.Options(c.Server())(server.Config)
 	server.Start()
 	defer server.Close()
 	for _, framing := range []string{"Content-Length: 2", "Transfer-Encoding: chunked"} {
