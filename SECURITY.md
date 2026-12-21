@@ -1,10 +1,10 @@
 # Security and deployment boundaries
 
-[Operations](docs/operations/README.md) · [Identity](internal/platform/identity/README.md) · [Release workflow](.github/workflows/README.md)
+[Operations](docs/operations/README.md) · [Identity](internal/platform/identity/README.md) · [Backend handoff](docs/operations/release.md)
 
 The reference shop is intended for synthetic data and local identities only. It must refuse deployments that would expose a demonstration identity to real traffic. No operational authentication provider or deployment credentials are included.
 
-The implemented [local foundation](docs/decisions/foundation.md) exposes anonymous operations on 127.0.0.1. Any local process can call them. Use trusted code, local configuration and generator inputs. Nonlocal listeners, remote RPC targets and other profiles are refused. No configuration flag installs authentication. Do not expose the listeners via a proxy or port forwarding. Verify the [pinned tools](dev/README.md) before generation.
+The implemented [local foundation](docs/decisions/foundation.md) exposes anonymous operations on 127.0.0.1. Any local process can call them. Use trusted code, local configuration and API contracts. Nonlocal listeners, remote RPC targets and other profiles are refused. No configuration flag installs authentication. Do not expose the listeners via a proxy or port forwarding. Verify the [pinned tools](dev/README.md) before generation.
 
 ## Before accepting real traffic
 
@@ -15,7 +15,7 @@ The implemented [local foundation](docs/decisions/foundation.md) exposes anonymo
 * Run non-root images with resource limits. Validate dependencies and images, keep an update owner and separate release permissions from pull-request checks.
 * Define backup, restore, retention and deletion policies for business state, events, jobs, logs and deduplication keys. Test how recovery affects replay before enabling it.
 
-The adopting team owns its domain names, secrets, registry, issuer, policies, isolation, recovery objectives and incident response. Review these settings when generating a product and on every relevant upgrade.
+The adopting team owns its domain names, secrets, registry, issuer, policies, isolation, recovery objectives and incident response. Review these settings when adopting this source and on every relevant upgrade.
 
 ## Repository checks
 
@@ -25,15 +25,15 @@ The driver scans the immutable commit range once within a single invocation. It 
 
 On failure use the phase and the command printed by the driver. Set `BASE_SHA` to the original full ancestor. A hosted PR uses its event base and contributor head for the history scan, while a local comparison ends at the tested commit. Rerun the whole hosted attempt to reproduce its range. Avoid sharing raw scanner output, private paths or proxy settings. Restore the earlier driver and scanner together to repeat every scan if the identity cannot be established.
 
-Every PR profile and main push checks history and the checkout for secrets. Dependency changes require full verification. Full runs and candidates include source, license and image scans. The nightly workflow covers changed main revisions. The weekly source audit also covers unchanged main.
+The [workflow plan](.github/workflows/README.md) determines coverage. PRs and main pushes check for secrets. When PRs select Docker checks, the driver exercises local images and containers in `runtime` mode. [Main deep](.github/workflows/main-deep.yml) runs the full source and image scans in `images-security` when selected. Keep the results of each check separate. Backend checks cannot authorize publication.
 
-The [verification profile](.github/workflows/README.md#profiles) determines image coverage. For stateless mounted settings, Compose and smoke tests, `runtime` exercises local containers without registry transfer or layer scans. The image driver scans selected builds in `check` mode. Shared build inputs require full verification, including `verify` on the complete plan. A focused result cannot authorize publication.
+Use `just audit-tools` and `just verify-images S/C` to check the selected command, peers and related database commands. The image check verifies the shipped binaries, scans the selected application packages, collects matching notices, checks secrets and compares the evidence with the tested image. It scans and includes the migration executable only for database selections. Omit the target to check all images. The separate source audit covers tool packages, generators and both Go manifests.
 
-A verification runner may prepare a fresh Grype snapshot once and copy it to isolated scan directories. Validate the original sync time, database identity and age on every scan. Never restore the snapshot across runs. Only successful serial full template runs on protected main seed public compilation and BuildKit caches. Do not include private material in intermediate layers. Cold adoption and release workflows stay independent of these caches.
+The runner synchronizes a fresh Grype snapshot in its private scratch directory. Validate the original sync time, database identity and age on every scan. Never restore the snapshot across runs. Only protected main jobs may seed public compilation and BuildKit caches. Keep private material out of intermediate layers. Verified image builds use a fresh builder without PR layer imports.
 
 Use the locked mise tools and run `just tools`, `just audit-tools` and `just security` from a clean checkout with full history. The scanner driver needs Python 3.11 or later and curl with a working HTTPS trust store. Before scanning, it verifies the three generators and govulncheck on PATH against the project executables and tool module. If a binary is missing or mismatched, reinstall both groups and retry `just security`. The source check writes `out/reports/security.json` and per-command notices under `out/reports/notices/`. Review the listed non-Go code, third-party notices and base image license terms before redistribution. The template's license only covers the template.
 
-* Gitleaks uses its built-in rules and disables inline allow comments. It scans the checkout and the commits introduced by the PR head or tested revision since the base. Without a base it scans the tested commit's full history. In `check` and `verify`, Gitleaks scans the image configuration and every compressed layer, including files later deleted. Scan evidence again before upload. Detection is heuristic and can miss secrets in binaries or encoded data.
+* Gitleaks uses its built-in rules and disables inline allow comments. It scans the checkout and the commits introduced by the PR head or tested revision since the base. Without a base it scans the tested commit's full history. In `verify`, Gitleaks scans the image configuration and every compressed layer, including files later deleted. Scan evidence again before upload. Detection is heuristic and can miss secrets in binaries or encoded data.
 * OSV-Scanner matches [go.mod](go.mod) and [dev/tools/go.mod](dev/tools/go.mod) against a local Go database. The reported dependencies must match the requirements in each module. Any affected version blocks until reviewed. Govulncheck checks each Linux command with CGO disabled, native repository tools with their tests, all four declared `tool` packages, the installed generator binaries, the Linux amd64 migration binary when installed and the executable extracted from each image. The tool module has no source packages under `./...`. Its scan must report all four roots against the same Go database. Symbol findings block even when the JSON command exits successfully. A binary symbol match alone cannot establish that the call is reachable. The [schema handoff](docs/operations/release.md#postgresql-artifacts) compares the shipped bytes to this scan and checks every migration notice.
 * Syft reads the Linux amd64 child digest from the temporary loopback registry and produces both inventories together. The scan checks the Debian 13 base, Go modules and executable digest. Grype reads the saved native inventory. High, critical, unknown and known-exploited findings block. Service owners review the remaining matches. Review base support separately before promotion and stop using the image if its distribution loses support.
 * Syft records settings even for disabled lookups. The producer pins neutral cache and proxy settings for the image scan and checks them before accepting the native inventory. Go builds keep their configured module access. Keep old bundles private until you review their metadata.
@@ -42,7 +42,7 @@ Each verification downloads fresh [Go](https://go.dev/doc/security/vuln/database
 
 The Go and OSV ZIP checks accept up to 64 MiB per download, 100,000 unique JSON records, 16 MiB per record and 256 MiB expanded per archive. If a provider changes its layout or exceeds these bounds, review the upstream snapshot before updating the limits.
 
-The native inventory records scanner settings. Local Go and Maven cache lookups are off during the image scan. Fixed unused directory settings keep host paths out of the signed inventory. The scanner and verifier both reject unexpected settings. Migration notice hashes and the executable scan must follow the exact package through transfer.
+The native inventory records scanner settings. Local Go and Maven cache lookups are off during the image scan. Fixed unused directory settings keep host paths out of the inventory. The scanner and verifier both reject unexpected settings. Migration notice hashes and the executable scan must follow the exact package through transfer.
 
 ## Risk acceptance and incident response
 

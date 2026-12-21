@@ -101,22 +101,12 @@ type Register func(*grpc.Server, *Hold)
 
 func HTTP(t *testing.T, path string, healthy, outage []Post, register Register) {
 	t.Helper()
-	httpProbe(t, path, healthy, outage, register, http.StatusServiceUnavailable)
-}
-
-func HTTPWithLocalOperation(t *testing.T, path string, healthy, outage []Post, register Register) {
-	t.Helper()
-	httpProbe(t, path, healthy, outage, register, http.StatusOK)
-}
-
-func httpProbe(t *testing.T, path string, healthy, outage []Post, register Register, outageReadiness int) {
-	t.Helper()
 	mode := os.Getenv("SMOKE_MODE")
 	switch mode {
 	case "healthy":
 		readiness(t, 200)
 	case "outage":
-		readiness(t, outageReadiness)
+		readiness(t, http.StatusServiceUnavailable)
 		healthy = outage
 	case "drain":
 		if len(healthy) == 0 {

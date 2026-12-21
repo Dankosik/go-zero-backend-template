@@ -35,9 +35,8 @@ func TestPublicationDecisions(t *testing.T) {
 	l := &lab{pg: pgtest.Start(t)}
 	schema, err := os.ReadFile("../../internal/platform/outbox/schema.sql")
 	check(t, err)
-	const root = "../adoption/testdata/messaging"
-	l.pg.Provision(t, root, "orders", "app,worker")
-	l.pg.Provision(t, root, "projection", "worker")
+	l.pg.Provision(t, shopRoot, "orders", "app,worker")
+	l.pg.Provision(t, shopRoot, "projection", "worker")
 
 	for _, tc := range []struct {
 		owner, writer, stream, sender, reader string

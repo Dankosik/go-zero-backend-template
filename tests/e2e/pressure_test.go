@@ -75,7 +75,7 @@ func storageObserver(t *testing.T, container string) func() int64 {
 
 func TestMessagingPressure(t *testing.T) {
 	l := newLab(t)
-	neighbor := l.startSolo(t)
+	neighbor := l.startStandalone(t)
 	ctx := t.Context()
 	admin := l.admin(t, "orders")
 	client, err := jetstream.Open(ctx, l.broker.Config(broker.Provisioner))
@@ -174,7 +174,7 @@ func TestMessagingPressure(t *testing.T) {
 			var group sync.WaitGroup
 			ctx, cancel := context.WithTimeout(ctx, time.Second)
 			group.Go(func() { replay = request(ctx, addrs[i%2], key, draftBody) })
-			group.Go(func() { nearby = solo(ctx, neighbor) })
+			group.Go(func() { nearby = standalone(ctx, neighbor) })
 			if blocked {
 				group.Go(func() { rejected = request(ctx, addrs[(i+1)%2], uuid.NewString(), draftBody) })
 			}

@@ -117,40 +117,48 @@ func TestSendCancellation(t *testing.T) {
 }
 
 func TestLocalOperationDuringPeerOutage(t *testing.T) {
-	positive := Post{Body: `{"value":5}`, Status: http.StatusOK, Want: `{"result":10}`}
-	outage := Post{Body: `{"value":6}`, Status: http.StatusServiceUnavailable, Want: "unavailable"}
-	var calls, checks atomic.Int32
+	positive := Post{Body: `{"source":"local"}`, Status: http.StatusOK, Want: `{"result":10}`}
+	outage := Post{Body: `{"source":"remote"}`, Status: http.StatusServiceUnavailable, Want: "unavailable"}
+	unavailable := func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = fmt.Fprint(w, `{"code":"unavailable","status":503,"title":"Service Unavailable"}`)
+	}
+	var offline atomic.Bool
+	var local, remote, checks atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+Marker || r.Header.Get("Cookie") != "session="+Marker {
 			t.Error("missing smoke markers")
 		}
-		if (r.URL.Path == "/v1/double" && r.Method != http.MethodPost) || (r.URL.Path != "/v1/double" && r.Method != http.MethodGet) {
+		if (r.URL.Path == "/operation" && r.Method != http.MethodPost) || (r.URL.Path != "/operation" && r.Method != http.MethodGet) {
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 		}
 		switch r.URL.Path {
 		case "/readyz":
-			if checks.Add(1) == 1 {
-				w.WriteHeader(http.StatusServiceUnavailable)
+			if checks.Add(1) == 1 || offline.Load() {
+				unavailable(w)
 				return
 			}
 			w.WriteHeader(http.StatusOK)
 		case "/livez":
 			w.WriteHeader(http.StatusOK)
-		case "/v1/double":
-			calls.Add(1)
-			if checks.Load() < 2 {
-				t.Error("operation attempted before readiness")
+		case "/operation":
+			if checks.Load() < 2 || offline.Load() && checks.Load() < 3 {
+				t.Error("operation attempted before checking readiness")
 			}
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
 				t.Error(err)
 			}
-			if string(body) == outage.Body {
-				w.Header().Set("Content-Type", "application/problem+json")
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = fmt.Fprint(w, `{"code":"unavailable","status":503,"title":"Service Unavailable"}`)
+			if string(body) == outage.Body && offline.Load() {
+				remote.Add(1)
+				unavailable(w)
 				return
 			}
+			if string(body) != positive.Body {
+				t.Errorf("unexpected operation %s", body)
+			}
+			local.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprint(w, `{"result":10}`)
 		default:
@@ -160,13 +168,14 @@ func TestLocalOperationDuringPeerOutage(t *testing.T) {
 	defer server.Close()
 	t.Setenv("SMOKE_ADDR", strings.TrimPrefix(server.URL, "http://"))
 	t.Setenv("SMOKE_MODE", "healthy")
-	HTTPWithLocalOperation(t, "/v1/double", []Post{positive}, nil, nil)
-	if got := calls.Load(); got != 1 {
+	HTTP(t, "/operation", []Post{positive}, nil, nil)
+	if got := local.Load(); got != 1 {
 		t.Fatalf("got %d requests, want one operation after readiness", got)
 	}
 	t.Setenv("SMOKE_MODE", "outage")
-	HTTPWithLocalOperation(t, "/v1/double", []Post{positive}, []Post{positive, outage}, nil)
-	if got := calls.Load(); got != 3 {
-		t.Fatalf("got %d total requests, want one replay and one new operation during outage", got)
+	offline.Store(true)
+	HTTP(t, "/operation", []Post{positive}, []Post{positive, outage}, nil)
+	if l, r := local.Load(), remote.Load(); l != 2 || r != 1 {
+		t.Fatalf("got %d local and %d remote requests, want one healthy call and both operations during outage", l, r)
 	}
 }

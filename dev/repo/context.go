@@ -137,7 +137,7 @@ func (p platform) imageContext(module string, t target, dest string) error {
 			return fmt.Errorf("%s: excluded package", pkg.Dir)
 		}
 		if "./"+pkg.Dir == t.Package && pkg.Name == "main" {
-			if err := t.checkDataImports(pkg.importedData); err != nil {
+			if err := t.checkImports(pkg); err != nil {
 				return err
 			}
 			found = true
@@ -170,7 +170,7 @@ func runtimeInput(file string) bool {
 		return false
 	}
 	for part := range strings.SplitSeq(strings.ToLower(file), "/") {
-		if strings.HasPrefix(part, ".") || part == "etc" || part == "smoke" || part == "testdata" || part == "service.profile" {
+		if strings.HasPrefix(part, ".") || part == "etc" || part == "smoke" || part == "testdata" {
 			return false
 		}
 		switch path.Ext(part) {

@@ -4,17 +4,14 @@ package integration_test
 
 import (
 	"context"
-	"crypto/sha256"
+	"crypto/rand"
 	"encoding/json/v2"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
+	"strings"
 	"testing"
 	"time"
-
-	"example.com/backend/tests/adoption"
 )
 
 func TestMessagingSmokeImages(t *testing.T) {
@@ -40,65 +37,104 @@ func TestMessagingSmokeImages(t *testing.T) {
 	check(err)
 	tmp, err := filepath.EvalSymlinks(t.TempDir())
 	check(err)
-	const module = "example.org/images"
-	product := filepath.Join(tmp, "product")
-	run(root, "go", "run", "./dev/generator", "new-project", module, product, "--outbox", "--inbox", "--idempotency")
-	run(product, "go", "run", "./dev/generator", "add-service", "solo", "api")
-	adoption.InstallMessaging(t, product, module)
-	for _, omit := range []string{"projection", "orders/cmd/orders-repair", "audit/cmd/audit-redrive"} {
-		check(os.RemoveAll(filepath.Join(product, "services", omit)))
+	const fixture = "tests/adoption/testdata/messaging"
+	for _, path := range []string{"internal", "dev/internal", "dev/migrate", "deploy", fixture} {
+		check(os.CopyFS(filepath.Join(tmp, path), os.DirFS(filepath.Join(root, path))))
+	}
+	copyFile := func(src, dst string) {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(root, src))
+		check(err)
+		dest := filepath.Join(tmp, dst)
+		check(os.MkdirAll(filepath.Dir(dest), 0755))
+		check(os.WriteFile(dest, data, 0644))
+	}
+	for _, path := range []string{"go.mod", "go.sum", "dev/smoke.sh", "dev/tools.sh"} {
+		copyFile(path, path)
+	}
+	for _, owner := range []string{"orders", "audit"} {
+		path := "services/" + owner
+		copyFile(fixture+"/"+path+"/postgres.json", path+"/postgres.json")
+		check(os.CopyFS(filepath.Join(tmp, path, "migrations"), os.DirFS(filepath.Join(root, fixture, path, "migrations"))))
 	}
 	for _, pair := range [][2]string{
 		{"nats.conf", "nats.conf"}, {"publication.conf", "publication.conf"},
 		{"orders.json", "streams/orders.json"}, {"advisories.json", "streams/advisories.json"},
 		{"audit.json", "consumers/ORDERS/audit.json"},
 	} {
-		data, err := os.ReadFile(filepath.Join(root, "deploy/nats/testdata", pair[0]))
-		check(err)
-		dest := filepath.Join(product, "deploy/nats/smoke", pair[1])
-		check(os.MkdirAll(filepath.Dir(dest), 0755))
-		check(os.WriteFile(dest, data, 0644))
+		copyFile("deploy/nats/testdata/"+pair[0], "deploy/nats/smoke/"+pair[1])
 	}
-	run(product, "go", "mod", "tidy")
-	plan := run(product, "go", "run", "./dev/repo", "list", "--json")
-	var inventory struct {
-		Targets []struct {
-			ID string `json:"id"`
-		} `json:"targets"`
-	}
-	check(json.Unmarshal(plan, &inventory))
-	var ids []string
-	for _, target := range inventory.Targets {
-		ids = append(ids, target.ID)
-	}
-	slices.Sort(ids)
-	if !slices.Equal(ids, []string{"audit/audit", "audit/audit-reconcile", "catalog/catalog", "orders/orders", "orders/orders-worker", "solo/solo"}) {
-		t.Fatalf("missing or unexpected image target %v", ids)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		prefix := "local-" + fmt.Sprintf("%x", sha256.Sum256([]byte(product+"\n")))[:16]
-		for _, id := range ids {
-			tag := prefix + "/" + id + ":local"
-			if exec.CommandContext(ctx, "docker", "image", "inspect", tag).Run() == nil {
-				if err := exec.CommandContext(ctx, "docker", "image", "rm", tag).Run(); err != nil {
-					t.Errorf("remove %s: %v", tag, err)
-				}
+	arch := strings.TrimSpace(string(run(root, "docker", "version", "--format", "{{.Server.Arch}}")))
+	bin := t.TempDir()
+	build := []string{"CGO_ENABLED=0", "GOOS=linux", "GOARCH=" + arch, "go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-pgo=off", "-o", bin}
+	ids := []string{"catalog/catalog", "orders/orders", "orders/orders-worker", "audit/audit", "audit/audit-reconcile"}
+	var targets []map[string]any
+	for _, id := range ids {
+		owner, command, _ := strings.Cut(id, "/")
+		path := "services/" + owner + "/etc/" + command + ".yaml"
+		copyFile(fixture+"/"+path, path)
+		pkg := "./" + fixture + "/services/" + owner + "/cmd/" + command
+		build = append(build, pkg)
+		target := map[string]any{"id": id, "package": pkg, "peers": []string{}, "postgres": owner != "catalog", "jobs": owner == "orders"}
+		switch id {
+		case "catalog/catalog":
+			target["kind"] = "rpc"
+		case "orders/orders":
+			target["kind"], target["role"], target["peers"] = "api", "app", []string{"catalog/catalog"}
+		default:
+			smoke := "services/" + owner + "/smoke/" + command
+			data, err := os.ReadFile(filepath.Join(tmp, fixture, smoke, "case.json"))
+			check(err)
+			check(json.Unmarshal(data, &target))
+			target["jetstream"] = true
+			if id != "audit/audit-reconcile" {
+				copyFile(fixture+"/"+smoke+"/observer", smoke+"/observer")
 			}
 		}
-	})
-	run(product, "bash", "dev/images.sh", "image")
-	output := filepath.Join(product, "out/local")
-	check(os.WriteFile(filepath.Join(output, "plan.json"), plan, 0644))
-	t.Logf("%s", run(product, "bash", "dev/smoke.sh", "runtime", output))
-	run(product, "python3", "-IB", "-c", `
+		targets = append(targets, target)
+	}
+	run(tmp, "env", build...)
+	runtime := strings.TrimSpace(string(run(root, "awk", `$1=="FROM" && NF==2 {print $2}`, "build/Dockerfile")))
+	if !strings.Contains(runtime, "@sha256:") {
+		t.Fatal("expected pinned runtime image")
+	}
+	output := filepath.Join(tmp, "out/local")
+	write := func(name string, value any) {
+		t.Helper()
+		data, err := json.Marshal(value)
+		check(err)
+		path := filepath.Join(output, name)
+		check(os.MkdirAll(filepath.Dir(path), 0755))
+		check(os.WriteFile(path, data, 0644))
+	}
+	prefix := "local-" + strings.ToLower(rand.Text()) + "/"
+	refs := map[string]string{}
+	for _, id := range ids {
+		_, command, _ := strings.Cut(id, "/")
+		tag := prefix + id + ":local"
+		run(tmp, "docker", "buildx", "build", "--load", "--provenance=false", "--build-context", "runtime=docker-image://"+runtime,
+			"--build-arg", "COMMAND="+command, "--file", fixture+"/Dockerfile", "--tag", tag, bin)
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := exec.CommandContext(ctx, "docker", "image", "rm", tag).Run(); err != nil {
+				t.Errorf("remove %s: %v", tag, err)
+			}
+		})
+		refs[id] = strings.TrimSpace(string(run(tmp, "docker", "image", "inspect", "--format", "{{.Id}}", tag)))
+		write("images/"+id+"/image.json", map[string]any{"id": id, "repository": prefix + id, "image_id": refs[id], "platform": "linux/" + arch, "local": true})
+	}
+	write("plan.json", map[string]any{"targets": targets})
+	write("refs.json", refs)
+	t.Logf("%s", run(tmp, "bash", "dev/smoke.sh", "runtime", output))
+	run(root, "python3", "-IB", "-c", `
 from pathlib import Path
 import runpy
+import sys
 
 evidence = runpy.run_path("dev/evidence.py")
 read, verify = evidence["read"], evidence["verify_smoke"]
-local = Path("out/local")
+local = Path(sys.argv[1])
 targets = {row["id"]: row for row in read(local / "plan.json")["targets"]}
 refs = read(local / "refs.json")
 for key, target in targets.items():
@@ -114,5 +150,5 @@ for key, target in targets.items():
             except ValueError:
                 continue
             raise ValueError("incomplete durable smoke evidence was accepted")
-`)
+`, output)
 }

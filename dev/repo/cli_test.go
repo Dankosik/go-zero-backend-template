@@ -20,9 +20,10 @@ import (
 )
 
 const (
-	module  = "module fixture.invalid/app\n\ngo 1.27\n"
-	program = "package main\n\nfunc main() {}\n"
-	worker  = "package main\n\nimport \"fixture.invalid/app/internal/report\"\n\nfunc main() { report.Print(owner) }\n"
+	module      = "module fixture.invalid/app\n\ngo 1.27\n"
+	atlasConfig = "ListenOn: 127.0.0.1:8080\nPeer:\n  Target: 127.0.0.1:8081\n"
+	program     = "package main\n\nfunc main() {}\n"
+	worker      = "package main\n\nimport \"fixture.invalid/app/internal/report\"\n\nfunc main() { report.Print(owner) }\n"
 )
 
 func write(t *testing.T, name, data string) {
@@ -35,20 +36,12 @@ func write(t *testing.T, name, data string) {
 	}
 }
 
-func provenance(t *testing.T, data string) {
-	t.Helper()
-	write(t, ".foundation.json", data)
-	write(t, ".foundation-files.json", fmt.Sprintf(`{"version":1,"profile":"product","files":{".foundation.json":{"sha256":"%x"}}}`, sha256.Sum256([]byte(data))))
-}
-
 func newModule(t *testing.T) {
 	t.Helper()
 	t.Chdir(t.TempDir())
 	write(t, "go.mod", module)
 	write(t, "go.sum", "")
-	write(t, "dev/policy/mode", "product\n")
-	provenance(t, `{"module":"fixture.invalid/app","generator_version":"1","source_commit":"0123456789012345678901234567890123456789"}`)
-	write(t, "dev/generator/tool.go", program)
+	write(t, "dev/migrate/tool.go", program)
 	write(t, "dev/repo/tool.go", program)
 }
 
@@ -57,8 +50,12 @@ func services(t *testing.T) {
 	newModule(t)
 	write(t, "dev/tools/go.mod", "module fixture.invalid/tools\n\ngo 1.27\n")
 	write(t, "dev/tools/go.sum", "")
-	write(t, "services/atlas/service.profile", `{"name":"atlas","kind":"api","rpcClient":"ledger"}`)
-	write(t, "services/ledger/service.profile", `{"name":"ledger","kind":"rpc"}`)
+	write(t, "api/http/atlas.api", `syntax = "v1"`)
+	write(t, "api/proto/ledger/v1/ledger.proto", `syntax = "proto3";`)
+	write(t, "internal/gen/ledgerv1/client.go", "package ledgerv1\n")
+	write(t, "services/atlas/cmd/atlas/peer.go", "package main\nimport _ \"fixture.invalid/app/internal/gen/ledgerv1\"\n")
+	write(t, "services/atlas/etc/atlas.yaml", atlasConfig)
+	write(t, "services/ledger/etc/ledger.yaml", "ListenOn: 127.0.0.1:8081\n")
 	write(t, "internal/report/report.go", `package report
 
 import (
@@ -76,7 +73,6 @@ func Print(owner string) { fmt.Print(label, owner, os.Args[1:]) }
 	for _, owner := range []string{"ledger", "atlas"} {
 		root := "services/" + owner
 		write(t, root+"/cmd/"+owner+"/entry.go", program)
-		write(t, root+"/etc/"+owner+".yaml", "Profile: local\n")
 		write(t, root+"/cmd/worker/entry.go", worker)
 		write(t, root+"/cmd/worker/value.go", fmt.Sprintf("package main\n\nconst owner = %q\n", owner))
 		write(t, root+"/etc/worker.yaml", "Profile: local\n")
@@ -130,7 +126,7 @@ func TestRepositoryCLI(t *testing.T) {
 			t.Errorf("non-deterministic inventory: %q then %q", raw, again)
 		}
 		got := jsontext.Value(raw)
-		want := jsontext.Value(`{"schema":1,"tools":["dev/generator","dev/repo"],"targets":[
+		want := jsontext.Value(`{"schema":1,"tools":["dev/repo","dev/migrate"],"targets":[
 			{"id":"atlas/atlas","package":"./services/atlas/cmd/atlas","kind":"api","peers":["ledger/ledger"]},
 			{"id":"atlas/index-job","package":"./services/atlas/cmd/index-job","kind":"worker","peers":[],"mode":"ticker"},
 			{"id":"atlas/worker","package":"./services/atlas/cmd/worker","kind":"worker","peers":[],"mode":"ticker"},
@@ -146,37 +142,32 @@ func TestRepositoryCLI(t *testing.T) {
 		write(t, "api/events/atlas/events/v1/opened.proto", "syntax = \"proto3\"; package atlas.events.v1; message Opened {}")
 		output(t, cli, "list")
 		write(t, "api/events/absent/events/v1/closed.proto", "syntax = \"proto3\"; package absent.events.v1; message Closed {}")
-		reject(t, cli, "services/absent/service.profile", "list")
+		reject(t, cli, "services/absent/cmd", "list")
 	})
 	t.Run("primaryWorkerCase", func(t *testing.T) {
 		newModule(t)
 		const file = "services/atlas/smoke/atlas/case.json"
-		write(t, "services/atlas/service.profile", `{"name":"atlas","kind":"worker"}`)
 		write(t, "services/atlas/cmd/atlas/entry.go", program)
-		write(t, "services/atlas/etc/atlas.yaml", "Profile: local\n")
+		write(t, "services/atlas/etc/atlas.yaml", "IntervalMillis: 100\n")
+		reject(t, cli, "worker smoke case", "list")
+		write(t, file, `{"kind":"worker"}`)
 		if got := output(t, cli, "list", "--json"); !strings.Contains(got, `"mode":"ticker"`) {
-			t.Fatalf("missing legacy ticker in %s", got)
+			t.Fatalf("missing ticker in %s", got)
 		}
-		write(t, "services/atlas/service.profile", `{"name":"atlas","kind":"worker","features":["inbox"]}`)
-		reject(t, cli, "missing "+file, "list")
-		write(t, file, `{"kind":"worker","mode":"durable","role":"worker","features":["jobs"]}`)
-		reject(t, cli, file+": expected worker kind and matching service features", "list")
 	})
 	t.Run("transitiveCacheImport", func(t *testing.T) {
 		services(t)
-		provenance(t, `{"module":"fixture.invalid/app","generator_version":"1","source_commit":"0123456789012345678901234567890123456789","cache":"true"}`)
-		write(t, "deploy/valkey.conf", "")
 		write(t, "internal/platform/redis/client.go", "package redis\n")
 		write(t, "internal/platform/redis/client_test.go", "package redis\n")
 		write(t, "internal/view/view.go", "package view\nimport _ \"fixture.invalid/app/internal/platform/redis\"\n")
 		write(t, "services/atlas/cmd/atlas/entry.go", "package main\nimport _ \"fixture.invalid/app/internal/view\"\nfunc main() {}\n")
 		const config = "services/atlas/etc/atlas.yaml"
-		write(t, config, "Cache: {}\n")
+		write(t, config, atlasConfig+"Cache: {}\n")
 		output(t, cli, "list", "--json")
 		output(t, cli, "context", "atlas/atlas", filepath.Join(t.TempDir(), "image"))
-		write(t, config, "Profile: local\n")
+		write(t, config, atlasConfig)
 		reject(t, cli, "Cache section must match atlas/atlas imports", "list", "--json")
-		write(t, config, "Cache: {}\n")
+		write(t, config, atlasConfig+"Cache: {}\n")
 		write(t, "services/atlas/etc/worker.yaml", "Cache: {}\n")
 		reject(t, cli, "Cache section must match atlas/worker imports", "list", "--json")
 	})
@@ -206,17 +197,17 @@ func TestRepositoryCLI(t *testing.T) {
 	} {
 		t.Run(platform.command, func(t *testing.T) {
 			services(t)
-			write(t, "dev/generator/default.pgo", "invalid local profile")
-			write(t, "services/dev/service.profile", `{"name":"dev","kind":"worker"}`)
+			write(t, "dev/migrate/default.pgo", "invalid local profile")
+			write(t, "services/dev/smoke/dev/case.json", `{"kind":"worker"}`)
 			write(t, "services/dev/cmd/dev/entry.go", program)
 			write(t, "services/dev/etc/dev.yaml", "Profile: local\n")
-			for _, name := range []string{"generator", "repo"} {
+			for _, name := range []string{"migrate", "repo"} {
 				write(t, "services/dev/cmd/"+name+"/entry.go", program)
 				write(t, "services/dev/etc/"+name+".yaml", "Profile: local\n")
 				write(t, "services/dev/smoke/"+name+"/case.json", `{"kind":"worker"}`)
 			}
 			output(t, cli, platform.command)
-			for _, name := range []string{"generator", "repo"} {
+			for _, name := range []string{"migrate", "repo"} {
 				checkBinary(t, platform.dir+"/_tools/dev/"+name+"/app", "dev/"+name, platform.os, platform.arch)
 				checkBinary(t, platform.dir+"/dev/"+name+"/app", "services/dev/cmd/"+name, platform.os, platform.arch)
 			}
@@ -295,7 +286,7 @@ func TestRepositoryCLI(t *testing.T) {
 			output(t, cli, "context", "atlas/atlas", dest, "linux/"+arch)
 			batch := filepath.Join(t.TempDir(), "batch")
 			output(t, cli, "contexts", batch, "linux/"+arch, "atlas")
-			want := []string{"go.mod", "go.sum", cmd + "/entry.go", cmd + "/feature_linux_" + arch + ".go"}
+			want := []string{"go.mod", "go.sum", "internal/gen/ledgerv1/client.go", cmd + "/entry.go", cmd + "/feature_linux_" + arch + ".go", cmd + "/peer.go"}
 			checkContext(t, dest, want)
 			checkContext(t, filepath.Join(batch, "atlas/atlas"), want)
 		}
@@ -306,9 +297,94 @@ func TestRepositoryCLI(t *testing.T) {
 		reject(t, cli, "ledger", "build")
 		reject(t, cli, "ledger", "build", "ledger")
 	})
+	t.Run("commandDependencies", func(t *testing.T) { testCommandDependencies(t, cli) })
 	testImagePlans(t, cli)
 	t.Run("inspect", func(t *testing.T) { testInspect(t, cli) })
 	testInvalidInventory(t, cli)
+}
+
+func testCommandDependencies(t *testing.T, cli string) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newModule(t)
+	for _, name := range []string{"go.mod", "go.sum"} {
+		data, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, name, string(data))
+	}
+	if err := os.CopyFS("internal/platform", os.DirFS(filepath.Join(root, "internal/platform"))); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		app     = "services/audit/cmd/audit/entry.go"
+		worker  = "services/audit/cmd/reconcile/entry.go"
+		config  = "services/audit/etc/reconcile.yaml"
+		pg      = "Postgres: {Database: audit, User: audit_worker}\nJetStream: {}\n"
+		command = `package main
+import (
+	"fmt"
+	"os"
+
+	_ "example.com/backend/internal/platform/inbox/reconcile"
+	_ "example.com/backend/internal/platform/jetstream"
+	_ "example.com/backend/internal/platform/postgres"
+)
+func main() {
+	data, err := os.ReadFile(os.Args[2])
+	if err != nil { panic(err) }
+	fmt.Print(string(data))
+}
+`
+	)
+	write(t, "api/http/audit.api", `syntax = "v1"`)
+	write(t, app, "package main\nimport _ \"example.com/backend/internal/platform/postgres\"\nfunc main() {}\n")
+	write(t, "services/audit/etc/audit.yaml", "ListenOn: 127.0.0.1:8080\nPostgres: {Database: audit, User: audit_app}\n")
+	write(t, "services/audit/migrations/00001_create.sql", "-- +goose Up\nSELECT 1;\n")
+	write(t, worker, command)
+	write(t, config, pg)
+	write(t, "services/audit/smoke/reconcile/case.json", `{"kind":"worker","mode":"durable","role":"worker","once":true}`)
+	reject(t, cli, "database role disagrees", "list")
+	write(t, "services/audit/postgres.json", `{"roles":["app","worker"],"river":true}`)
+	write(t, config, strings.Replace(pg, "audit_worker", "audit_app", 1))
+	reject(t, cli, "worker login", "list")
+	write(t, config, pg)
+	plan := output(t, cli, "list", "--json")
+	if !strings.Contains(plan, `"id":"audit/reconcile","package":"./services/audit/cmd/reconcile","kind":"worker","peers":[],"postgres":true,"mode":"durable","role":"worker","once":true,"jetstream":true`) {
+		t.Fatalf("missing one-shot worker in %s", plan)
+	}
+	if got := output(t, cli, "run", "audit/reconcile"); got != pg {
+		t.Fatalf("wrong one-shot configuration: %q", got)
+	}
+	for _, tc := range []struct{ action, expected string }{
+		{"", "audit/reconcile\n"},
+		{"smoke", "audit/audit\naudit/reconcile\n"},
+	} {
+		t.Setenv("SMOKE_ACTION", tc.action)
+		if got := output(t, cli, "contexts", filepath.Join(t.TempDir(), "batch"), "linux/amd64", "audit/reconcile"); got != tc.expected {
+			t.Errorf("image selection for %q = %q", tc.action, got)
+		}
+	}
+	write(t, "services/solo/cmd/solo/entry.go", program)
+	write(t, "services/solo/etc/solo.yaml", "ListenOn: 127.0.0.1:8082\n")
+	for _, tc := range []struct{ dir, dependency, reason string }{
+		{"audit/cmd/audit", "example.com/backend/internal/platform/jobs", "job executor"},
+		{"audit/cmd/reconcile", "example.com/backend/internal/platform/jobs", "long-running workers"},
+		{"audit/cmd/reconcile", "example.com/backend/internal/platform/outbox/relay", "long-running workers"},
+		{"audit/cmd/reconcile", "github.com/riverqueue/river", "plain Inbox"},
+		{"solo/cmd/solo", "github.com/jackc/pgx/v5", "database imports"},
+		{"solo/cmd/solo", "github.com/riverqueue/river", "River imports"},
+	} {
+		file := "services/" + tc.dir + "/accidental.go"
+		write(t, file, fmt.Sprintf("package main\nimport _ %q\n", tc.dependency))
+		reject(t, cli, tc.reason, "list", "--json")
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func checkContext(t *testing.T, dest string, want []string) {
@@ -347,7 +423,7 @@ func testImagePlans(t *testing.T, cli string) {
 	const app = `{"id":"atlas/atlas","package":"./services/atlas/cmd/atlas","kind":"api","peers":["ledger/ledger"]}`
 	const peer = `{"id":"ledger/ledger","package":"./services/ledger/cmd/ledger","kind":"rpc","peers":[]}`
 	plan := func(targets ...string) string {
-		return `{"schema":1,"tools":["dev/generator","dev/repo"],"targets":[` + strings.Join(targets, ",") + "]}"
+		return `{"schema":1,"tools":["dev/repo","dev/migrate"],"targets":[` + strings.Join(targets, ",") + "]}"
 	}
 	t.Run("imageSelection", func(t *testing.T) {
 		services(t)
@@ -380,6 +456,8 @@ func testImagePlans(t *testing.T, cli string) {
 				files := []string{"go.mod", "go.sum"}
 				if command == "worker" {
 					files = append(files, "internal/report/label.txt", "internal/report/report.go", dir+"/entry.go", dir+"/value.go")
+				} else if owner == "atlas" {
+					files = append(files, "internal/gen/ledgerv1/client.go", dir+"/entry.go", dir+"/peer.go")
 				} else {
 					files = append(files, dir+"/entry.go")
 				}
@@ -393,7 +471,10 @@ func testImagePlans(t *testing.T, cli string) {
 		services(t)
 		write(t, "full.json", output(t, cli, "list", "--json"))
 		write(t, "group.json", plan(app, peer))
-		write(t, "services/atlas/service.profile", `{"name":"atlas","kind":"api"}`)
+		write(t, "services/atlas/etc/atlas.yaml", "ListenOn: 127.0.0.1:8080\n")
+		if err := os.Remove("services/atlas/cmd/atlas/peer.go"); err != nil {
+			t.Fatal(err)
+		}
 		rejectBatch(t, cli, "differs from current inventory", "--plan", "full.json")
 		rejectBatch(t, cli, "differs from current inventory", "--focus", "group.json")
 	})
@@ -557,7 +638,7 @@ func testInvalidInventory(t *testing.T, cli string) {
 		write(t, "internal/report/fixture.go", "package report\n\nimport _ \"embed\"\n\n//go:embed testdata/fixture.txt\nvar fixture string\n")
 		reject(t, cli, "internal/report/testdata/fixture.txt", "list", "--json")
 	})
-	for _, file := range []string{"services/atlas/service.profile", "services/atlas/smoke/worker/case.json"} {
+	for _, file := range []string{"services/atlas/etc/atlas.yaml", "services/atlas/smoke/worker/case.json"} {
 		t.Run("wrongCase/"+filepath.Base(file), func(t *testing.T) {
 			services(t)
 			data, err := os.ReadFile(file)
@@ -596,7 +677,7 @@ func testInvalidInventory(t *testing.T, cli string) {
 	})
 	t.Run("empty", func(t *testing.T) {
 		newModule(t)
-		reject(t, cli, "add-service", "list", "--json")
+		reject(t, cli, "no deployable commands", "list", "--json")
 	})
 	t.Run("symlink", func(t *testing.T) {
 		services(t)
@@ -607,34 +688,32 @@ func testInvalidInventory(t *testing.T, cli string) {
 	})
 	const hidden = "//go:build auditprobe\n\n" + program
 	for _, tc := range []struct{ name, file, contents, diagnostic string }{
-		{"missingProfile", "services/atlas/service.profile", "", "services/atlas/service.profile: missing profile"},
-		{"commandWithoutProfile", "services/other/cmd/other/README.md", "Command", "services/other/service.profile: missing profile"},
-		{"commandInTestdata", "services/testdata/cmd/job/main.go", program, "services/testdata/service.profile: missing profile"},
-		{"smokeWithoutProfile", "services/other/smoke/other/case.json", `{"kind":"worker"}`, "services/other/service.profile: missing profile"},
-		{"sourceWithoutProfile", "services/other/internal/logic.go", "package internal\n", "services/other/service.profile: missing profile"},
-		{"apiWithoutProfile", "api/http/other.api", `syntax = "v1"`, "services/other/service.profile: missing profile"},
-		{"protoWithoutProfile", "api/proto/other/v1/other.proto", `syntax = "proto3";`, "services/other/service.profile: missing profile"},
+		{"commandWithoutConfig", "services/other/cmd/other/README.md", "Command", "services/other/etc/other.yaml"},
+		{"commandInTestdata", "services/testdata/cmd/job/main.go", program, "invalid service name"},
+		{"smokeWithoutCommand", "services/other/smoke/other/case.json", `{"kind":"worker"}`, "services/other/cmd"},
+		{"sourceWithoutCommand", "services/other/internal/logic.go", "package internal\n", "services/other/cmd"},
+		{"apiWithoutCommand", "api/http/other.api", `syntax = "v1"`, "services/other/cmd"},
+		{"protoWithoutCommand", "api/proto/other/v1/other.proto", `syntax = "proto3";`, "services/other/cmd"},
 		{"missingConfig", "services/atlas/etc/worker.yaml", "", "services/atlas/etc/worker.yaml"},
 		{"duplicateSection", "services/atlas/etc/atlas.yaml", "Cache: {}\nCache: {}\n", "expected one YAML mapping with unique keys"},
-		{"uninstalledSection", "services/atlas/etc/atlas.yaml", "Postgres: {}\n", "Postgres requires --postgres"},
-		{"uninstalledMigration", "services/atlas/migrations/00001_create.sql", "-- +goose Up\nSELECT 1;\n", "migrations require Postgres selection"},
+		{"missingSQL", "services/atlas/etc/atlas.yaml", atlasConfig + "Postgres: {Database: atlas, User: atlas_app}\n", "Postgres requires SQL"},
 		{"missingCase", "services/atlas/smoke/worker/case.json", "", "smoke/worker/case.json"},
-		{"staleProvenance", ".foundation.json", `{"module":"fixture.invalid/app","generator_version":"1","source_commit":"1123456789012345678901234567890123456789"}`, "stale"},
 		{"swappedWorker", "services/atlas/smoke/worker/case.json", `{"kind":"worker","mode":"durable","role":"app"}`, "worker role"},
 		{"durableWithoutPostgres", "services/atlas/smoke/worker/case.json", `{"kind":"worker","mode":"durable","role":"worker"}`, "durable worker mode"},
 		{"tickerWithResources", "services/atlas/smoke/worker/case.json", `{"kind":"worker","role":"worker"}`, "ticker workers"},
 		{"tickerOnce", "services/atlas/smoke/worker/case.json", `{"kind":"worker","once":true}`, "ticker workers"},
 		{"invalidWorkerMode", "services/atlas/smoke/worker/case.json", `{"kind":"worker","mode":"unknown"}`, "expected ticker or durable mode"},
-		{"invalidWorkerFeature", "services/atlas/smoke/worker/case.json", `{"kind":"worker","mode":"durable","role":"worker","features":["idempotency"]}`, "request idempotency requires an API"},
+		{"invalidWorkerFeature", "services/atlas/smoke/worker/case.json", `{"kind":"worker","mode":"durable","role":"worker","features":["idempotency"]}`, "invalid worker feature"},
 		{"unknownWorkerField", "services/atlas/smoke/worker/case.json", `{"kind":"worker","extra":true}`, "unknown"},
-		{"undeclaredFeature", "services/atlas/service.profile", `{"name":"atlas","kind":"api","features":["outbox"]}`, "missing --outbox"},
-		{"wrongCaseProfileOnly", "services/other/Service.profile", `{"name":"other","kind":"worker"}`, "services/other/service.profile"},
-		{"missingTool", "dev/generator/tool.go", "", "dev/generator"},
+		{"missingTool", "dev/migrate/tool.go", "", "dev/migrate"},
 		{"unknownKind", "services/atlas/smoke/worker/case.json", `{"kind":"unknown"}`, "smoke/worker/case.json"},
 		{"orphanSmoke", "services/atlas/smoke/missing/case.json", `{"kind":"worker"}`, "smoke/missing"},
-		{"orphanPeer", "services/atlas/service.profile", `{"name":"atlas","kind":"api","rpcClient":"lost"}`, "lost"},
-		{"profileMismatch", "services/ledger/service.profile", `{"name":"wrong","kind":"rpc"}`, "services/ledger/service.profile"},
-		{"hiddenTag", "services/atlas/cmd/atlas/entry.go", hidden, "services/atlas/cmd/atlas"},
+		{"orphanPeer", "services/ledger/etc/ledger.yaml", "ListenOn: 127.0.0.1:8888\n", "missing RPC peer"},
+		{"unusedPeer", "services/atlas/cmd/atlas/peer.go", "", "disagree with imported bindings"},
+		{"undeclaredPeer", "services/atlas/etc/atlas.yaml", "ListenOn: 127.0.0.1:8080\n", "disagree with imported bindings"},
+		{"wrongApplicationRole", "services/atlas/etc/atlas.yaml", atlasConfig + "Postgres: {Database: atlas, User: atlas_worker}\n", "app login"},
+		{"ambiguousKind", "services/atlas/smoke/atlas/case.json", `{"kind":"worker"}`, "conflicting"},
+		{"hiddenTag", "services/ledger/cmd/ledger/entry.go", hidden, "services/ledger/cmd/ledger"},
 		{"unregisteredMain", "dev/extra/entry.go", hidden, "dev/extra/entry.go"},
 		{"nestedCommand", "services/atlas/cmd/worker/nested/entry.go", "package nested\n", "cmd/worker/nested"},
 		{"notMain", "services/atlas/cmd/atlas/entry.go", "package atlas\n", "services/atlas/cmd/atlas"},
@@ -643,7 +722,6 @@ func testInvalidInventory(t *testing.T, cli string) {
 		{"testdataModule", "dev/testdata/demo/go.mod", module, "dev/testdata/demo/go.mod: nested Go module"},
 		{"toolSource", "dev/tools/other/library.go", "package other\n", "dev/tools/other/library.go: the tools module must contain declarations only"},
 		{"ignore", "go.mod", module + "\nignore ./services/atlas\n", "go.mod"},
-		{"provenanceBeforeSyntax", "go.mod", "module fixture.invalid/other\ninvalid\n", ".foundation.json: module must match go.mod"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			services(t)

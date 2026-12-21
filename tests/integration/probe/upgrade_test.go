@@ -113,6 +113,13 @@ func TestAdjacent(t *testing.T) {
 	request(ctx, api, "/v1/notes/get", `{"id":70}`).expect(t, 200, `{"title":"next","revision":3}`)
 	request(ctx, api, rename, change(70, 3, 72, "old again")).expect(t, 200, `{"revision":4}`)
 	request(ctx, current, "/v1/notes/get", `{"id":70}`).expect(t, 200, `{"title":"old again","revision":4,"subtitle":"kept"}`)
+	const public = `{"title":"old again","revision":4}`
+	cold := request(ctx, current, display, item(70))
+	execSQL(t, op, "BEGIN; LOCK TABLE app.note IN ACCESS EXCLUSIVE MODE")
+	warm := request(ctx, current, display, item(70))
+	execSQL(t, op, "ROLLBACK")
+	t.Run("cold", func(t *testing.T) { cold.expect(t, 200, public) })
+	t.Run("warm", func(t *testing.T) { warm.expect(t, 200, public) })
 	request(ctx, current, rename, change(70, 1, 70, "prior")).expect(t, 200, `{"revision":2}`)
 	execSQL(t, op, "REVOKE SELECT (subtitle) ON app.note FROM notes_app")
 	get(ctx, current, "/readyz").expect(t, 503, "unavailable")

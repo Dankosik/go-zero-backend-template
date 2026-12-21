@@ -28,6 +28,6 @@ Before changing a module, review the [project status](../../README.md), [ownersh
 
 * Prefer go-zero conventions and supported extension points. Document the missing guarantee before duplicating a framework feature. Keep reusable integration policy separate from service-owned business decisions.
 * Use names and tests to express invariants. Keep rationale in documentation. Avoid comments in handwritten Go and tests. Preserve tool directives.
-* Preserve editable scaffold files and migration history. Never edit generated files by hand. Review changes against the contract source and test [clean regeneration](../../dev/README.md#file-ownership).
+* Preserve editable service files and migration history. Never edit generated files by hand. Review changes against the contract source and test [clean regeneration](../../dev/README.md#file-ownership).
 * Test changed behavior at the layer that can observe the effect. Use the [verification plan](../../tests/README.md) and [repository checks](README.md#verify-a-change). Report any gaps.
 * Update the owning document and [decision records](../decisions/README.md) when a contract, default or recovery procedure changes. Update roadmap status only with implementation evidence.

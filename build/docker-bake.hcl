@@ -12,7 +12,7 @@ target "images" {
   name = replace(id, "/", "_")
   context = "${CONTEXTS}/${id}"
   platforms = [PLATFORM]
-  tags = ["${REPOSITORY}/${id}:${LAYOUT == "" ? "local" : "candidate"}"]
+  tags = ["${REPOSITORY}/${id}:${LAYOUT == "" ? "local" : "tested"}"]
   args = {
     SERVICE = split("/", id)[0]
     COMMAND = split("/", id)[1]

@@ -52,13 +52,11 @@ func TestWorkerAndRecoveryConfiguration(t *testing.T) {
 }
 
 func TestRecoveryCommands(t *testing.T) {
-	const root = "../adoption/testdata/messaging"
 	const marker = "private-diagnostic-marker"
-	bin := t.TempDir()
-	runGo(t, root, "build", "-o", bin, "./services/audit/cmd/audit-reconcile", "./services/audit/cmd/audit-redrive", "./services/orders/cmd/orders-repair")
+	bin := buildCommands(t, shopRoot+"/services/audit/cmd/audit-reconcile", shopRoot+"/services/audit/cmd/audit-redrive", shopRoot+"/services/orders/cmd/orders-repair")
 	pg := pgtest.Start(t)
-	pg.Provision(t, root, "audit", "worker")
-	pg.Provision(t, root, "orders", "app,worker")
+	pg.Provision(t, shopRoot, "audit", "worker")
+	pg.Provision(t, shopRoot, "orders", "app,worker")
 	s := broker.Start(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()

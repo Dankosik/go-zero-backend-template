@@ -13,6 +13,6 @@ Call `CheckReplay` at startup and on readiness probes under the serving login. I
 
 When a decision depends on database-assigned values, elect the winner with the same unique scope on the business row first. An owner with a custom receipt table can keep its own SQL and readiness check. Keep one authoritative receipt per accepted operation.
 
-Adapt the scaffold before first application. Include service-specific references and publication evidence where required, restrict the allowed statuses and add owner checks to `verify.sql`. Runtime credentials can insert and read receipts. They cannot change or delete accepted decisions. Keep old readers through all retry and restore windows.
+Adapt the receipt schema and replace `__OWNER__` in the grant with the service name before committing the migration. Include service-specific references and publication evidence where required, restrict the allowed statuses and add owner checks to `verify.sql`. Runtime credentials can insert and read receipts. They cannot change or delete accepted decisions. Keep old readers through all retry and restore windows.
 
 Test changed permissions, different principals, concurrent writes, conflicting input, lost commit replies and a successful replay with the downstream offline. Keep raw keys out of telemetry. After a loss of history stop retries and reconcile surviving records before resuming.

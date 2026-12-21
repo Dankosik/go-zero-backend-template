@@ -6,9 +6,11 @@
 
 ## Local transaction
 
+Take the ledger and quarantine tables from the [Audit migration](../../../tests/adoption/testdata/messaging/services/audit/migrations/00001_audit.sql). Adapt the worker login and add the product’s own effect tables. Keep applied migrations immutable.
+
 Call [NewSubscriber](ready.go) with the worker pool under the startup deadline. It checks read and insert access to both tables and the two column updates used by the quarantine upsert. Check service-owned effects and follow-ups separately under the same startup deadline. If the check fails, restore access before consuming another delivery attempt.
 
-Use the [schema](schema.sql) in the owner's ordered migration history. Replace `__OWNER__` with that service's name and keep the committed migration immutable. Bind a pre-provisioned durable with `jetstream.Client.Bind`. Supply a stable logical name shared by every replica and a stream generation agreed with the recovery operator.
+Bind a pre-provisioned durable with `jetstream.Client.Bind`. Supply a stable logical name shared by every replica and a stream generation agreed with the recovery operator. See [Audit startup](../../../tests/adoption/testdata/messaging/services/audit/cmd/audit/main.go).
 
 1. Pass `inbox.Handle(decode, effect)` to [subscriber.Run](subscriber.go). The decoder validates the trusted subject, producer binding and payload. Return `ErrInvalid` or `ErrIncompatible` for permanently malformed data or unsupported contracts.
 2. The handler calls [ApplyTx](inbox.go) with the decoded identity. It attempts `INSERT … ON CONFLICT DO NOTHING` on the unique pair `(logical_consumer, event_id)`. On a new pair, perform the business mutation and any mandatory [Outbox](../outbox/README.md) enqueue on the supplied transaction. Verify expected row counts and return every failure.
@@ -29,11 +31,11 @@ Preserve every exposed header spelling and value, including repeats, in the reve
 
 For read-only reconciliation, `Match` and `MatchQuarantine` also accept the worker pool. A read outside the transaction cannot authorize a write. Recheck the evidence inside the transaction that will capture the delivery.
 
-The [recovery schema](redrive/schema.sql) permits one unfinished attempt per quarantine case. A requested, uncertain or successfully redriven case must retain its attempt ID. Investigation and discard can retain the last ID. The operator still locks the case and verifies the recorded decision before changing its state. When adopting these rules in an existing database, inspect open attempts and append a migration to the owner's history.
+The [recovery schema](../../../tests/adoption/testdata/messaging/services/audit/migrations/00002_redrive.sql) permits one unfinished attempt per quarantine case. A requested, uncertain or successfully redriven case must retain its attempt ID. Investigation and discard can retain the last ID. The operator still locks the case and verifies the recorded decision before changing its state. When adopting these rules in an existing database, inspect open attempts and append a migration to the owner's history.
 
 ## Shutdown and retention
 
-Each loop owns one pull, bounded by one message, the durable byte limit and a one-second fetch timeout. There is no prefetch queue. Cancellation stops new pulls. The final cancellation check admits a delivery on the same goroutine that owns the loop. The handler then has up to 1.5 seconds of the two-second delivery budget, leaving time for acknowledgement. The caller waits for `Run`, drains the broker through actual connection closure and then closes the database pool. A forced exit can strand a final attempt. Schedule reconciliation independently within the retained stream window.
+Each loop owns one pull, bounded by one message, the durable byte limit and the shorter of one second and `MaxRequestExpires`. There is no prefetch queue. Cancellation stops new pulls. The final cancellation check admits a delivery on the same goroutine that owns the loop. The handler then has up to 1.5 seconds of the two-second delivery budget, leaving time for acknowledgement. The caller waits for `Run`, drains the broker through actual connection closure and then closes the database pool. A forced exit can strand a final attempt. Schedule reconciliation independently within the retained stream window.
 
 Retain receipts through all supported replay, restore and delayed-delivery windows. Protect stored content and limit access to the owner and authorized operators. Retain unresolved copies even after the broker record expires.
 

@@ -2,6 +2,8 @@ version: v2
 modules:
   - path: api/proto
   - path: api/events
+  - path: tests/adoption/testdata/messaging/api/proto
+  - path: tests/adoption/testdata/messaging/api/events
 lint:
   use:
     - STANDARD

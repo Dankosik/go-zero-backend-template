@@ -1,5 +1,4 @@
 TestData
-TestData/export
 TestData/bootstrap
 TestData/roles
 TestData/sessions
@@ -27,6 +26,7 @@ TestData/upgrade/postconditions
 TestData/upgrade/appendOnly
 TestData/upgrade/faults
 TestCache
+TestCache/cacheOnly
 TestCache/client
 TestCache/close
 TestCache/display
@@ -43,10 +43,7 @@ TestCache/markers
 TestCache/term
 TestCache/kill
 TestCache/afterKill
-TestCache/solo
-TestProducts
-TestProducts/minimal
-TestProducts/cacheOnly
+TestCache/standalone
 TestPolicy
 TestPolicy/required
 TestPolicy/unavailable

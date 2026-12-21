@@ -32,7 +32,6 @@ jobs:
       base: ${{ steps.select.outputs.base }}
       run_data: ${{ steps.select.outputs.run_data }}
       run_messaging: ${{ steps.select.outputs.run_messaging }}
-      run_product: ${{ steps.select.outputs.run_product }}
       run_images_security: ${{ steps.select.outputs.run_images_security }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -63,7 +62,7 @@ jobs:
           version: 2026.12.9
           sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
           cache: false
-          install_args: --locked go just protoc buf golangci-lint jq
+          install_args: --locked go just jq
       - name: Restore public Go module downloads
         id: modules
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -91,15 +90,17 @@ jobs:
           export DOCKER_CONFIG="$scratch/docker"
           export PATH="$PWD/.tools/bin:$PATH"
           bash dev/tools.sh plugins
-          if ! go run ./dev/generator verify-tools >/dev/null 2>&1; then
-            bash dev/tools.sh install
-          fi
           if [[ -n $DEEP_BASE ]]; then
             python3 -IB dev/migrations.py check "$DEEP_BASE"
           fi
-          python3 -IB dev/verify.py test template data
+          python3 -IB dev/verify.py test data
 
-  messaging-core:
+  messaging:
+    name: messaging-${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core, integration]
     needs: plan
     if: needs.plan.outputs.run_messaging == 'true'
     runs-on: ubuntu-24.04
@@ -116,7 +117,7 @@ jobs:
           version: 2026.12.9
           sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
           cache: false
-          install_args: --locked go just protoc buf golangci-lint jq
+          install_args: --locked go just jq
       - name: Restore public Go module downloads
         id: modules
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -134,96 +135,21 @@ jobs:
         with:
           path: .tools/bin
           key: tools-bin-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('dev/tools/go.sum', 'dev/tools.sh', 'dev/migrations.py') }}
-      - name: Run messaging core, broker, e2e and resilience suite
+      - name: Run messaging shard
         env:
-          REPO_MESSAGING_SHARD: core
+          SHARD: ${{ matrix.shard }}
         run: |-
           set -euo pipefail
           scratch=$(mktemp -d)
           trap 'rm -rf "$scratch"' EXIT
           export REPO_SCRATCH="$scratch"
           export PATH="$PWD/.tools/bin:$PATH"
-          if ! go run ./dev/generator verify-tools >/dev/null 2>&1; then
-            bash dev/tools.sh install
+          if [[ $SHARD == integration ]]; then
+            export DOCKER_CONFIG="$scratch/docker"
+            bash dev/tools.sh plugins
           fi
-          if [[ ! -x .tools/bin/nats-server || ! -x .tools/bin/nats ]]; then
-            bash dev/tools.sh messaging
-          fi
-          python3 -IB dev/verify.py test template messaging
-
-  messaging-exports:
-    needs: plan
-    if: needs.plan.outputs.run_messaging == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
-        with:
-          version: 2026.12.9
-          sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
-          cache: false
-          install_args: --locked go just protoc buf golangci-lint jq
-      - name: Restore public Go module downloads
-        id: modules
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go-proxy
-          key: go-mod-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'dev/tools/go.sum') }}
-          restore-keys: |
-            go-mod-v2-${{ runner.os }}-${{ runner.arch }}-
-      - name: Route Go downloads through verified local proxy
-        if: steps.modules.outputs.cache-matched-key != ''
-        run: echo "GOPROXY=file://$HOME/go-proxy,https://proxy.golang.org,direct" >> "$GITHUB_ENV"
-      - name: Restore pinned project tool binaries
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .tools/bin
-          key: tools-bin-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('dev/tools/go.sum', 'dev/tools.sh', 'dev/migrations.py') }}
-      - name: Run messaging product exports and smoke image suite
-        env:
-          REPO_MESSAGING_SHARD: exports
-        run: |-
-          set -euo pipefail
-          scratch=$(mktemp -d)
-          trap 'rm -rf "$scratch"' EXIT
-          export REPO_SCRATCH="$scratch"
-          export DOCKER_CONFIG="$scratch/docker"
-          export PATH="$PWD/.tools/bin:$PATH"
-          bash dev/tools.sh plugins
-          if ! go run ./dev/generator verify-tools >/dev/null 2>&1; then
-            bash dev/tools.sh install
-          fi
-          if [[ ! -x .tools/bin/nats-server || ! -x .tools/bin/nats ]]; then
-            bash dev/tools.sh messaging
-          fi
-          python3 -IB dev/verify.py test template messaging
-
-  product-adoption:
-    needs: plan
-    if: needs.plan.outputs.run_product == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
-        with:
-          version: 2026.12.9
-          sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
-          cache: false
-          install_args: --locked
-      - name: Run isolated clean-room product export and bootstrap
-        run: just verify-product
+          bash dev/tools.sh messaging
+          python3 -IB dev/verify.py test messaging "$SHARD"
 
   images-security:
     needs: plan
@@ -268,10 +194,10 @@ jobs:
           export PATH="$PWD/.tools/bin:$PATH"
           golangci-lint run --timeout=6m ./...
           golangci-lint run --timeout=6m --build-tags=foundation ./...
-          golangci-lint run --timeout=6m --build-tags=smoke ./...
-          golangci-lint run --timeout=6m --build-tags=data ./tests/integration/...
+          golangci-lint run --timeout=6m --build-tags=smoke ./... ./tests/adoption/testdata/notes/services/notes/... ./tests/adoption/testdata/messaging/...
+          golangci-lint run --timeout=6m --build-tags=data ./tests/integration/... ./tests/adoption/testdata/notes/services/notes/...
           golangci-lint run --timeout=6m --build-tags=messaging ./tests/... ./tests/adoption/testdata/messaging/...
-          if ! go run ./dev/generator verify-tools >/dev/null 2>&1; then
+          if ! python3 -IB dev/bindings.py verify-tools >/dev/null 2>&1; then
             just tools
           fi
           if [[ ! -x .tools/bin/govulncheck || ! -x .tools/bin/go-licenses || ! -x .tools/bin/skopeo ]]; then

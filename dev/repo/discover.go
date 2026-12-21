@@ -6,10 +6,12 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -19,11 +21,10 @@ import (
 )
 
 type inventory struct {
-	Schema    int      `json:"schema"`
-	Tools     []string `json:"tools"`
-	Targets   []target `json:"targets"`
-	module    string
-	installed map[string]bool
+	Schema  int      `json:"schema"`
+	Tools   []string `json:"tools"`
+	Targets []target `json:"targets"`
+	module  string
 }
 
 type target struct {
@@ -47,8 +48,10 @@ func (t target) config() string {
 	return "services/" + service + "/etc/" + command + ".yaml"
 }
 
+var eventPath = regexp.MustCompile(`^api/events/[^/]+/events/v[1-9][0-9]*/[a-z][a-z0-9_]*\.proto$`)
+
 func (inv *inventory) scanSources() ([]string, map[string]bool, error) {
-	owners, files := make(profile.Owners), make(map[string]bool)
+	owners, files := make(map[string]bool), make(map[string]bool)
 	var mains []string
 	err := filepath.WalkDir(".", func(file string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -70,11 +73,6 @@ func (inv *inventory) scanSources() ([]string, map[string]bool, error) {
 		if !entry.IsDir() {
 			files[file] = true
 		}
-		if !entry.IsDir() && strings.HasPrefix(file, "api/events/") && strings.HasSuffix(file, ".proto") {
-			if _, _, err := profile.EventSource(file); err != nil {
-				return err
-			}
-		}
 		if entry.Name() == "go.mod" && file != "go.mod" && file != "dev/tools/go.mod" {
 			return fmt.Errorf("%s: nested Go module", file)
 		}
@@ -87,7 +85,20 @@ func (inv *inventory) scanSources() ([]string, map[string]bool, error) {
 		if entry.Name() == ".git" && file != ".git" {
 			return fmt.Errorf("%s: nested Git repository", file)
 		}
-		owners.Observe(parts, !entry.IsDir())
+		switch {
+		case service && (command || parts[2] == "smoke" || parts[2] == "etc" || parts[2] == "migrations" ||
+			parts[2] == "postgres.json" || strings.HasSuffix(file, ".go")):
+			owners[parts[1]] = true
+		case strings.HasPrefix(file, "api/http/") && strings.HasSuffix(file, ".api"):
+			owners[strings.TrimSuffix(strings.TrimPrefix(file, "api/http/"), ".api")] = true
+		case strings.HasPrefix(file, "api/proto/") && strings.HasSuffix(file, ".proto"):
+			owners[parts[2]] = true
+		case strings.HasPrefix(file, "api/events/") && strings.HasSuffix(file, ".proto"):
+			if !eventPath.MatchString(file) {
+				return fmt.Errorf("invalid event source %q, expected api/events/NAME/events/vN/event_name.proto", file)
+			}
+			owners[parts[2]] = true
+		}
 		if command && len(parts) > 5 && strings.HasSuffix(file, ".go") {
 			return fmt.Errorf("%s: nested command package", file)
 		}
@@ -113,21 +124,10 @@ func (inv *inventory) scanSources() ([]string, map[string]bool, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	inv.installed, err = profile.Installed(modfile.ModulePath(data))
-	if err != nil {
-		return nil, nil, err
-	}
-	if inv.installed["postgres"] {
-		inv.Tools = append(inv.Tools, "dev/migrate")
-	}
 	for _, file := range mains {
 		if !slices.Contains(inv.Tools, path.Dir(file)) {
 			return nil, nil, fmt.Errorf("%s: unregistered main package", file)
 		}
-	}
-	names, err := owners.Names()
-	if err != nil {
-		return nil, nil, err
 	}
 	mod, err := modfile.Parse("go.mod", data, nil)
 	if err != nil {
@@ -137,26 +137,20 @@ func (inv *inventory) scanSources() ([]string, map[string]bool, error) {
 		return nil, nil, errors.New("go.mod: expected a single module without ignore or replace directives")
 	}
 	inv.module = mod.Module.Mod.Path
-	return names, files, nil
+	return slices.Sorted(maps.Keys(owners)), files, nil
 }
 
 func discover() (inventory, error) {
-	inv := inventory{Schema: 1, Tools: []string{"dev/generator", "dev/repo"}}
+	inv := inventory{Schema: 1, Tools: []string{"dev/repo", "dev/migrate"}}
 	owners, files, err := inv.scanSources()
 	if err != nil {
 		return inventory{}, err
 	}
 	if len(owners) == 0 {
-		return inventory{}, errors.New("no services found, run just add-service solo api")
+		return inventory{}, errors.New("no deployable commands found in services")
 	}
-	kinds := make(map[string]string)
 	for _, owner := range owners {
-		s, _, err := profile.Load(owner)
-		if err != nil {
-			return inventory{}, fmt.Errorf("services/%s/service.profile: %w", owner, err)
-		}
-		kinds[owner] = s.Kind
-		commands, err := serviceCommands(s, files)
+		commands, err := serviceCommands(owner, files)
 		if err != nil {
 			return inventory{}, err
 		}
@@ -164,14 +158,6 @@ func discover() (inventory, error) {
 	}
 	if err := inv.checkData(files); err != nil {
 		return inventory{}, err
-	}
-	for _, t := range inv.Targets {
-		for _, peer := range t.Peers {
-			service, _, _ := strings.Cut(peer, "/")
-			if kinds[service] != "rpc" {
-				return inventory{}, fmt.Errorf("%s: missing RPC peer %q", t.ID, peer)
-			}
-		}
 	}
 	for _, p := range []platform{native, linux} {
 		if err := p.check(inv); err != nil {
@@ -206,8 +192,13 @@ func checkIndex(files map[string]bool) error {
 	return nil
 }
 
-func serviceCommands(s profile.Service, files map[string]bool) ([]target, error) {
-	root := "services/" + s.Name
+func serviceCommands(owner string, files map[string]bool) ([]target, error) {
+	if !profile.ValidService(owner) {
+		return nil, fmt.Errorf("invalid service name %q", owner)
+	}
+	root := "services/" + owner
+	http := files["api/http/"+owner+".api"]
+	rpc := files["api/proto/"+owner+"/v1/"+owner+".proto"]
 	entries, err := os.ReadDir(root + "/cmd")
 	if err != nil {
 		return nil, err
@@ -220,27 +211,23 @@ func serviceCommands(s profile.Service, files map[string]bool) ([]target, error)
 		if !entry.IsDir() || !profile.ValidCommand(name) {
 			return nil, fmt.Errorf("%s: invalid command directory", dir)
 		}
-		t := target{ID: s.Name + "/" + name, Package: "./" + dir, Kind: s.Kind, Peers: []string{}}
-		if name == s.Name {
-			t.features = s.Features
-			if s.Client != "" {
-				t.Peers = []string{s.Client + "/" + s.Client}
+		t := target{ID: owner + "/" + name, Package: "./" + dir, Peers: []string{}}
+		file := profile.WorkerCasePath(owner, name)
+		switch {
+		case name == owner && (http && rpc || (http || rpc) && files[file]):
+			return nil, fmt.Errorf("%s: conflicting worker and serving contracts", dir)
+		case files[file]:
+			smoke, err := profile.LoadWorkerCase(owner, name)
+			if err != nil {
+				return nil, err
 			}
-		} else {
-			t.Kind = "worker"
-		}
-		if t.Kind == "worker" {
-			file := s.WorkerCasePath(name)
-			t.Mode = "ticker"
-			if files[file] {
-				smoke, err := s.LoadWorkerCase(name)
-				if err != nil {
-					return nil, err
-				}
-				t.Mode, t.Role, t.Once, t.features = smoke.Mode, smoke.Role, smoke.Once, smoke.Features
-			} else if name != s.Name || len(s.Features) > 0 {
-				return nil, fmt.Errorf("%s: missing %s", dir, file)
-			}
+			t.Kind, t.Mode, t.Role, t.Once, t.features = smoke.Kind, smoke.Mode, smoke.Role, smoke.Once, smoke.Features
+		case name != owner:
+			return nil, fmt.Errorf("%s: missing %s", dir, file)
+		case rpc:
+			t.Kind = "rpc"
+		default:
+			t.Kind = "api"
 		}
 		if !files[t.config()] {
 			return nil, fmt.Errorf("%s: missing command configuration", t.config())
@@ -248,8 +235,8 @@ func serviceCommands(s profile.Service, files map[string]bool) ([]target, error)
 		commands[name] = true
 		targets = append(targets, t)
 	}
-	if !commands[s.Name] {
-		return nil, fmt.Errorf("%s/cmd/%s: missing primary command", root, s.Name)
+	if !commands[owner] {
+		return nil, fmt.Errorf("%s/cmd/%s: missing primary command", root, owner)
 	}
 	smoke, err := os.ReadDir(root + "/smoke")
 	if err != nil && !errors.Is(err, os.ErrNotExist) {

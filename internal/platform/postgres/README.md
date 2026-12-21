@@ -2,7 +2,7 @@
 
 [Catalog](../README.md) · [Durability decisions](../../../docs/decisions/005-delivery-profile.md) · [Database choices](../../../docs/technology.md#postgresql-profile)
 
-The [product guide](../../../dev/templates/product.md#select-postgresql) covers a fresh export. [ADR 011](../../../docs/decisions/011-postgres.md) fixes the ownership and recovery rules. The [disposable example](../../../tests/data.md) includes an editable ServiceContext, startup, readiness and a parameterized query. Keep service names permanent once objects or grants exist.
+Use the [connection constructor](pool.go) and [migration runner](../../../dev/migrate) with explicit service SQL and grants. [ADR 011](../../../docs/decisions/011-postgres.md) fixes the ownership and recovery rules. The [disposable example](../../../tests/data.md) includes startup, readiness and a parameterized query. Keep service names permanent once objects or grants exist.
 
 ## What runs
 
@@ -45,7 +45,7 @@ The migration command uses a 30-second job deadline, 35-second process ceiling, 
 
 ### River schema release
 
-The optional jobs export pins River and riverpgxv5 to v0.51.2. The manifest binds line `main`, target 8 and the ordered upstream Up SQL hashes. The tool commits the initial Goose journal and source ledger before creating any River objects. Native River then applies each version in its own transaction before dependent application SQL. Version 4 adds the enum value used in version 6. Keep these commit boundaries. Goose owns the service grants, including the additive `NNNNN_river.sql`. The reported applied count covers Goose files only.
+The [module](../../../go.mod) pins River and riverpgxv5 to v0.51.2. The manifest binds line `main`, target 8 and the ordered upstream Up SQL hashes. The tool commits the initial Goose journal and source ledger before creating any River objects. Native River then applies each version in its own transaction before dependent application SQL. Version 4 adds the enum value used in version 6. Keep these commit boundaries. Goose owns the service grants, including the additive `NNNNN_river.sql`. The reported applied count covers Goose files only.
 
 After an interruption keep writers on the compatible generation. Preserve the approved manifest and every applied version. Inspect the Goose journal, admitted hashes, `app.river_migration` ordered by version, actual relations, indexes and grants from a fresh session. The first four River versions predate the line column. Resume the same approved package only after the history agrees with the catalog. A source change, hole, downgrade, unexpected line or damaged prefix requires operator reconciliation. Resolve incompatible changes through a later corrective migration. Never automatically apply Down.
 

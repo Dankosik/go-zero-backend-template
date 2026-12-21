@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"syscall"
+
+	"example.com/backend/dev/internal/profile"
 )
 
 func main() {
@@ -18,6 +20,12 @@ func main() {
 
 func run(args []string) error {
 	switch {
+	case len(args) == 1 && args[0] == "boundaries":
+		module, err := profile.NativeGo().Command("list", "-m").Output()
+		if err != nil {
+			return err
+		}
+		return checkBoundaries(strings.TrimSpace(string(module)))
 	case len(args) == 4 && args[0] == "inspect":
 		binary, err := inspectImage(args[1], args[2], args[3])
 		if err != nil {
@@ -29,7 +37,7 @@ func run(args []string) error {
 	case (len(args) == 3 || len(args) == 4) && args[0] == "context" && strings.Contains(args[1], "/"):
 	case len(args) >= 3 && len(args) <= 5 && args[0] == "contexts" && (len(args) != 5 || args[3] == "--plan" || args[3] == "--focus"):
 	default:
-		return errors.New("use list [--json], build [S[/C]], run S[/C], linux, context S/C DEST [PLATFORM], contexts DEST PLATFORM [S[/C] | --plan FILE | --focus FILE] or inspect MODULE S/C DIR")
+		return errors.New("use boundaries, list [--json], build [S[/C]], run S[/C], linux, context S/C DEST [PLATFORM], contexts DEST PLATFORM [S[/C] | --plan FILE | --focus FILE] or inspect MODULE S/C DIR")
 	}
 	inv, err := discover()
 	if err != nil {

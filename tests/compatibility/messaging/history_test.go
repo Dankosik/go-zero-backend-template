@@ -34,24 +34,9 @@ func read(t *testing.T, path string) []byte {
 	return data
 }
 
-func stage(t *testing.T, owner string) string {
-	t.Helper()
-	root := t.TempDir()
-	path := "/services/" + owner
-	check(t, os.CopyFS(root+path+"/migrations", os.DirFS(shop+path+"/migrations")))
-	check(t, os.WriteFile(root+path+"/postgres.json", read(t, shop+path+"/postgres.json"), 0600))
-	return root
-}
-
 func expand(t *testing.T, c *pgtest.Cluster) {
-	root := stage(t, "orders")
-	script := "00004_review.sql"
-	check(t, os.WriteFile(root+"/services/orders/migrations/"+script, read(t, "testdata/"+script), 0600))
-	out, err := c.Migration(t, root, "orders").CombinedOutput()
-	if err != nil || string(out) != "applied=1\n" {
-		t.Fatalf("expand orders: %v %s", err, out)
-	}
-	out, err = c.Migration(t, shop, "projection").CombinedOutput()
+	t.Helper()
+	out, err := c.Migration(t, shop, "projection").CombinedOutput()
 	if err != nil || string(out) != "applied=1\n" {
 		t.Fatalf("expand projection: %v %s", err, out)
 	}
@@ -61,8 +46,12 @@ func expand(t *testing.T, c *pgtest.Cluster) {
 }
 
 func previousHistory(t *testing.T, c *pgtest.Cluster, store orders.Store) {
-	root := stage(t, "projection")
-	check(t, os.Remove(root+"/services/projection/migrations/00004_redrive.sql"))
+	t.Helper()
+	root := t.TempDir()
+	const path = "/services/projection"
+	check(t, os.CopyFS(root+path+"/migrations", os.DirFS(shop+path+"/migrations")))
+	check(t, os.WriteFile(root+path+"/postgres.json", read(t, shop+path+"/postgres.json"), 0600))
+	check(t, os.Remove(root+path+"/migrations/00004_redrive.sql"))
 	c.Provision(t, root, "projection", "worker")
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -104,20 +93,6 @@ func replayPrevious(t *testing.T, store orders.Store) {
 	}
 }
 
-func replayCurrent(t *testing.T, c *pgtest.Cluster, key string, want orders.Response) {
-	db, err := pgx.Connect(t.Context(), c.DSN("orders_app"))
-	check(t, err)
-	defer db.Close(t.Context())
-	assert(t, db, `SELECT comparison_version=1 AND response_version=1 AND http_status=201
-			AND operation='create_draft' AND response->>'status'='draft' AND response->>'revision'='1'
-			AND response->>'draftId'=$2 AND (response->>'expiresAt')::timestamptz=$3
-			AND intent='{"productId":"00000000-0000-4000-8000-000000000001","quantity":1,"amountMinor":100,"currency":"USD","offerRevision":7}'::jsonb
-			AND response @> intent AND draft_id::text=$2
-		FROM app.draft_request WHERE tenant_id='10000000-0000-4000-8000-000000000001'
-			AND principal_id='20000000-0000-4000-8000-000000000001' AND idempotency_key=$1`,
-		key, want.DraftID, want.ExpiresAt)
-}
-
 func recoverPrevious(t *testing.T, c *pgtest.Cluster) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -144,6 +119,9 @@ func recoverPrevious(t *testing.T, c *pgtest.Cluster) {
 	check(t, err)
 	assert(t, inspect(t, c, "projection"), `SELECT q.original_payload=$1 AND q.original_headers=$2
 		AND i.ce_time_raw='2026-12-19T13:14:15.876543000Z'
+		AND q.resolution_state='resolved_redriven'
+		AND EXISTS (SELECT FROM app.inbox_recovery WHERE decision_id=q.redrive_id AND result='applied')
+		AND EXISTS (SELECT FROM app.projection WHERE revision=2 AND quantity=3)
 		AND (SELECT count(*) FROM app.inbox)=2 AND (SELECT count(*) FROM app.river_job)=2
 		AND NOT EXISTS (SELECT FROM app.pending_event)
 		FROM app.inbox_quarantine q JOIN app.inbox i USING (logical_consumer,event_id)`, legacy.Data, headers)

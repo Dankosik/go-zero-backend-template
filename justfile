@@ -2,9 +2,8 @@ set default-list
 set positional-arguments
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-import? 'dev/template.just'
-import? 'dev/postgres.just'
-import? 'dev/messaging.just'
+import 'dev/postgres.just'
+import 'dev/messaging.just'
 
 export GOBIN := justfile_directory() / ".tools/bin"
 export PATH := GOBIN + ":" + env("PATH")
@@ -19,7 +18,7 @@ export GOFLAGS := ""
 tools api="":
     bash dev/tools.sh install ${1:+"$1"}
 
-# Install additional Go tools for security and registry verification.
+# Install the Go audit and image tools.
 [group("setup")]
 audit-tools:
     bash dev/tools.sh audit
@@ -30,27 +29,18 @@ _verify-just:
 # Verify the complete generator set, including RPC tools.
 [group("setup")]
 verify-tools: _verify-just
-    go run ./dev/generator verify-tools
+    python3 -IB dev/bindings.py verify-tools
 
-# Diagnose the core, image or release setup.
-[arg("PROFILE", pattern="core|image|release")]
+# Diagnose the core or image setup.
+[arg("PROFILE", pattern="core|image")]
 [group("setup")]
 doctor PROFILE="core":
     bash dev/tools.sh "$1"
 
-# Create a service with optional peer and installed messaging components.
+# Regenerate contract bindings. Optionally select http, rpc or events.
 [group("development")]
-add-service NAME KIND *options:
-    go run ./dev/generator add-service "$@"
-
-# Attach a ticker or select --jobs, --outbox or --inbox.
-[group("development")]
-add-worker NAME COMMAND *options:
-    go run ./dev/generator add-worker "$@"
-
-[group("development")]
-generate:
-    go run ./dev/generator generate
+generate SURFACE="":
+    python3 -IB dev/bindings.py generate ${1:+"$1"}
 
 [group("development")]
 fmt:
@@ -75,7 +65,7 @@ test SERVICE="":
 
 [group("verification")]
 schema:
-    @for module in api/proto api/events; do \
+    @for module in api/proto api/events tests/adoption/testdata/messaging/api/{proto,events}; do \
         if [[ -d "$module" ]]; then \
             files="$(find "$module" -name '*.proto' -print)"; \
             if [[ -n "$files" ]]; then buf lint "$module"; fi; \
@@ -83,10 +73,11 @@ schema:
     done
 
 _check-generated: _verify-just
-    go run ./dev/generator check
+    python3 -IB dev/bindings.py check
 
 [group("verification")]
 static-inputs: _check-generated schema
+    go run ./dev/repo boundaries
     @files="$(gofmt -l .)"; if [[ -n "$files" ]]; then printf 'Run just fmt to format\n%s\n' "$files" >&2; exit 1; fi
     go mod tidy -diff
     go mod verify
@@ -103,8 +94,8 @@ check: static test build
 
 [group("verification")]
 foundation: check
-    go test -race -count=1 ./...
-    if [[ $(cat dev/policy/mode) == template ]]; then go test -tags foundation -count=1 ./tests/contract ./tests/adoption; else test -f .foundation.json; fi
+    @scratch=$(mktemp -d); trap 'rm -r -- "$scratch"' EXIT; \
+        REPO_SCRATCH="$scratch" python3 -IB dev/verify.py test foundation
 
 [group("verification")]
 contracts BASE:
@@ -144,8 +135,8 @@ down TARGET="":
     bash dev/smoke.sh down "$1"
 
 [group("verification")]
-verify-images:
-    bash dev/ci.sh images
+verify-images TARGET="":
+    bash dev/ci.sh images "" "$1"
 
 # Run the fast composable PR checks locally against BASE (supports dirty working trees).
 [group("verification")]
@@ -155,7 +146,7 @@ pr-fast BASE="origin/main":
 # Select the PR checks for the current clean HEAD.
 [group("verification")]
 verify-change BASE:
-    bash dev/ci.sh change "$1"
+    python3 -IB dev/pr_gate.py run "$1"
 
 # Run the full gate against an explicit comparison commit.
 [group("verification")]
@@ -166,16 +157,3 @@ pr BASE:
 [group("verification")]
 bootstrap:
     bash dev/ci.sh bootstrap
-
-# Produce an offline test-only bundle, never a deployment.
-[group("release")]
-candidate TARGET VERSION BASE:
-    bash dev/ci.sh candidate "$3" "$1" "$2"
-
-[group("release")]
-verify-evidence DIR:
-    @if ! command -v cosign >/dev/null; then \
-        command -v mise >/dev/null || { echo 'Put a trusted Cosign on PATH' >&2; exit 1; }; \
-        bin=$(mise which cosign); export PATH="${bin%/*}:$PATH"; \
-    fi; \
-    python3 -IB dev/evidence.py verify "$1"

@@ -3,10 +3,6 @@ set -euo pipefail
 
 export GOWORK=off GOTOOLCHAIN=local GOENV=off GOFLAGS=''
 root=$PWD
-if [[ $1 == release ]]; then
-  paths=$(python3 -IB dev/verify.py tool-path)
-  export PATH="$root/.tools/bin:$paths:$PATH"
-fi
 go_version=$(awk '$1 == "go" {print $2}' go.mod)
 [[ $(go env GOVERSION) == "go$go_version" ]] || { echo "Use Go $go_version" >&2; exit 1; }
 
@@ -55,14 +51,17 @@ case "$1" in
     inputs=$(cksum dev/tools/go.mod dev/tools/go.sum)
     if [[ $1 == install ]]; then
       tools=(github.com/zeromicro/go-zero/tools/goctl)
+      verify=(verify-tools)
       if [[ $# == 1 ]]; then
         tools+=(google.golang.org/protobuf/cmd/protoc-gen-go google.golang.org/grpc/cmd/protoc-gen-go-grpc)
+      else
+        verify+=(goctl)
       fi
       go -C dev/tools install -mod=readonly "${tools[@]}"
-      PATH="$GOBIN:$PATH" go run ./dev/generator verify-tools "${@:2}"
+      PATH="$GOBIN:$PATH" python3 -IB dev/bindings.py "${verify[@]}"
     else
       go -C dev/tools install -mod=readonly golang.org/x/vuln/cmd/govulncheck
-      PATH="$GOBIN:$PATH" go run ./dev/generator verify-tools govulncheck
+      PATH="$GOBIN:$PATH" python3 -IB dev/bindings.py verify-tools govulncheck
       go install github.com/google/go-licenses/v2@v2.0.1
       CGO_ENABLED=0 go install -tags 'containers_image_openpgp exclude_graphdriver_btrfs exclude_graphdriver_devicemapper' go.podman.io/skopeo/cmd/skopeo@v1.25.2
     fi
@@ -92,20 +91,17 @@ case "$1" in
     if [[ -d "$bin/linux_$2" ]]; then bin="$bin/linux_$2"; fi
     mv "$bin/nats" "$bin/nats-server" "$dest/"
     ;;
-  core|image|release)
+  core|image)
     go version
     git --version
     just --version
-    go run ./dev/generator verify-tools
+    python3 -IB dev/bindings.py verify-tools
     if [[ $1 != core ]]; then
       docker version --format '{{.Server.Version}}'
       docker compose version
       docker buildx version
       jq --version
     fi
-    if [[ $1 == release ]]; then
-      python3 -IB dev/verify.py tools
-    fi
     ;;
-  *) echo 'Use install, messaging, messaging-linux, audit, core, image or release' >&2; exit 2 ;;
+  *) echo 'Use install, messaging, messaging-linux, audit, core or image' >&2; exit 2 ;;
 esac

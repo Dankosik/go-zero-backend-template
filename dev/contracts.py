@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 
+FIXTURE_API = "tests/adoption/testdata/messaging/api/"
 BUF_POLICY = """version: v2
 lint:
   use: [STANDARD]
@@ -31,7 +32,7 @@ def snapshot(commit):
     require(re.fullmatch("[0-9a-f]{40}", commit) and
             git("cat-file", "-t", commit) == b"commit\n", "Expected a full commit SHA")
     tree = git("ls-tree", "-rz", commit, "--", "api/http", "api/proto", "api/events", "services",
-               "tests/compatibility/jobs", "tests/compatibility/events")
+               "tests/compatibility/jobs", "tests/compatibility/events", FIXTURE_API)
     for record in tree.decode().split("\0"):
         if not record:
             continue
@@ -44,18 +45,12 @@ def snapshot(commit):
 
 
 def commands(files):
-    found = {}
+    found = set()
     for name in files:
         command = re.fullmatch(r"services/([^/]+)/cmd/([^/]+)/[^/]+\.go", name)
         if command and not name.endswith("_test.go"):
             owner, role = command.groups()
-            found[f"{owner}/{role}"] = []
-    for target in found:
-        owner, role = target.split("/")
-        if owner == role:
-            profile = json.loads(git("cat-file", "blob", files[f"services/{owner}/service.profile"]))
-            if peer := profile.get("rpcClient"):
-                found[target] = [f"{peer}/{peer}"]
+            found.add(f"{owner}/{role}")
     return found
 
 
@@ -67,17 +62,16 @@ def check_targets(plan, old, new):
             event = re.fullmatch(r"([a-z][a-z0-9]*)/events/v[1-9][0-9]*/[a-z][a-z0-9_]*\.proto", path)
             require(event and f"{event[1]}/{event[1]}" in owners,
                     f"Unregistered event contract or missing producer: api/events/{path}")
-    require(after and len(targets) == len(plan["targets"]) and targets.keys() == after.keys(),
+    require(after and len(targets) == len(plan["targets"]) and targets.keys() == after,
             "Plan and committed commands differ")
-    for name, peers in after.items():
-        require(targets[name]["peers"] == peers, f"{name}: RPC peers differ from service profile")
+    for name, target in targets.items():
+        peers = target["peers"]
+        require(not peers or target["kind"] == "api" and len(peers) == 1,
+                f"{name}: expected at most one RPC peer of an API")
         for peer in peers:
             require(peer in targets and targets[peer]["kind"] == "rpc",
                     f"{name}: missing RPC provider {peer}")
-    return dict(added=sorted(after.keys() - before.keys()),
-                removed=sorted(before.keys() - after.keys()),
-                changed_peers={key: dict(base=before[key], tested=after[key])
-                               for key in before.keys() & after.keys() if before[key] != after[key]})
+    return dict(added=sorted(after - before), removed=sorted(before - after))
 
 
 def contracts(files, prefix, extension):
@@ -172,13 +166,34 @@ def check_http(old, new):
     return dict(status=status, changed_blobs=changes, owner_review_required=sorted(changes))
 
 
+def verify_contracts(plan, old, new):
+    report = check_targets(plan, old, new)
+    report["messaging"] = {
+        family: check_proto(*(contracts(files, FIXTURE_API + family + "/", ".proto") for files in (old, new)))
+        for family in ("proto", "events")
+    }
+    report["rpc"] = check_proto(*(contracts(files, "api/proto/", ".proto") for files in (old, new)))
+    before, after = (contracts(files, "api/events/", ".proto") for files in (old, new))
+    report["events"] = check_proto(before, after)
+    wire = retained("events", old, new)
+    if "fixtures" in wire:
+        if report["events"]["status"] == "not_applicable":
+            report["events"] = dict(status=wire["status"], protobuf="not_applicable")
+        report["events"]["fixtures"] = wire["fixtures"]
+    report["jobs"] = retained("jobs", old, new)
+    report["events"]["owner_review_required"] = sorted(
+        "api/events/" + path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+    report["http"] = check_http(*(contracts(files, "api/http/", ".api") for files in (old, new)))
+    check_sources(plan, new)
+    return report
+
+
 def main(folder):
     receipt = folder / "compatibility.json"
     require(folder.is_absolute() and not receipt.exists(), "Use a fresh absolute evidence directory")
     inputs = json.loads((folder / "inputs.json").read_bytes())
     plan = json.loads((folder / "plan.json").read_bytes())
-    report = {key: inputs[key] for key in ("tested", "tree", "base", "mode")}
-    require(inputs["mode"] in ("product", "template"), "Unknown repository mode")
+    report = {key: inputs[key] for key in ("tested", "tree", "base")}
     base, tested = inputs["base"], inputs["tested"]
     require(base != tested and
             git("rev-parse", "HEAD", "HEAD^{tree}").decode().split() == [tested, inputs["tree"]],
@@ -190,33 +205,7 @@ def main(folder):
     else:
         old, new = snapshot(base), snapshot(tested)
         git("merge-base", "--is-ancestor", base, tested)
-    report.update(check_targets(plan, old, new))
-    report["rpc"] = check_proto(*(contracts(files, "api/proto/", ".proto") for files in (old, new)))
-    before, after = (contracts(files, "api/events/", ".proto") for files in (old, new))
-    report["events"] = check_proto(before, after)
-    wire = retained("events", old, new)
-    if "fixtures" in wire:
-        if report["events"]["status"] == "not_applicable":
-            report["events"] = dict(status=wire["status"], protobuf="not_applicable")
-        report["events"]["fixtures"] = wire["fixtures"]
-    report["jobs"] = retained("jobs", old, new)
-    if inputs.get("action") == "candidate":
-        recovery = git("cat-file", "blob", inputs["tested"] + ":docs/operations/release.md")
-        require(recovery.strip(), "Missing recovery procedure")
-        with (folder / "recovery.md").open("xb") as f:
-            f.write(recovery)
-        report["recovery"] = "sha256:" + hashlib.sha256(recovery).hexdigest()
-    report["events"]["owner_review_required"] = sorted(
-        "api/events/" + path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
-    report["http"] = check_http(*(contracts(files, "api/http/", ".api") for files in (old, new)))
-    check_sources(plan, new)
-    report["fixture"] = dict(status="not_applicable", reason="Product owns its release fixtures")
-    if inputs["mode"] == "template":
-        subprocess.run([sys.executable, "-IB", "tests/compatibility/test_contracts.py"], check=True)
-        subprocess.run([sys.executable, "-IB", "tests/compatibility/test_release.py"], check=True)
-        fixture = subprocess.check_output([sys.executable, "-IB", "tests/compatibility/reference.py"])
-        report["fixture"] = json.loads(fixture)
-        require(report["fixture"]["status"] == "pass", "Incomplete compatibility fixture")
+    report.update(verify_contracts(plan, old, new))
     migrations = dict(status="not_applicable", reason="No database")
     if "dev/migrate" in plan["tools"]:
         migrations = json.loads(subprocess.check_output([

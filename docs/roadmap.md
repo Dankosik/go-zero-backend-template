@@ -9,7 +9,7 @@
 | Priority | Outcome | When to start |
 | --- | --- | --- |
 | [P0](#p0-repair-the-first-development-loop) | Reliable checks and runtime behavior | Implemented and exercised locally. Keep the checks for surviving guarantees. |
-| [Simplification](#simplify-the-existing-template) | Independent source reuse without custom scaffolding or update machinery | Start now. Resolve this boundary before investing further in assembly tools. |
+| [Simplification](#simplify-the-existing-template) | Independent source reuse without custom scaffolding or update machinery | S01–S12 implemented and [verified locally](#integration-and-exit). |
 | [P1](#p1-create-a-protected-resource) | A client can sign in, create and read a protected resource and retry safely | Design alongside simplification. Use ordinary Go assembly from the first example. |
 | [P2](#p2-deliver-an-email-and-reuse-the-components) | Durable work, reliable event delivery and a replaceable mail integration | Build the worker independently. Use P1’s transaction for required work. |
 | [P3](#p3-demonstrate-distributed-patterns) | Minimal tests and examples for concurrency, uncertain outcomes and compensation | Add each case as its technical dependencies become available. |
@@ -17,9 +17,9 @@
 
 ## Current state
 
-* [Foundation](../tests/foundation.md) and [repository checks](../tests/repository.md) exercise HTTP, unary zrpc, generation, clean exports, images and a test-only artifact handoff. The [custom generator](../dev/README.md) and [component installer](../dev/component.md) still exist.
-* [Data checks](../tests/data.md#local-qualification) cover disposable PostgreSQL, concurrent edits, schema changes and optional cache behavior.
-* [Messaging](architecture/messaging/qualification.md) includes local jobs, publication, redelivery and recovery exercises. Some [technical callbacks](../dev/templates/product.md#add-a-durable-command) still require service code. [Promotion remains on hold](../tests/messaging-release.md).
+* [Foundation](../tests/foundation.md) and [repository checks](../tests/repository.md) exercise HTTP, unary zrpc, [contract bindings](../dev/README.md), image probes and the [backend handoff](operations/release.md).
+* [Data checks](../tests/data.md#services-and-dependencies) cover disposable PostgreSQL, concurrent edits, schema changes and optional cache behavior.
+* [Messaging](architecture/messaging/qualification.md) includes local jobs, publication, redelivery and recovery exercises. Service owners supply [business decisions, registrations and grants](architecture/messaging/product.md). [Promotion remains on hold](../tests/messaging-release.md).
 * [Identity](../internal/platform/identity/README.md) and [mail delivery](../services/notifications/README.md) describe design work. The P1 and P2 scenarios below are targets.
 
 Evidence applies to the revision and environment tested. Local checks, hosted CI and a verified deployment have different scopes.
@@ -33,7 +33,7 @@ Evidence applies to the revision and environment tested. Local checks, hosted CI
 
 ## P0 Repair the first development loop
 
-The [adoption checks](../tests/adoption/adoption_test.go), [PR gate tests](../tests/verification/test_pr_gate.py), [worker rehearsal](../tests/adoption/worker_recovery_test.go), [readiness checks](../tests/e2e/generated_readiness_test.go) and [Orders replay](../tests/e2e/messaging_test.go) document the local baseline.
+The [operation test](../services/standalone/internal/handler/operation_test.go), [PR gate tests](../tests/verification/test_pr_gate.py), [worker rehearsal](../tests/adoption/worker_recovery_test.go), [readiness checks](../tests/contract/foundation_test.go) and [Orders replay](../tests/e2e/messaging_test.go) document the local baseline.
 
 The completed work covers [P0.1 first edits](roadmap/p0/01-first-edit.md), [P0.2 mixed changes](roadmap/p0/02-mixed-changes.md), [P0.3 worker recovery](roadmap/p0/03-river-workers.md), [P0.4 readiness](roadmap/p0/04-readiness.md) and [P0.5 tool selection](roadmap/p0/05-tool-selection.md). Keep the behavior checks that apply to the code we retain.
 
@@ -41,39 +41,44 @@ The completed work covers [P0.1 first edits](roadmap/p0/01-first-edit.md), [P0.2
 
 Apply the [source ownership decision](decisions/003-distribution.md) to existing mechanisms, including ones covered by tests. **The template has no backward compatibility requirement.**
 
-**Planned work.** Start S01, S02 and S03 in parallel. S08 can follow S01. S04–S06 can move independently once their inputs are ready. S07 uses the worker wiring from S06. The tables list the results needed to finish each task. Group changes into PRs as appropriate.
-
-Assess recovery and release scope early. Finish S11 once the relevant runtime checks exist. S09 and S10 retire the generator and its CI dependencies. S12 verifies the combined handoff.
+The [original checklist](https://github.com/Dankosik/go-zero-backend-template/blob/3beb9adac128105c42d15b5507f4b24c1a3def1a/docs/roadmap.md#simplify-the-existing-template) records the starting mechanisms and dependencies. The task pages link to the current checks and retain the acceptance criteria. These changes do not implement P1 or authorize deployment.
 
 ### Reuse source and preserve behavior
 
-| Task | Result | Inputs needed to finish |
+| Task | Result | Where to check |
 | --- | --- | --- |
-| [S01 · Direct source adoption](roadmap/simplification/01-source-adoption.md) | Build and change an independent HTTP backend without the original checkout. | Existing Standalone request and test. |
-| [S02 · Standard contract tools](roadmap/simplification/02-contract-generation.md) | Regenerate HTTP, RPC and event outputs without custom service assembly. | Existing contracts and pinned tools. |
-| [S03 · Command inventory](roadmap/simplification/03-command-inventory.md) | Identify commands, dependencies, worker lifetimes and migration roles without export metadata. | Actual binaries, imports, settings and probes. Agree on file ownership with S02. |
-| [S04 · HTTP and RPC](roadmap/simplification/04-http-and-rpc.md) | Protect the first edit, readiness, cancellation and drain with direct tests. | S01 control, S02 bindings and S03 target selection. |
-| [S05 · Data and cache](roadmap/simplification/05-data-and-cache.md) | Exercise PostgreSQL, migrations and optional Valkey without exported product variants. | S03 roles and build inputs, S02 if the example generates HTTP bindings. |
-| [S06 · River workers](roadmap/simplification/06-river-workers.md) | Recover local work and publication with explicit registries and safe leadership. | S03 for the integrated worker and role checks. |
-| [S07 · Event delivery](roadmap/simplification/07-event-delivery.md) | Prove rollback, redelivery and one local effect using ordinary application code. | S02 bindings, S03 images and S06 worker wiring. |
+| [S01 · Direct source adoption](roadmap/simplification/01-source-adoption.md) | Build and change an independent HTTP backend without the original checkout. | [Worked example](development/README.md#use-a-pattern-in-a-product) |
+| [S02 · Standard contract tools](roadmap/simplification/02-contract-generation.md) | Regenerate HTTP, RPC and event outputs without custom service assembly. | [Binding tests](../tests/compatibility/test_bindings.py) |
+| [S03 · Command inventory](roadmap/simplification/03-command-inventory.md) | Identify commands, dependencies, worker lifetimes and migration roles without export metadata. | [Discovery and builds](../dev/repo) |
+| [S04 · HTTP and RPC](roadmap/simplification/04-http-and-rpc.md) | Protect the first edit, readiness, cancellation and drain with direct tests. | [Foundation](../tests/foundation.md) |
+| [S05 · Data and cache](roadmap/simplification/05-data-and-cache.md) | Exercise PostgreSQL, migrations and optional Valkey without exported product variants. | [Data](../tests/data.md) |
+| [S06 · River workers](roadmap/simplification/06-river-workers.md) | Recover local work and publication with explicit registries and safe leadership. | [Worker recovery](../tests/adoption/worker_recovery_test.go) |
+| [S07 · Event delivery](roadmap/simplification/07-event-delivery.md) | Prove rollback, redelivery and one local effect using ordinary application code. | [Messaging processes](../tests/e2e/README.md) |
 
 ### Retire tooling and narrow operational scope
 
-| Task | Result | Inputs needed to finish |
+| Task | Result | Where to check |
 | --- | --- | --- |
-| [S08 · Remove the installer](roadmap/simplification/08-remove-installer.md) | Port a selected fix without a patch protocol, updater or starter history. | S01 independent product. Can proceed alongside the fixture changes. |
-| [S09 · Repository checks](roadmap/simplification/09-repository-checks.md) | Verify the actual repository without building a second checkout to validate template export. | S02–S03 tool and command owners and S04–S08 surviving checks. Preserve independent artifact checks. |
-| [S10 · Remove the generator](roadmap/simplification/10-remove-generator.md) | Delete custom assembly, templates, metadata and their last callers. Repeat independent adoption. | S01–S09. Land tightly coupled CI and generator deletions together. |
-| [S11 · Recovery scope](roadmap/simplification/11-recovery-scope.md) | Keep safe recovery for reachable failures. Retire obligations that belong to specific deployments. | Assess now. Use S05–S07 to prove surviving behavior before removing overlapping cases. |
-| [S12 · Backend handoff](roadmap/simplification/12-backend-handoff.md) | Verify only the relevant artifacts and state what the infrastructure owner still needs to do. | S03 command inputs, S10’s final build and S11 recovery limits. |
+| [S08 · Remove the installer](roadmap/simplification/08-remove-installer.md) | Port a selected fix without a patch protocol, updater or starter history. | [Selective change](development/README.md#port-a-fix) |
+| [S09 · Repository checks](roadmap/simplification/09-repository-checks.md) | Verify the actual repository without building a second checkout to validate template export. | [Repository workflows](../.github/workflows/README.md) |
+| [S10 · Remove the generator](roadmap/simplification/10-remove-generator.md) | Delete custom assembly, templates, metadata and their last callers. Repeat independent adoption. | [File ownership](../dev/README.md#file-ownership) |
+| [S11 · Recovery scope](roadmap/simplification/11-recovery-scope.md) | Keep safe recovery for reachable failures. Retire obligations that belong to specific deployments. | [Recovery](operations/restore.md) and [release limits](../tests/messaging-release.md) |
+| [S12 · Backend handoff](roadmap/simplification/12-backend-handoff.md) | Verify only the relevant artifacts and state what the infrastructure owner still needs to do. | [Backend handoff](operations/release.md) |
 
 ### Integration and exit
 
-Give one writer ownership of a shared file at a time, especially `justfile`, the test inventories, verification scripts and workflows. A change that moves a required test also moves its selection and result checks. Coordinate individual edits to those files even when runtime work is parallel. Use the [branch workflow](development/contributing.md#branches-and-parallel-agents).
+**Local verification, 21 December 2026.** On macOS arm64 with Go 1.27.5, both `just verify-change` and `just pr` passed on `642a98a241104ed9a7fa688ea64646fe856f4d98` against `2e42f1538766c0c9a869ac503a95ee1738662310`. The latter includes the runtime changes in PR #193. Two regeneration passes left the checkout clean. The full run recorded the following [named results](../dev/policy) with no skipped cases.
 
-The starting checks and paths describe [the inspected revision](https://github.com/Dankosik/go-zero-backend-template/tree/c6cbcab49f69fe2b5b956b327611997b6beb1a01). Verify current callers, including changes introduced in parallel. Use the [existing verification layers](../tests/README.md#test-ownership) and observe an actual failure and a working control for each retained guarantee. If a surviving check stops detecting the regression, restore its coverage before removing the old path.
+| Scope | Observed outcome |
+| --- | --- |
+| Source and processes | 278 ordinary and 278 race-instrumented passes, 8 smoke-helper passes and 32 process passes in each mode. The service and process checks caught the wrong multiplier, a missing peer and a dropped required result. |
+| Data | 50 passes on disposable PostgreSQL and Valkey. The successor kept the same public fields on a cache miss and a hit after adding a database column. A lost commit reply remained recoverable by the original operation key. |
+| Messaging | 263 passes across 29 packages, including all 155 required results. Missing grants stopped the expiry worker before its first claim. Both leader roles rescued retained work. The test aged abandoned claims by two minutes to exercise rescue. |
+| Handoff | All three Linux amd64 images passed the scans, runtime checks and evidence reader. A separate `just verify-images standalone/standalone` produced the same executable hash and manifest with only Standalone selected. Changing the hash or assigning an application database role to that smoke result failed verification. |
 
-**Exit.** Repeat S01 and the affected runtime, image and handoff checks on the combined tree. The independent product runs with its own inputs and standard tools. No required check depends on retired machinery. Document the evidence and any unverified claims. This stage does not implement P1 or authorize deployment.
+**Independent adoption.** The [worked example](development/README.md#use-a-pattern-in-a-product) ran as `example.org/calibrate` with checkout and source archive reads denied, workspace discovery disabled and no local replacement. It used existing Go caches. The original assertion caught 15 instead of 10. Native regeneration restored missing bindings twice and preserved the edited rule, test and listener. The compiled service returned 10 for 5, rejected invalid input and exited cleanly on SIGINT and SIGTERM. The macOS `go run` wrapper returned 1 on Ctrl-C. A separate selective decoder fix preserved the product’s rule, settings and applied SQL.
+
+**Limits.** An earlier concurrent run on the prior base failed publication inspection and relay shutdown. Both passed on the combined revision. The cause was not isolated. Cross-platform Docker checks provide local evidence only. Hosted checks, native Linux execution, actual deployment, provider acceptance and recovery objectives remain unverified. [Messaging promotion remains on hold](../tests/messaging-release.md).
 
 ## P1 Create a protected resource
 

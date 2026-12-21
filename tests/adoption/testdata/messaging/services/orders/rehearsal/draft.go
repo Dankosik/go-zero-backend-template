@@ -8,6 +8,7 @@ import (
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/outbox"
+	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/expiry"
 	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/expiryworker"
 	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/obligation"
 	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/repository"
@@ -17,8 +18,8 @@ import (
 
 type Store = repository.Store
 type Request = repository.Request
-type Response = repository.Response
 type Intent = repository.Intent
+type DraftExpiryCheck = expiry.DraftExpiryCheck
 
 func Save(ctx context.Context, pool *pgxpool.Pool, key string) error {
 	client, err := enqueue.NewInserter()

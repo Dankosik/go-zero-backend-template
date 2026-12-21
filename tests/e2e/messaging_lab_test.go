@@ -27,6 +27,7 @@ import (
 )
 
 const (
+	shopRoot       = "../adoption/testdata/messaging"
 	draftBody      = `{"productId":"00000000-0000-4000-8000-000000000001","quantity":1,"amountMinor":100,"currency":"USD","offerRevision":7}`
 	buyer          = "fixture-buyer"
 	auditName      = "audit.order_drafted"
@@ -35,10 +36,10 @@ const (
 )
 
 type lab struct {
-	pg                        *pgtest.Cluster
-	broker                    *broker.Server
-	root, bin, catalog, calls string
-	peer                      *process
+	pg                  *pgtest.Cluster
+	broker              *broker.Server
+	bin, catalog, calls string
+	peer                *process
 }
 
 func check(t *testing.T, err error) {
@@ -48,27 +49,27 @@ func check(t *testing.T, err error) {
 	}
 }
 
-func runGo(t *testing.T, dir string, args ...string) {
+func buildCommands(t *testing.T, packages ...string) string {
 	t.Helper()
+	bin := t.TempDir()
+	args := append([]string{"build", "-mod=readonly", "-o", bin}, packages...)
 	cmd := exec.CommandContext(t.Context(), "go", args...)
-	cmd.Dir = dir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go %v: %v\n%s", args, err, out)
 	}
+	return bin
 }
 
 func newLab(t *testing.T) *lab {
 	t.Helper()
 	t.Setenv("GOWORK", "off")
-	l := &lab{root: "../adoption/testdata/messaging", bin: t.TempDir(), calls: t.TempDir() + "/calls"}
-	runGo(t, "../..", "build", "-mod=readonly", "-o", l.bin+"/solo", "./services/standalone/cmd/standalone")
-	runGo(t, l.root, "build", "-mod=readonly", "-o", l.bin,
-		"./services/catalog/cmd/catalog",
-		"./services/orders/cmd/orders", "./services/orders/cmd/orders-worker",
-		"./services/audit/cmd/audit", "./services/audit/cmd/audit-reconcile")
+	bin := buildCommands(t, "../../services/standalone/cmd/standalone", shopRoot+"/services/catalog/cmd/catalog",
+		shopRoot+"/services/orders/cmd/orders", shopRoot+"/services/orders/cmd/orders-worker",
+		shopRoot+"/services/audit/cmd/audit", shopRoot+"/services/audit/cmd/audit-reconcile")
+	l := &lab{bin: bin, calls: t.TempDir() + "/calls"}
 	l.pg = pgtest.Start(t)
-	l.pg.Provision(t, l.root, "orders", "app,worker")
-	l.pg.Provision(t, l.root, "audit", "worker")
+	l.pg.Provision(t, shopRoot, "orders", "app,worker")
+	l.pg.Provision(t, shopRoot, "audit", "worker")
 	l.broker = broker.Start(t)
 	l.catalog = freeAddr(t)
 	l.peer = l.start(t, "catalog", map[string]string{"CATALOG_ADDR": l.catalog, "CATALOG_CALLS": l.calls})
@@ -94,7 +95,7 @@ type process struct {
 func (l *lab) start(t *testing.T, name string, env map[string]string, args ...string) *process {
 	t.Helper()
 	cmd := exec.Command(filepath.Join(l.bin, name), args...)
-	cmd.Dir = l.root
+	cmd.Dir = l.bin
 	cmd.Env = []string{"HOME=" + t.TempDir()}
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
@@ -241,11 +242,11 @@ func (l *lab) auditConfig(t *testing.T, cfg postgres.Config, role string) string
 	return config(t, map[string]any{"Postgres": cfg, "JetStream": l.broker.Config(role), "LogicalConsumer": name, "Durable": durable, "Generation": "g1"})
 }
 
-func (l *lab) startSolo(t *testing.T) string {
+func (l *lab) startStandalone(t *testing.T) string {
 	t.Helper()
 	addr := freeAddr(t)
 	path := config(t, map[string]any{"Profile": "local", "ListenOn": addr, "TimeoutMillis": 1000, "MaxBytes": 4096, "MaxConcurrent": 32})
-	p := l.start(t, "solo", nil, "-f", path)
+	p := l.start(t, "standalone", nil, "-f", path)
 	p.listening(t, addr)
 	return addr
 }
@@ -295,7 +296,7 @@ func requestAs(ctx context.Context, address, key, body, token string) reply {
 	return reply{res.Status, string(res.Body), res.Err, res.Header.Get("Traceparent")}
 }
 
-func solo(ctx context.Context, address string) reply {
+func standalone(ctx context.Context, address string) reply {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+address+"/v1/double", strings.NewReader(`{"value":5}`))
 	if err != nil {
 		return reply{err: err}

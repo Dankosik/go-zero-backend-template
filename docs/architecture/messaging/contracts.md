@@ -1,6 +1,6 @@
 # Event identity, serialization and evolution
 
-[Stage 4 guide](README.md) · [Event owner contract](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/api/events/README.md) · [ADR 004](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/decisions/004-contracts.md) · [ADR 007](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/decisions/007-release.md)
+[Stage 4 guide](README.md) · [Event owner contract](../../../api/events/README.md) · [ADR 004](../../decisions/004-contracts.md) · [ADR 007](../../decisions/007-release.md)
 
 ## Distinct identities
 
@@ -93,7 +93,7 @@ A parked gap is pending work. Keep it separate from applied Inbox receipts. Fetc
 
 ## Mixed releases
 
-Track event wire schemas, River kind and argument formats, and storage migrations separately. Use Buf lint and FILE compatibility, reserve removed field numbers and names, and test old and new readers with actual retained bytes including unknown fields, missing values and changed defaults. Preserve older request equality rules as well.
+Track event wire schemas, River kind and argument formats, and storage migrations separately. Use Buf lint and FILE compatibility, reserve removed field numbers and names, and test readers with actual retained bytes including unknown fields, missing values and changed defaults. Preserve older request equality rules as well. The [local history cases](../../../tests/compatibility/messaging/README.md) exercise current code against stored inputs. The deployment owner tests the actual versions that can overlap.
 
 1. Expand storage with additive migrations.
 2. Install compatible subscribers and recovery readers.

@@ -6,7 +6,7 @@
 
 Use Valkey for local provisioning and direct go-redis for a narrow common protocol surface. Allow an operator-managed Redis deployment after compatibility tests and license review. Services without the capability require neither. An optional cache cannot authorize a price, payment or replay.
 
-The installed selector is `new-project --cache`. The client package retains its protocol name. The [display policy](../../internal/platform/cache/README.md) stays with the operation. Enable reuse only with an explicit stale-data allowance, trusted time and a bounded origin path. A separate client flag and shared request coalescing wait for an independent consumer or measured need. See the [failure exercises](../../tests/data.md#optional-display).
+Use the [client](../../internal/platform/redis/README.md) directly in commands that need it. The [display policy](../../internal/platform/cache/README.md) stays with the operation. Enable reuse only with an explicit stale-data allowance, trusted time and a bounded origin path. A separate client flag and shared request coalescing wait for an independent consumer or measured need. See the [failure exercises](../../tests/data.md#optional-display).
 
 ## Alternatives and consequences
 

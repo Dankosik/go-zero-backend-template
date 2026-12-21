@@ -6,7 +6,7 @@ operation creates a charge or requires a customer identity.
 
 ## Disposable data API
 
-[Notes](../tests/adoption/testdata/notes/api/http/notes.api.tmpl) runs only in an isolated test product. Its process supplies a test space and actor and reads current permission before decoding each protected request, including a replay. A missing grant returns 403. The fixture supplies no identity mechanism for real traffic. Quotes, Rates and Standalone keep their existing contracts.
+[Notes](../tests/adoption/testdata/notes/services/notes/) runs only as an isolated test fixture. Its process supplies a test space and actor and reads current permission before decoding each protected request, including a replay. A missing grant returns 403. The fixture supplies no identity mechanism for real traffic. Quotes, Rates and Standalone keep their existing contracts.
 
 * `POST /v1/notes/get` takes one positive `id` and returns the current title and revision from the primary. A missing row returns 404.
 * With the cache selected, `POST /v1/notes/display` accepts the same shape. It can show an older public title within the [declared limit](../internal/platform/cache/README.md). It can return 503 under admission pressure. A cache outage alone leaves the API ready.

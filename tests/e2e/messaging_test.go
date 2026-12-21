@@ -305,5 +305,5 @@ func TestMessagingDraftDelivery(t *testing.T) {
    FROM app.audit_entry WHERE event_id=$1`, job.EventID)
 	l.broker.Stop(t)
 	l.pg.Stop(t)
-	solo(t.Context(), l.startSolo(t)).expect(t, 200, `"result":10`)
+	standalone(t.Context(), l.startStandalone(t)).expect(t, 200, `"result":10`)
 }

@@ -32,13 +32,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -IB dev/main_guard.py range main
+      - name: Select tools for Markdown checks
+        id: docs
+        if: steps.range.outputs.docs_only == 'true'
+        env:
+          RANGE_BASE: ${{ steps.range.outputs.base }}
+        run: python3 -IB dev/pr_gate.py plan "$RANGE_BASE"
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
         if: steps.range.outputs.skip != 'true'
         with:
           version: 2026.12.9
           sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
           cache: false
-          install_args: ${{ steps.range.outputs.docs_only == 'true' && '--locked gitleaks jq lychee' || '--locked go just protoc buf gitleaks jq lychee' }}
+          install_args: ${{ steps.docs.outputs.mise_tools || '--locked go just protoc buf gitleaks jq' }}
       - name: Restore public Go module downloads
         id: modules
         if: steps.range.outputs.skip != 'true' && steps.range.outputs.docs_only != 'true'
@@ -69,7 +75,7 @@ jobs:
           path: .tools/bin
           key: tools-bin-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('dev/tools/go.sum', 'dev/tools.sh', 'dev/migrations.py') }}
       - name: Verify secrets across pushed range
-        if: steps.range.outputs.skip != 'true'
+        if: steps.range.outputs.skip != 'true' && steps.range.outputs.docs_only != 'true'
         env:
           RANGE_BASE: ${{ steps.range.outputs.base }}
         run: |-
@@ -81,7 +87,7 @@ jobs:
           mkdir "$report"
           python3 -IB dev/verify.py inputs "$report" change "$RANGE_BASE"
           python3 -IB dev/security.py checkout "$report"
-      - name: Verify docs links
+      - name: Verify secrets and selected Markdown checks
         if: steps.range.outputs.skip != 'true' && steps.range.outputs.docs_only == 'true'
         env:
           RANGE_BASE: ${{ steps.range.outputs.base }}
@@ -95,17 +101,8 @@ jobs:
           trap 'rm -rf "$scratch"' EXIT
           export REPO_SCRATCH="$scratch"
           go build -mod=readonly ./...
-          go test -mod=readonly -count=1 -run '^TestRepositoryImportBoundaries$' ./dev/generator
-          python3 -IB -c '
-          import os, pathlib, sys
-          sys.path.insert(0, str(pathlib.Path("dev").resolve()))
-          import verify
-          root = verify.output("go", "list", "-m")
-          verify.suite("race", ["-race", "./..."], set())
-          names = pathlib.Path("dev/policy/contract-tests.txt").read_text().splitlines()
-          expected = {(root + "/tests/contract", name) for name in names}
-          verify.suite("contract", ["-tags", "foundation", "./tests/contract"], expected)
-          '
+          go run ./dev/repo boundaries
+          python3 -IB dev/verify.py test foundation
       - name: Bisect breaking commit
         id: bisect
         if: failure() && !cancelled() && steps.check.outcome == 'failure' && github.ref == 'refs/heads/main' && github.ref_protected

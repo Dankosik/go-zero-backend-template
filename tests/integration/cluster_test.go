@@ -22,7 +22,12 @@ import (
 const pgImage = probe.PostgresImage
 
 type lab struct {
-	root, product, scratch, arch, network, pg, runtime, app string
+	root, checkout, scratch, arch, network, pg, runtime, app, config string
+}
+
+type composition struct {
+	Postgres bool
+	Cache    bool
 }
 
 func check(t *testing.T, err error) {
@@ -65,7 +70,7 @@ func docker(t *testing.T, args ...string) string {
 
 func (l *lab) secrets(t *testing.T, c composition) {
 	t.Helper()
-	var servers []string
+	servers := []string{"valkey"}
 	if c.Postgres {
 		servers = append(servers, "postgres")
 		for _, who := range []string{"postgres", "notes_app", "notes_migrator", "neighbor_app", "neighbor_migrator"} {
@@ -76,9 +81,6 @@ func (l *lab) secrets(t *testing.T, c composition) {
 				write(t, l.scratch+"/"+who+"/password", password)
 			}
 		}
-	}
-	if c.Cache {
-		servers = append(servers, "valkey")
 	}
 	crt := probe.IssueTLS(t, l.scratch, servers...)
 	write(t, l.scratch+"/probe/ca.crt", crt)
@@ -146,7 +148,7 @@ func (l *lab) create(t *testing.T, uid, entry string, options []string, image st
 		if m.Type == "volume" && image == pgImage && m.Destination == "/var/lib/postgresql" {
 			continue
 		}
-		if m.Type != "bind" || m.RW || !strings.HasPrefix(m.Source, l.scratch+"/") && !strings.HasPrefix(m.Source, l.product+"/") {
+		if m.Type != "bind" || m.RW || !strings.HasPrefix(m.Source, l.scratch+"/") && !strings.HasPrefix(m.Source, l.checkout+"/") {
 			t.Fatalf("unexpected mount at %s", m.Destination)
 		}
 	}
@@ -197,7 +199,7 @@ func (l *lab) startPostgres(t *testing.T) {
 		"--mount", bind(l.scratch+"/postgres", "/server"), "-e", "POSTGRES_PASSWORD_FILE=/server/password"}, pgImage,
 		"-euc", probe.PostgresStartup)
 	probe.WaitPostgres(t, l.pg)
-	sql := string(read(t, l.product+"/deploy/postgres.sql"))
+	sql := string(read(t, l.checkout+"/deploy/postgres.sql"))
 	for _, owner := range []string{"notes", "neighbor"} {
 		l.psql(t, "postgres", sql, "-v", "owner="+owner)
 		for _, role := range []string{owner + "_app", owner + "_migrator"} {

@@ -8,9 +8,9 @@ import (
 
 func TestOneShotWorkerCase(t *testing.T) {
 	t.Chdir(t.TempDir())
-	owner := Service{Name: "audit", Kind: "worker"}
+	const owner = "audit"
 	const command = "audit-reconcile"
-	file := owner.WorkerCasePath(command)
+	file := WorkerCasePath(owner, command)
 	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +27,7 @@ func TestOneShotWorkerCase(t *testing.T) {
 		if err := os.WriteFile(file, []byte(data), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		got, err := owner.LoadWorkerCase(command)
+		got, err := LoadWorkerCase(owner, command)
 		if (err == nil) != tc.valid || err == nil && !got.Once {
 			t.Errorf("load %s: got %+v, %v", data, got, err)
 		}

@@ -1,4 +1,4 @@
-"""Exercise the product gate with real Git history and real Buf, without running base code."""
+"""Exercise the contract gate with real Git history and real Buf, without running base code."""
 from contextlib import chdir
 import json
 from pathlib import Path
@@ -39,7 +39,6 @@ class ContractHistory(unittest.TestCase):
         self.enterContext(chdir(directory))
         git("init", "--quiet")
         write("services/web/cmd/web/app.go", 'package main\nfunc main() { panic("never run") }\n')
-        write("services/web/service.profile", '{"name":"web","kind":"api"}')
         write(HTTP, 'syntax = "v1"\n')
         self.targets = [dict(id="web/web", kind="api", peers=[])]
 
@@ -52,9 +51,9 @@ class ContractHistory(unittest.TestCase):
         with tempfile.TemporaryDirectory() as output:
             folder = Path(output)
             inputs = dict(tested=git("rev-parse", "HEAD"), tree=git("rev-parse", "HEAD^{tree}"),
-                          base=base, mode="product")
+                          base=base)
             write(folder / "inputs.json", json.dumps(inputs))
-            write(folder / "plan.json", json.dumps(dict(schema=1, tools=["dev/generator", "dev/repo"],
+            write(folder / "plan.json", json.dumps(dict(schema=1, tools=["dev/repo"],
                                                         targets=self.targets)))
             result = subprocess.run([sys.executable, "-IB", GATE, folder], capture_output=True, text=True)
             receipt = folder / "compatibility.json"
@@ -77,8 +76,7 @@ class ContractHistory(unittest.TestCase):
         self.commit()
         self.check(second, "Restore migration history and its tool")
 
-    def test_template_keeps_service_migrations_immutable(self):
-        write("dev/policy/mode", "template\n")
+    def test_service_migrations_are_immutable(self):
         migration = Path("services/web/migrations/00001_initial.sql")
         fixture = Path("tests/adoption/testdata/shop/services/web/migrations/00001_initial.sql")
         for path in (migration, fixture):
@@ -125,7 +123,6 @@ class ContractHistory(unittest.TestCase):
         self.assertEqual(self.check(first)["rpc"]["status"], "not_applicable")
         write(PROTO, SCHEMA)
         write("services/demo/cmd/demo/service.go", "package main\n")
-        write("services/demo/service.profile", '{"name":"demo","kind":"rpc"}')
         self.targets.append(dict(id="demo/demo", kind="rpc", peers=[]))
         second = self.commit()
         report = self.check(first)
@@ -170,11 +167,25 @@ class ContractHistory(unittest.TestCase):
         self.check(unrelated, "ancestor")
         self.check("f" * 40, "cat-file")
         self.targets[0]["peers"] = ["missing/missing"]
-        self.check(first, "RPC peers differ")
+        self.check(first, "missing RPC provider")
         self.targets[0]["peers"] = []
         HTTP.unlink()
         self.commit()
         self.check(second, "HTTP contract removal")
+
+    def test_messaging_proto_history(self):
+        fixture = Path("tests/adoption/testdata/messaging")
+        write(fixture / PROTO, SCHEMA)
+        write(fixture / EVENT, EVENT_SCHEMA)
+        git("add", "tests")
+        first = self.commit()
+        self.assertEqual(self.check(None)["messaging"]["events"]["status"], "new_baseline")
+        for path, schema in ((PROTO, SCHEMA), (EVENT, EVENT_SCHEMA)):
+            write(fixture / path, schema.replace("value", "renamed"))
+            git("add", "tests")
+            self.commit()
+            self.check(first, "changed name")
+            write(fixture / path, schema)
 
     def test_event_history(self):
         first = self.commit()

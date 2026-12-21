@@ -1,0 +1,7 @@
+Postgres:
+  Address: 127.0.0.1:5432
+  Database: orders
+  User: orders_worker
+  PasswordFile: /run/orders-worker/password
+  CAFile: /run/orders-worker/ca.crt
+  MaxConns: 8

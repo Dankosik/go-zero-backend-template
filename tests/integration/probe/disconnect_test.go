@@ -150,9 +150,6 @@ func uncertain(t *testing.T, id int, unfinished bool) {
 	} else {
 		f.observed(t)
 		assertSQL(t, observer, "SELECT EXISTS(SELECT FROM app.edit WHERE note_id=$1)", id)
-		if err := f.dest.Close(); err != nil {
-			t.Fatal("could not withhold the confirmed commit")
-		}
 		(<-result).expect(t, 500, "outcome_unknown")
 	}
 	assertSQL(t, observer, `SELECT title='persisted' AND revision=2 AND (SELECT count(*)=1 FROM app.edit WHERE note_id=$1) FROM app.note WHERE space_id=1 AND id=$1`, id)

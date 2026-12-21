@@ -8,7 +8,6 @@
 **/testdata
 **/etc
 **/smoke
-**/service.profile
 **/*.key
 **/*.pem
 **/*.p12

@@ -1,6 +1,6 @@
 # Disposable draft producer
 
-This fixture uses a synthetic buyer and an isolated Catalog. The clean product exporter omits both services. From the template root, check the Catalog deadline on loopback and then exercise the mounted route. The second test requires Docker.
+This fixture uses a synthetic buyer and an isolated Catalog. From the repository root, check the Catalog deadline on loopback and then exercise the mounted route. The second test requires Docker.
 
 ```sh
 go test -count=1 -run '^TestCatalogBudget$' ./tests/adoption/testdata/messaging/services/orders/internal/logic
@@ -44,16 +44,23 @@ The API claims the creation key on the draft under Read Committed. The claim cov
 | 502 / 503 | Invalid peer reply or dependency unavailable. Retry within budget. |
 | 504 | The deadline prevented acceptance before COMMIT. |
 
-## Publication
+## Publication and expiry
 
-[orders-worker](cmd/orders-worker/main.go) loads its own [PostgreSQL and JetStream settings](etc/orders-worker.yaml). Before starting the shared River process, it checks that the worker login can read the columns used to look up the publication binding. If this check fails, the process exits before taking publication or draft expiry jobs. Before each send it checks the saved route, typed payload and digest against the immutable receipt. The API has neither broker access nor a worker registry. A failed or uncertain send stays subject to River retry and recovery. Investigate retained exhausted jobs through [orders-repair](cmd/orders-repair/main.go).
+Both commands use the [Orders worker grants](migrations/00002_river.sql) and the [Orders registry](internal/jobregistry/registry.go). The API saves obligations under the application login. It needs neither a broker connection nor a worker registry.
 
-The process tests set `RELAY_BEFORE_PUBLISH_FILE` or `RELAY_PUBACK_FILE` to pause the worker at a publication boundary, and `RELAY_REVOKE_ORDERS=1` to deny authorization. These controls belong only to the disposable fixture.
+* [orders-jobs](cmd/orders-jobs/main.go) uses [PostgreSQL alone](etc/orders-jobs.yaml) to execute expiry checks on `default`. Before starting River it checks the worker login can read the draft identity, state, revision and deadline and update the status and revision. Missing grants stop startup before a claim can consume the last attempt. The process can rescue a stranded publication while JetStream is offline.
+* [orders-worker](cmd/orders-worker/main.go) uses [PostgreSQL and JetStream](etc/orders-worker.yaml) to execute `publish`. It checks access to the publication binding before starting River. Before each send it checks the saved route, typed payload and digest against the immutable receipt. A failed or uncertain send stays subject to River retry and recovery. Investigate exhausted jobs through [orders-repair](cmd/orders-repair/main.go).
 
-The Catalog RPC source is [catalog.proto](../../api/proto/catalog/v1/catalog.proto). To regenerate the test bindings with the repository's pinned plugins on PATH, run the following from the template root.
+Either command can become the maintenance leader for the entire database. When adding a kind, register its handler on the executing command and its argument type with `jobs.RegisterMaintenance` on every other leader. Deploy those readers before enabling any new writes. Retain decoders and aliases for all retryable, parked or restorable work. Before rollback, stop incompatible writes and keep compatible leaders until the older readers can handle every retained job.
+
+The [worker rehearsal](../../../../worker_recovery_test.go) builds both commands directly. With the [messaging prerequisites](../../../../../messaging.md#reproduce-a-failure) available, run it from the repository root.
 
 ```sh
-cd tests/adoption/testdata/messaging
-buf lint api/proto
-buf generate api/proto --template '{"version":"v2","plugins":[{"local":"protoc-gen-go","out":"internal/gen","opt":"module=example.com/backend/tests/adoption/testdata/messaging/internal/gen"},{"local":"protoc-gen-go-grpc","out":"internal/gen","opt":"module=example.com/backend/tests/adoption/testdata/messaging/internal/gen"}]}'
+go test -tags messaging -count=1 -timeout=15m -run '^TestWorkerRecovery$' ./tests/adoption
 ```
+
+The test kills real claimants and moves their `attempted_at` timestamps back two minutes to exercise rescue. River elects the replacement on its usual lease. The run establishes no production recovery time. The delivery and image checks start the relay separately from expiry.
+
+Only the fixture uses `EXPIRY_HOLD_FIRST=1` to block the first local attempt, `RELAY_BEFORE_PUBLISH_FILE` and `RELAY_PUBACK_FILE` to pause delivery, and `RELAY_REVOKE_ORDERS=1` to deny authorization.
+
+See the [generation guide](../../../../../../api/README.md) to rebuild the [Catalog](../../api/proto/catalog/v1/catalog.proto) and [event](../../api/events/orders/events/v1/order_drafted.proto) bindings.

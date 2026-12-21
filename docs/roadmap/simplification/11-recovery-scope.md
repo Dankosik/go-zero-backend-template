@@ -4,18 +4,11 @@
 
 **Goal.** Keep safe recovery for normal commercial failures. Remove template-only guarantees and their machinery when no retained consumer or reachable failure justifies them. Protect recorded work and irreversible external effects.
 
-**Requires.** Begin the assessment independently using [the Messaging guide](../../architecture/messaging/README.md) and [the scope decision](../../vision.md#how-much-is-enough). Use [S05](05-data-and-cache.md)–[S07](07-event-delivery.md) for replacement controls before deleting overlapping recovery cases. Share the retained reader and operator obligations with [S12](12-backend-handoff.md).
+## Current checks
 
-## Decide and simplify by failure
+Trace a commit through publication, consumer commit, acknowledgement and any external effect. Inspect [loss of final delivery](../../../tests/resilience/reconcile_test.go), [retained history](../../../tests/compatibility/messaging/README.md), [restore ownership](../../operations/restore.md) and the [release decision](../../../tests/messaging-release.md). Document any residual loss window and the intervention required.
 
-- Trace a write through commit, publication, consumer commit, acknowledgement and any external effect. Identify the authority for each decision, what survives process loss, who can retry and when an operator must investigate. Include an unknown outcome after provider acceptance.
-- Inspect `internal/platform/outbox/repair/`, `internal/platform/inbox/`, `tests/resilience/`, `tests/compatibility/messaging/` and the [restore procedure](../../operations/restore.md). Distinguish ordinary retries, exhausted work and safe redrive from simulations of independently restored histories, replication layouts and product-specific recovery objectives.
-- For each expensive mechanism, name the concrete failure and the minimum remedy. Retain the implementation, simplify to a smaller integration example, leave a deployment exercise with its owner, or remove the requirement and its tests. A rare but credible irreversible loss can justify protection without an incident history.
-- Update the owning code, operative guidance, named inventories and release claims together. A historical fixture may be removed when it protects only template version history. A stored job or event that a supported process can still encounter is a real reader obligation.
-
-**Decision.** For a required effect, what detects a missing final delivery if a notice is lost? For a rebuildable projection, is current state sufficient? State any weakened guarantee and its recovery cost. No global exactly-once promise, arbitrary retention period or automatic retry of an uncertain external action.
-
-**Starting check.** Start with `TestReconcileLostFinalDelivery`, `TestReplicatedDelivery`, `TestStaggeredRestore` in `tests/resilience/` and `TestMixedMessagingReleases` in `tests/compatibility/messaging/`. For each, identify the invariant a normal installation needs and any stronger deployment assumption.
+[Original task and baseline](https://github.com/Dankosik/go-zero-backend-template/blob/3beb9adac128105c42d15b5507f4b24c1a3def1a/docs/roadmap/simplification/11-recovery-scope.md)
 
 ## Acceptance
 

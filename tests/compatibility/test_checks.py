@@ -1,4 +1,4 @@
-"""Exercise required Messaging cases and the release check reader."""
+"""Exercise required cases and the full repository check reader."""
 import json
 import os
 from pathlib import Path
@@ -28,7 +28,7 @@ class MessagingChecks(unittest.TestCase):
             '//go:build messaging\n\npackage probe\nimport "testing"\n'
             'func TestRequired(t *testing.T) {' + body + '}\n')
         with tempfile.TemporaryDirectory() as scratch:
-            result = subprocess.run([sys.executable, "-IB", VERIFY, "test", "template", "messaging"],
+            result = subprocess.run([sys.executable, "-IB", VERIFY, "test", "messaging"],
                                     cwd=self.root, env=dict(os.environ, REPO_SCRATCH=scratch),
                                     capture_output=True, text=True)
             path = Path(scratch, "messaging.json")
@@ -45,25 +45,63 @@ class MessagingChecks(unittest.TestCase):
         self.run_probe('t.Run("observed", func(t *testing.T) { t.SkipNow() })', "Unexpected skip")
         self.run_probe('t.Run("observed", func(t *testing.T) { t.FailNow() })', "messaging failed")
 
+    def test_shards_run_disjoint_packages_and_require_their_cases(self):
+        image = self.root / "tests/integration/image_test.go"
+        image.parent.mkdir(parents=True)
+        image.write_text('//go:build messaging\n\npackage integration\nimport "testing"\n'
+                         'func TestImage(t *testing.T) {}\n')
+        self.source.write_text('//go:build messaging\n\npackage probe\nimport "testing"\n'
+                               'func TestProbe(t *testing.T) {}\n')
+        core = "tests/adoption/testdata/probe TestProbe"
+        integration = "tests/integration TestImage"
+        self.policy.write_text(core + "\n" + integration + "\n")
+        for shard, expected in (("core", [core]), ("integration", [integration]), (None, [core, integration])):
+            with self.subTest(shard=shard), tempfile.TemporaryDirectory() as scratch:
+                command = [sys.executable, "-IB", VERIFY, "test", "messaging"]
+                if shard:
+                    command.append(shard)
+                subprocess.run(command, cwd=self.root, env=dict(os.environ, REPO_SCRATCH=scratch),
+                               check=True, stdout=subprocess.PIPE)
+                receipt = json.loads(Path(scratch, "messaging.json").read_bytes())
+                self.assertEqual(receipt["suites"]["messaging"]["required"], expected)
+                actual = {t["package"].removeprefix("example.org/fixture/") + " " + t["name"]
+                          for t in receipt["tests"]}
+                self.assertEqual(actual, set(expected))
+
     def test_receipt_requires_same_case_and_revision(self):
         checks = self.run_probe('t.Run("observed", func(t *testing.T) {})')
         self.assertEqual(checks["suites"]["messaging"]["required"], self.policy.read_text().splitlines())
         identity = dict(tested="1" * 40, tree="2" * 40, base="3" * 40, run_id="17", attempt=2)
         checks.update(identity, status="pass", plan="a" * 64,
-                      phases=["plain", "source", "contracts", "data", "messaging", "product", "security", "images"])
-        package = "example.org/fixture/tests/integration"
-        for suite in ("ordinary", "race", "contract", "adoption", "data"):
-            checks["suites"][suite] = dict(packages=[package])
-            checks["tests"].append(dict(suite=suite, name="TestOther", package=package, status="pass"))
+                      phases=["plain", "source", "contracts", "data", "messaging", "security", "images"])
+        producer = runpy.run_path(str(VERIFY))
+        module = "example.org/fixture"
+        required = producer["required_tests"](module)
+        _, probes = producer["probe_suite"](module)
+        contract = producer["contract_tests"](module)
+        package = module + "/tests/integration"
+        for suite, cases in (("ordinary", required), ("race", required), ("contract", contract),
+                             ("probe", probes), ("data", {(package, "TestOther")})):
+            checks["suites"][suite] = dict(packages=sorted({pkg for pkg, _ in cases}))
+            checks["tests"].extend(dict(suite=suite, name=name, package=pkg, status="pass")
+                                   for pkg, name in sorted(cases))
         checks["suites"]["data"]["required"] = ["TestOther"]
+        (self.policy.parent / "data-tests.txt").write_text("TestOther\n")
 
         def verify(receipt):
             (self.root / "checks.json").write_text(json.dumps(receipt))
             gate["verify_checks"](*gate["read_checks"](self.root), "example.org/fixture",
-                                  {"plan.json": "sha256:" + checks["plan"]}, dict(mode="template", **identity),
-                                  sealed=True, stage="messaging")
+                                  {"plan.json": "sha256:" + checks["plan"]}, identity, root=self.root)
 
         verify(checks)
+        for suite, name in (("ordinary", "TestHTTPOperation"), ("race", "TestOneShotWorkerCase"),
+                            ("probe", "TestLocalOperationDuringPeerOutage"),
+                            ("contract", "TestFoundation/quotes/services/peerLost")):
+            kept = [case for case in checks["tests"] if (case["suite"], case["name"]) != (suite, name)]
+            self.assertEqual(len(kept), len(checks["tests"]) - 1)
+            with self.subTest(suite=suite, missing=name), self.assertRaisesRegex(
+                    ValueError, f"incomplete named {suite} checks"):
+                verify(dict(checks, tests=kept))
         for key in identity:
             with self.subTest(field=key), self.assertRaisesRegex(ValueError, "mismatched checks"):
                 verify(dict(checks, **{key: 1 if key == "attempt" else "4" * 40}))

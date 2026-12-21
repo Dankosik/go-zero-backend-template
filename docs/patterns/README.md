@@ -30,4 +30,4 @@ Priorities express design intent. P0 covers baseline reliability, P1 needs a con
 | Multi-tenancy | P2 | Isolation profile. Do reused connections, caches, events and jobs preserve tenant boundaries? |
 | Feature flags | P2 | Release policy. Is there a safe default, rollout owner, rollback and removal date? |
 
-A shop demonstration of one approach does not require every generated product to adopt it. Revisit extraction only when two callers share the same invariant and recovery semantics.
+Each product chooses the patterns it needs. Revisit extraction only when two callers share the same invariant and recovery semantics.

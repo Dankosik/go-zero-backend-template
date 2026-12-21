@@ -1,6 +1,6 @@
 # Capacity, lifecycle and diagnosis
 
-[Stage 4 guide](README.md) · [Recovery](recovery.md) · [Operator procedures](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/operations/README.md) · [ADR 006](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/decisions/006-observability.md)
+[Stage 4 guide](README.md) · [Recovery](recovery.md) · [Operator procedures](../../operations/README.md) · [ADR 006](../../decisions/006-observability.md)
 
 ## Size the promise before admitting work
 
@@ -101,7 +101,7 @@ Set `ORDERS_PRESSURE_CONFIG` to a trusted local JSON file to enable storage-awar
 | `ReserveBytes`, `MarginBytes`, `MaxWALBytes`, `WALMarginBytes` | Protect recovery space. Set separate filesystem and WAL margins to cover growth through detection, concurrent commits and intervention. Close when free space above the reserve or remaining WAL budget falls to its margin, or when observed WAL growth or disk loss reaches the corresponding limit. |
 | `CloseBacklog`, `ReopenBacklog` | Close at the first count. Keep the second lower. Resume only with new storage evidence after closure, twice the space margin, low growth, age within half the limit and an empty or demonstrably draining publication queue. Ramp up by one slot per healthy scan. Bound starts between scans and step back to one under pressure. |
 
-Run [TestMessagingPressure](../../../tests/e2e/pressure_test.go) from committed inputs with Docker, the generation tools, `nats` and `nats-server` available.
+Run [TestMessagingPressure](../../../tests/e2e/pressure_test.go) with Docker and the [Messaging prerequisites](../../../tests/messaging.md). The rehearsal builds the checked-in service code.
 
 ```sh
 PATH="$PWD/.tools/bin:$PATH" go test -tags=messaging -count=1 -v -run '^TestMessagingPressure$' ./tests/e2e
@@ -126,7 +126,7 @@ Keep the [existing call budget](https://github.com/Dankosik/go-zero-backend-temp
 
 | Command | Required resources | Readiness |
 | --- | --- | --- |
-| Solo | None | Local serving path |
+| Standalone | None | Local serving path |
 | Orders API | PostgreSQL, authorization, Catalog only on misses | Local serving schema and trusted authorization. Report degraded new writes separately |
 | Orders relay | PostgreSQL and JetStream | Running worker, usable publisher and expected stream |
 | Audit | Its database and JetStream | Serving schema, provisioned durable and progressing pull loop |
@@ -184,4 +184,4 @@ A crash after commit can lose a metric update. Inspect actual owner records, ret
 
 On the first attempt correlate HTTP → PostgreSQL → enqueue → relay → JetStream → Inbox with a validated trusted traceparent carried separately. Strip untrusted trace state and baggage. Start new bounded roots linked to prior work for retries, redelivery, redrive, fan-in and delayed jobs. Use one pipeline per signal and avoid duplicate River spans. The [observability profile](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/technology.md#observability) remains optional. Collector or dashboard availability cannot decide a commit.
 
-Set access, encryption, retention and deletion policies for job arguments and errors, saved responses, stream records, Inbox, quarantine, backups and operator output. Return classified safe errors because River persists attempt errors. Test library logs, panics, malformed inputs, unknown routes, overload, RPC and exporter outages with markers. Exclude bodies, credentials, raw keys, SQL parameters, uncontrolled subjects and raw driver errors from logs, traces, public failures and uploaded evidence. Inspect output before collection. Keep export blocked until the known 404 exposure and other signal paths pass.
+Set access, encryption, retention and deletion policies for job arguments and errors, saved responses, stream records, Inbox, quarantine, backups and operator output. Return classified safe errors because River persists attempt errors. Test library logs, panics, malformed inputs, unknown routes, overload, RPC and exporter outages with markers. Exclude bodies, credentials, raw keys, SQL parameters, uncontrolled subjects and raw driver errors from logs, traces, public failures and uploaded evidence. Inspect output before collection. Verify the [404 trace regression](qualification.md) and other signal paths through the actual telemetry pipeline before enabling export.

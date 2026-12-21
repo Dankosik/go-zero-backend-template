@@ -25,6 +25,7 @@ import (
 
 type target struct {
 	ID        string   `json:"id"`
+	Package   string   `json:"package"`
 	Kind      string   `json:"kind"`
 	Peers     []string `json:"peers"`
 	Postgres  bool     `json:"postgres"`
@@ -78,6 +79,7 @@ type group struct {
 	Starting                    bool
 	Network                     string `json:"-"`
 	storeIDs                    []string
+	sourceRoot                  string
 }
 
 func require(t *testing.T, err error) {
@@ -415,6 +417,12 @@ func interactive(ctx context.Context, t *testing.T, root string, role target, ac
 }
 
 func (g *group) load(t *testing.T, images imageSet, roles map[string]target, role target) {
+	owner, command, _ := strings.Cut(role.ID, "/")
+	root, ok := strings.CutSuffix(role.Package, "/services/"+owner+"/cmd/"+command)
+	if !ok || !filepath.IsLocal(root) {
+		t.Fatalf("%s: command package does not match the smoke target", role.ID)
+	}
+	g.sourceRoot = root
 	g.App = images.resolve(t, role)
 	if len(role.Peers) == 1 {
 		id := role.Peers[0]

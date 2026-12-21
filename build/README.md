@@ -26,11 +26,11 @@ The runtime adds one root-owned executable at `/app` with mode 0555 to Distroles
 
 ## Verification
 
-Resolve each group's output directory to its physical path before preparing the plan, Bake output and Skopeo policy. This also applies to an independent worker under a symlinked temporary directory. If Skopeo rejects that input, compare the policy scope with the physical layout path and retry in a fresh directory. Keep the default rejection and the separate scope for each group.
+Resolve the output directory to its physical path before preparing the plan, Bake output and Skopeo policy. If Skopeo rejects that input, compare its policy scope with the physical layout path and retry in a fresh directory. Keep the default rejection outside this run's image directory.
 
-Run `just verify-images` from a clean checkout on an isolated Linux amd64 runner with a local Docker socket, Docker Engine 28 or later, Buildx, Compose, curl, Skopeo and the repository security tools. Local cross-platform runs require Linux amd64 emulation, `sort -z` and `sha256sum`. They provide development feedback. Native Linux amd64 CI is required for release evidence.
+Run `just audit-tools` and `just verify-images S/C` from a clean checkout on an isolated Linux amd64 runner with a local Docker socket, Docker Engine 28 or later, Buildx, Compose, curl, Skopeo and the repository security tools. Local cross-platform runs require Linux amd64 emulation, `sort -z` and `sha256sum`. They provide development feedback. Native Linux amd64 CI is required for release evidence.
 
-The driver requires an assigned run directory and plan. It uses `contexts DEST linux/amd64 --plan FILE` to compare the saved plan with the complete current inventory. Focused checks use `--focus FILE` for an ordered subset including all declared peers. Both modes reject stale records, unknown or duplicate IDs and missing peers before Bake. On a mismatch, check the selected checkout and repeat verification with a fresh plan.
+Select one command to cover its RPC peer and database siblings using the [smoke selection](../deploy/README.md#data-commands). The driver saves this group as the run plan. Use `just verify-images` without a target for all commands. For the complete batch it uses `contexts DEST linux/amd64 --plan FILE` to compare the saved plan with the complete current inventory. PR runtime checks use `--focus FILE` for an ordered subset including all declared peers. Both saved-plan modes reject stale records, unknown or duplicate IDs and missing peers before Bake. On a mismatch, check the selected checkout and repeat verification with a fresh plan.
 
 Each run creates a private Docker bridge and an ephemeral registry published only on a random loopback port. A fresh BuildKit container uses a bridge for its build steps and writes OCI layouts directly to the host. The builder needs no registry access for export. The temporary Docker configuration contains only CLI plugin links.
 
@@ -39,20 +39,20 @@ Buildx checks the shared Dockerfile separately, then Bake emits one OCI index pe
 | File | Meaning |
 | --- | --- |
 | `context.sha256` | Input hashes relative to the curated context, before the secondary ignore file |
-| `oci/` | Complete OCI layout with reference `candidate` |
+| `oci/` | Complete OCI layout with reference `tested` |
 | `image.json` | Index digest, Linux amd64 manifest digest, config digest, root filesystem layer IDs, binary hash, revision and epoch |
 | `provenance.json` | Original in-toto statement for that executable manifest |
 | `go-version.json` | Module identity, compiler, dependencies, checksums and settings from the final executable in `go version -m -json` format |
 
 The driver pulls the executable manifest by digest and extracts `/app` and the CA bundle into a private directory as `app` and `ca.crt`. Both must be nonempty regular files. To repeat the file inspection on an extracted pair, run `go run ./dev/repo inspect "$(go list -m)" S/C DIR`. It returns the executable's Go build information and SHA-256. The security scanner reads that same executable, and the smoke checks use the same manifest.
 
-Direct builds and image inspection check the module, command package, Go toolchain version and target platform. The Linux verification target requires `CGO_ENABLED=0`, `GOAMD64=v1` and an `EM_X86_64` ELF of type `ET_EXEC` without `PT_INTERP` or `PT_DYNAMIC`. Full verification compares the extracted hash with the direct Linux build from the same run. Standalone image checks, focused checks and worker acceptance ignore any previous `out/linux` files.
+Direct builds and image inspection check the module, command package, Go toolchain version and target platform. The Linux verification target requires `CGO_ENABLED=0`, `GOAMD64=v1` and an `EM_X86_64` ELF of type `ET_EXEC` without `PT_INTERP` or `PT_DYNAMIC`. Full verification compares the extracted hash with the direct Linux build from the same run. The separate `verify-images` and PR runtime checks ignore previous `out/linux` files. For scan reports, migration inputs, matching notices and operator review see the [handoff guide](../docs/operations/release.md).
 
 The index may vary with attestation timestamps. Compare binary hashes, root filesystems, configs and executable manifests separately when checking reproducibility.
 
 ## Recovery and updates
 
-The [verification workflow](../.github/workflows/ci.yml) uses a locked Go cache mount. In the template, focused checks share a single disposable builder and protected main can export per-target layers for later PRs. A focused build may use the cache ancestor's timestamp with the actual tested revision label. Runtime-only checks load images by ID and still check the executable, CA bundle, runtime configuration and container behavior. No local image ID supplies release evidence. Full and candidate verification use fresh builders and the tested commit's timestamp without importing PR layer caches.
+The [verification workflow](../.github/workflows/ci.yml) uses a locked Go cache mount. Protected main can export per-target layers for later PRs. A focused build may use the cache ancestor's timestamp with the actual tested revision label. Runtime-only checks load images by ID and still check the executable, CA bundle, runtime configuration and container behavior. No local image ID supplies release evidence. Full and selected image verification use fresh builders and the tested commit's timestamp without importing PR layer caches.
 
 The driver removes its builder, registry, network and temporary image references on exit. A failed or interrupted run has no release status. Retry with a fresh run directory. If a local process was killed before cleanup, confirm it is gone before removing the empty `out/local/.image-lock` directory. On disposable CI runners, discard the runner after an unclean cancellation.
 

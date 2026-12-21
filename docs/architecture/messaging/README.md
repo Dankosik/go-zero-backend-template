@@ -1,8 +1,10 @@
 # Stage 4 — Messaging design and implementation guide
 
-**Design and local implementation, 20 December 2026.** See the [acceptance boundaries](ownership.md) and [qualification record](qualification.md) for current evidence. The design describes intended behavior. A service can choose durable jobs, publication, a subscription or a combination. A neighboring API must still build, test and run without storage or broker credentials. The shop is a way to challenge these promises. It stays out of product exports.
+Choose durable jobs, publication, a subscription or a combination. The [example services](../../../tests/adoption/testdata/messaging/services/) use the shared [platform packages](../../../internal/platform/) directly. Keep the shop, test identities and process controls in the fixture. A neighboring API must still build, test and run without storage or broker credentials.
 
-**First run.** Start with [the local checks](../../../tests/messaging.md). Verify [worker grants and River migrations](postgres.md), then exercise [scheduled expiry](jobs.md#draft-expiry) with the broker absent. The [process rehearsal](../../../tests/e2e/README.md) adds separate Orders, Catalog, relay, Audit and reconciliation commands. The [14-PR plan](implementation.md) gives dependencies, exit criteria and rollback for each step.
+**First run.** Start with [the local checks](../../../tests/messaging.md). Verify [worker grants and River migrations](postgres.md), then exercise [scheduled expiry](jobs.md#draft-expiry) with the broker absent. The [process rehearsal](../../../tests/e2e/README.md) adds separate Orders, Catalog, relay, Audit and reconciliation commands. The [implementation plan](implementation.md) gives dependencies and rollback points.
+
+**Promotion remains on hold.** The [acceptance boundaries](ownership.md) define the promises. The [qualification record](qualification.md) reports observations at specific revisions. See the [release decision](../../../tests/messaging-release.md) for the evidence still owed by a deployment owner.
 
 ## Reading map
 
@@ -20,12 +22,12 @@ Start with the [second design review and decision record](review.md) for what ch
 | Who finds the last missing delivery and repairs a restore? | [Quarantine, reconciliation and recovery](recovery.md) | 13, 24 |
 | How does a service introduce River into an existing database? | [PostgreSQL release and privileges](postgres.md) | 14 |
 | How much work can we accept, recover and observe? | [Operations and lifecycle](operations.md) | 16–17, 22 |
-| How does an adopter select, generate, upgrade and remove a capability? | [Product integration](product.md) | 19–21 |
+| How do I add a worker to an existing service and keep its dependencies separate? | [Source integration](product.md) | 19–21 |
 | What should an operator observe under each fault? | [Failure and recovery matrix](failures.md) | 23 |
 | Which claims can a disposable run, CI and a deployment owner establish? | [Verification and release](verification.md) | 27–29 |
 | Which decisions need approval and where can each change stop? | [Implementation plan and open questions](implementation.md) | 30–33 |
 
-Use the [roadmap](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/roadmap.md), [ownership rules](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/architecture/README.md), [technology register](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/technology.md) and [decision index](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/decisions/README.md) at the reviewed revision as the starting point. Check the current owners, code, available commands and release evidence before relying on any proposed feature. [ADR 005](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/decisions/005-delivery-profile.md) supersedes ADR 002. This proposal leaves accepted decisions and roadmap status unchanged.
+Check the current [roadmap](../../roadmap.md), [ownership rules](../README.md), [technology register](../../technology.md) and [decision index](../../decisions/README.md). [ADR 005](../../decisions/005-delivery-profile.md) supersedes ADR 002.
 
 ## One local promise at a time
 
@@ -45,7 +47,7 @@ flowchart LR
     subgraph Orders["Orders service"]
         API["orders/orders · REST"]
         Relay["orders/orders-worker · relay"]
-        Jobs["Optional local jobs"]
+        Jobs["orders/orders-jobs · local expiry"]
         subgraph OP["Orders PostgreSQL"]
             Draft[(Drafts)]
             Receipts[(Saved replies)]
@@ -81,7 +83,7 @@ flowchart LR
     Events --> Recovery
     Advisory --> Recovery
     Events --> Other[Independent subscriber]
-    Solo[Standalone API]
+    Standalone[Standalone API]
 ```
 
 A shared local PostgreSQL server may host separate databases and roles. No service imports another service's implementation, reads its tables or migrates its database. Each command has its own image, configuration and lifecycle. A service can reuse its own code across commands while keeping dependencies separate.

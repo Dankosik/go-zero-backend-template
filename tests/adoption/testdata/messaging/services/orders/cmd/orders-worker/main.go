@@ -14,7 +14,7 @@ import (
 	"example.com/backend/internal/platform/outbox"
 	"example.com/backend/internal/platform/outbox/relay"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/expiryworker"
+	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/jobregistry"
 	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/obligation"
 
 	"github.com/nats-io/nats.go"
@@ -91,10 +91,7 @@ func run(ctx context.Context, file string) (err error) {
 			return ack, barrier(ctx, "RELAY_PUBACK_FILE")
 		},
 	}
-	registry := jobs.NewRegistry()
-	jobs.Register(registry, "default", 2, &expiryworker.Worker{Pool: pool})
-	jobs.Register(registry, outbox.Queue, 2, worker)
-	err = jobs.Run(ctx, pool, registry)
+	err = jobs.Run(ctx, pool, jobregistry.Relay(worker))
 	if errors.Is(err, jobs.ErrDrainTimeout) {
 		fmt.Fprintln(os.Stderr, jobs.ErrDrainTimeout)
 		os.Exit(1)

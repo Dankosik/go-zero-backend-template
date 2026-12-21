@@ -35,9 +35,9 @@ sequenceDiagram
     C-->>A: Authoritative offer snapshot
     rect rgb(226, 242, 255)
         A->>P: BEGIN pgx.Tx
-        A->>P: Claim scoped key K
-        A->>P: Insert draft and bind result to E
-        A->>P: River InsertTx for E
+        A->>P: Insert draft under scoped key K
+        A->>P: River InsertTx for E and scheduled expiry
+        A->>P: Save reply and publication binding
         A->>P: COMMIT
         P-->>A: Success
     end
@@ -102,7 +102,7 @@ See [Orders](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/s
 
 ## HTTP outcomes for Orders
 
-Keep the existing [web.OutcomeUnknown](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/internal/platform/web/json.go#L45-L47) and [Notes handler](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/tests/adoption/testdata/notes/services/notes/internal/handler/renamenotehandler.go) contract. The other distinctions below specify the new Orders endpoint. They leave existing Notes responses intact.
+Use [web.OutcomeUnknown](../../../internal/platform/web/json.go) when a lost commit response leaves the result uncertain. The [Orders handler](../../../tests/adoption/testdata/messaging/services/orders/internal/handler/draft.go) owns the other distinctions below. Notes keeps its own response mapping.
 
 | Evidence | HTTP and problem code | Caller action |
 | --- | --- | --- |
@@ -114,7 +114,7 @@ Keep the existing [web.OutcomeUnknown](https://github.com/Dankosik/go-zero-backe
 | Dependency unavailable before acceptance | 503 `dependency_unavailable` | Retry the same intent within budget |
 | Deadline with a known absence of commit | 504 `timeout` | Retry the same intent where allowed |
 
-Follow [IETF draft 09](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-idempotency-key-header-09) for the mismatch and in-progress distinction. For this fixture use one Structured Field String containing a nonzero UUID, for example `Idempotency-Key: "30000000-0000-4000-8000-000000000001"`. UUID is a local restriction. A generic lock timeout alone cannot establish that the same intent is running. Prefer waiting for the winner within budget. The [current problem writer](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/internal/platform/web/json.go#L16-L47) maps unknown statuses to 500 and has only one generic code for 409. Add an explicit supported mapping and exercise the mounted route before claiming these outcomes.
+Follow [IETF draft 09](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-idempotency-key-header-09) for the mismatch and in-progress distinction. For this fixture use one Structured Field String containing a nonzero UUID, for example `Idempotency-Key: "30000000-0000-4000-8000-000000000001"`. UUID is a local restriction. A generic lock timeout alone cannot establish that the same intent is running. Prefer waiting for the winner within budget. The [problem writer](../../../internal/platform/web/json.go) provides separate `InProgress` and `VersionConflict` responses for the two 409 cases.
 
 ## Two replicas
 
@@ -130,11 +130,11 @@ sequenceDiagram
     P-->>B: Miss
     A->>C: Check offer
     B->>C: Check offer
-    A->>P: BEGIN and insert K
+    A->>P: BEGIN and insert draft under K
     P-->>A: Inserted
-    B->>P: BEGIN and insert K ON CONFLICT DO NOTHING
+    B->>P: BEGIN and insert draft under K ON CONFLICT DO NOTHING
     Note over B,P: Wait for A within the lock budget
-    A->>P: Draft, receipt and InsertTx E
+    A->>P: Enqueue E, schedule expiry and save receipt
     A->>P: COMMIT
     P-->>B: Zero rows inserted
     B->>P: SELECT K in a new statement
@@ -185,24 +185,23 @@ If Catalog returns price 100 at revision 7, changes to 110 at revision 8 and Ord
 | Other `app.river_*` objects | River maintenance, queues and leadership |
 | Recovery decisions | Operation identity, reason, authority, actor and outcome |
 
-A job ID can help diagnosis. Keep the event binding readable after normal job cleanup. Avoid a long-lived foreign key that blocks cleanup. Follow the [Notes adapter](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/tests/adoption/testdata/notes/services/notes/internal/repository/rename.go). This outline omits Go syntax and return plumbing.
+A job ID can help diagnosis. Keep the event binding readable after normal job cleanup. Avoid a long-lived foreign key that blocks cleanup. The outline below follows the [Orders transaction](../../../tests/adoption/testdata/messaging/services/orders/internal/repository/draft.go) and omits Go syntax and return plumbing.
 
 ```text
 begin Read Committed on one native pgx.Tx
-claim the scoped key with INSERT ... ON CONFLICT DO NOTHING
+insert the draft under the scoped key with ON CONFLICT DO NOTHING
 if loser
     select the committed receipt in the next statement
     compare intent, roll back the empty attempt, return snapshot or conflict
 if winner
-    insert the draft under the relevant domain constraints
     allocate E once and encode the event from the accepted state
     call River InsertTx on that same tx with the publication queue
-    require a newly inserted job for the promised obligation
-    finish the receipt with the saved outcome, E and optional job reference
+    schedule the expiry check on that tx
+    save the receipt with the outcome, E, binding and publication job ID
     commit and classify the outcome
 ```
 
-Check each operation, including encoding. Roll back on any pre-commit error with a fresh bounded cleanup context. No participant may finish on the pool. Check whether an enqueue-only client built with [riverpgxv5.New(nil)](https://github.com/riverqueue/river/blob/v0.51.2/riverdriver/riverpgxv5/river_pgx_v5_driver.go#L48-L65) can enforce the transaction-only path. It disables standalone insertion and startup. The business constraint elects the winner independently of River job uniqueness.
+Check each operation, including encoding. Roll back on any pre-commit error with a fresh bounded cleanup context. No participant may finish on the pool. The [enqueue client](../../../internal/platform/jobs/enqueue/client.go) uses [riverpgxv5.New(nil)](https://github.com/riverqueue/river/blob/v0.51.2/riverdriver/riverpgxv5/river_pgx_v5_driver.go#L48-L65) to disable standalone insertion and startup. The business constraint elects the winner independently of River job uniqueness.
 
 One job already stores the publication obligation. A second event table would need corresponding status, repair and cleanup rules. The [reversal conditions](README.md#alternatives-and-reversal-conditions) identify when that cost is warranted.
 

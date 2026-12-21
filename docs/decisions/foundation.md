@@ -4,7 +4,9 @@ The template maintainers own these defaults under [ADR 001](001-go-zero.md) and 
 
 ## Integration with the stack review
 
-Use standard tools for contract bindings. Run `buf lint api/proto` to reject streaming RPCs under the [unary policy](../../buf.yaml). The server rejects streams at runtime. The product owns handler registration, dependency wiring and recovery.
+The [technology register](../technology.md) records the first-release design. The [pins](../../dev/README.md) and service settings implement the local subset. Buf owns shared bindings. goctl generates HTTP routes and types and RPC dispatch. Run `buf lint api/proto` to reject streaming RPCs under the [unary policy](../../buf.yaml). The server rejects streams at runtime. Service authors own handler registration, dependency wiring, the operation, readiness and recovery.
+
+HTTP inputs include title and version metadata. OpenAPI conversion and comparison, authenticated production trust, exporters and infrastructure are separate work. The controls below describe the current local profile.
 
 ## What starts
 
@@ -14,13 +16,13 @@ Use go-zero [conf](https://github.com/zeromicro/go-zero/blob/v1.11.0/core/conf/c
 
 | Setting | Local rule |
 | --- | --- |
-| Profile | Exactly `local`. Both examples and product starters are anonymous. No secret, principal or fixed credential is installed. |
-| ListenOn, Peer.Target | Canonical `127.0.0.1:port`, port 1–65535. Give every local listener a distinct address. When a peer moves, set `Peer.Target` on each caller to its actual listener. |
+| Profile | Exactly `local`. Standalone, Quotes and Rates are anonymous. No secret, principal or fixed credential is installed. |
+| ListenOn, Peer.Target | Canonical `127.0.0.1:port`, port 1–65535. Give every local listener a distinct address. Quotes uses 8080, Rates 8081 and Standalone 8082. When a peer moves, set `Peer.Target` on each caller to its actual listener. |
 | TimeoutMillis | 100–2000 ms. Default API 1000, RPC 500. |
 | Peer.TimeoutMillis | Required for an API with a client. At least 25 ms and at most the parent timeout minus 50 ms. Default 400. Each call reserves 50 ms from the actual [remaining budget](../patterns/research/timeout-budget.md#working-backwards-from-the-deadline) too. |
 | MaxBytes | 256–1048576 inclusive. Default 4096 for the HTTP body or each uncompressed unary message in either direction. Separate HTTP and gRPC header controls. |
 | MaxConcurrent | 1–1024 admitted handlers per process, default 32. Liveness stays available. This is not a TCP connection limit. |
-| Worker | Local profile and IntervalMillis 100–60000, default 1000. One synchronous loop, disposable ticks, no listener. |
+| Ticker worker | The [image probe](../../dev/internal/probe/plan_test.go) accepts `IntervalMillis` from 100 to 60000 for a periodic worker with no listener. One-shot recovery commands have a separate lifecycle. |
 
 Supply a different file with `-f`. Startup rejects invalid profiles and limits before listening. The validated local addresses are the actual socket destinations. Loopback provides no service identity. Do not reverse-proxy the example to other machines. Before adding a protected operation provide a trusted issuer, required credentials, verified peer TLS and explicit authorization. Check authentication and operation access before reading a protected body. Test resource access separately before disclosing a result or replay.
 
@@ -56,13 +58,17 @@ The HTTP integration passes only the registered method, route template, protocol
 
 Use one logx JSON completion event per HTTP or unary handler, with status, trace and span identifiers. The RPC code describes the handler outcome. A send can still fail after that point. Disable the native HTTP dump and recovery logs and the RPC payload, duration and recovery logs. Use the supported trace handlers with only W3C TraceContext propagation. Strip external parent and state at HTTP ingress, start a fresh unsampled trace, and propagate to the peer. Keep telemetry destinations empty. No exporter, scrape endpoint or collector runs. The native [404 tracer](https://github.com/zeromicro/go-zero/blob/v1.11.0/rest/engine.go) can use raw paths. Require fresh redaction tests on recorded spans before enabling sampling or export.
 
-`GET /livez` means the process can respond. `GET /readyz` also requires admission and the dependencies of the advertised operations. Quotes requires a bounded Rates health check even though a direct local quote can still succeed. Restart the peer on the configured address. The client reconnects without restarting the API.
+`GET /livez` means the process can respond. `GET /readyz` also requires admission and the dependencies of the operations the service promises to handle. Each application chooses its own check. Use the appropriate typed RPC client for a required peer. A health check alone cannot establish that the peer implements the method or returned a valid business result.
 
-An operation that needs a peer uses the appropriate typed RPC client and decides which failures it can handle locally. A health check alone cannot establish that the peer implements the method or returned a valid business result. [Orders](../../tests/e2e/messaging_readiness_test.go) can replay a saved decision during a Catalog outage. Its readiness probe checks the actual replay columns under the serving login.
+* [Standalone](../../services/standalone/cmd/standalone/main.go) doubles values locally. It stays ready without a peer.
+* [Quotes](../../services/quotes/internal/svc/servicecontext.go) requires a bounded Rates health check for paid quotes. During a [Rates outage](../../tests/contract/foundation_test.go), readiness and paid requests return 503. A direct free quote still succeeds. The client reconnects when Rates returns on the configured address.
+* Orders can [replay a saved decision](../../tests/e2e/messaging_test.go) with Catalog down. New dependent work fails. [Readiness](../../tests/e2e/messaging_readiness_test.go) checks actual read access to the replay columns and lookup keys. A successful database ping or a valid request key alone cannot establish that capability.
+
+### Shutdown
 
 [proc](https://github.com/zeromicro/go-zero/blob/v1.11.0/core/proc/shutdown.go) owns SIGINT and SIGTERM for servers and long-running workers. Set only `WaitTime` once at startup. An early-signal race build exposed a read concurrent with writes to `WrapUpTime` in 1.11.0. At expiry proc re-sends the original signal. Another signal subscription can intercept it. A supervisor can still issue SIGKILL independently.
 
-**Servers.** Stop admission on `proc.Done()`, allow the default one-second wrap-up, then let [REST](https://github.com/zeromicro/go-zero/blob/v1.11.0/rest/internal/starter.go) or [zrpc](https://github.com/zeromicro/go-zero/blob/v1.11.0/zrpc/internal/rpcserver.go) drain within the four-second process budget. REST waits for the active handlers before returning from `StartWithOpts`. Register `defer server.Stop()` before deferring ServiceContext cleanup so clients and pools close while logx still accepts diagnostics. This also runs cleanup on a bind panic. If server creation returns an error, close the context immediately and join both errors. Parallel shutdown listeners cannot express this dependency order.
+**Servers.** Stop admission on `proc.Done()`, allow the default one-second wrap-up, then let [REST](https://github.com/zeromicro/go-zero/blob/v1.11.0/rest/internal/starter.go) or [zrpc](https://github.com/zeromicro/go-zero/blob/v1.11.0/zrpc/internal/rpcserver.go) drain within the four-second process budget. REST waits for the active handlers before returning from `StartWithOpts`. Register `defer server.Stop()` before deferring ServiceContext cleanup so clients and pools close while logx still accepts diagnostics. This also runs cleanup on a bind panic. If server creation returns an error, close the context immediately and join both errors. Parallel shutdown listeners cannot express this dependency order. Handlers must honor cancellation. There is no recovery for forced termination of transient work.
 
 The [signal handler](https://github.com/zeromicro/go-zero/blob/v1.11.0/core/proc/signals.go) registers asynchronously. A signal in the first moments of startup can precede registration. Exercise graceful shutdown after observing readiness.
 

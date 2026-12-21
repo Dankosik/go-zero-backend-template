@@ -5,11 +5,13 @@ package messaging_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 
 	"example.com/backend/internal/platform/jobs"
@@ -20,10 +22,35 @@ import (
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
+type review struct {
+	EventID string `json:"event_id"`
+}
+
+func (review) Kind() string { return "fixture_draft_review_v1" }
+
 type reviewV2 review
 
 func (reviewV2) Kind() string          { return "fixture_draft_review_v2" }
 func (reviewV2) KindAliases() []string { return []string{"fixture_draft_review_v1"} }
+
+func elect(t *testing.T, db *pgx.Conn, pool *pgxpool.Pool, r *jobs.Registry) (string, func()) {
+	t.Helper()
+	await(t, db, "SELECT NOT EXISTS(SELECT FROM app.river_leader)")
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- jobs.Run(ctx, pool, r) }()
+	stop := sync.OnceFunc(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("candidate worker stopped: %v", err)
+		}
+	})
+	t.Cleanup(stop)
+	await(t, db, "SELECT EXISTS(SELECT FROM app.river_leader WHERE expires_at>now())")
+	var id string
+	check(t, db.QueryRow(t.Context(), "SELECT leader_id FROM app.river_leader").Scan(&id))
+	return id, stop
+}
 
 func TestRetainedRiverHistory(t *testing.T) {
 	c := pgtest.Start(t)
