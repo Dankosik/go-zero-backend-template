@@ -15,7 +15,7 @@ Use the [connection constructor](pool.go) and [migration runner](../../../dev/mi
 
 ### Use an application login
 
-The [Invitations command](../../../tests/adoption/invitations/internal/app/server.go) opens the pool before listening, under one startup deadline. Keep the product's SQL with [Create and Get](../../../tests/adoption/invitations/internal/svc/postgres.go). On an empty table, check types in the catalog before accepting traffic. On readiness, test a writable primary, a real projection including filter columns, and INSERT on each field including server-derived IDs. Ping alone can succeed after a grant is withdrawn.
+The [Invitations command](../../../tests/adoption/invitations/internal/app/server.go) opens the pool before listening, under one startup deadline. Keep the product's SQL with [Create](../../../tests/adoption/invitations/internal/svc/postgres.go) and [Get](../../../tests/adoption/invitations/internal/svc/invitation.go). On an empty table, check types in the catalog before accepting traffic. On readiness, test a writable primary, a real projection including filter columns, and INSERT on each field including server-derived IDs. Ping alone can succeed after a grant is withdrawn.
 
 Grant the API only the [operations it uses](../../../tests/adoption/invitations/migrations/00002_authorization.sql). A table-level grant can still authorize a revoked column. The [release query](../../../tests/adoption/invitations/verify.sql) checks both, along with logged storage, ownership, required keys, extra unique indexes, types, nullability and constraints against empty values and zero UUIDs. Run that audit in [release mode](../../../docs/operations/release.md#postgresql-artifacts) even when no migration is pending. The application never runs DDL.
 
