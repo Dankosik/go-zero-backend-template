@@ -311,6 +311,7 @@ def classify_deep(files):
             "internal/platform/event/", "internal/platform/idempotency/", "internal/platform/inbox/",
             "internal/platform/jetstream/", "internal/platform/jobs/", "internal/platform/outbox/",
             "internal/platform/peer/", "internal/platform/testkit/mtls/",
+            "internal/platform/identity/", "internal/platform/endpoint/",
             "tests/messaging/", "tests/e2e/", "tests/resilience/", "tests/compatibility/",
             "tests/integration/jetstream/", "tests/fixtures/",
             "deploy/nats/", "api/events/",

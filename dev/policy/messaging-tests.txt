@@ -48,6 +48,8 @@ tests/adoption/invitations/internal/svc TestInvitationCaller
 tests/adoption/invitations/internal/svc TestCurrentMembership
 tests/adoption/invitations/internal/svc TestMembershipGrants
 tests/adoption/invitations/internal/svc TestMembershipRevocation/revocation_commits_first
+tests/adoption/invitations/internal/svc TestMembershipRevocation/deactivation_commits_first
+tests/adoption/invitations/internal/svc TestMembershipRevocation/read_revocation_commits_first
 tests/adoption/invitations/internal/svc TestMembershipRevocation/creation_commits_first
 tests/adoption/invitations/internal/svc TestMembershipRevocation/revocation_rolls_back
 tests/adoption/invitations/internal/svc TestMembershipRevocation/lock_wait_expires
@@ -55,6 +57,18 @@ tests/adoption/invitations/internal/svc TestAuthorizeReplay
 internal/platform/web TestAccessInHTTPCompletion
 internal/platform/web TestAccessDropsUnrecognizedValues
 internal/platform/web TestAccessWithCompletionLoggingDisabled
+tests/adoption/testdata/booking TestBooking
+tests/adoption/testdata/booking TestBookingReadiness
+tests/adoption/testdata/booking TestBookingAuthorization/Employee
+tests/adoption/testdata/booking TestBookingAuthorization/Manager
+tests/adoption/testdata/booking TestBookingAuthorization/Replay
+tests/adoption/testdata/booking TestBookingAuthorization/RoomLists
+tests/adoption/testdata/booking TestBookingAuthorization/Scope
+tests/adoption/testdata/booking TestBookingContention/Replay
+tests/adoption/testdata/booking TestBookingContention/Mismatch
+tests/adoption/testdata/booking TestBookingContention/Revocation
+tests/adoption/testdata/booking TestBookingContention/Cancellation
+tests/adoption/testdata/booking TestBookingContention/CommitCancellation
 tests/adoption/testdata/messaging/internal/drafted TestOrderDrafted
 tests/adoption/testdata/messaging/internal/drafted TestRetainedOrders
 tests/adoption/testdata/messaging/services/audit/cmd/audit-redrive TestRedriveInterruption

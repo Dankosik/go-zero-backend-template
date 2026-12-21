@@ -13,7 +13,7 @@ go test -count=1 -race ./tests/adoption/invitations/... ./internal/platform/web 
 go test -count=1 -race -p=1 -tags messaging -timeout 15m ./tests/adoption/invitations/...
 ```
 
-[Required cases](../dev/policy/messaging-tests.txt) include the database packages, the RPC example and the HTTP observations. The [Booking check](adoption/testdata/booking/README.md#exercise-the-copied-product) uses its own disposable PostgreSQL 18 database. Set `P15_DATABASE_URL` privately as directed there and run `go test -count=1 -race -v ./tests/adoption/testdata/booking`. A skipped test provides no evidence.
+[Required cases](../dev/policy/messaging-tests.txt) include the database packages, the RPC example, the HTTP observations and Booking. Run `go test -count=1 -race -tags messaging ./tests/adoption/testdata/booking` for the same disposable PostgreSQL 18 setup as CI. The [independent copy](adoption/testdata/booking/README.md#exercise-the-copied-product) uses the `auth` tag and an explicit test database. A skipped test provides no evidence.
 
 The [mounted fixture](adoption/invitations/internal/handler/authorization_test.go) uses a local TLS issuer, signed access tokens verified by the Bearer middleware, go-zero routes on loopback HTTP and real PostgreSQL transactions. Each replica has a separate HTTP server and issuer trust state. The lost-reply scenarios also use separate database pools. The quota decision and write orchestration are test inputs. A permanent create operation, a retention policy and a deployment belong to the adopting owner.
 
@@ -65,5 +65,5 @@ The checks below identify the boundary each test observes. Test names are relati
 | T05 | `TestLostInvitationReply/Commit` withholds the PostgreSQL reply after a visible commit. `/HTTP` disconnects the client after a confirmed commit. Both exercise revocation, refusal and recovery on another server. |
 | T06–T07 | `TestMembershipGrants`, `TestInvitationReadiness`. Remove each required privilege, observe ready 503 and live 200, restore readiness and reject self-promotion. |
 | S01–S05 | `TestServiceAccess` uses real local mTLS for wrong identities, method refusal, service access and Health. S03 and S02 with a verified delegated user remain open. |
-| B01–B03 | [TestBookingAuthorization](adoption/testdata/booking/authorization_test.go) checks the employee, manager and replay paths against office-owned tables. The immutable booking row records the accepted key. |
+| B01–B03 | [TestBookingAuthorization and TestBookingContention](adoption/testdata/booking/authorization_test.go) check employee and manager access, scoped keys, competing writes, cancellation and revocation. TestBookingReadiness withdraws and restores the serving role's read and locking grants. |
 | D01–D02 | `TestProtectedInvitation`, `TestQuotaFailureIsNotAnAccessSourceFailure`, `TestServiceAccess` and [web observations](../internal/platform/web/access_test.go) check final logs, local spans and disabled logging. [Export](../internal/platform/observability/README.md), production metrics, live provider behavior and deployment require separate evidence. |

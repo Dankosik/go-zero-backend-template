@@ -112,6 +112,7 @@ def parse_raw_diff(raw):
 
 def classify_changes(entries):
     selected = {"secrets"}
+    booking = False
     go_mod = False
     go_full_tests = False
     lint_all = False
@@ -123,6 +124,12 @@ def classify_changes(entries):
     for status, path in entries:
         required = set()
         is_md = path.endswith(".md")
+        if not is_md and (path.startswith((
+            "tests/adoption/testdata/booking/", "tests/fixtures/pgtest/",
+            "internal/platform/identity/", "internal/platform/web/", "internal/platform/local/",
+            "internal/platform/endpoint/", "internal/platform/postgres/", "internal/platform/idempotency/",
+        )) or path in {"go.mod", "go.sum", "dev/policy/messaging-tests.txt", "internal/probe/stores.go"}):
+            booking = True
         if is_md:
             required.add("docs")
             if status == "T" or any(b"//go:embed" in source.read_bytes()
@@ -248,6 +255,7 @@ def classify_changes(entries):
     return dict(
         checks=checks,
         flags=flags,
+        booking=booking,
         go_mod=go_mod,
         go_full_tests=go_full_tests,
         lint_all=lint_all,
@@ -407,6 +415,7 @@ def build_plan(base_arg=None, allow_dirty=False):
     if is_draft:
         selection = dict(
             checks=["secrets"],
+            booking=False,
             flags={name: (name == "secrets") for name in CHECK_ORDER},
             go_mod=False,
             go_full_tests=False,
@@ -547,6 +556,14 @@ def run_go(plan, scratch):
         print("Testing packages: " + " ".join(scope["test_pkgs"]), flush=True)
         expected = verify.required_tests(scope["module_path"], scope["test_pkgs"])
         verify.suite("race", ["-race", *scope["test_pkgs"]], expected)
+
+    if plan["booking"]:
+        ENV["REPO_SCRATCH"] = str(scratch)
+        package = "tests/adoption/testdata/booking"
+        required = {(scope["module_path"] + "/" + path, name)
+                    for path, name in (line.split() for line in verify.messaging_tests()) if path == package}
+        verify.require(required, "Missing Booking tests in the messaging inventory")
+        verify.suite("booking", ["-race", "-tags=messaging", "./" + package], required)
 
     if plan["go_mod"] and not plan["allow_dirty"]:
         report = scratch / "lockfiles"

@@ -1,3 +1,5 @@
+//go:build auth || messaging
+
 package booking_test
 
 import (
@@ -177,6 +179,7 @@ func (o office) oneReservation(t *testing.T, location string) {
 }
 
 func TestBookingAuthorization(t *testing.T) {
+	setupDatabase(t)
 	t.Run("RoomLists", func(t *testing.T) {
 		o := newOffice(t)
 		location := o.reserve(t)
@@ -270,6 +273,7 @@ func TestBookingAuthorization(t *testing.T) {
 }
 
 func TestBookingContention(t *testing.T) {
+	setupDatabase(t)
 	for _, tc := range []struct {
 		name, room string
 		status     int

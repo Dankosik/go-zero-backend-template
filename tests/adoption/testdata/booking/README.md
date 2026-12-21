@@ -13,7 +13,7 @@ Keep the client secret and session keys on the server that handles browser sessi
 ## Reserve a room
 
 The office owner enrolls an employee by adding an `office_staff` row.
-Each customer has one fixed office for the lifetime of their reservations.
+Room lists may be empty. Neither list accepts a NULL element. Each customer has one fixed office for the lifetime of their reservations.
 Deleting the staff row ends access. The example models one slot per room
 in each office. Room names are exact strings local to that office.
 
@@ -38,6 +38,8 @@ could return `422`. An allowed repeat returns the same `201` and `Location`
 without trying to occupy the slot again. If history is lost, stop retries
 and reconcile reservations and permissions before reopening writes.
 
+Use `go test -count=1 -race -tags messaging ./tests/adoption/testdata/booking` at the repository root with a local Docker socket. This starts disposable PostgreSQL through the repository fixture. Both servers check the read projection for readiness. The API also checks the privilege needed to lock staff membership. It can recover an existing booking without INSERT. Verify the INSERT grant separately before enabling new reservations.
+
 ## Copy the example
 
 Start at the repository root with the Go toolchain from `go.mod`. Use a new
@@ -56,7 +58,8 @@ app=services/reservations/internal/booking
 src=tests/adoption/testdata/booking
 mkdir -p "$product/$app/internal/handler" "$product/$platform"
 cp LICENSE go.mod go.sum "$product/"
-cp "$src"/*.go "$src/booking.api" "$src/schema.sql" "$product/$app/"
+cp "$src/booking.go" "$src/booking_test.go" "$src/database_test.go" "$src/authorization_test.go" \
+  "$src/booking.api" "$src/schema.sql" "$product/$app/"
 cp "$src/internal/handler/counthandler.go" "$src/internal/handler/reservations.go" "$product/$app/internal/handler/"
 cp -R "$src/internal/svc" "$product/$app/internal/"
 for package in endpoint idempotency local postgres web
@@ -107,12 +110,12 @@ permission to create schemas, at least three pool connections and the default
 read committed isolation level. The authorization and session tests need
 permission to create, assume and drop temporary roles. Keep those permissions
 exclusive to the test setup. Each test creates and drops its own schema.
-Without that variable the PostgreSQL tests skip.
+The `auth` tests require this variable. Omit the repository-only `cluster_test.go` from the copy.
 
 ```sh
 go build -mod=readonly ./...
 go vet -mod=readonly ./...
-go test -mod=readonly -race -count=1 -v ./...
+go test -mod=readonly -tags auth -race -count=1 -v ./...
 ```
 
 Check that `TestBooking` passed. It holds a table lock until both callbacks
@@ -123,12 +126,12 @@ provider clock through refresh, logs out, retries the old cookie and signs
 in again. The test uses a local TLS issuer and mounted handlers. Browser and
 Keycloak deployment checks are separate.
 
-Check all three cases of [TestBookingAuthorization](authorization_test.go).
+Check the room list constraints and office and customer isolation in [TestBookingAuthorization](authorization_test.go).
 `Employee` checks office isolation, scope and occupied slots. `Manager`
 withdraws read access while preserving the owner's access. `Replay`
 revokes R1 while leaving R2 available, then restores R1 and renews the
 token. The same key still recovers one reservation with INSERT revoked.
-The tests inspect committed rows from a separate pool.
+The tests inspect committed rows from a separate pool. `TestBookingContention` uses an application pool with a Repeatable Read default and verifies that the write selects Read Committed. It waits for real lock contention before commit, revocation and cancellation. `TestBookingReadiness` verifies loss and recovery of the required grants.
 
 For a real product, apply `internal/platform/identity/browser/schema.sql`,
 `internal/platform/identity/browser/attempts.sql` and the product's
