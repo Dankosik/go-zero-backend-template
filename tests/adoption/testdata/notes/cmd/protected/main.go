@@ -62,12 +62,24 @@ func main() {
 }
 
 func failure(err error) string {
+	if errors.Is(err, errConnect) {
+		return postgresReason(err)
+	}
 	if errors.Is(err, context.Canceled) {
 		return "startup_canceled"
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "startup_timeout"
 	}
+	for _, reason := range []error{errConfig, web.ErrTrust, web.ErrListen} {
+		if errors.Is(err, reason) {
+			return reason.Error()
+		}
+	}
+	return "serve_failed"
+}
+
+func postgresReason(err error) string {
 	if errors.Is(err, postgres.ErrConfig) {
 		return errConfig.Error()
 	}
@@ -81,12 +93,14 @@ func failure(err error) string {
 	if _, ok := errors.AsType[pgx.ScanArgError](err); ok {
 		return errAccess.Error()
 	}
-	for _, reason := range []error{errConfig, web.ErrTrust, web.ErrListen, errAccess, errConnect} {
-		if errors.Is(err, reason) {
-			return reason.Error()
-		}
+	return errConnect.Error()
+}
+
+func databaseFailure(ctx context.Context, err error) error {
+	if interrupted := ctx.Err(); interrupted != nil {
+		return errors.Join(interrupted, err)
 	}
-	return "serve_failed"
+	return errors.Join(errConnect, err)
 }
 
 func start() error {
@@ -106,7 +120,7 @@ func start() error {
 func run(startup context.Context, c config) error {
 	pool, err := postgres.NewPool(startup, "notes", c.Postgres)
 	if err != nil {
-		return errors.Join(errConnect, err)
+		return databaseFailure(startup, err)
 	}
 	var server *web.Server
 	defer func() {
@@ -118,7 +132,7 @@ func run(startup context.Context, c config) error {
 		}
 	}()
 	if err := pool.Ping(startup); err != nil {
-		return errors.Join(errConnect, err)
+		return databaseFailure(startup, err)
 	}
 	phase("postgres_connected")
 	read := func(ctx context.Context) (string, error) {
@@ -134,7 +148,7 @@ func run(startup context.Context, c config) error {
 		return err
 	}
 	if err := check(startup); err != nil {
-		return errors.Join(errConnect, err, startup.Err())
+		return databaseFailure(startup, err)
 	}
 	server, err = web.NewProtected(startup, "protected", c.Server, c.TLS, fixtureVerifier(c.TokenFile), func(ctx context.Context) bool { return check(ctx) == nil })
 	if err != nil {

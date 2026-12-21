@@ -824,6 +824,30 @@ func TestDenyBeforeAnnouncedBodyArrives(t *testing.T) {
 	}
 }
 
+func TestRejectedUploadReleasesConnection(t *testing.T) {
+	c := config()
+	c.TimeoutMillis = 2000
+	closed := make(chan struct{})
+	server := httptest.NewUnstartedServer(mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/denied", Handler: func(w http.ResponseWriter, _ *http.Request) { web.Problem(w, http.StatusForbidden) }}))
+	web.ConfigureServerForTest(server.Config, c.Server())
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			close(closed)
+		}
+	}
+	server.Start()
+	defer server.Close()
+	conn := connect(t, server)
+	defer conn.Close()
+	send(t, conn, "POST /denied HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\n\r\n")
+	checkReply(t, bufio.NewReader(conn), 403)
+	select {
+	case <-closed:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("server kept reading the rejected body after replying")
+	}
+}
+
 func TestHTTP2ReusesConnectionAfterUploadFailure(t *testing.T) {
 	for _, status := range []int{403, 408} {
 		t.Run(http.StatusText(status), func(t *testing.T) {

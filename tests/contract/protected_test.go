@@ -5,6 +5,7 @@ package contract_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -242,7 +243,9 @@ func TestProtectedRoutingFailures(t *testing.T) {
 				w.Code, header.Get("Allow"), header.Get("WWW-Authenticate"), status, allow, challenge)
 		}
 	}
+	entries := 0
 	s.Routes.AddRoute(rest.Route{Method: "GET", Path: "/items/:id", Handler: func(w http.ResponseWriter, _ *http.Request) {
+		entries++
 		before := checks
 		check("GET", "/missing", true, 503, "")
 		check("POST", "/items/7", true, 503, "")
@@ -275,14 +278,26 @@ func TestProtectedRoutingFailures(t *testing.T) {
 	if checks != 9 {
 		t.Errorf("got %d verifications for nine admitted requests", checks)
 	}
-	requests++
-	panicRequest := httptest.NewRequestWithContext(t.Context(), "POST", "/items/7", nil)
-	panicRequest.Header.Set("Authorization", "Bearer panic")
-	reply := httptest.NewRecorder()
-	routes.Serve(reply, panicRequest)
-	if reply.Code != 500 || reply.Result().Header.Get("Allow") != "" || !strings.Contains(reply.Body.String(), `"code":"internal"`) ||
-		strings.Contains(reply.Body.String(), marker) || strings.Contains(logs.String(), marker) || !strings.Contains(logs.String(), `"panic":true`) {
-		t.Fatalf("unexpected verifier panic response: %d", reply.Code)
+	for _, method := range []string{"GET", "POST"} {
+		requests++
+		start, spanStart := logs.Len(), len(recorder.Ended())
+		panicRequest := httptest.NewRequestWithContext(t.Context(), method, "/items/7", nil)
+		panicRequest.Header.Set("Authorization", "Bearer panic")
+		reply := httptest.NewRecorder()
+		routes.Serve(reply, panicRequest)
+		if entries != 1 || reply.Code != 500 || reply.Result().Header.Get("Allow") != "" || !strings.Contains(reply.Body.String(), `"code":"internal"`) ||
+			strings.Contains(reply.Body.String(), marker) || strings.Contains(logs.String(), marker) {
+			t.Fatalf("unexpected verifier panic response: %d", reply.Code)
+		}
+		var event struct {
+			Status     int
+			Code, Span string
+			Panic      bool
+		}
+		spans := recorder.Ended()[spanStart:]
+		if json.Unmarshal(logs.Bytes()[start:], &event) != nil || event.Status != 500 || event.Code != "internal" || !event.Panic || len(spans) != 1 || event.Span != spans[0].SpanContext().SpanID().String() {
+			t.Fatalf("missing or inconsistent panic completion for %s", method)
+		}
 	}
 	check("GET", "/missing", true, 404, "")
 	spans := recorder.Ended()

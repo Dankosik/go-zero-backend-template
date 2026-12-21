@@ -54,6 +54,18 @@ func TestStartupReleasesSession(t *testing.T) {
 	if !errors.Is(startup.Err(), context.DeadlineExceeded) || !errors.Is(err, context.DeadlineExceeded) || failure(err) != "startup_timeout" {
 		t.Fatal("startup timeout lost its cause")
 	}
+	connectionGate := cluster.Gate(t, "notes_app")
+	connectionGate.Hold()
+	limited.Postgres = connectionGate.Config
+	longer, stop := local.Startup(3 * time.Second)
+	defer stop()
+	go func() { done <- run(longer, limited) }()
+	connectionGate.Wait(t)
+	err = <-done
+	connectionGate.Drop()
+	if longer.Err() != nil || failure(err) != "postgres_unavailable" {
+		t.Fatalf("connection timeout classified as %s while startup context was %v", failure(err), longer.Err())
+	}
 	for _, want := range []error{web.ErrTrust, web.ErrListen} {
 		if want == web.ErrListen {
 			if err := os.WriteFile(c.TokenFile, []byte(`{"token":"temporary-secret-for-this-test","expires":4102444800}`), 0600); err != nil {
