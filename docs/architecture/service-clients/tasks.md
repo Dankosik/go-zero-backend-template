@@ -2,7 +2,7 @@
 
 [Design and evidence](README.md) · [P1 roadmap](../../roadmap.md#p1-create-a-protected-resource) · [Verification](../../../tests/README.md) · [Contribution rules](../../development/contributing.md)
 
-The [local verification record](../../../tests/foundation.md#named-service-clients) identifies the implementation revisions, failure and recovery observations and outstanding checks. The integration base includes P1.1 and P1.3. Temporary credentials and controlled services stay outside product builds.
+All six outcomes passed locally. The [local verification record](../../../tests/foundation.md#named-service-clients) identifies the implementation revisions, failure and recovery observations and outstanding checks. The integration base includes P1.1 and P1.3. Temporary credentials and controlled services stay outside product builds.
 
 ## Dependencies and integration choices
 
@@ -80,7 +80,7 @@ Update [plan loading](../../../dev/internal/probe/plan_test.go), [container owne
 
 **Accept when**
 
-- [ ] Exercise zero, one and two peers through the actual build, local smoke and [image verification](../../operations/release.md#select-the-scope) paths. Use a disposable product tree for the three-image group. Each process runs its intended binary and configuration. No peer key, fixture helper or tool enters the application image.
+- [x] Exercise zero, one and two peers through the actual build, local smoke and [image verification](../../operations/release.md#select-the-scope) paths. Use a disposable product tree for the three-image group. Each process runs its intended binary and configuration. No peer key, fixture helper or tool enters the application image.
 - [x] Start all peers, stop one, assert liveness, readiness and actual operation results, restart it, check recovery, then repeat for the other. Hold both controlled calls across drain. Exercise interactive up, probe and down for the stateless group and verify disposable store selection for a data-backed peer.
 - [x] Match each ID, ref, digest and configuration to the plan. Removing one peer's outage or recovery result, swapping identities or substituting a duplicate fails verification. Cover the [contract](../../../tests/compatibility/test_contracts.py) and [release](../../../tests/compatibility/test_release.py) readers.
 - [x] Interrupt startup after one peer starts. Recover only the owned group, preserving unrelated containers. Rebuild and rerun successfully. Check the existing [Messaging image fixture](../../../tests/integration/messaging_images_test.go) and single-peer [Quotes probe](../../../services/quotes/smoke/quotes/smoke_test.go) still work.
