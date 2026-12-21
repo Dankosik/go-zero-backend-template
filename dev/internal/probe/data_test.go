@@ -23,8 +23,13 @@ import (
 	"github.com/zeromicro/go-zero/core/conf"
 )
 
-func (g group) needsStores() bool {
-	return g.App.Postgres || g.App.Cache || g.Peer != nil && (g.Peer.Postgres || g.Peer.Cache)
+func (g group) needsStores() (postgres, cache bool) {
+	postgres, cache = g.App.Postgres, g.App.Cache
+	for _, p := range g.Peers {
+		postgres = postgres || p.Postgres
+		cache = cache || p.Cache
+	}
+	return postgres, cache
 }
 
 func (g *group) dependency(t *testing.T, user, entrypoint string, options []string, image string, args ...string) string {
@@ -211,7 +216,17 @@ func (g *group) valkey(t *testing.T, root string, roles []*process) {
 
 func (g *group) stores(t *testing.T, commands []group) func() {
 	t.Helper()
-	if !commands[0].needsStores() {
+	var roles []*process
+	pg, cache := false, false
+	for i := range commands {
+		needsPG, needsCache := commands[i].needsStores()
+		pg, cache = pg || needsPG, cache || needsCache
+		roles = append(roles, &commands[i].App)
+		for _, id := range commands[i].peerIDs() {
+			roles = append(roles, commands[i].Peers[id])
+		}
+	}
+	if !pg && !cache {
 		return nil
 	}
 	if !strings.HasPrefix(docker(t, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"), "unix://") {
@@ -219,18 +234,8 @@ func (g *group) stores(t *testing.T, commands []group) func() {
 	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	require(t, err)
-	var roles []*process
-	for i := range commands {
-		roles = append(roles, &commands[i].App)
-		if commands[i].Peer != nil {
-			roles = append(roles, commands[i].Peer)
-		}
-	}
-	pg, cache := false, false
 	for _, p := range roles {
 		p.Secrets = map[string]string{}
-		pg = pg || p.Postgres
-		cache = cache || p.Cache
 	}
 	var servers []string
 	image := probe.ValkeyImage
