@@ -28,12 +28,13 @@ product=$(mktemp -d)
 platform=internal/platform
 app=services/reservations/internal/booking
 src=tests/adoption/testdata/booking
-mkdir -p "$product/$app/internal/handler" "$product/$platform/local" "$product/$platform/web"
+mkdir -p "$product/$app/internal/handler" "$product/$platform/local" "$product/$platform/postgres" "$product/$platform/web"
 cp LICENSE go.mod go.sum "$product/"
 cp "$src"/*.go "$src/booking.api" "$src/schema.sql" "$product/$app/"
 cp "$src/internal/handler/counthandler.go" "$product/$app/internal/handler/"
 cp -R "$src/internal/svc" "$product/$app/internal/"
 cp "$platform"/local/*.go "$product/$platform/local/"
+cp "$platform"/postgres/*.go "$product/$platform/postgres/"
 cp "$platform"/web/*.go "$product/$platform/web/"
 cp -R "$platform/identity" "$product/$platform/"
 cd "$product"

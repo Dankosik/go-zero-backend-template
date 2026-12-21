@@ -22,9 +22,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 		reject(w, r, "logout", 401)
 		return
 	}
-	if r.ContentLength != 0 {
-		w.Header().Set("Connection", "close")
-	}
+	web.CloseUnread(w, r)
 	ctx := r.Context()
 	var refresh string
 	var revokeUnavailable bool
@@ -119,7 +117,7 @@ func (s *Server) backchannel(w http.ResponseWriter, r *http.Request) {
 		reject(w, r, "backchannel", 400)
 		return
 	}
-	id, err := s.trust.Logout(r.Context(), r.PostForm.Get("logout_token"), s.cfg.ClientID)
+	id, err := VerifyLogout(r.Context(), s.trust, r.PostForm.Get("logout_token"), s.cfg.ClientID)
 	if err == nil {
 		err = s.revokeSID(r.Context(), id)
 	}

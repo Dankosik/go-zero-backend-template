@@ -49,9 +49,3 @@ func (a Access) HasScope(scope string) bool {
 	}
 	return false
 }
-
-type Identity struct {
-	Issuer  string
-	Subject string
-	SID     string
-}

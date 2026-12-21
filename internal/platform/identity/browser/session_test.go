@@ -79,7 +79,7 @@ func (f sessionTest) login(t *testing.T, s *Server, sid string, previous []byte)
 	if err != nil {
 		t.Fatal(err)
 	}
-	id := identity.Identity{Issuer: access.Issuer, Subject: access.Subject, SID: sid}
+	id := Identity{Issuer: access.Issuer, Subject: access.Subject, SID: sid}
 	state := rand.Text()
 	if _, err := s.pool.Exec(t.Context(), `INSERT INTO identity_attempts
 		(state_hash, binding_hash, issuer, client_id, origin, signing_out, previous, verifier, nonce, claimed, expires_at)
@@ -216,5 +216,87 @@ func TestSessionTableRejectsUnrelatedRole(t *testing.T) {
 		if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT check_denied"); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestPruneSkipsLockedRowsAndDeletesInBatches(t *testing.T) {
+	f := newSessionTest(t)
+	ctx := t.Context()
+	cfg := f.pool.Config().Copy()
+	cfg.ConnConfig.RuntimeParams["lock_timeout"] = "75ms"
+	cfg.ConnConfig.RuntimeParams["statement_timeout"] = "250ms"
+	s := f.withPool(t, cfg)
+
+	live := f.login(t, s, "live", nil)
+	if _, err := f.pool.Exec(ctx, `INSERT INTO identity_sessions
+		(cookie_hash, account_id, issuer, client_id, subject, sid, key_id, sealed, idle_until, absolute_until)
+		SELECT sha256(('s' || g)::bytea), gen_random_uuid(), $1, $2, 'u', 'sid', 'v1', '\x00'::bytea,
+		       clock_timestamp()-interval '1 minute', clock_timestamp()-interval '1 minute'
+		FROM generate_series(1, 1005) g`, f.provider.Issuer, f.cfg.ClientID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(ctx, `INSERT INTO identity_attempts
+		(state_hash, binding_hash, issuer, client_id, origin, signing_out, verifier, nonce, expires_at)
+		SELECT sha256(('a' || g)::bytea), sha256(('b' || g)::bytea), $1, $2, $3, false, 'v', 'n',
+		       clock_timestamp()-interval '1 minute'
+		FROM generate_series(1, 1005) g`, f.provider.Issuer, f.cfg.ClientID, f.cfg.Origin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(ctx, `INSERT INTO identity_attempts
+		(state_hash, binding_hash, issuer, client_id, origin, signing_out, verifier, nonce, expires_at)
+		VALUES (sha256('active-attempt'::bytea), sha256('active-binding'::bytea), $1, $2, $3, false, 'v', 'n',
+		        clock_timestamp()+interval '10 minutes')`, f.provider.Issuer, f.cfg.ClientID, f.cfg.Origin); err != nil {
+		t.Fatal(err)
+	}
+
+	hold, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = hold.Rollback(ctx) }()
+	if _, err := hold.Exec(ctx, "SELECT 1 FROM identity_sessions WHERE cookie_hash=sha256('s1'::bytea) FOR UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hold.Exec(ctx, "SELECT 1 FROM identity_attempts WHERE state_hash=sha256('a1'::bytea) FOR UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.PruneSessions(ctx); err != nil {
+		t.Fatalf("PruneSessions failed with locked expired row: %v", err)
+	}
+	if err := s.PruneAttempts(ctx); err != nil {
+		t.Fatalf("PruneAttempts failed with locked expired row: %v", err)
+	}
+	var sessions, attempts int
+	if err := f.pool.QueryRow(ctx, "SELECT count(*) FROM identity_sessions").Scan(&sessions); err != nil || sessions != 2 {
+		t.Fatalf("sessions remaining = %d, want 2 (1 live + 1 locked expired) (%v)", sessions, err)
+	}
+	if err := f.pool.QueryRow(ctx, "SELECT count(*) FROM identity_attempts").Scan(&attempts); err != nil || attempts != 2 {
+		t.Fatalf("attempts remaining = %d, want 2 (1 active + 1 locked expired) (%v)", attempts, err)
+	}
+	if err := hold.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PruneSessions(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PruneAttempts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.pool.QueryRow(ctx, "SELECT count(*) FROM identity_sessions").Scan(&sessions); err != nil || sessions != 1 {
+		t.Fatalf("sessions after unlock = %d, want 1 (%v)", sessions, err)
+	}
+	if err := f.pool.QueryRow(ctx, "SELECT count(*) FROM identity_attempts").Scan(&attempts); err != nil || attempts != 1 {
+		t.Fatalf("attempts after unlock = %d, want 1 (%v)", attempts, err)
+	}
+	f.check(t, s, live, false, nil)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s.PruneSessions(canceled); !errors.Is(err, identity.ErrUnavailable) {
+		t.Fatalf("canceled PruneSessions = %v, want ErrUnavailable", err)
+	}
+	if err := s.PruneAttempts(canceled); !errors.Is(err, identity.ErrUnavailable) {
+		t.Fatalf("canceled PruneAttempts = %v, want ErrUnavailable", err)
 	}
 }

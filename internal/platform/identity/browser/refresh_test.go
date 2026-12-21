@@ -69,7 +69,7 @@ func TestRefreshSingleSenderAndLogout(t *testing.T) {
 				}
 				want = identity.ErrInvalid
 			case "backchannel":
-				id := identity.Identity{Issuer: f.provider.Issuer, Subject: "employee", SID: "device-a"}
+				id := Identity{Issuer: f.provider.Issuer, Subject: "employee", SID: "device-a"}
 				if err := b.revokeSID(ctx, id); err != nil {
 					t.Fatal(err)
 				}

@@ -36,7 +36,7 @@ Authentication failures use [application/problem+json](../web/json.go) with `sta
 | `400 invalid_request` on a return | Discard the failed attempt. Start a new flow. |
 | `401 unauthorized` | Offer sign-in. A separate Bearer API sends `WWW-Authenticate: Bearer`. Its caller must send one `Authorization: Bearer <access-token>` and omit the session cookie. |
 | `403 forbidden` | Show the refusal. Check origin, CSRF, account eligibility and scope. Avoid automatic login loops. |
-| `503 dependency_unavailable` or `503 unavailable` | Keep local state and retry a safe read later. Concurrent refresh can briefly cause this on a second replica. If the code exchange failed, start a new login after recovery. |
+| `503 dependency_unavailable` | Keep local state and retry a safe read later. Concurrent refresh can briefly cause this on a second replica. If the code exchange failed, start a new login after recovery. Server readiness and overload admission separately return `503 unavailable`. |
 
 After an uncertain write, check the operation's recovery contract. Invitations appends a row on every submission, so reconcile before resubmitting. For operations with replay, retain the original request, key and account. Recheck the account after a new login.
 
@@ -64,7 +64,7 @@ Start with the [disposable realm settings](../../../tests/authentication/keycloa
 
 ### Check issued tokens
 
-Verify actual login and refresh responses against the [separate token profiles](token.go). The protected header must contain exactly `alg=RS256`, a nonempty `kid` and the expected `typ`. Use the configured issuer's [signing keys](keys.go). Check the exact issuer, one audience, `iat` and `exp`. When present, `nbf` must allow use now and `azp` must match the client.
+Verify actual login and refresh responses against the [access token profile](token.go) and [browser OIDC token profiles](browser/oidc.go). The protected header must contain exactly `alg=RS256`, a nonempty `kid` and the expected `typ`. Use the configured issuer's [signing keys](keys.go). Check the exact issuer, one audience, `iat` and `exp`. When present, `nbf` must allow use now and `azp` must match the client.
 
 | Profile | Additional requirements |
 | --- | --- |

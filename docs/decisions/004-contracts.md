@@ -18,7 +18,7 @@ Reserve `internal/gen` Go files in the repository and Messaging fixture for Buf.
 
 Verify actual mounted behavior and old consumers independently of generated diffs. The [contract register](../technology.md#contracts-and-trust) records tools, security boundaries and evidence. A login token alone does not grant API access. Each service authorizes its own action, including replay.
 
-Use [CloudEvents attributes and the template NATS mapping](../../api/events/README.md) with UUIDv7 identities and immutable Protobuf payloads. Treat this as a versioned interoperability contract. Use jwt/v5 and keyfunc for API access, with separate go-oidc login support if a browser client needs it. Require verified mutual TLS between deployed services. Retain the current loopback-only foundation until the trust profile is implemented and tested.
+Use [CloudEvents attributes and the template NATS mapping](../../api/events/README.md) with UUIDv7 identities and immutable Protobuf payloads. Treat this as a versioned interoperability contract. Use jwt/v5 and jwkset through the shared issuer trust source for API access, with separate browser OIDC login and logout support over x/oauth2 when a browser client needs it. Require verified mutual TLS between deployed services. Retain the current loopback-only foundation until the trust profile is implemented and tested.
 
 ## Alternatives and consequences
 

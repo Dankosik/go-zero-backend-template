@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-jose/go-jose/v4"
-	"github.com/go-jose/go-jose/v4/jwt"
+	"github.com/MicahParks/jwkset"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 )
 
@@ -25,12 +25,17 @@ const Secret = "client-secret-canary"
 
 const endpoint = "/realms/test/protocol/openid-connect"
 
+type signingKey struct {
+	private *rsa.PrivateKey
+	public  jwkset.JWKMarshal
+}
+
 type Provider struct {
 	Issuer string
 	Roots  *x509.CertPool
 
 	client, audience, scope           string
-	key                               atomic.Pointer[jose.JSONWebKey]
+	key                               atomic.Pointer[signingKey]
 	clock                             atomic.Int64
 	down                              atomic.Bool
 	exchanges, refreshes, revocations atomic.Int32
@@ -72,7 +77,7 @@ func New(t testing.TB, clientID, audience, scope string) *Provider {
 
 func (p *Provider) RetireSigningKey(t testing.TB) {
 	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	private, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +85,13 @@ func (p *Provider) RetireSigningKey(t testing.TB) {
 	if p.key.Load() != nil {
 		kid = uuid.NewString()
 	}
-	p.key.Store(&jose.JSONWebKey{Key: key, KeyID: kid, Algorithm: "RS256", Use: "sig"})
+	jwk, err := jwkset.NewJWKFromKey(&private.PublicKey, jwkset.JWKOptions{
+		Metadata: jwkset.JWKMetadataOptions{KID: kid, USE: "sig", ALG: "RS256"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.key.Store(&signingKey{private: private, public: jwk.Marshal()})
 }
 
 func (p *Provider) Now() time.Time          { return time.Unix(0, p.clock.Load()) }
@@ -146,7 +157,7 @@ func (p *Provider) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == endpoint+"/certs" && r.Method == "GET" {
-		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{p.key.Load().Public()}})
+		_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{p.key.Load().public}})
 		return
 	}
 	if r.Method != "POST" || r.ParseForm() != nil {
@@ -228,7 +239,7 @@ func (p *Provider) SignLogout(t testing.TB, claims map[string]any) string {
 	return p.sign("logout+jwt", claims)
 }
 
-func (p *Provider) sign(typ jose.ContentType, overrides map[string]any) string {
+func (p *Provider) sign(typ string, overrides map[string]any) string {
 	now := p.Now()
 	claims := map[string]any{
 		"iss": p.Issuer, "aud": p.client, "sub": "employee", "sid": "device-a",
@@ -245,14 +256,12 @@ func (p *Provider) sign(typ jose.ContentType, overrides map[string]any) string {
 	maps.Copy(claims, overrides)
 	maps.DeleteFunc(claims, func(_ string, value any) bool { return value == nil })
 	key := p.key.Load()
-	opts := new(jose.SignerOptions).WithType(typ).WithHeader("kid", key.KeyID)
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key.Key}, opts)
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims(claims))
+	token.Header["typ"] = typ
+	token.Header["kid"] = key.public.KID
+	raw, err := token.SignedString(key.private)
 	if err != nil {
 		panic(err)
 	}
-	token, err := jwt.Signed(signer).Claims(claims).Serialize()
-	if err != nil {
-		panic(err)
-	}
-	return token
+	return raw
 }

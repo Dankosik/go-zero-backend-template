@@ -12,11 +12,10 @@ import (
 	"strings"
 
 	"github.com/MicahParks/jwkset"
-	"github.com/MicahParks/keyfunc/v3"
 	"github.com/golang-jwt/jwt/v5"
 )
 
-func (t *Trust) fetch() (keyfunc.Keyfunc, error) {
+func (t *Trust) fetch() (map[string]*rsa.PublicKey, error) {
 	req, err := http.NewRequestWithContext(t.ctx, http.MethodGet, t.cfg.Issuer+"/protocol/openid-connect/certs", nil)
 	if err != nil {
 		return nil, err
@@ -41,14 +40,13 @@ func (t *Trust) fetch() (keyfunc.Keyfunc, error) {
 	return signingKeys(set)
 }
 
-func signingKeys(set jwkset.JWKSMarshal) (keyfunc.Keyfunc, error) {
-	store := jwkset.NewMemoryStorage()
-	seen := map[string]bool{}
+func signingKeys(set jwkset.JWKSMarshal) (map[string]*rsa.PublicKey, error) {
+	keys := make(map[string]*rsa.PublicKey)
 	for _, entry := range set.Keys {
 		if entry.KTY != "RSA" || (entry.ALG != "" && entry.ALG != "RS256") || (entry.USE != "" && entry.USE != "sig") {
 			continue
 		}
-		if !validName(entry.KID) || seen[entry.KID] || entry.D != "" || entry.X5U != "" ||
+		if !validName(entry.KID) || keys[entry.KID] != nil || entry.D != "" || entry.X5U != "" ||
 			(entry.KEYOPS != nil && !slices.Equal(entry.KEYOPS, []jwkset.KEYOPS{"verify"})) {
 			return nil, ErrUnavailable
 		}
@@ -60,15 +58,12 @@ func signingKeys(set jwkset.JWKSMarshal) (keyfunc.Keyfunc, error) {
 		if !ok || pub.N.BitLen() < 2048 {
 			return nil, ErrUnavailable
 		}
-		if err := store.KeyWrite(context.Background(), jwk); err != nil {
-			return nil, err
-		}
-		seen[entry.KID] = true
+		keys[entry.KID] = pub
 	}
-	if len(seen) == 0 {
+	if len(keys) == 0 {
 		return nil, ErrUnavailable
 	}
-	return keyfunc.New(keyfunc.Options{Storage: store})
+	return keys, nil
 }
 
 func (t *Trust) key(ctx context.Context, token *jwt.Token, typ string) (any, error) {
@@ -81,8 +76,8 @@ func (t *Trust) key(ctx context.Context, token *jwt.Token, typ string) (any, err
 	if keys == nil {
 		return nil, refreshErr
 	}
-	key, err := keys.KeyfuncCtx(ctx)(token)
-	if err != nil {
+	key := keys[kid]
+	if key == nil {
 		if refreshErr != nil {
 			return nil, refreshErr
 		}

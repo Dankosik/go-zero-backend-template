@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -13,8 +14,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/MicahParks/keyfunc/v3"
 )
 
 var (
@@ -42,7 +41,7 @@ type Trust struct {
 
 	mu          sync.Mutex
 	pending     chan struct{}
-	keys        keyfunc.Keyfunc
+	keys        map[string]*rsa.PublicKey
 	validUntil  time.Time
 	nextAttempt time.Time
 	failed      bool
@@ -140,7 +139,7 @@ func (t *Trust) Ready(ctx context.Context) error {
 	return refreshErr
 }
 
-func (t *Trust) snapshot(ctx context.Context) (keyfunc.Keyfunc, error) {
+func (t *Trust) snapshot(ctx context.Context) (map[string]*rsa.PublicKey, error) {
 	if t == nil {
 		return nil, ErrUnavailable
 	}

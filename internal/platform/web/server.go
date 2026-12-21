@@ -96,11 +96,11 @@ func New(name string, c local.Config, ready func(context.Context) bool) (*rest.S
 	server.Use(admit(c))
 	server.AddRoutes([]rest.Route{
 		{Method: http.MethodGet, Path: "/livez", Handler: func(w http.ResponseWriter, r *http.Request) {
-			closeUnread(w, r)
+			CloseUnread(w, r)
 			w.WriteHeader(http.StatusOK)
 		}},
 		{Method: http.MethodGet, Path: "/readyz", Handler: func(w http.ResponseWriter, r *http.Request) {
-			closeUnread(w, r)
+			CloseUnread(w, r)
 			if ready != nil && !ready(r.Context()) || r.Context().Err() != nil || draining() {
 				Problem(w, http.StatusServiceUnavailable)
 				return
@@ -131,7 +131,7 @@ func Options(c local.Config) rest.StartOption {
 	}
 }
 
-func closeUnread(w http.ResponseWriter, r *http.Request) {
+func CloseUnread(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength != 0 {
 		w.Header().Set("Connection", "close")
 	}
@@ -139,7 +139,7 @@ func closeUnread(w http.ResponseWriter, r *http.Request) {
 
 func failure(status int) http.HandlerFunc {
 	return observe(func(w http.ResponseWriter, r *http.Request) {
-		closeUnread(w, r)
+		CloseUnread(w, r)
 		Problem(w, status)
 	})
 }
@@ -210,7 +210,7 @@ func observe(next http.HandlerFunc) http.HandlerFunc {
 			if rw.status == 0 {
 				if panicked || interrupted != nil {
 					clear(w.Header())
-					closeUnread(rw, r)
+					CloseUnread(rw, r)
 					Problem(rw, http.StatusInternalServerError)
 				} else {
 					rw.WriteHeader(http.StatusOK)

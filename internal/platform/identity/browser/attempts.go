@@ -111,8 +111,20 @@ func (s *Server) PruneAttempts(ctx context.Context) error {
 	if s == nil || s.pool == nil {
 		return identity.ErrUnavailable
 	}
-	if _, err := s.pool.Exec(ctx, "DELETE FROM identity_attempts WHERE expires_at<=clock_timestamp()"); err != nil {
-		return identity.ErrUnavailable
+	for {
+		tag, err := s.pool.Exec(ctx, `WITH batch AS (
+				SELECT state_hash FROM identity_attempts
+				WHERE expires_at<=clock_timestamp()
+				LIMIT $1
+				FOR UPDATE SKIP LOCKED
+			)
+			DELETE FROM identity_attempts USING batch
+			WHERE identity_attempts.state_hash=batch.state_hash`, pruneBatch)
+		if err != nil {
+			return identity.ErrUnavailable
+		}
+		if tag.RowsAffected() < pruneBatch {
+			return nil
+		}
 	}
-	return nil
 }

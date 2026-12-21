@@ -138,7 +138,7 @@ func (s *Server) verifyRefresh(ctx context.Context, row session, pair tokens, to
 	}
 	if extra := token.Extra("id_token"); extra != nil {
 		raw, _ := extra.(string)
-		id, err := s.trust.ID(ctx, raw, row.ClientID, pair.Nonce, token.AccessToken, true)
+		id, err := VerifyID(ctx, s.trust, raw, row.ClientID, pair.Nonce, token.AccessToken, true)
 		if err != nil {
 			return tokens{}, identity.Access{}, err
 		}

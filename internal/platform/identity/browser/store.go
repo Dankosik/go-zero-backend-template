@@ -11,7 +11,10 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/internal/platform/identity"
+	"example.com/backend/internal/platform/postgres"
 )
+
+const pruneBatch = 1000
 
 const sessionFields = `account_id, subject, sid, key_id, version, sealed, refreshing_until IS NOT NULL`
 
@@ -31,13 +34,7 @@ func sidLock(issuer, clientID, sid string) int64 {
 	return int64(binary.BigEndian.Uint64(sum[:8]))
 }
 
-func (s *Server) rollback(tx pgx.Tx) {
-	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.RefreshTimeout)
-	defer cancel()
-	_ = tx.Rollback(ctx)
-}
-
-func (s *Server) create(ctx context.Context, a attempt, account uuid.UUID, id identity.Identity, access identity.Access, rawAccess, refresh string) (string, error) {
+func (s *Server) create(ctx context.Context, a attempt, account uuid.UUID, id Identity, access identity.Access, rawAccess, refresh string) (string, error) {
 	cookie := rand.Text()
 	row := s.session(cookie)
 	row.Account, row.Subject, row.SID = account, id.Subject, id.SID
@@ -52,7 +49,7 @@ func (s *Server) create(ctx context.Context, a attempt, account uuid.UUID, id id
 	if err != nil {
 		return "", identity.ErrUnavailable
 	}
-	defer s.rollback(tx)
+	defer func() { _ = postgres.Rollback(ctx, tx) }()
 	if len(a.previous) > 0 {
 		k1, k2 := prevLock(row.Issuer, row.ClientID, a.previous)
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, k1, k2); err != nil {
@@ -126,12 +123,12 @@ func (s *Server) revoke(ctx context.Context, cookie string) (string, bool, error
 	return pair.Refresh, false, nil
 }
 
-func (s *Server) revokeSID(ctx context.Context, id identity.Identity) error {
+func (s *Server) revokeSID(ctx context.Context, id Identity) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return identity.ErrUnavailable
 	}
-	defer s.rollback(tx)
+	defer func() { _ = postgres.Rollback(ctx, tx) }()
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, sidLock(id.Issuer, s.cfg.ClientID, id.SID)); err != nil {
 		return identity.ErrUnavailable
 	}
@@ -158,9 +155,20 @@ func (s *Server) PruneSessions(ctx context.Context) error {
 	if s == nil || s.pool == nil {
 		return identity.ErrUnavailable
 	}
-	_, err := s.pool.Exec(ctx, `DELETE FROM identity_sessions WHERE NOT (`+activeSession+`)`)
-	if err != nil {
-		return identity.ErrUnavailable
+	for {
+		tag, err := s.pool.Exec(ctx, `WITH batch AS (
+				SELECT cookie_hash FROM identity_sessions
+				WHERE NOT (`+activeSession+`)
+				LIMIT $1
+				FOR UPDATE SKIP LOCKED
+			)
+			DELETE FROM identity_sessions USING batch
+			WHERE identity_sessions.cookie_hash=batch.cookie_hash`, pruneBatch)
+		if err != nil {
+			return identity.ErrUnavailable
+		}
+		if tag.RowsAffected() < pruneBatch {
+			return nil
+		}
 	}
-	return nil
 }

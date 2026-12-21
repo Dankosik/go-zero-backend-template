@@ -167,16 +167,16 @@ func TestKeyRotationReplacesAllWarmProfiles(t *testing.T) {
 		t.Helper()
 		ctx := t.Context()
 		access, accessErr := trust.Access(ctx, k.sign(t, "at+jwt", s.claims("at+jwt")), identity.Profile{ClientID: "web", Audience: "api"})
-		id, idErr := trust.ID(ctx, k.sign(t, "JWT", s.claims("JWT")), "web", "nonce", "access", false)
-		refresh, refreshErr := trust.ID(ctx, k.sign(t, "JWT", s.claims("JWT")), "web", "nonce", "access", true)
-		logout, logoutErr := trust.Logout(ctx, k.sign(t, "logout+jwt", s.claims("logout+jwt")), "web")
-		for name, err := range map[string]error{"access": accessErr, "id": idErr, "refresh": refreshErr, "logout": logoutErr} {
+		idClaims, idErr := trust.Verify(ctx, k.sign(t, "JWT", s.claims("JWT")), "JWT", "web")
+		logoutClaims, logoutErr := trust.Verify(ctx, k.sign(t, "logout+jwt", s.claims("logout+jwt")), "logout+jwt", "web")
+		for name, err := range map[string]error{"access": accessErr, "id": idErr, "logout": logoutErr} {
 			if !errors.Is(err, want) {
 				t.Fatalf("%s %s = %v, want %v", name, k.public.KID, err, want)
 			}
 		}
-		if want == nil && (id != refresh || id != logout || id.Subject != access.Subject || id.SID != access.SID ||
-			id.Issuer != s.cfg.Issuer || !access.HasScope("read") || access.HasScope("rea")) {
+		if want == nil && (idClaims["sub"] != access.Subject || idClaims["sid"] != access.SID ||
+			logoutClaims["sid"] != access.SID || idClaims["iss"] != s.cfg.Issuer ||
+			!access.HasScope("read") || access.HasScope("rea")) {
 			t.Fatal("profiles disagree on verified identity or scope")
 		}
 	}
@@ -203,9 +203,9 @@ func TestKeyOutageHasBoundedTrustAndColdRecovery(t *testing.T) {
 	raw := k.sign(t, "JWT", s.claims("JWT"))
 	check := func(want error) {
 		t.Helper()
-		_, err := trust.ID(t.Context(), raw, "web", "nonce", "access", false)
+		_, err := trust.Verify(t.Context(), raw, "JWT", "web")
 		if !errors.Is(err, want) {
-			t.Fatalf("ID = %v, want %v", err, want)
+			t.Fatalf("Verify = %v, want %v", err, want)
 		}
 	}
 	if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
@@ -221,14 +221,14 @@ func TestKeyOutageHasBoundedTrustAndColdRecovery(t *testing.T) {
 	unknown := k
 	unknown.public.KID = "unknown"
 	missing := unknown.sign(t, "JWT", s.claims("JWT"))
-	if _, err := trust.ID(t.Context(), missing, "web", "nonce", "access", false); !errors.Is(err, identity.ErrRefreshLimited) {
+	if _, err := trust.Verify(t.Context(), missing, "JWT", "web"); !errors.Is(err, identity.ErrRefreshLimited) {
 		t.Fatalf("unconfirmed absence = %v", err)
 	}
 	s.handle(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("{")) })
 	s.clock.Add(59)
 	check(nil)
 	s.clock.Add(1)
-	if _, err := trust.ID(t.Context(), missing, "web", "nonce", "access", false); err != identity.ErrUnavailable {
+	if _, err := trust.Verify(t.Context(), missing, "JWT", "web"); err != identity.ErrUnavailable {
 		t.Fatalf("failed refresh = %v", err)
 	}
 	check(identity.ErrRefreshLimited)
@@ -238,7 +238,7 @@ func TestKeyOutageHasBoundedTrustAndColdRecovery(t *testing.T) {
 	s.publish(k.public)
 	s.clock.Add(60)
 	check(nil)
-	if _, err := trust.ID(t.Context(), missing, "web", "nonce", "access", false); !errors.Is(err, identity.ErrInvalid) {
+	if _, err := trust.Verify(t.Context(), missing, "JWT", "web"); !errors.Is(err, identity.ErrInvalid) {
 		t.Fatalf("confirmed absence = %v", err)
 	}
 }
@@ -348,7 +348,7 @@ func TestConcurrentMissesShareOneBoundedFetch(t *testing.T) {
 	defer cancel()
 	first := make(chan error, 1)
 	go func() {
-		_, err := trust.ID(ctx, token, "web", "nonce", "access", false)
+		_, err := trust.Verify(ctx, token, "JWT", "web")
 		first <- err
 	}()
 	select {
@@ -360,7 +360,7 @@ func TestConcurrentMissesShareOneBoundedFetch(t *testing.T) {
 	results := make(chan error, n)
 	for range n {
 		go func() {
-			_, err := trust.ID(t.Context(), token, "web", "nonce", "access", false)
+			_, err := trust.Verify(t.Context(), token, "JWT", "web")
 			results <- err
 		}()
 	}
@@ -453,11 +453,8 @@ func TestZeroTrustFailsClosed(t *testing.T) {
 			if _, err := tc.trust.Access(t.Context(), "a.b.c", profile); !errors.Is(err, identity.ErrUnavailable) {
 				t.Fatalf("Access() = %v, want ErrUnavailable", err)
 			}
-			if _, err := tc.trust.ID(t.Context(), "a.b.c", "web", "nonce", "access", false); !errors.Is(err, identity.ErrUnavailable) {
-				t.Fatalf("ID() = %v, want ErrUnavailable", err)
-			}
-			if _, err := tc.trust.Logout(t.Context(), "a.b.c", "web"); !errors.Is(err, identity.ErrUnavailable) {
-				t.Fatalf("Logout() = %v, want ErrUnavailable", err)
+			if _, err := tc.trust.Verify(t.Context(), "a.b.c", "JWT", "web"); !errors.Is(err, identity.ErrUnavailable) {
+				t.Fatalf("Verify() = %v, want ErrUnavailable", err)
 			}
 		})
 	}

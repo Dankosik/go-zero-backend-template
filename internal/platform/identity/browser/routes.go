@@ -172,9 +172,7 @@ func status(err error, invalid int) int {
 }
 
 func reject(w http.ResponseWriter, r *http.Request, action string, code int) {
-	if r.ContentLength != 0 {
-		w.Header().Set("Connection", "close")
-	}
+	web.CloseUnread(w, r)
 	if code == http.StatusServiceUnavailable {
 		record(r.Context(), action, "unavailable")
 		web.DependencyUnavailable(w)

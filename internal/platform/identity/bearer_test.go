@@ -115,7 +115,7 @@ func mountBearer(t *testing.T, trust *identity.Trust, audience string) *bearerAP
 	return api
 }
 
-func checkBearerProblem(t *testing.T, resp *http.Response, want int) {
+func checkBearerProblem(t *testing.T, resp *http.Response, want int, wantCode string) {
 	t.Helper()
 	defer resp.Body.Close()
 	var problem struct {
@@ -125,12 +125,19 @@ func checkBearerProblem(t *testing.T, resp *http.Response, want int) {
 	}
 	codes := map[int]string{
 		400: "invalid_request", 401: "unauthorized", 403: "forbidden",
-		404: "not_found", 405: "method_not_allowed", 503: "unavailable",
+		404: "not_found", 405: "method_not_allowed", 503: "dependency_unavailable",
+	}
+	if wantCode == "" {
+		wantCode = codes[want]
+	}
+	wantTitle := http.StatusText(want)
+	if wantCode == "dependency_unavailable" {
+		wantTitle = "A dependency is unavailable"
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil || json.Unmarshal(body, &problem) != nil || resp.StatusCode != want || problem.Status != want ||
-		problem.Code != codes[want] || problem.Title != http.StatusText(want) || resp.Header.Get("Content-Type") != "application/problem+json" {
-		t.Fatalf("got %d, want problem %d %s", resp.StatusCode, want, codes[want])
+		problem.Code != wantCode || problem.Title != wantTitle || resp.Header.Get("Content-Type") != "application/problem+json" {
+		t.Fatalf("got %d %q %q, want problem %d %q %q", resp.StatusCode, problem.Code, problem.Title, want, wantCode, wantTitle)
 	}
 	if (resp.Header.Get("WWW-Authenticate") == "Bearer") != (want == 401) {
 		t.Fatalf("unexpected challenge for status %d", want)
@@ -159,7 +166,11 @@ func (api *bearerAPI) request(t *testing.T, want int, method, path, body string,
 		t.Fatal(err)
 	}
 	if want >= 400 {
-		checkBearerProblem(t, resp, want)
+		wantCode := ""
+		if want == 503 && path == "/readyz" {
+			wantCode = "unavailable"
+		}
+		checkBearerProblem(t, resp, want, wantCode)
 		if want != 400 && api.calls.Load() != before {
 			t.Fatal("rejected request reached the operation")
 		}
@@ -294,11 +305,35 @@ func (api *bearerAPI) withholdBody(t *testing.T, status int, authorization strin
 			if err != nil {
 				t.Fatal(err)
 			}
-			checkBearerProblem(t, resp, status)
+			checkBearerProblem(t, resp, status, "")
 			if !resp.Close || api.calls.Load() != before {
 				t.Fatal("did not reject before body handling and close the connection")
 			}
 		})
+	}
+}
+
+func (api *bearerAPI) getKeepAlive503(t *testing.T, authorization string) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", api.server.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	request := "GET /new HTTP/1.1\r\nHost: local\r\nAuthorization: " + authorization + "\r\n\r\n"
+	if _, err := io.WriteString(conn, request); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkBearerProblem(t, resp, http.StatusServiceUnavailable, "dependency_unavailable")
+	if resp.Close {
+		t.Fatal("bodyless GET 503 forced Connection: close")
 	}
 }
 
@@ -330,6 +365,7 @@ func TestBearerTrustFailuresAndRecovery(t *testing.T) {
 	api.post(t, 503, unrecognized)
 	issuer.clock.Add(60)
 	api.withholdBody(t, 503, valid)
+	api.getKeepAlive503(t, valid)
 	api.request(t, 503, "GET", "/readyz", "", nil)
 	api.request(t, 200, "GET", "/livez", "", nil)
 	issuer.publish(issuer.key.public)

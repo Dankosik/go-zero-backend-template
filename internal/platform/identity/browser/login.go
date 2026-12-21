@@ -65,7 +65,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		reject(w, r, "exchange", 400)
 		return
 	}
-	id, err := s.trust.ID(ctx, idToken, s.cfg.ClientID, a.nonce, token.AccessToken, false)
+	id, err := VerifyID(ctx, s.trust, idToken, s.cfg.ClientID, a.nonce, token.AccessToken, false)
 	if err != nil {
 		reject(w, r, "id_token", status(err, 400))
 		return

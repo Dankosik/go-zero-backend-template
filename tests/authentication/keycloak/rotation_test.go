@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"example.com/backend/internal/platform/identity"
+	"example.com/backend/internal/platform/identity/browser"
 )
 
 func (k *realm) rotation(t *testing.T, run chrome, apps []replica, first *pair, logout string, expires time.Time) {
@@ -28,8 +29,8 @@ func (k *realm) rotation(t *testing.T, run chrome, apps []replica, first *pair, 
 	nonce := *k.nonce.Load()
 	known := func(app replica, want error) {
 		t.Helper()
-		_, idErr := app.trust.ID(t.Context(), first.ID, clientA, nonce, first.Access, false)
-		_, logoutErr := app.trust.Logout(t.Context(), logout, clientA)
+		_, idErr := browser.VerifyID(t.Context(), app.trust, first.ID, clientA, nonce, first.Access, false)
+		_, logoutErr := browser.VerifyLogout(t.Context(), app.trust, logout, clientA)
 		if !errors.Is(idErr, want) || !errors.Is(logoutErr, want) {
 			t.Fatalf("unexpected ID or logout trust after rotation (want %v)", want)
 		}
