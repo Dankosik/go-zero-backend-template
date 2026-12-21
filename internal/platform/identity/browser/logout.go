@@ -74,7 +74,7 @@ func (s *Server) revokeRefresh(ctx context.Context, refresh string) {
 		record(ctx, "revocation", "unavailable")
 		return
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		record(ctx, "revocation", "unavailable")
 		return

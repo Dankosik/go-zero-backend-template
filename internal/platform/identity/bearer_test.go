@@ -343,7 +343,11 @@ func TestBearerTelemetry(t *testing.T) {
 	api := mountBearer(t, issuer.trust(t), "a")
 	recorder := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	defer provider.Shutdown(t.Context())
+	defer func() {
+		if err := provider.Shutdown(t.Context()); err != nil {
+			t.Error(err)
+		}
+	}()
 	defer otel.SetTracerProvider(otel.GetTracerProvider())
 	otel.SetTracerProvider(provider)
 	logs := logtest.NewCollector(t)
