@@ -45,6 +45,11 @@ tests/adoption/invitations/internal/rpc TestServiceAccess/gateway
 tests/adoption/invitations/internal/rpc TestServiceAccess/worker
 tests/adoption/invitations/internal/rpc TestServiceAccess/loggingDisabled
 tests/adoption/invitations/internal/svc TestInvitationCaller
+tests/adoption/invitations/internal/svc TestInvitationHistory/release
+tests/adoption/invitations/internal/svc TestInvitationHistory/authorization
+tests/adoption/invitations/internal/app TestInvitationHTTPS
+tests/adoption/invitations/testdata/jobs/worker TestInvitationDispatch
+tests/adoption/invitations/testdata/events TestInvitationDelivery
 tests/adoption/invitations/internal/svc TestCurrentMembership
 tests/adoption/invitations/internal/svc TestMembershipGrants
 tests/adoption/invitations/internal/svc TestMembershipRevocation/revocation_commits_first
