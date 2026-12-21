@@ -4,6 +4,44 @@
 
 Use the [backend handoff and recovery guide](release.md) for service images and migration packages. Follow the [local cleanup procedure](../../deploy/README.md#recovery) after interrupted runs. The local profile implements the data checks below. Production dashboards, delivery and restoration measurements depend on the deployment environment.
 
+## Protected service runtime
+
+[Runtime decisions](../decisions/foundation.md#protected-transports) · [Verification](../../tests/foundation.md#protected-runtime) · [Image handoff](release.md#identify-what-ran)
+
+**Select the executable first.** Standalone, Quotes and Rates remain anonymous on `127.0.0.1`. Never publish them through a proxy. The [protected Notes command](../../tests/adoption/testdata/notes/cmd/protected/main.go) is a disposable integration fixture. It reads one note under a short-lived test credential. Use its TLS, admission and shutdown code with the product's own verifier, authorization, schema and operation checks. A local profile cannot enable network exposure. The fixture cannot select plaintext or local mode.
+
+### Inputs and ownership
+
+The [container check](../../tests/integration/protected_test.go) builds the executable for the Docker engine architecture. It runs `/app -f /config/service.yaml` as 65532:65532 on a read-only filesystem. Grant that identity read access to these files only. The test publishes one random host loopback port to exercise a second network namespace. The dedicated bridge permits outbound traffic. A deployment owner must separately restrict network access.
+
+| Input in the tested YAML | Operating meaning |
+| --- | --- |
+| `ListenOn: 0.0.0.0:8443`, `TLS.CertFile: /config/server.crt`, `TLS.KeyFile: /config/server.key` | HTTPS, HTTP/1.1 and TLS 1.3. Clients verify the server name or IP SAN against their approved root. An IPv6 listener uses brackets. |
+| `TimeoutMillis: 1000`, `MaxConcurrent: 4`, `MaxBytes: 4096`, `ShutdownWaitMillis: 4000` | Per-handler deadline, shared admission slots, body limit for decoders and total time from signal. `GET /v1/note` accepts no body. |
+| `TokenFile: /config/token` | Test-only JSON contains a bearer token generated with `crypto/rand.Text()` and `expires` in Unix seconds. Replace the file atomically. Missing or expired trust blocks startup or withdraws readiness. No production issuer, background refresh or login is installed. |
+| `Postgres.Address: postgres.test:5432`, `Database: notes`, `User: notes_app`, `MaxConns: 4` | One pool, up to four sessions per process. The TLS DNS name must match the configured host. Check [connection limits and grants](../../internal/platform/postgres/README.md) with old and new processes active together. |
+| `Postgres.PasswordFile: /config/password`, `Postgres.CAFile: /config/postgres.crt` | SCRAM password and explicit database CA. Clear ambient `PG*` variables. Provision and [migrate](release.md#postgresql-artifacts) separately with `notes_migrator`. The API receives no migration secret. |
+
+Use regular files on responsive read-only mounts. The three-second startup deadline covers database acquisition, first query and the handoff to serving. File reads require a working filesystem. The API performs no DDL. It scans the same scoped title as the operation, accepting a missing row. A verified caller gets the stored title or 404. The other Notes fixture exercises transactional edits and optional Valkey. Orders exercises replay. Neither fixture's business rules belong in the shared runtime.
+
+### Probes, failures and recovery
+
+Check `GET /livez` and `GET /readyz` over the same HTTPS socket without a user credential. Liveness reports process availability. Readiness shares admission, has at most 250 ms and checks current verification material and the authoritative read. A malformed caller credential returns 401 without changing readiness. Unavailable trust or database access gives 503 on the affected operation. Test a real authorized request after recovery. Keep cache and collector availability outside this routing promise.
+
+| Observation | Operator action |
+| --- | --- |
+| Nonzero startup exit with `configuration_invalid`, `trust_unavailable` or `listen_failed` | Keep the previous instance serving. Check file spelling, permissions, credential lifetime, certificate pair and port ownership. Inspect the approved inputs outside logs. |
+| `postgres_unavailable`, `postgres_trust_failed` or `postgres_access_failed` | Check reachability, then CA and SAN, then role, grants and actual projection with a fresh connection. Do not grant DDL. |
+| `startup_canceled` or `startup_timeout` | Check supervisor events and dependency latency. Confirm closed sessions before admitting a replacement. |
+| `http_transport_error` | Inspect client protocol and trust from a controlled client. Native HTTP logs suppress addresses and driver details. The stock zrpc start path still emits raw bind failures. Protect its logs and requalify before exposing an RPC command. |
+| `stopping` followed by `users_done`, `postgres_closed`, `logger_closing` and exit 0 | Check the last response and durable outcome independently. A forced exit can omit any final message. Correlate supervisor status, last completed phase, process revision and image identity. |
+
+**Size shutdown from the last admission.** Allow the operation plus 500 ms for writing, 500 ms for drain polling and one second for cleanup. The default one-second wrap-up overlaps active requests. Require `ShutdownWaitMillis >= TimeoutMillis + 2000`. Header reads stay at one second. A peer cap starts at 25 ms and reserves at least 50 ms for the caller. Infrastructure adds its own withdrawal time and safety margin to the external grace period. Recheck slow clients and actual pool cleanup on the target platform.
+
+On TERM or INT withdraw new work, including requests on open connections. While reachable, liveness stays 200 and readiness and new operations return 503. After listener closure a transport failure is expected. Join handlers before closing dependencies. Reconcile an unknown commit under the original authorized scope, intent and key on the primary. Never infer rollback from a lost reply.
+
+**Rotate by replacement.** Establish overlapping roots where needed. Mount the new pair, expected names and role-specific credentials on a candidate. Verify an independent handshake and fresh database session under each login, plus an actual operation. For the optional unary pair, check both approved workload DNS SANs and a typed call. Withdraw the old instance before revoking old access. Established sessions can outlive a credential. Keep the prior digest on failure only while its current trust and persisted state remain compatible. Otherwise pause affected writes and [repair forward](release.md#rollback-and-repair). Infrastructure owns DNS, issuance, mounts, probes, monitoring, rollout, rollback approval and external grace periods.
+
 ## Database and cache incidents
 
 For a delivery incident, [inspect the surviving publisher and subscriber evidence](../architecture/messaging/recovery.md) before retrying. Follow the [independent restore procedure](restore.md) if any store has moved back in time.

@@ -16,6 +16,8 @@ The backend deliverable includes the server code, client contract, buildable ima
 
 Try local REST, the Quotes → Rates RPC pair, [data checks](tests/data.md) with PostgreSQL and optional Valkey, or the [Messaging rehearsals](tests/messaging.md) with River and JetStream. Keep anonymous operations on an isolated development machine. See [current capabilities and gaps](docs/roadmap.md#current-state) before relying on an integration.
 
+For HTTPS, verified PostgreSQL connections and optional mutual TLS, see the [protected runtime exercise](tests/foundation.md#protected-runtime) and [operator inputs](docs/operations/README.md#protected-service-runtime). Its test credentials stay in disposable fixtures.
+
 ## First request
 
 Use Go 1.27.5 from the repository root. The first build downloads Go modules. Generated code is committed.

@@ -6,6 +6,8 @@ An agent assembles the backend with ordinary Go code and [product-owned source](
 
 ## Implemented local path
 
+The [protected Notes fixture](../../tests/adoption/testdata/notes/cmd/protected/main.go) and Standalone share the HTTP router, admission rules, header bounds and drain. The command chooses trust in Go. Only the fixture supplies HTTPS, a test verifier and an authoritative database check. See the [runtime decision](../decisions/foundation.md#protected-transports) and [operating contract](../operations/README.md#protected-service-runtime).
+
 For durable delivery, follow the [Messaging guide](messaging/README.md) and [acceptance boundaries](messaging/ownership.md). Check the [qualification evidence](messaging/qualification.md) before relying on a particular guarantee.
 
 The [standalone API](../../services/standalone/cmd/standalone/main.go) requires only its own YAML configuration. [Quotes](../../services/quotes/cmd/quotes/main.go) and [Rates](../../services/rates/cmd/rates/main.go) run as different processes. Both API commands mount generated routes on go-zero REST. Rates registers the generated unary server on zrpc. Selecting a peer adds a typed client. Each API owns the [readiness checks](../decisions/foundation.md#signals-and-recovery) for the operations it serves.

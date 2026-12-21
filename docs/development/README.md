@@ -30,6 +30,7 @@ cp "$svc/internal/handler/doublehandler.go" "$svc/internal/handler/operation_tes
 cd "$product"
 go mod init example.org/measure
 go mod edit -require=github.com/zeromicro/go-zero@v1.11.0 \
+  -require=golang.org/x/net@v0.65.0 \
   -require=go.opentelemetry.io/otel@v1.48.0 -require=go.opentelemetry.io/otel/sdk@v1.48.0
 ```
 
@@ -57,7 +58,10 @@ mkdir -p "$dst/types"
 cp "$stage/$dst/handler/routes.go" "$dst/handler/"
 cp "$stage/$dst/types/types.go" "$dst/types/"
 go mod tidy
+go mod verify
 ```
+
+The [independent copy](../../tests/foundation.md#protected-runtime) needed the starter's `x/net` version to pass the source vulnerability check. Verify the product's own resolved graph with `go list -m all` and `govulncheck ./...` after changing dependencies.
 
 Keep `go.mod`, `go.sum` and both generated files. Check `go list -deps ./services/standalone/cmd/standalone` for the packages the command uses. A transitive gRPC dependency does not require a running peer. Standalone needs no store or broker. Omit test identities, credentials, policy exceptions and local module replacements. Other developers need only the product files, Go and access to module dependencies to build and run it.
 

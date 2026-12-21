@@ -84,11 +84,11 @@ The [original checklist](https://github.com/Dankosik/go-zero-backend-template/bl
 
 Use **Invitations** as a small example of a protected write and read. The product owns account models, membership, invitation validity and business permissions.
 
-Start P1.1, P1.3 and P1.5 together. Use those decisions in P1.2, P1.4 and P1.6. P1.7 needs the transaction boundary, transport contract and access policy. Include diagnostics from the beginning and check the whole path in P1.8.
+P1.1 has a [locally exercised runtime](../tests/foundation.md#protected-runtime) and [operating contract](operations/README.md#protected-service-runtime). The protected fixture uses disposable credentials and the existing Notes schema. Continue with HTTP and sign-in contracts alongside product data work. P1.7 needs the transaction boundary, transport contract and access policy.
 
 | Task | Technical work | Acceptance |
 | --- | --- | --- |
-| **P1.1 Service runtime** | Define required settings, listeners, dependency addresses, trust, credentials, readiness and drain. Supply a [runtime contract](../deploy/README.md) for the infrastructure owner. | Start with valid settings, reject missing required trust, restart without losing accepted state and run an independent API without store credentials. |
+| **P1.1 Service runtime** | [Settings, listeners and transport trust](decisions/foundation.md), operation checks, drain and [handoff](operations/README.md#protected-service-runtime). | Start with valid settings, reject missing required trust, restart without losing accepted state and run an independent API without store credentials. |
 | **P1.2 PostgreSQL** | Connect a pool to an edited API using shared setup, native pgx transactions, product SQL, [migrations and grants](decisions/011-postgres.md). | Verify a write after restart, role isolation and recovery from an incomplete migration. Repeat without an installer or unrelated code changes. |
 | **P1.3 HTTP contracts** | Define client requests and [public errors](../api/foundation.md). Prefer native binding. Bound JSON writes and separate upload, execution and dependency failures. | Read by ID without a body. Invalid writes cause no mutation. Check 405 and Allow on parameterized routes. Preserve the operation test when regenerating bindings. |
 | **P1.4 Service clients** | When a boundary requires RPC, connect typed clients by name. Own connection lifetime, cancellation and the time budget. | Stop each of two peers, change an address and recover. Distinguish mandatory and optional paths. No hidden local answer substitutes for a failed call. A monolith needs no RPC to call its own code. |
@@ -98,6 +98,8 @@ Start P1.1, P1.3 and P1.5 together. Use those decisions in P1.2, P1.4 and P1.6. 
 | **P1.8 Diagnostics** | Correlate safe signals across access checks, calls, database work and replay. Respect [ADR 006](decisions/006-observability.md). | Distinguish refusal, slow write, peer failure and a committed result after a lost reply. Verify redaction on error paths. A collector outage cannot decide a transaction. |
 
 **Exit.** The server handles the protected operation and a second use of its technical mechanisms. The frontend team has a concrete API contract. Record provider checks that remain open.
+
+**P1.8 rollout exercise, pending Invitations.** Use real predecessor and candidate binaries after P1.2, P1.3 and P1.5–P1.7, including P1.4 when selected. Keep v1 serving A during invalid v2 trust. Verify fresh credentials, access to A and pool totals during overlap. Hold B on v1, retire it, refuse new work there and read A on v2. Independently confirm B, lose its reply and recover the same authorized result on v2. Repeat before commit. Require one B and one durable decision. Revoke access to both reads and replays. Prove [compatible rollback or forward repair](operations/release.md#rollback-and-repair).
 
 ## P2 Deliver an email and reuse the components
 
