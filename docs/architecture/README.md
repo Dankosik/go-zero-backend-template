@@ -2,11 +2,11 @@
 
 [Project overview](../../README.md) · [Technology decision register](../technology.md) · [Decisions](../decisions/README.md) · [Delivery plan](../roadmap.md)
 
-The product is the path from an empty repository to a maintained backend. A reference service demonstrates that path and gives maintainers a way to break it deliberately in tests.
+An agent assembles the backend with ordinary Go code and [product-owned source](../decisions/003-distribution.md). A monolith calls local packages directly. When a product needs separate services, each owns its data and exposes an explicit contract. The same technical implementation can serve both arrangements.
 
 ## Implemented local path
 
-For Stage 4, follow the [Messaging guide](messaging/README.md) and [acceptance boundaries](messaging/ownership.md). Keep [qualification evidence](messaging/qualification.md) separate from the design.
+For durable delivery, follow the [Messaging guide](messaging/README.md) and [acceptance boundaries](messaging/ownership.md). Check the [qualification evidence](messaging/qualification.md) before relying on a particular guarantee.
 
 The [standalone API](../../services/standalone/cmd/standalone/main.go) requires only its own YAML configuration. [Quotes](../../services/quotes/cmd/quotes/main.go) and [Rates](../../services/rates/cmd/rates/main.go) run as different processes. Both API commands mount generated routes on go-zero REST. Rates registers the generated unary server on zrpc. Selecting a peer adds a typed client. Each API owns the [readiness checks](../decisions/foundation.md#signals-and-recovery) for the operations it serves.
 
@@ -26,11 +26,11 @@ The [data profile](../decisions/011-postgres.md) adds an optional connection con
 | Business services | Use cases, data, transaction boundaries, permissions, public contracts, freshness and the meaning of events | Scheduling, connections, transport plumbing and routine diagnostics |
 | Reusable patterns | Coordination across technologies, including atomic enqueue, replay, deduplication and recovery | Domain decisions and underlying protocols |
 | Technology foundation | go-zero and goctl for service conventions, specialist clients for storage and delivery | Product policy and deployment credentials |
-| Repository infrastructure | Generation, tool versions, local environments, tests, builds, release checks, documentation and upgrades | Runtime domain decisions |
+| Backend delivery | Contract generation, tool versions, tests, builds, configuration requirements and diagnostic definitions | Provisioning, deployment, backups and operation of infrastructure |
 
-A request enters a go-zero handler, reaches a use case and calls service-owned ports. Adapters implement the ports with configured dependencies. The repository generator assembles this graph ahead of time. The application uses ordinary Go calls.
+For example, the service passes a native pgx transaction to the Outbox when an event is required. The product decides which state transition creates the event. The shared package records the obligation. A worker handles delivery and retries. The [infrastructure owner](../decisions/007-release.md) operates the database and broker.
 
-## Use go-zero first
+## Choose the simplest suitable API
 
 | Responsibility | First choice | Template responsibility |
 | --- | --- | --- |
@@ -42,7 +42,7 @@ A request enters a go-zero handler, reaches a use case and calls service-owned p
 | Resilience | go-zero middleware, breaker, rate limits and load shedding | [Scope failure history to the calls it predicts](../patterns/research/circuit-breaker.md#which-calls-should-share-history). [Reserve capacity at shared bottlenecks](../patterns/research/bulkhead.md#where-to-reserve-capacity). Keep saved replays independent of an unavailable downstream. |
 | [Lifecycle](../patterns/research/graceful-shutdown.md#who-accepts-finishes-and-reclaims-work) | Framework startup and shutdown facilities | Register resources once. Coordinate the worker, broker, exporter and database shutdown order. |
 
-Use documented options and extension points first. A custom adapter needs a caller, a concrete missing guarantee and a test. Avoid a second HTTP router, configuration language, RPC stack, logger, DI container or scheduler. See [ADR 001](../decisions/001-go-zero.md).
+Prefer go-zero where it reduces total work. A common package is appropriate for repeated setup or a real technical gap. Keep native APIs available to callers. See [ADR 001](../decisions/001-go-zero.md).
 
 ## Repository map
 
@@ -61,11 +61,11 @@ Use documented options and extension points first. A custom adapter needs a call
 
 [ADR 009](../decisions/009-repository.md) defines the build boundary. Each command owns an independent image and an editable black-box test under `services/<service>/smoke/<command>`. Probes may use shared test support and public bindings. They cannot import the implementation they exercise. A service may have several commands. Repository tools build in a separate namespace and never become deployed processes.
 
-Use one root Go module initially. Each service has a primary executable, optional workers, independent images and a release history. No service imports another service's implementation, reads its tables or migrates its database. Local instances may share a database server with distinct databases and roles. Production placement is an operator decision.
+This checkout uses one runtime module. A product chooses its boundaries. A standalone application can keep its own modules of business logic in process. Across service boundaries, keep storage private, communicate through contracts and release each service independently.
 
 ## Service layout
 
-The following is the target for a service that actually needs all these roles. Generate only the applicable parts.
+This layout illustrates a service with several roles. Include only the parts that have a caller.
 
 ```text
 services/orders/
@@ -99,7 +99,7 @@ services/orders/
 | `clients` | Convert peer responses into local values and check that each reply belongs to the request. |
 | `consumer` | Decode an event and call the same business rules through the Inbox boundary. |
 
-Avoid passing an entire ServiceContext into domain code. A service may use go-zero directly in its adapters. The [generator contract](../../dev/README.md) distinguishes editable scaffolds from regenerated outputs.
+Avoid passing an entire ServiceContext into domain code. A service may use go-zero directly in its adapters. Keep [contract-derived files](../../dev/README.md#file-ownership) separate from the application code that an agent edits.
 
 ## Complete means usable
 

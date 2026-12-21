@@ -2,6 +2,20 @@
 
 [Overview](../../README.md) · [Generator design](../../dev/README.md) · [Local dependencies](../../deploy/README.md)
 
+## Use a pattern in a product
+
+1. Start with a user operation and its failure mode. Find the [smallest example](../../services/README.md) or [integration test](../../tests/README.md) that demonstrates the guarantee.
+2. Follow the imports, SQL, external inputs and tests of the selected implementation. Copy the necessary source into the product and adapt module paths. Preserve licenses. Supply the product’s own credentials and trust settings through its environment.
+3. Connect the package using ordinary Go. Keep transaction ownership and domain rules in the application. Use standard tools for bindings derived from contracts. A second caller in the same product can import the same internal package.
+4. Exercise a successful operation and a failure. Verify the stored effect and the next caller’s result. Build and test independently of this checkout.
+5. For a later fix, port the relevant code and regression test. The product owner decides when to integrate it and how to roll it out.
+
+See [source ownership](../decisions/003-distribution.md) for the adoption model and [backend handoff](../decisions/007-release.md) for deployment inputs.
+
+## Work in this checkout
+
+The following procedures use the commands currently installed in this repository. The exporter, component installer and their metadata are [scheduled for removal](../roadmap.md#simplify-the-existing-template). Keep them separate from the product’s runtime dependencies.
+
 Start with the [first request](../../README.md#first-request). Go 1.27.5, Git and network access to download modules suffice for normal builds and tests. The services need no running infrastructure. Run `just --list` to see development, setup and verification commands.
 
 ## Set up the tools
@@ -127,11 +141,9 @@ just pr "$BASE_SHA"
 
 The last command runs the complete gate. On an initial root commit use `just bootstrap`. Only the source template offers `just new-project` and `just verify-product`. Run `just --list` inside the exported project to see its service commands. Use `just image S/C`, `just smoke S/C` and `just up S/C` for local iteration without a release. See the [CI policy](../../.github/workflows/README.md), [recovery instructions](../../tests/repository.md) and [candidate guide](../operations/release.md).
 
-## Choose a new product
+## Exercise the exporter
 
 Use the [export options](../../README.md#choose-data-integrations) once, from the template root. Install generation tools in the new product. Run `just add-service solo api` and then add any stateful service. The latter owns its SQL and editable wiring. Check the per-command result with `just list-targets --json` and the [data checks](../../tests/data.md). A Go module dependency alone never activates a store. Test the edited logic and preserve the original bytes of every migration.
-
-An export failure leaves the destination unpublished. For an existing product compare two fresh exports under different names. Apply a reviewed change to the original input set, selected integrations, metadata and toolchain together. On conflict stop and preserve product edits. Never copy a fresh export over a live project.
 
 ## Add durable messaging
 
@@ -159,44 +171,10 @@ Expect `records/records`, `records/records-worker`, `records/receive` and `recor
 ### Implement a feature
 
 1. Choose the owner of state and the public contract. Define the HTTP operation, RPC method or event schema.
-2. Run the pinned generator. Read the file ownership summary. Implement the operation in the editable logic and service adapters.
+2. Run the applicable contract tools. Review the [file ownership rules](../../dev/README.md#file-ownership) and implement the operation in the editable logic and service adapters.
 3. Add a migration for a schema change. Define when to emit an event and how to handle retries.
 4. Write a business test and a failure case. Use the existing transport and dependency checks.
 5. Exercise the built service and its neighbors. Review the generated diff before submitting.
-
-## Future commands
-
-The following examples describe later stages. Separate integration, end-to-end and resilience recipes and an automated upgrade engine remain planned.
-
-### Run a local stack
-
-```bash
-just up
-just migrate
-just run orders
-just observe
-```
-
-Resolve the selected service's actual dependencies. The source template also offers a planned `just demo` for the whole reference shop. The clean product keeps only its own services. Monitoring is optional.
-
-### Check a release
-
-```bash
-just check
-just test
-just integration
-just e2e
-just resilience
-just pr "$BASE_SHA"
-```
-
-Set `BASE_SHA` to the full comparison commit before the final command. The [test plan](../../tests/README.md) defines the evidence each command must produce. The [CI design](../../.github/workflows/README.md) uses the same tasks.
-
-### Upgrade a product
-
-Record the source revision, generator version, options and product module path at creation. Reconstruct the old and new starter from trusted revisions. Compare both against a clean product checkout and present a reviewable three-way patch. Keep the product untouched on conflict. Review later services individually because their scaffolds may have changed.
-
-Run the product's verification and compatibility checks before advancing its recorded revision. Keep a rollback commit and the old generator inputs until the new product version is validated. Runtime dependency updates and repository template upgrades have different review paths. See [ADR 003](../decisions/003-distribution.md). See the [one-step upgrade window](../decisions/007-release.md).
 
 ## Adopt PostgreSQL
 

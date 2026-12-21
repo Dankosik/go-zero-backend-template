@@ -2,22 +2,22 @@
 
 [Overview](../README.md) · [Decision history](decisions/README.md) · [Implementation gates](roadmap.md) · [Failure matrix](../tests/README.md)
 
-**Research date — 16 December 2026.** Both reviews examined `584740fe74f154cd71dfe7e2123e06a21b1e04d5`. This decision reconciles them against the implemented foundation at [f87398c](https://github.com/Dankosik/go-zero-backend-template/tree/f87398c4bed64db4f1e26485f233d68ad96faa5b). The [local runtime record](decisions/foundation.md) and [verification record](../tests/foundation.md) describe what works now. Unless marked installed, the choices below are first-release targets.
+Use [the vision](vision.md) and [roadmap](roadmap.md) to decide what belongs in the toolkit. This register records evaluated technologies, choices and experimental evidence. Confirm versions in the owning manifests and behavior in the cited implementation.
 
-**Available now** — Standalone, Quotes → Rates, strict HTTP, unary zrpc, a worker scaffold, local product generation and [repository verification](../tests/repository.md). No optional server is required for the first operation. Next add an Orders database, River publication worker and JetStream with a separate audit database and consumer. Defer the full checkout until recovery works.
+Prefer self-hostable open source and interoperable protocols. Compare release and operational cost as well as implementation effort. A product can use a managed service when it satisfies the required behavior. See [the implementation baseline](roadmap.md#current-state) for available features.
 
 | Scope | Include | Leave out |
 | --- | --- | --- |
-| Minimal product | One module, selected commands, typed configuration, safe JSON logs, local health, committed bindings, generation metadata, tests, build and CI assets | Monitoring servers, SQL, cache, registry, queue, sample identities and every shop import |
-| Selected capabilities | Resolve the [catalog](../internal/platform/README.md) transitively per process. Report files, privileges, migrations, failure tests and removal in the preview | An RPC server for a client, a broker for a local job, or broker connectivity for the producer API |
-| Reference only | Stateless calculation, periodic poll, mixed API, draft → audit, then [six service scenarios](../services/README.md) with synthetic data | Demo identities, sender, payment simulator, seed data and demo tasks in product output |
+| Application | Native Go APIs, selected implementations, settings, health checks, diagnostics and tests | Unused infrastructure, sample identities and a dependency on the template repository |
+| Selected capabilities | Take the [relevant source](../internal/platform/README.md), grants, migrations and failure checks into the product | An RPC server for a client, a broker for a local job, or broker connectivity for the producer API |
+| Reference only | [Minimal examples](../services/README.md) with synthetic data where the integration test needs a business action | A complete shop, sample credentials or a common business model |
 | Operator | Trust, DNS, access rules, resource and loss budgets, registry, backups, signal storage and on-call delivery | Mandatory cloud provider, cluster, mesh or hosted control plane |
 
 **Navigate** — [Foundation](#foundation) · [Contracts and trust](#contracts-and-trust) · [Data and cache](#data-and-cache) · [Jobs and delivery](#jobs-and-delivery) · [Observability](#observability) · [Build and operations](#build-and-operations) · [Decision coverage](#decision-coverage) · [Evidence and remaining decisions](#evidence-and-remaining-decisions)
 
 ## Foundation
 
-[ADR 001](decisions/001-go-zero.md) and [ADR 003](decisions/003-distribution.md) stand. Target one small team, one region, modest traffic, bounded histories and independently rolled binaries. Make the cheapest safe operation local. Each extra daemon must earn a distinct recovery or operational responsibility.
+Apply [ADR 001](decisions/001-go-zero.md) and [ADR 003](decisions/003-distribution.md). Choose process boundaries and limits from the product’s needs. Every additional service must earn a distinct business or operational responsibility.
 
 ### Versions and maintenance
 
@@ -34,13 +34,13 @@ Keep x/net 0.65.0 and the OTel overrides in both runtime and goctl builds. Check
 
 Check published advisories on each change and again at promotion. Check the [Go database](https://go.dev/doc/security/vuln/), project advisories including [Grafana's separate feed](https://grafana.com/security/security-advisories/) and actual image contents. Block affected releases until fixed or an accountable maintainer records exposure, mitigation and expiry. Update the owned manifest first, regenerate, run consumers and publish migration notes. Keep the prior graph and image until rollback is proven. A change to this register alone cannot patch an adopted product.
 
-### What the generator owns
+### Contract generation
 
-Use [goctl](https://go-zero.dev/reference/cli-guide/template/) with a small reviewed template delta, the existing [Go generator](../dev/generator/main.go), project templates and typed service profiles, and Git for patches. goctl knows the protocols. It cannot infer the product's dependency closure, ownership or edited-file conflicts. Avoid a general scaffolding engine or runtime DI container.
+Use goctl, Buf and protoc for derived types, service bindings and contracts. Keep configuration, adapters, migrations, tests and business logic under product control.
 
-1. Validate module, paths including symlinks, service names, peers, command kinds and required storage consent. Stage in an isolated directory with a physical path, clean HOME and private TMPDIR. Feed goctl a copy. [Generation can format its input and save backups](https://github.com/zeromicro/go-zero/blob/3628771af6315d71f2a3bd5ec27698b4b0926ec4/tools/goctl/api/gogen/gen.go#L103-L148).
-2. Regenerate routes, transport types, derived specs and wire bindings. Seed entrypoints, handlers, logic, service context and settings once. Preserve migrations, adapters and business tests. Compare two clean renders and regenerate over edited samples. Report obsolete files separately. See [file ownership](../dev/README.md).
-3. Record trusted revision, generator, profiles, module, per-file ownership and hashes. For component changes render old and new profiles at one revision. For upgrades reconstruct both releases with the saved inputs. Use [git merge-tree --write-tree](https://git-scm.com/docs/git-merge-tree) with an explicit reconstructed base in staging, review deletions and local changes, abort the whole update on conflict. Recheck destination hashes before applying a reviewed patch. Advance metadata after verification. Retain the prior commit and inputs. Revisit library extraction only under ADR 003.
+Check the pinned generator on the actual inputs. [Generation can format its input and save backups](https://github.com/zeromicro/go-zero/blob/3628771af6315d71f2a3bd5ec27698b4b0926ec4/tools/goctl/api/gogen/gen.go#L103-L148). Verify regeneration in isolation where necessary.
+
+The [tool guide](../dev/README.md) describes the current custom commands. Use [direct source adoption](development/README.md#use-a-pattern-in-a-product) for new designs.
 
 ### Process and traffic policy
 
@@ -96,7 +96,7 @@ Start at [Read Committed](https://www.postgresql.org/docs/18/transaction-iso.htm
 
 ### Optional cache
 
-Use `--cache` at export and keep `redis` as the client package name. Provision standalone **[Valkey 9.2.2](https://github.com/valkey-io/valkey/releases/tag/9.2.2)** locally. Limit the contract to tested common operations (GET, SET with TTL, DEL). [Valkey's BSD terms](https://github.com/valkey-io/valkey/blob/9.2.2/COPYING) simplify redistribution. Operator-supplied [Redis 8.12.2](https://redis.io/legal/licenses/) is a compatibility target under the operator's selected AGPLv3, RSALv2 or SSPLv1 terms. Reopen for vendor-specific commands, cluster routing or managed failover. Never infer full protocol parity from the cache probe.
+Use the native go-redis client. Provision standalone **[Valkey 9.2.2](https://github.com/valkey-io/valkey/releases/tag/9.2.2)** locally. Limit the contract to tested common operations (GET, SET with TTL, DEL). [Valkey's BSD terms](https://github.com/valkey-io/valkey/blob/9.2.2/COPYING) simplify redistribution. Operator-supplied [Redis 8.12.2](https://redis.io/legal/licenses/) is a compatibility target under the operator's selected AGPLv3, RSALv2 or SSPLv1 terms. Reopen for vendor-specific commands, cluster routing or managed failover. Never infer full protocol parity from the cache probe.
 
 Use [go-redis 9.24.1](https://github.com/redis/go-redis/blob/v9.24.1/options.go) directly in the selected integration. Set [maintenance notifications](https://github.com/redis/go-redis/blob/v9.24.1/redis.go) to `maintnotifications.ModeDisabled` for the portable profile. Forced negotiation fails on Valkey. Automatic mode can downgrade. Configure trust roots and server name, pool and socket bounds, `ContextTimeoutEnabled=true`, `MaxRetries=-1` and `DialerRetries=1`. The [standalone framework adapter](https://github.com/zeromicro/go-zero/blob/v1.11.0/core/stores/redis/redisclientmanager.go) keys resources by address, fixes three retries and disables certificate verification in its TLS path. Reuse it if scoped credentials, verified TLS, safe logs and attempt budgets become configurable. [Rueidis](https://github.com/redis/rueidis) and [valkey-go](https://github.com/valkey-io/valkey-go) merit a workload test for automatic pipelining or local tracking. A second client family buys little for the measured path.
 
@@ -222,8 +222,8 @@ Head-sample trusted roots, honor trusted parent decisions and keep unsampled fai
 
 ### Deployment and recovery
 
-* Version the starter and each service separately. Record executable digests, config schema, migration range, protocol/job versions and rollback target in a service release manifest. Serve through documented ports, health endpoints, mounted configuration, resource limits and a termination grace period longer than [framework shutdown](https://github.com/zeromicro/go-zero/blob/v1.11.0/core/proc/shutdown.go). Provider-specific manifests wait for a real deployment target.
-* Support the current and immediately previous release for rolling interoperability and one-step starter upgrades. Test old/new clients and servers both ways and retained events/jobs through the longer replay horizon. For the first release use a frozen candidate and an additive successor fixture. Widen only with funded matrix coverage. Public API retirement needs an explicit consumer agreement.
+* Each product decides its release units. Document configuration, migration requirements, protocol versions and safe shutdown for the binaries being released. The [infrastructure owner](decisions/007-release.md) controls placement, rollout and recovery.
+* Scope version overlap and retained readers to actual consumers and outstanding work. The product owns its copy of the source and has no starter upgrade window.
 * Expand first, deploy compatible readers and repair workers, then writers. Gate progress on error rate, readiness, queue age and migration state. Stop on regression. Restore the prior digest and configuration only if it can read current data and outstanding work. Otherwise pause affected writers and forward-fix. Contract only after rollback and backlog windows close.
 * Use [pgBackRest 2.60.1](https://pgbackrest.org/user-guide.html) and natscli 0.5.2 as the self-hosted reference. Operators own encrypted [PostgreSQL base backups and WAL/PITR](https://www.postgresql.org/docs/18/continuous-archiving.html), role/config backups and [JetStream recovery](https://docs.nats.io/learn/backup-recovery/disaster-recovery). Test off-host restoration into isolation. PITR restores a cluster timeline. Recover a single service from a shared cluster via an isolated restore and validated extraction. Restore business rows, replay, Inbox and River together. Reprovision permissions and consumers, compare sequences and retained obligations across independent recovery points. Never assume a globally consistent cut.
 * Fence writers, outbound effects and redrive until reconciled against provider records and surviving peers. Rebuild disposable caches, recover quarantines, account for missing and repeated events, then resume gradually with stable identities. Measure actual loss and recovery times. Backups without a restore rehearsal cannot establish RPO or RTO.
@@ -236,11 +236,11 @@ Head-sample trusted roots, honor trusted parent decisions and keep unsampled fai
 
 ## Decision coverage
 
-The [stage map](roadmap.md#stage-map) links the eight design areas to the [delivery priorities](roadmap.md#delivery-order). Each capability includes generation, diagnostics and [failure checks](../tests/README.md) from its first use. The priorities below describe when a pattern is warranted.
+The [roadmap](roadmap.md#delivery-order) orders implementation. Each capability includes diagnostics and [failure checks](../tests/README.md) from its first use. The priorities below describe when a pattern is warranted.
 
 | [Catalog](patterns/README.md) group | Delivery form now | Requirement that changes it |
 | --- | --- | --- |
-| P0 transaction boundaries | Shared Outbox, Inbox and request idempotency mechanics. Orders owns equality, Inventory owns stock. Use the separate audit fixture first. | Extract a library only after independent adopters agree on recovery. |
+| P0 transaction boundaries | Shared Outbox, Inbox and request idempotency mechanics. Use a small fixture for the business decision. | Share recurring mechanics inside a product. Keep domain rules local. |
 | P0 runtime | Configure retries, breakers and dead-letter handling. Share child budgets, ordered drain, cache policy and durable quarantine coordination. | Add adapters only for observed gaps such as cancelled waiters or expired advisory pointers. |
 | P1 concurrency | Demonstrate [optimistic revision checks](patterns/research/optimistic-locking.md), conditional stock updates and [deterministic keyset pagination](patterns/research/cursor-pagination.md#what-the-boundary-means) by indexed sort key plus unique ID. [Bound queues and reserve capacity at the bottleneck](patterns/research/bulkhead.md#where-to-reserve-capacity). Measure repeated same-key work before considering shared fills. | Prefer unique constraints to distributed locks. Require [fencing enforced by the resource](patterns/research/distributed-lock.md#three-different-promises) if a lease across systems becomes necessary. |
 | P1 Saga | [Worked choreography](patterns/research/saga-choreography.md#where-the-shop-directs-recovery). Inventory reserves once, Payments simulates a stable provider key and reconciles ambiguity, Orders compensates a definitive decline, Notifications persists one delayed job. | Move to a durable orchestrator only when one owner needs cross-step timers or restartable coordination. Record duplicate risk where a sender cannot reconcile. |

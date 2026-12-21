@@ -1,10 +1,22 @@
 # Go Zero Backend Template
 
-Build Go backends with go-zero and tested implementations of common microservice patterns. Start with what a user needs to do. AI agents can assemble services from shared packages in one Go module. Each service owns its data, business rules and release schedule.
+Reusable Go implementations of common backend problems, designed for an AI agent to take into an independent product. Start with a real user action, choose the necessary components and write the product’s business logic. A monolith and a set of microservices can use the same technical patterns.
 
-**New here?** Read the [product vision](docs/vision.md) to see how a team could build invitations, then reuse the same components for bookings. See the [roadmap](docs/roadmap.md#current-state) for what has been demonstrated. To try the code, [run a request](#first-request) or [create a clean product](#create-a-product).
+**Start here** · [Product vision](docs/vision.md) · [Capability catalog](internal/platform/README.md) · [Pattern examples](docs/patterns/README.md) · [Roadmap](docs/roadmap.md)
 
-**Working today** — local REST, unary zrpc, service scaffolding, pinned generation, independent images, [repository verification](tests/repository.md) and optional [PostgreSQL](internal/platform/postgres/README.md) and [Valkey](internal/platform/redis/README.md) integrations. The [data checks](tests/data.md) exercise one service through concurrent edits, schema changes, outages and process replacement. [Messaging](tests/messaging.md) adds local durable jobs and a disposable event delivery rehearsal. Keep anonymous operations on an isolated development machine.
+## Product direction
+
+An agent should be able to copy the relevant source, configuration, SQL and tests, then connect them with ordinary Go. The product owns its copy. Prefer go-zero where it helps and use native library APIs directly. Keep common technical policy in shared packages inside the product.
+
+For example, sending a confirmation after a database write can use one PostgreSQL transaction and a River job. If another service must react independently, add [Outbox](internal/platform/outbox/README.md), JetStream and [Inbox](internal/platform/inbox/README.md). A simple HTTP service needs none of those dependencies.
+
+The backend deliverable includes the server code, client contract, buildable images and application-specific settings. Frontend development and infrastructure deployment are separate responsibilities. See [source ownership](docs/decisions/003-distribution.md) and [handoff](docs/decisions/007-release.md).
+
+## What works today
+
+Try local REST, the Quotes → Rates RPC pair, [data checks](tests/data.md) with PostgreSQL and optional Valkey, or the [Messaging rehearsals](tests/messaging.md) with River and JetStream. Keep anonymous operations on an isolated development machine. See [current capabilities and gaps](docs/roadmap.md#current-state) before relying on an integration.
+
+The custom exporter and installer still exist. The [simplification plan](docs/roadmap.md#simplify-the-existing-template) retires them while keeping standard contract generation. The commands below describe this checkout.
 
 ## First request
 
@@ -60,6 +72,18 @@ curl -i -H 'Content-Type: application/json' \
 Restart Rates and wait for readiness to return 200. Stop processes with Ctrl-C. See the [wire contract](api/foundation.md), [developer guide](docs/development/README.md) and [local verification](tests/foundation.md).
 
 ## Create a product
+
+Follow the [source adoption guide](docs/development/README.md#use-a-pattern-in-a-product). Choose the problem first, then take the relevant source, configuration and tests into your own module.
+
+| I need to… | Start with | Verify |
+| --- | --- | --- |
+| Store a change safely | [PostgreSQL](internal/platform/postgres/README.md) and [request idempotency](internal/platform/idempotency/README.md) | [Concurrent edits and lost replies](tests/data.md#atomic-edits) |
+| Run work after a restart | [River jobs](internal/platform/jobs/README.md) | [A delayed task without a broker](tests/adoption/testdata/messaging/services/orders/internal/expiryworker/README.md) |
+| Notify another service after commit | [Outbox](internal/platform/outbox/README.md) and [Inbox](internal/platform/inbox/README.md) | [Delivery and redelivery](tests/e2e/README.md) |
+| Speed up display reads | [Cache-aside](internal/platform/cache/README.md) | [Stale reads and fallback](tests/data.md#optional-display) |
+
+<details>
+<summary>Run the existing exporter and image checks</summary>
 
 GitHub's **Use this template** copies the entire reference checkout, including the example services. To export a clean product use Go and Git from the clone above. Pick a new destination outside this repository. If you have Just, `just new-project example.org/measure ../measure` runs the same exporter.
 
@@ -123,33 +147,14 @@ just smoke solo
 
 The [smoke check](deploy/README.md) builds a non-root image, exercises real requests on a private loopback network and verifies termination. For a configured data command, the same recipe creates disposable stores and runs the migration job in isolation. From this template checkout use `just smoke standalone` or `just smoke quotes`. See [PR verification profiles](.github/workflows/README.md) and [offline candidates](docs/operations/release.md). No registry credentials or production deployment are included.
 
-## Product direction
+</details>
 
-Selecting [Outbox](internal/platform/outbox/README.md) should bring the migration, publisher, recovery procedure, diagnostics and failure tests together. Today the [generated product](dev/templates/product.md#add-a-durable-command) still asks the developer to implement publication authorization and verify the effect. An unrelated HTTP-only service can run without the database or broker.
+## Find the right guide
 
-| Output | What the developer gets |
+| Question | Read |
 | --- | --- |
-| **Clean product** | A chosen module path, local profiles, service scaffolding, generators, checks, images and source metadata. Select storage, cache and messaging at export. No sample shop or credentials. |
-| **Reference system** | Today the standalone calculation and quote pair demonstrate local and remote behavior. The [shop](services/README.md) is a later milestone. |
-
-## Start with a decision
-
-| I want to… | Read |
-| --- | --- |
-| Implement the first release with reviewed versions and trade-offs | [Technology decision register](docs/technology.md) |
-| Understand what belongs in go-zero, the template and my service | [Architecture and ownership](docs/architecture/README.md) |
-| See how a team starts, extends and upgrades a product | [Developer workflow](docs/development/README.md) |
-| Find the right infrastructure component | [Module catalog](internal/platform/README.md) |
-| Select a reliability pattern | [Pattern catalog](docs/patterns/README.md) |
-| Follow an order through failures and recovery | [Reference services](services/README.md) |
-| Define compatible HTTP, RPC and event contracts | [Contract ownership](api/README.md) |
-| Understand generation and file ownership | [Generator design](dev/README.md) |
-| Build, run and verify a release | [Images](build/README.md) · [Local environments](deploy/README.md) · [CI](.github/workflows/README.md) · [Tests](tests/README.md) |
-| Prepare for real traffic | [Security](SECURITY.md) · [Operations](docs/operations/README.md) |
-| Find the reasons behind the choices | [Decision records](docs/decisions/README.md) · [Prior experiments](docs/decisions/evidence.md) |
-| Decide what to implement next | [Roadmap and acceptance criteria](docs/roadmap.md) |
-| Maintain the project and track changes | [Contributor guidance](AGENTS.md) · [Changelog](CHANGELOG.md) |
-
-## Next milestone
-
-The [next milestone](docs/roadmap.md#delivery-order) is a working invitation flow. An administrator signs in through the product, creates an invitation and can retrieve it after a lost reply. The next step is delivery through a mail provider, followed by reuse in a booking product. The [Messaging release gates](tests/messaging-release.md) remain open.
+| Who owns the behavior? | [Architecture](docs/architecture/README.md) · [Decisions](docs/decisions/README.md) · [Technology choices](docs/technology.md) |
+| What does failure look like? | [Focused examples](services/README.md) · [Verification plan](tests/README.md) · [Recovery](docs/operations/README.md) |
+| How are bindings and commands built? | [Contracts](api/README.md) · [Tools](dev/README.md) · [Developer workflow](docs/development/README.md) |
+| What can we verify before handoff? | [Images](build/README.md) · [Isolated tests](deploy/README.md) · [CI](.github/workflows/README.md) · [Security](SECURITY.md) |
+| How should an agent work here? | [Project principles](AGENTS.md) · [Contributing](docs/development/contributing.md) · [Changelog](CHANGELOG.md) |

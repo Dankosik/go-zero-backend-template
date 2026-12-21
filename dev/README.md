@@ -1,8 +1,8 @@
 # Generation and tooling
 
-[Developer commands](../docs/development/README.md) · [Service layout](../docs/architecture/README.md) · [Upgrade model](../docs/decisions/003-distribution.md)
+[Developer commands](../docs/development/README.md) · [Service layout](../docs/architecture/README.md) · [Source ownership](../docs/decisions/003-distribution.md)
 
-Use Just for developer tasks and mise for pinned tools. Compose [goctl API generation](https://go-zero.dev/reference/cli-guide/api/), [RPC generation](https://go-zero.dev/reference/cli-guide/rpc/) and [custom templates](https://go-zero.dev/reference/cli-guide/template/). Keep a small, reviewed template delta. Avoid a second API parser or scaffolding language.
+This guide covers the tools installed in this checkout. Use standard [goctl API generation](https://go-zero.dev/reference/cli-guide/api/), [RPC generation](https://go-zero.dev/reference/cli-guide/rpc/), Buf and protoc for contract-derived code. The [roadmap](../docs/roadmap.md#simplify-the-existing-template) retires the custom exporter, project assembly and component installer. New integrations should work through direct use of the source.
 
 ## Installed foundation
 

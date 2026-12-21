@@ -1,55 +1,27 @@
-# Reference shop
+# Reference services and pattern examples
 
-The [runnable foundation](../README.md#first-request) uses Standalone, Quotes and Rates. They demonstrate the same generator as a clean product. The shop services below remain design work.
+[Product vision](../docs/vision.md) · [Pattern catalog](../docs/patterns/README.md) · [Acceptance criteria](../docs/roadmap.md#p3-demonstrate-distributed-patterns)
 
-[Architecture](../docs/architecture/README.md) · [Event contracts](../api/events/README.md) · [Failure tests](../tests/README.md)
+Start with [Standalone](../README.md#first-request) for a local operation and [Quotes and Rates](../README.md#call-a-peer) for a typed peer call. These are runnable examples. The [draft delivery rehearsal](../tests/e2e/README.md) exercises a database write, durable publication and a separate consumer.
 
-The shop is the teaching and regression environment. A generated product starts without shop services, contracts, sample credentials or seed data. These are service designs. No executable is present yet.
-
-| Service | Owns | Demonstrates |
-| --- | --- | --- |
-| [Catalog](catalog/README.md) | Published products and prices | RPC, PostgreSQL and cache-aside |
-| [Orders](orders/README.md) | Order snapshots and status transitions | HTTP, RPC client, replay and Outbox |
-| [Inventory](inventory/README.md) | Available stock and reservations | Inbox, concurrency and compensation |
-| [Payments](payments/README.md) | Simulated charges and reconciliation | External idempotency, ambiguous outcomes and retry |
-| [Notifications](notifications/README.md) | Delivery requests and attempts | Independent subscription and delayed work |
-| [Gateway](gateway/README.md) | Public composition and request budgets | Authentication, fan-out and partial availability |
+Keep the smallest scenario that demonstrates each guarantee. A focused integration test can be the entire example. Copy its technical mechanism into a product and leave the sample domain, synthetic users and fault injection in the test environment.
 
 ## Two independent milestones
 
-**First reliable write.** Create a draft, enqueue `OrderDrafted` in the same transaction and deliver it to an audit projection in a separate consumer database. The audit projection is a small verification fixture. It does not reserve stock, charge a card or require the full shop. A committed draft must remain replayable when Catalog is offline.
+**A reliable write.** Save a draft and its publication obligation together. Replay the accepted result with the peer offline. Stop the consumer after commit and inspect the effect after redelivery.
 
-**Full checkout.** A separate explicit placement action moves a draft into the checkout process. The following is the proposed choreography. The initial milestone can ship without it.
-
-```text
-Client → Gateway → Orders → Catalog → optional Valkey
-                     │
-                OrderCreated
-                     ↓
-                 Inventory ── StockRejected ──→ Orders
-                     │
-                StockReserved
-                     ↓
-                  Payments
-                     ├── PaymentSucceeded → Orders → OrderConfirmed → Notifications
-                     └── PaymentFailed → Orders → ReleaseRequested → Inventory
-                                                                        │
-                                                Orders ← StockReleased ─┘
-```
-
-Every arrow crossing a database boundary by event uses a producer Outbox and a consumer Inbox where local state changes. In this choreography, [Orders directs recovery after a definitive decline](../docs/patterns/research/saga-choreography.md#where-the-shop-directs-recovery). A future orchestrator would need explicit transition ownership, deadlines and recovery state.
+**A recoverable workflow.** A reservation, simulated payment and compensation suffice to demonstrate a Saga. A definite refusal can trigger release. Losing the payment reply requires inquiry before release. Interrupt the compensation and verify that another worker can resume it safely.
 
 ## Failure rehearsal
 
-| Event | Required observation |
-| --- | --- |
-| Price changes before a new order | Reject the stale quote without an order or event. A matching existing draft still replays its saved snapshot. |
-| Two orders compete for one unit | Exactly one reservation wins. The other receives a business rejection. |
-| Payment is definitively declined | Request release of the specific reservation and complete cancellation only after release is known. |
-| Provider succeeds and its response is lost | Keep payment pending reconciliation. Do not retry with a new provider key or release stock on timeout alone. |
-| Consumer stops after commit | Redelivery finds the committed ledger entry. No second stock mutation or follow-up event. |
-| JetStream is offline | Committed publication obligations remain visible. Resume delivery with their original IDs. |
-| Cache is offline | Fall back within an origin budget. Preserve authoritative decisions and replay. |
-| Duplicate, delayed or contradictory events arrive | Recheck business state and correlation. Reconcile or quarantine an impossible transition. |
+The following design notes explain individual problems. They do not require a separate service per row or a complete shop.
 
-The baseline shop from the [previous template](https://github.com/Dankosik/go-backend-template/tree/062751a95e456bb9162ee07db9517a3b5539201c) also illustrates a small stateless calculation, a mixed HTTP and RPC client, and periodic polling. Preserve those use cases as profile tests when consolidating examples.
+| Pattern | Minimal failure and observable result |
+| --- | --- |
+| [Display cache](catalog/README.md) | Interrupt the cache or delay a fill. A stale display cannot authorize a purchase. |
+| [Replay](orders/README.md) | Lose a write reply. An authorized retry returns the saved result without another decision. |
+| [Concurrency](inventory/README.md) | Two requests compete for one unit. One wins, and repeating a release cannot credit it twice. |
+| [External effects](payments/README.md) | A provider accepts a simulated charge and drops the reply. Recover the result under the original identity. |
+| [Independent delivery](notifications/README.md) | Stop the subscriber after commit. Redelivery cannot create a second send obligation. |
+
+Use the [test plan](../tests/README.md) to choose the layer that can observe each outcome. Add more business behavior only when it exposes a failure these cases cannot demonstrate.

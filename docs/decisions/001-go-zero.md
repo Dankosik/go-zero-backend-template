@@ -1,25 +1,18 @@
-# ADR 001 — Build on go-zero
-
-**Status — accepted direction.** The template maintainers own framework selection and integration defaults.
-
-## Context
-
-The team wants to ship business features without maintaining a private implementation of the common service framework. It accepts go-zero conventions and wants to invest in working system-design patterns, repository layout, automated checks and operational examples.
+# ADR 001 — Prefer go-zero when it reduces work
 
 ## Decision
 
-Use go-zero REST, zrpc, conf, logx, service context, framework lifecycle, middleware and resilience mechanisms when they meet the required contract. Use pinned goctl generation with small reviewed overrides. Adopt framework-native conventions for new APIs. Preserve existing behavior when a reference operation promises it. See the [ownership matrix](../architecture/README.md).
+Use go-zero as the preferred foundation for Go services. Start with the native APIs of Go, go-zero and the libraries that own each protocol. Select the simplest option that meets the actual behavior a caller needs. Keep one recommended implementation for a given need.
 
-First configure built-in behavior. Next use a supported extension. Write a narrow adapter only for an observable gap. Retain the smallest failing test that explains why the adapter exists. A wrapper that merely renames a framework method adds no value.
+* For HTTP and RPC, consider the framework’s conventions, configuration and supported extension points first. Use a standard or specialist library when it satisfies the contract more directly.
+* Share a Go package for repeated work such as configuring logs, connection pools or telemetry. Keep the underlying types accessible. A helper can return a pgx pool and let the application pass its transaction directly.
+* Centralize coordination that belongs to a technical pattern, such as durable publication after a database write. Leave the decision to publish and the contents of the event to the product.
+* Use standard generation for contract-derived code. Follow [source ownership](003-distribution.md) for the rest of the application.
 
-## Alternatives and consequences
+## Trade-offs
 
-* Keeping the earlier custom HTTP and bootstrap stack would preserve strict behavior immediately, but the team would maintain overlapping framework features.
-* Kratos offers a comparable service framework. Encore offers a broader application toolchain. Neither removes the need to own atomic publication, consumer recovery, generated project updates and end-to-end testing.
-* Huma is attractive for Go-first OpenAPI. A second default HTTP framework introduces competing route, error and generation conventions.
+A wrapper that repeats a library’s API makes upgrades and diagnosis harder. A shared implementation earns its place when it removes repeated technical decisions or prevents a concrete failure. A second implementation needs a distinct use case.
 
-The [earlier comparison](evidence.md) favored independent libraries primarily to preserve the existing template. The decision here gives more weight to reducing long-term framework duplication in a new project. Keep the compatibility tests. Avoid default request dumps and route-wide rejection of operations that can still complete locally.
+Compare alternatives across the same request, including failure handling, deployment inputs and operating cost. Retain the smallest test that exposes the relevant difference. Review a framework choice when maintaining overrides costs more than the work it saves.
 
-Review the choice if maintaining goctl overrides or replacing default middleware routinely requires more code than it removes. Compare at the same behavioral boundary. Track the framework, generator and specialist integrations independently.
-
-[Framework](https://github.com/zeromicro/go-zero) · [Project generation](https://go-zero.dev/getting-started/project-creation/) · [Template customization](https://go-zero.dev/reference/cli-guide/template/)
+[Framework](https://github.com/zeromicro/go-zero) · [Current runtime decisions](foundation.md) · [Ownership](../architecture/README.md)
