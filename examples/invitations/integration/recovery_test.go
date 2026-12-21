@@ -13,12 +13,15 @@ import (
 	"example.com/backend/examples/invitations/jobs/producer"
 	"example.com/backend/examples/invitations/jobs/worker"
 	platform "example.com/backend/internal/platform/jobs"
+	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/pgtest"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 type stopAfterCompletion struct{ stop context.CancelFunc }
@@ -172,4 +175,43 @@ func TestInvitationDispatch(t *testing.T) {
 	assert(exhausted, rejected)
 	assert("SELECT count(*)=4 FROM app.river_job WHERE state='completed'")
 	assert("SELECT prepared_at IS NULL AND cancelled_at IS NOT NULL FROM app.invitation_dispatch WHERE invitation_id=$1", revoked)
+
+	t.Run("insertTxMetadata", func(t *testing.T) {
+		inserter, err := jobenqueue.NewInserter()
+		check(t, err)
+		tp := sdktrace.NewTracerProvider()
+		t.Cleanup(func() {
+			if err := tp.Shutdown(context.Background()); err != nil {
+				t.Error(err)
+			}
+		})
+		insertCtx, span := tp.Tracer("test").Start(local.WithOperationRef(ctx, opRef), "enqueue")
+		defer span.End()
+
+		const existingTP = "00-11111111111111111111111111111111-1111111111111111-01"
+		const metaID = "c8d8b0ab-4f58-4a38-9c6e-91c2a50d7e11"
+		tx, err := app.Begin(ctx)
+		check(t, err)
+		res, err := inserter.InsertTx(insertCtx, tx, producer.Dispatch{InvitationID: metaID}, &river.InsertOpts{
+			Metadata: []byte(`{"sequence":9007199254740993,"nested":{"count":9007199254740993,"u64":18446744073709551615,"tag":"preserve"},"traceparent":"` + existingTP + `"}`),
+		})
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatal(err)
+		}
+		check(t, tx.Commit(ctx))
+
+		var gotSeq, gotNestedCount, gotNestedU64, gotNestedTag, gotTP, gotOpRef string
+		check(t, admin.QueryRow(ctx, `SELECT metadata->>'sequence', metadata->'nested'->>'count',
+			metadata->'nested'->>'u64', metadata->'nested'->>'tag',
+			metadata->>'traceparent', metadata->>'op_ref'
+			FROM app.river_job WHERE id=$1`, res.Job.ID).
+			Scan(&gotSeq, &gotNestedCount, &gotNestedU64, &gotNestedTag, &gotTP, &gotOpRef))
+		if gotSeq != "9007199254740993" || gotNestedCount != "9007199254740993" ||
+			gotNestedU64 != "18446744073709551615" || gotNestedTag != "preserve" ||
+			gotTP != existingTP || gotOpRef != opRef {
+			t.Fatalf("persisted metadata mismatch: seq=%q count=%q u64=%q tag=%q traceparent=%q op_ref=%q",
+				gotSeq, gotNestedCount, gotNestedU64, gotNestedTag, gotTP, gotOpRef)
+		}
+	})
 }

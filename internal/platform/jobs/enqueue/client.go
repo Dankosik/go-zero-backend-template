@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 
-	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
@@ -36,8 +36,8 @@ type traceMetadata struct {
 }
 
 func (*traceMetadata) InsertMany(ctx context.Context, manyParams []*rivertype.JobInsertParams, doInner func(context.Context) ([]*rivertype.JobInsertResult, error)) ([]*rivertype.JobInsertResult, error) {
-	tp := local.Traceparent(ctx)
-	opRef := local.OperationRef(ctx)
+	tp := correlation.Traceparent(ctx)
+	opRef := correlation.OperationRef(ctx)
 	if tp != "" || opRef != "" {
 		for _, params := range manyParams {
 			params.Metadata = mergeMetadata(params.Metadata, tp, opRef)
@@ -47,22 +47,30 @@ func (*traceMetadata) InsertMany(ctx context.Context, manyParams []*rivertype.Jo
 }
 
 func mergeMetadata(raw []byte, traceparent, opRef string) []byte {
-	var data map[string]any
+	var data map[string]json.RawMessage
 	if len(raw) == 0 {
-		data = make(map[string]any, 2)
+		data = make(map[string]json.RawMessage, 2)
 	} else if err := json.Unmarshal(raw, &data); err != nil || data == nil {
 		return raw
 	}
 	changed := false
 	if traceparent != "" {
 		if _, exists := data["traceparent"]; !exists {
-			data["traceparent"] = traceparent
+			value, err := json.Marshal(traceparent)
+			if err != nil {
+				return raw
+			}
+			data["traceparent"] = value
 			changed = true
 		}
 	}
 	if opRef != "" {
 		if _, exists := data["op_ref"]; !exists {
-			data["op_ref"] = opRef
+			value, err := json.Marshal(opRef)
+			if err != nil {
+				return raw
+			}
+			data["op_ref"] = value
 			changed = true
 		}
 	}

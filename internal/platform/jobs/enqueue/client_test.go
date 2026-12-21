@@ -21,7 +21,7 @@ func TestTraceMetadataInjectsAndPreservesExistingFields(t *testing.T) {
 	defer span.End()
 	wantTP := local.Traceparent(ctx)
 
-	existing := &rivertype.JobInsertParams{Metadata: []byte(`{"traceparent":"keep","custom":1}`)}
+	existing := &rivertype.JobInsertParams{Metadata: []byte(`{"traceparent":"keep","custom":1,"sequence":9007199254740993,"nested":{"count":9007199254740993,"u64":18446744073709551615,"tag":"preserve"}}`)}
 	empty := &rivertype.JobInsertParams{}
 	mw := &traceMetadata{}
 	called := false
@@ -39,11 +39,39 @@ func TestTraceMetadataInjectsAndPreservesExistingFields(t *testing.T) {
 	if gotEmpty["traceparent"] != wantTP || gotEmpty["op_ref"] != "0123456789abcdef" {
 		t.Fatalf("empty metadata = %v, want traceparent %q and op_ref", gotEmpty, wantTP)
 	}
-	var gotExisting map[string]any
+	var gotExisting map[string]json.RawMessage
 	if err := json.Unmarshal(existing.Metadata, &gotExisting); err != nil {
 		t.Fatal(err)
 	}
-	if gotExisting["traceparent"] != "keep" || gotExisting["op_ref"] != "0123456789abcdef" || gotExisting["custom"] != float64(1) {
-		t.Fatalf("existing metadata overwritten: %v", gotExisting)
+	if string(gotExisting["traceparent"]) != `"keep"` ||
+		string(gotExisting["op_ref"]) != `"0123456789abcdef"` ||
+		string(gotExisting["custom"]) != `1` ||
+		string(gotExisting["sequence"]) != `9007199254740993` {
+		t.Fatalf("existing metadata mutated: %s", string(existing.Metadata))
+	}
+	var nested map[string]json.RawMessage
+	if err := json.Unmarshal(gotExisting["nested"], &nested); err != nil {
+		t.Fatal(err)
+	}
+	if string(nested["count"]) != `9007199254740993` ||
+		string(nested["u64"]) != `18446744073709551615` ||
+		string(nested["tag"]) != `"preserve"` {
+		t.Fatalf("nested metadata mutated: %s", string(gotExisting["nested"]))
+	}
+	for _, untouched := range [][]byte{
+		[]byte(`null`),
+		[]byte(`[1,2,3]`),
+		[]byte(`{invalid`),
+		[]byte(`{"traceparent":"keep","op_ref":"fedcba9876543210","sequence":9007199254740993}`),
+	} {
+		params := &rivertype.JobInsertParams{Metadata: append([]byte(nil), untouched...)}
+		if _, err := mw.InsertMany(ctx, []*rivertype.JobInsertParams{params}, func(context.Context) ([]*rivertype.JobInsertResult, error) {
+			return nil, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if string(params.Metadata) != string(untouched) {
+			t.Fatalf("metadata %s changed to %s", untouched, params.Metadata)
+		}
 	}
 }

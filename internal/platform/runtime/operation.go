@@ -2,26 +2,14 @@ package local
 
 import (
 	"context"
-	"strings"
 
+	"example.com/backend/internal/platform/runtime/correlation"
 	"github.com/zeromicro/go-zero/core/logx"
-	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
 
-type operationRefKey struct{}
-
 func ValidOperationRef(ref string) bool {
-	if len(ref) != 16 {
-		return false
-	}
-	for i := range len(ref) {
-		c := ref[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
+	return correlation.ValidOperationRef(ref)
 }
 
 func ValidOperationOutcome(outcome string) bool {
@@ -44,19 +32,15 @@ func ValidDegradedReason(reason string) bool {
 }
 
 func WithOperationRef(ctx context.Context, ref string) context.Context {
-	if !ValidOperationRef(ref) {
+	if !correlation.ValidOperationRef(ref) {
 		return ctx
 	}
-	ctx = context.WithValue(ctx, operationRefKey{}, ref)
+	ctx = correlation.WithOperationRef(ctx, ref)
 	return logx.ContextWithFields(ctx, logx.Field("op_ref", ref))
 }
 
 func OperationRef(ctx context.Context) string {
-	ref, _ := ctx.Value(operationRefKey{}).(string)
-	if !ValidOperationRef(ref) {
-		return ""
-	}
-	return ref
+	return correlation.OperationRef(ctx)
 }
 
 func OperationFields(ref, outcome string) []logx.LogField {
@@ -71,18 +55,9 @@ func OperationFields(ref, outcome string) []logx.LogField {
 }
 
 func Traceparent(ctx context.Context) string {
-	if !trace.SpanContextFromContext(ctx).IsValid() {
-		return ""
-	}
-	carrier := propagation.MapCarrier{}
-	propagation.TraceContext{}.Inject(ctx, carrier)
-	return carrier["traceparent"]
+	return correlation.Traceparent(ctx)
 }
 
 func ParseTraceparent(s string) trace.SpanContext {
-	if len(s) != 55 || !strings.HasPrefix(s, "00-") {
-		return trace.SpanContext{}
-	}
-	ctx := propagation.TraceContext{}.Extract(context.Background(), propagation.MapCarrier{"traceparent": s})
-	return trace.SpanContextFromContext(ctx)
+	return correlation.ParseTraceparent(s)
 }
