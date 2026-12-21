@@ -59,7 +59,7 @@ type replica struct {
 	*httptest.Server
 	reads, attempts, checks atomic.Int32
 	checkQuota              func(context.Context) error
-	beforeCommit            func()
+	beforeCommit            func() error
 	afterCommit             func(context.Context)
 }
 
@@ -84,7 +84,7 @@ func (site *invitationSite) mount(t *testing.T, pool *pgxpool.Pool, team string)
 		},
 		AfterCreate: func(context.Context, pgx.Tx, string) error {
 			if api.beforeCommit != nil {
-				api.beforeCommit()
+				return api.beforeCommit()
 			}
 			return nil
 		},
@@ -312,12 +312,16 @@ func TestLostInvitationReply(t *testing.T) {
 			defer gate.Drop()
 			r := site.post(t, first, payload)
 			if phase == "Commit" {
-				first.beforeCommit = gate.Hold
+				first.beforeCommit = func() error { gate.Hold(); return nil }
 				done := pending(t, first, r)
 				gate.Wait(t)
 				site.count(t, 1)
 				gate.Drop()
-				done(500, "outcome_unknown")
+				var id string
+				if err := site.Admin.QueryRow(t.Context(), "SELECT id FROM app.invitations").Scan(&id); err != nil {
+					t.Fatal(err)
+				}
+				done(500, "outcome_unknown").hides(t, id)
 			} else {
 				interrupted, cancel := context.WithCancel(ctx)
 				defer cancel()
@@ -421,6 +425,20 @@ func TestInvitationReadiness(t *testing.T) {
 	if err := site.Admin.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM app.request_receipt)=1 AND NOT EXISTS(TABLE app.invitations)`).Scan(&kept); err != nil || !kept || api.checks.Load() != 1 {
 		t.Fatal("missing invitation mistaken for a receipt miss")
 	}
+}
+
+func TestInvitationRollback(t *testing.T) {
+	site := newSite(t)
+	api := site.mount(t, site.App, site.team)
+	api.beforeCommit = func() error { return errors.New("required follow-up failed") }
+	send(t, api.Server, site.post(t, api, payload), 500, "internal")
+	site.count(t, 0)
+	replacement := site.mount(t, site.App, site.team)
+	id := create(t, replacement.Server, site.post(t, replacement, payload))
+	if got := create(t, api.Server, site.post(t, api, payload)); got != id || api.checks.Load() != 1 {
+		t.Fatal("retry after rollback did not recover the replacement decision")
+	}
+	site.count(t, 1)
 }
 
 func TestInvitationWinner(t *testing.T) {

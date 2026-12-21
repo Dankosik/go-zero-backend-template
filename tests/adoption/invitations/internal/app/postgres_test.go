@@ -83,15 +83,17 @@ func TestInvitationsDatabase(t *testing.T) {
 		defer stop()
 		req := httptest.NewRequestWithContext(parent, "POST", "/v1/invitations", strings.NewReader(`{"email":"guest@example.test"}`))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Idempotency-Key", fmt.Sprintf("%q", uuid.NewString()))
+		key := uuid.NewString()
+		req.Header.Set("Idempotency-Key", fmt.Sprintf("%q", key))
 		out := httptest.NewRecorder()
 		create.ServeHTTP(out, req)
 		if out.Code != 504 || parent.Err() != nil {
 			t.Fatalf("want HTTP 504 with live parent, got %d (%v)", out.Code, parent.Err())
 		}
-		var count int
+		var unchanged bool
 		if !strings.Contains(out.Body.String(), `"code":"timeout"`) || out.Header().Get("Location") != "" || !trace.commit.IsZero() ||
-			base.QueryRow(ctx, "SELECT count(*) FROM app.invitations").Scan(&count) != nil || count != initial {
+			base.QueryRow(ctx, `SELECT count(*)=$1 AND NOT EXISTS (SELECT FROM app.request_receipt WHERE idempotency_key=$2)
+				FROM app.invitations`, initial, key).Scan(&unchanged) != nil || !unchanged {
 			t.Fatal("pre-commit timeout disclosed a result, attempted commit or changed persisted rows")
 		}
 	}
