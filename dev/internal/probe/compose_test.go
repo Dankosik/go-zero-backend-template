@@ -179,7 +179,7 @@ func (g group) peerNetwork(appID string) string {
 	return "container:" + appID
 }
 
-func createContainer(t *testing.T, budget time.Duration, args []string) string {
+func createContainer(t *testing.T, budget time.Duration, args []string) (string, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), budget)
 	defer cancel()
@@ -187,11 +187,10 @@ func createContainer(t *testing.T, budget time.Duration, args []string) string {
 	cmd.Cancel = nil
 	cmd.WaitDelay = 45 * time.Second
 	id := run(t, cmd)
-	require(t, ctx.Err())
 	if !validDigest.MatchString("sha256:" + id) {
 		t.Fatal("expected a full container ID")
 	}
-	return id
+	return id, ctx.Err()
 }
 
 func (g *group) launch(t *testing.T, p process, network, role string) string {
@@ -202,9 +201,10 @@ func (g *group) launch(t *testing.T, p process, network, role string) string {
 	for destination, source := range p.Secrets {
 		args = append(args, "--mount", mount(source, destination))
 	}
-	id := createContainer(t, 20*time.Second, append(args, p.Ref))
+	id, err := createContainer(t, 20*time.Second, append(args, p.Ref))
 	g.Containers[p.ID] = id
 	t.Logf("%s container %s", p.ID, id)
+	require(t, err)
 	if p.Once && docker(t, "wait", id) != "0" {
 		t.Fatal("one-shot worker did not complete successfully")
 	}

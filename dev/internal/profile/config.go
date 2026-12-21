@@ -17,6 +17,15 @@ func DecodeConfig(data []byte) (map[string]any, error) {
 	if err := dec.Decode(&config); err != nil || config == nil || dec.Decode(new(any)) != io.EOF {
 		return nil, errors.New("expected one YAML mapping with unique keys")
 	}
+	for key, value := range config {
+		if key != "ListenOn" && strings.EqualFold(key, "ListenOn") {
+			if _, found := config["ListenOn"]; found {
+				return nil, errors.New("ambiguous ListenOn")
+			}
+			delete(config, key)
+			config["ListenOn"] = value
+		}
+	}
 	return config, nil
 }
 
@@ -58,6 +67,9 @@ func PeerTargets(config map[string]any) (map[string]string, error) {
 		}
 		if len(fields) != 2 || addr == "" || timeout <= 0 {
 			return nil, fmt.Errorf("Peers.%s requires only Target and TimeoutMillis, each exactly once", name)
+		}
+		if addr == config["ListenOn"] {
+			return nil, fmt.Errorf("Peers.%s targets the caller listener", name)
 		}
 		targets[id] = addr
 	}

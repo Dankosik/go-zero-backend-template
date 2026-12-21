@@ -98,7 +98,7 @@ func (g group) probe(ctx context.Context, t *testing.T, bin, mode, outage string
 		}
 	}
 	args = append(args, g.App.Ref, "-test.v", "-test.run=^TestSmoke$", "-test.timeout=20s")
-	probeID := createContainer(t, 20*time.Second, args)
+	probeID, createErr := createContainer(t, 20*time.Second, args)
 	t.Logf("probe %s for %s owner %s", probeID, g.Project, g.Owner)
 	defer func() {
 		if t.Failed() && docker(t, "ps", "-aq", "--no-trunc", "--filter", "id="+probeID,
@@ -106,6 +106,7 @@ func (g group) probe(ctx context.Context, t *testing.T, bin, mode, outage string
 			docker(t, "rm", "-f", probeID)
 		}
 	}()
+	require(t, createErr)
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "docker", "start", "-ai", probeID)
@@ -189,8 +190,9 @@ func (g group) invalidStartup(ctx context.Context, t *testing.T) {
 		if file != "" {
 			args = append(args, "--mount", mount(file, configPath))
 		}
-		id := createContainer(t, 20*time.Second, append(args, g.App.Ref))
+		id, createErr := createContainer(t, 20*time.Second, append(args, g.App.Ref))
 		defer docker(t, "rm", "-f", id)
+		require(t, createErr)
 		ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 		out, err := exec.CommandContext(ctx, "docker", "start", "--attach", id).CombinedOutput()
 		cancel()

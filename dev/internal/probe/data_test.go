@@ -44,8 +44,9 @@ func (g *group) dependency(t *testing.T, user, entrypoint string, options []stri
 	create = append(create, options...)
 	create = append(create, image)
 	create = append(create, args...)
-	id := createContainer(t, 2*time.Minute, create)
+	id, err := createContainer(t, 2*time.Minute, create)
 	g.storeIDs = append(g.storeIDs, id)
+	require(t, err)
 	var c struct {
 		Config     struct{ User, Image string }
 		HostConfig struct {
@@ -154,8 +155,9 @@ func runJob(t *testing.T, budget time.Duration, args []string) []byte {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), budget)
 	defer cancel()
-	id := createContainer(t, budget, args)
+	id, createErr := createContainer(t, budget, args)
 	defer docker(t, "rm", "-fv", id)
+	require(t, createErr)
 	out, err := exec.CommandContext(ctx, "docker", "start", "--attach", id).CombinedOutput()
 	require(t, err)
 	return out

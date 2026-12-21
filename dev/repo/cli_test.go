@@ -166,7 +166,11 @@ func TestRepositoryCLI(t *testing.T) {
 		}
 		write(t, caller, strings.NewReplacer("8081", "8090", "8090", "8081").Replace(config))
 		reject(t, cli, "missing RPC peer", "list")
-		write(t, caller, atlasConfig+strings.ToLower(config[len(atlasConfig):]))
+		write(t, caller, strings.Replace(config, "8080", "8090", 1))
+		reject(t, cli, "caller listener", "list")
+		write(t, caller, config+"listenon: 127.0.0.1:8090\n")
+		reject(t, cli, "ambiguous", "list")
+		write(t, caller, strings.ToLower(config))
 		if got := output(t, cli, "list", "--json"); got != plan {
 			t.Fatalf("case changed peer selection %s", got)
 		}
