@@ -34,7 +34,8 @@ func (n Notes) Check(ctx context.Context) error {
 		AND has_table_privilege('app.edit', 'INSERT')
 		AND has_table_privilege('app.edit', 'SELECT')
 		AND NOT EXISTS (SELECT space_id, actor, op, note_id, expected, title FROM app.edit WHERE false)
-		AND NOT EXISTS (SELECT space_id, id, `+projection+` FROM app.note WHERE false)`).Scan(&ready)
+		AND NOT EXISTS (SELECT space_id, id, `+projection+` FROM app.note WHERE false)
+		AND `+projectionTypes).Scan(&ready)
 	if err == nil && !ready {
 		err = postgres.ErrTarget
 	}
