@@ -1,12 +1,13 @@
 # Disposable draft producer
 
-This fixture uses a synthetic buyer and an isolated Catalog. The clean product exporter omits both services. Exercise the mounted route from the template root with Docker available.
+This fixture uses a synthetic buyer and an isolated Catalog. The clean product exporter omits both services. From the template root, check the Catalog deadline on loopback and then exercise the mounted route. The second test requires Docker.
 
 ```sh
+go test -count=1 -run '^TestCatalogBudget$' ./tests/adoption/testdata/messaging/services/orders/internal/logic
 go test -count=1 -tags messaging -run '^TestOrdersReplay$' ./tests/adoption/testdata/messaging/services/orders/internal/handler
 ```
 
-The test builds [Catalog](../catalog/cmd/catalog/main.go), provisions the Orders database and mounts the REST route on two independent service contexts. It blocks publication inside the winning transaction, observes two competing inserts waiting in PostgreSQL and checks the committed rows from a fresh connection. It also checks refusal, rollback, access revocation and replay with Catalog stopped. The [process rehearsal](../../../../../e2e/messaging_test.go) exercises a lost COMMIT reply and the relay separately.
+`TestOrdersReplay` builds [Catalog](../catalog/cmd/catalog/main.go), provisions the Orders database and mounts the REST route on two independent service contexts. It blocks publication inside the winning transaction, observes two competing inserts waiting in PostgreSQL and checks the committed rows from a fresh connection. It also checks refusal, rollback, access revocation and replay with Catalog stopped. The [process rehearsal](../../../../../e2e/messaging_test.go) exercises a lost COMMIT reply and the relay separately.
 
 ## Save a draft
 
@@ -23,7 +24,9 @@ curl -i http://127.0.0.1:8080/v1/drafts \
 
 The fixture accepts a positive int32 quantity and a nonnegative expected unit amount in USD minor units. Explicit zero is an offer check. Missing or null amount fails validation. The synthetic grant covers this product only. If configured, `ORDERS_ACCESS_FILE` must contain exactly `allow` on each attempt. Catalog appends one line per lookup to `CATALOG_CALLS` when configured.
 
-An authorized retry reads the saved decision on the primary before requesting capacity or calling Catalog. Startup and `/readyz` execute a bounded, zero-row query under the API login to check access to the columns used for replay. An empty receipt table passes. The API stays ready while only Catalog is down. On a miss, the API reserves 900 ms of its 1,800 ms request budget for persistence and the response. The Catalog lookup has a separate 400 ms cap. The accepted price is the peer snapshot at lookup time. Placement would require its own decision.
+An authorized retry reads the saved decision on the primary before requesting capacity or calling Catalog. Startup and `/readyz` execute a bounded, zero-row query under the API login to check access to the columns used for replay. An empty receipt table passes. The API stays ready while only Catalog is down.
+
+On a miss, Orders reserves 900 ms of its 1,800 ms request budget for persistence and the response. This includes the [peer client's 50 ms caller reserve](../../../../../../docs/decisions/foundation.md#what-starts). Catalog gets the remaining time up to 400 ms. With 900 ms or less left, Orders skips Catalog, rechecks for a concurrent receipt and returns 504 if the key is still unbound. The accepted price is the peer snapshot at lookup time. Placement would require its own decision.
 
 The [Orders image probe](smoke/orders/smoke_test.go) checks the saved key and a new intent once each during a Catalog outage. During startup and drain setup, Catalog may still be connecting after Orders reports ready. Only an explicit 503 permits another attempt within the probe deadline, with the same buyer, key and payload. The durable receipt makes that retry safe. Keep this policy specific to operations with verified replay.
 

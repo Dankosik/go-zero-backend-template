@@ -46,6 +46,8 @@ Require the complete inventory behind one status. A filtered developer build can
 
 The local profile remains anonymous and loopback-only. A probe joins the isolated network namespace of the executable. It uses the mounted service configuration, actual operation and termination outcome. Only the test container mounts the probe. No loopback port of a service is forwarded. Infrastructure profiles arrive with their first real dependency and a separate trust decision.
 
+[HTTP probes](../../deploy/README.md) send an explicit `*http.Request` through one bounded `http.Client`. Probes must see the original response and reach the command through repeated failures and recovery. In go-zero 1.11.0, `httpc.DoRequest` uses the default client, which follows redirects, and `httpc.NewServiceWithClient` adds a breaker that can suppress requests after 5xx responses. Use `rest.NewServerless` for mounted route tests. Only readiness polling retries during startup. Keep editable POST tables working and update direct `Send` callers together with the shared probe on upgrade or rollback.
+
 A trusted build records an OCI index, its executable manifest, configuration, layers and BuildKit provenance. The Syft inventory used by Grype is a separate signed-rehearsal input. The test-only handoff cannot authorize production. An operator must bind the candidate to an independent release identity and policy.
 
 Syft can record the host's Go and Maven cache paths and private module routing even when those lookups are disabled. Set neutral values for those inactive fields only in the Syft process. Check the recorded settings before Grype consumes the original inventory. Preserve the bytes of signed v1 archives and review older metadata before sharing.

@@ -18,25 +18,22 @@ An interrupted authorization can return the attempt to River before sending. Onc
 
 Set both `Authorize` and `Publish` before calling `jobs.Run`. An incomplete relay prevents the registry from starting, including other queues in that process.
 
-The producer calls `New(destination, msg)` once after encoding the winning decision. Supply the actual stream name and an event with the producer's approved headers. The v1 argument preserves original binary data as base64, the SHA-256 digest, the subject, the event ID, multivalue immutable headers and optional trace context. `Enqueue(ctx, tx, client, pub)` validates these fields and returns the job ID from River InsertTx. Store the returned ID, the event ID and `pub.Binding()` beside the accepted decision on the same transaction. The binding is SHA-256 over the v1 JSON encoding with the trace field omitted. Keep that representation stable while retained jobs exist.
+Call `outbox.Record(ctx, tx, client, destination, msg)` on the winning transaction. Pass the existing River inserter, the stream name and an encoded event with the producer's approved headers. The producer needs only PostgreSQL. Record validates and copies the event, keeps an approved traceparent or captures the active span when absent, and inserts one `publish_event_v1` job. Store the returned `EventID`, `JobID` and `Binding[:]` with the decision before committing. Return any error to the transaction owner for rollback.
 
-The worker registers `relay.Worker` on `outbox.Queue` with bounded concurrency. Its required `Authorize` callback checks the original stream's current permission, the producer-specific payload and the binding in the owner's decision. If any check fails the worker sends nothing. Supply the platform JetStream client's `Publish` method. The relay sends outside SQL and retains the stream, positive sequence and duplicate flag in River metadata on confirmation. The delivery must still be safe to repeat across process loss and beyond the broker duplicate window. Concurrent workers provide no per-entity ordering.
+The v1 argument preserves original binary data as base64, its SHA-256 digest, subject, event ID, timestamp spelling and header arrays. Duplicate attribute values are invalid. The binding is SHA-256 over the v1 JSON encoding with the trace field omitted. Keep that representation stable while retained jobs exist. Existing callers with a mutable `PublishEventV1` can still use `Enqueue`, which revalidates the argument before insertion.
+
+The worker registers `relay.Worker` on `outbox.Queue` with bounded concurrency. Its required `Authorize` callback checks the original stream's current permission and the binding in the owner's decision. The owner may also check producer-specific payload rules. If any check fails the worker sends nothing. Supply the platform JetStream client's `Publish` method. The relay sends outside SQL and retains the stream, positive sequence and duplicate flag in River metadata on confirmation. The delivery must still be safe to repeat across process loss and beyond the broker duplicate window. Concurrent workers provide no per-entity ordering.
 
 ## Service author experience
 
-The service decides when to emit an event and what it means. This pseudocode illustrates the intended call site. Use [Enqueue and deliver](#enqueue-and-deliver) for the current API.
+For multiple events per decision, use [outbox.Routes](routes.go). Supply a map from each approved `event.Binding` to the destination stream. Adapt the [schema](schema.sql) to the owner's migration history with `__APP__` set to the writing login and `__OWNER__` to the database owner name. Give a consuming service's worker the insert grant if it writes the follow-up. Encode each event once after winning the business write.
 
 ```go
-return db.Transaction(ctx, func(tx pgx.Tx) error {
-    if err := orders.Create(ctx, tx, order); err != nil {
-        return err
-    }
-
-    return outbox.Publish(ctx, tx, OrderCreated{OrderID: order.ID})
-})
+_, err := routes.Record(ctx, tx, inserter, msg)
+return err
 ```
 
-Here `Publish` records the obligation in the same transaction. If enqueueing fails, the order rolls back. After commit, the shared relay handles delivery and retries with the same event ID. Consumers must tolerate redelivery.
+`Routes.Record` also inserts one row in `app.outbox_publication` per job. Roll back on any error. A business replay must recover the prior decision without calling Record again. Before starting River, check `routes.CheckAccess(ctx, pool)`. In `relay.Worker.Authorize`, call `routes.Authorize(ctx, pool, jobID, pub)` and apply any additional service checks before sending. Keep the decision rows and readers through the retry and recovery window. An owner that already stores one binding on its receipt can use the [lower-level writer](#enqueue-and-deliver) and its own authorization check. See [both examples](../../../tests/e2e/publication_test.go).
 
 ## Investigate a final claim
 

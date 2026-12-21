@@ -10,6 +10,10 @@ Keep health and sanitized structured stdout in the minimal path. For opt-in expo
 
 The [signal map and comparison](../technology.md#observability) record the exact modes and assumptions. Ordinary routing switches leave an observed 404 trace exposure. Block export until marker tests cover that path and other framework failures.
 
+The [River middleware](../../internal/platform/jobs/README.md#detect-and-repair-stalled-work) selects a bounded failure reason before River persists the error. Log filtering alone cannot protect the database. The relay uses the same reason in its existing attempt log.
+
+One-shot recovery commands reserve stdout for a successful report. Route logx to stderr before loading configuration. The normal server configuration path initializes go-zero process signal handlers through `conf` and `local`. These commands use a single strict YAML document with explicit field names and accept existing JSON files. They handle TERM and interrupt through the context used by the database and broker. Check persisted state after a lost response. Process termination cannot prove rollback.
+
 ## Alternatives and consequences
 
 The opt-in local stack accepts additional processes and a Grafana plugin for the same investigation workflow as production. A single Collector file exporter suffices for CI signal checks. Prefer Loki for object-store log retention. Revisit VictoriaMetrics and vmalert under measured load, and Alloy for an existing discovery fleet. When AGPL components are excluded, qualify alternative visualization and tracing and check the full license inventory.

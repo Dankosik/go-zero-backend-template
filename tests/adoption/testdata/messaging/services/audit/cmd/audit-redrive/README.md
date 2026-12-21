@@ -10,7 +10,7 @@ From the fixture root run the following command with a private file outside the 
 go run ./services/audit/cmd/audit-redrive -f /run/recovery/approved.yaml
 ```
 
-Supply every field. Replace the bracketed values with the deployment's own inputs. Use canonical lowercase UUIDs. Keep personal data and secrets out of operator notes.
+Supply every field in one YAML or JSON document using the exact names shown, even when the value is zero or empty. Replace the bracketed values with the deployment's own inputs. Use canonical lowercase UUIDs. Keep personal data and secrets out of operator notes. Read one JSON report on stdout after success and capture diagnostics separately on stderr. TERM interrupts database work. A lost commit reply can leave an approved attempt recorded without a report.
 
 ```yaml
 Postgres:

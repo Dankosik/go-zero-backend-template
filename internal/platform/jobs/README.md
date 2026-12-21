@@ -25,7 +25,20 @@ Every eligible worker uses schema `app`, a generated River client ID and the fol
 | Indexes | A non-nil empty reindex list leaves maintenance privileges with the database owner. |
 | Shutdown | Process cancellation stops fetching. River grants one second to finish before cancelling attempt contexts. The caller waits up to three seconds for actual termination. |
 
-Before entering leader election, startup checks all retained job kinds against registered kinds and aliases. `ErrUnknownKind` requires a compatible binary. This check is a snapshot. Stop or upgrade every incompatible replica before enabling a writer that introduces a new kind. Retain decoders across the full supported restore and manual retry window. Roll back only to a binary able to read everything still recoverable. A fetch filter alone cannot protect schema-wide rescue.
+Before entering leader election, `Run` checks every retained kind against registered names and aliases. On `ErrUnknownKind` (`job_kind_unregistered`), stop the rollout. Inventory **all** states with `SELECT queue, kind, state, count(*) FROM app.river_job GROUP BY queue, kind, state`. Restore a compatible executor for each queue and matching maintenance registrations on every other leader candidate. Keep the local worker independent of broker credentials.
+
+| Retained state | How work can return |
+| --- | --- |
+| `available` | An executor can claim it. |
+| `pending` | A worker login can release it with River retry. |
+| `scheduled`, `retryable` | The leader schedules due work. |
+| `running` | After a lost claim the leader rescues across queues. An unknown kind can be discarded with attempts left. |
+| `cancelled`, `discarded` | The owner can authorize a retry following investigation. A disposition alone leaves the row in place. |
+| `completed` | Until cleanup removes the row, the worker login can retry it even after seven days. Completion alone never authorizes a retry. |
+
+River's `JobRetry` and `JobRetryTx` use the same update. They do not consult any running worker's registry. The application login can insert jobs and update `kind` for River's upsert. It cannot change the state of an existing row. The worker login can do so directly through SQL. Restrict its use and keep repairs on the approved path. A maintenance registration supplies a decoder but cannot service a missing queue.
+
+Admission checks names once. Verify the argument format with each supported reader before registering an alias. Stop or upgrade incompatible replicas before introducing a new writer, retrying old work or reconnecting a restored database. A restore can bring back any state. Retire a decoder only after writers have stopped emitting that format, no such rows remain and all supported restore and retry windows have closed. Roll back only to a binary able to read everything still recoverable.
 
 On shutdown, a claim that reaches admission after process cancellation skips the worker and waits up to two seconds for River to cancel its attempt context. If cancellation never arrives, the claim fails normally. Workers interrupted by shutdown should return `ctx.Err()` or `context.Cause(ctx)`. River then makes the job available again without spending an attempt or recording a failure, even on the last claim.
 
@@ -33,7 +46,19 @@ River tracks each admitted execution and joins it before closing `Stopped()`. Re
 
 ## Detect and repair stalled work
 
-The worker logs queue, kind, attempt, duration, overdue milliseconds and a bounded outcome. A worker can return `river.JobCancel(err)` to cancel the job permanently. The worker middleware preserves cancellation and shutdown signals through single-error wrappers and removes private error text. Joined errors count as ordinary failures. Inspect the owner database independently because a crash may suppress a final log. This query shows the local backlog without exporting job arguments or identifiers.
+The worker logs queue, kind, attempt, duration, overdue milliseconds, outcome and reason in one `river attempt` entry. A successful attempt leaves the reason empty. Check startup diagnostics on stderr first. `job_registry_invalid` means the worker wiring is incomplete or invalid. `job_kind_unregistered` requires compatible decoders. `job_access_check_failed` means the service could not verify its data access. Check connectivity, schema and grants before restarting.
+
+| Attempt reason | What the worker established |
+| --- | --- |
+| `publication_not_authorized` | Authorization failed or could not be verified. The publisher was never called. |
+| `publication_unavailable` | The disconnected client refused to buffer the message or no stream responded to the request. |
+| `publication_rejected` | The broker returned a structured client error for this publish. |
+| `publication_unconfirmed` | The publisher was called and acceptance remains unknown. Inspect retained evidence and reuse the original event ID and bytes. |
+| `job_failed`, `job_panic` | A worker error outside the known reasons or a recovered panic consumed an attempt. |
+
+River stores the sanitized failure in `errors` and a successful relay stores the confirmed stream, sequence and duplicate flag in `metadata.publication`. An explicit `river.JobCancel(err)` permanently cancels the job with the sanitized `JobCancelError: job_failed`. A single-error wrapper preserves cancellation and interruption. Joined errors count as ordinary failures. A shutdown interruption during authorization leaves no failure entry and restores the attempt. Once the publisher is called, cancellation without a confirmed result consumes an attempt. A later successful retry can still be a duplicate.
+
+Inspect the owner database independently because a crash may suppress a final log. This query shows the local backlog without exporting job arguments or identifiers.
 
 ```sql
 SELECT EXISTS (SELECT FROM app.river_leader WHERE expires_at > now()) AS leader_present;
