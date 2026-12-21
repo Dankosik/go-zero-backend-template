@@ -23,6 +23,7 @@ import (
 const (
 	Publisher            = "orders_pub"
 	Subscriber           = "audit_sub"
+	AuditObserver        = "audit_observer"
 	Secondary            = "second_sub"
 	Recovery             = "audit_recovery"
 	Provisioner          = "js_provisioner"
@@ -63,7 +64,7 @@ func start(t testing.TB, projection bool) *Server {
 	}
 	roles := []string{Publisher, Subscriber, Secondary, Recovery, Provisioner}
 	if projection {
-		roles = append(roles, ProjectionPublisher, ProjectionSubscriber, ProjectionRecovery)
+		roles = append(roles, ProjectionPublisher, ProjectionSubscriber, ProjectionRecovery, AuditObserver)
 		if err := os.Rename(filepath.Join(s.dir, "publication-projection.conf"), filepath.Join(s.dir, "publication.conf")); err != nil {
 			t.Fatal(err)
 		}

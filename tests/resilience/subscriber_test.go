@@ -11,21 +11,19 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/nats-io/nats.go"
-	js "github.com/nats-io/nats.go/jetstream"
 
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/inbox"
+	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/tests/adoption/testdata/messaging/services/audit/rehearsal"
-	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/broker"
 )
 
 func TestInboxCommitSignals(t *testing.T) {
-	ctx := t.Context()
-	db := pgtest.Start(t)
-	db.Provision(t, messagingOwners, "audit", "worker")
-	admin, err := pgx.Connect(ctx, db.AdminDSN("audit"))
-	restoreCheck(t, err)
+	h := newHistory(t)
+	ctx := h.ctx
+	admin, err := pgx.Connect(ctx, h.owner.AdminDSN("audit"))
+	requireHistory(t, err)
 	defer admin.Close(ctx)
 	_, err = admin.Exec(ctx, `CREATE FUNCTION app.reject_commit() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
@@ -34,38 +32,26 @@ func TestInboxCommitSignals(t *testing.T) {
 		CREATE CONSTRAINT TRIGGER reject_commit AFTER INSERT ON app.audit_entry
 		DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
 		WHEN (current_setting('test.sqlstate', true) <> '') EXECUTE FUNCTION app.reject_commit()`)
-	restoreCheck(t, err)
-	pool := recoveryPool(t, db, "audit_worker")
-	runner, err := inbox.NewSubscriber(ctx, pool)
-	restoreCheck(t, err)
-	b := startIsolatedBroker(t, 1)
-	stream := b.provision(t, draftStream, draftSubject)
-	sub, err := stream.CreateConsumer(ctx, js.ConsumerConfig{
-		Durable: auditDurable, FilterSubject: draftSubject, AckPolicy: js.AckExplicitPolicy,
-		AckWait: 3 * time.Second, MaxDeliver: 3, MaxAckPending: 1,
-		MaxRequestExpires: time.Second, MaxRequestMaxBytes: 131072,
-	})
-	restoreCheck(t, err)
-	signals, err := b.Conn().SubscribeSync("$JS.ACK." + draftStream + "." + auditDurable + ".>")
-	restoreCheck(t, err)
+	requireHistory(t, err)
+	runner, err := inbox.NewSubscriber(ctx, h.pool)
+	requireHistory(t, err)
+	sub, err := h.subscriber.JS.Consumer(ctx, h.sub.Stream, h.sub.Durable)
+	requireHistory(t, err)
+	observer, err := jetstream.Open(ctx, h.server.Config(broker.AuditObserver))
+	requireHistory(t, err)
+	defer observer.Conn.Close()
+	signals, err := observer.Conn.SubscribeSync("$JS.ACK." + h.sub.Stream + "." + h.sub.Durable + ".>")
+	requireHistory(t, err)
+	requireHistory(t, observer.Conn.FlushWithContext(ctx))
 	var samples map[string]event.Message
 	raw, err := os.ReadFile("../compatibility/events/drafted.json")
-	restoreCheck(t, err)
-	restoreCheck(t, json.Unmarshal(raw, &samples))
-	send := func(name string) {
-		t.Helper()
-		m := samples[name]
-		ack, err := b.PublishMsg(ctx, &nats.Msg{Subject: m.Subject, Header: m.Header, Data: m.Data})
-		restoreCheck(t, err)
-		if ack.Duplicate {
-			t.Fatal("event was not delivered to the subscriber")
-		}
-	}
+	requireHistory(t, err)
+	requireHistory(t, json.Unmarshal(raw, &samples))
 	receive := func(code, want string, attempts uint64, pending int) {
 		t.Helper()
 		run, stop := context.WithTimeout(ctx, 7*time.Second)
 		defer stop()
-		err := runner.Run(run, sub, auditSubscriber, "g1", func(work context.Context, tx pgx.Tx, d inbox.Delivery) error {
+		err := runner.Run(run, sub, h.sub.LogicalConsumer, h.sub.Generation, func(work context.Context, tx pgx.Tx, d inbox.Delivery) error {
 			stop()
 			if code == "uncommitted quarantine" {
 				return inbox.ErrQuarantined
@@ -77,42 +63,46 @@ func TestInboxCommitSignals(t *testing.T) {
 			}
 			return rehearsal.Apply(work, tx, d)
 		})
-		restoreCheck(t, err)
+		requireHistory(t, err)
 		if want != "" {
 			got, err := signals.NextMsg(time.Second)
-			restoreCheck(t, err)
+			requireHistory(t, err)
 			if !strings.HasPrefix(string(got.Data), want) {
 				t.Fatalf("commit %q: got %q, want %q", code, got.Data, want)
 			}
 		}
-		awaitRecovery(t, "durable state after "+want, func() bool {
+		for {
 			info, err := sub.Info(ctx)
-			restoreCheck(t, err)
+			requireHistory(t, err)
 			if info.Delivered.Consumer != attempts {
 				t.Fatalf("commit %q: got %d attempts, want %d", code, info.Delivered.Consumer, attempts)
 			}
-			return info.NumAckPending == pending
-		})
+			if info.NumAckPending == pending {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		requireHistory(t, observer.Conn.FlushWithContext(ctx))
 		n, _, err := signals.Pending()
-		restoreCheck(t, err)
+		requireHistory(t, err)
 		if n != 0 {
 			t.Fatalf("commit %q: %d unexpected broker signals", code, n)
 		}
 	}
-	send("legacy")
+	h.send(t, samples["legacy"], 1)
 	receive("40001", "-NAK {", 1, 1)
 	receive("40003", "", 2, 1)
 	var ok bool
-	restoreCheck(t, admin.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM app.inbox)
+	requireHistory(t, admin.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM app.inbox)
 		AND NOT EXISTS(SELECT FROM app.audit_entry) AND NOT EXISTS(SELECT FROM app.inbox_quarantine)`).Scan(&ok))
 	if !ok {
 		t.Fatal("failed commit left a local effect")
 	}
 	receive("", "+ACK", 3, 0)
-	send("conflict")
+	h.send(t, samples["conflict"], 2)
 	receive("uncommitted quarantine", "-NAK {", 4, 1)
 	receive("", "+TERM", 5, 0)
-	restoreCheck(t, admin.QueryRow(ctx, `SELECT (SELECT count(*)=1 FROM app.inbox)
+	requireHistory(t, admin.QueryRow(ctx, `SELECT (SELECT count(*)=1 FROM app.inbox)
 		AND (SELECT count(*)=1 FROM app.audit_entry)
 		AND (SELECT count(*)=1 FROM app.inbox_quarantine WHERE stream_sequence=2 AND failure_code='conflict')`).Scan(&ok))
 	if !ok {

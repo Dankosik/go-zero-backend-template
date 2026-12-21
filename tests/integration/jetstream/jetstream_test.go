@@ -174,6 +174,7 @@ func TestScopedIdentities(t *testing.T) {
 		{broker.Subscriber, "$JS.API.CONSUMER.DELETE.ORDERS." + durable},
 		{broker.Subscriber, "$JS.API.CONSUMER.MSG.NEXT.ORDERS.SECOND_ORDER_DRAFTED"},
 		{broker.Subscriber, "$JS.ACK.ORDERS.SECOND_ORDER_DRAFTED.1.1.1.1.1"},
+		{broker.AuditObserver, "$JS.ACK.ORDERS.AUDIT_ORDER_DRAFTED.1.1.1.1.1"},
 		{broker.Recovery, "$JS.API.CONSUMER.CREATE.ORDERS.COPY"},
 		{broker.Recovery, "$JS.API.STREAM.MSG.GET.PROJECTIONS"},
 		{broker.Recovery, "$JS.API.DIRECT.GET.ORDERS"},
