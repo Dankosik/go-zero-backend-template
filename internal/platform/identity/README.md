@@ -49,7 +49,7 @@ The package derives the `auth`, `token`, `certs`, `revoke` and `logout` endpoint
 | Server | Wiring and readiness |
 | --- | --- |
 | [Bearer API](bearer.go) | Build `identity.Bearer(trust, profile, scope)` with the exact `ClientID`, one resource `Audience` and one required scope. Install the middleware with `server.Use` before registering operations. Read `identity.Caller(ctx)`. Include `trust.Ready(ctx)` in readiness. Authentication alone needs no PostgreSQL, client secret or session key. |
-| [Browser application](browser/server.go) | Pass `browser.Config`, trust, a shared PostgreSQL pool and a product account resolver to `browser.New`. Call `Register(server)` before mounting generated operations. Read `browser.AccountID(ctx)`. Check the pool for readiness and keep local logout routable through ingress during issuer outages. |
+| [Browser application](browser/server.go) | Pass `browser.Config`, trust, a shared PostgreSQL pool and a product account resolver to `browser.New`. Call `Register(server)` before mounting generated operations. Read `browser.AccountID(ctx)`. Verify read-write pool access, tables and role privileges in readiness without calling the issuer so local logout stays routable during issuer outages. |
 
 Both profiles protect business handlers before body decoding and exempt exact GET probes `/livez` and `/readyz`. Reject a missing caller. Resolve accounts by exact issuer and subject. Invitations requires an existing employee link. Booking permits registration only during login. The [browser middleware](browser/routes.go) checks the current mapping against the stored UUID on subsequent requests. The operation must still check current tenant, action and resource permissions, including before replay. A user token alone cannot authenticate a service peer.
 
@@ -60,11 +60,11 @@ Start with the [disposable realm settings](../../../tests/authentication/keycloa
 * Set `Origin` to the public HTTPS origin without a trailing slash. Preserve the public Host through ingress. Register the exact origin plus `/auth/callback`, `/auth/signed-out` and `/auth/backchannel-logout` for login, post-logout and back-channel logout respectively. Disable front-channel logout and require the session ID on back-channel logout.
 * Use a confidential client such as `invitations-web` with Standard Flow, PKCE S256 and `client_secret_basic`. Load `ClientSecret` from a protected secret file. Disable implicit flow, direct grants, service accounts and excess scopes. Enable refresh token revocation with maximum reuse zero.
 * Set `access.token.header.type.rfc9068=true`. Map one audience (`invitations-api`) and a string `client_id` (`invitations-web`) into access tokens only. The browser requests `openid` and one configured product scope, such as `invitations.write`. Match the scope in Keycloak and the server. The disposable Keycloak test uses `read`. Exclude offline access.
-* Set positive `AttemptTTL`, `IdleTTL`, `AbsoluteTTL` and `RefreshTimeout`. Keep idle at or below absolute expiry and align both with provider session lifetimes. Choose a nonnegative `RefreshBefore` shorter than the access lifetime. Budget time for the exchange and the separate bounded database completion. Synchronize provider, application and database clocks.
+* Set positive `AttemptTTL`, `IdleTTL`, `AbsoluteTTL` and `RefreshTimeout`. Keep idle at or below absolute expiry and align both with provider session lifetimes. Choose a nonnegative `RefreshBefore` shorter than the access lifetime. Synchronous renewal runs inside the request handler rather than a detached goroutine so `Shutdown.WaitTime` drains cleanly before closing the pool and trust source; budget `TimeoutMillis` and `Shutdown.WaitTime` for up to `2 * RefreshTimeout` (provider call plus bounded detached database completion), while the database refresh lease holds for `3 * RefreshTimeout`. Synchronize provider, application and database clocks.
 
 ### Check issued tokens
 
-Verify actual login and refresh responses against the [access token profile](token.go) and [browser OIDC token profiles](browser/oidc.go). The protected header must contain exactly `alg=RS256`, a nonempty `kid` and the expected `typ`. Use the configured issuer's [signing keys](keys.go). Check the exact issuer, one audience, `iat` and `exp`. When present, `nbf` must allow use now and `azp` must match the client.
+Verify actual login and refresh responses against the [access token profile](token.go) and [OIDC token profiles](oidc.go). The protected header must contain exactly `alg=RS256`, a nonempty `kid` and the expected `typ`. Use the configured issuer's [signing keys](keys.go). Check the exact issuer, one audience, `iat` and `exp`. When present, `nbf` must allow use now and `azp` must match the client.
 
 | Profile | Additional requirements |
 | --- | --- |
@@ -76,7 +76,7 @@ Keycloak sends `POST /auth/backchannel-logout` with a single `logout_token` in a
 
 ## Operate and recover
 
-Apply [attempts](browser/attempts.sql) and [sessions](browser/schema.sql) in the product's private schema with the migration role. Give the app role SELECT, INSERT, UPDATE and DELETE on those tables plus its [product-specific grants](../../../tests/adoption/testdata/invitations/grants.sql). Keep the same schema and key versions across replicas. The database holds cookie hashes and encrypted access and refresh tokens. Restrict access to attempts, which hold short-lived PKCE verifiers. Schedule `PruneAttempts` and `PruneSessions` to remove expired state. Drain requests before closing trust and the pool.
+Apply [attempts](browser/attempts.sql) and [sessions](browser/schema.sql) in the product's private schema with the migration role. Give the app role SELECT, INSERT, UPDATE and DELETE on those tables plus its [product-specific grants](../../../tests/adoption/testdata/invitations/grants.sql). Keep the same schema and key versions across replicas. The database holds cookie hashes and encrypted access and refresh tokens. Restrict access to attempts, which hold short-lived PKCE verifiers. Schedule `browser.PruneAttempts(ctx, pool)` and `browser.PruneSessions(ctx, pool)` to remove expired state. Drain requests before closing trust and the pool.
 
 ### Rotate keys
 
@@ -93,7 +93,7 @@ Publish old and new public keys with distinct IDs. Check propagation on every re
 | What happened | What to expect |
 | --- | --- |
 | The request could not be sent | The server can release the claim for another attempt. |
-| A dependency failed during renewal | The session can retain only the still-valid access token. Without usable access, expect `503` during the failure. |
+| A dependency failed during renewal | The session can retain only the still-valid access token. Without usable access, expect `503` during the failure rather than `401` so clients do not enter redirect loops against an unavailable provider. |
 | Keycloak returned `invalid_grant` or the response was lost after sending | Expect a new login. Never reuse a refresh token with an uncertain outcome. |
 | A replica stopped before confirming storage | Use the committed replacement or let the abandoned claim expire. Never clear a pending claim by hand. |
 
@@ -111,3 +111,12 @@ Publish old and new public keys with distinct IDs. Check propagation on every re
 Inspect structured logs and span events named `bearer authentication` (outcome) and `browser authentication` (action and outcome). Distinguish `insufficient_scope` from `jwks_unavailable`, `csrf denied` from `session unavailable`, and `refresh not_sent` from `refresh ambiguous`. A `logout accepted` followed by `revocation unavailable` means external revocation remains unconfirmed.
 
 Check [redaction](../../../tests/authentication/telemetry_test.go) at the application, ingress and exporter before enabling delivery. Exclude query strings, redirects with parameters, headers carrying credentials, cookies, forms, bodies and secrets. Keep account IDs, subjects, session IDs, token IDs and operation keys out of labels. Rehearse outage, rotation, restore and rollback through the target ingress separately from local checks.
+
+### Implementation invariants
+
+* **Account resolver errors.** Return `browser.ErrForbidden` (or `uuid.Nil, nil`) when an identity is unlinked or ineligible (`403 forbidden`). Any other non-nil error maps to `503 dependency_unavailable`, while canceled request contexts return without emitting an `unavailable` outcome.
+* **Advisory lock namespaces and order.** Session creation acquires the two-argument `prevLock` (`"prev\x00"` namespace) before the single-argument `sidLock` (`int64`). Back-channel revocation acquires only `sidLock`. Keep this order so concurrent relogin and back-channel logout serialize without deadlocking.
+* **Strict JWT JSON parsing.** Both JWT header and payload JSON pass through `encoding/json/jsontext` duplicate-key validation before `jwt/v5` decodes claims, rejecting duplicate-key smuggling.
+* **Refresh transport ambiguity and cleanup.** `httptrace.ClientTrace.GotConn` distinguishes pre-send failures (`errNotSent`, safe to release the refresh lease) from post-send uncertainty (leave the session revoked or let the lease expire). Post-exchange database commit and abort run under `context.WithoutCancel` with a bounded `RefreshTimeout` budget so a client disconnect cannot strand a rotated refresh token.
+* **Client Basic authentication.** Outbound token and revocation calls form-URL-escape `client_id` and `client_secret` per RFC 6749 section 2.3.1 before building the HTTP Basic header.
+* **Session AEAD associated data.** AES-256-GCM binds stored ciphertext to session metadata serialized via `encoding/json/v2` with explicit field tags (`browser/vault.go`). Treat those tag names and key set as a persisted wire format; changing them invalidates existing encrypted sessions.

@@ -1,3 +1,5 @@
+//go:build auth
+
 package booking_test
 
 import (
@@ -108,6 +110,32 @@ func TestBooking(t *testing.T) {
 		t.Fatal("a new login must rotate the cookie and preserve the customer")
 	}
 	ownReservation(t, expect(t, site.Serve, get(t, operation, again), 200))
+
+	expect(t, site.Serve, get(t, "/readyz", nil), 200)
+	expect(t, api.Serve, get(t, "/readyz", nil), 200)
+	_, err = pool.Exec(t.Context(), "ALTER TABLE reservations RENAME TO reservations_offline")
+	check(t, err)
+	expect(t, site.Serve, get(t, "/readyz", nil), 503)
+	expect(t, api.Serve, get(t, "/readyz", nil), 503)
+	_, err = pool.Exec(t.Context(), "ALTER TABLE reservations_offline RENAME TO reservations")
+	check(t, err)
+	expect(t, site.Serve, get(t, "/readyz", nil), 200)
+	expect(t, api.Serve, get(t, "/readyz", nil), 200)
+
+	_, err = pool.Exec(t.Context(), "DELETE FROM reservations; DELETE FROM customers")
+	check(t, err)
+	expect(t, site.Serve, get(t, "/auth/session", again), 403)
+	var remaining int
+	check(t, pool.QueryRow(t.Context(), "SELECT count(*) FROM customers").Scan(&remaining))
+	if remaining != 0 {
+		t.Fatalf("session verification recreated deleted customer (%d rows)", remaining)
+	}
+
+	p.Down(true)
+	defer p.Down(false)
+	p.Advance(2 * time.Hour)
+	expect(t, site.Serve, get(t, "/readyz", nil), 200)
+	expect(t, api.Serve, get(t, "/readyz", nil), 503)
 }
 
 func concurrentLogin(t *testing.T, serve http.HandlerFunc, pool *pgxpool.Pool, a, b *http.Request) (*http.Cookie, *http.Cookie) {

@@ -41,7 +41,7 @@ func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpoo
 		return nil, err
 	}
 	server, err := web.New("booking", c, func(ctx context.Context) bool {
-		return pool.Ping(ctx) == nil
+		return readySite(ctx, pool)
 	})
 	if err != nil {
 		return nil, err
@@ -66,7 +66,7 @@ func NewAPI(c local.Config, profile identity.Profile, scope string, trust *ident
 		return nil, err
 	}
 	server, err := web.New("booking-api", c, func(ctx context.Context) bool {
-		return trust.Ready(ctx) == nil && pool.Ping(ctx) == nil
+		return readyAPI(ctx, trust, pool)
 	})
 	if err != nil {
 		return nil, err
@@ -81,4 +81,31 @@ func NewAPI(c local.Config, profile identity.Profile, scope string, trust *ident
 		return resolve(ctx, caller.Issuer, caller.Subject, false)
 	}})
 	return server, nil
+}
+
+func readySite(ctx context.Context, pool *pgxpool.Pool) bool {
+	var ok bool
+	err := pool.QueryRow(ctx, `SELECT NOT pg_is_in_recovery()
+		AND NOT current_setting('transaction_read_only')::boolean
+		AND has_table_privilege('identity_sessions', 'SELECT, INSERT, UPDATE, DELETE')
+		AND has_table_privilege('identity_attempts', 'SELECT, INSERT, UPDATE, DELETE')
+		AND has_table_privilege('customers', 'SELECT, INSERT')
+		AND has_table_privilege('reservations', 'SELECT')
+		AND NOT EXISTS (SELECT cookie_hash, account_id, issuer, client_id, subject, sid, key_id, sealed, idle_until, absolute_until, version, refreshing_until FROM identity_sessions WHERE false)
+		AND NOT EXISTS (SELECT state_hash, binding_hash, issuer, client_id, origin, signing_out, previous, verifier, nonce, claimed, expires_at FROM identity_attempts WHERE false)
+		AND NOT EXISTS (SELECT account_id, issuer, subject FROM customers WHERE false)
+		AND NOT EXISTS (SELECT customer_id FROM reservations WHERE false)`).Scan(&ok)
+	return err == nil && ok
+}
+
+func readyAPI(ctx context.Context, trust *identity.Trust, pool *pgxpool.Pool) bool {
+	if trust.Ready(ctx) != nil {
+		return false
+	}
+	var ok bool
+	err := pool.QueryRow(ctx, `SELECT has_table_privilege('customers', 'SELECT')
+		AND has_table_privilege('reservations', 'SELECT')
+		AND NOT EXISTS (SELECT account_id, issuer, subject FROM customers WHERE false)
+		AND NOT EXISTS (SELECT customer_id FROM reservations WHERE false)`).Scan(&ok)
+	return err == nil && ok
 }

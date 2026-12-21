@@ -1,10 +1,9 @@
 package browser
 
 import (
-	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha256"
-	"encoding/json"
+	"encoding/json/v2"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,18 +12,23 @@ import (
 )
 
 type session struct {
-	Hash                       []byte
-	Account                    uuid.UUID
-	Issuer, ClientID, Audience string
-	Subject, SID               string
-	KeyID                      string
-	Version                    int64
+	Hash     []byte    `json:"Hash"`
+	Account  uuid.UUID `json:"Account"`
+	Issuer   string    `json:"Issuer"`
+	ClientID string    `json:"ClientID"`
+	Audience string    `json:"Audience"`
+	Subject  string    `json:"Subject"`
+	SID      string    `json:"SID"`
+	KeyID    string    `json:"KeyID"`
+	Version  int64     `json:"Version"`
 }
 
 type tokens struct {
-	Access, Refresh, Nonce string
-	Scope                  string
-	ExpiresAt              time.Time
+	Access    string    `json:"Access"`
+	Refresh   string    `json:"Refresh"`
+	Nonce     string    `json:"Nonce"`
+	Scope     string    `json:"Scope"`
+	ExpiresAt time.Time `json:"ExpiresAt"`
 }
 
 func cookieHash(cookie string) []byte {
@@ -33,18 +37,18 @@ func cookieHash(cookie string) []byte {
 }
 
 func (s *Server) session(cookie string) session {
+	return s.sessionByHash(cookieHash(cookie))
+}
+
+func (s *Server) sessionByHash(hash []byte) session {
 	return session{
-		Hash: cookieHash(cookie), Issuer: s.trust.Issuer(), ClientID: s.cfg.ClientID, Audience: s.cfg.Audience,
+		Hash: hash, Issuer: s.trust.Issuer(), ClientID: s.cfg.ClientID, Audience: s.cfg.Audience,
 	}
 }
 
 func (s *Server) vault(row session) (cipher.AEAD, []byte, error) {
-	block, err := aes.NewCipher(s.cfg.Keys[row.KeyID])
-	if err != nil {
-		return nil, nil, identity.ErrUnavailable
-	}
-	aead, err := cipher.NewGCMWithRandomNonce(block)
-	if err != nil {
+	aead := s.aeads[row.KeyID]
+	if aead == nil {
 		return nil, nil, identity.ErrUnavailable
 	}
 	binding, err := json.Marshal(row)

@@ -1,8 +1,11 @@
+//go:build auth
+
 package authentication_test
 
 import (
 	"context"
 	"encoding/json/v2"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,13 +18,14 @@ import (
 	"example.com/backend/internal/platform/web"
 
 	"github.com/google/uuid"
+	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
 )
 
 func TestCallbackBindsOneAttemptToOneBrowser(t *testing.T) {
 	f := setup(t)
 	expect(t, f.api, get("/auth/login?return_to=https://outside.invalid"), 400)
-	for _, name := range []string{"state", "issuer", "duplicate-code", "host", "path", "binding", "expired", "nonce", "pkce", "subjects", "unknown"} {
+	for _, name := range []string{"state", "issuer", "duplicate-code", "host", "path", "binding", "expired", "nonce", "pkce", "subjects", "sids", "missing-scope", "unknown"} {
 		t.Run(name, func(t *testing.T) {
 			location, binding := begin(t, f.api)
 			subject := "employee"
@@ -52,13 +56,18 @@ func TestCallbackBindsOneAttemptToOneBrowser(t *testing.T) {
 				f.exec(t, "UPDATE identity_attempts SET expires_at=clock_timestamp()-interval '1 second'")
 			case "subjects":
 				f.idp.ChangeAccessSubject(parse(t, callback).Query().Get("code"), "other")
+			case "sids":
+				f.idp.ChangeAccessSID(parse(t, callback).Query().Get("code"), "other-sid")
+			case "missing-scope":
+				f.idp.ChangeAccessScope(parse(t, callback).Query().Get("code"), "openid")
+				want = 403
 			case "unknown":
 				want = 403
 			}
 			before := f.idp.Exchanges()
 			expect(t, f.api, get(callback, binding), want)
 			switch name {
-			case "nonce", "pkce", "subjects", "unknown":
+			case "nonce", "pkce", "subjects", "sids", "missing-scope", "unknown":
 				before++
 			}
 			if f.idp.Exchanges() != before {
@@ -261,4 +270,96 @@ func TestBrowserWriteRequiresUnambiguousCredentialsOriginAndSessionCSRF(t *testi
 		t.Fatal("unexpected confirmation response")
 	}
 	f.count(t, "SELECT count(*) FROM confirmations WHERE value=5 AND account_id='"+account+"'", 1)
+}
+
+func TestCallbackReturns503OnProviderOrAccountLookupOutage(t *testing.T) {
+	t.Run("provider-outage", func(t *testing.T) {
+		f := setup(t)
+		location, binding := begin(t, f.api)
+		callback := f.idp.Authorize(t, location, "employee", "device-a")
+		f.idp.Down(true)
+		defer f.idp.Down(false)
+		expect(t, f.api, get(callback, binding), 503)
+		f.count(t, "SELECT count(*) FROM identity_sessions", 0)
+	})
+	t.Run("accounts-outage", func(t *testing.T) {
+		f := setup(t)
+		location, binding := begin(t, f.api)
+		callback := f.idp.Authorize(t, location, "employee", "device-a")
+		f.exec(t, "ALTER TABLE employees RENAME TO employees_offline")
+		defer f.exec(t, "ALTER TABLE employees_offline RENAME TO employees")
+		expect(t, f.api, get(callback, binding), 503)
+		f.count(t, "SELECT count(*) FROM identity_sessions", 0)
+	})
+}
+
+func TestBrowser503ClosesUnreadRequestBodyOverTCP(t *testing.T) {
+	f := setup(t)
+	c := f.login(t, "device-a")
+	token := csrf(t, f.api, c)
+	srv := httptest.NewServer(f.api)
+	defer srv.Close()
+	client := &http.Client{Transport: &http.Transport{}}
+	defer client.CloseIdleConnections()
+
+	f.idp.Down(true)
+	defer f.idp.Down(false)
+	f.idp.Advance(2 * time.Minute)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+confirm, strings.NewReader(`{"value":5}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Origin", origin)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-CSRF-Token", token)
+	req.AddCookie(c)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || !resp.Close {
+		t.Fatalf("POST 503 returned status=%d close=%v, want 503 with Connection: close", resp.StatusCode, resp.Close)
+	}
+	var problem struct {
+		Status int    `json:"status"`
+		Code   string `json:"code"`
+	}
+	if json.Unmarshal(body, &problem) != nil || problem.Status != http.StatusServiceUnavailable || problem.Code != "dependency_unavailable" {
+		t.Fatalf("unexpected 503 problem body %q", string(body))
+	}
+
+	getReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+session, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	getReq.AddCookie(c)
+	getResp, err := client.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, getResp.Body)
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusServiceUnavailable || getResp.Close {
+		t.Fatalf("GET 503 returned status=%d close=%v, want 503 keeping connection open", getResp.StatusCode, getResp.Close)
+	}
+}
+
+func TestBrowserRouteReturnsWithout503OrUnavailableLogOnCanceledContext(t *testing.T) {
+	f := setup(t)
+	c := f.login(t, "device-a")
+	logs := logtest.NewCollector(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	r := get(session, c).WithContext(ctx)
+	w := send(f.api, r)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("canceled browser route returned %d, want 500", w.Code)
+	}
+	if strings.Contains(logs.String(), `"outcome":"unavailable"`) {
+		t.Fatalf("canceled request logged unavailable: %s", logs.String())
+	}
 }

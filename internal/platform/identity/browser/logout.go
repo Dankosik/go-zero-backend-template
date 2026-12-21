@@ -2,10 +2,12 @@ package browser
 
 import (
 	"context"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 
 	"example.com/backend/internal/platform/identity"
@@ -14,44 +16,27 @@ import (
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	if !s.sameOrigin(r) {
-		reject(w, r, "logout", 403)
+		reject(w, r, "logout", http.StatusForbidden)
 		return
 	}
-	cookie, ok := sessionCookie(r)
-	if !ok {
-		reject(w, r, "logout", 401)
+	cookie, err := sessionCookie(r)
+	if err != nil {
+		reject(w, r, "logout", http.StatusUnauthorized)
 		return
 	}
 	web.CloseUnread(w, r)
 	ctx := r.Context()
-	var refresh string
-	var revokeUnavailable bool
-	if cookie != "" {
-		var err error
-		refresh, revokeUnavailable, err = s.revoke(ctx, cookie)
-		if err != nil {
-			reject(w, r, "logout", 503)
+	refresh, revokeUnavailable, err := s.revoke(ctx, cookie, bindingValue(r))
+	if err != nil {
+		if isCanceled(ctx, err) {
 			return
 		}
-	}
-	setCookie(w, identity.SessionCookie, "")
-	record(ctx, "logout", "accepted")
-	if r.URL.Path == "/auth/logout/sso" {
-		a, err := s.begin(w, r, "", true)
-		if err != nil {
-			reject(w, r, "sso", 503)
-			return
-		}
-		params := url.Values{
-			"client_id":                {s.cfg.ClientID},
-			"post_logout_redirect_uri": {s.cfg.Origin + "/auth/signed-out"},
-			"state":                    {a.state},
-		}
-		w.Header().Set("Location", s.trust.Issuer()+"/protocol/openid-connect/logout?"+params.Encode())
-		w.WriteHeader(http.StatusSeeOther)
+		reject(w, r, "logout", http.StatusServiceUnavailable)
 		return
 	}
+	setCookie(w, identity.SessionCookie, "")
 	setCookie(w, bindingCookie, "")
+	record(ctx, "logout", "accepted")
 	if refresh != "" {
 		s.revokeRefresh(ctx, refresh)
 	} else if revokeUnavailable {
@@ -60,20 +45,62 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *Server) logoutSSO(w http.ResponseWriter, r *http.Request) {
+	if !s.sameOrigin(r) {
+		reject(w, r, "logout", http.StatusForbidden)
+		return
+	}
+	cookie, err := sessionCookie(r)
+	if err != nil {
+		reject(w, r, "logout", http.StatusUnauthorized)
+		return
+	}
+	web.CloseUnread(w, r)
+	ctx := r.Context()
+	if cookie != "" {
+		if err := s.deleteSessionOnly(ctx, cookie); err != nil {
+			if isCanceled(ctx, err) {
+				return
+			}
+			reject(w, r, "logout", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	setCookie(w, identity.SessionCookie, "")
+	record(ctx, "logout", "accepted")
+	state, err := s.beginLogout(w, r, bindingValue(r))
+	if err != nil {
+		if isCanceled(ctx, err) {
+			return
+		}
+		reject(w, r, "sso", http.StatusServiceUnavailable)
+		return
+	}
+	params := url.Values{
+		"client_id":                {s.cfg.ClientID},
+		"post_logout_redirect_uri": {s.cfg.Origin + signedOutPath},
+		"state":                    {state},
+	}
+	w.Header().Set("Location", s.trust.Issuer()+"/protocol/openid-connect/logout?"+params.Encode())
+	w.WriteHeader(http.StatusSeeOther)
+}
+
 func (s *Server) revokeRefresh(ctx context.Context, refresh string) {
-	ctx, cancel := context.WithTimeout(ctx, s.cfg.RefreshTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, s.cfg.RefreshTimeout)
 	defer cancel()
 	form := url.Values{"token": {refresh}, "token_type_hint": {"refresh_token"}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.trust.Issuer()+"/protocol/openid-connect/revoke", strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, s.trust.Issuer()+"/protocol/openid-connect/revoke", strings.NewReader(form.Encode()))
 	if err != nil {
 		record(ctx, "revocation", "unavailable")
 		return
 	}
-	req.SetBasicAuth(url.QueryEscape(s.cfg.ClientID), url.QueryEscape(s.cfg.ClientSecret))
+	req.Header.Set("Authorization", s.revokeAuth)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := s.httpClient().Do(req)
+	resp, err := s.client.Do(req)
 	if err != nil {
-		record(ctx, "revocation", "unavailable")
+		if !isCanceled(ctx, err) {
+			record(ctx, "revocation", "unavailable")
+		}
 		return
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
@@ -91,11 +118,14 @@ func (s *Server) signedOut(w http.ResponseWriter, r *http.Request) {
 	}
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil || query.Has("error") {
-		reject(w, r, "sso", 400)
+		reject(w, r, "sso", http.StatusBadRequest)
 		return
 	}
 	if err := s.consumeLogout(r, one(query["state"])); err != nil {
-		reject(w, r, "sso", status(err, 400))
+		if isCanceled(r.Context(), err) {
+			return
+		}
+		reject(w, r, "sso", status(err, http.StatusBadRequest))
 		return
 	}
 	setCookie(w, bindingCookie, "")
@@ -109,22 +139,31 @@ func (s *Server) backchannel(w http.ResponseWriter, r *http.Request) {
 	media, _, err := mime.ParseMediaType(one(r.Header.Values("Content-Type")))
 	if err != nil || media != "application/x-www-form-urlencoded" || r.URL.RawQuery != "" ||
 		r.ContentLength > limit || len(r.Header.Values("Content-Encoding")) != 0 {
-		reject(w, r, "backchannel", 400)
+		reject(w, r, "backchannel", http.StatusBadRequest)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	if r.ParseForm() != nil || len(r.PostForm) != 1 || one(r.PostForm["logout_token"]) == "" {
-		reject(w, r, "backchannel", 400)
+	err = r.ParseForm()
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		reject(w, r, "backchannel", http.StatusRequestTimeout)
 		return
 	}
-	id, err := VerifyLogout(r.Context(), s.trust, r.PostForm.Get("logout_token"), s.cfg.ClientID)
+	if err != nil || len(r.PostForm) != 1 || one(r.PostForm["logout_token"]) == "" {
+		reject(w, r, "backchannel", http.StatusBadRequest)
+		return
+	}
+	ctx := r.Context()
+	id, err := s.trust.VerifyLogout(ctx, r.PostForm.Get("logout_token"), s.cfg.ClientID)
 	if err == nil {
-		err = s.revokeSID(r.Context(), id)
+		err = s.revokeSID(ctx, id)
 	}
 	if err != nil {
-		reject(w, r, "backchannel", status(err, 400))
+		if isCanceled(ctx, err) {
+			return
+		}
+		reject(w, r, "backchannel", status(err, http.StatusBadRequest))
 		return
 	}
-	record(r.Context(), "backchannel", "accepted")
+	record(ctx, "backchannel", "accepted")
 	w.WriteHeader(http.StatusOK)
 }

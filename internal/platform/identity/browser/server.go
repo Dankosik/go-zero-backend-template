@@ -2,10 +2,12 @@ package browser
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -41,46 +43,87 @@ type Config struct {
 }
 
 type Server struct {
-	cfg      Config
-	trust    *identity.Trust
-	pool     *pgxpool.Pool
-	accounts Accounts
-	oauth    oauth2.Config
+	cfg        Config
+	trust      *identity.Trust
+	pool       *pgxpool.Pool
+	accounts   Accounts
+	oauth      oauth2.Config
+	aeads      map[string]cipher.AEAD
+	client     *http.Client
+	revokeAuth string
 }
 
 func New(cfg Config, trust *identity.Trust, pool *pgxpool.Pool, accounts Accounts) (*Server, error) {
-	if trust == nil || trust.Issuer() == "" || pool == nil || accounts == nil {
-		return nil, errors.New("require issuer trust, session storage and account mapping")
+	if trust == nil || trust.Issuer() == "" {
+		return nil, errors.New("browser auth requires an initialized issuer trust source")
+	}
+	if pool == nil {
+		return nil, errors.New("browser auth requires a PostgreSQL pool")
+	}
+	if accounts == nil {
+		return nil, errors.New("browser auth requires an account resolver")
 	}
 	profile := identity.Profile{ClientID: cfg.ClientID, Audience: cfg.Audience}
-	if profile.Validate() != nil || !validOrigin(cfg.Origin) || strings.TrimSpace(cfg.ClientSecret) == "" ||
-		!identity.ValidScope(cfg.Scope) || cfg.Scope == "offline_access" || cfg.Scope == "openid" {
-		return nil, errors.New("invalid browser client profile")
+	if err := profile.Validate(); err != nil {
+		return nil, err
 	}
-	if cfg.AttemptTTL <= 0 || cfg.IdleTTL <= 0 || cfg.AbsoluteTTL < cfg.IdleTTL ||
-		cfg.RefreshTimeout <= 0 || cfg.RefreshBefore < 0 {
-		return nil, errors.New("invalid session or refresh limits")
+	if !validOrigin(cfg.Origin) {
+		return nil, errors.New("browser auth requires a canonical HTTPS origin")
+	}
+	if strings.TrimSpace(cfg.ClientSecret) == "" {
+		return nil, errors.New("browser auth requires a non-empty client secret")
+	}
+	if !identity.ValidScope(cfg.Scope) || cfg.Scope == "offline_access" || cfg.Scope == "openid" {
+		return nil, errors.New("browser auth requires one product scope other than openid or offline_access")
+	}
+	if cfg.AttemptTTL <= 0 {
+		return nil, errors.New("browser attempt TTL must be positive")
+	}
+	if cfg.IdleTTL <= 0 {
+		return nil, errors.New("browser idle TTL must be positive")
+	}
+	if cfg.AbsoluteTTL < cfg.IdleTTL {
+		return nil, errors.New("browser absolute TTL must be at least the idle TTL")
+	}
+	if cfg.RefreshTimeout <= 0 {
+		return nil, errors.New("browser refresh timeout must be positive")
+	}
+	if cfg.RefreshBefore < 0 {
+		return nil, errors.New("browser refresh lead time must not be negative")
 	}
 	if cfg.Keys[cfg.ActiveKey] == nil {
 		return nil, errors.New("missing active session key")
 	}
-	keys := make(map[string][]byte, len(cfg.Keys))
+	aeads := make(map[string]cipher.AEAD, len(cfg.Keys))
 	for version, key := range cfg.Keys {
 		if strings.TrimSpace(version) == "" || len(key) != 32 {
 			return nil, errors.New("expected a version and a 32-byte session key")
 		}
-		keys[version] = slices.Clone(key)
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return nil, err
+		}
+		aead, err := cipher.NewGCMWithRandomNonce(block)
+		if err != nil {
+			return nil, err
+		}
+		aeads[version] = aead
 	}
-	cfg.Keys = keys
+	cfg.Keys = nil
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	client := trust.Client()
+	client.Timeout = 0
+	creds := url.QueryEscape(cfg.ClientID) + ":" + url.QueryEscape(cfg.ClientSecret)
 	base := trust.Issuer() + "/protocol/openid-connect/"
 	return &Server{
 		cfg: cfg, trust: trust, pool: pool, accounts: accounts,
+		aeads: aeads, client: client,
+		revokeAuth: "Basic " + base64.StdEncoding.EncodeToString([]byte(creds)),
 		oauth: oauth2.Config{
 			ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret,
-			RedirectURL: cfg.Origin + "/auth/callback",
+			RedirectURL: cfg.Origin + callbackPath,
 			Scopes:      []string{"openid", cfg.Scope},
 			Endpoint: oauth2.Endpoint{
 				AuthURL: base + "auth", TokenURL: base + "token", AuthStyle: oauth2.AuthStyleInHeader,
@@ -102,18 +145,36 @@ func validOrigin(raw string) bool {
 	return true
 }
 
-func (s *Server) httpClient() *http.Client {
-	client := s.trust.Client()
-	client.Timeout = 0
-	return client
-}
-
 func (s *Server) oauthContext(ctx context.Context) context.Context {
-	return context.WithValue(ctx, oauth2.HTTPClient, s.httpClient())
+	return context.WithValue(ctx, oauth2.HTTPClient, s.client)
 }
 
 func record(ctx context.Context, action, outcome string) {
 	logx.WithContext(ctx).Infow("browser authentication", logx.Field("action", action), logx.Field("outcome", outcome))
 	trace.SpanFromContext(ctx).AddEvent("browser authentication", trace.WithAttributes(
 		attribute.String("action", action), attribute.String("outcome", outcome)))
+}
+
+func canceledErr(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func isCanceled(ctx context.Context, err error) bool {
+	return ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
+}
+
+func dbErr(ctx context.Context, err error) error {
+	if ctxErr := canceledErr(ctx, err); ctxErr != nil {
+		return ctxErr
+	}
+	return identity.ErrUnavailable
 }

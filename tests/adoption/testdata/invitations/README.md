@@ -6,9 +6,11 @@ An administrator links an invited employee's account UUID to the exact Keycloak 
 
 ## Assemble the application
 
-Use the `invitations-web` browser client, the `invitations-api` audience and the product's required scope. Serve the UI and API on the same HTTPS origin. Pass the configured trust source and application pool to `invitations.New`. It returns a go-zero server with the session middleware, authentication endpoints, generated operation and probes. The caller owns both dependencies even if construction fails. Drain the server before closing them. Readiness checks database connectivity so local logout remains available during a provider outage.
+Use the `invitations-web` browser client, the `invitations-api` audience and the product's required scope. Serve the UI and API on the same HTTPS origin. Pass the configured trust source and application pool to `invitations.New`. It returns a go-zero server with the session middleware, authentication endpoints, generated operation and probes. The caller owns both dependencies even if construction fails. Drain the server before closing them. Readiness checks writable database connectivity, required tables and runtime privileges without calling the issuer so local logout remains available during a provider outage.
 
-Apply the SQL once in an empty private schema as the migration owner. The [operator setup](../../../../deploy/postgres.sql) provides the `app` schema and a separate `invitations_app` role with schema usage. Point both logins at that schema. From the repository root, with the migration connection selected, run
+Apply the SQL once in an empty private schema as the migration owner. When adopting the repository's [operator setup](../../../../deploy/postgres.sql) and Goose runner (`dev/migrate`), wrap [attempts.sql](../../../../internal/platform/identity/browser/attempts.sql), [schema.sql](../../../../internal/platform/identity/browser/schema.sql), [invitations schema.sql](schema.sql) and [grants.sql](grants.sql) inside a versioned `-- +goose Up` migration with `app.`-qualified object names and the concrete `invitations_app` role. Do not initialize an `app` schema via standalone `psql -f` if you later plan to manage that same schema with `dev/migrate`, because standalone `psql` leaves Goose history uninitialized.
+
+For a standalone non-Goose database with a dedicated schema and `invitations_app` role, point both logins at that schema and run from the repository root with the migration connection selected:
 
 ```sh
 auth=internal/platform/identity/browser
@@ -51,7 +53,8 @@ Run `just tools --api` once if goctl is missing. The [script](generate.sh) stage
 service=tests/adoption/testdata/invitations
 bash "$service/generate.sh"
 git diff --exit-code -- "$service"
-go test -race -count=1 -v "./$service" ./tests/authentication
+go test -race -count=1 -v "./$service"
+go test -tags=auth -race -count=1 -v "./$service" ./tests/authentication
 ```
 
-Set `P15_DATABASE_URL` to an administrator connection on a disposable PostgreSQL instance before running the tests. Database cases skip when it is absent. The fixture creates isolated schemas and rolls back a temporary role. The [browser flow tests](../../../authentication) exercise the assembled server.
+Plain `go test` runs the database-free fail-closed handler checks without skipping. Set `P15_DATABASE_URL` to an administrator connection on a disposable PostgreSQL instance before running `-tags=auth`; tagged PostgreSQL tests fail immediately when `P15_DATABASE_URL` is absent. The fixture creates isolated schemas and rolls back a temporary role. The [browser flow tests](../../../authentication) exercise the assembled server.

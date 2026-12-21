@@ -437,4 +437,17 @@ func TestBearerTelemetry(t *testing.T) {
 			}
 		}
 	}
+
+	logs.Reset()
+	recorder.Reset()
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	r := httptest.NewRequestWithContext(canceled, "POST", "/items", strings.NewReader(bearerBody))
+	r.Header.Set("Authorization", valid)
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	api.server.Config.Handler.ServeHTTP(w, r)
+	if w.Code != http.StatusInternalServerError || strings.Contains(logs.String(), `"outcome":"jwks_unavailable"`) {
+		t.Fatalf("canceled request produced status %d and logs %s", w.Code, logs.String())
+	}
 }

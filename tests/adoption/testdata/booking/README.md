@@ -70,21 +70,27 @@ go mod tidy
 
 Keep the resulting module files. From this point the product needs only its
 own sources, Go dependencies and the test database. Inspect `go.mod` for local
-replacements and `go list -deps -test ./...` for unexpected imports.
+replacements, `go list -deps -test ./...` for unexpected imports and
+`go list -deps ./internal/platform/identity` to confirm the Bearer-only package
+does not pull `oauth2` or `pgx`.
 
 ## Exercise the copied product
 
-Set `P15_DATABASE_URL` privately to a disposable PostgreSQL database with
-permission to create schemas, at least three pool connections and the default
-read committed isolation level. The shared session isolation test also needs
-permission to create and assume a temporary role. Keep those permissions
-exclusive to the test setup. Each test creates and drops its own schema.
-Without that variable the PostgreSQL tests skip.
+Plain `go test` runs the database-free unit tests cleanly without skipping. For
+the PostgreSQL flow suite (`-tags=auth`), set `P15_DATABASE_URL` privately to a
+disposable PostgreSQL database with permission to create schemas, at least three
+pool connections and the default read committed isolation level. The shared
+session isolation test also needs permission to create and assume a temporary
+role. Keep those permissions exclusive to the test setup. Each test creates and
+drops its own schema; tagged PostgreSQL tests fail immediately when
+`P15_DATABASE_URL` is absent.
 
 ```sh
 go build -mod=readonly ./...
 go vet -mod=readonly ./...
+go vet -mod=readonly -tags=auth ./...
 go test -mod=readonly -race -count=1 -v ./...
+go test -mod=readonly -tags=auth -race -count=1 -v ./...
 ```
 
 Check that `TestBooking` passed. It holds a table lock until both callbacks

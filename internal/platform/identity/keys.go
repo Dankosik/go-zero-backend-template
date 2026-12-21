@@ -72,18 +72,14 @@ func (t *Trust) key(ctx context.Context, token *jwt.Token, typ string) (any, err
 		!validName(kid) || len(token.Signature) == 0 || !uniqueJWTFields(token.Raw) {
 		return nil, ErrInvalid
 	}
-	keys, refreshErr := t.snapshot(ctx)
-	if keys == nil {
-		return nil, refreshErr
+	snap := t.snapshot(ctx)
+	if key := snap.keys[kid]; key != nil {
+		return key, nil
 	}
-	key := keys[kid]
-	if key == nil {
-		if refreshErr != nil {
-			return nil, refreshErr
-		}
-		return nil, ErrInvalid
+	if snap.refreshErr != nil {
+		return nil, snap.refreshErr
 	}
-	return key, nil
+	return nil, ErrInvalid
 }
 
 func uniqueJWTFields(raw string) bool {

@@ -1,3 +1,5 @@
+//go:build auth
+
 package authentication_test
 
 import (
@@ -161,6 +163,15 @@ func expect(t *testing.T, api http.Handler, r *http.Request, status int) *httpte
 			json.Unmarshal(w.Body.Bytes(), &problem, json.RejectUnknownMembers(true)) != nil ||
 			problem.Status != status || problem.Code == "" || problem.Title == "" {
 			t.Errorf("expected a safe problem for %s", r.URL.Path)
+		}
+		if status == http.StatusServiceUnavailable {
+			wantCode := "dependency_unavailable"
+			if r.URL.Path == "/readyz" {
+				wantCode = "unavailable"
+			}
+			if problem.Code != wantCode {
+				t.Errorf("%s %s returned problem code %q, want %q", r.Method, r.URL.Path, problem.Code, wantCode)
+			}
 		}
 		for _, c := range w.Result().Cookies() {
 			if c.Name == "__Host-session" && c.Value != "" {

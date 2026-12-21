@@ -1,7 +1,15 @@
+//go:build auth
+
 package authentication_test
 
 import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -10,7 +18,15 @@ import (
 	"testing"
 	"time"
 
+	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/identity/identitytest"
+	"example.com/backend/internal/platform/local"
+	"example.com/backend/internal/platform/web"
+	"example.com/backend/tests/adoption/testdata/invitations"
+
+	"github.com/google/uuid"
+	"github.com/zeromicro/go-zero/core/logx/logtest"
+	"github.com/zeromicro/go-zero/rest"
 )
 
 func TestSSOReturnIsBoundAndSingleUseAfterImmediateLocalLogout(t *testing.T) {
@@ -33,6 +49,10 @@ func TestSSOReturnIsBoundAndSingleUseAfterImmediateLocalLogout(t *testing.T) {
 	expect(t, peer, get("/auth/signed-out?state=wrong", binding), 400)
 	expect(t, peer, get(path), 400)
 	expect(t, peer, get(path+"&error=denied", binding), 400)
+	expect(t, peer, get("https://outside.invalid"+path, binding), 400)
+	loginLoc, loginBinding := begin(t, peer)
+	loginState := parse(t, loginLoc).Query().Get("state")
+	expect(t, peer, get("/auth/signed-out?state="+url.QueryEscape(loginState), loginBinding), 400)
 	w = expect(t, peer, get(path, binding), 303)
 	if w.Header().Get("Location") != "/" {
 		t.Fatal("signed-out return did not clear the query")
@@ -70,9 +90,20 @@ func TestInvalidBackchannelLogoutCannotChangeASession(t *testing.T) {
 	valid := f.idp.SignLogout(t, nil)
 	wrongMedia := notice(valid)
 	wrongMedia.Header.Set("Content-Type", "application/json")
+	oversized := f.idp.SignLogout(t, map[string]any{"padding": strings.Repeat("a", 66000)})
+	chunkedOversized := notice(oversized)
+	chunkedOversized.ContentLength = -1
+	withQuery := notice(valid)
+	withQuery.URL.RawQuery = "extra=1"
+	compressed := notice(valid)
+	compressed.Header.Set("Content-Encoding", "gzip")
+	extraField := post("/auth/backchannel-logout", nil, "", url.Values{"logout_token": {valid}, "extra": {"1"}}.Encode())
+	extraField.Header.Del("Origin")
+	extraField.Header.Del("Sec-Fetch-Site")
+	extraField.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	for _, r := range []*http.Request{
 		notice(f.idp.Latest().ID), notice(badSignature), notice(valid, valid), wrongMedia,
-		notice(strings.Repeat("x", 65537)),
+		notice(oversized), chunkedOversized, withQuery, compressed, extraField,
 	} {
 		expect(t, f.api, r, 400)
 		csrf(t, f.api, c)
@@ -83,6 +114,9 @@ func TestBackchannelRevokesOnlyMatchingSessionsEvenOnRetry(t *testing.T) {
 	f := setup(t)
 	peer := f.replica(t)
 	a, a2, b := f.login(t, "device-a"), f.login(t, "device-a"), f.login(t, "device-b")
+	f.exec(t, `INSERT INTO identity_sessions (cookie_hash, account_id, issuer, client_id, subject, sid, key_id, sealed, idle_until, absolute_until)
+		SELECT decode(md5('other-client-session'), 'hex'), account_id, issuer, 'other-client', 'other-subject', sid, key_id, sealed, idle_until, absolute_until
+		FROM identity_sessions WHERE sid='device-a' LIMIT 1`)
 	expect(t, f.api, notice(f.idp.SignLogout(t, map[string]any{"sid": "unrelated"})), 200)
 	csrf(t, peer, a)
 	token := f.idp.SignLogout(t, map[string]any{"sub": nil})
@@ -96,6 +130,7 @@ func TestBackchannelRevokesOnlyMatchingSessionsEvenOnRetry(t *testing.T) {
 		expect(t, api, get(session, a2), 401)
 		csrf(t, api, b)
 	}
+	f.count(t, "SELECT count(*) FROM identity_sessions WHERE client_id='other-client' AND sid='device-a'", 1)
 	c := f.login(t, "device-c")
 	expect(t, f.api, notice(token), 200)
 	csrf(t, peer, b)
@@ -186,24 +221,24 @@ func TestBackchannelRevokesConcurrentSameSIDRelogin(t *testing.T) {
 		unlock()
 		<-relogin
 	}()
-	waitBlocked := func(want int) {
+	waitLock := func(query string, args ...any) {
 		t.Helper()
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
 			var blocked int
-			if err := f.pool.QueryRow(t.Context(),
-				`SELECT count(*) FROM pg_stat_activity
-				WHERE datname=current_database() AND pid<>pg_backend_pid() AND wait_event_type='Lock'`).Scan(&blocked); err != nil {
+			if err := f.pool.QueryRow(t.Context(), query, args...).Scan(&blocked); err != nil {
 				t.Fatal(err)
 			}
-			if blocked >= want {
+			if blocked >= 1 {
 				return
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-		t.Fatalf("timed out waiting for %d blocked queries", want)
+		t.Fatal("timed out waiting for advisory lock waiter")
 	}
-	waitBlocked(1)
+	waitLock(`SELECT count(*) FROM pg_locks
+		WHERE locktype='advisory' AND NOT granted AND objsubid=2
+		AND classid=(hashtext(current_schema())::bit(32)::bigint)::oid AND objid=1::oid`)
 	revoked := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		revoked <- send(peer, notice(f.idp.SignLogout(t, nil)))
@@ -213,7 +248,11 @@ func TestBackchannelRevokesConcurrentSameSIDRelogin(t *testing.T) {
 		unlock()
 		<-revoked
 	}()
-	waitBlocked(2)
+	sidSum := sha256.Sum256([]byte(f.idp.Issuer + "\x00" + f.cfg.ClientID + "\x00device-a"))
+	waitLock(`SELECT count(*) FROM pg_locks
+		WHERE locktype='advisory' AND NOT granted AND objsubid=1
+		AND classid=$1::oid AND objid=$2::oid`,
+		binary.BigEndian.Uint32(sidSum[:4]), binary.BigEndian.Uint32(sidSum[4:8]))
 	unlock()
 	rel, rev := <-relogin, <-revoked
 	if rev.Code != 200 {
@@ -225,5 +264,123 @@ func TestBackchannelRevokesConcurrentSameSIDRelogin(t *testing.T) {
 		if rel.Code == 303 {
 			expect(t, api, get(session, cookie(t, rel, http.SameSiteStrictMode)), 401)
 		}
+	}
+}
+
+func TestLocalLogoutInvalidatesInFlightBrowserCallback(t *testing.T) {
+	for _, withSession := range []bool{false, true} {
+		name := "without-session"
+		if withSession {
+			name = "with-session"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			var existing *http.Cookie
+			if withSession {
+				existing = f.login(t, "existing")
+			}
+			started := make(chan struct{})
+			resume := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(resume) })
+			paused, err := browser.New(f.cfg, f.trust(t), f.pool, func(ctx context.Context, issuer, subject string, login bool) (uuid.UUID, error) {
+				close(started)
+				select {
+				case <-ctx.Done():
+					return uuid.Nil, ctx.Err()
+				case <-resume:
+					return uuid.MustParse(account), nil
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := web.New("paused", local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 4, MaxBytes: 4096}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			paused.Register(s)
+			router, err := rest.NewServerless(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var loginCookies []*http.Cookie
+			if existing != nil {
+				loginCookies = []*http.Cookie{existing}
+			}
+			location, binding := begin(t, f.api, loginCookies...)
+			callback := f.idp.Authorize(t, location, "employee", "in-flight")
+			response := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				response <- send(http.HandlerFunc(router.Serve), get(callback, append(loginCookies, binding)...))
+				close(response)
+			}()
+			defer func() {
+				unblock()
+				<-response
+			}()
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("callback did not reach account lookup")
+			}
+			logoutReq := post(logout, existing, "", "")
+			logoutReq.AddCookie(binding)
+			expect(t, f.api, logoutReq, 204)
+			unblock()
+			if w := <-response; w.Code != http.StatusBadRequest || w.Header().Get("Set-Cookie") != "" {
+				t.Fatalf("in-flight callback after logout returned %d with Set-Cookie=%q, want 400 without cookie", w.Code, w.Header().Get("Set-Cookie"))
+			}
+			f.count(t, "SELECT count(*) FROM identity_sessions", 0)
+		})
+	}
+}
+
+func TestBackchannelBodyTimeoutReturns408(t *testing.T) {
+	f := setup(t)
+	logs := logtest.NewCollector(t)
+	c := local.Config{
+		Profile: "local", ListenOn: "127.0.0.1:8080",
+		TimeoutMillis: 150, MaxBytes: 65536, MaxConcurrent: 8,
+	}
+	server, err := invitations.New(c, f.cfg, f.trust(t), f.pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, err := rest.NewServerless(server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(router.Serve))
+	web.Options(c)(srv.Config)
+	srv.Start()
+	defer srv.Close()
+
+	conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(conn, "POST /auth/backchannel-logout HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 100\r\n\r\nlogout_token=partial"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("slow backchannel body returned %d, want 408 (%s)", resp.StatusCode, string(body))
+	}
+	var problem struct {
+		Status int    `json:"status"`
+		Code   string `json:"code"`
+	}
+	if json.Unmarshal(body, &problem) != nil || problem.Status != http.StatusRequestTimeout || problem.Code != "request_timeout" {
+		t.Fatalf("unexpected 408 problem body %q", string(body))
+	}
+	if !strings.Contains(logs.String(), `"outcome":"timeout"`) {
+		t.Fatalf("expected timeout outcome in logs: %s", logs.String())
 	}
 }

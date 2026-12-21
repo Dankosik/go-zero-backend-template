@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -166,17 +168,18 @@ func TestKeyRotationReplacesAllWarmProfiles(t *testing.T) {
 	check := func(k signingKey, want error) {
 		t.Helper()
 		ctx := t.Context()
+		bind := identity.IDBinding{ClientID: "web", Nonce: "nonce", AccessToken: "access"}
 		access, accessErr := trust.Access(ctx, k.sign(t, "at+jwt", s.claims("at+jwt")), identity.Profile{ClientID: "web", Audience: "api"})
-		idClaims, idErr := trust.Verify(ctx, k.sign(t, "JWT", s.claims("JWT")), "JWT", "web")
-		logoutClaims, logoutErr := trust.Verify(ctx, k.sign(t, "logout+jwt", s.claims("logout+jwt")), "logout+jwt", "web")
-		for name, err := range map[string]error{"access": accessErr, "id": idErr, "logout": logoutErr} {
+		id, idErr := trust.VerifyLoginID(ctx, k.sign(t, "JWT", s.claims("JWT")), bind)
+		refresh, refreshErr := trust.VerifyRefreshID(ctx, k.sign(t, "JWT", s.claims("JWT")), bind)
+		logout, logoutErr := trust.VerifyLogout(ctx, k.sign(t, "logout+jwt", s.claims("logout+jwt")), "web")
+		for name, err := range map[string]error{"access": accessErr, "id": idErr, "refresh": refreshErr, "logout": logoutErr} {
 			if !errors.Is(err, want) {
 				t.Fatalf("%s %s = %v, want %v", name, k.public.KID, err, want)
 			}
 		}
-		if want == nil && (idClaims["sub"] != access.Subject || idClaims["sid"] != access.SID ||
-			logoutClaims["sid"] != access.SID || idClaims["iss"] != s.cfg.Issuer ||
-			!access.HasScope("read") || access.HasScope("rea")) {
+		if want == nil && (id != refresh || id != logout || id.Subject != access.Subject || id.SID != access.SID ||
+			id.Issuer != s.cfg.Issuer || !access.HasScope("read") || access.HasScope("rea")) {
 			t.Fatal("profiles disagree on verified identity or scope")
 		}
 	}
@@ -201,11 +204,12 @@ func TestKeyOutageHasBoundedTrustAndColdRecovery(t *testing.T) {
 	trust := s.trust(t)
 	k := newSigningKey(t, "known")
 	raw := k.sign(t, "JWT", s.claims("JWT"))
+	bind := identity.IDBinding{ClientID: "web", Nonce: "nonce", AccessToken: "access"}
 	check := func(want error) {
 		t.Helper()
-		_, err := trust.Verify(t.Context(), raw, "JWT", "web")
+		_, err := trust.VerifyLoginID(t.Context(), raw, bind)
 		if !errors.Is(err, want) {
-			t.Fatalf("Verify = %v, want %v", err, want)
+			t.Fatalf("VerifyLoginID = %v, want %v", err, want)
 		}
 	}
 	if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
@@ -221,14 +225,14 @@ func TestKeyOutageHasBoundedTrustAndColdRecovery(t *testing.T) {
 	unknown := k
 	unknown.public.KID = "unknown"
 	missing := unknown.sign(t, "JWT", s.claims("JWT"))
-	if _, err := trust.Verify(t.Context(), missing, "JWT", "web"); !errors.Is(err, identity.ErrRefreshLimited) {
+	if _, err := trust.VerifyLoginID(t.Context(), missing, bind); !errors.Is(err, identity.ErrRefreshLimited) {
 		t.Fatalf("unconfirmed absence = %v", err)
 	}
 	s.handle(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("{")) })
 	s.clock.Add(59)
 	check(nil)
 	s.clock.Add(1)
-	if _, err := trust.Verify(t.Context(), missing, "JWT", "web"); err != identity.ErrUnavailable {
+	if _, err := trust.VerifyLoginID(t.Context(), missing, bind); err != identity.ErrUnavailable {
 		t.Fatalf("failed refresh = %v", err)
 	}
 	check(identity.ErrRefreshLimited)
@@ -238,7 +242,7 @@ func TestKeyOutageHasBoundedTrustAndColdRecovery(t *testing.T) {
 	s.publish(k.public)
 	s.clock.Add(60)
 	check(nil)
-	if _, err := trust.Verify(t.Context(), missing, "JWT", "web"); !errors.Is(err, identity.ErrInvalid) {
+	if _, err := trust.VerifyLoginID(t.Context(), missing, bind); !errors.Is(err, identity.ErrInvalid) {
 		t.Fatalf("confirmed absence = %v", err)
 	}
 }
@@ -250,9 +254,12 @@ func TestJWKSRequiresUsableSigningKeys(t *testing.T) {
 	enc := good
 	enc.USE = "enc"
 	enc.KID = "encryption"
+	rs512 := good
+	rs512.ALG = "RS512"
+	rs512.KID = "rs512"
 	invalid := good
 	invalid.N = "invalid"
-	for _, set := range [][]jwkset.JWKMarshal{{}, {enc}, {invalid}, {good, good}} {
+	for _, set := range [][]jwkset.JWKMarshal{{}, {enc}, {rs512}, {invalid}, {good, good}} {
 		s.publish(set...)
 		s.clock.Add(60)
 		if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
@@ -329,6 +336,7 @@ func TestConcurrentMissesShareOneBoundedFetch(t *testing.T) {
 	}
 	key.public.KID = "new"
 	token := key.sign(t, "JWT", s.claims("JWT"))
+	bind := identity.IDBinding{ClientID: "web", Nonce: "nonce", AccessToken: "access"}
 	started, release := make(chan struct{}, 1), make(chan struct{})
 	s.handle(func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -340,7 +348,6 @@ func TestConcurrentMissesShareOneBoundedFetch(t *testing.T) {
 		case <-r.Context().Done():
 			return
 		}
-		time.Sleep(100 * time.Millisecond)
 		_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{key.public}})
 	})
 	s.clock.Add(60)
@@ -348,7 +355,7 @@ func TestConcurrentMissesShareOneBoundedFetch(t *testing.T) {
 	defer cancel()
 	first := make(chan error, 1)
 	go func() {
-		_, err := trust.Verify(ctx, token, "JWT", "web")
+		_, err := trust.VerifyLoginID(ctx, token, bind)
 		first <- err
 	}()
 	select {
@@ -356,17 +363,26 @@ func TestConcurrentMissesShareOneBoundedFetch(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("refresh never started")
 	}
+	probeCtx, stopProbe := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer stopProbe()
+	if _, err := trust.VerifyLoginID(probeCtx, token, bind); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("concurrent waiter did not block on in-flight refresh: %v", err)
+	}
 	const n = 32
 	results := make(chan error, n)
+	var ready sync.WaitGroup
+	ready.Add(n)
 	for range n {
 		go func() {
-			_, err := trust.Verify(t.Context(), token, "JWT", "web")
+			ready.Done()
+			_, err := trust.VerifyLoginID(t.Context(), token, bind)
 			results <- err
 		}()
 	}
+	ready.Wait()
 	cancel()
-	if err := <-first; !errors.Is(err, identity.ErrUnavailable) {
-		t.Fatalf("canceled caller = %v", err)
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled caller = %v, want context.Canceled", err)
 	}
 	close(release)
 	for range n {
@@ -453,15 +469,62 @@ func TestZeroTrustFailsClosed(t *testing.T) {
 			if _, err := tc.trust.Access(t.Context(), "a.b.c", profile); !errors.Is(err, identity.ErrUnavailable) {
 				t.Fatalf("Access() = %v, want ErrUnavailable", err)
 			}
-			if _, err := tc.trust.Verify(t.Context(), "a.b.c", "JWT", "web"); !errors.Is(err, identity.ErrUnavailable) {
-				t.Fatalf("Verify() = %v, want ErrUnavailable", err)
+			if _, err := tc.trust.VerifyLoginID(t.Context(), "a.b.c", identity.IDBinding{ClientID: "web", Nonce: "nonce", AccessToken: "access"}); !errors.Is(err, identity.ErrUnavailable) {
+				t.Fatalf("VerifyLoginID() = %v, want ErrUnavailable", err)
+			}
+			if _, err := tc.trust.VerifyLogout(t.Context(), "a.b.c", "web"); !errors.Is(err, identity.ErrUnavailable) {
+				t.Fatalf("VerifyLogout() = %v, want ErrUnavailable", err)
 			}
 		})
 	}
 
 	s := newKeySource(t)
 	trust := s.trust(t)
-	if _, mutable := trust.Client().Transport.(*http.Transport); mutable {
+	clientBeforeClose := trust.Client()
+	if _, mutable := clientBeforeClose.Transport.(*http.Transport); mutable {
 		t.Fatal("Trust.Client() exposed mutable *http.Transport")
+	}
+	trust.Close()
+	for name, client := range map[string]*http.Client{"existing": clientBeforeClose, "fresh": trust.Client()} {
+		if resp, err := client.Get(trust.Issuer() + "/protocol/openid-connect/certs"); !errors.Is(err, identity.ErrUnavailable) {
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			t.Fatalf("%s Client() after Close() = %v, want ErrUnavailable", name, err)
+		}
+	}
+	if s.requests.Load() != 0 {
+		t.Fatalf("closed trust client made %d outbound requests", s.requests.Load())
+	}
+}
+
+func TestTrustRequiresTLS13(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{newSigningKey(t, "k").public}})
+	}))
+	srv.TLS = &tls.Config{MaxVersion: tls.VersionTLS12}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	trust, err := identity.NewTrust(identity.Config{
+		Issuer: srv.URL + "/realms/test", Roots: roots,
+		MaxAge: 2 * time.Minute, RefreshInterval: time.Minute, Timeout: time.Second, MaxBytes: 4096,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(trust.Close)
+	if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
+		t.Fatalf("Ready() on TLS 1.2 = %v, want ErrUnavailable", err)
+	}
+	if resp, err := trust.Client().Get(trust.Issuer() + "/protocol/openid-connect/certs"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("Client() accepted TLS 1.2")
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("TLS 1.2 server received %d requests", hits.Load())
 	}
 }

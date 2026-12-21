@@ -1,3 +1,5 @@
+//go:build auth
+
 package browser
 
 import (
@@ -7,9 +9,12 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/zeromicro/go-zero/core/logx/logtest"
 
 	"example.com/backend/internal/platform/identity"
 	"example.com/backend/internal/platform/identity/identitytest"
@@ -64,12 +69,12 @@ func TestRefreshSingleSenderAndLogout(t *testing.T) {
 			var want error
 			switch action {
 			case "logout":
-				if refresh, unavailable, err := b.revoke(ctx, cookie); err != nil || refresh != "" || !unavailable {
+				if refresh, unavailable, err := b.revoke(ctx, cookie, ""); err != nil || refresh != "" || !unavailable {
 					t.Fatal("local logout failed or reused a pending token")
 				}
 				want = identity.ErrInvalid
 			case "backchannel":
-				id := Identity{Issuer: f.provider.Issuer, Subject: "employee", SID: "device-a"}
+				id := identity.Principal{Issuer: f.provider.Issuer, Subject: "employee", SID: "device-a"}
 				if err := b.revokeSID(ctx, id); err != nil {
 					t.Fatal(err)
 				}
@@ -84,7 +89,7 @@ func TestRefreshSingleSenderAndLogout(t *testing.T) {
 				t.Fatal("refresh token sent more than once")
 			}
 			if action == "save" {
-				if refresh, unavailable, err := b.revoke(ctx, cookie); err != nil || unavailable || refresh != rotated.Refresh {
+				if refresh, unavailable, err := b.revoke(ctx, cookie, ""); err != nil || unavailable || refresh != rotated.Refresh {
 					t.Fatal("replica did not read the rotated token")
 				}
 			}
@@ -165,7 +170,7 @@ func TestRefreshConcurrentClaimRace(t *testing.T) {
 		t.Fatalf("provider received %d refresh submissions, want 1", f.provider.Refreshes())
 	}
 	f.check(t, b, cookie, false, nil)
-	if refresh, unavailable, err := b.revoke(ctx, cookie); err != nil || unavailable || refresh != rotated.Refresh {
+	if refresh, unavailable, err := b.revoke(ctx, cookie, ""); err != nil || unavailable || refresh != rotated.Refresh {
 		t.Fatalf("rotated token missing after claim race: %v", err)
 	}
 }
@@ -270,7 +275,7 @@ func TestRefreshSurvivesCallerCancellationAfterClaim(t *testing.T) {
 	if f.provider.Refreshes() != 1 {
 		t.Fatal("expected one refresh submission")
 	}
-	if refresh, unavailable, err := b.revoke(t.Context(), cookie); err != nil || unavailable || refresh != rotated.Refresh {
+	if refresh, unavailable, err := b.revoke(t.Context(), cookie, ""); err != nil || unavailable || refresh != rotated.Refresh {
 		t.Fatalf("rotated token was not preserved after caller disconnect: %v", err)
 	}
 }
@@ -448,5 +453,68 @@ func TestRefreshRejectsChangedGrants(t *testing.T) {
 				t.Fatal("unexpected submission count")
 			}
 		})
+	}
+}
+
+func TestRefreshBeforeSendReturnsInvalidWhenSessionRevoked(t *testing.T) {
+	f := newSessionTest(t)
+	f.cfg.RefreshTimeout = 400 * time.Millisecond
+	s := f.replica(t)
+	cookie := f.login(t, s, "device-a", nil)
+	f.provider.Advance(4 * time.Minute)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	s.oauth.Endpoint.TokenURL = "https://" + l.Addr().String() + "/token"
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = f.pool.Exec(t.Context(), "DELETE FROM identity_sessions WHERE cookie_hash=$1", cookieHash(cookie))
+		_ = conn.Close()
+	}()
+	f.check(t, s, cookie, false, identity.ErrInvalid)
+	<-done
+}
+
+func TestRefreshLogsUnavailableOnExpiredAccessToken(t *testing.T) {
+	f := newSessionTest(t)
+	s := f.replica(t)
+	cookie := f.login(t, s, "device-a", nil)
+	f.provider.Advance(6 * time.Minute)
+	f.provider.Refresh(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	logs := logtest.NewCollector(t)
+	f.check(t, s, cookie, false, identity.ErrUnavailable)
+	if !strings.Contains(logs.String(), `"action":"refresh"`) || !strings.Contains(logs.String(), `"outcome":"unavailable"`) {
+		t.Fatalf("missing refresh unavailable log on expired access token: %s", logs.String())
+	}
+}
+
+func TestRefreshLeaseCoversInBudgetExchangeAndFinish(t *testing.T) {
+	f := newSessionTest(t)
+	f.cfg.RefreshTimeout = 300 * time.Millisecond
+	s := f.replica(t)
+	cookie := f.login(t, s, "device-a", nil)
+	f.provider.Advance(6 * time.Minute)
+	rotated := rotatedPair(t, f.provider)
+	var lease time.Duration
+	f.provider.Refresh(func(w http.ResponseWriter, _ *http.Request) {
+		if err := f.pool.QueryRow(t.Context(),
+			"SELECT refreshing_until - clock_timestamp() FROM identity_sessions WHERE cookie_hash=$1", cookieHash(cookie)).Scan(&lease); err != nil {
+			t.Error(err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		_ = json.NewEncoder(w).Encode(rotated)
+	})
+	f.check(t, s, cookie, false, nil)
+	if lease <= 2*f.cfg.RefreshTimeout {
+		t.Fatalf("refresh lease %v did not leave headroom above 2*RefreshTimeout (%v)", lease, 2*f.cfg.RefreshTimeout)
 	}
 }

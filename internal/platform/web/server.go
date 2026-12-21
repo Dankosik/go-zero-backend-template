@@ -131,6 +131,11 @@ func Options(c local.Config) rest.StartOption {
 	}
 }
 
+func IsHealthProbe(r *http.Request) bool {
+	escaped := r.URL.EscapedPath()
+	return r.Method == http.MethodGet && (escaped == "/livez" || escaped == "/readyz")
+}
+
 func CloseUnread(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength != 0 {
 		w.Header().Set("Connection", "close")

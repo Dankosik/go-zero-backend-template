@@ -14,13 +14,16 @@ import (
 
 var errNotSent = errors.New("refresh not sent")
 
-func (s *Server) refresh(ctx context.Context, cookie string, row session, pair tokens, current identity.Access) (identity.Access, error) {
+func (s *Server) refresh(ctx context.Context, row session, pair tokens, current identity.Access) (identity.Access, error) {
 	claim, cancelClaim := context.WithTimeout(ctx, s.cfg.RefreshTimeout)
 	defer cancelClaim()
-	tag, err := s.pool.Exec(claim, `UPDATE identity_sessions SET refreshing_until=clock_timestamp()+2*$3::interval
+	tag, err := s.pool.Exec(claim, `UPDATE identity_sessions SET refreshing_until=clock_timestamp()+3*$3::interval
 		WHERE cookie_hash=$1 AND version=$2 AND refreshing_until IS NULL AND `+activeSession,
 		row.Hash, row.Version, s.cfg.RefreshTimeout)
-	if err != nil || tag.RowsAffected() == 0 {
+	if err != nil {
+		return identity.Access{}, dbErr(ctx, err)
+	}
+	if tag.RowsAffected() == 0 {
 		return identity.Access{}, identity.ErrUnavailable
 	}
 
@@ -40,46 +43,71 @@ func (s *Server) refresh(ctx context.Context, cookie string, row session, pair t
 		record(finish, "refresh", "not_sent")
 		tag, err := s.pool.Exec(finish, `UPDATE identity_sessions SET refreshing_until=NULL
 			WHERE cookie_hash=$1 AND version=$2 AND refreshing_until IS NOT NULL AND `+activeSession, row.Hash, row.Version)
-		if err != nil || tag.RowsAffected() == 0 || !current.ExpiresAt.After(s.cfg.Now()) {
+		if err != nil {
 			return identity.Access{}, identity.ErrUnavailable
 		}
-		return s.verifyAccess(finish, row, pair.Access)
-	case errors.Is(err, identity.ErrUnavailable) && current.ExpiresAt.After(s.cfg.Now()):
+		if tag.RowsAffected() == 0 {
+			return identity.Access{}, identity.ErrInvalid
+		}
+		if !current.ExpiresAt.After(s.cfg.Now()) {
+			return identity.Access{}, identity.ErrUnavailable
+		}
+		return s.verifyAccessDetached(finish, row, pair.Access)
+	case errors.Is(err, identity.ErrUnavailable):
 		record(finish, "refresh", "unavailable")
-		next = pair
-		next.Refresh = ""
+		if !current.ExpiresAt.After(s.cfg.Now()) {
+			return s.abortOrRecoverRefresh(detached, row, identity.ErrUnavailable)
+		}
+		retained := pair
+		retained.Refresh = ""
+		return s.commitTokens(detached, finish, row, retained, func(replacement session) (identity.Access, error) {
+			return s.verifyAccessDetached(finish, replacement, retained.Access)
+		})
 	case err != nil:
-		return s.resolve(finish, cookie, row, err)
+		return s.abortOrRecoverRefresh(detached, row, err)
 	}
 
+	return s.commitTokens(detached, finish, row, next, func(session) (identity.Access, error) {
+		if !access.ExpiresAt.After(s.cfg.Now()) {
+			return identity.Access{}, identity.ErrInvalid
+		}
+		return access, nil
+	})
+}
+
+func (s *Server) verifyAccessDetached(ctx context.Context, row session, raw string) (identity.Access, error) {
+	access, err := s.verifyAccess(ctx, row, raw)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return identity.Access{}, identity.ErrUnavailable
+	}
+	return access, err
+}
+
+func (s *Server) commitTokens(detached, finish context.Context, row session, pair tokens, verify func(session) (identity.Access, error)) (identity.Access, error) {
 	replacement := row
 	replacement.KeyID = s.cfg.ActiveKey
 	replacement.Version++
-	sealed, err := s.seal(replacement, next)
+	sealed, err := s.seal(replacement, pair)
 	if err != nil {
-		return s.resolve(finish, cookie, row, err)
+		return s.abortOrRecoverRefresh(detached, row, err)
 	}
-	tag, err = s.pool.Exec(finish, `UPDATE identity_sessions
+	tag, err := s.pool.Exec(finish, `UPDATE identity_sessions
 		SET key_id=$3, sealed=$4, version=version+1, refreshing_until=NULL
 		WHERE cookie_hash=$1 AND version=$2 AND refreshing_until IS NOT NULL AND `+activeSession,
 		row.Hash, row.Version, replacement.KeyID, sealed)
 	if err != nil {
-		return s.resolve(finish, cookie, row, identity.ErrUnavailable)
+		return s.abortOrRecoverRefresh(detached, row, identity.ErrUnavailable)
 	}
 	if tag.RowsAffected() == 0 {
 		return identity.Access{}, identity.ErrInvalid
 	}
-	if next.Refresh == "" {
-		return s.verifyAccess(finish, replacement, next.Access)
-	}
-	if !access.ExpiresAt.After(s.cfg.Now()) {
-		return identity.Access{}, identity.ErrInvalid
-	}
-	return access, nil
+	return verify(replacement)
 }
 
-func (s *Server) resolve(ctx context.Context, cookie string, row session, failure error) (identity.Access, error) {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM identity_sessions
+func (s *Server) abortOrRecoverRefresh(detached context.Context, row session, failure error) (identity.Access, error) {
+	cleanup, stop := context.WithTimeout(detached, s.cfg.RefreshTimeout)
+	defer stop()
+	tag, err := s.pool.Exec(cleanup, `DELETE FROM identity_sessions
 		WHERE cookie_hash=$1 AND version=$2 AND refreshing_until IS NOT NULL`, row.Hash, row.Version)
 	if err != nil {
 		return identity.Access{}, identity.ErrUnavailable
@@ -87,14 +115,17 @@ func (s *Server) resolve(ctx context.Context, cookie string, row session, failur
 	if tag.RowsAffected() == 1 {
 		return identity.Access{}, failure
 	}
-	confirmed, pair, pending, err := s.read(ctx, cookie)
+	confirmed, pair, err := s.read(cleanup, row.Hash)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return identity.Access{}, identity.ErrUnavailable
+		}
 		return identity.Access{}, err
 	}
-	if pending || confirmed.Version <= row.Version {
+	if confirmed.Version <= row.Version {
 		return identity.Access{}, identity.ErrUnavailable
 	}
-	return s.verifyAccess(ctx, confirmed, pair.Access)
+	return s.verifyAccessDetached(cleanup, confirmed, pair.Access)
 }
 
 func (s *Server) exchangeToken(ctx context.Context, pair tokens) (*oauth2.Token, error) {
@@ -128,6 +159,9 @@ func (s *Server) verifyRefresh(ctx context.Context, row session, pair tokens, to
 	}
 	access, err := s.verifyAccess(ctx, row, token.AccessToken)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return tokens{}, identity.Access{}, identity.ErrUnavailable
+		}
 		return tokens{}, identity.Access{}, err
 	}
 	previous := identity.Access{Scope: pair.Scope}
@@ -138,8 +172,13 @@ func (s *Server) verifyRefresh(ctx context.Context, row session, pair tokens, to
 	}
 	if extra := token.Extra("id_token"); extra != nil {
 		raw, _ := extra.(string)
-		id, err := VerifyID(ctx, s.trust, raw, row.ClientID, pair.Nonce, token.AccessToken, true)
+		id, err := s.trust.VerifyRefreshID(ctx, raw, identity.IDBinding{
+			ClientID: row.ClientID, Nonce: pair.Nonce, AccessToken: token.AccessToken,
+		})
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return tokens{}, identity.Access{}, identity.ErrUnavailable
+			}
 			return tokens{}, identity.Access{}, err
 		}
 		if id.Issuer != row.Issuer || id.Subject != row.Subject || id.SID != row.SID {

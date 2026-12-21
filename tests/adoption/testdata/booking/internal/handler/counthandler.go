@@ -24,6 +24,9 @@ func CountHandler(service *svc.ServiceContext) http.HandlerFunc {
 			web.Problem(w, http.StatusForbidden)
 			return
 		case err != nil:
+			if r.Context().Err() != nil {
+				return
+			}
 			web.DependencyUnavailable(w)
 			return
 		}
@@ -33,6 +36,9 @@ func CountHandler(service *svc.ServiceContext) http.HandlerFunc {
 		var result types.ReservationCount
 		err = service.Pool.QueryRow(r.Context(), "SELECT count(*) FROM reservations WHERE customer_id = $1", id).Scan(&result.Count)
 		if err != nil {
+			if r.Context().Err() != nil {
+				return
+			}
 			web.DependencyUnavailable(w)
 			return
 		}
