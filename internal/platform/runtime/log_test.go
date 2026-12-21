@@ -26,6 +26,10 @@ func TestSafeLogWriterFiltersUnknownFieldsAndRawErrors(t *testing.T) {
 		logx.Field("reason", marker),
 	)
 	writer.Error("listen tcp 127.0.0.1:8443: bind: address already in use")
+	writer.Info("Got signal terminated, shutting down...")
+	writer.Info("Got signal " + marker + ", shutting down...")
+	writer.Info("Still alive after 4s, going to force kill the process...")
+	writer.Info("Still alive after 127.0.0.1, going to force kill the process...")
 	writer.Stack("panic: " + marker)
 	writer.Severe("fatal: " + marker)
 	writer.Alert("alert: " + marker)
@@ -37,8 +41,11 @@ func TestSafeLogWriterFiltersUnknownFieldsAndRawErrors(t *testing.T) {
 		}
 	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if len(lines) != 5 {
-		t.Fatalf("got %d log lines, want 5: %s", len(lines), out)
+	if len(lines) != 9 {
+		t.Fatalf("got %d log lines, want 9: %s", len(lines), out)
+	}
+	if !strings.Contains(out, "Got signal terminated, shutting down...") || !strings.Contains(out, "Still alive after 4s, going to force kill the process...") {
+		t.Fatalf("safe log writer dropped shutdown lifecycle logs: %s", out)
 	}
 	var first map[string]any
 	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {

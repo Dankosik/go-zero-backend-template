@@ -72,6 +72,9 @@ func sanitizeMessage(v any) string {
 	if !ok || len(s) == 0 || len(s) > 80 {
 		return redactedLogMessage
 	}
+	if isSafeShutdownMessage(s) {
+		return s
+	}
 	for i := range len(s) {
 		c := s[i]
 		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != ' ' && c != '_' && c != '-' {
@@ -79,6 +82,38 @@ func sanitizeMessage(v any) string {
 		}
 	}
 	return s
+}
+
+func isSafeShutdownMessage(s string) bool {
+	if middle, ok := strings.CutPrefix(s, "Got signal "); ok {
+		if middle, ok = strings.CutSuffix(middle, ", shutting down..."); ok {
+			return len(middle) > 0 && safeTokenValue(middle)
+		}
+	}
+	if middle, ok := strings.CutPrefix(s, "Still alive after "); ok {
+		if middle, ok = strings.CutSuffix(middle, ", going to force kill the process..."); ok {
+			return len(middle) > 0 && len(middle) <= 24 && safeDurationValue(middle)
+		}
+	}
+	return false
+}
+
+func safeDurationValue(s string) bool {
+	dots := 0
+	for i := range len(s) {
+		c := s[i]
+		if c == '.' {
+			dots++
+			if dots > 1 {
+				return false
+			}
+			continue
+		}
+		if (c < '0' || c > '9') && (c < 'a' || c > 'z') {
+			return false
+		}
+	}
+	return true
 }
 
 func filterFields(fields []logx.LogField) []logx.LogField {
