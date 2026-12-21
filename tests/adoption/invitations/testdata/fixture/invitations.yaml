@@ -1,0 +1,16 @@
+ListenOn: 127.0.0.1:8443
+TimeoutMillis: 2000
+ShutdownWaitMillis: 5000
+MaxBytes: 4096
+MaxConcurrent: 8
+TLS:
+  CertFile: /config/server.crt
+  KeyFile: /config/server.key
+TokenFile: /config/token
+Postgres:
+  Address: postgres.test:5432
+  Database: invitations
+  User: invitations_app
+  PasswordFile: /config/password
+  CAFile: /config/ca.crt
+  MaxConns: 1
