@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"time"
 
 	"example.com/backend/internal/platform/local"
 
+	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
 )
@@ -38,6 +40,38 @@ func ValidateHTTPS(c local.Server) error {
 		return errors.New("ShutdownWaitMillis cannot cover HTTPS setup, response and cleanup")
 	}
 	return nil
+}
+
+type redactedTransportLog struct{}
+
+func (redactedTransportLog) Write(p []byte) (int, error) {
+	logx.Error("http_transport_error")
+	return len(p), nil
+}
+
+func configureServer(server *http.Server, c local.Server) {
+	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
+	server.ErrorLog = log.New(redactedTransportLog{}, "", 0)
+	server.ReadHeaderTimeout = min(timeout, headerLimit)
+	server.ReadTimeout = timeout
+	server.WriteTimeout = timeout + writeReserve
+	server.IdleTimeout = 30 * time.Second
+	server.MaxHeaderBytes = 16 << 10
+	server.MaxHeaderValueCount = 100
+	server.DisableGeneralOptionsHandler = true
+	router := server.Handler
+	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		defer cancel()
+		if r.ContentLength != 0 {
+			deadline, _ := ctx.Deadline()
+			_ = http.NewResponseController(w).SetReadDeadline(deadline)
+		}
+		r.Header.Del("Traceparent")
+		r.Header.Del("Tracestate")
+		r.Header.Del("Baggage")
+		router.ServeHTTP(w, r.WithContext(ctx))
+	})
 }
 
 func (s *Server) Serve(startup context.Context) error {

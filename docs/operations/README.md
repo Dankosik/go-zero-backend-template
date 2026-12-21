@@ -17,12 +17,12 @@ The [container check](../../tests/integration/protected_test.go) builds the exec
 | Input in the tested YAML | Operating meaning |
 | --- | --- |
 | `ListenOn: 0.0.0.0:8443`, `TLS.CertFile: /config/server.crt`, `TLS.KeyFile: /config/server.key` | HTTPS, HTTP/1.1 and TLS 1.3. Clients verify the server name or IP SAN against their approved root. An IPv6 listener uses brackets. |
-| `TimeoutMillis: 1000`, `MaxConcurrent: 4`, `MaxBytes: 4096`, `ShutdownWaitMillis: 4000` | Per-handler deadline, shared admission slots, body limit for decoders and total time from signal. `GET /v1/note` accepts no body. |
+| `TimeoutMillis: 1000`, `MaxConcurrent: 4`, `MaxBytes: 4096`, `ShutdownWaitMillis: 4550` | Per-handler deadline, shared admission slots, body limit for decoders and total time from signal. `GET /v1/note` accepts no body. |
 | `TokenFile: /config/token` | Test-only JSON contains a bearer token generated with `crypto/rand.Text()` and `expires` in Unix seconds. Replace the file atomically. Missing or expired trust blocks startup or withdraws readiness. No production issuer, background refresh or login is installed. |
 | `Postgres.Address: postgres.test:5432`, `Database: notes`, `User: notes_app`, `MaxConns: 4` | One pool, up to four sessions per process. The TLS DNS name must match the configured host. Check [connection limits and grants](../../internal/platform/postgres/README.md) with old and new processes active together. |
 | `Postgres.PasswordFile: /config/password`, `Postgres.CAFile: /config/postgres.crt` | SCRAM password and explicit database CA. Clear ambient `PG*` variables. Provision and [migrate](release.md#postgresql-artifacts) separately with `notes_migrator`. The API receives no migration secret. |
 
-Use regular files on responsive read-only mounts. The three-second startup deadline covers database acquisition, first query and the handoff to serving. File reads require a working filesystem. The API performs no DDL. It scans the same scoped title as the operation, accepting a missing row. A verified caller gets the stored title or 404. The other Notes fixture exercises transactional edits and optional Valkey. Orders exercises replay. Neither fixture's business rules belong in the shared runtime.
+Use regular files on responsive read-only mounts. The three-second startup deadline covers database acquisition, first query and the handoff to serving. File reads require a working filesystem. The API performs no DDL. It scans the same scoped title as the operation, accepting a missing row. A verified caller gets the stored title or 404. The other Notes fixture exercises transactional edits and optional Valkey. Orders exercises replay. Neither fixture's business rules belong in the shared runtime. The startup query preserves the underlying error. A blocked or disconnected store reports unavailability. Check privileges or schema on an access failure. The command never prints the driver error.
 
 ### Probes, failures and recovery
 
@@ -38,7 +38,12 @@ Protected routing errors follow the same admission and authentication rules. An 
 | `http_transport_error` | Inspect client protocol and trust from a controlled client. Native HTTP logs suppress addresses and driver details. The stock zrpc start path still emits raw bind failures. Protect its logs and requalify before exposing an RPC command. |
 | `stopping` followed by `users_done`, `postgres_closed`, `logger_closing` and exit 0 | Check the last response and durable outcome independently. A forced exit can omit any final message. Correlate supervisor status, last completed phase, process revision and image identity. |
 
-**Size shutdown from the last admission.** Allow the operation plus 500 ms for writing, 500 ms for drain polling and one second for cleanup. The default one-second wrap-up overlaps active requests. Require `ShutdownWaitMillis >= TimeoutMillis + 2000`. Header reads stay at one second. A peer cap starts at 25 ms and reserves at least 50 ms for the caller. Infrastructure adds its own withdrawal time and safety margin to the external grace period. Recheck slow clients and actual pool cleanup on the target platform.
+**Size HTTPS shutdown from the signal.** All values below are milliseconds. Let `T = TimeoutMillis` and `H = min(T, 1000)`. The fixed wrap-up overlaps active requests. A connection accepted just before listener closure can still need a TLS handshake and header read. Use the longer of the following bounds.
+
+- An admitted operation and its response need `T + 500`.
+- Wrap-up, handshake and headers need `1000 + 2 × H`.
+
+[ValidateHTTPS](../../internal/platform/web/serve.go) requires that longer bound plus 550 for shutdown polling including jitter and 1000 for cleanup. The minimum is 4550 at T = 1000 and 7050 at T = 5000. Update older HTTPS settings before replacing the process. The common server check still requires `ShutdownWaitMillis >= TimeoutMillis + 2000`. A peer cap starts at 25 and reserves at least 50 for the caller. Local anonymous commands keep their four-second budget. Infrastructure adds withdrawal time and a safety margin for scheduling and actual cleanup. Recheck both during rollouts.
 
 On TERM or INT withdraw new work, including requests on open connections. While reachable, liveness stays 200 and readiness and new operations return 503. After listener closure a transport failure is expected. Join handlers before closing dependencies. Reconcile an unknown commit under the original authorized scope, intent and key on the primary. Never infer rollback from a lost reply.
 

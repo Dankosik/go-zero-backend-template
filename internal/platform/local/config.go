@@ -16,7 +16,11 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 )
 
-const CallerReserve = 50 * time.Millisecond
+const (
+	CallerReserve     = 50 * time.Millisecond
+	shutdownReserve   = 2 * time.Second
+	maxDurationMillis = math.MaxInt64 / int64(time.Millisecond)
+)
 
 func WorkerContext(wait time.Duration) (context.Context, context.CancelFunc) {
 	proc.Setup(proc.ShutdownConf{WaitTime: wait})
@@ -40,11 +44,16 @@ func cancelOnStop(ctx context.Context, cancel context.CancelFunc) (context.Conte
 
 func StartWorkerTrace(name string) func() {
 	trace.StartAgent(trace.Config{Name: name})
-	RedactTraceErrors()
+	redactTraceErrors()
 	return trace.StopAgent
 }
 
-func RedactTraceErrors() {
+func ConfigureTrace() {
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	redactTraceErrors()
+}
+
+func redactTraceErrors() {
 	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {
 		logx.Error("telemetry delivery failed")
 	}))
@@ -79,64 +88,76 @@ type Peer struct {
 	TimeoutMillis int64
 }
 
-func loopback(address string) bool {
-	a, err := netip.ParseAddrPort(address)
-	return err == nil && a.Addr() == netip.MustParseAddr("127.0.0.1") && a.Port() != 0 && a.String() == address
-}
+var localAddress = netip.AddrFrom4([4]byte{127, 0, 0, 1})
 
 func (c Config) Validate() error {
-	switch {
-	case c.Profile != "local" || !loopback(c.ListenOn):
-		return errors.New("require local profile and 127.0.0.1:port")
-	case c.TimeoutMillis < 100 || c.TimeoutMillis > 2000:
+	if c.TimeoutMillis > 2000 {
 		return errors.New("TimeoutMillis must be 100..2000")
 	}
-	return c.Server().Validate()
+	listen, err := c.Server().validate()
+	if err != nil {
+		return err
+	}
+	if c.Profile != "local" || listen.Addr() != localAddress {
+		return errors.New("require local profile and 127.0.0.1:port")
+	}
+	return nil
 }
 
 func (c Server) Validate() error {
-	if _, err := endpoint.Listener(c.ListenOn); err != nil {
-		return err
+	_, err := c.validate()
+	return err
+}
+
+func (c Server) validate() (netip.AddrPort, error) {
+	listen, err := endpoint.Listener(c.ListenOn)
+	if err != nil {
+		return netip.AddrPort{}, err
 	}
 	switch {
-	case c.ShutdownWaitMillis < 2000 || c.ShutdownWaitMillis > time.Duration(math.MaxInt64).Milliseconds():
-		return errors.New("invalid shutdown duration")
-	case c.TimeoutMillis < 100 || c.TimeoutMillis > c.ShutdownWaitMillis-2000:
-		return errors.New("require at least 100ms operation time and 2s extra shutdown time")
+	case c.ShutdownWaitMillis < shutdownReserve.Milliseconds() || c.ShutdownWaitMillis > maxDurationMillis:
+		return netip.AddrPort{}, errors.New("invalid ShutdownWaitMillis duration")
+	case c.TimeoutMillis < 100 || c.TimeoutMillis > c.ShutdownWaitMillis-shutdownReserve.Milliseconds():
+		return netip.AddrPort{}, errors.New("require TimeoutMillis >= 100 and ShutdownWaitMillis >= TimeoutMillis + 2000")
 	case c.MaxBytes < 256 || c.MaxBytes > 1<<20:
-		return errors.New("MaxBytes must be 256..1048576")
+		return netip.AddrPort{}, errors.New("MaxBytes must be 256..1048576")
 	case c.MaxConcurrent < 1 || c.MaxConcurrent > 1024:
-		return errors.New("MaxConcurrent must be 1..1024")
+		return netip.AddrPort{}, errors.New("MaxConcurrent must be 1..1024")
 	}
-	return nil
+	return listen, nil
 }
 
 func (p Peer) Validate(c Config) error {
 	if err := c.Validate(); err != nil {
 		return err
 	}
-	if !loopback(p.Target) {
-		return errors.New("peer must use 127.0.0.1:port")
+	target, err := endpoint.Listener(p.Target)
+	if err != nil || target.Addr() != localAddress || p.Target == c.ListenOn {
+		return errors.New("peer must use a distinct 127.0.0.1:port")
 	}
-	return p.ValidateServer(c.Server())
+	return p.validateTimeout(c.TimeoutMillis)
 }
 
 func (p Peer) ValidateServer(c Server) error {
-	if err := c.Validate(); err != nil {
+	listen, err := c.validate()
+	if err != nil {
 		return err
 	}
 	host, port, err := endpoint.Target(p.Target)
 	if err != nil {
 		return err
 	}
-	listen := netip.MustParseAddrPort(c.ListenOn)
 	ip, _ := netip.ParseAddr(host)
 	if port == listen.Port() && (ip == listen.Addr() ||
 		listen.Addr().IsUnspecified() && (ip.IsLoopback() || host == "localhost") ||
 		listen.Addr().IsLoopback() && host == "localhost") {
 		return errors.New("peer must use a distinct address")
 	}
-	if p.TimeoutMillis < 25 || p.TimeoutMillis > c.TimeoutMillis-CallerReserve.Milliseconds() {
+	return p.validateTimeout(c.TimeoutMillis)
+}
+
+func (p Peer) validateTimeout(callerMillis int64) error {
+	if p.TimeoutMillis < 25 || p.TimeoutMillis > callerMillis-CallerReserve.Milliseconds() {
 		return errors.New("peer requires at least 25ms and a 50ms caller reserve")
 	}
 	return nil
@@ -149,7 +170,6 @@ func (c Config) Service(name string) service.ServiceConf {
 }
 
 func (c Server) Service(name string) service.ServiceConf {
-	otel.SetTextMapPropagator(propagation.TraceContext{})
 	return service.ServiceConf{
 		Name: name, Mode: service.ProMode,
 		Log:      logx.LogConf{Mode: "console", Encoding: "json", Level: "info"},

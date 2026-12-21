@@ -59,7 +59,7 @@ func newServer(c local.Server, conf service.ServiceConf, register func(*grpc.Ser
 	if err != nil {
 		return nil, err
 	}
-	local.RedactTraceErrors()
+	local.ConfigureTrace()
 
 	server.AddOptions(opts...)
 	server.AddOptions(

@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"log"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -131,8 +130,11 @@ func NewProtected(ctx context.Context, name string, c local.Server, files TLS, v
 		}
 	}
 	cert, err := tls.LoadX509KeyPair(files.CertFile, files.KeyFile)
+	if err != nil {
+		return nil, ErrTrust
+	}
 	leaf, now := cert.Leaf, time.Now()
-	if err != nil || leaf == nil || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) ||
+	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) ||
 		len(leaf.ExtKeyUsage) > 0 && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageAny) {
 		return nil, ErrTrust
 	}
@@ -160,7 +162,7 @@ func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, veri
 	if err != nil {
 		return nil, err
 	}
-	local.RedactTraceErrors()
+	local.ConfigureTrace()
 	server.Use(admission)
 	server.AddRoutes([]rest.Route{
 		{Method: http.MethodGet, Path: "/livez", Handler: func(w http.ResponseWriter, r *http.Request) {
@@ -177,38 +179,6 @@ func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, veri
 		}},
 	})
 	return &Server{Routes: server, config: c, identity: identity}, nil
-}
-
-type transportLog struct{}
-
-func (transportLog) Write(p []byte) (int, error) {
-	logx.Error("http_transport_error")
-	return len(p), nil
-}
-
-func configureServer(server *http.Server, c local.Server) {
-	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
-	server.ErrorLog = log.New(transportLog{}, "", 0)
-	server.ReadHeaderTimeout = min(timeout, headerLimit)
-	server.ReadTimeout = timeout
-	server.WriteTimeout = timeout + writeReserve
-	server.IdleTimeout = 30 * time.Second
-	server.MaxHeaderBytes = 16 << 10
-	server.MaxHeaderValueCount = 100
-	server.DisableGeneralOptionsHandler = true
-	router := server.Handler
-	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), timeout)
-		defer cancel()
-		if r.ContentLength != 0 {
-			deadline, _ := ctx.Deadline()
-			_ = http.NewResponseController(w).SetReadDeadline(deadline)
-		}
-		r.Header.Del("Traceparent")
-		r.Header.Del("Tracestate")
-		r.Header.Del("Baggage")
-		router.ServeHTTP(w, r.WithContext(ctx))
-	})
 }
 
 func failure(status int) http.HandlerFunc {

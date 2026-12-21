@@ -6,7 +6,19 @@ import (
 	"math"
 	"testing"
 	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 )
+
+func TestServiceConfigPreservesProcessTracing(t *testing.T) {
+	defer otel.SetTextMapPropagator(otel.GetTextMapPropagator())
+	otel.SetTextMapPropagator(propagation.Baggage{})
+	_ = (Server{ShutdownWaitMillis: 4000}).Service("settings")
+	if _, ok := otel.GetTextMapPropagator().(propagation.Baggage); !ok {
+		t.Fatal("reading service settings changed global propagation")
+	}
+}
 
 func TestStartupDeadline(t *testing.T) {
 	const budget = 3 * time.Second
