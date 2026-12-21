@@ -18,7 +18,7 @@ func CountHandler(service *svc.ServiceContext) http.HandlerFunc {
 		err := service.Pool.QueryRow(r.Context(), "SELECT count(*) "+visible+" AND r.customer_id = $1",
 			member.id, member.office).Scan(&result.Count)
 		if err != nil {
-			problem(w, err)
+			problem(w, r, err)
 			return
 		}
 		web.JSON(w, http.StatusOK, result, "")

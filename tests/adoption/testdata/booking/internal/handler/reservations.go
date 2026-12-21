@@ -27,7 +27,7 @@ type staff struct {
 func employee(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (staff, bool) {
 	id, err := s.Customer(r.Context())
 	if err != nil {
-		problem(w, err)
+		problem(w, r, err)
 		return staff{}, false
 	}
 	member := staff{id: id}
@@ -37,7 +37,7 @@ func employee(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (st
 		return staff{}, false
 	}
 	if err != nil {
-		problem(w, err)
+		problem(w, r, err)
 		return staff{}, false
 	}
 	return member, true
@@ -68,7 +68,7 @@ func GetReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 			return
 		}
 		if err != nil {
-			problem(w, err)
+			problem(w, r, err)
 			return
 		}
 		web.JSON(w, http.StatusOK, result, "")
@@ -101,7 +101,7 @@ func CreateReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 		}
 		id, err := reserve(r.Context(), s.Pool, member, key, req.Room)
 		if err != nil {
-			problem(w, err)
+			problem(w, r, err)
 			return
 		}
 		web.JSON(w, http.StatusCreated, types.Created{ID: id}, "/v1/reservations/"+id)
@@ -161,7 +161,7 @@ func reserve(ctx context.Context, pool *pgxpool.Pool, member staff, key, room st
 	return id, nil
 }
 
-func problem(w http.ResponseWriter, err error) {
+func problem(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, postgres.ErrCommitUnknown):
 		web.OutcomeUnknown(w)
@@ -176,7 +176,9 @@ func problem(w http.ResponseWriter, err error) {
 	case errors.Is(err, context.DeadlineExceeded):
 		web.Problem(w, http.StatusGatewayTimeout)
 	case errors.Is(err, context.Canceled):
-		web.Problem(w, http.StatusInternalServerError)
+		if r.Context().Err() == nil {
+			web.Problem(w, http.StatusInternalServerError)
+		}
 	default:
 		web.DependencyUnavailable(w)
 	}
