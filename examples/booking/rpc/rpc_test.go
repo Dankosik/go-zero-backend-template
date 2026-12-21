@@ -1,0 +1,241 @@
+package bookingrpc_test
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	bookingrpc "example.com/backend/examples/booking/rpc"
+	"example.com/backend/examples/booking/rpc/gen/bookingv1"
+	"example.com/backend/internal/platform/delegation"
+	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/web"
+
+	"github.com/MicahParks/jwkset"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+	"github.com/zeromicro/go-zero/rest"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+type stubBookingClient struct {
+	fn func(context.Context, *bookingv1.CreateReservationRequest, ...grpc.CallOption) (*bookingv1.CreateReservationResponse, error)
+}
+
+func (s stubBookingClient) CreateReservation(ctx context.Context, req *bookingv1.CreateReservationRequest, opts ...grpc.CallOption) (*bookingv1.CreateReservationResponse, error) {
+	return s.fn(ctx, req, opts...)
+}
+
+func TestBookingRPCValidation(t *testing.T) {
+	if _, err := bookingrpc.NewHandler(nil); err == nil {
+		t.Fatal("accepted nil database pool")
+	}
+
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwk, err := jwkset.NewJWKFromKey(&priv.PublicKey, jwkset.JWKOptions{
+		Metadata: jwkset.JWKMetadataOptions{KID: "k1", USE: "sig", ALG: "RS256"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var issuerURL string
+	sign := func(claims jwt.MapClaims) string {
+		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+		tok.Header["typ"] = "at+jwt"
+		tok.Header["kid"] = "k1"
+		raw, err := tok.SignedString(priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	oidcSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/realms/test/protocol/openid-connect/certs":
+			_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{jwk.Marshal()}})
+		case "/realms/test/protocol/openid-connect/token":
+			if err := r.ParseForm(); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			now := time.Now().Unix()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": sign(jwt.MapClaims{
+					"iss": issuerURL, "aud": "booking-rpc", "client_id": "booking-portal", "azp": "booking-portal",
+					"sub": "employee", "sid": "s1", "jti": uuid.NewString(),
+					"scope": r.PostForm.Get("scope"), "iat": now, "exp": now + 30,
+				}),
+				"token_type":        "Bearer",
+				"issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer oidcSrv.Close()
+	issuerURL = oidcSrv.URL + "/realms/test"
+
+	roots := x509.NewCertPool()
+	roots.AddCert(oidcSrv.Certificate())
+	trust, err := identity.NewTrust(identity.Config{
+		Issuer: issuerURL, Roots: roots,
+		RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second, MaxBytes: 16 << 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer trust.Close()
+
+	ex, err := delegation.NewExchanger(trust, delegation.ExchangerConfig{
+		ClientID: "booking-portal", ClientSecret: "portal-secret", Timeout: time.Second, MaxBytes: 8192,
+		Targets: map[string]delegation.Target{"booking": {Audience: "booking-rpc"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	certFile, keyFile := dir+"/s.pem", dir+"/s.key"
+	writeBookingSelfSigned(t, certFile, keyFile)
+
+	var rpcErr error
+	var rpcReply *bookingv1.CreateReservationResponse
+	client := stubBookingClient{fn: func(_ context.Context, _ *bookingv1.CreateReservationRequest, opts ...grpc.CallOption) (*bookingv1.CreateReservationResponse, error) {
+		if len(opts) != 1 {
+			return nil, errors.New("missing per-RPC credentials")
+		}
+		return rpcReply, rpcErr
+	}}
+	srv, err := bookingrpc.MountPortal(t.Context(), bookingrpc.PortalConfig{
+		Server:     local.Server{ListenOn: "127.0.0.1:8444", TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 5000},
+		TLS:        web.TLS{CertFile: certFile, KeyFile: keyFile},
+		Profile:    identity.Profile{ClientID: "booking-web", Audience: "booking-portal"},
+		TargetName: "booking",
+	}, trust, ex, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Routes.Stop()
+	router, err := rest.NewServerless(srv.Routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Unix()
+	fullTok := sign(jwt.MapClaims{
+		"iss": issuerURL, "aud": "booking-portal", "client_id": "booking-web", "azp": "booking-web",
+		"sub": "employee", "sid": "s1", "jti": uuid.NewString(),
+		"scope": "booking.read booking.write", "iat": now - 5, "exp": now + 120,
+	})
+	readTok := sign(jwt.MapClaims{
+		"iss": issuerURL, "aud": "booking-portal", "client_id": "booking-web", "azp": "booking-web",
+		"sub": "employee", "sid": "s1", "jti": uuid.NewString(),
+		"scope": "booking.read", "iat": now - 5, "exp": now + 120,
+	})
+
+	call := func(tok, key, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/reservations", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+tok)
+		r.Header.Set("Content-Type", "application/json")
+		if key != "" {
+			r.Header.Set("Idempotency-Key", key)
+		}
+		w := httptest.NewRecorder()
+		router.Serve(w, r)
+		return w
+	}
+
+	key := `"` + uuid.NewString() + `"`
+	if w := call(readTok, key, "{"); w.Code != http.StatusForbidden {
+		t.Fatalf("read-only scope HTTP %d, want 403", w.Code)
+	}
+	if w := call(fullTok, "bad", `{"room":"R1"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad key HTTP %d, want 400", w.Code)
+	}
+
+	createdID := uuid.NewString()
+	rpcReply, rpcErr = &bookingv1.CreateReservationResponse{Id: new(createdID)}, nil
+	w := call(fullTok, key, `{"room":"R1"}`)
+	if w.Code != http.StatusCreated || w.Header().Get("Location") != "/v1/reservations/"+createdID {
+		t.Fatalf("created HTTP %d loc=%q", w.Code, w.Header().Get("Location"))
+	}
+
+	for _, tc := range []struct {
+		name     string
+		reply    *bookingv1.CreateReservationResponse
+		err      error
+		wantHTTP int
+		wantCode string
+	}{
+		{"invalid_id", &bookingv1.CreateReservationResponse{Id: new("not-a-uuid")}, nil, 502, "invalid_reply"},
+		{"invalid_arg", nil, status.Error(codes.InvalidArgument, "InvalidArgument"), 400, "invalid_request"},
+		{"denied", nil, status.Error(codes.PermissionDenied, "PermissionDenied"), 403, "forbidden"},
+		{"occupied", nil, status.Error(codes.AlreadyExists, "AlreadyExists"), 409, "conflict"},
+		{"mismatch", nil, status.Error(codes.FailedPrecondition, "FailedPrecondition"), 422, "idempotency_payload_mismatch"},
+		{"unauth_unexpired", nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 503, "dependency_unavailable"},
+		{"unavailable", nil, status.Error(codes.Unavailable, "Unavailable"), 503, "dependency_unavailable"},
+		{"deadline_unknown", nil, status.Error(codes.DeadlineExceeded, "DeadlineExceeded"), 500, "outcome_unknown"},
+		{"internal_unknown", nil, status.Error(codes.Internal, "Internal"), 500, "outcome_unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rpcReply, rpcErr = tc.reply, tc.err
+			w := call(fullTok, key, `{"room":"R1"}`)
+			var p struct {
+				Status int
+				Code   string
+			}
+			if w.Code != tc.wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != tc.wantCode {
+				t.Fatalf("%s: got %d %s, want %d %s", tc.name, w.Code, p.Code, tc.wantHTTP, tc.wantCode)
+			}
+		})
+	}
+}
+
+func writeBookingSelfSigned(t *testing.T, certPath, keyPath string) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    now.Add(-time.Minute),
+		NotAfter:     now.Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"portal.test"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}), 0600); err != nil {
+		t.Fatal(err)
+	}
+}

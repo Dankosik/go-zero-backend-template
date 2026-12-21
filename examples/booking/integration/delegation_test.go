@@ -1,0 +1,455 @@
+//go:build integration
+
+package booking_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	bookingrpc "example.com/backend/examples/booking/rpc"
+	"example.com/backend/examples/booking/rpc/gen/bookingv1"
+	"example.com/backend/internal/platform/delegation"
+	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/web"
+	"example.com/backend/tests/fixtures/mtls"
+	"example.com/backend/tests/fixtures/oidc"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	health "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+)
+
+const bookingPortalSecret = "booking-portal-secret-canary"
+
+type bookingChild struct {
+	cmd  *exec.Cmd
+	logs bytes.Buffer
+}
+
+func (p *bookingChild) stop(t *testing.T) string {
+	t.Helper()
+	if p.cmd == nil || p.cmd.Process == nil {
+		return p.logs.String()
+	}
+	_ = p.cmd.Process.Signal(syscall.SIGTERM)
+	guard := time.AfterFunc(6*time.Second, func() { _ = p.cmd.Process.Kill() })
+	defer guard.Stop()
+	err := p.cmd.Wait()
+	p.cmd = nil
+	if err != nil {
+		t.Fatalf("child process exited with error: %v\n%s", err, p.logs.String())
+	}
+	return p.logs.String()
+}
+
+func bookingFreeAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	check(t, err)
+	addr := l.Addr().String()
+	_ = l.Close()
+	return addr
+}
+
+func loadBookingTrust(t *testing.T, issuerURL, caFile string) *identity.Trust {
+	t.Helper()
+	caPEM, err := os.ReadFile(caFile)
+	check(t, err)
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		t.Fatal("invalid OIDC CA")
+	}
+	trust, err := identity.NewTrust(identity.Config{
+		Issuer: issuerURL, Roots: roots,
+		RefreshInterval: 100 * time.Millisecond, MaxAge: 500 * time.Millisecond,
+		Timeout: time.Second, MaxBytes: 64 << 10,
+	})
+	check(t, err)
+	return trust
+}
+
+func serveBookingRPCChild(t *testing.T) {
+	t.Helper()
+	dir := os.Getenv("TEST_BKG_DIR")
+	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_BKG_DSN"))
+	check(t, err)
+	cfg.ConnConfig.RuntimeParams["search_path"] = os.Getenv("TEST_BKG_SCHEMA")
+	cfg.ConnConfig.RuntimeParams["role"] = os.Getenv("TEST_BKG_DB_ROLE")
+	cfg.ConnConfig.RuntimeParams["default_transaction_isolation"] = "repeatable read"
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	check(t, err)
+	defer pool.Close()
+
+	trust := loadBookingTrust(t, os.Getenv("TEST_BKG_ISSUER"), filepath.Join(dir, "oidc-ca.pem"))
+	defer trust.Close()
+
+	server, err := bookingrpc.NewServer(ctx, bookingrpc.ServerConfig{
+		Server: local.Server{
+			ListenOn: os.Getenv("TEST_BKG_LISTEN"), TimeoutMillis: 2500,
+			MaxBytes: 4096, MaxConcurrent: 8, ShutdownWaitMillis: 5000,
+		},
+		TLS: peer.TLS{
+			CAFile:   filepath.Join(dir, "ca.pem"),
+			CertFile: filepath.Join(dir, "server.pem"),
+			KeyFile:  filepath.Join(dir, "server.key"),
+		},
+		Audience: "booking-rpc",
+		Peers: map[string]delegation.PeerPolicy{
+			"portal.test": {
+				ClientID: "booking-portal",
+				Methods: map[string]delegation.Grant{
+					health.Health_Check_FullMethodName:                        delegation.ServiceOnly,
+					bookingv1.BookingService_CreateReservation_FullMethodName: delegation.RequiresUser,
+				},
+			},
+			"other.test": {
+				ClientID: "other-portal",
+				Methods: map[string]delegation.Grant{
+					bookingv1.BookingService_CreateReservation_FullMethodName: delegation.RequiresUser,
+				},
+			},
+			"probe.test": {
+				Methods: map[string]delegation.Grant{
+					health.Health_Check_FullMethodName: delegation.ServiceOnly,
+				},
+			},
+		},
+	}, trust, pool)
+	check(t, err)
+	defer server.Stop()
+	server.Start()
+}
+
+func serveBookingPortalChild(t *testing.T) {
+	t.Helper()
+	dir := os.Getenv("TEST_BKG_DIR")
+	trust := loadBookingTrust(t, os.Getenv("TEST_BKG_ISSUER"), filepath.Join(dir, "oidc-ca.pem"))
+	defer trust.Close()
+
+	srvCfg := local.Server{
+		ListenOn: os.Getenv("TEST_BKG_LISTEN"), TimeoutMillis: 3000,
+		MaxBytes: 4096, MaxConcurrent: 8, ShutdownWaitMillis: 6000,
+	}
+	conn, err := peer.ConnectTLS(srvCfg, local.Peer{Target: os.Getenv("TEST_BKG_TARGET"), TimeoutMillis: 2000}, peer.TLS{
+		CAFile:   filepath.Join(dir, "ca.pem"),
+		CertFile: filepath.Join(dir, "portal.test.pem"),
+		KeyFile:  filepath.Join(dir, "portal.test.key"),
+	}, "server.test")
+	check(t, err)
+	defer conn.Close()
+
+	ex, err := delegation.NewExchanger(trust, delegation.ExchangerConfig{
+		ClientID: "booking-portal", ClientSecret: bookingPortalSecret, Timeout: 800 * time.Millisecond, MaxBytes: 64 << 10,
+		Targets: map[string]delegation.Target{"booking": {Audience: "booking-rpc"}},
+	})
+	check(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	server, err := bookingrpc.MountPortal(ctx, bookingrpc.PortalConfig{
+		Server:     srvCfg,
+		TLS:        web.TLS{CertFile: filepath.Join(dir, "server.pem"), KeyFile: filepath.Join(dir, "server.key")},
+		Profile:    identity.Profile{ClientID: "booking-web", Audience: "booking-portal"},
+		TargetName: "booking",
+		Ready:      func(ctx context.Context) bool { return peer.Ready(ctx, conn) },
+	}, trust, ex, bookingv1.NewBookingServiceClient(conn))
+	check(t, err)
+	defer server.Routes.Stop()
+	check(t, server.Serve(t.Context()))
+}
+
+func TestBookingDelegation(t *testing.T) {
+	switch os.Getenv("TEST_BKG_ROLE") {
+	case "booking":
+		serveBookingRPCChild(t)
+		return
+	case "portal":
+		serveBookingPortalChild(t)
+		return
+	}
+
+	setupDatabase(t)
+	ctx := t.Context()
+	owner := identitytest.Pool(t)
+	identitytest.Apply(t, owner, "examples/booking/migrations/00001_booking.sql")
+
+	provider := identitytest.New(t, "booking-web", "booking-portal", "booking.read booking.write")
+	provider.EnableTokenExchange("booking-portal", bookingPortalSecret, 90*time.Second, "booking-rpc")
+
+	_, err := owner.Exec(ctx, `WITH people AS (
+		INSERT INTO customers (issuer, subject)
+		SELECT $1, name FROM unnest('{employee,manager,visitor,inactive}'::text[]) name
+		RETURNING account_id, subject
+	) INSERT INTO office_staff (customer_id, office, rooms, manages)
+		SELECT account_id, office, rooms, manages FROM people JOIN (VALUES
+			('employee', 'west', '{R1,R2}'::text[], '{}'::text[]),
+			('manager', 'west', '{R2}', '{R1}'),
+			('visitor', 'east', '{R3}', '{R1}')
+		) grants(subject, office, rooms, manages) USING (subject)`, provider.Issuer)
+	check(t, err)
+
+	schema := owner.Config().ConnConfig.RuntimeParams["search_path"]
+	role := "booking_rpc_" + schema
+	_, err = owner.Exec(ctx, "CREATE ROLE "+role+"; GRANT USAGE ON SCHEMA "+schema+" TO "+role+
+		"; GRANT SELECT ON customers, office_staff, reservations TO "+role+
+		"; GRANT UPDATE(lock_anchor) ON office_staff TO "+role+
+		"; GRANT INSERT ON reservations TO "+role)
+	check(t, err)
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := owner.Exec(c, "DROP OWNED BY "+role+"; DROP ROLE "+role)
+		check(t, err)
+	})
+
+	dir := t.TempDir()
+	check(t, mtls.Write(dir, "portal.test", "probe.test", "other.test", "stranger.test"))
+	check(t, os.WriteFile(filepath.Join(dir, "oidc-ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: provider.Certificate().Raw}), 0600))
+
+	startChild := func(env ...string) *bookingChild {
+		p := &bookingChild{cmd: exec.Command(os.Args[0], "-test.run=^TestBookingDelegation$")}
+		p.cmd.Env = append(os.Environ(), env...)
+		p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
+		check(t, p.cmd.Start())
+		t.Cleanup(func() {
+			if p.cmd != nil {
+				p.stop(t)
+			}
+		})
+		return p
+	}
+
+	rpcAddr := bookingFreeAddr(t)
+	rpcProc := startChild(
+		"TEST_BKG_ROLE=booking",
+		"TEST_BKG_LISTEN="+rpcAddr,
+		"TEST_BKG_DIR="+dir,
+		"TEST_BKG_DSN="+os.Getenv("P15_DATABASE_URL"),
+		"TEST_BKG_SCHEMA="+schema,
+		"TEST_BKG_DB_ROLE="+role,
+		"TEST_BKG_ISSUER="+provider.Issuer,
+	)
+
+	portalAddr := bookingFreeAddr(t)
+	portalProc := startChild(
+		"TEST_BKG_ROLE=portal",
+		"TEST_BKG_LISTEN="+portalAddr,
+		"TEST_BKG_TARGET="+rpcAddr,
+		"TEST_BKG_DIR="+dir,
+		"TEST_BKG_ISSUER="+provider.Issuer,
+	)
+
+	caPEM, err := os.ReadFile(filepath.Join(dir, "ca.pem"))
+	check(t, err)
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		t.Fatal("invalid test CA")
+	}
+	httpsClient := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "server.test", MinVersion: tls.VersionTLS13}},
+	}
+	defer httpsClient.CloseIdleConnections()
+
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := httpsClient.Get("https://" + portalAddr + "/readyz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("booking portal did not become ready")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	dialRPC := func(clientRole string) *grpc.ClientConn {
+		t.Helper()
+		c := local.Server{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 6000}
+		files := peer.TLS{CAFile: filepath.Join(dir, "ca.pem"), CertFile: filepath.Join(dir, clientRole+".pem"), KeyFile: filepath.Join(dir, clientRole+".key")}
+		conn, err := peer.ConnectTLS(c, local.Peer{Target: rpcAddr, TimeoutMillis: 2000}, files, "server.test")
+		check(t, err)
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+
+	post := func(token, key, room string) (int, http.Header, []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+portalAddr+reservations, strings.NewReader(`{"room":"`+room+`"}`))
+		check(t, err)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", `"`+key+`"`)
+		resp, err := httpsClient.Do(req)
+		check(t, err)
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		check(t, err)
+		return resp.StatusCode, resp.Header, raw
+	}
+
+	checkProblem := func(st int, h http.Header, body []byte, wantStatus int, wantCode string, hidden ...string) {
+		t.Helper()
+		var p struct {
+			Status int
+			Code   string
+		}
+		if st != wantStatus || json.Unmarshal(body, &p) != nil || p.Status != wantStatus || p.Code != wantCode ||
+			h.Get("Cache-Control") != "no-store" || h.Get("Content-Type") != "application/problem+json" || h.Get("Location") != "" {
+			t.Fatalf("got HTTP %d %s (loc=%q), want %d %s", st, string(body), h.Get("Location"), wantStatus, wantCode)
+		}
+		for _, s := range hidden {
+			if s != "" && (strings.Contains(string(body), s) || strings.Contains(h.Get("Location"), s)) {
+				t.Fatalf("response exposed %q", s)
+			}
+		}
+	}
+
+	empToken := provider.Access(t, "employee", "sess-b1", "booking-portal")
+	readOnlyToken := provider.SignAccess(t, map[string]any{"sub": "employee", "sid": "sess-ro", "aud": "booking-portal", "scope": "booking.read"})
+	visitorToken := provider.Access(t, "visitor", "sess-v1", "booking-portal")
+	inactiveToken := provider.Access(t, "inactive", "sess-i1", "booking-portal")
+
+	t.Run("ServiceOnlyAndBadDelegation", func(t *testing.T) {
+		probeConn := dialRPC("probe.test")
+		if resp, err := health.NewHealthClient(probeConn).Check(ctx, &health.HealthCheckRequest{}); err != nil || resp.GetStatus() != health.HealthCheckResponse_SERVING {
+			t.Fatalf("probe health failed: %v, %v", resp, err)
+		}
+		delegTok := provider.SignAccess(t, map[string]any{
+			"sub": "employee", "sid": "sess-b1", "aud": "booking-rpc",
+			"client_id": "booking-portal", "azp": "booking-portal", "scope": "booking.read booking.write",
+		})
+		delegCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+delegTok))
+		if _, err := health.NewHealthClient(dialRPC("portal.test")).Check(delegCtx, &health.HealthCheckRequest{}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("ServiceOnly health accepted delegated token: %v", err)
+		}
+		rpcReq := &bookingv1.CreateReservationRequest{RequestKey: new(requestKey), Room: new("R1")}
+		if _, err := bookingv1.NewBookingServiceClient(dialRPC("portal.test")).CreateReservation(ctx, rpcReq); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("RequiresUser without token returned %v, want PermissionDenied", err)
+		}
+		if _, err := bookingv1.NewBookingServiceClient(probeConn).CreateReservation(delegCtx, rpcReq); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("probe calling CreateReservation returned %v, want PermissionDenied", err)
+		}
+		for name, md := range map[string]metadata.MD{
+			"raw_user_token": metadata.Pairs("authorization", "Bearer "+empToken),
+			"wrong_aud": metadata.Pairs("authorization", "Bearer "+provider.SignAccess(t, map[string]any{
+				"sub": "employee", "sid": "sess-b1", "aud": "invitations-rpc", "client_id": "booking-portal", "azp": "booking-portal",
+			})),
+			"forged_headers": metadata.Pairs("x-user-id", "employee"),
+		} {
+			if _, err := bookingv1.NewBookingServiceClient(dialRPC("portal.test")).CreateReservation(metadata.NewOutgoingContext(ctx, md), rpcReq); status.Code(err) != codes.Unauthenticated {
+				t.Fatalf("%s returned %v, want Unauthenticated", name, err)
+			}
+		}
+		if _, err := bookingv1.NewBookingServiceClient(dialRPC("other.test")).CreateReservation(delegCtx, rpcReq); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("mismatched peer replaying token returned %v, want Unauthenticated", err)
+		}
+		if _, err := bookingv1.NewBookingServiceClient(dialRPC("stranger.test")).CreateReservation(delegCtx, rpcReq); status.Code(err) != codes.Unavailable {
+			t.Fatalf("unlisted peer returned %v, want Unavailable", err)
+		}
+	})
+
+	t.Run("DistinctBookingPolicyAndRevocation", func(t *testing.T) {
+		beforeExchanges := provider.TokenExchanges()
+		st, h, body := post(readOnlyToken, requestKey, "R1")
+		checkProblem(st, h, body, http.StatusForbidden, "forbidden")
+		if provider.TokenExchanges() != beforeExchanges {
+			t.Fatal("read-only scope contacted token exchange")
+		}
+
+		st, h, body = post(empToken, requestKey, "R1")
+		if st != http.StatusCreated || h.Get("Cache-Control") != "no-store" {
+			t.Fatalf("delegated reserve returned HTTP %d: %s", st, string(body))
+		}
+		var created struct{ ID uuid.UUID }
+		check(t, json.Unmarshal(body, &created))
+		if created.ID == uuid.Nil || h.Get("Location") != reservations+"/"+created.ID.String() {
+			t.Fatalf("unexpected created response: %+v loc=%q", created, h.Get("Location"))
+		}
+		resID := created.ID.String()
+
+		st, h, body = post(empToken, uuid.NewString(), "R1")
+		checkProblem(st, h, body, http.StatusConflict, "conflict", resID, "R1")
+
+		st, h, body = post(visitorToken, requestKey, "R1")
+		checkProblem(st, h, body, http.StatusForbidden, "forbidden", resID, "R1")
+		st, h, body = post(inactiveToken, requestKey, "R1")
+		checkProblem(st, h, body, http.StatusForbidden, "forbidden", resID, "R1")
+
+		_, err := owner.Exec(ctx, `UPDATE office_staff SET rooms = '{R2}'
+			WHERE customer_id = (SELECT account_id FROM customers WHERE subject = 'employee')`)
+		check(t, err)
+		for _, room := range []string{"R1", "R2"} {
+			st, h, body = post(empToken, requestKey, room)
+			checkProblem(st, h, body, http.StatusForbidden, "forbidden", resID, "R1")
+		}
+
+		_, err = owner.Exec(ctx, `UPDATE office_staff SET rooms = '{R1,R2}'
+			WHERE customer_id = (SELECT account_id FROM customers WHERE subject = 'employee')`)
+		check(t, err)
+		_, err = owner.Exec(ctx, "REVOKE INSERT ON reservations FROM "+role)
+		check(t, err)
+
+		st, h, body = post(empToken, requestKey, "R1")
+		var replayed struct{ ID string }
+		if st != http.StatusCreated || json.Unmarshal(body, &replayed) != nil || replayed.ID != resID || h.Get("Location") != reservations+"/"+resID {
+			t.Fatalf("replay recovery returned HTTP %d %s (loc=%q), want %s", st, string(body), h.Get("Location"), resID)
+		}
+		st, h, body = post(empToken, requestKey, "R2")
+		checkProblem(st, h, body, http.StatusUnprocessableEntity, "idempotency_payload_mismatch", resID, "R1")
+
+		var count int
+		check(t, owner.QueryRow(ctx, "SELECT count(*) FROM reservations").Scan(&count))
+		if count != 1 {
+			t.Fatalf("got %d reservations, want 1", count)
+		}
+
+		_, err = owner.Exec(ctx, "REVOKE UPDATE (lock_anchor) ON office_staff FROM "+role)
+		check(t, err)
+		if peer.Ready(ctx, dialRPC("probe.test")) {
+			t.Fatal("booking RPC reported ready without lock_anchor UPDATE grant")
+		}
+		_, err = owner.Exec(ctx, "GRANT UPDATE (lock_anchor) ON office_staff TO "+role)
+		check(t, err)
+		if !peer.Ready(ctx, dialRPC("probe.test")) {
+			t.Fatal("booking RPC did not recover readiness")
+		}
+
+		rpcLogs := rpcProc.stop(t)
+		portalLogs := portalProc.stop(t)
+		for _, secret := range []string{bookingPortalSecret, empToken, visitorToken, inactiveToken, resID, requestKey} {
+			if strings.Contains(rpcLogs, secret) || strings.Contains(portalLogs, secret) {
+				t.Fatalf("logs exposed private marker %q", secret)
+			}
+		}
+		if !strings.Contains(rpcLogs, `"caller_kind":"delegated"`) || !strings.Contains(rpcLogs, `"access_reason":"resource_denied"`) {
+			t.Fatalf("missing expected access reasons in booking RPC logs:\n%s", rpcLogs)
+		}
+	})
+}

@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package booking.v1;
+
+option go_package = "example.com/backend/examples/booking/rpc/gen/bookingv1";
+
+service BookingService {
+  rpc CreateReservation(CreateReservationRequest) returns (CreateReservationResponse);
+}
+
+message CreateReservationRequest {
+  optional string request_key = 1;
+  optional string room = 2;
+}
+
+message CreateReservationResponse {
+  optional string id = 1;
+}
