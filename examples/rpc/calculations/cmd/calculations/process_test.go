@@ -139,7 +139,7 @@ func address(t *testing.T) string {
 	return l.Addr().String()
 }
 
-func start(t *testing.T, addr, ratesAddr, catalogAddr string) *exec.Cmd {
+func start(t *testing.T, addr, ratesAddr, catalogAddr string) (*exec.Cmd, *bytes.Buffer) {
 	t.Helper()
 	dir := t.TempDir()
 	binary, file := filepath.Join(dir, "calculations"), filepath.Join(dir, "settings.yaml")
@@ -180,7 +180,7 @@ Peers:
 			t.Log(logs.String())
 		}
 	})
-	return cmd
+	return cmd, &logs
 }
 
 type response struct {
@@ -283,7 +283,7 @@ func TestCalculations(t *testing.T) {
 			catalogv1.RegisterCatalogServiceServer(g, c)
 		})
 	}
-	cmd := start(t, addr, ratesAddr, catalogAddr)
+	cmd, procLogs := start(t, addr, ratesAddr, catalogAddr)
 	both := func(t *testing.T, status int, want string) {
 		t.Helper()
 		for _, path := range []string{"/final", "/preview"} {
@@ -456,6 +456,17 @@ func TestCalculations(t *testing.T) {
 		(<-call.result).check(t, 200, complete)
 		if err := cmd.Wait(); err != nil {
 			t.Fatal(err)
+		}
+		output := procLogs.String()
+		for _, want := range []string{
+			`"content":"rpc client"`,
+			`"peer":"rates"`,
+			`"peer":"catalog"`,
+			`"degraded":"catalog_missing"`,
+		} {
+			if !strings.Contains(output, want) {
+				t.Errorf("missing expected diagnostic %s in calculations logs", want)
+			}
 		}
 	})
 }

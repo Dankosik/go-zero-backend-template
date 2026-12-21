@@ -104,8 +104,9 @@ func serve(t *testing.T, addr, dir string, tc scenario) {
 		t.Errorf("want %d server spans, got %d", want, len(spans))
 	}
 	for _, span := range spans {
-		if strings.Contains(fmt.Sprint(span.Name(), span.Attributes(), span.Status(), span.Events()), marker) {
-			t.Fatal("private marker in RPC span")
+		text := fmt.Sprint(span.Name(), span.Attributes(), span.Status(), span.Events())
+		if strings.Contains(text, marker) || strings.Contains(text, "127.0.0.1") || strings.Contains(text, "net.peer.") {
+			t.Fatalf("unsafe RPC span: %s", text)
 		}
 	}
 }

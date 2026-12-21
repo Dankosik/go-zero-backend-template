@@ -15,6 +15,9 @@ import (
 	"github.com/zeromicro/go-zero/core/service"
 	"github.com/zeromicro/go-zero/core/syncx"
 	"github.com/zeromicro/go-zero/zrpc"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -50,7 +53,7 @@ func newServer(c local.Server, conf service.ServiceConf, register func(*grpc.Ser
 		ServiceConf: conf,
 		ListenOn:    c.ListenOn,
 		Health:      true,
-		Middlewares: zrpc.ServerMiddlewaresConf{Trace: true, Prometheus: true},
+		Middlewares: zrpc.ServerMiddlewaresConf{},
 	}, func(g *grpc.Server) {
 		register(g)
 		proc.AddWrapUpListener(func() {
@@ -93,28 +96,55 @@ func newServer(c local.Server, conf service.ServiceConf, register func(*grpc.Ser
 type accessKey struct{}
 
 type accessReport struct {
-	fields []logx.LogField
+	kind   string
+	reason string
 }
 
 func ObserveAccess(ctx context.Context, callerKind, reason string) {
 	if report, ok := ctx.Value(accessKey{}).(*atomic.Pointer[accessReport]); ok {
-		report.Store(&accessReport{local.AccessFields(callerKind, reason)})
+		kind, normalized, valid := local.NormalizeAccess(callerKind, reason)
+		if !valid {
+			report.Store(&accessReport{})
+			return
+		}
+		report.Store(&accessReport{kind: kind, reason: normalized})
 	}
 }
 
 func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}) grpc.UnaryServerInterceptor {
 	slots := syncx.NewLimit(limit)
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (reply any, err error) {
+		start := time.Now()
+		svcName, methodName := splitFullMethod(info.FullMethod)
+		ctx, span := otel.Tracer(scopeName).Start(extractTraceContext(ctx), info.FullMethod,
+			trace.WithSpanKind(trace.SpanKindServer),
+			trace.WithAttributes(
+				attribute.String("rpc.system", "grpc"),
+				attribute.String("rpc.service", svcName),
+				attribute.String("rpc.method", methodName),
+			),
+		)
 		var access atomic.Pointer[accessReport]
 		defer func() {
 			if recover() != nil {
 				reply, err = nil, status.Error(codes.Internal, "internal error")
 			}
-			logger := logx.WithContext(ctx)
-			if report := access.Load(); report != nil {
-				logger = logger.WithFields(report.fields...)
+			elapsed := time.Since(start)
+			code := status.Code(err)
+			logger := logx.WithContext(ctx).WithDuration(elapsed)
+			var accessReason string
+			var extra []attribute.KeyValue
+			if report := access.Load(); report != nil && report.reason != "" {
+				accessReason = report.reason
+				logger = logger.WithFields(logx.Field("caller_kind", report.kind), logx.Field("access_reason", report.reason))
+				extra = append(extra,
+					attribute.String("access.caller_kind", report.kind),
+					attribute.String("access.reason", report.reason),
+				)
 			}
-			logger.Infow("rpc", logx.Field("method", info.FullMethod), logx.Field("code", status.Code(err).String()))
+			finishSpan(span, code, extra...)
+			recordServerMetrics(ctx, svcName, methodName, code, accessReason, elapsed)
+			logger.Infow("rpc", logx.Field("method", info.FullMethod), logx.Field("code", code.String()))
 		}()
 
 		select {

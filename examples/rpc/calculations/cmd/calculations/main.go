@@ -74,6 +74,9 @@ func handler(limit int64, calculate func(context.Context, string, string) (logic
 		case err != nil:
 			web.Error(w, err)
 		default:
+			if result.Missing == "catalog" {
+				web.ObserveDegraded(w, "catalog_missing")
+			}
 			web.JSON(w, http.StatusOK, result, "")
 		}
 	}

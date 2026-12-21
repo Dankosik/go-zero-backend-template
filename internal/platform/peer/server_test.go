@@ -12,8 +12,13 @@ import (
 	"example.com/backend/internal/platform/runtime"
 
 	"github.com/zeromicro/go-zero/core/logx/logtest"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/baggage"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -31,6 +36,10 @@ func TestRuntimeRejectsInvalidSettingsBeforeStartup(t *testing.T) {
 	if conn, err := Connect(c, local.Peer{Target: c.ListenOn, TimeoutMillis: 250}); err == nil {
 		conn.Close()
 		t.Error("accepted a connection to the caller's own listener")
+	}
+	if conn, err := ConnectNamed("Bad Name", c, local.Peer{Target: "127.0.0.1:8081", TimeoutMillis: 250}); err == nil {
+		conn.Close()
+		t.Error("accepted an invalid peer name")
 	}
 	if Ready(t.Context(), nil) {
 		t.Error("missing connection reported ready")
@@ -123,4 +132,68 @@ func TestServerHoldsCapacityUntilExpiredHandlerExits(t *testing.T) {
 		close(draining)
 		check(t.Context(), codes.Unavailable)
 	})
+}
+
+func TestRPCTracingPropagatesOnlyTraceparentAndDropsPeerIP(t *testing.T) {
+	const private = "private-baggage-marker"
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prev)
+		if err := provider.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	logtest.Discard(t)
+
+	const parentTrace = "0123456789abcdef0123456789abcdef"
+	incoming := metadata.NewIncomingContext(t.Context(), metadata.Pairs(
+		"traceparent", "00-"+parentTrace+"-0123456789abcdef-01",
+		"baggage", "k="+private,
+		"authorization", "Bearer "+private,
+	))
+	serve := unaryServer(1, time.Second, nil)
+	info := &grpc.UnaryServerInfo{FullMethod: "/rates.v1.RatesService/GetRate"}
+	var gotBaggage string
+	var gotTrace string
+	if _, err := serve(incoming, nil, info, func(ctx context.Context, _ any) (any, error) {
+		gotBaggage = baggage.FromContext(ctx).String()
+		ObserveAccess(ctx, "service", "allowed")
+		call := callBudget("catalog", 500*time.Millisecond)
+		return nil, call(ctx, "/catalog.v1.CatalogService/GetOffer", nil, nil, nil, func(outCtx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+			md, _ := metadata.FromOutgoingContext(outCtx)
+			if vals := md.Get("traceparent"); len(vals) == 1 {
+				gotTrace = vals[0]
+			}
+			if len(md.Get("baggage")) != 0 {
+				t.Errorf("client forwarded baggage: %v", md.Get("baggage"))
+			}
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if gotBaggage != "" {
+		t.Fatalf("server extracted baggage: %q", gotBaggage)
+	}
+	if !strings.Contains(gotTrace, parentTrace) {
+		t.Fatalf("client did not propagate parent trace %s: got %q", parentTrace, gotTrace)
+	}
+	spans := recorder.Ended()
+	if len(spans) != 2 {
+		t.Fatalf("got %d spans, want 2 (client + server)", len(spans))
+	}
+	for _, span := range spans {
+		if span.SpanContext().TraceID().String() != parentTrace {
+			t.Errorf("span %s trace = %s, want %s", span.Name(), span.SpanContext().TraceID(), parentTrace)
+		}
+		for _, kv := range span.Attributes() {
+			k, v := string(kv.Key), kv.Value.Emit()
+			if strings.HasPrefix(k, "net.peer.") || strings.Contains(v, private) {
+				t.Errorf("unsafe span attribute %s=%s", k, v)
+			}
+		}
+	}
 }
