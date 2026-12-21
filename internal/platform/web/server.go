@@ -59,7 +59,8 @@ func (rt sanitizedTraceRouter) trace(method, route string, next http.Handler) ht
 		}
 		safe := sanitizedTraceRequest(method, routeURL, r)
 		wrap(http.HandlerFunc(func(w http.ResponseWriter, traced *http.Request) {
-			next.ServeHTTP(w, r.WithContext(traced.Context()))
+			ctx := logx.ContextWithFields(traced.Context(), logx.Field("method", method), logx.Field("route", route))
+			next.ServeHTTP(w, r.WithContext(ctx))
 		})).ServeHTTP(w, safe)
 	})
 }
@@ -96,11 +97,11 @@ func New(name string, c local.Config, ready func(context.Context) bool) (*rest.S
 	server.Use(admit(c))
 	server.AddRoutes([]rest.Route{
 		{Method: http.MethodGet, Path: "/livez", Handler: func(w http.ResponseWriter, r *http.Request) {
-			closeUnread(w, r)
+			CloseUnread(w, r)
 			w.WriteHeader(http.StatusOK)
 		}},
 		{Method: http.MethodGet, Path: "/readyz", Handler: func(w http.ResponseWriter, r *http.Request) {
-			closeUnread(w, r)
+			CloseUnread(w, r)
 			if ready != nil && !ready(r.Context()) || r.Context().Err() != nil || draining() {
 				Problem(w, http.StatusServiceUnavailable)
 				return
@@ -137,7 +138,7 @@ func Options(c local.Config) rest.StartOption {
 	}
 }
 
-func closeUnread(w http.ResponseWriter, r *http.Request) {
+func CloseUnread(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength != 0 {
 		w.Header().Set("Connection", "close")
 	}
@@ -145,7 +146,7 @@ func closeUnread(w http.ResponseWriter, r *http.Request) {
 
 func failure(status int) http.HandlerFunc {
 	return observe(func(w http.ResponseWriter, r *http.Request) {
-		closeUnread(w, r)
+		CloseUnread(w, r)
 		Problem(w, status)
 	})
 }
@@ -187,7 +188,9 @@ func admit(c local.Config) rest.Middleware {
 
 type response struct {
 	http.ResponseWriter
-	status int
+	status      int
+	code        string
+	writeFailed bool
 }
 
 func (w *response) WriteHeader(status int) {
@@ -204,7 +207,11 @@ func (w *response) Write(body []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
-	return w.ResponseWriter.Write(body)
+	n, err := w.ResponseWriter.Write(body)
+	if err != nil || n != len(body) {
+		w.writeFailed = true
+	}
+	return n, err
 }
 
 func observe(next http.HandlerFunc) http.HandlerFunc {
@@ -219,7 +226,7 @@ func observe(next http.HandlerFunc) http.HandlerFunc {
 			if rw.status == 0 {
 				if panicked || interrupted != nil {
 					clear(w.Header())
-					closeUnread(rw, r)
+					CloseUnread(rw, r)
 					Problem(rw, http.StatusInternalServerError)
 				} else {
 					rw.WriteHeader(http.StatusOK)
@@ -229,7 +236,10 @@ func observe(next http.HandlerFunc) http.HandlerFunc {
 			if interrupted != nil && rw.status != http.StatusRequestTimeout {
 				logger = logger.WithFields(logx.Field("context", interrupted.Error()))
 			}
-			logger.Infow("http request", logx.Field("status", rw.status), logx.Field("panic", panicked))
+			if rw.code != "" {
+				logger = logger.WithFields(logx.Field("code", rw.code))
+			}
+			logger.Infow("http request", logx.Field("status", rw.status), logx.Field("panic", panicked), logx.Field("write_failed", rw.writeFailed))
 			if abort {
 				panic(http.ErrAbortHandler)
 			}

@@ -120,6 +120,8 @@ func TestAdmissionHeldAcrossRoutesUntilHandlerReturns(t *testing.T) {
 
 func TestHandlerCanRejectBeforeBodyProcessing(t *testing.T) {
 	serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+		web.CloseUnread(w, r)
+		w.Header().Set("WWW-Authenticate", "Bearer")
 		web.Problem(w, 401)
 	}})
 	body := strings.NewReader(strings.Repeat("x", 512))
@@ -248,24 +250,55 @@ func TestPanicAfterCommitAbortsWithoutAppendingProblem(t *testing.T) {
 	}
 }
 
+type brokenReply struct{}
+
+func (brokenReply) MarshalJSON() ([]byte, error) { return nil, errors.New("secret") }
+
+func checkCompletion(t *testing.T, logs []byte, method, route string, status int, code string, failed bool) {
+	t.Helper()
+	var event struct {
+		Content, Method, Route, Code string
+		Status                       int
+		WriteFailed                  bool `json:"write_failed"`
+	}
+	if json.Unmarshal(logs, &event) != nil || event.Content != "http request" || event.Method != method || event.Route != route ||
+		event.Status != status || event.Code != code || event.WriteFailed != failed {
+		t.Fatalf("unexpected completion for %s %s: %s", method, route, logs)
+	}
+}
+
 func TestMountedRequestsLogOnlySafeFields(t *testing.T) {
-	serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/example", Handler: func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Private", "secret")
-		panic("secret")
+	serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/example/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
+		switch pathvar.Vars(r)["id"] {
+		case "unknown":
+			web.OutcomeUnknown(w)
+		case "unavailable":
+			web.Problem(w, 503)
+		case "dependency":
+			web.DependencyUnavailable(w)
+		case "broken":
+			w.Header().Set("Location", "/secret")
+			web.JSON(w, 201, brokenReply{}, "/secret")
+		default:
+			w.Header().Set("X-Private", "secret")
+			panic("secret")
+		}
 	}})
-	var logs bytes.Buffer
-	defer logx.SetWriter(logx.Reset())
-	logx.SetWriter(logx.NewWriter(&logs))
+	logs := logtest.NewCollector(t)
 	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
 	for _, tc := range []struct {
-		method, target string
-		status         int
-		code           string
+		method, target, registered, route string
+		status                            int
+		code                              string
 	}{
-		{"GET", "/livez?secret", 200, ""},
-		{"GET", "/secret", 404, "not_found"},
-		{"GET", "/example?secret", 405, "method_not_allowed"},
-		{"POST", "/example?secret", 500, "internal"},
+		{"GET", "/livez?secret", "GET", "/livez", 200, ""},
+		{"GET", "/secret", "OTHER", "not_found", 404, "not_found"},
+		{"GET", "/example/secret", "OTHER", "method_not_allowed", 405, "method_not_allowed"},
+		{"POST", "/example/secret", "POST", "/example/:id", 500, "internal"},
+		{"POST", "/example/broken", "POST", "/example/:id", 500, "internal"},
+		{"POST", "/example/unknown", "POST", "/example/:id", 500, "outcome_unknown"},
+		{"POST", "/example/unavailable", "POST", "/example/:id", 503, "unavailable"},
+		{"POST", "/example/dependency", "POST", "/example/:id", 503, "dependency_unavailable"},
 	} {
 		r := httptest.NewRequest(tc.method, tc.target, strings.NewReader("secret"))
 		r.Header.Set("Authorization", "secret")
@@ -274,6 +307,7 @@ func TestMountedRequestsLogOnlySafeFields(t *testing.T) {
 		w := httptest.NewRecorder()
 		logs.Reset()
 		serve(w, r)
+		checkCompletion(t, logs.Bytes(), tc.registered, tc.route, tc.status, tc.code, false)
 		if tc.status != http.StatusOK {
 			checkProblem(t, w, tc.status, tc.code)
 		} else if w.Code != tc.status {
@@ -282,7 +316,7 @@ func TestMountedRequestsLogOnlySafeFields(t *testing.T) {
 		if tc.status == 405 && w.Header().Get("Allow") != "POST" {
 			t.Fatal("missing allowed method")
 		}
-		if strings.Contains(fmt.Sprint(w.Header(), w.Body, logs.String()), "secret") {
+		if w.Header().Get("Location") != "" || strings.Contains(fmt.Sprint(w.Header(), w.Body, logs.String()), "secret") {
 			t.Fatalf("request data exposed for %d", tc.status)
 		}
 		if strings.Count(logs.String(), traceID) != 1 {
@@ -299,17 +333,24 @@ func (unavailableExporter) ExportSpans(context.Context, []sdktrace.ReadOnlySpan)
 
 func (unavailableExporter) Shutdown(context.Context) error { return nil }
 
-func TestRecordedSpansExcludeUntrustedRequestData(t *testing.T) {
+func recordSpans(t *testing.T, options ...sdktrace.TracerProviderOption) *tracetest.SpanRecorder {
+	t.Helper()
 	mounted(t, nil)
 	recorder := tracetest.NewSpanRecorder()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder), sdktrace.WithSyncer(unavailableExporter{}))
-	defer func() {
-		if err := provider.Shutdown(t.Context()); err != nil {
+	provider := sdktrace.NewTracerProvider(append(options, sdktrace.WithSpanProcessor(recorder))...)
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		if err := provider.Shutdown(context.WithoutCancel(t.Context())); err != nil {
 			t.Error(err)
 		}
-	}()
-	defer otel.SetTracerProvider(otel.GetTracerProvider())
-	otel.SetTracerProvider(provider)
+	})
+	return recorder
+}
+
+func TestRecordedSpansExcludeUntrustedRequestData(t *testing.T) {
+	recorder := recordSpans(t, sdktrace.WithSyncer(unavailableExporter{}))
 	const marker = "private-marker"
 	var logs bytes.Buffer
 	defer logx.SetWriter(logx.Reset())
@@ -321,7 +362,7 @@ func TestRecordedSpansExcludeUntrustedRequestData(t *testing.T) {
 		}
 		overload := get(server.Handler.ServeHTTP, "/items/"+marker)
 		checkProblem(t, overload, 503, "unavailable")
-		w.WriteHeader(204)
+		web.JSON(w, 200, map[string]string{"email": marker}, "")
 	}})
 	server.Handler = serve
 	web.Options(config())(&server)
@@ -331,7 +372,7 @@ func TestRecordedSpansExcludeUntrustedRequestData(t *testing.T) {
 	}{
 		{"/" + marker, "GET", 404},
 		{"/items/" + marker, marker, 405},
-		{"/items/" + marker, "GET", 204},
+		{"/items/" + marker, "GET", 200},
 	} {
 		r := httptest.NewRequest(tc.method, tc.target+"?q="+marker, strings.NewReader(marker))
 		r.Host = marker
@@ -343,6 +384,9 @@ func TestRecordedSpansExcludeUntrustedRequestData(t *testing.T) {
 		server.Handler.ServeHTTP(w, r)
 		if w.Code != tc.status {
 			t.Errorf("got %d, want %d", w.Code, tc.status)
+		}
+		if tc.status == 200 && (w.Body.String() != `{"email":"private-marker"}` || w.Header().Get("Cache-Control") != "no-store") {
+			t.Error("observability changed the authorized response")
 		}
 		if tc.status == 405 {
 			spans := recorder.Ended()[spanStart:]
@@ -365,6 +409,80 @@ func TestRecordedSpansExcludeUntrustedRequestData(t *testing.T) {
 	for _, span := range spans {
 		if strings.Contains(fmt.Sprint(span.Name(), span.Attributes(), span.Status(), span.Events()), marker) {
 			t.Error("found private marker in recorded span")
+		}
+	}
+}
+
+type writeProbe struct {
+	http.ResponseWriter
+	calls int
+	err   error
+}
+
+func (w *writeProbe) Write(body []byte) (int, error) {
+	w.calls++
+	n, err := w.ResponseWriter.Write(body)
+	w.err = err
+	return n, err
+}
+
+func TestResetDuringJSONResponse(t *testing.T) {
+	recorder := recordSpans(t)
+	logs := logtest.NewCollector(t)
+	entered := make(chan struct{})
+	c := config()
+	c.TimeoutMillis = 2000
+	serve := mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/items/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
+		if !web.Decode(w, r, c.MaxBytes, &input{}) {
+			t.Error("valid upload rejected")
+			return
+		}
+		close(entered)
+		<-r.Context().Done()
+		if r.Context().Err() != context.Canceled {
+			t.Error("did not observe TCP disconnect")
+		}
+		web.JSON(w, 201, map[string]string{"email": "hidden@example.test", "payload": strings.Repeat("x", 64<<10)}, "/items/private-location")
+	}})
+	var probe writeProbe
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probe.ResponseWriter = w
+		serve(&probe, r)
+	}))
+	web.Options(c)(server.Config)
+	server.Start()
+	defer server.Close()
+	conn := connect(t, server).(*net.TCPConn)
+	defer conn.Close()
+	if err := conn.SetLinger(0); err != nil {
+		t.Fatal(err)
+	}
+	const body = `{"label":"private-body"}`
+	send(t, conn, fmt.Sprintf("POST /items/private-path?q=private-query HTTP/1.1\r\nHost: local\r\n"+
+		"Authorization: Bearer private-token\r\nIdempotency-Key: private-key\r\n"+
+		"Content-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body), body))
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("handler did not receive upload")
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	server.Close()
+	if probe.calls != 1 || probe.err == nil {
+		t.Fatalf("got %d writes, expected a single failed write", probe.calls)
+	}
+	checkCompletion(t, logs.Bytes(), "POST", "/items/:id", 201, "", true)
+	spans := recorder.Ended()
+	if len(spans) != 1 || spans[0].Name() != "/items/:id" {
+		t.Fatal("missing span for interrupted request")
+	}
+	span := spans[0]
+	observed := fmt.Sprint(logs.String(), span.Name(), span.Attributes(), span.Status(), span.Events())
+	for _, private := range []string{"private-", "hidden@example.test", "127.0.0.1", "write tcp", "broken pipe", "connection reset"} {
+		if strings.Contains(observed, private) {
+			t.Error("private data in telemetry after disconnect")
 		}
 	}
 }
@@ -558,16 +676,22 @@ func TestProbesRespondBeforeRequestBodyArrives(t *testing.T) {
 }
 
 func TestDenyBeforeAnnouncedBodyArrives(t *testing.T) {
-	server := httptest.NewUnstartedServer(mounted(t, nil, rest.Route{Method: "POST", Path: "/protected", Handler: func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") == "" {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			web.Problem(w, 401)
-			return
-		}
-		web.Problem(w, 403)
-	}}))
 	c := config()
 	c.TimeoutMillis = 2000
+	server := httptest.NewUnstartedServer(mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/protected", Handler: func(w http.ResponseWriter, r *http.Request) {
+		web.CloseUnread(w, r)
+		switch r.Header.Get("Authorization") {
+		case "":
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			web.Problem(w, 401)
+		case "Bearer denied":
+			web.Problem(w, 403)
+		case "Bearer unavailable":
+			web.DependencyUnavailable(w)
+		default:
+			web.Problem(w, 400)
+		}
+	}}))
 	web.Options(c)(server.Config)
 	server.Start()
 	defer server.Close()
@@ -575,7 +699,30 @@ func TestDenyBeforeAnnouncedBodyArrives(t *testing.T) {
 		start := "POST /protected HTTP/1.1\r\nHost: local\r\n" + framing + "\r\n"
 		checkResponses(t, server, start+"\r\n", 401)
 		checkResponses(t, server, start+"Authorization: Bearer denied\r\n\r\n", 403)
+		checkResponses(t, server, start+"Authorization: Bearer unavailable\r\n\r\n", 503)
+		checkResponses(t, server, start+"Authorization: Bearer allowed\r\n\r\n", 400)
 	}
+}
+
+func TestRejectionAfterUploadKeepsConnection(t *testing.T) {
+	server := httptest.NewUnstartedServer(mounted(t, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+		if web.Decode(w, r, config().MaxBytes, &input{}) {
+			web.Problem(w, http.StatusForbidden)
+		}
+	}}))
+	web.Options(config())(server.Config)
+	server.Start()
+	defer server.Close()
+	conn := connect(t, server)
+	defer conn.Close()
+	reader := bufio.NewReader(conn)
+	const start = "POST / HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n"
+	send(t, conn, start+"{}")
+	checkReply(t, reader, 403)
+	send(t, conn, start+"{{")
+	checkReply(t, reader, 400)
+	send(t, conn, "GET /livez HTTP/1.1\r\nHost: local\r\n\r\n")
+	checkReply(t, reader, 200)
 }
 
 func checkResponses(t *testing.T, server *httptest.Server, request string, statuses ...int) {
@@ -617,7 +764,7 @@ func checkReply(t *testing.T, reader *bufio.Reader, status int) {
 	}
 	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if err != nil || status == 408 && !bytes.Contains(body, []byte(`"request_timeout"`)) {
+	if err != nil {
 		t.Fatalf("incomplete response for %d: %s (%v)", status, body, err)
 	}
 	if resp.StatusCode != status {
@@ -626,7 +773,15 @@ func checkReply(t *testing.T, reader *bufio.Reader, status int) {
 	if status == 401 && resp.Header.Get("WWW-Authenticate") != "Bearer" {
 		t.Fatal("missing challenge")
 	}
-	if status >= 400 && resp.Header.Get("Content-Type") != "application/problem+json" {
-		t.Fatalf("missing problem for %d", status)
+	if status >= 400 {
+		codes := map[int]string{400: "invalid_request", 401: "unauthorized", 403: "forbidden", 408: "request_timeout", 500: "internal", 503: "dependency_unavailable"}
+		var problem struct {
+			Status int
+			Code   string
+		}
+		if resp.Header.Get("Content-Type") != "application/problem+json" || json.Unmarshal(body, &problem) != nil ||
+			problem.Status != status || problem.Code != codes[status] {
+			t.Fatalf("invalid problem for %d: %s", status, body)
+		}
 	}
 }

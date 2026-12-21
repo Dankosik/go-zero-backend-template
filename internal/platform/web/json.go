@@ -36,6 +36,22 @@ type statusError interface {
 	HTTPStatus() int
 }
 
+func JSON(w http.ResponseWriter, status int, value any, location string) {
+	body, err := json.Marshal(value)
+	if err != nil {
+		clear(w.Header())
+		Problem(w, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if location != "" {
+		w.Header().Set("Location", location)
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
 func Error(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	if problem, ok := errors.AsType[statusError](err); ok {
@@ -50,9 +66,6 @@ func Problem(w http.ResponseWriter, status int) {
 	}
 	if status == http.StatusRequestTimeout {
 		clear(w.Header())
-	}
-	switch status {
-	case http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestTimeout:
 		w.Header().Set("Connection", "close")
 	}
 	writeProblem(w, status, problemCodes[status], http.StatusText(status))
@@ -79,6 +92,9 @@ func DependencyUnavailable(w http.ResponseWriter) {
 }
 
 func writeProblem(w http.ResponseWriter, status int, code, title string) {
+	if rw, ok := w.(*response); ok && rw.status == 0 {
+		rw.code = code
+	}
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(status)
 	_ = json.MarshalWrite(w, struct {
@@ -90,7 +106,7 @@ func writeProblem(w http.ResponseWriter, status int, code, title string) {
 
 func NoBody(w http.ResponseWriter, r *http.Request) bool {
 	if r.ContentLength != 0 {
-		closeUnread(w, r)
+		CloseUnread(w, r)
 		Problem(w, http.StatusBadRequest)
 		return false
 	}
@@ -133,7 +149,7 @@ func Bind[T any]() func(http.ResponseWriter, *http.Request, int64, *T) bool {
 		var fresh T
 		query := &http.Request{Method: http.MethodGet, URL: r.URL, Body: http.NoBody}
 		if httpx.ParsePath(r, &fresh) != nil || httpx.ParseForm(query, &fresh) != nil || httpx.ParseHeaders(r, &fresh) != nil {
-			closeUnread(w, r)
+			CloseUnread(w, r)
 			Problem(w, http.StatusBadRequest)
 			return false
 		}
@@ -151,7 +167,7 @@ func Bind[T any]() func(http.ResponseWriter, *http.Request, int64, *T) bool {
 
 func Decode[T any](w http.ResponseWriter, r *http.Request, limit int64, dst *T) bool {
 	if dst == nil || reflect.TypeFor[T]().Kind() != reflect.Struct {
-		closeUnread(w, r)
+		CloseUnread(w, r)
 		Problem(w, http.StatusInternalServerError)
 		return false
 	}
@@ -172,46 +188,53 @@ func publish[T any](w http.ResponseWriter, dst, fresh *T) bool {
 }
 
 func decodeObject(w http.ResponseWriter, r *http.Request, limit int64, dst any) bool {
-	if status := decode(w, r, limit, dst); status != 0 {
-		w.Header().Set("Connection", "close")
+	body, status := readBody(w, r, limit)
+	if status != 0 {
+		CloseUnread(w, r)
 		Problem(w, status)
+		return false
+	}
+	if r.Context().Err() != nil {
+		clear(w.Header())
+		Problem(w, http.StatusInternalServerError)
+		return false
+	}
+	if jsontext.Value(body).Kind() != jsontext.KindBeginObject || json.Unmarshal(body, dst, json.RejectUnknownMembers(true)) != nil {
+		Problem(w, http.StatusBadRequest)
 		return false
 	}
 	return true
 }
 
-func decode(w http.ResponseWriter, r *http.Request, limit int64, dst any) int {
+func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, int) {
 	if limit <= 0 {
-		return http.StatusInternalServerError
+		return nil, http.StatusInternalServerError
 	}
 	if !jsonMediaType(r.Header) {
-		return http.StatusUnsupportedMediaType
+		return nil, http.StatusUnsupportedMediaType
 	}
 	if r.ContentLength > limit {
-		return http.StatusRequestEntityTooLarge
+		return nil, http.StatusRequestEntityTooLarge
 	}
 	if r.Context().Err() != nil {
 		clear(w.Header())
-		return http.StatusInternalServerError
+		return nil, http.StatusInternalServerError
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if err == nil {
+		return body, 0
+	}
 	if _, exceeded := errors.AsType[*http.MaxBytesError](err); exceeded {
-		return http.StatusRequestEntityTooLarge
+		return nil, http.StatusRequestEntityTooLarge
 	}
 	if errors.Is(err, os.ErrDeadlineExceeded) {
-		return http.StatusRequestTimeout
+		return nil, http.StatusRequestTimeout
 	}
 	if r.Context().Err() != nil {
 		clear(w.Header())
-		return http.StatusInternalServerError
+		return nil, http.StatusInternalServerError
 	}
-	if err != nil || jsontext.Value(body).Kind() != jsontext.KindBeginObject {
-		return http.StatusBadRequest
-	}
-	if err := json.Unmarshal(body, dst, json.RejectUnknownMembers(true)); err != nil {
-		return http.StatusBadRequest
-	}
-	return 0
+	return nil, http.StatusBadRequest
 }
 
 func jsonMediaType(header http.Header) bool {

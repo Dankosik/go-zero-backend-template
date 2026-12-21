@@ -29,16 +29,18 @@ func Register(server *rest.Server, drafts *logic.Drafts, limit int64, permission
 	server.AddRoutes([]rest.Route{{Method: http.MethodPost, Path: "/v1/drafts", Handler: func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Values("Authorization")
 		if len(auth) != 1 || auth[0] != "Bearer fixture-buyer" {
+			web.CloseUnread(w, r)
 			web.Problem(w, http.StatusUnauthorized)
 			return
 		}
 		if permissionFile != "" && !hasGrant(permissionFile) {
+			web.CloseUnread(w, r)
 			web.Problem(w, http.StatusForbidden)
 			return
 		}
 		key, err := idempotency.Key(r.Header)
 		if err != nil {
-			w.Header().Set("Connection", "close")
+			web.CloseUnread(w, r)
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}

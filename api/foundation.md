@@ -66,20 +66,32 @@ the free tier.
 
 Errors use `application/problem+json`. The numeric `status` matches the HTTP
 status. Branch on `code`. The `title` is a short public description and excludes
-internal errors and addresses.
+internal errors and addresses. A HEAD response has no body. A refusal before
+upload can close the HTTP/1.1 connection without waiting for the body.
+
+The table covers the shared vocabulary. Each operation chooses its applicable
+codes. See [Invitations](invitations.md) for Bearer authentication, operation
+keys and recovery after a lost response. Quotes and Standalone remain anonymous.
 
 | HTTP status | `code` | Meaning |
 | ---: | --- | --- |
-| 400 | `invalid_request` | The body or declared request parameters violate the contract. |
-| 404 | `not_found` | No route matches the path. |
+| 400 | `invalid_request` | The body, path parameters or required inputs such as an operation key violate the contract. |
+| 401 | `unauthorized` | Authentication is missing or invalid. Invitations sends a Bearer challenge in `WWW-Authenticate`. |
+| 403 | `forbidden` | The caller lacks current permission for the action or object. |
+| 404 | `not_found` | No route matches the path or the requested resource was not found. |
 | 405 | `method_not_allowed` | The path matches a static or parameterized route for other methods. `Allow` lists each matching method once, in any order. |
 | 408 | `request_timeout` | The connection read deadline expired before the server received the complete request body. |
+| 409 | `conflict`, `version_conflict` | The operation reports a conflict. Notes uses `conflict` for both a revision conflict and an inconsistent replay. |
+| 409 | `idempotency_in_progress` | The operation confirmed that the same intent is still running. |
 | 413 | `too_large` | The request body exceeds MaxBytes (4,096 bytes by default, inclusive, including whitespace). |
 | 415 | `unsupported_media_type` | The request does not declare a supported JSON media type. |
+| 422 | `idempotency_payload_mismatch` | The key is already bound to another intent. |
 | 500 | `internal` | Internal failure, including a handler that returns without a response after cancellation or expiry of its own deadline. |
-| 502 | `invalid_reply` | Rates returned an incomplete, mismatched or out-of-range reply. |
+| 500 | `outcome_unknown` | The owner cannot confirm whether the write committed. Preserve the original request and key. |
+| 502 | `invalid_reply` | A required dependency returned an unusable reply, including an incomplete, mismatched or out-of-range rate. |
 | 503 | `unavailable` | Admission is full, shutdown has started or Rates is unavailable. |
-| 504 | `timeout` | The rate lookup exceeded its deadline. |
+| 503 | `dependency_unavailable` | An operation such as Invitations reports that a required dependency is unavailable. |
+| 504 | `timeout` | A required call such as the rate lookup exceeded its deadline. An uncertain commit takes precedence. |
 
 A disconnected caller may receive no response. A handler can still report a known result after its context ends. For writes, follow the operation's recovery rules. A generic failure or lost response does not establish whether a write committed.
 
