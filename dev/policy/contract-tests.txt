@@ -8,3 +8,6 @@ TestFoundation/quotes/services/peerRecovered
 TestFoundation/quotes/controlledPeer/timeout
 TestFoundation/quotes/controlledPeer/overloadAndCancel
 TestFoundation/quotes/controlledPeer/drain
+TestProtectedPeer
+TestProtectedRoutes
+TestTermBeforeServing

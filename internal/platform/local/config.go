@@ -20,7 +20,14 @@ const CallerReserve = 50 * time.Millisecond
 
 func WorkerContext(wait time.Duration) (context.Context, context.CancelFunc) {
 	proc.Setup(proc.ShutdownConf{WaitTime: wait})
-	ctx, cancel := context.WithCancel(context.Background())
+	return cancelOnStop(context.WithCancel(context.Background()))
+}
+
+func Startup(timeout time.Duration) (context.Context, context.CancelFunc) {
+	return cancelOnStop(context.WithTimeout(context.Background(), timeout))
+}
+
+func cancelOnStop(ctx context.Context, cancel context.CancelFunc) (context.Context, context.CancelFunc) {
 	go func() {
 		select {
 		case <-proc.Done():

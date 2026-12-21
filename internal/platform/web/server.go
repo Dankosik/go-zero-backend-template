@@ -3,19 +3,21 @@ package web
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"log"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"path"
+	"slices"
 	"time"
 
 	"example.com/backend/internal/platform/local"
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
-	"github.com/zeromicro/go-zero/core/service"
 	"github.com/zeromicro/go-zero/core/syncx"
 	"github.com/zeromicro/go-zero/rest"
 	"github.com/zeromicro/go-zero/rest/handler"
@@ -101,7 +103,7 @@ func New(name string, c local.Config, ready func(context.Context) bool) (*Server
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	return newServer(c.Service(name), c.Server(), nil, nil, ready)
+	return newServer(rest.RestConf{ServiceConf: c.Service(name)}, c.Server(), nil, nil, ready)
 }
 
 func NewProtected(ctx context.Context, name string, c local.Server, files TLS, verifier Verifier, ready func(context.Context) bool) (*Server, error) {
@@ -111,27 +113,33 @@ func NewProtected(ctx context.Context, name string, c local.Server, files TLS, v
 	if verifier.Ready == nil || verifier.Authenticate == nil || !verifier.Ready(ctx) {
 		return nil, ErrTrust
 	}
+	for _, file := range []string{files.CertFile, files.KeyFile} {
+		if info, err := os.Stat(file); err != nil || !info.Mode().IsRegular() {
+			return nil, ErrTrust
+		}
+	}
 	cert, err := tls.LoadX509KeyPair(files.CertFile, files.KeyFile)
-	if err != nil || cert.Leaf == nil || time.Now().Before(cert.Leaf.NotBefore) || !time.Now().Before(cert.Leaf.NotAfter) {
+	leaf, now := cert.Leaf, time.Now()
+	if err != nil || leaf == nil || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) ||
+		len(leaf.ExtKeyUsage) > 0 && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageAny) {
 		return nil, ErrTrust
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return newServer(c.Service(name), c, &cert, &verifier, ready)
+	conf := rest.RestConf{ServiceConf: c.Service(name), CertFile: files.CertFile, KeyFile: files.KeyFile}
+	return newServer(conf, c, &cert, &verifier, ready)
 }
 
-func newServer(sc service.ServiceConf, c local.Server, identity *tls.Certificate, verifier *Verifier, ready func(context.Context) bool) (*Server, error) {
+func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, verifier *Verifier, ready func(context.Context) bool) (*Server, error) {
 	address := netip.MustParseAddrPort(c.ListenOn)
 	routes := sanitizedTraceRouter{Router: router.NewRouter(), name: sc.Name}
 	routes.notAllowed = routes.trace("OTHER", "method_not_allowed", failure(http.StatusMethodNotAllowed))
 	routes.SetNotFoundHandler(routes.trace("OTHER", "not_found", failure(http.StatusNotFound)))
-	server, err := rest.NewServer(rest.RestConf{
-		ServiceConf: sc,
-		Host:        address.Addr().String(),
-		Port:        int(address.Port()),
-		Middlewares: rest.MiddlewaresConf{Metrics: true, Prometheus: true},
-	}, rest.WithRouter(routes))
+	sc.Host = address.Addr().String()
+	sc.Port = int(address.Port())
+	sc.Middlewares = rest.MiddlewaresConf{Metrics: true, Prometheus: true}
+	server, err := rest.NewServer(sc, rest.WithRouter(routes))
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +175,7 @@ func Options(c local.Server) rest.StartOption {
 	return func(server *http.Server) {
 		timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
 		server.ErrorLog = log.New(transportLog{}, "", 0)
-		server.ReadHeaderTimeout = min(timeout, time.Second)
+		server.ReadHeaderTimeout = time.Second
 		server.ReadTimeout = timeout
 		server.WriteTimeout = timeout + 500*time.Millisecond
 		server.IdleTimeout = 30 * time.Second

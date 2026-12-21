@@ -19,6 +19,7 @@ import (
 	"example.com/backend/internal/platform/web"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
 )
 
@@ -49,7 +50,11 @@ func phase(name string) {
 
 func main() {
 	if err := start(); err != nil {
-		for _, reason := range []error{errConfig, web.ErrTrust, web.ErrListen, errConnect, errAccess, context.DeadlineExceeded, context.Canceled} {
+		if errors.Is(err, context.Canceled) {
+			phase("startup_canceled")
+			os.Exit(1)
+		}
+		for _, reason := range []error{errConfig, web.ErrTrust, web.ErrListen, errConnect, errAccess, context.DeadlineExceeded} {
 			if errors.Is(err, reason) {
 				phase(reason.Error())
 				os.Exit(1)
@@ -61,7 +66,8 @@ func main() {
 }
 
 func start() error {
-	startup, cancel := web.Startup(3 * time.Second)
+	proc.AddWrapUpListener(func() { phase("stopping") })
+	startup, cancel := local.Startup(3 * time.Second)
 	defer cancel()
 	flags := flag.NewFlagSet("protected", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -131,6 +137,9 @@ func fixtureVerifier(file string) web.Verifier {
 		var key struct {
 			Token   string `json:"token"`
 			Expires int64  `json:"expires"`
+		}
+		if info, err := os.Stat(file); err != nil || !info.Mode().IsRegular() {
+			return ""
 		}
 		data, err := os.ReadFile(file)
 		if err != nil || json.Unmarshal(data, &key, json.RejectUnknownMembers(true)) != nil || len(key.Token) < 26 ||

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"time"
 
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
@@ -16,18 +15,6 @@ var (
 	ErrListen = errors.New("listen_failed")
 	ErrServe  = errors.New("serve_failed")
 )
-
-func Startup(timeout time.Duration) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	go func() {
-		select {
-		case <-proc.Done():
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
-	return ctx, cancel
-}
 
 func (s *Server) Serve(startup context.Context) error {
 	routes, err := rest.NewServerless(s.Routes)
@@ -42,6 +29,9 @@ func (s *Server) Serve(startup context.Context) error {
 			Certificates: []tls.Certificate{*s.identity},
 		}
 	}
+	if err := startup.Err(); err != nil {
+		return err
+	}
 	if draining() {
 		return context.Canceled
 	}
@@ -53,7 +43,10 @@ func (s *Server) Serve(startup context.Context) error {
 	proc.AddShutdownListener(func() {
 		stopped <- server.Shutdown(context.Background())
 	})
-	if startup.Err() != nil || draining() {
+	if err := startup.Err(); err != nil {
+		return errors.Join(err, listener.Close())
+	}
+	if draining() {
 		return errors.Join(context.Canceled, listener.Close())
 	}
 	if s.identity == nil {

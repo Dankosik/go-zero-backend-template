@@ -132,7 +132,7 @@ func TestProtectedPeer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	router, err := rest.NewServerless(probes)
+	router, err := rest.NewServerless(probes.Routes)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -4,12 +4,14 @@ package e2e_test
 
 import (
 	"net"
+	"net/http/httptrace"
 	"os"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"example.com/backend/internal/probe"
 	"example.com/backend/tests/fixtures/broker"
 
 	"github.com/google/uuid"
@@ -83,20 +85,31 @@ func TestOrdersShutdown(t *testing.T) {
 				got = request(t.Context(), replacement, id, draftBody)
 				next.stop(t)
 			} else {
+				if live := probe.Get(t.Context(), "http://"+addr+"/livez", 4096); live.Err != nil || live.Status != 200 {
+					t.Fatal("failed to establish keep-alive")
+				}
 				check(t, api.cmd.Process.Signal(signal))
-				await(t, "HTTP admission to close", func() bool {
-					api.running(t)
-					conn, err := net.DialTimeout("tcp4", addr, 50*time.Millisecond)
-					if err != nil {
-						return true
+				api.await(t, "Got signal")
+				reused := false
+				ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{GotConn: func(conn httptrace.GotConnInfo) { reused = conn.Reused }})
+				rejected := uuid.NewString()
+				request(ctx, addr, rejected, draftBody).expect(t, 503, "unavailable")
+				if !reused {
+					t.Fatal("drain check missed the existing connection")
+				}
+				for route, want := range map[string]int{"/livez": 200, "/readyz": 503} {
+					res := probe.Get(t.Context(), "http://"+addr+route, 4096)
+					if res.Err != nil || res.Status != want {
+						t.Fatalf("%s while draining: %d %v", route, res.Status, res.Err)
 					}
-					conn.Close()
-					return false
-				})
+				}
+				request(t.Context(), addr, rejected, draftBody).expect(t, 503, "unavailable")
+				probe.WaitClosed(t, addr, 1500*time.Millisecond)
 				assertSQL(t, db, connected)
 				gate.Release()
 				got = <-result
 				check(t, api.wait(t))
+				assertSQL(t, db, "SELECT NOT EXISTS(SELECT FROM app.draft_request WHERE idempotency_key=$1) AND NOT EXISTS(SELECT FROM app.order_draft WHERE idempotency_key=$1)", rejected)
 				log := api.output(t)
 				lastRequest, done, closing := strings.LastIndex(log, "http request"), strings.Index(log, "users_done"), strings.Index(log, "logger_closing")
 				if lastRequest < 0 || lastRequest >= done || done >= closing {
