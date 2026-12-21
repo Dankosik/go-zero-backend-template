@@ -118,16 +118,23 @@ func NewNoStore(name string, c local.Config, ready func(context.Context) bool) (
 }
 
 func NewProtected(ctx context.Context, name string, c local.Server, files TLS, verifier Verifier, ready func(context.Context) bool) (*Server, error) {
+	if verifier.Authenticate == nil {
+		return nil, ErrTrust
+	}
+	return NewProtectedWithMiddleware(ctx, name, c, files, verifier.protect, verifier.Ready, ready)
+}
+
+func NewProtectedWithMiddleware(ctx context.Context, name string, c local.Server, files TLS, authenticate rest.Middleware, trustReady, ready func(context.Context) bool) (*Server, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err := ValidateHTTPS(c); err != nil {
 		return nil, err
 	}
-	if verifier.Ready == nil || verifier.Authenticate == nil {
+	if trustReady == nil || authenticate == nil {
 		return nil, ErrTrust
 	}
-	usable := verifier.Ready(ctx)
+	usable := trustReady(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -152,15 +159,17 @@ func NewProtected(ctx context.Context, name string, c local.Server, files TLS, v
 		return nil, err
 	}
 	conf := rest.RestConf{ServiceConf: c.Service(name), CertFile: files.CertFile, KeyFile: files.KeyFile}
-	return newServer(conf, c, &cert, &verifier, ready)
+	return newServer(conf, c, &cert, authenticate, func(ctx context.Context) bool {
+		return trustReady(ctx) && (ready == nil || ready(ctx))
+	})
 }
 
-func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, verifier *Verifier, ready func(context.Context) bool) (*Server, error) {
+func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, authenticate rest.Middleware, ready func(context.Context) bool) (*Server, error) {
 	address := netip.MustParseAddrPort(c.ListenOn)
-	s := &Server{config: c, identity: identity, noStore: verifier != nil}
-	admission := s.admit(verifier)
+	s := &Server{config: c, identity: identity, noStore: authenticate != nil}
+	admission := s.admit(authenticate)
 	onMiss := s.observe
-	if verifier != nil {
+	if authenticate != nil {
 		onMiss = admission
 	}
 	routes := sanitizedTraceRouter{Router: router.NewRouter(), name: sc.Name}
@@ -182,7 +191,7 @@ func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, veri
 		{Method: http.MethodGet, Path: "/readyz", Handler: func(w http.ResponseWriter, r *http.Request) {
 			ctx, cancel := context.WithTimeout(r.Context(), 250*time.Millisecond)
 			defer cancel()
-			if verifier != nil && !verifier.Ready(ctx) || ready != nil && !ready(ctx) || ctx.Err() != nil || draining() {
+			if ready != nil && !ready(ctx) || ctx.Err() != nil || draining() {
 				Problem(w, http.StatusServiceUnavailable)
 				return
 			}
@@ -239,19 +248,19 @@ func (v Verifier) protect(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *Server) admit(verifier *Verifier) rest.Middleware {
+func (s *Server) admit(authenticate rest.Middleware) rest.Middleware {
 	limit := syncx.NewLimit(s.config.MaxConcurrent)
 	timeout := time.Duration(s.config.TimeoutMillis) * time.Millisecond
 	reject := s.observe(failure(http.StatusServiceUnavailable))
 	return func(next http.HandlerFunc) http.HandlerFunc {
 		probe := s.observe(next)
 		serve := probe
-		if verifier != nil {
-			serve = s.observe(verifier.protect(next))
+		if authenticate != nil {
+			serve = s.observe(authenticate(next))
 		}
 		return func(w http.ResponseWriter, r *http.Request) {
 			var getPath string
-			if r.Method == http.MethodGet {
+			if r.Method == http.MethodGet && (authenticate == nil || IsHealthProbe(r)) {
 				getPath = path.Clean(r.URL.Path)
 			}
 			if getPath == "/livez" {
@@ -324,6 +333,9 @@ func (w *response) WriteHeader(status int) {
 		w.ResponseWriter.WriteHeader(status)
 		w.informational = true
 		return
+	}
+	if w.noStore && status >= 400 && status != http.StatusMethodNotAllowed {
+		w.Header().Del("Allow")
 	}
 	w.prepareFinal()
 	w.ResponseWriter.WriteHeader(status)
