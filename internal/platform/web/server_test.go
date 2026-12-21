@@ -293,7 +293,7 @@ func TestRecordedSpansExcludeUntrustedRequestData(t *testing.T) {
 		w.WriteHeader(204)
 	}})
 	server.Handler = serve
-	web.Options(config().Server())(&server)
+	web.ConfigureServerForTest(&server, config().Server())
 	for _, tc := range []struct {
 		target, method string
 		status         int
@@ -345,7 +345,7 @@ func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
 		}
 	}})
 	server := httptest.NewUnstartedServer(serve)
-	web.Options(config().Server())(server.Config)
+	web.ConfigureServerForTest(server.Config, config().Server())
 	if server.Config.WriteTimeout <= server.Config.ReadTimeout || server.Config.IdleTimeout <= 0 || server.Config.IdleTimeout > time.Minute {
 		t.Fatal("expected a bounded idle interval and time to write after a stalled upload")
 	}
@@ -360,7 +360,7 @@ func TestHeaderDeadlineIndependentOfLongerOperations(t *testing.T) {
 	c := config()
 	c.TimeoutMillis = 2000
 	var server http.Server
-	web.Options(c.Server())(&server)
+	web.ConfigureServerForTest(&server, c.Server())
 	if server.ReadHeaderTimeout != time.Second || server.ReadTimeout != 2*time.Second {
 		t.Fatal("operation budget extended header reads")
 	}
@@ -393,7 +393,7 @@ func TestAllowUsesCleanedPathAndAllRegisteredMethods(t *testing.T) {
 	}
 
 	server := httptest.NewUnstartedServer(serve)
-	web.Options(config().Server())(server.Config)
+	web.ConfigureServerForTest(server.Config, config().Server())
 	server.Start()
 	defer server.Close()
 	for _, tc := range []struct {
@@ -439,7 +439,7 @@ func TestProbesRespondBeforeRequestBodyArrives(t *testing.T) {
 	server := httptest.NewUnstartedServer(mounted(t, nil))
 	c := config()
 	c.TimeoutMillis = 2000
-	web.Options(c.Server())(server.Config)
+	web.ConfigureServerForTest(server.Config, c.Server())
 	server.Start()
 	defer server.Close()
 	for path, framing := range map[string]string{"livez": "Content-Length: 2", "readyz": "Transfer-Encoding: chunked"} {
@@ -461,7 +461,7 @@ func TestDenyBeforeAnnouncedBodyArrives(t *testing.T) {
 	}}))
 	c := config()
 	c.TimeoutMillis = 2000
-	web.Options(c.Server())(server.Config)
+	web.ConfigureServerForTest(server.Config, c.Server())
 	server.Start()
 	defer server.Close()
 	for _, framing := range []string{"Content-Length: 2", "Transfer-Encoding: chunked"} {

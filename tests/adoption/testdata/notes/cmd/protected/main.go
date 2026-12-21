@@ -171,13 +171,16 @@ func fixtureVerifier(file string) web.Verifier {
 	}
 	return web.Verifier{
 		Ready: func(context.Context) bool { return current() != "" },
-		Authenticate: func(r *http.Request) *http.Request {
-			values := r.Header.Values("Authorization")
+		Authenticate: func(r *http.Request) (*http.Request, error) {
 			token := current()
-			if token == "" || len(values) != 1 || subtle.ConstantTimeCompare([]byte(values[0]), []byte("Bearer "+token)) != 1 {
-				return nil
+			if token == "" {
+				return nil, web.ErrTrust
 			}
-			return r
+			values := r.Header.Values("Authorization")
+			if len(values) != 1 || subtle.ConstantTimeCompare([]byte(values[0]), []byte("Bearer "+token)) != 1 {
+				return nil, nil
+			}
+			return r, nil
 		},
 	}
 }

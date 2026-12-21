@@ -28,6 +28,8 @@ Use regular files on responsive read-only mounts. The three-second startup deadl
 
 Check `GET /livez` and `GET /readyz` over the same HTTPS socket without a user credential. Liveness reports process availability. Readiness shares admission, has at most 250 ms and checks current verification material and the authoritative read. A malformed caller credential returns 401 without changing readiness. Unavailable trust or database access gives 503 on the affected operation. Test a real authorized request after recovery. Keep cache and collector availability outside this routing promise.
 
+Protected routing errors follow the same admission and authentication rules. An unknown path or unsupported method returns 401 for a caller without valid credentials. A verified caller receives 404 or 405 respectively. Only the 405 includes `Allow`. During drain, overload or loss of verification material, both paths return 503. An unexpected verifier error returns 500. Check service diagnostics before requesting fresh credentials.
+
 | Observation | Operator action |
 | --- | --- |
 | Nonzero startup exit with `configuration_invalid`, `trust_unavailable` or `listen_failed` | Keep the previous instance serving. Check file spelling, permissions, credential lifetime, certificate pair and port ownership. Inspect the approved inputs outside logs. |

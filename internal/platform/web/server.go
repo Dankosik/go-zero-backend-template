@@ -94,7 +94,7 @@ type TLS struct {
 
 type Verifier struct {
 	Ready        func(context.Context) bool
-	Authenticate func(*http.Request) *http.Request
+	Authenticate func(*http.Request) (*http.Request, error)
 }
 
 var ErrTrust = errors.New("trust_unavailable")
@@ -133,9 +133,14 @@ func NewProtected(ctx context.Context, name string, c local.Server, files TLS, v
 
 func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, verifier *Verifier, ready func(context.Context) bool) (*Server, error) {
 	address := netip.MustParseAddrPort(c.ListenOn)
+	admission := admit(c, verifier)
+	onMiss := observe
+	if verifier != nil {
+		onMiss = admission
+	}
 	routes := sanitizedTraceRouter{Router: router.NewRouter(), name: sc.Name}
-	routes.notAllowed = routes.trace("OTHER", "method_not_allowed", failure(http.StatusMethodNotAllowed))
-	routes.SetNotFoundHandler(routes.trace("OTHER", "not_found", failure(http.StatusNotFound)))
+	routes.notAllowed = routes.trace("OTHER", "method_not_allowed", onMiss(failure(http.StatusMethodNotAllowed)))
+	routes.SetNotFoundHandler(routes.trace("OTHER", "not_found", onMiss(failure(http.StatusNotFound))))
 	sc.Host = address.Addr().String()
 	sc.Port = int(address.Port())
 	sc.Middlewares = rest.MiddlewaresConf{Metrics: true, Prometheus: true}
@@ -144,7 +149,7 @@ func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, veri
 		return nil, err
 	}
 	local.RedactTraceErrors()
-	server.Use(admit(c, verifier))
+	server.Use(admission)
 	server.AddRoutes([]rest.Route{
 		{Method: http.MethodGet, Path: "/livez", Handler: func(w http.ResponseWriter, r *http.Request) {
 			closeUnread(w, r)
@@ -171,25 +176,23 @@ func (transportLog) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func Options(c local.Server) rest.StartOption {
-	return func(server *http.Server) {
-		timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
-		server.ErrorLog = log.New(transportLog{}, "", 0)
-		server.ReadHeaderTimeout = time.Second
-		server.ReadTimeout = timeout
-		server.WriteTimeout = timeout + 500*time.Millisecond
-		server.IdleTimeout = 30 * time.Second
-		server.MaxHeaderBytes = 16 << 10
-		server.MaxHeaderValueCount = 100
-		server.DisableGeneralOptionsHandler = true
-		router := server.Handler
-		server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			r.Header.Del("Traceparent")
-			r.Header.Del("Tracestate")
-			r.Header.Del("Baggage")
-			router.ServeHTTP(w, r)
-		})
-	}
+func configureServer(server *http.Server, c local.Server) {
+	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
+	server.ErrorLog = log.New(transportLog{}, "", 0)
+	server.ReadHeaderTimeout = time.Second
+	server.ReadTimeout = timeout
+	server.WriteTimeout = timeout + 500*time.Millisecond
+	server.IdleTimeout = 30 * time.Second
+	server.MaxHeaderBytes = 16 << 10
+	server.MaxHeaderValueCount = 100
+	server.DisableGeneralOptionsHandler = true
+	router := server.Handler
+	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del("Traceparent")
+		r.Header.Del("Tracestate")
+		r.Header.Del("Baggage")
+		router.ServeHTTP(w, r)
+	})
 }
 
 func closeUnread(w http.ResponseWriter, r *http.Request) {
@@ -199,10 +202,13 @@ func closeUnread(w http.ResponseWriter, r *http.Request) {
 }
 
 func failure(status int) http.HandlerFunc {
-	return observe(func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if status != http.StatusMethodNotAllowed {
+			w.Header().Del("Allow")
+		}
 		closeUnread(w, r)
 		Problem(w, status)
-	})
+	}
 }
 
 func draining() bool {
@@ -217,11 +223,17 @@ func draining() bool {
 func admit(c local.Server, verifier *Verifier) rest.Middleware {
 	limit := syncx.NewLimit(c.MaxConcurrent)
 	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
-	reject := failure(http.StatusServiceUnavailable)
+	reject := observe(failure(http.StatusServiceUnavailable))
+	unauthorized := observe(failure(http.StatusUnauthorized))
+	internal := observe(failure(http.StatusInternalServerError))
 	return func(next http.HandlerFunc) http.HandlerFunc {
 		serve := observe(next)
 		return func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodGet && path.Clean(r.URL.Path) == "/livez" {
+			var getPath string
+			if r.Method == http.MethodGet {
+				getPath = path.Clean(r.URL.Path)
+			}
+			if getPath == "/livez" {
 				serve(w, r)
 				return
 			}
@@ -233,15 +245,18 @@ func admit(c local.Server, verifier *Verifier) rest.Middleware {
 			ctx, cancel := context.WithTimeout(r.Context(), timeout)
 			defer cancel()
 			r = r.WithContext(ctx)
-			if verifier != nil && !(r.Method == http.MethodGet && path.Clean(r.URL.Path) == "/readyz") {
-				if !verifier.Ready(ctx) {
+			if verifier != nil && getPath != "/readyz" {
+				authenticated, err := verifier.Authenticate(r)
+				switch {
+				case errors.Is(err, ErrTrust):
 					reject(w, r)
 					return
-				}
-				authenticated := verifier.Authenticate(r)
-				if authenticated == nil {
+				case err != nil:
+					internal(w, r)
+					return
+				case authenticated == nil:
 					w.Header().Set("WWW-Authenticate", "Bearer")
-					failure(http.StatusUnauthorized)(w, r)
+					unauthorized(w, r)
 					return
 				}
 				r = authenticated

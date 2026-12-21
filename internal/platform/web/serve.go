@@ -22,7 +22,7 @@ func (s *Server) Serve(startup context.Context) error {
 		return err
 	}
 	server := &http.Server{Handler: http.HandlerFunc(routes.Serve)}
-	Options(s.config)(server)
+	configureServer(server, s.config)
 	if s.identity != nil {
 		server.Protocols = new(http.Protocols)
 		server.Protocols.SetHTTP1(true)

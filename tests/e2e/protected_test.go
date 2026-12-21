@@ -196,6 +196,7 @@ func TestProtectedNotes(t *testing.T) {
 	get("/livez", "").expect(t, 200, "")
 	get("/readyz", "").expect(t, 503, "unavailable")
 	get(path, token).expect(t, 503, "unavailable")
+	get("/missing", token).expect(t, 503, "unavailable")
 	probe.WaitClosed(t, addr, 2*time.Second)
 	select {
 	case <-result:

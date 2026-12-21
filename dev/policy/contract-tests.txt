@@ -10,4 +10,5 @@ TestFoundation/quotes/controlledPeer/overloadAndCancel
 TestFoundation/quotes/controlledPeer/drain
 TestProtectedPeer
 TestProtectedRoutes
+TestProtectedRoutingFailures
 TestTermBeforeServing

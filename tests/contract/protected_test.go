@@ -3,12 +3,14 @@
 package contract_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -17,8 +19,13 @@ import (
 	"example.com/backend/internal/platform/testkit/mtls"
 	"example.com/backend/internal/platform/web"
 
+	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func protectedSettings(t *testing.T) (local.Server, web.TLS) {
@@ -34,13 +41,24 @@ func protectedSettings(t *testing.T) (local.Server, web.TLS) {
 func TestProtectedRoutes(t *testing.T) {
 	c, files := protectedSettings(t)
 	usable := false
+	probes := 0
+	var verificationError error
 	v := web.Verifier{
-		Ready: func(context.Context) bool { return usable },
-		Authenticate: func(r *http.Request) *http.Request {
-			if r.Header.Get("Authorization") == "Bearer "+marker {
-				return r
+		Ready: func(context.Context) bool {
+			probes++
+			return usable
+		},
+		Authenticate: func(r *http.Request) (*http.Request, error) {
+			if verificationError != nil {
+				return r, verificationError
 			}
-			return nil
+			if !usable {
+				return nil, web.ErrTrust
+			}
+			if r.Header.Get("Authorization") == "Bearer "+marker {
+				return r, nil
+			}
+			return nil, nil
 		},
 	}
 	for _, invalid := range []web.Verifier{{}, {Ready: v.Ready}, {Authenticate: v.Authenticate}, v} {
@@ -61,6 +79,7 @@ func TestProtectedRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	startupProbes := probes
 	for _, tc := range []struct{ method, path string }{
 		{"GET", "/read"}, {"POST", "/new/7"}, {"POST", "/livez"},
 	} {
@@ -78,11 +97,132 @@ func TestProtectedRoutes(t *testing.T) {
 	if w.Code != 204 || calls != 1 {
 		t.Fatal("approved caller did not reach new route")
 	}
+	for _, tc := range []struct {
+		err    error
+		status int
+	}{
+		{errors.Join(errors.New(marker), web.ErrTrust), 503},
+		{errors.New(marker), 500},
+	} {
+		verificationError = tc.err
+		w = httptest.NewRecorder()
+		routes.Serve(w, r)
+		if w.Code != tc.status || w.Header().Get("WWW-Authenticate") != "" || strings.Contains(w.Body.String(), marker) || calls != 1 {
+			t.Errorf("verification failure: got HTTP %d and %d handler calls, want HTTP %d and one prior call", w.Code, calls, tc.status)
+		}
+	}
+	verificationError = nil
 	usable = false
 	w = httptest.NewRecorder()
 	routes.Serve(w, r)
 	if w.Code != 503 || calls != 1 {
 		t.Fatal("request admitted without usable verification")
+	}
+	if probes != startupProbes {
+		t.Error("business requests performed a separate readiness check")
+	}
+	w = httptest.NewRecorder()
+	routes.Serve(w, httptest.NewRequest("GET", "/readyz", nil))
+	if w.Code != 503 || probes != startupProbes+1 {
+		t.Error("readiness did not check current trust")
+	}
+}
+
+func TestProtectedRoutingFailures(t *testing.T) {
+	c, files := protectedSettings(t)
+	checks := 0
+	var verificationError error
+	v := web.Verifier{
+		Ready: func(context.Context) bool { return true },
+		Authenticate: func(r *http.Request) (*http.Request, error) {
+			checks++
+			if _, ok := r.Context().Deadline(); !ok || !trace.SpanContextFromContext(r.Context()).IsValid() {
+				t.Error("authentication lost the request deadline or server span")
+			}
+			if verificationError != nil {
+				return nil, verificationError
+			}
+			if r.Header.Get("Authorization") == "Bearer "+marker {
+				return r, nil
+			}
+			return nil, nil
+		},
+	}
+	s, err := web.NewProtected(t.Context(), "protected", c, files, v, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	defer func() {
+		if err := provider.Shutdown(t.Context()); err != nil {
+			t.Error(err)
+		}
+	}()
+	defer otel.SetTracerProvider(otel.GetTracerProvider())
+	otel.SetTracerProvider(provider)
+	var logs bytes.Buffer
+	defer logx.SetWriter(logx.Reset())
+	logx.SetWriter(logx.NewWriter(&logs))
+
+	var routes *rest.Serverless
+	requests := 0
+	check := func(method, path string, authorized bool, status int, allow string) {
+		t.Helper()
+		requests++
+		r := httptest.NewRequestWithContext(t.Context(), method, path, nil)
+		if authorized {
+			r.Header.Set("Authorization", "Bearer "+marker)
+		}
+		w := httptest.NewRecorder()
+		routes.Serve(w, r)
+		challenge := ""
+		if status == http.StatusUnauthorized {
+			challenge = "Bearer"
+		}
+		if w.Code != status || w.Header().Get("Allow") != allow || w.Header().Get("WWW-Authenticate") != challenge {
+			t.Errorf("%s %s: got %d Allow=%q challenge=%q, want %d Allow=%q challenge=%q", method, path,
+				w.Code, w.Header().Get("Allow"), w.Header().Get("WWW-Authenticate"), status, allow, challenge)
+		}
+	}
+	s.Routes.AddRoute(rest.Route{Method: "GET", Path: "/items/:id", Handler: func(w http.ResponseWriter, _ *http.Request) {
+		before := checks
+		check("GET", "/missing", true, 503, "")
+		check("POST", "/items/7", true, 503, "")
+		check("GET", "/livez", false, 200, "")
+		if checks != before {
+			t.Error("saturated requests or liveness reached the verifier")
+		}
+		w.WriteHeader(204)
+	}})
+	routes, err = rest.NewServerless(s.Routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("GET", "/items/7", false, 401, "")
+	if spans := recorder.Ended(); len(spans) != 1 || spans[0].Name() != "/items/:id" {
+		t.Error("matched denial lost its route span")
+	}
+	check("GET", "/missing", false, 401, "")
+	check("POST", "/items/7", false, 401, "")
+	verificationError = web.ErrTrust
+	check("GET", "/missing", true, 503, "")
+	check("POST", "/items/7", true, 503, "")
+	verificationError = nil
+	check("GET", "/missing", true, 404, "")
+	check("POST", "/items/7", true, 405, "GET")
+	check("GET", "/items/7", true, 204, "")
+	if checks != 8 {
+		t.Errorf("got %d verifications for eight admitted requests", checks)
+	}
+	spans := recorder.Ended()
+	if len(spans) != requests || strings.Count(logs.String(), "http request") != requests {
+		t.Errorf("expected exactly one span and completion per request for %d requests", requests)
+	}
+	for _, span := range spans {
+		if strings.Count(logs.String(), span.SpanContext().SpanID().String()) != 1 {
+			t.Errorf("expected one completion for %q", span.Name())
+		}
 	}
 }
 
@@ -100,7 +240,7 @@ func TestTermBeforeServing(t *testing.T) {
 	c, files := protectedSettings(t)
 	ctx, cancel := local.Startup(3 * time.Second)
 	defer cancel()
-	v := web.Verifier{Ready: func(context.Context) bool { return true }, Authenticate: func(r *http.Request) *http.Request { return r }}
+	v := web.Verifier{Ready: func(context.Context) bool { return true }, Authenticate: func(r *http.Request) (*http.Request, error) { return r, nil }}
 	s, err := web.NewProtected(ctx, "stopping", c, files, v, nil)
 	if err != nil {
 		t.Fatal(err)
