@@ -263,6 +263,17 @@ class ContractHistory(unittest.TestCase):
             self.check(first, "changed name")
             write(fixture / path, schema)
 
+    def test_invitation_event_history(self):
+        source = Path("tests/adoption/invitations/testdata/events") / EVENT
+        write(source, EVENT_SCHEMA)
+        git("add", "tests")
+        first = self.commit()
+        self.assertEqual(self.check(None)["invitations"]["status"], "new_baseline")
+        write(source, EVENT_SCHEMA.replace("value", "renamed"))
+        git("add", "tests")
+        self.commit()
+        self.check(first, "changed name")
+
     def test_event_history(self):
         first = self.commit()
         self.assertEqual(self.check(None)["events"]["status"], "not_applicable")
