@@ -44,14 +44,20 @@ func (s *Server) begin(w http.ResponseWriter, r *http.Request, previous string, 
 	if cookies := r.CookiesNamed(bindingCookie); len(cookies) == 1 {
 		prior = cookieHash(cookies[0].Value)
 	}
+	var previousHash []byte
+	if previous != "" {
+		previousHash = cookieHash(previous)
+	}
 	_, err := s.pool.Exec(r.Context(), `
 		WITH superseded AS (DELETE FROM identity_attempts WHERE binding_hash=$1)
 		INSERT INTO identity_attempts
 		  (state_hash,binding_hash,issuer,client_id,origin,signing_out,previous,verifier,nonce,expires_at)
-		VALUES ($2,$3,$4,$5,$6,$7,(SELECT cookie_hash FROM identity_sessions WHERE cookie_hash=$8),
+		VALUES ($2,$3,$4,$5,$6,$7,
+		        (SELECT cookie_hash FROM identity_sessions
+		         WHERE cookie_hash=$8 AND issuer=$4 AND client_id=$5 AND `+activeSession+`),
 		        $9,$10,clock_timestamp()+$11::interval)`,
 		prior, cookieHash(a.state), cookieHash(binding), s.trust.Issuer(), s.cfg.ClientID, s.cfg.Origin,
-		signingOut, cookieHash(previous), a.verifier, a.nonce, s.cfg.AttemptTTL)
+		signingOut, previousHash, a.verifier, a.nonce, s.cfg.AttemptTTL)
 	if err != nil {
 		return attempt{}, identity.ErrUnavailable
 	}
@@ -94,6 +100,11 @@ func (s *Server) finish(ctx context.Context, a attempt) error {
 }
 
 func (s *Server) PruneAttempts(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, "DELETE FROM identity_attempts WHERE expires_at<=clock_timestamp()")
-	return err
+	if s == nil || s.pool == nil {
+		return identity.ErrUnavailable
+	}
+	if _, err := s.pool.Exec(ctx, "DELETE FROM identity_attempts WHERE expires_at<=clock_timestamp()"); err != nil {
+		return identity.ErrUnavailable
+	}
+	return nil
 }

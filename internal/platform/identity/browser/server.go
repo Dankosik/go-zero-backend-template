@@ -3,6 +3,7 @@ package browser
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -101,8 +102,14 @@ func validOrigin(raw string) bool {
 	return true
 }
 
+func (s *Server) httpClient() *http.Client {
+	client := s.trust.Client()
+	client.Timeout = 0
+	return client
+}
+
 func (s *Server) oauthContext(ctx context.Context) context.Context {
-	return context.WithValue(ctx, oauth2.HTTPClient, s.trust.Client())
+	return context.WithValue(ctx, oauth2.HTTPClient, s.httpClient())
 }
 
 func record(ctx context.Context, action, outcome string) {

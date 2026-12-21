@@ -418,3 +418,38 @@ func TestShutdownAndTimeoutCancelProviderRequest(t *testing.T) {
 		}
 	}
 }
+
+func TestZeroTrustFailsClosed(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var zero identity.Trust
+	if resp, err := zero.Client().Get(srv.URL); !errors.Is(err, identity.ErrUnavailable) || hits.Load() != 0 {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		t.Fatalf("zero Trust.Client() did not fail closed: err=%v hits=%d", err, hits.Load())
+	}
+	zero.Close()
+	var nilTrust *identity.Trust
+	nilTrust.Close()
+	if nilTrust.Issuer() != "" {
+		t.Fatal("nil Trust returned non-empty issuer")
+	}
+	if resp, err := nilTrust.Client().Get(srv.URL); !errors.Is(err, identity.ErrUnavailable) || hits.Load() != 0 {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		t.Fatalf("nil Trust.Client() did not fail closed: err=%v hits=%d", err, hits.Load())
+	}
+
+	s := newKeySource(t)
+	trust := s.trust(t)
+	if _, mutable := trust.Client().Transport.(*http.Transport); mutable {
+		t.Fatal("Trust.Client() exposed mutable *http.Transport")
+	}
+}

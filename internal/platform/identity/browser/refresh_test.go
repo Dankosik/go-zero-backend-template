@@ -1,6 +1,7 @@
 package browser
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -62,7 +63,7 @@ func TestRefreshSingleSenderAndLogout(t *testing.T) {
 			var want error
 			switch action {
 			case "logout":
-				if refresh, err := b.revoke(ctx, cookie); err != nil || refresh != "" {
+				if refresh, unavailable, err := b.revoke(ctx, cookie); err != nil || refresh != "" || !unavailable {
 					t.Fatal("local logout failed or reused a pending token")
 				}
 				want = identity.ErrInvalid
@@ -82,7 +83,7 @@ func TestRefreshSingleSenderAndLogout(t *testing.T) {
 				t.Fatal("refresh token sent more than once")
 			}
 			if action == "save" {
-				if refresh, err := b.revoke(ctx, cookie); err != nil || refresh != rotated.Refresh {
+				if refresh, unavailable, err := b.revoke(ctx, cookie); err != nil || unavailable || refresh != rotated.Refresh {
 					t.Fatal("replica did not read the rotated token")
 				}
 			}
@@ -149,6 +150,49 @@ func TestRefreshBeforeSend(t *testing.T) {
 	f.check(t, b, cookie, true, nil)
 	if f.provider.Refreshes() != 1 {
 		t.Fatal("expected one submission after recovery")
+	}
+}
+
+func TestRefreshSurvivesCallerCancellationAfterClaim(t *testing.T) {
+	f := newSessionTest(t)
+	a, b := f.replica(t), f.replica(t)
+	cookie := f.login(t, a, "device-a", nil)
+	f.provider.Advance(6 * time.Minute)
+	rotated := rotatedPair(t, f.provider)
+	arrived := make(chan struct{}, 1)
+	release := make(chan struct{})
+	f.provider.Refresh(func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		select {
+		case <-release:
+			_ = json.NewEncoder(w).Encode(rotated)
+		case <-r.Context().Done():
+			t.Error("provider refresh canceled when browser disconnected")
+		}
+	})
+	reqCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := a.load(reqCtx, cookie, false)
+		done <- err
+	}()
+	select {
+	case <-arrived:
+	case <-time.After(3 * time.Second):
+		t.Fatal("refresh did not reach provider")
+	}
+	cancel()
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("refresh failed after caller disconnect: %v", err)
+	}
+	f.check(t, b, cookie, false, nil)
+	if f.provider.Refreshes() != 1 {
+		t.Fatal("expected one refresh submission")
+	}
+	if refresh, unavailable, err := b.revoke(t.Context(), cookie); err != nil || unavailable || refresh != rotated.Refresh {
+		t.Fatalf("rotated token was not preserved after caller disconnect: %v", err)
 	}
 }
 

@@ -2,6 +2,7 @@ package browser
 
 import (
 	"context"
+	"io"
 	"mime"
 	"net/http"
 	"net/url"
@@ -26,9 +27,10 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	var refresh string
+	var revokeUnavailable bool
 	if cookie != "" {
 		var err error
-		refresh, err = s.revoke(ctx, cookie)
+		refresh, revokeUnavailable, err = s.revoke(ctx, cookie)
 		if err != nil {
 			reject(w, r, "logout", 503)
 			return
@@ -54,6 +56,8 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	setCookie(w, bindingCookie, "")
 	if refresh != "" {
 		s.revokeRefresh(ctx, refresh)
+	} else if revokeUnavailable {
+		record(ctx, "revocation", "unavailable")
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -69,11 +73,12 @@ func (s *Server) revokeRefresh(ctx context.Context, refresh string) {
 	}
 	req.SetBasicAuth(url.QueryEscape(s.cfg.ClientID), url.QueryEscape(s.cfg.ClientSecret))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := s.trust.Client().Do(req)
+	resp, err := s.httpClient().Do(req)
 	if err != nil {
 		record(ctx, "revocation", "unavailable")
 		return
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		record(ctx, "revocation", "unavailable")

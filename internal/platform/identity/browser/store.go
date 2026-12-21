@@ -18,6 +18,14 @@ const sessionFields = `account_id, subject, sid, key_id, version, sealed, refres
 const activeSession = `idle_until > clock_timestamp() AND absolute_until > clock_timestamp()
 	AND (refreshing_until IS NULL OR refreshing_until > clock_timestamp())`
 
+func prevLock(issuer, clientID string, previous []byte) (int32, int32) {
+	h := sha256.New()
+	h.Write([]byte("prev\x00" + issuer + "\x00" + clientID + "\x00"))
+	h.Write(previous)
+	sum := h.Sum(nil)
+	return int32(binary.BigEndian.Uint32(sum[:4])), int32(binary.BigEndian.Uint32(sum[4:8]))
+}
+
 func sidLock(issuer, clientID, sid string) int64 {
 	sum := sha256.Sum256([]byte(issuer + "\x00" + clientID + "\x00" + sid))
 	return int64(binary.BigEndian.Uint64(sum[:8]))
@@ -45,6 +53,12 @@ func (s *Server) create(ctx context.Context, a attempt, account uuid.UUID, id id
 		return "", identity.ErrUnavailable
 	}
 	defer s.rollback(tx)
+	if len(a.previous) > 0 {
+		k1, k2 := prevLock(row.Issuer, row.ClientID, a.previous)
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, k1, k2); err != nil {
+			return "", identity.ErrUnavailable
+		}
+	}
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, sidLock(row.Issuer, row.ClientID, row.SID)); err != nil {
 		return "", identity.ErrUnavailable
 	}
@@ -52,14 +66,16 @@ func (s *Server) create(ctx context.Context, a attempt, account uuid.UUID, id id
 			DELETE FROM identity_attempts
 			WHERE state_hash=$12 AND claimed AND NOT signing_out AND expires_at>clock_timestamp()
 			RETURNING 1
+		), superseded AS (
+			DELETE FROM identity_attempts
+			WHERE $1::bytea IS NOT NULL AND previous=$1 AND issuer=$4 AND client_id=$5 AND state_hash<>$12 AND EXISTS (SELECT FROM consumed)
 		), previous AS (
 			DELETE FROM identity_sessions
 			WHERE cookie_hash=$1 AND issuer=$4 AND client_id=$5 AND EXISTS (SELECT FROM consumed)
-			RETURNING 1
 		)
 		INSERT INTO identity_sessions (cookie_hash, account_id, issuer, client_id, subject, sid, key_id, sealed, idle_until, absolute_until)
 		SELECT $2, $3, $4, $5, $6, $7, $8, $9, statement_timestamp()+$10::interval, statement_timestamp()+$11::interval
-		WHERE EXISTS (SELECT FROM consumed) AND ($1::bytea IS NULL OR EXISTS (SELECT FROM previous))`,
+		WHERE EXISTS (SELECT FROM consumed)`,
 		a.previous, row.Hash, account, row.Issuer, row.ClientID, id.Subject, id.SID, row.KeyID, sealed, s.cfg.IdleTTL, s.cfg.AbsoluteTTL, cookieHash(a.state))
 	if err != nil {
 		return "", identity.ErrUnavailable
@@ -90,7 +106,7 @@ func (s *Server) read(ctx context.Context, cookie string) (session, tokens, bool
 	return row, pair, pending, err
 }
 
-func (s *Server) revoke(ctx context.Context, cookie string) (string, error) {
+func (s *Server) revoke(ctx context.Context, cookie string) (string, bool, error) {
 	row := s.session(cookie)
 	var sealed []byte
 	var pending bool
@@ -98,17 +114,16 @@ func (s *Server) revoke(ctx context.Context, cookie string) (string, error) {
 		RETURNING `+sessionFields, row.Hash, row.Issuer, row.ClientID).
 		Scan(&row.Account, &row.Subject, &row.SID, &row.KeyID, &row.Version, &sealed, &pending)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+		return "", false, nil
 	}
 	if err != nil {
-		return "", identity.ErrUnavailable
+		return "", false, identity.ErrUnavailable
 	}
 	pair, err := s.open(row, sealed)
 	if err != nil || pending || pair.Refresh == "" {
-		record(ctx, "revocation", "unavailable")
-		return "", nil
+		return "", true, nil
 	}
-	return pair.Refresh, nil
+	return pair.Refresh, false, nil
 }
 
 func (s *Server) revokeSID(ctx context.Context, id identity.Identity) error {
@@ -140,6 +155,9 @@ func (s *Server) revokeSID(ctx context.Context, id identity.Identity) error {
 }
 
 func (s *Server) PruneSessions(ctx context.Context) error {
+	if s == nil || s.pool == nil {
+		return identity.ErrUnavailable
+	}
 	_, err := s.pool.Exec(ctx, `DELETE FROM identity_sessions WHERE NOT (`+activeSession+`)`)
 	if err != nil {
 		return identity.ErrUnavailable

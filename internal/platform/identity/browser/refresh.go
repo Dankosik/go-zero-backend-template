@@ -15,21 +15,29 @@ import (
 var errNotSent = errors.New("refresh not sent")
 
 func (s *Server) refresh(ctx context.Context, cookie string, row session, pair tokens, current identity.Access) (identity.Access, error) {
-	request, cancel := context.WithTimeout(ctx, s.cfg.RefreshTimeout)
-	defer cancel()
-	tag, err := s.pool.Exec(request, `UPDATE identity_sessions SET refreshing_until=clock_timestamp()+2*$3::interval
+	claim, cancelClaim := context.WithTimeout(ctx, s.cfg.RefreshTimeout)
+	defer cancelClaim()
+	tag, err := s.pool.Exec(claim, `UPDATE identity_sessions SET refreshing_until=clock_timestamp()+2*$3::interval
 		WHERE cookie_hash=$1 AND version=$2 AND refreshing_until IS NULL AND `+activeSession,
 		row.Hash, row.Version, s.cfg.RefreshTimeout)
 	if err != nil || tag.RowsAffected() == 0 {
 		return identity.Access{}, identity.ErrUnavailable
 	}
 
-	next, access, err := s.exchangeRefresh(request, row, pair)
-	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.RefreshTimeout)
+	detached := context.WithoutCancel(ctx)
+	exchange, cancelExchange := context.WithTimeout(detached, s.cfg.RefreshTimeout)
+	defer cancelExchange()
+	token, err := s.exchangeToken(exchange, pair)
+	finish, stop := context.WithTimeout(detached, s.cfg.RefreshTimeout)
 	defer stop()
+	var next tokens
+	var access identity.Access
+	if err == nil {
+		next, access, err = s.verifyRefresh(finish, row, pair, token)
+	}
 	switch {
 	case errors.Is(err, errNotSent):
-		record(ctx, "refresh", "not_sent")
+		record(finish, "refresh", "not_sent")
 		tag, err := s.pool.Exec(finish, `UPDATE identity_sessions SET refreshing_until=NULL
 			WHERE cookie_hash=$1 AND version=$2 AND refreshing_until IS NOT NULL AND `+activeSession, row.Hash, row.Version)
 		if err != nil || tag.RowsAffected() == 0 || !current.ExpiresAt.After(s.cfg.Now()) {
@@ -37,7 +45,7 @@ func (s *Server) refresh(ctx context.Context, cookie string, row session, pair t
 		}
 		return s.verifyAccess(finish, row, pair.Access)
 	case errors.Is(err, identity.ErrUnavailable) && current.ExpiresAt.After(s.cfg.Now()):
-		record(ctx, "refresh", "unavailable")
+		record(finish, "refresh", "unavailable")
 		next = pair
 		next.Refresh = ""
 	case err != nil:
@@ -89,7 +97,7 @@ func (s *Server) resolve(ctx context.Context, cookie string, row session, failur
 	return s.verifyAccess(ctx, confirmed, pair.Access)
 }
 
-func (s *Server) exchangeRefresh(ctx context.Context, row session, pair tokens) (tokens, identity.Access, error) {
+func (s *Server) exchangeToken(ctx context.Context, pair tokens) (*oauth2.Token, error) {
 	var connected atomic.Bool
 	ctx = httptrace.WithClientTrace(s.oauthContext(ctx), &httptrace.ClientTrace{
 		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
@@ -101,16 +109,20 @@ func (s *Server) exchangeRefresh(ctx context.Context, row session, pair tokens) 
 		case errors.As(err, &response):
 			if response.ErrorCode == "invalid_grant" {
 				record(ctx, "refresh", "invalid_grant")
-				return tokens{}, identity.Access{}, identity.ErrInvalid
+				return nil, identity.ErrInvalid
 			}
-			return tokens{}, identity.Access{}, identity.ErrUnavailable
+			return nil, identity.ErrUnavailable
 		case !connected.Load():
-			return tokens{}, identity.Access{}, errNotSent
+			return nil, errNotSent
 		default:
 			record(ctx, "refresh", "ambiguous")
-			return tokens{}, identity.Access{}, identity.ErrInvalid
+			return nil, identity.ErrInvalid
 		}
 	}
+	return token, nil
+}
+
+func (s *Server) verifyRefresh(ctx context.Context, row session, pair tokens, token *oauth2.Token) (tokens, identity.Access, error) {
 	if !strings.EqualFold(token.TokenType, "Bearer") || token.RefreshToken == "" || token.RefreshToken == pair.Refresh {
 		return tokens{}, identity.Access{}, identity.ErrInvalid
 	}

@@ -1,6 +1,7 @@
 package browser
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -48,7 +49,9 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		reject(w, r, "callback", status(err, 400))
 		return
 	}
-	token, err := s.oauth.Exchange(s.oauthContext(ctx), q.Get("code"), oauth2.VerifierOption(a.verifier))
+	exchangeCtx, cancel := context.WithTimeout(ctx, s.cfg.RefreshTimeout)
+	defer cancel()
+	token, err := s.oauth.Exchange(s.oauthContext(exchangeCtx), q.Get("code"), oauth2.VerifierOption(a.verifier))
 	if err != nil {
 		code := http.StatusServiceUnavailable
 		if e, ok := errors.AsType[*oauth2.RetrieveError](err); ok && e.ErrorCode == "invalid_grant" {

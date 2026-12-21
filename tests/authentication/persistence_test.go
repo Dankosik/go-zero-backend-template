@@ -150,3 +150,42 @@ func TestRestoreDiscardsSessionsAndAttemptsButPreservesProductData(t *testing.T)
 	csrf(t, f.api, f.login(t, "new-device"))
 	f.count(t, "SELECT count(*) FROM confirmations WHERE account_id='"+account+"' AND value=5", 1)
 }
+
+func TestLoginSucceedsAfterPriorSessionPrunedOrRevoked(t *testing.T) {
+	for _, cause := range []string{"expired-pruned", "logged-out", "other-client"} {
+		t.Run(cause, func(t *testing.T) {
+			f := setup(t)
+			old := f.login(t, "device-a")
+			switch cause {
+			case "expired-pruned":
+				f.exec(t, "UPDATE identity_sessions SET idle_until=clock_timestamp()-interval '1 second'")
+				expect(t, f.api, get(session, old), 401)
+			case "other-client":
+				f.exec(t, "UPDATE identity_sessions SET client_id='other-client'")
+				expect(t, f.api, get(session, old), 401)
+			}
+			location, binding := begin(t, f.api, old)
+			callback := f.idp.Authorize(t, location, "employee", "device-b")
+			switch cause {
+			case "expired-pruned":
+				maintenance, err := browser.New(f.cfg, f.trust(t), f.pool, func(context.Context, string, string, bool) (uuid.UUID, error) {
+					return uuid.Nil, browser.ErrForbidden
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := maintenance.PruneSessions(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			case "logged-out":
+				expect(t, f.api, post(logout, old, "", ""), 204)
+			}
+			w := expect(t, f.api, get(callback, old, binding), 303)
+			fresh := cookie(t, w, http.SameSiteStrictMode)
+			if fresh.Value == old.Value {
+				t.Fatal("reused previous session cookie")
+			}
+			csrf(t, f.replica(t), fresh)
+		})
+	}
+}

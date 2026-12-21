@@ -137,7 +137,7 @@ func TestSessionProtectionReplacementAndRevocation(t *testing.T) {
 	retired := f.replica(t)
 	f.check(t, retired, cookie, false, identity.ErrUnavailable)
 	f.check(t, retired, other, false, nil)
-	if refresh, err := retired.revoke(ctx, cookie); err != nil || refresh != "" {
+	if refresh, unavailable, err := retired.revoke(ctx, cookie); err != nil || refresh != "" || !unavailable {
 		t.Fatal("key loss prevented local logout")
 	}
 	f.check(t, s, cookie, false, identity.ErrInvalid)
@@ -198,15 +198,23 @@ func TestSessionTableRejectsUnrelatedRole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	role := "outsider_" + uuid.New().String()[:8]
 	schema := f.pool.Config().ConnConfig.RuntimeParams["search_path"]
 	if _, err := tx.Exec(ctx, "CREATE ROLE "+role+"; GRANT USAGE ON SCHEMA "+schema+" TO "+role+"; SET LOCAL ROLE "+role); err != nil {
 		t.Fatal(err)
 	}
-	_, err = tx.Exec(ctx, "SELECT sealed FROM identity_sessions")
-	var denied *pgconn.PgError
-	if !errors.As(err, &denied) || denied.Code != "42501" {
-		t.Fatalf("expected insufficient_privilege, got %v", err)
+	for _, query := range []string{"SELECT sealed FROM identity_sessions", "SELECT verifier FROM identity_attempts"} {
+		if _, err := tx.Exec(ctx, "SAVEPOINT check_denied"); err != nil {
+			t.Fatal(err)
+		}
+		_, err = tx.Exec(ctx, query)
+		var denied *pgconn.PgError
+		if !errors.As(err, &denied) || denied.Code != "42501" {
+			t.Fatalf("%s: expected insufficient_privilege, got %v", query, err)
+		}
+		if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT check_denied"); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

@@ -58,6 +58,9 @@ func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpoo
 }
 
 func NewAPI(c local.Config, profile identity.Profile, scope string, trust *identity.Trust, pool *pgxpool.Pool) (*rest.Server, error) {
+	if pool == nil {
+		return nil, errors.New("booking database pool is required")
+	}
 	bearer, err := identity.Bearer(trust, profile, scope)
 	if err != nil {
 		return nil, err

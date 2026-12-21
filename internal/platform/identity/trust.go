@@ -85,14 +85,43 @@ func validIssuer(raw string) bool {
 	return path.Base(path.Dir(u.Path)) == "realms"
 }
 
-func (t *Trust) Issuer() string { return t.cfg.Issuer }
+type closedTransport struct{}
+
+func (closedTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, ErrUnavailable
+}
+
+type pinnedTransport struct{ base *http.Transport }
+
+func (p pinnedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return p.base.RoundTrip(r)
+}
+
+func (t *Trust) Issuer() string {
+	if t == nil {
+		return ""
+	}
+	return t.cfg.Issuer
+}
 
 func (t *Trust) Client() *http.Client {
+	if t == nil || t.ctx == nil || t.client.Transport == nil {
+		return &http.Client{
+			Transport:     closedTransport{},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+	}
 	client := t.client
+	if tr, ok := client.Transport.(*http.Transport); ok {
+		client.Transport = pinnedTransport{base: tr}
+	}
 	return &client
 }
 
 func (t *Trust) Close() {
+	if t == nil || t.cancel == nil {
+		return
+	}
 	t.cancel()
 	t.mu.Lock()
 	pending := t.pending
@@ -112,6 +141,9 @@ func (t *Trust) Ready(ctx context.Context) error {
 }
 
 func (t *Trust) snapshot(ctx context.Context) (keyfunc.Keyfunc, error) {
+	if t == nil {
+		return nil, ErrUnavailable
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.ctx == nil || t.ctx.Err() != nil || ctx.Err() != nil {
