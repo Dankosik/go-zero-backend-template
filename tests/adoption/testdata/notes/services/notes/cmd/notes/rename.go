@@ -5,7 +5,7 @@ import (
 	"errors"
 	"time"
 
-	"example.org/library/internal/platform/postgres"
+	"example.com/backend/internal/platform/postgres"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"

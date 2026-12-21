@@ -73,6 +73,23 @@ func (l *lab) successor(t *testing.T) (*lab, delivery) {
 	for _, file := range []string{"services/notes/migrations/00003_subtitle.sql", "services/notes/verify.sql"} {
 		write(t, n.checkout+"/"+file, read(t, fixture+"/"+file))
 	}
+	subtitle := n.checkout + "/services/notes/migrations/00003_subtitle.sql"
+	write(t, subtitle, append(read(t, subtitle), `
+-- +goose StatementBegin
+CREATE FUNCTION app.subtitle_label() RETURNS text LANGUAGE plpgsql AS $label$
+BEGIN
+    RETURN '/*';
+END;
+$label$;
+-- +goose StatementEnd
+-- +goose StatementBegin
+DO $$
+BEGIN
+    EXECUTE format('COMMENT ON COLUMN app.note.subtitle IS %L', app.subtitle_label());
+END;
+$$;
+-- +goose StatementEnd
+`...))
 	write(t, n.checkout+"/services/notes/cmd/notes/projection.go", read(t, fixture+"/upgrade/projection.go.txt"))
 	revision := n.commit(t)
 	run(t, n.checkout, "python3", "-IB", "dev/migrations.py", "check", base)
@@ -238,6 +255,8 @@ func (l *lab) upgrade(t *testing.T) {
 		if !slices.Equal(replies, []string{"applied=0", "applied=1"}) {
 			t.Fatal("expected a single applied migration")
 		}
+		l.assertDB(t, `SELECT app.subtitle_label()='/*' AND col_description(attrelid,attnum)='/*'
+			FROM pg_attribute WHERE attrelid='app.note'::regclass AND attname='subtitle'`)
 	}) {
 		return
 	}
@@ -314,15 +333,19 @@ func (l *lab) rehearseFailures(t *testing.T, d delivery) {
 	l.migrate(t, "migration_history")
 	write(t, file, contents)
 	fourth := filepath.Join(dir, "00004_regular.sql")
-	write(t, fourth, []byte("-- +goose Up\nBEGIN;\nSELECT 1;\nCOMMIT;\n"))
-	l.migrate(t, "migration_sources")
-	l.assertDB(t, "SELECT count(*)=3 FROM migrations.release_file")
+	for _, control := range []string{"BEGIN", "COMMIT"} {
+		write(t, fourth, []byte("-- +goose Up\nCREATE TABLE app.marker(v bigint);\n"+control+";\n"))
+		l.migrate(t, "migration_sources")
+		l.assertDB(t, "SELECT to_regclass('app.marker') IS NULL AND count(*)=3 FROM migrations.release_file")
+	}
 	write(t, fourth, []byte("-- +goose Up\nCREATE TABLE app.marker(v bigint);\nINSERT INTO app.marker SELECT 1/count(*) FROM app.note WHERE id=90;\n"))
 	l.migrate(t, "migration_failed")
 	l.assertDB(t, "SELECT to_regclass('app.marker') IS NULL AND (SELECT max(version_id)=3 FROM migrations.goose_db_version) AND (SELECT max(version)=4 FROM migrations.release_file)")
 	l.psql(t, "notes", "INSERT INTO app.note(space_id,id,title) VALUES(1,90,'marker');")
 	l.migrate(t, "applied=1")
-	write(t, filepath.Join(dir, "00005_concurrent.sql"), []byte("-- +goose NO TRANSACTION\n-- +goose Up\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_revision ON app.note (revision);\n"))
+	l.migrate(t, "applied=0")
+	l.assertDB(t, "SELECT count(*)=1 AND min(v)=1 FROM app.marker")
+	write(t, filepath.Join(dir, "00005_concurrent.sql"), []byte("-- +goose NO TRANSACTION\n-- +goose Up\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_revision ON app.note (revision) WHERE title <> 'a;b';\n"))
 	l.psql(t, "notes", `CREATE FUNCTION migrations.abort_ledger() RETURNS trigger LANGUAGE plpgsql AS $$
  BEGIN RAISE EXCEPTION 'fixture rollback'; END;
  $$;
@@ -331,7 +354,7 @@ func (l *lab) rehearseFailures(t *testing.T, d delivery) {
 	l.assertDB(t, "SELECT to_regclass('app.idx_revision') IS NULL")
 	l.psql(t, "notes", "ALTER FUNCTION migrations.abort_ledger() OWNER TO notes_migrator; REVOKE EXECUTE ON FUNCTION migrations.abort_ledger() FROM PUBLIC;")
 	l.migrate(t, "migration_failed")
-	l.assertDB(t, `SELECT indisvalid AND indisready AND NOT indisunique AND indpred IS NULL
+	l.assertDB(t, `SELECT indisvalid AND indisready AND NOT indisunique AND pg_get_expr(indpred,indrelid) LIKE '%a;b%'
    AND pg_get_indexdef(indexrelid,1,true)='revision'
    AND NOT EXISTS(SELECT FROM pg_constraint WHERE conindid=indexrelid)
    AND (SELECT max(version_id)=4 FROM migrations.goose_db_version)

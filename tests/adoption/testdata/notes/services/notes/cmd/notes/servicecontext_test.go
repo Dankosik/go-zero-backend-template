@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	display "example.com/backend/internal/platform/redis"
+
 	"github.com/redis/go-redis/v9"
 )
 
@@ -16,6 +18,13 @@ func TestCloseClients(t *testing.T) {
 	if err != nil {
 		t.Fatal("missing service settings")
 	}
+	invalid := c
+	cacheConfig := *c.Cache
+	cacheConfig.User = c.Postgres.User
+	invalid.Cache = &cacheConfig
+	if partial, err := NewServiceContext(invalid, 1, 7); !errors.Is(err, display.ErrConfig) || partial != nil {
+		t.Fatal("expected cache setup to reject the database login")
+	}
 	s, err := NewServiceContext(c, 1, 7)
 	if err != nil {
 		t.Fatal("client setup failed")
@@ -23,6 +32,10 @@ func TestCloseClients(t *testing.T) {
 	pool, cache := s.Notes.DB, s.cache
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
+	var sessions int
+	if pool.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE usename='notes_app'").Scan(&sessions) != nil || sessions != 1 {
+		t.Fatal("cache setup failure left an open application connection")
+	}
 	const key = "local:notes:display:closing"
 	if err := cache.Get(ctx, key).Err(); !errors.Is(err, redis.Nil) {
 		t.Fatal("expected an authenticated miss before close")
