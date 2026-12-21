@@ -43,7 +43,8 @@ and reconcile reservations and permissions before reopening writes.
 Both servers check the read projection for readiness. The API checks the
 privilege to lock staff membership. It can recover an existing booking
 without INSERT. Verify the INSERT grant separately before enabling new
-reservations.
+reservations. To send confirmation emails after a winning booking, add the
+[local mail worker extension](jobs/README.md).
 
 ## Copy the example
 

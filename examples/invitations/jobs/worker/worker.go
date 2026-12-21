@@ -2,71 +2,103 @@ package worker
 
 import (
 	"context"
+	"embed"
 	"errors"
 	"time"
 
-	"example.com/backend/examples/invitations/jobs/producer"
 	"example.com/backend/internal/platform/jobs"
+	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
+	"example.com/backend/internal/platform/mail/resend"
+	mailtemplate "example.com/backend/internal/platform/mail/template"
+	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/riverdriver/riverpgxv5"
-	"github.com/riverqueue/river/rivertype"
 )
 
-func Run(ctx context.Context, pool *pgxpool.Pool) error {
+//go:embed templates/*
+var templateFiles embed.FS
+
+type Config struct {
+	Postgres postgres.Config
+	Mail     resend.Config
+}
+
+type invitationTemplateData struct {
+	InvitationID string
+}
+
+var templates = mustTemplates()
+
+func mustTemplates() *mailtemplate.Set {
+	set := mailtemplate.New()
+	if err := set.AddFS(templateFiles, "invitation", 1,
+		"templates/invitation.v1.subject.txt",
+		"templates/invitation.v1.txt",
+		"templates/invitation.v1.html",
+	); err != nil {
+		panic(err)
+	}
+	return set
+}
+
+func RenderInvitation(version int64, invitationID string) (mailtemplate.Rendered, error) {
+	return templates.Render("invitation", version, invitationTemplateData{InvitationID: invitationID})
+}
+
+func RunWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
+	transport, err := resend.New(cfg.Mail)
+	if err != nil {
+		return err
+	}
+	return Run(ctx, pool, transport, cfg.Mail.WorkerLimit(), transport.Timeout())
+}
+
+func Run(ctx context.Context, pool *pgxpool.Pool, transport mailworker.Transport, maxWorkers int, sendTimeout time.Duration) error {
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	var ready bool
-	err := pool.QueryRow(startup, `SELECT has_table_privilege('app.dispatch_access', 'SELECT')
-		AND has_table_privilege('app.invitation_dispatch', 'SELECT')
-		AND has_column_privilege('app.invitation_dispatch', 'prepared_at', 'UPDATE')
-		AND has_column_privilege('app.invitation_dispatch', 'cancelled_at', 'UPDATE')`).Scan(&ready)
-	if err != nil || !ready {
+	var sourceOK bool
+	err := pool.QueryRow(startup, `SELECT has_table_privilege('app.invitation_mail_source', 'SELECT')`).Scan(&sourceOK)
+	if err != nil || !sourceOK {
 		return jobs.ErrAccess
 	}
+	if err := mailworker.CheckAccess(startup, pool); err != nil {
+		return err
+	}
+	if maxWorkers < 1 {
+		maxWorkers = 1
+	}
 	r := jobs.NewRegistry()
-	jobs.Register(r, "default", 1, &dispatch{pool: pool})
+	r.SetStopBudget(mailworker.DefaultSoftStop, mailworker.DefaultDrain)
+	jobs.Register(r, mailenqueue.Queue, maxWorkers, &mailworker.Worker{
+		Pool:        pool,
+		Transport:   transport,
+		Prepare:     prepare,
+		SendTimeout: sendTimeout,
+	})
 	return jobs.Run(ctx, pool, r)
 }
 
-type dispatch struct {
-	river.WorkerDefaults[producer.Dispatch]
-	pool *pgxpool.Pool
-}
-
-func (w *dispatch) Work(ctx context.Context, job *river.Job[producer.Dispatch]) error {
-	tx, err := w.pool.Begin(ctx)
+func prepare(ctx context.Context, tx pgx.Tx, d mailworker.Delivery) (mailworker.Prepared, error) {
+	var email string
+	var revoked bool
+	err := tx.QueryRow(ctx, `SELECT email, access_revoked
+		FROM app.invitation_mail_source
+		WHERE id = $1`, d.SourceID).Scan(&email, &revoked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return mailworker.Cancel("not_found"), nil
+	}
 	if err != nil {
-		return err
+		return mailworker.Prepared{}, err
 	}
-	defer func() { _ = postgres.Rollback(ctx, tx) }()
-	var revoked, pending bool
-	err = tx.QueryRow(ctx, `SELECT a.access_revoked, d.prepared_at IS NULL AND d.cancelled_at IS NULL
-		FROM app.dispatch_access a JOIN app.invitation_dispatch d ON a.id=d.invitation_id
-		WHERE a.id=$1 FOR UPDATE OF d`, job.Args.InvitationID).Scan(&revoked, &pending)
+	if revoked {
+		return mailworker.Cancel("revoked"), nil
+	}
+	rendered, err := templates.Render(d.TemplateName, d.TemplateVersion, invitationTemplateData{
+		InvitationID: d.SourceID,
+	})
 	if err != nil {
-		return err
+		return mailworker.Prepared{}, err
 	}
-	if pending {
-		_, err = tx.Exec(ctx, `UPDATE app.invitation_dispatch SET
-			prepared_at=CASE WHEN NOT $2 AND statement_timestamp()<prepare_by THEN statement_timestamp() END,
-			cancelled_at=CASE WHEN $2 OR statement_timestamp()>=prepare_by THEN statement_timestamp() END
-			WHERE invitation_id=$1`, job.Args.InvitationID, revoked)
-		if err != nil {
-			return err
-		}
-	}
-	done, err := river.JobCompleteTx[*riverpgxv5.Driver](ctx, tx, job)
-	if err != nil {
-		return err
-	}
-	if done.State != rivertype.JobStateCompleted {
-		return errors.New("dispatch completion rejected")
-	}
-	err = postgres.Commit(ctx, tx)
-	if errors.Is(err, postgres.ErrCommitAborted) && errors.Is(err, context.Canceled) && ctx.Err() == context.Canceled {
-		return context.Canceled
-	}
-	return err
+	return mailworker.Ready(email, rendered), nil
 }

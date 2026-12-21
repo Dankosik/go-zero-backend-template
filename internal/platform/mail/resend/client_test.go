@@ -1,0 +1,332 @@
+package resend_test
+
+import (
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"example.com/backend/internal/platform/jobs"
+	"example.com/backend/internal/platform/mail/resend"
+	mailworker "example.com/backend/internal/platform/mail/worker"
+	"example.com/backend/internal/platform/runtime"
+)
+
+func writeServerCA(t *testing.T, srv *httptest.Server) string {
+	t.Helper()
+	cert := srv.Certificate()
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+	path := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(path, pemBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func writeKey(t *testing.T, value string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "api_key")
+	if err := os.WriteFile(path, []byte(value+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestConfigRejectsUnsafeInputs(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	ca := writeServerCA(t, srv)
+	key := writeKey(t, "test-mail-secret")
+	valid := resend.Config{
+		BaseURL:    srv.URL,
+		APIKeyFile: key,
+		CAFile:     ca,
+		From:       "Team <no-reply@example.test>",
+	}
+	if _, err := resend.New(valid); err != nil {
+		t.Fatalf("valid config failed: %v", err)
+	}
+	cases := []resend.Config{
+		func() resend.Config { c := valid; c.BaseURL = "http://127.0.0.1:8080"; return c }(),
+		func() resend.Config { c := valid; c.BaseURL = "https://user:pass@example.test"; return c }(),
+		func() resend.Config { c := valid; c.BaseURL = "https://:443"; return c }(),
+		func() resend.Config { c := valid; c.From = "bad-sender"; return c }(),
+		func() resend.Config { c := valid; c.ReplyTo = "bad\r\n@example.test"; return c }(),
+		func() resend.Config { c := valid; c.APIKeyFile = filepath.Join(t.TempDir(), "missing"); return c }(),
+		func() resend.Config { c := valid; c.RequestTimeoutMillis = 50; return c }(),
+		func() resend.Config { c := valid; c.RequestTimeoutMillis = 9000; return c }(),
+		func() resend.Config { c := valid; c.MaxWorkers = 11; return c }(),
+	}
+	for i, c := range cases {
+		if _, err := resend.New(c); !errors.Is(err, jobs.ErrConfig) {
+			t.Errorf("case %d: got %v, want ErrConfig", i, err)
+		}
+	}
+}
+
+func TestSendOutcomesAndRetrieve(t *testing.T) {
+	const secretMarker = "test-secret-marker-value"
+	var handler http.HandlerFunc
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler(w, r)
+	}))
+	defer srv.Close()
+
+	client, err := resend.New(resend.Config{
+		BaseURL:              srv.URL,
+		APIKeyFile:           writeKey(t, secretMarker),
+		CAFile:               writeServerCA(t, srv),
+		From:                 "Invitations <no-reply@example.test>",
+		RequestTimeoutMillis: 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.IdempotencyWindow() != 22*time.Hour {
+		t.Fatalf("unexpected idempotency window %v", client.IdempotencyWindow())
+	}
+
+	const deliveryID = "30000000-0000-4000-8000-000000000001"
+	req := mailworker.ProviderRequest{
+		IdempotencyKey: deliveryID,
+		To:             "guest@example.test",
+		Subject:        "Team invitation",
+		Text:           "Plain text",
+		HTML:           "<p>HTML text</p>",
+		ReferenceID:    deliveryID,
+		TemplateTag:    "invitation_v1",
+	}
+
+	handler = func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/emails" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer "+secretMarker ||
+			r.Header.Get("Idempotency-Key") != req.IdempotencyKey ||
+			r.Header.Get("User-Agent") == "" {
+			t.Errorf("missing required headers: %+v", r.Header)
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		if body["text"] != "Plain text" || body["html"] != "<p>HTML text</p>" {
+			t.Errorf("unexpected payload %+v", body)
+		}
+		w.Header().Set("Idempotent-Replayed", "true")
+		_, _ = w.Write([]byte(`{"id":"email-123"}`))
+	}
+	res, err := client.Send(t.Context(), req)
+	if err != nil || res.ProviderName != "resend" || res.ProviderMessageID != "email-123" || !res.Replayed {
+		t.Fatalf("accepted send got %+v, %v", res, err)
+	}
+
+	cases := []struct {
+		name     string
+		fn       http.HandlerFunc
+		wantKind mailworker.OutcomeKind
+		wantCode error
+	}{
+		{
+			name: "invalid_200_json",
+			fn: func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"id":""}`))
+			},
+			wantKind: mailworker.OutcomeInvalidReply,
+			wantCode: jobs.ErrMailInvalidReply,
+		},
+		{
+			name: "422_rejected",
+			fn: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_, _ = w.Write([]byte(`{"statusCode":422,"name":"validation_error","message":"guest@example.test rejected"}`))
+			},
+			wantKind: mailworker.OutcomeRejectedPermanent,
+			wantCode: jobs.ErrMailRejected,
+		},
+		{
+			name: "401_auth",
+			fn: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"statusCode":401,"name":"missing_api_key"}`))
+			},
+			wantKind: mailworker.OutcomeRetryableConfig,
+			wantCode: jobs.ErrMailAuthOrDomain,
+		},
+		{
+			name: "403_domain",
+			fn: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"statusCode":403,"name":"validation_error"}`))
+			},
+			wantKind: mailworker.OutcomeRetryableConfig,
+			wantCode: jobs.ErrMailAuthOrDomain,
+		},
+		{
+			name: "409_concurrent",
+			fn: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"statusCode":409,"name":"concurrent_idempotent_requests"}`))
+			},
+			wantKind: mailworker.OutcomeConcurrent,
+			wantCode: jobs.ErrMailConcurrent,
+		},
+		{
+			name: "409_payload_conflict",
+			fn: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"statusCode":409,"name":"invalid_idempotent_request"}`))
+			},
+			wantKind: mailworker.OutcomeConflict,
+			wantCode: jobs.ErrMailConflict,
+		},
+		{
+			name: "429_rate_limit",
+			fn: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"statusCode":429,"name":"rate_limit_exceeded"}`))
+			},
+			wantKind: mailworker.OutcomeRateLimited,
+			wantCode: jobs.ErrMailRateLimited,
+		},
+		{
+			name: "500_unconfirmed",
+			fn: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"statusCode":500,"name":"application_error"}`))
+			},
+			wantKind: mailworker.OutcomeUnconfirmed,
+			wantCode: jobs.ErrMailUnconfirmed,
+		},
+		{
+			name: "dropped_connection_after_write",
+			fn: func(w http.ResponseWriter, _ *http.Request) {
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("hijack unsupported")
+					return
+				}
+				conn, _, err := hj.Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_ = conn.Close()
+			},
+			wantKind: mailworker.OutcomeUnconfirmed,
+			wantCode: jobs.ErrMailUnconfirmed,
+		},
+		{
+			name: "redirect_refused",
+			fn: func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, "https://evil.example.test/steal", http.StatusFound)
+			},
+			wantKind: mailworker.OutcomeUnconfirmed,
+			wantCode: jobs.ErrMailUnconfirmed,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler = tc.fn
+			_, err := client.Send(t.Context(), req)
+			se, ok := errors.AsType[*mailworker.SendError](err)
+			if !ok || se.Kind != tc.wantKind || !errors.Is(err, tc.wantCode) {
+				t.Fatalf("got %v, want kind=%d code=%v", err, tc.wantKind, tc.wantCode)
+			}
+			if strings.Contains(err.Error(), secretMarker) || strings.Contains(err.Error(), "guest@example.test") {
+				t.Fatalf("sensitive data leaked in error: %q", err.Error())
+			}
+		})
+	}
+
+	handler = func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/emails/email-123" {
+			t.Errorf("unexpected retrieve %s %s", r.Method, r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"id":"email-123","message_id":"<m1@example.test>","last_event":"delivered","created_at":"2026-12-22T00:00:00Z","tags":[{"name":"delivery_id","value":"019ff8c0-7248-795e-8260-53bec31e66a1"}]}`))
+	}
+	status, err := client.Retrieve(t.Context(), "email-123")
+	if err != nil || status.ID != "email-123" || status.LastEvent != "delivered" || len(status.Tags) != 1 {
+		t.Fatalf("retrieve got %+v, %v", status, err)
+	}
+	if _, err := client.Retrieve(t.Context(), ".."); !errors.Is(err, jobs.ErrMailRejected) {
+		t.Fatalf("dot-dot retrieve returned %v, want ErrMailRejected", err)
+	}
+	handler = func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"statusCode":404,"name":"not_found"}`))
+	}
+	if _, err := client.Retrieve(t.Context(), "missing-id"); !errors.Is(err, jobs.ErrMailRejected) {
+		t.Fatalf("404 retrieve returned %v, want ErrMailRejected", err)
+	}
+
+	stalledSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer stalledSrv.Close()
+	shortClient, err := resend.New(resend.Config{
+		BaseURL:              stalledSrv.URL,
+		APIKeyFile:           writeKey(t, secretMarker),
+		CAFile:               writeServerCA(t, stalledSrv),
+		From:                 "Invitations <no-reply@example.test>",
+		RequestTimeoutMillis: 150,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, err = shortClient.Send(t.Context(), req)
+	se, ok := errors.AsType[*mailworker.SendError](err)
+	if !ok || se.Kind != mailworker.OutcomeUnconfirmed || !errors.Is(err, jobs.ErrMailUnconfirmed) || time.Since(start) > 2*time.Second {
+		t.Fatalf("stalled body Send got %v in %v, want OutcomeUnconfirmed within timeout", err, time.Since(start))
+	}
+	start = time.Now()
+	_, err = shortClient.Retrieve(t.Context(), "email-123")
+	if !errors.Is(err, jobs.ErrMailUnavailable) || time.Since(start) > 2*time.Second {
+		t.Fatalf("stalled body Retrieve got %v in %v, want ErrMailUnavailable within timeout", err, time.Since(start))
+	}
+
+	yamlPath := filepath.Join(t.TempDir(), "worker.yaml")
+	yamlContent := "Mail:\n  BaseURL: " + srv.URL + "\n  APIKeyFile: " + writeKey(t, secretMarker) + "\n  From: Invitations <no-reply@example.test>\n"
+	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var loaded struct{ Mail resend.Config }
+	if err := local.Load(yamlPath, &loaded); err != nil {
+		t.Fatalf("local.Load with optional mail fields omitted failed: %v", err)
+	}
+	if loaded.Mail.WorkerLimit() != 2 || loaded.Mail.Timeout() != 5*time.Second {
+		t.Fatalf("unexpected defaults: %+v", loaded.Mail)
+	}
+
+	closedSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedCA := writeServerCA(t, closedSrv)
+	closedURL := closedSrv.URL
+	closedSrv.Close()
+	offlineClient, err := resend.New(resend.Config{
+		BaseURL:              closedURL,
+		APIKeyFile:           writeKey(t, secretMarker),
+		CAFile:               closedCA,
+		From:                 "Invitations <no-reply@example.test>",
+		RequestTimeoutMillis: 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = offlineClient.Send(t.Context(), req)
+	se, ok = errors.AsType[*mailworker.SendError](err)
+	if !ok || se.Kind != mailworker.OutcomeUnavailable || !errors.Is(err, jobs.ErrMailUnavailable) {
+		t.Fatalf("closed server dial error got %v, want OutcomeUnavailable", err)
+	}
+}

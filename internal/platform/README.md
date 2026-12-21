@@ -14,6 +14,7 @@ Choose the smallest set of packages that serves the operation. The application o
 | [idempotency](idempotency/README.md) | Receipt lookup and election of a single writer | Key scope, semantic equality, retention and current access to a saved decision |
 | [redis](redis/README.md) | go-redis client and connection limits | [Display freshness](../../examples/notes/internal/notes/display.go), keys, invalidation and fallback |
 | [jobs](jobs/README.md) | [Transactional enqueue](jobs/enqueue/), [River migrations](jobs/migrate/), workers and recovery | Job kinds, deadlines, external effects and safe retries |
+| [mail](mail/README.md) | [Transactional mail enqueue](mail/enqueue/), versioned [templates](mail/template/), [delivery worker](mail/worker/) and [Resend HTTPS client](mail/resend/) | Recipient source, eligibility rules, templates, sender domain and provider credentials |
 | [event](event/README.md) and [jetstream](jetstream/README.md) | Binary CloudEvents mapping, connection, publication and durable subscription | Payloads, subjects, producers, ordering and retention |
 | [outbox](outbox/README.md) | [Record](outbox/record/) publication intent in PostgreSQL and [relay](outbox/relay/) it separately | Which transition creates an event, its immutable contents and allowed destination |
 | [inbox](inbox/README.md) | [Consume](inbox/consume/) with local deduplication and acknowledgement after commit | Consumer identity, local mutation, required follow-up and handling conflicts |

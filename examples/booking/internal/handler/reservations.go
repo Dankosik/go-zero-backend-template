@@ -102,7 +102,7 @@ func CreateReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
-		id, err := reserve(r.Context(), s.Pool, member, key, req.Room)
+		id, err := reserve(r.Context(), s.Pool, member, key, req.Room, s.AfterReserve)
 		if err != nil {
 			problem(w, r, err)
 			return
@@ -116,7 +116,7 @@ var (
 	errOccupied   = errors.New("room occupied")
 )
 
-func reserve(ctx context.Context, pool *pgxpool.Pool, member staff, key, room string) (string, error) {
+func reserve(ctx context.Context, pool *pgxpool.Pool, member staff, key, room string, afterReserve func(context.Context, pgx.Tx, string) error) (string, error) {
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return "", err
@@ -157,6 +157,11 @@ func reserve(ctx context.Context, pool *pgxpool.Pool, member staff, key, room st
 	}
 	if err != nil {
 		return "", err
+	}
+	if afterReserve != nil {
+		if err := afterReserve(ctx, tx, id); err != nil {
+			return "", err
+		}
 	}
 	if err := postgres.Commit(ctx, tx); err != nil {
 		return "", err

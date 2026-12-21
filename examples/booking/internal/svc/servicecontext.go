@@ -4,13 +4,15 @@ import (
 	"context"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type ServiceContext struct {
-	Pool     *pgxpool.Pool
-	MaxBytes int64
-	Customer func(context.Context) (uuid.UUID, error)
+	Pool         *pgxpool.Pool
+	MaxBytes     int64
+	Customer     func(context.Context) (uuid.UUID, error)
+	AfterReserve func(context.Context, pgx.Tx, string) error
 }
 
 func CustomerID(ctx context.Context, pool *pgxpool.Pool, issuer, subject string) (uuid.UUID, error) {

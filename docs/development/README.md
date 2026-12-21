@@ -51,12 +51,12 @@ For the base API, [go straight to generation](#generate-the-http-bindings). Goos
 
 #### Add a local job
 
-Take the [River example](../../examples/invitations/jobs/) to record dispatch preparation alongside the invitation. The copy includes a [worker command](../../examples/invitations/jobs/cmd/worker/) with its own PostgreSQL login. The product chooses the recipient policy and supplies the mail integration.
+Take the [River mail example](../../examples/invitations/jobs/) to record a durable mail obligation alongside the invitation. The copy includes a [worker command](../../examples/invitations/jobs/cmd/worker/) with its own PostgreSQL login and [Resend HTTPS client](../../internal/platform/mail/README.md). The product chooses the recipient policy, templates and provider settings.
 
 ```bash
 role=$svc/jobs
 cp -R "$role" "$dst/"
-cp -R "$p/jobs" "$product/$p/"
+cp -R "$p"/{jobs,mail} "$product/$p/"
 ```
 
 Continue with [the selected extension](#use-the-selected-extension).
@@ -141,7 +141,7 @@ fi
 ```
 
 1. Provision a disposable database with the [operator SQL](../../deploy/postgres.sql) and roles from the plan. Follow the [migration procedure](../../internal/platform/postgres/migrate/README.md) with the migration login and `$svc` as working directory. Check the history and grants before [allowing the runtime roles to connect](../operations/release.md#postgresql-artifacts).
-   For Jobs, configure [worker.yaml](../../examples/invitations/jobs/cmd/worker/worker.yaml) with the worker credentials and pool budget. Start `"$bin/worker" -f "$role/cmd/worker/worker.yaml"` in its own process before enabling the API. After a successful request, verify a completed River job and the corresponding prepared or cancelled dispatch. Send TERM to drain.
+   For Jobs, configure [worker.yaml](../../examples/invitations/jobs/cmd/worker/worker.yaml) with the worker credentials, pool budget and Resend endpoint settings. Start `"$bin/worker" -f "$role/cmd/worker/worker.yaml"` in its own process before enabling the API. After a successful request, verify a completed River job and the accepted or cancelled row in `app.mail_deliveries`. Send TERM to drain.
 2. Fill in [invitations.yaml](../../examples/invitations/cmd/api/invitations.yaml) with the HTTPS key pair, issuer and CA, client ID, audience, team UUID and serving connection. Supply account mapping in `app.invitation_accounts` and current permissions in `app.team_members`. From the product root run `"$bin/api" -f "$svc/cmd/api/invitations.yaml"`.
 3. Exercise the [client contract](../contracts/invitations.md). Expect 401 without a credential, 403 without permission and 201 for an authorized write. Restart, read the returned ID and retry with the original key. Check one invitation, a replayed 201, a 422 for a different permitted address and denial after revocation. Verify any selected obligation separately from its eventual effect.
 4. Change the [recipient rule](../../examples/invitations/internal/svc/email.go), add positive and negative operation tests and regenerate. For example, restrict addresses with a plus sign to the `+invite` suffix and add an optional source field to the request. The template's [independent adoption test](../../tests/adoption/invitations_adoption_test.go) demonstrates the three builds. Keep its credentials, fault injection and [test fixtures](../../tests/fixtures/) outside the product.
