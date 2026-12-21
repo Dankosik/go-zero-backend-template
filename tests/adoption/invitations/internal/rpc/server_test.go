@@ -100,7 +100,7 @@ func serve(t *testing.T, addr, dir string, tc scenario) {
 		t.Errorf("want %d business calls, got %d", tc.calls, n)
 	}
 	spans := recorder.Ended()
-	if want := 3 + len(unverifiedClaims()); !tc.quiet && len(spans) != want {
+	if want := 4 + len(unverifiedClaims()); !tc.quiet && len(spans) != want {
 		t.Errorf("want %d server spans, got %d", want, len(spans))
 	}
 	for _, span := range spans {
@@ -163,8 +163,13 @@ func checkLogs(t *testing.T, tc scenario, logs []byte) {
 	}
 	var want []string
 	if !tc.quiet {
+		healthClaim := "Unauthenticated delegation_denied"
+		if !tc.profile.CheckHealth {
+			healthClaim = "PermissionDenied peer_denied"
+		}
 		want = []string{
 			health.Health_Check_FullMethodName + " " + tc.check.code.String() + " " + tc.check.reason,
+			health.Health_Check_FullMethodName + " " + healthClaim,
 			health.Health_List_FullMethodName + " PermissionDenied peer_denied",
 		}
 		const lookup = ratesv1.RatesService_GetRate_FullMethodName + " "
@@ -180,7 +185,7 @@ func checkLogs(t *testing.T, tc scenario, logs []byte) {
 
 func connect(t *testing.T, addr, dir, client string) *grpc.ClientConn {
 	t.Helper()
-	c := local.Server{ListenOn: address(t), MaxConcurrent: 2, MaxBytes: 4096, TimeoutMillis: 4000, ShutdownWaitMillis: 6000}
+	c := local.Server{ListenOn: "127.0.0.2:8080", MaxConcurrent: 2, MaxBytes: 4096, TimeoutMillis: 4000, ShutdownWaitMillis: 6000}
 	conn, err := peer.ConnectTLS(c, local.Peer{Target: addr, TimeoutMillis: 3000}, files(dir, client), "server.test")
 	if err != nil {
 		t.Fatal(err)
@@ -194,7 +199,7 @@ func TestServiceAccess(t *testing.T) {
 	denied := outcome{codes.PermissionDenied, "peer_denied"}
 	missingUser := outcome{codes.PermissionDenied, "caller_kind_denied"}
 	unverified := outcome{codes.Unauthenticated, "delegation_denied"}
-	probe := rpc.Profile{ClientDNS: "probe.test", CheckHealth: true}
+	probe := rpc.Profile{ClientDNS: "probe.test", CheckHealth: true, GetRate: rpc.Grant(255)}
 	gateway := rpc.Profile{ClientDNS: "gateway.test", CheckHealth: true, GetRate: rpc.RequiresUser}
 	worker := rpc.Profile{ClientDNS: "worker.test", GetRate: rpc.ServiceOnly}
 	for _, tc := range []scenario{
@@ -210,10 +215,11 @@ func TestServiceAccess(t *testing.T) {
 			}
 			t.Parallel()
 			client := tc.profile.ClientDNS
-			addr, dir := address(t), t.TempDir()
+			dir := t.TempDir()
 			if err := mtls.Write(dir, client, "wrong.test"); err != nil {
 				t.Fatal(err)
 			}
+			addr := address(t)
 			start(t, addr, dir, tc)
 			conn := connect(t, addr, dir, client)
 			healthClient := health.NewHealthClient(conn)
@@ -224,6 +230,14 @@ func TestServiceAccess(t *testing.T) {
 				}
 			} else if err != nil || reply.GetStatus() != health.HealthCheckResponse_SERVING {
 				t.Fatalf("want SERVING, got %v, %v", reply, err)
+			}
+			claim := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+marker))
+			want := codes.Unauthenticated
+			if !tc.profile.CheckHealth {
+				want = codes.PermissionDenied
+			}
+			if got, err := healthClient.Check(claim, &health.HealthCheckRequest{}); got != nil || status.Code(err) != want {
+				t.Fatalf("health check with application metadata returned %v, want %v", status.Code(err), want)
 			}
 			if list, err := healthClient.List(t.Context(), &health.HealthListRequest{}); list != nil || status.Code(err) != codes.PermissionDenied {
 				t.Fatalf("unexpected List response: %v %v", list, err)
@@ -247,7 +261,10 @@ func TestServiceAccess(t *testing.T) {
 					t.Fatal("unsafe response metadata")
 				}
 			}
-			rate, err := lookup.GetRate(t.Context(), req)
+			traced := metadata.NewOutgoingContext(t.Context(), metadata.Pairs(
+				"traceparent", "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
+				"tracestate", "test=1"))
+			rate, err := lookup.GetRate(traced, req)
 			if tc.lookup.code == codes.OK {
 				if err != nil || rate.GetTier() != "priority" || rate.GetRateBps() != 250 {
 					t.Fatalf("want service lookup, got %v %v", rate, err)

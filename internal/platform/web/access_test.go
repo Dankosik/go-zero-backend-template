@@ -145,11 +145,19 @@ func TestAccessWithCompletionLoggingDisabled(t *testing.T) {
 
 func checkAccessFields(t *testing.T, logs []byte, kind, reason string) {
 	t.Helper()
-	var event struct {
-		Kind   string `json:"caller_kind"`
-		Reason string `json:"access_reason"`
+	var event map[string]any
+	if err := json.Unmarshal(logs, &event); err != nil {
+		t.Fatal(err)
 	}
-	if json.Unmarshal(logs, &event) != nil || event.Kind != kind || event.Reason != reason {
+	if reason == "" {
+		for _, field := range []string{"caller_kind", "access_reason"} {
+			if _, present := event[field]; present {
+				t.Fatalf("unexpected %s on an unrecognized access decision", field)
+			}
+		}
+		return
+	}
+	if event["caller_kind"] != kind || event["access_reason"] != reason {
 		t.Errorf("expected kind %q reason %q in final log", kind, reason)
 	}
 }

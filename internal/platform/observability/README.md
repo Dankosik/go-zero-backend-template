@@ -10,7 +10,7 @@ The platform supplies transport, pool, queue and runtime signals. Service owners
 
 ## Access outcomes
 
-Call [`web.ObserveAccess(w, callerKind, reason)`](../web/server.go) before writing a response. A later check can replace an early allowance until the first final write. Use [`local.AccessFields`](../local/access.go) for the same fields on a unary RPC completion. Keep authorization independent of the logger. An allowance says only that the access check passed. It cannot confirm a commit or delivery.
+Call [`web.ObserveAccess(w, callerKind, reason)`](../web/server.go) before writing a response. A later check can replace an early allowance until the first final write. Use [`peer.ObserveAccess(ctx, callerKind, reason)`](../peer/server.go) to record the same fields on a unary RPC completion. Both paths use [the shared filter](../local/access.go). Keep authorization independent of the logger. An allowance says only that the access check passed. It cannot confirm a commit or delivery.
 
 Use the registered method and route template or the RPC method to identify the operation. The operator-only `caller_kind` is `user`, `delegated`, `service` or `unknown`. Unrecognized kinds become `unknown`. An unrecognized reason clears both access fields.
 
