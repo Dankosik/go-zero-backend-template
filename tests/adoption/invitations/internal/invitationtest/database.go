@@ -5,7 +5,6 @@ package invitationtest
 import (
 	"context"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -20,10 +19,19 @@ type DB struct {
 	App, Admin *pgxpool.Pool
 }
 
+func Release(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.CopyFS(root+"/services/invitations/migrations", os.DirFS("../../migrations")); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
 func Start(t *testing.T) *DB {
 	t.Helper()
 	cluster := pgtest.Start(t)
-	cluster.Provision(t, "../../../testdata/authorization", "invitations", "app")
+	cluster.Provision(t, Release(t), "invitations", "app")
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	admin, err := pgxpool.New(ctx, cluster.AdminDSN("invitations"))
@@ -31,12 +39,13 @@ func Start(t *testing.T) *DB {
 		t.Fatal(err)
 	}
 	t.Cleanup(admin.Close)
-	receipt, err := os.ReadFile("../../../../../internal/platform/idempotency/schema.sql")
+	verify, err := os.ReadFile("../../verify.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := admin.Exec(ctx, strings.ReplaceAll(string(receipt), "__OWNER__", "invitations")); err != nil {
-		t.Fatal(err)
+	var ok bool
+	if err := admin.QueryRow(ctx, string(verify)).Scan(&ok); err != nil || !ok {
+		t.Fatalf("release check failed: %v", err)
 	}
 	app, err := postgres.NewPool(ctx, "invitations", cluster.Config("invitations_app"))
 	if err != nil {
