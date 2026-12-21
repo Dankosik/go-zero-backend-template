@@ -560,9 +560,24 @@ func expectAttempt(t *testing.T, outcome, reason string) {
 	t.Helper()
 	log := logtest.NewCollector(t)
 	t.Cleanup(func() {
-		var entry struct{ Outcome, Reason string }
-		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != outcome || entry.Reason != reason || strings.Contains(log.String(), "EXPIRY_SECRET_MARKER") {
-			t.Errorf("expected a single sanitized %s attempt with reason %s", outcome, reason)
+		records := log.String()
+		if strings.Contains(records, "EXPIRY_SECRET_MARKER") {
+			t.Fatal("private worker failure leaked into the log")
+		}
+		attempts := 0
+		for line := range strings.Lines(records) {
+			var entry struct{ Content, Level, Outcome, Reason string }
+			check(t, json.Unmarshal([]byte(line), &entry))
+			if entry.Level == "stat" {
+				continue
+			}
+			if entry.Content != "river attempt" || entry.Outcome != outcome || entry.Reason != reason {
+				t.Fatalf("expected a sanitized %s attempt with reason %s", outcome, reason)
+			}
+			attempts++
+		}
+		if attempts != 1 {
+			t.Errorf("expected one attempt, got %d", attempts)
 		}
 	})
 }
