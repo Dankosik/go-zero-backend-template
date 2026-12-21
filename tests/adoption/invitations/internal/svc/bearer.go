@@ -11,8 +11,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var ErrMissingCaller = errors.New("missing verified caller")
-
 func NewServiceContext(maxBytes int64, trust *identity.Trust, profile identity.Profile, teamID string, db *pgxpool.Pool,
 	create func(ctx context.Context, actor Actor, key, email string) (types.Created, error)) (*ServiceContext, error) {
 	if maxBytes <= 0 || !validScopeID(teamID) || db == nil || create == nil {

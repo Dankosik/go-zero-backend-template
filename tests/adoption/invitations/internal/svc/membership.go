@@ -3,7 +3,6 @@ package svc
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -48,11 +47,6 @@ func scanMembership(row pgx.Row) (Membership, error) {
 	}
 	return m, nil
 }
-
-var (
-	ErrSourceTimeout     = fmt.Errorf("permission source: %w", ErrDependencyTimeout)
-	ErrSourceUnavailable = fmt.Errorf("permission source: %w", ErrDependencyUnavailable)
-)
 
 func sourceError(err error) error {
 	if errors.Is(err, context.DeadlineExceeded) {

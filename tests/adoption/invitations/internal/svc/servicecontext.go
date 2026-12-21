@@ -3,6 +3,7 @@ package svc
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"example.com/backend/tests/adoption/invitations/internal/types"
 
@@ -23,6 +24,10 @@ var (
 	ErrInvalidReply          = errors.New("invalid dependency reply")
 	ErrDependencyUnavailable = errors.New("dependency unavailable")
 	ErrDependencyTimeout     = errors.New("dependency timed out")
+	ErrMissingCaller         = errors.New("missing verified caller")
+	ErrReplayDenied          = fmt.Errorf("invitation replay: %w", ErrForbidden)
+	ErrSourceTimeout         = fmt.Errorf("permission source: %w", ErrDependencyTimeout)
+	ErrSourceUnavailable     = fmt.Errorf("permission source: %w", ErrDependencyUnavailable)
 )
 
 type Actor struct {

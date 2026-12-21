@@ -26,7 +26,12 @@ func (l *lab) copyInvitations(t *testing.T) {
 		"dev/migrate/manifest.go", "dev/migrate/history.go", "dev/internal/profile/profile.go",
 		"internal/platform/endpoint/*.go", "internal/platform/local/*.go", "internal/platform/web/*.go",
 		"internal/platform/idempotency/*.go", "internal/platform/postgres/*.go",
-		"tests/adoption/invitations/internal/*/*.go", "tests/adoption/invitations/testdata/fixture/*",
+		"tests/adoption/invitations/internal/app/*.go", "tests/adoption/invitations/internal/types/*.go",
+		"tests/adoption/invitations/internal/handler/invitations.go", "tests/adoption/invitations/internal/handler/routes.go",
+		"tests/adoption/invitations/internal/handler/operation_test.go",
+		"tests/adoption/invitations/internal/svc/servicecontext.go", "tests/adoption/invitations/internal/svc/diagnostics.go",
+		"tests/adoption/invitations/internal/svc/postgres*.go", "tests/adoption/invitations/internal/svc/policy*.go",
+		"tests/adoption/invitations/testdata/fixture/*",
 		"tests/adoption/invitations/migrations/*.sql", "tests/adoption/invitations/verify.sql",
 	} {
 		files, err := filepath.Glob(l.root + "/" + pattern)
@@ -49,7 +54,7 @@ func (l *lab) copyInvitations(t *testing.T) {
 		t.Fatal("expected the original email rule")
 	}
 	source = strings.Replace(source, `"net/mail"`, "\"net/mail\"\n\t\"strings\"", 1)
-	source = strings.Replace(source, "addr.Address == email", `addr.Address == email && strings.HasSuffix(email, "@example.test")`, 1)
+	source = strings.Replace(source, "addr.Address == email", `addr.Address == email && !strings.Contains(addr.Address, "+")`, 1)
 	write(t, handler, []byte(source))
 	write(t, l.checkout+"/.gitignore", []byte("/.tools/\n"))
 	write(t, l.checkout+"/Dockerfile", read(t, l.root+"/tests/adoption/testdata/messaging/Dockerfile"))
