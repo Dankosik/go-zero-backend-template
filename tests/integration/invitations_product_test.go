@@ -68,7 +68,7 @@ func (l *lab) invitationRelease(t *testing.T) delivery {
 		}
 	}
 	run(t, dir, "go", "mod", "verify")
-	run(t, dir, "go", "test", "-mod=readonly", "-count=1", "./...")
+	run(t, dir, "go", "test", "-mod=readonly", "-count=1", "./...", "./"+productService+"/testdata/fixture")
 	run(t, dir, "git", "init", "-q", "-b", "main")
 	revision := l.commit(t)
 	run(t, dir, "python3", "-IB", "dev/migrations.py", "check", "")

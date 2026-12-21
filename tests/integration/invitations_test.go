@@ -43,7 +43,7 @@ func (i *invitations) database(t *testing.T) {
 	for _, file := range []string{"server.crt", "server.key"} {
 		write(t, i.scratch+"/probe/"+file, read(t, i.scratch+"/invitations_app/"+file))
 	}
-	for _, name := range []string{"TestInvitationsDatabase"} {
+	for _, name := range []string{"TestRunClosesPoolOnBindFailure", "TestInvitationsDatabase"} {
 		id := i.start(t, "65532:65532", "/case", []string{"--mount", bind(bin, "/case"),
 			"--mount", bind(i.scratch+"/probe", "/run/probe")}, i.runtime, "-test.v", "-test.timeout=30s", "-test.run=^"+name+"$")
 		result(t, id, name)

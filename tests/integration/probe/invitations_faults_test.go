@@ -160,6 +160,9 @@ func TestInvitationsMarkers(t *testing.T) {
 		GRANT USAGE ON SEQUENCE app.signal_count TO invitations_app;
 		CREATE FUNCTION app.raise_signal() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
+			IF NEW.email = 'timeout@example.test' THEN
+				RAISE EXCEPTION 'fixture canceled statement' USING ERRCODE='57014';
+			END IF;
 			PERFORM nextval('app.signal_count');
 			RAISE EXCEPTION 'discarded invitation fixture' USING DETAIL=NEW.email;
 		END; $$;
@@ -178,8 +181,10 @@ func TestInvitationsMarkers(t *testing.T) {
 		t.Fatal("driver did not receive the marked error")
 	}
 	c.request(ctx, invitationsPath, key, email).expect(t, 500, "internal")
-	assertSQL(t, admin, `SELECT is_called AND last_value=2 AND NOT EXISTS(SELECT FROM app.invitation WHERE request_key=$1)
-		FROM app.signal_count`, key)
+	timed := uuid.NewString()
+	c.request(ctx, invitationsPath, timed, "timeout@example.test").expect(t, 504, "timeout")
+	assertSQL(t, admin, `SELECT is_called AND last_value=2 AND NOT EXISTS(SELECT FROM app.invitation WHERE request_key IN ($1,$2))
+		FROM app.signal_count`, key, timed)
 	execSQL(t, admin, "DROP TRIGGER mark ON app.invitation; DROP FUNCTION app.raise_signal(); DROP SEQUENCE app.signal_count")
 	c.createAnother(t, admin)
 }

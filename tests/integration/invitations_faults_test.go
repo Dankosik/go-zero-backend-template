@@ -99,6 +99,7 @@ func (i *invitations) faults(t *testing.T) {
 		stop(t, app)
 		logs := i.output(t, app)
 		invitationDiagnostic(t, logs, "write", "failed", "failed")
+		invitationDiagnostic(t, logs, "write", "timeout", "57014")
 		if strings.Contains(logs, "discarded invitation fixture") || strings.Contains(logs, "P0001") {
 			t.Fatal("unclassified driver error in application output")
 		}
