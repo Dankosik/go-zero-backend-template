@@ -179,11 +179,10 @@ func startServerWithLimit(t *testing.T, maxBytes int64) (*httptest.Server, *mode
 func mountInvitations(t *testing.T, service *svc.ServiceContext, ready func(context.Context) bool, reads *atomic.Int32) *httptest.Server {
 	t.Helper()
 	cfg := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", MaxConcurrent: 2, MaxBytes: service.MaxBytes, TimeoutMillis: 2000}
-	server, err := web.New("invitations", cfg, ready)
+	server, err := web.NewNoStore("invitations", cfg, ready)
 	if err != nil {
 		t.Fatal(err)
 	}
-	server.NoStore = true
 	handler.RegisterHandlers(server.Routes, service)
 	router, err := rest.NewServerless(server.Routes)
 	if err != nil {
@@ -387,6 +386,7 @@ func TestCreateInput(t *testing.T) {
 	for _, body := range []string{
 		`{`, `{}`, `{"email":""}`, `{"email":null}`, `{"email":42}`, `{"email":"invalid"}`,
 		`{"email":"Alex <alex@example.test>"}`, `{"email":"alex@example.test,pat@example.test"}`,
+		`{"email":"<alex@example.test>"}`, `{"email":" alex@example.test "}`,
 		`{"email":"alex@example.test","email":"pat@example.test"}`,
 		`{"email":"alex@example.test","tenant":"other"}`, `{"Email":"alex@example.test"}`,
 		payload + payload, `{"email":"` + "\xff" + `@example.test"}`,
