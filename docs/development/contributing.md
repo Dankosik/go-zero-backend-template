@@ -6,7 +6,7 @@
 
 ### Start from an explicit base
 
-Check the repository root, `git status -sb` and `git worktree list`. Reuse your assigned task checkout. For a new branch, run `git fetch origin main` and start from `origin/main` or the explicit integration commit assigned by the coordinator.
+Check the repository root, `git status -sb` and `git worktree list`. Reuse your assigned task checkout. For a new branch, run `git fetch origin main` and start from `origin/main` or the explicit integration commit assigned by the coordinator. If the session started in another checkout, read `AGENTS.md` in the task tree and check its [product vision](../vision.md) before relying on earlier guidance.
 
 Give each concurrent writer a separate branch and checkout. Prefer independent clones to avoid shared Git locks. After a local clone, point `origin` back to the server and fetch again inside the clone. For a linked worktree, use `git worktree add --no-track -b codex/<task> <sibling-path> <base>`. Isolate ports, Compose projects and test databases. Read-only agents can share a checkout.
 
@@ -25,6 +25,15 @@ When publication is authorized, use `git push origin HEAD:refs/heads/<branch>` w
 ## Implementation and verification
 
 Before changing a module, review the [project status](../../README.md), [ownership rules](../architecture/README.md) and [roadmap](../roadmap.md). Check available commands and implementation before claiming support. For messaging changes, start with the [Messaging guide](../architecture/messaging/README.md) for transaction boundaries, failure cases and recovery responsibilities.
+
+### Design and review for reuse
+
+* **Start at the call site.** Trace one user action through the service. Identify the product decision, the technical guarantee and what the caller can do after a failure. Compare the proposed change with direct use of the native API.
+* **Check the next caller.** When an example repeats technical work, compare its behavior with an existing caller. Ask whether both would need the same correction. Share the common mechanism where the guarantees match. Keep different business outcomes and ordinary wiring local. A hypothetical third service can reveal a problem without requiring another demo.
+* **Make the adoption path visible.** Link from the relevant guide to the implementation, an example of its use and the check that exercises it. Identify what to copy, configure or supply and what belongs only to the test harness. Reuse an existing integration test when it already demonstrates the failure and recovery.
+* **Review the result against the goal.** Show what the next agent can take unchanged and explain any remaining technical work. If the checklist passes but a caller still has to rebuild the mechanism, flag the gap. Challenge outdated requirements with evidence and propose out-of-scope changes separately.
+
+### Change and verify the implementation
 
 * Prefer go-zero conventions and supported extension points. Document the missing guarantee before duplicating a framework feature. Keep reusable integration policy separate from service-owned business decisions.
 * Use names and tests to express invariants. Keep rationale in documentation. Avoid comments in handwritten Go and tests. Preserve tool directives.
