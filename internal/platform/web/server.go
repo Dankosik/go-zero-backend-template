@@ -53,13 +53,14 @@ func (rt sanitizedTraceRouter) Handle(method, route string, next http.Handler) e
 func (rt sanitizedTraceRouter) trace(method, route string, next http.Handler) http.Handler {
 	wrap := handler.TraceHandler(rt.name, route)
 	routeURL := &url.URL{Path: route}
+	routeFields := []logx.LogField{logx.Field("method", method), logx.Field("route", route)}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if rw, ok := w.(*routeWriter); ok {
 			w = rw.ResponseWriter
 		}
 		safe := sanitizedTraceRequest(method, routeURL, r)
 		wrap(http.HandlerFunc(func(w http.ResponseWriter, traced *http.Request) {
-			ctx := logx.ContextWithFields(traced.Context(), logx.Field("method", method), logx.Field("route", route))
+			ctx := logx.ContextWithFields(traced.Context(), routeFields...)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})).ServeHTTP(w, safe)
 	})
@@ -179,10 +180,24 @@ func admit(c local.Config) rest.Middleware {
 
 type response struct {
 	http.ResponseWriter
-	status      int
-	code        string
-	unreadBody  bool
-	writeFailed bool
+	status        int
+	code          string
+	unreadBody    bool
+	informational bool
+	writeFailed   bool
+}
+
+func observedResponse(w http.ResponseWriter) *response {
+	for {
+		switch v := w.(type) {
+		case *response:
+			return v
+		case interface{ Unwrap() http.ResponseWriter }:
+			w = v.Unwrap()
+		default:
+			return nil
+		}
+	}
 }
 
 func (w *response) prepareFinal() {
@@ -197,6 +212,7 @@ func (w *response) WriteHeader(status int) {
 	}
 	if status < http.StatusOK && status != http.StatusSwitchingProtocols {
 		w.ResponseWriter.WriteHeader(status)
+		w.informational = true
 		return
 	}
 	w.prepareFinal()
@@ -206,8 +222,12 @@ func (w *response) WriteHeader(status int) {
 
 func (w *response) Write(body []byte) (int, error) {
 	if w.status == 0 {
-		w.prepareFinal()
-		w.status = http.StatusOK
+		if w.informational {
+			w.WriteHeader(http.StatusOK)
+		} else {
+			w.prepareFinal()
+			w.status = http.StatusOK
+		}
 	}
 	n, err := w.ResponseWriter.Write(body)
 	if err != nil || n != len(body) {
@@ -220,7 +240,7 @@ func observe(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		w.Header().Del("Tracestate")
-		rw := &response{ResponseWriter: w, unreadBody: r.ContentLength != 0}
+		rw := &response{ResponseWriter: w, unreadBody: r.ProtoMajor == 1 && r.ContentLength != 0}
 		defer func() {
 			panicked := recover() != nil
 			abort := panicked && rw.status != 0

@@ -66,7 +66,6 @@ func Problem(w http.ResponseWriter, status int) {
 	}
 	if status == http.StatusRequestTimeout {
 		clear(w.Header())
-		w.Header().Set("Connection", "close")
 	}
 	writeProblem(w, status, problemCodes[status], http.StatusText(status))
 }
@@ -92,7 +91,7 @@ func DependencyUnavailable(w http.ResponseWriter) {
 }
 
 func writeProblem(w http.ResponseWriter, status int, code, title string) {
-	if rw, ok := w.(*response); ok && rw.status == 0 {
+	if rw := observedResponse(w); rw != nil && rw.status == 0 {
 		rw.code = code
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
@@ -190,11 +189,6 @@ func decodeObject(w http.ResponseWriter, r *http.Request, limit int64, dst any) 
 		Problem(w, status)
 		return false
 	}
-	if r.Context().Err() != nil {
-		clear(w.Header())
-		Problem(w, http.StatusInternalServerError)
-		return false
-	}
 	if jsontext.Value(body).Kind() != jsontext.KindBeginObject || json.Unmarshal(body, dst, json.RejectUnknownMembers(true)) != nil {
 		Problem(w, http.StatusBadRequest)
 		return false
@@ -218,22 +212,22 @@ func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, int)
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err == nil {
-		if rw, ok := w.(*response); ok {
+		if rw := observedResponse(w); rw != nil {
 			rw.unreadBody = false
 		}
-		return body, 0
-	}
-	if _, exceeded := errors.AsType[*http.MaxBytesError](err); exceeded {
+	} else if _, exceeded := errors.AsType[*http.MaxBytesError](err); exceeded {
 		return nil, http.StatusRequestEntityTooLarge
-	}
-	if errors.Is(err, os.ErrDeadlineExceeded) {
+	} else if errors.Is(err, os.ErrDeadlineExceeded) {
 		return nil, http.StatusRequestTimeout
 	}
 	if r.Context().Err() != nil {
 		clear(w.Header())
 		return nil, http.StatusInternalServerError
 	}
-	return nil, http.StatusBadRequest
+	if err != nil {
+		return nil, http.StatusBadRequest
+	}
+	return body, 0
 }
 
 func jsonMediaType(header http.Header) bool {

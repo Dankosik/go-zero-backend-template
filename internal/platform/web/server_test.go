@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -183,6 +184,46 @@ func TestCanceledUploadDoesNotPublishDecodedInput(t *testing.T) {
 	}
 }
 
+type cancelOnRead struct {
+	cancel context.CancelFunc
+	err    error
+}
+
+func (b cancelOnRead) Read(p []byte) (int, error) {
+	b.cancel()
+	return copy(p, `{"count":1}`), b.err
+}
+
+func TestCancellationDuringBodyRead(t *testing.T) {
+	for _, tc := range []struct {
+		limit  int64
+		err    error
+		status int
+		code   string
+	}{
+		{256, io.EOF, 500, "internal"},
+		{256, io.ErrUnexpectedEOF, 500, "internal"},
+		{256, os.ErrDeadlineExceeded, 408, "request_timeout"},
+		{10, io.EOF, 413, "too_large"},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		r := request("").WithContext(ctx)
+		r.Body = io.NopCloser(cancelOnRead{cancel, tc.err})
+		r.ContentLength = -1
+		w := httptest.NewRecorder()
+		if tc.status != 413 {
+			w.Header().Set("X-Private", "secret")
+		}
+		var dst input
+		ok := web.Decode(w, r, tc.limit, &dst)
+		cancel()
+		if ok || dst.Count != nil || w.Header().Get("X-Private") != "" {
+			t.Fatalf("published canceled input or pending headers on %v with limit %d", tc.err, tc.limit)
+		}
+		checkProblem(t, w, tc.status, tc.code)
+	}
+}
+
 func TestDeadlinePreservesServiceResponse(t *testing.T) {
 	serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/:outcome", Handler: func(w http.ResponseWriter, r *http.Request) {
 		if !web.Decode(w, r, config().MaxBytes, &input{}) {
@@ -227,6 +268,36 @@ func TestEarlyHintsDoNotCommitFinalResponse(t *testing.T) {
 	checkResponses(t, server, "GET / HTTP/1.1\r\nHost: local\r\n\r\n", 103, 500)
 }
 
+func TestImplicitOKAfterEarlyHints(t *testing.T) {
+	recorder := recordSpans(t)
+	serve := mounted(t, nil, rest.Route{Method: "GET", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery == "hints" {
+			w.WriteHeader(http.StatusEarlyHints)
+		}
+		_, _ = io.WriteString(w, "ready")
+	}})
+	if got := get(serve, "/").Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
+		t.Fatalf("ordinary implicit response lost content type: %q", got)
+	}
+	recorder.Reset()
+	logs := logtest.NewCollector(t)
+	server := httptest.NewServer(serve)
+	defer server.Close()
+	checkResponses(t, server, "GET /?hints HTTP/1.1\r\nHost: local\r\n\r\n", 103, 200)
+	server.Close()
+	checkCompletion(t, logs.Bytes(), "GET", "/", 200, "", false)
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans", len(spans))
+	}
+	for _, a := range spans[0].Attributes() {
+		if a.Key == "http.status_code" && a.Value.AsInt64() == 200 {
+			return
+		}
+	}
+	t.Fatalf("missing final 200 in span: %v", spans[0].Attributes())
+}
+
 func TestPanicAfterCommitAbortsWithoutAppendingProblem(t *testing.T) {
 	for _, prefix := range []string{"", "partial"} {
 		t.Run("committed"+prefix, func(t *testing.T) {
@@ -264,6 +335,32 @@ func checkCompletion(t *testing.T, logs []byte, method, route string, status int
 		event.Status != status || event.Code != code || event.WriteFailed != failed {
 		t.Fatalf("unexpected completion for %s %s: %s", method, route, logs)
 	}
+}
+
+type transparentWriter struct{ http.ResponseWriter }
+
+func (w transparentWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func TestTransparentWritersPreserveUploadAndProblemCode(t *testing.T) {
+	wrap := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			next(transparentWriter{w}, r)
+		}
+	}
+	routes := rest.WithMiddlewares([]rest.Middleware{wrap, wrap}, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+		if web.Decode(w, r, config().MaxBytes, &input{}) {
+			web.OutcomeUnknown(w)
+		}
+	}})
+	serve := mounted(t, nil, routes...)
+	logs := logtest.NewCollector(t)
+	w := httptest.NewRecorder()
+	serve(w, request("{}"))
+	checkProblem(t, w, 500, "outcome_unknown")
+	if w.Result().Header.Get("Connection") == "close" {
+		t.Error("closed connection after complete upload")
+	}
+	checkCompletion(t, logs.Bytes(), "POST", "/", 500, "outcome_unknown", false)
 }
 
 func TestMountedRequestsLogOnlySafeFields(t *testing.T) {
@@ -699,6 +796,55 @@ func TestDenyBeforeAnnouncedBodyArrives(t *testing.T) {
 		checkResponses(t, server, start+"Authorization: Bearer denied\r\n\r\n", 403)
 		checkResponses(t, server, start+"Authorization: Bearer unavailable\r\n\r\n", 503)
 		checkResponses(t, server, start+"Authorization: Bearer allowed\r\n\r\n", 400)
+	}
+}
+
+func TestHTTP2ReusesConnectionAfterUploadFailure(t *testing.T) {
+	for _, status := range []int{403, 408} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			c := config()
+			serve := mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+				if status == 403 {
+					web.Problem(w, http.StatusForbidden)
+					return
+				}
+				if web.Decode(w, r, c.MaxBytes, &input{}) {
+					t.Error("accepted a stalled upload")
+				}
+			}})
+			var connections atomic.Int32
+			server := httptest.NewUnstartedServer(serve)
+			server.EnableHTTP2 = true
+			server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				if state == http.StateNew {
+					connections.Add(1)
+				}
+			}
+			web.Options(c)(server.Config)
+			server.StartTLS()
+			defer server.Close()
+			client := server.Client()
+			client.Timeout = 3 * time.Second
+			body, writer := io.Pipe()
+			defer writer.Close()
+			res, err := client.Post(server.URL, "application/json", body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = io.Copy(io.Discard, res.Body)
+			res.Body.Close()
+			if err != nil || res.ProtoMajor != 2 || res.StatusCode != status {
+				t.Fatalf("upload: %s %s %v", res.Proto, res.Status, err)
+			}
+			next, err := client.Get(server.URL + "/livez")
+			if err != nil {
+				t.Fatal(err)
+			}
+			next.Body.Close()
+			if next.StatusCode != 200 || connections.Load() != 1 {
+				t.Fatalf("after %d got %s on connection %d", status, next.Status, connections.Load())
+			}
+		})
 	}
 }
 
