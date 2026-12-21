@@ -82,17 +82,24 @@ func (i *invitations) faults(t *testing.T) {
 				phases = append(phases, phase)
 			}
 		}
-		if !slices.Equal(phases, []string{"stopping", "users_done acquired=0", "postgres_closed", "logger_closing"}) {
+		if !slices.Equal(phases, []string{"stopping", "users_done acquired=0", "postgres_closed", "trust_closed", "logger_closing"}) {
 			t.Fatal("expected all leases returned before pool and logger shutdown")
 		}
 		if i.psql(t, "invitations", "SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE usename='invitations_app')") != "t" {
 			t.Fatal("application session survived drain")
 		}
 	})
-	t.Run("commitLoss", func(t *testing.T) {
+	if t.Run("commitLoss", func(t *testing.T) {
 		logs := i.relayFault(t, "TestInvitationsCommitLoss")
 		invitationDiagnostic(t, logs, "commit", "outcome_unknown", "deadline")
-	})
+	}) {
+		t.Run("recovery", func(t *testing.T) {
+			app := i.serveInvitations(t, invitationDB)
+			i.probe(t, "TestInvitationRecovery")
+			stop(t, app)
+			i.output(t, app)
+		})
+	}
 	t.Run("markers", func(t *testing.T) {
 		app := i.serveInvitations(t, "postgres.test:5432")
 		i.probe(t, "TestInvitationsMarkers")

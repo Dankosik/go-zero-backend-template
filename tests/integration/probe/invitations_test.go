@@ -9,6 +9,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -24,7 +25,24 @@ const (
 	invitationsPath = "/v1/invitations"
 	invitationEmail = "guest@example.test"
 	invitationKey   = "30000000-0000-4000-8000-000000000001"
+	lostKey         = "30000000-0000-4000-8000-000000000002"
+	team            = "10000000-0000-4000-8000-000000000001"
+	author          = "20000000-0000-4000-8000-000000000001"
 )
+
+func TestInvitationIssuer(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:9443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /realms/test/protocol/openid-connect/certs", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "/issuer/keys")
+	})
+	t.Log("issuer ready")
+	t.Fatal(http.ServeTLS(listener, mux, "/issuer/server.crt", "/issuer/server.key"))
+}
 
 type invitationsClient struct {
 	http  *http.Client
@@ -68,7 +86,7 @@ func (c *invitationsClient) send(ctx context.Context, path, key, body string) re
 	if err != nil {
 		return reply{err: err}
 	}
-	if strings.HasPrefix(path, invitationsPath) {
+	if strings.HasPrefix(path, invitationsPath) && c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	if body != "" {
@@ -80,6 +98,9 @@ func (c *invitationsClient) send(ctx context.Context, path, key, body string) re
 	res := probe.SendWith(c.http, req, 8192)
 	if res.Err != nil {
 		return reply{status: res.Status, err: res.Err}
+	}
+	if res.Status == 401 && res.Header.Get("WWW-Authenticate") != "Bearer" {
+		return reply{err: errors.New("missing Bearer challenge")}
 	}
 	if res.Status == 201 {
 		var created struct {
@@ -132,6 +153,8 @@ func TestInvitationCreate(t *testing.T) {
 	c.ready(t)
 	ctx := t.Context()
 	admin := invitationAdmin(t)
+	anonymous := invitationsClient{http: c.http}
+	anonymous.request(ctx, invitationsPath, invitationKey, invitationEmail).expect(t, 401, "unauthorized")
 	c.request(ctx, invitationsPath, "", invitationEmail).expect(t, 400, "invalid_request")
 	c.request(ctx, invitationsPath, invitationKey, "invalid").expect(t, 400, "invalid_request")
 	c.request(ctx, invitationsPath, invitationKey, "guest+alias@example.test").expect(t, 400, "invalid_request")
@@ -139,7 +162,7 @@ func TestInvitationCreate(t *testing.T) {
 	body := fmt.Sprintf(`{"email":%q}`, invitationEmail)
 	body += strings.Repeat(" ", 512-len(body))
 	c.send(ctx, invitationsPath, invitationKey, body+" ").expect(t, 413, "too_large")
-	assertSQL(t, admin, "SELECT NOT EXISTS(SELECT FROM app.invitation)")
+	assertSQL(t, admin, "SELECT NOT EXISTS(SELECT FROM app.invitations) AND NOT EXISTS(SELECT FROM app.request_receipt)")
 	r := c.send(ctx, invitationsPath, invitationKey, body)
 	var created struct {
 		ID string `json:"id"`
@@ -147,11 +170,21 @@ func TestInvitationCreate(t *testing.T) {
 	if r.err != nil || r.status != 201 || json.Unmarshal([]byte(r.body), &created) != nil {
 		t.Fatalf("creation failed: HTTP %d (%T)", r.status, r.err)
 	}
-	assertSQL(t, admin, `SELECT count(*)=1 AND bool_and(id=$1 AND request_key=$2 AND email=$3
-		AND tenant_id='one' AND principal_id='alex') FROM app.invitation`, created.ID, invitationKey, invitationEmail)
+	assertSQL(t, admin, "SELECT (SELECT count(*)=1 FROM app.invitations) AND (SELECT count(*)=1 FROM app.request_receipt)")
+	checkDecision(t, admin, invitationKey, created.ID)
 	assertSQL(t, admin, `SELECT count(*)=1 AND bool_and(ssl) FROM pg_stat_activity JOIN pg_stat_ssl USING(pid)
 		WHERE usename='invitations_app'`)
 	c.request(ctx, invitationsPath+"/"+invitationKey, "", "").expect(t, 404, "not_found")
+}
+
+func checkDecision(t *testing.T, admin *pgx.Conn, key, id string) {
+	t.Helper()
+	assertSQL(t, admin, `SELECT count(*)=1 AND bool_and(i.id=$1 AND i.email=$2 AND i.team_id=$3 AND i.created_by=$4
+		AND NOT i.access_revoked AND r.operation='invitations.create' AND r.comparison_version=1 AND r.intent=to_jsonb(i.email)
+		AND r.response_version=1 AND r.http_status=201 AND r.response=jsonb_build_object('id',i.id))
+		FROM app.request_receipt r JOIN app.invitations i ON i.id::text=r.response->>'id'
+			AND i.team_id=r.tenant_id AND i.created_by=r.principal_id
+		WHERE r.idempotency_key=$5`, id, invitationEmail, team, author, key)
 }
 
 func invitationID(t *testing.T) string {
@@ -177,13 +210,26 @@ func TestInvitationRead(t *testing.T) {
 
 func TestInvitationDenied(t *testing.T) {
 	c := invitationClient(t)
+	admin := invitationAdmin(t)
+	execSQL(t, admin, "UPDATE app.team_members SET active=false")
 	c.request(t.Context(), invitationsPath+"/"+invitationID(t), "", "").expect(t, 403, "forbidden")
-	c.request(t.Context(), invitationsPath, uuid.NewString(), invitationEmail).expect(t, 403, "forbidden")
-	assertSQL(t, invitationAdmin(t), "SELECT count(*)=1 FROM app.invitation")
+	c.request(t.Context(), invitationsPath, "", "invalid").expect(t, 403, "forbidden")
+	execSQL(t, admin, "UPDATE app.team_members SET active=true,can_invite=false")
+	c.readOriginal(t)
+	c.request(t.Context(), invitationsPath, invitationKey, invitationEmail).expect(t, 403, "forbidden")
+	execSQL(t, admin, "UPDATE app.team_members SET can_invite=true")
+	assertSQL(t, admin, "SELECT (SELECT count(*)=1 FROM app.invitations) AND (SELECT count(*)=1 FROM app.request_receipt)")
 }
 
 func TestInvitationScope(t *testing.T) {
-	invitationClient(t).request(t.Context(), invitationsPath+"/"+invitationID(t), "", "").expect(t, 404, "not_found")
+	c := invitationClient(t)
+	admin := invitationAdmin(t)
+	path := invitationsPath + "/" + invitationID(t)
+	execSQL(t, admin, "UPDATE app.invitations SET created_by=gen_random_uuid()")
+	c.request(t.Context(), path, "", "").expect(t, 404, "not_found")
+	execSQL(t, admin, "UPDATE app.invitations SET created_by=$1, team_id=gen_random_uuid()", author)
+	c.request(t.Context(), path, "", "").expect(t, 404, "not_found")
+	execSQL(t, admin, "UPDATE app.invitations SET team_id=$1", team)
 }
 
 func TestInvitationGrants(t *testing.T) {
@@ -195,8 +241,8 @@ func TestInvitationGrants(t *testing.T) {
 	}
 	ctx := t.Context()
 	defer app.Close(ctx)
-	for n, grant := range []string{"INSERT(principal_id)", "INSERT(id)", "SELECT(tenant_id)"} {
-		execSQL(t, admin, "REVOKE "+grant+" ON app.invitation FROM invitations_app")
+	for n, grant := range []string{"INSERT(created_by)", "INSERT(id)", "SELECT(email)"} {
+		execSQL(t, admin, "REVOKE "+grant+" ON app.invitations FROM invitations_app")
 		if err := app.Ping(ctx); err != nil {
 			t.Fatal("expected a reachable database after revocation")
 		}
@@ -208,8 +254,8 @@ func TestInvitationGrants(t *testing.T) {
 		} else {
 			c.request(ctx, invitationsPath+"/"+invitationID(t), "", "").expect(t, 503, "dependency_unavailable")
 		}
-		assertSQL(t, admin, "SELECT count(*)=$1 FROM app.invitation", n+1)
-		execSQL(t, admin, "GRANT "+grant+" ON app.invitation TO invitations_app")
+		assertSQL(t, admin, "SELECT count(*)=$1 AND (SELECT count(*)=$1 FROM app.request_receipt) FROM app.invitations", n+1)
+		execSQL(t, admin, "GRANT "+grant+" ON app.invitations TO invitations_app")
 		c.request(ctx, "/readyz", "", "").expect(t, 200, "")
 		c.readOriginal(t)
 		c.createAnother(t, admin)
@@ -223,7 +269,7 @@ func (c *invitationsClient) createAnother(t *testing.T, admin *pgx.Conn) {
 	if r.status != 201 || r.err != nil {
 		t.Fatalf("expected new write, got HTTP %d (%T)", r.status, r.err)
 	}
-	assertSQL(t, admin, "SELECT count(*)=1 FROM app.invitation WHERE request_key=$1", key)
+	assertSQL(t, admin, "SELECT count(*)=1 FROM app.request_receipt WHERE idempotency_key=$1", key)
 }
 
 func TestInvitationOffline(t *testing.T) {
@@ -240,6 +286,7 @@ func TestInvitationRestored(t *testing.T) {
 	c.ready(t)
 	c.readOriginal(t)
 	admin := invitationAdmin(t)
-	assertSQL(t, admin, "SELECT count(*)=4 FROM app.invitation")
+	assertSQL(t, admin, "SELECT count(*)=4 FROM app.invitations")
+	checkDecision(t, admin, invitationKey, invitationID(t))
 	c.createAnother(t, admin)
 }

@@ -6,12 +6,13 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
-	"os"
+	"net/http/httptest"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
 
+	"example.com/backend/internal/platform/identity/identitytest"
 	"example.com/backend/internal/probe"
 )
 
@@ -24,7 +25,7 @@ const invitationDB = "postgres.test:5432"
 
 func TestInvitations(t *testing.T) {
 	l := newLab(t)
-	i := &invitations{lab: l, release: l.invitationRelease(t)}
+	i := &invitations{lab: l, release: l.invitationRelease(t, nil)}
 	i.prepareInvitations(t)
 	if !t.Run("schema", i.schema) || !t.Run("startup", i.startup) {
 		return
@@ -38,15 +39,18 @@ func TestInvitations(t *testing.T) {
 }
 
 func (i *invitations) database(t *testing.T) {
-	bin := i.scratch + "/application-tests"
-	i.compile(t, i.checkout, bin, "test", "-c", "-tags=data", "./"+productService+"/internal/app")
 	for _, file := range []string{"server.crt", "server.key"} {
 		write(t, i.scratch+"/probe/"+file, read(t, i.scratch+"/invitations_app/"+file))
 	}
-	for _, name := range []string{"TestRunClosesPoolOnBindFailure", "TestInvitationsDatabase"} {
+	for _, tc := range []struct{ name, dir, service string }{
+		{"TestRunClosesPoolOnBindFailure", i.root, "tests/adoption/invitations"},
+		{"TestInvitationsDatabase", i.checkout, productService},
+	} {
+		bin := i.scratch + "/" + tc.name
+		i.compile(t, tc.dir, bin, "test", "-c", "-tags=data", "./"+tc.service+"/internal/app")
 		id := i.start(t, "65532:65532", "/case", []string{"--mount", bind(bin, "/case"),
-			"--mount", bind(i.scratch+"/probe", "/run/probe")}, i.runtime, "-test.v", "-test.timeout=30s", "-test.run=^"+name+"$")
-		result(t, id, name)
+			"--mount", bind(i.scratch+"/probe", "/run/probe")}, i.runtime, "-test.v", "-test.timeout=30s", "-test.run=^"+tc.name+"$")
+		result(t, id, tc.name)
 	}
 }
 
@@ -57,20 +61,37 @@ func (i *invitations) prepareInvitations(t *testing.T) {
 	write(t, i.scratch+"/hosts", []byte("127.0.0.1 postgres.test wrong.test\n"))
 	write(t, i.scratch+"/probe/api.crt", probe.IssueTLS(t, i.scratch, "invitations_app"))
 	write(t, i.scratch+"/invitations_app/ca.crt", read(t, i.scratch+"/probe/ca.crt"))
-	write(t, i.scratch+"/probe/token", probe.Password())
-	i.actor(t, "one", "alex", false)
-	i.config = string(read(t, i.checkout+"/"+productService+"/testdata/fixture/invitations.yaml"))
+	i.config = string(read(t, i.checkout+"/"+productService+"/cmd/api/invitations.yaml"))
 	t.Logf("settings=sha256:%x", sha256.Sum256([]byte(i.config)))
 	i.startPostgres(t, "invitations")
+	i.issuer(t)
 }
 
-func (i *invitations) actor(t *testing.T, tenant, principal string, deny bool) {
+const invitationIssuer = "https://127.0.0.1:9443/realms/test"
+
+func (i *invitations) issuer(t *testing.T) {
 	t.Helper()
-	path := i.scratch + "/invitations_app/token"
-	token := read(t, i.scratch+"/probe/token")
-	write(t, path+".next", fmt.Appendf(nil, `{"token":%q,"expires":%d,"tenant_id":%q,"principal_id":%q,"deny":%t}`,
-		token, time.Now().Add(time.Hour).Unix(), tenant, principal, deny))
-	check(t, os.Rename(path+".next", path))
+	provider := identitytest.New(t, "team-web", "team-api", "invitations.get invitations.create")
+	keys := httptest.NewRecorder()
+	provider.ServeHTTP(keys, httptest.NewRequest("GET", provider.Issuer+"/protocol/openid-connect/certs", nil))
+	if keys.Code != 200 {
+		t.Fatal("test issuer did not publish its keys")
+	}
+	write(t, i.scratch+"/invitations_app/issuer.crt", probe.IssueTLS(t, i.scratch, "issuer"))
+	write(t, i.scratch+"/issuer/keys", keys.Body.Bytes())
+	token := provider.SignAccess(t, map[string]any{"iss": invitationIssuer, "exp": time.Now().Add(time.Hour).Unix()})
+	write(t, i.scratch+"/probe/token", []byte(token))
+	id := i.start(t, "65532:65532", "/case", []string{"--mount", bind(i.scratch+"/case", "/case"),
+		"--mount", bind(i.scratch+"/issuer", "/issuer")}, i.runtime, "-test.v", "-test.timeout=15m", "-test.run=^TestInvitationIssuer$")
+	waitLog(t, id, "issuer ready")
+}
+
+func (i *invitations) seedInvitations(t *testing.T) {
+	t.Helper()
+	i.psql(t, "invitations", fmt.Sprintf(`INSERT INTO app.invitation_accounts (issuer, subject, account_id)
+		VALUES ('%s','employee','20000000-0000-4000-8000-000000000001');
+		INSERT INTO app.team_members (team_id,account_id,active,can_invite,can_read_invitations)
+		VALUES ('10000000-0000-4000-8000-000000000001','20000000-0000-4000-8000-000000000001',true,true,true)`, invitationIssuer))
 }
 
 func (i *invitations) migration(t *testing.T, release bool, want string) {
@@ -116,7 +137,8 @@ func (i *invitations) output(t *testing.T, id string) string {
 	t.Helper()
 	logs, err := exec.CommandContext(t.Context(), "docker", "logs", id).CombinedOutput()
 	check(t, err)
-	for _, marker := range []string{probe.Marker, "@example.test", "/config/", "postgres.test", "PRIVATE KEY", "30000000-0000-4000-8000-000000000001"} {
+	for _, marker := range []string{probe.Marker, "@example.test", "/config/", "postgres.test", "PRIVATE KEY",
+		"30000000-0000-4000-8000-00000000000", string(read(t, i.scratch+"/probe/token"))} {
 		if bytes.Contains(logs, []byte(marker)) {
 			t.Fatal("sensitive Invitations process output")
 		}
@@ -144,30 +166,29 @@ func (i *invitations) startup(t *testing.T) {
 	i.psql(t, "postgres", "ALTER DATABASE invitations RENAME TO offline")
 	fail(invitationDB)
 	i.psql(t, "postgres", "ALTER DATABASE offline RENAME TO invitations")
-	i.psql(t, "invitations", "ALTER TABLE app.invitation RENAME TO hidden")
+	i.psql(t, "invitations", "ALTER TABLE app.invitations RENAME TO hidden")
 	fail(invitationDB)
-	if i.psql(t, "invitations", "SELECT to_regclass('app.invitation') IS NULL") != "t" {
+	if i.psql(t, "invitations", "SELECT to_regclass('app.invitations') IS NULL") != "t" {
 		t.Fatal("API created a missing table")
 	}
-	i.psql(t, "invitations", "ALTER TABLE app.hidden RENAME TO invitation; ALTER TABLE app.invitation ALTER COLUMN email TYPE varchar")
+	i.psql(t, "invitations", "ALTER TABLE app.hidden RENAME TO invitations; ALTER TABLE app.invitations ALTER COLUMN email TYPE varchar")
 	fail(invitationDB)
-	i.psql(t, "invitations", `ALTER TABLE app.invitation ALTER COLUMN email TYPE text;
-		ALTER TABLE app.invitation RENAME COLUMN request_key TO saved_key;
-		ALTER TABLE app.invitation ADD COLUMN request_key text NOT NULL;
-		GRANT INSERT(request_key) ON app.invitation TO invitations_app`)
+	i.psql(t, "invitations", `ALTER TABLE app.invitations ALTER COLUMN email TYPE text;
+		ALTER TABLE app.request_receipt RENAME COLUMN idempotency_key TO saved_key;
+		ALTER TABLE app.request_receipt ADD COLUMN idempotency_key text NOT NULL`)
 	fail(invitationDB)
-	i.psql(t, "invitations", `ALTER TABLE app.invitation DROP COLUMN request_key;
-		ALTER TABLE app.invitation RENAME COLUMN saved_key TO request_key;
-		REVOKE INSERT(principal_id) ON app.invitation FROM invitations_app`)
+	i.psql(t, "invitations", `ALTER TABLE app.request_receipt DROP COLUMN idempotency_key;
+		ALTER TABLE app.request_receipt RENAME COLUMN saved_key TO idempotency_key;
+		REVOKE INSERT(created_by) ON app.invitations FROM invitations_app`)
 	fail(invitationDB)
-	i.psql(t, "invitations", "GRANT INSERT(principal_id) ON app.invitation TO invitations_app")
+	i.psql(t, "invitations", "GRANT INSERT(created_by) ON app.invitations TO invitations_app")
 	i.migration(t, true, "applied=0")
 }
 
 func (i *invitations) createInvitation(t *testing.T) {
 	id := i.serveInvitations(t, invitationDB)
 	i.probe(t, "TestInvitationCreate")
-	saved := i.psql(t, "invitations", "SELECT id FROM app.invitation")
+	saved := i.psql(t, "invitations", "SELECT id FROM app.invitations")
 	write(t, i.scratch+"/probe/id", []byte(saved))
 	session := i.psql(t, "invitations", "SELECT pid FROM pg_stat_activity WHERE usename='invitations_app'")
 	other := i.serveInvitations(t, invitationDB)
@@ -176,13 +197,8 @@ func (i *invitations) createInvitation(t *testing.T) {
 		i.psql(t, "invitations", "SELECT pid FROM pg_stat_activity WHERE usename='invitations_app'") != session {
 		t.Fatal("late listener failure left unexpected application sessions")
 	}
-	i.actor(t, "one", "alex", true)
 	i.probe(t, "TestInvitationDenied")
-	i.actor(t, "one", "pat", false)
 	i.probe(t, "TestInvitationScope")
-	i.actor(t, "two", "alex", false)
-	i.probe(t, "TestInvitationScope")
-	i.actor(t, "one", "alex", false)
 	i.probe(t, "TestInvitationRead")
 	stop(t, id)
 	i.output(t, id)
