@@ -38,7 +38,7 @@ Authentication failures use [application/problem+json](../web/json.go) with `sta
 | `403 forbidden` | Show the refusal. Check origin, CSRF, account eligibility and scope. Avoid automatic login loops. |
 | `503 dependency_unavailable` | Keep local state and retry a safe read later. Concurrent refresh can briefly cause this on a second replica. If the code exchange failed, start a new login after recovery. Server readiness and overload admission separately return `503 unavailable`. |
 
-After an uncertain write, check the operation's recovery contract. Invitations appends a row on every submission, so reconcile before resubmitting. For operations with replay, retain the original request, key and account. Recheck the account after a new login.
+After an uncertain write, check the operation's recovery contract. The [browser confirmation](../../../tests/adoption/testdata/invitations/README.md) at `POST /v1/confirm` appends a row on every submission. Reconcile before resubmitting. For [protected creation](../../../api/invitations.md#recover-a-submission) at `POST /v1/invitations`, retain the original input, key, account and team. Recheck the account after a new login.
 
 ## Assemble the server
 
@@ -48,7 +48,7 @@ The package derives the `auth`, `token`, `certs`, `revoke` and `logout` endpoint
 
 | Server | Wiring and readiness |
 | --- | --- |
-| [Bearer API](bearer.go) | Build `identity.Bearer(trust, profile, scope)` with the exact `ClientID`, one resource `Audience` and one required scope. Install the middleware with `server.Use` before registering operations. Read `identity.Caller(ctx)`. Include `trust.Ready(ctx)` in readiness. Authentication alone needs no PostgreSQL, client secret or session key. |
+| [Bearer API](bearer.go) | Build `identity.Bearer(trust, profile, scope)` with the exact `ClientID`, one resource `Audience` and one required scope. For [protected HTTPS](../../../tests/adoption/invitations/internal/app/server.go) pass it once to `web.NewProtectedWithMiddleware` with `trust.Ready` adapted to a boolean. For a route-owned example use `server.Use` before registering operations. Read `identity.Caller(ctx)`. Authentication alone needs no PostgreSQL, client secret or session key. |
 | [Browser application](browser/server.go) | Pass `browser.Config`, trust, a shared PostgreSQL pool and a product account resolver to `browser.New`. Call `Register(server)` before mounting generated operations. Read `browser.AccountID(ctx)`. Call `browser.Ready(ctx, pool)` alongside product table checks in readiness without calling the issuer so local logout stays routable during issuer outages. |
 
 Both profiles protect business handlers before body decoding and exempt exact GET probes `/livez` and `/readyz`. Reject a missing caller. Resolve accounts by exact issuer and subject. Invitations requires an existing employee link. Booking permits registration only during login. The [browser middleware](browser/routes.go) checks the current mapping against the stored UUID on subsequent requests. The operation must still check current tenant, action and resource permissions, including before replay. A user token alone cannot authenticate a service peer.

@@ -9,13 +9,13 @@ An invitation belongs to one team and its creator. A retry can recover a saved d
 From the repository root, use the repository Go toolchain and a local Docker socket. The first command runs without Docker. The second runs the PostgreSQL exercises with one package at a time. The `messaging` tag selects the existing [disposable database harness](fixtures/pgtest/cluster.go). Invitations needs no broker.
 
 ```sh
-go test -count=1 -race ./tests/adoption/invitations/... ./internal/platform/web ./internal/platform/peer
+go test -count=1 -race ./tests/adoption/invitations/... ./tests/adoption/invitations/testdata/cmd/api ./internal/platform/web ./internal/platform/peer
 go test -count=1 -race -p=1 -tags messaging -timeout 15m ./tests/adoption/invitations/...
 ```
 
 [Required cases](../dev/policy/messaging-tests.txt) include the database packages, the RPC example, the HTTP observations and Booking. Run `go test -count=1 -race -tags messaging ./tests/adoption/testdata/booking` for the same disposable PostgreSQL 18 setup as CI. The [independent copy](adoption/testdata/booking/README.md#exercise-the-copied-product) uses the `auth` tag and an explicit test database. A skipped test provides no evidence.
 
-The [mounted checks](adoption/invitations/internal/handler/authorization_test.go) use a local issuer, signed access tokens and the same [writer](adoption/invitations/internal/svc/postgres.go) as the [independent HTTPS process](data.md#durable-invitations). Each replica has a separate HTTP server and trust state. Lost-reply scenarios use separate database pools. Quota responses and fault injection belong to the tests. The product supplies its own access policy and deployment settings.
+The [mounted checks](adoption/invitations/internal/handler/authorization_test.go) use a local issuer, signed access tokens and the same [writer](adoption/invitations/internal/svc/postgres.go) as the [independent HTTPS process](data.md#durable-invitations). Each replica has a separate HTTP server and trust state. Lost-reply scenarios use separate database pools. The [HTTPS admission test](adoption/invitations/internal/app/https_test.go) observes one authentication event per admitted business request and checks recovery from trust and grant failures. Quota responses and fault injection belong to the tests. The product supplies its own access policy and deployment settings.
 
 ## Where access is decided
 
