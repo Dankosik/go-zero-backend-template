@@ -14,6 +14,16 @@ Start with [the developer checks](../docs/development/README.md) and the [workfl
 
 ## Reproduce a failure
 
+Run vet and lint directly on the [handwritten Notes fixture](adoption/testdata/notes/services/notes/). The [PR selector](../dev/pr_gate.py) lints changed untagged Notes packages with `data` and untagged Messaging packages with `messaging`. It honors declared tags, including `smoke` for probe lint and Linux package checks. To reproduce the [source checks](../dev/ci.sh) for Notes without starting PostgreSQL or Valkey, run these commands from the repository root.
+
+```sh
+notes=./tests/adoption/testdata/notes/services/notes/...
+go vet -tags data "$notes"
+golangci-lint run --timeout=6m --build-tags=data "$notes"
+go vet -tags smoke "$notes"
+golangci-lint run --timeout=6m --build-tags=smoke "$notes"
+```
+
 Compare `python3 -IB dev/pr_gate.py plan BASE_SHA` with `just verify-change BASE_SHA`. For an uncommitted edit use `python3 -IB dev/pr_gate.py plan --allow-dirty BASE_SHA` and `just pr-fast BASE_SHA`. The latter includes untracked files. Commit before evaluating history or publishing a verification result.
 
 * Edit the Standalone multiplier to produce 15 for input 5. Require the handler assertion to show expected 10 and actual 15. Restore the operation and observe the named pass plus the separate count of packages without tests. Remove or skip the assertion while leaving another passing test. The gate must fail. Update [the service requirements](../dev/policy/service-tests.json) when deliberately replacing an example.

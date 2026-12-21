@@ -6,14 +6,18 @@
 
 ## Local transaction
 
-Run [CheckPermissions](ready.go) under the worker login before starting pulls. It checks read and insert access to both tables and the two column updates used by the quarantine upsert. Check service-owned effects and follow-ups separately under the same startup deadline. If the check fails, restore access before consuming another delivery attempt.
+Take the ledger and quarantine tables from the [Audit migration](../../../tests/adoption/testdata/messaging/services/audit/migrations/00001_audit.sql). Adapt the worker login and add the product’s own effect tables. Keep applied migrations immutable.
 
-Take the ledger and quarantine tables from the [Audit migration](../../../tests/adoption/testdata/messaging/services/audit/migrations/00001_audit.sql). Adapt the worker login and add the product’s own effect tables. Keep applied migrations immutable. The subscriber binds a pre-provisioned durable with `jetstream.Client.Bind` and passes it to [Run](subscriber.go). Supply a stable logical name shared by every replica and a stream generation agreed with the recovery operator.
+Call [NewSubscriber](ready.go) with the worker pool under the startup deadline. It checks read and insert access to both tables and the two column updates used by the quarantine upsert. Check service-owned effects and follow-ups separately under the same startup deadline. If the check fails, restore access before consuming another delivery attempt.
 
-1. Call [Process](process.go) once per delivery. In its callback validate the trusted subject, producer binding and payload before business work. Return `ErrInvalid` or `ErrIncompatible` for permanently malformed data or unsupported contracts.
-2. Call [ApplyTx](inbox.go) with the decoded identity. It attempts `INSERT … ON CONFLICT DO NOTHING` on the unique pair `(logical_consumer, event_id)`. On a new pair run the business mutation and any mandatory [Outbox](../outbox/README.md) enqueue on the supplied transaction. Return every failure to the caller. A subscriber that parks a revision gap must save the full pending event separately before returning success.
+Bind a pre-provisioned durable with `jetstream.Client.Bind`. Supply a stable logical name shared by every replica and a stream generation agreed with the recovery operator. See [Audit startup](../../../tests/adoption/testdata/messaging/services/audit/cmd/audit/main.go).
+
+1. Pass `inbox.Handle(decode, effect)` to [subscriber.Run](subscriber.go). The decoder validates the trusted subject, producer binding and payload. Return `ErrInvalid` or `ErrIncompatible` for permanently malformed data or unsupported contracts.
+2. The handler calls [ApplyTx](inbox.go) with the decoded identity. It attempts `INSERT … ON CONFLICT DO NOTHING` on the unique pair `(logical_consumer, event_id)`. On a new pair, perform the business mutation and any mandatory [Outbox](../outbox/README.md) enqueue on the supplied transaction. Verify expected row counts and return every failure.
 3. If another transaction won, the next statement sees the committed receipt at Read Committed. Compare the subject, immutable attributes including the original `ce-time` spelling, and SHA-256 of the original bytes. A match skips the mutation. Delivery coordinates and trace context may change.
-4. Return the result of `Process` directly to `Run`. Keep the commit, rollback and broker acknowledgements outside the application callback.
+4. The subscriber calls [Process](process.go) and selects the broker action from its result. Leave commit, rollback, quarantine and acknowledgements to the subscriber.
+
+For an operation that can park a revision gap, pass an explicit transactional function to `subscriber.Run`. [Projection](../../../tests/adoption/testdata/messaging/services/projection/projection.go) persists the full pending delivery before returning success and calls `ApplyTx` only when the predecessor exists. Applying the ordinary handler to a missing predecessor would record a completed receipt too soon.
 
 | Observed outcome | Broker action |
 | --- | --- |
@@ -31,7 +35,7 @@ The [recovery schema](../../../tests/adoption/testdata/messaging/services/audit/
 
 ## Shutdown and retention
 
-Each loop owns one pull, bounded by one message, the durable byte limit and a one-second fetch timeout. There is no prefetch queue. Cancellation stops new pulls. The final cancellation check admits a delivery on the same goroutine that owns the loop. The handler then has up to 1.5 seconds of the two-second delivery budget, leaving time for acknowledgement. The caller waits for `Run`, drains the broker through actual connection closure and then closes the database pool. A forced exit can strand a final attempt. Schedule reconciliation independently within the retained stream window.
+Each loop owns one pull, bounded by one message, the durable byte limit and the shorter of one second and `MaxRequestExpires`. There is no prefetch queue. Cancellation stops new pulls. The final cancellation check admits a delivery on the same goroutine that owns the loop. The handler then has up to 1.5 seconds of the two-second delivery budget, leaving time for acknowledgement. The caller waits for `Run`, drains the broker through actual connection closure and then closes the database pool. A forced exit can strand a final attempt. Schedule reconciliation independently within the retained stream window.
 
 Retain receipts through all supported replay, restore and delayed-delivery windows. Protect stored content and limit access to the owner and authorized operators. Retain unresolved copies even after the broker record expires.
 

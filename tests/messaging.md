@@ -15,6 +15,8 @@ go test -tags messaging -count=1 -p=1 -timeout=15m ./tests/messaging/database
 go test -tags messaging -count=1 -timeout=15m ./tests/adoption/testdata/messaging/services/orders/internal/expiryworker
 go test -tags messaging -count=1 -timeout=15m -run '^TestOrdersReplay$' ./tests/adoption/testdata/messaging/services/orders/internal/handler
 go test -tags messaging -count=1 -timeout=15m -run '^TestMessaging(Readiness|DraftDelivery)$' ./tests/e2e
+go test -tags messaging -count=1 -timeout=15m -run '^TestRetainedRiverHistory$' ./tests/compatibility/messaging
+go test -tags messaging -count=1 -timeout=15m -run '^TestRecoveryCommands$' ./tests/e2e
 ```
 
 | Question | Where to inspect |
@@ -22,11 +24,17 @@ go test -tags messaging -count=1 -timeout=15m -run '^TestMessaging(Readiness|Dra
 | What does the migration session own? | [Worker access and grants](messaging/database/database_test.go), [interrupted migration](messaging/database/migration_test.go), [existing Data matrix](data.md) |
 | What survives without a broker? | [Scheduled expiry across replacement](adoption/testdata/messaging/services/orders/internal/expiryworker/recovery_test.go), [mixed jobs and publication](adoption/worker_recovery_test.go) |
 | What can a sender or subscriber repeat? | [Orders](adoption/testdata/messaging/services/orders/README.md), [wire](compatibility/events/), [job arguments](compatibility/jobs/), [transport](integration/jetstream/), [process rehearsal](e2e/) |
+| Did the transaction commit? | [Audit cancellation and deferred SQLSTATEs](adoption/testdata/messaging/services/audit/internal/consumer/transaction_test.go), [broker responses](resilience/subscriber_test.go), [Orders reply loss and canceled receipt replay](adoption/testdata/messaging/services/orders/internal/handler/transaction_test.go), [Notes rollback and socket faults](data.md#atomic-edits) |
+| How does a service reuse receipts and routes? | [Receipt replay after a lost commit reply](e2e/receipt_test.go), [publication routes and authorization](e2e/publication_test.go) |
 | Who resolves missing work? | [Last delivery](resilience/reconcile_test.go), [redrive](adoption/testdata/messaging/services/audit/cmd/audit-redrive/), [revision gaps](adoption/testdata/messaging/services/projection/), [exhausted publications](adoption/testdata/messaging/services/orders/cmd/orders-repair/) |
 | Which roles can start? | [Worker privileges](messaging/database/database_test.go), [image probes](integration/messaging_images_test.go) |
 | What must a reader still understand? | [Retained history](compatibility/messaging/README.md), [restore responsibilities](../docs/operations/restore.md), [handoff](../docs/operations/release.md) |
 
 `TestWorkerRecovery` adds a relay after committing scheduled work. It kills actual claimants, moves their attempt timestamps back to trigger rescue and observes succession in PostgreSQL. It verifies the original publication in JetStream and refusal of an unknown retained kind. The test does not measure production recovery latency.
+
+[TestRetainedRiverHistory](compatibility/messaging/river_test.go) covers eight job states. An unsupported kind must prevent the worker from becoming leader. The test exercises worker retries, including a completed job awaiting cleanup, and a replacement leader that can execute the old kind. The deployment owner still needs to test the actual preceding executable.
+
+[TestRecoveryCommands](e2e/recovery_commands_test.go) captures separate stdout and stderr from Audit reconciliation, Audit redrive and Orders repair. It withholds PostgreSQL replies at registration and commit, sends TERM and checks the durable result independently.
 
 The shop schemas, actors and interruption points live only in disposable fixtures. The product owner supplies authorization, intent equality, SQL, handlers, routing, worker permissions and actual effect assertions. A ticker can prove liveness only for disposable periodic work.
 

@@ -44,6 +44,10 @@ The check compares each original River module with its linked Go `h1` checksum, 
 
 ### PostgreSQL artifacts
 
+Use `go run ./dev/migrate --check < path/to/migration.sql` to check the same source restrictions as the release binary. After committing the SQL, run `just check-migrations BASE_SHA` to compare history against the selected base and run Squawk. The deployed job needs neither Python nor Squawk. Rehearse the package on a disposable database to verify Goose execution and the resulting objects.
+
+Goose owns the transaction for each ordinary file. Put each dollar-quoted function or `DO` statement between unindented `-- +goose StatementBegin` and `-- +goose StatementEnd` lines. Terminate it with a semicolon before the closing directive. Quoted text may contain `/*`, semicolons and transaction keywords. Keep block comments out of the surrounding SQL. Use `-- +goose NO TRANSACTION` before `-- +goose Up` only for one `CREATE INDEX CONCURRENTLY` or `CREATE UNIQUE INDEX CONCURRENTLY` on an `app` table with a simple unqualified index name. Reserve `DROP INDEX` and `REINDEX` for operator maintenance.
+
 For each database command keep `images/S/C/migration/` with the separate static Linux amd64 migrator, manifest, ordered SQL and verification query. The manifest binds the target, revision, application index, executable, SQL, query, required roles and optional River module, line and migrations. Compare the package with the scan subject and the manifest digest recorded by both the image and the smoke run. The [probe](../../deploy/README.md#data-commands) runs these exact inputs against a fresh database. Expansion of a populated database needs its own evidence.
 
 Before rollout compare every command sharing the database against the same owner profile. Authenticate the manifest digest and executable independently. Reject stale inputs. Serialize rollout per database. In the verified read-only migration directory use the operator-provided migration login.

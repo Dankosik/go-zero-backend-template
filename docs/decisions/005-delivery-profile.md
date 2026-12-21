@@ -14,7 +14,7 @@ A queue isolates worker capacity. Every maintenance leader in a schema must hand
 
 Run local jobs and publication in separate commands. Each command registers the other queue's retained argument types for maintenance and fetches only its own queue. This lets PostgreSQL scheduling and rescue start during a broker outage. Rebuild and replace every eligible leader before enabling new writers. See [how Orders adds a job kind](../architecture/messaging/jobs.md#add-a-job-kind).
 
-Keep the [startup check](../../internal/platform/jobs/README.md#leader-policy-and-rollout) for every retained River row. The [worker grants](../../dev/templates/river.sql) allow a retry of even an aged completed row before cleanup. A narrower publication repair command cannot enforce that boundary for other clients. Reconsider an exemption only when replay and restore cannot return unsupported work to an active leader.
+Keep the [startup check](../../internal/platform/jobs/README.md#leader-policy-and-rollout) for every retained River row. The [Orders worker grants](../../tests/adoption/testdata/messaging/services/orders/migrations/00002_river.sql) allow a [retry of even an aged completed row](../../tests/compatibility/messaging/river_test.go) before cleanup. A narrower publication repair command cannot enforce that boundary for other clients. Reconsider an exemption only when replay and restore cannot return unsupported work to an active leader.
 
 For multiple events per decision, [outbox.Routes](../../internal/platform/outbox/routes.go) associates each job with an event ID and immutable binding in the owner's database. The service supplies the allowed routes and validates business invariants. Reject empty routes and missing grants at startup. Verify authorization before every send. [TestPublicationDecisions](../../tests/e2e/publication_test.go) covers a producer and a consuming worker.
 
@@ -24,7 +24,7 @@ The [Inbox subscriber](../../internal/platform/inbox/README.md) checks grants, r
 
 Preserve River's distinction between an interrupted attempt, an explicit job cancellation and a failed attempt while removing worker error details. A worker that loses the commit response checks durable state under a separate bounded deadline. An interruption alone cannot establish that the transaction rolled back.
 
-Six conditions govern release. Retain unresolved obligations, qualify every maintenance leader, prove separate migrator/application/worker grants, verify replicated delivery and durable quarantine, meet River MPL distribution obligations and pass the full [failure matrix](../../tests/README.md). Passing the design review closes the provisional choice only.
+[Six conditions](../../tests/messaging-release.md#six-adr-005-gates) govern release. Retain unresolved obligations, qualify every maintenance leader, prove separate migrator/application/worker grants, verify replicated delivery and durable quarantine, meet River MPL distribution obligations and pass the full [failure matrix](../../tests/messaging-release.md#minimum-failure-matrix). Passing the design review closes the provisional choice only.
 
 The Inbox subscriber pulls one message at a time. A positive server batch ceiling accommodates that request. Keep the [reference deployment](../../deploy/nats/README.md) at one and validate the byte limit separately because the subscriber uses it directly in every pull.
 
