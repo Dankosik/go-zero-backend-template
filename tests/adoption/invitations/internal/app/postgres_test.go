@@ -27,19 +27,19 @@ type invitationTrace struct {
 
 func (tr *invitationTrace) TraceQueryStart(ctx context.Context, c *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
 	switch {
-	case strings.HasPrefix(q.SQL, "INSERT INTO app.invitation"):
+	case strings.HasPrefix(q.SQL, "INSERT INTO app.invitations"):
 		tr.insert, _ = ctx.Deadline()
 		tr.pid = c.PgConn().PID()
 	case q.SQL == "commit":
 		tr.commit, _ = ctx.Deadline()
-	case strings.HasPrefix(q.SQL, "SELECT id, email FROM app.invitation"):
+	case strings.HasPrefix(q.SQL, "SELECT i.id, i.email"):
 		tr.read, _ = ctx.Deadline()
 	}
 	return ctx
 }
 
 func (tr *invitationTrace) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryEndData) {
-	if tr.expireInsert && q.CommandTag.Insert() {
+	if tr.expireInsert && !tr.insert.IsZero() && q.CommandTag.Insert() {
 		<-ctx.Done()
 	}
 }
@@ -67,10 +67,10 @@ func TestInvitationsDatabase(t *testing.T) {
 	if !inv.Ready(ctx) {
 		t.Fatal("application login not ready")
 	}
-	actor := svc.Actor{PrincipalID: "writer", TenantID: "budgets"}
+	actor := svc.Actor{TenantID: "10000000-0000-4000-8000-000000000001", PrincipalID: "20000000-0000-4000-8000-000000000001"}
 	const email = "guest@example.test"
 	var initial int
-	if err := base.QueryRow(ctx, "SELECT count(*) FROM app.invitation").Scan(&initial); err != nil {
+	if err := base.QueryRow(ctx, "SELECT count(*) FROM app.invitations").Scan(&initial); err != nil {
 		t.Fatal("observer failed")
 	}
 	create := handler.CreateInvitationHandler(&svc.ServiceContext{
@@ -91,7 +91,7 @@ func TestInvitationsDatabase(t *testing.T) {
 		}
 		var count int
 		if !strings.Contains(out.Body.String(), `"code":"timeout"`) || out.Header().Get("Location") != "" || !trace.commit.IsZero() ||
-			base.QueryRow(ctx, "SELECT count(*) FROM app.invitation").Scan(&count) != nil || count != initial {
+			base.QueryRow(ctx, "SELECT count(*) FROM app.invitations").Scan(&count) != nil || count != initial {
 			t.Fatal("pre-commit timeout disclosed a result, attempted commit or changed persisted rows")
 		}
 	}

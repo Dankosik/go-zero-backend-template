@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/identity"
 	"example.com/backend/internal/platform/identity/identitytest"
 	"example.com/backend/internal/platform/postgres"
@@ -80,8 +79,12 @@ func (site *invitationSite) mount(t *testing.T, pool *pgxpool.Pool, team string)
 	if err != nil {
 		t.Fatal(err)
 	}
+	inv := svc.Invitations{DB: pool}
+	if err := inv.CheckStartup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	ready := func(ctx context.Context) bool {
-		return trust.Ready(ctx) == nil && svc.CheckMembership(ctx, pool) == nil && svc.CheckInvitations(ctx, pool) == nil && idempotency.CheckReplay(ctx, pool) == nil
+		return trust.Ready(ctx) == nil && inv.Ready(ctx)
 	}
 	api.Server = mountInvitations(t, service, ready, &api.reads)
 	return api
@@ -230,79 +233,26 @@ func checkAccessLog(t *testing.T, signals string, want []accessOutcome) {
 
 func (api *replica) create(ctx context.Context, actor svc.Actor, key, email string) (types.Created, error) {
 	api.attempts.Add(1)
-	scope := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: string(svc.CreateInvitation), Key: key}
-	saved, err := idempotency.Lookup(ctx, api.pool, scope, invitationtest.DeferComparison)
-	if err == nil {
-		return replay(ctx, api.pool, actor, saved, email)
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return types.Created{}, svc.ErrDependencyUnavailable
-	}
-	api.checks.Add(1)
-	if api.checkQuota != nil {
-		if failed := api.checkQuota(ctx); failed != nil {
-			saved, err := idempotency.Lookup(ctx, api.pool, scope, invitationtest.DeferComparison)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return types.Created{}, failed
+	inv := svc.Invitations{DB: api.pool,
+		CheckQuota: func(ctx context.Context, _ string) error {
+			api.checks.Add(1)
+			if api.checkQuota != nil {
+				return api.checkQuota(ctx)
 			}
-			if err != nil {
-				return types.Created{}, svc.ErrDependencyUnavailable
+			return nil
+		},
+		AfterCreate: func(context.Context, pgx.Tx, string) error {
+			if api.beforeCommit != nil {
+				api.beforeCommit()
 			}
-			return replay(ctx, api.pool, actor, saved, email)
-		}
+			return nil
+		},
 	}
-	tx, err := api.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-	if err != nil {
-		return types.Created{}, svc.ErrDependencyUnavailable
-	}
-	defer func() { _ = postgres.Rollback(ctx, tx) }()
-	saved, inserted, err := invitationtest.SaveTx(ctx, tx, scope, email)
-	if err != nil {
-		return types.Created{}, err
-	}
-	if !inserted {
-		return replay(ctx, tx, actor, saved, email)
-	}
-	if api.beforeCommit != nil {
-		api.beforeCommit()
-	}
-	if err := postgres.Commit(ctx, tx); err != nil {
-		return types.Created{}, err
-	}
-	if api.afterCommit != nil {
+	result, err := inv.Create(ctx, actor, key, email)
+	if err == nil && api.afterCommit != nil {
 		api.afterCommit(ctx)
 	}
-	return result(saved)
-}
-
-func result(saved idempotency.Receipt) (types.Created, error) {
-	var created types.Created
-	if saved.ResponseVersion != 1 || saved.HTTPStatus != 201 || json.Unmarshal(saved.Response, &created) != nil {
-		return types.Created{}, idempotency.ErrUnresolved
-	}
-	id, err := uuid.Parse(created.ID)
-	if err != nil || id == uuid.Nil || created.ID != id.String() {
-		return types.Created{}, idempotency.ErrUnresolved
-	}
-	return created, nil
-}
-
-func replay(ctx context.Context, db idempotency.RowQuerier, actor svc.Actor, saved idempotency.Receipt, email string) (types.Created, error) {
-	created, err := result(saved)
-	if err != nil {
-		return types.Created{}, err
-	}
-	if err := svc.AuthorizeReplay(ctx, db, actor, created.ID); err != nil {
-		return types.Created{}, err
-	}
-	var original string
-	if saved.ComparisonVersion != 1 || json.Unmarshal(saved.Intent, &original) != nil || original == "" {
-		return types.Created{}, idempotency.ErrUnresolved
-	}
-	if original != email {
-		return types.Created{}, idempotency.ErrMismatch
-	}
-	return created, nil
+	return result, err
 }
 
 func pending(t *testing.T, api *replica, r *http.Request) func(int, string) reply {

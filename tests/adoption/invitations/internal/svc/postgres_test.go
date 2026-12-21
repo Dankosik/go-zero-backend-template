@@ -44,7 +44,7 @@ func TestCreateRequiresCommitAndResponseTimeBeforeAcquire(t *testing.T) {
 	}
 	defer pool.Close()
 	invitations := svc.Invitations{DB: pool}
-	actor := svc.Actor{TenantID: "one", PrincipalID: "alex"}
+	actor := svc.Actor{TenantID: "10000000-0000-4000-8000-000000000001", PrincipalID: "20000000-0000-4000-8000-000000000001"}
 	short, cancel := context.WithTimeout(t.Context(), 590*time.Millisecond)
 	defer cancel()
 	got, err := invitations.Create(short, actor, "30000000-0000-4000-8000-000000000001", "alex@example.test")
