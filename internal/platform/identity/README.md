@@ -1,6 +1,6 @@
 # Application sign-in and API authentication
 
-[Catalog](../README.md) · [Authentication tests](../../../tests/authentication/) · [Browser confirmation](../../../examples/browser-confirm/README.md) · [Copy into Booking](../../../examples/booking/README.md)
+[Catalog](../README.md) · [Delegation](../delegation/README.md) · [Authentication tests](../../../tests/authentication/) · [Browser confirmation](../../../examples/browser-confirm/README.md) · [Copy into Booking](../../../examples/booking/README.md)
 
 Choose one credential per server. A browser signs in through Keycloak and sends a session cookie to its own application. An independent API takes a Bearer access token for that resource. [Booking](../../../examples/booking/booking.go) mounts the same operation on separate servers to demonstrate both.
 
@@ -50,7 +50,7 @@ The package derives the `auth`, `token`, `certs`, `revoke` and `logout` endpoint
 
 | Server | Wiring and readiness |
 | --- | --- |
-| [Bearer API](bearer/bearer.go) | Build `identity.Bearer(trust, profile, scope)` with the exact `ClientID`, one resource `Audience` and one required scope. For [protected HTTPS](../../../examples/invitations/internal/app/server.go) pass it once to `web.NewProtectedWithMiddleware` with `trust.Ready` adapted to a boolean. For a route-owned example use `server.Use` before registering operations. Read `identity.Caller(ctx)`. Authentication alone needs no PostgreSQL, client secret or session key. |
+| [Bearer API](bearer/bearer.go) | Build `identity.Bearer(trust, profile, scope)` with the exact `ClientID`, one resource `Audience` and one required scope. For [protected HTTPS](../../../examples/invitations/internal/app/server.go) pass it once to `web.NewProtectedWithMiddleware` with `trust.Ready` adapted to a boolean. For a route-owned example use `server.Use` before registering operations. Read `identity.Caller(ctx)`. Authentication alone needs no PostgreSQL, client secret or session key. Pair with [`delegation`](../delegation/README.md) when calling another unary RPC service on behalf of that user via RFC 8693 token exchange (`identity.NewExchanger` and `trust.DelegatedAccess`). |
 | [Browser application](browser/server.go) | Pass `browser.Config`, trust, a shared PostgreSQL pool and a product account resolver to `browser.New`. Call `Register(server)` before mounting generated operations. Read `browser.AccountID(ctx)`. Call `browser.Ready(ctx, pool)` alongside product table checks in readiness without calling the issuer so local logout stays routable during issuer outages. |
 
 Both profiles protect business handlers before body decoding and exempt exact GET probes `/livez` and `/readyz`. Reject a missing caller. Resolve accounts by exact issuer and subject. Browser confirmation requires an existing employee link. Booking permits registration only during login. The [browser middleware](browser/routes.go) checks the current mapping against the stored UUID on subsequent requests. The operation must still check current tenant, action and resource permissions, including before replay. A user token alone cannot authenticate a service peer.
@@ -71,6 +71,7 @@ Verify actual login and refresh responses against the [access token profile](bea
 | Profile | Additional requirements |
 | --- | --- |
 | Access · `at+jwt` | Resource audience, subject, `jti`, client ID and required scope. Match the ID token's issuer, subject and any supplied session ID on login. |
+| Delegated · `at+jwt` | Target service audience, subject, `jti`, nonempty `sid`, exact `azp == client_id` matching the authenticated mTLS peer's bound Keycloak client, and scopes never widened beyond the incoming user token. |
 | ID · `JWT` | Client audience, subject, `sid`, original nonce on login and `at_hash` when supplied. Validate any renewed ID token against the same identity and session, including the nonce if present. |
 | Logout · `logout+jwt` | Client audience, `jti`, `sid`, back-channel logout event, no nonce and consistent subject if supplied. |
 

@@ -43,7 +43,8 @@ and reconcile reservations and permissions before reopening writes.
 Both servers check the read projection for readiness. The API checks the
 privilege to lock staff membership. It can recover an existing booking
 without INSERT. Verify the INSERT grant separately before enabling new
-reservations.
+reservations. When HTTP entry and reservation ownership live in separate
+services, see [Booking RPC](rpc/README.md).
 
 ## Copy the example
 
