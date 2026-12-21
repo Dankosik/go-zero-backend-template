@@ -40,8 +40,9 @@ func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpoo
 	if err != nil {
 		return nil, err
 	}
-	server, err := web.New("booking", c, func(ctx context.Context) bool {
-		return pool.Ping(ctx) == nil
+	server, err := web.NewNoStore("booking", c, func(ctx context.Context) bool {
+		_, err := pool.Exec(ctx, reservationProjection)
+		return err == nil
 	})
 	if err != nil {
 		return nil, err
@@ -65,8 +66,12 @@ func NewAPI(c local.Config, profile identity.Profile, scope string, trust *ident
 	if err != nil {
 		return nil, err
 	}
-	server, err := web.New("booking-api", c, func(ctx context.Context) bool {
-		return trust.Ready(ctx) == nil && pool.Ping(ctx) == nil
+	server, err := web.NewNoStore("booking-api", c, func(ctx context.Context) bool {
+		if trust.Ready(ctx) != nil {
+			return false
+		}
+		_, err := pool.Exec(ctx, reservationProjection+" FOR UPDATE OF m")
+		return err == nil
 	})
 	if err != nil {
 		return nil, err
@@ -82,3 +87,8 @@ func NewAPI(c local.Config, profile identity.Profile, scope string, trust *ident
 	}})
 	return server.Routes, nil
 }
+
+const reservationProjection = `SELECT c.account_id, c.issuer, c.subject,
+	m.customer_id, m.office, m.rooms, m.manages,
+	r.reservation_id, r.customer_id, r.office, r.room, r.request_key
+	FROM customers c CROSS JOIN office_staff m CROSS JOIN reservations r LIMIT 0`
