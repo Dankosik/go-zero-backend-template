@@ -42,15 +42,15 @@ The local application image and migration package are disposable. These checks c
 
 On macOS arm64 with Go 1.27.5 and Docker 29.8.2, the host compiled the data test with `go test -c -tags=data`. Running that binary from `tests/integration` let the host deny the product's Go, Git and Python processes read access to both template checkouts. Negative reads of both module files failed. The product used `GOWORK=off`, `GOPROXY=off`, cached dependencies and no replacements. The Docker build received the product binary and Dockerfile. PostgreSQL 18.7 used an isolated volume and SCRAM over TLS.
 
-The selection `^TestInvitations$` passed all 24 named cases including parents. The API used the [one-slot configuration](adoption/invitations/testdata/fixture/invitations.yaml) with export disabled. The Linux amd64 migration job ran under emulation. These SHA-256 identities apply only to that rehearsal at source `3b2d6cc`, independent revision `a337a8cfb85dda887557857e1c93fc8faab6aeb9`.
+The selection `^TestInvitations$` passed all 24 named cases including parents. The API used the [one-slot configuration](adoption/invitations/testdata/fixture/invitations.yaml) with export disabled. The Linux amd64 migration job ran under emulation. These SHA-256 identities apply only to that rehearsal at source `f64b8a3`, independent revision `83a84b409190349b3e0090f40defc4b031abe6bb`.
 
 | Input | SHA-256 |
 | --- | --- |
 | Linux arm64 API | `229be374e0c41bf002aedaf57c19d190e627ff082b82b4bc63d2d9ae85eb2453` |
-| API image manifest | `44587692847001e9cce340be960e6254a192874bc28f48c53e7de0a07c16a66b` |
+| API image manifest | `6082c475988b6ed693285354ef8c30464fa11e1bc961e0cd77de3edc53de1e18` |
 | Settings | `60491c4eba5917a810c9141179456ba8a25d6b96a74809de2b25bdf2680f5021` |
 | Linux amd64 migrator | `5c8e60dac0b70fb17e6b01f620ae6b300ead4ad8162cccb2203c0ff45565c2db` |
-| Migration manifest | `53cae8ca3eea1b584d7df3bb6019745ef491a0b8350172cf716fd72254e732d8` |
+| Migration manifest | `e74c9a4501c499010f1c760037e483d420312846b22625a1279155175c57ec78` |
 
 ## From provisioning to HTTP
 
