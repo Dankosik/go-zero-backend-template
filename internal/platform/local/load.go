@@ -14,27 +14,35 @@ import (
 )
 
 func Load(file string, config any) error {
+	data, err := ReadYAML(file, config)
+	if err != nil {
+		return err
+	}
+	return conf.LoadFromYamlBytes(data, config)
+}
+
+func ReadYAML(file string, config any) ([]byte, error) {
 	ext := strings.ToLower(filepath.Ext(file))
 	if ext != ".yaml" && ext != ".yml" {
-		return errors.New("expected a .yaml or .yml configuration")
+		return nil, errors.New("expected a .yaml or .yml configuration")
 	}
 	if info, err := os.Stat(file); err != nil || !info.Mode().IsRegular() {
-		return errors.New("expected a regular configuration file")
+		return nil, errors.New("expected a regular configuration file")
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.SetStrict(true)
 	var fields map[any]any
 	if err := dec.Decode(&fields); err != nil || fields == nil || dec.Decode(new(any)) != io.EOF {
-		return errors.New("expected one YAML mapping with unique keys")
+		return nil, errors.New("expected one YAML mapping with unique keys")
 	}
 	if !validKeys(reflect.TypeOf(config), fields) {
-		return errors.New("unknown or ambiguous configuration field")
+		return nil, errors.New("unknown or ambiguous configuration field")
 	}
-	return conf.LoadFromYamlBytes(data, config)
+	return data, nil
 }
 
 func validKeys(t reflect.Type, value any) bool {

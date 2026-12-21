@@ -15,10 +15,10 @@ import (
 
 type Config struct {
 	local.Config
-	Postgres        *postgres.Config `json:",optional"`
-	Cache           *redis.Config    `json:",optional"`
-	TrustedClock    bool             `json:",optional"`
-	ImmutableSource bool             `json:",optional"`
+	Postgres        *postgres.Config
+	Cache           *redis.Config
+	TrustedClock    bool
+	ImmutableSource bool
 }
 
 type ServiceContext struct {
