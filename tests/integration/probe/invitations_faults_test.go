@@ -161,6 +161,9 @@ func TestInvitationsMarkers(t *testing.T) {
 		CREATE FUNCTION app.raise_signal() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
 			IF NEW.email = 'timeout@example.test' THEN
+				IF current_setting('lock_timeout') <> '650ms' OR current_setting('statement_timeout') <> '750ms' THEN
+					RAISE EXCEPTION 'missing transaction timeouts';
+				END IF;
 				RAISE EXCEPTION 'fixture canceled statement' USING ERRCODE='57014';
 			END IF;
 			PERFORM nextval('app.signal_count');

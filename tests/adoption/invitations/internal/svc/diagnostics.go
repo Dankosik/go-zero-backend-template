@@ -67,7 +67,7 @@ func commandResult(ctx context.Context, err error) (error, string) {
 
 func (inv Invitations) classifyAndObserve(ctx context.Context, phase string, start time.Time, err error) error {
 	result, cause := commandResult(ctx, err)
-	inv.observe(ctx, phase, start, result, cause)
+	inv.observe(ctx, phase, time.Since(start), result, cause)
 	return result
 }
 
@@ -91,9 +91,9 @@ func outcome(err error) string {
 	return "failed"
 }
 
-func (inv Invitations) observe(ctx context.Context, phase string, start time.Time, result error, cause string) {
+func (inv Invitations) observe(ctx context.Context, phase string, elapsed time.Duration, result error, cause string) {
 	stat := inv.DB.Stat()
-	logx.WithContext(ctx).WithDuration(time.Since(start)).Infow("invitations postgres",
+	logx.WithContext(ctx).WithDuration(elapsed).Infow("invitations postgres",
 		logx.Field("phase", phase), logx.Field("outcome", outcome(result)), logx.Field("cause", cause),
 		logx.Field("acquired", stat.AcquiredConns()), logx.Field("idle", stat.IdleConns()),
 		logx.Field("constructing", stat.ConstructingConns()), logx.Field("max", stat.MaxConns()),

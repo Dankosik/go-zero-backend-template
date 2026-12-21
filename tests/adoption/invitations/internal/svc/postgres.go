@@ -75,7 +75,7 @@ func (inv Invitations) acquire(ctx context.Context) (*pgxpool.Conn, error) {
 		return nil, inv.classifyAndObserve(ctx, "acquire", start, err)
 	}
 	_, cause := classify(err)
-	inv.observe(ctx, "acquire", start, ErrDependencyUnavailable, cause)
+	inv.observe(ctx, "acquire", time.Since(start), ErrDependencyUnavailable, cause)
 	return nil, ErrDependencyUnavailable
 }
 
@@ -94,27 +94,28 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 	}
 	phase, start := "begin", time.Now()
 	var cause string
-	var cleanup error
-	var rollbackStart time.Time
+	var tx pgx.Tx
 	defer func() {
+		finished := time.Now()
+		var cleanup error
+		if tx != nil {
+			cleanup = postgres.Rollback(parent, tx)
+		}
+		rollbackTime := time.Since(finished)
+		conn.Release()
 		if cause != "" {
-			inv.observe(parent, phase, start, err, cause)
+			inv.observe(parent, phase, finished.Sub(start), err, cause)
 		}
 		if cleanup != nil && !errors.Is(cleanup, pgx.ErrTxClosed) {
 			_, reason := classify(cleanup)
-			inv.observe(parent, "rollback", rollbackStart, cleanup, reason)
+			inv.observe(parent, "rollback", rollbackTime, cleanup, reason)
 		}
 	}()
-	defer conn.Release()
-	tx, err := conn.BeginTx(work, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	tx, err = conn.BeginTx(work, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		err, cause = commandResult(work, err)
 		return types.Created{}, err
 	}
-	defer func() {
-		rollbackStart = time.Now()
-		cleanup = postgres.Rollback(parent, tx)
-	}()
 
 	id := uuid.NewString()
 	phase, start = "write", time.Now()

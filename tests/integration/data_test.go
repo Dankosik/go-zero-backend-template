@@ -237,6 +237,18 @@ func result(t *testing.T, id, name string) {
 			t.Fatalf("missing required isolated case %s/%s", name, sub)
 		}
 	}
+	if name == "TestInvitationsDatabase" {
+		invitationDiagnostic(t, string(logs), "acquire", "timeout", "deadline")
+		for _, event := range []invitationEvent{
+			invitationDiagnostic(t, string(logs), "before_commit", "timeout", "deadline"),
+			invitationDiagnostic(t, string(logs), "commit", "ok", "none"),
+			invitationDiagnostic(t, string(logs), "read", "ok", "none"),
+		} {
+			if event.Acquired != 0 {
+				t.Fatalf("still holding a connection while logging %s", event.Phase)
+			}
+		}
+	}
 	if name == "TestOffline" {
 		reports := regexp.MustCompile(`display load many=(true|false) sent=\d+ ok=\d+ shed=\d+ sql=\d+ elapsed_ms=\d+ p95_ms=\d+ p99_ms=\d+`).FindAllString(string(logs), -1)
 		if len(reports) != 2 {
