@@ -1,0 +1,423 @@
+package delegation_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"example.com/backend/internal/platform/delegation"
+	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/runtime"
+
+	"github.com/MicahParks/jwkset"
+	"github.com/golang-jwt/jwt/v5"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	health "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+)
+
+func TestNewServerAndExchangerValidation(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	trust, err := identity.NewTrust(identity.Config{
+		Issuer: srv.URL + "/realms/test", Roots: roots,
+		RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second, MaxBytes: 4096,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer trust.Close()
+
+	if _, ok := delegation.Caller(t.Context()); ok {
+		t.Fatal("empty context reported verified caller")
+	}
+	var zeroServer delegation.Server
+	if zeroServer.AllowedPeers() != nil {
+		t.Fatal("zero server returned peers")
+	}
+	if _, err := zeroServer.UnaryServerInterceptor()(t.Context(), nil, &grpc.UnaryServerInfo{FullMethod: "/svc/Op"}, func(context.Context, any) (any, error) {
+		return nil, nil
+	}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("zero server interceptor = %v, want PermissionDenied", err)
+	}
+
+	var zeroEx delegation.Exchanger
+	if _, err := zeroEx.Exchange(t.Context(), "invitations", "invitations.get"); !errors.Is(err, identity.ErrUnavailable) {
+		t.Fatalf("zero exchanger = %v, want ErrUnavailable", err)
+	}
+
+	for name, cfg := range map[string]delegation.ServerConfig{
+		"empty_peers":   {},
+		"wildcard_peer": {Peers: map[string]delegation.PeerPolicy{"*.test": {Methods: map[string]delegation.Grant{health.Health_Check_FullMethodName: delegation.ServiceOnly}}}},
+		"empty_methods": {Peers: map[string]delegation.PeerPolicy{"portal.test": {}}},
+		"bad_method":    {Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{"relative": delegation.ServiceOnly}}}},
+		"bad_grant":     {Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{health.Health_Check_FullMethodName: delegation.Grant(99)}}}},
+		"missing_aud":   {Peers: map[string]delegation.PeerPolicy{"portal.test": {ClientID: "portal-api", Methods: map[string]delegation.Grant{"/svc/Write": delegation.RequiresUser}}}},
+		"missing_cid":   {Audience: "invitations-rpc", Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{"/svc/Write": delegation.RequiresUser}}}},
+		"dup_client_id": {Audience: "invitations-rpc", Peers: map[string]delegation.PeerPolicy{
+			"a.test": {ClientID: "shared", Methods: map[string]delegation.Grant{"/svc/Write": delegation.RequiresUser}},
+			"b.test": {ClientID: "shared", Methods: map[string]delegation.Grant{"/svc/Write": delegation.RequiresUser}},
+		}},
+	} {
+		t.Run("server/"+name, func(t *testing.T) {
+			if _, err := delegation.NewServer(trust, cfg); err == nil {
+				t.Fatalf("accepted invalid ServerConfig %s", name)
+			}
+		})
+	}
+	if _, err := delegation.NewServer(nil, delegation.ServerConfig{
+		Audience: "invitations-rpc",
+		Peers:    map[string]delegation.PeerPolicy{"portal.test": {ClientID: "portal-api", Methods: map[string]delegation.Grant{"/svc/Write": delegation.RequiresUser}}},
+	}); err == nil {
+		t.Fatal("accepted RequiresUser without trust source")
+	}
+
+	serviceOnly, err := delegation.NewServer(nil, delegation.ServerConfig{
+		Peers: map[string]delegation.PeerPolicy{
+			"probe.test": {Methods: map[string]delegation.Grant{health.Health_Check_FullMethodName: delegation.ServiceOnly}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ServiceOnly without trust failed: %v", err)
+	}
+	peers := serviceOnly.AllowedPeers()
+	peers[0] = "mutated.test"
+	if got := serviceOnly.AllowedPeers(); len(got) != 1 || got[0] != "probe.test" {
+		t.Fatalf("AllowedPeers aliased internal slice: %v", got)
+	}
+
+	for name, cfg := range map[string]delegation.ExchangerConfig{
+		"empty_targets": {ClientID: "portal-api", ClientSecret: "s", Timeout: time.Second, MaxBytes: 4096},
+		"blank_name":    {ClientID: "portal-api", ClientSecret: "s", Timeout: time.Second, MaxBytes: 4096, Targets: map[string]delegation.Target{" ": {Audience: "inv"}}},
+		"empty_aud":     {ClientID: "portal-api", ClientSecret: "s", Timeout: time.Second, MaxBytes: 4096, Targets: map[string]delegation.Target{"inv": {}}},
+		"bad_aud_scope": {ClientID: "portal-api", ClientSecret: "s", Timeout: time.Second, MaxBytes: 4096, Targets: map[string]delegation.Target{"inv": {Audience: "inv", AudienceScope: "a b"}}},
+	} {
+		t.Run("exchanger/"+name, func(t *testing.T) {
+			if _, err := delegation.NewExchanger(trust, cfg); err == nil {
+				t.Fatalf("accepted invalid ExchangerConfig %s", name)
+			}
+		})
+	}
+	ex, err := delegation.NewExchanger(trust, delegation.ExchangerConfig{
+		ClientID: "portal-api", ClientSecret: "s", Timeout: time.Second, MaxBytes: 4096,
+		Targets: map[string]delegation.Target{"inv": {Audience: "invitations-rpc"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ex.Exchange(t.Context(), "unknown", "invitations.get"); !errors.Is(err, identity.ErrExchangeDenied) {
+		t.Fatalf("unknown target = %v, want ErrExchangeDenied", err)
+	}
+}
+
+func writeTestPKI(t *testing.T, dir string, clients ...string) {
+	t.Helper()
+	now := time.Now()
+	write := func(name, kind string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	caPub, caKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, caPub, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("ca.pem", "CERTIFICATE", caDER)
+
+	all := append([]string{"server"}, clients...)
+	for i, name := range all {
+		pub, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf := &x509.Certificate{
+			SerialNumber: big.NewInt(int64(i) + 2), NotBefore: ca.NotBefore, NotAfter: ca.NotAfter,
+			KeyUsage: x509.KeyUsageDigitalSignature,
+		}
+		if name == "server" {
+			leaf.DNSNames = []string{"server.test"}
+			leaf.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+		} else {
+			leaf.DNSNames = []string{name}
+			leaf.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+		}
+		raw, err := x509.CreateCertificate(rand.Reader, leaf, ca, pub, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(name+".pem", "CERTIFICATE", raw)
+		der, err := x509.MarshalPKCS8PrivateKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(name+".key", "PRIVATE KEY", der)
+	}
+}
+
+func TestDelegationEndToEndOverMTLS(t *testing.T) {
+	if addr := os.Getenv("TEST_DELEG_ADDR"); addr != "" {
+		dir := os.Getenv("TEST_DELEG_DIR")
+		issuerURL := os.Getenv("TEST_DELEG_ISSUER")
+		caPEM, err := os.ReadFile(filepath.Join(dir, "oidc-ca.pem"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(caPEM) {
+			t.Fatal("bad oidc ca")
+		}
+		trust, err := identity.NewTrust(identity.Config{
+			Issuer: issuerURL, Roots: roots,
+			RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second, MaxBytes: 16 << 10,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer trust.Close()
+
+		guard, err := delegation.NewServer(trust, delegation.ServerConfig{
+			Audience: "target-rpc",
+			Peers: map[string]delegation.PeerPolicy{
+				"portal.test": {
+					ClientID: "portal-api",
+					Methods: map[string]delegation.Grant{
+						health.Health_Check_FullMethodName: delegation.RequiresUser,
+					},
+				},
+				"other.test": {
+					ClientID: "other-api",
+					Methods: map[string]delegation.Grant{
+						health.Health_Check_FullMethodName: delegation.RequiresUser,
+					},
+				},
+				"probe.test": {
+					Methods: map[string]delegation.Grant{
+						health.Health_Check_FullMethodName: delegation.ServiceOnly,
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		files := peer.TLS{
+			CAFile:   filepath.Join(dir, "ca.pem"),
+			CertFile: filepath.Join(dir, "server.pem"),
+			KeyFile:  filepath.Join(dir, "server.key"),
+		}
+		c := local.Server{ListenOn: addr, TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4000}
+		server, err := peer.NewTLSServer("target", c, files, guard.AllowedPeers(), func(*grpc.Server) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Stop()
+		server.AddUnaryInterceptors(guard.UnaryServerInterceptor(), func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
+			if id, _ := peer.Identity(ctx); id == "portal.test" {
+				c, ok := delegation.Caller(ctx)
+				if !ok || c.Peer != "portal.test" || c.Delegator != "portal.test" || c.ClientID != "portal-api" || c.Access.Subject != "user-1" || !c.Access.HasScope("items.write") {
+					return nil, status.Error(codes.Internal, "missing verified delegation")
+				}
+			}
+			return handle(ctx, req)
+		})
+		server.Start()
+		return
+	}
+
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwk, err := jwkset.NewJWKFromKey(&priv.PublicKey, jwkset.JWKOptions{
+		Metadata: jwkset.JWKMetadataOptions{KID: "k1", USE: "sig", ALG: "RS256"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var issuerURL string
+	sign := func(claims jwt.MapClaims) string {
+		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+		tok.Header["typ"] = "at+jwt"
+		tok.Header["kid"] = "k1"
+		raw, err := tok.SignedString(priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	oidcSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/realms/test/protocol/openid-connect/certs":
+			_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{jwk.Marshal()}})
+		case "/realms/test/protocol/openid-connect/token":
+			if err := r.ParseForm(); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			now := time.Now().Unix()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": sign(jwt.MapClaims{
+					"iss": issuerURL, "aud": r.PostForm.Get("audience"),
+					"client_id": "portal-api", "azp": "portal-api",
+					"sub": "user-1", "sid": "sess-1", "jti": "jti-2",
+					"scope": r.PostForm.Get("scope"), "iat": now, "exp": now + 30,
+				}),
+				"token_type":        "Bearer",
+				"issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer oidcSrv.Close()
+	issuerURL = oidcSrv.URL + "/realms/test"
+
+	dir := t.TempDir()
+	writeTestPKI(t, dir, "portal.test", "other.test", "probe.test")
+	if err := os.WriteFile(filepath.Join(dir, "oidc-ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: oidcSrv.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestDelegationEndToEndOverMTLS$")
+	cmd.Env = append(os.Environ(), "TEST_DELEG_ADDR="+addr, "TEST_DELEG_DIR="+dir, "TEST_DELEG_ISSUER="+issuerURL)
+	var logs bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &logs, &logs
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Error(err)
+		}
+		guard := time.AfterFunc(5*time.Second, func() { cmd.Process.Kill() })
+		defer guard.Stop()
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("delegation server failed: %v\n%s", err, logs.String())
+		}
+	})
+
+	roots := x509.NewCertPool()
+	roots.AddCert(oidcSrv.Certificate())
+	trust, err := identity.NewTrust(identity.Config{
+		Issuer: issuerURL, Roots: roots,
+		RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second, MaxBytes: 16 << 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer trust.Close()
+
+	ex, err := delegation.NewExchanger(trust, delegation.ExchangerConfig{
+		ClientID: "portal-api", ClientSecret: "portal-secret", Timeout: time.Second, MaxBytes: 8192,
+		Targets: map[string]delegation.Target{"target": {Audience: "target-rpc"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authMW, err := identity.Bearer(trust, identity.Profile{ClientID: "web", Audience: "portal-api"}, "items.read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	subjectTok := sign(jwt.MapClaims{
+		"iss": issuerURL, "aud": "portal-api", "client_id": "web", "azp": "web",
+		"sub": "user-1", "sid": "sess-1", "jti": "jti-1",
+		"scope": "items.read items.write", "iat": now - 5, "exp": now + 120,
+	})
+	var authedCtx context.Context
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/items", nil)
+	req.Header.Set("Authorization", "Bearer "+subjectTok)
+	w := httptest.NewRecorder()
+	authMW(func(w http.ResponseWriter, r *http.Request) {
+		authedCtx = r.Context()
+		w.WriteHeader(http.StatusOK)
+	})(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("bearer auth HTTP %d", w.Code)
+	}
+
+	creds, err := ex.Exchange(authedCtx, "target", "items.write")
+	if err != nil {
+		t.Fatalf("exchange failed: %v", err)
+	}
+	if strings.Contains(fmt.Sprintf("%v %+v %#v", creds, creds, creds), "eyJ") {
+		t.Fatal("Credentials leaked JWT in formatting")
+	}
+
+	dial := func(role string) *grpc.ClientConn {
+		t.Helper()
+		clientCfg := local.Server{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 6000}
+		files := peer.TLS{CAFile: filepath.Join(dir, "ca.pem"), CertFile: filepath.Join(dir, role+".pem"), KeyFile: filepath.Join(dir, role+".key")}
+		conn, err := peer.ConnectTLS(clientCfg, local.Peer{Target: addr, TimeoutMillis: 3000}, files, "server.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+
+	probeClient := health.NewHealthClient(dial("probe.test"))
+	if resp, err := probeClient.Check(t.Context(), &health.HealthCheckRequest{}, grpc.WaitForReady(true)); err != nil || resp.GetStatus() != health.HealthCheckResponse_SERVING {
+		t.Fatalf("ServiceOnly probe failed: %v, %v", resp, err)
+	}
+	if _, err := probeClient.Check(t.Context(), &health.HealthCheckRequest{}, grpc.PerRPCCredentials(creds)); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("ServiceOnly accepted delegation credentials: %v", err)
+	}
+
+	portalClient := health.NewHealthClient(dial("portal.test"))
+	if resp, err := portalClient.Check(t.Context(), &health.HealthCheckRequest{}, grpc.PerRPCCredentials(creds)); err != nil || resp.GetStatus() != health.HealthCheckResponse_SERVING {
+		t.Fatalf("delegated portal call failed: %v, %v", resp, err)
+	}
+	if _, err := portalClient.Check(t.Context(), &health.HealthCheckRequest{}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("missing user token returned %v, want PermissionDenied", err)
+	}
+	rawFwd := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+subjectTok))
+	if _, err := portalClient.Check(rawFwd, &health.HealthCheckRequest{}); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("forwarded subject token returned %v, want Unauthenticated", err)
+	}
+
+	otherClient := health.NewHealthClient(dial("other.test"))
+	if _, err := otherClient.Check(t.Context(), &health.HealthCheckRequest{}, grpc.PerRPCCredentials(creds)); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("mismatched peer replaying portal credentials returned %v, want Unauthenticated", err)
+	}
+}

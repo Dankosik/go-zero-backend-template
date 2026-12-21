@@ -118,12 +118,13 @@ func (p *Provider) RetireSigningKey(t testing.TB) {
 	p.key.Store(&signingKey{private: private, public: jwk.Marshal()})
 }
 
-func (p *Provider) Now() time.Time          { return time.Unix(0, p.clock.Load()) }
-func (p *Provider) Advance(d time.Duration) { p.clock.Add(int64(d)) }
-func (p *Provider) Down(down bool)          { p.down.Store(down) }
-func (p *Provider) Exchanges() int          { return int(p.exchanges.Load()) }
-func (p *Provider) Refreshes() int          { return int(p.refreshes.Load()) }
-func (p *Provider) Revocations() int        { return int(p.revocations.Load()) }
+func (p *Provider) Certificate() *x509.Certificate { return p.server.Certificate() }
+func (p *Provider) Now() time.Time                 { return time.Unix(0, p.clock.Load()) }
+func (p *Provider) Advance(d time.Duration)        { p.clock.Add(int64(d)) }
+func (p *Provider) Down(down bool)                 { p.down.Store(down) }
+func (p *Provider) Exchanges() int                 { return int(p.exchanges.Load()) }
+func (p *Provider) Refreshes() int                 { return int(p.refreshes.Load()) }
+func (p *Provider) Revocations() int               { return int(p.revocations.Load()) }
 
 func (p *Provider) Refresh(handler http.HandlerFunc) {
 	p.mu.Lock()
