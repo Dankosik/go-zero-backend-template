@@ -84,9 +84,9 @@ func sanitizedTraceRequest(method string, route *url.URL, r *http.Request) *http
 
 type Server struct {
 	Routes   *rest.Server
-	NoStore  bool
 	config   local.Server
 	identity *tls.Certificate
+	noStore  bool
 }
 
 type TLS struct {
@@ -106,6 +106,15 @@ func New(name string, c local.Config, ready func(context.Context) bool) (*Server
 		return nil, err
 	}
 	return newServer(rest.RestConf{ServiceConf: c.Service(name)}, c.Server(), nil, nil, ready)
+}
+
+func NewNoStore(name string, c local.Config, ready func(context.Context) bool) (*Server, error) {
+	s, err := New(name, c, ready)
+	if err != nil {
+		return nil, err
+	}
+	s.noStore = true
+	return s, nil
 }
 
 func NewProtected(ctx context.Context, name string, c local.Server, files TLS, verifier Verifier, ready func(context.Context) bool) (*Server, error) {
@@ -148,7 +157,7 @@ func NewProtected(ctx context.Context, name string, c local.Server, files TLS, v
 
 func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, verifier *Verifier, ready func(context.Context) bool) (*Server, error) {
 	address := netip.MustParseAddrPort(c.ListenOn)
-	s := &Server{config: c, identity: identity, NoStore: verifier != nil}
+	s := &Server{config: c, identity: identity, noStore: verifier != nil}
 	admission := s.admit(verifier)
 	onMiss := s.observe
 	if verifier != nil {
@@ -330,7 +339,7 @@ func (s *Server) observe(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		w.Header().Del("Tracestate")
-		rw := &response{ResponseWriter: w, noStore: s.NoStore, unreadBody: r.ProtoMajor == 1 && r.ContentLength != 0}
+		rw := &response{ResponseWriter: w, noStore: s.noStore, unreadBody: r.ProtoMajor == 1 && r.ContentLength != 0}
 		defer func() {
 			panicked := recover() != nil
 			abort := panicked && rw.status != 0

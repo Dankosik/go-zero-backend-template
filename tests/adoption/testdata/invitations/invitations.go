@@ -22,7 +22,7 @@ func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpoo
 	if err != nil {
 		return nil, err
 	}
-	server, err := web.New("invitations", c, func(ctx context.Context) bool {
+	server, err := web.NewNoStore("invitations", c, func(ctx context.Context) bool {
 		return pool.Ping(ctx) == nil
 	})
 	if err != nil {

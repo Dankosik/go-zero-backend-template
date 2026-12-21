@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -238,6 +239,9 @@ func TestProtectedRoutingFailures(t *testing.T) {
 			challenge = "Bearer"
 		}
 		header := w.Result().Header
+		if got := header.Values("Cache-Control"); !slices.Equal(got, []string{"no-store"}) {
+			t.Errorf("%s %s: got HTTP %d Cache-Control=%q, want no-store", method, path, w.Code, got)
+		}
 		if w.Code != status || header.Get("Allow") != allow || header.Get("WWW-Authenticate") != challenge {
 			t.Errorf("%s %s: got %d Allow=%q challenge=%q, want %d Allow=%q challenge=%q", method, path,
 				w.Code, header.Get("Allow"), header.Get("WWW-Authenticate"), status, allow, challenge)
