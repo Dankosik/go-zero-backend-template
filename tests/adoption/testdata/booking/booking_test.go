@@ -31,15 +31,9 @@ func TestBooking(t *testing.T) {
 	pool := identitytest.Pool(t)
 	const sql = "../../../../internal/platform/identity/browser/"
 	identitytest.Apply(t, pool, sql+"schema.sql", sql+"attempts.sql", "schema.sql")
-	p := identitytest.New(t, "booking-web", "booking-api", "booking.read")
-	trust, err := identity.NewTrust(identity.Config{
-		Issuer: p.Issuer, Roots: p.Roots, Now: p.Now, MaxBytes: 64 << 10,
-		RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second,
-	})
-	check(t, err)
-	t.Cleanup(trust.Close)
+	p, trust := issuer(t)
 	key := make([]byte, 32)
-	_, err = rand.Read(key)
+	_, err := rand.Read(key)
 	check(t, err)
 	cfg := browser.Config{
 		Origin: origin, ClientID: "booking-web", Audience: "booking-api", Scope: "booking.read",
@@ -83,8 +77,12 @@ func TestBooking(t *testing.T) {
 	}
 	_, err = pool.Exec(t.Context(), `WITH other AS (
 		INSERT INTO customers (issuer, subject) VALUES ($1, 'other') RETURNING account_id
-	) INSERT INTO reservations (customer_id)
-		SELECT account_id FROM other UNION ALL SELECT $2::uuid UNION ALL SELECT $2::uuid`, p.Issuer, id)
+	), staff AS (
+		INSERT INTO office_staff (customer_id, office, rooms)
+		VALUES ($2, 'west', '{R1,R2}') RETURNING customer_id
+	) INSERT INTO reservations (customer_id, office, room, request_key)
+		SELECT account_id, 'west', 'R3', gen_random_uuid() FROM other UNION ALL
+		SELECT customer_id, 'west', unnest('{R1,R2}'::text[]), gen_random_uuid() FROM staff`, p.Issuer, id)
 	check(t, err)
 	ownReservation(t, expect(t, site.Serve, get(t, operation, first), 200))
 	ownReservation(t, expect(t, api.Serve, bearer("booking-api"), 200))
@@ -108,6 +106,18 @@ func TestBooking(t *testing.T) {
 		t.Fatal("a new login must rotate the cookie and preserve the customer")
 	}
 	ownReservation(t, expect(t, site.Serve, get(t, operation, again), 200))
+}
+
+func issuer(t *testing.T) (*identitytest.Provider, *identity.Trust) {
+	t.Helper()
+	p := identitytest.New(t, "booking-web", "booking-api", "booking.read")
+	trust, err := identity.NewTrust(identity.Config{
+		Issuer: p.Issuer, Roots: p.Roots, Now: p.Now, MaxBytes: 64 << 10,
+		RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second,
+	})
+	check(t, err)
+	t.Cleanup(trust.Close)
+	return p, trust
 }
 
 func concurrentLogin(t *testing.T, serve http.HandlerFunc, pool *pgxpool.Pool, a, b *http.Request) (*http.Cookie, *http.Cookie) {

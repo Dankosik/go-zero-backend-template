@@ -51,7 +51,10 @@ func TestServerReturnsAndLogsOnlyPublicStatus(t *testing.T) {
 			return private, status.Error(codes.InvalidArgument, private)
 		}},
 		{codes.Unknown, func(context.Context, any) (any, error) { return private, errors.New(private) }},
-		{codes.OK, func(context.Context, any) (any, error) { return private, nil }},
+		{codes.OK, func(ctx context.Context, _ any) (any, error) {
+			ObserveAccess(ctx, private, private)
+			return private, nil
+		}},
 	} {
 		logs.Reset()
 		reply, err := serve(t.Context(), private, info, tc.handle)

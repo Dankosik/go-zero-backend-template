@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"example.com/backend/internal/platform/local"
@@ -89,14 +90,31 @@ func newServer(c local.Server, conf service.ServiceConf, register func(*grpc.Ser
 	return server, nil
 }
 
+type accessKey struct{}
+
+type accessReport struct {
+	fields []logx.LogField
+}
+
+func ObserveAccess(ctx context.Context, callerKind, reason string) {
+	if report, ok := ctx.Value(accessKey{}).(*atomic.Pointer[accessReport]); ok {
+		report.Store(&accessReport{local.AccessFields(callerKind, reason)})
+	}
+}
+
 func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}) grpc.UnaryServerInterceptor {
 	slots := syncx.NewLimit(limit)
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (reply any, err error) {
+		var access atomic.Pointer[accessReport]
 		defer func() {
 			if recover() != nil {
 				reply, err = nil, status.Error(codes.Internal, "internal error")
 			}
-			logx.WithContext(ctx).Infow("rpc", logx.Field("method", info.FullMethod), logx.Field("code", status.Code(err).String()))
+			logger := logx.WithContext(ctx)
+			if report := access.Load(); report != nil {
+				logger = logger.WithFields(report.fields...)
+			}
+			logger.Infow("rpc", logx.Field("method", info.FullMethod), logx.Field("code", status.Code(err).String()))
 		}()
 
 		select {
@@ -117,7 +135,7 @@ func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}) grp
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}
-		reply, err = handle(ctx, req)
+		reply, err = handle(context.WithValue(ctx, accessKey{}, &access), req)
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}

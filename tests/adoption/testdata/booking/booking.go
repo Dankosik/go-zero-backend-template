@@ -73,7 +73,7 @@ func NewAPI(c local.Config, profile identity.Profile, scope string, trust *ident
 	}
 	server.Routes.Use(bearer)
 	resolve := customers(pool)
-	handler.RegisterHandlers(server.Routes, &svc.ServiceContext{Pool: pool, Customer: func(ctx context.Context) (uuid.UUID, error) {
+	handler.RegisterHandlers(server.Routes, &svc.ServiceContext{Pool: pool, MaxBytes: c.MaxBytes, Customer: func(ctx context.Context) (uuid.UUID, error) {
 		caller, ok := identity.Caller(ctx)
 		if !ok {
 			return uuid.Nil, identity.ErrInvalid
