@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package messaging_test
 
@@ -13,11 +13,11 @@ import (
 	"github.com/jackc/pgx/v5"
 	"gopkg.in/yaml.v2"
 
+	orders "example.com/backend/examples/messaging/orders/integration"
 	"example.com/backend/internal/platform/jetstream"
-	"example.com/backend/internal/platform/outbox"
+	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/outbox/repair"
 	"example.com/backend/internal/platform/postgres"
-	orders "example.com/backend/tests/adoption/testdata/messaging/services/orders/rehearsal"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
 )
@@ -64,7 +64,7 @@ func await(t *testing.T, db *pgx.Conn, sql string, args ...any) {
 
 func TestRetainedMessagingHistory(t *testing.T) {
 	c := pgtest.Start(t)
-	c.Provision(t, shop, "orders", "app,worker")
+	c.Provision(t, shop+"/orders", "orders", "app,worker")
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	app, err := postgres.NewPool(ctx, "orders", c.Config("orders_app"))
@@ -76,7 +76,7 @@ func TestRetainedMessagingHistory(t *testing.T) {
 	replayPrevious(t, store)
 
 	dir := t.TempDir()
-	const commands = shop + "/services/orders/cmd/"
+	const commands = shop + "/orders/cmd/"
 	build := exec.CommandContext(ctx, "go", "build", "-mod=readonly", "-o", dir, commands+"orders-jobs", commands+"orders-worker")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build Orders readers: %v %s", err, out)

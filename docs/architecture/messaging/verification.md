@@ -1,6 +1,6 @@
 # Verification and independent release
 
-[Stage 4 guide](README.md) · [Failure matrix](failures.md) · [Implementation plan](implementation.md) · [Repository verification owner](../../../tests/README.md)
+[Messaging guide](README.md) · [Failure matrix](failures.md) · [Implementation plan](implementation.md) · [Repository verification owner](../../../tests/README.md)
 
 Keep three evidence levels. [Local observations](qualification.md) apply only to the tested revision and conditions. CI records the repository cases it actually ran. The deployment owner qualifies the chosen artifacts against the intended infrastructure. **[Promotion remains on hold](../../../tests/messaging-release.md).**
 
@@ -22,16 +22,16 @@ Run real PostgreSQL and JetStream instances with isolated data and credentials. 
 
 ## B. Repository CI
 
-Use the [named Messaging inventory](../../../dev/policy/messaging-tests.txt), [local commands](../../../tests/messaging.md) and [CI selection policy](../../../.github/workflows/README.md). Ordinary package tests run without Docker. A required integration run needs its dependencies, positive controls and every selected result. Check that changes to fixture SQL, event contracts or shared runtime code still select the relevant cases. Record the tested tree, environment, interventions and sanitized outcomes.
+Use the [local commands](../../../tests/messaging.md) and [CI selection policy](../../../.github/workflows/README.md). Ordinary package tests run without Docker. A required integration run needs its dependencies, positive controls and every selected result. Check that changes to fixture SQL, event contracts or shared runtime code still select the relevant cases. Record the tested tree, environment, interventions and sanitized outcomes.
 
 | Owner | Decisive observation |
 | --- | --- |
-| [Platform](../../../internal/platform/) and [service packages](../../../tests/adoption/testdata/messaging/services/) | Deadlines, cancellation, transitions, error classes and registration. Check mounted Orders authorization, conflicting keys, missing vs zero, headers and historical replay |
+| [Platform](../../../internal/platform/) and [service packages](../../../examples/messaging/) | Deadlines, cancellation, transitions, error classes and registration. Check mounted Orders authorization, conflicting keys, missing vs zero, headers and historical replay |
 | [Database](../../../tests/messaging/database/) | Real role grants, migration order, lock loss, resume and recovery constraints |
-| [Worker recovery](../../../tests/adoption/worker_recovery_test.go) | Local expiry without a broker, leader turnover with both kinds present and recovery of the original publication |
+| [Worker recovery](../../../examples/messaging/integration/worker_recovery_test.go) | Local expiry without a broker, leader turnover with both kinds present and recovery of the original publication |
 | [Transport](../../../tests/integration/jetstream/) | Effective stream and pull settings, identity restrictions, storage rejection, reconnect and drain |
 | [Process rehearsals](../../../tests/e2e/README.md) | Rollback and commit reply loss, readiness, independent restart, redelivery, pressure, forced exit and drain |
-| [Image smoke](../../../tests/integration/messaging_images_test.go) | Actual API, relay, Catalog, Audit and reconciliation images, separate owner databases and durable effects |
+| [Process group](../../../tests/e2e/messaging_processes_test.go) | Actual API, relay, Catalog, Audit and reconciliation processes, separate owner databases and durable effects |
 | [Reconciliation](../../../tests/resilience/reconcile_test.go) | Lost final advisory, independent capture, uncertain history, late evidence and approved redrive |
 | [Retained history](../../../tests/compatibility/messaging/README.md) | Current readers of stored jobs, saved replies, pending revisions and quarantined bytes |
 
@@ -52,7 +52,7 @@ Use the [failure matrix](failures.md) for owner-specific teardown and recovery c
 
 ### Decisive end-to-end rehearsal
 
-Build the [Orders, Catalog and Audit fixture](../../../tests/adoption/testdata/messaging/services/) directly from source alongside [Standalone](../../../services/standalone/). Provision two databases with separate logins and a file-backed stream with known settings. Run independent processes and use independent verification connections. Synchronize at exact boundaries, including withholding a real COMMIT response. Sleeping and guessing when to kill a process does not place the failure. Keep all test controls outside released binaries.
+Build the [Orders and Audit](../../../examples/messaging/) and [Catalog](../../../examples/rpc/catalog/) directly from source alongside [Standalone](../../../examples/standalone/). Provision two databases with separate logins and a file-backed stream with known settings. Run independent processes and use independent verification connections. Synchronize at exact boundaries, including withholding a real COMMIT response. Sleeping and guessing when to kill a process does not place the failure. Keep all test controls outside released binaries.
 
 | Step | Intervention | Evidence to inspect |
 | --- | --- | --- |
@@ -91,7 +91,7 @@ Migrate once per owner, verify separate runtime credentials and challenge swappe
 
 ### Preserve the whole minimum matrix
 
-The [repository test plan](../../../tests/README.md) also covers request parsing and authorization, cache and Collector outage, overload isolation, secret markers, trace propagation, alert delivery and drain. Keep named evidence or explicit open obligations for each applicable promise. A product with external effects must test provider acceptance followed by a lost reply. A local database result alone cannot authorize a second charge.
+The [deployment matrix](../../../tests/messaging-release.md#minimum-failure-matrix) also covers request parsing and authorization, cache and Collector outage, overload isolation, secret markers, trace propagation, alert delivery and drain. Keep named evidence or explicit open obligations for each applicable promise. A product with external effects must test provider acceptance followed by a lost reply. A local database result alone cannot authorize a second charge.
 
 ## C. Deployment owner
 

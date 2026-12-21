@@ -2,24 +2,24 @@
 
 [Catalog](../README.md) · [Durability decisions](../../../docs/decisions/005-delivery-profile.md) · [Database choices](../../../docs/technology.md#postgresql-profile)
 
-Use the [connection constructor](pool.go) and [migration runner](../../../dev/migrate) with explicit service SQL and grants. [ADR 011](../../../docs/decisions/011-postgres.md) fixes the ownership and recovery rules. The [disposable example](../../../tests/data.md) includes startup, readiness and a parameterized query. Keep service names permanent once objects or grants exist.
+Use the [connection constructor](pool.go) and [migration runner](migrate) with explicit service SQL and grants. [ADR 011](../../../docs/decisions/011-postgres.md) fixes the ownership and recovery rules. The [disposable example](../../../tests/data.md) includes startup, readiness and a parameterized query. Keep service names permanent once objects or grants exist.
 
 ## What runs
 
 | Principal | Responsibilities and limits |
 | --- | --- |
 | Operator | Run [provisioning](../../../deploy/postgres.sql) once on a fresh cluster. Own the database and both schemas. Restrict neighboring databases, administrative sockets, HBA and backups separately. Inspect partial creation before retrying. |
-| SERVICE_migrator | Use a separate SCRAM login and the [one-shot command](../../../dev/migrate/main.go). Own created objects, including migrations.goose_db_version. Explicitly grant column access in the same migration. Keep global default EXECUTE on new routines revoked. Audit existing functions separately. |
+| SERVICE_migrator | Use a separate SCRAM login and the [one-shot command](../../../examples/invitations/cmd/migrate/main.go). Own created objects, including migrations.goose_db_version. Explicitly grant column access in the same migration. Keep global default EXECUTE on new routines revoked. Audit existing functions separately. |
 | SERVICE_app | Connect only after initial grants are ready. Use the [pool](pool.go) and explicit app-qualified SQL. No schema creation, temporary objects, journal access, additional memberships or broad future grants. |
 | SERVICE_worker | Use `NewWorkerPool` with a dedicated SCRAM secret. Apply the same target checks as the API. Grant only the business projections and queue operations this service needs. |
 
 ### Use an application login
 
-The [Invitations command](../../../tests/adoption/invitations/internal/app/server.go) opens the pool before listening, under one startup deadline. Keep the product's SQL with [Create](../../../tests/adoption/invitations/internal/svc/postgres.go) and [Get](../../../tests/adoption/invitations/internal/svc/invitation.go). On an empty table, check types in the catalog before accepting traffic. On readiness, test a writable primary, a real projection including filter columns, and INSERT on each field including server-derived IDs. Ping alone can succeed after a grant is withdrawn.
+The [Invitations command](../../../examples/invitations/internal/app/server.go) opens the pool before listening, under one startup deadline. Keep the product's SQL with [Create](../../../examples/invitations/internal/svc/postgres.go) and [Get](../../../examples/invitations/internal/svc/invitation.go). On an empty table, check types in the catalog before accepting traffic. On readiness, test a writable primary, a real projection including filter columns, and INSERT on each field including server-derived IDs. Ping alone can succeed after a grant is withdrawn.
 
-Grant the API only the [operations it uses](../../../tests/adoption/invitations/migrations/00002_authorization.sql). A table-level grant can still authorize a revoked column. The [release query](../../../tests/adoption/invitations/verify.sql) checks both, along with logged storage, ownership, required keys, extra unique indexes, types, nullability and constraints against empty values and zero UUIDs. Run that audit in [release mode](../../../docs/operations/release.md#postgresql-artifacts) even when no migration is pending. The application never runs DDL.
+Grant the API only the [operations it uses](../../../examples/invitations/migrations/00002_authorization.sql). A table-level grant can still authorize a revoked column. The [release query](../../../examples/invitations/verify.sql) checks both, along with logged storage, ownership, required keys, extra unique indexes, types, nullability and constraints against empty values and zero UUIDs. Run that audit in [release mode](../../../docs/operations/release.md#postgresql-artifacts) even when no migration is pending. The application never runs DDL.
 
-Use [local.OperationContext](../local/config.go) for a request that must leave the caller time to reply. Give [postgres.Acquire](pool.go) the remaining work context and the maximum wait for a slot. The service supplies both limits.
+Use [local.OperationContext](../runtime/config.go) for a request that must leave the caller time to reply. Give [postgres.Acquire](pool.go) the remaining work context and the maximum wait for a slot. The service supplies both limits.
 
 ```go
 ctx, cancel := local.OperationContext(parent, readTimeout)
@@ -32,13 +32,13 @@ defer conn.Release()
 return read(ctx, conn)
 ```
 
-The earlier deadline wins. An exhausted budget skips acquisition. If pgx hands out a connection as the wait expires, Acquire returns it to the pool and reports an error with a nil connection. The caller owns a successful lease. See the [deadline checks](../local/operation_test.go) and [late handoff on a real single-slot pool](../../../tests/adoption/testdata/notes/services/notes/cmd/notes/rename_test.go).
+The earlier deadline wins. An exhausted budget skips acquisition. If pgx hands out a connection as the wait expires, Acquire returns it to the pool and reports an error with a nil connection. The caller owns a successful lease. See the [deadline checks](../runtime/operation_test.go) and [late handoff on a real single-slot pool](../../../examples/notes/integration/testdata/notes/rename_test.go).
 
-For writes, subtract the commit reserve from the operation deadline before acquiring. Use the resulting work context through the last mutation. Commit with the operation context. Invitations reports 503 when only the acquire wait expires and 504 when the work deadline expires before commit. The [HTTP contract](../../../api/invitations.md#recover-a-submission) gives an unknown commit priority over either timeout.
+For writes, call `op, cancel := local.OperationContext(parent, writeTimeout)` and then [`work, stop := postgres.WorkContext(op, commitReserve)`](transaction.go). Defer both cancellation functions. Use `work` for acquisition and mutations. Check `work.Err()` before committing with `op`. Invitations reports 503 when only the acquire wait expires and 504 when the work deadline expires before commit. The [HTTP contract](../../../docs/contracts/invitations.md#recover-a-submission) gives an unknown commit priority over either timeout.
 
 ### Select and add a worker
 
-The default PostgreSQL selection keeps the application login alone. With a database-backed worker commit `services/SERVICE/postgres.json` with the union of command roles. For example, use `{"roles":["app","worker"],"river":true}` for shared jobs, or `{"roles":["worker"],"river":false}` for a standalone subscriber. Inspect the migration plan with `go run ./dev/migrate --plan SERVICE`. The release manifest binds this role list to the selected command, image and SQL. Every command sharing the database must agree on the same plan.
+The [base command](../../../examples/invitations/cmd/migrate/main.go) requires only the application login at runtime. Declare the union of runtime roles in the migration command. The [jobs variant](../../../examples/invitations/jobs/cmd/migrate/main.go) adds the worker login and [River migrations](../jobs/migrate). From the product root, run `go run ./examples/invitations/jobs/cmd/migrate --plan` for Jobs or `go run ./examples/invitations/events/cmd/migrate --plan` for Events. Check for both `app` and `worker`. The base plan includes only `app`. Follow the [extension instructions](../../../docs/development/README.md#assemble-extension-sql) before applying the selected command from the directory with the assembled SQL. The release manifest binds the role list to the selected command, image and SQL. Every command sharing the database must agree on the same plan.
 
 On a **fresh** installation pass `-v roles=app,worker` or `-v roles=worker` alongside `-v owner=SERVICE` to [postgres.sql](../../../deploy/postgres.sql). Assign a separate password to each login over a protected channel. Keep runtime CONNECT disabled until the grants and postconditions pass. Grant CONNECT only to the selected logins and check their first real queries and denied operations.
 
@@ -62,7 +62,7 @@ Mount an explicit CA file and only the password file for that process. Every con
 
 For rotation, stage the new trust and replace processes deliberately. Coordinate a cutover for a single password. Verify a fresh session under each required role before retiring old trust. Check that the old credentials and CA fail on new connections after cutover. If the new session fails, stop rollout and recover the last authorized files and compatible server settings together. Never disable verification to reconnect.
 
-Run `go test -count=1 -tags=data -run '^TestPostgresDNS$' ./tests/integration` for the [isolated rotation test](../../../tests/integration/postgres_dns_test.go). It resolves two names to the same loopback address through a private hosts file. Verify deployment DNS and routing separately.
+Run `go test -count=1 -tags=integration -run '^TestPostgresDNS$' ./tests/adoption` for the [isolated rotation test](../../../tests/adoption/postgres_dns_test.go). It resolves two names to the same loopback address through a private hosts file. Verify deployment DNS and routing separately.
 
 ## Budgets and diagnosis
 
@@ -70,9 +70,11 @@ See the [incident procedure](../../../docs/operations/README.md#database-and-cac
 
 Sum the pool maxima of all overlapping processes. Four API processes with four slots each plus one migration session need up to 17 ordinary connections before workers, listeners, other clients and maintenance. Allow for server-reserved capacity and operational headroom once. Confirm the budget under the target workload. No floor forces idle connections.
 
-The [Invitations settings](../../../tests/adoption/invitations/testdata/cmd/api/invitations.yaml) use one slot to expose saturation. They allow three seconds for startup, 250 ms for readiness, two seconds per request and five seconds for shutdown. Reads have up to 450 ms. Writes have up to 1350 ms including 550 ms for commit. Reserve 50 ms for the response and bound acquisition to 50 ms inside the remaining work budget. Skip acquisition if the reserves cannot fit. Connection creation can continue for up to 500 ms. Application sessions use 75 ms lock, 250 ms statement and two-second idle transaction timeouts. The write transaction adjusts its own limits as described [below](#further-boundaries). These are local trial values.
+The [Invitations settings](../../../examples/invitations/cmd/api/invitations.yaml) use one slot to expose saturation. They allow three seconds for startup, 250 ms for readiness, two seconds per request and five seconds for shutdown. Reads have up to 450 ms. Writes have up to 1350 ms including 550 ms for commit. Reserve 50 ms for the response and bound acquisition to 50 ms inside the remaining work budget. Skip acquisition if the reserves cannot fit. Connection creation can continue for up to 500 ms. Application sessions use 75 ms lock, 250 ms statement and two-second idle transaction timeouts. The write transaction adjusts its own limits as described [below](#further-boundaries). These are local trial values.
 
-Compare acquired, idle and constructing counts with cancellations, empty-pool wait time and [per-phase results](../../../tests/adoption/invitations/internal/svc/diagnostics.go). A slot under construction and a leased slot can both cause an acquisition deadline. Inspect active sessions and blockers privately. Never log query arguments, raw driver errors or credentials. A timeout does not establish that a server operation stopped. Keep rollback failures separate from the primary result. A connection loss during commit takes precedence over a wrapped timeout.
+[`postgres.Classify(ctx, err)`](diagnostics.go) returns the technical category and a safe cause. Caller cancellation or expiry takes priority for work in progress. SQLSTATE 57014 maps to `Timeout`. The service decides whether a unique violation is a business conflict. For a commit, resolve the [outcome](#further-boundaries) before interpreting the cause. Record rollback failures separately.
+
+Use `postgres.Observe` with fixed service, phase and [outcome labels](../../../examples/invitations/internal/svc/diagnostics.go) and the classified cause. Compare acquired, idle and constructing counts with cancellations and empty-pool wait time. A slot under construction and a leased slot can both cause an acquisition deadline. Inspect active sessions and blockers privately. Never log query arguments, raw driver errors or credentials.
 
 The migration command uses a 30-second job deadline, 35-second process ceiling, one-second lock and five-second statement timeouts. `NewMigrationPool` admits one verified PostgreSQL session. Losing that session ends the attempt. The Goose session lock covers admission, River, each application migration and final checks. The native driver and Goose borrow that session sequentially. Release ordering belongs to the operator. On target refusal check identity and privileges before another attempt.
 
@@ -84,7 +86,7 @@ After an interruption keep writers on the compatible generation. Preserve the ap
 
 River's enqueue SQL returns all job columns and uses an upsert that requires UPDATE on `kind`. A trusted producer can therefore read all jobs in its own database and could change an existing kind through direct SQL. Keep payloads free of secrets. Reject this integration where that authority exceeds the trust boundary. The API cannot change existing arguments or state, delete jobs or administer queues. The worker can enqueue, claim, retry, finish, lead and clean up rows. It cannot change arguments or run table maintenance. The operator owns index maintenance. A recovery command using the same worker login relies on operator authorization and audited application logic. That login has the underlying DML rights.
 
-Run `go test -count=1 -tags messaging ./tests/messaging/database` in the template for the [disposable PostgreSQL checks](../../../tests/messaging/database). They use synthetic histories and an isolated PostgreSQL 18.7 server. They do not prove compatibility of a deployed predecessor, production lock duration or capacity.
+Run `go test -count=1 -tags=integration ./tests/messaging/database` in the template for the [disposable PostgreSQL checks](../../../tests/messaging/database). They use synthetic histories and an isolated PostgreSQL 18.7 server. They do not prove compatibility of a deployed predecessor, production lock duration or capacity.
 
 ## Further boundaries
 

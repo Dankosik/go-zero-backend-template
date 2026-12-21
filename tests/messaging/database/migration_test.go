@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package database_test
 
@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
@@ -68,28 +70,28 @@ func hash(data []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(da
 
 func bundle(t *testing.T, c *pgtest.Cluster, root string) func() *exec.Cmd {
 	t.Helper()
-	cmd := c.Migration(t, root, "orders")
-	plan := exec.CommandContext(t.Context(), cmd.Path, "--plan", "orders")
+	cmd := c.MigrationFrom(t, fixture+"/orders", root, "orders")
+	plan := exec.CommandContext(t.Context(), cmd.Path, "--plan")
 	plan.Dir = root
 	raw, err := plan.Output()
 	check(t, err)
 	var m map[string]any
 	check(t, json.Unmarshal(raw, &m))
-	path := root + "/services/orders"
-	entries, err := os.ReadDir(path + "/migrations")
+
+	entries, err := os.ReadDir(root + "/migrations")
 	check(t, err)
 	var files []map[string]any
 	for i, entry := range entries {
-		files = append(files, map[string]any{"name": entry.Name(), "version": i + 1, "sha256": hash(read(t, path+"/migrations/"+entry.Name()))})
+		files = append(files, map[string]any{"name": entry.Name(), "version": i + 1, "sha256": hash(read(t, root+"/migrations/"+entry.Name()))})
 	}
 	revision, image := strings.Repeat("a", 40), hash([]byte("image"))
 	m["owner"], m["target"], m["revision"], m["image"] = "orders", "orders/orders", revision, image
-	m["binary"], m["check"], m["files"] = hash(read(t, cmd.Path)), hash(read(t, path+"/verify.sql")), files
+	m["binary"], m["check"], m["files"] = hash(read(t, cmd.Path)), hash(read(t, root+"/verify.sql")), files
 	data, err := json.Marshal(m)
 	check(t, err)
 	write(t, root+"/manifest.json", string(data))
 	return func() *exec.Cmd {
-		cmd := c.Migration(t, root, "orders")
+		cmd := c.MigrationFrom(t, fixture+"/orders", root, "orders")
 		cmd.Args = append(cmd.Args, "--release", revision, image, hash(data))
 		return cmd
 	}
@@ -98,11 +100,10 @@ func bundle(t *testing.T, c *pgtest.Cluster, root string) func() *exec.Cmd {
 func TestRiverMigration(t *testing.T) {
 	c := pgtest.Start(t)
 	root := t.TempDir()
-	path := root + "/services/orders"
-	write(t, path+"/migrations/00001_initial.sql", "-- +goose Up\nCREATE TABLE app.initial(id bigint PRIMARY KEY);\nGRANT SELECT ON app.initial TO orders_app;\n")
-	write(t, path+"/migrations/00002_river.sql", string(read(t, fixture+"/services/orders/migrations/00002_river.sql")))
-	write(t, path+"/postgres.json", `{"roles":["app","worker"],"river":true}`)
-	write(t, path+"/verify.sql", "SELECT has_table_privilege('orders_app','app.initial','SELECT');")
+
+	write(t, root+"/migrations/00001_initial.sql", "-- +goose Up\nCREATE TABLE app.initial(id bigint PRIMARY KEY);\nGRANT SELECT ON app.initial TO orders_app;\n")
+	write(t, root+"/migrations/00002_river.sql", string(read(t, fixture+"/orders/migrations/00002_river.sql")))
+	write(t, root+"/verify.sql", "SELECT has_table_privilege('orders_app','app.initial','SELECT');")
 	c.Prepare(t, "orders", "app,worker")
 	run := bundle(t, c, root)
 	admin := connect(t, c.AdminDSN("orders"))
@@ -187,24 +188,30 @@ func TestRiverMigration(t *testing.T) {
 func populated(t *testing.T) {
 	c := pgtest.Start(t)
 	root := t.TempDir()
-	path := root + "/services/orders"
-	write(t, path+"/migrations/00001_initial.sql", "-- +goose Up\nCREATE TABLE app.saved(id bigint PRIMARY KEY);\nINSERT INTO app.saved VALUES(42);\n")
-	write(t, path+"/postgres.json", `{"roles":["app"],"river":false}`)
+
+	write(t, root+"/migrations/00001_initial.sql", "-- +goose Up\nCREATE TABLE app.saved(id bigint PRIMARY KEY);\nINSERT INTO app.saved VALUES(42);\n")
 	c.Prepare(t, "orders", "app")
 	admin := connect(t, c.AdminDSN("orders"))
-	run := func() *exec.Cmd { return c.Migration(t, root, "orders") }
-	migration(t, run(), "applied=1")
+	options := migrate.Options{Owner: "orders", Roles: []string{"app"}, Dir: root + "/migrations", Config: c.Config("orders_migrator")}
+	if n, err := migrate.Run(t.Context(), options); n != 1 || err != nil {
+		t.Fatalf("seed populated database: applied=%d, %v", n, err)
+	}
 	assert(t, admin, "SELECT to_regclass('app.river_job') IS NULL AND to_regrole('orders_worker') IS NULL")
 	sql(t, admin, "CREATE ROLE orders_worker LOGIN; GRANT USAGE ON SCHEMA app TO orders_worker; ALTER ROLE orders_worker IN DATABASE orders SET search_path = app, pg_temp")
 	sql(t, admin, observeDDL)
-	write(t, path+"/migrations/00002_river.sql", string(read(t, fixture+"/services/orders/migrations/00002_river.sql")))
-	write(t, path+"/postgres.json", string(read(t, fixture+"/services/orders/postgres.json")))
+	write(t, root+"/migrations/00002_river.sql", string(read(t, fixture+"/orders/migrations/00002_river.sql")))
+	write(t, root+"/verify.sql", "SELECT id=42 FROM app.saved;")
+	run := func() *exec.Cmd { return c.MigrationFrom(t, fixture+"/orders", root, "orders") }
 	migration(t, run(), "applied=1")
 	migration(t, run(), "applied=0")
+	write(t, root+"/verify.sql", "SELECT id=0 FROM app.saved;")
+	migration(t, run(), "migration_postconditions")
 	fresh := connect(t, c.AdminDSN("orders"))
 	assert(t, fresh, "SELECT count(*)=1 AND bool_and(id=42) FROM app.saved")
 	assert(t, fresh, "SELECT count(DISTINCT pid)=1 AND bool_or(command LIKE '%river_migration%') AND bool_or(command LIKE '%GRANT USAGE%') FROM public.observed")
 	assert(t, fresh, "SELECT count(*)=8 FROM app.river_migration")
-	write(t, path+"/postgres.json", `{"roles":["app","worker"],"river":false}`)
-	migration(t, run(), "migration_history")
+	options.Roles = []string{"app", "worker"}
+	if _, err := migrate.Run(t.Context(), options); !errors.Is(err, migrate.ErrHistory) {
+		t.Fatalf("expected migration_history after disabling River, got %v", err)
+	}
 }

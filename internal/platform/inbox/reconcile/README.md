@@ -4,12 +4,12 @@ The recovery command runs once and exits. Schedule it separately from the subscr
 
 ## Run the Audit fixture
 
-Apply the [Audit migrations](../../../../tests/adoption/testdata/messaging/services/audit/migrations) in order. Provision [ORDERS and its durable](../../../../deploy/nats/testdata) and a recovery identity that can read stream information and messages from ORDERS and JS_ADVISORIES. Adapt [audit-reconcile.yaml](../../../../tests/adoption/testdata/messaging/services/audit/etc/audit-reconcile.yaml) with the recovery certificate, key and reply prefix and a separate pool for the Audit worker login. The logical consumer, durable and generation must agree with the subscriber.
+Apply the [Audit migrations](../../../../examples/messaging/audit/migrations) in order. Provision [ORDERS and its durable](../../../../deploy/nats/testdata) and a recovery identity that can read stream information and messages from ORDERS and JS_ADVISORIES. Adapt [audit-reconcile.yaml](../../../../examples/messaging/audit/etc/audit-reconcile.yaml) with the recovery certificate, key and reply prefix and a separate pool for the Audit worker login. The logical consumer, durable and generation must agree with the subscriber.
 
 Run from the repository root. Set `RECOVERY_CONFIG` to that configuration file.
 
 ```sh
-go build -o /tmp/audit-reconcile ./tests/adoption/testdata/messaging/services/audit/cmd/audit-reconcile
+go build -o /tmp/audit-reconcile ./examples/messaging/audit/cmd/audit-reconcile
 /tmp/audit-reconcile -f "$RECOVERY_CONFIG" -init -start 1
 /tmp/audit-reconcile -f "$RECOVERY_CONFIG"
 ```
@@ -49,5 +49,5 @@ Stream recreation or sequence regression invalidates prior coverage. Fence stale
 Run the [recovery tests](../../../../tests/resilience/reconcile_test.go) with Docker and the pinned NATS tools on PATH.
 
 ```sh
-go test -count=1 -race -tags messaging -run '^TestReconcile' ./tests/resilience
+go test -count=1 -race -tags integration -run '^TestReconcile' ./tests/resilience
 ```

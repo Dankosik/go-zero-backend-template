@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package jetstream_test
 
@@ -17,8 +17,8 @@ import (
 	js "github.com/nats-io/nats.go/jetstream"
 
 	"example.com/backend/internal/platform/jetstream"
-	"example.com/backend/internal/platform/testkit/mtls"
 	"example.com/backend/tests/fixtures/broker"
+	"example.com/backend/tests/fixtures/mtls"
 )
 
 const (

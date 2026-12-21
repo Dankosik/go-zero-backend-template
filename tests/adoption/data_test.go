@@ -1,0 +1,270 @@
+//go:build integration
+
+package adoption_test
+
+import (
+	"bytes"
+	"encoding/json/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"example.com/backend/tests/fixtures/probe"
+	"gopkg.in/yaml.v2"
+)
+
+func newLab(t *testing.T) *lab {
+	t.Helper()
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOENV", "off")
+	t.Setenv("GOFLAGS", "")
+	t.Setenv("GOTOOLCHAIN", "local")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	root, err := filepath.Abs("../..")
+	check(t, err)
+	if !strings.HasPrefix(docker(t, "context", "inspect", "--format", "{{(index .Endpoints \"docker\").Host}}"), "unix://") {
+		t.Fatal("data verification requires a local Docker socket")
+	}
+	arch := docker(t, "version", "--format", "{{.Server.Arch}}")
+	if arch != "amd64" && arch != "arm64" {
+		t.Fatal("expected linux/amd64 or linux/arm64")
+	}
+	base := regexp.MustCompile("(?m)^FROM (gcr.io/distroless/static-[^@ ]+@sha256:[a-f0-9]{64})$").FindSubmatch(read(t, root+"/build/Dockerfile"))
+	if base == nil {
+		t.Fatal("missing pinned static runtime")
+	}
+	return &lab{root: root, checkout: t.TempDir(), scratch: t.TempDir(), arch: arch, runtime: string(base[1])}
+}
+
+func (l *lab) compile(t *testing.T, dir, output string, args ...string) {
+	t.Helper()
+	flags := []string{args[0], "-mod=readonly", "-buildvcs=false", "-trimpath", "-pgo=off", "-o", output}
+	cmd := exec.CommandContext(t.Context(), "go", append(flags, args[1:]...)...)
+	cmd.Dir = dir
+	cmd.Env = append(cmd.Environ(), "GOOS=linux", "GOARCH="+l.arch, "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compile %s: %v\n%s", args, err, out)
+	}
+}
+
+var migrationOutcome = regexp.MustCompile("^(postgres_config|postgres_target|migration_(usage|sources|timeout|failed|history|postconditions|bundle|session)|applied=[0-9]+)$")
+
+func (l *lab) migrate(t *testing.T, owner, expect string) {
+	t.Helper()
+	service := l.checkout + "/examples/" + owner
+	id := l.start(t, "65532:65532", "/migrate", []string{"--workdir", "/service", "--mount", bind(l.scratch+"/migrate", "/migrate"),
+		"--mount", bind(l.scratch+"/"+owner+"_migrator", "/run/migration"),
+		"--mount", bind(service+"/migrations", "/service/migrations"),
+		"--mount", bind(service+"/verify.sql", "/service/verify.sql"),
+		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS=127.0.0.1:5432"}, l.runtime)
+	code := 0
+	if !strings.HasPrefix(expect, "applied=") {
+		code = 1
+	}
+	if got := expectExit(t, id, code); got != expect {
+		if !migrationOutcome.MatchString(got) {
+			got = "unexpected output"
+		}
+		t.Fatalf("expected migration outcome %s, got %s", expect, got)
+	}
+}
+
+func (l *lab) serve(t *testing.T) string {
+	t.Helper()
+	id := l.prepareService(t, l.config)
+	docker(t, "start", id)
+	return id
+}
+
+func (l *lab) prepareService(t *testing.T, config string, options ...string) string {
+	t.Helper()
+	return l.create(t, "65532:65532", "/app", append(options, "--mount", bind(l.scratch+"/notes_app", "/run/notes"),
+		"--mount", bind(l.app, "/app"), "--mount", bind(config, "/config/service.yaml")), l.runtime, "-f", "/config/service.yaml")
+}
+
+func (l *lab) another(t *testing.T, port string, fault bool) string {
+	t.Helper()
+	id := l.prepareReplica(t, port, fault)
+	docker(t, "start", id)
+	return id
+}
+
+func (l *lab) prepareReplica(t *testing.T, port string, fault bool) string {
+	t.Helper()
+	var cfg map[string]any
+	check(t, yaml.UnmarshalStrict(read(t, l.config), &cfg))
+	cfg["ListenOn"] = "127.0.0.1:" + port
+	if fault {
+		db := cfg["Postgres"].(map[any]any)
+		db["Address"] = "127.0.0.1:55432"
+		db["MaxConns"] = 1
+	}
+	data, err := yaml.Marshal(cfg)
+	check(t, err)
+	path := l.scratch + "/" + port + ".yaml"
+	write(t, path, data)
+	return l.prepareService(t, path)
+}
+
+func stop(t *testing.T, id string) string {
+	t.Helper()
+	docker(t, "stop", "--time", "8", id)
+	return expectExit(t, id, 0)
+}
+
+func (l *lab) probe(t *testing.T, name string) {
+	t.Helper()
+	result(t, l.startProbe(t, name), name)
+}
+
+func (l *lab) startProbe(t *testing.T, name string) string {
+	t.Helper()
+	id := l.prepareProbe(t, name)
+	docker(t, "start", id)
+	return id
+}
+
+func (l *lab) prepareProbe(t *testing.T, name string) string {
+	t.Helper()
+	path := l.scratch + "/case"
+	if name == "TestRollback" || name == "TestPreview" {
+		path = l.scratch + "/repository"
+	}
+	mounts := []string{"--mount", bind(path, "/case"), "--mount", bind(l.scratch+"/probe", "/run/probe")}
+	if name == "TestRevoked" {
+		mounts = append(mounts, "--mount", "type=bind,src="+l.scratch+"/notes_app/access,dst=/grant")
+	}
+	if name == "TestTerm" || name == "TestKill" || name == "TestInvitationsTerm" {
+		mounts = append(mounts, "--pid", "container:"+l.network)
+	}
+	return l.create(t, "65532:65532", "/case", mounts, l.runtime, "-test.v", "-test.timeout=45s", "-test.run=^"+name+"$")
+}
+
+func result(t *testing.T, id, name string) {
+	t.Helper()
+	out, logs, err := waitOutput(t.Context(), id)
+	check(t, err)
+	if out != "0" || bytes.Count(logs, []byte("=== RUN   "+name+"\n")) != 1 || bytes.Count(logs, []byte("--- PASS: "+name+" (")) != 1 ||
+		bytes.Contains(logs, []byte("--- SKIP:")) || !bytes.HasSuffix(bytes.TrimSpace(logs), []byte("PASS")) {
+		t.Fatalf("required isolated probe %s failed: %s", name, logs)
+	}
+	required := map[string][]string{
+		"TestAdjacent": {"cold", "warm"},
+		"TestRollback": {"panic", "cancel", "cancel_after_acquire", "cancel_after_write", "stale", "update", "constraint", "serialization", "deadlock", "unknown_statement", "unknown_transaction", "aborted"},
+		"TestStock":    {"last_unit_commit", "last_unit_rollback", "multiple_items"},
+		"TestPreview":  {"late_set", "future", "expired", "identity", "untrusted", "late_get", "cancel_get", "permission", "final_age", "admission", "stale_source", "pools"},
+	}
+	for _, sub := range required[name] {
+		if bytes.Count(logs, []byte("--- PASS: "+name+"/"+sub+" (")) != 1 {
+			t.Fatalf("missing required isolated case %s/%s", name, sub)
+		}
+	}
+	if name == "TestOffline" {
+		reports := regexp.MustCompile(`display load many=(true|false) sent=\d+ ok=\d+ shed=\d+ sql=\d+ elapsed_ms=\d+ p95_ms=\d+ p99_ms=\d+`).FindAllString(string(logs), -1)
+		if len(reports) != 2 {
+			t.Fatal("missing display load results")
+		}
+		for _, report := range reports {
+			t.Log(report)
+		}
+	}
+}
+
+func (l *lab) disconnect(t *testing.T, name string) {
+	t.Helper()
+	app := l.prepareReplica(t, "8084", true)
+	probe := l.startProbe(t, name)
+	end := time.Now().Add(10 * time.Second)
+	for !strings.Contains(docker(t, "logs", probe), "database endpoint ready") {
+		if time.Now().After(end) {
+			t.Fatal("database probe unavailable")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	docker(t, "start", app)
+	result(t, probe, name)
+	stop(t, app)
+}
+
+func TestData(t *testing.T) {
+	l := newLab(t)
+	l.prepare(t)
+	l.configure(t, composition{Postgres: true})
+	l.startPostgres(t, "notes")
+	if !t.Run("bootstrap", func(t *testing.T) {
+		l.psql(t, "notes", "GRANT CONNECT ON DATABASE notes TO notes_app;")
+		expectExit(t, l.serve(t), 1)
+		l.psql(t, "notes", "REVOKE CONNECT ON DATABASE notes FROM notes_app;")
+		if l.psql(t, "notes", "SELECT to_regclass('app.note') IS NULL AND to_regclass('migrations.goose_db_version') IS NULL;") != "t" {
+			t.Fatal("API performed DDL")
+		}
+		l.psql(t, "notes", "GRANT TEMP ON DATABASE notes TO notes_migrator;")
+		l.migrate(t, "notes", "postgres_target")
+		if l.psql(t, "notes", "SELECT to_regclass('app.note') IS NULL AND to_regclass('migrations.goose_db_version') IS NULL;") != "t" {
+			t.Fatal("rejected migration session modified database")
+		}
+		l.psql(t, "notes", "REVOKE TEMP ON DATABASE notes FROM notes_migrator;")
+		edit := l.checkout + "/examples/notes/migrations/00002_edits.sql"
+		check(t, os.Rename(edit, l.scratch+"/edits.sql"))
+		l.migrate(t, "notes", "applied=1")
+		l.migrate(t, "notes", "applied=0")
+		check(t, os.Rename(l.scratch+"/edits.sql", edit))
+		l.migrate(t, "notes", "applied=1")
+		l.migrate(t, "notes", "applied=0")
+		l.psql(t, "notes", "GRANT CONNECT ON DATABASE notes TO notes_app; INSERT INTO app.note(space_id,id,title) VALUES (1,1,'first'),(1,2,'second'),(2,1,'private');")
+		bad := l.scratch + "/extra.yaml"
+		write(t, bad, append(read(t, l.config), []byte("\n---\nProfile: local\n")...))
+		id := l.prepareService(t, bad)
+		docker(t, "start", id)
+		expectExit(t, id, 1)
+	}) {
+		return
+	}
+	if !t.Run("roles", func(t *testing.T) { l.probe(t, "TestRoles") }) {
+		return
+	}
+	t.Run("sessions", func(t *testing.T) { l.probe(t, "TestSessions") })
+	t.Run("stock", func(t *testing.T) { l.probe(t, "TestStock") })
+	t.Run("rollback", func(t *testing.T) { l.probe(t, "TestRollback") })
+	api := l.serve(t)
+	t.Run("readiness", func(t *testing.T) { l.probe(t, "TestReadiness") })
+	second := l.another(t, "8083", false)
+	t.Run("edits", func(t *testing.T) { l.probe(t, "TestEdits") })
+	t.Run("input", func(t *testing.T) { l.probe(t, "TestInput") })
+	t.Run("cancel", func(t *testing.T) {
+		l.probe(t, "TestCancelEdit")
+		for line := range strings.Lines(docker(t, "logs", api)) {
+			var event struct {
+				Phase   string `json:"phase"`
+				Outcome string `json:"outcome"`
+			}
+			if json.Unmarshal([]byte(line), &event) == nil && event.Phase == "write" && event.Outcome == "canceled" {
+				return
+			}
+		}
+		t.Fatal("cancellation did not reach the blocked SQL write")
+	})
+	write(t, l.scratch+"/notes_app/access", []byte("deny"))
+	t.Run("denied", func(t *testing.T) { l.probe(t, "TestDenied") })
+	write(t, l.scratch+"/notes_app/access", []byte("allow"))
+	t.Run("deferred", func(t *testing.T) { l.probe(t, "TestDeferred") })
+	t.Run("delayedRead", func(t *testing.T) { l.disconnect(t, "TestDelayedRead") })
+	t.Run("commitLoss", func(t *testing.T) {
+		l.disconnect(t, "TestCommitLoss")
+	})
+	t.Run("reconcile", func(t *testing.T) {
+		restarted := l.another(t, "8085", false)
+		l.probe(t, "TestReconcile")
+		stop(t, restarted)
+	})
+	t.Run("inFlight", func(t *testing.T) { l.disconnect(t, "TestInFlight") })
+	stop(t, second)
+	t.Run("upgrade", l.upgrade)
+	stop(t, api)
+	check(t, probe.StopPostgres(l.pg))
+}

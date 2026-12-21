@@ -3,12 +3,12 @@
 Run from the repository root with the [repository toolchain](../../docs/development/README.md), a local Docker daemon and a writable temporary directory.
 
 ```sh
-bash dev/tools.sh messaging
+just tools
 export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local
-go test -count=1 -tags=messaging -v ./tests/e2e
+go test -race -count=1 -tags=integration -v ./tests/e2e
 ```
 
-[The messaging lab](messaging_lab_test.go) builds independent host executables from the [messaging services](../adoption/testdata/messaging/services/) and [Standalone](../../services/standalone/). The commands use the checked-in Catalog and event bindings. The [service contract tests](../contract/) cover RPC outage and recovery without a broker.
+[The messaging lab](messaging_lab_test.go) builds independent host executables from the [messaging examples](../../examples/messaging/) and [Standalone](../../examples/standalone/). The [Catalog fixture](../../examples/messaging/integration/cmd/catalog/) wraps the [RPC service](../../examples/rpc/catalog/) to count and pause lookups. The [Orders test commands](../../examples/messaging/orders/integration/cmd/) supply a test buyer and process controls. The [service contract tests](../contract/) cover RPC outage and recovery without a broker.
 
 The [database fixture](../fixtures/pgtest/cluster.go) starts PostgreSQL 18.7 in Docker, publishes a random loopback port and provisions separate Orders and Audit databases. Orders has application and worker logins. Audit has a worker login. Both use a separate migrator. The [broker fixture](../fixtures/broker/server.go) starts a single file-backed JetStream server and provisions two durable subscriptions. The service processes receive only their own settings and credentials.
 
@@ -18,7 +18,7 @@ The [database fixture](../fixtures/pgtest/cluster.go) starts PostgreSQL 18.7 in 
 | --- | --- |
 | [TestWorkerAndRecoveryConfiguration](recovery_commands_test.go) | Read the same PostgreSQL and JetStream settings with both configuration loaders. This case runs without Docker or NATS. |
 | [TestOrdersShutdown](messaging_shutdown_test.go) | Refuse an invalid profile and unwind a failed bind. Hold a COMMIT reply across TERM and INT. Reject new work on an existing connection, verify listener closure and release the reply. Check the 201, session cleanup and final log order. Separately kill the old process after an independent connection sees the commit. The replacement returns the saved result with exactly one receipt and one draft. |
-| [TestProtectedNotes](protected_test.go) | Use the [separate HTTPS fixture](../adoption/testdata/notes/cmd/protected/) and a disposable Notes database. Check startup failures, trust expiry and renewal, read grants, TERM during initialization and a held response past listener closure. |
+| [TestMessagingProcesses](messaging_processes_test.go) | Reject missing, unreadable and invalid configuration. Stop Catalog and replay a saved result. Restart Catalog, then drain Orders during a lookup. Check the four accepted drafts against completed River jobs, retained event bytes, Inbox receipts and Audit entries after the workers stop. Verify that reconciliation covers the full stream without leaving pending work. |
 | [TestReceiptReplay](receipt_test.go) | Revoke access to the operation column, race matching and conflicting requests, cancel a waiter and discard the winning COMMIT reply. Verify one effect and the scoped reply on independent connections. |
 | [TestPublicationDecisions](publication_test.go) | Exercise a producer with two routes and a subscriber with a required follow-up. Force rollback, commit without a broker, reject incorrect bindings and verify the accepted bytes in both streams. |
 | [TestRecoveryCommands](recovery_commands_test.go) | Run Audit reconciliation and redrive and Orders publication repair. Interrupt commands before commit and after losing a reply. Compare the command output with the durable records and check that private approval details stay out of diagnostics. |
@@ -35,9 +35,7 @@ The shutdown rehearsal starts a replacement relay with publication permission re
 
 A second pull client fills JetStream's outstanding delivery limit. Audit fetches one message at a time. Its local processing loop has no prefetch queue. Reconciliation checks retained evidence for the final attempt independently of subscriber progress.
 
-## Image checks
-
-Run `go test -count=1 -tags=messaging -run '^TestMessagingSmokeImages$' ./tests/integration` separately. The [image check](../integration/messaging_images_test.go) compiles the five shop executables for the local Docker engine and packages them on the pinned runtime from the [service Dockerfile](../../build/Dockerfile). It stages the configuration, migrations and broker resources in a temporary directory. The regular smoke probes verify startup refusals, the configured roles, accepted drafts, publication bytes, the Audit receipt and effect, and a completed reconciliation pass. The independent [Projection test](../adoption/testdata/messaging/services/projection/continuation_test.go) denies a required follow-up enqueue and checks the whole subscriber transaction rolls back.
+The [Projection test](../../examples/messaging/projection/integration/continuation_test.go) denies a required follow-up enqueue and checks that the whole subscriber transaction rolls back. Run it separately with `go test -race -count=1 -tags=integration -run '^TestProjectionContinuation$' ./examples/messaging/projection/integration`.
 
 ## Evidence limits
 

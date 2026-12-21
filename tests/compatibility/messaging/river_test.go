@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package messaging_test
 
@@ -14,11 +14,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 
+	orders "example.com/backend/examples/messaging/orders/integration"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/outbox/repair"
 	"example.com/backend/internal/platform/postgres"
-	orders "example.com/backend/tests/adoption/testdata/messaging/services/orders/rehearsal"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
@@ -54,7 +54,7 @@ func elect(t *testing.T, db *pgx.Conn, pool *pgxpool.Pool, r *jobs.Registry) (st
 
 func TestRetainedRiverHistory(t *testing.T) {
 	c := pgtest.Start(t)
-	c.Provision(t, shop, "orders", "app,worker")
+	c.Provision(t, shop+"/orders", "orders", "app,worker")
 	db := inspect(t, c, "orders")
 	startup, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

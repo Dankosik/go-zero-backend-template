@@ -1,6 +1,6 @@
 # Request idempotency
 
-[Pattern catalog](../README.md) · [Service policy](../../../internal/platform/idempotency/README.md) · [Orders](../../../services/orders/README.md) · [Payments](../../../services/payments/README.md)
+[Pattern catalog](../README.md) · [Service policy](../../../internal/platform/idempotency/README.md) · [Orders](../../../examples/messaging/orders/README.md)
 
 Architectural study · 2026-12-16
 
@@ -8,7 +8,7 @@ Architectural study · 2026-12-16
 
 Suppose a buyer submits a draft order for a day pass. No reply arrives. The request might never have arrived, the service might have rolled back, it might still be working, or the draft might already exist. Giving up can lose the order. Repeating the request as a new purchase can create two. Matching on content would also merge two independent orders for identical passes.
 
-The order and payment histories below are hypothetical. They follow the [planned shop workflow](../../../services/README.md). The [current stateless operations](../../../api/foundation.md) need no request keys. Production contracts and engineering reports appear separately.
+The order and payment histories below are hypothetical. The [current stateless operations](../../../docs/contracts/foundation.md) need no request keys. Production contracts and engineering reports appear separately.
 
 ## What survives a retry
 

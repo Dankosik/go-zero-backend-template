@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package e2e_test
 
@@ -71,7 +71,7 @@ func TestReceiptReplay(t *testing.T) {
 		tx, err := writer.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 		check(t, err)
 		t.Cleanup(func() { _ = postgres.Rollback(ctx, tx) })
-		_, inserted, err := idempotency.SaveTx(ctx, tx, scope, candidate, match(1))
+		_, inserted, err := idempotency.SaveTx(ctx, tx, scope, candidate)
 		check(t, err)
 		if !inserted {
 			t.Fatal("fresh reservation lost the election")
@@ -83,7 +83,7 @@ func TestReceiptReplay(t *testing.T) {
 	check(t, postgres.Rollback(ctx, begin()))
 	assertSQL(t, observer, "SELECT NOT EXISTS(TABLE app.effects) AND NOT EXISTS(TABLE app.request_receipt)")
 	winner := begin()
-	if _, err := idempotency.Lookup(ctx, peer, scope, match(1)); !errors.Is(err, pgx.ErrNoRows) {
+	if _, err := idempotency.Lookup(ctx, peer, scope); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatal("uncommitted receipt visible to another replica")
 	}
 	type result struct {
@@ -105,7 +105,10 @@ func TestReceiptReplay(t *testing.T) {
 				attempt.Intent = json.RawMessage(`{"quantity":2}`)
 			}
 			attempt.Response = json.RawMessage(`"other"`)
-			saved, inserted, err := idempotency.SaveTx(ctx, tx, scope, attempt, match(quantity))
+			saved, inserted, err := idempotency.SaveTx(ctx, tx, scope, attempt)
+			if err == nil && !inserted {
+				saved, err = saved.Match(match(quantity))
+			}
 			done <- result{saved, inserted, err}
 		}()
 		return done
@@ -143,7 +146,9 @@ func TestReceiptReplay(t *testing.T) {
 	restarted, err := postgres.NewPool(ctx, "calc", pg.Config("calc_app"))
 	check(t, err)
 	defer restarted.Close()
-	got, err := idempotency.Lookup(ctx, restarted, scope, match(1))
+	got, err := idempotency.Lookup(ctx, restarted, scope)
+	check(t, err)
+	got, err = got.Match(match(1))
 	check(t, err)
 	if !accepted(got) {
 		t.Fatal("independent replica did not recover the stored result")
@@ -154,7 +159,7 @@ func TestReceiptReplay(t *testing.T) {
 		{TenantID: scope.TenantID, PrincipalID: scope.PrincipalID, Operation: "release", Key: scope.Key},
 		{TenantID: scope.TenantID, PrincipalID: scope.PrincipalID, Operation: scope.Operation, Key: nextKey},
 	} {
-		if _, err := idempotency.Lookup(ctx, restarted, other, match(1)); !errors.Is(err, pgx.ErrNoRows) {
+		if _, err := idempotency.Lookup(ctx, restarted, other); !errors.Is(err, pgx.ErrNoRows) {
 			t.Fatal("receipt escaped its authorized scope")
 		}
 	}

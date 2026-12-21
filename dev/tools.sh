@@ -1,107 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export GOWORK=off GOTOOLCHAIN=local GOENV=off GOFLAGS=''
-root=$PWD
-go_version=$(awk '$1 == "go" {print $2}' go.mod)
-[[ $(go env GOVERSION) == "go$go_version" ]] || { echo "Use Go $go_version" >&2; exit 1; }
+export GOBIN="$PWD/.tools/bin"
+mkdir -p "$GOBIN"
+[[ $(go env GOVERSION) == "go$(awk '$1 == "go" {print $2}' go.mod)" ]] || { echo "Use Go from go.mod" >&2; exit 1; }
+go -C dev/tools install -mod=readonly tool
+go install github.com/nats-io/nats-server/v2@v2.15.4
+go install github.com/nats-io/natscli/nats@v0.5.2
 
-plugin() {
-  local name=$1 source=$2 checksum=$3 file
-  file="$DOCKER_CONFIG/cli-plugins/docker-$name"
-  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-    --max-time 120 --retry 2 -o "$file.download" "https://github.com/docker/$source"
-  printf '%s  %s\n' "$checksum" "$file.download" | sha256sum --check
-  chmod 0755 "$file.download"
-  mv "$file.download" "$file"
-}
-
-has_go_tool() {
-  local bin=$1 mod=$2 ver=$3
-  [[ -x $bin ]] || return 1
-  go version -m "$bin" 2>/dev/null | awk -v gv="go$go_version" -v m="$mod" -v v="$ver" '
-    NR == 1 { ok_go = ($2 == gv) }
-    $1 == "mod" && $2 == m && $3 == v { ok_mod = 1 }
-    END { exit !(ok_go && ok_mod) }
-  '
-}
-
-install_messaging_tools() {
-  go install github.com/nats-io/nats-server/v2@v2.15.4
-  go install github.com/nats-io/natscli/nats@v0.5.2
-}
-
-case "$1" in
-  plugins)
-    [[ $(uname -sm) == 'Linux x86_64' && ${DOCKER_CONFIG:-} == "${REPO_SCRATCH:?}/docker" ]] || exit 2
-    mkdir -p "$DOCKER_CONFIG/cli-plugins"
-    plugin buildx buildx/releases/download/v0.38.1/buildx-v0.38.1.linux-amd64 \
-      e25d5cd675092bb5d1d03632fdc46cdf3fede7b514dc5f023a105e00d3ce5ad4
-    plugin compose compose/releases/download/v5.8.1/docker-compose-linux-x86_64 \
-      cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359
-    docker buildx version
-    docker compose version
-    ;;
-  install|audit)
-    [[ $# == 1 || ( $1 == install && $# == 2 && $2 == --api ) ]] || { echo 'Use install [--api] or audit' >&2; exit 2; }
-    mkdir -p .tools/bin
-    stage=$(mktemp -d "$root/.tools/install.XXXXXXXX")
-    trap 'rm -r -- "$stage"' EXIT
-    export GOBIN="$stage/bin"
-    inputs=$(cksum dev/tools/go.mod dev/tools/go.sum)
-    if [[ $1 == install ]]; then
-      tools=(github.com/zeromicro/go-zero/tools/goctl)
-      verify=(verify-tools)
-      if [[ $# == 1 ]]; then
-        tools+=(google.golang.org/protobuf/cmd/protoc-gen-go google.golang.org/grpc/cmd/protoc-gen-go-grpc)
-      else
-        verify+=(goctl)
-      fi
-      go -C dev/tools install -mod=readonly "${tools[@]}"
-      PATH="$GOBIN:$PATH" python3 -IB dev/bindings.py "${verify[@]}"
-    else
-      go -C dev/tools install -mod=readonly golang.org/x/vuln/cmd/govulncheck
-      PATH="$GOBIN:$PATH" python3 -IB dev/bindings.py verify-tools govulncheck
-      go install github.com/google/go-licenses/v2@v2.0.1
-      CGO_ENABLED=0 go install -tags 'containers_image_openpgp exclude_graphdriver_btrfs exclude_graphdriver_devicemapper' go.podman.io/skopeo/cmd/skopeo@v1.25.2
-    fi
-    go -C dev/tools mod verify
-    [[ $(cksum dev/tools/go.mod dev/tools/go.sum) == "$inputs" ]] || { echo 'Tool manifests changed during installation' >&2; exit 1; }
-    mv "$GOBIN"/* .tools/bin/
-    ;;
-  messaging)
-    export GOBIN="$root/.tools/bin"
-    mkdir -p "$GOBIN"
-    if has_go_tool "$GOBIN/nats-server" github.com/nats-io/nats-server/v2 v2.15.4 &&
-       has_go_tool "$GOBIN/nats" github.com/nats-io/natscli v0.5.2; then
-      exit 0
-    fi
-    install_messaging_tools
-    ;;
-  messaging-linux)
-    [[ $2 == amd64 || $2 == arm64 ]] || { echo 'Expected amd64 or arm64' >&2; exit 2; }
-    dest="$root/.tools/bin/linux-$2"
-    mkdir -p "$dest"
-    stage=$(mktemp -d "$root/.tools/nats.XXXXXXXX")
-    trap 'rm -r -- "$stage"' EXIT
-    GOMODCACHE=$(go env GOMODCACHE)
-    export GOMODCACHE GOPATH="$stage" GOBIN='' GOOS=linux GOARCH="$2" CGO_ENABLED=0
-    install_messaging_tools
-    bin="$stage/bin"
-    if [[ -d "$bin/linux_$2" ]]; then bin="$bin/linux_$2"; fi
-    mv "$bin/nats" "$bin/nats-server" "$dest/"
-    ;;
-  core|image)
-    go version
-    git --version
-    just --version
-    python3 -IB dev/bindings.py verify-tools
-    if [[ $1 != core ]]; then
-      docker version --format '{{.Server.Version}}'
-      docker compose version
-      docker buildx version
-      jq --version
-    fi
-    ;;
-  *) echo 'Use install, messaging, messaging-linux, audit, core or image' >&2; exit 2 ;;
+case "$(uname -sm)" in
+  'Darwin arm64') target=darwin-arm64; digest=7bf59e81ba20e523cf31bfad4cb2664fec300456bf9014b35cba6d49e5d5c5aa ;;
+  'Linux x86_64') target=linux-x64; digest=def514307e277cb4cd3a9de2c5c7b8eb1b600d02466afe45266b55737a2d6cc0 ;;
+  'Linux aarch64') target=linux-arm64; digest=75deab7c0b2982f6806fdde1ba03d7505d06d5c906e34793d985177351d48b77 ;;
+  *) echo "Unsupported Squawk platform" >&2; exit 1 ;;
 esac
+tool="$GOBIN/squawk"
+if [[ ! -x $tool ]] || ! echo "$digest  $tool" | shasum -a 256 -c -; then
+  temp=$(mktemp "$GOBIN/squawk.XXXXXXXX")
+  trap 'rm -f "$temp"' EXIT
+  curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 --retry 2 -o "$temp" \
+    "https://github.com/sbdchd/squawk/releases/download/v2.75.0/squawk-$target"
+  echo "$digest  $temp" | shasum -a 256 -c -
+  chmod 755 "$temp"
+  mv "$temp" "$tool"
+fi

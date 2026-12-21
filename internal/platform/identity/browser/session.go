@@ -6,7 +6,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"example.com/backend/internal/platform/identity"
+	"example.com/backend/internal/platform/identity/bearer"
 )
 
 func (row session) matches(access identity.Access) bool {

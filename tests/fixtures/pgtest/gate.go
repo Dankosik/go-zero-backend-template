@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package pgtest
 

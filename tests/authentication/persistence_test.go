@@ -1,4 +1,4 @@
-//go:build auth
+//go:build integration
 
 package authentication_test
 
@@ -11,7 +11,7 @@ import (
 	"example.com/backend/internal/platform/identity/browser"
 )
 
-func TestStoredSessionsProtectCredentialsAcrossKeyRotation(t *testing.T) {
+func testStoredSessionsProtectCredentialsAcrossKeyRotation(t *testing.T) {
 	f := setup(t)
 	c := f.login(t, "device-a")
 	first := f.idp.Latest()
@@ -51,7 +51,7 @@ func (f *fixture) assertSealed(t *testing.T, secrets ...string) {
 	}
 }
 
-func TestIdleAndAbsoluteExpiryAndSelectiveCleanup(t *testing.T) {
+func testIdleAndAbsoluteExpiryAndSelectiveCleanup(t *testing.T) {
 	f := setup(t)
 	c := f.login(t, "idle")
 	f.exec(t, `UPDATE identity_sessions SET idle_until=statement_timestamp()+interval '10 seconds',
@@ -87,7 +87,7 @@ func TestIdleAndAbsoluteExpiryAndSelectiveCleanup(t *testing.T) {
 	expect(t, f.api, get(callback, binding), 303)
 }
 
-func TestLocalLogoutSurvivesUnavailableProviderAndStoreRecovery(t *testing.T) {
+func testLocalLogoutSurvivesUnavailableProviderAndStoreRecovery(t *testing.T) {
 	f := setup(t)
 	peer := f.replica(t)
 	c := f.login(t, "device-a")
@@ -123,7 +123,7 @@ func TestLocalLogoutSurvivesUnavailableProviderAndStoreRecovery(t *testing.T) {
 	csrf(t, peer, f.login(t, "device-b"))
 }
 
-func TestRestoreDiscardsSessionsAndAttemptsButPreservesProductData(t *testing.T) {
+func testRestoreDiscardsSessionsAndAttemptsButPreservesProductData(t *testing.T) {
 	f := setup(t)
 	c := f.login(t, "device-a")
 	token := csrf(t, f.api, c)
@@ -146,7 +146,7 @@ func TestRestoreDiscardsSessionsAndAttemptsButPreservesProductData(t *testing.T)
 	f.count(t, "SELECT count(*) FROM confirmations WHERE account_id='"+account+"' AND value=5", 1)
 }
 
-func TestLoginSucceedsAfterPriorSessionPrunedOrRevoked(t *testing.T) {
+func testLoginSucceedsAfterPriorSessionPrunedOrRevoked(t *testing.T) {
 	for _, cause := range []string{"expired-pruned", "already-logged-out", "backchannel-revoked", "other-client"} {
 		t.Run(cause, func(t *testing.T) {
 			f := setup(t)

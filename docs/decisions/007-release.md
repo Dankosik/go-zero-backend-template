@@ -17,7 +17,7 @@ A successful backend check establishes only the behavior it observed. Record sep
 
 [Verify the selected image group](../operations/release.md) with its peers and database siblings. Keep the executable identity, configuration, migration inputs, notices and corresponding source for each shipped artifact. Check shared changes against their callers. Use full repository verification to cover the common runtime and retained examples.
 
-Adopters take source. No recipient requires a separately sealed starter archive or compatibility with earlier starter versions. Retire the transfer rehearsal, test keys and frozen starter binaries. The image driver still uses one loopback registry because scanners and probes must consume the exact executable manifest. Revisit transfer verification when a recipient and a trusted distribution channel exist.
+Adopters [take source](003-distribution.md). The [image smoke](010-build.md) covers a representative command. The adopting product owns release packaging, inventories, provenance, vulnerability checks, distribution and verification of the bytes it ships.
 
 ## Safe application changes
 

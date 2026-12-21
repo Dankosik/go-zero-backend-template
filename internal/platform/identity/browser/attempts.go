@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"time"
 
-	"example.com/backend/internal/platform/identity"
+	"example.com/backend/internal/platform/identity/bearer"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"

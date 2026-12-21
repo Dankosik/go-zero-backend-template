@@ -12,17 +12,13 @@ RUN test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' go.mod)" \
 COPY . .
 ARG TARGETOS
 ARG TARGETARCH
-ARG SERVICE
-ARG COMMAND
+ARG TARGET=./examples/standalone/cmd/standalone
 RUN --network=none --mount=type=cache,target=/root/.cache/go-build,sharing=locked \
     GOPROXY=off CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" \
-    go build -mod=readonly -pgo=off -trimpath -buildvcs=false -o /out/app "./services/$SERVICE/cmd/$COMMAND" \
+    go build -mod=readonly -pgo=off -trimpath -buildvcs=false -o /out/app "$TARGET" \
     && sha256sum -c /tmp/modules.sha256
 
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
-ARG SOURCE
-ARG REVISION
-LABEL org.opencontainers.image.source="$SOURCE" org.opencontainers.image.revision="$REVISION"
 COPY --from=builder --chown=0:0 --chmod=0555 /out/app /app
 USER 65532:65532
 ENTRYPOINT ["/app"]

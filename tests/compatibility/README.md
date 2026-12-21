@@ -1,6 +1,6 @@
 # Contract and reader compatibility
 
-Use `just schema` to lint the local schemas. Run `just contracts BASE_SHA` in a clean checkout with the [pinned tools](../../dev/README.md) and a distinct ancestor. The [contract checks](../../dev/contracts.py) read baseline files as Git objects without executing baseline code.
+Use `buf lint` for current schemas and `just check` for reproducible bindings and Go tests. A product owner compares its schemas with the last supported release before rollout.
 
 * Inspect removed commands and changed peers. A Git deletion cannot stop a deployed process or prove its work has drained.
 * Review HTTP source changes at the operation boundary. The [process suite](../contract/foundation_test.go) exercises the actual HTTP and RPC services.

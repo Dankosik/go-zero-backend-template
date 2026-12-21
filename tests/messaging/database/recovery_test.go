@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package database_test
 
@@ -14,7 +14,7 @@ func TestRecoveryConstraints(t *testing.T) {
 	c := pgtest.Start(t)
 	for _, owner := range []string{"audit", "projection"} {
 		t.Run(owner, func(t *testing.T) {
-			c.Provision(t, fixture, owner, "worker")
+			c.Provision(t, fixture+"/"+owner, owner, "worker")
 			db := connect(t, c.DSN(owner+"_worker"))
 			sql(t, db, `INSERT INTO app.inbox_quarantine
 				(logical_consumer,stream,stream_generation,stream_sequence,subject,original_headers,

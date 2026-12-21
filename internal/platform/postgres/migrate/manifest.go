@@ -1,0 +1,146 @@
+package migrate
+
+import (
+	"crypto/sha256"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+type Source struct {
+	Version int64  `json:"version"`
+	Name    string `json:"name"`
+	SHA256  string `json:"sha256"`
+}
+
+func NewSource(version int64, name string, data []byte) Source {
+	return Source{Version: version, Name: name, SHA256: digest(data)}
+}
+
+type manifest struct {
+	Profile
+	Owner    string   `json:"owner"`
+	Target   string   `json:"target"`
+	Revision string   `json:"revision"`
+	Image    string   `json:"image"`
+	Binary   string   `json:"binary"`
+	Check    string   `json:"check"`
+	Files    []Source `json:"files"`
+}
+
+type Profile struct {
+	Roles []string      `json:"roles"`
+	River *RiverRelease `json:"river,omitzero"`
+}
+
+type RiverRelease struct {
+	Line   string   `json:"line"`
+	Module string   `json:"module"`
+	Target int      `json:"target"`
+	Files  []Source `json:"files"`
+}
+
+func (o Options) Plan() (Profile, error) {
+	if !slices.Equal(o.Roles, []string{"worker"}) && !slices.Equal(o.Roles, []string{"app", "worker"}) &&
+		(o.River != nil || !slices.Equal(o.Roles, []string{"app"})) {
+		return Profile{}, ErrBundle
+	}
+	p := Profile{Roles: o.Roles}
+	if o.River != nil {
+		var err error
+		if p.River, err = o.River.Plan(); err != nil || p.River == nil {
+			return Profile{}, ErrBundle
+		}
+	}
+	return p, nil
+}
+
+func (p Profile) Equal(want Profile) bool {
+	if !slices.Equal(p.Roles, want.Roles) || (p.River == nil) != (want.River == nil) {
+		return false
+	}
+	r, w := p.River, want.River
+	return r == nil || r.Line == w.Line && r.Module == w.Module && r.Target == w.Target && slices.Equal(r.Files, w.Files)
+}
+
+var (
+	ErrBundle  = errors.New("migration_bundle")
+	commitName = regexp.MustCompile(`^[a-f0-9]{40}$`)
+	digestName = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+)
+
+func digest(b []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(b)) }
+
+func executableDigest() (string, error) {
+	path, err := os.Executable()
+	if err != nil {
+		return "", ErrBundle
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", ErrBundle
+	}
+	hash := sha256.New()
+	_, err = io.Copy(hash, f)
+	if errors.Join(err, f.Close()) != nil {
+		return "", ErrBundle
+	}
+	return fmt.Sprintf("sha256:%x", hash.Sum(nil)), nil
+}
+
+func regularFile(name string) ([]byte, error) {
+	info, err := os.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, ErrBundle
+	}
+	data, err := os.ReadFile(name)
+	if err != nil || len(data) == 0 {
+		return nil, ErrBundle
+	}
+	return data, nil
+}
+
+func (o Options) admit(profile Profile, files []Source) (string, string, error) {
+	var check []byte
+	if o.VerifyFile != "" {
+		var err error
+		check, err = regularFile(o.VerifyFile)
+		if err != nil || strings.TrimSpace(string(check)) == "" {
+			return "", "", ErrBundle
+		}
+	}
+	record := filepath.Join(filepath.Dir(o.Dir), "manifest.json")
+	r := o.Release
+	if r == nil {
+		if _, err := os.Lstat(record); !errors.Is(err, os.ErrNotExist) {
+			return "", "", ErrBundle
+		}
+		return "local", string(check), nil
+	}
+	if len(check) == 0 || !commitName.MatchString(r.Revision) || !digestName.MatchString(r.Image) || !digestName.MatchString(r.Manifest) {
+		return "", "", ErrBundle
+	}
+	data, err := regularFile(record)
+	if err != nil || digest(data) != r.Manifest {
+		return "", "", ErrBundle
+	}
+	var m manifest
+	if json.Unmarshal(data, &m, json.RejectUnknownMembers(true)) != nil || m.Owner != o.Owner || m.Revision != r.Revision ||
+		m.Image != r.Image || !slices.Equal(m.Files, files) || !m.Profile.Equal(profile) || m.Check != digest(check) {
+		return "", "", ErrBundle
+	}
+	if service, command, ok := strings.Cut(m.Target, "/"); !ok || service != o.Owner || command == "" || strings.Contains(command, "/") {
+		return "", "", ErrBundle
+	}
+	binary, err := executableDigest()
+	if err != nil || m.Binary != binary {
+		return "", "", ErrBundle
+	}
+	return r.Manifest, string(check), nil
+}

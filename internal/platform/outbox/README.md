@@ -1,6 +1,6 @@
 # Transactional Outbox
 
-[Catalog](../README.md) · [Architecture and failure analysis](../../../docs/patterns/research/transactional-outbox.md) · [Delivery decision](../../../docs/decisions/005-delivery-profile.md) · [Orders](../../../services/orders/README.md)
+[Catalog](../README.md) · [Architecture and failure analysis](../../../docs/patterns/research/transactional-outbox.md) · [Delivery decision](../../../docs/decisions/005-delivery-profile.md) · [Orders](../../../examples/messaging/orders/README.md)
 
 **Promise.** A winning business write and its publication obligation commit together. A River job stores that obligation. The service supplies a stable event identity, versioned payload and subject. The relay owns delivery.
 
@@ -16,6 +16,8 @@ An interrupted authorization can return the attempt to River before sending. Onc
 
 ## Enqueue and deliver
 
+Copy [record](record/) and [event](../event/) for the producer. The Go package in `record` is named `outbox`. The [relay](relay/) worker and [repair](repair/) command use separate packages so a producer can record its obligation without importing JetStream.
+
 Set both `Authorize` and `Publish` before calling `jobs.Run`. An incomplete relay prevents the registry from starting, including other queues in that process.
 
 Call `outbox.Record(ctx, tx, client, destination, msg)` on the winning transaction. Pass the existing River inserter, the stream name and an encoded event with the producer's approved headers. The producer needs only PostgreSQL. Record validates and copies the event, keeps an approved traceparent or captures the active span when absent, and inserts one `publish_event_v1` job. Store the returned `EventID`, `JobID` and `Binding[:]` with the decision before committing. Return any error to the transaction owner for rollback.
@@ -28,7 +30,7 @@ The worker registers `relay.Worker` on `outbox.Queue` with bounded concurrency. 
 
 Start with [TestPublicationDecisions](../../../tests/e2e/publication_test.go). Follow `save` from the winning insert through `Routes.Record`, then the missing-grant rollback, replay and relay registration. The same check exercises an API producer and a consuming worker that publishes a follow-up.
 
-**Writer.** Supply the product's versioned event, stable ID and [Routes](routes.go) map from each approved `event.Binding` to its stream. Encode each event once after winning the business write. Pass the same pgx transaction and [River inserter](../jobs/enqueue/client.go). The API needs no broker client or credentials.
+**Writer.** Supply the product's versioned event, stable ID and [Routes](record/routes.go) map from each approved `event.Binding` to its stream. Encode each event once after winning the business write. Pass the same pgx transaction and [River inserter](../jobs/enqueue/client.go). The API needs no broker client or credentials.
 
 ```go
 _, err := routes.Record(ctx, tx, inserter, msg)
@@ -37,11 +39,11 @@ return err
 
 Roll back on any error. A replay must recover the prior decision without calling Record again.
 
-**Schema.** Follow the [Jobs role plan and migration order](../jobs/README.md#enqueue-and-execute). `Routes.Record` inserts one row in `app.outbox_publication` per job. Add the [schema](schema.sql) to the owner's migrations with `__APP__` set to the writing login (app or worker) and `__OWNER__` to the database owner name. Keep the decision rows and readers through the retry and recovery window. If the owner stores the binding on a custom receipt, follow [Orders](../../../tests/adoption/testdata/messaging/services/orders/internal/repository/draft.go) for the [lower-level writer](#enqueue-and-deliver) and supply the corresponding authorization check.
+**Schema.** Follow the [Jobs role plan and migration order](../jobs/README.md#enqueue-and-execute). `Routes.Record` inserts one row in `app.outbox_publication` per job. Add the [schema](record/schema.sql) to the owner's migrations with `__APP__` set to the writing login (app or worker) and `__OWNER__` to the database owner name. Keep the decision rows and readers through the retry and recovery window. If the owner stores the binding on a custom receipt, follow [Orders](../../../examples/messaging/orders/internal/repository/draft.go) for the [lower-level writer](#enqueue-and-deliver) and supply the corresponding authorization check.
 
-**Relay.** With the worker login check `routes.CheckAccess(ctx, pool)` before starting River. In `relay.Worker.Authorize`, call `routes.Authorize(ctx, pool, jobID, pub)` before each send. For process wiring see the [registry](../../../tests/adoption/testdata/messaging/services/orders/internal/jobregistry/registry.go), [command](../../../tests/adoption/testdata/messaging/services/orders/cmd/orders-worker/main.go), [settings](../../../tests/adoption/testdata/messaging/services/orders/etc/orders-worker.yaml) and [broker rights](../../../deploy/nats/README.md). Leave synthetic identities, `RELAY_*` barriers and shop rules in the fixture.
+**Relay.** With the worker login check `routes.CheckAccess(ctx, pool)` before starting River. In `relay.Worker.Authorize`, call `routes.Authorize(ctx, pool, jobID, pub)` before each send. For process wiring see the [registry](../../../examples/messaging/orders/internal/jobregistry/registry.go), [command](../../../examples/messaging/orders/cmd/orders-worker/main.go), [settings](../../../examples/messaging/orders/etc/orders-worker.yaml) and [broker rights](../../../deploy/nats/README.md). Leave synthetic identities, `RELAY_*` barriers and shop rules in the fixture.
 
-**Subscriber.** Broker confirmation alone cannot establish the consumer's effect. Follow [Audit](../../../tests/adoption/testdata/messaging/services/audit/internal/consumer/audit.go) to commit the [Inbox receipt](../inbox/README.md) and effect before ACK. Exercise [interruption and redelivery](../../../tests/e2e/README.md).
+**Subscriber.** Broker confirmation alone cannot establish the consumer's effect. Follow [Audit](../../../examples/messaging/audit/internal/consumer/audit.go) to commit the [Inbox receipt](../inbox/README.md) and effect before ACK. Exercise [interruption and redelivery](../../../tests/e2e/README.md).
 
 ## Investigate a final claim
 

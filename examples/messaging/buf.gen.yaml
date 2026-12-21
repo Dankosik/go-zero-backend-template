@@ -1,0 +1,7 @@
+version: v2
+plugins:
+  - local: protoc-gen-go
+    out: .
+    opt:
+      - module=example.com/backend/examples/messaging
+      - Morders/events/v1/order_drafted.proto=example.com/backend/examples/messaging/internal/gen/events/orders/v1;orderseventsv1

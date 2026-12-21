@@ -8,7 +8,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"example.com/backend/internal/platform/identity"
+	"example.com/backend/internal/platform/identity/bearer"
 )
 
 type session struct {

@@ -2,12 +2,13 @@
 !go.mod
 !go.sum
 !internal/**
-!services/**
+!examples/**
+!cmd/**
 **/.*
 **/*_test.go
 **/testdata
 **/etc
-**/smoke
+**/integration
 **/*.key
 **/*.pem
 **/*.p12

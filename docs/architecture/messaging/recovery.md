@@ -1,6 +1,6 @@
 # Quarantine, reconciliation and recovery
 
-[Stage 4 guide](README.md) · [Failure matrix](failures.md) · [Retention budgets](operations.md) · [Restore acceptance](verification.md)
+[Messaging guide](README.md) · [Failure matrix](failures.md) · [Retention budgets](operations.md) · [Restore acceptance](verification.md)
 
 The subscriber owns each required effect until it can show an applied effect, a verified prior outcome or an authorized disposition. Keep all other cases visible as unresolved. See the [local checks and deployment exercises](../../operations/restore.md) before relying on these procedures.
 
@@ -14,7 +14,7 @@ The subscriber owns each required effect until it can show an applied effect, a 
 | Last pull fails, notice lost | The [independent scan](../../../internal/platform/inbox/reconcile/README.md) compares retained originals with subscriber evidence even when the handler has stopped. It captures missing work for authorized repair. Expired or conflicting evidence stays unresolved. |
 | Provider accepts, reply lost | A provider owns its external outcome. Preserve the attempt and reference, stop further sends and compensation, then inquire under that reference. An absent local result cannot prove provider failure. Follow the [provider exercise](../../operations/restore.md#qualify-the-deployment) for the actual integration. |
 
-**Rebuildable views.** If the only promise is the latest state, an owner can rebuild from an authoritative snapshot plus changes after its verified revision. Fence or mark the view stale during rebuild and check it before serving. This gives up proof of each intermediate transition and can cost a full reload. Audit needs every fact. The [Projection example](../../../tests/adoption/testdata/messaging/services/projection/) owes a continuation for every accepted revision, so it parks successors and recovers predecessors. Replacing either history with current state would hide missing work.
+**Rebuildable views.** If the only promise is the latest state, an owner can rebuild from an authoritative snapshot plus changes after its verified revision. Fence or mark the view stale during rebuild and check it before serving. This gives up proof of each intermediate transition and can cost a full reload. Audit needs every fact. The [Projection example](../../../examples/messaging/projection/) owes a continuation for every accepted revision, so it parks successors and recovers predecessors. Replacing either history with current state would hide missing work.
 
 ## Choose a recovery path
 
@@ -35,7 +35,7 @@ A surge in failures may be a deployment problem. [Zalando's incident report](htt
 
 **Producer.** Keep exhausted River rows with versioned arguments, original bytes, route, attempts and status. Use restricted inspection and a durable decision log. Avoid a second producer quarantine containing the same payload. Before retry, check status, business decision, any confirmed publication and any external outcome. [JobRetryTx](https://github.com/riverqueue/river/blob/v0.51.2/client.go#L1669-L1692) can record the operator decision and re-enable a job atomically. It can re-enable several terminal states and leaves running jobs untouched. Restrict its use to authorized cases and verify the returned result. A normal buyer request cannot initiate it.
 
-**Consumer.** Capture enough data to recover after the broker copy expires. The [Audit schema and redrive journal](../../../tests/adoption/testdata/messaging/services/audit/migrations/) retain the following evidence.
+**Consumer.** Capture enough data to recover after the broker copy expires. The [Audit schema and redrive journal](../../../examples/messaging/audit/migrations/) retain the following evidence.
 
 ```text
 quarantine_id, logical_consumer

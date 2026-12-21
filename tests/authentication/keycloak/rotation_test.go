@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/identity"
+	"example.com/backend/internal/platform/identity/bearer"
 )
 
 func (k *realm) rotation(t *testing.T, run chrome, apps []replica, first *pair, logout string, expires time.Time) {

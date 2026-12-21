@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package pgtest
 
@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/probe"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 type Cluster struct {
@@ -25,6 +25,7 @@ type Cluster struct {
 	root      string
 	dir       string
 	passwords map[string]string
+	migrators map[string]string
 }
 
 func check(t *testing.T, err error) {
@@ -54,6 +55,7 @@ func Start(t *testing.T) *Cluster {
 	c := &Cluster{
 		root: filepath.Dir(run(t, "", "go", "env", "GOMOD")), dir: t.TempDir(),
 		passwords: map[string]string{"postgres": string(raw)},
+		migrators: make(map[string]string),
 	}
 	probe.IssueTLS(t, c.dir, "postgres")
 	server := c.dir + "/postgres"
@@ -106,17 +108,23 @@ func (c *Cluster) Prepare(t *testing.T, owner, roles string) {
 
 func (c *Cluster) Migration(t *testing.T, root, owner string) *exec.Cmd {
 	t.Helper()
-	cmd := exec.CommandContext(t.Context(), c.dir+"/migrate", owner)
+	return c.MigrationFrom(t, root, root, owner)
+}
+
+func (c *Cluster) MigrationFrom(t *testing.T, source, root, owner string) *exec.Cmd {
+	t.Helper()
+	source, err := filepath.Abs(source)
+	check(t, err)
+	path, ok := c.migrators[source]
+	if !ok {
+		path = fmt.Sprintf("%s/migrate-%d", c.dir, len(c.migrators))
+		run(t, source, "go", "build", "-o", path, "./cmd/migrate")
+		c.migrators[source] = path
+	}
+	cmd := exec.CommandContext(t.Context(), path)
 	cmd.Dir = root
 	cfg := c.Config(owner + "_migrator")
 	cmd.Env = []string{"DATA_ADDRESS=" + cfg.Address, "DATA_PASSWORD_FILE=" + cfg.PasswordFile, "DATA_CA_FILE=" + cfg.CAFile}
-	if _, err := os.Stat(cmd.Path); os.IsNotExist(err) {
-		source := c.root
-		if _, err := os.Stat(filepath.Join(root, "go.mod")); err == nil {
-			source = root
-		}
-		run(t, source, "go", "build", "-o", cmd.Path, "./dev/migrate")
-	}
 	return cmd
 }
 

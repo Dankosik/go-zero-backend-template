@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package database_test
 
@@ -20,7 +20,7 @@ import (
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
-const fixture = "../../adoption/testdata/messaging"
+const fixture = "../../../examples/messaging"
 
 func check(t *testing.T, err error) {
 	t.Helper()
@@ -95,20 +95,20 @@ func TestWorkerRoles(t *testing.T) {
 	c.Prepare(t, "orders", "app")
 	owner := connect(t, c.AdminDSN("orders"))
 	sql(t, owner, "GRANT TEMP ON DATABASE orders TO orders_migrator")
-	migration(t, c.Migration(t, fixture, "orders"), "postgres_target")
+	migration(t, c.Migration(t, fixture+"/orders", "orders"), "postgres_target")
 	sql(t, owner, "REVOKE TEMP ON DATABASE orders FROM orders_migrator")
-	migration(t, c.Migration(t, fixture, "orders"), "migration_history")
+	migration(t, c.Migration(t, fixture+"/orders", "orders"), "migration_history")
 	assert(t, owner, "SELECT to_regclass('migrations.release_file') IS NULL")
 	sql(t, owner, "CREATE ROLE orders_worker LOGIN; GRANT USAGE ON SCHEMA app TO orders_worker; GRANT pg_monitor TO orders_worker")
-	migration(t, c.Migration(t, fixture, "orders"), "migration_history")
+	migration(t, c.Migration(t, fixture+"/orders", "orders"), "migration_history")
 	sql(t, owner, "REVOKE pg_monitor FROM orders_worker; GRANT USAGE ON SCHEMA migrations TO orders_worker")
-	migration(t, c.Migration(t, fixture, "orders"), "migration_history")
-	c.Provision(t, fixture, "audit", "worker")
+	migration(t, c.Migration(t, fixture+"/orders", "orders"), "migration_history")
+	c.Provision(t, fixture+"/audit", "audit", "worker")
 	auditAdmin := connect(t, c.AdminDSN("audit"))
 	sql(t, auditAdmin, "ALTER DEFAULT PRIVILEGES FOR ROLE audit_migrator GRANT EXECUTE ON ROUTINES TO PUBLIC")
-	migration(t, c.Migration(t, fixture, "audit"), "migration_history")
+	migration(t, c.Migration(t, fixture+"/audit", "audit"), "migration_history")
 	sql(t, auditAdmin, "ALTER DEFAULT PRIVILEGES FOR ROLE audit_migrator REVOKE EXECUTE ON ROUTINES FROM PUBLIC")
-	migration(t, c.Migration(t, fixture, "audit"), "applied=0")
+	migration(t, c.Migration(t, fixture+"/audit", "audit"), "applied=0")
 	audit := connect(t, c.DSN("audit_worker"))
 	assert(t, audit, "SELECT session_user='audit_worker' AND to_regrole('audit_app') IS NULL")
 	for _, statement := range []string{"CREATE TABLE app.extra(v int)", "CREATE TEMP TABLE extra(v int)", "SELECT * FROM migrations.release_file"} {
@@ -128,7 +128,7 @@ func TestWorkerRoles(t *testing.T) {
 		t.Fatal("worker able to connect across services")
 	}
 	openPool(t, c, "audit_worker")
-	c.Provision(t, fixture, "projection", "worker")
+	c.Provision(t, fixture+"/projection", "projection", "worker")
 	projection := connect(t, c.DSN("projection_worker"))
 	assert(t, projection, "SELECT to_regrole('projection_app') IS NULL AND has_column_privilege('app.river_job','kind','UPDATE')")
 }
@@ -139,7 +139,7 @@ func (task) Kind() string { return "test_task" }
 
 func TestRiverPrivileges(t *testing.T) {
 	c := pgtest.Start(t)
-	c.Provision(t, fixture, "orders", "app,worker")
+	c.Provision(t, fixture+"/orders", "orders", "app,worker")
 	api := openPool(t, c, "orders_app")
 	workers := openPool(t, c, "orders_worker")
 	client, err := river.NewClient(riverpgxv5.New(api), &river.Config{Schema: "app"})

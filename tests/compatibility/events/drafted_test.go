@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"example.com/backend/internal/platform/event"
-	"example.com/backend/internal/platform/testkit/retained"
+	"example.com/backend/tests/fixtures/retained"
 )
 
 func TestRetainedIdentities(t *testing.T) {

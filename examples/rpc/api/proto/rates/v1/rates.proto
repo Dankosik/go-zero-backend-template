@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package rates.v1;
+
+option go_package = "example.com/backend/examples/rpc/gen/ratesv1";
+
+service RatesService {
+  rpc GetRate(GetRateRequest) returns (GetRateResponse);
+}
+
+message GetRateRequest {
+  optional string tier = 1;
+}
+
+message GetRateResponse {
+  optional string tier = 1;
+  optional int64 rate_bps = 2;
+}

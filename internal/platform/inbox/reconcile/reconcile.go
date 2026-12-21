@@ -13,7 +13,7 @@ import (
 	js "github.com/nats-io/nats.go/jetstream"
 
 	"example.com/backend/internal/platform/event"
-	"example.com/backend/internal/platform/inbox"
+	"example.com/backend/internal/platform/inbox/consume"
 )
 
 var (

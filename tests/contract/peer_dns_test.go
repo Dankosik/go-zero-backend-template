@@ -1,5 +1,3 @@
-//go:build foundation
-
 package contract_test
 
 import (
@@ -17,11 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/gen/ratesv1"
-	"example.com/backend/internal/platform/local"
+	"example.com/backend/examples/rpc/gen/ratesv1"
 	"example.com/backend/internal/platform/peer"
-	"example.com/backend/internal/platform/testkit/mtls"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
+	"example.com/backend/tests/fixtures/mtls"
 
 	"github.com/zeromicro/go-zero/rest"
 	"golang.org/x/net/dns/dnsmessage"
@@ -134,6 +132,7 @@ func TestPeerRestart(t *testing.T) {
 		callRates(t, target, os.Getenv("TEST_RATES_DIR"))
 		return
 	}
+	t.Parallel()
 	dir, next := t.TempDir(), t.TempDir()
 	var overlap []byte
 	for _, mount := range []string{dir, next} {
@@ -219,6 +218,16 @@ func callRates(t *testing.T, target, dir string) {
 }
 
 func TestPeerAddressChange(t *testing.T) {
+	if os.Getenv("TEST_ISOLATED_RESOLVER") == "" {
+		t.Parallel()
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.v", "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), "TEST_ISOLATED_RESOLVER=1")
+		output, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(output), "--- PASS: "+t.Name()+" (") {
+			t.Fatalf("isolated resolver: %v\n%s", err, output)
+		}
+		return
+	}
 	dir := t.TempDir()
 	if err := mtls.Write(dir, "quotes.test"); err != nil {
 		t.Fatal(err)

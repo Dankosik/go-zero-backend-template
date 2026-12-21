@@ -6,22 +6,22 @@ An agent assembles the backend with ordinary Go code and [product-owned source](
 
 ## Implemented local path
 
-The [protected Notes fixture](../../tests/adoption/testdata/notes/cmd/protected/main.go), [Invitations](../../tests/adoption/invitations/internal/app/server.go) and Standalone share the HTTP router, admission rules, header bounds and drain. Both protected commands use HTTPS and an authoritative database check. Notes uses a test credential. Invitations verifies a Bearer access token against configured issuer trust. Standalone needs no store. See the [runtime decision](../decisions/foundation.md#protected-transports) and [operating contract](../operations/README.md#protected-service-runtime).
+[Invitations](../../examples/invitations/internal/app/server.go) and Standalone share the HTTP router, admission rules, header bounds and drain. Invitations serves HTTPS, verifies a Bearer access token against configured issuer trust and checks current database rights. Standalone needs no store. See the [runtime decision](../decisions/foundation.md#protected-transports) and [operating contract](../operations/README.md#protected-service-runtime).
 
 For durable delivery, follow the [Messaging guide](messaging/README.md) and [acceptance boundaries](messaging/ownership.md). Check the [qualification evidence](messaging/qualification.md) before relying on a particular guarantee.
 
-The [standalone API](../../services/standalone/cmd/standalone/main.go) requires only its own YAML configuration. [Quotes](../../services/quotes/cmd/quotes/main.go) and [Rates](../../services/rates/cmd/rates/main.go) run as different processes. Both API commands mount generated routes on go-zero REST. Rates registers the generated unary server on zrpc. Selecting a peer adds a typed client. Each API owns the [readiness checks](../decisions/foundation.md#signals-and-recovery) for the operations it serves.
+The [standalone API](../../examples/standalone/cmd/standalone/main.go) requires only its own YAML configuration. [Quotes](../../examples/rpc/quotes/cmd/quotes/main.go) and [Rates](../../examples/rpc/rates/cmd/rates/main.go) run as different processes. Both API commands mount generated routes on go-zero REST. Rates registers the generated unary server on zrpc. Selecting a peer adds a typed client. Each API owns the [readiness checks](../decisions/foundation.md#signals-and-recovery) for the operations it serves.
 
-1. The [Quote handler](../../services/quotes/internal/handler/quotehandler.go) accepts strict JSON, verifies presence and translates public errors. It assembles the operation with a single lookup function.
-2. The [use case](../../services/quotes/internal/logic/quotelogic.go) checks the source, tier and amount before deciding whether to call out. The free path stays local. Fee arithmetic and rounding are independent of HTTP and RPC.
-3. The [Rates adapter](../../services/quotes/internal/clients/rates.go) calls the shared stub and verifies presence and tier identity. Quotes bounds the rate before multiplication. [Rates logic](../../services/rates/internal/logic/getratelogic.go) owns the price table.
-4. [ServiceContext](../../services/quotes/internal/svc/servicecontext.go) owns one client connection. REST returns from drain before that connection closes. No service imports another service.
+1. The [Quote handler](../../examples/rpc/quotes/internal/handler/quotehandler.go) accepts strict JSON, verifies presence and translates public errors. It assembles the operation with a single lookup function.
+2. The [use case](../../examples/rpc/quotes/internal/logic/quotelogic.go) checks the source, tier and amount before deciding whether to call out. The free path stays local. Fee arithmetic and rounding are independent of HTTP and RPC.
+3. The [Rates adapter](../../examples/rpc/quotes/internal/clients/rates.go) calls the shared stub and verifies presence and tier identity. Quotes bounds the rate before multiplication. [Rates logic](../../examples/rpc/rates/internal/logic/getratelogic.go) owns the price table.
+4. [ServiceContext](../../examples/rpc/quotes/internal/svc/servicecontext.go) owns one client connection. REST returns from drain before that connection closes. No service imports another service.
 
-[Runtime decisions](../decisions/foundation.md) cover each adjustment to native defaults. [Generation](../../dev/README.md) maps goctl output to these paths. The [Orders and Audit examples](../../tests/adoption/testdata/messaging/services) use explicit worker commands with their own configuration, database login and effect probes. These examples use synthetic data in disposable environments.
+[Runtime decisions](../decisions/foundation.md) cover each adjustment to native defaults. [Generation](../../dev/README.md) maps goctl output to these paths. The [Orders and Audit examples](../../examples/messaging) use explicit worker commands with their own configuration and database login. Integration tests add synthetic data and effect probes.
 
 ## Four responsibilities
 
-The [data profile](../decisions/011-postgres.md) adds an optional connection constructor and a separately built tool. The [Notes example](../../tests/adoption/testdata/notes/services/notes) shows the process wiring and SQL. The process owns the pool and shutdown. A transaction participant receives the active transaction and cannot select a different connection.
+The [data profile](../decisions/011-postgres.md) adds an optional connection constructor and a separately built tool. The [Notes example](../../examples/notes) shows the process wiring and SQL. The process owns the pool and shutdown. Include [authorization waits](adoption/postgres.md) when sizing the write budget. A transaction participant receives the active transaction and cannot select a different connection.
 
 | Layer | Owns | Delegates |
 | --- | --- | --- |
@@ -48,47 +48,13 @@ Prefer go-zero where it reduces total work. A common package is appropriate for 
 
 ## Repository map
 
-| Path | Owner and rule |
-| --- | --- |
-| [api/](../../api/README.md) | Service-owned HTTP, Protobuf and event contracts. Each contract has one editable source. |
-| [services/](../../services/README.md) | Independent deployables. Each service owns its schema, migrations and private implementation. |
-| [internal/platform/](../../internal/platform/README.md) | Infrastructure integrations and reusable patterns. No application protocols or service imports. |
-| [internal/shared/](../../internal/shared/README.md) | Small domain rules that deliberately evolve together. |
-| [internal/gen/](../../internal/gen/README.md) | Reproducible shared wire bindings. Keep local API types in their service. |
-| [dev/](../../dev/README.md) | Contract generation, command inventory, local scripts and developer tasks. |
-| [build/](../../build/README.md) | Shared image construction and runtime contract. |
-| [deploy/](../../deploy/README.md) | Local Compose profiles, dependency setup and optional monitoring assets. |
-| [tests/](../../tests/README.md) | Black-box, infrastructure, recovery and compatibility checks. |
-| [.github/workflows/](../../.github/workflows/README.md) | Hosted checks built from the same commands developers use locally. |
+[Examples](../../examples/README.md) own application contracts, generated bindings, command entry points, SQL and business policy. Copy reusable technical packages from [internal/platform](../../internal/platform/README.md). These packages cannot import an application. Keep synthetic identities and fault controls in [tests](../../tests/README.md) and example integration harnesses. Use the [development tools](../../dev/README.md) for contract generation and checks.
 
-[ADR 009](../decisions/009-repository.md) defines the build boundary. Each command owns an independent image and an editable black-box test under `services/<service>/smoke/<command>`. Probes may use shared test support and public bindings. They cannot import the implementation they exercise. A service may have several commands. Repository tools build in a separate namespace and never become deployed processes.
-
-This checkout uses one runtime module. A product chooses its boundaries. A standalone application can keep its own modules of business logic in process. Across service boundaries, keep storage private, communicate through contracts and release each service independently.
+[ADR 009](../decisions/009-repository.md) defines the build boundary. This checkout uses one runtime module. A standalone product can keep its own modules of business logic in process. Across service boundaries, keep storage private, communicate through contracts and release each service independently.
 
 ## Service layout
 
-This layout illustrates a service with several roles. Include only the parts that have a caller.
-
-```text
-services/orders/
-├── cmd/
-│   ├── orders/main.go
-│   └── orders-worker/main.go
-├── etc/orders.yaml
-├── internal/
-│   ├── config/
-│   ├── handler/
-│   ├── logic/
-│   ├── svc/
-│   ├── types/
-│   ├── domain/
-│   ├── repository/
-│   ├── clients/
-│   └── consumer/
-├── migrations/
-├── postgres.json
-└── README.md
-```
+Include only the parts that have a caller.
 
 | Path | Role |
 | --- | --- |

@@ -1,6 +1,6 @@
 # Event identity, serialization and evolution
 
-[Stage 4 guide](README.md) · [Event owner contract](../../../api/events/README.md) · [ADR 004](../../decisions/004-contracts.md) · [ADR 007](../../decisions/007-release.md)
+[Messaging guide](README.md) · [ADR 004](../../decisions/004-contracts.md) · [ADR 007](../../decisions/007-release.md)
 
 ## Distinct identities
 
@@ -22,7 +22,7 @@ A workflow correlation ID can join distinct events and provider operations. A re
 
 ## First wire fixture
 
-The [disposable Orders adapter](../../../tests/adoption/testdata/messaging/internal/drafted/drafted.go) publishes to `ORDERS`. The producer owns the type, schema, permitted subjects and occurrence semantics. Keep the buyer out unless a subscriber needs that data.
+The [disposable Orders adapter](../../../examples/messaging/internal/drafted/drafted.go) publishes to `ORDERS`. The producer owns the type, schema, permitted subjects and occurrence semantics. Keep the buyer out unless a subscriber needs that data.
 
 | Field | Required representation |
 | --- | --- |
@@ -39,7 +39,7 @@ The [disposable Orders adapter](../../../tests/adoption/testdata/messaging/inter
 | `traceparent` | Separate validated attempt context |
 | Body | Original binary Protobuf data |
 
-The [OrderDrafted schema](../../../tests/adoption/testdata/messaging/api/events/orders/events/v1/order_drafted.proto) uses optional scalar fields to distinguish absence from zero. The adapter requires every field. Both IDs are canonical nonzero UUIDs. Quantity is a positive int32, the Catalog offer revision is a positive int64 and the amount is a nonnegative int64 in USD cents. An explicit zero amount is valid. The offer revision belongs to Catalog. A draft's entity revision belongs to Orders. A draft creation has no `ce-causationid`. Derived events can supply the distinct UUIDv7 of their cause.
+The [OrderDrafted schema](../../../examples/messaging/api/events/orders/events/v1/order_drafted.proto) uses optional scalar fields to distinguish absence from zero. The adapter requires every field. Both IDs are canonical nonzero UUIDs. Quantity is a positive int32, the Catalog offer revision is a positive int64 and the amount is a nonnegative int64 in USD cents. An explicit zero amount is valid. The offer revision belongs to Catalog. A draft's entity revision belongs to Orders. A draft creation has no `ce-causationid`. Derived events can supply the distinct UUIDv7 of their cause.
 
 The [binary profile](../../../internal/platform/event/README.md) validates the envelope separately from the service's typed checks. Run the [retained examples](../../../tests/compatibility/events/README.md) to challenge both readers before changing the profile.
 

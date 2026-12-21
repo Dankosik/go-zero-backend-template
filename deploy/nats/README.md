@@ -1,6 +1,6 @@
 # JetStream deployment
 
-Use NATS Server 2.15.4, NATS CLI 0.5.2 and nats.go 1.56.0 for the local profile. Run `bash dev/tools.sh messaging` to install the test binaries in `.tools/bin`. The [client](../../internal/platform/jetstream/README.md) connects to a single TLS endpoint. Deploy broker resources and issue a separate client certificate per role before starting workers.
+Use NATS Server 2.15.4, NATS CLI 0.5.2 and nats.go 1.56.0 for the local profile. See [tool setup](../../dev/README.md) for test binaries. The [client](../../internal/platform/jetstream/README.md) connects to a single TLS endpoint. Deploy broker resources and issue a separate client certificate per role before starting workers.
 
 ## Provision
 

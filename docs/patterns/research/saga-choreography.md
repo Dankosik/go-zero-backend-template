@@ -2,7 +2,7 @@
 
 Architectural study · 2026-12-16
 
-[Pattern catalog](../README.md) · [Shop checkout](../../../services/README.md) · [Proposed event contracts](../../../api/events/README.md)
+[Pattern catalog](../README.md) · [Event contracts](../../architecture/messaging/contracts.md)
 
 **How do autonomous participants converge without a central workflow owner?** Each participant records what it owes, acts on evidence from the owner of the previous decision and publishes what it has done. The rules must agree on which outcomes can coexist and who will investigate a missing result.
 
@@ -71,9 +71,9 @@ sequenceDiagram
 
 “Stock reserved” states what Inventory committed. Payments owns the policy for reacting to it. “Charge this amount” asks the provider to act. A message called “release requested” also directs work if its sender expects a particular owner to execute or refuse a release. Publishing a request on a shared channel leaves its intent intact. See Gregor Hohpe and Bobby Woolf, [*Enterprise Integration Patterns*, 1st ed., Addison-Wesley, 2003](https://www.informit.com/store/enterprise-integration-patterns-designing-building-9780321200686), ch. 5, [“Command Message”](https://www.informit.com/articles/article.aspx?p=1398616) and [“Event Message”](https://www.informit.com/articles/article.aspx?p=1398616&seqNum=3).
 
-**Take Orders offline just after it publishes placement.** In the model above, Payments and Inventory can still settle the reservation. The buyer's status will lag. In the [shop's proposed flow](../../../services/README.md#two-independent-milestones), a definitive failure goes to Orders. Orders requests release and waits for Inventory. Without Orders, that branch stalls. Orders coordinates compensation even though reservation and payment start from facts.
+**Take Orders offline just after it publishes placement.** In the model above, Payments and Inventory can still settle the reservation. The buyer's status will lag. In the alternative flow coordinated by Orders, a definitive failure goes to Orders. Orders requests release and waits for Inventory. Without Orders, that branch stalls. Orders coordinates compensation even though reservation and payment start from facts.
 
-On success the [shop contracts](../../../api/events/README.md) show Orders confirming after payment. They leave the final disposition of Inventory's hold unspecified. This study adds a reservation confirmation fact so that the reader can tell when Inventory has finished. The shop remains a design proposal.
+On success Orders might confirm after payment without telling Inventory what to do with its hold. This study adds a reservation confirmation fact so that the reader can tell when Inventory has finished. The shop remains a design proposal.
 
 ## What makes a release safe
 

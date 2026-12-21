@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package e2e_test
 
@@ -19,15 +19,15 @@ import (
 	"time"
 
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/probe"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 
 	"github.com/jackc/pgx/v5"
 )
 
 const (
-	shopRoot       = "../adoption/testdata/messaging"
+	shopRoot       = "../../examples/messaging"
 	draftBody      = `{"productId":"00000000-0000-4000-8000-000000000001","quantity":1,"amountMinor":100,"currency":"USD","offerRevision":7}`
 	buyer          = "fixture-buyer"
 	auditName      = "audit.order_drafted"
@@ -52,7 +52,7 @@ func check(t *testing.T, err error) {
 func buildCommands(t *testing.T, packages ...string) string {
 	t.Helper()
 	bin := t.TempDir()
-	args := append([]string{"build", "-mod=readonly", "-o", bin}, packages...)
+	args := append([]string{"build", "-mod=readonly", "-tags=integration", "-o", bin}, packages...)
 	cmd := exec.CommandContext(t.Context(), "go", args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go %v: %v\n%s", args, err, out)
@@ -63,13 +63,13 @@ func buildCommands(t *testing.T, packages ...string) string {
 func newLab(t *testing.T) *lab {
 	t.Helper()
 	t.Setenv("GOWORK", "off")
-	bin := buildCommands(t, "../../services/standalone/cmd/standalone", shopRoot+"/services/catalog/cmd/catalog",
-		shopRoot+"/services/orders/cmd/orders", shopRoot+"/services/orders/cmd/orders-worker",
-		shopRoot+"/services/audit/cmd/audit", shopRoot+"/services/audit/cmd/audit-reconcile")
+	bin := buildCommands(t, "../../examples/standalone/cmd/standalone", shopRoot+"/integration/cmd/catalog",
+		shopRoot+"/orders/integration/cmd/orders", shopRoot+"/orders/integration/cmd/orders-worker",
+		shopRoot+"/audit/cmd/audit", shopRoot+"/audit/cmd/audit-reconcile")
 	l := &lab{bin: bin, calls: t.TempDir() + "/calls"}
 	l.pg = pgtest.Start(t)
-	l.pg.Provision(t, shopRoot, "orders", "app,worker")
-	l.pg.Provision(t, shopRoot, "audit", "worker")
+	l.pg.Provision(t, shopRoot+"/orders", "orders", "app,worker")
+	l.pg.Provision(t, shopRoot+"/audit", "audit", "worker")
 	l.broker = broker.Start(t)
 	l.catalog = freeAddr(t)
 	l.peer = l.start(t, "catalog", map[string]string{"CATALOG_ADDR": l.catalog, "CATALOG_CALLS": l.calls})

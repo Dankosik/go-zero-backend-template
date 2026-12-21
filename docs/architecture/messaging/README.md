@@ -1,6 +1,6 @@
-# Stage 4 — Messaging design and implementation guide
+# Messaging design and implementation guide
 
-Choose durable jobs, publication, a subscription or a combination. The [example services](../../../tests/adoption/testdata/messaging/services/) use the shared [platform packages](../../../internal/platform/) directly. Keep the shop, test identities and process controls in the fixture. A neighboring API must still build, test and run without storage or broker credentials.
+Choose durable jobs, publication, a subscription or a combination. The [example services](../../../examples/messaging/) use the shared [platform packages](../../../internal/platform/) directly. Keep the shop, test identities and process controls in the fixture. A neighboring API must still build, test and run without storage or broker credentials.
 
 **First run.** Start with [the local checks](../../../tests/messaging.md). Verify [worker grants and River migrations](postgres.md), then exercise [scheduled expiry](jobs.md#draft-expiry) with the broker absent. The [process rehearsal](../../../tests/e2e/README.md) adds separate Orders, Catalog, relay, Audit and reconciliation commands. The [implementation plan](implementation.md) gives dependencies and rollback points.
 
@@ -8,24 +8,19 @@ Choose durable jobs, publication, a subscription or a combination. The [example 
 
 ## Reading map
 
-Use the [Stage 4 task checklist](tasks.md) to pick an implementation task, find its prerequisites and check its result.
-
-Start with the [second design review and decision record](review.md) for what changed, which alternatives were rejected and what evidence would reopen them. The section numbers below refer to the first review. For current behavior use the implementation, the named checks and their recorded outcomes.
-
-| Design question | Read | Review sections |
-| --- | --- | --- |
-| What exists and which choices are binding? | This page and [baseline and evidence](baseline.md) | 1–4, 25–26 |
-| What happens between HTTP acceptance and the last ACK? | [Draft, replay and transaction boundaries](draft.md) | 5–7 |
-| What bytes may cross the wire and how can versions overlap? | [Event contracts and evolution](contracts.md) | 8, 11 |
-| Who retries, stores and acknowledges a delivery? | [Relay, JetStream and Inbox](delivery.md) | 9–10, 15, 18 |
-| How do delayed tasks survive a restart and a change of leader? | [River jobs](jobs.md) | 12 |
-| Who finds the last missing delivery and repairs a restore? | [Quarantine, reconciliation and recovery](recovery.md) | 13, 24 |
-| How does a service introduce River into an existing database? | [PostgreSQL release and privileges](postgres.md) | 14 |
-| How much work can we accept, recover and observe? | [Operations and lifecycle](operations.md) | 16–17, 22 |
-| How do I add a worker to an existing service and keep its dependencies separate? | [Source integration](product.md) | 19–21 |
-| What should an operator observe under each fault? | [Failure and recovery matrix](failures.md) | 23 |
-| Which claims can a disposable run, CI and a deployment owner establish? | [Verification and release](verification.md) | 27–29 |
-| Which decisions need approval and where can each change stop? | [Implementation plan and open questions](implementation.md) | 30–33 |
+| Design question | Read |
+| --- | --- |
+| What can a retry recover? | [Draft and replay](draft.md) |
+| What bytes may cross the wire and how can versions overlap? | [Event contracts and evolution](contracts.md) |
+| Who retries, stores and acknowledges a delivery? | [Relay, JetStream and Inbox](delivery.md) |
+| How do delayed tasks survive a restart and a change of leader? | [River jobs](jobs.md) |
+| Who finds the last missing delivery and repairs a restore? | [Quarantine, reconciliation and recovery](recovery.md) |
+| How does a service introduce River into an existing database? | [PostgreSQL release and privileges](postgres.md) |
+| How much work can we accept, recover and observe? | [Operations and lifecycle](operations.md) |
+| How do I add or retire a worker? | [Source integration](product.md) |
+| What should an operator observe under each fault? | [Failure and recovery matrix](failures.md) |
+| Which claims can a disposable run, CI and a deployment owner establish? | [Verification and release](verification.md) |
+| What would justify another design? | [Rejected alternatives](review.md#rejected-approaches) and [open decisions](implementation.md#open-decisions-and-triggers) |
 
 Check the current [roadmap](../../roadmap.md), [ownership rules](../README.md), [technology register](../../technology.md) and [decision index](../../decisions/README.md). [ADR 005](../../decisions/005-delivery-profile.md) supersedes ADR 002.
 
@@ -86,7 +81,7 @@ flowchart LR
     Standalone[Standalone API]
 ```
 
-A shared local PostgreSQL server may host separate databases and roles. No service imports another service's implementation, reads its tables or migrates its database. Each command has its own image, configuration and lifecycle. A service can reuse its own code across commands while keeping dependencies separate.
+A shared local PostgreSQL server may host separate databases and roles. No service imports another service's implementation, reads its tables or migrates its database. Each command has its own configuration and lifecycle. A service can reuse its own code across commands while keeping dependencies separate.
 
 ## Guarantees and limits
 
@@ -121,4 +116,4 @@ There is no global exactly-once transaction across stores or providers. The desi
 | Temporal | Durable orchestration and waits. Adds workflow versioning and a service plane | Long-running coordinated processes need a central owner |
 | Unlimited MaxDeliver | Avoids the finite last delivery, still needs poison handling and expiry protection | The finite retry decision in ADR 005 is reopened |
 
-Compare the [Outbox study](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/patterns/research/transactional-outbox.md) with [Zalando's experience of replication slots and runaway WAL](https://engineering.zalando.com/posts/2025/12/contributing-to-debezium.html). The [incident.io investigation](https://incident.io/blog/intermittent-downtime) also shows how a crashing event handler can take down web traffic in a shared process. Their best-effort purge was acceptable for their workload. Required publications here must remain recoverable.
+Compare the [Outbox study](../../patterns/research/transactional-outbox.md) with [Zalando's experience of replication slots and runaway WAL](https://engineering.zalando.com/posts/2025/12/contributing-to-debezium.html). The [incident.io investigation](https://incident.io/blog/intermittent-downtime) also shows how a crashing event handler can take down web traffic in a shared process. Their best-effort purge was acceptable for their workload. Required publications here must remain recoverable.

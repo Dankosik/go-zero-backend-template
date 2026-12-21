@@ -9,7 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"example.com/backend/internal/platform/local"
+	"example.com/backend/internal/platform/runtime"
 
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"google.golang.org/grpc"

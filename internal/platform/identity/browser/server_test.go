@@ -2,16 +2,16 @@ package browser_test
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/identity"
+	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
-	"example.com/backend/internal/platform/identity/identitytest"
-	"example.com/backend/internal/platform/local"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 
 	"github.com/google/uuid"
@@ -21,9 +21,15 @@ import (
 )
 
 func TestClosedByDefault(t *testing.T) {
-	p := identitytest.New(t, "accounts", "api", "read")
+	issuer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("unexpected request to issuer before authentication")
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer issuer.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(issuer.Certificate())
 	trust, err := identity.NewTrust(identity.Config{
-		Issuer: p.Issuer, Roots: p.Roots, MaxAge: time.Minute, RefreshInterval: time.Second,
+		Issuer: issuer.URL + "/realms/test", Roots: roots, MaxAge: time.Minute, RefreshInterval: time.Second,
 		Timeout: time.Second, MaxBytes: 65536,
 	})
 	if err != nil {
@@ -41,7 +47,7 @@ func TestClosedByDefault(t *testing.T) {
 	}
 	cfg := browser.Config{
 		Origin: "https://accounts.example", ClientID: "accounts", Audience: "api",
-		ClientSecret: identitytest.Secret, Scope: "read",
+		ClientSecret: "test-secret", Scope: "read",
 		ActiveKey: "k", Keys: map[string][]byte{"k": make([]byte, 32)},
 		AttemptTTL: time.Minute, IdleTTL: time.Hour, AbsoluteTTL: time.Hour, RefreshTimeout: time.Second,
 	}

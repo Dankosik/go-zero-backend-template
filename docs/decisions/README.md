@@ -14,8 +14,8 @@ These records state design choices and their limits. Check the referenced implem
 | [006 · Observability](006-observability.md) | Supply safe signals and application monitoring definitions. Operators run the monitoring stack. |
 | [007 · Releases](007-release.md) | Separate backend handoff from infrastructure deployment. The product owns compatibility for its data and consumers. |
 | [008 · Cache](008-cache.md) | Use Valkey and direct go-redis for optional cache access. |
-| [009 · Repository checks](009-repository.md) | Verify command identity, image behavior and the implemented handoff. |
-| [010 · Builds](010-build.md) | Isolate image contexts and delegate builds to Buildx Bake. |
+| [009 · Repository checks](009-repository.md) | Check portable packages and separate external integration tests. |
+| [010 · Builds](010-build.md) | Build one selected Go command and smoke-test Standalone. |
 | [011 · PostgreSQL](011-postgres.md) | Separate schema changes from request processing. Preserve service ownership of data and privileges. |
 
 [Source ownership](003-distribution.md) and [the backend handoff](007-release.md) govern scope. [Prior experiments](evidence.md) explain individual choices within their measured limits.

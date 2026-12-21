@@ -1,0 +1,324 @@
+package identitytest
+
+import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/MicahParks/jwkset"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+)
+
+const Secret = "client-secret-canary"
+
+const endpoint = "/realms/test/protocol/openid-connect"
+
+type signingKey struct {
+	private *rsa.PrivateKey
+	public  jwkset.JWKMarshal
+}
+
+type Provider struct {
+	Issuer string
+	Roots  *x509.CertPool
+
+	client, audience, scope           string
+	key                               atomic.Pointer[signingKey]
+	clock                             atomic.Int64
+	down                              atomic.Bool
+	exchanges, refreshes, revocations atomic.Int32
+
+	mu                   sync.Mutex
+	server               *httptest.Server
+	failHandshake        func()
+	codes, refreshTokens map[string]grant
+	refresh, revoke      http.HandlerFunc
+	latest               Tokens
+}
+
+type grant struct {
+	subject, sid, nonce, redirect, challenge string
+	accessSubject, accessSID, accessScope    string
+}
+
+type Tokens struct {
+	Access  string `json:"access_token"`
+	ID      string `json:"id_token,omitempty"`
+	Refresh string `json:"refresh_token"`
+	Type    string `json:"token_type"`
+	Expires int    `json:"expires_in"`
+}
+
+func New(t testing.TB, clientID, audience, scope string) *Provider {
+	t.Helper()
+	p := &Provider{
+		client: clientID, audience: audience, scope: scope,
+		codes: make(map[string]grant), refreshTokens: make(map[string]grant),
+		Roots: x509.NewCertPool(),
+	}
+	p.RetireSigningKey(t)
+	p.clock.Store(time.Now().UnixNano())
+	server := httptest.NewUnstartedServer(p)
+	p.server = server
+	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		p.mu.Lock()
+		fail := p.failHandshake
+		p.failHandshake = nil
+		p.mu.Unlock()
+		if fail != nil {
+			fail()
+			return nil, errors.New("test handshake failure")
+		}
+		return nil, nil
+	}}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	p.Roots.AddCert(server.Certificate())
+	p.Issuer = server.URL + "/realms/test"
+	return p
+}
+
+func (p *Provider) FailNextHandshake(beforeFailure func()) {
+	p.server.CloseClientConnections()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.failHandshake = beforeFailure
+}
+
+func (p *Provider) RetireSigningKey(t testing.TB) {
+	t.Helper()
+	private, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kid := "test"
+	if p.key.Load() != nil {
+		kid = uuid.NewString()
+	}
+	jwk, err := jwkset.NewJWKFromKey(&private.PublicKey, jwkset.JWKOptions{
+		Metadata: jwkset.JWKMetadataOptions{KID: kid, USE: "sig", ALG: "RS256"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.key.Store(&signingKey{private: private, public: jwk.Marshal()})
+}
+
+func (p *Provider) Now() time.Time          { return time.Unix(0, p.clock.Load()) }
+func (p *Provider) Advance(d time.Duration) { p.clock.Add(int64(d)) }
+func (p *Provider) Down(down bool)          { p.down.Store(down) }
+func (p *Provider) Exchanges() int          { return int(p.exchanges.Load()) }
+func (p *Provider) Refreshes() int          { return int(p.refreshes.Load()) }
+func (p *Provider) Revocations() int        { return int(p.revocations.Load()) }
+
+func (p *Provider) Refresh(handler http.HandlerFunc) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.refresh = handler
+}
+
+func (p *Provider) Revoke(handler http.HandlerFunc) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.revoke = handler
+}
+
+func (p *Provider) Latest() Tokens {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.latest
+}
+
+func (p *Provider) Authorize(t testing.TB, location, subject, sid string) string {
+	t.Helper()
+	u, err := url.Parse(location)
+	if err != nil {
+		t.Fatal("invalid authorization URL")
+	}
+	q := u.Query()
+	u.RawQuery = ""
+	if u.String() != p.Issuer+"/protocol/openid-connect/auth" ||
+		q.Get("client_id") != p.client || q.Get("response_type") != "code" ||
+		q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" ||
+		q.Get("nonce") == "" || q.Get("state") == "" || q.Get("redirect_uri") == "" {
+		t.Fatal("invalid authorization request")
+	}
+	code := uuid.NewString()
+	p.mu.Lock()
+	p.codes[code] = grant{
+		subject: subject, accessSubject: subject, sid: sid, accessSID: sid, nonce: q.Get("nonce"),
+		redirect: q.Get("redirect_uri"), challenge: q.Get("code_challenge"),
+	}
+	p.mu.Unlock()
+	return q.Get("redirect_uri") + "?" + url.Values{
+		"code": {code}, "state": {q.Get("state")}, "iss": {p.Issuer},
+	}.Encode()
+}
+
+func (p *Provider) ChangeAccessSubject(code, subject string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	g := p.codes[code]
+	g.accessSubject = subject
+	p.codes[code] = g
+}
+
+func (p *Provider) ChangeAccessSID(code, sid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	g := p.codes[code]
+	g.accessSID = sid
+	p.codes[code] = g
+}
+
+func (p *Provider) ChangeAccessScope(code, scope string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	g := p.codes[code]
+	g.accessScope = scope
+	p.codes[code] = g
+}
+
+func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.URL.Path == endpoint+"/revoke" {
+		p.revocations.Add(1)
+		p.mu.Lock()
+		handler := p.revoke
+		p.mu.Unlock()
+		if handler != nil {
+			handler(w, r)
+			return
+		}
+	}
+	if p.down.Load() {
+		http.Error(w, "provider-error-canary", http.StatusServiceUnavailable)
+		return
+	}
+	if r.URL.Path == endpoint+"/certs" && r.Method == "GET" {
+		_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{p.key.Load().public}})
+		return
+	}
+	if r.Method != "POST" || r.ParseForm() != nil {
+		w.WriteHeader(400)
+		return
+	}
+	refresh := r.URL.Path == endpoint+"/token" && r.PostForm.Get("grant_type") == "refresh_token"
+	if refresh {
+		p.refreshes.Add(1)
+		p.mu.Lock()
+		handler := p.refresh
+		p.mu.Unlock()
+		if handler != nil {
+			handler(w, r)
+			return
+		}
+	}
+	if user, pass, ok := r.BasicAuth(); !ok || user != p.client || pass != Secret {
+		w.WriteHeader(401)
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if r.URL.Path == endpoint+"/revoke" {
+		delete(p.refreshTokens, r.PostForm.Get("token"))
+		w.WriteHeader(200)
+		return
+	}
+	if r.URL.Path != endpoint+"/token" {
+		w.WriteHeader(404)
+		return
+	}
+	var g grant
+	var valid bool
+	if refresh {
+		token := r.PostForm.Get("refresh_token")
+		g, valid = p.refreshTokens[token]
+		delete(p.refreshTokens, token)
+	} else if r.PostForm.Get("grant_type") == "authorization_code" {
+		p.exchanges.Add(1)
+		code := r.PostForm.Get("code")
+		g, valid = p.codes[code]
+		delete(p.codes, code)
+		sum := sha256.Sum256([]byte(r.PostForm.Get("code_verifier")))
+		valid = valid && g.challenge == base64.RawURLEncoding.EncodeToString(sum[:]) && g.redirect == r.PostForm.Get("redirect_uri")
+	}
+	if !valid {
+		w.WriteHeader(400)
+		_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+		return
+	}
+	accessClaims := map[string]any{"sub": g.accessSubject, "sid": g.accessSID}
+	if g.accessScope != "" {
+		accessClaims["scope"] = g.accessScope
+	}
+	p.latest = Tokens{
+		Access:  p.sign("at+jwt", accessClaims),
+		Refresh: uuid.NewString(), Type: "Bearer", Expires: 300,
+	}
+	if !refresh {
+		p.latest.ID = p.sign("JWT", map[string]any{"sub": g.subject, "sid": g.sid, "nonce": g.nonce})
+	}
+	p.refreshTokens[p.latest.Refresh] = g
+	_ = json.NewEncoder(w).Encode(p.latest)
+}
+
+func (p *Provider) Access(t testing.TB, subject, sid, audience string) string {
+	return p.SignAccess(t, map[string]any{"sub": subject, "sid": sid, "aud": audience})
+}
+
+func (p *Provider) SignAccess(t testing.TB, claims map[string]any) string {
+	t.Helper()
+	return p.sign("at+jwt", claims)
+}
+
+func (p *Provider) SignID(t testing.TB, claims map[string]any) string {
+	t.Helper()
+	return p.sign("JWT", claims)
+}
+
+func (p *Provider) SignLogout(t testing.TB, claims map[string]any) string {
+	t.Helper()
+	return p.sign("logout+jwt", claims)
+}
+
+func (p *Provider) sign(typ string, overrides map[string]any) string {
+	now := p.Now()
+	claims := map[string]any{
+		"iss": p.Issuer, "aud": p.client, "sub": "employee", "sid": "device-a",
+		"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(), "jti": uuid.NewString(),
+	}
+	switch typ {
+	case "at+jwt":
+		claims["aud"], claims["client_id"], claims["scope"] = p.audience, p.client, "openid "+p.scope
+	case "JWT":
+		claims["email"] = "employee@example.invalid"
+	case "logout+jwt":
+		claims["events"] = map[string]any{"http://schemas.openid.net/event/backchannel-logout": struct{}{}}
+	}
+	maps.Copy(claims, overrides)
+	maps.DeleteFunc(claims, func(_ string, value any) bool { return value == nil })
+	key := p.key.Load()
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims(claims))
+	token.Header["typ"] = typ
+	token.Header["kid"] = key.public.KID
+	raw, err := token.SignedString(key.private)
+	if err != nil {
+		panic(err)
+	}
+	return raw
+}

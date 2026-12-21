@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package resilience_test
 
@@ -12,10 +12,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"example.com/backend/examples/messaging/audit/integration"
 	"example.com/backend/internal/platform/event"
-	"example.com/backend/internal/platform/inbox"
+	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/jetstream"
-	"example.com/backend/tests/adoption/testdata/messaging/services/audit/rehearsal"
 	"example.com/backend/tests/fixtures/broker"
 )
 

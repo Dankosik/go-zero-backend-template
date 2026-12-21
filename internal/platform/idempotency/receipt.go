@@ -41,13 +41,17 @@ func CheckReplay(ctx context.Context, pool *pgxpool.Pool) error {
 	return err
 }
 
-func Lookup(ctx context.Context, db RowQuerier, scope Scope, match Match) (Receipt, error) {
+func Lookup(ctx context.Context, db RowQuerier, scope Scope) (Receipt, error) {
 	var saved Receipt
 	err := db.QueryRow(ctx, lookupSQL, scope.TenantID, scope.PrincipalID, scope.Operation, scope.Key).
 		Scan(&saved.ComparisonVersion, &saved.Intent, &saved.ResponseVersion, &saved.HTTPStatus, &saved.Response)
 	if err != nil {
 		return Receipt{}, err
 	}
+	return saved, nil
+}
+
+func (saved Receipt) Match(match Match) (Receipt, error) {
 	equal, err := match(saved.ComparisonVersion, saved.Intent)
 	if err != nil {
 		return Receipt{}, err
@@ -58,7 +62,7 @@ func Lookup(ctx context.Context, db RowQuerier, scope Scope, match Match) (Recei
 	return saved, nil
 }
 
-func SaveTx(ctx context.Context, tx pgx.Tx, scope Scope, candidate Receipt, match Match) (receipt Receipt, inserted bool, err error) {
+func SaveTx(ctx context.Context, tx pgx.Tx, scope Scope, candidate Receipt) (receipt Receipt, inserted bool, err error) {
 	tag, err := tx.Exec(ctx, `INSERT INTO app.request_receipt
 		(tenant_id, principal_id, operation, idempotency_key, comparison_version,
 		 intent, response_version, http_status, response)
@@ -72,7 +76,7 @@ func SaveTx(ctx context.Context, tx pgx.Tx, scope Scope, candidate Receipt, matc
 	if tag.RowsAffected() == 1 {
 		return candidate, true, nil
 	}
-	saved, err := Lookup(ctx, tx, scope, match)
+	saved, err := Lookup(ctx, tx, scope)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Receipt{}, false, ErrUnresolved
 	}

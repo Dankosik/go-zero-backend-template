@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"example.com/backend/internal/platform/identity"
+	"example.com/backend/internal/platform/identity/bearer"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
