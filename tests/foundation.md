@@ -41,6 +41,23 @@ go test -count=1 -race -tags messaging -p=1 -json -timeout=10m \
   ./tests/adoption/testdata/notes/cmd/protected ./tests/e2e ./tests/integration
 ```
 
+### Follow-up after integrating the Invitations contract
+
+The reviewed code is `83c6cf215d4b9b5d933c82edff0212d3e7ff482e`, based on `c5b2af7d05ee0477285eb053baebe1edcf4fd79a`. Local checks ran on macOS arm64 with Go 1.27.5 and Docker 29.8.2. The earlier image results below identify different revisions.
+
+| Check | Result and scope |
+| --- | --- |
+| `just verify-change c5b2af7d05ee0477285eb053baebe1edcf4fd79a` | 343 race cases, 58 process cases and eight smoke helper cases passed. Contracts, lint, documentation links, the secret scan and runtime image checks for Quotes, Rates and Standalone passed. |
+| [HTTP contract](contract/protected_test.go) | A new request carrying the verified identity reached the handler. Panics in verification returned a sanitized 500 on a matched request and an unsupported method. Each produced one correlated panic completion and span. The readiness check shared capacity and had a separate 250 ms ceiling. |
+| [Transport](contract/peer_tls_test.go) | HTTPS and both RPC roles rejected TLS 1.2. The RPC client rejected a wildcard server identity that passed ordinary certificate verification. A deferred unary request reached its server deadline while its caller was still live. The server completed an admitted lookup and stopped with a paused peer connected. |
+| [Startup and drain](e2e/protected_test.go) | The focused Messaging command above passed all 17 named cases. At the 7050 ms minimum for a five-second operation the process completed an admitted read and closed its database sessions. A blocked PostgreSQL query and an exhausted connection budget were distinguished from grant loss and overall startup expiry. A separate local TLS check observed a complete 503 and connection closure on an unfinished upload during TERM while a different admitted read succeeded. |
+| [Data](data.md) | The complete Data verifier passed 51 cases in the run started on `71ef3a2`. After correcting rejected uploads and database timeout classification, `go test -count=1 -tags=data -run '^TestCache$' ./tests/integration` passed 19 cases including restart, rotation and recovery. |
+| Independent use | Repeated the [Invitations copy](../docs/development/README.md#take-the-protected-operation) with `GOWORK=off`, generated the two bindings with staged goctl, verified no local replacements, built the new module and passed its race tests. Invitations uses its test identity and model. Protected Notes separately verifies the HTTPS command and actual PostgreSQL operation. |
+
+The focused Linux arm64 Notes container used the [inline settings](integration/protected_test.go) with a 4550 ms shutdown budget. Its binary SHA-256 was `895872ebed7a0be6005e007c5bc14bf11d5481cc71101d8d3656b3f19adecb94`, its local image ID was `sha256:d506c936f755072cf29c059f50e4ed5589176c41e5094d7aee17007cddeda0bc` and its YAML SHA-256 was `5c026131f77440fb06fd2cd352e327034c3360ff1e980e5e0c6dc585d33acd02`. Only the test harness and in-process checks ran with race instrumentation. The executable and container used ordinary builds.
+
+Three disposable Go overlays independently dropped the authenticated request, extended the readiness budget and skipped the cancellation check after binding. Each failed its targeted regression. This is a sample of three changes. See the [operating limits](../docs/operations/README.md#protected-service-runtime) for deployment checks. [Messaging startup and middleware](https://github.com/Dankosik/go-zero-backend-template/issues/199) have separate acceptance criteria.
+
 ### Local evidence from 21 December 2026
 
 Go 1.27.5 on macOS arm64, Docker Engine 29.8.2 through OrbStack. The planning base was `63926c8`. The implementation checks used `a3f2b84f58525b35e73ae2faa4787f5ddc18d8dd` against `6344dba6de94a96e4e6c29046f5d64db3810c097` unless noted below. The final evidence edit changes this document only.
