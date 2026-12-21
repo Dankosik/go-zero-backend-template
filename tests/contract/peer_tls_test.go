@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -36,6 +37,20 @@ import (
 type countedRates struct {
 	ratesv1.UnimplementedRatesServiceServer
 	calls atomic.Int32
+}
+
+type pausableClient struct {
+	net.Conn
+	paused *atomic.Bool
+	resume <-chan struct{}
+}
+
+func (c pausableClient) Read(dst []byte) (int, error) {
+	n, err := c.Conn.Read(dst)
+	if c.paused.Load() {
+		<-c.resume
+	}
+	return n, err
 }
 
 func (s *countedRates) GetRate(_ context.Context, req *ratesv1.GetRateRequest) (*ratesv1.GetRateResponse, error) {
@@ -189,6 +204,49 @@ func TestProtectedPeer(t *testing.T) {
 	})
 	checkInsecureClients(t, addr, files)
 
+	t.Run("receiveBudget", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+		defer cancel()
+		pending, err := conn.NewStream(ctx, &grpc.StreamDesc{}, ratesv1.RatesService_GetRate_FullMethodName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = pending.RecvMsg(new(ratesv1.GetRateResponse))
+		if ctx.Err() != nil || status.Code(err) != codes.DeadlineExceeded {
+			t.Fatalf("server did not enforce receive deadline: %v (caller %v)", err, ctx.Err())
+		}
+	})
+	var paused atomic.Bool
+	resume := make(chan struct{})
+	roots := x509.NewCertPool()
+	ca, err := os.ReadFile(files.CAFile)
+	if err != nil || !roots.AppendCertsFromPEM(ca) {
+		t.Fatal("bad CA")
+	}
+	pair, err := tls.LoadX509KeyPair(files.CertFile, files.KeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idle, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
+		RootCAs: roots, ServerName: "server.test", Certificates: []tls.Certificate{pair},
+	})), grpc.WithContextDialer(func(ctx context.Context, address string) (net.Conn, error) {
+		sock, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+		if err != nil {
+			return nil, err
+		}
+		return pausableClient{sock, &paused, resume}, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idle.Close()
+	defer close(resume)
+	healthy, stop := context.WithTimeout(t.Context(), 3*time.Second)
+	defer stop()
+	if _, err := healthpb.NewHealthClient(idle).Check(healthy, &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true)); err != nil {
+		t.Fatal(err)
+	}
+	paused.Store(true)
 	server.signal(t)
 	awaitReady(t, c.ListenOn, 503)
 	requireUnavailable(t, conn)

@@ -6,6 +6,9 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"time"
+
+	"example.com/backend/internal/platform/local"
 
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
@@ -15,6 +18,27 @@ var (
 	ErrListen = errors.New("listen_failed")
 	ErrServe  = errors.New("serve_failed")
 )
+
+const (
+	headerLimit  = time.Second
+	writeReserve = 500 * time.Millisecond
+)
+
+func ValidateHTTPS(c local.Server) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	const wrapUp = time.Second
+	const shutdownPoll = 550 * time.Millisecond
+	const cleanup = time.Second
+	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
+	setup := wrapUp + 2*min(timeout, headerLimit)
+	wait := time.Duration(c.ShutdownWaitMillis) * time.Millisecond
+	if wait-shutdownPoll-cleanup < max(setup, timeout+writeReserve) {
+		return errors.New("ShutdownWaitMillis cannot cover HTTPS setup, response and cleanup")
+	}
+	return nil
+}
 
 func (s *Server) Serve(startup context.Context) error {
 	routes, err := rest.NewServerless(s.Routes)
@@ -41,6 +65,10 @@ func (s *Server) Serve(startup context.Context) error {
 	if err != nil {
 		return ErrListen
 	}
+	return serveBound(startup, server, listener)
+}
+
+func serveBound(startup context.Context, server *http.Server, listener net.Listener) error {
 	stopped := make(chan error, 1)
 	proc.AddShutdownListener(func() {
 		stopped <- server.Shutdown(context.Background())
@@ -51,7 +79,8 @@ func (s *Server) Serve(startup context.Context) error {
 	if draining() {
 		return errors.Join(context.Canceled, listener.Close())
 	}
-	if s.identity == nil {
+	var err error
+	if server.TLSConfig == nil {
 		err = server.Serve(listener)
 	} else {
 		err = server.ServeTLS(listener, "", "")

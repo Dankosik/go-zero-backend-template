@@ -34,7 +34,7 @@ func protectedSettings(t *testing.T) (local.Server, web.TLS) {
 	if err := mtls.Write(dir); err != nil {
 		t.Fatal(err)
 	}
-	c := local.Server{ListenOn: address(t), TimeoutMillis: 1000, ShutdownWaitMillis: 4000, MaxConcurrent: 1, MaxBytes: 256}
+	c := local.Server{ListenOn: address(t), TimeoutMillis: 1000, ShutdownWaitMillis: 4550, MaxConcurrent: 1, MaxBytes: 256}
 	return c, web.TLS{CertFile: dir + "/server.pem", KeyFile: dir + "/server.key"}
 }
 
@@ -56,7 +56,7 @@ func TestProtectedRoutes(t *testing.T) {
 				return nil, web.ErrTrust
 			}
 			if r.Header.Get("Authorization") == "Bearer "+marker {
-				return r, nil
+				return r.WithContext(context.WithValue(r.Context(), actorKey{}, "approved")), nil
 			}
 			return nil, nil
 		},
@@ -72,7 +72,13 @@ func TestProtectedRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
-	handle := func(w http.ResponseWriter, _ *http.Request) { calls++; w.WriteHeader(204) }
+	handle := func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Context().Value(actorKey{}) != "approved" {
+			t.Error("verified identity did not reach the handler")
+		}
+		w.WriteHeader(204)
+	}
 	s.Routes.AddRoute(rest.Route{Method: "GET", Path: "/read", Handler: handle})
 	s.Routes.AddRoutes([]rest.Route{{Method: "POST", Path: "/new/:id", Handler: handle}, {Method: "POST", Path: "/livez", Handler: handle}})
 	routes, err := rest.NewServerless(s.Routes)
@@ -81,7 +87,7 @@ func TestProtectedRoutes(t *testing.T) {
 	}
 	startupProbes := probes
 	for _, tc := range []struct{ method, path string }{
-		{"GET", "/read"}, {"POST", "/new/7"}, {"POST", "/livez"},
+		{"GET", "/read"}, {"POST", "/new/7"}, {"POST", "/livez"}, {"POST", "/readyz"},
 	} {
 		r := httptest.NewRequestWithContext(t.Context(), tc.method, tc.path, nil)
 		w := httptest.NewRecorder()
@@ -128,6 +134,42 @@ func TestProtectedRoutes(t *testing.T) {
 	}
 }
 
+type actorKey struct{}
+
+func TestProtectedStartup(t *testing.T) {
+	c, files := protectedSettings(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	v := web.Verifier{
+		Ready: func(got context.Context) bool {
+			cancel()
+			if got.Err() != context.Canceled {
+				t.Error("verifier did not receive startup cancellation")
+			}
+			return false
+		},
+		Authenticate: func(r *http.Request) (*http.Request, error) { return r, nil },
+	}
+	if s, err := web.NewProtected(ctx, "canceled", c, files, v, nil); s != nil || !errors.Is(err, context.Canceled) {
+		t.Errorf("cancellation during verification returned %v", err)
+	}
+	v.Ready = func(context.Context) bool { t.Error("called verifier after startup deadline"); return true }
+	expired, stop := context.WithTimeout(t.Context(), 0)
+	defer stop()
+	if s, err := web.NewProtected(expired, "expired", c, files, v, nil); s != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expired startup returned %v", err)
+	}
+	v.Ready = func(context.Context) bool { return true }
+	for _, invalid := range []local.Server{
+		{ListenOn: c.ListenOn, TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 1, ShutdownWaitMillis: 3000},
+		{ListenOn: "127.0.0.1:0", TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 1, ShutdownWaitMillis: 5000},
+	} {
+		if s, err := web.NewProtected(t.Context(), "invalid", invalid, files, v, nil); s != nil || err == nil {
+			t.Errorf("invalid HTTPS settings accepted: %+v", invalid)
+		}
+	}
+}
+
 func TestProtectedRoutingFailures(t *testing.T) {
 	c, files := protectedSettings(t)
 	checks := 0
@@ -136,6 +178,9 @@ func TestProtectedRoutingFailures(t *testing.T) {
 		Ready: func(context.Context) bool { return true },
 		Authenticate: func(r *http.Request) (*http.Request, error) {
 			checks++
+			if r.Header.Get("Authorization") == "Bearer panic" {
+				panic(marker)
+			}
 			if _, ok := r.Context().Deadline(); !ok || !trace.SpanContextFromContext(r.Context()).IsValid() {
 				t.Error("authentication lost the request deadline or server span")
 			}
@@ -191,6 +236,7 @@ func TestProtectedRoutingFailures(t *testing.T) {
 		check("GET", "/missing", true, 503, "")
 		check("POST", "/items/7", true, 503, "")
 		check("GET", "/livez", false, 200, "")
+		check("GET", "/readyz", false, 503, "")
 		if checks != before {
 			t.Error("saturated requests or liveness reached the verifier")
 		}
@@ -216,6 +262,16 @@ func TestProtectedRoutingFailures(t *testing.T) {
 	if checks != 8 {
 		t.Errorf("got %d verifications for eight admitted requests", checks)
 	}
+	requests++
+	panicRequest := httptest.NewRequestWithContext(t.Context(), "POST", "/items/7", nil)
+	panicRequest.Header.Set("Authorization", "Bearer panic")
+	reply := httptest.NewRecorder()
+	routes.Serve(reply, panicRequest)
+	if reply.Code != 500 || reply.Result().Header.Get("Allow") != "" || !strings.Contains(reply.Body.String(), `"code":"internal"`) ||
+		strings.Contains(reply.Body.String(), marker) || strings.Contains(logs.String(), marker) || !strings.Contains(logs.String(), `"panic":true`) {
+		t.Fatalf("unexpected verifier panic response: %d", reply.Code)
+	}
+	check("GET", "/missing", true, 404, "")
 	spans := recorder.Ended()
 	if len(spans) != requests || strings.Count(logs.String(), "http request") != requests {
 		t.Errorf("expected exactly one span and completion per request for %d requests", requests)

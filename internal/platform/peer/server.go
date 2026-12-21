@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/tap"
 )
 
 const maxHeaderBytes = 8 << 10
@@ -43,20 +44,38 @@ func newServer(c local.Server, conf service.ServiceConf, register func(*grpc.Ser
 	if strings.TrimSpace(conf.Name) == "" || register == nil {
 		return nil, errors.New("RPC service requires a name and a registration function")
 	}
+	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
 	server, err := zrpc.NewServer(zrpc.RpcServerConf{
 		ServiceConf: conf,
 		ListenOn:    c.ListenOn,
 		Health:      true,
 		Middlewares: zrpc.ServerMiddlewaresConf{Trace: true, Prometheus: true},
-	}, register)
+	}, func(g *grpc.Server) {
+		register(g)
+		proc.AddWrapUpListener(func() {
+			time.AfterFunc(max(time.Second, timeout)+500*time.Millisecond, g.Stop)
+		})
+	})
 	if err != nil {
 		return nil, err
 	}
 	local.RedactTraceErrors()
 
-	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
 	server.AddOptions(opts...)
 	server.AddOptions(
+		grpc.InTapHandle(func(ctx context.Context, _ *tap.Info) (context.Context, error) {
+			select {
+			case <-proc.Done():
+				return ctx, status.Error(codes.Unavailable, "shutting down")
+			default:
+			}
+			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= timeout {
+				return ctx, nil
+			}
+			bounded, cancel := context.WithTimeout(ctx, timeout)
+			context.AfterFunc(ctx, cancel)
+			return bounded, nil
+		}),
 		grpc.ConnectionTimeout(min(timeout, 2*time.Second)),
 		grpc.MaxHeaderListSize(maxHeaderBytes),
 		grpc.MaxRecvMsgSize(int(c.MaxBytes)),
@@ -90,8 +109,11 @@ func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}) grp
 		}
 		defer func() { _ = slots.Return() }()
 
-		ctx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > timeout {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
+		}
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}

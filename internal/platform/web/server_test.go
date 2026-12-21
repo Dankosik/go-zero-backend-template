@@ -689,6 +689,11 @@ func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
 
 func TestHeaderDeadlineIndependentOfLongerOperations(t *testing.T) {
 	c := config()
+	var short http.Server
+	web.ConfigureServerForTest(&short, c.Server())
+	if short.ReadHeaderTimeout != 100*time.Millisecond {
+		t.Errorf("short operation allowed %s to read headers", short.ReadHeaderTimeout)
+	}
 	c.TimeoutMillis = 2000
 	var server http.Server
 	web.ConfigureServerForTest(&server, c.Server())

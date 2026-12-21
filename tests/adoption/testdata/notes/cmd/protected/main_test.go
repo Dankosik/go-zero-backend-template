@@ -35,7 +35,7 @@ func TestStartupReleasesSession(t *testing.T) {
 	}
 	defer listener.Close()
 	c := config{
-		Server:    local.Server{ListenOn: listener.Addr().String(), TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4000},
+		Server:    local.Server{ListenOn: listener.Addr().String(), TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4550},
 		Postgres:  cluster.Config("notes_app"),
 		TLS:       web.TLS{CertFile: dir + "/server.pem", KeyFile: dir + "/server.key"},
 		TokenFile: dir + "/token",

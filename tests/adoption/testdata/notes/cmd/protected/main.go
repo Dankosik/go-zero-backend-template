@@ -38,6 +38,10 @@ var (
 	errAccess  = errors.New("postgres_access_failed")
 )
 
+func (c config) Validate() error {
+	return web.ValidateHTTPS(c.Server)
+}
+
 func phase(name string) {
 	revision := "unknown"
 	if info, ok := debug.ReadBuildInfo(); ok {
@@ -71,7 +75,10 @@ func failure(err error) string {
 		return "postgres_trust_failed"
 	}
 	pg, _ := errors.AsType[*pgconn.PgError](err)
-	if errors.Is(err, postgres.ErrTarget) || pg != nil && (pg.Code == "28P01" || pg.Code == "28000" || pg.Code == "42501") {
+	if errors.Is(err, postgres.ErrTarget) || pg != nil && (pg.Code == "28P01" || pg.Code == "28000" || pg.Code == "42501" || pg.Code == "42P01" || pg.Code == "42703") {
+		return errAccess.Error()
+	}
+	if _, ok := errors.AsType[pgx.ScanArgError](err); ok {
 		return errAccess.Error()
 	}
 	for _, reason := range []error{errConfig, web.ErrTrust, web.ErrListen, errAccess, errConnect} {
@@ -119,14 +126,17 @@ func run(startup context.Context, c config) error {
 		err := pool.QueryRow(ctx, "SELECT title FROM app.note WHERE space_id=1 AND id=1").Scan(&title)
 		return title, err
 	}
-	check := func(ctx context.Context) bool {
+	check := func(ctx context.Context) error {
 		_, err := read(ctx)
-		return err == nil || errors.Is(err, pgx.ErrNoRows)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
 	}
-	if !check(startup) {
-		return errors.Join(errAccess, startup.Err())
+	if err := check(startup); err != nil {
+		return errors.Join(errConnect, err, startup.Err())
 	}
-	server, err = web.NewProtected(startup, "protected", c.Server, c.TLS, fixtureVerifier(c.TokenFile), check)
+	server, err = web.NewProtected(startup, "protected", c.Server, c.TLS, fixtureVerifier(c.TokenFile), func(ctx context.Context) bool { return check(ctx) == nil })
 	if err != nil {
 		return err
 	}

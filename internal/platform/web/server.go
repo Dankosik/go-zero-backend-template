@@ -109,10 +109,20 @@ func New(name string, c local.Config, ready func(context.Context) bool) (*Server
 }
 
 func NewProtected(ctx context.Context, name string, c local.Server, files TLS, verifier Verifier, ready func(context.Context) bool) (*Server, error) {
-	if err := c.Validate(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if verifier.Ready == nil || verifier.Authenticate == nil || !verifier.Ready(ctx) {
+	if err := ValidateHTTPS(c); err != nil {
+		return nil, err
+	}
+	if verifier.Ready == nil || verifier.Authenticate == nil {
+		return nil, ErrTrust
+	}
+	usable := verifier.Ready(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !usable {
 		return nil, ErrTrust
 	}
 	for _, file := range []string{files.CertFile, files.KeyFile} {
@@ -179,9 +189,9 @@ func (transportLog) Write(p []byte) (int, error) {
 func configureServer(server *http.Server, c local.Server) {
 	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
 	server.ErrorLog = log.New(transportLog{}, "", 0)
-	server.ReadHeaderTimeout = time.Second
+	server.ReadHeaderTimeout = min(timeout, headerLimit)
 	server.ReadTimeout = timeout
-	server.WriteTimeout = timeout + 500*time.Millisecond
+	server.WriteTimeout = timeout + writeReserve
 	server.IdleTimeout = 30 * time.Second
 	server.MaxHeaderBytes = 16 << 10
 	server.MaxHeaderValueCount = 100
@@ -219,21 +229,40 @@ func draining() bool {
 	}
 }
 
+func (v Verifier) protect(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		authenticated, err := v.Authenticate(r)
+		switch {
+		case errors.Is(err, ErrTrust):
+			failure(http.StatusServiceUnavailable)(w, r)
+		case err != nil:
+			failure(http.StatusInternalServerError)(w, r)
+		case authenticated == nil:
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			failure(http.StatusUnauthorized)(w, r)
+		default:
+			next(w, authenticated)
+		}
+	}
+}
+
 func admit(c local.Server, verifier *Verifier) rest.Middleware {
 	limit := syncx.NewLimit(c.MaxConcurrent)
 	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
 	reject := observe(failure(http.StatusServiceUnavailable))
-	unauthorized := observe(failure(http.StatusUnauthorized))
-	internal := observe(failure(http.StatusInternalServerError))
 	return func(next http.HandlerFunc) http.HandlerFunc {
-		serve := observe(next)
+		probe := observe(next)
+		serve := probe
+		if verifier != nil {
+			serve = observe(verifier.protect(next))
+		}
 		return func(w http.ResponseWriter, r *http.Request) {
 			var getPath string
 			if r.Method == http.MethodGet {
 				getPath = path.Clean(r.URL.Path)
 			}
 			if getPath == "/livez" {
-				serve(w, r)
+				probe(w, r)
 				return
 			}
 			if draining() || !limit.TryBorrow() {
@@ -246,21 +275,9 @@ func admit(c local.Server, verifier *Verifier) rest.Middleware {
 				defer cancel()
 				r = r.WithContext(ctx)
 			}
-			if verifier != nil && getPath != "/readyz" {
-				authenticated, err := verifier.Authenticate(r)
-				switch {
-				case errors.Is(err, ErrTrust):
-					reject(w, r)
-					return
-				case err != nil:
-					internal(w, r)
-					return
-				case authenticated == nil:
-					w.Header().Set("WWW-Authenticate", "Bearer")
-					unauthorized(w, r)
-					return
-				}
-				r = authenticated
+			if getPath == "/readyz" {
+				probe(w, r)
+				return
 			}
 			serve(w, r)
 		}

@@ -96,7 +96,7 @@ func TestProtectedImage(t *testing.T) {
 TimeoutMillis: 1000
 MaxBytes: 4096
 MaxConcurrent: 4
-ShutdownWaitMillis: 4000
+ShutdownWaitMillis: 4550
 TLS:
   CertFile: /config/server.crt
   KeyFile: /config/server.key

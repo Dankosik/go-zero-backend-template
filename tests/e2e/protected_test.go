@@ -45,7 +45,7 @@ func TestProtectedNotes(t *testing.T) {
 	pg := l.pg.Config("notes_app")
 	files := map[string]any{"CertFile": dir + "/server.pem", "KeyFile": dir + "/server.key"}
 	settings := map[string]any{
-		"ListenOn": addr, "TimeoutMillis": 5000, "ShutdownWaitMillis": 7000, "MaxBytes": 4096, "MaxConcurrent": 2,
+		"ListenOn": addr, "TimeoutMillis": 5000, "ShutdownWaitMillis": 7050, "MaxBytes": 4096, "MaxConcurrent": 2,
 		"Postgres": pg, "TLS": files, "TokenFile": dir + "/key",
 	}
 	start := func() *process { return l.start(t, "protected", nil, "-f", config(t, settings)) }
@@ -113,6 +113,12 @@ func TestProtectedNotes(t *testing.T) {
 	execSQL(t, db, "ALTER TABLE app.note RENAME COLUMN incompatible TO title; REVOKE SELECT(id) ON app.note FROM notes_app")
 	refuse("postgres_access_failed")
 	execSQL(t, db, "GRANT SELECT(id) ON app.note TO notes_app")
+	execSQL(t, db, "REVOKE CONNECT ON DATABASE notes FROM notes_app")
+	refuse("postgres_access_failed")
+	execSQL(t, db, "GRANT CONNECT ON DATABASE notes TO notes_app")
+	execSQL(t, db, "BEGIN; LOCK TABLE app.note IN ACCESS EXCLUSIVE MODE")
+	refuse("postgres_unavailable")
+	execSQL(t, db, "ROLLBACK")
 	execSQL(t, db, "ALTER TABLE app.note ALTER COLUMN title DROP NOT NULL; UPDATE app.note SET title=NULL WHERE space_id=1 AND id=1")
 	refuse("postgres_access_failed")
 	execSQL(t, db, "UPDATE app.note SET title='private' WHERE space_id=1 AND id=1; ALTER TABLE app.note ALTER COLUMN title SET NOT NULL")
