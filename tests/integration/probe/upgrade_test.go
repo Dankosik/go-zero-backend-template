@@ -115,10 +115,10 @@ func TestAdjacent(t *testing.T) {
 	request(ctx, current, "/v1/notes/get", `{"id":70}`).expect(t, 200, `{"title":"old again","revision":4,"subtitle":"kept"}`)
 	request(ctx, current, rename, change(70, 1, 70, "prior")).expect(t, 200, `{"revision":2}`)
 	execSQL(t, op, "REVOKE SELECT (subtitle) ON app.note FROM notes_app")
-	request(ctx, current, "/readyz", "").expect(t, 503, "unavailable")
-	request(ctx, api, "/readyz", "").expect(t, 200, "")
+	get(ctx, current, "/readyz").expect(t, 503, "unavailable")
+	get(ctx, api, "/readyz").expect(t, 200, "")
 	execSQL(t, op, "GRANT SELECT (subtitle) ON app.note TO notes_app")
-	request(ctx, current, "/readyz", "").expect(t, 200, "")
+	get(ctx, current, "/readyz").expect(t, 200, "")
 }
 
 func TestReturn(t *testing.T) {

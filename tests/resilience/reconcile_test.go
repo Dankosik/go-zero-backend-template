@@ -217,7 +217,7 @@ func TestReconcileLostFinalDelivery(t *testing.T) {
 		h.publish(t, h.sub.Filter, seq)
 	}
 	h.sub.Generation = "replacement"
-	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 4))
+	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 4, time.Minute))
 	report, err = h.sub.Scan(h.ctx, h.pool, h.recovery.JS, time.Minute)
 	requireHistory(t, err)
 	if report.Pending != 1 || report.Captured != 0 || report.UnverifiedAdvisories != 1 {
@@ -253,7 +253,7 @@ func TestReconcileSourceChecks(t *testing.T) {
 	h.publish(t, h.sub.Filter, 2)
 	first, err := stream.GetMsg(h.ctx, 1)
 	requireHistory(t, err)
-	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 1))
+	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 1, 0))
 	cfg := stream.CachedInfo().Config
 	cfg.MaxAge /= 2
 	var sourceReads int
@@ -316,7 +316,7 @@ func TestReconcileSourceChecks(t *testing.T) {
 
 func TestReconcileLateEvidence(t *testing.T) {
 	h := newHistory(t)
-	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 1))
+	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 1, 0))
 	var messages map[string]event.Message
 	raw, err := os.ReadFile("../compatibility/events/drafted.json")
 	requireHistory(t, err)
@@ -371,7 +371,7 @@ func TestReconcileDeletionDuringPass(t *testing.T) {
 	middle := h.publish(t, h.sub.Filter, 3)
 	h.publish(t, h.sub.Filter, 4)
 	h.publish(t, "orders.amended.v1", 5)
-	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 1))
+	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 1, time.Minute))
 	initial, err := h.sub.Scan(h.ctx, h.pool, h.recovery.JS, time.Minute)
 	requireHistory(t, err)
 	if initial.Pending != 3 || initial.EarliestDeadline == nil {
@@ -416,8 +416,8 @@ func TestReconcileUnverifiedHistory(t *testing.T) {
 	_, err = h.admin.JS.UpdateStream(h.ctx, cfg)
 	requireHistory(t, err)
 	h.publish(t, h.sub.Filter, 1)
-	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 2))
-	if err := h.sub.Register(h.ctx, h.pool, h.recovery.JS, 1); err == nil {
+	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 2, 0))
+	if err := h.sub.Register(h.ctx, h.pool, h.recovery.JS, 1, 0); err == nil {
 		t.Fatal("changed subscription start")
 	}
 	h.publish(t, h.sub.Filter, 2)
@@ -487,7 +487,7 @@ func TestReconcileUnverifiedHistory(t *testing.T) {
 		t.Fatalf("reused source generation: %v", err)
 	}
 	h.sub.Generation = "g2"
-	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 5))
+	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 5, time.Microsecond))
 	report, err = h.sub.Scan(h.ctx, h.pool, h.recovery.JS, time.Microsecond)
 	requireHistory(t, err)
 	if report.Captured != 1 || report.OpenRanges != 0 {

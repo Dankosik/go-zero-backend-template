@@ -78,7 +78,8 @@ func run(ctx context.Context,file string{{if .Reconcile}},register bool,start ui
  if err!=nil{return err}
  defer pool.Close()
  {{if and (.Has "inbox") (not .Reconcile)}}
- if err:=inbox.CheckPermissions(startup,pool);err!=nil{return err}
+ subscriber,err:=inbox.NewSubscriber(startup,pool)
+ if err!=nil{return err}
  {{else}}
  if err:=pool.Ping(startup);err!=nil{return err}
  {{end}}
@@ -94,12 +95,13 @@ func run(ctx context.Context,file string{{if .Reconcile}},register bool,start ui
  {{if .Reconcile}}
  subscription:=reconcile.Subscription{LogicalConsumer:c.LogicalConsumer,Stream:c.Stream,Generation:c.Generation,Filter:c.Subject,Durable:c.Durable}
  if register!=(start>0){return reconcile.ErrSubscription}
+ window:=time.Duration(c.WindowSeconds)*time.Second
  if register{
-  if err:=subscription.Register(startup,pool,client.JS,start);err!=nil{return err}
+  if err:=subscription.Register(startup,pool,client.JS,start,window);err!=nil{return err}
  }
  scan,stop:=context.WithTimeout(ctx,30*time.Second)
  defer stop()
- report,err:=subscription.Scan(scan,pool,client.JS,time.Duration(c.WindowSeconds)*time.Second)
+ report,err:=subscription.Scan(scan,pool,client.JS,window)
  if err!=nil{return err}
  return json.NewEncoder(os.Stdout).Encode(report)
  {{else if .Has "inbox"}}
@@ -109,13 +111,11 @@ func run(ctx context.Context,file string{{if .Reconcile}},register bool,start ui
  inserter,err:=enqueue.NewInserter()
  if err!=nil{return err}
  {{end}}
- return inbox.Run(ctx,consumer,c.LogicalConsumer,c.Generation,func(ctx context.Context, d inbox.Delivery) error {
-  return inbox.Process(ctx,pool,d,func(ctx context.Context,tx pgx.Tx,d inbox.Delivery) error {
-   {{if .Has "outbox"}}
-   enqueue:=func(pub outbox.PublishEventV1)(int64,error){return outbox.Enqueue(ctx,tx,inserter,pub)}
-   {{end}}
-   return apply(ctx,tx,d{{if .Has "jobs"}},inserter{{end}}{{if .Has "outbox"}},enqueue{{end}})
-  })
+ return subscriber.Run(ctx,consumer,c.LogicalConsumer,c.Generation,func(ctx context.Context,tx pgx.Tx,d inbox.Delivery) error {
+  {{if .Has "outbox"}}
+  enqueue:=func(pub outbox.PublishEventV1)(int64,error){return outbox.Enqueue(ctx,tx,inserter,pub)}
+  {{end}}
+  return apply(ctx,tx,d{{if .Has "jobs"}},inserter{{end}}{{if .Has "outbox"}},enqueue{{end}})
  })
  {{else}}
  {{if .Has "jobs"}}

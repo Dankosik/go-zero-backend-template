@@ -164,9 +164,18 @@ func TestOrdersReplay(t *testing.T) {
 	} {
 		problem(t, post(ctx, a, bad, key), 400, "invalid_request")
 	}
-	short, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	problem(t, post(short, a, body, key), 504, "timeout")
-	cancel()
+	calls, err := os.ReadFile(dir + "/calls")
+	check(t, err)
+	for _, remaining := range []time.Duration{500 * time.Millisecond, 899 * time.Millisecond, 900 * time.Millisecond} {
+		short, cancel := context.WithTimeout(ctx, remaining)
+		problem(t, post(short, a, body, key), 504, "timeout")
+		cancel()
+	}
+	afterTimeout, err := os.ReadFile(dir + "/calls")
+	check(t, err)
+	if !bytes.Equal(calls, afterTimeout) {
+		t.Fatal("insufficient time for local completion reached catalog")
+	}
 	problem(t, post(ctx, a, strings.Replace(body, "100,", "0,", 1), key), 409, "version_conflict")
 	problem(t, post(ctx, a, strings.Replace(body, "7}", "6}", 1), key), 409, "version_conflict")
 	count(0)

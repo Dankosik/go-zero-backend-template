@@ -54,7 +54,7 @@ func TestMessagingReadiness(t *testing.T) {
 		db := l.admin(t, "orders")
 		execSQL(t, db, "REVOKE SELECT (event_id) ON app.draft_request FROM orders_worker")
 		failed := l.startRelay(t, nil)
-		if failed.wait(t) == nil {
+		if failed.wait(t) == nil || !strings.Contains(failed.output(t), "job_access_check_failed") {
 			t.Fatal("worker accepted missing publication binding filter permission")
 		}
 	})

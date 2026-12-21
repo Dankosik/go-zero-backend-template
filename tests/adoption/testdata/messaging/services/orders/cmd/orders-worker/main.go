@@ -6,8 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"example.com/backend/internal/platform/jetstream"
@@ -21,7 +19,6 @@ import (
 
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
-	"github.com/zeromicro/go-zero/core/conf"
 )
 
 type config struct {
@@ -29,13 +26,24 @@ type config struct {
 	JetStream jetstream.Config
 }
 
+var errConfig = errors.New("worker_config_invalid")
+
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := local.WorkerContext(5 * time.Second)
 	defer stop()
 	file := flag.String("f", "services/orders/etc/orders-worker.yaml", "worker configuration")
 	flag.Parse()
 	if err := run(ctx, *file); err != nil {
-		fmt.Fprintln(os.Stderr, "orders worker startup or shutdown failed")
+		reason := jobs.StartupReason(err)
+		switch {
+		case errors.Is(err, errConfig), errors.Is(err, postgres.ErrConfig), errors.Is(err, jetstream.ErrConfig):
+			reason = errConfig.Error()
+		case errors.Is(err, jetstream.ErrUnavailable):
+			reason = "jetstream_unavailable"
+		case errors.Is(err, jetstream.ErrDrain):
+			reason = "jetstream_drain"
+		}
+		fmt.Fprintln(os.Stderr, "orders worker failed", reason)
 		os.Exit(1)
 	}
 }
@@ -43,8 +51,8 @@ func main() {
 func run(ctx context.Context, file string) (err error) {
 	defer local.StartWorkerTrace("orders-worker")()
 	var c config
-	if err := conf.Load(file, &c); err != nil {
-		return err
+	if err := local.Load(file, &c); err != nil {
+		return errConfig
 	}
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -54,14 +62,14 @@ func run(ctx context.Context, file string) (err error) {
 	}
 	defer pool.Close()
 	if err := obligation.CheckAccess(startup, pool); err != nil {
-		return err
+		return jobs.ErrAccess
 	}
 	client, err := jetstream.Open(startup, c.JetStream)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		drain, stop := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
+		drain, stop := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer stop()
 		err = errors.Join(err, client.Drain(drain))
 	}()
@@ -88,6 +96,7 @@ func run(ctx context.Context, file string) (err error) {
 	jobs.Register(registry, outbox.Queue, 2, worker)
 	err = jobs.Run(ctx, pool, registry)
 	if errors.Is(err, jobs.ErrDrainTimeout) {
+		fmt.Fprintln(os.Stderr, jobs.ErrDrainTimeout)
 		os.Exit(1)
 	}
 	return err

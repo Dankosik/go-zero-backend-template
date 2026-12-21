@@ -34,8 +34,6 @@ func QuoteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 			switch {
 			case errors.Is(err, logic.ErrInvalidRequest):
 				web.Problem(w, http.StatusBadRequest)
-			case errors.Is(err, context.Canceled):
-				web.Problem(w, http.StatusRequestTimeout)
 			case errors.Is(err, logic.ErrInvalidReply):
 				web.Problem(w, http.StatusBadGateway)
 			case errors.Is(err, logic.ErrUnavailable):

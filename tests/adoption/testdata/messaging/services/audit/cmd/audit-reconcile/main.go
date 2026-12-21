@@ -11,23 +11,25 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/conf"
+	"github.com/zeromicro/go-zero/core/logx"
 
 	"example.com/backend/internal/platform/inbox/reconcile"
 	"example.com/backend/internal/platform/jetstream"
+	"example.com/backend/internal/platform/local/recovery"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/adoption/testdata/messaging/internal/drafted"
 )
 
 type config struct {
-	Postgres        postgres.Config
-	JetStream       jetstream.Config
-	LogicalConsumer string
-	Durable         string
-	Generation      string
+	Postgres        postgres.Config  `yaml:"Postgres"`
+	JetStream       jetstream.Config `yaml:"JetStream"`
+	LogicalConsumer string           `yaml:"LogicalConsumer"`
+	Durable         string           `yaml:"Durable"`
+	Generation      string           `yaml:"Generation"`
 }
 
 func main() {
+	logx.SetWriter(logx.NewWriter(os.Stderr))
 	file := flag.String("f", "services/audit/etc/audit-reconcile.yaml", "recovery configuration")
 	init := flag.Bool("init", false, "register the subscription before scanning")
 	start := flag.Uint64("start", 0, "inclusive sequence for registration")
@@ -54,7 +56,8 @@ func main() {
 
 func run(parent context.Context, file string, register bool, start uint64, window time.Duration) (report reconcile.Report, err error) {
 	var cfg config
-	if register != (start > 0) || window < 0 || conf.Load(file, &cfg) != nil {
+	if register != (start > 0) || window < 0 || recovery.Load(file, &cfg) != nil ||
+		cfg.LogicalConsumer == "" || cfg.Durable == "" || cfg.Generation == "" {
 		return report, reconcile.ErrSubscription
 	}
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
@@ -76,7 +79,7 @@ func run(parent context.Context, file string, register bool, start uint64, windo
 	sub := reconcile.Subscription{LogicalConsumer: cfg.LogicalConsumer, Stream: drafted.Destination,
 		Generation: cfg.Generation, Filter: drafted.Subject, Durable: cfg.Durable}
 	if register {
-		if err := sub.Register(ctx, pool, client.JS, start); err != nil {
+		if err := sub.Register(ctx, pool, client.JS, start, window); err != nil {
 			return report, err
 		}
 	}

@@ -1,0 +1,80 @@
+package idempotency
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+var (
+	ErrMismatch   = errors.New("operation key reused for different intent")
+	ErrUnresolved = errors.New("winning receipt unavailable")
+)
+
+type Scope struct {
+	TenantID, PrincipalID, Operation, Key string
+}
+
+type Receipt struct {
+	ComparisonVersion int
+	Intent            json.RawMessage
+	ResponseVersion   int
+	HTTPStatus        int
+	Response          json.RawMessage
+}
+
+type Match func(version int, intent json.RawMessage) (bool, error)
+
+type RowQuerier interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+const lookupSQL = `SELECT comparison_version, intent, response_version, http_status, response
+	FROM app.request_receipt
+	WHERE tenant_id=$1 AND principal_id=$2 AND operation=$3 AND idempotency_key=$4`
+
+func CheckReplay(ctx context.Context, pool *pgxpool.Pool) error {
+	_, err := pool.Exec(ctx, lookupSQL+" LIMIT 0", nil, nil, nil, nil)
+	return err
+}
+
+func Lookup(ctx context.Context, db RowQuerier, scope Scope, match Match) (Receipt, error) {
+	var saved Receipt
+	err := db.QueryRow(ctx, lookupSQL, scope.TenantID, scope.PrincipalID, scope.Operation, scope.Key).
+		Scan(&saved.ComparisonVersion, &saved.Intent, &saved.ResponseVersion, &saved.HTTPStatus, &saved.Response)
+	if err != nil {
+		return Receipt{}, err
+	}
+	equal, err := match(saved.ComparisonVersion, saved.Intent)
+	if err != nil {
+		return Receipt{}, err
+	}
+	if !equal {
+		return Receipt{}, ErrMismatch
+	}
+	return saved, nil
+}
+
+func SaveTx(ctx context.Context, tx pgx.Tx, scope Scope, candidate Receipt, match Match) (receipt Receipt, inserted bool, err error) {
+	tag, err := tx.Exec(ctx, `INSERT INTO app.request_receipt
+		(tenant_id, principal_id, operation, idempotency_key, comparison_version,
+		 intent, response_version, http_status, response)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		ON CONFLICT (tenant_id, principal_id, operation, idempotency_key) DO NOTHING`,
+		scope.TenantID, scope.PrincipalID, scope.Operation, scope.Key, candidate.ComparisonVersion,
+		candidate.Intent, candidate.ResponseVersion, candidate.HTTPStatus, candidate.Response)
+	if err != nil {
+		return Receipt{}, false, err
+	}
+	if tag.RowsAffected() == 1 {
+		return candidate, true, nil
+	}
+	saved, err := Lookup(ctx, tx, scope, match)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Receipt{}, false, ErrUnresolved
+	}
+	return saved, false, err
+}

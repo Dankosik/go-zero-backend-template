@@ -350,7 +350,7 @@ func TestCacheRecovery(t *testing.T) {
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		request(ctx, endpoint, "/readyz", "").expect(t, 200, "")
+		get(ctx, endpoint, "/readyz").expect(t, 200, "")
 	}
 	if op.Exists(ctx, key(80)).Val() != 0 {
 		t.Fatal("recovery control was already warm")

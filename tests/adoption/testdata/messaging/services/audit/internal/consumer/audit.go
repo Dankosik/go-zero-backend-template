@@ -4,25 +4,26 @@ import (
 	"context"
 	"errors"
 
+	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/inbox"
 	"example.com/backend/tests/adoption/testdata/messaging/internal/drafted"
+	v1 "example.com/backend/tests/adoption/testdata/messaging/internal/gen/events/orders/v1"
 
 	"github.com/jackc/pgx/v5"
 )
 
-func Apply(ctx context.Context, tx pgx.Tx, d inbox.Delivery) error {
-	id, payload, err := drafted.Decode(d.Message)
-	if err != nil {
-		return err
-	}
-	return inbox.ApplyTx(ctx, tx, d, id, func(ctx context.Context, tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `INSERT INTO app.audit_entry
+var Apply = inbox.Handle(drafted.Decode, record)
+
+func record(ctx context.Context, tx pgx.Tx, d inbox.Delivery, id event.Identity, payload *v1.OrderDrafted) error {
+	tag, err := tx.Exec(ctx, `INSERT INTO app.audit_entry
             (logical_consumer,event_id,draft_id,product_id,quantity,amount_minor,currency,offer_revision)
             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-			d.LogicalConsumer, id.ID, payload.GetDraftId(), payload.GetProductId(),
-			payload.GetQuantity(), payload.GetAmountMinor(), payload.GetCurrency(), payload.GetOfferRevision())
-		return err
-	})
+		d.LogicalConsumer, id.ID, payload.GetDraftId(), payload.GetProductId(),
+		payload.GetQuantity(), payload.GetAmountMinor(), payload.GetCurrency(), payload.GetOfferRevision())
+	if err == nil && tag.RowsAffected() != 1 {
+		return errors.New("missing audit entry")
+	}
+	return err
 }
 
 func Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {

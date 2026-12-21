@@ -5,15 +5,14 @@ import (
 	"fmt"
 	"os"
 
+	"example.com/backend/internal/gen/ratesv1"
+	"example.com/backend/internal/platform/local"
+	"example.com/backend/internal/platform/peer"
 	"example.com/backend/services/rates/internal/config"
+	"example.com/backend/services/rates/internal/server"
 	"example.com/backend/services/rates/internal/svc"
 
-	"example.com/backend/internal/gen/ratesv1"
-	"example.com/backend/internal/platform/peer"
-	"example.com/backend/services/rates/internal/server"
 	"google.golang.org/grpc"
-
-	"github.com/zeromicro/go-zero/core/conf"
 )
 
 func main() {
@@ -27,7 +26,7 @@ func main() {
 
 func run(file string) error {
 	var c config.Config
-	if err := conf.Load(file, &c); err != nil {
+	if err := local.Load(file, &c); err != nil {
 		return err
 	}
 

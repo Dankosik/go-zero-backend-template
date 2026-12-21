@@ -8,15 +8,21 @@ import (
 	"testing"
 	"time"
 
+	"example.org/library/internal/platform/local"
+	display "example.org/library/internal/platform/redis"
 	"example.org/library/services/notes/internal/config"
 	"github.com/redis/go-redis/v9"
-	"github.com/zeromicro/go-zero/core/conf"
 )
 
 func TestCloseClients(t *testing.T) {
 	var c config.Config
-	if conf.Load("/config/service.yaml", &c) != nil {
+	if local.Load("/config/service.yaml", &c) != nil {
 		t.Fatal("missing service settings")
+	}
+	invalid := c
+	invalid.Cache.User = c.Postgres.User
+	if partial, err := NewServiceContext(invalid, 1, 7); !errors.Is(err, display.ErrConfig) || partial != nil {
+		t.Fatal("expected cache setup to reject the database login")
 	}
 	s, err := NewServiceContext(c, 1, 7)
 	if err != nil {
@@ -25,6 +31,10 @@ func TestCloseClients(t *testing.T) {
 	pool, cache := s.Notes.DB, s.cache
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
+	var sessions int
+	if pool.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE usename='notes_app'").Scan(&sessions) != nil || sessions != 1 {
+		t.Fatal("cache setup failure left an open application connection")
+	}
 	const key = "local:notes:display:closing"
 	if err := cache.Get(ctx, key).Err(); !errors.Is(err, redis.Nil) {
 		t.Fatal("expected an authenticated miss before close")

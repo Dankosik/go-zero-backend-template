@@ -1,19 +1,83 @@
 package local
 
 import (
+	"bytes"
+	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/zeromicro/go-zero/core/conf"
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/core/service"
 	"github.com/zeromicro/go-zero/core/trace"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
+	"gopkg.in/yaml.v2"
 )
 
 const CallerReserve = 50 * time.Millisecond
+
+func Load(file string, config any) error {
+	switch strings.ToLower(filepath.Ext(file)) {
+	case ".yaml", ".yml":
+	default:
+		return conf.Load(file, config)
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.SetStrict(true)
+	var fields map[string]any
+	if err := dec.Decode(&fields); err != nil || fields == nil || dec.Decode(new(any)) != io.EOF {
+		return fmt.Errorf("%s: expected one YAML mapping with unique keys", file)
+	}
+	seen := make(map[string]bool)
+	for name, value := range fields {
+		key := strings.ToLower(name)
+		if seen[key] || key == "peer" && duplicateTarget(value) {
+			return fmt.Errorf("%s: expected unique configuration fields ignoring case", file)
+		}
+		seen[key] = true
+	}
+	return conf.LoadFromYamlBytes(data, config)
+}
+
+func WorkerContext(wait time.Duration) (context.Context, context.CancelFunc) {
+	proc.Setup(proc.ShutdownConf{WaitTime: wait})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		select {
+		case <-proc.Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+func duplicateTarget(value any) bool {
+	peer, _ := value.(map[any]any)
+	found := false
+	for field := range peer {
+		name, _ := field.(string)
+		if strings.EqualFold(name, "Target") {
+			if found {
+				return true
+			}
+			found = true
+		}
+	}
+	return false
+}
 
 func StartWorkerTrace(name string) func() {
 	trace.StartAgent(trace.Config{Name: name})

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"example.com/backend/internal/platform/local"
 	"example.com/backend/tests/adoption/testdata/messaging/internal/gen/catalogv1"
 	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/pressure"
 	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/repository"
@@ -51,13 +52,17 @@ func (d *Drafts) Create(ctx context.Context, req repository.Request) (repository
 }
 
 func (d *Drafts) offer(ctx context.Context, intent repository.Intent) error {
-	if end, ok := ctx.Deadline(); ok {
-		bound, cancel := context.WithDeadline(ctx, end.Add(-900*time.Millisecond))
-		defer cancel()
-		ctx = bound
-	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if end, ok := ctx.Deadline(); ok {
+		const completionReserve = 900 * time.Millisecond
+		if time.Until(end) <= completionReserve {
+			return context.DeadlineExceeded
+		}
+		bound, cancel := context.WithDeadline(ctx, end.Add(-(completionReserve - local.CallerReserve)))
+		defer cancel()
+		ctx = bound
 	}
 	reply, err := d.Catalog.GetOffer(ctx, &catalogv1.GetOfferRequest{ProductId: intent.ProductID})
 	if err != nil {

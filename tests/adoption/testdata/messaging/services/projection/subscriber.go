@@ -13,15 +13,17 @@ import (
 )
 
 func (s *Store) Run(ctx context.Context, consumer js.Consumer, logical, generation string) error {
+	subscriber, err := inbox.NewSubscriber(ctx, s.pool)
+	if err != nil {
+		return err
+	}
 	ctx, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() {
 		defer stop()
 		done <- s.repairLoop(ctx, logical)
 	}()
-	err := inbox.Run(ctx, consumer, logical, generation, func(ctx context.Context, d inbox.Delivery) error {
-		return inbox.Process(ctx, s.pool, d, s.Apply)
-	})
+	err = subscriber.Run(ctx, consumer, logical, generation, s.Apply)
 	stop()
 	return errors.Join(err, <-done)
 }

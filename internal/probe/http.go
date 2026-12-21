@@ -28,7 +28,16 @@ type Post struct {
 }
 
 func call(ctx context.Context, path string, post Post) HTTPResult {
-	return Send(ctx, "http://"+os.Getenv("SMOKE_ADDR")+path, post.Body, post.Media, 65536)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+os.Getenv("SMOKE_ADDR")+path, strings.NewReader(post.Body))
+	if err != nil {
+		return HTTPResult{Err: err}
+	}
+	if post.Media == "" {
+		post.Media = "application/json"
+	}
+	req.Header.Set("Content-Type", post.Media)
+	Mark(req)
+	return Send(req, 65536)
 }
 
 func (r HTTPResult) check(t *testing.T, status int, want string) {
@@ -66,7 +75,7 @@ func readiness(t *testing.T, status int) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	WaitReady(ctx, "http://"+os.Getenv("SMOKE_ADDR"), status, 65536).check(t, status, want)
-	call(t.Context(), "/livez", Post{}).check(t, 200, "")
+	Get(t.Context(), "http://"+os.Getenv("SMOKE_ADDR")+"/livez", 65536).check(t, 200, "")
 }
 
 type Hold struct {

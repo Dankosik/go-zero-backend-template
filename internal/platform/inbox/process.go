@@ -3,7 +3,8 @@ package inbox
 import (
 	"context"
 	"errors"
-	"time"
+
+	"example.com/backend/internal/platform/postgres"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -29,6 +30,8 @@ func Process(ctx context.Context, pool *pgxpool.Pool, d Delivery, apply func(con
 		reason = Conflict
 	case d.Final:
 		reason = Exhausted
+	case errors.Is(err, ErrQuarantined):
+		return errors.New("handler cannot confirm quarantine")
 	default:
 		return err
 	}
@@ -44,25 +47,13 @@ func Transact(ctx context.Context, pool *pgxpool.Pool, work func(pgx.Tx) error) 
 	if err != nil {
 		return err
 	}
-	commitReturned := false
-	defer func() {
-		if commitReturned {
-			return
-		}
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
-		defer cancel()
-		_ = tx.Rollback(cleanup)
-	}()
+	defer func() { _ = postgres.Rollback(ctx, tx) }()
 	if err := work(tx); err != nil {
 		return err
 	}
-	err = tx.Commit(ctx)
-	commitReturned = true
-	if err != nil {
-		if errors.Is(err, pgx.ErrTxCommitRollback) {
-			return err
-		}
-		return ErrUncertain
+	err = postgres.Commit(ctx, tx)
+	if errors.Is(err, postgres.ErrCommitUnknown) {
+		return errors.Join(ErrUncertain, err)
 	}
-	return nil
+	return err
 }

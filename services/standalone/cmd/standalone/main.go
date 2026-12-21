@@ -5,13 +5,11 @@ import (
 	"fmt"
 	"os"
 
-	"example.com/backend/services/standalone/internal/config"
-	"example.com/backend/services/standalone/internal/svc"
-
+	"example.com/backend/internal/platform/local"
 	"example.com/backend/internal/platform/web"
+	"example.com/backend/services/standalone/internal/config"
 	"example.com/backend/services/standalone/internal/handler"
-
-	"github.com/zeromicro/go-zero/core/conf"
+	"example.com/backend/services/standalone/internal/svc"
 )
 
 func main() {
@@ -25,7 +23,7 @@ func main() {
 
 func run(file string) error {
 	var c config.Config
-	if err := conf.Load(file, &c); err != nil {
+	if err := local.Load(file, &c); err != nil {
 		return err
 	}
 

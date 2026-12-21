@@ -23,8 +23,19 @@ type reply struct {
 	err    error
 }
 
+func get(ctx context.Context, address, path string) reply {
+	r := probe.Get(ctx, address+path, 8192)
+	return reply{r.Status, strings.TrimSpace(string(r.Body)), r.Err}
+}
+
 func request(ctx context.Context, address, path, body string) reply {
-	r := probe.Send(ctx, address+path, body, "application/json", 8192)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, address+path, strings.NewReader(body))
+	if err != nil {
+		return reply{err: err}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	probe.Mark(req)
+	r := probe.Send(req, 8192)
 	return reply{r.Status, strings.TrimSpace(string(r.Body)), r.Err}
 }
 
@@ -91,15 +102,15 @@ func TestReadiness(t *testing.T) {
 	request(ctx, api, path, `{"space_id":2,"id":1}`).expect(t, 400, "invalid_request")
 	assertSQL(t, admin, `SELECT EXISTS (SELECT FROM pg_stat_activity a JOIN pg_stat_ssl s USING(pid) WHERE a.usename='notes_app' AND s.ssl)`)
 	execSQL(t, admin, "REVOKE SELECT (space_id) ON app.note FROM notes_app")
-	request(ctx, api, "/readyz", "").expect(t, 503, "unavailable")
-	request(ctx, api, "/livez", "").expect(t, 200, "")
+	get(ctx, api, "/readyz").expect(t, 503, "unavailable")
+	get(ctx, api, "/livez").expect(t, 200, "")
 	request(ctx, api, path, body).expect(t, 503, "unavailable")
 	execSQL(t, admin, "GRANT SELECT (space_id) ON app.note TO notes_app")
-	request(ctx, api, "/readyz", "").expect(t, 200, "")
+	get(ctx, api, "/readyz").expect(t, 200, "")
 	execSQL(t, admin, "REVOKE INSERT ON app.edit FROM notes_app")
-	request(ctx, api, "/readyz", "").expect(t, 503, "unavailable")
+	get(ctx, api, "/readyz").expect(t, 503, "unavailable")
 	execSQL(t, admin, "GRANT INSERT ON app.edit TO notes_app")
-	request(ctx, api, "/readyz", "").expect(t, 200, "")
+	get(ctx, api, "/readyz").expect(t, 200, "")
 	request(ctx, api, path, body).expect(t, 200, want)
 	blocker := session(t, "postgres")
 	execSQL(t, blocker, "BEGIN; LOCK TABLE app.note IN ACCESS EXCLUSIVE MODE")

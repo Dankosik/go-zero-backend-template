@@ -160,7 +160,17 @@ func TestAuditInbox(t *testing.T) {
 	expectSQL(t, admin, `SELECT NOT EXISTS(SELECT FROM app.inbox WHERE stream_sequence=8)
 		AND EXISTS(SELECT FROM app.inbox_quarantine WHERE stream_sequence=8
 			AND failure_code='exhausted' AND failure_class='transient' AND original_payload=$1)`, exhausted.Message.Data)
-	_, err = admin.Exec(ctx, "GRANT INSERT ON app.audit_entry TO audit_worker")
+	_, err = admin.Exec(ctx, `GRANT INSERT ON app.audit_entry TO audit_worker;
+		CREATE FUNCTION app.skip_entry() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RETURN NULL; END $$;
+		CREATE TRIGGER skip_entry BEFORE INSERT ON app.audit_entry
+		FOR EACH ROW EXECUTE FUNCTION app.skip_entry()`)
+	check(t, err)
+	if err := inbox.Process(ctx, pool, next, consumer.Apply); err == nil || errors.Is(err, inbox.ErrQuarantined) {
+		t.Fatal("zero-row insert counted as an applied effect")
+	}
+	expectSQL(t, admin, `SELECT NOT EXISTS(SELECT FROM app.inbox WHERE stream_sequence=7)`)
+	_, err = admin.Exec(ctx, "DROP TRIGGER skip_entry ON app.audit_entry")
 	check(t, err)
 	check(t, inbox.Process(ctx, pool, next, consumer.Apply))
 	expectSQL(t, admin, `SELECT count(*)=3 FROM app.audit_entry`)

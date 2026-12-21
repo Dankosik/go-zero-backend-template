@@ -17,14 +17,14 @@ func Connect(c local.Config, p local.Peer) (*grpc.ClientConn, error) {
 		return nil, err
 	}
 	client, err := zrpc.NewClient(zrpc.RpcClientConf{
-		Endpoints:   []string{p.Target},
-		NonBlock:    true,
-		Middlewares: zrpc.ClientMiddlewaresConf{Trace: true, Prometheus: true},
+		Endpoints:    []string{p.Target},
+		BalancerName: grpc.PickFirstBalancerName,
+		NonBlock:     true,
+		Middlewares:  zrpc.ClientMiddlewaresConf{Trace: true, Prometheus: true},
 	},
 		zrpc.WithDialOption(grpc.WithNoProxy()),
 		zrpc.WithDialOption(grpc.WithDisableRetry()),
 		zrpc.WithDialOption(grpc.WithDisableServiceConfig()),
-		zrpc.WithDialOption(grpc.WithDefaultServiceConfig("{}")),
 		zrpc.WithDialOption(grpc.WithMaxHeaderListSize(maxHeaderBytes)),
 		zrpc.WithDialOption(grpc.WithDefaultCallOptions(
 			grpc.MaxCallSendMsgSize(int(c.MaxBytes)), grpc.MaxCallRecvMsgSize(int(c.MaxBytes)),

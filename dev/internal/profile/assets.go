@@ -40,6 +40,7 @@ func DataAssets(feature string) []string {
 			"dev/migrate/main.go", "dev/migrate/main_test.go", "dev/migrate/history.go", "dev/migrate/manifest.go",
 			"dev/postgres.just", "dev/migrations.py", "deploy/postgres.sql",
 			"internal/platform/postgres/pool.go", "internal/platform/postgres/pool_test.go",
+			"internal/platform/postgres/transaction.go",
 		}
 	case "cache":
 		return []string{
@@ -75,6 +76,7 @@ func DataAssets(feature string) []string {
 		return []string{
 			"dev/templates/durable.go.tmpl", "dev/templates/durable.yaml.tmpl", "dev/templates/durable-smoke.go.tmpl",
 			"internal/platform/inbox/schema.sql", "internal/platform/inbox/inbox.go",
+			"internal/platform/local/recovery/config.go",
 			"internal/platform/inbox/process.go", "internal/platform/inbox/subscriber.go", "internal/platform/inbox/quarantine.go",
 			"internal/platform/inbox/ready.go",
 			"internal/platform/inbox/reconcile/coverage.go", "internal/platform/inbox/redrive/approval.go",

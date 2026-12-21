@@ -15,7 +15,6 @@ import (
 	"example.com/backend/tests/adoption/testdata/messaging/internal/drafted"
 	"example.com/backend/tests/adoption/testdata/messaging/services/audit/internal/consumer"
 
-	"github.com/zeromicro/go-zero/core/conf"
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 )
@@ -29,10 +28,9 @@ type config struct {
 }
 
 func main() {
-	ctx, stop := context.WithCancel(context.Background())
-	proc.Setup(proc.ShutdownConf{WaitTime: 4 * time.Second})
+	ctx, stop := local.WorkerContext(4 * time.Second)
+	defer stop()
 	wrapped := proc.AddWrapUpListener(func() {
-		stop()
 		logx.Info("audit_stopping")
 	})
 	select {
@@ -56,7 +54,7 @@ func main() {
 func run(ctx context.Context, file string) (err error) {
 	defer local.StartWorkerTrace("audit")()
 	var c config
-	if conf.Load(file, &c) != nil || c.LogicalConsumer == "" || c.Durable == "" || c.Generation == "" {
+	if local.Load(file, &c) != nil || c.LogicalConsumer == "" || c.Durable == "" || c.Generation == "" {
 		return errors.New("invalid audit configuration")
 	}
 	startup, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -66,7 +64,8 @@ func run(ctx context.Context, file string) (err error) {
 		return err
 	}
 	defer pool.Close()
-	if err := inbox.CheckPermissions(startup, pool); err != nil {
+	subscriber, err := inbox.NewSubscriber(startup, pool)
+	if err != nil {
 		return err
 	}
 	var ready bool
@@ -92,7 +91,5 @@ func run(ctx context.Context, file string) (err error) {
 		return nil
 	}
 	logx.Info("audit_ready")
-	return inbox.Run(ctx, sub, c.LogicalConsumer, c.Generation, func(work context.Context, d inbox.Delivery) error {
-		return inbox.Process(work, pool, d, consumer.Apply)
-	})
+	return subscriber.Run(ctx, sub, c.LogicalConsumer, c.Generation, consumer.Apply)
 }

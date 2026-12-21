@@ -51,14 +51,17 @@ type Identity struct {
 	SHA256      string
 }
 
+func (b Binding) Valid() bool {
+	return validSubject(b.Subject) && validAttribute(b.Source) && validAttribute(b.Type) &&
+		validAttribute(b.Schema) && validReferences(b.Source, b.Schema)
+}
+
 func (b Binding) Encode(id, entity string, revision int64, at time.Time, data []byte) (Message, error) {
 	at = at.UTC().Truncate(time.Microsecond)
 	if year := at.Year(); at.IsZero() || year < 0 || year > 9999 {
 		return Message{}, ErrInvalid
 	}
-	if !validSubject(b.Subject) || !validID(id) || revision < 0 ||
-		!validAttribute(b.Source) || !validAttribute(b.Type) || !validAttribute(entity) ||
-		!validAttribute(b.Schema) || !validReferences(b.Source, b.Schema) {
+	if !b.Valid() || !validID(id) || revision < 0 || !validAttribute(entity) {
 		return Message{}, ErrInvalid
 	}
 	m := Message{

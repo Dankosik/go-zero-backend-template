@@ -9,13 +9,16 @@ import (
 	"testing"
 
 	"example.com/backend/internal/platform/outbox"
+	"example.com/backend/internal/platform/testkit/retained"
 )
 
 func TestRetainedPublication(t *testing.T) {
-	raw, err := os.ReadFile("publish_event_v1.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	retained.Cases{
+		"publish_event_v1.json": checkPublicationV1,
+	}.Check(t, os.DirFS("."), "publish_event_")
+}
+
+func checkPublicationV1(t *testing.T, raw []byte) {
 	var pub outbox.PublishEventV1
 	if err := json.Unmarshal(raw, &pub); err != nil {
 		t.Fatal(err)

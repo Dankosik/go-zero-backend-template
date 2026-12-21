@@ -6,7 +6,6 @@ import (
 	"net/netip"
 	"net/url"
 	"path"
-	"strings"
 	"time"
 
 	"example.com/backend/internal/platform/local"
@@ -22,7 +21,29 @@ import (
 
 type sanitizedTraceRouter struct {
 	httpx.Router
-	name string
+	name       string
+	notAllowed http.Handler
+}
+
+type routeWriter struct {
+	http.ResponseWriter
+	notAllowed bool
+}
+
+func (w *routeWriter) WriteHeader(status int) {
+	if status == http.StatusMethodNotAllowed {
+		w.notAllowed = true
+		return
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (rt sanitizedTraceRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rw := &routeWriter{ResponseWriter: w}
+	rt.Router.ServeHTTP(rw, r)
+	if rw.notAllowed {
+		rt.notAllowed.ServeHTTP(w, r)
+	}
 }
 
 func (rt sanitizedTraceRouter) Handle(method, route string, next http.Handler) error {
@@ -33,6 +54,9 @@ func (rt sanitizedTraceRouter) trace(method, route string, next http.Handler) ht
 	wrap := handler.TraceHandler(rt.name, route)
 	routeURL := &url.URL{Path: route}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rw, ok := w.(*routeWriter); ok {
+			w = rw.ResponseWriter
+		}
 		safe := sanitizedTraceRequest(method, routeURL, r)
 		wrap(http.HandlerFunc(func(w http.ResponseWriter, traced *http.Request) {
 			next.ServeHTTP(w, r.WithContext(traced.Context()))
@@ -57,6 +81,7 @@ func New(name string, c local.Config, ready func(context.Context) bool) (*rest.S
 	}
 	address := netip.MustParseAddrPort(c.ListenOn)
 	routes := sanitizedTraceRouter{Router: router.NewRouter(), name: name}
+	routes.notAllowed = routes.trace("OTHER", "method_not_allowed", failure(http.StatusMethodNotAllowed))
 	routes.SetNotFoundHandler(routes.trace("OTHER", "not_found", failure(http.StatusNotFound)))
 	server, err := rest.NewServer(rest.RestConf{
 		ServiceConf: c.Service(name),
@@ -68,7 +93,6 @@ func New(name string, c local.Config, ready func(context.Context) bool) (*rest.S
 		return nil, err
 	}
 	local.RedactTraceErrors()
-	routes.SetNotAllowedHandler(routes.trace("OTHER", "method_not_allowed", methodNotAllowed(server)))
 	server.Use(admit(c))
 	server.AddRoutes([]rest.Route{
 		{Method: http.MethodGet, Path: "/livez", Handler: func(w http.ResponseWriter, r *http.Request) {
@@ -118,21 +142,6 @@ func failure(status int) http.HandlerFunc {
 		closeUnread(w, r)
 		Problem(w, status)
 	})
-}
-
-func methodNotAllowed(server *rest.Server) http.HandlerFunc {
-	reject := failure(http.StatusMethodNotAllowed)
-	return func(w http.ResponseWriter, r *http.Request) {
-		target := path.Clean(r.URL.Path)
-		var methods []string
-		for _, route := range server.Routes() {
-			if path.Clean(route.Path) == target {
-				methods = append(methods, route.Method)
-			}
-		}
-		w.Header().Set("Allow", strings.Join(methods, ", "))
-		reject(w, r)
-	}
 }
 
 func draining() bool {
@@ -197,20 +206,21 @@ func observe(next http.HandlerFunc) http.HandlerFunc {
 		defer func() {
 			panicked := recover() != nil
 			abort := panicked && rw.status != 0
+			interrupted := r.Context().Err()
 			if rw.status == 0 {
-				switch {
-				case panicked:
+				if panicked || interrupted != nil {
 					clear(w.Header())
 					closeUnread(rw, r)
 					Problem(rw, http.StatusInternalServerError)
-				case r.Context().Err() != nil:
-					Problem(rw, http.StatusRequestTimeout)
-				default:
+				} else {
 					rw.WriteHeader(http.StatusOK)
 				}
 			}
-			logx.WithContext(r.Context()).WithDuration(time.Since(start)).Infow("http request",
-				logx.Field("status", rw.status), logx.Field("panic", panicked))
+			logger := logx.WithContext(r.Context()).WithDuration(time.Since(start))
+			if interrupted != nil && rw.status != http.StatusRequestTimeout {
+				logger = logger.WithFields(logx.Field("context", interrupted.Error()))
+			}
+			logger.Infow("http request", logx.Field("status", rw.status), logx.Field("panic", panicked))
 			if abort {
 				panic(http.ErrAbortHandler)
 			}

@@ -17,9 +17,9 @@ const (
 	ackReserve    = 500 * time.Millisecond
 )
 
-func Run(ctx context.Context, consumer js.Consumer, logicalConsumer, generation string, handle func(context.Context, Delivery) error) error {
+func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsumer, generation string, apply Apply) error {
 	info := consumer.CachedInfo()
-	if logicalConsumer == "" || generation == "" || info == nil || info.Config.MaxDeliver < 1 ||
+	if s.pool == nil || apply == nil || logicalConsumer == "" || generation == "" || info == nil || info.Config.MaxDeliver < 1 ||
 		info.Config.MaxRequestMaxBytes <= 0 || info.Config.MaxRequestExpires <= 0 {
 		return errors.New("invalid inbox subscription")
 	}
@@ -56,7 +56,7 @@ func Run(ctx context.Context, consumer js.Consumer, logicalConsumer, generation 
 		if ctx.Err() != nil {
 			return nil
 		}
-		if err := consume(ctx, msg, d, &info.Config, md.NumDelivered, handle); err != nil {
+		if err := s.consume(ctx, msg, d, &info.Config, md.NumDelivered, apply); err != nil {
 			return err
 		}
 	}
@@ -74,7 +74,7 @@ func retryDelay(cfg *js.ConsumerConfig, attempt uint64) time.Duration {
 	return delay - rand.N(min(delay/10, delay-HandlerBudget))
 }
 
-func consume(parent context.Context, msg js.Msg, d Delivery, cfg *js.ConsumerConfig, attempt uint64, handle func(context.Context, Delivery) error) (failure error) {
+func (s *Subscriber) consume(parent context.Context, msg js.Msg, d Delivery, cfg *js.ConsumerConfig, attempt uint64, apply Apply) (failure error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), HandlerBudget)
 	defer cancel()
 	retry := attempt > 1
@@ -92,7 +92,7 @@ func consume(parent context.Context, msg js.Msg, d Delivery, cfg *js.ConsumerCon
 	}
 	work, stop := context.WithTimeout(ctx, HandlerBudget-ackReserve)
 	defer stop()
-	err := handle(work, d)
+	err := Process(work, s.pool, d, apply)
 	switch {
 	case err == nil:
 		if msg.DoubleAck(ctx) != nil {
@@ -100,14 +100,14 @@ func consume(parent context.Context, msg js.Msg, d Delivery, cfg *js.ConsumerCon
 			return nil
 		}
 		logger.Info("inbox_acknowledged")
+	case errors.Is(err, ErrUncertain):
+		logger.Error("inbox_uncertain")
 	case errors.Is(err, ErrQuarantined):
 		if msg.Term() != nil {
 			logger.Error("inbox_term_uncertain")
 			return nil
 		}
 		logger.Info("inbox_terminated")
-	case errors.Is(err, ErrUncertain):
-		logger.Error("inbox_uncertain")
 	default:
 		if msg.NakWithDelay(retryDelay(cfg, attempt)) != nil {
 			logger.Error("inbox_retry_uncertain")

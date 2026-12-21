@@ -7,15 +7,18 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/zeromicro/go-zero/core/conf"
+	"github.com/zeromicro/go-zero/core/logx"
 
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs/enqueue"
+	"example.com/backend/internal/platform/local/recovery"
 	"example.com/backend/internal/platform/outbox"
 	"example.com/backend/internal/platform/outbox/repair"
 	"example.com/backend/internal/platform/postgres"
@@ -23,10 +26,10 @@ import (
 )
 
 type config struct {
-	Postgres     postgres.Config
-	JetStream    jetstream.Config
-	Operator     string
-	ApprovalFile string
+	Postgres     postgres.Config  `yaml:"Postgres"`
+	JetStream    jetstream.Config `yaml:"JetStream"`
+	Operator     string           `yaml:"Operator"`
+	ApprovalFile string           `yaml:"ApprovalFile"`
 }
 
 type approval struct {
@@ -42,11 +45,14 @@ type approval struct {
 }
 
 func main() {
+	logx.SetWriter(logx.NewWriter(os.Stderr))
 	file := flag.String("f", "", "operator configuration")
 	flag.Parse()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	parent, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	evidence, err := run(ctx, *file)
 	cancel()
+	stop()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "publication repair unconfirmed, check authorization and decision history")
 		os.Exit(1)
@@ -83,7 +89,7 @@ func authorized(cfg config) (approval, error) {
 
 func run(ctx context.Context, file string) (repair.Evidence, error) {
 	var cfg config
-	if err := conf.Load(file, &cfg); err != nil {
+	if err := recovery.Load(file, &cfg); err != nil {
 		return repair.Evidence{}, err
 	}
 	a, err := authorized(cfg)

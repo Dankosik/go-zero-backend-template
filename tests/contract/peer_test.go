@@ -3,7 +3,9 @@
 package contract_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -134,6 +136,20 @@ func checkPeer(t *testing.T, quotes string) {
 		if err := (<-q.result).err; !errors.Is(err, context.Canceled) {
 			t.Fatalf("HTTP cancellation: %v", err)
 		}
+		q.api.wait(t)
+		for line := range bytes.Lines(q.api.logs.Bytes()) {
+			var event struct {
+				Status  int    `json:"status"`
+				Context string `json:"context"`
+			}
+			if json.Unmarshal(line, &event) == nil && event.Context == context.Canceled.Error() {
+				if event.Status != 500 {
+					t.Errorf("logged HTTP %d after caller canceled the rate lookup", event.Status)
+				}
+				return
+			}
+		}
+		t.Error("missing cancellation log for the rate lookup")
 	})
 	t.Run("drain", func(t *testing.T) {
 		t.Parallel()

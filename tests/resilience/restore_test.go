@@ -120,7 +120,7 @@ func rebuildStream(t *testing.T, target *pgtest.Cluster, snapshot string, histor
 		t.Fatal("a restored stream reused the original coverage")
 	}
 	sub := subscription("rebuilt")
-	restoreCheck(t, sub.Register(ctx, pool, b, 1))
+	restoreCheck(t, sub.Register(ctx, pool, b, 1, 0))
 	stream, err := b.Stream(ctx, draftStream)
 	restoreCheck(t, err)
 	cfg := stream.CachedInfo().Config
@@ -180,7 +180,7 @@ func TestStaggeredRestore(t *testing.T) {
 	b := startIsolatedBroker(t, 1)
 	stream := b.provision(t, draftStream, draftSubject)
 	c := auditPull(t, stream, auditDurable, 1, 10*time.Second)
-	restoreCheck(t, subscription("original").Register(ctx, pool, b, 1))
+	restoreCheck(t, subscription("original").Register(ctx, pool, b, 1, 0))
 	first := publishOrder(t, source, b, uuid.NewString(), 1)
 	captureAndRepair(t, b, pool, first.Event)
 	replay(t, pool, c, "original", 1)
@@ -234,7 +234,7 @@ func TestStaggeredRestore(t *testing.T) {
 	current, err := surviving.Stream(ctx, draftStream)
 	restoreCheck(t, err)
 	restored := subscription("surviving")
-	restoreCheck(t, restored.Register(ctx, subscriber, surviving, 1))
+	restoreCheck(t, restored.Register(ctx, subscriber, surviving, 1, 0))
 	recovery := auditPull(t, current, "AUDIT_RECOVERY", 2, 10*time.Second)
 	replay(t, subscriber, recovery, restored.Generation, 2)
 	replay(t, subscriber, recovery, restored.Generation, 3)

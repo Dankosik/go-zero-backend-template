@@ -10,13 +10,12 @@ import (
 	"github.com/riverqueue/river"
 
 	"example.com/backend/internal/platform/event"
+	broker "example.com/backend/internal/platform/jetstream"
+	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/outbox"
 )
 
-var (
-	errNotAuthorized = errors.New("publication_not_authorized")
-	errConfiguration = errors.New("publication_worker_incomplete")
-)
+var errConfiguration = errors.New("publication_worker_incomplete")
 
 type Worker struct {
 	river.WorkerDefaults[outbox.PublishEventV1]
@@ -51,7 +50,7 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[outbox.PublishEventV1]
 		return context.Canceled
 	}
 	if err != nil {
-		return errNotAuthorized
+		return jobs.ErrNotAuthorized
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -63,8 +62,19 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[outbox.PublishEventV1]
 	ack, err := w.Publish(ctx, pub.Destination, &nats.Msg{
 		Subject: msg.Subject, Header: msg.Header, Data: msg.Data,
 	})
-	if err != nil || ack == nil || ack.Stream != pub.Destination || ack.Sequence == 0 {
-		return errors.New("publication_unconfirmed")
+	if err != nil {
+		for ; err != nil; err = errors.Unwrap(err) {
+			switch err {
+			case broker.ErrUnavailable:
+				return jobs.ErrBrokerUnavailable
+			case broker.ErrRejected:
+				return jobs.ErrRejected
+			}
+		}
+		return jobs.ErrUnconfirmed
+	}
+	if ack == nil || ack.Stream != pub.Destination || ack.Sequence == 0 {
+		return jobs.ErrUnconfirmed
 	}
 	return river.MetadataSet(ctx, "publication", confirmation{ack.Stream, ack.Sequence, ack.Duplicate})
 }

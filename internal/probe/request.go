@@ -19,6 +19,7 @@ const Marker = "smoke-sensitive-probe"
 
 type HTTPResult struct {
 	Status int
+	Header http.Header
 	Media  string
 	Body   jsontext.Value
 	Err    error
@@ -29,21 +30,22 @@ var client = http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
-func Send(ctx context.Context, url, body, media string, limit int64) HTTPResult {
-	method := http.MethodGet
-	if body != "" {
-		method = http.MethodPost
-	}
-	req, err := http.NewRequestWithContext(ctx, method, url, strings.NewReader(body))
+func Mark(req *http.Request) {
+	req.Header.Set("Authorization", "Bearer "+Marker)
+	req.Header.Set("Cookie", "session="+Marker)
+}
+
+func Get(ctx context.Context, url string, limit int64) HTTPResult {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return HTTPResult{Err: err}
 	}
-	if media == "" {
-		media = "application/json"
-	}
-	req.Header.Set("Content-Type", media)
-	req.Header.Set("Authorization", "Bearer "+Marker)
-	req.Header.Set("Cookie", "session="+Marker)
+	req.Header.Set("Content-Type", "application/json")
+	Mark(req)
+	return Send(req, limit)
+}
+
+func Send(req *http.Request, limit int64) HTTPResult {
 	res, err := client.Do(req)
 	if err != nil {
 		return HTTPResult{Err: err}
@@ -53,13 +55,16 @@ func Send(ctx context.Context, url, body, media string, limit int64) HTTPResult 
 	if int64(len(data)) > limit || bytes.Contains(data, []byte(Marker)) || strings.Contains(fmt.Sprint(res.Header, res.Trailer), Marker) {
 		return HTTPResult{Status: res.StatusCode, Err: errors.New("oversized response or sensitive marker disclosed")}
 	}
+	if err != nil {
+		return HTTPResult{Status: res.StatusCode, Err: err}
+	}
 	contentType, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
-	return HTTPResult{Status: res.StatusCode, Media: contentType, Body: data, Err: err}
+	return HTTPResult{Status: res.StatusCode, Header: res.Header, Media: contentType, Body: data}
 }
 
 func WaitReady(ctx context.Context, address string, want int, limit int64) HTTPResult {
 	for {
-		r := Send(ctx, address+"/readyz", "", "", limit)
+		r := Get(ctx, address+"/readyz", limit)
 		if r.Status == want || r.Status != 0 && r.Err != nil || r.Status >= 300 && r.Status < 400 || ctx.Err() != nil {
 			return r
 		}

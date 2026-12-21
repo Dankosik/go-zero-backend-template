@@ -12,10 +12,10 @@ import (
 
 func TestPublicationMessage(t *testing.T) {
 	binding := event.Binding{
-		Subject: "orders.drafted.v1",
-		Source:  "urn:example:orders",
-		Type:    "example.orders.drafted.v1",
-		Schema:  "urn:example:orders:drafted:v1",
+		Subject: "records.created.v1",
+		Source:  "urn:example:records",
+		Type:    "example.records.created.v1",
+		Schema:  "urn:example:records:created:v1",
 	}
 	const id = "019ff8c0-7248-795e-8260-53bec31e66a1"
 	const parent = "00-f0c9980aca0b4915bf7dccba125d65b2-ab426f9f223a4044-01"
@@ -29,7 +29,7 @@ func TestPublicationMessage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, err := outbox.New("ORDERS", message)
+	pub, err := outbox.New("RECORDS", message)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestPublicationMessage(t *testing.T) {
 	}
 
 	wrong := binding
-	wrong.Type = "example.orders.amended.v1"
+	wrong.Type = "example.records.amended.v1"
 	if _, _, err := pub.BoundMessage(wrong); !errors.Is(err, outbox.ErrInvalid) {
 		t.Fatalf("wrong binding returned %v", err)
 	}

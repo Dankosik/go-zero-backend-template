@@ -1,0 +1,25 @@
+package recovery
+
+import (
+	"errors"
+	"io"
+	"os"
+
+	"gopkg.in/yaml.v2"
+)
+
+var ErrConfig = errors.New("recovery_config_invalid")
+
+func Load(path string, target any) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return ErrConfig
+	}
+	defer func() { _ = f.Close() }()
+	d := yaml.NewDecoder(f)
+	d.SetStrict(true)
+	if d.Decode(target) != nil || d.Decode(new(any)) != io.EOF {
+		return ErrConfig
+	}
+	return nil
+}

@@ -51,7 +51,7 @@ func TestDeliveryAndReconnect(t *testing.T) {
 	sub := open(t, s, broker.Subscriber)
 	second := open(t, s, broker.Secondary)
 	ctx := t.Context()
-	if _, err := pub.Publish(ctx, "WRONG", message("1")); !errors.Is(err, jetstream.ErrUnconfirmed) {
+	if _, err := pub.Publish(ctx, "WRONG", message("1")); !errors.Is(err, jetstream.ErrRejected) {
 		t.Fatal("wrong stream", err)
 	}
 	for _, repeat := range []bool{false, true} {
@@ -85,7 +85,7 @@ func TestDeliveryAndReconnect(t *testing.T) {
 	defer pub.Conn.RemoveStatusListener(changed)
 	s.Stop(t)
 	waitStatus(t, changed, nats.RECONNECTING)
-	if _, err := pub.Publish(ctx, stream, message("offline")); !errors.Is(err, jetstream.ErrUnconfirmed) {
+	if _, err := pub.Publish(ctx, stream, message("offline")); !errors.Is(err, jetstream.ErrUnavailable) {
 		t.Fatal("offline publish", err)
 	}
 	previous := s.Config(broker.Publisher)
@@ -265,7 +265,7 @@ func TestConsumerDrift(t *testing.T) {
 			c.BackOff = []time.Duration{c.AckWait, time.Second}
 		},
 		func(c *js.ConsumerConfig) { c.MaxAckPending = 3 },
-		func(c *js.ConsumerConfig) { c.MaxRequestBatch = 2 },
+		func(c *js.ConsumerConfig) { c.MaxRequestBatch = 0 },
 		func(c *js.ConsumerConfig) { c.MaxRequestMaxBytes = 0 },
 	} {
 		drift := cfg

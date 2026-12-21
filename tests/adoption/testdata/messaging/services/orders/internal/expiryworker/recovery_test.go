@@ -9,13 +9,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/jobs/enqueue"
+	"example.com/backend/internal/platform/local"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/expiry"
 	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/expiryworker"
@@ -24,6 +25,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -55,7 +57,7 @@ func workerPool(t *testing.T, cfg postgres.Config) *pgxpool.Pool {
 }
 
 func runChild(t *testing.T, cfg postgres.Config) {
-	ctx, stop := signal.NotifyContext(t.Context(), syscall.SIGTERM)
+	ctx, stop := local.WorkerContext(4 * time.Second)
 	defer stop()
 	pool := workerPool(t, cfg)
 	r := jobs.NewRegistry()
@@ -554,22 +556,54 @@ func (l *lab) forced(t *testing.T) {
 	l.assert(t, `SELECT state='running' AND attempt=1 AND (SELECT status='draft' FROM app.order_draft) FROM app.river_job`)
 }
 
+func expectAttempt(t *testing.T, outcome, reason string) {
+	t.Helper()
+	log := logtest.NewCollector(t)
+	t.Cleanup(func() {
+		var entry struct{ Outcome, Reason string }
+		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != outcome || entry.Reason != reason || strings.Contains(log.String(), "EXPIRY_SECRET_MARKER") {
+			t.Errorf("expected a single sanitized %s attempt with reason %s", outcome, reason)
+		}
+	})
+}
+
 func (l *lab) jobCancelRedaction(t *testing.T) {
-	l.save(t, time.Now().Add(-time.Minute), true)
-	l.start(t, river.WorkFunc(func(context.Context, *river.Job[expiry.DraftExpiryCheck]) error {
-		return fmt.Errorf("EXPIRY_SECRET_MARKER: %w", river.JobCancel(errors.New("EXPIRY_SECRET_MARKER")))
-	}))
-	l.await(t, `SELECT coalesce(cardinality(errors),0)>0 FROM app.river_job`)
-	l.assert(t, `SELECT state='cancelled' AND attempt=1 AND errors::text NOT LIKE '%EXPIRY_SECRET_MARKER%'
-		FROM app.river_job`)
+	private := errors.New("EXPIRY_SECRET_MARKER")
+	cancel := river.JobCancel(private)
+	for _, tc := range []struct {
+		name                   string
+		err                    error
+		state, outcome, reason string
+	}{
+		{"plain", cancel, "cancelled", "cancelled", "JobCancelError: job_failed"},
+		{"wrapped", fmt.Errorf("EXPIRY_SECRET_MARKER: %w", cancel), "cancelled", "cancelled", "JobCancelError: job_failed"},
+		{"joined", errors.Join(cancel, private), "discarded", "failed", "job_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l.exec(t, "TRUNCATE app.order_draft, app.river_job, app.river_leader CASCADE")
+			l.save(t, time.Now().Add(-time.Minute), true)
+			l.exec(t, "UPDATE app.river_job SET max_attempts=1")
+			expectAttempt(t, tc.outcome, tc.reason)
+			l.start(t, river.WorkFunc(func(context.Context, *river.Job[expiry.DraftExpiryCheck]) error { return tc.err }))
+			l.await(t, `SELECT coalesce(cardinality(errors),0)>0 FROM app.river_job`)
+			var ok bool
+			check(t, l.db.QueryRow(t.Context(), `SELECT state=$1 AND attempt=1 AND cardinality(errors)=1
+				AND errors[1]->>'error'=$2 AND errors::text NOT LIKE '%EXPIRY_SECRET_MARKER%'
+				FROM app.river_job`, tc.state, tc.reason).Scan(&ok))
+			if !ok {
+				t.Fatalf("expected one sanitized %s attempt in River", tc.state)
+			}
+		})
+	}
 }
 
 func (l *lab) panicRedaction(t *testing.T) {
+	expectAttempt(t, "panic", "job_panic")
 	l.save(t, time.Now().Add(-time.Minute), true)
 	l.exec(t, "UPDATE app.river_job SET max_attempts=1")
 	l.start(t, river.WorkFunc(func(context.Context, *river.Job[expiry.DraftExpiryCheck]) error {
 		panic("EXPIRY_SECRET_MARKER")
 	}))
 	l.await(t, `SELECT state='discarded' FROM app.river_job`)
-	l.assert(t, `SELECT errors[1]->>'error'='job_panic' AND errors::text NOT LIKE '%EXPIRY_SECRET_MARKER%' FROM app.river_job`)
+	l.assert(t, `SELECT attempt=1 AND cardinality(errors)=1 AND errors[1]->>'error'='job_panic' AND errors::text NOT LIKE '%EXPIRY_SECRET_MARKER%' FROM app.river_job`)
 }

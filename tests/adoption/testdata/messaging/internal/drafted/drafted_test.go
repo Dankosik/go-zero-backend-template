@@ -12,6 +12,7 @@ import (
 
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/outbox"
+	"example.com/backend/internal/platform/testkit/retained"
 	"example.com/backend/tests/adoption/testdata/messaging/internal/drafted"
 	v1 "example.com/backend/tests/adoption/testdata/messaging/internal/gen/events/orders/v1"
 
@@ -97,10 +98,23 @@ func TestOrderDrafted(t *testing.T) {
 }
 
 func TestRetainedOrders(t *testing.T) {
-	data, err := os.ReadFile("../../../../../compatibility/events/drafted.json")
-	if err != nil {
+	retained.Cases{
+		"drafted.json":             checkDrafted,
+		"drafted_unsupported.json": checkUnsupportedType,
+	}.Check(t, os.DirFS("../../../../../compatibility/events"), "drafted")
+}
+
+func checkUnsupportedType(t *testing.T, data []byte) {
+	var messages map[string]event.Message
+	if err := json.Unmarshal(data, &messages); err != nil {
 		t.Fatal(err)
 	}
+	if _, got, err := drafted.Decode(messages["current"]); len(messages) != 1 || !errors.Is(err, event.ErrUnsupported) || got != nil {
+		t.Fatalf("unsupported type returned %v, error %v", got, err)
+	}
+}
+
+func checkDrafted(t *testing.T, data []byte) {
 	var messages map[string]event.Message
 	if err := json.Unmarshal(data, &messages); err != nil {
 		t.Fatal(err)
@@ -110,19 +124,39 @@ func TestRetainedOrders(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(current, messages["current"]) || drafted.Destination != "ORDERS" {
 		t.Fatalf("current publication %+v, error %v", current, err)
 	}
-	for _, name := range []string{"legacy", "duplicate", "conflict"} {
-		m := messages[name]
-		original := bytes.Clone(m.Data)
-		id, got, err := drafted.Decode(m)
-		if err != nil {
-			t.Fatal(err)
+	legacy := snapshot()
+	legacy.DraftId = "018f6be9-72e8-724f-810a-6181444396ed"
+	legacy.ProtoReflect().SetUnknown([]byte{0x38, 4})
+	type outcome struct {
+		payload *v1.OrderDrafted
+		digest  string
+		err     error
+	}
+	old := outcome{payload: legacy, digest: "6ff40f8808599bddec7ab381f370e54bbe5e4dd966294d5719792f4871573dc6"}
+	outcomes := map[string]outcome{
+		"current":   {payload: snapshot(), digest: "59469e6071f684a8409f723c3171e4245c1cf44f2708bf9645cb29cb218e253c"},
+		"legacy":    old,
+		"duplicate": old,
+		"conflict":  old,
+		"ambiguous": {err: event.ErrInvalid},
+	}
+	for name := range messages {
+		if _, ok := outcomes[name]; !ok {
+			t.Errorf("%s: missing reader expectation", name)
 		}
-		want := snapshot()
-		want.DraftId = "018f6be9-72e8-724f-810a-6181444396ed"
-		want.ProtoReflect().SetUnknown([]byte{0x38, 4})
-		if !bytes.Equal(m.Data, original) || !proto.Equal(got, want) ||
-			id.SHA256 != "6ff40f8808599bddec7ab381f370e54bbe5e4dd966294d5719792f4871573dc6" {
-			t.Errorf("%s decoded %+v as %v", name, id, got)
-		}
+	}
+	for name, want := range outcomes {
+		t.Run(name, func(t *testing.T) {
+			m, ok := messages[name]
+			if !ok {
+				t.Fatal("missing retained event")
+			}
+			original := bytes.Clone(m.Data)
+			id, got, err := drafted.Decode(m)
+			if !errors.Is(err, want.err) || !bytes.Equal(m.Data, original) ||
+				!proto.Equal(got, want.payload) || id.SHA256 != want.digest {
+				t.Errorf("decoded %+v as %v, error %v", id, got, err)
+			}
+		})
 	}
 }
