@@ -19,7 +19,7 @@ import (
 
 func TestStartupReleasesSession(t *testing.T) {
 	cluster := pgtest.Start(t)
-	cluster.Provision(t, "../../../..", "notes", "app")
+	cluster.Provision(t, "../..", "notes", "app")
 	db, err := pgx.Connect(t.Context(), cluster.AdminDSN("notes"))
 	if err != nil {
 		t.Fatal(err)
