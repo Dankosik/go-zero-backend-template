@@ -8,7 +8,7 @@ export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=
 go test -count=1 -tags=messaging -v ./tests/e2e
 ```
 
-Each case builds independent host executables from the [messaging services](../adoption/testdata/messaging/services/) and [Standalone](../../services/standalone/). The commands use the checked-in Catalog and event bindings. The [service contract tests](../contract/) cover RPC outage and recovery without a broker.
+[The messaging lab](messaging_lab_test.go) builds independent host executables from the [messaging services](../adoption/testdata/messaging/services/) and [Standalone](../../services/standalone/). The commands use the checked-in Catalog and event bindings. The [service contract tests](../contract/) cover RPC outage and recovery without a broker.
 
 The [database fixture](../fixtures/pgtest/cluster.go) starts PostgreSQL 18.7 in Docker, publishes a random loopback port and provisions separate Orders and Audit databases. Orders has application and worker logins. Audit has a worker login. Both use a separate migrator. The [broker fixture](../fixtures/broker/server.go) starts a single file-backed JetStream server and provisions two durable subscriptions. The service processes receive only their own settings and credentials.
 
@@ -16,6 +16,11 @@ The [database fixture](../fixtures/pgtest/cluster.go) starts PostgreSQL 18.7 in 
 
 | Case | Intervention and decisive observations |
 | --- | --- |
+| [TestWorkerAndRecoveryConfiguration](recovery_commands_test.go) | Read the same PostgreSQL and JetStream settings with both configuration loaders. This case runs without Docker or NATS. |
+| [TestOrdersShutdown](messaging_shutdown_test.go) | Refuse an invalid profile and unwind a failed bind. Hold a COMMIT reply across SIGTERM, verify that the listener closes first and release the reply. Check the 201 response, session cleanup and final log order. |
+| [TestReceiptReplay](receipt_test.go) | Revoke access to the operation column, race matching and conflicting requests, cancel a waiter and discard the winning COMMIT reply. Verify one effect and the scoped reply on independent connections. |
+| [TestPublicationDecisions](publication_test.go) | Exercise a producer with two routes and a subscriber with a required follow-up. Force rollback, commit without a broker, reject incorrect bindings and verify the accepted bytes in both streams. |
+| [TestRecoveryCommands](recovery_commands_test.go) | Run Audit reconciliation and redrive and Orders publication repair. Interrupt commands before commit and after losing a reply. Compare the command output with the durable records and check that private approval details stay out of diagnostics. |
 | [TestMessagingReadiness](messaging_readiness_test.go) | Start Orders with Catalog stopped and an empty receipt table. Revoke read access to a replay filter column. The API login can still ping PostgreSQL, but readiness fails and a new process refuses startup. Restore access and verify readiness on the original process. Check the worker and Audit grants separately. |
 | [TestMessagingDraftDelivery](messaging_test.go) | Stop JetStream, force enqueue to fail and observe a rollback. Race equal requests on two API processes. Hold the winning PostgreSQL reply at COMMIT and wait for independent evidence of the decision before dropping it. Expect 500 `outcome_unknown` and a successful replay. Verify one saved result, one publication and a separate expiry check. Stop Catalog. Orders stays ready, rejects another caller and replays the buyer's exact 201 response. A fresh intent fails within budget. Recheck the draft, receipt and both jobs. |
 | [TestMessagingShutdown](messaging_shutdown_test.go) | Interrupt startup and work. Stop a relay before publishing and replace it. Kill Audit before COMMIT and check that JetStream redelivers the same entry. Hold the committed reply across SIGTERM while another worker starts. Recover the unacknowledged delivery. Occupy both durable slots and kill Audit before COMMIT on a final attempt. Verify rollback, successful delivery of the other message and independent capture of the original bytes. |

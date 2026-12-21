@@ -3,6 +3,7 @@
 package adoption_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -131,14 +132,14 @@ func TestWorkerRecovery(t *testing.T) {
 		cmd.Dir, cmd.Env = bin, []string{}
 		return cmd
 	}
-	refuse := func(name string) {
+	refuse := func(name, reason string) {
 		t.Helper()
 		startup, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		err := command(startup, name).Run()
-		if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 1 || startup.Err() != nil {
+		out, err := command(startup, name).CombinedOutput()
+		if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 1 || startup.Err() != nil || !bytes.Contains(out, []byte(reason)) {
 			record("unsafe startup")
-			t.Fatalf("%s did not refuse startup: %v", name, err)
+			t.Fatalf("%s did not refuse startup with %s: %v", name, reason, err)
 		}
 	}
 	start := func(name string, env ...string) *exec.Cmd {
@@ -178,7 +179,7 @@ func TestWorkerRecovery(t *testing.T) {
 	}
 	stop := func(cmd *exec.Cmd) {
 		t.Helper()
-		checkWorker(t, cmd.Process.Signal(os.Interrupt))
+		checkWorker(t, cmd.Process.Signal(syscall.SIGTERM))
 		checkWorker(t, cmd.Wait())
 	}
 
@@ -188,7 +189,7 @@ func TestWorkerRecovery(t *testing.T) {
 	for _, privilege := range []string{"UPDATE (status)", "SELECT (expires_at)"} {
 		_, err = db.Exec(ctx, "REVOKE "+privilege+" ON app.order_draft FROM orders_worker")
 		checkWorker(t, err)
-		refuse(local)
+		refuse(local, "job_access_check_failed")
 		await(`SELECT state='scheduled' AND attempt=0 AND max_attempts=1 AND NOT EXISTS (SELECT FROM app.river_leader)
 			FROM app.river_job WHERE id=$1`, scheduled)
 		record("refused expiry without " + privilege)
@@ -274,7 +275,7 @@ func TestWorkerRecovery(t *testing.T) {
 		VALUES ('unrecognized_v2','other','{}','running',1,5,now()-interval '2 minutes')`)
 	checkWorker(t, err)
 	for _, name := range []string{local, relay} {
-		refuse(name)
+		refuse(name, "job_kind_unregistered")
 		await(`SELECT state='running' AND attempt=1 AND NOT EXISTS (SELECT FROM app.river_leader)
 			FROM app.river_job WHERE kind='unrecognized_v2'`)
 		record(name + " refused unknown kind")
