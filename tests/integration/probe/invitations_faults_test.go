@@ -1,0 +1,164 @@
+//go:build data
+
+package probe_test
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"example.com/backend/internal/probe"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+func (c *invitationsClient) submit(t *testing.T, ctx context.Context, key string) <-chan reply {
+	t.Helper()
+	done := make(chan reply, 1)
+	var workers sync.WaitGroup
+	workers.Go(func() { done <- c.request(ctx, invitationsPath, key, invitationEmail) })
+	t.Cleanup(workers.Wait)
+	return done
+}
+
+func (c *invitationsClient) refusedAcquire(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
+	defer cancel()
+	c.request(ctx, invitationsPath, uuid.NewString(), invitationEmail).expect(t, 503, "dependency_unavailable")
+}
+
+const blockedInsert = `SELECT count(*)=1 FROM pg_stat_activity WHERE usename='invitations_app'
+	AND wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid)) AND query ILIKE '%INSERT INTO app.invitation%'`
+
+func TestInvitationsSaturation(t *testing.T) {
+	c := invitationClient(t)
+	c.ready(t)
+	observer, blocker := invitationAdmin(t), invitationAdmin(t)
+	execSQL(t, blocker, "BEGIN; LOCK TABLE app.invitation IN SHARE MODE")
+	var count int
+	if err := observer.QueryRow(t.Context(), "SELECT count(*) FROM app.invitation").Scan(&count); err != nil {
+		t.Fatal("cannot read original invitation count")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := c.submit(t, ctx, uuid.NewString())
+	held(t, observer, "invitations_app", 1)
+	c.refusedAcquire(t)
+	assertSQL(t, observer, blockedInsert, blocker.PgConn().PID())
+	cancel()
+	if r := <-done; r.status != 0 || !errors.Is(r.err, context.Canceled) {
+		t.Fatal("expected caller cancellation before commit")
+	}
+	waitForSQL(t, observer, `SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE usename='invitations_app' AND xact_start IS NOT NULL)`)
+	execSQL(t, blocker, "ROLLBACK")
+	assertSQL(t, observer, "SELECT count(*)=$1 FROM app.invitation", count)
+	c.createAnother(t, observer)
+}
+
+func TestInvitationsDelayedConnect(t *testing.T) {
+	listener := listenRelay(t)
+	defer listener.Close()
+	f := openRelay(t, listener)
+	c := invitationClient(t)
+	c.ready(t)
+	observer := invitationAdmin(t)
+	assertSQL(t, observer, "SELECT pg_terminate_backend(pid,2000) FROM pg_stat_activity WHERE usename='invitations_app'")
+	if err := f.dest.Close(); err != nil {
+		t.Fatal("could not retire the initial session")
+	}
+	c.request(t.Context(), "/readyz", "", "").expect(t, 503, "unavailable")
+	c.refusedAcquire(t)
+	assertSQL(t, observer, "SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE usename='invitations_app')")
+	openRelay(t, listener)
+	c.ready(t)
+	c.createAnother(t, observer)
+}
+
+func TestInvitationsTerm(t *testing.T) {
+	c := invitationClient(t)
+	c.ready(t)
+	pid := appPID(t)
+	observer, blocker := invitationAdmin(t), invitationAdmin(t)
+	execSQL(t, blocker, "BEGIN; LOCK TABLE app.invitation IN SHARE MODE")
+	first, late := uuid.NewString(), uuid.NewString()
+	done := c.submit(t, t.Context(), first)
+	held(t, observer, "invitations_app", 1)
+	if syscall.Kill(pid, syscall.SIGTERM) != nil {
+		t.Fatal("could not signal Invitations")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
+	defer cancel()
+	for {
+		r := c.request(ctx, invitationsPath, late, "invalid")
+		if r.status == 503 {
+			r.expect(t, 503, "unavailable")
+			break
+		}
+		r.expect(t, 400, "invalid_request")
+	}
+	c.request(ctx, "/readyz", "", "").expect(t, 503, "unavailable")
+	c.request(ctx, "/livez", "", "").expect(t, 200, "")
+	c.request(ctx, invitationsPath, late, invitationEmail).expect(t, 503, "unavailable")
+	assertSQL(t, observer, blockedInsert, blocker.PgConn().PID())
+	execSQL(t, blocker, "ROLLBACK")
+	if r := <-done; r.status != 201 || r.err != nil {
+		t.Fatalf("admitted write did not finish during drain: HTTP %d (%T)", r.status, r.err)
+	}
+	assertSQL(t, observer, `SELECT count(*)=1 AND bool_and(request_key=$1 AND email=$3)
+		FROM app.invitation WHERE request_key IN ($1,$2)`, first, late, invitationEmail)
+}
+
+func TestInvitationsCommitLoss(t *testing.T) {
+	listener := listenRelay(t)
+	defer listener.Close()
+	f := openRelay(t, listener)
+	c := invitationClient(t)
+	c.ready(t)
+	operator, observer := invitationAdmin(t), invitationAdmin(t)
+	commitBarrier(t, operator, "invitation")
+	key := uuid.NewString()
+	done := c.submit(t, t.Context(), key)
+	observeCommit(t, observer, operator.PgConn().PID(), "invitations_app")
+	f.hold.Store(true)
+	assertSQL(t, operator, "SELECT pg_advisory_unlock(711)")
+	f.observed(t)
+	assertSQL(t, observer, `SELECT count(*)=1 AND bool_and(email=$2) FROM app.invitation WHERE request_key=$1`, key, invitationEmail)
+	(<-done).expect(t, 500, "outcome_unknown")
+	execSQL(t, operator, "DROP TRIGGER commit_barrier ON app.invitation; DROP FUNCTION app.commit_barrier()")
+}
+
+func TestInvitationsMarkers(t *testing.T) {
+	c := invitationClient(t)
+	c.ready(t)
+	admin := invitationAdmin(t)
+	execSQL(t, admin, `CREATE SEQUENCE app.signal_count;
+		GRANT USAGE ON SEQUENCE app.signal_count TO invitations_app;
+		CREATE FUNCTION app.raise_signal() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			PERFORM nextval('app.signal_count');
+			RAISE EXCEPTION 'discarded invitation fixture' USING DETAIL=NEW.email;
+		END; $$;
+		CREATE TRIGGER mark BEFORE INSERT ON app.invitation FOR EACH ROW EXECUTE FUNCTION app.raise_signal()`)
+	ctx := t.Context()
+	app, err := login(ctx, "invitations", "invitations_app")
+	if err != nil {
+		t.Fatal("application control login failed")
+	}
+	defer app.Close(ctx)
+	const email = probe.Marker + "@example.test"
+	key := uuid.NewString()
+	_, err = app.Exec(ctx, `INSERT INTO app.invitation(id,tenant_id,principal_id,request_key,email)
+		VALUES(gen_random_uuid(),'one','alex',$1,$2)`, key, email)
+	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "P0001" || pg.Detail != email || pg.Message != "discarded invitation fixture" {
+		t.Fatal("driver did not receive the marked error")
+	}
+	c.request(ctx, invitationsPath, key, email).expect(t, 500, "internal")
+	assertSQL(t, admin, `SELECT is_called AND last_value=2 AND NOT EXISTS(SELECT FROM app.invitation WHERE request_key=$1)
+		FROM app.signal_count`, key)
+	execSQL(t, admin, "DROP TRIGGER mark ON app.invitation; DROP FUNCTION app.raise_signal(); DROP SEQUENCE app.signal_count")
+	c.createAnother(t, admin)
+}

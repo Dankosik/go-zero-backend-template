@@ -37,15 +37,29 @@ func (f *replies) Write(b []byte) (int, error) {
 
 func relay(t *testing.T) *replies {
 	t.Helper()
+	listener := listenRelay(t)
+	defer listener.Close()
+	f := openRelay(t, listener)
+	awaitReady(t, faultAPI)
+	return f
+}
+
+func listenRelay(t *testing.T) *net.TCPListener {
+	t.Helper()
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 55432})
 	if err != nil {
 		t.Fatal("database test endpoint unavailable")
 	}
-	defer listener.Close()
 	if err := listener.SetDeadline(time.Now().Add(25 * time.Second)); err != nil {
+		listener.Close()
 		t.Fatal(err)
 	}
 	t.Log("database endpoint ready")
+	return listener
+}
+
+func openRelay(t *testing.T, listener *net.TCPListener) *replies {
+	t.Helper()
 	client, err := listener.Accept()
 	if err != nil {
 		t.Fatal("no application session")
@@ -65,7 +79,6 @@ func relay(t *testing.T) *replies {
 		db.Close()
 		workers.Wait()
 	})
-	awaitReady(t, faultAPI)
 	return f
 }
 
@@ -93,7 +106,7 @@ func TestDelayedRead(t *testing.T) {
 	get(t.Context(), faultAPI, "/livez").expect(t, 200, "")
 }
 
-func commitBarrier(t *testing.T, operator *pgx.Conn, id int) {
+func commitBarrier(t *testing.T, operator *pgx.Conn, table string) {
 	t.Helper()
 	execSQL(t, operator, `CREATE FUNCTION app.commit_barrier() RETURNS trigger LANGUAGE plpgsql AS $$
  BEGIN
@@ -102,18 +115,17 @@ func commitBarrier(t *testing.T, operator *pgx.Conn, id int) {
     RETURN NEW;
  END;
  $$;
- CREATE CONSTRAINT TRIGGER commit_barrier AFTER INSERT ON app.edit DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION app.commit_barrier();`)
-	execSQL(t, operator, "INSERT INTO app.note(space_id,id,title) VALUES(1,$1,'prior')", id)
+ CREATE CONSTRAINT TRIGGER commit_barrier AFTER INSERT ON app.`+table+` DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION app.commit_barrier();`)
 	execSQL(t, operator, "SELECT pg_advisory_lock(711)")
 }
 
-func observeCommit(t *testing.T, observer *pgx.Conn, blocker uint32) {
+func observeCommit(t *testing.T, observer *pgx.Conn, blocker uint32, role string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	for {
 		var waiting bool
-		if err := observer.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_stat_activity WHERE usename='notes_app' AND state='active' AND lower(query)='commit' AND $1=ANY(pg_blocking_pids(pid)))`, blocker).Scan(&waiting); err != nil {
+		if err := observer.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_stat_activity WHERE usename=$2 AND state='active' AND lower(query)='commit' AND $1=ANY(pg_blocking_pids(pid)))`, blocker, role).Scan(&waiting); err != nil {
 			t.Fatal("server did not observe a blocked COMMIT")
 		}
 		if waiting {
@@ -129,11 +141,12 @@ func uncertain(t *testing.T, id int, unfinished bool) {
 	f := relay(t)
 	operator := session(t, "postgres")
 	observer := session(t, "postgres")
-	commitBarrier(t, operator, id)
+	execSQL(t, operator, "INSERT INTO app.note(space_id,id,title) VALUES(1,$1,'prior')", id)
+	commitBarrier(t, operator, "edit")
 	body := change(id, 1, id, "persisted")
 	result := make(chan reply, 1)
 	go func() { result <- request(ctx, faultAPI, rename, body) }()
-	observeCommit(t, observer, operator.PgConn().PID())
+	observeCommit(t, observer, operator.PgConn().PID(), "notes_app")
 	f.hold.Store(true)
 	if unfinished {
 		if err := f.dest.Close(); err != nil {
