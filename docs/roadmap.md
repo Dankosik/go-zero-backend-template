@@ -9,7 +9,7 @@
 | Priority | Outcome | When to start |
 | --- | --- | --- |
 | [P0](#p0-repair-the-first-development-loop) | Reliable checks and runtime behavior | Implemented and exercised locally. Keep the checks for surviving guarantees. |
-| [Simplification](#simplify-the-existing-template) | Independent source reuse without custom scaffolding or update machinery | See [verification scope](#integration-and-exit) for the combined checks and outstanding evidence. |
+| [Simplification](#simplify-the-existing-template) | Independent source reuse without custom scaffolding or update machinery | S01–S12 implemented and [verified locally](#integration-and-exit). |
 | [P1](#p1-create-a-protected-resource) | A client can sign in, create and read a protected resource and retry safely | Design alongside simplification. Use ordinary Go assembly from the first example. |
 | [P2](#p2-deliver-an-email-and-reuse-the-components) | Durable work, reliable event delivery and a replaceable mail integration | Build the worker independently. Use P1’s transaction for required work. |
 | [P3](#p3-demonstrate-distributed-patterns) | Minimal tests and examples for concurrency, uncertain outcomes and compensation | Add each case as its technical dependencies become available. |
@@ -67,7 +67,18 @@ The [original checklist](https://github.com/Dankosik/go-zero-backend-template/bl
 
 ### Integration and exit
 
-Repeat the independent adoption exercise, regeneration, runtime, image and handoff checks on the combined tree. Check required results against the [named inventories](../dev/policy). Record failures and unverified environments separately.
+**Local verification, 21 December 2026.** On macOS arm64 with Go 1.27.5, both `just verify-change` and `just pr` passed on `642a98a241104ed9a7fa688ea64646fe856f4d98` against `2e42f1538766c0c9a869ac503a95ee1738662310`. The latter includes the runtime changes in PR #193. Two regeneration passes left the checkout clean. The full run recorded the following [named results](../dev/policy) with no skipped cases.
+
+| Scope | Observed outcome |
+| --- | --- |
+| Source and processes | 278 ordinary and 278 race-instrumented passes, 8 smoke-helper passes and 32 process passes in each mode. The service and process checks caught the wrong multiplier, a missing peer and a dropped required result. |
+| Data | 50 passes on disposable PostgreSQL and Valkey. The successor kept the same public fields on a cache miss and a hit after adding a database column. A lost commit reply remained recoverable by the original operation key. |
+| Messaging | 263 passes across 29 packages, including all 155 required results. Missing grants stopped the expiry worker before its first claim. Both leader roles rescued retained work. The test aged abandoned claims by two minutes to exercise rescue. |
+| Handoff | All three Linux amd64 images passed the scans, runtime checks and evidence reader. A separate `just verify-images standalone/standalone` produced the same executable hash and manifest with only Standalone selected. Changing the hash or assigning an application database role to that smoke result failed verification. |
+
+**Independent adoption.** The [worked example](development/README.md#use-a-pattern-in-a-product) ran as `example.org/calibrate` with checkout and source archive reads denied, workspace discovery disabled and no local replacement. It used existing Go caches. The original assertion caught 15 instead of 10. Native regeneration restored missing bindings twice and preserved the edited rule, test and listener. The compiled service returned 10 for 5, rejected invalid input and exited cleanly on SIGINT and SIGTERM. The macOS `go run` wrapper returned 1 on Ctrl-C. A separate selective decoder fix preserved the product’s rule, settings and applied SQL.
+
+**Limits.** An earlier concurrent run on the prior base failed publication inspection and relay shutdown. Both passed on the combined revision. The cause was not isolated. Cross-platform Docker checks provide local evidence only. Hosted checks, native Linux execution, actual deployment, provider acceptance and recovery objectives remain unverified. [Messaging promotion remains on hold](../tests/messaging-release.md).
 
 ## P1 Create a protected resource
 
