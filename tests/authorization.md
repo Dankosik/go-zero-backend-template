@@ -28,7 +28,9 @@ The [delegation cases](adoption/invitations/internal/svc/policy_test.go) supply 
 
 ## Handoff to the write owner
 
-P1.7 owns durable creation, comparison versions, receipt lifetime, competing writes and recovery. The [test transaction](adoption/invitations/internal/invitationtest/receipt.go) exercises the existing platform receipt and the real permission checks without shipping a second product writer.
+P1.7 owns durable replay, comparison versions, receipt lifetime, competing writes and recovery. The [test transaction](adoption/invitations/internal/invitationtest/receipt.go) exercises the existing platform receipt and the real permission checks without shipping a second product writer.
+
+The [PostgreSQL release example](data.md#durable-invitations) uses `app.invitation` and a disposable verifier. The authorization tests use a separate database with `app.invitations` and UUID membership keys. These examples have independent migration histories. Keep one product table and adapt the access queries and grants to its identifiers before wiring the write. Calling the release example's `Invitations.Create` alone does not lock membership or authorize replay.
 
 * Look up the full tuple of team UUID, account UUID, `invitations.create` and key on the primary. Only an absent **receipt** permits new work. Check external dependencies before opening the write transaction.
 * For every found decision, decode the server ID using the response version. Call [AuthorizeReplay](adoption/invitations/internal/svc/replay.go) on the primary or the active transaction. Only then compare the versioned intent. Apply the same rule to the first read, a recheck after quota failure and the winner returned by `SaveTx`. The current platform calls `Match` before exposing the response. The fixture defers equality to one resolver. Do not copy its unconditional callback by itself.
