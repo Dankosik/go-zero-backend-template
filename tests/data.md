@@ -34,21 +34,23 @@ Run `go test -count=1 -tags=data -timeout 15m -v -run '^TestInvitations$' ./test
 3. The [process check](integration/invitations_test.go) refuses missing settings, wrong trust, an absent database or table, an incompatible type, insufficient access and a late bind failure. A [real request](integration/probe/invitations_test.go) creates one invitation under the verified actor. Compare the ID and Location to an independent SQL observation. Repeat GET after replacing the API and after restarting PostgreSQL on the same volume. An inaccessible ID stays hidden. Invalid input and denial leave the row count unchanged.
 4. Revoke INSERT on `principal_id` and SELECT on `tenant_id` separately. Observe live 200, ready 503, refusal of the affected operation and recovery with a new write. Stop and restore PostgreSQL. Verify the same API instance recovers. The [fault probes](integration/probe/invitations_faults_test.go) separate waiting for a connection from waiting for a lease, cancel SQL before commit, hold work through TERM and withhold a read or a commit reply. The read deadline returns 504. A committed effect with a lost reply returns `500 outcome_unknown`. Check [phase, outcome, cause and pool state](integration/invitations_faults_test.go), including failed cleanup, with export disabled.
 
+The [application checks](adoption/invitations/internal/app/postgres_test.go) run against the copied package with one slot. Observe 504 and zero new rows when the work deadline expires during acquisition or after INSERT. Compare the actual INSERT, COMMIT and SELECT deadlines. Check the transaction limits during a write, then the original settings on the same backend after commit. A read-only session must fail readiness. The [bind failure check](adoption/invitations/internal/app/lifecycle_test.go) observes the PostgreSQL session before bind and its disappearance while the caller remains alive. The release also rejects removed or weakened constraints. The HTTPS control accepts exactly 512 bytes and rejects 513.
+
 The local application image and migration package are disposable. These checks cover no registry promotion, provider acceptance, production failover or exported telemetry. Notes supplies the separate in-flight commit and populated upgrade controls below. P1.7 must demonstrate durable authorized recovery for Invitations. P1.8 must repeat the combined rollout and diagnostic checks, including enabled export.
 
 ### Independent build observed on 2026-12-21
 
 On macOS arm64 with Go 1.27.5 and Docker 29.8.2, the host compiled the data test with `go test -c -tags=data`. Running that binary from `tests/integration` let the host deny the product's Go, Git and Python processes read access to both template checkouts. Negative reads of both module files failed. The product used `GOWORK=off`, `GOPROXY=off`, cached dependencies and no replacements. The Docker build received the product binary and Dockerfile. PostgreSQL 18.7 used an isolated volume and SCRAM over TLS.
 
-The selection `^TestInvitations$/^(schema|startup|create|restart|faults)$/^(provision|roles|globalKey|delayedRead|saturation)$` passed all 11 named cases including parents. The API used the [one-slot configuration](adoption/invitations/testdata/fixture/invitations.yaml) with export disabled. The Linux amd64 migration job ran under emulation. These SHA-256 identities apply only to that rehearsal at source `11a0a55`, independent revision `1839846a78576b41fa957103c4511cf8106046ee`.
+The selection `^TestInvitations$` passed all 24 named cases including parents. The API used the [one-slot configuration](adoption/invitations/testdata/fixture/invitations.yaml) with export disabled. The Linux amd64 migration job ran under emulation. These SHA-256 identities apply only to that rehearsal at source `3b2d6cc`, independent revision `a337a8cfb85dda887557857e1c93fc8faab6aeb9`.
 
 | Input | SHA-256 |
 | --- | --- |
-| Linux arm64 API | `38da6bd15ba9123e87003e456f5cfd13697143ccb8866dd6979ad01d295fa6f9` |
-| API image manifest | `6a9842a07ad4375069d02dceaaaf81bd35fd2766e929890c3e2e0383c071c300` |
-| Settings | `fe060d8021d8dac072ea47875e8b9240ae614ae5635f12dca1b75d06c6845919` |
-| Linux amd64 migrator | `9ecefdf0db6c06ac03e9575d87d08eb199643473f9f5ef2084e9d3db2c2d8c19` |
-| Migration manifest | `5f2bf64cd980586fcbcce58783f14ff301d24bd5b30f7fd206f9d50976d5ab9d` |
+| Linux arm64 API | `229be374e0c41bf002aedaf57c19d190e627ff082b82b4bc63d2d9ae85eb2453` |
+| API image manifest | `44587692847001e9cce340be960e6254a192874bc28f48c53e7de0a07c16a66b` |
+| Settings | `60491c4eba5917a810c9141179456ba8a25d6b96a74809de2b25bdf2680f5021` |
+| Linux amd64 migrator | `5c8e60dac0b70fb17e6b01f620ae6b300ead4ad8162cccb2203c0ff45565c2db` |
+| Migration manifest | `53cae8ca3eea1b584d7df3bb6019745ef491a0b8350172cf716fd72254e732d8` |
 
 ## From provisioning to HTTP
 

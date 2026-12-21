@@ -17,7 +17,24 @@ Use the [connection constructor](pool.go) and [migration runner](../../../dev/mi
 
 The [Invitations command](../../../tests/adoption/invitations/internal/app/server.go) opens the pool before listening, under one startup deadline. Keep the product's SQL with [Create and Get](../../../tests/adoption/invitations/internal/svc/postgres.go). On an empty table, check types in the catalog before accepting traffic. On readiness, test a writable primary, a real projection including filter columns, and INSERT on each field including server-derived IDs. Ping alone can succeed after a grant is withdrawn.
 
-Give the API only its [column grants](../../../tests/adoption/invitations/migrations/00001_invitation.sql). A table-level grant can still authorize a revoked column. The [release query](../../../tests/adoption/invitations/verify.sql) checks both, along with logged storage, ownership, required keys, extra unique indexes, types and nullability. Run that audit in [release mode](../../../docs/operations/release.md#postgresql-artifacts) even when no migration is pending. The application never runs DDL.
+Give the API only its [column grants](../../../tests/adoption/invitations/migrations/00001_invitation.sql). A table-level grant can still authorize a revoked column. The [release query](../../../tests/adoption/invitations/verify.sql) checks both, along with logged storage, ownership, required keys, extra unique indexes, types, nullability and constraints against empty values and zero UUIDs. Run that audit in [release mode](../../../docs/operations/release.md#postgresql-artifacts) even when no migration is pending. The application never runs DDL.
+
+Use [local.OperationContext](../local/config.go) for a request that must leave the caller time to reply. Give [postgres.Acquire](pool.go) the remaining work context and the maximum wait for a slot. The service supplies both limits.
+
+```go
+ctx, cancel := local.OperationContext(parent, readTimeout)
+defer cancel()
+conn, err := postgres.Acquire(ctx, pool, acquireTimeout)
+if err != nil {
+    return err
+}
+defer conn.Release()
+return read(ctx, conn)
+```
+
+The earlier deadline wins. An exhausted budget skips acquisition. If pgx hands out a connection as the wait expires, Acquire returns it to the pool and reports an error with a nil connection. The caller owns a successful lease. See the [deadline checks](../local/operation_test.go) and [late handoff on a real single-slot pool](../../../tests/adoption/testdata/notes/services/notes/cmd/notes/rename_test.go).
+
+For writes, subtract the commit reserve from the operation deadline before acquiring. Use the resulting work context through the last mutation. Commit with the operation context. Invitations reports 503 when only the acquire wait expires and 504 when the work deadline expires before commit. The [HTTP contract](../../../api/invitations.md#recover-a-submission) gives an unknown commit priority over either timeout.
 
 ### Select and add a worker
 
