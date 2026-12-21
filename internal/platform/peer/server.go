@@ -2,6 +2,7 @@ package peer
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
+	"github.com/zeromicro/go-zero/core/service"
 	"github.com/zeromicro/go-zero/core/syncx"
 	"github.com/zeromicro/go-zero/zrpc"
 	"google.golang.org/grpc"
@@ -23,11 +25,26 @@ func NewServer(name string, c local.Config, register func(*grpc.Server)) (*zrpc.
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(name) == "" || register == nil {
+	return newServer(c.Server(), c.Service(name), register)
+}
+
+func NewTLSServer(name string, c local.Server, files TLS, clientName string, register func(*grpc.Server)) (*zrpc.RpcServer, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	creds, err := files.credentials(clientName, x509.ExtKeyUsageServerAuth)
+	if err != nil {
+		return nil, err
+	}
+	return newServer(c, c.Service(name), register, grpc.Creds(creds))
+}
+
+func newServer(c local.Server, conf service.ServiceConf, register func(*grpc.Server), opts ...grpc.ServerOption) (*zrpc.RpcServer, error) {
+	if strings.TrimSpace(conf.Name) == "" || register == nil {
 		return nil, errors.New("RPC service requires a name and a registration function")
 	}
 	server, err := zrpc.NewServer(zrpc.RpcServerConf{
-		ServiceConf: c.Service(name),
+		ServiceConf: conf,
 		ListenOn:    c.ListenOn,
 		Health:      true,
 		Middlewares: zrpc.ServerMiddlewaresConf{Trace: true, Prometheus: true},
@@ -38,8 +55,9 @@ func NewServer(name string, c local.Config, register func(*grpc.Server)) (*zrpc.
 	local.RedactTraceErrors()
 
 	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
+	server.AddOptions(opts...)
 	server.AddOptions(
-		grpc.ConnectionTimeout(timeout),
+		grpc.ConnectionTimeout(min(timeout, 2*time.Second)),
 		grpc.MaxHeaderListSize(maxHeaderBytes),
 		grpc.MaxRecvMsgSize(int(c.MaxBytes)),
 		grpc.MaxSendMsgSize(int(c.MaxBytes)),
