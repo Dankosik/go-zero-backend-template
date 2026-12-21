@@ -49,6 +49,9 @@ func (r reply) expect(t *testing.T, status int, body string) {
 		if body == "outcome_unknown" {
 			title = "Retry only the original request with the same operation key"
 		}
+		if body == "dependency_unavailable" {
+			title = "A dependency is unavailable"
+		}
 		body = fmt.Sprintf(`{"status":%d,"code":%q,"title":%q}`, status, body, title)
 	}
 	if r.body != body {
