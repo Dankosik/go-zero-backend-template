@@ -86,7 +86,7 @@ func TestProtectedRoutes(t *testing.T) {
 		r := httptest.NewRequestWithContext(t.Context(), tc.method, tc.path, nil)
 		w := httptest.NewRecorder()
 		routes.Serve(w, r)
-		if w.Code != 401 || w.Header().Get("WWW-Authenticate") != "Bearer" || calls != 0 {
+		if w.Code != 401 || w.Result().Header.Get("WWW-Authenticate") != "Bearer" || calls != 0 {
 			t.Fatal("unprotected route", tc)
 		}
 	}
@@ -107,7 +107,7 @@ func TestProtectedRoutes(t *testing.T) {
 		verificationError = tc.err
 		w = httptest.NewRecorder()
 		routes.Serve(w, r)
-		if w.Code != tc.status || w.Header().Get("WWW-Authenticate") != "" || strings.Contains(w.Body.String(), marker) || calls != 1 {
+		if w.Code != tc.status || w.Result().Header.Get("WWW-Authenticate") != "" || strings.Contains(w.Body.String(), marker) || calls != 1 {
 			t.Errorf("verification failure: got HTTP %d and %d handler calls, want HTTP %d and one prior call", w.Code, calls, tc.status)
 		}
 	}
@@ -180,9 +180,10 @@ func TestProtectedRoutingFailures(t *testing.T) {
 		if status == http.StatusUnauthorized {
 			challenge = "Bearer"
 		}
-		if w.Code != status || w.Header().Get("Allow") != allow || w.Header().Get("WWW-Authenticate") != challenge {
+		header := w.Result().Header
+		if w.Code != status || header.Get("Allow") != allow || header.Get("WWW-Authenticate") != challenge {
 			t.Errorf("%s %s: got %d Allow=%q challenge=%q, want %d Allow=%q challenge=%q", method, path,
-				w.Code, w.Header().Get("Allow"), w.Header().Get("WWW-Authenticate"), status, allow, challenge)
+				w.Code, header.Get("Allow"), header.Get("WWW-Authenticate"), status, allow, challenge)
 		}
 	}
 	s.Routes.AddRoute(rest.Route{Method: "GET", Path: "/items/:id", Handler: func(w http.ResponseWriter, _ *http.Request) {
