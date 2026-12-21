@@ -71,7 +71,7 @@ func (c *invitationsClient) request(ctx context.Context, path, key, email string
 	}
 	res := probe.SendWith(c.http, req, 8192)
 	if res.Err != nil {
-		return reply{err: res.Err}
+		return reply{status: res.Status, err: res.Err}
 	}
 	if res.Status == 201 {
 		var created struct {
@@ -97,7 +97,7 @@ func (c *invitationsClient) ready(t *testing.T) {
 	defer cancel()
 	for {
 		r := c.request(ctx, "/readyz", "", "")
-		if r.status == 200 || r.status != 0 && r.status != 503 || ctx.Err() != nil {
+		if r.status == 200 || r.status != 0 && (r.status != 503 || r.err != nil) || ctx.Err() != nil {
 			r.expect(t, 200, "")
 			return
 		}

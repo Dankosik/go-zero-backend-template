@@ -267,7 +267,7 @@ func TestData(t *testing.T) {
 	l := newLab(t)
 	l.prepare(t)
 	l.configure(t, composition{Postgres: true})
-	l.startPostgres(t)
+	l.startPostgres(t, "notes")
 	if !t.Run("bootstrap", func(t *testing.T) {
 		l.psql(t, "notes", "GRANT CONNECT ON DATABASE notes TO notes_app;")
 		expectExit(t, l.serve(t), 1)
