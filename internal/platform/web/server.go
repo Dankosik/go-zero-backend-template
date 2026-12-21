@@ -5,9 +5,9 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
 	"path"
 	"slices"
@@ -19,10 +19,12 @@ import (
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/core/syncx"
 	"github.com/zeromicro/go-zero/rest"
-	"github.com/zeromicro/go-zero/rest/handler"
 	"github.com/zeromicro/go-zero/rest/httpx"
 	"github.com/zeromicro/go-zero/rest/router"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -58,30 +60,29 @@ func (rt sanitizedTraceRouter) Handle(method, route string, next http.Handler) e
 }
 
 func (rt sanitizedTraceRouter) trace(method, route string, next http.Handler) http.Handler {
-	wrap := handler.TraceHandler(rt.name, route)
-	routeURL := &url.URL{Path: route}
+	info := routeInfo{method: method, route: route}
 	routeFields := []logx.LogField{logx.Field("method", method), logx.Field("route", route)}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if rw, ok := w.(*routeWriter); ok {
 			w = rw.ResponseWriter
 		}
-		safe := sanitizedTraceRequest(method, routeURL, r)
-		wrap(http.HandlerFunc(func(w http.ResponseWriter, traced *http.Request) {
-			ctx := logx.ContextWithFields(traced.Context(), routeFields...)
-			next.ServeHTTP(w, r.WithContext(ctx))
-		})).ServeHTTP(w, safe)
+		parentCtx := (propagation.TraceContext{}).Extract(r.Context(), traceparentHeader(r.Header))
+		proto := fmt.Sprintf("%d.%d", r.ProtoMajor, r.ProtoMinor)
+		spanCtx, span := otel.Tracer(webScopeName).Start(parentCtx, route,
+			trace.WithSpanKind(trace.SpanKindServer),
+			trace.WithAttributes(
+				attribute.String("service.name", rt.name),
+				attribute.String("http.request.method", method),
+				attribute.String("http.route", route),
+				attribute.String("network.protocol.version", proto),
+			),
+		)
+		defer span.End()
+		(propagation.TraceContext{}).Inject(spanCtx, traceparentHeader(w.Header()))
+		ctx := context.WithValue(spanCtx, routeInfoKey{}, info)
+		ctx = logx.ContextWithFields(ctx, routeFields...)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
-}
-
-func sanitizedTraceRequest(method string, route *url.URL, r *http.Request) *http.Request {
-	safe := &http.Request{
-		Method: method, URL: route, RequestURI: route.Path,
-		ProtoMajor: r.ProtoMajor, ProtoMinor: r.ProtoMinor, TLS: r.TLS,
-	}
-	if parent := r.Header.Values("Traceparent"); len(parent) > 0 {
-		safe.Header = http.Header{"Traceparent": parent}
-	}
-	return safe.WithContext(r.Context())
 }
 
 type Server struct {
@@ -179,12 +180,13 @@ func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, auth
 	routes.SetNotFoundHandler(routes.trace("OTHER", "not_found", onMiss(failure(http.StatusNotFound))))
 	sc.Host = address.Addr().String()
 	sc.Port = int(address.Port())
-	sc.Middlewares = rest.MiddlewaresConf{Metrics: true, Prometheus: true}
+	sc.Middlewares = rest.MiddlewaresConf{}
 	server, err := rest.NewServer(sc, rest.WithRouter(routes))
 	if err != nil {
 		return nil, err
 	}
 	local.ConfigureTrace()
+	local.InstallSafeLogger()
 	server.Use(admission)
 	server.AddRoutes([]rest.Route{
 		{Method: http.MethodGet, Path: "/livez", Handler: func(w http.ResponseWriter, r *http.Request) {
@@ -417,14 +419,18 @@ func (s *Server) observe(next http.HandlerFunc) http.HandlerFunc {
 					rw.WriteHeader(http.StatusOK)
 				}
 			}
-			logger := logx.WithContext(r.Context()).WithDuration(time.Since(start))
+			elapsed := time.Since(start)
+			logger := logx.WithContext(r.Context()).WithDuration(elapsed)
 			if interrupted != nil && rw.status != http.StatusRequestTimeout {
 				logger = logger.WithFields(logx.Field("context", interrupted.Error()))
 			}
+			spanAttrs := []attribute.KeyValue{
+				attribute.Int("http.response.status_code", rw.status),
+			}
 			if rw.code != "" {
 				logger = logger.WithFields(logx.Field("code", rw.code))
+				spanAttrs = append(spanAttrs, attribute.String("error.type", rw.code))
 			}
-			var spanAttrs []attribute.KeyValue
 			if rw.accessReason != "" {
 				logger = logger.WithFields(logx.Field("caller_kind", rw.accessKind), logx.Field("access_reason", rw.accessReason))
 				spanAttrs = append(spanAttrs,
@@ -446,9 +452,17 @@ func (s *Server) observe(next http.HandlerFunc) http.HandlerFunc {
 				logger = logger.WithFields(logx.Field("degraded", rw.degraded))
 				spanAttrs = append(spanAttrs, attribute.String("http.response.degraded", rw.degraded))
 			}
-			if len(spanAttrs) > 0 {
-				trace.SpanFromContext(r.Context()).SetAttributes(spanAttrs...)
+			span := trace.SpanFromContext(r.Context())
+			span.SetAttributes(spanAttrs...)
+			if rw.status >= http.StatusInternalServerError {
+				desc := rw.code
+				if desc == "" {
+					desc = http.StatusText(rw.status)
+				}
+				span.SetStatus(otelcodes.Error, desc)
 			}
+			info, _ := r.Context().Value(routeInfoKey{}).(routeInfo)
+			recordHTTPMetrics(r.Context(), info, rw, elapsed)
 			logger.Infow("http request", logx.Field("status", rw.status), logx.Field("panic", panicked), logx.Field("write_failed", rw.writeFailed))
 			if abort {
 				panic(http.ErrAbortHandler)

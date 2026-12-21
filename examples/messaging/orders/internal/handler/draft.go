@@ -12,7 +12,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/rest"
-	"github.com/zeromicro/go-zero/rest/httpx"
 )
 
 type input struct {
@@ -71,7 +70,7 @@ func Register(server *rest.Server, drafts *logic.Drafts, limit int64, authorize 
 		var mismatch *repository.Mismatch
 		switch {
 		case err == nil:
-			httpx.WriteJsonCtx(r.Context(), w, http.StatusCreated, result)
+			web.JSON(w, http.StatusCreated, result, "")
 		case errors.Is(err, repository.ErrUnknown):
 			web.OutcomeUnknown(w)
 		case errors.As(err, &mismatch):

@@ -14,6 +14,7 @@ import (
 	"github.com/zeromicro/go-zero/core/trace"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 const (
@@ -50,13 +51,16 @@ func cancelOnStop(ctx context.Context, cancel context.CancelFunc) (context.Conte
 	return ctx, cancel
 }
 
-func StartWorkerTrace(name string) func() {
-	trace.StartAgent(trace.Config{Name: name})
+func StartWorkerTrace(_ string) func() {
 	ConfigureTrace()
-	return trace.StopAgent
+	InstallSafeLogger()
+	return func() {}
 }
 
 func ConfigureTrace() {
+	if _, ok := otel.GetTracerProvider().(*sdktrace.TracerProvider); !ok {
+		otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.NeverSample())))
+	}
 	otel.SetTextMapPropagator(propagation.TraceContext{})
 	redactTraceErrors()
 }
@@ -179,8 +183,10 @@ func (c Config) Service(name string) service.ServiceConf {
 
 func (c Server) Service(name string) service.ServiceConf {
 	return service.ServiceConf{
-		Name: name, Mode: service.ProMode,
-		Log:      logx.LogConf{Mode: "console", Encoding: "json", Level: "info"},
-		Shutdown: proc.ShutdownConf{WaitTime: time.Duration(c.ShutdownWaitMillis) * time.Millisecond},
+		Name:      name,
+		Mode:      service.ProMode,
+		Log:       logx.LogConf{Mode: "console", Encoding: "json", Level: "info"},
+		Shutdown:  proc.ShutdownConf{WaitTime: time.Duration(c.ShutdownWaitMillis) * time.Millisecond},
+		Telemetry: trace.Config{Disabled: true},
 	}
 }

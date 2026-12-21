@@ -64,6 +64,7 @@ func newServer(c local.Server, conf service.ServiceConf, register func(*grpc.Ser
 		return nil, err
 	}
 	local.ConfigureTrace()
+	local.InstallSafeLogger()
 
 	server.AddOptions(opts...)
 	server.AddOptions(
