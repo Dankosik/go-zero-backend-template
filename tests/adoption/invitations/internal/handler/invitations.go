@@ -14,22 +14,23 @@ import (
 	"github.com/google/uuid"
 )
 
+const maxInvitationBytes = 4096
+
 func CreateInvitationHandler(s *svc.ServiceContext) http.HandlerFunc {
+	limit := min(s.MaxBytes, maxInvitationBytes)
 	return func(w http.ResponseWriter, r *http.Request) {
 		actor, err := s.Authorize(r.Context(), svc.CreateInvitation)
 		if err != nil {
-			web.CloseUnread(w, r)
 			problem(w, err)
 			return
 		}
 		key, err := idempotency.Key(r.Header)
 		if err != nil {
-			web.CloseUnread(w, r)
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
 		var req types.CreateInvitationRequest
-		if !web.Decode(w, r, 4096, &req) {
+		if !web.Decode(w, r, limit, &req) {
 			return
 		}
 		if req.Email == nil || !validEmail(*req.Email) {
@@ -56,7 +57,6 @@ func GetInvitationHandler(s *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		actor, err := s.Authorize(r.Context(), svc.GetInvitation)
 		if err != nil {
-			web.CloseUnread(w, r)
 			problem(w, err)
 			return
 		}

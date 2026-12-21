@@ -106,7 +106,6 @@ func writeProblem(w http.ResponseWriter, status int, code, title string) {
 
 func NoBody(w http.ResponseWriter, r *http.Request) bool {
 	if r.ContentLength != 0 {
-		CloseUnread(w, r)
 		Problem(w, http.StatusBadRequest)
 		return false
 	}
@@ -149,7 +148,6 @@ func Bind[T any]() func(http.ResponseWriter, *http.Request, int64, *T) bool {
 		var fresh T
 		query := &http.Request{Method: http.MethodGet, URL: r.URL, Body: http.NoBody}
 		if httpx.ParsePath(r, &fresh) != nil || httpx.ParseForm(query, &fresh) != nil || httpx.ParseHeaders(r, &fresh) != nil {
-			CloseUnread(w, r)
 			Problem(w, http.StatusBadRequest)
 			return false
 		}
@@ -167,7 +165,6 @@ func Bind[T any]() func(http.ResponseWriter, *http.Request, int64, *T) bool {
 
 func Decode[T any](w http.ResponseWriter, r *http.Request, limit int64, dst *T) bool {
 	if dst == nil || reflect.TypeFor[T]().Kind() != reflect.Struct {
-		CloseUnread(w, r)
 		Problem(w, http.StatusInternalServerError)
 		return false
 	}
@@ -190,7 +187,6 @@ func publish[T any](w http.ResponseWriter, dst, fresh *T) bool {
 func decodeObject(w http.ResponseWriter, r *http.Request, limit int64, dst any) bool {
 	body, status := readBody(w, r, limit)
 	if status != 0 {
-		CloseUnread(w, r)
 		Problem(w, status)
 		return false
 	}
@@ -222,6 +218,9 @@ func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, int)
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err == nil {
+		if rw, ok := w.(*response); ok {
+			rw.unreadBody = false
+		}
 		return body, 0
 	}
 	if _, exceeded := errors.AsType[*http.MaxBytesError](err); exceeded {

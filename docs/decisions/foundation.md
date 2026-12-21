@@ -40,7 +40,7 @@ Supply a different file with `-f`. Startup rejects invalid profiles and limits b
 
 Use [public problems](../../api/foundation.md) without raw input, panic values, addresses or upstream text. A failure before commit can produce a 500. Abort a partially written response after a panic. Malformed HTTP framing can be rejected by the network server before a route runs. A disconnected caller may receive nothing.
 
-When refusing a request before reading the body, call `web.CloseUnread(w, r)` before writing the problem. On HTTP/1.1 this closes the connection for an announced or chunked body so the client can receive the refusal immediately. After a complete read, a validation or permission failure can leave the connection open. Authentication owns the `WWW-Authenticate` challenge on 401.
+On HTTP/1.1, `web.New` marks an announced or chunked body as unread. The first final response closes the connection if the body is still unread, so the client can receive a refusal without finishing the upload. Informational responses such as 103 leave this decision open. A complete read through `web.Decode` or `web.Bind` clears the flag before JSON validation, allowing reuse even after a validation or permission failure. Direct reads outside these helpers leave the connection marked for closure. Authentication owns the `WWW-Authenticate` challenge on 401.
 
 Use `web.JSON(w, status, value, location)` for a bounded protected response. Pass an empty location for a read. Prepare the JSON before sending success headers, including `Cache-Control: no-store` and any `Location`. The native [httpx JSON writer](https://github.com/zeromicro/go-zero/blob/v1.11.0/rest/httpx/responses.go) can expose a serialization error and log a raw network error. Here serialization failure produces one 500 `internal`. After a final status, a write failure ends the attempt without a second document.
 
@@ -50,7 +50,7 @@ Use `web.JSON(w, status, value, location)` for a bounded protected response. Pas
 
 Skip body reads on an already interrupted context. Reserve 408 for a body read that hits the connection deadline, even when the context ends concurrently. After a successful upload, a handler that returns without a response on cancellation or deadline expiry gets the same 500 `internal` fallback as other unclassified failures. Log the request context status separately so operators can distinguish cancellation from timeout. Preserve the service's response, including a 504 for an expired required peer and a write's explicit outcome. HTTP and unary RPC each use a server-wide syncx permit until the handler exits, including after deadline expiry or panic.
 
-This REST profile enforces `TimeoutMillis` and `MaxBytes` for the process. Native timeout and size middleware are disabled. Route annotations alone have no effect here. Exercise the mounted route with an incomplete upload, delayed application work and a chunked body over the limit.
+Native timeout and size middleware are disabled. Route annotations alone have no effect here. Pass the validated process `MaxBytes` to the operation's decoder. An operation with a stricter contract uses the smaller limit. [Invitations](../../api/invitations.md) caps creation at 4,096 bytes even when the process allows more. Exercise the mounted route with an incomplete upload, delayed application work and a chunked body over the limit.
 
 ### Request binding
 

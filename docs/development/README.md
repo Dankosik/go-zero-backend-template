@@ -123,7 +123,7 @@ Follow [Generate the HTTP bindings](#generate-the-http-bindings) above, substitu
 
 Try restricting addresses to `@example.test` in the product's email rule. Submit `guest@outside.test` and `alex@example.test` as separate actions. Expect 400 and 201 respectively. Keep the [shared web package](../../internal/platform/web/) and the HTTP input unchanged. Repeat the operation test after regenerating.
 
-For a real application, supply the Auth middleware, current action and object checks, creation and retrieval through [ServiceContext](../../tests/adoption/invitations/internal/svc/servicecontext.go). Mount `handler.RegisterHandlers` on `web.New` and apply `web.Options` to the listener. Authorize before decoding and before exposing stored fields. Preserve an uncertain commit ahead of a coincident timeout. Verify [durable replay](../../internal/platform/idempotency/README.md#wire-a-protected-write) under contention and across instances before promising retries.
+For a real application, supply the Auth middleware, current action and object checks, creation and retrieval through [ServiceContext](../../tests/adoption/invitations/internal/svc/servicecontext.go). Before calling `handler.RegisterHandlers`, set `ServiceContext.MaxBytes` from the same validated configuration passed to `web.New` and `web.Options`. Creation uses the smaller of this limit and 4,096 bytes. Authorize before decoding and before exposing stored fields. Preserve an uncertain commit ahead of a coincident timeout. Verify [durable replay](../../internal/platform/idempotency/README.md#wire-a-protected-write) under contention and across instances before promising retries.
 
 ## Work in this checkout
 

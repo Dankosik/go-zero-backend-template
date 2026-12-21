@@ -49,7 +49,6 @@ func authenticate(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		who, ok := actors[r.Header.Get("Authorization")]
 		if !ok || len(r.Header.Values("Authorization")) != 1 {
-			web.CloseUnread(w, r)
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			web.Problem(w, http.StatusUnauthorized)
 			return
@@ -79,10 +78,6 @@ type model struct {
 	commitErr             error
 	creates, gets, checks int
 	bodyReads             atomic.Int32
-}
-
-func (m *model) services() *svc.ServiceContext {
-	return &svc.ServiceContext{Auth: authenticate, Authorize: authorize, Create: m.create, Get: m.get}
 }
 
 func (m *model) create(ctx context.Context, who svc.Actor, key, email string) (types.Created, error) {
@@ -163,17 +158,28 @@ func (b observedBody) Read(p []byte) (int, error) {
 
 func startServer(t *testing.T) (*httptest.Server, *model) {
 	t.Helper()
+	return startServerWithLimit(t, 4096)
+}
+
+func startServerWithLimit(t *testing.T, maxBytes int64) (*httptest.Server, *model) {
+	t.Helper()
 	m := &model{
 		records:    make(map[idempotency.Scope]types.Invitation),
 		active:     make(map[idempotency.Scope]string),
 		checkQuota: func(ctx context.Context) error { return ctx.Err() },
 	}
-	cfg := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", MaxConcurrent: 2, MaxBytes: 4096, TimeoutMillis: 2000}
+	cfg := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", MaxConcurrent: 2, MaxBytes: maxBytes, TimeoutMillis: 2000}
 	server, err := web.New("invitations", cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler.RegisterHandlers(server, m.services())
+	handler.RegisterHandlers(server, &svc.ServiceContext{
+		MaxBytes:  cfg.MaxBytes,
+		Auth:      authenticate,
+		Authorize: authorize,
+		Create:    m.create,
+		Get:       m.get,
+	})
 	router, err := rest.NewServerless(server)
 	if err != nil {
 		t.Fatal(err)
@@ -344,19 +350,32 @@ func TestCreateInput(t *testing.T) {
 	r.Header.Set("Content-Encoding", "identity")
 	send(t, s, r, 415, "unsupported_media_type")
 
-	full := payload + strings.Repeat(" ", 4096-len(payload))
-	for _, chunked := range []bool{false, true} {
-		r := post(t, s, full+" ")
-		if chunked {
-			r.ContentLength = -1
-		}
-		send(t, s, r, 413, "too_large")
-	}
 	m.expect(t, 0, 0, 0, 0)
-	r = post(t, s, full)
-	r.Header.Set("Content-Type", "application/json; charset=utf-8")
-	create(t, s, r)
-	m.expect(t, 1, 0, 1, 1)
+}
+
+func TestInvitationBodyLimit(t *testing.T) {
+	for _, tc := range []struct {
+		configured int64
+		accepted   int
+	}{{512, 512}, {4096, 4096}, {8192, 4096}} {
+		for _, chunked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("MaxBytes=%d/chunked=%t", tc.configured, chunked), func(t *testing.T) {
+				s, m := startServerWithLimit(t, tc.configured)
+				padded := func(size int) *http.Request {
+					r := post(t, s, payload+strings.Repeat(" ", size-len(payload)))
+					r.Header.Set("Content-Type", "application/json; charset=utf-8")
+					if chunked {
+						r.ContentLength = -1
+					}
+					return r
+				}
+				send(t, s, padded(tc.accepted+1), 413, "too_large")
+				m.expect(t, 0, 0, 0, 0)
+				create(t, s, padded(tc.accepted))
+				m.expect(t, 1, 0, 1, 1)
+			})
+		}
+	}
 }
 
 func TestReadInputAndRouting(t *testing.T) {

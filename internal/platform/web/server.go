@@ -97,11 +97,9 @@ func New(name string, c local.Config, ready func(context.Context) bool) (*rest.S
 	server.Use(admit(c))
 	server.AddRoutes([]rest.Route{
 		{Method: http.MethodGet, Path: "/livez", Handler: func(w http.ResponseWriter, r *http.Request) {
-			CloseUnread(w, r)
 			w.WriteHeader(http.StatusOK)
 		}},
 		{Method: http.MethodGet, Path: "/readyz", Handler: func(w http.ResponseWriter, r *http.Request) {
-			CloseUnread(w, r)
 			if ready != nil && !ready(r.Context()) || r.Context().Err() != nil || draining() {
 				Problem(w, http.StatusServiceUnavailable)
 				return
@@ -138,15 +136,8 @@ func Options(c local.Config) rest.StartOption {
 	}
 }
 
-func CloseUnread(w http.ResponseWriter, r *http.Request) {
-	if r.ContentLength != 0 {
-		w.Header().Set("Connection", "close")
-	}
-}
-
 func failure(status int) http.HandlerFunc {
 	return observe(func(w http.ResponseWriter, r *http.Request) {
-		CloseUnread(w, r)
 		Problem(w, status)
 	})
 }
@@ -190,21 +181,32 @@ type response struct {
 	http.ResponseWriter
 	status      int
 	code        string
+	unreadBody  bool
 	writeFailed bool
+}
+
+func (w *response) prepareFinal() {
+	if w.unreadBody {
+		w.Header().Set("Connection", "close")
+	}
 }
 
 func (w *response) WriteHeader(status int) {
 	if w.status != 0 {
 		return
 	}
-	w.ResponseWriter.WriteHeader(status)
-	if status == http.StatusSwitchingProtocols || status >= http.StatusOK {
-		w.status = status
+	if status < http.StatusOK && status != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(status)
+		return
 	}
+	w.prepareFinal()
+	w.ResponseWriter.WriteHeader(status)
+	w.status = status
 }
 
 func (w *response) Write(body []byte) (int, error) {
 	if w.status == 0 {
+		w.prepareFinal()
 		w.status = http.StatusOK
 	}
 	n, err := w.ResponseWriter.Write(body)
@@ -218,7 +220,7 @@ func observe(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		w.Header().Del("Tracestate")
-		rw := &response{ResponseWriter: w}
+		rw := &response{ResponseWriter: w, unreadBody: r.ContentLength != 0}
 		defer func() {
 			panicked := recover() != nil
 			abort := panicked && rw.status != 0
@@ -226,7 +228,6 @@ func observe(next http.HandlerFunc) http.HandlerFunc {
 			if rw.status == 0 {
 				if panicked || interrupted != nil {
 					clear(w.Header())
-					CloseUnread(rw, r)
 					Problem(rw, http.StatusInternalServerError)
 				} else {
 					rw.WriteHeader(http.StatusOK)

@@ -16,7 +16,6 @@ import (
 
 func decodeNote[T any](w http.ResponseWriter, r *http.Request, maxBytes int64, req *T) bool {
 	if !Allowed() {
-		web.CloseUnread(w, r)
 		web.Problem(w, http.StatusForbidden)
 		return false
 	}

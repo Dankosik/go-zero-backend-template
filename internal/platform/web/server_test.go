@@ -120,7 +120,6 @@ func TestAdmissionHeldAcrossRoutesUntilHandlerReturns(t *testing.T) {
 
 func TestHandlerCanRejectBeforeBodyProcessing(t *testing.T) {
 	serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
-		web.CloseUnread(w, r)
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		web.Problem(w, 401)
 	}})
@@ -679,7 +678,6 @@ func TestDenyBeforeAnnouncedBodyArrives(t *testing.T) {
 	c := config()
 	c.TimeoutMillis = 2000
 	server := httptest.NewUnstartedServer(mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/protected", Handler: func(w http.ResponseWriter, r *http.Request) {
-		web.CloseUnread(w, r)
 		switch r.Header.Get("Authorization") {
 		case "":
 			w.Header().Set("WWW-Authenticate", "Bearer")
@@ -704,8 +702,32 @@ func TestDenyBeforeAnnouncedBodyArrives(t *testing.T) {
 	}
 }
 
+func TestImplicitResponseBeforeUpload(t *testing.T) {
+	c := config()
+	c.TimeoutMillis = 2000
+	server := httptest.NewUnstartedServer(mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ready")
+	}}))
+	web.Options(c)(server.Config)
+	server.Start()
+	defer server.Close()
+	conn := connect(t, server)
+	defer conn.Close()
+	send(t, conn, "POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n\r\n")
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != 200 || !resp.Close || resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" || string(body) != "ready" {
+		t.Fatalf("unexpected implicit reply: %s %v %q %v", resp.Status, resp.Header, body, err)
+	}
+}
+
 func TestRejectionAfterUploadKeepsConnection(t *testing.T) {
 	server := httptest.NewUnstartedServer(mounted(t, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusEarlyHints)
 		if web.Decode(w, r, config().MaxBytes, &input{}) {
 			web.Problem(w, http.StatusForbidden)
 		}
@@ -718,9 +740,14 @@ func TestRejectionAfterUploadKeepsConnection(t *testing.T) {
 	reader := bufio.NewReader(conn)
 	const start = "POST / HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n"
 	send(t, conn, start+"{}")
+	checkReply(t, reader, 103)
 	checkReply(t, reader, 403)
 	send(t, conn, start+"{{")
+	checkReply(t, reader, 103)
 	checkReply(t, reader, 400)
+	send(t, conn, "POST / HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n")
+	checkReply(t, reader, 103)
+	checkReply(t, reader, 403)
 	send(t, conn, "GET /livez HTTP/1.1\r\nHost: local\r\n\r\n")
 	checkReply(t, reader, 200)
 }

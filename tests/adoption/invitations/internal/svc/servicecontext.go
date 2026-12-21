@@ -30,6 +30,7 @@ type Actor struct {
 }
 
 type ServiceContext struct {
+	MaxBytes  int64
 	Auth      rest.Middleware
 	Authorize func(context.Context, Action) (Actor, error)
 	Create    func(ctx context.Context, actor Actor, key, email string) (types.Created, error)

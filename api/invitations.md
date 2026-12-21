@@ -19,7 +19,7 @@ Content-Length: 29
 {"email":"alex@example.test"}
 ```
 
-In a browser let the transport set the host and length. Send one uncompressed UTF-8 JSON object of at most 4,096 bytes including whitespace. Use a single `application/json` content type with optional `charset=utf-8`. Omit `Content-Encoding`. The only member is `email`, a nonempty string containing one bare address without a display name. Exact spelling matters. Duplicates, extra fields, `null`, wrong types, malformed UTF-8 and trailing documents fail validation. The server derives the principal and organization from trusted information.
+In a browser let the transport set the host and length. Send one uncompressed UTF-8 JSON object of at most 4,096 bytes including whitespace. A deployment can set a lower limit. Exceeding either limit returns 413 `too_large`, including for chunked uploads. Use a single `application/json` content type with optional `charset=utf-8`. Omit `Content-Encoding`. The only member is `email`, a nonempty string containing one bare address without a display name. Exact spelling matters. Duplicates, extra fields, `null`, wrong types, malformed UTF-8 and trailing documents fail validation. The server derives the principal and organization from trusted information.
 
 ```http
 HTTP/1.1 201 Created
