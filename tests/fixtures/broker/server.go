@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -165,6 +166,19 @@ func (s *Server) Restart(t testing.TB) {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+}
+
+func (s *Server) Pause(t testing.TB) {
+	t.Helper()
+	p := s.cmd.Process
+	if err := p.Signal(syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := p.Signal(syscall.SIGCONT); err != nil {
+			t.Error(err)
+		}
+	})
 }
 
 func (s *Server) Stop(t testing.TB) {

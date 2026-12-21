@@ -337,5 +337,13 @@ func TestMessagingShutdown(t *testing.T) {
 	worker := l.drainBeforePublish(t, addr, stream)
 	l.overlap(t, addr, sub)
 	l.finalDelivery(t, addr, sub, stream)
-	worker.stop(t)
+	l.broker.Pause(t)
+	check(t, worker.cmd.Process.Signal(syscall.SIGTERM))
+	if err := worker.wait(t); err == nil || worker.cmd.ProcessState.ExitCode() != 1 {
+		t.Fatalf("expected a controlled relay drain failure, got %v", err)
+	}
+	log := worker.output(t)
+	if !strings.Contains(log, "orders worker failed jetstream_drain") || strings.Contains(log, "job_startup_failed") {
+		t.Fatalf("wrong relay shutdown diagnostic: %s", log)
+	}
 }
