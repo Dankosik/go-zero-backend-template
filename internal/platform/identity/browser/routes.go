@@ -184,7 +184,7 @@ func (s *Server) resolveAccount(ctx context.Context, issuer, subject string, log
 		if errors.Is(err, ErrForbidden) {
 			return uuid.Nil, ErrForbidden
 		}
-		return uuid.Nil, dbErr(ctx, err)
+		return uuid.Nil, dbErr(ctx)
 	}
 	if id == uuid.Nil {
 		return uuid.Nil, ErrForbidden

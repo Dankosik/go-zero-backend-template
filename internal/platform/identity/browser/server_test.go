@@ -15,6 +15,7 @@ import (
 	"example.com/backend/internal/platform/web"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
 )
@@ -107,6 +108,25 @@ func TestZeroBrowserServerFailsClosed(t *testing.T) {
 	}
 	if err := browser.PruneAttempts(canceled, pool); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled PruneAttempts = %v, want context.Canceled", err)
+	}
+	depCfg, err := pgxpool.ParseConfig("postgres://localhost:1/test?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	depCfg.BeforeConnect = func(context.Context, *pgx.ConnConfig) error { return context.DeadlineExceeded }
+	depPool, err := pgxpool.NewWithConfig(t.Context(), depCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer depPool.Close()
+	if err := browser.PruneSessions(t.Context(), depPool); !errors.Is(err, identity.ErrUnavailable) {
+		t.Fatalf("internal timeout PruneSessions = %v, want ErrUnavailable", err)
+	}
+	if err := browser.PruneAttempts(t.Context(), depPool); !errors.Is(err, identity.ErrUnavailable) {
+		t.Fatalf("internal timeout PruneAttempts = %v, want ErrUnavailable", err)
+	}
+	if browser.Ready(t.Context(), nil) || browser.Ready(t.Context(), depPool) {
+		t.Fatal("Ready must return false for nil or failing pool")
 	}
 	var zero browser.Server
 	for _, tc := range []struct {

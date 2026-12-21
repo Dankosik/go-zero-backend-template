@@ -21,7 +21,7 @@ func (s *Server) refresh(ctx context.Context, row session, pair tokens, current 
 		WHERE cookie_hash=$1 AND version=$2 AND refreshing_until IS NULL AND `+activeSession,
 		row.Hash, row.Version, s.cfg.RefreshTimeout)
 	if err != nil {
-		return identity.Access{}, dbErr(ctx, err)
+		return identity.Access{}, dbErr(ctx)
 	}
 	if tag.RowsAffected() == 0 {
 		return identity.Access{}, identity.ErrUnavailable

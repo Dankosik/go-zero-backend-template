@@ -155,25 +155,12 @@ func record(ctx context.Context, action, outcome string) {
 		attribute.String("action", action), attribute.String("outcome", outcome)))
 }
 
-func canceledErr(ctx context.Context, err error) error {
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
-	}
-	if errors.Is(err, context.Canceled) {
-		return context.Canceled
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return context.DeadlineExceeded
-	}
-	return nil
-}
-
 func isCanceled(ctx context.Context, err error) bool {
 	return ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 }
 
-func dbErr(ctx context.Context, err error) error {
-	if ctxErr := canceledErr(ctx, err); ctxErr != nil {
+func dbErr(ctx context.Context) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
 	return identity.ErrUnavailable

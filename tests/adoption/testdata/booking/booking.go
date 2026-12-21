@@ -84,15 +84,13 @@ func NewAPI(c local.Config, profile identity.Profile, scope string, trust *ident
 }
 
 func readySite(ctx context.Context, pool *pgxpool.Pool) bool {
+	if !browser.Ready(ctx, pool) {
+		return false
+	}
 	var ok bool
-	err := pool.QueryRow(ctx, `SELECT NOT pg_is_in_recovery()
-		AND NOT current_setting('transaction_read_only')::boolean
-		AND has_table_privilege('identity_sessions', 'SELECT, INSERT, UPDATE, DELETE')
-		AND has_table_privilege('identity_attempts', 'SELECT, INSERT, UPDATE, DELETE')
-		AND has_table_privilege('customers', 'SELECT, INSERT')
+	err := pool.QueryRow(ctx, `SELECT has_table_privilege('customers', 'SELECT')
+		AND has_table_privilege('customers', 'INSERT')
 		AND has_table_privilege('reservations', 'SELECT')
-		AND NOT EXISTS (SELECT cookie_hash, account_id, issuer, client_id, subject, sid, key_id, sealed, idle_until, absolute_until, version, refreshing_until FROM identity_sessions WHERE false)
-		AND NOT EXISTS (SELECT state_hash, binding_hash, issuer, client_id, origin, signing_out, previous, verifier, nonce, claimed, expires_at FROM identity_attempts WHERE false)
 		AND NOT EXISTS (SELECT account_id, issuer, subject FROM customers WHERE false)
 		AND NOT EXISTS (SELECT customer_id FROM reservations WHERE false)`).Scan(&ok)
 	return err == nil && ok

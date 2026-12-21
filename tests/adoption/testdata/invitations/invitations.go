@@ -33,19 +33,16 @@ func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpoo
 	return server, nil
 }
 
-const readyQuery = `SELECT NOT pg_is_in_recovery()
-	AND NOT current_setting('transaction_read_only')::boolean
-	AND has_table_privilege('identity_sessions', 'SELECT, INSERT, UPDATE, DELETE')
-	AND has_table_privilege('identity_attempts', 'SELECT, INSERT, UPDATE, DELETE')
-	AND has_table_privilege('employees', 'SELECT')
+const readyQuery = `SELECT has_table_privilege('employees', 'SELECT')
 	AND has_table_privilege('confirmations', 'INSERT')
 	AND has_column_privilege('confirmations', 'account_id', 'INSERT')
 	AND has_column_privilege('confirmations', 'value', 'INSERT')
-	AND NOT EXISTS (SELECT cookie_hash, account_id, issuer, client_id, subject, sid, key_id, sealed, idle_until, absolute_until, version, refreshing_until FROM identity_sessions WHERE false)
-	AND NOT EXISTS (SELECT state_hash, binding_hash, issuer, client_id, origin, signing_out, previous, verifier, nonce, claimed, expires_at FROM identity_attempts WHERE false)
 	AND NOT EXISTS (SELECT account_id, issuer, subject FROM employees WHERE false)`
 
 func ready(ctx context.Context, pool *pgxpool.Pool) bool {
+	if !browser.Ready(ctx, pool) {
+		return false
+	}
 	var ok bool
 	err := pool.QueryRow(ctx, readyQuery).Scan(&ok)
 	return err == nil && ok

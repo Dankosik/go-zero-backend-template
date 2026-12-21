@@ -64,7 +64,7 @@ func (s *Server) insertAttempt(w http.ResponseWriter, r *http.Request, a attempt
 		priorBindingHash, cookieHash(a.state), cookieHash(binding), s.trust.Issuer(), s.cfg.ClientID, s.cfg.Origin,
 		signingOut, a.previousSessionHash, a.verifier, a.nonce, s.cfg.AttemptTTL)
 	if err != nil {
-		return dbErr(r.Context(), err)
+		return dbErr(r.Context())
 	}
 	c := hostCookie(bindingCookie, binding)
 	c.MaxAge = max(1, int(s.cfg.AttemptTTL/time.Second))
@@ -89,7 +89,7 @@ func (s *Server) claim(r *http.Request, state string) (attempt, error) {
 		return attempt{}, identity.ErrInvalid
 	}
 	if err != nil {
-		return attempt{}, dbErr(r.Context(), err)
+		return attempt{}, dbErr(r.Context())
 	}
 	return a, nil
 }
@@ -105,7 +105,7 @@ func (s *Server) consumeLogout(r *http.Request, state string) error {
 		  AND signing_out AND NOT claimed AND expires_at>clock_timestamp()`,
 		cookieHash(state), cookieHash(binding), s.trust.Issuer(), s.cfg.ClientID, s.cfg.Origin)
 	if err != nil {
-		return dbErr(r.Context(), err)
+		return dbErr(r.Context())
 	}
 	if tag.RowsAffected() != 1 {
 		return identity.ErrInvalid
@@ -127,7 +127,7 @@ func PruneAttempts(ctx context.Context, pool *pgxpool.Pool) error {
 			DELETE FROM identity_attempts USING batch
 			WHERE identity_attempts.state_hash=batch.state_hash`, pruneBatch)
 		if err != nil {
-			if ctxErr := canceledErr(ctx, err); ctxErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
 			return fmt.Errorf("prune identity attempts: %w", identity.ErrUnavailable)

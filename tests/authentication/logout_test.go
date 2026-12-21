@@ -268,15 +268,22 @@ func TestBackchannelRevokesConcurrentSameSIDRelogin(t *testing.T) {
 }
 
 func TestLocalLogoutInvalidatesInFlightBrowserCallback(t *testing.T) {
-	for _, withSession := range []bool{false, true} {
-		name := "without-session"
-		if withSession {
-			name = "with-session"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		path           string
+		withSession    bool
+		failBeginLog   bool
+		wantLogoutCode int
+	}{
+		{"logout-without-session", logout, false, false, 204},
+		{"logout-with-session", logout, true, false, 204},
+		{"sso-with-session", sso, true, false, 303},
+		{"sso-begin-fails", sso, true, true, 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			f := setup(t)
 			var existing *http.Cookie
-			if withSession {
+			if tc.withSession {
 				existing = f.login(t, "existing")
 			}
 			started := make(chan struct{})
@@ -323,14 +330,131 @@ func TestLocalLogoutInvalidatesInFlightBrowserCallback(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("callback did not reach account lookup")
 			}
-			logoutReq := post(logout, existing, "", "")
+			if tc.failBeginLog {
+				f.exec(t, `CREATE FUNCTION fail_sso_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN
+						IF NEW.signing_out THEN
+							RAISE EXCEPTION 'simulated logout attempt insert failure';
+						END IF;
+						RETURN NEW;
+					END;
+					$$;
+					CREATE TRIGGER fail_sso_attempt BEFORE INSERT ON identity_attempts
+						FOR EACH ROW EXECUTE FUNCTION fail_sso_attempt();`)
+			}
+			logoutReq := post(tc.path, existing, "", "")
 			logoutReq.AddCookie(binding)
-			expect(t, f.api, logoutReq, 204)
+			expect(t, f.api, logoutReq, tc.wantLogoutCode)
 			unblock()
 			if w := <-response; w.Code != http.StatusBadRequest || w.Header().Get("Set-Cookie") != "" {
-				t.Fatalf("in-flight callback after logout returned %d with Set-Cookie=%q, want 400 without cookie", w.Code, w.Header().Get("Set-Cookie"))
+				t.Fatalf("in-flight callback after %s returned %d with Set-Cookie=%q, want 400 without cookie", tc.path, w.Code, w.Header().Get("Set-Cookie"))
 			}
 			f.count(t, "SELECT count(*) FROM identity_sessions", 0)
+		})
+	}
+}
+
+func TestConcurrentLogoutAndCallbackSerializeWithoutDeadlock(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		path     string
+		wantCode int
+	}{
+		{"logout", logout, 204},
+		{"logout-sso", sso, 303},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			peer := f.replica(t)
+			original := f.login(t, "device-a")
+			f.exec(t, `CREATE FUNCTION pause_create() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+					PERFORM pg_advisory_xact_lock(hashtext(current_schema()), 2);
+					RETURN NEW;
+				END;
+				$$;
+				CREATE TRIGGER pause_create BEFORE INSERT ON identity_sessions
+					FOR EACH ROW EXECUTE FUNCTION pause_create();`)
+			gate, err := f.pool.Acquire(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gate.Release()
+			if _, err := gate.Exec(t.Context(), "SELECT pg_advisory_lock(hashtext(current_schema()), 2)"); err != nil {
+				t.Fatal(err)
+			}
+			unlock := sync.OnceFunc(func() {
+				_, _ = gate.Exec(t.Context(), "SELECT pg_advisory_unlock(hashtext(current_schema()), 2)")
+			})
+			defer unlock()
+			location, binding := begin(t, f.api, original)
+			callback := f.idp.Authorize(t, location, "employee", "device-b")
+			cbDone := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				cbDone <- send(f.api, get(callback, original, binding))
+				close(cbDone)
+			}()
+			defer func() {
+				unlock()
+				<-cbDone
+			}()
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				var waiting int
+				if err := f.pool.QueryRow(t.Context(), `SELECT count(*) FROM pg_locks
+					WHERE locktype='advisory' AND NOT granted AND objsubid=2
+					AND classid=(hashtext(current_schema())::bit(32)::bigint)::oid AND objid=2::oid`).Scan(&waiting); err != nil {
+					t.Fatal(err)
+				}
+				if waiting >= 1 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("timed out waiting for callback trigger pause")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			logoutDone := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				req := post(tc.path, original, "", "")
+				req.AddCookie(binding)
+				logoutDone <- send(peer, req)
+				close(logoutDone)
+			}()
+			defer func() {
+				unlock()
+				<-logoutDone
+			}()
+			prevHash := sha256.Sum256([]byte(original.Value))
+			prevDigest := sha256.New()
+			prevDigest.Write([]byte("prev\x00" + f.idp.Issuer + "\x00" + f.cfg.ClientID + "\x00"))
+			prevDigest.Write(prevHash[:])
+			prevSum := prevDigest.Sum(nil)
+			deadline = time.Now().Add(3 * time.Second)
+			for {
+				var waiters int
+				if err := f.pool.QueryRow(t.Context(), `SELECT count(*) FROM pg_locks
+					WHERE locktype='advisory' AND NOT granted AND objsubid=2
+					AND classid=$1::oid AND objid=$2::oid`,
+					binary.BigEndian.Uint32(prevSum[:4]), binary.BigEndian.Uint32(prevSum[4:8])).Scan(&waiters); err != nil {
+					t.Fatal(err)
+				}
+				if waiters >= 1 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("timed out waiting for concurrent logout to wait on prevLock")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			unlock()
+			cbResp, logResp := <-cbDone, <-logoutDone
+			if cbResp.Code == http.StatusServiceUnavailable || logResp.Code == http.StatusServiceUnavailable {
+				t.Fatalf("deadlock/503 between callback (%d) and %s (%d)", cbResp.Code, tc.path, logResp.Code)
+			}
+			if cbResp.Code != http.StatusSeeOther || logResp.Code != tc.wantCode {
+				t.Fatalf("callback=%d logout=%d, want 303 and %d", cbResp.Code, logResp.Code, tc.wantCode)
+			}
 		})
 	}
 }

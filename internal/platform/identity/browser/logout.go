@@ -57,19 +57,18 @@ func (s *Server) logoutSSO(w http.ResponseWriter, r *http.Request) {
 	}
 	web.CloseUnread(w, r)
 	ctx := r.Context()
-	if cookie != "" {
-		if err := s.deleteSessionOnly(ctx, cookie); err != nil {
-			if isCanceled(ctx, err) {
-				return
-			}
-			reject(w, r, "logout", http.StatusServiceUnavailable)
+	if err := s.deleteSessionOnly(ctx, cookie, bindingValue(r)); err != nil {
+		if isCanceled(ctx, err) {
 			return
 		}
+		reject(w, r, "logout", http.StatusServiceUnavailable)
+		return
 	}
 	setCookie(w, identity.SessionCookie, "")
 	record(ctx, "logout", "accepted")
-	state, err := s.beginLogout(w, r, bindingValue(r))
+	state, err := s.beginLogout(w, r, "")
 	if err != nil {
+		setCookie(w, bindingCookie, "")
 		if isCanceled(ctx, err) {
 			return
 		}
@@ -98,7 +97,7 @@ func (s *Server) revokeRefresh(ctx context.Context, refresh string) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := s.client.Do(req)
 	if err != nil {
-		if !isCanceled(ctx, err) {
+		if !errors.Is(ctx.Err(), context.Canceled) {
 			record(ctx, "revocation", "unavailable")
 		}
 		return

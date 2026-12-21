@@ -19,6 +19,7 @@ import (
 	"example.com/backend/tests/adoption/testdata/booking"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
 )
@@ -136,6 +137,47 @@ func TestBooking(t *testing.T) {
 	p.Advance(2 * time.Hour)
 	expect(t, site.Serve, get(t, "/readyz", nil), 200)
 	expect(t, api.Serve, get(t, "/readyz", nil), 503)
+
+	schema := pool.Config().ConnConfig.RuntimeParams["search_path"]
+	role := schema + "_booking_app"
+	_, err = pool.Exec(t.Context(), "CREATE ROLE "+role+
+		"; GRANT USAGE ON SCHEMA "+schema+" TO "+role+
+		"; GRANT SELECT, INSERT, UPDATE, DELETE ON identity_attempts, identity_sessions TO "+role+
+		"; GRANT SELECT, INSERT ON customers TO "+role+
+		"; GRANT SELECT ON reservations TO "+role)
+	check(t, err)
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = pool.Exec(cleanup, "DROP OWNED BY "+role+"; DROP ROLE "+role)
+	})
+	roleCfg := pool.Config().Copy()
+	roleCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, "SET ROLE "+role)
+		return err
+	}
+	rolePool, err := pgxpool.NewWithConfig(t.Context(), roleCfg)
+	check(t, err)
+	t.Cleanup(rolePool.Close)
+	roleApp, err := booking.New(c, cfg, trust, rolePool)
+	check(t, err)
+	roleSite, err := rest.NewServerless(roleApp)
+	check(t, err)
+	expect(t, roleSite.Serve, get(t, "/readyz", nil), 200)
+	for _, revoke := range []struct {
+		priv, table string
+	}{
+		{"INSERT", "customers"},
+		{"DELETE", "identity_sessions"},
+		{"UPDATE", "identity_attempts"},
+	} {
+		_, err = pool.Exec(t.Context(), "REVOKE "+revoke.priv+" ON "+revoke.table+" FROM "+role)
+		check(t, err)
+		expect(t, roleSite.Serve, get(t, "/readyz", nil), 503)
+		_, err = pool.Exec(t.Context(), "GRANT "+revoke.priv+" ON "+revoke.table+" TO "+role)
+		check(t, err)
+		expect(t, roleSite.Serve, get(t, "/readyz", nil), 200)
+	}
 }
 
 func concurrentLogin(t *testing.T, serve http.HandlerFunc, pool *pgxpool.Pool, a, b *http.Request) (*http.Cookie, *http.Cookie) {

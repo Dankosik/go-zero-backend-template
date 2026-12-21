@@ -13,6 +13,7 @@ import (
 	"example.com/backend/tests/adoption/testdata/booking/internal/svc"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
@@ -52,6 +53,27 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 		h(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/reservations/count", nil))
 		if w.Flushed || w.Body.Len() != 0 {
 			t.Fatalf("canceled request wrote status=%d body=%q", w.Code, w.Body.String())
+		}
+	})
+	t.Run("canceled-query", func(t *testing.T) {
+		pool, err := pgxpool.New(t.Context(), "postgres://127.0.0.1:1/test?sslmode=disable")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		h := handler.CountHandler(&svc.ServiceContext{
+			Pool: pool,
+			Customer: func(context.Context) (uuid.UUID, error) {
+				cancel()
+				return uuid.New(), nil
+			},
+		})
+		w := httptest.NewRecorder()
+		h(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/reservations/count", nil))
+		if w.Flushed || w.Body.Len() != 0 {
+			t.Fatalf("canceled query wrote status=%d body=%q", w.Code, w.Body.String())
 		}
 	})
 }

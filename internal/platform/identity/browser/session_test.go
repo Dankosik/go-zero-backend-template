@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -300,6 +301,20 @@ func TestPruneSkipsLockedRowsAndDeletesInBatches(t *testing.T) {
 	}
 	f.check(t, s, live, false, nil)
 
+	capture := &sqlCapture{}
+	traceCfg := f.pool.Config().Copy()
+	traceCfg.ConnConfig.Tracer = capture
+	tracedPool, err := pgxpool.NewWithConfig(ctx, traceCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tracedPool.Close()
+	if err := PruneAttempts(ctx, tracedPool); err != nil {
+		t.Fatal(err)
+	}
+	if capture.sql == "" {
+		t.Fatal("PruneAttempts did not execute a query")
+	}
 	planTx, err := f.pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -308,7 +323,10 @@ func TestPruneSkipsLockedRowsAndDeletesInBatches(t *testing.T) {
 	if _, err := planTx.Exec(ctx, "SET LOCAL enable_seqscan = off"); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := planTx.Query(ctx, `EXPLAIN SELECT state_hash FROM identity_attempts WHERE expires_at<=statement_timestamp() LIMIT 1000 FOR UPDATE SKIP LOCKED`)
+	if _, err := planTx.Exec(ctx, "PREPARE prune_attempts_plan(integer) AS "+capture.sql); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := planTx.Query(ctx, "EXPLAIN EXECUTE prune_attempts_plan(1000)")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,5 +351,66 @@ func TestPruneSkipsLockedRowsAndDeletesInBatches(t *testing.T) {
 	}
 	if err := PruneAttempts(canceled, s.pool); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled PruneAttempts = %v, want context.Canceled", err)
+	}
+}
+
+type sqlCapture struct {
+	sql string
+}
+
+func (c *sqlCapture) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "identity_attempts") {
+		c.sql = data.SQL
+	}
+	return ctx
+}
+
+func (*sqlCapture) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestReadyRequiresEveryBrowserPrivilege(t *testing.T) {
+	f := newSessionTest(t)
+	ctx := t.Context()
+	schema := f.pool.Config().ConnConfig.RuntimeParams["search_path"]
+	role := schema + "_ready_app"
+	if _, err := f.pool.Exec(ctx, "CREATE ROLE "+role+
+		"; GRANT USAGE ON SCHEMA "+schema+" TO "+role+
+		"; GRANT SELECT, INSERT, UPDATE, DELETE ON identity_attempts, identity_sessions TO "+role); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = f.pool.Exec(cleanup, "DROP OWNED BY "+role+"; DROP ROLE "+role)
+	})
+	roleCfg := f.pool.Config().Copy()
+	roleCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, "SET ROLE "+role)
+		return err
+	}
+	rolePool, err := pgxpool.NewWithConfig(ctx, roleCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rolePool.Close)
+	if !Ready(ctx, rolePool) {
+		t.Fatal("Ready returned false with all required browser grants")
+	}
+	for _, table := range []string{"identity_sessions", "identity_attempts"} {
+		for _, priv := range []string{"SELECT", "INSERT", "UPDATE", "DELETE"} {
+			t.Run(table+"/"+priv, func(t *testing.T) {
+				if _, err := f.pool.Exec(ctx, "REVOKE "+priv+" ON "+table+" FROM "+role); err != nil {
+					t.Fatal(err)
+				}
+				if Ready(ctx, rolePool) {
+					t.Fatalf("Ready returned true after revoking %s on %s", priv, table)
+				}
+				if _, err := f.pool.Exec(ctx, "GRANT "+priv+" ON "+table+" TO "+role); err != nil {
+					t.Fatal(err)
+				}
+				if !Ready(ctx, rolePool) {
+					t.Fatalf("Ready returned false after restoring %s on %s", priv, table)
+				}
+			})
+		}
 	}
 }

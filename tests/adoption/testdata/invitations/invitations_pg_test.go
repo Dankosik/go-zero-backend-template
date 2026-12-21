@@ -23,7 +23,9 @@ import (
 	"example.com/backend/tests/adoption/testdata/invitations/internal/svc"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
 )
 
@@ -36,41 +38,57 @@ func TestAppRoleCanConfirmButCannotRegisterEmployees(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := tx.Rollback(ctx); err != nil {
-			t.Error(err)
-		}
-	}()
 	schema := pool.Config().ConnConfig.RuntimeParams["search_path"]
 	role := schema + "_app"
-	_, err = tx.Exec(ctx, "CREATE ROLE "+role+"; GRANT USAGE ON SCHEMA "+schema+" TO "+role+";"+
+	_, err = pool.Exec(ctx, "CREATE ROLE "+role+"; GRANT USAGE ON SCHEMA "+schema+" TO "+role+";"+
 		strings.ReplaceAll(string(grants), `:"app_role"`, role)+
-		"INSERT INTO employees VALUES (gen_random_uuid(), 'issuer', 'employee'); SET LOCAL ROLE "+role)
+		"INSERT INTO employees VALUES (gen_random_uuid(), 'issuer', 'employee');")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var readyOK bool
-	if err := tx.QueryRow(ctx, readyQuery).Scan(&readyOK); err != nil || !readyOK {
-		t.Fatalf("readiness query failed under least-privilege role: ok=%v err=%v", readyOK, err)
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = pool.Exec(cleanup, "DROP OWNED BY "+role+"; DROP ROLE "+role)
+	})
+	roleCfg := pool.Config().Copy()
+	roleCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, "SET ROLE "+role)
+		return err
 	}
-	tag, err := tx.Exec(ctx, `INSERT INTO confirmations(account_id, value)
+	rolePool, err := pgxpool.NewWithConfig(ctx, roleCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rolePool.Close)
+	if !ready(ctx, rolePool) {
+		t.Fatal("ready returned false under least-privilege app role")
+	}
+	tag, err := rolePool.Exec(ctx, `INSERT INTO confirmations(account_id, value)
 		SELECT account_id, 5 FROM employees WHERE issuer = 'issuer' AND subject = 'employee'`)
 	if err != nil || tag.RowsAffected() != 1 {
 		t.Fatalf("app did not confirm the linked employee: %v", err)
 	}
-	if _, err := tx.Exec(ctx, "RESET ROLE; REVOKE INSERT ON confirmations FROM "+role+"; SET LOCAL ROLE "+role); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.QueryRow(ctx, readyQuery).Scan(&readyOK); err != nil || readyOK {
-		t.Fatalf("readiness query should fail after revoking confirmations insert: ok=%v err=%v", readyOK, err)
-	}
-	_, err = tx.Exec(ctx, "INSERT INTO employees VALUES (gen_random_uuid(), 'issuer', 'new-customer')")
+	_, err = rolePool.Exec(ctx, "INSERT INTO employees VALUES (gen_random_uuid(), 'issuer', 'new-customer')")
 	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "42501" {
 		t.Fatalf("expected insufficient privilege for employee registration, got %v", err)
+	}
+	for _, revoke := range []struct {
+		priv, table string
+	}{
+		{"INSERT", "confirmations"},
+		{"DELETE", "identity_sessions"},
+		{"UPDATE", "identity_attempts"},
+	} {
+		if _, err := pool.Exec(ctx, "REVOKE "+revoke.priv+" ON "+revoke.table+" FROM "+role); err != nil {
+			t.Fatal(err)
+		}
+		if ready(ctx, rolePool) {
+			t.Fatalf("ready returned true after revoking %s on %s", revoke.priv, revoke.table)
+		}
+		if _, err := pool.Exec(ctx, "GRANT "+revoke.priv+" ON "+revoke.table+" TO "+role); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -111,7 +129,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 		origin = "https://app.example.com"
 		scope  = "invitations.write"
 	)
-	setupServer := func(t *testing.T, accounts browser.Accounts) (http.Handler, *identitytest.Provider, func(string)) {
+	setupServer := func(t *testing.T, accounts browser.Accounts, handlerTracer pgx.QueryTracer) (http.Handler, *identitytest.Provider, *pgxpool.Pool) {
 		t.Helper()
 		pool := identitytest.Pool(t)
 		const auth = "../../../../internal/platform/identity/browser/"
@@ -134,12 +152,15 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 		}
 		c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxBytes: 65536, MaxConcurrent: 8}
 		var server *rest.Server
-		if accounts == nil {
+		if accounts == nil && handlerTracer == nil {
 			server, err = New(c, cfg, trust, pool)
 			if err != nil {
 				t.Fatal(err)
 			}
 		} else {
+			if accounts == nil {
+				accounts = employees(pool)
+			}
 			authSrv, err := browser.New(cfg, trust, pool, accounts)
 			if err != nil {
 				t.Fatal(err)
@@ -151,19 +172,23 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 				t.Fatal(err)
 			}
 			authSrv.Register(server)
-			handler.RegisterHandlers(server, &svc.ServiceContext{Pool: pool, MaxBytes: c.MaxBytes})
+			handlerPool := pool
+			if handlerTracer != nil {
+				hCfg := pool.Config().Copy()
+				hCfg.ConnConfig.Tracer = handlerTracer
+				handlerPool, err = pgxpool.NewWithConfig(t.Context(), hCfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(handlerPool.Close)
+			}
+			handler.RegisterHandlers(server, &svc.ServiceContext{Pool: handlerPool, MaxBytes: c.MaxBytes})
 		}
 		router, err := rest.NewServerless(server)
 		if err != nil {
 			t.Fatal(err)
 		}
-		exec := func(sql string) {
-			t.Helper()
-			if _, err := pool.Exec(t.Context(), sql); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return http.HandlerFunc(router.Serve), idp, exec
+		return http.HandlerFunc(router.Serve), idp, pool
 	}
 	login := func(t *testing.T, api http.Handler, idp *identitytest.Provider) (*http.Cookie, string) {
 		t.Helper()
@@ -208,19 +233,23 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 	}
 
 	t.Run("readiness", func(t *testing.T) {
-		api, _, exec := setupServer(t, nil)
+		api, _, pool := setupServer(t, nil, nil)
 		w := httptest.NewRecorder()
 		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+"/readyz", nil))
 		if w.Code != http.StatusOK {
 			t.Fatalf("readyz returned %d, want 200", w.Code)
 		}
-		exec("ALTER TABLE confirmations RENAME TO confirmations_offline")
+		if _, err := pool.Exec(t.Context(), "ALTER TABLE confirmations RENAME TO confirmations_offline"); err != nil {
+			t.Fatal(err)
+		}
 		w = httptest.NewRecorder()
 		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+"/readyz", nil))
 		if w.Code != http.StatusServiceUnavailable {
 			t.Fatalf("readyz without confirmations returned %d, want 503", w.Code)
 		}
-		exec("ALTER TABLE confirmations_offline RENAME TO confirmations")
+		if _, err := pool.Exec(t.Context(), "ALTER TABLE confirmations_offline RENAME TO confirmations"); err != nil {
+			t.Fatal(err)
+		}
 		w = httptest.NewRecorder()
 		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+"/readyz", nil))
 		if w.Code != http.StatusOK {
@@ -232,7 +261,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 		ghostID := uuid.New()
 		api, idp, _ := setupServer(t, func(context.Context, string, string, bool) (uuid.UUID, error) {
 			return ghostID, nil
-		})
+		}, nil)
 		sess, csrf := login(t, api, idp)
 		r := httptest.NewRequest(http.MethodPost, origin+"/v1/confirm", strings.NewReader(`{"value":5}`))
 		r.Header.Set("Origin", origin)
@@ -254,20 +283,15 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 	})
 
 	t.Run("canceled-context", func(t *testing.T) {
-		id := uuid.New()
-		var cancel context.CancelFunc
-		var armCancel bool
-		api, idp, _ := setupServer(t, func(_ context.Context, _, _ string, login bool) (uuid.UUID, error) {
-			if !login && armCancel && cancel != nil {
-				cancel()
-			}
-			return id, nil
-		})
+		tracer := &cancelOnInsert{}
+		api, idp, pool := setupServer(t, nil, tracer)
+		if _, err := pool.Exec(t.Context(), "INSERT INTO employees(account_id, issuer, subject) VALUES ($1, $2, 'employee')", uuid.New(), idp.Issuer); err != nil {
+			t.Fatal(err)
+		}
 		sess, csrf := login(t, api, idp)
 		ctx, stop := context.WithCancel(t.Context())
 		defer stop()
-		cancel = stop
-		armCancel = true
+		tracer.cancel = stop
 		r := httptest.NewRequestWithContext(ctx, http.MethodPost, origin+"/v1/confirm", strings.NewReader(`{"value":5}`))
 		r.Header.Set("Origin", origin)
 		r.Header.Set("Sec-Fetch-Site", "same-origin")
@@ -276,8 +300,32 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 		r.AddCookie(sess)
 		w := httptest.NewRecorder()
 		api.ServeHTTP(w, r)
-		if w.Code != http.StatusInternalServerError {
-			t.Fatalf("canceled confirm returned %d (%s), want 500", w.Code, w.Body.String())
+		if !tracer.triggered {
+			t.Fatal("ConfirmHandler never reached INSERT INTO confirmations")
+		}
+		var problem struct {
+			Status int    `json:"status"`
+			Code   string `json:"code"`
+		}
+		if w.Code != http.StatusInternalServerError ||
+			json.Unmarshal(w.Body.Bytes(), &problem) != nil ||
+			problem.Status != http.StatusInternalServerError || problem.Code == "dependency_unavailable" {
+			t.Fatalf("canceled confirm returned %d (%s), want 500 without dependency_unavailable", w.Code, w.Body.String())
 		}
 	})
 }
+
+type cancelOnInsert struct {
+	cancel    context.CancelFunc
+	triggered bool
+}
+
+func (c *cancelOnInsert) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if c.cancel != nil && strings.Contains(data.SQL, "INSERT INTO confirmations") {
+		c.triggered = true
+		c.cancel()
+	}
+	return ctx
+}
+
+func (*cancelOnInsert) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}

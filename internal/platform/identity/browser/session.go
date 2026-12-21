@@ -54,7 +54,7 @@ func (s *Server) load(ctx context.Context, cookie string, touch bool) (uuid.UUID
 			SET idle_until=LEAST(absolute_until, clock_timestamp()+$2::interval)
 			WHERE cookie_hash=$1 AND `+activeSession, row.Hash, s.cfg.IdleTTL)
 		if err != nil {
-			return uuid.Nil, identity.Access{}, dbErr(ctx, err)
+			return uuid.Nil, identity.Access{}, dbErr(ctx)
 		}
 		if tag.RowsAffected() == 0 {
 			return uuid.Nil, identity.Access{}, identity.ErrInvalid
