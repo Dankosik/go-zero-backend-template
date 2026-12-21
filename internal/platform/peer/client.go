@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"net/netip"
 	"time"
 
 	"example.com/backend/internal/platform/local"
@@ -29,7 +30,7 @@ func ConnectTLS(c local.Server, p local.Peer, files TLS, serverName string) (*gr
 	if err != nil {
 		return nil, err
 	}
-	return connect(c, p, zrpc.WithTransportCredentials(creds))
+	return connect(c, p, zrpc.WithTransportCredentials(creds), zrpc.WithDialOption(grpc.WithAuthority(serverName)))
 }
 
 func connect(c local.Server, p local.Peer, opts ...zrpc.ClientOption) (*grpc.ClientConn, error) {
@@ -43,12 +44,17 @@ func connect(c local.Server, p local.Peer, opts ...zrpc.ClientOption) (*grpc.Cli
 		)),
 		zrpc.WithUnaryClientInterceptor(callBudget(time.Duration(p.TimeoutMillis)*time.Millisecond)),
 	)
-	client, err := zrpc.NewClient(zrpc.RpcClientConf{
-		Endpoints:    []string{p.Target},
+	conf := zrpc.RpcClientConf{
 		BalancerName: grpc.PickFirstBalancerName,
 		NonBlock:     true,
 		Middlewares:  zrpc.ClientMiddlewaresConf{Trace: true, Prometheus: true},
-	}, opts...)
+	}
+	if _, err := netip.ParseAddrPort(p.Target); err == nil {
+		conf.Endpoints = []string{p.Target}
+	} else {
+		conf.Target = "dns:///" + p.Target
+	}
+	client, err := zrpc.NewClient(conf, opts...)
 	if err != nil {
 		return nil, errors.New("RPC client initialization failed")
 	}
