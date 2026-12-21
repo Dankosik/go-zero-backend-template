@@ -37,6 +37,8 @@ Judge [reuse in the next service](vision.md#design-for-the-next-service) alongsi
 
 Use existing callers and checks where possible. If only a fixture was exercised, state which parts of adoption or production use remain unverified.
 
+The [source adoption tasks](architecture/adoption/README.md) separate guide changes from the remaining Invitations integration, PostgreSQL research and optional delivery paths. The [checklist](architecture/adoption/tasks.md) identifies the caller and the failure to exercise for each outcome.
+
 ## P0 Repair the first development loop
 
 The [operation test](../services/standalone/internal/handler/operation_test.go), [PR gate tests](../tests/verification/test_pr_gate.py), [worker rehearsal](../tests/adoption/worker_recovery_test.go), [readiness checks](../tests/contract/foundation_test.go) and [Orders replay](../tests/e2e/messaging_test.go) document the local baseline.
