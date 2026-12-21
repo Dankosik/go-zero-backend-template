@@ -685,6 +685,21 @@ class MainGuardBisectAndDeepPlan(unittest.TestCase):
                      "tests/adoption/worker_recovery_test.go", "tests/fixtures/pgtest/cluster.go"):
             self.assertTrue(main_guard.classify_deep([path])["run_messaging"], path)
 
+    def test_deep_plan_selects_data_and_messaging_for_protected_notes(self):
+        for path in (
+            "tests/adoption/testdata/notes/cmd/protected/main.go",
+            "tests/adoption/testdata/notes/cmd/protected/main_test.go",
+            "tests/adoption/testdata/notes/services/notes/migrations/00001_notes.sql",
+            "tests/adoption/testdata/notes/services/notes/verify.sql",
+            "tests/integration/protected_test.go",
+        ):
+            for files in ([path], ["README.md", path], [path, "README.md"]):
+                with self.subTest(files=files):
+                    self.assertEqual(
+                        main_guard.classify_deep(files),
+                        dict(run_data=True, run_messaging=True, run_images_security=False),
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

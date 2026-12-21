@@ -316,12 +316,14 @@ def classify_deep(files):
             "internal/platform/jetstream/", "internal/platform/jobs/", "internal/platform/outbox/",
             "internal/platform/peer/", "internal/platform/testkit/mtls/",
             "internal/platform/identity/", "internal/platform/endpoint/",
-            "tests/messaging/", "tests/e2e/", "tests/resilience/", "tests/compatibility/",
+            "tests/adoption/", "tests/messaging/", "tests/e2e/", "tests/resilience/", "tests/compatibility/",
             "tests/integration/jetstream/", "tests/fixtures/",
             "deploy/nats/", "api/events/",
-        )) or path in {"dev/policy/messaging-tests.txt", "tests/integration/messaging_images_test.go"} or (
-            path.startswith("tests/adoption/") and not path.startswith("tests/adoption/testdata/notes/")
-        ):
+        )) or path in {
+            "dev/policy/messaging-tests.txt",
+            "tests/integration/messaging_images_test.go",
+            "tests/integration/protected_test.go",
+        }:
             run_messaging = True
         if path.startswith(("services/", "internal/", "build/", "deploy/", "dev/tools/")) or path in {
             "dev/security.py", "dev/bindings.py", "dev/policy/exceptions.json",
