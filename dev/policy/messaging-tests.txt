@@ -70,6 +70,7 @@ tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrok
 tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrokerlessExpiryRecovery/panic_redaction
 tests/adoption/testdata/messaging/services/orders/internal/handler TestDraftAccess
 tests/adoption/testdata/messaging/services/orders/internal/handler TestOrdersReplay
+tests/adoption/testdata/messaging/services/orders/internal/handler TestOrdersCatalogDeadline
 tests/adoption/testdata/messaging/services/orders/internal/handler TestOrdersCommitLoss
 tests/adoption/testdata/messaging/services/orders/internal/logic TestCatalogBudget
 tests/adoption/testdata/messaging/services/orders/internal/pressure TestPressureStopsBeforeCommit
@@ -116,6 +117,12 @@ tests/e2e TestPublicationDecisions
 tests/e2e TestPublicationDecisions/orders
 tests/e2e TestPublicationDecisions/projection
 tests/e2e TestOrdersShutdown
+tests/e2e TestOrdersShutdown/invalidProfile
+tests/e2e TestOrdersShutdown/missingPeer
+tests/e2e TestOrdersShutdown/unknownPeer
+tests/e2e TestOrdersShutdown/duplicatePeerCase
+tests/e2e TestOrdersShutdown/duplicateTargetCase
+tests/e2e TestOrdersShutdown/duplicateTimeoutCase
 tests/e2e TestOrdersShutdown/terminated
 tests/e2e TestOrdersShutdown/interrupt
 tests/e2e TestOrdersShutdown/killed
