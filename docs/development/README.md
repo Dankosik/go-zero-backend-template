@@ -98,6 +98,41 @@ Exercise the running product with `Content-Type: application/json; charset=utf-8
 
 The separate `local/recovery` package is for one-shot operations. Leave it out of an HTTP-only copy. When porting a routing change, use `TestAllowUsesCleanedPathAndAllRegisteredMethods` in the web package and repeat the mounted operation test.
 
+### Take the protected operation
+
+The [Invitations contract](../../api/invitations.md) adds a protected POST and a GET by ID. Start in the template with the pinned goctl on PATH and `GOWORK=off`. Run `go test -count=1 ./tests/adoption/invitations/...` to exercise the generated registration, including the 201 response. Run `just generate http` after a contract edit. The [binding test](../../tests/compatibility/test_bindings.py) deletes both outputs, regenerates twice and confirms that a missing handler prevents a build.
+
+To try the same change independently, copy these sources and the license into a fresh module. Keep the synthetic caller and in-memory operation in `_test.go` only. The HTTP example uses the key parser and recognizes the transaction owner's errors. These checks require no database.
+
+```sh
+export GOWORK=off
+product=$(mktemp -d)
+src=tests/adoption/invitations/internal
+dst=services/invitations/internal
+mkdir -p "$product/api/http" "$product/$dst/handler"
+cp LICENSE "$product/"
+cp tests/adoption/invitations.api "$product/api/http/"
+cp -R "$src/svc" "$product/$dst/"
+cp "$src/handler/invitations.go" "$src/handler/operation_test.go" "$product/$dst/handler/"
+for pkg in web local endpoint idempotency postgres; do
+  mkdir -p "$product/internal/platform/$pkg"
+  cp internal/platform/"$pkg"/*.go "$product/internal/platform/$pkg/"
+done
+cd "$product"
+find services internal -name '*.go' -exec perl -pi -e 's!example\.com/backend/tests/adoption/!example.org/team/services/!g; s!example\.com/backend/!example.org/team/!g' {} +
+go mod init example.org/team
+go mod edit -require=github.com/zeromicro/go-zero@v1.11.0 \
+  -require=go.opentelemetry.io/otel@v1.48.0 -require=go.opentelemetry.io/otel/sdk@v1.48.0 \
+  -require=golang.org/x/net@v0.65.0 \
+  -require=github.com/google/uuid@v1.6.0 -require=github.com/jackc/pgx/v5@v5.13.0
+```
+
+Follow [Generate the HTTP bindings](#generate-the-http-bindings) above, substituting `invitations` for `standalone` in that block. Run `go build ./...` and `go test -count=1 ./services/invitations/...` in the product. Confirm that `go.mod` has no local replacements and the generated imports use the new module. Keep the template scripts out of the product.
+
+Try restricting addresses to `@example.test` in the product's email rule. Submit `guest@outside.test` and `alex@example.test` as separate actions. Expect 400 and 201 respectively. Keep the [shared web package](../../internal/platform/web/) and the HTTP input unchanged. Repeat the operation test after regenerating.
+
+For a real application, supply the Auth middleware, current action and object checks, creation and retrieval through [ServiceContext](../../tests/adoption/invitations/internal/svc/servicecontext.go). Before calling `handler.RegisterHandlers`, set `ServiceContext.MaxBytes` from the same validated configuration passed to the web constructor. Pass `server.Routes` to the generated registration and start the listener with `server.Serve`. Creation uses the smaller of this limit and 4,096 bytes. Authorize before decoding and before exposing stored fields. Preserve an uncertain commit ahead of a coincident timeout. Verify [durable replay](../../internal/platform/idempotency/README.md#wire-a-protected-write) under contention and across instances before promising retries.
+
 ## Work in this checkout
 
 Standalone and [Quotes with Rates](../../README.md#call-a-peer) use committed bindings and need no running infrastructure. Run `just --list` for the available recipes.

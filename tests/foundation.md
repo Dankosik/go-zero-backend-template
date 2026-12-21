@@ -6,6 +6,7 @@ Use Go 1.27.5 from the repository root. The committed bindings are sufficient fo
 
 ```sh
 go test -count=1 ./services/standalone/internal/handler
+go test -race -count=1 ./internal/platform/web ./tests/adoption/invitations/...
 go test -count=1 -tags foundation ./tests/contract
 GOFLAGS=-race go test -count=1 -tags foundation ./tests/contract
 ```
@@ -17,6 +18,8 @@ The last command instruments the test and the binaries it builds. With [mise and
 | Case | Intervention and decisive observations |
 | --- | --- |
 | [Standalone handler](../services/standalone/internal/handler/operation_test.go) | Send 5 to `POST /v1/double` and expect 10. Change the multiplier to 3 in a [disposable copy](../docs/development/README.md#use-a-pattern-in-a-product). The same assertion must fail on 15. |
+| [HTTP deadlines and responses](../internal/platform/web/server_test.go) | Delay the headers, then send the body separately while access checks run. A complete upload reaches the operation once. Withhold the final byte and check for 408 with zero operations. Reset the socket during a large reply and inspect the single completion and recorded span. |
+| [Invitations](adoption/invitations/internal/handler/operation_test.go) | Exercise generated Auth registration, creation, retrieval, denial before decoding, replay and revocation. Verify response fields and counts of business calls and effects separately. The test model covers the [HTTP contract](../api/invitations.md). A product must verify its issuer, permissions, transaction and concurrent recovery independently. |
 | [Quotes and Rates](contract/foundation_test.go) | Start Quotes before Rates. Quotes stays live, returns 503 for readiness and fails a paid request within a second. A free quote succeeds. Standalone stays ready and returns 10. Start Rates, stop it and restore it at the same address. Paid requests recover twice on the original Quotes process. |
 | [Controlled RPC](contract/peer_test.go) | Hold a paid request at Rates. Verify the deadline, overload rejection and cancellation of the RPC when the caller disconnects. In a separate request, send SIGTERM to Quotes, wait until the listener closes and release the reply. The original caller gets the full quote and the process must exit cleanly. |
 | [Protected HTTP](contract/protected_test.go) | Check authentication without a separate readiness probe, including rejection, unavailable trust and internal errors. Exercise unknown paths and unsupported methods with and without credentials, then exhaust the shared admission limit. Check the Bearer challenge, `Allow` only on 405, the route span on a denial and one completion per request. |
@@ -64,6 +67,12 @@ Go 1.27.5 on macOS arm64, Docker Engine 29.8.2 through OrbStack. The planning ba
 | Inline service YAML in the image test | `1c083d03e8c455bf66a2f06c6f604e77ccfaa818ed85c60feeed8b2ab7de921e` |
 
 The fixture has a local smoke result only. It has no S12 release index, distribution package or deployment approval. The default services remain anonymous. Native Linux host behavior, production DNS, certificate authority and identity provider, RPC bind redaction, sustained capacity and the [Invitations rollout](../docs/roadmap.md#p1-create-a-protected-resource) remain open.
+
+## Verify a browser integration
+
+Use the [independent copy](../docs/development/README.md#take-the-protected-operation) with a test-only identity. Serve a page and both API paths on one loopback origin. Check that JavaScript reads 201 and the relative `Location`, then gets 200 with the same ID and email. Omit the token and parse the 401 problem and Bearer challenge.
+
+Hold the first 201 before it reaches the page. Cancel the fetch, resubmit the same input and key and compare both creation results and the number of records. For a separate action hide `Location` from the script and confirm that it opens the ID path with one GET and no extra POST. This checks client recovery against a model. Only a separate-origin deployment requires the [CORS checks](../api/invitations.md#browser-placement).
 
 ## Evidence from 16 December 2026
 

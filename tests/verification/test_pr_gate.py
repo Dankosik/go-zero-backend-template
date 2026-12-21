@@ -197,6 +197,9 @@ class ComposableSelection(unittest.TestCase):
             "buf.gen.yaml", "buf.yaml", "internal/gen/ratesv1/rates.pb.go",
             "tests/adoption/testdata/messaging/api/events/orders/v1/order.proto",
             "tests/adoption/testdata/messaging/internal/gen/ordersv1/order.pb.go",
+            "tests/adoption/invitations.api",
+            "tests/adoption/invitations/internal/handler/routes.go",
+            "tests/adoption/invitations/internal/types/types.go",
             "services/standalone/internal/handler/routes.go",
             "services/quotes/internal/types/types.go", "services/rates/internal/server/ratesserver.go",
         ):

@@ -27,6 +27,7 @@ internal/platform/outbox/relay TestIncompleteRelayRefusedBeforeStartup
 internal/platform/web TestRecordedSpansExcludeUntrustedRequestData
 tests/adoption TestWorkerRecovery
 tests/adoption/testdata/notes/cmd/protected TestStartupReleasesSession
+tests/adoption/invitations/internal/handler TestRecoverWithoutResponseBody
 tests/adoption/testdata/messaging/internal/drafted TestOrderDrafted
 tests/adoption/testdata/messaging/internal/drafted TestRetainedOrders
 tests/adoption/testdata/messaging/services/audit/cmd/audit-redrive TestRedriveInterruption

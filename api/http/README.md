@@ -2,6 +2,8 @@
 
 [Contract map](../README.md) · [Reference Orders](../../services/orders/README.md)
 
+For a protected create and read, start with the [Invitations client contract](../invitations.md). Its [goctl input](../../tests/adoption/invitations.api) lives beside the adoption example. Files in this directory belong to deployable services.
+
 Use goctl API definitions for routes and wire types. Record authorization, body limits, media types, required fields, success and failure status codes, replay behavior and cancellation separately where the specification cannot express them. Derive and validate OpenAPI 3.0.3 from goctl Swagger output and these semantic additions. Check compatibility with oasdiff and mounted behavior under [ADR 004](../../docs/decisions/004-contracts.md).
 
 Require service title and version. Exclude goctl's volatile `x-date` during conversion. Validate the output and compare two independent renders. See the [generation probe](../../docs/technology.md#disposable-probes).

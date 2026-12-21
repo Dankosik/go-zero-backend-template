@@ -168,7 +168,8 @@ def classify_changes(entries):
             check_tools
             or path.startswith(("api/", "internal/gen/", "tests/compatibility/",
                                 "tests/adoption/testdata/messaging/api/", "tests/adoption/testdata/messaging/internal/gen/"))
-            or re.fullmatch(r"services/[^/]+/internal/(?:handler/routes\.go|types/types\.go|server/.+\.go)", path)
+            or re.fullmatch(r"tests/adoption/[^/]+\.api", path)
+            or re.fullmatch(r"(?:services|tests/adoption)/[^/]+/internal/(?:handler/routes\.go|types/types\.go|server/.+\.go)", path)
             or re.fullmatch(r"services/[^/]+/cmd/[^/]+/[^/]+\.go", path)
             or re.fullmatch(r"buf(?:\.[\w.-]+)?\.yaml", path)
         ):

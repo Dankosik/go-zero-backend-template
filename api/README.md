@@ -18,7 +18,7 @@ Use the [pinned tools](../dev/README.md) at the repository root. Run `just tools
 
 | Command | Source | Outputs |
 | --- | --- | --- |
-| `just generate http` | [Standalone](http/standalone.api) and [Quotes](http/quotes.api) | goctl writes each service's `internal/handler/routes.go` and `internal/types/types.go`. |
+| `just generate http` | [Standalone](http/standalone.api), [Quotes](http/quotes.api) and the [Invitations example](../tests/adoption/invitations.api) | goctl writes `internal/handler/routes.go` and `internal/types/types.go` under each destination. |
 | `just generate rpc` | [Rates](proto/rates/v1/rates.proto) and the [Catalog fixture](../tests/adoption/testdata/messaging/api/proto/catalog/v1/catalog.proto) | goctl and protoc produce Rates server dispatch. [Buf](../buf.gen.yaml) writes Go messages and gRPC bindings in each tree's `internal/gen`. |
 | `just generate events` | [OrderDrafted](../tests/adoption/testdata/messaging/api/events/orders/events/v1/order_drafted.proto) | [Buf](../buf.events.yaml) runs only protoc-gen-go and writes the producer's versioned event binding inside the fixture. |
 

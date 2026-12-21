@@ -22,7 +22,7 @@ Run `just generate` for all contracts. To narrow a change, select one surface. [
 
 | Command | Tools | Source and output |
 | --- | --- | --- |
-| `just generate http` | `just tools --api` installs goctl | [HTTP](../api/http) → Standalone and Quotes route registration and request/response types |
+| `just generate http` | `just tools --api` installs goctl | Route registration and request/response types for [Standalone and Quotes](../api/http) and the [Invitations example](../tests/adoption/invitations.api) |
 | `just generate rpc` | goctl, protoc, Buf and both Go plugins | Rates server dispatch from goctl. [Buf](../buf.gen.yaml) owns shared Go messages and gRPC bindings for Rates and the Catalog fixture. |
 | `just generate events` | Buf and protoc-gen-go | [Event configuration](../buf.events.yaml) maps the [Orders event](../tests/adoption/testdata/messaging/api/events) to its typed Go package. |
 

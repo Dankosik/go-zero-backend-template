@@ -20,7 +20,7 @@
 * [Foundation](../tests/foundation.md) and [repository checks](../tests/repository.md) exercise HTTP, unary zrpc, [contract bindings](../dev/README.md), image probes and the [backend handoff](operations/release.md).
 * [Data checks](../tests/data.md#services-and-dependencies) cover disposable PostgreSQL, concurrent edits, schema changes and optional cache behavior.
 * [Messaging](architecture/messaging/qualification.md) includes local jobs, publication, redelivery and recovery exercises. Service owners supply [business decisions, registrations and grants](architecture/messaging/product.md). [Promotion remains on hold](../tests/messaging-release.md).
-* [Identity](../internal/platform/identity/README.md) and [mail delivery](../services/notifications/README.md) describe design work. The P1 and P2 scenarios below are targets.
+* The [Invitations HTTP example](../api/invitations.md) mounts a protected create and read with [test-only access and replay decisions](../tests/adoption/invitations/internal/handler/operation_test.go). [Identity](../internal/platform/identity/README.md), durable Invitations writes and [mail delivery](../services/notifications/README.md) remain open.
 
 Evidence applies to the revision and environment tested. Local checks, hosted CI and a verified deployment have different scopes.
 
@@ -82,7 +82,7 @@ The [original checklist](https://github.com/Dankosik/go-zero-backend-template/bl
 
 ## P1 Create a protected resource
 
-Use **Invitations** as a small example of a protected write and read. The product owns account models, membership, invitation validity and business permissions.
+Use [Invitations](../api/invitations.md) as a small example of a protected write and read. The product owns account models, membership, invitation validity and business permissions.
 
 P1.1 has a [locally exercised runtime](../tests/foundation.md#protected-runtime) and [operating contract](operations/README.md#protected-service-runtime). The protected fixture uses disposable credentials and the existing Notes schema. Continue with HTTP and sign-in contracts alongside product data work. P1.7 needs the transaction boundary, transport contract and access policy.
 
