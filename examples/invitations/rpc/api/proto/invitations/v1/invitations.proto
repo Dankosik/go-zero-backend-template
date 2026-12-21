@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package invitations.v1;
+
+option go_package = "example.com/backend/examples/invitations/rpc/gen/invitationsv1";
+
+service InvitationsService {
+  rpc CreateInvitation(CreateInvitationRequest) returns (CreateInvitationResponse);
+}
+
+message CreateInvitationRequest {
+  optional string idempotency_key = 1;
+  optional string email = 2;
+}
+
+message CreateInvitationResponse {
+  optional string id = 1;
+}

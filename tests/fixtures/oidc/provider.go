@@ -47,7 +47,18 @@ type Provider struct {
 	failHandshake        func()
 	codes, refreshTokens map[string]grant
 	refresh, revoke      http.HandlerFunc
+	exchangeHandler      http.HandlerFunc
+	exchangeClients      map[string]exchangeClient
+	revokedSIDs          map[string]bool
+	disabledSubjects     map[string]bool
+	tokenExchanges       atomic.Int32
 	latest               Tokens
+}
+
+type exchangeClient struct {
+	secret           string
+	allowedAudiences map[string]bool
+	ttl              time.Duration
 }
 
 type grant struct {
@@ -68,7 +79,9 @@ func New(t testing.TB, clientID, audience, scope string) *Provider {
 	p := &Provider{
 		client: clientID, audience: audience, scope: scope,
 		codes: make(map[string]grant), refreshTokens: make(map[string]grant),
-		Roots: x509.NewCertPool(),
+		exchangeClients: make(map[string]exchangeClient), revokedSIDs: make(map[string]bool),
+		disabledSubjects: make(map[string]bool),
+		Roots:            x509.NewCertPool(),
 	}
 	p.RetireSigningKey(t)
 	p.clock.Store(time.Now().UnixNano())
@@ -125,6 +138,42 @@ func (p *Provider) Down(down bool)                 { p.down.Store(down) }
 func (p *Provider) Exchanges() int                 { return int(p.exchanges.Load()) }
 func (p *Provider) Refreshes() int                 { return int(p.refreshes.Load()) }
 func (p *Provider) Revocations() int               { return int(p.revocations.Load()) }
+func (p *Provider) TokenExchanges() int            { return int(p.tokenExchanges.Load()) }
+
+func (p *Provider) EnableTokenExchange(clientID, secret string, ttl time.Duration, audiences ...string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	allowed := make(map[string]bool, len(audiences))
+	for _, aud := range audiences {
+		allowed[aud] = true
+	}
+	if ttl <= 0 {
+		ttl = 30 * time.Second
+	}
+	p.exchangeClients[clientID] = exchangeClient{secret: secret, allowedAudiences: allowed, ttl: ttl}
+}
+
+func (p *Provider) ExchangeHandler(handler http.HandlerFunc) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.exchangeHandler = handler
+}
+
+func (p *Provider) RevokeSession(sid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.revokedSIDs[sid] = true
+}
+
+func (p *Provider) DisableSubject(subject string, disabled bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if disabled {
+		p.disabledSubjects[subject] = true
+	} else {
+		delete(p.disabledSubjects, subject)
+	}
+}
 
 func (p *Provider) Refresh(handler http.HandlerFunc) {
 	p.mu.Lock()
@@ -216,6 +265,18 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != "POST" || r.ParseForm() != nil {
 		w.WriteHeader(400)
+		return
+	}
+	if r.URL.Path == endpoint+"/token" && r.PostForm.Get("grant_type") == "urn:ietf:params:oauth:grant-type:token-exchange" {
+		p.tokenExchanges.Add(1)
+		p.mu.Lock()
+		handler := p.exchangeHandler
+		p.mu.Unlock()
+		if handler != nil {
+			handler(w, r)
+			return
+		}
+		p.serveTokenExchange(w, r)
 		return
 	}
 	refresh := r.URL.Path == endpoint+"/token" && r.PostForm.Get("grant_type") == "refresh_token"
@@ -322,4 +383,107 @@ func (p *Provider) sign(typ string, overrides map[string]any) string {
 		panic(err)
 	}
 	return raw
+}
+
+func (p *Provider) serveTokenExchange(w http.ResponseWriter, r *http.Request) {
+	user, pass, ok := r.BasicAuth()
+	if ok {
+		if u, err := url.QueryUnescape(user); err == nil {
+			user = u
+		}
+		if s, err := url.QueryUnescape(pass); err == nil {
+			pass = s
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	client, registered := p.exchangeClients[user]
+	if !ok || !registered || pass != client.secret {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"unauthorized_client"}`))
+		return
+	}
+	if r.PostForm.Get("subject_token_type") != "urn:ietf:params:oauth:token-type:access_token" {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_request","error_description":"Invalid token"}`))
+		return
+	}
+	if reqType := r.PostForm.Get("requested_token_type"); reqType != "" && reqType != "urn:ietf:params:oauth:token-type:access_token" {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_request"}`))
+		return
+	}
+	raw := r.PostForm.Get("subject_token")
+	key := p.key.Load()
+	claims := jwt.MapClaims{}
+	parser := jwt.NewParser(jwt.WithValidMethods([]string{"RS256"}), jwt.WithoutClaimsValidation())
+	tok, err := parser.ParseWithClaims(raw, claims, func(token *jwt.Token) (any, error) {
+		if token.Header["typ"] != "at+jwt" {
+			return nil, errors.New("wrong typ")
+		}
+		return &key.private.PublicKey, nil
+	})
+	if err != nil || !tok.Valid || claims["iss"] != p.Issuer {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_request","error_description":"Invalid token"}`))
+		return
+	}
+	now := p.Now()
+	exp, expErr := claims.GetExpirationTime()
+	if expErr != nil || exp == nil || !now.Before(exp.Time) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_request","error_description":"Invalid token"}`))
+		return
+	}
+	sub, _ := claims["sub"].(string)
+	sid, _ := claims["sid"].(string)
+	if sub == "" || p.disabledSubjects[sub] || (sid != "" && p.revokedSIDs[sid]) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_request","error_description":"Invalid token"}`))
+		return
+	}
+	auds, _ := claims.GetAudience()
+	azp, _ := claims["azp"].(string)
+	inAudience := azp == user
+	for _, a := range auds {
+		if a == user {
+			inAudience = true
+			break
+		}
+	}
+	if !inAudience {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":"access_denied","error_description":"Client is not within the token audience"}`))
+		return
+	}
+	targetAud := r.PostForm.Get("audience")
+	if !client.allowedAudiences[targetAud] {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_request","error_description":"Requested audience not available"}`))
+		return
+	}
+	exExp := now.Add(client.ttl)
+	if exExp.After(exp.Time) {
+		exExp = exp.Time
+	}
+	outClaims := map[string]any{
+		"aud":       targetAud,
+		"client_id": user,
+		"azp":       user,
+		"sub":       sub,
+		"scope":     r.PostForm.Get("scope"),
+		"iat":       now.Unix(),
+		"exp":       exExp.Unix(),
+	}
+	if sid == "" {
+		outClaims["sid"] = nil
+	} else {
+		outClaims["sid"] = sid
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"access_token":      p.sign("at+jwt", outClaims),
+		"token_type":        "Bearer",
+		"issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+		"expires_in":        max(1, int(exExp.Sub(now).Seconds())),
+	})
 }

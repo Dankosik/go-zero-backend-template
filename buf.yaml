@@ -3,6 +3,7 @@ modules:
   - path: examples/rpc/api/proto
   - path: examples/messaging/api/events
   - path: examples/invitations/events/api/events
+  - path: examples/invitations/rpc/api/proto
 lint:
   use:
     - STANDARD

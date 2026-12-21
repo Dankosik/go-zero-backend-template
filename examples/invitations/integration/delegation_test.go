@@ -1,0 +1,523 @@
+//go:build integration
+
+package integration_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"example.com/backend/examples/invitations/internal/svc"
+	"example.com/backend/examples/invitations/internal/types"
+	invitationsrpc "example.com/backend/examples/invitations/rpc"
+	"example.com/backend/examples/invitations/rpc/gen/invitationsv1"
+	"example.com/backend/internal/platform/delegation"
+	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/web"
+	"example.com/backend/tests/fixtures/mtls"
+	"example.com/backend/tests/fixtures/oidc"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	health "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+)
+
+const portalExchangeSecret = "portal-secret-canary"
+
+type childProc struct {
+	cmd  *exec.Cmd
+	logs bytes.Buffer
+}
+
+func (p *childProc) stop(t *testing.T) string {
+	t.Helper()
+	if p.cmd == nil || p.cmd.Process == nil {
+		return p.logs.String()
+	}
+	_ = p.cmd.Process.Signal(syscall.SIGTERM)
+	guard := time.AfterFunc(6*time.Second, func() { _ = p.cmd.Process.Kill() })
+	defer guard.Stop()
+	err := p.cmd.Wait()
+	p.cmd = nil
+	if err != nil {
+		t.Fatalf("child process exited with error: %v\n%s", err, p.logs.String())
+	}
+	return p.logs.String()
+}
+
+func freeAddress(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	check(t, err)
+	addr := l.Addr().String()
+	_ = l.Close()
+	return addr
+}
+
+func loadTrustFromFile(t *testing.T, issuerURL, caFile string) *identity.Trust {
+	t.Helper()
+	caPEM, err := os.ReadFile(caFile)
+	check(t, err)
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		t.Fatal("invalid OIDC CA")
+	}
+	trust, err := identity.NewTrust(identity.Config{
+		Issuer: issuerURL, Roots: roots,
+		RefreshInterval: 100 * time.Millisecond, MaxAge: 500 * time.Millisecond,
+		Timeout: time.Second, MaxBytes: 64 << 10,
+	})
+	check(t, err)
+	return trust
+}
+
+func serveInvitationsRPCChild(t *testing.T) {
+	t.Helper()
+	dir := os.Getenv("TEST_DELEG_DIR")
+	dbJSON, err := os.ReadFile(os.Getenv("TEST_DELEG_DB"))
+	check(t, err)
+	var dbCfg postgres.Config
+	check(t, json.Unmarshal(dbJSON, &dbCfg))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	pool, err := postgres.NewPool(ctx, "invitations", dbCfg)
+	check(t, err)
+	defer pool.Close()
+
+	trust := loadTrustFromFile(t, os.Getenv("TEST_DELEG_ISSUER"), filepath.Join(dir, "oidc-ca.pem"))
+	defer trust.Close()
+
+	inv := svc.Invitations{DB: pool}
+	if armURL := os.Getenv("TEST_DELEG_ARM_URL"); armURL != "" {
+		inv.AfterCreate = func(ctx context.Context, _ pgx.Tx, _ string) error {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, armURL, nil)
+			if err != nil {
+				return err
+			}
+			resp, err := (&http.Client{Timeout: time.Second}).Do(req)
+			if err != nil {
+				return err
+			}
+			_ = resp.Body.Close()
+			return nil
+		}
+	}
+
+	server, err := invitationsrpc.NewServer(ctx, invitationsrpc.ServerConfig{
+		Server: local.Server{
+			ListenOn: os.Getenv("TEST_DELEG_LISTEN"), TimeoutMillis: 2500,
+			MaxBytes: 4096, MaxConcurrent: 8, ShutdownWaitMillis: 5000,
+		},
+		TLS: peer.TLS{
+			CAFile:   filepath.Join(dir, "ca.pem"),
+			CertFile: filepath.Join(dir, "server.pem"),
+			KeyFile:  filepath.Join(dir, "server.key"),
+		},
+		TeamID:   os.Getenv("TEST_DELEG_TEAM"),
+		Audience: "invitations-rpc",
+		Peers: map[string]delegation.PeerPolicy{
+			"portal.test": {
+				ClientID: "portal-api",
+				Methods: map[string]delegation.Grant{
+					health.Health_Check_FullMethodName:                               delegation.ServiceOnly,
+					invitationsv1.InvitationsService_CreateInvitation_FullMethodName: delegation.RequiresUser,
+				},
+			},
+			"other.test": {
+				ClientID: "other-api",
+				Methods: map[string]delegation.Grant{
+					invitationsv1.InvitationsService_CreateInvitation_FullMethodName: delegation.RequiresUser,
+				},
+			},
+			"probe.test": {
+				Methods: map[string]delegation.Grant{
+					health.Health_Check_FullMethodName: delegation.ServiceOnly,
+				},
+			},
+		},
+	}, trust, inv)
+	check(t, err)
+	defer server.Stop()
+	server.Start()
+}
+
+func servePortalChild(t *testing.T) {
+	t.Helper()
+	dir := os.Getenv("TEST_DELEG_DIR")
+	trust := loadTrustFromFile(t, os.Getenv("TEST_DELEG_ISSUER"), filepath.Join(dir, "oidc-ca.pem"))
+	defer trust.Close()
+
+	srvCfg := local.Server{
+		ListenOn: os.Getenv("TEST_DELEG_LISTEN"), TimeoutMillis: 3000,
+		MaxBytes: 4096, MaxConcurrent: 8, ShutdownWaitMillis: 6000,
+	}
+	conn, err := peer.ConnectTLS(srvCfg, local.Peer{Target: os.Getenv("TEST_DELEG_TARGET"), TimeoutMillis: 2000}, peer.TLS{
+		CAFile:   filepath.Join(dir, "ca.pem"),
+		CertFile: filepath.Join(dir, "portal.test.pem"),
+		KeyFile:  filepath.Join(dir, "portal.test.key"),
+	}, "server.test")
+	check(t, err)
+	defer conn.Close()
+
+	ex, err := delegation.NewExchanger(trust, delegation.ExchangerConfig{
+		ClientID: "portal-api", ClientSecret: portalExchangeSecret, Timeout: 800 * time.Millisecond, MaxBytes: 64 << 10,
+		Targets: map[string]delegation.Target{"invitations": {Audience: "invitations-rpc"}},
+	})
+	check(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	server, err := invitationsrpc.MountPortal(ctx, invitationsrpc.PortalConfig{
+		Server:     srvCfg,
+		TLS:        web.TLS{CertFile: filepath.Join(dir, "server.pem"), KeyFile: filepath.Join(dir, "server.key")},
+		Profile:    identity.Profile{ClientID: "frontend-web", Audience: "portal-api"},
+		TargetName: "invitations",
+		Ready:      func(ctx context.Context) bool { return peer.Ready(ctx, conn) },
+	}, trust, ex, invitationsv1.NewInvitationsServiceClient(conn))
+	check(t, err)
+	defer server.Routes.Stop()
+	check(t, server.Serve(t.Context()))
+}
+
+func TestInvitationsDelegation(t *testing.T) {
+	switch os.Getenv("TEST_DELEG_ROLE") {
+	case "invitations":
+		serveInvitationsRPCChild(t)
+		return
+	case "portal":
+		servePortalChild(t)
+		return
+	}
+
+	site := newSite(t)
+	site.issuer = identitytest.New(t, "frontend-web", "portal-api", "invitations.get invitations.create")
+	site.issuer.EnableTokenExchange("portal-api", portalExchangeSecret, 90*time.Second, "invitations-rpc")
+	site.exec(t, "DELETE FROM app.invitation_accounts")
+	site.exec(t, "INSERT INTO app.invitation_accounts VALUES ($1,'admin',$2)", site.issuer.Issuer, site.account)
+
+	dir := t.TempDir()
+	check(t, mtls.Write(dir, "portal.test", "probe.test", "other.test", "stranger.test"))
+	check(t, os.WriteFile(filepath.Join(dir, "oidc-ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: site.issuer.Certificate().Raw}), 0600))
+
+	writeDB := func(name string, cfg postgres.Config) string {
+		path := filepath.Join(dir, name)
+		data, err := json.Marshal(cfg)
+		check(t, err)
+		check(t, os.WriteFile(path, data, 0600))
+		return path
+	}
+
+	gate := site.Cluster.Gate(t, "invitations_app")
+	defer gate.Drop()
+	var armGate func()
+	armSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if armGate != nil {
+			armGate()
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer armSrv.Close()
+
+	db1 := writeDB("db1.json", gate.Config)
+	db2 := writeDB("db2.json", site.Cluster.Config("invitations_app"))
+
+	startChild := func(env ...string) *childProc {
+		p := &childProc{cmd: exec.Command(os.Args[0], "-test.run=^TestInvitationsDelegation$")}
+		p.cmd.Env = append(os.Environ(), env...)
+		p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
+		check(t, p.cmd.Start())
+		t.Cleanup(func() {
+			if p.cmd != nil {
+				p.stop(t)
+			}
+		})
+		return p
+	}
+
+	rpc1Addr := freeAddress(t)
+	inv1 := startChild(
+		"TEST_DELEG_ROLE=invitations",
+		"TEST_DELEG_LISTEN="+rpc1Addr,
+		"TEST_DELEG_DIR="+dir,
+		"TEST_DELEG_DB="+db1,
+		"TEST_DELEG_ISSUER="+site.issuer.Issuer,
+		"TEST_DELEG_TEAM="+site.team,
+		"TEST_DELEG_ARM_URL="+armSrv.URL,
+	)
+
+	portal1Addr := freeAddress(t)
+	portal1 := startChild(
+		"TEST_DELEG_ROLE=portal",
+		"TEST_DELEG_LISTEN="+portal1Addr,
+		"TEST_DELEG_TARGET="+rpc1Addr,
+		"TEST_DELEG_DIR="+dir,
+		"TEST_DELEG_ISSUER="+site.issuer.Issuer,
+	)
+
+	caPEM, err := os.ReadFile(filepath.Join(dir, "ca.pem"))
+	check(t, err)
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		t.Fatal("invalid test CA")
+	}
+	httpsClient := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "server.test", MinVersion: tls.VersionTLS13}},
+	}
+	defer httpsClient.CloseIdleConnections()
+
+	waitPortal := func(addr string) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			resp, err := httpsClient.Get("https://" + addr + "/readyz")
+			if err == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					return
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("portal %s did not become ready", addr)
+	}
+	waitPortal(portal1Addr)
+
+	dialRPC := func(addr, role string) *grpc.ClientConn {
+		t.Helper()
+		c := local.Server{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 6000}
+		files := peer.TLS{CAFile: filepath.Join(dir, "ca.pem"), CertFile: filepath.Join(dir, role+".pem"), KeyFile: filepath.Join(dir, role+".key")}
+		conn, err := peer.ConnectTLS(c, local.Peer{Target: addr, TimeoutMillis: 2000}, files, "server.test")
+		check(t, err)
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+
+	portalPost := func(addr, token, opKey, body string) (int, http.Header, []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+addr+"/v1/invitations", strings.NewReader(body))
+		check(t, err)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", opKey)
+		resp, err := httpsClient.Do(req)
+		check(t, err)
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		check(t, err)
+		return resp.StatusCode, resp.Header, raw
+	}
+
+	checkProblem := func(status int, h http.Header, body []byte, wantStatus int, wantCode string, hidden ...string) {
+		t.Helper()
+		var p struct {
+			Status int
+			Code   string
+		}
+		if status != wantStatus || json.Unmarshal(body, &p) != nil || p.Status != wantStatus || p.Code != wantCode ||
+			h.Get("Cache-Control") != "no-store" || h.Get("Content-Type") != "application/problem+json" || h.Get("Location") != "" {
+			t.Fatalf("got HTTP %d %s (loc=%q), want %d %s", status, string(body), h.Get("Location"), wantStatus, wantCode)
+		}
+		for _, secret := range hidden {
+			if secret != "" && (strings.Contains(string(body), secret) || strings.Contains(h.Get("Location"), secret)) {
+				t.Fatalf("response exposed %q", secret)
+			}
+		}
+	}
+
+	userToken := site.issuer.Access(t, "admin", "sess-1", "portal-api")
+
+	t.Run("S02_ServiceOnlyAndRefusals", func(t *testing.T) {
+		probeConn := dialRPC(rpc1Addr, "probe.test")
+		if resp, err := health.NewHealthClient(probeConn).Check(t.Context(), &health.HealthCheckRequest{}); err != nil || resp.GetStatus() != health.HealthCheckResponse_SERVING {
+			t.Fatalf("S02 ServiceOnly health failed: %v, %v", resp, err)
+		}
+		validExchanged := site.issuer.SignAccess(t, map[string]any{
+			"sub": "admin", "sid": "sess-1", "aud": "invitations-rpc",
+			"client_id": "portal-api", "azp": "portal-api", "scope": "invitations.get invitations.create",
+		})
+		delegCtx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+validExchanged))
+		if _, err := health.NewHealthClient(dialRPC(rpc1Addr, "portal.test")).Check(delegCtx, &health.HealthCheckRequest{}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("ServiceOnly health accepted delegated token: %v", err)
+		}
+		rpcReq := &invitationsv1.CreateInvitationRequest{IdempotencyKey: new(uuid.NewString()), Email: new(email)}
+		if _, err := invitationsv1.NewInvitationsServiceClient(dialRPC(rpc1Addr, "portal.test")).CreateInvitation(t.Context(), rpcReq); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("RequiresUser without token returned %v, want PermissionDenied", err)
+		}
+		if _, err := invitationsv1.NewInvitationsServiceClient(probeConn).CreateInvitation(delegCtx, rpcReq); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("probe without grant returned %v, want PermissionDenied", err)
+		}
+		site.count(t, 0)
+	})
+
+	t.Run("S03b_WrongAudiencePeerMismatchAndForgedClaims", func(t *testing.T) {
+		portalClient := invitationsv1.NewInvitationsServiceClient(dialRPC(rpc1Addr, "portal.test"))
+		rpcReq := &invitationsv1.CreateInvitationRequest{IdempotencyKey: new(uuid.NewString()), Email: new(email)}
+		for name, md := range map[string]metadata.MD{
+			"raw_user_token": metadata.Pairs("authorization", "Bearer "+userToken),
+			"wrong_aud": metadata.Pairs("authorization", "Bearer "+site.issuer.SignAccess(t, map[string]any{
+				"sub": "admin", "sid": "sess-1", "aud": "other-rpc", "client_id": "portal-api", "azp": "portal-api",
+			})),
+			"missing_sid": metadata.Pairs("authorization", "Bearer "+site.issuer.SignAccess(t, map[string]any{
+				"sub": "admin", "sid": nil, "aud": "invitations-rpc", "client_id": "portal-api", "azp": "portal-api",
+			})),
+			"forged_headers": metadata.Pairs("x-user-id", site.account, "x-delegator", "portal.test"),
+			"idempotency_md": metadata.Pairs("idempotency-key", uuid.NewString()),
+		} {
+			if _, err := portalClient.CreateInvitation(metadata.NewOutgoingContext(t.Context(), md), rpcReq); status.Code(err) != codes.Unauthenticated {
+				t.Fatalf("%s returned %v, want Unauthenticated", name, err)
+			}
+		}
+		portalExchanged := site.issuer.SignAccess(t, map[string]any{
+			"sub": "admin", "sid": "sess-1", "aud": "invitations-rpc",
+			"client_id": "portal-api", "azp": "portal-api", "scope": "invitations.get invitations.create",
+		})
+		otherClient := invitationsv1.NewInvitationsServiceClient(dialRPC(rpc1Addr, "other.test"))
+		if _, err := otherClient.CreateInvitation(metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+portalExchanged)), rpcReq); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("mismatched peer replaying portal token returned %v, want Unauthenticated", err)
+		}
+		strangerClient := invitationsv1.NewInvitationsServiceClient(dialRPC(rpc1Addr, "stranger.test"))
+		if _, err := strangerClient.CreateInvitation(metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+portalExchanged)), rpcReq); status.Code(err) != codes.Unavailable {
+			t.Fatalf("unlisted mTLS peer returned %v, want Unavailable", err)
+		}
+		site.count(t, 0)
+	})
+
+	var firstID string
+	k1 := `"` + uuid.NewString() + `"`
+	t.Run("S03a_AllowedDelegatedCreate", func(t *testing.T) {
+		st, h, body := portalPost(portal1Addr, userToken, k1, payload)
+		if st != http.StatusCreated || h.Get("Cache-Control") != "no-store" {
+			t.Fatalf("S03a HTTP %d: %s", st, string(body))
+		}
+		var created types.Created
+		check(t, json.Unmarshal(body, &created))
+		if created.ID == "" || h.Get("Location") != collection+"/"+created.ID {
+			t.Fatalf("unexpected created response: %+v loc=%q", created, h.Get("Location"))
+		}
+		firstID = created.ID
+		site.count(t, 1)
+	})
+
+	k2 := `"` + uuid.NewString() + `"`
+	var committedID string
+	t.Run("S03d_LostCommitReplyAndReplicaReplayAfterRevocation", func(t *testing.T) {
+		armGate = func() { gate.Hold() }
+		done := make(chan struct{})
+		var st int
+		var h http.Header
+		var body []byte
+		go func() {
+			defer close(done)
+			st, h, body = portalPost(portal1Addr, userToken, k2, payload)
+		}()
+		gate.Wait(t)
+		site.count(t, 2)
+		gate.Drop()
+		<-done
+		check(t, site.Admin.QueryRow(t.Context(), "SELECT id FROM app.invitations WHERE id<>$1", firstID).Scan(&committedID))
+		checkProblem(st, h, body, http.StatusInternalServerError, "outcome_unknown", committedID, email)
+
+		inv1Logs := inv1.stop(t)
+		portal1Logs := portal1.stop(t)
+		for _, private := range []string{portalExchangeSecret, userToken, site.account, site.team, committedID, email, strings.Trim(k2, `"`)} {
+			if strings.Contains(inv1Logs, private) || strings.Contains(portal1Logs, private) {
+				t.Fatalf("logs exposed private marker %q", private)
+			}
+		}
+
+		rpc2Addr := freeAddress(t)
+		inv2 := startChild(
+			"TEST_DELEG_ROLE=invitations",
+			"TEST_DELEG_LISTEN="+rpc2Addr,
+			"TEST_DELEG_DIR="+dir,
+			"TEST_DELEG_DB="+db2,
+			"TEST_DELEG_ISSUER="+site.issuer.Issuer,
+			"TEST_DELEG_TEAM="+site.team,
+		)
+		portal2Addr := freeAddress(t)
+		portal2 := startChild(
+			"TEST_DELEG_ROLE=portal",
+			"TEST_DELEG_LISTEN="+portal2Addr,
+			"TEST_DELEG_TARGET="+rpc2Addr,
+			"TEST_DELEG_DIR="+dir,
+			"TEST_DELEG_ISSUER="+site.issuer.Issuer,
+		)
+		waitPortal(portal2Addr)
+
+		site.exec(t, "UPDATE app.team_members SET active=false")
+		for _, reqBody := range []string{payload, changed} {
+			st, h, body := portalPost(portal2Addr, userToken, k2, reqBody)
+			checkProblem(st, h, body, http.StatusForbidden, "forbidden", committedID, email)
+		}
+		site.exec(t, "UPDATE app.team_members SET active=true")
+		site.exec(t, "UPDATE app.invitations SET access_revoked=true WHERE id=$1", committedID)
+		for _, reqBody := range []string{payload, changed} {
+			st, h, body := portalPost(portal2Addr, userToken, k2, reqBody)
+			checkProblem(st, h, body, http.StatusForbidden, "forbidden", committedID, email)
+		}
+
+		site.issuer.RevokeSession("sess-1")
+		st, h, body = portalPost(portal2Addr, userToken, k2, payload)
+		checkProblem(st, h, body, http.StatusUnauthorized, "unauthorized", committedID, email)
+
+		site.exec(t, "UPDATE app.invitations SET access_revoked=false WHERE id=$1", committedID)
+		renewedToken := site.issuer.Access(t, "admin", "sess-2", "portal-api")
+		st, h, body = portalPost(portal2Addr, renewedToken, k2, payload)
+		var recovered types.Created
+		if st != http.StatusCreated || json.Unmarshal(body, &recovered) != nil || recovered.ID != committedID || h.Get("Location") != collection+"/"+committedID {
+			t.Fatalf("replica recovery returned HTTP %d %s (loc=%q), want %s", st, string(body), h.Get("Location"), committedID)
+		}
+		st, h, body = portalPost(portal2Addr, renewedToken, k2, changed)
+		checkProblem(st, h, body, http.StatusUnprocessableEntity, "idempotency_payload_mismatch", committedID, email)
+		site.count(t, 2)
+
+		site.exec(t, "REVOKE SELECT (active) ON app.team_members FROM invitations_app")
+		st, h, body = portalPost(portal2Addr, renewedToken, k2, payload)
+		checkProblem(st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", committedID, email)
+		if peer.Ready(t.Context(), dialRPC(rpc2Addr, "probe.test")) {
+			t.Fatal("invitations RPC reported ready without team_members SELECT")
+		}
+		site.exec(t, "GRANT SELECT (active) ON app.team_members TO invitations_app")
+		if !peer.Ready(t.Context(), dialRPC(rpc2Addr, "probe.test")) {
+			t.Fatal("invitations RPC did not recover readiness")
+		}
+
+		site.issuer.Down(true)
+		st, h, body = portalPost(portal2Addr, renewedToken, k2, payload)
+		checkProblem(st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", committedID, email)
+		site.issuer.Down(false)
+
+		inv2Logs := inv2.stop(t)
+		portal2Logs := portal2.stop(t)
+		for _, private := range []string{portalExchangeSecret, renewedToken, site.account, site.team, committedID, email, "second@example.test"} {
+			if strings.Contains(inv2Logs, private) || strings.Contains(portal2Logs, private) {
+				t.Fatalf("replica logs exposed private marker %q", private)
+			}
+		}
+		if !strings.Contains(inv2Logs, `"caller_kind":"delegated"`) || !strings.Contains(inv2Logs, `"access_reason":"replay_denied"`) || !strings.Contains(inv2Logs, `"access_reason":"action_denied"`) {
+			t.Fatalf("missing expected access reasons in inv2 logs:\n%s", inv2Logs)
+		}
+	})
+}
