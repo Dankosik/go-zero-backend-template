@@ -61,6 +61,9 @@ func IssueTLS(t *testing.T, root string, servers ...string) []byte {
 		check(t, err)
 		cert := &x509.Certificate{SerialNumber: big.NewInt(2 + int64(i)), Subject: pkix.Name{CommonName: server}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
 			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, NotBefore: ca.NotBefore, NotAfter: ca.NotAfter}
+		if server == "postgres" {
+			cert.DNSNames = []string{"postgres.test"}
+		}
 		signed, err := x509.CreateCertificate(rand.Reader, cert, ca, &key.PublicKey, caKey)
 		check(t, err)
 		private, err := x509.MarshalPKCS8PrivateKey(key)
