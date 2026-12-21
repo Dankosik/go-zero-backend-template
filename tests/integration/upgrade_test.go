@@ -260,7 +260,11 @@ func (l *lab) upgrade(t *testing.T) {
 		drift.assertDB(t, `SELECT title='prior' AND revision=2 AND pg_typeof(subtitle)='bigint'::regtype
 			AND (SELECT count(*)=1 FROM app.edit WHERE space_id=1 AND note_id=70 AND actor=7 AND expected=1)
 			FROM app.note WHERE space_id=1 AND id=70`)
-		drift.psql(t, "notes", "ALTER TABLE app.note ALTER COLUMN subtitle TYPE text;")
+		drift.psql(t, "notes", "ALTER TABLE app.note ALTER COLUMN subtitle TYPE text, ALTER COLUMN title TYPE varchar;")
+		drift.rejectProjection(t, "target_rejected")
+		drift.psql(t, "notes", "ALTER TABLE app.note ALTER COLUMN title TYPE text, ALTER COLUMN revision TYPE integer;")
+		drift.rejectProjection(t, "target_rejected")
+		drift.psql(t, "notes", "ALTER TABLE app.note ALTER COLUMN revision TYPE bigint;")
 		if !strings.Contains(expectExit(t, drift.another(t, "5432", false), 1), "listen_failed") {
 			t.Fatal("only the repaired projection should reach the occupied PostgreSQL port")
 		}
