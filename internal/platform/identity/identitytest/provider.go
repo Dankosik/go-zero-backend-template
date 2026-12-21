@@ -235,6 +235,7 @@ func (p *Provider) sign(typ jose.ContentType, overrides map[string]any) string {
 		claims["events"] = map[string]any{"http://schemas.openid.net/event/backchannel-logout": struct{}{}}
 	}
 	maps.Copy(claims, overrides)
+	maps.DeleteFunc(claims, func(_ string, value any) bool { return value == nil })
 	opts := new(jose.SignerOptions).WithType(typ).WithHeader("kid", "test")
 	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: p.key}, opts)
 	if err != nil {
