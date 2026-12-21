@@ -1,25 +1,20 @@
 # Architecture decision records
 
-[Overview](../../README.md) · [Roadmap](../roadmap.md) · [Technology decision register](../technology.md)
+[Product vision](../vision.md) · [Roadmap](../roadmap.md) · [Technology choices](../technology.md) · [Implementation status](../roadmap.md#current-state)
 
-An accepted direction records what the project intends to build. It says nothing about runtime readiness. A provisional choice has a named verification step before release. Preserve earlier records when a decision changes and link the replacement.
+These records state design choices and their limits. Check the referenced implementation and results before relying on a capability.
 
-The [local runtime decisions](foundation.md) and [verification record](../../tests/foundation.md) document the implemented go-zero subset and its limits.
+| Decision | Scope |
+| --- | --- |
+| [001 · go-zero](001-go-zero.md) | Prefer the framework where it saves work. Use native APIs and focused shared packages. |
+| [003 · Source ownership](003-distribution.md) | Each product owns the source it takes. No custom project assembly, centralized updates or template compatibility window. |
+| [004 · Contracts](004-contracts.md) | Own wire contracts explicitly. Derive bindings and distinguish login, API access and service identity. |
+| [005 · Delivery](005-delivery-profile.md) | Use PostgreSQL, River, JetStream and Inbox where durable obligations require them. This decision replaces [002](002-delivery.md). |
+| [006 · Observability](006-observability.md) | Supply safe signals and application monitoring definitions. Operators run the monitoring stack. |
+| [007 · Releases](007-release.md) | Separate backend handoff from infrastructure deployment. The product owns compatibility for its data and consumers. |
+| [008 · Cache](008-cache.md) | Use Valkey and direct go-redis for optional cache access. |
+| [009 · Repository checks](009-repository.md) | Verify command identity, image behavior and the implemented handoff. |
+| [010 · Builds](010-build.md) | Isolate image contexts and delegate builds to Buildx Bake. |
+| [011 · PostgreSQL](011-postgres.md) | Separate schema changes from request processing. Preserve service ownership of data and privileges. |
 
-| Record | Status | Decision |
-| --- | --- | --- |
-| [001](001-go-zero.md) | Accepted direction | Use go-zero and goctl as the service foundation. |
-| [002](002-delivery.md) | Superseded by 005 | Provisional delivery selection and alternatives. |
-| [003](003-distribution.md) | Accepted direction | Keep one runtime module, isolate the tool graph and separate product generation from the reference shop. |
-| [004](004-contracts.md) | Accepted direction | Derive OpenAPI, use Protobuf for RPC and events, verify access tokens separately from login. |
-| [005](005-delivery-profile.md) | Accepted direction | Use PostgreSQL, River, JetStream and a transactional Inbox with explicit recovery limits. |
-| [006](006-observability.md) | Accepted direction | Use optional OTLP export, Prometheus, VictoriaLogs, Tempo, Grafana and Alertmanager. |
-| [007](007-release.md) | Accepted direction | Promote independent digests and support adjacent releases with longer retained-data obligations. |
-| [008](008-cache.md) | Accepted direction | Use Valkey and direct go-redis for the optional cache. |
-| [009](009-repository.md) | Accepted | Reconcile Go commands, test isolated service images and transfer the verified digest. |
-| [010](010-build.md) | Accepted | Delegate image batches to Buildx Bake and keep distribution tooling in the template. |
-| [011](011-postgres.md) | Accepted for local data | Separate schema releases from request processes and keep grants, transactions and recovery with the service owner. |
-
-[Prior experiment notes](evidence.md) explain the trade-offs behind these choices. They are historical observations from another checkout and isolated fixtures.
-
-Keep the decision, alternatives, consequences, evidence, owner and reversal condition together. A future record should supersede an earlier one explicitly when the assumptions change.
+[Source ownership](003-distribution.md) and [the backend handoff](007-release.md) govern scope. Tooling described in implementation records can still exist while it is being removed. [Prior experiments](evidence.md) explain individual choices within their measured limits.

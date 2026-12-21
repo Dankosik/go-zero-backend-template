@@ -1,23 +1,32 @@
-# ADR 007 — Independent release and rollback window
-
-**Status — accepted direction, 16 December 2026.** Repository maintainers own build evidence and starter upgrades. Service owners approve runtime migrations. Adopters authorize promotion.
+# ADR 007 — Backend handoff and product releases
 
 ## Decision
 
-For Messaging, require [readers before writers](../architecture/messaging/contracts.md#mixed-releases), including maintenance leaders and recovery commands. Retain the old destination, job arguments and quarantine readers. A restored stream needs a proven generation boundary before reusing progress. Check the [six release conditions](../architecture/messaging/verification.md#six-adr-005-release-gates) independently.
+The backend repository delivers runnable server code, buildable artifacts and the application’s operating contract. A separate infrastructure repository provisions resources, deploys the product and operates the environment. The adopting product decides when an artifact is safe to release.
 
-**Offline receipt, 20 December 2026.** Check the full candidate ID and version against the release schema before running build and audit work. Require a dispatch on protected main before hosted setup. A receiver can use a separately trusted verifier, schema, Python and Cosign. Keep the sealed v1 bytes and scope unchanged. Restore the earlier invocation and producer together if a transfer becomes unreadable, preserving the original evidence.
+A successful backend check establishes only the behavior it observed. Record separately what still depends on the selected identity provider, mail transport, deployment environment and recovery objectives.
 
-Build an immutable OCI image for each deployable service command. Build repository tools separately. Promote the tested digest with provenance, SBOM and signature verification. Keep ordinary Go development independent of the hosted runner. Test the current and immediately preceding releases together, including both RPC directions, rollback and outstanding work. Support one starter upgrade step at a time through a reviewed three-way patch.
+## What crosses the boundary
 
-[ADR 009](009-repository.md) defines the first [offline handoff](../operations/release.md). Its ephemeral signing key has no authority outside the rehearsal. Use the actual preceding service release when one exists. A synthetic predecessor cannot authorize rollback.
+| The backend supplies | The infrastructure owner supplies |
+| --- | --- |
+| Build inputs, tested image identity, listener and health contract, shutdown behavior | Registry, network, rollout, scaling and process supervision |
+| Required settings, trust inputs, roles and grants, migrations and verification queries | Provisioned stores, identities, secrets, certificates and backups |
+| Stream, consumer and retention requirements for selected workloads | Broker operation, capacity, replication and storage policy |
+| Signals, application dashboards, alert rules and recovery instructions | Monitoring systems, routing, escalation and operational response |
 
-A retained event, job, replay record or promised public contract can outlive that window. Keep readers until the longest relevant horizon closes. Expand storage first. When old binaries can no longer read current state, fence writes and repair forward. See [build and recovery](../technology.md#build-and-operations).
+Keep release inputs proportional to what the product ships. The [offline candidate procedure](../operations/release.md) documents a particular handoff implemented here. Its rehearsal keys establish no production authority. Keep required notices and source obligations for any artifact actually distributed.
 
-The [offline handoff](../operations/release.md#messaging-and-retained-readers) binds the owner's runtime roles, optional River migration plan, retained fixture hashes, reader results and recovery procedure. Retain the source already collected with each executable's notices. Verify it against the linked River module checksums before handoff. This route covers unmodified dependencies. A distribution owner must review modifications and recipient access. The [Messaging release record](../../tests/messaging-release.md) tracks the remaining qualification work separately.
+## Safe application changes
 
-Use Syft and Grype for the shared digest inventory and image scan, Cosign for signing, and a separate trusted promotion workflow. Use pgBackRest and the NATS CLI as the self-hosted recovery reference. Keep effects fenced until producer, stream, consumer and provider records reconcile.
+Choose a rollout strategy from real readers, writers and state. A [source copy](003-distribution.md) has no dependency on a template release window.
 
-## Alternatives and consequences
+* Where versions overlap, introduce compatible readers before emitting new data. Include worker leaders and recovery commands that can encounter outstanding jobs.
+* Test the actual combinations that can coexist. Retain decoders while a product can still receive, retry or restore their inputs.
+* Roll back only to a binary that can read the current state. Otherwise pause affected writes and repair forward. An uncertain external effect requires reconciliation before a retry that could duplicate it.
 
-A shared release train simplifies version tests but couples services. Unlimited version skew makes verification unbounded. Reconsider the window for independent external SDKs, long-lived offline clients or contractual support. Require an owner and a tested compatibility matrix before widening it. Rehearse a restore against outstanding obligations before making loss or recovery promises.
+Keep ordinary operating failures in the reusable examples. A product that promises specific recovery times, multi-region failover or convergence after independent restores owns the additional design and evidence.
+
+## Evidence
+
+Verify the backend against the [test plan](../../tests/README.md) at the relevant scope. The infrastructure owner verifies the selected artifact, trust, configuration and recovery in its environment. The [Messaging release decision](../../tests/messaging-release.md) remains in force for the profile it covers. Rewriting this document does not approve any deployment.

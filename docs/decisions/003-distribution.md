@@ -1,35 +1,33 @@
-# ADR 003 — One runtime module and two outputs
-
-**Status — accepted direction.** Template maintainers own the generator and updates. Product teams own their adopted checkout, release schedule and deployment.
+# ADR 003 — Products own the source they use
 
 ## Decision
 
-Start with a single runtime Go module and independent service commands. Keep infrastructure code under `internal/platform`. Use the source repository to demonstrate the complete shop. Generate a clean product with its own module path and selected capabilities. Preserve the MIT notice and record the source revision.
+An agent takes the relevant Go packages, contract definitions, configuration examples, SQL and tests into an independent product repository. The product owns its copy from the first commit. Preserve applicable license notices. Keep credentials, test identities and project-specific risk exceptions out of the copy.
 
-Allow one nested [tool module](../../dev/tools/go.mod). It contains declarations and checksums for goctl, the two Protobuf plugins and govulncheck. Keeping their build graph separate lets the product update its runtime dependencies independently. Root `./...` checks skip this module, so verify both graphs and scan all four `tool` targets explicitly. Export both manifests with their installer and verification policy. Keep executable plugins on PATH for goctl and Buf and scan the installed generators.
+Use ordinary Go imports inside the product. A single binary and a group of independently released services can both use the same internal packages. The product team chooses its module boundaries, service boundaries and deployment model.
 
-The demonstration must use the same generator and integration paths offered to adopters. A generated product must build and pass CI without shop data, a checkout of the source template or a running generator. Its own pinned tools run during verification of generated outputs. [ADR 009](009-repository.md) separates template adoption checks from product checks and preserves the distribution inventory for future upgrades.
+## Where a fix belongs
 
-Isolated verification uses a private home and stops mise configuration discovery at the staging directory. A temporary directory inside another project can otherwise inherit tools missing from the product lock.
+| Scope | How a correction reaches its callers |
+| --- | --- |
+| Several callers in one product | Fix the common package once. Test affected callers and release the affected binaries. |
+| Two independent products | Port the relevant change and its regression test into each product that needs it. Adapt the change to that product’s interfaces and data. |
+| The reference repository | Improve the implementation and its example for the next adopter. Existing products remain under their owners’ control. |
 
-Risk acceptance belongs to the product team. A shared tool manifest can have the same digest in both repositories, so copying an exception could accept a finding without product approval. Initialize new products with an empty, product-owned [exception policy](../../dev/templates/product-security.md#risk-acceptance) and record its delivered hash in `.foundation-files.json`. Changes to the exporter affect future exports only.
+Independent copies can diverge. We accept the cost of porting fixes to avoid coupling products to a centrally versioned library, shared release schedule or template update protocol.
 
-Export uses Go and Git. Scope local generation to the tools each operation uses. Workers need Go, including the worker generated for a shared image check. APIs add the checked goctl build, peer selection adds Buf and RPC generation requires the full set. Event schemas add Buf and protoc-gen-go. Both `just generate` and `just check` use the generator's combined requirements before rendering. Full CI explicitly runs `just verify-tools` before the shared source checks so every export still verifies the complete generator set. If a generator starts using an unchecked tool, temporarily restore full validation before generation. Keep diagnostics separate from installation and restrict `doctor` to core, image and release.
+## What to generate
 
-## Distribution trade-offs
+Use goctl, Buf and protoc for contract-derived code. Keep the application’s assembly, configuration and business logic editable. An agent can wire native clients and call shared helpers directly.
 
-One committed file list drives distribution and command inventory. Each command's YAML and active transitive imports must agree. Keep the clean export independent of the adoption fixture. The [four-product check](../../tests/data.md#product-matrix) exercises preservation, rejection and recovery.
+Custom project, service and worker generators, component installers, export synchronization metadata and automatic starter upgrades are outside the target architecture. The [simplification plan](../roadmap.md#simplify-the-existing-template) covers their removal. Replacing the assembly mechanism must preserve observable runtime guarantees such as worker recovery and correct readiness.
 
-For [Messaging adoption](../../dev/component.md), use a verified local starter checkout and an independently approved full successor SHA. Reconstruct the prior release from product provenance and check the original distribution inventory. The installer stages a reviewed three-way patch with the corresponding return patch. A product does not carry the full exporter. Reconsider a signed payload if adopters cannot retain starter commits. A file digest alone cannot recover the input for a merge.
+## Compatibility
 
-| Model | Benefit | Cost |
-| --- | --- | --- |
-| Copy every file forever | Complete product control | Repeated fixes across diverging copies |
-| Publish every integration as a module now | Central dependency updates | Early public API commitments and release overhead |
-| Staged hybrid | Start locally, extract proven packages and upgrade repository files by patch | Two explicit update paths to maintain |
+The template makes **no backward compatibility promise**. Change or remove its APIs, layout and commands directly. Remove obsolete tests, CI paths and instructions with the superseded feature. Do not retain aliases, migration paths or parallel implementations solely for earlier template revisions.
 
-Adopt the staged hybrid. Extract a versioned library only after independent products share a stable contract, failure model, compatibility needs and maintenance owner. Candidate packages include Outbox, Inbox, idempotency, messaging, cache and test support. No second library repository is needed at inception.
+Each product defines compatibility from its own consumers, persisted state and outstanding work. [Release responsibility](007-release.md) stays with the product. A template change grants no authority to alter a deployed product or its data.
 
-Use [reviewable starter upgrades](../development/README.md) for CI, Docker, generator assets and conventions. A template release cannot silently update a copied project. Preserve the earlier product revision, test upgrades on edited services and publish migration notes when a change cannot be automated.
+## Acceptance
 
-Reconsider the module boundary if teams require separate source access, incompatible dependencies or a public SDK. Independent deployment alone does not require separate Go modules.
+An independent product can build, test and run with its selected dependencies after access to this repository has been removed. The product can change its business model and port a selected fix without reconstructing the original starter revision.

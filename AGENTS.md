@@ -2,18 +2,16 @@
 
 ## Product principles
 
-**Production first, agent-assisted development.** Start with a real user action and the server behavior it requires. Measure success by how quickly someone can use the deployed product.
+**Give an AI agent tested backend implementations it can take into an independent product.** The agent writes product-specific business logic and connects the selected components. Support both monoliths and microservices.
 
-AI agents can wire packages and edit configuration. Solve recurring engineering problems once in tested, reusable server components. Keep business decisions in each service and useful patterns available to other products.
+Design for reliable operation in a typical commercial application. Prefer self-hostable open source, native APIs and go-zero where it helps. Share recurring technical work in internal Go packages. Use standard contract generators. Do not build a custom project generator, central SDK or template updater.
 
-Exercise the same server code in development and production. Add a CLI, generator or abstraction only for a demonstrated benefit over direct integration with existing tools. A test fixture is never the product deliverable.
+Prove each pattern with an integration test or the smallest working example that exposes its failure modes. The template has no backward compatibility requirement. Remove superseded mechanisms completely. Protect actual product data and obligations.
 
-Read the [product vision](docs/vision.md) when explaining the project or deciding its scope or architecture. Use plain terms in the user’s language. Distinguish what users can do today from what is planned.
+Read the [product vision](docs/vision.md) for scope and architecture decisions. Explain the outcome and remaining gaps in the user’s language. Distinguish current behavior from plans.
 
 ## Repository rules
 
-* Keep only lasting, repository-wide guidance here. Put milestones in the [roadmap](docs/roadmap.md) and procedures in their owning guides.
-* Write project materials in English. Verify claims against the implementation and report what was actually checked.
+* Keep only lasting, repository-wide guidance here. Write project materials in English. Put priorities in the [roadmap](docs/roadmap.md).
 * Keep primary `main` read-only for development. Use an isolated checkout per writer. Follow the [branch workflow](docs/development/contributing.md#branches-and-parallel-agents) for parallel work and integration. Publish and merge only when authorized.
-* Preserve independent service releases and data ownership. Keep generated products free of reference shop dependencies and synthetic identities.
 * Follow the [implementation and verification rules](docs/development/contributing.md#implementation-and-verification) when changing a module.
