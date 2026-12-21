@@ -1,0 +1,65 @@
+//go:build keycloak
+
+package keycloak_test
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"example.com/backend/internal/platform/identity"
+)
+
+func (k *realm) rotation(t *testing.T, run chrome, apps []replica, first *pair, logout string) {
+	var keys struct {
+		Active map[string]string
+		Keys   []struct{ Kid, ProviderID string }
+	}
+	k.api(t, "GET", "/p15/keys", nil, &keys)
+	old := ""
+	for _, key := range keys.Keys {
+		if key.Kid == keys.Active["RS256"] {
+			old = key.ProviderID
+		}
+	}
+	if old == "" {
+		t.Fatal("missing active signing component")
+	}
+	nonce := *k.nonce.Load()
+	known := func(app replica, want error) {
+		t.Helper()
+		_, idErr := app.trust.ID(t.Context(), first.ID, clientA, nonce, first.Access, false)
+		_, logoutErr := app.trust.Logout(t.Context(), logout, clientA)
+		if !errors.Is(idErr, want) || !errors.Is(logoutErr, want) {
+			t.Fatalf("unexpected ID or logout trust after rotation (want %v)", want)
+		}
+	}
+	for _, app := range apps {
+		app.bearer(t, first.Access, 204)
+		known(app, nil)
+	}
+	k.api(t, "POST", "/p15/components", object{
+		"name": "replacement", "parentId": "p15", "providerId": "rsa-generated", "providerType": "org.keycloak.keys.KeyProvider",
+		"config": map[string][]string{"priority": {"200"}, "algorithm": {"RS256"}, "keySize": {"2048"}, "enabled": {"true"}, "active": {"true"}},
+	}, nil)
+	time.Sleep(60 * time.Millisecond)
+	run("0", "silent", "")
+	next := k.tokens.Load()
+	k.outage.Store(true)
+	apps[0].bearer(t, next.Access, 503)
+	k.outage.Store(false)
+	time.Sleep(60 * time.Millisecond)
+	for _, app := range apps {
+		app.bearer(t, next.Access, 204)
+		app.bearer(t, first.Access, 204)
+		known(app, nil)
+	}
+	k.api(t, "DELETE", "/p15/components/"+old, nil, nil)
+	time.Sleep(60 * time.Millisecond)
+	for _, app := range apps {
+		app.bearer(t, next.Access, 204)
+		app.bearer(t, first.Access, 401)
+		known(app, identity.ErrInvalid)
+	}
+	t.Log("Real key overlap, JWKS outage and retirement verified across both replicas and all three token profiles.")
+}
