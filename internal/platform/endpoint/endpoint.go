@@ -29,17 +29,21 @@ func Target(address string) (string, uint16, error) {
 	}
 	host, port, _ := strings.Cut(address, ":")
 	n, err := strconv.ParseUint(port, 10, 16)
-	if err != nil || n == 0 || port[0] == '0' || len(host) > 253 {
+	if err != nil || n == 0 || port[0] == '0' || !DNSName(host) {
 		return "", 0, errTarget
+	}
+	return host, uint16(n), nil
+}
+
+func DNSName(host string) bool {
+	if len(host) > 253 {
+		return false
 	}
 	labels := strings.Split(host, ".")
 	for _, part := range labels {
 		if !label.MatchString(part) {
-			return "", 0, errTarget
+			return false
 		}
 	}
-	if numeric.MatchString(labels[len(labels)-1]) {
-		return "", 0, errTarget
-	}
-	return host, uint16(n), nil
+	return !numeric.MatchString(labels[len(labels)-1])
 }
