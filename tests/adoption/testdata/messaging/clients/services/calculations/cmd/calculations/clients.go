@@ -92,7 +92,7 @@ func lookupError(ctx context.Context, err error) error {
 		return ctx.Err()
 	}
 	switch status.Code(err) {
-	case codes.Unavailable, codes.ResourceExhausted:
+	case codes.Unavailable:
 		return logic.ErrUnavailable
 	case codes.DeadlineExceeded:
 		return context.DeadlineExceeded

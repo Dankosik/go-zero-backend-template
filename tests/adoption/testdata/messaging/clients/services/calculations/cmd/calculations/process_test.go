@@ -342,6 +342,7 @@ func TestCalculations(t *testing.T) {
 		for _, rate := range []*ratesv1.GetRateResponse{
 			{RateBps: new(int64(250))},
 			{Tier: new("standard"), RateBps: new(int64(250))},
+			{Tier: new(strings.Repeat("x", 4096)), RateBps: new(int64(250))},
 			{Tier: new("priority")},
 			{Tier: new("priority"), RateBps: new(int64(0))},
 			{Tier: new("priority"), RateBps: new(int64(10001))},
@@ -356,6 +357,7 @@ func TestCalculations(t *testing.T) {
 			func(o *catalogv1.GetOfferResponse) { o.AmountMinor = new(int64(-1)) },
 			func(o *catalogv1.GetOfferResponse) { o.AmountMinor = new(int64(1_000_000_001)) },
 			func(o *catalogv1.GetOfferResponse) { o.Currency = "EUR" },
+			func(o *catalogv1.GetOfferResponse) { o.Currency = strings.Repeat("X", 4096) },
 			func(o *catalogv1.GetOfferResponse) { o.OfferRevision = nil },
 			func(o *catalogv1.GetOfferResponse) { o.OfferRevision = new(int64(0)) },
 		} {

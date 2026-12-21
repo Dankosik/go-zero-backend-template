@@ -30,6 +30,8 @@ The [two operations](../../../tests/adoption/testdata/messaging/clients/services
 | Either service returns unusable data | 502 `invalid_reply` | Same refusal |
 | Both unavailable | 503 `dependency_unavailable` | Same refusal |
 
+Only an explicit `Unavailable` or deadline permits a missing Catalog result. A sanitized `ResourceExhausted` can mean a busy peer or a reply over the receive limit. Calculations treats this ambiguous status as 502 on both routes. It cannot safely infer which occurred. Local admission and drain still return 503 `unavailable`. Quotes retains its existing public errors.
+
 For a priority rate of 250 basis points and an offer of 12,345 USD minor units the fee is 308. If Catalog is unavailable the entire preview response is `{"rate_bps":250,"missing":"catalog"}`. Omit amount and fee. Validate presence, matching tier and product ID, rate and amount bounds, currency and offer revision before calculation. The client must be able to distinguish a missing amount from a confirmed zero.
 
 Only independent display data can be omitted. An unverified connection supplies no data. If Catalog cannot authenticate and the transport reports unavailability, the preview may still show the independently verified rate. No missing price, discount, permission or identity can be inferred for a decision that needs it. Keep denials and business conflicts explicit. Never switch to a local calculation after RPC failure.

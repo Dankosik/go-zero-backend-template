@@ -33,8 +33,6 @@ func TestCloseRatesOnCatalogFailure(t *testing.T) {
 
 func TestPreviewCompletionReserve(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-		defer cancel()
 		calc := logic.Calculator{
 			Rate: func(context.Context, string) (int64, error) { return 250, nil },
 			Amount: func(ctx context.Context, _ string) (int64, error) {
@@ -42,12 +40,21 @@ func TestPreviewCompletionReserve(t *testing.T) {
 				return 0, ctx.Err()
 			},
 		}
-		req := httptest.NewRequestWithContext(ctx, "POST", "/preview", strings.NewReader(`{"tier":"priority","product_id":"book"}`))
-		req.Header.Set("Content-Type", "application/json")
-		w := httptest.NewRecorder()
-		handler(4096, calc.Preview)(w, req)
-		if ctx.Err() != nil || w.Code != 200 || w.Body.String() != `{"rate_bps":250,"missing":"catalog"}` {
-			t.Fatalf("preview with 100 ms remaining: HTTP %d %s, parent %v", w.Code, w.Body, ctx.Err())
+		for _, tc := range []struct{ remaining, want time.Duration }{
+			{100 * time.Millisecond, 50 * time.Millisecond},
+			{time.Second, 120 * time.Millisecond},
+		} {
+			ctx, cancel := context.WithTimeout(t.Context(), tc.remaining)
+			req := httptest.NewRequestWithContext(ctx, "POST", "/preview", strings.NewReader(`{"tier":"priority","product_id":"book"}`))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			start := time.Now()
+			handler(4096, calc.Preview)(w, req)
+			elapsed, err := time.Since(start), ctx.Err()
+			cancel()
+			if elapsed != tc.want || err != nil || w.Code != 200 || w.Body.String() != `{"rate_bps":250,"missing":"catalog"}` {
+				t.Fatalf("preview with %v remaining took %v, want %v: HTTP %d %s, parent %v", tc.remaining, elapsed, tc.want, w.Code, w.Body, err)
+			}
 		}
 	})
 }
