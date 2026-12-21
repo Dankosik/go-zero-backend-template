@@ -1,0 +1,111 @@
+package postgres_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"example.com/backend/internal/platform/postgres"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+type unsentCommit struct{ error }
+
+func (unsentCommit) SafeToRetry() bool { return true }
+
+type transaction struct {
+	pgx.Tx
+	commit   func(context.Context) error
+	rollback func(context.Context) error
+}
+
+func (tx transaction) Commit(ctx context.Context) error   { return tx.commit(ctx) }
+func (tx transaction) Rollback(ctx context.Context) error { return tx.rollback(ctx) }
+
+func requireCommitResult(t *testing.T, got, outcome, cause error) {
+	t.Helper()
+	if !errors.Is(got, outcome) {
+		t.Fatalf("Commit returned %v, want %v", got, outcome)
+	}
+	if !errors.Is(got, cause) {
+		t.Fatalf("Commit lost cause %v", cause)
+	}
+	if errors.Is(got, postgres.ErrCommitAborted) && errors.Is(got, postgres.ErrCommitUnknown) {
+		t.Fatal("commit matched both outcomes")
+	}
+}
+
+func TestCommitOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		cause, outcome error
+	}{
+		{"success", nil, nil},
+		{"unsent", unsentCommit{io.ErrClosedPipe}, postgres.ErrCommitAborted},
+		{"rollback", pgx.ErrTxCommitRollback, postgres.ErrCommitAborted},
+		{"serialization", &pgconn.PgError{Code: "40001"}, postgres.ErrCommitAborted},
+		{"deadlock", &pgconn.PgError{Code: "40P01"}, postgres.ErrCommitAborted},
+		{"lost_reply", io.ErrUnexpectedEOF, postgres.ErrCommitUnknown},
+		{"unknown_statement", &pgconn.PgError{Code: "40003"}, postgres.ErrCommitUnknown},
+		{"unknown_transaction", &pgconn.PgError{Code: "08007"}, postgres.ErrCommitUnknown},
+		{"unrecognized_constraint", &pgconn.PgError{Code: "23514"}, postgres.ErrCommitUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			commits := 0
+			tx := transaction{commit: func(context.Context) error {
+				commits++
+				return tc.cause
+			}}
+			err := postgres.Commit(t.Context(), tx)
+			if commits != 1 {
+				t.Fatalf("commit attempts = %d, want 1", commits)
+			}
+			requireCommitResult(t, err, tc.outcome, tc.cause)
+		})
+	}
+}
+
+func TestCommitDeadlineAfterDispatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		tx := transaction{commit: func(ctx context.Context) error {
+			<-ctx.Done()
+			return fmt.Errorf("waiting for commit reply: %w", ctx.Err())
+		}}
+		requireCommitResult(t, postgres.Commit(ctx, tx), postgres.ErrCommitUnknown, context.DeadlineExceeded)
+	})
+}
+
+func TestCanceledCommitAndBoundedRollback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent, cancel := context.WithCancel(t.Context())
+		cancel()
+		tx := transaction{
+			commit: func(context.Context) error {
+				t.Fatal("sent commit after cancellation")
+				return nil
+			},
+			rollback: func(ctx context.Context) error {
+				end, ok := ctx.Deadline()
+				if !ok || ctx.Err() != nil || time.Until(end) != 100*time.Millisecond {
+					t.Fatal("expected a fresh 100 ms rollback budget")
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}
+		primary := postgres.Commit(parent, tx)
+		cleanup := postgres.Rollback(parent, tx)
+		requireCommitResult(t, primary, postgres.ErrCommitAborted, context.Canceled)
+		if !errors.Is(cleanup, context.DeadlineExceeded) {
+			t.Fatalf("expected a separate rollback timeout, got %v", cleanup)
+		}
+	})
+}
