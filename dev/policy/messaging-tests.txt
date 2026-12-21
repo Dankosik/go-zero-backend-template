@@ -37,6 +37,7 @@ tests/adoption/invitations/internal/handler TestInvitationWinner/SaveTx
 tests/adoption/invitations/internal/handler TestInvitationWinner/SaveTxHidden
 tests/adoption/invitations/internal/handler TestInvitationWinner/QuotaFailure
 tests/adoption/invitations/internal/handler TestInvitationWinner/QuotaFailureHidden
+tests/adoption/invitations/internal/handler TestInvitationRollback
 tests/adoption/invitations/internal/handler TestLostInvitationReply/Commit
 tests/adoption/invitations/internal/handler TestLostInvitationReply/HTTP
 tests/adoption/invitations/internal/handler TestQuotaFailureIsNotAnAccessSourceFailure
