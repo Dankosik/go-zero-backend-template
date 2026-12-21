@@ -471,7 +471,8 @@ class MessagingShardsAndFailureOutput(unittest.TestCase):
                 "go", "list", "-mod=readonly", "-tags=messaging", "-f",
                 "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}",
                 "./tests/...", "./tests/adoption/testdata/messaging/...", "./tests/adoption/testdata/notes/...",
-                "./tests/adoption/testdata/booking/...", "./tests/adoption/invitations/testdata/...",
+                "./tests/adoption/testdata/booking/...", "./tests/adoption/invitations/testdata/cmd/...",
+                "./tests/adoption/invitations/testdata/jobs/...", "./tests/adoption/invitations/testdata/events/...",
             )
             tested = {line.split()[0] for line in full if line.startswith("tests/")}
             self.assertEqual({pkg.removeprefix(module + "/") for pkg in packages.split()}, tested)
