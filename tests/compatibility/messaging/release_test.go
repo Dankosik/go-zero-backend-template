@@ -110,9 +110,14 @@ func relayRegistry(pool *pgxpool.Pool, publisher *jetstream.Client) *jobs.Regist
 }
 
 func candidate(t *testing.T, db *pgx.Conn, pool *pgxpool.Pool, publisher *jetstream.Client) (string, func()) {
-	await(t, db, "SELECT NOT EXISTS(SELECT FROM app.river_leader)")
 	r := registry(pool, publisher)
 	jobs.Register(r, "default", 2, &reviewer{pool: pool})
+	return elect(t, db, pool, r)
+}
+
+func elect(t *testing.T, db *pgx.Conn, pool *pgxpool.Pool, r *jobs.Registry) (string, func()) {
+	t.Helper()
+	await(t, db, "SELECT NOT EXISTS(SELECT FROM app.river_leader)")
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- jobs.Run(ctx, pool, r) }()

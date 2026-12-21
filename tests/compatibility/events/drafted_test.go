@@ -9,13 +9,35 @@ import (
 	"time"
 
 	"example.com/backend/internal/platform/event"
+	"example.com/backend/internal/platform/testkit/retained"
 )
 
 func TestRetainedIdentities(t *testing.T) {
-	raw, err := os.ReadFile("drafted.json")
-	if err != nil {
+	retained.Cases{
+		"drafted.json":             checkDrafted,
+		"drafted_unsupported.json": checkUnsupportedType,
+	}.Check(t, os.DirFS("."), "drafted")
+}
+
+func checkUnsupportedType(t *testing.T, raw []byte) {
+	var messages map[string]event.Message
+	if err := json.Unmarshal(raw, &messages); err != nil {
 		t.Fatal(err)
 	}
+	id, err := event.Parse(messages["current"])
+	if len(messages) != 1 || err != nil || id.Type != "example.orders.drafted.v2" {
+		t.Fatalf("expected a well-formed envelope with the unsupported type, got %+v, error %v", id, err)
+	}
+	binding := event.Binding{
+		Subject: "orders.drafted.v1", Source: "urn:example:orders",
+		Type: "example.orders.drafted.v1", Schema: "urn:example:orders:drafted:v1",
+	}
+	if _, err := binding.Parse(messages["current"]); !errors.Is(err, event.ErrUnsupported) {
+		t.Fatalf("unsupported type returned %v", err)
+	}
+}
+
+func checkDrafted(t *testing.T, raw []byte) {
 	var messages map[string]event.Message
 	if err := json.Unmarshal(raw, &messages); err != nil {
 		t.Fatal(err)
@@ -38,14 +60,22 @@ func TestRetainedIdentities(t *testing.T) {
 	legacy.SHA256 = "6ff40f8808599bddec7ab381f370e54bbe5e4dd966294d5719792f4871573dc6"
 	conflict := legacy
 	conflict.TimeRaw = "2026-12-19T13:14:15.876543Z"
-	for name, want := range map[string]event.Identity{
+	valid := map[string]event.Identity{
 		"current": current, "legacy": legacy, "duplicate": legacy, "conflict": conflict,
-	} {
-		m := messages[name]
-		got, err := event.Parse(m)
-		if err != nil || got != want || event.ExtractID(m) != want.ID {
-			t.Errorf("%s identity %+v, error %v", name, got, err)
+	}
+	for name := range messages {
+		if _, ok := valid[name]; !ok && name != "ambiguous" {
+			t.Errorf("%s: missing reader expectation", name)
 		}
+	}
+	for name, want := range valid {
+		t.Run(name, func(t *testing.T) {
+			m := messages[name]
+			got, err := event.Parse(m)
+			if err != nil || got != want || event.ExtractID(m) != want.ID {
+				t.Errorf("identity %+v, error %v", got, err)
+			}
+		})
 	}
 	parseTime := func(s string) time.Time {
 		at, err := time.Parse(time.RFC3339Nano, s)

@@ -16,12 +16,12 @@ import (
 )
 
 type Config struct {
-	Address      string
-	Database     string
-	User         string
-	PasswordFile string
-	CAFile       string
-	MaxConns     int32
+	Address      string `json:"Address" yaml:"Address"`
+	Database     string `json:"Database" yaml:"Database"`
+	User         string `json:"User" yaml:"User"`
+	PasswordFile string `json:"PasswordFile" yaml:"PasswordFile"`
+	CAFile       string `json:"CAFile" yaml:"CAFile"`
+	MaxConns     int32  `json:"MaxConns" yaml:"MaxConns"`
 }
 
 const maxPostgresBackends = 1<<18 - 1

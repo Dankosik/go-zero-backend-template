@@ -1,17 +1,18 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 
+	"example.com/backend/internal/platform/local"
+	"example.com/backend/internal/platform/web"
 	"example.com/backend/services/quotes/internal/config"
+	"example.com/backend/services/quotes/internal/handler"
 	"example.com/backend/services/quotes/internal/svc"
 
-	"example.com/backend/internal/platform/web"
-	"example.com/backend/services/quotes/internal/handler"
-
-	"github.com/zeromicro/go-zero/core/conf"
+	"github.com/zeromicro/go-zero/core/logx"
 )
 
 func main() {
@@ -25,7 +26,7 @@ func main() {
 
 func run(file string) (err error) {
 	var c config.Config
-	if err := conf.Load(file, &c); err != nil {
+	if err := local.Load(file, &c); err != nil {
 		return err
 	}
 
@@ -33,19 +34,18 @@ func run(file string) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if closeErr := ctx.Close(); err == nil {
-			err = closeErr
-		}
-	}()
-
 	s, err := web.New("quotes", c.Config, ctx.Ready)
 	if err != nil {
-		return err
+		return errors.Join(err, ctx.Close())
 	}
 	defer s.Stop()
+	defer func() {
+		err = errors.Join(err, ctx.Close())
+		logx.Infow("quotes shutdown", logx.Field("phase", "logger_closing"))
+	}()
 	handler.RegisterHandlers(s, ctx)
 	s.StartWithOpts(web.Options(c.Config))
+	logx.Infow("quotes shutdown", logx.Field("phase", "users_done"))
 
 	return nil
 }

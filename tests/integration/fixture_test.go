@@ -12,6 +12,20 @@ import (
 	"text/template"
 )
 
+func TestNotesFixtureLint(t *testing.T) {
+	l := &lab{root: "../..", product: t.TempDir() + "/library"}
+	run(t, l.root, "go", "run", "./dev/generator", "new-project", "example.org/library", l.product, "--postgres", "--cache")
+	run(t, l.product, "go", "run", "./dev/generator", "add-service", "notes", "api")
+	l.installNotes(t, composition{Postgres: true, Cache: true})
+	l.lintNotes(t)
+}
+
+func (l *lab) lintNotes(t *testing.T) {
+	t.Helper()
+	run(t, l.product, "go", "vet", "-tags=data", "./services/notes/...")
+	run(t, l.product, "golangci-lint", "run", "--timeout=6m", "--build-tags=data", "--output.text.path=stderr", "./services/notes/...")
+}
+
 func (l *lab) installNotes(t *testing.T, c composition) {
 	t.Helper()
 	fixture := os.DirFS(l.root + "/tests/adoption/testdata/notes")
@@ -37,7 +51,7 @@ func (l *lab) installNotes(t *testing.T, c composition) {
 
 	const contract = "api/http/notes.api.tmpl"
 	install(contract)
-	run(t, l.product, "just", "generate")
+	run(t, l.product, "go", "run", "./dev/generator", "generate")
 	check(t, fs.WalkDir(fixture, ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err

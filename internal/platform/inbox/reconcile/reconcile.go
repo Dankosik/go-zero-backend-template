@@ -44,7 +44,7 @@ type Report struct {
 	OldestOpenAt         *time.Time `json:"oldest_open_at"`
 }
 
-func (s Subscription) Register(ctx context.Context, pool *pgxpool.Pool, broker js.JetStream, start uint64) error {
+func (s Subscription) Register(ctx context.Context, pool *pgxpool.Pool, broker js.JetStream, start uint64, window time.Duration) error {
 	if start == 0 || start >= math.MaxInt64 || s.LogicalConsumer == "" || s.Generation == "" ||
 		s.Filter == "" || s.Durable == "" || strings.ContainsAny(s.Filter+s.Durable, "*> \t\r\n") {
 		return ErrSubscription
@@ -53,7 +53,11 @@ func (s Subscription) Register(ctx context.Context, pool *pgxpool.Pool, broker j
 	if err != nil {
 		return err
 	}
-	created := stream.CachedInfo().Created.UnixNano()
+	info := stream.CachedInfo()
+	if window < 0 || window >= info.Config.MaxAge {
+		return ErrSubscription
+	}
+	created := info.Created.UnixNano()
 	_, err = pool.Exec(ctx, `INSERT INTO app.inbox_subscription
 		(logical_consumer,stream_generation,stream,source_created_ns,durable,subject_filter,start_sequence)
 		VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`,

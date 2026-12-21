@@ -24,11 +24,7 @@ func DoubleHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 		l := logic.NewDoubleLogic(r.Context(), svcCtx)
 		resp, err := l.Double(&req)
 		if err != nil {
-			code := http.StatusInternalServerError
-			if problem, ok := err.(interface{ HTTPStatus() int }); ok {
-				code = problem.HTTPStatus()
-			}
-			web.Problem(w, code)
+			web.Error(w, err)
 			return
 		}
 		httpx.OkJsonCtx(r.Context(), w, resp)

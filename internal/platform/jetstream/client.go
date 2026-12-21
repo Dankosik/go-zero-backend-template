@@ -16,11 +16,11 @@ import (
 )
 
 type Config struct {
-	URL         string
-	CAFile      string
-	CertFile    string
-	KeyFile     string
-	InboxPrefix string
+	URL         string `json:"URL" yaml:"URL"`
+	CAFile      string `json:"CAFile" yaml:"CAFile"`
+	CertFile    string `json:"CertFile" yaml:"CertFile"`
+	KeyFile     string `json:"KeyFile" yaml:"KeyFile"`
+	InboxPrefix string `json:"InboxPrefix" yaml:"InboxPrefix"`
 }
 
 type Client struct {

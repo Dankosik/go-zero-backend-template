@@ -5,15 +5,14 @@ import (
 	"errors"
 	"time"
 
-	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/outbox"
+	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/adoption/testdata/messaging/internal/drafted"
 	ordersv1 "example.com/backend/tests/adoption/testdata/messaging/internal/gen/events/orders/v1"
 	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/expiry"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 )
@@ -90,15 +89,7 @@ func (s Store) Save(ctx context.Context, req Request, permit func() bool) (Respo
 	if err != nil {
 		return Response{}, err
 	}
-	commitReturned := false
-	defer func() {
-		if commitReturned {
-			return
-		}
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
-		defer cancel()
-		_ = tx.Rollback(cleanup)
-	}()
+	defer func() { _ = postgres.Rollback(ctx, tx) }()
 	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout='650ms'; SET LOCAL statement_timeout='800ms'`); err != nil {
 		return Response{}, err
 	}
@@ -133,13 +124,11 @@ func (s Store) Save(ctx context.Context, req Request, permit func() bool) (Respo
 	if err := record(ctx, tx, s.Inserter, req, result, at); err != nil {
 		return Response{}, err
 	}
-	if err := ctx.Err(); err != nil {
-		return Response{}, err
-	}
-	err = tx.Commit(ctx)
-	commitReturned = true
-	if err != nil {
-		return Response{}, commitFailure(err)
+	if err := postgres.Commit(ctx, tx); err != nil {
+		if errors.Is(err, postgres.ErrCommitUnknown) {
+			return Response{}, errors.Join(ErrUnknown, err)
+		}
+		return Response{}, errors.Join(ErrUnavailable, err)
 	}
 	return result, nil
 }
@@ -156,14 +145,7 @@ func record(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], req Re
 	if err != nil {
 		return err
 	}
-	if trace := event.Traceparent(ctx); trace != "" {
-		msg.Header["traceparent"] = []string{trace}
-	}
-	pub, err := outbox.New(drafted.Destination, msg)
-	if err != nil {
-		return err
-	}
-	jobID, err := outbox.Enqueue(ctx, tx, client, pub)
+	pub, err := outbox.Record(ctx, tx, client, drafted.Destination, msg)
 	if err != nil {
 		return err
 	}
@@ -171,14 +153,13 @@ func record(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], req Re
 	if err := expiry.Schedule(ctx, tx, client, check, result.ExpiresAt); err != nil {
 		return err
 	}
-	binding := pub.Binding()
 	tag, err := tx.Exec(ctx, `INSERT INTO app.draft_request
         (tenant_id, principal_id, operation, idempotency_key, comparison_version,
          intent, response_version, http_status, response, draft_id, event_id,
          publication_job_id, publication_binding)
         VALUES ($1,$2,'create_draft',$3,1,$4,1,201,$5,$6,$7,$8,$9)`,
 		req.TenantID, req.PrincipalID, req.Key, req.Intent, result,
-		result.DraftID, pub.EventID, jobID, binding[:])
+		result.DraftID, pub.EventID, pub.JobID, pub.Binding[:])
 	if err != nil {
 		return err
 	}
@@ -186,17 +167,4 @@ func record(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], req Re
 		return ErrUnavailable
 	}
 	return nil
-}
-
-func commitFailure(err error) error {
-	if errors.Is(err, pgx.ErrTxCommitRollback) || pgconn.SafeToRetry(err) {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return context.DeadlineExceeded
-		}
-		return ErrUnavailable
-	}
-	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && (pg.Code == "40001" || pg.Code == "40P01") {
-		return ErrUnavailable
-	}
-	return ErrUnknown
 }

@@ -56,6 +56,12 @@ func TestEffectivePullBudget(t *testing.T) {
 	if !validLimits(cfg, time.Second) || validLimits(cfg, time.Second+1) || validLimits(cfg, 0) {
 		t.Fatal("attempt does not fit the acknowledgement window")
 	}
+	for _, batch := range []int{-1, 0, 1, 2} {
+		cfg.MaxRequestBatch = batch
+		if validLimits(cfg, time.Second) != (batch > 0) {
+			t.Fatalf("unexpected admission for max_batch=%d", batch)
+		}
+	}
 	cfg.MaxDeliver = 1
 	if validLimits(cfg, time.Second) {
 		t.Fatal("backoff exceeds delivery attempts")

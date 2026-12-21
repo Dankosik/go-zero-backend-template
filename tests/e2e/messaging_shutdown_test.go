@@ -3,6 +3,7 @@
 package e2e_test
 
 import (
+	"net"
 	"os"
 	"strings"
 	"syscall"
@@ -12,6 +13,73 @@ import (
 	"example.com/backend/tests/fixtures/broker"
 	"github.com/nats-io/nats.go/jetstream"
 )
+
+func TestOrdersShutdown(t *testing.T) {
+	l := newLab(t)
+	db := l.admin(t, "orders")
+	const connected = "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE usename='orders_app')"
+	disconnected := func() {
+		t.Helper()
+		await(t, "Orders sessions to close", func() bool { return !verified(t, db, connected) })
+	}
+	start := func(addr, profile string) *process {
+		t.Helper()
+		cfg := config(t, map[string]any{
+			"Profile": profile, "ListenOn": addr, "TimeoutMillis": 2000, "MaxBytes": 4096, "MaxConcurrent": 32,
+			"Peer": map[string]any{"Target": l.catalog, "TimeoutMillis": 400}, "Postgres": l.pg.Config("orders_app"),
+		})
+		return l.start(t, "orders", nil, "-f", cfg)
+	}
+	invalid := start(freeAddr(t), "invalid")
+	if invalid.wait(t) == nil || invalid.cmd.ProcessState.ExitCode() != 1 || strings.Contains(invalid.output(t), "logger_closing") {
+		t.Fatal("invalid configuration reached server startup")
+	}
+	disconnected()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	check(t, err)
+	defer listener.Close()
+	conflict := start(listener.Addr().String(), "local")
+	if conflict.wait(t) == nil {
+		t.Fatal("occupied port accepted")
+	}
+	output := conflict.output(t)
+	if !strings.Contains(output, "address already in use") || !strings.Contains(output, "logger_closing") || strings.Contains(output, "users_done") {
+		t.Fatalf("bind failure failed to unwind opened dependencies: %s", output)
+	}
+	disconnected()
+
+	gate := l.pg.Gate(t, "orders_app")
+	defer gate.Drop()
+	addr, api := l.startOrders(t, gate.Config, nil)
+	release := barrier(t, db, "draft_request", true)
+	result := make(chan reply, 1)
+	go func() { result <- request(t.Context(), addr, key, draftBody) }()
+	blocked(t, db, "orders_app", true)
+	gate.Hold()
+	release()
+	gate.Wait(t)
+	check(t, api.cmd.Process.Signal(syscall.SIGTERM))
+	await(t, "HTTP admission to close", func() bool {
+		api.running(t)
+		conn, err := net.DialTimeout("tcp4", addr, 50*time.Millisecond)
+		if err != nil {
+			return true
+		}
+		conn.Close()
+		return false
+	})
+	assertSQL(t, db, connected)
+	gate.Release()
+	(<-result).expect(t, 201, "draftId")
+	assertSQL(t, db, "SELECT count(*)=1 FROM app.draft_request")
+	check(t, api.wait(t))
+	disconnected()
+	output = api.output(t)
+	lastRequest, done, closing := strings.LastIndex(output, "http request"), strings.Index(output, "users_done"), strings.Index(output, "logger_closing")
+	if lastRequest < 0 || lastRequest >= done || done >= closing {
+		t.Fatalf("expected requests to drain before final diagnostics: %s", output)
+	}
+}
 
 func (l *lab) partialStartup(t *testing.T) {
 	t.Helper()
@@ -51,15 +119,23 @@ func (l *lab) drainBeforePublish(t *testing.T, addr string, stream jetstream.Str
 	})
 	worker.stop(t)
 	db := l.admin(t, "orders")
+	if !strings.Contains(worker.output(t), `"reason":"publication_unconfirmed"`) {
+		t.Fatal("publisher interruption missing from the attempt log")
+	}
 	assertSQL(t, db, `SELECT state IN ('available','retryable','scheduled') AND finalized_at IS NULL
+  AND attempt=1 AND errors[1]->>'error'='publication_unconfirmed'
   FROM app.river_job WHERE queue='publish'`)
 	revoked := l.startRelay(t, map[string]string{"RELAY_REVOKE_ORDERS": "1"})
 	await(t, "revoked publication held for repair", func() bool {
 		revoked.running(t)
 		return verified(t, db, `SELECT state='retryable' AND attempt=2 AND finalized_at IS NULL
+  AND errors[2]->>'error'='publication_not_authorized'
   FROM app.river_job WHERE queue='publish'`)
 	})
 	revoked.stop(t)
+	if !strings.Contains(revoked.output(t), `"reason":"publication_not_authorized"`) {
+		t.Fatal("publication veto missing from the attempt log")
+	}
 	info, err := stream.Info(t.Context())
 	check(t, err)
 	if info.State.Msgs != 0 {

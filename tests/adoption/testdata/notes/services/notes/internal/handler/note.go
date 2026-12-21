@@ -22,9 +22,5 @@ func writeNote(w http.ResponseWriter, r *http.Request, resp any, err error) {
 		httpx.OkJsonCtx(r.Context(), w, resp)
 		return
 	}
-	if problem, ok := err.(interface{ HTTPStatus() int }); ok {
-		web.Problem(w, problem.HTTPStatus())
-		return
-	}
-	web.Problem(w, http.StatusInternalServerError)
+	web.Error(w, err)
 }

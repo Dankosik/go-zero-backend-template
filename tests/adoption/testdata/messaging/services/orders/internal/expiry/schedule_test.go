@@ -6,14 +6,17 @@ import (
 	"os"
 	"testing"
 
+	"example.com/backend/internal/platform/testkit/retained"
 	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/expiry"
 )
 
 func TestRetainedExpiryArguments(t *testing.T) {
-	raw, err := os.ReadFile("../../../../../../../compatibility/jobs/order_draft_expiry_v1.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	retained.Cases{
+		"order_draft_expiry_v1.json": checkExpiryV1,
+	}.Check(t, os.DirFS("../../../../../../../compatibility/jobs"), "order_draft_expiry_")
+}
+
+func checkExpiryV1(t *testing.T, raw []byte) {
 	var got expiry.DraftExpiryCheck
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatal(err)

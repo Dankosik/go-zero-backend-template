@@ -95,7 +95,7 @@ func TestRedriveDisposition(t *testing.T) {
 		t.Fatalf("wrong subscriber: %v", err)
 	}
 	file := t.TempDir() + "/inspect.json"
-	raw, err := json.Marshal(config{Postgres: cluster.Config("audit_worker"), Approval: a})
+	raw, err := json.Marshal(map[string]any{"Postgres": cluster.Config("audit_worker"), "Approval": a})
 	check(t, err)
 	check(t, os.WriteFile(file, raw, 0600))
 	out, err := exec.CommandContext(ctx, "go", "run", ".", "-f", file).CombinedOutput()

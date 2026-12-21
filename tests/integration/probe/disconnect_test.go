@@ -90,7 +90,7 @@ func TestDelayedRead(t *testing.T) {
 	f.observed(t)
 	r.expect(t, 503, "unavailable")
 	assertSQL(t, admin, "SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE usename='notes_app' AND state='active')")
-	request(t.Context(), faultAPI, "/livez", "").expect(t, 200, "")
+	get(t.Context(), faultAPI, "/livez").expect(t, 200, "")
 }
 
 func commitBarrier(t *testing.T, operator *pgx.Conn, id int) {

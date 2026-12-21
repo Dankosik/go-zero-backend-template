@@ -13,6 +13,12 @@ operation creates a charge or requires a customer identity.
 * `POST /v1/notes/rename` takes a positive `id`, a positive `expected` revision below the maximum signed 64-bit integer, a nonzero lowercase canonical UUID `op` and a UTF-8 `title` of 1–512 bytes without NUL. Keep the key and exact input before sending. A success returns 200 with the accepted revision. A later successful change cannot alter that reply.
 * A revision conflict or reused key with a different input returns 409 `conflict`. Resource refusal returns 503. A known timeout can return 504. A lost commit reply returns 500 `outcome_unknown` while HTTP still works. After this response or a lost transport, reconcile at the primary and use only the identical request and key. Ordinary 500 remains `internal`.
 
+## Bind a request by source
+
+In the [mounted price example](../internal/platform/web/binding_test.go), `GET /v1/prices/42?units=2` with `X-Region: na` reads `42` from `path`, `2` from `form` and `na` from `header`. Send no body. A repeated scalar `units` uses the first nonempty value. Missing required metadata, invalid numbers and a body on a bodyless request return 400 before logic runs.
+
+The fixture's PATCH also requires one JSON object with a nonnegative `value`. Only body fields are JSON members. Values in the route, query and headers cannot be replaced by JSON, including by using a Go field name. The same size and representation rules apply as for Quotes. A protected operation checks access before binding any body.
+
 ## Request a quote
 
 Send `POST /v1/quotes` with `Content-Type: application/json` and one uncompressed UTF-8 JSON object.
@@ -64,16 +70,18 @@ internal errors and addresses.
 
 | HTTP status | `code` | Meaning |
 | ---: | --- | --- |
-| 400 | `invalid_request` | The JSON object or field values violate the contract. |
+| 400 | `invalid_request` | The body or declared request parameters violate the contract. |
 | 404 | `not_found` | No route matches the path. |
-| 405 | `method_not_allowed` | The static route uses a different method. See Allow. |
-| 408 | `request_timeout` | The upload timed out or the caller canceled while the connection was still writable. |
+| 405 | `method_not_allowed` | The path matches a static or parameterized route for other methods. `Allow` lists each matching method once, in any order. |
+| 408 | `request_timeout` | The connection read deadline expired before the server received the complete request body. |
 | 413 | `too_large` | The request body exceeds MaxBytes (4,096 bytes by default, inclusive, including whitespace). |
 | 415 | `unsupported_media_type` | The request does not declare a supported JSON media type. |
-| 500 | `internal` | Internal failure before committing a response. |
+| 500 | `internal` | Internal failure, including a handler that returns without a response after cancellation or expiry of its own deadline. |
 | 502 | `invalid_reply` | Rates returned an incomplete, mismatched or out-of-range reply. |
 | 503 | `unavailable` | Admission is full, shutdown has started or Rates is unavailable. |
 | 504 | `timeout` | The rate lookup exceeded its deadline. |
+
+A disconnected caller may receive no response. A handler can still report a known result after its context ends. For writes, follow the operation's recovery rules. A generic failure or lost response does not establish whether a write committed.
 
 ## Standalone calculation
 

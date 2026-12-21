@@ -1,6 +1,59 @@
 package local
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+type ownerConfig struct {
+	Config
+	Peer    Peer
+	Display struct{ Prefix string }
+}
+
+func (c ownerConfig) Validate() error { return c.Peer.Validate(c.Config) }
+
+func TestServerConfig(t *testing.T) {
+	const valid = `Profile: local
+ListenOn: 127.0.0.1:8080
+TimeoutMillis: 1000
+MaxConcurrent: 32
+MaxBytes: 512
+Peer:
+  Target: 127.0.0.1:8081
+  TimeoutMillis: 500
+Display:
+  Prefix: public
+`
+	file := filepath.Join(t.TempDir(), "service.yaml")
+	for _, tc := range []struct {
+		name, input string
+		accept      bool
+	}{
+		{"owner", valid, true},
+		{"extra", valid + "MaxBytez: 256\n", true},
+		{"case", strings.Replace(valid, "MaxBytes", "maxbytes", 1), true},
+		{"missing", strings.Replace(valid, "MaxBytes", "MaxBytez", 1), false},
+		{"duplicate", valid + "MaxBytes: 256\n", false},
+		{"duplicate case", valid + "maxbytes: 256\n", false},
+		{"nested duplicate", valid + "  Prefix: private\n", false},
+		{"ambiguous peer", strings.Replace(valid, "  Target:", "  target: 127.0.0.1:8083\n  Target:", 1), false},
+		{"second", valid + "---\nMaxBytes: 256\n", false},
+		{"self", strings.Replace(valid, "8081", "8080", 1), false},
+		{"address", strings.Replace(valid, "127.0.0.1", "0.0.0.0", 1), false},
+	} {
+		if err := os.WriteFile(file, []byte(tc.input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var c ownerConfig
+		err := Load(file, &c)
+		if (err == nil) != tc.accept || err == nil && (c.MaxBytes != 512 || c.Display.Prefix != "public") {
+			t.Errorf("%s: config=%+v err=%v", tc.name, c, err)
+		}
+	}
+}
 
 func TestConfigValidateBounds(t *testing.T) {
 	minimum := Config{Profile: "local", ListenOn: "127.0.0.1:1", TimeoutMillis: 100, MaxBytes: 256, MaxConcurrent: 1}

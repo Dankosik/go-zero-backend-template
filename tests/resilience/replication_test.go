@@ -130,7 +130,7 @@ func TestReplicatedDelivery(t *testing.T) {
 	stream := b.provision(t, draftStream, draftSubject)
 	advisories := b.provision(t, "JS_ADVISORIES", "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES."+draftStream+"."+auditDurable)
 	consumer := auditPull(t, stream, auditDurable, 1, 750*time.Millisecond)
-	restoreCheck(t, subscription("original").Register(t.Context(), pool, b, 1))
+	restoreCheck(t, subscription("original").Register(t.Context(), pool, b, 1, 0))
 	republish(t, b, pub, 1)
 	pullAt(t, consumer, 1, 1)
 	cluster := replicated(t, stream, consumer)

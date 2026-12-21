@@ -10,6 +10,7 @@ import (
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
+	"github.com/zeromicro/go-zero/core/syncx"
 	"github.com/zeromicro/go-zero/zrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -52,7 +53,7 @@ func NewServer(name string, c local.Config, register func(*grpc.Server)) (*zrpc.
 }
 
 func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}) grpc.UnaryServerInterceptor {
-	slots := make(chan struct{}, limit)
+	slots := syncx.NewLimit(limit)
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (reply any, err error) {
 		defer func() {
 			if recover() != nil {
@@ -66,12 +67,10 @@ func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}) grp
 			return nil, status.Error(codes.Unavailable, "shutting down")
 		default:
 		}
-		select {
-		case slots <- struct{}{}:
-			defer func() { <-slots }()
-		default:
+		if !slots.TryBorrow() {
 			return nil, status.Error(codes.ResourceExhausted, "busy")
 		}
+		defer func() { _ = slots.Return() }()
 
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()

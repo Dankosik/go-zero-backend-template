@@ -7,8 +7,6 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
-	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -22,7 +20,6 @@ import (
 
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/probe"
-	"example.com/backend/tests/adoption"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
 
@@ -63,14 +60,10 @@ func runGo(t *testing.T, dir string, args ...string) {
 func newLab(t *testing.T) *lab {
 	t.Helper()
 	t.Setenv("GOWORK", "off")
-	const module = "example.org/rehearsal"
-	l := &lab{root: t.TempDir() + "/product", bin: t.TempDir(), calls: t.TempDir() + "/calls"}
-	runGo(t, "../..", "run", "./dev/generator", "new-project", module, l.root, "--outbox", "--inbox", "--idempotency")
-	runGo(t, l.root, "run", "./dev/generator", "add-service", "solo", "api")
-	adoption.InstallMessaging(t, l.root, module)
-	runGo(t, l.root, "mod", "tidy")
+	l := &lab{root: "../adoption/testdata/messaging", bin: t.TempDir(), calls: t.TempDir() + "/calls"}
+	runGo(t, "../..", "build", "-mod=readonly", "-o", l.bin+"/solo", "./services/standalone/cmd/standalone")
 	runGo(t, l.root, "build", "-mod=readonly", "-o", l.bin,
-		"./services/solo/cmd/solo", "./services/catalog/cmd/catalog",
+		"./services/catalog/cmd/catalog",
 		"./services/orders/cmd/orders", "./services/orders/cmd/orders-worker",
 		"./services/audit/cmd/audit", "./services/audit/cmd/audit-reconcile")
 	l.pg = pgtest.Start(t)
@@ -295,19 +288,20 @@ func requestAs(ctx context.Context, address, key, body, token string) reply {
 	req.Header.Set("Tracestate", "test="+probe.Marker)
 	req.Header.Set("Baggage", "test="+probe.Marker)
 	req.Header.Set("Idempotency-Key", strconv.Quote(key))
-	res, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
-	if err != nil {
-		return reply{err: err}
+	res := probe.Send(req, 4096)
+	if bytes.Contains(res.Body, []byte(buyer)) {
+		return reply{err: errors.New("sensitive Orders response")}
 	}
-	data, err := io.ReadAll(io.LimitReader(res.Body, 4097))
-	err = errors.Join(err, res.Body.Close())
-	if len(data) > 4096 || bytes.Contains(data, []byte(probe.Marker)) || strings.Contains(fmt.Sprint(res.Header, res.Trailer), probe.Marker) || bytes.Contains(data, []byte(buyer)) {
-		return reply{err: errors.New("oversized or sensitive Orders response")}
-	}
-	return reply{res.StatusCode, string(data), err, res.Header.Get("Traceparent")}
+	return reply{res.Status, string(res.Body), res.Err, res.Header.Get("Traceparent")}
 }
 
 func solo(ctx context.Context, address string) reply {
-	r := probe.Send(ctx, "http://"+address+"/v1/double", `{"value":5}`, "", 4096)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+address+"/v1/double", strings.NewReader(`{"value":5}`))
+	if err != nil {
+		return reply{err: err}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	probe.Mark(req)
+	r := probe.Send(req, 4096)
 	return reply{status: r.Status, body: string(r.Body), err: r.Err}
 }

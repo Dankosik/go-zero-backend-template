@@ -25,6 +25,20 @@ type Delivery struct {
 	Final           bool
 }
 
+type Apply func(context.Context, pgx.Tx, Delivery) error
+
+func Handle[T any](decode func(event.Message) (event.Identity, T, error), effect func(context.Context, pgx.Tx, Delivery, event.Identity, T) error) Apply {
+	return func(ctx context.Context, tx pgx.Tx, d Delivery) error {
+		id, fact, err := decode(d.Message)
+		if err != nil {
+			return err
+		}
+		return ApplyTx(ctx, tx, d, id, func(ctx context.Context, tx pgx.Tx) error {
+			return effect(ctx, tx, d, id, fact)
+		})
+	}
+}
+
 func ApplyTx(ctx context.Context, tx pgx.Tx, d Delivery, id event.Identity, effect func(context.Context, pgx.Tx) error) error {
 	tag, err := tx.Exec(ctx, `INSERT INTO app.inbox
         (logical_consumer, event_id, subject, ce_source, ce_type, ce_subject,

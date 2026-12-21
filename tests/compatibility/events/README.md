@@ -12,6 +12,8 @@ The fixture targets `ORDERS` on `orders.drafted.v1`. Each message describes a dr
 | `conflict` | Only the occurrence spelling changes. The two strings represent the same instant and produce distinct identities. |
 | `ambiguous` | Reject the repeated type and mixed-case IDs. Preserve all values for investigation. |
 
+[drafted_unsupported.json](drafted_unsupported.json) keeps the current payload and changes the event type to v2. The generic envelope reader accepts the layout. The Orders reader must return `event.ErrUnsupported`. Add every new `drafted*.json` and its expected records to both `TestRetainedIdentities` and `TestRetainedOrders`.
+
 Run from the template root with no external services.
 
 ```sh

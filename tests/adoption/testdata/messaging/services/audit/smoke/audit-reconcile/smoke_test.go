@@ -16,7 +16,7 @@ func TestSmoke(t *testing.T) {
 	ctx, pool, reader := smoke.Worker(t, "audit", "")
 	sub := reconcile.Subscription{LogicalConsumer: "audit.order_drafted", Generation: "g1", Stream: drafted.Destination, Filter: drafted.Subject, Durable: "AUDIT_ORDER_DRAFTED"}
 	if os.Getenv("SMOKE_MODE") == "setup" {
-		smoke.Check(t, sub.Register(ctx, pool, reader.JS, 1))
+		smoke.Check(t, sub.Register(ctx, pool, reader.JS, 1, 0))
 		return
 	}
 	var complete bool

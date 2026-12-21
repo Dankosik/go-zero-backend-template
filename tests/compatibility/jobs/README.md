@@ -2,6 +2,8 @@
 
 `publish_event_v1.json` freezes an Orders event with a nanosecond timestamp. The compatibility test checks the original bytes, ID, route, trace handling and decision binding. Decode this example with each supported reader. `order_draft_expiry_v1.json` is independently decoded by the service's expiry test.
 
+Add each new `publish_event_*.json` to `TestRetainedPublication` and each `order_draft_expiry_*.json` to `TestRetainedExpiryArguments`. Keep the original files unchanged. Each named subtest runs the corresponding reader.
+
 Run ordinary checks from the template root.
 
 ```sh
@@ -15,6 +17,18 @@ go test -count=1 -tags messaging ./tests/adoption/testdata/messaging/services/or
 ```
 
 The first publication test sends a real request to an unread reply inbox. River must retry the exact bytes and ID and obtain the duplicate acknowledgement. The test widens the duplicate window to 30 seconds for the retry scheduler. The repair test interrupts the final claim before Work and after PubAck, ages the claim times and lets the replacement leader rescue both. It also supplies a cancelled job. Check retained stream evidence, final River rows, binding verification, unauthorized attempts and the decision journal after an interrupted transaction.
+
+## Retiring a job kind
+
+The [retained state checks](../messaging/river_test.go) need a local Docker daemon and run without NATS.
+
+```sh
+go test -count=1 -tags messaging -run '^TestRetainedRiverHistory$' ./tests/compatibility/messaging
+```
+
+Each case starts with one v1 review. An expiry worker without that registration must refuse leadership and leave the row untouched. With v1 registered for maintenance it can schedule and rescue across queues. A replacement v2 executor must read the v1 alias, preserve the original event ID and complete the job.
+
+For pending and final states, compare the application and worker logins using `JobRetryTx`. The test delays cleanup of the 30-day-old completed row with a table lock so retry can win after election. This isolates what the worker credential permits. Even though `repair.Lock` rejects local work, a separate River client can retry it under the same worker login. See the [retirement procedure](../../../internal/platform/jobs/README.md#leader-policy-and-rollout).
 
 ## Orders operator procedure
 

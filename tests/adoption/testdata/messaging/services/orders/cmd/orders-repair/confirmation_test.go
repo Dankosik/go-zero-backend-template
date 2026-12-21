@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
+	"github.com/zeromicro/go-zero/core/logx/logtest"
 
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs"
@@ -61,6 +63,40 @@ func TestLostPublishConfirmation(t *testing.T) {
 	check(t, db.QueryRow(ctx, "SELECT args FROM app.river_job WHERE kind=$1", outbox.Kind).Scan(&original))
 	want, err := original.Message()
 	check(t, err)
+	log := logtest.NewCollector(t)
+	first := jobs.NewRegistry()
+	rehearsal.RegisterExpiry(first, worker)
+	entered := make(chan struct{})
+	jobs.Register(first, outbox.Queue, 1, &relay.Worker{
+		Authorize: func(ctx context.Context, _ int64, _ outbox.PublishEventV1) error {
+			close(entered)
+			<-ctx.Done()
+			return fmt.Errorf("private-marker: %w", ctx.Err())
+		},
+		Publish: func(context.Context, string, *nats.Msg) (*js.PubAck, error) {
+			t.Error("publisher entered on interrupted authorization")
+			return nil, jetstream.ErrUnconfirmed
+		},
+	})
+	before, interrupt := context.WithCancel(ctx)
+	defer interrupt()
+	stopped := make(chan error, 1)
+	go func() { stopped <- jobs.Run(before, worker, first) }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("authorization not reached")
+	case err := <-stopped:
+		t.Fatalf("first worker exited before authorization: %v", err)
+	}
+	interrupt()
+	check(t, <-stopped)
+	waitFor(t, db, `SELECT state='available' AND attempt=0 AND coalesce(cardinality(errors),0)=0
+		FROM app.river_job WHERE kind=$1`, outbox.Kind)
+	if !bytes.Contains(log.Bytes(), []byte(`"outcome":"interrupted"`)) || bytes.Contains(log.Bytes(), []byte("private-marker")) {
+		t.Fatal("interrupted authorization missing or exposed private data")
+	}
+	log.Reset()
 	var sends atomic.Int32
 	r := jobs.NewRegistry()
 	rehearsal.RegisterExpiry(r, worker)
@@ -85,14 +121,21 @@ func TestLostPublishConfirmation(t *testing.T) {
 			if err := publisher.Conn.FlushWithContext(ctx); err != nil {
 				return nil, err
 			}
-			return nil, jetstream.ErrUnconfirmed
+			return nil, fmt.Errorf("private-marker: %w", jetstream.ErrUnconfirmed)
 		},
 	})
 	workerCtx, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- jobs.Run(workerCtx, worker, r) }()
-	defer func() { stop(); check(t, <-done) }()
+	defer func() {
+		stop()
+		check(t, <-done)
+		if !bytes.Contains(log.Bytes(), []byte(`"reason":"publication_unconfirmed"`)) || bytes.Contains(log.Bytes(), []byte("private-marker")) {
+			t.Fatal("lost confirmation missing or disclosed the raw error in the log")
+		}
+	}()
 	waitFor(t, db, `SELECT state='completed' AND attempt=2 AND cardinality(errors)=1
+		AND errors[1]->>'error'='publication_unconfirmed' AND errors::text NOT LIKE '%private-marker%'
 		AND metadata->'publication' @> '{"stream":"ORDERS","sequence":1,"duplicate":true}'
 		FROM app.river_job WHERE kind=$1`, outbox.Kind)
 	raw, err := stream.GetMsg(ctx, 1)

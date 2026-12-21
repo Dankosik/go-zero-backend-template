@@ -24,6 +24,12 @@ const (
 
 var ErrInvalid = errors.New("publication_invalid")
 
+type Recording struct {
+	EventID string
+	JobID   int64
+	Binding [32]byte
+}
+
 type PublishEventV1 struct {
 	EnvelopeVersion     int                 `json:"envelope_version"`
 	Destination         string              `json:"destination"`
@@ -121,10 +127,29 @@ func (pub PublishEventV1) message(parse func(event.Message) (event.Identity, err
 	return msg, id, nil
 }
 
+func Record(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], destination string, msg event.Message) (Recording, error) {
+	pub, err := New(destination, msg)
+	if err != nil {
+		return Recording{}, err
+	}
+	if pub.ApprovedTraceparent == "" {
+		pub.ApprovedTraceparent = event.Traceparent(ctx)
+	}
+	jobID, err := insert(ctx, tx, client, pub)
+	if err != nil {
+		return Recording{}, err
+	}
+	return Recording{EventID: pub.EventID, JobID: jobID, Binding: pub.Binding()}, nil
+}
+
 func Enqueue(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], pub PublishEventV1) (int64, error) {
 	if _, _, err := pub.message(event.Parse, false); err != nil {
 		return 0, err
 	}
+	return insert(ctx, tx, client, pub)
+}
+
+func insert(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], pub PublishEventV1) (int64, error) {
 	result, err := client.InsertTx(ctx, tx, pub, &river.InsertOpts{Queue: Queue})
 	if err != nil {
 		return 0, err

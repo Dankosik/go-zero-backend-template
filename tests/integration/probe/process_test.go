@@ -28,7 +28,7 @@ import (
 func TestMarkers(t *testing.T) {
 	ctx := t.Context()
 	awaitReady(t, api)
-	request(ctx, api, "/missing/"+probe.Marker, "").expect(t, 404, "not_found")
+	get(ctx, api, "/missing/"+probe.Marker).expect(t, 404, "not_found")
 	request(ctx, api, rename, `{"extra":"`+probe.Marker+`"}`).expect(t, 400, "invalid_request")
 	admin := session(t, "postgres")
 	execSQL(t, admin, `CREATE SEQUENCE app.signal_count;
@@ -68,16 +68,16 @@ CREATE TRIGGER mark BEFORE INSERT ON app.edit FOR EACH ROW EXECUTE FUNCTION app.
 		resp.Body.Close()
 	}
 	request(ctx, api, rename, change(207, 1, 207, probe.Marker)).expect(t, 503, "unavailable")
-	request(ctx, api, "/readyz", "").expect(t, 503, "unavailable")
-	request(ctx, api, "/livez", "").expect(t, 200, "")
+	get(ctx, api, "/readyz").expect(t, 503, "unavailable")
+	get(ctx, api, "/livez").expect(t, 200, "")
 }
 
 func TestEngineOffline(t *testing.T) {
 	for _, endpoint := range []string{api, replica} {
-		request(t.Context(), endpoint, "/livez", "").expect(t, 200, "")
-		request(t.Context(), endpoint, "/readyz", "").expect(t, 503, "unavailable")
+		get(t.Context(), endpoint, "/livez").expect(t, 200, "")
+		get(t.Context(), endpoint, "/readyz").expect(t, 503, "unavailable")
 		request(t.Context(), endpoint, "/v1/notes/get", item(5)).expect(t, 503, "unavailable")
-		request(t.Context(), endpoint, "/livez", "").expect(t, 200, "")
+		get(t.Context(), endpoint, "/livez").expect(t, 200, "")
 	}
 }
 
@@ -97,10 +97,10 @@ func TestCurrentCredentials(t *testing.T) {
 
 func TestStaleRoots(t *testing.T) {
 	ctx := t.Context()
-	request(ctx, api, "/livez", "").expect(t, 200, "")
-	request(ctx, api, "/readyz", "").expect(t, 503, "unavailable")
+	get(ctx, api, "/livez").expect(t, 200, "")
+	get(ctx, api, "/readyz").expect(t, 503, "unavailable")
 	request(ctx, api, display, item(210)).expect(t, 503, "unavailable")
-	request(ctx, api, "/livez", "").expect(t, 200, "")
+	get(ctx, api, "/livez").expect(t, 200, "")
 }
 
 func TestStaleACL(t *testing.T) {
@@ -109,7 +109,7 @@ func TestStaleACL(t *testing.T) {
 	awaitReady(t, api)
 	checkACL(t, op)
 	request(ctx, api, display, item(209)).expect(t, 200, representation(209))
-	request(ctx, api, "/readyz", "").expect(t, 200, "")
+	get(ctx, api, "/readyz").expect(t, 200, "")
 	if count, err := op.Exists(ctx, key(209)).Result(); err != nil || count != 0 {
 		t.Fatal("old cache login filled an application key")
 	}
@@ -218,8 +218,8 @@ func signalAndCheckDrain(t *testing.T, pid int) {
 		}
 		r.expect(t, 200, `{"result":14}`)
 	}
-	request(ctx, api, "/readyz", "").expect(t, 503, "unavailable")
-	request(ctx, api, "/livez", "").expect(t, 200, "")
+	get(ctx, api, "/readyz").expect(t, 503, "unavailable")
+	get(ctx, api, "/livez").expect(t, 200, "")
 }
 
 func writes(t *testing.T, op *redis.Client) [2]int {

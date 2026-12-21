@@ -15,13 +15,33 @@ import (
 )
 
 var (
-	ErrRegistry     = errors.New("job_registry_invalid")
-	ErrUnknownKind  = errors.New("job_kind_unregistered")
-	ErrDrainTimeout = errors.New("job_drain_timeout")
-	errStartup      = errors.New("job_startup_failed")
-	errFailed       = errors.New("job_failed")
-	errPanic        = errors.New("job_panic")
+	ErrRegistry          = errors.New("job_registry_invalid")
+	ErrUnknownKind       = errors.New("job_kind_unregistered")
+	ErrDrainTimeout      = errors.New("job_drain_timeout")
+	ErrAccess            = errors.New("job_access_check_failed")
+	ErrNotAuthorized     = errors.New("publication_not_authorized")
+	ErrBrokerUnavailable = errors.New("publication_unavailable")
+	ErrRejected          = errors.New("publication_rejected")
+	ErrUnconfirmed       = errors.New("publication_unconfirmed")
+	errStartup           = errors.New("job_startup_failed")
+	errFailed            = errors.New("job_failed")
+	errPanic             = errors.New("job_panic")
 )
+
+func StartupReason(err error) string {
+	switch {
+	case errors.Is(err, ErrRegistry):
+		return ErrRegistry.Error()
+	case errors.Is(err, ErrUnknownKind):
+		return "job_kind_unregistered, restore a worker with compatible job decoders before retrying"
+	case errors.Is(err, ErrAccess):
+		return ErrAccess.Error()
+	case errors.Is(err, ErrDrainTimeout):
+		return ErrDrainTimeout.Error()
+	default:
+		return errStartup.Error()
+	}
+}
 
 const (
 	retainIndefinitely   time.Duration = -1
@@ -155,9 +175,14 @@ func (a admission) Work(ctx context.Context, job *rivertype.JobRow, next func(co
 		} else if err != nil {
 			outcome, err = classifyFailure(ctx, err)
 		}
+		var reason string
+		if err != nil {
+			reason = err.Error()
+		}
 		logx.WithContext(ctx).WithDuration(time.Since(start)).Infow("river attempt",
 			logx.Field("queue", job.Queue), logx.Field("kind", job.Kind),
 			logx.Field("attempt", job.Attempt), logx.Field("outcome", outcome),
+			logx.Field("reason", reason),
 			logx.Field("overdue_ms", max(0, start.Sub(job.ScheduledAt).Milliseconds())))
 	}()
 	return next(ctx)
@@ -167,6 +192,10 @@ func classifyFailure(ctx context.Context, err error) (string, error) {
 	for ; err != nil; err = errors.Unwrap(err) {
 		if _, ok := err.(*river.JobCancelError); ok {
 			return "cancelled", river.JobCancel(errFailed)
+		}
+		switch err {
+		case ErrNotAuthorized, ErrBrokerUnavailable, ErrRejected, ErrUnconfirmed:
+			return "failed", err
 		}
 		if ctx.Err() == context.Canceled && (err == context.Canceled || err == context.Cause(ctx)) {
 			return "interrupted", context.Canceled

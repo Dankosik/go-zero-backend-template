@@ -12,6 +12,23 @@
 
 See [source ownership](../decisions/003-distribution.md) for the adoption model and [backend handoff](../decisions/007-release.md) for deployment inputs.
 
+### Example with one HTTP operation
+
+Take the [Standalone command](../../services/standalone/cmd/standalone/main.go), its service `internal` directory and local YAML, the [HTTP contract](../../api/http/standalone.api), the [web package](../../internal/platform/web) and [local server settings](../../internal/platform/local/config.go) with their tests. Keep the license. The separate `local/recovery` package is for one-shot operations. Use a new module path, update application imports and regenerate the contract bindings with the pinned goctl in a temporary directory with the same module layout. Bring back only `handler/routes.go` and `types/types.go`. Preserve the application handler and logic.
+
+For goctl 1.11.0, give the temporary module its own workspace. From the temporary directory containing the product's `go.mod` and the copied contract, run the following in a subshell.
+
+```sh
+(
+  export GOWORK="$PWD/go.work"
+  go work init .
+  mkdir -p services/standalone
+  goctl api go --api api/http/standalone.api --dir services/standalone
+)
+```
+
+Run `go mod tidy` and `go test -count=1 ./...` with workspace discovery disabled in the product. Change the multiplier to three and confirm [TestHTTPOperation](../../services/standalone/internal/handler/operation_test.go) reports 15 where it expected 10. Update the assertion for the new rule. Start the command with the product's own listener and confirm a duplicate `value` returns 400. To port a routing fix, run `TestAllowUsesCleanedPathAndAllRegisteredMethods` before and after the change in `internal/platform/web`. Check the operation again.
+
 ## Work in this checkout
 
 The following procedures use the commands currently installed in this repository. The exporter, component installer and their metadata are [scheduled for removal](../roadmap.md#simplify-the-existing-template). Keep them separate from the product’s runtime dependencies.

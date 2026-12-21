@@ -80,8 +80,8 @@ func (l *lab) offlineDraft(t *testing.T) outbox.PublishEventV1 {
 	db := l.admin(t, "orders")
 	gate := l.pg.Gate(t, "orders_app")
 	first, _ := l.startOrders(t, gate.Config, nil)
-	other, _ := l.startOrders(t, l.pg.Config("orders_app"), nil)
-	missing := probe.Send(ctx, "http://"+first+"/missing?secret="+probe.Marker, "", "", 4096)
+	other, replica := l.startOrders(t, l.pg.Config("orders_app"), nil)
+	missing := probe.Get(ctx, "http://"+first+"/missing?secret="+probe.Marker, 4096)
 	if missing.Err != nil || missing.Status != 404 {
 		t.Fatal("expected sanitized 404 response")
 	}
@@ -126,7 +126,9 @@ func (l *lab) offlineDraft(t *testing.T) outbox.PublishEventV1 {
 	request(ctx, other, key, changed).expect(t, 422, "idempotency_payload_mismatch")
 	request(ctx, other, key, draftBody).expect(t, 201, accepted.body)
 	l.peer.stop(t)
-	ready := probe.Send(ctx, "http://"+other+"/readyz", "", "", 4096)
+	replica.stop(t)
+	other, _ = l.startOrders(t, l.pg.Config("orders_app"), nil)
+	ready := probe.Get(ctx, "http://"+other+"/readyz", 4096)
 	if ready.Err != nil || ready.Status != 200 {
 		t.Fatal("Orders lost replay readiness when Catalog stopped")
 	}

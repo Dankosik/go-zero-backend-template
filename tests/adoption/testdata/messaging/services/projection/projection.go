@@ -179,22 +179,14 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, d inbox.Delivery, id eve
 		return err
 	}
 	msg.Header["ce-causationid"] = []string{id.ID}
-	if trace := event.Traceparent(ctx); trace != "" {
-		msg.Header["traceparent"] = []string{trace}
-	}
-	pub, err := outbox.New(destination, msg)
+	pub, err := outbox.Record(ctx, tx, s.inserter, destination, msg)
 	if err != nil {
 		return err
 	}
-	job, err := outbox.Enqueue(ctx, tx, s.inserter, pub)
-	if err != nil {
-		return err
-	}
-	binding := pub.Binding()
 	tag, err := tx.Exec(ctx, `UPDATE app.projection_changes SET status='applied',
 		continuation_id=$3, publication_job_id=$4, publication_binding=$5
 		WHERE logical_consumer=$1 AND event_id=$2 AND status='pending'`,
-		d.LogicalConsumer, id.ID, pub.EventID, job, binding[:])
+		d.LogicalConsumer, id.ID, pub.EventID, pub.JobID, pub.Binding[:])
 	if err == nil && tag.RowsAffected() != 1 {
 		return inbox.ErrConflict
 	}

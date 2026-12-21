@@ -25,7 +25,10 @@ func TestClientReservesTimeForCaller(t *testing.T) {
 		for _, tc := range []struct{ parent, want time.Duration }{
 			{time.Second, 400 * time.Millisecond},
 			{425 * time.Millisecond, 375 * time.Millisecond},
+			{350 * time.Millisecond, 300 * time.Millisecond},
 			{200 * time.Millisecond, 150 * time.Millisecond},
+			{100 * time.Millisecond, 50 * time.Millisecond},
+			{local.CallerReserve + time.Nanosecond, time.Nanosecond},
 			{50 * time.Millisecond, 0},
 			{10 * time.Millisecond, 0},
 		} {
@@ -44,6 +47,15 @@ func TestClientReservesTimeForCaller(t *testing.T) {
 				t.Errorf("parent %s: budget %s, error %v, parent error %v", tc.parent, budget, err, parent.Err())
 			}
 			cancel()
+		}
+		parent, cancel := context.WithTimeout(t.Context(), local.CallerReserve)
+		cancel()
+		err := call(parent, "", nil, nil, nil, func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+			t.Fatal("sent a canceled request")
+			return nil
+		})
+		if status.Code(err) != codes.Canceled {
+			t.Errorf("canceled at the reserve boundary: %v", err)
 		}
 	})
 }

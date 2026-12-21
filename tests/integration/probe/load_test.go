@@ -41,7 +41,7 @@ func TestOffline(t *testing.T) {
 		t.Fatal("expected exactly four concurrent reads")
 	}
 	for _, endpoint := range []string{api, replica} {
-		request(ctx, endpoint, "/readyz", "").expect(t, 200, "")
+		get(ctx, endpoint, "/readyz").expect(t, 200, "")
 		request(ctx, endpoint, "/v1/notes/get", item(5)).expect(t, 200, representation(5))
 	}
 	for step, many := range []bool{false, true} {
@@ -72,7 +72,7 @@ func TestOffline(t *testing.T) {
 			}()
 			if i == 48 {
 				go func() { results <- sample{r: request(ctx, api, rename, change(note, 1, note, "committed")), id: -1} }()
-				go func() { results <- sample{r: request(ctx, replica, "/readyz", ""), id: -2} }()
+				go func() { results <- sample{r: get(ctx, replica, "/readyz"), id: -2} }()
 			}
 		}
 		ok, rejected := 0, 0

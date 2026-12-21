@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,7 +19,9 @@ import (
 	"example.com/backend/internal/platform/local"
 	"example.com/backend/internal/platform/web"
 	"github.com/zeromicro/go-zero/core/logx"
+	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
+	"github.com/zeromicro/go-zero/rest/pathvar"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -101,7 +105,7 @@ func TestAdmissionHeldAcrossRoutesUntilHandlerReturns(t *testing.T) {
 	w := get(serve, "/other")
 	live := get(serve, "/livez")
 	close(release)
-	checkProblem(t, <-done, 408, "request_timeout")
+	checkProblem(t, <-done, 500, "internal")
 	checkProblem(t, w, 503, "unavailable")
 	if live.Code != 200 || get(serve, "/other").Code != 204 {
 		t.Fatal("liveness failed under load or admission did not recover")
@@ -124,22 +128,62 @@ func TestHandlerCanRejectBeforeBodyProcessing(t *testing.T) {
 }
 
 func TestCallerCancellationReachesHandler(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	serve := mounted(t, nil, rest.Route{Method: "GET", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+		if !web.Decode(w, r, config().MaxBytes, &input{}) {
+			t.Fatal("valid upload rejected")
+		}
 		w.Header().Set("Content-Length", "1")
 		w.Header().Set("X-Private", "secret")
-		cancel()
+		cancel(errors.New("secret"))
 		if r.Context().Err() != context.Canceled {
 			t.Fatal("request lost its caller context")
 		}
 	}})
+	logs := logtest.NewCollector(t)
 	w := httptest.NewRecorder()
-	serve(w, httptest.NewRequestWithContext(ctx, "GET", "/", nil))
-	checkProblem(t, w, 408, "request_timeout")
+	serve(w, request("{}").WithContext(ctx))
+	checkProblem(t, w, 500, "internal")
 	if w.Header().Get("Content-Length") != "" || w.Header().Get("X-Private") != "" {
 		t.Fatal("cancellation published pending response headers")
 	}
+	var event struct {
+		Status  int
+		Context string
+	}
+	if json.Unmarshal(logs.Bytes(), &event) != nil || event.Status != w.Code || event.Context != context.Canceled.Error() || strings.Contains(logs.String(), "secret") {
+		t.Errorf("expected a single safe cancellation event, got %s", logs.String())
+	}
+}
+
+func TestCanceledUploadDoesNotPublishDecodedInput(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	w := httptest.NewRecorder()
+	var dst input
+	if web.Decode(w, request(`{"count":1}`).WithContext(ctx), config().MaxBytes, &dst) || dst.Count != nil {
+		t.Fatal("published input after cancellation")
+	}
+	checkProblem(t, w, 500, "internal")
+}
+
+func TestDeadlinePreservesServiceResponse(t *testing.T) {
+	serve := mounted(t, nil,
+		rest.Route{Method: "GET", Path: "/committed", Handler: func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, "accepted")
+			<-r.Context().Done()
+		}},
+		rest.Route{Method: "GET", Path: "/unknown", Handler: func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+			web.OutcomeUnknown(w)
+		}},
+	)
+	if w := get(serve, "/committed"); w.Code != http.StatusAccepted || w.Body.String() != "accepted" {
+		t.Fatalf("changed committed response: %d %s", w.Code, w.Body)
+	}
+	checkProblem(t, get(serve, "/unknown"), 500, "outcome_unknown")
 }
 
 func TestEarlyHintsDoNotCommitFinalResponse(t *testing.T) {
@@ -258,15 +302,26 @@ func TestRecordedSpansExcludeUntrustedRequestData(t *testing.T) {
 		{"/items/" + marker, marker, 405},
 		{"/items/" + marker, "GET", 204},
 	} {
-		r := httptest.NewRequest(tc.method, tc.target+"?q="+marker, nil)
+		r := httptest.NewRequest(tc.method, tc.target+"?q="+marker, strings.NewReader(marker))
 		r.Host = marker
 		for _, k := range []string{"User-Agent", "Authorization", "X-Forwarded-For", "Cookie", "Idempotency-Key", "Baggage"} {
 			r.Header.Set(k, marker)
 		}
 		w := httptest.NewRecorder()
+		logStart, spanStart := logs.Len(), len(recorder.Ended())
 		server.Handler.ServeHTTP(w, r)
 		if w.Code != tc.status {
 			t.Errorf("got %d, want %d", w.Code, tc.status)
+		}
+		if tc.status == 405 {
+			spans := recorder.Ended()[spanStart:]
+			if len(spans) != 1 || spans[0].Name() != "method_not_allowed" {
+				t.Fatal("expected one method_not_allowed span")
+			}
+			entries := logs.String()[logStart:]
+			if strings.Count(entries, "http request") != 1 || !strings.Contains(entries, spans[0].SpanContext().SpanID().String()) {
+				t.Fatalf("expected one completion correlated with the rejection span, got %s", entries)
+			}
 		}
 	}
 	spans := recorder.Ended()
@@ -285,7 +340,9 @@ func TestRecordedSpansExcludeUntrustedRequestData(t *testing.T) {
 
 func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
 	serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
-		web.Decode(w, r, config().MaxBytes, &input{})
+		if web.Decode(w, r, config().MaxBytes, &input{}) {
+			<-r.Context().Done()
+		}
 	}})
 	server := httptest.NewUnstartedServer(serve)
 	web.Options(config())(server.Config)
@@ -296,17 +353,75 @@ func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
 	defer server.Close()
 	request := "POST / HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{"
 	checkResponses(t, server, request, 408)
+	checkResponses(t, server, request+"}", 500)
 }
 
 func TestAllowUsesCleanedPathAndAllRegisteredMethods(t *testing.T) {
 	serve := mounted(t, nil,
 		rest.Route{Method: "POST", Path: "/input", Handler: http.NotFound},
 		rest.Route{Method: "PUT", Path: "/input/", Handler: http.NotFound},
+		rest.Route{Method: "GET", Path: "/items/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, pathvar.Vars(r)["id"])
+		}},
+		rest.Route{Method: "PATCH", Path: "/items/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Allow", "GET")
+			w.WriteHeader(405)
+			_, _ = io.WriteString(w, "handler rejection")
+		}},
 	)
 	w := get(serve, "/alias/../input/")
 	checkProblem(t, w, 405, "method_not_allowed")
-	if got := w.Header().Get("Allow"); got != "POST, PUT" {
-		t.Errorf("Allow = %q, want POST, PUT", got)
+	checkAllow(t, w.Header(), "POST", "PUT")
+
+	rejected := httptest.NewRecorder()
+	serve(rejected, httptest.NewRequest("DELETE", "/items/42", nil))
+	checkProblem(t, rejected, 405, "method_not_allowed")
+	checkAllow(t, rejected.Header(), "GET", "PATCH")
+	checkProblem(t, get(serve, "/items/42/extra"), 404, "not_found")
+	if w := get(serve, "/items/42"); w.Code != 200 || w.Body.String() != "42" {
+		t.Errorf("GET returned %d %q", w.Code, w.Body)
+	}
+
+	server := httptest.NewUnstartedServer(serve)
+	web.Options(config())(server.Config)
+	server.Start()
+	defer server.Close()
+	for _, tc := range []struct {
+		method, body string
+		allow        []string
+	}{
+		{"DELETE", rejected.Body.String(), []string{"GET", "PATCH"}},
+		{"PATCH", "handler rejection", []string{"GET"}},
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), tc.method, server.URL+"/items/42", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		if err != nil || res.StatusCode != 405 || string(body) != tc.body {
+			t.Fatalf("%s returned %d %q (%v)", tc.method, res.StatusCode, body, err)
+		}
+		if tc.method == "DELETE" && res.Header.Get("Content-Type") != "application/problem+json" {
+			t.Errorf("unexpected problem content type %q", res.Header.Get("Content-Type"))
+		}
+		checkAllow(t, res.Header, tc.allow...)
+	}
+}
+
+func checkAllow(t *testing.T, header http.Header, want ...string) {
+	t.Helper()
+	got := strings.Split(strings.Join(header.Values("Allow"), ","), ",")
+	for i := range got {
+		got[i] = strings.TrimSpace(got[i])
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("Allow = %q, want %q", got, want)
 	}
 }
 

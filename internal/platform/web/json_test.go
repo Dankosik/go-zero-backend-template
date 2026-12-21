@@ -1,13 +1,20 @@
 package web_test
 
 import (
+	"context"
 	"encoding/json/v2"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
 	"example.com/backend/internal/platform/web"
+
+	"github.com/zeromicro/go-zero/rest/httpx"
 )
 
 func checkProblem(t *testing.T, w *httptest.ResponseRecorder, status int, code string) {
@@ -19,10 +26,16 @@ func checkProblem(t *testing.T, w *httptest.ResponseRecorder, status int, code s
 	}
 	err := json.Unmarshal(w.Body.Bytes(), &body, json.RejectUnknownMembers(true))
 	if err != nil || w.Header().Get("Content-Type") != "application/problem+json" ||
-		w.Code != status || body.Status != status || body.Code != code || body.Title == "" {
+		w.Code != status || body.Status != status || body.Code != code || body.Title == "" ||
+		strings.Contains(w.Body.String(), "private-marker") {
 		t.Fatalf("want %d %s, got %d %s %s", status, code, w.Code, w.Header(), w.Body)
 	}
 }
+
+type statusError int
+
+func (e statusError) Error() string   { return "private-marker" }
+func (e statusError) HTTPStatus() int { return int(e) }
 
 func TestProblem(t *testing.T) {
 	for status, code := range map[int]string{
@@ -34,6 +47,17 @@ func TestProblem(t *testing.T) {
 		w := httptest.NewRecorder()
 		web.Problem(w, status)
 		checkProblem(t, w, status, code)
+		cause := statusError(status)
+		for _, err := range []error{cause, fmt.Errorf("private-marker: %w", cause)} {
+			w := httptest.NewRecorder()
+			web.Error(w, err)
+			checkProblem(t, w, status, code)
+		}
+	}
+	for _, err := range []error{errors.New("private-marker"), statusError(422), statusError(429)} {
+		w := httptest.NewRecorder()
+		web.Error(w, err)
+		checkProblem(t, w, 500, "internal")
 	}
 	w := httptest.NewRecorder()
 	web.Problem(w, 999)
@@ -41,6 +65,23 @@ func TestProblem(t *testing.T) {
 	w = httptest.NewRecorder()
 	web.OutcomeUnknown(w)
 	checkProblem(t, w, 500, "outcome_unknown")
+}
+
+func TestErrorIgnoresGlobalHandler(t *testing.T) {
+	if os.Getenv("WEB_GLOBAL_HANDLER") != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), "WEB_GLOBAL_HANDLER=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("global handler: %v\n%s", err, out)
+		}
+		return
+	}
+	httpx.SetErrorHandlerCtx(func(_ context.Context, err error) (int, any) {
+		return http.StatusBadRequest, map[string]string{"cause": err.Error()}
+	})
+	w := httptest.NewRecorder()
+	web.Error(w, errors.New("private-marker"))
+	checkProblem(t, w, 500, "internal")
 }
 
 type input struct {
@@ -52,6 +93,75 @@ func request(body string) *http.Request {
 	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	return r
+}
+
+type quantity struct {
+	Value int `json:"value"`
+}
+
+var validations int
+
+func (q *quantity) Validate() error {
+	validations++
+	if q.Value < 0 {
+		return errors.New("negative quantity")
+	}
+	return nil
+}
+
+type globalValidator int
+
+func (g *globalValidator) Validate(*http.Request, any) error {
+	*g++
+	return nil
+}
+
+type query struct {
+	Units  int `form:"units"`
+	Checks int `form:"-"`
+}
+
+func (q *query) Validate() error {
+	q.Checks++
+	return nil
+}
+
+func TestBodylessRequestUsesLocalValidatorOnce(t *testing.T) {
+	var calls globalValidator
+	httpx.SetValidator(&calls)
+	defer httpx.SetValidator(nil)
+	req := httptest.NewRequest(http.MethodGet, "/?units=2", nil)
+	w := httptest.NewRecorder()
+	var q query
+	if !web.Bind[query]()(w, req, 256, &q) || q.Units != 2 || q.Checks != 1 || calls != 0 {
+		t.Fatalf("query=%+v global=%d response=%s", q, calls, w.Body)
+	}
+}
+
+func TestDecodeValidatesBeforePublishing(t *testing.T) {
+	var calls globalValidator
+	httpx.SetValidator(&calls)
+	defer httpx.SetValidator(nil)
+	for _, tc := range []struct {
+		body         string
+		ok           bool
+		value, count int
+	}{
+		{`{"value":-1}`, false, 42, 1},
+		{`{"value":0}`, true, 0, 1},
+		{`{"value":5,"value":6}`, false, 42, 0},
+		{`{"value":`, false, 42, 0},
+	} {
+		validations = 0
+		dst := quantity{Value: 42}
+		w := httptest.NewRecorder()
+		if ok := web.Decode(w, request(tc.body), 256, &dst); ok != tc.ok || dst.Value != tc.value || validations != tc.count || calls != 0 {
+			t.Errorf("%s: ok=%v value=%d local=%d global=%d", tc.body, ok, dst.Value, validations, calls)
+		}
+		if !tc.ok {
+			checkProblem(t, w, 400, "invalid_request")
+		}
+	}
 }
 
 func TestDecodeRequiresOneStrictObject(t *testing.T) {

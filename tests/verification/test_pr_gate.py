@@ -211,6 +211,25 @@ class ComposableSelection(unittest.TestCase):
 
 
 class GoScopeResolution(unittest.TestCase):
+    def test_fixture_lint_uses_the_assembled_module_and_declared_smoke_tag(self):
+        smoke = "tests/adoption/testdata/messaging/services/audit/smoke/audit-reconcile/smoke_test.go"
+        changes = [
+            ("M", "tests/adoption/testdata/notes/services/notes/internal/repository/rename.go"),
+            ("M", "tests/adoption/testdata/notes/display/services/notes/internal/svc/servicecontext_test.go"),
+            ("M", "tests/adoption/testdata/messaging/services/audit/internal/consumer/audit.go"),
+            ("M", smoke),
+            ("M", "internal/platform/postgres/pool.go"),
+        ]
+        with chdir(ROOT):
+            scope = pr_gate.resolve_go_scope(changes, go_full_tests=False)
+        self.assertTrue(scope["notes_lint"])
+        self.assertEqual(scope["plain_lint_pkgs"], ["./internal/platform/postgres"])
+        self.assertEqual(scope["smoke_files"], [smoke])
+        self.assertEqual(scope["tagged_lint_pkgs"], {
+            "messaging": ["./tests/adoption/testdata/messaging/services/audit/internal/consumer"],
+            "smoke": ["./" + str(Path(smoke).parent)],
+        })
+
     def test_module_change_keeps_full_tests_and_both_lint_scopes(self):
         plan = pr_gate.classify_changes("template", [
             ("M", "go.sum"),

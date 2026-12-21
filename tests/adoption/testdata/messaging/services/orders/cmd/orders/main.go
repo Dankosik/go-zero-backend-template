@@ -12,7 +12,7 @@ import (
 	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/handler"
 	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/svc"
 
-	"github.com/zeromicro/go-zero/core/conf"
+	"github.com/zeromicro/go-zero/core/logx"
 )
 
 type config struct {
@@ -32,20 +32,24 @@ func main() {
 
 func run(file string) (err error) {
 	var c config
-	if err := conf.Load(file, &c); err != nil {
+	if err := local.Load(file, &c); err != nil {
 		return err
 	}
 	service, err := svc.New(c.Config, c.Peer, c.Postgres)
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, service.Close()) }()
 	s, err := web.New("orders", c.Config, service.Ready)
 	if err != nil {
-		return err
+		return errors.Join(err, service.Close())
 	}
 	defer s.Stop()
+	defer func() {
+		err = errors.Join(err, service.Close())
+		logx.Infow("orders shutdown", logx.Field("phase", "logger_closing"))
+	}()
 	handler.Register(s, service.Drafts, c.MaxBytes, os.Getenv("ORDERS_ACCESS_FILE"))
 	s.StartWithOpts(web.Options(c.Config))
+	logx.Infow("orders shutdown", logx.Field("phase", "users_done"))
 	return nil
 }

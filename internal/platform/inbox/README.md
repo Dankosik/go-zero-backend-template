@@ -6,14 +6,16 @@
 
 ## Local transaction
 
-Run [CheckPermissions](ready.go) under the worker login before starting pulls. It checks read and insert access to both tables and the two column updates used by the quarantine upsert. Check service-owned effects and follow-ups separately under the same startup deadline. If the check fails, restore access before consuming another delivery attempt.
+Call [NewSubscriber](ready.go) with the worker pool under the startup deadline. It checks read and insert access to both tables and the two column updates used by the quarantine upsert. Check service-owned effects and follow-ups separately under the same startup deadline. If the check fails, restore access before consuming another delivery attempt.
 
-Use the [schema](schema.sql) in the owner's ordered migration history. Replace `__OWNER__` with that service's name and keep the committed migration immutable. The subscriber binds a pre-provisioned durable with `jetstream.Client.Bind` and passes it to [Run](subscriber.go). Supply a stable logical name shared by every replica and a stream generation agreed with the recovery operator.
+Use the [schema](schema.sql) in the owner's ordered migration history. Replace `__OWNER__` with that service's name and keep the committed migration immutable. Bind a pre-provisioned durable with `jetstream.Client.Bind`. Supply a stable logical name shared by every replica and a stream generation agreed with the recovery operator.
 
-1. Call [Process](process.go) once per delivery. In its callback validate the trusted subject, producer binding and payload before business work. Return `ErrInvalid` or `ErrIncompatible` for permanently malformed data or unsupported contracts.
-2. Call [ApplyTx](inbox.go) with the decoded identity. It attempts `INSERT … ON CONFLICT DO NOTHING` on the unique pair `(logical_consumer, event_id)`. On a new pair run the business mutation and any mandatory [Outbox](../outbox/README.md) enqueue on the supplied transaction. Return every failure to the caller. A subscriber that parks a revision gap must save the full pending event separately before returning success.
+1. Pass `inbox.Handle(decode, effect)` to [subscriber.Run](subscriber.go). The decoder validates the trusted subject, producer binding and payload. Return `ErrInvalid` or `ErrIncompatible` for permanently malformed data or unsupported contracts.
+2. The handler calls [ApplyTx](inbox.go) with the decoded identity. It attempts `INSERT … ON CONFLICT DO NOTHING` on the unique pair `(logical_consumer, event_id)`. On a new pair, perform the business mutation and any mandatory [Outbox](../outbox/README.md) enqueue on the supplied transaction. Verify expected row counts and return every failure.
 3. If another transaction won, the next statement sees the committed receipt at Read Committed. Compare the subject, immutable attributes including the original `ce-time` spelling, and SHA-256 of the original bytes. A match skips the mutation. Delivery coordinates and trace context may change.
-4. Return the result of `Process` directly to `Run`. Keep the commit, rollback and broker acknowledgements outside the application callback.
+4. The subscriber calls [Process](process.go) and selects the broker action from its result. Leave commit, rollback, quarantine and acknowledgements to the subscriber.
+
+For an operation that can park a revision gap, pass an explicit transactional function to `subscriber.Run`. [Projection](../../../tests/adoption/testdata/messaging/services/projection/projection.go) persists the full pending delivery before returning success and calls `ApplyTx` only when the predecessor exists. Applying the ordinary handler to a missing predecessor would record a completed receipt too soon.
 
 | Observed outcome | Broker action |
 | --- | --- |

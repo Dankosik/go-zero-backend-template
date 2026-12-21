@@ -63,7 +63,17 @@ The [edit exercise](../../../tests/data.md#atomic-edits) uses explicit Read Comm
 
 **Connection contract.** Validate endpoints and pool limits, use verified TLS outside isolated local development, bound acquisition and query time, expose pool pressure and check readiness with the actual application role. Give migrations a separate identity. Keep DDL privileges out of serving processes.
 
-**Transaction contract.** The use case chooses the atomic change. The repository supplies one transaction to every participating write, including Inbox and Outbox. Keep unrelated network calls outside the lease. Roll back uncommitted work with a bounded cleanup context. Never fall back to a pool during an active transaction. On an uncertain commit, reconcile by stable operation identity before allowing another effect.
+**Transaction contract.** The use case chooses isolation, deadlines and the atomic change. Pass one native `pgx.Tx` to every participating write, including Inbox and Outbox. Keep unrelated network calls outside the lease. Never fall back to a pool during an active transaction.
+
+After a successful begin, defer [`postgres.Rollback(ctx, tx)`](transaction.go) on the same transaction. It uses a fresh 100 ms cleanup budget even when the caller has canceled. A completed transaction returns `pgx.ErrTxClosed`. Record other cleanup failures separately from the work result. Returning an existing receipt can end with rollback of the read transaction. Use `postgres.Commit(ctx, tx)` only for a new decision.
+
+| Commit result | Caller responsibility |
+| --- | --- |
+| `nil` | Return the committed decision. |
+| `errors.Is(err, postgres.ErrCommitAborted)` | Discard provisional data. Cancellation before dispatch, a driver-confirmed unsent command, a rollback command tag, 40001 and 40P01 establish that this attempt did not commit. |
+| `errors.Is(err, postgres.ErrCommitUnknown)` | Reconcile by stable identity before allowing another effect. A lost reply, 40003 and 08007 remain unresolved without independent evidence. |
+
+Inspect the outcome before checking the wrapped driver cause. A timeout after dispatch can hide a committed write. The owner can recognize a specific rejected constraint or verify the stored result separately. No helper retries business logic, converts panic, sends an HTTP response or acknowledges a delivery.
 
 **Evolution.** Expand schemas before deploying new writers. Keep old readers compatible through rollback. Preserve migration history and order River schema changes alongside Goose migrations with one owner per table. Exercise migrations and privileges on a disposable database. Run rivermigrate before dependent Goose migrations. Test the API enqueue role without DELETE and keep worker maintenance grants separate.
 

@@ -14,7 +14,7 @@ go build -o /tmp/audit-reconcile ./tests/adoption/testdata/messaging/services/au
 /tmp/audit-reconcile -f "$RECOVERY_CONFIG"
 ```
 
-At provisioning, register the agreed **inclusive** start. The example uses 1 for the original deliver-all subscription. Registration also scans. Repeating identical registration is safe. Changing the start, route, durable or filter for the same logical consumer and generation fails. Preserve the record and investigate any disagreement before proceeding.
+At provisioning, register the agreed **inclusive** start. The example uses 1 for the original deliver-all subscription. The command passes the same grace period to `Register` and `Scan`. Registration checks that the window is nonnegative and strictly below the stream's MaxAge before inserting the subscription. Repeating identical registration is safe. Changing the start, route, durable or filter for the same logical consumer and generation fails. Preserve the record and investigate any disagreement before proceeding.
 
 The fixture gives ordinary processing 10 seconds from broker storage, covering three 3-second ACK waits in a healthy local run. `-window` adjusts the grace period. A zero window investigates every missing outcome immediately. Schedule scans and size history using the [capture budget](../../../../docs/architecture/messaging/operations.md). The fixture limits the pass to 30 seconds. Measure the actual window, worst duration, outage allowance and retention before adopting those settings.
 

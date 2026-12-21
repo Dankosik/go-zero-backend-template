@@ -3,6 +3,7 @@ package relay_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/riverqueue/river/rivertype"
 
 	"example.com/backend/internal/platform/event"
+	broker "example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/outbox"
 	"example.com/backend/internal/platform/outbox/relay"
@@ -69,12 +71,19 @@ func TestRelayRefusesUnconfirmedOrUnauthorizedPublication(t *testing.T) {
 		revoke bool
 		ack    *jetstream.PubAck
 		err    error
+		reason string
 	}{
 		{name: "revoked", revoke: true},
 		{name: "missing"},
 		{name: "wrong stream", ack: &jetstream.PubAck{Stream: "NEXT", Sequence: 1}},
 		{name: "zero sequence", ack: &jetstream.PubAck{Stream: "METERS", Duplicate: true}},
 		{name: "uncertain", ack: &jetstream.PubAck{Stream: "METERS", Sequence: 1}, err: errors.New("private marker")},
+		{name: "rejected", err: broker.ErrRejected, reason: "publication_rejected"},
+		{name: "wrapped rejection", err: fmt.Errorf("private marker: %w", broker.ErrRejected), reason: "publication_rejected"},
+		{name: "unavailable", err: broker.ErrUnavailable, reason: "publication_unavailable"},
+		{name: "cancelled in publisher", err: context.Canceled},
+		{name: "deadline", err: context.DeadlineExceeded},
+		{name: "multiple errors", err: errors.Join(broker.ErrRejected, errors.New("private marker"))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			job := &river.Job[outbox.PublishEventV1]{JobRow: &rivertype.JobRow{ID: 2, Queue: outbox.Queue}, Args: pub}
@@ -98,6 +107,8 @@ func TestRelayRefusesUnconfirmedOrUnauthorizedPublication(t *testing.T) {
 			want, count := "publication_unconfirmed", 1
 			if tc.revoke {
 				want, count = "publication_not_authorized", 0
+			} else if tc.reason != "" {
+				want = tc.reason
 			}
 			if err := w.Work(t.Context(), job); err == nil || err.Error() != want || sends != count {
 				t.Fatalf("got %v after %d sends", err, sends)
@@ -118,7 +129,7 @@ func TestIncompleteRelayRefusedBeforeStartup(t *testing.T) {
 	} {
 		registry := jobs.NewRegistry()
 		jobs.Register(registry, outbox.Queue, 1, worker)
-		if err := jobs.Run(t.Context(), pool, registry); !errors.Is(err, jobs.ErrRegistry) {
+		if err := jobs.Run(t.Context(), pool, registry); !errors.Is(err, jobs.ErrRegistry) || jobs.StartupReason(err) != "job_registry_invalid" {
 			t.Errorf("incomplete relay accepted at startup: %v", err)
 		}
 	}

@@ -58,6 +58,10 @@ The verifier checks every file against the notice inventory and recomputes each 
 
 ### PostgreSQL artifacts
 
+Use `go run ./dev/migrate --check < path/to/migration.sql` to check the same source restrictions as the release binary. Run `just check-migrations "$base"` on the committed tree for the additional history comparison and Squawk analysis. The deployed job needs neither Python nor Squawk. Rehearse the package on a disposable database to verify Goose execution and the resulting objects.
+
+Goose owns the transaction for each ordinary file. Put each dollar-quoted function or `DO` statement between unindented `-- +goose StatementBegin` and `-- +goose StatementEnd` lines. Terminate it with a semicolon before the closing directive. Quoted text may contain `/*`, semicolons and transaction keywords. Keep block comments out of the surrounding SQL. Use `-- +goose NO TRANSACTION` before `-- +goose Up` only for one `CREATE INDEX CONCURRENTLY` or `CREATE UNIQUE INDEX CONCURRENTLY` on an `app` table with a simple unqualified index name. Reserve `DROP INDEX` and `REINDEX` for operator maintenance.
+
 The source gate builds a static Linux amd64 migration command and scans the executable. Check its recorded subject under `_tools/dev/migrate` in security.json. The direct Linux build, the packaged executable and this subject must agree. The verifier compares SHA-256 for each delivered notice under `notices/_tools/dev/migrate/`. These notices accompany a selected PostgreSQL command. Sealing a stateless sibling omits the migration payload and its notices.
 
 The image record and smoke result must carry the same migration manifest digest. The image probe runs the packaged job in a separate process against fresh storage. It stops before execution if the manifest changed after packaging. The offline verifier rechecks the digest against the actual manifest and reconstructs its file inventory. Missing or inconsistent evidence blocks handoff. Preserve the last verified release, investigate the failed phase and repeat the entire check on a clean revision.

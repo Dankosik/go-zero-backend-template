@@ -5,6 +5,8 @@ import (
 	"errors"
 	"time"
 
+	"example.org/library/internal/platform/postgres"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -64,7 +66,7 @@ func (n Notes) Rename(parent context.Context, edit Edit) (EditResult, error) {
 	}
 
 	start = time.Now()
-	err = commitFailure(tx.Commit(op))
+	err = commitFailure(postgres.Commit(op, tx))
 	n.observe(op, "commit", start, err)
 	if err != nil {
 		return EditResult{}, err
@@ -73,11 +75,9 @@ func (n Notes) Rename(parent context.Context, edit Edit) (EditResult, error) {
 }
 
 func (n Notes) rollback(parent context.Context, tx pgx.Tx) {
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(parent), 100*time.Millisecond)
-	defer cancel()
 	start := time.Now()
-	if err := tx.Rollback(cleanup); !errors.Is(err, pgx.ErrTxClosed) {
-		n.observe(cleanup, "rollback", start, err)
+	if err := postgres.Rollback(parent, tx); !errors.Is(err, pgx.ErrTxClosed) {
+		n.observe(parent, "rollback", start, err)
 	}
 }
 
@@ -146,21 +146,19 @@ func commitFailure(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, pgx.ErrTxCommitRollback) || pgconn.SafeToRetry(err) {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return context.DeadlineExceeded
+	p, serverError := errors.AsType[*pgconn.PgError](err)
+	if errors.Is(err, postgres.ErrCommitAborted) {
+		if serverError {
+			return errors.Join(ErrUnavailable, err)
 		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return errors.Join(ErrAborted, err)
+	}
+	if serverError && p.Code == "23514" && p.SeverityUnlocalized == "ERROR" &&
+		p.SchemaName == "app" && p.TableName == "note" && p.ConstraintName == "note_confirmed" {
 		return ErrAborted
 	}
-	if p, ok := errors.AsType[*pgconn.PgError](err); ok {
-		switch p.Code {
-		case "40001", "40P01":
-			return ErrUnavailable
-		case "23514":
-			if p.SeverityUnlocalized == "ERROR" && p.SchemaName == "app" && p.TableName == "note" && p.ConstraintName == "note_confirmed" {
-				return ErrAborted
-			}
-		}
-	}
-	return ErrOutcomeUnknown
+	return errors.Join(ErrOutcomeUnknown, err)
 }

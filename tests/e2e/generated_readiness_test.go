@@ -57,7 +57,7 @@ func TestGeneratedReadiness(t *testing.T) {
 		defer cancel()
 		base := "http://" + addr
 		r := probe.WaitReady(ctx, base, want, 4096)
-		live := probe.Send(t.Context(), base+"/livez", "", "", 4096)
+		live := probe.Get(t.Context(), base+"/livez", 4096)
 		if r.Err != nil || r.Status != want || live.Err != nil || live.Status != http.StatusOK {
 			t.Fatalf("%s: ready = %d (%v), want %d, live = %d (%v), want 200", addr, r.Status, r.Err, want, live.Status, live.Err)
 		}

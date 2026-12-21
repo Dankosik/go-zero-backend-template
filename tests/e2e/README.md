@@ -1,23 +1,25 @@
 # Messaging process rehearsals
 
-Run from the root of a clean template checkout with the [repository toolchain](../../docs/development/README.md), a local Docker daemon and a writable temporary directory outside the checkout. The exporter reads committed assets. Rehearse a committed revision to keep the tested services and exported platform in sync.
+Run from the repository root with the [repository toolchain](../../docs/development/README.md), a local Docker daemon and a writable temporary directory. The server rehearsals compile the Go services directly. The separate legacy scaffold check reads committed assets.
 
 ```sh
-just tools
 bash dev/tools.sh messaging
 export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local
-go test -count=1 -tags=messaging -v ./tests/e2e
+go test -count=1 -tags=messaging -run '^Test(OrdersShutdown|ReceiptReplay|PublicationDecisions|Messaging.*|RecoveryCommands|WorkerAndRecoveryConfiguration)$' ./tests/e2e
 ```
 
-Each case exports a fresh product and builds independent host executables. [TestGeneratedReadiness](generated_readiness_test.go) starts generated APIs with Maths absent, starts and stops Maths, then checks recovery on the same APIs. It covers remote Double with and without idempotency, local Double with a custom peer, and loss of required PostgreSQL access. It needs no broker.
+For the full package, install `just tools` and run `go test -count=1 -tags=messaging -v ./tests/e2e`. This includes [TestGeneratedReadiness](generated_readiness_test.go), which covers the existing scaffold with a remote and local operation.
 
-The shop cases add Solo and [install disposable services](../adoption/messaging.go). Buf regenerates Catalog and event bindings under the product module. The [database fixture](../fixtures/pgtest/cluster.go) starts PostgreSQL 18.7 in Docker, publishes a random loopback port and provisions separate Orders and Audit databases. Orders has application and worker logins. Audit has a worker login. Both use a separate migrator. The [broker fixture](../fixtures/broker/server.go) starts a single file-backed JetStream server and provisions two durable subscriptions. The service processes receive only their own settings and credentials.
+[The messaging lab](messaging_lab_test.go) builds Standalone and the [Orders, Catalog and Audit commands](../adoption/testdata/messaging/services) directly. The [database fixture](../fixtures/pgtest/cluster.go) starts PostgreSQL in Docker and provisions separate owner databases and logins. The [broker fixture](../fixtures/broker/server.go) starts file-backed JetStream. Services receive only their own settings and credentials.
 
 ## What to inspect
 
 | Case | Intervention and decisive observations |
 | --- | --- |
-| [TestMessagingReadiness](messaging_readiness_test.go) | Start Orders with Catalog stopped and an empty receipt table. Revoke read access to a replay filter column. The API login can still ping PostgreSQL, but readiness fails and a new process refuses startup. Restore access and verify readiness on the original process. Check the worker and Audit grants separately. |
+| [TestOrdersShutdown](messaging_shutdown_test.go) | Stop Orders with the commit reply withheld. Check listener closure, the committed response, pool release and the last log entry. |
+| [TestReceiptReplay](receipt_test.go) | Revoke only the operation column, race matching and conflicting requests, cancel a waiter and discard the winning commit reply. Verify the effect on another connection. |
+| [TestPublicationDecisions](publication_test.go) | Commit multiple publications and a worker follow-up without the broker, reject incorrect bindings and verify the accepted bytes in both streams. |
+| [TestMessagingReadiness](messaging_readiness_test.go) | Revoke access to the actual replay and relay columns. Check the API and worker startup paths and observe recovery after restoring permissions. |
 | [TestMessagingDraftDelivery](messaging_test.go) | Stop JetStream, force enqueue to fail and observe a rollback. Race equal requests on two API processes. Hold the winning PostgreSQL reply at COMMIT and wait for independent evidence of the decision before dropping it. Expect 500 `outcome_unknown` and a successful replay. Verify one saved result, one publication and a separate expiry check. Stop Catalog. Orders stays ready, rejects another caller and replays the buyer's exact 201 response. A fresh intent fails within budget. Recheck the draft, receipt and both jobs. |
 | [TestMessagingShutdown](messaging_shutdown_test.go) | Interrupt startup and work. Stop a relay before publishing and replace it. Hold a committed Audit reply across SIGTERM while another worker starts. Recover the unacknowledged delivery. Occupy both durable slots and kill Audit before COMMIT on the final attempt. Verify rollback, successful delivery of the other message and independent capture of the original bytes. |
 | [TestMessagingPressure](pressure_test.go) | Exercise [admission and recovery](../../docs/architecture/messaging/operations.md) with two API processes, a constrained stream, filesystem and WAL samples, and a Solo neighbor. Stop capacity samples and require new writes to fail while replay stays available. With fresh samples, deny a status write on one replica and verify a new receipt and publication job through a separate connection. |

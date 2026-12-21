@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"example.com/backend/internal/platform/event"
+	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/expiry"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -38,15 +39,7 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[expiry.DraftExpiryChec
 	if err != nil {
 		return preCommitError(ctx, err, errFailure)
 	}
-	commitReturned := false
-	defer func() {
-		if commitReturned {
-			return
-		}
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
-		defer cancel()
-		_ = tx.Rollback(cleanup)
-	}()
+	defer func() { _ = postgres.Rollback(ctx, tx) }()
 	if err := expire(ctx, tx, job.Args); err != nil {
 		return err
 	}
@@ -54,9 +47,10 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[expiry.DraftExpiryChec
 	if err != nil || done.State != rivertype.JobStateCompleted {
 		return preCommitError(ctx, err, errFailure)
 	}
-	err = tx.Commit(ctx)
-	commitReturned = true
-	if err != nil {
+	if err := postgres.Commit(ctx, tx); err != nil {
+		if errors.Is(err, postgres.ErrCommitAborted) {
+			return preCommitError(ctx, err, errFailure)
+		}
 		confirm, cancel := context.WithTimeout(context.WithoutCancel(ctx), 250*time.Millisecond)
 		defer cancel()
 		var confirmed bool
