@@ -249,7 +249,7 @@ func (l *lab) upgrade(t *testing.T) {
 	l.probe(t, "TestSeedUpgrade")
 	drift := &lab{checkout: l.checkout, scratch: t.TempDir(), app: next.app}
 	drift.configure(t, composition{Postgres: true})
-	drift.startPostgres(t)
+	drift.startPostgres(t, "notes")
 	t.Cleanup(func() { check(t, probe.StopPostgres(drift.pg)) })
 	if !t.Run("preflight", func(t *testing.T) {
 		drift.psql(t, "notes", "DROP SCHEMA app, migrations CASCADE;\n"+l.notesSnapshot(t))
