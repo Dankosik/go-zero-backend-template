@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +28,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/zeromicro/go-zero/rest"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -124,6 +128,101 @@ func pending(t *testing.T, db *pgx.Conn, wait string, count int) {
 	}
 }
 
+func checkDrafts(t *testing.T, cluster *pgtest.Cluster, want int) {
+	t.Helper()
+	ctx := t.Context()
+	fresh, err := pgx.Connect(ctx, cluster.AdminDSN("orders"))
+	check(t, err)
+	defer fresh.Close(ctx)
+	var drafts, receipts, publications, expiries int
+	check(t, fresh.QueryRow(ctx, `SELECT (SELECT count(*) FROM app.order_draft),
+            (SELECT count(*) FROM app.draft_request),
+            (SELECT count(*) FROM app.river_job WHERE kind='publish_event_v1'),
+            (SELECT count(*) FROM app.river_job WHERE kind='order_draft_expiry_v1')`).
+		Scan(&drafts, &receipts, &publications, &expiries))
+	if drafts != want || receipts != want || publications != want || expiries != want {
+		t.Fatalf("wanted %d of each, got drafts=%d receipts=%d publications=%d expiries=%d", want, drafts, receipts, publications, expiries)
+	}
+}
+
+type controlledCatalog struct {
+	catalogv1.UnimplementedCatalogServiceServer
+	calls atomic.Int32
+	next  chan func(context.Context) error
+}
+
+func (c *controlledCatalog) GetOffer(ctx context.Context, req *catalogv1.GetOfferRequest) (*catalogv1.GetOfferResponse, error) {
+	c.calls.Add(1)
+	select {
+	case fault := <-c.next:
+		return nil, fault(ctx)
+	default:
+		return &catalogv1.GetOfferResponse{ProductId: req.ProductId, AmountMinor: new(int64(100)), Currency: "USD", OfferRevision: new(int64(7))}, nil
+	}
+}
+
+func TestOrdersCatalogDeadline(t *testing.T) {
+	cluster := pgtest.Start(t)
+	cluster.Provision(t, "../../../..", "orders", "app,worker")
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	check(t, err)
+	catalog := &controlledCatalog{next: make(chan func(context.Context) error, 1)}
+	server := grpc.NewServer()
+	catalogv1.RegisterCatalogServiceServer(server, catalog)
+	stopped := make(chan error, 1)
+	go func() { stopped <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		check(t, <-stopped)
+	})
+	_, a := mount(t, cluster, listener.Addr().String(), "")
+	_, b := mount(t, cluster, listener.Addr().String(), "")
+	before := catalog.calls.Load()
+	parent, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+	defer cancel()
+	catalog.next <- func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	expired := post(parent, a, body, key)
+	check(t, parent.Err())
+	if catalog.calls.Load() != before+1 {
+		t.Fatal("expected one timed out Catalog lookup")
+	}
+	checkDrafts(t, cluster, 0)
+	problem(t, expired, 504, "timeout")
+
+	catalog.next <- func(context.Context) error { return status.Error(codes.Unavailable, "offline") }
+	problem(t, post(t.Context(), a, body, key), 503, "dependency_unavailable")
+	if catalog.calls.Load() != before+2 {
+		t.Fatal("expected one unavailable Catalog lookup")
+	}
+	checkDrafts(t, cluster, 0)
+
+	entered := make(chan struct{})
+	catalog.next <- func(ctx context.Context) error {
+		close(entered)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	delayed := make(chan *httptest.ResponseRecorder, 1)
+	go func() { delayed <- post(t.Context(), b, body, key) }()
+	select {
+	case <-entered:
+	case w := <-delayed:
+		t.Fatalf("got HTTP %d before Catalog lookup", w.Code)
+	}
+	winner := post(t.Context(), a, body, key)
+	replay := <-delayed
+	if winner.Code != 201 || replay.Code != 201 || !bytes.Equal(winner.Body.Bytes(), replay.Body.Bytes()) {
+		t.Fatalf("delayed request missed concurrent winner, HTTP %d and %d", replay.Code, winner.Code)
+	}
+	if got := catalog.calls.Load() - before; got != 4 {
+		t.Fatalf("got %d Catalog lookups for four requests", got)
+	}
+	checkDrafts(t, cluster, 1)
+}
+
 func TestOrdersReplay(t *testing.T) {
 	ctx := t.Context()
 	cluster := pgtest.Start(t)
@@ -138,21 +237,6 @@ func TestOrdersReplay(t *testing.T) {
 	check(t, os.WriteFile(access, []byte("allow"), 0600))
 	service, a := mount(t, cluster, target, access)
 	_, b := mount(t, cluster, target, access)
-	count := func(want int) {
-		t.Helper()
-		fresh, err := pgx.Connect(ctx, cluster.AdminDSN("orders"))
-		check(t, err)
-		defer fresh.Close(ctx)
-		var drafts, receipts, publications, expiries int
-		check(t, fresh.QueryRow(ctx, `SELECT (SELECT count(*) FROM app.order_draft),
-            (SELECT count(*) FROM app.draft_request),
-            (SELECT count(*) FROM app.river_job WHERE kind='publish_event_v1'),
-            (SELECT count(*) FROM app.river_job WHERE kind='order_draft_expiry_v1')`).
-			Scan(&drafts, &receipts, &publications, &expiries))
-		if drafts != want || receipts != want || publications != want || expiries != want {
-			t.Fatalf("wanted %d of each, got drafts=%d receipts=%d publications=%d expiries=%d", want, drafts, receipts, publications, expiries)
-		}
-	}
 	for _, keys := range [][]string{nil, {key, key}, {key + ", " + key}, {strings.Trim(key, `"`)}} {
 		problem(t, post(ctx, a, body, keys...), 400, "invalid_request")
 	}
@@ -178,7 +262,7 @@ func TestOrdersReplay(t *testing.T) {
 	}
 	problem(t, post(ctx, a, strings.Replace(body, "100,", "0,", 1), key), 409, "version_conflict")
 	problem(t, post(ctx, a, strings.Replace(body, "7}", "6}", 1), key), 409, "version_conflict")
-	count(0)
+	checkDrafts(t, cluster, 0)
 
 	bad := repository.Request{
 		TenantID: uuid.NewString(), PrincipalID: uuid.NewString(), Key: uuid.NewString(),
@@ -202,7 +286,7 @@ func TestOrdersReplay(t *testing.T) {
 	problem(t, post(ctx, a, body, key), 503, "dependency_unavailable")
 	_, err = db.Exec(ctx, `GRANT INSERT ON app.draft_request TO orders_app`)
 	check(t, err)
-	count(0)
+	checkDrafts(t, cluster, 0)
 
 	lock, err := db.Begin(ctx)
 	check(t, err)
@@ -228,7 +312,7 @@ func TestOrdersReplay(t *testing.T) {
 		t.Fatalf("unexpected winning receipt %d %s", retry.Code, retry.Body)
 	}
 	problem(t, <-conflict, 422, "idempotency_payload_mismatch")
-	count(1)
+	checkDrafts(t, cluster, 1)
 	var draft repository.Response
 	check(t, json.Unmarshal(original.Body.Bytes(), &draft))
 	if draft.Status != "draft" || draft.Revision != 1 || draft.AmountMinor != 100 || draft.ProductID != product || draft.ExpiresAt.IsZero() {
@@ -274,7 +358,7 @@ func TestOrdersReplay(t *testing.T) {
 	if replay := post(ctx, b, body, key); replay.Code != 201 || !bytes.Equal(original.Body.Bytes(), replay.Body.Bytes()) {
 		t.Fatal("offline replay did not recover the saved reply")
 	}
-	count(1)
+	checkDrafts(t, cluster, 1)
 
 	for _, scope := range []repository.Request{
 		{TenantID: "10000000-0000-4000-8000-000000000001", PrincipalID: uuid.NewString()},
@@ -290,5 +374,5 @@ func TestOrdersReplay(t *testing.T) {
 			t.Fatal("receipt leaked across buyer scopes")
 		}
 	}
-	count(3)
+	checkDrafts(t, cluster, 3)
 }
