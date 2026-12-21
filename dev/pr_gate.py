@@ -320,15 +320,18 @@ def resolve_go_scope(changed_go, go_full_tests):
     plain_dirs = set()
     tagged_dirs = {tag: set() for tag in ("foundation", "smoke", "data", "messaging")}
     smoke_files = set()
+    notes_lint = False
     for status, path in changed_go:
+        if path.startswith("tests/adoption/testdata/notes/"):
+            notes_lint = True
+            continue
         if status == "D":
             continue
         parent = str(Path(path).parent)
         rel_dir = "." if parent == "." else "./" + parent
         tags = detect_build_tags(path)
-        if path.startswith("tests/adoption/testdata/messaging/"):
-            tagged_dirs["messaging"].add(rel_dir)
-            continue
+        if not tags and path.startswith("tests/adoption/testdata/messaging/"):
+            tags.add("messaging")
         if "smoke" in tags:
             tagged_dirs["smoke"].add(rel_dir)
             smoke_files.add(path)
@@ -364,6 +367,7 @@ def resolve_go_scope(changed_go, go_full_tests):
 
     return dict(
         module_path=module_path,
+        notes_lint=notes_lint,
         plain_lint_pkgs=sorted(plain_dirs),
         tagged_lint_pkgs={tag: sorted(dirs) for tag, dirs in tagged_dirs.items() if dirs},
         smoke_files=sorted(smoke_files),
@@ -569,6 +573,12 @@ def run_go(plan, scratch):
     for tag, dirs in scope["tagged_lint_pkgs"].items():
         run_cmd("golangci-lint", "run", "--timeout=6m", f"--build-tags={tag}", *dirs)
 
+    if scope["notes_lint"]:
+        ensure_generator_tools("--api")
+        ENV["REPO_SCRATCH"] = str(scratch)
+        verify.suite("notes-lint", ["-tags=data", "-run", "^TestNotesFixtureLint$", "./tests/integration"],
+                     {(scope["module_path"] + "/tests/integration", "TestNotesFixtureLint")})
+
     if scope["test_pkgs"]:
         ENV["REPO_SCRATCH"] = str(scratch)
         print("Testing packages: " + " ".join(scope["test_pkgs"]), flush=True)
@@ -582,10 +592,10 @@ def run_go(plan, scratch):
         run_cmd(sys.executable, "-IB", "dev/security.py", "lockfiles", str(report))
 
 
-def ensure_generator_tools():
-    check = run_cmd("go", "run", "./dev/generator", "verify-tools", check=False)
+def ensure_generator_tools(*options):
+    check = run_cmd("go", "run", "./dev/generator", "verify-tools", *options, check=False)
     if check.returncode != 0:
-        run_cmd("bash", "dev/tools.sh", "install")
+        run_cmd("bash", "dev/tools.sh", "install", *options)
 
 
 def run_contracts(plan, scratch):

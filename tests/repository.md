@@ -16,6 +16,8 @@ Run the [developer checks](../docs/development/README.md) on a clean checkout. [
 
 ## Reproduce a failure
 
+The Notes fixture combines source files, rendered types and API bindings in a temporary `example.org/library` module. For changes to its Go files, the PR gate runs vet and lint on the assembled service with PostgreSQL and cache enabled. To reproduce this check without starting either store, run `just tools --api`, then `PATH="$PWD/.tools/bin:$PATH" go test -count=1 -tags=data -run '^TestNotesFixtureLint$' ./tests/integration`. Messaging probes that declare the `smoke` build tag use that tag for lint and Linux package checks.
+
 On macOS, check that `mktemp -d` returns a directory under the system alias `/var/` and that `pwd -P` inside it starts with `/private/var/`. Remove the empty test directory. For a Dockerfile change, run `just verify-change "$BASE_SHA"` with this default temporary directory behavior. Require full checks, including scans and successful container probes on all three reference images, the worker and the data fixture. Test a custom symlink directly with Skopeo. Its policy must name the physical image directory and still reject a byte-identical copy in a sibling directory. The project exporter rejects arbitrary symlinks in destination paths.
 
 Run `GOPRIVATE=module-marker.invalid GONOPROXY=route-marker.invalid just verify-images` from a clean checkout. In each native Syft inventory, check that neither marker nor the host cache paths appear in the descriptor. For the same manifest, compare Go symbols, packages, files, relationships and the SPDX package set. Grype must consume the exact saved inventory. On a disposable copy remove one Syft override and confirm that the image scan rejects inherited settings before sealing.
