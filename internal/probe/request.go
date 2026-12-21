@@ -46,6 +46,10 @@ func Get(ctx context.Context, url string, limit int64) HTTPResult {
 }
 
 func Send(req *http.Request, limit int64) HTTPResult {
+	return SendWith(&client, req, limit)
+}
+
+func SendWith(client *http.Client, req *http.Request, limit int64) HTTPResult {
 	res, err := client.Do(req)
 	if err != nil {
 		return HTTPResult{Err: err}

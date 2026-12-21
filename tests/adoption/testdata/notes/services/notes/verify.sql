@@ -18,6 +18,7 @@ AND NOT has_any_column_privilege('notes_app', 'app.note', 'INSERT,REFERENCES')
 AND NOT has_table_privilege('notes_app', 'app.note', 'INSERT,DELETE,TRUNCATE,MAINTAIN')
 AND has_table_privilege('notes_app', 'app.edit', 'INSERT')
 AND has_table_privilege('notes_app', 'app.edit', 'SELECT')
+AND NOT EXISTS (SELECT space_id, actor, op, note_id, expected, title FROM app.edit WHERE false)
 AND NOT has_any_column_privilege('notes_app', 'app.edit', 'UPDATE,REFERENCES')
 AND NOT has_table_privilege('notes_app', 'app.edit', 'UPDATE,DELETE,TRUNCATE,MAINTAIN')
 AND EXISTS (SELECT FROM pg_catalog.pg_constraint

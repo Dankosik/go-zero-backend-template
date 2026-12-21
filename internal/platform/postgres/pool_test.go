@@ -68,6 +68,26 @@ func testConfig(t *testing.T) (context.Context, postgres.Config, *x509.Certifica
 	}, ca
 }
 
+func TestAcquireSkipsPoolWithoutBudget(t *testing.T) {
+	ctx, cfg, _ := testConfig(t)
+	db, err := postgres.NewPool(ctx, "ledger2", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if conn, err := postgres.Acquire(canceled, db, time.Second); conn != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled caller got connection=%t, err=%v", conn != nil, err)
+	}
+	if conn, err := postgres.Acquire(ctx, db, 0); conn != nil || !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		t.Fatalf("expired wait got connection=%t, err=%v, parent=%v", conn != nil, err, ctx.Err())
+	}
+	if stats := db.Stat(); stats.CanceledAcquireCount() != 0 || stats.TotalConns() != 0 {
+		t.Fatal("attempted pool acquisition without a budget")
+	}
+}
+
 func TestNewPoolUsesOnlyTheConfiguredApplicationSession(t *testing.T) {
 	ctx, base, ca := testConfig(t)
 	roots := x509.NewCertPool()
@@ -140,6 +160,10 @@ func TestNewMigrationPoolRequiresOneMigratorSession(t *testing.T) {
 	defer db.Close()
 	if stats := db.Stat(); stats.MaxConns() != 1 || stats.TotalConns() != 0 {
 		t.Fatalf("expected a lazy single-session migration handle, got %+v", stats)
+	}
+	params := db.Config().ConnConfig.RuntimeParams
+	if params["lock_timeout"] != "1s" || params["statement_timeout"] != "5s" {
+		t.Fatalf("migration lock timeout %q, statement timeout %q", params["lock_timeout"], params["statement_timeout"])
 	}
 }
 

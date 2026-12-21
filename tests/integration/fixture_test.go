@@ -34,7 +34,7 @@ func (l *lab) prepare(t *testing.T) {
 
 func (l *lab) configure(t *testing.T, c composition) {
 	t.Helper()
-	l.secrets(t, c)
+	l.secrets(t, "notes", c)
 	write(t, l.scratch+"/notes_app/access", []byte("allow"))
 	l.config = l.checkout + "/services/notes/etc/notes.yaml"
 	if c.Postgres && c.Cache {

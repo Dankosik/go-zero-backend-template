@@ -3,6 +3,9 @@ package main
 import "github.com/jackc/pgx/v5"
 
 const projection = "title, revision, subtitle"
+const projectionTypes = `pg_typeof((NULL::app.note).title) = 'text'::regtype
+	AND pg_typeof((NULL::app.note).revision) = 'bigint'::regtype
+	AND pg_typeof((NULL::app.note).subtitle) = 'text'::regtype`
 
 type Note struct {
 	Title    string  `json:"title"`

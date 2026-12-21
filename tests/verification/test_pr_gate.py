@@ -564,6 +564,11 @@ class MainGuardBisectAndDeepPlan(unittest.TestCase):
         self.assertTrue(pg_only["run_messaging"])
         self.assertTrue(pg_only["run_images_security"])
 
+        for path in ("tests/adoption/invitations/verify.sql", "tests/adoption/invitations/testdata/fixture/main.go",
+                     "internal/platform/endpoint/endpoint.go", "internal/platform/idempotency/key.go",
+                     "tests/adoption/testdata/messaging/Dockerfile"):
+            self.assertTrue(main_guard.classify_deep([path])["run_data"], path)
+
         svc_only = main_guard.classify_deep(["services/quotes/internal/logic/quotelogic.go"])
         self.assertFalse(svc_only["run_data"])
         self.assertFalse(svc_only["run_messaging"])
