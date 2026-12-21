@@ -1,5 +1,6 @@
 """Exercise the contract gate with real Git history and real Buf, without running base code."""
 from contextlib import chdir
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -91,6 +92,51 @@ class ContractHistory(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stderr.strip(), "services/web: applied migration inputs changed")
+
+    def test_product_migration_package(self):
+        for path in (".gitignore", "go.mod", "go.sum", "dev/migrations.py", "dev/internal/profile/profile.go",
+                     "dev/migrate/main.go", "dev/migrate/history.go", "dev/migrate/manifest.go",
+                     "internal/platform/postgres/pool.go", "internal/platform/endpoint/endpoint.go"):
+            write(path, (GATE.parents[1] / path).read_text())
+        git("add", ".gitignore", "go.mod", "go.sum", "dev", "internal")
+        image = "sha256:" + "a" * 64
+        bundle = Path(self.enterContext(tempfile.TemporaryDirectory())) / "bundle"
+
+        def package(roles, commit):
+            return subprocess.run([sys.executable, "-IB", "dev/migrations.py", "package-product",
+                                   "web/web", roles, commit, image, bundle], capture_output=True, text=True)
+
+        def reject(roles, commit, reason):
+            result = package(roles, commit)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(reason, result.stderr)
+            self.assertFalse(bundle.exists())
+
+        base = self.commit()
+        reject("app", base, "services/web: missing committed migrations")
+        write("services/web/migrations/00001_initial.sql", "-- +goose Up\nSELECT 1;\n")
+        reject("app", self.commit(), "Expected one committed verification SELECT")
+        write("services/web/verify.sql", "SELECT true;\n")
+        revision = self.commit()
+        reject("app", base, "Release revision differs from HEAD")
+        reject("worker", revision, "Database logins disagree with owner commands")
+
+        result = package("app", revision)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        raw = (bundle / "manifest.json").read_bytes()
+        self.assertEqual(result.stdout.strip(), "sha256:" + hashlib.sha256(raw).hexdigest())
+        manifest = json.loads(raw)
+        self.assertEqual(manifest["target"], "web/web")
+        self.assertEqual(manifest["roles"], ["app"])
+        self.assertEqual(manifest["revision"], revision)
+        self.assertEqual(manifest["image"], image)
+        self.assertNotIn("river", manifest)
+        binary = bundle / "migrate"
+        self.assertEqual(manifest["binary"], "sha256:" + hashlib.sha256(binary.read_bytes()).hexdigest())
+        build = json.loads(subprocess.check_output(["go", "version", "-m", "-json", binary]))
+        deps = {dep["Path"] for dep in build["Deps"]}
+        self.assertIn("github.com/pressly/goose/v3", deps)
+        self.assertFalse(any(path.startswith("github.com/riverqueue/") for path in deps))
 
     def test_retained_examples(self):
         first = self.commit()

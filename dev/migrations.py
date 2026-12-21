@@ -143,25 +143,35 @@ def check(base, scope=("services", FIXTURE)):
                 squawk=VERSION if new else None)
 
 
-def package(target, image, dest):
+def template_roles(owner, target):
+    plan = json.loads(subprocess.check_output(["go", "run", "./dev/repo", "list", "--json"]))
+    require(any(t["id"] == target and t.get("postgres") is True for t in plan["targets"]),
+            "Command has no verified database selection")
+    return sorted({t["role"] for t in plan["targets"]
+                   if t["id"].partition("/")[0] == owner and t.get("postgres")})
+
+
+def package(target, image, dest, *, roles=None, expected_revision=None):
     owner, sep, command = target.partition("/")
     require(sep and re.fullmatch(TARGET, owner) and re.fullmatch(r"[a-z][a-z0-9-]*", command)
             and re.fullmatch(r"sha256:[a-f0-9]{64}", image), "Invalid release subject")
     require(not git("status", "--porcelain", "--untracked-files=all"), "Use a clean committed checkout")
     revision = git("rev-parse", "HEAD").decode().strip()
-    plan = json.loads(subprocess.check_output(["go", "run", "./dev/repo", "list", "--json"]))
-    require(any(t["id"] == target and t.get("postgres") is True for t in plan["targets"]),
-            "Command has no verified database selection")
+    require(re.fullmatch(r"[a-f0-9]{40}", revision), "Expected a SHA-1 release revision")
+    if roles is None:
+        roles = template_roles(owner, target)
+    else:
+        require(expected_revision == revision, "Release revision differs from HEAD")
     root = Path("services", owner)
     checked = check(None, (str(root),))
+    require(str(root) in checked["owners"], f"{root}: missing committed migrations")
     files = checked["owners"][str(root)]
     profile = checked["profiles"][str(root)]
-    roles = {t["role"] for t in plan["targets"]
-             if t["id"].partition("/")[0] == owner and t.get("postgres")}
-    require(sorted(roles) == profile["roles"], "Database logins disagree with owner commands")
-    check_sql = git("show", f"HEAD:{root}/verify.sql")
-    require(check_sql == (root / "verify.sql").read_bytes() and
-            parse(squawk(), (root / "verify.sql").absolute()) == ["SELECT"],
+    require(roles == profile["roles"], "Database logins disagree with owner commands")
+    verify = root / "verify.sql"
+    check_sql = verify.read_bytes() if verify.is_file() and not verify.is_symlink() else b""
+    require(check_sql and git("ls-tree", revision, "--", str(verify)) and
+            check_sql == git("show", f"{revision}:{verify}") and parse(squawk(), verify.absolute()) == ["SELECT"],
             "Expected one committed verification SELECT")
     destination = Path(dest).absolute()
     require(not destination.exists() and not destination.is_symlink(), "Use a new bundle directory")
@@ -169,7 +179,7 @@ def package(target, image, dest):
     with tempfile.TemporaryDirectory(dir=destination.parent) as scratch:
         stage = Path(scratch, "bundle")
         (stage / root / "migrations").mkdir(parents=True)
-        (stage / root / "verify.sql").write_bytes(check_sql)
+        (stage / verify).write_bytes(check_sql)
         for entry in files:
             file = root / "migrations" / entry["name"]
             data = git("show", f"{revision}:{file}")
@@ -196,7 +206,11 @@ if __name__ == "__main__":
         print(json.dumps(check(sys.argv[2])))
     elif len(sys.argv) == 5 and sys.argv[1] == "package":
         package(*sys.argv[2:])
+    elif len(sys.argv) == 7 and sys.argv[1] == "package-product":
+        target, roles, revision, image, dest = sys.argv[2:]
+        package(target, image, dest, roles=roles.split(","), expected_revision=revision)
     elif len(sys.argv) == 2 and sys.argv[1] == "tools":
         squawk()
     else:
-        raise SystemExit("use check BASE, package TARGET DIGEST DEST or tools")
+        raise SystemExit("use check BASE, package TARGET DIGEST DEST, "
+                         "package-product TARGET ROLES REVISION DIGEST DEST or tools")
