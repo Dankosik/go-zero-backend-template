@@ -54,6 +54,8 @@ func TestInvitationCaller(t *testing.T) {
 		{"zero account", user, svc.CreateInvitation, func(c *svc.Caller) { c.AccountID = "00000000-0000-0000-0000-000000000000" }},
 		{"account alias", user, svc.CreateInvitation, func(c *svc.Caller) { c.AccountID = "A1000000-0000-4000-8000-000000000002" }},
 		{"missing team", user, svc.CreateInvitation, func(c *svc.Caller) { c.TeamID = "" }},
+		{"zero team", user, svc.CreateInvitation, func(c *svc.Caller) { c.TeamID = "00000000-0000-0000-0000-000000000000" }},
+		{"team alias", user, svc.CreateInvitation, func(c *svc.Caller) { c.TeamID = "B2000000-0000-4000-8000-000000000001" }},
 		{"missing create scope", reader, svc.CreateInvitation, nil},
 		{"cannot read result", user, svc.CreateInvitation, func(c *svc.Caller) { c.ReadScope = false }},
 		{"missing get scope", user, svc.GetInvitation, func(c *svc.Caller) { c.ReadScope = false }},

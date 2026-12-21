@@ -54,9 +54,15 @@ func TestCurrentMembership(t *testing.T) {
 	expect(reader, svc.Membership{Active: true, CanRead: true})
 	expired, cancel := context.WithTimeout(ctx, -time.Second)
 	defer cancel()
-	if got, err := svc.ReadMembership(expired, db.App, reader); !errors.Is(err, svc.ErrDependencyTimeout) || got != (svc.Membership{}) {
+	if got, err := svc.ReadMembership(expired, db.App, reader); !errors.Is(err, svc.ErrSourceTimeout) || !errors.Is(err, svc.ErrDependencyTimeout) || got != (svc.Membership{}) {
 		t.Fatalf("expired membership read got %+v, %v", got, err)
 	}
+	canceled, stop := context.WithCancel(ctx)
+	stop()
+	if got, err := svc.ReadMembership(canceled, db.App, reader); !errors.Is(err, context.Canceled) || errors.Is(err, svc.ErrDependencyUnavailable) || got != (svc.Membership{}) {
+		t.Fatalf("canceled membership read got %+v, %v", got, err)
+	}
+	expect(reader, svc.Membership{Active: true, CanRead: true})
 }
 
 func TestMembershipGrants(t *testing.T) {
@@ -68,13 +74,15 @@ func TestMembershipGrants(t *testing.T) {
 		VALUES ($1,$2,true,false,true)`, member.TenantID, member.PrincipalID); err != nil {
 		t.Fatal(err)
 	}
-	_, err := db.App.Exec(ctx, "UPDATE app.team_members SET can_invite=true")
-	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "42501" {
-		t.Fatalf("expected insufficient privilege for membership change, got %v", err)
-	}
-	var invited bool
-	if err := db.Admin.QueryRow(ctx, "SELECT can_invite FROM app.team_members").Scan(&invited); err != nil || invited {
-		t.Fatalf("membership changed after refusal, can_invite=%v err=%v", invited, err)
+	for _, statement := range []string{"UPDATE app.team_members SET can_invite=true", "DELETE FROM app.team_members"} {
+		_, err := db.App.Exec(ctx, statement)
+		if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "42501" {
+			t.Fatalf("expected insufficient privilege for %s, got %v", statement, err)
+		}
+		var invited bool
+		if err := db.Admin.QueryRow(ctx, "SELECT can_invite FROM app.team_members").Scan(&invited); err != nil || invited {
+			t.Fatalf("membership changed after %s, can_invite=%v err=%v", statement, invited, err)
+		}
 	}
 	if _, err := db.Admin.Exec(ctx, "UPDATE app.team_members SET can_invite=true"); err != nil {
 		t.Fatal(err)
