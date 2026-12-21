@@ -284,7 +284,12 @@ class GoScopeResolution(unittest.TestCase):
         ])
         with chdir(ROOT):
             scope = pr_gate.resolve_go_scope(plan["changed_go"], plan["go_full_tests"])
-        self.assertEqual(scope["test_pkgs"], ["./..."])
+        self.assertEqual(scope["test_pkgs"], [
+            "./...",
+            "./tests/adoption/invitations/testdata/cmd/api/...",
+            "./tests/adoption/invitations/testdata/jobs/...",
+            "./tests/adoption/invitations/testdata/events/...",
+        ])
         self.assertEqual(scope["plain_lint_pkgs"], ["./services/standalone/internal/logic"])
         self.assertEqual(scope["tagged_lint_pkgs"]["foundation"], ["./tests/contract"])
 
@@ -346,6 +351,72 @@ class GoScopeResolution(unittest.TestCase):
         self.assertEqual(scope["tagged_lint_pkgs"].get("auth"), ["./tests/authentication"])
         self.assertEqual(scope["tagged_lint_pkgs"].get("keycloak"), ["./tests/authentication/keycloak"])
         self.assertEqual(scope["plain_lint_pkgs"], [])
+
+    def test_invitations_testdata_packages_are_selected_for_lint_and_tests(self):
+        with chdir(ROOT):
+            cmd_scope = pr_gate.resolve_go_scope(
+                [("M", "tests/adoption/invitations/testdata/cmd/api/main.go")],
+                go_full_tests=False,
+            )
+            self.assertEqual(cmd_scope["plain_lint_pkgs"], ["./tests/adoption/invitations/testdata/cmd/api"])
+            self.assertEqual(cmd_scope["tagged_lint_pkgs"], {})
+            self.assertEqual(cmd_scope["test_pkgs"], ["./tests/adoption/invitations/testdata/cmd/api"])
+
+            jobs_scope = pr_gate.resolve_go_scope(
+                [("M", "tests/adoption/invitations/testdata/jobs/enqueue.go")],
+                go_full_tests=False,
+            )
+            self.assertEqual(jobs_scope["plain_lint_pkgs"], ["./tests/adoption/invitations/testdata/jobs"])
+            self.assertEqual(
+                jobs_scope["tagged_lint_pkgs"].get("messaging"),
+                [
+                    "./tests/adoption/invitations/testdata/jobs",
+                    "./tests/adoption/invitations/testdata/jobs/worker",
+                ],
+            )
+            self.assertEqual(
+                jobs_scope["test_pkgs"],
+                [
+                    "./tests/adoption/invitations/testdata/jobs",
+                    "./tests/adoption/invitations/testdata/jobs/worker",
+                ],
+            )
+
+            events_scope = pr_gate.resolve_go_scope(
+                [("M", "tests/adoption/invitations/testdata/events/audit/audit.go")],
+                go_full_tests=False,
+            )
+            self.assertEqual(events_scope["plain_lint_pkgs"], ["./tests/adoption/invitations/testdata/events/audit"])
+            self.assertEqual(
+                events_scope["tagged_lint_pkgs"].get("messaging"),
+                [
+                    "./tests/adoption/invitations/testdata/events",
+                    "./tests/adoption/invitations/testdata/events/audit",
+                ],
+            )
+            self.assertEqual(events_scope["test_pkgs"], ["./tests/adoption/invitations/testdata/events/audit"])
+
+            app_scope = pr_gate.resolve_go_scope(
+                [("M", "tests/adoption/invitations/internal/app/server.go")],
+                go_full_tests=False,
+            )
+            self.assertIn("./tests/adoption/invitations/testdata/cmd/api", app_scope["test_pkgs"])
+
+            tagged_scope = pr_gate.resolve_go_scope(
+                [
+                    ("M", "tests/adoption/invitations/testdata/jobs/worker/recovery_test.go"),
+                    ("M", "tests/adoption/invitations/testdata/events/delivery_test.go"),
+                ],
+                go_full_tests=False,
+            )
+            self.assertEqual(tagged_scope["plain_lint_pkgs"], [])
+            self.assertEqual(
+                tagged_scope["tagged_lint_pkgs"].get("messaging"),
+                [
+                    "./tests/adoption/invitations/testdata/events",
+                    "./tests/adoption/invitations/testdata/jobs/worker",
+                ],
+            )
 
 
 class GoResults(unittest.TestCase):

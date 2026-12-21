@@ -32,6 +32,15 @@ CHECK_ORDER = (
 )
 GO_CHECKS = {"python_checks", "go", "contracts", "migrations", "process_contracts", "docker"}
 BUILD_TAG_LINE = re.compile(r"^//go:build\s+(.+)$")
+INVITATIONS_TESTDATA_DIRS = (
+    "tests/adoption/invitations/testdata/cmd/api",
+    "tests/adoption/invitations/testdata/jobs",
+    "tests/adoption/invitations/testdata/events",
+)
+
+
+def invitations_testdata_patterns():
+    return [f"./{path}/..." for path in INVITATIONS_TESTDATA_DIRS if Path(path).is_dir()]
 
 
 def run_cmd(*args, env=None, capture=False, check=True):
@@ -311,6 +320,7 @@ def detect_build_tags(path):
 
 def resolve_go_scope(changed_go, go_full_tests):
     module_path = verify.output("go", "list", "-m")
+    extra_patterns = invitations_testdata_patterns()
     raw = verify.output(
         "go",
         "list",
@@ -318,6 +328,7 @@ def resolve_go_scope(changed_go, go_full_tests):
         "-f",
         '{{.ImportPath}}\t{{join .Imports " "}}\t{{join .TestImports " "}}\t{{join .XTestImports " "}}',
         "./...",
+        *extra_patterns,
     )
     all_pkgs = set()
     rev_deps = {}
@@ -355,9 +366,18 @@ def resolve_go_scope(changed_go, go_full_tests):
                 tagged_dirs[tag].add(rel_dir)
         if not tags:
             plain_dirs.add(rel_dir)
+            if path.startswith("tests/adoption/invitations/testdata/jobs/"):
+                tagged_dirs["messaging"].add(rel_dir)
+                if Path("tests/adoption/invitations/testdata/jobs/worker").is_dir():
+                    tagged_dirs["messaging"].add("./tests/adoption/invitations/testdata/jobs/worker")
+            elif path.startswith("tests/adoption/invitations/testdata/events/"):
+                tagged_dirs["messaging"].add(rel_dir)
+                if Path("tests/adoption/invitations/testdata/events").is_dir():
+                    tagged_dirs["messaging"].add("./tests/adoption/invitations/testdata/events")
 
+    full_pkgs = ["./...", *extra_patterns]
     if go_full_tests:
-        test_pkgs = ["./..."]
+        test_pkgs = full_pkgs
     else:
         seeds = set()
         for rel_dir in plain_dirs:
@@ -373,7 +393,7 @@ def resolve_go_scope(changed_go, go_full_tests):
                     affected.add(importer)
                     queue.append(importer)
         if len(affected) > max(1, len(all_pkgs) // 2):
-            test_pkgs = ["./..."]
+            test_pkgs = full_pkgs
         else:
             test_pkgs = sorted(
                 "." if p == module_path else "./" + p.removeprefix(module_path + "/")
@@ -537,7 +557,8 @@ def run_go(plan, scratch):
         run_cmd("go", "-C", "dev/tools", "mod", "tidy", "-diff")
         run_cmd("go", "-C", "dev/tools", "mod", "verify")
 
-    run_cmd("go", "build", "-mod=readonly", "./...")
+    extra_patterns = invitations_testdata_patterns()
+    run_cmd("go", "build", "-mod=readonly", "./...", *extra_patterns)
     listed = run_cmd("go", "run", "./dev/repo", "list", "--json", capture=True).stdout
     verify.require(json.loads(listed)["targets"], "Expected at least one discovered service target")
     run_cmd("go", "run", "./dev/repo", "boundaries")
@@ -547,7 +568,7 @@ def run_go(plan, scratch):
     if scope["smoke_files"]:
         verify.active_packages(set(scope["smoke_files"]), smoke=True)
     if plan.get("lint_all"):
-        run_cmd("golangci-lint", "run", "--timeout=6m", "./...")
+        run_cmd("golangci-lint", "run", "--timeout=6m", "./...", *extra_patterns)
     elif scope["plain_lint_pkgs"]:
         run_cmd("golangci-lint", "run", "--timeout=6m", *scope["plain_lint_pkgs"])
     for tag, dirs in scope["tagged_lint_pkgs"].items():
