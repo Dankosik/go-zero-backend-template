@@ -102,11 +102,11 @@ Start P1.1, P1.3 and P1.5 together. Use those decisions in P1.2, P1.4 and P1.6. 
 
 ### P1.5 local verification
 
-**Local verification, 21 December 2026.** On macOS arm64 with Go 1.27.5, PostgreSQL 18.7, Keycloak 26.8.3 and Chrome 159.0.8154.113, P1.5 tasks A01–A08 passed on `ce02702e9ba8fefef8208e1420dda8ee3d3d4636` (based on `origin/main` `6344dba6de94a96e4e6c29046f5d64db3810c097`):
+**Local verification, 21 December 2026.** On macOS arm64 with Go 1.27.5, PostgreSQL 18.7, Keycloak 26.8.3 and Chrome 159.0.8154.113, P1.5 tasks A01–A08 passed on `04eb28037adf112c8f234a24c7ba98f6d1fb9cea` (based on `origin/main` `6344dba6de94a96e4e6c29046f5d64db3810c097`):
 
-* **Unit, HTTP and PostgreSQL (`-race -count=1`)**: 424 named test and subtest passes across 28 packages with 0 failures and 0 skipped tests, including 45 in `internal/platform/identity`, 40 in `internal/platform/identity/browser`, 57 in `tests/authentication`, 3 in `tests/adoption/testdata/invitations` and 1 in `tests/adoption/testdata/booking`.
+* **Unit, HTTP and PostgreSQL (`-race -count=1`)**: 439 named test and subtest passes across 28 packages with 0 failures and 0 skipped tests, including 53 in `internal/platform/identity`, 47 in `internal/platform/identity/browser`, 57 in `tests/authentication`, 3 in `tests/adoption/testdata/invitations` and 1 in `tests/adoption/testdata/booking`.
 * **Real Keycloak and Chrome (`-tags=keycloak -race`)**: `TestKeycloak` passed across two Invitations instances, verifying cross-site `Lax` binding and `Strict` `__Host-session` cookies, instance rebuild, local versus confirmed SSO logout across two clients, administrator back-channel logout racing a held refresh response, and live RS256 key overlap, JWKS outage and retirement.
-* **Regeneration and independent adoption**: `tests/adoption/testdata/invitations/generate.sh` produced zero diff. Copying into an external `example.org/booking` module without local replacements or Invitations dependencies passed `go build`, `go vet` and 117 `-race` tests (0 skipped).
+* **Regeneration and independent adoption**: `tests/adoption/testdata/invitations/generate.sh` produced zero diff. Copying into an external `example.org/booking` module without local replacements or Invitations dependencies passed `go build`, `go vet` and 169 `-race` tests across 6 packages (0 skipped).
 * **Static and security**: `gofmt`, `go vet`, `golangci-lint` (including `-tags=keycloak`), `go mod verify`, `dev/repo boundaries`, `gitleaks` and `govulncheck` passed with zero findings.
 
 **Limits.** These results cover local verification of the single-application path. Conditional inter-service RPC peer authentication (`R01`) was out of scope for the monolith path. Target-environment acceptance (production issuer/realm versions, real TLS/ingress routing, telemetry export, key rotation windows, backup restore and rollback) remains open for the deployment owner.
