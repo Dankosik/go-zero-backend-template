@@ -23,8 +23,13 @@ import (
 	"github.com/zeromicro/go-zero/core/conf"
 )
 
-func (g group) needsStores() bool {
-	return g.App.Postgres || g.App.Cache || g.Peer != nil && (g.Peer.Postgres || g.Peer.Cache)
+func (g group) needsStores() (postgres, cache bool) {
+	postgres, cache = g.App.Postgres, g.App.Cache
+	for _, p := range g.Peers {
+		postgres = postgres || p.Postgres
+		cache = cache || p.Cache
+	}
+	return postgres, cache
 }
 
 func (g *group) dependency(t *testing.T, user, entrypoint string, options []string, image string, args ...string) string {
@@ -39,8 +44,9 @@ func (g *group) dependency(t *testing.T, user, entrypoint string, options []stri
 	create = append(create, options...)
 	create = append(create, image)
 	create = append(create, args...)
-	id := createContainer(t, 2*time.Minute, create)
+	id, err := createContainer(t, 2*time.Minute, create)
 	g.storeIDs = append(g.storeIDs, id)
+	require(t, err)
 	var c struct {
 		Config     struct{ User, Image string }
 		HostConfig struct {
@@ -149,8 +155,9 @@ func runJob(t *testing.T, budget time.Duration, args []string) []byte {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), budget)
 	defer cancel()
-	id := createContainer(t, budget, args)
+	id, createErr := createContainer(t, budget, args)
 	defer docker(t, "rm", "-fv", id)
+	require(t, createErr)
 	out, err := exec.CommandContext(ctx, "docker", "start", "--attach", id).CombinedOutput()
 	require(t, err)
 	return out
@@ -211,7 +218,17 @@ func (g *group) valkey(t *testing.T, root string, roles []*process) {
 
 func (g *group) stores(t *testing.T, commands []group) func() {
 	t.Helper()
-	if !commands[0].needsStores() {
+	var roles []*process
+	pg, cache := false, false
+	for i := range commands {
+		needsPG, needsCache := commands[i].needsStores()
+		pg, cache = pg || needsPG, cache || needsCache
+		roles = append(roles, &commands[i].App)
+		for _, id := range commands[i].peerIDs() {
+			roles = append(roles, commands[i].Peers[id])
+		}
+	}
+	if !pg && !cache {
 		return nil
 	}
 	if !strings.HasPrefix(docker(t, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"), "unix://") {
@@ -219,18 +236,8 @@ func (g *group) stores(t *testing.T, commands []group) func() {
 	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	require(t, err)
-	var roles []*process
-	for i := range commands {
-		roles = append(roles, &commands[i].App)
-		if commands[i].Peer != nil {
-			roles = append(roles, commands[i].Peer)
-		}
-	}
-	pg, cache := false, false
 	for _, p := range roles {
 		p.Secrets = map[string]string{}
-		pg = pg || p.Postgres
-		cache = cache || p.Cache
 	}
 	var servers []string
 	image := probe.ValkeyImage

@@ -9,7 +9,7 @@ import (
 )
 
 func TestSmoke(t *testing.T) {
-	probe.HTTP(t, "/v1/notes/get", []probe.Post{
-		{Body: `{"id":1}`, Status: 403, Want: "forbidden"},
-	}, nil, nil)
+	probe.HTTP(t, []probe.Post{
+		{Path: "/v1/notes/get", Body: `{"id":1}`, Status: 403, Want: "forbidden"},
+	}, nil)
 }

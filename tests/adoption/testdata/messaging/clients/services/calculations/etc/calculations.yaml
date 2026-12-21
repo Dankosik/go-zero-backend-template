@@ -1,0 +1,12 @@
+Profile: local
+ListenOn: 127.0.0.1:8091
+TimeoutMillis: 1000
+MaxConcurrent: 32
+MaxBytes: 4096
+Peers:
+  Rates:
+    Target: 127.0.0.1:8081
+    TimeoutMillis: 400
+  Catalog:
+    Target: 127.0.0.1:8090
+    TimeoutMillis: 400

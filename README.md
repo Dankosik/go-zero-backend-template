@@ -48,7 +48,7 @@ go run ./services/rates/cmd/rates
 go run ./services/quotes/cmd/quotes
 ```
 
-Quotes uses a generated client on one zrpc connection to Rates at `127.0.0.1:8081`. No registry, container or collector is required.
+Quotes uses a generated client on one zrpc connection to Rates at `127.0.0.1:8081`. If you change the [Rates listener](services/rates/etc/rates.yaml), update `Peers.Rates.Target` in [quotes.yaml](services/quotes/etc/quotes.yaml) and restart Quotes. No registry, container or collector is required.
 
 ```sh
 curl -i http://127.0.0.1:8080/readyz

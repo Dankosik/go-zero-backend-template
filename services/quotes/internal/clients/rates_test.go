@@ -47,7 +47,7 @@ func TestLookupRate(t *testing.T) {
 			}
 			return tc.reply, tc.err
 		})
-		got, err := (Rates{Peer: peer}).LookupRate(ctx, tier)
+		got, err := (Rates{Client: peer}).LookupRate(ctx, tier)
 		if got != tc.want || !errors.Is(err, tc.wantErr) {
 			t.Errorf("%s returned %d, %v", tc.name, got, err)
 		}
@@ -64,7 +64,7 @@ func TestCanceledLookupDiscardsLateReply(t *testing.T) {
 		}
 		return &ratesv1.GetRateResponse{Tier: req.Tier, RateBps: new(int64(100))}, nil
 	})
-	got, err := (Rates{Peer: peer}).LookupRate(ctx, "standard")
+	got, err := (Rates{Client: peer}).LookupRate(ctx, "standard")
 	if got != 0 || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled lookup returned %d, %v", got, err)
 	}
