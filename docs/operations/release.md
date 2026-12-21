@@ -12,7 +12,7 @@ just audit-tools
 just verify-images standalone/standalone
 ```
 
-Choose the target from the plan. The optional target selects its RPC peer and, for a database command, the other database commands of that owner with their peers. Standalone operates without a database, cache, broker or secrets. Quotes needs Rates. Omit the target to verify every image. Cross-platform runs under emulation supply local development evidence only.
+Choose the target from the plan. The optional target selects all its RPC peers and, for a database command, the other database commands of that owner with their peers. Standalone operates without a database, cache, broker or secrets. Quotes needs Rates. Omit the target to verify every image. Cross-platform runs under emulation supply local development evidence only.
 
 * Image verification builds isolated contexts and starts the actual Linux manifests after [scanning them](../../SECURITY.md#repository-checks). It checks startup refusals, normal and invalid operations, applicable dependencies, termination and cleanup. Read the selected [smoke cases](../../deploy/README.md#what-runs) for precise assertions. A ticker result cannot qualify a durable worker.
 * A shared dependency, runtime or contract change can affect other callers. Use the [repository checks](../../tests/repository.md) for affected consumers. For the entire repository use `just pr BASE_SHA` with a distinct ancestor. The full run also checks contracts, source and tool dependencies, named tests, SQL history, direct Linux builds and their agreement with the images. Keep these records with the same tested commit. Image verification alone makes no claim about those checks.
