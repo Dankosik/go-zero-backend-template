@@ -26,14 +26,22 @@ The worker registers `relay.Worker` on `outbox.Queue` with bounded concurrency. 
 
 ## Service author experience
 
-For multiple events per decision, use [outbox.Routes](routes.go). Supply a map from each approved `event.Binding` to the destination stream. Adapt the [schema](schema.sql) to the owner's migration history with `__APP__` set to the writing login and `__OWNER__` to the database owner name. Give a consuming service's worker the insert grant if it writes the follow-up. Encode each event once after winning the business write.
+Start with [TestPublicationDecisions](../../../tests/e2e/publication_test.go). Follow `save` from the winning insert through `Routes.Record`, then the missing-grant rollback, replay and relay registration. The same check exercises an API producer and a consuming worker that publishes a follow-up.
+
+**Writer.** Supply the product's versioned event, stable ID and [Routes](routes.go) map from each approved `event.Binding` to its stream. Encode each event once after winning the business write. Pass the same pgx transaction and [River inserter](../jobs/enqueue/client.go). The API needs no broker client or credentials.
 
 ```go
 _, err := routes.Record(ctx, tx, inserter, msg)
 return err
 ```
 
-`Routes.Record` also inserts one row in `app.outbox_publication` per job. Roll back on any error. A business replay must recover the prior decision without calling Record again. Before starting River, check `routes.CheckAccess(ctx, pool)`. In `relay.Worker.Authorize`, call `routes.Authorize(ctx, pool, jobID, pub)` and apply any additional service checks before sending. Keep the decision rows and readers through the retry and recovery window. An owner that already stores one binding on its receipt can use the [lower-level writer](#enqueue-and-deliver) and its own authorization check. See [both examples](../../../tests/e2e/publication_test.go).
+Roll back on any error. A replay must recover the prior decision without calling Record again.
+
+**Schema.** Follow the [Jobs role plan and migration order](../jobs/README.md#enqueue-and-execute). `Routes.Record` inserts one row in `app.outbox_publication` per job. Add the [schema](schema.sql) to the owner's migrations with `__APP__` set to the writing login (app or worker) and `__OWNER__` to the database owner name. Keep the decision rows and readers through the retry and recovery window. If the owner stores the binding on a custom receipt, follow [Orders](../../../tests/adoption/testdata/messaging/services/orders/internal/repository/draft.go) for the [lower-level writer](#enqueue-and-deliver) and supply the corresponding authorization check.
+
+**Relay.** With the worker login check `routes.CheckAccess(ctx, pool)` before starting River. In `relay.Worker.Authorize`, call `routes.Authorize(ctx, pool, jobID, pub)` before each send. For process wiring see the [registry](../../../tests/adoption/testdata/messaging/services/orders/internal/jobregistry/registry.go), [command](../../../tests/adoption/testdata/messaging/services/orders/cmd/orders-worker/main.go), [settings](../../../tests/adoption/testdata/messaging/services/orders/etc/orders-worker.yaml) and [broker rights](../../../deploy/nats/README.md). Leave synthetic identities, `RELAY_*` barriers and shop rules in the fixture.
+
+**Subscriber.** Broker confirmation alone cannot establish the consumer's effect. Follow [Audit](../../../tests/adoption/testdata/messaging/services/audit/internal/consumer/audit.go) to commit the [Inbox receipt](../inbox/README.md) and effect before ACK. Exercise [interruption and redelivery](../../../tests/e2e/README.md).
 
 ## Investigate a final claim
 
