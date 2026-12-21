@@ -17,7 +17,7 @@ var errNotSent = errors.New("refresh not sent")
 func (s *Server) refresh(ctx context.Context, cookie string, row session, pair tokens, current identity.Access) (identity.Access, error) {
 	request, cancel := context.WithTimeout(ctx, s.cfg.RefreshTimeout)
 	defer cancel()
-	tag, err := s.pool.Exec(request, `UPDATE identity_sessions SET refreshing_until=clock_timestamp()+$3::interval
+	tag, err := s.pool.Exec(request, `UPDATE identity_sessions SET refreshing_until=clock_timestamp()+2*$3::interval
 		WHERE cookie_hash=$1 AND version=$2 AND refreshing_until IS NULL AND `+activeSession,
 		row.Hash, row.Version, s.cfg.RefreshTimeout)
 	if err != nil || tag.RowsAffected() == 0 {
@@ -128,5 +128,8 @@ func (s *Server) exchangeRefresh(ctx context.Context, row session, pair tokens) 
 			return tokens{}, identity.Access{}, identity.ErrInvalid
 		}
 	}
-	return tokens{Access: token.AccessToken, Refresh: token.RefreshToken, Nonce: pair.Nonce, Scope: access.Scope}, access, nil
+	return tokens{
+		Access: token.AccessToken, Refresh: token.RefreshToken, Nonce: pair.Nonce,
+		Scope: access.Scope, ExpiresAt: access.ExpiresAt,
+	}, access, nil
 }

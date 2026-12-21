@@ -22,7 +22,7 @@ func (s *Server) create(ctx context.Context, previous []byte, account uuid.UUID,
 	row.Account, row.Subject, row.SID = account, id.Subject, id.SID
 	row.KeyID, row.Version = s.cfg.ActiveKey, 1
 	sealed, err := s.seal(row, tokens{
-		Access: rawAccess, Refresh: refresh, Nonce: nonce, Scope: access.Scope,
+		Access: rawAccess, Refresh: refresh, Nonce: nonce, Scope: access.Scope, ExpiresAt: access.ExpiresAt,
 	})
 	if err != nil {
 		return "", err

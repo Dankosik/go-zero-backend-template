@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"crypto/sha256"
 	"encoding/json"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -23,6 +24,7 @@ type session struct {
 type tokens struct {
 	Access, Refresh, Nonce string
 	Scope                  string
+	ExpiresAt              time.Time
 }
 
 func cookieHash(cookie string) []byte {

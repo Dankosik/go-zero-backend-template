@@ -36,9 +36,17 @@ func (s *Server) load(ctx context.Context, cookie string, touch bool) (uuid.UUID
 	if pending {
 		return uuid.Nil, identity.Access{}, identity.ErrUnavailable
 	}
-	access, err := s.verifyAccess(ctx, row, pair.Access)
+	var access identity.Access
+	if s.cfg.Now().Before(pair.ExpiresAt) {
+		access, err = s.verifyAccess(ctx, row, pair.Access)
+	} else {
+		err = identity.ErrExpired
+	}
 	if pair.Refresh != "" && (errors.Is(err, identity.ErrExpired) ||
 		err == nil && !access.ExpiresAt.After(s.cfg.Now().Add(s.cfg.RefreshBefore))) {
+		if err := s.trust.Ready(ctx); err != nil {
+			return uuid.Nil, identity.Access{}, err
+		}
 		access, err = s.refresh(ctx, cookie, row, pair, access)
 	}
 	if err != nil {

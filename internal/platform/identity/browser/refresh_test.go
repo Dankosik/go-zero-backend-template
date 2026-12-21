@@ -1,6 +1,7 @@
 package browser
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net"
@@ -91,7 +92,9 @@ func TestRefreshSingleSenderAndLogout(t *testing.T) {
 
 func TestRefreshBeforeSend(t *testing.T) {
 	f := newSessionTest(t)
-	a, b := f.replica(t), f.replica(t)
+	b := f.replica(t)
+	f.cfg.RefreshTimeout = 250 * time.Millisecond
+	a := f.replica(t)
 	cookie := f.login(t, a, "device-a", nil)
 	f.provider.Advance(6 * time.Minute)
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -99,6 +102,8 @@ func TestRefreshBeforeSend(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.oauth.Endpoint.TokenURL = "https://" + l.Addr().String() + "/token"
+	defer l.Close()
+	f.check(t, a, cookie, false, identity.ErrUnavailable)
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -113,6 +118,35 @@ func TestRefreshBeforeSend(t *testing.T) {
 	f.check(t, b, cookie, true, nil)
 	if f.provider.Refreshes() != 1 {
 		t.Fatal("expected one submission after recovery")
+	}
+}
+
+func TestRefreshAfterSigningKeyRetirement(t *testing.T) {
+	f := newSessionTest(t)
+	a := f.replica(t)
+	cookie := f.login(t, a, "device-a", nil)
+	f.provider.RetireSigningKey(t)
+	key := make([]byte, 32)
+	rand.Read(key)
+	f.cfg.ActiveKey, f.cfg.Keys["v2"] = "v2", key
+	b := f.replica(t)
+	f.check(t, b, cookie, false, identity.ErrInvalid)
+	if f.provider.Refreshes() != 0 {
+		t.Fatal("accepted a still-current token signed by a retired key")
+	}
+	f.provider.Advance(6 * time.Minute)
+	f.provider.Down(true)
+	f.check(t, f.replica(t), cookie, false, identity.ErrUnavailable)
+	f.provider.Down(false)
+	pair := rotatedPair(t, f.provider)
+	f.provider.Refresh(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(pair)
+	})
+	f.check(t, b, cookie, true, nil)
+	delete(f.cfg.Keys, "v1")
+	f.check(t, f.replica(t), cookie, false, nil)
+	if f.provider.Refreshes() != 1 {
+		t.Fatal("unexpected refresh count across signing and storage key changes")
 	}
 }
 

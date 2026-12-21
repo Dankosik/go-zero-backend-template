@@ -31,27 +31,33 @@ func newSessionTest(t *testing.T) sessionTest {
 	p := identitytest.New(t, "portal", "api", "write")
 	key := make([]byte, 32)
 	rand.Read(key)
-	return sessionTest{
-		provider: p, pool: pool, account: uuid.New(),
-		cfg: Config{
-			Origin: "https://app.example.invalid", ClientID: "portal", Audience: "api", Scope: "write",
-			ClientSecret: identitytest.Secret, Now: p.Now, IdleTTL: time.Hour, AbsoluteTTL: 2 * time.Hour,
-			AttemptTTL: time.Minute, RefreshBefore: time.Minute, RefreshTimeout: 3 * time.Second,
-			ActiveKey: "v1", Keys: map[string][]byte{"v1": key},
-		},
+	return sessionTest{provider: p, pool: pool, account: uuid.New(), cfg: sessionConfig(key, p.Now)}
+}
+
+func sessionConfig(key []byte, now func() time.Time) Config {
+	return Config{
+		Origin: "https://app.example.invalid", ClientID: "portal", Audience: "api", Scope: "write",
+		ClientSecret: identitytest.Secret, Now: now, IdleTTL: time.Hour, AbsoluteTTL: 2 * time.Hour,
+		AttemptTTL: time.Minute, RefreshBefore: time.Minute, RefreshTimeout: 3 * time.Second,
+		ActiveKey: "v1", Keys: map[string][]byte{"v1": key},
 	}
 }
 
 func (f sessionTest) replica(t *testing.T) *Server {
 	t.Helper()
-	pool, err := pgxpool.NewWithConfig(t.Context(), f.pool.Config())
+	return f.withPool(t, f.pool.Config())
+}
+
+func (f sessionTest) withPool(t *testing.T, cfg *pgxpool.Config) *Server {
+	t.Helper()
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
 	trust, err := identity.NewTrust(identity.Config{
 		Issuer: f.provider.Issuer, Roots: f.provider.Roots, MaxAge: time.Hour,
-		RefreshInterval: time.Minute, Timeout: 2 * time.Second, MaxBytes: 65536, Now: f.provider.Now,
+		RefreshInterval: time.Minute, Timeout: 2 * time.Second, MaxBytes: 65536, Now: f.cfg.Now,
 	})
 	if err != nil {
 		t.Fatal(err)
