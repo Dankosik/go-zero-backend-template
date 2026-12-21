@@ -14,7 +14,7 @@ import (
 var ErrMissingCaller = errors.New("missing verified caller")
 
 func NewServiceContext(maxBytes int64, trust *identity.Trust, profile identity.Profile, teamID string, db *pgxpool.Pool,
-	create func(context.Context, Actor, string, string) (types.Created, error)) (*ServiceContext, error) {
+	create func(ctx context.Context, actor Actor, key, email string) (types.Created, error)) (*ServiceContext, error) {
 	if maxBytes <= 0 || !validScopeID(teamID) || db == nil || create == nil {
 		return nil, errors.New("invitations requires a body limit, team, database and create operation")
 	}
@@ -34,6 +34,9 @@ func NewServiceContext(maxBytes int64, trust *identity.Trust, profile identity.P
 				Kind: User, TeamID: teamID,
 				CreateScope: access.HasScope(string(CreateInvitation)),
 				ReadScope:   access.HasScope(string(GetInvitation)),
+			}
+			if !action.permittedBy(caller.CreateScope, caller.ReadScope) {
+				return Actor{}, ErrForbidden
 			}
 			err := db.QueryRow(ctx, accountSQL, access.Issuer, access.Subject).Scan(&caller.AccountID)
 			if errors.Is(err, pgx.ErrNoRows) {

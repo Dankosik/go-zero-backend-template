@@ -21,16 +21,20 @@ func TestMembershipRevocation(t *testing.T) {
 	db := invitationtest.Start(t)
 	for _, tc := range []struct {
 		name        string
+		revoke      string
 		writerFirst bool
 		release     func(context.Context, pgx.Tx) error
 		wantErr     error
 		wantRows    int
 		canInvite   bool
+		canRead     bool
 	}{
-		{name: "revocation commits first", release: postgres.Commit, wantErr: svc.ErrForbidden},
-		{name: "creation commits first", writerFirst: true, release: postgres.Commit, wantRows: 1},
-		{name: "revocation rolls back", release: postgres.Rollback, wantRows: 1, canInvite: true},
-		{name: "lock wait expires", wantErr: svc.ErrDependencyUnavailable},
+		{name: "revocation commits first", revoke: "can_invite", release: postgres.Commit, wantErr: svc.ErrForbidden, canRead: true},
+		{name: "deactivation commits first", revoke: "active", release: postgres.Commit, wantErr: svc.ErrForbidden},
+		{name: "read revocation commits first", revoke: "can_read_invitations", release: postgres.Commit, wantErr: svc.ErrForbidden},
+		{name: "creation commits first", revoke: "can_invite", writerFirst: true, release: postgres.Commit, wantRows: 1, canRead: true},
+		{name: "revocation rolls back", revoke: "can_invite", release: postgres.Rollback, wantRows: 1, canInvite: true, canRead: true},
+		{name: "lock wait expires", revoke: "can_invite", wantErr: svc.ErrDependencyUnavailable, canRead: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -57,10 +61,8 @@ func TestMembershipRevocation(t *testing.T) {
 
 			writer := beginMembershipTx(t, db.App)
 			revoker := beginMembershipTx(t, db.Admin)
-			if tc.release != nil {
-				if _, err := writer.Exec(ctx, "SET LOCAL lock_timeout='1s'; SET LOCAL statement_timeout='1500ms'"); err != nil {
-					t.Fatal(err)
-				}
+			if _, err := writer.Exec(ctx, "SET LOCAL lock_timeout='1s'; SET LOCAL statement_timeout='1500ms'"); err != nil {
+				t.Fatal(err)
 			}
 			create := func(ctx context.Context) error {
 				receipt, inserted, err := invitationtest.SaveTx(ctx, writer, scope, "member@example.test")
@@ -73,7 +75,7 @@ func TestMembershipRevocation(t *testing.T) {
 				return err
 			}
 			revoke := func(ctx context.Context) error {
-				_, err := revoker.Exec(ctx, `UPDATE app.team_members SET can_invite=false
+				_, err := revoker.Exec(ctx, `UPDATE app.team_members SET `+tc.revoke+`=false
 					WHERE team_id=$1 AND account_id=$2`, member.TenantID, member.PrincipalID)
 				return err
 			}
@@ -114,7 +116,7 @@ func TestMembershipRevocation(t *testing.T) {
 				t.Fatalf("invitations=%d receipts=%d, want %d each", invitations, receipts, tc.wantRows)
 			}
 			m, err = svc.ReadMembership(ctx, db.App, member)
-			if err != nil || m.Allows(svc.CreateInvitation) != tc.canInvite || !m.Allows(svc.GetInvitation) {
+			if err != nil || m.Allows(svc.CreateInvitation) != tc.canInvite || m.Allows(svc.GetInvitation) != tc.canRead {
 				t.Fatalf("next admission got %+v, %v", m, err)
 			}
 			if !tc.canInvite {

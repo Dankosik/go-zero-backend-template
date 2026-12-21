@@ -18,6 +18,7 @@ import (
 	"example.com/backend/tests/adoption/invitations/internal/types"
 
 	"github.com/google/uuid"
+	"github.com/zeromicro/go-zero/core/logx/logtest"
 )
 
 func invitationIssuer(t *testing.T) (*identitytest.Provider, *identity.Trust, identity.Profile) {
@@ -52,26 +53,49 @@ func TestInvitationAssembly(t *testing.T) {
 	reject(svc.NewServiceContext(0, trust, profile, team, db.App, create))
 	reject(svc.NewServiceContext(4096, nil, profile, team, db.App, create))
 	reject(svc.NewServiceContext(4096, trust, identity.Profile{}, team, db.App, create))
-	reject(svc.NewServiceContext(4096, trust, profile, "", db.App, create))
+	for _, invalidTeam := range []string{"", "00000000-0000-0000-0000-000000000000", "B2000000-0000-4000-8000-000000000001"} {
+		reject(svc.NewServiceContext(4096, trust, profile, invalidTeam, db.App, create))
+	}
 	reject(svc.NewServiceContext(4096, trust, profile, team, nil, create))
 	reject(svc.NewServiceContext(4096, trust, profile, team, db.App, nil))
 	service, err := svc.NewServiceContext(4096, trust, profile, team, db.App, create)
 	if err != nil {
 		t.Fatal(err)
 	}
-	auth := service.Auth
-	service.Auth = func(next http.HandlerFunc) http.HandlerFunc {
-		return auth(func(w http.ResponseWriter, r *http.Request) {
-			next(w, r.WithContext(t.Context()))
-		})
-	}
+	logs := logtest.NewCollector(t)
 	var reads atomic.Int32
-	s := mountInvitations(t, service, nil, &reads)
-	r := post(t, s, "{")
-	r.Header.Set("Authorization", "Bearer "+provider.Access(t, "author", "session", profile.Audience))
-	send(t, s, r, 500, "internal")
+	check := func(change func(context.Context) context.Context, status int, code string) {
+		t.Helper()
+		modified := *service
+		modified.Auth = func(next http.HandlerFunc) http.HandlerFunc {
+			return service.Auth(func(w http.ResponseWriter, r *http.Request) {
+				next(w, r.WithContext(change(r.Context())))
+			})
+		}
+		s := mountInvitations(t, &modified, nil, &reads)
+		r := post(t, s, "{")
+		r.Header.Set("Authorization", "Bearer "+provider.Access(t, "author", "session", profile.Audience))
+		send(t, s, r, status, code)
+		s.Close()
+	}
+	check(func(context.Context) context.Context { return t.Context() }, 500, "internal")
+	check(func(ctx context.Context) context.Context {
+		expired, cancel := context.WithTimeout(ctx, -time.Second)
+		cancel()
+		return expired
+	}, 504, "timeout")
+	check(func(ctx context.Context) context.Context {
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		return canceled
+	}, 500, "internal")
+	checkAccessLog(t, logs.String(), []accessOutcome{
+		{500, "unknown", "missing_caller"},
+		{504, "user", "source_timeout"},
+		{500, "", ""},
+	})
 	if reads.Load() != 0 {
-		t.Fatal("read an invitation without the verified caller")
+		t.Fatal("read an invitation before verifying access")
 	}
 }
 
@@ -100,13 +124,17 @@ func TestInvitationVisibilityAfterAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var revoke atomic.Bool
+	revoke := make(chan string, 1)
+	var lookups atomic.Int32
 	get := service.Get
 	service.Get = func(ctx context.Context, who svc.Actor, id string) (types.Invitation, error) {
-		if revoke.Swap(false) {
-			if _, err := db.Admin.Exec(ctx, "UPDATE app.invitations SET access_revoked=true"); err != nil {
+		lookups.Add(1)
+		select {
+		case sql := <-revoke:
+			if _, err := db.Admin.Exec(ctx, sql); err != nil {
 				return types.Invitation{}, err
 			}
+		default:
 		}
 		return get(ctx, who, id)
 	}
@@ -118,21 +146,32 @@ func TestInvitationVisibilityAfterAdmission(t *testing.T) {
 		r.Header.Set("Authorization", "Bearer "+token)
 		return send(t, s, r, status, code)
 	}
+	read(id, 200, "")
+	missing := read(missingID, 404, "not_found")
+	missing.header.Del("Date")
+	missing.header.Del("Traceparent")
 	concealed := func() {
 		t.Helper()
 		hidden := read(id, 404, "not_found")
 		hidden.hides(t, id)
-		missing := read(missingID, 404, "not_found")
-		for _, response := range []reply{hidden, missing} {
-			response.header.Del("Date")
-			response.header.Del("Traceparent")
-		}
+		hidden.header.Del("Date")
+		hidden.header.Del("Traceparent")
 		if !reflect.DeepEqual(hidden, missing) {
 			t.Fatal("hidden and absent invitations returned different responses")
 		}
 	}
-	read(id, 200, "")
-	revoke.Store(true)
+	for _, right := range []string{"active", "can_read_invitations"} {
+		revoke <- "UPDATE app.team_members SET " + right + "=false"
+		concealed()
+		before := lookups.Load()
+		read(id, 403, "forbidden").hides(t, id)
+		if lookups.Load() != before {
+			t.Fatalf("looked up an invitation after revoking %s", right)
+		}
+		exec("UPDATE app.team_members SET " + right + "=true")
+		read(id, 200, "")
+	}
+	revoke <- "UPDATE app.invitations SET access_revoked=true"
 	concealed()
 	exec("UPDATE app.invitations SET access_revoked=false")
 	read(id, 200, "")

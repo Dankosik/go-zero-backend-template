@@ -58,5 +58,8 @@ func sourceError(err error) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return ErrSourceTimeout
 	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
 	return ErrSourceUnavailable
 }

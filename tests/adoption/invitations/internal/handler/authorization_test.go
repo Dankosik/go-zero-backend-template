@@ -123,9 +123,12 @@ func TestProtectedInvitation(t *testing.T) {
 	for _, subject := range []string{"outsider", "Admin"} {
 		send(t, api.Server, site.signed(t, post(t, api.Server, "{"), subject), 403, "forbidden")
 	}
-	readOnly := site.post(t, api, "{")
-	readOnly.Header.Set("Authorization", "Bearer "+site.issuer.SignAccess(t, map[string]any{"sub": "admin", "scope": "invitations.get"}))
-	send(t, api.Server, readOnly, 403, "forbidden")
+	readToken := site.issuer.SignAccess(t, map[string]any{"sub": "admin", "scope": "invitations.get"})
+	readOnly := func(r *http.Request) *http.Request {
+		r.Header.Set("Authorization", "Bearer "+readToken)
+		return r
+	}
+	send(t, api.Server, readOnly(post(t, api.Server, "{")), 403, "forbidden")
 	if api.reads.Load() != 0 || api.attempts.Load() != 0 {
 		t.Fatal("read or started creation before action approval")
 	}
@@ -139,6 +142,18 @@ func TestProtectedInvitation(t *testing.T) {
 		t.Fatal("expected one creation and quota check")
 	}
 	site.count(t, 1)
+	get := func() *http.Request {
+		return request(t, api.Server, "GET", collection+"/"+id, "")
+	}
+	checkRead := func(r *http.Request) {
+		t.Helper()
+		res := send(t, api.Server, r, 200, "")
+		var current types.Invitation
+		if json.Unmarshal(res.body, &current) != nil || current.ID != id || current.Email != email {
+			t.Fatal("authorized read lost the invitation")
+		}
+	}
+	checkRead(readOnly(get()))
 	site.exec(t, "UPDATE app.team_members SET can_invite=false")
 	before := api.reads.Load()
 	for _, body := range []string{payload, changed, "{"} {
@@ -147,17 +162,10 @@ func TestProtectedInvitation(t *testing.T) {
 	if api.reads.Load() != before || api.attempts.Load() != 1 {
 		t.Fatal("revocation did not stop access before reading the body")
 	}
-	get := func() *http.Request {
-		return site.signed(t, request(t, api.Server, "GET", collection+"/"+id, ""), "admin")
-	}
-	res := send(t, api.Server, get(), 200, "")
-	var current types.Invitation
-	if json.Unmarshal(res.body, &current) != nil || current.ID != id || current.Email != email {
-		t.Fatal("authorized read lost the invitation")
-	}
+	checkRead(site.signed(t, get(), "admin"))
 	site.exec(t, "UPDATE app.team_members SET can_invite=true")
 	site.exec(t, "UPDATE app.invitations SET access_revoked=true")
-	send(t, api.Server, get(), 404, "not_found").hides(t, id)
+	send(t, api.Server, site.signed(t, get(), "admin"), 404, "not_found").hides(t, id)
 	for _, body := range []string{payload, changed} {
 		send(t, api.Server, site.post(t, api, body), 403, "forbidden").hides(t, id)
 	}
@@ -171,42 +179,53 @@ func TestProtectedInvitation(t *testing.T) {
 	}
 	site.exec(t, "REVOKE SELECT (active) ON app.team_members FROM invitations_app")
 	send(t, api.Server, site.post(t, api, payload), 503, "dependency_unavailable").hides(t, id)
+	site.exec(t, "GRANT SELECT (active) ON app.team_members TO invitations_app")
+	site.exec(t, "REVOKE SELECT ON app.invitation_accounts FROM invitations_app")
+	send(t, api.Server, site.post(t, api, payload), 503, "dependency_unavailable").hides(t, id)
+	send(t, api.Server, readOnly(post(t, api.Server, payload)), 403, "forbidden").hides(t, id)
 	api.Close()
 	signals := logs.String()
-	for _, private := range []string{site.account, site.team, id, email, "second@example.test", "outside.test", strings.Trim(key, `"`), "app.team_members", "invitations_app", "Bearer ", "eyJ"} {
+	for _, private := range []string{site.account, site.team, id, email, "second@example.test", "outside.test", strings.Trim(key, `"`), "app.team_members", "app.invitation_accounts", "invitations_app", "Bearer ", "eyJ"} {
 		if strings.Contains(signals, private) {
 			t.Fatal("private data in access events")
 		}
 	}
-	type outcome struct {
-		Status int
-		Reason string `json:"access_reason"`
-	}
-	want := []outcome{
-		{403, "action_denied"}, {403, "action_denied"}, {403, "action_denied"},
-		{403, "resource_denied"}, {201, "allowed"},
-		{403, "action_denied"}, {403, "action_denied"}, {403, "action_denied"}, {200, "allowed"},
-		{404, "resource_denied"}, {403, "replay_denied"}, {403, "replay_denied"},
-		{201, "allowed"}, {422, "allowed"}, {503, "source_unavailable"},
-	}
-	var got []outcome
+	checkAccessLog(t, signals, []accessOutcome{
+		{401, "", ""},
+		{403, "user", "action_denied"}, {403, "user", "action_denied"}, {403, "user", "action_denied"},
+		{403, "user", "resource_denied"}, {201, "user", "allowed"}, {200, "user", "allowed"},
+		{403, "user", "action_denied"}, {403, "user", "action_denied"}, {403, "user", "action_denied"}, {200, "user", "allowed"},
+		{404, "user", "resource_denied"}, {403, "user", "replay_denied"}, {403, "user", "replay_denied"},
+		{201, "user", "allowed"}, {422, "user", "allowed"}, {503, "user", "source_unavailable"},
+		{503, "user", "source_unavailable"}, {403, "user", "action_denied"},
+	})
+	site.count(t, 1)
+}
+
+type accessOutcome struct {
+	Status int
+	Kind   string `json:"caller_kind"`
+	Reason string `json:"access_reason"`
+}
+
+func checkAccessLog(t *testing.T, signals string, want []accessOutcome) {
+	t.Helper()
+	var got []accessOutcome
 	for line := range strings.Lines(signals) {
 		var event struct {
 			Content string
-			Kind    string `json:"caller_kind"`
-			outcome
+			accessOutcome
 		}
 		if json.Unmarshal([]byte(line), &event) != nil {
 			t.Fatal("invalid log record")
 		}
-		if event.Content == "http request" && event.Kind == "user" {
-			got = append(got, event.outcome)
+		if event.Content == "http request" {
+			got = append(got, event.accessOutcome)
 		}
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("final decisions = %v, want %v", got, want)
 	}
-	site.count(t, 1)
 }
 
 func (api *replica) create(ctx context.Context, actor svc.Actor, key, email string) (types.Created, error) {
