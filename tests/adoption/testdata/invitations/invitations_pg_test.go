@@ -89,6 +89,9 @@ func TestAppRoleCanConfirmButCannotRegisterEmployees(t *testing.T) {
 		if _, err := pool.Exec(ctx, "GRANT "+revoke.priv+" ON "+revoke.table+" TO "+role); err != nil {
 			t.Fatal(err)
 		}
+		if !ready(ctx, rolePool) {
+			t.Fatalf("ready returned false after restoring %s on %s", revoke.priv, revoke.table)
+		}
 	}
 }
 

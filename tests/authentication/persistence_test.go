@@ -147,13 +147,16 @@ func TestRestoreDiscardsSessionsAndAttemptsButPreservesProductData(t *testing.T)
 }
 
 func TestLoginSucceedsAfterPriorSessionPrunedOrRevoked(t *testing.T) {
-	for _, cause := range []string{"expired-pruned", "logged-out", "other-client"} {
+	for _, cause := range []string{"expired-pruned", "already-logged-out", "backchannel-revoked", "other-client"} {
 		t.Run(cause, func(t *testing.T) {
 			f := setup(t)
 			old := f.login(t, "device-a")
 			switch cause {
 			case "expired-pruned":
 				f.exec(t, "UPDATE identity_sessions SET idle_until=clock_timestamp()-interval '1 second'")
+				expect(t, f.api, get(session, old), 401)
+			case "already-logged-out":
+				expect(t, f.api, post(logout, old, "", ""), 204)
 				expect(t, f.api, get(session, old), 401)
 			case "other-client":
 				f.exec(t, "UPDATE identity_sessions SET client_id='other-client'")
@@ -166,8 +169,8 @@ func TestLoginSucceedsAfterPriorSessionPrunedOrRevoked(t *testing.T) {
 				if err := browser.PruneSessions(t.Context(), f.pool); err != nil {
 					t.Fatal(err)
 				}
-			case "logged-out":
-				expect(t, f.api, post(logout, old, "", ""), 204)
+			case "backchannel-revoked":
+				expect(t, f.api, notice(f.idp.SignLogout(t, map[string]any{"sid": "device-a"})), 200)
 			}
 			w := expect(t, f.api, get(callback, old, binding), 303)
 			fresh := cookie(t, w, http.SameSiteStrictMode)

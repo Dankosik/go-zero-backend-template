@@ -272,13 +272,19 @@ func TestLocalLogoutInvalidatesInFlightBrowserCallback(t *testing.T) {
 		name           string
 		path           string
 		withSession    bool
+		staleSession   bool
+		sendBinding    bool
 		failBeginLog   bool
 		wantLogoutCode int
 	}{
-		{"logout-without-session", logout, false, false, 204},
-		{"logout-with-session", logout, true, false, 204},
-		{"sso-with-session", sso, true, false, 303},
-		{"sso-begin-fails", sso, true, true, 503},
+		{"logout-without-session", logout, false, false, true, false, 204},
+		{"logout-with-session", logout, true, false, true, false, 204},
+		{"logout-stale-session", logout, false, true, true, false, 204},
+		{"logout-without-binding", logout, true, false, false, false, 204},
+		{"sso-without-session", sso, false, false, true, false, 303},
+		{"sso-with-session", sso, true, false, true, false, 303},
+		{"sso-without-binding", sso, true, false, false, false, 303},
+		{"sso-begin-fails", sso, true, false, true, true, 503},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := setup(t)
@@ -342,9 +348,29 @@ func TestLocalLogoutInvalidatesInFlightBrowserCallback(t *testing.T) {
 					CREATE TRIGGER fail_sso_attempt BEFORE INSERT ON identity_attempts
 						FOR EACH ROW EXECUTE FUNCTION fail_sso_attempt();`)
 			}
-			logoutReq := post(tc.path, existing, "", "")
-			logoutReq.AddCookie(binding)
-			expect(t, f.api, logoutReq, tc.wantLogoutCode)
+			logoutCookie := existing
+			if tc.staleSession {
+				logoutCookie = &http.Cookie{Name: "__Host-session", Value: "stale-nonexistent-session"}
+			}
+			logoutReq := post(tc.path, logoutCookie, "", "")
+			if tc.sendBinding {
+				logoutReq.AddCookie(binding)
+			}
+			logoutResp := expect(t, f.api, logoutReq, tc.wantLogoutCode)
+			if tc.failBeginLog {
+				clearedSession, clearedBinding := false, false
+				for _, c := range logoutResp.Result().Cookies() {
+					if c.Name == "__Host-session" && c.Value == "" && c.MaxAge < 0 {
+						clearedSession = true
+					}
+					if c.Name == binding.Name && c.Value == "" && c.MaxAge < 0 {
+						clearedBinding = true
+					}
+				}
+				if !clearedSession || !clearedBinding {
+					t.Fatalf("failed SSO logout did not clear cookies: session=%v binding=%v", clearedSession, clearedBinding)
+				}
+			}
 			unblock()
 			if w := <-response; w.Code != http.StatusBadRequest || w.Header().Get("Set-Cookie") != "" {
 				t.Fatalf("in-flight callback after %s returned %d with Set-Cookie=%q, want 400 without cookie", tc.path, w.Code, w.Header().Get("Set-Cookie"))
@@ -455,8 +481,76 @@ func TestConcurrentLogoutAndCallbackSerializeWithoutDeadlock(t *testing.T) {
 			if cbResp.Code != http.StatusSeeOther || logResp.Code != tc.wantCode {
 				t.Fatalf("callback=%d logout=%d, want 303 and %d", cbResp.Code, logResp.Code, tc.wantCode)
 			}
+			f.count(t, "SELECT count(*) FROM identity_sessions", 1)
+			expect(t, f.api, get(session, original), 401)
+			csrf(t, peer, cookie(t, cbResp, http.SameSiteStrictMode))
 		})
 	}
+}
+
+func TestLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing.T) {
+	t.Run("deadline-exceeded", func(t *testing.T) {
+		f := setup(t)
+		c := f.login(t, "device-a")
+		release := make(chan struct{})
+		defer close(release)
+		f.idp.Revoke(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		})
+		logs := logtest.NewCollector(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
+		defer cancel()
+		expect(t, f.api, post(logout, c, "", "").WithContext(ctx), 204)
+		var sawUnavailable bool
+		for line := range strings.Lines(logs.String()) {
+			var entry struct{ Content, Action, Outcome string }
+			if json.Unmarshal([]byte(line), &entry) == nil &&
+				entry.Content == "browser authentication" &&
+				entry.Action == "revocation" && entry.Outcome == "unavailable" {
+				sawUnavailable = true
+			}
+		}
+		if !sawUnavailable {
+			t.Fatalf("deadline timeout during revocation did not record revocation unavailable: %s", logs.String())
+		}
+	})
+	t.Run("canceled", func(t *testing.T) {
+		f := setup(t)
+		c := f.login(t, "device-a")
+		started := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+		f.idp.Revoke(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		})
+		logs := logtest.NewCollector(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			done <- send(f.api, post(logout, c, "", "").WithContext(ctx))
+		}()
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("revocation request never reached provider")
+		}
+		cancel()
+		<-done
+		for line := range strings.Lines(logs.String()) {
+			var entry struct{ Content, Action, Outcome string }
+			if json.Unmarshal([]byte(line), &entry) == nil &&
+				entry.Content == "browser authentication" && entry.Action == "revocation" {
+				t.Fatalf("canceled revocation unexpectedly recorded outcome %q: %s", entry.Outcome, logs.String())
+			}
+		}
+	})
 }
 
 func TestBackchannelBodyTimeoutReturns408(t *testing.T) {

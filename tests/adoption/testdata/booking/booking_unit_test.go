@@ -3,8 +3,10 @@ package booking_test
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"example.com/backend/internal/platform/identity"
@@ -13,6 +15,7 @@ import (
 	"example.com/backend/tests/adoption/testdata/booking/internal/svc"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -74,6 +77,53 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 		h(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/reservations/count", nil))
 		if w.Flushed || w.Body.Len() != 0 {
 			t.Fatalf("canceled query wrote status=%d body=%q", w.Code, w.Body.String())
+		}
+	})
+	t.Run("customer-unavailable", func(t *testing.T) {
+		h := handler.CountHandler(&svc.ServiceContext{
+			Customer: func(context.Context) (uuid.UUID, error) { return uuid.Nil, errors.New("db down") },
+		})
+		w := httptest.NewRecorder()
+		h(w, httptest.NewRequest(http.MethodGet, "/v1/reservations/count", strings.NewReader("{}")))
+		var problem struct {
+			Status int    `json:"status"`
+			Code   string `json:"code"`
+		}
+		if w.Code != http.StatusServiceUnavailable ||
+			w.Header().Get("Content-Type") != "application/problem+json" ||
+			w.Header().Get("Connection") != "close" ||
+			json.Unmarshal(w.Body.Bytes(), &problem) != nil ||
+			problem.Status != http.StatusServiceUnavailable || problem.Code != "dependency_unavailable" {
+			t.Fatalf("got status=%d conn=%q body=%q, want 503 dependency_unavailable with Connection: close",
+				w.Code, w.Header().Get("Connection"), w.Body.String())
+		}
+	})
+	t.Run("query-unavailable", func(t *testing.T) {
+		cfg, err := pgxpool.ParseConfig("postgres://127.0.0.1:1/test?sslmode=disable")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.BeforeConnect = func(context.Context, *pgx.ConnConfig) error { return errors.New("db down") }
+		pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
+		h := handler.CountHandler(&svc.ServiceContext{
+			Pool:     pool,
+			Customer: func(context.Context) (uuid.UUID, error) { return uuid.New(), nil },
+		})
+		w := httptest.NewRecorder()
+		h(w, httptest.NewRequest(http.MethodGet, "/v1/reservations/count", nil))
+		var problem struct {
+			Status int    `json:"status"`
+			Code   string `json:"code"`
+		}
+		if w.Code != http.StatusServiceUnavailable ||
+			w.Header().Get("Content-Type") != "application/problem+json" ||
+			json.Unmarshal(w.Body.Bytes(), &problem) != nil ||
+			problem.Status != http.StatusServiceUnavailable || problem.Code != "dependency_unavailable" {
+			t.Fatalf("got status=%d body=%q, want 503 dependency_unavailable", w.Code, w.Body.String())
 		}
 	})
 }

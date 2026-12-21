@@ -18,11 +18,9 @@ func CountHandler(service *svc.ServiceContext) http.HandlerFunc {
 		id, err := service.Customer(r.Context())
 		switch {
 		case errors.Is(err, identity.ErrInvalid):
-			web.CloseUnread(w, r)
 			web.Problem(w, http.StatusUnauthorized)
 			return
 		case errors.Is(err, browser.ErrForbidden):
-			web.CloseUnread(w, r)
 			web.Problem(w, http.StatusForbidden)
 			return
 		case err != nil:

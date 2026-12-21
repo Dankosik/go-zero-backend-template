@@ -134,7 +134,7 @@ func (s *Server) read(ctx context.Context, hash []byte) (session, tokens, error)
 	return row, pair, err
 }
 
-func (s *Server) revoke(ctx context.Context, cookie, priorBinding string) (string, bool, error) {
+func (s *Server) deleteSession(ctx context.Context, cookie, priorBinding string, returnTokens bool) (session, []byte, bool, bool, error) {
 	var bindingHash []byte
 	if priorBinding != "" {
 		bindingHash = cookieHash(priorBinding)
@@ -142,42 +142,61 @@ func (s *Server) revoke(ctx context.Context, cookie, priorBinding string) (strin
 	if cookie == "" {
 		if bindingHash != nil {
 			if _, err := s.pool.Exec(ctx, `DELETE FROM identity_attempts WHERE binding_hash=$1`, bindingHash); err != nil {
-				return "", false, dbErr(ctx)
+				return session{}, nil, false, false, dbErr(ctx)
 			}
 		}
-		return "", false, nil
+		return session{}, nil, false, false, nil
 	}
 	row := s.session(cookie)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return "", false, dbErr(ctx)
+		return session{}, nil, false, false, dbErr(ctx)
 	}
 	defer func() { _ = postgres.Rollback(ctx, tx) }()
 	k1, k2 := prevLock(row.Issuer, row.ClientID, row.Hash)
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, k1, k2); err != nil {
-		return "", false, dbErr(ctx)
+		return session{}, nil, false, false, dbErr(ctx)
 	}
-	if bindingHash != nil {
-		if _, err := tx.Exec(ctx, `DELETE FROM identity_attempts WHERE binding_hash=$1`, bindingHash); err != nil {
-			return "", false, dbErr(ctx)
-		}
+	if _, err := tx.Exec(ctx, `WITH target AS (
+			SELECT state_hash FROM identity_attempts
+			WHERE (previous=$1 AND issuer=$2 AND client_id=$3)
+			   OR ($4::bytea IS NOT NULL AND binding_hash=$4)
+			ORDER BY state_hash
+			FOR UPDATE
+		)
+		DELETE FROM identity_attempts USING target
+		WHERE identity_attempts.state_hash=target.state_hash`,
+		row.Hash, row.Issuer, row.ClientID, bindingHash); err != nil {
+		return session{}, nil, false, false, dbErr(ctx)
 	}
-	sealed, pending, err := scanSession(tx.QueryRow(ctx,
-		`DELETE FROM identity_sessions WHERE cookie_hash=$1 AND issuer=$2 AND client_id=$3 RETURNING `+sessionFields,
-		row.Hash, row.Issuer, row.ClientID), &row)
+	var sealed []byte
+	var pending bool
 	found := true
-	if errors.Is(err, pgx.ErrNoRows) {
-		found = false
-		err = nil
+	if returnTokens {
+		sealed, pending, err = scanSession(tx.QueryRow(ctx,
+			`DELETE FROM identity_sessions WHERE cookie_hash=$1 AND issuer=$2 AND client_id=$3 RETURNING `+sessionFields,
+			row.Hash, row.Issuer, row.ClientID), &row)
+		if errors.Is(err, pgx.ErrNoRows) {
+			found = false
+			err = nil
+		}
+	} else {
+		_, err = tx.Exec(ctx, `DELETE FROM identity_sessions WHERE cookie_hash=$1 AND issuer=$2 AND client_id=$3`,
+			row.Hash, row.Issuer, row.ClientID)
 	}
 	if err != nil {
-		return "", false, dbErr(ctx)
+		return session{}, nil, false, false, dbErr(ctx)
 	}
 	if err := postgres.Commit(ctx, tx); err != nil {
-		return "", false, dbErr(ctx)
+		return session{}, nil, false, false, dbErr(ctx)
 	}
-	if !found {
-		return "", false, nil
+	return row, sealed, pending, found, nil
+}
+
+func (s *Server) revoke(ctx context.Context, cookie, priorBinding string) (string, bool, error) {
+	row, sealed, pending, found, err := s.deleteSession(ctx, cookie, priorBinding, true)
+	if err != nil || !found {
+		return "", false, err
 	}
 	pair, err := s.open(row, sealed)
 	if err != nil || pending || pair.Refresh == "" {
@@ -187,41 +206,8 @@ func (s *Server) revoke(ctx context.Context, cookie, priorBinding string) (strin
 }
 
 func (s *Server) deleteSessionOnly(ctx context.Context, cookie, priorBinding string) error {
-	var bindingHash []byte
-	if priorBinding != "" {
-		bindingHash = cookieHash(priorBinding)
-	}
-	if cookie == "" {
-		if bindingHash != nil {
-			if _, err := s.pool.Exec(ctx, `DELETE FROM identity_attempts WHERE binding_hash=$1`, bindingHash); err != nil {
-				return dbErr(ctx)
-			}
-		}
-		return nil
-	}
-	row := s.session(cookie)
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return dbErr(ctx)
-	}
-	defer func() { _ = postgres.Rollback(ctx, tx) }()
-	k1, k2 := prevLock(row.Issuer, row.ClientID, row.Hash)
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, k1, k2); err != nil {
-		return dbErr(ctx)
-	}
-	if bindingHash != nil {
-		if _, err := tx.Exec(ctx, `DELETE FROM identity_attempts WHERE binding_hash=$1`, bindingHash); err != nil {
-			return dbErr(ctx)
-		}
-	}
-	if _, err := tx.Exec(ctx, `DELETE FROM identity_sessions WHERE cookie_hash=$1 AND issuer=$2 AND client_id=$3`,
-		row.Hash, row.Issuer, row.ClientID); err != nil {
-		return dbErr(ctx)
-	}
-	if err := postgres.Commit(ctx, tx); err != nil {
-		return dbErr(ctx)
-	}
-	return nil
+	_, _, _, _, err := s.deleteSession(ctx, cookie, priorBinding, false)
+	return err
 }
 
 func (s *Server) revokeSID(ctx context.Context, id identity.Principal) error {

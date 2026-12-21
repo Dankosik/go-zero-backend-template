@@ -42,7 +42,7 @@ type Provider struct {
 
 	mu                   sync.Mutex
 	codes, refreshTokens map[string]grant
-	refresh              http.HandlerFunc
+	refresh, revoke      http.HandlerFunc
 	latest               Tokens
 }
 
@@ -107,6 +107,12 @@ func (p *Provider) Refresh(handler http.HandlerFunc) {
 	p.refresh = handler
 }
 
+func (p *Provider) Revoke(handler http.HandlerFunc) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.revoke = handler
+}
+
 func (p *Provider) Latest() Tokens {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -167,6 +173,13 @@ func (p *Provider) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if r.URL.Path == endpoint+"/revoke" {
 		p.revocations.Add(1)
+		p.mu.Lock()
+		handler := p.revoke
+		p.mu.Unlock()
+		if handler != nil {
+			handler(w, r)
+			return
+		}
 	}
 	if p.down.Load() {
 		http.Error(w, "provider-error-canary", http.StatusServiceUnavailable)
