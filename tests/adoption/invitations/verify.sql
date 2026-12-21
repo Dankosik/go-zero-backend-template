@@ -33,4 +33,8 @@ AND (
     ]
     FROM pg_catalog.pg_constraint
     WHERE conrelid = 'app.invitation'::regclass AND contype IN ('p', 'u')
+)
+AND (
+    SELECT count(*) = 2 FROM pg_catalog.pg_index
+    WHERE indrelid = 'app.invitation'::regclass AND indisunique
 );

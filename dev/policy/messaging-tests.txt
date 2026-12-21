@@ -28,6 +28,9 @@ internal/platform/web TestRecordedSpansExcludeUntrustedRequestData
 tests/adoption TestWorkerRecovery
 tests/adoption/testdata/notes/cmd/protected TestStartupReleasesSession
 tests/adoption/invitations/internal/handler TestRecoverWithoutResponseBody
+tests/adoption/invitations/internal/app TestServerRequiresEnoughTimeToWrite
+tests/adoption/invitations/internal/svc TestCreateRequiresCommitAndResponseTimeBeforeAcquire
+tests/adoption/invitations/internal/svc TestMissingScopeRefusesBothOperations
 tests/adoption/testdata/messaging/internal/drafted TestOrderDrafted
 tests/adoption/testdata/messaging/internal/drafted TestRetainedOrders
 tests/adoption/testdata/messaging/services/audit/cmd/audit-redrive TestRedriveInterruption

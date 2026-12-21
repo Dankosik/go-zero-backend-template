@@ -68,6 +68,9 @@ func (i *invitations) faults(t *testing.T) {
 	t.Run("delayedConnect", func(t *testing.T) {
 		checkAcquireTimeout(t, i.relayFault(t, "TestInvitationsDelayedConnect"), 0, 1)
 	})
+	t.Run("delayedRead", func(t *testing.T) {
+		invitationDiagnostic(t, i.relayFault(t, "TestInvitationsDelayedRead"), "read", "timeout", "deadline")
+	})
 	t.Run("term", func(t *testing.T) {
 		app := i.serveInvitations(t, "postgres.test:5432")
 		i.probe(t, "TestInvitationsTerm")

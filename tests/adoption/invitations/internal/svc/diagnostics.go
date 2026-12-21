@@ -57,8 +57,7 @@ func classify(err error) (error, string) {
 func (inv Invitations) command(ctx context.Context, phase string, start time.Time, err error) error {
 	result, cause := classify(err)
 	if interrupted := ctx.Err(); interrupted != nil {
-		result = interrupted
-		_, cause = classify(interrupted)
+		result, cause = classify(interrupted)
 	}
 	inv.observe(ctx, phase, start, result, cause)
 	return result

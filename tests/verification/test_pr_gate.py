@@ -418,7 +418,7 @@ class MessagingShardsAndFailureOutput(unittest.TestCase):
             packages = verify.output(
                 "go", "list", "-mod=readonly", "-tags=messaging", "-f",
                 "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}",
-                "./tests/...", "./tests/adoption/testdata/messaging/...",
+                "./tests/...", "./tests/adoption/testdata/messaging/...", "./tests/adoption/testdata/notes/cmd/protected",
             )
             tested = {line.split()[0] for line in full if line.startswith("tests/")}
             self.assertEqual({pkg.removeprefix(module + "/") for pkg in packages.split()}, tested)
@@ -540,6 +540,11 @@ class MainGuardBisectAndDeepPlan(unittest.TestCase):
         self.assertTrue(pg_only["run_data"])
         self.assertTrue(pg_only["run_messaging"])
         self.assertTrue(pg_only["run_images_security"])
+
+        for path in ("tests/adoption/invitations/verify.sql", "tests/adoption/invitations/testdata/fixture/main.go",
+                     "internal/platform/endpoint/endpoint.go", "internal/platform/idempotency/key.go",
+                     "tests/adoption/testdata/messaging/Dockerfile"):
+            self.assertTrue(main_guard.classify_deep([path])["run_data"], path)
 
         svc_only = main_guard.classify_deep(["services/quotes/internal/logic/quotelogic.go"])
         self.assertFalse(svc_only["run_data"])

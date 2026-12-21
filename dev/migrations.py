@@ -21,7 +21,7 @@ TRANSACTION = {"BEGIN", "COMMIT_TRANSACTION", "ROLLBACK_TRANSACTION", "PREPARE_T
                "COMMIT_PREPARED", "ROLLBACK_PREPARED"}
 TARGET = r"[a-z][a-z0-9]{0,30}"
 FILE = re.compile(r"([0-9]{5})_[a-z][a-z0-9_]*\.sql")
-FIXTURE = "tests/adoption/testdata/"
+FIXTURE = "tests/adoption/"
 
 
 def require(ok, reason):
@@ -102,7 +102,7 @@ def sources(commit, scope):
             continue
         mode, kind, oid = header.split()
         match = FILE.fullmatch(name)
-        require(re.fullmatch(rf"(?:{FIXTURE}{TARGET}/)?services/{TARGET}", directory) and
+        require(re.fullmatch(rf"(?:{FIXTURE}testdata/{TARGET}/)?services/{TARGET}|{FIXTURE}{TARGET}", directory) and
                 mode == "100644" and kind == "blob" and match, "Unexpected migration source")
         version = int(match[1])
         files = groups.setdefault(directory, [])

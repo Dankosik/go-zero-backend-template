@@ -112,6 +112,18 @@ func TestInvitationsTerm(t *testing.T) {
 		FROM app.invitation WHERE request_key IN ($1,$2)`, first, late, invitationEmail)
 }
 
+func TestInvitationsDelayedRead(t *testing.T) {
+	listener := listenRelay(t)
+	defer listener.Close()
+	f := openRelay(t, listener)
+	c := invitationClient(t)
+	c.ready(t)
+	f.hold.Store(true)
+	r := c.request(t.Context(), invitationsPath+"/"+uuid.NewString(), "", "")
+	f.observed(t)
+	r.expect(t, 504, "timeout")
+}
+
 func TestInvitationsCommitLoss(t *testing.T) {
 	listener := listenRelay(t)
 	defer listener.Close()

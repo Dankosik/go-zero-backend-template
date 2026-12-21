@@ -291,6 +291,11 @@ def required_tests(root, packages=("./...",)):
             "TestConstructorsRequireTheSelectedOwnerAndRole", "TestConstructorsRequireLiveBoundedContext",
             "TestConstructorsRejectInvalidTargets", "TestConstructorsRejectInvalidFiles",
             "TestConstructorsRejectAmbientPostgresSettings",
+            "TestCommitOutcome", "TestCommitDeadlineAfterDispatch", "TestCanceledCommitAndBoundedRollback",
+        ),
+        "tests/adoption/invitations/internal/app": ("TestServerRequiresEnoughTimeToWrite",),
+        "tests/adoption/invitations/internal/svc": (
+            "TestCreateRequiresCommitAndResponseTimeBeforeAcquire", "TestMissingScopeRefusesBothOperations",
         ),
         "internal/platform/redis": (
             "TestNewClientPinsAddressCredentialsAndTrust", "TestNewClientBoundsEachPoolIndependently",

@@ -33,6 +33,8 @@ func (i *invitations) schema(t *testing.T) {
 		{"tableGrant", "GRANT INSERT ON app.invitation TO invitations_app",
 			`REVOKE INSERT ON app.invitation FROM invitations_app;
 			 GRANT INSERT (id, tenant_id, principal_id, request_key, email) ON app.invitation TO invitations_app`},
+		{"globalKey", "SET ROLE invitations_migrator; CREATE UNIQUE INDEX invitation_global_key ON app.invitation (request_key)",
+			"DROP INDEX app.invitation_global_key"},
 		{"scopedKey", `ALTER TABLE app.invitation DROP CONSTRAINT invitation_tenant_id_principal_id_request_key_key,
 			ADD UNIQUE (tenant_id, request_key)`,
 			`ALTER TABLE app.invitation DROP CONSTRAINT invitation_tenant_id_request_key_key,

@@ -139,6 +139,7 @@ func TestInvitationCreate(t *testing.T) {
 		AND tenant_id='one' AND principal_id='alex') FROM app.invitation`, created.ID, invitationKey, invitationEmail)
 	assertSQL(t, admin, `SELECT count(*)=1 AND bool_and(ssl) FROM pg_stat_activity JOIN pg_stat_ssl USING(pid)
 		WHERE usename='invitations_app'`)
+	c.request(ctx, invitationsPath+"/"+invitationKey, "", "").expect(t, 404, "not_found")
 }
 
 func invitationID(t *testing.T) string {
