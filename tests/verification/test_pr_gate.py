@@ -137,6 +137,15 @@ class ComposableSelection(unittest.TestCase):
         )
         self.assertEqual(plan["checks"], ["secrets", "go", "process_contracts"])
 
+    def test_client_fixture_selects_process_contracts_on_its_own(self):
+        prefix = "tests/adoption/testdata/messaging/clients/services/calculations/"
+        for path, checks in (("cmd/calculations/main.go", ["go", "process_contracts"]),
+                             ("etc/calculations.yaml", ["process_contracts"]),
+                             ("README.md", ["docs"])):
+            with self.subTest(path=path):
+                plan = pr_gate.classify_changes([("M", prefix + path)])
+                self.assertEqual(plan["checks"], ["secrets", *checks])
+
     def test_contract_and_migration_selection(self):
         proto_plan = pr_gate.classify_changes(
             [("M", "api/proto/rates/v1/rates.proto")],
@@ -177,6 +186,20 @@ class ComposableSelection(unittest.TestCase):
             plan = pr_gate.classify_changes([change, rates])
             self.assertEqual(pr_gate.select_runtime_images(targets, plan["docker_targets"]), set(targets))
 
+    def test_either_provider_selects_the_consumer_and_the_other_provider(self):
+        targets = {
+            "quotes/quotes": dict(peers=["catalog/catalog", "rates/rates"]),
+            "catalog/catalog": dict(),
+            "rates/rates": dict(),
+            "standalone/standalone": dict(),
+        }
+        group = {"catalog/catalog", "quotes/quotes", "rates/rates"}
+        for owner in ("catalog", "rates", "quotes", "standalone"):
+            with self.subTest(owner=owner):
+                plan = pr_gate.classify_changes([("M", f"services/{owner}/etc/{owner}.yaml")])
+                selected = pr_gate.select_runtime_images(targets, plan["docker_targets"])
+                self.assertEqual(selected, {"standalone/standalone"} if owner == "standalone" else group)
+
     def test_shared_database_selection_includes_roles_and_peers(self):
         targets = {
             "orders/orders": dict(postgres=True, peers=["catalog/catalog"]),
@@ -197,6 +220,9 @@ class ComposableSelection(unittest.TestCase):
             "buf.gen.yaml", "buf.yaml", "internal/gen/ratesv1/rates.pb.go",
             "tests/adoption/testdata/messaging/api/events/orders/v1/order.proto",
             "tests/adoption/testdata/messaging/internal/gen/ordersv1/order.pb.go",
+            "tests/adoption/invitations.api",
+            "tests/adoption/invitations/internal/handler/routes.go",
+            "tests/adoption/invitations/internal/types/types.go",
             "services/standalone/internal/handler/routes.go",
             "services/quotes/internal/types/types.go", "services/rates/internal/server/ratesserver.go",
         ):
@@ -428,7 +454,7 @@ class MessagingShardsAndFailureOutput(unittest.TestCase):
             packages = verify.output(
                 "go", "list", "-mod=readonly", "-tags=messaging", "-f",
                 "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}",
-                "./tests/...", "./tests/adoption/testdata/messaging/...",
+                "./tests/...", "./tests/adoption/testdata/messaging/...", "./tests/adoption/testdata/notes/...",
             )
             tested = {line.split()[0] for line in full if line.startswith("tests/")}
             self.assertEqual({pkg.removeprefix(module + "/") for pkg in packages.split()}, tested)
@@ -550,6 +576,11 @@ class MainGuardBisectAndDeepPlan(unittest.TestCase):
         self.assertTrue(pg_only["run_data"])
         self.assertTrue(pg_only["run_messaging"])
         self.assertTrue(pg_only["run_images_security"])
+
+        for path in ("tests/adoption/invitations/verify.sql", "tests/adoption/invitations/testdata/fixture/main.go",
+                     "internal/platform/endpoint/endpoint.go", "internal/platform/idempotency/key.go",
+                     "tests/adoption/testdata/messaging/Dockerfile"):
+            self.assertTrue(main_guard.classify_deep([path])["run_data"], path)
 
         svc_only = main_guard.classify_deep(["services/quotes/internal/logic/quotelogic.go"])
         self.assertFalse(svc_only["run_data"])

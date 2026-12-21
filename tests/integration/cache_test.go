@@ -59,7 +59,7 @@ func TestCache(t *testing.T) {
 	})
 	l.configure(t, composition{Postgres: true, Cache: true})
 	check(t, os.Chmod(l.scratch+"/notes_app/access", 0666))
-	l.startPostgres(t)
+	l.startPostgres(t, "notes")
 	l.migrate(t, "applied=2")
 	l.psql(t, "notes", `GRANT CONNECT ON DATABASE notes TO notes_app;
  CREATE EXTENSION pg_stat_statements;

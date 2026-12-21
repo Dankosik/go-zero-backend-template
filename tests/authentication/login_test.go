@@ -116,8 +116,8 @@ func TestNewLoginSupersedesCallbackDuringAccountLookup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	older.Register(s)
-	router, err := rest.NewServerless(s)
+	older.Register(s.Routes)
+	router, err := rest.NewServerless(s.Routes)
 	if err != nil {
 		t.Fatal(err)
 	}

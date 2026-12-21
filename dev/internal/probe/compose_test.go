@@ -72,31 +72,35 @@ func (g *group) up(t *testing.T) string {
 	}
 	t.Logf("%s configuration sha256=%s image %s project %s owner %s", g.App.ID, g.App.Hash, g.App.ImageID, g.Project, g.Owner)
 	g.compose(t, "up", "--detach", "--no-build", "--pull", "never", "app")
-	id := g.containerID(t, false)
-	g.AppContainer = id
+	id := g.containerID(t, g.App)
+	g.Containers[g.App.ID] = id
 	g.inspect(t, id, g.App, "none")
 	return id
 }
 
-func (g group) containerID(t *testing.T, peer bool) string {
+func (g group) containerID(t *testing.T, p process) string {
 	project, role := "com.docker.compose.project=", "com.docker.compose.service=app"
-	want, imageID := g.AppContainer, g.App.ImageID
+	peer := p.ID != g.App.ID
 	if g.Network != "" {
 		project, role = "dev.smoke.project=", "dev.smoke.role=app"
 	}
 	if peer {
 		project, role = "dev.smoke.project=", "dev.smoke.role=peer"
-		want, imageID = g.PeerContainer, g.Peer.ImageID
 	}
-	id := docker(t, "ps", "-aq", "--no-trunc", "--filter", "label="+ownerLabel+g.Owner,
-		"--filter", "label="+project+g.Project, "--filter", "label="+role)
+	args := []string{"ps", "-aq", "--no-trunc", "--filter", "label=" + ownerLabel + g.Owner,
+		"--filter", "label=" + project + g.Project, "--filter", "label=" + role}
+	if peer || g.Network != "" {
+		args = append(args, "--filter", "label=dev.smoke.command="+p.ID)
+	}
+	id := docker(t, args...)
+	want := g.Containers[p.ID]
 	if id != "" && (!validDigest.MatchString("sha256:"+id) || want != "" && id != want ||
-		docker(t, "inspect", "--format", "{{.Image}}", id) != imageID) {
-		t.Fatalf("unexpected container for %s in %s, refusing to use it", role, g.Project)
+		docker(t, "inspect", "--format", "{{.Image}}", id) != p.ImageID) {
+		t.Fatalf("unexpected container for %s in %s, refusing to use it", p.ID, g.Project)
 	}
-	if id != "" && peer && g.AppContainer != "" &&
-		docker(t, "inspect", "--format", "{{.HostConfig.NetworkMode}}", id) != g.peerNetwork(g.AppContainer) {
-		t.Fatalf("peer in %s belongs to a different application container", g.Project)
+	if id != "" && peer &&
+		docker(t, "inspect", "--format", "{{.HostConfig.NetworkMode}}", id) != g.peerNetwork(g.Containers[g.App.ID]) {
+		t.Fatalf("%s in %s belongs to a different network", p.ID, g.Project)
 	}
 	return id
 }
@@ -124,10 +128,10 @@ func (g group) removeProcesses(t *testing.T) {
 		}
 		docker(t, "rm", "-f", id)
 	}
-	if g.Peer != nil {
-		remove(g.containerID(t, true))
+	for _, peer := range g.Peers {
+		remove(g.containerID(t, *peer))
 	}
-	remove(g.containerID(t, false))
+	remove(g.containerID(t, g.App))
 }
 
 func (g group) cleanup(t *testing.T) {
@@ -168,10 +172,6 @@ func mount(source, target string) string {
 	return "type=bind,source=" + source + ",target=" + target + ",readonly"
 }
 
-func (g *group) startPeer(t *testing.T, appID string) string {
-	return g.launch(t, *g.Peer, g.peerNetwork(appID), "peer")
-}
-
 func (g group) peerNetwork(appID string) string {
 	if g.Network != "" {
 		return g.Network
@@ -179,7 +179,7 @@ func (g group) peerNetwork(appID string) string {
 	return "container:" + appID
 }
 
-func createContainer(t *testing.T, budget time.Duration, args []string) string {
+func createContainer(t *testing.T, budget time.Duration, args []string) (string, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), budget)
 	defer cancel()
@@ -187,26 +187,24 @@ func createContainer(t *testing.T, budget time.Duration, args []string) string {
 	cmd.Cancel = nil
 	cmd.WaitDelay = 45 * time.Second
 	id := run(t, cmd)
-	require(t, ctx.Err())
 	if !validDigest.MatchString("sha256:" + id) {
 		t.Fatal("expected a full container ID")
 	}
-	return id
+	return id, ctx.Err()
 }
 
 func (g *group) launch(t *testing.T, p process, network, role string) string {
 	t.Helper()
 	t.Logf("%s configuration sha256=%s", p.ID, p.Hash)
-	args := append(g.args("run", network), "-d", "--label", "dev.smoke.role="+role, "--mount", mount(p.File, configPath))
+	args := append(g.args("run", network), "-d", "--label", "dev.smoke.role="+role,
+		"--label", "dev.smoke.command="+p.ID, "--mount", mount(p.File, configPath))
 	for destination, source := range p.Secrets {
 		args = append(args, "--mount", mount(source, destination))
 	}
-	id := createContainer(t, 20*time.Second, append(args, p.Ref))
-	if role == "peer" {
-		g.PeerContainer = id
-	} else {
-		g.AppContainer = id
-	}
+	id, err := createContainer(t, 20*time.Second, append(args, p.Ref))
+	g.Containers[p.ID] = id
+	t.Logf("%s container %s", p.ID, id)
+	require(t, err)
 	if p.Once && docker(t, "wait", id) != "0" {
 		t.Fatal("one-shot worker did not complete successfully")
 	}
@@ -244,6 +242,9 @@ func (g group) inspect(t *testing.T, id string, p process, network string) {
 	}
 	require(t, json.Unmarshal([]byte(docker(t, "inspect", "--format", "{{json .}}", id)), &c))
 	h := c.HostConfig
+	if network != "none" && (c.Config.Labels["dev.smoke.command"] != p.ID || c.Config.Labels["dev.smoke.project"] != g.Project) {
+		t.Fatalf("%s direct container ownership mismatch", p.ID)
+	}
 	files := map[string]string{configPath: p.File}
 	for dst, src := range p.Secrets {
 		files[dst] = src
@@ -281,14 +282,27 @@ func (g group) interactive(ctx context.Context, t *testing.T, action, file strin
 	data, err := os.ReadFile(file)
 	switch {
 	case err == nil:
-		require(t, json.Unmarshal(data, &saved))
-		if saved.Project != g.Project || !regexp.MustCompile(`^[a-z2-7]{26}$`).MatchString(saved.Owner) {
+		require(t, json.Unmarshal(data, &saved, json.RejectUnknownMembers(true)))
+		if saved.Project != g.Project || saved.App.ID != g.App.ID || !regexp.MustCompile(`^[a-z2-7]{26}$`).MatchString(saved.Owner) {
 			t.Fatal("invalid group ownership")
+		}
+		for id, p := range saved.Peers {
+			if p == nil || id != p.ID || id == saved.App.ID || !validID.MatchString(id) {
+				t.Fatal("invalid peer ownership")
+			}
+		}
+		for id, container := range saved.Containers {
+			if id != saved.App.ID && saved.Peers[id] == nil || !validDigest.MatchString("sha256:"+container) {
+				t.Fatal("invalid saved container identity")
+			}
+		}
+		if !saved.Starting && len(saved.Containers) != 1+len(saved.Peers) {
+			t.Fatal("incomplete saved container identities")
 		}
 		if saved.Starting && action != "down" {
 			t.Fatalf("incomplete startup, check deploy/README.md before running just down %s", saved.App.ID)
 		}
-		if action == "down" || action == "up" && (!reflect.DeepEqual(g.App, saved.App) || !reflect.DeepEqual(g.Peer, saved.Peer)) {
+		if action == "down" || action == "up" && (!reflect.DeepEqual(g.App, saved.App) || !reflect.DeepEqual(g.Peers, saved.Peers)) {
 			t.Logf("removing %s on request or because image/config changed", g.Project)
 			saved.cleanup(t)
 			require(t, os.Remove(file))
@@ -297,13 +311,13 @@ func (g group) interactive(ctx context.Context, t *testing.T, action, file strin
 			}
 			break
 		}
-		app := saved.containerID(t, false)
+		app := saved.containerID(t, saved.App)
 		saved.inspect(t, app, saved.App, "none")
-		if saved.Peer != nil {
-			id := saved.containerID(t, true)
-			saved.inspect(t, id, *saved.Peer, "container:"+app)
+		for _, peer := range saved.Peers {
+			id := saved.containerID(t, *peer)
+			saved.inspect(t, id, *peer, "container:"+app)
 		}
-		saved.probe(ctx, t, saved.compile(ctx, t), app, "healthy")
+		saved.probe(ctx, t, saved.compile(ctx, t), "healthy", "")
 		t.Logf("healthy, run just probe %s", saved.App.ID)
 		return
 	case !errors.Is(err, os.ErrNotExist):
@@ -337,11 +351,12 @@ func (g group) interactive(ctx context.Context, t *testing.T, action, file strin
 	})
 	app := g.up(t)
 	save()
-	if g.Peer != nil {
-		g.startPeer(t, app)
+	for _, id := range g.peerIDs() {
+		require(t, ctx.Err())
+		g.launch(t, *g.Peers[id], g.peerNetwork(app), "peer")
 		save()
 	}
-	g.probe(ctx, t, bin, app, "healthy")
+	g.probe(ctx, t, bin, "healthy", "")
 	require(t, ctx.Err())
 	g.Starting = false
 	save()

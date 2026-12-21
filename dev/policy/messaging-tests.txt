@@ -26,6 +26,11 @@ internal/platform/outbox/relay TestRelayRefusesUnconfirmedOrUnauthorizedPublicat
 internal/platform/outbox/relay TestIncompleteRelayRefusedBeforeStartup
 internal/platform/web TestRecordedSpansExcludeUntrustedRequestData
 tests/adoption TestWorkerRecovery
+tests/adoption/testdata/notes/cmd/protected TestStartupReleasesSession
+tests/adoption/invitations/internal/handler TestRecoverWithoutResponseBody
+tests/adoption/invitations/internal/app TestServerRequiresEnoughTimeToWrite
+tests/adoption/invitations/internal/svc TestCreateRequiresCommitAndResponseTimeBeforeAcquire
+tests/adoption/invitations/internal/svc TestMissingScopeRefusesBothOperations
 tests/adoption/testdata/messaging/internal/drafted TestOrderDrafted
 tests/adoption/testdata/messaging/internal/drafted TestRetainedOrders
 tests/adoption/testdata/messaging/services/audit/cmd/audit-redrive TestRedriveInterruption
@@ -68,6 +73,7 @@ tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrok
 tests/adoption/testdata/messaging/services/orders/internal/expiryworker TestBrokerlessExpiryRecovery/panic_redaction
 tests/adoption/testdata/messaging/services/orders/internal/handler TestDraftAccess
 tests/adoption/testdata/messaging/services/orders/internal/handler TestOrdersReplay
+tests/adoption/testdata/messaging/services/orders/internal/handler TestOrdersCatalogDeadline
 tests/adoption/testdata/messaging/services/orders/internal/handler TestOrdersCommitLoss
 tests/adoption/testdata/messaging/services/orders/internal/logic TestCatalogBudget
 tests/adoption/testdata/messaging/services/orders/internal/pressure TestPressureStopsBeforeCommit
@@ -114,6 +120,16 @@ tests/e2e TestPublicationDecisions
 tests/e2e TestPublicationDecisions/orders
 tests/e2e TestPublicationDecisions/projection
 tests/e2e TestOrdersShutdown
+tests/e2e TestOrdersShutdown/invalidProfile
+tests/e2e TestOrdersShutdown/missingPeer
+tests/e2e TestOrdersShutdown/unknownPeer
+tests/e2e TestOrdersShutdown/duplicatePeerCase
+tests/e2e TestOrdersShutdown/duplicateTargetCase
+tests/e2e TestOrdersShutdown/duplicateTimeoutCase
+tests/e2e TestOrdersShutdown/terminated
+tests/e2e TestOrdersShutdown/interrupt
+tests/e2e TestOrdersShutdown/killed
+tests/e2e TestProtectedNotes
 tests/e2e TestMessagingDraftDelivery
 tests/e2e TestMessagingReadiness
 tests/e2e TestMessagingReadiness/orders_replay
@@ -126,6 +142,7 @@ tests/e2e TestMessagingShutdown
 tests/e2e TestMessagingPressure
 tests/e2e TestMessagingPressure/diagnostic_write_failure
 tests/integration TestMessagingSmokeImages
+tests/integration TestProtectedImage
 tests/integration/jetstream TestDeliveryAndReconnect
 tests/integration/jetstream TestScopedIdentities
 tests/integration/jetstream TestStreamCapacity

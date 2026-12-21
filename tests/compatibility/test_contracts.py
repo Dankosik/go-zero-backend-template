@@ -1,5 +1,6 @@
 """Exercise the contract gate with real Git history and real Buf, without running base code."""
 from contextlib import chdir
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -47,14 +48,15 @@ class ContractHistory(unittest.TestCase):
         git("commit", "-qm", "fixture")
         return git("rev-parse", "HEAD")
 
-    def check(self, base, failure=None):
+    def check(self, base, failure=None, *, plan=None):
         with tempfile.TemporaryDirectory() as output:
             folder = Path(output)
             inputs = dict(tested=git("rev-parse", "HEAD"), tree=git("rev-parse", "HEAD^{tree}"),
                           base=base)
             write(folder / "inputs.json", json.dumps(inputs))
-            write(folder / "plan.json", json.dumps(dict(schema=1, tools=["dev/repo"],
-                                                        targets=self.targets)))
+            if plan is None:
+                plan = json.dumps(dict(schema=1, tools=["dev/repo"], targets=self.targets))
+            write(folder / "plan.json", plan)
             result = subprocess.run([sys.executable, "-IB", GATE, folder], capture_output=True, text=True)
             receipt = folder / "compatibility.json"
             if failure:
@@ -91,6 +93,51 @@ class ContractHistory(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stderr.strip(), "services/web: applied migration inputs changed")
+
+    def test_product_migration_package(self):
+        for path in (".gitignore", "go.mod", "go.sum", "dev/migrations.py", "dev/internal/profile/profile.go",
+                     "dev/migrate/main.go", "dev/migrate/history.go", "dev/migrate/manifest.go",
+                     "internal/platform/postgres/pool.go", "internal/platform/endpoint/endpoint.go"):
+            write(path, (GATE.parents[1] / path).read_text())
+        git("add", ".gitignore", "go.mod", "go.sum", "dev", "internal")
+        image = "sha256:" + "a" * 64
+        bundle = Path(self.enterContext(tempfile.TemporaryDirectory())) / "bundle"
+
+        def package(roles, commit):
+            return subprocess.run([sys.executable, "-IB", "dev/migrations.py", "package-product",
+                                   "web/web", roles, commit, image, bundle], capture_output=True, text=True)
+
+        def reject(roles, commit, reason):
+            result = package(roles, commit)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(reason, result.stderr)
+            self.assertFalse(bundle.exists())
+
+        base = self.commit()
+        reject("app", base, "services/web: missing committed migrations")
+        write("services/web/migrations/00001_initial.sql", "-- +goose Up\nSELECT 1;\n")
+        reject("app", self.commit(), "Expected one committed verification SELECT")
+        write("services/web/verify.sql", "SELECT true;\n")
+        revision = self.commit()
+        reject("app", base, "Release revision differs from HEAD")
+        reject("worker", revision, "Database logins disagree with owner commands")
+
+        result = package("app", revision)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        raw = (bundle / "manifest.json").read_bytes()
+        self.assertEqual(result.stdout.strip(), "sha256:" + hashlib.sha256(raw).hexdigest())
+        manifest = json.loads(raw)
+        self.assertEqual(manifest["target"], "web/web")
+        self.assertEqual(manifest["roles"], ["app"])
+        self.assertEqual(manifest["revision"], revision)
+        self.assertEqual(manifest["image"], image)
+        self.assertNotIn("river", manifest)
+        binary = bundle / "migrate"
+        self.assertEqual(manifest["binary"], "sha256:" + hashlib.sha256(binary.read_bytes()).hexdigest())
+        build = json.loads(subprocess.check_output(["go", "version", "-m", "-json", binary]))
+        deps = {dep["Path"] for dep in build["Deps"]}
+        self.assertIn("github.com/pressly/goose/v3", deps)
+        self.assertFalse(any(path.startswith("github.com/riverqueue/") for path in deps))
 
     def test_retained_examples(self):
         first = self.commit()
@@ -172,6 +219,35 @@ class ContractHistory(unittest.TestCase):
         HTTP.unlink()
         self.commit()
         self.check(second, "HTTP contract removal")
+
+    def test_api_peers_are_sorted_unique_rpc_commands(self):
+        for owner in ("catalog", "rates"):
+            write(f"services/{owner}/cmd/{owner}/main.go", "package main\n")
+            write(f"api/proto/{owner}/v1/{owner}.proto", SCHEMA.replace("demo.v1", owner + ".v1"))
+            self.targets.append(dict(id=f"{owner}/{owner}", kind="rpc", peers=[]))
+        self.commit()
+        api, catalog, rates = self.targets
+        peers = [catalog["id"], rates["id"]]
+        for selected in (peers[:1], peers):
+            api["peers"] = selected
+            self.assertEqual(self.check(None)["rpc"]["status"], "new_baseline")
+        for invalid in (peers[::-1], peers[:1] * 2, [api["id"]], None, {}):
+            with self.subTest(peers=invalid):
+                api["peers"] = invalid
+                self.check(None, "invalid peers")
+        api["peers"] = peers
+        rates["peers"] = [catalog["id"]]
+        self.check(None, "invalid peers")
+        rates["peers"] = []
+        self.targets.append(catalog)
+        self.check(None, "Plan and committed commands differ")
+
+    def test_duplicate_peer_list_does_not_hide_a_dependency(self):
+        self.commit()
+        plan = '''{"schema":1,"tools":["dev/repo"],"targets":[
+            {"id":"web/web","kind":"api","peers":["missing/missing"],"peers":[]}
+        ]}'''
+        self.check(None, "duplicate JSON key", plan=plan)
 
     def test_messaging_proto_history(self):
         fixture = Path("tests/adoption/testdata/messaging")

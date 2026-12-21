@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"example.com/backend/internal/platform/local"
 	"example.com/backend/internal/platform/postgres"
 
 	"github.com/jackc/pgx/v5"
@@ -31,7 +32,7 @@ type EditResult struct {
 }
 
 func (n Notes) Rename(parent context.Context, edit Edit) (EditResult, error) {
-	op, cancel := operationContext(parent, 1350*time.Millisecond)
+	op, cancel := local.OperationContext(parent, 1350*time.Millisecond)
 	defer cancel()
 	end, _ := op.Deadline()
 	work, stop := context.WithDeadline(op, end.Add(-550*time.Millisecond))
@@ -61,11 +62,12 @@ func (n Notes) Rename(parent context.Context, edit Edit) (EditResult, error) {
 	if !result.Changed {
 		return result, nil
 	}
+	start = time.Now()
 	if err := work.Err(); err != nil {
+		n.observe(work, "before_commit", start, err)
 		return EditResult{}, err
 	}
 
-	start = time.Now()
 	err = commitFailure(postgres.Commit(op, tx))
 	n.observe(op, "commit", start, err)
 	if err != nil {

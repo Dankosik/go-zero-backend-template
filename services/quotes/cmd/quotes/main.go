@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -19,7 +20,11 @@ func main() {
 	file := flag.String("f", "services/quotes/etc/quotes.yaml", "service configuration")
 	flag.Parse()
 	if err := run(*file); err != nil {
-		fmt.Fprintln(os.Stderr, "quotes failed to start or close, check configuration and local ports")
+		if errors.Is(err, web.ErrListen) {
+			fmt.Fprintln(os.Stderr, "quotes listen_failed")
+		} else {
+			fmt.Fprintln(os.Stderr, "quotes failed to start or close, check configuration and local ports")
+		}
 		os.Exit(1)
 	}
 }
@@ -38,13 +43,15 @@ func run(file string) (err error) {
 	if err != nil {
 		return errors.Join(err, ctx.Close())
 	}
-	defer s.Stop()
+	defer s.Routes.Stop()
 	defer func() {
 		err = errors.Join(err, ctx.Close())
 		logx.Infow("quotes shutdown", logx.Field("phase", "logger_closing"))
 	}()
-	handler.RegisterHandlers(s, ctx)
-	s.StartWithOpts(web.Options(c.Config))
+	handler.RegisterHandlers(s.Routes, ctx)
+	if err := s.Serve(context.Background()); err != nil {
+		return err
+	}
 	logx.Infow("quotes shutdown", logx.Field("phase", "users_done"))
 
 	return nil

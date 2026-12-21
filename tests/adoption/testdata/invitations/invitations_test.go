@@ -21,8 +21,8 @@ func TestConfirmFailsClosedWithoutSessionMiddleware(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler.RegisterHandlers(server, &svc.ServiceContext{MaxBytes: c.MaxBytes})
-	router, err := rest.NewServerless(server)
+	handler.RegisterHandlers(server.Routes, &svc.ServiceContext{MaxBytes: c.MaxBytes})
+	router, err := rest.NewServerless(server.Routes)
 	if err != nil {
 		t.Fatal(err)
 	}

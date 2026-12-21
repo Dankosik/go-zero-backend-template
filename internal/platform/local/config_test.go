@@ -9,11 +9,11 @@ import (
 
 type ownerConfig struct {
 	Config
-	Peer    Peer
+	Peers   struct{ Rates Peer }
 	Display struct{ Prefix string }
 }
 
-func (c ownerConfig) Validate() error { return c.Peer.Validate(c.Config) }
+func (c ownerConfig) Validate() error { return c.Peers.Rates.Validate(c.Config) }
 
 func TestServerConfig(t *testing.T) {
 	const valid = `Profile: local
@@ -21,9 +21,10 @@ ListenOn: 127.0.0.1:8080
 TimeoutMillis: 1000
 MaxConcurrent: 32
 MaxBytes: 512
-Peer:
-  Target: 127.0.0.1:8081
-  TimeoutMillis: 500
+Peers:
+  Rates:
+    Target: 127.0.0.1:8081
+    TimeoutMillis: 500
 Display:
   Prefix: public
 `
@@ -33,13 +34,21 @@ Display:
 		accept      bool
 	}{
 		{"owner", valid, true},
-		{"extra", valid + "MaxBytez: 256\n", true},
+		{"extra", valid + "MaxBytez: 256\n", false},
+		{"embedded name", valid + "Config: {}\n", false},
+		{"unknown child", valid + "  Suffix: public\n", false},
+		{"missing required", strings.Replace(valid, "MaxBytes: 512\n", "", 1), false},
 		{"case", strings.Replace(valid, "MaxBytes", "maxbytes", 1), true},
 		{"missing", strings.Replace(valid, "MaxBytes", "MaxBytez", 1), false},
 		{"duplicate", valid + "MaxBytes: 256\n", false},
 		{"duplicate case", valid + "maxbytes: 256\n", false},
 		{"nested duplicate", valid + "  Prefix: private\n", false},
-		{"ambiguous peer", strings.Replace(valid, "  Target:", "  target: 127.0.0.1:8083\n  Target:", 1), false},
+		{"nested case", valid + "  prefix: private\n", false},
+		{"lowercase peer", strings.Replace(valid, "Rates:", "rates:", 1), true},
+		{"ambiguous peer", strings.Replace(valid, "  Rates:", "  rates: {Target: 127.0.0.1:8083, TimeoutMillis: 400}\n  Rates:", 1), false},
+		{"ambiguous target", strings.Replace(valid, "    Target:", "    target: 127.0.0.1:8083\n    Target:", 1), false},
+		{"ambiguous timeout", strings.Replace(valid, "    TimeoutMillis:", "    timeoutmillis: 400\n    TimeoutMillis:", 1), false},
+		{"merged ambiguity", valid + "  <<: {prefix: private}\n", false},
 		{"second", valid + "---\nMaxBytes: 256\n", false},
 		{"self", strings.Replace(valid, "8081", "8080", 1), false},
 		{"address", strings.Replace(valid, "127.0.0.1", "0.0.0.0", 1), false},
@@ -49,8 +58,87 @@ Display:
 		}
 		var c ownerConfig
 		err := Load(file, &c)
-		if (err == nil) != tc.accept || err == nil && (c.MaxBytes != 512 || c.Display.Prefix != "public") {
+		want := Peer{Target: "127.0.0.1:8081", TimeoutMillis: 500}
+		if (err == nil) != tc.accept || err == nil && (c.MaxBytes != 512 || c.Display.Prefix != "public" || c.Peers.Rates != want) {
 			t.Errorf("%s: config=%+v err=%v", tc.name, c, err)
+		}
+	}
+}
+
+func TestLoadNestedSettings(t *testing.T) {
+	type target struct {
+		Address string `json:"Host"`
+	}
+	file := filepath.Join(t.TempDir(), "service.yml")
+	for _, tc := range []struct {
+		entry string
+		valid bool
+	}{
+		{"host: example.org", true},
+		{"Host: example.org, HOST: other.org", false},
+		{"Host: example.org, Address: other.org", false},
+		{"Host: example.org, wrong: 0", false},
+	} {
+		data := "Group:\n  Targets:\n    - {" + tc.entry + "}\n"
+		if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var c struct{ Group struct{ Targets []target } }
+		err := Load(file, &c)
+		if (err == nil) != tc.valid || err == nil && (len(c.Group.Targets) != 1 || c.Group.Targets[0].Address != "example.org") {
+			t.Errorf("%s: config=%+v err=%v", tc.entry, c, err)
+		}
+	}
+}
+
+func TestLoadRequiresYAML(t *testing.T) {
+	for _, input := range []string{"null\n", "~\n"} {
+		file := filepath.Join(t.TempDir(), "service.yaml")
+		if err := os.WriteFile(file, []byte(input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadYAML(file, &struct{}{}); err == nil {
+			t.Error("accepted a null document")
+		}
+	}
+	for _, ext := range []string{".json", ".json5", ".toml", ""} {
+		file := filepath.Join(t.TempDir(), "service"+ext)
+		data := `{"Limit": 10}`
+		if ext == ".toml" {
+			data = "Limit = 10"
+		}
+		if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var c struct{ Limit int }
+		if Load(file, &c) == nil {
+			t.Errorf("accepted %q input", ext)
+		}
+	}
+}
+
+func TestLoadProtectedServer(t *testing.T) {
+	const valid = `ListenOn: 0.0.0.0:8443
+TimeoutMillis: 5000
+ShutdownWaitMillis: 7000
+MaxConcurrent: 32
+MaxBytes: 4096
+`
+	file := filepath.Join(t.TempDir(), "server.yaml")
+	for _, input := range []string{
+		valid + "Profile: local\n",
+		strings.Replace(valid, "ShutdownWaitMillis: 7000\n", "", 1),
+		strings.Replace(valid, "7000", "6999", 1),
+		strings.Replace(valid, "5000", "9223372036854775807", 1),
+		strings.Replace(valid, "7000", "9223372036854775808", 1),
+		valid,
+	} {
+		if err := os.WriteFile(file, []byte(input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var c struct{ Server }
+		if err := Load(file, &c); (err == nil) != (input == valid) {
+			t.Errorf("config %q: %v", input, err)
 		}
 	}
 }

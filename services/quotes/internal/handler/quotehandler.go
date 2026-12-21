@@ -18,7 +18,7 @@ import (
 )
 
 func QuoteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
-	rates := clients.Rates{Peer: svcCtx.Peer}
+	rates := clients.Rates{Client: svcCtx.Rates}
 	quotes := logic.QuoteLogic{LookupRate: rates.LookupRate}
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req types.QuoteRequest

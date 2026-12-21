@@ -20,17 +20,22 @@
 * [Foundation](../tests/foundation.md) and [repository checks](../tests/repository.md) exercise HTTP, unary zrpc, [contract bindings](../dev/README.md), image probes and the [backend handoff](operations/release.md).
 * [Data checks](../tests/data.md#services-and-dependencies) cover disposable PostgreSQL, concurrent edits, schema changes and optional cache behavior.
 * [Messaging](architecture/messaging/qualification.md) includes local jobs, publication, redelivery and recovery exercises. Service owners supply [business decisions, registrations and grants](architecture/messaging/product.md). [Promotion remains on hold](../tests/messaging-release.md).
+* The [Invitations HTTP example](../api/invitations.md) creates and reads durable records in an [independent PostgreSQL product](../tests/data.md#durable-invitations). It uses test-only access.
 * [Identity](../internal/platform/identity/README.md) implements Bearer access-token verification and browser sign-in with Keycloak and PostgreSQL (P1.5 A01–A08 verified locally below; target-environment acceptance and conditional RPC peer authentication remain open).
-* [Mail delivery](../services/notifications/README.md) and the remaining P1 and P2 scenarios below describe design work.
+* Product authorization, durable replay and [mail delivery](../services/notifications/README.md) remain open.
 
 Evidence applies to the revision and environment tested. Local checks, hosted CI and a verified deployment have different scopes.
 
 ## When a capability is ready
 
-1. A real request or background job exercises the same server code that a product would ship. The test observes the effect and the caller’s result.
-2. An agent can integrate the source into an edited product without rebuilding the technical mechanism or bringing unrelated infrastructure.
-3. A representative failure produces a diagnosable outcome and a safe next action. A positive control still succeeds.
-4. A second use changes the business rule while keeping the technical implementation. The package can be fixed once within a product.
+Judge [reuse in the next service](vision.md#design-for-the-next-service) alongside the behavior checks.
+
+1. **Find and adopt.** From the guide, a new agent can locate the source, dependencies, configuration and working example. It is clear what to copy, what the product supplies and which pieces are test-only.
+2. **Verify the effect.** A real request or job exercises the implementation the product takes. Check the caller’s result and the actual effect. A representative failure is diagnosable and has a safe next action. A positive control still succeeds.
+3. **Change the business rule.** A second use keeps the same technical mechanism without introducing unrelated infrastructure. Identify any repeated technical decisions and explain why they remain with the caller.
+4. **Locate the fix.** A correction to shared behavior has one implementation within the product. Verify it through the affected callers. Independent products can port it selectively.
+
+Use existing callers and checks where possible. If only a fixture was exercised, state which parts of adoption or production use remain unverified.
 
 ## P0 Repair the first development loop
 
@@ -83,16 +88,16 @@ The [original checklist](https://github.com/Dankosik/go-zero-backend-template/bl
 
 ## P1 Create a protected resource
 
-Use **Invitations** as a small example of a protected write and read. The product owns account models, membership, invitation validity and business permissions.
+Use [Invitations](../api/invitations.md) as a small example of a protected write and read. The product owns account models, membership, invitation validity and business permissions.
 
-Start P1.1, P1.3 and P1.5 together. Use those decisions in P1.2, P1.4 and P1.6. P1.7 needs the transaction boundary, transport contract and access policy. Include diagnostics from the beginning and check the whole path in P1.8.
+P1.1 has a [locally exercised runtime](../tests/foundation.md#protected-runtime) and [operating contract](operations/README.md#protected-service-runtime). P1.2 connects the P1.3 routes to native pgx transactions. An [edited product](../tests/data.md#independent-build-observed-on-2026-12-21) exercised the packaged migrator, restricted grants and retrieval after process and database restarts. [Notes](../tests/data.md#schema-upgrade-rehearsal) exercises populated expansion and interruption. P1.7 still needs current access policy, one durable winner and authorized replay.
 
 | Task | Technical work | Acceptance |
 | --- | --- | --- |
-| **P1.1 Service runtime** | Define required settings, listeners, dependency addresses, trust, credentials, readiness and drain. Supply a [runtime contract](../deploy/README.md) for the infrastructure owner. | Start with valid settings, reject missing required trust, restart without losing accepted state and run an independent API without store credentials. |
+| **P1.1 Service runtime** | [Settings, listeners and transport trust](decisions/foundation.md), operation checks, drain and [handoff](operations/README.md#protected-service-runtime). | Start with valid settings, reject missing required trust, restart without losing accepted state and run an independent API without store credentials. |
 | **P1.2 PostgreSQL** | Connect a pool to an edited API using shared setup, native pgx transactions, product SQL, [migrations and grants](decisions/011-postgres.md). | Verify a write after restart, role isolation and recovery from an incomplete migration. Repeat without an installer or unrelated code changes. |
 | **P1.3 HTTP contracts** | Define client requests and [public errors](../api/foundation.md). Prefer native binding. Bound JSON writes and separate upload, execution and dependency failures. | Read by ID without a body. Invalid writes cause no mutation. Check 405 and Allow on parameterized routes. Preserve the operation test when regenerating bindings. |
-| **P1.4 Service clients** | When a boundary requires RPC, connect typed clients by name. Own connection lifetime, cancellation and the time budget. | Stop each of two peers, change an address and recover. Distinguish mandatory and optional paths. No hidden local answer substitutes for a failed call. A monolith needs no RPC to call its own code. |
+| **P1.4 Service clients** | [Named unary clients](architecture/service-clients/README.md) and a [two-operation example](../tests/adoption/testdata/messaging/clients/README.md). | [Local checks](../tests/foundation.md#named-service-clients) exercised address changes, separate outages, cancellation, drain and independent adoption. The [five-command image check](architecture/service-clients/tasks.md#c05--verify-the-entire-image-group-and-its-recovery) passed locally on Linux amd64 images under emulation. |
 | **P1.5 Authentication** | Choose one application sign-in flow and provider under [ADR 004](decisions/004-contracts.md). Specify who owns enrollment when offered, account mapping, renewal and logout. | Exercise sign-in and a protected request. Reject an ID token as API access, expired credentials and the wrong issuer or audience. Verify logout, rotation and provider outage. A developer login command is outside scope. |
 | **P1.6 Authorization** | Check current action and resource permissions. Distinguish service identity from delegated user access. | An administrator can invite a member. An outsider or unauthorized service cannot. After revocation a retry discloses no stored result. |
 | **P1.7 Transaction and replay** | Commit the winning decision and [replay result](../internal/platform/idempotency/README.md) together. The product defines intent equality and uniqueness. | Race equal and conflicting requests. Lose a commit reply and retry on another instance. Recover one authorized outcome without repeating the write or unnecessary business lookup. |
@@ -100,14 +105,16 @@ Start P1.1, P1.3 and P1.5 together. Use those decisions in P1.2, P1.4 and P1.6. 
 
 **Exit.** The server handles the protected operation and a second use of its technical mechanisms. The frontend team has a concrete API contract. Record provider checks that remain open.
 
+**P1.8 rollout exercise, pending Invitations.** Use real predecessor and candidate binaries after P1.2, P1.3 and P1.5–P1.7, including P1.4 when selected. Keep v1 serving A during invalid v2 trust. Verify fresh credentials, access to A and pool totals during overlap. Hold B on v1, retire it, refuse new work there and read A on v2. Independently confirm B, lose its reply and recover the same authorized result on v2. Repeat before commit. Require one B and one durable decision. Revoke access to both reads and replays. Prove [compatible rollback or forward repair](operations/release.md#rollback-and-repair).
+
 ### P1.5 local verification
 
-**Local verification, 21 December 2026.** On macOS arm64 with Go 1.27.5, PostgreSQL 18.7, Keycloak 26.8.3 and Chrome 159.0.8154.113, P1.5 tasks A01–A08 passed on `f59be095cdfa483ea92c195c2a860ac1e53db640` (based on `origin/main` `6344dba6de94a96e4e6c29046f5d64db3810c097`):
+**Local verification, 21 December 2026.** On macOS arm64 with Go 1.27.5, PostgreSQL 18.7, Keycloak 26.8.3 and Chrome 159.0.8154.113, P1.5 tasks A01–A08 passed on `codex/p15-auth` merged against `origin/main` `2c5bd1d`:
 
-* **Database-free repository gates (`just test`, `dev/verify.py test plain/source`)**: 342 named passes across 25 packages in both `ordinary` and `-race`, plus 8 `smoke` probe passes, 32 `foundation` process/contract passes, and 8 untagged adoption unit passes across `invitations` and `booking` (0 failures, 0 skipped).
+* **Database-free repository gates (`just test`, `dev/verify.py test plain/source`)**: 436 named passes across 29 packages in both `ordinary` and `-race`, plus 9 `smoke` probe passes, 75 `foundation` process/contract passes, and 8 untagged adoption unit passes across `invitations` and `booking` (0 failures, 0 skipped).
 * **PostgreSQL authentication suite (`-tags=auth -race -count=1`)**: 209 named passes with 0 failures and 0 skipped tests across 5 packages (`60` in `internal/platform/identity`, `53` in `internal/platform/identity/browser`, `81` in `tests/authentication`, `7` in `tests/adoption/testdata/invitations` and `8` in `tests/adoption/testdata/booking`); missing `P15_DATABASE_URL` fails loudly instead of skipping.
 * **Real Keycloak and Chrome (`-tags=keycloak -race`)**: `TestKeycloak` passed across two Invitations instances, verifying cross-site `Lax` binding and `Strict` `__Host-session` cookies, instance rebuild, local versus confirmed SSO logout across two clients, administrator back-channel logout racing a held refresh response, and live RS256 key overlap, JWKS outage and retirement.
-* **Regeneration and independent adoption**: `tests/adoption/testdata/invitations/generate.sh` produced zero diff. Copying into an external `example.org/booking` module without local replacements or Invitations dependencies (with Bearer-only `internal/platform/identity` free of `oauth2`, `pgx`, `go-oidc`, `go-jose` and `keyfunc`) passed `go build`, `go vet`, 139 untagged `-race` tests and 189 `-tags=auth -race` tests across 6 packages (0 skipped).
+* **Regeneration and independent adoption**: `tests/adoption/testdata/invitations/generate.sh` produced zero diff. Copying into an external `example.org/booking` module without local replacements or Invitations dependencies (with Bearer-only `internal/platform/identity` free of `oauth2`, `pgx`, `go-oidc`, `go-jose` and `keyfunc`) passed `go build`, `go vet`, 186 untagged `-race` tests and 236 `-tags=auth -race` tests across 7 packages (0 skipped).
 * **Static and security**: `gofmt`, `go vet`, `golangci-lint` (default, `-tags=auth` and `-tags=keycloak`), `go mod verify`, `dev/repo boundaries`, `shellcheck`, `actionlint`, `zizmor`, `lychee`, `test_pr_gate.py`, `gitleaks` and `govulncheck` passed with zero findings.
 
 **Limits.** These results cover local verification of the single-application path. Conditional inter-service RPC peer authentication (`R01`) was out of scope for the monolith path. Target-environment acceptance (production issuer/realm versions, real TLS/ingress routing, telemetry export, key rotation windows, backup restore and rollback) remains open for the deployment owner.

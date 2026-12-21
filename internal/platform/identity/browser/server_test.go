@@ -72,9 +72,9 @@ func TestClosedByDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	auth.Register(server)
-	server.AddRoute(rest.Route{Method: "GET", Path: "/new", Handler: func(http.ResponseWriter, *http.Request) { t.Fatal("unprotected route") }})
-	h, err := rest.NewServerless(server)
+	auth.Register(server.Routes)
+	server.Routes.AddRoute(rest.Route{Method: "GET", Path: "/new", Handler: func(http.ResponseWriter, *http.Request) { t.Fatal("unprotected route") }})
+	h, err := rest.NewServerless(server.Routes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,9 +142,9 @@ func TestZeroBrowserServerFailsClosed(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			tc.auth.Register(server)
-			server.AddRoute(rest.Route{Method: "GET", Path: "/new", Handler: func(http.ResponseWriter, *http.Request) { t.Fatal("unprotected route") }})
-			h, err := rest.NewServerless(server)
+			tc.auth.Register(server.Routes)
+			server.Routes.AddRoute(rest.Route{Method: "GET", Path: "/new", Handler: func(http.ResponseWriter, *http.Request) { t.Fatal("unprotected route") }})
+			h, err := rest.NewServerless(server.Routes)
 			if err != nil {
 				t.Fatal(err)
 			}

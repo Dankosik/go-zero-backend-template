@@ -12,11 +12,11 @@ import (
 )
 
 type Rates struct {
-	Peer ratesv1.RatesServiceClient
+	Client ratesv1.RatesServiceClient
 }
 
 func (r Rates) LookupRate(ctx context.Context, tier string) (int64, error) {
-	reply, err := r.Peer.GetRate(ctx, &ratesv1.GetRateRequest{Tier: new(tier)})
+	reply, err := r.Client.GetRate(ctx, &ratesv1.GetRateRequest{Tier: new(tier)})
 	if cause := ctx.Err(); cause != nil {
 		return 0, cause
 	}

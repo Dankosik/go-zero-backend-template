@@ -16,7 +16,6 @@ import (
 	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/identity/identitytest"
 	"example.com/backend/internal/platform/local"
-	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/adoption/testdata/invitations"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -97,13 +96,11 @@ func (f *fixture) replica(t *testing.T) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
-	router, err := rest.NewServerless(server)
+	router, err := rest.NewServerless(server.Routes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &http.Server{Handler: http.HandlerFunc(router.Serve)}
-	web.Options(c)(h)
-	return h.Handler
+	return http.HandlerFunc(router.Serve)
 }
 
 func get(path string, cookies ...*http.Cookie) *http.Request {

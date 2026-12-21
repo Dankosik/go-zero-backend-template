@@ -111,6 +111,7 @@ func (p platform) packages(module, pattern string) ([]goPackage, error) {
 					pkg.bindings = append(pkg.bindings, owner+"/"+owner)
 				}
 			}
+			slices.Sort(pkg.bindings)
 		}
 		dir, err := filepath.Rel(root, pkg.Dir)
 		if err != nil || !filepath.IsLocal(dir) || pkg.Module.Path != module || filepath.ToSlash(filepath.Join(module, dir)) != pkg.ImportPath {

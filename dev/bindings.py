@@ -21,6 +21,7 @@ FULL = RPC_TOOLS | {"goctl", "protoc"}
 HTTP = {
     Path("api/http/standalone.api"): Path("services/standalone"),
     Path("api/http/quotes.api"): Path("services/quotes"),
+    Path("tests/adoption/invitations.api"): Path("tests/adoption/invitations"),
 }
 RATES = Path("api/proto/rates/v1/rates.proto")
 ROOTS = (Path("."), Path("tests/adoption/testdata/messaging"))

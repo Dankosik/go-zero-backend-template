@@ -168,7 +168,8 @@ def classify_changes(entries):
             check_tools
             or path.startswith(("api/", "internal/gen/", "tests/compatibility/",
                                 "tests/adoption/testdata/messaging/api/", "tests/adoption/testdata/messaging/internal/gen/"))
-            or re.fullmatch(r"services/[^/]+/internal/(?:handler/routes\.go|types/types\.go|server/.+\.go)", path)
+            or re.fullmatch(r"tests/adoption/[^/]+\.api", path)
+            or re.fullmatch(r"(?:services|tests/adoption)/[^/]+/internal/(?:handler/routes\.go|types/types\.go|server/.+\.go)", path)
             or re.fullmatch(r"services/[^/]+/cmd/[^/]+/[^/]+\.go", path)
             or re.fullmatch(r"buf(?:\.[\w.-]+)?\.yaml", path)
         ):
@@ -224,6 +225,7 @@ def classify_changes(entries):
                         "internal/platform/web/",
                         "internal/platform/peer/",
                         "internal/platform/local/",
+                        "tests/adoption/testdata/messaging/clients/",
                         "tests/contract/",
                     )
                 )
@@ -578,8 +580,7 @@ def run_migrations(plan):
 def run_process_contracts(scratch):
     ENV["REPO_SCRATCH"] = str(scratch)
     root = verify.output("go", "list", "-m")
-    expected = verify.contract_tests(root)
-    verify.suite("contract", ["-tags", "foundation", "./tests/contract"], expected)
+    verify.suite("contract", *verify.contract_suite(root))
 
 
 def select_runtime_images(targets, requested):

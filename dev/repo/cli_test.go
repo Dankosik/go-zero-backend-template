@@ -21,7 +21,7 @@ import (
 
 const (
 	module      = "module fixture.invalid/app\n\ngo 1.27\n"
-	atlasConfig = "ListenOn: 127.0.0.1:8080\nPeer:\n  Target: 127.0.0.1:8081\n"
+	atlasConfig = "ListenOn: 127.0.0.1:8080\nPeers:\n  Ledger: {Target: '127.0.0.1:8081', TimeoutMillis: 400}\n"
 	program     = "package main\n\nfunc main() {}\n"
 	worker      = "package main\n\nimport \"fixture.invalid/app/internal/report\"\n\nfunc main() { report.Print(owner) }\n"
 )
@@ -143,6 +143,40 @@ func TestRepositoryCLI(t *testing.T) {
 		output(t, cli, "list")
 		write(t, "api/events/absent/events/v1/closed.proto", "syntax = \"proto3\"; package absent.events.v1; message Closed {}")
 		reject(t, cli, "services/absent/cmd", "list")
+	})
+	t.Run("namedPeers", func(t *testing.T) {
+		services(t)
+		write(t, "api/proto/catalog/v1/catalog.proto", "syntax = \"proto3\";")
+		write(t, "internal/gen/catalogv1/client.go", "package catalogv1\n")
+		write(t, "services/catalog/cmd/catalog/main.go", program)
+		const provider = "services/catalog/etc/catalog.yaml"
+		write(t, provider, "ListenOn: 127.0.0.1:8090\n")
+		const caller = "services/atlas/etc/atlas.yaml"
+		const config = atlasConfig + "  Catalog: {Target: '127.0.0.1:8090', TimeoutMillis: 350}\n"
+		write(t, caller, config)
+		reject(t, cli, "disagree with imported bindings", "list")
+		write(t, "services/atlas/cmd/atlas/catalog.go", "package main\nimport _ \"fixture.invalid/app/internal/gen/catalogv1\"\n")
+		plan := output(t, cli, "list", "--json")
+		if !strings.Contains(plan, `"peers":["catalog/catalog","ledger/ledger"]`) {
+			t.Fatalf("unexpected peers in %s", plan)
+		}
+		dest := filepath.Join(t.TempDir(), "batch")
+		if got := output(t, cli, "contexts", dest, "linux/amd64", "atlas"); got != "atlas/atlas\ncatalog/catalog\nledger/ledger\n" {
+			t.Fatalf("unexpected image selection %q", got)
+		}
+		write(t, caller, strings.NewReplacer("8081", "8090", "8090", "8081").Replace(config))
+		reject(t, cli, "missing RPC peer", "list")
+		write(t, caller, strings.Replace(config, "8080", "8090", 1))
+		reject(t, cli, "caller listener", "list")
+		write(t, caller, config+"listenon: 127.0.0.1:8090\n")
+		reject(t, cli, "ambiguous", "list")
+		write(t, caller, strings.ToLower(config))
+		if got := output(t, cli, "list", "--json"); got != plan {
+			t.Fatalf("case changed peer selection %s", got)
+		}
+		write(t, caller, config)
+		write(t, provider, "ListenOn: 127.0.0.1:8081\n")
+		reject(t, cli, "ambiguous RPC listener", "list")
 	})
 	t.Run("primaryWorkerCase", func(t *testing.T) {
 		newModule(t)
@@ -709,6 +743,13 @@ func testInvalidInventory(t *testing.T, cli string) {
 		{"unknownKind", "services/atlas/smoke/worker/case.json", `{"kind":"unknown"}`, "smoke/worker/case.json"},
 		{"orphanSmoke", "services/atlas/smoke/missing/case.json", `{"kind":"worker"}`, "smoke/missing"},
 		{"orphanPeer", "services/ledger/etc/ledger.yaml", "ListenOn: 127.0.0.1:8888\n", "missing RPC peer"},
+		{"singularPeer", "services/atlas/etc/atlas.yaml", atlasConfig + "Peer: {}\n", "use Peers"},
+		{"duplicatePeers", "services/atlas/etc/atlas.yaml", atlasConfig + "peers: {Ledger: {Target: '127.0.0.1:8081', TimeoutMillis: 400}}\n", "ambiguous Peers"},
+		{"duplicateName", "services/atlas/etc/atlas.yaml", atlasConfig + "  ledger: {Target: '127.0.0.1:8081', TimeoutMillis: 400}\n", "ambiguous Peers name"},
+		{"unknownPeer", "services/atlas/etc/atlas.yaml", atlasConfig + "  Absent: {Target: '127.0.0.1:8081', TimeoutMillis: 400}\n", "missing RPC peer"},
+		{"duplicateTarget", "services/atlas/etc/atlas.yaml", strings.Replace(atlasConfig, "Target:", "target: other, Target:", 1), "each exactly once"},
+		{"duplicateTimeout", "services/atlas/etc/atlas.yaml", strings.Replace(atlasConfig, "TimeoutMillis:", "timeoutmillis: 250, TimeoutMillis:", 1), "each exactly once"},
+		{"extraField", "services/atlas/etc/atlas.yaml", strings.Replace(atlasConfig, "Target:", "Unknown: true, Target:", 1), "each exactly once"},
 		{"unusedPeer", "services/atlas/cmd/atlas/peer.go", "", "disagree with imported bindings"},
 		{"undeclaredPeer", "services/atlas/etc/atlas.yaml", "ListenOn: 127.0.0.1:8080\n", "disagree with imported bindings"},
 		{"wrongApplicationRole", "services/atlas/etc/atlas.yaml", atlasConfig + "Postgres: {Database: atlas, User: atlas_worker}\n", "app login"},

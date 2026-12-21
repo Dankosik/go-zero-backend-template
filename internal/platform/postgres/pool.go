@@ -3,13 +3,14 @@ package postgres
 import (
 	"context"
 	"errors"
-	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"example.com/backend/internal/platform/endpoint"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -38,6 +39,23 @@ func NewPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, erro
 
 func NewWorkerPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
 	return runtimePool(ctx, owner, owner+"_worker", cfg)
+}
+
+func Acquire(ctx context.Context, pool *pgxpool.Pool, maxWait time.Duration) (*pgxpool.Conn, error) {
+	wait, cancel := context.WithTimeout(ctx, maxWait)
+	defer cancel()
+	if err := wait.Err(); err != nil {
+		return nil, err
+	}
+	conn, err := pool.Acquire(wait)
+	if err != nil {
+		return nil, err
+	}
+	if err := wait.Err(); err != nil {
+		conn.Release()
+		return nil, err
+	}
+	return conn, nil
 }
 
 func runtimePool(ctx context.Context, owner, login string, cfg Config) (*pgxpool.Pool, error) {
@@ -90,8 +108,8 @@ func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgx
 		cfg.MaxConns < 1 || cfg.MaxConns > maxPostgresBackends {
 		return nil, ErrConfig
 	}
-	address, err := netip.ParseAddrPort(cfg.Address)
-	if err != nil || !address.Addr().IsLoopback() || address.Addr().Zone() != "" || address.Port() == 0 || address.String() != cfg.Address {
+	host, port, err := endpoint.Target(cfg.Address)
+	if err != nil {
 		return nil, ErrConfig
 	}
 	for _, entry := range os.Environ() {
@@ -111,7 +129,7 @@ func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgx
 	}
 	dsn := url.URL{
 		Scheme:   "postgres",
-		Host:     address.String(),
+		Host:     cfg.Address,
 		User:     url.User(user),
 		Path:     "/" + owner,
 		RawQuery: strings.ReplaceAll(params.Encode(), "+", "%20"),
@@ -121,7 +139,7 @@ func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgx
 		return nil, ErrConfig
 	}
 	conn := pool.ConnConfig
-	if conn.Host != address.Addr().String() || conn.Port != address.Port() || conn.Database != owner || conn.User != user ||
+	if conn.Host != host || conn.Port != port || conn.Database != owner || conn.User != user ||
 		len(conn.Fallbacks) != 0 || conn.TLSConfig == nil || conn.TLSConfig.InsecureSkipVerify ||
 		conn.TLSConfig.ServerName != conn.Host || conn.TLSConfig.RootCAs == nil || conn.SSLCertMode != "disable" {
 		return nil, ErrConfig

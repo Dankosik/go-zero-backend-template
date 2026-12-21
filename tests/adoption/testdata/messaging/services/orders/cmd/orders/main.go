@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,15 +18,23 @@ import (
 
 type config struct {
 	local.Config
-	Peer     local.Peer
+	Peers    struct{ Catalog local.Peer }
 	Postgres postgres.Config
+}
+
+func (c config) Validate() error {
+	return c.Peers.Catalog.Validate(c.Config)
 }
 
 func main() {
 	file := flag.String("f", "services/orders/etc/orders.yaml", "service configuration")
 	flag.Parse()
 	if err := run(*file); err != nil {
-		fmt.Fprintln(os.Stderr, "orders startup or shutdown failed")
+		if errors.Is(err, web.ErrListen) {
+			fmt.Fprintln(os.Stderr, "orders listen_failed")
+		} else {
+			fmt.Fprintln(os.Stderr, "orders startup or shutdown failed")
+		}
 		os.Exit(1)
 	}
 }
@@ -35,7 +44,7 @@ func run(file string) (err error) {
 	if err := local.Load(file, &c); err != nil {
 		return err
 	}
-	service, err := svc.New(c.Config, c.Peer, c.Postgres)
+	service, err := svc.New(c.Config, c.Peers.Catalog, c.Postgres)
 	if err != nil {
 		return err
 	}
@@ -43,13 +52,15 @@ func run(file string) (err error) {
 	if err != nil {
 		return errors.Join(err, service.Close())
 	}
-	defer s.Stop()
+	defer s.Routes.Stop()
 	defer func() {
 		err = errors.Join(err, service.Close())
 		logx.Infow("orders shutdown", logx.Field("phase", "logger_closing"))
 	}()
-	handler.Register(s, service.Drafts, c.MaxBytes, os.Getenv("ORDERS_ACCESS_FILE"))
-	s.StartWithOpts(web.Options(c.Config))
+	handler.Register(s.Routes, service.Drafts, c.MaxBytes, os.Getenv("ORDERS_ACCESS_FILE"))
+	if err := s.Serve(context.Background()); err != nil {
+		return err
+	}
 	logx.Infow("orders shutdown", logx.Field("phase", "users_done"))
 	return nil
 }

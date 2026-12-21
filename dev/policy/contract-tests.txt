@@ -1,10 +1,37 @@
-TestFoundation
-TestFoundation/standalone
-TestFoundation/rates
-TestFoundation/quotes/services/peerAbsent
-TestFoundation/quotes/services/http
-TestFoundation/quotes/services/peerLost
-TestFoundation/quotes/services/peerRecovered
-TestFoundation/quotes/controlledPeer/timeout
-TestFoundation/quotes/controlledPeer/overloadAndCancel
-TestFoundation/quotes/controlledPeer/drain
+tests/contract TestFoundation
+tests/contract TestFoundation/standalone
+tests/contract TestFoundation/standaloneBind
+tests/contract TestFoundation/rates
+tests/contract TestFoundation/quotes/invalidStartup/singularPeer
+tests/contract TestFoundation/quotes/invalidStartup/unknownPeer
+tests/contract TestFoundation/quotes/invalidStartup/duplicatePeer
+tests/contract TestFoundation/quotes/invalidStartup/duplicatePeerCase
+tests/contract TestFoundation/quotes/invalidStartup/duplicateTargetCase
+tests/contract TestFoundation/quotes/invalidStartup/duplicateNestedCase
+tests/contract TestFoundation/quotes/services/peerAbsent
+tests/contract TestFoundation/quotes/services/http
+tests/contract TestFoundation/quotes/services/peerLost
+tests/contract TestFoundation/quotes/services/peerRecovered
+tests/contract TestFoundation/quotes/controlledPeer/timeout
+tests/contract TestFoundation/quotes/controlledPeer/freeAndZeroPaid
+tests/contract TestFoundation/quotes/controlledPeer/overloadAndCancel
+tests/contract TestFoundation/quotes/controlledPeer/drain
+tests/contract TestProtectedPeer
+tests/contract TestProtectedPeer/receiveBudget
+tests/contract TestPeerAddressChange
+tests/contract TestPeerRestart
+tests/contract TestRPCClientTrust/wildcard
+tests/contract TestRPCClientTrust/legacy
+tests/contract TestProtectedRoutes
+tests/contract TestProtectedStartup
+tests/contract TestProtectedRoutingFailures
+tests/contract TestTermBeforeServing
+tests/adoption/testdata/messaging/clients/services/calculations/internal/logic TestDirectCalculation
+tests/adoption/testdata/messaging/clients/services/calculations/cmd/calculations TestCloseRatesOnCatalogFailure
+tests/adoption/testdata/messaging/clients/services/calculations/cmd/calculations TestPreviewCompletionReserve
+tests/adoption/testdata/messaging/clients/services/calculations/cmd/calculations TestCalculations
+tests/adoption/testdata/messaging/clients/services/calculations/cmd/calculations TestCalculations/startupAndRecovery
+tests/adoption/testdata/messaging/clients/services/calculations/cmd/calculations TestCalculations/invalidReplies
+tests/adoption/testdata/messaging/clients/services/calculations/cmd/calculations TestCalculations/deadlines
+tests/adoption/testdata/messaging/clients/services/calculations/cmd/calculations TestCalculations/cancellation
+tests/adoption/testdata/messaging/clients/services/calculations/cmd/calculations TestCalculations/drain

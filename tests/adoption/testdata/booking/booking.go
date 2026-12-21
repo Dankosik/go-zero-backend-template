@@ -14,7 +14,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 func customers(pool *pgxpool.Pool) browser.Accounts {
@@ -35,7 +34,7 @@ func customers(pool *pgxpool.Pool) browser.Accounts {
 	}
 }
 
-func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpool.Pool) (*rest.Server, error) {
+func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpool.Pool) (*web.Server, error) {
 	auth, err := browser.New(cfg, trust, pool, customers(pool))
 	if err != nil {
 		return nil, err
@@ -46,8 +45,8 @@ func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpoo
 	if err != nil {
 		return nil, err
 	}
-	auth.Register(server)
-	handler.RegisterHandlers(server, &svc.ServiceContext{Pool: pool, Customer: func(ctx context.Context) (uuid.UUID, error) {
+	auth.Register(server.Routes)
+	handler.RegisterHandlers(server.Routes, &svc.ServiceContext{Pool: pool, Customer: func(ctx context.Context) (uuid.UUID, error) {
 		id, ok := browser.AccountID(ctx)
 		if !ok {
 			return uuid.Nil, identity.ErrInvalid
@@ -57,7 +56,7 @@ func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpoo
 	return server, nil
 }
 
-func NewAPI(c local.Config, profile identity.Profile, scope string, trust *identity.Trust, pool *pgxpool.Pool) (*rest.Server, error) {
+func NewAPI(c local.Config, profile identity.Profile, scope string, trust *identity.Trust, pool *pgxpool.Pool) (*web.Server, error) {
 	if pool == nil {
 		return nil, errors.New("booking database pool is required")
 	}
@@ -71,9 +70,9 @@ func NewAPI(c local.Config, profile identity.Profile, scope string, trust *ident
 	if err != nil {
 		return nil, err
 	}
-	server.Use(bearer)
+	server.Routes.Use(bearer)
 	resolve := customers(pool)
-	handler.RegisterHandlers(server, &svc.ServiceContext{Pool: pool, Customer: func(ctx context.Context) (uuid.UUID, error) {
+	handler.RegisterHandlers(server.Routes, &svc.ServiceContext{Pool: pool, Customer: func(ctx context.Context) (uuid.UUID, error) {
 		caller, ok := identity.Caller(ctx)
 		if !ok {
 			return uuid.Nil, identity.ErrInvalid

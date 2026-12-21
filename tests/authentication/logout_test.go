@@ -311,8 +311,8 @@ func TestLocalLogoutInvalidatesInFlightBrowserCallback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			paused.Register(s)
-			router, err := rest.NewServerless(s)
+			paused.Register(s.Routes)
+			router, err := rest.NewServerless(s.Routes)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -564,12 +564,12 @@ func TestBackchannelBodyTimeoutReturns408(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	router, err := rest.NewServerless(server)
+	router, err := rest.NewServerless(server.Routes)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(router.Serve))
-	web.Options(c)(srv.Config)
+	srv.Config.ReadTimeout = time.Duration(c.TimeoutMillis) * time.Millisecond
 	srv.Start()
 	defer srv.Close()
 

@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"net/http"
 	"os"
 
+	"example.com/backend/internal/platform/local"
 	"example.com/backend/internal/platform/web"
 
 	"github.com/zeromicro/go-zero/core/logx"
@@ -18,18 +20,22 @@ func main() {
 	file := flag.String("f", "services/notes/etc/notes.yaml", "service configuration")
 	flag.Parse()
 	if err := run(*file); err != nil {
-		fmt.Fprintln(os.Stderr, "notes failed, check local configuration, database readiness and shutdown events")
+		if errors.Is(err, web.ErrListen) {
+			fmt.Fprintln(os.Stderr, "notes listen_failed")
+		} else {
+			fmt.Fprintln(os.Stderr, "notes failed, check local configuration, database readiness and shutdown events")
+		}
 		os.Exit(1)
 	}
 }
 
 func loadConfig(file string) (Config, error) {
-	b, err := os.ReadFile(file)
+	var c Config
+	data, err := local.ReadYAML(file, &c)
 	if err != nil {
 		return Config{}, err
 	}
-	var c Config
-	err = yaml.UnmarshalStrict(b, &c)
+	err = yaml.UnmarshalStrict(data, &c)
 	return c, err
 }
 
@@ -49,7 +55,7 @@ func run(file string) (err error) {
 	if err != nil {
 		return errors.Join(err, ctx.Close())
 	}
-	defer server.Stop()
+	defer server.Routes.Stop()
 	defer func() {
 		err = errors.Join(err, ctx.Close())
 		logx.Infow("notes shutdown", logx.Field("phase", "logger_closing"))
@@ -61,8 +67,10 @@ func run(file string) (err error) {
 	if ctx.Notes.DB != nil {
 		routes = append(routes, rest.Route{Method: http.MethodPost, Path: "/v1/notes/rename", Handler: ctx.rename})
 	}
-	server.AddRoutes(routes)
-	server.StartWithOpts(web.Options(c.Config))
+	server.Routes.AddRoutes(routes)
+	if err := server.Serve(context.Background()); err != nil {
+		return err
+	}
 	logx.Infow("notes shutdown", logx.Field("phase", "users_done"))
 	return nil
 }

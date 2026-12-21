@@ -1,0 +1,99 @@
+package local
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+
+	"github.com/zeromicro/go-zero/core/conf"
+	"gopkg.in/yaml.v2"
+)
+
+func Load(file string, config any) error {
+	data, err := ReadYAML(file, config)
+	if err != nil {
+		return err
+	}
+	return conf.LoadFromYamlBytes(data, config)
+}
+
+func ReadYAML(file string, config any) ([]byte, error) {
+	ext := strings.ToLower(filepath.Ext(file))
+	if ext != ".yaml" && ext != ".yml" {
+		return nil, errors.New("expected a .yaml or .yml configuration")
+	}
+	if info, err := os.Stat(file); err != nil || !info.Mode().IsRegular() {
+		return nil, errors.New("expected a regular configuration file")
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.SetStrict(true)
+	var fields map[any]any
+	if err := dec.Decode(&fields); err != nil || fields == nil || dec.Decode(new(any)) != io.EOF {
+		return nil, errors.New("expected one YAML mapping with unique keys")
+	}
+	if !validKeys(reflect.TypeOf(config), fields) {
+		return nil, errors.New("unknown or ambiguous configuration field")
+	}
+	return data, nil
+}
+
+func validKeys(t reflect.Type, value any) bool {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	switch v := value.(type) {
+	case map[any]any:
+		seen := make(map[string]bool, len(v))
+		for raw, child := range v {
+			name, ok := raw.(string)
+			key := strings.ToLower(name)
+			if !ok || seen[key] {
+				return false
+			}
+			seen[key] = true
+			if field := fieldType(t, key); field == nil || !validKeys(field, child) {
+				return false
+			}
+		}
+	case []any:
+		if t.Kind() != reflect.Slice && t.Kind() != reflect.Array {
+			return false
+		}
+		for _, child := range v {
+			if !validKeys(t.Elem(), child) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func fieldType(t reflect.Type, key string) reflect.Type {
+	if t.Kind() == reflect.Map {
+		return t.Elem()
+	}
+	if t.Kind() != reflect.Struct {
+		return nil
+	}
+	for _, field := range reflect.VisibleFields(t) {
+		if !field.IsExported() || field.Anonymous {
+			continue
+		}
+		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		if name == "" {
+			name = field.Name
+		}
+		if name != "-" && strings.ToLower(name) == key {
+			return field.Type
+		}
+	}
+	return nil
+}

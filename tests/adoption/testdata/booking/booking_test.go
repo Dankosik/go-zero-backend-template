@@ -56,12 +56,12 @@ func TestBooking(t *testing.T) {
 	}
 	app, err := booking.New(c, cfg, trust, pool)
 	check(t, err)
-	site, err := rest.NewServerless(app)
+	site, err := rest.NewServerless(app.Routes)
 	check(t, err)
 	c.ListenOn = "127.0.0.1:8081"
 	resource, err := booking.NewAPI(c, identity.Profile{ClientID: cfg.ClientID, Audience: cfg.Audience}, cfg.Scope, trust, pool)
 	check(t, err)
-	api, err := rest.NewServerless(resource)
+	api, err := rest.NewServerless(resource.Routes)
 	check(t, err)
 
 	bearer := func(audience string) *http.Request {
@@ -161,7 +161,7 @@ func TestBooking(t *testing.T) {
 	t.Cleanup(rolePool.Close)
 	roleApp, err := booking.New(c, cfg, trust, rolePool)
 	check(t, err)
-	roleSite, err := rest.NewServerless(roleApp)
+	roleSite, err := rest.NewServerless(roleApp.Routes)
 	check(t, err)
 	expect(t, roleSite.Serve, get(t, "/readyz", nil), 200)
 	for _, revoke := range []struct {

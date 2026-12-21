@@ -14,10 +14,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 )
 
-func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpool.Pool) (*rest.Server, error) {
+func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpool.Pool) (*web.Server, error) {
 	auth, err := browser.New(cfg, trust, pool, employees(pool))
 	if err != nil {
 		return nil, err
@@ -28,8 +27,8 @@ func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpoo
 	if err != nil {
 		return nil, err
 	}
-	auth.Register(server)
-	handler.RegisterHandlers(server, &svc.ServiceContext{Pool: pool, MaxBytes: c.MaxBytes})
+	auth.Register(server.Routes)
+	handler.RegisterHandlers(server.Routes, &svc.ServiceContext{Pool: pool, MaxBytes: c.MaxBytes})
 	return server, nil
 }
 

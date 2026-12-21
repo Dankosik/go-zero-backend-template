@@ -82,7 +82,7 @@ func mountBearer(t *testing.T, trust *identity.Trust, audience string) *bearerAP
 	if err != nil {
 		t.Fatal(err)
 	}
-	server.Use(auth)
+	server.Routes.Use(auth)
 	api := &bearerAPI{audience: audience}
 	operation := func(w http.ResponseWriter, r *http.Request) {
 		api.calls.Add(1)
@@ -97,19 +97,17 @@ func mountBearer(t *testing.T, trust *identity.Trust, audience string) *bearerAP
 			_, _ = io.WriteString(w, audience+" "+input.Name)
 		}
 	}
-	server.AddRoutes([]rest.Route{
+	server.Routes.AddRoutes([]rest.Route{
 		{Method: "POST", Path: "/items", Handler: operation},
 		{Method: "GET", Path: "/new", Handler: operation},
 		{Method: "GET", Path: "/readyz/details", Handler: operation},
 		{Method: "POST", Path: "/livez", Handler: operation},
 	})
-	router, err := rest.NewServerless(server)
+	router, err := rest.NewServerless(server.Routes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	api.server = httptest.NewUnstartedServer(http.HandlerFunc(router.Serve))
-	web.Options(cfg)(api.server.Config)
-	api.server.Start()
+	api.server = httptest.NewServer(http.HandlerFunc(router.Serve))
 	t.Cleanup(api.server.Close)
 	api.server.Client().CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return api

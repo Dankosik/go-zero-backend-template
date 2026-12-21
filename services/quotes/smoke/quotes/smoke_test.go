@@ -29,11 +29,16 @@ func (p controlledPeer) GetRate(ctx context.Context, req *ratesv1.GetRateRequest
 }
 
 func TestSmoke(t *testing.T) {
-	paid := probe.Post{Body: `{"source":"remote","tier":"priority","amount_cents":12345}`, Status: 200, Want: `{"source":"remote","tier":"priority","amount_cents":12345,"rate_bps":250,"fee_cents":308}`}
-	free := probe.Post{Body: `{"source":"local","tier":"free","amount_cents":0}`, Status: 200, Want: `{"source":"local","tier":"free","amount_cents":0,"rate_bps":0,"fee_cents":0}`}
-	probe.HTTP(t, "/v1/quotes", []probe.Post{paid, free}, []probe.Post{
-		{Body: paid.Body, Status: 503, Want: "unavailable"}, free,
-	}, func(server *grpc.Server, h *probe.Hold) {
-		ratesv1.RegisterRatesServiceServer(server, controlledPeer{hold: h})
+	const path = "/v1/quotes"
+	paid := probe.Post{Path: path, Body: `{"source":"remote","tier":"priority","amount_cents":12345}`, Status: 200, Want: `{"source":"remote","tier":"priority","amount_cents":12345,"rate_bps":250,"fee_cents":308}`}
+	free := probe.Post{Path: path, Body: `{"source":"local","tier":"free","amount_cents":0}`, Status: 200, Want: `{"source":"local","tier":"free","amount_cents":0,"rate_bps":0,"fee_cents":0}`}
+	probe.HTTP(t, []probe.Post{paid, free}, map[string]probe.Dependency{
+		"rates/rates": {
+			Ready:  503,
+			Outage: []probe.Post{{Path: path, Body: paid.Body, Status: 503, Want: "unavailable"}, free},
+			Register: func(server *grpc.Server, h *probe.Hold) {
+				ratesv1.RegisterRatesServiceServer(server, controlledPeer{hold: h})
+			},
+		},
 	})
 }

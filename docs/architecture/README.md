@@ -6,6 +6,8 @@ An agent assembles the backend with ordinary Go code and [product-owned source](
 
 ## Implemented local path
 
+The [protected Notes fixture](../../tests/adoption/testdata/notes/cmd/protected/main.go), [Invitations](../../tests/adoption/invitations/internal/app/server.go) and Standalone share the HTTP router, admission rules, header bounds and drain. The command chooses trust in Go. Both protected fixtures supply HTTPS, a test verifier and an authoritative database check. Standalone needs no store. See the [runtime decision](../decisions/foundation.md#protected-transports) and [operating contract](../operations/README.md#protected-service-runtime).
+
 For durable delivery, follow the [Messaging guide](messaging/README.md) and [acceptance boundaries](messaging/ownership.md). Check the [qualification evidence](messaging/qualification.md) before relying on a particular guarantee.
 
 The [standalone API](../../services/standalone/cmd/standalone/main.go) requires only its own YAML configuration. [Quotes](../../services/quotes/cmd/quotes/main.go) and [Rates](../../services/rates/cmd/rates/main.go) run as different processes. Both API commands mount generated routes on go-zero REST. Rates registers the generated unary server on zrpc. Selecting a peer adds a typed client. Each API owns the [readiness checks](../decisions/foundation.md#signals-and-recovery) for the operations it serves.
@@ -35,7 +37,7 @@ For example, the service passes a native pgx transaction to the Outbox when an e
 | Responsibility | First choice | Template responsibility |
 | --- | --- | --- |
 | HTTP | go-zero REST and goctl API generation | Define the public error contract, authorization order, body limits and strict input policy per operation. |
-| RPC | zrpc and generated server dispatch | Own Protobuf compatibility, deadlines, peer identity, message bounds and response checks. |
+| [RPC service client design](service-clients/README.md) | zrpc and generated server dispatch | Own Protobuf compatibility, deadlines, peer identity, message bounds and response checks. |
 | Configuration and assembly | conf, typed config and ServiceContext | Validate cross-field constraints. Construct only selected resources. Use explicit constructors. |
 | Logging and telemetry | logx and unsampled native correlation locally, [OTLP](../decisions/006-observability.md) when export is selected | Select one exporter path per signal, redact sensitive fields and prevent duplicate spans or counters. |
 | Discovery and balancing | go-zero clients with explicit targets or a configured discovery backend | Use simple local addresses by default. Keep a registry optional. |

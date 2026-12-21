@@ -22,6 +22,20 @@ def require(ok, message):
         raise SystemExit(message)
 
 
+def unique(pairs):
+    result = dict(pairs)
+    if len(pairs) != len(result):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+def valid_peers(target, targets):
+    peers = target["peers"]
+    return (isinstance(peers, list) and (not peers or target["kind"] == "api")
+            and all(isinstance(p, str) and p in targets and targets[p]["kind"] == "rpc" for p in peers)
+            and peers == sorted(set(peers)))
+
+
 def write(path, data):
     with path.open("x") as f:
         json.dump(data, f, sort_keys=True, indent=2)
@@ -256,13 +270,19 @@ def suite(name, args, expected):
 
 
 def contract_tests(root):
-    names = Path("dev/policy/contract-tests.txt").read_text().splitlines()
-    require(names and all(names) and len(names) == len(set(names)), "Missing or duplicate contract tests")
-    return {(root + "/tests/contract", name) for name in names}
+    return {(root + "/" + package, name) for package, name in
+            (line.split() for line in named_tests("contract"))}
+
+
+def contract_suite(root):
+    expected = contract_tests(root)
+    packages = sorted({"." + package.removeprefix(root) for package, _ in expected})
+    return ["-tags", "foundation", *packages], expected
 
 
 def probe_suite(root):
-    names = ("TestSendRequest", "TestSendThroughRecovery", "TestSendCancellation", "TestLocalOperationDuringPeerOutage")
+    names = ("TestSendRequest", "TestSendThroughRecovery", "TestSendCancellation",
+             "TestLocalOperationDuringPeerOutage", "TestOptionalPeerRecovery")
     return ["-tags", "smoke", "./internal/probe"], {(root + "/internal/probe", name) for name in names}
 
 
@@ -283,14 +303,22 @@ def required_tests(root, packages=("./...",)):
             "TestImportBoundaries", "TestCheckBoundariesIncludesTestImports",
             "TestRepositoryCLI/inventory", "TestRepositoryCLI/context", "TestRepositoryCLI/embeddedPrivateAsset",
             "TestRepositoryCLI/primaryWorkerCase", "TestRepositoryCLI/transitiveCacheImport",
-            "TestRepositoryCLI/commandDependencies",
+            "TestRepositoryCLI/commandDependencies", "TestRepositoryCLI/namedPeers",
         ),
         "dev/migrate": ("TestMigrationInput", "TestMigrationVersions"),
+        "internal/platform/local": ("TestOperationContext",),
         "internal/platform/postgres": (
             "TestNewPoolUsesOnlyTheConfiguredApplicationSession", "TestNewMigrationPoolRequiresOneMigratorSession",
             "TestConstructorsRequireTheSelectedOwnerAndRole", "TestConstructorsRequireLiveBoundedContext",
             "TestConstructorsRejectInvalidTargets", "TestConstructorsRejectInvalidFiles",
-            "TestConstructorsRejectAmbientPostgresSettings",
+            "TestConstructorsRejectAmbientPostgresSettings", "TestAcquireSkipsPoolWithoutBudget",
+            "TestCommitOutcome", "TestCommitDeadlineAfterDispatch", "TestCanceledCommitAndBoundedRollback",
+        ),
+        "tests/adoption/invitations/internal/app": (
+            "TestServerRequiresEnoughTimeToWrite", "TestRunValidatesBeforeOpeningPostgres",
+        ),
+        "tests/adoption/invitations/internal/svc": (
+            "TestCreateRequiresCommitAndResponseTimeBeforeAcquire", "TestMissingScopeRefusesBothOperations",
         ),
         "internal/platform/redis": (
             "TestNewClientPinsAddressCredentialsAndTrust", "TestNewClientBoundsEachPoolIndependently",
@@ -306,11 +334,16 @@ def required_tests(root, packages=("./...",)):
             for name in names}
 
 
-def messaging_tests(shard=None):
-    names = Path("dev/policy/messaging-tests.txt").read_text().splitlines()
+def named_tests(suite):
+    names = Path(f"dev/policy/{suite}-tests.txt").read_text().splitlines()
     require(names and len(names) == len(set(names)) and all(
         re.fullmatch(r"(?:tests|internal|dev)(?:/[\w-]+)+ Test\w+(?:/[\w.()-]+)*", line)
-        for line in names), "Invalid messaging test policy")
+        for line in names), f"Invalid {suite} test policy")
+    return names
+
+
+def messaging_tests(shard=None):
+    names = named_tests("messaging")
     if not shard:
         return names
     integration_pkgs = {"tests/adoption", "tests/integration"}
@@ -348,7 +381,7 @@ def record_tests(stage, shard=None):
         suites = {"ordinary": (["./..."], required)}
     else:
         suites = {"race": (["-race", "./..."], required), "probe": probe_suite(root)}
-        contracts = (["-tags", "foundation", "./tests/contract"], contract_tests(root))
+        contracts = contract_suite(root)
         if stage == "source":
             suites["process"] = contracts
         suites["contract"] = contracts

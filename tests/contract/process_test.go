@@ -62,23 +62,69 @@ type process struct {
 func configYAML(profile, addr, peer string) []byte {
 	config := fmt.Sprintf("Profile: %s\nListenOn: %s\nTimeoutMillis: 2000\nMaxBytes: 4096\nMaxConcurrent: 1\n", profile, addr)
 	if peer != "" {
-		config += fmt.Sprintf("Peer:\n  Target: %s\n  TimeoutMillis: %d\n", peer, peerBudget.Milliseconds())
+		config += fmt.Sprintf("Peers:\n  Rates:\n    Target: %s\n    TimeoutMillis: %d\n", peer, peerBudget.Milliseconds())
 	}
 	return []byte(config)
 }
 
+func checkStandaloneBind(t *testing.T, bin string) {
+	t.Helper()
+	l := listen(t)
+	defer l.Close()
+	addr := l.Addr().String()
+	file := filepath.Join(t.TempDir(), marker+".yaml")
+	if err := os.WriteFile(file, configYAML("local", addr, ""), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "-f", file)
+	out, err := cmd.CombinedOutput()
+	if err == nil || ctx.Err() != nil || cmd.ProcessState.ExitCode() != 1 || !bytes.Contains(out, []byte("standalone listen_failed")) ||
+		bytes.Contains(out, []byte(addr)) || bytes.Contains(out, []byte(marker)) {
+		t.Fatal("missing or unsafe standalone bind error")
+	}
+}
+
 func checkInvalidStartup(t *testing.T, bin string) {
+	t.Run("namedPipe", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), marker+".yaml")
+		if err := syscall.Mkfifo(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, "-f", path)
+		out, err := cmd.CombinedOutput()
+		if err == nil || ctx.Err() != nil || cmd.ProcessState.ExitCode() != 1 || bytes.Contains(out, []byte(marker)) {
+			t.Fatalf("configuration pipe did not fail safely before startup: %v", err)
+		}
+	})
 	peer := listen(t)
-	defer peer.Close()
 	addr, target := address(t), peer.Addr().String()
+	peer.Close()
+	valid := string(configYAML("local", addr, target))
+	alternate := "{Target: 127.0.0.1:8083, TimeoutMillis: 400}\n"
 	for _, tc := range []struct {
 		name string
 		yaml []byte
 	}{
 		{"nonlocalProfile", configYAML(marker, addr, target)},
 		{"wildcardListener", configYAML("local", "0.0.0.0"+strings.TrimPrefix(addr, "127.0.0.1"), target)},
+		{"nonlocalPeer", configYAML("local", addr, "peer.internal:8443")},
 		{"selfTarget", configYAML("local", addr, addr)},
 		{"missingPeer", configYAML("local", addr, "")},
+		{"singularPeer", []byte(string(configYAML("local", addr, "")) + "Peer: " + alternate)},
+		{"unknownPeer", []byte(valid + "  Catalog: " + alternate)},
+		{"duplicatePeer", []byte(valid + "  Rates: " + alternate)},
+		{"duplicatePeerCase", []byte(valid + "  rates: " + alternate)},
+		{"duplicateTargetCase", []byte(valid + "    target: 127.0.0.1:8083\n")},
+		{"invalidLimit", []byte(strings.Replace(valid, "MaxBytes: 4096", "MaxBytes: 0", 1))},
+		{"unknown", []byte(valid + "Unexpected: " + marker + "\n")},
+		{"unknownNested", []byte(valid + "    Unexpected: " + marker + "\n")},
+		{"duplicate", []byte(valid + "MaxBytes: 512\n")},
+		{"duplicateNestedCase", []byte(valid + "    timeoutmillis: 400\n")},
+		{"secondDocument", []byte(valid + "---\n" + valid)},
 		{"malformed", []byte("Profile: [" + marker)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -89,6 +135,7 @@ func checkInvalidStartup(t *testing.T, bin string) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, bin, "-f", path)
+			cmd.Env = []string{}
 			output, err := cmd.CombinedOutput()
 			if ctx.Err() != nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 {
 				t.Fatalf("want startup refusal with status 1, got %v (context: %v)", err, ctx.Err())
@@ -99,6 +146,8 @@ func checkInvalidStartup(t *testing.T, bin string) {
 			}
 		})
 	}
+	start(t, bin, addr, target)
+	awaitReady(t, addr, http.StatusServiceUnavailable)
 }
 
 func start(t *testing.T, bin, addr, peer string) *process {
@@ -110,6 +159,7 @@ func start(t *testing.T, bin, addr, peer string) *process {
 	}
 	p := &process{cmd: exec.Command(bin, "-f", path)}
 	p.cmd.Dir = dir
+	p.cmd.Env = []string{}
 	p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
 	if err := p.cmd.Start(); err != nil {
 		t.Fatal(err)

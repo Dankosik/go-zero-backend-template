@@ -127,7 +127,9 @@ func (l *lab) offlineDraft(t *testing.T) outbox.PublishEventV1 {
 	request(ctx, other, key, draftBody).expect(t, 201, accepted.body)
 	l.peer.stop(t)
 	replica.stop(t)
-	other, _ = l.startOrders(t, l.pg.Config("orders_app"), nil)
+	grant := t.TempDir() + "/grant"
+	check(t, os.WriteFile(grant, []byte("allow"), 0600))
+	other, _ = l.startOrders(t, l.pg.Config("orders_app"), map[string]string{"ORDERS_ACCESS_FILE": grant})
 	ready := probe.Get(ctx, "http://"+other+"/readyz", 4096)
 	if ready.Err != nil || ready.Status != 200 {
 		t.Fatal("Orders lost replay readiness when Catalog stopped")
@@ -137,6 +139,16 @@ func (l *lab) offlineDraft(t *testing.T) outbox.PublishEventV1 {
 	if strings.Contains(denied.body, "draftId") {
 		t.Fatal("unauthorized caller received saved draft details")
 	}
+	request(ctx, other, key, draftBody).expect(t, 201, accepted.body)
+	check(t, os.Remove(grant))
+	revoked := request(ctx, other, key, draftBody)
+	revoked.expect(t, 403, "forbidden")
+	absent := request(ctx, other, nextKey, draftBody)
+	absent.expect(t, 403, "forbidden")
+	if revoked.body != absent.body || strings.Contains(revoked.body, "draftId") {
+		t.Fatal("missing grant disclosed a saved draft")
+	}
+	check(t, os.WriteFile(grant, []byte("allow"), 0600))
 	replayed := request(ctx, other, key, draftBody)
 	replayed.expect(t, 201, "draftId")
 	if replayed.body != accepted.body {

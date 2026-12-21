@@ -211,7 +211,7 @@ func (l *lab) prepareProbe(t *testing.T, name string) string {
 	if name == "TestRevoked" {
 		mounts = append(mounts, "--mount", "type=bind,src="+l.scratch+"/notes_app/access,dst=/grant")
 	}
-	if name == "TestTerm" || name == "TestKill" {
+	if name == "TestTerm" || name == "TestKill" || name == "TestInvitationsTerm" {
 		mounts = append(mounts, "--pid", "container:"+l.network)
 	}
 	return l.create(t, "65532:65532", "/case", mounts, l.runtime, "-test.v", "-test.timeout=45s", "-test.run=^"+name+"$")
@@ -226,14 +226,27 @@ func result(t *testing.T, id, name string) {
 		t.Fatalf("required isolated probe %s failed: %s", name, logs)
 	}
 	required := map[string][]string{
-		"TestAdjacent": {"cold", "warm"},
-		"TestRollback": {"panic", "cancel", "stale", "update", "constraint", "serialization", "deadlock", "unknown_statement", "unknown_transaction", "aborted"},
-		"TestStock":    {"last_unit_commit", "last_unit_rollback", "multiple_items"},
-		"TestPreview":  {"late_set", "future", "expired", "identity", "untrusted", "late_get", "cancel_get", "permission", "final_age", "admission", "stale_source", "pools"},
+		"TestInvitationsDatabase": {"acquire", "beforeCommit", "reserves", "readOnly"},
+		"TestAdjacent":            {"cold", "warm"},
+		"TestRollback":            {"panic", "cancel", "cancel_after_acquire", "cancel_after_write", "stale", "update", "constraint", "serialization", "deadlock", "unknown_statement", "unknown_transaction", "aborted"},
+		"TestStock":               {"last_unit_commit", "last_unit_rollback", "multiple_items"},
+		"TestPreview":             {"late_set", "future", "expired", "identity", "untrusted", "late_get", "cancel_get", "permission", "final_age", "admission", "stale_source", "pools"},
 	}
 	for _, sub := range required[name] {
 		if bytes.Count(logs, []byte("--- PASS: "+name+"/"+sub+" (")) != 1 {
 			t.Fatalf("missing required isolated case %s/%s", name, sub)
+		}
+	}
+	if name == "TestInvitationsDatabase" {
+		invitationDiagnostic(t, string(logs), "acquire", "timeout", "deadline")
+		for _, event := range []invitationEvent{
+			invitationDiagnostic(t, string(logs), "before_commit", "timeout", "deadline"),
+			invitationDiagnostic(t, string(logs), "commit", "ok", "none"),
+			invitationDiagnostic(t, string(logs), "read", "ok", "none"),
+		} {
+			if event.Acquired != 0 {
+				t.Fatalf("still holding a connection while logging %s", event.Phase)
+			}
 		}
 	}
 	if name == "TestOffline" {
@@ -267,7 +280,7 @@ func TestData(t *testing.T) {
 	l := newLab(t)
 	l.prepare(t)
 	l.configure(t, composition{Postgres: true})
-	l.startPostgres(t)
+	l.startPostgres(t, "notes")
 	if !t.Run("bootstrap", func(t *testing.T) {
 		l.psql(t, "notes", "GRANT CONNECT ON DATABASE notes TO notes_app;")
 		expectExit(t, l.serve(t), 1)
@@ -289,6 +302,11 @@ func TestData(t *testing.T) {
 		l.migrate(t, "applied=1")
 		l.migrate(t, "applied=0")
 		l.psql(t, "notes", "GRANT CONNECT ON DATABASE notes TO notes_app; INSERT INTO app.note(space_id,id,title) VALUES (1,1,'first'),(1,2,'second'),(2,1,'private');")
+		bad := l.scratch + "/extra.yaml"
+		write(t, bad, append(read(t, l.config), []byte("\n---\nProfile: local\n")...))
+		id := l.prepareService(t, bad)
+		docker(t, "start", id)
+		expectExit(t, id, 1)
 	}) {
 		return
 	}

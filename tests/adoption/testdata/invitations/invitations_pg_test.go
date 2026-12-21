@@ -154,7 +154,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 			RefreshTimeout: time.Second, RefreshBefore: 10 * time.Second,
 		}
 		c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxBytes: 65536, MaxConcurrent: 8}
-		var server *rest.Server
+		var server *web.Server
 		if accounts == nil && handlerTracer == nil {
 			server, err = New(c, cfg, trust, pool)
 			if err != nil {
@@ -174,7 +174,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			authSrv.Register(server)
+			authSrv.Register(server.Routes)
 			handlerPool := pool
 			if handlerTracer != nil {
 				hCfg := pool.Config().Copy()
@@ -185,9 +185,9 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 				}
 				t.Cleanup(handlerPool.Close)
 			}
-			handler.RegisterHandlers(server, &svc.ServiceContext{Pool: handlerPool, MaxBytes: c.MaxBytes})
+			handler.RegisterHandlers(server.Routes, &svc.ServiceContext{Pool: handlerPool, MaxBytes: c.MaxBytes})
 		}
-		router, err := rest.NewServerless(server)
+		router, err := rest.NewServerless(server.Routes)
 		if err != nil {
 			t.Fatal(err)
 		}

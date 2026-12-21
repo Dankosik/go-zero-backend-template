@@ -38,7 +38,7 @@ func TestSendRequest(t *testing.T) {
 		if tc.method == http.MethodPost {
 			route = "/items"
 		}
-		server.AddRoute(rest.Route{Method: tc.method, Path: route, Handler: func(w http.ResponseWriter, r *http.Request) {
+		server.Routes.AddRoute(rest.Route{Method: tc.method, Path: route, Handler: func(w http.ResponseWriter, r *http.Request) {
 			body, err := io.ReadAll(r.Body)
 			if err != nil || r.Method != tc.method || r.RequestURI != tc.path+query || string(body) != tc.body ||
 				!slices.Equal(r.URL.Query()["tag"], []string{"a+b", "a b"}) ||
@@ -50,7 +50,7 @@ func TestSendRequest(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		}})
 	}
-	router, err := rest.NewServerless(server)
+	router, err := rest.NewServerless(server.Routes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,8 +117,8 @@ func TestSendCancellation(t *testing.T) {
 }
 
 func TestLocalOperationDuringPeerOutage(t *testing.T) {
-	positive := Post{Body: `{"source":"local"}`, Status: http.StatusOK, Want: `{"result":10}`}
-	outage := Post{Body: `{"source":"remote"}`, Status: http.StatusServiceUnavailable, Want: "unavailable"}
+	positive := Post{Path: "/operation", Body: `{"source":"local"}`, Status: http.StatusOK, Want: `{"result":10}`}
+	outage := Post{Path: "/operation", Body: `{"source":"remote"}`, Status: http.StatusServiceUnavailable, Want: "unavailable"}
 	unavailable := func(w http.ResponseWriter) {
 		w.Header().Set("Content-Type", "application/problem+json")
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -167,15 +167,67 @@ func TestLocalOperationDuringPeerOutage(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("SMOKE_ADDR", strings.TrimPrefix(server.URL, "http://"))
+	t.Setenv("SMOKE_PEERS", `{"rates/rates":"127.0.0.1:8081"}`)
+	deps := map[string]Dependency{"rates/rates": {Ready: 503, Outage: []Post{positive, outage}}}
 	t.Setenv("SMOKE_MODE", "healthy")
-	HTTP(t, "/operation", []Post{positive}, nil, nil)
+	HTTP(t, []Post{positive}, deps)
 	if got := local.Load(); got != 1 {
 		t.Fatalf("got %d requests, want one operation after readiness", got)
 	}
 	t.Setenv("SMOKE_MODE", "outage")
+	t.Setenv("SMOKE_OUTAGE", "rates/rates")
 	offline.Store(true)
-	HTTP(t, "/operation", []Post{positive}, []Post{positive, outage}, nil)
+	HTTP(t, []Post{positive}, deps)
 	if l, r := local.Load(), remote.Load(); l != 2 || r != 1 {
 		t.Fatalf("got %d local and %d remote requests, want one healthy call and both operations during outage", l, r)
+	}
+}
+
+func TestOptionalPeerRecovery(t *testing.T) {
+	var calls atomic.Int32
+	var previews atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/readyz", "/livez":
+			w.WriteHeader(200)
+		case "/final":
+			if calls.Add(1) <= 2 {
+				w.Header().Set("Content-Type", "application/problem+json")
+				w.WriteHeader(503)
+				_, _ = fmt.Fprint(w, `{"code":"offline","status":503,"title":"Dependency unavailable"}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"complete":true}`)
+		case "/preview":
+			previews.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"complete":%t}`, calls.Load() > 2)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("SMOKE_ADDR", strings.TrimPrefix(server.URL, "http://"))
+	t.Setenv("SMOKE_PEERS", `{"rates/rates":"127.0.0.1:8081","catalog/catalog":"127.0.0.1:8082"}`)
+	deps := map[string]Dependency{
+		"rates/rates": {Ready: 503},
+		"catalog/catalog": {Ready: 200, Outage: []Post{
+			{Path: "/final", Status: 503, Want: "offline"},
+			{Path: "/preview", Status: 200, Want: `{"complete":false}`},
+		}},
+	}
+	healthy := []Post{
+		{Path: "/final", Status: 200, Want: `{"complete":true}`, WaitForPeers: "offline"},
+		{Path: "/preview", Status: 200, Want: `{"complete":true}`},
+	}
+	t.Setenv("SMOKE_MODE", "outage")
+	t.Setenv("SMOKE_OUTAGE", "catalog/catalog")
+	HTTP(t, healthy, deps)
+	t.Setenv("SMOKE_MODE", "healthy")
+	t.Setenv("SMOKE_OUTAGE", "")
+	HTTP(t, healthy, deps)
+	if calls.Load() != 4 || previews.Load() != 2 {
+		t.Fatalf("want an outage, two recovery observations and fresh checks, got %d final and %d preview calls", calls.Load(), previews.Load())
 	}
 }

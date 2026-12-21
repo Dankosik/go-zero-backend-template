@@ -1,0 +1,80 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+
+	"example.com/backend/internal/platform/local"
+	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/web"
+	"example.com/backend/tests/adoption/testdata/messaging/clients/services/calculations/internal/logic"
+	"github.com/zeromicro/go-zero/rest"
+)
+
+func main() {
+	file := flag.String("f", "services/calculations/etc/calculations.yaml", "service configuration")
+	flag.Parse()
+	if err := run(*file); err != nil {
+		fmt.Fprintln(os.Stderr, "calculations startup or shutdown failed")
+		os.Exit(1)
+	}
+}
+
+func run(file string) (err error) {
+	var c config
+	if err := local.Load(file, &c); err != nil {
+		return err
+	}
+	var clients serviceContext
+	if err := clients.connect(c); err != nil {
+		return err
+	}
+	server, err := web.New("calculations", c.Config, clients.ready)
+	if err != nil {
+		return errors.Join(err, clients.close())
+	}
+	defer server.Routes.Stop()
+	defer func() { err = errors.Join(err, clients.close()) }()
+	calc := logic.Calculator{Rate: clients.rate, Amount: clients.amount}
+	server.Routes.AddRoutes([]rest.Route{
+		{Method: http.MethodPost, Path: "/final", Handler: handler(c.MaxBytes, calc.Final)},
+		{Method: http.MethodPost, Path: "/preview", Handler: handler(c.MaxBytes, calc.Preview)},
+	})
+	return server.Serve(context.Background())
+}
+
+func handler(limit int64, calculate func(context.Context, string, string) (logic.Result, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Tier      string `json:"tier"`
+			ProductID string `json:"product_id"`
+		}
+		if !web.Decode(w, r, limit, &req) {
+			return
+		}
+		reads, cancel := peer.WithReserve(r.Context(), local.CallerReserve)
+		defer cancel()
+		result, err := calculate(reads, req.Tier, req.ProductID)
+		if err == nil {
+			err = r.Context().Err()
+		}
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			web.Problem(w, http.StatusGatewayTimeout)
+		case errors.Is(err, logic.ErrInvalidRequest):
+			web.Problem(w, http.StatusBadRequest)
+		case errors.Is(err, logic.ErrInvalidReply):
+			web.Problem(w, http.StatusBadGateway)
+		case errors.Is(err, logic.ErrUnavailable):
+			web.DependencyUnavailable(w)
+		case err != nil:
+			web.Error(w, err)
+		default:
+			web.JSON(w, http.StatusOK, result, "")
+		}
+	}
+}

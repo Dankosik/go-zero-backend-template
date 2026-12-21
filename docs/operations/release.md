@@ -12,7 +12,7 @@ just audit-tools
 just verify-images standalone/standalone
 ```
 
-Choose the target from the plan. The optional target selects its RPC peer and, for a database command, the other database commands of that owner with their peers. Standalone operates without a database, cache, broker or secrets. Quotes needs Rates. Omit the target to verify every image. Cross-platform runs under emulation supply local development evidence only.
+Choose the target from the plan. The optional target selects all its RPC peers and, for a database command, the other database commands of that owner with their peers. Standalone operates without a database, cache, broker or secrets. Quotes needs Rates. Omit the target to verify every image. Cross-platform runs under emulation supply local development evidence only.
 
 * Image verification builds isolated contexts and starts the actual Linux manifests after [scanning them](../../SECURITY.md#repository-checks). It checks startup refusals, normal and invalid operations, applicable dependencies, termination and cleanup. Read the selected [smoke cases](../../deploy/README.md#what-runs) for precise assertions. A ticker result cannot qualify a durable worker.
 * A shared dependency, runtime or contract change can affect other callers. Use the [repository checks](../../tests/repository.md) for affected consumers. For the entire repository use `just pr BASE_SHA` with a distinct ancestor. The full run also checks contracts, source and tool dependencies, named tests, SQL history, direct Linux builds and their agreement with the images. Keep these records with the same tested commit. Image verification alone makes no claim about those checks.
@@ -24,7 +24,7 @@ In `out/reports/`, follow `inputs.json` to the commit and tree, then read the se
 
 For each selected command `S/C`, retain `images/S/C/`, the applicable [notices](#retrieve-corresponding-source), source revision, configuration and security reports. The [image records](../../build/README.md#verification) distinguish the OCI index digest, Linux amd64 executable manifest, runtime configuration digest and executable hash. Preserve the original index, including its provenance, and its referenced objects. A rebuild can change the index. The temporary loopback registry and its tag go away after verification.
 
-The [evidence check](../../dev/evidence.py) verifies the local graph and the application layer, compares source and YAML hashes against the tested commit, and joins the tested manifest to `security.json`, the Syft and SPDX inventories and `smoke.json`. It checks the peer digests, role, startup and shutdown observations. The driver also scans the reports for secrets. Do not share logs, credentials, private paths or unreviewed metadata.
+The [evidence check](../../dev/evidence.py) verifies the local graph and the application layer, compares source and YAML hashes against the tested commit, and joins the tested manifest to `security.json`, the Syft and SPDX inventories and `smoke.json`. Each API smoke record has a `peers` object keyed by command ID. Check each peer’s `id`, `ref`, `digest`, `config` and `config_sha256` against the provider and require both `peer-outage` and `peer-recovery`. Commands with no peers record an empty object. Role, startup and shutdown observations remain on the command itself. The driver also scans the reports for secrets. Do not share logs, credentials, private paths or unreviewed metadata.
 
 ## Configure and operate
 
@@ -48,7 +48,20 @@ Use `go run ./dev/migrate --check < path/to/migration.sql` to check the same sou
 
 Goose owns the transaction for each ordinary file. Put each dollar-quoted function or `DO` statement between unindented `-- +goose StatementBegin` and `-- +goose StatementEnd` lines. Terminate it with a semicolon before the closing directive. Quoted text may contain `/*`, semicolons and transaction keywords. Keep block comments out of the surrounding SQL. Use `-- +goose NO TRANSACTION` before `-- +goose Up` only for one `CREATE INDEX CONCURRENTLY` or `CREATE UNIQUE INDEX CONCURRENTLY` on an `app` table with a simple unqualified index name. Reserve `DROP INDEX` and `REINDEX` for operator maintenance.
 
-For each database command keep `images/S/C/migration/` with the separate static Linux amd64 migrator, manifest, ordered SQL and verification query. The manifest binds the target, revision, application index, executable, SQL, query, required roles and optional River module, line and migrations. Compare the package with the scan subject and the manifest digest recorded by both the image and the smoke run. The [probe](../../deploy/README.md#data-commands) runs these exact inputs against a fresh database. Expansion of a populated database needs its own evidence.
+An [independent product](../development/README.md#persist-invitations-in-postgresql) supplies the command ID, the union of runtime roles in the order shown by `go run ./dev/migrate --plan invitations`, the committed revision and the digest from the corresponding application build. The product build must establish that correspondence. Keep `.tools/` ignored if downloading the pinned Squawk. Use a clean Git checkout, a new destination outside it and the preceding approved product commit as `base`. Only a first release can use an empty base.
+
+```sh
+set -eu
+export GOWORK=off GOENV=off GOTOOLCHAIN=local GOFLAGS=''
+revision=$(git rev-parse HEAD)
+python3 -IB dev/migrations.py check "$base"
+manifest_digest=$(python3 -IB dev/migrations.py package-product invitations/api app \
+  "$revision" "$image_digest" "$dest")
+```
+
+The template's `package TARGET DIGEST DEST` uses its command inventory. Both paths produce one format. For a template database command keep `images/S/C/migration/` with the separate static Linux amd64 migrator, manifest, ordered SQL and verification query. The manifest binds the target, revision, application image, executable, SQL, query, required roles and optional River module, line and migrations. Compare the package with the scan subject and the manifest digest recorded by both the image and the smoke run. The [probe](../../deploy/README.md#data-commands) runs these exact inputs against a fresh database. Expansion of a populated database needs its own evidence.
+
+On a fresh cluster the operator runs [postgres.sql](../../deploy/postgres.sql) with `psql -X -v owner=invitations -v roles=app -f deploy/postgres.sql`, issues separate SCRAM passwords and withholds application CONNECT. Supply `DATA_ADDRESS`, `DATA_CA_FILE` and `DATA_PASSWORD_FILE` only to the migration job, using the migrator password. Use a direct or session-affine path. Preserve the approved manifest digest outside the package and the database.
 
 Before rollout compare every command sharing the database against the same owner profile. Authenticate the manifest digest and executable independently. Reject stale inputs. Serialize rollout per database. In the verified read-only migration directory use the operator-provided migration login.
 
@@ -56,7 +69,9 @@ Before rollout compare every command sharing the database against the same owner
 ./migrate "$owner" --release "$revision" "$image_digest" "$manifest_digest"
 ```
 
-Inspect the journal, admitted hashes, object definitions, role grants, verification result and application readiness before allowing writes. The SQL advisory lock ends before this operator decision. Keep applied SQL, source records and the release manifest on failure. Never substitute freshly compiled bytes for the tested binary.
+Inspect the journal, admitted hashes, object definitions, role grants and verification result. A local `./migrate "$owner"` run from the source directory can report `applied=0` without executing `verify.sql`. Release mode requires one true value even with no pending SQL. The SQL advisory lock ends before the operator decision. After first approval the operator issues `GRANT CONNECT ON DATABASE invitations TO invitations_app` and checks readiness and an actual write and read under application credentials before opening traffic. Keep applied SQL, source records and the release manifest on failure. Never substitute freshly compiled bytes for the tested binary.
+
+After an interruption confirm the old session has ended and its advisory lock is free. Compare `migrations.release_file` with the admitted filenames, hashes and manifest identities. Verify that applied rows in `migrations.goose_db_version` are an exact prefix starting with zero. Inspect the catalog and affected rows. Resume the same approved package only when these observations agree. A missing or inconsistent history requires investigation. Preserve the journal and restore a verified copy in isolation before attempting repair.
 
 ### Rollback and repair
 

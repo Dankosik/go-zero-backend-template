@@ -5,7 +5,6 @@ package adoption_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -17,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
+	"gopkg.in/yaml.v2"
 
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs/enqueue"
@@ -122,13 +122,13 @@ func TestWorkerRecovery(t *testing.T) {
 		if name == relay {
 			config["JetStream"] = b.Config(broker.Publisher)
 		}
-		raw, err := json.Marshal(config)
+		raw, err := yaml.Marshal(config)
 		checkWorker(t, err)
-		checkWorker(t, os.WriteFile(bin+"/"+name+".json", raw, 0600))
+		checkWorker(t, os.WriteFile(bin+"/"+name+".yaml", raw, 0600))
 	}
 	command := func(ctx context.Context, name string) *exec.Cmd {
 		path := bin + "/" + name
-		cmd := exec.CommandContext(ctx, path, "-f", path+".json")
+		cmd := exec.CommandContext(ctx, path, "-f", path+".yaml")
 		cmd.Dir, cmd.Env = bin, []string{}
 		return cmd
 	}

@@ -18,7 +18,6 @@ import (
 	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/identity/identitytest"
 	"example.com/backend/internal/platform/local"
-	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/adoption/testdata/invitations"
 
 	"github.com/google/uuid"
@@ -52,11 +51,9 @@ func mount(t *testing.T, k *realm, db *pgxpool.Pool, key []byte) replica {
 	c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 32, MaxBytes: 4096}
 	server, err := invitations.New(c, cfg, trust, pool)
 	check(t, err)
-	router, err := rest.NewServerless(server)
+	router, err := rest.NewServerless(server.Routes)
 	check(t, err)
-	mounted := &http.Server{Handler: http.HandlerFunc(router.Serve)}
-	web.Options(c)(mounted)
-	return replica{mounted.Handler, trust, pool}
+	return replica{http.HandlerFunc(router.Serve), trust, pool}
 }
 
 func (app replica) session(cookie string) int {
