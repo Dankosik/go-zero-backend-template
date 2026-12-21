@@ -6,6 +6,7 @@ option go_package = "example.com/backend/examples/invitations/rpc/gen/invitation
 
 service InvitationsService {
   rpc CreateInvitation(CreateInvitationRequest) returns (CreateInvitationResponse);
+  rpc GetInvitation(GetInvitationRequest) returns (GetInvitationResponse);
 }
 
 message CreateInvitationRequest {
@@ -15,4 +16,13 @@ message CreateInvitationRequest {
 
 message CreateInvitationResponse {
   optional string id = 1;
+}
+
+message GetInvitationRequest {
+  optional string id = 1;
+}
+
+message GetInvitationResponse {
+  optional string id = 1;
+  optional string email = 2;
 }

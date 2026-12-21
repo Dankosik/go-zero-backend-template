@@ -117,6 +117,102 @@ func (x *CreateInvitationResponse) GetId() string {
 	return ""
 }
 
+type GetInvitationRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            *string                `protobuf:"bytes,1,opt,name=id,proto3,oneof" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetInvitationRequest) Reset() {
+	*x = GetInvitationRequest{}
+	mi := &file_invitations_v1_invitations_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetInvitationRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetInvitationRequest) ProtoMessage() {}
+
+func (x *GetInvitationRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_invitations_v1_invitations_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetInvitationRequest.ProtoReflect.Descriptor instead.
+func (*GetInvitationRequest) Descriptor() ([]byte, []int) {
+	return file_invitations_v1_invitations_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *GetInvitationRequest) GetId() string {
+	if x != nil && x.Id != nil {
+		return *x.Id
+	}
+	return ""
+}
+
+type GetInvitationResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            *string                `protobuf:"bytes,1,opt,name=id,proto3,oneof" json:"id,omitempty"`
+	Email         *string                `protobuf:"bytes,2,opt,name=email,proto3,oneof" json:"email,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetInvitationResponse) Reset() {
+	*x = GetInvitationResponse{}
+	mi := &file_invitations_v1_invitations_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetInvitationResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetInvitationResponse) ProtoMessage() {}
+
+func (x *GetInvitationResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_invitations_v1_invitations_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetInvitationResponse.ProtoReflect.Descriptor instead.
+func (*GetInvitationResponse) Descriptor() ([]byte, []int) {
+	return file_invitations_v1_invitations_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *GetInvitationResponse) GetId() string {
+	if x != nil && x.Id != nil {
+		return *x.Id
+	}
+	return ""
+}
+
+func (x *GetInvitationResponse) GetEmail() string {
+	if x != nil && x.Email != nil {
+		return *x.Email
+	}
+	return ""
+}
+
 var File_invitations_v1_invitations_proto protoreflect.FileDescriptor
 
 const file_invitations_v1_invitations_proto_rawDesc = "" +
@@ -129,9 +225,18 @@ const file_invitations_v1_invitations_proto_rawDesc = "" +
 	"\x06_email\"6\n" +
 	"\x18CreateInvitationResponse\x12\x13\n" +
 	"\x02id\x18\x01 \x01(\tH\x00R\x02id\x88\x01\x01B\x05\n" +
-	"\x03_id2{\n" +
+	"\x03_id\"2\n" +
+	"\x14GetInvitationRequest\x12\x13\n" +
+	"\x02id\x18\x01 \x01(\tH\x00R\x02id\x88\x01\x01B\x05\n" +
+	"\x03_id\"X\n" +
+	"\x15GetInvitationResponse\x12\x13\n" +
+	"\x02id\x18\x01 \x01(\tH\x00R\x02id\x88\x01\x01\x12\x19\n" +
+	"\x05email\x18\x02 \x01(\tH\x01R\x05email\x88\x01\x01B\x05\n" +
+	"\x03_idB\b\n" +
+	"\x06_email2\xd9\x01\n" +
 	"\x12InvitationsService\x12e\n" +
-	"\x10CreateInvitation\x12'.invitations.v1.CreateInvitationRequest\x1a(.invitations.v1.CreateInvitationResponseB@Z>example.com/backend/examples/invitations/rpc/gen/invitationsv1b\x06proto3"
+	"\x10CreateInvitation\x12'.invitations.v1.CreateInvitationRequest\x1a(.invitations.v1.CreateInvitationResponse\x12\\\n" +
+	"\rGetInvitation\x12$.invitations.v1.GetInvitationRequest\x1a%.invitations.v1.GetInvitationResponseB@Z>example.com/backend/examples/invitations/rpc/gen/invitationsv1b\x06proto3"
 
 var (
 	file_invitations_v1_invitations_proto_rawDescOnce sync.Once
@@ -145,16 +250,20 @@ func file_invitations_v1_invitations_proto_rawDescGZIP() []byte {
 	return file_invitations_v1_invitations_proto_rawDescData
 }
 
-var file_invitations_v1_invitations_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_invitations_v1_invitations_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_invitations_v1_invitations_proto_goTypes = []any{
 	(*CreateInvitationRequest)(nil),  // 0: invitations.v1.CreateInvitationRequest
 	(*CreateInvitationResponse)(nil), // 1: invitations.v1.CreateInvitationResponse
+	(*GetInvitationRequest)(nil),     // 2: invitations.v1.GetInvitationRequest
+	(*GetInvitationResponse)(nil),    // 3: invitations.v1.GetInvitationResponse
 }
 var file_invitations_v1_invitations_proto_depIdxs = []int32{
 	0, // 0: invitations.v1.InvitationsService.CreateInvitation:input_type -> invitations.v1.CreateInvitationRequest
-	1, // 1: invitations.v1.InvitationsService.CreateInvitation:output_type -> invitations.v1.CreateInvitationResponse
-	1, // [1:2] is the sub-list for method output_type
-	0, // [0:1] is the sub-list for method input_type
+	2, // 1: invitations.v1.InvitationsService.GetInvitation:input_type -> invitations.v1.GetInvitationRequest
+	1, // 2: invitations.v1.InvitationsService.CreateInvitation:output_type -> invitations.v1.CreateInvitationResponse
+	3, // 3: invitations.v1.InvitationsService.GetInvitation:output_type -> invitations.v1.GetInvitationResponse
+	2, // [2:4] is the sub-list for method output_type
+	0, // [0:2] is the sub-list for method input_type
 	0, // [0:0] is the sub-list for extension type_name
 	0, // [0:0] is the sub-list for extension extendee
 	0, // [0:0] is the sub-list for field type_name
@@ -167,13 +276,15 @@ func file_invitations_v1_invitations_proto_init() {
 	}
 	file_invitations_v1_invitations_proto_msgTypes[0].OneofWrappers = []any{}
 	file_invitations_v1_invitations_proto_msgTypes[1].OneofWrappers = []any{}
+	file_invitations_v1_invitations_proto_msgTypes[2].OneofWrappers = []any{}
+	file_invitations_v1_invitations_proto_msgTypes[3].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_invitations_v1_invitations_proto_rawDesc), len(file_invitations_v1_invitations_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

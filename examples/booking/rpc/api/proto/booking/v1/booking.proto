@@ -6,6 +6,7 @@ option go_package = "example.com/backend/examples/booking/rpc/gen/bookingv1";
 
 service BookingService {
   rpc CreateReservation(CreateReservationRequest) returns (CreateReservationResponse);
+  rpc GetReservation(GetReservationRequest) returns (GetReservationResponse);
 }
 
 message CreateReservationRequest {
@@ -15,4 +16,13 @@ message CreateReservationRequest {
 
 message CreateReservationResponse {
   optional string id = 1;
+}
+
+message GetReservationRequest {
+  optional string id = 1;
+}
+
+message GetReservationResponse {
+  optional string id = 1;
+  optional string room = 2;
 }

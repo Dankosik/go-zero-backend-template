@@ -117,6 +117,102 @@ func (x *CreateReservationResponse) GetId() string {
 	return ""
 }
 
+type GetReservationRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            *string                `protobuf:"bytes,1,opt,name=id,proto3,oneof" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetReservationRequest) Reset() {
+	*x = GetReservationRequest{}
+	mi := &file_booking_v1_booking_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetReservationRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetReservationRequest) ProtoMessage() {}
+
+func (x *GetReservationRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_booking_v1_booking_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetReservationRequest.ProtoReflect.Descriptor instead.
+func (*GetReservationRequest) Descriptor() ([]byte, []int) {
+	return file_booking_v1_booking_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *GetReservationRequest) GetId() string {
+	if x != nil && x.Id != nil {
+		return *x.Id
+	}
+	return ""
+}
+
+type GetReservationResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            *string                `protobuf:"bytes,1,opt,name=id,proto3,oneof" json:"id,omitempty"`
+	Room          *string                `protobuf:"bytes,2,opt,name=room,proto3,oneof" json:"room,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetReservationResponse) Reset() {
+	*x = GetReservationResponse{}
+	mi := &file_booking_v1_booking_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetReservationResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetReservationResponse) ProtoMessage() {}
+
+func (x *GetReservationResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_booking_v1_booking_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetReservationResponse.ProtoReflect.Descriptor instead.
+func (*GetReservationResponse) Descriptor() ([]byte, []int) {
+	return file_booking_v1_booking_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *GetReservationResponse) GetId() string {
+	if x != nil && x.Id != nil {
+		return *x.Id
+	}
+	return ""
+}
+
+func (x *GetReservationResponse) GetRoom() string {
+	if x != nil && x.Room != nil {
+		return *x.Room
+	}
+	return ""
+}
+
 var File_booking_v1_booking_proto protoreflect.FileDescriptor
 
 const file_booking_v1_booking_proto_rawDesc = "" +
@@ -131,9 +227,18 @@ const file_booking_v1_booking_proto_rawDesc = "" +
 	"\x05_room\"7\n" +
 	"\x19CreateReservationResponse\x12\x13\n" +
 	"\x02id\x18\x01 \x01(\tH\x00R\x02id\x88\x01\x01B\x05\n" +
-	"\x03_id2r\n" +
+	"\x03_id\"3\n" +
+	"\x15GetReservationRequest\x12\x13\n" +
+	"\x02id\x18\x01 \x01(\tH\x00R\x02id\x88\x01\x01B\x05\n" +
+	"\x03_id\"V\n" +
+	"\x16GetReservationResponse\x12\x13\n" +
+	"\x02id\x18\x01 \x01(\tH\x00R\x02id\x88\x01\x01\x12\x17\n" +
+	"\x04room\x18\x02 \x01(\tH\x01R\x04room\x88\x01\x01B\x05\n" +
+	"\x03_idB\a\n" +
+	"\x05_room2\xcb\x01\n" +
 	"\x0eBookingService\x12`\n" +
-	"\x11CreateReservation\x12$.booking.v1.CreateReservationRequest\x1a%.booking.v1.CreateReservationResponseB8Z6example.com/backend/examples/booking/rpc/gen/bookingv1b\x06proto3"
+	"\x11CreateReservation\x12$.booking.v1.CreateReservationRequest\x1a%.booking.v1.CreateReservationResponse\x12W\n" +
+	"\x0eGetReservation\x12!.booking.v1.GetReservationRequest\x1a\".booking.v1.GetReservationResponseB8Z6example.com/backend/examples/booking/rpc/gen/bookingv1b\x06proto3"
 
 var (
 	file_booking_v1_booking_proto_rawDescOnce sync.Once
@@ -147,16 +252,20 @@ func file_booking_v1_booking_proto_rawDescGZIP() []byte {
 	return file_booking_v1_booking_proto_rawDescData
 }
 
-var file_booking_v1_booking_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_booking_v1_booking_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_booking_v1_booking_proto_goTypes = []any{
 	(*CreateReservationRequest)(nil),  // 0: booking.v1.CreateReservationRequest
 	(*CreateReservationResponse)(nil), // 1: booking.v1.CreateReservationResponse
+	(*GetReservationRequest)(nil),     // 2: booking.v1.GetReservationRequest
+	(*GetReservationResponse)(nil),    // 3: booking.v1.GetReservationResponse
 }
 var file_booking_v1_booking_proto_depIdxs = []int32{
 	0, // 0: booking.v1.BookingService.CreateReservation:input_type -> booking.v1.CreateReservationRequest
-	1, // 1: booking.v1.BookingService.CreateReservation:output_type -> booking.v1.CreateReservationResponse
-	1, // [1:2] is the sub-list for method output_type
-	0, // [0:1] is the sub-list for method input_type
+	2, // 1: booking.v1.BookingService.GetReservation:input_type -> booking.v1.GetReservationRequest
+	1, // 2: booking.v1.BookingService.CreateReservation:output_type -> booking.v1.CreateReservationResponse
+	3, // 3: booking.v1.BookingService.GetReservation:output_type -> booking.v1.GetReservationResponse
+	2, // [2:4] is the sub-list for method output_type
+	0, // [0:2] is the sub-list for method input_type
 	0, // [0:0] is the sub-list for extension type_name
 	0, // [0:0] is the sub-list for extension extendee
 	0, // [0:0] is the sub-list for field type_name
@@ -169,13 +278,15 @@ func file_booking_v1_booking_proto_init() {
 	}
 	file_booking_v1_booking_proto_msgTypes[0].OneofWrappers = []any{}
 	file_booking_v1_booking_proto_msgTypes[1].OneofWrappers = []any{}
+	file_booking_v1_booking_proto_msgTypes[2].OneofWrappers = []any{}
+	file_booking_v1_booking_proto_msgTypes[3].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_booking_v1_booking_proto_rawDesc), len(file_booking_v1_booking_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

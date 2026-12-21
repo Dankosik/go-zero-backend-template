@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
@@ -106,10 +108,17 @@ func serveBookingRPCChild(t *testing.T) {
 	trust := loadBookingTrust(t, os.Getenv("TEST_BKG_ISSUER"), filepath.Join(dir, "oidc-ca.pem"))
 	defer trust.Close()
 
+	maxConcurrent := 8
+	if raw := os.Getenv("TEST_BKG_MAX_CONCURRENT"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		check(t, err)
+		maxConcurrent = n
+	}
+
 	server, err := bookingrpc.NewServer(ctx, bookingrpc.ServerConfig{
 		Server: local.Server{
 			ListenOn: os.Getenv("TEST_BKG_LISTEN"), TimeoutMillis: 2500,
-			MaxBytes: 4096, MaxConcurrent: 8, ShutdownWaitMillis: 5000,
+			MaxBytes: 4096, MaxConcurrent: maxConcurrent, ShutdownWaitMillis: 5000,
 		},
 		TLS: peer.TLS{
 			CAFile:   filepath.Join(dir, "ca.pem"),
@@ -123,12 +132,14 @@ func serveBookingRPCChild(t *testing.T) {
 				Methods: map[string]delegation.Grant{
 					health.Health_Check_FullMethodName:                        delegation.ServiceOnly,
 					bookingv1.BookingService_CreateReservation_FullMethodName: delegation.RequiresUser,
+					bookingv1.BookingService_GetReservation_FullMethodName:    delegation.RequiresUser,
 				},
 			},
 			"other.test": {
 				ClientID: "other-portal",
 				Methods: map[string]delegation.Grant{
 					bookingv1.BookingService_CreateReservation_FullMethodName: delegation.RequiresUser,
+					bookingv1.BookingService_GetReservation_FullMethodName:    delegation.RequiresUser,
 				},
 			},
 			"probe.test": {
@@ -299,9 +310,9 @@ func TestBookingDelegation(t *testing.T) {
 		return conn
 	}
 
-	post := func(token, key, room string) (int, http.Header, []byte) {
+	postTo := func(addr, token, key, room string) (int, http.Header, []byte) {
 		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+portalAddr+reservations, strings.NewReader(`{"room":"`+room+`"}`))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+reservations, strings.NewReader(`{"room":"`+room+`"}`))
 		check(t, err)
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
@@ -312,6 +323,24 @@ func TestBookingDelegation(t *testing.T) {
 		raw, err := io.ReadAll(resp.Body)
 		check(t, err)
 		return resp.StatusCode, resp.Header, raw
+	}
+	post := func(token, key, room string) (int, http.Header, []byte) {
+		return postTo(portalAddr, token, key, room)
+	}
+	getFrom := func(addr, token, path string) (int, http.Header, []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+path, nil)
+		check(t, err)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := httpsClient.Do(req)
+		check(t, err)
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		check(t, err)
+		return resp.StatusCode, resp.Header, raw
+	}
+	get := func(token, path string) (int, http.Header, []byte) {
+		return getFrom(portalAddr, token, path)
 	}
 
 	checkProblem := func(st int, h http.Header, body []byte, wantStatus int, wantCode string, hidden ...string) {
@@ -332,6 +361,7 @@ func TestBookingDelegation(t *testing.T) {
 	}
 
 	empToken := provider.Access(t, "employee", "sess-b1", "booking-portal")
+	managerToken := provider.SignAccess(t, map[string]any{"sub": "manager", "sid": "sess-m1", "aud": "booking-portal", "scope": "booking.read"})
 	readOnlyToken := provider.SignAccess(t, map[string]any{"sub": "employee", "sid": "sess-ro", "aud": "booking-portal", "scope": "booking.read"})
 	visitorToken := provider.Access(t, "visitor", "sess-v1", "booking-portal")
 	inactiveToken := provider.Access(t, "inactive", "sess-i1", "booking-portal")
@@ -397,10 +427,22 @@ func TestBookingDelegation(t *testing.T) {
 		}
 		var created struct{ ID uuid.UUID }
 		check(t, json.Unmarshal(body, &created))
-		if created.ID == uuid.Nil || h.Get("Location") != reservations+"/"+created.ID.String() {
-			t.Fatalf("unexpected created response: %+v loc=%q", created, h.Get("Location"))
+		location := h.Get("Location")
+		if created.ID == uuid.Nil || location != reservations+"/"+created.ID.String() {
+			t.Fatalf("unexpected created response: %+v loc=%q", created, location)
 		}
 		resID := created.ID.String()
+
+		for _, tok := range []string{empToken, readOnlyToken, managerToken} {
+			st, h, body = get(tok, location)
+			var got struct{ ID, Room string }
+			if st != http.StatusOK || h.Get("Cache-Control") != "no-store" ||
+				json.Unmarshal(body, &got) != nil || got.ID != resID || got.Room != "R1" {
+				t.Fatalf("GET Location HTTP %d %s", st, string(body))
+			}
+		}
+		st, h, body = get(visitorToken, location)
+		checkProblem(st, h, body, http.StatusNotFound, "not_found", resID, "R1")
 
 		st, h, body = post(empToken, uuid.NewString(), "R1")
 		checkProblem(st, h, body, http.StatusConflict, "conflict", resID, "R1")
@@ -417,10 +459,16 @@ func TestBookingDelegation(t *testing.T) {
 			st, h, body = post(empToken, requestKey, room)
 			checkProblem(st, h, body, http.StatusForbidden, "forbidden", resID, "R1")
 		}
+		st, h, body = get(empToken, location)
+		checkProblem(st, h, body, http.StatusNotFound, "not_found", resID, "R1")
 
 		_, err = owner.Exec(ctx, `UPDATE office_staff SET rooms = '{R1,R2}'
 			WHERE customer_id = (SELECT account_id FROM customers WHERE subject = 'employee')`)
 		check(t, err)
+		st, h, body = get(empToken, location)
+		if st != http.StatusOK || h.Get("Cache-Control") != "no-store" {
+			t.Fatalf("GET after room restore HTTP %d: %s", st, string(body))
+		}
 		_, err = owner.Exec(ctx, "REVOKE INSERT ON reservations FROM "+role)
 		check(t, err)
 
@@ -431,6 +479,20 @@ func TestBookingDelegation(t *testing.T) {
 		}
 		st, h, body = post(empToken, requestKey, "R2")
 		checkProblem(st, h, body, http.StatusUnprocessableEntity, "idempotency_payload_mismatch", resID, "R1")
+
+		_, err = owner.Exec(ctx, "GRANT INSERT ON reservations TO "+role)
+		check(t, err)
+		_, err = owner.Exec(ctx, `CREATE FUNCTION fail_bkg_57014() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			RAISE EXCEPTION 'canceling statement due to statement timeout' USING ERRCODE = '57014';
+		END $$;
+		CREATE TRIGGER trg_fail_bkg_57014 BEFORE INSERT ON reservations
+		FOR EACH ROW EXECUTE FUNCTION fail_bkg_57014()`)
+		check(t, err)
+		st, h, body = post(empToken, uuid.NewString(), "R2")
+		checkProblem(st, h, body, http.StatusGatewayTimeout, "timeout", resID, "R1")
+		_, err = owner.Exec(ctx, `DROP TRIGGER trg_fail_bkg_57014 ON reservations; DROP FUNCTION fail_bkg_57014()`)
+		check(t, err)
 
 		var count int
 		check(t, owner.QueryRow(ctx, "SELECT count(*) FROM reservations").Scan(&count))
@@ -459,5 +521,87 @@ func TestBookingDelegation(t *testing.T) {
 		if !strings.Contains(rpcLogs, `"caller_kind":"delegated"`) || !strings.Contains(rpcLogs, `"access_reason":"resource_denied"`) {
 			t.Fatalf("missing expected access reasons in booking RPC logs:\n%s", rpcLogs)
 		}
+	})
+
+	t.Run("OverloadConfirmedUncommitted", func(t *testing.T) {
+		rpcBusyAddr := bookingFreeAddr(t)
+		rpcBusy := startChild(
+			"TEST_BKG_ROLE=booking",
+			"TEST_BKG_LISTEN="+rpcBusyAddr,
+			"TEST_BKG_DIR="+dir,
+			"TEST_BKG_DSN="+os.Getenv("P15_DATABASE_URL"),
+			"TEST_BKG_SCHEMA="+schema,
+			"TEST_BKG_DB_ROLE="+role,
+			"TEST_BKG_ISSUER="+provider.Issuer,
+			"TEST_BKG_MAX_CONCURRENT=1",
+		)
+		portalBusyAddr := bookingFreeAddr(t)
+		portalBusy := startChild(
+			"TEST_BKG_ROLE=portal",
+			"TEST_BKG_LISTEN="+portalBusyAddr,
+			"TEST_BKG_TARGET="+rpcBusyAddr,
+			"TEST_BKG_DIR="+dir,
+			"TEST_BKG_ISSUER="+provider.Issuer,
+		)
+		busyReady := false
+		for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+			resp, err := httpsClient.Get("https://" + portalBusyAddr + "/readyz")
+			if err == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					busyReady = true
+					break
+				}
+			}
+		}
+		if !busyReady {
+			t.Fatal("busy booking portal did not become ready")
+		}
+
+		tx, err := owner.Begin(ctx)
+		check(t, err)
+		defer func() { _ = postgres.Rollback(ctx, tx) }()
+		_, err = tx.Exec(ctx, `SELECT FROM office_staff
+			WHERE customer_id = (SELECT account_id FROM customers WHERE subject = 'employee') FOR UPDATE`)
+		check(t, err)
+
+		firstDone := make(chan struct{})
+		var firstSt int
+		var firstH http.Header
+		var firstBody []byte
+		go func() {
+			defer close(firstDone)
+			firstSt, firstH, firstBody = postTo(portalBusyAddr, empToken, uuid.NewString(), "R2")
+		}()
+		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			var waiting bool
+			check(t, tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_locks
+				WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))`).Scan(&waiting))
+			if waiting {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("first booking request did not reach the staff lock")
+			}
+		}
+
+		st, h, body := postTo(portalBusyAddr, empToken, uuid.NewString(), "R2")
+		checkProblem(st, h, body, http.StatusServiceUnavailable, "dependency_unavailable")
+
+		check(t, tx.Commit(ctx))
+		<-firstDone
+		if firstSt != http.StatusCreated || firstH.Get("Location") == "" {
+			t.Fatalf("held booking request HTTP %d %s", firstSt, string(firstBody))
+		}
+		st, h, body = getFrom(portalBusyAddr, empToken, firstH.Get("Location"))
+		var got struct{ ID, Room string }
+		if st != http.StatusOK || h.Get("Cache-Control") != "no-store" || json.Unmarshal(body, &got) != nil || got.Room != "R2" {
+			t.Fatalf("GET R2 Location HTTP %d %s", st, string(body))
+		}
+		st, h, body = postTo(portalBusyAddr, empToken, uuid.NewString(), "R2")
+		checkProblem(st, h, body, http.StatusConflict, "conflict")
+
+		rpcBusy.stop(t)
+		portalBusy.stop(t)
 	})
 }

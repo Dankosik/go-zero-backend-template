@@ -123,12 +123,14 @@ func serveKCBookingRPC(t *testing.T) {
 				Methods: map[string]delegation.Grant{
 					health.Health_Check_FullMethodName:                        delegation.ServiceOnly,
 					bookingv1.BookingService_CreateReservation_FullMethodName: delegation.RequiresUser,
+					bookingv1.BookingService_GetReservation_FullMethodName:    delegation.RequiresUser,
 				},
 			},
 			"other.test": {
 				ClientID: "other-portal",
 				Methods: map[string]delegation.Grant{
 					bookingv1.BookingService_CreateReservation_FullMethodName: delegation.RequiresUser,
+					bookingv1.BookingService_GetReservation_FullMethodName:    delegation.RequiresUser,
 				},
 			},
 			"probe.test": {
@@ -453,6 +455,19 @@ func TestKeycloakDelegation(t *testing.T) {
 		}
 	}
 
+	get := func(tok, path string) (int, http.Header, []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+portalAddr+path, nil)
+		check(t, err)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := httpsClient.Do(req)
+		check(t, err)
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		check(t, err)
+		return resp.StatusCode, resp.Header, raw
+	}
+
 	fullTok := userLogin("booking.read booking.write")
 	readTok := userLogin("booking.read")
 
@@ -463,10 +478,20 @@ func TestKeycloakDelegation(t *testing.T) {
 	}
 	var created struct{ ID uuid.UUID }
 	check(t, json.Unmarshal(body, &created))
-	if created.ID == uuid.Nil || h.Get("Location") != "/v1/reservations/"+created.ID.String() {
-		t.Fatalf("unexpected created response: %+v loc=%q", created, h.Get("Location"))
+	location := h.Get("Location")
+	if created.ID == uuid.Nil || location != "/v1/reservations/"+created.ID.String() {
+		t.Fatalf("unexpected created response: %+v loc=%q", created, location)
 	}
 	resID := created.ID.String()
+
+	for _, tok := range []string{fullTok, readTok} {
+		st, h, body = get(tok, location)
+		var got struct{ ID, Room string }
+		if st != http.StatusOK || h.Get("Cache-Control") != "no-store" ||
+			json.Unmarshal(body, &got) != nil || got.ID != resID || got.Room != "R1" {
+			t.Fatalf("Keycloak GET Location HTTP %d %s", st, string(body))
+		}
+	}
 
 	st, h, body = post(fullTok, uuid.NewString(), "R1")
 	checkProblem(st, h, body, http.StatusConflict, "conflict")
@@ -582,8 +607,14 @@ func TestKeycloakDelegation(t *testing.T) {
 		st, h, body = post(fullTok, key1, room)
 		checkProblem(st, h, body, http.StatusForbidden, "forbidden")
 	}
+	st, h, body = get(fullTok, location)
+	checkProblem(st, h, body, http.StatusNotFound, "not_found")
 	_, err = pool.Exec(ctx, "UPDATE office_staff SET rooms = '{R1,R2}' WHERE customer_id = $1", accountID)
 	check(t, err)
+	st, h, body = get(fullTok, location)
+	if st != http.StatusOK || h.Get("Cache-Control") != "no-store" {
+		t.Fatalf("Keycloak GET after restore HTTP %d: %s", st, string(body))
+	}
 	st, h, body = post(fullTok, key1, "R1")
 	var replayed struct{ ID string }
 	if st != http.StatusCreated || json.Unmarshal(body, &replayed) != nil || replayed.ID != resID || h.Get("Location") != "/v1/reservations/"+resID {
@@ -597,6 +628,11 @@ func TestKeycloakDelegation(t *testing.T) {
 	checkProblem(st, h, body, http.StatusUnauthorized, "unauthorized")
 	if h.Get("WWW-Authenticate") != "Bearer" {
 		t.Fatalf("missing Bearer challenge after Keycloak logout: %q", h.Get("WWW-Authenticate"))
+	}
+	st, h, body = get(fullTok, location)
+	checkProblem(st, h, body, http.StatusUnauthorized, "unauthorized")
+	if h.Get("WWW-Authenticate") != "Bearer" {
+		t.Fatalf("missing Bearer challenge on GET after Keycloak logout: %q", h.Get("WWW-Authenticate"))
 	}
 
 	freshTok := userLogin("booking.read booking.write")

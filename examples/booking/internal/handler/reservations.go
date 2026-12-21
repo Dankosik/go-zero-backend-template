@@ -38,9 +38,7 @@ func employee(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (sv
 	return member, true
 }
 
-const visible = `FROM reservations r JOIN office_staff m USING (office)
-	WHERE m.customer_id = $1 AND m.office = $2 AND
-	((r.customer_id = $1 AND r.room = ANY(m.rooms)) OR r.room = ANY(m.manages))`
+const visible = svc.VisibleReservationSQL
 
 func GetReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 	bind := web.Bind[types.GetReservationRequest]()
@@ -55,9 +53,7 @@ func GetReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
-		result := types.Reservation{ID: req.ID}
-		err = s.Pool.QueryRow(r.Context(), "SELECT r.room "+visible+" AND r.reservation_id = $3",
-			member.ID, member.Office, id).Scan(&result.Room)
+		room, err := svc.GetReservation(r.Context(), s.Pool, member, id)
 		if errors.Is(err, pgx.ErrNoRows) {
 			web.Problem(w, http.StatusNotFound)
 			return
@@ -66,7 +62,7 @@ func GetReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 			problem(w, r, err)
 			return
 		}
-		web.JSON(w, http.StatusOK, result, "")
+		web.JSON(w, http.StatusOK, types.Reservation{ID: req.ID, Room: room}, "")
 	}
 }
 

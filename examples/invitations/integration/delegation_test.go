@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -125,10 +126,17 @@ func serveInvitationsRPCChild(t *testing.T) {
 		}
 	}
 
+	maxConcurrent := 8
+	if raw := os.Getenv("TEST_DELEG_MAX_CONCURRENT"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		check(t, err)
+		maxConcurrent = n
+	}
+
 	server, err := invitationsrpc.NewServer(ctx, invitationsrpc.ServerConfig{
 		Server: local.Server{
 			ListenOn: os.Getenv("TEST_DELEG_LISTEN"), TimeoutMillis: 2500,
-			MaxBytes: 4096, MaxConcurrent: 8, ShutdownWaitMillis: 5000,
+			MaxBytes: 4096, MaxConcurrent: maxConcurrent, ShutdownWaitMillis: 5000,
 		},
 		TLS: peer.TLS{
 			CAFile:   filepath.Join(dir, "ca.pem"),
@@ -143,12 +151,14 @@ func serveInvitationsRPCChild(t *testing.T) {
 				Methods: map[string]delegation.Grant{
 					health.Health_Check_FullMethodName:                               delegation.ServiceOnly,
 					invitationsv1.InvitationsService_CreateInvitation_FullMethodName: delegation.RequiresUser,
+					invitationsv1.InvitationsService_GetInvitation_FullMethodName:    delegation.RequiresUser,
 				},
 			},
 			"other.test": {
 				ClientID: "other-api",
 				Methods: map[string]delegation.Grant{
 					invitationsv1.InvitationsService_CreateInvitation_FullMethodName: delegation.RequiresUser,
+					invitationsv1.InvitationsService_GetInvitation_FullMethodName:    delegation.RequiresUser,
 				},
 			},
 			"probe.test": {
@@ -330,6 +340,19 @@ func TestInvitationsDelegation(t *testing.T) {
 		return resp.StatusCode, resp.Header, raw
 	}
 
+	portalGet := func(addr, token, path string) (int, http.Header, []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+addr+path, nil)
+		check(t, err)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := httpsClient.Do(req)
+		check(t, err)
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		check(t, err)
+		return resp.StatusCode, resp.Header, raw
+	}
+
 	checkProblem := func(status int, h http.Header, body []byte, wantStatus int, wantCode string, hidden ...string) {
 		t.Helper()
 		var p struct {
@@ -414,18 +437,115 @@ func TestInvitationsDelegation(t *testing.T) {
 
 	var firstID string
 	k1 := `"` + uuid.NewString() + `"`
-	t.Run("S03a_AllowedDelegatedCreate", func(t *testing.T) {
+	readOnlyToken := site.issuer.SignAccess(t, map[string]any{
+		"sub": "admin", "sid": "sess-ro", "aud": "portal-api", "scope": "invitations.get",
+	})
+	t.Run("S03a_AllowedDelegatedCreateAndReadLocation", func(t *testing.T) {
 		st, h, body := portalPost(portal1Addr, userToken, k1, payload)
 		if st != http.StatusCreated || h.Get("Cache-Control") != "no-store" {
 			t.Fatalf("S03a HTTP %d: %s", st, string(body))
 		}
 		var created types.Created
 		check(t, json.Unmarshal(body, &created))
-		if created.ID == "" || h.Get("Location") != collection+"/"+created.ID {
-			t.Fatalf("unexpected created response: %+v loc=%q", created, h.Get("Location"))
+		location := h.Get("Location")
+		if created.ID == "" || location != collection+"/"+created.ID {
+			t.Fatalf("unexpected created response: %+v loc=%q", created, location)
 		}
 		firstID = created.ID
 		site.count(t, 1)
+
+		for _, tok := range []string{userToken, readOnlyToken} {
+			st, h, body = portalGet(portal1Addr, tok, location)
+			var got types.Invitation
+			if st != http.StatusOK || h.Get("Cache-Control") != "no-store" ||
+				json.Unmarshal(body, &got) != nil || got.ID != firstID || got.Email != email {
+				t.Fatalf("GET Location HTTP %d %s", st, string(body))
+			}
+		}
+
+		site.exec(t, "UPDATE app.team_members SET can_invite=false")
+		st, h, body = portalPost(portal1Addr, userToken, `"`+uuid.NewString()+`"`, payload)
+		checkProblem(st, h, body, http.StatusForbidden, "forbidden", firstID, email)
+		st, h, body = portalGet(portal1Addr, userToken, location)
+		if st != http.StatusOK || h.Get("Cache-Control") != "no-store" {
+			t.Fatalf("GET after revoking can_invite only returned HTTP %d: %s", st, string(body))
+		}
+		site.exec(t, "UPDATE app.team_members SET can_invite=true")
+
+		site.exec(t, "UPDATE app.invitations SET access_revoked=true WHERE id=$1", firstID)
+		st, h, body = portalGet(portal1Addr, userToken, location)
+		checkProblem(st, h, body, http.StatusNotFound, "not_found", firstID, email)
+		site.exec(t, "UPDATE app.invitations SET access_revoked=false WHERE id=$1", firstID)
+
+		site.exec(t, "UPDATE app.team_members SET active=false")
+		st, h, body = portalGet(portal1Addr, userToken, location)
+		checkProblem(st, h, body, http.StatusForbidden, "forbidden", firstID, email)
+		portalDeleg := site.issuer.SignAccess(t, map[string]any{
+			"sub": "admin", "sid": "sess-1", "aud": "invitations-rpc",
+			"client_id": "portal-api", "azp": "portal-api", "scope": "invitations.get invitations.create",
+		})
+		directClient := invitationsv1.NewInvitationsServiceClient(dialRPC(rpc1Addr, "portal.test"))
+		delegCtx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+portalDeleg))
+		if _, err := directClient.CreateInvitation(delegCtx, &invitationsv1.CreateInvitationRequest{IdempotencyKey: new("bad"), Email: new("bad")}); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("owner CreateInvitation for inactive member with bad input returned %v, want PermissionDenied", err)
+		}
+		if _, err := directClient.GetInvitation(delegCtx, &invitationsv1.GetInvitationRequest{Id: new("bad")}); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("owner GetInvitation for inactive member with bad ID returned %v, want PermissionDenied", err)
+		}
+		beforeExchanges := site.issuer.TokenExchanges()
+		st, h, body = portalPost(portal1Addr, userToken, "bad", "{")
+		checkProblem(st, h, body, http.StatusBadRequest, "invalid_request", firstID, email)
+		if site.issuer.TokenExchanges() != beforeExchanges {
+			t.Fatal("portal bad-key syntax check unexpectedly contacted token exchange")
+		}
+		site.exec(t, "UPDATE app.team_members SET active=true")
+		st, h, body = portalGet(portal1Addr, userToken, location)
+		if st != http.StatusOK || h.Get("Cache-Control") != "no-store" {
+			t.Fatalf("GET after restore returned HTTP %d: %s", st, string(body))
+		}
+	})
+
+	t.Run("S03e_WriteBudgetAndPreCommitTimeout", func(t *testing.T) {
+		for _, timeout := range []int64{500, svc.WriteReserve.Milliseconds()} {
+			if _, err := invitationsrpc.NewServer(t.Context(), invitationsrpc.ServerConfig{
+				Server: local.Server{
+					ListenOn: freeAddress(t), TimeoutMillis: timeout,
+					MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 5000,
+				},
+				TLS: peer.TLS{
+					CAFile: filepath.Join(dir, "ca.pem"), CertFile: filepath.Join(dir, "server.pem"), KeyFile: filepath.Join(dir, "server.key"),
+				},
+				TeamID: site.team, Audience: "invitations-rpc",
+				Peers: map[string]delegation.PeerPolicy{
+					"probe.test": {Methods: map[string]delegation.Grant{health.Health_Check_FullMethodName: delegation.ServiceOnly}},
+				},
+			}, nil, svc.Invitations{DB: site.Admin}); err == nil {
+				t.Fatalf("NewServer accepted TimeoutMillis=%d <= WriteReserve=%d", timeout, svc.WriteReserve.Milliseconds())
+			}
+		}
+
+		site.exec(t, `CREATE FUNCTION app.fail_57014() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			RAISE EXCEPTION 'canceling statement due to statement timeout' USING ERRCODE = '57014';
+		END $$;
+		CREATE TRIGGER trg_fail_57014 BEFORE INSERT ON app.invitations
+		FOR EACH ROW EXECUTE FUNCTION app.fail_57014()`)
+		k57014 := `"` + uuid.NewString() + `"`
+		st, h, body := portalPost(portal1Addr, userToken, k57014, payload)
+		checkProblem(st, h, body, http.StatusGatewayTimeout, "timeout", firstID, email)
+		site.count(t, 1)
+
+		site.exec(t, `DROP TRIGGER trg_fail_57014 ON app.invitations; DROP FUNCTION app.fail_57014()`)
+		st, h, body = portalPost(portal1Addr, userToken, k57014, payload)
+		var created types.Created
+		if st != http.StatusCreated || json.Unmarshal(body, &created) != nil || created.ID == "" || h.Get("Location") != collection+"/"+created.ID {
+			t.Fatalf("retry after 57014 HTTP %d %s", st, string(body))
+		}
+		site.count(t, 2)
+		st, h, body = portalGet(portal1Addr, userToken, h.Get("Location"))
+		if st != http.StatusOK || h.Get("Cache-Control") != "no-store" {
+			t.Fatalf("GET after 57014 recovery HTTP %d: %s", st, string(body))
+		}
 	})
 
 	k2 := `"` + uuid.NewString() + `"`
@@ -441,10 +561,12 @@ func TestInvitationsDelegation(t *testing.T) {
 			st, h, body = portalPost(portal1Addr, userToken, k2, payload)
 		}()
 		gate.Wait(t)
-		site.count(t, 2)
+		site.count(t, 3)
 		gate.Drop()
 		<-done
-		check(t, site.Admin.QueryRow(t.Context(), "SELECT id FROM app.invitations WHERE id<>$1", firstID).Scan(&committedID))
+		check(t, site.Admin.QueryRow(t.Context(), `SELECT response->>'id' FROM app.request_receipt
+			WHERE tenant_id=$1 AND principal_id=$2 AND idempotency_key=$3`,
+			site.team, site.account, strings.Trim(k2, `"`)).Scan(&committedID))
 		checkProblem(st, h, body, http.StatusInternalServerError, "outcome_unknown", committedID, email)
 
 		inv1Logs := inv1.stop(t)
@@ -504,9 +626,14 @@ func TestInvitationsDelegation(t *testing.T) {
 		if st != http.StatusCreated || json.Unmarshal(body, &recovered) != nil || recovered.ID != committedID || h.Get("Location") != collection+"/"+committedID {
 			t.Fatalf("replica recovery returned HTTP %d %s (loc=%q), want %s", st, string(body), h.Get("Location"), committedID)
 		}
+		st, h, body = portalGet(portal2Addr, renewedToken, h.Get("Location"))
+		var gotRecovered types.Invitation
+		if st != http.StatusOK || json.Unmarshal(body, &gotRecovered) != nil || gotRecovered.ID != committedID || gotRecovered.Email != email {
+			t.Fatalf("replica GET Location HTTP %d %s", st, string(body))
+		}
 		st, h, body = portalPost(portal2Addr, renewedToken, k2, changed)
 		checkProblem(st, h, body, http.StatusUnprocessableEntity, "idempotency_payload_mismatch", committedID, email)
-		site.count(t, 2)
+		site.count(t, 3)
 
 		site.exec(t, "REVOKE SELECT (active) ON app.team_members FROM invitations_app")
 		st, h, body = portalPost(portal2Addr, renewedToken, k2, payload)
@@ -534,5 +661,66 @@ func TestInvitationsDelegation(t *testing.T) {
 		if !strings.Contains(inv2Logs, `"caller_kind":"delegated"`) || !strings.Contains(inv2Logs, `"access_reason":"replay_denied"`) || !strings.Contains(inv2Logs, `"access_reason":"action_denied"`) || !strings.Contains(inv2Logs, `"access_reason":"resource_denied"`) {
 			t.Fatalf("missing expected access reasons in inv2 logs:\n%s", inv2Logs)
 		}
+	})
+
+	t.Run("S03f_OverloadConfirmedUncommitted", func(t *testing.T) {
+		rpcBusyAddr := freeAddress(t)
+		invBusy := startChild(
+			"TEST_DELEG_ROLE=invitations",
+			"TEST_DELEG_LISTEN="+rpcBusyAddr,
+			"TEST_DELEG_DIR="+dir,
+			"TEST_DELEG_DB="+db2,
+			"TEST_DELEG_ISSUER="+site.issuer.Issuer,
+			"TEST_DELEG_TEAM="+site.team,
+			"TEST_DELEG_MAX_CONCURRENT=1",
+		)
+		portalBusyAddr := freeAddress(t)
+		portalBusy := startChild(
+			"TEST_DELEG_ROLE=portal",
+			"TEST_DELEG_LISTEN="+portalBusyAddr,
+			"TEST_DELEG_TARGET="+rpcBusyAddr,
+			"TEST_DELEG_DIR="+dir,
+			"TEST_DELEG_ISSUER="+site.issuer.Issuer,
+		)
+		waitPortal(portalBusyAddr)
+
+		busyToken := site.issuer.Access(t, "admin", "sess-3", "portal-api")
+		tx, err := site.Admin.Begin(t.Context())
+		check(t, err)
+		defer func() { _ = postgres.Rollback(t.Context(), tx) }()
+		_, err = tx.Exec(t.Context(), "SELECT FROM app.team_members WHERE team_id=$1 AND account_id=$2 FOR UPDATE", site.team, site.account)
+		check(t, err)
+
+		firstDone := make(chan struct{})
+		var firstSt int
+		var firstH http.Header
+		var firstBody []byte
+		go func() {
+			defer close(firstDone)
+			firstSt, firstH, firstBody = portalPost(portalBusyAddr, busyToken, `"`+uuid.NewString()+`"`, payload)
+		}()
+		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			var waiting bool
+			check(t, tx.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_locks
+				WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))`).Scan(&waiting))
+			if waiting {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("first request did not reach the membership lock")
+			}
+		}
+
+		st, h, body := portalPost(portalBusyAddr, busyToken, `"`+uuid.NewString()+`"`, payload)
+		checkProblem(st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", email)
+
+		check(t, tx.Commit(t.Context()))
+		<-firstDone
+		if firstSt != http.StatusCreated || firstH.Get("Location") == "" {
+			t.Fatalf("held first request HTTP %d %s", firstSt, string(firstBody))
+		}
+		site.count(t, 4)
+		invBusy.stop(t)
+		portalBusy.stop(t)
 	})
 }

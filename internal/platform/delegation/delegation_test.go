@@ -520,3 +520,85 @@ func TestWriteExchangeProblem(t *testing.T) {
 		}
 	})
 }
+
+func TestWriteRPCProblems(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	liveCreds := delegation.Credentials{Access: identity.Access{ExpiresAt: now.Add(time.Minute)}}
+	expiredCreds := delegation.Credentials{Access: identity.Access{ExpiresAt: now.Add(-time.Second)}}
+	uncommitted := metadata.Pairs("write-outcome", "uncommitted")
+
+	for _, tc := range []struct {
+		name     string
+		creds    delegation.Credentials
+		trailer  metadata.MD
+		err      error
+		wantHTTP int
+		wantCode string
+	}{
+		{"invalid_arg", liveCreds, nil, status.Error(codes.InvalidArgument, "InvalidArgument"), 400, "invalid_request"},
+		{"denied", liveCreds, nil, status.Error(codes.PermissionDenied, "PermissionDenied"), 403, "forbidden"},
+		{"mismatch", liveCreds, nil, status.Error(codes.FailedPrecondition, "FailedPrecondition"), 422, "idempotency_payload_mismatch"},
+		{"unauth_live", liveCreds, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 503, "dependency_unavailable"},
+		{"unauth_expired", expiredCreds, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 401, "unauthorized"},
+		{"unavail_uncommitted", liveCreds, uncommitted, status.Error(codes.Unavailable, "Unavailable"), 503, "dependency_unavailable"},
+		{"unavail_unknown", liveCreds, nil, status.Error(codes.Unavailable, "Unavailable"), 500, "outcome_unknown"},
+		{"exhausted_uncommitted", liveCreds, uncommitted, status.Error(codes.ResourceExhausted, "ResourceExhausted"), 503, "dependency_unavailable"},
+		{"exhausted_unknown", liveCreds, nil, status.Error(codes.ResourceExhausted, "ResourceExhausted"), 500, "outcome_unknown"},
+		{"deadline_uncommitted", liveCreds, uncommitted, status.Error(codes.DeadlineExceeded, "DeadlineExceeded"), 504, "timeout"},
+		{"deadline_unknown", liveCreds, nil, status.Error(codes.DeadlineExceeded, "DeadlineExceeded"), 500, "outcome_unknown"},
+		{"canceled_live", liveCreds, nil, status.Error(codes.Canceled, "Canceled"), 500, "outcome_unknown"},
+		{"internal", liveCreds, nil, status.Error(codes.Internal, "Internal"), 500, "outcome_unknown"},
+	} {
+		t.Run("write/"+tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/op", nil)
+			delegation.WriteRPCWriteProblem(w, r, tc.creds, tc.trailer, func() time.Time { return now }, tc.err)
+			var p struct {
+				Status int
+				Code   string
+			}
+			if w.Code != tc.wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != tc.wantCode {
+				t.Fatalf("%s: got %d %s, want %d %s", tc.name, w.Code, p.Code, tc.wantHTTP, tc.wantCode)
+			}
+			if tc.wantHTTP == 401 && w.Header().Get("WWW-Authenticate") != "Bearer" {
+				t.Fatalf("%s: missing Bearer challenge", tc.name)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name     string
+		creds    delegation.Credentials
+		trailer  metadata.MD
+		err      error
+		wantHTTP int
+		wantCode string
+	}{
+		{"invalid_arg", liveCreds, nil, status.Error(codes.InvalidArgument, "InvalidArgument"), 400, "invalid_request"},
+		{"denied", liveCreds, nil, status.Error(codes.PermissionDenied, "PermissionDenied"), 403, "forbidden"},
+		{"not_found", liveCreds, nil, status.Error(codes.NotFound, "NotFound"), 404, "not_found"},
+		{"unauth_live", liveCreds, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 503, "dependency_unavailable"},
+		{"unauth_expired", expiredCreds, nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 401, "unauthorized"},
+		{"unavailable", liveCreds, nil, status.Error(codes.Unavailable, "Unavailable"), 503, "dependency_unavailable"},
+		{"exhausted_uncommitted", liveCreds, uncommitted, status.Error(codes.ResourceExhausted, "ResourceExhausted"), 503, "dependency_unavailable"},
+		{"exhausted_oversize", liveCreds, nil, status.Error(codes.ResourceExhausted, "ResourceExhausted"), 502, "invalid_reply"},
+		{"deadline", liveCreds, nil, status.Error(codes.DeadlineExceeded, "DeadlineExceeded"), 504, "timeout"},
+		{"canceled_live", liveCreds, nil, status.Error(codes.Canceled, "Canceled"), 500, "internal"},
+	} {
+		t.Run("read/"+tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/op/1", nil)
+			delegation.WriteRPCReadProblem(w, r, tc.creds, tc.trailer, func() time.Time { return now }, tc.err)
+			var p struct {
+				Status int
+				Code   string
+			}
+			if w.Code != tc.wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != tc.wantCode {
+				t.Fatalf("%s: got %d %s, want %d %s", tc.name, w.Code, p.Code, tc.wantHTTP, tc.wantCode)
+			}
+			if tc.wantHTTP == 401 && w.Header().Get("WWW-Authenticate") != "Bearer" {
+				t.Fatalf("%s: missing Bearer challenge", tc.name)
+			}
+		})
+	}
+}

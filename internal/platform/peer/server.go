@@ -138,6 +138,7 @@ func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}, all
 		default:
 		}
 		if !slots.TryBorrow() {
+			_ = grpc.SetTrailer(ctx, metadata.Pairs("write-outcome", "uncommitted"))
 			return nil, status.Error(codes.ResourceExhausted, "busy")
 		}
 		defer func() { _ = slots.Return() }()

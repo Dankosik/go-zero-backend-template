@@ -18,9 +18,7 @@ import (
 
 	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 )
 
 const maxPortalBytes = 4096
@@ -51,11 +49,18 @@ func MountPortal(ctx context.Context, cfg PortalConfig, trust *identity.Trust, e
 		return nil, err
 	}
 	limit := min(cfg.Server.MaxBytes, maxPortalBytes)
-	server.Routes.AddRoutes([]rest.Route{{
-		Method:  http.MethodPost,
-		Path:    "/v1/invitations",
-		Handler: createPortalHandler(limit, cfg.TargetName, cfg.Now, exchanger, client),
-	}})
+	server.Routes.AddRoutes([]rest.Route{
+		{
+			Method:  http.MethodPost,
+			Path:    "/v1/invitations",
+			Handler: createPortalHandler(limit, cfg.TargetName, cfg.Now, exchanger, client),
+		},
+		{
+			Method:  http.MethodGet,
+			Path:    "/v1/invitations/:id",
+			Handler: getPortalHandler(cfg.TargetName, cfg.Now, exchanger, client),
+		},
+	})
 	return server, nil
 }
 
@@ -100,7 +105,7 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 			Email:          new(*req.Email),
 		}, grpc.PerRPCCredentials(creds), grpc.Trailer(&trailer))
 		if err != nil {
-			writeRPCWriteProblem(w, r, creds, trailer, now, err)
+			delegation.WriteRPCWriteProblem(w, r, creds, trailer, now, err)
 			return
 		}
 		if !validUUID(reply.GetId()) {
@@ -112,35 +117,50 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 	}
 }
 
-func writeRPCWriteProblem(w http.ResponseWriter, r *http.Request, creds delegation.Credentials, trailer metadata.MD, now func() time.Time, err error) {
-	switch status.Code(err) {
-	case codes.InvalidArgument:
-		web.Problem(w, http.StatusBadRequest)
-	case codes.PermissionDenied:
-		web.ObserveAccess(w, "user", "action_denied")
-		web.Problem(w, http.StatusForbidden)
-	case codes.FailedPrecondition:
+func getPortalHandler(target string, now func() time.Time, exchanger *delegation.Exchanger, client invitationsv1.InvitationsServiceClient) http.HandlerFunc {
+	bind := web.Bind[types.GetInvitationRequest]()
+	return func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := identity.Caller(r.Context())
+		if !ok {
+			web.ObserveAccess(w, "unknown", "missing_caller")
+			web.Problem(w, http.StatusInternalServerError)
+			return
+		}
+		if !caller.HasScope(string(svc.GetInvitation)) {
+			web.ObserveAccess(w, "user", "action_denied")
+			web.Problem(w, http.StatusForbidden)
+			return
+		}
+		var req types.GetInvitationRequest
+		if !bind(w, r, 0, &req) {
+			return
+		}
+		if !validUUID(req.ID) || r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 {
+			web.Problem(w, http.StatusBadRequest)
+			return
+		}
+
+		stageCtx, cancel := peer.WithReserve(r.Context(), local.CallerReserve)
+		defer cancel()
+
+		creds, err := exchanger.Exchange(stageCtx, target, string(svc.GetInvitation))
+		if err != nil {
+			delegation.WriteExchangeProblem(w, r, err)
+			return
+		}
+		var trailer metadata.MD
+		reply, err := client.GetInvitation(stageCtx, &invitationsv1.GetInvitationRequest{
+			Id: new(req.ID),
+		}, grpc.PerRPCCredentials(creds), grpc.Trailer(&trailer))
+		if err != nil {
+			delegation.WriteRPCReadProblem(w, r, creds, trailer, now, err)
+			return
+		}
+		if reply.GetId() != req.ID || !validEmail(reply.GetEmail()) {
+			web.Problem(w, http.StatusBadGateway)
+			return
+		}
 		web.ObserveAccess(w, "user", "allowed")
-		web.PayloadMismatch(w)
-	case codes.Unauthenticated:
-		if !creds.Access.ExpiresAt.After(now()) {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			web.Problem(w, http.StatusUnauthorized)
-			return
-		}
-		web.DependencyUnavailable(w)
-	case codes.Unavailable:
-		if delegation.Uncommitted(trailer) {
-			web.DependencyUnavailable(w)
-			return
-		}
-		web.OutcomeUnknown(w)
-	case codes.Canceled:
-		if r.Context().Err() != nil {
-			return
-		}
-		web.OutcomeUnknown(w)
-	default:
-		web.OutcomeUnknown(w)
+		web.JSON(w, http.StatusOK, types.Invitation{ID: reply.GetId(), Email: reply.GetEmail()}, "")
 	}
 }

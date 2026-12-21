@@ -29,10 +29,12 @@ func TestDelegationAdoption(t *testing.T) {
 		check(t, os.CopyFS(dir+"/internal/platform/"+pkg, os.DirFS(root+"/internal/platform/"+pkg)))
 	}
 	for _, tree := range []string{
-		"examples/invitations/internal",
+		"examples/invitations/internal/svc",
+		"examples/invitations/internal/types",
 		"examples/invitations/migrations",
 		"examples/invitations/rpc",
-		"examples/booking/internal",
+		"examples/booking/internal/svc",
+		"examples/booking/internal/types",
 		"examples/booking/migrations",
 		"examples/booking/rpc",
 	} {

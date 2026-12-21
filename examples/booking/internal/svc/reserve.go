@@ -23,6 +23,10 @@ type Staff struct {
 	Office string
 }
 
+const VisibleReservationSQL = `FROM reservations r JOIN office_staff m USING (office)
+	WHERE m.customer_id = $1 AND m.office = $2 AND
+	((r.customer_id = $1 AND r.room = ANY(m.rooms)) OR r.room = ANY(m.manages))`
+
 func OfficeStaff(ctx context.Context, pool *pgxpool.Pool, customerID uuid.UUID) (Staff, error) {
 	member := Staff{ID: customerID}
 	err := pool.QueryRow(ctx, "SELECT office FROM office_staff WHERE customer_id = $1", customerID).Scan(&member.Office)
@@ -30,6 +34,13 @@ func OfficeStaff(ctx context.Context, pool *pgxpool.Pool, customerID uuid.UUID) 
 		return Staff{}, err
 	}
 	return member, nil
+}
+
+func GetReservation(ctx context.Context, pool *pgxpool.Pool, member Staff, reservationID uuid.UUID) (string, error) {
+	var room string
+	err := pool.QueryRow(ctx, "SELECT r.room "+VisibleReservationSQL+" AND r.reservation_id = $3",
+		member.ID, member.Office, reservationID).Scan(&room)
+	return room, err
 }
 
 func Reserve(ctx context.Context, pool *pgxpool.Pool, member Staff, key, room string) (string, error) {

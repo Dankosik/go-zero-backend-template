@@ -127,7 +127,55 @@ func (h *Handler) CreateReservation(ctx context.Context, req *bookingv1.CreateRe
 	return &bookingv1.CreateReservationResponse{Id: new(id)}, nil
 }
 
+func (h *Handler) GetReservation(ctx context.Context, req *bookingv1.GetReservationRequest) (*bookingv1.GetReservationResponse, error) {
+	if h == nil || h.pool == nil {
+		delegation.MarkUncommitted(ctx)
+		return nil, status.Error(codes.Unavailable, "unavailable")
+	}
+	d, ok := delegation.Caller(ctx)
+	if !ok {
+		peer.ObserveAccess(ctx, "unknown", "missing_caller")
+		return nil, status.Error(codes.Internal, "internal")
+	}
+	if !d.Access.HasScope("booking.read") {
+		peer.ObserveAccess(ctx, "delegated", "action_denied")
+		return nil, status.Error(codes.PermissionDenied, "forbidden")
+	}
+	customerID, err := svc.CustomerID(ctx, h.pool, d.Access.Issuer, d.Access.Subject)
+	if errors.Is(err, pgx.ErrNoRows) {
+		peer.ObserveAccess(ctx, "delegated", "action_denied")
+		return nil, status.Error(codes.PermissionDenied, "forbidden")
+	}
+	if err != nil {
+		return nil, rpcError(ctx, err)
+	}
+	member, err := svc.OfficeStaff(ctx, h.pool, customerID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		peer.ObserveAccess(ctx, "delegated", "action_denied")
+		return nil, status.Error(codes.PermissionDenied, "forbidden")
+	}
+	if err != nil {
+		return nil, rpcError(ctx, err)
+	}
+	rawID := req.GetId()
+	id, err := uuid.Parse(rawID)
+	if err != nil || id == uuid.Nil || id.String() != rawID {
+		return nil, status.Error(codes.InvalidArgument, "invalid_request")
+	}
+	room, err := svc.GetReservation(ctx, h.pool, member, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		peer.ObserveAccess(ctx, "delegated", "resource_denied")
+		return nil, status.Error(codes.NotFound, "not_found")
+	}
+	if err != nil {
+		return nil, rpcError(ctx, err)
+	}
+	peer.ObserveAccess(ctx, "delegated", "allowed")
+	return &bookingv1.GetReservationResponse{Id: new(rawID), Room: new(room)}, nil
+}
+
 func rpcError(ctx context.Context, err error) error {
+	kind, _ := postgres.Classify(ctx, err)
 	switch {
 	case errors.Is(err, postgres.ErrCommitUnknown):
 		return status.Error(codes.Internal, "outcome_unknown")
@@ -140,8 +188,9 @@ func rpcError(ctx context.Context, err error) error {
 	case errors.Is(err, idempotency.ErrMismatch):
 		peer.ObserveAccess(ctx, "delegated", "allowed")
 		return status.Error(codes.FailedPrecondition, "idempotency_payload_mismatch")
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded) || kind == postgres.Timeout:
 		peer.ObserveAccess(ctx, "delegated", "source_timeout")
+		delegation.MarkUncommitted(ctx)
 		return status.Error(codes.DeadlineExceeded, "timeout")
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, "canceled")

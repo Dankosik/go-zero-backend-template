@@ -44,6 +44,9 @@ func NewHandler(teamID string, inv svc.Invitations) (*Handler, error) {
 }
 
 func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, inv svc.Invitations) (*zrpc.RpcServer, error) {
+	if cfg.Server.TimeoutMillis <= svc.WriteReserve.Milliseconds() {
+		return nil, errors.New("TimeoutMillis must leave time for a write")
+	}
 	handler, err := NewHandler(cfg.TeamID, inv)
 	if err != nil {
 		return nil, err
@@ -122,6 +125,44 @@ func (h *Handler) CreateInvitation(ctx context.Context, req *invitationsv1.Creat
 	return &invitationsv1.CreateInvitationResponse{Id: new(created.ID)}, nil
 }
 
+func (h *Handler) GetInvitation(ctx context.Context, req *invitationsv1.GetInvitationRequest) (*invitationsv1.GetInvitationResponse, error) {
+	if h == nil || !validUUID(h.teamID) || h.inv.DB == nil {
+		delegation.MarkUncommitted(ctx)
+		return nil, status.Error(codes.Unavailable, "unavailable")
+	}
+	d, ok := delegation.Caller(ctx)
+	if !ok {
+		peer.ObserveAccess(ctx, "unknown", "missing_caller")
+		return nil, status.Error(codes.Internal, "internal")
+	}
+	caller := svc.Caller{
+		Kind:        svc.Delegated,
+		TeamID:      h.teamID,
+		CreateScope: d.Access.HasScope(string(svc.CreateInvitation)),
+		ReadScope:   d.Access.HasScope(string(svc.GetInvitation)),
+		Peer:        d.Peer,
+		Delegator:   d.Delegator,
+		PeerAction:  svc.GetInvitation,
+	}
+	actor, err := h.inv.AuthorizeCaller(ctx, d.Access, caller, svc.GetInvitation)
+	if err != nil {
+		return nil, rpcError(ctx, err)
+	}
+	id := req.GetId()
+	if !validUUID(id) {
+		return nil, status.Error(codes.InvalidArgument, "invalid_request")
+	}
+	invitation, err := h.inv.Get(ctx, actor, id)
+	if errors.Is(err, svc.ErrForbidden) {
+		err = svc.ErrNotFound
+	}
+	if err != nil {
+		return nil, rpcError(ctx, err)
+	}
+	peer.ObserveAccess(ctx, "delegated", "allowed")
+	return &invitationsv1.GetInvitationResponse{Id: new(invitation.ID), Email: new(invitation.Email)}, nil
+}
+
 func rpcError(ctx context.Context, err error) error {
 	switch {
 	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
@@ -135,8 +176,12 @@ func rpcError(ctx context.Context, err error) error {
 	case errors.Is(err, svc.ErrForbidden):
 		peer.ObserveAccess(ctx, "delegated", "action_denied")
 		return status.Error(codes.PermissionDenied, "forbidden")
+	case errors.Is(err, svc.ErrNotFound):
+		peer.ObserveAccess(ctx, "delegated", "resource_denied")
+		return status.Error(codes.NotFound, "not_found")
 	case errors.Is(err, svc.ErrSourceTimeout), errors.Is(err, svc.ErrDependencyTimeout):
 		peer.ObserveAccess(ctx, "delegated", "source_timeout")
+		delegation.MarkUncommitted(ctx)
 		return status.Error(codes.DeadlineExceeded, "timeout")
 	case errors.Is(err, svc.ErrSourceUnavailable), errors.Is(err, svc.ErrDependencyUnavailable):
 		peer.ObserveAccess(ctx, "delegated", "source_unavailable")

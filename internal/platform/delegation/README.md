@@ -8,9 +8,11 @@ Use `delegation` only when a downstream unary RPC service must act on behalf of 
 
 1. Verify the incoming user token with [`identity.Bearer`](../identity/bearer/bearer.go) so the verified subject token stays confined to the request context.
 2. Construct [`delegation.NewExchanger`](exchanger.go) once with the process [`identity.Trust`](../identity/bearer/trust.go), confidential client credentials, bounded timeout and size limit, and explicit named targets.
-3. Reserve response time with [`peer.WithReserve`](../peer/client.go), call `exchanger.Exchange(stageCtx, target, scopes...)`, and attach the returned [`Credentials`](exchanger.go) per RPC via `grpc.PerRPCCredentials(creds)` over `peer.ConnectTLS`. Never forward raw HTTP `Authorization`, cookies or `Idempotency-Key` headers.
+3. Reserve response time with [`peer.WithReserve`](../peer/client.go), call `exchanger.Exchange(stageCtx, target, scopes...)`, attach the returned [`Credentials`](exchanger.go) per RPC via `grpc.PerRPCCredentials(creds)` and `grpc.Trailer(&trailer)` over `peer.ConnectTLS`, and map errors with [`WriteExchangeProblem`](http.go), [`WriteRPCWriteProblem`](http.go) or [`WriteRPCReadProblem`](http.go). Never forward raw HTTP `Authorization`, cookies or `Idempotency-Key` headers.
 
-`Exchanger.Exchange` intersects requested scopes against the verified incoming user token before contacting Keycloak, enforces `RequireTransportSecurity() == true`, verifies the returned JWT locally, and redacts raw credentials from formatting and marshaling.
+`Exchanger.Exchange` intersects requested scopes against the verified incoming user token before contacting Keycloak, requires a nonempty subject `sid`, enforces `RequireTransportSecurity() == true`, verifies the returned JWT locally, and redacts raw credentials from formatting and marshaling.
+
+On writes, only errors accompanied by [`MarkUncommitted`](http.go) (`write-outcome: uncommitted` trailer from pre-handler admission/drain/delegation checks or confirmed pre-commit database failures) map to `503 dependency_unavailable` or `504 timeout`; any unconfirmed `Unavailable`, `ResourceExhausted` or `DeadlineExceeded` stays `500 outcome_unknown`.
 
 ## Receiver side
 

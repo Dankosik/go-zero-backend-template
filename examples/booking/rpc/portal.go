@@ -50,11 +50,18 @@ func MountPortal(ctx context.Context, cfg PortalConfig, trust *identity.Trust, e
 		return nil, err
 	}
 	limit := min(cfg.Server.MaxBytes, maxPortalBytes)
-	server.Routes.AddRoutes([]rest.Route{{
-		Method:  http.MethodPost,
-		Path:    "/v1/reservations",
-		Handler: createPortalHandler(limit, cfg.TargetName, cfg.Now, exchanger, client),
-	}})
+	server.Routes.AddRoutes([]rest.Route{
+		{
+			Method:  http.MethodPost,
+			Path:    "/v1/reservations",
+			Handler: createPortalHandler(limit, cfg.TargetName, cfg.Now, exchanger, client),
+		},
+		{
+			Method:  http.MethodGet,
+			Path:    "/v1/reservations/:id",
+			Handler: getPortalHandler(cfg.TargetName, cfg.Now, exchanger, client),
+		},
+	})
 	return server, nil
 }
 
@@ -99,7 +106,12 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 			Room:       new(req.Room),
 		}, grpc.PerRPCCredentials(creds), grpc.Trailer(&trailer))
 		if err != nil {
-			writeRPCWriteProblem(w, r, creds, trailer, now, err)
+			if status.Code(err) == codes.AlreadyExists {
+				web.ObserveAccess(w, "user", "allowed")
+				web.Problem(w, http.StatusConflict)
+				return
+			}
+			delegation.WriteRPCWriteProblem(w, r, creds, trailer, now, err)
 			return
 		}
 		if !validUUID(reply.GetId()) {
@@ -111,38 +123,50 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 	}
 }
 
-func writeRPCWriteProblem(w http.ResponseWriter, r *http.Request, creds delegation.Credentials, trailer metadata.MD, now func() time.Time, err error) {
-	switch status.Code(err) {
-	case codes.InvalidArgument:
-		web.Problem(w, http.StatusBadRequest)
-	case codes.PermissionDenied:
-		web.ObserveAccess(w, "user", "action_denied")
-		web.Problem(w, http.StatusForbidden)
-	case codes.AlreadyExists:
+func getPortalHandler(target string, now func() time.Time, exchanger *delegation.Exchanger, client bookingv1.BookingServiceClient) http.HandlerFunc {
+	bind := web.Bind[types.GetReservationRequest]()
+	return func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := identity.Caller(r.Context())
+		if !ok {
+			web.ObserveAccess(w, "unknown", "missing_caller")
+			web.Problem(w, http.StatusInternalServerError)
+			return
+		}
+		if !caller.HasScope("booking.read") {
+			web.ObserveAccess(w, "user", "action_denied")
+			web.Problem(w, http.StatusForbidden)
+			return
+		}
+		var req types.GetReservationRequest
+		if !bind(w, r, 0, &req) {
+			return
+		}
+		if !validUUID(req.ID) || r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 {
+			web.Problem(w, http.StatusBadRequest)
+			return
+		}
+
+		stageCtx, cancel := peer.WithReserve(r.Context(), local.CallerReserve)
+		defer cancel()
+
+		creds, err := exchanger.Exchange(stageCtx, target, "booking.read")
+		if err != nil {
+			delegation.WriteExchangeProblem(w, r, err)
+			return
+		}
+		var trailer metadata.MD
+		reply, err := client.GetReservation(stageCtx, &bookingv1.GetReservationRequest{
+			Id: new(req.ID),
+		}, grpc.PerRPCCredentials(creds), grpc.Trailer(&trailer))
+		if err != nil {
+			delegation.WriteRPCReadProblem(w, r, creds, trailer, now, err)
+			return
+		}
+		if reply.GetId() != req.ID || reply.GetRoom() == "" {
+			web.Problem(w, http.StatusBadGateway)
+			return
+		}
 		web.ObserveAccess(w, "user", "allowed")
-		web.Problem(w, http.StatusConflict)
-	case codes.FailedPrecondition:
-		web.ObserveAccess(w, "user", "allowed")
-		web.PayloadMismatch(w)
-	case codes.Unauthenticated:
-		if !creds.Access.ExpiresAt.After(now()) {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			web.Problem(w, http.StatusUnauthorized)
-			return
-		}
-		web.DependencyUnavailable(w)
-	case codes.Unavailable:
-		if delegation.Uncommitted(trailer) {
-			web.DependencyUnavailable(w)
-			return
-		}
-		web.OutcomeUnknown(w)
-	case codes.Canceled:
-		if r.Context().Err() != nil {
-			return
-		}
-		web.OutcomeUnknown(w)
-	default:
-		web.OutcomeUnknown(w)
+		web.JSON(w, http.StatusOK, types.Reservation{ID: reply.GetId(), Room: reply.GetRoom()}, "")
 	}
 }

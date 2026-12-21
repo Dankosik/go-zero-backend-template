@@ -20,6 +20,7 @@ const _ = grpc.SupportPackageIsVersion9
 
 const (
 	InvitationsService_CreateInvitation_FullMethodName = "/invitations.v1.InvitationsService/CreateInvitation"
+	InvitationsService_GetInvitation_FullMethodName    = "/invitations.v1.InvitationsService/GetInvitation"
 )
 
 // InvitationsServiceClient is the client API for InvitationsService service.
@@ -27,6 +28,7 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type InvitationsServiceClient interface {
 	CreateInvitation(ctx context.Context, in *CreateInvitationRequest, opts ...grpc.CallOption) (*CreateInvitationResponse, error)
+	GetInvitation(ctx context.Context, in *GetInvitationRequest, opts ...grpc.CallOption) (*GetInvitationResponse, error)
 }
 
 type invitationsServiceClient struct {
@@ -47,11 +49,22 @@ func (c *invitationsServiceClient) CreateInvitation(ctx context.Context, in *Cre
 	return out, nil
 }
 
+func (c *invitationsServiceClient) GetInvitation(ctx context.Context, in *GetInvitationRequest, opts ...grpc.CallOption) (*GetInvitationResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetInvitationResponse)
+	err := c.cc.Invoke(ctx, InvitationsService_GetInvitation_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // InvitationsServiceServer is the server API for InvitationsService service.
 // All implementations must embed UnimplementedInvitationsServiceServer
 // for forward compatibility.
 type InvitationsServiceServer interface {
 	CreateInvitation(context.Context, *CreateInvitationRequest) (*CreateInvitationResponse, error)
+	GetInvitation(context.Context, *GetInvitationRequest) (*GetInvitationResponse, error)
 	mustEmbedUnimplementedInvitationsServiceServer()
 }
 
@@ -64,6 +77,9 @@ type UnimplementedInvitationsServiceServer struct{}
 
 func (UnimplementedInvitationsServiceServer) CreateInvitation(context.Context, *CreateInvitationRequest) (*CreateInvitationResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateInvitation not implemented")
+}
+func (UnimplementedInvitationsServiceServer) GetInvitation(context.Context, *GetInvitationRequest) (*GetInvitationResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetInvitation not implemented")
 }
 func (UnimplementedInvitationsServiceServer) mustEmbedUnimplementedInvitationsServiceServer() {}
 func (UnimplementedInvitationsServiceServer) testEmbeddedByValue()                            {}
@@ -104,6 +120,24 @@ func _InvitationsService_CreateInvitation_Handler(srv interface{}, ctx context.C
 	return interceptor(ctx, in, info, handler)
 }
 
+func _InvitationsService_GetInvitation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetInvitationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(InvitationsServiceServer).GetInvitation(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: InvitationsService_GetInvitation_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(InvitationsServiceServer).GetInvitation(ctx, req.(*GetInvitationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // InvitationsService_ServiceDesc is the grpc.ServiceDesc for InvitationsService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -114,6 +148,10 @@ var InvitationsService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CreateInvitation",
 			Handler:    _InvitationsService_CreateInvitation_Handler,
+		},
+		{
+			MethodName: "GetInvitation",
+			Handler:    _InvitationsService_GetInvitation_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
