@@ -6,7 +6,7 @@ An administrator invites a colleague. The same author can open the returned ID a
 
 ## Choose a task
 
-The immediate change is guidance in four existing Markdown files. The remaining rows assign research and acceptance work to the existing [P1](../../roadmap.md#p1-create-a-protected-resource) and [P2](../../roadmap.md#p2-deliver-an-email-and-reuse-the-components) owners. All tasks are open. A passing baseline below covers only the named behavior.
+The [local verification](#local-verification) covers AD01–AD08. The two delivery examples make different promises. Choose one only when the product requires it. Provider acceptance and rollout remain with [P1.8](../../roadmap.md#p1-create-a-protected-resource) and [P2](../../roadmap.md#p2-deliver-an-email-and-reuse-the-components).
 
 | Outcome | Scope | Required result before starting |
 | --- | --- | --- |
@@ -22,6 +22,32 @@ The immediate change is guidance in four existing Markdown files. The remaining 
 **Preferred order.** Review AD01 and AD02 together because both edit [Create a product](../../../README.md#create-a-product). AD03 can inform AD05 without blocking it or prescribing a new API. AD04 and AD05 can proceed independently against the existing actor contract. Agree on who opens the pool and who owns the membership query before integration. Finish AD06 on the combined revision. Start with AD07 for a local obligation. AD08 has no dependency on AD07. Require both only when the product promises both effects.
 
 **Integration check for selected obligations.** Before closing AD07 or AD08, exercise the selected path from the independent POST in AD06. After a lost reply and an authorized retry, inspect one invitation, one saved decision and exactly one of each promised obligation. Force the last required enqueue to fail and observe none of those writes. Keep the product without delivery runnable on its original dependencies.
+
+## Local verification
+
+**21 December 2026.** The combined runtime at `5632ab0` ran on macOS arm64 with Go 1.27.5, Docker 29.8.2 and disposable PostgreSQL 18.7. The test drivers used `-race`. The independent Linux binaries did not. The following counts include subtests and parents. All named cases in these selections passed without skips.
+
+| Selection | Observation |
+| --- | --- |
+| [AD01–AD02 · Copy and choose](../../development/README.md#take-the-protected-operation) | The fresh product from the guide passed 267 named race cases at `decf523` with cached modules and `GOPROXY=off`. The earlier tidied database copy needed the template JWT requirement to compile the identity tests. [Jobs](../../../internal/platform/jobs/README.md#enqueue-and-execute) and [Outbox](../../../internal/platform/outbox/README.md#service-author-experience) show the different role and source selections. |
+| [AD03 · PostgreSQL research](postgres.md) | The original one-slot waits justified checking authorization budgets separately. Keep the existing transaction helpers. The measurements describe the baseline only. |
+| [AD04–AD05 · Authentication and decisions](../../../tests/authorization.md) | The Invitations packages and the two optional delivery tests passed 116 named cases with `-tags=messaging -p=1`. Repeating authentication or route registration in separate temporary copies failed the admission test. Recheck permissions before comparing intent on all three winner paths. |
+| [AD06 · Independent process](../../../tests/data.md#durable-invitations) | All 25 `TestInvitations` cases passed. The external probe rejected a disposable copy that omitted email from GET despite HTTP 200. Restoring the reader returned the expected representation. |
+| [AD07 · Local dispatch](../../../tests/adoption/invitations/testdata/jobs/README.md) and [AD08 · Publication](../../../tests/adoption/invitations/testdata/events/README.md) | The three `TestInvitationObligations` cases passed. Each independent API rolled back a failed enqueue, then retained one matching obligation after reply loss and replay. The worker tests separately observed preparation or cancellation, a JetStream PubAck and one Inbox-backed audit row after redelivery. The relay test cancels after PubAck and advances the retry in disposable SQL. It measures no crash recovery interval. |
+
+**P1.8 candidate.** The base module `example.org/team` ran at independent revision `6fab45a9ac11b66c06e00634ab2b2a3a09505d42` with regenerated routes and a stricter address rule. These local SHA-256 values identify the same run.
+
+| Input | SHA-256 |
+| --- | --- |
+| Linux arm64 API | `864a9f79482ceef814938cc337defe9921f832afb3ce0750867f22e5175da63b` |
+| API image manifest | `347926965e0d9cff4e6fa4e8e9fe7fbb6cf00c6675a76fc4df8fd5ab6966a2c7` |
+| Settings | `cfe63aea7a9c0e145a65c80a9aa2c36644f9b4d34ab2525c45191fef68dfbd7e` |
+| Linux amd64 migrator under emulation | `5c8e60dac0b70fb17e6b01f620ae6b300ead4ad8162cccb2203c0ff45565c2db` |
+| Migration manifest | `ad679b0ee8167afc4bc92929d7be3c9eb516c3b4344ed382c1f3224b907757cf` |
+
+**Operate and recover.** Inspect the [safe phase, outcome, cause and pool state](../../../tests/integration/invitations_faults_test.go). A commit deadline can leave one durable decision. Reconcile under current rights using the original team, account, key and address. A grant failure withdraws readiness. Restore the required grant and verify a new request. Keep credentials, keys and addresses out of logs. Pause writes on uncertain history. The old file-identity binary cannot consume UUID receipts. Preserve applied SQL and pending work, repair forward, and reopen only with compatible readers and workers. A guide change can be reverted separately.
+
+The test issuer, replacement of identical builds, local logs and single-node broker leave the target identity provider, mixed-version rollout, exported telemetry and replicated delivery unverified. No email was sent. The deployment owner still needs the [rollout exercise](../../roadmap.md#p1-create-a-protected-resource) and [Messaging qualification](../../../tests/messaging-release.md).
 
 ## Evidence behind the tasks
 
