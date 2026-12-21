@@ -24,7 +24,7 @@ In `out/reports/`, follow `inputs.json` to the commit and tree, then read the se
 
 For each selected command `S/C`, retain `images/S/C/`, the applicable [notices](#retrieve-corresponding-source), source revision, configuration and security reports. The [image records](../../build/README.md#verification) distinguish the OCI index digest, Linux amd64 executable manifest, runtime configuration digest and executable hash. Preserve the original index, including its provenance, and its referenced objects. A rebuild can change the index. The temporary loopback registry and its tag go away after verification.
 
-The [evidence check](../../dev/evidence.py) verifies the local graph and the application layer, compares source and YAML hashes against the tested commit, and joins the tested manifest to `security.json`, the Syft and SPDX inventories and `smoke.json`. It checks the peer digests, role, startup and shutdown observations. The driver also scans the reports for secrets. Do not share logs, credentials, private paths or unreviewed metadata.
+The [evidence check](../../dev/evidence.py) verifies the local graph and the application layer, compares source and YAML hashes against the tested commit, and joins the tested manifest to `security.json`, the Syft and SPDX inventories and `smoke.json`. Each API smoke record has a `peers` object keyed by command ID. Check each peer’s `id`, `ref`, `digest`, `config` and `config_sha256` against the provider and require both `peer-outage` and `peer-recovery`. Commands with no peers record an empty object. Role, startup and shutdown observations remain on the command itself. The driver also scans the reports for secrets. Do not share logs, credentials, private paths or unreviewed metadata.
 
 ## Configure and operate
 
