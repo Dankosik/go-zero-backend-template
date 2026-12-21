@@ -57,6 +57,7 @@ type pair struct {
 type pause struct {
 	received chan struct{}
 	release  chan struct{}
+	aborted  atomic.Bool
 }
 
 type realm struct {
@@ -90,7 +91,10 @@ func (k *realm) capture(res *http.Response) error {
 		select {
 		case <-gate.release:
 		case <-res.Request.Context().Done():
-			return res.Request.Context().Err()
+		}
+		if err := res.Request.Context().Err(); err != nil {
+			gate.aborted.Store(true)
+			return err
 		}
 	}
 	return nil

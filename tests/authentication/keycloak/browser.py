@@ -11,6 +11,7 @@ cfg = json.loads(input())
 origin = cfg["origin"]
 account = cfg["account"]
 session = "__Host-session"
+jwt = re.compile(r"eyJ[\w-]+\.[\w-]+\.[\w-]+")
 
 
 def request(page, path, status, **options):
@@ -22,7 +23,7 @@ def request(page, path, status, **options):
         [path, options],
     )
     assert got == status
-    assert "eyJ" not in body
+    assert not jwt.search(body)
     return json.loads(body) if body else {}
 
 
@@ -39,6 +40,8 @@ def run(page, action, arg):
         page.goto(origin + "/auth/login")
         if action == "login":
             assert page.url.startswith(cfg["provider"] + "/realms/p15/")
+            binding = next(c for c in page.context.cookies(origin) if c["name"] == "__Host-authorization")
+            assert binding["secure"] and binding["httpOnly"] and binding["sameSite"] == "Lax"
             page.locator("#username").fill("alex")
             page.locator("#password").fill(cfg["password"])
             page.locator("#kc-login").click()
@@ -97,7 +100,7 @@ with sync_playwright() as pw:
             page = pages[int(device)]
             try:
                 reply = run(page, action, arg)
-                assert not any(re.search(r"eyJ[\w-]+\.", value) for value in seen + [page.content()])
+                assert not any(jwt.search(value) for value in seen + [page.content()])
             except Exception as err:
                 frame = next(f for f in reversed(traceback.extract_tb(err.__traceback__)) if f.filename == __file__)
                 reply = {"failure": f"{type(err).__name__} at browser.py:{frame.lineno}"}

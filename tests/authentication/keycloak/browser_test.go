@@ -6,13 +6,14 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
-	"golang.org/x/oauth2"
 	"net/http"
 	"net/url"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/oauth2"
 )
 
 type chrome func(device, action, arg string) map[string]string
@@ -20,7 +21,7 @@ type chrome func(device, action, arg string) map[string]string
 func open(t *testing.T, k *realm, account string) chrome {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	t.Cleanup(cancel)
-	cmd := exec.CommandContext(ctx, "uv", "run", "--with", "playwright==1.56.0", "python", "browser.py")
+	cmd := exec.CommandContext(ctx, "uv", "run", "--with", "playwright==1.56.0", "python", "-E", "browser.py")
 	input, err := cmd.StdinPipe()
 	check(t, err)
 	output, err := cmd.StdoutPipe()

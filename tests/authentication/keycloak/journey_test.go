@@ -26,16 +26,24 @@ import (
 	"github.com/zeromicro/go-zero/rest"
 )
 
-const before = 10 * time.Second
+const (
+	before           = 10 * time.Second
+	snapshotInterval = 50 * time.Millisecond
+	snapshotAge      = time.Second
+)
 
 type replica struct {
 	http.Handler
 	trust *identity.Trust
+	pool  *pgxpool.Pool
 }
 
-func mount(t *testing.T, k *realm, pool *pgxpool.Pool, key []byte) replica {
-	trust, err := identity.NewTrust(identity.Config{Issuer: k.URL + "/realms/p15", Roots: k.roots, MaxAge: time.Second,
-		RefreshInterval: 50 * time.Millisecond, Timeout: 1800 * time.Millisecond, MaxBytes: 1 << 18})
+func mount(t *testing.T, k *realm, db *pgxpool.Pool, key []byte) replica {
+	pool, err := pgxpool.NewWithConfig(t.Context(), db.Config())
+	check(t, err)
+	t.Cleanup(pool.Close)
+	trust, err := identity.NewTrust(identity.Config{Issuer: k.URL + "/realms/p15", Roots: k.roots, MaxAge: snapshotAge,
+		RefreshInterval: snapshotInterval, Timeout: 1800 * time.Millisecond, MaxBytes: 1 << 18})
 	check(t, err)
 	t.Cleanup(trust.Close)
 	cfg := browser.Config{ClientID: clientA, Audience: "invitations-api", Scope: "read", ClientSecret: k.secret[clientA], Origin: k.origin,
@@ -48,7 +56,7 @@ func mount(t *testing.T, k *realm, pool *pgxpool.Pool, key []byte) replica {
 	check(t, err)
 	mounted := &http.Server{Handler: http.HandlerFunc(router.Serve)}
 	web.Options(c)(mounted)
-	return replica{mounted.Handler, trust}
+	return replica{mounted.Handler, trust, pool}
 }
 
 func (app replica) session(cookie string) int {
@@ -78,20 +86,18 @@ func TestKeycloak(t *testing.T) {
 	}
 	pool := identitytest.Pool(t)
 	identitytest.Apply(t, pool, "../../../internal/platform/identity/browser/schema.sql", "../../../internal/platform/identity/browser/attempts.sql", "../../adoption/testdata/invitations/schema.sql")
-	second, err := pgxpool.NewWithConfig(t.Context(), pool.Config())
-	check(t, err)
-	t.Cleanup(second.Close)
 	mux := http.NewServeMux()
 	k := start(t, mux)
 	subject := k.provision(t)
 	account := uuid.New()
-	_, err = pool.Exec(t.Context(), "INSERT INTO employees(account_id,issuer,subject) VALUES($1,$2,$3)", account, k.URL+"/realms/p15", subject)
+	_, err := pool.Exec(t.Context(), "INSERT INTO employees(account_id,issuer,subject) VALUES($1,$2,$3)", account, k.URL+"/realms/p15", subject)
 	check(t, err)
 	key := make([]byte, 32)
 	_, err = rand.Read(key)
 	check(t, err)
-	replicas := []replica{mount(t, k, pool, key), mount(t, k, second, key)}
+	replicas := []replica{mount(t, k, pool, key), mount(t, k, pool, key)}
 	var target atomic.Uint32
+	var crossSite atomic.Bool
 	var notification atomic.Pointer[string]
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -103,8 +109,11 @@ func TestKeycloak(t *testing.T) {
 			w.WriteHeader(204)
 			return
 		case "/auth/callback":
-			if _, err := r.Cookie("__Host-authorization"); err != nil || (r.Header.Get("Sec-Fetch-Site") != "cross-site" && r.Header.Get("Sec-Fetch-Site") != "none") {
-				t.Error("missing cross-site return or browser binding")
+			if _, err := r.Cookie("__Host-authorization"); err != nil {
+				t.Error("missing browser binding")
+			}
+			if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+				crossSite.Store(true)
 			}
 		case "/auth/backchannel-logout":
 			body, err := io.ReadAll(r.Body)
@@ -135,10 +144,19 @@ func TestKeycloak(t *testing.T) {
 	run := open(t, k, account.String())
 	run("0", "anonymous", "")
 	first := run("0", "login", "")["cookie"]
+	if !crossSite.Load() {
+		t.Fatal("expected cross-site form return")
+	}
 	initial := k.tokens.Load()
 	run("0", "write", "")
 	target.Store(1)
+	replicas[0].trust.Close()
+	replicas[0].pool.Close()
 	run("0", "write", "")
+	replicas[0] = mount(t, k, pool, key)
+	if replicas[0].session(first) != 200 {
+		t.Fatal("session lost during restart")
+	}
 	profile := identity.Profile{ClientID: clientA, Audience: "invitations-api"}
 	access := func(p *pair) identity.Access {
 		t.Helper()
@@ -156,6 +174,11 @@ func TestKeycloak(t *testing.T) {
 		t.Fatal("no refresh rotation")
 	}
 	other := k.other(t, run, true)
+	b, err := replicas[0].trust.Access(t.Context(), other.Access, identity.Profile{ClientID: clientB, Audience: "other-api"})
+	check(t, err)
+	if b.Subject != subject || b.SID != access(local).SID {
+		t.Fatal("other client did not share the SSO session")
+	}
 	replicas[0].bearer(t, other.Access, 401)
 	replicas[0].bearer(t, local.ID, 401)
 	run("0", "local", "")
@@ -188,7 +211,8 @@ func TestKeycloak(t *testing.T) {
 
 	target.Store(0)
 	a := run("0", "login", "")["cookie"]
-	issuedA := access(k.tokens.Load())
+	original := k.tokens.Load()
+	issuedA := access(original)
 	run("0", "write", "")
 	target.Store(1)
 	run("1", "login", "")
@@ -198,25 +222,37 @@ func TestKeycloak(t *testing.T) {
 	}
 	notification.Store(nil)
 	time.Sleep(time.Until(issuedA.ExpiresAt.Add(-before)))
-	gate := &pause{make(chan struct{}), make(chan struct{})}
+	gate := &pause{received: make(chan struct{}), release: make(chan struct{})}
 	k.hold.Store(gate)
 	result := make(chan int, 1)
-	go func() { result <- replicas[0].session(a) }()
-	select {
-	case <-gate.received:
-	case status := <-result:
-		t.Fatalf("no successful refresh to hold: HTTP %d", status)
-	}
 	func() {
-		defer close(gate.release)
+		go func() {
+			defer close(result)
+			result <- replicas[0].session(a)
+		}()
+		defer func() {
+			close(gate.release)
+			if status, ok := <-result; ok && status != 401 {
+				t.Errorf("late refresh returned HTTP %d", status)
+			}
+		}()
+		select {
+		case <-gate.received:
+		case status := <-result:
+			t.Fatalf("no successful refresh to hold: HTTP %d", status)
+		}
+		delayed := k.tokens.Load()
+		if delayed.Refresh == original.Refresh || delayed.Refresh == "" || access(delayed).SID != issuedA.SID {
+			t.Fatal("wrong refresh result in flight")
+		}
 		k.api(t, "DELETE", "/p15/sessions/"+issuedA.SID, nil, nil)
 		if notification.Load() == nil {
 			t.Fatal("missing back-channel logout")
 		}
 		denied(a)
 	}()
-	if status := <-result; status != 401 {
-		t.Fatalf("late refresh returned HTTP %d", status)
+	if gate.aborted.Load() {
+		t.Fatal("refresh canceled before release")
 	}
 	denied(a)
 	run("1", "write", "")
@@ -241,5 +277,5 @@ func TestKeycloak(t *testing.T) {
 		t.Fatalf("got %d committed writes, want 8", count)
 	}
 	t.Log("An administrator revoked device A during successful refresh. Device B and the new login survived a delayed repeat.")
-	k.rotation(t, run, replicas, fresh, *notification.Load())
+	k.rotation(t, run, replicas, fresh, *notification.Load(), access(fresh).ExpiresAt)
 }
