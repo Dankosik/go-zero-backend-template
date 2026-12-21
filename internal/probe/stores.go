@@ -46,7 +46,8 @@ func IssueTLS(t *testing.T, root string, servers ...string) []byte {
 	write := func(t *testing.T, path string, b []byte) {
 		t.Helper()
 		check(t, os.MkdirAll(filepath.Dir(path), 0755))
-		check(t, os.WriteFile(path, b, 0644))
+		check(t, os.WriteFile(path+".next", b, 0644))
+		check(t, os.Rename(path+".next", path))
 	}
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	check(t, err)

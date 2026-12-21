@@ -31,7 +31,15 @@ COMMIT;
 
 Give it a new SCRAM password. Keep the application role and every applied SQL file intact. Append the new worker grants to the service migrations and use the same release procedure as for a new database. Reconcile any partially completed provisioning before retrying.
 
-Use numeric loopback, a single endpoint and a CA file that verifies the server's IP SAN. Keep PG-prefixed environment variables out of the service and job. The constructor rejects conflicting settings, invalid credentials and fallbacks. Each new session checks actual identity, primary status, privileges and search path. A changed grant on an old connection needs a real projection check. Test a new connection during rotation, replace processes deliberately and then retire the previous credentials and trust. A single password change can require a coordinated cutover.
+## Endpoint and trust
+
+Copy the [endpoint parser](../endpoint/endpoint.go) with the pool. Set `Address` to one approved lowercase DNS name or canonical IP with a nonzero port, such as `db.example.test:5432` or `[2001:db8::10]:5432`. Use `DATA_ADDRESS` for the migration job. Keep wildcard addresses, URL options, host lists and `PG*` environment variables out of both processes.
+
+Mount an explicit CA file and only the password file for that process. Every connection requires SCRAM-SHA-256 and verified TLS. The certificate must include the configured DNS name or IP in its subject alternative names. A DNS target keeps its name through resolution. Each new session checks identity, primary status, privileges and search path. A changed grant on an old connection needs a real projection check.
+
+For rotation, stage the new trust and replace processes deliberately. Coordinate a cutover for a single password. Verify a fresh session under each required role before retiring old trust. Check that the old credentials and CA fail on new connections after cutover. If the new session fails, stop rollout and recover the last authorized files and compatible server settings together. Never disable verification to reconnect.
+
+Run `go test -count=1 -tags=data -run '^TestPostgresDNS$' ./tests/integration` for the [isolated rotation test](../../../tests/integration/postgres_dns_test.go). It resolves two names to the same loopback address through a private hosts file. Verify deployment DNS and routing separately.
 
 ## Budgets and diagnosis
 
@@ -61,7 +69,7 @@ On migration_history inspect both journals and unrecorded concurrent indexes. Fo
 
 The [edit exercise](../../../tests/data.md#atomic-edits) uses explicit Read Committed. Waiting on a conflicting key includes the winner's durable commit. Give this write up to 1350 ms within a 1600 ms request. Reserve 550 ms for COMMIT and limit transactional lock waits to 650 ms and statements to 750 ms with SET LOCAL. A shorter parent deadline still wins. The pool and read settings are unchanged. Give rollback up to 100 ms under an independent cleanup context after cancellation, release the lease and report cleanup failure separately. A rollback-only result, an unsent commit or a recognized rejected deferred constraint proves this attempt did not commit. SQLSTATE 40001 and 40P01 abort the whole transaction. No automatic retry is installed. Unknown errors after dispatch, including 40003 and 08007, require reconciliation with the same operation key. Do not expose provisional RETURNING data.
 
-**Connection contract.** Validate endpoints and pool limits, use verified TLS outside isolated local development, bound acquisition and query time, expose pool pressure and check readiness with the actual application role. Give migrations a separate identity. Keep DDL privileges out of serving processes.
+**Connection contract.** Validate endpoints and pool limits, use verified TLS, bound acquisition and query time, expose pool pressure and check readiness with the actual application role. Give migrations a separate identity. Keep DDL privileges out of serving processes.
 
 **Transaction contract.** The use case chooses isolation, deadlines and the atomic change. Pass one native `pgx.Tx` to every participating write, including Inbox and Outbox. Keep unrelated network calls outside the lease. Never fall back to a pool during an active transaction.
 

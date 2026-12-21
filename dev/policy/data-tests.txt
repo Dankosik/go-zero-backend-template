@@ -2,6 +2,7 @@ TestData
 TestData/bootstrap
 TestData/roles
 TestData/sessions
+TestPostgresDNS
 TestResponseGuard
 TestData/readiness
 TestData/stock
