@@ -76,15 +76,21 @@ func (l *lab) invitationRelease(t *testing.T) delivery {
 	bin := l.scratch + "/bin"
 	l.compile(t, dir, bin+"/api", "build", "./"+productService+"/testdata/fixture")
 	tag := "invitations-" + strings.ToLower(rand.Text())
+	iid := l.scratch + "/image-id"
 	docker(t, "buildx", "build", "--load", "--provenance=false", "--build-context", "runtime=docker-image://"+l.runtime,
 		"--label", "org.opencontainers.image.revision="+revision+"-local", "--build-arg", "COMMAND=api",
-		"--file", dir+"/Dockerfile", "--tag", tag, bin)
+		"--file", dir+"/Dockerfile", "--iidfile", iid, "--tag", tag, bin)
+	built := strings.TrimSpace(string(read(t, iid)))
+	l.app = docker(t, "image", "inspect", "--format", "{{.Id}}", tag)
+	if l.app != built {
+		t.Fatal("Invitations image tag differs from the built ID")
+	}
 	t.Cleanup(func() {
-		if err := exec.Command("docker", "image", "rm", tag).Run(); err != nil {
-			t.Error("could not retire Invitations test image")
+		got, err := exec.Command("docker", "image", "inspect", "--format", "{{.Id}}", tag).Output()
+		if err != nil || strings.TrimSpace(string(got)) != built || exec.Command("docker", "image", "rm", tag).Run() != nil {
+			t.Error("could not retire owned Invitations image tag")
 		}
 	})
-	l.app = docker(t, "image", "inspect", "--format", "{{.Id}}", tag)
 	d := delivery{path: l.scratch + "/release", revision: revision, image: l.manifest(t, revision), runtime: l.migrationRuntime(t)}
 	d.hash = run(t, dir, "python3", "-IB", "dev/migrations.py", "package-product", "invitations/api", "app", revision, d.image, d.path)
 	if d.hash != fmt.Sprintf("sha256:%x", sha256.Sum256(read(t, d.path+"/manifest.json"))) {

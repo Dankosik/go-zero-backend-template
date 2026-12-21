@@ -17,10 +17,11 @@ import (
 const faultAPI = "http://127.0.0.1:8084"
 
 type replies struct {
-	dest    net.Conn
-	hold    atomic.Bool
-	seen    chan struct{}
-	release chan struct{}
+	dest      net.Conn
+	hold      atomic.Bool
+	seen      chan struct{}
+	release   chan struct{}
+	forwarded chan error
 }
 
 func (f *replies) Write(b []byte) (int, error) {
@@ -69,10 +70,13 @@ func openRelay(t *testing.T, listener *net.TCPListener) *replies {
 		client.Close()
 		t.Fatal("database connection unavailable")
 	}
-	f := &replies{dest: client, seen: make(chan struct{}, 1), release: make(chan struct{})}
+	f := &replies{dest: client, seen: make(chan struct{}, 1), release: make(chan struct{}), forwarded: make(chan error, 1)}
 	var workers sync.WaitGroup
 	workers.Go(func() { _, _ = io.Copy(db, client) })
-	workers.Go(func() { _, _ = io.Copy(f, db) })
+	workers.Go(func() {
+		_, err := io.Copy(f, db)
+		f.forwarded <- err
+	})
 	t.Cleanup(func() {
 		close(f.release)
 		client.Close()

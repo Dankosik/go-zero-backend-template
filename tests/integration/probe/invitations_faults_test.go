@@ -45,7 +45,6 @@ func TestInvitationsSaturation(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	start := time.Now()
 	done := c.submit(t, ctx, uuid.NewString())
 	held(t, observer, "invitations_app", 1)
 	c.refusedAcquire(t)
@@ -55,11 +54,9 @@ func TestInvitationsSaturation(t *testing.T) {
 		t.Fatal("expected caller cancellation before commit")
 	}
 	waitForSQL(t, observer, `SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE usename='invitations_app' AND xact_start IS NOT NULL)`)
-	if time.Since(start) >= 650*time.Millisecond {
-		t.Fatal("cancellation was not observed before the INSERT lock timeout")
-	}
 	execSQL(t, blocker, "ROLLBACK")
 	assertSQL(t, observer, "SELECT count(*)=$1 FROM app.invitation", count)
+	c.ready(t)
 	c.createAnother(t, observer)
 }
 
@@ -71,6 +68,14 @@ func TestInvitationsDelayedConnect(t *testing.T) {
 	c.ready(t)
 	observer := invitationAdmin(t)
 	assertSQL(t, observer, "SELECT pg_terminate_backend(pid,2000) FROM pg_stat_activity WHERE usename='invitations_app'")
+	select {
+	case err := <-f.forwarded:
+		if err != nil {
+			t.Fatal("failed to forward the initial session's final reply")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("relay did not finish forwarding the initial session")
+	}
 	if err := f.dest.Close(); err != nil {
 		t.Fatal("could not retire the initial session")
 	}

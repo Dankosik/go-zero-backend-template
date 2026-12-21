@@ -151,7 +151,14 @@ func (i *invitations) startup(t *testing.T) {
 	}
 	i.psql(t, "invitations", "ALTER TABLE app.hidden RENAME TO invitation; ALTER TABLE app.invitation ALTER COLUMN email TYPE varchar")
 	fail(invitationDB)
-	i.psql(t, "invitations", "ALTER TABLE app.invitation ALTER COLUMN email TYPE text; REVOKE INSERT(principal_id) ON app.invitation FROM invitations_app")
+	i.psql(t, "invitations", `ALTER TABLE app.invitation ALTER COLUMN email TYPE text;
+		ALTER TABLE app.invitation RENAME COLUMN request_key TO saved_key;
+		ALTER TABLE app.invitation ADD COLUMN request_key text NOT NULL;
+		GRANT INSERT(request_key) ON app.invitation TO invitations_app`)
+	fail(invitationDB)
+	i.psql(t, "invitations", `ALTER TABLE app.invitation DROP COLUMN request_key;
+		ALTER TABLE app.invitation RENAME COLUMN saved_key TO request_key;
+		REVOKE INSERT(principal_id) ON app.invitation FROM invitations_app`)
 	fail(invitationDB)
 	i.psql(t, "invitations", "GRANT INSERT(principal_id) ON app.invitation TO invitations_app")
 	i.migration(t, true, "applied=0")
@@ -195,5 +202,7 @@ func (i *invitations) restart(t *testing.T) {
 		t.Fatal("API restarted during grant or database recovery")
 	}
 	stop(t, id)
-	i.output(t, id)
+	logs := i.output(t, id)
+	invitationDiagnostic(t, logs, "write", "unavailable", "42501")
+	invitationDiagnostic(t, logs, "read", "unavailable", "42501")
 }

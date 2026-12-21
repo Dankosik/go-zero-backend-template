@@ -52,9 +52,17 @@ func invitationClient(t *testing.T) *invitationsClient {
 }
 
 func (c *invitationsClient) request(ctx context.Context, path, key, email string) reply {
-	method, body := http.MethodGet, ""
+	body := ""
 	if email != "" {
-		method, body = http.MethodPost, fmt.Sprintf(`{"email":%q}`, email)
+		body = fmt.Sprintf(`{"email":%q}`, email)
+	}
+	return c.send(ctx, path, key, body)
+}
+
+func (c *invitationsClient) send(ctx context.Context, path, key, body string) reply {
+	method := http.MethodGet
+	if body != "" {
+		method = http.MethodPost
 	}
 	req, err := http.NewRequestWithContext(ctx, method, "https://127.0.0.1:8443"+path, strings.NewReader(body))
 	if err != nil {
@@ -63,7 +71,7 @@ func (c *invitationsClient) request(ctx context.Context, path, key, email string
 	if strings.HasPrefix(path, invitationsPath) {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	if email != "" {
+	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if key != "" {
@@ -127,8 +135,11 @@ func TestInvitationCreate(t *testing.T) {
 	c.request(ctx, invitationsPath, "", invitationEmail).expect(t, 400, "invalid_request")
 	c.request(ctx, invitationsPath, invitationKey, "invalid").expect(t, 400, "invalid_request")
 	c.request(ctx, invitationsPath, invitationKey, "guest@outside.test").expect(t, 400, "invalid_request")
+	body := fmt.Sprintf(`{"email":%q}`, invitationEmail)
+	body += strings.Repeat(" ", 512-len(body))
+	c.send(ctx, invitationsPath, invitationKey, body+" ").expect(t, 413, "too_large")
 	assertSQL(t, admin, "SELECT NOT EXISTS(SELECT FROM app.invitation)")
-	r := c.request(ctx, invitationsPath, invitationKey, invitationEmail)
+	r := c.send(ctx, invitationsPath, invitationKey, body)
 	var created struct {
 		ID string `json:"id"`
 	}
@@ -183,14 +194,14 @@ func TestInvitationGrants(t *testing.T) {
 	}
 	ctx := t.Context()
 	defer app.Close(ctx)
-	for n, grant := range []string{"INSERT(principal_id)", "SELECT(tenant_id)"} {
+	for n, grant := range []string{"INSERT(principal_id)", "INSERT(id)", "SELECT(tenant_id)"} {
 		execSQL(t, admin, "REVOKE "+grant+" ON app.invitation FROM invitations_app")
 		if err := app.Ping(ctx); err != nil {
 			t.Fatal("expected a reachable database after revocation")
 		}
 		c.request(ctx, "/livez", "", "").expect(t, 200, "")
 		c.request(ctx, "/readyz", "", "").expect(t, 503, "unavailable")
-		if n == 0 {
+		if strings.HasPrefix(grant, "INSERT") {
 			c.readOriginal(t)
 			c.request(ctx, invitationsPath, uuid.NewString(), invitationEmail).expect(t, 503, "dependency_unavailable")
 		} else {
@@ -228,6 +239,6 @@ func TestInvitationRestored(t *testing.T) {
 	c.ready(t)
 	c.readOriginal(t)
 	admin := invitationAdmin(t)
-	assertSQL(t, admin, "SELECT count(*)=3 FROM app.invitation")
+	assertSQL(t, admin, "SELECT count(*)=4 FROM app.invitation")
 	c.createAnother(t, admin)
 }

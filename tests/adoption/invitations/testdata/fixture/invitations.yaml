@@ -1,7 +1,7 @@
 ListenOn: 127.0.0.1:8443
 TimeoutMillis: 2000
 ShutdownWaitMillis: 5000
-MaxBytes: 4096
+MaxBytes: 512
 MaxConcurrent: 8
 TLS:
   CertFile: /config/server.crt
