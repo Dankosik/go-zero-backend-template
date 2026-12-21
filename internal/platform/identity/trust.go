@@ -73,7 +73,7 @@ func NewTrust(cfg Config) (*Trust, error) {
 func validIssuer(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.String() != raw ||
-		strings.HasSuffix(u.Host, ":") || strings.ContainsAny(raw, "?#%") || path.Clean(u.Path) != u.Path {
+		strings.HasSuffix(u.Host, ":") || strings.ContainsAny(raw, "?#%*;") || path.Clean(u.Path) != u.Path {
 		return false
 	}
 	if port := u.Port(); port != "" {
@@ -82,7 +82,7 @@ func validIssuer(raw string) bool {
 			return false
 		}
 	}
-	return path.Base(path.Dir(u.Path)) == "realms" && !strings.ContainsAny(u.Path, "*;")
+	return path.Base(path.Dir(u.Path)) == "realms"
 }
 
 func (t *Trust) Issuer() string { return t.cfg.Issuer }

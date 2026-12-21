@@ -22,7 +22,7 @@ func (t *Trust) fetch() (keyfunc.Keyfunc, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK || resp.ContentLength > t.cfg.MaxBytes {
 		return nil, ErrUnavailable
 	}
