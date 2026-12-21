@@ -428,23 +428,38 @@ func TestZeroTrustFailsClosed(t *testing.T) {
 	defer srv.Close()
 
 	var zero identity.Trust
-	if resp, err := zero.Client().Get(srv.URL); !errors.Is(err, identity.ErrUnavailable) || hits.Load() != 0 {
-		if resp != nil {
-			_ = resp.Body.Close()
-		}
-		t.Fatalf("zero Trust.Client() did not fail closed: err=%v hits=%d", err, hits.Load())
-	}
-	zero.Close()
-	var nilTrust *identity.Trust
-	nilTrust.Close()
-	if nilTrust.Issuer() != "" {
-		t.Fatal("nil Trust returned non-empty issuer")
-	}
-	if resp, err := nilTrust.Client().Get(srv.URL); !errors.Is(err, identity.ErrUnavailable) || hits.Load() != 0 {
-		if resp != nil {
-			_ = resp.Body.Close()
-		}
-		t.Fatalf("nil Trust.Client() did not fail closed: err=%v hits=%d", err, hits.Load())
+	profile := identity.Profile{ClientID: "web", Audience: "api"}
+	for _, tc := range []struct {
+		name  string
+		trust *identity.Trust
+	}{
+		{"zero", &zero},
+		{"nil", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if resp, err := tc.trust.Client().Get(srv.URL); !errors.Is(err, identity.ErrUnavailable) || hits.Load() != 0 {
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				t.Fatalf("Client() did not fail closed: err=%v hits=%d", err, hits.Load())
+			}
+			tc.trust.Close()
+			if tc.trust.Issuer() != "" {
+				t.Fatal("uninitialized Trust returned non-empty issuer")
+			}
+			if err := tc.trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
+				t.Fatalf("Ready() = %v, want ErrUnavailable", err)
+			}
+			if _, err := tc.trust.Access(t.Context(), "a.b.c", profile); !errors.Is(err, identity.ErrUnavailable) {
+				t.Fatalf("Access() = %v, want ErrUnavailable", err)
+			}
+			if _, err := tc.trust.ID(t.Context(), "a.b.c", "web", "nonce", "access", false); !errors.Is(err, identity.ErrUnavailable) {
+				t.Fatalf("ID() = %v, want ErrUnavailable", err)
+			}
+			if _, err := tc.trust.Logout(t.Context(), "a.b.c", "web"); !errors.Is(err, identity.ErrUnavailable) {
+				t.Fatalf("Logout() = %v, want ErrUnavailable", err)
+			}
+		})
 	}
 
 	s := newKeySource(t)

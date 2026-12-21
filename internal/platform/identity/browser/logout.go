@@ -96,11 +96,7 @@ func (s *Server) signedOut(w http.ResponseWriter, r *http.Request) {
 		reject(w, r, "sso", 400)
 		return
 	}
-	a, err := s.claim(r, one(query["state"]), true)
-	if err == nil {
-		err = s.finish(r.Context(), a)
-	}
-	if err != nil {
+	if err := s.consumeLogout(r, one(query["state"])); err != nil {
 		reject(w, r, "sso", status(err, 400))
 		return
 	}
@@ -119,7 +115,7 @@ func (s *Server) backchannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	if r.ParseForm() != nil || one(r.PostForm["logout_token"]) == "" {
+	if r.ParseForm() != nil || len(r.PostForm) != 1 || one(r.PostForm["logout_token"]) == "" {
 		reject(w, r, "backchannel", 400)
 		return
 	}

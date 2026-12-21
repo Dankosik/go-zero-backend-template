@@ -11,6 +11,9 @@ import (
 )
 
 func (t *Trust) Access(ctx context.Context, raw string, p Profile) (Access, error) {
+	if t == nil || t.ctx == nil {
+		return Access{}, ErrUnavailable
+	}
 	if p.Validate() != nil {
 		return Access{}, ErrInvalid
 	}
@@ -59,6 +62,9 @@ func clientMatches(c jwt.MapClaims, client string) bool {
 }
 
 func (t *Trust) verifier(ctx context.Context, raw, clientID, typ string) (*oidc.IDTokenVerifier, error) {
+	if t == nil || t.ctx == nil {
+		return nil, ErrUnavailable
+	}
 	if !validName(clientID) {
 		return nil, ErrInvalid
 	}

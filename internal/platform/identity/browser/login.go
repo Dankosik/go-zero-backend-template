@@ -44,7 +44,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		reject(w, r, "callback", 400)
 		return
 	}
-	a, err := s.claim(r, one(q["state"]), false)
+	a, err := s.claim(r, one(q["state"]))
 	if err != nil {
 		reject(w, r, "callback", status(err, 400))
 		return

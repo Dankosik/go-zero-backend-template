@@ -27,6 +27,7 @@ func (t *Trust) fetch() (keyfunc.Keyfunc, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK || resp.ContentLength > t.cfg.MaxBytes {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		return nil, ErrUnavailable
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, t.cfg.MaxBytes+1))

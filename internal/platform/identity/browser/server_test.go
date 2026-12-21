@@ -2,6 +2,7 @@ package browser_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -84,5 +85,56 @@ func TestClosedByDefault(t *testing.T) {
 		if w.Code != want || w.Header().Get("Location") != "" {
 			t.Errorf("%s returned %d, want %d", endpoint, w.Code, want)
 		}
+	}
+}
+
+func TestZeroBrowserServerFailsClosed(t *testing.T) {
+	var zero browser.Server
+	for _, tc := range []struct {
+		name string
+		auth *browser.Server
+	}{
+		{"zero", &zero},
+		{"nil", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.auth.PruneSessions(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
+				t.Fatalf("PruneSessions = %v, want ErrUnavailable", err)
+			}
+			if err := tc.auth.PruneAttempts(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
+				t.Fatalf("PruneAttempts = %v, want ErrUnavailable", err)
+			}
+			tc.auth.Register(nil)
+			server, err := web.New("account", local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 1000, MaxConcurrent: 4, MaxBytes: 4096}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.auth.Register(server)
+			server.AddRoute(rest.Route{Method: "GET", Path: "/new", Handler: func(http.ResponseWriter, *http.Request) { t.Fatal("unprotected route") }})
+			h, err := rest.NewServerless(server)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, req := range []struct {
+				method, path string
+				want         int
+			}{
+				{http.MethodGet, "/livez", 200},
+				{http.MethodGet, "/readyz", 200},
+				{http.MethodGet, "/new", 503},
+				{http.MethodGet, "/auth/login", 503},
+				{http.MethodGet, "/auth/session", 503},
+				{http.MethodPost, "/auth/logout", 503},
+				{http.MethodPost, "/auth/logout/sso", 503},
+				{http.MethodPost, "/auth/backchannel-logout", 503},
+			} {
+				w := httptest.NewRecorder()
+				r := httptest.NewRequest(req.method, req.path, nil)
+				h.Serve(w, r)
+				if w.Code != req.want {
+					t.Errorf("%s %s returned %d, want %d", req.method, req.path, w.Code, req.want)
+				}
+			}
+		})
 	}
 }

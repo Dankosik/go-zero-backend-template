@@ -66,7 +66,7 @@ func (s *Server) begin(w http.ResponseWriter, r *http.Request, previous string, 
 	return a, nil
 }
 
-func (s *Server) claim(r *http.Request, state string, signingOut bool) (attempt, error) {
+func (s *Server) claim(r *http.Request, state string) (attempt, error) {
 	cookies := r.CookiesNamed(bindingCookie)
 	if state == "" || len(cookies) != 1 || cookies[0].Value == "" {
 		return attempt{}, identity.ErrInvalid
@@ -75,10 +75,10 @@ func (s *Server) claim(r *http.Request, state string, signingOut bool) (attempt,
 	err := s.pool.QueryRow(r.Context(), `
 		UPDATE identity_attempts SET claimed=true
 		WHERE state_hash=$1 AND binding_hash=$2 AND issuer=$3 AND client_id=$4 AND origin=$5
-		  AND signing_out=$6 AND NOT claimed AND expires_at>clock_timestamp()
+		  AND NOT signing_out AND NOT claimed AND expires_at>clock_timestamp()
 		RETURNING verifier,nonce,previous`,
-		cookieHash(state), cookieHash(cookies[0].Value), s.trust.Issuer(), s.cfg.ClientID, s.cfg.Origin,
-		signingOut).Scan(&a.verifier, &a.nonce, &a.previous)
+		cookieHash(state), cookieHash(cookies[0].Value), s.trust.Issuer(), s.cfg.ClientID, s.cfg.Origin).
+		Scan(&a.verifier, &a.nonce, &a.previous)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return attempt{}, identity.ErrInvalid
 	}
@@ -88,8 +88,16 @@ func (s *Server) claim(r *http.Request, state string, signingOut bool) (attempt,
 	return a, nil
 }
 
-func (s *Server) finish(ctx context.Context, a attempt) error {
-	tag, err := s.pool.Exec(ctx, "DELETE FROM identity_attempts WHERE state_hash=$1 AND claimed AND expires_at>clock_timestamp()", cookieHash(a.state))
+func (s *Server) consumeLogout(r *http.Request, state string) error {
+	cookies := r.CookiesNamed(bindingCookie)
+	if state == "" || len(cookies) != 1 || cookies[0].Value == "" {
+		return identity.ErrInvalid
+	}
+	tag, err := s.pool.Exec(r.Context(), `
+		DELETE FROM identity_attempts
+		WHERE state_hash=$1 AND binding_hash=$2 AND issuer=$3 AND client_id=$4 AND origin=$5
+		  AND signing_out AND NOT claimed AND expires_at>clock_timestamp()`,
+		cookieHash(state), cookieHash(cookies[0].Value), s.trust.Issuer(), s.cfg.ClientID, s.cfg.Origin)
 	if err != nil {
 		return identity.ErrUnavailable
 	}

@@ -25,6 +25,36 @@ func AccountID(ctx context.Context) (uuid.UUID, bool) {
 }
 
 func (s *Server) Register(server *rest.Server) {
+	if server == nil {
+		return
+	}
+	if s == nil || s.pool == nil || s.trust == nil || s.trust.Issuer() == "" || s.accounts == nil || s.cfg.Origin == "" {
+		unavailable := func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			reject(w, r, "server", http.StatusServiceUnavailable)
+		}
+		server.Use(func(next http.HandlerFunc) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				escaped := r.URL.EscapedPath()
+				if r.Method == http.MethodGet && (escaped == "/livez" || escaped == "/readyz") {
+					next(w, r)
+					return
+				}
+				unavailable(w, r)
+			}
+		})
+		server.AddRoutes([]rest.Route{
+			{Method: "GET", Path: "/auth/login", Handler: unavailable},
+			{Method: "GET", Path: "/auth/callback", Handler: unavailable},
+			{Method: "GET", Path: "/auth/session", Handler: unavailable},
+			{Method: "POST", Path: "/auth/logout", Handler: unavailable},
+			{Method: "POST", Path: "/auth/logout/sso", Handler: unavailable},
+			{Method: "GET", Path: "/auth/signed-out", Handler: unavailable},
+			{Method: "POST", Path: "/auth/backchannel-logout", Handler: unavailable},
+		})
+		return
+	}
 	routes := []rest.Route{
 		{Method: "GET", Path: "/auth/login", Handler: s.login},
 		{Method: "GET", Path: "/auth/callback", Handler: s.callback},
@@ -120,7 +150,7 @@ func sessionCookie(r *http.Request) (string, bool) {
 
 func (s *Server) sameOrigin(r *http.Request) bool {
 	site := r.Header.Values("Sec-Fetch-Site")
-	return one(r.Header.Values("Origin")) == s.cfg.Origin && (len(site) == 0 || one(site) == "same-origin")
+	return s.cfg.Origin != "" && one(r.Header.Values("Origin")) == s.cfg.Origin && (len(site) == 0 || one(site) == "same-origin")
 }
 
 func one(values []string) string {

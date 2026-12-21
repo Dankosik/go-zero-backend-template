@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -88,6 +89,84 @@ func TestRefreshSingleSenderAndLogout(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRefreshConcurrentClaimRace(t *testing.T) {
+	f := newSessionTest(t)
+	ctx := t.Context()
+	a, b := f.replica(t), f.replica(t)
+	cookie := f.login(t, a, "device-a", nil)
+	f.provider.Advance(6 * time.Minute)
+	rotated := rotatedPair(t, f.provider)
+	arrived := make(chan struct{}, 2)
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	f.provider.Refresh(func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		select {
+		case <-release:
+			_ = json.NewEncoder(w).Encode(rotated)
+		case <-r.Context().Done():
+		}
+	})
+	lockTx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = lockTx.Rollback(cleanup)
+	}()
+	if _, err := lockTx.Exec(ctx, "LOCK TABLE identity_sessions IN SHARE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan error, 2)
+	for _, s := range []*Server{a, b} {
+		go func() {
+			_, _, err := s.load(ctx, cookie, false)
+			results <- err
+		}()
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		var waiting int
+		if err := lockTx.QueryRow(ctx, `SELECT count(*) FROM pg_locks
+			WHERE relation = 'identity_sessions'::regclass AND mode = 'RowExclusiveLock' AND NOT granted`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected two replicas racing on refresh claim, saw %d waiters", waiting)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := lockTx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-arrived:
+	case <-time.After(3 * time.Second):
+		t.Fatal("winning replica did not reach provider")
+	}
+	first := <-results
+	if !errors.Is(first, identity.ErrUnavailable) {
+		t.Fatalf("losing replica error = %v, want ErrUnavailable", first)
+	}
+	unblock()
+	if second := <-results; second != nil {
+		t.Fatalf("winning replica error = %v, want nil", second)
+	}
+	if f.provider.Refreshes() != 1 {
+		t.Fatalf("provider received %d refresh submissions, want 1", f.provider.Refreshes())
+	}
+	f.check(t, b, cookie, false, nil)
+	if refresh, unavailable, err := b.revoke(ctx, cookie); err != nil || unavailable || refresh != rotated.Refresh {
+		t.Fatalf("rotated token missing after claim race: %v", err)
 	}
 }
 
