@@ -1,0 +1,51 @@
+package jobs
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
+)
+
+func Main(owner, configFile string, run func(context.Context, *pgxpool.Pool) error) {
+	ctx, stop := local.WorkerContext(4 * time.Second)
+	defer stop()
+	file := flag.String("f", configFile, "worker configuration")
+	flag.Parse()
+	if err := serve(ctx, owner, *file, run); err != nil {
+		reason := StartupReason(err)
+		if errors.Is(err, postgres.ErrConfig) {
+			reason = "worker_config_invalid"
+		}
+		fmt.Fprintln(os.Stderr, owner, "jobs failed", reason)
+		os.Exit(1)
+	}
+}
+
+func serve(ctx context.Context, owner, file string, run func(context.Context, *pgxpool.Pool) error) error {
+	defer local.StartWorkerTrace(owner + "-jobs")()
+	var c struct{ Postgres postgres.Config }
+	if err := local.Load(file, &c); err != nil {
+		return postgres.ErrConfig
+	}
+	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
+	pool, err := postgres.NewWorkerPool(startup, owner, c.Postgres)
+	cancel()
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	err = run(ctx, pool)
+	if errors.Is(err, ErrDrainTimeout) {
+		fmt.Fprintln(os.Stderr, ErrDrainTimeout)
+		os.Exit(1)
+	}
+	return err
+}

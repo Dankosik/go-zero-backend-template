@@ -25,13 +25,14 @@ func NewSource(version int64, name string, data []byte) Source {
 
 type manifest struct {
 	Profile
-	Owner    string   `json:"owner"`
-	Target   string   `json:"target"`
-	Revision string   `json:"revision"`
-	Image    string   `json:"image"`
-	Binary   string   `json:"binary"`
-	Check    string   `json:"check"`
-	Files    []Source `json:"files"`
+	Owner          string   `json:"owner"`
+	Target         string   `json:"target"`
+	Revision       string   `json:"revision"`
+	Image          string   `json:"image"`
+	Binary         string   `json:"binary"`
+	Check          string   `json:"check"`
+	ExtensionCheck string   `json:"extension_check,omitzero"`
+	Files          []Source `json:"files"`
 }
 
 type Profile struct {
@@ -106,41 +107,51 @@ func regularFile(name string) ([]byte, error) {
 	return data, nil
 }
 
-func (o Options) admit(profile Profile, files []Source) (string, string, error) {
-	var check []byte
+func (o Options) admit(profile Profile, files []Source) (string, []string, error) {
+	var queries []string
+	var check, extensionCheck string
 	if o.VerifyFile != "" {
-		var err error
-		check, err = regularFile(o.VerifyFile)
-		if err != nil || strings.TrimSpace(string(check)) == "" {
-			return "", "", ErrBundle
+		data, err := regularFile(o.VerifyFile)
+		if err != nil || strings.TrimSpace(string(data)) == "" {
+			return "", nil, ErrBundle
 		}
+		check = digest(data)
+		queries = append(queries, string(data))
+	}
+	if o.Extension != "" {
+		data, err := regularFile(filepath.Join(o.Extension, "verify.sql"))
+		if check == "" || err != nil || strings.TrimSpace(string(data)) == "" {
+			return "", nil, ErrBundle
+		}
+		extensionCheck = digest(data)
+		queries = append(queries, string(data))
 	}
 	record := filepath.Join(filepath.Dir(o.Dir), "manifest.json")
 	r := o.Release
 	if r == nil {
 		if _, err := os.Lstat(record); !errors.Is(err, os.ErrNotExist) {
-			return "", "", ErrBundle
+			return "", nil, ErrBundle
 		}
-		return "local", string(check), nil
+		return "local", queries, nil
 	}
 	if len(check) == 0 || !commitName.MatchString(r.Revision) || !digestName.MatchString(r.Image) || !digestName.MatchString(r.Manifest) {
-		return "", "", ErrBundle
+		return "", nil, ErrBundle
 	}
 	data, err := regularFile(record)
 	if err != nil || digest(data) != r.Manifest {
-		return "", "", ErrBundle
+		return "", nil, ErrBundle
 	}
 	var m manifest
 	if json.Unmarshal(data, &m, json.RejectUnknownMembers(true)) != nil || m.Owner != o.Owner || m.Revision != r.Revision ||
-		m.Image != r.Image || !slices.Equal(m.Files, files) || !m.Profile.Equal(profile) || m.Check != digest(check) {
-		return "", "", ErrBundle
+		m.Image != r.Image || !slices.Equal(m.Files, files) || !m.Profile.Equal(profile) || m.Check != check || m.ExtensionCheck != extensionCheck {
+		return "", nil, ErrBundle
 	}
 	if service, command, ok := strings.Cut(m.Target, "/"); !ok || service != o.Owner || command == "" || strings.Contains(command, "/") {
-		return "", "", ErrBundle
+		return "", nil, ErrBundle
 	}
 	binary, err := executableDigest()
 	if err != nil || m.Binary != binary {
-		return "", "", ErrBundle
+		return "", nil, ErrBundle
 	}
-	return r.Manifest, string(check), nil
+	return r.Manifest, queries, nil
 }

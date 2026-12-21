@@ -55,6 +55,18 @@ func (inv Invitations) classifyAndObserve(ctx context.Context, phase string, sta
 	return result
 }
 
+func (inv Invitations) writeResult(ctx context.Context, phase string, start time.Time, err error) error {
+	if phase == "commit" || phase == "rollback" {
+		_, cause := postgres.Classify(ctx, err)
+		inv.observe(ctx, phase, time.Since(start), err, cause)
+		return err
+	}
+	if err != nil {
+		return inv.classifyAndObserve(ctx, phase, start, err)
+	}
+	return nil
+}
+
 func outcome(err error) string {
 	switch {
 	case err == nil:

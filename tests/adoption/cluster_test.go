@@ -23,6 +23,7 @@ const pgImage = probe.PostgresImage
 
 type lab struct {
 	root, checkout, scratch, arch, network, pg, runtime, app, config string
+	extension                                                        string
 }
 
 type composition struct {

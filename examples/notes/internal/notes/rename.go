@@ -41,59 +41,30 @@ func (n Notes) Rename(parent context.Context, edit Edit) (EditResult, error) {
 	if err != nil {
 		return EditResult{}, err
 	}
-	defer conn.Release()
-
-	start := time.Now()
-	tx, err := conn.BeginTx(work, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-	if err != nil {
-		err = commandFailure(work, err)
-		n.observe(work, "begin", start, err)
-		return EditResult{}, err
-	}
-	defer n.rollback(parent, tx)
-	n.observe(work, "begin", start, nil)
-
-	start = time.Now()
-	result, err := save(work, tx, n.SpaceID, edit)
-	n.observe(work, "write", start, err)
-	if err != nil {
-		return EditResult{}, err
-	}
-	if !result.Changed {
-		return result, nil
-	}
-	start = time.Now()
-	if err := work.Err(); err != nil {
-		n.observe(work, "before_commit", start, err)
-		return EditResult{}, err
-	}
-
-	err = commitFailure(postgres.Commit(op, tx))
-	n.observe(op, "commit", start, err)
-	if err != nil {
-		return EditResult{}, err
-	}
-	return result, nil
+	return postgres.Write(op, work, conn, n.writeResult, func(tx pgx.Tx) (EditResult, bool, error) {
+		result, err := save(work, tx, n.SpaceID, edit)
+		return result, result.Changed, err
+	})
 }
 
-func (n Notes) rollback(parent context.Context, tx pgx.Tx) {
-	start := time.Now()
-	if err := postgres.Rollback(parent, tx); !errors.Is(err, pgx.ErrTxClosed) {
-		n.observe(parent, "rollback", start, err)
+func (n Notes) writeResult(ctx context.Context, phase string, start time.Time, err error) error {
+	if phase == "commit" {
+		err = commitFailure(err)
+	} else if err != nil && phase != "rollback" {
+		err = commandFailure(ctx, err)
 	}
+	n.observe(ctx, phase, start, err)
+	return err
 }
 
 func save(ctx context.Context, tx pgx.Tx, spaceID int64, edit Edit) (EditResult, error) {
-	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout='650ms'; SET LOCAL statement_timeout='750ms'`); err != nil {
-		return EditResult{}, commandFailure(ctx, err)
-	}
 	op := pgtype.UUID{Bytes: edit.Op, Valid: true}
 	tag, err := tx.Exec(ctx, `INSERT INTO app.edit (space_id, actor, op, note_id, expected, title)
 		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (space_id, actor, op) DO NOTHING`,
 		spaceID, edit.Actor, op, edit.ID, edit.Expected, edit.Title)
 	if err != nil {
-		return EditResult{}, commandFailure(ctx, err)
+		return EditResult{}, err
 	}
 	if tag.RowsAffected() == 0 {
 		var id, expected int64
@@ -104,7 +75,7 @@ func save(ctx context.Context, tx pgx.Tx, spaceID int64, edit Edit) (EditResult,
 			return EditResult{}, ErrOutcomeUnknown
 		}
 		if err != nil {
-			return EditResult{}, commandFailure(ctx, err)
+			return EditResult{}, err
 		}
 		if id != edit.ID || expected != edit.Expected || title != edit.Title {
 			return EditResult{}, ErrConflict
@@ -120,7 +91,7 @@ func save(ctx context.Context, tx pgx.Tx, spaceID int64, edit Edit) (EditResult,
 		return EditResult{}, ErrConflict
 	}
 	if err != nil {
-		return EditResult{}, commandFailure(ctx, err)
+		return EditResult{}, err
 	}
 	if revision != edit.Expected+1 {
 		return EditResult{}, ErrInvariant

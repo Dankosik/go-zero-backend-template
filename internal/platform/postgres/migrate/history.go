@@ -57,7 +57,7 @@ func (g *releaseLock) SessionLock(ctx context.Context, conn *sql.Conn) error {
 	if err := g.SessionLocker.SessionLock(ctx, conn); err != nil {
 		return failure(ctx, errSession)
 	}
-	if err := g.inspect(ctx, conn, false, ""); err != nil {
+	if err := g.inspect(ctx, conn, false, nil); err != nil {
 		return errors.Join(err, g.SessionUnlock(ctx, conn))
 	}
 	return nil
@@ -72,7 +72,7 @@ func (g *releaseLock) SessionUnlock(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
-func (g *releaseLock) verify(ctx context.Context, db *sql.DB, checkSQL string) (err error) {
+func (g *releaseLock) verify(ctx context.Context, db *sql.DB, checkSQL []string) (err error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return failure(ctx, errSession)
@@ -85,7 +85,7 @@ func (g *releaseLock) verify(ctx context.Context, db *sql.DB, checkSQL string) (
 	return g.inspect(ctx, conn, true, checkSQL)
 }
 
-func (g *releaseLock) inspect(ctx context.Context, conn *sql.Conn, complete bool, checkSQL string) (err error) {
+func (g *releaseLock) inspect(ctx context.Context, conn *sql.Conn, complete bool, checkSQL []string) (err error) {
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: complete})
 	if err != nil {
 		return failure(ctx, errSession)
@@ -124,8 +124,13 @@ func (g *releaseLock) inspect(ctx context.Context, conn *sql.Conn, complete bool
 		}
 	}
 	if complete {
-		if (checkSQL == "" && g.release != "local") || (checkSQL != "" && !passes(ctx, tx, checkSQL)) {
+		if len(checkSQL) == 0 && g.release != "local" {
 			return failure(ctx, ErrPostconditions)
+		}
+		for _, query := range checkSQL {
+			if !passes(ctx, tx, query) {
+				return failure(ctx, ErrPostconditions)
+			}
 		}
 		return ctx.Err()
 	}

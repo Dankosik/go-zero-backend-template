@@ -57,11 +57,18 @@ var migrationOutcome = regexp.MustCompile("^(postgres_config|postgres_target|mig
 func (l *lab) migrate(t *testing.T, owner, expect string) {
 	t.Helper()
 	service := l.checkout + "/examples/" + owner
-	id := l.start(t, "65532:65532", "/migrate", []string{"--workdir", "/service", "--mount", bind(l.scratch+"/migrate", "/migrate"),
+	options := []string{"--workdir", "/service", "--mount", bind(l.scratch+"/migrate", "/migrate"),
 		"--mount", bind(l.scratch+"/"+owner+"_migrator", "/run/migration"),
 		"--mount", bind(service+"/migrations", "/service/migrations"),
 		"--mount", bind(service+"/verify.sql", "/service/verify.sql"),
-		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS=127.0.0.1:5432"}, l.runtime)
+		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS=127.0.0.1:5432"}
+	if l.extension != "" {
+		for _, file := range []string{"migrations", "verify.sql"} {
+			path := "/" + l.extension + "/" + file
+			options = append(options, "--mount", bind(service+path, "/service"+path))
+		}
+	}
+	id := l.start(t, "65532:65532", "/migrate", options, l.runtime)
 	code := 0
 	if !strings.HasPrefix(expect, "applied=") {
 		code = 1
