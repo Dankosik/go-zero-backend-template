@@ -132,6 +132,14 @@ func TestConfigValidation(t *testing.T) {
 	if _, err := telemetry.Start(t.Context(), "Bad Service", telemetry.Config{}); !errors.Is(err, telemetry.ErrConfig) {
 		t.Fatal("accepted invalid service name")
 	}
+	yamlFile := filepath.Join(t.TempDir(), "service.yaml")
+	if err := os.WriteFile(yamlFile, []byte("Telemetry:\n  Enabled: true\n  Endpoint: "+endpoint+"\n  CAFile: "+caFile+"\n  SampleRatio: 1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var loaded struct{ Telemetry *telemetry.Config }
+	if err := local.LoadWithOptional(yamlFile, &loaded); err != nil || loaded.Telemetry == nil || !loaded.Telemetry.Enabled || loaded.Telemetry.ExportIntervalMs != 0 {
+		t.Fatalf("failed loading YAML telemetry config: %+v (%v)", loaded.Telemetry, err)
+	}
 }
 
 type syncBuffer struct {

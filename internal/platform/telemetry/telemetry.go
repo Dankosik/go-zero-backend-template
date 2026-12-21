@@ -35,11 +35,11 @@ const (
 var ErrConfig = errors.New("telemetry_config")
 
 type Config struct {
-	Enabled          bool    `json:",optional"`
-	Endpoint         string  `json:",optional"`
-	CAFile           string  `json:",optional"`
-	SampleRatio      float64 `json:",optional"`
-	ExportIntervalMs int64   `json:",optional"`
+	Enabled          bool
+	Endpoint         string
+	CAFile           string
+	SampleRatio      float64
+	ExportIntervalMs int64
 }
 
 func (c Config) Validate() error {

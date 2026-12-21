@@ -26,7 +26,7 @@ type Config struct {
 	local.Server
 	TLS       web.TLS
 	Postgres  postgres.Config
-	Telemetry telemetry.Config `json:",optional"`
+	Telemetry *telemetry.Config
 	TeamID    string
 	Identity  struct {
 		identity.Profile
@@ -42,7 +42,7 @@ func LoadConfig(args []string) (Config, error) {
 	flags.SetOutput(io.Discard)
 	file := flags.String("f", "", "service configuration")
 	var c Config
-	if flags.Parse(args) != nil || flags.NArg() != 0 || local.Load(*file, &c) != nil {
+	if flags.Parse(args) != nil || flags.NArg() != 0 || local.LoadWithOptional(*file, &c) != nil {
 		return Config{}, ErrConfig
 	}
 	return c, nil
@@ -76,8 +76,10 @@ func (c Config) Validate() error {
 	if c.TimeoutMillis <= svc.WriteReserve.Milliseconds() {
 		return errors.New("TimeoutMillis must leave time for a write")
 	}
-	if err := c.Telemetry.Validate(); err != nil {
-		return err
+	if c.Telemetry != nil {
+		if err := c.Telemetry.Validate(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -113,7 +115,11 @@ func Run(startup context.Context, c Config, delivery *Delivery) error {
 	if delivery != nil && (delivery.Enqueue == nil || delivery.AccessSQL == "") {
 		return ErrConfig
 	}
-	tel, err := telemetry.Start(startup, "invitations", c.Telemetry)
+	var telCfg telemetry.Config
+	if c.Telemetry != nil {
+		telCfg = *c.Telemetry
+	}
+	tel, err := telemetry.Start(startup, "invitations", telCfg)
 	if err != nil {
 		return err
 	}

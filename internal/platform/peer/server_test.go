@@ -190,7 +190,7 @@ func TestRPCTracingPropagatesOnlyTraceparentAndDropsPeerIP(t *testing.T) {
 			t.Errorf("span %s trace = %s, want %s", span.Name(), span.SpanContext().TraceID(), parentTrace)
 		}
 		for _, kv := range span.Attributes() {
-			k, v := string(kv.Key), kv.Value.Emit()
+			k, v := string(kv.Key), kv.Value.String()
 			if strings.HasPrefix(k, "net.peer.") || strings.Contains(v, private) {
 				t.Errorf("unsafe span attribute %s=%s", k, v)
 			}

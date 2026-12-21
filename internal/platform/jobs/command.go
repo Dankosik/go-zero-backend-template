@@ -33,12 +33,16 @@ func Main(owner, configFile string, run func(context.Context, *pgxpool.Pool) err
 func serve(ctx context.Context, owner, file string, run func(context.Context, *pgxpool.Pool) error) error {
 	var c struct {
 		Postgres  postgres.Config
-		Telemetry telemetry.Config `json:",optional"`
+		Telemetry *telemetry.Config
 	}
-	if err := local.Load(file, &c); err != nil {
+	if err := local.LoadWithOptional(file, &c); err != nil {
 		return postgres.ErrConfig
 	}
-	tel, err := telemetry.Start(ctx, owner+"-jobs", c.Telemetry)
+	var telCfg telemetry.Config
+	if c.Telemetry != nil {
+		telCfg = *c.Telemetry
+	}
+	tel, err := telemetry.Start(ctx, owner+"-jobs", telCfg)
 	if err != nil {
 		return err
 	}
