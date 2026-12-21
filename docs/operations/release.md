@@ -48,7 +48,20 @@ Use `go run ./dev/migrate --check < path/to/migration.sql` to check the same sou
 
 Goose owns the transaction for each ordinary file. Put each dollar-quoted function or `DO` statement between unindented `-- +goose StatementBegin` and `-- +goose StatementEnd` lines. Terminate it with a semicolon before the closing directive. Quoted text may contain `/*`, semicolons and transaction keywords. Keep block comments out of the surrounding SQL. Use `-- +goose NO TRANSACTION` before `-- +goose Up` only for one `CREATE INDEX CONCURRENTLY` or `CREATE UNIQUE INDEX CONCURRENTLY` on an `app` table with a simple unqualified index name. Reserve `DROP INDEX` and `REINDEX` for operator maintenance.
 
-For each database command keep `images/S/C/migration/` with the separate static Linux amd64 migrator, manifest, ordered SQL and verification query. The manifest binds the target, revision, application index, executable, SQL, query, required roles and optional River module, line and migrations. Compare the package with the scan subject and the manifest digest recorded by both the image and the smoke run. The [probe](../../deploy/README.md#data-commands) runs these exact inputs against a fresh database. Expansion of a populated database needs its own evidence.
+An [independent product](../development/README.md#persist-invitations-in-postgresql) supplies the command ID, the union of runtime roles in the order shown by `go run ./dev/migrate --plan invitations`, the committed revision and the digest from the corresponding application build. The product build must establish that correspondence. Keep `.tools/` ignored if downloading the pinned Squawk. Use a clean Git checkout, a new destination outside it and the preceding approved product commit as `base`. Only a first release can use an empty base.
+
+```sh
+set -eu
+export GOWORK=off GOENV=off GOTOOLCHAIN=local GOFLAGS=''
+revision=$(git rev-parse HEAD)
+python3 -IB dev/migrations.py check "$base"
+manifest_digest=$(python3 -IB dev/migrations.py package-product invitations/api app \
+  "$revision" "$image_digest" "$dest")
+```
+
+The template's `package TARGET DIGEST DEST` uses its command inventory. Both paths produce one format. For a template database command keep `images/S/C/migration/` with the separate static Linux amd64 migrator, manifest, ordered SQL and verification query. The manifest binds the target, revision, application image, executable, SQL, query, required roles and optional River module, line and migrations. Compare the package with the scan subject and the manifest digest recorded by both the image and the smoke run. The [probe](../../deploy/README.md#data-commands) runs these exact inputs against a fresh database. Expansion of a populated database needs its own evidence.
+
+On a fresh cluster the operator runs [postgres.sql](../../deploy/postgres.sql) with `psql -X -v owner=invitations -v roles=app -f deploy/postgres.sql`, issues separate SCRAM passwords and withholds application CONNECT. Supply `DATA_ADDRESS`, `DATA_CA_FILE` and `DATA_PASSWORD_FILE` only to the migration job, using the migrator password. Use a direct or session-affine path. Preserve the approved manifest digest outside the package and the database.
 
 Before rollout compare every command sharing the database against the same owner profile. Authenticate the manifest digest and executable independently. Reject stale inputs. Serialize rollout per database. In the verified read-only migration directory use the operator-provided migration login.
 
@@ -56,7 +69,9 @@ Before rollout compare every command sharing the database against the same owner
 ./migrate "$owner" --release "$revision" "$image_digest" "$manifest_digest"
 ```
 
-Inspect the journal, admitted hashes, object definitions, role grants, verification result and application readiness before allowing writes. The SQL advisory lock ends before this operator decision. Keep applied SQL, source records and the release manifest on failure. Never substitute freshly compiled bytes for the tested binary.
+Inspect the journal, admitted hashes, object definitions, role grants and verification result. A local `./migrate "$owner"` run from the source directory can report `applied=0` without executing `verify.sql`. Release mode requires one true value even with no pending SQL. The SQL advisory lock ends before the operator decision. After first approval the operator issues `GRANT CONNECT ON DATABASE invitations TO invitations_app` and checks readiness and an actual write and read under application credentials before opening traffic. Keep applied SQL, source records and the release manifest on failure. Never substitute freshly compiled bytes for the tested binary.
+
+After an interruption confirm the old session has ended and its advisory lock is free. Compare `migrations.release_file` with the admitted filenames, hashes and manifest identities. Verify that applied rows in `migrations.goose_db_version` are an exact prefix starting with zero. Inspect the catalog and affected rows. Resume the same approved package only when these observations agree. A missing or inconsistent history requires investigation. Preserve the journal and restore a verified copy in isolation before attempting repair.
 
 ### Rollback and repair
 

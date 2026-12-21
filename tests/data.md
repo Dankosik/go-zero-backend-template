@@ -25,6 +25,31 @@ The [fixture](integration/fixture_test.go) builds the explicit [Notes command](a
 
 The image probe runs with the committed configuration and fresh per-process credentials. The [Notes smoke test](adoption/testdata/notes/services/notes/smoke/notes/smoke_test.go) requires readiness, refusal of a protected read without the fixture grant and drain. The operation tests reuse the inspected image ID and mount a synthetic permission file. The fixture identity is for disposable tests only.
 
+## Durable Invitations
+
+Run `go test -count=1 -tags=data -timeout 15m -v -run '^TestInvitations$' ./tests/integration` with the environment above. Run the entire case so setup, grant approval, writes and recovery share one disposable database. Use [the copy guide](../docs/development/README.md#persist-invitations-in-postgresql) to repeat the product edit.
+
+1. The [build](integration/invitations_product_test.go) changes the module and email rule, tidies and tests the selected source, then builds a non-root HTTP image. It checks the exported manifest against the image configuration and supplies its digest and the independent Git revision to `package-product`. Inspect the executable dependencies. Goose belongs only in the migrator. Neither executable needs River. Record the image, binaries, settings and manifest from the same run.
+2. The [schema check](integration/invitations_schema_test.go) refuses an excessive migrator and denies the application before approval. It applies the packaged Linux amd64 executable and repeats it with no pending SQL. Withhold a column grant, add broader access, change a type or key, or impose a global unique key. Require rejection and a successful release after each repair. On the missing INSERT control the same executable in development mode still reports zero changes. Only after approval does the operator grant CONNECT. Exercise [direct application permissions](integration/probe/invitations_schema_test.go).
+3. The [process check](integration/invitations_test.go) refuses missing settings, wrong trust, an absent database or table, an incompatible type, insufficient access and a late bind failure. A [real request](integration/probe/invitations_test.go) creates one invitation under the verified actor. Compare the ID and Location to an independent SQL observation. Repeat GET after replacing the API and after restarting PostgreSQL on the same volume. An inaccessible ID stays hidden. Invalid input and denial leave the row count unchanged.
+4. Revoke INSERT on `principal_id` and SELECT on `tenant_id` separately. Observe live 200, ready 503, refusal of the affected operation and recovery with a new write. Stop and restore PostgreSQL. Verify the same API instance recovers. The [fault probes](integration/probe/invitations_faults_test.go) separate waiting for a connection from waiting for a lease, cancel SQL before commit, hold work through TERM and withhold a read or a commit reply. The read deadline returns 504. A committed effect with a lost reply returns `500 outcome_unknown`. Check [phase, outcome, cause and pool state](integration/invitations_faults_test.go), including failed cleanup, with export disabled.
+
+The local application image and migration package are disposable. These checks cover no registry promotion, provider acceptance, production failover or exported telemetry. Notes supplies the separate in-flight commit and populated upgrade controls below. P1.7 must demonstrate durable authorized recovery for Invitations. P1.8 must repeat the combined rollout and diagnostic checks, including enabled export.
+
+### Independent build observed on 2026-12-21
+
+On macOS arm64 with Go 1.27.5 and Docker 29.8.2, the host compiled the data test with `go test -c -tags=data`. Running that binary from `tests/integration` let the host deny the product's Go, Git and Python processes read access to both template checkouts. Negative reads of both module files failed. The product used `GOWORK=off`, `GOPROXY=off`, cached dependencies and no replacements. The Docker build received the product binary and Dockerfile. PostgreSQL 18.7 used an isolated volume and SCRAM over TLS.
+
+The selection `^TestInvitations$/^(schema|startup|create|restart|faults)$/^(provision|roles|globalKey|delayedRead|saturation)$` passed all 11 named cases including parents. The API used the [one-slot configuration](adoption/invitations/testdata/fixture/invitations.yaml) with export disabled. The Linux amd64 migration job ran under emulation. These SHA-256 identities apply only to that rehearsal at source `11a0a55`, independent revision `1839846a78576b41fa957103c4511cf8106046ee`.
+
+| Input | SHA-256 |
+| --- | --- |
+| Linux arm64 API | `38da6bd15ba9123e87003e456f5cfd13697143ccb8866dd6979ad01d295fa6f9` |
+| API image manifest | `6a9842a07ad4375069d02dceaaaf81bd35fd2766e929890c3e2e0383c071c300` |
+| Settings | `fe060d8021d8dac072ea47875e8b9240ae614ae5635f12dca1b75d06c6845919` |
+| Linux amd64 migrator | `9ecefdf0db6c06ac03e9575d87d08eb199643473f9f5ef2084e9d3db2c2d8c19` |
+| Migration manifest | `5f2bf64cd980586fcbcce58783f14ff301d24bd5b30f7fd206f9d50976d5ab9d` |
+
 ## From provisioning to HTTP
 
 1. Build the non-root image using the [repository smoke driver](../dev/smoke.sh). Keep the application, operator, migration job and test probes separate.
@@ -55,7 +80,9 @@ Use the manifest from the locally saved OCI image and verify its config digest a
 
 The [adjacent reader check](integration/probe/upgrade_test.go) reads a non-null subtitle through the upgraded primary endpoint. For that same row the public display must return only the title and revision on both a cold read and a cache hit. Block the source table for the second request to rule out a fresh SQL read.
 
-Two concurrent migrators must both reach the database before the test releases the advisory lock. Observe the DDL backend holding that same lock, then exercise lock timeout and session loss. Check the remaining catalog and both ledgers. Repeat with an ordinary migration failing after DDL, a completed concurrent index followed by failed version insertion and an invalid unique index. Verify refusal to proceed on an apparently successful empty Up after a grant is withdrawn.
+Seed a real rename and its receipt before the expansion. On a disposable copy require startup refusal with a missing subtitle and then a bigint in its place. The old binary must continue to serve the original database. Observe a lock timeout and a terminated DDL session separately. Check rollback of the earlier function creation, the original keys and rows, the admitted SQL hash and manifest, and the previous Goose prefix. Two concurrent migrators must both reach the database before the test releases the advisory lock. Follow the same backend PID holding the lock across admission, expansion and final verification. Expect one applied version and a zero-change verification. Repeat the failure controls for a completed concurrent index without a journal entry, an invalid unique index, changed bytes, inconsistent history and a missing grant.
+
+Returning to the predecessor is safe only while it can preserve later values and honor retained receipts. Dropping `title` or changing the meaning of `(space_id, actor, op)` would break that promise. Pause affected writes, preserve authorized reconciliation, restore compatibility through a forward migration and reconcile outstanding work before resuming. Follow the [repair procedure](../docs/operations/release.md#rollback-and-repair).
 
 ## Optional display
 

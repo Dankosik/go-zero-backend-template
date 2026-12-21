@@ -2,7 +2,7 @@
 
 [goctl input](../tests/adoption/invitations.api) · [Handlers](../tests/adoption/invitations/internal/handler/invitations.go) · [Mounted operation test](../tests/adoption/invitations/internal/handler/operation_test.go) · [Adopt the example](../docs/development/README.md#take-the-protected-operation)
 
-An administrator invites a colleague and reads the invitation by ID. The example runs on a loopback test server. Its tests supply the caller, access decisions and an in-memory operation. A product supplies the API origin, access tokens, current permissions, durable write and replay window. Keep automatic write retries disabled until the owner has verified recovery across instances.
+An administrator invites a colleague and reads the invitation by ID. The [PostgreSQL exercise](../tests/data.md#durable-invitations) uses HTTPS, a disposable verifier and a durable write. The mounted operation test separately models replay in memory. A product supplies the API origin, access tokens, current permissions and replay policy. Keep automatic write retries disabled until the owner has verified recovery across instances.
 
 ## Create an invitation
 
@@ -58,7 +58,7 @@ Keep the original path, key, input, user and organization together. An access to
 
 Both routes require authentication and current action permission before parsing the request. The health probes `/livez` and `/readyz` remain accessible without a token. The operation must check the target before a write or disclosure, including a target known only from a prior decision.
 
-For an authorized replay with the same intent the response is the original 201, ID and `Location`. Another caller or organization cannot retrieve that decision with the same key. The test model compares the decoded address within the caller, organization and create operation. The product owns intent equality and retention.
+The [replay model](../tests/adoption/invitations/internal/handler/operation_test.go) returns the original 201, ID and `Location` for an authorized replay with the same intent. Another caller or organization cannot retrieve that decision with the same key. The model compares the decoded address within the caller, organization and create operation. The PostgreSQL fixture only enforces uniqueness within the caller and organization. Reusing the key can return `500 internal` without creating another row. P1.7 owns durable replay, intent equality and retention.
 
 Application errors use `application/problem+json`. Match the numeric `status` to the HTTP status, choose the action by `code` and display localized text. For example, a lost commit acknowledgement can produce this response.
 
