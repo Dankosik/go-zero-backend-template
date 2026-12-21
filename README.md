@@ -14,7 +14,7 @@ The backend deliverable includes the server code, client contract, buildable ima
 
 ## What works today
 
-Try local REST, the Quotes → Rates RPC pair, [data checks](tests/data.md) with PostgreSQL and optional Valkey, or the [Messaging rehearsals](tests/messaging.md) with River and JetStream. Keep anonymous operations on an isolated development machine. See [current capabilities and gaps](docs/roadmap.md#current-state) before relying on an integration.
+Try local REST, the Quotes → Rates RPC pair, [browser sign-in and Bearer authentication](internal/platform/identity/README.md), [data checks](tests/data.md) with PostgreSQL and optional Valkey, or the [Messaging rehearsals](tests/messaging.md) with River and JetStream. Keep anonymous operations on an isolated development machine. See [current capabilities and gaps](docs/roadmap.md#current-state) before relying on an integration.
 
 ## First request
 
@@ -75,6 +75,7 @@ Follow the [source adoption guide](docs/development/README.md#use-a-pattern-in-a
 
 | I need to… | Start with | Verify |
 | --- | --- | --- |
+| Authenticate browsers or APIs | [Identity](internal/platform/identity/README.md) and [Invitations](tests/adoption/testdata/invitations/README.md) | [Authentication tests](tests/authentication/) and [Booking adoption](tests/adoption/testdata/booking/README.md) |
 | Store a change safely | [PostgreSQL](internal/platform/postgres/README.md) and [request idempotency](internal/platform/idempotency/README.md) | [Concurrent edits and lost replies](tests/data.md#atomic-edits) |
 | Run work after a restart | [River jobs](internal/platform/jobs/README.md) | [A delayed task without a broker](tests/adoption/testdata/messaging/services/orders/internal/expiryworker/README.md) |
 | Notify another service after commit | [Outbox](internal/platform/outbox/README.md) and [Inbox](internal/platform/inbox/README.md) | [Delivery and redelivery](tests/e2e/README.md) |
