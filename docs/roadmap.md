@@ -41,14 +41,39 @@ The completed work covers [P0.1 first edits](roadmap/p0/01-first-edit.md), [P0.2
 
 Apply the [source ownership decision](decisions/003-distribution.md) to existing mechanisms, including ones covered by tests. **The template has no backward compatibility requirement.**
 
-| Change | How to verify it |
-| --- | --- |
-| Assemble a small backend directly from selected source, configuration, SQL and tests. Keep goctl, Buf and protoc for contract generation. | Build, test and run outside the original checkout. Reproduce bindings without changing application code. Verify that only selected dependencies are needed. |
-| Remove custom project, service and worker generation, the component installer, export synchronization metadata and automatic update paths. | Identify which runtime guarantees depend on those paths. Move their checks to the owning packages or integration fixtures. Verify registration of retained job kinds, readiness under peer failure and the first business edit. |
-| Remove obsolete options, scripts, checks, compatibility shims and documentation with each retired requirement. | Review CI, tool installation, images and examples for remaining dependencies. A broken runtime behavior still fails its owning test. A check dedicated solely to a removed feature disappears with it. |
-| Reassess recovery and release machinery against actual failure costs. | Demonstrate safe handling of ordinary failures. Leave specialized recovery objectives and deployment-specific mechanisms to the adopting product. |
+**Planned work.** Start S01, S02 and S03 in parallel. S08 can follow S01. S04–S06 can move independently once their inputs are ready. S07 uses the worker wiring from S06. The tables list the results needed to finish each task. Group changes into PRs as appropriate.
 
-This is planned work. Keep the applicable repository checks passing while changing their scope with the behavior they protect.
+Assess recovery and release scope early. Finish S11 once the relevant runtime checks exist. S09 and S10 retire the generator and its CI dependencies. S12 verifies the combined handoff.
+
+### Reuse source and preserve behavior
+
+| Task | Result | Inputs needed to finish |
+| --- | --- | --- |
+| [S01 · Direct source adoption](roadmap/simplification/01-source-adoption.md) | Build and change an independent HTTP backend without the original checkout. | Existing Standalone request and test. |
+| [S02 · Standard contract tools](roadmap/simplification/02-contract-generation.md) | Regenerate HTTP, RPC and event outputs without custom service assembly. | Existing contracts and pinned tools. |
+| [S03 · Command inventory](roadmap/simplification/03-command-inventory.md) | Identify commands, dependencies, worker lifetimes and migration roles without export metadata. | Actual binaries, imports, settings and probes. Agree on file ownership with S02. |
+| [S04 · HTTP and RPC](roadmap/simplification/04-http-and-rpc.md) | Protect the first edit, readiness, cancellation and drain with direct tests. | S01 control, S02 bindings and S03 target selection. |
+| [S05 · Data and cache](roadmap/simplification/05-data-and-cache.md) | Exercise PostgreSQL, migrations and optional Valkey without exported product variants. | S03 roles and build inputs, S02 if the example generates HTTP bindings. |
+| [S06 · River workers](roadmap/simplification/06-river-workers.md) | Recover local work and publication with explicit registries and safe leadership. | S03 for the integrated worker and role checks. |
+| [S07 · Event delivery](roadmap/simplification/07-event-delivery.md) | Prove rollback, redelivery and one local effect using ordinary application code. | S02 bindings, S03 images and S06 worker wiring. |
+
+### Retire tooling and narrow operational scope
+
+| Task | Result | Inputs needed to finish |
+| --- | --- | --- |
+| [S08 · Remove the installer](roadmap/simplification/08-remove-installer.md) | Port a selected fix without a patch protocol, updater or starter history. | S01 independent product. Can proceed alongside the fixture changes. |
+| [S09 · Repository checks](roadmap/simplification/09-repository-checks.md) | Verify the actual repository without building a second checkout to validate template export. | S02–S03 tool and command owners and S04–S08 surviving checks. Preserve independent artifact checks. |
+| [S10 · Remove the generator](roadmap/simplification/10-remove-generator.md) | Delete custom assembly, templates, metadata and their last callers. Repeat independent adoption. | S01–S09. Land tightly coupled CI and generator deletions together. |
+| [S11 · Recovery scope](roadmap/simplification/11-recovery-scope.md) | Keep safe recovery for reachable failures. Retire obligations that belong to specific deployments. | Assess now. Use S05–S07 to prove surviving behavior before removing overlapping cases. |
+| [S12 · Backend handoff](roadmap/simplification/12-backend-handoff.md) | Verify only the relevant artifacts and state what the infrastructure owner still needs to do. | S03 command inputs, S10’s final build and S11 recovery limits. |
+
+### Integration and exit
+
+Give one writer ownership of a shared file at a time, especially `justfile`, the test inventories, verification scripts and workflows. A change that moves a required test also moves its selection and result checks. Coordinate individual edits to those files even when runtime work is parallel. Use the [branch workflow](development/contributing.md#branches-and-parallel-agents).
+
+The starting checks and paths describe [the inspected revision](https://github.com/Dankosik/go-zero-backend-template/tree/c6cbcab49f69fe2b5b956b327611997b6beb1a01). Verify current callers, including changes introduced in parallel. Use the [existing verification layers](../tests/README.md#test-ownership) and observe an actual failure and a working control for each retained guarantee. If a surviving check stops detecting the regression, restore its coverage before removing the old path.
+
+**Exit.** Repeat S01 and the affected runtime, image and handoff checks on the combined tree. The independent product runs with its own inputs and standard tools. No required check depends on retired machinery. Document the evidence and any unverified claims. This stage does not implement P1 or authorize deployment.
 
 ## P1 Create a protected resource
 
