@@ -84,12 +84,12 @@ func (s *ServiceContext) rename(w http.ResponseWriter, r *http.Request) {
 		web.Problem(w, http.StatusConflict)
 	case errors.Is(err, ErrUnavailable):
 		web.Problem(w, http.StatusServiceUnavailable)
-	case errors.Is(err, context.DeadlineExceeded):
-		web.Problem(w, http.StatusGatewayTimeout)
 	case errors.Is(err, ErrOutcomeUnknown):
 		web.OutcomeUnknown(w)
+	case errors.Is(err, context.DeadlineExceeded):
+		web.Problem(w, http.StatusGatewayTimeout)
 	case err != nil:
-		web.Problem(w, http.StatusInternalServerError)
+		web.Error(w, err)
 	default:
 		if s.Preview != nil {
 			s.Preview.Invalidate(r.Context(), req.ID, result)
