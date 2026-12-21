@@ -161,6 +161,10 @@ func TestNewMigrationPoolRequiresOneMigratorSession(t *testing.T) {
 	if stats := db.Stat(); stats.MaxConns() != 1 || stats.TotalConns() != 0 {
 		t.Fatalf("expected a lazy single-session migration handle, got %+v", stats)
 	}
+	params := db.Config().ConnConfig.RuntimeParams
+	if params["lock_timeout"] != "1s" || params["statement_timeout"] != "5s" {
+		t.Fatalf("migration lock timeout %q, statement timeout %q", params["lock_timeout"], params["statement_timeout"])
+	}
 }
 
 func requirePoolRefusal(t *testing.T, ctx context.Context, owner string, cfg postgres.Config, want error) {

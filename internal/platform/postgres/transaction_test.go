@@ -107,5 +107,9 @@ func TestCanceledCommitAndBoundedRollback(t *testing.T) {
 		if !errors.Is(cleanup, context.DeadlineExceeded) {
 			t.Fatalf("expected a separate rollback timeout, got %v", cleanup)
 		}
+		tx.rollback = func(context.Context) error { return pgx.ErrTxClosed }
+		if err := postgres.Rollback(parent, tx); !errors.Is(err, pgx.ErrTxClosed) {
+			t.Fatalf("rollback of a closed transaction returned %v", err)
+		}
 	})
 }
