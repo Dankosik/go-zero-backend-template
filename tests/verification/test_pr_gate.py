@@ -471,7 +471,7 @@ class MessagingShardsAndFailureOutput(unittest.TestCase):
                 "go", "list", "-mod=readonly", "-tags=messaging", "-f",
                 "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}",
                 "./tests/...", "./tests/adoption/testdata/messaging/...", "./tests/adoption/testdata/notes/...",
-                "./tests/adoption/testdata/booking/...",
+                "./tests/adoption/testdata/booking/...", "./tests/adoption/invitations/testdata/...",
             )
             tested = {line.split()[0] for line in full if line.startswith("tests/")}
             self.assertEqual({pkg.removeprefix(module + "/") for pkg in packages.split()}, tested)
@@ -598,7 +598,7 @@ class MainGuardBisectAndDeepPlan(unittest.TestCase):
         self.assertTrue(pg_only["run_messaging"])
         self.assertTrue(pg_only["run_images_security"])
 
-        for path in ("tests/adoption/invitations/verify.sql", "tests/adoption/invitations/cmd/api/main.go",
+        for path in ("tests/adoption/invitations/verify.sql", "tests/adoption/invitations/testdata/cmd/api/main.go",
                      "tests/adoption/invitations.api", "dev/tools/go.mod", "dev/tools/go.sum",
                      "internal/platform/endpoint/endpoint.go", "internal/platform/idempotency/key.go",
                      "tests/adoption/testdata/messaging/Dockerfile"):

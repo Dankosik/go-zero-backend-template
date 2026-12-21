@@ -27,6 +27,8 @@ internal/platform/outbox/relay TestIncompleteRelayRefusedBeforeStartup
 internal/platform/web TestRecordedSpansExcludeUntrustedRequestData
 tests/adoption TestWorkerRecovery
 tests/adoption/testdata/notes/cmd/protected TestStartupReleasesSession
+tests/adoption/invitations/testdata/cmd/api TestCommandRejectsBadConfiguration
+tests/adoption/invitations/testdata/cmd/api TestCommandFailureReasons
 tests/adoption/invitations/internal/handler TestRecoverWithoutResponseBody
 tests/adoption/invitations/internal/handler TestProtectedInvitation
 tests/adoption/invitations/internal/handler TestInvitationAssembly

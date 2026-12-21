@@ -28,6 +28,7 @@ func (l *lab) copyInvitationFiles(t *testing.T, patterns ...string) {
 		}
 		for _, file := range files {
 			dst := strings.TrimPrefix(file, l.root+"/")
+			dst = strings.Replace(dst, "tests/adoption/invitations/testdata/cmd/", productService+"/cmd/", 1)
 			dst = strings.Replace(dst, "tests/adoption/invitations/testdata/", productService+"/internal/", 1)
 			dst = strings.Replace(dst, "tests/adoption/invitations/", productService+"/", 1)
 			data := read(t, file)
@@ -53,7 +54,7 @@ func (l *lab) copyInvitations(t *testing.T) {
 		"tests/adoption/invitations/internal/svc/postgres*.go", "tests/adoption/invitations/internal/svc/policy*.go",
 		"tests/adoption/invitations/internal/svc/bearer.go", "tests/adoption/invitations/internal/svc/membership.go",
 		"tests/adoption/invitations/internal/svc/invitation.go", "tests/adoption/invitations/internal/svc/replay.go",
-		"tests/adoption/invitations/cmd/api/*",
+		"tests/adoption/invitations/testdata/cmd/api/*",
 		"tests/adoption/invitations/migrations/*.sql", "tests/adoption/invitations/verify.sql",
 	)
 	write(t, l.checkout+"/api/http/invitations.api", read(t, l.root+"/tests/adoption/invitations.api"))

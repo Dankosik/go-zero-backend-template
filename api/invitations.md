@@ -4,7 +4,7 @@
 
 An administrator invites a colleague and reads the invitation by ID. The [Bearer example](../tests/adoption/invitations/internal/svc/bearer.go) serves one configured team. The server maps the token's verified issuer and subject to an existing account and checks current team membership. Send one access token for this API and omit the browser session cookie. Neither the request body nor an extra header selects the team.
 
-The [HTTPS command](../tests/adoption/invitations/cmd/api/) verifies one Bearer access token before dispatch. The [authorization tests](../tests/authorization.md) and [independent release](../tests/data.md#durable-invitations) use disposable issuer keys and PostgreSQL data. A product supplies its API origin, issuer and token profile, account links, membership administration and recovery window. Enable automatic retries only after verifying recovery across instances with that configuration.
+The [HTTPS command](../tests/adoption/invitations/testdata/cmd/api/) verifies one Bearer access token before dispatch. The [authorization tests](../tests/authorization.md) and [independent release](../tests/data.md#durable-invitations) use disposable issuer keys and PostgreSQL data. A product supplies its API origin, issuer and token profile, account links, membership administration and recovery window. Enable automatic retries only after verifying recovery across instances with that configuration.
 
 ## Create an invitation
 

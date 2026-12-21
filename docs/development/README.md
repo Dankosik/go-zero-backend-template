@@ -117,7 +117,7 @@ dst="$product/services/invitations"
 mkdir -p "$product/api/http" "$dst"/{cmd/api,internal/{app,handler,svc},migrations}
 cp LICENSE go.mod go.sum "$product/"
 cp "$src.api" "$product/api/http/"
-cp "$src"/cmd/api/* "$dst/cmd/api/"
+cp "$src"/testdata/cmd/api/* "$dst/cmd/api/"
 cp "$src"/internal/app/{server,server_test,postgres_test}.go "$dst/internal/app/"
 cp "$src"/internal/handler/{invitations,operation_test}.go "$dst/internal/handler/"
 cp "$src"/internal/svc/{servicecontext,policy,policy_test,postgres,postgres_test,diagnostics,bearer,invitation,membership,replay}.go "$dst/internal/svc/"
@@ -171,7 +171,7 @@ The old release wrote text tenant and principal IDs to `app.invitation` and enfo
 
 ### Run and verify the API
 
-1. Configure [invitations.yaml](../../tests/adoption/invitations/cmd/api/invitations.yaml) with the server certificate and key, trusted issuer and CA, client ID, audience, team UUID and PostgreSQL connection. Use the [separate migration login](../../internal/platform/postgres/README.md) to apply and verify the release before admitting `invitations_app`. Provision the issuer and subject mapping in `app.invitation_accounts` and active permissions in `app.team_members` through the product's account administration.
+1. Configure [invitations.yaml](../../tests/adoption/invitations/testdata/cmd/api/invitations.yaml) with the server certificate and key, trusted issuer and CA, client ID, audience, team UUID and PostgreSQL connection. Use the [separate migration login](../../internal/platform/postgres/README.md) to apply and verify the release before admitting `invitations_app`. Provision the issuer and subject mapping in `app.invitation_accounts` and active permissions in `app.team_members` through the product's account administration.
 2. Run `"$bin/api" -f services/invitations/cmd/api/invitations.yaml`. [app.Run](../../tests/adoption/invitations/internal/app/server.go) owns issuer trust and one serving pool through drain. It installs Bearer authentication before dispatch and registers the generated routes once. [NewServiceContext](../../tests/adoption/invitations/internal/svc/bearer.go) uses the verified caller and checks current membership. Supply the product's access and recipient rules. Compare [Booking](../../tests/adoption/testdata/booking/internal/handler/reservations.go) for a different policy.
 3. Exercise the [independent build](../../tests/data.md#durable-invitations) from the template. It changes the handler to reject plus-addressing before generation. Check 401 without a token and 400 for the rejected address. For an allowed request compare the returned ID and email with PostgreSQL after replacing the API and restarting the database on the original volume.
 4. The [writer](../../tests/adoption/invitations/internal/svc/postgres.go) rechecks membership and saves the invitation and receipt on the same transaction. After a lost reply repeat the original key, account, team and exact email spelling. Check [access before intent comparison](../../tests/adoption/invitations/internal/svc/replay.go), denial after revocation and one saved decision. Define retention and verify recovery on another instance before enabling automatic retries.
