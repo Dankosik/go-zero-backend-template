@@ -11,7 +11,7 @@ import (
 func TestCallbackBindsOneAttemptToOneBrowser(t *testing.T) {
 	f := setup(t)
 	expect(t, f.api, get("/auth/login?return_to=https://outside.invalid"), 400)
-	for _, name := range []string{"state", "issuer", "duplicate-code", "binding", "expired", "nonce", "pkce", "subjects", "unknown"} {
+	for _, name := range []string{"state", "issuer", "duplicate-code", "host", "path", "binding", "expired", "nonce", "pkce", "subjects", "unknown"} {
 		t.Run(name, func(t *testing.T) {
 			location, binding := begin(t, f.api)
 			subject := "employee"
@@ -32,6 +32,10 @@ func TestCallbackBindsOneAttemptToOneBrowser(t *testing.T) {
 				callback = change(t, callback, "iss", "https://outside.invalid/realms/test")
 			case "duplicate-code":
 				callback += "&code=second"
+			case "host":
+				callback = strings.Replace(callback, origin, "https://outside.invalid", 1)
+			case "path":
+				callback = strings.Replace(callback, "/auth/callback", "/auth/../auth/callback", 1)
 			case "binding":
 				_, binding = begin(t, f.api)
 			case "expired":
@@ -54,6 +58,22 @@ func TestCallbackBindsOneAttemptToOneBrowser(t *testing.T) {
 			f.count(t, "SELECT count(*) FROM employees", 1)
 		})
 	}
+}
+
+func TestNewLoginSupersedesOutstandingBrowserAttempt(t *testing.T) {
+	f := setup(t)
+	f.exec(t, "INSERT INTO employees VALUES (gen_random_uuid(),$1,'other')", f.idp.Issuer)
+	location, old := begin(t, f.api)
+	stale := f.idp.Authorize(t, location, "other", "old-tab")
+	location, active := begin(t, f.api, old)
+	current := f.idp.Authorize(t, location, "employee", "current")
+	expect(t, f.api, get(stale, active), 400)
+	w := expect(t, f.api, get(current, active), 303)
+	expect(t, f.replica(t), get(stale, old), 400)
+	if f.idp.Exchanges() != 1 {
+		t.Fatal("superseded attempt consumed a code")
+	}
+	csrf(t, f.api, cookie(t, w, http.SameSiteStrictMode))
 }
 
 func TestConcurrentCallbacksConsumeCodeOnceAcrossReplicas(t *testing.T) {

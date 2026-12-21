@@ -36,15 +36,18 @@ func (s *Server) Register(server *rest.Server) {
 	}
 	server.Use(func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == "GET" && (r.URL.Path == "/livez" || r.URL.Path == "/readyz") {
+			escaped := r.URL.EscapedPath()
+			if r.Method == "GET" && (escaped == "/livez" || escaped == "/readyz") {
 				next(w, r)
 				return
 			}
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Referrer-Policy", "no-referrer")
+			clean := path.Clean(r.URL.Path)
 			for _, route := range routes {
-				if r.Method == route.Method && path.Clean(r.URL.Path) == route.Path {
-					if r.URL.EscapedPath() != route.Path {
+				if r.Method == route.Method && clean == route.Path {
+					returning := clean == "/auth/callback" || clean == "/auth/signed-out"
+					if escaped != route.Path || returning && ("https://"+r.Host != s.cfg.Origin || r.URL.Scheme != "" && r.URL.Scheme != "https") {
 						reject(w, r, "route", 400)
 						return
 					}
