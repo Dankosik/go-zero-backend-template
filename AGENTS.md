@@ -10,6 +10,10 @@ Prove each pattern with an integration test or the smallest working example that
 
 Read the [product vision](docs/vision.md) for scope and architecture decisions. Explain the outcome and remaining gaps in the user’s language. Distinguish current behavior from plans.
 
+## Engineering skills
+
+Before writing or modifying Go code, every agent, including each subagent, must read and apply `production-go:go-coder`. Follow its guidance on which related skills and references to use for the change.
+
 ## Repository rules
 
 * Keep only lasting, repository-wide guidance here. Write project materials in English. Put priorities in the [roadmap](docs/roadmap.md).
