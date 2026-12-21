@@ -57,7 +57,6 @@ func newSite(t *testing.T) *invitationSite {
 
 type replica struct {
 	*httptest.Server
-	pool                    *pgxpool.Pool
 	reads, attempts, checks atomic.Int32
 	checkQuota              func(context.Context) error
 	beforeCommit            func()
@@ -74,12 +73,35 @@ func (site *invitationSite) mount(t *testing.T, pool *pgxpool.Pool, team string)
 		t.Fatal(err)
 	}
 	t.Cleanup(trust.Close)
-	api := &replica{pool: pool}
-	service, err := svc.NewServiceContext(4096, trust, identity.Profile{ClientID: "team-web", Audience: "team-api"}, team, pool, api.create)
+	api := new(replica)
+	inv := svc.Invitations{DB: pool,
+		CheckQuota: func(ctx context.Context, _ string) error {
+			api.checks.Add(1)
+			if api.checkQuota != nil {
+				return api.checkQuota(ctx)
+			}
+			return nil
+		},
+		AfterCreate: func(context.Context, pgx.Tx, string) error {
+			if api.beforeCommit != nil {
+				api.beforeCommit()
+			}
+			return nil
+		},
+	}
+	service, err := newServiceContext(4096, trust, identity.Profile{ClientID: "team-web", Audience: "team-api"}, team, inv)
 	if err != nil {
 		t.Fatal(err)
 	}
-	inv := svc.Invitations{DB: pool}
+	create := service.Create
+	service.Create = func(ctx context.Context, actor svc.Actor, key, email string) (types.Created, error) {
+		api.attempts.Add(1)
+		result, err := create(ctx, actor, key, email)
+		if err == nil && api.afterCommit != nil {
+			api.afterCommit(ctx)
+		}
+		return result, err
+	}
 	if err := inv.CheckStartup(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -231,28 +253,18 @@ func checkAccessLog(t *testing.T, signals string, want []accessOutcome) {
 	}
 }
 
-func (api *replica) create(ctx context.Context, actor svc.Actor, key, email string) (types.Created, error) {
-	api.attempts.Add(1)
-	inv := svc.Invitations{DB: api.pool,
-		CheckQuota: func(ctx context.Context, _ string) error {
-			api.checks.Add(1)
-			if api.checkQuota != nil {
-				return api.checkQuota(ctx)
-			}
-			return nil
-		},
-		AfterCreate: func(context.Context, pgx.Tx, string) error {
-			if api.beforeCommit != nil {
-				api.beforeCommit()
-			}
-			return nil
-		},
+func newServiceContext(maxBytes int64, trust *identity.Trust, profile identity.Profile, team string, inv svc.Invitations) (*svc.ServiceContext, error) {
+	auth, err := identity.Bearer(trust, profile, string(svc.GetInvitation))
+	if err != nil {
+		return nil, err
 	}
-	result, err := inv.Create(ctx, actor, key, email)
-	if err == nil && api.afterCommit != nil {
-		api.afterCommit(ctx)
+	service, err := svc.NewServiceContext(maxBytes, team, inv)
+	if err != nil {
+		return nil, err
 	}
-	return result, err
+	require := service.Auth
+	service.Auth = func(next http.HandlerFunc) http.HandlerFunc { return auth(require(next)) }
+	return service, nil
 }
 
 func pending(t *testing.T, api *replica, r *http.Request) func(int, string) reply {
@@ -375,17 +387,34 @@ func TestInvitationReadiness(t *testing.T) {
 		site.exec(t, "GRANT "+priv+" ON app.team_members TO invitations_app")
 		probe("/readyz", 200)
 	}
-	site.exec(t, "REVOKE SELECT ON app.invitations FROM invitations_app")
+	site.exec(t, "REVOKE SELECT (email) ON app.invitations FROM invitations_app")
 	for _, body := range []string{payload, changed} {
 		send(t, api.Server, site.post(t, api, body), 503, "dependency_unavailable").hides(t, id)
 	}
-	site.exec(t, "GRANT SELECT ON app.invitations TO invitations_app")
+	site.exec(t, "GRANT SELECT (email) ON app.invitations TO invitations_app")
 	if create(t, api.Server, site.post(t, api, payload)) != id {
 		t.Fatal("did not recover after restoring grants")
 	}
 	site.exec(t, "UPDATE app.request_receipt SET response_version=2")
 	send(t, api.Server, site.post(t, api, payload), 500, "outcome_unknown").hides(t, id)
 	site.exec(t, "UPDATE app.request_receipt SET response_version=1")
+	site.exec(t, "UPDATE app.request_receipt SET comparison_version=2")
+	send(t, api.Server, site.post(t, api, changed), 500, "outcome_unknown").hides(t, id)
+	site.exec(t, "UPDATE app.invitations SET access_revoked=true")
+	send(t, api.Server, site.post(t, api, changed), 403, "forbidden").hides(t, id)
+	site.exec(t, "UPDATE app.invitations SET access_revoked=false")
+	site.exec(t, "UPDATE app.request_receipt SET comparison_version=1")
+	send(t, api.Server, site.post(t, api, `{"email":"alex@EXAMPLE.TEST"}`), 422, "idempotency_payload_mismatch").hides(t, id)
+	for _, grant := range []string{"SELECT", "INSERT"} {
+		site.exec(t, "REVOKE "+grant+" ON app.request_receipt FROM invitations_app")
+		probe("/readyz", 503)
+		if grant == "SELECT" {
+			send(t, api.Server, site.post(t, api, payload), 503, "dependency_unavailable").hides(t, id)
+		}
+		site.exec(t, "GRANT "+grant+" ON app.request_receipt TO invitations_app")
+		probe("/readyz", 200)
+	}
+	site.count(t, 1)
 	site.exec(t, "DELETE FROM app.invitations")
 	send(t, api.Server, site.post(t, api, payload), 403, "forbidden").hides(t, id)
 	var kept bool
