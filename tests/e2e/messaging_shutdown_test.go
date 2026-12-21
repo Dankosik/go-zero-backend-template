@@ -26,23 +26,41 @@ func TestOrdersShutdown(t *testing.T) {
 		t.Helper()
 		await(t, "Orders sessions to close", func() bool { return !verified(t, db, connected) })
 	}
-	start := func(addr, profile string) *process {
+	type peers map[string]map[string]any
+	catalog := map[string]any{"Target": l.catalog, "TimeoutMillis": 400}
+	valid := peers{"Catalog": catalog}
+	start := func(addr, profile string, settings peers) *process {
 		t.Helper()
 		cfg := config(t, map[string]any{
 			"Profile": profile, "ListenOn": addr, "TimeoutMillis": 2000, "MaxBytes": 4096, "MaxConcurrent": 32,
-			"Peer": map[string]any{"Target": l.catalog, "TimeoutMillis": 400}, "Postgres": l.pg.Config("orders_app"),
+			"Peers": settings, "Postgres": l.pg.Config("orders_app"),
 		})
 		return l.start(t, "orders", nil, "-f", cfg)
 	}
-	invalid := start(freeAddr(t), "invalid")
-	if invalid.wait(t) == nil || invalid.cmd.ProcessState.ExitCode() != 1 || strings.Contains(invalid.output(t), "logger_closing") {
-		t.Fatal("invalid configuration reached server startup")
+	other := freeAddr(t)
+	for _, tc := range []struct {
+		name, profile string
+		settings      peers
+	}{
+		{"invalidProfile", "invalid", valid},
+		{"missingPeer", "local", peers{}},
+		{"unknownPeer", "local", peers{"Catalog": catalog, "Rates": catalog}},
+		{"duplicatePeerCase", "local", peers{"Catalog": catalog, "catalog": {"Target": other, "TimeoutMillis": 400}}},
+		{"duplicateTargetCase", "local", peers{"Catalog": {"Target": l.catalog, "target": other, "TimeoutMillis": 400}}},
+		{"duplicateTimeoutCase", "local", peers{"Catalog": {"Target": l.catalog, "TimeoutMillis": 400, "timeoutmillis": 500}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			invalid := start(freeAddr(t), tc.profile, tc.settings)
+			if invalid.wait(t) == nil || invalid.cmd.ProcessState.ExitCode() != 1 || strings.Contains(invalid.output(t), "logger_closing") {
+				t.Fatal("invalid configuration reached server startup")
+			}
+			disconnected(t)
+		})
 	}
-	disconnected(t)
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	check(t, err)
 	defer listener.Close()
-	conflict := start(listener.Addr().String(), "local")
+	conflict := start(listener.Addr().String(), "local", valid)
 	if conflict.wait(t) == nil || conflict.cmd.ProcessState.ExitCode() != 1 {
 		t.Fatal("expected a controlled failure on an occupied port")
 	}

@@ -18,8 +18,12 @@ import (
 
 type config struct {
 	local.Config
-	Peer     local.Peer
+	Peers    struct{ Catalog local.Peer }
 	Postgres postgres.Config
+}
+
+func (c config) Validate() error {
+	return c.Peers.Catalog.Validate(c.Config)
 }
 
 func main() {
@@ -40,7 +44,7 @@ func run(file string) (err error) {
 	if err := local.Load(file, &c); err != nil {
 		return err
 	}
-	service, err := svc.New(c.Config, c.Peer, c.Postgres)
+	service, err := svc.New(c.Config, c.Peers.Catalog, c.Postgres)
 	if err != nil {
 		return err
 	}

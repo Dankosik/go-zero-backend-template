@@ -9,6 +9,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -20,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"example.com/backend/dev/internal/profile"
 	"github.com/zeromicro/go-zero/core/conf"
 )
 
@@ -44,42 +46,48 @@ type image struct {
 	Config string `json:"config"`
 }
 
+type peerEvidence struct {
+	image
+	ConfigHash string   `json:"config_sha256"`
+	Checks     []string `json:"checks"`
+}
+
 type evidence struct {
 	image
-	Platform          string   `json:"platform"`
-	ConfigHash        string   `json:"config_sha256"`
-	Exit              int      `json:"exit"`
-	UID               int      `json:"uid"`
-	GID               int      `json:"gid"`
-	Checks            []string `json:"checks"`
-	Peers             []image  `json:"peers"`
-	MigrationManifest string   `json:"migration_manifest,omitzero"`
-	Mode              string   `json:"mode,omitzero"`
-	Role              string   `json:"role,omitzero"`
+	Platform          string                  `json:"platform"`
+	ConfigHash        string                  `json:"config_sha256"`
+	Exit              int                     `json:"exit"`
+	UID               int                     `json:"uid"`
+	GID               int                     `json:"gid"`
+	Checks            []string                `json:"checks"`
+	Peers             map[string]peerEvidence `json:"peers"`
+	MigrationManifest string                  `json:"migration_manifest,omitzero"`
+	Mode              string                  `json:"mode,omitzero"`
+	Role              string                  `json:"role,omitzero"`
 }
 
 type process struct {
 	image
-	Kind, Platform, ImageID, File, Hash, Listen, Peer string
-	Interval                                          int64
-	Postgres, Cache                                   bool
-	Mode, Role                                        string
-	JetStream, Once                                   bool
-	Observer                                          string            `json:"-"`
-	Secrets                                           map[string]string `json:"-"`
-	Migration                                         string            `json:"-"`
-	MigrationManifest                                 string            `json:"-"`
+	Kind, Platform, ImageID, File, Hash, Listen string
+	Interval                                    int64
+	Postgres, Cache                             bool
+	Mode, Role                                  string
+	JetStream, Once                             bool
+	Observer                                    string            `json:"-"`
+	Secrets                                     map[string]string `json:"-"`
+	Migration                                   string            `json:"-"`
+	MigrationManifest                           string            `json:"-"`
 }
 
 type group struct {
-	Project, Owner              string
-	App                         process
-	Peer                        *process
-	AppContainer, PeerContainer string
-	Starting                    bool
-	Network                     string `json:"-"`
-	storeIDs                    []string
-	sourceRoot                  string
+	Project, Owner string
+	App            process
+	Peers          map[string]*process
+	Containers     map[string]string
+	Starting       bool
+	Network        string `json:"-"`
+	storeIDs       []string
+	sourceRoot     string
 }
 
 func require(t *testing.T, err error) {
@@ -145,7 +153,7 @@ type imageSet struct {
 	snapshot bool
 }
 
-func (s imageSet) resolve(t *testing.T, role target) process {
+func (s imageSet) resolve(t *testing.T, role target) (process, map[string]string) {
 	id := role.ID
 	ref := s.refs[id]
 	p := process{image: image{ID: id, Ref: ref}, Kind: role.Kind, Postgres: role.Postgres, Cache: role.Cache,
@@ -213,6 +221,13 @@ func (s imageSet) resolve(t *testing.T, role target) process {
 	}
 	data := read(t, path)
 	p.File, p.Hash = path, fmt.Sprintf("%x", sha256.Sum256(data))
+	values, err := profile.DecodeConfig(data)
+	require(t, err)
+	targets, err := profile.PeerTargets(values)
+	require(t, err)
+	if !slices.Equal(role.Peers, slices.Sorted(maps.Keys(targets))) {
+		t.Fatalf("%s peer configuration does not match the plan", id)
+	}
 	if p.Mode == "ticker" {
 		var config struct{ IntervalMillis int64 }
 		require(t, conf.LoadFromYamlBytes(data, &config))
@@ -224,13 +239,8 @@ func (s imageSet) resolve(t *testing.T, role target) process {
 		var config struct{ ListenOn string }
 		require(t, conf.LoadFromYamlBytes(data, &config))
 		p.Listen = config.ListenOn
-		if len(role.Peers) != 0 {
-			var remote struct{ Peer struct{ Target string } }
-			require(t, conf.LoadFromYamlBytes(data, &remote))
-			p.Peer = remote.Peer.Target
-		}
 	}
-	return p
+	return p, targets
 }
 
 func TestContainers(t *testing.T) {
@@ -276,13 +286,20 @@ func TestContainers(t *testing.T) {
 	require(t, json.Unmarshal(plan, &parsed))
 	roles := make(map[string]target)
 	for _, role := range parsed.Targets {
-		if !validID.MatchString(role.ID) || roles[role.ID].ID != "" || !role.valid() || len(role.Peers) > 1 {
+		if !validID.MatchString(role.ID) || roles[role.ID].ID != "" || !role.valid() {
 			t.Fatal("invalid or duplicate smoke target")
 		}
 		roles[role.ID] = role
 	}
 	if len(roles) == 0 {
 		t.Fatal("empty smoke plan")
+	}
+	for _, role := range roles {
+		for i, id := range role.Peers {
+			if role.Kind != "api" || roles[id].Kind != "rpc" || i > 0 && id <= role.Peers[i-1] {
+				t.Fatalf("%s requires unique sorted RPC peer IDs", role.ID)
+			}
+		}
 	}
 	if action != "down" && action != "probe" {
 		if json.Unmarshal(read(t, filepath.Join(images.dir, "refs.json")), &images.refs) != nil || images.refs == nil {
@@ -388,6 +405,7 @@ func (g *group) exercise(ctx context.Context, t *testing.T, commands []group) []
 func interactive(ctx context.Context, t *testing.T, root string, role target, action string, images imageSet, roles map[string]target) {
 	key := fmt.Sprintf("%x", sha256.Sum256([]byte(root+"\x00"+role.ID)))[:24]
 	g := group{Project: "local-" + key, Owner: strings.ToLower(rand.Text())}
+	g.App.ID = role.ID
 	state := filepath.Join("out", "local", "compose", key)
 	require(t, os.MkdirAll(state, 0700))
 	lock := filepath.Join(state, "lock")
@@ -409,7 +427,7 @@ func interactive(ctx context.Context, t *testing.T, root string, role target, ac
 	t.Cleanup(func() { require(t, os.Remove(lock)) })
 	if action == "up" {
 		g.load(t, images, roles, role)
-		if g.needsStores() {
+		if pg, cache := g.needsStores(); pg || cache {
 			t.Fatal("data commands use just smoke for disposable stores or just run with provisioned credentials")
 		}
 	}
@@ -423,16 +441,21 @@ func (g *group) load(t *testing.T, images imageSet, roles map[string]target, rol
 		t.Fatalf("%s: command package does not match the smoke target", role.ID)
 	}
 	g.sourceRoot = root
-	g.App = images.resolve(t, role)
-	if len(role.Peers) == 1 {
-		id := role.Peers[0]
-		if role.Kind != "api" || roles[id].Kind != "rpc" {
-			t.Fatal("expected one RPC peer of an API")
+	app, targets := images.resolve(t, role)
+	g.App = app
+	g.Containers = make(map[string]string)
+	g.Peers = make(map[string]*process, len(role.Peers))
+	used := map[string]bool{app.Listen: true}
+	for _, id := range role.Peers {
+		peer, _ := images.resolve(t, roles[id])
+		if peer.Listen != targets[id] || used[peer.Listen] || peer.Platform != app.Platform {
+			t.Fatalf("%s: %s has a mismatched or ambiguous listener or platform", app.ID, id)
 		}
-		peer := images.resolve(t, roles[id])
-		if peer.Listen != g.App.Peer || peer.Platform != g.App.Platform {
-			t.Fatal("peer address or platform mismatch")
-		}
-		g.Peer = &peer
+		used[peer.Listen] = true
+		g.Peers[id] = &peer
 	}
+}
+
+func (g group) peerIDs() []string {
+	return slices.Sorted(maps.Keys(g.Peers))
 }

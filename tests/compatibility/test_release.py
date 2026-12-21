@@ -57,17 +57,65 @@ class Handoff(unittest.TestCase):
         targets = {row["id"]: row for row in (solo, notes)}
         startup = ["startup-refusals", "runtime-inspection", "healthy"]
         stop = ["drain", "term", "cleanup"]
-        smoke = dict(checks=startup + stop)
-        verify = gate["verify_smoke"]
-        verify(solo, targets, smoke)
+        smoke = dict(checks=startup + stop, peers={})
+
+        def verify(target, receipt):
+            gate["verify_smoke"](target, targets, {target["id"]: receipt})
+
+        verify(solo, smoke)
         with self.assertRaisesRegex(ValueError, "role"):
-            verify(solo, targets, smoke | dict(role="app"))
+            verify(solo, smoke | dict(role="app"))
         with self.assertRaisesRegex(ValueError, "incomplete smoke"):
-            verify(notes, targets, smoke | dict(role="app"))
-        data = dict(role="app", checks=startup + ["postgres-migration"] + stop)
-        verify(notes, targets, data)
+            verify(notes, smoke | dict(role="app"))
+        data = dict(role="app", checks=startup + ["postgres-migration"] + stop, peers={})
+        verify(notes, data)
         with self.assertRaisesRegex(ValueError, "role"):
-            verify(notes, targets, data | dict(role="worker"))
+            verify(notes, data | dict(role="worker"))
+
+    def test_api_receipt_binds_each_outage_and_recovery_to_the_provider(self):
+        catalog, rates = "catalog/catalog", "rates/rates"
+        api = dict(id="quotes/quotes", kind="api", peers=[catalog, rates])
+        targets = {api["id"]: api, catalog: dict(kind="rpc", postgres=True), rates: dict(kind="rpc")}
+        checks = ["startup-refusals", "runtime-inspection", "healthy", "postgres-migration",
+                  "drain", "term", "cleanup"]
+        providers = {}
+        for peer in (catalog, rates):
+            manifest, index, config, yaml = (
+                gate["digest"](f"{peer}/{field}".encode()) for field in ("manifest", "index", "config", "yaml")
+            )
+            providers[peer] = dict(id=peer, ref=f"registry/{peer}@{manifest}", digest=index,
+                                   config=config, config_sha256=yaml[7:])
+        peers = {key: record | dict(checks=["peer-outage", "peer-recovery"])
+                 for key, record in providers.items()}
+
+        def verify(receipts, plan=api, observed=checks):
+            smoke = dict(peers=receipts, checks=observed)
+            gate["verify_smoke"](plan, targets, providers | {api["id"]: smoke})
+
+        verify(peers)
+        verify({catalog: peers[catalog]}, api | dict(peers=[catalog]))
+        with self.assertRaisesRegex(ValueError, "incomplete smoke"):
+            verify(peers, observed=[check for check in checks if check != "postgres-migration"])
+        for invalid in ([catalog, catalog], [rates, catalog], [catalog, "missing/missing"]):
+            with self.subTest(plan=invalid), self.assertRaisesRegex(ValueError, "invalid peers"):
+                verify(peers, api | dict(peers=invalid))
+        for invalid in (list(peers.values()), {rates: peers[rates]}, {catalog: peers[catalog], rates: peers[catalog]},
+                        {catalog: peers[rates], rates: peers[catalog]}, peers | {"extra/extra": peers[rates]}):
+            with self.subTest(receipts=invalid), self.assertRaisesRegex(ValueError, "peer"):
+                verify(invalid)
+        for peer, other in ((rates, catalog), (catalog, rates)):
+            for field in ("id", "ref", "digest", "config", "config_sha256"):
+                with self.subTest(peer=peer, field=field), self.assertRaisesRegex(ValueError, "peer"):
+                    verify(peers | {peer: peers[peer] | {field: peers[other][field]}})
+            for remaining in (["peer-outage"], ["peer-recovery"], ["peer-outage", "peer-outage"]):
+                with self.subTest(peer=peer, remaining=remaining), self.assertRaisesRegex(ValueError, "peer"):
+                    verify(peers | {peer: peers[peer] | dict(checks=remaining)})
+
+    def test_duplicate_peer_key_in_smoke_file(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory()), "smoke.json")
+        path.write_text('{"peers":{"rates/rates":{}, "rates/rates":{}}}')
+        with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
+            gate["read"](path)
 
     def test_migration_binds_artifact_role_and_sql(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))

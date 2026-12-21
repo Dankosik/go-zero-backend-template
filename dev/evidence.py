@@ -31,15 +31,9 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def unique(pairs):
-    result = dict(pairs)
-    require(len(pairs) == len(result), "duplicate JSON key")
-    return result
-
-
 def read(path):
     require(path.stat().st_size <= 64 * MIB, f"{path}: metadata too large")
-    obj = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    obj = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=verify.unique)
     require(isinstance(obj, dict), f"{path}: expected object")
     return obj
 
@@ -187,8 +181,8 @@ def check_distribution(folder, files, security, binary):
     actual = {name: value for name, value in files.items() if name.startswith(prefix)}
     require(record["files"] == len(record["digests"]) > 0 and actual == record["digests"],
             f"{target}: missing or altered notices")
-    covered = unique([(d["Path"], d) for d in binary["dependencies"]
-                      if d["Path"].startswith("github.com/riverqueue/")])
+    covered = verify.unique([(d["Path"], d) for d in binary["dependencies"]
+                             if d["Path"].startswith("github.com/riverqueue/")])
     roots = {}
     for path in actual:
         if path.startswith(prefix + "github.com/riverqueue/") and path.endswith("/go.mod"):
@@ -240,8 +234,19 @@ def check_histories(compatibility):
                         for row in fixtures.values()), "missing event binding")
 
 
-def verify_smoke(target, targets, smoke):
+def verify_smoke(target, targets, smokes):
     key = target["id"]
+    smoke = smokes[key]
+    require(verify.valid_peers(target, targets), f"{key}: invalid peers or missing RPC provider")
+    peers = smoke.get("peers")
+    require(isinstance(peers, dict) and peers.keys() == set(target["peers"]),
+            f"{key}: incomplete or unexpected peer receipts")
+    for peer, receipt in peers.items():
+        provider = smokes[peer]
+        require(receipt == dict(id=peer, ref=provider["ref"], digest=provider["digest"],
+                                config=provider["config"], config_sha256=provider["config_sha256"],
+                                checks=["peer-outage", "peer-recovery"]),
+                f"{key}: stale or incomplete peer receipt for {peer}")
     mode = target.get("mode")
     durable = mode == "durable"
     worker = target["kind"] == "worker"
@@ -259,8 +264,6 @@ def verify_smoke(target, targets, smoke):
                              ("jetstream", "jetstream-mtls")):
         if any(targets[item].get(component) for item in [key, *target["peers"]]):
             checks.append(check)
-    if target["peers"]:
-        checks.extend(["peer-outage", "peer-recovery"])
     if durable:
         checks.extend(["durable-effect", "completed-pass" if target.get("once") else "stopped"])
     else:
@@ -325,7 +328,7 @@ def verify_inputs(folder, files, *, full):
             (inputs["base"] is None or re.fullmatch("[0-9a-f]{40}", inputs["base"])), "invalid run identity")
     require(plan["schema"] == 1 and plan["tools"], "missing tool plan")
     require(security["status"] == "pass" and security["tested"] == tested, "missing or stale security results")
-    targets = unique([(t["id"], t) for t in plan["targets"]])
+    targets = verify.unique([(t["id"], t) for t in plan["targets"]])
     require(targets and targets.keys() == refs.keys() and
             all(re.fullmatch(r"[a-z][a-z0-9]{0,30}/[a-z][a-z0-9]*(-[a-z0-9]+)*", k) for k in targets),
             "invalid or missing target")
@@ -356,18 +359,15 @@ def verify_inputs(folder, files, *, full):
     if database or (full and "dev/migrate" in plan["tools"]):
         migrator, licenses = check_migrator(folder, security, files, full)
         expected.update(licenses)
-    records = {k: read(folder / "images" / k / "image.json") for k in targets}
+    smokes = {k: read(folder / "images" / k / "smoke.json") for k in targets}
     for key, target in targets.items():
         owner, command = key.split("/")
-        peers = target["peers"]
         require(target["kind"] in ("api", "rpc", "worker") and
-                target["package"] == f"./services/{owner}/cmd/{command}" and
-                isinstance(peers, list) and (not peers or (target["kind"] == "api" and
-                len(peers) == 1 and targets[peers[0]]["kind"] == "rpc")), f"{key}: invalid plan")
+                target["package"] == f"./services/{owner}/cmd/{command}", f"{key}: invalid plan")
         prefix = f"images/{key}/"
         directory = folder / prefix
-        image = records[key]
-        smoke = read(directory / "smoke.json")
+        image = read(directory / "image.json")
+        smoke = smokes[key]
         scan = read(directory / "security.json")
         if target.get("postgres"):
             require(image["migration_manifest"] == smoke["migration_manifest"] and
@@ -376,7 +376,7 @@ def verify_inputs(folder, files, *, full):
         else:
             require("migration_manifest" not in image and "migration_manifest" not in smoke,
                     f"{key}: unexpected migration identity")
-        verify_smoke(target, targets, smoke)
+        verify_smoke(target, targets, smokes)
         binary, = scan["go"]
         provenance = files[prefix + "provenance.json"]
         statement = read(directory / "provenance.json")
@@ -395,9 +395,7 @@ def verify_inputs(folder, files, *, full):
                 image["manifest"] == scan["manifest"] and scan["status"] == "pass" and
                 smoke["platform"] == PLATFORM and smoke["digest"] == image["digest"] and
                 smoke["config"] == image["config"] and smoke["uid"] == smoke["gid"] == 65532 and
-                type(smoke["exit"]) is int and smoke["exit"] == 0 and
-                smoke["peers"] == [{"id": p, "ref": refs[p], "digest": records[p]["digest"],
-                                    "config": records[p]["config"]} for p in peers],
+                type(smoke["exit"]) is int and smoke["exit"] == 0,
                 f"{key}: stale or failed image checks")
         expected.update(prefix + name for name in ("image.json", "security.json", "smoke.json", "provenance.json"))
         payload = {prefix + name for name in ("context.sha256", "go-version.json", "inventory.syft.json",
@@ -410,7 +408,7 @@ def verify_inputs(folder, files, *, full):
                         f"{key}: image differs from the direct Linux build")
         verify_context(directory, target, manifests, tested, smoke["config_sha256"])
         version = read(directory / "go-version.json")
-        settings = unique([(s["Key"], s["Value"]) for s in version["Settings"]])
+        settings = verify.unique([(s["Key"], s["Value"]) for s in version["Settings"]])
         require(version["Main"]["Path"] == module and
                 version.get("Deps", []) == binary["dependencies"] and
                 version["Path"] == f"{module}/{target['package'][2:]}" and

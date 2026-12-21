@@ -223,7 +223,7 @@ func (l *lab) ordersConfig(t *testing.T, cfg postgres.Config, addr string) strin
 	return config(t, map[string]any{
 		"Postgres": cfg, "Profile": "local", "ListenOn": addr, "TimeoutMillis": 1800,
 		"MaxConcurrent": 32, "MaxBytes": 4096,
-		"Peer": map[string]any{"Target": l.catalog, "TimeoutMillis": 400},
+		"Peers": map[string]any{"Catalog": map[string]any{"Target": l.catalog, "TimeoutMillis": 400}},
 	})
 }
 

@@ -37,7 +37,7 @@ For example, the service passes a native pgx transaction to the Outbox when an e
 | Responsibility | First choice | Template responsibility |
 | --- | --- | --- |
 | HTTP | go-zero REST and goctl API generation | Define the public error contract, authorization order, body limits and strict input policy per operation. |
-| RPC | zrpc and generated server dispatch | Own Protobuf compatibility, deadlines, peer identity, message bounds and response checks. |
+| [RPC service client design](service-clients/README.md) | zrpc and generated server dispatch | Own Protobuf compatibility, deadlines, peer identity, message bounds and response checks. |
 | Configuration and assembly | conf, typed config and ServiceContext | Validate cross-field constraints. Construct only selected resources. Use explicit constructors. |
 | Logging and telemetry | logx and unsampled native correlation locally, [OTLP](../decisions/006-observability.md) when export is selected | Select one exporter path per signal, redact sensitive fields and prevent duplicate spans or counters. |
 | Discovery and balancing | go-zero clients with explicit targets or a configured discovery backend | Use simple local addresses by default. Keep a registry optional. |

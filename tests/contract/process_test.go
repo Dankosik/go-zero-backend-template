@@ -62,7 +62,7 @@ type process struct {
 func configYAML(profile, addr, peer string) []byte {
 	config := fmt.Sprintf("Profile: %s\nListenOn: %s\nTimeoutMillis: 2000\nMaxBytes: 4096\nMaxConcurrent: 1\n", profile, addr)
 	if peer != "" {
-		config += fmt.Sprintf("Peer:\n  Target: %s\n  TimeoutMillis: %d\n", peer, peerBudget.Milliseconds())
+		config += fmt.Sprintf("Peers:\n  Rates:\n    Target: %s\n    TimeoutMillis: %d\n", peer, peerBudget.Milliseconds())
 	}
 	return []byte(config)
 }
@@ -104,6 +104,7 @@ func checkInvalidStartup(t *testing.T, bin string) {
 	addr, target := address(t), peer.Addr().String()
 	peer.Close()
 	valid := string(configYAML("local", addr, target))
+	alternate := "{Target: 127.0.0.1:8083, TimeoutMillis: 400}\n"
 	for _, tc := range []struct {
 		name string
 		yaml []byte
@@ -113,11 +114,16 @@ func checkInvalidStartup(t *testing.T, bin string) {
 		{"nonlocalPeer", configYAML("local", addr, "peer.internal:8443")},
 		{"selfTarget", configYAML("local", addr, addr)},
 		{"missingPeer", configYAML("local", addr, "")},
+		{"singularPeer", []byte(string(configYAML("local", addr, "")) + "Peer: " + alternate)},
+		{"unknownPeer", []byte(valid + "  Catalog: " + alternate)},
+		{"duplicatePeer", []byte(valid + "  Rates: " + alternate)},
+		{"duplicatePeerCase", []byte(valid + "  rates: " + alternate)},
+		{"duplicateTargetCase", []byte(valid + "    target: 127.0.0.1:8083\n")},
 		{"invalidLimit", []byte(strings.Replace(valid, "MaxBytes: 4096", "MaxBytes: 0", 1))},
 		{"unknown", []byte(valid + "Unexpected: " + marker + "\n")},
-		{"unknownNested", []byte(valid + "  Unexpected: " + marker + "\n")},
+		{"unknownNested", []byte(valid + "    Unexpected: " + marker + "\n")},
 		{"duplicate", []byte(valid + "MaxBytes: 512\n")},
-		{"duplicateNestedCase", []byte(valid + "  timeoutmillis: 400\n")},
+		{"duplicateNestedCase", []byte(valid + "    timeoutmillis: 400\n")},
 		{"secondDocument", []byte(valid + "---\n" + valid)},
 		{"malformed", []byte("Profile: [" + marker)},
 	} {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"net/netip"
 	"time"
 
 	"example.com/backend/internal/platform/local"
@@ -29,7 +30,7 @@ func ConnectTLS(c local.Server, p local.Peer, files TLS, serverName string) (*gr
 	if err != nil {
 		return nil, err
 	}
-	return connect(c, p, zrpc.WithTransportCredentials(creds))
+	return connect(c, p, zrpc.WithTransportCredentials(creds), zrpc.WithDialOption(grpc.WithAuthority(serverName)))
 }
 
 func connect(c local.Server, p local.Peer, opts ...zrpc.ClientOption) (*grpc.ClientConn, error) {
@@ -43,22 +44,37 @@ func connect(c local.Server, p local.Peer, opts ...zrpc.ClientOption) (*grpc.Cli
 		)),
 		zrpc.WithUnaryClientInterceptor(callBudget(time.Duration(p.TimeoutMillis)*time.Millisecond)),
 	)
-	client, err := zrpc.NewClient(zrpc.RpcClientConf{
-		Endpoints:    []string{p.Target},
+	conf := zrpc.RpcClientConf{
 		BalancerName: grpc.PickFirstBalancerName,
 		NonBlock:     true,
 		Middlewares:  zrpc.ClientMiddlewaresConf{Trace: true, Prometheus: true},
-	}, opts...)
+	}
+	if _, err := netip.ParseAddrPort(p.Target); err == nil {
+		conf.Endpoints = []string{p.Target}
+	} else {
+		conf.Target = "dns:///" + p.Target
+	}
+	client, err := zrpc.NewClient(conf, opts...)
 	if err != nil {
 		return nil, errors.New("RPC client initialization failed")
 	}
 	return client.Conn(), nil
 }
 
+type reserveKey struct{}
+
+func WithReserve(ctx context.Context, reserve time.Duration) (context.Context, context.CancelFunc) {
+	end, ok := ctx.Deadline()
+	if !ok || reserve <= 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(context.WithValue(ctx, reserveKey{}, true), end.Add(-reserve))
+}
+
 func callBudget(timeout time.Duration) grpc.UnaryClientInterceptor {
 	return func(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		deadline := time.Now().Add(timeout)
-		if parent, ok := ctx.Deadline(); ok && parent.Add(-local.CallerReserve).Before(deadline) {
+		if parent, ok := ctx.Deadline(); ok && ctx.Value(reserveKey{}) == nil && parent.Add(-local.CallerReserve).Before(deadline) {
 			deadline = parent.Add(-local.CallerReserve)
 		}
 		ctx, cancel := context.WithDeadline(ctx, deadline)

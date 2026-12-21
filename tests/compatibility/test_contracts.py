@@ -48,14 +48,15 @@ class ContractHistory(unittest.TestCase):
         git("commit", "-qm", "fixture")
         return git("rev-parse", "HEAD")
 
-    def check(self, base, failure=None):
+    def check(self, base, failure=None, *, plan=None):
         with tempfile.TemporaryDirectory() as output:
             folder = Path(output)
             inputs = dict(tested=git("rev-parse", "HEAD"), tree=git("rev-parse", "HEAD^{tree}"),
                           base=base)
             write(folder / "inputs.json", json.dumps(inputs))
-            write(folder / "plan.json", json.dumps(dict(schema=1, tools=["dev/repo"],
-                                                        targets=self.targets)))
+            if plan is None:
+                plan = json.dumps(dict(schema=1, tools=["dev/repo"], targets=self.targets))
+            write(folder / "plan.json", plan)
             result = subprocess.run([sys.executable, "-IB", GATE, folder], capture_output=True, text=True)
             receipt = folder / "compatibility.json"
             if failure:
@@ -218,6 +219,35 @@ class ContractHistory(unittest.TestCase):
         HTTP.unlink()
         self.commit()
         self.check(second, "HTTP contract removal")
+
+    def test_api_peers_are_sorted_unique_rpc_commands(self):
+        for owner in ("catalog", "rates"):
+            write(f"services/{owner}/cmd/{owner}/main.go", "package main\n")
+            write(f"api/proto/{owner}/v1/{owner}.proto", SCHEMA.replace("demo.v1", owner + ".v1"))
+            self.targets.append(dict(id=f"{owner}/{owner}", kind="rpc", peers=[]))
+        self.commit()
+        api, catalog, rates = self.targets
+        peers = [catalog["id"], rates["id"]]
+        for selected in (peers[:1], peers):
+            api["peers"] = selected
+            self.assertEqual(self.check(None)["rpc"]["status"], "new_baseline")
+        for invalid in (peers[::-1], peers[:1] * 2, [api["id"]], None, {}):
+            with self.subTest(peers=invalid):
+                api["peers"] = invalid
+                self.check(None, "invalid peers")
+        api["peers"] = peers
+        rates["peers"] = [catalog["id"]]
+        self.check(None, "invalid peers")
+        rates["peers"] = []
+        self.targets.append(catalog)
+        self.check(None, "Plan and committed commands differ")
+
+    def test_duplicate_peer_list_does_not_hide_a_dependency(self):
+        self.commit()
+        plan = '''{"schema":1,"tools":["dev/repo"],"targets":[
+            {"id":"web/web","kind":"api","peers":["missing/missing"],"peers":[]}
+        ]}'''
+        self.check(None, "duplicate JSON key", plan=plan)
 
     def test_messaging_proto_history(self):
         fixture = Path("tests/adoption/testdata/messaging")
