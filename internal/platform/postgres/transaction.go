@@ -37,21 +37,21 @@ func Write[T any](op, work context.Context, conn *pgxpool.Conn,
 	phase, start := "begin", time.Now()
 	defer func() {
 		finish := time.Now()
+		ctx := work
+		if phase == "commit" || work.Err() == nil {
+			ctx = context.WithoutCancel(op)
+		}
 		var cleanup error
 		if tx != nil {
 			cleanup = Rollback(op, tx)
 		}
 		conn.Release()
 		if err != nil || phase == "commit" {
-			ctx := work
-			if phase == "commit" {
-				ctx = context.WithoutCancel(op)
-			}
 			if mapped := report(ctx, phase, start, err); err != nil && mapped != nil {
 				err = mapped
 			}
 		}
-		if cleanup != nil && !errors.Is(cleanup, pgx.ErrTxClosed) {
+		if tx != nil && !errors.Is(cleanup, pgx.ErrTxClosed) {
 			_ = report(context.WithoutCancel(op), "rollback", finish, cleanup)
 		}
 	}()

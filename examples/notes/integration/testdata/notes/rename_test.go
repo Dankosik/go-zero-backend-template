@@ -42,16 +42,17 @@ func (l *phaseLog) Write(p []byte) (int, error) {
 }
 
 type renameTrace struct {
-	pid         uint32
-	commands    []string
-	state       string
-	afterUpdate func(context.Context, *pgx.Conn)
-	holdAcquire bool
-	disconnect  bool
-	bounded     bool
-	rolledBack  bool
-	updateEnd   time.Time
-	commitEnd   time.Time
+	pid              uint32
+	commands         []string
+	state            string
+	afterUpdate      func(context.Context, *pgx.Conn)
+	cancelOnRollback context.CancelFunc
+	holdAcquire      bool
+	disconnect       bool
+	bounded          bool
+	rolledBack       bool
+	updateEnd        time.Time
+	commitEnd        time.Time
 }
 
 func (*renameTrace) TraceAcquireStart(ctx context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireStartData) context.Context {
@@ -84,6 +85,9 @@ func (r *renameTrace) TraceQueryStart(ctx context.Context, c *pgx.Conn, data pgx
 		r.commitEnd, _ = ctx.Deadline()
 	}
 	if verb == "ROLLBACK" {
+		if r.cancelOnRollback != nil {
+			r.cancelOnRollback()
+		}
 		end, ok := ctx.Deadline()
 		left := time.Until(end)
 		r.bounded = ok && ctx.Err() == nil && left > 0 && left <= 100*time.Millisecond
@@ -257,6 +261,7 @@ func TestRollback(t *testing.T) {
 				trace.afterUpdate = func(context.Context, *pgx.Conn) { stop() }
 			case "stale":
 				edit.Expected = 2
+				trace.cancelOnRollback = stop
 			case "aborted":
 				trace.afterUpdate = func(ctx context.Context, c *pgx.Conn) { _, _ = c.Exec(ctx, "SELECT 1 / 0") }
 			default:
@@ -269,6 +274,9 @@ func TestRollback(t *testing.T) {
 				defer func() { caught = recover() }()
 				got, failure = notes.Rename(call, edit)
 			}()
+			if tc.name == "stale" && (!errors.Is(call.Err(), context.Canceled) || !errors.Is(failure, ErrConflict)) {
+				t.Fatal("cancellation during rollback replaced an established revision conflict")
+			}
 			if caught != wantPanic || got != (EditResult{}) || !errors.Is(failure, tc.want) {
 				t.Fatalf("unexpected outcome %T, panic=%t, provisional result=%t", failure, caught != nil, got != (EditResult{}))
 			}

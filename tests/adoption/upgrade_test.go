@@ -319,14 +319,16 @@ func (l *lab) upgrade(t *testing.T) {
 		}
 	})
 	t.Run("appendOnly", func(t *testing.T) {
-		file := l.checkout + "/examples/notes/migrations/00001_notes.sql"
-		original := read(t, file)
-		write(t, file, append(original, '\n'))
-		defer write(t, file, original)
-		nextFile := l.checkout + "/examples/notes/migrations/00003_subtitle.sql"
-		write(t, nextFile, read(t, d.path+"/migrations/00003_subtitle.sql"))
-		l.migrate(t, "notes", "migration_history")
-		write(t, file, original)
+		const notes = "/examples/notes"
+		const next = "/migrations/00003_subtitle.sql"
+		write(t, l.checkout+notes+next, read(t, d.path+next))
+		bad := *l
+		bad.checkout = t.TempDir()
+		write(t, bad.checkout+notes+"/verify.sql", read(t, l.checkout+notes+"/verify.sql"))
+		check(t, os.CopyFS(bad.checkout+notes+"/migrations", os.DirFS(l.checkout+notes+"/migrations")))
+		file := bad.checkout + notes + "/migrations/00001_notes.sql"
+		write(t, file, append(read(t, file), '\n'))
+		bad.migrate(t, "notes", "migration_history")
 		l.migrate(t, "notes", "applied=0")
 	})
 	t.Run("faults", func(t *testing.T) { l.rehearseFailures(t, d) })

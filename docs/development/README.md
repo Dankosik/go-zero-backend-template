@@ -51,7 +51,7 @@ For the base API, [go straight to generation](#generate-the-http-bindings). Goos
 
 #### Add a local job
 
-Take the [River example](../../examples/invitations/jobs/) to record dispatch preparation alongside the invitation. The product supplies a process to run the worker under its own login, plus any actual mail integration.
+Take the [River example](../../examples/invitations/jobs/) to record dispatch preparation alongside the invitation. The copy includes a [worker command](../../examples/invitations/jobs/cmd/worker/) with its own PostgreSQL login. The product chooses the recipient policy and supplies the mail integration.
 
 ```bash
 role=$svc/jobs
@@ -59,7 +59,7 @@ cp -R "$role" "$dst/"
 cp -R "$p/jobs" "$product/$p/"
 ```
 
-Continue with [extension SQL](#assemble-extension-sql).
+Continue with [the selected extension](#use-the-selected-extension).
 
 #### Record an event for another service
 
@@ -74,31 +74,17 @@ cp -R "$p/outbox/record" "$product/$p/outbox/"
 cp -R "$p/jobs"/{enqueue,migrate} "$product/$p/jobs/"
 ```
 
-#### Assemble extension SQL
+#### Use the selected extension
 
-If you already ran `go mod tidy` on a base-only product, the unused River requirements are gone. Before the next tidy, restore the versions from the template revision that supplied the migration code. From the template root, with `product` pointing to the independent module, run the following for either extension.
+Keep the base and extension directories intact. Run the selected migrator from `examples/invitations`. It reads both migration directories in version order and checks both `verify.sql` files. Jobs and Events each supply version 00003. Choose one. For a fresh product, continue to [generation](#generate-the-http-bindings).
 
-```bash
-for module in github.com/riverqueue/river{,/riverdriver/riverpgxv5,/rivertype}; do
-  version=$(go list -m -f '{{.Version}}' "$module")
-  go -C "$product" mod edit -require="$module@$version"
-done
-```
-
-Check the selected modules with `go list -m all` in the product. If an existing dependency requires a newer release, review the [River migration plan](../../internal/platform/jobs/migrate/river.go) and test the upgrade before adopting it. A different linked version can cause `migration_bundle` during `--plan`.
-
-Run once for Jobs or Events. The base and extension each supply one Boolean query. Keep both postconditions and add the selected version 00003 to the base sequence. Never overwrite applied SQL in a running product.
+**Adding delivery later.** A base-only `go mod tidy` removes River. After copying the extension and rewriting imports, run this once in the product module before the next tidy. Review the dependency diff and the [pinned migration plan](../../internal/platform/jobs/migrate/river.go) if the product already uses River.
 
 ```bash
-cp -R "$product/$role/migrations/." "$dst/migrations/"
-{
-  printf 'SELECT (\n'
-  sed '$s/;[[:space:]]*$//' "$svc/verify.sql"
-  printf '\n) AND (\n'
-  sed '$s/;[[:space:]]*$//' "$role/verify.sql"
-  printf '\n);\n'
-} > "$dst/verify.sql"
+go get github.com/riverqueue/river{,/riverdriver/riverpgxv5}@v0.51.2
 ```
+
+Preserve applied SQL. Provision the worker role and check the new migration plan against the existing database before enabling either writer. Existing invitations retain their original decisions. Adding a producer affects new writes.
 
 ### Generate the HTTP bindings
 
@@ -141,7 +127,7 @@ Keep the generated files, `go.mod` and `go.sum`. Review the resolved dependencie
 
 ### Run and verify the API
 
-For Invitations, build the selected pair in the product module. Run the migration command from the directory with the assembled SQL, even when the binary came from an extension. Inspect the linked dependencies. Only the migration command should include Goose. No API needs the NATS client. The base pair also excludes River and browser OAuth.
+For Invitations, build the selected pair in the product module. Use the same service root for all three migration commands. Inspect the linked dependencies. Only the migration command should include Goose. No API needs the NATS client. The base pair also excludes River and browser OAuth.
 
 ```bash
 bin=$(mktemp -d)
@@ -149,9 +135,13 @@ go build -o "$bin/api" "./$role/cmd/api"
 go build -o "$bin/migrate" "./$role/cmd/migrate"
 go version -m "$bin/api" "$bin/migrate"
 (cd "$svc" && "$bin/migrate" --plan)
+if [[ "$role" == "$svc/jobs" ]]; then
+  go build -o "$bin/worker" "./$role/cmd/worker"
+fi
 ```
 
 1. Provision a disposable database with the [operator SQL](../../deploy/postgres.sql) and roles from the plan. Follow the [migration procedure](../../internal/platform/postgres/migrate/README.md) with the migration login and `$svc` as working directory. Check the history and grants before [allowing the runtime roles to connect](../operations/release.md#postgresql-artifacts).
+   For Jobs, configure [worker.yaml](../../examples/invitations/jobs/cmd/worker/worker.yaml) with the worker credentials and pool budget. Start `"$bin/worker" -f "$role/cmd/worker/worker.yaml"` in its own process before enabling the API. After a successful request, verify a completed River job and the corresponding prepared or cancelled dispatch. Send TERM to drain.
 2. Fill in [invitations.yaml](../../examples/invitations/cmd/api/invitations.yaml) with the HTTPS key pair, issuer and CA, client ID, audience, team UUID and serving connection. Supply account mapping in `app.invitation_accounts` and current permissions in `app.team_members`. From the product root run `"$bin/api" -f "$svc/cmd/api/invitations.yaml"`.
 3. Exercise the [client contract](../contracts/invitations.md). Expect 401 without a credential, 403 without permission and 201 for an authorized write. Restart, read the returned ID and retry with the original key. Check one invitation, a replayed 201, a 422 for a different permitted address and denial after revocation. Verify any selected obligation separately from its eventual effect.
 4. Change the [recipient rule](../../examples/invitations/internal/svc/email.go), add positive and negative operation tests and regenerate. For example, restrict addresses with a plus sign to the `+invite` suffix and add an optional source field to the request. The template's [independent adoption test](../../tests/adoption/invitations_adoption_test.go) demonstrates the three builds. Keep its credentials, fault injection and [test fixtures](../../tests/fixtures/) outside the product.
