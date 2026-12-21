@@ -64,5 +64,9 @@ func (w *dispatch) Work(ctx context.Context, job *river.Job[invitations.Dispatch
 	if done.State != rivertype.JobStateCompleted {
 		return errors.New("dispatch completion rejected")
 	}
-	return postgres.Commit(ctx, tx)
+	err = postgres.Commit(ctx, tx)
+	if errors.Is(err, postgres.ErrCommitAborted) && errors.Is(err, context.Canceled) && ctx.Err() == context.Canceled {
+		return context.Canceled
+	}
+	return err
 }

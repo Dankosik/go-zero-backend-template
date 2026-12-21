@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,7 +16,24 @@ import (
 	"example.com/backend/tests/adoption/invitations/testdata/jobs/worker"
 	"example.com/backend/tests/fixtures/pgtest"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+type stopAfterCompletion struct{ stop context.CancelFunc }
+
+func (s *stopAfterCompletion) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(q.SQL, "JobSetStateIfRunningMany") {
+		return context.WithValue(ctx, s, true)
+	}
+	return ctx
+}
+
+func (s *stopAfterCompletion) TraceQueryEnd(ctx context.Context, c *pgx.Conn, q pgx.TraceQueryEndData) {
+	if ctx.Value(s) == true && q.Err == nil && c.PgConn().TxStatus() == 'T' {
+		s.stop()
+		<-ctx.Done()
+	}
+}
 
 func check(t *testing.T, err error) {
 	t.Helper()
@@ -141,9 +159,20 @@ func TestInvitationDispatch(t *testing.T) {
 		JOIN app.river_job j ON j.args->>'invitation_id'=d.invitation_id::text WHERE d.invitation_id=$1`
 	assert(exhausted, rejected)
 	exec("UPDATE app.invitations SET access_revoked=false WHERE id=$1", revoked)
-	exec(`UPDATE app.river_job SET finalized_at=now()-interval '30 days' WHERE state='discarded';
+	exec(`DROP TRIGGER reject_completion ON app.river_job;
+		UPDATE app.river_job SET finalized_at=now()-interval '30 days' WHERE state='discarded';
 		INSERT INTO app.river_job (kind,queue,args,max_attempts)
-		VALUES ('invitation_dispatch_v1','default','{"invitation_id":"f8106eae-a464-4341-b453-6148ab417382"}',10)`)
+		VALUES ('invitation_dispatch_v1','default','{"invitation_id":"f8106eae-a464-4341-b453-6148ab417382"}',1)`)
+	run, stop := context.WithTimeout(ctx, 10*time.Second)
+	defer stop()
+	cfg := pool.Config()
+	cfg.ConnConfig.Tracer = &stopAfterCompletion{stop}
+	interrupted, err := pgxpool.NewWithConfig(run, cfg)
+	check(t, err)
+	defer interrupted.Close()
+	check(t, worker.Run(run, interrupted))
+	assert(`SELECT state='available' AND attempt=0 AND cardinality(attempted_by)=1
+		AND coalesce(cardinality(errors),0)=0 FROM app.river_job WHERE max_attempts=1 AND id=(SELECT max(id) FROM app.river_job)`)
 	process()
 	assert(exhausted, rejected)
 	assert("SELECT count(*)=4 FROM app.river_job WHERE state='completed'")
