@@ -4,7 +4,7 @@
 
 ## Use a pattern in a product
 
-Start with the [first request](../../README.md#first-request). Standalone accepts `POST /v1/double`. Its [entry point](../../services/standalone/cmd/standalone/main.go) loads local settings, constructs the service context and mounts the routes. The [handler](../../services/standalone/internal/handler/doublehandler.go) checks the request envelope. The [logic](../../services/standalone/internal/logic/doublelogic.go) checks the value and computes the result. The only other local packages it needs are [web](../../internal/platform/web/) and [local](../../internal/platform/local/).
+Start with the [first request](../../README.md#first-request). Standalone accepts `POST /v1/double`. Its [entry point](../../services/standalone/cmd/standalone/main.go) loads local settings, constructs the service context and mounts the routes. The [handler](../../services/standalone/internal/handler/doublehandler.go) checks the request envelope. The [logic](../../services/standalone/internal/logic/doublelogic.go) checks the value and computes the result. Copy [web](../../internal/platform/web/) for HTTP handling, [local](../../internal/platform/local/) for settings and [endpoint](../../internal/platform/endpoint/) for address validation.
 
 ### Take the HTTP operation
 
@@ -23,7 +23,7 @@ cp LICENSE "$product/"
 cp api/http/standalone.api "$product/api/http/"
 mkdir -p "$product/internal/platform/local"
 cp internal/platform/local/*.go "$product/internal/platform/local/"
-cp -R internal/platform/web "$product/internal/platform/"
+cp -R internal/platform/endpoint internal/platform/web "$product/internal/platform/"
 cp -R "$svc/cmd" "$svc/etc" "$product/$svc/"
 cp -R "$svc/internal/config" "$svc/internal/logic" "$svc/internal/svc" "$product/$svc/internal/"
 cp "$svc/internal/handler/doublehandler.go" "$svc/internal/handler/operation_test.go" "$product/$svc/internal/handler/"
@@ -41,7 +41,7 @@ find services internal -name '*.go' -exec perl -pi -e 's!example\.com/backend/!e
 
 ### Generate the HTTP bindings
 
-Run from the product root. Give goctl a temporary workspace of its own. Copy only route registration and types back. Repeat this block after editing the contract. Keep the application, configuration and tests under product control.
+You can disconnect the starter now. Run from the product root with `GOWORK=off`. Give goctl its own temporary workspace and copy back only route registration and types. Repeat this block after editing the contract. Keep the application, configuration and tests under product control.
 
 ```sh
 stage=$(mktemp -d)
@@ -59,17 +59,18 @@ cp "$stage/$dst/types/types.go" "$dst/types/"
 go mod tidy
 ```
 
-Keep `go.mod`, `go.sum` and both generated files. Check `go list -deps ./services/standalone/cmd/standalone` for the packages the command uses. Transitive module requirements alone do not turn on a store or a broker. Omit test identities, credentials, policy exceptions and local module replacements. Other developers need only the product files, Go and access to module dependencies to build and run it.
+Keep `go.mod`, `go.sum` and both generated files. Check `go list -deps ./services/standalone/cmd/standalone` for the packages the command uses. A transitive gRPC dependency does not require a running peer. Standalone needs no store or broker. Omit test identities, credentials, policy exceptions and local module replacements. Other developers need only the product files, Go and access to module dependencies to build and run it.
 
 ### Change the rule and run it
 
-Work from the product alone. Set `ListenOn` in `services/standalone/etc/standalone.yaml` to `127.0.0.1:9098`. In `services/standalone/internal/logic/doublelogic.go` change the condition to `if req.Value == nil || *req.Value < -100 {`. Keep this anonymous example on an isolated development machine.
+Set `ListenOn` in `services/standalone/etc/standalone.yaml` to `127.0.0.1:9098`. In `services/standalone/internal/logic/doublelogic.go` change the condition to `if req.Value == nil || *req.Value < -100 {`. Keep this anonymous example on an isolated development machine.
 
 ```sh
 export GOWORK=off
 go test -count=1 ./...
 go build ./...
-go run ./services/standalone/cmd/standalone
+go build -o "$scratch/standalone" ./services/standalone/cmd/standalone
+"$scratch/standalone"
 ```
 
 From another terminal try both sides of the new boundary and the original operation.
@@ -81,7 +82,9 @@ for value in 5 -100 -101; do
 done
 ```
 
-Expect readiness 200, results 10 and −200, then a 400 problem for −101. Stop with Ctrl-C. To check the original assertion, temporarily multiply by three. Run `go test -count=1 ./services/standalone/internal/handler`. It must report 15 where it expected 10. Restore the multiplier, regenerate and run the test again. Keep a test of the product's own boundary too.
+Expect readiness 200, results 10 and −200, then a 400 problem for −101. Stop with Ctrl-C. Check for exit status zero and a closed listener. Add `Unexpected: true` to the YAML and start the same binary again. Expect a nonzero exit. Remove the extra field and confirm readiness returns.
+
+To check the original assertion, temporarily multiply by three. Run `go test -count=1 ./services/standalone/internal/handler`. It must report 15 where it expected 10. Restore the multiplier, regenerate and run the test again. Keep a test of the product's own boundary too.
 
 ### Port a fix
 
