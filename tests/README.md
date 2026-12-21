@@ -12,6 +12,8 @@ The [Messaging checks](messaging.md) exercise [acceptance boundaries](../docs/ar
 
 The [data checks](data.md) run outside ordinary unit tests. They exercise explicit example processes on an isolated loopback network. Missing Docker, omitted required tests and skipped cases fail the full repository check.
 
+The [authentication tests](authentication/) exercise Bearer profiles, mounted browser sessions, concurrent refresh, logout and redaction against a disposable TLS provider and PostgreSQL (`-tags=auth` with `P15_DATABASE_URL`), while plain `just test` runs the database-free Bearer and unit suites with zero skips. Opt-in [Keycloak and Chrome](authentication/keycloak/README.md) tests (`-tags=keycloak`) exercise real provider login, SSO, back-channel logout and live key rotation, and [Booking](adoption/testdata/booking/README.md) exercises independent module adoption.
+
 | Location | Scope | Example |
 | --- | --- | --- |
 | Beside the Go package | Business rules, adapters, deterministic clocks, concurrency and leak checks | A changed price prevents a new write. A saved draft replays independently. |

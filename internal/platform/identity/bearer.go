@@ -1,0 +1,89 @@
+package identity
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+
+	"example.com/backend/internal/platform/web"
+	"github.com/zeromicro/go-zero/core/logx"
+	"github.com/zeromicro/go-zero/rest"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+)
+
+const SessionCookie = "__Host-session"
+
+type callerKey struct{}
+
+func Caller(ctx context.Context) (Access, bool) {
+	caller, ok := ctx.Value(callerKey{}).(Access)
+	return caller, ok
+}
+
+func Bearer(trust *Trust, profile Profile, scope string) (rest.Middleware, error) {
+	if trust == nil || trust.Issuer() == "" || !ValidScope(scope) {
+		return nil, errors.New("bearer requires a trust source and one scope")
+	}
+	if err := profile.Validate(); err != nil {
+		return nil, err
+	}
+	return func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if web.IsHealthProbe(r) {
+				next(w, r)
+				return
+			}
+			caller, outcome, status := authenticateBearer(r, trust, profile, scope)
+			if status == 0 {
+				return
+			}
+			ctx := r.Context()
+			logx.WithContext(ctx).Infow("bearer authentication", logx.Field("outcome", outcome))
+			trace.SpanFromContext(ctx).AddEvent("bearer authentication", trace.WithAttributes(attribute.String("outcome", outcome)))
+			w.Header().Set("Cache-Control", "no-store")
+			switch status {
+			case http.StatusOK:
+				next(w, r.WithContext(context.WithValue(ctx, callerKey{}, caller)))
+				return
+			case http.StatusUnauthorized:
+				w.Header().Set("WWW-Authenticate", "Bearer")
+			case http.StatusServiceUnavailable:
+				web.CloseUnread(w, r)
+				web.DependencyUnavailable(w)
+				return
+			}
+			web.Problem(w, status)
+		}
+	}, nil
+}
+
+func authenticateBearer(r *http.Request, trust *Trust, profile Profile, scope string) (Access, string, int) {
+	headers := r.Header.Values("Authorization")
+	if len(headers) == 0 {
+		return Access{}, "missing", http.StatusUnauthorized
+	}
+	if len(headers) != 1 || strings.Contains(headers[0], ",") || len(r.CookiesNamed(SessionCookie)) != 0 {
+		return Access{}, "ambiguous", http.StatusUnauthorized
+	}
+	scheme, token, _ := strings.Cut(headers[0], " ")
+	token = strings.TrimLeft(token, " ")
+	if !strings.EqualFold(scheme, "Bearer") || token == "" || strings.ContainsAny(token, " \t") {
+		return Access{}, "invalid", http.StatusUnauthorized
+	}
+	caller, err := trust.Access(r.Context(), token, profile)
+	switch {
+	case r.Context().Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)):
+		return Access{}, "", 0
+	case errors.Is(err, ErrUnavailable):
+		return Access{}, "jwks_unavailable", http.StatusServiceUnavailable
+	case errors.Is(err, ErrExpired):
+		return Access{}, "expired", http.StatusUnauthorized
+	case err != nil:
+		return Access{}, "invalid", http.StatusUnauthorized
+	case !caller.HasScope(scope):
+		return Access{}, "insufficient_scope", http.StatusForbidden
+	}
+	return caller, "accepted", http.StatusOK
+}
