@@ -8,8 +8,8 @@ CREATE TABLE customers (
 CREATE TABLE office_staff (
     customer_id uuid PRIMARY KEY REFERENCES customers,
     office text NOT NULL,
-    rooms text[] NOT NULL,
-    manages text[] NOT NULL DEFAULT '{}',
+    rooms text[] NOT NULL CHECK (array_position(rooms, NULL) IS NULL),
+    manages text[] NOT NULL DEFAULT '{}' CHECK (array_position(manages, NULL) IS NULL),
     lock_anchor boolean GENERATED ALWAYS AS (true) VIRTUAL
 );
 

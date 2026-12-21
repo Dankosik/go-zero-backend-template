@@ -15,9 +15,11 @@ import (
 	"example.com/backend/internal/platform/identity"
 	"example.com/backend/internal/platform/identity/identitytest"
 	"example.com/backend/internal/platform/local"
+	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/adoption/testdata/booking"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
@@ -67,6 +69,7 @@ func newOffice(t *testing.T) office {
 		check(t, err)
 	})
 	cfg.ConnConfig.RuntimeParams["role"] = role
+	cfg.ConnConfig.RuntimeParams["default_transaction_isolation"] = "repeatable read"
 	apiPool, err := pgxpool.NewWithConfig(ctx, cfg)
 	check(t, err)
 	t.Cleanup(apiPool.Close)
@@ -84,7 +87,7 @@ func newOffice(t *testing.T) office {
 	return office{owner, p, server.Serve, role}
 }
 
-func (o office) book(t *testing.T, user, room, key string, status int) *httptest.ResponseRecorder {
+func (o office) post(t *testing.T, user, room, key string) (*http.Request, *strings.Reader) {
 	t.Helper()
 	body := strings.NewReader(`{"room":"` + room + `"}`)
 	r := httptest.NewRequestWithContext(t.Context(), "POST", reservations, body)
@@ -93,6 +96,12 @@ func (o office) book(t *testing.T, user, room, key string, status int) *httptest
 	r.Header.Set("Authorization", "Bearer "+o.provider.SignAccess(t, map[string]any{
 		"sub": user, "scope": "booking.read booking.write",
 	}))
+	return r, body
+}
+
+func (o office) book(t *testing.T, user, room, key string, status int) *httptest.ResponseRecorder {
+	t.Helper()
+	r, body := o.post(t, user, room, key)
 	w := expect(t, o.serve, r, status)
 	if body.Len() != 0 || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("expected a decoded request and a private response")
@@ -142,7 +151,11 @@ func refusal(t *testing.T, w *httptest.ResponseRecorder, location string) {
 
 func (o office) reserve(t *testing.T) string {
 	t.Helper()
-	w := o.book(t, "employee", "R1", requestKey, 201)
+	return createdLocation(t, o.book(t, "employee", "R1", requestKey, 201))
+}
+
+func createdLocation(t *testing.T, w *httptest.ResponseRecorder) string {
+	t.Helper()
 	var result struct{ ID uuid.UUID }
 	check(t, json.Unmarshal(w.Body.Bytes(), &result))
 	if result.ID == uuid.Nil || w.Header().Get("Location") != reservations+"/"+result.ID.String() {
@@ -164,6 +177,21 @@ func (o office) oneReservation(t *testing.T, location string) {
 }
 
 func TestBookingAuthorization(t *testing.T) {
+	t.Run("RoomLists", func(t *testing.T) {
+		o := newOffice(t)
+		location := o.reserve(t)
+		for _, column := range []string{"rooms", "manages"} {
+			_, err := o.owner.Exec(t.Context(), "UPDATE office_staff SET "+column+" = ARRAY['R1', NULL]")
+			if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "23514" {
+				t.Errorf("expected a check violation for a NULL in %s, got %v", column, err)
+			}
+		}
+		_, err := o.owner.Exec(t.Context(), "UPDATE office_staff SET rooms = '{}', manages = '{}'")
+		check(t, err)
+		refusal(t, o.book(t, "employee", "R1", requestKey, 403), location)
+		refusal(t, o.read(t, "manager", location, 404), location)
+		o.oneReservation(t, location)
+	})
 	t.Run("Employee", func(t *testing.T) {
 		o := newOffice(t)
 		for _, token := range []string{
@@ -185,6 +213,23 @@ func TestBookingAuthorization(t *testing.T) {
 		refusal(t, o.book(t, "employee", "R1", uuid.NewString(), 409), location)
 		o.oneReservation(t, location)
 	})
+	t.Run("Scope", func(t *testing.T) {
+		o := newOffice(t)
+		_, err := o.owner.Exec(t.Context(), "UPDATE office_staff SET rooms = '{R1}' WHERE office = 'east'")
+		check(t, err)
+		first := o.reserve(t)
+		second := createdLocation(t, o.book(t, "manager", "R2", requestKey, 201))
+		third := createdLocation(t, o.book(t, "visitor", "R1", requestKey, 201))
+		var ok bool
+		check(t, o.owner.QueryRow(t.Context(), `SELECT count(*) = 3 AND bool_and(
+			request_key = $1 AND (subject, office, room, '/v1/reservations/' || reservation_id) IN (
+				('employee', 'west', 'R1', $2), ('manager', 'west', 'R2', $3), ('visitor', 'east', 'R1', $4)))
+			FROM reservations JOIN customers ON customer_id = account_id`,
+			requestKey, first, second, third).Scan(&ok))
+		if !ok {
+			t.Fatal("expected separate reservations for each employee and office")
+		}
+	})
 	t.Run("Manager", func(t *testing.T) {
 		o := newOffice(t)
 		location := o.reserve(t)
@@ -199,6 +244,7 @@ func TestBookingAuthorization(t *testing.T) {
 	t.Run("Replay", func(t *testing.T) {
 		o := newOffice(t)
 		location := o.reserve(t)
+		refusal(t, o.book(t, "employee", "R3", requestKey, 403), location)
 		const change = `UPDATE office_staff SET rooms = $1
 			WHERE customer_id = (SELECT account_id FROM customers WHERE subject = 'employee')`
 		_, err := o.owner.Exec(t.Context(), change, []string{"R2"})
@@ -221,4 +267,136 @@ func TestBookingAuthorization(t *testing.T) {
 		}
 		o.oneReservation(t, location)
 	})
+}
+
+func TestBookingContention(t *testing.T) {
+	for _, tc := range []struct {
+		name, room string
+		status     int
+	}{
+		{"Replay", "R1", 201},
+		{"Mismatch", "R2", 422},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := newOffice(t)
+			ctx := t.Context()
+			tx, err := o.owner.Begin(ctx)
+			check(t, err)
+			defer func() { _ = postgres.Rollback(ctx, tx) }()
+			var id string
+			check(t, tx.QueryRow(ctx, `WITH employee AS (
+				SELECT customer_id, office FROM office_staff JOIN customers ON customer_id = account_id
+				WHERE subject = 'employee' FOR UPDATE OF office_staff
+			) INSERT INTO reservations (customer_id, office, room, request_key)
+				SELECT customer_id, office, 'R1', $1 FROM employee RETURNING reservation_id`, requestKey).Scan(&id))
+			location := reservations + "/" + id
+			w := o.waitingPost(t, tx, tc.room, tc.status, func() { check(t, tx.Commit(ctx)) })
+			if tc.status == 201 {
+				if createdLocation(t, w) != location {
+					t.Fatal("waiting request did not recover the winning reservation")
+				}
+			} else {
+				refusal(t, w, location)
+			}
+			o.oneReservation(t, location)
+		})
+	}
+	t.Run("Revocation", func(t *testing.T) {
+		o := newOffice(t)
+		ctx := t.Context()
+		tx, err := o.owner.Begin(ctx)
+		check(t, err)
+		defer func() { _ = postgres.Rollback(ctx, tx) }()
+		_, err = tx.Exec(ctx, `UPDATE office_staff SET rooms = '{}'
+			WHERE customer_id = (SELECT account_id FROM customers WHERE subject = 'employee')`)
+		check(t, err)
+		w := o.waitingPost(t, tx, "R1", 403, func() { check(t, tx.Commit(ctx)) })
+		refusal(t, w, "")
+		o.noReservations(t)
+	})
+	for _, tc := range []struct {
+		name         string
+		duringCommit bool
+		code         string
+	}{
+		{"Cancellation", false, "internal"},
+		{"CommitCancellation", true, "outcome_unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := newOffice(t)
+			ctx := t.Context()
+			lock := `SELECT FROM office_staff
+				WHERE customer_id = (SELECT account_id FROM customers WHERE subject = 'employee') FOR SHARE`
+			if tc.duringCommit {
+				_, err := o.owner.Exec(ctx, `ALTER TABLE reservations ALTER CONSTRAINT
+					reservations_customer_id_fkey DEFERRABLE INITIALLY DEFERRED`)
+				check(t, err)
+				lock = "SELECT FROM customers WHERE subject = 'employee' FOR UPDATE"
+			}
+			tx, err := o.owner.Begin(ctx)
+			check(t, err)
+			defer func() { _ = postgres.Rollback(ctx, tx) }()
+			_, err = tx.Exec(ctx, lock)
+			check(t, err)
+			w := o.waitingPost(t, tx, "R1", 500, nil)
+			var problem struct{ Code string }
+			check(t, json.Unmarshal(w.Body.Bytes(), &problem))
+			if problem.Code != tc.code || w.Header().Get("Location") != "" {
+				t.Fatalf("canceled POST gave %q, want %q without Location", problem.Code, tc.code)
+			}
+			check(t, tx.Commit(ctx))
+			if !tc.duringCommit {
+				o.noReservations(t)
+			}
+			o.oneReservation(t, o.reserve(t))
+		})
+	}
+}
+
+func (o office) noReservations(t *testing.T) {
+	t.Helper()
+	var count int
+	check(t, o.owner.QueryRow(t.Context(), "SELECT count(*) FROM reservations").Scan(&count))
+	if count != 0 {
+		t.Fatalf("found %d reservations, want none", count)
+	}
+}
+
+func (o office) waitingPost(t *testing.T, holder pgx.Tx, room string, status int, release func()) *httptest.ResponseRecorder {
+	t.Helper()
+	r, _ := o.post(t, "employee", room, requestKey)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		o.serve(w, r.WithContext(ctx))
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	for {
+		var waiting bool
+		check(t, holder.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_locks
+			WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))`).Scan(&waiting))
+		if waiting {
+			break
+		}
+		select {
+		case <-done:
+			t.Fatalf("POST returned %d without waiting for the lock", w.Code)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	if release == nil {
+		cancel()
+	} else {
+		release()
+	}
+	<-done
+	if w.Code != status {
+		t.Fatalf("waiting POST returned %d, want %d", w.Code, status)
+	}
+	return w
 }

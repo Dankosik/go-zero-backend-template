@@ -114,7 +114,7 @@ var (
 )
 
 func reserve(ctx context.Context, pool *pgxpool.Pool, member staff, key, room string) (string, error) {
-	tx, err := pool.Begin(ctx)
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return "", err
 	}
@@ -175,6 +175,8 @@ func problem(w http.ResponseWriter, err error) {
 		web.PayloadMismatch(w)
 	case errors.Is(err, context.DeadlineExceeded):
 		web.Problem(w, http.StatusGatewayTimeout)
+	case errors.Is(err, context.Canceled):
+		web.Problem(w, http.StatusInternalServerError)
 	default:
 		web.DependencyUnavailable(w)
 	}
