@@ -29,11 +29,11 @@ type Provider struct {
 	Issuer string
 	Roots  *x509.CertPool
 
-	client, audience, scope string
-	key                     *rsa.PrivateKey
-	clock                   atomic.Int64
-	down                    atomic.Bool
-	refreshes, revocations  atomic.Int32
+	client, audience, scope           string
+	key                               *rsa.PrivateKey
+	clock                             atomic.Int64
+	down                              atomic.Bool
+	exchanges, refreshes, revocations atomic.Int32
 
 	mu                   sync.Mutex
 	codes, refreshTokens map[string]grant
@@ -43,6 +43,7 @@ type Provider struct {
 
 type grant struct {
 	subject, sid, nonce, redirect, challenge string
+	accessSubject                            string
 }
 
 type Tokens struct {
@@ -75,6 +76,7 @@ func New(t testing.TB, clientID, audience, scope string) *Provider {
 func (p *Provider) Now() time.Time          { return time.Unix(0, p.clock.Load()) }
 func (p *Provider) Advance(d time.Duration) { p.clock.Add(int64(d)) }
 func (p *Provider) Down(down bool)          { p.down.Store(down) }
+func (p *Provider) Exchanges() int          { return int(p.exchanges.Load()) }
 func (p *Provider) Refreshes() int          { return int(p.refreshes.Load()) }
 func (p *Provider) Revocations() int        { return int(p.revocations.Load()) }
 
@@ -106,11 +108,22 @@ func (p *Provider) Authorize(t testing.TB, location, subject, sid string) string
 	}
 	code := uuid.NewString()
 	p.mu.Lock()
-	p.codes[code] = grant{subject, sid, q.Get("nonce"), q.Get("redirect_uri"), q.Get("code_challenge")}
+	p.codes[code] = grant{
+		subject: subject, accessSubject: subject, sid: sid, nonce: q.Get("nonce"),
+		redirect: q.Get("redirect_uri"), challenge: q.Get("code_challenge"),
+	}
 	p.mu.Unlock()
 	return q.Get("redirect_uri") + "?" + url.Values{
 		"code": {code}, "state": {q.Get("state")}, "iss": {p.Issuer},
 	}.Encode()
+}
+
+func (p *Provider) ChangeAccessSubject(code, subject string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	g := p.codes[code]
+	g.accessSubject = subject
+	p.codes[code] = g
 }
 
 func (p *Provider) serve(w http.ResponseWriter, r *http.Request) {
@@ -165,6 +178,7 @@ func (p *Provider) serve(w http.ResponseWriter, r *http.Request) {
 		g, valid = p.refreshTokens[token]
 		delete(p.refreshTokens, token)
 	} else if r.PostForm.Get("grant_type") == "authorization_code" {
+		p.exchanges.Add(1)
 		code := r.PostForm.Get("code")
 		g, valid = p.codes[code]
 		delete(p.codes, code)
@@ -177,7 +191,7 @@ func (p *Provider) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.latest = Tokens{
-		Access:  p.sign("at+jwt", map[string]any{"sub": g.subject, "sid": g.sid}),
+		Access:  p.sign("at+jwt", map[string]any{"sub": g.accessSubject, "sid": g.sid}),
 		Refresh: uuid.NewString(), Type: "Bearer", Expires: 300,
 	}
 	if !refresh {
