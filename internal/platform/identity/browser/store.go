@@ -21,12 +21,6 @@ func (s *Server) create(ctx context.Context, previous []byte, account uuid.UUID,
 	row := s.session(cookie)
 	row.Account, row.Subject, row.SID = account, id.Subject, id.SID
 	row.KeyID, row.Version = s.cfg.ActiveKey, 1
-	if id.Issuer != row.Issuer || !row.matches(access) || refresh == "" {
-		return "", identity.ErrInvalid
-	}
-	if !access.HasScope(s.cfg.Scope) {
-		return "", ErrForbidden
-	}
 	sealed, err := s.seal(row, tokens{
 		Access: rawAccess, Refresh: refresh, Nonce: nonce, Scope: access.Scope,
 	})

@@ -1,0 +1,199 @@
+package browser
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/backend/internal/platform/identity"
+	"example.com/backend/internal/platform/identity/identitytest"
+)
+
+type sessionTest struct {
+	provider *identitytest.Provider
+	pool     *pgxpool.Pool
+	cfg      Config
+	account  uuid.UUID
+}
+
+func newSessionTest(t *testing.T) sessionTest {
+	t.Helper()
+	pool := identitytest.Pool(t)
+	identitytest.Apply(t, pool, "schema.sql")
+	p := identitytest.New(t, "portal", "api", "write")
+	key := make([]byte, 32)
+	rand.Read(key)
+	return sessionTest{
+		provider: p, pool: pool, account: uuid.New(),
+		cfg: Config{
+			Origin: "https://app.example.invalid", ClientID: "portal", Audience: "api", Scope: "write",
+			ClientSecret: identitytest.Secret, Now: p.Now, IdleTTL: time.Hour, AbsoluteTTL: 2 * time.Hour,
+			AttemptTTL: time.Minute, RefreshBefore: time.Minute, RefreshTimeout: 3 * time.Second,
+			ActiveKey: "v1", Keys: map[string][]byte{"v1": key},
+		},
+	}
+}
+
+func (f sessionTest) replica(t *testing.T) *Server {
+	t.Helper()
+	pool, err := pgxpool.NewWithConfig(t.Context(), f.pool.Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	trust, err := identity.NewTrust(identity.Config{
+		Issuer: f.provider.Issuer, Roots: f.provider.Roots, MaxAge: time.Hour,
+		RefreshInterval: time.Minute, Timeout: 2 * time.Second, MaxBytes: 65536, Now: f.provider.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(trust.Close)
+	s, err := New(f.cfg, trust, pool, func(context.Context, string, string, bool) (uuid.UUID, error) {
+		return f.account, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func (f sessionTest) login(t *testing.T, s *Server, sid string, previous []byte) string {
+	t.Helper()
+	raw := f.provider.Access(t, "employee", sid, s.cfg.Audience)
+	access, err := s.trust.Access(t.Context(), raw, identity.Profile{ClientID: s.cfg.ClientID, Audience: s.cfg.Audience})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := identity.Identity{Issuer: access.Issuer, Subject: access.Subject, SID: sid}
+	cookie, err := s.create(t.Context(), previous, f.account, id, access, raw, "refresh-secret", "original-nonce")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cookie
+}
+
+func (f sessionTest) check(t *testing.T, s *Server, cookie string, touch bool, want error) {
+	t.Helper()
+	account, access, err := s.load(t.Context(), cookie, touch)
+	if !errors.Is(err, want) {
+		t.Fatalf("load error = %v, want %v", err, want)
+	}
+	if want == nil {
+		if account != f.account || access.Subject != "employee" || !access.HasScope("write") {
+			t.Fatal("account or identity changed")
+		}
+	} else if account != uuid.Nil || access != (identity.Access{}) {
+		t.Fatal("failed load exposed a principal")
+	}
+}
+
+func TestSessionProtectionReplacementAndRevocation(t *testing.T) {
+	f := newSessionTest(t)
+	ctx := t.Context()
+	s := f.replica(t)
+	old := f.login(t, s, "device-a", nil)
+	cookie := f.login(t, s, "device-a", cookieHash(old))
+	f.check(t, s, old, false, identity.ErrInvalid)
+	f.check(t, s, cookie, false, nil)
+	var stored, digest, sealed []byte
+	if err := f.pool.QueryRow(ctx, "SELECT row_to_json(s)::text, cookie_hash, sealed FROM identity_sessions s").Scan(&stored, &digest, &sealed); err != nil {
+		t.Fatal(err)
+	}
+	header, _, _ := strings.Cut(f.provider.SignAccess(t, nil), ".")
+	for _, secret := range []string{cookie, "refresh-secret", "original-nonce", header} {
+		if bytes.Contains(stored, []byte(secret)) || bytes.Contains(digest, []byte(secret)) || bytes.Contains(sealed, []byte(secret)) {
+			t.Fatal("plaintext credential present in PostgreSQL")
+		}
+	}
+	key := make([]byte, 32)
+	rand.Read(key)
+	f.cfg.Keys["v2"], f.cfg.ActiveKey = key, "v2"
+	rotated := f.replica(t)
+	f.check(t, rotated, cookie, false, nil)
+	other := f.login(t, rotated, "device-b", nil)
+	delete(f.cfg.Keys, "v1")
+	retired := f.replica(t)
+	f.check(t, retired, cookie, false, identity.ErrUnavailable)
+	f.check(t, retired, other, false, nil)
+	if refresh, err := retired.revoke(ctx, cookie); err != nil || refresh != "" {
+		t.Fatal("key loss prevented local logout")
+	}
+	f.check(t, s, cookie, false, identity.ErrInvalid)
+	if _, err := f.pool.Exec(ctx, "UPDATE identity_sessions SET account_id=$1", uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	f.check(t, rotated, other, false, identity.ErrUnavailable)
+}
+
+func TestSessionExpiryAndCleanup(t *testing.T) {
+	f := newSessionTest(t)
+	ctx := t.Context()
+	f.cfg.IdleTTL = 500 * time.Millisecond
+	f.cfg.AbsoluteTTL = 750 * time.Millisecond
+	s := f.replica(t)
+	a := f.login(t, s, "idle", nil)
+	b := f.login(t, s, "absolute", nil)
+	deadline := func(cookie string) time.Time {
+		t.Helper()
+		var idle time.Time
+		if err := f.pool.QueryRow(ctx, "SELECT idle_until FROM identity_sessions WHERE cookie_hash=$1", cookieHash(cookie)).Scan(&idle); err != nil {
+			t.Fatal(err)
+		}
+		return idle
+	}
+	before := deadline(a)
+	f.check(t, s, a, false, nil)
+	if !before.Equal(deadline(a)) {
+		t.Fatal("session probe extended idle expiry")
+	}
+	before = deadline(b)
+	f.check(t, s, b, true, nil)
+	if !deadline(b).After(before) {
+		t.Fatal("activity did not extend idle expiry")
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE identity_sessions SET idle_until=absolute_until+interval '1 hour' WHERE sid='absolute'`); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(f.cfg.IdleTTL)
+	f.check(t, s, a, true, identity.ErrInvalid)
+	time.Sleep(f.cfg.AbsoluteTTL - f.cfg.IdleTTL)
+	f.check(t, s, b, true, identity.ErrInvalid)
+	c := f.login(t, s, "active", nil)
+	if err := s.PruneSessions(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := f.pool.QueryRow(ctx, "SELECT count(*) FROM identity_sessions").Scan(&count); err != nil || count != 1 {
+		t.Fatal("expired sessions were not pruned")
+	}
+	f.check(t, s, c, true, nil)
+}
+
+func TestSessionTableRejectsUnrelatedRole(t *testing.T) {
+	f := newSessionTest(t)
+	ctx := t.Context()
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	role := "outsider_" + uuid.New().String()[:8]
+	schema := f.pool.Config().ConnConfig.RuntimeParams["search_path"]
+	if _, err := tx.Exec(ctx, "CREATE ROLE "+role+"; GRANT USAGE ON SCHEMA "+schema+" TO "+role+"; SET LOCAL ROLE "+role); err != nil {
+		t.Fatal(err)
+	}
+	_, err = tx.Exec(ctx, "SELECT sealed FROM identity_sessions")
+	var denied *pgconn.PgError
+	if !errors.As(err, &denied) || denied.Code != "42501" {
+		t.Fatalf("expected insufficient_privilege, got %v", err)
+	}
+}
