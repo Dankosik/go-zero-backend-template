@@ -83,6 +83,10 @@ func readinessInterceptor(trust *identity.Trust, inv svc.Invitations) grpc.Unary
 }
 
 func (h *Handler) CreateInvitation(ctx context.Context, req *invitationsv1.CreateInvitationRequest) (*invitationsv1.CreateInvitationResponse, error) {
+	if h == nil || !validUUID(h.teamID) || h.inv.DB == nil {
+		delegation.MarkUncommitted(ctx)
+		return nil, status.Error(codes.Unavailable, "unavailable")
+	}
 	d, ok := delegation.Caller(ctx)
 	if !ok {
 		peer.ObserveAccess(ctx, "unknown", "missing_caller")
@@ -136,6 +140,7 @@ func rpcError(ctx context.Context, err error) error {
 		return status.Error(codes.DeadlineExceeded, "timeout")
 	case errors.Is(err, svc.ErrSourceUnavailable), errors.Is(err, svc.ErrDependencyUnavailable):
 		peer.ObserveAccess(ctx, "delegated", "source_unavailable")
+		delegation.MarkUncommitted(ctx)
 		return status.Error(codes.Unavailable, "dependency_unavailable")
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, "canceled")

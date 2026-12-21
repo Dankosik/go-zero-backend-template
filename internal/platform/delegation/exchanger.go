@@ -3,7 +3,6 @@ package delegation
 import (
 	"context"
 	"errors"
-	"maps"
 	"strings"
 	"time"
 
@@ -11,6 +10,8 @@ import (
 
 	"google.golang.org/grpc/credentials"
 )
+
+type Credentials = identity.DelegatedToken
 
 var _ credentials.PerRPCCredentials = Credentials{}
 
@@ -27,25 +28,13 @@ type ExchangerConfig struct {
 	Targets      map[string]Target
 }
 
-type Credentials struct {
-	token identity.DelegatedToken
-}
-
-func (c Credentials) Access() identity.Access { return c.token.Access }
-func (c Credentials) String() string          { return c.token.String() }
-func (c Credentials) GoString() string        { return "delegation.Credentials{[redacted]}" }
-func (c Credentials) MarshalText() ([]byte, error) {
-	return c.token.MarshalText()
-}
-func (c Credentials) RequireTransportSecurity() bool { return c.token.RequireTransportSecurity() }
-func (c Credentials) GetRequestMetadata(ctx context.Context, uri ...string) (map[string]string, error) {
-	return c.token.GetRequestMetadata(ctx, uri...)
-}
-
 type Exchanger struct {
 	inner   *identity.Exchanger
 	targets map[string]Target
 }
+
+func (Exchanger) String() string   { return "[redacted]" }
+func (Exchanger) GoString() string { return "delegation.Exchanger{[redacted]}" }
 
 func NewExchanger(trust *identity.Trust, cfg ExchangerConfig) (*Exchanger, error) {
 	if len(cfg.Targets) == 0 {
@@ -68,12 +57,20 @@ func NewExchanger(trust *identity.Trust, cfg ExchangerConfig) (*Exchanger, error
 		if err := (identity.DelegatedProfile{DelegatorClientID: cfg.ClientID, Audience: target.Audience}).Validate(); err != nil {
 			return nil, err
 		}
-		if target.AudienceScope != "" && !identity.ValidScope(target.AudienceScope) {
+		if target.AudienceScope != "" && (!identity.ValidScope(target.AudienceScope) || target.AudienceScope == "openid" || target.AudienceScope == "offline_access") {
 			return nil, errors.New("invalid delegation audience scope")
 		}
 		targets[name] = target
 	}
-	return &Exchanger{inner: inner, targets: maps.Clone(targets)}, nil
+	return &Exchanger{inner: inner, targets: targets}, nil
+}
+
+func (e *Exchanger) HasTarget(name string) bool {
+	if e == nil {
+		return false
+	}
+	_, ok := e.targets[name]
+	return ok
 }
 
 func (e *Exchanger) Exchange(ctx context.Context, targetName string, scopes ...string) (Credentials, error) {
@@ -84,13 +81,9 @@ func (e *Exchanger) Exchange(ctx context.Context, targetName string, scopes ...s
 	if !ok {
 		return Credentials{}, identity.ErrExchangeDenied
 	}
-	tok, err := e.inner.Exchange(ctx, identity.ExchangeRequest{
+	return e.inner.Exchange(ctx, identity.ExchangeRequest{
 		Audience:      target.Audience,
 		AudienceScope: target.AudienceScope,
 		Scopes:        scopes,
 	})
-	if err != nil {
-		return Credentials{}, err
-	}
-	return Credentials{token: tok}, nil
 }

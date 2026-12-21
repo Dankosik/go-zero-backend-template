@@ -384,19 +384,19 @@ func TestKeycloakDelegation(t *testing.T) {
 	}
 	defer httpsClient.CloseIdleConnections()
 
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
+	ready := false
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
 		resp, err := httpsClient.Get("https://" + portalAddr + "/readyz")
 		if err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
+				ready = true
 				break
 			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("Keycloak delegation portal did not become ready")
-		}
-		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("Keycloak delegation portal did not become ready")
 	}
 
 	dialRPC := func(role string) *grpc.ClientConn {
@@ -491,6 +491,9 @@ func TestKeycloakDelegation(t *testing.T) {
 		r := httptestRequest(ctx, readTok)
 		w := &noopWriter{h: make(http.Header)}
 		readBearer(func(_ http.ResponseWriter, r *http.Request) { readCtx = r.Context() })(w, r)
+	}
+	if readCtx == nil {
+		t.Fatal("readBearer rejected read-only token")
 	}
 	if _, err := directEx.Exchange(readCtx, "booking", "booking.read", "booking.write"); !errors.Is(err, identity.ErrScopeDenied) {
 		t.Fatalf("read-only token widening returned %v, want ErrScopeDenied", err)

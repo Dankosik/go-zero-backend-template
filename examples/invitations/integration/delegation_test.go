@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -230,10 +231,10 @@ func TestInvitationsDelegation(t *testing.T) {
 
 	gate := site.Cluster.Gate(t, "invitations_app")
 	defer gate.Drop()
-	var armGate func()
+	var holdGate atomic.Bool
 	armSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if armGate != nil {
-			armGate()
+		if holdGate.Load() {
+			gate.Hold()
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -374,6 +375,10 @@ func TestInvitationsDelegation(t *testing.T) {
 	t.Run("S03b_WrongAudiencePeerMismatchAndForgedClaims", func(t *testing.T) {
 		portalClient := invitationsv1.NewInvitationsServiceClient(dialRPC(rpc1Addr, "portal.test"))
 		rpcReq := &invitationsv1.CreateInvitationRequest{IdempotencyKey: new(uuid.NewString()), Email: new(email)}
+		portalExchanged := site.issuer.SignAccess(t, map[string]any{
+			"sub": "admin", "sid": "sess-1", "aud": "invitations-rpc",
+			"client_id": "portal-api", "azp": "portal-api", "scope": "invitations.get invitations.create",
+		})
 		for name, md := range map[string]metadata.MD{
 			"raw_user_token": metadata.Pairs("authorization", "Bearer "+userToken),
 			"wrong_aud": metadata.Pairs("authorization", "Bearer "+site.issuer.SignAccess(t, map[string]any{
@@ -382,17 +387,20 @@ func TestInvitationsDelegation(t *testing.T) {
 			"missing_sid": metadata.Pairs("authorization", "Bearer "+site.issuer.SignAccess(t, map[string]any{
 				"sub": "admin", "sid": nil, "aud": "invitations-rpc", "client_id": "portal-api", "azp": "portal-api",
 			})),
-			"forged_headers": metadata.Pairs("x-user-id", site.account, "x-delegator", "portal.test"),
-			"idempotency_md": metadata.Pairs("idempotency-key", uuid.NewString()),
+			"forged_headers": metadata.Pairs("authorization", "Bearer "+portalExchanged, "x-user-id", site.account, "x-delegator", "portal.test"),
+			"idempotency_md": metadata.Pairs("authorization", "Bearer "+portalExchanged, "idempotency-key", uuid.NewString()),
 		} {
 			if _, err := portalClient.CreateInvitation(metadata.NewOutgoingContext(t.Context(), md), rpcReq); status.Code(err) != codes.Unauthenticated {
 				t.Fatalf("%s returned %v, want Unauthenticated", name, err)
 			}
 		}
-		portalExchanged := site.issuer.SignAccess(t, map[string]any{
+		readOnlyDeleg := site.issuer.SignAccess(t, map[string]any{
 			"sub": "admin", "sid": "sess-1", "aud": "invitations-rpc",
-			"client_id": "portal-api", "azp": "portal-api", "scope": "invitations.get invitations.create",
+			"client_id": "portal-api", "azp": "portal-api", "scope": "invitations.get",
 		})
+		if _, err := portalClient.CreateInvitation(metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+readOnlyDeleg)), rpcReq); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("read-only delegated token on owner RPC returned %v, want PermissionDenied", err)
+		}
 		otherClient := invitationsv1.NewInvitationsServiceClient(dialRPC(rpc1Addr, "other.test"))
 		if _, err := otherClient.CreateInvitation(metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+portalExchanged)), rpcReq); status.Code(err) != codes.Unauthenticated {
 			t.Fatalf("mismatched peer replaying portal token returned %v, want Unauthenticated", err)
@@ -423,7 +431,7 @@ func TestInvitationsDelegation(t *testing.T) {
 	k2 := `"` + uuid.NewString() + `"`
 	var committedID string
 	t.Run("S03d_LostCommitReplyAndReplicaReplayAfterRevocation", func(t *testing.T) {
-		armGate = func() { gate.Hold() }
+		holdGate.Store(true)
 		done := make(chan struct{})
 		var st int
 		var h http.Header
@@ -481,9 +489,16 @@ func TestInvitationsDelegation(t *testing.T) {
 		site.issuer.RevokeSession("sess-1")
 		st, h, body = portalPost(portal2Addr, userToken, k2, payload)
 		checkProblem(st, h, body, http.StatusUnauthorized, "unauthorized", committedID, email)
+		if h.Get("WWW-Authenticate") != "Bearer" {
+			t.Fatalf("missing Bearer challenge on revoked session: %q", h.Get("WWW-Authenticate"))
+		}
 
 		site.exec(t, "UPDATE app.invitations SET access_revoked=false WHERE id=$1", committedID)
 		renewedToken := site.issuer.Access(t, "admin", "sess-2", "portal-api")
+		for _, opKey := range []string{`"` + uuid.NewString() + `"`, k2} {
+			st, h, body = portalPost(portal2Addr, renewedToken, opKey, `{"email":"alex@outside.test"}`)
+			checkProblem(st, h, body, http.StatusForbidden, "forbidden", committedID, email)
+		}
 		st, h, body = portalPost(portal2Addr, renewedToken, k2, payload)
 		var recovered types.Created
 		if st != http.StatusCreated || json.Unmarshal(body, &recovered) != nil || recovered.ID != committedID || h.Get("Location") != collection+"/"+committedID {
@@ -516,7 +531,7 @@ func TestInvitationsDelegation(t *testing.T) {
 				t.Fatalf("replica logs exposed private marker %q", private)
 			}
 		}
-		if !strings.Contains(inv2Logs, `"caller_kind":"delegated"`) || !strings.Contains(inv2Logs, `"access_reason":"replay_denied"`) || !strings.Contains(inv2Logs, `"access_reason":"action_denied"`) {
+		if !strings.Contains(inv2Logs, `"caller_kind":"delegated"`) || !strings.Contains(inv2Logs, `"access_reason":"replay_denied"`) || !strings.Contains(inv2Logs, `"access_reason":"action_denied"`) || !strings.Contains(inv2Logs, `"access_reason":"resource_denied"`) {
 			t.Fatalf("missing expected access reasons in inv2 logs:\n%s", inv2Logs)
 		}
 	})

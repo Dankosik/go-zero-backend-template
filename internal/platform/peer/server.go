@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
 	grpcpeer "google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/tap"
@@ -132,6 +133,7 @@ func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}, all
 
 		select {
 		case <-draining:
+			_ = grpc.SetTrailer(ctx, metadata.Pairs("write-outcome", "uncommitted"))
 			return nil, status.Error(codes.Unavailable, "shutting down")
 		default:
 		}

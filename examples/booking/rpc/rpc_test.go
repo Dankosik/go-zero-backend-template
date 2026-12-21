@@ -30,6 +30,7 @@ import (
 	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -44,6 +45,14 @@ func (s stubBookingClient) CreateReservation(ctx context.Context, req *bookingv1
 func TestBookingRPCValidation(t *testing.T) {
 	if _, err := bookingrpc.NewHandler(nil); err == nil {
 		t.Fatal("accepted nil database pool")
+	}
+	var nilHandler *bookingrpc.Handler
+	if _, err := nilHandler.CreateReservation(t.Context(), &bookingv1.CreateReservationRequest{}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("nil handler = %v, want Unavailable", err)
+	}
+	var zeroHandler bookingrpc.Handler
+	if _, err := zeroHandler.CreateReservation(t.Context(), &bookingv1.CreateReservationRequest{}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("zero handler = %v, want Unavailable", err)
 	}
 
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -118,17 +127,33 @@ func TestBookingRPCValidation(t *testing.T) {
 
 	var rpcErr error
 	var rpcReply *bookingv1.CreateReservationResponse
+	var rpcTrailer metadata.MD
 	client := stubBookingClient{fn: func(_ context.Context, _ *bookingv1.CreateReservationRequest, opts ...grpc.CallOption) (*bookingv1.CreateReservationResponse, error) {
-		if len(opts) != 1 {
-			return nil, errors.New("missing per-RPC credentials")
+		if len(opts) != 2 {
+			return nil, errors.New("missing per-RPC credentials or trailer option")
+		}
+		for _, opt := range opts {
+			if tOpt, ok := opt.(grpc.TrailerCallOption); ok && rpcTrailer != nil {
+				*tOpt.TrailerAddr = rpcTrailer
+			}
 		}
 		return rpcReply, rpcErr
 	}}
+	if _, err := bookingrpc.MountPortal(t.Context(), bookingrpc.PortalConfig{
+		Server:     local.Server{ListenOn: "127.0.0.1:8444", TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 5000},
+		TLS:        web.TLS{CertFile: certFile, KeyFile: keyFile},
+		Profile:    identity.Profile{ClientID: "booking-web", Audience: "booking-portal"},
+		TargetName: "missing-target",
+	}, trust, ex, client); err == nil {
+		t.Fatal("accepted unknown target name in MountPortal")
+	}
+	nowFn := time.Now
 	srv, err := bookingrpc.MountPortal(t.Context(), bookingrpc.PortalConfig{
 		Server:     local.Server{ListenOn: "127.0.0.1:8444", TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 5000},
 		TLS:        web.TLS{CertFile: certFile, KeyFile: keyFile},
 		Profile:    identity.Profile{ClientID: "booking-web", Audience: "booking-portal"},
 		TargetName: "booking",
+		Now:        func() time.Time { return nowFn() },
 	}, trust, ex, client)
 	if err != nil {
 		t.Fatal(err)
@@ -182,21 +207,27 @@ func TestBookingRPCValidation(t *testing.T) {
 		name     string
 		reply    *bookingv1.CreateReservationResponse
 		err      error
+		trailer  metadata.MD
+		advance  time.Duration
 		wantHTTP int
 		wantCode string
 	}{
-		{"invalid_id", &bookingv1.CreateReservationResponse{Id: new("not-a-uuid")}, nil, 502, "invalid_reply"},
-		{"invalid_arg", nil, status.Error(codes.InvalidArgument, "InvalidArgument"), 400, "invalid_request"},
-		{"denied", nil, status.Error(codes.PermissionDenied, "PermissionDenied"), 403, "forbidden"},
-		{"occupied", nil, status.Error(codes.AlreadyExists, "AlreadyExists"), 409, "conflict"},
-		{"mismatch", nil, status.Error(codes.FailedPrecondition, "FailedPrecondition"), 422, "idempotency_payload_mismatch"},
-		{"unauth_unexpired", nil, status.Error(codes.Unauthenticated, "Unauthenticated"), 503, "dependency_unavailable"},
-		{"unavailable", nil, status.Error(codes.Unavailable, "Unavailable"), 503, "dependency_unavailable"},
-		{"deadline_unknown", nil, status.Error(codes.DeadlineExceeded, "DeadlineExceeded"), 500, "outcome_unknown"},
-		{"internal_unknown", nil, status.Error(codes.Internal, "Internal"), 500, "outcome_unknown"},
+		{"invalid_id", &bookingv1.CreateReservationResponse{Id: new("not-a-uuid")}, nil, nil, 0, 502, "invalid_reply"},
+		{"invalid_arg", nil, status.Error(codes.InvalidArgument, "InvalidArgument"), nil, 0, 400, "invalid_request"},
+		{"denied", nil, status.Error(codes.PermissionDenied, "PermissionDenied"), nil, 0, 403, "forbidden"},
+		{"occupied", nil, status.Error(codes.AlreadyExists, "AlreadyExists"), nil, 0, 409, "conflict"},
+		{"mismatch", nil, status.Error(codes.FailedPrecondition, "FailedPrecondition"), nil, 0, 422, "idempotency_payload_mismatch"},
+		{"unauth_unexpired", nil, status.Error(codes.Unauthenticated, "Unauthenticated"), nil, 0, 503, "dependency_unavailable"},
+		{"unauth_expired", nil, status.Error(codes.Unauthenticated, "Unauthenticated"), nil, time.Minute, 401, "unauthorized"},
+		{"unavailable_uncommitted", nil, status.Error(codes.Unavailable, "Unavailable"), metadata.Pairs("write-outcome", "uncommitted"), 0, 503, "dependency_unavailable"},
+		{"unavailable_unconfirmed", nil, status.Error(codes.Unavailable, "Unavailable"), nil, 0, 500, "outcome_unknown"},
+		{"deadline_unknown", nil, status.Error(codes.DeadlineExceeded, "DeadlineExceeded"), nil, 0, 500, "outcome_unknown"},
+		{"internal_unknown", nil, status.Error(codes.Internal, "Internal"), nil, 0, 500, "outcome_unknown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rpcReply, rpcErr = tc.reply, tc.err
+			rpcReply, rpcErr, rpcTrailer = tc.reply, tc.err, tc.trailer
+			nowFn = func() time.Time { return time.Now().Add(tc.advance) }
+			defer func() { nowFn = time.Now }()
 			w := call(fullTok, key, `{"room":"R1"}`)
 			var p struct {
 				Status int
@@ -204,6 +235,9 @@ func TestBookingRPCValidation(t *testing.T) {
 			}
 			if w.Code != tc.wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != tc.wantCode {
 				t.Fatalf("%s: got %d %s, want %d %s", tc.name, w.Code, p.Code, tc.wantHTTP, tc.wantCode)
+			}
+			if tc.wantHTTP == 401 && w.Header().Get("WWW-Authenticate") != "Bearer" {
+				t.Fatalf("%s: missing Bearer challenge", tc.name)
 			}
 		})
 	}

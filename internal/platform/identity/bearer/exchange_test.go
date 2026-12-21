@@ -242,6 +242,9 @@ func TestExchangerSuccessLocalGuardsAndRedaction(t *testing.T) {
 	if err != nil || md["authorization"] != "Bearer "+exchangedRaw || !tok.RequireTransportSecurity() {
 		t.Fatalf("unexpected request metadata: %v, %v", md, err)
 	}
+	if strings.Contains(fmt.Sprintf("%v %+v %#v", ex, ex, ex), secret) {
+		t.Fatal("Exchanger formatting exposed client secret")
+	}
 	if strings.Contains(fmt.Sprintf("%v %+v %#v", tok, tok, tok), exchangedRaw) {
 		t.Fatal("DelegatedToken formatting exposed raw token")
 	}
@@ -251,7 +254,19 @@ func TestExchangerSuccessLocalGuardsAndRedaction(t *testing.T) {
 	if !strings.Contains(logs.String(), `"outcome":"accepted"`) {
 		t.Fatalf("missing accepted exchange log: %s", logs.String())
 	}
-	observed := logs.String() + fmt.Sprint(recorder.Ended())
+	spans := recorder.Ended()
+	hasExchangeEvent := false
+	for _, s := range spans {
+		for _, ev := range s.Events() {
+			if ev.Name == "delegation exchange" {
+				hasExchangeEvent = true
+			}
+		}
+	}
+	if !hasExchangeEvent {
+		t.Fatal("missing delegation exchange span event")
+	}
+	observed := logs.String() + fmt.Sprint(spans)
 	for _, sensitive := range []string{secret, subjectRaw, exchangedRaw, "private-user", "private-sid"} {
 		if strings.Contains(observed, sensitive) {
 			t.Fatalf("sensitive value %q leaked into telemetry", sensitive)
@@ -262,12 +277,29 @@ func TestExchangerSuccessLocalGuardsAndRedaction(t *testing.T) {
 	if _, err := ex.Exchange(t.Context(), identity.ExchangeRequest{Audience: "invitations-rpc", Scopes: []string{"invitations.get"}}); !errors.Is(err, identity.ErrMissingSubject) {
 		t.Fatalf("missing subject = %v, want ErrMissingSubject", err)
 	}
+	otherProvider := newExchangeProvider(t)
+	otherTrust := otherProvider.trust(t)
+	otherSubjCtx := otherProvider.authenticatedContext(t, otherTrust, otherProvider.signSubject(t, "openid invitations.get", 120))
+	if _, err := ex.Exchange(otherSubjCtx, identity.ExchangeRequest{Audience: "invitations-rpc", Scopes: []string{"invitations.get"}}); !errors.Is(err, identity.ErrMissingSubject) {
+		t.Fatalf("wrong-issuer subject = %v, want ErrMissingSubject", err)
+	}
+	sessionlessRaw := p.key.sign(t, "at+jwt", jwt.MapClaims{
+		"iss": p.cfg.Issuer, "aud": "portal-api", "client_id": "frontend-web", "azp": "frontend-web",
+		"sub": "private-user", "jti": "no-sid-jti", "scope": "invitations.get",
+		"iat": p.clock.Load() - 5, "exp": p.clock.Load() + 120,
+	})
+	sessionlessCtx := p.authenticatedContext(t, trust, sessionlessRaw)
+	if _, err := ex.Exchange(sessionlessCtx, identity.ExchangeRequest{Audience: "invitations-rpc", Scopes: []string{"invitations.get"}}); !errors.Is(err, identity.ErrInvalid) {
+		t.Fatalf("sessionless subject = %v, want ErrInvalid", err)
+	}
 	for _, badReq := range []identity.ExchangeRequest{
 		{Scopes: []string{"invitations.get"}},
 		{Audience: "invitations-rpc"},
 		{Audience: "invitations-rpc", Scopes: []string{"openid"}},
 		{Audience: "invitations-rpc", Scopes: []string{"offline_access"}},
 		{Audience: "invitations-rpc", AudienceScope: "bad scope", Scopes: []string{"invitations.get"}},
+		{Audience: "invitations-rpc", AudienceScope: "openid", Scopes: []string{"invitations.get"}},
+		{Audience: "invitations-rpc", AudienceScope: "offline_access", Scopes: []string{"invitations.get"}},
 	} {
 		if _, err := ex.Exchange(ctx, badReq); !errors.Is(err, identity.ErrExchangeDenied) {
 			t.Fatalf("bad request %+v = %v, want ErrExchangeDenied", badReq, err)
@@ -300,36 +332,53 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 	ctx := p.authenticatedContext(t, trust, subjectRaw)
 	req := identity.ExchangeRequest{Audience: "invitations-rpc", Scopes: []string{"invitations.get"}}
 
+	const validIssuedType = "urn:ietf:params:oauth:token-type:access_token"
+	baseExchanged := func(overrides map[string]any) string {
+		claims := map[string]any{"scope": "invitations.get"}
+		for k, v := range overrides {
+			claims[k] = v
+		}
+		return p.signExchanged(t, claims)
+	}
 	badReplies := map[string]func() map[string]any{
 		"wrong_token_type": func() map[string]any {
-			return map[string]any{"access_token": p.signExchanged(t, nil), "token_type": "MAC"}
+			return map[string]any{"access_token": baseExchanged(nil), "token_type": "MAC", "issued_token_type": validIssuedType}
+		},
+		"missing_issued_type": func() map[string]any {
+			return map[string]any{"access_token": baseExchanged(nil), "token_type": "Bearer"}
 		},
 		"refresh_returned": func() map[string]any {
-			return map[string]any{"access_token": p.signExchanged(t, nil), "token_type": "Bearer", "refresh_token": "r"}
+			return map[string]any{"access_token": baseExchanged(nil), "token_type": "Bearer", "issued_token_type": validIssuedType, "refresh_token": "r"}
 		},
 		"id_token_returned": func() map[string]any {
-			return map[string]any{"access_token": p.signExchanged(t, nil), "token_type": "Bearer", "id_token": "i"}
+			return map[string]any{"access_token": baseExchanged(nil), "token_type": "Bearer", "issued_token_type": validIssuedType, "id_token": "i"}
 		},
 		"wrong_issued_type": func() map[string]any {
-			return map[string]any{"access_token": p.signExchanged(t, nil), "token_type": "Bearer", "issued_token_type": "urn:ietf:params:oauth:token-type:id_token"}
+			return map[string]any{"access_token": baseExchanged(nil), "token_type": "Bearer", "issued_token_type": "urn:ietf:params:oauth:token-type:id_token"}
 		},
 		"changed_subject": func() map[string]any {
-			return map[string]any{"access_token": p.signExchanged(t, map[string]any{"sub": "other-user"}), "token_type": "Bearer"}
+			return map[string]any{"access_token": baseExchanged(map[string]any{"sub": "other-user"}), "token_type": "Bearer", "issued_token_type": validIssuedType}
 		},
 		"changed_sid": func() map[string]any {
-			return map[string]any{"access_token": p.signExchanged(t, map[string]any{"sid": "other-sid"}), "token_type": "Bearer"}
+			return map[string]any{"access_token": baseExchanged(map[string]any{"sid": "other-sid"}), "token_type": "Bearer", "issued_token_type": validIssuedType}
 		},
 		"extended_exp": func() map[string]any {
-			return map[string]any{"access_token": p.signExchanged(t, map[string]any{"exp": p.clock.Load() + 61}), "token_type": "Bearer"}
+			return map[string]any{"access_token": baseExchanged(map[string]any{"exp": p.clock.Load() + 61}), "token_type": "Bearer", "issued_token_type": validIssuedType}
 		},
 		"widened_scope": func() map[string]any {
-			return map[string]any{"access_token": p.signExchanged(t, map[string]any{"scope": "invitations.get extra.scope"}), "token_type": "Bearer"}
+			return map[string]any{"access_token": baseExchanged(map[string]any{"scope": "invitations.get extra.scope"}), "token_type": "Bearer", "issued_token_type": validIssuedType}
+		},
+		"unrequested_subject_scope": func() map[string]any {
+			return map[string]any{"access_token": baseExchanged(map[string]any{"scope": "invitations.get invitations.create"}), "token_type": "Bearer", "issued_token_type": validIssuedType}
+		},
+		"returned_openid_scope": func() map[string]any {
+			return map[string]any{"access_token": baseExchanged(map[string]any{"scope": "invitations.get openid"}), "token_type": "Bearer", "issued_token_type": validIssuedType}
 		},
 		"missing_req_scope": func() map[string]any {
-			return map[string]any{"access_token": p.signExchanged(t, map[string]any{"scope": "invitations.create"}), "token_type": "Bearer"}
+			return map[string]any{"access_token": baseExchanged(map[string]any{"scope": "invitations.create"}), "token_type": "Bearer", "issued_token_type": validIssuedType}
 		},
 		"missing_azp": func() map[string]any {
-			return map[string]any{"access_token": p.signExchanged(t, map[string]any{"azp": nil}), "token_type": "Bearer"}
+			return map[string]any{"access_token": baseExchanged(map[string]any{"azp": nil}), "token_type": "Bearer", "issued_token_type": validIssuedType}
 		},
 	}
 	for name, reply := range badReplies {
@@ -352,8 +401,10 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 		{"invalid_grant", 400, `{"error":"invalid_grant"}`, identity.ErrInvalid},
 		{"keycloak_invalid_token", 400, `{"error":"invalid_request","error_description":"Invalid token"}`, identity.ErrInvalid},
 		{"access_denied", 403, `{"error":"access_denied","error_description":"Client is not within the token audience"}`, identity.ErrExchangeDenied},
-		{"audience_not_found", 400, `{"error":"invalid_client","error_description":"Audience not found"}`, identity.ErrExchangeDenied},
+		{"unauthorized_client_401", 401, `{"error":"unauthorized_client"}`, identity.ErrUnavailable},
+		{"audience_not_found", 400, `{"error":"invalid_client","error_description":"Audience not found"}`, identity.ErrUnavailable},
 		{"provider_503", 503, `{"error":"temporarily_unavailable"}`, identity.ErrUnavailable},
+		{"oversize_503", 503, strings.Repeat("x", 5000), identity.ErrUnavailable},
 		{"redirect", 302, ``, identity.ErrUnavailable},
 	}
 	for _, tc := range statusCases {

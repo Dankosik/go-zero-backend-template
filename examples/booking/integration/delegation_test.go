@@ -274,19 +274,19 @@ func TestBookingDelegation(t *testing.T) {
 	}
 	defer httpsClient.CloseIdleConnections()
 
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
+	ready := false
+	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
 		resp, err := httpsClient.Get("https://" + portalAddr + "/readyz")
 		if err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
+				ready = true
 				break
 			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("booking portal did not become ready")
-		}
-		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("booking portal did not become ready")
 	}
 
 	dialRPC := func(clientRole string) *grpc.ClientConn {
@@ -361,11 +361,19 @@ func TestBookingDelegation(t *testing.T) {
 			"wrong_aud": metadata.Pairs("authorization", "Bearer "+provider.SignAccess(t, map[string]any{
 				"sub": "employee", "sid": "sess-b1", "aud": "invitations-rpc", "client_id": "booking-portal", "azp": "booking-portal",
 			})),
-			"forged_headers": metadata.Pairs("x-user-id", "employee"),
+			"forged_headers": metadata.Pairs("authorization", "Bearer "+delegTok, "x-user-id", "employee"),
 		} {
 			if _, err := bookingv1.NewBookingServiceClient(dialRPC("portal.test")).CreateReservation(metadata.NewOutgoingContext(ctx, md), rpcReq); status.Code(err) != codes.Unauthenticated {
 				t.Fatalf("%s returned %v, want Unauthenticated", name, err)
 			}
+		}
+		readOnlyDeleg := provider.SignAccess(t, map[string]any{
+			"sub": "employee", "sid": "sess-b1", "aud": "booking-rpc",
+			"client_id": "booking-portal", "azp": "booking-portal", "scope": "booking.read",
+		})
+		if _, err := bookingv1.NewBookingServiceClient(dialRPC("portal.test")).CreateReservation(
+			metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+readOnlyDeleg)), rpcReq); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("read-only delegated token on booking RPC returned %v, want PermissionDenied", err)
 		}
 		if _, err := bookingv1.NewBookingServiceClient(dialRPC("other.test")).CreateReservation(delegCtx, rpcReq); status.Code(err) != codes.Unauthenticated {
 			t.Fatalf("mismatched peer replaying token returned %v, want Unauthenticated", err)

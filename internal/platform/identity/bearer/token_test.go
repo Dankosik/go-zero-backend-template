@@ -150,6 +150,8 @@ func TestDelegatedAccessEnforcesAZPSIDAndAudience(t *testing.T) {
 		"wrong_iss":       func(c jwt.MapClaims) { c["iss"] = s.cfg.Issuer + "/other" },
 		"invalid_scope":   func(c jwt.MapClaims) { c["scope"] = "read\tcreate" },
 		"missing_jti":     func(c jwt.MapClaims) { delete(c, "jti") },
+		"missing_sub":     func(c jwt.MapClaims) { delete(c, "sub") },
+		"blank_sub":       func(c jwt.MapClaims) { c["sub"] = " " },
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := validClaims()

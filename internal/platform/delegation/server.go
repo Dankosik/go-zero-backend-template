@@ -98,6 +98,8 @@ func NewServer(trust *identity.Trust, cfg ServerConfig) (*Server, error) {
 				return nil, errors.New("delegation client IDs must map uniquely to peer DNS names")
 			}
 			clientToPeer[policy.ClientID] = peerDNS
+		} else if policy.ClientID != "" {
+			return nil, errors.New("service-only peer policy must not configure a delegation client ID")
 		}
 		allowedPeers = append(allowedPeers, peerDNS)
 		peers[peerDNS] = frozenPeer{clientID: policy.ClientID, methods: methods}
@@ -183,6 +185,7 @@ func (s *Server) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 				return nil, status.Error(codes.DeadlineExceeded, "deadline exceeded")
 			case errors.Is(err, identity.ErrUnavailable):
 				peer.ObserveAccess(ctx, "delegated", "source_unavailable")
+				MarkUncommitted(ctx)
 				return nil, status.Error(codes.Unavailable, "unavailable")
 			default:
 				peer.ObserveAccess(ctx, "service", "delegation_denied")

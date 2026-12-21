@@ -56,7 +56,7 @@ func (r ExchangeRequest) normalize() (ExchangeRequest, error) {
 	if !validName(r.Audience) {
 		return ExchangeRequest{}, errors.New("token exchange requires an explicit audience")
 	}
-	if r.AudienceScope != "" && !ValidScope(r.AudienceScope) {
+	if r.AudienceScope != "" && (!ValidScope(r.AudienceScope) || r.AudienceScope == "openid" || r.AudienceScope == "offline_access") {
 		return ExchangeRequest{}, errors.New("invalid token exchange audience scope")
 	}
 	if len(r.Scopes) == 0 {
@@ -102,6 +102,9 @@ type Exchanger struct {
 	timeout    time.Duration
 	maxBytes   int64
 }
+
+func (Exchanger) String() string   { return "[redacted]" }
+func (Exchanger) GoString() string { return "identity.Exchanger{[redacted]}" }
 
 func NewExchanger(trust *Trust, cfg ExchangeConfig) (*Exchanger, error) {
 	if trust == nil || trust.Issuer() == "" {
@@ -151,6 +154,10 @@ func (e *Exchanger) Exchange(ctx context.Context, req ExchangeRequest) (Delegate
 		recordExchange(ctx, "missing_caller")
 		return DelegatedToken{}, ErrMissingSubject
 	}
+	if !validName(subj.access.SID) {
+		recordExchange(ctx, "invalid_subject")
+		return DelegatedToken{}, ErrInvalid
+	}
 	if !subj.access.ExpiresAt.After(e.trust.cfg.Now()) {
 		recordExchange(ctx, "expired_subject")
 		return DelegatedToken{}, ErrExpired
@@ -198,6 +205,10 @@ func (e *Exchanger) Exchange(ctx context.Context, req ExchangeRequest) (Delegate
 		return DelegatedToken{}, classifyExchangeTransportError(ctx, callCtx, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, min(e.maxBytes, 4<<10)))
+		return DelegatedToken{}, classifyExchangeStatus(ctx, resp.StatusCode, body)
+	}
 	if resp.ContentLength > e.maxBytes {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		recordExchange(ctx, "invalid_reply")
@@ -211,16 +222,13 @@ func (e *Exchanger) Exchange(ctx context.Context, req ExchangeRequest) (Delegate
 		recordExchange(ctx, "invalid_reply")
 		return DelegatedToken{}, ErrInvalidReply
 	}
-	if resp.StatusCode != http.StatusOK {
-		return DelegatedToken{}, classifyExchangeStatus(ctx, resp.StatusCode, body)
-	}
 	var parsed exchangeResponse
 	if err := jsonv2.Unmarshal(body, &parsed); err != nil ||
 		!strings.EqualFold(parsed.TokenType, "Bearer") ||
 		parsed.AccessToken == "" ||
 		parsed.RefreshToken != "" ||
 		parsed.IDToken != "" ||
-		(parsed.IssuedTokenType != "" && parsed.IssuedTokenType != accessTokenType) {
+		parsed.IssuedTokenType != accessTokenType {
 		recordExchange(ctx, "invalid_reply")
 		return DelegatedToken{}, ErrInvalidReply
 	}
@@ -254,7 +262,7 @@ func (e *Exchanger) Exchange(ctx context.Context, req ExchangeRequest) (Delegate
 
 func consistentDelegation(subject, delegated Access, requiredScopes []string) bool {
 	if delegated.Subject != subject.Subject ||
-		(subject.SID != "" && delegated.SID != subject.SID) ||
+		!validName(subject.SID) || delegated.SID != subject.SID ||
 		delegated.ExpiresAt.After(subject.ExpiresAt) {
 		return false
 	}
@@ -265,7 +273,7 @@ func consistentDelegation(subject, delegated Access, requiredScopes []string) bo
 	}
 	if delegated.Scope != "" {
 		for s := range strings.SplitSeq(delegated.Scope, " ") {
-			if !subject.HasScope(s) {
+			if !slices.Contains(requiredScopes, s) || !subject.HasScope(s) {
 				return false
 			}
 		}
@@ -286,18 +294,22 @@ func classifyExchangeTransportError(parent, call context.Context, _ error) error
 }
 
 func classifyExchangeStatus(ctx context.Context, status int, body []byte) error {
-	if status >= 500 || status == http.StatusTooManyRequests {
+	if status >= 500 || status == http.StatusTooManyRequests || status == http.StatusUnauthorized {
 		recordExchange(ctx, "unavailable")
 		return ErrUnavailable
 	}
 	var parsed exchangeError
 	_ = jsonv2.Unmarshal(body, &parsed)
+	if parsed.Error == "invalid_client" || parsed.Error == "unauthorized_client" {
+		recordExchange(ctx, "unavailable")
+		return ErrUnavailable
+	}
 	if status == http.StatusBadRequest && (parsed.Error == "invalid_grant" ||
 		(parsed.Error == "invalid_request" && strings.EqualFold(parsed.ErrorDescription, "Invalid token"))) {
 		recordExchange(ctx, "invalid_grant")
 		return ErrInvalid
 	}
-	if status == http.StatusBadRequest || status == http.StatusUnauthorized || status == http.StatusForbidden {
+	if status == http.StatusBadRequest || status == http.StatusForbidden {
 		recordExchange(ctx, "rejected")
 		return ErrExchangeDenied
 	}

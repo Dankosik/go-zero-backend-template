@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -83,6 +84,9 @@ func TestNewServerAndExchangerValidation(t *testing.T) {
 			"a.test": {ClientID: "shared", Methods: map[string]delegation.Grant{"/svc/Write": delegation.RequiresUser}},
 			"b.test": {ClientID: "shared", Methods: map[string]delegation.Grant{"/svc/Write": delegation.RequiresUser}},
 		}},
+		"svc_only_cid": {Peers: map[string]delegation.PeerPolicy{
+			"probe.test": {ClientID: "stray", Methods: map[string]delegation.Grant{health.Health_Check_FullMethodName: delegation.ServiceOnly}},
+		}},
 	} {
 		t.Run("server/"+name, func(t *testing.T) {
 			if _, err := delegation.NewServer(trust, cfg); err == nil {
@@ -112,10 +116,12 @@ func TestNewServerAndExchangerValidation(t *testing.T) {
 	}
 
 	for name, cfg := range map[string]delegation.ExchangerConfig{
-		"empty_targets": {ClientID: "portal-api", ClientSecret: "s", Timeout: time.Second, MaxBytes: 4096},
-		"blank_name":    {ClientID: "portal-api", ClientSecret: "s", Timeout: time.Second, MaxBytes: 4096, Targets: map[string]delegation.Target{" ": {Audience: "inv"}}},
-		"empty_aud":     {ClientID: "portal-api", ClientSecret: "s", Timeout: time.Second, MaxBytes: 4096, Targets: map[string]delegation.Target{"inv": {}}},
-		"bad_aud_scope": {ClientID: "portal-api", ClientSecret: "s", Timeout: time.Second, MaxBytes: 4096, Targets: map[string]delegation.Target{"inv": {Audience: "inv", AudienceScope: "a b"}}},
+		"empty_targets":     {ClientID: "portal-api", ClientSecret: "s", Timeout: time.Second, MaxBytes: 4096},
+		"blank_name":        {ClientID: "portal-api", ClientSecret: "s", Timeout: time.Second, MaxBytes: 4096, Targets: map[string]delegation.Target{" ": {Audience: "inv"}}},
+		"empty_aud":         {ClientID: "portal-api", ClientSecret: "s", Timeout: time.Second, MaxBytes: 4096, Targets: map[string]delegation.Target{"inv": {}}},
+		"bad_aud_scope":     {ClientID: "portal-api", ClientSecret: "s", Timeout: time.Second, MaxBytes: 4096, Targets: map[string]delegation.Target{"inv": {Audience: "inv", AudienceScope: "a b"}}},
+		"openid_aud_scope":  {ClientID: "portal-api", ClientSecret: "s", Timeout: time.Second, MaxBytes: 4096, Targets: map[string]delegation.Target{"inv": {Audience: "inv", AudienceScope: "openid"}}},
+		"offline_aud_scope": {ClientID: "portal-api", ClientSecret: "s", Timeout: time.Second, MaxBytes: 4096, Targets: map[string]delegation.Target{"inv": {Audience: "inv", AudienceScope: "offline_access"}}},
 	} {
 		t.Run("exchanger/"+name, func(t *testing.T) {
 			if _, err := delegation.NewExchanger(trust, cfg); err == nil {
@@ -202,7 +208,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 		}
 		trust, err := identity.NewTrust(identity.Config{
 			Issuer: issuerURL, Roots: roots,
-			RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second, MaxBytes: 16 << 10,
+			RefreshInterval: 50 * time.Millisecond, MaxAge: time.Hour, Timeout: 800 * time.Millisecond, MaxBytes: 16 << 10,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -279,9 +285,23 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 		}
 		return raw
 	}
+	var certsMode atomic.Int32
+	releaseCerts := make(chan struct{})
+	defer close(releaseCerts)
 	oidcSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/realms/test/protocol/openid-connect/certs":
+			switch certsMode.Load() {
+			case 1:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			case 2:
+				select {
+				case <-r.Context().Done():
+				case <-releaseCerts:
+				}
+				return
+			}
 			_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{jwk.Marshal()}})
 		case "/realms/test/protocol/openid-connect/token":
 			if err := r.ParseForm(); err != nil {
@@ -380,6 +400,12 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("exchange failed: %v", err)
 	}
+	if strings.Contains(fmt.Sprintf("%v %+v %#v", ex, ex, ex), "portal-secret") {
+		t.Fatal("Exchanger leaked secret in formatting")
+	}
+	if !ex.HasTarget("target") || ex.HasTarget("missing") {
+		t.Fatal("HasTarget did not match configured targets")
+	}
 	if strings.Contains(fmt.Sprintf("%v %+v %#v", creds, creds, creds), "eyJ") {
 		t.Fatal("Credentials leaked JWT in formatting")
 	}
@@ -420,4 +446,77 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	if _, err := otherClient.Check(t.Context(), &health.HealthCheckRequest{}, grpc.PerRPCCredentials(creds)); status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("mismatched peer replaying portal credentials returned %v, want Unauthenticated", err)
 	}
+
+	unknownKeyTok := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"iss": issuerURL, "aud": "target-rpc", "client_id": "portal-api", "azp": "portal-api",
+		"sub": "user-1", "sid": "sess-1", "jti": "jti-jwks", "scope": "items.write",
+		"iat": now, "exp": now + 30,
+	})
+	unknownKeyTok.Header["typ"] = "at+jwt"
+	unknownKeyTok.Header["kid"] = "k-unknown"
+	unknownKeyRaw, err := unknownKeyTok.SignedString(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknownCtx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+unknownKeyRaw))
+
+	time.Sleep(60 * time.Millisecond)
+	certsMode.Store(1)
+	var trailer metadata.MD
+	if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&trailer)); status.Code(err) != codes.Unavailable || !delegation.Uncommitted(trailer) {
+		t.Fatalf("receiver JWKS outage returned %v trailer=%v, want Unavailable+uncommitted", err, trailer)
+	}
+
+	time.Sleep(60 * time.Millisecond)
+	certsMode.Store(2)
+	timeoutCtx, cancel := context.WithTimeout(unknownCtx, 250*time.Millisecond)
+	defer cancel()
+	if _, err := portalClient.Check(timeoutCtx, &health.HealthCheckRequest{}); status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("receiver JWKS timeout returned %v, want DeadlineExceeded", err)
+	}
+	certsMode.Store(0)
+}
+
+func TestWriteExchangeProblem(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantHTTP int
+		wantCode string
+	}{
+		{"missing_subject", identity.ErrMissingSubject, 500, "internal"},
+		{"expired", identity.ErrExpired, 401, "unauthorized"},
+		{"invalid", identity.ErrInvalid, 401, "unauthorized"},
+		{"scope_denied", identity.ErrScopeDenied, 403, "forbidden"},
+		{"exchange_denied", identity.ErrExchangeDenied, 403, "forbidden"},
+		{"invalid_reply", identity.ErrInvalidReply, 502, "invalid_reply"},
+		{"timeout", context.DeadlineExceeded, 504, "timeout"},
+		{"unavailable", identity.ErrUnavailable, 503, "dependency_unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/op", nil)
+			delegation.WriteExchangeProblem(w, r, tc.err)
+			var p struct {
+				Status int
+				Code   string
+			}
+			if w.Code != tc.wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != tc.wantCode {
+				t.Fatalf("%s: got %d %s, want %d %s", tc.name, w.Code, p.Code, tc.wantHTTP, tc.wantCode)
+			}
+			if tc.wantHTTP == 401 && w.Header().Get("WWW-Authenticate") != "Bearer" {
+				t.Fatalf("%s: missing Bearer challenge", tc.name)
+			}
+		})
+	}
+	t.Run("parent_canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/op", nil)
+		delegation.WriteExchangeProblem(w, r, context.Canceled)
+		if w.Body.Len() != 0 {
+			t.Fatalf("canceled parent wrote response: %s", w.Body.String())
+		}
+	})
 }

@@ -18,13 +18,11 @@ import (
 	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
-const (
-	maxPortalBytes  = 4096
-	responseReserve = 50 * time.Millisecond
-)
+const maxPortalBytes = 4096
 
 type PortalConfig struct {
 	Server     local.Server
@@ -36,8 +34,8 @@ type PortalConfig struct {
 }
 
 func MountPortal(ctx context.Context, cfg PortalConfig, trust *identity.Trust, exchanger *delegation.Exchanger, client bookingv1.BookingServiceClient) (*web.Server, error) {
-	if exchanger == nil || client == nil || cfg.TargetName == "" {
-		return nil, errors.New("booking portal requires an exchanger, RPC client and target name")
+	if exchanger == nil || client == nil || cfg.TargetName == "" || !exchanger.HasTarget(cfg.TargetName) {
+		return nil, errors.New("booking portal requires an exchanger with the target name and an RPC client")
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -87,20 +85,21 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 			return
 		}
 
-		stageCtx, cancel := peer.WithReserve(r.Context(), responseReserve)
+		stageCtx, cancel := peer.WithReserve(r.Context(), local.CallerReserve)
 		defer cancel()
 
 		creds, err := exchanger.Exchange(stageCtx, target, "booking.read", "booking.write")
 		if err != nil {
-			writeExchangeProblem(w, r, err)
+			delegation.WriteExchangeProblem(w, r, err)
 			return
 		}
+		var trailer metadata.MD
 		reply, err := client.CreateReservation(stageCtx, &bookingv1.CreateReservationRequest{
 			RequestKey: new(key),
 			Room:       new(req.Room),
-		}, grpc.PerRPCCredentials(creds))
+		}, grpc.PerRPCCredentials(creds), grpc.Trailer(&trailer))
 		if err != nil {
-			writeRPCWriteProblem(w, r, creds, now, err)
+			writeRPCWriteProblem(w, r, creds, trailer, now, err)
 			return
 		}
 		if !validUUID(reply.GetId()) {
@@ -112,29 +111,7 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 	}
 }
 
-func writeExchangeProblem(w http.ResponseWriter, r *http.Request, err error) {
-	switch {
-	case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
-		return
-	case errors.Is(err, identity.ErrMissingSubject):
-		web.ObserveAccess(w, "unknown", "missing_caller")
-		web.Problem(w, http.StatusInternalServerError)
-	case errors.Is(err, identity.ErrExpired), errors.Is(err, identity.ErrInvalid):
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		web.Problem(w, http.StatusUnauthorized)
-	case errors.Is(err, identity.ErrScopeDenied), errors.Is(err, identity.ErrExchangeDenied):
-		web.ObserveAccess(w, "user", "action_denied")
-		web.Problem(w, http.StatusForbidden)
-	case errors.Is(err, identity.ErrInvalidReply):
-		web.Problem(w, http.StatusBadGateway)
-	case errors.Is(err, context.DeadlineExceeded):
-		web.Problem(w, http.StatusGatewayTimeout)
-	default:
-		web.DependencyUnavailable(w)
-	}
-}
-
-func writeRPCWriteProblem(w http.ResponseWriter, r *http.Request, creds delegation.Credentials, now func() time.Time, err error) {
+func writeRPCWriteProblem(w http.ResponseWriter, r *http.Request, creds delegation.Credentials, trailer metadata.MD, now func() time.Time, err error) {
 	switch status.Code(err) {
 	case codes.InvalidArgument:
 		web.Problem(w, http.StatusBadRequest)
@@ -148,14 +125,18 @@ func writeRPCWriteProblem(w http.ResponseWriter, r *http.Request, creds delegati
 		web.ObserveAccess(w, "user", "allowed")
 		web.PayloadMismatch(w)
 	case codes.Unauthenticated:
-		if !creds.Access().ExpiresAt.After(now()) {
+		if !creds.Access.ExpiresAt.After(now()) {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			web.Problem(w, http.StatusUnauthorized)
 			return
 		}
 		web.DependencyUnavailable(w)
 	case codes.Unavailable:
-		web.DependencyUnavailable(w)
+		if delegation.Uncommitted(trailer) {
+			web.DependencyUnavailable(w)
+			return
+		}
+		web.OutcomeUnknown(w)
 	case codes.Canceled:
 		if r.Context().Err() != nil {
 			return

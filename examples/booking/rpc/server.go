@@ -85,6 +85,10 @@ func readinessInterceptor(trust *identity.Trust, pool *pgxpool.Pool) grpc.UnaryS
 }
 
 func (h *Handler) CreateReservation(ctx context.Context, req *bookingv1.CreateReservationRequest) (*bookingv1.CreateReservationResponse, error) {
+	if h == nil || h.pool == nil {
+		delegation.MarkUncommitted(ctx)
+		return nil, status.Error(codes.Unavailable, "unavailable")
+	}
 	d, ok := delegation.Caller(ctx)
 	if !ok {
 		peer.ObserveAccess(ctx, "unknown", "missing_caller")
@@ -143,6 +147,7 @@ func rpcError(ctx context.Context, err error) error {
 		return status.Error(codes.Canceled, "canceled")
 	default:
 		peer.ObserveAccess(ctx, "delegated", "source_unavailable")
+		delegation.MarkUncommitted(ctx)
 		return status.Error(codes.Unavailable, "dependency_unavailable")
 	}
 }
