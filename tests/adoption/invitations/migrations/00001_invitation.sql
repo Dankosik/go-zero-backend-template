@@ -1,10 +1,10 @@
 -- +goose Up
 CREATE TABLE app.invitation (
-    id uuid PRIMARY KEY,
-    tenant_id text NOT NULL,
-    principal_id text NOT NULL,
-    request_key uuid NOT NULL,
-    email text NOT NULL,
+    id uuid PRIMARY KEY CHECK (id <> '00000000-0000-0000-0000-000000000000'),
+    tenant_id text NOT NULL CHECK (tenant_id <> ''),
+    principal_id text NOT NULL CHECK (principal_id <> ''),
+    request_key uuid NOT NULL CHECK (request_key <> '00000000-0000-0000-0000-000000000000'),
+    email text NOT NULL CHECK (email <> ''),
     UNIQUE (tenant_id, principal_id, request_key)
 );
 

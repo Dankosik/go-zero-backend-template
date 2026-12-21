@@ -27,12 +27,17 @@ AND (
     WHERE attrelid = 'app.invitation'::regclass AND attnum > 0 AND NOT attisdropped
 )
 AND (
-    SELECT array_agg(pg_get_constraintdef(oid) ORDER BY contype) = ARRAY[
+    SELECT array_agg(pg_get_constraintdef(oid) ORDER BY pg_get_constraintdef(oid) COLLATE "C") = ARRAY[
+        $$CHECK ((email <> ''::text))$$,
+        $$CHECK ((id <> '00000000-0000-0000-0000-000000000000'::uuid))$$,
+        $$CHECK ((principal_id <> ''::text))$$,
+        $$CHECK ((request_key <> '00000000-0000-0000-0000-000000000000'::uuid))$$,
+        $$CHECK ((tenant_id <> ''::text))$$,
         'PRIMARY KEY (id)',
         'UNIQUE (tenant_id, principal_id, request_key)'
     ]
     FROM pg_catalog.pg_constraint
-    WHERE conrelid = 'app.invitation'::regclass AND contype IN ('p', 'u')
+    WHERE conrelid = 'app.invitation'::regclass AND contype IN ('c', 'p', 'u')
 )
 AND (
     SELECT count(*) = 2 FROM pg_catalog.pg_index

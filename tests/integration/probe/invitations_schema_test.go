@@ -2,7 +2,11 @@
 
 package probe_test
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/google/uuid"
+)
 
 func denyInvitationLogin(t *testing.T, database string) {
 	t.Helper()
@@ -31,15 +35,30 @@ func TestInvitationRoles(t *testing.T) {
 		AND current_database() = 'invitations' AND ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()`)
 
 	const insert = `INSERT INTO app.invitation (id, tenant_id, principal_id, request_key, email)
-		VALUES ($1, $2, $3, '982cae79-84bd-41c5-8297-b2a05f645ca7', 'reader@example.invalid')`
+		VALUES ($1, $2, $3, $4, $5)`
 	const first = "7e3ecffc-b0af-4f4b-8e44-06c5ba683eaa"
-	execSQL(t, app, insert, first, "t1", "p1")
-	execSQL(t, app, insert, "e6aefb7b-4406-47cf-bcb8-8cb99c18b674", "t1", "p2")
-	execSQL(t, app, insert, "c1beedd5-6be2-4c98-b23b-4c8fbb5ef82c", "t2", "p1")
-	if _, err := app.Exec(ctx, insert, first, "t2", "p2"); sqlState(err) != "23505" {
+	key := uuid.NewString()
+	zero := uuid.Nil.String()
+	const email = "reader@example.invalid"
+	for _, row := range []struct{ field, id, tenant, principal, key, email string }{
+		{"id", zero, "t1", "p1", key, email},
+		{"tenant_id", first, "", "p1", key, email},
+		{"principal_id", first, "t1", "", key, email},
+		{"request_key", first, "t1", "p1", zero, email},
+		{"email", first, "t1", "p1", key, ""},
+	} {
+		if _, err := app.Exec(ctx, insert, row.id, row.tenant, row.principal, row.key, row.email); sqlState(err) != "23514" {
+			t.Fatalf("expected check violation for %s, got %s", row.field, sqlState(err))
+		}
+	}
+	assertSQL(t, app, "SELECT NOT EXISTS (SELECT FROM app.invitation)")
+	execSQL(t, app, insert, first, "t1", "p1", key, email)
+	execSQL(t, app, insert, "e6aefb7b-4406-47cf-bcb8-8cb99c18b674", "t1", "p2", key, email)
+	execSQL(t, app, insert, "c1beedd5-6be2-4c98-b23b-4c8fbb5ef82c", "t2", "p1", key, email)
+	if _, err := app.Exec(ctx, insert, first, "t2", "p2", key, email); sqlState(err) != "23505" {
 		t.Fatalf("expected duplicate ID rejection, got %s", sqlState(err))
 	}
-	if _, err := app.Exec(ctx, insert, "740dad52-ed0c-4440-8d81-5bc7342b2c1f", "t1", "p1"); sqlState(err) != "23505" {
+	if _, err := app.Exec(ctx, insert, "740dad52-ed0c-4440-8d81-5bc7342b2c1f", "t1", "p1", key, email); sqlState(err) != "23505" {
 		t.Fatalf("expected duplicate scoped key rejection, got %s", sqlState(err))
 	}
 	assertSQL(t, app, `SELECT id = $1 AND email = 'reader@example.invalid' FROM app.invitation

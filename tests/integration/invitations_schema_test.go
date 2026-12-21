@@ -41,6 +41,12 @@ func (i *invitations) schema(t *testing.T) {
 			ADD UNIQUE (tenant_id, principal_id, request_key)`},
 		{"columnType", "ALTER TABLE app.invitation ALTER COLUMN email TYPE varchar",
 			"ALTER TABLE app.invitation ALTER COLUMN email TYPE text"},
+		{"missingCheck", "ALTER TABLE app.invitation DROP CONSTRAINT invitation_request_key_check",
+			"ALTER TABLE app.invitation ADD CHECK (request_key <> '00000000-0000-0000-0000-000000000000')"},
+		{"weakCheck", `ALTER TABLE app.invitation DROP CONSTRAINT invitation_email_check,
+			ADD CONSTRAINT invitation_email_check CHECK (length(email) >= 0)`,
+			`ALTER TABLE app.invitation DROP CONSTRAINT invitation_email_check,
+			ADD CHECK (email <> '')`},
 	} {
 		if !t.Run(drift.name, func(t *testing.T) {
 			i.psql(t, "invitations", drift.change+";")
