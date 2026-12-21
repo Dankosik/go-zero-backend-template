@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -45,8 +46,11 @@ func Write(dir string, roles ...string) error {
 			ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		}
 		if i == 0 {
-			leaf.IPAddresses = []net.IP{net.IPv4(127, 0, 0, 1)}
+			leaf.IPAddresses = []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback}
+			leaf.DNSNames = []string{"server.test"}
 			leaf.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+		} else if strings.Contains(name, ".") {
+			leaf.DNSNames = []string{name}
 		}
 		public, private, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
