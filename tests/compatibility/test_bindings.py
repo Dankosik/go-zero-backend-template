@@ -1,4 +1,5 @@
 """Exercise the installed commands with only the selected tools on PATH."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -63,6 +64,7 @@ class Bindings(unittest.TestCase):
             self.assertEqual(self.tree(), before)
         else:
             self.assertEqual(result.returncode, 0, result.stdout)
+            return result.stdout
 
     def edit(self, path, old, new):
         target = self.root / path
@@ -152,6 +154,39 @@ class Bindings(unittest.TestCase):
         (self.bin / "protoc-gen-go").unlink()
         (self.bin / "protoc-gen-go").symlink_to(self.bin / "protoc-gen-go-grpc")
         self.command(*verify, reject="protoc-gen-go: package")
+
+    def test_invitations_regenerate_and_serve_the_protected_operation(self):
+        self.enable("goctl")
+        spec = Path("tests/adoption/invitations.api")
+        example = spec.with_suffix("")
+        handler = example / "internal/handler"
+        routes = handler / "routes.go"
+        types = example / "internal/types/types.go"
+        self.copy(spec, example, "internal/platform", "api/http", "services/standalone", "services/quotes")
+        self.edit(handler / "invitations.go", "var req types.CreateInvitationRequest",
+                  'w.Header().Set("X-Example", "edited")\n\t\tvar req types.CreateInvitationRequest')
+        before = self.tree()
+        for _ in range(2):
+            (self.root / routes).unlink()
+            (self.root / types).unlink()
+            self.command("just", "generate", "http")
+            self.assertEqual(self.tree(), before)
+        self.command(*CHECK, "http")
+        result = self.command("go", "test", "-count=1", "-json", "./" + str(handler))
+        events = [json.loads(line) for line in result.splitlines() if line.startswith("{")]
+        self.assertEqual([e["Action"] for e in events if e.get("Test") == "TestInvitations"
+                          and e["Action"] in {"run", "pass", "fail", "skip"}], ["run", "pass"])
+
+        self.edit(spec, "@handler CreateInvitation",
+                  "@handler Unfinished\n    post /v1/unfinished (CreateInvitationRequest) returns (Created)\n\n"
+                  "    @handler CreateInvitation")
+        self.command(*CHECK, "http", reject=str(routes))
+        changed = self.tree()
+        self.command("just", "generate", "http")
+        registration = (self.root / routes).read_bytes()
+        self.assertIn(b"UnfinishedHandler", registration)
+        self.assertEqual(self.tree(), changed | {routes: registration})
+        self.command("go", "build", "./" + str(handler), reject="undefined: UnfinishedHandler")
 
     def test_regeneration_and_unimplemented_operations(self):
         self.enable(*RPC)
