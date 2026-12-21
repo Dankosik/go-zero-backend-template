@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"gopkg.in/yaml.v2"
 
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/outbox"
@@ -85,10 +86,10 @@ func TestRetainedMessagingHistory(t *testing.T) {
 	run := func(name, sql string) {
 		t.Helper()
 		path := dir + "/" + name
-		data, err := json.Marshal(cfg)
+		data, err := yaml.Marshal(cfg)
 		check(t, err)
-		check(t, os.WriteFile(path+".json", data, 0600))
-		cmd := exec.CommandContext(ctx, path, "-f", path+".json")
+		check(t, os.WriteFile(path+".yaml", data, 0600))
+		cmd := exec.CommandContext(ctx, path, "-f", path+".yaml")
 		cmd.Stderr = os.Stderr
 		check(t, cmd.Start())
 		defer func() {

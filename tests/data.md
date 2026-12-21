@@ -12,6 +12,8 @@ The [repository verifier](../dev/verify.py) rejects a skip or missing [named cas
 
 ## Services and dependencies
 
+[TestPostgresDNS](integration/postgres_dns_test.go) maps two names to one isolated address and mounts a separate credential directory for each login. The [connection test](integration/probe/postgres_dns_test.go) checks the selected identity over TLS, wrong SAN, wrong CA, rejected password, role mismatch and ambient configuration. Replace trust and passwords, restart PostgreSQL and exercise each login again. [Protected Notes](integration/protected_test.go) uses the same server SAN through a Docker DNS alias in a separate network test.
+
 The [fixture](integration/fixture_test.go) builds the explicit [Notes command](adoption/testdata/notes/services/notes/cmd/notes) and the existing [Standalone API](../services/standalone). For image and migration checks it copies the service sources, platform and build inputs into a disposable checkout. Each revision has its own image tag. SQL history belongs to that checkout. No generator or upstream repository history is needed.
 
 | Runtime | Exercise |

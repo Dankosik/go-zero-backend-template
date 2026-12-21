@@ -26,6 +26,7 @@ const (
 
 func TestFoundation(t *testing.T) {
 	bin := build(t, "standalone")
+	t.Run("standaloneBind", func(t *testing.T) { checkStandaloneBind(t, bin) })
 	standalone := address(t)
 	start(t, bin, standalone, "")
 	checkStandalone := func(t *testing.T) {

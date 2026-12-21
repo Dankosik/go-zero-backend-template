@@ -22,8 +22,68 @@ The last command instruments the test and the binaries it builds. With [mise and
 | [Invitations](adoption/invitations/internal/handler/operation_test.go) | Exercise generated Auth registration, creation, retrieval, denial before decoding, replay and revocation. Verify response fields and counts of business calls and effects separately. The test model covers the [HTTP contract](../api/invitations.md). A product must verify its issuer, permissions, transaction and concurrent recovery independently. |
 | [Quotes and Rates](contract/foundation_test.go) | Start Quotes before Rates. Quotes stays live, returns 503 for readiness and fails a paid request within a second. A free quote succeeds. Standalone stays ready and returns 10. Start Rates, stop it and restore it at the same address. Paid requests recover twice on the original Quotes process. |
 | [Controlled RPC](contract/peer_test.go) | Hold a paid request at Rates. Verify the deadline, overload rejection and cancellation of the RPC when the caller disconnects. In a separate request, send SIGTERM to Quotes, wait until the listener closes and release the reply. The original caller gets the full quote and the process must exit cleanly. |
+| [Protected HTTP](contract/protected_test.go) | Check authentication without a separate readiness probe, including rejection, unavailable trust and internal errors. Exercise unknown paths and unsupported methods with and without credentials, then exhaust the shared admission limit. Check the Bearer challenge, `Allow` only on 405, the route span on a denial and one completion per request. |
 
 [Data checks](data.md) cover loss of required database access alongside a stateless neighbor. [Orders replay](e2e/README.md) exercises the separate case where saved responses remain available during peer loss. Those checks use disposable infrastructure.
+
+## Protected runtime
+
+[Decisions](../docs/decisions/foundation.md#protected-transports) · [Operator inputs](../docs/operations/README.md#protected-service-runtime) · [Independent adoption](../docs/development/README.md#use-a-pattern-in-a-product)
+
+Use the [locked tools](../docs/development/README.md#set-up-the-tools), the Go environment from the justfile and local Docker. Run `just verify-change BASE_SHA` on a clean commit. The following focused checks exercise the protected executable and the existing durable examples. Set up the broker tools before the Orders cases.
+
+```sh
+bash dev/tools.sh messaging
+export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOWORK=off GOFLAGS='' GOTOOLCHAIN=local
+go test -count=1 -tags foundation ./tests/contract
+go test -count=1 -race -tags messaging -p=1 -json -timeout=10m \
+  -run '^Test(ProtectedNotes|ProtectedImage|StartupReleasesSession|RecoveryCommands|WorkerAndRecoveryConfiguration|OrdersShutdown|MessagingReadiness|MessagingDraftDelivery)$' \
+  ./tests/adoption/testdata/notes/cmd/protected ./tests/e2e ./tests/integration
+```
+
+### Follow-up after integrating the Invitations contract
+
+The reviewed code is `83c6cf215d4b9b5d933c82edff0212d3e7ff482e`, based on `c5b2af7d05ee0477285eb053baebe1edcf4fd79a`. Local checks ran on macOS arm64 with Go 1.27.5 and Docker 29.8.2. The earlier image results below identify different revisions.
+
+| Check | Result and scope |
+| --- | --- |
+| `just verify-change c5b2af7d05ee0477285eb053baebe1edcf4fd79a` | 343 race cases, 58 process cases and eight smoke helper cases passed. Contracts, lint, documentation links, the secret scan and runtime image checks for Quotes, Rates and Standalone passed. |
+| [HTTP contract](contract/protected_test.go) | A new request carrying the verified identity reached the handler. Panics in verification returned a sanitized 500 on a matched request and an unsupported method. Each produced one correlated panic completion and span. The readiness check shared capacity and had a separate 250 ms ceiling. |
+| [Transport](contract/peer_tls_test.go) | HTTPS and both RPC roles rejected TLS 1.2. The RPC client rejected a wildcard server identity that passed ordinary certificate verification. A deferred unary request reached its server deadline while its caller was still live. The server completed an admitted lookup and stopped with a paused peer connected. |
+| [Startup and drain](e2e/protected_test.go) | The focused Messaging command above passed all 17 named cases. At the 7050 ms minimum for a five-second operation the process completed an admitted read and closed its database sessions. A blocked PostgreSQL query and an exhausted connection budget were distinguished from grant loss and overall startup expiry. A separate local TLS check observed a complete 503 and connection closure on an unfinished upload during TERM while a different admitted read succeeded. |
+| [Data](data.md) | The complete Data verifier passed 51 cases in the run started on `71ef3a2`. After correcting rejected uploads and database timeout classification, `go test -count=1 -tags=data -run '^TestCache$' ./tests/integration` passed 19 cases including restart, rotation and recovery. |
+| Independent use | Repeated the [Invitations copy](../docs/development/README.md#take-the-protected-operation) with `GOWORK=off`, generated the two bindings with staged goctl, verified no local replacements, built the new module and passed its race tests. Invitations uses its test identity and model. Protected Notes separately verifies the HTTPS command and actual PostgreSQL operation. |
+
+The focused Linux arm64 Notes container used the [inline settings](integration/protected_test.go) with a 4550 ms shutdown budget. Its binary SHA-256 was `895872ebed7a0be6005e007c5bc14bf11d5481cc71101d8d3656b3f19adecb94`, its local image ID was `sha256:d506c936f755072cf29c059f50e4ed5589176c41e5094d7aee17007cddeda0bc` and its YAML SHA-256 was `5c026131f77440fb06fd2cd352e327034c3360ff1e980e5e0c6dc585d33acd02`. Only the test harness and in-process checks ran with race instrumentation. The executable and container used ordinary builds.
+
+Three disposable Go overlays independently dropped the authenticated request, extended the readiness budget and skipped the cancellation check after binding. Each failed its targeted regression. This is a sample of three changes. See the [operating limits](../docs/operations/README.md#protected-service-runtime) for deployment checks. [Messaging startup and middleware](https://github.com/Dankosik/go-zero-backend-template/issues/199) have separate acceptance criteria.
+
+### Local evidence from 21 December 2026
+
+Go 1.27.5 on macOS arm64, Docker Engine 29.8.2 through OrbStack. The planning base was `63926c8`. The implementation checks used `a3f2b84f58525b35e73ae2faa4787f5ddc18d8dd` against `6344dba6de94a96e4e6c29046f5d64db3810c097` unless noted below. The final evidence edit changes this document only.
+
+| Scope | Command and observations |
+| --- | --- |
+| Repository checks | `just verify-change 6344dba6de94a96e4e6c29046f5d64db3810c097` passed. The verifier counted 308 ordinary race cases, 50 race-instrumented process cases and eight smoke helper cases. Contracts, binding checks, lint, documentation links, secret scan and three runtime images passed. An earlier lint failure on optional JSON tags led to sharing the YAML checks while preserving the optional-store decoder. |
+| Settings and process isolation | [Configuration cases](../internal/platform/local/config_test.go) and [process refusals](contract/process_test.go) include unknown and nested duplicate fields, alternate formats, invalid budgets and a blocked FIFO. With an empty environment the default Standalone YAML served 10 for 5 and exited cleanly on TERM. |
+| HTTP and RPC | [Protected routes](contract/protected_test.go) check denial before handler entry, a later route, unavailable verification and TERM across listener startup. [Protected unary RPC](contract/peer_tls_test.go) checks both identities, missing credentials, TLS version, plaintext refusal, typed calls and reconnection on the original client. |
+| Protected executable | The focused command above passed all 17 named cases. The harness and in-process cleanup check used race instrumentation. The child executable and image used ordinary builds. The [IPv6 process test](e2e/protected_test.go) used a five-second operation and seven-second wait. It refused bad trust, wrong role, authority and grants, an incompatible projection and a busy port. A stopped startup released the pool. Replacing expired verification and restoring lookup permissions recovered reads on the same process. A held read survived listener closure. |
+| Data and cache | `python3 -IB dev/verify.py test data` with a fresh `REPO_SCRATCH` passed 51 named cases. [Data](data.md) includes PostgreSQL restart on the same application processes, both login roles over verified DNS, Valkey outage, interrupted writes and recovery on replacement. An earlier run failed when PostgreSQL did not come back during cache rotation. A diagnostic retry and two complete subsequent runs passed. The first failure's cause remains unconfirmed. |
+| Drain and restart | [Orders](e2e/messaging_shutdown_test.go) returned 503 for new work on an existing connection during TERM and INT. The held caller received 201. After an independent observer established commit, KILL lost the response and a replacement recovered the original decision. [Notes](integration/probe/process_test.go) showed rollback on KILL before commit and one effect and receipt after retry. [Offline replay](e2e/messaging_test.go) preserved the response after checking current access. Revocation disclosed nothing. |
+| Messaging scope | `python3 -IB dev/verify.py test messaging` with the pinned broker tools passed 270 named cases in 30 packages, including the 161 required cases. The run started on `71ae1122` and overlapped the optional-store loader edit. The 17 focused cases above independently cover the final revision's protected command, image, Orders and recovery paths. |
+| S01 | Repeated the guide at `942072fe` in `example.org/measure` with checkout and source archive reads denied, existing Go caches, workspace discovery off and no replacement. Only staged goctl generation used its own explicit workspace. Regenerating routes and types preserved 26 files. The wrong multiplier produced 15 instead of 10. After the edit, −100 returned −200 and −101 changed from −202 to 400. Both INT and TERM gave 503 for readiness and new work on keep-alive, live 200, then exit 0. |
+| Dependency control | The initial independent module selected `x/net` v0.58.0 and reported six govulncheck findings. The guide now selects the starter's v0.65.0. In a new copy, `go mod tidy -diff`, `go mod verify`, `go vet ./...`, build, 39 race cases and `govulncheck ./...` passed. The binary linked gRPC v1.84.0 and ran without a peer, store or credential. Porting only the final `load.go` preserved the other 25 files and passed the same checks, five startup refusals, HTTP boundary and both shutdown cases. |
+| S12 | `just verify-images standalone/standalone` on `942072fe` selected only Standalone. `just verify-images` on `a3f2b84f` passed scans, runtime behavior and evidence for Quotes, Rates and Standalone on Linux amd64. Standalone's final binary SHA-256 was `9763cd6bfe110cf410f9f83a998ab4f25cef90b8972d37426be77a3035936ced`. In separate copies of both runs, a changed Standalone binary hash and an application database role on the smoke result each failed the evidence reader. Retain each run's own index, manifests and reports. |
+
+**Protected image scope.** [TestProtectedImage](integration/protected_test.go) built `tests/adoption/testdata/notes/cmd/protected` for Linux arm64. A host client verified the HTTPS certificate and stored title through the loopback-published port. Invalid credentials returned 401, plaintext returned 400 and a wrong server name failed TLS. The application session used TLS and the API login. Marked data and addresses stayed out of process diagnostics, including native handshake errors. The nonroot container exited 0 on TERM with an idle TLS connection. The following identities belong to the focused run at `a3f2b84f`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Protected binary | `10015cc2db27b00b271412e409d9c659a2ad965e07bd3553d4c58afd43463d10` |
+| Local Docker image ID | `37fdfdc2f02c8910b59b774f6afc78057eed37f571d0a216fa8c5386614783f1` |
+| Inline service YAML in the image test | `1c083d03e8c455bf66a2f06c6f604e77ccfaa818ed85c60feeed8b2ab7de921e` |
+
+The fixture has a local smoke result only. It has no S12 release index, distribution package or deployment approval. The default services remain anonymous. Native Linux host behavior, production DNS, certificate authority and identity provider, RPC bind redaction, sustained capacity and the [Invitations rollout](../docs/roadmap.md#p1-create-a-protected-resource) remain open.
 
 ## Verify a browser integration
 

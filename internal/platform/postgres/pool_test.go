@@ -47,7 +47,8 @@ func testConfig(t *testing.T) (context.Context, postgres.Config, *x509.Certifica
 	cert := &x509.Certificate{
 		SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true,
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback, net.IPv4(192, 0, 2, 1)},
+		DNSNames:    []string{"postgres.test"},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
 	if err != nil {
@@ -77,6 +78,9 @@ func TestNewPoolUsesOnlyTheConfiguredApplicationSession(t *testing.T) {
 	}{
 		{"127.0.0.1", "\r\n", true},
 		{"::1", "\n", true},
+		{"192.0.2.1", "", true},
+		{"postgres.test", "", true},
+		{"other.test", "", false},
 		{"127.0.0.2", "", false},
 	} {
 		t.Run(tc.host, func(t *testing.T) {
@@ -214,7 +218,8 @@ func TestConstructorsRejectInvalidTargets(t *testing.T) {
 		})
 	}
 	for _, addr := range []string{
-		"", "localhost:5432", "192.0.2.1:5432", "127.0.0.1", "127.0.0.1:0",
+		"", "0.0.0.0:5432", "[::]:5432", "127.0.0.1", "127.0.0.1:0",
+		"db.test,other.test:5432", "db.test:5432?sslmode=disable", "other@db.test:5432",
 		"127.0.0.1:05432", "[::1%lo0]:5432", "127.0.0.1:5432?sslmode=disable",
 	} {
 		t.Run("address_"+addr, func(t *testing.T) {

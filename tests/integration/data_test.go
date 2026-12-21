@@ -289,6 +289,11 @@ func TestData(t *testing.T) {
 		l.migrate(t, "applied=1")
 		l.migrate(t, "applied=0")
 		l.psql(t, "notes", "GRANT CONNECT ON DATABASE notes TO notes_app; INSERT INTO app.note(space_id,id,title) VALUES (1,1,'first'),(1,2,'second'),(2,1,'private');")
+		bad := l.scratch + "/extra.yaml"
+		write(t, bad, append(read(t, l.config), []byte("\n---\nProfile: local\n")...))
+		id := l.prepareService(t, bad)
+		docker(t, "start", id)
+		expectExit(t, id, 1)
 	}) {
 		return
 	}

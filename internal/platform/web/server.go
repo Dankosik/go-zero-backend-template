@@ -2,10 +2,15 @@ package web
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"path"
+	"slices"
 	"time"
 
 	"example.com/backend/internal/platform/local"
@@ -77,70 +82,112 @@ func sanitizedTraceRequest(method string, route *url.URL, r *http.Request) *http
 	return safe.WithContext(r.Context())
 }
 
-func New(name string, c local.Config, ready func(context.Context) bool) (*rest.Server, error) {
+type Server struct {
+	Routes   *rest.Server
+	config   local.Server
+	identity *tls.Certificate
+}
+
+type TLS struct {
+	CertFile string
+	KeyFile  string
+}
+
+type Verifier struct {
+	Ready        func(context.Context) bool
+	Authenticate func(*http.Request) (*http.Request, error)
+}
+
+var ErrTrust = errors.New("trust_unavailable")
+
+func New(name string, c local.Config, ready func(context.Context) bool) (*Server, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
+	return newServer(rest.RestConf{ServiceConf: c.Service(name)}, c.Server(), nil, nil, ready)
+}
+
+func NewProtected(ctx context.Context, name string, c local.Server, files TLS, verifier Verifier, ready func(context.Context) bool) (*Server, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := ValidateHTTPS(c); err != nil {
+		return nil, err
+	}
+	if verifier.Ready == nil || verifier.Authenticate == nil {
+		return nil, ErrTrust
+	}
+	usable := verifier.Ready(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !usable {
+		return nil, ErrTrust
+	}
+	for _, file := range []string{files.CertFile, files.KeyFile} {
+		if info, err := os.Stat(file); err != nil || !info.Mode().IsRegular() {
+			return nil, ErrTrust
+		}
+	}
+	cert, err := tls.LoadX509KeyPair(files.CertFile, files.KeyFile)
+	if err != nil {
+		return nil, ErrTrust
+	}
+	leaf, now := cert.Leaf, time.Now()
+	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) ||
+		len(leaf.ExtKeyUsage) > 0 && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageAny) {
+		return nil, ErrTrust
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	conf := rest.RestConf{ServiceConf: c.Service(name), CertFile: files.CertFile, KeyFile: files.KeyFile}
+	return newServer(conf, c, &cert, &verifier, ready)
+}
+
+func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, verifier *Verifier, ready func(context.Context) bool) (*Server, error) {
 	address := netip.MustParseAddrPort(c.ListenOn)
-	routes := sanitizedTraceRouter{Router: router.NewRouter(), name: name}
-	routes.notAllowed = routes.trace("OTHER", "method_not_allowed", failure(http.StatusMethodNotAllowed))
-	routes.SetNotFoundHandler(routes.trace("OTHER", "not_found", failure(http.StatusNotFound)))
-	server, err := rest.NewServer(rest.RestConf{
-		ServiceConf: c.Service(name),
-		Host:        address.Addr().String(),
-		Port:        int(address.Port()),
-		Middlewares: rest.MiddlewaresConf{Metrics: true, Prometheus: true},
-	}, rest.WithRouter(routes))
+	admission := admit(c, verifier)
+	onMiss := observe
+	if verifier != nil {
+		onMiss = admission
+	}
+	routes := sanitizedTraceRouter{Router: router.NewRouter(), name: sc.Name}
+	routes.notAllowed = routes.trace("OTHER", "method_not_allowed", onMiss(failure(http.StatusMethodNotAllowed)))
+	routes.SetNotFoundHandler(routes.trace("OTHER", "not_found", onMiss(failure(http.StatusNotFound))))
+	sc.Host = address.Addr().String()
+	sc.Port = int(address.Port())
+	sc.Middlewares = rest.MiddlewaresConf{Metrics: true, Prometheus: true}
+	server, err := rest.NewServer(sc, rest.WithRouter(routes))
 	if err != nil {
 		return nil, err
 	}
-	local.RedactTraceErrors()
-	server.Use(admit(c))
+	local.ConfigureTrace()
+	server.Use(admission)
 	server.AddRoutes([]rest.Route{
 		{Method: http.MethodGet, Path: "/livez", Handler: func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		}},
 		{Method: http.MethodGet, Path: "/readyz", Handler: func(w http.ResponseWriter, r *http.Request) {
-			if ready != nil && !ready(r.Context()) || r.Context().Err() != nil || draining() {
+			ctx, cancel := context.WithTimeout(r.Context(), 250*time.Millisecond)
+			defer cancel()
+			if verifier != nil && !verifier.Ready(ctx) || ready != nil && !ready(ctx) || ctx.Err() != nil || draining() {
 				Problem(w, http.StatusServiceUnavailable)
 				return
 			}
 			w.WriteHeader(http.StatusOK)
 		}},
 	})
-	return server, nil
-}
-
-func Options(c local.Config) rest.StartOption {
-	return func(server *http.Server) {
-		timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
-		server.ReadHeaderTimeout = timeout
-		server.ReadTimeout = timeout
-		server.WriteTimeout = timeout + 500*time.Millisecond
-		server.IdleTimeout = 30 * time.Second
-		server.MaxHeaderBytes = 16 << 10
-		server.MaxHeaderValueCount = 100
-		server.DisableGeneralOptionsHandler = true
-		router := server.Handler
-		server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ctx, cancel := context.WithTimeout(r.Context(), timeout)
-			defer cancel()
-			if r.ContentLength != 0 {
-				deadline, _ := ctx.Deadline()
-				_ = http.NewResponseController(w).SetReadDeadline(deadline)
-			}
-			r.Header.Del("Traceparent")
-			r.Header.Del("Tracestate")
-			r.Header.Del("Baggage")
-			router.ServeHTTP(w, r.WithContext(ctx))
-		})
-	}
+	return &Server{Routes: server, config: c, identity: identity}, nil
 }
 
 func failure(status int) http.HandlerFunc {
-	return observe(func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if status != http.StatusMethodNotAllowed {
+			w.Header().Del("Allow")
+		}
 		Problem(w, status)
-	})
+	}
 }
 
 func draining() bool {
@@ -152,15 +199,40 @@ func draining() bool {
 	}
 }
 
-func admit(c local.Config) rest.Middleware {
+func (v Verifier) protect(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		authenticated, err := v.Authenticate(r)
+		switch {
+		case errors.Is(err, ErrTrust):
+			failure(http.StatusServiceUnavailable)(w, r)
+		case err != nil:
+			failure(http.StatusInternalServerError)(w, r)
+		case authenticated == nil:
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			failure(http.StatusUnauthorized)(w, r)
+		default:
+			next(w, authenticated)
+		}
+	}
+}
+
+func admit(c local.Server, verifier *Verifier) rest.Middleware {
 	limit := syncx.NewLimit(c.MaxConcurrent)
 	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
-	reject := failure(http.StatusServiceUnavailable)
+	reject := observe(failure(http.StatusServiceUnavailable))
 	return func(next http.HandlerFunc) http.HandlerFunc {
-		serve := observe(next)
+		probe := observe(next)
+		serve := probe
+		if verifier != nil {
+			serve = observe(verifier.protect(next))
+		}
 		return func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodGet && path.Clean(r.URL.Path) == "/livez" {
-				serve(w, r)
+			var getPath string
+			if r.Method == http.MethodGet {
+				getPath = path.Clean(r.URL.Path)
+			}
+			if getPath == "/livez" {
+				probe(w, r)
 				return
 			}
 			if draining() || !limit.TryBorrow() {
@@ -172,6 +244,10 @@ func admit(c local.Config) rest.Middleware {
 				ctx, cancel := context.WithTimeout(r.Context(), timeout)
 				defer cancel()
 				r = r.WithContext(ctx)
+			}
+			if getPath == "/readyz" {
+				probe(w, r)
+				return
 			}
 			serve(w, r)
 		}

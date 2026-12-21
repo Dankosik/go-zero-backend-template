@@ -38,7 +38,7 @@ func TestSendRequest(t *testing.T) {
 		if tc.method == http.MethodPost {
 			route = "/items"
 		}
-		server.AddRoute(rest.Route{Method: tc.method, Path: route, Handler: func(w http.ResponseWriter, r *http.Request) {
+		server.Routes.AddRoute(rest.Route{Method: tc.method, Path: route, Handler: func(w http.ResponseWriter, r *http.Request) {
 			body, err := io.ReadAll(r.Body)
 			if err != nil || r.Method != tc.method || r.RequestURI != tc.path+query || string(body) != tc.body ||
 				!slices.Equal(r.URL.Query()["tag"], []string{"a+b", "a b"}) ||
@@ -50,7 +50,7 @@ func TestSendRequest(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		}})
 	}
-	router, err := rest.NewServerless(server)
+	router, err := rest.NewServerless(server.Routes)
 	if err != nil {
 		t.Fatal(err)
 	}

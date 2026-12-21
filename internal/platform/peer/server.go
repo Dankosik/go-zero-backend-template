@@ -2,6 +2,7 @@ package peer
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"strings"
 	"time"
@@ -10,11 +11,13 @@ import (
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
+	"github.com/zeromicro/go-zero/core/service"
 	"github.com/zeromicro/go-zero/core/syncx"
 	"github.com/zeromicro/go-zero/zrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/tap"
 )
 
 const maxHeaderBytes = 8 << 10
@@ -23,23 +26,57 @@ func NewServer(name string, c local.Config, register func(*grpc.Server)) (*zrpc.
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(name) == "" || register == nil {
-		return nil, errors.New("RPC service requires a name and a registration function")
+	return newServer(c.Server(), c.Service(name), register)
+}
+
+func NewTLSServer(name string, c local.Server, files TLS, clientName string, register func(*grpc.Server)) (*zrpc.RpcServer, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
 	}
-	server, err := zrpc.NewServer(zrpc.RpcServerConf{
-		ServiceConf: c.Service(name),
-		ListenOn:    c.ListenOn,
-		Health:      true,
-		Middlewares: zrpc.ServerMiddlewaresConf{Trace: true, Prometheus: true},
-	}, register)
+	creds, err := files.credentials(clientName, x509.ExtKeyUsageServerAuth)
 	if err != nil {
 		return nil, err
 	}
-	local.RedactTraceErrors()
+	return newServer(c, c.Service(name), register, grpc.Creds(creds))
+}
 
+func newServer(c local.Server, conf service.ServiceConf, register func(*grpc.Server), opts ...grpc.ServerOption) (*zrpc.RpcServer, error) {
+	if strings.TrimSpace(conf.Name) == "" || register == nil {
+		return nil, errors.New("RPC service requires a name and a registration function")
+	}
 	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
+	server, err := zrpc.NewServer(zrpc.RpcServerConf{
+		ServiceConf: conf,
+		ListenOn:    c.ListenOn,
+		Health:      true,
+		Middlewares: zrpc.ServerMiddlewaresConf{Trace: true, Prometheus: true},
+	}, func(g *grpc.Server) {
+		register(g)
+		proc.AddWrapUpListener(func() {
+			time.AfterFunc(max(time.Second, timeout)+500*time.Millisecond, g.Stop)
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	local.ConfigureTrace()
+
+	server.AddOptions(opts...)
 	server.AddOptions(
-		grpc.ConnectionTimeout(timeout),
+		grpc.InTapHandle(func(ctx context.Context, _ *tap.Info) (context.Context, error) {
+			select {
+			case <-proc.Done():
+				return ctx, status.Error(codes.Unavailable, "shutting down")
+			default:
+			}
+			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= timeout {
+				return ctx, nil
+			}
+			bounded, cancel := context.WithTimeout(ctx, timeout)
+			context.AfterFunc(ctx, cancel)
+			return bounded, nil
+		}),
+		grpc.ConnectionTimeout(min(timeout, 2*time.Second)),
 		grpc.MaxHeaderListSize(maxHeaderBytes),
 		grpc.MaxRecvMsgSize(int(c.MaxBytes)),
 		grpc.MaxSendMsgSize(int(c.MaxBytes)),
@@ -72,8 +109,11 @@ func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}) grp
 		}
 		defer func() { _ = slots.Return() }()
 
-		ctx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > timeout {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
+		}
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}

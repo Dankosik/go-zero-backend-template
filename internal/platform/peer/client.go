@@ -2,6 +2,8 @@ package peer
 
 import (
 	"context"
+	"crypto/x509"
+	"errors"
 	"time"
 
 	"example.com/backend/internal/platform/local"
@@ -16,12 +18,22 @@ func Connect(c local.Config, p local.Peer) (*grpc.ClientConn, error) {
 	if err := p.Validate(c); err != nil {
 		return nil, err
 	}
-	client, err := zrpc.NewClient(zrpc.RpcClientConf{
-		Endpoints:    []string{p.Target},
-		BalancerName: grpc.PickFirstBalancerName,
-		NonBlock:     true,
-		Middlewares:  zrpc.ClientMiddlewaresConf{Trace: true, Prometheus: true},
-	},
+	return connect(c.Server(), p)
+}
+
+func ConnectTLS(c local.Server, p local.Peer, files TLS, serverName string) (*grpc.ClientConn, error) {
+	if err := p.ValidateServer(c); err != nil {
+		return nil, err
+	}
+	creds, err := files.credentials(serverName, x509.ExtKeyUsageClientAuth)
+	if err != nil {
+		return nil, err
+	}
+	return connect(c, p, zrpc.WithTransportCredentials(creds))
+}
+
+func connect(c local.Server, p local.Peer, opts ...zrpc.ClientOption) (*grpc.ClientConn, error) {
+	opts = append(opts,
 		zrpc.WithDialOption(grpc.WithNoProxy()),
 		zrpc.WithDialOption(grpc.WithDisableRetry()),
 		zrpc.WithDialOption(grpc.WithDisableServiceConfig()),
@@ -31,8 +43,14 @@ func Connect(c local.Config, p local.Peer) (*grpc.ClientConn, error) {
 		)),
 		zrpc.WithUnaryClientInterceptor(callBudget(time.Duration(p.TimeoutMillis)*time.Millisecond)),
 	)
+	client, err := zrpc.NewClient(zrpc.RpcClientConf{
+		Endpoints:    []string{p.Target},
+		BalancerName: grpc.PickFirstBalancerName,
+		NonBlock:     true,
+		Middlewares:  zrpc.ClientMiddlewaresConf{Trace: true, Prometheus: true},
+	}, opts...)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("RPC client initialization failed")
 	}
 	return client.Conn(), nil
 }

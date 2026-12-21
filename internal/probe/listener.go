@@ -1,4 +1,4 @@
-//go:build smoke || foundation
+//go:build smoke || foundation || messaging
 
 package probe
 

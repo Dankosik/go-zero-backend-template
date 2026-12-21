@@ -6,6 +6,8 @@
 
 Give each service a database. The operator owns the database and schemas `app` and `migrations`. A stable migration login owns the objects it creates there. Each migration grants specific operations on specific objects to the runtime login. Use direct logins without administrative attributes or additional memberships. Check each connection and audit effective privileges after changes, including inherited defaults on new objects.
 
+Configure [one approved DNS or IP endpoint](../../internal/platform/postgres/README.md#endpoint-and-trust) per pool. Preserve the configured identity for TLS verification through DNS resolution. Require an explicit CA and a role-specific SCRAM password for application, worker and migration sessions. Reject ambient `PG*` settings and connection fallbacks. Operators control DNS, network access, certificate issuance and rotation. Verify fresh connections under each login during replacement because existing sessions can survive credential changes.
+
 Open only the resources the operation needs. On partial startup failure close the dependencies already opened. The [Notes checks](../../tests/data.md#services-and-dependencies) exercise PostgreSQL and cache separately and together. Readiness for authoritative writes is independent of the optional display cache.
 
 Use one native pgx pool per process, role and purpose. The service defines its atomic operation. Its adapter passes the same `pgx.Tx` to each participating write. An operation that promises safe replay records the accepted outcome in that transaction. Readiness checks the required projection under the serving login. Startup never applies schema changes.

@@ -173,23 +173,21 @@ func startServerWithLimit(t *testing.T, maxBytes int64) (*httptest.Server, *mode
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler.RegisterHandlers(server, &svc.ServiceContext{
+	handler.RegisterHandlers(server.Routes, &svc.ServiceContext{
 		MaxBytes:  cfg.MaxBytes,
 		Auth:      authenticate,
 		Authorize: authorize,
 		Create:    m.create,
 		Get:       m.get,
 	})
-	router, err := rest.NewServerless(server)
+	router, err := rest.NewServerless(server.Routes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = observedBody{r.Body, &m.bodyReads}
 		router.Serve(w, r)
 	}))
-	web.Options(cfg)(s.Config)
-	s.Start()
 	t.Cleanup(s.Close)
 	return s, m
 }

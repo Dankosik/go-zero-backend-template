@@ -47,8 +47,8 @@ func mountConfig(t *testing.T, c local.Config, ready func(context.Context) bool,
 	if err != nil {
 		t.Fatal(err)
 	}
-	server.AddRoutes(routes)
-	router, err := rest.NewServerless(server)
+	server.Routes.AddRoutes(routes)
+	router, err := rest.NewServerless(server.Routes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,6 +63,16 @@ func get(serve http.HandlerFunc, path string) *httptest.ResponseRecorder {
 
 func TestLocalServer(t *testing.T) {
 	c := config()
+	c.TimeoutMillis = 1000
+	checked := false
+	serveReady := mountConfig(t, c, func(ctx context.Context) bool {
+		checked = true
+		deadline, ok := ctx.Deadline()
+		return ok && time.Until(deadline) <= 250*time.Millisecond && ctx.Err() == nil
+	})
+	if get(serveReady, "/readyz").Code != 200 || !checked {
+		t.Fatal("readiness exceeded its separate 250 ms budget")
+	}
 	c.ListenOn = "0.0.0.0:8080"
 	if _, err := web.New("test", c, nil); err == nil {
 		t.Fatal("accepted a non-loopback listener")
@@ -461,7 +471,7 @@ func TestRecordedSpansExcludeUntrustedRequestData(t *testing.T) {
 		web.JSON(w, 200, map[string]string{"email": marker}, "")
 	}})
 	server.Handler = serve
-	web.Options(config())(&server)
+	web.ConfigureServerForTest(&server, config().Server())
 	for _, tc := range []struct {
 		target, method string
 		status         int
@@ -545,7 +555,7 @@ func TestResetDuringJSONResponse(t *testing.T) {
 		probe.ResponseWriter = w
 		serve(&probe, r)
 	}))
-	web.Options(c)(server.Config)
+	web.ConfigureServerForTest(server.Config, c.Server())
 	server.Start()
 	defer server.Close()
 	conn := connect(t, server).(*net.TCPConn)
@@ -620,7 +630,7 @@ func TestUploadAfterAccessCheck(t *testing.T) {
 					w.WriteHeader(201)
 				}
 			}}))
-			web.Options(c)(server.Config)
+			web.ConfigureServerForTest(server.Config, c.Server())
 			server.Start()
 			defer server.Close()
 			conn := connect(t, server)
@@ -652,7 +662,7 @@ func TestParentReadDeadline(t *testing.T) {
 			t.Error("accepted incomplete upload")
 		}
 	}}))
-	web.Options(c)(server.Config)
+	web.ConfigureServerForTest(server.Config, c.Server())
 	serve := server.Config.Handler
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 150*time.Millisecond)
@@ -671,7 +681,7 @@ func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
 		}
 	}})
 	server := httptest.NewUnstartedServer(serve)
-	web.Options(config())(server.Config)
+	web.ConfigureServerForTest(server.Config, config().Server())
 	if server.Config.ReadHeaderTimeout <= 0 || server.Config.ReadTimeout <= 0 || server.Config.WriteTimeout <= server.Config.ReadTimeout ||
 		server.Config.IdleTimeout <= 0 || server.Config.IdleTimeout > time.Minute {
 		t.Fatal("expected a bounded idle interval and time to write after a stalled upload")
@@ -685,6 +695,21 @@ func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
 	request := "POST / HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{"
 	checkResponses(t, server, request, 408)
 	checkResponses(t, server, request+"}", 500)
+}
+
+func TestHeaderDeadlineIndependentOfLongerOperations(t *testing.T) {
+	c := config()
+	var short http.Server
+	web.ConfigureServerForTest(&short, c.Server())
+	if short.ReadHeaderTimeout != 100*time.Millisecond {
+		t.Errorf("short operation allowed %s to read headers", short.ReadHeaderTimeout)
+	}
+	c.TimeoutMillis = 2000
+	var server http.Server
+	web.ConfigureServerForTest(&server, c.Server())
+	if server.ReadHeaderTimeout != time.Second || server.ReadTimeout != 2*time.Second {
+		t.Fatal("operation budget extended header reads")
+	}
 }
 
 func TestAllowUsesCleanedPathAndAllRegisteredMethods(t *testing.T) {
@@ -714,7 +739,7 @@ func TestAllowUsesCleanedPathAndAllRegisteredMethods(t *testing.T) {
 	}
 
 	server := httptest.NewUnstartedServer(serve)
-	web.Options(config())(server.Config)
+	web.ConfigureServerForTest(server.Config, config().Server())
 	server.Start()
 	defer server.Close()
 	for _, tc := range []struct {
@@ -760,7 +785,7 @@ func TestProbesRespondBeforeRequestBodyArrives(t *testing.T) {
 	server := httptest.NewUnstartedServer(mounted(t, nil))
 	c := config()
 	c.TimeoutMillis = 2000
-	web.Options(c)(server.Config)
+	web.ConfigureServerForTest(server.Config, c.Server())
 	server.Start()
 	defer server.Close()
 	for path, framing := range map[string]string{"livez": "Content-Length: 2", "readyz": "Transfer-Encoding: chunked"} {
@@ -787,7 +812,7 @@ func TestDenyBeforeAnnouncedBodyArrives(t *testing.T) {
 			web.Problem(w, 400)
 		}
 	}}))
-	web.Options(c)(server.Config)
+	web.ConfigureServerForTest(server.Config, c.Server())
 	server.Start()
 	defer server.Close()
 	for _, framing := range []string{"Content-Length: 2", "Transfer-Encoding: chunked"} {
@@ -796,6 +821,30 @@ func TestDenyBeforeAnnouncedBodyArrives(t *testing.T) {
 		checkResponses(t, server, start+"Authorization: Bearer denied\r\n\r\n", 403)
 		checkResponses(t, server, start+"Authorization: Bearer unavailable\r\n\r\n", 503)
 		checkResponses(t, server, start+"Authorization: Bearer allowed\r\n\r\n", 400)
+	}
+}
+
+func TestRejectedUploadReleasesConnection(t *testing.T) {
+	c := config()
+	c.TimeoutMillis = 2000
+	closed := make(chan struct{})
+	server := httptest.NewUnstartedServer(mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/denied", Handler: func(w http.ResponseWriter, _ *http.Request) { web.Problem(w, http.StatusForbidden) }}))
+	web.ConfigureServerForTest(server.Config, c.Server())
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			close(closed)
+		}
+	}
+	server.Start()
+	defer server.Close()
+	conn := connect(t, server)
+	defer conn.Close()
+	send(t, conn, "POST /denied HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\n\r\n")
+	checkReply(t, bufio.NewReader(conn), 403)
+	select {
+	case <-closed:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("server kept reading the rejected body after replying")
 	}
 }
 
@@ -820,7 +869,7 @@ func TestHTTP2ReusesConnectionAfterUploadFailure(t *testing.T) {
 					connections.Add(1)
 				}
 			}
-			web.Options(c)(server.Config)
+			web.ConfigureServerForTest(server.Config, c.Server())
 			server.StartTLS()
 			defer server.Close()
 			client := server.Client()
@@ -854,7 +903,7 @@ func TestImplicitResponseBeforeUpload(t *testing.T) {
 	server := httptest.NewUnstartedServer(mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "ready")
 	}}))
-	web.Options(c)(server.Config)
+	web.ConfigureServerForTest(server.Config, c.Server())
 	server.Start()
 	defer server.Close()
 	conn := connect(t, server)
@@ -878,7 +927,7 @@ func TestRejectionAfterUploadKeepsConnection(t *testing.T) {
 			web.Problem(w, http.StatusForbidden)
 		}
 	}}))
-	web.Options(config())(server.Config)
+	web.ConfigureServerForTest(server.Config, config().Server())
 	server.Start()
 	defer server.Close()
 	conn := connect(t, server)

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -16,7 +18,11 @@ func main() {
 	file := flag.String("f", "services/standalone/etc/standalone.yaml", "service configuration")
 	flag.Parse()
 	if err := run(*file); err != nil {
-		fmt.Fprintln(os.Stderr, "standalone failed to start or close, check configuration and local ports")
+		if errors.Is(err, web.ErrListen) {
+			fmt.Fprintln(os.Stderr, "standalone listen_failed")
+		} else {
+			fmt.Fprintln(os.Stderr, "standalone failed to start or close, check configuration and local ports")
+		}
 		os.Exit(1)
 	}
 }
@@ -33,9 +39,7 @@ func run(file string) error {
 	if err != nil {
 		return err
 	}
-	defer s.Stop()
-	handler.RegisterHandlers(s, ctx)
-	s.StartWithOpts(web.Options(c.Config))
-
-	return nil
+	defer s.Routes.Stop()
+	handler.RegisterHandlers(s.Routes, ctx)
+	return s.Serve(context.Background())
 }

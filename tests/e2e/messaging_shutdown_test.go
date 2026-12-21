@@ -4,13 +4,17 @@ package e2e_test
 
 import (
 	"net"
+	"net/http/httptrace"
 	"os"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"example.com/backend/internal/probe"
 	"example.com/backend/tests/fixtures/broker"
+
+	"github.com/google/uuid"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -18,7 +22,7 @@ func TestOrdersShutdown(t *testing.T) {
 	l := newLab(t)
 	db := l.admin(t, "orders")
 	const connected = "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE usename='orders_app')"
-	disconnected := func() {
+	disconnected := func(t *testing.T) {
 		t.Helper()
 		await(t, "Orders sessions to close", func() bool { return !verified(t, db, connected) })
 	}
@@ -34,50 +38,96 @@ func TestOrdersShutdown(t *testing.T) {
 	if invalid.wait(t) == nil || invalid.cmd.ProcessState.ExitCode() != 1 || strings.Contains(invalid.output(t), "logger_closing") {
 		t.Fatal("invalid configuration reached server startup")
 	}
-	disconnected()
+	disconnected(t)
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	check(t, err)
 	defer listener.Close()
 	conflict := start(listener.Addr().String(), "local")
-	if conflict.wait(t) == nil {
-		t.Fatal("occupied port accepted")
+	if conflict.wait(t) == nil || conflict.cmd.ProcessState.ExitCode() != 1 {
+		t.Fatal("expected a controlled failure on an occupied port")
 	}
 	output := conflict.output(t)
-	if !strings.Contains(output, "address already in use") || !strings.Contains(output, "logger_closing") || strings.Contains(output, "users_done") {
+	if !strings.Contains(output, "listen_failed") || strings.Contains(output, listener.Addr().String()) || strings.Contains(output, "address already in use") {
+		t.Fatal("bind failure did not report a safe reason")
+	}
+	if !strings.Contains(output, "logger_closing") || strings.Contains(output, "users_done") {
 		t.Fatalf("bind failure failed to unwind opened dependencies: %s", output)
 	}
-	disconnected()
+	disconnected(t)
 
-	gate := l.pg.Gate(t, "orders_app")
-	defer gate.Drop()
-	addr, api := l.startOrders(t, gate.Config, nil)
-	release := barrier(t, db, "draft_request", true)
-	result := make(chan reply, 1)
-	go func() { result <- request(t.Context(), addr, key, draftBody) }()
-	blocked(t, db, "orders_app", true)
-	gate.Hold()
-	release()
-	gate.Wait(t)
-	check(t, api.cmd.Process.Signal(syscall.SIGTERM))
-	await(t, "HTTP admission to close", func() bool {
-		api.running(t)
-		conn, err := net.DialTimeout("tcp4", addr, 50*time.Millisecond)
-		if err != nil {
-			return true
-		}
-		conn.Close()
-		return false
-	})
-	assertSQL(t, db, connected)
-	gate.Release()
-	(<-result).expect(t, 201, "draftId")
-	assertSQL(t, db, "SELECT count(*)=1 FROM app.draft_request")
-	check(t, api.wait(t))
-	disconnected()
-	output = api.output(t)
-	lastRequest, done, closing := strings.LastIndex(output, "http request"), strings.Index(output, "users_done"), strings.Index(output, "logger_closing")
-	if lastRequest < 0 || lastRequest >= done || done >= closing {
-		t.Fatalf("expected requests to drain before final diagnostics: %s", output)
+	for _, signal := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGKILL} {
+		t.Run(signal.String(), func(t *testing.T) {
+			gate := l.pg.Gate(t, "orders_app")
+			defer gate.Drop()
+			addr, api := l.startOrders(t, gate.Config, nil)
+			release := barrier(t, db, "draft_request", true)
+			result := make(chan reply, 1)
+			id := uuid.NewString()
+			go func() { result <- request(t.Context(), addr, id, draftBody) }()
+			blocked(t, db, "orders_app", true)
+			gate.Hold()
+			release()
+			gate.Wait(t)
+			var saved string
+			readCommit := func() {
+				t.Helper()
+				check(t, db.QueryRow(t.Context(), "SELECT response::text FROM app.draft_request WHERE idempotency_key=$1", id).Scan(&saved))
+			}
+			var got reply
+			if signal == syscall.SIGKILL {
+				readCommit()
+				api.kill(t)
+				gate.Drop()
+				if lost := <-result; lost.err == nil || lost.status != 0 {
+					t.Fatal("expected transport failure after losing the committed response")
+				}
+				if log := api.output(t); strings.Contains(log, "users_done") || strings.Contains(log, "logger_closing") {
+					t.Fatal("forced exit reported a clean drain")
+				}
+				disconnected(t)
+				replacement, next := l.startOrders(t, l.pg.Config("orders_app"), nil)
+				got = request(t.Context(), replacement, id, draftBody)
+				next.stop(t)
+			} else {
+				if live := probe.Get(t.Context(), "http://"+addr+"/livez", 4096); live.Err != nil || live.Status != 200 {
+					t.Fatal("failed to establish keep-alive")
+				}
+				check(t, api.cmd.Process.Signal(signal))
+				api.await(t, "Got signal")
+				reused := false
+				ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{GotConn: func(conn httptrace.GotConnInfo) { reused = conn.Reused }})
+				rejected := uuid.NewString()
+				request(ctx, addr, rejected, draftBody).expect(t, 503, "unavailable")
+				if !reused {
+					t.Fatal("drain check missed the existing connection")
+				}
+				for route, want := range map[string]int{"/livez": 200, "/readyz": 503} {
+					res := probe.Get(t.Context(), "http://"+addr+route, 4096)
+					if res.Err != nil || res.Status != want {
+						t.Fatalf("%s while draining: %d %v", route, res.Status, res.Err)
+					}
+				}
+				request(t.Context(), addr, rejected, draftBody).expect(t, 503, "unavailable")
+				readCommit()
+				probe.WaitClosed(t, addr, 1500*time.Millisecond)
+				assertSQL(t, db, connected)
+				gate.Release()
+				got = <-result
+				check(t, api.wait(t))
+				assertSQL(t, db, "SELECT NOT EXISTS(SELECT FROM app.draft_request WHERE idempotency_key=$1) AND NOT EXISTS(SELECT FROM app.order_draft WHERE idempotency_key=$1)", rejected)
+				log := api.output(t)
+				lastRequest, done, closing := strings.LastIndex(log, "http request"), strings.Index(log, "users_done"), strings.Index(log, "logger_closing")
+				if lastRequest < 0 || lastRequest >= done || done >= closing {
+					t.Fatalf("expected requests to drain before final diagnostics: %s", log)
+				}
+			}
+			disconnected(t)
+			got.expect(t, 201, "draftId")
+			assertSQL(t, db, `SELECT count(*)=1 FROM app.draft_request r
+				JOIN app.order_draft d USING(tenant_id, draft_id, principal_id, idempotency_key)
+				WHERE r.idempotency_key=$1 AND r.http_status=201 AND r.response=$2::jsonb AND r.response=$3::jsonb`,
+				id, saved, got.body)
+		})
 	}
 }
 

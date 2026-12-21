@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
+	"example.com/backend/internal/probe"
 	"example.com/backend/tests/fixtures/broker"
 
 	"github.com/jackc/pgx/v5"
@@ -18,21 +18,34 @@ func TestMessagingReadiness(t *testing.T) {
 	t.Run("orders replay", func(t *testing.T) {
 		db := l.admin(t, "orders")
 		assertSQL(t, db, "SELECT NOT EXISTS(TABLE app.draft_request)")
-		l.peer.stop(t)
+		ctx := t.Context()
 		cfg := l.pg.Config("orders_app")
 		addr, orders := l.startOrders(t, cfg, nil)
 		defer orders.stop(t)
 		status := func(want int) {
 			t.Helper()
-			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/readyz", nil)
-			check(t, err)
-			res, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
-			check(t, err)
-			check(t, res.Body.Close())
-			if res.StatusCode != want {
-				t.Fatalf("GET /readyz = %d, want %d", res.StatusCode, want)
+			for path, code := range map[string]int{"/livez": http.StatusOK, "/readyz": want} {
+				res := probe.Get(ctx, "http://"+addr+path, 4096)
+				check(t, res.Err)
+				if res.Status != code {
+					t.Fatalf("GET %s = %d, want %d", path, res.Status, code)
+				}
 			}
 		}
+		status(http.StatusOK)
+		assertSQL(t, db, "SELECT NOT EXISTS(TABLE app.draft_request)")
+		saved := request(ctx, addr, key, draftBody)
+		saved.expect(t, 201, "draftId")
+		execSQL(t, db, "REVOKE INSERT ON app.draft_request FROM orders_app")
+		status(http.StatusOK)
+		request(ctx, addr, key, draftBody).expect(t, 201, saved.body)
+		request(ctx, addr, nextKey, draftBody).expect(t, 503, "dependency_unavailable")
+		assertSQL(t, db, `SELECT (SELECT count(*)=1 FROM app.order_draft)
+			AND (SELECT count(*)=1 FROM app.draft_request) AND (SELECT count(*)=2 FROM app.river_job)`)
+		execSQL(t, db, "GRANT INSERT ON app.draft_request TO orders_app")
+		request(ctx, addr, nextKey, draftBody).expect(t, 201, "draftId")
+
+		l.peer.stop(t)
 		status(http.StatusOK)
 		execSQL(t, db, `REVOKE SELECT ON app.draft_request FROM orders_app;
             GRANT SELECT (comparison_version, intent, response_version, http_status, response,
@@ -42,6 +55,7 @@ func TestMessagingReadiness(t *testing.T) {
 		defer app.Close(t.Context())
 		check(t, app.Ping(t.Context()))
 		status(http.StatusServiceUnavailable)
+		request(ctx, addr, key, draftBody).expect(t, 503, "dependency_unavailable")
 		path := l.ordersConfig(t, cfg, freeAddr(t))
 		failed := l.start(t, "orders", nil, "-f", path)
 		if failed.wait(t) == nil {
@@ -49,6 +63,7 @@ func TestMessagingReadiness(t *testing.T) {
 		}
 		execSQL(t, db, "GRANT SELECT ON app.draft_request TO orders_app")
 		status(http.StatusOK)
+		request(ctx, addr, key, draftBody).expect(t, 201, saved.body)
 	})
 	t.Run("orders worker binding", func(t *testing.T) {
 		db := l.admin(t, "orders")

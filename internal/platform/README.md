@@ -6,6 +6,7 @@ A capability is a selectable unit of behavior. It may be a framework configurati
 
 | Capability | Delivers | The service decides |
 | --- | --- | --- |
+| [Service runtime](../../docs/decisions/foundation.md) | [Typed settings](local/), [endpoint checks](endpoint/), [HTTP admission and TLS](web/) and optional [unary RPC](peer/) | Exposure, caller verification, allowed peers, minimum ready operation and resource lifetimes |
 | [postgres](postgres/README.md) | pgx pool, verified connections, migration conventions, transaction ownership and probes | Schema, queries, lock policy and atomic boundary |
 | [redis](redis/README.md) | go-redis client, local Valkey, connection limits, key isolation and diagnostics | Whether to use the store and which operations tolerate retries |
 | [cache](cache/README.md) | Cache-aside, sample-age checks, expiry and bounded fallback | Freshness, keys, invalidation and authoritative reads |
