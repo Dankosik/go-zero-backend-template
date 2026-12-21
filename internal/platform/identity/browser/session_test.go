@@ -56,8 +56,8 @@ func (f sessionTest) withPool(t *testing.T, cfg *pgxpool.Config) *Server {
 	}
 	t.Cleanup(pool.Close)
 	trust, err := identity.NewTrust(identity.Config{
-		Issuer: f.provider.Issuer, Roots: f.provider.Roots, MaxAge: time.Hour,
-		RefreshInterval: time.Minute, Timeout: 2 * time.Second, MaxBytes: 65536, Now: f.cfg.Now,
+		Issuer: f.provider.Issuer, Roots: f.provider.Roots, MaxAge: 5 * time.Second,
+		RefreshInterval: time.Second, Timeout: 2 * time.Second, MaxBytes: 65536, Now: f.cfg.Now,
 	})
 	if err != nil {
 		t.Fatal(err)

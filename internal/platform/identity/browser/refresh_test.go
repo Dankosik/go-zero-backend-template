@@ -102,11 +102,10 @@ func TestRefreshBeforeSend(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.oauth.Endpoint.TokenURL = "https://" + l.Addr().String() + "/token"
-	defer l.Close()
-	f.check(t, a, cookie, false, identity.ErrUnavailable)
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
-	}
+	t.Run("handshake timeout", func(t *testing.T) {
+		defer l.Close()
+		f.check(t, a, cookie, false, identity.ErrUnavailable)
+	})
 	f.check(t, a, cookie, false, identity.ErrUnavailable)
 	rotated := rotatedPair(t, f.provider)
 	f.provider.Refresh(func(w http.ResponseWriter, r *http.Request) {
@@ -118,6 +117,59 @@ func TestRefreshBeforeSend(t *testing.T) {
 	f.check(t, b, cookie, true, nil)
 	if f.provider.Refreshes() != 1 {
 		t.Fatal("expected one submission after recovery")
+	}
+}
+
+func TestRefreshFallbackRechecksTrust(t *testing.T) {
+	for _, failure := range []string{"before-send", "after-send"} {
+		t.Run(failure, func(t *testing.T) {
+			f := newSessionTest(t)
+			s := f.replica(t)
+			cookie := f.login(t, s, "device-a", nil)
+			p := f.provider
+			p.Advance(4 * time.Minute)
+			pair := rotatedPair(t, p)
+			loseTrust := func() {
+				p.Advance(10 * time.Second)
+				p.Down(true)
+			}
+			if failure == "before-send" {
+				listener, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.oauth.Endpoint.TokenURL = "https://" + listener.Addr().String() + "/token"
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					conn, err := listener.Accept()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					loseTrust()
+					conn.Close()
+				}()
+				defer func() { listener.Close(); <-done }()
+			} else {
+				p.Refresh(func(w http.ResponseWriter, _ *http.Request) {
+					loseTrust()
+					_ = json.NewEncoder(w).Encode(pair)
+				})
+			}
+			f.check(t, s, cookie, true, identity.ErrUnavailable)
+			p.Down(false)
+			p.Refresh(func(w http.ResponseWriter, _ *http.Request) { _ = json.NewEncoder(w).Encode(pair) })
+			b := f.replica(t)
+			f.check(t, b, cookie, false, nil)
+			if p.Refreshes() != 1 {
+				t.Fatal("expected exactly one submitted refresh after trust recovered")
+			}
+			if failure == "after-send" {
+				p.Advance(time.Minute)
+				f.check(t, b, cookie, false, identity.ErrInvalid)
+			}
+		})
 	}
 }
 

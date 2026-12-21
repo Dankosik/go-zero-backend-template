@@ -35,10 +35,10 @@ func (s *Server) refresh(ctx context.Context, cookie string, row session, pair t
 		if err != nil || tag.RowsAffected() == 0 || !current.ExpiresAt.After(s.cfg.Now()) {
 			return identity.Access{}, identity.ErrUnavailable
 		}
-		return current, nil
+		return s.verifyAccess(finish, row, pair.Access)
 	case errors.Is(err, identity.ErrUnavailable) && current.ExpiresAt.After(s.cfg.Now()):
 		record(ctx, "refresh", "unavailable")
-		next, access = pair, current
+		next = pair
 		next.Refresh = ""
 	case err != nil:
 		return s.resolve(finish, cookie, row, err)
@@ -58,7 +58,13 @@ func (s *Server) refresh(ctx context.Context, cookie string, row session, pair t
 	if err != nil {
 		return s.resolve(finish, cookie, row, identity.ErrUnavailable)
 	}
-	if tag.RowsAffected() == 0 || !access.ExpiresAt.After(s.cfg.Now()) {
+	if tag.RowsAffected() == 0 {
+		return identity.Access{}, identity.ErrInvalid
+	}
+	if next.Refresh == "" {
+		return s.verifyAccess(finish, replacement, next.Access)
+	}
+	if !access.ExpiresAt.After(s.cfg.Now()) {
 		return identity.Access{}, identity.ErrInvalid
 	}
 	return access, nil
