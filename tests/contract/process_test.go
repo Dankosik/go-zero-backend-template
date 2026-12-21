@@ -69,16 +69,24 @@ func configYAML(profile, addr, peer string) []byte {
 
 func checkInvalidStartup(t *testing.T, bin string) {
 	peer := listen(t)
-	defer peer.Close()
 	addr, target := address(t), peer.Addr().String()
+	peer.Close()
+	valid := string(configYAML("local", addr, target))
 	for _, tc := range []struct {
 		name string
 		yaml []byte
 	}{
 		{"nonlocalProfile", configYAML(marker, addr, target)},
 		{"wildcardListener", configYAML("local", "0.0.0.0"+strings.TrimPrefix(addr, "127.0.0.1"), target)},
+		{"nonlocalPeer", configYAML("local", addr, "peer.internal:8443")},
 		{"selfTarget", configYAML("local", addr, addr)},
 		{"missingPeer", configYAML("local", addr, "")},
+		{"invalidLimit", []byte(strings.Replace(valid, "MaxBytes: 4096", "MaxBytes: 0", 1))},
+		{"unknown", []byte(valid + "Unexpected: " + marker + "\n")},
+		{"unknownNested", []byte(valid + "  Unexpected: " + marker + "\n")},
+		{"duplicate", []byte(valid + "MaxBytes: 512\n")},
+		{"duplicateNestedCase", []byte(valid + "  timeoutmillis: 400\n")},
+		{"secondDocument", []byte(valid + "---\n" + valid)},
 		{"malformed", []byte("Profile: [" + marker)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -89,6 +97,7 @@ func checkInvalidStartup(t *testing.T, bin string) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, bin, "-f", path)
+			cmd.Env = []string{}
 			output, err := cmd.CombinedOutput()
 			if ctx.Err() != nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 {
 				t.Fatalf("want startup refusal with status 1, got %v (context: %v)", err, ctx.Err())
@@ -99,6 +108,8 @@ func checkInvalidStartup(t *testing.T, bin string) {
 			}
 		})
 	}
+	start(t, bin, addr, target)
+	awaitReady(t, addr, http.StatusServiceUnavailable)
 }
 
 func start(t *testing.T, bin, addr, peer string) *process {
@@ -110,6 +121,7 @@ func start(t *testing.T, bin, addr, peer string) *process {
 	}
 	p := &process{cmd: exec.Command(bin, "-f", path)}
 	p.cmd.Dir = dir
+	p.cmd.Env = []string{}
 	p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
 	if err := p.cmd.Start(); err != nil {
 		t.Fatal(err)
