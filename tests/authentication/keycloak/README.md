@@ -1,14 +1,14 @@
 # Real Keycloak and Chrome
 
-[Invitations](../../adoption/testdata/invitations/README.md) · [Identity](../../../internal/platform/identity/README.md) · [Client and realm settings](realm_test.go)
+[Browser confirmation](../../../examples/browser-confirm/README.md) · [Identity](../../../internal/platform/identity/README.md) · [Client and realm settings](realm_test.go)
 
-Run the opt-in test from the repository root with `P15_DATABASE_URL` set in the environment to a disposable PostgreSQL database that permits schema creation. The test creates a random schema and applies the browser and Invitations SQL there. It fails if the connection setting is missing.
+Run the opt-in test from the repository root with `P15_DATABASE_URL` set in the environment to a disposable PostgreSQL database that permits schema creation. The test creates a random schema and applies the browser session and confirmation SQL there. It fails if the connection setting is missing.
 
 ```sh
 go test -tags=keycloak -race -count=1 -timeout=5m -v ./tests/authentication/keycloak
 ```
 
-Install Chrome, OpenSSL with `req -addext`, Python and `uv`. The driver uses Playwright 1.56.0 with the installed Chrome channel. Use a local Docker socket with `host.docker.internal` able to reach host loopback, as on OrbStack for macOS. The first run downloads Playwright and the pinned Keycloak 26.8.3 image. An isolated development realm, temporary certificate, synthetic credentials, independent browser contexts and two Invitations instances are created for each run. Keep HTTP debug logging off.
+Install Chrome, OpenSSL with `req -addext`, Python and `uv`. The driver uses Playwright 1.56.0 with the installed Chrome channel. Use a local Docker socket with `host.docker.internal` able to reach host loopback, as on OrbStack for macOS. The first run downloads Playwright and the pinned Keycloak 26.8.3 image. An isolated development realm, temporary certificate, synthetic credentials, independent browser contexts and two browser-confirm instances are created for each run. Keep HTTP debug logging off.
 
 The test terminates HTTPS on loopback. Chrome pins the temporary public key for the two sites. Keycloak uses its temporary trust store for the HTTPS callback to the application. Only the proxy-to-Keycloak hop uses HTTP on a dynamically assigned loopback port. The proxy can pause a successful token response or fail JWKS requests. The browser never supplies tokens to the application. The test reads them inside the proxy for independent refresh, Bearer and rotation checks.
 

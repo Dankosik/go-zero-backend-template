@@ -1,5 +1,3 @@
-//go:build foundation
-
 package contract_test
 
 import (
@@ -17,9 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/local"
-	"example.com/backend/internal/platform/testkit/mtls"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
+	"example.com/backend/tests/fixtures/mtls"
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"

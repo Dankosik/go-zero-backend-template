@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package e2e_test
 
@@ -17,14 +17,14 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nats-io/nats.go"
 
+	"example.com/backend/examples/messaging/orders/integration"
 	"example.com/backend/internal/platform/inbox/reconcile"
 	"example.com/backend/internal/platform/inbox/redrive"
 	"example.com/backend/internal/platform/jetstream"
-	"example.com/backend/internal/platform/local"
-	"example.com/backend/internal/platform/local/recovery"
-	"example.com/backend/internal/platform/outbox"
+	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/tests/adoption/testdata/messaging/services/orders/rehearsal"
+	"example.com/backend/internal/platform/recovery"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
 )
@@ -53,10 +53,10 @@ func TestWorkerAndRecoveryConfiguration(t *testing.T) {
 
 func TestRecoveryCommands(t *testing.T) {
 	const marker = "private-diagnostic-marker"
-	bin := buildCommands(t, shopRoot+"/services/audit/cmd/audit-reconcile", shopRoot+"/services/audit/cmd/audit-redrive", shopRoot+"/services/orders/cmd/orders-repair")
+	bin := buildCommands(t, shopRoot+"/audit/cmd/audit-reconcile", shopRoot+"/audit/cmd/audit-redrive", shopRoot+"/orders/cmd/orders-repair")
 	pg := pgtest.Start(t)
-	pg.Provision(t, shopRoot, "audit", "worker")
-	pg.Provision(t, shopRoot, "orders", "app,worker")
+	pg.Provision(t, shopRoot+"/audit", "audit", "worker")
+	pg.Provision(t, shopRoot+"/orders", "orders", "app,worker")
 	s := broker.Start(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()

@@ -1,24 +1,22 @@
 # P1.4 · Calling two services from one operation
 
-[Implementation tasks](tasks.md) · [Roadmap](../../roadmap.md#p1-create-a-protected-resource) · [Source ownership](../../decisions/003-distribution.md) · [Runtime decisions](../../decisions/foundation.md)
+[Roadmap](../../roadmap.md#p1-create-a-protected-resource) · [Source ownership](../../decisions/003-distribution.md) · [Runtime decisions](../../decisions/foundation.md)
 
-[Calculations](../../../tests/adoption/testdata/messaging/clients/services/calculations) opens one zrpc connection per named peer. Its two operations choose which answers are required, how long to wait and what the caller may use if one answer is missing. [Reproduce the checks](../../../tests/foundation.md#named-service-clients) or [take the example into a product](../../../tests/adoption/testdata/messaging/clients/README.md).
+[Calculations](../../../examples/rpc/calculations) opens one zrpc connection per named peer. Its two operations choose which answers are required, how long to wait and what the caller may use if one answer is missing. [Reproduce the checks](../../../tests/foundation.md#named-service-clients) or [take the example into a product](../../../examples/rpc/README.md).
 
 Use RPC when another service owns the data, ships independently or controls access across a trust boundary. Within a monolith pass ordinary Go functions to the same operation. Copy only the selected source, settings, contract inputs and tests into the product. The agent writes the business rules and wiring. Invitations needs no extra service for this exercise.
 
-## Baseline and scope
+## Client responsibilities
 
-The original review used [main at `c5b2af7`](https://github.com/Dankosik/go-zero-backend-template/tree/c5b2af7d05ee0477285eb053baebe1edcf4fd79a). The implementation builds on the P1.1 runtime in `2ec99fb`.
+* [Quotes](../../../examples/rpc/quotes/internal/svc/servicecontext.go) creates a native connection with [peer.Connect](../../../internal/platform/peer/client.go), builds a Rates client and checks unary health. The [adapter](../../../examples/rpc/quotes/internal/clients/rates.go) checks response presence and tier. The [operation](../../../examples/rpc/quotes/internal/logic/quotelogic.go) checks the range and calculates the fee. The free path returns before lookup. Even a zero paid amount requires Rates.
+* [Local settings](../../../internal/platform/runtime/config.go) restrict both sides to canonical loopback. The [server](../../../internal/platform/peer/server.go) enforces message and concurrency limits, caps handler duration, rejects streams and sanitizes errors. Keep the [process tests](../../../tests/contract/foundation_test.go) and [controlled failure tests](../../../tests/contract/peer_test.go).
+* [Orders](../../../examples/messaging/orders/internal/logic/draft.go) looks for an authorized saved decision before Catalog. The [mounted test](../../../examples/messaging/orders/integration/handler/draft_test.go) checks the [timeout and dependency problems](../messaging/draft.md#http-outcomes-for-orders) and a concurrent winner.
 
-* [Quotes](../../../services/quotes/internal/svc/servicecontext.go) creates a native connection with [peer.Connect](../../../internal/platform/peer/client.go), builds a Rates client and checks unary health. The [adapter](../../../services/quotes/internal/clients/rates.go) checks response presence and tier. The [operation](../../../services/quotes/internal/logic/quotelogic.go) checks the range and calculates the fee. The free path returns before lookup. Even a zero paid amount requires Rates.
-* [Local settings](../../../internal/platform/local/config.go) restrict both sides to canonical loopback. The [server](../../../internal/platform/peer/server.go) enforces message and concurrency limits, caps handler duration, rejects streams and sanitizes errors. Keep the [process tests](../../../tests/contract/foundation_test.go) and [controlled failure tests](../../../tests/contract/peer_test.go).
-* [Orders](../../../tests/adoption/testdata/messaging/services/orders/internal/logic/draft.go) looks for an authorized saved decision before Catalog. The [mounted test](../../../tests/adoption/testdata/messaging/services/orders/internal/handler/draft_test.go) checks the [timeout and dependency problems](../messaging/draft.md#http-outcomes-for-orders) and a concurrent winner.
-
-P1.1 owns [strict YAML loading](../../../internal/platform/local/load.go), endpoint validation, mutual TLS constructors and shutdown. P1.5 owns end-user authentication. Keep the two identities separate.
+P1.1 owns [strict YAML loading](../../../internal/platform/runtime/load.go), endpoint validation, mutual TLS constructors and shutdown. P1.5 owns end-user authentication. Keep the two identities separate.
 
 ## One operation, two policies
 
-The [two operations](../../../tests/adoption/testdata/messaging/clients/services/calculations/cmd/calculations/main.go) use [Rates.GetRate](../../../api/proto/rates/v1/rates.proto) and [Catalog.GetOffer](../../../tests/adoption/testdata/messaging/api/proto/catalog/v1/catalog.proto). The disposable product serves `POST /final` and `POST /preview` without changing the public [Quotes API](../../../api/foundation.md#request-a-quote).
+The [two operations](../../../examples/rpc/calculations/cmd/calculations/main.go) use [Rates.GetRate](../../../examples/rpc/api/proto/rates/v1/rates.proto) and [Catalog.GetOffer](../../../examples/rpc/api/proto/catalog/v1/catalog.proto). The disposable product serves `POST /final` and `POST /preview` without changing the public [Quotes API](../../../docs/contracts/foundation.md#request-a-quote).
 
 | Input or failure | Final calculation | Preview |
 | --- | --- | --- |
@@ -36,7 +34,7 @@ For a priority rate of 250 basis points and an offer of 12,345 USD minor units t
 
 Only independent display data can be omitted. An unverified connection supplies no data. If Catalog cannot authenticate and the transport reports unavailability, the preview may still show the independently verified rate. No missing price, discount, permission or identity can be inferred for a decision that needs it. Keep denials and business conflicts explicit. Never switch to a local calculation after RPC failure.
 
-Follow [P1.3 problems](../../../api/foundation.md#http-problems). Reserve 408 for upload expiry, 503 `unavailable` for admission or drain on the new routes, and 500 `outcome_unknown` for an uncertain commit even when the deadline has passed. A disconnected caller may receive nothing. Existing Quotes also uses `unavailable` for Rates loss. Changing that published behavior requires a separate contract decision.
+Follow [P1.3 problems](../../../docs/contracts/foundation.md#http-problems). Reserve 408 for upload expiry, 503 `unavailable` for admission or drain on the new routes, and 500 `outcome_unknown` for an uncertain commit even when the deadline has passed. A disconnected caller may receive nothing. Existing Quotes also uses `unavailable` for Rates loss. Changing that published behavior requires a separate contract decision.
 
 ## Wiring and ownership
 
@@ -60,7 +58,7 @@ WorkloadTLS:
 
 Validate required names, endpoint syntax, bounds, trust and key pairs before opening the listener. Reject missing, unknown or ambiguous peer fields, including case variants. Require trust even for an optional network client. An unreachable but correctly configured peer allows nonblocking startup. Keep plaintext confined to the explicit isolated loopback path.
 
-Use [Buf and the pinned plugins](../../../api/README.md#regenerate-a-binding) for the two typed clients. The following illustrates the product's composition root. The runtime supplies validated inputs to the connection constructor. Keep the exact constructor signature aligned with P1.1.
+Use [Buf and the pinned plugins](../../../dev/README.md) for the two typed clients. The following illustrates the product's composition root. The runtime supplies validated inputs to the connection constructor. Keep the exact constructor signature aligned with P1.1.
 
 ```go
 rates, err := peer.ConnectTLS(server, c.Peers.Rates.Peer, c.WorkloadTLS, c.Peers.Rates.ServerName)
@@ -106,9 +104,9 @@ Run the two independent reads together. On mandatory failure cancel unnecessary 
 
 For a protected write, check current access and compare the stored intent first. Only a genuine miss needs fresh business reads. Finish them before starting the local transaction. After a lookup failure, preserve Orders' second check for a concurrent winner while the parent is live. A matching authorized decision may be returned without repeating the write. A timeout after dispatch of a commit requires [reconciliation](../../../internal/platform/idempotency/README.md).
 
-## Readiness, images and recovery
+## Readiness and recovery
 
-Liveness answers whether the process can respond. Readiness covers admission and the operations the deployment promises to route. Unary health cannot validate business data. Keep [Quotes and Orders policies](../../roadmap/p0/04-readiness.md) separate.
+Liveness answers whether the process can respond. Readiness covers admission and the operations the deployment promises to route. Unary health cannot validate business data. Keep Quotes and Orders policies separate.
 
 | Condition | Live | Ready | Observable work |
 | --- | --- | --- | --- |
@@ -120,25 +118,9 @@ Liveness answers whether the process can respond. Readiness covers admission and
 
 A load balancer may remove an instance that fails readiness even when direct free requests still work. If the product promises routed local work during an outage, choose readiness accordingly and test through that routing layer. On TERM withdraw readiness, stop intake, join handlers within the shutdown budget and then release clients while logging still works.
 
-[Discovery](../../../dev/repo/data.go) and [probe setup](../../../dev/internal/probe/plan_test.go) share a [named settings reader](../../../dev/internal/profile/config.go). The [contract check](../../../dev/contracts.py) requires a unique, sorted provider list. The [evidence reader](../../../dev/evidence.py) verifies the outage and recovery of each member. Selecting a single binary with `just build quotes` exercises a different path from [selecting image contexts](../../../dev/repo/context.go).
+Check that `Peers.Rates` and `Peers.Catalog` point to the intended listeners. Verify one peer at a time by interrupting it, observing both operations and restoring it. The [process test](../../../examples/rpc/calculations/cmd/calculations/process_test.go) uses controlled peers. Repeat with the actual deployment settings, identities and routing.
 
-For the local fixture, match `Peers.Rates` to `rates/rates` and its listener, and `Peers.Catalog` to `catalog/catalog` and its listener. Compare the sorted IDs to imported bindings only after those checks. A sorted list alone cannot catch swapped addresses. Keep local inventory independent of production DNS. The [image check](../../../deploy/README.md#what-runs) must start all peers, interrupt each separately, verify service-owned operation expectations and bind each result to the tested image. The extra cost is one connection per selected configuration and another controlled process in the test group.
-
-Under [ADR 007](../../decisions/007-release.md) the backend supplies contracts, settings, build inputs, probes and recovery instructions. Infrastructure owns DNS, listeners exposed to the network, routing, certificates, secret mounts, rotation, monitoring and rollout. Keep CA overlap during planned rotation. Restore the last compatible image, settings, route and valid credentials together on failure. Never disable verification to recover. Preserve durable decisions and obligations. Revert coupled inventory, configuration, probes and evidence readers together, then rebuild the group.
-
-## Local observations and limits
-
-The following historical observations came from isolated experiments on `c5b2af7` before implementation. Consult the [integrated results](../../../tests/foundation.md#named-service-clients) for current evidence.
-
-| Scope | Observed |
-| --- | --- |
-| Unmodified baseline | 32 Foundation test and subtest passes and eight focused passes including [caller reserve](../../../internal/platform/peer/client_test.go) and [Catalog budget](../../../tests/adoption/testdata/messaging/services/orders/internal/logic/draft_test.go). A new delayed Catalog control returned `ErrUnavailable` after about 400 ms with a live parent. The [handler](../../../tests/adoption/testdata/messaging/services/orders/internal/handler/draft.go) would map that to 503 absent a saved winner. This control exercised the lookup only. |
-| Two generated clients | A race-instrumented Quotes process reached two distinct TCP fixtures over mTLS. Each recovered at its original address. Both saw HTTP cancellation. After TERM new work got 503, the accepted call returned 200 after listener closure and the process exited cleanly. New ports and the same binary produced a fee of 500 for 20,000. The free path added zero business or health calls. A separate direct Go module had no network or RPC dependency. |
-| Failure controls | Wrong server identities, an unauthorized client, a wildcard-only certificate and an unrelated CA prevented business calls. Catalog timeout produced 504 for final and a partial preview. A mismatched product ID produced 502 on both routes. A separate in-memory replay test returned the stored response offline and denied it after revocation. Durable replay remains a separate store check. |
-| Independent transport experiment | With a local UDP resolver, `round_robin`, a change from IPv4 to IPv6 and shutdown of the old server, an existing client reached the new server after 30.027 s. The polling test made 119 separate requests that returned 503. This measures one setup, with no bound on recovery. A 120 ms native timeout within a reserved stage stayed 120 ms. A proposed standalone cap helper consumed a short parent's entire 100 ms by suppressing its 50 ms reserve. Discard that helper. |
-| Inventory and builds | The original loader accepted nested case variants in a trial `Peers` schema. Modified discovery selected three Linux contexts, rejected swapped addresses and kept Standalone independent. Three static Linux binaries compiled. The existing container plan reader and contract checker rejected two peers before Docker ran. |
-
-These experiments establish no service-level objective. Production routing, rotation and recovery objectives require verification by the infrastructure owner.
+Under [ADR 007](../../decisions/007-release.md) the backend supplies contracts, settings, build inputs, probes and recovery instructions. Infrastructure owns DNS, listeners exposed to the network, routing, certificates, secret mounts, rotation, monitoring and rollout. Keep CA overlap during planned rotation. Restore the last compatible image, settings, route and valid credentials together on failure. Never disable verification to recover. Preserve durable decisions and obligations.
 
 ## For the next session
 

@@ -1,6 +1,6 @@
 # Failure and recovery matrix
 
-[Stage 4 guide](README.md) · [Verification plan](verification.md) · [Recovery procedure](recovery.md) · [Repository test plan](../../../tests/README.md)
+[Messaging guide](README.md) · [Verification plan](verification.md) · [Recovery procedure](recovery.md) · [Repository test plan](../../../tests/README.md)
 
 These are interventions and acceptance criteria. See [current local cases](../../../tests/messaging.md) for executable checks. The [deployment owner](../../../tests/messaging-release.md) qualifies replica loss, independent backups, actual rollback and provider behavior. Use fresh connections, actual stored state and the next caller's observation. Pair every refusal with a successful control under otherwise matching conditions. An HTTP status, log line, pending count or job state alone cannot establish the business result.
 

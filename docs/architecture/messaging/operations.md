@@ -1,6 +1,6 @@
 # Capacity, lifecycle and diagnosis
 
-[Stage 4 guide](README.md) · [Recovery](recovery.md) · [Operator procedures](../../operations/README.md) · [ADR 006](../../decisions/006-observability.md)
+[Messaging guide](README.md) · [Recovery](recovery.md) · [Operator procedures](../../operations/README.md) · [ADR 006](../../decisions/006-observability.md)
 
 ## Size the promise before admitting work
 
@@ -67,7 +67,7 @@ Budget across all databases sharing a server. [riverpgxv5 Listener.Connect](http
 
 Use one pool per process, database role and purpose. Reserve capacity for completion, maintenance, readiness and diagnosis. Bound transactions, batch bytes and prefetch. A network publish holds no open SQL transaction, so relay concurrency need not equal pool size. Align total MaxAckPending on each durable with usable consumer slots and database capacity. Ensure old and new replicas fit simultaneously.
 
-Separate queues still compete for CPU, WAL, disk and network. Protect local replay by limiting volatile peer concurrency and new work. Measure successful, timely neighbor replies when a queue is stalled and when it recovers. See the [Bulkhead analysis](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/patterns/research/bulkhead.md).
+Separate queues still compete for CPU, WAL, disk and network. Protect local replay by limiting volatile peer concurrency and new work. Measure successful, timely neighbor replies when a queue is stalled and when it recovers. See the [Bulkhead analysis](../../patterns/research/bulkhead.md).
 
 | Pressure | Action |
 | --- | --- |
@@ -88,7 +88,7 @@ A stale probe must raise an alert. Only use its last estimate while a conservati
 
 ### Exercise the Orders pressure policy
 
-The [Orders fixture](../../../tests/adoption/testdata/messaging/services/orders/internal/pressure/gate.go) bounds concurrent misses by the smaller of the HTTP and application pool limits, leaving one slot when possible. A saved replay bypasses this gate. A refused miss returns `503 dependency_unavailable` before Catalog. Orders checks capacity again inside the transaction before the first insert. In-flight commits still need budget.
+The [Orders fixture](../../../examples/messaging/orders/internal/pressure/gate.go) bounds concurrent misses by the smaller of the HTTP and application pool limits, leaving one slot when possible. A saved replay bypasses this gate. A refused miss returns `503 dependency_unavailable` before Catalog. Orders checks capacity again inside the transaction before the first insert. In-flight commits still need budget.
 
 Set `ORDERS_PRESSURE_CONFIG` to a trusted local JSON file to enable storage-aware admission. Omitting it leaves only the concurrency limit. This policy belongs to the disposable owner. Products choose limits from measured write amplification, outage tolerance, recovery throughput and connection budgets.
 
@@ -104,7 +104,7 @@ Set `ORDERS_PRESSURE_CONFIG` to a trusted local JSON file to enable storage-awar
 Run [TestMessagingPressure](../../../tests/e2e/pressure_test.go) with Docker and the [Messaging prerequisites](../../../tests/messaging.md). The rehearsal builds the checked-in service code.
 
 ```sh
-PATH="$PWD/.tools/bin:$PATH" go test -tags=messaging -count=1 -v -run '^TestMessagingPressure$' ./tests/e2e
+PATH="$PWD/.tools/bin:$PATH" go test -tags=integration -count=1 -v -run '^TestMessagingPressure$' ./tests/e2e
 ```
 
 The two-replica rehearsal stops reporting capacity, advances WAL separately and exercises a full stream before restoring the original limit. The four-item backlog exercises two batches of the fixture's two-worker relay. The test samples at most four times a second and allows at least twice the measured filesystem probe time between scans. It sets the WAL margin to one actual segment. Other containers can consume multiple segments' worth of storage between scans, so the rehearsal reserves a quarter of initially available space with a further sixteenth as filesystem margin. Inspect saved replies, neighbor responses, confirmed identities, drain rates and allocated pages. A separate [Audit scan](recovery.md#reconcile-independently) checks that the subscriber still has work and time left to capture it after Orders drains.
@@ -122,7 +122,7 @@ These small disposable observations establish the transitions only. Recheck unde
 | Consumer | Include batch waiting, validation, acquire, transaction, COMMIT and ACK in effective AckWait or make bounded progress |
 | Shutdown | Termination grace must cover withdrawal, stop, drain, cancellation, joins, flush and closure |
 
-Keep the [existing call budget](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/internal/platform/peer/client.go) as a starting point. A request cancellation ends that wait. It cannot revoke a committed obligation. Use a fresh bounded context for each asynchronous attempt and for rollback cleanup.
+Keep the [existing call budget](../../../internal/platform/peer/client.go) as a starting point. A request cancellation ends that wait. It cannot revoke a committed obligation. Use a fresh bounded context for each asynchronous attempt and for rollback cleanup.
 
 | Command | Required resources | Readiness |
 | --- | --- | --- |
@@ -137,7 +137,7 @@ A single HTTP readiness bit cannot express partial operation availability. Keep 
 
 ## Startup and shutdown
 
-Use go-zero conf, explicit ServiceContext constructors, logx, proc and existing REST or zrpc facilities. Validate selected resources only, register owners incrementally and unwind partial startup in reverse order. [The local service configuration](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/internal/platform/local/config.go) sets a four-second wait. Qualify the actual worker budget with [go-zero proc](https://github.com/zeromicro/go-zero/blob/v1.11.0/core/proc/shutdown.go). Preserve the tested single-server drain and avoid an independent shutdown of the underlying REST server.
+Use go-zero conf, explicit ServiceContext constructors, logx, proc and existing REST or zrpc facilities. Validate selected resources only, register owners incrementally and unwind partial startup in reverse order. [The local service configuration](../../../internal/platform/runtime/config.go) sets a four-second wait. Qualify the actual worker budget with [go-zero proc](https://github.com/zeromicro/go-zero/blob/v1.11.0/core/proc/shutdown.go). Preserve the tested single-server drain and avoid an independent shutdown of the underlying REST server.
 
 ```mermaid
 flowchart TD
@@ -162,7 +162,7 @@ Coordinate in-flight registration with closing admission. Do not rely on propaga
 
 ### Buffered callbacks and connection closure
 
-1. Use the existing go-zero wrap-up hook for a nonblocking transition. Retain the [foundation's default WrapUpTime](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/decisions/foundation.md#signals-and-recovery). Check that the process wait covers active work and teardown and expires before the supervisor grace period. Set the budget per command from measurements.
+1. Use the existing go-zero wrap-up hook for a nonblocking transition. Retain the [foundation's default WrapUpTime](../../decisions/foundation.md#signals-and-recovery). Check that the process wait covers active work and teardown and expires before the supervisor grace period. Set the budget per command from measurements.
 2. Close admission and register a callback as active through the same synchronization point. A separate draining flag read followed by a later registration permits a handler to start after the join. Keep shutdown listeners from closing NATS or the pool while registered work can still commit.
 3. For the first durable pull profile stop fetching, let already admitted handlers finish and leave unadmitted deliveries unacknowledged for recovery. [ConsumeContext.Stop](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/pull.go#L55-L72) discards the client buffer. If using Drain instead, buffered callbacks still run and must pass the same admission check. A later [Stop cannot reliably undo Drain](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/pull.go#L827-L855). A buffered delivery may already be on its final attempt. Include it in [independent reconciliation](recovery.md#reconcile-independently).
 4. Join consumer closure, admitted tasks, any active scan and River shutdown while dependencies remain usable. Signal cancellation on deadline, preserving unfinished work. A separate reconciliation process has its own lifecycle. Observe the actual [connection drain completion](https://github.com/nats-io/nats.go/blob/v1.56.0/nats.go#L6672-L6700) with a bounded wait. An immediate Close after Drain can interrupt the asynchronous drain. Use forced closure only on an explicit teardown failure or exhausted budget and record the uncertain result.
@@ -182,6 +182,6 @@ Expose bounded categories by service, queue, logical subscriber, kind and outcom
 
 A crash after commit can lose a metric update. Inspect actual owner records, retained messages and reconciliation results. Alert on stalled progress even when a queue appears empty. Exercise alert delivery and resolution.
 
-On the first attempt correlate HTTP → PostgreSQL → enqueue → relay → JetStream → Inbox with a validated trusted traceparent carried separately. Strip untrusted trace state and baggage. Start new bounded roots linked to prior work for retries, redelivery, redrive, fan-in and delayed jobs. Use one pipeline per signal and avoid duplicate River spans. The [observability profile](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/technology.md#observability) remains optional. Collector or dashboard availability cannot decide a commit.
+On the first attempt correlate HTTP → PostgreSQL → enqueue → relay → JetStream → Inbox with a validated trusted traceparent carried separately. Strip untrusted trace state and baggage. Start new bounded roots linked to prior work for retries, redelivery, redrive, fan-in and delayed jobs. Use one pipeline per signal and avoid duplicate River spans. The [observability profile](../../technology.md#observability) remains optional. Collector or dashboard availability cannot decide a commit.
 
 Set access, encryption, retention and deletion policies for job arguments and errors, saved responses, stream records, Inbox, quarantine, backups and operator output. Return classified safe errors because River persists attempt errors. Test library logs, panics, malformed inputs, unknown routes, overload, RPC and exporter outages with markers. Exclude bodies, credentials, raw keys, SQL parameters, uncontrolled subjects and raw driver errors from logs, traces, public failures and uploaded evidence. Inspect output before collection. Verify the [404 trace regression](qualification.md) and other signal paths through the actual telemetry pipeline before enabling export.

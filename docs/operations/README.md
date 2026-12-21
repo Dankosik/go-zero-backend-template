@@ -8,21 +8,22 @@ Use the [backend handoff and recovery guide](release.md) for service images and 
 
 [Runtime decisions](../decisions/foundation.md#protected-transports) · [Verification](../../tests/foundation.md#protected-runtime) · [Image handoff](release.md#identify-what-ran)
 
-**Select the executable first.** Standalone, Quotes and Rates remain anonymous on `127.0.0.1`. Never publish them through a proxy. The [protected Notes command](../../tests/adoption/testdata/notes/cmd/protected/main.go) is a disposable integration fixture. It reads one note under a short-lived test credential. Use its TLS, admission and shutdown code with the product's own verifier, authorization, schema and operation checks. A local profile cannot enable network exposure. The fixture cannot select plaintext or local mode.
+Use [Invitations](../../examples/invitations/internal/app/server.go) for an authenticated HTTPS service. Standalone, Quotes and Rates accept anonymous loopback traffic. Never expose them through a proxy. The Notes integration harness supplies test access rules only.
 
 ### Inputs and ownership
 
-The [container check](../../tests/integration/protected_test.go) builds the executable for the Docker engine architecture. It runs `/app -f /config/service.yaml` as 65532:65532 on a read-only filesystem. Grant that identity read access to these files only. The test publishes one random host loopback port to exercise a second network namespace. The dedicated bridge permits outbound traffic. A deployment owner must separately restrict network access.
+Start the [API](../../examples/invitations/cmd/api/) with `-f` and an explicit path to the [settings](../../examples/invitations/cmd/api/invitations.yaml). Replace the local endpoints, example team and identity settings. Restrict network access and mount only the inputs the runtime identity needs.
 
-| Input in the tested YAML | Operating meaning |
+| Input | Operating meaning |
 | --- | --- |
-| `ListenOn: 0.0.0.0:8443`, `TLS.CertFile: /config/server.crt`, `TLS.KeyFile: /config/server.key` | HTTPS, HTTP/1.1 and TLS 1.3. Clients verify the server name or IP SAN against their approved root. An IPv6 listener uses brackets. |
-| `TimeoutMillis: 1000`, `MaxConcurrent: 4`, `MaxBytes: 4096`, `ShutdownWaitMillis: 4550` | Per-handler deadline, shared admission slots, body limit for decoders and total time from signal. `GET /v1/note` accepts no body. |
-| `TokenFile: /config/token` | Test-only JSON contains a bearer token generated with `crypto/rand.Text()` and `expires` in Unix seconds. Replace the file atomically. Missing or expired trust blocks startup or withdraws readiness. No production issuer, background refresh or login is installed. |
-| `Postgres.Address: postgres.test:5432`, `Database: notes`, `User: notes_app`, `MaxConns: 4` | One pool, up to four sessions per process. The TLS DNS name must match the configured host. Check [connection limits and grants](../../internal/platform/postgres/README.md) with old and new processes active together. |
-| `Postgres.PasswordFile: /config/password`, `Postgres.CAFile: /config/postgres.crt` | SCRAM password and explicit database CA. Clear ambient `PG*` variables. Provision and [migrate](release.md#postgresql-artifacts) separately with `notes_migrator`. The API receives no migration secret. |
+| `ListenOn`, `TLS.CertFile`, `TLS.KeyFile` | HTTPS, HTTP/1.1 and TLS 1.3. Clients verify the server name or IP SAN against their approved root. An IPv6 listener uses brackets. |
+| `TimeoutMillis`, `MaxConcurrent`, `MaxBytes`, `ShutdownWaitMillis` | Per-handler deadline, shared admission slots, body limit for decoders and total time from signal. Leave enough time for a write and commit. |
+| `Identity.Issuer`, `Identity.CAFile`, `Identity.ClientID`, `Identity.Audience` | Approve the issuer, trust root, requesting client and target API. Verify access tokens and issuer key refresh. Keep the test issuer outside the product. |
+| `TeamID` | Bind the server to one team. The product owns account links, membership and [access policy](../../tests/authorization.md). |
+| `Postgres.Address`, `Database`, `User`, `MaxConns` | One pool per process. Check the TLS name, [connection limits and grants](../../internal/platform/postgres/README.md) with old and new processes active together. |
+| `Postgres.PasswordFile`, `Postgres.CAFile` | SCRAM password and explicit database CA. Clear ambient `PG*` variables. Provision and [migrate](release.md#postgresql-artifacts) separately. The API receives no migration secret. |
 
-Use regular files on responsive read-only mounts. The three-second startup deadline covers database acquisition, first query and the handoff to serving. File reads require a working filesystem. The API performs no DDL. It scans the same scoped title as the operation, accepting a missing row. A verified caller gets the stored title or 404. The other Notes fixture exercises transactional edits and optional Valkey. Orders exercises replay. Neither fixture's business rules belong in the shared runtime. The startup query preserves the underlying error. A blocked or disconnected store reports unavailability. Check privileges or schema on an access failure. The command never prints the driver error. A PostgreSQL connection timeout while the startup deadline is still live reports `postgres_unavailable`. Only exhaustion of the startup budget reports `startup_timeout`.
+Use regular files on responsive read-only mounts. The three-second startup budget covers initial database checks and the handoff to serving. Verify the writable primary, schema, receipt lookup and required privileges with the application login. The API performs no DDL.
 
 ### Probes, failures and recovery
 
@@ -33,10 +34,10 @@ Protected routing errors follow the same admission and authentication rules. An 
 | Observation | Operator action |
 | --- | --- |
 | Nonzero startup exit with `configuration_invalid`, `trust_unavailable` or `listen_failed` | Keep the previous instance serving. Check file spelling, permissions, credential lifetime, certificate pair and port ownership. Inspect the approved inputs outside logs. |
-| `postgres_unavailable`, `postgres_trust_failed` or `postgres_access_failed` | Check reachability, then CA and SAN, then role, grants and actual projection with a fresh connection. Do not grant DDL. |
+| Database startup or readiness failure | Check reachability, then CA and SAN, then role, grants and actual projection with a fresh connection. Do not grant DDL. |
 | `startup_canceled` or `startup_timeout` | Check supervisor events and dependency latency. Confirm closed sessions before admitting a replacement. |
 | `http_transport_error` | Inspect client protocol and trust from a controlled client. Native HTTP logs suppress addresses and driver details. The stock zrpc start path still emits raw bind failures. Protect its logs and requalify before exposing an RPC command. |
-| `stopping` followed by `users_done`, `postgres_closed`, `logger_closing` and exit 0 | Check the last response and durable outcome independently. A forced exit can omit any final message. Correlate supervisor status, last completed phase, process revision and image identity. |
+| `stopping` followed by `users_done`, `postgres_closed`, `trust_closed`, `logger_closing` and exit 0 | Check the last response and durable outcome independently. A forced exit can omit any final message. Correlate supervisor status, last completed phase, process revision and image identity. |
 
 **Size HTTPS shutdown from the signal.** All values below are milliseconds. Let `T = TimeoutMillis` and `H = min(T, 1000)`. The fixed wrap-up overlaps active requests. A connection accepted just before listener closure can still need a TLS handshake and header read. Use the longer of the following bounds.
 
@@ -64,7 +65,7 @@ See the [real process checks](../../tests/data.md#process-failures) for the scop
 
 For PostgreSQL inspect the [role and migration procedure](../../internal/platform/postgres/README.md). Startup, pool pressure, query outcomes and migration errors use bounded diagnostic categories. Stop rollout on target refusal or incomplete history. Keep administrative investigation outside public logs. Restore the last compatible application only after checking current data and grants.
 
-The optional profile uses Collector, Prometheus, VictoriaLogs, Tempo and Grafana. Collect Go application metrics and traces via OTLP/HTTP. Use local OTLP logs or tail sanitized production stdout once. In the [production reference](../technology.md#observability), Prometheus evaluates rules and Alertmanager delivers notifications. Exercise the [operator walkthrough](../technology.md#operator-walkthrough) and check for duplicate ingestion.
+The proposed monitoring profile uses Collector, Prometheus, VictoriaLogs, Tempo and Grafana. Collect Go application metrics and traces via OTLP/HTTP. Use local OTLP logs or tail sanitized production stdout once. In the [production reference](../technology.md#observability), Prometheus evaluates rules and Alertmanager delivers notifications. Exercise the [operator walkthrough](../technology.md#operator-walkthrough) and check for duplicate ingestion.
 
 | Dashboard | Questions it must answer |
 | --- | --- |

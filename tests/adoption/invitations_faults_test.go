@@ -1,0 +1,118 @@
+//go:build integration
+
+package adoption_test
+
+import (
+	"encoding/json/v2"
+	"os/exec"
+	"slices"
+	"strings"
+	"testing"
+
+	"example.com/backend/tests/fixtures/probe"
+)
+
+type invitationEvent struct {
+	Content      string `json:"content"`
+	Phase        string `json:"phase"`
+	Outcome      string `json:"outcome"`
+	Cause        string `json:"cause"`
+	Max          int    `json:"max"`
+	Acquired     int    `json:"acquired"`
+	Constructing int    `json:"constructing"`
+	Idle         int    `json:"idle"`
+	Canceled     int    `json:"canceled_acquires"`
+}
+
+func invitationDiagnostic(t *testing.T, logs, phase, outcome, cause string) invitationEvent {
+	t.Helper()
+	for line := range strings.Lines(logs) {
+		var event invitationEvent
+		if json.Unmarshal([]byte(line), &event) == nil && event.Content == "invitations postgres" &&
+			event.Phase == phase && event.Outcome == outcome && event.Cause == cause && event.Max == 1 {
+			return event
+		}
+	}
+	t.Fatalf("missing one-slot pool diagnostic for %s/%s/%s", phase, outcome, cause)
+	return invitationEvent{}
+}
+
+func checkAcquireTimeout(t *testing.T, logs string, acquired, constructing int) {
+	t.Helper()
+	event := invitationDiagnostic(t, logs, "acquire", "unavailable", "deadline")
+	if event.Acquired != acquired || event.Constructing != constructing || event.Idle != 0 || event.Canceled < 1 {
+		t.Fatalf("unexpected pool at acquisition deadline: acquired=%d constructing=%d idle=%d canceled=%d",
+			event.Acquired, event.Constructing, event.Idle, event.Canceled)
+	}
+}
+
+func (i *invitations) relayFault(t *testing.T, name string) string {
+	t.Helper()
+	client := i.startProbe(t, name)
+	waitLog(t, client, "database endpoint ready")
+	app := i.serveInvitations(t, "127.0.0.1:55432")
+	result(t, client, name)
+	stop(t, app)
+	return i.output(t, app)
+}
+
+func (i *invitations) faults(t *testing.T) {
+	t.Run("saturation", func(t *testing.T) {
+		app := i.serveInvitations(t, "postgres.test:5432")
+		i.probe(t, "TestInvitationsSaturation")
+		stop(t, app)
+		logs := i.output(t, app)
+		checkAcquireTimeout(t, logs, 1, 0)
+		invitationDiagnostic(t, logs, "write", "canceled", "canceled")
+		invitationDiagnostic(t, logs, "rollback", "failed", "connection")
+	})
+	t.Run("delayedConnect", func(t *testing.T) {
+		checkAcquireTimeout(t, i.relayFault(t, "TestInvitationsDelayedConnect"), 0, 1)
+	})
+	t.Run("delayedRead", func(t *testing.T) {
+		invitationDiagnostic(t, i.relayFault(t, "TestInvitationsDelayedRead"), "read", "timeout", "deadline")
+	})
+	t.Run("term", func(t *testing.T) {
+		app := i.serveInvitations(t, "postgres.test:5432")
+		i.probe(t, "TestInvitationsTerm")
+		expectExit(t, app, 0)
+		var phases []string
+		for line := range strings.SplitSeq(i.output(t, app), "\n") {
+			if phase, ok := strings.CutPrefix(line, "invitations phase="); ok {
+				phases = append(phases, phase)
+			}
+		}
+		if !slices.Equal(phases, []string{"stopping", "users_done acquired=0", "postgres_closed", "trust_closed", "logger_closing"}) {
+			t.Fatal("expected all leases returned before pool and logger shutdown")
+		}
+		if i.psql(t, "invitations", "SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE usename='invitations_app')") != "t" {
+			t.Fatal("application session survived drain")
+		}
+	})
+	if t.Run("commitLoss", func(t *testing.T) {
+		logs := i.relayFault(t, "TestInvitationsCommitLoss")
+		invitationDiagnostic(t, logs, "commit", "outcome_unknown", "deadline")
+	}) {
+		t.Run("recovery", func(t *testing.T) {
+			app := i.serveInvitations(t, invitationDB)
+			i.probe(t, "TestInvitationRecovery")
+			stop(t, app)
+			i.output(t, app)
+		})
+	}
+	t.Run("markers", func(t *testing.T) {
+		app := i.serveInvitations(t, "postgres.test:5432")
+		i.probe(t, "TestInvitationsMarkers")
+		stop(t, app)
+		logs := i.output(t, app)
+		invitationDiagnostic(t, logs, "write", "failed", "failed")
+		invitationDiagnostic(t, logs, "write", "timeout", "57014")
+		if strings.Contains(logs, "discarded invitation fixture") || strings.Contains(logs, "P0001") {
+			t.Fatal("unclassified driver error in application output")
+		}
+		server, err := exec.CommandContext(t.Context(), "docker", "logs", i.pg).CombinedOutput()
+		if err != nil || !strings.Contains(string(server), "discarded invitation fixture") || strings.Contains(string(server), probe.Marker) {
+			t.Fatal("expected only the fixed PostgreSQL diagnostic")
+		}
+	})
+}

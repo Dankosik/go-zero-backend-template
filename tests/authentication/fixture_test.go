@@ -1,4 +1,4 @@
-//go:build auth
+//go:build integration
 
 package authentication_test
 
@@ -12,11 +12,12 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/identity"
+	"example.com/backend/examples/browser-confirm"
+	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
-	"example.com/backend/internal/platform/identity/identitytest"
-	"example.com/backend/internal/platform/local"
-	"example.com/backend/tests/adoption/testdata/invitations"
+	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/tests/fixtures/oidc"
+	"example.com/backend/tests/fixtures/pgtest"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
@@ -38,13 +39,58 @@ type fixture struct {
 	api  http.Handler
 }
 
+func TestAuthentication(t *testing.T) {
+	t.Setenv("P15_DATABASE_URL", pgtest.Start(t).AdminDSN("postgres"))
+	t.Run("BrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation", testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation)
+	t.Run("SessionProtectionReplacementAndRevocation", testSessionProtectionReplacementAndRevocation)
+	t.Run("SessionExpiryAndCleanup", testSessionExpiryAndCleanup)
+	t.Run("SessionTableRejectsUnrelatedRole", testSessionTableRejectsUnrelatedRole)
+	t.Run("PruneSkipsLockedRowsAndDeletesInBatches", testPruneSkipsLockedRowsAndDeletesInBatches)
+	t.Run("ReadyRequiresEveryBrowserPrivilege", testReadyRequiresEveryBrowserPrivilege)
+	t.Run("RefreshSingleSenderAndLogout", testRefreshSingleSenderAndLogout)
+	t.Run("RefreshConcurrentClaimRace", testRefreshConcurrentClaimRace)
+	t.Run("RefreshBeforeSend", testRefreshBeforeSend)
+	t.Run("RefreshSurvivesCallerCancellationAfterClaim", testRefreshSurvivesCallerCancellationAfterClaim)
+	t.Run("RefreshFallbackRechecksTrust", testRefreshFallbackRechecksTrust)
+	t.Run("RefreshAfterSigningKeyRetirement", testRefreshAfterSigningKeyRetirement)
+	t.Run("RefreshProviderFailures", testRefreshProviderFailures)
+	t.Run("RefreshRejectsChangedGrants", testRefreshRejectsChangedGrants)
+	t.Run("RefreshBeforeSendReturnsInvalidWhenSessionRevoked", testRefreshBeforeSendReturnsInvalidWhenSessionRevoked)
+	t.Run("RefreshLogsUnavailableOnExpiredAccessToken", testRefreshLogsUnavailableOnExpiredAccessToken)
+	t.Run("RefreshLeaseCoversInBudgetExchangeAndFinish", testRefreshLeaseCoversInBudgetExchangeAndFinish)
+	t.Run("CallbackBindsOneAttemptToOneBrowser", testCallbackBindsOneAttemptToOneBrowser)
+	t.Run("NewLoginSupersedesOutstandingBrowserAttempt", testNewLoginSupersedesOutstandingBrowserAttempt)
+	t.Run("NewLoginSupersedesCallbackDuringAccountLookup", testNewLoginSupersedesCallbackDuringAccountLookup)
+	t.Run("ConcurrentCallbacksConsumeCodeOnceAcrossReplicas", testConcurrentCallbacksConsumeCodeOnceAcrossReplicas)
+	t.Run("StaleTabCannotReplaceNewSession", testStaleTabCannotReplaceNewSession)
+	t.Run("SessionRechecksEmployeeMapping", testSessionRechecksEmployeeMapping)
+	t.Run("BrowserWriteRequiresUnambiguousCredentialsOriginAndSessionCSRF", testBrowserWriteRequiresUnambiguousCredentialsOriginAndSessionCSRF)
+	t.Run("CallbackReturns503OnProviderOrAccountLookupOutage", testCallbackReturns503OnProviderOrAccountLookupOutage)
+	t.Run("Browser503ClosesUnreadRequestBodyOverTCP", testBrowser503ClosesUnreadRequestBodyOverTCP)
+	t.Run("BrowserRouteReturnsWithout503OrUnavailableLogOnCanceledContext", testBrowserRouteReturnsWithout503OrUnavailableLogOnCanceledContext)
+	t.Run("StoredSessionsProtectCredentialsAcrossKeyRotation", testStoredSessionsProtectCredentialsAcrossKeyRotation)
+	t.Run("IdleAndAbsoluteExpiryAndSelectiveCleanup", testIdleAndAbsoluteExpiryAndSelectiveCleanup)
+	t.Run("LocalLogoutSurvivesUnavailableProviderAndStoreRecovery", testLocalLogoutSurvivesUnavailableProviderAndStoreRecovery)
+	t.Run("RestoreDiscardsSessionsAndAttemptsButPreservesProductData", testRestoreDiscardsSessionsAndAttemptsButPreservesProductData)
+	t.Run("LoginSucceedsAfterPriorSessionPrunedOrRevoked", testLoginSucceedsAfterPriorSessionPrunedOrRevoked)
+	t.Run("SSOReturnIsBoundAndSingleUseAfterImmediateLocalLogout", testSSOReturnIsBoundAndSingleUseAfterImmediateLocalLogout)
+	t.Run("InvalidBackchannelLogoutCannotChangeASession", testInvalidBackchannelLogoutCannotChangeASession)
+	t.Run("BackchannelRevokesOnlyMatchingSessionsEvenOnRetry", testBackchannelRevokesOnlyMatchingSessionsEvenOnRetry)
+	t.Run("BackchannelWinsAgainstSuccessfulRefreshInFlight", testBackchannelWinsAgainstSuccessfulRefreshInFlight)
+	t.Run("BackchannelRevokesConcurrentSameSIDRelogin", testBackchannelRevokesConcurrentSameSIDRelogin)
+	t.Run("LocalLogoutInvalidatesInFlightBrowserCallback", testLocalLogoutInvalidatesInFlightBrowserCallback)
+	t.Run("ConcurrentLogoutAndCallbackSerializeWithoutDeadlock", testConcurrentLogoutAndCallbackSerializeWithoutDeadlock)
+	t.Run("LocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel", testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel)
+	t.Run("BackchannelBodyTimeoutReturns408", testBackchannelBodyTimeoutReturns408)
+}
+
 func setup(t *testing.T) *fixture {
 	t.Helper()
 	pool := identitytest.Pool(t)
 	identitytest.Apply(t, pool,
-		"../../internal/platform/identity/browser/schema.sql",
-		"../../internal/platform/identity/browser/attempts.sql",
-		"../adoption/testdata/invitations/schema.sql")
+		"internal/platform/identity/browser/schema.sql",
+		"internal/platform/identity/browser/attempts.sql",
+		"examples/browser-confirm/migrations/00001_browser_confirm.sql")
 	idp := identitytest.New(t, "invitations-web", "invitations-api", "invitations.write")
 	f := &fixture{pool: pool, idp: idp, cfg: browser.Config{
 		Origin: origin, ClientID: "invitations-web", Audience: "invitations-api",
@@ -92,7 +138,7 @@ func (f *fixture) replica(t *testing.T) http.Handler {
 		Profile: "local", ListenOn: "127.0.0.1:8080",
 		TimeoutMillis: 2000, MaxBytes: 65536, MaxConcurrent: 8,
 	}
-	server, err := invitations.New(c, f.cfg, f.trust(t), f.pool)
+	server, err := browserconfirm.New(c, f.cfg, f.trust(t), f.pool)
 	if err != nil {
 		t.Fatal(err)
 	}

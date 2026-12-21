@@ -7,7 +7,7 @@ import (
 	"net/netip"
 	"time"
 
-	"example.com/backend/internal/platform/local"
+	"example.com/backend/internal/platform/runtime"
 
 	"github.com/zeromicro/go-zero/zrpc"
 	"google.golang.org/grpc"

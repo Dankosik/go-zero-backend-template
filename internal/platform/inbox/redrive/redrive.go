@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"example.com/backend/internal/platform/event"
-	"example.com/backend/internal/platform/inbox"
+	"example.com/backend/internal/platform/inbox/consume"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"

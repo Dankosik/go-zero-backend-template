@@ -1,6 +1,6 @@
 # Cursor pagination
 
-[Pattern catalog](../README.md) · [Contract ownership](../../../api/README.md) · [Verification plan](../../../tests/README.md)
+[Pattern catalog](../README.md) · [Contract ownership](../../../docs/decisions/004-contracts.md) · [Verification plan](../../../tests/README.md)
 
 Architectural study · 2026-12-16
 

@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/local"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/logx/logtest"

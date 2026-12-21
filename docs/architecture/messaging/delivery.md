@@ -1,6 +1,6 @@
 # Relay, JetStream and Transactional Inbox
 
-[Stage 4 guide](README.md) · [Draft sequence](draft.md) · [Wire format](contracts.md) · [Jobs](jobs.md) · [Recovery](recovery.md)
+[Messaging guide](README.md) · [Draft sequence](draft.md) · [Wire format](contracts.md) · [Jobs](jobs.md) · [Recovery](recovery.md)
 
 ## Publish a retained fact
 
@@ -116,12 +116,12 @@ If A rolls back after the receipt insertion, B can win. Confirm that there is on
 
 ## External effects
 
-A payment can succeed before a local transaction containing a provider call rolls back. The next delivery could charge again. A future [Payments](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/services/payments/README.md) implementation should separate three decisions.
+A payment can succeed before a local transaction containing a provider call rolls back. The next delivery could charge again. A future payment implementation should separate three decisions.
 
 1. Commit Inbox, payment intent, stable provider key and River job together.
 2. Contact the provider outside the database transaction with that key and retain a reconcilable provider reference.
 3. Persist a confirmed terminal result and its follow-up event atomically.
 
-Lost replies leave an uncertain intent. Inquire under the original reference or use the provider's documented safe repetition protocol. If neither is available, hold for investigation. Release only the [matching reservation](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/services/inventory/README.md) after evidence authorizes compensation. A late success and repeated release must be safe.
+Lost replies leave an uncertain intent. Inquire under the original reference or use the provider's documented safe repetition protocol. If neither is available, hold for investigation. Release only the [matching reservation](../../patterns/research/saga-choreography.md#what-makes-a-release-safe) after evidence authorizes compensation. A late success and repeated release must be safe.
 
-[Grab's operational account](https://engineering.grab.com/turbocharging-grabunlimited-with-temporal) illustrates why expiring ownership cannot protect an external effect alone. The [Projection fixture](../../../tests/adoption/testdata/messaging/services/projection/) demonstrates durable continuation. A product using a provider must qualify reconciliation against its actual provider contract. The full [choreography](../../patterns/research/saga-choreography.md) belongs to Stage 5.
+[Grab's operational account](https://engineering.grab.com/turbocharging-grabunlimited-with-temporal) illustrates why expiring ownership cannot protect an external effect alone. The [Projection fixture](../../../examples/messaging/projection/) demonstrates durable continuation. A product using a provider must qualify reconciliation against its actual provider contract. The full [choreography](../../patterns/research/saga-choreography.md) belongs to Stage 5.

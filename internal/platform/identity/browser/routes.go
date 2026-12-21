@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"path"
 
-	"example.com/backend/internal/platform/identity"
+	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/web"
 
 	"github.com/google/uuid"

@@ -1,17 +1,17 @@
 # PostgreSQL ownership and River schema release
 
-[Stage 4 guide](README.md) · [ADR 011](../../decisions/011-postgres.md) · [PostgreSQL procedure](../../../internal/platform/postgres/README.md) · [Release gates](verification.md)
+[Messaging guide](README.md) · [ADR 011](../../decisions/011-postgres.md) · [PostgreSQL procedure](../../../internal/platform/postgres/README.md) · [Release gates](verification.md)
 
 Keep a database per service. The operator owns the database and schemas `app` and `migrations`. A stable migration login owns created objects. Only the approved release executable applies DDL. Keep direct logins, verified targets, a restricted search path and least privilege on new objects. Do not copy application credentials into workers.
 
 ## Resolve the bootstrap conflict
 
-The [technology register](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/technology.md#postgresql-profile) puts matching rivermigrate before application SQL that references River. Running it before Stage 3 history initialization on an empty product is unsafe.
+The [technology register](../../technology.md#postgresql-profile) puts matching rivermigrate before application SQL that references River. Running it before Goose history initialization on an empty product is unsafe.
 
 1. Provision an empty owner database.
 2. Run River migrations in `app`.
 3. Start the existing Goose executable. Neither `migrations.goose_db_version` nor `migrations.release_file` exists, yet `app` is populated.
-4. [The history guard](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/dev/migrate/history.go#L81-L101) returns `migration_history`. A new schema with CREATE rights would also conflict with [the target check](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/internal/platform/postgres/pool.go).
+4. [The history guard](../../../internal/platform/postgres/migrate/history.go) returns `migration_history`. A new schema with CREATE rights would also conflict with [the target check](../../../internal/platform/postgres/pool.go).
 
 Preserve the empty-database guard. Admit the immutable release and initialize the source ledger and initial Goose journal row first. River still precedes every dependent application migration.
 
@@ -19,7 +19,7 @@ Preserve the empty-database guard. Admit the immutable release and initialize th
 flowchart TD
     M[Approved release manifest] --> V[Verify owner, executable and SQL]
     V --> L[Acquire session advisory lock]
-    L --> B[Check or initialize Stage 3 history]
+    L --> B[Check or initialize Goose history]
     B --> R[Apply pinned River versions]
     R --> G[Apply dependent Goose migrations]
     G --> P[Verify histories, objects, grants and verify.sql]
@@ -34,18 +34,18 @@ Serialize releases per database outside the SQL lock as well. Bind the admitted 
 
 ### Admit and resume one release
 
-* **Fresh database.** Commit initial history and the admitted ordered file list together. [The existing prefix check](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/dev/migrate/history.go#L157-L179) rejects a previously initialized ledger with zero admitted files. A crash between separate commits would strand bootstrap. Keep that protection.
-* **Populated Stage 3 database.** Verify its prior ledger and objects first. Check for collisions with River object names, preserve all file hashes and rows, and admit only the additive extension.
+* **Fresh database.** Commit initial history and the admitted ordered file list together. [The existing prefix check](../../../internal/platform/postgres/migrate/history.go) rejects a previously initialized ledger with zero admitted files. A crash between separate commits would strand bootstrap. Keep that protection.
+* **Populated database.** Verify its prior ledger and objects first. Check for collisions with River object names, preserve all file hashes and rows, and admit only the additive extension.
 * **Every run.** Declare the enabled River integration, migration line, pinned module version, ordered migration hashes, target and role set in the reviewed release package. Refuse an unavailable required migrator, unsupported line, downgrade, unapproved content or a non-contiguous history before running dependent SQL. A maximum version alone cannot prove the prefix.
 * **Interrupted release.** After a River version commits but before final verification, reopen under the same approved manifest. Match native history and actual objects to the approved prefix and resume missing versions only. Stop for owner reconciliation on drift. Recheck grants and verify.sql before enabling runtime logins. Use native River history and the existing external approval first. Add another registry only if it would establish a missing fact.
 
 ## First integration experiment
 
-**Local implementation.** [The runner](../../../dev/migrate/main.go) now holds the session lock across admission, native River migrations, sequential Goose UpByOne and final verification. A separate lock connection can disappear while DDL continues. A nested checkout can deadlock on a pool of one. A maximum of one connection alone allows replacement of that physical session after failure.
+**Local implementation.** [The runner](../../../internal/platform/postgres/migrate/) now holds the session lock across admission, native River migrations, sequential Goose UpByOne and final verification. A separate lock connection can disappear while DDL continues. A nested checkout can deadlock on a pool of one. A maximum of one connection alone allows replacement of that physical session after failure.
 
 [NewMigrationPool](../../../internal/platform/postgres/pool.go) accepts one verified session and prevents replacement. [stdlib.OpenDBFromPool](https://github.com/jackc/pgx/blob/v5.13.0/stdlib/sql.go#L246-L255) lets Goose and riverpgxv5 borrow this session sequentially. Goose retains its inner guard. Reentrant [PostgreSQL session locks](https://www.postgresql.org/docs/18/explicit-locking.html#ADVISORY-LOCKS) require matching unlocks. The tool closes the SQL handle before the underlying pool.
 
-Keep the [`GetDBVersion` call](../../../dev/migrate/main.go) before the first `UpByOne`. It rechecks the journal under the session guard after River finishes. Goose 3.30.2 can initialize a missing journal while checking for pending migrations. In a disposable database where the journal was renamed during River setup, the guarded read returned `migration_history`. Removing the read let Goose recreate the journal and apply all three service migrations.
+Keep the [`GetDBVersion` call](../../../internal/platform/postgres/migrate/) before the first `UpByOne`. It rechecks the journal under the session guard after River finishes. Goose 3.30.2 can initialize a missing journal while checking for pending migrations. In a disposable database where the journal was renamed during River setup, the guarded read returned `migration_history`. Removing the read let Goose recreate the journal and apply all three service migrations.
 
 The [disposable rehearsal](../../../tests/messaging/database/migration_test.go) checks the backend PID and lock during DDL. It interrupts bootstrap, admission, versions 4–6 and the interval before dependent Goose SQL. It competes for the same lock, verifies the committed prefix and resumes the same synthetic package. A second scenario adds River to a populated application database. Repeat with the product's actual predecessor before deployment.
 
@@ -61,9 +61,9 @@ If the shared-session mechanism is too complex or fails the experiment, review [
 
 ### Validate the selected roles
 
-The release declares the expected runtime roles for each owner. Check the union of command requirements, with a separate secret for each login. Orders uses `orders_app` and `orders_worker`. Consumer-only Audit can select just `audit_worker` alongside its migrator. Preserve the existing application profile for Stage 3 packages.
+The release declares the expected runtime roles for each owner. Check the union of command requirements, with a separate secret for each login. Orders uses `orders_app` and `orders_worker`. Consumer-only Audit can select just `audit_worker` alongside its migrator. Preserve the existing application profile for application-only packages.
 
-[privateHistory](../../../dev/migrate/history.go) resolves the declared roles, rejects a missing login and checks migration isolation for each. It checks unexpected grants, ownership, memberships and PUBLIC defaults even when `_app` is intentionally absent. Provisioning, the role constructors, manifest admission, smoke setup and verification must agree.
+[privateHistory](../../../internal/platform/postgres/migrate/history.go) resolves the declared roles, rejects a missing login and checks migration isolation for each. It checks unexpected grants, ownership, memberships and PUBLIC defaults even when `_app` is intentionally absent. Provisioning, the role constructors, manifest admission and verification must agree.
 
 | Identity | Positive case | Negative case |
 | --- | --- | --- |
@@ -78,7 +78,7 @@ The release declares the expected runtime roles for each owner. Check the union 
 
 [riverpgxv5 insert SQL](https://github.com/riverqueue/river/blob/v0.51.2/riverdriver/riverpgxv5/internal/dbsqlc/river_job.sql#L278-L337) uses nextval, `ON CONFLICT DO UPDATE SET kind = river_job.kind` and returns the job row. Even a normal insert without configured uniqueness uses this path. [PostgreSQL INSERT privileges](https://www.postgresql.org/docs/18/sql-insert.html) require permissions for read and update expressions.
 
-After schema access is provisioned, the [Orders grant migration](../../../tests/adoption/testdata/messaging/services/orders/migrations/00002_river.sql) allows `river_job_id_seq` usage, INSERT on the required job columns, SELECT, column UPDATE on `kind` and execution of `river_job_state_in_bitmask`. The [role exercise](../../../tests/messaging/database/database_test.go) revokes and restores each required right around real InsertTx calls. Revoking the function breaks conflict index inference on PostgreSQL 18.7. The column grant also lets the application change a pre-existing kind through SQL. If the product cannot trust that authority, qualify further database restrictions or revisit publication storage.
+After schema access is provisioned, the [Orders grant migration](../../../examples/messaging/orders/migrations/00002_river.sql) allows `river_job_id_seq` usage, INSERT on the required job columns, SELECT, column UPDATE on `kind` and execution of `river_job_state_in_bitmask`. The [role exercise](../../../tests/messaging/database/database_test.go) revokes and restores each required right around real InsertTx calls. Revoking the function breaks conflict index inference on PostgreSQL 18.7. The column grant also lets the application change a pre-existing kind through SQL. If the product cannot trust that authority, qualify further database restrictions or revisit publication storage.
 
 [River migration 004](https://github.com/riverqueue/river/blob/v0.51.2/riverdriver/riverpgxv5/migration/main/004_pending_and_more.up.sql#L23-L24) drops the notification trigger and `river_job_notify()`. Do not grant or require that removed function on the final schema. Inspect the routines the pinned version actually uses, including the bitmask function and the client's notification path. Test the real application insertion with and without the candidate column grant. Verify it still cannot delete jobs, rewrite payloads, change job state or maintain queues.
 

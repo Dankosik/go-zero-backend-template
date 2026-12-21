@@ -8,8 +8,8 @@ import (
 	"reflect"
 	"testing"
 
-	"example.com/backend/internal/platform/outbox"
-	"example.com/backend/internal/platform/testkit/retained"
+	"example.com/backend/internal/platform/outbox/record"
+	"example.com/backend/tests/fixtures/retained"
 )
 
 func TestRetainedPublication(t *testing.T) {

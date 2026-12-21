@@ -5,7 +5,7 @@
 With Docker and the pinned NATS tools on PATH, run from the repository root.
 
 ```sh
-GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local go test -mod=readonly -tags=messaging \
+GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local go test -mod=readonly -tags=integration \
   -count=1 -v -run '^TestRetained(Messaging|River)History$' ./tests/compatibility/messaging
 ```
 

@@ -91,7 +91,7 @@ These are separate hypothetical histories. Each needs a different guarantee.
 
 ### When another service owns the price
 
-In the [planned shop](../../../services/README.md), [Catalog](../../../services/catalog/README.md) owns prices and [Orders](../../../services/orders/README.md) owns the saved draft. Consider this hypothetical race on a new submission.
+In the hypothetical shop, Catalog owns prices and [Orders](../../../examples/messaging/orders/README.md) owns the saved draft. Consider this hypothetical race on a new submission.
 
 | Time | Orders | Catalog |
 | --- | --- | --- |

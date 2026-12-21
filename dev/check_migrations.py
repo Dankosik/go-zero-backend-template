@@ -1,0 +1,65 @@
+"""Check Goose sources and lint their Up statements without a database."""
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+
+TRANSACTION = {"BEGIN", "COMMIT_TRANSACTION", "ROLLBACK_TRANSACTION", "PREPARE_TRANSACTION",
+               "SAVEPOINT_CREATE", "ROLLBACK_TO_SAVEPOINT", "RELEASE_SAVEPOINT", "SET_TRANSACTION",
+               "COMMIT_PREPARED", "ROLLBACK_PREPARED"}
+
+
+def lint(path, work):
+    data = path.read_bytes()
+    if subprocess.run([work / "migrate", "--check"], input=data).returncode:
+        raise SystemExit(f"{path}: unsupported migration source")
+    lines = [line.rstrip() for line in data.decode().split("\n")]
+    concurrent = "-- +goose NO TRANSACTION" in lines
+    if "-- +goose Down" in lines:
+        lines = lines[:lines.index("-- +goose Down")]
+    up = "\n".join(lines)
+    sql = work / path.name
+    sql.write_text(up)
+    tree = subprocess.run(["squawk", "--debug", "ast", sql], cwd=work, stdout=subprocess.PIPE)
+    if tree.returncode:
+        raise SystemExit(f"{path}: Squawk could not parse SQL")
+    kinds = [s["type"] for s in json.loads(tree.stdout)["stmts"]]
+    if not kinds or TRANSACTION.intersection(kinds):
+        raise SystemExit(f"{path}: expected SQL with Goose-owned transaction boundaries")
+    if concurrent and kinds != ["CREATE_INDEX"]:
+        raise SystemExit(f"{path}: expected one concurrent index")
+    sql.write_text("SET lock_timeout='1s';\nSET statement_timeout='5s';\n" + up)
+    mode = "--no-assume-in-transaction" if concurrent else "--assume-in-transaction"
+    result = subprocess.run(["squawk", "--pg-version=18", mode, "--reporter", "json", sql],
+                            cwd=work, stdout=subprocess.PIPE)
+    if result.returncode or json.loads(result.stdout):
+        raise SystemExit(f"{path}: Squawk failed\n{result.stdout.decode()}")
+
+
+def main():
+    directories = sorted(Path("examples").rglob("migrations"))
+    if not directories:
+        raise SystemExit("No example migrations found")
+    directories.extend(sorted(Path("tests/fixtures").rglob("migrations")))
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp).resolve()
+        subprocess.run(["go", "build", "-o", work / "migrate", "./examples/invitations/cmd/migrate"],
+                       check=True)
+        for directory in directories:
+            if directory.is_symlink() or not directory.is_dir():
+                raise SystemExit(f"Expected a migration directory: {directory}")
+            previous = 0
+            for path in sorted(directory.iterdir()):
+                match = re.fullmatch(r"([0-9]{5})_[a-z][a-z0-9_]*\.sql", path.name)
+                if not match or int(match[1]) <= previous or not path.is_file() or path.is_symlink():
+                    raise SystemExit(f"Invalid migration name, version or file type: {path}")
+                previous = int(match[1])
+                lint(path, work)
+            if not previous:
+                raise SystemExit(f"No migrations in {directory}")
+
+
+if __name__ == "__main__":
+    main()

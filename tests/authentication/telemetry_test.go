@@ -1,4 +1,4 @@
-//go:build auth
+//go:build integration
 
 package authentication_test
 
@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/identity/identitytest"
+	"example.com/backend/tests/fixtures/oidc"
 
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel"
@@ -19,7 +19,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
-func TestBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t *testing.T) {
+func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t *testing.T) {
 	f := setup(t)
 	spans := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))

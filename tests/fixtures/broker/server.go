@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package broker
 
@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"example.com/backend/internal/platform/jetstream"
-	"example.com/backend/internal/platform/testkit/mtls"
+	"example.com/backend/tests/fixtures/mtls"
 )
 
 const (
@@ -55,7 +55,7 @@ func prepare(t testing.TB, projection bool) *Server {
 	s := &Server{dir: t.TempDir()}
 	for name, version := range map[string]string{"nats-server": "nats-server: v2.15.4", "nats": "v0.5.2"} {
 		if output, err := s.run(t, name, "--version"); err != nil || strings.TrimSpace(string(output)) != version {
-			t.Fatalf("require %s %s on PATH, run bash dev/tools.sh messaging: %v", name, version, err)
+			t.Fatalf("require %s %s on PATH, run just tools: %v", name, version, err)
 		}
 	}
 	_, file, _, _ := runtime.Caller(0)

@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package e2e_test
 
@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/probe"
 	"example.com/backend/tests/fixtures/broker"
+	"example.com/backend/tests/fixtures/probe"
 
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go/jetstream"

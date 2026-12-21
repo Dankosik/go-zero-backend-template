@@ -28,7 +28,7 @@ Start with the call site. What should the service author write to complete a rea
 
 Use the next example to challenge the design. If an agent has to reconstruct the same failure handling from another service, the toolkit may be missing a reusable mechanism. If two callers use the same few Go statements but own different decisions, keep those decisions local.
 
-For example, [Notes](../tests/adoption/testdata/notes/services/notes/cmd/notes/rename.go) and [Orders](../tests/adoption/testdata/messaging/services/orders/internal/repository/draft.go) both use [the PostgreSQL transaction helpers](../internal/platform/postgres/transaction.go). If a timeout hides the outcome of a commit, both need the same classification. A fix to that classification belongs in one place. Notes still decides what constitutes a changed revision. Orders still decides when to record a draft and its publication obligation.
+For example, [Notes](../examples/notes/internal/notes/rename.go) and [Orders](../examples/messaging/orders/internal/repository/draft.go) both use [the PostgreSQL transaction helpers](../internal/platform/postgres/transaction.go). If a timeout hides the outcome of a commit, both need the same classification. A fix to that classification belongs in one place. Notes still decides what constitutes a changed revision. Orders still decides when to record a draft and its publication obligation.
 
 Ask where a correction would have to land. When several callers need the same fix, first look for a native API that handles the case. If it leaves a gap, share that behavior in an internal package. Keep different failure policies visible at the call site.
 
@@ -44,7 +44,7 @@ Share a fix once across the callers in one product. An agent can port the fix to
 
 ## One email, two useful designs
 
-The agent and the product owner choose the architecture. A component should work in a monolith or across services wherever its guarantee makes sense.
+The [mail integration](roadmap.md#p2-deliver-an-email-and-reuse-the-components) is a target. The agent and the product owner choose the architecture. A component should work in a monolith or across services wherever its guarantee makes sense.
 
 **One application.** Save the invitation and a River job in the same PostgreSQL transaction. A worker sends the email after commit. This path needs no broker.
 
@@ -54,7 +54,7 @@ Both use the same mail worker. Prefer self-hostable open source and interoperabl
 
 ## Where the backend ends
 
-This repository supplies server integrations, schemas, required grants, stream definitions, identity settings, buildable images, health checks, dashboards, alert rules and recovery guidance. A separate infrastructure repository owns provisioning, hosting, secrets, certificates, rollout, monitoring services and backups. The frontend consumes the documented API.
+A backend handoff should supply server integrations, schemas, required grants, stream definitions, identity settings, buildable images, health checks, dashboards, alert rules and recovery guidance. A separate infrastructure repository owns provisioning, hosting, secrets, certificates, rollout, monitoring services and backups. The frontend consumes the documented API.
 
 Design the production path first. Local checks exercise that same code with isolated dependencies. A test issuer can help verify sign-in. A real user still needs a working application login. An interactive developer CLI adds nothing to that result.
 

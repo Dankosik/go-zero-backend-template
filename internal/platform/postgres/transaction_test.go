@@ -17,6 +17,25 @@ import (
 
 type unsentCommit struct{ error }
 
+func TestWorkContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		op, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		work, stop := postgres.WorkContext(op, 300*time.Millisecond)
+		defer stop()
+		<-work.Done()
+		end, _ := op.Deadline()
+		if op.Err() != nil || time.Until(end) != 300*time.Millisecond {
+			t.Fatal("work did not leave the requested commit reserve")
+		}
+		short, release := postgres.WorkContext(op, 350*time.Millisecond)
+		defer release()
+		if !errors.Is(short.Err(), context.DeadlineExceeded) {
+			t.Fatal("started more work inside the commit reserve")
+		}
+	})
+}
+
 func (unsentCommit) SafeToRetry() bool { return true }
 
 type transaction struct {

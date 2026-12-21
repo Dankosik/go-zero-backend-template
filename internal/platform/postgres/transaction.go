@@ -22,6 +22,11 @@ type commitError struct {
 func (e commitError) Error() string   { return e.outcome.Error() }
 func (e commitError) Unwrap() []error { return []error{e.outcome, e.cause} }
 
+func WorkContext(op context.Context, commitReserve time.Duration) (context.Context, context.CancelFunc) {
+	deadline, _ := op.Deadline()
+	return context.WithDeadline(op, deadline.Add(-commitReserve))
+}
+
 func Commit(ctx context.Context, tx pgx.Tx) error {
 	if err := ctx.Err(); err != nil {
 		return commitError{ErrCommitAborted, err}

@@ -1,8 +1,8 @@
 # Retained event examples
 
-[drafted.json](drafted.json) is a synthetic first-release history for the [Orders fixture](../../adoption/testdata/messaging/internal/drafted). It was assembled independently of the current writer. Keep the original binary Protobuf in each base64 `Data` field and the multivalue `Header` structure intact. Add a new example when extending the contract.
+[drafted.json](drafted.json) is a synthetic first-release history for the [Orders fixture](../../../examples/messaging/internal/drafted). It was assembled independently of the current writer. Keep the original binary Protobuf in each base64 `Data` field and the multivalue `Header` structure intact. Add a new example when extending the contract.
 
-The fixture targets `ORDERS` on `orders.drafted.v1`. Each message describes a draft with two units of product `c3ea8174-bda8-4d58-a270-8c8fe353628a`, an explicitly present price of zero USD cents, Catalog offer revision 7 and Orders revision 1. The [identity assertions](drafted_test.go) pin the IDs, time spellings, subject, schema, source, type and digest. The [typed assertions](../../adoption/testdata/messaging/internal/drafted/drafted_test.go) check the retained field values and presence.
+The fixture targets `ORDERS` on `orders.drafted.v1`. Each message describes a draft with two units of product `c3ea8174-bda8-4d58-a270-8c8fe353628a`, an explicitly present price of zero USD cents, Catalog offer revision 7 and Orders revision 1. The [identity assertions](drafted_test.go) pin the IDs, time spellings, subject, schema, source, type and digest. The [typed assertions](../../../examples/messaging/integration/drafted/drafted_test.go) check the retained field values and presence.
 
 | Record | Reader outcome |
 | --- | --- |
@@ -17,7 +17,7 @@ The fixture targets `ORDERS` on `orders.drafted.v1`. Each message describes a dr
 Run from the template root with no external services.
 
 ```sh
-go test -count=1 ./internal/platform/event ./tests/compatibility/events ./tests/adoption/testdata/messaging/internal/drafted
+go test -count=1 ./internal/platform/event ./tests/compatibility/events ./examples/messaging/integration/drafted
 ```
 
 These checks cover the local readers and writer. Broker redelivery, SQL persistence and rollback against an actual predecessor require separate evidence.

@@ -39,9 +39,9 @@ The deployment owner rehearses these steps before relying on recovery and after 
 Follow the [Messaging prerequisites](../../tests/messaging.md#reproduce-a-failure) and run from the repository root with Docker available.
 
 ```sh
-bash dev/tools.sh messaging
+just tools
 export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local
-go test -mod=readonly -tags messaging -count=1 -p=1 -v -timeout=10m \
+go test -mod=readonly -tags=integration -count=1 -p=1 -v -timeout=10m \
   ./tests/resilience ./tests/compatibility/messaging
 ```
 

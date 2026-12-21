@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package e2e_test
 
@@ -16,10 +16,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/internal/platform/event"
-	"example.com/backend/internal/platform/inbox"
+	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/jobs/enqueue"
-	"example.com/backend/internal/platform/outbox"
+	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/outbox/relay"
 	"example.com/backend/internal/platform/outbox/repair"
 	"example.com/backend/internal/platform/postgres"
@@ -33,10 +33,10 @@ func (followUp) Kind() string { return "follow_up_v1" }
 
 func TestPublicationDecisions(t *testing.T) {
 	l := &lab{pg: pgtest.Start(t)}
-	schema, err := os.ReadFile("../../internal/platform/outbox/schema.sql")
+	schema, err := os.ReadFile("../../internal/platform/outbox/record/schema.sql")
 	check(t, err)
-	l.pg.Provision(t, shopRoot, "orders", "app,worker")
-	l.pg.Provision(t, shopRoot, "projection", "worker")
+	l.pg.Provision(t, shopRoot+"/orders", "orders", "app,worker")
+	l.pg.Provision(t, shopRoot+"/projection", "projection", "worker")
 
 	for _, tc := range []struct {
 		owner, writer, stream, sender, reader string

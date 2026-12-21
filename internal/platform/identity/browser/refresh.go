@@ -9,7 +9,7 @@ import (
 
 	"golang.org/x/oauth2"
 
-	"example.com/backend/internal/platform/identity"
+	"example.com/backend/internal/platform/identity/bearer"
 )
 
 var errNotSent = errors.New("refresh not sent")

@@ -1,0 +1,20 @@
+syntax = "v1"
+
+info (
+    title: "Browser confirmation"
+    version: "1.0.0"
+)
+
+type ConfirmRequest {
+    Value *int32 `json:"value"`
+}
+
+type ConfirmResponse {
+    AccountID string `json:"accountId"`
+    Value int32 `json:"value"`
+}
+
+service browserconfirm-api {
+    @handler Confirm
+    post /v1/confirm (ConfirmRequest) returns (ConfirmResponse)
+}

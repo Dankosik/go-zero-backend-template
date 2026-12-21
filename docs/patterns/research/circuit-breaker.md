@@ -10,7 +10,7 @@ A circuit breaker remembers outcomes and can refuse a later attempt locally, eve
 
 Suppose a buyer submits an order draft and loses the reply. A matching retry can recover a saved draft without a fresh price. A new draft on the same route needs a current quote from Catalog. Shipment tracking uses Carrier. Both peers share the caller’s finite outbound capacity.
 
-The replay rule comes from the [planned Orders workflow](../../../services/orders/README.md). Carrier, the common pool, the controllers and all interactions below are hypothetical. The diagram shows one caller replica. Each gate owns its recent observations, state and trial allowance. Orders owns the decision to return a saved result, omit optional data or fail the operation.
+The replay rule comes from the [Orders workflow](../../../examples/messaging/orders/README.md). Carrier, the common pool, the controllers and all interactions below are hypothetical. The diagram shows one caller replica. Each gate owns its recent observations, state and trial allowance. Orders owns the decision to return a saved result, omit optional data or fail the operation.
 
 ```text
                          Orders

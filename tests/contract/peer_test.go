@@ -1,5 +1,3 @@
-//go:build foundation
-
 package contract_test
 
 import (
@@ -12,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/gen/ratesv1"
-	"example.com/backend/internal/probe"
+	"example.com/backend/examples/rpc/gen/ratesv1"
+	"example.com/backend/tests/fixtures/probe"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health"

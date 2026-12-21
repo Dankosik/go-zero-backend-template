@@ -1,8 +1,8 @@
 # The first reliable draft
 
-[Stage 4 guide](README.md) · [Event contract](contracts.md) · [Delivery](delivery.md) · [Rehearsal](verification.md)
+[Messaging guide](README.md) · [Event contract](contracts.md) · [Delivery](delivery.md) · [Rehearsal](verification.md)
 
-The [shop's first milestone](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/services/README.md#two-independent-milestones) uses independent processes, an Orders database and an Audit database. A saved draft records an offer snapshot. Only a separate placement decision can start fulfillment. A successful response promises the draft, replayable outcome and one publication obligation. A caller needing proof of audit completion needs a separate result from Audit.
+The [messaging example](../../../examples/messaging/) uses independent processes, an Orders database and an Audit database. A saved draft records an offer snapshot. Only a separate placement decision can start fulfillment. A successful response promises the draft, replayable outcome and one publication obligation. A caller needing proof of audit completion needs a separate result from Audit.
 
 ## End-to-end sequence
 
@@ -98,11 +98,11 @@ Return the original 201, draft ID, versioned response fields and business values
 
 The HTTP promise is semantic equality. Keep the historical representation version with the saved status and fields. [PostgreSQL JSONB](https://www.postgresql.org/docs/18/datatype-json.html) can change formatting and key order. An API promising byte equality would need the original body bytes and relevant response metadata. Event redelivery always preserves the original Protobuf bytes.
 
-See [Orders](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/services/orders/README.md), the [request study](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/patterns/research/request-idempotency.md) and [Amazon's idempotent API experience](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/).
+See [Orders](../../../examples/messaging/orders/README.md), the [request study](../../patterns/research/request-idempotency.md) and [Amazon's idempotent API experience](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/).
 
 ## HTTP outcomes for Orders
 
-Use [web.OutcomeUnknown](../../../internal/platform/web/json.go) when a lost commit response leaves the result uncertain. The [Orders handler](../../../tests/adoption/testdata/messaging/services/orders/internal/handler/draft.go) owns the other distinctions below. Notes keeps its own response mapping.
+Use [web.OutcomeUnknown](../../../internal/platform/web/json.go) when a lost commit response leaves the result uncertain. The [Orders handler](../../../examples/messaging/orders/internal/handler/draft.go) owns the other distinctions below. Notes keeps its own response mapping.
 
 | Evidence | HTTP and problem code | Caller action |
 | --- | --- | --- |
@@ -171,9 +171,9 @@ sequenceDiagram
     B-->>U: Bounded 503
 ```
 
-Perform the first lookup locally before any volatile dependency or new-work quota. On a miss, check Catalog outside the transaction only if time remains to persist and reply. If it fails, one more local lookup within budget may find a concurrent winner. Keep a mixed replay/write route reachable during a peer outage. Reserve capacity by bounding concurrent Catalog calls and avoid a route-wide dependency breaker. [The existing peer client](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/internal/platform/peer/client.go) already dials nonblocking, disables client retries and reserves caller time. [Quotes readiness](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/services/quotes/internal/svc/servicecontext.go) requires its peer. Copying that readiness into Orders would remove usable replicas.
+Perform the first lookup locally before any volatile dependency or new-work quota. On a miss, check Catalog outside the transaction only if time remains to persist and reply. If it fails, one more local lookup within budget may find a concurrent winner. Keep a mixed replay/write route reachable during a peer outage. Reserve capacity by bounding concurrent Catalog calls and avoid a route-wide dependency breaker. [The existing peer client](../../../internal/platform/peer/client.go) already dials nonblocking, disables client retries and reserves caller time. [Quotes readiness](../../../examples/rpc/quotes/internal/svc/servicecontext.go) requires its peer. Copying that readiness into Orders would remove usable replicas.
 
-If Catalog returns price 100 at revision 7, changes to 110 at revision 8 and Orders commits 100, the draft preserves the checked snapshot. Placement may require a new check. A current-at-commit price requires a Catalog promise such as a binding quote with validity terms or participation by that authority. A local revision cannot validate a remote price. See [optimistic locking](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/patterns/research/optimistic-locking.md#when-another-service-owns-the-price).
+If Catalog returns price 100 at revision 7, changes to 110 at revision 8 and Orders commits 100, the draft preserves the checked snapshot. Placement may require a new check. A current-at-commit price requires a Catalog promise such as a binding quote with validity terms or participation by that authority. A local revision cannot validate a remote price. See [optimistic locking](../../patterns/research/optimistic-locking.md#when-another-service-owns-the-price).
 
 ## Winning transaction
 
@@ -185,7 +185,7 @@ If Catalog returns price 100 at revision 7, changes to 110 at revision 8 and Ord
 | Other `app.river_*` objects | River maintenance, queues and leadership |
 | Recovery decisions | Operation identity, reason, authority, actor and outcome |
 
-A job ID can help diagnosis. Keep the event binding readable after normal job cleanup. Avoid a long-lived foreign key that blocks cleanup. The outline below follows the [Orders transaction](../../../tests/adoption/testdata/messaging/services/orders/internal/repository/draft.go) and omits Go syntax and return plumbing.
+A job ID can help diagnosis. Keep the event binding readable after normal job cleanup. Avoid a long-lived foreign key that blocks cleanup. The outline below follows the [Orders transaction](../../../examples/messaging/orders/internal/repository/draft.go) and omits Go syntax and return plumbing.
 
 ```text
 begin Read Committed on one native pgx.Tx

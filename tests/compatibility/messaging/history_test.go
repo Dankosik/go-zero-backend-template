@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package messaging_test
 
@@ -12,17 +12,19 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	orders "example.com/backend/examples/messaging/orders/integration"
+	"example.com/backend/examples/messaging/projection"
 	"example.com/backend/internal/platform/event"
-	"example.com/backend/internal/platform/inbox"
+	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/inbox/redrive"
+	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/postgres"
-	orders "example.com/backend/tests/adoption/testdata/messaging/services/orders/rehearsal"
-	"example.com/backend/tests/adoption/testdata/messaging/services/projection"
+	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
 const (
-	shop     = "../../adoption/testdata/messaging"
+	shop     = "../../../examples/messaging"
 	logical  = "projection.orders"
 	oldEvent = "019b9523-d718-7871-9e50-8abedb47bcb7"
 )
@@ -36,7 +38,7 @@ func read(t *testing.T, path string) []byte {
 
 func expand(t *testing.T, c *pgtest.Cluster) {
 	t.Helper()
-	out, err := c.Migration(t, shop, "projection").CombinedOutput()
+	out, err := c.Migration(t, shop+"/projection", "projection").CombinedOutput()
 	if err != nil || string(out) != "applied=1\n" {
 		t.Fatalf("expand projection: %v %s", err, out)
 	}
@@ -48,14 +50,17 @@ func expand(t *testing.T, c *pgtest.Cluster) {
 func previousHistory(t *testing.T, c *pgtest.Cluster, store orders.Store) {
 	t.Helper()
 	root := t.TempDir()
-	const path = "/services/projection"
-	check(t, os.CopyFS(root+path+"/migrations", os.DirFS(shop+path+"/migrations")))
-	check(t, os.WriteFile(root+path+"/postgres.json", read(t, shop+path+"/postgres.json"), 0600))
-	check(t, os.Remove(root+path+"/migrations/00004_redrive.sql"))
-	c.Provision(t, root, "projection", "worker")
+	check(t, os.CopyFS(root+"/migrations", os.DirFS(shop+"/projection/migrations")))
+	check(t, os.Remove(root+"/migrations/00004_redrive.sql"))
+	c.Prepare(t, "projection", "worker")
+	_, err := migrate.Run(t.Context(), migrate.Options{
+		Owner: "projection", Roles: []string{"worker"}, River: jobsmigrate.River{},
+		Dir: root + "/migrations", Config: c.Config("projection_migrator"),
+	})
+	check(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	_, err := store.Pool.Exec(ctx, string(read(t, "testdata/previous.sql")), pgx.QueryExecModeSimpleProtocol,
+	_, err = store.Pool.Exec(ctx, string(read(t, "testdata/previous.sql")), pgx.QueryExecModeSimpleProtocol,
 		string(read(t, "../jobs/publish_event_v1.json")), string(read(t, "../jobs/order_draft_expiry_v1.json")))
 	check(t, err)
 

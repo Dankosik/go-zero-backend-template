@@ -1,5 +1,3 @@
-//go:build foundation
-
 package contract_test
 
 import (
@@ -29,7 +27,11 @@ const (
 func build(t *testing.T, name string) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), name)
-	cmd := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "./services/"+name+"/cmd/"+name)
+	root := "./examples/rpc/"
+	if name == "standalone" {
+		root = "./examples/"
+	}
+	cmd := exec.CommandContext(t.Context(), "go", "build", "-o", bin, root+name+"/cmd/"+name)
 	cmd.Dir = "../.."
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build %s: %v\n%s", name, err, output)

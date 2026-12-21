@@ -1,0 +1,45 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+
+	"example.com/backend/examples/rpc/gen/ratesv1"
+	"example.com/backend/examples/rpc/rates/internal/config"
+	"example.com/backend/examples/rpc/rates/internal/server"
+	"example.com/backend/examples/rpc/rates/internal/svc"
+	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/runtime"
+
+	"google.golang.org/grpc"
+)
+
+func main() {
+	file := flag.String("f", "examples/rpc/rates/etc/rates.yaml", "service configuration")
+	flag.Parse()
+	if err := run(*file); err != nil {
+		fmt.Fprintln(os.Stderr, "rates failed to start or close, check configuration and local ports")
+		os.Exit(1)
+	}
+}
+
+func run(file string) error {
+	var c config.Config
+	if err := local.Load(file, &c); err != nil {
+		return err
+	}
+
+	ctx := svc.NewServiceContext(c)
+
+	s, err := peer.NewServer("rates", c.Config, func(g *grpc.Server) {
+		ratesv1.RegisterRatesServiceServer(g, server.NewRatesServiceServer(ctx))
+	})
+	if err != nil {
+		return err
+	}
+	defer s.Stop()
+	s.Start()
+
+	return nil
+}

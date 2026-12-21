@@ -4,7 +4,7 @@
 
 ## Backend checks
 
-From the exact clean commit, use the [repository checks](README.md#developer-and-release-checks) for the affected commands. Keep source and base revisions, tested tree, platform, run, attempt and tool versions with the reports. Review the selected commands and tests in `out/reports/`. For a built image inspect its identity, provenance, scans and smoke results in `out/reports/images/SERVICE/COMMAND/`. Include the actual migration package, roles and verified schema for a database owner. Check notices and exercise [source retrieval](../docs/operations/release.md#retrieve-corresponding-source) for each distributed executable.
+From the exact clean commit, use the [repository checks](README.md) for the affected commands. Keep source and base revisions, tested tree, platform, run, attempt and tool versions with the reports. Review selected commands and results. For a built image inspect its identity, provenance, scans and smoke results. Include the actual migration package, roles and verified schema for a database owner. Check notices and exercise [source retrieval](../docs/operations/release.md#retrieve-corresponding-source) for each distributed executable.
 
 Inspect the [retained readers](compatibility/messaging/README.md) and [local recovery controls](../docs/operations/restore.md#check-the-local-recovery-path) separately. Preserve the original event, job, receipt and recovery formats for as long as a product can retry, replay or restore them. Prove the actual predecessor can run against the expanded schema before promising rollback. Stop incompatible readers before the first incompatible write. After that cutoff, suspend affected writes and repair forward.
 
@@ -14,14 +14,14 @@ Inspect the [retained readers](compatibility/messaging/README.md) and [local rec
 | --- | --- | --- |
 | 1. Preserve obligations | `TestBrokerlessExpiryRecovery`, `TestExhaustedPublicationRepair`, `TestMessagingPressure` | Demonstrate retention across cleanup, including cancelled, exhausted and completed repair sources. Approve measured storage, WAL, replay and disposition bounds. |
 | 2. Maintenance leadership | `TestWorkerRecovery`, `TestRetainedMessagingHistory`, `TestRetainedRiverHistory`, `TestBrokerlessExpiryRecovery/partial_registry` | Exercise every eligible old and new leader with retained kinds, dead claims and the deployed rescue and retention settings. |
-| 3. Separate roles | `TestWorkerRoles`, `TestRiverMigration`, `TestRiverPrivileges`, manifest and smoke role | Recheck actual effective permissions and denied operations after upgrade. Rotate credentials and test new sessions with the approved trust chain. |
+| 3. Separate roles | `TestWorkerRoles`, `TestRiverMigration`, `TestRiverPrivileges`, migration and runtime logins | Recheck actual effective permissions and denied operations after upgrade. Rotate credentials and test new sessions with the approved trust chain. |
 | 4. Replication and quarantine | `TestInboxCommitSignals`, `TestReconcileLostFinalDelivery`, `TestReconcileUnverifiedHistory`, `TestRedriveInterruption` on disposable infrastructure | [Qualify replication and restore](../docs/operations/restore.md#qualify-the-deployment) with independent disks, lost ACKs, lost advisories, restarted recovery and measured capture time before expiry. |
 | 5. River distribution | Per-executable dependencies, notices and corresponding source instructions | Distribution reviewer checks recipient access, modifications, notices, transitive components and separate servers. Record the decision. |
-| 6. Failure matrix | [Named inventory](../dev/policy/messaging-tests.txt), actual test, compatibility, smoke and retention results | Close each applicable row below at the promised scope. Retain restore observations, the actual predecessor, trust and approval material. |
+| 6. Failure matrix | [Local exercises](messaging.md), actual test, compatibility, smoke and retention results | Close each applicable row below at the promised scope. Retain restore observations, the actual predecessor, trust and approval material. |
 
 ## Minimum failure matrix
 
-These are open evidence requests for the [repository matrix](README.md#minimum-failure-matrix). An owner can mark a row inapplicable only for a product that omits that promise. Record the scope and reason.
+These are open evidence requests for the [repository matrix](README.md). An owner can mark a row inapplicable only for a product that omits that promise. Record the scope and reason.
 
 | Intervention | Evidence to attach or repeat |
 | --- | --- |

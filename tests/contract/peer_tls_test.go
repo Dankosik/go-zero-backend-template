@@ -1,5 +1,3 @@
-//go:build foundation
-
 package contract_test
 
 import (
@@ -17,11 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/gen/ratesv1"
-	"example.com/backend/internal/platform/local"
+	"example.com/backend/examples/rpc/gen/ratesv1"
 	"example.com/backend/internal/platform/peer"
-	"example.com/backend/internal/platform/testkit/mtls"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
+	"example.com/backend/tests/fixtures/mtls"
 
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
@@ -135,6 +133,7 @@ func TestProtectedPeer(t *testing.T) {
 		serveProtectedRates(t, c, os.Getenv("TEST_RATES_DIR"))
 		return
 	}
+	t.Parallel()
 
 	dir := t.TempDir()
 	if err := mtls.Write(dir, "quotes.test", marker+".test", "*.test"); err != nil {

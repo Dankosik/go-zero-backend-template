@@ -10,7 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	js "github.com/nats-io/nats.go/jetstream"
 
-	"example.com/backend/internal/platform/inbox"
+	"example.com/backend/internal/platform/inbox/consume"
 )
 
 type coverage struct {

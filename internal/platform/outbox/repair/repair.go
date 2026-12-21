@@ -14,7 +14,7 @@ import (
 	"github.com/riverqueue/river/rivertype"
 
 	"example.com/backend/internal/platform/event"
-	"example.com/backend/internal/platform/outbox"
+	"example.com/backend/internal/platform/outbox/record"
 )
 
 var (

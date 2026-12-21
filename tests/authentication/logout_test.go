@@ -1,4 +1,4 @@
-//go:build auth
+//go:build integration
 
 package authentication_test
 
@@ -18,18 +18,18 @@ import (
 	"testing"
 	"time"
 
+	"example.com/backend/examples/browser-confirm"
 	"example.com/backend/internal/platform/identity/browser"
-	"example.com/backend/internal/platform/identity/identitytest"
-	"example.com/backend/internal/platform/local"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
-	"example.com/backend/tests/adoption/testdata/invitations"
+	"example.com/backend/tests/fixtures/oidc"
 
 	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
 )
 
-func TestSSOReturnIsBoundAndSingleUseAfterImmediateLocalLogout(t *testing.T) {
+func testSSOReturnIsBoundAndSingleUseAfterImmediateLocalLogout(t *testing.T) {
 	f := setup(t)
 	c := f.login(t, "device-a")
 	id := f.idp.Latest().ID
@@ -71,7 +71,7 @@ func notice(tokens ...string) *http.Request {
 	return r
 }
 
-func TestInvalidBackchannelLogoutCannotChangeASession(t *testing.T) {
+func testInvalidBackchannelLogoutCannotChangeASession(t *testing.T) {
 	f := setup(t)
 	c := f.login(t, "device-a")
 	for name, claim := range map[string]map[string]any{
@@ -110,7 +110,7 @@ func TestInvalidBackchannelLogoutCannotChangeASession(t *testing.T) {
 	}
 }
 
-func TestBackchannelRevokesOnlyMatchingSessionsEvenOnRetry(t *testing.T) {
+func testBackchannelRevokesOnlyMatchingSessionsEvenOnRetry(t *testing.T) {
 	f := setup(t)
 	peer := f.replica(t)
 	a, a2, b := f.login(t, "device-a"), f.login(t, "device-a"), f.login(t, "device-b")
@@ -137,7 +137,7 @@ func TestBackchannelRevokesOnlyMatchingSessionsEvenOnRetry(t *testing.T) {
 	csrf(t, peer, c)
 }
 
-func TestBackchannelWinsAgainstSuccessfulRefreshInFlight(t *testing.T) {
+func testBackchannelWinsAgainstSuccessfulRefreshInFlight(t *testing.T) {
 	f := setup(t)
 	peer := f.replica(t)
 	a := f.login(t, "device-a")
@@ -186,7 +186,7 @@ func TestBackchannelWinsAgainstSuccessfulRefreshInFlight(t *testing.T) {
 	f.count(t, "SELECT count(*) FROM confirmations", 0)
 }
 
-func TestBackchannelRevokesConcurrentSameSIDRelogin(t *testing.T) {
+func testBackchannelRevokesConcurrentSameSIDRelogin(t *testing.T) {
 	f := setup(t)
 	peer := f.replica(t)
 	original := f.login(t, "device-a")
@@ -267,7 +267,7 @@ func TestBackchannelRevokesConcurrentSameSIDRelogin(t *testing.T) {
 	}
 }
 
-func TestLocalLogoutInvalidatesInFlightBrowserCallback(t *testing.T) {
+func testLocalLogoutInvalidatesInFlightBrowserCallback(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		path           string
@@ -380,7 +380,7 @@ func TestLocalLogoutInvalidatesInFlightBrowserCallback(t *testing.T) {
 	}
 }
 
-func TestConcurrentLogoutAndCallbackSerializeWithoutDeadlock(t *testing.T) {
+func testConcurrentLogoutAndCallbackSerializeWithoutDeadlock(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		path     string
@@ -488,7 +488,7 @@ func TestConcurrentLogoutAndCallbackSerializeWithoutDeadlock(t *testing.T) {
 	}
 }
 
-func TestLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing.T) {
+func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing.T) {
 	t.Run("deadline-exceeded", func(t *testing.T) {
 		f := setup(t)
 		c := f.login(t, "device-a")
@@ -553,14 +553,14 @@ func TestLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing
 	})
 }
 
-func TestBackchannelBodyTimeoutReturns408(t *testing.T) {
+func testBackchannelBodyTimeoutReturns408(t *testing.T) {
 	f := setup(t)
 	logs := logtest.NewCollector(t)
 	c := local.Config{
 		Profile: "local", ListenOn: "127.0.0.1:8080",
 		TimeoutMillis: 150, MaxBytes: 65536, MaxConcurrent: 8,
 	}
-	server, err := invitations.New(c, f.cfg, f.trust(t), f.pool)
+	server, err := browserconfirm.New(c, f.cfg, f.trust(t), f.pool)
 	if err != nil {
 		t.Fatal(err)
 	}

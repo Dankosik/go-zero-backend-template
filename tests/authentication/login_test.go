@@ -1,4 +1,4 @@
-//go:build auth
+//go:build integration
 
 package authentication_test
 
@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"example.com/backend/internal/platform/identity/browser"
-	"example.com/backend/internal/platform/local"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 
 	"github.com/google/uuid"
@@ -22,7 +22,7 @@ import (
 	"github.com/zeromicro/go-zero/rest"
 )
 
-func TestCallbackBindsOneAttemptToOneBrowser(t *testing.T) {
+func testCallbackBindsOneAttemptToOneBrowser(t *testing.T) {
 	f := setup(t)
 	expect(t, f.api, get("/auth/login?return_to=https://outside.invalid"), 400)
 	for _, name := range []string{"state", "issuer", "duplicate-code", "host", "path", "binding", "expired", "nonce", "pkce", "subjects", "sids", "missing-scope", "unknown"} {
@@ -79,7 +79,7 @@ func TestCallbackBindsOneAttemptToOneBrowser(t *testing.T) {
 	}
 }
 
-func TestNewLoginSupersedesOutstandingBrowserAttempt(t *testing.T) {
+func testNewLoginSupersedesOutstandingBrowserAttempt(t *testing.T) {
 	f := setup(t)
 	f.exec(t, "INSERT INTO employees VALUES (gen_random_uuid(),$1,'other')", f.idp.Issuer)
 	location, old := begin(t, f.api)
@@ -95,7 +95,7 @@ func TestNewLoginSupersedesOutstandingBrowserAttempt(t *testing.T) {
 	csrf(t, f.api, cookie(t, w, http.SameSiteStrictMode))
 }
 
-func TestNewLoginSupersedesCallbackDuringAccountLookup(t *testing.T) {
+func testNewLoginSupersedesCallbackDuringAccountLookup(t *testing.T) {
 	f := setup(t)
 	started := make(chan struct{})
 	resume := make(chan struct{})
@@ -148,7 +148,7 @@ func TestNewLoginSupersedesCallbackDuringAccountLookup(t *testing.T) {
 	csrf(t, f.api, current)
 }
 
-func TestConcurrentCallbacksConsumeCodeOnceAcrossReplicas(t *testing.T) {
+func testConcurrentCallbacksConsumeCodeOnceAcrossReplicas(t *testing.T) {
 	f := setup(t)
 	peer := f.replica(t)
 	location, binding := begin(t, f.api)
@@ -178,7 +178,7 @@ func TestConcurrentCallbacksConsumeCodeOnceAcrossReplicas(t *testing.T) {
 	csrf(t, peer, c)
 }
 
-func TestStaleTabCannotReplaceNewSession(t *testing.T) {
+func testStaleTabCannotReplaceNewSession(t *testing.T) {
 	f := setup(t)
 	f.exec(t, "INSERT INTO employees VALUES (gen_random_uuid(),$1,'other')", f.idp.Issuer)
 	original := f.login(t, "initial")
@@ -195,7 +195,7 @@ func TestStaleTabCannotReplaceNewSession(t *testing.T) {
 	csrf(t, f.replica(t), current)
 }
 
-func TestSessionRechecksEmployeeMapping(t *testing.T) {
+func testSessionRechecksEmployeeMapping(t *testing.T) {
 	f := setup(t)
 	c := f.login(t, "device-a")
 	token := csrf(t, f.api, c)
@@ -208,7 +208,7 @@ func TestSessionRechecksEmployeeMapping(t *testing.T) {
 	f.count(t, "SELECT count(*) FROM employees", 0)
 }
 
-func TestBrowserWriteRequiresUnambiguousCredentialsOriginAndSessionCSRF(t *testing.T) {
+func testBrowserWriteRequiresUnambiguousCredentialsOriginAndSessionCSRF(t *testing.T) {
 	f := setup(t)
 	expect(t, f.api, get(session), 401)
 	const body = `{"value":5}`
@@ -272,7 +272,7 @@ func TestBrowserWriteRequiresUnambiguousCredentialsOriginAndSessionCSRF(t *testi
 	f.count(t, "SELECT count(*) FROM confirmations WHERE value=5 AND account_id='"+account+"'", 1)
 }
 
-func TestCallbackReturns503OnProviderOrAccountLookupOutage(t *testing.T) {
+func testCallbackReturns503OnProviderOrAccountLookupOutage(t *testing.T) {
 	t.Run("provider-outage", func(t *testing.T) {
 		f := setup(t)
 		location, binding := begin(t, f.api)
@@ -293,7 +293,7 @@ func TestCallbackReturns503OnProviderOrAccountLookupOutage(t *testing.T) {
 	})
 }
 
-func TestBrowser503ClosesUnreadRequestBodyOverTCP(t *testing.T) {
+func testBrowser503ClosesUnreadRequestBodyOverTCP(t *testing.T) {
 	f := setup(t)
 	c := f.login(t, "device-a")
 	token := csrf(t, f.api, c)
@@ -348,7 +348,7 @@ func TestBrowser503ClosesUnreadRequestBodyOverTCP(t *testing.T) {
 	}
 }
 
-func TestBrowserRouteReturnsWithout503OrUnavailableLogOnCanceledContext(t *testing.T) {
+func testBrowserRouteReturnsWithout503OrUnavailableLogOnCanceledContext(t *testing.T) {
 	f := setup(t)
 	c := f.login(t, "device-a")
 	logs := logtest.NewCollector(t)

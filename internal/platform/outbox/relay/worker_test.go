@@ -16,7 +16,7 @@ import (
 	"example.com/backend/internal/platform/event"
 	broker "example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs"
-	"example.com/backend/internal/platform/outbox"
+	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/outbox/relay"
 )
 

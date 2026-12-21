@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package e2e_test
 
@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"example.com/backend/internal/probe"
 	"example.com/backend/tests/fixtures/broker"
+	"example.com/backend/tests/fixtures/probe"
 
 	"github.com/jackc/pgx/v5"
 )

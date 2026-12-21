@@ -1,0 +1,87 @@
+//go:build integration
+
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"time"
+
+	"example.com/backend/examples/rpc/catalog"
+	"example.com/backend/examples/rpc/gen/catalogv1"
+	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/runtime"
+
+	"github.com/zeromicro/go-zero/core/conf"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+type counted struct {
+	catalog.Service
+	calls *os.File
+	hold  string
+}
+
+func (c counted) GetOffer(ctx context.Context, req *catalogv1.GetOfferRequest) (*catalogv1.GetOfferResponse, error) {
+	if c.calls != nil {
+		if _, err := c.calls.WriteString("lookup\n"); err != nil {
+			return nil, status.Error(codes.Unavailable, "counter unavailable")
+		}
+	}
+	for c.hold != "" {
+		if _, err := os.Stat(c.hold); os.IsNotExist(err) {
+			break
+		} else if err != nil {
+			return nil, status.Error(codes.Unavailable, "hold unavailable")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	return c.Service.GetOffer(ctx, req)
+}
+
+func main() {
+	file := flag.String("f", "", "service configuration")
+	flag.Parse()
+	if err := run(*file); err != nil {
+		fmt.Fprintln(os.Stderr, "catalog startup or shutdown failed")
+		os.Exit(1)
+	}
+}
+
+func run(file string) error {
+	c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8090", TimeoutMillis: 500, MaxConcurrent: 32, MaxBytes: 4096}
+	if file != "" {
+		if err := conf.Load(file, &c); err != nil {
+			return err
+		}
+	}
+	if addr := os.Getenv("CATALOG_ADDR"); addr != "" {
+		c.ListenOn = addr
+	}
+	server := counted{Service: catalog.Service{AmountMinor: 100}, hold: os.Getenv("CATALOG_HOLD")}
+	if path := os.Getenv("CATALOG_CALLS"); path != "" {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = f.Close() }()
+		server.calls = f
+	}
+	s, err := peer.NewServer("catalog", c, func(g *grpc.Server) {
+		catalogv1.RegisterCatalogServiceServer(g, &server)
+	})
+	if err != nil {
+		return err
+	}
+	defer s.Stop()
+	s.Start()
+	return nil
+}

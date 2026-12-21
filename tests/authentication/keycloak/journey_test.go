@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/identity"
+	"example.com/backend/examples/browser-confirm"
+	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
-	"example.com/backend/internal/platform/identity/identitytest"
-	"example.com/backend/internal/platform/local"
-	"example.com/backend/tests/adoption/testdata/invitations"
+	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/tests/fixtures/oidc"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -49,7 +49,7 @@ func mount(t *testing.T, k *realm, db *pgxpool.Pool, key []byte) replica {
 		ActiveKey: "current", Keys: map[string][]byte{"current": key}, IdleTTL: time.Minute, AbsoluteTTL: 5 * time.Minute,
 		AttemptTTL: time.Minute, RefreshBefore: before, RefreshTimeout: 1800 * time.Millisecond}
 	c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 32, MaxBytes: 4096}
-	server, err := invitations.New(c, cfg, trust, pool)
+	server, err := browserconfirm.New(c, cfg, trust, pool)
 	check(t, err)
 	router, err := rest.NewServerless(server.Routes)
 	check(t, err)
@@ -82,7 +82,8 @@ func TestKeycloak(t *testing.T) {
 		t.Fatal("set P15_DATABASE_URL for a disposable database")
 	}
 	pool := identitytest.Pool(t)
-	identitytest.Apply(t, pool, "../../../internal/platform/identity/browser/schema.sql", "../../../internal/platform/identity/browser/attempts.sql", "../../adoption/testdata/invitations/schema.sql")
+	const sql = "internal/platform/identity/browser/"
+	identitytest.Apply(t, pool, sql+"schema.sql", sql+"attempts.sql", "examples/browser-confirm/migrations/00001_browser_confirm.sql")
 	mux := http.NewServeMux()
 	k := start(t, mux)
 	subject := k.provision(t)

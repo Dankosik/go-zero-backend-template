@@ -1,0 +1,214 @@
+//go:build integration
+
+package adoption_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"example.com/backend/tests/fixtures/probe"
+)
+
+const pgImage = probe.PostgresImage
+
+type lab struct {
+	root, checkout, scratch, arch, network, pg, runtime, app, config string
+}
+
+type composition struct {
+	Postgres bool
+	Cache    bool
+}
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func read(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(name)
+	check(t, err)
+	return b
+}
+
+func write(t *testing.T, name string, b []byte) {
+	t.Helper()
+	check(t, os.MkdirAll(filepath.Dir(name), 0755))
+	check(t, os.WriteFile(name, b, 0644))
+}
+
+func run(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), args[0], args[1:]...)
+	cmd.Dir = dir
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("%s %s: %v\n%s", args[0], args[1], err, stderr.Bytes())
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func docker(t *testing.T, args ...string) string {
+	t.Helper()
+	return run(t, "", append([]string{"docker"}, args...)...)
+}
+
+func (l *lab) secrets(t *testing.T, owner string, c composition) {
+	t.Helper()
+	var servers []string
+	if owner == "notes" {
+		servers = append(servers, "valkey")
+	}
+	if c.Postgres {
+		servers = append(servers, "postgres")
+		for _, who := range []string{"postgres", owner + "_app", owner + "_migrator", "neighbor_app", "neighbor_migrator"} {
+			password := probe.Password()
+			write(t, l.scratch+"/probe/"+who, password)
+			switch who {
+			case owner + "_app", owner + "_migrator", "postgres":
+				write(t, l.scratch+"/"+who+"/password", password)
+			}
+		}
+	}
+	crt := probe.IssueTLS(t, l.scratch, servers...)
+	write(t, l.scratch+"/probe/ca.crt", crt)
+	write(t, l.scratch+"/"+owner+"_app/ca.crt", crt)
+	if c.Postgres {
+		write(t, l.scratch+"/"+owner+"_migrator/ca.crt", crt)
+	}
+	write(t, l.scratch+"/probe/other.crt", probe.IssueTLS(t, l.scratch))
+}
+
+func bind(src, dst string) string {
+	return "type=bind,src=" + src + ",dst=" + dst + ",readonly"
+}
+
+var idPattern = regexp.MustCompile("^[a-f0-9]{64}$")
+
+func (l *lab) start(t *testing.T, uid, entry string, options []string, image string, args ...string) string {
+	t.Helper()
+	id := l.create(t, uid, entry, options, image, args...)
+	docker(t, "start", id)
+	return id
+}
+
+func (l *lab) create(t *testing.T, uid, entry string, options []string, image string, args ...string) string {
+	t.Helper()
+	network := "none"
+	if l.network != "" {
+		network = "container:" + l.network
+	}
+	create := []string{"create", "--network", network, "--user", uid, "--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only", "--entrypoint", entry}
+	create = append(create, options...)
+	create = append(create, image)
+	id := docker(t, append(create, args...)...)
+	if !idPattern.MatchString(id) {
+		t.Fatal("missing container id")
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if err := exec.CommandContext(ctx, "docker", "rm", "-fv", id).Run(); err != nil {
+			t.Errorf("remove owned container %s: %v", id, err)
+		}
+	})
+	var state struct {
+		Config     struct{ User string }
+		HostConfig struct {
+			NetworkMode                                 string
+			PortBindings                                map[string]any
+			PublishAllPorts, Privileged, ReadonlyRootfs bool
+		}
+		Mounts []struct {
+			Type, Source, Destination string
+			RW                        bool
+		}
+	}
+	check(t, json.Unmarshal([]byte(docker(t, "inspect", "--format", "{{json .}}", id)), &state))
+	hc := state.HostConfig
+	if hc.NetworkMode != network || len(hc.PortBindings) > 0 || hc.PublishAllPorts || hc.Privileged || !hc.ReadonlyRootfs || state.Config.User != uid {
+		t.Fatal("unexpected data namespace or privileges")
+	}
+	for _, m := range state.Mounts {
+		if entry == "/case" && m.Type == "bind" && m.Destination == "/grant" && m.Source == l.scratch+"/notes_app/access" && m.RW {
+			continue
+		}
+		if m.Type == "volume" && image == pgImage && m.Destination == "/var/lib/postgresql" {
+			continue
+		}
+		if m.Type != "bind" || m.RW || !strings.HasPrefix(m.Source, l.scratch+"/") && !strings.HasPrefix(m.Source, l.checkout+"/") {
+			t.Fatalf("unexpected mount at %s", m.Destination)
+		}
+	}
+	return id
+}
+
+func waitOutput(ctx context.Context, id string) (string, []byte, error) {
+	status, err := exec.CommandContext(ctx, "docker", "wait", id).Output()
+	if err != nil {
+		return "", nil, fmt.Errorf("docker wait: %w", err)
+	}
+	logs, err := exec.CommandContext(ctx, "docker", "logs", id).CombinedOutput()
+	if err != nil {
+		return "", nil, fmt.Errorf("docker logs: %w", err)
+	}
+	if bytes.Contains(logs, []byte(probe.Marker)) {
+		return "", nil, errors.New("sensitive marker in process output")
+	}
+	return strings.TrimSpace(string(status)), logs, nil
+}
+
+func expectExit(t *testing.T, id string, code int) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	status, out, err := waitOutput(ctx, id)
+	check(t, err)
+	if status != fmt.Sprint(code) {
+		info := "unspecified"
+		if token := strings.TrimSpace(string(out)); migrationOutcome.MatchString(token) {
+			info = token
+		}
+		t.Fatalf("expected exit %d, got %s (%s)", code, status, info)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func (l *lab) psql(t *testing.T, database, sql string, opts ...string) string {
+	t.Helper()
+	return probe.PSQL(t, l.pg, database, sql, opts...)
+}
+
+func (l *lab) startPostgres(t *testing.T, owner string) {
+	t.Helper()
+	write(t, l.scratch+"/postgres/pg_hba.conf", []byte(probe.HostAuthentication))
+	l.network = l.start(t, "65532:65532", "sleep", nil, pgImage, "infinity")
+	l.pg = l.start(t, "999:999", "bash", []string{"--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777", "--tmpfs", "/var/run/postgresql:rw,noexec,nosuid,uid=999,gid=999,mode=0700",
+		"--mount", bind(l.scratch+"/postgres", "/server"), "-e", "POSTGRES_PASSWORD_FILE=/server/password"}, pgImage,
+		"-euc", probe.PostgresStartup)
+	probe.WaitPostgres(t, l.pg)
+	sql := string(read(t, l.checkout+"/deploy/postgres.sql"))
+	for _, owner := range []string{owner, "neighbor"} {
+		l.psql(t, "postgres", sql, "-v", "owner="+owner)
+		for _, role := range []string{owner + "_app", owner + "_migrator"} {
+			password := read(t, l.scratch+"/probe/"+role)
+			l.psql(t, "postgres", fmt.Sprintf("ALTER ROLE %s PASSWORD '%s';", role, password))
+		}
+	}
+	l.psql(t, "postgres", "GRANT CONNECT ON DATABASE neighbor TO neighbor_app;")
+}

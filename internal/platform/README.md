@@ -1,35 +1,29 @@
 # Capability catalog
 
-[Architecture](../../docs/architecture/README.md) · [Pattern priorities](../../docs/patterns/README.md) · [Command inventory](../../dev/README.md)
+[Action and test index](../../README.md#create-a-product) · [Copy guide](../../docs/development/README.md) · [Architecture](../../docs/architecture/README.md)
 
-A capability is a selectable unit of behavior. It may be a framework configuration, a small Go package or a worked example. These names describe planned responsibilities. They do not imply that a package already exists or that each row needs a separate library.
+Choose the smallest set of packages that serves the operation. The application opens and closes its resources. A module dependency alone implies no running infrastructure.
 
-| Capability | Delivers | The service decides |
+| Reuse | The package supplies | The product decides |
 | --- | --- | --- |
-| [Service runtime](../../docs/decisions/foundation.md) | [Typed settings](local/), [endpoint checks](endpoint/), [HTTP admission and TLS](web/) and optional [unary RPC](peer/) | Exposure, caller verification, allowed peers, minimum ready operation and resource lifetimes |
-| [Service clients](../../tests/adoption/testdata/messaging/clients/README.md) | [Named unary connections, caller reserve](peer/client.go) and [workload trust](peer/tls.go) | Expected peer names, response validation, required answers, readiness and connection teardown |
-| [postgres](postgres/README.md) | Verified pgx pool, [bounded acquisition](postgres/README.md#use-an-application-login), rollback, commit classification and migration conventions | Schema, queries, time budgets, lock policy and atomic boundary |
-| [redis](redis/README.md) | go-redis client, local Valkey, connection limits, key isolation and diagnostics | Whether to use the store and which operations tolerate retries |
-| [cache](cache/README.md) | Cache-aside, sample-age checks, expiry and bounded fallback | Freshness, keys, invalidation and authoritative reads |
-| [jetstream](jetstream/README.md) | NATS connections, stored publication, durable subscriptions and recovery signals | Subjects, consumers, ordering requirements and retention objectives |
-| [event](event/README.md) | Binary CloudEvents mapping, retained header evidence and attempt correlation | Typed payload, producer and subject ownership, schema and revision semantics |
-| [outbox](outbox/README.md) | Durable publication intent in a PostgreSQL transaction, relay and redrive | Which state transition creates an event and its immutable contents |
-| [inbox](inbox/README.md) | Deduplication of local effects, commit and acknowledgement sequence | Consumer identity and the mutation to apply |
-| [idempotency](idempotency/README.md) | Replay records, conflict handling and uncertain outcome recovery | Key scope, semantic equality, lifetime and terminal outcomes |
-| [jobs](jobs/README.md) | River job execution, delayed work, retries and recovery | Work type, deadlines, external effects and safe repetition |
-| [identity](identity/README.md) | Verified principals and service identity | Authorization for the requested resource and action |
-| [observability](observability/README.md) | Trace propagation, approved fields and common dashboards | Business events, service objectives and business metrics |
-| [testkit](testkit/README.md) | Reusable contract checks and disposable resource setup | Business assertions and expected failure side effects |
+| [runtime](runtime/) (Go package `local`), [endpoint](endpoint/) and [web](web/) | Typed configuration, address validation, HTTP admission, TLS and shutdown | Listener exposure, startup budget, operations and readiness |
+| [recovery](recovery/) | Configuration and cancellation for one-shot commands | Who may run a repair and how to verify the result |
+| [peer](peer/) | Unary connections, deadline reserve and workload trust | Allowed peers, required answers, response checks and lifecycle |
+| [Bearer](identity/bearer/) and [browser](identity/browser/) | Token verification and optional OIDC sessions | Enrollment, account mapping, resource permissions and revocation |
+| [postgres](postgres/README.md) and [migrate](postgres/migrate/) | Verified pgx pool, bounded acquisition, transaction outcomes and a separate migration runner | Queries, time budgets, atomic boundary, SQL history and grants |
+| [idempotency](idempotency/README.md) | Receipt lookup and election of a single writer | Key scope, semantic equality, retention and current access to a saved decision |
+| [redis](redis/README.md) | go-redis client and connection limits | [Display freshness](../../examples/notes/internal/notes/display.go), keys, invalidation and fallback |
+| [jobs](jobs/README.md) | [Transactional enqueue](jobs/enqueue/), [River migrations](jobs/migrate/), workers and recovery | Job kinds, deadlines, external effects and safe retries |
+| [event](event/README.md) and [jetstream](jetstream/README.md) | Binary CloudEvents mapping, connection, publication and durable subscription | Payloads, subjects, producers, ordering and retention |
+| [outbox](outbox/README.md) | [Record](outbox/record/) publication intent in PostgreSQL and [relay](outbox/relay/) it separately | Which transition creates an event, its immutable contents and allowed destination |
+| [inbox](inbox/README.md) | [Consume](inbox/consume/) with local deduplication and acknowledgement after commit | Consumer identity, local mutation, required follow-up and handling conflicts |
 
 ## Composition rules
 
-Start with [one operation](../../docs/development/README.md#take-the-http-operation). Import the packages it uses and supply the matching settings in the application. The command that owns a database pool calls the [PostgreSQL constructor](postgres/pool.go). The [inventory check](../../dev/repo/data.go) compares each command's transitive imports with its mounted configuration. A transitive Go module dependency alone selects no resources.
+* A stateless HTTP operation needs no store. A client calling a peer needs no local RPC server.
+* Reuse the pool for a given database, process, role and purpose. Keep migration, application and worker credentials separate.
+* An optional cache must leave authoritative writes independent of cache availability.
+* A local job needs PostgreSQL and River. Add a relay and broker when another service must receive a durable event. The API can commit a publication obligation during a broker outage.
+* An Inbox consumer needs its own database and subscription. Add an Outbox there only for required follow-up events.
 
-* A stateless HTTP service can run with only its framework and configuration. An RPC client does not imply a local RPC server.
-* Cache-aside selects the `redis` client capability. The client alone implies no cache policy. An optional cache must not become a required write dependency.
-* Durable jobs select PostgreSQL and River. A periodic poll can use a simple bounded loop.
-* The reference Outbox selects PostgreSQL, River and a relay with JetStream access. The API process can commit intent while the broker is offline.
-* The reference Inbox selects a durable JetStream subscription and the consuming service's PostgreSQL database. Select Outbox as well only for durable follow-up events.
-* A process gets one pool per database, one lifecycle owner for each connection and one telemetry pipeline. A module requesting an existing resource reuses it.
-
-Every module definition should document its selected dependencies, generated files, required settings, owned data, health policy, shutdown sequence, failure tests and removal path. A change to a default must explain how deployed projects receive it.
+Keep [test fixtures](../../tests/fixtures/) outside portable packages, including their tests. See [source ownership](../../docs/decisions/003-distribution.md) for porting changes between independent products.

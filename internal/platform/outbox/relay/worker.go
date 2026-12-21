@@ -12,7 +12,7 @@ import (
 	"example.com/backend/internal/platform/event"
 	broker "example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs"
-	"example.com/backend/internal/platform/outbox"
+	"example.com/backend/internal/platform/outbox/record"
 )
 
 var errConfiguration = errors.New("publication_worker_incomplete")

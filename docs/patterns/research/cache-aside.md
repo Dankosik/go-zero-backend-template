@@ -1,6 +1,6 @@
 # Cache-aside under invalidation races and cache loss
 
-[Pattern catalog](../README.md) · [Cache policy](../../../internal/platform/cache/README.md) · [Catalog service](../../../services/catalog/README.md)
+[Pattern catalog](../README.md) · [Cache policy](../cache-aside.md)
 
 **Architectural study · 16 December 2026**
 

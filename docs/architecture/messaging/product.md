@@ -1,6 +1,6 @@
 # Product integration and file ownership
 
-[Stage 4 guide](README.md) · [Capability catalog](../../../internal/platform/README.md) · [Source adoption](../../development/README.md#use-a-pattern-in-a-product) · [Local checks](../../../tests/messaging.md)
+[Messaging guide](README.md) · [Capability catalog](../../../internal/platform/README.md) · [Source adoption](../../development/README.md#use-a-pattern-in-a-product) · [Local checks](../../../tests/messaging.md)
 
 ## Choose only the required processes
 
@@ -17,20 +17,20 @@ Start with the business obligation. Pick the implementation and failure test tha
 
 ## Developer walkthrough
 
-For a task that must run after a restart, start with [draft expiry](../../../tests/adoption/testdata/messaging/services/orders/internal/expiryworker/README.md). Persist the deadline and enqueue on the same transaction. Stop the worker, let the deadline pass and verify one effect after restart with the broker absent. The worker must check the current revision and deadline before applying the effect.
+For a task that must run after a restart, start with [draft expiry](../../../examples/messaging/orders/internal/expiryworker/README.md). Persist the deadline and enqueue on the same transaction. Stop the worker, let the deadline pass and verify one effect after restart with the broker absent. The worker must check the current revision and deadline before applying the effect.
 
 For a separate subscriber, follow the [process rehearsal](../../../tests/e2e/README.md).
 
-1. [Orders](../../../tests/adoption/testdata/messaging/services/orders/README.md) defines request equality, authorization, event identity, payload and saved result. Save the decision and enqueue together. Force an enqueue failure and check that neither survives. With the broker stopped and capacity available, accept the request and retry with the same key.
+1. [Orders](../../../examples/messaging/orders/README.md) defines request equality, authorization, event identity, payload and saved result. Save the decision and enqueue together. Force an enqueue failure and check that neither survives. With the broker stopped and capacity available, accept the request and retry with the same key.
 2. Run the publication worker independently. Check the original destination and binding before publishing. Interrupt the relay after broker acceptance. On retry compare identity and bytes, then check completion in the producer's database.
-3. [Audit](../../../tests/adoption/testdata/messaging/services/audit/README.md) commits its receipt and local effect together before acknowledging. Restart after commit and before acknowledgement. Verify redelivery against one stored effect. A conflicting duplicate requires investigation.
+3. [Audit](../../../examples/messaging/audit/README.md) commits its receipt and local effect together before acknowledging. Restart after commit and before acknowledgement. Verify redelivery against one stored effect. A conflicting duplicate requires investigation.
 4. Keep recovery available if normal consumption stops. Check the [reconciliation result](../../../internal/platform/inbox/reconcile/README.md#read-the-result) and verify the subscriber's own records.
 
 Take just the transaction, configuration, SQL and tests that the product needs. Define product contracts and review generated bindings. Leave test identities, process barriers, broker credentials and shop data in the fixture.
 
 ## Check the command boundary
 
-Separate producer wiring from relay startup. Importing a relay package in the producer can bring NATS into that binary even if the worker is disabled in configuration. Check the actual per-command packages with `go list -deps`, mounted settings, credentials and observed effect. Inspect repository command IDs with `just list-targets --json`.
+Separate producer wiring from relay startup. Importing a relay package in the producer can bring NATS into that binary even if the worker is disabled in configuration. Check the actual per-command packages with `go list -deps`, mounted settings, credentials and observed effect.
 
 | Target | Boundary |
 | --- | --- |
@@ -48,7 +48,7 @@ The product owns its copy. Port a [focused change and its regression test](../..
 
 For example, to add local jobs to an existing application database, [add the missing worker login](../../../internal/platform/postgres/README.md#select-and-add-a-worker), keep the application login, and append the required migrations. Install the matching River schema before SQL that uses its objects. Verify role grants, an existing row and the committed migration history. Run the [database checks](../../../tests/messaging/database/) on disposable data.
 
-Register each executable queue and every retained kind needed for maintenance in ordinary worker code. Deploy compatible readers to every eligible leader before admitting a new kind. During rollback, keep readers able to resolve previously accepted work. See the [mixed worker recovery test](../../../tests/adoption/worker_recovery_test.go).
+Register each executable queue and every retained kind needed for maintenance in ordinary worker code. Deploy compatible readers to every eligible leader before admitting a new kind. During rollback, keep readers able to resolve previously accepted work. See the [mixed worker recovery test](../../../examples/messaging/integration/worker_recovery_test.go).
 
 ## Retire a process
 

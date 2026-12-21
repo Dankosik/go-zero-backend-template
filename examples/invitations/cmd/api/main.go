@@ -1,0 +1,28 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"time"
+
+	"example.com/backend/examples/invitations/internal/app"
+	"example.com/backend/internal/platform/runtime"
+)
+
+func main() {
+	if err := start(); err != nil {
+		phase, cause := app.Failure(err)
+		fmt.Fprintf(os.Stderr, "invitations phase=%s outcome=failed cause=%s\n", phase, cause)
+		os.Exit(1)
+	}
+}
+
+func start() error {
+	startup, cancel := local.Startup(3 * time.Second)
+	defer cancel()
+	c, err := app.LoadConfig(os.Args[1:])
+	if err != nil {
+		return err
+	}
+	return app.Run(startup, c, nil)
+}

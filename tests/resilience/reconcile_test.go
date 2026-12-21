@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package resilience_test
 
@@ -19,12 +19,12 @@ import (
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
 
+	"example.com/backend/examples/messaging/audit/integration"
 	"example.com/backend/internal/platform/event"
-	"example.com/backend/internal/platform/inbox"
+	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/inbox/reconcile"
 	"example.com/backend/internal/platform/inbox/redrive"
 	"example.com/backend/internal/platform/jetstream"
-	"example.com/backend/tests/adoption/testdata/messaging/services/audit/rehearsal"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
 )
@@ -48,7 +48,7 @@ func requireHistory(t *testing.T, err error) {
 func newHistory(t *testing.T) history {
 	t.Helper()
 	owner := pgtest.Start(t)
-	owner.Provision(t, "../adoption/testdata/messaging", "audit", "worker")
+	owner.Provision(t, "../../examples/messaging/audit", "audit", "worker")
 	pool, err := pgxpool.New(t.Context(), owner.DSN("audit_worker"))
 	requireHistory(t, err)
 	t.Cleanup(pool.Close)
@@ -81,7 +81,7 @@ func (h history) command(t *testing.T) func(...string) reconcile.Report {
 	})
 	requireHistory(t, err)
 	requireHistory(t, os.WriteFile(config, cfg, 0600))
-	build := exec.CommandContext(h.ctx, "go", "build", "-o", path, "../adoption/testdata/messaging/services/audit/cmd/audit-reconcile")
+	build := exec.CommandContext(h.ctx, "go", "build", "-o", path, "../../examples/messaging/audit/cmd/audit-reconcile")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build audit-reconcile: %v %s", err, out)
 	}

@@ -1,31 +1,22 @@
 # Verification plan
 
-[Service scenarios](../services/README.md) · [CI design](../.github/workflows/README.md) · [Operations](../docs/operations/README.md)
+[Examples](../examples/README.md) · [CI](../.github/workflows/README.md) · [Local setup](../docs/development/README.md#set-up-the-tools)
 
-A guarantee needs a failure that would expose a bad implementation and a positive control that still works. Verify persisted state and what the next caller observes. A successful status alone cannot prove reliable delivery.
-
-Run [the implemented local checks](foundation.md) for the go-zero slice. The full matrix below also describes future durable services.
+Check what the caller sees and what survives the failure. Pair each failure case with a successful control. A response alone cannot establish that a database committed or a subscriber applied the effect.
 
 ## Test ownership
 
-[Authorization](authorization.md) exercises the mounted Invitations contract, concurrent revocation, lost replies and access to a saved decision. It also covers method grants over mTLS and the standalone Booking example.
+| Run from the repository root | Scope |
+| --- | --- |
+| `just test` | Untagged race tests including package tests, [HTTP and unary process contracts](foundation.md). No Docker or external service. |
+| `just test-integration` | Adds the `integration` tag for disposable PostgreSQL, Valkey and NATS, [data](data.md), [authorization](authorization.md), [messaging](messaging.md) and [independent adoption](adoption/invitations_adoption_test.go). Requires Docker. |
+| `just test-keycloak` | Opt into the `keycloak` tag for [Keycloak and Chrome](authentication/keycloak/README.md), including real provider login, logout and rotation. |
 
-The [Messaging checks](messaging.md) exercise [acceptance boundaries](../docs/architecture/messaging/ownership.md) from request to delivery and repair. Check the [qualification record](../docs/architecture/messaging/qualification.md) for measured coverage before drawing release conclusions.
+The [test runner](../dev/check_no_skip.py) rejects skipped tests, unfinished results and runs with no passing test. A package that has no test files cannot supply a pass. A focused `go test` is useful for iteration. Record the package, tags, name filter and any unverified modes.
 
-The [data checks](data.md) run outside ordinary unit tests. They exercise explicit example processes on an isolated loopback network. Missing Docker, omitted required tests and skipped cases fail the full repository check.
+Keep portable checks beside their implementation. Put example-specific database, issuer and failure exercises in the example's `integration/` directory. Only test harnesses use [shared fixtures](fixtures/). The [authentication tests](authentication/) cover Bearer access and browser sessions. [Contract](contract/), [integration](integration/), [end-to-end](e2e/), [resilience](resilience/) and [compatibility](compatibility/) checks cross package or process boundaries. See [Messaging qualification](../docs/architecture/messaging/qualification.md) for release limits.
 
-The [authentication tests](authentication/) exercise Bearer profiles, mounted browser sessions, concurrent refresh, logout and redaction against a disposable TLS provider and PostgreSQL (`-tags=auth` with `P15_DATABASE_URL`), while plain `just test` runs the database-free Bearer and unit suites with zero skips. Opt-in [Keycloak and Chrome](authentication/keycloak/README.md) tests (`-tags=keycloak`) exercise real provider login, SSO, back-channel logout and live key rotation, and [Booking](adoption/testdata/booking/README.md) exercises independent module adoption.
-
-| Location | Scope | Example |
-| --- | --- | --- |
-| Beside the Go package | Business rules, adapters, deterministic clocks, concurrency and leak checks | A changed price prevents a new write. A saved draft replays independently. |
-| `tests/contract` | Mounted HTTP, loopback RPC and event compatibility | Authorization precedence, malformed input, cancellation, limits and stable problem codes. |
-| `tests/integration` | Actual database, broker and cache behavior | Simultaneous inserts, non-owner role denial, cache timeout and broker confirmation. |
-| `tests/e2e` | Interactions between independent images | A confirmed order produces one durable notification request. |
-| `tests/resilience` | Fault injection and recovery | Stop a process after commit but before ACK. Restart and inspect the ledger. [Slow one workload and measure timely replies for its neighbor](../docs/patterns/research/bulkhead.md#what-would-demonstrate-isolation). |
-| `tests/compatibility` | Wire contracts, retained readers and verification controls | Decode stored jobs and events. Reject incompatible source contracts and altered image inputs. |
-
-Use [testkit](../internal/platform/testkit/README.md) for shared fixtures and assertions. Keep each service's decisive invariants with that service. Per-package unit tests must run without Docker. Name filters, skipped dependencies and build tags must be visible in results.
+The matrix below includes design targets for future capabilities and checks that need a deployment. See the [roadmap](../docs/roadmap.md#current-state) for implementation status.
 
 ## Minimum failure matrix
 
@@ -54,6 +45,6 @@ Use [testkit](../internal/platform/testkit/README.md) for shared fixtures and as
 
 ## Developer and release checks
 
-`just test` runs ordinary Go tests. `just check` adds generation, static checks and builds. `just foundation` also checks instrumented tests and required process cases. [Repository acceptance](repository.md) covers the selected checks, the full run and image probes.
+`just check` adds generation, static checks and builds to the untagged suite. Run the integration suite against prebuilt binaries. Run `bash dev/smoke_image.sh` separately to test the [Dockerfile](../build/Dockerfile). The [backend handoff](../docs/operations/release.md) belongs to the adopting product.
 
 Repeat the [source adoption example](../docs/development/README.md#use-a-pattern-in-a-product) in a new module. Run it independently and change one operation. Confirm the original test rejects the wrong result. Review later fixes against the product’s own rules, privileges and migration history.

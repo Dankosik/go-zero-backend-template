@@ -1,4 +1,4 @@
-//go:build messaging
+//go:build integration
 
 package jobs_test
 
@@ -14,7 +14,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
 	"example.com/backend/internal/platform/jobs/enqueue"
-	"example.com/backend/internal/platform/outbox"
+	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
@@ -41,7 +41,7 @@ func TestRecordRetainedPublication(t *testing.T) {
 	msg, err := want.Message()
 	check(err)
 	c := pgtest.Start(t)
-	c.Provision(t, "../../adoption/testdata/messaging", "orders", "app,worker")
+	c.Provision(t, "../../../examples/messaging/orders", "orders", "app,worker")
 	ctx := t.Context()
 	app, err := pgx.Connect(ctx, c.DSN("orders_app"))
 	check(err)

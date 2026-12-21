@@ -1,29 +1,75 @@
 package peer
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
+	"math/big"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/local"
-	"example.com/backend/internal/platform/testkit/mtls"
+	"example.com/backend/internal/platform/runtime"
 
 	"google.golang.org/grpc"
 )
 
-func TestTLSRequiresTrustBeforeStartup(t *testing.T) {
+func certificates(t *testing.T, now time.Time) string {
+	t.Helper()
 	dir := t.TempDir()
-	if err := mtls.Write(dir, "quotes.test", "legacy"); err != nil {
-		t.Fatal(err)
+	write := func(name, kind string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
+	var ca *x509.Certificate
+	var signer ed25519.PrivateKey
+	for i, name := range []string{"ca", "server", "quotes.test", "legacy"} {
+		pub, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert := &x509.Certificate{
+			SerialNumber: big.NewInt(int64(i) + 1), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		}
+		switch name {
+		case "ca":
+			cert.IsCA, cert.BasicConstraintsValid, cert.KeyUsage = true, true, x509.KeyUsageCertSign
+			ca, signer = cert, key
+		case "server":
+			cert.DNSNames, cert.ExtKeyUsage = []string{"server.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+		default:
+			cert.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+			if name != "legacy" {
+				cert.DNSNames = []string{name}
+			}
+		}
+		raw, err := x509.CreateCertificate(rand.Reader, cert, ca, pub, signer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(name+".pem", "CERTIFICATE", raw)
+		if name != "ca" {
+			der, err := x509.MarshalPKCS8PrivateKey(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(name+".key", "PRIVATE KEY", der)
+		}
+	}
+	return dir
+}
+
+func TestTLSRequiresTrustBeforeStartup(t *testing.T) {
+	dir := certificates(t, time.Now())
 	c := local.Server{ListenOn: "[::]:8443", TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 2, ShutdownWaitMillis: 4000}
 	p := local.Peer{Target: "rates.test:8444", TimeoutMillis: 250}
 	for _, offset := range []time.Duration{-2 * time.Hour, 2 * time.Hour} {
-		expired := t.TempDir()
-		if err := mtls.WriteServer(expired, "server.test", time.Now().Add(offset), "quotes.test"); err != nil {
-			t.Fatal(err)
-		}
+		expired := certificates(t, time.Now().Add(offset))
 		trust := TLS{CAFile: expired + "/ca.pem", CertFile: dir + "/quotes.test.pem", KeyFile: dir + "/quotes.test.key"}
 		if conn, err := ConnectTLS(c, p, trust, "server.test"); err == nil || conn != nil {
 			if conn != nil {
@@ -62,8 +108,13 @@ func TestTLSRequiresTrustBeforeStartup(t *testing.T) {
 			}
 		}
 		wrongUsage := "server"
+		usage := x509.ExtKeyUsageClientAuth
 		if role == "server" {
 			wrongUsage = "quotes.test"
+			usage = x509.ExtKeyUsageServerAuth
+		}
+		if _, err := files(role).credentials("peer.test", usage); err != nil {
+			t.Fatalf("valid %s credentials rejected: %v", role, err)
 		}
 		for _, invalid := range []struct {
 			name string
