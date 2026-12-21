@@ -446,9 +446,11 @@ def verify_inputs(folder, files, *, full):
 def verify_checks(checks, cases, module, files, inputs, *, root=ROOT):
     identity = ("tested", "tree", "base", "run_id", "attempt")
     phases = ["plain", "source", "contracts", "data", "messaging", "security", "images"]
-    suites = {"ordinary", "race", "contract", "data", "messaging"}
+    suites = {"ordinary", "race", "probe", "contract", "data", "messaging"}
     ordinary = verify.required_tests(module)
-    for suite, expected in (("ordinary", ordinary), ("race", ordinary), ("contract", verify.contract_tests(module))):
+    _, probes = verify.probe_suite(module)
+    for suite, expected in (("ordinary", ordinary), ("race", ordinary), ("probe", probes),
+                            ("contract", verify.contract_tests(module))):
         require(all((suite, package, name) in cases for package, name in expected),
                 f"incomplete named {suite} checks")
     for suite in ("data", "messaging"):

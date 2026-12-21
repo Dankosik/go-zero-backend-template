@@ -261,6 +261,11 @@ def contract_tests(root):
     return {(root + "/tests/contract", name) for name in names}
 
 
+def probe_suite(root):
+    names = ("TestSendRequest", "TestSendThroughRecovery", "TestSendCancellation", "TestLocalOperationDuringPeerOutage")
+    return ["-tags", "smoke", "./internal/probe"], {(root + "/internal/probe", name) for name in names}
+
+
 def service_tests():
     policy = json.loads(Path("dev/policy/service-tests.json").read_bytes())
     require(policy and any(policy.values()), "Missing service test policy")
@@ -304,7 +309,7 @@ def required_tests(root, packages=("./...",)):
 def messaging_tests(shard=None):
     names = Path("dev/policy/messaging-tests.txt").read_text().splitlines()
     require(names and len(names) == len(set(names)) and all(
-        re.fullmatch(r"(?:tests|internal|dev)(?:/[\w-]+)+ Test\w+(?:/[\w.-]+)*", line)
+        re.fullmatch(r"(?:tests|internal|dev)(?:/[\w-]+)+ Test\w+(?:/[\w.()-]+)*", line)
         for line in names), "Invalid messaging test policy")
     if not shard:
         return names
@@ -342,7 +347,7 @@ def record_tests(stage, shard=None):
     if stage == "plain":
         suites = {"ordinary": (["./..."], required)}
     else:
-        suites = {"race": (["-race", "./..."], required)}
+        suites = {"race": (["-race", "./..."], required), "probe": probe_suite(root)}
         contracts = (["-tags", "foundation", "./tests/contract"], contract_tests(root))
         if stage == "source":
             suites["process"] = contracts

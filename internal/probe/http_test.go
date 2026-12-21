@@ -130,7 +130,7 @@ func TestLocalOperationDuringPeerOutage(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer "+Marker || r.Header.Get("Cookie") != "session="+Marker {
 			t.Error("missing smoke markers")
 		}
-		if (r.URL.Path == "/v1/double" && r.Method != http.MethodPost) || (r.URL.Path != "/v1/double" && r.Method != http.MethodGet) {
+		if (r.URL.Path == "/operation" && r.Method != http.MethodPost) || (r.URL.Path != "/operation" && r.Method != http.MethodGet) {
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 		}
 		switch r.URL.Path {

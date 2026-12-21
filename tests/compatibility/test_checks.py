@@ -77,10 +77,11 @@ class MessagingChecks(unittest.TestCase):
         producer = runpy.run_path(str(VERIFY))
         module = "example.org/fixture"
         required = producer["required_tests"](module)
+        _, probes = producer["probe_suite"](module)
         contract = producer["contract_tests"](module)
         package = module + "/tests/integration"
         for suite, cases in (("ordinary", required), ("race", required), ("contract", contract),
-                             ("data", {(package, "TestOther")})):
+                             ("probe", probes), ("data", {(package, "TestOther")})):
             checks["suites"][suite] = dict(packages=sorted({pkg for pkg, _ in cases}))
             checks["tests"].extend(dict(suite=suite, name=name, package=pkg, status="pass")
                                    for pkg, name in sorted(cases))
@@ -94,6 +95,7 @@ class MessagingChecks(unittest.TestCase):
 
         verify(checks)
         for suite, name in (("ordinary", "TestHTTPOperation"), ("race", "TestOneShotWorkerCase"),
+                            ("probe", "TestLocalOperationDuringPeerOutage"),
                             ("contract", "TestFoundation/quotes/services/peerLost")):
             kept = [case for case in checks["tests"] if (case["suite"], case["name"]) != (suite, name)]
             self.assertEqual(len(kept), len(checks["tests"]) - 1)

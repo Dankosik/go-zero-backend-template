@@ -21,7 +21,9 @@ svc=services/standalone
 mkdir -p "$product/api/http" "$product/internal/platform" "$product/$svc/internal/handler"
 cp LICENSE "$product/"
 cp api/http/standalone.api "$product/api/http/"
-cp -R internal/platform/local internal/platform/web "$product/internal/platform/"
+mkdir -p "$product/internal/platform/local"
+cp internal/platform/local/*.go "$product/internal/platform/local/"
+cp -R internal/platform/web "$product/internal/platform/"
 cp -R "$svc/cmd" "$svc/etc" "$product/$svc/"
 cp -R "$svc/internal/config" "$svc/internal/logic" "$svc/internal/svc" "$product/$svc/internal/"
 cp "$svc/internal/handler/doublehandler.go" "$svc/internal/handler/operation_test.go" "$product/$svc/internal/handler/"
@@ -87,22 +89,7 @@ Bring the relevant regression case into the product first. For example, an older
 
 Exercise the running product with `Content-Type: application/json; charset=utf-8; charset=utf-8` and valid JSON. Expect 415. Recheck the product rule and review the diff. This correction touches only the decoder and its test. Preserve product settings, credentials policy and applied SQL. For a stateful change also verify existing rows and the next caller's result in an isolated database. The product owner reviews and releases the change. See [source ownership](../decisions/003-distribution.md) and [backend handoff](../decisions/007-release.md).
 
-### Example with one HTTP operation
-
-Take the [Standalone command](../../services/standalone/cmd/standalone/main.go), its service `internal` directory and local YAML, the [HTTP contract](../../api/http/standalone.api), the [web package](../../internal/platform/web) and [local server settings](../../internal/platform/local/config.go) with their tests. Keep the license. The separate `local/recovery` package is for one-shot operations. Use a new module path, update application imports and regenerate the contract bindings with the pinned goctl in a temporary directory with the same module layout. Bring back only `handler/routes.go` and `types/types.go`. Preserve the application handler and logic.
-
-For goctl 1.11.0, give the temporary module its own workspace. From the temporary directory containing the product's `go.mod` and the copied contract, run the following in a subshell.
-
-```sh
-(
-  export GOWORK="$PWD/go.work"
-  go work init .
-  mkdir -p services/standalone
-  goctl api go --api api/http/standalone.api --dir services/standalone
-)
-```
-
-Run `go mod tidy` and `go test -count=1 ./...` with workspace discovery disabled in the product. Change the multiplier to three and confirm [TestHTTPOperation](../../services/standalone/internal/handler/operation_test.go) reports 15 where it expected 10. Update the assertion for the new rule. Start the command with the product's own listener and confirm a duplicate `value` returns 400. To port a routing fix, run `TestAllowUsesCleanedPathAndAllRegisteredMethods` before and after the change in `internal/platform/web`. Check the operation again.
+The separate `local/recovery` package is for one-shot operations. Leave it out of an HTTP-only copy. When porting a routing change, use `TestAllowUsesCleanedPathAndAllRegisteredMethods` in the web package and repeat the mounted operation test.
 
 ## Work in this checkout
 

@@ -598,6 +598,7 @@ def select_runtime_images(targets, requested):
 
 def run_docker(plan, scratch):
     ENV["REPO_SCRATCH"] = str(scratch)
+    verify.suite("probe", *verify.probe_suite(verify.output("go", "list", "-m")))
     if os.uname().sysname == "Linux" and os.uname().machine == "x86_64":
         ENV["DOCKER_CONFIG"] = str(scratch / "docker")
         run_cmd("bash", "dev/tools.sh", "plugins")
