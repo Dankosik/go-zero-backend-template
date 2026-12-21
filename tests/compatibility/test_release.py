@@ -1,4 +1,4 @@
-"""Verify recipient access to full licensed source and retained reader evidence."""
+"""Exercise image, migration and corresponding source checks without a registry."""
 import json
 from pathlib import Path
 import runpy
@@ -50,74 +50,68 @@ class Distribution(unittest.TestCase):
             verify()
 
 
-class Histories(unittest.TestCase):
-    def test_only_readers_accept_earlier_template_receipts(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        module = "example.org/history"
-        package = module + "/tests/integration"
-        inputs = dict(mode="template", tested="1" * 40, tree="2" * 40, base="3" * 40,
-                      run_id="17", attempt=2)
-        plan = dict(tools=["dev/generator", "dev/repo"], targets=[dict(id="solo/solo")])
-        report = dict(migrations=dict(status="not_applicable"), events={}, jobs={})
-        files = {"plan.json": "sha256:" + "a" * 64}
-        suites = {name: dict(packages=[package]) for name in ("ordinary", "race", "contract", "adoption")}
+class Handoff(unittest.TestCase):
+    def test_selected_smoke_needs_only_its_dependencies(self):
+        solo = dict(id="solo/solo", kind="api", peers=[])
+        notes = dict(id="notes/notes", kind="api", peers=[], postgres=True, role="app")
+        targets = {row["id"]: row for row in (solo, notes)}
+        startup = ["startup-refusals", "runtime-inspection", "healthy"]
+        stop = ["drain", "term", "cleanup"]
+        smoke = dict(checks=startup + stop)
+        verify = gate["verify_smoke"]
+        verify(solo, targets, smoke)
+        with self.assertRaisesRegex(ValueError, "role"):
+            verify(solo, targets, smoke | dict(role="app"))
+        with self.assertRaisesRegex(ValueError, "incomplete smoke"):
+            verify(notes, targets, smoke | dict(role="app"))
+        data = dict(role="app", checks=startup + ["postgres-migration"] + stop)
+        verify(notes, targets, data)
+        with self.assertRaisesRegex(ValueError, "role"):
+            verify(notes, targets, data | dict(role="worker"))
 
-        def verify(receipt, *, sealed):
-            (root / "checks.json").write_text(json.dumps(receipt))
-            gate["verify_checks"](*gate["read_checks"](root), module, files, inputs, sealed=sealed, stage=stage)
+    def test_migration_binds_artifact_role_and_sql(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source = Path("tests/adoption/testdata/notes")
+        key = "notes/notes"
+        package = folder / "images" / key / "migration"
+        schema = package / "services/notes"
+        sql = schema / "migrations"
+        sql.mkdir(parents=True)
+        executable = package / "migrate"
+        executable.write_bytes(b"fixture")
+        executable.chmod(0o555)
+        digest = gate["digest"]
+        inputs = []
+        for path in sorted((source / "services/notes/migrations").glob("*.sql")):
+            data = path.read_bytes()
+            (sql / path.name).write_bytes(data)
+            inputs.append(dict(name=path.name, version=int(path.name[:5]), sha256=digest(data)))
+        check = (source / "services/notes/verify.sql").read_bytes()
+        (schema / "verify.sql").write_bytes(check)
+        manifest = dict(owner="notes", target=key, revision="a" * 40, image=digest(b"index"),
+                        binary=digest(executable.read_bytes()), check=digest(check),
+                        roles=["app"], files=inputs)
+        raw = json.dumps(manifest).encode()
+        (package / "manifest.json").write_bytes(raw)
+        image = dict(revision=manifest["revision"], digest=manifest["image"], migration_manifest=digest(raw))
+        target = dict(id=key, role="app")
+        scan = dict(subject=manifest["binary"])
 
-        for stage in ("pre-data", "data"):
-            phases = ["plain", "source", "contracts"]
-            if stage == "data":
-                plan["tools"].append("dev/migrate")
-                phases.append("data")
-                suites["data"] = dict(packages=[package], required=["TestOne"])
-            checks = dict(tested=inputs["tested"], run_id="17", attempt=2, status="pass", plan="a" * 64,
-                          phases=phases + ["product", "security", "images"], suites=suites,
-                          tests=[dict(suite=s, package=package, name="TestOne", status="pass") for s in suites])
-            self.assertEqual(gate["evidence_stage"]("verify", inputs, plan, report, files), stage)
-            verify(checks, sealed=True)
-            for action in ("check", "seal"):
-                self.assertEqual(gate["evidence_stage"](action, inputs, plan, report, files), "messaging")
-            with self.assertRaisesRegex(ValueError, "mixed legacy checks"):
-                verify(checks, sealed=False)
-            for key in ("tree", "base"):
-                with self.assertRaisesRegex(ValueError, "mixed legacy checks"):
-                    verify(checks | {key: inputs[key]}, sealed=True)
-        plan["targets"][0]["mode"] = "durable"
-        with self.assertRaisesRegex(ValueError, "missing recovery"):
-            gate["evidence_stage"]("verify", inputs, plan, report, files)
-
-    def test_command_reader_must_have_run(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        module = "example.org/tasks"
-        targets = {"reminders/worker": dict(jobs=True, jetstream=True)}
-        task = dict(sha256="sha256:" + "a" * 64)
-        event = dict(sha256="sha256:" + "b" * 64, subject="reminders.created.v1",
-                     type="reminder.v1", schema="urn:reminder:v1")
-        report = dict(mode="product", rollback_authorized=False,
-                      events=dict(status="pass", fixtures=dict(reminders_v1=event)),
-                      jobs=dict(status="new_baseline", fixtures=dict(reminders_v1=task)))
-        tests = [dict(status="pass", suite="ordinary", name=name,
-                      package=module + "/services/reminders/cmd/worker")
-                 for name in ("TestRetainedEvent", "TestRetainedTask")]
-
-        def verify():
-            (root / "checks.json").write_text(json.dumps(dict(tests=tests)))
-            _, cases = gate["read_checks"](root)
-            gate["check_histories"](report, targets, cases, module)
+        def verify(command=target, artifact=image, migrator=scan):
+            files = gate["inventory"](folder)
+            paths = gate["check_migration"](folder, files, command, artifact, {}, migrator, None, root=source)
+            self.assertEqual(paths, files.keys())
 
         verify()
-        for test in tests:
-            for key, value in (("status", "skip"), ("suite", "race"),
-                               ("package", module + "/services/reminders2/cmd/worker"),
-                               ("package", "example.org/other/services/reminders/cmd/worker")):
-                before, test[key] = test[key], value
-                with self.assertRaisesRegex(ValueError, "reader result"):
-                    verify()
-                test[key] = before
-        report["jobs"] = dict(status="not_applicable")
-        with self.assertRaisesRegex(ValueError, "jobs history"):
+        for change in (dict(command=target | {"role": "worker"}),
+                       dict(artifact=image | {"digest": digest(b"other")}),
+                       dict(artifact=image | {"migration_manifest": digest(b"other")}),
+                       dict(migrator=dict(subject=digest(b"other")))):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "migration package"):
+                verify(**change)
+        with (sql / inputs[0]["name"]).open("ab") as stream:
+            stream.write(b"\n")
+        with self.assertRaisesRegex(ValueError, "SQL hash"):
             verify()
 
 

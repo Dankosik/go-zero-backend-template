@@ -288,105 +288,51 @@ def cmd_prune_caches(prefix, keep_str):
 
 
 def classify_deep(files):
-    run_data = False
-    run_messaging = False
-    run_product = False
-    run_images_security = False
+    run_data = run_messaging = run_images_security = False
     for path in files:
-        if path.endswith(".md") and not path.startswith("dev/templates/"):
+        if path.endswith(".md"):
             continue
-        if (
-            path.startswith(
-                (
-                    "internal/platform/postgres/",
-                    "internal/platform/redis/",
-                    "dev/migrate/",
-                    "tests/integration/",
-                    "tests/adoption/testdata/notes/",
-                )
-            )
-            or path in {"dev/migrations.py", "deploy/postgres.sql", "deploy/valkey.conf", "dev/policy/data-tests.txt"}
-            or path in {"go.mod", "go.sum", "build/Dockerfile", "build/docker-bake.hcl", "dev/generator/project.go"}
-        ):
+        if path.startswith(("build/", "dev/repo/", "dev/internal/", "internal/probe/", "services/standalone/")) or path in {
+            ".github/workflows/main-deep.yml", "dev/main_guard.py", "dev/ci.sh", "dev/verify.py", "dev/evidence.py",
+            "dev/tools.sh", "dev/smoke.sh", "dev/images.sh", "go.mod", "go.sum", "mise.toml", "mise.lock",
+        }:
+            run_data = run_messaging = run_images_security = True
+        if path.startswith(("dev/migrate/", "internal/platform/local/", "internal/platform/postgres/",
+                            "internal/platform/web/")) or path in {
+            "deploy/compose.yaml", "deploy/postgres.sql", "dev/migrations.py",
+        }:
+            run_data = run_messaging = True
+        if path.startswith(("internal/platform/redis/", "tests/integration/",
+                            "tests/adoption/testdata/notes/")) or path in {
+            "deploy/valkey.conf", "dev/policy/data-tests.txt",
+        }:
             run_data = True
-        if (
-            path.startswith(
-                (
-                    "internal/platform/event/",
-                    "internal/platform/idempotency/",
-                    "internal/platform/inbox/",
-                    "internal/platform/jetstream/",
-                    "internal/platform/jobs/",
-                    "internal/platform/outbox/",
-                    "internal/platform/web/",
-                    "tests/messaging/",
-                    "tests/e2e/",
-                    "tests/resilience/",
-                    "tests/compatibility/",
-                    "tests/adoption/",
-                    "deploy/nats/",
-                    "api/events/",
-                    "dev/migrate/",
-                    "dev/generator/",
-                    "dev/templates/",
-                )
-            )
-            or path in {"dev/policy/messaging-tests.txt", "go.mod", "go.sum", "build/Dockerfile", "build/docker-bake.hcl"}
+        if path.startswith((
+            "internal/platform/event/", "internal/platform/idempotency/", "internal/platform/inbox/",
+            "internal/platform/jetstream/", "internal/platform/jobs/", "internal/platform/outbox/",
+            "internal/platform/peer/", "internal/platform/testkit/mtls/",
+            "tests/messaging/", "tests/e2e/", "tests/resilience/", "tests/compatibility/",
+            "tests/integration/jetstream/", "tests/fixtures/",
+            "deploy/nats/", "api/events/",
+        )) or path in {"dev/policy/messaging-tests.txt", "tests/integration/messaging_images_test.go"} or (
+            path.startswith("tests/adoption/") and not path.startswith("tests/adoption/testdata/notes/")
         ):
             run_messaging = True
-        if (
-            path.startswith(("dev/generator/", "dev/templates/", "dev/internal/profile/", "build/"))
-            or path
-            in {
-                "dev/product.sh",
-                "dev/ci.sh",
-                "dev/verify.py",
-                "dev/pr_gate.py",
-                "dev/tools.sh",
-                ".github/workflows/ci.yml",
-                ".github/workflows/candidate.yml",
-                "justfile",
-                "mise.toml",
-                "mise.lock",
-                "go.mod",
-                "go.sum",
-                "dev/tools/go.mod",
-                "dev/tools/go.sum",
-            }
-        ):
-            run_product = True
-        if (
-            path.startswith(("services/", "internal/", "build/", "deploy/", "dev/tools/"))
-            or path
-            in {
-                "go.mod",
-                "go.sum",
-                "mise.toml",
-                "mise.lock",
-                "dev/images.sh",
-                "dev/smoke.sh",
-                "dev/security.py",
-                "dev/evidence.py",
-                "dev/policy/exceptions.json",
-            }
-        ):
+        if path.startswith(("services/", "internal/", "build/", "deploy/", "dev/tools/")) or path in {
+            "dev/security.py", "dev/bindings.py", "dev/policy/exceptions.json",
+        }:
             run_images_security = True
-    return dict(
-        run_data=run_data,
-        run_messaging=run_messaging,
-        run_product=run_product,
-        run_images_security=run_images_security,
-    )
+    return dict(run_data=run_data, run_messaging=run_messaging, run_images_security=run_images_security)
 
 
 def cmd_deep_plan(force_all="false", branch="main"):
     head = git_out("rev-parse", "HEAD")
     base = last_successful_sha("main-deep.yml", branch, events=("push", "schedule", "workflow_dispatch"))
     if force_all == "true" or ENV.get("GITHUB_EVENT_NAME") == "schedule" or not is_ancestor(base, head):
-        flags = dict(run_data=True, run_messaging=True, run_product=True, run_images_security=True)
+        flags = dict(run_data=True, run_messaging=True, run_images_security=True)
         reason = "scheduled, forced, or initial baseline"
     elif base == head:
-        flags = dict(run_data=False, run_messaging=False, run_product=False, run_images_security=False)
+        flags = dict(run_data=False, run_messaging=False, run_images_security=False)
         reason = "already verified on HEAD"
     else:
         files = changed_files(base, head)
@@ -397,8 +343,7 @@ def cmd_deep_plan(force_all="false", branch="main"):
     summary_append(
         f"### Main Deep Plan ({reason})\n\n"
         f"* `data-integration`: `{flags['run_data']}`\n"
-        f"* `messaging-core` + `messaging-exports`: `{flags['run_messaging']}`\n"
-        f"* `product-adoption`: `{flags['run_product']}`\n"
+        f"* `messaging-core` + `messaging-integration`: `{flags['run_messaging']}`\n"
         f"* `images-security`: `{flags['run_images_security']}`\n"
     )
     print(json.dumps(result, indent=2, sort_keys=True))

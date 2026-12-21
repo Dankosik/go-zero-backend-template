@@ -1,16 +1,91 @@
 # Developer workflow
 
-[Overview](../../README.md) · [Generator design](../../dev/README.md) · [Local dependencies](../../deploy/README.md)
+[Overview](../../README.md) · [Contract tools](../../dev/README.md) · [Local dependencies](../../deploy/README.md)
 
 ## Use a pattern in a product
 
-1. Start with a user operation and its failure mode. Find the [smallest example](../../services/README.md) or [integration test](../../tests/README.md) that demonstrates the guarantee.
-2. Follow the imports, SQL, external inputs and tests of the selected implementation. Copy the necessary source into the product and adapt module paths. Preserve licenses. Supply the product’s own credentials and trust settings through its environment.
-3. Connect the package using ordinary Go. Keep transaction ownership and domain rules in the application. Use standard tools for bindings derived from contracts. A second caller in the same product can import the same internal package.
-4. Exercise a successful operation and a failure. Verify the stored effect and the next caller’s result. Build and test independently of this checkout.
-5. For a later fix, port the relevant code and regression test. The product owner decides when to integrate it and how to roll it out.
+Start with the [first request](../../README.md#first-request). Standalone accepts `POST /v1/double`. Its [entry point](../../services/standalone/cmd/standalone/main.go) loads local settings, constructs the service context and mounts the routes. The [handler](../../services/standalone/internal/handler/doublehandler.go) checks the request envelope. The [logic](../../services/standalone/internal/logic/doublelogic.go) checks the value and computes the result. The only other local packages it needs are [web](../../internal/platform/web/) and [local](../../internal/platform/local/).
 
-See [source ownership](../decisions/003-distribution.md) for the adoption model and [backend handoff](../decisions/007-release.md) for deployment inputs.
+### Take the HTTP operation
+
+Use Go 1.27.5 and a new directory outside the starter. From the starter root, take the contract, editable source, tests, local settings and license. Use the pinned goctl once to get bindings with the new module's imports.
+
+```sh
+export GOWORK=off
+scratch=$(mktemp -d)
+GOBIN="$scratch/bin" go -C dev/tools install -mod=readonly github.com/zeromicro/go-zero/tools/goctl
+export PATH="$scratch/bin:$PATH"
+
+product="$scratch/measure"
+svc=services/standalone
+mkdir -p "$product/api/http" "$product/internal/platform" "$product/$svc/internal/handler"
+cp LICENSE "$product/"
+cp api/http/standalone.api "$product/api/http/"
+cp -R internal/platform/local internal/platform/web "$product/internal/platform/"
+cp -R "$svc/cmd" "$svc/etc" "$product/$svc/"
+cp -R "$svc/internal/config" "$svc/internal/logic" "$svc/internal/svc" "$product/$svc/internal/"
+cp "$svc/internal/handler/doublehandler.go" "$svc/internal/handler/operation_test.go" "$product/$svc/internal/handler/"
+cd "$product"
+go mod init example.org/measure
+go mod edit -require=github.com/zeromicro/go-zero@v1.11.0 \
+  -require=go.opentelemetry.io/otel@v1.48.0 -require=go.opentelemetry.io/otel/sdk@v1.48.0
+```
+
+In the copied Go files replace the import prefix `example.com/backend/` with `example.org/measure/`. For example, before the first generation, use your editor or run this once in the new module.
+
+```sh
+find services internal -name '*.go' -exec perl -pi -e 's!example\.com/backend/!example.org/measure/!g' {} +
+```
+
+### Generate the HTTP bindings
+
+Run from the product root. Give goctl a temporary workspace of its own. Copy only route registration and types back. Repeat this block after editing the contract. Keep the application, configuration and tests under product control.
+
+```sh
+stage=$(mktemp -d)
+cp go.mod api/http/standalone.api "$stage/"
+(
+  cd "$stage"
+  mkdir -p services/standalone
+  go work init .
+  HOME="$PWD" GOWORK="$PWD/go.work" goctl api go --api standalone.api --dir services/standalone
+)
+dst=services/standalone/internal
+mkdir -p "$dst/types"
+cp "$stage/$dst/handler/routes.go" "$dst/handler/"
+cp "$stage/$dst/types/types.go" "$dst/types/"
+go mod tidy
+```
+
+Keep `go.mod`, `go.sum` and both generated files. Check `go list -deps ./services/standalone/cmd/standalone` for the packages the command uses. Transitive module requirements alone do not turn on a store or a broker. Omit test identities, credentials, policy exceptions and local module replacements. Other developers need only the product files, Go and access to module dependencies to build and run it.
+
+### Change the rule and run it
+
+Work from the product alone. Set `ListenOn` in `services/standalone/etc/standalone.yaml` to `127.0.0.1:9098`. In `services/standalone/internal/logic/doublelogic.go` change the condition to `if req.Value == nil || *req.Value < -100 {`. Keep this anonymous example on an isolated development machine.
+
+```sh
+export GOWORK=off
+go test -count=1 ./...
+go build ./...
+go run ./services/standalone/cmd/standalone
+```
+
+From another terminal try both sides of the new boundary and the original operation.
+
+```sh
+curl -i http://127.0.0.1:9098/readyz
+for value in 5 -100 -101; do
+  curl -i -H 'Content-Type: application/json' --data "{\"value\":$value}" http://127.0.0.1:9098/v1/double
+done
+```
+
+Expect readiness 200, results 10 and −200, then a 400 problem for −101. Stop with Ctrl-C. To check the original assertion, temporarily multiply by three. Run `go test -count=1 ./services/standalone/internal/handler`. It must report 15 where it expected 10. Restore the multiplier, regenerate and run the test again. Keep a test of the product's own boundary too.
+
+### Port a fix
+
+Bring the relevant regression case into the product first. For example, an older decoder can accept two identical charset parameters. Copy the repeated charset case from [TestDecodeRejectsUnsupportedRepresentation](../../internal/platform/web/json_test.go) and run `go test -count=1 ./internal/platform/web -run '^TestDecodeRejectsUnsupportedRepresentation$'`. If the defect reproduces, bring over the matching [jsonMediaType check](../../internal/platform/web/json.go) and repeat the test. The example above already includes the fix.
+
+Exercise the running product with `Content-Type: application/json; charset=utf-8; charset=utf-8` and valid JSON. Expect 415. Recheck the product rule and review the diff. This correction touches only the decoder and its test. Preserve product settings, credentials policy and applied SQL. For a stateful change also verify existing rows and the next caller's result in an isolated database. The product owner reviews and releases the change. See [source ownership](../decisions/003-distribution.md) and [backend handoff](../decisions/007-release.md).
 
 ### Example with one HTTP operation
 
@@ -31,15 +106,11 @@ Run `go mod tidy` and `go test -count=1 ./...` with workspace discovery disabled
 
 ## Work in this checkout
 
-The following procedures use the commands currently installed in this repository. The exporter, component installer and their metadata are [scheduled for removal](../roadmap.md#simplify-the-existing-template). Keep them separate from the product’s runtime dependencies.
-
-Start with the [first request](../../README.md#first-request). Go 1.27.5, Git and network access to download modules suffice for normal builds and tests. The services need no running infrastructure. Run `just --list` to see development, setup and verification commands.
+Standalone and [Quotes with Rates](../../README.md#call-a-peer) use committed bindings and need no running infrastructure. Run `just --list` for the available recipes.
 
 ## Set up the tools
 
-For a standalone API use the [short product setup](../../README.md#create-a-product). Workers can start with `go run ./dev/generator add-service pulse worker`. `just check` verifies the generators required by the product's profiles and event schemas. Events add Buf and protoc-gen-go. Use the full setup below for this template, products with RPC services and `just verify-tools`.
-
-The following install selects the generators. The full `mise install --locked` also provides Lychee for offline link and fragment checks. Keep required Go proxy settings in the process environment for isolated builds. Do not copy private endpoints or credentials into the repository or verification logs.
+From the repository root, review the [tool pins](../../dev/README.md) and activate the versions in [mise.toml](../../mise.toml). Use the full `mise install --locked` for offline link checks and release verification.
 
 ```sh
 mise trust
@@ -49,152 +120,36 @@ just tools
 just check
 ```
 
-See the [pins and generation policy](../../dev/README.md). Run commands from the module root. If unrelated global mise tools interfere with the lock, set `MISE_CONFIG_DIR` to an empty directory in your session before installing. For settings inherited from a parent directory, set `MISE_CEILING_PATHS` to the absolute path of the project’s parent. Put the paths printed by `mise bin-paths` before system tools. Avoid running multiple generators against the same checkout.
-
-## Create and extend a product
-
-```sh
-just new-project example.org/measure ../measure
-cd ../measure
-mise trust
-mise install --locked go just protoc buf
-export PATH="$(mise bin-paths go just protoc buf | paste -sd: -):$PATH"
-just tools
-just add-service maths rpc
-just add-service calc api --rpc-client=maths
-just add-service solo api
-just add-service pulse worker
-just generate
-just foundation
-```
-
-Use an unused path under an existing parent outside the template. Use a lowercase service name beginning with a letter, up to 31 ASCII letters and digits, excluding Go keywords, internal, vendor and testdata. Each service gets one primary executable. Selecting a client requires an existing RPC profile. No peer process starts implicitly.
-
-Run `just run maths` and `just run calc` in different terminals. Wait for readiness and call the API.
-
-```sh
-curl -i http://127.0.0.1:8080/readyz
-curl -i -H 'Content-Type: application/json' --data '{"value":5}' http://127.0.0.1:8080/v1/double
-```
-
-The expected response is `{"result":10}`. Stop Maths to exercise a 503. Restart it and wait for readiness. Stop Calc before running `just run solo` on the same default port. Change ListenOn in the corresponding service YAML and update the caller's Peer.Target when moving a peer. To run a worker use `just run pulse`. It logs each tick and stops with Ctrl-C.
+Keep private proxy settings in the process environment. If unrelated global mise tools interfere, set `MISE_CONFIG_DIR` to an empty directory and `MISE_CEILING_PATHS` to the absolute path of the project’s parent before installing. Avoid concurrent generation in one checkout.
 
 ## Add an HTTP operation
 
-Add these lines **inside** the existing service block in `api/http/solo.api`.
+In [standalone.api](../../api/http/standalone.api), add these lines inside the service block.
 
 ```text
     @handler Triple
     post /v1/triple (DoubleRequest) returns (DoubleResponse)
 ```
 
-Run `just generate`. Inspect the new handler, logic and updated routes. The generated handler checks the envelope. Business code decides which fields are required. Replace the editable `Triple` method in `services/solo/internal/logic/triplelogic.go` with the following code. Remove the now unused `errors` import and add `net/http`. The starter's `failure` type is defined beside Double.
-
-```go
-func (l *TripleLogic) Triple(req *types.DoubleRequest) (*types.DoubleResponse, error) {
-    if req.Value == nil {
-        return nil, failure(http.StatusBadRequest)
-    }
-    return &types.DoubleResponse{Result: int64(*req.Value) * 3}, nil
-}
-```
-
-Keep transport translation at the edge for larger features. See [Quotes](../architecture/README.md#implemented-local-path) for a pure use case with one injected lookup. Add focused tests for missing, zero, signed and boundary values. Re-run generation to verify your edit.
+Run `just generate http` and inspect the route. Write `TripleHandler` alongside `DoubleHandler` and call your own logic. Reuse the envelope checks and problem response. Require the value, widen to int64 before multiplication and test signed values, zero, boundaries and missing input. Run `just test standalone`, regenerate and inspect the diff. Start `just run standalone`. These requests should return 15 and a 400 problem respectively.
 
 ```sh
-just fmt
-just generate
-just check
-just run solo
-```
-
-In another terminal expect `{"result":15}` for the first request and a 400 problem for the second.
-
-```sh
-curl -i -H 'Content-Type: application/json' --data '{"value":5}' http://127.0.0.1:8080/v1/triple
-curl -i -H 'Content-Type: application/json' --data '{"value":1,"value":2}' http://127.0.0.1:8080/v1/triple
+curl -i -H 'Content-Type: application/json' --data '{"value":5}' http://127.0.0.1:8082/v1/triple
+curl -i -H 'Content-Type: application/json' --data '{"value":1,"value":2}' http://127.0.0.1:8082/v1/triple
 ```
 
 ## Add a unary operation
 
-In `api/proto/maths/v1/maths.proto`, add `rpc Triple(TripleRequest) returns (TripleResponse);` inside MathsService and these messages at file scope.
+Edit [rates.proto](../../api/proto/rates/v1/rates.proto). Run `just generate`, inspect the generated dispatch and implement the requested method. Follow [GetRate](../../services/rates/internal/logic/getratelogic.go) for input validation and explicit output. Update the [caller](../../services/quotes/internal/clients/rates.go) with the request context and response checks. Keep methods required by older callers. Run `just schema` and `just foundation`. After committing, compare to a prior revision with `just contracts "$BASE_SHA"`. For releases also exercise real mixed-version calls.
 
-```proto
-message TripleRequest {
-  optional int32 value = 1;
-}
+## Add storage or messaging
 
-message TripleResponse {
-  optional int64 result = 1;
-}
-```
+Choose the owner of the data. Add a migration for a schema change and preserve every applied file. Follow the [PostgreSQL procedure](../../internal/platform/postgres/README.md) before starting writers. Test the transaction, retries and shutdown with real dependencies. A neighboring API should still build and run with the stores stopped.
 
-Run `just generate`. Implement the new method in `services/maths/internal/logic/triplelogic.go`. Return InvalidArgument for a missing value and construct the explicit result as in Double. Use the generated `Peer.Triple` with the request context in the caller's adapter. Validate the response before exposing it. Keep the existing method for older callers. Run `just schema` and `just foundation`. After committing the changes, compare to a prior revision using `just contracts BASE_SHA`. For releases also exercise real mixed-version calls.
-
-## Routine checks
-
-`just fmt` formats Go files. `just build` builds all packages, `just test` runs uncached ordinary tests and `just check` adds tool, formatting, dependency, schema, regeneration, import and vet checks. `just foundation` adds the race detector and the template's [tagged subprocess suites](../../tests/foundation.md) when present. Generated products have their own tests. Review the changes to contracts, profiles, generated files and editable scaffolds together.
-
-On a committed template with local Docker, run `just messaging` to install the pinned generators and broker tools and exercise the [required Messaging cases](../../dev/policy/messaging-tests.txt). Use the [Data procedure](../../tests/data.md) separately for Notes and the four Data exports. Both inventories are required for full template verification. During iteration, with the tools active, run an individual case such as `PATH="$PWD/.tools/bin:$PATH" go test -count=1 -tags messaging -run '^TestDeliveryAndReconnect$' ./tests/integration/jetstream`.
+For work that must survive a restart, follow the [Messaging examples](../architecture/messaging/product.md). Keep a recovery path for every accepted obligation. [Check outstanding work](../architecture/messaging/product.md#retire-a-process) before retiring a process.
 
 ## Verify a change
 
-During iteration run the closest package test or `just test quotes`. Commit the change before reproducing CI. On a clean checkout use `just verify-change "$BASE_SHA"` to apply the [profile rules](../../.github/workflows/README.md#profiles), or `just pr "$BASE_SHA"` for all phases including documentation. Use the exact tested merge and the event base when investigating a PR. A local scan uses `base..tested` while the hosted PR uses `base..head` and also checks the merge checkout.
+Start with the closest package test or `just test quotes`. Use `just list-targets --json` for command IDs. `just build S` and `just run S` select the primary command S/S. For another role use its full ID. Run `just check` for ordinary checks and `just foundation` for race and [subprocess coverage](../../tests/foundation.md). For disposable store and broker checks use the [Data](../../tests/data.md) and [Messaging](../../tests/messaging.md) procedures.
 
-Use `just list-targets` for service/command IDs. `just build S` and `just run S` select the primary command S/S. For another role use its full ID. The native output is `out/bin/S/C/app`. Repository tools live under `out/bin/_tools/dev`. Use `just test S` to test a specific service. A new process must be a complete Go package in `services/S/cmd/C` with a readable `services/S/etc/C.yaml` and a [probe](../../deploy/README.md). Use `just add-worker S C` for a disposable ticker or select a [durable command](../../dev/templates/product.md#add-a-durable-command). Keep the primary profile generator-owned.
-
-Before repository verification run `mise install --locked` and activate the full set. Use `just doctor` for generation and `just doctor image` for local containers. Before `just doctor release`, run `just audit-tools`. For the template or a product with JetStream, also run `bash dev/tools.sh messaging` to install the pinned server and CLI. The full gate installs these tools itself. It needs Python 3.11+, Bash, Git, curl, a race-capable C compiler, a local Docker daemon with Buildx and Compose, network access to public dependencies and several GB of temporary storage. Linux amd64 installs checked CLI plugins in an isolated configuration. No GitHub token is required locally.
-
-On a clean checkout with full history use a distinct full baseline commit. To reproduce a GitHub pull request, use its exact merge SHA as HEAD and the event's base SHA. Pass that base to each command below.
-
-```sh
-just verify-source "$BASE_SHA"
-just contracts "$BASE_SHA"
-just audit-tools
-just security
-just verify-images
-just pr "$BASE_SHA"
-```
-
-The last command runs the complete gate. On an initial root commit use `just bootstrap`. Only the source template offers `just new-project` and `just verify-product`. Run `just --list` inside the exported project to see its service commands. Use `just image S/C`, `just smoke S/C` and `just up S/C` for local iteration without a release. See the [CI policy](../../.github/workflows/README.md), [recovery instructions](../../tests/repository.md) and [candidate guide](../operations/release.md).
-
-## Exercise the exporter
-
-Use the [export options](../../README.md#choose-data-integrations) once, from the template root. Install generation tools in the new product. Run `just add-service solo api` and then add any stateful service. The latter owns its SQL and editable wiring. Check the per-command result with `just list-targets --json` and the [data checks](../../tests/data.md). A Go module dependency alone never activates a store. Test the edited logic and preserve the original bytes of every migration.
-
-## Add durable messaging
-
-For a new product, select the shared assets at export. Then choose the processes that use them. This example gives one owner an API, a publication worker, a consumer and a reconciliation command.
-
-```bash
-just new-project example.org/records ../records --outbox --inbox --idempotency
-cd ../records
-mise trust
-mise install --locked
-just tools
-just add-service records api --outbox --idempotency
-just add-worker records receive --preview --inbox
-```
-
-Inspect the planned SQL, durable worker roles and smoke cases. Apply the change and check the command inventory.
-
-```bash
-just add-worker records receive --inbox
-just list-targets --json
-```
-
-Expect `records/records`, `records/records-worker`, `records/receive` and `records/records-reconcile`. The service author defines the business operation, event contract and recovery policy. For an edited product missing a component, follow the [preview, installation and return procedure](../../dev/component.md). Preserve applied migrations and resolve outstanding work before retiring any command.
-
-### Implement a feature
-
-1. Choose the owner of state and the public contract. Define the HTTP operation, RPC method or event schema.
-2. Run the applicable contract tools. Review the [file ownership rules](../../dev/README.md#file-ownership) and implement the operation in the editable logic and service adapters.
-3. Add a migration for a schema change. Define when to emit an event and how to handle retries.
-4. Write a business test and a failure case. Use the existing transport and dependency checks.
-5. Exercise the built service and its neighbors. Review the generated diff before submitting.
-
-## Adopt PostgreSQL
-
-Start with a [new export](../../README.md#add-a-database-to-one-service). Keep the service profile under generator control. Change the API contract, generate the editable stubs, implement the handler, logic and persistence, then regenerate twice. Compare existing SQL and edited scaffolds byte for byte. Follow the [operating procedure](../../internal/platform/postgres/README.md) before starting a writer. For existing products compare two clean exports, review the patch and keep a copy of every service-owned file.
-
-Run `just smoke S/C` for the [isolated store checks](../../deploy/README.md#data-commands). A new service owns its smoke operation and SQL. Use `just run S/C` for an explicitly provisioned local environment. A neighboring API should still pass its own build, tests and smoke run while the stores are stopped. See the [process tests](../../tests/data.md#process-failures) for shutdown, login replacement and retry evidence.
+On a clean committed checkout with full history use a distinct full baseline commit. To reproduce a GitHub pull request use its exact merge SHA as HEAD and the event's base SHA. Run `just verify-change "$BASE_SHA"` for affected phases or `just pr "$BASE_SHA"` for the complete gate. See the [CI policy](../../.github/workflows/README.md), [recovery instructions](../../tests/repository.md) and [candidate guide](../operations/release.md).

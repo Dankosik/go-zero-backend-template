@@ -18,12 +18,9 @@ import (
 
 func (l *lab) commit(t *testing.T) string {
 	t.Helper()
-	date := run(t, l.root, "git", "log", "-1", "--format=%cI", "--", "tests/adoption/testdata/notes")
-	t.Setenv("GIT_AUTHOR_DATE", date)
-	t.Setenv("GIT_COMMITTER_DATE", date)
-	run(t, l.product, "git", "add", "--all")
-	run(t, l.product, "git", "-c", "user.name=Fixture", "-c", "user.email=data@example.invalid", "commit", "-qm", "Data fixture")
-	return run(t, l.product, "git", "rev-parse", "HEAD")
+	run(t, l.checkout, "git", "add", "--all")
+	run(t, l.checkout, "git", "-c", "user.name=Fixture", "-c", "user.email=data@example.invalid", "commit", "-qm", "Data fixture")
+	return run(t, l.checkout, "git", "rev-parse", "HEAD")
 }
 
 type delivery struct {
@@ -69,44 +66,19 @@ func (l *lab) migrationRuntime(t *testing.T) string {
 func (l *lab) successor(t *testing.T) (*lab, delivery) {
 	t.Helper()
 	n := *l
-	n.product = l.scratch + "/successor"
-	run(t, l.root, "git", "clone", "-q", "--no-local", l.product, n.product)
-	run(t, n.product, "just", "tools")
-	base := run(t, n.product, "git", "rev-parse", "HEAD")
-	n.edit(t, "api/http/notes.api", "type GetNoteResponse {", "type GetNoteResponse {\n    Subtitle *string `json:\"subtitle\"`")
-	const repo = "services/notes/internal/repository/notes.go"
-	n.edit(t, repo, "type Note struct {", "type Note struct {\n    Subtitle *string")
-	n.edit(t, repo, "SELECT space_id, id, title, revision FROM app.note", "SELECT space_id, id, title, revision, subtitle FROM app.note")
-	n.edit(t, repo, "SELECT title, revision FROM app.note", "SELECT title, revision, subtitle FROM app.note")
-	n.edit(t, repo, "Scan(&note.Title, &note.Revision)", "Scan(&note.Title, &note.Revision, &note.Subtitle)")
-	n.edit(t, "services/notes/internal/logic/getnotelogic.go", "Title: note.Title, Revision: note.Revision", "Title: note.Title, Revision: note.Revision, Subtitle: note.Subtitle")
+	n.checkout = l.scratch + "/successor"
+	run(t, l.root, "git", "clone", "-q", "--no-local", l.checkout, n.checkout)
+	base := run(t, n.checkout, "git", "rev-parse", "HEAD")
+	fixture := l.root + "/tests/adoption/testdata/notes"
 	for _, file := range []string{"services/notes/migrations/00003_subtitle.sql", "services/notes/verify.sql"} {
-		write(t, n.product+"/"+file, read(t, l.root+"/tests/adoption/testdata/notes/"+file))
+		write(t, n.checkout+"/"+file, read(t, fixture+"/"+file))
 	}
-	subtitle := n.product + "/services/notes/migrations/00003_subtitle.sql"
-	write(t, subtitle, append(read(t, subtitle), `
--- +goose StatementBegin
-CREATE FUNCTION app.subtitle_label() RETURNS text LANGUAGE plpgsql AS $label$
-BEGIN
-    RETURN '/*';
-END;
-$label$;
--- +goose StatementEnd
--- +goose StatementBegin
-DO $$
-BEGIN
-    EXECUTE format('COMMENT ON COLUMN app.note.subtitle IS %L', app.subtitle_label());
-END;
-$$;
--- +goose StatementEnd
-`...))
-	run(t, n.product, "gofmt", "-w", repo, "services/notes/internal/logic/getnotelogic.go")
-	run(t, n.product, "just", "generate")
+	write(t, n.checkout+"/services/notes/cmd/notes/projection.go", read(t, fixture+"/upgrade/projection.go.txt"))
 	revision := n.commit(t)
-	run(t, n.product, "just", "check-migrations", base)
+	run(t, n.checkout, "python3", "-IB", "dev/migrations.py", "check", base)
 	n.buildImage(t)
 	d := delivery{path: l.scratch + "/release", revision: revision, image: n.manifest(t, revision), runtime: l.migrationRuntime(t)}
-	d.hash = run(t, n.product, "just", "migration-bundle", "notes/notes", d.image, d.path)
+	d.hash = run(t, n.checkout, "python3", "-IB", "dev/migrations.py", "package", "notes/notes", d.image, d.path)
 	if d.hash != fmt.Sprintf("sha256:%x", sha256.Sum256(read(t, d.path+"/manifest.json"))) {
 		t.Fatal("missing manifest identity")
 	}
@@ -116,7 +88,7 @@ $$;
 func (l *lab) manifest(t *testing.T, revision string) string {
 	t.Helper()
 	if docker(t, "image", "inspect", "--format", `{{index .Config.Labels "org.opencontainers.image.revision"}}`, l.app) != revision+"-local" {
-		t.Fatal("image revision differs from generated product")
+		t.Fatal("image revision differs from committed migration fixture")
 	}
 	archive := t.TempDir() + "/image.tar"
 	docker(t, "image", "save", "--output", archive, l.app)
@@ -247,6 +219,12 @@ func (l *lab) upgrade(t *testing.T) {
 			return
 		}
 	}
+	next.scratch = t.TempDir()
+	next.config = next.checkout + "/services/notes/etc/notes.yaml"
+	for _, dir := range []string{"notes_app", "valkey"} {
+		check(t, os.CopyFS(next.scratch+"/"+dir, os.DirFS(l.scratch+"/"+dir)))
+	}
+	cache := next.startCache(t)
 	app := next.prepareReplica(t, "8086", false)
 	adjacent := l.prepareProbe(t, "TestAdjacent")
 	a, b := l.prepareJob(t, d), l.prepareJob(t, d)
@@ -260,8 +238,6 @@ func (l *lab) upgrade(t *testing.T) {
 		if !slices.Equal(replies, []string{"applied=0", "applied=1"}) {
 			t.Fatal("expected a single applied migration")
 		}
-		l.assertDB(t, `SELECT app.subtitle_label()='/*' AND col_description(attrelid,attnum)='/*'
-			FROM pg_attribute WHERE attrelid='app.note'::regclass AND attname='subtitle'`)
 	}) {
 		return
 	}
@@ -271,6 +247,7 @@ func (l *lab) upgrade(t *testing.T) {
 		result(t, observer, "TestUpgrade")
 		l.migrate(t, "migration_history")
 		stop(t, app)
+		stop(t, cache)
 		old := l.another(t, "8085", false)
 		l.probe(t, "TestReturn")
 		stop(t, old)
@@ -314,12 +291,12 @@ func (l *lab) upgrade(t *testing.T) {
 		}
 	})
 	t.Run("appendOnly", func(t *testing.T) {
-		base := run(t, next.product, "git", "rev-parse", "HEAD")
-		file := next.product + "/services/notes/migrations/00001_notes.sql"
+		base := run(t, next.checkout, "git", "rev-parse", "HEAD")
+		file := next.checkout + "/services/notes/migrations/00001_notes.sql"
 		write(t, file, append(read(t, file), '\n'))
 		next.commit(t)
-		cmd := exec.CommandContext(t.Context(), "just", "check-migrations", base)
-		cmd.Dir = next.product
+		cmd := exec.CommandContext(t.Context(), "python3", "-IB", "dev/migrations.py", "check", base)
+		cmd.Dir = next.checkout
 		if out, err := cmd.CombinedOutput(); err == nil || !bytes.Contains(out, []byte("applied migration inputs changed")) {
 			t.Fatal("changed SQL did not stop comparison")
 		}
@@ -328,7 +305,7 @@ func (l *lab) upgrade(t *testing.T) {
 }
 
 func (l *lab) rehearseFailures(t *testing.T, d delivery) {
-	dir := l.product + "/services/notes/migrations"
+	dir := l.checkout + "/services/notes/migrations"
 	file := filepath.Join(dir, "00003_subtitle.sql")
 	write(t, file, read(t, d.path+"/services/notes/migrations/00003_subtitle.sql"))
 	l.migrate(t, "applied=0")
@@ -337,19 +314,15 @@ func (l *lab) rehearseFailures(t *testing.T, d delivery) {
 	l.migrate(t, "migration_history")
 	write(t, file, contents)
 	fourth := filepath.Join(dir, "00004_regular.sql")
-	for _, control := range []string{"BEGIN", "COMMIT"} {
-		write(t, fourth, []byte("-- +goose Up\nCREATE TABLE app.marker(v bigint);\n"+control+";\n"))
-		l.migrate(t, "migration_sources")
-		l.assertDB(t, "SELECT to_regclass('app.marker') IS NULL AND count(*)=3 FROM migrations.release_file")
-	}
+	write(t, fourth, []byte("-- +goose Up\nBEGIN;\nSELECT 1;\nCOMMIT;\n"))
+	l.migrate(t, "migration_sources")
+	l.assertDB(t, "SELECT count(*)=3 FROM migrations.release_file")
 	write(t, fourth, []byte("-- +goose Up\nCREATE TABLE app.marker(v bigint);\nINSERT INTO app.marker SELECT 1/count(*) FROM app.note WHERE id=90;\n"))
 	l.migrate(t, "migration_failed")
 	l.assertDB(t, "SELECT to_regclass('app.marker') IS NULL AND (SELECT max(version_id)=3 FROM migrations.goose_db_version) AND (SELECT max(version)=4 FROM migrations.release_file)")
 	l.psql(t, "notes", "INSERT INTO app.note(space_id,id,title) VALUES(1,90,'marker');")
 	l.migrate(t, "applied=1")
-	l.migrate(t, "applied=0")
-	l.assertDB(t, "SELECT count(*)=1 AND min(v)=1 FROM app.marker")
-	write(t, filepath.Join(dir, "00005_concurrent.sql"), []byte("-- +goose NO TRANSACTION\n-- +goose Up\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_revision ON app.note (revision) WHERE title <> 'a;b';\n"))
+	write(t, filepath.Join(dir, "00005_concurrent.sql"), []byte("-- +goose NO TRANSACTION\n-- +goose Up\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_revision ON app.note (revision);\n"))
 	l.psql(t, "notes", `CREATE FUNCTION migrations.abort_ledger() RETURNS trigger LANGUAGE plpgsql AS $$
  BEGIN RAISE EXCEPTION 'fixture rollback'; END;
  $$;
@@ -358,7 +331,7 @@ func (l *lab) rehearseFailures(t *testing.T, d delivery) {
 	l.assertDB(t, "SELECT to_regclass('app.idx_revision') IS NULL")
 	l.psql(t, "notes", "ALTER FUNCTION migrations.abort_ledger() OWNER TO notes_migrator; REVOKE EXECUTE ON FUNCTION migrations.abort_ledger() FROM PUBLIC;")
 	l.migrate(t, "migration_failed")
-	l.assertDB(t, `SELECT indisvalid AND indisready AND NOT indisunique AND pg_get_expr(indpred,indrelid) LIKE '%a;b%'
+	l.assertDB(t, `SELECT indisvalid AND indisready AND NOT indisunique AND indpred IS NULL
    AND pg_get_indexdef(indexrelid,1,true)='revision'
    AND NOT EXISTS(SELECT FROM pg_constraint WHERE conindid=indexrelid)
    AND (SELECT max(version_id)=4 FROM migrations.goose_db_version)

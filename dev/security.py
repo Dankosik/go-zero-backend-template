@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import re
-import signal
 import shutil
 import subprocess
 import sys
@@ -310,26 +309,34 @@ def notices(report, folder, name, package):
                                    digests={p.relative_to(folder).as_posix(): digest(p) for p in files})
 
 
-def source(report, folder, scratch, previous):
+def source(report, folder, scratch, previous, *, handoff):
     history, _ = scan_checkout(folder, report["tested"], previous)
-    generators = ("goctl", "protoc-gen-go", "protoc-gen-go-grpc")
+    generators = () if handoff else ("goctl", "protoc-gen-go", "protoc-gen-go-grpc")
     tools = {name: Path(".tools/bin", name) for name in (*generators, "govulncheck")}
     for name, exe in tools.items():
         require(exe.is_file() and exe.samefile(shutil.which(name) or "."),
                 f"expected project tool {name}, run just tools and just audit-tools before just security")
-    checked = command("go", "run", "./dev/generator", "verify-tools", *tools, exits=(0, 1))
+    checked = command(sys.executable, "-IB", "dev/bindings.py", "verify-tools", *tools, exits=(0, 1))
     if checked.returncode:
         target = next((name for name in tools if checked.stderr.startswith((name + ":").encode())), "Go tool")
         raise SystemExit(f"security blocked: {target} verification failed, run just tools and just audit-tools "
                          "then retry just security")
     report.update(history=history, go_db=go_database(scratch), notices={})
-    osv(report, scratch)
     plan = read(folder / "plan.json")
-    native = json.loads(output("go", "env", "-json", "GOOS", "GOARCH", "CGO_ENABLED"))
     require(plan["tools"] and plan["targets"], "empty Go scan plan")
-    for tool in plan["tools"]:
-        go_scan(report, scratch, tool, "./" + tool, native, tests=True)
-    if "dev/migrate" in plan["tools"]:
+    targets = [t["id"] for t in plan["targets"]]
+    required = Counter(("source", t) for t in targets)
+    if not handoff:
+        osv(report, scratch)
+        native = json.loads(output("go", "env", "-json", "GOOS", "GOARCH", "CGO_ENABLED"))
+        for tool in plan["tools"]:
+            go_scan(report, scratch, tool, "./" + tool, native, tests=True)
+        go_scan(report, scratch, "dev/tools", "tool", native)
+        for name in generators:
+            go_scan(report, scratch, name, tools[name], native, binary=True)
+        required.update(("source", t) for t in plan["tools"] + ["dev/tools"])
+        required.update(("binary", t) for t in generators)
+    if any(t.get("postgres") for t in plan["targets"]) or (not handoff and "dev/migrate" in plan["tools"]):
         name, package = "_tools/dev/migrate", "./dev/migrate"
         binary = scratch / "migration-linux-amd64"
         command("go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-pgo=off",
@@ -338,21 +345,14 @@ def source(report, folder, scratch, previous):
         require(info["Path"] == output("go", "list", "-mod=readonly", package, env=LINUX),
                 "migration scan did not cover the expected command")
         notices(report, folder, name, package)
-    go_scan(report, scratch, "dev/tools", "tool", native)
-    for name in generators:
-        go_scan(report, scratch, name, tools[name], native, binary=True)
+        required["binary", name] += 1
+        targets.append(name)
     for target in plan["targets"]:
         name, package = target["id"], target["package"]
         require(re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_-]+", name) and package.startswith("./services/"),
                 "unexpected deployable")
         go_scan(report, scratch, name, package, LINUX)
         notices(report, folder, name, package)
-    targets = [t["id"] for t in plan["targets"]]
-    required = Counter(("source", t) for t in plan["tools"] + ["dev/tools"] + targets)
-    required.update(("binary", t) for t in generators)
-    if "dev/migrate" in plan["tools"]:
-        required["binary", "_tools/dev/migrate"] += 1
-        targets.append("_tools/dev/migrate")
     require(Counter((s["mode"], s["target"]) for s in report["go"]) == required
             and set(targets) == report["notices"].keys(), "incomplete source scans or notices")
 
@@ -452,24 +452,11 @@ def grype_database(scratch):
     if not receipt.exists():
         start = time.monotonic()
         require(not cache.exists(), "unexpected Grype cache before synchronization")
-        seed = Path(os.environ.get("REPO_GRYPE_SEED") or scratch / "database")
-        if seed.exists():
-            print("Copying this runner's Grype database", flush=True)
-            shutil.copytree(seed / "grype", cache)
-            shutil.copyfile(seed / receipt.name, receipt)
-        else:
-            print("Downloading Grype database", flush=True)
-            command("grype", "db", "update", env=env | dict(GRYPE_DB_REQUIRE_UPDATE_CHECK="true"))
+        print("Downloading Grype database", flush=True)
+        command("grype", "db", "update", env=env | dict(GRYPE_DB_REQUIRE_UPDATE_CHECK="true"))
         snapshot = json.loads(output("grype", "db", "status", "-o", "json", env=env))
         require(snapshot["valid"] is True, "invalid Grype database")
-        if not receipt.exists():
-            write(receipt, dict(synced=now().isoformat(), source=snapshot["from"]))
-            with tempfile.TemporaryDirectory(dir=seed.parent) as staged:
-                pending = Path(staged)
-                shutil.copytree(cache, pending / "grype")
-                shutil.copyfile(receipt, pending / receipt.name)
-                pending.rename(seed)
-        require(snapshot["from"] == read(receipt)["source"], "different Grype snapshot")
+        write(receipt, dict(synced=now().isoformat(), source=snapshot["from"]))
         print(f"Grype database ready in {time.monotonic() - start:.1f}s", flush=True)
     snapshot = read(receipt)
     fresh(snapshot["synced"], 6)
@@ -527,9 +514,9 @@ def image(report, folder, scratch, reference):
 def main(action, *args):
     os.umask(0o077)
     os.environ.update(GOENV="off", GOWORK="off", GOTOOLCHAIN="local", GOFLAGS="")
-    require((action in ("source", "reports", "checkout", "database", "lockfiles") and len(args) == 1) or
+    require((action in ("source", "reports", "checkout", "handoff", "lockfiles") and len(args) == 1) or
             (action in ("source-after-checkout", "image") and len(args) == 2),
-            "expected source, reports, checkout, database, lockfiles or image REF")
+            "expected source, reports, checkout, handoff, lockfiles or image REF")
     folder = Path(args[-1])
     require(folder.is_absolute() and folder.is_dir(), "expected an absolute report directory")
     for key in list(os.environ):
@@ -545,12 +532,6 @@ def main(action, *args):
         print(identity)
         return
     scratch = Path(os.environ["REPO_SCRATCH"]).resolve()
-    if action == "database":
-        require(folder.resolve() == scratch, "unexpected database preparation directory")
-        signal.signal(signal.SIGTERM, signal.default_int_handler)
-        (scratch / "scanner.yaml").write_text("{}\n")
-        grype_database(scratch)
-        return
     if action == "lockfiles":
         require(output("osv-scanner", "--version").splitlines()[0] ==
                 "osv-scanner version: " + pins["osv-scanner"], "unexpected OSV scanner")
@@ -575,14 +556,17 @@ def main(action, *args):
     report = dict(policy=exceptions(policy), go=[], findings=[], tested=tested,
                   material=source_material(tested),
                   versions={"gitleaks": pins["gitleaks"], "govulncheck": scanner_version.removeprefix("v")})
-    if action in ("source", "source-after-checkout"):
-        require(output("osv-scanner", "--version").splitlines()[0] ==
-                "osv-scanner version: " + pins["osv-scanner"], "unexpected OSV scanner")
+    if action in ("source", "source-after-checkout", "handoff"):
+        if action != "handoff":
+            require(output("osv-scanner", "--version").splitlines()[0] ==
+                    "osv-scanner version: " + pins["osv-scanner"], "unexpected OSV scanner")
+            report["versions"]["osv-scanner"] = pins["osv-scanner"]
         licenses = json.loads(output("go", "version", "-m", "-json", shutil.which("go-licenses")))
         require(licenses["Main"]["Path"] == "github.com/google/go-licenses/v2"
                 and licenses["Main"]["Version"] == "v2.0.1", "unexpected go-licenses build")
-        report["versions"].update({"osv-scanner": pins["osv-scanner"], "go-licenses": "2.0.1"})
-        source(report, folder, scratch, args[0] if action == "source-after-checkout" else None)
+        report["versions"]["go-licenses"] = "2.0.1"
+        source(report, folder, scratch, args[0] if action == "source-after-checkout" else None,
+               handoff=action == "handoff")
     else:
         report["versions"].update(syft=pins["syft"], grype=pins["grype"])
         image(report, folder, scratch, args[0])

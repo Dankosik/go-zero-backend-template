@@ -31,7 +31,7 @@ River owns bounded, jittered publication retries. [nats.go 1.56.0](https://githu
 | Storage and retention | File, LimitsPolicy, DiscardNew |
 | Bounds | Set MaxAge, MaxBytes, MaxMsgs and MaxMsgSize. Align event limits with actual headers, body and server limits |
 | Duplicate window | Set explicitly. Test repeats on both sides |
-| Replicas | One file-backed local node. Three replicas across independent failure domains for the production reference |
+| Replicas | One file-backed local node. The deployment owner selects and tests replication across the target failure domains |
 | Administration | Runtime cannot purge, delete or silently replace streams or consumers |
 
 [LimitsPolicy](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/stream_config.go#L624-L644) keeps one subscriber's ACK from retiring history another needs. A new subscription can start at an agreed retained boundary. WorkQueuePolicy addresses competing claimants for a single task, which River already handles here. DiscardNew rejects new writes at capacity while age expiry continues. Rejected publications remain in PostgreSQL. Size both layers together using the [capacity model](operations.md).
@@ -49,7 +49,7 @@ Use the deployment's pinned NATS CLI and reviewed desired configuration. Runtime
 | Provisioner | Manage the approved resources and policies |
 | Operator | Separate authorized inspection, replay and disposition privileges |
 
-Exercise actual JetStream API, reply and ACK subjects under each identity. Avoid a blanket `$JS.API.>` grant. A stream lookup may expose subjects beyond a delivery filter. Limit recovery credentials to an acceptable stream trust boundary. Follow [NATS authorization](https://docs.nats.io/learn/security/authorization), [SECURITY.md](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/SECURITY.md) and [ADR 004](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/decisions/004-contracts.md). Outside isolated tests require verified TLS, approved workload identities, service-to-service mutual TLS, scoped secret files and rotation tests.
+Exercise actual JetStream API, reply and ACK subjects under each identity. Avoid a blanket `$JS.API.>` grant. A stream lookup may expose subjects beyond a delivery filter. Limit recovery credentials to an acceptable stream trust boundary. Follow [NATS authorization](https://docs.nats.io/learn/security/authorization), [SECURITY.md](../../../SECURITY.md) and [ADR 004](../../decisions/004-contracts.md). Outside isolated tests require verified TLS, approved workload identities, service-to-service mutual TLS, scoped secret files and rotation tests.
 
 ### Isolate replies by role
 
@@ -112,7 +112,7 @@ sequenceDiagram
     Note over D: One committed effect
 ```
 
-If A rolls back after the receipt insertion, B can win. Confirm that there is only one mandatory continuation as well as one visible row. See the [Inbox contract](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/internal/platform/inbox/README.md).
+If A rolls back after the receipt insertion, B can win. Confirm that there is only one mandatory continuation as well as one visible row. See the [Inbox contract](../../../internal/platform/inbox/README.md).
 
 ## External effects
 
@@ -124,4 +124,4 @@ A payment can succeed before a local transaction containing a provider call roll
 
 Lost replies leave an uncertain intent. Inquire under the original reference or use the provider's documented safe repetition protocol. If neither is available, hold for investigation. Release only the [matching reservation](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/services/inventory/README.md) after evidence authorizes compensation. A late success and repeated release must be safe.
 
-[Grab's operational account](https://engineering.grab.com/turbocharging-grabunlimited-with-temporal) illustrates why expiring ownership cannot protect an external effect alone. Stage 4 demonstrates durable continuation and can use a simulator to challenge any external claim. The full [choreography](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/patterns/research/saga-choreography.md) belongs to Stage 5.
+[Grab's operational account](https://engineering.grab.com/turbocharging-grabunlimited-with-temporal) illustrates why expiring ownership cannot protect an external effect alone. The [Projection fixture](../../../tests/adoption/testdata/messaging/services/projection/) demonstrates durable continuation. A product using a provider must qualify reconciliation against its actual provider contract. The full [choreography](../../patterns/research/saga-choreography.md) belongs to Stage 5.

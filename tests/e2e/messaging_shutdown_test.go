@@ -152,13 +152,32 @@ func (l *lab) drainBeforePublish(t *testing.T, addr string, stream jetstream.Str
 func (l *lab) overlap(t *testing.T, addr string, sub jetstream.Consumer) {
 	t.Helper()
 	db := l.admin(t, "audit")
-	release := barrier(t, db, "audit_entry", true)
+	release := barrier(t, db, "audit_entry", false)
+	interrupted := l.start(t, "audit", nil, "-f", l.auditConfig(t, l.pg.Config("audit_worker"), broker.Subscriber))
+	blocked(t, db, "audit_worker", false)
+	interrupted.kill(t)
+	release()
+	assertSQL(t, db, "SELECT NOT EXISTS(TABLE app.inbox) AND NOT EXISTS(TABLE app.audit_entry)")
+	info, err := sub.Info(t.Context())
+	check(t, err)
+	if info.Delivered.Consumer != 1 || info.NumAckPending != 1 || info.AckFloor.Consumer != 0 {
+		t.Fatal("interrupted delivery did not remain pending")
+	}
+
+	release = barrier(t, db, "audit_entry", true)
 	gate := l.pg.Gate(t, "audit_worker")
 	first := l.start(t, "audit", nil, "-f", l.auditConfig(t, gate.Config, broker.Subscriber))
 	blocked(t, db, "audit_worker", true)
 	gate.Hold()
 	release()
 	gate.Wait(t)
+	assertSQL(t, db, `SELECT count(*)=1 FROM app.inbox i JOIN app.audit_entry USING(event_id,logical_consumer)
+		WHERE i.stream_sequence=1 AND i.logical_consumer=$1`, auditName)
+	info, err = sub.Info(t.Context())
+	check(t, err)
+	if info.Delivered.Consumer != 2 || info.Delivered.Stream != 1 || info.NumAckPending != 1 || info.AckFloor.Consumer != 0 {
+		t.Fatal("expected the original stream entry to be redelivered and pending")
+	}
 	check(t, first.cmd.Process.Signal(syscall.SIGTERM))
 	first.await(t, "audit_stopping")
 	request(t.Context(), addr, nextKey, draftBody).expect(t, 201, "draftId")

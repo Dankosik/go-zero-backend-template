@@ -128,14 +128,9 @@ func TestWorkerRoles(t *testing.T) {
 		t.Fatal("worker able to connect across services")
 	}
 	openPool(t, c, "audit_worker")
-	root := t.TempDir()
-	path := root + "/services/processor"
-	grants := strings.NewReplacer("__APP__", "processor_worker", "__OWNER__", "processor").Replace(string(read(t, "../../../dev/templates/river.sql")))
-	write(t, path+"/migrations/00001_river.sql", grants)
-	write(t, path+"/postgres.json", `{"roles":["worker"],"river":true}`)
-	c.Provision(t, root, "processor", "worker")
-	processor := connect(t, c.DSN("processor_worker"))
-	assert(t, processor, "SELECT to_regrole('processor_app') IS NULL AND has_column_privilege('app.river_job','kind','UPDATE')")
+	c.Provision(t, fixture, "projection", "worker")
+	projection := connect(t, c.DSN("projection_worker"))
+	assert(t, projection, "SELECT to_regrole('projection_app') IS NULL AND has_column_privilege('app.river_job','kind','UPDATE')")
 }
 
 type task struct{}

@@ -1,5 +1,10 @@
 TestFoundation
 TestFoundation/standalone
 TestFoundation/rates
+TestFoundation/quotes/services/peerAbsent
 TestFoundation/quotes/services/http
+TestFoundation/quotes/services/peerLost
+TestFoundation/quotes/services/peerRecovered
+TestFoundation/quotes/controlledPeer/timeout
+TestFoundation/quotes/controlledPeer/overloadAndCancel
 TestFoundation/quotes/controlledPeer/drain

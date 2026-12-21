@@ -16,8 +16,6 @@ The backend deliverable includes the server code, client contract, buildable ima
 
 Try local REST, the Quotes → Rates RPC pair, [data checks](tests/data.md) with PostgreSQL and optional Valkey, or the [Messaging rehearsals](tests/messaging.md) with River and JetStream. Keep anonymous operations on an isolated development machine. See [current capabilities and gaps](docs/roadmap.md#current-state) before relying on an integration.
 
-The custom exporter and installer still exist. The [simplification plan](docs/roadmap.md#simplify-the-existing-template) retires them while keeping standard contract generation. The commands below describe this checkout.
-
 ## First request
 
 Use Go 1.27.5 from the repository root. The first build downloads Go modules. Generated code is committed.
@@ -82,72 +80,30 @@ Follow the [source adoption guide](docs/development/README.md#use-a-pattern-in-a
 | Notify another service after commit | [Outbox](internal/platform/outbox/README.md) and [Inbox](internal/platform/inbox/README.md) | [Delivery and redelivery](tests/e2e/README.md) |
 | Speed up display reads | [Cache-aside](internal/platform/cache/README.md) | [Stale reads and fallback](tests/data.md#optional-display) |
 
-<details>
-<summary>Run the existing exporter and image checks</summary>
+## Change a contract
 
-GitHub's **Use this template** copies the entire reference checkout, including the example services. To export a clean product use Go and Git from the clone above. Pick a new destination outside this repository. If you have Just, `just new-project example.org/measure ../measure` runs the same exporter.
-
-```sh
-go run ./dev/generator new-project example.org/measure ../measure
-cd ../measure
-```
-
-Review `mise.toml`, `mise.lock` and the Just recipes in the product. With mise, Bash and standard Unix utilities, install Go, Just and the checked goctl build for one API. The first install needs access to dependencies.
+The [tool guide](dev/README.md) lists the pinned executables and which files each command writes. With Go, Just, Python, Buf and protoc on PATH, run the following in a trusted checkout.
 
 ```sh
-mise trust
-mise install --locked go just
-export PATH="$(mise bin-paths go just | paste -sd: -):$PATH"
-just tools --api
-just add-service solo api
+just tools
+just generate
 just check
-go run ./services/solo/cmd/solo
 ```
 
-Send the first request above to port 8080. A timer worker needs only Go and its modules. `just check` uses the tools required by all services and event schemas in the product. Follow the product guide before adding [RPC](dev/templates/product.md#add-a-pair-or-a-worker) or [event schemas](dev/templates/product.md#add-an-event-schema).
-
-## Choose data integrations
-
-Choose the files for a **new** product at export. Each process still owns its configuration, startup and shutdown. An ordinary API can coexist with a database-backed service without credentials or network access to its stores.
-
-| Export options | Installed components |
-| --- | --- |
-| None | Stateless service tools and local checks |
-| `--postgres` | PostgreSQL constructor, provisioning SQL, Goose tool, migration policy and release packaging |
-| `--cache` | Valkey configuration and the direct go-redis client. No migration tool |
-| `--postgres --cache` | Both integrations, independently wired per command |
-| `--idempotency` | PostgreSQL, request key validation and a receipt migration |
-| `--jobs` | PostgreSQL, River, worker grants and a scheduled work scaffold |
-| `--outbox` | Jobs, event encoding, transactional enqueue and a separate JetStream relay |
-| `--inbox` | PostgreSQL, JetStream subscriber, quarantine and reconciliation. Add `--outbox` for required publications |
-
-Select resources again on each service. See the [durable command walkthrough](dev/templates/product.md#add-a-durable-command) for owner-supplied handlers, grants, verification queries and smoke probes. For an edited product, [preview the installation](dev/component.md) from a trusted starter revision.
-
-### Add a database to one service
-
-From the template checkout run `just new-project example.org/library ../library --postgres`. This includes the PostgreSQL constructor, provisioning SQL and migration command. Create the API as above and edit its configuration, ServiceContext, logic and SQL. Other commands keep their own resource requirements.
-
-Follow the [product instructions](dev/templates/product.md#select-postgresql) to set up a new local database. To exercise a complete example on disposable storage run the [data checks](tests/data.md) from the template. The example stays in the test suite.
-
-### Add a display cache
-
-Use `just new-project example.org/library ../library --postgres --cache` to install both integrations or choose only `--cache`. The [product guide](dev/templates/product.md#select-a-cache) describes setup. A [public display](internal/platform/cache/README.md) can tolerate short staleness. Use a separate authoritative operation for current state.
+Try changing a request in [standalone.api](api/http/standalone.api). Regenerate with `just generate http`, inspect the changed bindings, and adapt the handler, logic and [operation test](services/standalone/internal/handler/operation_test.go) together. Tests and business code belong to the service.
 
 ## Check a service image
 
-Image and smoke commands also use jq and a local Docker daemon with Buildx and Compose.
+Install the [image prerequisites](docs/development/README.md#set-up-the-tools) and start a local Docker daemon.
 
 ```sh
-mise install --locked jq
-export PATH="$(mise bin-paths jq | paste -sd: -):$PATH"
 just list-targets --json
-just build solo
-just smoke solo
+just build standalone
+just smoke standalone
+just smoke quotes
 ```
 
-The [smoke check](deploy/README.md) builds a non-root image, exercises real requests on a private loopback network and verifies termination. For a configured data command, the same recipe creates disposable stores and runs the migration job in isolation. From this template checkout use `just smoke standalone` or `just smoke quotes`. See [PR verification profiles](.github/workflows/README.md) and [offline candidates](docs/operations/release.md). No registry credentials or production deployment are included.
-
-</details>
+The [smoke check](deploy/README.md) builds a non-root image, exercises real requests on a private network and verifies termination. Quotes runs with Rates. Standalone needs no peer or store. The [data checks](tests/data.md) exercise database roles and optional cache behavior on disposable infrastructure. See [PR checks](.github/workflows/README.md) and [backend handoff](docs/operations/release.md) for what remains before deployment.
 
 ## Find the right guide
 

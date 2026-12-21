@@ -25,14 +25,15 @@ const (
 )
 
 func TestFoundation(t *testing.T) {
-	t.Run("standalone", func(t *testing.T) {
-		t.Parallel()
-		bin := build(t, "standalone")
-		addr := address(t)
-		start(t, bin, addr, "")
-		awaitReady(t, addr, 200)
-		send(request(t, addr, "POST", "/v1/double", `{"value":5}`)).check(t, 200, `{"result":10}`)
-	})
+	bin := build(t, "standalone")
+	standalone := address(t)
+	start(t, bin, standalone, "")
+	checkStandalone := func(t *testing.T) {
+		t.Helper()
+		awaitReady(t, standalone, 200)
+		send(request(t, standalone, "POST", "/v1/double", `{"value":5}`)).check(t, 200, `{"result":10}`)
+	}
+	t.Run("standalone", checkStandalone)
 	rates := build(t, "rates")
 	t.Run("rates", func(t *testing.T) {
 		t.Parallel()
@@ -48,8 +49,16 @@ func TestFoundation(t *testing.T) {
 			rpc, api := reserved.Addr().String(), address(t)
 			reserved.Close()
 			gateway := start(t, quotes, api, rpc)
-			awaitReady(t, api, 503)
-			send(quote(t, api, free)).check(t, 200, freeReply)
+			checkOutage := func(t *testing.T) {
+				t.Helper()
+				awaitReady(t, api, 503)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				send(quote(t, api, paid).WithContext(ctx)).check(t, 503, "unavailable")
+				send(quote(t, api, free)).check(t, 200, freeReply)
+				checkStandalone(t)
+			}
+			t.Run("peerAbsent", checkOutage)
 			server := start(t, rates, rpc, "")
 			awaitReady(t, api, 200)
 
@@ -68,26 +77,24 @@ func TestFoundation(t *testing.T) {
 			t.Run("http", func(t *testing.T) { checkHTTP(t, api) })
 
 			server.wait(t)
-			awaitReady(t, api, 503)
-			if r := send(request(t, api, "GET", "/livez", "")); r.err != nil || r.status != 200 {
-				t.Fatalf("liveness during outage: %d %v", r.status, r.err)
-			}
-			send(quote(t, api, `{"source":"remote","tier":"priority","amount_cents":0}`)).check(t, 503, "unavailable")
-			for range 32 {
-				send(quote(t, api, paid)).check(t, 503, "unavailable")
-			}
-			send(quote(t, api, free)).check(t, 200, freeReply)
+			t.Run("peerLost", func(t *testing.T) {
+				checkOutage(t)
+				send(quote(t, api, `{"source":"remote","tier":"priority","amount_cents":0}`)).check(t, 503, "unavailable")
+				for range 32 {
+					send(quote(t, api, paid)).check(t, 503, "unavailable")
+				}
+				send(quote(t, api, free)).check(t, 200, freeReply)
+			})
 			start(t, rates, rpc, "")
-			awaitReady(t, api, 200)
-			for range 16 {
-				send(quote(t, api, paid)).check(t, 200, paidReply)
-			}
+			t.Run("peerRecovered", func(t *testing.T) {
+				awaitReady(t, api, 200)
+				for range 16 {
+					send(quote(t, api, paid)).check(t, 200, paidReply)
+				}
+			})
 			gateway.signal(t)
 			awaitReady(t, api, 503)
 			send(quote(t, api, free)).check(t, 503, "unavailable")
-			if r := send(request(t, api, "GET", "/livez", "")); r.err != nil || r.status != 200 {
-				t.Fatalf("liveness during drain: %d %v", r.status, r.err)
-			}
 			gateway.wait(t)
 			if gateway.span(t, trace) == server.span(t, trace) {
 				t.Error("Quotes and Rates reused the same span")

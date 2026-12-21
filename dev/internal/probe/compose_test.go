@@ -351,7 +351,8 @@ func (g group) interactive(ctx context.Context, t *testing.T, action, file strin
 func (g group) compile(ctx context.Context, t *testing.T) string {
 	service, command, _ := strings.Cut(g.App.ID, "/")
 	bin := filepath.Join(t.TempDir(), "probe")
-	cmd := exec.CommandContext(ctx, "go", "test", "-c", "-mod=readonly", "-tags", "smoke", "-o", bin, "./services/"+service+"/smoke/"+command)
+	pkg := filepath.Join(g.sourceRoot, "services", service, "smoke", command)
+	cmd := exec.CommandContext(ctx, "go", "test", "-c", "-mod=readonly", "-tags", "smoke", "-o", bin, "./"+pkg)
 	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+strings.TrimPrefix(g.App.Platform, "linux/"), "CGO_ENABLED=0")
 	cmd.Stderr = os.Stderr
 	run(t, cmd)

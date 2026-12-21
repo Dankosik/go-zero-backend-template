@@ -20,7 +20,7 @@ class ComposableSelection(unittest.TestCase):
     def test_policy_and_store_owners_survive_readme_in_either_order(self):
         readme = ("M", "README.md")
         for path, check, deep in (
-            ("deploy/postgres.sql", "go", {"run_data", "run_images_security"}),
+            ("deploy/postgres.sql", "go", {"run_data", "run_messaging", "run_images_security"}),
             ("deploy/valkey.conf", "go", {"run_data", "run_images_security"}),
             ("dev/policy/exceptions.json", "policy", {"run_images_security"}),
             ("dev/policy/contract-tests.txt", "process_contracts", set()),
@@ -28,40 +28,36 @@ class ComposableSelection(unittest.TestCase):
             ("dev/policy/messaging-tests.txt", "go", {"run_messaging"}),
         ):
             change = ("M", path)
-            modes = ("template",) if path.endswith("-tests.txt") else ("template", "product")
             for entries in ([change], [change, readme], [readme, change]):
-                jobs = main_guard.classify_deep([name for _, name in entries])
-                self.assertEqual({name for name, run in jobs.items() if run}, deep, path)
-                for mode in modes:
-                    with self.subTest(path=path, entries=entries, mode=mode):
-                        plan = pr_gate.classify_changes(mode, entries)
-                        docs = ["docs"] if readme in entries else []
-                        smoke = mode == "product" and path.startswith("deploy/")
-                        self.assertEqual(plan["checks"], ["secrets", *docs, check] + (["docker"] if smoke else []))
-                        self.assertEqual(plan["go_full_tests"], check == "go")
-                        self.assertEqual(plan["needs_go_cache"], check != "policy")
-                        self.assertFalse(plan["needs_tools_cache"])
-                        self.assertEqual(plan["needs_docker_cache"], smoke)
-                        self.assertEqual(plan["docker_targets"], ["*"] if smoke else [])
+                with self.subTest(path=path, entries=entries):
+                    jobs = main_guard.classify_deep([name for _, name in entries])
+                    self.assertEqual({name for name, run in jobs.items() if run}, deep)
+                    plan = pr_gate.classify_changes(entries)
+                    docs = ["docs"] if readme in entries else []
+                    self.assertEqual(plan["checks"], ["secrets", *docs, check])
+                    self.assertEqual(plan["go_full_tests"], check == "go")
+                    self.assertEqual(plan["needs_go_cache"], check != "policy")
+                    self.assertFalse(plan["needs_tools_cache"])
+                    self.assertFalse(plan["needs_docker_cache"])
+                    self.assertEqual(plan["docker_targets"], [])
 
     def test_unowned_paths_keep_full_tests_with_other_inputs(self):
         change = ("M", "internal/platform/outbox/publication.go")
-        for mode in ("template", "product"):
-            empty = pr_gate.classify_changes(mode, [])
-            self.assertEqual(empty["checks"], ["secrets", "go"])
-            self.assertTrue(empty["go_full_tests"])
-            for other in (("D", "unknown.conf"), ("M", "go.sum")):
-                entries = [change, ("M", ".github/workflows/ci.yml"), other, change]
-                plan = pr_gate.classify_changes(mode, entries)
-                self.assertEqual(plan, pr_gate.classify_changes(mode, entries[::-1]))
-                checks = ["secrets", "workflows", "go"]
-                if mode == "template" and other[1] == "go.sum":
-                    checks.append("process_contracts")
-                self.assertEqual(plan["checks"], checks)
-                self.assertTrue(plan["go_full_tests"])
-                self.assertEqual(plan["changed_go"], [change])
-                self.assertIn("actionlint", plan["mise_tools"])
-                self.assertEqual("osv-scanner" in plan["mise_tools"], other[1] == "go.sum")
+        empty = pr_gate.classify_changes([])
+        self.assertEqual(empty["checks"], ["secrets", "go"])
+        self.assertTrue(empty["go_full_tests"])
+        for other in (("D", "unknown.conf"), ("M", "go.sum")):
+            entries = [change, ("M", ".github/workflows/ci.yml"), other, change]
+            plan = pr_gate.classify_changes(entries)
+            self.assertEqual(plan, pr_gate.classify_changes(entries[::-1]))
+            checks = ["secrets", "workflows", "go"]
+            if other[1] == "go.sum":
+                checks.append("process_contracts")
+            self.assertEqual(plan["checks"], checks)
+            self.assertTrue(plan["go_full_tests"])
+            self.assertEqual(plan["changed_go"], [change])
+            self.assertIn("actionlint", plan["mise_tools"])
+            self.assertEqual("osv-scanner" in plan["mise_tools"], other[1] == "go.sum")
 
     def test_mixed_contracts_images_and_migrations_keep_their_scope(self):
         entries = [
@@ -70,19 +66,19 @@ class ComposableSelection(unittest.TestCase):
             ("M", "services/rates/etc/rates.yaml"),
             ("M", "services/standalone/etc/standalone.yaml"),
         ]
-        plan = pr_gate.classify_changes("template", entries)
+        plan = pr_gate.classify_changes(entries)
         self.assertEqual(plan["checks"], ["secrets", "python_checks", "contracts", "migrations", "docker"])
         self.assertTrue(plan["compatibility_tests"])
         self.assertEqual(plan["docker_targets"], ["rates/rates", "standalone/standalone"])
         self.assertTrue(plan["needs_go_cache"] and plan["needs_tools_cache"] and plan["needs_docker_cache"])
         self.assertIn("buf", plan["mise_tools"])
-        shared = pr_gate.classify_changes("template", [("M", "build/Dockerfile"), *entries])
+        shared = pr_gate.classify_changes([("M", "build/Dockerfile"), *entries])
         self.assertIn("*", shared["docker_targets"])
 
     def test_markdown_retains_other_owners_and_their_tools(self):
-        workflow = pr_gate.classify_changes("template", [("M", ".github/workflows/README.md")])
+        workflow = pr_gate.classify_changes([("M", ".github/workflows/README.md")])
         self.assertEqual(workflow["checks"], ["secrets", "docs", "workflows"])
-        verification = pr_gate.classify_changes("template", [("A", "tests/verification/README.md")])
+        verification = pr_gate.classify_changes([("A", "tests/verification/README.md")])
         self.assertEqual(verification["checks"], ["secrets", "docs", "python_checks"])
         self.assertIn("go", verification["mise_tools"].split())
         self.assertTrue(verification["needs_go_cache"])
@@ -95,10 +91,9 @@ class ComposableSelection(unittest.TestCase):
             "docs/architecture/messaging/delivery.md",
             "internal/platform/event/README.md",
             "api/README.md",
-            "dev/templates/product.md",
         ):
             with self.subTest(path=path):
-                plan = pr_gate.classify_changes("template", [("M", path)])
+                plan = pr_gate.classify_changes([("M", path)])
                 self.assertEqual(plan["checks"], ["secrets", "docs"])
                 self.assertFalse(plan["needs_go_cache"])
                 self.assertFalse(plan["needs_tools_cache"])
@@ -107,7 +102,6 @@ class ComposableSelection(unittest.TestCase):
 
     def test_mixed_edits_and_deletions_stay_composable(self):
         plan = pr_gate.classify_changes(
-            "template",
             [
                 ("M", "README.md"),
                 ("A", "services/orders/internal/logic/order.go"),
@@ -122,7 +116,6 @@ class ComposableSelection(unittest.TestCase):
 
     def test_new_stage5_service_does_not_require_hardcoded_policy(self):
         plan = pr_gate.classify_changes(
-            "template",
             [("A", "services/orders/internal/logic/create_test.go")],
         )
         self.assertEqual(plan["checks"], ["secrets", "go", "process_contracts"])
@@ -132,7 +125,6 @@ class ComposableSelection(unittest.TestCase):
 
     def test_platform_edit_runs_go_without_docker_or_contracts(self):
         plan = pr_gate.classify_changes(
-            "template",
             [("M", "internal/platform/outbox/publication.go")],
         )
         self.assertEqual(plan["checks"], ["secrets", "go"])
@@ -141,14 +133,12 @@ class ComposableSelection(unittest.TestCase):
 
     def test_transport_platform_edit_includes_process_contracts(self):
         plan = pr_gate.classify_changes(
-            "template",
             [("M", "internal/platform/web/server.go")],
         )
         self.assertEqual(plan["checks"], ["secrets", "go", "process_contracts"])
 
     def test_contract_and_migration_selection(self):
         proto_plan = pr_gate.classify_changes(
-            "template",
             [("M", "api/proto/rates/v1/rates.proto")],
         )
         self.assertEqual(proto_plan["checks"], ["secrets", "contracts", "process_contracts"])
@@ -156,7 +146,6 @@ class ComposableSelection(unittest.TestCase):
         self.assertIn("buf", proto_plan["mise_tools"])
 
         sql_plan = pr_gate.classify_changes(
-            "template",
             [("A", "services/orders/migrations/00001_init.sql")],
         )
         self.assertEqual(sql_plan["checks"], ["secrets", "migrations"])
@@ -164,7 +153,6 @@ class ComposableSelection(unittest.TestCase):
 
     def test_docker_selection_targets_service_or_all(self):
         cfg_plan = pr_gate.classify_changes(
-            "template",
             [("M", "services/rates/etc/rates.yaml")],
         )
         self.assertEqual(cfg_plan["checks"], ["secrets", "docker"])
@@ -172,7 +160,6 @@ class ComposableSelection(unittest.TestCase):
         self.assertTrue(cfg_plan["needs_docker_cache"])
 
         df_plan = pr_gate.classify_changes(
-            "template",
             [("M", "build/Dockerfile")],
         )
         self.assertEqual(df_plan["checks"], ["secrets", "docker"])
@@ -187,25 +174,39 @@ class ComposableSelection(unittest.TestCase):
         self.assertTrue({"rates/rates", "quotes/quotes"} <= selected)
         self.assertNotIn("standalone/standalone", selected)
         for change in (("D", "services/old/etc/old.yaml"), ("M", "build/Dockerfile")):
-            plan = pr_gate.classify_changes("template", [change, rates])
+            plan = pr_gate.classify_changes([change, rates])
             self.assertEqual(pr_gate.select_runtime_images(targets, plan["docker_targets"]), set(targets))
 
-    def test_product_mode_omits_template_only_checks(self):
-        plan = pr_gate.classify_changes(
-            "product",
-            [
-                ("M", "services/solo/internal/logic/doublelogic.go"),
-                ("M", "dev/pr_gate.py"),
-            ],
-            has_migrations_tool=False,
-        )
-        self.assertNotIn("python_checks", plan["checks"])
-        self.assertNotIn("process_contracts", plan["checks"])
-        self.assertNotIn("migrations", plan["checks"])
-        self.assertIn("go", plan["checks"])
+    def test_shared_database_selection_includes_roles_and_peers(self):
+        targets = {
+            "orders/orders": dict(postgres=True, peers=["catalog/catalog"]),
+            "orders/relay": dict(postgres=True),
+            "orders/pulse": dict(),
+            "catalog/catalog": dict(),
+            "audit/audit": dict(postgres=True),
+        }
+        group = {"orders/orders", "orders/relay", "catalog/catalog"}
+        for selected in group:
+            with self.subTest(selected=selected):
+                self.assertEqual(pr_gate.select_runtime_images(targets, [selected]), group)
+        self.assertEqual(pr_gate.select_runtime_images(targets, ["orders/pulse"]), {"orders/pulse"})
+
+    def test_binding_inputs_require_fresh_outputs(self):
+        for path in (
+            "dev/bindings.py", "dev/tools.sh", "tests/compatibility/test_bindings.py",
+            "buf.gen.yaml", "buf.yaml", "internal/gen/ratesv1/rates.pb.go",
+            "tests/adoption/testdata/messaging/api/events/orders/v1/order.proto",
+            "tests/adoption/testdata/messaging/internal/gen/ordersv1/order.pb.go",
+            "services/standalone/internal/handler/routes.go",
+            "services/quotes/internal/types/types.go", "services/rates/internal/server/ratesserver.go",
+        ):
+            with self.subTest(path=path):
+                plan = pr_gate.classify_changes([("M", path)])
+                self.assertIn("contracts", plan["checks"])
+                self.assertTrue(plan["needs_tools_cache"])
 
     def test_golangci_edit_enables_lint_all(self):
-        plan = pr_gate.classify_changes("template", [("M", ".golangci.yml")])
+        plan = pr_gate.classify_changes([("M", ".golangci.yml")])
         self.assertTrue(plan["lint_all"])
         self.assertTrue(plan["go_full_tests"])
 
@@ -231,7 +232,7 @@ class GoScopeResolution(unittest.TestCase):
         })
 
     def test_module_change_keeps_full_tests_and_both_lint_scopes(self):
-        plan = pr_gate.classify_changes("template", [
+        plan = pr_gate.classify_changes([
             ("M", "go.sum"),
             ("M", "tests/contract/peer_test.go"),
             ("M", "services/standalone/internal/logic/doublelogic.go"),
@@ -255,7 +256,7 @@ class GoScopeResolution(unittest.TestCase):
             self.assertIn("./services/standalone/cmd/standalone", scope["test_pkgs"])
             self.assertNotIn("./services/rates/internal/logic", scope["test_pkgs"])
             self.assertEqual(scope["plain_lint_pkgs"], ["./services/standalone/internal/logic"])
-            self.assertEqual(verify.service_cases("template", scope["module_path"], scope["test_pkgs"]),
+            self.assertEqual(verify.required_tests(scope["module_path"], scope["test_pkgs"]),
                              {(scope["module_path"] + "/services/standalone/internal/handler", "TestHTTPOperation")})
         finally:
             os.chdir(cwd)
@@ -297,7 +298,9 @@ class GoResults(unittest.TestCase):
         self.handler = "services/billing/internal/handler"
         folder = self.root / self.handler
         folder.mkdir(parents=True)
-        (folder.parent.parent / "service.profile").write_text('{"name":"billing","kind":"api"}')
+        policy = self.root / "dev/policy/service-tests.json"
+        policy.parent.mkdir(parents=True)
+        policy.write_text(json.dumps({self.handler + "/handler.go": ["TestHTTPOperation"]}))
         (folder / "handler.go").write_text("package handler\n")
         self.tests = folder / "operation_test.go"
         self.other = 'package handler\nimport "testing"\nfunc TestOther(t *testing.T) {}\n'
@@ -315,7 +318,7 @@ class GoResults(unittest.TestCase):
             sys.executable, "-IB", "-c",
             f"import sys, json; sys.path.insert(0, {str(ROOT / 'dev')!r}); import verify; "
             "packages = sys.argv[1:]; "
-            "expected = verify.service_cases('product', 'example.org/unit', packages); "
+            "expected = verify.required_tests('example.org/unit', packages); "
             "print(json.dumps(verify.suite('race', packages, expected)))",
             *packages,
         ], cwd=self.root, env=env, text=True, capture_output=True)
@@ -335,9 +338,11 @@ class GoResults(unittest.TestCase):
         self.assertEqual(meta["without_tests"], ["example.org/unit"])
         self.suite(["./" + self.handler], "Missing required race tests")
         self.tests.write_text(self.other)
-        self.suite(["./..."], "Missing required race tests")
+        self.suite(["./..."], "TestHTTPOperation")
         self.tests.write_text(self.other + "func TestHTTPOperation(t *testing.T) { t.SkipNow() }\n")
         self.suite(["./..."], "Unexpected skip")
+        self.tests.write_text(self.other + "func TestHTTPOperation(t *testing.T) { t.FailNow() }\n")
+        self.suite(["./..."], "race failed")
         self.tests.write_text(self.other + "func TestHTTPOperation(t *testing.T) {}\n")
         cases, meta, _ = self.suite([".", "./" + self.handler])
         self.assertEqual({case["name"] for case in cases}, {"TestOther", "TestHTTPOperation"})
@@ -353,18 +358,37 @@ class GoResults(unittest.TestCase):
             with self.subTest(status=status):
                 if status == "D":
                     self.tests.unlink()
-                plan = pr_gate.classify_changes("product", [(status, str(self.tests.relative_to(self.root)))])
+                plan = pr_gate.classify_changes([(status, str(self.tests.relative_to(self.root)))])
                 scope = pr_gate.resolve_go_scope(plan["changed_go"], plan["go_full_tests"])
                 self.assertEqual(scope["test_pkgs"], ["./" + self.handler] if status == "A" else ["./..."])
-                self.suite(scope["test_pkgs"], "Missing required race tests")
+                self.suite(scope["test_pkgs"], "TestHTTPOperation")
+
+    def test_deleted_one_shot_case_cannot_pass_on_unrelated_results(self):
+        package = "dev/internal/profile"
+        fixture = self.root / package
+        fixture.mkdir(parents=True)
+        for name in ("profile.go", "profile_test.go"):
+            (fixture / name).write_bytes((ROOT / package / name).read_bytes())
+        (fixture / "other_test.go").write_text(
+            'package profile\nimport "testing"\nfunc TestOther(t *testing.T) {}\n')
+        selected = ["./" + package]
+        tests = fixture / "profile_test.go"
+        original = tests.read_bytes()
+        tests.unlink()
+        self.suite(selected, "TestOneShotWorkerCase")
+        self.suite(["./..."], "TestOneShotWorkerCase")
+        tests.write_bytes(original)
+        cases, _, _ = self.suite(selected)
+        self.assertIn("TestOneShotWorkerCase", {case["name"] for case in cases})
 
     def test_duplicate_or_unfinished_named_test(self):
         self.tests.write_text(self.other + "func TestHTTPOperation(t *testing.T) {}\n")
-        _, _, stream = self.suite(["./..."])
+        selected = ["./" + self.handler]
+        _, _, stream = self.suite(selected)
         passed = next(line for line in stream.splitlines(keepends=True)
                       if json.loads(line).get("Test") == "TestOther" and json.loads(line)["Action"] == "pass")
-        self.suite(["./..."], "Unexpected result", stream.replace(passed, passed * 2))
-        self.suite(["./..."], "Missing terminal results", stream.replace(passed, ""))
+        self.suite(selected, "Unexpected result", stream.replace(passed, passed * 2))
+        self.suite(selected, "Missing terminal results", stream.replace(passed, ""))
 
     def test_reject_incomplete_duplicate_and_unsuccessful_streams(self):
         _, _, stream = self.suite(["."])
@@ -377,17 +401,21 @@ class GoResults(unittest.TestCase):
 
 class MessagingShardsAndFailureOutput(unittest.TestCase):
     def test_messaging_shards_partition_inventory_exactly(self):
-        cwd = os.getcwd()
-        os.chdir(ROOT)
-        try:
+        with chdir(ROOT):
             full = verify.messaging_tests()
             core = verify.messaging_tests("core")
-            exports = verify.messaging_tests("exports")
-            self.assertEqual(set(core) & set(exports), set())
-            self.assertEqual(set(core) | set(exports), set(full))
-            self.assertTrue(all(line.split()[0] in {"tests/adoption", "tests/integration"} for line in exports))
-        finally:
-            os.chdir(cwd)
+            integration = verify.messaging_tests("integration")
+            self.assertEqual(set(core) & set(integration), set())
+            self.assertEqual(set(core) | set(integration), set(full))
+            self.assertEqual({line.split()[0] for line in integration}, {"tests/adoption", "tests/integration"})
+            module = verify.output("go", "list", "-m")
+            packages = verify.output(
+                "go", "list", "-mod=readonly", "-tags=messaging", "-f",
+                "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}",
+                "./tests/...", "./tests/adoption/testdata/messaging/...",
+            )
+            tested = {line.split()[0] for line in full if line.startswith("tests/")}
+            self.assertEqual({pkg.removeprefix(module + "/") for pkg in packages.split()}, tested)
 
     def test_suite_failure_prints_assertion_detail_and_summary(self):
         with tempfile.TemporaryDirectory() as work:
@@ -438,7 +466,7 @@ class MainGuardBisectAndDeepPlan(unittest.TestCase):
             git("commit", "-qm", "move")
             after = pr_gate.diff_entries("HEAD^", "HEAD")
             self.assertEqual(before, after)
-            self.assertTrue(pr_gate.classify_changes("template", after)["go_full_tests"])
+            self.assertTrue(pr_gate.classify_changes(after)["go_full_tests"])
             files = main_guard.changed_files("HEAD^", "HEAD")
             self.assertTrue(main_guard.classify_deep(files)["run_data"])
 
@@ -485,21 +513,36 @@ class MainGuardBisectAndDeepPlan(unittest.TestCase):
             self.assertEqual(result["culprit_subject"], "commit-4")
             self.assertEqual(result["commits_in_range"], 6)
 
+    def test_deep_plan_keeps_fixture_dependencies_with_readme(self):
+        for path, data in (
+            ("services/standalone/internal/logic/doublelogic.go", True),
+            ("dev/evidence.py", True),
+            ("internal/platform/local/config.go", True),
+            ("internal/platform/peer/client.go", False),
+            ("internal/platform/testkit/mtls/cert.go", False),
+        ):
+            for files in ([path], ["README.md", path], [path, "README.md"]):
+                with self.subTest(files=files):
+                    self.assertEqual(main_guard.classify_deep(files),
+                                     dict(run_data=data, run_messaging=True, run_images_security=True))
+
     def test_deep_plan_skips_unrelated_suites(self):
         docs_only = main_guard.classify_deep(["README.md", "docs/roadmap.md"])
         self.assertFalse(any(docs_only.values()))
 
         pg_only = main_guard.classify_deep(["internal/platform/postgres/pool.go"])
         self.assertTrue(pg_only["run_data"])
-        self.assertFalse(pg_only["run_messaging"])
-        self.assertFalse(pg_only["run_product"])
+        self.assertTrue(pg_only["run_messaging"])
         self.assertTrue(pg_only["run_images_security"])
 
         svc_only = main_guard.classify_deep(["services/quotes/internal/logic/quotelogic.go"])
         self.assertFalse(svc_only["run_data"])
         self.assertFalse(svc_only["run_messaging"])
-        self.assertFalse(svc_only["run_product"])
         self.assertTrue(svc_only["run_images_security"])
+
+        for path in ("tests/integration/messaging_images_test.go", "tests/integration/jetstream/jetstream_test.go",
+                     "tests/adoption/worker_recovery_test.go", "tests/fixtures/pgtest/cluster.go"):
+            self.assertTrue(main_guard.classify_deep([path])["run_messaging"], path)
 
 
 if __name__ == "__main__":

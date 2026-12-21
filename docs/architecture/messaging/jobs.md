@@ -36,7 +36,7 @@ The due time defines eligibility. Actual execution can be late because of databa
 
 ## Draft expiry
 
-Use `DraftExpiryCheck` as the first brokerless fixture. Save `app.order_draft` and insert a scheduled job carrying the owner scope, draft ID and expected revision in the same transaction. The database row holds the deadline. Restart after that deadline with no NATS process, configuration or credentials. In the later mixed fixture a draft may owe both expiry and publication. Count the two job kinds separately, with exactly one publication obligation per accepted fact.
+The [Orders expiry worker](../../../tests/adoption/testdata/messaging/services/orders/internal/expiryworker/) handles `DraftExpiryCheck`. Save `app.order_draft` and insert a scheduled job carrying the owner scope, draft ID and expected revision in the same transaction. The database row holds the deadline. Restart after that deadline with no NATS process, configuration or credentials. A draft can owe both expiry and publication. Count the two job kinds separately, with exactly one publication obligation per accepted fact.
 
 The worker makes the following conditional change on the transaction used for JobCompleteTx. Here the example includes tenant scope. Use the same key shape as the owning table.
 
@@ -109,4 +109,18 @@ For publication use normal bounded retries. Use `ScheduledAt` for the initial kn
 
 **A partial leader can discard another queue's job.** Deploy an old worker knowing A and a new one knowing A and B. Kill the worker during B. Elect the old leader. The same rescuer discards an unknown kind even if attempts remain. [FetchOnlyKnownKinds](https://github.com/riverqueue/river/blob/v0.51.2/client.go#L156-L167) controls fetching and leaves schema-wide maintenance exposed.
 
-Start with identical worker replicas for the owner, each with a unique client ID and complete registration of every outstanding kind and argument version. Match retention, rescue and retry settings on every leader candidate. Keep old decoders for restored and parked work. Set [LeaderElectionDisabled](https://github.com/riverqueue/river/blob/v0.51.2/client.go#L265-L279) on partial registries only when qualified leaders remain. Without an eligible leader scheduling and maintenance can stall. Test turnover with old scheduled, retryable and stuck jobs. Separate specialized worker commands when independent availability or capacity warrants them.
+## Add a job kind
+
+The [Orders commands](../../../tests/adoption/testdata/messaging/services/orders/cmd/) share a database. Both can lead maintenance. Each fetches just one queue.
+
+| Command | Executes with `jobs.Register` | Knows through `jobs.RegisterMaintenance` |
+| --- | --- | --- |
+| `orders-jobs` | Draft expiry on `default` | Publication arguments |
+| `orders-worker` | Publication on `publish` | Expiry arguments |
+
+1. Define the argument type and handler in the owning service. Keep decoders for versions and aliases that can still appear in scheduled, retryable, exhausted or restored work.
+2. Update the owner's registry in Go. Register a real handler on every process that fetches that queue. Register the argument type for maintenance on the other leaders. A maintenance registration provides no executor. Keep broker access in the relay.
+3. Use the same [retention, rescue and retry policy](../../../internal/platform/jobs/client.go) on all leader candidates. Replace incompatible leaders and executors before enabling the writer. The startup check refuses a kind already present in PostgreSQL that the registry does not know. It cannot protect a running old leader from future inserts.
+4. Run [TestWorkerRecovery](../../../tests/adoption/worker_recovery_test.go) and [the expiry cases](../../../tests/adoption/testdata/messaging/services/orders/internal/expiryworker/recovery_test.go). Check that expiry can proceed while the broker is down, interrupted work survives leader replacement and the original publication reaches its destination after recovery. Artificially aging a claim tests rescue behavior only. Measure actual recovery latency separately.
+
+Roll back only while the previous processes understand all outstanding kinds. Otherwise fence new writers and keep compatible workers running until the obligations are resolved.

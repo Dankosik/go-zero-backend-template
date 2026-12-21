@@ -1,13 +1,12 @@
 # Disposable draft producer
 
-This fixture uses a synthetic buyer and an isolated Catalog. The clean product exporter omits both services. From the template root, check the Catalog deadline on loopback and then exercise the mounted route. The second test requires Docker.
+This fixture uses a synthetic buyer and an isolated Catalog. Exercise the mounted route from the repository root with Docker available.
 
 ```sh
-go test -count=1 -run '^TestCatalogBudget$' ./tests/adoption/testdata/messaging/services/orders/internal/logic
 go test -count=1 -tags messaging -run '^TestOrdersReplay$' ./tests/adoption/testdata/messaging/services/orders/internal/handler
 ```
 
-`TestOrdersReplay` builds [Catalog](../catalog/cmd/catalog/main.go), provisions the Orders database and mounts the REST route on two independent service contexts. It blocks publication inside the winning transaction, observes two competing inserts waiting in PostgreSQL and checks the committed rows from a fresh connection. It also checks refusal, rollback, access revocation and replay with Catalog stopped. The [process rehearsal](../../../../../e2e/messaging_test.go) exercises a lost COMMIT reply and the relay separately.
+The test builds [Catalog](../catalog/cmd/catalog/main.go), provisions the Orders database and mounts the REST route on two independent service contexts. It blocks publication inside the winning transaction, observes two competing inserts waiting in PostgreSQL and checks the committed rows from a fresh connection. It also checks refusal, rollback, access revocation and replay with Catalog stopped. The [process rehearsal](../../../../../e2e/messaging_test.go) exercises a lost COMMIT reply and the relay separately.
 
 ## Save a draft
 
@@ -24,9 +23,7 @@ curl -i http://127.0.0.1:8080/v1/drafts \
 
 The fixture accepts a positive int32 quantity and a nonnegative expected unit amount in USD minor units. Explicit zero is an offer check. Missing or null amount fails validation. The synthetic grant covers this product only. If configured, `ORDERS_ACCESS_FILE` must contain exactly `allow` on each attempt. Catalog appends one line per lookup to `CATALOG_CALLS` when configured.
 
-An authorized retry reads the saved decision on the primary before requesting capacity or calling Catalog. Startup and `/readyz` execute a bounded, zero-row query under the API login to check access to the columns used for replay. An empty receipt table passes. The API stays ready while only Catalog is down.
-
-On a miss, Orders reserves 900 ms of its 1,800 ms request budget for persistence and the response. This includes the [peer client's 50 ms caller reserve](../../../../../../docs/decisions/foundation.md#what-starts). Catalog gets the remaining time up to 400 ms. With 900 ms or less left, Orders skips Catalog, rechecks for a concurrent receipt and returns 504 if the key is still unbound. The accepted price is the peer snapshot at lookup time. Placement would require its own decision.
+An authorized retry reads the saved decision on the primary before requesting capacity or calling Catalog. Startup and `/readyz` execute a bounded, zero-row query under the API login to check access to the columns used for replay. An empty receipt table passes. The API stays ready while only Catalog is down. On a miss, the API reserves 900 ms of its 1,800 ms request budget for persistence and the response. The Catalog lookup has a separate 400 ms cap. The accepted price is the peer snapshot at lookup time. Placement would require its own decision.
 
 The [Orders image probe](smoke/orders/smoke_test.go) checks the saved key and a new intent once each during a Catalog outage. During startup and drain setup, Catalog may still be connecting after Orders reports ready. Only an explicit 503 permits another attempt within the probe deadline, with the same buyer, key and payload. The durable receipt makes that retry safe. Keep this policy specific to operations with verified replay.
 
@@ -44,16 +41,23 @@ The API claims the creation key on the draft under Read Committed. The claim cov
 | 502 / 503 | Invalid peer reply or dependency unavailable. Retry within budget. |
 | 504 | The deadline prevented acceptance before COMMIT. |
 
-## Publication
+## Publication and expiry
 
-[orders-worker](cmd/orders-worker/main.go) loads its own [PostgreSQL and JetStream settings](etc/orders-worker.yaml). Before starting the shared River process, it checks that the worker login can read the columns used to look up the publication binding. If this check fails, the process exits before taking publication or draft expiry jobs. Before each send it checks the saved route, typed payload and digest against the immutable receipt. The API has neither broker access nor a worker registry. A failed or uncertain send stays subject to River retry and recovery. Investigate retained exhausted jobs through [orders-repair](cmd/orders-repair/main.go).
+Both commands use the [Orders worker grants](migrations/00002_river.sql) and the [Orders registry](internal/jobregistry/registry.go). The API saves obligations under the application login. It needs neither a broker connection nor a worker registry.
 
-The process tests set `RELAY_BEFORE_PUBLISH_FILE` or `RELAY_PUBACK_FILE` to pause the worker at a publication boundary, and `RELAY_REVOKE_ORDERS=1` to deny authorization. These controls belong only to the disposable fixture.
+* [orders-jobs](cmd/orders-jobs/main.go) uses [PostgreSQL alone](etc/orders-jobs.yaml) to execute expiry checks on `default`. Before starting River it checks the worker login can read the draft identity, state, revision and deadline and update the status and revision. Missing grants stop startup before a claim can consume the last attempt. The process can rescue a stranded publication while JetStream is offline.
+* [orders-worker](cmd/orders-worker/main.go) uses [PostgreSQL and JetStream](etc/orders-worker.yaml) to execute `publish`. It checks access to the publication binding before starting River. Before each send it checks the saved route, typed payload and digest against the immutable receipt. A failed or uncertain send stays subject to River retry and recovery. Investigate exhausted jobs through [orders-repair](cmd/orders-repair/main.go).
 
-The Catalog RPC source is [catalog.proto](../../api/proto/catalog/v1/catalog.proto). To regenerate the test bindings with the repository's pinned plugins on PATH, run the following from the template root.
+Either command can become the maintenance leader for the entire database. When adding a kind, register its handler on the executing command and its argument type with `jobs.RegisterMaintenance` on every other leader. Deploy those readers before enabling any new writes. Retain decoders and aliases for all retryable, parked or restorable work. Before rollback, stop incompatible writes and keep compatible leaders until the older readers can handle every retained job.
+
+The [worker rehearsal](../../../../worker_recovery_test.go) builds both commands directly. With the [messaging prerequisites](../../../../../messaging.md#reproduce-a-failure) available, run it from the repository root.
 
 ```sh
-cd tests/adoption/testdata/messaging
-buf lint api/proto
-buf generate api/proto --template '{"version":"v2","plugins":[{"local":"protoc-gen-go","out":"internal/gen","opt":"module=example.com/backend/tests/adoption/testdata/messaging/internal/gen"},{"local":"protoc-gen-go-grpc","out":"internal/gen","opt":"module=example.com/backend/tests/adoption/testdata/messaging/internal/gen"}]}'
+go test -tags messaging -count=1 -timeout=15m -run '^TestWorkerRecovery$' ./tests/adoption
 ```
+
+The test kills real claimants and moves their `attempted_at` timestamps back two minutes to exercise rescue. River elects the replacement on its usual lease. The run establishes no production recovery time. The delivery and image checks start the relay separately from expiry.
+
+Only the fixture uses `EXPIRY_HOLD_FIRST=1` to block the first local attempt, `RELAY_BEFORE_PUBLISH_FILE` and `RELAY_PUBACK_FILE` to pause delivery, and `RELAY_REVOKE_ORDERS=1` to deny authorization.
+
+See the [generation guide](../../../../../../api/README.md) to rebuild the [Catalog](../../api/proto/catalog/v1/catalog.proto) and [event](../../api/events/orders/events/v1/order_drafted.proto) bindings.

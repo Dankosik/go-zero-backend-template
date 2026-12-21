@@ -4,17 +4,11 @@
 
 ## Decision
 
-The service opens the resources its operation requires. On a partial startup failure release the dependencies already opened. The [Notes checks](../../tests/data.md) cover independent selection of PostgreSQL and cache and distinguish readiness for authoritative writes from optional cached reads.
-
 Give each service a database. The operator owns the database and schemas `app` and `migrations`. A stable migration login owns the objects it creates there. Each migration grants specific operations on specific objects to the runtime login. Use direct logins without administrative attributes or additional memberships. Check each connection and audit effective privileges after changes, including inherited defaults on new objects.
 
 Use one native pgx pool per process, role and purpose. The service defines its atomic operation. Its adapter passes the same `pgx.Tx` to each participating write. An operation that promises safe replay records the accepted outcome in that transaction. Readiness checks the required projection under the serving login. Startup never applies schema changes.
 
-Share [bounded rollback and commit classification](../../internal/platform/postgres/transaction.go) across owners. Keep admission, receipt replay, independent outcome checks and retry policy with the service. Inspect the [transaction contract](../../internal/platform/postgres/README.md#further-boundaries) before interpreting a deadline as a refusal.
-
 Check replay columns and lookup keys at startup and on readiness probes. A service that can replay local receipts stays ready during a peer outage. Before taking deliveries, check the worker's required grants, including quarantine updates. Missing permissions at startup stop the whole command, including other queues registered in that process. Release verification alone cannot detect a later change to grants.
-
-The [standard receipt](../../internal/platform/idempotency/README.md) uses the PostgreSQL unique key to elect the writer across replicas. The service supplies scope and intent comparison. After a conflict, read the winner in a new Read Committed statement on the same transaction. The pinned go-zero `SingleFlight` shares a result only during overlapping calls in one process. `LockedCalls` serializes calls in that process and runs each function. Neither stores a decision for a restarted replica or gives a waiter independent cancellation. Keep specialized receipts with the service when the business row elects the winner.
 
 Ship a separate Goose command only with the PostgreSQL selection. An operator admits one immutable release per database, including source, application digest, migrator and ordered SQL. Run it before admitting new writers. The session that runs the SQL holds the advisory lock. Check the actual history, schema and permissions and rehearse both readers and writers across the rollback window. Until there is a previous release the [data checks](../../tests/data.md) use a fixture. A rehearsal cannot authorize a production release.
 
@@ -24,17 +18,11 @@ When jobs are selected, the approved manifest includes the native River line, pi
 
 ## Alternatives and consequences
 
-The pinned go-zero `sqlx.TransactCtx` passes a `Session` backed by `database/sql` and converts panic to error. River participants require the original native pgx transaction. The pinned `pgx.BeginFunc` fits simple work that can use the same context for begin, commit and rollback. A canceled request can leave that context unusable for cleanup. The [single-session exercise](../../tests/data.md#atomic-edits) requires a bounded rollback and successful reuse. The [Inbox exercise](../../tests/adoption/testdata/messaging/services/audit/internal/consumer/transaction_test.go) checks the database from a second session and distinguishes a confirmed abort from an unknown commit before choosing the delivery action.
-
-The [release check](../operations/release.md#postgresql-artifacts) compares the migration executable to its Linux build and binary scan, verifies its notices and binds the manifest from packaging to the image smoke result. A missing proof stops the handoff. The local signing rehearsal establishes no production authority.
+The [release check](../operations/release.md#postgresql-artifacts) compares the migration executable to its Linux build and binary scan, verifies its notices and binds the manifest from packaging to the image smoke result. A missing proof stops the handoff. Deployment approval and signing belong to the operator.
 
 Before each pending file the Goose provider acquires its session lock and checks for existing objects under any pending concurrent index name. Repeating this check with UpByOne prevents a prior file in the same batch from masking a different definition through IF NOT EXISTS. A valid index with no matching version still requires operator reconciliation.
 
-Goose groups statements but permits SQL that takes over its transaction. The [runner](../../dev/migrate/main.go) ignores quoted content and line comments when checking top-level commands and identifying the single supported concurrent index. It executes the original bytes through Goose. Keep syntax and migration lint in the packaging step. Operators handle index drops and reindexing separately because a pending create's name alone cannot establish recovery for those operations.
-
 The [source check](../../dev/migrations.py) requires an unchanged migration prefix for every owner under `services/`. Template fixtures under `tests/adoption/testdata/` start with disposable databases. Their schemas can evolve in place. The check still requires each fixture owner, ordered migration names, exact committed contents and Squawk 2.75.0 lint of each Up section.
-
-A migration's version, full filename and bytes are part of its identity. Descriptions can repeat across different versions. Keep the original SQL files when adding an unrelated capability and choose a new version above the existing sequence.
 
 [The runner](../../dev/migrate/history.go) records each admitted version, name, hash and first admitting manifest before applying SQL. On an empty database it creates both the source ledger and Goose's initial journal row inside a single transaction using the Goose store. The checked object list and owner-supplied verification query accompany the release. Preserve the externally approved manifest even after a failed attempt. The owner's ability to change database objects makes this an audit aid, never an independent trust root.
 

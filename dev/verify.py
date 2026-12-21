@@ -41,42 +41,9 @@ def commit(sha):
     return sha
 
 
-def repository_mode():
-    mode = Path("dev/policy/mode").read_text().strip()
-    provenance = Path(".foundation.json")
-    index = Path(".foundation-files.json")
-    if mode == "template":
-        require(not provenance.exists() and not index.exists(), "Template cannot have product provenance")
-        for name in ("dev/template_checks.py", "dev/product.sh", "dev/policy/service-tests.json",
-                     "dev/policy/contract-tests.txt", "dev/policy/data-tests.txt", "dev/policy/messaging-tests.txt"):
-            require(Path(name).is_file() and not Path(name).is_symlink(), f"Missing template input: {name}")
-    else:
-        require(mode == "product" and provenance.is_file() and index.is_file()
-                and not provenance.is_symlink() and not index.is_symlink(), "Repository mode and provenance disagree")
-        data = json.loads(provenance.read_bytes())
-        initial = json.loads(index.read_bytes())
-        require(initial["version"] == 1 and initial["profile"] == mode and data["generator_version"] == "1"
-                and re.fullmatch("[0-9a-f]{40}", data["source_commit"])
-                and data["module"] == output("go", "list", "-m")
-                and initial["files"][provenance.name]["sha256"] == digest(provenance),
-                "Product module, provenance and inventory disagree")
-    return mode
-
-
-def template():
-    require(repository_mode() == "template", "Command requires the template policy")
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    try:
-        import template_checks
-        return template_checks
-    finally:
-        sys.path.pop(0)
-
-
 def revision(action, base=None):
     tested = commit(output("git", "rev-parse", "HEAD"))
     parents = output("git", "show", "-s", "--format=%P", tested).split()
-    mode = repository_mode()
     require(output("git", "rev-parse", "--is-shallow-repository") == "false",
             "Fetch full history before verification")
     head = None
@@ -93,57 +60,26 @@ def revision(action, base=None):
             group = payload["merge_group"]
             base = commit(group["base_sha"])
             require(tested == group["head_sha"], "Unexpected merge group revision")
-        elif event == "push":
-            require(payload["ref"] == "refs/heads/main" and payload["after"] == tested
-                    and not payload["deleted"], "Unexpected push")
-            base = payload["before"]
-            if base == "0" * 40:
-                require(payload["created"], "Missing previous push revision")
-                base = None
         elif event == "workflow_dispatch":
             base = payload["inputs"]["base"]
-            if "CI_PART" in ENV:
-                parallel = mode == "template" and payload["inputs"].get("parallel") in ("true", True)
-                require(ENV["CI_PART"] in (("product", "template") if parallel else ("serial",)),
-                        "Unexpected verification part for this dispatch")
-        elif event == "schedule":
-            require(ENV["GITHUB_REF"] == "refs/heads/main" and ENV["GITHUB_REF_PROTECTED"] == "true",
-                    "Nightly verification requires protected main")
-            base = commit(ENV["NIGHTLY_BASE"])
         else:
             raise SystemExit("Unsupported GitHub event")
-    if action == "candidate" and ENV.get("GITHUB_ACTIONS") == "true":
-        require(ENV["GITHUB_EVENT_NAME"] == "workflow_dispatch"
-                and ENV["GITHUB_REF"] == "refs/heads/main" and ENV["GITHUB_REF_PROTECTED"] == "true"
-                and tested == ENV["GITHUB_SHA"], "Candidates require a dispatch on protected main")
-        event = "workflow_dispatch"
-    if action not in ("security", "images", "product"):
+    if action not in ("security", "images"):
         if base is None:
-            require(not parents and action in ("bootstrap", "hosted"),
+            require(not parents and action == "bootstrap",
                     "Bootstrap requires a genuine root commit. Supply the previous revision.")
         else:
             require(commit(base) != tested, "Refusing to compare the revision with itself")
             subprocess.run(["git", "merge-base", "--is-ancestor", base, tested], check=True)
     require(not output("git", "status", "--porcelain", "--untracked-files=all"),
             "Verification requires a clean checkout, including untracked files")
-    return dict(schema=1, mode=mode, action=action, event=event, tested=tested,
-                subject=ENV.get("REPO_CANDIDATE_ID") if action == "candidate" else None,
-                version=ENV.get("REPO_CANDIDATE_VERSION") if action == "candidate" else None,
+    return dict(schema=1, action=action, event=event, tested=tested,
                 tree=output("git", "rev-parse", "HEAD^{tree}"), base=base, head=head,
                 repository=ENV.get("GITHUB_REPOSITORY", "local"),
                 repository_id=ENV.get("GITHUB_REPOSITORY_ID"),
                 run_id=ENV.get("GITHUB_RUN_ID", "local"), attempt=int(ENV.get("GITHUB_RUN_ATTEMPT", 1)),
                 workflow=ENV.get("GITHUB_WORKFLOW_REF"), workflow_sha=ENV.get("GITHUB_WORKFLOW_SHA"),
-                ref=ENV.get("GITHUB_REF"), policy=digest("dev/policy/mode"))
-
-
-def profile(inputs):
-    event = inputs["event"]
-    if event == "push":
-        return "integrity", "main push"
-    if inputs["mode"] == "product" or event in ("schedule", "workflow_dispatch"):
-        return "full", "product or explicit full verification"
-    return template().profile(inputs)
+                ref=ENV.get("GITHUB_REF"))
 
 
 def active_packages(files, *, smoke=False):
@@ -169,6 +105,12 @@ def active_packages(files, *, smoke=False):
     return packages
 
 
+def active_handwritten(files):
+    dirs = {str(Path(path).parent) for path in service_tests()}
+    dirs.update(("internal/platform/local", "internal/platform/web", "internal/platform/peer", "dev/repo"))
+    active_packages({p for p in files if str(Path(p).parent) in dirs})
+
+
 def active_sources(folder):
     inputs = json.loads((folder / "inputs.json").read_bytes())
     revisions = [inputs["tested"]] if not inputs["base"] else [inputs["base"], inputs["tested"]]
@@ -176,9 +118,8 @@ def active_sources(folder):
         "git", "diff-tree", "--root", "--no-commit-id", "-r", "--no-renames", "--diff-filter=AMT",
         "--name-only", "-z", *revisions, "--", "*.go"])
     files = {os.fsdecode(p) for p in changed.split(b"\0") if p}
-    if inputs["mode"] == "template":
-        template().active_sources(files)
-    active_packages({p for p in files if re.match(r"(?:(?:dev/)?internal/probe|services/[^/]+/smoke)/", p)},
+    active_handwritten(files)
+    active_packages({p for p in files if re.search(r"^(?:dev/)?internal/probe/|(?:^|/)services/[^/]+/smoke/", p)},
                     smoke=True)
 
 
@@ -186,7 +127,7 @@ def locked_tools():
     pins = tomllib.loads(Path("mise.toml").read_text())["tools"]
     locked = tomllib.loads(Path("mise.lock").read_text())["tools"]
     expected = {"go", "just", "protoc", "buf", "golangci-lint", "actionlint", "shellcheck", "zizmor",
-                "gitleaks", "osv-scanner", "syft", "grype", "cosign", "jq", "lychee"}
+                "gitleaks", "osv-scanner", "syft", "grype", "jq", "lychee"}
     require(pins.keys() == locked.keys() == expected, "Unexpected tool set in mise.toml or mise.lock")
     platforms = ("linux-x64", "macos-arm64")
     for name, version in pins.items():
@@ -314,18 +255,50 @@ def suite(name, args, expected):
                  goflags=env.get("GOFLAGS", "")))
 
 
-def service_cases(mode, root, packages):
-    if mode == "template":
-        policy = template().service_tests()
-        for path in policy:
-            require(Path(path).is_file(), f"Missing editable service file {path}")
-        cases = [(Path(path).parent, name) for path, names in policy.items() for name in names]
-    else:
-        cases = [(profile.parent / "internal/handler", "TestHTTPOperation")
-                 for profile in Path("services").glob("*/service.profile")
-                 if json.loads(profile.read_bytes())["kind"] == "api"]
-    return {(f"{root}/{directory}", name) for directory, name in cases
-            if "./..." in packages or f"./{directory}" in packages}
+def contract_tests(root):
+    names = Path("dev/policy/contract-tests.txt").read_text().splitlines()
+    require(names and all(names) and len(names) == len(set(names)), "Missing or duplicate contract tests")
+    return {(root + "/tests/contract", name) for name in names}
+
+
+def service_tests():
+    policy = json.loads(Path("dev/policy/service-tests.json").read_bytes())
+    require(policy and any(policy.values()), "Missing service test policy")
+    for path, names in policy.items():
+        require(path.endswith(".go") and Path(path).is_file() and isinstance(names, list)
+                and all(isinstance(name, str) and name.startswith("Test") for name in names),
+                f"Check service source and required tests for {path}")
+    return policy
+
+
+def required_tests(root, packages=("./...",)):
+    cases = {
+        "dev/internal/profile": ("TestOneShotWorkerCase",),
+        "dev/repo": (
+            "TestImportBoundaries", "TestCheckBoundariesIncludesTestImports",
+            "TestRepositoryCLI/inventory", "TestRepositoryCLI/context", "TestRepositoryCLI/embeddedPrivateAsset",
+            "TestRepositoryCLI/primaryWorkerCase", "TestRepositoryCLI/transitiveCacheImport",
+            "TestRepositoryCLI/commandDependencies",
+        ),
+        "dev/migrate": ("TestMigrationInput", "TestMigrationVersions"),
+        "internal/platform/postgres": (
+            "TestNewPoolUsesOnlyTheConfiguredApplicationSession", "TestNewMigrationPoolRequiresOneMigratorSession",
+            "TestConstructorsRequireTheSelectedOwnerAndRole", "TestConstructorsRequireLiveBoundedContext",
+            "TestConstructorsRejectInvalidTargets", "TestConstructorsRejectInvalidFiles",
+            "TestConstructorsRejectAmbientPostgresSettings",
+        ),
+        "internal/platform/redis": (
+            "TestNewClientPinsAddressCredentialsAndTrust", "TestNewClientBoundsEachPoolIndependently",
+            "TestNewClientUsesOneBoundedAttempt", "TestNewClientRejectsInvalidTargets",
+            "TestNewClientRequiresExternalCAAndSingleLinePassword",
+        ),
+    }
+    for path, names in service_tests().items():
+        directory = str(Path(path).parent)
+        cases[directory] = (*cases.get(directory, ()), *names)
+    return {(f"{root}/{directory}", name) for directory, names in cases.items()
+            if "./..." in packages or f"./{directory}" in packages
+            for name in names}
 
 
 def messaging_tests(shard=None):
@@ -335,27 +308,27 @@ def messaging_tests(shard=None):
         for line in names), "Invalid messaging test policy")
     if not shard:
         return names
-    export_pkgs = {"tests/adoption", "tests/integration"}
-    if shard == "exports":
-        selected = [line for line in names if line.split()[0] in export_pkgs]
+    integration_pkgs = {"tests/adoption", "tests/integration"}
+    if shard == "integration":
+        selected = [line for line in names if line.split()[0] in integration_pkgs]
     elif shard == "core":
-        selected = [line for line in names if line.split()[0] not in export_pkgs]
+        selected = [line for line in names if line.split()[0] not in integration_pkgs]
     else:
         raise SystemExit(f"Unknown messaging shard {shard!r}")
     require(selected, f"Empty messaging shard {shard!r}")
     return selected
 
 
-def record_tests(mode, stage):
+def record_tests(stage, shard=None):
+    require(shard is None or stage == "messaging", "Only Messaging has shards")
     root = output("go", "list", "-m")
     if stage in ("data", "messaging"):
-        require(mode == "template", "Integration inventories belong to the template")
         if stage == "data":
             names = Path("dev/policy/data-tests.txt").read_text().splitlines()
             require(names and len(names) == len(set(names)), "Invalid data test policy")
             required = [("tests/integration", name) for name in names]
         else:
-            names = messaging_tests(ENV.get("REPO_MESSAGING_SHARD") or None)
+            names = messaging_tests(shard)
             required = [line.split() for line in names]
         packages = sorted({"./" + package for package, _ in required})
         flags = ["-p=1"] if stage == "messaging" else []
@@ -364,38 +337,20 @@ def record_tests(mode, stage):
         meta["required"] = names
         write(Path(ENV["REPO_SCRATCH"], stage + ".json"), dict(tests=cases, suites={stage: meta}))
         return
-    required = {(root + "/dev/generator", "TestCheckBoundariesIncludesTestImports"),
-                (root + "/dev/generator", "TestPlanPreflightsAllOutputsBeforeWriting"),
-                (root + "/dev/generator", "TestRepositoryImportBoundaries"),
-                (root + "/dev/repo", "TestRepositoryCLI/inventory"),
-                (root + "/dev/repo", "TestRepositoryCLI/context"),
-                (root + "/dev/repo", "TestRepositoryCLI/embeddedPrivateAsset")}
-    require(mode == repository_mode(), "Test mode differs from the checkout")
-    required.update(service_cases(mode, root, ["./..."]))
-    selected = {} if mode == "template" else json.loads(Path(".foundation.json").read_bytes())
-    if mode == "template" or selected.get("postgres") == "true":
-        required.update({(root + "/dev/migrate", "TestMigrationInput"),
-                         (root + "/dev/migrate", "TestMigrationVersions")})
-        required.update((root + "/internal/platform/postgres", name) for name in (
-            "TestNewPoolUsesOnlyTheConfiguredApplicationSession", "TestNewMigrationPoolRequiresOneMigratorSession",
-            "TestConstructorsRequireTheSelectedOwnerAndRole", "TestConstructorsRequireLiveBoundedContext",
-            "TestConstructorsRejectInvalidTargets", "TestConstructorsRejectInvalidFiles",
-            "TestConstructorsRejectAmbientPostgresSettings"))
-    if mode == "template" or selected.get("cache") == "true":
-        required.update((root + "/internal/platform/redis", name) for name in (
-            "TestNewClientPinsAddressCredentialsAndTrust", "TestNewClientBoundsEachPoolIndependently",
-            "TestNewClientUsesOneBoundedAttempt", "TestNewClientRejectsInvalidTargets",
-            "TestNewClientRequiresExternalCAAndSingleLinePassword"))
-    if mode == "template":
-        suites = template().test_suites(root, stage, required)
+    require(stage in ("plain", "source", "foundation"), "Unknown test stage")
+    required = required_tests(root)
+    if stage == "plain":
+        suites = {"ordinary": (["./..."], required)}
     else:
-        require(stage in ("plain", "source"), "Products require full verification")
-        suites = {"ordinary": (["./..."], required)} if stage == "plain" else {
-            "race": (["-race", "./..."], required)}
+        suites = {"race": (["-race", "./..."], required)}
+        contracts = (["-tags", "foundation", "./tests/contract"], contract_tests(root))
+        if stage == "source":
+            suites["process"] = contracts
+        suites["contract"] = contracts
     data = {"tests": [], "suites": {}}
     for name, (args, required) in suites.items():
         cases, meta = suite(name, args, required)
-        if name == "process" and stage == "source":
+        if name == "process":
             continue
         data["tests"].extend(cases)
         data["suites"][name] = meta
@@ -411,10 +366,7 @@ def finish(folder):
     checks = dict(tested=inputs["tested"], tree=inputs["tree"], base=inputs["base"],
                   attempt=inputs["attempt"], run_id=inputs["run_id"],
                   status="pass", phases=phases, tests=[], suites={}, plan=digest(folder / "plan.json"))
-    stages = ["plain", "source"]
-    if inputs["mode"] == "template":
-        stages.extend(("data", "messaging"))
-    for name in stages:
+    for name in ("plain", "source", "data", "messaging"):
         data = json.loads((scratch / (name + ".json")).read_bytes())
         checks["tests"].extend(data["tests"])
         checks["suites"].update(data["suites"])
@@ -422,26 +374,8 @@ def finish(folder):
 
 
 def main(cmd, *args):
-    if cmd in ("join", "check-export", "scope"):
-        template().main(cmd, *args)
-    elif cmd == "active-sources":
+    if cmd == "active-sources":
         active_sources(Path(args[0]))
-    elif cmd == "profile":
-        inputs = json.loads(Path(args[0], "inputs.json").read_bytes()) if args else revision("hosted")
-        name, reason = profile(inputs)
-        if args:
-            require(name == ENV.get("CI_PROFILE", name), "Verification profile changed")
-            print(f"Profile {name} ({reason})", file=sys.stderr)
-            if ENV.get("GITHUB_STEP_SUMMARY"):
-                with open(ENV["GITHUB_STEP_SUMMARY"], "a") as summary:
-                    print(f"### {name} — {reason}\n", file=summary)
-                    for field in ("tested", "base", "head"):
-                        print(f"* {field} `{inputs[field] or '-'}`", file=summary)
-                    if inputs["base"] and name != "integrity":
-                        print(f"\nOn the tested checkout run `just verify-change {inputs['base']}`.\n", file=summary)
-                        if inputs["event"] in ("schedule", "workflow_dispatch"):
-                            print(f"If local selection is narrow, also run `just pr {inputs['base']}`.\n", file=summary)
-        print(name)
     elif cmd == "inputs":
         write(Path(args[0], "inputs.json"), revision(args[1], args[2] or None))
     elif cmd == "tool-path":

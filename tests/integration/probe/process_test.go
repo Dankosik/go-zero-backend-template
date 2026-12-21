@@ -211,12 +211,12 @@ func signalAndCheckDrain(t *testing.T, pid int) {
 	ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
 	defer cancel()
 	for {
-		r := request(ctx, api, "/v1/double", `{"value":7}`)
+		r := request(ctx, api, rename, `{}`)
 		if r.status == 503 {
 			r.expect(t, 503, "unavailable")
 			break
 		}
-		r.expect(t, 200, `{"result":14}`)
+		r.expect(t, 400, "invalid_request")
 	}
 	get(ctx, api, "/readyz").expect(t, 503, "unavailable")
 	get(ctx, api, "/livez").expect(t, 200, "")

@@ -40,7 +40,7 @@ Use goctl, Buf and protoc for derived types, service bindings and contracts. Kee
 
 Check the pinned generator on the actual inputs. [Generation can format its input and save backups](https://github.com/zeromicro/go-zero/blob/3628771af6315d71f2a3bd5ec27698b4b0926ec4/tools/goctl/api/gogen/gen.go#L103-L148). Verify regeneration in isolation where necessary.
 
-The [tool guide](../dev/README.md) describes the current custom commands. Use [direct source adoption](development/README.md#use-a-pattern-in-a-product) for new designs.
+The [tool guide](../dev/README.md) describes how to regenerate bindings from the source contracts. Use [direct source adoption](development/README.md#use-a-pattern-in-a-product) for new designs.
 
 ### Process and traffic policy
 
@@ -253,7 +253,7 @@ The [roadmap](roadmap.md#delivery-order) orders implementation. Each capability 
 
 PostgreSQL queues versus CDC, Valkey versus Redis and which monitoring stores to run remain contested. River's [author report](https://brandur.org/river) explains the design with a direct interest in adoption. River remains pre-1.0. Its selection here rests on the transaction and recovery fit. VictoriaTraces is an emerging option. The stack combination is maintainer judgment. No vendor benchmark or star count determines the choice.
 
-**Prior work.** [Historical notes](decisions/evidence.md) retain their original versions and limits. Reviewed sibling [062751a](https://github.com/Dankosik/go-backend-template/tree/062751a95e456bb9162ee07db9517a3b5539201c) read-only. Reuse its [lookup-before-peer invariant](https://github.com/Dankosik/go-backend-template/blob/062751a95e456bb9162ee07db9517a3b5539201c/services/orders/internal/orders/create.go), [overlapping writer and saved snapshot assertions](https://github.com/Dankosik/go-backend-template/blob/062751a95e456bb9162ee07db9517a3b5539201c/tests/smoke/drafts_test.go), local Buf plugins and component previews. Move durable enqueue into the winning transaction. A confirmation callback cannot close the crash window.
+**Prior work.** [Historical notes](decisions/evidence.md) retain their original versions and limits. Reviewed sibling [062751a](https://github.com/Dankosik/go-backend-template/tree/062751a95e456bb9162ee07db9517a3b5539201c) read-only. Reuse its [lookup-before-peer invariant](https://github.com/Dankosik/go-backend-template/blob/062751a95e456bb9162ee07db9517a3b5539201c/services/orders/internal/orders/create.go), [overlapping writer and saved snapshot assertions](https://github.com/Dankosik/go-backend-template/blob/062751a95e456bb9162ee07db9517a3b5539201c/tests/smoke/drafts_test.go), local Buf plugins where applicable. Move durable enqueue into the winning transaction. A confirmation callback cannot close the crash window.
 
 ### Disposable probes
 

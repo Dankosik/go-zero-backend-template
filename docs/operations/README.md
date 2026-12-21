@@ -2,7 +2,7 @@
 
 [Environment profiles](../../deploy/README.md) · [Security](../../SECURITY.md) · [Failure matrix](../../tests/README.md)
 
-Use the [candidate and recovery guide](release.md) for service images and migration packages. Follow the [local cleanup procedure](../../deploy/README.md#recovery) after interrupted runs. The local profile implements the data checks below. Production dashboards, delivery and restoration measurements depend on the deployment environment.
+Use the [backend handoff and recovery guide](release.md) for service images and migration packages. Follow the [local cleanup procedure](../../deploy/README.md#recovery) after interrupted runs. The local profile implements the data checks below. Production dashboards, delivery and restoration measurements depend on the deployment environment.
 
 ## Database and cache incidents
 

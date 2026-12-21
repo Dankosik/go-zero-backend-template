@@ -1,0 +1,19 @@
+Profile: local
+ListenOn: 127.0.0.1:8080
+TimeoutMillis: 1600
+MaxConcurrent: 32
+MaxBytes: 4096
+Postgres:
+  Address: 127.0.0.1:5432
+  Database: notes
+  User: notes_app
+  PasswordFile: /run/notes/password
+  CAFile: /run/notes/ca.crt
+  MaxConns: 4
+Cache:
+  Address: 127.0.0.1:6380
+  User: notes_display
+  PasswordFile: /run/notes/cache
+  CAFile: /run/notes/ca.crt
+  MaxConns: 2
+TrustedClock: true

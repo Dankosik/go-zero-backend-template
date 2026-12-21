@@ -181,28 +181,27 @@ func TestRiverMigration(t *testing.T) {
 		sql(t, admin, change.restore)
 	}
 	migration(t, run(), "applied=0")
-	t.Run("populated", func(t *testing.T) { populated(t, c) })
+	t.Run("populated", populated)
 }
 
-func populated(t *testing.T, c *pgtest.Cluster) {
+func populated(t *testing.T) {
+	c := pgtest.Start(t)
 	root := t.TempDir()
-	path := root + "/services/archive"
+	path := root + "/services/orders"
 	write(t, path+"/migrations/00001_initial.sql", "-- +goose Up\nCREATE TABLE app.saved(id bigint PRIMARY KEY);\nINSERT INTO app.saved VALUES(42);\n")
-	c.Prepare(t, "archive", "app,worker")
-	admin := connect(t, c.AdminDSN("archive"))
-	sql(t, admin, "REVOKE USAGE ON SCHEMA app FROM archive_worker")
-	run := func() *exec.Cmd { return c.Migration(t, root, "archive") }
+	write(t, path+"/postgres.json", `{"roles":["app"],"river":false}`)
+	c.Prepare(t, "orders", "app")
+	admin := connect(t, c.AdminDSN("orders"))
+	run := func() *exec.Cmd { return c.Migration(t, root, "orders") }
 	migration(t, run(), "applied=1")
-	assert(t, admin, "SELECT to_regclass('app.river_job') IS NULL")
-	sql(t, admin, "GRANT USAGE ON SCHEMA app TO archive_worker")
+	assert(t, admin, "SELECT to_regclass('app.river_job') IS NULL AND to_regrole('orders_worker') IS NULL")
+	sql(t, admin, "CREATE ROLE orders_worker LOGIN; GRANT USAGE ON SCHEMA app TO orders_worker; ALTER ROLE orders_worker IN DATABASE orders SET search_path = app, pg_temp")
 	sql(t, admin, observeDDL)
-	grant := string(read(t, "../../../dev/templates/river.sql"))
-	grant = strings.NewReplacer("__APP__", "archive_app", "__OWNER__", "archive").Replace(grant)
-	write(t, path+"/migrations/00002_river.sql", grant)
-	write(t, path+"/postgres.json", `{"roles":["app","worker"],"river":true}`)
+	write(t, path+"/migrations/00002_river.sql", string(read(t, fixture+"/services/orders/migrations/00002_river.sql")))
+	write(t, path+"/postgres.json", string(read(t, fixture+"/services/orders/postgres.json")))
 	migration(t, run(), "applied=1")
 	migration(t, run(), "applied=0")
-	fresh := connect(t, c.AdminDSN("archive"))
+	fresh := connect(t, c.AdminDSN("orders"))
 	assert(t, fresh, "SELECT count(*)=1 AND bool_and(id=42) FROM app.saved")
 	assert(t, fresh, "SELECT count(DISTINCT pid)=1 AND bool_or(command LIKE '%river_migration%') AND bool_or(command LIKE '%GRANT USAGE%') FROM public.observed")
 	assert(t, fresh, "SELECT count(*)=8 FROM app.river_migration")

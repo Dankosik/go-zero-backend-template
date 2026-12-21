@@ -48,15 +48,16 @@ type goPackage struct {
 	Incomplete            bool
 	Error                 *struct{}
 	DepsErrors            []struct{}
-	Imports               []string
+	Deps                  []string
 	GoFiles, CgoFiles     []string
 	SFiles, HFiles        []string
 	SysoFiles, EmbedFiles []string
 	importedData          dataSources
+	bindings              []string
 }
 
 func (p platform) packages(module, pattern string) ([]goPackage, error) {
-	const fields = "-json=ImportPath,Dir,Name,Module,Incomplete,Error,DepsErrors,Imports,GoFiles,CgoFiles,SFiles,HFiles,SysoFiles,EmbedFiles"
+	const fields = "-json=ImportPath,Dir,Name,Module,Incomplete,Error,DepsErrors,Deps,GoFiles,CgoFiles,SFiles,HFiles,SysoFiles,EmbedFiles"
 	cmd := p.Command("list", "-deps", fields, pattern)
 	data, err := cmd.Output()
 	if err != nil {
@@ -99,15 +100,17 @@ func (p platform) packages(module, pattern string) ([]goPackage, error) {
 		if pkg.Module.Replace != nil {
 			return nil, fmt.Errorf("%s: unexpected replacement for %s", pkg.ImportPath, pkg.Module.Path)
 		}
-		pkg.importedData = imports[pkg.ImportPath]
-		for _, dep := range pkg.Imports {
-			pkg.importedData |= imports[dep]
-		}
-		if pkg.importedData != 0 {
-			imports[pkg.ImportPath] = pkg.importedData
-		}
 		if !pkg.Module.Main {
 			continue
+		}
+		if pkg.Name == "main" {
+			for _, dep := range pkg.Deps {
+				pkg.importedData |= imports[dep]
+				if binding, ok := strings.CutPrefix(dep, module+"/internal/gen/"); ok && !strings.Contains(binding, "/") && strings.HasSuffix(binding, "v1") {
+					owner := strings.TrimSuffix(binding, "v1")
+					pkg.bindings = append(pkg.bindings, owner+"/"+owner)
+				}
+			}
 		}
 		dir, err := filepath.Rel(root, pkg.Dir)
 		if err != nil || !filepath.IsLocal(dir) || pkg.Module.Path != module || filepath.ToSlash(filepath.Join(module, dir)) != pkg.ImportPath {
@@ -147,7 +150,7 @@ func (p platform) check(inv inventory) error {
 			return fmt.Errorf("%s: unexpected main package", pkg.Dir)
 		}
 		if t != nil {
-			if err := t.checkDataImports(pkg.importedData); err != nil {
+			if err := t.checkImports(pkg); err != nil {
 				return err
 			}
 			jobs := pkg.importedData&river != 0

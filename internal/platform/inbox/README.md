@@ -6,16 +6,14 @@
 
 ## Local transaction
 
-Call [NewSubscriber](ready.go) with the worker pool under the startup deadline. It checks read and insert access to both tables and the two column updates used by the quarantine upsert. Check service-owned effects and follow-ups separately under the same startup deadline. If the check fails, restore access before consuming another delivery attempt.
+Run [CheckPermissions](ready.go) under the worker login before starting pulls. It checks read and insert access to both tables and the two column updates used by the quarantine upsert. Check service-owned effects and follow-ups separately under the same startup deadline. If the check fails, restore access before consuming another delivery attempt.
 
-Use the [schema](schema.sql) in the owner's ordered migration history. Replace `__OWNER__` with that service's name and keep the committed migration immutable. Bind a pre-provisioned durable with `jetstream.Client.Bind`. Supply a stable logical name shared by every replica and a stream generation agreed with the recovery operator.
+Take the ledger and quarantine tables from the [Audit migration](../../../tests/adoption/testdata/messaging/services/audit/migrations/00001_audit.sql). Adapt the worker login and add the product’s own effect tables. Keep applied migrations immutable. The subscriber binds a pre-provisioned durable with `jetstream.Client.Bind` and passes it to [Run](subscriber.go). Supply a stable logical name shared by every replica and a stream generation agreed with the recovery operator.
 
-1. Pass `inbox.Handle(decode, effect)` to [subscriber.Run](subscriber.go). The decoder validates the trusted subject, producer binding and payload. Return `ErrInvalid` or `ErrIncompatible` for permanently malformed data or unsupported contracts.
-2. The handler calls [ApplyTx](inbox.go) with the decoded identity. It attempts `INSERT … ON CONFLICT DO NOTHING` on the unique pair `(logical_consumer, event_id)`. On a new pair, perform the business mutation and any mandatory [Outbox](../outbox/README.md) enqueue on the supplied transaction. Verify expected row counts and return every failure.
+1. Call [Process](process.go) once per delivery. In its callback validate the trusted subject, producer binding and payload before business work. Return `ErrInvalid` or `ErrIncompatible` for permanently malformed data or unsupported contracts.
+2. Call [ApplyTx](inbox.go) with the decoded identity. It attempts `INSERT … ON CONFLICT DO NOTHING` on the unique pair `(logical_consumer, event_id)`. On a new pair run the business mutation and any mandatory [Outbox](../outbox/README.md) enqueue on the supplied transaction. Return every failure to the caller. A subscriber that parks a revision gap must save the full pending event separately before returning success.
 3. If another transaction won, the next statement sees the committed receipt at Read Committed. Compare the subject, immutable attributes including the original `ce-time` spelling, and SHA-256 of the original bytes. A match skips the mutation. Delivery coordinates and trace context may change.
-4. The subscriber calls [Process](process.go) and selects the broker action from its result. Leave commit, rollback, quarantine and acknowledgements to the subscriber.
-
-For an operation that can park a revision gap, pass an explicit transactional function to `subscriber.Run`. [Projection](../../../tests/adoption/testdata/messaging/services/projection/projection.go) persists the full pending delivery before returning success and calls `ApplyTx` only when the predecessor exists. Applying the ordinary handler to a missing predecessor would record a completed receipt too soon.
+4. Return the result of `Process` directly to `Run`. Keep the commit, rollback and broker acknowledgements outside the application callback.
 
 | Observed outcome | Broker action |
 | --- | --- |
@@ -29,7 +27,7 @@ Preserve every exposed header spelling and value, including repeats, in the reve
 
 For read-only reconciliation, `Match` and `MatchQuarantine` also accept the worker pool. A read outside the transaction cannot authorize a write. Recheck the evidence inside the transaction that will capture the delivery.
 
-The [recovery schema](redrive/schema.sql) permits one unfinished attempt per quarantine case. A requested, uncertain or successfully redriven case must retain its attempt ID. Investigation and discard can retain the last ID. The operator still locks the case and verifies the recorded decision before changing its state. When adopting these rules in an existing database, inspect open attempts and append a migration to the owner's history.
+The [recovery schema](../../../tests/adoption/testdata/messaging/services/audit/migrations/00002_redrive.sql) permits one unfinished attempt per quarantine case. A requested, uncertain or successfully redriven case must retain its attempt ID. Investigation and discard can retain the last ID. The operator still locks the case and verifies the recorded decision before changing its state. When adopting these rules in an existing database, inspect open attempts and append a migration to the owner's history.
 
 ## Shutdown and retention
 

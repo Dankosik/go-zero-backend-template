@@ -22,6 +22,7 @@ import (
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/inbox"
 	"example.com/backend/internal/platform/inbox/reconcile"
+	"example.com/backend/internal/platform/inbox/redrive"
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/tests/adoption/testdata/messaging/services/audit/rehearsal"
 	"example.com/backend/tests/fixtures/broker"
@@ -186,6 +187,31 @@ func TestReconcileLostFinalDelivery(t *testing.T) {
 	requireHistory(t, h.pool.QueryRow(h.ctx, "SELECT (SELECT count(*) FROM app.audit_entry),(SELECT count(*) FROM app.inbox_quarantine)").Scan(&effects, &copies))
 	if effects != 1 || copies != 2 {
 		t.Fatalf("late commit: %d effects, %d copies", effects, copies)
+	}
+	var caseID string
+	requireHistory(t, h.pool.QueryRow(h.ctx, `SELECT quarantine_id::text FROM app.inbox_quarantine
+		WHERE logical_consumer=$1 AND stream_generation=$2 AND stream_sequence=2
+		AND resolution_state='investigating'`, h.sub.LogicalConsumer, h.sub.Generation).Scan(&caseID))
+	approval := redrive.Approval{ID: uuid.NewString(), CaseID: caseID, Consumer: h.sub.LogicalConsumer,
+		Actor: "audit-owner", Action: redrive.ActionRedrive, Reason: "Recover missing final delivery", Budget: 1}
+	handler := redrive.Handler{Apply: rehearsal.Apply, Match: rehearsal.Match}
+	repaired, err := redrive.Run(h.ctx, h.pool, approval, handler)
+	requireHistory(t, err)
+	if repaired.State != redrive.StateResolvedRedriven {
+		t.Fatalf("redrive left missing delivery unresolved: %+v", repaired)
+	}
+	approval.ID = uuid.NewString()
+	if _, err := redrive.Run(h.ctx, h.pool, approval, handler); !errors.Is(err, redrive.ErrDenied) {
+		t.Fatalf("second redrive: %v", err)
+	}
+	requireHistory(t, h.pool.QueryRow(h.ctx, `SELECT (SELECT count(*)=2 FROM app.audit_entry)
+		AND q.resolution_state='resolved_redriven' AND r.result='applied' AND i.payload_sha256=q.payload_sha256
+		FROM app.inbox_quarantine q JOIN app.inbox_recovery r ON r.decision_id=q.redrive_id
+		JOIN app.inbox i USING (logical_consumer,event_id)
+		JOIN app.audit_entry a USING (logical_consumer,event_id)
+		WHERE q.quarantine_id=$1 AND q.event_id=$2`, caseID, event.ExtractID(messages["current"])).Scan(&same))
+	if !same {
+		t.Fatal("recovered original did not produce one matching Audit entry")
 	}
 	again, err := jetstream.Open(h.ctx, h.server.Config(broker.Subscriber))
 	requireHistory(t, err)

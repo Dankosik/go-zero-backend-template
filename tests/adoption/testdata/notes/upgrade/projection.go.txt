@@ -1,0 +1,15 @@
+package main
+
+import "github.com/jackc/pgx/v5"
+
+const projection = "title, revision, subtitle"
+
+type Note struct {
+	Title    string  `json:"title"`
+	Revision int64   `json:"revision"`
+	Subtitle *string `json:"subtitle"`
+}
+
+func (n *Note) scan(row pgx.Row) error {
+	return row.Scan(&n.Title, &n.Revision, &n.Subtitle)
+}

@@ -2,7 +2,7 @@
 
 [Catalog](../README.md) · [Valkey and Redis client](../redis/README.md) · [Catalog service](../../../services/catalog/README.md) · [Research on read guarantees and cache loss](../../../docs/patterns/research/cache-aside.md)
 
-The [display implementation](../../../tests/adoption/testdata/notes/display/services/notes/internal/repository/display.go) belongs to one service. It caches only a small, public, explicitly delay-tolerant representation. The product owner decides whether even a brief stale response is acceptable after withdrawal. Read prices for purchase, inventory, permissions and command outcomes directly from their owners.
+The [display implementation](../../../tests/adoption/testdata/notes/services/notes/cmd/notes/display.go) belongs to one service. It caches only a small, public, explicitly delay-tolerant representation. The product owner decides whether even a brief stale response is acceptable after withdrawal. Read prices for purchase, inventory, permissions and command outcomes directly from their owners.
 
 ## What makes a hit usable
 

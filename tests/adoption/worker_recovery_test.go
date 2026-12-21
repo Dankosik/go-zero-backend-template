@@ -6,15 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 
@@ -23,15 +22,10 @@ import (
 	"example.com/backend/internal/platform/outbox"
 	"example.com/backend/internal/platform/outbox/repair"
 	"example.com/backend/internal/platform/postgres"
+	orders "example.com/backend/tests/adoption/testdata/messaging/services/orders/rehearsal"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
 )
-
-type reminder struct {
-	Operation string `json:"operation"`
-}
-
-func (reminder) Kind() string { return "reminders_task_v1" }
 
 func checkWorker(t *testing.T, err error) {
 	t.Helper()
@@ -40,80 +34,44 @@ func checkWorker(t *testing.T, err error) {
 	}
 }
 
-func (root exportedProduct) workerFixture(t *testing.T, name string, edits map[string]string) {
-	t.Helper()
-	file := string(root) + "/services/reminders/cmd/" + name + "/main.go"
-	data, err := os.ReadFile(file)
-	checkWorker(t, err)
-	source := string(data)
-	for old, updated := range edits {
-		if strings.Count(source, old) != 1 {
-			t.Fatalf("expected one %q in %s", old, file)
-		}
-		source = strings.Replace(source, old, updated, 1)
-	}
-	checkWorker(t, os.WriteFile(file, []byte(source), 0600))
-}
-
-const deliverReminder = `if (job.Args.Operation == "first" || job.Args.Operation == "second") && job.Attempt == 1 {
-	<-ctx.Done()
-	return ctx.Err()
-}
-return pgx.BeginFunc(ctx, w.pool, func(tx pgx.Tx) error {
-	if _, err := tx.Exec(ctx, "INSERT INTO app.delivered (operation) VALUES ($1) ON CONFLICT DO NOTHING", job.Args.Operation); err != nil {
-		return err
-	}
-	done, err := river.JobCompleteTx[*riverpgxv5.Driver](ctx, tx, job)
-	if err != nil {
-		return err
-	}
-	if done.State != "completed" {
-		return errors.New("reminder not completed")
-	}
-	return nil
-})`
-
-func remindersProduct(t *testing.T) exportedProduct {
-	t.Helper()
-	product := exportedProduct(t.TempDir() + "/product")
-	exportedProduct("../..").command(t, "", "go", "run", "./dev/generator", "new-project", "example.org/tester", string(product), "--jobs", "--outbox")
-	product.command(t, "", "just", "add-service", "reminders", "worker", "--jobs")
-	product.workerFixture(t, "reminders", map[string]string{
-		"import (": `import (
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/riverqueue/river/riverdriver/riverpgxv5"`,
-		"&taskWorker{}":            "&taskWorker{pool: pool}",
-		"type taskWorker struct {": "type taskWorker struct {\n\tpool *pgxpool.Pool",
-		`return errors.New("define a replay-safe local task")`: deliverReminder,
-	})
-	checkWorker(t, os.WriteFile(string(product)+"/services/reminders/migrations/00002_delivery.sql", []byte(`-- +goose Up
-CREATE TABLE app.delivered (operation text PRIMARY KEY);
-GRANT INSERT ON app.delivered TO reminders_worker;
-`), 0600))
-	return product
-}
-
 func TestWorkerRecovery(t *testing.T) {
-	t.Setenv("GOWORK", "off")
-	t.Setenv("GOENV", "off")
-	t.Setenv("GOFLAGS", "")
-	product := remindersProduct(t)
+	const (
+		shop  = "./testdata/messaging"
+		local = "orders-jobs"
+		relay = "orders-worker"
+	)
+	bin := t.TempDir()
+	build := exec.CommandContext(t.Context(), "go", "build", "-mod=readonly", "-o", bin+"/",
+		shop+"/services/orders/cmd/"+local, shop+"/services/orders/cmd/"+relay)
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build Orders workers: %v %s", err, out)
+	}
 	c := pgtest.Start(t)
-	c.Provision(t, string(product), "reminders", "worker")
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	c.Provision(t, shop, "orders", "app,worker")
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
-	cfg := c.Config("reminders_worker")
-	pool, err := postgres.NewWorkerPool(ctx, "reminders", cfg)
+	pool, err := postgres.NewPool(ctx, "orders", c.Config("orders_app"))
 	checkWorker(t, err)
 	defer pool.Close()
 	ins, err := enqueue.NewInserter()
 	checkWorker(t, err)
-	schedule := func(operation string, due time.Time) int64 {
+	schedule := func(delay time.Duration) int64 {
 		t.Helper()
 		var id int64
 		checkWorker(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-			inserted, err := ins.InsertTx(ctx, tx, reminder{operation}, &river.InsertOpts{ScheduledAt: due})
+			check := orders.DraftExpiryCheck{TenantID: uuid.NewString(), DraftID: uuid.NewString(), Revision: 1}
+			var due time.Time
+			err := tx.QueryRow(ctx, `INSERT INTO app.order_draft
+				(tenant_id,draft_id,principal_id,product_id,quantity,amount_minor,currency,offer_revision,expires_at)
+				VALUES ($1,$2,$1,$2,1,100,'USD',1,now()+$3::interval) RETURNING expires_at`,
+				check.TenantID, check.DraftID, delay).Scan(&due)
+			if err != nil {
+				return err
+			}
+			if delay == 0 {
+				due = time.Time{}
+			}
+			inserted, err := ins.InsertTx(ctx, tx, check, &river.InsertOpts{ScheduledAt: due})
 			if err == nil {
 				id = inserted.Job.ID
 			}
@@ -121,8 +79,8 @@ func TestWorkerRecovery(t *testing.T) {
 		}))
 		return id
 	}
-	scheduled := schedule("scheduled", time.Now().Add(5*time.Second))
-	db, err := pgx.Connect(ctx, c.AdminDSN("reminders"))
+	scheduled := schedule(5 * time.Second)
+	db, err := pgx.Connect(ctx, c.AdminDSN("orders"))
 	checkWorker(t, err)
 	defer db.Close(ctx)
 	record := func(phase string) {
@@ -149,38 +107,18 @@ func TestWorkerRecovery(t *testing.T) {
 			time.Sleep(25 * time.Millisecond)
 		}
 	}
-	await(`SELECT state='scheduled' AND scheduled_at>now() AND kind='reminders_task_v1' FROM app.river_job WHERE id=$1`, scheduled)
+	await(`SELECT state='scheduled' AND scheduled_at>now() AND kind='order_draft_expiry_v1' FROM app.river_job WHERE id=$1`, scheduled)
 	record("before relay enrollment")
 
-	product.command(t, "", "just", "add-worker", "reminders", "relay", "--preview", "--outbox")
-	product.command(t, "", "just", "add-worker", "reminders", "relay", "--outbox")
-	data, err := os.ReadFile("../compatibility/jobs/publish_event_v1.json")
-	checkWorker(t, err)
+	checkWorker(t, orders.Save(ctx, pool, uuid.NewString()))
 	var pub outbox.PublishEventV1
-	checkWorker(t, json.Unmarshal(data, &pub))
 	var publication int64
-	checkWorker(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		var err error
-		publication, err = outbox.Enqueue(ctx, tx, ins, pub)
-		return err
-	}))
-	product.workerFixture(t, "relay", map[string]string{
-		`return errors.New("check destination, subject and binding against the local publication record")`: fmt.Sprintf(`
-if id != %d || pub.Binding() != %#v {
-	return outbox.ErrInvalid
-}
-if os.Getenv("HOLD_PUBLICATION") == "1" {
-	<-ctx.Done()
-	return ctx.Err()
-}
-return nil`, publication, pub.Binding()),
-	})
-	bin := t.TempDir()
-	product.command(t, "", "go", "build", "-mod=readonly", "-o", bin+"/", "./services/reminders/cmd/...")
+	checkWorker(t, db.QueryRow(ctx, `SELECT j.id, j.args FROM app.draft_request d JOIN app.river_job j
+		ON j.id=d.publication_job_id AND j.args->>'event_id'=d.event_id::text`).Scan(&publication, &pub))
 	b := broker.Start(t)
-	for _, name := range []string{"reminders", "relay"} {
-		config := map[string]any{"Profile": "local", "Postgres": cfg}
-		if name == "relay" {
+	for _, name := range []string{local, relay} {
+		config := map[string]any{"Postgres": c.Config("orders_worker")}
+		if name == relay {
 			config["JetStream"] = b.Config(broker.Publisher)
 		}
 		raw, err := json.Marshal(config)
@@ -192,6 +130,16 @@ return nil`, publication, pub.Binding()),
 		cmd := exec.CommandContext(ctx, path, "-f", path+".json")
 		cmd.Dir, cmd.Env = bin, []string{}
 		return cmd
+	}
+	refuse := func(name string) {
+		t.Helper()
+		startup, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		err := command(startup, name).Run()
+		if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 1 || startup.Err() != nil {
+			record("unsafe startup")
+			t.Fatalf("%s did not refuse startup: %v", name, err)
+		}
 	}
 	start := func(name string, env ...string) *exec.Cmd {
 		t.Helper()
@@ -207,19 +155,22 @@ return nil`, publication, pub.Binding()),
 		})
 		return cmd
 	}
-	killClaimant := func(cmd *exec.Cmd, ids ...int64) {
+	killClaimant := func(cmd *exec.Cmd, attempt int, leader bool, ids ...int64) {
 		t.Helper()
 		await(`SELECT count(*)=$2 FROM app.river_job
-			WHERE id=ANY($1) AND state='running' AND attempt=1 AND max_attempts>1 AND EXISTS (
-				SELECT FROM app.river_leader WHERE expires_at>now() AND leader_id=attempted_by[1]
-			)`, ids, len(ids))
-		record("before killing " + filepath.Base(cmd.Path) + " leader")
+			WHERE id=ANY($1) AND state='running' AND attempt=$3 AND max_attempts>attempt AND EXISTS (
+				SELECT FROM app.river_leader WHERE expires_at>now() AND (leader_id=attempted_by[attempt])=$4
+			)`, ids, len(ids), attempt, leader)
+		record("before killing " + filepath.Base(cmd.Path))
 		checkWorker(t, cmd.Process.Kill())
 		if err := cmd.Wait(); err == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 			t.Fatalf("claimant survived: %v", err)
 		}
+	}
+	ageClaims := func(ids ...int64) {
+		t.Helper()
 		aged, err := db.Exec(ctx, `UPDATE app.river_job SET attempted_at=now()-interval '2 minutes'
-			WHERE id=ANY($1) AND state='running' AND attempt=1`, ids)
+			WHERE id=ANY($1) AND state='running' AND max_attempts>attempt`, ids)
 		checkWorker(t, err)
 		if aged.RowsAffected() != int64(len(ids)) {
 			t.Fatal("expected an unfinished claim after SIGKILL")
@@ -231,38 +182,79 @@ return nil`, publication, pub.Binding()),
 		checkWorker(t, cmd.Wait())
 	}
 
-	killClaimant(start("relay", "HOLD_PUBLICATION=1"), publication)
+	_, err = db.Exec(ctx, "UPDATE app.river_job SET max_attempts=1 WHERE id=$1", scheduled)
+	checkWorker(t, err)
+	await(`SELECT scheduled_at<=now() FROM app.river_job WHERE id=$1`, scheduled)
+	for _, privilege := range []string{"UPDATE (status)", "SELECT (expires_at)"} {
+		_, err = db.Exec(ctx, "REVOKE "+privilege+" ON app.order_draft FROM orders_worker")
+		checkWorker(t, err)
+		refuse(local)
+		await(`SELECT state='scheduled' AND attempt=0 AND max_attempts=1 AND NOT EXISTS (SELECT FROM app.river_leader)
+			FROM app.river_job WHERE id=$1`, scheduled)
+		record("refused expiry without " + privilege)
+		_, err = db.Exec(ctx, "GRANT "+privilege+" ON app.order_draft TO orders_worker")
+		checkWorker(t, err)
+	}
+
+	holdPublication := "RELAY_BEFORE_PUBLISH_FILE=" + bin + "/publishing"
+	killClaimant(start(relay, holdPublication), 1, true, publication)
+	ageClaims(publication)
 	b.Stop(t)
-	first := start("reminders")
-	await(`SELECT state='completed' AND attempt=1 AND EXISTS(SELECT FROM app.delivered WHERE operation='scheduled')
+	cold := start(local)
+	await(`SELECT state='completed' AND attempt=1 AND EXISTS(SELECT FROM app.order_draft
+		WHERE draft_id::text=args->>'draft_id' AND status='expired' AND revision=2 AND expires_at<=now())
 		FROM app.river_job WHERE id=$1`, scheduled)
 	await(`SELECT state='available' AND attempt=1 AND args=$2 AND EXISTS (
 			SELECT FROM app.river_leader WHERE expires_at>now() AND leader_id<>attempted_by[1]
 		) FROM app.river_job WHERE id=$1`, publication, pub)
 	record("cold start without NATS")
+	stop(cold)
 
-	interrupted := []int64{schedule("first", time.Time{}), schedule("second", time.Time{})}
-	await(`SELECT count(*)=2 FROM app.river_job WHERE id=ANY($1) AND state='running'`, interrupted)
-	second := start("reminders")
-	peer := schedule("peer", time.Time{})
+	first := start(local, "EXPIRY_HOLD_FIRST=1")
+	interrupted := []int64{schedule(0), schedule(0)}
+	await(`SELECT count(*)=2 FROM app.river_job WHERE id=ANY($1) AND state='running'
+		AND EXISTS (SELECT FROM app.river_leader WHERE expires_at>now() AND leader_id=attempted_by[1])`, interrupted)
+	second := start(local)
+	peer := schedule(0)
 	await(`SELECT state='completed' AND attempt=1 AND EXISTS (
 		SELECT FROM app.river_leader WHERE expires_at>now() AND leader_id<>attempted_by[1]
 	) FROM app.river_job WHERE id=$1`, peer)
-	killClaimant(first, interrupted...)
+	killClaimant(first, 1, true, interrupted...)
+	ageClaims(interrupted...)
 	await(`SELECT count(*)=2 FROM app.river_job
 		WHERE id=ANY($1) AND state='completed' AND attempt=2 AND attempted_by[1]<>attempted_by[2]
 		AND attempted_by[2]=(SELECT attempted_by[1] FROM app.river_job WHERE id=$2)
 		AND EXISTS (SELECT FROM app.river_leader WHERE expires_at>now() AND leader_id=attempted_by[2])
-		AND EXISTS (SELECT FROM app.delivered WHERE operation=args->>'operation')`, interrupted, peer)
+		AND EXISTS (SELECT FROM app.order_draft WHERE draft_id::text=args->>'draft_id'
+			AND status='expired' AND revision=2)`, interrupted, peer)
 	await(`SELECT state='available' AND attempt=1 AND args=$2 FROM app.river_job WHERE id=$1`, publication, pub)
 	record("replacement leader without NATS")
 	stop(second)
 
 	b.Restart(t)
-	relay := start("relay")
-	await(`SELECT state='completed' AND attempt=2 AND args=$2 AND metadata->'publication'->>'stream'='ORDERS'
+	blockedRelay := start(relay, holdPublication)
+	await(`SELECT state='running' AND attempt=2 AND EXISTS (
+		SELECT FROM app.river_leader WHERE expires_at>now() AND leader_id=attempted_by[2]
+	) FROM app.river_job WHERE id=$1`, publication)
+	last := schedule(0)
+	killClaimant(start(local, "EXPIRY_HOLD_FIRST=1"), 1, false, last)
+	killClaimant(blockedRelay, 2, true, publication)
+	ageClaims(last, publication)
+	replacement := start(relay)
+	await(`SELECT state='available' AND attempt=1 AND EXISTS (
+		SELECT FROM app.river_leader WHERE expires_at>now() AND leader_id<>attempted_by[1]
+	) FROM app.river_job WHERE id=$1`, last)
+	await(`SELECT state='completed' AND attempt=3 AND args=$2 AND metadata->'publication'->>'stream'='ORDERS'
+		AND attempted_by[3]<>attempted_by[2] AND EXISTS (
+			SELECT FROM app.river_leader WHERE expires_at>now() AND leader_id=attempted_by[3])
 		FROM app.river_job WHERE id=$1`, publication, pub)
-	stop(relay)
+	record("relay leader recovered both queues")
+	stop(replacement)
+	finisher := start(local)
+	await(`SELECT state='completed' AND attempt=2 AND attempted_by[2]<>attempted_by[1]
+		AND attempted_by[2]<>(SELECT attempted_by[3] FROM app.river_job WHERE id=$2)
+		FROM app.river_job WHERE id=$1`, last, publication)
+	stop(finisher)
 	observer, err := jetstream.Open(ctx, b.Config(broker.Recovery))
 	checkWorker(t, err)
 	defer observer.Conn.Close()
@@ -271,8 +263,9 @@ return nil`, publication, pub.Binding()),
 	if evidence.Accepted != 1 || evidence.Last != 1 {
 		t.Fatalf("expected one original publication, accepted %d, last %d", evidence.Accepted, evidence.Last)
 	}
-	await(`SELECT count(*)=5 AND bool_and(state='completed')
-		AND (SELECT count(*)=4 FROM app.delivered)
+	await(`SELECT count(*)=7 AND count(*) FILTER (WHERE state='completed')=6
+		AND count(*) FILTER (WHERE kind='order_draft_expiry_v1' AND state='scheduled' AND attempt=0)=1
+		AND (SELECT count(*)=5 FROM app.order_draft WHERE status='expired' AND revision=2)
 		AND EXISTS (SELECT FROM app.river_job WHERE id=$1 AND (metadata->'publication'->>'sequence')::bigint=$2)
 		FROM app.river_job`, publication, evidence.Accepted)
 	record("JetStream confirmed original event")
@@ -280,13 +273,8 @@ return nil`, publication, pub.Binding()),
 	_, err = db.Exec(ctx, `INSERT INTO app.river_job(kind,queue,args,state,attempt,max_attempts,attempted_at)
 		VALUES ('unrecognized_v2','other','{}','running',1,5,now()-interval '2 minutes')`)
 	checkWorker(t, err)
-	for _, name := range []string{"reminders", "relay"} {
-		refused, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := command(refused, name).Run()
-		cancel()
-		if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 1 {
-			t.Fatalf("%s accepted unsupported work or failed unexpectedly: %v", name, err)
-		}
+	for _, name := range []string{local, relay} {
+		refuse(name)
 		await(`SELECT state='running' AND attempt=1 AND NOT EXISTS (SELECT FROM app.river_leader)
 			FROM app.river_job WHERE kind='unrecognized_v2'`)
 		record(name + " refused unknown kind")

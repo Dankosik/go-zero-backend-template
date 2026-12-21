@@ -15,7 +15,9 @@ A successful backend check establishes only the behavior it observed. Record sep
 | Stream, consumer and retention requirements for selected workloads | Broker operation, capacity, replication and storage policy |
 | Signals, application dashboards, alert rules and recovery instructions | Monitoring systems, routing, escalation and operational response |
 
-Keep release inputs proportional to what the product ships. The [offline candidate procedure](../operations/release.md) documents a particular handoff implemented here. Its rehearsal keys establish no production authority. Keep required notices and source obligations for any artifact actually distributed.
+[Verify the selected image group](../operations/release.md) with its peers and database siblings. Keep the executable identity, configuration, migration inputs, notices and corresponding source for each shipped artifact. Check shared changes against their callers. Use full repository verification to cover the common runtime and retained examples.
+
+Adopters take source. No recipient requires a separately sealed starter archive or compatibility with earlier starter versions. Retire the transfer rehearsal, test keys and frozen starter binaries. The image driver still uses one loopback registry because scanners and probes must consume the exact executable manifest. Revisit transfer verification when a recipient and a trusted distribution channel exist.
 
 ## Safe application changes
 

@@ -128,7 +128,7 @@ func verifyOrder(t *testing.T, logs string, forced bool) {
 
 func (l *lab) blocked(t *testing.T, name string, exit int) {
 	t.Helper()
-	app := l.prepareService(t, l.product+"/services/notes/etc/notes.yaml", "--pid", "container:"+l.network)
+	app := l.prepareService(t, l.config, "--pid", "container:"+l.network)
 	docker(t, "start", app)
 	l.probe(t, name)
 	logs := expectExit(t, app, exit)

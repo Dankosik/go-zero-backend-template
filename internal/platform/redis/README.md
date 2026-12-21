@@ -2,7 +2,7 @@
 
 [Catalog](../README.md) · [Cache policy](../cache/README.md)
 
-Select `--cache` at export for the [direct go-redis 9.24.1 client](client.go) and [Valkey 9.2.2 configuration](../../../deploy/valkey.conf). PostgreSQL is an independent choice. [ADR 008](../../../docs/decisions/008-cache.md) explains the client and license decision. Redis 8.12.2 requires separate qualification and operator approval before claiming compatibility.
+Use the [direct go-redis 9.24.1 client](client.go) and [Valkey 9.2.2 configuration](../../../deploy/valkey.conf). PostgreSQL is an independent choice. [ADR 008](../../../docs/decisions/008-cache.md) explains the client and license decision. Redis 8.12.2 requires separate qualification and operator approval before claiming compatibility.
 
 One process owns one client per endpoint, login and trust policy. Use DB 0, TLS with IP verification and a separate display ACL. Configure the local server with the trusted CA, certificate and key and an operator-owned users.acl. Disable the anonymous default user. Reset the application user, grant only GET, SET and DEL for its prefix and provision a random password separately. The [disposable setup](../../../tests/integration/cache_test.go) uses a separate operator. Keep secrets out of YAML, arguments, source, images and diagnostics.
 

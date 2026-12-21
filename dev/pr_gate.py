@@ -1,4 +1,4 @@
-"""Composable, fast PR verification gate shared by template and product repositories."""
+"""Select and run repository checks for a PR or local comparison."""
 import json
 import os
 from pathlib import Path
@@ -104,11 +104,13 @@ def parse_raw_diff(raw):
     for header, filename in zip(fields[::2], fields[1::2], strict=True):
         parts = header.split()
         status = parts[4].decode("ascii")[:1]
+        if status == "M" and parts[0][1:] != parts[1]:
+            status = "T"
         entries.append((status, os.fsdecode(filename)))
     return entries
 
 
-def classify_changes(mode, entries, has_migrations_tool=True):
+def classify_changes(entries):
     selected = {"secrets"}
     go_mod = False
     go_full_tests = False
@@ -123,9 +125,13 @@ def classify_changes(mode, entries, has_migrations_tool=True):
         is_md = path.endswith(".md")
         if is_md:
             required.add("docs")
+            if status == "T" or any(b"//go:embed" in source.read_bytes()
+                                    for directory in Path(path).parents for source in directory.glob("*.go")):
+                required.add("go")
+                go_full_tests = True
         if path == str(security.POLICY):
             required.add("policy")
-        if mode == "template" and path == "dev/policy/contract-tests.txt":
+        if path == "dev/policy/contract-tests.txt":
             required.add("process_contracts")
         if path in {"mise.toml", "mise.lock"}:
             mise_changed = True
@@ -135,7 +141,7 @@ def classify_changes(mode, entries, has_migrations_tool=True):
             or (path.startswith("dev/") and path.endswith((".sh", ".just")))
         ):
             required.add("workflows")
-        if mode == "template" and (
+        if (
             (path.startswith("dev/") and path.endswith(".py"))
             or path.startswith("tests/verification/")
             or (path.startswith("tests/compatibility/") and path.endswith(".py"))
@@ -145,7 +151,7 @@ def classify_changes(mode, entries, has_migrations_tool=True):
             go_mod = True
             required.add("go")
             go_full_tests = True
-        if path in {"dev/pr_gate.py", "dev/verify.py", ".golangci.yml", "dev/policy/mode"}:
+        if path in {"dev/pr_gate.py", "dev/verify.py", ".golangci.yml", "dev/policy/service-tests.json"}:
             required.add("go")
             go_full_tests = True
             if path == ".golangci.yml":
@@ -155,16 +161,19 @@ def classify_changes(mode, entries, has_migrations_tool=True):
             changed_go.add((status, path))
             if status == "D":
                 go_full_tests = True
-        if re.fullmatch(r"services/[^/]+/service\.profile", path):
-            required.update(("go", "contracts"))
-            if mode == "template":
-                required.add("process_contracts")
+        check_tools = path in {
+            "dev/contracts.py", "dev/bindings.py", "dev/tools.sh", "dev/tools/go.mod", "dev/tools/go.sum",
+        }
         if not is_md and (
-            path.startswith(("api/", "dev/templates/", "dev/generator/", "tests/compatibility/"))
-            or path in {"buf.yaml", "dev/contracts.py"}
+            check_tools
+            or path.startswith(("api/", "internal/gen/", "tests/compatibility/",
+                                "tests/adoption/testdata/messaging/api/", "tests/adoption/testdata/messaging/internal/gen/"))
+            or re.fullmatch(r"services/[^/]+/internal/(?:handler/routes\.go|types/types\.go|server/.+\.go)", path)
+            or re.fullmatch(r"services/[^/]+/cmd/[^/]+/[^/]+\.go", path)
+            or re.fullmatch(r"buf(?:\.[\w.-]+)?\.yaml", path)
         ):
             required.add("contracts")
-            if path.startswith("tests/compatibility/") or path == "dev/contracts.py":
+            if check_tools or path.startswith("tests/compatibility/"):
                 compatibility_tests = True
         is_migration = bool(
             re.search(r"/migrations/[^/]+\.sql$", path)
@@ -172,15 +181,12 @@ def classify_changes(mode, entries, has_migrations_tool=True):
             or path == "dev/migrations.py"
             or path.startswith("dev/migrate/")
         )
-        if has_migrations_tool and not is_md and is_migration:
+        if not is_md and is_migration:
             required.add("migrations")
 
         if path in {"deploy/postgres.sql", "deploy/valkey.conf"}:
             required.add("go")
             go_full_tests = True
-            if mode == "product":
-                required.add("docker")
-                docker_targets.add("*")
 
         smoke_or_cfg = re.fullmatch(
             r"services/([a-z][a-z0-9]*)/(?:etc/([a-z0-9-]+)\.yaml|smoke/([a-z0-9-]+)/.+)",
@@ -206,8 +212,7 @@ def classify_changes(mode, entries, has_migrations_tool=True):
             docker_targets.add("*")
 
         if (
-            mode == "template"
-            and not is_md
+            not is_md
             and not smoke_or_cfg
             and not is_migration
             and (
@@ -320,11 +325,7 @@ def resolve_go_scope(changed_go, go_full_tests):
     plain_dirs = set()
     tagged_dirs = {tag: set() for tag in ("foundation", "smoke", "data", "messaging")}
     smoke_files = set()
-    notes_lint = False
     for status, path in changed_go:
-        if path.startswith("tests/adoption/testdata/notes/"):
-            notes_lint = True
-            continue
         if status == "D":
             continue
         parent = str(Path(path).parent)
@@ -332,6 +333,8 @@ def resolve_go_scope(changed_go, go_full_tests):
         tags = detect_build_tags(path)
         if not tags and path.startswith("tests/adoption/testdata/messaging/"):
             tags.add("messaging")
+        if not tags and path.startswith("tests/adoption/testdata/notes/"):
+            tags.add("data")
         if "smoke" in tags:
             tagged_dirs["smoke"].add(rel_dir)
             smoke_files.add(path)
@@ -367,7 +370,6 @@ def resolve_go_scope(changed_go, go_full_tests):
 
     return dict(
         module_path=module_path,
-        notes_lint=notes_lint,
         plain_lint_pkgs=sorted(plain_dirs),
         tagged_lint_pkgs={tag: sorted(dirs) for tag, dirs in tagged_dirs.items() if dirs},
         smoke_files=sorted(smoke_files),
@@ -382,7 +384,6 @@ def build_plan(base_arg=None, allow_dirty=False):
             tested = verify.commit(verify.output("git", "rev-parse", "HEAD"))
             inputs = dict(
                 schema=1,
-                mode=verify.repository_mode(),
                 action="local-fast",
                 event="local",
                 tested=tested,
@@ -419,11 +420,7 @@ def build_plan(base_arg=None, allow_dirty=False):
         )
     else:
         entries = diff_entries(inputs["base"], inputs["tested"], allow_dirty=allow_dirty)
-        selection = classify_changes(
-            inputs["mode"],
-            entries,
-            has_migrations_tool=Path("dev/migrations.py").is_file(),
-        )
+        selection = classify_changes(entries)
     return dict(inputs=inputs, draft=is_draft, allow_dirty=allow_dirty, **selection)
 
 
@@ -473,7 +470,7 @@ def run_secrets(plan, scratch):
     run_cmd(sys.executable, "-IB", "dev/security.py", "checkout", str(report))
 
 
-def run_docs(plan, scratch):
+def run_docs(plan):
     base = plan["inputs"]["base"]
     if base:
         diff_args = ["git", "diff", "--check", base, "--", "*.md"] if plan["allow_dirty"] else [
@@ -484,31 +481,11 @@ def run_docs(plan, scratch):
     verify.require(bool(bin_path), "lychee not found on PATH; run mise install --locked lychee")
     tracked = [
         os.fsdecode(p)
-        for p in git_bytes("ls-files", "-z", "*.md", ":!dev/templates/*").split(b"\0")
+        for p in git_bytes("ls-files", "-z", "*.md").split(b"\0")
         if p and Path(os.fsdecode(p)).is_file()
     ]
     if tracked:
         run_cmd(bin_path, "--offline", "--include-fragments", "--no-progress", "--", *tracked)
-    if plan["inputs"]["mode"] == "template" and Path("dev/templates/product.md").is_file():
-        links = scratch / "links"
-        links.mkdir(exist_ok=True)
-        archive = subprocess.Popen(
-            ["git", "archive", "HEAD", "build", "deploy", "docs", "dev"],
-            stdout=subprocess.PIPE,
-        )
-        subprocess.run(["tar", "-xf", "-", "-C", str(links)], stdin=archive.stdout, check=True)
-        archive.stdout.close()
-        verify.require(archive.wait() == 0, "git archive failed for product guide check")
-        shutil.copyfile("dev/templates/product.md", links / "README.md")
-        shutil.copyfile("dev/templates/product-security.md", links / "SECURITY.md")
-        run_cmd(
-            bin_path,
-            "--offline",
-            "--include-fragments",
-            "--no-progress",
-            str(links / "README.md"),
-            str(links / "SECURITY.md"),
-        )
 
 
 def run_policy():
@@ -535,8 +512,7 @@ def run_python_checks():
         "tests/verification/test_profiles.py",
         "tests/compatibility/test_checks.py",
     ):
-        if Path(script).is_file():
-            run_cmd(sys.executable, "-IB", script)
+        run_cmd(sys.executable, "-IB", script)
 
 
 def run_go(plan, scratch):
@@ -549,21 +525,12 @@ def run_go(plan, scratch):
         run_cmd("go", "-C", "dev/tools", "mod", "verify")
 
     run_cmd("go", "build", "-mod=readonly", "./...")
-    if list(Path("services").glob("*/service.profile")):
-        listed = run_cmd("go", "run", "./dev/repo", "list", "--json", capture=True).stdout
-        targets = json.loads(listed).get("targets", [])
-        verify.require(bool(targets), "Expected at least one discovered service target")
-    run_cmd(
-        "go",
-        "test",
-        "-mod=readonly",
-        "-count=1",
-        "-run",
-        "^TestRepositoryImportBoundaries$",
-        "./dev/generator",
-    )
+    listed = run_cmd("go", "run", "./dev/repo", "list", "--json", capture=True).stdout
+    verify.require(json.loads(listed)["targets"], "Expected at least one discovered service target")
+    run_cmd("go", "run", "./dev/repo", "boundaries")
 
     scope = resolve_go_scope(plan["changed_go"], plan["go_full_tests"])
+    verify.active_handwritten({path for status, path in plan["changed_go"] if status != "D"})
     if scope["smoke_files"]:
         verify.active_packages(set(scope["smoke_files"]), smoke=True)
     if plan.get("lint_all"):
@@ -573,16 +540,10 @@ def run_go(plan, scratch):
     for tag, dirs in scope["tagged_lint_pkgs"].items():
         run_cmd("golangci-lint", "run", "--timeout=6m", f"--build-tags={tag}", *dirs)
 
-    if scope["notes_lint"]:
-        ensure_generator_tools("--api")
-        ENV["REPO_SCRATCH"] = str(scratch)
-        verify.suite("notes-lint", ["-tags=data", "-run", "^TestNotesFixtureLint$", "./tests/integration"],
-                     {(scope["module_path"] + "/tests/integration", "TestNotesFixtureLint")})
-
     if scope["test_pkgs"]:
         ENV["REPO_SCRATCH"] = str(scratch)
         print("Testing packages: " + " ".join(scope["test_pkgs"]), flush=True)
-        expected = verify.service_cases(plan["inputs"]["mode"], scope["module_path"], scope["test_pkgs"])
+        expected = verify.required_tests(scope["module_path"], scope["test_pkgs"])
         verify.suite("race", ["-race", *scope["test_pkgs"]], expected)
 
     if plan["go_mod"] and not plan["allow_dirty"]:
@@ -592,45 +553,19 @@ def run_go(plan, scratch):
         run_cmd(sys.executable, "-IB", "dev/security.py", "lockfiles", str(report))
 
 
-def ensure_generator_tools(*options):
-    check = run_cmd("go", "run", "./dev/generator", "verify-tools", *options, check=False)
+def run_contracts(plan):
+    check = run_cmd(sys.executable, "-IB", "dev/bindings.py", "verify-tools", check=False)
     if check.returncode != 0:
-        run_cmd("bash", "dev/tools.sh", "install", *options)
-
-
-def run_contracts(plan, scratch):
-    ensure_generator_tools()
-    for module in ("api/proto", "api/events"):
-        if Path(module).is_dir() and any(Path(module).rglob("*.proto")):
-            run_cmd("buf", "lint", module)
-    run_cmd("go", "run", "./dev/generator", "check")
+        run_cmd("bash", "dev/tools.sh", "install")
+    run_cmd("just", "schema")
+    run_cmd(sys.executable, "-IB", "dev/bindings.py", "check")
     if not plan["allow_dirty"]:
-        run_cmd("go", "run", "./dev/generator", "generate")
-        dirty = verify.output("git", "status", "--porcelain", "--untracked-files=all")
-        verify.require(not dirty, f"Generation changed the checkout:\n{dirty}")
+        listed = json.loads(run_cmd("go", "run", "./dev/repo", "list", "--json", capture=True).stdout)
         base = plan["inputs"]["base"]
         tested = plan["inputs"]["tested"]
-        if base:
-            old, new = contracts.snapshot(base), contracts.snapshot(tested)
-            contracts.check_proto(
-                contracts.contracts(old, "api/proto/", ".proto"),
-                contracts.contracts(new, "api/proto/", ".proto"),
-            )
-            contracts.check_proto(
-                contracts.contracts(old, "api/events/", ".proto"),
-                contracts.contracts(new, "api/events/", ".proto"),
-            )
-            contracts.check_http(
-                contracts.contracts(old, "api/http/", ".api"),
-                contracts.contracts(new, "api/http/", ".api"),
-            )
-            contracts.retained("events", old, new)
-            contracts.retained("jobs", old, new)
-            if list(Path("services").glob("*/service.profile")):
-                listed = json.loads(run_cmd("go", "run", "./dev/repo", "list", "--json", capture=True).stdout)
-                contracts.check_targets(listed, old, new)
-                contracts.check_sources(listed, new)
-    if plan["inputs"]["mode"] == "template" and plan["compatibility_tests"]:
+        contracts.verify_contracts(listed, contracts.snapshot(base), contracts.snapshot(tested))
+    if plan["compatibility_tests"]:
+        run_cmd(sys.executable, "-IB", "tests/compatibility/test_bindings.py")
         run_cmd(sys.executable, "-IB", "tests/compatibility/test_contracts.py")
         run_cmd(sys.executable, "-IB", "tests/compatibility/test_release.py")
 
@@ -640,12 +575,10 @@ def run_migrations(plan):
     run_cmd(sys.executable, "-IB", "dev/migrations.py", "check", base)
 
 
-def run_process_contracts(plan, scratch):
-    if plan["inputs"]["mode"] != "template":
-        return
+def run_process_contracts(scratch):
     ENV["REPO_SCRATCH"] = str(scratch)
     root = verify.output("go", "list", "-m")
-    expected = verify.template().contract_tests(root)
+    expected = verify.contract_tests(root)
     verify.suite("contract", ["-tags", "foundation", "./tests/contract"], expected)
 
 
@@ -655,20 +588,22 @@ def select_runtime_images(targets, requested):
         return set(targets)
     consumers = {key for key, target in targets.items() if selected.intersection(target.get("peers") or [])}
     selected.update(consumers)
+    owners = {key.partition("/")[0] for key in selected if targets[key].get("postgres")}
+    selected.update(key for key, target in targets.items()
+                    if target.get("postgres") and key.partition("/")[0] in owners)
     for key in list(selected):
         selected.update(targets[key].get("peers") or [])
     return selected
 
 
 def run_docker(plan, scratch):
-    if not list(Path("services").glob("*/service.profile")):
-        return
     ENV["REPO_SCRATCH"] = str(scratch)
     if os.uname().sysname == "Linux" and os.uname().machine == "x86_64":
         ENV["DOCKER_CONFIG"] = str(scratch / "docker")
         run_cmd("bash", "dev/tools.sh", "plugins")
     listed = json.loads(run_cmd("go", "run", "./dev/repo", "list", "--json", capture=True).stdout)
     targets = {t["id"]: t for t in listed["targets"]}
+    verify.require(targets, "Expected at least one runtime image")
     selected = select_runtime_images(targets, plan["docker_targets"])
     listed["targets"] = [t for t in listed["targets"] if t["id"] in selected]
     images_dir = scratch / "images"
@@ -684,7 +619,7 @@ def execute_plan(plan):
     checks = plan["checks"]
     summary_append(
         f"### PR Gate (`{', '.join(checks)}`)\n\n"
-        f"* mode: `{plan['inputs']['mode']}` | draft: `{plan['draft']}`\n"
+        f"* draft: `{plan['draft']}`\n"
         f"* tested: `{plan['inputs']['tested']}` | base: `{plan['inputs']['base'] or '-'}`\n\n"
     )
     timings = []
@@ -692,14 +627,14 @@ def execute_plan(plan):
         scratch = Path(work)
         runners = {
             "secrets": lambda: run_secrets(plan, scratch),
-            "docs": lambda: run_docs(plan, scratch),
+            "docs": lambda: run_docs(plan),
             "policy": run_policy,
             "workflows": lambda: run_workflows(plan),
             "python_checks": run_python_checks,
             "go": lambda: run_go(plan, scratch),
-            "contracts": lambda: run_contracts(plan, scratch),
+            "contracts": lambda: run_contracts(plan),
             "migrations": lambda: run_migrations(plan),
-            "process_contracts": lambda: run_process_contracts(plan, scratch),
+            "process_contracts": lambda: run_process_contracts(scratch),
             "docker": lambda: run_docker(plan, scratch),
         }
         for name in checks:
@@ -724,11 +659,19 @@ def main(args):
         allow_dirty = True
         rest.remove("--allow-dirty")
     base_arg = rest[0] if rest else None
+    if not base_arg and ENV.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        verify.require(cmd == "plan", "Run manual verification with bash dev/ci.sh hosted")
+        inputs = verify.revision("hosted")
+        manual = dict(base=inputs["base"], tested=inputs["tested"], checks="full",
+                      mise_tools="--locked", needs_go_cache=True,
+                      needs_tools_cache=False, needs_docker_cache=False)
+        output_write(manual)
+        print(json.dumps(manual, indent=2, sort_keys=True))
+        return
     plan = build_plan(base_arg=base_arg, allow_dirty=allow_dirty)
     if cmd == "plan":
         output_write(
             dict(
-                mode=plan["inputs"]["mode"],
                 draft=plan["draft"],
                 checks=",".join(plan["checks"]),
                 mise_tools=plan["mise_tools"],

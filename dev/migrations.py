@@ -88,14 +88,11 @@ def lint(tool, name, data):
         require(result.returncode == 0 and findings == [], f"{name}: Squawk failed {rules}")
 
 
-def sources(commit):
+def sources(commit, scope):
     groups = {}
     if not commit:
         return groups
-    roots = ["services"]
-    if Path("dev/policy/mode").read_text().strip() == "template":
-        roots.append(FIXTURE)
-    tree = git("ls-tree", "-rz", commit, "--", *roots)
+    tree = git("ls-tree", "-rz", commit, "--", *scope)
     for record in tree.decode().split("\0"):
         if not record:
             continue
@@ -115,8 +112,8 @@ def sources(commit):
     return groups
 
 
-def check(base):
-    old, new = sources(base), sources("HEAD")
+def check(base, scope=("services", FIXTURE)):
+    old, new = sources(base, scope), sources("HEAD", scope)
     for owner, files in old.items():
         if owner.startswith(FIXTURE):
             require(owner in new, f"{owner}: missing fixture migrations")
@@ -150,13 +147,13 @@ def package(target, image, dest):
     owner, sep, command = target.partition("/")
     require(sep and re.fullmatch(TARGET, owner) and re.fullmatch(r"[a-z][a-z0-9-]*", command)
             and re.fullmatch(r"sha256:[a-f0-9]{64}", image), "Invalid release subject")
-    require(not git("status", "--porcelain", "--untracked-files=all"), "Use a clean committed product")
+    require(not git("status", "--porcelain", "--untracked-files=all"), "Use a clean committed checkout")
     revision = git("rev-parse", "HEAD").decode().strip()
     plan = json.loads(subprocess.check_output(["go", "run", "./dev/repo", "list", "--json"]))
     require(any(t["id"] == target and t.get("postgres") is True for t in plan["targets"]),
             "Command has no verified database selection")
     root = Path("services", owner)
-    checked = check(None)
+    checked = check(None, (str(root),))
     files = checked["owners"][str(root)]
     profile = checked["profiles"][str(root)]
     roles = {t["role"] for t in plan["targets"]

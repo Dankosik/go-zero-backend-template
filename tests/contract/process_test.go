@@ -232,6 +232,12 @@ func awaitReady(t *testing.T, addr string, status int) {
 	for {
 		r := send(request(t, addr, "GET", "/readyz", ""))
 		if r.err == nil && r.status == status {
+			if status == http.StatusServiceUnavailable {
+				r.check(t, status, "unavailable")
+			}
+			if live := send(request(t, addr, "GET", "/livez", "")); live.err != nil || live.status != http.StatusOK {
+				t.Fatalf("%s liveness want 200, got %d: %v", addr, live.status, live.err)
+			}
 			return
 		}
 		if time.Now().After(until) {

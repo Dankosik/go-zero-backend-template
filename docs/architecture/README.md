@@ -15,11 +15,11 @@ The [standalone API](../../services/standalone/cmd/standalone/main.go) requires 
 3. The [Rates adapter](../../services/quotes/internal/clients/rates.go) calls the shared stub and verifies presence and tier identity. Quotes bounds the rate before multiplication. [Rates logic](../../services/rates/internal/logic/getratelogic.go) owns the price table.
 4. [ServiceContext](../../services/quotes/internal/svc/servicecontext.go) owns one client connection. REST returns from drain before that connection closes. No service imports another service.
 
-[Runtime decisions](../decisions/foundation.md) cover each adjustment to native defaults. [Generation](../../dev/README.md) maps goctl output to these paths. A worker defaults to a disposable tick loop. A selected durable worker has its own configuration, database login and owner-defined effect probe. The shop remains a disposable adoption fixture.
+[Runtime decisions](../decisions/foundation.md) cover each adjustment to native defaults. [Generation](../../dev/README.md) maps goctl output to these paths. The [Orders and Audit examples](../../tests/adoption/testdata/messaging/services) use explicit worker commands with their own configuration, database login and effect probes. These examples use synthetic data in disposable environments.
 
 ## Four responsibilities
 
-The [data profile](../decisions/011-postgres.md) adds an optional connection constructor and a separately built tool. The [temporary service](../../tests/adoption/testdata/notes) demonstrates the editable wiring. A concrete adapter owns the service SQL. ServiceContext owns shutdown. Keep pool access out of transaction participants and do not import logic from the adapter. Generated logic already depends on the service context.
+The [data profile](../decisions/011-postgres.md) adds an optional connection constructor and a separately built tool. The [Notes example](../../tests/adoption/testdata/notes/services/notes) shows the process wiring and SQL. The process owns the pool and shutdown. A transaction participant receives the active transaction and cannot select a different connection.
 
 | Layer | Owns | Delegates |
 | --- | --- | --- |
@@ -35,7 +35,7 @@ For example, the service passes a native pgx transaction to the Outbox when an e
 | Responsibility | First choice | Template responsibility |
 | --- | --- | --- |
 | HTTP | go-zero REST and goctl API generation | Define the public error contract, authorization order, body limits and strict input policy per operation. |
-| RPC | zrpc and goctl RPC scaffolding | Own Protobuf compatibility, deadlines, peer identity, message bounds and response checks. |
+| RPC | zrpc and generated server dispatch | Own Protobuf compatibility, deadlines, peer identity, message bounds and response checks. |
 | Configuration and assembly | conf, typed config and ServiceContext | Validate cross-field constraints. Construct only selected resources. Use explicit constructors. |
 | Logging and telemetry | logx and unsampled native correlation locally, [OTLP](../decisions/006-observability.md) when export is selected | Select one exporter path per signal, redact sensitive fields and prevent duplicate spans or counters. |
 | Discovery and balancing | go-zero clients with explicit targets or a configured discovery backend | Use simple local addresses by default. Keep a registry optional. |
@@ -53,7 +53,7 @@ Prefer go-zero where it reduces total work. A common package is appropriate for 
 | [internal/platform/](../../internal/platform/README.md) | Infrastructure integrations and reusable patterns. No application protocols or service imports. |
 | [internal/shared/](../../internal/shared/README.md) | Small domain rules that deliberately evolve together. |
 | [internal/gen/](../../internal/gen/README.md) | Reproducible shared wire bindings. Keep local API types in their service. |
-| [dev/](../../dev/README.md) | Generator inputs, goctl templates, local scripts and developer tasks. |
+| [dev/](../../dev/README.md) | Contract generation, command inventory, local scripts and developer tasks. |
 | [build/](../../build/README.md) | Shared image construction and runtime contract. |
 | [deploy/](../../deploy/README.md) | Local Compose profiles, dependency setup and optional monitoring assets. |
 | [tests/](../../tests/README.md) | Black-box, infrastructure, recovery and compatibility checks. |
@@ -84,7 +84,7 @@ services/orders/
 │   ├── clients/
 │   └── consumer/
 ├── migrations/
-├── service.profile
+├── postgres.json
 └── README.md
 ```
 

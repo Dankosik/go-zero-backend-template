@@ -1,17 +1,17 @@
-# Mixed Messaging releases
+# Read retained messaging history
 
-[Verification plan](../../../docs/architecture/messaging/verification.md) · [Rollback window](../../../docs/decisions/007-release.md)
+[Local prerequisites](../../messaging.md#reproduce-a-failure) · [Rollout decision](../../messaging-release.md) · [Restore procedure](../../../docs/operations/restore.md)
 
-Run `go test -mod=readonly -tags=messaging -count=1 -run '^TestMixedMessagingReleases$' ./tests/compatibility/messaging` from the repository root with Docker and the pinned NATS tools on PATH.
+With Docker and the pinned NATS tools on PATH, run from the repository root.
 
-The **synthetic predecessor** uses one saved build and configuration of the fixture Orders worker. It understands publication and expiry. The candidate runs the same handlers in the test process and also registers a test-only draft review job. The previous SQL writer and reader pin the v1 receipt shape. The [publication and expiry arguments](../jobs/) and [legacy event](../events/) come from stored examples. Both releases use the checkout's platform libraries.
+```sh
+GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local go test -mod=readonly -tags=messaging \
+  -count=1 -v -run '^TestRetainedMessagingHistory$' ./tests/compatibility/messaging
+```
 
-1. Start the predecessor, observe River leadership, then stop it. Load old receipts and unfinished jobs. Park revision 2 and quarantine revision 1 in Projection before the redrive migration.
-2. Expand both owner databases through the migrator. Verify the pending index on the populated Projection journal after applying the redrive migration. Replay the old 201 after expiry. Elect the candidate and check the old expiry transition and publication. Keep the new kind disabled while the subscriber has a gap.
-3. Accept another order through the current writer. Roll back to the saved worker while its jobs are outstanding. Read the new reply under the app login. Check both publications on the original stream, including IDs, headers and bytes.
-4. Redrive the original quarantine copy and repair its parked successor. Verify both effects and continuations. The old leader still blocks the new kind. Replace it with the qualified candidate before allowing the new write.
-5. Stop that worker between enqueue and commit so the first review remains outstanding. The old registry must reject the retained kind before election. Confirm the saved executable also exits, the job is unclaimed and no effect exists. Restart the candidate, verify completion and recheck both replies and the migration journal.
+The [test](release_test.go) exercises the **current readers** against [stored work](testdata/previous.sql). Orders and Projection have independent histories.
 
-The first committed review closes this rollback window. Fence incompatible writers and repair forward. Keep applied migrations and every decoder required by retained backups, jobs, receipts, pending events and quarantine.
+* Read the original 201 under the application role after the draft expired. Run `orders-jobs` with the [saved expiry and publication jobs](../jobs/) and no broker. Check the overdue draft changes once and the publication remains unclaimed. Start JetStream and `orders-worker`, then compare the accepted ID, destination, immutable headers and bytes with the saved job. Read the original response again.
+* Before applying the Projection redrive migration, quarantine a [first revision](../events/) and park its successor. Apply the migration with those rows present. Reopen the store, authorize one redrive, repair the pending revision and verify the resulting quantity, receipts, continuation jobs and closed case. The [history checks](history_test.go) also compare original headers, payload and event time.
 
-The test controls the sole eligible worker in an isolated database. Its checks cannot fence a deployed fleet. Before promotion the owner must qualify the actual preceding digest and configuration, all eligible leaders and executors, every required subscriber and recovery reader, and the complete retention window. Stop or exclude outdated processes before enabling incompatible writes.
+The former synthetic predecessor and test-only review job shared the checkout's code. A release owner must test the actual preceding executable against the expanded schema and retained data. Keep every reader needed by live jobs, backups, replies, pending events and quarantine. Verify each eligible maintenance leader and executor before enabling a new kind. After the first incompatible write, exclude readers that cannot understand it and repair forward.

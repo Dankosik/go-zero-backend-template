@@ -26,17 +26,23 @@ Exchange restricted owner exports. Keep raw payloads, identifiers and credential
 
 Run reconciliation again. Check every unresolved interval, earlier pending revision, retry budget and unknown provider attempt. Record repaired counts, potential and confirmed loss separately, elapsed time and the oldest recovered decision. Require documented owner approval for remaining uncertainty. Preserve the disputed history and stop affected work if it cannot be resolved safely. When approved, enable a canary, replay an old key, submit one new intent and verify its publication and one local effect through fresh connections. Increase traffic only while capacity and oldest unresolved age stay within the approved limits. On a mismatch, close admission again and preserve both histories.
 
-## Run the disposable rehearsal
+## Qualify the deployment
 
-From the template root with the repository Go toolchain and Docker available, run
+The deployment owner rehearses these steps before relying on recovery and after changes to topology, storage, backup policy or provider semantics. Record the approved recovery point and time objectives, the exact releases, the intervention, a healthy control, timings, residual loss and the decision to reopen or keep traffic closed. Protect captured data as production data.
+
+* **Replication.** Verify normal delivery first. With an unacknowledged pull, lose the stream leader. Check quorum, redelivery, retained bytes, durable progress and one subscriber effect. Lose the last advisory and measure independent capture before expiry. Exercise a follower outage, publication beyond the duplicate window and catch-up on return. Check the actual disk sync and failure domains.
+* **Independent histories.** Recover encrypted backups into isolation. Exercise the differences above, including a cursor ahead of the subscriber, a reused sequence in another generation and an expired original. Check stale credentials, in-flight work, interrupted recovery decisions, applied migrations, effects and a fresh canary. Measure from fencing through the verified canary. A missing decision with no authoritative copy can require manual settlement or permanent closure of an affected key.
+* **External effects.** Persist the intent and provider reference before dispatch. Interrupt after provider acceptance and before the reply. Restart with dispatch fenced. Verify a repeated caller sees the unresolved decision. Query the provider under the original reference and compare its action count with the restored ledger. A missing or inconclusive answer keeps the action and any dependent release blocked. Escalate to the provider or an authorized operator. Exercise a confirmed decline separately and check that compensation runs once. No example payment integration ships here.
+
+## Check the local recovery path
+
+Follow the [Messaging prerequisites](../../tests/messaging.md#reproduce-a-failure) and run from the repository root with Docker available.
 
 ```sh
 bash dev/tools.sh messaging
-PATH="$PWD/.tools/bin:$PATH" go test -tags messaging -count=1 -v -timeout=10m \
-  -run '^(TestReplicatedDelivery|TestStaggeredRestore)$' ./tests/resilience
+export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local
+go test -mod=readonly -tags messaging -count=1 -p=1 -v -timeout=10m \
+  ./tests/resilience ./tests/compatibility/messaging
 ```
 
-* [Replicated delivery](../../tests/resilience/replication_test.go) uses three loopback NATS processes, file storage and synchronous disk writes. It kills the stream leader with an unacknowledged pull, observes redelivery on the remaining quorum and loses the final advisory. The independent scan must capture the original and a bounded redrive must apply it. A publication after the duplicate window while a follower is down must return through the existing Inbox. The test waits for both stream and durable replicas to catch up.
-* [Staggered restore](../../tests/resilience/restore_test.go) takes PostgreSQL logical dumps and NATS CLI stream backups with consumers. It restores into a separate PostgreSQL container and separate single-node brokers. It exercises all four divergences above, an expired original, reused sequences and [a payment simulator](../../tests/resilience/provider_test.go) that accepts an HTTP request and drops the reply. The test reports time from fencing through a new confirmed canary and residual loss for this known fixture history.
-
-Both use disposable credentials and test-only coordination. The local cluster shares one machine. Qualify actual failure domains, production trust and credential rotation, encrypted off-host restore and PostgreSQL point-in-time recovery, disk sync latency, real provider semantics and agreed recovery objectives separately under [deployment-owner verification](../architecture/messaging/verification.md#c-deployment-owner).
+[Independent reconciliation](../../tests/resilience/reconcile_test.go) checks the stalled ACK floor, loss of a final notice, an approved repair, expiry and conflicting generations on a disposable broker. [Current readers](../../tests/compatibility/messaging/README.md) recover stored work in disposable databases. These checks leave replication, independent backups, provider behavior and recovery objectives to the deployment exercises above.

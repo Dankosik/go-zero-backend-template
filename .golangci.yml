@@ -21,9 +21,5 @@ linters:
         text: Close|Stop|RemoveAll|Serve|Signal|Kill|Wait
       - linters:
           - errcheck
-        path: dev/generator/(main|publish|render).go$
-        text: os.Remove|dst.Close
-      - linters:
-          - errcheck
         path: internal/platform/web/server.go$
         text: limit.Return

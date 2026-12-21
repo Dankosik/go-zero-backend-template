@@ -13,10 +13,6 @@ cleanup() {
     local status=$? ref
     trap - EXIT
     set +e
-    if [[ -n $scan_pid ]]; then
-        kill "$scan_pid" 2>/dev/null
-        wait "$scan_pid" 2>/dev/null
-    fi
     if [[ -n $container ]]; then docker rm -fv "$container" >/dev/null || status=1; fi
     if [[ -n $builder ]]; then docker buildx rm "$builder" || status=1; fi
     if [[ -n $registry ]]; then docker rm -fv "$registry" >/dev/null || status=1; fi
@@ -67,7 +63,7 @@ bake_images() {
     local id ctx ids dest seed=''
     local flags=(--provenance=false)
     local cache=()
-    if [[ ( $mode == check || $mode == runtime ) && -n ${REPO_LAYER_IMPORT:-} &&
+    if [[ $mode == runtime && -n ${REPO_LAYER_IMPORT:-} &&
           -f $REPO_LAYER_IMPORT/$platform/revision ]]; then
         seed=$(cat "$REPO_LAYER_IMPORT/$platform/revision")
         if [[ ! $seed =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$seed" "$revision" 2>/dev/null; then
@@ -77,7 +73,7 @@ bake_images() {
     while IFS= read -r id; do
         ctx="$contexts/$id"
         mkdir -p "$out/images/$id"
-        if [[ $mode == verify || $mode == check ]]; then
+        if [[ $mode == verify ]]; then
             (cd "$ctx" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$out/images/$id/context.sha256"
         fi
         if [[ $mode == verify && -n ${REPO_LAYER_EXPORT:-} ]]; then
@@ -106,7 +102,7 @@ bake_images() {
         docker buildx build --builder "$builder" --check --platform "$platform" "$contexts/${ids%%,*}"
         flags+=(--builder "$builder")
     fi
-    if [[ $mode == verify || $mode == check ]]; then
+    if [[ $mode == verify ]]; then
         LAYOUT="$out/images"
         jq -n --arg layout "$LAYOUT" '{
             default:[{type:"reject"}], transports:{oci:{($layout):[{type:"insecureAcceptAnything"}]}}
@@ -169,14 +165,14 @@ blob_path() {
     printf '%s/oci/blobs/sha256/%s\n' "$1" "${2#*:}"
 }
 
-candidate_image() {
+verified_image() {
     local id=$1 dir="$out/images/$1" repo="$endpoint/$run/$1"
     local digest index manifest config attestation provenance migration
-    digest=$(jq -er --arg tag "$repo:candidate" '.[] | select(.["image.name"] == $tag) | .["containerimage.digest"]' "$tmp/build.json")
+    digest=$(jq -er --arg tag "$repo:tested" '.[] | select(.["image.name"] == $tag) | .["containerimage.digest"]' "$tmp/build.json")
     index=$(blob_path "$dir" "$digest")
     printf '%s  %s\n' "${digest#*:}" "$index" | sha256sum -c -
     skopeo --policy "$tmp/policy.json" copy --all --preserve-digests --dest-no-creds --dest-tls-verify=false \
-        --digestfile "$tmp/copied" "oci:$dir/oci:candidate" "docker://$repo:candidate"
+        --digestfile "$tmp/copied" "oci:$dir/oci:tested" "docker://$repo:tested"
     [[ $(cat "$tmp/copied") == "$digest" ]] || die "registry changed the index for $id"
 
     manifest=$(jq -er 'select(.manifests|length==2) | .manifests[] |
@@ -222,6 +218,7 @@ inspect_image() {
     docker rm -v "$container" >/dev/null
     container=
     "$tmp/repo" inspect "$module" "$id" "$tmp" > "$tmp/inspection.json"
+    rm "$tmp/ca.crt"
     jq -eS .BuildInfo "$tmp/inspection.json" > "$dir/go-version.json"
     jq -e --slurpfile inspection "$tmp/inspection.json" \
         '.binary_sha256 = ($inspection[0].SHA256 // error("missing executable hash"))' "$dir/image.json" > "$dir/image.tmp"
@@ -229,7 +226,7 @@ inspect_image() {
     if [[ $mode != runtime ]]; then
         REPO_IMAGE_APP="$tmp/app" python3 -IB dev/security.py image "$ref" "$dir"
     fi
-    rm "$tmp/app" "$tmp/ca.crt"
+    rm "$tmp/app"
 }
 
 check_group() {
@@ -240,7 +237,15 @@ check_group() {
     revision=$(git rev-parse HEAD)
     epoch=$(git log -1 --format=%ct)
     start=$SECONDS
-    "$tmp/repo" contexts "$contexts" "$platform" "$2" "$out/plan.json" > "$tmp/ids"
+    if [[ $mode == runtime ]]; then
+        "$tmp/repo" contexts "$contexts" "$platform" --focus "$out/plan.json" > "$tmp/ids"
+    elif [[ -n ${2:-} ]]; then
+        SMOKE_ACTION=smoke "$tmp/repo" contexts "$contexts" "$platform" "$2" > "$tmp/ids"
+        cp "$contexts/plan.json" "$out/plan.json"
+    else
+        "$tmp/repo" contexts "$contexts" "$platform" --plan "$out/plan.json" > "$tmp/ids"
+    fi
+    start_builder
     mkdir "$out/images"
     echo '{}' > "$out/refs.json"
     if [[ $mode == runtime ]]; then
@@ -255,19 +260,10 @@ check_group() {
         done < "$tmp/ids"
     else
         bake_images "$endpoint/$run"
-        while IFS= read -r target; do candidate_image "$target" </dev/null; done < "$tmp/ids"
+        while IFS= read -r target; do verified_image "$target" </dev/null; done < "$tmp/ids"
     fi
     echo "Image build took $((SECONDS-start))s"
     start=$SECONDS
-    if [[ -n $scan_pid ]]; then
-        if ! wait "$scan_pid"; then
-            scan_pid=''
-            die 'Grype database preparation failed'
-        fi
-        scan_pid=''
-        echo "Grype wait took $((SECONDS-start))s"
-        start=$SECONDS
-    fi
     while IFS= read -r target; do inspect_image "$target" </dev/null; done < "$tmp/ids"
     if [[ $mode == runtime ]]; then
         echo "Image runtime checks took $((SECONDS-start))s"
@@ -279,12 +275,12 @@ check_group() {
     echo "Image smoke took $((SECONDS-start))s"
 }
 
-[[ $# -ge 1 && $# -le 3 ]] || die 'expected image [S[/C]], verify DIR or check|runtime DIR [WORKER]'
+[[ $# -ge 1 && $# -le 3 ]] || die 'expected image [S[/C]], verify DIR [S[/C]] or runtime DIR'
 mode=$1
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/images.XXXXXXXX")
 contexts="$tmp/context"
 touch "$tmp/pulls" "$tmp/local"
-container='' builder='' registry='' network='' lock='' scan_pid=''
+container='' builder='' registry='' network='' lock=''
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -328,28 +324,14 @@ case "$mode" in
         while IFS= read -r target; do local_image "$target" </dev/null; done < "$tmp/ids"
         publish_local "${3:-}"
         ;;
-    verify|check|runtime)
-        [[ $mode != verify || $# == 2 ]] || die 'unexpected verification arguments'
+    verify|runtime)
+        [[ $mode == verify || $# == 2 ]] || die 'unexpected runtime arguments'
         [[ ${2:-} == /* && -d $2 ]] || die 'expected a new absolute run directory'
         platform=linux/amd64
         if [[ $(uname -sm) != 'Linux x86_64' || $(docker version --format '{{.Server.Os}}/{{.Server.Arch}}') != "$platform" ]]; then
             echo 'images: cross-platform run for local evidence only, native Linux amd64 CI required' >&2
         fi
-        if [[ $mode == check ]]; then
-            python3 -IB dev/security.py database "$REPO_SCRATCH" &
-            scan_pid=$!
-        fi
-        start_builder
-        if [[ $mode == verify ]]; then
-            check_group "$2" --plan
-        else
-            check_group "$2" --focus
-        fi
-        if [[ -n ${3:-} ]]; then
-            cd "$3"
-            contexts="$tmp/worker-context"
-            check_group "$REPO_SCRATCH/worker" --plan
-        fi
+        check_group "$2" "${3:-}"
         ;;
-    *) die 'expected image [S[/C]] or verify DIR' ;;
+    *) die 'expected image [S[/C]], verify DIR [S[/C]] or runtime DIR' ;;
 esac

@@ -25,15 +25,6 @@ internal/platform/outbox/relay TestRelayRefusesUnconfirmedOrUnauthorizedPublicat
 internal/platform/outbox/relay TestRelayRefusesUnconfirmedOrUnauthorizedPublication/cancelled_after_authorization
 internal/platform/outbox/relay TestIncompleteRelayRefusedBeforeStartup
 internal/platform/web TestRecordedSpansExcludeUntrustedRequestData
-tests/adoption TestEditedComponent
-tests/adoption TestMessagingProducts
-tests/adoption TestMessagingProducts/jobs
-tests/adoption TestMessagingProducts/outbox
-tests/adoption TestMessagingProducts/inbox
-tests/adoption TestMessagingProducts/followup
-tests/adoption TestMessagingProducts/idempotency
-tests/adoption TestMessagingProducts/mixed
-tests/adoption TestMessagingProducts/mixed/boundaries
 tests/adoption TestWorkerRecovery
 tests/adoption/testdata/messaging/internal/drafted TestOrderDrafted
 tests/adoption/testdata/messaging/internal/drafted TestRetainedOrders
@@ -97,9 +88,8 @@ tests/adoption/testdata/messaging/services/projection TestProjectionRepairRetry
 tests/adoption/testdata/messaging/services/projection TestProjectionRepairAfterRestart
 tests/compatibility/events TestRetainedIdentities
 tests/compatibility/jobs TestRetainedPublication
-tests/compatibility/messaging TestMixedMessagingReleases
+tests/compatibility/messaging TestRetainedMessagingHistory
 tests/e2e TestMessagingDraftDelivery
-tests/e2e TestGeneratedReadiness
 tests/e2e TestMessagingReadiness
 tests/e2e TestMessagingReadiness/orders_replay
 tests/e2e TestMessagingReadiness/orders_worker_binding
@@ -134,5 +124,3 @@ tests/resilience TestReconcileSourceChecks
 tests/resilience TestReconcileLateEvidence
 tests/resilience TestReconcileDeletionDuringPass
 tests/resilience TestReconcileUnverifiedHistory
-tests/resilience TestReplicatedDelivery
-tests/resilience TestStaggeredRestore

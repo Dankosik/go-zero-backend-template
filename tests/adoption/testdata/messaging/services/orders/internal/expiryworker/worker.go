@@ -26,6 +26,24 @@ var (
 	errReconcile = errors.New("expiry_reconciliation_required")
 )
 
+func (w *Worker) CheckPermissions(ctx context.Context) error {
+	var ready bool
+	err := w.Pool.QueryRow(ctx, `SELECT has_column_privilege('app.order_draft', 'tenant_id', 'SELECT')
+		AND has_column_privilege('app.order_draft', 'draft_id', 'SELECT')
+		AND has_column_privilege('app.order_draft', 'status', 'SELECT')
+		AND has_column_privilege('app.order_draft', 'revision', 'SELECT')
+		AND has_column_privilege('app.order_draft', 'expires_at', 'SELECT')
+		AND has_column_privilege('app.order_draft', 'status', 'UPDATE')
+		AND has_column_privilege('app.order_draft', 'revision', 'UPDATE')`).Scan(&ready)
+	if err != nil {
+		return err
+	}
+	if !ready {
+		return errors.New("draft expiry permissions unavailable")
+	}
+	return nil
+}
+
 func (w *Worker) Work(ctx context.Context, job *river.Job[expiry.DraftExpiryCheck]) error {
 	var metadata struct {
 		Traceparent string `json:"traceparent"`

@@ -30,17 +30,35 @@ func (l *lab) startCache(t *testing.T) string {
 	t.Helper()
 	l.cachePasswords(t)
 	return l.start(t, "999:1000", "valkey-server", []string{"--mount", bind(l.scratch+"/valkey", "/server"),
-		"--mount", bind(l.product+"/deploy/valkey.conf", "/valkey.conf"), "--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777", "--memory", "128m"}, valkeyImage, "/valkey.conf")
+		"--mount", bind(l.checkout+"/deploy/valkey.conf", "/valkey.conf"), "--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777", "--memory", "128m"}, valkeyImage, "/valkey.conf")
 }
 
 func TestCache(t *testing.T) {
 	l := newLab(t)
-	c := composition{Postgres: true, Cache: true}
-	l.secrets(t, c)
-	write(t, l.scratch+"/notes_app/access", []byte("allow"))
+	l.prepare(t)
+	t.Run("cacheOnly", func(t *testing.T) {
+		only := *l
+		only.configure(t, composition{Cache: true})
+		only.network = only.start(t, "65532:65532", "sleep", nil, valkeyImage, "3600")
+		cache := only.startCache(t)
+		app := only.serve(t)
+		only.probe(t, "TestCacheOnly")
+		var hits int
+		for line := range strings.Lines(stop(t, app)) {
+			var event struct {
+				Outcome string `json:"outcome"`
+			}
+			if json.Unmarshal([]byte(line), &event) == nil && event.Outcome == "cache_hit" {
+				hits++
+			}
+		}
+		if hits != 1 {
+			t.Fatalf("expected a single warm cache-only response, got %d", hits)
+		}
+		stop(t, cache)
+	})
+	l.configure(t, composition{Postgres: true, Cache: true})
 	check(t, os.Chmod(l.scratch+"/notes_app/access", 0666))
-	l.generate(t, c)
-	l.buildImage(t)
 	l.startPostgres(t)
 	l.migrate(t, "applied=2")
 	l.psql(t, "notes", `GRANT CONNECT ON DATABASE notes TO notes_app;
@@ -51,10 +69,9 @@ func TestCache(t *testing.T) {
 		return
 	}
 	t.Run("close", func(t *testing.T) {
-		bin := l.scratch + "/clients"
-		l.compile(t, l.product, bin, "test", "-c", "-tags=data", "./services/notes/internal/svc")
+		bin := l.scratch + "/repository"
 		id := l.start(t, "65532:65532", "/case", []string{"--mount", bind(bin, "/case"), "--mount", bind(l.scratch+"/notes_app", "/run/notes"),
-			"--mount", bind(l.product+"/services/notes/etc/notes.yaml", "/config/service.yaml")}, l.runtime, "-test.v", "-test.timeout=15s", "-test.run=^TestCloseClients$")
+			"--mount", bind(l.config, "/config/service.yaml")}, l.runtime, "-test.v", "-test.timeout=15s", "-test.run=^TestCloseClients$")
 		result(t, id, "TestCloseClients")
 	})
 	a, b := l.serve(t), l.another(t, "8083", false)
@@ -113,7 +130,7 @@ func TestCache(t *testing.T) {
 		l.probe(t, "TestAfterKill")
 		stop(t, replacement)
 	})
-	t.Run("solo", func(t *testing.T) {
+	t.Run("standalone", func(t *testing.T) {
 		stop(t, cache)
 		check(t, probe.StopPostgres(l.pg))
 		for _, id := range []string{l.pg, cache} {
@@ -121,7 +138,7 @@ func TestCache(t *testing.T) {
 				t.Fatal("neighbor still running")
 			}
 		}
-		l.solo(t)
+		l.standalone(t)
 	})
 	counts := map[string]int{}
 	for line := range strings.Lines(logs) {

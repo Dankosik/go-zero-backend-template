@@ -17,4 +17,4 @@ These records state design choices and their limits. Check the referenced implem
 | [010 · Builds](010-build.md) | Isolate image contexts and delegate builds to Buildx Bake. |
 | [011 · PostgreSQL](011-postgres.md) | Separate schema changes from request processing. Preserve service ownership of data and privileges. |
 
-[Source ownership](003-distribution.md) and [the backend handoff](007-release.md) govern scope. Tooling described in implementation records can still exist while it is being removed. [Prior experiments](evidence.md) explain individual choices within their measured limits.
+[Source ownership](003-distribution.md) and [the backend handoff](007-release.md) govern scope. [Prior experiments](evidence.md) explain individual choices within their measured limits.

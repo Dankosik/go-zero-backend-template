@@ -2,7 +2,19 @@
 
 [Stage 4 guide](README.md) · [Failure matrix](failures.md) · [Retention budgets](operations.md) · [Restore acceptance](verification.md)
 
-The service owning the subscription remains responsible until it can show an applied effect, a verified prior outcome, an authorized disposition or an unresolved incident. The [dead-letter study](https://github.com/Dankosik/go-zero-backend-template/blob/7ec8983/docs/patterns/research/dead-letter-handling.md) treats this as a transfer of responsibility. The following procedures are proposals to rehearse before relying on them.
+The subscriber owns each required effect until it can show an applied effect, a verified prior outcome or an authorized disposition. Keep all other cases visible as unresolved. See the [local checks and deployment exercises](../../operations/restore.md) before relying on these procedures.
+
+## What survives a restart
+
+| Boundary | Durable authority and next action |
+| --- | --- |
+| Orders commits, reply lost | The owner database holds the winning draft, saved response and River obligations together. A permitted retry uses the same scoped key and intent to recover the reply. A divergent restore can lose that history. Fence disputed keys until the owner establishes the original decision. |
+| Relay sends, PubAck or completion lost | River can retry the same authorized job, ID and bytes. A stream may contain more than one physical copy. A matching PubAck proves broker acceptance only. After exhaustion, the [Orders operator](../../../tests/compatibility/jobs/README.md#orders-operator-procedure) compares the saved decision, retained stream and downstream results before authorizing a retry or disposition. |
+| Audit commits, ACK lost | The Inbox identity and local effect commit together. Redelivery with identical content can acknowledge the existing outcome. A conflict goes to quarantine. A required follow-up must be in the same commit or a crash could lose it. |
+| Last pull fails, notice lost | The [independent scan](../../../internal/platform/inbox/reconcile/README.md) compares retained originals with subscriber evidence even when the handler has stopped. It captures missing work for authorized repair. Expired or conflicting evidence stays unresolved. |
+| Provider accepts, reply lost | A provider owns its external outcome. Preserve the attempt and reference, stop further sends and compensation, then inquire under that reference. An absent local result cannot prove provider failure. Follow the [provider exercise](../../operations/restore.md#qualify-the-deployment) for the actual integration. |
+
+**Rebuildable views.** If the only promise is the latest state, an owner can rebuild from an authoritative snapshot plus changes after its verified revision. Fence or mark the view stale during rebuild and check it before serving. This gives up proof of each intermediate transition and can cost a full reload. Audit needs every fact. The [Projection example](../../../tests/adoption/testdata/messaging/services/projection/) owes a continuation for every accepted revision, so it parks successors and recovers predecessors. Replacing either history with current state would hide missing work.
 
 ## Choose a recovery path
 
@@ -23,15 +35,15 @@ A surge in failures may be a deployment problem. [Zalando's incident report](htt
 
 **Producer.** Keep exhausted River rows with versioned arguments, original bytes, route, attempts and status. Use restricted inspection and a durable decision log. Avoid a second producer quarantine containing the same payload. Before retry, check status, business decision, any confirmed publication and any external outcome. [JobRetryTx](https://github.com/riverqueue/river/blob/v0.51.2/client.go#L1669-L1692) can record the operator decision and re-enable a job atomically. It can re-enable several terminal states and leaves running jobs untouched. Restrict its use to authorized cases and verify the returned result. A normal buyer request cannot initiate it.
 
-**Consumer.** Capture enough data to recover after the broker copy expires. A proposed `app.inbox_quarantine` record contains the following.
+**Consumer.** Capture enough data to recover after the broker copy expires. The [Audit schema and redrive journal](../../../tests/adoption/testdata/messaging/services/audit/migrations/) retain the following evidence.
 
 ```text
 quarantine_id, logical_consumer
 stream, stream_generation, stream_sequence, subject
 original_headers, original_payload, payload_sha256
 event_id (nullable), failure_class, failure_code
-first_seen_at, last_seen_at, attempt_count, recovery_deadline
-resolution_state, recovery decision reference
+first_seen_at, last_seen_at, attempt_count, recovery_deadline (nullable)
+resolution_state, redrive_id
 ```
 
 Preserve original header spellings and repeated values when available. A malformed message may lack a usable ID. Identify the physical record independently using logical subscriber, source generation and sequence or a stable retained copy ID. Record a new operator-controlled generation when replacing a stream or recovering a divergent history. A sequence alone can point to a different message. Keep the [full multivalue header evidence](contracts.md#preserve-time-and-header-evidence) the transport exposed. Use the same generation for advisory resolution, coverage records and quarantine. An advisory whose generation cannot be established after a restore requires investigation before associating it with a new sequence.
@@ -115,7 +127,7 @@ A business correction is a new, authorized fact linked to the old one. Never edi
 
 ## Restore independently backed-up stores
 
-Restore each owner's business state with its replay records, River jobs and publication evidence, Inbox, effects, quarantines, pending gaps and recovery decisions as applicable. Preserve permissions, configuration, approved manifests and the decoders required by the recovered history. Use encrypted off-host backups. The self-hosted reference uses pgBackRest and the NATS CLI. [PostgreSQL PITR](https://www.postgresql.org/docs/18/continuous-archiving.html) restores a cluster timeline. To recover one service on a shared server restore a copy in isolation and validate extraction. [JetStream recovery](https://docs.nats.io/learn/backup-recovery/disaster-recovery) has an independent history.
+Use the [deployment owner's restore procedure](../../operations/restore.md). Restore each owner's business state with its replay records, River jobs and publication evidence, Inbox, effects, quarantines, pending gaps and recovery decisions as applicable. Preserve permissions, configuration, approved manifests and the decoders required by the recovered history. Use encrypted off-host backups. [PostgreSQL PITR](https://www.postgresql.org/docs/18/continuous-archiving.html) restores a cluster timeline. To recover one service on a shared server restore a copy in isolation and validate extraction. [JetStream recovery](https://docs.nats.io/learn/backup-recovery/disaster-recovery) has an independent history.
 
 ```mermaid
 flowchart LR

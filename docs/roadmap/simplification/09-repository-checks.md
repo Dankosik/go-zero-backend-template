@@ -4,19 +4,11 @@
 
 **Goal.** Verify the services and reusable code in this repository without a generated-product pipeline. A green check must still mean the selected behavior ran.
 
-**Requires.** [S02](02-contract-generation.md) supplies contract and tool checks. [S03](03-command-inventory.md) supplies command selection. [S04](04-http-and-rpc.md)–[S07](07-event-delivery.md) supply replacement checks and [S08](08-remove-installer.md) removes the installer cases. Trace the jobs early. Switch the check inventory when the new cases run.
+## Current checks
 
-## Work
+Compare the [workflows](../../../.github/workflows/README.md), [PR selector](../../../dev/pr_gate.py), [named result collector](../../../dev/verify.py) and [main checks](../../../dev/main_guard.py). Exercise [mixed changes](../../../tests/verification/test_pr_gate.py) and compare full and focused runs.
 
-- Follow `dev/product.sh` through `dev/ci.sh`, `dev/template_checks.py`, `dev/verify.py`, `dev/pr_gate.py`, `dev/main_guard.py` and `dev/evidence.py`. Identify useful controls hidden in the export path, including isolated builds, smoke effects, required test results and link checking. Reuse the narrowest existing owner.
-- Retire the product-only verification jobs, receipt joining, obsolete mode switches, `verify-product`, product-only guides and associated cache or dispatch inputs. Trace `CI_PART`, `join_product`, `product.json`, `run_product` and `dev/policy/mode` into every reader, including migration and release checks. Keep verification and publication responsibilities separate.
-- Align the [PR, main and deep jobs](../../../.github/workflows/README.md) with the surviving test owners. The Messaging split currently groups cases by package. Recheck both selections after moves. Collapse an empty split. A dummy test would conceal the loss of coverage.
-- Remove the generated-product receipt from both the writer and the verifier in this change. Preserve checks of the selected application image, migration inputs and roles. [S12](12-backend-handoff.md) separately decides how much of the remaining offline transfer to keep.
-- Preserve P0.1 and P0.2 in `tests/verification/test_pr_gate.py` and review `test_profiles.py`. Update documentation and actual invocation paths together.
-
-**Decision.** Check manual and release callers before removing redundant selectors. If the exporter still reads a file, leave its physical deletion to [S10](10-remove-generator.md) or land the coupled changes together. Do not keep a second verification path for compatibility.
-
-**Starting check.** Start with `python3 -IB tests/verification/test_pr_gate.py` and `python3 -IB tests/compatibility/test_checks.py`. Compare the plans and actual invocations for the same diff. Explicitly check the `repository-required` workflow, the main guard, both Messaging shards, the manual full run and the candidate workflow where retained.
+[Original task and baseline](https://github.com/Dankosik/go-zero-backend-template/blob/3beb9adac128105c42d15b5507f4b24c1a3def1a/docs/roadmap/simplification/09-repository-checks.md)
 
 ## Acceptance
 
