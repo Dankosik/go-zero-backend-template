@@ -28,4 +28,10 @@ tests/contract TestProtectedRoutingFailures
 tests/contract TestTermBeforeServing
 tests/adoption/testdata/messaging/clients/services/calculations/internal/logic TestDirectCalculation
 tests/adoption/testdata/messaging/clients/services/calculations/cmd/calculations TestCloseRatesOnCatalogFailure
+tests/adoption/testdata/messaging/clients/services/calculations/cmd/calculations TestPreviewCompletionReserve
 tests/adoption/testdata/messaging/clients/services/calculations/cmd/calculations TestCalculations
+tests/adoption/testdata/messaging/clients/services/calculations/cmd/calculations TestCalculations/startupAndRecovery
+tests/adoption/testdata/messaging/clients/services/calculations/cmd/calculations TestCalculations/invalidReplies
+tests/adoption/testdata/messaging/clients/services/calculations/cmd/calculations TestCalculations/deadlines
+tests/adoption/testdata/messaging/clients/services/calculations/cmd/calculations TestCalculations/cancellation
+tests/adoption/testdata/messaging/clients/services/calculations/cmd/calculations TestCalculations/drain

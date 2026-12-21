@@ -2,23 +2,23 @@
 
 [Implementation tasks](tasks.md) · [Roadmap](../../roadmap.md#p1-create-a-protected-resource) · [Source ownership](../../decisions/003-distribution.md) · [Runtime decisions](../../decisions/foundation.md)
 
-**Proposed design.** Keep zrpc and generated unary clients. Connect once per named peer. Let each operation decide which answers it needs, how long it can wait and what the caller may use if one answer is missing. The existing transport handles one local peer. The gaps are in named configuration, the time left for local work, network identity and verification of a whole group of images.
+[Calculations](../../../tests/adoption/testdata/messaging/clients/services/calculations) opens one zrpc connection per named peer. Its two operations choose which answers are required, how long to wait and what the caller may use if one answer is missing. [Reproduce the checks](../../../tests/foundation.md#named-service-clients) or [take the example into a product](../../../tests/adoption/testdata/messaging/clients/README.md).
 
 Use RPC when another service owns the data, ships independently or controls access across a trust boundary. Within a monolith pass ordinary Go functions to the same operation. Copy only the selected source, settings, contract inputs and tests into the product. The agent writes the business rules and wiring. Invitations needs no extra service for this exercise.
 
 ## Baseline and scope
 
-The reviewed [main revision `c5b2af7`](https://github.com/Dankosik/go-zero-backend-template/tree/c5b2af7d05ee0477285eb053baebe1edcf4fd79a) includes [two changes since 63926c8](https://github.com/Dankosik/go-zero-backend-template/compare/63926c8...c5b2af7). PR #195 added Go author guidance. PR #196 supplied the P1.3 HTTP deadline and protected operation example. The [simplification results](../../roadmap.md#integration-and-exit) describe earlier runs.
+The original review used [main at `c5b2af7`](https://github.com/Dankosik/go-zero-backend-template/tree/c5b2af7d05ee0477285eb053baebe1edcf4fd79a). The implementation builds on the P1.1 runtime in `2ec99fb`.
 
 * [Quotes](../../../services/quotes/internal/svc/servicecontext.go) creates a native connection with [peer.Connect](../../../internal/platform/peer/client.go), builds a Rates client and checks unary health. The [adapter](../../../services/quotes/internal/clients/rates.go) checks response presence and tier. The [operation](../../../services/quotes/internal/logic/quotelogic.go) checks the range and calculates the fee. The free path returns before lookup. Even a zero paid amount requires Rates.
 * [Local settings](../../../internal/platform/local/config.go) restrict both sides to canonical loopback. The [server](../../../internal/platform/peer/server.go) enforces message and concurrency limits, caps handler duration, rejects streams and sanitizes errors. Keep the [process tests](../../../tests/contract/foundation_test.go) and [controlled failure tests](../../../tests/contract/peer_test.go).
-* [Orders](../../../tests/adoption/testdata/messaging/services/orders/internal/logic/draft.go) already looks for a saved decision before Catalog. Its reserve calculation works, but its adapter loses a deadline error after dispatch. The [Orders HTTP contract](../messaging/draft.md#http-outcomes-for-orders) distinguishes that timeout from unavailability.
+* [Orders](../../../tests/adoption/testdata/messaging/services/orders/internal/logic/draft.go) looks for an authorized saved decision before Catalog. The [mounted test](../../../tests/adoption/testdata/messaging/services/orders/internal/handler/draft_test.go) checks the [timeout and dependency problems](../messaging/draft.md#http-outcomes-for-orders) and a concurrent winner.
 
-P1.1 owns trusted runtime inputs and shutdown. P1.5 owns end-user authentication. Neither was complete on the reviewed main. Parallel runtime work already contained a strict YAML loader, endpoint validation and mutual TLS constructors. Recheck the integrated source before implementing. Reuse those owners and close only the remaining gaps.
+P1.1 owns [strict YAML loading](../../../internal/platform/local/load.go), endpoint validation, mutual TLS constructors and shutdown. P1.5 owns end-user authentication. Keep the two identities separate.
 
 ## One operation, two policies
 
-Use the existing [Rates.GetRate](../../../api/proto/rates/v1/rates.proto) and [Catalog.GetOffer](../../../tests/adoption/testdata/messaging/api/proto/catalog/v1/catalog.proto) in a disposable adoption test. Keep Catalog under test ownership. The example below uses two test routes. It leaves the public [Quotes API](../../../api/foundation.md#request-a-quote) unchanged.
+The [two operations](../../../tests/adoption/testdata/messaging/clients/services/calculations/cmd/calculations/main.go) use [Rates.GetRate](../../../api/proto/rates/v1/rates.proto) and [Catalog.GetOffer](../../../tests/adoption/testdata/messaging/api/proto/catalog/v1/catalog.proto). The disposable product serves `POST /final` and `POST /preview` without changing the public [Quotes API](../../../api/foundation.md#request-a-quote).
 
 | Input or failure | Final calculation | Preview |
 | --- | --- | --- |
@@ -96,9 +96,9 @@ each RPC ends at min(stage end, now + peer limit, any shorter operation cap)
 local completion uses the original request context ending at D
 ```
 
-Use one stage helper such as `peer.WithReserve(ctx, R)`. Never dispatch on cancellation or an exhausted stage. Keep the default 50 ms caller reserve for ordinary calls outside a reserved stage. Inside the stage the interceptor applies the peer limit without subtracting the default again. A shorter preview limit uses `context.WithTimeout(stageCtx, limit)`. A cap alone must never claim that a reserve was applied. The remote handler can shorten its inherited deadline.
+Create a read stage with `peer.WithReserve(ctx, R)`. Never dispatch on cancellation or an exhausted stage. Keep the default 50 ms caller reserve for ordinary calls outside a reserved stage. Inside the stage the interceptor applies the peer limit without subtracting the default again. A shorter preview limit uses `context.WithTimeout(stageCtx, limit)`. A cap alone must never claim that a reserve was applied. The remote handler can shorten its inherited deadline.
 
-Quotes currently uses 1,000 ms for HTTP, 400 ms for Rates and 500 ms on the Rates server. Orders currently subtracts 850 ms and relies on the interceptor for 50 ms more. Replace that split with one explicit 900 ms reserve. These values describe examples. Products size the reserve for their own validation, local commit and response.
+Quotes uses 1,000 ms for HTTP, 400 ms for Rates and 500 ms on the Rates server. Orders reserves 900 ms for local completion. Calculations reserves 50 ms for its response and limits the optional Catalog read to 120 ms. These values describe examples. Products size the reserve for their own validation, local commit and response.
 
 Run the two independent reads together. On mandatory failure cancel unnecessary work, wait for both calls to return and retain the causal error. Parent cancellation ends both. An optional timeout cannot cancel the mandatory call. Hold the admission slot through completion. Make one application attempt. Keep `WithDisableRetry` and `WithDisableServiceConfig`. Leave the mixed path free of a default breaker. [Transparent transport retries](https://pkg.go.dev/google.golang.org/grpc@v1.86.0#WithDisableRetry) and reconnects remain possible. Any additional retry needs one owner, remaining time and a safe operation.
 
@@ -118,7 +118,7 @@ Liveness answers whether the process can respond. Readiness covers admission and
 
 A load balancer may remove an instance that fails readiness even when direct free requests still work. If the product promises routed local work during an outage, choose readiness accordingly and test through that routing layer. On TERM withdraw readiness, stop intake, join handlers within the shutdown budget and then release clients while logging still works.
 
-[S03](../../roadmap/simplification/03-command-inventory.md) already represents a list of peer command IDs. The [configuration reader](../../../dev/repo/data.go) still resolves a single `Peer.Target`. The [probe plan](../../../dev/internal/probe/plan_test.go), [contract check](../../../dev/contracts.py) and [evidence reader](../../../dev/evidence.py) each reject a second peer. Selecting a single binary with `just build quotes` exercises a different path from [selecting image contexts](../../../dev/repo/context.go).
+[Discovery](../../../dev/repo/data.go) and [probe setup](../../../dev/internal/probe/plan_test.go) share a [named settings reader](../../../dev/internal/profile/config.go). The [contract check](../../../dev/contracts.py) requires a unique, sorted provider list. The [evidence reader](../../../dev/evidence.py) verifies the outage and recovery of each member. Selecting a single binary with `just build quotes` exercises a different path from [selecting image contexts](../../../dev/repo/context.go).
 
 For the local fixture, match `Peers.Rates` to `rates/rates` and its listener, and `Peers.Catalog` to `catalog/catalog` and its listener. Compare the sorted IDs to imported bindings only after those checks. A sorted list alone cannot catch swapped addresses. Keep local inventory independent of production DNS. The [image check](../../../deploy/README.md#what-runs) must start all peers, interrupt each separately, verify service-owned operation expectations and bind each result to the tested image. The extra cost is one connection per selected configuration and another controlled process in the test group.
 
@@ -126,7 +126,7 @@ Under [ADR 007](../../decisions/007-release.md) the backend supplies contracts, 
 
 ## Local observations and limits
 
-These are historical observations from isolated copies of the reviewed revision on macOS arm64 with [Go 1.27.5 and the pinned modules](../../../go.mod). Experimental routes, certificates and test code were disposable. Reproduce the [acceptance cases](tasks.md) against the integrated implementation before changing roadmap status.
+The following historical observations came from isolated experiments on `c5b2af7` before implementation. Consult the [integrated results](../../../tests/foundation.md#named-service-clients) for current evidence.
 
 | Scope | Observed |
 | --- | --- |
@@ -136,7 +136,7 @@ These are historical observations from isolated copies of the reviewed revision 
 | Independent transport experiment | With a local UDP resolver, `round_robin`, a change from IPv4 to IPv6 and shutdown of the old server, an existing client reached the new server after 30.027 s. The polling test made 119 separate requests that returned 503. This measures one setup, with no bound on recovery. A 120 ms native timeout within a reserved stage stayed 120 ms. A proposed standalone cap helper consumed a short parent's entire 100 ms by suppressing its 50 ms reserve. Discard that helper. |
 | Inventory and builds | The original loader accepted nested case variants in a trial `Peers` schema. Modified discovery selected three Linux contexts, rejected swapped addresses and kept Standalone independent. Three static Linux binaries compiled. The existing container plan reader and contract checker rejected two peers before Docker ran. |
 
-Still open are verified two-peer images and their evidence reader, native Linux and hosted checks, the deployment's DNS and routing behavior, real identity rotation and recovery timing. The experiments establish no service-level objective.
+These experiments establish no service-level objective. Production routing, rotation and recovery objectives require verification by the infrastructure owner.
 
 ## For the next session
 
