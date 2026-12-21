@@ -100,89 +100,83 @@ The separate `local/recovery` package is for one-shot operations. Leave it out o
 
 ### Take the protected operation
 
-An administrator sends `POST /v1/invitations` and opens the returned ID at `GET /v1/invitations/:id`. See the [client contract](../../api/invitations.md). The [browser example](../../tests/adoption/testdata/invitations/README.md) handles a different action, `POST /v1/confirm`.
+An administrator sends `POST /v1/invitations` and opens the returned ID at `GET /v1/invitations/:id`. A permitted retry recovers the original 201 and `Location`. See the [client contract](../../api/invitations.md). The [browser example](../../tests/adoption/testdata/invitations/README.md) handles a different action, `POST /v1/confirm`.
 
-* **Change the HTTP contract or recipient rule.** The copy below builds packages and [mounted tests](../../tests/adoption/invitations/internal/handler/operation_test.go) with synthetic access and storage. It includes the Bearer adapter but has no executable.
-* **Run HTTPS and check persistence.** Start with the [PostgreSQL selection](#persist-invitations-in-postgresql) instead. It builds a test command with a file identity and a separate migration tool. The [restart check](../../tests/data.md#durable-invitations) requires Docker.
-* **Check current rights and replay.** See the [Bearer checks](../../tests/authorization.md) for a loopback HTTP server, test issuer and test writer. The database cases require Docker. Read [what remains to connect](#add-current-access-checks) before choosing a product schema.
+* **Build an independent API.** Follow the [PostgreSQL selection](#persist-invitations-in-postgresql) for the HTTPS command with Bearer authentication, current permissions and saved decisions. The build and ordinary tests need no Docker. The [restart and recovery exercise](../../tests/data.md#durable-invitations) and [database authorization checks](../../tests/authorization.md) require Docker.
+* **Change only HTTP behavior.** The [mounted tests](../../tests/adoption/invitations/internal/handler/operation_test.go) use synthetic access and storage. For just these packages take the contract, license, module files, handler and platform files below except `identity`, plus `svc/{servicecontext,policy,policy_test}.go`. Rewrite imports and regenerate as below, omitting `dev` from the import rewrite. Run `go test -count=1 ./...`. This selection has no command.
 
-Both copies below build and run their ordinary tests without Docker. Start at the template root with Go 1.27.5 and the [pinned goctl](#take-the-http-operation) on PATH for generation. After a contract edit in the template run `just generate http` and `go test -count=1 ./tests/adoption/invitations/...`.
+### Persist invitations in PostgreSQL
+
+Start at the template root with Go 1.27.5 and the [pinned goctl](#take-the-http-operation) on PATH. These Bash commands take the [independent build's source files](../../tests/integration/invitations_product_test.go) into a fresh directory. For an existing module see [Update a PostgreSQL copy](#update-a-postgresql-copy).
 
 ```sh
 export GOWORK=off
 product=$(mktemp -d)
-src=tests/adoption/invitations/internal
-dst=services/invitations/internal
-mkdir -p "$product/api/http" "$product/$dst/handler" "$product/$dst/svc"
+src=tests/adoption/invitations
+dst="$product/services/invitations"
+mkdir -p "$product/api/http" "$dst"/{cmd/api,internal/{app,handler,svc},migrations}
 cp LICENSE go.mod go.sum "$product/"
-cp tests/adoption/invitations.api "$product/api/http/"
-for file in bearer invitation membership policy policy_test replay servicecontext; do
-  cp "$src/svc/$file.go" "$product/$dst/svc/"
-done
-cp "$src/handler/invitations.go" "$src/handler/operation_test.go" "$product/$dst/handler/"
-for pkg in web local endpoint identity idempotency postgres; do
+cp "$src.api" "$product/api/http/"
+cp "$src"/cmd/api/* "$dst/cmd/api/"
+cp "$src"/internal/app/{server,server_test,postgres_test}.go "$dst/internal/app/"
+cp "$src"/internal/handler/{invitations,operation_test}.go "$dst/internal/handler/"
+cp "$src"/internal/svc/{servicecontext,policy,policy_test,postgres,postgres_test,diagnostics,bearer,invitation,membership,replay}.go "$dst/internal/svc/"
+cp "$src"/migrations/*.sql "$dst/migrations/"
+cp "$src/verify.sql" "$dst/"
+for pkg in endpoint local web postgres idempotency identity; do
   mkdir -p "$product/internal/platform/$pkg"
   cp internal/platform/"$pkg"/*.go "$product/internal/platform/$pkg/"
 done
+
+mkdir -p "$product"/{dev/migrate,dev/internal/profile,deploy}
+cp dev/migrate/{main,main_test,history,manifest}.go "$product/dev/migrate/"
+cp dev/internal/profile/profile.go "$product/dev/internal/profile/"
+cp dev/migrations.py "$product/dev/"
+cp deploy/postgres.sql "$product/deploy/"
 cd "$product"
-find services internal -name '*.go' -exec perl -pi -e 's!example\.com/backend/tests/adoption/!example.org/team/services/!g; s!example\.com/backend/!example.org/team/!g' {} +
+find services internal dev -name '*.go' -exec perl -pi -e 's!example\.com/backend/tests/adoption/!example.org/team/services/!g; s!example\.com/backend/!example.org/team/!g' {} +
 go mod edit -module=example.org/team
 ```
 
-Follow [Generate the HTTP bindings](#generate-the-http-bindings) above, substituting `invitations` for `standalone` in that block. Run `go build ./...` and `go test -count=1 ./...` in the product. Confirm that `go.mod` has no local replacements and the generated imports use the new module. Keep the template scripts out of the product.
-
-In the mounted tests exercise an outside address and `alex@example.test` as separate actions. Expect 403 and 201 respectively. Change the product's `CanInviteEmail` rule and its tests to permit a second domain. Keep the [shared web package](../../internal/platform/web/) and the HTTP input unchanged. Repeat the operation test after regenerating.
-
-### Persist invitations in PostgreSQL
-
-Start in an empty directory. Follow [copyInvitations](../../tests/integration/invitations_product_test.go) for the exact selection. It uses committed bindings. For later contract edits take [invitations.api](../../tests/adoption/invitations.api) into `api/http/` and [regenerate](#generate-the-http-bindings) with `invitations` in place of `standalone`.
-
-| From this repository | In the product |
-| --- | --- |
-| [Invitations](../../tests/adoption/invitations/) | Under `services/invitations/` take `migrations/*.sql`, `verify.sql` and the following files from `internal/`, preserving that directory. Take `app/*.go`, `handler/{invitations,operation_test}.go`, generated `handler/routes.go` and `types/types.go`, and `svc/{servicecontext,policy,policy_test,postgres,postgres_test,diagnostics}.go`. |
-| [Platform](../../internal/platform/) | Take the top-level Go files and tests from `endpoint`, `local`, `web`, `idempotency` and `postgres` into the corresponding `internal/platform/` directories. |
-| [Goose command](../../dev/migrate/) | Take `main.go`, `history.go`, `manifest.go` and `main_test.go` into `dev/migrate/`. Keep `dev/internal/profile/profile.go`, `dev/migrations.py` and `deploy/postgres.sql` at their original paths. The API-only selection uses the default `app` role. |
-| New module | Copy `LICENSE`, `go.mod` and `go.sum` to the product root. Preserve any existing product module and its dependency choices when porting individual files. |
-| Rehearsal only | Copy [testdata/fixture](../../tests/adoption/invitations/testdata/fixture/) under `services/invitations/` for the disposable main, tests and YAML. Its `TokenFile` supplies synthetic identities. The [fixture Dockerfile](../../tests/adoption/testdata/messaging/Dockerfile) needs a prebuilt executable and a pinned runtime build context. Leave the database harness, test issuer and [Rates RPC example](../../tests/adoption/invitations/internal/rpc/server.go) in the template. |
-
-Change the Go import prefixes as above, including the files in `dev/`. For a new copy with the two module files, run the following in the product directory.
+[Generate the HTTP bindings](#generate-the-http-bindings) with `invitations` in place of `standalone` throughout that block. It writes `internal/handler/routes.go` and `internal/types/types.go` under the service, then tidies and verifies the module. Repeat after changing `api/http/invitations.api`. In the template itself use `just generate http`.
 
 ```sh
-export GOWORK=off GOENV=off GOTOOLCHAIN=local GOFLAGS=''
-go mod edit -module=example.org/team
-go mod tidy
-go mod verify
-go test -count=1 ./... ./services/invitations/testdata/fixture
+go list -m github.com/golang-jwt/jwt/v5 github.com/MicahParks/jwkset
+go test -count=1 ./internal/platform/identity
+go test -mod=readonly -count=1 ./...
 bin=$(mktemp -d)
-go build -o "$bin/api" ./services/invitations/testdata/fixture
+go build -o "$bin/api" ./services/invitations/cmd/api
 go build -o "$bin/migrate" ./dev/migrate
+go version -m "$bin/api" "$bin/migrate"
 ```
 
-Use the [release procedure](../operations/release.md#postgresql-artifacts) to build the actual Linux job. In the [rehearsal](../../tests/data.md#durable-invitations), the edited API rejects plus-addressing with 400 before applying the example.test recipient rule. Check the first committed row independently, then GET it after replacing the API and restarting the database with its original volume.
+Expect Goose only in the migrator. Neither binary needs River, NATS or the template module. Check `go.mod` for local replacements. The [test image](../../tests/adoption/testdata/messaging/Dockerfile) takes a prebuilt executable and a pinned runtime build context. Keep the test issuer, lifecycle and database harnesses, fault controls and [Rates RPC example](../../tests/adoption/invitations/internal/rpc/server.go) outside the product.
 
-For a second service, keep [the deadline and acquisition helpers](../../internal/platform/postgres/README.md#use-an-application-login) unchanged. Choose the read, write and commit budgets, supply the SQL and permissions, and decide what the caller may do on failure. [Invitations](../../tests/adoption/invitations/internal/svc/postgres.go) inserts one row. [Notes](../../tests/adoption/testdata/notes/services/notes/cmd/notes/rename.go) can return a stored revision without another commit.
+### Update a PostgreSQL copy
 
-### Add current access checks
+Preserve the product's module, settings, business edits and applied SQL. Compare the selected files above in a separate directory. Bring [invitations.api](../../tests/adoption/invitations.api) into `api/http/` if the old copy took only generated bindings.
 
-The [release writer and reader](../../tests/adoption/invitations/internal/svc/postgres.go) use `app.invitation` with text tenant and principal IDs. The unique key prevents a second insert but saves no reply. [NewServiceContext](../../tests/adoption/invitations/internal/svc/bearer.go) accepts a create function and installs a [reader](../../tests/adoption/invitations/internal/svc/invitation.go) for `app.invitations` with UUID team and account IDs. Passing `Invitations.Create` can therefore produce 201 followed by 404 for the same author when both tables exist.
+Port the new `cmd/api`, app and service files, including `svc/{bearer,invitation,membership,replay}.go`, the [protected server](../../internal/platform/web/server.go) and top-level `internal/platform/identity/*.go` with tests. Use the product's import prefix. Retire the old `testdata/fixture` command and its `TokenFile` setting. Leave the issuer-dependent `app/lifecycle_test.go` in the template.
 
-The [release](../../tests/adoption/invitations/migrations/) and [authorization](../../tests/adoption/testdata/authorization/services/invitations/migrations/) histories each start at version 1. Choose one actor model and table. Adapt queries, grants and verification SQL together, preserving applied migrations. Follow the [write handoff](../../tests/authorization.md#handoff-to-the-write-owner) to check membership and save the decision and invitation in one transaction. Keep automatic retries off until the product recovers a lost reply on another instance and denies replay after revocation. Compare [Booking](../../tests/adoption/testdata/booking/internal/handler/reservations.go) for a different access rule.
-
-To compile the adapter in a PostgreSQL copy that already ran `go mod tidy`, add top-level `internal/platform/identity/*.go` including tests, and `svc/{bearer,invitation,membership,replay}.go` from Invitations. Rewrite imports in those files as above. Compare the selected modules with [the template pins](../../go.mod). Tidying before adding identity can leave JWT v5.3.1, which lacks `HeaderKeyID` and `HeaderType` used by the tests. In the disposable copy restore the two requirements below. In an existing product review its constraints first and keep compatible newer requirements.
+An earlier tidied PostgreSQL copy selected JWT v5.3.1, which lacks `HeaderKeyID` and `HeaderType` used by the tests. Compare the selected modules with [go.mod](../../go.mod). For that copy restore the following requirements before regeneration. Review existing constraints and retain compatible newer versions in your product.
 
 ```sh
 export GOWORK=off
 go mod edit -require=github.com/golang-jwt/jwt/v5@v5.4.0 -require=github.com/MicahParks/jwkset@v0.11.4
-go mod tidy
-go list -m github.com/golang-jwt/jwt/v5 github.com/MicahParks/jwkset
-go mod verify
-go test -count=1 ./internal/platform/identity
-go test -count=1 ./services/invitations/...
 ```
 
-Adding these files leaves the test command on its file identity. [app.Run](../../tests/adoption/invitations/internal/app/server.go) receives a `web.Verifier` and access callbacks before it opens the serving pool. It registers the routes once and closes the pool after drain. The loopback example passes the pool, issuer trust, token profile, fixed team UUID, body limit and create operation to `NewServiceContext`. Its generated routes apply Bearer as `rest.Middleware`.
+Repeat the [binding, module, test and build steps](#persist-invitations-in-postgresql). Include the new migration and `verify.sql` in the [release package](../operations/release.md#postgresql-artifacts).
 
-The product still needs one HTTPS startup path. Have the application own trust and one serving pool through shutdown, authenticate once before dispatch, and pass the verified caller to authorization. Register the handlers once and check readiness under the serving login. Stacking the two verifiers would authenticate twice.
+The old release wrote text tenant and principal IDs to `app.invitation` and enforced uniqueness without a saved response. Pairing it with the separate UUID reader for `app.invitations` could produce 201 then 404. The two histories both began at version 1. Keep the release history. The [next migration](../../tests/adoption/invitations/migrations/00002_authorization.sql) refuses a populated legacy table. Stop writes and reconcile existing identities, keys and obligations with the owner before changing writers. Preserve data and [repair forward](../operations/release.md#rollback-and-repair) when older binaries cannot read the new decisions.
+
+### Run and verify the API
+
+1. Configure [invitations.yaml](../../tests/adoption/invitations/cmd/api/invitations.yaml) with the server certificate and key, trusted issuer and CA, client ID, audience, team UUID and PostgreSQL connection. Use the [separate migration login](../../internal/platform/postgres/README.md) to apply and verify the release before admitting `invitations_app`. Provision the issuer and subject mapping in `app.invitation_accounts` and active permissions in `app.team_members` through the product's account administration.
+2. Run `"$bin/api" -f services/invitations/cmd/api/invitations.yaml`. [app.Run](../../tests/adoption/invitations/internal/app/server.go) owns issuer trust and one serving pool through drain. It installs Bearer authentication before dispatch and registers the generated routes once. [NewServiceContext](../../tests/adoption/invitations/internal/svc/bearer.go) uses the verified caller and checks current membership. Supply the product's access and recipient rules. Compare [Booking](../../tests/adoption/testdata/booking/internal/handler/reservations.go) for a different policy.
+3. Exercise the [independent build](../../tests/data.md#durable-invitations) from the template. It changes the handler to reject plus-addressing before generation. Check 401 without a token and 400 for the rejected address. For an allowed request compare the returned ID and email with PostgreSQL after replacing the API and restarting the database on the original volume.
+4. The [writer](../../tests/adoption/invitations/internal/svc/postgres.go) rechecks membership and saves the invitation and receipt on the same transaction. After a lost reply repeat the original key, account, team and exact email spelling. Check [access before intent comparison](../../tests/adoption/invitations/internal/svc/replay.go), denial after revocation and one saved decision. Define retention and verify recovery on another instance before enabling automatic retries.
+
+The base API records no delivery obligation. When required, choose [local dispatch preparation](../../tests/adoption/invitations/testdata/jobs/README.md) or [publication to another service](../../tests/adoption/invitations/testdata/events/README.md). Follow the [independent producer copies](../../tests/integration/invitations_delivery_test.go) for the additional files, grants and verification query. Only the winning transaction calls `AfterCreate`. A 201 confirms the selected obligation was recorded. Verify the worker or subscriber effect separately.
 
 ## Work in this checkout
 
