@@ -1,0 +1,153 @@
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json/v2"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"runtime/debug"
+	"strings"
+	"time"
+
+	"example.com/backend/internal/platform/local"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/web"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/zeromicro/go-zero/rest"
+)
+
+type config struct {
+	local.Server
+	TLS       web.TLS
+	TokenFile string
+	Postgres  postgres.Config
+}
+
+var (
+	errConfig  = errors.New("configuration_invalid")
+	errConnect = errors.New("postgres_unavailable")
+	errAccess  = errors.New("postgres_access_failed")
+)
+
+func phase(name string) {
+	revision := "unknown"
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, field := range info.Settings {
+			if field.Key == "vcs.revision" {
+				revision = field.Value
+			}
+		}
+	}
+	fmt.Fprintf(os.Stderr, "protected revision=%s phase=%s\n", revision, name)
+}
+
+func main() {
+	if err := start(); err != nil {
+		for _, reason := range []error{errConfig, web.ErrTrust, web.ErrListen, errConnect, errAccess, context.DeadlineExceeded, context.Canceled} {
+			if errors.Is(err, reason) {
+				phase(reason.Error())
+				os.Exit(1)
+			}
+		}
+		phase("serve_failed")
+		os.Exit(1)
+	}
+}
+
+func start() error {
+	startup, cancel := web.Startup(3 * time.Second)
+	defer cancel()
+	flags := flag.NewFlagSet("protected", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	file := flags.String("f", "", "service configuration")
+	var c config
+	if flags.Parse(os.Args[1:]) != nil || flags.NArg() != 0 || local.Load(*file, &c) != nil {
+		return errConfig
+	}
+	return run(startup, c)
+}
+
+func run(startup context.Context, c config) error {
+	pool, err := postgres.NewPool(startup, "notes", c.Postgres)
+	if err != nil {
+		return errors.Join(errConnect, err)
+	}
+	var server *web.Server
+	defer func() {
+		pool.Close()
+		phase("postgres_closed")
+		if server != nil {
+			phase("logger_closing")
+			server.Routes.Stop()
+		}
+	}()
+	if err := pool.Ping(startup); err != nil {
+		return errors.Join(errConnect, err)
+	}
+	phase("postgres_connected")
+	const read = "SELECT title FROM app.note WHERE space_id=1 AND id=1"
+	check := func(ctx context.Context) bool {
+		_, err := pool.Exec(ctx, read+" LIMIT 0")
+		return err == nil
+	}
+	if !check(startup) {
+		return errors.Join(errAccess, startup.Err())
+	}
+	server, err = web.NewProtected(startup, "protected", c.Server, c.TLS, fixtureVerifier(c.TokenFile), check)
+	if err != nil {
+		return err
+	}
+	server.Routes.AddRoute(rest.Route{Method: http.MethodGet, Path: "/v1/note", Handler: func(w http.ResponseWriter, r *http.Request) {
+		if !web.NoBody(w, r) {
+			return
+		}
+		var title string
+		err := pool.QueryRow(r.Context(), read).Scan(&title)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			web.Problem(w, http.StatusNotFound)
+		case err != nil:
+			web.DependencyUnavailable(w)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.MarshalWrite(w, map[string]string{"title": title})
+		}
+	}})
+	if err := server.Serve(startup); err != nil {
+		return err
+	}
+	phase("users_done")
+	return nil
+}
+
+func fixtureVerifier(file string) web.Verifier {
+	current := func() string {
+		var key struct {
+			Token   string `json:"token"`
+			Expires int64  `json:"expires"`
+		}
+		data, err := os.ReadFile(file)
+		if err != nil || json.Unmarshal(data, &key, json.RejectUnknownMembers(true)) != nil || len(key.Token) < 26 ||
+			strings.ContainsAny(key.Token, " \r\n\t") || time.Now().Unix() >= key.Expires {
+			return ""
+		}
+		return key.Token
+	}
+	return web.Verifier{
+		Ready: func(context.Context) bool { return current() != "" },
+		Authenticate: func(r *http.Request) *http.Request {
+			values := r.Header.Values("Authorization")
+			token := current()
+			if token == "" || len(values) != 1 || subtle.ConstantTimeCompare([]byte(values[0]), []byte("Bearer "+token)) != 1 {
+				return nil
+			}
+			return r
+		},
+	}
+}
