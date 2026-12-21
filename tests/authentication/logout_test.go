@@ -3,6 +3,7 @@ package authentication_test
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
@@ -148,4 +149,81 @@ func TestBackchannelWinsAgainstSuccessfulRefreshInFlight(t *testing.T) {
 		csrf(t, api, b)
 	}
 	f.count(t, "SELECT count(*) FROM confirmations", 0)
+}
+
+func TestBackchannelRevokesConcurrentSameSIDRelogin(t *testing.T) {
+	f := setup(t)
+	peer := f.replica(t)
+	original := f.login(t, "device-a")
+	f.exec(t, `CREATE FUNCTION pause_relogin() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			PERFORM pg_advisory_xact_lock(hashtext(current_schema()), 1);
+			RETURN NEW;
+		END;
+		$$;
+		CREATE TRIGGER pause_relogin BEFORE INSERT ON identity_sessions
+			FOR EACH ROW EXECUTE FUNCTION pause_relogin();`)
+	gate, err := f.pool.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Release()
+	if _, err := gate.Exec(t.Context(), "SELECT pg_advisory_lock(hashtext(current_schema()), 1)"); err != nil {
+		t.Fatal(err)
+	}
+	unlock := sync.OnceFunc(func() {
+		_, _ = gate.Exec(t.Context(), "SELECT pg_advisory_unlock(hashtext(current_schema()), 1)")
+	})
+	defer unlock()
+	location, binding := begin(t, f.api, original)
+	callback := f.idp.Authorize(t, location, "employee", "device-a")
+	relogin := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		relogin <- send(f.api, get(callback, original, binding))
+		close(relogin)
+	}()
+	defer func() {
+		unlock()
+		<-relogin
+	}()
+	waitBlocked := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			var blocked int
+			if err := f.pool.QueryRow(t.Context(),
+				`SELECT count(*) FROM pg_stat_activity
+				WHERE datname=current_database() AND pid<>pg_backend_pid() AND wait_event_type='Lock'`).Scan(&blocked); err != nil {
+				t.Fatal(err)
+			}
+			if blocked >= want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d blocked queries", want)
+	}
+	waitBlocked(1)
+	revoked := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		revoked <- send(peer, notice(f.idp.SignLogout(t, nil)))
+		close(revoked)
+	}()
+	defer func() {
+		unlock()
+		<-revoked
+	}()
+	waitBlocked(2)
+	unlock()
+	rel, rev := <-relogin, <-revoked
+	if rev.Code != 200 {
+		t.Fatalf("back-channel logout returned %d, want 200", rev.Code)
+	}
+	f.count(t, "SELECT count(*) FROM identity_sessions", 0)
+	for _, api := range []http.Handler{f.api, peer} {
+		expect(t, api, get(session, original), 401)
+		if rel.Code == 303 {
+			expect(t, api, get(session, cookie(t, rel, http.SameSiteStrictMode)), 401)
+		}
+	}
 }

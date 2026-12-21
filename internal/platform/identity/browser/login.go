@@ -80,10 +80,6 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		reject(w, r, "scope", 403)
 		return
 	}
-	if err := s.finish(ctx, a); err != nil {
-		reject(w, r, "callback", status(err, 400))
-		return
-	}
 	account, err := s.accounts(ctx, id.Issuer, id.Subject, true)
 	if err != nil || account == uuid.Nil {
 		code := http.StatusForbidden
@@ -93,7 +89,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		reject(w, r, "account", code)
 		return
 	}
-	cookie, err := s.create(ctx, a.previous, account, id, access, token.AccessToken, token.RefreshToken, a.nonce)
+	cookie, err := s.create(ctx, a, account, id, access, token.AccessToken, token.RefreshToken)
 	if err != nil {
 		reject(w, r, "callback", status(err, 400))
 		return

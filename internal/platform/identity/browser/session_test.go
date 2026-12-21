@@ -27,7 +27,7 @@ type sessionTest struct {
 func newSessionTest(t *testing.T) sessionTest {
 	t.Helper()
 	pool := identitytest.Pool(t)
-	identitytest.Apply(t, pool, "schema.sql")
+	identitytest.Apply(t, pool, "schema.sql", "attempts.sql")
 	p := identitytest.New(t, "portal", "api", "write")
 	key := make([]byte, 32)
 	rand.Read(key)
@@ -80,7 +80,14 @@ func (f sessionTest) login(t *testing.T, s *Server, sid string, previous []byte)
 		t.Fatal(err)
 	}
 	id := identity.Identity{Issuer: access.Issuer, Subject: access.Subject, SID: sid}
-	cookie, err := s.create(t.Context(), previous, f.account, id, access, raw, "refresh-secret", "original-nonce")
+	state := rand.Text()
+	if _, err := s.pool.Exec(t.Context(), `INSERT INTO identity_attempts
+		(state_hash, binding_hash, issuer, client_id, origin, signing_out, previous, verifier, nonce, claimed, expires_at)
+		VALUES ($1, $2, $3, $4, $5, false, $6, 'verifier', 'original-nonce', true, clock_timestamp()+interval '1 minute')`,
+		cookieHash(state), cookieHash(rand.Text()), access.Issuer, s.cfg.ClientID, s.cfg.Origin, previous); err != nil {
+		t.Fatal(err)
+	}
+	cookie, err := s.create(t.Context(), attempt{state: state, nonce: "original-nonce", previous: previous}, f.account, id, access, raw, "refresh-secret")
 	if err != nil {
 		t.Fatal(err)
 	}

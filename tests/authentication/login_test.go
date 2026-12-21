@@ -1,11 +1,21 @@
 package authentication_test
 
 import (
+	"context"
 	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"example.com/backend/internal/platform/identity/browser"
+	"example.com/backend/internal/platform/local"
+	"example.com/backend/internal/platform/web"
+
+	"github.com/google/uuid"
+	"github.com/zeromicro/go-zero/rest"
 )
 
 func TestCallbackBindsOneAttemptToOneBrowser(t *testing.T) {
@@ -74,6 +84,59 @@ func TestNewLoginSupersedesOutstandingBrowserAttempt(t *testing.T) {
 		t.Fatal("superseded attempt consumed a code")
 	}
 	csrf(t, f.api, cookie(t, w, http.SameSiteStrictMode))
+}
+
+func TestNewLoginSupersedesCallbackDuringAccountLookup(t *testing.T) {
+	f := setup(t)
+	started := make(chan struct{})
+	resume := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	older, err := browser.New(f.cfg, f.trust(t), f.pool, func(ctx context.Context, issuer, subject string, login bool) (uuid.UUID, error) {
+		close(started)
+		select {
+		case <-ctx.Done():
+			return uuid.Nil, ctx.Err()
+		case <-resume:
+			return uuid.New(), nil
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := web.New("previous", local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 4, MaxBytes: 4096}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	older.Register(s)
+	router, err := rest.NewServerless(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	location, binding := begin(t, f.api)
+	stale := f.idp.Authorize(t, location, "other", "old-tab")
+	response := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		response <- send(http.HandlerFunc(router.Serve), get(stale, binding))
+		close(response)
+	}()
+	defer func() {
+		unblock()
+		<-response
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("older callback did not reach account lookup")
+	}
+	location, latest := begin(t, f.api, binding)
+	callback := f.idp.Authorize(t, location, "employee", "new-tab")
+	current := cookie(t, expect(t, f.api, get(callback, latest), 303), http.SameSiteStrictMode)
+	unblock()
+	if w := <-response; w.Code != 400 || w.Header().Get("Set-Cookie") != "" {
+		t.Fatalf("superseded callback returned %d and could replace the new browser session", w.Code)
+	}
+	f.count(t, "SELECT count(*) FROM identity_sessions", 1)
+	csrf(t, f.api, current)
 }
 
 func TestConcurrentCallbacksConsumeCodeOnceAcrossReplicas(t *testing.T) {
