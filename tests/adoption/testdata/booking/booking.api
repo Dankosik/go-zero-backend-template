@@ -1,0 +1,15 @@
+syntax = "v1"
+
+info (
+    title: "Booking"
+    version: "1.0.0"
+)
+
+type ReservationCount {
+    Count int64 `json:"count"`
+}
+
+service booking-api {
+    @handler Count
+    get /v1/reservations/count returns (ReservationCount)
+}

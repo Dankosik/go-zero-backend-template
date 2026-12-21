@@ -1,0 +1,467 @@
+package identity_test
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/MicahParks/jwkset"
+	"github.com/golang-jwt/jwt/v5"
+
+	"example.com/backend/internal/platform/identity"
+)
+
+type signingKey struct {
+	private *rsa.PrivateKey
+	public  jwkset.JWKMarshal
+}
+
+func newSigningKey(t *testing.T, kid string) signingKey {
+	t.Helper()
+	private, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwk, err := jwkset.NewJWKFromKey(&private.PublicKey, jwkset.JWKOptions{
+		Metadata: jwkset.JWKMetadataOptions{KID: kid, USE: "sig", ALG: "RS256"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signingKey{private: private, public: jwk.Marshal()}
+}
+
+func (k signingKey) sign(t *testing.T, typ string, c jwt.MapClaims) string {
+	t.Helper()
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, c)
+	token.Header["typ"] = typ
+	token.Header["kid"] = k.public.KID
+	raw, err := token.SignedString(k.private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+type keySource struct {
+	cfg      identity.Config
+	cert     *x509.Certificate
+	handler  atomic.Value
+	requests atomic.Int32
+	clock    atomic.Int64
+}
+
+func newKeySource(t *testing.T) *keySource {
+	t.Helper()
+	s := &keySource{}
+	s.handle(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.requests.Add(1)
+		if r.Method != "GET" || r.URL.RequestURI() != "/realms/test/protocol/openid-connect/certs" {
+			t.Errorf("unexpected JWKS request %s %s", r.Method, r.URL.RequestURI())
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		s.handler.Load().(http.HandlerFunc)(w, r)
+	}))
+	t.Cleanup(server.Close)
+	roots := x509.NewCertPool()
+	s.cert = server.Certificate()
+	roots.AddCert(s.cert)
+	s.clock.Store(time.Now().Unix())
+	s.cfg = identity.Config{
+		Issuer: server.URL + "/realms/test", Roots: roots, MaxAge: 2 * time.Minute, RefreshInterval: time.Minute,
+		Timeout: 2 * time.Second, MaxBytes: 4096, Now: func() time.Time { return time.Unix(s.clock.Load(), 0) },
+	}
+	return s
+}
+
+func (s *keySource) handle(h http.HandlerFunc) { s.handler.Store(h) }
+
+func (s *keySource) publish(entries ...jwkset.JWKMarshal) {
+	s.handle(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: entries})
+	})
+}
+
+func (s *keySource) trust(t *testing.T) *identity.Trust {
+	t.Helper()
+	trust, err := identity.NewTrust(s.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(trust.Close)
+	return trust
+}
+
+func (s *keySource) claims(typ string) jwt.MapClaims {
+	c := jwt.MapClaims{"sub": "user", "iss": s.cfg.Issuer, "aud": "web", "iat": s.clock.Load(), "exp": s.clock.Load() + 600, "sid": "session"}
+	switch typ {
+	case "at+jwt":
+		c["aud"] = "api"
+		c["client_id"] = "web"
+		c["jti"] = "access"
+		c["scope"] = "create read"
+	case "JWT":
+		c["nonce"] = "nonce"
+	case "logout+jwt":
+		c["jti"] = "logout"
+		c["events"] = map[string]any{"http://schemas.openid.net/event/backchannel-logout": struct{}{}}
+	}
+	return c
+}
+
+func TestTrustRejectsIncompleteSettings(t *testing.T) {
+	s := newKeySource(t)
+	for _, issuer := range []string{"", "http://host/realms/test", "https://host", "https://host/realms/", "https://host/realms/test/",
+		"https://host:99999/realms/test", "https://host/realms/../test", "https://host/realms/test?override",
+		"https://host/realms/test#fragment", "https://user@host/realms/test", "https://host/realms/test%2Fadmin",
+		"https://*/realms/test", "https://host/realms/*"} {
+		cfg := s.cfg
+		cfg.Issuer = issuer
+		if trust, err := identity.NewTrust(cfg); err == nil {
+			trust.Close()
+			t.Errorf("accepted issuer %q", issuer)
+		}
+	}
+	for _, change := range []func(*identity.Config){
+		func(c *identity.Config) { c.Roots = nil },
+		func(c *identity.Config) { c.Roots = x509.NewCertPool() },
+		func(c *identity.Config) { c.MaxAge = c.RefreshInterval - 1 },
+		func(c *identity.Config) { c.RefreshInterval = 0 },
+		func(c *identity.Config) { c.Timeout = 0 },
+		func(c *identity.Config) { c.MaxBytes = 0 },
+	} {
+		cfg := s.cfg
+		change(&cfg)
+		if trust, err := identity.NewTrust(cfg); err == nil {
+			trust.Close()
+			t.Errorf("accepted incomplete trust settings")
+		}
+	}
+	for _, p := range []identity.Profile{{Audience: "api"}, {ClientID: "web"}, {ClientID: " ", Audience: "api"}} {
+		if p.Validate() == nil {
+			t.Error("accepted incomplete profile")
+		}
+	}
+	if s.requests.Load() != 0 {
+		t.Fatal("setup contacted provider")
+	}
+}
+
+func TestKeyRotationReplacesAllWarmProfiles(t *testing.T) {
+	s := newKeySource(t)
+	trust := s.trust(t)
+	k1, k2 := newSigningKey(t, "first"), newSigningKey(t, "second")
+	check := func(k signingKey, want error) {
+		t.Helper()
+		ctx := t.Context()
+		access, accessErr := trust.Access(ctx, k.sign(t, "at+jwt", s.claims("at+jwt")), identity.Profile{ClientID: "web", Audience: "api"})
+		idClaims, idErr := trust.Verify(ctx, k.sign(t, "JWT", s.claims("JWT")), "JWT", "web")
+		logoutClaims, logoutErr := trust.Verify(ctx, k.sign(t, "logout+jwt", s.claims("logout+jwt")), "logout+jwt", "web")
+		for name, err := range map[string]error{"access": accessErr, "id": idErr, "logout": logoutErr} {
+			if !errors.Is(err, want) {
+				t.Fatalf("%s %s = %v, want %v", name, k.public.KID, err, want)
+			}
+		}
+		if want == nil && (idClaims["sub"] != access.Subject || idClaims["sid"] != access.SID ||
+			logoutClaims["sid"] != access.SID || idClaims["iss"] != s.cfg.Issuer ||
+			!access.HasScope("read") || access.HasScope("rea")) {
+			t.Fatal("profiles disagree on verified identity or scope")
+		}
+	}
+	s.publish(k1.public)
+	check(k1, nil)
+	check(k2, identity.ErrInvalid)
+	s.publish(k1.public, k2.public)
+	s.clock.Add(60)
+	check(k2, nil)
+	check(k1, nil)
+	s.publish(k2.public)
+	s.clock.Add(60)
+	check(k1, identity.ErrInvalid)
+	check(k2, nil)
+	if got := s.requests.Load(); got != 3 {
+		t.Fatalf("got %d requests, want three shared snapshots", got)
+	}
+}
+
+func TestKeyOutageHasBoundedTrustAndColdRecovery(t *testing.T) {
+	s := newKeySource(t)
+	trust := s.trust(t)
+	k := newSigningKey(t, "known")
+	raw := k.sign(t, "JWT", s.claims("JWT"))
+	check := func(want error) {
+		t.Helper()
+		_, err := trust.Verify(t.Context(), raw, "JWT", "web")
+		if !errors.Is(err, want) {
+			t.Fatalf("Verify = %v, want %v", err, want)
+		}
+	}
+	if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
+		t.Fatalf("cold readiness = %v", err)
+	}
+	check(identity.ErrRefreshLimited)
+	s.publish(k.public)
+	s.clock.Add(60)
+	check(nil)
+	s.publish()
+	s.clock.Add(60)
+	check(nil)
+	unknown := k
+	unknown.public.KID = "unknown"
+	missing := unknown.sign(t, "JWT", s.claims("JWT"))
+	if _, err := trust.Verify(t.Context(), missing, "JWT", "web"); !errors.Is(err, identity.ErrRefreshLimited) {
+		t.Fatalf("unconfirmed absence = %v", err)
+	}
+	s.handle(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("{")) })
+	s.clock.Add(59)
+	check(nil)
+	s.clock.Add(1)
+	if _, err := trust.Verify(t.Context(), missing, "JWT", "web"); err != identity.ErrUnavailable {
+		t.Fatalf("failed refresh = %v", err)
+	}
+	check(identity.ErrRefreshLimited)
+	if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrRefreshLimited) {
+		t.Fatalf("expired readiness = %v", err)
+	}
+	s.publish(k.public)
+	s.clock.Add(60)
+	check(nil)
+	if _, err := trust.Verify(t.Context(), missing, "JWT", "web"); !errors.Is(err, identity.ErrInvalid) {
+		t.Fatalf("confirmed absence = %v", err)
+	}
+}
+
+func TestJWKSRequiresUsableSigningKeys(t *testing.T) {
+	s := newKeySource(t)
+	trust := s.trust(t)
+	good := newSigningKey(t, "signing").public
+	enc := good
+	enc.USE = "enc"
+	enc.KID = "encryption"
+	invalid := good
+	invalid.N = "invalid"
+	for _, set := range [][]jwkset.JWKMarshal{{}, {enc}, {invalid}, {good, good}} {
+		s.publish(set...)
+		s.clock.Add(60)
+		if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
+			t.Fatalf("unusable set = %v", err)
+		}
+	}
+	s.publish(enc, good)
+	s.clock.Add(60)
+	if err := trust.Ready(t.Context()); err != nil {
+		t.Fatalf("mixed set = %v", err)
+	}
+}
+
+func TestJWKSRejectsRedirectAndOversizeBody(t *testing.T) {
+	s := newKeySource(t)
+	trust := s.trust(t)
+	s.handle(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, s.cfg.Issuer+"/another", http.StatusTemporaryRedirect)
+	})
+	if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) || s.requests.Load() != 1 {
+		t.Fatalf("redirect = %v, requests = %d", err, s.requests.Load())
+	}
+	key := newSigningKey(t, "signing")
+	s.handle(func(w http.ResponseWriter, _ *http.Request) {
+		w.(http.Flusher).Flush()
+		_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{key.public}})
+		_, _ = w.Write([]byte(strings.Repeat(" ", int(s.cfg.MaxBytes))))
+	})
+	s.clock.Add(60)
+	if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
+		t.Fatalf("oversize body = %v", err)
+	}
+}
+
+func TestTrustFreezesTheConfiguredRoots(t *testing.T) {
+	s := newKeySource(t)
+	key := newSigningKey(t, "key")
+	s.publish(key.public)
+	ca := &x509.Certificate{SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true}
+	der, err := x509.CreateCertificate(rand.Reader, ca, ca, &key.private.PublicKey, key.private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelated, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.Roots = x509.NewCertPool()
+	s.cfg.Roots.AddCert(unrelated)
+	trust := s.trust(t)
+	s.cfg.Roots.AddCert(s.cert)
+	if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
+		t.Fatalf("untrusted source = %v", err)
+	}
+	if resp, err := trust.Client().Get(trust.Issuer() + "/protocol/openid-connect/certs"); err == nil {
+		resp.Body.Close()
+		t.Fatal("client accepted trust added after setup")
+	}
+	if s.requests.Load() != 0 {
+		t.Fatal("untrusted provider received an HTTP request")
+	}
+	if err := s.trust(t).Ready(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConcurrentMissesShareOneBoundedFetch(t *testing.T) {
+	s := newKeySource(t)
+	trust := s.trust(t)
+	key := newSigningKey(t, "known")
+	s.publish(key.public)
+	if err := trust.Ready(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	key.public.KID = "new"
+	token := key.sign(t, "JWT", s.claims("JWT"))
+	started, release := make(chan struct{}, 1), make(chan struct{})
+	s.handle(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+		_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{key.public}})
+	})
+	s.clock.Add(60)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	first := make(chan error, 1)
+	go func() {
+		_, err := trust.Verify(ctx, token, "JWT", "web")
+		first <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh never started")
+	}
+	const n = 32
+	results := make(chan error, n)
+	for range n {
+		go func() {
+			_, err := trust.Verify(t.Context(), token, "JWT", "web")
+			results <- err
+		}()
+	}
+	cancel()
+	if err := <-first; !errors.Is(err, identity.ErrUnavailable) {
+		t.Fatalf("canceled caller = %v", err)
+	}
+	close(release)
+	for range n {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s.requests.Load() != 2 {
+		t.Fatalf("requests = %d", s.requests.Load())
+	}
+}
+
+func TestShutdownAndTimeoutCancelProviderRequest(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		s := newKeySource(t)
+		if !stop {
+			s.cfg.Timeout = 200 * time.Millisecond
+		}
+		trust := s.trust(t)
+		started, ended := make(chan struct{}), make(chan struct{})
+		s.handle(func(w http.ResponseWriter, r *http.Request) {
+			w.(http.Flusher).Flush()
+			close(started)
+			<-r.Context().Done()
+			close(ended)
+		})
+		result := make(chan error, 1)
+		go func() { result <- trust.Ready(t.Context()) }()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("provider never contacted")
+		}
+		if stop {
+			trust.Close()
+		}
+		select {
+		case <-ended:
+		case <-time.After(time.Second):
+			t.Fatal("provider request did not stop")
+		}
+		if err := <-result; !errors.Is(err, identity.ErrUnavailable) {
+			t.Fatalf("unavailable keys = %v", err)
+		}
+		trust.Close()
+		s.clock.Add(60)
+		if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) || s.requests.Load() != 1 {
+			t.Fatalf("closed trust = %v, requests = %d", err, s.requests.Load())
+		}
+	}
+}
+
+func TestZeroTrustFailsClosed(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var zero identity.Trust
+	profile := identity.Profile{ClientID: "web", Audience: "api"}
+	for _, tc := range []struct {
+		name  string
+		trust *identity.Trust
+	}{
+		{"zero", &zero},
+		{"nil", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if resp, err := tc.trust.Client().Get(srv.URL); !errors.Is(err, identity.ErrUnavailable) || hits.Load() != 0 {
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				t.Fatalf("Client() did not fail closed: err=%v hits=%d", err, hits.Load())
+			}
+			tc.trust.Close()
+			if tc.trust.Issuer() != "" {
+				t.Fatal("uninitialized Trust returned non-empty issuer")
+			}
+			if err := tc.trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
+				t.Fatalf("Ready() = %v, want ErrUnavailable", err)
+			}
+			if _, err := tc.trust.Access(t.Context(), "a.b.c", profile); !errors.Is(err, identity.ErrUnavailable) {
+				t.Fatalf("Access() = %v, want ErrUnavailable", err)
+			}
+			if _, err := tc.trust.Verify(t.Context(), "a.b.c", "JWT", "web"); !errors.Is(err, identity.ErrUnavailable) {
+				t.Fatalf("Verify() = %v, want ErrUnavailable", err)
+			}
+		})
+	}
+
+	s := newKeySource(t)
+	trust := s.trust(t)
+	if _, mutable := trust.Client().Transport.(*http.Transport); mutable {
+		t.Fatal("Trust.Client() exposed mutable *http.Transport")
+	}
+}
