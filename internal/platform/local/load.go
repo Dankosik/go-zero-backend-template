@@ -18,6 +18,9 @@ func Load(file string, config any) error {
 	if ext != ".yaml" && ext != ".yml" {
 		return errors.New("expected a .yaml or .yml configuration")
 	}
+	if info, err := os.Stat(file); err != nil || !info.Mode().IsRegular() {
+		return errors.New("expected a regular configuration file")
+	}
 	data, err := os.ReadFile(file)
 	if err != nil {
 		return err

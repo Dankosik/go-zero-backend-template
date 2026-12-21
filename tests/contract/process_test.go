@@ -68,6 +68,19 @@ func configYAML(profile, addr, peer string) []byte {
 }
 
 func checkInvalidStartup(t *testing.T, bin string) {
+	t.Run("namedPipe", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), marker+".yaml")
+		if err := syscall.Mkfifo(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, "-f", path)
+		out, err := cmd.CombinedOutput()
+		if err == nil || ctx.Err() != nil || cmd.ProcessState.ExitCode() != 1 || bytes.Contains(out, []byte(marker)) {
+			t.Fatalf("configuration pipe did not fail safely before startup: %v", err)
+		}
+	})
 	peer := listen(t)
 	addr, target := address(t), peer.Addr().String()
 	peer.Close()

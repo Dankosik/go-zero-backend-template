@@ -15,10 +15,10 @@ import (
 
 type Config struct {
 	local.Config
-	Postgres        *postgres.Config
-	Cache           *redis.Config
-	TrustedClock    bool
-	ImmutableSource bool
+	Postgres        *postgres.Config `json:",optional"`
+	Cache           *redis.Config    `json:",optional"`
+	TrustedClock    bool             `json:",optional"`
+	ImmutableSource bool             `json:",optional"`
 }
 
 type ServiceContext struct {
@@ -42,7 +42,7 @@ func NewServiceContext(c Config, spaceID, actor int64) (*ServiceContext, error) 
 	}
 	s := &ServiceContext{Config: c, Actor: actor, Notes: Notes{SpaceID: spaceID}}
 	if c.Postgres != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := local.Startup(2 * time.Second)
 		defer cancel()
 		pool, err := postgres.NewPool(ctx, "notes", *c.Postgres)
 		if err != nil {

@@ -8,11 +8,11 @@ import (
 	"net/http"
 	"os"
 
+	"example.com/backend/internal/platform/local"
 	"example.com/backend/internal/platform/web"
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/rest"
-	"sigs.k8s.io/yaml"
 )
 
 func main() {
@@ -29,12 +29,8 @@ func main() {
 }
 
 func loadConfig(file string) (Config, error) {
-	b, err := os.ReadFile(file)
-	if err != nil {
-		return Config{}, err
-	}
 	var c Config
-	err = yaml.UnmarshalStrict(b, &c)
+	err := local.Load(file, &c)
 	return c, err
 }
 

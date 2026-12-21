@@ -216,4 +216,14 @@ func checkProtectedHTTPS(t *testing.T, addr string, ca []byte, token, invalid, t
 		t.Fatalf("expected TLS hostname rejection, got %v", err)
 	}
 	get(url+"/readyz", "", 200)
+	idle, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", addr, &tls.Config{
+		RootCAs: roots, NextProtos: []string{"h2", "http/1.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { idle.Close() })
+	if protocol := idle.ConnectionState().NegotiatedProtocol; protocol != "http/1.1" {
+		t.Fatalf("unexpected TLS application protocol %q before drain", protocol)
+	}
 }

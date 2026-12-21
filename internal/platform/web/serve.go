@@ -24,6 +24,8 @@ func (s *Server) Serve(startup context.Context) error {
 	server := &http.Server{Handler: http.HandlerFunc(routes.Serve)}
 	Options(s.config)(server)
 	if s.identity != nil {
+		server.Protocols = new(http.Protocols)
+		server.Protocols.SetHTTP1(true)
 		server.TLSConfig = &tls.Config{
 			MinVersion:   tls.VersionTLS13,
 			Certificates: []tls.Certificate{*s.identity},

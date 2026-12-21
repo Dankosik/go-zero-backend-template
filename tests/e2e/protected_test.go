@@ -82,6 +82,8 @@ func TestProtectedNotes(t *testing.T) {
 	files["KeyFile"] = dir + "/server.key"
 	writeKey(time.Now().Add(-time.Hour))
 	refuse("trust_unavailable")
+	check(t, os.WriteFile(dir+"/key", fmt.Appendf(nil, `{"token":"%s\u0000","expires":%d}`, token, valid.Unix()), 0600))
+	refuse("trust_unavailable")
 	writeKey(valid)
 	refuse("listen_failed")
 	check(t, listener.Close())
@@ -95,6 +97,9 @@ func TestProtectedNotes(t *testing.T) {
 	execSQL(t, db, "ALTER TABLE app.note RENAME COLUMN incompatible TO title; REVOKE SELECT(id) ON app.note FROM notes_app")
 	refuse("postgres_access_failed")
 	execSQL(t, db, "GRANT SELECT(id) ON app.note TO notes_app")
+	execSQL(t, db, "ALTER TABLE app.note ALTER COLUMN title DROP NOT NULL; UPDATE app.note SET title=NULL WHERE space_id=1 AND id=1")
+	refuse("postgres_access_failed")
+	execSQL(t, db, "UPDATE app.note SET title='private' WHERE space_id=1 AND id=1; ALTER TABLE app.note ALTER COLUMN title SET NOT NULL")
 
 	blocked := l.pg.Gate(t, "notes_app")
 	blocked.Hold()

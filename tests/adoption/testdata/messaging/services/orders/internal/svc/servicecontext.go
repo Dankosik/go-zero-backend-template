@@ -22,7 +22,7 @@ type ServiceContext struct {
 }
 
 func New(config local.Config, remote local.Peer, db postgres.Config) (*ServiceContext, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := local.Startup(3 * time.Second)
 	defer cancel()
 	client, err := enqueue.NewInserter()
 	if err != nil {

@@ -10,8 +10,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"runtime/debug"
-	"strings"
 	"time"
 
 	"example.com/backend/internal/platform/local"
@@ -97,10 +97,14 @@ func run(startup context.Context, c config) error {
 		return errors.Join(errConnect, err)
 	}
 	phase("postgres_connected")
-	const read = "SELECT title FROM app.note WHERE space_id=1 AND id=1"
+	read := func(ctx context.Context) (string, error) {
+		var title string
+		err := pool.QueryRow(ctx, "SELECT title FROM app.note WHERE space_id=1 AND id=1").Scan(&title)
+		return title, err
+	}
 	check := func(ctx context.Context) bool {
-		_, err := pool.Exec(ctx, read+" LIMIT 0")
-		return err == nil
+		_, err := read(ctx)
+		return err == nil || errors.Is(err, pgx.ErrNoRows)
 	}
 	if !check(startup) {
 		return errors.Join(errAccess, startup.Err())
@@ -113,8 +117,7 @@ func run(startup context.Context, c config) error {
 		if !web.NoBody(w, r) {
 			return
 		}
-		var title string
-		err := pool.QueryRow(r.Context(), read).Scan(&title)
+		title, err := read(r.Context())
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
 			web.Problem(w, http.StatusNotFound)
@@ -133,6 +136,7 @@ func run(startup context.Context, c config) error {
 }
 
 func fixtureVerifier(file string) web.Verifier {
+	validToken := regexp.MustCompile(`^[A-Za-z0-9._~+/-]{26,}=*$`)
 	current := func() string {
 		var key struct {
 			Token   string `json:"token"`
@@ -142,8 +146,8 @@ func fixtureVerifier(file string) web.Verifier {
 			return ""
 		}
 		data, err := os.ReadFile(file)
-		if err != nil || json.Unmarshal(data, &key, json.RejectUnknownMembers(true)) != nil || len(key.Token) < 26 ||
-			strings.ContainsAny(key.Token, " \r\n\t") || time.Now().Unix() >= key.Expires {
+		if err != nil || json.Unmarshal(data, &key, json.RejectUnknownMembers(true)) != nil ||
+			!validToken.MatchString(key.Token) || time.Now().Unix() >= key.Expires {
 			return ""
 		}
 		return key.Token
