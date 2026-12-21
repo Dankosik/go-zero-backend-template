@@ -20,7 +20,7 @@
 * [Foundation](../tests/foundation.md) and [repository checks](../tests/repository.md) exercise HTTP, unary zrpc, [contract bindings](../dev/README.md), image probes and the [backend handoff](operations/release.md).
 * [Data checks](../tests/data.md#services-and-dependencies) cover disposable PostgreSQL, concurrent edits, schema changes and optional cache behavior.
 * [Messaging](architecture/messaging/qualification.md) includes local jobs, publication, redelivery and recovery exercises. Service owners supply [business decisions, registrations and grants](architecture/messaging/product.md). [Promotion remains on hold](../tests/messaging-release.md).
-* The [Invitations HTTP example](../api/invitations.md) verifies Bearer access, team membership and current visibility. [Local authorization checks](../tests/authorization.md) use a disposable PostgreSQL writer. The product write path and verified user delegation remain open.
+* The [Invitations HTTP example](../api/invitations.md) verifies Bearer access, team membership and current visibility in [local authorization checks](../tests/authorization.md). A separate [independent PostgreSQL product](../tests/data.md#durable-invitations) creates and reads durable records under test-only access. Combining the release path with authorized replay and verifying user delegation remain open.
 * [Identity](../internal/platform/identity/README.md) implements Bearer access-token verification and browser sign-in with Keycloak and PostgreSQL (P1.5 A01–A08 verified locally below; target-environment acceptance and conditional RPC peer authentication remain open).
 * [Mail delivery](../services/notifications/README.md) and the remaining P1 and P2 scenarios below describe design work.
 
@@ -90,7 +90,7 @@ The [original checklist](https://github.com/Dankosik/go-zero-backend-template/bl
 
 Use [Invitations](../api/invitations.md) as a small example of a protected write and read. The product owns account models, membership, invitation validity and business permissions.
 
-P1.1 has a [locally exercised runtime](../tests/foundation.md#protected-runtime) and [operating contract](operations/README.md#protected-service-runtime). The protected fixture uses disposable credentials and the existing Notes schema. Continue with HTTP and sign-in contracts alongside product data work. P1.7 needs the transaction boundary, transport contract and access policy.
+P1.1 has a [locally exercised runtime](../tests/foundation.md#protected-runtime) and [operating contract](operations/README.md#protected-service-runtime). P1.2 connects the P1.3 routes to native pgx transactions. An [edited product](../tests/data.md#independent-build-observed-on-2026-12-21) exercised the packaged migrator, restricted grants and retrieval after process and database restarts. [Notes](../tests/data.md#schema-upgrade-rehearsal) exercises populated expansion and interruption. P1.7 still needs current access policy, one durable winner and authorized replay.
 
 | Task | Technical work | Acceptance |
 | --- | --- | --- |

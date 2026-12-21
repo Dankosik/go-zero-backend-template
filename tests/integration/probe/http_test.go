@@ -49,6 +49,9 @@ func (r reply) expect(t *testing.T, status int, body string) {
 		if body == "outcome_unknown" {
 			title = "Retry only the original request with the same operation key"
 		}
+		if body == "dependency_unavailable" {
+			title = "A dependency is unavailable"
+		}
 		body = fmt.Sprintf(`{"status":%d,"code":%q,"title":%q}`, status, body, title)
 	}
 	if r.body != body {
@@ -110,6 +113,10 @@ func TestReadiness(t *testing.T) {
 	execSQL(t, admin, "REVOKE INSERT ON app.edit FROM notes_app")
 	get(ctx, api, "/readyz").expect(t, 503, "unavailable")
 	execSQL(t, admin, "GRANT INSERT ON app.edit TO notes_app")
+	get(ctx, api, "/readyz").expect(t, 200, "")
+	execSQL(t, admin, "ALTER TABLE app.edit RENAME COLUMN expected TO hidden")
+	get(ctx, api, "/readyz").expect(t, 503, "unavailable")
+	execSQL(t, admin, "ALTER TABLE app.edit RENAME COLUMN hidden TO expected")
 	get(ctx, api, "/readyz").expect(t, 200, "")
 	request(ctx, api, path, body).expect(t, 200, want)
 	blocker := session(t, "postgres")

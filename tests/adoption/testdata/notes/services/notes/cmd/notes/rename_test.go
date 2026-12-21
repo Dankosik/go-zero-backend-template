@@ -4,8 +4,10 @@ package main
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,18 +17,52 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zeromicro/go-zero/core/logx"
 )
+
+type phaseLog struct {
+	cancelAfter string
+	cancel      context.CancelFunc
+	events      []string
+}
+
+func (l *phaseLog) Write(p []byte) (int, error) {
+	var event struct {
+		Phase   string `json:"phase"`
+		Outcome string `json:"outcome"`
+	}
+	if err := json.Unmarshal(p, &event); err != nil {
+		return 0, err
+	}
+	l.events = append(l.events, event.Phase+"="+event.Outcome)
+	if event.Phase == l.cancelAfter && event.Outcome == "ok" {
+		l.cancel()
+	}
+	return len(p), nil
+}
 
 type renameTrace struct {
 	pid         uint32
 	commands    []string
 	state       string
 	afterUpdate func(context.Context, *pgx.Conn)
+	holdAcquire bool
 	disconnect  bool
 	bounded     bool
 	rolledBack  bool
 	updateEnd   time.Time
 	commitEnd   time.Time
+}
+
+func (*renameTrace) TraceAcquireStart(ctx context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireStartData) context.Context {
+	return ctx
+}
+
+func (r *renameTrace) TraceAcquireEnd(ctx context.Context, _ *pgxpool.Pool, data pgxpool.TraceAcquireEndData) {
+	if r.holdAcquire && data.Err == nil {
+		r.holdAcquire = false
+		<-ctx.Done()
+	}
 }
 
 func (r *renameTrace) TraceQueryStart(ctx context.Context, c *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
@@ -105,6 +141,24 @@ func TestRollback(t *testing.T) {
 	if pool.Ping(ctx) != nil {
 		t.Fatal("application login failed")
 	}
+	trace.holdAcquire = true
+	conn, err := postgres.Acquire(ctx, pool, 50*time.Millisecond)
+	if conn != nil || !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil ||
+		trace.holdAcquire || pool.Stat().AcquiredConns() != 0 {
+		t.Fatal("late acquisition did not return the slot and report only the wait timeout")
+	}
+	t.Run("cancel_after_acquire", func(t *testing.T) {
+		call, stop := context.WithCancel(ctx)
+		defer stop()
+		logs := phaseLog{cancelAfter: "acquire", cancel: stop}
+		defer logx.SetWriter(logx.Reset())
+		logx.SetWriter(logx.NewWriter(&logs))
+		note, err := notes.Get(call, 1)
+		if !errors.Is(err, context.Canceled) || note != (Note{}) || pool.Stat().AcquiredConns() != 0 ||
+			!slices.Contains(logs.events, "before_get=canceled") {
+			t.Fatalf("interrupted read returned outcome=%s, events=%v", outcome(err), logs.events)
+		}
+	})
 	trace = renameTrace{}
 	short, stop := context.WithTimeout(ctx, 400*time.Millisecond)
 	before := pool.Stat().AcquireCount()
@@ -116,6 +170,18 @@ func TestRollback(t *testing.T) {
 	if _, err := observer.Exec(ctx, "INSERT INTO app.note(space_id,id,title) VALUES(1,60,'one'),(2,60,'two')"); err != nil {
 		t.Fatal("could not seed scope controls")
 	}
+	t.Run("cancel_after_write", func(t *testing.T) {
+		call, stop := context.WithCancel(ctx)
+		defer stop()
+		logs := phaseLog{cancelAfter: "write", cancel: stop}
+		defer logx.SetWriter(logx.Reset())
+		logx.SetWriter(logx.NewWriter(&logs))
+		got, err := notes.Rename(call, Edit{ID: 60, Actor: 7, Expected: 1, Op: [16]byte{62}, Title: "pending"})
+		if !errors.Is(err, context.Canceled) || got != (EditResult{}) || !trace.rolledBack ||
+			!slices.Contains(logs.events, "before_commit=canceled") {
+			t.Fatalf("interrupted write returned outcome=%s, events=%v", outcome(err), logs.events)
+		}
+	})
 	for _, scope := range []struct {
 		space, actor, expected int64
 		title                  string

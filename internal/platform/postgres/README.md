@@ -13,6 +13,29 @@ Use the [connection constructor](pool.go) and [migration runner](../../../dev/mi
 | SERVICE_app | Connect only after initial grants are ready. Use the [pool](pool.go) and explicit app-qualified SQL. No schema creation, temporary objects, journal access, additional memberships or broad future grants. |
 | SERVICE_worker | Use `NewWorkerPool` with a dedicated SCRAM secret. Apply the same target checks as the API. Grant only the business projections and queue operations this service needs. |
 
+### Use an application login
+
+The [Invitations command](../../../tests/adoption/invitations/internal/app/server.go) opens the pool before listening, under one startup deadline. Keep the product's SQL with [Create and Get](../../../tests/adoption/invitations/internal/svc/postgres.go). On an empty table, check types in the catalog before accepting traffic. On readiness, test a writable primary, a real projection including filter columns, and INSERT on each field including server-derived IDs. Ping alone can succeed after a grant is withdrawn.
+
+Give the API only its [column grants](../../../tests/adoption/invitations/migrations/00001_invitation.sql). A table-level grant can still authorize a revoked column. The [release query](../../../tests/adoption/invitations/verify.sql) checks both, along with logged storage, ownership, required keys, extra unique indexes, types, nullability and constraints against empty values and zero UUIDs. Run that audit in [release mode](../../../docs/operations/release.md#postgresql-artifacts) even when no migration is pending. The application never runs DDL.
+
+Use [local.OperationContext](../local/config.go) for a request that must leave the caller time to reply. Give [postgres.Acquire](pool.go) the remaining work context and the maximum wait for a slot. The service supplies both limits.
+
+```go
+ctx, cancel := local.OperationContext(parent, readTimeout)
+defer cancel()
+conn, err := postgres.Acquire(ctx, pool, acquireTimeout)
+if err != nil {
+    return err
+}
+defer conn.Release()
+return read(ctx, conn)
+```
+
+The earlier deadline wins. An exhausted budget skips acquisition. If pgx hands out a connection as the wait expires, Acquire returns it to the pool and reports an error with a nil connection. The caller owns a successful lease. See the [deadline checks](../local/operation_test.go) and [late handoff on a real single-slot pool](../../../tests/adoption/testdata/notes/services/notes/cmd/notes/rename_test.go).
+
+For writes, subtract the commit reserve from the operation deadline before acquiring. Use the resulting work context through the last mutation. Commit with the operation context. Invitations reports 503 when only the acquire wait expires and 504 when the work deadline expires before commit. The [HTTP contract](../../../api/invitations.md#recover-a-submission) gives an unknown commit priority over either timeout.
+
 ### Select and add a worker
 
 The default PostgreSQL selection keeps the application login alone. With a database-backed worker commit `services/SERVICE/postgres.json` with the union of command roles. For example, use `{"roles":["app","worker"],"river":true}` for shared jobs, or `{"roles":["worker"],"river":false}` for a standalone subscriber. Inspect the migration plan with `go run ./dev/migrate --plan SERVICE`. The release manifest binds this role list to the selected command, image and SQL. Every command sharing the database must agree on the same plan.
@@ -45,9 +68,11 @@ Run `go test -count=1 -tags=data -run '^TestPostgresDNS$' ./tests/integration` f
 
 See the [incident procedure](../../../docs/operations/README.md#database-and-cache-incidents) for restart, rotation and shutdown. An updated file alone does not refresh the credentials or trust in an existing pool. Check new connections with both positive and negative controls. Graceful close waits for every lease. If the process is killed, reconcile in-flight work before authorizing a second effect.
 
-Start with four slots per application process and one for the migrator. Budget old and new processes, other clients, maintenance and reserved slots against the actual primary limit. Measure under the target workload. No floor forces idle connections. The example allows 500 ms per connection, a two-second startup, 150 ms for readiness, 50 ms for Acquire within a 450 ms operation and a 50 ms response reserve under the parent deadline. Application sessions use 75 ms lock, 250 ms statement and two-second idle transaction timeouts. These are local trial values.
+Sum the pool maxima of all overlapping processes. Four API processes with four slots each plus one migration session need up to 17 ordinary connections before workers, listeners, other clients and maintenance. Allow for server-reserved capacity and operational headroom once. Confirm the budget under the target workload. No floor forces idle connections.
 
-Compare acquired, idle and constructing counts with cancellations, empty-pool wait time and per-phase results. Inspect active sessions and blockers privately. Never log query arguments, raw driver errors or credentials. A timeout does not establish that a server operation stopped.
+The [Invitations fixture](../../../tests/adoption/invitations/testdata/fixture/invitations.yaml) uses one slot to expose saturation. It allows three seconds for startup, 250 ms for readiness, two seconds per request and five seconds for shutdown. Reads have up to 450 ms. Writes have up to 1350 ms including 550 ms for commit. Reserve 50 ms for the response and bound acquisition to 50 ms inside the remaining work budget. Skip acquisition if the reserves cannot fit. Connection creation can continue for up to 500 ms. Application sessions use 75 ms lock, 250 ms statement and two-second idle transaction timeouts. The write transaction adjusts its own limits as described [below](#further-boundaries). These are local trial values.
+
+Compare acquired, idle and constructing counts with cancellations, empty-pool wait time and [per-phase results](../../../tests/adoption/invitations/internal/svc/diagnostics.go). A slot under construction and a leased slot can both cause an acquisition deadline. Inspect active sessions and blockers privately. Never log query arguments, raw driver errors or credentials. A timeout does not establish that a server operation stopped. Keep rollback failures separate from the primary result. A connection loss during commit takes precedence over a wrapped timeout.
 
 The migration command uses a 30-second job deadline, 35-second process ceiling, one-second lock and five-second statement timeouts. `NewMigrationPool` admits one verified PostgreSQL session. Losing that session ends the attempt. The Goose session lock covers admission, River, each application migration and final checks. The native driver and Goose borrow that session sequentially. Release ordering belongs to the operator. On target refusal check identity and privileges before another attempt.
 

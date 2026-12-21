@@ -27,28 +27,57 @@ func waitForSQL(t *testing.T, observer *pgx.Conn, condition string, args ...any)
 	}
 }
 
+func lockedMigrator(t *testing.T, observer, blocker *pgx.Conn, relation string) int {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	for {
+		var pid int
+		err := observer.QueryRow(ctx, `SELECT COALESCE((
+    SELECT a.pid FROM pg_stat_activity a
+    JOIN pg_stat_ssl s USING(pid)
+    JOIN pg_locks l ON a.pid=l.pid AND l.locktype='advisory' AND l.granted AND l.mode='ExclusiveLock'
+    JOIN pg_locks w ON a.pid=w.pid AND w.locktype='relation' AND NOT w.granted
+    WHERE a.datname=current_database() AND a.usename='notes_migrator' AND s.ssl
+      AND l.objsubid=1 AND ((l.classid::bigint << 32) | l.objid::bigint)=$1
+      AND $2=ANY(pg_blocking_pids(a.pid)) AND w.relation=$3::text::regclass
+      AND ($3<>'app.note' OR a.query ILIKE '%ALTER TABLE app.note%')
+    ), 0)`, lock.DefaultLockID, blocker.PgConn().PID(), relation).Scan(&pid)
+		if err != nil {
+			t.Fatalf("no release lock observed while waiting on %s: %s", relation, sqlState(err))
+		}
+		if pid != 0 {
+			return pid
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
 func ddlWaiter(t *testing.T, terminate bool) {
 	holder := session(t, "postgres")
 	observer := session(t, "postgres")
+	request(t.Context(), api, "/v1/notes/get", `{"id":70}`).expect(t, 200, `{"title":"prior","revision":2}`)
+	before := originalFields(t, observer)
 	execSQL(t, holder, "BEGIN; LOCK TABLE app.note IN ACCESS SHARE MODE")
 	t.Log("table held")
-	waitForSQL(t, observer, `SELECT EXISTS (SELECT FROM pg_stat_activity a
-    JOIN pg_locks l ON a.pid=l.pid AND l.locktype='advisory' AND l.granted
-    WHERE a.usename='notes_migrator' AND a.wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(a.pid))
-    AND a.query ILIKE '%ALTER TABLE app.note%')`, holder.PgConn().PID())
+	pid := lockedMigrator(t, observer, holder, "app.note")
 	started := time.Now()
 	if terminate {
-		assertSQL(t, observer, `SELECT pg_terminate_backend(pid,2000) FROM pg_stat_activity WHERE usename='notes_migrator'
-    AND $1=ANY(pg_blocking_pids(pid))`, holder.PgConn().PID())
+		assertSQL(t, observer, "SELECT pg_terminate_backend($1,2000)", pid)
 	}
 	waitForSQL(t, observer, `SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE usename='notes_migrator')`)
 	if !terminate && time.Since(started) > 5*time.Second {
 		t.Fatal("DDL wait exceeded statement bound")
 	}
 	execSQL(t, holder, "ROLLBACK")
+	if before != originalFields(t, observer) {
+		t.Fatal("aborted expansion changed data or edit keys")
+	}
 	assertSQL(t, observer, `SELECT NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='app.note'::regclass AND attname='subtitle')
-    AND (SELECT array_agg(version_id ORDER BY id)=ARRAY[0,1,2]::bigint[] FROM migrations.goose_db_version)
-    AND (SELECT count(*)=3 FROM migrations.release_file WHERE version<=3 AND (version<3 OR release LIKE 'sha256:%'))`)
+    AND to_regprocedure('app.subtitle_label()') IS NULL
+    AND (SELECT array_agg(version_id ORDER BY id)=ARRAY[0,1,2]::bigint[] AND bool_and(is_applied) FROM migrations.goose_db_version)
+    AND (SELECT array_agg(version ORDER BY version)=ARRAY[1,2,3]::bigint[] FROM migrations.release_file)
+    AND pg_try_advisory_xact_lock($1)`, lock.DefaultLockID)
 }
 
 func TestDDLTimeout(t *testing.T) { ddlWaiter(t, false) }
@@ -65,11 +94,21 @@ func originalFields(t *testing.T, c *pgx.Conn) string {
 	return fields
 }
 
+func TestSeedUpgrade(t *testing.T) {
+	awaitReady(t, api)
+	observer := session(t, "postgres")
+	execSQL(t, observer, "INSERT INTO app.note(space_id,id,title) VALUES(1,70,'old')")
+	request(t.Context(), api, rename, change(70, 1, 70, "prior")).expect(t, 200, `{"revision":2}`)
+	assertSQL(t, observer, `SELECT title='prior' AND revision=2 AND
+    (SELECT count(*)=1 FROM app.edit WHERE space_id=1 AND note_id=70 AND actor=7 AND expected=1
+      AND op='00000046-4c17-41d9-bc14-c391a1c99901' AND title='prior')
+    FROM app.note WHERE space_id=1 AND id=70`)
+}
+
 func TestUpgrade(t *testing.T) {
 	old := session(t, "notes_app")
 	observer := session(t, "postgres")
 	ctx := t.Context()
-	execSQL(t, observer, "INSERT INTO app.note(space_id,id,title) VALUES(1,70,'old')")
 	if _, err := old.Prepare(ctx, "old_projection", "SELECT title,revision FROM app.note WHERE space_id=$1 AND id=$2"); err != nil {
 		t.Fatal("old statement preparation failed")
 	}
@@ -81,13 +120,29 @@ func TestUpgrade(t *testing.T) {
 			t.Fatal("old prepared statement lost its shape or saw stale values")
 		}
 	}
-	project("old", 1)
-	request(ctx, api, rename, change(70, 1, 70, "prior")).expect(t, 200, `{"revision":2}`)
+	project("prior", 2)
 	before := originalFields(t, observer)
+	gate := session(t, "postgres")
+	execSQL(t, gate, `BEGIN;
+    LOCK TABLE app.edit IN ACCESS EXCLUSIVE MODE;
+    SAVEPOINT ddl;
+    LOCK TABLE app.note IN ACCESS SHARE MODE;
+    SAVEPOINT admission;
+    LOCK TABLE migrations.release_file IN ACCESS EXCLUSIVE MODE`)
 	execSQL(t, observer, "SELECT pg_advisory_lock($1)", int64(lock.DefaultLockID))
 	t.Log("old reader ready")
 	waitForSQL(t, observer, `SELECT count(*)=2 FROM pg_stat_activity WHERE usename='notes_migrator' AND query ILIKE '%pg_try_advisory_lock%'`)
 	assertSQL(t, observer, "SELECT pg_advisory_unlock($1)", int64(lock.DefaultLockID))
+	pid := lockedMigrator(t, observer, gate, "migrations.release_file")
+	execSQL(t, gate, "ROLLBACK TO admission")
+	if lockedMigrator(t, observer, gate, "app.note") != pid {
+		t.Fatal("migration changed session between admission and DDL")
+	}
+	execSQL(t, gate, "ROLLBACK TO ddl")
+	if lockedMigrator(t, observer, gate, "app.edit") != pid {
+		t.Fatal("migration changed session between DDL and verification")
+	}
+	execSQL(t, gate, "ROLLBACK")
 	waitForSQL(t, observer, "SELECT EXISTS (SELECT FROM migrations.goose_db_version WHERE version_id=3 AND is_applied)")
 	if before != originalFields(t, observer) {
 		t.Fatal("upgrade modified a previous value or key")
@@ -132,7 +187,9 @@ func TestReturn(t *testing.T) {
 	const back = "http://127.0.0.1:8085"
 	awaitReady(t, back)
 	request(t.Context(), back, "/v1/notes/get", `{"id":70}`).expect(t, 200, `{"title":"old again","revision":4}`)
+	request(t.Context(), back, rename, change(70, 1, 70, "prior")).expect(t, 200, `{"revision":2}`)
 	request(t.Context(), back, rename, change(70, 2, 71, "next")).expect(t, 200, `{"revision":3}`)
+	request(t.Context(), back, rename, change(70, 3, 72, "old again")).expect(t, 200, `{"revision":4}`)
 	observer := session(t, "postgres")
 	assertSQL(t, observer, `SELECT title='old again' AND revision=4 AND subtitle='kept'
    AND (SELECT array_agg(expected ORDER BY expected)=ARRAY[1,2,3]::bigint[] FROM app.edit WHERE space_id=1 AND note_id=70 AND actor=7)

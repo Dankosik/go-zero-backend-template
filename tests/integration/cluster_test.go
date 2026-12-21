@@ -68,25 +68,28 @@ func docker(t *testing.T, args ...string) string {
 	return run(t, "", append([]string{"docker"}, args...)...)
 }
 
-func (l *lab) secrets(t *testing.T, c composition) {
+func (l *lab) secrets(t *testing.T, owner string, c composition) {
 	t.Helper()
-	servers := []string{"valkey"}
+	var servers []string
+	if owner == "notes" {
+		servers = append(servers, "valkey")
+	}
 	if c.Postgres {
 		servers = append(servers, "postgres")
-		for _, who := range []string{"postgres", "notes_app", "notes_migrator", "neighbor_app", "neighbor_migrator"} {
+		for _, who := range []string{"postgres", owner + "_app", owner + "_migrator", "neighbor_app", "neighbor_migrator"} {
 			password := probe.Password()
 			write(t, l.scratch+"/probe/"+who, password)
 			switch who {
-			case "notes_app", "notes_migrator", "postgres":
+			case owner + "_app", owner + "_migrator", "postgres":
 				write(t, l.scratch+"/"+who+"/password", password)
 			}
 		}
 	}
 	crt := probe.IssueTLS(t, l.scratch, servers...)
 	write(t, l.scratch+"/probe/ca.crt", crt)
-	write(t, l.scratch+"/notes_app/ca.crt", crt)
+	write(t, l.scratch+"/"+owner+"_app/ca.crt", crt)
 	if c.Postgres {
-		write(t, l.scratch+"/notes_migrator/ca.crt", crt)
+		write(t, l.scratch+"/"+owner+"_migrator/ca.crt", crt)
 	}
 	write(t, l.scratch+"/probe/other.crt", probe.IssueTLS(t, l.scratch))
 }
@@ -191,7 +194,7 @@ func (l *lab) psql(t *testing.T, database, sql string, opts ...string) string {
 	return probe.PSQL(t, l.pg, database, sql, opts...)
 }
 
-func (l *lab) startPostgres(t *testing.T) {
+func (l *lab) startPostgres(t *testing.T, owner string) {
 	t.Helper()
 	write(t, l.scratch+"/postgres/pg_hba.conf", []byte(probe.HostAuthentication))
 	l.network = l.start(t, "65532:65532", "sleep", nil, pgImage, "infinity")
@@ -200,7 +203,7 @@ func (l *lab) startPostgres(t *testing.T) {
 		"-euc", probe.PostgresStartup)
 	probe.WaitPostgres(t, l.pg)
 	sql := string(read(t, l.checkout+"/deploy/postgres.sql"))
-	for _, owner := range []string{"notes", "neighbor"} {
+	for _, owner := range []string{owner, "neighbor"} {
 		l.psql(t, "postgres", sql, "-v", "owner="+owner)
 		for _, role := range []string{owner + "_app", owner + "_migrator"} {
 			password := read(t, l.scratch+"/probe/"+role)

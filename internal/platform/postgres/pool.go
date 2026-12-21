@@ -41,6 +41,23 @@ func NewWorkerPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool
 	return runtimePool(ctx, owner, owner+"_worker", cfg)
 }
 
+func Acquire(ctx context.Context, pool *pgxpool.Pool, maxWait time.Duration) (*pgxpool.Conn, error) {
+	wait, cancel := context.WithTimeout(ctx, maxWait)
+	defer cancel()
+	if err := wait.Err(); err != nil {
+		return nil, err
+	}
+	conn, err := pool.Acquire(wait)
+	if err != nil {
+		return nil, err
+	}
+	if err := wait.Err(); err != nil {
+		conn.Release()
+		return nil, err
+	}
+	return conn, nil
+}
+
 func runtimePool(ctx context.Context, owner, login string, cfg Config) (*pgxpool.Pool, error) {
 	pool, err := connectionConfig(ctx, owner, login, cfg)
 	if err != nil {

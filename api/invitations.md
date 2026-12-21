@@ -4,7 +4,7 @@
 
 An administrator invites a colleague and reads the invitation by ID. The [Bearer example](../tests/adoption/invitations/internal/svc/bearer.go) serves one configured team. The server maps the token's verified issuer and subject to an existing account and checks current team membership. Send one access token for this API and omit the browser session cookie. Neither the request body nor an extra header selects the team.
 
-The [mounted tests](../tests/adoption/invitations/internal/handler/visibility_test.go) use a local issuer and disposable PostgreSQL data. A product supplies its API origin, issuer, account links, membership administration, durable create operation and replay window. Keep automatic write retries disabled until the owner has verified recovery across instances.
+The [authorization tests](../tests/authorization.md) use a local issuer and disposable PostgreSQL data. The separate [PostgreSQL release exercise](../tests/data.md#durable-invitations) uses HTTPS, a disposable verifier and a durable write. A product supplies its API origin, issuer, account links, membership administration and replay window. Keep automatic write retries disabled until the owner has verified recovery across instances.
 
 ## Create an invitation
 
@@ -65,6 +65,8 @@ Keep the original path, key, input, account and team together. An access token c
 Both routes check authentication and current action permission before parsing the request. POST checks the key before reading the body. An early rejection with an unread HTTP/1.x body closes the connection. Protected successes and problems carry `Cache-Control: no-store`. The health probes `/livez` and `/readyz` remain accessible without a token.
 
 Each replay must [recheck access to the original invitation](../tests/adoption/invitations/internal/svc/replay.go) before comparing addresses. If access has been revoked, POST returns 403 even for a different permitted address. Restoring access within the replay window allows the same intent to recover the original 201, ID and `Location`. Another account or team cannot retrieve that decision with the same key. The product owns intent equality and retention.
+
+The PostgreSQL release fixture only enforces uniqueness within the caller and organization. Reusing its key can return `500 internal` without creating another row. P1.7 owns the integration of durable replay with the release path.
 
 Application errors use `application/problem+json`. Match the numeric `status` to the HTTP status, choose the action by `code` and display localized text. For example, a lost commit acknowledgement can produce this response.
 

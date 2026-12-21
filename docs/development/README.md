@@ -133,6 +133,36 @@ For a database-backed application, take the [SQL and grants](../../tests/adoptio
 
 Creation uses the smaller of the configured limit and 4,096 bytes. Verify the [readiness probes, transaction and replay handoff](../../tests/authorization.md) before enabling writes. Include the same checks in the product under its own database role. Rehearse a lost commit reply and a retry on another instance before promising automatic recovery.
 
+### Persist invitations in PostgreSQL
+
+The [independent build](../../tests/integration/invitations_product_test.go) takes the committed bindings and needs no generator. Start with a fresh directory, or add the missing files to the HTTP copy above. Keep your own handler edits.
+
+| From this repository | In the product |
+| --- | --- |
+| [Invitations](../../tests/adoption/invitations/) | Take `migrations/`, `verify.sql`, `internal/app`, `internal/types` and the [selected handler and service files](../../tests/integration/invitations_product_test.go) under `services/invitations/`. The release test has its own verifier and needs no Bearer adapter, RPC or Docker test helpers. Keep the [test command and settings](../../tests/adoption/invitations/testdata/fixture/) in `testdata/fixture/` there for the rehearsal only. |
+| [Platform](../../internal/platform/) | Take the top-level Go files and tests from `endpoint`, `local`, `web`, `idempotency` and `postgres` into the corresponding `internal/platform/` directories. |
+| [Goose command](../../dev/migrate/) | Take `main.go`, `history.go`, `manifest.go` and `main_test.go` into `dev/migrate/`. Keep `dev/internal/profile/profile.go`, `dev/migrations.py` and `deploy/postgres.sql` at their original paths. The API-only selection uses the default `app` role. |
+| Build inputs | Keep the license. Start with the pinned module versions in `go.mod` and `go.sum`, set your own module path and tidy the selected dependencies. The [fixture Dockerfile](../../tests/adoption/testdata/messaging/Dockerfile) expects the pinned runtime build context and a prebuilt executable. |
+
+Change the Go import prefixes as above, including the files in `dev/`. For a new copy with the two module files, run the following in the product directory.
+
+```sh
+export GOWORK=off GOENV=off GOTOOLCHAIN=local GOFLAGS=''
+go mod edit -module=example.org/team
+go mod tidy
+go mod verify
+go test -count=1 ./... ./services/invitations/testdata/fixture
+bin=$(mktemp -d)
+go build -o "$bin/api" ./services/invitations/testdata/fixture
+go build -o "$bin/migrate" ./dev/migrate
+```
+
+Use the [release procedure](../operations/release.md#postgresql-artifacts) to build the actual Linux job. In the [rehearsal](../../tests/data.md#durable-invitations), the edited API rejects plus-addressing with 400 before applying the example.test recipient rule. Check the first committed row independently, then GET it after replacing the API and restarting the database with its original volume.
+
+For your own command, pass a bounded startup context, settings, a real verifier and `app.Access{Auth: middleware, Authorize: authorize}` to [app.Run](../../tests/adoption/invitations/internal/app/server.go). Run checks the budgets before opening PostgreSQL and wires the handlers to the pool. Replace the disposable credential reader. The verifier authenticates the request before the route handles input. The operation reads within the authorized tenant and principal. Review these predicates and constraints against the product policy. Do not copy the synthetic identity or enable automatic retries. [P1.7](../roadmap.md#p1-create-a-protected-resource) owns durable intent comparison, replay and retention.
+
+For a second service, keep [the deadline and acquisition helpers](../../internal/platform/postgres/README.md#use-an-application-login) unchanged. Choose the read, write and commit budgets, supply the SQL and permissions, and decide what the caller may do on failure. [Invitations](../../tests/adoption/invitations/internal/svc/postgres.go) inserts one row. [Notes](../../tests/adoption/testdata/notes/services/notes/cmd/notes/rename.go) can return a stored revision without another commit.
+
 ## Work in this checkout
 
 Standalone and [Quotes with Rates](../../README.md#call-a-peer) use committed bindings and need no running infrastructure. Run `just --list` for the available recipes.

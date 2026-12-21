@@ -306,11 +306,19 @@ def required_tests(root, packages=("./...",)):
             "TestRepositoryCLI/commandDependencies", "TestRepositoryCLI/namedPeers",
         ),
         "dev/migrate": ("TestMigrationInput", "TestMigrationVersions"),
+        "internal/platform/local": ("TestOperationContext",),
         "internal/platform/postgres": (
             "TestNewPoolUsesOnlyTheConfiguredApplicationSession", "TestNewMigrationPoolRequiresOneMigratorSession",
             "TestConstructorsRequireTheSelectedOwnerAndRole", "TestConstructorsRequireLiveBoundedContext",
             "TestConstructorsRejectInvalidTargets", "TestConstructorsRejectInvalidFiles",
-            "TestConstructorsRejectAmbientPostgresSettings",
+            "TestConstructorsRejectAmbientPostgresSettings", "TestAcquireSkipsPoolWithoutBudget",
+            "TestCommitOutcome", "TestCommitDeadlineAfterDispatch", "TestCanceledCommitAndBoundedRollback",
+        ),
+        "tests/adoption/invitations/internal/app": (
+            "TestServerRequiresEnoughTimeToWrite", "TestRunValidatesBeforeOpeningPostgres",
+        ),
+        "tests/adoption/invitations/internal/svc": (
+            "TestCreateRequiresCommitAndResponseTimeBeforeAcquire", "TestMissingScopeRefusesBothOperations",
         ),
         "internal/platform/redis": (
             "TestNewClientPinsAddressCredentialsAndTrust", "TestNewClientBoundsEachPoolIndependently",

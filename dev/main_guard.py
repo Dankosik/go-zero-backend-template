@@ -302,9 +302,10 @@ def classify_deep(files):
             "deploy/compose.yaml", "deploy/postgres.sql", "dev/migrations.py",
         }:
             run_data = run_messaging = True
-        if path.startswith(("internal/platform/redis/", "tests/integration/",
-                            "tests/adoption/testdata/notes/")) or path in {
-            "deploy/valkey.conf", "dev/policy/data-tests.txt",
+        if path.startswith(("internal/platform/redis/", "internal/platform/endpoint/",
+                            "internal/platform/idempotency/", "tests/integration/",
+                            "tests/adoption/invitations/", "tests/adoption/testdata/notes/")) or path in {
+            "deploy/valkey.conf", "dev/policy/data-tests.txt", "tests/adoption/testdata/messaging/Dockerfile",
         }:
             run_data = True
         if path.startswith((

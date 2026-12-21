@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"example.com/backend/internal/probe"
 )
 
 func (l *lab) commit(t *testing.T) string {
@@ -70,11 +72,13 @@ func (l *lab) successor(t *testing.T) (*lab, delivery) {
 	run(t, l.root, "git", "clone", "-q", "--no-local", l.checkout, n.checkout)
 	base := run(t, n.checkout, "git", "rev-parse", "HEAD")
 	fixture := l.root + "/tests/adoption/testdata/notes"
-	for _, file := range []string{"services/notes/migrations/00003_subtitle.sql", "services/notes/verify.sql"} {
-		write(t, n.checkout+"/"+file, read(t, fixture+"/"+file))
+	write(t, n.checkout+"/services/notes/verify.sql", read(t, fixture+"/services/notes/verify.sql"))
+	const subtitle = "/services/notes/migrations/00003_subtitle.sql"
+	up, ok := strings.CutPrefix(string(read(t, fixture+subtitle)), "-- +goose Up\n")
+	if !ok {
+		t.Fatal("expected a transactional expansion")
 	}
-	subtitle := n.checkout + "/services/notes/migrations/00003_subtitle.sql"
-	write(t, subtitle, append(read(t, subtitle), `
+	write(t, n.checkout+subtitle, []byte(`-- +goose Up
 -- +goose StatementBegin
 CREATE FUNCTION app.subtitle_label() RETURNS text LANGUAGE plpgsql AS $label$
 BEGIN
@@ -82,6 +86,7 @@ BEGIN
 END;
 $label$;
 -- +goose StatementEnd
+`+up+`
 -- +goose StatementBegin
 DO $$
 BEGIN
@@ -89,7 +94,7 @@ BEGIN
 END;
 $$;
 -- +goose StatementEnd
-`...))
+`))
 	write(t, n.checkout+"/services/notes/cmd/notes/projection.go", read(t, fixture+"/upgrade/projection.go.txt"))
 	revision := n.commit(t)
 	run(t, n.checkout, "python3", "-IB", "dev/migrations.py", "check", base)
@@ -171,7 +176,7 @@ func (l *lab) rejectDelivery(t *testing.T, d delivery) {
 	bad = d
 	bad.hash = "sha256:" + strings.Repeat("c", 64)
 	reject("wrong manifest", bad)
-	for _, name := range []string{"modified", "missing", "extra", "verification", "binary"} {
+	for _, name := range []string{"modified", "missing", "extra", "reordered", "verification", "binary"} {
 		bad = d
 		bad.path = l.scratch + "/invalid-" + name
 		check(t, os.CopyFS(bad.path, os.DirFS(d.path)))
@@ -184,6 +189,15 @@ func (l *lab) rejectDelivery(t *testing.T, d delivery) {
 			check(t, os.Remove(file))
 		case "extra":
 			write(t, dir+"00004_extra.sql", []byte("-- +goose Up\nSELECT 1;\n"))
+		case "reordered":
+			path := bad.path + "/manifest.json"
+			var manifest map[string]any
+			check(t, json.Unmarshal(read(t, path), &manifest))
+			slices.Reverse(manifest["files"].([]any))
+			data, err := json.Marshal(manifest)
+			check(t, err)
+			write(t, path, data)
+			bad.hash = fmt.Sprintf("sha256:%x", sha256.Sum256(data))
 		case "verification":
 			write(t, bad.path+"/services/notes/verify.sql", []byte("SELECT true;"))
 		case "binary":
@@ -194,9 +208,9 @@ func (l *lab) rejectDelivery(t *testing.T, d delivery) {
 		}
 		reject(name, bad)
 	}
-	if got := l.psql(t, "notes", "SELECT count(*) FROM migrations.release_file;"); got != "2" {
-		t.Fatal("invalid bundle changed admission ledger")
-	}
+	l.assertDB(t, `SELECT array_agg(version ORDER BY version)=ARRAY[1,2]::bigint[]
+		AND NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='app.note'::regclass AND attname='subtitle')
+		FROM migrations.release_file`)
 }
 
 func waitLog(t *testing.T, id, needle string) {
@@ -213,12 +227,58 @@ func waitLog(t *testing.T, id, needle string) {
 	}
 }
 
+func (l *lab) notesSnapshot(t *testing.T) string {
+	t.Helper()
+	return docker(t, "exec", l.pg, "pg_dump", "-U", "postgres", "-n", "app", "-n", "migrations", "notes")
+}
+
+func (l *lab) rejectProjection(t *testing.T, reason string) {
+	t.Helper()
+	out := expectExit(t, l.another(t, "5432", false), 1)
+	if !strings.Contains(out, `"phase":"ready"`) || !strings.Contains(out, `"outcome":"`+reason+`"`) ||
+		!strings.Contains(out, `"phase":"postgres_closed"`) || strings.Contains(out, "listen_failed") {
+		t.Fatal("candidate did not reject its projection before serving")
+	}
+	l.assertDB(t, "SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE usename='notes_app')")
+}
+
 func (l *lab) upgrade(t *testing.T) {
 	next, d := l.successor(t)
+	t.Logf("Notes linux/%s predecessor=%s successor=%s revision=%s image=%s migration linux/amd64 sha256:%x manifest=%s",
+		l.arch, l.app, next.app, d.revision, d.image, sha256.Sum256(read(t, d.path+"/migrate")), d.hash)
+	l.probe(t, "TestSeedUpgrade")
+	drift := &lab{checkout: l.checkout, scratch: t.TempDir(), app: next.app}
+	drift.configure(t, composition{Postgres: true})
+	drift.startPostgres(t, "notes")
+	t.Cleanup(func() { check(t, probe.StopPostgres(drift.pg)) })
+	if !t.Run("preflight", func(t *testing.T) {
+		drift.psql(t, "notes", "DROP SCHEMA app, migrations CASCADE;\n"+l.notesSnapshot(t))
+		drift.psql(t, "notes", "GRANT CONNECT ON DATABASE notes TO notes_app;")
+		drift.rejectProjection(t, "failed")
+		drift.psql(t, "notes", "ALTER TABLE app.note ADD COLUMN subtitle bigint; GRANT SELECT (subtitle) ON app.note TO notes_app;")
+		drift.rejectProjection(t, "target_rejected")
+		drift.assertDB(t, `SELECT title='prior' AND revision=2 AND pg_typeof(subtitle)='bigint'::regtype
+			AND (SELECT count(*)=1 FROM app.edit WHERE space_id=1 AND note_id=70 AND actor=7 AND expected=1)
+			FROM app.note WHERE space_id=1 AND id=70`)
+		drift.psql(t, "notes", "ALTER TABLE app.note ALTER COLUMN subtitle TYPE text, ALTER COLUMN title TYPE varchar;")
+		drift.rejectProjection(t, "target_rejected")
+		drift.psql(t, "notes", "ALTER TABLE app.note ALTER COLUMN title TYPE text, ALTER COLUMN revision TYPE integer;")
+		drift.rejectProjection(t, "target_rejected")
+		drift.psql(t, "notes", "ALTER TABLE app.note ALTER COLUMN revision TYPE bigint;")
+		if !strings.Contains(expectExit(t, drift.another(t, "5432", false), 1), "listen_failed") {
+			t.Fatal("only the repaired projection should reach the occupied PostgreSQL port")
+		}
+	}) {
+		return
+	}
 	if !t.Run("bundle", func(t *testing.T) { l.rejectDelivery(t, d) }) {
 		return
 	}
-	for _, name := range []string{"TestDDLTimeout", "TestLostLock"} {
+	for _, trial := range []struct{ name, outcome string }{
+		{"TestDDLTimeout", "migration_failed"},
+		{"TestLostLock", "migration_session"},
+	} {
+		name := trial.name
 		if !t.Run(name, func(t *testing.T) {
 			job := l.prepareJob(t, d)
 			observer := l.startProbe(t, name)
@@ -228,10 +288,16 @@ func (l *lab) upgrade(t *testing.T) {
 			var state struct{ StartedAt, FinishedAt time.Time }
 			check(t, json.Unmarshal([]byte(docker(t, "inspect", "--format", "{{json .State}}", job)), &state))
 			runtime := state.FinishedAt.Sub(state.StartedAt)
-			if runtime <= 0 || runtime > 35*time.Second || got != "migration_failed" && got != "migration_session" {
-				t.Fatal("DDL failure missing or outside job deadline")
+			if runtime <= 0 || runtime > 35*time.Second || got != trial.outcome {
+				t.Fatalf("expected %s within the migration deadline", trial.outcome)
 			}
 			result(t, observer, name)
+			file := "00003_subtitle.sql"
+			hash := sha256.Sum256(read(t, d.path+"/services/notes/migrations/"+file))
+			if l.psql(t, "notes", "SELECT name||':'||sha256||':'||release FROM migrations.release_file WHERE version=3;") !=
+				fmt.Sprintf("%s:sha256:%x:%s", file, hash, d.hash) {
+				t.Fatal("interrupted release did not preserve the approved SQL and manifest identity")
+			}
 		}) {
 			return
 		}
@@ -272,21 +338,25 @@ func (l *lab) upgrade(t *testing.T) {
 		stop(t, old)
 	})
 	t.Run("history", func(t *testing.T) {
-		for _, change := range []struct{ apply, restore string }{
-			{"UPDATE migrations.goose_db_version SET is_applied=false WHERE version_id=2", "UPDATE migrations.goose_db_version SET is_applied=true WHERE version_id=2"},
-			{"UPDATE migrations.goose_db_version SET version_id=9 WHERE version_id=1", "UPDATE migrations.goose_db_version SET version_id=1 WHERE version_id=9"},
-			{"INSERT INTO migrations.goose_db_version(version_id,is_applied) VALUES(3,true)", "DELETE FROM migrations.goose_db_version WHERE id=(SELECT max(id) FROM migrations.goose_db_version)"},
-			{"ALTER TABLE migrations.goose_db_version RENAME TO missing", "ALTER TABLE migrations.missing RENAME TO goose_db_version"},
+		bundle := d
+		bundle.path = drift.scratch + "/release"
+		check(t, os.CopyFS(bundle.path, os.DirFS(d.path)))
+		restore := "DROP SCHEMA app, migrations CASCADE;\n" + l.notesSnapshot(t)
+		for _, change := range []string{
+			"UPDATE migrations.goose_db_version SET is_applied=false WHERE version_id=2",
+			"UPDATE migrations.goose_db_version SET version_id=9 WHERE version_id=1",
+			"INSERT INTO migrations.goose_db_version(version_id,is_applied) VALUES(3,true)",
+			"ALTER TABLE migrations.goose_db_version RENAME TO missing",
 		} {
-			l.psql(t, "notes", change.apply+";")
-			got := expectExit(t, l.releaseJob(t, d), 1)
-			l.psql(t, "notes", change.restore+";")
-			if got != "migration_history" {
+			drift.psql(t, "notes", restore)
+			drift.psql(t, "notes", change+";")
+			if expectExit(t, drift.releaseJob(t, bundle), 1) != "migration_history" {
 				t.Fatal("corrupt migration prefix did not block release")
 			}
 		}
-		if expectExit(t, l.releaseJob(t, d), 0) != "applied=0" {
-			t.Fatal("repaired history was not accepted")
+		drift.psql(t, "notes", restore)
+		if expectExit(t, drift.releaseJob(t, bundle), 0) != "applied=0" {
+			t.Fatal("restored snapshot did not verify")
 		}
 	})
 	t.Run("postconditions", func(t *testing.T) {
@@ -332,6 +402,7 @@ func (l *lab) rehearseFailures(t *testing.T, d delivery) {
 	write(t, file, append(contents, '\n'))
 	l.migrate(t, "migration_history")
 	write(t, file, contents)
+	l.migrate(t, "applied=0")
 	fourth := filepath.Join(dir, "00004_regular.sql")
 	for _, control := range []string{"BEGIN", "COMMIT"} {
 		write(t, fourth, []byte("-- +goose Up\nCREATE TABLE app.marker(v bigint);\n"+control+";\n"))
@@ -354,7 +425,8 @@ func (l *lab) rehearseFailures(t *testing.T, d delivery) {
 	l.assertDB(t, "SELECT to_regclass('app.idx_revision') IS NULL")
 	l.psql(t, "notes", "ALTER FUNCTION migrations.abort_ledger() OWNER TO notes_migrator; REVOKE EXECUTE ON FUNCTION migrations.abort_ledger() FROM PUBLIC;")
 	l.migrate(t, "migration_failed")
-	l.assertDB(t, `SELECT indisvalid AND indisready AND NOT indisunique AND pg_get_expr(indpred,indrelid) LIKE '%a;b%'
+	l.assertDB(t, `SELECT indisvalid AND indisready AND indislive AND NOT indisunique AND pg_get_expr(indpred,indrelid) LIKE '%a;b%'
+   AND (SELECT relowner='notes_migrator'::regrole FROM pg_class WHERE oid=indexrelid)
    AND pg_get_indexdef(indexrelid,1,true)='revision'
    AND NOT EXISTS(SELECT FROM pg_constraint WHERE conindid=indexrelid)
    AND (SELECT max(version_id)=4 FROM migrations.goose_db_version)
@@ -366,12 +438,19 @@ func (l *lab) rehearseFailures(t *testing.T, d delivery) {
 	l.psql(t, "notes", "INSERT INTO app.marker(v) SELECT v FROM app.marker;")
 	write(t, filepath.Join(dir, "00006_duplicate.sql"), []byte("-- +goose NO TRANSACTION\n-- +goose Up\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_duplicated ON app.marker (v);\n"))
 	l.migrate(t, "migration_failed")
-	l.assertDB(t, `SELECT NOT indisvalid AND indisunique AND (SELECT max(version_id)=5 FROM migrations.goose_db_version)
-   FROM pg_index WHERE indexrelid='app.idx_duplicated'::regclass`)
+	l.assertDB(t, `SELECT NOT indisvalid AND NOT indisready AND indislive AND indisunique
+   AND pg_get_indexdef(indexrelid,1,true)='v'
+   AND (SELECT relowner='notes_migrator'::regrole FROM pg_class WHERE oid=indexrelid)
+   AND NOT EXISTS(SELECT FROM pg_constraint WHERE conindid=indexrelid)
+   AND (SELECT max(version_id)=5 FROM migrations.goose_db_version)
+   FROM pg_index WHERE indexrelid='app.idx_duplicated'::regclass AND indrelid='app.marker'::regclass`)
 	l.migrate(t, "migration_history")
 	l.psql(t, "notes", "DROP INDEX CONCURRENTLY app.idx_duplicated;")
 	l.psql(t, "notes", "DELETE FROM app.marker WHERE ctid=(SELECT ctid FROM app.marker LIMIT 1);")
 	l.migrate(t, "applied=1")
+	l.assertDB(t, `SELECT indisvalid AND indisready AND indislive AND indisunique
+   AND pg_get_indexdef(indexrelid,1,true)='v' AND (SELECT max(version_id)=6 FROM migrations.goose_db_version)
+   FROM pg_index WHERE indexrelid='app.idx_duplicated'::regclass AND indrelid='app.marker'::regclass`)
 	write(t, filepath.Join(dir, "00007_first.sql"), []byte("-- +goose NO TRANSACTION\n-- +goose Up\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pair ON app.note (title);\n"))
 	write(t, filepath.Join(dir, "00008_second.sql"), []byte("-- +goose NO TRANSACTION\n-- +goose Up\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_pair ON app.note (revision);\n"))
 	l.migrate(t, "migration_history")
