@@ -1,0 +1,221 @@
+package booking_test
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"example.com/backend/internal/platform/identity"
+	"example.com/backend/internal/platform/identity/browser"
+	"example.com/backend/internal/platform/identity/identitytest"
+	"example.com/backend/internal/platform/local"
+	"example.com/backend/tests/adoption/testdata/booking"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zeromicro/go-zero/rest"
+)
+
+const (
+	origin    = "https://booking.example.test"
+	subject   = "new-customer"
+	operation = "/v1/reservations/count"
+)
+
+func TestBooking(t *testing.T) {
+	pool := identitytest.Pool(t)
+	const sql = "../../../../internal/platform/identity/browser/"
+	identitytest.Apply(t, pool, sql+"schema.sql", sql+"attempts.sql", "schema.sql")
+	p := identitytest.New(t, "booking-web", "booking-api", "booking.read")
+	trust, err := identity.NewTrust(identity.Config{
+		Issuer: p.Issuer, Roots: p.Roots, Now: p.Now, MaxBytes: 64 << 10,
+		RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second,
+	})
+	check(t, err)
+	t.Cleanup(trust.Close)
+	key := make([]byte, 32)
+	_, err = rand.Read(key)
+	check(t, err)
+	cfg := browser.Config{
+		Origin: origin, ClientID: "booking-web", Audience: "booking-api", Scope: "booking.read",
+		ClientSecret: identitytest.Secret, Now: p.Now, ActiveKey: "v1", Keys: map[string][]byte{"v1": key},
+		IdleTTL: 15 * time.Minute, AbsoluteTTL: time.Hour, AttemptTTL: time.Minute,
+		RefreshBefore: time.Minute, RefreshTimeout: time.Second,
+	}
+	c := local.Config{
+		Profile: "local", ListenOn: "127.0.0.1:8080", MaxConcurrent: 8,
+		TimeoutMillis: 2000, MaxBytes: 4096,
+	}
+	app, err := booking.New(c, cfg, trust, pool)
+	check(t, err)
+	site, err := rest.NewServerless(app)
+	check(t, err)
+	c.ListenOn = "127.0.0.1:8081"
+	resource, err := booking.NewAPI(c, identity.Profile{ClientID: cfg.ClientID, Audience: cfg.Audience}, cfg.Scope, trust, pool)
+	check(t, err)
+	api, err := rest.NewServerless(resource)
+	check(t, err)
+
+	bearer := func(audience string) *http.Request {
+		r := httptest.NewRequestWithContext(t.Context(), "GET", operation, nil)
+		r.Header.Set("Authorization", "Bearer "+p.Access(t, subject, "device-a", audience))
+		return r
+	}
+	expect(t, site.Serve, get(t, operation, nil), 401)
+	expect(t, api.Serve, bearer("booking-api"), 403)
+	a := callback(t, site.Serve, p, "device-a")
+	b := callback(t, site.Serve, p, "device-b")
+	first, second := concurrentLogin(t, site.Serve, pool, a, b)
+	id := account(t, site.Serve, first)
+	if account(t, site.Serve, second) != id || first.Value == second.Value {
+		t.Fatal("concurrent first logins must create separate sessions for one customer")
+	}
+	var one bool
+	check(t, pool.QueryRow(t.Context(), `SELECT count(*) = 1 AND bool_and(account_id = $1 AND issuer = $2 AND subject = $3)
+		FROM customers`, id, p.Issuer, subject).Scan(&one))
+	if !one {
+		t.Fatal("expected exactly one customer matching the verified identity")
+	}
+	_, err = pool.Exec(t.Context(), `WITH other AS (
+		INSERT INTO customers (issuer, subject) VALUES ($1, 'other') RETURNING account_id
+	) INSERT INTO reservations (customer_id)
+		SELECT account_id FROM other UNION ALL SELECT $2::uuid UNION ALL SELECT $2::uuid`, p.Issuer, id)
+	check(t, err)
+	ownReservation(t, expect(t, site.Serve, get(t, operation, first), 200))
+	ownReservation(t, expect(t, api.Serve, bearer("booking-api"), 200))
+	wrong := expect(t, api.Serve, bearer("invitations-api"), 401)
+	if wrong.Header().Get("WWW-Authenticate") != "Bearer" || wrong.Header().Get("Content-Type") != "application/problem+json" {
+		t.Fatal("foreign audience did not receive a Bearer challenge and problem response")
+	}
+
+	p.Advance(5 * time.Minute)
+	ownReservation(t, expect(t, site.Serve, get(t, operation, first), 200))
+	if account(t, site.Serve, first) != id || p.Refreshes() != 1 {
+		t.Fatal("expected one refresh preserving the customer")
+	}
+	logout := httptest.NewRequestWithContext(t.Context(), "POST", "/auth/logout", nil)
+	logout.Header.Set("Origin", origin)
+	logout.AddCookie(first)
+	expect(t, site.Serve, logout, 204)
+	expect(t, site.Serve, get(t, operation, first), 401)
+	again := sessionCookie(t, expect(t, site.Serve, callback(t, site.Serve, p, "device-c"), 303))
+	if account(t, site.Serve, again) != id || again.Value == first.Value {
+		t.Fatal("a new login must rotate the cookie and preserve the customer")
+	}
+	ownReservation(t, expect(t, site.Serve, get(t, operation, again), 200))
+}
+
+func concurrentLogin(t *testing.T, serve http.HandlerFunc, pool *pgxpool.Pool, a, b *http.Request) (*http.Cookie, *http.Cookie) {
+	t.Helper()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tx, err := pool.Begin(ctx)
+	check(t, err)
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), time.Second)
+		defer stop()
+		_ = tx.Rollback(cleanup)
+	}()
+	_, err = tx.Exec(ctx, "LOCK TABLE customers IN SHARE MODE")
+	check(t, err)
+	first, second := httptest.NewRecorder(), httptest.NewRecorder()
+	wg.Go(func() { serve(first, a) })
+	wg.Go(func() { serve(second, b) })
+	deadline := time.Now().Add(time.Second)
+	for {
+		var waiting int
+		check(t, tx.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE relation = 'customers'::regclass
+			AND mode = 'RowExclusiveLock' AND NOT granted`).Scan(&waiting))
+		if waiting == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected two concurrent customer inserts, saw %d", waiting)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	check(t, tx.Commit(ctx))
+	wg.Wait()
+	return sessionCookie(t, first), sessionCookie(t, second)
+}
+
+func callback(t *testing.T, serve http.HandlerFunc, p *identitytest.Provider, sid string) *http.Request {
+	t.Helper()
+	login := expect(t, serve, get(t, "/auth/login", nil), 302)
+	r := get(t, p.Authorize(t, login.Header().Get("Location"), subject, sid), nil)
+	for _, cookie := range login.Result().Cookies() {
+		r.AddCookie(cookie)
+	}
+	return r
+}
+
+func sessionCookie(t *testing.T, callback *httptest.ResponseRecorder) *http.Cookie {
+	t.Helper()
+	if callback.Code != 303 || callback.Header().Get("Location") != "/" {
+		t.Fatalf("callback returned %d, want 303 to /", callback.Code)
+	}
+	for _, cookie := range callback.Result().Cookies() {
+		if cookie.Name == identity.SessionCookie && cookie.Value != "" {
+			return cookie
+		}
+	}
+	t.Fatal("no session cookie")
+	return nil
+}
+
+func account(t *testing.T, serve http.HandlerFunc, cookie *http.Cookie) uuid.UUID {
+	t.Helper()
+	w := expect(t, serve, get(t, "/auth/session", cookie), 200)
+	var session struct {
+		AccountID uuid.UUID `json:"accountId"`
+	}
+	check(t, json.Unmarshal(w.Body.Bytes(), &session))
+	if session.AccountID == uuid.Nil {
+		t.Fatal("no customer ID in session")
+	}
+	return session.AccountID
+}
+
+func ownReservation(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
+	var result struct {
+		Count int `json:"count"`
+	}
+	check(t, json.Unmarshal(w.Body.Bytes(), &result))
+	if result.Count != 2 {
+		t.Fatalf("expected only this customer's two reservations, got %d", result.Count)
+	}
+}
+
+func get(t *testing.T, path string, cookie *http.Cookie) *http.Request {
+	t.Helper()
+	r := httptest.NewRequestWithContext(t.Context(), "GET", path, nil)
+	if cookie != nil {
+		r.AddCookie(cookie)
+	}
+	return r
+}
+
+func expect(t *testing.T, serve http.HandlerFunc, r *http.Request, status int) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	serve(w, r)
+	if w.Code != status {
+		t.Fatalf("%s %s returned %d, want %d", r.Method, r.URL.Path, w.Code, status)
+	}
+	return w
+}
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
