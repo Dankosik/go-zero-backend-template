@@ -38,7 +38,6 @@ func Register(server *rest.Server, drafts *logic.Drafts, limit int64, permission
 		}
 		key, err := idempotency.Key(r.Header)
 		if err != nil {
-			w.Header().Set("Connection", "close")
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
