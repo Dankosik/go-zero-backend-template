@@ -212,22 +212,3 @@ func (inv Invitations) save(ctx context.Context, tx pgx.Tx, actor Actor, scope i
 	}
 	return created, true, nil
 }
-
-func (inv Invitations) Get(parent context.Context, actor Actor, id string) (types.Invitation, error) {
-	if !actor.valid() {
-		return types.Invitation{}, ErrForbidden
-	}
-	ctx, cancel := local.OperationContext(parent, readTimeout)
-	defer cancel()
-	conn, err := inv.acquire(ctx)
-	if err != nil {
-		return types.Invitation{}, err
-	}
-	start := time.Now()
-	invitation, err := Get(ctx, conn, actor, id)
-	conn.Release()
-	if err = inv.classifyAndObserve(ctx, "read", start, err); err != nil {
-		return types.Invitation{}, err
-	}
-	return invitation, nil
-}

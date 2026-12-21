@@ -79,7 +79,7 @@ func AuthorizeReplay(ctx context.Context, db idempotency.RowQuerier, actor Actor
 		return ErrReplayDenied
 	}
 	if err != nil {
-		return err
+		return sourceError(err)
 	}
 	if !member.Allows(CreateInvitation) || !member.CanReadInvitation(actor, target) {
 		return ErrReplayDenied

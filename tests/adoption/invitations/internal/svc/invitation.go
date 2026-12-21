@@ -3,8 +3,10 @@ package svc
 import (
 	"context"
 	"errors"
+	"time"
 
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/local"
 	"example.com/backend/tests/adoption/invitations/internal/types"
 
 	"github.com/jackc/pgx/v5"
@@ -29,10 +31,24 @@ func CheckInvitations(ctx context.Context, db *pgxpool.Pool) error {
 	return nil
 }
 
-func Get(ctx context.Context, db idempotency.RowQuerier, actor Actor, id string) (types.Invitation, error) {
-	result, member, target, err := invitation(ctx, db, actor, id)
+func (inv Invitations) Get(parent context.Context, actor Actor, id string) (types.Invitation, error) {
+	if !actor.valid() {
+		return types.Invitation{}, ErrForbidden
+	}
+	ctx, cancel := local.OperationContext(parent, readTimeout)
+	defer cancel()
+	conn, err := inv.acquire(ctx)
 	if err != nil {
 		return types.Invitation{}, err
+	}
+	start := time.Now()
+	result, member, target, err := invitation(ctx, conn, actor, id)
+	conn.Release()
+	if err = inv.classifyAndObserve(ctx, "read", start, err); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return types.Invitation{}, ErrNotFound
+		}
+		return types.Invitation{}, sourceError(err)
 	}
 	if !member.CanReadInvitation(actor, target) {
 		return types.Invitation{}, ErrForbidden
@@ -51,7 +67,7 @@ func invitation(ctx context.Context, db idempotency.RowQuerier, actor Actor, id 
 		return types.Invitation{}, Membership{}, InvitationAccess{}, ErrNotFound
 	}
 	if err != nil {
-		return types.Invitation{}, Membership{}, InvitationAccess{}, sourceError(err)
+		return types.Invitation{}, Membership{}, InvitationAccess{}, err
 	}
 	return result, member, target, nil
 }
