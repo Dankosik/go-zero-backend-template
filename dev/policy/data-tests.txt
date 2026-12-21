@@ -37,10 +37,13 @@ TestInvitations/schema/tableGrant
 TestInvitations/schema/globalKey
 TestInvitations/schema/scopedKey
 TestInvitations/schema/columnType
+TestInvitations/schema/missingCheck
+TestInvitations/schema/weakCheck
 TestInvitations/schema/roles
 TestInvitations/startup
 TestInvitations/create
 TestInvitations/restart
+TestInvitations/database
 TestInvitations/faults
 TestInvitations/faults/saturation
 TestInvitations/faults/delayedConnect

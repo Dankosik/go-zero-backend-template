@@ -54,7 +54,7 @@ func classify(err error) (error, string) {
 	return errQuery, "failed"
 }
 
-func (inv Invitations) command(ctx context.Context, phase string, start time.Time, err error) error {
+func commandResult(ctx context.Context, err error) (error, string) {
 	result, cause := classify(err)
 	if interrupted := ctx.Err(); interrupted != nil {
 		result, cause = classify(interrupted)
@@ -62,6 +62,11 @@ func (inv Invitations) command(ctx context.Context, phase string, start time.Tim
 			result = errors.Join(result, interrupted)
 		}
 	}
+	return result, cause
+}
+
+func (inv Invitations) classifyAndObserve(ctx context.Context, phase string, start time.Time, err error) error {
+	result, cause := commandResult(ctx, err)
 	inv.observe(ctx, phase, start, result, cause)
 	return result
 }

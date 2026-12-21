@@ -14,7 +14,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const CommitReserve = 550 * time.Millisecond
+const (
+	acquireTimeout = 50 * time.Millisecond
+	readTimeout    = 450 * time.Millisecond
+	writeTimeout   = 1350 * time.Millisecond
+	commitReserve  = 550 * time.Millisecond
+	WriteReserve   = commitReserve + local.CallerReserve
+	writeSettings  = "SET LOCAL lock_timeout='650ms'; SET LOCAL statement_timeout='750ms'"
+)
 
 type Invitations struct {
 	DB *pgxpool.Pool
@@ -31,7 +38,7 @@ func (inv Invitations) CheckStartup(ctx context.Context) error {
 	if err == nil && !compatible {
 		err = postgres.ErrTarget
 	}
-	if err = inv.command(ctx, "schema", start, err); err != nil {
+	if err = inv.classifyAndObserve(ctx, "schema", start, err); err != nil {
 		return err
 	}
 	return inv.checkAccess(ctx)
@@ -55,94 +62,82 @@ func (inv Invitations) checkAccess(ctx context.Context) error {
 	if err == nil && !ready {
 		err = postgres.ErrTarget
 	}
-	return inv.command(ctx, "ready", start, err)
-}
-
-func operationContext(parent context.Context, maximum time.Duration) (context.Context, context.CancelFunc) {
-	deadline := time.Now().Add(maximum)
-	if limit, ok := parent.Deadline(); ok && limit.Add(-local.CallerReserve).Before(deadline) {
-		deadline = limit.Add(-local.CallerReserve)
-	}
-	return context.WithDeadline(parent, deadline)
+	return inv.classifyAndObserve(ctx, "ready", start, err)
 }
 
 func (inv Invitations) acquire(ctx context.Context) (*pgxpool.Conn, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	start := time.Now()
-	wait, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-	defer cancel()
-	conn, err := inv.DB.Acquire(wait)
-	if err == nil && wait.Err() != nil {
-		conn.Release()
-		err = wait.Err()
+	conn, err := postgres.Acquire(ctx, inv.DB, acquireTimeout)
+	if err == nil {
+		return conn, nil
 	}
-	var result error
-	if err != nil {
-		result = ctx.Err()
-		if result == nil {
-			result = ErrDependencyUnavailable
-		}
+	if ctx.Err() != nil {
+		return nil, inv.classifyAndObserve(ctx, "acquire", start, err)
 	}
 	_, cause := classify(err)
-	inv.observe(ctx, "acquire", start, result, cause)
-	return conn, result
+	inv.observe(ctx, "acquire", start, ErrDependencyUnavailable, cause)
+	return nil, ErrDependencyUnavailable
 }
 
-func (inv Invitations) Create(parent context.Context, actor Actor, key, email string) (types.Created, error) {
+func (inv Invitations) Create(parent context.Context, actor Actor, key, email string) (created types.Created, err error) {
 	if actor.TenantID == "" || actor.PrincipalID == "" {
 		return types.Created{}, ErrForbidden
 	}
-	op, cancel := operationContext(parent, 1350*time.Millisecond)
+	op, cancel := local.OperationContext(parent, writeTimeout)
 	defer cancel()
 	deadline, _ := op.Deadline()
-	work, stop := context.WithDeadline(op, deadline.Add(-CommitReserve))
+	work, stop := context.WithDeadline(op, deadline.Add(-commitReserve))
 	defer stop()
 	conn, err := inv.acquire(work)
 	if err != nil {
 		return types.Created{}, err
 	}
+	phase, start := "begin", time.Now()
+	var cause string
+	var cleanup error
+	var rollbackStart time.Time
+	defer func() {
+		if cause != "" {
+			inv.observe(parent, phase, start, err, cause)
+		}
+		if cleanup != nil && !errors.Is(cleanup, pgx.ErrTxClosed) {
+			_, reason := classify(cleanup)
+			inv.observe(parent, "rollback", rollbackStart, cleanup, reason)
+		}
+	}()
 	defer conn.Release()
-
-	start := time.Now()
 	tx, err := conn.BeginTx(work, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-	if err == nil {
-		defer inv.rollback(parent, tx)
-	}
-	if err = inv.command(work, "begin", start, err); err != nil {
+	if err != nil {
+		err, cause = commandResult(work, err)
 		return types.Created{}, err
 	}
+	defer func() {
+		rollbackStart = time.Now()
+		cleanup = postgres.Rollback(parent, tx)
+	}()
 
 	id := uuid.NewString()
-	start = time.Now()
-	err = insert(work, tx, id, actor, key, email)
-	if err = inv.command(work, "write", start, err); err != nil {
+	phase, start = "write", time.Now()
+	if err = insert(work, tx, id, actor, key, email); err != nil {
+		err, cause = commandResult(work, err)
 		return types.Created{}, err
 	}
-	if err := work.Err(); err != nil {
+	if err = work.Err(); err != nil {
+		phase = "before_commit"
+		err, cause = commandResult(work, err)
 		return types.Created{}, err
 	}
-	start = time.Now()
+	phase, start = "commit", time.Now()
 	err = postgres.Commit(op, tx)
-	_, cause := classify(err)
-	inv.observe(op, "commit", start, err, cause)
+	_, cause = classify(err)
 	if err != nil {
 		return types.Created{}, err
 	}
 	return types.Created{ID: id}, nil
 }
 
-func (inv Invitations) rollback(parent context.Context, tx pgx.Tx) {
-	start := time.Now()
-	if err := postgres.Rollback(parent, tx); !errors.Is(err, pgx.ErrTxClosed) {
-		_, cause := classify(err)
-		inv.observe(parent, "rollback", start, err, cause)
-	}
-}
-
 func insert(work context.Context, tx pgx.Tx, id string, actor Actor, key, email string) error {
-	if _, err := tx.Exec(work, `SET LOCAL lock_timeout='650ms'; SET LOCAL statement_timeout='750ms'`); err != nil {
+	if _, err := tx.Exec(work, writeSettings); err != nil {
 		return err
 	}
 	tag, err := tx.Exec(work, `INSERT INTO app.invitation (id, tenant_id, principal_id, request_key, email)
@@ -157,19 +152,24 @@ func (inv Invitations) Get(parent context.Context, actor Actor, id string) (type
 	if actor.TenantID == "" || actor.PrincipalID == "" {
 		return types.Invitation{}, ErrForbidden
 	}
-	ctx, cancel := operationContext(parent, 450*time.Millisecond)
+	ctx, cancel := local.OperationContext(parent, readTimeout)
 	defer cancel()
 	conn, err := inv.acquire(ctx)
 	if err != nil {
 		return types.Invitation{}, err
 	}
-	defer conn.Release()
-	var invitation types.Invitation
 	start := time.Now()
-	err = conn.QueryRow(ctx, `SELECT id, email FROM app.invitation
-		WHERE tenant_id=$1 AND principal_id=$2 AND id=$3`, actor.TenantID, actor.PrincipalID, id).Scan(&invitation.ID, &invitation.Email)
-	if err = inv.command(ctx, "read", start, err); err != nil {
+	invitation, err := readInvitation(ctx, conn, actor, id)
+	if err = inv.classifyAndObserve(ctx, "read", start, err); err != nil {
 		return types.Invitation{}, err
 	}
 	return invitation, nil
+}
+
+func readInvitation(ctx context.Context, conn *pgxpool.Conn, actor Actor, id string) (types.Invitation, error) {
+	defer conn.Release()
+	var invitation types.Invitation
+	err := conn.QueryRow(ctx, `SELECT id, email FROM app.invitation
+		WHERE tenant_id=$1 AND principal_id=$2 AND id=$3`, actor.TenantID, actor.PrincipalID, id).Scan(&invitation.ID, &invitation.Email)
+	return invitation, err
 }

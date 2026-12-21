@@ -25,7 +25,7 @@ func (c Config) Validate() error {
 	if err := web.ValidateHTTPS(c.Server); err != nil {
 		return err
 	}
-	if c.TimeoutMillis <= (svc.CommitReserve + local.CallerReserve).Milliseconds() {
+	if c.TimeoutMillis <= svc.WriteReserve.Milliseconds() {
 		return errors.New("TimeoutMillis must leave time for a write")
 	}
 	return nil

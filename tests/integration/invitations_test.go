@@ -32,8 +32,22 @@ func TestInvitations(t *testing.T) {
 	if !t.Run("create", i.createInvitation) || !t.Run("restart", i.restart) {
 		return
 	}
+	t.Run("database", i.database)
 	t.Run("faults", i.faults)
 	check(t, probe.StopPostgres(l.pg))
+}
+
+func (i *invitations) database(t *testing.T) {
+	bin := i.scratch + "/application-tests"
+	i.compile(t, i.checkout, bin, "test", "-c", "-tags=data", "./"+productService+"/internal/app")
+	for _, file := range []string{"server.crt", "server.key"} {
+		write(t, i.scratch+"/probe/"+file, read(t, i.scratch+"/invitations_app/"+file))
+	}
+	for _, name := range []string{"TestInvitationsDatabase"} {
+		id := i.start(t, "65532:65532", "/case", []string{"--mount", bind(bin, "/case"),
+			"--mount", bind(i.scratch+"/probe", "/run/probe")}, i.runtime, "-test.v", "-test.timeout=30s", "-test.run=^"+name+"$")
+		result(t, id, name)
+	}
 }
 
 func (i *invitations) prepareInvitations(t *testing.T) {
