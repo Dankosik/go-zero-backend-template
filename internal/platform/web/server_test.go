@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,7 +37,12 @@ func config() local.Config {
 
 func mounted(t *testing.T, ready func(context.Context) bool, routes ...rest.Route) http.HandlerFunc {
 	t.Helper()
-	server, err := web.New("test", config(), ready)
+	return mountConfig(t, config(), ready, routes...)
+}
+
+func mountConfig(t *testing.T, c local.Config, ready func(context.Context) bool, routes ...rest.Route) http.HandlerFunc {
+	t.Helper()
+	server, err := web.New("test", c, ready)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,30 +166,55 @@ func TestCallerCancellationReachesHandler(t *testing.T) {
 func TestCanceledUploadDoesNotPublishDecodedInput(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	w := httptest.NewRecorder()
-	var dst input
-	if web.Decode(w, request(`{"count":1}`).WithContext(ctx), config().MaxBytes, &dst) || dst.Count != nil {
-		t.Fatal("published input after cancellation")
+	expired, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer stop()
+	for _, parent := range []context.Context{ctx, expired} {
+		w := httptest.NewRecorder()
+		const payload = `{"count":1}`
+		body := strings.NewReader(payload)
+		r := httptest.NewRequestWithContext(parent, "POST", "/", body)
+		r.Header.Set("Content-Type", "application/json")
+		var dst input
+		if web.Decode(w, r, config().MaxBytes, &dst) || dst.Count != nil || body.Len() != len(payload) {
+			t.Errorf("read or published input after %v", parent.Err())
+		}
+		checkProblem(t, w, 500, "internal")
 	}
-	checkProblem(t, w, 500, "internal")
 }
 
 func TestDeadlinePreservesServiceResponse(t *testing.T) {
-	serve := mounted(t, nil,
-		rest.Route{Method: "GET", Path: "/committed", Handler: func(w http.ResponseWriter, r *http.Request) {
+	serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/:outcome", Handler: func(w http.ResponseWriter, r *http.Request) {
+		if !web.Decode(w, r, config().MaxBytes, &input{}) {
+			t.Fatal("valid upload rejected")
+		}
+		outcome := pathvar.Vars(r)["outcome"]
+		if outcome == "committed" {
 			w.WriteHeader(http.StatusAccepted)
 			_, _ = io.WriteString(w, "accepted")
-			<-r.Context().Done()
-		}},
-		rest.Route{Method: "GET", Path: "/unknown", Handler: func(w http.ResponseWriter, r *http.Request) {
-			<-r.Context().Done()
+		}
+		<-r.Context().Done()
+		switch outcome {
+		case "success":
+			w.WriteHeader(http.StatusCreated)
+		case "unknown":
 			web.OutcomeUnknown(w)
-		}},
-	)
-	if w := get(serve, "/committed"); w.Code != http.StatusAccepted || w.Body.String() != "accepted" {
+		}
+	}})
+	upload := func(path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r := request("{}")
+		r.URL.Path = path
+		serve(w, r)
+		return w
+	}
+	if w := upload("/committed"); w.Code != http.StatusAccepted || w.Body.String() != "accepted" {
 		t.Fatalf("changed committed response: %d %s", w.Code, w.Body)
 	}
-	checkProblem(t, get(serve, "/unknown"), 500, "outcome_unknown")
+	if w := upload("/success"); w.Code != http.StatusCreated {
+		t.Fatalf("changed success to %d", w.Code)
+	}
+	checkProblem(t, upload("/unknown"), 500, "outcome_unknown")
+	checkProblem(t, upload("/none"), 500, "internal")
 }
 
 func TestEarlyHintsDoNotCommitFinalResponse(t *testing.T) {
@@ -338,6 +369,87 @@ func TestRecordedSpansExcludeUntrustedRequestData(t *testing.T) {
 	}
 }
 
+func TestUploadAfterAccessCheck(t *testing.T) {
+	const delay = 250 * time.Millisecond
+	for _, tc := range []struct {
+		name               string
+		headers, access    time.Duration
+		body               string
+		status, operations int
+	}{
+		{"headers", delay, 0, "{}", 201, 1},
+		{"access", 0, delay, "{}", 201, 1},
+		{"both", delay, delay, "{}", 201, 1},
+		{"incomplete", 0, 0, "{", 408, 0},
+		{"incomplete after access", delay, delay, "{", 408, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := config()
+			c.TimeoutMillis = 400
+			entered, release := make(chan struct{}), make(chan struct{})
+			var operations atomic.Int32
+			server := httptest.NewUnstartedServer(mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+				close(entered)
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					t.Error("context expired during access check")
+					return
+				}
+				deadline, ok := r.Context().Deadline()
+				if !ok || r.Context().Err() != nil {
+					t.Error("missing or expired deadline before reading")
+				}
+				t.Logf("remaining before read: %s", time.Until(deadline))
+				if web.Decode(w, r, c.MaxBytes, &input{}) {
+					operations.Add(1)
+					w.WriteHeader(201)
+				}
+			}}))
+			web.Options(c)(server.Config)
+			server.Start()
+			defer server.Close()
+			conn := connect(t, server)
+			defer conn.Close()
+			send(t, conn, "POST / HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 2\r\n")
+			time.Sleep(tc.headers)
+			send(t, conn, "\r\n")
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("handler did not start")
+			}
+			send(t, conn, tc.body)
+			time.Sleep(tc.access)
+			close(release)
+			checkReply(t, bufio.NewReader(conn), tc.status)
+			if got := operations.Load(); int(got) != tc.operations {
+				t.Fatalf("operations = %d, want %d", got, tc.operations)
+			}
+		})
+	}
+}
+
+func TestParentReadDeadline(t *testing.T) {
+	c := config()
+	c.TimeoutMillis = 2000
+	server := httptest.NewUnstartedServer(mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+		if web.Decode(w, r, c.MaxBytes, &input{}) {
+			t.Error("accepted incomplete upload")
+		}
+	}}))
+	web.Options(c)(server.Config)
+	serve := server.Config.Handler
+	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 150*time.Millisecond)
+		defer cancel()
+		serve.ServeHTTP(w, r.WithContext(ctx))
+	})
+	server.Start()
+	defer server.Close()
+	checkResponses(t, server, "POST / HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{", 408)
+}
+
 func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
 	serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
 		if web.Decode(w, r, config().MaxBytes, &input{}) {
@@ -346,9 +458,14 @@ func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
 	}})
 	server := httptest.NewUnstartedServer(serve)
 	web.Options(config())(server.Config)
-	if server.Config.WriteTimeout <= server.Config.ReadTimeout || server.Config.IdleTimeout <= 0 || server.Config.IdleTimeout > time.Minute {
+	if server.Config.ReadHeaderTimeout <= 0 || server.Config.ReadTimeout <= 0 || server.Config.WriteTimeout <= server.Config.ReadTimeout ||
+		server.Config.IdleTimeout <= 0 || server.Config.IdleTimeout > time.Minute {
 		t.Fatal("expected a bounded idle interval and time to write after a stalled upload")
 	}
+	handler := server.Config.Handler
+	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(struct{ http.ResponseWriter }{w}, r)
+	})
 	server.Start()
 	defer server.Close()
 	request := "POST / HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{"
@@ -463,36 +580,53 @@ func TestDenyBeforeAnnouncedBodyArrives(t *testing.T) {
 
 func checkResponses(t *testing.T, server *httptest.Server, request string, statuses ...int) {
 	t.Helper()
+	conn := connect(t, server)
+	defer conn.Close()
+	send(t, conn, request)
+	reader := bufio.NewReader(conn)
+	for _, status := range statuses {
+		checkReply(t, reader, status)
+	}
+}
+
+func connect(t *testing.T, server *httptest.Server) net.Conn {
+	t.Helper()
 	conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
 	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		conn.Close()
 		t.Fatal(err)
 	}
+	return conn
+}
+
+func send(t *testing.T, conn net.Conn, request string) {
+	t.Helper()
 	if _, err := io.WriteString(conn, request); err != nil {
 		t.Fatal(err)
 	}
-	reader := bufio.NewReader(conn)
-	for _, status := range statuses {
-		resp, err := http.ReadResponse(reader, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil || status == 408 && !bytes.Contains(body, []byte(`"request_timeout"`)) {
-			t.Fatalf("incomplete response for %d: %s (%v)", status, body, err)
-		}
-		if resp.StatusCode != status {
-			t.Fatalf("got %s, expected %d", resp.Status, status)
-		}
-		if status == 401 && resp.Header.Get("WWW-Authenticate") != "Bearer" {
-			t.Fatal("missing challenge")
-		}
-		if status >= 400 && resp.Header.Get("Content-Type") != "application/problem+json" {
-			t.Fatalf("missing problem for %d", status)
-		}
+}
+
+func checkReply(t *testing.T, reader *bufio.Reader, status int) {
+	t.Helper()
+	resp, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || status == 408 && !bytes.Contains(body, []byte(`"request_timeout"`)) {
+		t.Fatalf("incomplete response for %d: %s (%v)", status, body, err)
+	}
+	if resp.StatusCode != status {
+		t.Fatalf("got %s, expected %d", resp.Status, status)
+	}
+	if status == 401 && resp.Header.Get("WWW-Authenticate") != "Bearer" {
+		t.Fatal("missing challenge")
+	}
+	if status >= 400 && resp.Header.Get("Content-Type") != "application/problem+json" {
+		t.Fatalf("missing problem for %d", status)
 	}
 }

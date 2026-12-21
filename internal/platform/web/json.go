@@ -190,6 +190,10 @@ func decode(w http.ResponseWriter, r *http.Request, limit int64, dst any) int {
 	if r.ContentLength > limit {
 		return http.StatusRequestEntityTooLarge
 	}
+	if r.Context().Err() != nil {
+		clear(w.Header())
+		return http.StatusInternalServerError
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if _, exceeded := errors.AsType[*http.MaxBytesError](err); exceeded {
 		return http.StatusRequestEntityTooLarge

@@ -123,10 +123,16 @@ func Options(c local.Config) rest.StartOption {
 		server.DisableGeneralOptionsHandler = true
 		router := server.Handler
 		server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctx, cancel := context.WithTimeout(r.Context(), timeout)
+			defer cancel()
+			if r.ContentLength != 0 {
+				deadline, _ := ctx.Deadline()
+				_ = http.NewResponseController(w).SetReadDeadline(deadline)
+			}
 			r.Header.Del("Traceparent")
 			r.Header.Del("Tracestate")
 			r.Header.Del("Baggage")
-			router.ServeHTTP(w, r)
+			router.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }
@@ -169,9 +175,12 @@ func admit(c local.Config) rest.Middleware {
 				return
 			}
 			defer limit.Return()
-			ctx, cancel := context.WithTimeout(r.Context(), timeout)
-			defer cancel()
-			serve(w, r.WithContext(ctx))
+			if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) > timeout {
+				ctx, cancel := context.WithTimeout(r.Context(), timeout)
+				defer cancel()
+				r = r.WithContext(ctx)
+			}
+			serve(w, r)
 		}
 	}
 }
