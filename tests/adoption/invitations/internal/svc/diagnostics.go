@@ -58,6 +58,9 @@ func (inv Invitations) command(ctx context.Context, phase string, start time.Tim
 	result, cause := classify(err)
 	if interrupted := ctx.Err(); interrupted != nil {
 		result, cause = classify(interrupted)
+		if errors.Is(interrupted, context.DeadlineExceeded) {
+			result = errors.Join(result, interrupted)
+		}
 	}
 	inv.observe(ctx, phase, start, result, cause)
 	return result

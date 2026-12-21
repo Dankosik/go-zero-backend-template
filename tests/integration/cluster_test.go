@@ -71,7 +71,7 @@ func docker(t *testing.T, args ...string) string {
 func (l *lab) secrets(t *testing.T, owner string, c composition) {
 	t.Helper()
 	var servers []string
-	if c.Cache {
+	if owner == "notes" {
 		servers = append(servers, "valkey")
 	}
 	if c.Postgres {
