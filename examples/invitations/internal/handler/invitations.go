@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
@@ -8,6 +9,7 @@ import (
 	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 
 	"github.com/google/uuid"
@@ -28,6 +30,12 @@ func CreateInvitationHandler(s *svc.ServiceContext) http.HandlerFunc {
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
+		opRef := idempotency.Scope{
+			TenantID: actor.TenantID, PrincipalID: actor.PrincipalID,
+			Operation: string(svc.CreateInvitation), Key: key,
+		}.Ref()
+		web.ObserveOperation(w, opRef, "")
+		ctx := local.WithOperationRef(r.Context(), opRef)
 		var req types.CreateInvitationRequest
 		if !web.Decode(w, r, limit, &req) {
 			return
@@ -38,16 +46,19 @@ func CreateInvitationHandler(s *svc.ServiceContext) http.HandlerFunc {
 		}
 		if !svc.CanInviteEmail(*req.Email) {
 			web.ObserveAccess(w, "user", "resource_denied")
+			web.ObserveOperation(w, opRef, string(idempotency.OutcomeDenied))
 			web.Problem(w, http.StatusForbidden)
 			return
 		}
 
-		created, err := s.Create(r.Context(), actor, key, *req.Email)
+		created, outcome, err := s.Create(ctx, actor, key, *req.Email)
 		if err != nil {
+			observeCreateError(w, opRef, err)
 			problem(w, err)
 			return
 		}
 		web.ObserveAccess(w, "user", "allowed")
+		web.ObserveOperation(w, opRef, string(outcome))
 		web.JSON(w, http.StatusCreated, created, "/v1/invitations/"+created.ID)
 	}
 }
@@ -83,14 +94,41 @@ func GetInvitationHandler(s *svc.ServiceContext) http.HandlerFunc {
 	}
 }
 
+func observeCreateError(w http.ResponseWriter, opRef string, err error) {
+	var outcome string
+	switch {
+	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
+		outcome = string(idempotency.OutcomeUnknown)
+	case errors.Is(err, idempotency.ErrMismatch):
+		outcome = string(idempotency.OutcomeMismatch)
+	case errors.Is(err, svc.ErrInProgress):
+		outcome = string(idempotency.OutcomeInProgress)
+	case errors.Is(err, svc.ErrReplayDenied), errors.Is(err, svc.ErrForbidden):
+		outcome = string(idempotency.OutcomeDenied)
+	case errors.Is(err, postgres.ErrCommitAborted):
+		outcome = string(idempotency.OutcomeAborted)
+	case errors.Is(err, svc.ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):
+		outcome = "timeout"
+	case errors.Is(err, svc.ErrDependencyUnavailable):
+		outcome = "unavailable"
+	case errors.Is(err, context.Canceled):
+		outcome = "canceled"
+	default:
+		outcome = "failed"
+	}
+	web.ObserveOperation(w, opRef, outcome)
+}
+
 func problem(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
+		web.ObserveAccess(w, "user", "allowed")
 		web.OutcomeUnknown(w)
 	case errors.Is(err, idempotency.ErrMismatch):
 		web.ObserveAccess(w, "user", "allowed")
 		web.PayloadMismatch(w)
 	case errors.Is(err, svc.ErrInProgress):
+		web.ObserveAccess(w, "user", "allowed")
 		web.InProgress(w)
 	case errors.Is(err, svc.ErrMissingCaller):
 		web.ObserveAccess(w, "unknown", "missing_caller")

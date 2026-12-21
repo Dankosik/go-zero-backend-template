@@ -22,6 +22,8 @@ import (
 	"github.com/zeromicro/go-zero/rest/handler"
 	"github.com/zeromicro/go-zero/rest/httpx"
 	"github.com/zeromicro/go-zero/rest/router"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type sanitizedTraceRouter struct {
@@ -290,7 +292,11 @@ type response struct {
 	http.ResponseWriter
 	status        int
 	code          string
-	access        []logx.LogField
+	accessKind    string
+	accessReason  string
+	opRef         string
+	opOutcome     string
+	degraded      string
 	noStore       bool
 	unreadBody    bool
 	informational bool
@@ -312,7 +318,43 @@ func observedResponse(w http.ResponseWriter) *response {
 
 func ObserveAccess(w http.ResponseWriter, callerKind, reason string) {
 	if rw := observedResponse(w); rw != nil && rw.status == 0 {
-		rw.access = local.AccessFields(callerKind, reason)
+		kind, normalized, ok := local.NormalizeAccess(callerKind, reason)
+		if !ok {
+			rw.accessKind, rw.accessReason = "", ""
+			return
+		}
+		rw.accessKind, rw.accessReason = kind, normalized
+	}
+}
+
+func ObserveOperation(w http.ResponseWriter, ref, outcome string) {
+	rw := observedResponse(w)
+	if rw == nil || rw.status != 0 {
+		return
+	}
+	if ref != "" {
+		if local.ValidOperationRef(ref) {
+			rw.opRef = ref
+		} else {
+			rw.opRef = ""
+		}
+	}
+	if outcome != "" {
+		if local.ValidOperationOutcome(outcome) {
+			rw.opOutcome = outcome
+		} else {
+			rw.opOutcome = ""
+		}
+	}
+}
+
+func ObserveDegraded(w http.ResponseWriter, reason string) {
+	if rw := observedResponse(w); rw != nil && rw.status == 0 {
+		if local.ValidDegradedReason(reason) {
+			rw.degraded = reason
+		} else {
+			rw.degraded = ""
+		}
 	}
 }
 
@@ -382,7 +424,31 @@ func (s *Server) observe(next http.HandlerFunc) http.HandlerFunc {
 			if rw.code != "" {
 				logger = logger.WithFields(logx.Field("code", rw.code))
 			}
-			logger = logger.WithFields(rw.access...)
+			var spanAttrs []attribute.KeyValue
+			if rw.accessReason != "" {
+				logger = logger.WithFields(logx.Field("caller_kind", rw.accessKind), logx.Field("access_reason", rw.accessReason))
+				spanAttrs = append(spanAttrs,
+					attribute.String("access.caller_kind", rw.accessKind),
+					attribute.String("access.reason", rw.accessReason),
+				)
+			}
+			if rw.opRef != "" {
+				if local.OperationRef(r.Context()) == "" {
+					logger = logger.WithFields(logx.Field("op_ref", rw.opRef))
+				}
+				spanAttrs = append(spanAttrs, attribute.String("operation.ref", rw.opRef))
+			}
+			if rw.opOutcome != "" {
+				logger = logger.WithFields(logx.Field("op_outcome", rw.opOutcome))
+				spanAttrs = append(spanAttrs, attribute.String("operation.outcome", rw.opOutcome))
+			}
+			if rw.degraded != "" {
+				logger = logger.WithFields(logx.Field("degraded", rw.degraded))
+				spanAttrs = append(spanAttrs, attribute.String("http.response.degraded", rw.degraded))
+			}
+			if len(spanAttrs) > 0 {
+				trace.SpanFromContext(r.Context()).SetAttributes(spanAttrs...)
+			}
 			logger.Infow("http request", logx.Field("status", rw.status), logx.Field("panic", panicked), logx.Field("write_failed", rw.writeFailed))
 			if abort {
 				panic(http.ErrAbortHandler)

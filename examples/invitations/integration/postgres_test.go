@@ -119,8 +119,8 @@ func TestInvitationsDatabase(t *testing.T) {
 		bounded, finish := context.WithTimeout(ctx, 1200*time.Millisecond)
 		defer finish()
 		end, _ := bounded.Deadline()
-		created, err := inv.Create(bounded, actor, uuid.NewString(), email)
-		if err != nil || created.ID == "" || trace.commit.Sub(trace.insert) != 550*time.Millisecond || end.Sub(trace.commit) != 50*time.Millisecond {
+		created, outcome, err := inv.Create(bounded, actor, uuid.NewString(), email)
+		if err != nil || created.ID == "" || outcome != "created" || trace.commit.Sub(trace.insert) != 550*time.Millisecond || end.Sub(trace.commit) != 50*time.Millisecond {
 			t.Fatal("lost the commit or response reserve")
 		}
 		var reset bool

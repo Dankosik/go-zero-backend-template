@@ -3,6 +3,7 @@ package svc
 import (
 	"context"
 	"errors"
+	"time"
 
 	"example.com/backend/internal/platform/runtime"
 
@@ -26,12 +27,28 @@ func CheckMembership(ctx context.Context, db *pgxpool.Pool) error {
 func ReadMembership(parent context.Context, db *pgxpool.Pool, actor Actor) (Membership, error) {
 	ctx, cancel := local.OperationContext(parent, readTimeout)
 	defer cancel()
-	conn, err := (Invitations{DB: db}).acquire(ctx)
+	inv := Invitations{DB: db}
+	conn, err := inv.acquire(ctx)
 	if err != nil {
 		return Membership{}, sourceError(err)
 	}
-	defer conn.Release()
-	return scanMembership(conn.QueryRow(ctx, membershipSQL, actor.TenantID, actor.PrincipalID))
+	start := time.Now()
+	var m Membership
+	err = conn.QueryRow(ctx, membershipSQL, actor.TenantID, actor.PrincipalID).Scan(&m.Active, &m.CanInvite, &m.CanRead)
+	conn.Release()
+	if err != nil {
+		observed := err
+		if errors.Is(err, pgx.ErrNoRows) {
+			observed = ErrForbidden
+		}
+		_ = inv.classifyAndObserve(ctx, "membership", start, observed)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Membership{}, ErrForbidden
+		}
+		return Membership{}, sourceError(err)
+	}
+	inv.observe(ctx, "membership", time.Since(start), nil, "none")
+	return m, nil
 }
 
 func RecheckCreateTx(ctx context.Context, tx pgx.Tx, actor Actor) error {
