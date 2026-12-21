@@ -14,9 +14,11 @@ import (
 	"example.com/backend/examples/invitations/jobs/worker"
 	platform "example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/pgtest"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zeromicro/go-zero/core/logx/logtest"
 )
 
 type stopAfterCompletion struct{ stop context.CancelFunc }
@@ -77,13 +79,19 @@ func TestInvitationDispatch(t *testing.T) {
 		expired  = "6a73beed-d798-47d1-8105-42ed3eeae3fc"
 		rejected = "7e5cd30f-cea4-4c33-9bbc-247cd68a0522"
 	)
+	const opRef = "0123456789abcdef"
+	logs := logtest.NewCollector(t)
 	for _, id := range []string{active, revoked, expired, rejected} {
 		tx, err := app.Begin(ctx)
 		check(t, err)
 		_, err = tx.Exec(ctx, `INSERT INTO app.invitations (id, team_id, created_by, email)
 			VALUES ($1, gen_random_uuid(), gen_random_uuid(), 'guest@example.test')`, id)
 		if err == nil {
-			err = enqueue(ctx, tx, id)
+			enqueueCtx := ctx
+			if id == active {
+				enqueueCtx = local.WithOperationRef(ctx, opRef)
+			}
+			err = enqueue(enqueueCtx, tx, id)
 		}
 		if err != nil {
 			check(t, tx.Rollback(ctx))
@@ -95,6 +103,7 @@ func TestInvitationDispatch(t *testing.T) {
 		ON j.args=jsonb_build_object('invitation_id',d.invitation_id)
 		WHERE j.kind='invitation_dispatch_v1' AND j.queue='default' AND j.state='available'
 		AND d.prepared_at IS NULL AND d.cancelled_at IS NULL AND d.prepare_by > now()`)
+	assert(`SELECT metadata->>'op_ref'=$1 FROM app.river_job WHERE args->>'invitation_id'=$2`, opRef, active)
 	exec("REVOKE UPDATE (cancelled_at) ON app.invitation_dispatch FROM invitations_worker")
 	assert("SELECT NOT (" + string(verify) + ")")
 	if err := worker.Run(ctx, pool); !errors.Is(err, platform.ErrAccess) {
@@ -132,6 +141,9 @@ func TestInvitationDispatch(t *testing.T) {
 		}
 	}
 	process()
+	if !strings.Contains(logs.String(), `"op_ref":"`+opRef+`"`) || !strings.Contains(logs.String(), `"job_id":`) {
+		t.Fatalf("missing correlated op_ref or job_id in river attempt logs: %s", logs.String())
+	}
 	assert("SELECT count(*)=3 FROM app.river_job WHERE state='completed'")
 	assert(`SELECT prepared_at IS NOT NULL AND prepared_at < prepare_by AND cancelled_at IS NULL
 		FROM app.invitation_dispatch WHERE invitation_id=$1`, active)

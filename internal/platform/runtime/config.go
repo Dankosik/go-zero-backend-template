@@ -52,7 +52,7 @@ func cancelOnStop(ctx context.Context, cancel context.CancelFunc) (context.Conte
 
 func StartWorkerTrace(name string) func() {
 	trace.StartAgent(trace.Config{Name: name})
-	redactTraceErrors()
+	ConfigureTrace()
 	return trace.StopAgent
 }
 

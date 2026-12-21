@@ -2,8 +2,11 @@ package local
 
 import (
 	"context"
+	"strings"
 
 	"github.com/zeromicro/go-zero/core/logx"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type operationRefKey struct{}
@@ -65,4 +68,21 @@ func OperationFields(ref, outcome string) []logx.LogField {
 		fields = append(fields, logx.Field("op_outcome", outcome))
 	}
 	return fields
+}
+
+func Traceparent(ctx context.Context) string {
+	if !trace.SpanContextFromContext(ctx).IsValid() {
+		return ""
+	}
+	carrier := propagation.MapCarrier{}
+	propagation.TraceContext{}.Inject(ctx, carrier)
+	return carrier["traceparent"]
+}
+
+func ParseTraceparent(s string) trace.SpanContext {
+	if len(s) != 55 || !strings.HasPrefix(s, "00-") {
+		return trace.SpanContext{}
+	}
+	ctx := propagation.TraceContext{}.Extract(context.Background(), propagation.MapCarrier{"traceparent": s})
+	return trace.SpanContextFromContext(ctx)
 }

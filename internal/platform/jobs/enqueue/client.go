@@ -1,11 +1,15 @@
 package enqueue
 
 import (
+	"context"
+	"encoding/json"
 	"log/slog"
 
+	"example.com/backend/internal/platform/runtime"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
+	"github.com/riverqueue/river/rivertype"
 )
 
 const MaxAttempts = 10
@@ -23,5 +27,51 @@ func NewInserter() (*river.Client[pgx.Tx], error) {
 		Schema:      "app",
 		MaxAttempts: MaxAttempts,
 		Logger:      slog.New(slog.DiscardHandler),
+		Plugins:     []rivertype.Plugin{&traceMetadata{}},
 	})
+}
+
+type traceMetadata struct {
+	river.MiddlewareDefaults
+}
+
+func (*traceMetadata) InsertMany(ctx context.Context, manyParams []*rivertype.JobInsertParams, doInner func(context.Context) ([]*rivertype.JobInsertResult, error)) ([]*rivertype.JobInsertResult, error) {
+	tp := local.Traceparent(ctx)
+	opRef := local.OperationRef(ctx)
+	if tp != "" || opRef != "" {
+		for _, params := range manyParams {
+			params.Metadata = mergeMetadata(params.Metadata, tp, opRef)
+		}
+	}
+	return doInner(ctx)
+}
+
+func mergeMetadata(raw []byte, traceparent, opRef string) []byte {
+	var data map[string]any
+	if len(raw) == 0 {
+		data = make(map[string]any, 2)
+	} else if err := json.Unmarshal(raw, &data); err != nil || data == nil {
+		return raw
+	}
+	changed := false
+	if traceparent != "" {
+		if _, exists := data["traceparent"]; !exists {
+			data["traceparent"] = traceparent
+			changed = true
+		}
+	}
+	if opRef != "" {
+		if _, exists := data["op_ref"]; !exists {
+			data["op_ref"] = opRef
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	encoded, err := json.Marshal(data)
+	if err != nil {
+		return raw
+	}
+	return encoded
 }
