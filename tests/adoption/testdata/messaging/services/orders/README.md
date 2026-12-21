@@ -13,7 +13,7 @@ go test -count=1 -tags messaging -run '^TestOrders(CatalogDeadline|Replay)$' ./t
 
 ## Save a draft
 
-With the fixture running on the addresses in [orders.yaml](etc/orders.yaml) and [catalog.yaml](../catalog/etc/catalog.yaml), send one scoped, quoted UUID. Keep it across retries.
+Set `Peers.Catalog.Target` in [orders.yaml](etc/orders.yaml) to the listener in [catalog.yaml](../catalog/etc/catalog.yaml). With the fixture running, send one scoped, quoted UUID. Keep it across retries.
 
 ```sh
 buyer=fixture-buyer

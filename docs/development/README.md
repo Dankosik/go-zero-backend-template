@@ -169,6 +169,8 @@ curl -i -H 'Content-Type: application/json' --data '{"value":1,"value":2}' http:
 
 ## Add a unary operation
 
+In a single process, pass a Go lookup function directly to the [operation](../../services/quotes/internal/logic/quotelogic.go). For a separate service, give the caller a typed field under `Peers`. In [Quotes](../../services/quotes/etc/quotes.yaml), `Peers.Rates.Target` matches the [Rates listener](../../services/rates/etc/rates.yaml) and `Peers.Rates.TimeoutMillis` limits each call. The [service context](../../services/quotes/internal/svc/servicecontext.go) owns the connection and shares its typed client across requests. The free path makes no RPC. A paid quote still needs Rates when the amount is zero.
+
 Edit [rates.proto](../../api/proto/rates/v1/rates.proto). Run `just generate`, inspect the generated dispatch and implement the requested method. Follow [GetRate](../../services/rates/internal/logic/getratelogic.go) for input validation and explicit output. Update the [caller](../../services/quotes/internal/clients/rates.go) with the request context and response checks. Keep methods required by older callers. Run `just schema` and `just foundation`. After committing, compare to a prior revision with `just contracts "$BASE_SHA"`. For releases also exercise real mixed-version calls.
 
 ## Add storage or messaging

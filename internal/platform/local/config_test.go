@@ -9,11 +9,11 @@ import (
 
 type ownerConfig struct {
 	Config
-	Peer    Peer
+	Peers   struct{ Rates Peer }
 	Display struct{ Prefix string }
 }
 
-func (c ownerConfig) Validate() error { return c.Peer.Validate(c.Config) }
+func (c ownerConfig) Validate() error { return c.Peers.Rates.Validate(c.Config) }
 
 func TestServerConfig(t *testing.T) {
 	const valid = `Profile: local
@@ -21,9 +21,10 @@ ListenOn: 127.0.0.1:8080
 TimeoutMillis: 1000
 MaxConcurrent: 32
 MaxBytes: 512
-Peer:
-  Target: 127.0.0.1:8081
-  TimeoutMillis: 500
+Peers:
+  Rates:
+    Target: 127.0.0.1:8081
+    TimeoutMillis: 500
 Display:
   Prefix: public
 `
@@ -43,8 +44,10 @@ Display:
 		{"duplicate case", valid + "maxbytes: 256\n", false},
 		{"nested duplicate", valid + "  Prefix: private\n", false},
 		{"nested case", valid + "  prefix: private\n", false},
-		{"ambiguous peer", strings.Replace(valid, "  Target:", "  target: 127.0.0.1:8083\n  Target:", 1), false},
-		{"ambiguous timeout", strings.Replace(valid, "  TimeoutMillis:", "  timeoutmillis: 400\n  TimeoutMillis:", 1), false},
+		{"lowercase peer", strings.Replace(valid, "Rates:", "rates:", 1), true},
+		{"ambiguous peer", strings.Replace(valid, "  Rates:", "  rates: {Target: 127.0.0.1:8083, TimeoutMillis: 400}\n  Rates:", 1), false},
+		{"ambiguous target", strings.Replace(valid, "    Target:", "    target: 127.0.0.1:8083\n    Target:", 1), false},
+		{"ambiguous timeout", strings.Replace(valid, "    TimeoutMillis:", "    timeoutmillis: 400\n    TimeoutMillis:", 1), false},
 		{"merged ambiguity", valid + "  <<: {prefix: private}\n", false},
 		{"second", valid + "---\nMaxBytes: 256\n", false},
 		{"self", strings.Replace(valid, "8081", "8080", 1), false},
@@ -55,7 +58,8 @@ Display:
 		}
 		var c ownerConfig
 		err := Load(file, &c)
-		if (err == nil) != tc.accept || err == nil && (c.MaxBytes != 512 || c.Display.Prefix != "public") {
+		want := Peer{Target: "127.0.0.1:8081", TimeoutMillis: 500}
+		if (err == nil) != tc.accept || err == nil && (c.MaxBytes != 512 || c.Display.Prefix != "public" || c.Peers.Rates != want) {
 			t.Errorf("%s: config=%+v err=%v", tc.name, c, err)
 		}
 	}
