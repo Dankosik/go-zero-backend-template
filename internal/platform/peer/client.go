@@ -73,11 +73,12 @@ func WithReserve(ctx context.Context, reserve time.Duration) (context.Context, c
 
 func callBudget(timeout time.Duration) grpc.UnaryClientInterceptor {
 	return func(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-		deadline := time.Now().Add(timeout)
-		if parent, ok := ctx.Deadline(); ok && ctx.Value(reserveKey{}) == nil && parent.Add(-local.CallerReserve).Before(deadline) {
-			deadline = parent.Add(-local.CallerReserve)
+		var cancel context.CancelFunc
+		if ctx.Value(reserveKey{}) != nil {
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+		} else {
+			ctx, cancel = local.OperationContext(ctx, timeout)
 		}
-		ctx, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()
 		if ctx.Err() != nil {
 			return status.FromContextError(ctx.Err()).Err()
