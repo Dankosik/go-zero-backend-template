@@ -237,6 +237,9 @@ func TestBookingAuthorization(t *testing.T) {
 		o := newOffice(t)
 		location := o.reserve(t)
 		o.read(t, "manager", location, 200)
+		if w := o.read(t, "manager", operation, 200); w.Body.String() != `{"count":0}` {
+			t.Fatal("managing a room added another employee's reservation to the count")
+		}
 		_, err := o.owner.Exec(t.Context(), `UPDATE office_staff SET manages = '{}', rooms = '{R1,R2}'
 			WHERE customer_id = (SELECT account_id FROM customers WHERE subject = 'manager')`)
 		check(t, err)

@@ -25,7 +25,8 @@ in each office. Room names are exact strings local to that office.
 * On either server, `GET /v1/reservations/:id` returns the ID and room to
   the owner with room access or a colleague who manages that room in
   `manages`. A hidden or absent reservation returns `404`. The count at
-  `GET /v1/reservations/count` includes only the caller's visible reservations.
+  `GET /v1/reservations/count` includes only the caller's own visible reservations.
+  Managing a room lets a colleague read its bookings without adding them to their count.
 
 [The write](internal/handler/reservations.go) checks the employee before
 reading the key or body. Under Read Committed it locks that employee's row
