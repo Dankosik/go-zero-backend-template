@@ -137,16 +137,17 @@ read, verify = evidence["read"], evidence["verify_smoke"]
 local = Path(sys.argv[1])
 targets = {row["id"]: row for row in read(local / "plan.json")["targets"]}
 refs = read(local / "refs.json")
+smokes = {key: read(local / "images" / key / "runtime.json") for key in targets}
 for key, target in targets.items():
-    record = read(local / "images" / key / "runtime.json")
+    record = smokes[key]
     if record["id"] != key or record["ref"] != refs[key]:
         raise ValueError("wrong runtime image")
-    verify(target, targets, record)
+    verify(target, targets, smokes)
     if target.get("mode") == "durable":
         for invalid in [dict(role="app"), dict(checks=[]),
                         dict(checks=["ticks" if check == "durable-effect" else check for check in record["checks"]])]:
             try:
-                verify(target, targets, record | invalid)
+                verify(target, targets, smokes | {key: record | invalid})
             except ValueError:
                 continue
             raise ValueError("incomplete durable smoke evidence was accepted")

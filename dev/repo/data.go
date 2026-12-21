@@ -1,16 +1,12 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
-	"io"
 	"os"
 	"slices"
 	"strings"
 
 	"example.com/backend/dev/internal/profile"
-
-	"gopkg.in/yaml.v2"
 )
 
 type dataSources uint16
@@ -51,7 +47,7 @@ func (inv *inventory) checkData(files map[string]bool) error {
 		migrations[parts[1]] = true
 	}
 	rpc := make(map[string]string)
-	peers := make(map[int]string)
+	peers := make(map[int]map[string]string)
 	for i, t := range inv.Targets {
 		config, err := readConfig(t.config())
 		if err != nil {
@@ -69,13 +65,15 @@ func (inv *inventory) checkData(files map[string]bool) error {
 				rpc[addr] = t.ID
 			}
 		}
-		if value, ok := config["Peer"]; ok {
-			peer, _ := value.(map[any]any)
-			addr, _ := peer["Target"].(string)
-			if t.Kind != "api" || addr == "" {
-				return fmt.Errorf("%s: expected an API with Peer.Target", t.config())
+		targets, err := profile.PeerTargets(config)
+		if err != nil {
+			return fmt.Errorf("%s: %w", t.config(), err)
+		}
+		if len(targets) > 0 {
+			if t.Kind != "api" {
+				return fmt.Errorf("%s: only APIs can configure Peers", t.config())
 			}
-			peers[i] = addr
+			peers[i] = targets
 		}
 		configured, err := t.configuredData(config)
 		if err != nil {
@@ -109,11 +107,15 @@ func (inv *inventory) checkData(files map[string]bool) error {
 		t.JetStream = configured&jetstream != 0
 		inv.Targets[i] = t
 	}
-	for i, addr := range peers {
-		if rpc[addr] == "" {
-			return fmt.Errorf("%s: missing RPC peer at %q", inv.Targets[i].ID, addr)
+	for i, targets := range peers {
+		t := &inv.Targets[i]
+		for id, addr := range targets {
+			if rpc[addr] != id {
+				return fmt.Errorf("%s: missing RPC peer %s at %q", t.ID, id, addr)
+			}
+			t.Peers = append(t.Peers, id)
 		}
-		inv.Targets[i].Peers = []string{rpc[addr]}
+		slices.Sort(t.Peers)
 	}
 	return nil
 }
@@ -123,11 +125,9 @@ func readConfig(file string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.SetStrict(true)
-	var config map[string]any
-	if err := dec.Decode(&config); err != nil || config == nil || dec.Decode(new(any)) != io.EOF {
-		return nil, fmt.Errorf("%s: expected one YAML mapping with unique keys", file)
+	config, err := profile.DecodeConfig(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", file, err)
 	}
 	return config, nil
 }

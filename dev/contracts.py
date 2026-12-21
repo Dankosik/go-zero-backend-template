@@ -7,6 +7,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import verify
+
 
 FIXTURE_API = "tests/adoption/testdata/messaging/api/"
 BUF_POLICY = """version: v2
@@ -65,12 +68,7 @@ def check_targets(plan, old, new):
     require(after and len(targets) == len(plan["targets"]) and targets.keys() == after,
             "Plan and committed commands differ")
     for name, target in targets.items():
-        peers = target["peers"]
-        require(not peers or target["kind"] == "api" and len(peers) == 1,
-                f"{name}: expected at most one RPC peer of an API")
-        for peer in peers:
-            require(peer in targets and targets[peer]["kind"] == "rpc",
-                    f"{name}: missing RPC provider {peer}")
+        require(verify.valid_peers(target, targets), f"{name}: invalid peers or missing RPC provider")
     return dict(added=sorted(after - before), removed=sorted(before - after))
 
 
@@ -192,7 +190,7 @@ def main(folder):
     receipt = folder / "compatibility.json"
     require(folder.is_absolute() and not receipt.exists(), "Use a fresh absolute evidence directory")
     inputs = json.loads((folder / "inputs.json").read_bytes())
-    plan = json.loads((folder / "plan.json").read_bytes())
+    plan = json.loads((folder / "plan.json").read_bytes(), object_pairs_hook=verify.unique)
     report = {key: inputs[key] for key in ("tested", "tree", "base")}
     base, tested = inputs["base"], inputs["tested"]
     require(base != tested and

@@ -25,7 +25,7 @@
 | `go` | Go files, module manifests, Go lint config, service test requirements | Build, command inventory, import boundaries, lint under affected tags and race tests of affected packages and reverse importers. Go deletions select full race tests. Committed module changes also run the lockfile audit. |
 | `contracts` | API and binding sources including the Messaging example, service commands, Buf configuration, binding tools and compatibility checks | Schema lint and binding freshness. Committed changes also compare contract history and the discovered command inventory. |
 | `migrations` | Migration SQL, PostgreSQL service metadata and migration tooling | SQL prefix and migration safety checks |
-| `process_contracts` | Service code, contracts, HTTP and peer platform packages, process tests and their policy | Instrumented process tests with [required case names](../../dev/policy/contract-tests.txt) |
+| `process_contracts` | Service code, contracts, HTTP and peer platform packages, the two-client adoption example, process tests and their policy | Instrumented process tests with [required case names](../../dev/policy/contract-tests.txt) |
 | `docker` | Build and image inputs, Compose, service configuration and smoke probes | Runtime checks for the selected command group |
 
 For a clean local comparison, inspect `python3 -IB dev/pr_gate.py plan BASE_SHA` and run `just verify-change BASE_SHA`. Use `just pr-fast` during editing. It defaults to `origin/main` and includes untracked files. Commit the changes to check their Git history.

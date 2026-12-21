@@ -6,12 +6,14 @@ import (
 	"sync"
 	"time"
 
-	"example.com/backend/internal/platform/local"
+	"example.com/backend/internal/platform/peer"
 	"example.com/backend/tests/adoption/testdata/messaging/internal/gen/catalogv1"
 	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/pressure"
 	"example.com/backend/tests/adoption/testdata/messaging/services/orders/internal/repository"
 
 	"github.com/jackc/pgx/v5"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var (
@@ -52,20 +54,16 @@ func (d *Drafts) Create(ctx context.Context, req repository.Request) (repository
 }
 
 func (d *Drafts) offer(ctx context.Context, intent repository.Intent) error {
-	if err := ctx.Err(); err != nil {
+	stage, cancel := peer.WithReserve(ctx, 900*time.Millisecond)
+	defer cancel()
+	if err := stage.Err(); err != nil {
 		return err
 	}
-	if end, ok := ctx.Deadline(); ok {
-		const completionReserve = 900 * time.Millisecond
-		if time.Until(end) <= completionReserve {
+	reply, err := d.Catalog.GetOffer(stage, &catalogv1.GetOfferRequest{ProductId: intent.ProductID})
+	if err != nil {
+		if status.Code(err) == codes.DeadlineExceeded {
 			return context.DeadlineExceeded
 		}
-		bound, cancel := context.WithDeadline(ctx, end.Add(-(completionReserve - local.CallerReserve)))
-		defer cancel()
-		ctx = bound
-	}
-	reply, err := d.Catalog.GetOffer(ctx, &catalogv1.GetOfferRequest{ProductId: intent.ProductID})
-	if err != nil {
 		return repository.ErrUnavailable
 	}
 	if reply.GetProductId() != intent.ProductID || reply.AmountMinor == nil || reply.GetAmountMinor() < 0 ||

@@ -24,7 +24,14 @@ func TestTLSRequiresTrustBeforeStartup(t *testing.T) {
 		if err := mtls.WriteServer(expired, "server.test", time.Now().Add(offset), "quotes.test"); err != nil {
 			t.Fatal(err)
 		}
-		trust := TLS{CAFile: expired + "/ca.pem", CertFile: expired + "/server.pem", KeyFile: expired + "/server.key"}
+		trust := TLS{CAFile: expired + "/ca.pem", CertFile: dir + "/quotes.test.pem", KeyFile: dir + "/quotes.test.key"}
+		if conn, err := ConnectTLS(c, p, trust, "server.test"); err == nil || conn != nil {
+			if conn != nil {
+				conn.Close()
+			}
+			t.Errorf("accepted client with only a CA offset by %v", offset)
+		}
+		trust = TLS{CAFile: dir + "/ca.pem", CertFile: expired + "/server.pem", KeyFile: expired + "/server.key"}
 		if server, err := NewTLSServer("rates", c, trust, "quotes.test", func(*grpc.Server) {}); err == nil || server != nil {
 			t.Errorf("accepted server offset %v", offset)
 		}
@@ -66,6 +73,7 @@ func TestTLSRequiresTrustBeforeStartup(t *testing.T) {
 			{"wildcard", func(_ *TLS, name *string) { *name = "*.test" }},
 			{"missingCA", func(f *TLS, _ *string) { f.CAFile = filepath.Join(dir, "missing") }},
 			{"invalidCA", func(f *TLS, _ *string) { f.CAFile = f.KeyFile }},
+			{"leafAsCA", func(f *TLS, _ *string) { f.CAFile = f.CertFile }},
 			{"missingKey", func(f *TLS, _ *string) { f.KeyFile = "" }},
 			{"mismatch", func(f *TLS, _ *string) { f.CertFile = f.CAFile }},
 			{"missingSAN", func(f *TLS, _ *string) { *f = files("legacy") }},

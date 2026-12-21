@@ -225,6 +225,7 @@ def classify_changes(entries):
                         "internal/platform/web/",
                         "internal/platform/peer/",
                         "internal/platform/local/",
+                        "tests/adoption/testdata/messaging/clients/",
                         "tests/contract/",
                     )
                 )
@@ -579,8 +580,7 @@ def run_migrations(plan):
 def run_process_contracts(scratch):
     ENV["REPO_SCRATCH"] = str(scratch)
     root = verify.output("go", "list", "-m")
-    expected = verify.contract_tests(root)
-    verify.suite("contract", ["-tags", "foundation", "./tests/contract"], expected)
+    verify.suite("contract", *verify.contract_suite(root))
 
 
 def select_runtime_images(targets, requested):

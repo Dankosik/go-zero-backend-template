@@ -21,14 +21,16 @@ import (
 )
 
 type Post struct {
-	Body   string
-	Media  string
-	Status int
-	Want   string
+	Path         string
+	Body         string
+	Media        string
+	Status       int
+	Want         string
+	WaitForPeers string
 }
 
-func call(ctx context.Context, path string, post Post) HTTPResult {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+os.Getenv("SMOKE_ADDR")+path, strings.NewReader(post.Body))
+func call(ctx context.Context, post Post) HTTPResult {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+os.Getenv("SMOKE_ADDR")+post.Path, strings.NewReader(post.Body))
 	if err != nil {
 		return HTTPResult{Err: err}
 	}
@@ -79,11 +81,17 @@ func readiness(t *testing.T, status int) {
 }
 
 type Hold struct {
+	armed   chan struct{}
 	entered chan struct{}
 	release chan struct{}
 }
 
 func (h *Hold) Wait(ctx context.Context) error {
+	select {
+	case <-h.armed:
+	default:
+		return ctx.Err()
+	}
 	select {
 	case h.entered <- struct{}{}:
 	case <-ctx.Done():
@@ -97,46 +105,91 @@ func (h *Hold) Wait(ctx context.Context) error {
 	}
 }
 
-type Register func(*grpc.Server, *Hold)
+type Dependency struct {
+	Ready    int
+	Outage   []Post
+	Register func(*grpc.Server, *Hold)
+}
 
-func HTTP(t *testing.T, path string, healthy, outage []Post, register Register) {
+func PeerAddresses(t *testing.T) map[string]string {
 	t.Helper()
+	var peers map[string]string
+	if json.Unmarshal([]byte(os.Getenv("SMOKE_PEERS")), &peers) != nil || peers == nil {
+		t.Fatal("expected a map of smoke peer addresses")
+	}
+	return peers
+}
+
+func HTTP(t *testing.T, healthy []Post, deps map[string]Dependency) {
+	t.Helper()
+	peers := PeerAddresses(t)
+	if len(deps) != len(peers) || len(healthy) == 0 {
+		t.Fatal("expected healthy operations and one policy per planned peer")
+	}
+	for id := range deps {
+		if peers[id] == "" {
+			t.Fatalf("missing address for %s", id)
+		}
+	}
 	mode := os.Getenv("SMOKE_MODE")
 	switch mode {
 	case "healthy":
 		readiness(t, 200)
+		waitForPeers(t, healthy[0])
 	case "outage":
-		readiness(t, http.StatusServiceUnavailable)
-		healthy = outage
-	case "drain":
-		if len(healthy) == 0 {
-			t.Fatal("no operation to drain")
+		dep := deps[os.Getenv("SMOKE_OUTAGE")]
+		if len(dep.Outage) == 0 || dep.Ready != 200 && dep.Ready != 503 {
+			t.Fatal("expected a known outage, readiness status and operations")
 		}
-		drain(t, path, healthy[0], register)
+		readiness(t, dep.Ready)
+		healthy = dep.Outage
+	case "drain":
+		drain(t, healthy[0], peers, deps)
 		return
 	default:
 		t.Fatal("expected healthy, outage or drain")
 	}
-	if len(healthy) == 0 {
-		t.Fatal("no operations to check")
-	}
 	for _, post := range healthy {
-		call(t.Context(), path, post).check(t, post.Status, post.Want)
+		call(t.Context(), post).check(t, post.Status, post.Want)
 	}
 }
 
-func drain(t *testing.T, path string, post Post, register Register) {
-	h := &Hold{entered: make(chan struct{}), release: make(chan struct{})}
-	if peer := os.Getenv("SMOKE_PEER"); peer != "" {
+func waitForPeers(t *testing.T, post Post) {
+	if post.WaitForPeers == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for {
+		r := call(ctx, post)
+		if r.Status != 503 {
+			r.check(t, 200, post.Want)
+			return
+		}
+		r.check(t, 503, post.WaitForPeers)
+		select {
+		case <-ctx.Done():
+			t.Fatal("peers did not recover")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func drain(t *testing.T, post Post, peers map[string]string, deps map[string]Dependency) {
+	armed, release := make(chan struct{}), make(chan struct{})
+	holds := make(map[string]*Hold, len(peers))
+	for id, peer := range peers {
+		if deps[id].Register == nil {
+			t.Fatalf("missing controlled service for %s", id)
+		}
 		listener, err := net.Listen("tcp", peer)
 		if err != nil {
 			t.Fatal(err)
 		}
 		server := grpc.NewServer()
 		healthpb.RegisterHealthServer(server, health.NewServer())
-		if register != nil {
-			register(server, h)
-		}
+		holds[id] = &Hold{armed: armed, entered: make(chan struct{}), release: release}
+		deps[id].Register(server, holds[id])
 		stopped := make(chan error, 1)
 		go func() { stopped <- server.Serve(listener) }()
 		t.Cleanup(func() {
@@ -152,27 +205,38 @@ func drain(t *testing.T, path string, post Post, register Register) {
 		})
 	}
 	readiness(t, 200)
+	waitForPeers(t, post)
+	close(armed)
 	result := make(chan HTTPResult, 1)
-	if register != nil {
+	if len(holds) != 0 {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-		defer cancel()
-		go func() { result <- call(t.Context(), path, post) }()
-		select {
-		case <-h.entered:
-		case <-result:
-			t.Fatal("operation completed before reaching controlled peer")
-		case <-ctx.Done():
-			t.Fatal("controlled RPC did not start")
+		go func() {
+			defer close(result)
+			result <- call(ctx, post)
+		}()
+		defer func() {
+			cancel()
+			for range result {
+			}
+		}()
+		for id, h := range holds {
+			select {
+			case <-h.entered:
+			case <-result:
+				t.Fatalf("operation completed before reaching %s", id)
+			case <-ctx.Done():
+				t.Fatalf("controlled RPC to %s did not start", id)
+			}
 		}
 	}
 	fmt.Println("SMOKE_TERM")
 	readiness(t, 503)
-	call(t.Context(), path, post).check(t, 503, "unavailable")
+	call(t.Context(), post).check(t, 503, "unavailable")
 	fmt.Println("SMOKE_WAIT_CLOSED")
 	WaitClosed(t, os.Getenv("SMOKE_ADDR"), 2*time.Second)
-	if register != nil {
+	if len(holds) != 0 {
 		fmt.Println("SMOKE_FINISH_REQUEST")
-		close(h.release)
+		close(release)
 		(<-result).check(t, post.Status, post.Want)
 	}
 }

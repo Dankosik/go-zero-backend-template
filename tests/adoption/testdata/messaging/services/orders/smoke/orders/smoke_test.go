@@ -65,9 +65,14 @@ func TestSmoke(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	mode := os.Getenv("SMOKE_MODE")
+	peers := probe.PeerAddresses(t)
+	const id = "catalog/catalog"
+	if len(peers) != 1 || peers[id] == "" || mode == "outage" && os.Getenv("SMOKE_OUTAGE") != id {
+		t.Fatal("expected Catalog as the only dependency")
+	}
 	peer := catalog{entered: make(chan struct{}), release: make(chan struct{})}
 	if mode == "drain" {
-		listener, err := net.Listen("tcp", os.Getenv("SMOKE_PEER"))
+		listener, err := net.Listen("tcp", peers[id])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -79,6 +84,9 @@ func TestSmoke(t *testing.T) {
 	addr := os.Getenv("SMOKE_ADDR")
 	if r := probe.WaitReady(ctx, "http://"+addr, 200, 65536); r.Err != nil || r.Status != 200 {
 		t.Fatal("draft API not ready")
+	}
+	if r := probe.Get(ctx, "http://"+addr+"/livez", 65536); r.Err != nil || r.Status != 200 {
+		t.Fatal("draft API not live")
 	}
 	const known = "00000000-0000-4000-8000-000000000002"
 	switch mode {

@@ -25,6 +25,7 @@ import (
 type controlledPeer struct {
 	ratesv1.UnimplementedRatesServiceServer
 	calls   atomic.Int32
+	checks  atomic.Int32
 	entered chan context.Context
 	release chan struct{}
 	reply   *ratesv1.GetRateResponse
@@ -53,7 +54,7 @@ type pendingQuote struct {
 	result <-chan response
 }
 
-func beginQuote(t *testing.T, quotes string) pendingQuote {
+func startControlledPeer(t *testing.T, quotes string) (*process, string, *controlledPeer) {
 	t.Helper()
 	peer := &controlledPeer{
 		entered: make(chan context.Context, 1),
@@ -61,7 +62,12 @@ func beginQuote(t *testing.T, quotes string) pendingQuote {
 		reply:   &ratesv1.GetRateResponse{Tier: new("priority"), RateBps: new(int64(250))},
 	}
 	listener := listen(t)
-	server := grpc.NewServer()
+	server := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		if _, ok := req.(*healthpb.HealthCheckRequest); ok {
+			peer.checks.Add(1)
+		}
+		return next(ctx, req)
+	}))
 	healthpb.RegisterHealthServer(server, health.NewServer())
 	ratesv1.RegisterRatesServiceServer(server, peer)
 	go server.Serve(listener)
@@ -75,6 +81,12 @@ func beginQuote(t *testing.T, quotes string) pendingQuote {
 	addr := address(t)
 	api := start(t, quotes, addr, listener.Addr().String())
 	awaitReady(t, addr, 200)
+	return api, addr, peer
+}
+
+func beginQuote(t *testing.T, quotes string) pendingQuote {
+	t.Helper()
+	api, addr, peer := startControlledPeer(t, quotes)
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	req := quote(t, addr, paid).WithContext(ctx)
@@ -101,6 +113,21 @@ func beginQuote(t *testing.T, quotes string) pendingQuote {
 }
 
 func checkPeer(t *testing.T, quotes string) {
+	t.Run("freeAndZeroPaid", func(t *testing.T) {
+		t.Parallel()
+		_, addr, peer := startControlledPeer(t, quotes)
+		close(peer.release)
+		checks := peer.checks.Load()
+		if checks == 0 {
+			t.Fatal("readiness did not check Rates")
+		}
+		send(quote(t, addr, free)).check(t, 200, freeReply)
+		if peer.calls.Load() != 0 || peer.checks.Load() != checks {
+			t.Fatal("free quote contacted Rates")
+		}
+		send(quote(t, addr, `{"source":"remote","tier":"priority","amount_cents":0}`)).
+			check(t, 200, `{"source":"remote","tier":"priority","amount_cents":0,"rate_bps":250,"fee_cents":0}`)
+	})
 	t.Run("unavailable", func(t *testing.T) {
 		t.Parallel()
 		q := beginQuote(t, quotes)
