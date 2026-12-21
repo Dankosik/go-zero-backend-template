@@ -27,16 +27,31 @@ type config struct {
 
 func main() {
 	if err := start(); err != nil {
-		reason := "postgres_unavailable"
-		for _, known := range []error{postgres.ErrConfig, postgres.ErrTarget, web.ErrTrust, web.ErrListen, web.ErrServe, context.Canceled, context.DeadlineExceeded} {
-			if errors.Is(err, known) {
-				reason = known.Error()
-				break
-			}
-		}
-		fmt.Fprintf(os.Stderr, "invitations phase=startup outcome=failed cause=%s\n", reason)
+		phase, cause := failure(err)
+		fmt.Fprintf(os.Stderr, "invitations phase=%s outcome=failed cause=%s\n", phase, cause)
 		os.Exit(1)
 	}
+}
+
+func failure(err error) (phase, cause string) {
+	switch {
+	case errors.Is(err, web.ErrServe):
+		return "serve", "serve_failed"
+	case errors.Is(err, context.Canceled):
+		return "startup", "startup_canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "startup", "startup_timeout"
+	case errors.Is(err, svc.ErrDependencyTimeout):
+		return "startup", "postgres_timeout"
+	case errors.Is(err, svc.ErrDependencyUnavailable):
+		return "startup", "postgres_unavailable"
+	}
+	for _, known := range []error{app.ErrConfig, postgres.ErrConfig, postgres.ErrTarget, web.ErrTrust, web.ErrListen} {
+		if errors.Is(err, known) {
+			return "startup", known.Error()
+		}
+	}
+	return "lifecycle", "unexpected_error"
 }
 
 func start() error {
@@ -47,9 +62,9 @@ func start() error {
 	file := flags.String("f", "", "service configuration")
 	var c config
 	if flags.Parse(os.Args[1:]) != nil || flags.NArg() != 0 || local.Load(*file, &c) != nil {
-		return postgres.ErrConfig
+		return app.ErrConfig
 	}
-	return app.Run(startup, c.Config, fixtureVerifier(c.TokenFile), svc.ServiceContext{Auth: requireActor, Authorize: authorize})
+	return app.Run(startup, c.Config, fixtureVerifier(c.TokenFile), app.Access{Auth: requireActor, Authorize: authorize})
 }
 
 type accessKey struct{}

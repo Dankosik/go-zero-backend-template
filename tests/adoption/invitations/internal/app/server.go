@@ -13,6 +13,7 @@ import (
 	"example.com/backend/tests/adoption/invitations/internal/svc"
 
 	"github.com/zeromicro/go-zero/core/proc"
+	"github.com/zeromicro/go-zero/rest"
 )
 
 type Config struct {
@@ -20,6 +21,8 @@ type Config struct {
 	TLS      web.TLS
 	Postgres postgres.Config
 }
+
+var ErrConfig = errors.New("configuration_invalid")
 
 func (c Config) Validate() error {
 	if err := web.ValidateHTTPS(c.Server); err != nil {
@@ -31,8 +34,16 @@ func (c Config) Validate() error {
 	return nil
 }
 
-func Run(startup context.Context, c Config, verifier web.Verifier, service svc.ServiceContext) error {
-	if service.Auth == nil || service.Authorize == nil {
+type Access struct {
+	Auth      rest.Middleware
+	Authorize func(context.Context, svc.Action) (svc.Actor, error)
+}
+
+func Run(startup context.Context, c Config, verifier web.Verifier, access Access) error {
+	if err := c.Validate(); err != nil {
+		return fmt.Errorf("%w: %w", ErrConfig, err)
+	}
+	if access.Auth == nil || access.Authorize == nil {
 		return web.ErrTrust
 	}
 	proc.AddWrapUpListener(func() { fmt.Fprintln(os.Stderr, "invitations phase=stopping") })
@@ -57,10 +68,13 @@ func Run(startup context.Context, c Config, verifier web.Verifier, service svc.S
 	if err != nil {
 		return err
 	}
-	service.MaxBytes = c.MaxBytes
-	service.Create = invitations.Create
-	service.Get = invitations.Get
-	handler.RegisterHandlers(server.Routes, &service)
+	handler.RegisterHandlers(server.Routes, &svc.ServiceContext{
+		MaxBytes:  c.MaxBytes,
+		Auth:      access.Auth,
+		Authorize: access.Authorize,
+		Create:    invitations.Create,
+		Get:       invitations.Get,
+	})
 	if err := server.Serve(startup); err != nil {
 		return err
 	}
