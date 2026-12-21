@@ -51,8 +51,9 @@ func TestClientReservesTimeForCaller(t *testing.T) {
 				t.Errorf("parent %s: budget %s, error %v, parent error %v", tc.parent, budget, err, parent.Err())
 			}
 			var event struct {
-				Content, Peer, Method, Outcome string
-				Code                           string `json:"grpc_code"`
+				Content, Peer, Outcome string
+				RPCMethod              string `json:"rpc_method"`
+				Code                   string `json:"grpc_code"`
 			}
 			if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
 				t.Fatalf("missing client log: %v (%s)", err, logs.String())
@@ -61,7 +62,7 @@ func TestClientReservesTimeForCaller(t *testing.T) {
 			if tc.want == 0 {
 				wantOutcome = "budget_exhausted"
 			}
-			if event.Content != "rpc client" || event.Peer != "rates" || event.Outcome != wantOutcome || event.Code != codes.DeadlineExceeded.String() {
+			if event.Content != "rpc client" || event.Peer != "rates" || event.RPCMethod != "/rates.v1.RatesService/GetRate" || event.Outcome != wantOutcome || event.Code != codes.DeadlineExceeded.String() {
 				t.Errorf("parent %s: got log %+v, want outcome %s", tc.parent, event, wantOutcome)
 			}
 			cancel()

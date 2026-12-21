@@ -116,7 +116,7 @@ func sanitizeField(f logx.LogField) (logx.LogField, bool) {
 			return f, true
 		}
 		return logx.LogField{}, false
-	case "method":
+	case "method", "rpc_method":
 		if s, ok := f.Value.(string); ok && safePathValue(s, false) {
 			return f, true
 		}

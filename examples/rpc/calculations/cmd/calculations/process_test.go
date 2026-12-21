@@ -462,6 +462,8 @@ func TestCalculations(t *testing.T) {
 			`"content":"rpc client"`,
 			`"peer":"rates"`,
 			`"peer":"catalog"`,
+			`"rpc_method":"/rates.v1.RatesService/GetRate"`,
+			`"rpc_method":"/catalog.v1.CatalogService/GetOffer"`,
 			`"degraded":"catalog_missing"`,
 		} {
 			if !strings.Contains(output, want) {

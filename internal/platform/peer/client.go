@@ -140,7 +140,7 @@ func observeClientCall(ctx context.Context, peerName, svcName, methodName, metho
 	}
 	logx.WithContext(ctx).WithDuration(elapsed).Infow("rpc client",
 		logx.Field("peer", peerName),
-		logx.Field("method", method),
+		logx.Field("rpc_method", method),
 		logx.Field("grpc_code", code.String()),
 		logx.Field("outcome", outcome),
 	)
