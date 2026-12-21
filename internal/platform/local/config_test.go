@@ -88,6 +88,15 @@ func TestLoadNestedSettings(t *testing.T) {
 }
 
 func TestLoadRequiresYAML(t *testing.T) {
+	for _, input := range []string{"null\n", "~\n"} {
+		file := filepath.Join(t.TempDir(), "service.yaml")
+		if err := os.WriteFile(file, []byte(input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadYAML(file, &struct{}{}); err == nil {
+			t.Error("accepted a null document")
+		}
+	}
 	for _, ext := range []string{".json", ".json5", ".toml", ""} {
 		file := filepath.Join(t.TempDir(), "service"+ext)
 		data := `{"Limit": 10}`

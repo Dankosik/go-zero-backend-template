@@ -69,9 +69,13 @@ func TestOrdersShutdown(t *testing.T) {
 			release()
 			gate.Wait(t)
 			var saved string
-			check(t, db.QueryRow(t.Context(), "SELECT response::text FROM app.draft_request WHERE idempotency_key=$1", id).Scan(&saved))
+			readCommit := func() {
+				t.Helper()
+				check(t, db.QueryRow(t.Context(), "SELECT response::text FROM app.draft_request WHERE idempotency_key=$1", id).Scan(&saved))
+			}
 			var got reply
 			if signal == syscall.SIGKILL {
+				readCommit()
 				api.kill(t)
 				gate.Drop()
 				if lost := <-result; lost.err == nil || lost.status != 0 {
@@ -104,6 +108,7 @@ func TestOrdersShutdown(t *testing.T) {
 					}
 				}
 				request(t.Context(), addr, rejected, draftBody).expect(t, 503, "unavailable")
+				readCommit()
 				probe.WaitClosed(t, addr, 1500*time.Millisecond)
 				assertSQL(t, db, connected)
 				gate.Release()

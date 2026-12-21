@@ -23,6 +23,7 @@ import (
 	"example.com/backend/internal/platform/testkit/mtls"
 	"example.com/backend/internal/platform/web"
 
+	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -30,6 +31,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	grpcpeer "google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
@@ -53,8 +55,19 @@ func (c pausableClient) Read(dst []byte) (int, error) {
 	return n, err
 }
 
-func (s *countedRates) GetRate(_ context.Context, req *ratesv1.GetRateRequest) (*ratesv1.GetRateResponse, error) {
-	s.calls.Add(1)
+func (s *countedRates) GetRate(ctx context.Context, req *ratesv1.GetRateRequest) (*ratesv1.GetRateResponse, error) {
+	if req.GetTier() == "drain" {
+		if err := grpc.SendHeader(ctx, metadata.Pairs("admitted", "yes")); err != nil {
+			return nil, err
+		}
+		select {
+		case <-proc.Done():
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	} else {
+		s.calls.Add(1)
+	}
 	return &ratesv1.GetRateResponse{Tier: req.Tier, RateBps: new(int64(250))}, nil
 }
 
@@ -124,7 +137,7 @@ func TestProtectedPeer(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	if err := mtls.Write(dir, "quotes.test", marker+".test"); err != nil {
+	if err := mtls.Write(dir, "quotes.test", marker+".test", "*.test"); err != nil {
 		t.Fatal(err)
 	}
 	listener := listen(t)
@@ -185,6 +198,9 @@ func TestProtectedPeer(t *testing.T) {
 	t.Run("wrongClient", func(t *testing.T) {
 		requireUnavailable(t, dial(t, peerFiles(dir, marker+".test"), "server.test"))
 	})
+	t.Run("wildcardClient", func(t *testing.T) {
+		requireUnavailable(t, dial(t, peerFiles(dir, "*.test"), "server.test"))
+	})
 	t.Run("wrongServer", func(t *testing.T) {
 		requireUnavailable(t, dial(t, files, "other.test"))
 	})
@@ -216,38 +232,28 @@ func TestProtectedPeer(t *testing.T) {
 			t.Fatalf("server did not enforce receive deadline: %v (caller %v)", err, ctx.Err())
 		}
 	})
-	var paused atomic.Bool
-	resume := make(chan struct{})
-	roots := x509.NewCertPool()
-	ca, err := os.ReadFile(files.CAFile)
-	if err != nil || !roots.AppendCertsFromPEM(ca) {
-		t.Fatal("bad CA")
-	}
-	pair, err := tls.LoadX509KeyPair(files.CertFile, files.KeyFile)
+	pauseIdleClient(t, addr, files)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	active, err := conn.NewStream(ctx, &grpc.StreamDesc{}, ratesv1.RatesService_GetRate_FullMethodName)
 	if err != nil {
 		t.Fatal(err)
 	}
-	idle, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
-		RootCAs: roots, ServerName: "server.test", Certificates: []tls.Certificate{pair},
-	})), grpc.WithContextDialer(func(ctx context.Context, address string) (net.Conn, error) {
-		sock, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
-		if err != nil {
-			return nil, err
-		}
-		return pausableClient{sock, &paused, resume}, nil
-	}))
-	if err != nil {
+	if err := active.SendMsg(&ratesv1.GetRateRequest{Tier: new("drain")}); err != nil {
 		t.Fatal(err)
 	}
-	defer idle.Close()
-	defer close(resume)
-	healthy, stop := context.WithTimeout(t.Context(), 3*time.Second)
-	defer stop()
-	if _, err := healthpb.NewHealthClient(idle).Check(healthy, &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true)); err != nil {
+	if err := active.CloseSend(); err != nil {
 		t.Fatal(err)
 	}
-	paused.Store(true)
+	header, err := active.Header()
+	if err != nil || len(header.Get("admitted")) != 1 {
+		t.Fatalf("missing admission confirmation: %v", err)
+	}
 	server.signal(t)
+	var got ratesv1.GetRateResponse
+	if err := active.RecvMsg(&got); err != nil || got.GetRateBps() != 250 {
+		t.Fatalf("lost admitted lookup: %v", err)
+	}
 	awaitReady(t, c.ListenOn, 503)
 	requireUnavailable(t, conn)
 	server.wait(t)
@@ -257,7 +263,30 @@ func TestProtectedPeer(t *testing.T) {
 	available(t)
 }
 
-func checkInsecureClients(t *testing.T, addr string, files peer.TLS) {
+func pauseIdleClient(t *testing.T, addr string, files peer.TLS) {
+	t.Helper()
+	var paused atomic.Bool
+	resume := make(chan struct{})
+	idle, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(credentials.NewTLS(testClientTLS(t, files))), grpc.WithContextDialer(func(ctx context.Context, address string) (net.Conn, error) {
+		sock, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+		if err != nil {
+			return nil, err
+		}
+		return pausableClient{sock, &paused, resume}, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { close(resume); idle.Close() })
+	healthy, stop := context.WithTimeout(t.Context(), 3*time.Second)
+	defer stop()
+	if _, err := healthpb.NewHealthClient(idle).Check(healthy, &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true)); err != nil {
+		t.Fatal(err)
+	}
+	paused.Store(true)
+}
+
+func testClientTLS(t *testing.T, files peer.TLS) *tls.Config {
 	t.Helper()
 	ca, err := os.ReadFile(files.CAFile)
 	roots := x509.NewCertPool()
@@ -268,12 +297,17 @@ func checkInsecureClients(t *testing.T, addr string, files peer.TLS) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return &tls.Config{RootCAs: roots, ServerName: "server.test", Certificates: []tls.Certificate{pair}}
+}
+
+func checkInsecureClients(t *testing.T, addr string, files peer.TLS) {
+	t.Helper()
+	legacy := testClientTLS(t, files)
+	legacy.MaxVersion = tls.VersionTLS12
 	for name, creds := range map[string]credentials.TransportCredentials{
 		"plaintext":     insecure.NewCredentials(),
-		"missingClient": credentials.NewTLS(&tls.Config{RootCAs: roots, ServerName: "server.test"}),
-		"TLS12": credentials.NewTLS(&tls.Config{
-			RootCAs: roots, ServerName: "server.test", Certificates: []tls.Certificate{pair}, MaxVersion: tls.VersionTLS12,
-		}),
+		"missingClient": credentials.NewTLS(&tls.Config{RootCAs: legacy.RootCAs, ServerName: "server.test"}),
+		"TLS12":         credentials.NewTLS(legacy),
 	} {
 		t.Run(name, func(t *testing.T) {
 			ch, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(creds), grpc.WithNoProxy())
@@ -282,6 +316,59 @@ func checkInsecureClients(t *testing.T, addr string, files peer.TLS) {
 			}
 			defer ch.Close()
 			requireUnavailable(t, ch)
+		})
+	}
+}
+
+func TestRPCClientTrust(t *testing.T) {
+	for _, tc := range []struct {
+		name, identity string
+		version        uint16
+	}{
+		{"wildcard", "*.test", tls.VersionTLS13},
+		{"legacy", "server.test", tls.VersionTLS12},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := mtls.WriteServer(dir, tc.identity, time.Now(), "quotes.test"); err != nil {
+				t.Fatal(err)
+			}
+			files := peerFiles(dir, "quotes.test")
+			cfg := testClientTLS(t, files)
+			pair, err := tls.LoadX509KeyPair(dir+"/server.pem", dir+"/server.key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			l := listen(t)
+			s := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+				MinVersion: tc.version, MaxVersion: tc.version, Certificates: []tls.Certificate{pair},
+				ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: cfg.RootCAs,
+			})))
+			rates := new(countedRates)
+			ratesv1.RegisterRatesServiceServer(s, rates)
+			go s.Serve(l)
+			defer s.Stop()
+			addr := l.Addr().String()
+			control, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(credentials.NewTLS(cfg)), grpc.WithNoProxy())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer control.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			if _, err := ratesv1.NewRatesServiceClient(control).GetRate(ctx, &ratesv1.GetRateRequest{Tier: new("priority")}, grpc.WaitForReady(true)); err != nil {
+				t.Fatalf("ordinary TLS control failed: %v", err)
+			}
+			c := local.Server{ListenOn: address(t), TimeoutMillis: 1000, MaxConcurrent: 2, MaxBytes: 4096, ShutdownWaitMillis: 4000}
+			conn, err := peer.ConnectTLS(c, local.Peer{Target: addr, TimeoutMillis: 500}, files, "server.test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			requireUnavailable(t, conn)
+			if rates.calls.Load() != 1 {
+				t.Fatal("rejected client reached Rates")
+			}
 		})
 	}
 }

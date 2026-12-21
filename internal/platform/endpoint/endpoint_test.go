@@ -25,7 +25,7 @@ func TestTarget(t *testing.T) {
 		"0.0.0.0:80", "[::]:80", "[::ffff:0.0.0.0]:80", "[::1%lo0]:80", "::1:80",
 		"127.0.0.1:080", "127.1:80", "127.00.0.1:80", "300.0.0.1:80", "0:80",
 		"db:80?sslmode=disable", "https://db:80", "user@db:80", "db,other:80",
-		" db:80", "db.:80", "db..internal:80", "*.test:80", "db-:80", "[db]:80",
+		" db:80", "db.:80", "db..internal:80", "*.test:80", "db-:80", "[db]:80", "DB.internal:80",
 		strings.Repeat("x", 64) + ":80", strings.Repeat("db.", 84) + "internal:80",
 	} {
 		if _, _, err := Target(address); err == nil {

@@ -40,6 +40,20 @@ func TestStartupReleasesSession(t *testing.T) {
 		TLS:       web.TLS{CertFile: dir + "/server.pem", KeyFile: dir + "/server.key"},
 		TokenFile: dir + "/token",
 	}
+	gate := cluster.Gate(t, "notes_app")
+	gate.Hold()
+	limited := c
+	limited.Postgres = gate.Config
+	startup, cancel := local.Startup(250 * time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- run(startup, limited) }()
+	gate.Wait(t)
+	err = <-done
+	gate.Drop()
+	if !errors.Is(startup.Err(), context.DeadlineExceeded) || !errors.Is(err, context.DeadlineExceeded) || failure(err) != "startup_timeout" {
+		t.Fatal("startup timeout lost its cause")
+	}
 	for _, want := range []error{web.ErrTrust, web.ErrListen} {
 		if want == web.ErrListen {
 			if err := os.WriteFile(c.TokenFile, []byte(`{"token":"temporary-secret-for-this-test","expires":4102444800}`), 0600); err != nil {

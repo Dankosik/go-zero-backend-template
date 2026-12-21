@@ -1,10 +1,28 @@
 package local
 
 import (
+	"context"
+	"errors"
 	"math"
 	"testing"
 	"time"
 )
+
+func TestStartupDeadline(t *testing.T) {
+	const budget = 3 * time.Second
+	earliest := time.Now().Add(budget)
+	ctx, cancel := Startup(budget)
+	defer cancel()
+	deadline, ok := ctx.Deadline()
+	if !ok || deadline.Before(earliest) || deadline.After(time.Now().Add(budget)) {
+		t.Fatalf("invalid startup deadline %v", deadline)
+	}
+	expired, stop := Startup(0)
+	defer stop()
+	if !errors.Is(expired.Err(), context.DeadlineExceeded) {
+		t.Fatal("expired budget allowed startup")
+	}
+}
 
 func TestServerValidate(t *testing.T) {
 	c := Server{ListenOn: "0.0.0.0:443", TimeoutMillis: 5000, ShutdownWaitMillis: 7000, MaxBytes: 512, MaxConcurrent: 8}
@@ -24,6 +42,7 @@ func TestServerValidate(t *testing.T) {
 		"port zero":         func(c *Server) { c.ListenOn = "[::1]:0" },
 		"scope":             func(c *Server) { c.ListenOn = "[::1%lo0]:443" },
 		"invalid operation": func(c *Server) { c.TimeoutMillis = math.MaxInt64 },
+		"short operation":   func(c *Server) { c.TimeoutMillis = 99 },
 		"negative shutdown": func(c *Server) { c.ShutdownWaitMillis = math.MinInt64 },
 		"shutdown overflow": func(c *Server) { c.ShutdownWaitMillis = time.Duration(math.MaxInt64).Milliseconds() + 1 },
 		"short drain":       func(c *Server) { c.ShutdownWaitMillis-- },
@@ -41,6 +60,11 @@ func TestPeerValidateServer(t *testing.T) {
 	p := Peer{Target: "peer.internal:443", TimeoutMillis: 4950}
 	if err := p.ValidateServer(c); err != nil {
 		t.Fatal(err)
+	}
+	loopback := c
+	loopback.ListenOn = "127.0.0.1:443"
+	if err := (Peer{Target: "localhost:443", TimeoutMillis: 100}).ValidateServer(loopback); err == nil {
+		t.Error("accepted localhost as a loopback self-target")
 	}
 	for _, target := range []string{"127.0.0.1:443", "localhost:443", "[::1]:443", "0.0.0.0:8443"} {
 		peer := p

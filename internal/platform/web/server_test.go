@@ -63,6 +63,16 @@ func get(serve http.HandlerFunc, path string) *httptest.ResponseRecorder {
 
 func TestLocalServer(t *testing.T) {
 	c := config()
+	c.TimeoutMillis = 1000
+	checked := false
+	serveReady := mountConfig(t, c, func(ctx context.Context) bool {
+		checked = true
+		deadline, ok := ctx.Deadline()
+		return ok && time.Until(deadline) <= 250*time.Millisecond && ctx.Err() == nil
+	})
+	if get(serveReady, "/readyz").Code != 200 || !checked {
+		t.Fatal("readiness exceeded its separate 250 ms budget")
+	}
 	c.ListenOn = "0.0.0.0:8080"
 	if _, err := web.New("test", c, nil); err == nil {
 		t.Fatal("accepted a non-loopback listener")

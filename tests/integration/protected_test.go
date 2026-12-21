@@ -208,6 +208,11 @@ func checkProtectedHTTPS(t *testing.T, addr string, ca []byte, token, invalid, t
 	get(url+path, "", 401)
 	get(url+path, invalid, 401)
 	get("http://"+addr+path, token, 400)
+	legacy, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", addr, &tls.Config{RootCAs: roots, MaxVersion: tls.VersionTLS12})
+	if err == nil {
+		legacy.Close()
+		t.Fatal("HTTPS negotiated TLS 1.2")
+	}
 	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", addr, &tls.Config{RootCAs: roots, ServerName: "wrong.test"})
 	if conn != nil {
 		conn.Close()

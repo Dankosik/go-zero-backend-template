@@ -67,6 +67,25 @@ func configYAML(profile, addr, peer string) []byte {
 	return []byte(config)
 }
 
+func checkStandaloneBind(t *testing.T, bin string) {
+	t.Helper()
+	l := listen(t)
+	defer l.Close()
+	addr := l.Addr().String()
+	file := filepath.Join(t.TempDir(), marker+".yaml")
+	if err := os.WriteFile(file, configYAML("local", addr, ""), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "-f", file)
+	out, err := cmd.CombinedOutput()
+	if err == nil || ctx.Err() != nil || cmd.ProcessState.ExitCode() != 1 || !bytes.Contains(out, []byte("standalone listen_failed")) ||
+		bytes.Contains(out, []byte(addr)) || bytes.Contains(out, []byte(marker)) {
+		t.Fatal("missing or unsafe standalone bind error")
+	}
+}
+
 func checkInvalidStartup(t *testing.T, bin string) {
 	t.Run("namedPipe", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), marker+".yaml")

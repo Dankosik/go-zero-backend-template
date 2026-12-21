@@ -160,8 +160,19 @@ func TestProtectedStartup(t *testing.T) {
 		t.Errorf("expired startup returned %v", err)
 	}
 	v.Ready = func(context.Context) bool { return true }
+	for _, offset := range []time.Duration{-2 * time.Hour, 2 * time.Hour} {
+		dir := t.TempDir()
+		if err := mtls.WriteServer(dir, "server.test", time.Now().Add(offset)); err != nil {
+			t.Fatal(err)
+		}
+		invalid := web.TLS{CertFile: dir + "/server.pem", KeyFile: dir + "/server.key"}
+		if s, err := web.NewProtected(t.Context(), "invalid", c, invalid, v, nil); s != nil || !errors.Is(err, web.ErrTrust) {
+			t.Errorf("accepted server identity with time offset %v", offset)
+		}
+	}
 	for _, invalid := range []local.Server{
-		{ListenOn: c.ListenOn, TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 1, ShutdownWaitMillis: 3000},
+		{ListenOn: c.ListenOn, TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 1, ShutdownWaitMillis: 4549},
+		{ListenOn: c.ListenOn, TimeoutMillis: 5000, MaxBytes: 4096, MaxConcurrent: 1, ShutdownWaitMillis: 7049},
 		{ListenOn: "127.0.0.1:0", TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 1, ShutdownWaitMillis: 5000},
 	} {
 		if s, err := web.NewProtected(t.Context(), "invalid", invalid, files, v, nil); s != nil || err == nil {
@@ -255,12 +266,14 @@ func TestProtectedRoutingFailures(t *testing.T) {
 	verificationError = web.ErrTrust
 	check("GET", "/missing", true, 503, "")
 	check("POST", "/items/7", true, 503, "")
+	verificationError = errors.New(marker)
+	check("POST", "/items/7", true, 500, "")
 	verificationError = nil
 	check("GET", "/missing", true, 404, "")
 	check("POST", "/items/7", true, 405, "GET")
 	check("GET", "/items/7", true, 204, "")
-	if checks != 8 {
-		t.Errorf("got %d verifications for eight admitted requests", checks)
+	if checks != 9 {
+		t.Errorf("got %d verifications for nine admitted requests", checks)
 	}
 	requests++
 	panicRequest := httptest.NewRequestWithContext(t.Context(), "POST", "/items/7", nil)

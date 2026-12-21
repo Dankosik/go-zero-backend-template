@@ -1,5 +1,6 @@
 TestFoundation
 TestFoundation/standalone
+TestFoundation/standaloneBind
 TestFoundation/rates
 TestFoundation/quotes/services/peerAbsent
 TestFoundation/quotes/services/http
@@ -9,6 +10,10 @@ TestFoundation/quotes/controlledPeer/timeout
 TestFoundation/quotes/controlledPeer/overloadAndCancel
 TestFoundation/quotes/controlledPeer/drain
 TestProtectedPeer
+TestProtectedPeer/receiveBudget
+TestRPCClientTrust/wildcard
+TestRPCClientTrust/legacy
 TestProtectedRoutes
+TestProtectedStartup
 TestProtectedRoutingFailures
 TestTermBeforeServing

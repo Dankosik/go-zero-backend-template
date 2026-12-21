@@ -177,6 +177,19 @@ func TestProtectedNotes(t *testing.T) {
 	})
 	get(path, token).expect(t, 200, title)
 	get(path, probe.Marker).expect(t, 401, "unauthorized")
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+addr+path, strings.NewReader("{}"))
+	check(t, err)
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := client.Do(req)
+	check(t, err)
+	body, err := io.ReadAll(res.Body)
+	check(t, err)
+	check(t, res.Body.Close())
+	reply{status: res.StatusCode, body: string(body)}.expect(t, 400, "invalid_request")
+	execSQL(t, db, "DELETE FROM app.note WHERE space_id=1 AND id=1")
+	get("/readyz", "").expect(t, 200, "")
+	get(path, token).expect(t, 404, "not_found")
+	execSQL(t, db, "INSERT INTO app.note(space_id,id,title) VALUES(1,1,'private')")
 	get("/readyz", "").expect(t, 200, "")
 	writeKey(time.Now().Add(-time.Second))
 	get("/readyz", "").expect(t, 503, "unavailable")
@@ -199,6 +212,9 @@ func TestProtectedNotes(t *testing.T) {
 	gate.Wait(t)
 	check(t, api.cmd.Process.Signal(syscall.SIGTERM))
 	api.await(t, "phase=stopping")
+	idle, err := tls.DialWithDialer(&net.Dialer{Timeout: time.Second}, "tcp6", addr, &tls.Config{RootCAs: roots})
+	check(t, err)
+	defer idle.Close()
 	get("/livez", "").expect(t, 200, "")
 	get("/readyz", "").expect(t, 503, "unavailable")
 	get(path, token).expect(t, 503, "unavailable")
@@ -215,7 +231,12 @@ func TestProtectedNotes(t *testing.T) {
 	check(t, api.wait(t))
 	noSessions()
 	out := checkLogs(api)
-	if !strings.Contains(out, "users_done") || strings.Index(out, "postgres_closed") < strings.Index(out, "users_done") || !strings.Contains(out, "logger_closing") {
-		t.Fatal("missing shutdown phases")
+	last := -1
+	for _, name := range []string{"stopping", "users_done", "postgres_closed", "logger_closing"} {
+		index := strings.Index(out, "phase="+name)
+		if index <= last {
+			t.Fatalf("missing or out-of-order shutdown phase %s", name)
+		}
+		last = index
 	}
 }
