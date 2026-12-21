@@ -5,12 +5,14 @@ package probe_test
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -258,4 +260,108 @@ func TestInvitationsMarkers(t *testing.T) {
 		FROM app.signal_count`, key, timed, email)
 	execSQL(t, admin, "DROP TRIGGER mark ON app.invitations; DROP FUNCTION app.raise_signal(); DROP SEQUENCE app.signal_count")
 	c.createAnother(t, admin)
+}
+
+const collectorOutageKey = "30000000-0000-4000-8000-000000000003"
+
+func TestInvitationsCollectorOutage(t *testing.T) {
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4318})
+	if err != nil {
+		t.Fatal("collector blackhole unavailable")
+	}
+	blockedCh := make(chan struct{}, 32)
+	release := make(chan struct{})
+	var blockedCount atomic.Int64
+	var mu sync.Mutex
+	var conns []net.Conn
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+			wg.Go(func() {
+				var peek [1]byte
+				if n, err := conn.Read(peek[:]); err == nil && n > 0 {
+					blockedCount.Add(1)
+					select {
+					case blockedCh <- struct{}{}:
+					default:
+					}
+				}
+				<-release
+			})
+		}
+	})
+	t.Cleanup(func() {
+		_ = ln.Close()
+		close(release)
+		mu.Lock()
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+		mu.Unlock()
+		wg.Wait()
+	})
+	t.Log("collector endpoint ready")
+
+	c := invitationClient(t)
+	c.ready(t)
+	select {
+	case <-blockedCh:
+	case <-time.After(4 * time.Second):
+		t.Fatal("telemetry exporter did not attempt a blocked export")
+	}
+
+	ctx := t.Context()
+	admin := invitationAdmin(t)
+	var beforeInv, beforeRec int
+	if err := admin.QueryRow(ctx, `SELECT (SELECT count(*) FROM app.invitations), (SELECT count(*) FROM app.request_receipt)`).Scan(&beforeInv, &beforeRec); err != nil {
+		t.Fatal("cannot read pre-outage counts")
+	}
+
+	writeStart := time.Now()
+	r1 := c.request(ctx, invitationsPath, collectorOutageKey, invitationEmail)
+	var created struct {
+		ID string `json:"id"`
+	}
+	if r1.err != nil || r1.status != 201 || json.Unmarshal([]byte(r1.body), &created) != nil || len(created.ID) != 36 {
+		t.Fatalf("create during collector outage failed: HTTP %d body=%q err=%v", r1.status, r1.body, r1.err)
+	}
+	if time.Since(writeStart) > 2*time.Second {
+		t.Fatalf("create stalled on blocked collector: %v", time.Since(writeStart))
+	}
+	c.request(ctx, invitationsPath, collectorOutageKey, invitationEmail).expect(t, 201, fmt.Sprintf(`{"id":%q}`, created.ID))
+	c.request(ctx, invitationsPath+"/"+created.ID, "", "").expect(t, 200, fmt.Sprintf(`{"id":%q,"email":%q}`, created.ID, invitationEmail))
+
+	assertSQL(t, admin, `SELECT (SELECT count(*)=$1 FROM app.invitations) AND (SELECT count(*)=$2 FROM app.request_receipt)`, beforeInv+1, beforeRec+1)
+	checkDecision(t, admin, collectorOutageKey, created.ID)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for blockedCount.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if blockedCount.Load() < 2 {
+		t.Fatalf("expected continued blocked export attempts during writes, got %d", blockedCount.Load())
+	}
+
+	pid := appPID(t)
+	stopStart := time.Now()
+	if syscall.Kill(pid, syscall.SIGTERM) != nil {
+		t.Fatal("could not signal Invitations during collector outage")
+	}
+	exitDeadline := time.Now().Add(4 * time.Second)
+	for {
+		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			break
+		}
+		if time.Now().After(exitDeadline) {
+			t.Fatalf("process did not exit within 4s while collector remained blocked (%v)", time.Since(stopStart))
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 }

@@ -25,6 +25,8 @@ const (
 	rolloutKeyA   = "30000000-0000-4000-8000-000000000011"
 	rolloutKeyB   = "30000000-0000-4000-8000-000000000012"
 	rolloutKeyC   = "30000000-0000-4000-8000-000000000013"
+	rolloutKeyD   = "30000000-0000-4000-8000-000000000014"
+	rolloutEmailD = "guest+rollout@example.test"
 )
 
 func appPIDForConfig(t *testing.T, configPath string) int {
@@ -270,6 +272,16 @@ func TestRolloutRecoverPreCommitAndRevoke(t *testing.T) {
 	v2.request(ctx, invitationsPath, rolloutKeyC, invitationEmail).expect(t, 201, fmt.Sprintf(`{"id":%q}`, idC))
 	assertSQL(t, admin, `SELECT (SELECT count(*)=3 FROM app.invitations) AND (SELECT count(*)=3 FROM app.request_receipt)`)
 
+	idD := mustCreatedID(t, v2.request(ctx, invitationsPath, rolloutKeyD, rolloutEmailD))
+	assertSQL(t, admin, `SELECT count(*)=1 AND bool_and(i.id=$1 AND i.email=$2 AND i.team_id=$3 AND i.created_by=$4
+		AND NOT i.access_revoked AND r.operation='invitations.create' AND r.comparison_version=1 AND r.intent=to_jsonb(i.email)
+		AND r.response_version=1 AND r.http_status=201 AND r.response=jsonb_build_object('id',i.id))
+		FROM app.request_receipt r JOIN app.invitations i ON i.id::text=r.response->>'id'
+			AND i.team_id=r.tenant_id AND i.created_by=r.principal_id
+		WHERE r.idempotency_key=$5`, idD, rolloutEmailD, team, author, rolloutKeyD)
+	v2.request(ctx, invitationsPath+"/"+idD, "", "").expect(t, 200, fmt.Sprintf(`{"id":%q,"email":%q}`, idD, rolloutEmailD))
+	assertSQL(t, admin, `SELECT (SELECT count(*)=4 FROM app.invitations) AND (SELECT count(*)=4 FROM app.request_receipt)`)
+
 	execSQL(t, admin, "UPDATE app.invitations SET access_revoked=true WHERE id=$1", idB)
 	r := v2.request(ctx, invitationsPath+"/"+idB, "", "")
 	r.expect(t, 404, "not_found")
@@ -295,7 +307,7 @@ func TestRolloutRecoverPreCommitAndRevoke(t *testing.T) {
 		t.Fatal("mismatch disclosed ID")
 	}
 	v2.request(ctx, invitationsPath, rolloutKeyB, invitationEmail).expect(t, 201, fmt.Sprintf(`{"id":%q}`, idB))
-	assertSQL(t, admin, `SELECT (SELECT count(*)=3 FROM app.invitations) AND (SELECT count(*)=3 FROM app.request_receipt)`)
+	assertSQL(t, admin, `SELECT (SELECT count(*)=4 FROM app.invitations) AND (SELECT count(*)=4 FROM app.request_receipt)`)
 }
 
 func TestRolloutCompatibleRollback(t *testing.T) {
@@ -311,6 +323,38 @@ func TestRolloutCompatibleRollback(t *testing.T) {
 		v1.request(ctx, invitationsPath+"/"+id, "", "").expect(t, 200, fmt.Sprintf(`{"id":%q,"email":%q}`, id, invitationEmail))
 		v1.request(ctx, invitationsPath, key, invitationEmail).expect(t, 201, fmt.Sprintf(`{"id":%q}`, id))
 	}
+	var idD string
+	if err := admin.QueryRow(ctx, `SELECT response->>'id' FROM app.request_receipt WHERE idempotency_key=$1`, rolloutKeyD).Scan(&idD); err != nil {
+		t.Fatal(err)
+	}
+	v1.request(ctx, invitationsPath+"/"+idD, "", "").expect(t, 200, fmt.Sprintf(`{"id":%q,"email":%q}`, idD, rolloutEmailD))
+	denied := v1.request(ctx, invitationsPath, rolloutKeyD, rolloutEmailD)
+	denied.expect(t, 403, "forbidden")
+	if strings.Contains(denied.body, idD) {
+		t.Fatal("policy-incompatible v1 rollback disclosed D ID")
+	}
+	assertSQL(t, admin, `SELECT (SELECT count(*)=4 FROM app.invitations) AND (SELECT count(*)=4 FROM app.request_receipt)`)
+}
+
+func TestRolloutPolicyForwardRecovery(t *testing.T) {
+	v2 := invitationClientAt(t, rolloutV2Base, "/run/probe/token2")
+	v2.ready(t)
+	ctx := t.Context()
+	admin := invitationAdmin(t)
+	var idD string
+	if err := admin.QueryRow(ctx, `SELECT response->>'id' FROM app.request_receipt WHERE idempotency_key=$1 AND response_version=1`, rolloutKeyD).Scan(&idD); err != nil {
+		t.Fatal(err)
+	}
+	v2.request(ctx, invitationsPath, rolloutKeyD, rolloutEmailD).expect(t, 201, fmt.Sprintf(`{"id":%q}`, idD))
+	v2.request(ctx, invitationsPath+"/"+idD, "", "").expect(t, 200, fmt.Sprintf(`{"id":%q,"email":%q}`, idD, rolloutEmailD))
+	assertSQL(t, admin, `SELECT (SELECT count(*)=4 FROM app.invitations) AND (SELECT count(*)=4 FROM app.request_receipt)`)
+}
+
+func TestRolloutReceiptFormatBoundary(t *testing.T) {
+	v1 := invitationClientAt(t, rolloutV1Base, "/run/probe/token")
+	v1.ready(t)
+	ctx := t.Context()
+	admin := invitationAdmin(t)
 	var idB string
 	if err := admin.QueryRow(ctx, `SELECT response->>'id' FROM app.request_receipt WHERE idempotency_key=$1`, rolloutKeyB).Scan(&idB); err != nil {
 		t.Fatal(err)
@@ -319,12 +363,12 @@ func TestRolloutCompatibleRollback(t *testing.T) {
 	blocked := v1.request(ctx, invitationsPath, rolloutKeyB, invitationEmail)
 	blocked.expect(t, 500, "outcome_unknown")
 	if strings.Contains(blocked.body, idB) {
-		t.Fatal("incompatible rollback disclosed B ID")
+		t.Fatal("incompatible receipt format disclosed B ID")
 	}
-	assertSQL(t, admin, `SELECT (SELECT count(*)=3 FROM app.invitations) AND (SELECT count(*)=3 FROM app.request_receipt)`)
+	assertSQL(t, admin, `SELECT (SELECT count(*)=4 FROM app.invitations) AND (SELECT count(*)=4 FROM app.request_receipt)`)
 }
 
-func TestRolloutForwardRepair(t *testing.T) {
+func TestRolloutReceiptFormatRepair(t *testing.T) {
 	v2 := invitationClientAt(t, rolloutV2Base, "/run/probe/token2")
 	v2.ready(t)
 	ctx := t.Context()
@@ -336,5 +380,5 @@ func TestRolloutForwardRepair(t *testing.T) {
 	}
 	v2.request(ctx, invitationsPath, rolloutKeyB, invitationEmail).expect(t, 201, fmt.Sprintf(`{"id":%q}`, idB))
 	v2.request(ctx, invitationsPath+"/"+idB, "", "").expect(t, 200, fmt.Sprintf(`{"id":%q,"email":%q}`, idB, invitationEmail))
-	assertSQL(t, admin, `SELECT (SELECT count(*)=3 FROM app.invitations) AND (SELECT count(*)=3 FROM app.request_receipt)`)
+	assertSQL(t, admin, `SELECT (SELECT count(*)=4 FROM app.invitations) AND (SELECT count(*)=4 FROM app.request_receipt)`)
 }

@@ -119,18 +119,18 @@ func CanInviteEmail(email string) bool {
 	stop(t, v1)
 	_ = i.output(t, v1)
 
-	refB := idempotency.Scope{
-		TenantID:    "10000000-0000-4000-8000-000000000001",
-		PrincipalID: "20000000-0000-4000-8000-000000000001",
-		Operation:   "invitations.create",
-		Key:         "30000000-0000-4000-8000-000000000012",
-	}.Ref()
-	refC := idempotency.Scope{
-		TenantID:    "10000000-0000-4000-8000-000000000001",
-		PrincipalID: "20000000-0000-4000-8000-000000000001",
-		Operation:   "invitations.create",
-		Key:         "30000000-0000-4000-8000-000000000013",
-	}.Ref()
+	refFor := func(key string) string {
+		return idempotency.Scope{
+			TenantID:    "10000000-0000-4000-8000-000000000001",
+			PrincipalID: "20000000-0000-4000-8000-000000000001",
+			Operation:   "invitations.create",
+			Key:         key,
+		}.Ref()
+	}
+	refA := refFor("30000000-0000-4000-8000-000000000011")
+	refB := refFor("30000000-0000-4000-8000-000000000012")
+	refC := refFor("30000000-0000-4000-8000-000000000013")
+	refD := refFor("30000000-0000-4000-8000-000000000014")
 
 	if !t.Run("commitLossDrain", func(t *testing.T) {
 		client := i.startProbe(t, "TestRolloutCommitLossDrain")
@@ -140,17 +140,14 @@ func CanInviteEmail(email string) bool {
 		result(t, client, "TestRolloutCommitLossDrain")
 		expectExit(t, v1Relay, 0)
 		logs := i.output(t, v1Relay)
-		for _, want := range []string{
-			"invitations phase=users_done acquired=0",
-			`"op_ref":"` + refB + `"`,
-			`"op_outcome":"unknown"`,
-			`"phase":"commit"`,
-			`"outcome":"outcome_unknown"`,
-		} {
-			if !strings.Contains(logs, want) {
-				t.Fatalf("missing %s in drained v1 logs", want)
-			}
+		if !strings.Contains(logs, "invitations phase=users_done acquired=0") {
+			t.Fatal("missing drained users_done phase in v1 logs")
 		}
+		requireHTTPEvent(t, logs, httpLogEvent{
+			Status: 500, Code: "outcome_unknown", CallerKind: "user", AccessReason: "allowed",
+			OpRef: refB, OpOutcome: "unknown",
+		})
+		requirePostgresOpEvent(t, logs, refB, "commit", "outcome_unknown")
 	}) {
 		return
 	}
@@ -162,30 +159,55 @@ func CanInviteEmail(email string) bool {
 
 	stop(t, v2)
 	v2Logs := i.output(t, v2)
-	for _, want := range []string{
-		`"op_ref":"` + refB + `"`,
-		`"op_outcome":"replayed"`,
-		`"op_ref":"` + refC + `"`,
-		`"op_outcome":"created"`,
-		`"access_reason":"replay_denied"`,
-		`"access_reason":"action_denied"`,
+	for _, want := range []httpLogEvent{
+		{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refB, OpOutcome: "replayed"},
+		{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refC, OpOutcome: "created"},
+		{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refD, OpOutcome: "created"},
+		{Status: 403, Code: "forbidden", CallerKind: "user", AccessReason: "replay_denied", OpRef: refB, OpOutcome: "denied"},
+		{Status: 403, Code: "forbidden", CallerKind: "user", AccessReason: "action_denied"},
 	} {
-		if !strings.Contains(v2Logs, want) {
-			t.Fatalf("missing %s in v2 rollout logs", want)
-		}
+		requireHTTPEvent(t, v2Logs, want)
 	}
 
-	t.Run("rollbackAndForwardRepair", func(t *testing.T) {
+	t.Run("compatibleRollbackAndPolicyBoundary", func(t *testing.T) {
 		i.probe(t, "TestRolloutCompatibleRollback")
 		stop(t, v1Again)
 		v1Logs := i.output(t, v1Again)
-		if !strings.Contains(v1Logs, `"op_ref":"`+refB+`"`) || !strings.Contains(v1Logs, `"op_outcome":"unknown"`) {
-			t.Fatal("v1 rollback did not record fail-closed outcome_unknown for incompatible receipt")
+		for _, want := range []httpLogEvent{
+			{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refA, OpOutcome: "replayed"},
+			{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refB, OpOutcome: "replayed"},
+			{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refC, OpOutcome: "replayed"},
+			{Status: 403, Code: "forbidden", CallerKind: "user", AccessReason: "resource_denied", OpRef: refD, OpOutcome: "denied"},
+		} {
+			requireHTTPEvent(t, v1Logs, want)
 		}
-		v2Repaired := serveBinary(v2Bin, "v2.yaml", v2Cfg)
-		i.probe(t, "TestRolloutForwardRepair")
-		stop(t, v2Repaired)
-		_ = i.output(t, v2Repaired)
+
+		v2Recovered := serveBinary(v2Bin, "v2.yaml", v2Cfg)
+		i.probe(t, "TestRolloutPolicyForwardRecovery")
+		stop(t, v2Recovered)
+		v2RecoveredLogs := i.output(t, v2Recovered)
+		requireHTTPEvent(t, v2RecoveredLogs, httpLogEvent{
+			Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refD, OpOutcome: "replayed",
+		})
+	})
+
+	t.Run("receiptFormatBoundary", func(t *testing.T) {
+		v1Format := serveBinary(v1Bin, "v1.yaml", v1Cfg)
+		i.probe(t, "TestRolloutReceiptFormatBoundary")
+		stop(t, v1Format)
+		v1FormatLogs := i.output(t, v1Format)
+		requireHTTPEvent(t, v1FormatLogs, httpLogEvent{
+			Status: 500, Code: "outcome_unknown", CallerKind: "user", AccessReason: "allowed",
+			OpRef: refB, OpOutcome: "unknown",
+		})
+
+		v2Format := serveBinary(v2Bin, "v2.yaml", v2Cfg)
+		i.probe(t, "TestRolloutReceiptFormatRepair")
+		stop(t, v2Format)
+		v2FormatLogs := i.output(t, v2Format)
+		requireHTTPEvent(t, v2FormatLogs, httpLogEvent{
+			Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refB, OpOutcome: "replayed",
+		})
 	})
 
 	check(t, probe.StopPostgres(i.pg))

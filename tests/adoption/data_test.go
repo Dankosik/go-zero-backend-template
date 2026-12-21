@@ -146,7 +146,7 @@ func (l *lab) prepareProbe(t *testing.T, name string) string {
 	if name == "TestRevoked" {
 		mounts = append(mounts, "--mount", "type=bind,src="+l.scratch+"/notes_app/access,dst=/grant")
 	}
-	if name == "TestTerm" || name == "TestKill" || name == "TestInvitationsTerm" || name == "TestRolloutCommitLossDrain" {
+	if name == "TestTerm" || name == "TestKill" || name == "TestInvitationsTerm" || name == "TestRolloutCommitLossDrain" || name == "TestInvitationsCollectorOutage" {
 		mounts = append(mounts, "--pid", "container:"+l.network)
 	}
 	return l.create(t, "65532:65532", "/case", mounts, l.runtime, "-test.v", "-test.timeout=45s", "-test.run=^"+name+"$")
