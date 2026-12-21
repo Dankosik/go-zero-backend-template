@@ -38,6 +38,15 @@ func writeKey(t *testing.T, value string) string {
 	return path
 }
 
+func sendReq(t *testing.T, client *resend.Client, req mailworker.ProviderRequest) (mailworker.SendResult, error) {
+	t.Helper()
+	out, err := client.Prepare(req)
+	if err != nil {
+		return mailworker.SendResult{}, err
+	}
+	return out.Send(t.Context())
+}
+
 func TestConfigRejectsUnsafeInputs(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	defer srv.Close()
@@ -45,6 +54,7 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 	key := writeKey(t, "test-mail-secret")
 	valid := resend.Config{
 		BaseURL:    srv.URL,
+		AccountID:  "acct-main",
 		APIKeyFile: key,
 		CAFile:     ca,
 		From:       "Team <no-reply@example.test>",
@@ -56,6 +66,12 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 		func() resend.Config { c := valid; c.BaseURL = "http://127.0.0.1:8080"; return c }(),
 		func() resend.Config { c := valid; c.BaseURL = "https://user:pass@example.test"; return c }(),
 		func() resend.Config { c := valid; c.BaseURL = "https://:443"; return c }(),
+		func() resend.Config { c := valid; c.BaseURL = srv.URL + "|bad"; return c }(),
+		func() resend.Config { c := valid; c.BaseURL = srv.URL + "/?"; return c }(),
+		func() resend.Config { c := valid; c.BaseURL = srv.URL + "/#frag"; return c }(),
+		func() resend.Config { c := valid; c.AccountID = ""; return c }(),
+		func() resend.Config { c := valid; c.AccountID = "acct|bad"; return c }(),
+		func() resend.Config { c := valid; c.AccountID = "acct bad"; return c }(),
 		func() resend.Config { c := valid; c.From = "bad-sender"; return c }(),
 		func() resend.Config { c := valid; c.ReplyTo = "bad\r\n@example.test"; return c }(),
 		func() resend.Config { c := valid; c.APIKeyFile = filepath.Join(t.TempDir(), "missing"); return c }(),
@@ -70,6 +86,95 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 	}
 }
 
+func TestDedupeScopeAndOutboundHash(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	ca := writeServerCA(t, srv)
+	base := resend.Config{
+		BaseURL:    srv.URL,
+		AccountID:  "acct-main",
+		APIKeyFile: writeKey(t, "secret-v1-value"),
+		CAFile:     ca,
+		From:       "Team <no-reply@example.test>",
+		ReplyTo:    "support@example.test",
+	}
+	c1, err := resend.New(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotatedCfg := base
+	rotatedCfg.APIKeyFile = writeKey(t, "secret-v2-different")
+	cRotated, err := resend.New(rotatedCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c1.DedupeScope() != cRotated.DedupeScope() {
+		t.Fatalf("key rotation changed dedupe scope: %q vs %q", c1.DedupeScope(), cRotated.DedupeScope())
+	}
+	if strings.Contains(c1.DedupeScope(), "secret-v1-value") {
+		t.Fatalf("dedupe scope leaked secret: %q", c1.DedupeScope())
+	}
+	otherAccountCfg := base
+	otherAccountCfg.AccountID = "acct-secondary"
+	cOtherAccount, err := resend.New(otherAccountCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c1.DedupeScope() == cOtherAccount.DedupeScope() {
+		t.Fatalf("different AccountID produced identical dedupe scope %q", c1.DedupeScope())
+	}
+
+	const deliveryID = "30000000-0000-4000-8000-000000000001"
+	req := mailworker.ProviderRequest{
+		IdempotencyKey: deliveryID,
+		To:             "guest@example.test",
+		Subject:        "Team invitation",
+		Text:           "Plain text",
+		HTML:           "<p>HTML text</p>",
+		ReferenceID:    deliveryID,
+		TemplateTag:    "invitation_v1",
+	}
+	o1, err := c1.Prepare(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oRotated, err := cRotated.Prepare(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o1.RequestSHA256 != oRotated.RequestSHA256 {
+		t.Fatal("key rotation changed outbound request hash")
+	}
+
+	changedFromCfg := base
+	changedFromCfg.From = "Other <other@example.test>"
+	cChangedFrom, err := resend.New(changedFromCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oFrom, err := cChangedFrom.Prepare(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o1.RequestSHA256 == oFrom.RequestSHA256 {
+		t.Fatal("changing From did not change outbound request hash")
+	}
+
+	changedReplyCfg := base
+	changedReplyCfg.ReplyTo = "other-reply@example.test"
+	cChangedReply, err := resend.New(changedReplyCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oReply, err := cChangedReply.Prepare(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o1.RequestSHA256 == oReply.RequestSHA256 {
+		t.Fatal("changing default ReplyTo did not change outbound request hash")
+	}
+}
+
 func TestSendOutcomesAndRetrieve(t *testing.T) {
 	const secretMarker = "test-secret-marker-value"
 	var handler http.HandlerFunc
@@ -80,6 +185,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 
 	client, err := resend.New(resend.Config{
 		BaseURL:              srv.URL,
+		AccountID:            "acct-main",
 		APIKeyFile:           writeKey(t, secretMarker),
 		CAFile:               writeServerCA(t, srv),
 		From:                 "Invitations <no-reply@example.test>",
@@ -122,7 +228,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 		w.Header().Set("Idempotent-Replayed", "true")
 		_, _ = w.Write([]byte(`{"id":"email-123"}`))
 	}
-	res, err := client.Send(t.Context(), req)
+	res, err := sendReq(t, client, req)
 	if err != nil || res.ProviderName != "resend" || res.ProviderMessageID != "email-123" || !res.Replayed {
 		t.Fatalf("accepted send got %+v, %v", res, err)
 	}
@@ -235,7 +341,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			handler = tc.fn
-			_, err := client.Send(t.Context(), req)
+			_, err := sendReq(t, client, req)
 			se, ok := errors.AsType[*mailworker.SendError](err)
 			if !ok || se.Kind != tc.wantKind || !errors.Is(err, tc.wantCode) {
 				t.Fatalf("got %v, want kind=%d code=%v", err, tc.wantKind, tc.wantCode)
@@ -277,6 +383,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 	defer stalledSrv.Close()
 	shortClient, err := resend.New(resend.Config{
 		BaseURL:              stalledSrv.URL,
+		AccountID:            "acct-main",
 		APIKeyFile:           writeKey(t, secretMarker),
 		CAFile:               writeServerCA(t, stalledSrv),
 		From:                 "Invitations <no-reply@example.test>",
@@ -286,7 +393,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	_, err = shortClient.Send(t.Context(), req)
+	_, err = sendReq(t, shortClient, req)
 	se, ok := errors.AsType[*mailworker.SendError](err)
 	if !ok || se.Kind != mailworker.OutcomeUnconfirmed || !errors.Is(err, jobs.ErrMailUnconfirmed) || time.Since(start) > 2*time.Second {
 		t.Fatalf("stalled body Send got %v in %v, want OutcomeUnconfirmed within timeout", err, time.Since(start))
@@ -298,7 +405,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 	}
 
 	yamlPath := filepath.Join(t.TempDir(), "worker.yaml")
-	yamlContent := "Mail:\n  BaseURL: " + srv.URL + "\n  APIKeyFile: " + writeKey(t, secretMarker) + "\n  From: Invitations <no-reply@example.test>\n"
+	yamlContent := "Mail:\n  BaseURL: " + srv.URL + "\n  AccountID: acct-main\n  APIKeyFile: " + writeKey(t, secretMarker) + "\n  From: Invitations <no-reply@example.test>\n"
 	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -316,6 +423,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 	closedSrv.Close()
 	offlineClient, err := resend.New(resend.Config{
 		BaseURL:              closedURL,
+		AccountID:            "acct-main",
 		APIKeyFile:           writeKey(t, secretMarker),
 		CAFile:               closedCA,
 		From:                 "Invitations <no-reply@example.test>",
@@ -324,7 +432,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = offlineClient.Send(t.Context(), req)
+	_, err = sendReq(t, offlineClient, req)
 	se, ok = errors.AsType[*mailworker.SendError](err)
 	if !ok || se.Kind != mailworker.OutcomeUnavailable || !errors.Is(err, jobs.ErrMailUnavailable) {
 		t.Fatalf("closed server dial error got %v, want OutcomeUnavailable", err)

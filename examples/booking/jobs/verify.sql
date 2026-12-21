@@ -2,7 +2,7 @@ SELECT (SELECT bool_and(has_column_privilege('booking_app', 'app.mail_deliveries
         FROM unnest(ARRAY['delivery_id','delivery_key','source_kind','source_id',
             'template_name','template_version','send_by']) AS col)
 AND (SELECT bool_and(NOT has_column_privilege('booking_app', 'app.mail_deliveries', col, 'INSERT'))
-        FROM unnest(ARRAY['status','request_sha256','active_attempt_id','attempt_count',
+        FROM unnest(ARRAY['status','dedupe_scope','request_sha256','active_attempt_id','attempt_count',
             'first_attempted_at','last_attempted_at','uncertain_since',
             'provider_name','provider_message_id','provider_replayed',
             'cancel_reason','last_error_code','river_job_id','created_at','accepted_at','finalized_at']) AS col)
@@ -17,7 +17,7 @@ AND NOT has_any_column_privilege('booking_worker', 'app.reservations', 'SELECT,I
 AND NOT has_any_column_privilege('booking_worker', 'app.booking_contacts', 'SELECT,INSERT,UPDATE')
 AND has_table_privilege('booking_worker', 'app.mail_deliveries', 'SELECT')
 AND (SELECT bool_and(has_column_privilege('booking_worker', 'app.mail_deliveries', col, 'UPDATE'))
-        FROM unnest(ARRAY['status','request_sha256','active_attempt_id','attempt_count',
+        FROM unnest(ARRAY['status','dedupe_scope','request_sha256','active_attempt_id','attempt_count',
             'first_attempted_at','last_attempted_at','uncertain_since',
             'provider_name','provider_message_id','provider_replayed',
             'cancel_reason','last_error_code','river_job_id','accepted_at','finalized_at']) AS col)

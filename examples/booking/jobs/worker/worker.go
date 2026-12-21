@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"errors"
+	"strings"
 	"time"
 
 	"example.com/backend/internal/platform/jobs"
@@ -86,8 +87,12 @@ func Run(ctx context.Context, pool *pgxpool.Pool, transport mailworker.Transport
 }
 
 func prepare(ctx context.Context, tx pgx.Tx, d mailworker.Delivery) (mailworker.Prepared, error) {
-	var email, office, room string
-	var eligible bool
+	var (
+		email    *string
+		office   string
+		room     string
+		eligible bool
+	)
 	err := tx.QueryRow(ctx, `SELECT email, office, room, still_eligible
 		FROM app.booking_mail_source
 		WHERE reservation_id = $1`, d.SourceID).Scan(&email, &office, &room, &eligible)
@@ -100,6 +105,9 @@ func prepare(ctx context.Context, tx pgx.Tx, d mailworker.Delivery) (mailworker.
 	if !eligible {
 		return mailworker.Cancel("room_access_revoked"), nil
 	}
+	if email == nil || strings.TrimSpace(*email) == "" {
+		return mailworker.Retry(jobs.ErrMailRecipientMissing), nil
+	}
 	rendered, err := templates.Render(d.TemplateName, d.TemplateVersion, bookingTemplateData{
 		ReservationID: d.SourceID,
 		Office:        office,
@@ -108,5 +116,5 @@ func prepare(ctx context.Context, tx pgx.Tx, d mailworker.Delivery) (mailworker.
 	if err != nil {
 		return mailworker.Prepared{}, err
 	}
-	return mailworker.Ready(email, rendered), nil
+	return mailworker.Ready(*email, rendered), nil
 }

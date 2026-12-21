@@ -3,6 +3,7 @@ package resend
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -14,9 +15,11 @@ import (
 	"net/mail"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"example.com/backend/internal/platform/jobs"
 	mailworker "example.com/backend/internal/platform/mail/worker"
@@ -34,8 +37,11 @@ const (
 	maxTimeoutMillis  = 7000
 )
 
+var accountPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
 type Config struct {
 	BaseURL              string `json:"BaseURL" yaml:"BaseURL"`
+	AccountID            string `json:"AccountID" yaml:"AccountID"`
 	APIKeyFile           string `json:"APIKeyFile" yaml:"APIKeyFile"`
 	CAFile               string `json:",optional" yaml:"CAFile"` //nolint:staticcheck
 	From                 string `json:"From" yaml:"From"`
@@ -59,17 +65,21 @@ func (c Config) Timeout() time.Duration {
 }
 
 type Client struct {
-	baseURL string
-	apiKey  string
-	from    string
-	replyTo string
-	timeout time.Duration
-	http    *http.Client
+	baseURL     string
+	dedupeScope string
+	apiKey      string
+	from        string
+	replyTo     string
+	timeout     time.Duration
+	http        *http.Client
 }
 
 func New(cfg Config) (*Client, error) {
 	parsedURL, err := validateBaseURL(cfg.BaseURL)
 	if err != nil {
+		return nil, jobs.ErrConfig
+	}
+	if !accountPattern.MatchString(cfg.AccountID) {
 		return nil, jobs.ErrConfig
 	}
 	if !validSender(cfg.From) || (cfg.ReplyTo != "" && !validSender(cfg.ReplyTo)) {
@@ -107,11 +117,12 @@ func New(cfg Config) (*Client, error) {
 		IdleConnTimeout:       30 * time.Second,
 	}
 	return &Client{
-		baseURL: parsedURL,
-		apiKey:  apiKey,
-		from:    cfg.From,
-		replyTo: cfg.ReplyTo,
-		timeout: timeout,
+		baseURL:     parsedURL,
+		dedupeScope: providerName + "|" + parsedURL + "|" + cfg.AccountID,
+		apiKey:      apiKey,
+		from:        cfg.From,
+		replyTo:     cfg.ReplyTo,
+		timeout:     timeout,
 		http: &http.Client{
 			Transport: transport,
 			Timeout:   timeout,
@@ -120,6 +131,13 @@ func New(cfg Config) (*Client, error) {
 			},
 		},
 	}, nil
+}
+
+func (c *Client) DedupeScope() string {
+	if c == nil {
+		return ""
+	}
+	return c.dedupeScope
 }
 
 func (c *Client) IdempotencyWindow() time.Duration {
@@ -155,9 +173,9 @@ type apiError struct {
 	Name       string `json:"name"`
 }
 
-func (c *Client) Send(ctx context.Context, req mailworker.ProviderRequest) (mailworker.SendResult, error) {
+func (c *Client) Prepare(req mailworker.ProviderRequest) (mailworker.Outbound, error) {
 	if c == nil || c.http == nil || req.IdempotencyKey == "" || len(req.IdempotencyKey) > 256 {
-		return mailworker.SendResult{}, &mailworker.SendError{
+		return mailworker.Outbound{}, &mailworker.SendError{
 			Kind: mailworker.OutcomeRejectedPermanent,
 			Code: jobs.ErrMailRejected,
 		}
@@ -181,12 +199,27 @@ func (c *Client) Send(ctx context.Context, req mailworker.ProviderRequest) (mail
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return mailworker.SendResult{}, &mailworker.SendError{
+		return mailworker.Outbound{}, &mailworker.SendError{
 			Kind: mailworker.OutcomeRejectedPermanent,
 			Code: jobs.ErrMailRejected,
 		}
 	}
+	h := sha256.New()
+	_, _ = h.Write([]byte(req.IdempotencyKey))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(body)
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	idemKey := req.IdempotencyKey
+	return mailworker.Outbound{
+		RequestSHA256: sum,
+		Send: func(ctx context.Context) (mailworker.SendResult, error) {
+			return c.sendBody(ctx, idemKey, body)
+		},
+	}, nil
+}
 
+func (c *Client) sendBody(ctx context.Context, idemKey string, body []byte) (mailworker.SendResult, error) {
 	var wrote atomic.Bool
 	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GetConn:      func(string) { wrote.Store(false) },
@@ -205,7 +238,7 @@ func (c *Client) Send(ctx context.Context, req mailworker.ProviderRequest) (mail
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
 	httpReq.Header.Set("User-Agent", userAgent)
-	httpReq.Header.Set("Idempotency-Key", req.IdempotencyKey)
+	httpReq.Header.Set("Idempotency-Key", idemKey)
 
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
@@ -322,11 +355,20 @@ func isDialError(err error) bool {
 }
 
 func validateBaseURL(raw string) (string, error) {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if strings.ContainsAny(raw, "|?# \t\r\n") || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
 		return "", errors.New("invalid base url")
 	}
-	return strings.TrimRight(u.String(), "/"), nil
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("invalid base url")
+	}
+	u.Scheme = "https"
+	u.Host = strings.ToLower(u.Host)
+	normalized := strings.TrimRight(u.String(), "/")
+	if len(normalized) > 360 {
+		return "", errors.New("invalid base url")
+	}
+	return normalized, nil
 }
 
 func validSender(raw string) bool {

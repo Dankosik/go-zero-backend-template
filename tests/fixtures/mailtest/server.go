@@ -43,6 +43,7 @@ type StoredEmail struct {
 
 type Server struct {
 	URL        string
+	AccountID  string
 	CAFile     string
 	APIKeyFile string
 	APIKey     string
@@ -50,6 +51,7 @@ type Server struct {
 	srv *httptest.Server
 
 	mu      sync.Mutex
+	apiKey  string
 	calls   int
 	seq     int
 	byKey   map[string]*StoredEmail
@@ -61,10 +63,12 @@ func Start(t *testing.T) *Server {
 	t.Helper()
 	key := string(probe.Password())
 	s := &Server{
-		APIKey:  key,
-		byKey:   make(map[string]*StoredEmail),
-		byID:    make(map[string]*StoredEmail),
-		actions: make(map[string][]Action),
+		AccountID: "test-account",
+		APIKey:    key,
+		apiKey:    key,
+		byKey:     make(map[string]*StoredEmail),
+		byID:      make(map[string]*StoredEmail),
+		actions:   make(map[string][]Action),
 	}
 	s.srv = httptest.NewTLSServer(http.HandlerFunc(s.handle))
 	t.Cleanup(s.srv.Close)
@@ -85,14 +89,33 @@ func Start(t *testing.T) *Server {
 }
 
 func (s *Server) Config(from string) resend.Config {
+	s.mu.Lock()
+	keyFile := s.APIKeyFile
+	accountID := s.AccountID
+	s.mu.Unlock()
 	return resend.Config{
 		BaseURL:              s.URL,
-		APIKeyFile:           s.APIKeyFile,
+		AccountID:            accountID,
+		APIKeyFile:           keyFile,
 		CAFile:               s.CAFile,
 		From:                 from,
 		RequestTimeoutMillis: 2000,
 		MaxWorkers:           2,
 	}
+}
+
+func (s *Server) RotateAPIKey(t *testing.T) string {
+	t.Helper()
+	newKey := string(probe.Password())
+	path := filepath.Join(t.TempDir(), "mail_api_key_rotated")
+	if err := os.WriteFile(path, []byte(newKey+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.apiKey = newKey
+	s.APIKeyFile = path
+	s.mu.Unlock()
+	return newKey
 }
 
 func (s *Server) QueueFor(key string, actions ...Action) {
@@ -139,7 +162,10 @@ func (s *Server) popAction(key string) (Action, bool) {
 }
 
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Authorization") != "Bearer "+s.APIKey {
+	s.mu.Lock()
+	expectedKey := s.apiKey
+	s.mu.Unlock()
+	if r.Header.Get("Authorization") != "Bearer "+expectedKey {
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"statusCode":401,"name":"missing_api_key"}`))
 		return

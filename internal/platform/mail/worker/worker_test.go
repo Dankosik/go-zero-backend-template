@@ -1,39 +1,172 @@
 package mailworker_test
 
 import (
+	"context"
+	"crypto/sha256"
 	"errors"
 	"testing"
 	"time"
 
 	"example.com/backend/internal/platform/jobs"
+	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	mailworker "example.com/backend/internal/platform/mail/worker"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
-func TestWorkerValidationAndHashStability(t *testing.T) {
+type stubTransport struct {
+	scope  string
+	window time.Duration
+}
+
+func (s stubTransport) DedupeScope() string              { return s.scope }
+func (s stubTransport) IdempotencyWindow() time.Duration { return s.window }
+func (s stubTransport) Prepare(mailworker.ProviderRequest) (mailworker.Outbound, error) {
+	return mailworker.Outbound{
+		RequestSHA256: sha256.Sum256([]byte("payload")),
+		Send: func(context.Context) (mailworker.SendResult, error) {
+			return mailworker.SendResult{}, nil
+		},
+	}, nil
+}
+
+func TestWorkerValidation(t *testing.T) {
 	if err := (&mailworker.Worker{}).ValidateWorker(); !errors.Is(err, jobs.ErrRegistry) {
 		t.Fatalf("empty worker returned %v, want ErrRegistry", err)
 	}
-	const deliveryID = "30000000-0000-4000-8000-000000000001"
-	req := mailworker.ProviderRequest{
-		IdempotencyKey: deliveryID,
-		To:             "guest@example.test",
-		Subject:        "Subject",
-		Text:           "Plain",
-		HTML:           "<p>Plain</p>",
-		ReferenceID:    deliveryID,
-		TemplateTag:    "invitation_v1",
+	dummyPool := &pgxpool.Pool{}
+	dummyPrepare := func(context.Context, pgx.Tx, mailworker.Delivery) (mailworker.Prepared, error) {
+		return mailworker.Cancel("noop"), nil
 	}
-	h1 := mailworker.RequestHash(req)
-	h2 := mailworker.RequestHash(req)
-	if h1 != h2 {
-		t.Fatal("request hash is not deterministic")
+	cases := []struct {
+		name string
+		w    *mailworker.Worker
+		ok   bool
+	}{
+		{
+			name: "negative_window_rejected",
+			w: &mailworker.Worker{
+				Pool:      dummyPool,
+				Transport: stubTransport{scope: "resend|https://api.resend.com|acct-1", window: -time.Second},
+				Prepare:   dummyPrepare,
+			},
+			ok: false,
+		},
+		{
+			name: "positive_window_requires_scope",
+			w: &mailworker.Worker{
+				Pool:      dummyPool,
+				Transport: stubTransport{scope: "", window: time.Hour},
+				Prepare:   dummyPrepare,
+			},
+			ok: false,
+		},
+		{
+			name: "zero_window_allows_empty_scope",
+			w: &mailworker.Worker{
+				Pool:      dummyPool,
+				Transport: stubTransport{scope: "", window: 0},
+				Prepare:   dummyPrepare,
+			},
+			ok: true,
+		},
+		{
+			name: "positive_window_with_scope_valid",
+			w: &mailworker.Worker{
+				Pool:      dummyPool,
+				Transport: stubTransport{scope: "resend|https://api.resend.com|acct-1", window: time.Hour},
+				Prepare:   dummyPrepare,
+			},
+			ok: true,
+		},
+		{
+			name: "scope_with_control_char_rejected",
+			w: &mailworker.Worker{
+				Pool:      dummyPool,
+				Transport: stubTransport{scope: "bad\nscope", window: time.Hour},
+				Prepare:   dummyPrepare,
+			},
+			ok: false,
+		},
+		{
+			name: "excessive_send_timeout_rejected",
+			w: &mailworker.Worker{
+				Pool:        dummyPool,
+				Transport:   stubTransport{scope: "resend|https://api.resend.com|acct-1", window: time.Hour},
+				Prepare:     dummyPrepare,
+				SendTimeout: 10 * time.Second,
+			},
+			ok: false,
+		},
 	}
-	req.HTML = "<p>Changed</p>"
-	if mailworker.RequestHash(req) == h1 {
-		t.Fatal("request hash did not change on body edit")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.w.ValidateWorker()
+			if tc.ok && err != nil {
+				t.Fatalf("unexpected validation error: %v", err)
+			}
+			if !tc.ok && !errors.Is(err, jobs.ErrRegistry) {
+				t.Fatalf("got %v, want ErrRegistry", err)
+			}
+		})
 	}
-	w := &mailworker.Worker{SendTimeout: 10 * time.Second}
-	if err := w.ValidateWorker(); !errors.Is(err, jobs.ErrRegistry) {
-		t.Fatalf("excessive send timeout returned %v, want ErrRegistry", err)
+}
+
+func TestWorkContinuesActiveAttemptSpan(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prev)
+		_ = tp.Shutdown(context.Background())
+	})
+
+	parentCtx, parentSpan := tp.Tracer("jobs").Start(t.Context(), "river.attempt")
+	job := &river.Job[mailenqueue.Args]{
+		JobRow: &rivertype.JobRow{
+			Attempt:  2,
+			Queue:    mailenqueue.Queue,
+			Metadata: []byte(`{"traceparent":"00-11111111111111111111111111111111-2222222222222222-01"}`),
+		},
+	}
+	_ = (&mailworker.Worker{}).Work(parentCtx, job)
+	parentSpan.End()
+
+	ended := rec.Ended()
+	if len(ended) < 2 {
+		t.Fatalf("expected 2 spans, got %d", len(ended))
+	}
+	mailSpan := ended[0]
+	if mailSpan.Name() != "mail.send" {
+		t.Fatalf("unexpected first ended span %q", mailSpan.Name())
+	}
+	if mailSpan.SpanContext().TraceID() != parentSpan.SpanContext().TraceID() {
+		t.Fatalf("mail.send started independent trace %s, want parent %s",
+			mailSpan.SpanContext().TraceID(), parentSpan.SpanContext().TraceID())
+	}
+	if mailSpan.Parent().SpanID() != parentSpan.SpanContext().SpanID() {
+		t.Fatalf("mail.send parent %s, want %s", mailSpan.Parent().SpanID(), parentSpan.SpanContext().SpanID())
+	}
+	if len(mailSpan.Links()) != 0 {
+		t.Fatalf("mail.send unexpectedly re-extracted traceparent links: %+v", mailSpan.Links())
+	}
+
+	rec.Reset()
+	_ = (&mailworker.Worker{}).Work(t.Context(), &river.Job[mailenqueue.Args]{
+		JobRow: &rivertype.JobRow{
+			Attempt:  1,
+			Queue:    mailenqueue.Queue,
+			Metadata: []byte(`{"traceparent":"00-11111111111111111111111111111111-2222222222222222-01"}`),
+		},
+	})
+	fallback := rec.Ended()
+	if len(fallback) != 1 || fallback[0].SpanContext().TraceID().String() != "11111111111111111111111111111111" {
+		t.Fatalf("fallback without active span did not continue metadata traceparent: %+v", fallback)
 	}
 }

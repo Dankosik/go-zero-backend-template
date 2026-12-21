@@ -63,7 +63,7 @@ The worker logs queue, kind, attempt, duration, overdue milliseconds, outcome an
 | `publication_rejected` | The broker returned a structured client error for this publish. |
 | `publication_unconfirmed` | The publisher was called and acceptance remains unknown. Inspect retained evidence and reuse the original event ID and bytes. |
 | `mail_rejected`, `mail_render_failed` | Permanent validation or template failure; the job is cancelled with the safe code preserved. |
-| `mail_auth_or_domain`, `mail_rate_limited`, `mail_unavailable` | Provider refused or was unreachable before sending; retryable without recording external uncertainty. |
+| `mail_auth_or_domain`, `mail_rate_limited`, `mail_unavailable`, `mail_recipient_missing` | Provider refused, was unreachable before sending, or recipient contact is temporarily missing; retryable without recording external uncertainty. |
 | `mail_unconfirmed`, `mail_invalid_reply`, `mail_concurrent` | External mail outcome is unknown; safe to retry only within the provider's idempotency window. |
 | `mail_conflict`, `mail_reconciliation_required`, `mail_revoked_after_uncertain` | Automatic dispatch stopped; operator reconciliation is required before any new send. |
 | `job_failed`, `job_panic` | A worker error outside the known reasons or a recovered panic consumed an attempt. |

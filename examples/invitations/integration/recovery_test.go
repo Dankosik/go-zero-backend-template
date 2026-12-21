@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -41,20 +42,57 @@ func (s *stopAfterCompletion) TraceQueryEnd(ctx context.Context, c *pgx.Conn, q 
 	}
 }
 
+type queryHook struct {
+	startMatch string
+	endMatch   string
+	startOnce  sync.Once
+	endOnce    sync.Once
+	onStart    func()
+	onEnd      func()
+}
+
+func (h *queryHook) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if h.startMatch != "" && strings.Contains(q.SQL, h.startMatch) && h.onStart != nil {
+		h.startOnce.Do(h.onStart)
+	}
+	if h.endMatch != "" && strings.Contains(q.SQL, h.endMatch) {
+		return context.WithValue(ctx, h, true)
+	}
+	return ctx
+}
+
+func (h *queryHook) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryEndData) {
+	if ctx.Value(h) == true && q.Err == nil && h.onEnd != nil {
+		h.endOnce.Do(h.onEnd)
+	}
+}
+
+type brokenOutboundTransport struct {
+	out mailworker.Outbound
+}
+
+func (brokenOutboundTransport) DedupeScope() string              { return "broken|https://broken.test|acct" }
+func (brokenOutboundTransport) IdempotencyWindow() time.Duration { return time.Hour }
+func (b brokenOutboundTransport) Prepare(mailworker.ProviderRequest) (mailworker.Outbound, error) {
+	return b.out, nil
+}
+
 type zeroWindowTransport struct {
 	inner mailworker.Transport
 }
 
-func (z zeroWindowTransport) Send(ctx context.Context, req mailworker.ProviderRequest) (mailworker.SendResult, error) {
-	return z.inner.Send(ctx, req)
-}
+func (zeroWindowTransport) DedupeScope() string { return "" }
 
 func (zeroWindowTransport) IdempotencyWindow() time.Duration { return 0 }
+
+func (z zeroWindowTransport) Prepare(req mailworker.ProviderRequest) (mailworker.Outbound, error) {
+	return z.inner.Prepare(req)
+}
 
 func TestInvitationDispatch(t *testing.T) {
 	cluster := pgtest.Start(t)
 	provisionDelivery(t, cluster, "../jobs")
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	admin, err := pgx.Connect(ctx, cluster.AdminDSN("invitations"))
 	check(t, err)
@@ -320,7 +358,7 @@ func TestInvitationDispatch(t *testing.T) {
 	crashedDelivery := createInvitation(crashedTx1, "crashed@example.test")
 	crashedRendered, err := worker.RenderInvitation(1, crashedTx1)
 	check(t, err)
-	crashedHash := mailworker.RequestHash(mailworker.ProviderRequest{
+	crashedOut, err := client.Prepare(mailworker.ProviderRequest{
 		IdempotencyKey: crashedDelivery,
 		To:             "crashed@example.test",
 		Subject:        crashedRendered.Subject,
@@ -329,11 +367,12 @@ func TestInvitationDispatch(t *testing.T) {
 		ReferenceID:    crashedDelivery,
 		TemplateTag:    "invitation_v1",
 	})
+	check(t, err)
 	exec(`UPDATE app.mail_deliveries
 		SET status='dispatching', active_attempt_id=$2, attempt_count=1,
 			first_attempted_at=now()-interval '2 minutes', last_attempted_at=now()-interval '2 minutes',
-			request_sha256=$3
-		WHERE delivery_id=$1`, crashedDelivery, uuid.NewString(), crashedHash[:])
+			dedupe_scope=$3, request_sha256=$4
+		WHERE delivery_id=$1`, crashedDelivery, uuid.NewString(), client.DedupeScope(), crashedOut.RequestSHA256[:])
 	runUntil(client, `SELECT status='accepted' AND attempt_count=2 FROM app.mail_deliveries WHERE delivery_id=$1`, crashedDelivery)
 
 	driftDelivery := createInvitation(driftID, "drift@example.test")
@@ -341,8 +380,8 @@ func TestInvitationDispatch(t *testing.T) {
 	exec(`UPDATE app.mail_deliveries
 		SET status='uncertain', uncertain_since=now()-interval '1 minute', attempt_count=1,
 			first_attempted_at=now()-interval '1 minute', last_attempted_at=now()-interval '1 minute',
-			request_sha256=$2
-		WHERE delivery_id=$1`, driftDelivery, badHash[:])
+			dedupe_scope=$2, request_sha256=$3
+		WHERE delivery_id=$1`, driftDelivery, client.DedupeScope(), badHash[:])
 	callsBeforeDrift := mailSrv.Calls()
 	runUntil(client, `SELECT status='needs_reconciliation' AND last_error_code='mail_conflict' FROM app.mail_deliveries WHERE delivery_id=$1`, driftDelivery)
 	if mailSrv.Calls() != callsBeforeDrift {
@@ -444,4 +483,309 @@ func TestInvitationDispatch(t *testing.T) {
 		FROM app.river_job WHERE args->>'delivery_id'=$1`, renderDelivery)
 	assert(`SELECT state='cancelled' AND errors[2]->>'error'='JobCancelError: mail_reconciliation_required'
 		FROM app.river_job WHERE args->>'delivery_id'=$1`, expAfterDelivery)
+
+	const (
+		restartFromID    = "9e5cd30f-cea4-4c33-9bbc-247cd68a0539"
+		restartReplyToID = "ae5cd30f-cea4-4c33-9bbc-247cd68a0540"
+		restartServerID  = "be5cd30f-cea4-4c33-9bbc-247cd68a0541"
+		restartAccountID = "de5cd30f-cea4-4c33-9bbc-247cd68a0543"
+		restartRotatedID = "ee5cd30f-cea4-4c33-9bbc-247cd68a0544"
+		lockExpirePreID  = "ce5cd30f-cea4-4c33-9bbc-247cd68a0542"
+	)
+	restartFromDel := createInvitation(restartFromID, "restart-from@example.test")
+	restartReplyToDel := createInvitation(restartReplyToID, "restart-replyto@example.test")
+	restartServerDel := createInvitation(restartServerID, "restart-server@example.test")
+	restartAccountDel := createInvitation(restartAccountID, "restart-account@example.test")
+	restartRotatedDel := createInvitation(restartRotatedID, "restart-rotated@example.test")
+	mailSrv.QueueFor(restartFromDel, mailtest.Action{DropAfterAccept: true})
+	mailSrv.QueueFor(restartReplyToDel, mailtest.Action{DropAfterAccept: true})
+	mailSrv.QueueFor(restartServerDel, mailtest.Action{DropAfterAccept: true})
+	mailSrv.QueueFor(restartAccountDel, mailtest.Action{DropAfterAccept: true})
+	mailSrv.QueueFor(restartRotatedDel, mailtest.Action{DropAfterAccept: true})
+	runUntil(client, `SELECT (SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$1)
+		AND (SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$2)
+		AND (SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$3)
+		AND (SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$4)
+		AND (SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$5)
+		AND NOT EXISTS (SELECT FROM app.river_job WHERE state='running')`,
+		restartFromDel, restartReplyToDel, restartServerDel, restartAccountDel, restartRotatedDel)
+
+	exec("UPDATE app.river_job SET state='scheduled', scheduled_at=now()+interval '1 hour' WHERE state IN ('available','retryable') AND finalized_at IS NULL")
+
+	changedFromClient, err := resend.New(mailSrv.Config("Changed <other@example.test>"))
+	check(t, err)
+	callsBeforeFrom := mailSrv.Calls()
+	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", restartFromDel)
+	runUntil(changedFromClient, `SELECT state IN ('cancelled','completed') FROM app.river_job WHERE args->>'delivery_id'=$1`, restartFromDel)
+	if mailSrv.Calls() != callsBeforeFrom {
+		t.Fatalf("changed From made %d unexpected HTTP calls", mailSrv.Calls()-callsBeforeFrom)
+	}
+	assert(`SELECT status='needs_reconciliation' AND last_error_code='mail_conflict' FROM app.mail_deliveries WHERE delivery_id=$1`, restartFromDel)
+
+	replyToCfg := mailSrv.Config("Invitations <no-reply@example.test>")
+	replyToCfg.ReplyTo = "replies@example.test"
+	changedReplyToClient, err := resend.New(replyToCfg)
+	check(t, err)
+	callsBeforeReplyTo := mailSrv.Calls()
+	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", restartReplyToDel)
+	runUntil(changedReplyToClient, `SELECT state IN ('cancelled','completed') FROM app.river_job WHERE args->>'delivery_id'=$1`, restartReplyToDel)
+	if mailSrv.Calls() != callsBeforeReplyTo {
+		t.Fatalf("changed ReplyTo made %d unexpected HTTP calls", mailSrv.Calls()-callsBeforeReplyTo)
+	}
+	assert(`SELECT status='needs_reconciliation' AND last_error_code='mail_conflict' FROM app.mail_deliveries WHERE delivery_id=$1`, restartReplyToDel)
+
+	mailSrv2 := mailtest.Start(t)
+	otherServerClient, err := resend.New(mailSrv2.Config("Invitations <no-reply@example.test>"))
+	check(t, err)
+	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", restartServerDel)
+	runUntil(otherServerClient, `SELECT state IN ('cancelled','completed') FROM app.river_job WHERE args->>'delivery_id'=$1`, restartServerDel)
+	if mailSrv2.Calls() != 0 {
+		t.Fatalf("second provider server received %d calls, want 0", mailSrv2.Calls())
+	}
+	assert(`SELECT status='needs_reconciliation' AND last_error_code='mail_reconciliation_required' FROM app.mail_deliveries WHERE delivery_id=$1`, restartServerDel)
+
+	otherAcctCfg := mailSrv.Config("Invitations <no-reply@example.test>")
+	otherAcctCfg.AccountID = "different-account"
+	otherAcctClient, err := resend.New(otherAcctCfg)
+	check(t, err)
+	callsBeforeAcct := mailSrv.Calls()
+	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", restartAccountDel)
+	runUntil(otherAcctClient, `SELECT state IN ('cancelled','completed') FROM app.river_job WHERE args->>'delivery_id'=$1`, restartAccountDel)
+	if mailSrv.Calls() != callsBeforeAcct {
+		t.Fatalf("changed AccountID made %d unexpected HTTP calls", mailSrv.Calls()-callsBeforeAcct)
+	}
+	assert(`SELECT status='needs_reconciliation' AND last_error_code='mail_reconciliation_required' FROM app.mail_deliveries WHERE delivery_id=$1`, restartAccountDel)
+
+	storedRotatedBefore, ok := mailSrv.ByKey(restartRotatedDel)
+	if !ok {
+		t.Fatal("expected provider to have accepted restartRotatedDel before drop")
+	}
+	rotatedKey := mailSrv.RotateAPIKey(t)
+	rotatedClient, err := resend.New(mailSrv.Config("Invitations <no-reply@example.test>"))
+	check(t, err)
+	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", restartRotatedDel)
+	runUntil(rotatedClient, `SELECT status='accepted' AND provider_replayed=true AND attempt_count=2
+		AND provider_message_id=$2 FROM app.mail_deliveries WHERE delivery_id=$1`,
+		restartRotatedDel, storedRotatedBefore.ID)
+	assert(`SELECT NOT EXISTS (
+		SELECT FROM app.river_job, unnest(errors) AS e
+		WHERE e::text LIKE '%` + rotatedKey + `%'
+	)`)
+	client = rotatedClient
+
+	runHooked := func(hook *queryHook, cond string, args ...any) {
+		t.Helper()
+		run, stop := context.WithCancel(ctx)
+		cfg := pool.Config()
+		cfg.ConnConfig.Tracer = hook
+		hookPool, err := pgxpool.NewWithConfig(run, cfg)
+		check(t, err)
+		defer hookPool.Close()
+		done := make(chan error, 1)
+		go func() { done <- worker.Run(run, hookPool, client, 1, 2*time.Second) }()
+		defer func() {
+			stop()
+			check(t, <-done)
+		}()
+		for !matches(cond, args...) {
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+
+	lockConn, err := pgx.Connect(ctx, cluster.AdminDSN("invitations"))
+	check(t, err)
+	defer lockConn.Close(t.Context())
+	var hookErrMu sync.Mutex
+	var hookErr error
+	recordHookErr := func(err error) {
+		if err == nil {
+			return
+		}
+		hookErrMu.Lock()
+		if hookErr == nil {
+			hookErr = err
+		}
+		hookErrMu.Unlock()
+	}
+	checkHookErr := func() {
+		t.Helper()
+		hookErrMu.Lock()
+		err := hookErr
+		hookErr = nil
+		hookErrMu.Unlock()
+		check(t, err)
+	}
+	waitUntilClock := func(query string, arg any) {
+		for {
+			var passed bool
+			if err := lockConn.QueryRow(ctx, query, arg).Scan(&passed); err != nil {
+				recordHookErr(err)
+				return
+			}
+			if passed {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	lockExpirePreDel := createInvitation(lockExpirePreID, "lock-expire-pre@example.test")
+	callsBeforeLockExp := mailSrv.Calls()
+	preReached := false
+	runHooked(&queryHook{
+		startMatch: "FROM app.mail_deliveries",
+		endMatch:   "FROM app.invitation_mail_source",
+		onStart: func() {
+			_, err := lockConn.Exec(ctx, "UPDATE app.mail_deliveries SET send_by=clock_timestamp()+interval '400 milliseconds' WHERE delivery_id=$1", lockExpirePreDel)
+			recordHookErr(err)
+		},
+		onEnd: func() {
+			preReached = true
+			waitUntilClock("SELECT clock_timestamp() >= send_by + interval '20 milliseconds' FROM app.mail_deliveries WHERE delivery_id=$1", lockExpirePreDel)
+		},
+	}, `SELECT state IN ('completed','cancelled') FROM app.river_job WHERE args->>'delivery_id'=$1`, lockExpirePreDel)
+	checkHookErr()
+	if !preReached {
+		t.Fatal("pre-send expiry test did not reach Prepare before send_by")
+	}
+	if mailSrv.Calls() != callsBeforeLockExp {
+		t.Fatalf("expired delivery during Prepare made %d HTTP calls, want 0", mailSrv.Calls()-callsBeforeLockExp)
+	}
+	assert(`SELECT d.status='cancelled' AND d.cancel_reason='expired' AND d.attempt_count=0
+		AND j.state='completed' AND j.attempt=1
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, lockExpirePreDel)
+
+	const (
+		lockExpireUncID = "fe5cd30f-cea4-4c33-9bbc-247cd68a0545"
+		lockWindowUncID = "0e5cd30f-cea4-4c33-9bbc-247cd68a0546"
+		lockRowExpID    = "1f5cd30f-cea4-4c33-9bbc-247cd68a0547"
+		unc429ID        = "2f5cd30f-cea4-4c33-9bbc-247cd68a0548"
+		nilSendID       = "3f5cd30f-cea4-4c33-9bbc-247cd68a0549"
+		zeroHashID      = "4f5cd30f-cea4-4c33-9bbc-247cd68a0550"
+	)
+	lockExpireUncDel := createInvitation(lockExpireUncID, "lock-expire-unc@example.test")
+	mailSrv.QueueFor(lockExpireUncDel, mailtest.Action{DropAfterAccept: true})
+	runUntil(client, `SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$1`, lockExpireUncDel)
+
+	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", lockExpireUncDel)
+	callsBeforeUncExp := mailSrv.Calls()
+	uncExpReached := false
+	runHooked(&queryHook{
+		startMatch: "FROM app.mail_deliveries",
+		endMatch:   "FROM app.invitation_mail_source",
+		onStart: func() {
+			_, err := lockConn.Exec(ctx, "UPDATE app.mail_deliveries SET send_by=clock_timestamp()+interval '400 milliseconds' WHERE delivery_id=$1", lockExpireUncDel)
+			recordHookErr(err)
+		},
+		onEnd: func() {
+			uncExpReached = true
+			waitUntilClock("SELECT clock_timestamp() >= send_by + interval '20 milliseconds' FROM app.mail_deliveries WHERE delivery_id=$1", lockExpireUncDel)
+		},
+	}, `SELECT state IN ('completed','cancelled') FROM app.river_job WHERE args->>'delivery_id'=$1`, lockExpireUncDel)
+	checkHookErr()
+	if !uncExpReached {
+		t.Fatal("uncertain send_by expiry test did not reach Prepare before send_by")
+	}
+	if mailSrv.Calls() != callsBeforeUncExp {
+		t.Fatalf("uncertain delivery crossing send_by during Prepare made %d HTTP calls, want 0", mailSrv.Calls()-callsBeforeUncExp)
+	}
+	assert(`SELECT d.status='needs_reconciliation' AND d.last_error_code='mail_reconciliation_required'
+		AND d.attempt_count=1 AND j.state='cancelled' AND j.attempt=2
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, lockExpireUncDel)
+
+	lockWindowUncDel := createInvitation(lockWindowUncID, "lock-window-unc@example.test")
+	mailSrv.QueueFor(lockWindowUncDel, mailtest.Action{DropAfterAccept: true})
+	runUntil(client, `SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$1`, lockWindowUncDel)
+
+	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", lockWindowUncDel)
+	callsBeforeWinExp := mailSrv.Calls()
+	winReached := false
+	runHooked(&queryHook{
+		startMatch: "FROM app.mail_deliveries",
+		endMatch:   "FROM app.invitation_mail_source",
+		onStart: func() {
+			_, err := lockConn.Exec(ctx, "UPDATE app.mail_deliveries SET uncertain_since=clock_timestamp()-interval '22 hours'+interval '400 milliseconds' WHERE delivery_id=$1", lockWindowUncDel)
+			recordHookErr(err)
+		},
+		onEnd: func() {
+			winReached = true
+			waitUntilClock("SELECT clock_timestamp() >= uncertain_since + interval '22 hours 20 milliseconds' FROM app.mail_deliveries WHERE delivery_id=$1", lockWindowUncDel)
+		},
+	}, `SELECT state IN ('completed','cancelled') FROM app.river_job WHERE args->>'delivery_id'=$1`, lockWindowUncDel)
+	checkHookErr()
+	if !winReached {
+		t.Fatal("uncertain idempotency window expiry test did not reach Prepare before window")
+	}
+	if mailSrv.Calls() != callsBeforeWinExp {
+		t.Fatalf("uncertain delivery crossing idempotency window during Prepare made %d HTTP calls, want 0", mailSrv.Calls()-callsBeforeWinExp)
+	}
+	assert(`SELECT d.status='needs_reconciliation' AND d.last_error_code='mail_reconciliation_required'
+		AND d.attempt_count=1 AND j.state='cancelled' AND j.attempt=2
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, lockWindowUncDel)
+
+	lockRowExpDel := createInvitation(lockRowExpID, "lock-row-exp@example.test")
+	lockTx, err := lockConn.Begin(ctx)
+	check(t, err)
+	var lockedID string
+	check(t, lockTx.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE delivery_id=$1 FOR UPDATE", lockRowExpDel).Scan(&lockedID))
+	rowQueryStarted := make(chan struct{})
+	lockReleaseDone := make(chan error, 1)
+	go func() {
+		<-rowQueryStarted
+		if _, err := lockTx.Exec(ctx, "UPDATE app.mail_deliveries SET send_by=clock_timestamp()+interval '15 milliseconds' WHERE delivery_id=$1", lockRowExpDel); err != nil {
+			lockReleaseDone <- err
+			return
+		}
+		for {
+			var passed bool
+			if err := lockTx.QueryRow(ctx, "SELECT clock_timestamp() >= send_by + interval '5 milliseconds' FROM app.mail_deliveries WHERE delivery_id=$1", lockRowExpDel).Scan(&passed); err != nil {
+				lockReleaseDone <- err
+				return
+			}
+			if passed {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		lockReleaseDone <- lockTx.Commit(ctx)
+	}()
+	callsBeforeRowExp := mailSrv.Calls()
+	runHooked(&queryHook{
+		startMatch: "FROM app.mail_deliveries",
+		onStart:    func() { close(rowQueryStarted) },
+	}, `SELECT state IN ('completed','cancelled') FROM app.river_job WHERE args->>'delivery_id'=$1`, lockRowExpDel)
+	check(t, <-lockReleaseDone)
+	if mailSrv.Calls() != callsBeforeRowExp {
+		t.Fatalf("delivery crossing send_by during mail_deliveries FOR UPDATE wait made %d HTTP calls, want 0", mailSrv.Calls()-callsBeforeRowExp)
+	}
+	assert(`SELECT d.status='cancelled' AND d.cancel_reason='expired' AND d.attempt_count=0 AND j.state='completed'
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, lockRowExpDel)
+
+	unc429Del := createInvitation(unc429ID, "unc-429@example.test")
+	mailSrv.QueueFor(unc429Del,
+		mailtest.Action{DropAfterAccept: true},
+		mailtest.Action{Status: 429, ErrorName: "rate_limit_exceeded"},
+	)
+	runUntil(client, `SELECT status='uncertain' AND uncertain_since IS NOT NULL FROM app.mail_deliveries WHERE delivery_id=$1`, unc429Del)
+	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", unc429Del)
+	runUntil(client, `SELECT status='uncertain' AND uncertain_since IS NOT NULL AND last_error_code='mail_rate_limited'
+		AND attempt_count=2 FROM app.mail_deliveries WHERE delivery_id=$1`, unc429Del)
+	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", unc429Del)
+	runUntil(client, `SELECT status='accepted' AND provider_replayed=true AND attempt_count=3
+		FROM app.mail_deliveries WHERE delivery_id=$1`, unc429Del)
+
+	nilSendDel := createInvitation(nilSendID, "nil-send@example.test")
+	runUntil(brokenOutboundTransport{out: mailworker.Outbound{RequestSHA256: sha256.Sum256([]byte("x"))}},
+		`SELECT status='failed_permanent' AND last_error_code='mail_render_failed' AND attempt_count=0
+			FROM app.mail_deliveries WHERE delivery_id=$1`, nilSendDel)
+
+	zeroHashDel := createInvitation(zeroHashID, "zero-hash@example.test")
+	runUntil(brokenOutboundTransport{out: mailworker.Outbound{Send: func(context.Context) (mailworker.SendResult, error) {
+		return mailworker.SendResult{}, errors.New("must not send")
+	}}}, `SELECT status='failed_permanent' AND last_error_code='mail_render_failed' AND attempt_count=0
+		FROM app.mail_deliveries WHERE delivery_id=$1`, zeroHashDel)
 }

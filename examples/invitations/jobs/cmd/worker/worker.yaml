@@ -7,6 +7,7 @@ Postgres:
   MaxConns: 8
 Mail:
   BaseURL: https://127.0.0.1:9444
+  AccountID: invitations-local
   APIKeyFile: /config/mail_api_key
   CAFile: /config/mail.crt
   From: Invitations <no-reply@example.test>

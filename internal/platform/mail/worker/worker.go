@@ -10,6 +10,7 @@ import (
 	"net/mail"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"example.com/backend/internal/platform/jobs"
@@ -78,9 +79,9 @@ type ProviderRequest struct {
 	TemplateTag    string `json:"template_tag"`
 }
 
-func RequestHash(req ProviderRequest) [32]byte {
-	data, _ := json.Marshal(req)
-	return sha256.Sum256(data)
+type Outbound struct {
+	RequestSHA256 [sha256.Size]byte
+	Send          func(ctx context.Context) (SendResult, error)
 }
 
 type SendResult struct {
@@ -90,8 +91,9 @@ type SendResult struct {
 }
 
 type Transport interface {
-	Send(ctx context.Context, req ProviderRequest) (SendResult, error)
+	DedupeScope() string
 	IdempotencyWindow() time.Duration
+	Prepare(req ProviderRequest) (Outbound, error)
 }
 
 type Delivery struct {
@@ -106,6 +108,7 @@ type Delivery struct {
 
 type Prepared struct {
 	Eligible     bool
+	RetryErr     error
 	CancelReason string
 	To           string
 	ReplyTo      string
@@ -131,11 +134,18 @@ func Cancel(reason string) Prepared {
 	}
 }
 
+func Retry(err error) Prepared {
+	if err == nil {
+		err = jobs.ErrMailUnavailable
+	}
+	return Prepared{RetryErr: err}
+}
+
 func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	var ok bool
 	err := pool.QueryRow(ctx, `SELECT has_table_privilege('app.mail_deliveries', 'SELECT')
 		AND (SELECT bool_and(has_column_privilege('app.mail_deliveries', col, 'UPDATE'))
-			FROM unnest(ARRAY['status','request_sha256','active_attempt_id','attempt_count',
+			FROM unnest(ARRAY['status','dedupe_scope','request_sha256','active_attempt_id','attempt_count',
 				'first_attempted_at','last_attempted_at','uncertain_since',
 				'provider_name','provider_message_id','provider_replayed',
 				'cancel_reason','last_error_code','river_job_id','accepted_at','finalized_at']) AS col)`).Scan(&ok)
@@ -160,13 +170,33 @@ func (w *Worker) ValidateWorker() error {
 	if w.SendTimeout < 0 || w.SendTimeout > maxSendTimeout {
 		return jobs.ErrRegistry
 	}
+	if w.Transport.IdempotencyWindow() < 0 {
+		return jobs.ErrRegistry
+	}
+	scope := w.Transport.DedupeScope()
+	if !cleanScope(scope) {
+		return jobs.ErrRegistry
+	}
+	if w.Transport.IdempotencyWindow() > 0 && scope == "" {
+		return jobs.ErrRegistry
+	}
 	return nil
+}
+
+func cleanScope(s string) bool {
+	if s == "" {
+		return true
+	}
+	if len(s) > 512 || strings.TrimSpace(s) != s || !utf8.ValidString(s) {
+		return false
+	}
+	return strings.IndexFunc(s, unicode.IsControl) < 0
 }
 
 type claimResult struct {
 	done      bool
 	attemptID uuid.UUID
-	req       ProviderRequest
+	send      func(ctx context.Context) (SendResult, error)
 }
 
 func (w *Worker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) error {
@@ -188,7 +218,7 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) err
 		timeout = defaultSendTimeout
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, timeout)
-	res, sendErr := w.Transport.Send(sendCtx, claim.req)
+	res, sendErr := claim.send(sendCtx)
 	cancel()
 	return w.finishAttempt(ctx, job, deliveryID, claim.attemptID, res, sendErr)
 }
@@ -203,6 +233,7 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[mailenqueue.Ar
 	var (
 		d              Delivery
 		status         string
+		savedScope     *string
 		savedHash      []byte
 		firstAttempted *time.Time
 		lastAttempted  *time.Time
@@ -211,13 +242,13 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[mailenqueue.Ar
 	)
 	d.ID = deliveryID.String()
 	err = tx.QueryRow(ctx, `SELECT delivery_key, source_kind, source_id::text, template_name,
-			template_version, send_by, status, request_sha256, first_attempted_at,
-			last_attempted_at, uncertain_since, statement_timestamp()
+			template_version, send_by, status, dedupe_scope, request_sha256, first_attempted_at,
+			last_attempted_at, uncertain_since, clock_timestamp()
 		FROM app.mail_deliveries
 		WHERE delivery_id = $1
 		FOR UPDATE`, deliveryID).Scan(
 		&d.DeliveryKey, &d.SourceKind, &d.SourceID, &d.TemplateName,
-		&d.TemplateVersion, &d.SendBy, &status, &savedHash, &firstAttempted,
+		&d.TemplateVersion, &d.SendBy, &status, &savedScope, &savedHash, &firstAttempted,
 		&lastAttempted, &uncertainSince, &dbNow,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -239,7 +270,7 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[mailenqueue.Ar
 		return claimResult{}, river.JobCancel(jobs.ErrMailReconciliationRequired)
 	}
 
-	hadUncertain := status == "uncertain" || status == "dispatching"
+	hadUncertain := status == "uncertain" || status == "dispatching" || uncertainSince != nil
 	var effectiveUncertain time.Time
 	if hadUncertain {
 		switch {
@@ -294,6 +325,18 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[mailenqueue.Ar
 		return claimResult{}, preSendError(ctx, err)
 	}
 
+	if prepared.RetryErr != nil {
+		code := safePrepareRetryError(prepared.RetryErr)
+		var uncertainArg *time.Time
+		if hadUncertain {
+			uncertainArg = &effectiveUncertain
+		}
+		if err := markPrepareRetry(ctx, tx, deliveryID, job.ID, hadUncertain, uncertainArg, code); err != nil {
+			return claimResult{}, preSendError(ctx, err)
+		}
+		return claimResult{}, code
+	}
+
 	if !prepared.Eligible {
 		reason := strings.TrimSpace(prepared.CancelReason)
 		if reason == "" {
@@ -325,15 +368,35 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[mailenqueue.Ar
 		return claimResult{}, river.JobCancel(jobs.ErrMailRenderFailed)
 	}
 
-	hash := RequestHash(req)
-	if len(savedHash) == sha256.Size && !bytes.Equal(savedHash, hash[:]) {
-		if !hadUncertain {
-			effectiveUncertain = dbNow
+	outbound, err := w.Transport.Prepare(req)
+	var zeroHash [sha256.Size]byte
+	if err != nil || outbound.Send == nil || outbound.RequestSHA256 == zeroHash {
+		if hadUncertain {
+			if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailRenderFailed); err != nil {
+				return claimResult{}, preSendError(ctx, err)
+			}
+		} else {
+			if err := markPermanentFailure(ctx, tx, deliveryID, job.ID, jobs.ErrMailRenderFailed); err != nil {
+				return claimResult{}, preSendError(ctx, err)
+			}
 		}
-		if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailConflict); err != nil {
-			return claimResult{}, preSendError(ctx, err)
+		return claimResult{}, river.JobCancel(jobs.ErrMailRenderFailed)
+	}
+
+	currentScope := w.Transport.DedupeScope()
+	if hadUncertain {
+		if savedScope == nil || *savedScope == "" || currentScope == "" || *savedScope != currentScope {
+			if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailReconciliationRequired); err != nil {
+				return claimResult{}, preSendError(ctx, err)
+			}
+			return claimResult{}, river.JobCancel(jobs.ErrMailReconciliationRequired)
 		}
-		return claimResult{}, river.JobCancel(jobs.ErrMailConflict)
+		if len(savedHash) != sha256.Size || !bytes.Equal(savedHash, outbound.RequestSHA256[:]) {
+			if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailConflict); err != nil {
+				return claimResult{}, preSendError(ctx, err)
+			}
+			return claimResult{}, river.JobCancel(jobs.ErrMailConflict)
+		}
 	}
 
 	attemptID, err := uuid.NewV7()
@@ -341,27 +404,51 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[mailenqueue.Ar
 		return claimResult{}, err
 	}
 	var uncertainArg *time.Time
+	var windowDeadline *time.Time
 	if hadUncertain {
 		uncertainArg = &effectiveUncertain
+		deadline := effectiveUncertain.Add(w.Transport.IdempotencyWindow())
+		windowDeadline = &deadline
 	}
-	_, err = tx.Exec(ctx, `UPDATE app.mail_deliveries
+	var scopeArg *string
+	if currentScope != "" {
+		scopeArg = &currentScope
+	}
+	tag, err := tx.Exec(ctx, `WITH decision AS (SELECT clock_timestamp() AS now)
+		UPDATE app.mail_deliveries d
 		SET status = 'dispatching',
-			request_sha256 = COALESCE(request_sha256, $2),
+			dedupe_scope = CASE WHEN $6 THEN d.dedupe_scope ELSE $7::text END,
+			request_sha256 = CASE WHEN $6 THEN d.request_sha256 ELSE $2 END,
 			active_attempt_id = $3,
-			attempt_count = attempt_count + 1,
-			first_attempted_at = COALESCE(first_attempted_at, statement_timestamp()),
-			last_attempted_at = statement_timestamp(),
-			uncertain_since = COALESCE(uncertain_since, $4),
+			attempt_count = d.attempt_count + 1,
+			first_attempted_at = COALESCE(d.first_attempted_at, decision.now),
+			last_attempted_at = decision.now,
+			uncertain_since = COALESCE(d.uncertain_since, $4::timestamptz),
 			river_job_id = $5
-		WHERE delivery_id = $1`,
-		deliveryID, hash[:], attemptID, uncertainArg, job.ID)
+		FROM decision
+		WHERE d.delivery_id = $1
+			AND decision.now < d.send_by
+			AND (NOT $6 OR decision.now < $8::timestamptz)`,
+		deliveryID, outbound.RequestSHA256[:], attemptID, uncertainArg, job.ID, hadUncertain, scopeArg, windowDeadline)
 	if err != nil {
 		return claimResult{}, preSendError(ctx, err)
+	}
+	if tag.RowsAffected() == 0 {
+		if !hadUncertain {
+			if err := cancelAndComplete(ctx, tx, job, deliveryID, "expired"); err != nil {
+				return claimResult{}, preSendError(ctx, err)
+			}
+			return claimResult{done: true}, nil
+		}
+		if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailReconciliationRequired); err != nil {
+			return claimResult{}, preSendError(ctx, err)
+		}
+		return claimResult{}, river.JobCancel(jobs.ErrMailReconciliationRequired)
 	}
 	if err := postgres.Commit(ctx, tx); err != nil {
 		return claimResult{}, preSendError(ctx, err)
 	}
-	return claimResult{attemptID: attemptID, req: req}, nil
+	return claimResult{attemptID: attemptID, send: outbound.Send}, nil
 }
 
 func (w *Worker) finishAttempt(ctx context.Context, job *river.Job[mailenqueue.Args], deliveryID, attemptID uuid.UUID, res SendResult, sendErr error) error {
@@ -394,8 +481,8 @@ func (w *Worker) finishAttempt(ctx context.Context, job *river.Job[mailenqueue.A
 				provider_message_id = $3,
 				provider_replayed = $4,
 				last_error_code = NULL,
-				accepted_at = statement_timestamp(),
-				finalized_at = statement_timestamp()
+				accepted_at = clock_timestamp(),
+				finalized_at = clock_timestamp()
 			WHERE delivery_id = $1 AND active_attempt_id = $5`,
 			deliveryID, res.ProviderName, res.ProviderMessageID, res.Replayed, attemptID)
 		if err != nil || tag.RowsAffected() != 1 {
@@ -422,7 +509,7 @@ func (w *Worker) finishAttempt(ctx context.Context, job *river.Job[mailenqueue.A
 				SET status = 'needs_reconciliation',
 					active_attempt_id = NULL,
 					last_error_code = $2,
-					finalized_at = statement_timestamp()
+					finalized_at = clock_timestamp()
 				WHERE delivery_id = $1 AND active_attempt_id = $3`,
 				deliveryID, jobs.ErrMailReconciliationRequired.Error(), attemptID)
 			if err != nil {
@@ -437,7 +524,7 @@ func (w *Worker) finishAttempt(ctx context.Context, job *river.Job[mailenqueue.A
 			SET status = 'failed_permanent',
 				active_attempt_id = NULL,
 				last_error_code = $2,
-				finalized_at = statement_timestamp()
+				finalized_at = clock_timestamp()
 			WHERE delivery_id = $1 AND active_attempt_id = $3`,
 			deliveryID, code.Error(), attemptID)
 		if err != nil {
@@ -451,9 +538,9 @@ func (w *Worker) finishAttempt(ctx context.Context, job *river.Job[mailenqueue.A
 		_, err = tx.Exec(persistCtx, `UPDATE app.mail_deliveries
 			SET status = 'needs_reconciliation',
 				active_attempt_id = NULL,
-				uncertain_since = COALESCE(uncertain_since, last_attempted_at, statement_timestamp()),
+				uncertain_since = COALESCE(uncertain_since, last_attempted_at, clock_timestamp()),
 				last_error_code = $2,
-				finalized_at = statement_timestamp()
+				finalized_at = clock_timestamp()
 			WHERE delivery_id = $1 AND active_attempt_id = $3`,
 			deliveryID, code.Error(), attemptID)
 		if err != nil {
@@ -482,9 +569,9 @@ func (w *Worker) finishAttempt(ctx context.Context, job *river.Job[mailenqueue.A
 			_, err = tx.Exec(persistCtx, `UPDATE app.mail_deliveries
 				SET status = 'needs_reconciliation',
 					active_attempt_id = NULL,
-					uncertain_since = COALESCE(uncertain_since, last_attempted_at, statement_timestamp()),
+					uncertain_since = COALESCE(uncertain_since, last_attempted_at, clock_timestamp()),
 					last_error_code = $2,
-					finalized_at = statement_timestamp()
+					finalized_at = clock_timestamp()
 				WHERE delivery_id = $1 AND active_attempt_id = $3`,
 				deliveryID, jobs.ErrMailReconciliationRequired.Error(), attemptID)
 			if err != nil {
@@ -498,7 +585,7 @@ func (w *Worker) finishAttempt(ctx context.Context, job *river.Job[mailenqueue.A
 		_, err = tx.Exec(persistCtx, `UPDATE app.mail_deliveries
 			SET status = 'uncertain',
 				active_attempt_id = NULL,
-				uncertain_since = COALESCE(uncertain_since, last_attempted_at, statement_timestamp()),
+				uncertain_since = COALESCE(uncertain_since, last_attempted_at, clock_timestamp()),
 				last_error_code = $2
 			WHERE delivery_id = $1 AND active_attempt_id = $3`,
 			deliveryID, code.Error(), attemptID)
@@ -556,7 +643,7 @@ func cancelAndComplete(ctx context.Context, tx pgx.Tx, job *river.Job[mailenqueu
 			cancel_reason = $2,
 			last_error_code = NULL,
 			river_job_id = $3,
-			finalized_at = statement_timestamp()
+			finalized_at = clock_timestamp()
 		WHERE delivery_id = $1`, deliveryID, reason, job.ID)
 	if err != nil {
 		return err
@@ -571,7 +658,7 @@ func markNeedsReconciliation(ctx context.Context, tx pgx.Tx, deliveryID uuid.UUI
 			uncertain_since = COALESCE(uncertain_since, $2),
 			last_error_code = $3,
 			river_job_id = $4,
-			finalized_at = statement_timestamp()
+			finalized_at = clock_timestamp()
 		WHERE delivery_id = $1`, deliveryID, uncertainSince, code.Error(), jobID)
 	if err != nil {
 		return err
@@ -585,8 +672,31 @@ func markPermanentFailure(ctx context.Context, tx pgx.Tx, deliveryID uuid.UUID, 
 			active_attempt_id = NULL,
 			last_error_code = $2,
 			river_job_id = $3,
-			finalized_at = statement_timestamp()
+			finalized_at = clock_timestamp()
 		WHERE delivery_id = $1`, deliveryID, code.Error(), jobID)
+	if err != nil {
+		return err
+	}
+	return postgres.Commit(ctx, tx)
+}
+
+func safePrepareRetryError(err error) error {
+	switch {
+	case errors.Is(err, jobs.ErrMailRecipientMissing):
+		return jobs.ErrMailRecipientMissing
+	default:
+		return jobs.ErrMailUnavailable
+	}
+}
+
+func markPrepareRetry(ctx context.Context, tx pgx.Tx, deliveryID uuid.UUID, jobID int64, hadUncertain bool, uncertainSince *time.Time, code error) error {
+	_, err := tx.Exec(ctx, `UPDATE app.mail_deliveries
+		SET status = CASE WHEN $5 THEN 'uncertain' ELSE 'retryable' END,
+			active_attempt_id = NULL,
+			uncertain_since = COALESCE(uncertain_since, $2::timestamptz),
+			last_error_code = $3,
+			river_job_id = $4
+		WHERE delivery_id = $1`, deliveryID, uncertainSince, code.Error(), jobID, hadUncertain)
 	if err != nil {
 		return err
 	}
@@ -630,11 +740,14 @@ func validBareEmail(addr string) bool {
 }
 
 func startAttempt(ctx context.Context, rawMetadata []byte, retry bool) (context.Context, trace.Span) {
+	tracer := otel.Tracer("mail")
+	if active := trace.SpanContextFromContext(ctx); active.IsValid() && !active.IsRemote() {
+		return tracer.Start(ctx, "mail.send")
+	}
 	var meta struct {
 		Traceparent string `json:"traceparent"`
 	}
 	_ = json.Unmarshal(rawMetadata, &meta)
-	tracer := otel.Tracer("mail")
 	remote := parseTraceparent(meta.Traceparent)
 	if !remote.IsValid() {
 		return tracer.Start(ctx, "mail.send", trace.WithNewRoot())

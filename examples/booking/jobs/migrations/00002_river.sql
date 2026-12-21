@@ -29,6 +29,7 @@ CREATE TABLE app.mail_deliveries (
         'pending', 'dispatching', 'retryable', 'uncertain',
         'accepted', 'cancelled', 'failed_permanent', 'needs_reconciliation'
     )),
+    dedupe_scope text CHECK (dedupe_scope IS NULL OR (dedupe_scope <> '' AND char_length(dedupe_scope) <= 512)),
     request_sha256 bytea CHECK (request_sha256 IS NULL OR octet_length(request_sha256) = 32),
     active_attempt_id uuid CHECK (active_attempt_id IS NULL OR active_attempt_id <> '00000000-0000-0000-0000-000000000000'),
     attempt_count bigint NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
@@ -45,6 +46,8 @@ CREATE TABLE app.mail_deliveries (
     accepted_at timestamptz,
     finalized_at timestamptz,
     CHECK ((status = 'dispatching') = (active_attempt_id IS NOT NULL)),
+    CHECK (status <> 'dispatching' OR request_sha256 IS NOT NULL),
+    CHECK (status <> 'retryable' OR uncertain_since IS NULL),
     CHECK (status <> 'accepted' OR (provider_message_id IS NOT NULL AND accepted_at IS NOT NULL AND finalized_at IS NOT NULL)),
     CHECK (status <> 'cancelled' OR (cancel_reason IS NOT NULL AND finalized_at IS NOT NULL AND uncertain_since IS NULL)),
     CHECK (status <> 'failed_permanent' OR (last_error_code IS NOT NULL AND finalized_at IS NOT NULL AND uncertain_since IS NULL)),
@@ -54,18 +57,21 @@ CREATE TABLE app.mail_deliveries (
 GRANT INSERT (delivery_id, delivery_key, source_kind, source_id, template_name, template_version, send_by)
     ON app.mail_deliveries TO booking_app;
 GRANT SELECT, UPDATE (
-    status, request_sha256, active_attempt_id, attempt_count,
+    status, dedupe_scope, request_sha256, active_attempt_id, attempt_count,
     first_attempted_at, last_attempted_at, uncertain_since,
     provider_name, provider_message_id, provider_replayed,
     cancel_reason, last_error_code, river_job_id, accepted_at, finalized_at
 ) ON app.mail_deliveries TO booking_worker;
 
 CREATE VIEW app.booking_mail_source AS
-SELECT r.reservation_id, bc.email, r.office, r.room,
-       (r.room = ANY(m.rooms)) AS still_eligible
+SELECT r.reservation_id,
+       bc.email,
+       r.office,
+       r.room,
+       COALESCE(r.room = ANY(m.rooms), false) AS still_eligible
 FROM app.reservations r
-JOIN app.booking_contacts bc ON bc.customer_id = r.customer_id
-JOIN app.office_staff m ON m.customer_id = r.customer_id AND m.office = r.office
-FOR SHARE OF r, m;
+LEFT JOIN app.booking_contacts bc ON bc.customer_id = r.customer_id
+LEFT JOIN app.office_staff m ON m.customer_id = r.customer_id AND m.office = r.office
+FOR SHARE OF r;
 
 GRANT SELECT ON app.booking_mail_source TO booking_worker;

@@ -210,4 +210,122 @@ func TestBookingMailDelivery(t *testing.T) {
 	if len(mailSrv.Accepted()) != 2 {
 		t.Fatalf("expected exactly 2 distinct emails accepted (R1, R4), got %d", len(mailSrv.Accepted()))
 	}
+
+	_, err = admin.Exec(ctx, "UPDATE app.office_staff SET rooms = ARRAY['R1','R3','R4','R5','R6','R7','R8','R9']")
+	check(t, err)
+	resR5 := postRoom("R5", uuid.NewString(), http.StatusCreated)
+	var delR5 string
+	check(t, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", resR5).Scan(&delR5))
+	_, err = admin.Exec(ctx, "DELETE FROM app.booking_contacts")
+	check(t, err)
+	callsBeforeMissing := mailSrv.Calls()
+	runUntil(`SELECT attempt >= 1 AND state <> 'running' FROM app.river_job WHERE args->>'delivery_id'=$1`, delR5)
+	if mailSrv.Calls() != callsBeforeMissing {
+		t.Fatalf("missing booking contact made %d HTTP calls, want 0", mailSrv.Calls()-callsBeforeMissing)
+	}
+	check(t, admin.QueryRow(ctx, `SELECT d.status='retryable' AND d.last_error_code='mail_recipient_missing'
+		AND d.attempt_count=0 AND d.cancel_reason IS NULL AND d.finalized_at IS NULL
+		AND j.state IN ('available','retryable') AND j.errors[1]->>'error'='mail_recipient_missing'
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, delR5).Scan(&ok))
+	if !ok {
+		t.Fatal("missing contact did not leave reservation delivery retryable with mail_recipient_missing")
+	}
+
+	_, err = admin.Exec(ctx, `INSERT INTO app.booking_contacts (customer_id, email)
+		SELECT customer_id, 'restored@example.test' FROM app.office_staff`)
+	check(t, err)
+	_, err = admin.Exec(ctx, "UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", delR5)
+	check(t, err)
+	runUntil(`SELECT d.status='accepted' AND d.attempt_count=1 AND d.last_error_code IS NULL
+		AND j.state='completed' AND j.attempt=2
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, delR5)
+	storedR5, foundR5 := mailSrv.ByKey(delR5)
+	if !foundR5 || storedR5.To[0] != "restored@example.test" || storedR5.Subject != "Booking confirmed: west / R5" {
+		t.Fatalf("unexpected R5 recovered email: %+v", storedR5)
+	}
+	check(t, admin.QueryRow(ctx, `SELECT count(*)=1 FROM app.mail_deliveries WHERE source_id=$1`, resR5).Scan(&ok))
+	if !ok {
+		t.Fatal("expected single logical delivery for recovered contact R5")
+	}
+
+	_, err = admin.Exec(ctx, "DELETE FROM app.booking_contacts")
+	check(t, err)
+	resR6 := postRoom("R6", uuid.NewString(), http.StatusCreated)
+	var delR6 string
+	check(t, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", resR6).Scan(&delR6))
+	callsBeforeR6 := mailSrv.Calls()
+	runUntil(`SELECT attempt=1 AND state IN ('available','retryable') FROM app.river_job WHERE args->>'delivery_id'=$1`, delR6)
+	_, err = admin.Exec(ctx, "UPDATE app.mail_deliveries SET send_by=clock_timestamp() WHERE delivery_id=$1", delR6)
+	check(t, err)
+	_, err = admin.Exec(ctx, "UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", delR6)
+	check(t, err)
+	runUntil(`SELECT d.status='cancelled' AND d.cancel_reason='expired' AND j.state='completed'
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, delR6)
+	if mailSrv.Calls() != callsBeforeR6 {
+		t.Fatalf("missing contact expired delivery made %d HTTP calls, want 0", mailSrv.Calls()-callsBeforeR6)
+	}
+
+	_, err = admin.Exec(ctx, `INSERT INTO app.booking_contacts (customer_id, email)
+		SELECT customer_id, 'restored@example.test' FROM app.office_staff`)
+	check(t, err)
+	resR8 := postRoom("R8", uuid.NewString(), http.StatusCreated)
+	var delR8 string
+	check(t, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", resR8).Scan(&delR8))
+	mailSrv.QueueFor(delR8, mailtest.Action{DropAfterAccept: true})
+	runUntil(`SELECT status='uncertain' AND uncertain_since IS NOT NULL FROM app.mail_deliveries WHERE delivery_id=$1`, delR8)
+	_, err = admin.Exec(ctx, "DELETE FROM app.booking_contacts")
+	check(t, err)
+	callsBeforeR8Missing := mailSrv.Calls()
+	_, err = admin.Exec(ctx, "UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", delR8)
+	check(t, err)
+	runUntil(`SELECT d.status='uncertain' AND d.uncertain_since IS NOT NULL AND d.last_error_code='mail_recipient_missing'
+		AND j.attempt=2 AND j.state IN ('available','retryable')
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, delR8)
+	if mailSrv.Calls() != callsBeforeR8Missing {
+		t.Fatalf("missing contact after uncertain made %d HTTP calls, want 0", mailSrv.Calls()-callsBeforeR8Missing)
+	}
+	_, err = admin.Exec(ctx, `INSERT INTO app.booking_contacts (customer_id, email)
+		SELECT customer_id, 'restored@example.test' FROM app.office_staff`)
+	check(t, err)
+	_, err = admin.Exec(ctx, "UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", delR8)
+	check(t, err)
+	runUntil(`SELECT status='accepted' AND provider_replayed=true AND attempt_count=2
+		FROM app.mail_deliveries WHERE delivery_id=$1`, delR8)
+
+	resR9 := postRoom("R9", uuid.NewString(), http.StatusCreated)
+	var delR9 string
+	check(t, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", resR9).Scan(&delR9))
+	mailSrv.QueueFor(delR9, mailtest.Action{DropAfterAccept: true})
+	runUntil(`SELECT status='uncertain' AND uncertain_since IS NOT NULL FROM app.mail_deliveries WHERE delivery_id=$1`, delR9)
+	_, err = admin.Exec(ctx, "UPDATE app.booking_contacts SET email='different@example.test'")
+	check(t, err)
+	callsBeforeR9Drift := mailSrv.Calls()
+	_, err = admin.Exec(ctx, "UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", delR9)
+	check(t, err)
+	runUntil(`SELECT d.status='needs_reconciliation' AND d.last_error_code='mail_conflict' AND j.state='cancelled'
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, delR9)
+	if mailSrv.Calls() != callsBeforeR9Drift {
+		t.Fatalf("changed contact email after uncertain made %d HTTP calls, want 0", mailSrv.Calls()-callsBeforeR9Drift)
+	}
+
+	resR7 := postRoom("R7", uuid.NewString(), http.StatusCreated)
+	var delR7 string
+	check(t, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", resR7).Scan(&delR7))
+	_, err = admin.Exec(ctx, "DELETE FROM app.office_staff")
+	check(t, err)
+	callsBeforeR7 := mailSrv.Calls()
+	runUntil(`SELECT d.status='cancelled' AND d.cancel_reason='room_access_revoked' AND j.state='completed'
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, delR7)
+	if mailSrv.Calls() != callsBeforeR7 {
+		t.Fatalf("removed staff delivery made %d HTTP calls, want 0", mailSrv.Calls()-callsBeforeR7)
+	}
+	if len(mailSrv.Accepted()) != 5 {
+		t.Fatalf("expected exactly 5 distinct emails accepted (R1, R4, R5, R8, R9), got %d", len(mailSrv.Accepted()))
+	}
 }
