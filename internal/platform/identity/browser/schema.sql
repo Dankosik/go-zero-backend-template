@@ -1,6 +1,6 @@
 CREATE TABLE identity_sessions (
     cookie_hash bytea PRIMARY KEY,
-    account_id uuid NOT NULL,
+    account_id uuid NOT NULL CHECK (account_id <> '00000000-0000-0000-0000-000000000000'),
     issuer text NOT NULL,
     client_id text NOT NULL,
     subject text NOT NULL,

@@ -1,3 +1,5 @@
+//go:build auth
+
 package authentication_test
 
 import (
@@ -14,7 +16,6 @@ import (
 	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/identity/identitytest"
 	"example.com/backend/internal/platform/local"
-	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/adoption/testdata/invitations"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -95,13 +96,11 @@ func (f *fixture) replica(t *testing.T) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
-	router, err := rest.NewServerless(server)
+	router, err := rest.NewServerless(server.Routes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &http.Server{Handler: http.HandlerFunc(router.Serve)}
-	web.ConfigureServer(h, c.Server())
-	return h.Handler
+	return http.HandlerFunc(router.Serve)
 }
 
 func get(path string, cookies ...*http.Cookie) *http.Request {
@@ -161,6 +160,15 @@ func expect(t *testing.T, api http.Handler, r *http.Request, status int) *httpte
 			json.Unmarshal(w.Body.Bytes(), &problem, json.RejectUnknownMembers(true)) != nil ||
 			problem.Status != status || problem.Code == "" || problem.Title == "" {
 			t.Errorf("expected a safe problem for %s", r.URL.Path)
+		}
+		if status == http.StatusServiceUnavailable {
+			wantCode := "dependency_unavailable"
+			if r.URL.Path == "/readyz" {
+				wantCode = "unavailable"
+			}
+			if problem.Code != wantCode {
+				t.Errorf("%s %s returned problem code %q, want %q", r.Method, r.URL.Path, problem.Code, wantCode)
+			}
 		}
 		for _, c := range w.Result().Cookies() {
 			if c.Name == "__Host-session" && c.Value != "" {

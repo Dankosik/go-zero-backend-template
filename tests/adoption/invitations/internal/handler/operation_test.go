@@ -188,12 +188,10 @@ func mountInvitations(t *testing.T, service *svc.ServiceContext, ready func(cont
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = observedBody{r.Body, reads}
 		router.Serve(w, r)
 	}))
-	web.ConfigureServer(s.Config, cfg.Server())
-	s.Start()
 	t.Cleanup(s.Close)
 	return s
 }

@@ -19,7 +19,7 @@ func checkBoundaries(modulePath string) error {
 		{"native", profile.NativeGo()},
 		{"linux/amd64", profile.LinuxAMD64()},
 	} {
-		for _, tags := range []string{"", "foundation", "smoke", "data", "messaging"} {
+		for _, tags := range []string{"", "foundation", "smoke", "data", "messaging", "auth", "keycloak"} {
 			if err := checkImports(modulePath, tags, build.target); err != nil {
 				return fmt.Errorf("%s tags=%q: %w", build.name, tags, err)
 			}

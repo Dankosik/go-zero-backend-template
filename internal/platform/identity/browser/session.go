@@ -29,12 +29,9 @@ func (s *Server) verifyAccess(ctx context.Context, row session, raw string) (ide
 }
 
 func (s *Server) load(ctx context.Context, cookie string, touch bool) (uuid.UUID, identity.Access, error) {
-	row, pair, pending, err := s.read(ctx, cookie)
+	row, pair, err := s.read(ctx, cookieHash(cookie))
 	if err != nil {
 		return uuid.Nil, identity.Access{}, err
-	}
-	if pending {
-		return uuid.Nil, identity.Access{}, identity.ErrUnavailable
 	}
 	var access identity.Access
 	if s.cfg.Now().Before(pair.ExpiresAt) {
@@ -47,7 +44,7 @@ func (s *Server) load(ctx context.Context, cookie string, touch bool) (uuid.UUID
 		if err := s.trust.Ready(ctx); err != nil {
 			return uuid.Nil, identity.Access{}, err
 		}
-		access, err = s.refresh(ctx, cookie, row, pair, access)
+		access, err = s.refresh(ctx, row, pair, access)
 	}
 	if err != nil {
 		return uuid.Nil, identity.Access{}, err
@@ -57,7 +54,7 @@ func (s *Server) load(ctx context.Context, cookie string, touch bool) (uuid.UUID
 			SET idle_until=LEAST(absolute_until, clock_timestamp()+$2::interval)
 			WHERE cookie_hash=$1 AND `+activeSession, row.Hash, s.cfg.IdleTTL)
 		if err != nil {
-			return uuid.Nil, identity.Access{}, identity.ErrUnavailable
+			return uuid.Nil, identity.Access{}, dbErr(ctx)
 		}
 		if tag.RowsAffected() == 0 {
 			return uuid.Nil, identity.Access{}, identity.ErrInvalid

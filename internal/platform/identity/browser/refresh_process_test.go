@@ -1,3 +1,5 @@
+//go:build auth
+
 package browser
 
 import (
@@ -50,7 +52,7 @@ func TestRefreshProcessLoss(t *testing.T) {
 		provider := &identitytest.Provider{Issuer: input.Issuer, Roots: x509.NewCertPool()}
 		provider.Roots.AddCert(cert)
 		f := sessionTest{provider: provider, cfg: sessionConfig(input.Key, func() time.Time { return input.Now })}
-		f.cfg.RefreshTimeout = time.Second
+		f.cfg.RefreshTimeout = 5 * time.Second
 		cfg, err := pgxpool.ParseConfig(os.Getenv("P15_DATABASE_URL"))
 		if err != nil {
 			t.Fatal("invalid database URL")
@@ -93,7 +95,10 @@ func TestRefreshProcessLoss(t *testing.T) {
 	}
 	b := f.replica(t)
 	f.check(t, b, cookie, false, identity.ErrUnavailable)
-	time.Sleep(2 * time.Second)
+	if _, err := f.pool.Exec(t.Context(),
+		"UPDATE identity_sessions SET refreshing_until=clock_timestamp()-interval '1 second' WHERE cookie_hash=$1", cookieHash(cookie)); err != nil {
+		t.Fatal(err)
+	}
 	f.check(t, b, cookie, false, identity.ErrInvalid)
 	if f.provider.Refreshes() != 1 {
 		t.Fatal("old token was submitted again after process loss")

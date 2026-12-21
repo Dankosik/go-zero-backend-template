@@ -14,7 +14,7 @@ The backend deliverable includes the server code, client contract, buildable ima
 
 ## What works today
 
-Try local REST, the Quotes → Rates RPC pair, [data checks](tests/data.md) with PostgreSQL and optional Valkey, or the [Messaging rehearsals](tests/messaging.md) with River and JetStream. Keep anonymous operations on an isolated development machine. See [current capabilities and gaps](docs/roadmap.md#current-state) before relying on an integration.
+Try local REST, the Quotes → Rates RPC pair, [browser sign-in and Bearer authentication](internal/platform/identity/README.md), [data checks](tests/data.md) with PostgreSQL and optional Valkey, or the [Messaging rehearsals](tests/messaging.md) with River and JetStream. Keep anonymous operations on an isolated development machine. See [current capabilities and gaps](docs/roadmap.md#current-state) before relying on an integration.
 
 For HTTPS, verified PostgreSQL connections and optional mutual TLS, see the [protected runtime exercise](tests/foundation.md#protected-runtime) and [operator inputs](docs/operations/README.md#protected-service-runtime). Its test credentials stay in disposable fixtures.
 
@@ -77,7 +77,7 @@ Follow the [source adoption guide](docs/development/README.md#use-a-pattern-in-a
 
 | I need to… | Reusable component | See it in use | Verify |
 | --- | --- | --- | --- |
-| Authenticate browsers or APIs | [Identity](internal/platform/identity/README.md) | [Browser sign-in](tests/adoption/testdata/invitations/README.md) and [Booking](tests/adoption/testdata/booking/README.md) | [Authentication tests](tests/authentication/) |
+| Authenticate browsers or APIs | [Identity](internal/platform/identity/README.md) | [Invitations auth](tests/adoption/testdata/invitations/README.md) and [Booking](tests/adoption/testdata/booking/booking.go) | [Authentication tests](tests/authentication/) and [Booking adoption](tests/adoption/testdata/booking/README.md) |
 | Check current access on a retry | [Authorization and replay](tests/authorization.md) | [Invitations](tests/adoption/invitations/internal/svc/replay.go) | [Lost replies and revocation](tests/adoption/invitations/internal/handler/authorization_test.go) |
 | Protect an HTTP operation | [HTTP handling](internal/platform/web/) | [Invitations handler](tests/adoption/invitations/internal/handler/invitations.go) | [Mounted test and adoption steps](docs/development/README.md#take-the-protected-operation) |
 | Store a change safely | [PostgreSQL](internal/platform/postgres/README.md) | [Notes edit](tests/adoption/testdata/notes/services/notes/cmd/notes/rename.go) | [Concurrent edits and lost replies](tests/data.md#atomic-edits) |

@@ -84,7 +84,7 @@ func newOffice(t *testing.T) office {
 		TimeoutMillis: 2000, MaxBytes: 4096,
 	}, identity.Profile{ClientID: "booking-web", Audience: "booking-api"}, "booking.read", trust, apiPool)
 	check(t, err)
-	server, err := rest.NewServerless(api)
+	server, err := rest.NewServerless(api.Routes)
 	check(t, err)
 	return office{owner, p, server.Serve, role}
 }

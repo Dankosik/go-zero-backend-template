@@ -1,3 +1,5 @@
+//go:build auth
+
 package browser
 
 import (
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -79,7 +82,7 @@ func (f sessionTest) login(t *testing.T, s *Server, sid string, previous []byte)
 	if err != nil {
 		t.Fatal(err)
 	}
-	id := Identity{Issuer: access.Issuer, Subject: access.Subject, SID: sid}
+	id := identity.Principal{Issuer: access.Issuer, Subject: access.Subject, SID: sid}
 	state := rand.Text()
 	if _, err := s.pool.Exec(t.Context(), `INSERT INTO identity_attempts
 		(state_hash, binding_hash, issuer, client_id, origin, signing_out, previous, verifier, nonce, claimed, expires_at)
@@ -87,7 +90,7 @@ func (f sessionTest) login(t *testing.T, s *Server, sid string, previous []byte)
 		cookieHash(state), cookieHash(rand.Text()), access.Issuer, s.cfg.ClientID, s.cfg.Origin, previous); err != nil {
 		t.Fatal(err)
 	}
-	cookie, err := s.create(t.Context(), attempt{state: state, nonce: "original-nonce", previous: previous}, f.account, id, access, raw, "refresh-secret")
+	cookie, err := s.create(t.Context(), attempt{state: state, nonce: "original-nonce", previousSessionHash: previous}, f.account, id, access, raw, "refresh-secret")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +140,7 @@ func TestSessionProtectionReplacementAndRevocation(t *testing.T) {
 	retired := f.replica(t)
 	f.check(t, retired, cookie, false, identity.ErrUnavailable)
 	f.check(t, retired, other, false, nil)
-	if refresh, unavailable, err := retired.revoke(ctx, cookie); err != nil || refresh != "" || !unavailable {
+	if refresh, unavailable, err := retired.revoke(ctx, cookie, ""); err != nil || refresh != "" || !unavailable {
 		t.Fatal("key loss prevented local logout")
 	}
 	f.check(t, s, cookie, false, identity.ErrInvalid)
@@ -145,6 +148,13 @@ func TestSessionProtectionReplacementAndRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.check(t, rotated, other, false, identity.ErrUnavailable)
+	_, err := f.pool.Exec(ctx, `INSERT INTO identity_sessions
+		(cookie_hash, account_id, issuer, client_id, subject, sid, key_id, sealed, idle_until, absolute_until)
+		VALUES (sha256('nil-account'::bytea), '00000000-0000-0000-0000-000000000000', $1, $2, 'u', 'sid', 'v1', '\x00'::bytea,
+		        clock_timestamp()+interval '1 minute', clock_timestamp()+interval '1 minute')`, f.provider.Issuer, f.cfg.ClientID)
+	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "23514" {
+		t.Fatalf("nil account_id insert = %v, want check violation 23514", err)
+	}
 }
 
 func TestSessionExpiryAndCleanup(t *testing.T) {
@@ -181,7 +191,7 @@ func TestSessionExpiryAndCleanup(t *testing.T) {
 	time.Sleep(f.cfg.AbsoluteTTL - f.cfg.IdleTTL)
 	f.check(t, s, b, true, identity.ErrInvalid)
 	c := f.login(t, s, "active", nil)
-	if err := s.PruneSessions(ctx); err != nil {
+	if err := PruneSessions(ctx, s.pool); err != nil {
 		t.Fatal(err)
 	}
 	var count int
@@ -261,10 +271,10 @@ func TestPruneSkipsLockedRowsAndDeletesInBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := s.PruneSessions(ctx); err != nil {
+	if err := PruneSessions(ctx, s.pool); err != nil {
 		t.Fatalf("PruneSessions failed with locked expired row: %v", err)
 	}
-	if err := s.PruneAttempts(ctx); err != nil {
+	if err := PruneAttempts(ctx, s.pool); err != nil {
 		t.Fatalf("PruneAttempts failed with locked expired row: %v", err)
 	}
 	var sessions, attempts int
@@ -277,10 +287,10 @@ func TestPruneSkipsLockedRowsAndDeletesInBatches(t *testing.T) {
 	if err := hold.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.PruneSessions(ctx); err != nil {
+	if err := PruneSessions(ctx, s.pool); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.PruneAttempts(ctx); err != nil {
+	if err := PruneAttempts(ctx, s.pool); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.pool.QueryRow(ctx, "SELECT count(*) FROM identity_sessions").Scan(&sessions); err != nil || sessions != 1 {
@@ -291,12 +301,116 @@ func TestPruneSkipsLockedRowsAndDeletesInBatches(t *testing.T) {
 	}
 	f.check(t, s, live, false, nil)
 
+	capture := &sqlCapture{}
+	traceCfg := f.pool.Config().Copy()
+	traceCfg.ConnConfig.Tracer = capture
+	tracedPool, err := pgxpool.NewWithConfig(ctx, traceCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tracedPool.Close()
+	if err := PruneAttempts(ctx, tracedPool); err != nil {
+		t.Fatal(err)
+	}
+	if capture.sql == "" {
+		t.Fatal("PruneAttempts did not execute a query")
+	}
+	planTx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = planTx.Rollback(ctx) }()
+	if _, err := planTx.Exec(ctx, "SET LOCAL enable_seqscan = off"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := planTx.Exec(ctx, "PREPARE prune_attempts_plan(integer) AS "+capture.sql); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := planTx.Query(ctx, "EXPLAIN EXECUTE prune_attempts_plan(1000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan strings.Builder
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			t.Fatal(err)
+		}
+		plan.WriteString(line)
+		plan.WriteByte('\n')
+	}
+	rows.Close()
+	if !strings.Contains(plan.String(), "identity_attempts_expiry") {
+		t.Fatalf("PruneAttempts query did not use identity_attempts_expiry index:\n%s", plan.String())
+	}
+
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if err := s.PruneSessions(canceled); !errors.Is(err, identity.ErrUnavailable) {
-		t.Fatalf("canceled PruneSessions = %v, want ErrUnavailable", err)
+	if err := PruneSessions(canceled, s.pool); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled PruneSessions = %v, want context.Canceled", err)
 	}
-	if err := s.PruneAttempts(canceled); !errors.Is(err, identity.ErrUnavailable) {
-		t.Fatalf("canceled PruneAttempts = %v, want ErrUnavailable", err)
+	if err := PruneAttempts(canceled, s.pool); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled PruneAttempts = %v, want context.Canceled", err)
+	}
+}
+
+type sqlCapture struct {
+	sql string
+}
+
+func (c *sqlCapture) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "identity_attempts") {
+		c.sql = data.SQL
+	}
+	return ctx
+}
+
+func (*sqlCapture) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestReadyRequiresEveryBrowserPrivilege(t *testing.T) {
+	f := newSessionTest(t)
+	ctx := t.Context()
+	schema := f.pool.Config().ConnConfig.RuntimeParams["search_path"]
+	role := schema + "_ready_app"
+	if _, err := f.pool.Exec(ctx, "CREATE ROLE "+role+
+		"; GRANT USAGE ON SCHEMA "+schema+" TO "+role+
+		"; GRANT SELECT, INSERT, UPDATE, DELETE ON identity_attempts, identity_sessions TO "+role); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = f.pool.Exec(cleanup, "DROP OWNED BY "+role+"; DROP ROLE "+role)
+	})
+	roleCfg := f.pool.Config().Copy()
+	roleCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, "SET ROLE "+role)
+		return err
+	}
+	rolePool, err := pgxpool.NewWithConfig(ctx, roleCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rolePool.Close)
+	if !Ready(ctx, rolePool) {
+		t.Fatal("Ready returned false with all required browser grants")
+	}
+	for _, table := range []string{"identity_sessions", "identity_attempts"} {
+		for _, priv := range []string{"SELECT", "INSERT", "UPDATE", "DELETE"} {
+			t.Run(table+"/"+priv, func(t *testing.T) {
+				if _, err := f.pool.Exec(ctx, "REVOKE "+priv+" ON "+table+" FROM "+role); err != nil {
+					t.Fatal(err)
+				}
+				if Ready(ctx, rolePool) {
+					t.Fatalf("Ready returned true after revoking %s on %s", priv, table)
+				}
+				if _, err := f.pool.Exec(ctx, "GRANT "+priv+" ON "+table+" TO "+role); err != nil {
+					t.Fatal(err)
+				}
+				if !Ready(ctx, rolePool) {
+					t.Fatalf("Ready returned false after restoring %s on %s", priv, table)
+				}
+			})
+		}
 	}
 }

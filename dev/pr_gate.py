@@ -301,7 +301,7 @@ def detect_build_tags(path):
             match = BUILD_TAG_LINE.match(line.strip())
             if match:
                 expr = match.group(1)
-                for tag in ("foundation", "smoke", "data", "messaging"):
+                for tag in ("foundation", "smoke", "data", "messaging", "auth", "keycloak"):
                     if re.search(rf"(?<![!\w]){tag}(?!\w)", expr):
                         tags.add(tag)
     return tags
@@ -333,7 +333,7 @@ def resolve_go_scope(changed_go, go_full_tests):
                 rev_deps.setdefault(dep, set()).add(pkg)
 
     plain_dirs = set()
-    tagged_dirs = {tag: set() for tag in ("foundation", "smoke", "data", "messaging")}
+    tagged_dirs = {tag: set() for tag in ("foundation", "smoke", "data", "messaging", "auth", "keycloak")}
     smoke_files = set()
     for status, path in changed_go:
         if status == "D":
@@ -348,7 +348,7 @@ def resolve_go_scope(changed_go, go_full_tests):
         if "smoke" in tags:
             tagged_dirs["smoke"].add(rel_dir)
             smoke_files.add(path)
-        for tag in ("foundation", "data", "messaging"):
+        for tag in ("foundation", "data", "messaging", "auth", "keycloak"):
             if tag in tags:
                 tagged_dirs[tag].add(rel_dir)
         if not tags:

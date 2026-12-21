@@ -20,6 +20,7 @@ import (
 	"example.com/backend/tests/adoption/testdata/booking"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
 )
@@ -51,12 +52,12 @@ func TestBooking(t *testing.T) {
 	}
 	app, err := booking.New(c, cfg, trust, pool)
 	check(t, err)
-	site, err := rest.NewServerless(app)
+	site, err := rest.NewServerless(app.Routes)
 	check(t, err)
 	c.ListenOn = "127.0.0.1:8081"
 	resource, err := booking.NewAPI(c, identity.Profile{ClientID: cfg.ClientID, Audience: cfg.Audience}, cfg.Scope, trust, pool)
 	check(t, err)
-	api, err := rest.NewServerless(resource)
+	api, err := rest.NewServerless(resource.Routes)
 	check(t, err)
 
 	bearer := func(audience string) *http.Request {
@@ -116,6 +117,74 @@ func TestBooking(t *testing.T) {
 		t.Fatal("a new login must rotate the cookie and preserve the customer")
 	}
 	ownReservation(t, expect(t, site.Serve, get(t, operation, again), 200))
+
+	expect(t, site.Serve, get(t, "/readyz", nil), 200)
+	expect(t, api.Serve, get(t, "/readyz", nil), 200)
+	_, err = pool.Exec(t.Context(), "ALTER TABLE reservations RENAME TO reservations_offline")
+	check(t, err)
+	expect(t, site.Serve, get(t, "/readyz", nil), 503)
+	expect(t, api.Serve, get(t, "/readyz", nil), 503)
+	_, err = pool.Exec(t.Context(), "ALTER TABLE reservations_offline RENAME TO reservations")
+	check(t, err)
+	expect(t, site.Serve, get(t, "/readyz", nil), 200)
+	expect(t, api.Serve, get(t, "/readyz", nil), 200)
+
+	_, err = pool.Exec(t.Context(), "DELETE FROM reservations; DELETE FROM office_staff; DELETE FROM customers")
+	check(t, err)
+	expect(t, site.Serve, get(t, "/auth/session", again), 403)
+	var remaining int
+	check(t, pool.QueryRow(t.Context(), "SELECT count(*) FROM customers").Scan(&remaining))
+	if remaining != 0 {
+		t.Fatalf("session verification recreated deleted customer (%d rows)", remaining)
+	}
+
+	p.Down(true)
+	defer p.Down(false)
+	p.Advance(2 * time.Hour)
+	expect(t, site.Serve, get(t, "/readyz", nil), 200)
+	expect(t, api.Serve, get(t, "/readyz", nil), 503)
+
+	schema := pool.Config().ConnConfig.RuntimeParams["search_path"]
+	role := schema + "_booking_app"
+	_, err = pool.Exec(t.Context(), "CREATE ROLE "+role+
+		"; GRANT USAGE ON SCHEMA "+schema+" TO "+role+
+		"; GRANT SELECT, INSERT, UPDATE, DELETE ON identity_attempts, identity_sessions TO "+role+
+		"; GRANT SELECT, INSERT ON customers TO "+role+
+		"; GRANT SELECT ON reservations, office_staff TO "+role)
+	check(t, err)
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = pool.Exec(cleanup, "DROP OWNED BY "+role+"; DROP ROLE "+role)
+	})
+	roleCfg := pool.Config().Copy()
+	roleCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, "SET ROLE "+role)
+		return err
+	}
+	rolePool, err := pgxpool.NewWithConfig(t.Context(), roleCfg)
+	check(t, err)
+	t.Cleanup(rolePool.Close)
+	roleApp, err := booking.New(c, cfg, trust, rolePool)
+	check(t, err)
+	roleSite, err := rest.NewServerless(roleApp.Routes)
+	check(t, err)
+	expect(t, roleSite.Serve, get(t, "/readyz", nil), 200)
+	for _, revoke := range []struct {
+		priv, table string
+	}{
+		{"INSERT", "customers"},
+		{"SELECT", "office_staff"},
+		{"DELETE", "identity_sessions"},
+		{"UPDATE", "identity_attempts"},
+	} {
+		_, err = pool.Exec(t.Context(), "REVOKE "+revoke.priv+" ON "+revoke.table+" FROM "+role)
+		check(t, err)
+		expect(t, roleSite.Serve, get(t, "/readyz", nil), 503)
+		_, err = pool.Exec(t.Context(), "GRANT "+revoke.priv+" ON "+revoke.table+" TO "+role)
+		check(t, err)
+		expect(t, roleSite.Serve, get(t, "/readyz", nil), 200)
+	}
 }
 
 type expiredUpload struct{}

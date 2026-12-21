@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 
 	"example.com/backend/internal/platform/identity/browser"
@@ -8,6 +9,7 @@ import (
 	"example.com/backend/tests/adoption/testdata/invitations/internal/svc"
 	"example.com/backend/tests/adoption/testdata/invitations/internal/types"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/zeromicro/go-zero/rest/httpx"
 )
 
@@ -28,6 +30,13 @@ func ConfirmHandler(service *svc.ServiceContext) http.HandlerFunc {
 		}
 		_, err := service.Pool.Exec(r.Context(), "INSERT INTO confirmations(account_id, value) VALUES ($1, $2)", id, *req.Value)
 		if err != nil {
+			if r.Context().Err() != nil {
+				return
+			}
+			if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == "23503" {
+				web.Problem(w, http.StatusForbidden)
+				return
+			}
 			web.DependencyUnavailable(w)
 			return
 		}

@@ -107,9 +107,7 @@ func mountBearer(t *testing.T, trust *identity.Trust, audience string) *bearerAP
 	if err != nil {
 		t.Fatal(err)
 	}
-	api.server = httptest.NewUnstartedServer(http.HandlerFunc(router.Serve))
-	web.ConfigureServer(api.server.Config, cfg.Server())
-	api.server.Start()
+	api.server = httptest.NewServer(http.HandlerFunc(router.Serve))
 	t.Cleanup(api.server.Close)
 	api.server.Client().CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return api
@@ -436,5 +434,18 @@ func TestBearerTelemetry(t *testing.T) {
 				t.Fatalf("credential exposed for %s", tc.outcome)
 			}
 		}
+	}
+
+	logs.Reset()
+	recorder.Reset()
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	r := httptest.NewRequestWithContext(canceled, "POST", "/items", strings.NewReader(bearerBody))
+	r.Header.Set("Authorization", valid)
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	api.server.Config.Handler.ServeHTTP(w, r)
+	if w.Code != http.StatusInternalServerError || strings.Contains(logs.String(), `"outcome":"jwks_unavailable"`) {
+		t.Fatalf("canceled request produced status %d and logs %s", w.Code, logs.String())
 	}
 }

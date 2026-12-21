@@ -42,13 +42,13 @@ type Provider struct {
 
 	mu                   sync.Mutex
 	codes, refreshTokens map[string]grant
-	refresh              http.HandlerFunc
+	refresh, revoke      http.HandlerFunc
 	latest               Tokens
 }
 
 type grant struct {
 	subject, sid, nonce, redirect, challenge string
-	accessSubject                            string
+	accessSubject, accessSID, accessScope    string
 }
 
 type Tokens struct {
@@ -107,6 +107,12 @@ func (p *Provider) Refresh(handler http.HandlerFunc) {
 	p.refresh = handler
 }
 
+func (p *Provider) Revoke(handler http.HandlerFunc) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.revoke = handler
+}
+
 func (p *Provider) Latest() Tokens {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -130,7 +136,7 @@ func (p *Provider) Authorize(t testing.TB, location, subject, sid string) string
 	code := uuid.NewString()
 	p.mu.Lock()
 	p.codes[code] = grant{
-		subject: subject, accessSubject: subject, sid: sid, nonce: q.Get("nonce"),
+		subject: subject, accessSubject: subject, sid: sid, accessSID: sid, nonce: q.Get("nonce"),
 		redirect: q.Get("redirect_uri"), challenge: q.Get("code_challenge"),
 	}
 	p.mu.Unlock()
@@ -147,10 +153,33 @@ func (p *Provider) ChangeAccessSubject(code, subject string) {
 	p.codes[code] = g
 }
 
+func (p *Provider) ChangeAccessSID(code, sid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	g := p.codes[code]
+	g.accessSID = sid
+	p.codes[code] = g
+}
+
+func (p *Provider) ChangeAccessScope(code, scope string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	g := p.codes[code]
+	g.accessScope = scope
+	p.codes[code] = g
+}
+
 func (p *Provider) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if r.URL.Path == endpoint+"/revoke" {
 		p.revocations.Add(1)
+		p.mu.Lock()
+		handler := p.revoke
+		p.mu.Unlock()
+		if handler != nil {
+			handler(w, r)
+			return
+		}
 	}
 	if p.down.Load() {
 		http.Error(w, "provider-error-canary", http.StatusServiceUnavailable)
@@ -209,8 +238,12 @@ func (p *Provider) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
 		return
 	}
+	accessClaims := map[string]any{"sub": g.accessSubject, "sid": g.accessSID}
+	if g.accessScope != "" {
+		accessClaims["scope"] = g.accessScope
+	}
 	p.latest = Tokens{
-		Access:  p.sign("at+jwt", map[string]any{"sub": g.accessSubject, "sid": g.sid}),
+		Access:  p.sign("at+jwt", accessClaims),
 		Refresh: uuid.NewString(), Type: "Bearer", Expires: 300,
 	}
 	if !refresh {

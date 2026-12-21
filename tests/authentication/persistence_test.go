@@ -1,15 +1,14 @@
+//go:build auth
+
 package authentication_test
 
 import (
 	"bytes"
-	"context"
 	"net/http"
 	"testing"
 	"time"
 
 	"example.com/backend/internal/platform/identity/browser"
-
-	"github.com/google/uuid"
 )
 
 func TestStoredSessionsProtectCredentialsAcrossKeyRotation(t *testing.T) {
@@ -76,16 +75,10 @@ func TestIdleAndAbsoluteExpiryAndSelectiveCleanup(t *testing.T) {
 	f.exec(t, "UPDATE identity_attempts SET expires_at=clock_timestamp()-interval '1 second'")
 	location, binding := begin(t, f.api)
 	callback := f.idp.Authorize(t, location, "employee", "after-cleanup")
-	maintenance, err := browser.New(f.cfg, f.trust(t), f.pool, func(context.Context, string, string, bool) (uuid.UUID, error) {
-		return uuid.Nil, browser.ErrForbidden
-	})
-	if err != nil {
+	if err := browser.PruneSessions(t.Context(), f.pool); err != nil {
 		t.Fatal(err)
 	}
-	if err := maintenance.PruneSessions(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if err := maintenance.PruneAttempts(t.Context()); err != nil {
+	if err := browser.PruneAttempts(t.Context(), f.pool); err != nil {
 		t.Fatal(err)
 	}
 	f.count(t, "SELECT count(*) FROM identity_sessions", 1)
@@ -101,7 +94,9 @@ func TestLocalLogoutSurvivesUnavailableProviderAndStoreRecovery(t *testing.T) {
 	csrf(t, peer, c)
 	f.exec(t, "ALTER TABLE identity_sessions RENAME TO inaccessible")
 	expect(t, f.api, post(logout, c, "", ""), 503)
+	expect(t, f.api, get("/readyz"), 503)
 	f.exec(t, "ALTER TABLE inaccessible RENAME TO identity_sessions")
+	expect(t, f.api, get("/readyz"), 200)
 	csrf(t, peer, c)
 	f.idp.Down(true)
 	f.idp.Advance(2 * time.Minute)
@@ -152,13 +147,16 @@ func TestRestoreDiscardsSessionsAndAttemptsButPreservesProductData(t *testing.T)
 }
 
 func TestLoginSucceedsAfterPriorSessionPrunedOrRevoked(t *testing.T) {
-	for _, cause := range []string{"expired-pruned", "logged-out", "other-client"} {
+	for _, cause := range []string{"expired-pruned", "already-logged-out", "backchannel-revoked", "other-client"} {
 		t.Run(cause, func(t *testing.T) {
 			f := setup(t)
 			old := f.login(t, "device-a")
 			switch cause {
 			case "expired-pruned":
 				f.exec(t, "UPDATE identity_sessions SET idle_until=clock_timestamp()-interval '1 second'")
+				expect(t, f.api, get(session, old), 401)
+			case "already-logged-out":
+				expect(t, f.api, post(logout, old, "", ""), 204)
 				expect(t, f.api, get(session, old), 401)
 			case "other-client":
 				f.exec(t, "UPDATE identity_sessions SET client_id='other-client'")
@@ -168,17 +166,11 @@ func TestLoginSucceedsAfterPriorSessionPrunedOrRevoked(t *testing.T) {
 			callback := f.idp.Authorize(t, location, "employee", "device-b")
 			switch cause {
 			case "expired-pruned":
-				maintenance, err := browser.New(f.cfg, f.trust(t), f.pool, func(context.Context, string, string, bool) (uuid.UUID, error) {
-					return uuid.Nil, browser.ErrForbidden
-				})
-				if err != nil {
+				if err := browser.PruneSessions(t.Context(), f.pool); err != nil {
 					t.Fatal(err)
 				}
-				if err := maintenance.PruneSessions(t.Context()); err != nil {
-					t.Fatal(err)
-				}
-			case "logged-out":
-				expect(t, f.api, post(logout, old, "", ""), 204)
+			case "backchannel-revoked":
+				expect(t, f.api, notice(f.idp.SignLogout(t, map[string]any{"sid": "device-a"})), 200)
 			}
 			w := expect(t, f.api, get(callback, old, binding), 303)
 			fresh := cookie(t, w, http.SameSiteStrictMode)

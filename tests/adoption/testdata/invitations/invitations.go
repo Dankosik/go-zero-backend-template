@@ -14,23 +14,37 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 )
 
-func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpool.Pool) (*rest.Server, error) {
+func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpool.Pool) (*web.Server, error) {
 	auth, err := browser.New(cfg, trust, pool, employees(pool))
 	if err != nil {
 		return nil, err
 	}
 	server, err := web.NewNoStore("invitations", c, func(ctx context.Context) bool {
-		return pool.Ping(ctx) == nil
+		return ready(ctx, pool)
 	})
 	if err != nil {
 		return nil, err
 	}
 	auth.Register(server.Routes)
 	handler.RegisterHandlers(server.Routes, &svc.ServiceContext{Pool: pool, MaxBytes: c.MaxBytes})
-	return server.Routes, nil
+	return server, nil
+}
+
+const readyQuery = `SELECT has_table_privilege('employees', 'SELECT')
+	AND has_table_privilege('confirmations', 'INSERT')
+	AND has_column_privilege('confirmations', 'account_id', 'INSERT')
+	AND has_column_privilege('confirmations', 'value', 'INSERT')
+	AND NOT EXISTS (SELECT account_id, issuer, subject FROM employees WHERE false)`
+
+func ready(ctx context.Context, pool *pgxpool.Pool) bool {
+	if !browser.Ready(ctx, pool) {
+		return false
+	}
+	var ok bool
+	err := pool.QueryRow(ctx, readyQuery).Scan(&ok)
+	return err == nil && ok
 }
 
 func employees(pool *pgxpool.Pool) browser.Accounts {

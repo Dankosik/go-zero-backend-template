@@ -15,6 +15,7 @@ import (
 	"example.com/backend/internal/platform/web"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
 )
@@ -89,6 +90,44 @@ func TestClosedByDefault(t *testing.T) {
 }
 
 func TestZeroBrowserServerFailsClosed(t *testing.T) {
+	if err := browser.PruneSessions(t.Context(), nil); !errors.Is(err, identity.ErrUnavailable) {
+		t.Fatalf("PruneSessions(nil) = %v, want ErrUnavailable", err)
+	}
+	if err := browser.PruneAttempts(t.Context(), nil); !errors.Is(err, identity.ErrUnavailable) {
+		t.Fatalf("PruneAttempts(nil) = %v, want ErrUnavailable", err)
+	}
+	pool, err := pgxpool.New(t.Context(), "postgres://localhost:1/test?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := browser.PruneSessions(canceled, pool); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled PruneSessions = %v, want context.Canceled", err)
+	}
+	if err := browser.PruneAttempts(canceled, pool); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled PruneAttempts = %v, want context.Canceled", err)
+	}
+	depCfg, err := pgxpool.ParseConfig("postgres://localhost:1/test?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	depCfg.BeforeConnect = func(context.Context, *pgx.ConnConfig) error { return context.DeadlineExceeded }
+	depPool, err := pgxpool.NewWithConfig(t.Context(), depCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer depPool.Close()
+	if err := browser.PruneSessions(t.Context(), depPool); !errors.Is(err, identity.ErrUnavailable) {
+		t.Fatalf("internal timeout PruneSessions = %v, want ErrUnavailable", err)
+	}
+	if err := browser.PruneAttempts(t.Context(), depPool); !errors.Is(err, identity.ErrUnavailable) {
+		t.Fatalf("internal timeout PruneAttempts = %v, want ErrUnavailable", err)
+	}
+	if browser.Ready(t.Context(), nil) || browser.Ready(t.Context(), depPool) {
+		t.Fatal("Ready must return false for nil or failing pool")
+	}
 	var zero browser.Server
 	for _, tc := range []struct {
 		name string
@@ -98,12 +137,6 @@ func TestZeroBrowserServerFailsClosed(t *testing.T) {
 		{"nil", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := tc.auth.PruneSessions(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
-				t.Fatalf("PruneSessions = %v, want ErrUnavailable", err)
-			}
-			if err := tc.auth.PruneAttempts(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
-				t.Fatalf("PruneAttempts = %v, want ErrUnavailable", err)
-			}
 			tc.auth.Register(nil)
 			server, err := web.New("account", local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 1000, MaxConcurrent: 4, MaxBytes: 4096}, nil)
 			if err != nil {

@@ -332,6 +332,19 @@ class GoScopeResolution(unittest.TestCase):
         finally:
             os.chdir(cwd)
 
+    def test_auth_and_keycloak_tags_route_to_tagged_lint(self):
+        with chdir(ROOT):
+            scope = pr_gate.resolve_go_scope(
+                [
+                    ("M", "tests/authentication/login_test.go"),
+                    ("M", "tests/authentication/keycloak/rotation_test.go"),
+                ],
+                go_full_tests=False,
+            )
+        self.assertEqual(scope["tagged_lint_pkgs"].get("auth"), ["./tests/authentication"])
+        self.assertEqual(scope["tagged_lint_pkgs"].get("keycloak"), ["./tests/authentication/keycloak"])
+        self.assertEqual(scope["plain_lint_pkgs"], [])
+
 
 class GoResults(unittest.TestCase):
     def setUp(self):

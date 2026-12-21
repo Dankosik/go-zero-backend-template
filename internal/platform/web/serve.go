@@ -49,7 +49,7 @@ func (redactedTransportLog) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func ConfigureServer(server *http.Server, c local.Server) {
+func configureServer(server *http.Server, c local.Server) {
 	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
 	server.ErrorLog = log.New(redactedTransportLog{}, "", 0)
 	server.ReadHeaderTimeout = min(timeout, headerLimit)
@@ -83,7 +83,7 @@ func (s *Server) Serve(startup context.Context) error {
 		return err
 	}
 	server := &http.Server{Handler: http.HandlerFunc(routes.Serve)}
-	ConfigureServer(server, s.config)
+	configureServer(server, s.config)
 	if s.identity != nil {
 		server.Protocols = new(http.Protocols)
 		server.Protocols.SetHTTP1(true)

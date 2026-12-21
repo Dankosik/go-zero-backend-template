@@ -14,10 +14,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 )
 
 var (
-	ErrUnavailable    = errors.New("identity keys unavailable")
+	ErrUnavailable    = errors.New("identity dependency unavailable")
 	ErrRefreshLimited = fmt.Errorf("%w: refresh limited", ErrUnavailable)
 	ErrInvalid        = errors.New("invalid identity token")
 	ErrExpired        = fmt.Errorf("%w: expired", ErrInvalid)
@@ -34,10 +36,12 @@ type Config struct {
 }
 
 type Trust struct {
-	cfg    Config
-	client http.Client
-	ctx    context.Context
-	cancel context.CancelFunc
+	cfg       Config
+	transport *http.Transport
+	client    http.Client
+	parser    *jwt.Parser
+	ctx       context.Context
+	cancel    context.CancelFunc
 
 	mu          sync.Mutex
 	pending     chan struct{}
@@ -47,26 +51,49 @@ type Trust struct {
 	failed      bool
 }
 
+type keySnapshot struct {
+	keys       map[string]*rsa.PublicKey
+	refreshErr error
+}
+
 func NewTrust(cfg Config) (*Trust, error) {
-	if !validIssuer(cfg.Issuer) || cfg.Roots == nil || cfg.Roots.Equal(x509.NewCertPool()) {
-		return nil, errors.New("a trusted HTTPS realm is required")
+	if !validIssuer(cfg.Issuer) {
+		return nil, errors.New("identity issuer must be a canonical HTTPS realm URL")
 	}
-	if cfg.RefreshInterval <= 0 || cfg.MaxAge < cfg.RefreshInterval || cfg.Timeout <= 0 || cfg.MaxBytes <= 0 {
-		return nil, errors.New("invalid identity key limits")
+	if cfg.Roots == nil || cfg.Roots.Equal(x509.NewCertPool()) {
+		return nil, errors.New("identity trust requires non-empty certificate roots")
+	}
+	if cfg.RefreshInterval <= 0 {
+		return nil, errors.New("identity refresh interval must be positive")
+	}
+	if cfg.MaxAge < cfg.RefreshInterval {
+		return nil, errors.New("identity max age must be at least the refresh interval")
+	}
+	if cfg.Timeout <= 0 {
+		return nil, errors.New("identity timeout must be positive")
+	}
+	if cfg.MaxBytes <= 0 {
+		return nil, errors.New("identity max bytes must be positive")
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: cfg.Roots.Clone(), MinVersion: tls.VersionTLS13},
+		IdleConnTimeout: 90 * time.Second,
+	}
 	client := http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: cfg.Roots.Clone(), MinVersion: tls.VersionTLS13},
-			IdleConnTimeout: 90 * time.Second,
-		},
+		Transport:     transport,
 		Timeout:       cfg.Timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+	parser := jwt.NewParser(
+		jwt.WithValidMethods([]string{"RS256"}),
+		jwt.WithStrictDecoding(),
+		jwt.WithoutClaimsValidation(),
+	)
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Trust{cfg: cfg, client: client, ctx: ctx, cancel: cancel}, nil
+	return &Trust{cfg: cfg, transport: transport, client: client, parser: parser, ctx: ctx, cancel: cancel}, nil
 }
 
 func validIssuer(raw string) bool {
@@ -90,10 +117,24 @@ func (closedTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, ErrUnavailable
 }
 
-type pinnedTransport struct{ base *http.Transport }
+type readOnlyTransport struct {
+	ctx  context.Context
+	base *http.Transport
+}
 
-func (p pinnedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	return p.base.RoundTrip(r)
+func (t readOnlyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if t.ctx.Err() != nil {
+		return nil, ErrUnavailable
+	}
+	resp, err := t.base.RoundTrip(r)
+	if t.ctx.Err() != nil {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		t.base.CloseIdleConnections()
+		return nil, ErrUnavailable
+	}
+	return resp, err
 }
 
 func (t *Trust) Issuer() string {
@@ -104,16 +145,14 @@ func (t *Trust) Issuer() string {
 }
 
 func (t *Trust) Client() *http.Client {
-	if t == nil || t.ctx == nil || t.client.Transport == nil {
+	if t == nil || t.ctx == nil || t.ctx.Err() != nil {
 		return &http.Client{
 			Transport:     closedTransport{},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		}
 	}
 	client := t.client
-	if tr, ok := client.Transport.(*http.Transport); ok {
-		client.Transport = pinnedTransport{base: tr}
-	}
+	client.Transport = readOnlyTransport{ctx: t.ctx, base: t.transport}
 	return &client
 }
 
@@ -132,21 +171,24 @@ func (t *Trust) Close() {
 }
 
 func (t *Trust) Ready(ctx context.Context) error {
-	keys, refreshErr := t.snapshot(ctx)
-	if keys != nil {
+	snap := t.snapshot(ctx)
+	if snap.keys != nil {
 		return nil
 	}
-	return refreshErr
+	return snap.refreshErr
 }
 
-func (t *Trust) snapshot(ctx context.Context) (map[string]*rsa.PublicKey, error) {
+func (t *Trust) snapshot(ctx context.Context) keySnapshot {
 	if t == nil {
-		return nil, ErrUnavailable
+		return keySnapshot{refreshErr: ErrUnavailable}
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.ctx == nil || t.ctx.Err() != nil || ctx.Err() != nil {
-		return nil, ErrUnavailable
+	if t.ctx == nil || t.ctx.Err() != nil {
+		return keySnapshot{refreshErr: ErrUnavailable}
+	}
+	if err := ctx.Err(); err != nil {
+		return keySnapshot{refreshErr: err}
 	}
 	if t.pending == nil && !t.cfg.Now().Before(t.nextAttempt) {
 		t.pending = make(chan struct{})
@@ -161,20 +203,23 @@ func (t *Trust) snapshot(ctx context.Context) (map[string]*rsa.PublicKey, error)
 		}
 		t.mu.Lock()
 	}
-	if t.ctx.Err() != nil || ctx.Err() != nil {
-		return nil, ErrUnavailable
+	if t.ctx.Err() != nil {
+		return keySnapshot{refreshErr: ErrUnavailable}
+	}
+	if err := ctx.Err(); err != nil {
+		return keySnapshot{refreshErr: err}
 	}
 	keys := t.keys
 	if !t.cfg.Now().Before(t.validUntil) {
 		keys = nil
 	}
 	if pending == nil && t.failed {
-		return keys, ErrRefreshLimited
+		return keySnapshot{keys: keys, refreshErr: ErrRefreshLimited}
 	}
 	if t.failed || keys == nil {
-		return keys, ErrUnavailable
+		return keySnapshot{keys: keys, refreshErr: ErrUnavailable}
 	}
-	return keys, nil
+	return keySnapshot{keys: keys}
 }
 
 func (t *Trust) refresh() {

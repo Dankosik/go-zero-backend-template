@@ -22,7 +22,7 @@
 * [Messaging](architecture/messaging/qualification.md) includes local jobs, publication, redelivery and recovery exercises. Service owners supply [business decisions, registrations and grants](architecture/messaging/product.md). [Promotion remains on hold](../tests/messaging-release.md).
 * The [Invitations HTTP example](../api/invitations.md) verifies Bearer access, team membership and current visibility in [local authorization checks](../tests/authorization.md). A separate [independent PostgreSQL product](../tests/data.md#durable-invitations) creates and reads durable records under test-only access. Combining the release path with authorized replay and verifying user delegation remain open.
 * [Identity](../internal/platform/identity/README.md) implements Bearer access-token verification and browser sign-in with Keycloak and PostgreSQL (P1.5 A01–A08 verified locally below; target-environment acceptance and conditional RPC peer authentication remain open).
-* [Mail delivery](../services/notifications/README.md) and the remaining P1 and P2 scenarios below describe design work.
+* [Mail delivery](../services/notifications/README.md) remains open.
 
 Evidence applies to the revision and environment tested. Local checks, hosted CI and a verified deployment have different scopes.
 
@@ -109,12 +109,13 @@ P1.1 has a [locally exercised runtime](../tests/foundation.md#protected-runtime)
 
 ### P1.5 local verification
 
-**Local verification, 21 December 2026.** On macOS arm64 with Go 1.27.5, PostgreSQL 18.7, Keycloak 26.8.3 and Chrome 159.0.8154.113, P1.5 tasks A01–A08 passed on `04eb28037adf112c8f234a24c7ba98f6d1fb9cea` (based on `origin/main` `6344dba6de94a96e4e6c29046f5d64db3810c097`):
+**Local verification, 21 December 2026.** On macOS arm64 with Go 1.27.5, PostgreSQL 18.7, Keycloak 26.8.3 and Chrome 159.0.8154.113, P1.5 tasks A01–A08 passed on `codex/p15-auth` merged against `origin/main` `2c5bd1d`:
 
-* **Unit, HTTP and PostgreSQL (`-race -count=1`)**: 439 named test and subtest passes across 28 packages with 0 failures and 0 skipped tests, including 53 in `internal/platform/identity`, 47 in `internal/platform/identity/browser`, 57 in `tests/authentication`, 3 in `tests/adoption/testdata/invitations` and 1 in `tests/adoption/testdata/booking`.
+* **Database-free repository gates (`just test`, `dev/verify.py test plain/source`)**: 436 named passes across 29 packages in both `ordinary` and `-race`, plus 9 `smoke` probe passes, 75 `foundation` process/contract passes, and 8 untagged adoption unit passes across `invitations` and `booking` (0 failures, 0 skipped).
+* **PostgreSQL authentication suite (`-tags=auth -race -count=1`)**: 209 named passes with 0 failures and 0 skipped tests across 5 packages (`60` in `internal/platform/identity`, `53` in `internal/platform/identity/browser`, `81` in `tests/authentication`, `7` in `tests/adoption/testdata/invitations` and `8` in `tests/adoption/testdata/booking`); missing `P15_DATABASE_URL` fails loudly instead of skipping.
 * **Real Keycloak and Chrome (`-tags=keycloak -race`)**: `TestKeycloak` passed across two Invitations instances, verifying cross-site `Lax` binding and `Strict` `__Host-session` cookies, instance rebuild, local versus confirmed SSO logout across two clients, administrator back-channel logout racing a held refresh response, and live RS256 key overlap, JWKS outage and retirement.
-* **Regeneration and independent adoption**: `tests/adoption/testdata/invitations/generate.sh` produced zero diff. Copying into an external `example.org/booking` module without local replacements or Invitations dependencies passed `go build`, `go vet` and 169 `-race` tests across 6 packages (0 skipped).
-* **Static and security**: `gofmt`, `go vet`, `golangci-lint` (including `-tags=keycloak`), `go mod verify`, `dev/repo boundaries`, `gitleaks` and `govulncheck` passed with zero findings.
+* **Regeneration and independent adoption**: `tests/adoption/testdata/invitations/generate.sh` produced zero diff. Copying into an external `example.org/booking` module without local replacements or Invitations dependencies (with Bearer-only `internal/platform/identity` free of `oauth2`, `pgx`, `go-oidc`, `go-jose` and `keyfunc`) passed `go build`, `go vet`, 186 untagged `-race` tests and 236 `-tags=auth -race` tests across 7 packages (0 skipped).
+* **Static and security**: `gofmt`, `go vet`, `golangci-lint` (default, `-tags=auth` and `-tags=keycloak`), `go mod verify`, `dev/repo boundaries`, `shellcheck`, `actionlint`, `zizmor`, `lychee`, `test_pr_gate.py`, `gitleaks` and `govulncheck` passed with zero findings.
 
 **Limits.** These results cover local verification of the single-application path. Conditional inter-service RPC peer authentication (`R01`) was out of scope for the monolith path. Target-environment acceptance (production issuer/realm versions, real TLS/ingress routing, telemetry export, key rotation windows, backup restore and rollback) remains open for the deployment owner.
 

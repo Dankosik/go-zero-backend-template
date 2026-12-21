@@ -15,7 +15,7 @@ func Pool(t testing.TB) *pgxpool.Pool {
 	t.Helper()
 	dsn := os.Getenv("P15_DATABASE_URL")
 	if dsn == "" {
-		t.Skip("set P15_DATABASE_URL to run PostgreSQL authentication tests")
+		t.Fatal("set P15_DATABASE_URL to run PostgreSQL authentication tests")
 	}
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {

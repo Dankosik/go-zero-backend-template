@@ -59,7 +59,7 @@ app=services/reservations/internal/booking
 src=tests/adoption/testdata/booking
 mkdir -p "$product/$app/internal/handler" "$product/$platform"
 cp LICENSE go.mod go.sum "$product/"
-cp "$src/booking.go" "$src/booking_test.go" "$src/database_test.go" "$src/authorization_test.go" \
+cp "$src/booking.go" "$src/booking_test.go" "$src/booking_unit_test.go" "$src/database_test.go" "$src/authorization_test.go" \
   "$src/booking.api" "$src/schema.sql" "$product/$app/"
 cp "$src/internal/handler/counthandler.go" "$src/internal/handler/reservations.go" "$product/$app/internal/handler/"
 cp -R "$src/internal/svc" "$product/$app/internal/"
@@ -102,11 +102,14 @@ go mod tidy
 
 Keep the resulting module files. From this point the product needs only its
 own sources, Go dependencies and the test database. Inspect `go.mod` for local
-replacements and `go list -deps -test ./...` for unexpected imports.
+replacements, `go list -deps -test ./...` for unexpected imports and
+`go list -deps ./internal/platform/identity` to confirm that the Bearer-only
+package stays independent of `oauth2` and `pgx`.
 
 ## Exercise the copied product
 
-Set `P15_DATABASE_URL` privately to a disposable PostgreSQL 18 database with
+Plain tests run without PostgreSQL. For the `auth` suite, set
+`P15_DATABASE_URL` privately to a disposable PostgreSQL 18 database with
 permission to create schemas, at least three pool connections and the default
 read committed isolation level. The authorization and session tests need
 permission to create, assume and drop temporary roles. Keep those permissions
@@ -116,6 +119,8 @@ The `auth` tests require this variable. Omit the repository-only `cluster_test.g
 ```sh
 go build -mod=readonly ./...
 go vet -mod=readonly ./...
+go vet -mod=readonly -tags auth ./...
+go test -mod=readonly -race -count=1 -v ./...
 go test -mod=readonly -tags auth -race -count=1 -v ./...
 ```
 

@@ -14,7 +14,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 func customers(pool *pgxpool.Pool) browser.Accounts {
@@ -35,12 +34,19 @@ func customers(pool *pgxpool.Pool) browser.Accounts {
 	}
 }
 
-func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpool.Pool) (*rest.Server, error) {
+func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpool.Pool) (*web.Server, error) {
 	auth, err := browser.New(cfg, trust, pool, customers(pool))
 	if err != nil {
 		return nil, err
 	}
 	server, err := web.NewNoStore("booking", c, func(ctx context.Context) bool {
+		if !browser.Ready(ctx, pool) {
+			return false
+		}
+		var canRegister bool
+		if err := pool.QueryRow(ctx, "SELECT has_table_privilege('customers', 'INSERT')").Scan(&canRegister); err != nil || !canRegister {
+			return false
+		}
 		_, err := pool.Exec(ctx, reservationProjection)
 		return err == nil
 	})
@@ -55,10 +61,10 @@ func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpoo
 		}
 		return id, nil
 	}})
-	return server.Routes, nil
+	return server, nil
 }
 
-func NewAPI(c local.Config, profile identity.Profile, scope string, trust *identity.Trust, pool *pgxpool.Pool) (*rest.Server, error) {
+func NewAPI(c local.Config, profile identity.Profile, scope string, trust *identity.Trust, pool *pgxpool.Pool) (*web.Server, error) {
 	if pool == nil {
 		return nil, errors.New("booking database pool is required")
 	}
@@ -85,7 +91,7 @@ func NewAPI(c local.Config, profile identity.Profile, scope string, trust *ident
 		}
 		return resolve(ctx, caller.Issuer, caller.Subject, false)
 	}})
-	return server.Routes, nil
+	return server, nil
 }
 
 const reservationProjection = `SELECT c.account_id, c.issuer, c.subject,

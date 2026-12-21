@@ -17,6 +17,32 @@ import (
 	"github.com/zeromicro/go-zero/rest"
 )
 
+const (
+	loginPath       = "/auth/login"
+	callbackPath    = "/auth/callback"
+	sessionPath     = "/auth/session"
+	logoutPath      = "/auth/logout"
+	logoutSSOPath   = "/auth/logout/sso"
+	signedOutPath   = "/auth/signed-out"
+	backchannelPath = "/auth/backchannel-logout"
+)
+
+type authRoute struct {
+	method, path string
+	returning    bool
+	handle       func(*Server, http.ResponseWriter, *http.Request)
+}
+
+var authRoutes = []authRoute{
+	{method: http.MethodGet, path: loginPath, handle: (*Server).login},
+	{method: http.MethodGet, path: callbackPath, returning: true, handle: (*Server).callback},
+	{method: http.MethodGet, path: sessionPath, handle: (*Server).sessionView},
+	{method: http.MethodPost, path: logoutPath, handle: (*Server).logout},
+	{method: http.MethodPost, path: logoutSSOPath, handle: (*Server).logoutSSO},
+	{method: http.MethodGet, path: signedOutPath, returning: true, handle: (*Server).signedOut},
+	{method: http.MethodPost, path: backchannelPath, handle: (*Server).backchannel},
+}
+
 type accountKey struct{}
 
 func AccountID(ctx context.Context) (uuid.UUID, bool) {
@@ -28,62 +54,40 @@ func (s *Server) Register(server *rest.Server) {
 	if server == nil {
 		return
 	}
-	if s == nil || s.pool == nil || s.trust == nil || s.trust.Issuer() == "" || s.accounts == nil || s.cfg.Origin == "" {
-		unavailable := func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("Referrer-Policy", "no-referrer")
-			reject(w, r, "server", http.StatusServiceUnavailable)
-		}
-		server.Use(func(next http.HandlerFunc) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				escaped := r.URL.EscapedPath()
-				if r.Method == http.MethodGet && (escaped == "/livez" || escaped == "/readyz") {
-					next(w, r)
-					return
-				}
-				unavailable(w, r)
-			}
-		})
-		server.AddRoutes([]rest.Route{
-			{Method: "GET", Path: "/auth/login", Handler: unavailable},
-			{Method: "GET", Path: "/auth/callback", Handler: unavailable},
-			{Method: "GET", Path: "/auth/session", Handler: unavailable},
-			{Method: "POST", Path: "/auth/logout", Handler: unavailable},
-			{Method: "POST", Path: "/auth/logout/sso", Handler: unavailable},
-			{Method: "GET", Path: "/auth/signed-out", Handler: unavailable},
-			{Method: "POST", Path: "/auth/backchannel-logout", Handler: unavailable},
-		})
-		return
+	configured := s != nil && s.pool != nil
+	unavailable := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		reject(w, r, "server", http.StatusServiceUnavailable)
 	}
-	routes := []rest.Route{
-		{Method: "GET", Path: "/auth/login", Handler: s.login},
-		{Method: "GET", Path: "/auth/callback", Handler: s.callback},
-		{Method: "GET", Path: "/auth/session", Handler: s.sessionView},
-		{Method: "POST", Path: "/auth/logout", Handler: s.logout},
-		{Method: "POST", Path: "/auth/logout/sso", Handler: s.logout},
-		{Method: "GET", Path: "/auth/signed-out", Handler: s.signedOut},
-		{Method: "POST", Path: "/auth/backchannel-logout", Handler: s.backchannel},
+	routes := make([]rest.Route, len(authRoutes))
+	for i, spec := range authRoutes {
+		handler := unavailable
+		if configured {
+			fn := spec.handle
+			handler = func(w http.ResponseWriter, r *http.Request) { fn(s, w, r) }
+		}
+		routes[i] = rest.Route{Method: spec.method, Path: spec.path, Handler: handler}
 	}
 	server.Use(func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			escaped := r.URL.EscapedPath()
-			if r.Method == "GET" && (escaped == "/livez" || escaped == "/readyz") {
+			if web.IsHealthProbe(r) {
 				next(w, r)
+				return
+			}
+			if !configured {
+				unavailable(w, r)
 				return
 			}
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Referrer-Policy", "no-referrer")
-			clean := path.Clean(r.URL.Path)
-			for _, route := range routes {
-				if r.Method == route.Method && clean == route.Path {
-					returning := clean == "/auth/callback" || clean == "/auth/signed-out"
-					if escaped != route.Path || returning && ("https://"+r.Host != s.cfg.Origin || r.URL.Scheme != "" && r.URL.Scheme != "https") {
-						reject(w, r, "route", 400)
-						return
-					}
-					next(w, r)
+			if matched, valid := matchAuthRoute(r, authRoutes, s.cfg.Origin); matched {
+				if !valid {
+					reject(w, r, "route", http.StatusBadRequest)
 					return
 				}
+				next(w, r)
+				return
 			}
 			account, _, ok := s.authorize(w, r, true)
 			if ok {
@@ -92,6 +96,19 @@ func (s *Server) Register(server *rest.Server) {
 		}
 	})
 	server.AddRoutes(routes)
+}
+
+func matchAuthRoute(r *http.Request, specs []authRoute, origin string) (bool, bool) {
+	clean := path.Clean(r.URL.Path)
+	escaped := r.URL.EscapedPath()
+	for _, spec := range specs {
+		if r.Method == spec.method && clean == spec.path {
+			valid := escaped == spec.path &&
+				(!spec.returning || ("https://"+r.Host == origin && (r.URL.Scheme == "" || r.URL.Scheme == "https")))
+			return true, valid
+		}
+	}
+	return false, false
 }
 
 func (s *Server) sessionView(w http.ResponseWriter, r *http.Request) {
@@ -107,50 +124,126 @@ func (s *Server) sessionView(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) authorize(w http.ResponseWriter, r *http.Request, touch bool) (uuid.UUID, string, bool) {
-	cookie, ok := sessionCookie(r)
-	if !ok || cookie == "" {
-		reject(w, r, "session", 401)
+	cookie, err := sessionCookie(r)
+	if err != nil || cookie == "" {
+		reject(w, r, "session", http.StatusUnauthorized)
 		return uuid.Nil, "", false
 	}
-	digest := sha256.Sum256([]byte("csrf:" + cookie))
-	csrf := base64.RawURLEncoding.EncodeToString(digest[:])
-	if r.Method != "GET" && r.Method != "HEAD" && (!s.sameOrigin(r) ||
-		subtle.ConstantTimeCompare([]byte(one(r.Header.Values("X-CSRF-Token"))), []byte(csrf)) != 1) {
-		reject(w, r, "csrf", 403)
-		return uuid.Nil, "", false
+	var digest [43]byte
+	var hashed bool
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		if !s.sameOrigin(r) {
+			reject(w, r, "csrf", http.StatusForbidden)
+			return uuid.Nil, "", false
+		}
+		digest = csrfDigest(cookie)
+		hashed = true
+		if subtle.ConstantTimeCompare([]byte(one(r.Header.Values("X-CSRF-Token"))), digest[:]) != 1 {
+			reject(w, r, "csrf", http.StatusForbidden)
+			return uuid.Nil, "", false
+		}
 	}
 	id, access, err := s.load(r.Context(), cookie, touch)
 	if err != nil {
-		reject(w, r, "session", status(err, 401))
+		if isCanceled(r.Context(), err) {
+			return uuid.Nil, "", false
+		}
+		action := "session"
+		if errors.Is(err, ErrForbidden) {
+			action = "scope"
+		}
+		reject(w, r, action, status(err, http.StatusUnauthorized))
 		return uuid.Nil, "", false
 	}
-	current, err := s.accounts(r.Context(), access.Issuer, access.Subject, false)
-	if err != nil || current == uuid.Nil || current != id {
-		code := http.StatusForbidden
-		if err != nil && !errors.Is(err, ErrForbidden) {
-			code = http.StatusServiceUnavailable
+	current, err := s.resolveAccount(r.Context(), access.Issuer, access.Subject, false)
+	if err != nil {
+		if isCanceled(r.Context(), err) {
+			return uuid.Nil, "", false
 		}
-		reject(w, r, "account", code)
+		reject(w, r, "account", status(err, http.StatusForbidden))
 		return uuid.Nil, "", false
+	}
+	if current != id {
+		reject(w, r, "account", http.StatusForbidden)
+		return uuid.Nil, "", false
+	}
+	var csrf string
+	if !touch {
+		if !hashed {
+			digest = csrfDigest(cookie)
+		}
+		csrf = string(digest[:])
 	}
 	record(r.Context(), "session", "accepted")
 	return current, csrf, true
 }
 
-func sessionCookie(r *http.Request) (string, bool) {
+func (s *Server) resolveAccount(ctx context.Context, issuer, subject string, login bool) (uuid.UUID, error) {
+	id, err := s.accounts(ctx, issuer, subject, login)
+	if err != nil {
+		if errors.Is(err, ErrForbidden) {
+			return uuid.Nil, ErrForbidden
+		}
+		return uuid.Nil, dbErr(ctx)
+	}
+	if id == uuid.Nil {
+		return uuid.Nil, ErrForbidden
+	}
+	return id, nil
+}
+
+func csrfDigest(cookie string) [43]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte("csrf:"))
+	_, _ = h.Write([]byte(cookie))
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	var out [43]byte
+	base64.RawURLEncoding.Encode(out[:], sum[:])
+	return out
+}
+
+func hostCookie(name, value string) http.Cookie {
+	c := http.Cookie{Name: name, Value: value, Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode}
+	if name == bindingCookie {
+		c.SameSite = http.SameSiteLaxMode
+	}
+	if value == "" {
+		c.MaxAge = -1
+	}
+	return c
+}
+
+func setCookie(w http.ResponseWriter, name, value string) {
+	c := hostCookie(name, value)
+	http.SetCookie(w, &c)
+}
+
+func sessionCookie(r *http.Request) (string, error) {
 	cookies := r.CookiesNamed(identity.SessionCookie)
 	if len(cookies) > 1 || len(r.Header.Values("Authorization")) != 0 {
-		return "", false
+		return "", identity.ErrInvalid
 	}
 	if len(cookies) == 0 {
-		return "", true
+		return "", nil
 	}
-	return cookies[0].Value, cookies[0].Value != ""
+	if cookies[0].Value == "" {
+		return "", identity.ErrInvalid
+	}
+	return cookies[0].Value, nil
+}
+
+func bindingValue(r *http.Request) string {
+	cookies := r.CookiesNamed(bindingCookie)
+	if len(cookies) != 1 {
+		return ""
+	}
+	return cookies[0].Value
 }
 
 func (s *Server) sameOrigin(r *http.Request) bool {
 	site := r.Header.Values("Sec-Fetch-Site")
-	return s.cfg.Origin != "" && one(r.Header.Values("Origin")) == s.cfg.Origin && (len(site) == 0 || one(site) == "same-origin")
+	return one(r.Header.Values("Origin")) == s.cfg.Origin && (len(site) == 0 || one(site) == "same-origin")
 }
 
 func one(values []string) string {
@@ -172,12 +265,16 @@ func status(err error, invalid int) int {
 }
 
 func reject(w http.ResponseWriter, r *http.Request, action string, code int) {
-
-	if code == http.StatusServiceUnavailable {
+	web.CloseUnread(w, r)
+	switch code {
+	case http.StatusServiceUnavailable:
 		record(r.Context(), action, "unavailable")
 		web.DependencyUnavailable(w)
-		return
+	case http.StatusRequestTimeout:
+		record(r.Context(), action, "timeout")
+		web.Problem(w, code)
+	default:
+		record(r.Context(), action, "denied")
+		web.Problem(w, code)
 	}
-	record(r.Context(), action, "denied")
-	web.Problem(w, code)
 }
