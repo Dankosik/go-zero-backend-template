@@ -82,7 +82,7 @@ Update [plan loading](../../../dev/internal/probe/plan_test.go), [container owne
 
 - [ ] Exercise zero, one and two peers through the actual build, local smoke and [image verification](../../operations/release.md#select-the-scope) paths. Use a disposable product tree for the three-image group. Each process runs its intended binary and configuration. No peer key, fixture helper or tool enters the application image.
 - [x] Start all peers, stop one, assert liveness, readiness and actual operation results, restart it, check recovery, then repeat for the other. Hold both controlled calls across drain. Exercise interactive up, probe and down for the stateless group and verify disposable store selection for a data-backed peer.
-- [ ] Match each ID, ref, digest and configuration to the plan. Removing one peer's outage or recovery result, swapping identities or substituting a duplicate fails verification. Cover the [contract](../../../tests/compatibility/test_contracts.py) and [release](../../../tests/compatibility/test_release.py) readers.
+- [x] Match each ID, ref, digest and configuration to the plan. Removing one peer's outage or recovery result, swapping identities or substituting a duplicate fails verification. Cover the [contract](../../../tests/compatibility/test_contracts.py) and [release](../../../tests/compatibility/test_release.py) readers.
 - [x] Interrupt startup after one peer starts. Recover only the owned group, preserving unrelated containers. Rebuild and rerun successfully. Check the existing [Messaging image fixture](../../../tests/integration/messaging_images_test.go) and single-peer [Quotes probe](../../../services/quotes/smoke/quotes/smoke_test.go) still work.
 
 ## C06 · Hand off a reusable implementation
