@@ -60,6 +60,42 @@ func TestClientReservesTimeForCaller(t *testing.T) {
 	})
 }
 
+func TestClientReservedStage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		call := callBudget(time.Second)
+		check := func(ctx context.Context, want time.Duration) {
+			t.Helper()
+			var got time.Duration
+			err := call(ctx, "", nil, nil, nil, func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+				end, _ := ctx.Deadline()
+				got = time.Until(end)
+				return nil
+			})
+			if err != nil || got != want {
+				t.Errorf("got %s, %v, want %s", got, err, want)
+			}
+		}
+
+		parent, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		stage, finish := WithReserve(parent, 300*time.Millisecond)
+		defer finish()
+		check(stage, 700*time.Millisecond)
+		preview, stop := context.WithTimeout(stage, 120*time.Millisecond)
+		defer stop()
+		check(preview, 120*time.Millisecond)
+
+		short, done := context.WithTimeout(parent, 100*time.Millisecond)
+		defer done()
+		optional, release := context.WithTimeout(short, 120*time.Millisecond)
+		defer release()
+		check(optional, 50*time.Millisecond)
+		unreserved, closeStage := WithReserve(short, 0)
+		defer closeStage()
+		check(unreserved, 50*time.Millisecond)
+	})
+}
+
 func TestClientHealthLimitsAndCancellation(t *testing.T) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

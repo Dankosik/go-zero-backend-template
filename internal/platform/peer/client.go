@@ -55,10 +55,20 @@ func connect(c local.Server, p local.Peer, opts ...zrpc.ClientOption) (*grpc.Cli
 	return client.Conn(), nil
 }
 
+type reserveKey struct{}
+
+func WithReserve(ctx context.Context, reserve time.Duration) (context.Context, context.CancelFunc) {
+	end, ok := ctx.Deadline()
+	if !ok || reserve <= 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(context.WithValue(ctx, reserveKey{}, true), end.Add(-reserve))
+}
+
 func callBudget(timeout time.Duration) grpc.UnaryClientInterceptor {
 	return func(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		deadline := time.Now().Add(timeout)
-		if parent, ok := ctx.Deadline(); ok && parent.Add(-local.CallerReserve).Before(deadline) {
+		if parent, ok := ctx.Deadline(); ok && ctx.Value(reserveKey{}) == nil && parent.Add(-local.CallerReserve).Before(deadline) {
 			deadline = parent.Add(-local.CallerReserve)
 		}
 		ctx, cancel := context.WithDeadline(ctx, deadline)
