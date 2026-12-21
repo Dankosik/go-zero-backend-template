@@ -91,7 +91,23 @@ func TestProtectedNotes(t *testing.T) {
 	bad.Address = freeAddr(t)
 	settings["Postgres"] = bad
 	refuse("postgres_unavailable")
+	bad = pg
+	bad.User = "notes_migrator"
+	settings["Postgres"] = bad
+	refuse("configuration_invalid")
+	bad = pg
+	bad.CAFile = dir + "/ca.pem"
+	settings["Postgres"] = bad
+	refuse("postgres_trust_failed")
+	bad = pg
+	bad.PasswordFile = dir + "/wrong"
+	check(t, os.WriteFile(bad.PasswordFile, probe.Password(), 0600))
+	settings["Postgres"] = bad
+	refuse("postgres_access_failed")
 	settings["Postgres"] = pg
+	execSQL(t, db, "GRANT CREATE ON SCHEMA app TO notes_app")
+	refuse("postgres_access_failed")
+	execSQL(t, db, "REVOKE CREATE ON SCHEMA app FROM notes_app")
 	execSQL(t, db, "ALTER TABLE app.note RENAME COLUMN title TO incompatible")
 	refuse("postgres_access_failed")
 	execSQL(t, db, "ALTER TABLE app.note RENAME COLUMN incompatible TO title; REVOKE SELECT(id) ON app.note FROM notes_app")

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/json/v2"
 	"errors"
 	"flag"
@@ -19,6 +20,7 @@ import (
 	"example.com/backend/internal/platform/web"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
 )
@@ -50,19 +52,34 @@ func phase(name string) {
 
 func main() {
 	if err := start(); err != nil {
-		if errors.Is(err, context.Canceled) {
-			phase("startup_canceled")
-			os.Exit(1)
-		}
-		for _, reason := range []error{errConfig, web.ErrTrust, web.ErrListen, errConnect, errAccess, context.DeadlineExceeded} {
-			if errors.Is(err, reason) {
-				phase(reason.Error())
-				os.Exit(1)
-			}
-		}
-		phase("serve_failed")
+		phase(failure(err))
 		os.Exit(1)
 	}
+}
+
+func failure(err error) string {
+	if errors.Is(err, context.Canceled) {
+		return "startup_canceled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "startup_timeout"
+	}
+	if errors.Is(err, postgres.ErrConfig) {
+		return errConfig.Error()
+	}
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return "postgres_trust_failed"
+	}
+	pg, _ := errors.AsType[*pgconn.PgError](err)
+	if errors.Is(err, postgres.ErrTarget) || pg != nil && (pg.Code == "28P01" || pg.Code == "28000" || pg.Code == "42501") {
+		return errAccess.Error()
+	}
+	for _, reason := range []error{errConfig, web.ErrTrust, web.ErrListen, errAccess, errConnect} {
+		if errors.Is(err, reason) {
+			return reason.Error()
+		}
+	}
+	return "serve_failed"
 }
 
 func start() error {
