@@ -6,7 +6,8 @@ Choose the smallest set of packages that serves the operation. The application o
 
 | Reuse | The package supplies | The product decides |
 | --- | --- | --- |
-| [runtime](runtime/) (Go package `local`), [endpoint](endpoint/) and [web](web/) | Typed configuration, address validation, HTTP admission, TLS and shutdown | Listener exposure, startup budget, operations and readiness |
+| [runtime](runtime/) (Go package `local`), [endpoint](endpoint/) and [web](web/) | Typed configuration, address validation, allowlisting logs, `op_ref` correlation, HTTP admission, TLS and shutdown | Listener exposure, startup budget, operations and readiness |
+| [telemetry](telemetry/) | Opt-in TLS 1.3 OTLP/HTTP trace and metric export with bounded non-blocking flush and redacted errors | Enabling export, collector endpoint, trust root and sampling ratio |
 | [recovery](recovery/) | Configuration and cancellation for one-shot commands | Who may run a repair and how to verify the result |
 | [peer](peer/) | Unary connections, deadline reserve and workload trust | Allowed peers, required answers, response checks and lifecycle |
 | [Bearer](identity/bearer/) and [browser](identity/browser/) | Token verification and optional OIDC sessions | Enrollment, account mapping, resource permissions and revocation |

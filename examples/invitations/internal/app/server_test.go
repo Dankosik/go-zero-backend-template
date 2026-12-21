@@ -9,6 +9,7 @@ import (
 	"example.com/backend/examples/invitations/internal/app"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/telemetry"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -46,5 +47,9 @@ func TestRunValidatesBeforeOpeningPostgres(t *testing.T) {
 	}
 	if err := app.Run(ctx, c, nil); !errors.Is(err, postgres.ErrConfig) {
 		t.Fatalf("expected PostgreSQL configuration check after validating server settings, got %v", err)
+	}
+	c.Telemetry = telemetry.Config{Enabled: true, Endpoint: "https://collector.test:4318"}
+	if err := app.Run(ctx, c, nil); !errors.Is(err, app.ErrConfig) {
+		t.Fatalf("invalid telemetry config was not rejected before opening PostgreSQL: %v", err)
 	}
 }

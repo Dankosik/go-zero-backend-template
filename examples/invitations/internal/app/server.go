@@ -15,6 +15,7 @@ import (
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/telemetry"
 	"example.com/backend/internal/platform/web"
 
 	"github.com/jackc/pgx/v5"
@@ -23,10 +24,11 @@ import (
 
 type Config struct {
 	local.Server
-	TLS      web.TLS
-	Postgres postgres.Config
-	TeamID   string
-	Identity struct {
+	TLS       web.TLS
+	Postgres  postgres.Config
+	Telemetry telemetry.Config `json:",optional"`
+	TeamID    string
+	Identity  struct {
 		identity.Profile
 		Issuer string
 		CAFile string
@@ -59,7 +61,7 @@ func Failure(err error) (phase, cause string) {
 	case errors.Is(err, svc.ErrDependencyUnavailable):
 		return "startup", "postgres_unavailable"
 	}
-	for _, known := range []error{ErrConfig, postgres.ErrConfig, postgres.ErrTarget, web.ErrTrust, web.ErrListen} {
+	for _, known := range []error{ErrConfig, telemetry.ErrConfig, postgres.ErrConfig, postgres.ErrTarget, web.ErrTrust, web.ErrListen} {
 		if errors.Is(err, known) {
 			return "startup", known.Error()
 		}
@@ -73,6 +75,9 @@ func (c Config) Validate() error {
 	}
 	if c.TimeoutMillis <= svc.WriteReserve.Milliseconds() {
 		return errors.New("TimeoutMillis must leave time for a write")
+	}
+	if err := c.Telemetry.Validate(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -108,20 +113,28 @@ func Run(startup context.Context, c Config, delivery *Delivery) error {
 	if delivery != nil && (delivery.Enqueue == nil || delivery.AccessSQL == "") {
 		return ErrConfig
 	}
-	proc.AddWrapUpListener(func() { fmt.Fprintln(os.Stderr, "invitations phase=stopping") })
-	pool, err := postgres.NewPool(startup, "invitations", c.Postgres)
+	tel, err := telemetry.Start(startup, "invitations", c.Telemetry)
 	if err != nil {
 		return err
 	}
+	proc.AddWrapUpListener(func() { fmt.Fprintln(os.Stderr, "invitations phase=stopping") })
+	pool, err := postgres.NewPool(startup, "invitations", c.Postgres)
+	if err != nil {
+		_ = tel.Shutdown(500 * time.Millisecond)
+		return err
+	}
+	stopPoolMetrics := postgres.ObservePool(pool, "app")
 	var server *web.Server
 	var trust *identity.Trust
 	defer func() {
+		stopPoolMetrics()
 		pool.Close()
 		fmt.Fprintln(os.Stderr, "invitations phase=postgres_closed")
 		if trust != nil {
 			trust.Close()
 			fmt.Fprintln(os.Stderr, "invitations phase=trust_closed")
 		}
+		_ = tel.Shutdown(500 * time.Millisecond)
 		if server != nil {
 			fmt.Fprintln(os.Stderr, "invitations phase=logger_closing")
 			server.Routes.Stop()

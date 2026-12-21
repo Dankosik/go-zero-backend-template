@@ -27,3 +27,18 @@ These are selected fields from the [mounted HTTP test](../../internal/platform/w
 {"content":"http request","method":"POST","route":"/items/:id","status":403,"code":"forbidden","caller_kind":"user","access_reason":"action_denied"}
 {"content":"http request","method":"POST","route":"/items/:id","status":403,"code":"forbidden","caller_kind":"user","access_reason":"replay_denied"}
 ```
+
+## Operation correlation, RPC, jobs and opt-in export
+
+Compute a safe operation reference with [`idempotency.Scope.Ref()`](../../internal/platform/idempotency/receipt.go), attach it to context via [`local.WithOperationRef`](../../internal/platform/runtime/operation.go) and record the final HTTP outcome via [`web.ObserveOperation`](../../internal/platform/web/server.go) (`created`, `replayed`, `replayed_race`, `mismatch`, `denied`, `unknown`, `in_progress`, `aborted`). Partial degraded HTTP replies call [`web.ObserveDegraded`](../../internal/platform/web/server.go) (for example `catalog_missing`).
+
+Name outbound RPC dependencies with [`peer.ConnectNamed`](../../internal/platform/peer/client.go) or `peer.ConnectTLSNamed`. The `peer` interceptors propagate only `traceparent` (never `baggage` or `net.peer.ip`), emit `rpc` server logs and `rpc client` logs (`peer`, `method`, `grpc_code`, `outcome`) and record bounded OTel metrics. Transactional River inserts through [`enqueue.NewInserter`](../../internal/platform/jobs/enqueue/client.go) store `traceparent` and `op_ref` in `river_job.metadata`; [`jobs.Run`](../../internal/platform/jobs/client.go) starts a child span on immediate first attempts, links retries or delayed jobs, classifies PostgreSQL failures into bounded reasons and logs `job_id`, `max_attempts`, `exhausted` and `op_ref` on `river attempt`.
+
+Call [`telemetry.Start`](../../internal/platform/telemetry/telemetry.go) once at process startup and `Shutdown` with a bounded timeout (for example 500 ms) during drain, plus [`postgres.ObservePool`](../../internal/platform/postgres/diagnostics.go) for pool state gauges. Export stays off until `Telemetry.Enabled: true` is configured with a TLS 1.3 `Endpoint`, explicit `CAFile` and `SampleRatio`.
+
+```jsonl
+{"content":"http request","method":"POST","route":"/v1/invitations","status":500,"code":"outcome_unknown","caller_kind":"user","access_reason":"allowed","op_ref":"0123456789abcdef","op_outcome":"unknown"}
+{"content":"http request","method":"POST","route":"/v1/invitations","status":201,"caller_kind":"user","access_reason":"allowed","op_ref":"0123456789abcdef","op_outcome":"replayed"}
+{"content":"rpc client","peer":"catalog","method":"/catalog.v1.CatalogService/GetOffer","grpc_code":"DeadlineExceeded","outcome":"timeout"}
+{"content":"river attempt","job_id":42,"queue":"default","kind":"invitation_dispatch_v1","attempt":1,"max_attempts":10,"exhausted":false,"outcome":"success","op_ref":"0123456789abcdef"}
+```

@@ -70,7 +70,7 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 
 func (l *lab) copyInvitations(t *testing.T, profile string) {
 	t.Helper()
-	platform := []string{"endpoint", "runtime", "web", "postgres", "idempotency", "identity/bearer"}
+	platform := []string{"endpoint", "runtime", "telemetry", "web", "postgres", "idempotency", "identity/bearer"}
 	product := []string{"cmd", "internal", "migrations"}
 	files := []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql", productService + "/verify.sql", productService + "/invitations.api"}
 	switch profile {
