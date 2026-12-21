@@ -29,7 +29,7 @@ type Profile struct {
 }
 
 func NewServer(c local.Server, tls peer.TLS, profile Profile, rates ratesv1.RatesServiceServer) (*zrpc.RpcServer, error) {
-	server, err := peer.NewTLSServer("rates", c, tls, profile.ClientDNS, func(g *grpc.Server) {
+	server, err := peer.NewTLSServer("rates", c, tls, []string{profile.ClientDNS}, func(g *grpc.Server) {
 		ratesv1.RegisterRatesServiceServer(g, rates)
 	})
 	if err != nil {

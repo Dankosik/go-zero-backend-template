@@ -40,7 +40,7 @@ func TestRuntimeRejectsInvalidSettingsBeforeStartup(t *testing.T) {
 func TestServerReturnsAndLogsOnlyPublicStatus(t *testing.T) {
 	const private = "private-request"
 	logs := logtest.NewCollector(t)
-	serve := unaryServer(1, time.Second, nil)
+	serve := unaryServer(1, time.Second, nil, nil)
 	info := &grpc.UnaryServerInfo{FullMethod: "/example.Service/Read"}
 	for _, tc := range []struct {
 		want   codes.Code
@@ -80,7 +80,7 @@ func TestServerHoldsCapacityUntilExpiredHandlerExits(t *testing.T) {
 	logtest.Discard(t)
 	synctest.Test(t, func(t *testing.T) {
 		draining := make(chan struct{})
-		serve := unaryServer(1, time.Second, draining)
+		serve := unaryServer(1, time.Second, draining, nil)
 		info := &grpc.UnaryServerInfo{FullMethod: "/example.Service/Read"}
 		expired := make(chan struct{})
 		release := make(chan struct{})
@@ -123,4 +123,21 @@ func TestServerHoldsCapacityUntilExpiredHandlerExits(t *testing.T) {
 		close(draining)
 		check(t.Context(), codes.Unavailable)
 	})
+}
+
+func TestUnaryServerFailsClosedWhenTLSIdentityMissing(t *testing.T) {
+	logs := logtest.NewCollector(t)
+	serve := unaryServer(1, time.Second, nil, []string{"portal.test"})
+	info := &grpc.UnaryServerInfo{FullMethod: "/example.Service/Write"}
+	called := false
+	reply, err := serve(t.Context(), nil, info, func(context.Context, any) (any, error) {
+		called = true
+		return "ok", nil
+	})
+	if called || reply != nil || status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("missing TLS peer admitted: called=%t reply=%v err=%v", called, reply, err)
+	}
+	if !strings.Contains(logs.String(), `"caller_kind":"service"`) || !strings.Contains(logs.String(), `"access_reason":"peer_denied"`) {
+		t.Fatalf("expected peer_denied log, got %s", logs.String())
+	}
 }

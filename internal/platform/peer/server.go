@@ -17,6 +17,8 @@ import (
 	"github.com/zeromicro/go-zero/zrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	grpcpeer "google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/tap"
 )
@@ -27,21 +29,25 @@ func NewServer(name string, c local.Config, register func(*grpc.Server)) (*zrpc.
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	return newServer(c.Server(), c.Service(name), register)
+	return newServer(c.Server(), c.Service(name), nil, register)
 }
 
-func NewTLSServer(name string, c local.Server, files TLS, clientName string, register func(*grpc.Server)) (*zrpc.RpcServer, error) {
+func NewTLSServer(name string, c local.Server, files TLS, allowedPeers []string, register func(*grpc.Server)) (*zrpc.RpcServer, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	creds, err := files.credentials(clientName, x509.ExtKeyUsageServerAuth)
+	peers, err := normalizePeers(allowedPeers)
 	if err != nil {
 		return nil, err
 	}
-	return newServer(c, c.Service(name), register, grpc.Creds(creds))
+	creds, err := files.credentials(peers, x509.ExtKeyUsageServerAuth)
+	if err != nil {
+		return nil, err
+	}
+	return newServer(c, c.Service(name), peers, register, grpc.Creds(creds))
 }
 
-func newServer(c local.Server, conf service.ServiceConf, register func(*grpc.Server), opts ...grpc.ServerOption) (*zrpc.RpcServer, error) {
+func newServer(c local.Server, conf service.ServiceConf, allowedPeers []string, register func(*grpc.Server), opts ...grpc.ServerOption) (*zrpc.RpcServer, error) {
 	if strings.TrimSpace(conf.Name) == "" || register == nil {
 		return nil, errors.New("RPC service requires a name and a registration function")
 	}
@@ -83,7 +89,7 @@ func newServer(c local.Server, conf service.ServiceConf, register func(*grpc.Ser
 		grpc.MaxSendMsgSize(int(c.MaxBytes)),
 		grpc.MaxConcurrentStreams(uint32(c.MaxConcurrent+1)),
 	)
-	server.AddUnaryInterceptors(unaryServer(c.MaxConcurrent, timeout, proc.Done()))
+	server.AddUnaryInterceptors(unaryServer(c.MaxConcurrent, timeout, proc.Done(), allowedPeers))
 	server.AddStreamInterceptors(func(any, grpc.ServerStream, *grpc.StreamServerInfo, grpc.StreamHandler) error {
 		return status.Error(codes.Unimplemented, "streaming is disabled")
 	})
@@ -92,8 +98,15 @@ func newServer(c local.Server, conf service.ServiceConf, register func(*grpc.Ser
 
 type accessKey struct{}
 
+type identityKey struct{}
+
 type accessReport struct {
 	fields []logx.LogField
+}
+
+func Identity(ctx context.Context) (string, bool) {
+	id, ok := ctx.Value(identityKey{}).(string)
+	return id, ok && id != ""
 }
 
 func ObserveAccess(ctx context.Context, callerKind, reason string) {
@@ -102,7 +115,7 @@ func ObserveAccess(ctx context.Context, callerKind, reason string) {
 	}
 }
 
-func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}) grpc.UnaryServerInterceptor {
+func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}, allowedPeers []string) grpc.UnaryServerInterceptor {
 	slots := syncx.NewLimit(limit)
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (reply any, err error) {
 		var access atomic.Pointer[accessReport]
@@ -135,7 +148,26 @@ func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}) grp
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}
-		reply, err = handle(context.WithValue(ctx, accessKey{}, &access), req)
+		ctx = context.WithValue(ctx, accessKey{}, &access)
+		if len(allowedPeers) > 0 {
+			p, ok := grpcpeer.FromContext(ctx)
+			if !ok {
+				ObserveAccess(ctx, "service", "peer_denied")
+				return nil, publicStatus(status.Error(codes.PermissionDenied, "forbidden"))
+			}
+			tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
+			if !ok {
+				ObserveAccess(ctx, "service", "peer_denied")
+				return nil, publicStatus(status.Error(codes.PermissionDenied, "forbidden"))
+			}
+			id, ok := matchPeer(tlsInfo.State, allowedPeers)
+			if !ok {
+				ObserveAccess(ctx, "service", "peer_denied")
+				return nil, publicStatus(status.Error(codes.PermissionDenied, "forbidden"))
+			}
+			ctx = context.WithValue(ctx, identityKey{}, id)
+		}
+		reply, err = handle(ctx, req)
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}
