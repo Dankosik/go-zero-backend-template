@@ -1,0 +1,155 @@
+package identity
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"path"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/MicahParks/keyfunc/v3"
+)
+
+var (
+	ErrUnavailable    = errors.New("identity keys unavailable")
+	ErrRefreshLimited = fmt.Errorf("%w: refresh limited", ErrUnavailable)
+	ErrInvalid        = errors.New("invalid identity token")
+	ErrExpired        = fmt.Errorf("%w: expired", ErrInvalid)
+)
+
+type Config struct {
+	Issuer          string
+	Roots           *x509.CertPool
+	MaxAge          time.Duration
+	RefreshInterval time.Duration
+	Timeout         time.Duration
+	MaxBytes        int64
+	Now             func() time.Time
+}
+
+type Trust struct {
+	cfg    Config
+	client http.Client
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu          sync.Mutex
+	pending     chan struct{}
+	keys        keyfunc.Keyfunc
+	validUntil  time.Time
+	nextAttempt time.Time
+	failed      bool
+}
+
+func NewTrust(cfg Config) (*Trust, error) {
+	if !validIssuer(cfg.Issuer) || cfg.Roots == nil || cfg.Roots.Equal(x509.NewCertPool()) {
+		return nil, errors.New("a trusted HTTPS realm is required")
+	}
+	if cfg.RefreshInterval <= 0 || cfg.MaxAge < cfg.RefreshInterval || cfg.Timeout <= 0 || cfg.MaxBytes <= 0 {
+		return nil, errors.New("invalid identity key limits")
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	client := http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: cfg.Roots.Clone(), MinVersion: tls.VersionTLS13},
+			IdleConnTimeout: 90 * time.Second,
+		},
+		Timeout:       cfg.Timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Trust{cfg: cfg, client: client, ctx: ctx, cancel: cancel}, nil
+}
+
+func validIssuer(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.String() != raw ||
+		strings.HasSuffix(u.Host, ":") || strings.ContainsAny(raw, "?#%") || path.Clean(u.Path) != u.Path {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return false
+		}
+	}
+	return path.Base(path.Dir(u.Path)) == "realms" && !strings.ContainsAny(u.Path, "*;")
+}
+
+func (t *Trust) Issuer() string { return t.cfg.Issuer }
+
+func (t *Trust) Client() *http.Client {
+	client := t.client
+	return &client
+}
+
+func (t *Trust) Close() {
+	t.cancel()
+	t.mu.Lock()
+	pending := t.pending
+	t.mu.Unlock()
+	if pending != nil {
+		<-pending
+	}
+	t.client.CloseIdleConnections()
+}
+
+func (t *Trust) Ready(ctx context.Context) error {
+	_, _, err := t.snapshot(ctx)
+	return err
+}
+
+func (t *Trust) snapshot(ctx context.Context) (keyfunc.Keyfunc, bool, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.ctx.Err() != nil || ctx.Err() != nil {
+		return nil, false, ErrUnavailable
+	}
+	if t.pending == nil && !t.cfg.Now().Before(t.nextAttempt) {
+		t.pending = make(chan struct{})
+		go t.refresh()
+	}
+	pending := t.pending
+	if pending != nil {
+		t.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-pending:
+		}
+		t.mu.Lock()
+	}
+	if t.ctx.Err() != nil || ctx.Err() != nil {
+		return nil, false, ErrUnavailable
+	}
+	if t.keys == nil || !t.cfg.Now().Before(t.validUntil) {
+		if pending == nil && t.failed {
+			return nil, false, ErrRefreshLimited
+		}
+		return nil, false, ErrUnavailable
+	}
+	return t.keys, t.failed, nil
+}
+
+func (t *Trust) refresh() {
+	keys, err := t.fetch()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.cfg.Now()
+	t.nextAttempt = now.Add(t.cfg.RefreshInterval)
+	t.failed = err != nil
+	if err == nil {
+		t.keys = keys
+		t.validUntil = now.Add(t.cfg.MaxAge)
+	}
+	close(t.pending)
+	t.pending = nil
+}
