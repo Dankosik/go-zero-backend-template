@@ -50,7 +50,11 @@ TestInvitations/faults/delayedConnect
 TestInvitations/faults/delayedRead
 TestInvitations/faults/term
 TestInvitations/faults/commitLoss
+TestInvitations/faults/recovery
 TestInvitations/faults/markers
+TestInvitationObligations
+TestInvitationObligations/jobs
+TestInvitationObligations/events
 TestCache
 TestCache/cacheOnly
 TestCache/client

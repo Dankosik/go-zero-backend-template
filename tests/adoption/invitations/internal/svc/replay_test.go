@@ -50,7 +50,7 @@ func TestAuthorizeReplay(t *testing.T) {
 
 	tx := beginMembershipTx(t, db.App)
 	exec("UPDATE app.team_members SET can_invite=false WHERE team_id=$1 AND account_id=$2", actor.TenantID, actor.PrincipalID)
-	if got, err := svc.Get(ctx, tx, actor, savedID); err != nil || got.ID != savedID {
+	if got, err := (svc.Invitations{DB: db.App}).Get(ctx, actor, savedID); err != nil || got.ID != savedID {
 		t.Fatalf("read after create revoked got %+v, %v", got, err)
 	}
 	denied(svc.AuthorizeReplay(ctx, tx, actor, savedID))

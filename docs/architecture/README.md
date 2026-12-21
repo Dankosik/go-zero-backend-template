@@ -6,7 +6,7 @@ An agent assembles the backend with ordinary Go code and [product-owned source](
 
 ## Implemented local path
 
-The [protected Notes fixture](../../tests/adoption/testdata/notes/cmd/protected/main.go), [Invitations](../../tests/adoption/invitations/internal/app/server.go) and Standalone share the HTTP router, admission rules, header bounds and drain. The command chooses trust in Go. Both protected fixtures supply HTTPS, a test verifier and an authoritative database check. Standalone needs no store. See the [runtime decision](../decisions/foundation.md#protected-transports) and [operating contract](../operations/README.md#protected-service-runtime).
+The [protected Notes fixture](../../tests/adoption/testdata/notes/cmd/protected/main.go), [Invitations](../../tests/adoption/invitations/internal/app/server.go) and Standalone share the HTTP router, admission rules, header bounds and drain. Both protected commands use HTTPS and an authoritative database check. Notes uses a test credential. Invitations verifies a Bearer access token against configured issuer trust. Standalone needs no store. See the [runtime decision](../decisions/foundation.md#protected-transports) and [operating contract](../operations/README.md#protected-service-runtime).
 
 For durable delivery, follow the [Messaging guide](messaging/README.md) and [acceptance boundaries](messaging/ownership.md). Check the [qualification evidence](messaging/qualification.md) before relying on a particular guarantee.
 

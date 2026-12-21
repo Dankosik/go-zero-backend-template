@@ -234,6 +234,8 @@ class ComposableSelection(unittest.TestCase):
             "buf.gen.yaml", "buf.yaml", "internal/gen/ratesv1/rates.pb.go",
             "tests/adoption/testdata/messaging/api/events/orders/v1/order.proto",
             "tests/adoption/testdata/messaging/internal/gen/ordersv1/order.pb.go",
+            "tests/adoption/invitations/testdata/events/api/events/invitations/events/v1/invitation_created.proto",
+            "tests/adoption/invitations/testdata/events/internal/gen/events/invitations/v1/invitation_created.pb.go",
             "tests/adoption/invitations.api",
             "tests/adoption/invitations/internal/handler/routes.go",
             "tests/adoption/invitations/internal/types/types.go",
@@ -282,7 +284,12 @@ class GoScopeResolution(unittest.TestCase):
         ])
         with chdir(ROOT):
             scope = pr_gate.resolve_go_scope(plan["changed_go"], plan["go_full_tests"])
-        self.assertEqual(scope["test_pkgs"], ["./..."])
+        self.assertEqual(scope["test_pkgs"], [
+            "./...",
+            "./tests/adoption/invitations/testdata/cmd/api/...",
+            "./tests/adoption/invitations/testdata/jobs/...",
+            "./tests/adoption/invitations/testdata/events/...",
+        ])
         self.assertEqual(scope["plain_lint_pkgs"], ["./services/standalone/internal/logic"])
         self.assertEqual(scope["tagged_lint_pkgs"]["foundation"], ["./tests/contract"])
 
@@ -344,6 +351,72 @@ class GoScopeResolution(unittest.TestCase):
         self.assertEqual(scope["tagged_lint_pkgs"].get("auth"), ["./tests/authentication"])
         self.assertEqual(scope["tagged_lint_pkgs"].get("keycloak"), ["./tests/authentication/keycloak"])
         self.assertEqual(scope["plain_lint_pkgs"], [])
+
+    def test_invitations_testdata_packages_are_selected_for_lint_and_tests(self):
+        with chdir(ROOT):
+            cmd_scope = pr_gate.resolve_go_scope(
+                [("M", "tests/adoption/invitations/testdata/cmd/api/main.go")],
+                go_full_tests=False,
+            )
+            self.assertEqual(cmd_scope["plain_lint_pkgs"], ["./tests/adoption/invitations/testdata/cmd/api"])
+            self.assertEqual(cmd_scope["tagged_lint_pkgs"], {})
+            self.assertEqual(cmd_scope["test_pkgs"], ["./tests/adoption/invitations/testdata/cmd/api"])
+
+            jobs_scope = pr_gate.resolve_go_scope(
+                [("M", "tests/adoption/invitations/testdata/jobs/enqueue.go")],
+                go_full_tests=False,
+            )
+            self.assertEqual(jobs_scope["plain_lint_pkgs"], ["./tests/adoption/invitations/testdata/jobs"])
+            self.assertEqual(
+                jobs_scope["tagged_lint_pkgs"].get("messaging"),
+                [
+                    "./tests/adoption/invitations/testdata/jobs",
+                    "./tests/adoption/invitations/testdata/jobs/worker",
+                ],
+            )
+            self.assertEqual(
+                jobs_scope["test_pkgs"],
+                [
+                    "./tests/adoption/invitations/testdata/jobs",
+                    "./tests/adoption/invitations/testdata/jobs/worker",
+                ],
+            )
+
+            events_scope = pr_gate.resolve_go_scope(
+                [("M", "tests/adoption/invitations/testdata/events/audit/audit.go")],
+                go_full_tests=False,
+            )
+            self.assertEqual(events_scope["plain_lint_pkgs"], ["./tests/adoption/invitations/testdata/events/audit"])
+            self.assertEqual(
+                events_scope["tagged_lint_pkgs"].get("messaging"),
+                [
+                    "./tests/adoption/invitations/testdata/events",
+                    "./tests/adoption/invitations/testdata/events/audit",
+                ],
+            )
+            self.assertEqual(events_scope["test_pkgs"], ["./tests/adoption/invitations/testdata/events/audit"])
+
+            app_scope = pr_gate.resolve_go_scope(
+                [("M", "tests/adoption/invitations/internal/app/server.go")],
+                go_full_tests=False,
+            )
+            self.assertIn("./tests/adoption/invitations/testdata/cmd/api", app_scope["test_pkgs"])
+
+            tagged_scope = pr_gate.resolve_go_scope(
+                [
+                    ("M", "tests/adoption/invitations/testdata/jobs/worker/recovery_test.go"),
+                    ("M", "tests/adoption/invitations/testdata/events/delivery_test.go"),
+                ],
+                go_full_tests=False,
+            )
+            self.assertEqual(tagged_scope["plain_lint_pkgs"], [])
+            self.assertEqual(
+                tagged_scope["tagged_lint_pkgs"].get("messaging"),
+                [
+                    "./tests/adoption/invitations/testdata/events",
+                    "./tests/adoption/invitations/testdata/jobs/worker",
+                ],
+            )
 
 
 class GoResults(unittest.TestCase):
@@ -469,7 +542,8 @@ class MessagingShardsAndFailureOutput(unittest.TestCase):
                 "go", "list", "-mod=readonly", "-tags=messaging", "-f",
                 "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}",
                 "./tests/...", "./tests/adoption/testdata/messaging/...", "./tests/adoption/testdata/notes/...",
-                "./tests/adoption/testdata/booking/...",
+                "./tests/adoption/testdata/booking/...", "./tests/adoption/invitations/testdata/cmd/...",
+                "./tests/adoption/invitations/testdata/jobs/...", "./tests/adoption/invitations/testdata/events/...",
             )
             tested = {line.split()[0] for line in full if line.startswith("tests/")}
             self.assertEqual({pkg.removeprefix(module + "/") for pkg in packages.split()}, tested)
@@ -575,6 +649,10 @@ class MainGuardBisectAndDeepPlan(unittest.TestCase):
             ("services/standalone/internal/logic/doublelogic.go", True),
             ("dev/evidence.py", True),
             ("internal/platform/local/config.go", True),
+            ("internal/platform/identity/bearer.go", True),
+            ("internal/platform/jobs/enqueue/client.go", True),
+            ("internal/platform/event/event.go", True),
+            ("internal/platform/outbox/routes.go", True),
             ("internal/platform/peer/client.go", False),
             ("internal/platform/testkit/mtls/cert.go", False),
         ):
@@ -592,7 +670,8 @@ class MainGuardBisectAndDeepPlan(unittest.TestCase):
         self.assertTrue(pg_only["run_messaging"])
         self.assertTrue(pg_only["run_images_security"])
 
-        for path in ("tests/adoption/invitations/verify.sql", "tests/adoption/invitations/testdata/fixture/main.go",
+        for path in ("tests/adoption/invitations/verify.sql", "tests/adoption/invitations/testdata/cmd/api/main.go",
+                     "tests/adoption/invitations.api", "dev/tools/go.mod", "dev/tools/go.sum",
                      "internal/platform/endpoint/endpoint.go", "internal/platform/idempotency/key.go",
                      "tests/adoption/testdata/messaging/Dockerfile"):
             self.assertTrue(main_guard.classify_deep([path])["run_data"], path)

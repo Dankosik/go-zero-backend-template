@@ -40,25 +40,21 @@ func TestInvitationAssembly(t *testing.T) {
 	db := invitationtest.Start(t)
 	provider, trust, profile := invitationIssuer(t)
 	team := uuid.NewString()
-	create := func(context.Context, svc.Actor, string, string) (types.Created, error) {
-		t.Error("operation reached without a verified caller")
-		return types.Created{}, svc.ErrForbidden
-	}
+	inv := svc.Invitations{DB: db.App}
 	reject := func(service *svc.ServiceContext, err error) {
 		t.Helper()
 		if err == nil || service != nil {
 			t.Fatal("assembled an incomplete protected service")
 		}
 	}
-	reject(svc.NewServiceContext(0, trust, profile, team, db.App, create))
-	reject(svc.NewServiceContext(4096, nil, profile, team, db.App, create))
-	reject(svc.NewServiceContext(4096, trust, identity.Profile{}, team, db.App, create))
+	reject(newServiceContext(0, trust, profile, team, inv))
+	reject(newServiceContext(4096, nil, profile, team, inv))
+	reject(newServiceContext(4096, trust, identity.Profile{}, team, inv))
 	for _, invalidTeam := range []string{"", "00000000-0000-0000-0000-000000000000", "B2000000-0000-4000-8000-000000000001"} {
-		reject(svc.NewServiceContext(4096, trust, profile, invalidTeam, db.App, create))
+		reject(newServiceContext(4096, trust, profile, invalidTeam, inv))
 	}
-	reject(svc.NewServiceContext(4096, trust, profile, team, nil, create))
-	reject(svc.NewServiceContext(4096, trust, profile, team, db.App, nil))
-	service, err := svc.NewServiceContext(4096, trust, profile, team, db.App, create)
+	reject(newServiceContext(4096, trust, profile, team, svc.Invitations{}))
+	service, err := newServiceContext(4096, trust, profile, team, inv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,10 +113,7 @@ func TestInvitationVisibilityAfterAdmission(t *testing.T) {
 		VALUES ($1,$2,$3,$4)`, actor.TenantID, id, actor.PrincipalID, email)
 	exec(`INSERT INTO app.invitation_accounts (issuer,subject,account_id)
 		VALUES ($1,'author',$2)`, provider.Issuer, actor.PrincipalID)
-	service, err := svc.NewServiceContext(4096, trust, profile, actor.TenantID, db.App,
-		func(context.Context, svc.Actor, string, string) (types.Created, error) {
-			return types.Created{}, errors.New("unexpected create")
-		})
+	service, err := newServiceContext(4096, trust, profile, actor.TenantID, svc.Invitations{DB: db.App})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -12,6 +12,7 @@ import verify
 
 
 FIXTURE_API = "tests/adoption/testdata/messaging/api/"
+INVITATION_EVENTS = "tests/adoption/invitations/testdata/events/api/events/"
 BUF_POLICY = """version: v2
 lint:
   use: [STANDARD]
@@ -35,7 +36,7 @@ def snapshot(commit):
     require(re.fullmatch("[0-9a-f]{40}", commit) and
             git("cat-file", "-t", commit) == b"commit\n", "Expected a full commit SHA")
     tree = git("ls-tree", "-rz", commit, "--", "api/http", "api/proto", "api/events", "services",
-               "tests/compatibility/jobs", "tests/compatibility/events", FIXTURE_API)
+               "tests/compatibility/jobs", "tests/compatibility/events", FIXTURE_API, INVITATION_EVENTS)
     for record in tree.decode().split("\0"):
         if not record:
             continue
@@ -170,6 +171,7 @@ def verify_contracts(plan, old, new):
         family: check_proto(*(contracts(files, FIXTURE_API + family + "/", ".proto") for files in (old, new)))
         for family in ("proto", "events")
     }
+    report["invitations"] = check_proto(*(contracts(files, INVITATION_EVENTS, ".proto") for files in (old, new)))
     report["rpc"] = check_proto(*(contracts(files, "api/proto/", ".proto") for files in (old, new)))
     before, after = (contracts(files, "api/events/", ".proto") for files in (old, new))
     report["events"] = check_proto(before, after)

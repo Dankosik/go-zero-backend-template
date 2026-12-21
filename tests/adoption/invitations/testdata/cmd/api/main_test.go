@@ -16,7 +16,7 @@ import (
 func TestCommandRejectsBadConfiguration(t *testing.T) {
 	dir := t.TempDir()
 	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", dir+"/invitations", ".").CombinedOutput(); err != nil {
-		t.Fatalf("build fixture: %v\n%s", err, out)
+		t.Fatalf("build Invitations: %v\n%s", err, out)
 	}
 	settings, err := os.ReadFile("invitations.yaml")
 	if err != nil {
@@ -24,6 +24,9 @@ func TestCommandRejectsBadConfiguration(t *testing.T) {
 	}
 	badDB := strings.Replace(string(settings), "Database: invitations", "Database: other", 1)
 	if err := os.WriteFile(dir+"/wrong.yaml", []byte(badDB), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/legacy.yaml", append(settings, "TokenFile: /config/canary\n"...), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -34,6 +37,7 @@ func TestCommandRejectsBadConfiguration(t *testing.T) {
 		{"unknownFlag", []string{"-f", dir + "/wrong.yaml", "-canary"}, "configuration_invalid"},
 		{"extraArgument", []string{"-f", dir + "/wrong.yaml", "canary"}, "configuration_invalid"},
 		{"missingFile", []string{"-f", dir + "/canary.yaml"}, "configuration_invalid"},
+		{"fileIdentity", []string{"-f", dir + "/legacy.yaml"}, "configuration_invalid"},
 		{"wrongDatabase", []string{"-f", dir + "/wrong.yaml"}, "postgres_config"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

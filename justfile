@@ -65,7 +65,7 @@ test SERVICE="":
 
 [group("verification")]
 schema:
-    @for module in api/proto api/events tests/adoption/testdata/messaging/api/{proto,events}; do \
+    @for module in api/proto api/events tests/adoption/testdata/messaging/api/{proto,events} tests/adoption/invitations/testdata/events/api/events; do \
         if [[ -d "$module" ]]; then \
             files="$(find "$module" -name '*.proto' -print)"; \
             if [[ -n "$files" ]]; then buf lint "$module"; fi; \

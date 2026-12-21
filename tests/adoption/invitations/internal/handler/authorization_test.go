@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/identity"
 	"example.com/backend/internal/platform/identity/identitytest"
 	"example.com/backend/internal/platform/postgres"
@@ -58,10 +57,9 @@ func newSite(t *testing.T) *invitationSite {
 
 type replica struct {
 	*httptest.Server
-	pool                    *pgxpool.Pool
 	reads, attempts, checks atomic.Int32
 	checkQuota              func(context.Context) error
-	beforeCommit            func()
+	beforeCommit            func() error
 	afterCommit             func(context.Context)
 }
 
@@ -75,13 +73,40 @@ func (site *invitationSite) mount(t *testing.T, pool *pgxpool.Pool, team string)
 		t.Fatal(err)
 	}
 	t.Cleanup(trust.Close)
-	api := &replica{pool: pool}
-	service, err := svc.NewServiceContext(4096, trust, identity.Profile{ClientID: "team-web", Audience: "team-api"}, team, pool, api.create)
+	api := new(replica)
+	inv := svc.Invitations{DB: pool,
+		CheckQuota: func(ctx context.Context, _ string) error {
+			api.checks.Add(1)
+			if api.checkQuota != nil {
+				return api.checkQuota(ctx)
+			}
+			return nil
+		},
+		AfterCreate: func(context.Context, pgx.Tx, string) error {
+			if api.beforeCommit != nil {
+				return api.beforeCommit()
+			}
+			return nil
+		},
+	}
+	service, err := newServiceContext(4096, trust, identity.Profile{ClientID: "team-web", Audience: "team-api"}, team, inv)
 	if err != nil {
 		t.Fatal(err)
 	}
+	create := service.Create
+	service.Create = func(ctx context.Context, actor svc.Actor, key, email string) (types.Created, error) {
+		api.attempts.Add(1)
+		result, err := create(ctx, actor, key, email)
+		if err == nil && api.afterCommit != nil {
+			api.afterCommit(ctx)
+		}
+		return result, err
+	}
+	if err := inv.CheckStartup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	ready := func(ctx context.Context) bool {
-		return trust.Ready(ctx) == nil && svc.CheckMembership(ctx, pool) == nil && svc.CheckInvitations(ctx, pool) == nil && idempotency.CheckReplay(ctx, pool) == nil
+		return trust.Ready(ctx) == nil && inv.Ready(ctx)
 	}
 	api.Server = mountInvitations(t, service, ready, &api.reads)
 	return api
@@ -228,81 +253,18 @@ func checkAccessLog(t *testing.T, signals string, want []accessOutcome) {
 	}
 }
 
-func (api *replica) create(ctx context.Context, actor svc.Actor, key, email string) (types.Created, error) {
-	api.attempts.Add(1)
-	scope := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: string(svc.CreateInvitation), Key: key}
-	saved, err := idempotency.Lookup(ctx, api.pool, scope, invitationtest.DeferComparison)
-	if err == nil {
-		return replay(ctx, api.pool, actor, saved, email)
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return types.Created{}, svc.ErrDependencyUnavailable
-	}
-	api.checks.Add(1)
-	if api.checkQuota != nil {
-		if failed := api.checkQuota(ctx); failed != nil {
-			saved, err := idempotency.Lookup(ctx, api.pool, scope, invitationtest.DeferComparison)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return types.Created{}, failed
-			}
-			if err != nil {
-				return types.Created{}, svc.ErrDependencyUnavailable
-			}
-			return replay(ctx, api.pool, actor, saved, email)
-		}
-	}
-	tx, err := api.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+func newServiceContext(maxBytes int64, trust *identity.Trust, profile identity.Profile, team string, inv svc.Invitations) (*svc.ServiceContext, error) {
+	auth, err := identity.Bearer(trust, profile, string(svc.GetInvitation))
 	if err != nil {
-		return types.Created{}, svc.ErrDependencyUnavailable
+		return nil, err
 	}
-	defer func() { _ = postgres.Rollback(ctx, tx) }()
-	saved, inserted, err := invitationtest.SaveTx(ctx, tx, scope, email)
+	service, err := svc.NewServiceContext(maxBytes, team, inv)
 	if err != nil {
-		return types.Created{}, err
+		return nil, err
 	}
-	if !inserted {
-		return replay(ctx, tx, actor, saved, email)
-	}
-	if api.beforeCommit != nil {
-		api.beforeCommit()
-	}
-	if err := postgres.Commit(ctx, tx); err != nil {
-		return types.Created{}, err
-	}
-	if api.afterCommit != nil {
-		api.afterCommit(ctx)
-	}
-	return result(saved)
-}
-
-func result(saved idempotency.Receipt) (types.Created, error) {
-	var created types.Created
-	if saved.ResponseVersion != 1 || saved.HTTPStatus != 201 || json.Unmarshal(saved.Response, &created) != nil {
-		return types.Created{}, idempotency.ErrUnresolved
-	}
-	id, err := uuid.Parse(created.ID)
-	if err != nil || id == uuid.Nil || created.ID != id.String() {
-		return types.Created{}, idempotency.ErrUnresolved
-	}
-	return created, nil
-}
-
-func replay(ctx context.Context, db idempotency.RowQuerier, actor svc.Actor, saved idempotency.Receipt, email string) (types.Created, error) {
-	created, err := result(saved)
-	if err != nil {
-		return types.Created{}, err
-	}
-	if err := svc.AuthorizeReplay(ctx, db, actor, created.ID); err != nil {
-		return types.Created{}, err
-	}
-	var original string
-	if saved.ComparisonVersion != 1 || json.Unmarshal(saved.Intent, &original) != nil || original == "" {
-		return types.Created{}, idempotency.ErrUnresolved
-	}
-	if original != email {
-		return types.Created{}, idempotency.ErrMismatch
-	}
-	return created, nil
+	require := service.Auth
+	service.Auth = func(next http.HandlerFunc) http.HandlerFunc { return auth(require(next)) }
+	return service, nil
 }
 
 func pending(t *testing.T, api *replica, r *http.Request) func(int, string) reply {
@@ -350,12 +312,16 @@ func TestLostInvitationReply(t *testing.T) {
 			defer gate.Drop()
 			r := site.post(t, first, payload)
 			if phase == "Commit" {
-				first.beforeCommit = gate.Hold
+				first.beforeCommit = func() error { gate.Hold(); return nil }
 				done := pending(t, first, r)
 				gate.Wait(t)
 				site.count(t, 1)
 				gate.Drop()
-				done(500, "outcome_unknown")
+				var id string
+				if err := site.Admin.QueryRow(t.Context(), "SELECT id FROM app.invitations").Scan(&id); err != nil {
+					t.Fatal(err)
+				}
+				done(500, "outcome_unknown").hides(t, id)
 			} else {
 				interrupted, cancel := context.WithCancel(ctx)
 				defer cancel()
@@ -425,23 +391,54 @@ func TestInvitationReadiness(t *testing.T) {
 		site.exec(t, "GRANT "+priv+" ON app.team_members TO invitations_app")
 		probe("/readyz", 200)
 	}
-	site.exec(t, "REVOKE SELECT ON app.invitations FROM invitations_app")
+	site.exec(t, "REVOKE SELECT (email) ON app.invitations FROM invitations_app")
 	for _, body := range []string{payload, changed} {
 		send(t, api.Server, site.post(t, api, body), 503, "dependency_unavailable").hides(t, id)
 	}
-	site.exec(t, "GRANT SELECT ON app.invitations TO invitations_app")
+	site.exec(t, "GRANT SELECT (email) ON app.invitations TO invitations_app")
 	if create(t, api.Server, site.post(t, api, payload)) != id {
 		t.Fatal("did not recover after restoring grants")
 	}
 	site.exec(t, "UPDATE app.request_receipt SET response_version=2")
 	send(t, api.Server, site.post(t, api, payload), 500, "outcome_unknown").hides(t, id)
 	site.exec(t, "UPDATE app.request_receipt SET response_version=1")
+	site.exec(t, "UPDATE app.request_receipt SET comparison_version=2")
+	send(t, api.Server, site.post(t, api, changed), 500, "outcome_unknown").hides(t, id)
+	site.exec(t, "UPDATE app.invitations SET access_revoked=true")
+	send(t, api.Server, site.post(t, api, changed), 403, "forbidden").hides(t, id)
+	site.exec(t, "UPDATE app.invitations SET access_revoked=false")
+	site.exec(t, "UPDATE app.request_receipt SET comparison_version=1")
+	send(t, api.Server, site.post(t, api, `{"email":"alex@EXAMPLE.TEST"}`), 422, "idempotency_payload_mismatch").hides(t, id)
+	for _, grant := range []string{"SELECT", "INSERT"} {
+		site.exec(t, "REVOKE "+grant+" ON app.request_receipt FROM invitations_app")
+		probe("/readyz", 503)
+		if grant == "SELECT" {
+			send(t, api.Server, site.post(t, api, payload), 503, "dependency_unavailable").hides(t, id)
+		}
+		site.exec(t, "GRANT "+grant+" ON app.request_receipt TO invitations_app")
+		probe("/readyz", 200)
+	}
+	site.count(t, 1)
 	site.exec(t, "DELETE FROM app.invitations")
 	send(t, api.Server, site.post(t, api, payload), 403, "forbidden").hides(t, id)
 	var kept bool
 	if err := site.Admin.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM app.request_receipt)=1 AND NOT EXISTS(TABLE app.invitations)`).Scan(&kept); err != nil || !kept || api.checks.Load() != 1 {
 		t.Fatal("missing invitation mistaken for a receipt miss")
 	}
+}
+
+func TestInvitationRollback(t *testing.T) {
+	site := newSite(t)
+	api := site.mount(t, site.App, site.team)
+	api.beforeCommit = func() error { return errors.New("required follow-up failed") }
+	send(t, api.Server, site.post(t, api, payload), 500, "internal")
+	site.count(t, 0)
+	replacement := site.mount(t, site.App, site.team)
+	id := create(t, replacement.Server, site.post(t, replacement, payload))
+	if got := create(t, api.Server, site.post(t, api, payload)); got != id || api.checks.Load() != 1 {
+		t.Fatal("retry after rollback did not recover the replacement decision")
+	}
+	site.count(t, 1)
 }
 
 func TestInvitationWinner(t *testing.T) {

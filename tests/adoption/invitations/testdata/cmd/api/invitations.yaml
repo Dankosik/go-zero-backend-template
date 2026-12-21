@@ -6,7 +6,12 @@ MaxConcurrent: 8
 TLS:
   CertFile: /config/server.crt
   KeyFile: /config/server.key
-TokenFile: /config/token
+TeamID: 10000000-0000-4000-8000-000000000001
+Identity:
+  Issuer: https://127.0.0.1:9443/realms/test
+  CAFile: /config/issuer.crt
+  ClientID: team-web
+  Audience: team-api
 Postgres:
   Address: postgres.test:5432
   Database: invitations

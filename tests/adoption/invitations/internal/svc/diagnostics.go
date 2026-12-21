@@ -8,6 +8,7 @@ import (
 	"net"
 	"time"
 
+	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 
 	"github.com/jackc/pgx/v5"
@@ -21,6 +22,20 @@ func classify(err error) (error, string) {
 	switch {
 	case err == nil:
 		return nil, "none"
+	case errors.Is(err, idempotency.ErrUnresolved):
+		return idempotency.ErrUnresolved, "unresolved"
+	case errors.Is(err, idempotency.ErrMismatch):
+		return idempotency.ErrMismatch, "mismatch"
+	case errors.Is(err, ErrReplayDenied):
+		return ErrReplayDenied, "replay_denied"
+	case errors.Is(err, ErrForbidden):
+		return ErrForbidden, "denied"
+	case errors.Is(err, ErrNotFound):
+		return ErrNotFound, "not_found"
+	case errors.Is(err, ErrSourceTimeout):
+		return ErrSourceTimeout, "deadline"
+	case errors.Is(err, ErrSourceUnavailable):
+		return ErrSourceUnavailable, "source"
 	case errors.Is(err, context.Canceled):
 		return context.Canceled, "canceled"
 	case errors.Is(err, context.DeadlineExceeded), pgconn.Timeout(err):
@@ -75,8 +90,12 @@ func outcome(err error) string {
 	switch {
 	case err == nil:
 		return "ok"
-	case errors.Is(err, postgres.ErrCommitUnknown):
+	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
 		return "outcome_unknown"
+	case errors.Is(err, ErrForbidden):
+		return "denied"
+	case errors.Is(err, idempotency.ErrMismatch):
+		return "mismatch"
 	case errors.Is(err, postgres.ErrCommitAborted):
 		return "aborted"
 	case errors.Is(err, ErrNotFound):

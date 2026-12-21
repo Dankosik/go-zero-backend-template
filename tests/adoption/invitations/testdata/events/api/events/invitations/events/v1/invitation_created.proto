@@ -1,0 +1,7 @@
+syntax = "proto3";
+
+package invitations.events.v1;
+
+message InvitationCreated {
+  string invitation_id = 1;
+}

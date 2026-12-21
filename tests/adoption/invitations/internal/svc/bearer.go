@@ -3,26 +3,32 @@ package svc
 import (
 	"context"
 	"errors"
+	"net/http"
+	"time"
 
 	"example.com/backend/internal/platform/identity"
-	"example.com/backend/tests/adoption/invitations/internal/types"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"example.com/backend/internal/platform/local"
+	"example.com/backend/internal/platform/web"
 )
 
-func NewServiceContext(maxBytes int64, trust *identity.Trust, profile identity.Profile, teamID string, db *pgxpool.Pool,
-	create func(ctx context.Context, actor Actor, key, email string) (types.Created, error)) (*ServiceContext, error) {
-	if maxBytes <= 0 || !validScopeID(teamID) || db == nil || create == nil {
-		return nil, errors.New("invitations requires a body limit, team, database and create operation")
+func requireCaller(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := identity.Caller(r.Context()); !ok {
+			web.ObserveAccess(w, "unknown", "missing_caller")
+			web.Problem(w, http.StatusInternalServerError)
+			return
+		}
+		next(w, r)
 	}
-	auth, err := identity.Bearer(trust, profile, string(GetInvitation))
-	if err != nil {
-		return nil, err
+}
+
+func NewServiceContext(maxBytes int64, teamID string, inv Invitations) (*ServiceContext, error) {
+	if maxBytes <= 0 || !validScopeID(teamID) || inv.DB == nil {
+		return nil, errors.New("invitations requires a body limit, team and database")
 	}
 	return &ServiceContext{
 		MaxBytes: maxBytes,
-		Auth:     auth,
+		Auth:     requireCaller,
 		Authorize: func(ctx context.Context, action Action) (Actor, error) {
 			access, ok := identity.Caller(ctx)
 			if !ok {
@@ -36,18 +42,14 @@ func NewServiceContext(maxBytes int64, trust *identity.Trust, profile identity.P
 			if !action.permittedBy(caller.CreateScope, caller.ReadScope) {
 				return Actor{}, ErrForbidden
 			}
-			err := db.QueryRow(ctx, accountSQL, access.Issuer, access.Subject).Scan(&caller.AccountID)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return Actor{}, ErrForbidden
-			}
-			if err != nil {
-				return Actor{}, sourceError(err)
+			if err := inv.resolveAccount(ctx, access, &caller); err != nil {
+				return Actor{}, err
 			}
 			actor, err := caller.Candidate(action)
 			if err != nil {
 				return Actor{}, err
 			}
-			member, err := ReadMembership(ctx, db, actor)
+			member, err := ReadMembership(ctx, inv.DB, actor)
 			if err != nil {
 				return Actor{}, err
 			}
@@ -56,9 +58,26 @@ func NewServiceContext(maxBytes int64, trust *identity.Trust, profile identity.P
 			}
 			return actor, nil
 		},
-		Create: create,
-		Get: func(ctx context.Context, actor Actor, id string) (types.Invitation, error) {
-			return Get(ctx, db, actor, id)
-		},
+		Create: inv.Create,
+		Get:    inv.Get,
 	}, nil
+}
+
+func (inv Invitations) resolveAccount(parent context.Context, access identity.Access, caller *Caller) error {
+	ctx, cancel := local.OperationContext(parent, readTimeout)
+	defer cancel()
+	conn, err := inv.acquire(ctx)
+	if err != nil {
+		return sourceError(err)
+	}
+	start := time.Now()
+	err = conn.QueryRow(ctx, accountSQL, access.Issuer, access.Subject).Scan(&caller.AccountID)
+	conn.Release()
+	if err = inv.classifyAndObserve(ctx, "account", start, err); errors.Is(err, ErrNotFound) {
+		return ErrForbidden
+	}
+	if err != nil {
+		return sourceError(err)
+	}
+	return nil
 }

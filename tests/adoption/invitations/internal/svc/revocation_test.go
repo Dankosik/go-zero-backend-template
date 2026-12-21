@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/adoption/invitations/internal/invitationtest"
 	"example.com/backend/tests/adoption/invitations/internal/svc"
@@ -45,10 +44,7 @@ func TestMembershipRevocation(t *testing.T) {
 			}
 			defer observer.Release()
 			member := svc.Actor{TenantID: uuid.NewString(), PrincipalID: uuid.NewString()}
-			scope := idempotency.Scope{
-				TenantID: member.TenantID, PrincipalID: member.PrincipalID,
-				Operation: string(svc.CreateInvitation), Key: uuid.NewString(),
-			}
+			key := uuid.NewString()
 			if _, err := observer.Exec(ctx, `INSERT INTO app.team_members
 				(team_id,account_id,active,can_invite,can_read_invitations)
 				VALUES ($1,$2,true,true,true)`, member.TenantID, member.PrincipalID); err != nil {
@@ -59,48 +55,54 @@ func TestMembershipRevocation(t *testing.T) {
 				t.Fatalf("early admission got %+v, %v", m, err)
 			}
 
-			writer := beginMembershipTx(t, db.App)
 			revoker := beginMembershipTx(t, db.Admin)
-			if _, err := writer.Exec(ctx, "SET LOCAL lock_timeout='1s'; SET LOCAL statement_timeout='1500ms'"); err != nil {
-				t.Fatal(err)
-			}
-			create := func(ctx context.Context) error {
-				receipt, inserted, err := invitationtest.SaveTx(ctx, writer, scope, "member@example.test")
-				if err == nil && (!inserted || receipt.HTTPStatus != 201) {
-					return errors.New("expected a fresh creation")
+			revoke := func() {
+				if _, err := revoker.Exec(ctx, `UPDATE app.team_members SET `+tc.revoke+`=false
+					WHERE team_id=$1 AND account_id=$2`, member.TenantID, member.PrincipalID); err != nil {
+					t.Fatal(err)
 				}
-				if err != nil && (inserted || receipt.Response != nil) {
-					return errors.New("refused creation returned a result")
-				}
-				return err
 			}
-			revoke := func(ctx context.Context) error {
-				_, err := revoker.Exec(ctx, `UPDATE app.team_members SET `+tc.revoke+`=false
-					WHERE team_id=$1 AND account_id=$2`, member.TenantID, member.PrincipalID)
-				return err
-			}
-			holder, waiter := revoker, writer
-			first, second := revoke, create
+			inv := svc.Invitations{DB: db.App}
+			writing := make(chan struct{})
+			revokerPID := revoker.Conn().PgConn().PID()
 			if tc.writerFirst {
-				holder, waiter = writer, revoker
-				first, second = create, revoke
+				inv.AfterCreate = func(work context.Context, tx pgx.Tx, _ string) error {
+					close(writing)
+					return waitForMembershipLock(work, observer.Conn(), tx.Conn().PgConn().PID(), revokerPID)
+				}
+			} else {
+				revoke()
 			}
-			if err := first(ctx); err != nil {
+			var createErr error
+			var id string
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				got, err := inv.Create(ctx, member, key, "member@example.test")
+				id, createErr = got.ID, err
+			}()
+			defer func() { cancel(); <-done }()
+			if tc.writerFirst {
+				select {
+				case <-writing:
+					revoke()
+				case <-done:
+					t.Fatalf("creation finished before lock probe: %v", createErr)
+				}
+			} else if err := waitForMembershipLock(ctx, observer.Conn(), revokerPID, 0); err != nil {
 				t.Fatal(err)
 			}
-			err = contendMembership(t, ctx, observer.Conn(), holder, waiter, second, tc.release)
-			if !errors.Is(err, tc.wantErr) {
-				t.Fatalf("waiting transaction got %v, want %v", err, tc.wantErr)
+			if tc.release != nil {
+				if err := tc.release(ctx, revoker); err != nil {
+					t.Fatal(err)
+				}
 			}
-			finish := postgres.Commit
-			if err != nil {
-				finish = postgres.Rollback
-			}
-			if err := finish(ctx, waiter); err != nil {
-				t.Fatal(err)
+			<-done
+			if !errors.Is(createErr, tc.wantErr) || (id != "") != (tc.wantRows == 1) {
+				t.Fatalf("creation returned id=%q err=%v, want rows=%d err=%v", id, createErr, tc.wantRows, tc.wantErr)
 			}
 			if tc.release == nil {
-				if err := postgres.Commit(ctx, holder); err != nil {
+				if err := postgres.Commit(ctx, revoker); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -120,56 +122,33 @@ func TestMembershipRevocation(t *testing.T) {
 				t.Fatalf("next admission got %+v, %v", m, err)
 			}
 			if !tc.canInvite {
-				got, inserted, err := invitationtest.SaveTx(ctx, beginMembershipTx(t, db.App), scope, "member@example.test")
-				if !errors.Is(err, svc.ErrForbidden) || inserted || got.Response != nil {
-					t.Fatalf("same key after revocation returned inserted=%t, err=%v", inserted, err)
+				got, err := inv.Create(ctx, member, key, "member@example.test")
+				if !errors.Is(err, svc.ErrForbidden) || got.ID != "" {
+					t.Fatalf("same key after revocation returned %+v, err=%v", got, err)
 				}
 			}
 		})
 	}
 }
 
-func contendMembership(t *testing.T, parent context.Context, observer *pgx.Conn, holder, waiter pgx.Tx,
-	contend func(context.Context) error, release func(context.Context, pgx.Tx) error) error {
-	t.Helper()
-	ctx, cancel := context.WithCancel(parent)
-	holderPID, waiterPID := holder.Conn().PgConn().PID(), waiter.Conn().PgConn().PID()
-	var result error
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		result = contend(ctx)
-	}()
-	defer func() {
-		cancel()
-		<-done
-	}()
+func waitForMembershipLock(ctx context.Context, observer *pgx.Conn, holder, waiter uint32) error {
 	for {
-		var waiting, writing bool
-		err := observer.QueryRow(ctx, `SELECT $1::integer=ANY(pg_blocking_pids($2)),
-			EXISTS (SELECT FROM pg_locks WHERE pid=$2 AND mode='RowExclusiveLock'
-				AND relation IN ('app.request_receipt'::regclass, 'app.invitations'::regclass))`,
-			holderPID, waiterPID).Scan(&waiting, &writing)
+		var writing bool
+		err := observer.QueryRow(ctx, `SELECT EXISTS (
+			SELECT FROM pg_locks l WHERE l.pid=a.pid AND mode='RowExclusiveLock'
+			AND relation IN ('app.request_receipt'::regclass, 'app.invitations'::regclass))
+			FROM pg_stat_activity a WHERE ($2::integer=0 OR a.pid=$2) AND $1::integer=ANY(pg_blocking_pids(a.pid))`,
+			holder, waiter).Scan(&writing)
+		if errors.Is(err, pgx.ErrNoRows) {
+			time.Sleep(time.Millisecond)
+			continue
+		}
 		if err != nil {
-			t.Fatal(err)
+			return err
 		}
-		if waiting {
-			if writing {
-				t.Fatal("started writing the receipt or invitation before the membership lock")
-			}
-			break
+		if writing {
+			return errors.New("started writing the receipt or invitation before the membership lock")
 		}
-		select {
-		case <-done:
-			t.Fatalf("contender finished without waiting for membership: %v", result)
-		case <-time.After(time.Millisecond):
-		}
+		return nil
 	}
-	if release != nil {
-		if err := release(ctx, holder); err != nil {
-			t.Fatal(err)
-		}
-	}
-	<-done
-	return result
 }

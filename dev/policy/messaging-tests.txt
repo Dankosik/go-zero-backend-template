@@ -27,6 +27,8 @@ internal/platform/outbox/relay TestIncompleteRelayRefusedBeforeStartup
 internal/platform/web TestRecordedSpansExcludeUntrustedRequestData
 tests/adoption TestWorkerRecovery
 tests/adoption/testdata/notes/cmd/protected TestStartupReleasesSession
+tests/adoption/invitations/testdata/cmd/api TestCommandRejectsBadConfiguration
+tests/adoption/invitations/testdata/cmd/api TestCommandFailureReasons
 tests/adoption/invitations/internal/handler TestRecoverWithoutResponseBody
 tests/adoption/invitations/internal/handler TestProtectedInvitation
 tests/adoption/invitations/internal/handler TestInvitationAssembly
@@ -37,6 +39,7 @@ tests/adoption/invitations/internal/handler TestInvitationWinner/SaveTx
 tests/adoption/invitations/internal/handler TestInvitationWinner/SaveTxHidden
 tests/adoption/invitations/internal/handler TestInvitationWinner/QuotaFailure
 tests/adoption/invitations/internal/handler TestInvitationWinner/QuotaFailureHidden
+tests/adoption/invitations/internal/handler TestInvitationRollback
 tests/adoption/invitations/internal/handler TestLostInvitationReply/Commit
 tests/adoption/invitations/internal/handler TestLostInvitationReply/HTTP
 tests/adoption/invitations/internal/handler TestQuotaFailureIsNotAnAccessSourceFailure
@@ -45,6 +48,11 @@ tests/adoption/invitations/internal/rpc TestServiceAccess/gateway
 tests/adoption/invitations/internal/rpc TestServiceAccess/worker
 tests/adoption/invitations/internal/rpc TestServiceAccess/loggingDisabled
 tests/adoption/invitations/internal/svc TestInvitationCaller
+tests/adoption/invitations/internal/svc TestInvitationHistory/release
+tests/adoption/invitations/internal/svc TestInvitationHistory/authorization
+tests/adoption/invitations/internal/app TestInvitationHTTPS
+tests/adoption/invitations/testdata/jobs/worker TestInvitationDispatch
+tests/adoption/invitations/testdata/events TestInvitationDelivery
 tests/adoption/invitations/internal/svc TestCurrentMembership
 tests/adoption/invitations/internal/svc TestMembershipGrants
 tests/adoption/invitations/internal/svc TestMembershipRevocation/revocation_commits_first

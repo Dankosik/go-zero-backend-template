@@ -52,6 +52,9 @@ func (r reply) expect(t *testing.T, status int, body string) {
 		if body == "dependency_unavailable" {
 			title = "A dependency is unavailable"
 		}
+		if body == "idempotency_payload_mismatch" {
+			title = "The operation key is bound to another request"
+		}
 		body = fmt.Sprintf(`{"status":%d,"code":%q,"title":%q}`, status, body, title)
 	}
 	if r.body != body {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 
+	"example.com/backend/internal/platform/local"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -21,8 +23,15 @@ func CheckMembership(ctx context.Context, db *pgxpool.Pool) error {
 	return nil
 }
 
-func ReadMembership(ctx context.Context, db *pgxpool.Pool, actor Actor) (Membership, error) {
-	return scanMembership(db.QueryRow(ctx, membershipSQL, actor.TenantID, actor.PrincipalID))
+func ReadMembership(parent context.Context, db *pgxpool.Pool, actor Actor) (Membership, error) {
+	ctx, cancel := local.OperationContext(parent, readTimeout)
+	defer cancel()
+	conn, err := (Invitations{DB: db}).acquire(ctx)
+	if err != nil {
+		return Membership{}, sourceError(err)
+	}
+	defer conn.Release()
+	return scanMembership(conn.QueryRow(ctx, membershipSQL, actor.TenantID, actor.PrincipalID))
 }
 
 func RecheckCreateTx(ctx context.Context, tx pgx.Tx, actor Actor) error {
@@ -49,7 +58,7 @@ func scanMembership(row pgx.Row) (Membership, error) {
 }
 
 func sourceError(err error) error {
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrDependencyTimeout) {
 		return ErrSourceTimeout
 	}
 	if errors.Is(err, context.Canceled) {

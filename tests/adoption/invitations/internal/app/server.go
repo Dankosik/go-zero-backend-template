@@ -2,24 +2,33 @@ package app
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
+	"example.com/backend/internal/platform/identity"
 	"example.com/backend/internal/platform/local"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/adoption/invitations/internal/handler"
 	"example.com/backend/tests/adoption/invitations/internal/svc"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/zeromicro/go-zero/core/proc"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 type Config struct {
 	local.Server
 	TLS      web.TLS
 	Postgres postgres.Config
+	TeamID   string
+	Identity struct {
+		identity.Profile
+		Issuer string
+		CAFile string
+	}
 }
 
 var ErrConfig = errors.New("configuration_invalid")
@@ -34,17 +43,36 @@ func (c Config) Validate() error {
 	return nil
 }
 
-type Access struct {
-	Auth      rest.Middleware
-	Authorize func(context.Context, svc.Action) (svc.Actor, error)
+func (c Config) openTrust() (*identity.Trust, error) {
+	if info, err := os.Stat(c.Identity.CAFile); err != nil || !info.Mode().IsRegular() {
+		return nil, web.ErrTrust
+	}
+	ca, err := os.ReadFile(c.Identity.CAFile)
+	roots := x509.NewCertPool()
+	if err != nil || !roots.AppendCertsFromPEM(ca) {
+		return nil, web.ErrTrust
+	}
+	trust, err := identity.NewTrust(identity.Config{
+		Issuer: c.Identity.Issuer, Roots: roots, Timeout: time.Second, MaxBytes: 64 << 10,
+		RefreshInterval: time.Minute, MaxAge: time.Hour,
+	})
+	if err != nil {
+		return nil, ErrConfig
+	}
+	return trust, nil
 }
 
-func Run(startup context.Context, c Config, verifier web.Verifier, access Access) error {
+type Delivery struct {
+	AccessSQL string
+	Enqueue   func(context.Context, pgx.Tx, string) error
+}
+
+func Run(startup context.Context, c Config, delivery *Delivery) error {
 	if err := c.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrConfig, err)
 	}
-	if access.Auth == nil || access.Authorize == nil {
-		return web.ErrTrust
+	if delivery != nil && (delivery.Enqueue == nil || delivery.AccessSQL == "") {
+		return ErrConfig
 	}
 	proc.AddWrapUpListener(func() { fmt.Fprintln(os.Stderr, "invitations phase=stopping") })
 	pool, err := postgres.NewPool(startup, "invitations", c.Postgres)
@@ -52,32 +80,56 @@ func Run(startup context.Context, c Config, verifier web.Verifier, access Access
 		return err
 	}
 	var server *web.Server
+	var trust *identity.Trust
 	defer func() {
 		pool.Close()
 		fmt.Fprintln(os.Stderr, "invitations phase=postgres_closed")
+		if trust != nil {
+			trust.Close()
+			fmt.Fprintln(os.Stderr, "invitations phase=trust_closed")
+		}
 		if server != nil {
 			fmt.Fprintln(os.Stderr, "invitations phase=logger_closing")
 			server.Routes.Stop()
 		}
 	}()
-	invitations := svc.Invitations{DB: pool}
-	if err := invitations.CheckStartup(startup); err != nil {
-		return err
-	}
-	server, err = web.NewProtected(startup, "invitations", c.Server, c.TLS, verifier, invitations.Ready)
+	trust, err = c.openTrust()
 	if err != nil {
 		return err
 	}
-	handler.RegisterHandlers(server.Routes, &svc.ServiceContext{
-		MaxBytes:  c.MaxBytes,
-		Auth:      access.Auth,
-		Authorize: access.Authorize,
-		Create:    invitations.Create,
-		Get:       invitations.Get,
-	})
+	invitations := svc.Invitations{DB: pool}
+	if delivery != nil {
+		invitations.AfterCreate = delivery.Enqueue
+		invitations.DeliveryAccessSQL = delivery.AccessSQL
+	}
+	server, err = mount(startup, c, trust, invitations)
+	if err != nil {
+		return err
+	}
 	if err := server.Serve(startup); err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "invitations phase=users_done acquired=%d\n", pool.Stat().AcquiredConns())
 	return nil
+}
+
+func mount(startup context.Context, c Config, trust *identity.Trust, invitations svc.Invitations) (*web.Server, error) {
+	auth, err := identity.Bearer(trust, c.Identity.Profile, string(svc.GetInvitation))
+	if err != nil {
+		return nil, ErrConfig
+	}
+	service, err := svc.NewServiceContext(c.MaxBytes, c.TeamID, invitations)
+	if err != nil {
+		return nil, ErrConfig
+	}
+	if err := invitations.CheckStartup(startup); err != nil {
+		return nil, err
+	}
+	server, err := web.NewProtectedWithMiddleware(startup, "invitations", c.Server, c.TLS, auth,
+		func(ctx context.Context) bool { return trust.Ready(ctx) == nil }, invitations.Ready)
+	if err != nil {
+		return nil, err
+	}
+	handler.RegisterHandlers(server.Routes, service)
+	return server, nil
 }

@@ -68,7 +68,7 @@ func New(t testing.TB, clientID, audience, scope string) *Provider {
 	}
 	p.RetireSigningKey(t)
 	p.clock.Store(time.Now().UnixNano())
-	server := httptest.NewTLSServer(http.HandlerFunc(p.serve))
+	server := httptest.NewTLSServer(p)
 	t.Cleanup(server.Close)
 	p.Roots.AddCert(server.Certificate())
 	p.Issuer = server.URL + "/realms/test"
@@ -169,7 +169,7 @@ func (p *Provider) ChangeAccessScope(code, scope string) {
 	p.codes[code] = g
 }
 
-func (p *Provider) serve(w http.ResponseWriter, r *http.Request) {
+func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if r.URL.Path == endpoint+"/revoke" {
 		p.revocations.Add(1)

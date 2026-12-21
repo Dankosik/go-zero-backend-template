@@ -50,7 +50,7 @@ func StartProjection(t testing.TB) *Server {
 	return start(t, true)
 }
 
-func start(t testing.TB, projection bool) *Server {
+func prepare(t testing.TB, projection bool) *Server {
 	t.Helper()
 	s := &Server{dir: t.TempDir()}
 	for name, version := range map[string]string{"nats-server": "nats-server: v2.15.4", "nats": "v0.5.2"} {
@@ -74,6 +74,32 @@ func start(t testing.TB, projection bool) *Server {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Stop(t) })
+	return s
+}
+
+func StartInvitations(t testing.TB) *Server {
+	t.Helper()
+	s := prepare(t, false)
+	names := strings.NewReplacer("orders.drafted.v1", "invitations.created.v1", "ORDERS", "INVITATIONS", "ORDER_DRAFTED", "INVITATION_CREATED")
+	for _, file := range []string{"nats.conf", "publication.conf", "orders.json", "audit.json"} {
+		path := filepath.Join(s.dir, file)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(names.Replace(string(data))), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Restart(t)
+	s.provision(t, "stream", "add", "--config=orders.json")
+	s.provision(t, "consumer", "add", "INVITATIONS", "--config=audit.json")
+	return s
+}
+
+func start(t testing.TB, projection bool) *Server {
+	t.Helper()
+	s := prepare(t, projection)
 	s.Restart(t)
 	s.provision(t, "stream", "add", "--config=orders.json")
 	s.provision(t, "stream", "add", "--config=advisories.json")

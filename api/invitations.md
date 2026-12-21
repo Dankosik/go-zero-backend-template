@@ -4,7 +4,7 @@
 
 An administrator invites a colleague and reads the invitation by ID. The [Bearer example](../tests/adoption/invitations/internal/svc/bearer.go) serves one configured team. The server maps the token's verified issuer and subject to an existing account and checks current team membership. Send one access token for this API and omit the browser session cookie. Neither the request body nor an extra header selects the team.
 
-The [authorization tests](../tests/authorization.md) use a local issuer and disposable PostgreSQL data. The separate [PostgreSQL release exercise](../tests/data.md#durable-invitations) uses HTTPS, a disposable verifier and a durable write. A product supplies its API origin, issuer, account links, membership administration and replay window. Keep automatic write retries disabled until the owner has verified recovery across instances.
+The [HTTPS command](../tests/adoption/invitations/testdata/cmd/api/) verifies one Bearer access token before dispatch. The [authorization tests](../tests/authorization.md) and [independent release](../tests/data.md#durable-invitations) use disposable issuer keys and PostgreSQL data. A product supplies its API origin, issuer and token profile, account links, membership administration and recovery window. Enable automatic retries only after verifying recovery across instances with that configuration.
 
 ## Create an invitation
 
@@ -34,7 +34,7 @@ Location: /v1/invitations/2155b307-ffc6-4d60-90e6-dfc62701be85
 {"id":"2155b307-ffc6-4d60-90e6-dfc62701be85"}
 ```
 
-A complete 201 confirms creation. Email delivery is a separate operation. Save the server-issued ID and open the relative path. The operation key and invitation ID have different purposes.
+A complete 201 confirms the invitation, its saved decision and any selected local job or publication obligation committed together. Broker confirmation, subscriber processing and email delivery are separate outcomes. Save the server-issued ID and open the relative path. The operation key and invitation ID have different purposes.
 
 ## Read the current invitation
 
@@ -66,7 +66,7 @@ Both routes check authentication and current action permission before parsing th
 
 Each replay must [recheck access to the original invitation](../tests/adoption/invitations/internal/svc/replay.go) before comparing addresses. If access has been revoked, POST returns 403 even for a different permitted address. Restoring access within the replay window allows the same intent to recover the original 201, ID and `Location`. Another account or team cannot retrieve that decision with the same key. The product owns intent equality and retention.
 
-The PostgreSQL release fixture only enforces uniqueness within the caller and organization. Reusing its key can return `500 internal` without creating another row. P1.7 owns the integration of durable replay with the release path.
+The [PostgreSQL writer](../tests/adoption/invitations/internal/svc/postgres.go) scopes a key to the team, account and `invitations.create`. Version 1 compares the exact decoded email string, including case. A permitted matching retry returns the saved ID with status 201 and the original relative path. The example keeps decisions for the lifetime of the database and never recycles a key. An unreadable decision requires reconciliation. Suspend submissions if a restore may have lost history. An empty lookup alone cannot detect that loss.
 
 Application errors use `application/problem+json`. Match the numeric `status` to the HTTP status, choose the action by `code` and display localized text. For example, a lost commit acknowledgement can produce this response.
 

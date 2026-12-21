@@ -3,15 +3,14 @@ package app_test
 import (
 	"context"
 	"errors"
-	"net/http"
 	"testing"
 	"time"
 
 	"example.com/backend/internal/platform/local"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/adoption/invitations/internal/app"
-	"example.com/backend/tests/adoption/invitations/internal/svc"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestServerRequiresEnoughTimeToWrite(t *testing.T) {
@@ -29,29 +28,23 @@ func TestServerRequiresEnoughTimeToWrite(t *testing.T) {
 	}
 }
 
-func denyAccess() app.Access {
-	return app.Access{
-		Auth: func(next http.HandlerFunc) http.HandlerFunc { return next },
-		Authorize: func(context.Context, svc.Action) (svc.Actor, error) {
-			return svc.Actor{}, svc.ErrForbidden
-		},
-	}
-}
-
 func TestRunValidatesBeforeOpeningPostgres(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	c := app.Config{Server: local.Server{ListenOn: "127.0.0.1:8443", MaxBytes: 4096, MaxConcurrent: 8, TimeoutMillis: 600, ShutdownWaitMillis: 5000}}
-	if err := app.Run(ctx, c, web.Verifier{}, denyAccess()); !errors.Is(err, app.ErrConfig) {
+	if err := app.Run(ctx, c, nil); !errors.Is(err, app.ErrConfig) {
 		t.Fatalf("600 ms leaves no time for a write, got %v", err)
 	}
 	c.TimeoutMillis = 601
-	if err := app.Run(ctx, c, web.Verifier{}, denyAccess()); !errors.Is(err, postgres.ErrConfig) {
-		t.Fatalf("expected PostgreSQL configuration check after validating server settings, got %v", err)
-	}
-	for _, incomplete := range []app.Access{{Auth: denyAccess().Auth}, {Authorize: denyAccess().Authorize}} {
-		if err := app.Run(ctx, c, web.Verifier{}, incomplete); !errors.Is(err, web.ErrTrust) {
-			t.Fatalf("incomplete access checks should fail closed, got %v", err)
+	for _, delivery := range []*app.Delivery{
+		{AccessSQL: "SELECT true"},
+		{Enqueue: func(context.Context, pgx.Tx, string) error { return nil }},
+	} {
+		if err := app.Run(ctx, c, delivery); !errors.Is(err, app.ErrConfig) {
+			t.Fatal("incomplete delivery must stop startup before opening PostgreSQL")
 		}
+	}
+	if err := app.Run(ctx, c, nil); !errors.Is(err, postgres.ErrConfig) {
+		t.Fatalf("expected PostgreSQL configuration check after validating server settings, got %v", err)
 	}
 }

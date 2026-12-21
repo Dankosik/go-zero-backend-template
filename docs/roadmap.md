@@ -20,7 +20,7 @@
 * [Foundation](../tests/foundation.md) and [repository checks](../tests/repository.md) exercise HTTP, unary zrpc, [contract bindings](../dev/README.md), image probes and the [backend handoff](operations/release.md).
 * [Data checks](../tests/data.md#services-and-dependencies) cover disposable PostgreSQL, concurrent edits, schema changes and optional cache behavior.
 * [Messaging](architecture/messaging/qualification.md) includes local jobs, publication, redelivery and recovery exercises. Service owners supply [business decisions, registrations and grants](architecture/messaging/product.md). [Promotion remains on hold](../tests/messaging-release.md).
-* The [Invitations HTTP example](../api/invitations.md) verifies Bearer access, team membership and current visibility in [local authorization checks](../tests/authorization.md). A separate [independent PostgreSQL product](../tests/data.md#durable-invitations) creates and reads durable records under test-only access. Combining the release path with authorized replay and verifying user delegation remain open.
+* The [independent Invitations API](../tests/data.md#durable-invitations) verifies Bearer access, commits one authorized decision and [recovers it on a replacement process](../tests/authorization.md). [Local evidence](architecture/adoption/README.md#local-verification) covers separate job and publication selections. User delegation and the P1.8 rollout remain open.
 * [Identity](../internal/platform/identity/README.md) implements Bearer access-token verification and browser sign-in with Keycloak and PostgreSQL (P1.5 A01–A08 verified locally below; target-environment acceptance and conditional RPC peer authentication remain open).
 * [Mail delivery](../services/notifications/README.md) remains open.
 
@@ -36,6 +36,8 @@ Judge [reuse in the next service](vision.md#design-for-the-next-service) alongsi
 4. **Locate the fix.** A correction to shared behavior has one implementation within the product. Verify it through the affected callers. Independent products can port it selectively.
 
 Use existing callers and checks where possible. If only a fixture was exercised, state which parts of adoption or production use remain unverified.
+
+The [source adoption tasks](architecture/adoption/README.md) separate guide changes from the remaining Invitations integration, PostgreSQL research and optional delivery paths. The [checklist](architecture/adoption/tasks.md) identifies the caller and the failure to exercise for each outcome.
 
 ## P0 Repair the first development loop
 
@@ -90,7 +92,7 @@ The [original checklist](https://github.com/Dankosik/go-zero-backend-template/bl
 
 Use [Invitations](../api/invitations.md) as a small example of a protected write and read. The product owns account models, membership, invitation validity and business permissions.
 
-P1.1 has a [locally exercised runtime](../tests/foundation.md#protected-runtime) and [operating contract](operations/README.md#protected-service-runtime). P1.2 connects the P1.3 routes to native pgx transactions. An [edited product](../tests/data.md#independent-build-observed-on-2026-12-21) exercised the packaged migrator, restricted grants and retrieval after process and database restarts. [Notes](../tests/data.md#schema-upgrade-rehearsal) exercises populated expansion and interruption. P1.7 still needs current access policy, one durable winner and authorized replay.
+P1.1 has a [locally exercised runtime](../tests/foundation.md#protected-runtime) and [operating contract](operations/README.md#protected-service-runtime). The [edited Invitations product](architecture/adoption/README.md#local-verification) combines P1.2, P1.3 and P1.5–P1.7 with restricted grants, a packaged migrator, restart and authorized replay. [Notes](../tests/data.md#schema-upgrade-rehearsal) exercises populated expansion and interruption.
 
 | Task | Technical work | Acceptance |
 | --- | --- | --- |
@@ -99,7 +101,7 @@ P1.1 has a [locally exercised runtime](../tests/foundation.md#protected-runtime)
 | **P1.3 HTTP contracts** | Define client requests and [public errors](../api/foundation.md). Prefer native binding. Bound JSON writes and separate upload, execution and dependency failures. | Read by ID without a body. Invalid writes cause no mutation. Check 405 and Allow on parameterized routes. Preserve the operation test when regenerating bindings. |
 | **P1.4 Service clients** | [Named unary clients](architecture/service-clients/README.md) and a [two-operation example](../tests/adoption/testdata/messaging/clients/README.md). | [Local checks](../tests/foundation.md#named-service-clients) exercised address changes, separate outages, cancellation, drain and independent adoption. The [five-command image check](architecture/service-clients/tasks.md#c05--verify-the-entire-image-group-and-its-recovery) passed locally on Linux amd64 images under emulation. |
 | **P1.5 Authentication** | Choose one application sign-in flow and provider under [ADR 004](decisions/004-contracts.md). Specify who owns enrollment when offered, account mapping, renewal and logout. | Exercise sign-in and a protected request. Reject an ID token as API access, expired credentials and the wrong issuer or audience. Verify logout, rotation and provider outage. A developer login command is outside scope. |
-| **P1.6 Authorization** | [Local example and checks](../tests/authorization.md) cover action, object and method permissions. Integration with the P1.7 writer and positive network delegation remain open. | An administrator can invite a member. An outsider or unauthorized service cannot. After revocation a retry discloses no stored result. |
+| **P1.6 Authorization** | [Local checks](../tests/authorization.md) cover action, object and method permissions, including P1.7 replay. Positive network delegation remains open. | An administrator can invite a member. An outsider or unauthorized service cannot. After revocation a retry discloses no stored result. |
 | **P1.7 Transaction and replay** | Commit the winning decision and [replay result](../internal/platform/idempotency/README.md) together. The product defines intent equality and uniqueness. | Race equal and conflicting requests. Lose a commit reply and retry on another instance. Recover one authorized outcome without repeating the write or unnecessary business lookup. |
 | **P1.8 Diagnostics** | Correlate safe signals across access checks, calls, database work and replay. Respect [ADR 006](decisions/006-observability.md). | Distinguish refusal, slow write, peer failure and a committed result after a lost reply. Verify redaction on error paths. A collector outage cannot decide a transaction. |
 
@@ -121,7 +123,7 @@ P1.1 has a [locally exercised runtime](../tests/foundation.md#protected-runtime)
 
 ## P2 Deliver an email and reuse the components
 
-Begin with one application and a durable job. Exercise the event path when an independent consumer owns delivery. Both paths use the same mail worker.
+The [local job](../tests/adoption/invitations/testdata/jobs/README.md) prepares dispatch. The [event example](../tests/adoption/invitations/testdata/events/README.md) records an audit entry in another service. A shared mail worker, provider acceptance and a subscriber that enqueues mail remain open.
 
 | Task | Technical work | Acceptance |
 | --- | --- | --- |

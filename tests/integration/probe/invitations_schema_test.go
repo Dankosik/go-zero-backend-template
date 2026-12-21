@@ -34,45 +34,58 @@ func TestInvitationRoles(t *testing.T) {
 	assertSQL(t, app, `SELECT session_user = 'invitations_app' AND current_user = session_user
 		AND current_database() = 'invitations' AND ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()`)
 
-	const insert = `INSERT INTO app.invitation (id, tenant_id, principal_id, request_key, email)
-		VALUES ($1, $2, $3, $4, $5)`
+	const insert = `INSERT INTO app.invitations (id, team_id, created_by, email) VALUES ($1, $2, $3, $4)`
 	const first = "7e3ecffc-b0af-4f4b-8e44-06c5ba683eaa"
-	key := uuid.NewString()
 	zero := uuid.Nil.String()
 	const email = "reader@example.invalid"
-	for _, row := range []struct{ field, id, tenant, principal, key, email string }{
-		{"id", zero, "t1", "p1", key, email},
-		{"tenant_id", first, "", "p1", key, email},
-		{"principal_id", first, "t1", "", key, email},
-		{"request_key", first, "t1", "p1", zero, email},
-		{"email", first, "t1", "p1", key, ""},
+	for _, row := range []struct{ field, id, team, author, email string }{
+		{"id", zero, team, author, email},
+		{"team_id", first, zero, author, email},
+		{"created_by", first, team, zero, email},
+		{"email", first, team, author, ""},
 	} {
-		if _, err := app.Exec(ctx, insert, row.id, row.tenant, row.principal, row.key, row.email); sqlState(err) != "23514" {
+		if _, err := app.Exec(ctx, insert, row.id, row.team, row.author, row.email); sqlState(err) != "23514" {
 			t.Fatalf("expected check violation for %s, got %s", row.field, sqlState(err))
 		}
 	}
-	assertSQL(t, app, "SELECT NOT EXISTS (SELECT FROM app.invitation)")
-	execSQL(t, app, insert, first, "t1", "p1", key, email)
-	execSQL(t, app, insert, "e6aefb7b-4406-47cf-bcb8-8cb99c18b674", "t1", "p2", key, email)
-	execSQL(t, app, insert, "c1beedd5-6be2-4c98-b23b-4c8fbb5ef82c", "t2", "p1", key, email)
-	if _, err := app.Exec(ctx, insert, first, "t2", "p2", key, email); sqlState(err) != "23505" {
+	assertSQL(t, app, "SELECT NOT EXISTS (SELECT FROM app.invitations)")
+	execSQL(t, app, insert, first, team, author, email)
+	if _, err := app.Exec(ctx, insert, first, uuid.NewString(), uuid.NewString(), email); sqlState(err) != "23505" {
 		t.Fatalf("expected duplicate ID rejection, got %s", sqlState(err))
 	}
-	if _, err := app.Exec(ctx, insert, "740dad52-ed0c-4440-8d81-5bc7342b2c1f", "t1", "p1", key, email); sqlState(err) != "23505" {
+	assertSQL(t, app, `SELECT email=$1 AND NOT access_revoked FROM app.invitations
+		WHERE team_id=$2 AND created_by=$3 AND id=$4`, email, team, author, first)
+	const save = `INSERT INTO app.request_receipt (tenant_id, principal_id, operation, idempotency_key,
+		comparison_version, intent, response_version, http_status, response)
+		VALUES ($1,$2,$3,$4,1,'"reader@example.invalid"',1,201,'{"id":"7e3ecffc-b0af-4f4b-8e44-06c5ba683eaa"}')`
+	if _, err := app.Exec(ctx, save, team, author, "invitations.create", zero); sqlState(err) != "23514" {
+		t.Fatalf("expected zero operation key rejection, got %s", sqlState(err))
+	}
+	key := uuid.NewString()
+	execSQL(t, app, save, team, author, "invitations.create", key)
+	execSQL(t, app, save, uuid.NewString(), author, "invitations.create", key)
+	execSQL(t, app, save, team, uuid.NewString(), "invitations.create", key)
+	execSQL(t, app, save, team, author, "another", key)
+	if _, err := app.Exec(ctx, save, team, author, "invitations.create", key); sqlState(err) != "23505" {
 		t.Fatalf("expected duplicate scoped key rejection, got %s", sqlState(err))
 	}
-	assertSQL(t, app, `SELECT id = $1 AND email = 'reader@example.invalid' FROM app.invitation
-		WHERE tenant_id = $2 AND principal_id = $3 AND id = $1`, first, "t1", "p1")
-	assertSQL(t, app, "SELECT count(*) = 3 FROM app.invitation")
+	assertSQL(t, app, "SELECT count(*) = 4 FROM app.request_receipt")
 
 	for _, stmt := range []string{
 		"CREATE TABLE app.extra (id int)",
-		"ALTER TABLE app.invitation ADD COLUMN extra int",
+		"ALTER TABLE app.invitations ADD COLUMN extra int",
 		"CREATE TEMP TABLE extra (id int)",
 		"SELECT request_key FROM app.invitation",
-		"UPDATE app.invitation SET email = 'denied@example.invalid'",
-		"DELETE FROM app.invitation",
-		"TRUNCATE app.invitation",
+		"INSERT INTO app.invitation DEFAULT VALUES",
+		"INSERT INTO app.invitations(access_revoked) VALUES(false)",
+		"UPDATE app.invitations SET email = 'denied@example.invalid'",
+		"DELETE FROM app.invitations",
+		"TRUNCATE app.invitations",
+		"UPDATE app.request_receipt SET response = '{}'",
+		"DELETE FROM app.request_receipt",
+		"TRUNCATE app.request_receipt",
+		"UPDATE app.team_members SET can_invite = true",
+		"INSERT INTO app.invitation_accounts DEFAULT VALUES",
 		"SELECT version_id FROM migrations.goose_db_version",
 		"SELECT version FROM migrations.release_file",
 	} {
