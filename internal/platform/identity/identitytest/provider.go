@@ -30,7 +30,7 @@ type Provider struct {
 	Roots  *x509.CertPool
 
 	client, audience, scope           string
-	key                               *rsa.PrivateKey
+	key                               atomic.Pointer[jose.JSONWebKey]
 	clock                             atomic.Int64
 	down                              atomic.Bool
 	exchanges, refreshes, revocations atomic.Int32
@@ -56,21 +56,31 @@ type Tokens struct {
 
 func New(t testing.TB, clientID, audience, scope string) *Provider {
 	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
 	p := &Provider{
-		client: clientID, audience: audience, scope: scope, key: key,
+		client: clientID, audience: audience, scope: scope,
 		codes: make(map[string]grant), refreshTokens: make(map[string]grant),
 		Roots: x509.NewCertPool(),
 	}
+	p.RetireSigningKey(t)
 	p.clock.Store(time.Now().UnixNano())
 	server := httptest.NewTLSServer(http.HandlerFunc(p.serve))
 	t.Cleanup(server.Close)
 	p.Roots.AddCert(server.Certificate())
 	p.Issuer = server.URL + "/realms/test"
 	return p
+}
+
+func (p *Provider) RetireSigningKey(t testing.TB) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kid := "test"
+	if p.key.Load() != nil {
+		kid = uuid.NewString()
+	}
+	p.key.Store(&jose.JSONWebKey{Key: key, KeyID: kid, Algorithm: "RS256", Use: "sig"})
 }
 
 func (p *Provider) Now() time.Time          { return time.Unix(0, p.clock.Load()) }
@@ -136,9 +146,7 @@ func (p *Provider) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == endpoint+"/certs" && r.Method == "GET" {
-		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
-			{Key: &p.key.PublicKey, KeyID: "test", Algorithm: "RS256", Use: "sig"},
-		}})
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{p.key.Load().Public()}})
 		return
 	}
 	if r.Method != "POST" || r.ParseForm() != nil {
@@ -236,8 +244,9 @@ func (p *Provider) sign(typ jose.ContentType, overrides map[string]any) string {
 	}
 	maps.Copy(claims, overrides)
 	maps.DeleteFunc(claims, func(_ string, value any) bool { return value == nil })
-	opts := new(jose.SignerOptions).WithType(typ).WithHeader("kid", "test")
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: p.key}, opts)
+	key := p.key.Load()
+	opts := new(jose.SignerOptions).WithType(typ).WithHeader("kid", key.KeyID)
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key.Key}, opts)
 	if err != nil {
 		panic(err)
 	}
