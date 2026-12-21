@@ -105,4 +105,3 @@ with sync_playwright() as pw:
                 frame = next(f for f in reversed(traceback.extract_tb(err.__traceback__)) if f.filename == __file__)
                 reply = {"failure": f"{type(err).__name__} at browser.py:{frame.lineno}"}
             print(json.dumps(reply), flush=True)
-
