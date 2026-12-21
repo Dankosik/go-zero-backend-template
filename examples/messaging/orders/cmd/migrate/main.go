@@ -6,5 +6,5 @@ import (
 )
 
 func main() {
-	migrate.Main("orders", []string{"app", "worker"}, jobsmigrate.River{})
+	migrate.Options{Owner: "orders", Roles: []string{"app", "worker"}, River: jobsmigrate.River{}}.Main()
 }

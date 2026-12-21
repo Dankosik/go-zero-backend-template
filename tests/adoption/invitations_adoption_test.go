@@ -17,6 +17,7 @@ const productService = "examples/invitations"
 func adoptInvitations(t *testing.T, profile string) *invitations {
 	t.Helper()
 	l := newLab(t)
+	l.extension = profile
 	l.compile(t, l.root, l.scratch+"/case", "test", "-c", "-tags=integration", "./tests/integration/testdata/probe")
 	l.copyInvitations(t, profile)
 
@@ -28,13 +29,6 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 	invitationBindings(t, service)
 	if profile == "events" {
 		run(t, service+"/events", "buf", "generate", "api/events")
-	}
-	if profile != "" {
-		check(t, os.CopyFS(service+"/migrations", os.DirFS(service+"/"+profile+"/migrations")))
-		query := func(dir string) string {
-			return strings.TrimSuffix(strings.TrimSpace(string(read(t, dir+"/verify.sql"))), ";")
-		}
-		write(t, service+"/verify.sql", []byte("SELECT ("+query(service)+") AND ("+query(service+"/"+profile)+");\n"))
 	}
 	run(t, dir, "go", "mod", "tidy")
 	mod := string(read(t, dir+"/go.mod"))

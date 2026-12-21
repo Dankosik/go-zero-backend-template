@@ -3,5 +3,5 @@ package main
 import "example.com/backend/internal/platform/postgres/migrate"
 
 func main() {
-	migrate.Main("invitations", []string{"app"}, nil)
+	migrate.Options{Owner: "invitations", Roles: []string{"app"}}.Main()
 }

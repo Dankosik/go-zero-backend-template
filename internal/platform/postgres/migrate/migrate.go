@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json/v2"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -35,6 +37,7 @@ type Options struct {
 	Roles      []string
 	Dir        string
 	VerifyFile string
+	Extension  string
 	Config     postgres.Config
 	River      RiverHook
 	Release    *Release
@@ -52,8 +55,8 @@ type RiverHook interface {
 	Verify(context.Context, *sql.Tx, Profile, bool) error
 }
 
-func Main(owner string, roles []string, river RiverHook) {
-	o := Options{Owner: owner, Roles: roles, River: river, Dir: "migrations", VerifyFile: "verify.sql"}
+func (o Options) Main() {
+	o.Dir, o.VerifyFile = "migrations", "verify.sql"
 	if len(os.Args) == 2 && os.Args[1] == "--plan" {
 		p, err := o.Plan()
 		if err != nil || json.MarshalWrite(os.Stdout, p) != nil {
@@ -78,8 +81,8 @@ func Main(owner string, roles []string, river RiverHook) {
 	}
 	o.Config = postgres.Config{
 		Address:      os.Getenv("DATA_ADDRESS"),
-		Database:     owner,
-		User:         owner + "_migrator",
+		Database:     o.Owner,
+		User:         o.Owner + "_migrator",
 		PasswordFile: os.Getenv("DATA_PASSWORD_FILE"),
 		CAFile:       os.Getenv("DATA_CA_FILE"),
 	}
@@ -127,7 +130,7 @@ func Run(ctx context.Context, o Options) (applied int, err error) {
 	db := stdlib.OpenDBFromPool(pool)
 	defer func() { err = errors.Join(err, db.Close()) }()
 	o.Dir = filepath.Clean(o.Dir)
-	files, sources, err := migrationFiles(o.Dir)
+	files, sources, err := o.sources()
 	if err != nil {
 		return 0, err
 	}
@@ -200,6 +203,26 @@ func Run(ctx context.Context, o Options) (applied int, err error) {
 		applied++
 	}
 	return applied, guard.verify(ctx, db, checkSQL)
+}
+
+func (o Options) sources() (fstest.MapFS, []Source, error) {
+	files, sources, err := migrationFiles(o.Dir)
+	if err != nil || o.Extension == "" {
+		return files, sources, err
+	}
+	extra, more, err := migrationFiles(filepath.Join(o.Extension, "migrations"))
+	if err != nil {
+		return nil, nil, err
+	}
+	sources = append(sources, more...)
+	slices.SortFunc(sources, func(a, b Source) int { return cmp.Compare(a.Version, b.Version) })
+	for i := 1; i < len(sources); i++ {
+		if sources[i-1].Version == sources[i].Version {
+			return nil, nil, errSources
+		}
+	}
+	maps.Copy(files, extra)
+	return files, sources, nil
 }
 
 func migrationFiles(dir string) (files fstest.MapFS, sources []Source, err error) {

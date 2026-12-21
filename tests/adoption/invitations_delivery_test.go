@@ -3,8 +3,10 @@
 package adoption_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"example.com/backend/tests/fixtures/probe"
 )
@@ -19,6 +21,13 @@ func TestInvitationObligations(t *testing.T) {
 				ALTER ROLE invitations_worker IN DATABASE invitations SET search_path = app, pg_temp;
 				COMMIT;`)
 			i.migrate(t, "invitations", "applied=3")
+			for _, checkFile := range []string{"verify.sql", profile + "/verify.sql"} {
+				path := i.checkout + "/" + productService + "/" + checkFile
+				original := read(t, path)
+				write(t, path, []byte("SELECT false;"))
+				i.migrate(t, "invitations", "migration_postconditions")
+				write(t, path, original)
+			}
 			i.migrate(t, "invitations", "applied=0")
 			i.psql(t, "invitations", "GRANT CONNECT ON DATABASE invitations TO invitations_app")
 			i.seedInvitations(t)
@@ -42,8 +51,41 @@ func TestInvitationObligations(t *testing.T) {
 				t.Fatal("authorized replay replaced the accepted decision or its obligation")
 			}
 			stop(t, replacement)
+			if profile == "jobs" {
+				i.runDispatch(t)
+			}
 			check(t, probe.StopPostgres(i.pg))
 		})
+	}
+}
+
+func (i *invitations) runDispatch(t *testing.T) {
+	t.Helper()
+	i.compile(t, i.checkout, i.scratch+"/worker", "build", "./"+productService+"/jobs/cmd/worker")
+	config := i.scratch + "/invitations_worker"
+	password := probe.Password()
+	write(t, config+"/password", password)
+	write(t, config+"/ca.crt", read(t, i.scratch+"/probe/ca.crt"))
+	write(t, config+"/worker.yaml", read(t, i.checkout+"/"+productService+"/jobs/cmd/worker/worker.yaml"))
+	i.psql(t, "invitations", fmt.Sprintf(`ALTER ROLE invitations_worker PASSWORD '%s';
+		GRANT CONNECT ON DATABASE invitations TO invitations_worker;`, password))
+	id := i.start(t, "65532:65532", "/worker", []string{
+		"--mount", bind(i.scratch+"/worker", "/worker"),
+		"--mount", bind(i.scratch+"/hosts", "/etc/hosts"),
+		"--mount", bind(config, "/config"),
+	}, i.runtime, "-f", "/config/worker.yaml")
+	deadline := time.Now().Add(20 * time.Second)
+	for i.psql(t, "invitations", `SELECT count(*) FROM app.invitation_dispatch d
+		JOIN app.river_job j ON j.args->>'invitation_id'=d.invitation_id::text
+		WHERE d.prepared_at IS NOT NULL AND d.cancelled_at IS NULL AND j.state='completed'`) != "1" {
+		if time.Now().After(deadline) || docker(t, "inspect", "--format", "{{.State.Running}}", id) != "true" {
+			t.Fatal("worker did not complete the dispatch")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	stop(t, id)
+	if i.psql(t, "postgres", "SELECT count(*) FROM pg_stat_activity WHERE usename='invitations_worker'") != "0" {
+		t.Fatal("worker kept a session after shutdown")
 	}
 }
 

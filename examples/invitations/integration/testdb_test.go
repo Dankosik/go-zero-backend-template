@@ -4,7 +4,6 @@ package integration_test
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
@@ -58,13 +57,10 @@ func startDB(t *testing.T) *testDB {
 
 func provisionDelivery(t *testing.T, cluster *pgtest.Cluster, variant string) {
 	t.Helper()
-	dir := t.TempDir()
-	check(t, os.CopyFS(dir, os.DirFS("../migrations")))
-	check(t, os.CopyFS(dir, os.DirFS(variant+"/migrations")))
 	cluster.Prepare(t, "invitations", "app,worker")
 	_, err := migrate.Run(t.Context(), migrate.Options{
 		Owner: "invitations", Roles: []string{"app", "worker"}, River: jobsmigrate.River{},
-		Dir: dir, VerifyFile: variant + "/verify.sql", Config: cluster.Config("invitations_migrator"),
+		Dir: "../migrations", VerifyFile: "../verify.sql", Extension: variant, Config: cluster.Config("invitations_migrator"),
 	})
 	check(t, err)
 }

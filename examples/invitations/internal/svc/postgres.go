@@ -2,7 +2,6 @@ package svc
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"example.com/backend/examples/invitations/internal/types"
@@ -21,7 +20,6 @@ const (
 	writeTimeout   = 1350 * time.Millisecond
 	commitReserve  = 550 * time.Millisecond
 	WriteReserve   = commitReserve + local.CallerReserve
-	writeSettings  = "SET LOCAL lock_timeout='650ms'; SET LOCAL statement_timeout='750ms'"
 )
 
 type Invitations struct {
@@ -109,7 +107,7 @@ func (inv Invitations) acquire(ctx context.Context) (*pgxpool.Conn, error) {
 	return nil, ErrDependencyUnavailable
 }
 
-func (inv Invitations) Create(parent context.Context, actor Actor, key, email string) (created types.Created, err error) {
+func (inv Invitations) Create(parent context.Context, actor Actor, key, email string) (types.Created, error) {
 	if !actor.valid() {
 		return types.Created{}, ErrForbidden
 	}
@@ -125,59 +123,12 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 	if err != nil {
 		return types.Created{}, err
 	}
-	phase, start := "begin", time.Now()
-	var cause string
-	var tx pgx.Tx
-	defer func() {
-		finished := time.Now()
-		var cleanup error
-		if tx != nil {
-			cleanup = postgres.Rollback(parent, tx)
-		}
-		rollbackTime := time.Since(finished)
-		conn.Release()
-		if cause != "" {
-			inv.observe(parent, phase, finished.Sub(start), err, cause)
-		}
-		if cleanup != nil && !errors.Is(cleanup, pgx.ErrTxClosed) {
-			_, reason := postgres.Classify(context.WithoutCancel(parent), cleanup)
-			inv.observe(parent, "rollback", rollbackTime, cleanup, reason)
-		}
-	}()
-	tx, err = conn.BeginTx(work, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-	if err != nil {
-		err, cause = commandResult(work, err)
-		return types.Created{}, err
-	}
-
-	phase, start = "write", time.Now()
-	var inserted bool
-	created, inserted, err = inv.save(work, tx, actor, scope, email)
-	if err != nil {
-		err, cause = commandResult(work, err)
-		return types.Created{}, err
-	}
-	if !inserted {
-		return created, nil
-	}
-	if err = work.Err(); err != nil {
-		phase = "before_commit"
-		err, cause = commandResult(work, err)
-		return types.Created{}, err
-	}
-	phase, start = "commit", time.Now()
-	err = postgres.Commit(op, tx)
-	_, cause = postgres.Classify(context.WithoutCancel(op), err)
-	if err != nil {
-		return types.Created{}, err
-	}
-	return created, nil
+	return postgres.Write(op, work, conn, inv.writeResult, func(tx pgx.Tx) (types.Created, bool, error) {
+		return inv.save(work, tx, actor, scope, email)
+	})
 }
 
 func (inv Invitations) save(ctx context.Context, tx pgx.Tx, actor Actor, scope idempotency.Scope, email string) (types.Created, bool, error) {
-	if _, err := tx.Exec(ctx, writeSettings); err != nil {
-		return types.Created{}, false, err
-	}
 	if err := RecheckCreateTx(ctx, tx, actor); err != nil {
 		return types.Created{}, false, err
 	}
