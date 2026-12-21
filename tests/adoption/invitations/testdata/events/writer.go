@@ -14,6 +14,11 @@ import (
 	v1 "example.com/backend/tests/adoption/invitations/testdata/events/internal/gen/events/invitations/v1"
 )
 
+const AccessSQL = "SELECT " + enqueue.InsertAccess + `
+	AND has_column_privilege('app.outbox_publication', 'job_id', 'INSERT')
+	AND has_column_privilege('app.outbox_publication', 'event_id', 'INSERT')
+	AND has_column_privilege('app.outbox_publication', 'binding', 'INSERT')`
+
 func Routes() outbox.Routes {
 	return outbox.Routes{contract.Created: contract.Stream}
 }

@@ -7,6 +7,9 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+const AccessSQL = "SELECT " + enqueue.InsertAccess + `
+	AND has_column_privilege('app.invitation_dispatch', 'invitation_id', 'INSERT')`
+
 type Dispatch struct {
 	InvitationID string `json:"invitation_id"`
 }

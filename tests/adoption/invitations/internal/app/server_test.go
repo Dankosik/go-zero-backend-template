@@ -34,6 +34,9 @@ func TestRunValidatesBeforeOpeningPostgres(t *testing.T) {
 		t.Fatalf("600 ms leaves no time for a write, got %v", err)
 	}
 	c.TimeoutMillis = 601
+	if err := app.Run(ctx, c, &app.Delivery{}); !errors.Is(err, app.ErrConfig) {
+		t.Fatal("incomplete delivery must stop startup before opening PostgreSQL")
+	}
 	if err := app.Run(ctx, c, nil); !errors.Is(err, postgres.ErrConfig) {
 		t.Fatalf("expected PostgreSQL configuration check after validating server settings, got %v", err)
 	}

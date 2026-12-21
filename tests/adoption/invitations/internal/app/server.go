@@ -62,9 +62,17 @@ func (c Config) openTrust() (*identity.Trust, error) {
 	return trust, nil
 }
 
-func Run(startup context.Context, c Config, afterCreate func(context.Context, pgx.Tx, string) error) error {
+type Delivery struct {
+	AccessSQL string
+	Enqueue   func(context.Context, pgx.Tx, string) error
+}
+
+func Run(startup context.Context, c Config, delivery *Delivery) error {
 	if err := c.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrConfig, err)
+	}
+	if delivery != nil && (delivery.Enqueue == nil || delivery.AccessSQL == "") {
+		return ErrConfig
 	}
 	proc.AddWrapUpListener(func() { fmt.Fprintln(os.Stderr, "invitations phase=stopping") })
 	pool, err := postgres.NewPool(startup, "invitations", c.Postgres)
@@ -89,7 +97,12 @@ func Run(startup context.Context, c Config, afterCreate func(context.Context, pg
 	if err != nil {
 		return err
 	}
-	server, err = mount(startup, c, trust, svc.Invitations{DB: pool, AfterCreate: afterCreate})
+	invitations := svc.Invitations{DB: pool}
+	if delivery != nil {
+		invitations.AfterCreate = delivery.Enqueue
+		invitations.DeliveryAccessSQL = delivery.AccessSQL
+	}
+	server, err = mount(startup, c, trust, invitations)
 	if err != nil {
 		return err
 	}

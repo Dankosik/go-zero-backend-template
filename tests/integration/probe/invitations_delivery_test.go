@@ -19,8 +19,11 @@ func TestInvitationEnqueueFailure(t *testing.T) {
 		effect = "app.outbox_publication"
 	}
 	execSQL(t, db, "REVOKE "+permission+" FROM invitations_app")
+	c.request(t.Context(), "/livez", "", "").expect(t, 200, "")
+	c.request(t.Context(), "/readyz", "", "").expect(t, 503, "unavailable")
 	c.request(t.Context(), invitationsPath, invitationKey, invitationEmail).expect(t, 503, "dependency_unavailable")
 	assertSQL(t, db, `SELECT NOT EXISTS(TABLE app.invitations) AND NOT EXISTS(TABLE app.request_receipt)
 		AND NOT EXISTS(TABLE app.river_job) AND NOT EXISTS(TABLE `+effect+")")
 	execSQL(t, db, "GRANT "+permission+" TO invitations_app")
+	c.request(t.Context(), "/readyz", "", "").expect(t, 200, "")
 }

@@ -40,7 +40,7 @@ func (l *lab) addObligation(t *testing.T, profile string) {
 	if err != nil {
 		return err
 	}
-	return app.Run(startup, c, enqueue)`, 1)
+	return app.Run(startup, c, &app.Delivery{Enqueue: enqueue, AccessSQL: `+profile+`.AccessSQL})`, 1)
 	write(t, main, []byte(source))
 }
 
@@ -61,6 +61,13 @@ func TestInvitationObligations(t *testing.T) {
 			i.psql(t, "invitations", "GRANT CONNECT ON DATABASE invitations TO invitations_app")
 			i.seedInvitations(t)
 
+			i.psql(t, "invitations", "REVOKE USAGE ON SEQUENCE app.river_job_id_seq FROM invitations_app")
+			refused := i.serveInvitations(t, invitationDB)
+			expectExit(t, refused, 1)
+			if !strings.Contains(i.output(t, refused), "phase=startup outcome=failed cause=postgres_target") {
+				t.Fatal("expected a startup refusal without enqueue privileges")
+			}
+			i.psql(t, "invitations", "GRANT USAGE ON SEQUENCE app.river_job_id_seq TO invitations_app")
 			app := i.serveInvitations(t, invitationDB)
 			i.probe(t, "TestInvitationEnqueueFailure")
 			stop(t, app)

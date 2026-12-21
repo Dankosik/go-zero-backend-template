@@ -25,9 +25,10 @@ const (
 )
 
 type Invitations struct {
-	DB          *pgxpool.Pool
-	CheckQuota  func(context.Context, string) error
-	AfterCreate func(context.Context, pgx.Tx, string) error
+	DB                *pgxpool.Pool
+	CheckQuota        func(context.Context, string) error
+	AfterCreate       func(context.Context, pgx.Tx, string) error
+	DeliveryAccessSQL string
 }
 
 func (inv Invitations) CheckStartup(ctx context.Context) error {
@@ -85,6 +86,12 @@ func (inv Invitations) checkAccess(ctx context.Context) error {
 	}
 	if err == nil {
 		err = idempotency.CheckReplay(ctx, inv.DB)
+	}
+	if err == nil && inv.DeliveryAccessSQL != "" {
+		err = inv.DB.QueryRow(ctx, inv.DeliveryAccessSQL).Scan(&ready)
+		if err == nil && !ready {
+			err = postgres.ErrTarget
+		}
 	}
 	return inv.classifyAndObserve(ctx, "ready", start, err)
 }
