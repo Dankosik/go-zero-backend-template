@@ -33,45 +33,49 @@ func main() {
 	defer stop()
 	file := flag.String("f", "services/orders/etc/orders-worker.yaml", "worker configuration")
 	flag.Parse()
-	if err := run(ctx, *file); err != nil {
+	err, drainErr := run(ctx, *file)
+	if err != nil {
 		reason := jobs.StartupReason(err)
 		switch {
 		case errors.Is(err, errConfig), errors.Is(err, postgres.ErrConfig), errors.Is(err, jetstream.ErrConfig):
 			reason = errConfig.Error()
 		case errors.Is(err, jetstream.ErrUnavailable):
 			reason = "jetstream_unavailable"
-		case errors.Is(err, jetstream.ErrDrain):
-			reason = "jetstream_drain"
 		}
 		fmt.Fprintln(os.Stderr, "orders worker failed", reason)
+	}
+	if drainErr != nil {
+		fmt.Fprintln(os.Stderr, "orders worker failed", jetstream.ErrDrain)
+	}
+	if err != nil || drainErr != nil {
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, file string) (err error) {
+func run(ctx context.Context, file string) (err, drainErr error) {
 	defer local.StartWorkerTrace("orders-worker")()
 	var c config
 	if err := local.Load(file, &c); err != nil {
-		return errConfig
+		return errConfig, nil
 	}
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	pool, err := postgres.NewWorkerPool(startup, "orders", c.Postgres)
 	if err != nil {
-		return err
+		return err, nil
 	}
 	defer pool.Close()
 	if err := obligation.CheckAccess(startup, pool); err != nil {
-		return jobs.ErrAccess
+		return jobs.ErrAccess, nil
 	}
 	client, err := jetstream.Open(startup, c.JetStream)
 	if err != nil {
-		return err
+		return err, nil
 	}
 	defer func() {
 		drain, stop := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer stop()
-		err = errors.Join(err, client.Drain(drain))
+		drainErr = client.Drain(drain)
 	}()
 	worker := &relay.Worker{
 		Authorize: func(ctx context.Context, jobID int64, pub outbox.PublishEventV1) error {
@@ -96,7 +100,7 @@ func run(ctx context.Context, file string) (err error) {
 		fmt.Fprintln(os.Stderr, jobs.ErrDrainTimeout)
 		os.Exit(1)
 	}
-	return err
+	return err, nil
 }
 
 func barrier(ctx context.Context, name string) error {
