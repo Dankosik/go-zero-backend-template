@@ -234,6 +234,8 @@ class ComposableSelection(unittest.TestCase):
             "buf.gen.yaml", "buf.yaml", "internal/gen/ratesv1/rates.pb.go",
             "tests/adoption/testdata/messaging/api/events/orders/v1/order.proto",
             "tests/adoption/testdata/messaging/internal/gen/ordersv1/order.pb.go",
+            "tests/adoption/invitations/testdata/events/api/events/invitations/events/v1/invitation_created.proto",
+            "tests/adoption/invitations/testdata/events/internal/gen/events/invitations/v1/invitation_created.pb.go",
             "tests/adoption/invitations.api",
             "tests/adoption/invitations/internal/handler/routes.go",
             "tests/adoption/invitations/internal/types/types.go",
@@ -575,6 +577,10 @@ class MainGuardBisectAndDeepPlan(unittest.TestCase):
             ("services/standalone/internal/logic/doublelogic.go", True),
             ("dev/evidence.py", True),
             ("internal/platform/local/config.go", True),
+            ("internal/platform/identity/bearer.go", True),
+            ("internal/platform/jobs/enqueue/client.go", True),
+            ("internal/platform/event/event.go", True),
+            ("internal/platform/outbox/routes.go", True),
             ("internal/platform/peer/client.go", False),
             ("internal/platform/testkit/mtls/cert.go", False),
         ):
@@ -592,7 +598,7 @@ class MainGuardBisectAndDeepPlan(unittest.TestCase):
         self.assertTrue(pg_only["run_messaging"])
         self.assertTrue(pg_only["run_images_security"])
 
-        for path in ("tests/adoption/invitations/verify.sql", "tests/adoption/invitations/testdata/fixture/main.go",
+        for path in ("tests/adoption/invitations/verify.sql", "tests/adoption/invitations/cmd/api/main.go",
                      "internal/platform/endpoint/endpoint.go", "internal/platform/idempotency/key.go",
                      "tests/adoption/testdata/messaging/Dockerfile"):
             self.assertTrue(main_guard.classify_deep([path])["run_data"], path)

@@ -5,3 +5,4 @@ plugins:
     opt:
       - module=example.com/backend
       - Morders/events/v1/order_drafted.proto=example.com/backend/tests/adoption/testdata/messaging/internal/gen/events/orders/v1;orderseventsv1
+      - Minvitations/events/v1/invitation_created.proto=example.com/backend/tests/adoption/invitations/testdata/events/internal/gen/events/invitations/v1;invitationseventsv1

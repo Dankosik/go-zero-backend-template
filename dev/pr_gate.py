@@ -174,7 +174,9 @@ def classify_changes(entries):
         if not is_md and (
             check_tools
             or path.startswith(("api/", "internal/gen/", "tests/compatibility/",
-                                "tests/adoption/testdata/messaging/api/", "tests/adoption/testdata/messaging/internal/gen/"))
+                                "tests/adoption/testdata/messaging/api/", "tests/adoption/testdata/messaging/internal/gen/",
+                                "tests/adoption/invitations/testdata/events/api/",
+                                "tests/adoption/invitations/testdata/events/internal/gen/"))
             or re.fullmatch(r"tests/adoption/[^/]+\.api", path)
             or re.fullmatch(r"(?:services|tests/adoption)/[^/]+/internal/(?:handler/routes\.go|types/types\.go|server/.+\.go)", path)
             or re.fullmatch(r"services/[^/]+/cmd/[^/]+/[^/]+\.go", path)

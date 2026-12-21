@@ -303,6 +303,8 @@ def classify_deep(files):
         }:
             run_data = run_messaging = True
         if path.startswith(("internal/platform/redis/", "internal/platform/endpoint/",
+                            "internal/platform/identity/", "internal/platform/jobs/enqueue/",
+                            "internal/platform/event/", "internal/platform/outbox/",
                             "internal/platform/idempotency/", "tests/integration/",
                             "tests/adoption/invitations/", "tests/adoption/testdata/notes/")) or path in {
             "deploy/valkey.conf", "dev/policy/data-tests.txt", "tests/adoption/testdata/messaging/Dockerfile",

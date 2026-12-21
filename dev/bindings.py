@@ -24,7 +24,7 @@ HTTP = {
     Path("tests/adoption/invitations.api"): Path("tests/adoption/invitations"),
 }
 RATES = Path("api/proto/rates/v1/rates.proto")
-ROOTS = (Path("."), Path("tests/adoption/testdata/messaging"))
+ROOTS = (Path("."), Path("tests/adoption/testdata/messaging"), Path("tests/adoption/invitations/testdata/events"))
 
 
 def require(condition, reason):

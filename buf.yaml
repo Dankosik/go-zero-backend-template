@@ -4,6 +4,7 @@ modules:
   - path: api/events
   - path: tests/adoption/testdata/messaging/api/proto
   - path: tests/adoption/testdata/messaging/api/events
+  - path: tests/adoption/invitations/testdata/events/api/events
 lint:
   use:
     - STANDARD
