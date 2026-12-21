@@ -25,6 +25,7 @@ type rpcMetrics struct {
 	provider       metric.MeterProvider
 	serverCalls    metric.Int64Counter
 	serverDuration metric.Float64Histogram
+	opOutcomes     metric.Int64Counter
 	clientCalls    metric.Int64Counter
 	clientDuration metric.Float64Histogram
 }
@@ -39,12 +40,14 @@ func instruments() *rpcMetrics {
 	meter := mp.Meter(scopeName)
 	serverCalls, _ := meter.Int64Counter("rpc_server_calls_total")
 	serverDuration, _ := meter.Float64Histogram("rpc_server_duration_seconds", metric.WithExplicitBucketBoundaries(durationBuckets...))
+	opOutcomes, _ := meter.Int64Counter("idempotency_outcomes_total")
 	clientCalls, _ := meter.Int64Counter("rpc_client_calls_total")
 	clientDuration, _ := meter.Float64Histogram("rpc_client_duration_seconds", metric.WithExplicitBucketBoundaries(durationBuckets...))
 	next := &rpcMetrics{
 		provider:       mp,
 		serverCalls:    serverCalls,
 		serverDuration: serverDuration,
+		opOutcomes:     opOutcomes,
 		clientCalls:    clientCalls,
 		clientDuration: clientDuration,
 	}
@@ -157,7 +160,7 @@ func finishSpan(span trace.Span, code codes.Code, extra ...attribute.KeyValue) {
 	span.End()
 }
 
-func recordServerMetrics(ctx context.Context, svc, method string, code codes.Code, accessReason string, elapsed time.Duration) {
+func recordServerMetrics(ctx context.Context, svc, method string, code codes.Code, accessReason, opOutcome string, elapsed time.Duration) {
 	m := instruments()
 	base := []attribute.KeyValue{
 		attribute.String("rpc.service", svc),
@@ -170,6 +173,13 @@ func recordServerMetrics(ctx context.Context, svc, method string, code codes.Cod
 		callAttrs = append(callAttrs, attribute.String("access.reason", accessReason))
 	}
 	m.serverCalls.Add(ctx, 1, metric.WithAttributes(callAttrs...))
+	if opOutcome != "" {
+		m.opOutcomes.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("rpc.service", svc),
+			attribute.String("rpc.method", method),
+			attribute.String("op_outcome", opOutcome),
+		))
+	}
 }
 
 func recordClientMetrics(ctx context.Context, peerName, svc, method string, code codes.Code, outcome string, elapsed time.Duration) {

@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -96,9 +97,42 @@ func newServer(c local.Server, conf service.ServiceConf, register func(*grpc.Ser
 
 type accessKey struct{}
 
+type operationKey struct{}
+
 type accessReport struct {
 	kind   string
 	reason string
+}
+
+type operationReport struct {
+	mu      sync.Mutex
+	ref     string
+	outcome string
+}
+
+func (o *operationReport) update(ref, outcome string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if ref != "" {
+		if local.ValidOperationRef(ref) {
+			o.ref = ref
+		} else {
+			o.ref = ""
+		}
+	}
+	if outcome != "" {
+		if local.ValidOperationOutcome(outcome) {
+			o.outcome = outcome
+		} else {
+			o.outcome = ""
+		}
+	}
+}
+
+func (o *operationReport) snapshot() (string, string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.ref, o.outcome
 }
 
 func ObserveAccess(ctx context.Context, callerKind, reason string) {
@@ -109,6 +143,12 @@ func ObserveAccess(ctx context.Context, callerKind, reason string) {
 			return
 		}
 		report.Store(&accessReport{kind: kind, reason: normalized})
+	}
+}
+
+func ObserveOperation(ctx context.Context, ref, outcome string) {
+	if report, ok := ctx.Value(operationKey{}).(*operationReport); ok {
+		report.update(ref, outcome)
 	}
 }
 
@@ -126,6 +166,7 @@ func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}) grp
 			),
 		)
 		var access atomic.Pointer[accessReport]
+		var operation operationReport
 		defer func() {
 			if recover() != nil {
 				reply, err = nil, status.Error(codes.Internal, "internal error")
@@ -143,8 +184,19 @@ func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}) grp
 					attribute.String("access.reason", report.reason),
 				)
 			}
+			opRef, opOutcome := operation.snapshot()
+			if opRef != "" {
+				if local.OperationRef(ctx) == "" {
+					logger = logger.WithFields(logx.Field("op_ref", opRef))
+				}
+				extra = append(extra, attribute.String("operation.ref", opRef))
+			}
+			if opOutcome != "" {
+				logger = logger.WithFields(logx.Field("op_outcome", opOutcome))
+				extra = append(extra, attribute.String("operation.outcome", opOutcome))
+			}
 			finishSpan(span, code, extra...)
-			recordServerMetrics(ctx, svcName, methodName, code, accessReason, elapsed)
+			recordServerMetrics(ctx, svcName, methodName, code, accessReason, opOutcome, elapsed)
 			logger.Infow("rpc", logx.Field("method", info.FullMethod), logx.Field("code", code.String()))
 		}()
 
@@ -166,7 +218,9 @@ func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}) grp
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}
-		reply, err = handle(context.WithValue(ctx, accessKey{}, &access), req)
+		ctx = context.WithValue(ctx, accessKey{}, &access)
+		ctx = context.WithValue(ctx, operationKey{}, &operation)
+		reply, err = handle(ctx, req)
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}

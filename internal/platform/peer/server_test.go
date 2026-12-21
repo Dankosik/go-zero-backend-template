@@ -14,6 +14,8 @@ import (
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/baggage"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
@@ -195,5 +197,111 @@ func TestRPCTracingPropagatesOnlyTraceparentAndDropsPeerIP(t *testing.T) {
 				t.Errorf("unsafe span attribute %s=%s", k, v)
 			}
 		}
+	}
+}
+
+func TestObserveOperationRecordsSafeLogSpanAndMetric(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	prevTP := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	prevMP := otel.GetMeterProvider()
+	otel.SetMeterProvider(mp)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prevTP)
+		otel.SetMeterProvider(prevMP)
+		if err := tp.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+		if err := mp.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+
+	logs := logtest.NewCollector(t)
+	serve := unaryServer(1, time.Second, nil)
+	info := &grpc.UnaryServerInfo{FullMethod: "/invitations.v1.InvitationsService/CreateInvitation"}
+	const opRef = "0123456789abcdef"
+
+	if _, err := serve(t.Context(), nil, info, func(ctx context.Context, _ any) (any, error) {
+		ObserveAccess(ctx, "delegated", "allowed")
+		ObserveOperation(ctx, opRef, "")
+		ObserveOperation(ctx, "", "replayed")
+		return "ok", nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var event struct {
+		Content      string `json:"content"`
+		Method       string `json:"method"`
+		Code         string `json:"code"`
+		CallerKind   string `json:"caller_kind"`
+		AccessReason string `json:"access_reason"`
+		OpRef        string `json:"op_ref"`
+		OpOutcome    string `json:"op_outcome"`
+	}
+	if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
+		t.Fatalf("parse rpc log: %v (%s)", err, logs.String())
+	}
+	if event.Content != "rpc" || event.Method != info.FullMethod || event.Code != codes.OK.String() ||
+		event.CallerKind != "delegated" || event.AccessReason != "allowed" ||
+		event.OpRef != opRef || event.OpOutcome != "replayed" {
+		t.Fatalf("unexpected rpc operation event: %+v", event)
+	}
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans, want 1", len(spans))
+	}
+	attrs := map[string]string{}
+	for _, kv := range spans[0].Attributes() {
+		attrs[string(kv.Key)] = kv.Value.String()
+	}
+	if attrs["operation.ref"] != opRef || attrs["operation.outcome"] != "replayed" {
+		t.Fatalf("missing operation span attributes: %+v", attrs)
+	}
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	var foundOutcome int64
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != "idempotency_outcomes_total" {
+				continue
+			}
+			sum, ok := m.Data.(metricdata.Sum[int64])
+			if !ok {
+				continue
+			}
+			for _, dp := range sum.DataPoints {
+				svcAttr, _ := dp.Attributes.Value("rpc.service")
+				methodAttr, _ := dp.Attributes.Value("rpc.method")
+				outAttr, _ := dp.Attributes.Value("op_outcome")
+				if svcAttr.AsString() == "invitations.v1.InvitationsService" &&
+					methodAttr.AsString() == "CreateInvitation" &&
+					outAttr.AsString() == "replayed" {
+					foundOutcome += dp.Value
+				}
+			}
+		}
+	}
+	if foundOutcome != 1 {
+		t.Fatalf("idempotency_outcomes_total for RPC = %d, want 1", foundOutcome)
+	}
+
+	logs.Reset()
+	recorder.Reset()
+	if _, err := serve(t.Context(), nil, info, func(ctx context.Context, _ any) (any, error) {
+		ObserveOperation(ctx, opRef, "created")
+		ObserveOperation(ctx, "invalid-secret-key", "invalid-outcome")
+		return "ok", nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logs.String(), "op_ref") || strings.Contains(logs.String(), "op_outcome") ||
+		strings.Contains(logs.String(), "invalid-secret-key") || strings.Contains(logs.String(), "invalid-outcome") {
+		t.Fatalf("invalid operation fields leaked into rpc log: %s", logs.String())
 	}
 }

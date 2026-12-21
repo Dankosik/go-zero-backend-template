@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"context"
 	"errors"
 	"net/http"
 
@@ -95,28 +94,7 @@ func GetInvitationHandler(s *svc.ServiceContext) http.HandlerFunc {
 }
 
 func observeCreateError(w http.ResponseWriter, opRef string, err error) {
-	var outcome string
-	switch {
-	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		outcome = string(idempotency.OutcomeUnknown)
-	case errors.Is(err, idempotency.ErrMismatch):
-		outcome = string(idempotency.OutcomeMismatch)
-	case errors.Is(err, svc.ErrInProgress):
-		outcome = string(idempotency.OutcomeInProgress)
-	case errors.Is(err, svc.ErrReplayDenied), errors.Is(err, svc.ErrForbidden):
-		outcome = string(idempotency.OutcomeDenied)
-	case errors.Is(err, postgres.ErrCommitAborted):
-		outcome = string(idempotency.OutcomeAborted)
-	case errors.Is(err, svc.ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):
-		outcome = "timeout"
-	case errors.Is(err, svc.ErrDependencyUnavailable):
-		outcome = "unavailable"
-	case errors.Is(err, context.Canceled):
-		outcome = "canceled"
-	default:
-		outcome = "failed"
-	}
-	web.ObserveOperation(w, opRef, outcome)
+	web.ObserveOperation(w, opRef, svc.OperationOutcome(err))
 }
 
 func problem(w http.ResponseWriter, err error) {
