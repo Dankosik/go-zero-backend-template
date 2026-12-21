@@ -22,6 +22,20 @@ def require(ok, message):
         raise SystemExit(message)
 
 
+def unique(pairs):
+    result = dict(pairs)
+    if len(pairs) != len(result):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+def valid_peers(target, targets):
+    peers = target["peers"]
+    return (isinstance(peers, list) and (not peers or target["kind"] == "api")
+            and all(isinstance(p, str) and p in targets and targets[p]["kind"] == "rpc" for p in peers)
+            and peers == sorted(set(peers)))
+
+
 def write(path, data):
     with path.open("x") as f:
         json.dump(data, f, sort_keys=True, indent=2)

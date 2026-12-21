@@ -177,6 +177,20 @@ class ComposableSelection(unittest.TestCase):
             plan = pr_gate.classify_changes([change, rates])
             self.assertEqual(pr_gate.select_runtime_images(targets, plan["docker_targets"]), set(targets))
 
+    def test_either_provider_selects_the_consumer_and_the_other_provider(self):
+        targets = {
+            "quotes/quotes": dict(peers=["catalog/catalog", "rates/rates"]),
+            "catalog/catalog": dict(),
+            "rates/rates": dict(),
+            "standalone/standalone": dict(),
+        }
+        group = {"catalog/catalog", "quotes/quotes", "rates/rates"}
+        for owner in ("catalog", "rates", "quotes", "standalone"):
+            with self.subTest(owner=owner):
+                plan = pr_gate.classify_changes([("M", f"services/{owner}/etc/{owner}.yaml")])
+                selected = pr_gate.select_runtime_images(targets, plan["docker_targets"])
+                self.assertEqual(selected, {"standalone/standalone"} if owner == "standalone" else group)
+
     def test_shared_database_selection_includes_roles_and_peers(self):
         targets = {
             "orders/orders": dict(postgres=True, peers=["catalog/catalog"]),
