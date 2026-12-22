@@ -1,0 +1,18 @@
+{
+  "durable_name": "MAIL_INVITATION_CREATED",
+  "filter_subject": "invitations.created.v1",
+  "deliver_policy": "all",
+  "replay_policy": "instant",
+  "ack_policy": "explicit",
+  "ack_wait": 3000000000,
+  "backoff": [
+    3000000000,
+    3000000000
+  ],
+  "max_deliver": 3,
+  "max_ack_pending": 2,
+  "max_waiting": 4,
+  "max_batch": 1,
+  "max_bytes": 131072,
+  "max_expires": 5000000000
+}

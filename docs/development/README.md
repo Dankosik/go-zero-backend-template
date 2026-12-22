@@ -63,12 +63,13 @@ Continue with [the selected extension](#use-the-selected-extension).
 
 #### Record an event for another service
 
-Take just the [producer side](../../examples/invitations/events/) to record an immutable publication and a River job. The API can commit while JetStream is offline. Deploy a relay and a consuming service separately. See [Outbox](../../internal/platform/outbox/README.md) and [Inbox](../../internal/platform/inbox/README.md) for the corresponding worker and acknowledgement contracts.
+Take just the [producer side](../../examples/invitations/events/) to record an immutable publication and a River job. The API can commit while JetStream is offline. Deploy a relay (`events/cmd/worker`) and a consuming service separately — for example the [event-driven mail service](../../examples/invitations/events/mail/README.md) with [`rpc/mailserver`](../../examples/invitations/rpc/mailserver/server.go) (verified in [`TestInvitationEventMailAdoption`](../../tests/adoption/event_mail_adoption_test.go)). See [Outbox](../../internal/platform/outbox/README.md) and [Inbox](../../internal/platform/inbox/README.md) for the corresponding worker and acknowledgement contracts.
 
 ```bash
 role=$svc/events
-mkdir -p "$dst/events" "$product/$p"/{outbox,jobs}
-cp -R "$role"/{cmd,api,contract,producer,migrations,verify.sql,buf.gen.yaml} "$dst/events/"
+mkdir -p "$dst/events/cmd" "$product/$p"/{outbox,jobs}
+cp -R "$role/cmd"/{api,migrate} "$dst/events/cmd/"
+cp -R "$role"/{api,contract,producer,migrations,verify.sql,buf.gen.yaml} "$dst/events/"
 cp -R "$p/event" "$product/$p/"
 cp -R "$p/outbox/record" "$product/$p/outbox/"
 cp -R "$p/jobs"/{enqueue,migrate} "$product/$p/jobs/"

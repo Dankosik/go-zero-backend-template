@@ -29,3 +29,4 @@ AND EXISTS (SELECT FROM pg_catalog.pg_constraint
 AND EXISTS (SELECT FROM pg_catalog.pg_constraint
             WHERE conrelid='app.mail_deliveries'::regclass AND contype='u'
               AND convalidated AND NOT condeferrable AND pg_get_constraintdef(oid)='UNIQUE (delivery_key)')
+AND to_regclass('app.outbox_publication') IS NULL

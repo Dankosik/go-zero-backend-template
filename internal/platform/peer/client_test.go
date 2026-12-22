@@ -24,7 +24,7 @@ import (
 func TestClientReservesTimeForCaller(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		logs := logtest.NewCollector(t)
-		call := callBudget("rates", 400*time.Millisecond)
+		call := callBudget("rates", 400*time.Millisecond, true)
 		for _, tc := range []struct{ parent, want time.Duration }{
 			{time.Second, 400 * time.Millisecond},
 			{425 * time.Millisecond, 375 * time.Millisecond},
@@ -83,7 +83,7 @@ func TestClientReservesTimeForCaller(t *testing.T) {
 func TestClientReservedStage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		logtest.Discard(t)
-		call := callBudget("catalog", time.Second)
+		call := callBudget("catalog", time.Second, true)
 		check := func(ctx context.Context, want time.Duration) {
 			t.Helper()
 			var got time.Duration

@@ -146,18 +146,9 @@ func (s *Server) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 			return nil, status.Error(codes.PermissionDenied, "forbidden")
 		}
 		md, _ := metadata.FromIncomingContext(ctx)
-		for key := range md {
-			switch key {
-			case ":authority", "content-type", "user-agent", "grpc-accept-encoding", "traceparent", "tracestate":
-			case "authorization":
-				if grant != RequiresUser {
-					peer.ObserveAccess(ctx, "service", "delegation_denied")
-					return nil, status.Error(codes.Unauthenticated, "unauthorized")
-				}
-			default:
-				peer.ObserveAccess(ctx, "service", "delegation_denied")
-				return nil, status.Error(codes.Unauthenticated, "unauthorized")
-			}
+		if !peer.AllowedMetadata(md, grant == RequiresUser) {
+			peer.ObserveAccess(ctx, "service", "delegation_denied")
+			return nil, status.Error(codes.Unauthenticated, "unauthorized")
 		}
 		if grant == ServiceOnly {
 			peer.ObserveAccess(ctx, "service", "allowed")

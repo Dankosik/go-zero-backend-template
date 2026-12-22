@@ -46,14 +46,22 @@ func TestBinaryProfile(t *testing.T) {
 	if got, err := b.Parse(legacy); err != nil || got != id || legacy.Traceparent() != legacy.Header["Traceparent"][0] {
 		t.Fatalf("historical headers %+v, error %v", got, err)
 	}
+	wantAt := at.UTC().Truncate(time.Microsecond)
 	legacy.Header["ce-time"] = []string{`"2026-12-20T23:02:03.123456Z"`}
 	if got, err := b.Parse(legacy); err != nil || got == id || got.TimeRaw != legacy.Header["ce-time"][0] {
 		t.Fatalf("raw occurrence lost %+v, error %v", got, err)
+	} else if parsedAt, err := got.OccurredAt(); err != nil || !parsedAt.Equal(wantAt) {
+		t.Fatalf("quoted OccurredAt = (%v, %v), want %v", parsedAt, err, wantAt)
 	}
 	delete(legacy.Header, "ce-time")
 	legacy.Header["Ce-Time"] = []string{"%32026-12-20T23:02:03.123456Z"}
 	if got, err := b.Parse(legacy); err != nil || got.TimeRaw != legacy.Header["Ce-Time"][0] {
 		t.Fatalf("escaped raw occurrence lost %+v, error %v", got, err)
+	} else if parsedAt, err := got.OccurredAt(); err != nil || !parsedAt.Equal(wantAt) {
+		t.Fatalf("escaped OccurredAt = (%v, %v), want %v", parsedAt, err, wantAt)
+	}
+	if _, err := (event.Identity{TimeRaw: `"not-a-time"`}).OccurredAt(); !errors.Is(err, event.ErrInvalid) {
+		t.Fatalf("invalid OccurredAt returned %v, want ErrInvalid", err)
 	}
 	legacy.Header["ce-time"] = []string{id.TimeRaw}
 	if _, err := b.Parse(legacy); !errors.Is(err, event.ErrInvalid) {

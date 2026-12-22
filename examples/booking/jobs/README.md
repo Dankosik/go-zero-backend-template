@@ -6,7 +6,7 @@ Unlike [Invitations](../../invitations/jobs/README.md), Booking applies its own 
 
 * **Recipient:** the reserving employee's email from `app.booking_contacts`, never supplied in the `POST /v1/reservations` body.
 * **Window:** 1 hour (`SendWindow = time.Hour`) instead of 24 hours.
-* **Recheck before send:** [worker.go](worker/worker.go) reads `app.booking_mail_source` (`LEFT JOIN` on `app.booking_contacts` and `app.office_staff` with `FOR SHARE OF r`) and distinguishes three states:
+* **Recheck before send:** [worker.go](worker/worker.go) reads `app.booking_mail_source` (`LEFT JOIN` on `app.booking_contacts` and `app.office_staff`) outside any SQL transaction and distinguishes three states:
   * Deleted reservation (`pgx.ErrNoRows`) → `cancelled` with `reservation_inactive`.
   * Revoked room access or removed staff membership (`still_eligible = false`) → `cancelled` with `room_access_revoked`.
   * Active booking and valid room access with a missing `app.booking_contacts` row (`email IS NULL`) → `retryable` with `mail_recipient_missing` until `send_by`, so restoring the contact row before the deadline sends the confirmation under the exact same logical `delivery_id` (and missing contacts past `send_by` cancel as `expired`).

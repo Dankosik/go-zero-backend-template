@@ -201,7 +201,7 @@ func TestRPCTracingPropagatesOnlyTraceparentAndDropsPeerIP(t *testing.T) {
 	if _, err := serve(incoming, nil, info, func(ctx context.Context, _ any) (any, error) {
 		gotBaggage = baggage.FromContext(ctx).String()
 		ObserveAccess(ctx, "service", "allowed")
-		call := callBudget("catalog", 500*time.Millisecond)
+		call := callBudget("catalog", 500*time.Millisecond, true)
 		return nil, call(ctx, "/catalog.v1.CatalogService/GetOffer", nil, nil, nil, func(outCtx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
 			md, _ := metadata.FromOutgoingContext(outCtx)
 			if vals := md.Get("traceparent"); len(vals) == 1 {

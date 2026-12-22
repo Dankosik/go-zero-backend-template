@@ -1,0 +1,16 @@
+Postgres:
+  Address: postgres.test:5432
+  Database: mail
+  User: mail_worker
+  PasswordFile: /config/password
+  CAFile: /config/ca.crt
+  MaxConns: 4
+JetStream:
+  URL: tls://broker.test:4222
+  CAFile: /config/broker_ca.crt
+  CertFile: /config/mail_sub.crt
+  KeyFile: /config/mail_sub.key
+  InboxPrefix: _INBOX.mail_sub
+LogicalConsumer: mail.invitation_created
+Durable: MAIL_INVITATION_CREATED
+Generation: g1
