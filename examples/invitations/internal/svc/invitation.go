@@ -5,12 +5,12 @@ import (
 	"errors"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/runtime"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const accountSQL = `SELECT account_id FROM app.invitation_accounts WHERE issuer=$1 AND subject=$2`

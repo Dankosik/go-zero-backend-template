@@ -5,7 +5,6 @@ import (
 	"errors"
 	"time"
 
-	"example.com/backend/internal/platform/runtime/correlation"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/riverqueue/river"
@@ -17,6 +16,7 @@ import (
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 var errConfiguration = errors.New("publication_worker_incomplete")

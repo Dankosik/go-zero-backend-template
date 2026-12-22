@@ -86,8 +86,10 @@ func TestProjectionRepairAfterRestart(t *testing.T) {
 	producer := connect(t, server.Config(broker.Publisher))
 	stream, err := connect(t, server.Config(broker.Recovery)).JS.Stream(ctx, "ORDERS")
 	check(t, err)
-	s := subscriber{cluster.Config("projection_worker"), server.Config(broker.ProjectionSubscriber),
-		stream.CachedInfo().Created.UTC().Format(time.RFC3339Nano)}
+	s := subscriber{
+		cluster.Config("projection_worker"), server.Config(broker.ProjectionSubscriber),
+		stream.CachedInfo().Created.UTC().Format(time.RFC3339Nano),
+	}
 	progress, err := connect(t, s.Broker).JS.Consumer(ctx, "ORDERS", "PROJECTION_ORDERS")
 	check(t, err)
 	waitACK := func(seq uint64) {

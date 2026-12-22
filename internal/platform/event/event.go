@@ -11,8 +11,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"example.com/backend/internal/platform/runtime/correlation"
 	"github.com/google/uuid"
+
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 var (
@@ -27,9 +28,9 @@ const (
 )
 
 type Message struct {
-	Subject string
-	Header  map[string][]string
-	Data    []byte
+	Subject string              `json:"Subject"`
+	Header  map[string][]string `json:"Header"`
+	Data    []byte              `json:"Data"`
 }
 
 type Binding struct {

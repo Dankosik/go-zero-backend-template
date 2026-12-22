@@ -46,7 +46,7 @@ func authorized(cfg Config) (Approval, error) {
 		return Approval{}, repair.ErrIneligible
 	}
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
 		_ = f.Close()
 		return Approval{}, repair.ErrIneligible
 	}

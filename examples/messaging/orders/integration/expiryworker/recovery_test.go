@@ -14,14 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/examples/messaging/orders/internal/expiry"
-	"example.com/backend/examples/messaging/orders/internal/expiryworker"
-	"example.com/backend/examples/messaging/orders/internal/repository"
-	"example.com/backend/internal/platform/jobs"
-	"example.com/backend/internal/platform/jobs/enqueue"
-	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/tests/fixtures/pgtest"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -32,6 +24,15 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+
+	"example.com/backend/examples/messaging/orders/internal/expiry"
+	"example.com/backend/examples/messaging/orders/internal/expiryworker"
+	"example.com/backend/examples/messaging/orders/internal/repository"
+	"example.com/backend/internal/platform/jobs"
+	"example.com/backend/internal/platform/jobs/enqueue"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/tests/fixtures/pgtest"
 )
 
 func check(t *testing.T, err error) {

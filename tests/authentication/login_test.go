@@ -13,13 +13,13 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/identity/browser"
-	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/web"
-
 	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
+
+	"example.com/backend/internal/platform/identity/browser"
+	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/web"
 )
 
 func testCallbackBindsOneAttemptToOneBrowser(t *testing.T) {
@@ -255,7 +255,7 @@ func testBrowserWriteRequiresUnambiguousCredentialsOriginAndSessionCSRF(t *testi
 	expect(t, peer, post(confirm, c, "", body), 403)
 	expect(t, peer, post(confirm, c, otherToken, body), 403)
 	r = post(confirm, c, token, body)
-	r.Header.Add("X-CSRF-Token", token)
+	r.Header.Add("X-Csrf-Token", token)
 	expect(t, peer, r, 403)
 	for _, invalid := range []string{`{"value":5,"accountId":"spoof"}`, `{"value":null}`, `{}`} {
 		expect(t, peer, post(confirm, c, token, invalid), 400)
@@ -313,7 +313,7 @@ func testBrowser503ClosesUnreadRequestBodyOverTCP(t *testing.T) {
 	req.Header.Set("Origin", origin)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-CSRF-Token", token)
+	req.Header.Set("X-Csrf-Token", token)
 	req.AddCookie(c)
 	resp, err := client.Do(req)
 	if err != nil {
@@ -332,7 +332,7 @@ func testBrowser503ClosesUnreadRequestBodyOverTCP(t *testing.T) {
 		t.Fatalf("unexpected 503 problem body %q", string(body))
 	}
 
-	getReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+session, nil)
+	getReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+session, http.NoBody)
 	if err != nil {
 		t.Fatal(err)
 	}

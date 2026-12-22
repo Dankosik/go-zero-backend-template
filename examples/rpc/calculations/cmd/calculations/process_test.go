@@ -20,13 +20,13 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/examples/rpc/gen/catalogv1"
-	"example.com/backend/examples/rpc/gen/ratesv1"
-
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/examples/rpc/gen/catalogv1"
+	"example.com/backend/examples/rpc/gen/ratesv1"
 )
 
 const (
@@ -160,7 +160,7 @@ Peers:
     Target: %s
     TimeoutMillis: 1850
 `, addr, ratesAddr, catalogAddr)
-	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+	if err := os.WriteFile(file, []byte(data), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
@@ -207,7 +207,7 @@ func ready(t *testing.T, base string, status int) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	get := func(path string) response {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, http.NoBody)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -6,8 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"example.com/backend/internal/platform/runtime"
 	"github.com/zeromicro/go-zero/core/logx"
+
+	"example.com/backend/internal/platform/runtime"
 )
 
 func TestSafeLogWriterFiltersUnknownFieldsAndRawErrors(t *testing.T) {

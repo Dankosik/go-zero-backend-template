@@ -4,9 +4,10 @@ import (
 	"context"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"example.com/backend/internal/platform/jobs/enqueue"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
-	"github.com/jackc/pgx/v5"
 )
 
 const (

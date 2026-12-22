@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 
-	"example.com/backend/examples/rpc/gen/ratesv1"
-	"example.com/backend/examples/rpc/quotes/internal/logic"
-
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/examples/rpc/gen/ratesv1"
+	"example.com/backend/examples/rpc/quotes/internal/logic"
 )
 
 type Rates struct {

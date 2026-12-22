@@ -16,22 +16,26 @@ generate surface="":
     python3 -IB dev/generate.py generate ${1:+"$1"}
 
 fmt:
-    golangci-lint fmt
+    golangci-lint fmt ./... ./tests/fixtures/probe/testdata/standalone ./tests/integration/testdata/probe
+    ruff format dev tests
 
 lint-docs:
     GITLEAKS_CONFIG_TOML=extend.useDefault=true gitleaks dir --redact --ignore-gitleaks-allow --gitleaks-ignore-path /dev/null .
-    git ls-files -z '*.md' | xargs -0 lychee --offline --include-fragments --no-progress --
+    git ls-files --cached --others --exclude-standard -z '*.md' | xargs -0 lychee --offline --include-fragments --no-progress --
+    rumdl check .
+    typos
 
 lint-static: lint-docs
     just --fmt --unstable --check
     actionlint
     zizmor --offline --persona=pedantic .github/workflows
-    git ls-files -z '*.sh' | xargs -0 shellcheck --
+    git ls-files --cached --others --exclude-standard -z '*.sh' | xargs -0 shellcheck --
     ruff check dev tests
+    ruff format --check dev tests
     hadolint build/Dockerfile
+    go run ./dev/checkconfigs
     buf lint
     buf format -d --exit-code
-    @files=$(gofmt -s -l .); if [[ -n "$files" ]]; then printf 'Run just fmt to format\n%s\n' "$files" >&2; exit 1; fi
     go mod tidy -diff
     go mod verify
     go -C dev/tools mod tidy -diff
@@ -39,6 +43,8 @@ lint-static: lint-docs
 
 lint-go:
     golangci-lint config verify
+    @diff=$(golangci-lint fmt --diff ./... ./tests/fixtures/probe/testdata/standalone ./tests/integration/testdata/probe); if [[ -n "$diff" ]]; then printf 'Run just fmt to format\n%s\n' "$diff" >&2; exit 1; fi
+    go vet -tags=integration,keycloak ./... ./tests/fixtures/probe/testdata/standalone ./tests/integration/testdata/probe
     golangci-lint run --allow-parallel-runners --timeout=6m --build-tags=integration,keycloak ./... ./tests/fixtures/probe/testdata/standalone ./tests/integration/testdata/probe
 
 lint: lint-static lint-go

@@ -53,7 +53,7 @@ func Run(ctx context.Context, pool *pgxpool.Pool, publish func(context.Context, 
 	cancel()
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil
+			return nil //nolint:nilerr // clean exit when parent context cancels startup
 		}
 		return jobs.ErrAccess
 	}

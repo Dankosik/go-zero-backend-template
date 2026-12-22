@@ -57,7 +57,7 @@ func (a Approval) Validate() error {
 	if !validUUID(a.ID) || !validUUID(a.PaymentID) {
 		return ErrDenied
 	}
-	if !cleanBounded(a.Actor, 1, 128) || !cleanBounded(a.Reason, 1, 512) {
+	if !cleanBounded(a.Actor, 128) || !cleanBounded(a.Reason, 512) {
 		return ErrDenied
 	}
 	if !cleanOptional(a.DependentOutcome, 512) || !cleanOptional(a.EvidenceRef, 256) {
@@ -96,7 +96,7 @@ func (a Approval) Validate() error {
 			a.ExpectedStatus != "dispatching" && a.ExpectedStatus != "reconciling" &&
 			a.ExpectedStatus != "needs_reconciliation" && a.ExpectedStatus != "succeeded") ||
 			a.ExpectedDispatchCount < 1 || !nonRunningJobState(a.ExpectedJobState) ||
-			!cleanBounded(a.ProviderName, 1, 64) || !cleanBounded(a.ProviderChargeID, 1, 256) ||
+			!cleanBounded(a.ProviderName, 64) || !cleanBounded(a.ProviderChargeID, 256) ||
 			(!a.RequireProviderCheck && strings.TrimSpace(a.EvidenceRef) == "") ||
 			a.DeclineCode != "" || a.RiskAcknowledged || a.Budget != 0 {
 			return ErrDenied
@@ -108,23 +108,23 @@ func (a Approval) Validate() error {
 			a.ExpectedStatus != "dispatching" && a.ExpectedStatus != "reconciling" &&
 			a.ExpectedStatus != "needs_reconciliation" && a.ExpectedStatus != "declined") ||
 			!nonRunningJobState(a.ExpectedJobState) ||
-			!cleanBounded(a.DeclineCode, 1, 64) || a.Budget != 0 {
+			!cleanBounded(a.DeclineCode, 64) || a.Budget != 0 {
 			return ErrDenied
 		}
 		if a.RequireProviderCheck {
 			if (a.ExpectedStatus == "pending" || a.ExpectedStatus == "retryable") ||
-				!cleanBounded(a.ProviderName, 1, 64) || !cleanBounded(a.ProviderChargeID, 1, 256) {
+				!cleanBounded(a.ProviderName, 64) || !cleanBounded(a.ProviderChargeID, 256) {
 				return ErrDenied
 			}
 		} else {
 			if strings.TrimSpace(a.EvidenceRef) == "" {
 				return ErrDenied
 			}
-			if a.ProviderName != "" && !cleanBounded(a.ProviderName, 1, 64) {
+			if a.ProviderName != "" && !cleanBounded(a.ProviderName, 64) {
 				return ErrDenied
 			}
 			if a.ProviderChargeID != "" {
-				if !cleanBounded(a.ProviderChargeID, 1, 256) || a.ProviderName == "" {
+				if !cleanBounded(a.ProviderChargeID, 256) || a.ProviderName == "" {
 					return ErrDenied
 				}
 			}
@@ -158,9 +158,9 @@ func validUUID(s string) bool {
 	return err == nil && id != uuid.Nil && id.String() == s
 }
 
-func cleanBounded(s string, minLen, maxLen int) bool {
+func cleanBounded(s string, maxLen int) bool {
 	trimmed := strings.TrimSpace(s)
-	if len(trimmed) < minLen || len(s) > maxLen || trimmed != s {
+	if trimmed == "" || len(s) > maxLen || trimmed != s {
 		return false
 	}
 	return utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0

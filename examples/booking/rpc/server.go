@@ -4,15 +4,6 @@ import (
 	"context"
 	"errors"
 
-	"example.com/backend/examples/booking/internal/svc"
-	"example.com/backend/examples/booking/rpc/gen/bookingv1"
-	"example.com/backend/internal/platform/delegation"
-	"example.com/backend/internal/platform/idempotency"
-	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/peer"
-	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
-
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -21,6 +12,15 @@ import (
 	"google.golang.org/grpc/codes"
 	health "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/examples/booking/internal/svc"
+	"example.com/backend/examples/booking/rpc/gen/bookingv1"
+	"example.com/backend/internal/platform/delegation"
+	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
 )
 
 type Delivery = svc.Delivery
@@ -96,10 +96,10 @@ func readinessInterceptor(trust *identity.Trust, pool *pgxpool.Pool, accessSQL s
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
 		if info.FullMethod == health.Health_Check_FullMethodName {
 			if trust != nil && trust.Ready(ctx) != nil {
-				return &health.HealthCheckResponse{Status: health.HealthCheckResponse_NOT_SERVING}, nil
+				return &health.HealthCheckResponse{Status: health.HealthCheckResponse_NOT_SERVING}, nil //nolint:nilerr // gRPC health check reports NOT_SERVING without transport error
 			}
 			if svc.CheckReservationAccess(ctx, pool, accessSQL) != nil {
-				return &health.HealthCheckResponse{Status: health.HealthCheckResponse_NOT_SERVING}, nil
+				return &health.HealthCheckResponse{Status: health.HealthCheckResponse_NOT_SERVING}, nil //nolint:nilerr // gRPC health check reports NOT_SERVING without transport error
 			}
 		}
 		return handle(ctx, req)

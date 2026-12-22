@@ -12,9 +12,9 @@ import (
 	"strings"
 	"testing"
 
-	"example.com/backend/internal/platform/web"
-
 	"github.com/zeromicro/go-zero/rest/httpx"
+
+	"example.com/backend/internal/platform/web"
 )
 
 func checkProblem(t *testing.T, w *httptest.ResponseRecorder, status int, code string) {
@@ -34,7 +34,7 @@ func checkProblem(t *testing.T, w *httptest.ResponseRecorder, status int, code s
 
 type statusError int
 
-func (e statusError) Error() string   { return "private-marker" }
+func (statusError) Error() string     { return "private-marker" }
 func (e statusError) HTTPStatus() int { return int(e) }
 
 func TestProblem(t *testing.T) {
@@ -133,7 +133,7 @@ func TestBodylessRequestUsesLocalValidatorOnce(t *testing.T) {
 	var calls globalValidator
 	httpx.SetValidator(&calls)
 	defer httpx.SetValidator(nil)
-	req := httptest.NewRequest(http.MethodGet, "/?units=2", nil)
+	req := httptest.NewRequest(http.MethodGet, "/?units=2", http.NoBody)
 	w := httptest.NewRecorder()
 	var q query
 	if !web.Bind[query]()(w, req, 256, &q) || q.Units != 2 || q.Checks != 1 || calls != 0 {
@@ -210,7 +210,8 @@ func TestDecodeCountsActualBytesIncludingWhitespace(t *testing.T) {
 
 func TestDecodeRejectsUnsupportedRepresentation(t *testing.T) {
 	for _, h := range []http.Header{
-		{}, {"Content-Type": {"text/plain"}},
+		{},
+		{"Content-Type": {"text/plain"}},
 		{"Content-Type": {"application/json; charset=iso-8859-1"}},
 		{"Content-Type": {"application/json; charset*=bad"}},
 		{"Content-Type": {"application/json; charset*0=utf-; charset*1=8"}},

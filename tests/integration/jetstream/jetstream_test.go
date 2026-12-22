@@ -6,9 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -222,7 +222,7 @@ func TestStreamCapacity(t *testing.T) {
 		t.Fatalf("effective stream limits: %+v", cfg)
 	}
 	for i := int64(1); i <= cfg.MaxMsgs; i++ {
-		ack, err := pub.Publish(ctx, stream, message(fmt.Sprint(i)))
+		ack, err := pub.Publish(ctx, stream, message(strconv.FormatInt(i, 10)))
 		if err != nil || ack.Sequence != uint64(i) {
 			t.Fatal("fill", i, err)
 		}
@@ -340,7 +340,7 @@ func TestDrain(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		msg := message(fmt.Sprint(force))
+		msg := message(strconv.FormatBool(force))
 		msg.Reply = inbox
 		if err := pub.Conn.PublishMsg(msg); err != nil {
 			t.Fatal(err)

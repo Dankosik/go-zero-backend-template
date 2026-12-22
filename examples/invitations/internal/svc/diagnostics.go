@@ -5,10 +5,10 @@ import (
 	"errors"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
-
-	"github.com/jackc/pgx/v5"
 )
 
 var errQuery = errors.New("invitation query failed")

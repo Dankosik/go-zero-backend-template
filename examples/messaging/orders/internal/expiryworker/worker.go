@@ -6,14 +6,15 @@ import (
 	"errors"
 	"time"
 
-	"example.com/backend/examples/messaging/orders/internal/expiry"
-	"example.com/backend/internal/platform/event"
-	"example.com/backend/internal/platform/postgres"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"github.com/riverqueue/river/rivertype"
+
+	"example.com/backend/examples/messaging/orders/internal/expiry"
+	"example.com/backend/internal/platform/event"
+	"example.com/backend/internal/platform/postgres"
 )
 
 type Worker struct {

@@ -9,15 +9,15 @@ import (
 	"os"
 	"time"
 
-	"example.com/backend/examples/rpc/catalog"
-	"example.com/backend/examples/rpc/gen/catalogv1"
-	"example.com/backend/internal/platform/peer"
-	"example.com/backend/internal/platform/runtime"
-
 	"github.com/zeromicro/go-zero/core/conf"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/examples/rpc/catalog"
+	"example.com/backend/examples/rpc/gen/catalogv1"
+	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/runtime"
 )
 
 type counted struct {
@@ -68,7 +68,7 @@ func run(file string) error {
 	}
 	server := counted{AmountMinor: 100, hold: os.Getenv("CATALOG_HOLD")}
 	if path := os.Getenv("CATALOG_CALLS"); path != "" {
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 		if err != nil {
 			return err
 		}

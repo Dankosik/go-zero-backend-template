@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"example.com/backend/examples/messaging/internal/drafted"
 	v1 "example.com/backend/examples/messaging/internal/gen/events/orders/v1"
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/tests/fixtures/retained"
-
-	"google.golang.org/protobuf/proto"
 )
 
 func snapshot() *v1.OrderDrafted {

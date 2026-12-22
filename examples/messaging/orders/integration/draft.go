@@ -5,6 +5,8 @@ package rehearsal
 import (
 	"context"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"example.com/backend/examples/messaging/orders/internal/expiry"
 	"example.com/backend/examples/messaging/orders/internal/expiryworker"
 	"example.com/backend/examples/messaging/orders/internal/obligation"
@@ -12,14 +14,14 @@ import (
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/outbox/record"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-type Store = repository.Store
-type Request = repository.Request
-type Intent = repository.Intent
-type DraftExpiryCheck = expiry.DraftExpiryCheck
+type (
+	Store            = repository.Store
+	Request          = repository.Request
+	Intent           = repository.Intent
+	DraftExpiryCheck = expiry.DraftExpiryCheck
+)
 
 func Save(ctx context.Context, pool *pgxpool.Pool, key string) error {
 	client, err := enqueue.NewInserter()

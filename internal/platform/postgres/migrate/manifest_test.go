@@ -22,13 +22,13 @@ func TestExtensionSources(t *testing.T) {
 	o := Options{Dir: filepath.Join(dir, "migrations"), Extension: filepath.Join(dir, "jobs")}
 	extra := filepath.Join(o.Extension, "migrations")
 	for _, path := range []string{o.Dir, extra} {
-		if err := os.MkdirAll(path, 0700); err != nil {
+		if err := os.MkdirAll(path, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	write := func(path, name string) {
 		t.Helper()
-		if err := os.WriteFile(filepath.Join(path, name), []byte("-- +goose Up\nSELECT 1;\n"), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(path, name), []byte("-- +goose Up\nSELECT 1;\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -47,12 +47,14 @@ func TestExtensionSources(t *testing.T) {
 
 func TestExtensionRelease(t *testing.T) {
 	dir := t.TempDir()
-	o := Options{Owner: "example", Dir: filepath.Join(dir, "migrations"),
-		VerifyFile: filepath.Join(dir, "verify.sql"), Extension: t.TempDir()}
+	o := Options{
+		Owner: "example", Dir: filepath.Join(dir, "migrations"),
+		VerifyFile: filepath.Join(dir, "verify.sql"), Extension: t.TempDir(),
+	}
 	extra := filepath.Join(o.Extension, "verify.sql")
 	write := func(path string, data []byte) {
 		t.Helper()
-		if err := os.WriteFile(path, data, 0600); err != nil {
+		if err := os.WriteFile(path, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -63,8 +65,10 @@ func TestExtensionRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := manifest{Owner: o.Owner, Target: "example/migrate", Revision: strings.Repeat("a", 40),
-		Image: digest([]byte("image")), Binary: binary, Check: digest(baseSQL), ExtensionCheck: digest(extraSQL)}
+	m := manifest{
+		Owner: o.Owner, Target: "example/migrate", Revision: strings.Repeat("a", 40),
+		Image: digest([]byte("image")), Binary: binary, Check: digest(baseSQL), ExtensionCheck: digest(extraSQL),
+	}
 	data, err := json.Marshal(m)
 	if err != nil {
 		t.Fatal(err)
@@ -87,13 +91,13 @@ func TestLocalVerification(t *testing.T) {
 		t.Fatal("missing verification accepted")
 	}
 	const query = "SELECT true;"
-	if err := os.WriteFile(o.VerifyFile, []byte(query), 0600); err != nil {
+	if err := os.WriteFile(o.VerifyFile, []byte(query), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if release, check, err := o.admit(Profile{}, nil); err != nil || release != "local" || len(check) != 1 || check[0] != query {
 		t.Fatalf("local verification lost: %q, %q, %v", release, check, err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), []byte("{}"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := o.admit(Profile{}, nil); !errors.Is(err, ErrBundle) {

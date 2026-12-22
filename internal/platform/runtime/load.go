@@ -44,7 +44,7 @@ func ReadYAML(file string, config any) ([]byte, error) {
 	if info, err := os.Stat(file); err != nil || !info.Mode().IsRegular() {
 		return nil, errors.New("expected a regular configuration file")
 	}
-	data, err := os.ReadFile(file)
+	data, err := os.ReadFile(file) //nolint:gosec // G304: operator-configured YAML file path
 	if err != nil {
 		return nil, err
 	}

@@ -5,11 +5,11 @@ import (
 	"errors"
 	"time"
 
-	"example.com/backend/internal/platform/event"
-	"example.com/backend/internal/platform/inbox/consume"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/backend/internal/platform/event"
+	"example.com/backend/internal/platform/inbox/consume"
 )
 
 var (
@@ -46,13 +46,13 @@ const (
 )
 
 type Report struct {
-	CaseID    string
-	State     string
-	Failure   inbox.Reason
-	EventID   string
-	AttemptID string
-	Starts    int64
-	Budget    int64
+	CaseID    string       `json:"CaseID"`
+	State     string       `json:"State"`
+	Failure   inbox.Reason `json:"Failure"`
+	EventID   string       `json:"EventID"`
+	AttemptID string       `json:"AttemptID"`
+	Starts    int64        `json:"Starts"`
+	Budget    int64        `json:"Budget"`
 }
 
 func Run(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler) (Report, error) {

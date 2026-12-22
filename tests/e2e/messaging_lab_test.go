@@ -20,12 +20,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
 	"example.com/backend/tests/fixtures/probe"
-
-	"github.com/jackc/pgx/v5"
 )
 
 const (
@@ -256,7 +256,7 @@ func config(t *testing.T, fields map[string]any) string {
 	path := t.TempDir() + "/config.yaml"
 	data, err := json.Marshal(fields)
 	check(t, err)
-	check(t, os.WriteFile(path, data, 0600))
+	check(t, os.WriteFile(path, data, 0o600))
 	return path
 }
 

@@ -11,17 +11,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/zeromicro/go-zero/core/logx/logtest"
+	"github.com/zeromicro/go-zero/rest"
+
+	"example.com/backend/examples/invitations/internal/app"
+	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
-
-	"example.com/backend/examples/invitations/internal/app"
-	"example.com/backend/examples/invitations/internal/svc"
-
-	"github.com/google/uuid"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 func TestInvitationHTTPS(t *testing.T) {

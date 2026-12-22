@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/zeromicro/go-zero/core/logx"
+
 	"example.com/backend/examples/rpc/quotes/internal/config"
 	"example.com/backend/examples/rpc/quotes/internal/handler"
 	"example.com/backend/examples/rpc/quotes/internal/svc"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
-
-	"github.com/zeromicro/go-zero/core/logx"
 )
 
 func main() {

@@ -9,9 +9,9 @@ import (
 	"slices"
 	"time"
 
-	"example.com/backend/internal/platform/endpoint"
-
 	"google.golang.org/grpc/credentials"
+
+	"example.com/backend/internal/platform/endpoint"
 )
 
 type TLS struct {

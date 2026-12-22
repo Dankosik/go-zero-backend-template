@@ -11,8 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"example.com/backend/tests/fixtures/probe"
 	"gopkg.in/yaml.v2"
+
+	"example.com/backend/tests/fixtures/probe"
 )
 
 const valkeyImage = probe.ValkeyImage
@@ -30,8 +31,10 @@ func (l *lab) cachePasswords(t *testing.T) {
 func (l *lab) startCache(t *testing.T) string {
 	t.Helper()
 	l.cachePasswords(t)
-	return l.start(t, "999:1000", "valkey-server", []string{"--mount", bind(l.scratch+"/valkey", "/server"),
-		"--mount", bind(l.checkout+"/deploy/valkey.conf", "/valkey.conf"), "--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777", "--memory", "128m"}, valkeyImage, "/valkey.conf")
+	return l.start(t, "999:1000", "valkey-server", []string{
+		"--mount", bind(l.scratch+"/valkey", "/server"),
+		"--mount", bind(l.checkout+"/deploy/valkey.conf", "/valkey.conf"), "--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777", "--memory", "128m",
+	}, valkeyImage, "/valkey.conf")
 }
 
 func TestCache(t *testing.T) {
@@ -59,7 +62,7 @@ func TestCache(t *testing.T) {
 		stop(t, cache)
 	})
 	l.configure(t, composition{Postgres: true, Cache: true})
-	check(t, os.Chmod(l.scratch+"/notes_app/access", 0666))
+	check(t, os.Chmod(l.scratch+"/notes_app/access", 0o666))
 	l.startPostgres(t, "notes")
 	l.migrate(t, "notes", "applied=2")
 	l.psql(t, "notes", `GRANT CONNECT ON DATABASE notes TO notes_app;
@@ -99,8 +102,10 @@ func TestCache(t *testing.T) {
 	}
 	t.Run("close", func(t *testing.T) {
 		bin := l.scratch + "/repository"
-		id := l.start(t, "65532:65532", "/case", []string{"--mount", bind(bin, "/case"), "--mount", bind(l.scratch+"/notes_app", "/run/notes"),
-			"--mount", bind(l.config, "/config/service.yaml")}, l.runtime, "-test.v", "-test.timeout=15s", "-test.run=^TestCloseClients$")
+		id := l.start(t, "65532:65532", "/case", []string{
+			"--mount", bind(bin, "/case"), "--mount", bind(l.scratch+"/notes_app", "/run/notes"),
+			"--mount", bind(l.config, "/config/service.yaml"),
+		}, l.runtime, "-test.v", "-test.timeout=15s", "-test.run=^TestCloseClients$")
 		result(t, id, "TestCloseClients")
 	})
 	a, b := l.serve(t), l.another(t, "8083", false)

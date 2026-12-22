@@ -3,10 +3,10 @@ package catalog
 import (
 	"context"
 
-	"example.com/backend/examples/rpc/gen/catalogv1"
-
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/examples/rpc/gen/catalogv1"
 )
 
 type Service struct {

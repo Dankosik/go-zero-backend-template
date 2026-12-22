@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/tests/fixtures/oidc"
-
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	"example.com/backend/tests/fixtures/oidc"
 )
 
 func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t *testing.T) {

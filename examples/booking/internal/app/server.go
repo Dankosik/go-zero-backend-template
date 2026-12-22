@@ -10,14 +10,14 @@ import (
 	"os"
 	"time"
 
+	"github.com/zeromicro/go-zero/core/proc"
+
 	"example.com/backend/examples/booking"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/telemetry"
 	"example.com/backend/internal/platform/web"
-
-	"github.com/zeromicro/go-zero/core/proc"
 )
 
 type Config struct {
@@ -120,13 +120,13 @@ func Run(startup context.Context, c Config, delivery *booking.Delivery) error {
 	}
 	pool, err := postgres.NewPool(startup, "booking", c.Postgres)
 	if err != nil {
-		_ = tel.Shutdown(500 * time.Millisecond)
+		_ = tel.Shutdown(500 * time.Millisecond) //nolint:contextcheck // detached telemetry flush during shutdown
 		return err
 	}
 	stopPoolMetrics := postgres.ObservePool(pool, "app")
 	var server *web.Server
 	var trust *identity.Trust
-	defer func() {
+	defer func() { //nolint:contextcheck // detached telemetry flush during shutdown
 		stopPoolMetrics()
 		pool.Close()
 		fmt.Fprintln(os.Stderr, "booking phase=postgres_closed")

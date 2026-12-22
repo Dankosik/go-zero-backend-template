@@ -7,10 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/probe"
-
-	"github.com/jackc/pgx/v5"
 )
 
 func TestMessagingReadiness(t *testing.T) {

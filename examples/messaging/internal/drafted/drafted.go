@@ -3,11 +3,11 @@ package drafted
 import (
 	"time"
 
-	v1 "example.com/backend/examples/messaging/internal/gen/events/orders/v1"
-	"example.com/backend/internal/platform/event"
-
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
+
+	v1 "example.com/backend/examples/messaging/internal/gen/events/orders/v1"
+	"example.com/backend/internal/platform/event"
 )
 
 const (

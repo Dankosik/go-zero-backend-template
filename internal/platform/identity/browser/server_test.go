@@ -9,15 +9,15 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/identity/browser"
-	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/web"
-
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
+
+	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/identity/browser"
+	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/web"
 )
 
 func TestClosedByDefault(t *testing.T) {
@@ -86,7 +86,7 @@ func TestClosedByDefault(t *testing.T) {
 	}
 	for endpoint, want := range map[string]int{"/new": 401, "/auth/session": 401, "/auth/callback": 400, "/auth/login?return=https://other.example": 400, "/livez": 200, "/readyz": 200} {
 		w := httptest.NewRecorder()
-		r := httptest.NewRequest(http.MethodGet, endpoint, nil)
+		r := httptest.NewRequest(http.MethodGet, endpoint, http.NoBody)
 		r.Header.Set("X-User", "admin")
 		h.Serve(w, r)
 		if w.Code != want || w.Header().Get("Location") != "" {
@@ -168,7 +168,7 @@ func TestZeroBrowserServerFailsClosed(t *testing.T) {
 				{http.MethodPost, "/auth/backchannel-logout", 503},
 			} {
 				w := httptest.NewRecorder()
-				r := httptest.NewRequest(req.method, req.path, nil)
+				r := httptest.NewRequest(req.method, req.path, http.NoBody)
 				h.Serve(w, r)
 				if w.Code != req.want {
 					t.Errorf("%s %s returned %d, want %d", req.method, req.path, w.Code, req.want)

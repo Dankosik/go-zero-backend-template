@@ -1,9 +1,9 @@
 package jobs_test
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"reflect"
 	"testing"
@@ -36,7 +36,7 @@ func checkPublicationV1(t *testing.T, raw []byte) {
 		t.Fatal("retained job no longer produces the original publication")
 	}
 	binding := pub.Binding()
-	if fmt.Sprintf("%x", binding) != "5bcf346c2f5a5fe2d6eec696c5cc4f901c096fae0027543ce6f7de9b1fd8e34b" {
+	if hex.EncodeToString(binding[:]) != "5bcf346c2f5a5fe2d6eec696c5cc4f901c096fae0027543ce6f7de9b1fd8e34b" {
 		t.Fatal("stored decision no longer matches")
 	}
 	same, err := outbox.New("ORDERS", msg)

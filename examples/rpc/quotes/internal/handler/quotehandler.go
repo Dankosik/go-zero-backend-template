@@ -8,13 +8,13 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/zeromicro/go-zero/rest/httpx"
+
 	"example.com/backend/examples/rpc/quotes/internal/clients"
 	"example.com/backend/examples/rpc/quotes/internal/logic"
 	"example.com/backend/examples/rpc/quotes/internal/svc"
 	"example.com/backend/examples/rpc/quotes/internal/types"
 	"example.com/backend/internal/platform/web"
-
-	"github.com/zeromicro/go-zero/rest/httpx"
 )
 
 func QuoteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {

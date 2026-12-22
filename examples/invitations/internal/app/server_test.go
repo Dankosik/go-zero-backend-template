@@ -6,11 +6,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"example.com/backend/examples/invitations/internal/app"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/telemetry"
-
-	"github.com/jackc/pgx/v5"
 )
 
 func TestServerRequiresEnoughTimeToWrite(t *testing.T) {

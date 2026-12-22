@@ -1,6 +1,7 @@
 package relay_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -98,7 +99,7 @@ func TestRelayRefusesUnconfirmedOrUnauthorizedPublication(t *testing.T) {
 				Publish: func(ctx context.Context, destination string, msg *nats.Msg) (*jetstream.PubAck, error) {
 					sends++
 					if _, ok := ctx.Deadline(); !ok || destination != "METERS" || msg.Subject != m.Subject ||
-						msg.Header.Get("Nats-Msg-Id") != pub.EventID || string(msg.Data) != string(m.Data) {
+						msg.Header.Get("Nats-Msg-Id") != pub.EventID || !bytes.Equal(msg.Data, m.Data) {
 						t.Fatal("unbounded attempt or publication changed")
 					}
 					return tc.ack, tc.err

@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/examples/invitations/internal/svc"
-
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"example.com/backend/examples/invitations/internal/svc"
 )
 
 func TestAuthorizeReplay(t *testing.T) {

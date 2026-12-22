@@ -5,13 +5,13 @@ import (
 	"errors"
 	"fmt"
 
-	"example.com/backend/internal/platform/postgres"
-
 	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/backend/internal/platform/postgres"
 )
 
 type Delivery struct {

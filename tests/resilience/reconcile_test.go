@@ -65,8 +65,10 @@ func newHistory(t *testing.T) history {
 		ctx: ctx, owner: owner, pool: pool, server: server,
 		admin: connect(broker.Provisioner), subscriber: connect(broker.Subscriber),
 		recovery: connect(broker.Recovery), publisher: connect(broker.Publisher),
-		sub: reconcile.Subscription{LogicalConsumer: "audit.order_drafted", Stream: "ORDERS",
-			Generation: "g1", Filter: "orders.drafted.v1", Durable: "AUDIT_ORDER_DRAFTED"},
+		sub: reconcile.Subscription{
+			LogicalConsumer: "audit.order_drafted", Stream: "ORDERS",
+			Generation: "g1", Filter: "orders.drafted.v1", Durable: "AUDIT_ORDER_DRAFTED",
+		},
 	}
 }
 
@@ -80,7 +82,7 @@ func (h history) command(t *testing.T) func(...string) reconcile.Report {
 		"LogicalConsumer": h.sub.LogicalConsumer, "Generation": h.sub.Generation, "Durable": h.sub.Durable,
 	})
 	requireHistory(t, err)
-	requireHistory(t, os.WriteFile(config, cfg, 0600))
+	requireHistory(t, os.WriteFile(config, cfg, 0o600))
 	build := exec.CommandContext(h.ctx, "go", "build", "-o", path, "../../examples/messaging/audit/cmd/audit-reconcile")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build audit-reconcile: %v %s", err, out)
@@ -162,8 +164,10 @@ func TestReconcileLostFinalDelivery(t *testing.T) {
 	late, err := h.pool.Begin(h.ctx)
 	requireHistory(t, err)
 	defer func() { _ = late.Rollback(h.ctx) }()
-	d := inbox.Delivery{LogicalConsumer: h.sub.LogicalConsumer, Stream: h.sub.Stream, Generation: h.sub.Generation,
-		Sequence: 1, Message: messages["legacy"]}
+	d := inbox.Delivery{
+		LogicalConsumer: h.sub.LogicalConsumer, Stream: h.sub.Stream, Generation: h.sub.Generation,
+		Sequence: 1, Message: messages["legacy"],
+	}
 	requireHistory(t, rehearsal.Apply(h.ctx, late, d))
 	report := run("-window", "1ms")
 	if report.Captured != 2 || report.Pending != 0 || report.Advisories != 0 || !report.AdvisoriesAvailable || report.OpenRanges != 0 {
@@ -192,8 +196,10 @@ func TestReconcileLostFinalDelivery(t *testing.T) {
 	requireHistory(t, h.pool.QueryRow(h.ctx, `SELECT quarantine_id::text FROM app.inbox_quarantine
 		WHERE logical_consumer=$1 AND stream_generation=$2 AND stream_sequence=2
 		AND resolution_state='investigating'`, h.sub.LogicalConsumer, h.sub.Generation).Scan(&caseID))
-	approval := redrive.Approval{ID: uuid.NewString(), CaseID: caseID, Consumer: h.sub.LogicalConsumer,
-		Actor: "audit-owner", Action: redrive.ActionRedrive, Reason: "Recover missing final delivery", Budget: 1}
+	approval := redrive.Approval{
+		ID: uuid.NewString(), CaseID: caseID, Consumer: h.sub.LogicalConsumer,
+		Actor: "audit-owner", Action: redrive.ActionRedrive, Reason: "Recover missing final delivery", Budget: 1,
+	}
 	handler := redrive.Handler{Apply: rehearsal.Apply, Match: rehearsal.Match}
 	repaired, err := redrive.Run(h.ctx, h.pool, approval, handler)
 	requireHistory(t, err)
@@ -363,8 +369,10 @@ func TestReconcileLateEvidence(t *testing.T) {
 			if fetched != committed+1 || fetched > len(originals) {
 				t.Fatalf("unexpected capture check after %d reads and %d commits", fetched, committed)
 			}
-			d := inbox.Delivery{LogicalConsumer: h.sub.LogicalConsumer, Stream: h.sub.Stream,
-				Generation: h.sub.Generation, Sequence: uint64(fetched), Message: originals[fetched-1]}
+			d := inbox.Delivery{
+				LogicalConsumer: h.sub.LogicalConsumer, Stream: h.sub.Stream,
+				Generation: h.sub.Generation, Sequence: uint64(fetched), Message: originals[fetched-1],
+			}
 			requireHistory(t, inbox.Transact(h.ctx, h.pool, func(tx pgx.Tx) error {
 				if d.Sequence == 1 {
 					return rehearsal.Apply(h.ctx, tx, d)
@@ -403,8 +411,10 @@ func TestReconcileDeletionDuringPass(t *testing.T) {
 	if initial.Pending != 3 || initial.EarliestDeadline == nil {
 		t.Fatalf("initial processing window: %+v", initial)
 	}
-	d := inbox.Delivery{LogicalConsumer: h.sub.LogicalConsumer, Stream: h.sub.Stream,
-		Generation: h.sub.Generation, Sequence: 3, Message: middle}
+	d := inbox.Delivery{
+		LogicalConsumer: h.sub.LogicalConsumer, Stream: h.sub.Stream,
+		Generation: h.sub.Generation, Sequence: 3, Message: middle,
+	}
 	tx, err := h.pool.Begin(h.ctx)
 	requireHistory(t, err)
 	defer func() { _ = tx.Rollback(h.ctx) }()
@@ -532,8 +542,10 @@ func TestReconcileUnverifiedHistory(t *testing.T) {
 	if report.Pending != 3 || report.ThroughSequence != 8 {
 		t.Fatalf("normal processing window: %+v", report)
 	}
-	d := inbox.Delivery{LogicalConsumer: h.sub.LogicalConsumer, Stream: h.sub.Stream, Generation: h.sub.Generation,
-		Sequence: 7, Message: middle}
+	d := inbox.Delivery{
+		LogicalConsumer: h.sub.LogicalConsumer, Stream: h.sub.Stream, Generation: h.sub.Generation,
+		Sequence: 7, Message: middle,
+	}
 	tx, err := h.pool.Begin(h.ctx)
 	requireHistory(t, err)
 	defer func() { _ = tx.Rollback(h.ctx) }()

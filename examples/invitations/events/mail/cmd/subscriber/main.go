@@ -8,6 +8,9 @@ import (
 	"os"
 	"time"
 
+	"github.com/zeromicro/go-zero/core/logx"
+	"github.com/zeromicro/go-zero/core/proc"
+
 	"example.com/backend/examples/invitations/events/contract"
 	"example.com/backend/examples/invitations/events/mail/subscriber"
 	"example.com/backend/internal/platform/inbox/consume"
@@ -15,9 +18,6 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/telemetry"
-
-	"github.com/zeromicro/go-zero/core/logx"
-	"github.com/zeromicro/go-zero/core/proc"
 )
 
 type Config struct {
@@ -41,7 +41,7 @@ func run(ctx context.Context, cfg Config) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tel.Shutdown(500 * time.Millisecond) }()
+	defer func() { _ = tel.Shutdown(500 * time.Millisecond) }() //nolint:contextcheck // detached telemetry flush during shutdown
 
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

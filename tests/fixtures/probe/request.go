@@ -34,7 +34,7 @@ func Mark(req *http.Request) {
 }
 
 func Get(ctx context.Context, url string, limit int64) HTTPResult {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {
 		return HTTPResult{Err: err}
 	}

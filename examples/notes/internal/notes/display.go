@@ -7,11 +7,11 @@ import (
 	"strings"
 	"time"
 
-	"example.com/backend/internal/platform/redis/display"
-
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/time/rate"
+
+	"example.com/backend/internal/platform/redis/display"
 )
 
 const (
@@ -81,7 +81,7 @@ func newPreview(notes Notes, cache *redis.Client, policy display.Policy) (*Previ
 		Validate: func(key string, v displayNote) bool {
 			return v.SpaceID > 0 && v.SpaceID == notes.SpaceID && v.ID > 0 && key == displayKey(v.SpaceID, v.ID) &&
 				v.Visibility == "public" && v.Locale == "ru" && v.Revision > 0 &&
-				len(v.Title) > 0 && len(v.Title) <= 512 && !strings.ContainsRune(v.Title, 0)
+				v.Title != "" && len(v.Title) <= 512 && !strings.ContainsRune(v.Title, 0)
 		},
 	})
 	if err != nil {

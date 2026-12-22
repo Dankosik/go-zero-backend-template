@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/postgres"
-
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/zeromicro/go-zero/core/logx"
+
+	"example.com/backend/internal/platform/postgres"
 )
 
 func TestClassify(t *testing.T) {

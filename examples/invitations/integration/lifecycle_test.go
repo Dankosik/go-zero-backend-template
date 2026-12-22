@@ -161,7 +161,7 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 		refuse(cfg, "postgres_unavailable")
 		cfg = c
 		cfg.Postgres.PasswordFile = dir + "/wrong"
-		check(t, os.WriteFile(cfg.Postgres.PasswordFile, probe.Password(), 0600))
+		check(t, os.WriteFile(cfg.Postgres.PasswordFile, probe.Password(), 0o600))
 		refuse(cfg, "postgres_unavailable")
 		execSQL := func(sql string) {
 			t.Helper()
@@ -191,7 +191,7 @@ func refuseStartup(t *testing.T, bin string, cfg app.Config, cause string, gate 
 	dir := t.TempDir()
 	data, err := json.Marshal(cfg)
 	check(t, err)
-	check(t, os.WriteFile(dir+"/service.yaml", data, 0600))
+	check(t, os.WriteFile(dir+"/service.yaml", data, 0o600))
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "-f", dir+"/service.yaml")

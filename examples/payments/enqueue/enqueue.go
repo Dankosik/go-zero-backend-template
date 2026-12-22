@@ -8,12 +8,13 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"example.com/backend/internal/platform/jobs/enqueue"
 	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
+
+	"example.com/backend/internal/platform/jobs/enqueue"
 )
 
 const (

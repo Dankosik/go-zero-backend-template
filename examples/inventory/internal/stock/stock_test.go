@@ -6,11 +6,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
+
 	"example.com/backend/examples/inventory/internal/stock"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
-
-	"github.com/google/uuid"
 )
 
 func allowAll(context.Context, idempotency.RowQuerier, stock.Actor, stock.Action, stock.Reservation) error {

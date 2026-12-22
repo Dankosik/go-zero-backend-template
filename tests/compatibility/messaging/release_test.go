@@ -88,7 +88,7 @@ func TestRetainedMessagingHistory(t *testing.T) {
 		path := dir + "/" + name
 		data, err := yaml.Marshal(cfg)
 		check(t, err)
-		check(t, os.WriteFile(path+".yaml", data, 0600))
+		check(t, os.WriteFile(path+".yaml", data, 0o600))
 		cmd := exec.CommandContext(ctx, path, "-f", path+".yaml")
 		cmd.Stderr = os.Stderr
 		check(t, cmd.Start())

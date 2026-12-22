@@ -6,12 +6,13 @@ import (
 	"strings"
 	"unicode"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"example.com/backend/examples/invitations/jobs/prepare"
 	invmailv1 "example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
 	jobs "example.com/backend/internal/platform/jobs/enqueue"
 	mailworker "example.com/backend/internal/platform/mail/worker"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 type Config struct {

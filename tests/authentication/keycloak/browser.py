@@ -104,7 +104,7 @@ with (
         page = pages[int(device)]
         try:
             reply = run(page, action, arg)
-            assert not any(jwt.search(value) for value in seen + [page.content()])
+            assert not any(jwt.search(value) for value in [*seen, page.content()])
         except Exception as err:
             frame = next(f for f in reversed(traceback.extract_tb(err.__traceback__)) if f.filename == __file__)
             reply = {"failure": f"{type(err).__name__} at browser.py:{frame.lineno}"}

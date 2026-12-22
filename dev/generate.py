@@ -1,4 +1,5 @@
 """Reproduce the example bindings. Discard editable goctl scaffolds."""
+
 import argparse
 import json
 import os
@@ -60,9 +61,19 @@ def bindings(stage, http_only):
         (stage / gen).mkdir(parents=True)
         (stage / RPC / "rates").mkdir()
         option = f"module={module}/{gen}"
-        goctl(rates, "rpc", "protoc", rates, f"--proto_path={proto}",
-              f"--go_out={gen}", f"--go_opt={option}", f"--go-grpc_out={gen}",
-              f"--go-grpc_opt={option}", f"--zrpc_out={RPC}/rates", "--client=false")
+        goctl(
+            rates,
+            "rpc",
+            "protoc",
+            rates,
+            f"--proto_path={proto}",
+            f"--go_out={gen}",
+            f"--go_opt={option}",
+            f"--go-grpc_out={gen}",
+            f"--go-grpc_opt={option}",
+            f"--zrpc_out={RPC}/rates",
+            "--client=false",
+        )
         dispatch = RPC / "rates/internal/server/ratesserviceserver.go"
         files[dispatch] = (stage / dispatch).read_bytes()
     return files

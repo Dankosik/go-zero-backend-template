@@ -14,17 +14,17 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/examples/booking"
-	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/tests/fixtures/oidc"
-
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
+
+	"example.com/backend/examples/booking"
+	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/tests/fixtures/oidc"
 )
 
 const (

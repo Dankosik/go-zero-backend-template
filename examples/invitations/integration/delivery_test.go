@@ -56,7 +56,7 @@ func TestInvitationDelivery(t *testing.T) {
 	const extra = "/00004_invitations.sql"
 	migration, err := os.ReadFile("../events/audit" + extra)
 	check(t, err)
-	check(t, os.WriteFile(dir+extra, migration, 0600))
+	check(t, os.WriteFile(dir+extra, migration, 0o600))
 	db.Prepare(t, "audit", "worker")
 	_, err = migrate.Run(t.Context(), migrate.Options{
 		Owner: "audit", Roles: []string{"worker"}, Dir: dir,

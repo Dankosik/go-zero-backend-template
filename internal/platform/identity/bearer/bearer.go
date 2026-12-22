@@ -6,11 +6,12 @@ import (
 	"net/http"
 	"strings"
 
-	"example.com/backend/internal/platform/web"
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/rest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+
+	"example.com/backend/internal/platform/web"
 )
 
 const SessionCookie = "__Host-session"

@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
 	"example.com/backend/examples/invitations/events/contract"
 	"example.com/backend/examples/invitations/events/mail/subscriber"
 	"example.com/backend/examples/invitations/events/producer"
@@ -27,8 +30,6 @@ import (
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/pgtest"
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 )
 
 func TestInboxRedriveDoesNotResumeUncertainMail(t *testing.T) {
@@ -173,7 +174,7 @@ func TestInboxRedriveDoesNotResumeUncertainMail(t *testing.T) {
 	settings, err := json.Marshal(map[string]any{"Postgres": cluster.Config("mail_worker"), "Approval": approval})
 	check(t, err)
 	config := filepath.Join(dir, "decision.json")
-	check(t, os.WriteFile(config, settings, 0600))
+	check(t, os.WriteFile(config, settings, 0o600))
 	bin := filepath.Join(dir, "inbox-redrive")
 	if out, err := exec.CommandContext(ctx, "go", "build", "-mod=readonly", "-o", bin, "../events/mail/cmd/inbox-redrive").CombinedOutput(); err != nil {
 		t.Fatalf("build inbox redrive: %v\n%s", err, out)

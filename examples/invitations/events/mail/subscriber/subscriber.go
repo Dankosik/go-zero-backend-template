@@ -5,13 +5,6 @@ import (
 	"errors"
 	"time"
 
-	"example.com/backend/examples/invitations/events/contract"
-	v1 "example.com/backend/examples/invitations/events/internal/gen/events/invitations/v1"
-	"example.com/backend/internal/platform/event"
-	"example.com/backend/internal/platform/inbox/consume"
-	"example.com/backend/internal/platform/jobs/enqueue"
-	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
-
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -19,6 +12,13 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/zeromicro/go-zero/core/logx"
 	"google.golang.org/protobuf/proto"
+
+	"example.com/backend/examples/invitations/events/contract"
+	v1 "example.com/backend/examples/invitations/events/internal/gen/events/invitations/v1"
+	"example.com/backend/internal/platform/event"
+	"example.com/backend/internal/platform/inbox/consume"
+	"example.com/backend/internal/platform/jobs/enqueue"
+	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 )
 
 const (
@@ -69,7 +69,7 @@ func Run(ctx context.Context, pool *pgxpool.Pool, sub js.Consumer, logicalConsum
 	cancel()
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil
+			return nil //nolint:nilerr // clean exit when parent context cancels startup
 		}
 		return ErrAccess
 	}

@@ -3,9 +3,10 @@ package local
 import (
 	"context"
 
-	"example.com/backend/internal/platform/runtime/correlation"
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel/trace"
+
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 func ValidOperationRef(ref string) bool {

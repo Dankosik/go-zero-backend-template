@@ -11,11 +11,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	payenqueue "example.com/backend/examples/payments/enqueue"
-	"example.com/backend/examples/payments/provider"
-	jobs "example.com/backend/internal/platform/jobs/enqueue"
-	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime/correlation"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -24,6 +19,12 @@ import (
 	"github.com/riverqueue/river/rivertype"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
+
+	payenqueue "example.com/backend/examples/payments/enqueue"
+	"example.com/backend/examples/payments/provider"
+	jobs "example.com/backend/internal/platform/jobs/enqueue"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 const (
@@ -526,7 +527,7 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[payenqueue.Arg
 	return claimResult{mode: modeCharge, attemptID: attemptID, payment: p, send: outbound.Send}, nil
 }
 
-func (w *Worker) startInquiryTx(ctx context.Context, tx pgx.Tx, job *river.Job[payenqueue.Args], paymentID uuid.UUID, p Payment, effectiveUncertain time.Time) (claimResult, error) {
+func (*Worker) startInquiryTx(ctx context.Context, tx pgx.Tx, job *river.Job[payenqueue.Args], paymentID uuid.UUID, p Payment, effectiveUncertain time.Time) (claimResult, error) {
 	attemptID, err := uuid.NewV7()
 	if err != nil {
 		return claimResult{}, err
@@ -673,11 +674,10 @@ func (w *Worker) finishCharge(ctx context.Context, job *river.Job[payenqueue.Arg
 		case provider.StatusSucceeded:
 			return w.finalizeSucceededTx(persistCtx, tx, job, paymentID, attemptID, p, res, EvidenceProviderDirect)
 		case provider.StatusDeclined:
-			if strings.TrimSpace(res.DeclineCode) == "" {
-				sendErr = &provider.Error{Kind: provider.OutcomeInvalidReply, Code: payenqueue.ErrInvalidReply}
-			} else {
+			if strings.TrimSpace(res.DeclineCode) != "" {
 				return w.finalizeDeclinedTx(persistCtx, tx, job, paymentID, attemptID, p, res.ProviderName, res.ProviderChargeID, res.DeclineCode, EvidenceProviderDirect, res.Replayed)
 			}
+			sendErr = &provider.Error{Kind: provider.OutcomeInvalidReply, Code: payenqueue.ErrInvalidReply}
 		case provider.StatusProcessing:
 			_, err = tx.Exec(persistCtx, `UPDATE app.payments
 				SET status = 'processing',
@@ -834,11 +834,10 @@ func (w *Worker) finishInquiry(ctx context.Context, job *river.Job[payenqueue.Ar
 		case provider.StatusSucceeded:
 			return w.finalizeSucceededTx(persistCtx, tx, job, paymentID, attemptID, p, res.Charge, EvidenceProviderInquiry)
 		case provider.StatusDeclined:
-			if strings.TrimSpace(res.Charge.DeclineCode) == "" {
-				inqErr = &provider.Error{Kind: provider.OutcomeInvalidReply, Code: payenqueue.ErrInvalidReply}
-			} else {
+			if strings.TrimSpace(res.Charge.DeclineCode) != "" {
 				return w.finalizeDeclinedTx(persistCtx, tx, job, paymentID, attemptID, p, res.Charge.ProviderName, res.Charge.ProviderChargeID, res.Charge.DeclineCode, EvidenceProviderInquiry, false)
 			}
+			inqErr = &provider.Error{Kind: provider.OutcomeInvalidReply, Code: payenqueue.ErrInvalidReply}
 		case provider.StatusProcessing:
 			_, err = tx.Exec(persistCtx, `UPDATE app.payments
 				SET status = 'processing',
@@ -945,7 +944,7 @@ func (w *Worker) finalizeSucceededTx(ctx context.Context, tx pgx.Tx, job *river.
 		return payenqueue.ErrUnconfirmed
 	}
 	if err := postgres.Commit(ctx, tx); err != nil {
-		if errors.Is(err, postgres.ErrCommitUnknown) && w.confirmFinalized(job.ID, paymentID, "succeeded") {
+		if errors.Is(err, postgres.ErrCommitUnknown) && w.confirmFinalized(ctx, job.ID, paymentID, "succeeded") {
 			return nil
 		}
 		return payenqueue.ErrUnconfirmed
@@ -1010,7 +1009,7 @@ func (w *Worker) finalizeDeclinedTx(ctx context.Context, tx pgx.Tx, job *river.J
 		return payenqueue.ErrUnconfirmed
 	}
 	if err := postgres.Commit(ctx, tx); err != nil {
-		if errors.Is(err, postgres.ErrCommitUnknown) && w.confirmFinalized(job.ID, paymentID, "declined") {
+		if errors.Is(err, postgres.ErrCommitUnknown) && w.confirmFinalized(ctx, job.ID, paymentID, "declined") {
 			return nil
 		}
 		return payenqueue.ErrUnconfirmed
@@ -1058,8 +1057,8 @@ func (w *Worker) declinePreSendAndComplete(ctx context.Context, tx pgx.Tx, job *
 	return completeAndCommit(ctx, tx, job)
 }
 
-func (w *Worker) confirmFinalized(jobID int64, paymentID uuid.UUID, wantStatus string) bool {
-	confirm, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+func (w *Worker) confirmFinalized(ctx context.Context, jobID int64, paymentID uuid.UUID, wantStatus string) bool {
+	confirm, cancel := context.WithTimeout(context.WithoutCancel(ctx), 250*time.Millisecond)
 	defer cancel()
 	var ok bool
 	err := w.Pool.QueryRow(confirm, `SELECT EXISTS (
@@ -1186,7 +1185,7 @@ func markPrepareRetry(ctx context.Context, tx pgx.Tx, paymentID uuid.UUID, jobID
 func startAttempt(ctx context.Context, rawMetadata []byte, retry bool) (context.Context, trace.Span) {
 	tracer := otel.Tracer("payments")
 	if active := trace.SpanContextFromContext(ctx); active.IsValid() && !active.IsRemote() {
-		return tracer.Start(ctx, "payment.settle")
+		return tracer.Start(ctx, "payment.settle") //nolint:spancheck // caller ends returned span
 	}
 	var meta struct {
 		Traceparent string `json:"traceparent"`
@@ -1194,10 +1193,10 @@ func startAttempt(ctx context.Context, rawMetadata []byte, retry bool) (context.
 	_ = json.Unmarshal(rawMetadata, &meta)
 	remote := correlation.ParseTraceparent(meta.Traceparent)
 	if !remote.IsValid() {
-		return tracer.Start(ctx, "payment.settle", trace.WithNewRoot())
+		return tracer.Start(ctx, "payment.settle", trace.WithNewRoot()) //nolint:spancheck // caller ends returned span
 	}
 	if !retry {
-		return tracer.Start(trace.ContextWithRemoteSpanContext(ctx, remote), "payment.settle")
+		return tracer.Start(trace.ContextWithRemoteSpanContext(ctx, remote), "payment.settle") //nolint:spancheck // caller ends returned span
 	}
-	return tracer.Start(ctx, "payment.settle", trace.WithNewRoot(), trace.WithLinks(trace.Link{SpanContext: remote}))
+	return tracer.Start(ctx, "payment.settle", trace.WithNewRoot(), trace.WithLinks(trace.Link{SpanContext: remote})) //nolint:spancheck // caller ends returned span
 }

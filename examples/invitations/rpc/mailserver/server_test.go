@@ -3,13 +3,13 @@ package mailserver_test
 import (
 	"testing"
 
-	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
-	"example.com/backend/examples/invitations/rpc/mailserver"
-
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/examples/invitations/internal/svc"
+	"example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
+	"example.com/backend/examples/invitations/rpc/mailserver"
 )
 
 func TestHandlerValidation(t *testing.T) {

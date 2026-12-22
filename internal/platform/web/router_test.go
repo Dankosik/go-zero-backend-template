@@ -50,7 +50,7 @@ func TestRouterPreservesFlushForMatchedRoutesAndNotFound(t *testing.T) {
 	routes.SetNotFoundHandler(routes.trace("OTHER", "not_found", flush))
 	for _, path := range []string{"/items/42", "/missing"} {
 		w := httptest.NewRecorder()
-		routes.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		routes.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, http.NoBody))
 		if !w.Flushed {
 			t.Errorf("%s lost the underlying flusher", path)
 		}

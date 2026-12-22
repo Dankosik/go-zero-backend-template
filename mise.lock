@@ -36,6 +36,57 @@ url = "https://github.com/bufbuild/buf/releases/download/v1.76.0/buf-Darwin-arm6
 url_api = "https://api.github.com/repos/bufbuild/buf/releases/assets/828462367"
 provenance = "minisign"
 
+[[tools."github:nats-io/nats-server"]]
+version = "2.15.4"
+backend = "github:nats-io/nats-server"
+specifiers = ["2.15.4"]
+
+[tools."github:nats-io/nats-server"."platforms.linux-x64"]
+checksum = "sha256:f18e89a0646174fef4eae3ba9f6e8bec96f277657f089f1c2e6b51d3f37b9d85"
+checksum_source = "mise-versions"
+url = "https://github.com/nats-io/nats-server/releases/download/v2.15.4/nats-server-v2.15.4-linux-amd64.tar.gz"
+url_api = "https://api.github.com/repos/nats-io/nats-server/releases/assets/885505242"
+
+[tools."github:nats-io/nats-server"."platforms.macos-arm64"]
+checksum = "sha256:d66e8400b8451259f3908b7098e3df59942de32266503c71ae04132b381de783"
+checksum_source = "mise-versions"
+url = "https://github.com/nats-io/nats-server/releases/download/v2.15.4/nats-server-v2.15.4-darwin-arm64.tar.gz"
+url_api = "https://api.github.com/repos/nats-io/nats-server/releases/assets/885504958"
+
+[[tools."github:nats-io/natscli"]]
+version = "0.5.2"
+backend = "github:nats-io/natscli"
+specifiers = ["0.5.2"]
+
+[tools."github:nats-io/natscli"."platforms.linux-x64"]
+checksum = "sha256:9dddf92072bba154c11a08165718fb6ee42af1f25ce4f1bb284d2fc141abcff2"
+checksum_source = "mise-versions"
+url = "https://github.com/nats-io/natscli/releases/download/v0.5.2/nats-0.5.2-linux-amd64.zip"
+url_api = "https://api.github.com/repos/nats-io/natscli/releases/assets/763251860"
+
+[tools."github:nats-io/natscli"."platforms.macos-arm64"]
+checksum = "sha256:90a38da1afe0927635c0dd3b61be915dd85cf1b31cf6ff4ea27281b2a60e0435"
+checksum_source = "mise-versions"
+url = "https://github.com/nats-io/natscli/releases/download/v0.5.2/nats-0.5.2-darwin-arm64.zip"
+url_api = "https://api.github.com/repos/nats-io/natscli/releases/assets/763251871"
+
+[[tools."github:sbdchd/squawk"]]
+version = "2.75.0"
+backend = "github:sbdchd/squawk"
+specifiers = ["2.75.0"]
+
+[tools."github:sbdchd/squawk"."platforms.linux-x64"]
+checksum = "sha256:def514307e277cb4cd3a9de2c5c7b8eb1b600d02466afe45266b55737a2d6cc0"
+checksum_source = "mise-versions"
+url = "https://github.com/sbdchd/squawk/releases/download/v2.75.0/squawk-linux-x64"
+url_api = "https://api.github.com/repos/sbdchd/squawk/releases/assets/843985906"
+
+[tools."github:sbdchd/squawk"."platforms.macos-arm64"]
+checksum = "sha256:7bf59e81ba20e523cf31bfad4cb2664fec300456bf9014b35cba6d49e5d5c5aa"
+checksum_source = "mise-versions"
+url = "https://github.com/sbdchd/squawk/releases/download/v2.75.0/squawk-darwin-arm64"
+url_api = "https://api.github.com/repos/sbdchd/squawk/releases/assets/843986732"
+
 [[tools.gitleaks]]
 version = "8.30.1"
 backend = "aqua:gitleaks/gitleaks"
@@ -185,6 +236,23 @@ url = "https://github.com/astral-sh/ruff/releases/download/0.17.8/ruff-aarch64-a
 url_api = "https://api.github.com/repos/astral-sh/ruff/releases/assets/896881325"
 provenance = "github-attestations"
 
+[[tools.rumdl]]
+version = "0.4.3"
+backend = "aqua:rvben/rumdl"
+specifiers = ["0.4.3"]
+
+[tools.rumdl."platforms.linux-x64"]
+checksum = "sha256:324f025216ca806d52e7e72cd82651f6794a4c083d1908cd93457f13fbb8e756"
+url = "https://github.com/rvben/rumdl/releases/download/v0.4.3/rumdl-v0.4.3-x86_64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/rvben/rumdl/releases/assets/912591463"
+provenance = "github-attestations"
+
+[tools.rumdl."platforms.macos-arm64"]
+checksum = "sha256:86e9f88c5790d9569b60808532c972774b19a7231435871f63a0bfefc8890fe6"
+url = "https://github.com/rvben/rumdl/releases/download/v0.4.3/rumdl-v0.4.3-aarch64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/rvben/rumdl/releases/assets/912591473"
+provenance = "github-attestations"
+
 [[tools.shellcheck]]
 version = "0.11.0"
 backend = "aqua:koalaman/shellcheck"
@@ -201,6 +269,23 @@ checksum = "sha256:56affdd8de5527894dca6dc3d7e0a99a873b0f004d7aabc30ae407d3f48b0
 checksum_source = "mise-versions"
 url = "https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.darwin.aarch64.tar.xz"
 url_api = "https://api.github.com/repos/koalaman/shellcheck/releases/assets/279056932"
+
+[[tools.typos]]
+version = "1.53.0"
+backend = "aqua:crate-ci/typos"
+specifiers = ["1.53.0"]
+
+[tools.typos."platforms.linux-x64"]
+checksum = "sha256:e9f7ad767336661a22b4977e929bdb8fef3d3d1ddb630e0cace651058e762681"
+checksum_source = "mise-versions"
+url = "https://github.com/crate-ci/typos/releases/download/v1.53.0/typos-v1.53.0-x86_64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/crate-ci/typos/releases/assets/815616265"
+
+[tools.typos."platforms.macos-arm64"]
+checksum = "sha256:a4877e9ec7062dcd4115a65184c31452dbdc59f06e42c81e13a2230710d92717"
+checksum_source = "mise-versions"
+url = "https://github.com/crate-ci/typos/releases/download/v1.53.0/typos-v1.53.0-aarch64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/crate-ci/typos/releases/assets/815617361"
 
 [[tools.zizmor]]
 version = "1.33.1"

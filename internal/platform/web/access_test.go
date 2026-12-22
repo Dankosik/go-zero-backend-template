@@ -9,10 +9,11 @@ import (
 	"strings"
 	"testing"
 
-	"example.com/backend/internal/platform/web"
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
+
+	"example.com/backend/internal/platform/web"
 )
 
 func TestAccessInHTTPCompletion(t *testing.T) {
@@ -53,7 +54,7 @@ func TestAccessInHTTPCompletion(t *testing.T) {
 			serve := mounted(t, nil, routes...)
 			logs := logtest.NewCollector(t)
 			recorder.Reset()
-			r := httptest.NewRequest("POST", "/items/"+marker, strings.NewReader(marker+"@example.test"))
+			r := httptest.NewRequest(http.MethodPost, "/items/"+marker, strings.NewReader(marker+"@example.test"))
 			r.Header.Set("Authorization", "Bearer "+marker)
 			r.Header.Set("Idempotency-Key", marker)
 			w := httptest.NewRecorder()
@@ -118,7 +119,7 @@ func TestAccessWithCompletionLoggingDisabled(t *testing.T) {
 			send := func() *httptest.ResponseRecorder {
 				w := httptest.NewRecorder()
 				effects = 0
-				serve(w, httptest.NewRequest("POST", "/", nil))
+				serve(w, httptest.NewRequest(http.MethodPost, "/", http.NoBody))
 				if w.Code != tc.status || effects != tc.effects {
 					t.Fatalf("got status %d and %d effects", w.Code, effects)
 				}
@@ -176,7 +177,7 @@ func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
 	}})
 	logs := logtest.NewCollector(t)
 	w := httptest.NewRecorder()
-	serve(w, httptest.NewRequest("POST", "/items", nil))
+	serve(w, httptest.NewRequest(http.MethodPost, "/items", http.NoBody))
 	if w.Code != http.StatusCreated {
 		t.Fatalf("status = %d", w.Code)
 	}
@@ -209,7 +210,7 @@ func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
 		web.Problem(w, http.StatusForbidden)
 	}})
 	w = httptest.NewRecorder()
-	serveInvalid(w, httptest.NewRequest("POST", "/items", nil))
+	serveInvalid(w, httptest.NewRequest(http.MethodPost, "/items", http.NoBody))
 	if strings.Contains(logs.String(), marker) || strings.Contains(logs.String(), "op_ref") || strings.Contains(logs.String(), "op_outcome") || strings.Contains(logs.String(), "degraded") {
 		t.Fatalf("unrecognized operation/degraded values leaked: %s", logs.String())
 	}

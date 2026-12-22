@@ -23,7 +23,7 @@ func writeServerCA(t *testing.T, srv *httptest.Server) string {
 	cert := srv.Certificate()
 	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
 	path := filepath.Join(t.TempDir(), "ca.crt")
-	if err := os.WriteFile(path, pemBytes, 0600); err != nil {
+	if err := os.WriteFile(path, pemBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -32,7 +32,7 @@ func writeServerCA(t *testing.T, srv *httptest.Server) string {
 func writeKey(t *testing.T, value string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "api_key")
-	if err := os.WriteFile(path, []byte(value+"\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(value+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -423,7 +423,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 
 	yamlPath := filepath.Join(t.TempDir(), "worker.yaml")
 	yamlContent := "Mail:\n  BaseURL: " + srv.URL + "\n  AccountID: acct-main\n  APIKeyFile: " + writeKey(t, secretMarker) + "\n  From: Invitations <no-reply@example.test>\n"
-	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0600); err != nil {
+	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var loaded struct{ Mail resend.Config }

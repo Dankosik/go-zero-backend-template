@@ -8,12 +8,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
+	"github.com/zeromicro/go-zero/rest"
+
 	"example.com/backend/examples/inventory/internal/handler"
 	"example.com/backend/examples/inventory/internal/stock"
 	"example.com/backend/internal/platform/idempotency"
-
-	"github.com/google/uuid"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 func mount(t *testing.T, auth handler.Authenticate) http.HandlerFunc {

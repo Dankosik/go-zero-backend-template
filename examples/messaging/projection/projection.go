@@ -193,7 +193,7 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, d inbox.Delivery, id eve
 	return err
 }
 
-func (s *Store) Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {
+func (*Store) Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {
 	id, payload, err := decode(d)
 	if err != nil {
 		return false, err

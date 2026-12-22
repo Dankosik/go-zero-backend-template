@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"google.golang.org/grpc"
+
 	"example.com/backend/examples/messaging/orders/internal/logic"
 	"example.com/backend/examples/messaging/orders/internal/pressure"
 	"example.com/backend/examples/messaging/orders/internal/repository"
@@ -12,8 +14,6 @@ import (
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
-
-	"google.golang.org/grpc"
 )
 
 type ServiceContext struct {

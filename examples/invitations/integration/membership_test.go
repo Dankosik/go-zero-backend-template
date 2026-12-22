@@ -8,14 +8,13 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/postgres"
-
-	"example.com/backend/examples/invitations/internal/svc"
-
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/backend/examples/invitations/internal/svc"
+	"example.com/backend/internal/platform/postgres"
 )
 
 func TestCurrentMembership(t *testing.T) {

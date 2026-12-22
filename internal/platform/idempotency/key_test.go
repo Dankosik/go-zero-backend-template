@@ -11,7 +11,12 @@ func TestKey(t *testing.T) {
 	const id = "8e03978e-40d5-43e8-bc93-6894a57f9324"
 	const key = `"` + id + `"`
 	for _, values := range [][]string{
-		nil, {""}, {id}, {key, key}, {key + ", " + key}, {key + ";param"},
+		nil,
+		{""},
+		{id},
+		{key, key},
+		{key + ", " + key},
+		{key + ";param"},
 		{`"00000000-0000-0000-0000-000000000000"`},
 		{`"8e03978e-40d5-43e8-bc93-6894a57f932x"`},
 		{strings.ReplaceAll(key, "-", "")},

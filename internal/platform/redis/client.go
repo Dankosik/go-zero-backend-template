@@ -11,11 +11,11 @@ import (
 	"sync"
 	"time"
 
-	"example.com/backend/internal/platform/endpoint"
-
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/logging"
 	"github.com/redis/go-redis/v9/maintnotifications"
+
+	"example.com/backend/internal/platform/endpoint"
 )
 
 type Config struct {
@@ -89,5 +89,5 @@ func readFile(name string) ([]byte, error) {
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, ErrConfig
 	}
-	return os.ReadFile(name)
+	return os.ReadFile(name) //nolint:gosec // G304: operator-configured credential or CA file path
 }

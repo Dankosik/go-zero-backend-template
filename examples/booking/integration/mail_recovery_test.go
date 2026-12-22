@@ -15,6 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/zeromicro/go-zero/rest"
+
 	"example.com/backend/examples/booking"
 	"example.com/backend/examples/booking/jobs/prepare"
 	"example.com/backend/examples/booking/jobs/producer"
@@ -29,9 +33,6 @@ import (
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/pgtest"
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 func TestBookingMailRecovery(t *testing.T) {
@@ -173,7 +174,7 @@ func TestBookingMailRecovery(t *testing.T) {
 			ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,
 		})
 		check(t, err)
-		check(t, os.WriteFile(approvalPath, approvalBytes, 0600))
+		check(t, os.WriteFile(approvalPath, approvalBytes, 0o600))
 		cfgBytes, err := json.Marshal(map[string]any{
 			"Postgres":     workerCfg,
 			"Operator":     "ops-booking",
@@ -182,7 +183,7 @@ func TestBookingMailRecovery(t *testing.T) {
 		})
 		check(t, err)
 		cfgPath := filepath.Join(binDir, "recover.json")
-		check(t, os.WriteFile(cfgPath, cfgBytes, 0600))
+		check(t, os.WriteFile(cfgPath, cfgBytes, 0o600))
 
 		cmd := exec.CommandContext(ctx, filepath.Join(binDir, "mail-recover"), "-f", cfgPath)
 		stdout, err := cmd.Output()

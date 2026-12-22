@@ -10,6 +10,9 @@ import (
 	"os"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/zeromicro/go-zero/core/proc"
+
 	"example.com/backend/examples/invitations/internal/handler"
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/internal/platform/identity/bearer"
@@ -17,9 +20,6 @@ import (
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/telemetry"
 	"example.com/backend/internal/platform/web"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/zeromicro/go-zero/core/proc"
 )
 
 type Config struct {
@@ -126,13 +126,13 @@ func Run(startup context.Context, c Config, delivery *Delivery) error {
 	proc.AddWrapUpListener(func() { fmt.Fprintln(os.Stderr, "invitations phase=stopping") })
 	pool, err := postgres.NewPool(startup, "invitations", c.Postgres)
 	if err != nil {
-		_ = tel.Shutdown(500 * time.Millisecond)
+		_ = tel.Shutdown(500 * time.Millisecond) //nolint:contextcheck // detached telemetry flush during shutdown
 		return err
 	}
 	stopPoolMetrics := postgres.ObservePool(pool, "app")
 	var server *web.Server
 	var trust *identity.Trust
-	defer func() {
+	defer func() { //nolint:contextcheck // detached telemetry flush during shutdown
 		stopPoolMetrics()
 		pool.Close()
 		fmt.Fprintln(os.Stderr, "invitations phase=postgres_closed")

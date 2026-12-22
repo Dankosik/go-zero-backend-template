@@ -72,7 +72,7 @@ func (h traceparentHeader) Set(key, value string) {
 	http.Header(h).Set("Traceparent", value)
 }
 
-func (h traceparentHeader) Keys() []string {
+func (traceparentHeader) Keys() []string {
 	return []string{"Traceparent"}
 }
 

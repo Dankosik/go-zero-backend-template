@@ -5,17 +5,17 @@ import (
 	"errors"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+
 	"example.com/backend/examples/messaging/internal/drafted"
 	ordersv1 "example.com/backend/examples/messaging/internal/gen/events/orders/v1"
 	"example.com/backend/examples/messaging/orders/internal/expiry"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/postgres"
-
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/riverqueue/river"
 )
 
 var (
@@ -23,11 +23,11 @@ var (
 	ErrUnavailable = errors.New("draft unavailable")
 )
 
-type Mismatch struct {
+type MismatchError struct {
 	SavedProduct uuid.UUID
 }
 
-func (*Mismatch) Error() string { return "operation key reused for different draft" }
+func (*MismatchError) Error() string { return "operation key reused for different draft" }
 
 type Intent struct {
 	ProductID     string `json:"productId"`
@@ -95,7 +95,7 @@ func lookup(ctx context.Context, db reader, req Request) (Response, error) {
 		if err != nil || product == uuid.Nil {
 			return Response{}, ErrUnknown
 		}
-		return Response{}, &Mismatch{SavedProduct: product}
+		return Response{}, &MismatchError{SavedProduct: product}
 	}
 	return result, nil
 }

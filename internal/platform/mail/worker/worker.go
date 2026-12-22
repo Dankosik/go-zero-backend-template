@@ -13,11 +13,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	jobs "example.com/backend/internal/platform/jobs/enqueue"
-	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
-	mailtemplate "example.com/backend/internal/platform/mail/template"
-	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime/correlation"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -26,6 +21,12 @@ import (
 	"github.com/riverqueue/river/rivertype"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
+
+	jobs "example.com/backend/internal/platform/jobs/enqueue"
+	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
+	mailtemplate "example.com/backend/internal/platform/mail/template"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 const (
@@ -606,7 +607,7 @@ func (w *Worker) finishAttempt(ctx context.Context, job *river.Job[mailenqueue.A
 			return jobs.ErrMailUnconfirmed
 		}
 		if err := postgres.Commit(persistCtx, tx); err != nil {
-			if errors.Is(err, postgres.ErrCommitUnknown) && w.confirmAccepted(job.ID, deliveryID) {
+			if errors.Is(err, postgres.ErrCommitUnknown) && w.confirmAccepted(ctx, job.ID, deliveryID) {
 				return nil
 			}
 			return jobs.ErrMailUnconfirmed
@@ -712,8 +713,8 @@ func (w *Worker) finishAttempt(ctx context.Context, job *river.Job[mailenqueue.A
 	}
 }
 
-func (w *Worker) confirmAccepted(jobID int64, deliveryID uuid.UUID) bool {
-	confirm, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+func (w *Worker) confirmAccepted(ctx context.Context, jobID int64, deliveryID uuid.UUID) bool {
+	confirm, cancel := context.WithTimeout(context.WithoutCancel(ctx), 250*time.Millisecond)
 	defer cancel()
 	var ok bool
 	err := w.Pool.QueryRow(confirm, `SELECT EXISTS (
@@ -857,7 +858,7 @@ func validBareEmail(addr string) bool {
 func startAttempt(ctx context.Context, rawMetadata []byte, retry bool) (context.Context, trace.Span) {
 	tracer := otel.Tracer("mail")
 	if active := trace.SpanContextFromContext(ctx); active.IsValid() && !active.IsRemote() {
-		return tracer.Start(ctx, "mail.send")
+		return tracer.Start(ctx, "mail.send") //nolint:spancheck // caller ends returned span
 	}
 	var meta struct {
 		Traceparent string `json:"traceparent"`
@@ -865,10 +866,10 @@ func startAttempt(ctx context.Context, rawMetadata []byte, retry bool) (context.
 	_ = json.Unmarshal(rawMetadata, &meta)
 	remote := correlation.ParseTraceparent(meta.Traceparent)
 	if !remote.IsValid() {
-		return tracer.Start(ctx, "mail.send", trace.WithNewRoot())
+		return tracer.Start(ctx, "mail.send", trace.WithNewRoot()) //nolint:spancheck // caller ends returned span
 	}
 	if !retry {
-		return tracer.Start(trace.ContextWithRemoteSpanContext(ctx, remote), "mail.send")
+		return tracer.Start(trace.ContextWithRemoteSpanContext(ctx, remote), "mail.send") //nolint:spancheck // caller ends returned span
 	}
-	return tracer.Start(ctx, "mail.send", trace.WithNewRoot(), trace.WithLinks(trace.Link{SpanContext: remote}))
+	return tracer.Start(ctx, "mail.send", trace.WithNewRoot(), trace.WithLinks(trace.Link{SpanContext: remote})) //nolint:spancheck // caller ends returned span
 }

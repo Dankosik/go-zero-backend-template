@@ -67,8 +67,10 @@ func TestBinaryProfile(t *testing.T) {
 	if _, err := b.Parse(legacy); !errors.Is(err, event.ErrInvalid) {
 		t.Fatalf("duplicate time accepted, error %v", err)
 	}
-	for _, invalid := range []string{"", "literal space", "€", `in"valid`, `"unclosed`, `"in"valid"`, `"trailing\"`,
-		"%", "%f", "%XX", "%C0%A0", "%ED%A0%80", "%00", "%7f", "%C2%91", "value\r\nInjected: value"} {
+	for _, invalid := range []string{
+		"", "literal space", "€", `in"valid`, `"unclosed`, `"in"valid"`, `"trailing\"`,
+		"%", "%f", "%XX", "%C0%A0", "%ED%A0%80", "%00", "%7f", "%C2%91", "value\r\nInjected: value",
+	} {
 		m := message
 		m.Header = maps.Clone(message.Header)
 		m.Header["ce-subject"] = []string{invalid}
@@ -76,8 +78,10 @@ func TestBinaryProfile(t *testing.T) {
 			t.Errorf("subject %q returned %v", invalid, err)
 		}
 	}
-	for _, invalid := range []string{strings.ToUpper(eventID), "019ff8c0-7248-495e-8260-53bec31e66a1",
-		"019ff8c0-7248-795e-6260-53bec31e66a1", "urn:uuid:" + eventID, strings.ReplaceAll(eventID, "-", "")} {
+	for _, invalid := range []string{
+		strings.ToUpper(eventID), "019ff8c0-7248-495e-8260-53bec31e66a1",
+		"019ff8c0-7248-795e-6260-53bec31e66a1", "urn:uuid:" + eventID, strings.ReplaceAll(eventID, "-", ""),
+	} {
 		if _, err := b.Encode(invalid, entity, 1, at, message.Data); !errors.Is(err, event.ErrInvalid) {
 			t.Errorf("id %q returned %v", invalid, err)
 		}

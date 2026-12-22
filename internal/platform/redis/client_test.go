@@ -19,10 +19,10 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/redis"
-
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/maintnotifications"
+
+	"example.com/backend/internal/platform/redis"
 )
 
 const filePassword = " literal+%?&user=other@host "

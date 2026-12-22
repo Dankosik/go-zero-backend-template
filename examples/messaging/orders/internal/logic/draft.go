@@ -6,14 +6,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"example.com/backend/examples/messaging/orders/internal/pressure"
 	"example.com/backend/examples/messaging/orders/internal/repository"
 	"example.com/backend/examples/rpc/gen/catalogv1"
 	"example.com/backend/internal/platform/peer"
-
-	"github.com/jackc/pgx/v5"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 var (

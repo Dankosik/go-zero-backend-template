@@ -7,10 +7,10 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/zeromicro/go-zero/rest"
+
 	"example.com/backend/examples/messaging/orders/integration/buyer"
 	"example.com/backend/examples/messaging/orders/internal/handler"
-
-	"github.com/zeromicro/go-zero/rest"
 )
 
 func accessRoute(t *testing.T, path string) http.HandlerFunc {
@@ -59,7 +59,7 @@ func TestDraftAccess(t *testing.T) {
 		{"", http.StatusForbidden},
 		{"allow", http.StatusBadRequest},
 	} {
-		if err := os.WriteFile(path, []byte(tc.grant), 0600); err != nil {
+		if err := os.WriteFile(path, []byte(tc.grant), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if got := requestDraft(t, serve, buyer); got != tc.want {

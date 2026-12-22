@@ -4,10 +4,10 @@ import (
 	"context"
 	"testing"
 
-	"example.com/backend/examples/rpc/gen/ratesv1"
-
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/examples/rpc/gen/ratesv1"
 )
 
 func TestGetRate(t *testing.T) {

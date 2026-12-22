@@ -14,6 +14,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/google/uuid"
+	"github.com/zeromicro/go-zero/core/logx/logtest"
+	"github.com/zeromicro/go-zero/rest"
+
 	"example.com/backend/examples/invitations/internal/handler"
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/internal/types"
@@ -21,10 +25,6 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
-
-	"github.com/google/uuid"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 const (
@@ -282,7 +282,7 @@ func checkResponse(t *testing.T, res *http.Response, status int, code string) re
 		Code   string `json:"code"`
 		Title  string `json:"title"`
 	}
-	if r.Method == "HEAD" {
+	if r.Method == http.MethodHead {
 		if len(body) != 0 {
 			t.Fatalf("HEAD returned %s", body)
 		}
@@ -528,7 +528,7 @@ func TestRecoverWithoutResponseBody(t *testing.T) {
 	retry := post(t, s, " "+payload)
 	retry.Header.Set("Authorization", "Bearer refreshed")
 	id := create(t, s, retry)
-	if first.StatusCode != 201 || first.Header.Get("Location") != collection+"/"+id {
+	if first.StatusCode != http.StatusCreated || first.Header.Get("Location") != collection+"/"+id {
 		t.Fatalf("first reply %d %v, recovered %s", first.StatusCode, first.Header, id)
 	}
 	send(t, s, post(t, s, `{"email":"new@example.test"}`), 422, "idempotency_payload_mismatch").hides(t, id)

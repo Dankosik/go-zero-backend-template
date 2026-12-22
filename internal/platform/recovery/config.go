@@ -11,7 +11,7 @@ import (
 var ErrConfig = errors.New("recovery_config_invalid")
 
 func Load(path string, target any) error {
-	f, err := os.Open(path)
+	f, err := os.Open(path) //nolint:gosec // G304: operator-supplied recovery configuration path
 	if err != nil {
 		return ErrConfig
 	}

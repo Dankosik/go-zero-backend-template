@@ -24,10 +24,12 @@ import (
 	"time"
 )
 
-const image = "quay.io/keycloak/keycloak@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222"
-const oidcPath = "/realms/p15/protocol/openid-connect"
-const clientA = "invitations-web"
-const clientB = "other-web"
+const (
+	image    = "quay.io/keycloak/keycloak@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222"
+	oidcPath = "/realms/p15/protocol/openid-connect"
+	clientA  = "invitations-web"
+	clientB  = "other-web"
+)
 
 type object = map[string]any
 
@@ -72,7 +74,7 @@ type realm struct {
 }
 
 func (k *realm) capture(res *http.Response) error {
-	if res.Request.URL.Path != oidcPath+"/token" || res.StatusCode != 200 {
+	if res.Request.URL.Path != oidcPath+"/token" || res.StatusCode != http.StatusOK {
 		return nil
 	}
 	data, err := io.ReadAll(res.Body)
@@ -82,7 +84,7 @@ func (k *realm) capture(res *http.Response) error {
 	}
 	res.Body = io.NopCloser(bytes.NewReader(data))
 	var p pair
-	if err = json.Unmarshal(data, &p); err != nil {
+	if err := json.Unmarshal(data, &p); err != nil {
 		return err
 	}
 	k.tokens.Store(&p)
@@ -162,7 +164,7 @@ func start(t *testing.T, app http.Handler) *realm {
 		res, err := client.Get(backend.String() + "/realms/master")
 		if err == nil {
 			_ = res.Body.Close()
-			if res.StatusCode == 200 {
+			if res.StatusCode == http.StatusOK {
 				break
 			}
 		}
@@ -206,13 +208,17 @@ func (k *realm) api(t *testing.T, method, path string, body, result any) {
 func (k *realm) provision(t *testing.T) string {
 	k.api(t, "POST", "", object{
 		"id": "p15", "realm": "p15", "enabled": true, "accessTokenLifespan": 16, "revokeRefreshToken": true, "refreshTokenMaxReuse": 0,
-		"users": []object{{"username": "alex", "enabled": true, "email": "alex@example.test", "emailVerified": true, "firstName": "Alex", "lastName": "Test",
-			"credentials": []object{{"type": "password", "value": k.password, "temporary": false}}}},
+		"users": []object{{
+			"username": "alex", "enabled": true, "email": "alex@example.test", "emailVerified": true, "firstName": "Alex", "lastName": "Test",
+			"credentials": []object{{"type": "password", "value": k.password, "temporary": false}},
+		}},
 	}, nil)
 	k.api(t, "POST", "/p15/client-scopes", object{"name": "read", "protocol": "openid-connect", "attributes": object{"include.in.token.scope": "true"}}, nil)
 	for client, secret := range k.secret {
-		attrs := object{"pkce.code.challenge.method": "S256", "access.token.header.type.rfc9068": "true",
-			"post.logout.redirect.uris": k.origin + "/auth/signed-out"}
+		attrs := object{
+			"pkce.code.challenge.method": "S256", "access.token.header.type.rfc9068": "true",
+			"post.logout.redirect.uris": k.origin + "/auth/signed-out",
+		}
 		callback, audience := "/other", "other-api"
 		if client == clientA {
 			attrs["backchannel.logout.url"] = k.origin + "/auth/backchannel-logout"
@@ -226,10 +232,14 @@ func (k *realm) provision(t *testing.T) string {
 			"redirectUris": []string{k.origin + callback}, "attributes": attrs,
 			"defaultClientScopes": []string{"basic", "read"}, "optionalClientScopes": []string{},
 			"protocolMappers": []object{
-				{"name": "audience", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
-					"config": object{"included.custom.audience": audience, "access.token.claim": "true", "id.token.claim": "false"}},
-				{"name": "client_id", "protocol": "openid-connect", "protocolMapper": "oidc-hardcoded-claim-mapper",
-					"config": object{"claim.name": "client_id", "claim.value": client, "jsonType.label": "String", "access.token.claim": "true", "id.token.claim": "false"}},
+				{
+					"name": "audience", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
+					"config": object{"included.custom.audience": audience, "access.token.claim": "true", "id.token.claim": "false"},
+				},
+				{
+					"name": "client_id", "protocol": "openid-connect", "protocolMapper": "oidc-hardcoded-claim-mapper",
+					"config": object{"claim.name": "client_id", "claim.value": client, "jsonType.label": "String", "access.token.claim": "true", "id.token.claim": "false"},
+				},
 			},
 		}, nil)
 	}

@@ -15,12 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/examples/rpc/gen/ratesv1"
-	"example.com/backend/internal/platform/peer"
-	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/web"
-	"example.com/backend/tests/fixtures/mtls"
-
 	"github.com/zeromicro/go-zero/rest"
 	"golang.org/x/net/dns/dnsmessage"
 	"google.golang.org/grpc"
@@ -29,6 +23,12 @@ import (
 	"google.golang.org/grpc/metadata"
 	grpcpeer "google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/examples/rpc/gen/ratesv1"
+	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/web"
+	"example.com/backend/tests/fixtures/mtls"
 )
 
 const ratesRoute = "rates.route.test"
@@ -146,7 +146,7 @@ func TestPeerRestart(t *testing.T) {
 		overlap = append(overlap, ca...)
 	}
 	for _, mount := range []string{dir, next} {
-		if err := os.WriteFile(peerFiles(mount, "server").CAFile, overlap, 0600); err != nil {
+		if err := os.WriteFile(peerFiles(mount, "server").CAFile, overlap, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -38,7 +38,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 	for _, rel := range platformDirs {
 		copyTreeForAdoption(t, filepath.Join(root, rel), filepath.Join(dir, rel), nil)
 	}
-	copyTreeForAdoption(t, filepath.Join(root, "examples/payments"), filepath.Join(dir, "services/payments"), map[string]bool{
+	copyTreeForAdoption(t, filepath.Join(root, "examples", "payments"), filepath.Join(dir, "services", "payments"), map[string]bool{
 		"integration": true,
 	})
 
@@ -46,9 +46,9 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 	check(t, err)
 	goSumBytes, err := os.ReadFile(filepath.Join(root, "go.sum"))
 	check(t, err)
-	check(t, os.WriteFile(filepath.Join(dir, "go.mod"), goModBytes, 0600))
+	check(t, os.WriteFile(filepath.Join(dir, "go.mod"), goModBytes, 0o600))
 	runInDir(t, dir, "go", "mod", "edit", "-module=example.com/acme-payments")
-	check(t, os.WriteFile(filepath.Join(dir, "go.sum"), goSumBytes, 0600))
+	check(t, os.WriteFile(filepath.Join(dir, "go.sum"), goSumBytes, 0o600))
 
 	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil || d.IsDir() || !strings.HasSuffix(path, ".go") {
@@ -61,7 +61,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		updated := strings.ReplaceAll(string(raw), "example.com/backend/examples/payments", "example.com/acme-payments/services/payments")
 		updated = strings.ReplaceAll(updated, "example.com/backend/", "example.com/acme-payments/")
 		if updated != string(raw) {
-			return os.WriteFile(path, []byte(updated), 0600)
+			return os.WriteFile(path, []byte(updated), 0o600)
 		}
 		return nil
 	})
@@ -145,7 +145,7 @@ func copyTreeForAdoption(t *testing.T, src, dst string, skipDirs map[string]bool
 			if skipDirs != nil && skipDirs[d.Name()] {
 				return filepath.SkipDir
 			}
-			return os.MkdirAll(filepath.Join(dst, rel), 0750)
+			return os.MkdirAll(filepath.Join(dst, rel), 0o750)
 		}
 		if strings.HasSuffix(d.Name(), "_test.go") && strings.Contains(src, "internal/platform") {
 			return nil
@@ -154,7 +154,7 @@ func copyTreeForAdoption(t *testing.T, src, dst string, skipDirs map[string]bool
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(filepath.Join(dst, rel), data, 0600)
+		return os.WriteFile(filepath.Join(dst, rel), data, 0o600)
 	})
 	check(t, err)
 }

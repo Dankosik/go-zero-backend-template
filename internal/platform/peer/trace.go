@@ -8,7 +8,6 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
@@ -75,7 +74,7 @@ func (c traceparentCarrier) Set(key, value string) {
 	metadata.MD(c).Set("traceparent", value)
 }
 
-func (c traceparentCarrier) Keys() []string {
+func (traceparentCarrier) Keys() []string {
 	return []string{"traceparent"}
 }
 
@@ -111,7 +110,7 @@ func splitFullMethod(fullMethod string) (string, string) {
 }
 
 func validPeerName(name string) bool {
-	if len(name) == 0 || len(name) > 32 {
+	if name == "" || len(name) > 32 {
 		return false
 	}
 	if name[0] < 'a' || name[0] > 'z' {
@@ -147,17 +146,6 @@ func rpcOutcome(err error, budgetExhausted bool) string {
 	default:
 		return "failed"
 	}
-}
-
-func finishSpan(span trace.Span, code codes.Code, extra ...attribute.KeyValue) {
-	attrs := make([]attribute.KeyValue, 0, len(extra)+1)
-	attrs = append(attrs, attribute.Int("rpc.grpc.status_code", int(code)))
-	attrs = append(attrs, extra...)
-	span.SetAttributes(attrs...)
-	if code != codes.OK {
-		span.SetStatus(otelcodes.Error, code.String())
-	}
-	span.End()
 }
 
 func recordServerMetrics(ctx context.Context, svc, method string, code codes.Code, accessReason, opOutcome string, elapsed time.Duration) {

@@ -18,8 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/web"
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
@@ -27,6 +25,9 @@ import (
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/web"
 )
 
 func config() local.Config {
@@ -62,7 +63,7 @@ func mountRoutes(t *testing.T, server *web.Server, routes ...rest.Route) http.Ha
 
 func get(serve http.HandlerFunc, path string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
-	serve(w, httptest.NewRequest(http.MethodGet, path, nil))
+	serve(w, httptest.NewRequest(http.MethodGet, path, http.NoBody))
 	return w
 }
 
@@ -112,7 +113,7 @@ func TestAdmissionHeldAcrossRoutesUntilHandlerReturns(t *testing.T) {
 			<-release
 		}},
 		rest.Route{Method: "GET", Path: "/other", Handler: func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(204)
+			w.WriteHeader(http.StatusNoContent)
 		}},
 	)
 	go func() {
@@ -140,7 +141,7 @@ func TestHandlerCanRejectBeforeBodyProcessing(t *testing.T) {
 		web.Problem(w, 401)
 	}})
 	body := strings.NewReader(strings.Repeat("x", 512))
-	r := httptest.NewRequest("POST", "/", body)
+	r := httptest.NewRequest(http.MethodPost, "/", body)
 	r.Header.Set("Content-Encoding", "gzip")
 	w := httptest.NewRecorder()
 	serve(w, r)
@@ -331,7 +332,7 @@ func TestPanicAfterCommitAbortsWithoutAppendingProblem(t *testing.T) {
 					t.Fatal("committed response was not safely aborted")
 				}
 			}()
-			serve(w, httptest.NewRequest("GET", "/", nil))
+			serve(w, httptest.NewRequest(http.MethodGet, "/", http.NoBody))
 		})
 	}
 }
@@ -636,7 +637,7 @@ func TestUploadAfterAccessCheck(t *testing.T) {
 				t.Logf("remaining before read: %s", time.Until(deadline))
 				if web.Decode(w, r, c.MaxBytes, &input{}) {
 					operations.Add(1)
-					w.WriteHeader(201)
+					w.WriteHeader(http.StatusCreated)
 				}
 			}}))
 			web.ConfigureServerForTest(server.Config, c.Server())
@@ -739,7 +740,7 @@ func TestAllowUsesCleanedPathAndAllRegisteredMethods(t *testing.T) {
 		}},
 		rest.Route{Method: "PATCH", Path: "/items/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Allow", "GET")
-			w.WriteHeader(405)
+			w.WriteHeader(http.StatusMethodNotAllowed)
 			_, _ = io.WriteString(w, "handler rejection")
 		}},
 	)
@@ -748,7 +749,7 @@ func TestAllowUsesCleanedPathAndAllRegisteredMethods(t *testing.T) {
 	checkAllow(t, w.Header(), "POST", "PUT")
 
 	rejected := httptest.NewRecorder()
-	serve(rejected, httptest.NewRequest("DELETE", "/items/42", nil))
+	serve(rejected, httptest.NewRequest(http.MethodDelete, "/items/42", http.NoBody))
 	checkProblem(t, rejected, 405, "method_not_allowed")
 	checkAllow(t, rejected.Header(), "GET", "PATCH")
 	checkProblem(t, get(serve, "/items/42/extra"), 404, "not_found")
@@ -767,7 +768,7 @@ func TestAllowUsesCleanedPathAndAllRegisteredMethods(t *testing.T) {
 		{"DELETE", rejected.Body.String(), []string{"GET", "PATCH"}},
 		{"PATCH", "handler rejection", []string{"GET"}},
 	} {
-		req, err := http.NewRequestWithContext(t.Context(), tc.method, server.URL+"/items/42", nil)
+		req, err := http.NewRequestWithContext(t.Context(), tc.method, server.URL+"/items/42", http.NoBody)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -777,7 +778,7 @@ func TestAllowUsesCleanedPathAndAllRegisteredMethods(t *testing.T) {
 		}
 		body, err := io.ReadAll(res.Body)
 		res.Body.Close()
-		if err != nil || res.StatusCode != 405 || string(body) != tc.body {
+		if err != nil || res.StatusCode != http.StatusMethodNotAllowed || string(body) != tc.body {
 			t.Fatalf("%s returned %d %q (%v)", tc.method, res.StatusCode, body, err)
 		}
 		if tc.method == "DELETE" && res.Header.Get("Content-Type") != "application/problem+json" {
@@ -911,7 +912,7 @@ func TestHTTP2ReusesConnectionAfterUploadFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			next.Body.Close()
-			if next.StatusCode != 200 || connections.Load() != 1 {
+			if next.StatusCode != http.StatusOK || connections.Load() != 1 {
 				t.Fatalf("after %d got %s on connection %d", status, next.Status, connections.Load())
 			}
 		})
@@ -936,7 +937,7 @@ func TestImplicitResponseBeforeUpload(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
-	if err != nil || resp.StatusCode != 200 || !resp.Close || resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" || string(body) != "ready" {
+	if err != nil || resp.StatusCode != http.StatusOK || !resp.Close || resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" || string(body) != "ready" {
 		t.Fatalf("unexpected implicit reply: %s %v %q %v", resp.Status, resp.Header, body, err)
 	}
 }

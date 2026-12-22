@@ -8,9 +8,10 @@ import (
 	"testing/synctest"
 	"time"
 
+	"google.golang.org/grpc/connectivity"
+
 	"example.com/backend/examples/rpc/calculations/internal/logic"
 	"example.com/backend/internal/platform/runtime"
-	"google.golang.org/grpc/connectivity"
 )
 
 func TestCloseRatesOnCatalogFailure(t *testing.T) {

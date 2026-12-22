@@ -13,15 +13,15 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/examples/inventory/internal/handler"
-	"example.com/backend/examples/inventory/internal/stock"
-	"example.com/backend/internal/platform/idempotency"
-	"example.com/backend/internal/platform/postgres"
-
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
+
+	"example.com/backend/examples/inventory/internal/handler"
+	"example.com/backend/examples/inventory/internal/stock"
+	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/postgres"
 )
 
 type beforeTargetRead struct {
@@ -837,10 +837,14 @@ func TestInventoryAuthorizationAndExistenceConcealment(t *testing.T) {
 			method, path, body string
 		}{
 			{http.MethodGet, "/v1/reservations/" + targetID.String(), ""},
-			{http.MethodPost, "/v1/reservations/" + targetID.String() + "/confirm",
-				`{"orderId":"` + uuid.Must(uuid.NewV7()).String() + `","reason":"payment_settled","evidenceRef":"probe"}`},
-			{http.MethodPost, "/v1/reservations/" + targetID.String() + "/release",
-				`{"orderId":"` + uuid.Must(uuid.NewV7()).String() + `","reason":"payment_declined","evidenceRef":"probe"}`},
+			{
+				http.MethodPost, "/v1/reservations/" + targetID.String() + "/confirm",
+				`{"orderId":"` + uuid.Must(uuid.NewV7()).String() + `","reason":"payment_settled","evidenceRef":"probe"}`,
+			},
+			{
+				http.MethodPost, "/v1/reservations/" + targetID.String() + "/release",
+				`{"orderId":"` + uuid.Must(uuid.NewV7()).String() + `","reason":"payment_declined","evidenceRef":"probe"}`,
+			},
 		} {
 			key := ""
 			if tc.method == http.MethodPost {

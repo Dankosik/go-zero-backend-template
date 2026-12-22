@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -75,7 +76,7 @@ func checkStandaloneBind(t *testing.T, bin string) {
 	defer l.Close()
 	addr := l.Addr().String()
 	file := filepath.Join(t.TempDir(), marker+".yaml")
-	if err := os.WriteFile(file, configYAML("local", addr, ""), 0600); err != nil {
+	if err := os.WriteFile(file, configYAML("local", addr, ""), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -91,7 +92,7 @@ func checkStandaloneBind(t *testing.T, bin string) {
 func checkInvalidStartup(t *testing.T, bin string) {
 	t.Run("namedPipe", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), marker+".yaml")
-		if err := syscall.Mkfifo(path, 0600); err != nil {
+		if err := syscall.Mkfifo(path, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
@@ -131,7 +132,7 @@ func checkInvalidStartup(t *testing.T, bin string) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), marker+".yaml")
-			if err := os.WriteFile(path, tc.yaml, 0600); err != nil {
+			if err := os.WriteFile(path, tc.yaml, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -156,7 +157,7 @@ func start(t *testing.T, bin, addr, peer string) *process {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "local.yaml")
-	if err := os.WriteFile(path, configYAML("local", addr, peer), 0600); err != nil {
+	if err := os.WriteFile(path, configYAML("local", addr, peer), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	p := &process{cmd: exec.Command(bin, "-f", path)}
@@ -249,7 +250,7 @@ func send(req *http.Request) response {
 	body, err := io.ReadAll(res.Body)
 	media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	if strings.Contains(fmt.Sprint(res.Header), marker) {
-		err = fmt.Errorf("private marker in response headers")
+		err = errors.New("private marker in response headers")
 	}
 	return response{res.StatusCode, media, body, err, res.Header.Get("Traceparent")}
 }

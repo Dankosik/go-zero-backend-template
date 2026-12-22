@@ -3,14 +3,14 @@ package browserconfirm
 import (
 	"context"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"example.com/backend/examples/browser-confirm/internal/handler"
 	"example.com/backend/examples/browser-confirm/internal/svc"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpool.Pool) (*web.Server, error) {

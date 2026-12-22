@@ -265,7 +265,7 @@ func (c *Client) sendCharge(ctx context.Context, idemKey, attemptID string, body
 	httpReq.Header.Set("User-Agent", userAgent)
 	httpReq.Header.Set("Idempotency-Key", idemKey)
 	if attemptID != "" {
-		httpReq.Header.Set("X-Attempt-ID", attemptID)
+		httpReq.Header.Set("X-Attempt-Id", attemptID)
 	}
 
 	resp, err := c.http.Do(httpReq)
@@ -326,7 +326,7 @@ func (c *Client) Inquire(ctx context.Context, paymentID, providerChargeID string
 		}
 		endpoint = c.baseURL + "/v1/charges?merchant_ref=" + url.QueryEscape(paymentID)
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
 	if err != nil {
 		return provider.InquiryResult{}, &provider.Error{
 			Kind: provider.OutcomeInquiryUnavailable,
@@ -441,11 +441,11 @@ func invalidReply() *provider.Error {
 }
 
 func (c *Client) parseCharge(wc wireCharge, replayed bool) (provider.ChargeResult, error) {
-	if !cleanWireField(wc.ID, 128) || !cleanWireField(wc.MerchantRef, 128) ||
+	if !cleanWireField(wc.ID) || !cleanWireField(wc.MerchantRef) ||
 		wc.AmountMinor <= 0 || len(wc.Currency) != 3 {
 		return provider.ChargeResult{}, invalidReply()
 	}
-	if wc.DeclineCode != "" && !cleanWireField(wc.DeclineCode, 128) {
+	if wc.DeclineCode != "" && !cleanWireField(wc.DeclineCode) {
 		return provider.ChargeResult{}, invalidReply()
 	}
 	var status provider.ChargeStatus
@@ -456,7 +456,7 @@ func (c *Client) parseCharge(wc wireCharge, replayed bool) (provider.ChargeResul
 		status = provider.StatusSucceeded
 	case string(provider.StatusDeclined):
 		status = provider.StatusDeclined
-		if !cleanWireField(wc.DeclineCode, 128) {
+		if !cleanWireField(wc.DeclineCode) {
 			return provider.ChargeResult{}, invalidReply()
 		}
 	default:
@@ -517,8 +517,8 @@ func classifyInquiryFailure(status int) error {
 	}
 }
 
-func cleanWireField(s string, maxLen int) bool {
-	return s != "" && len(s) <= maxLen && strings.TrimSpace(s) == s && utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0
+func cleanWireField(s string) bool {
+	return s != "" && len(s) <= 128 && strings.TrimSpace(s) == s && utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0
 }
 
 func isDialError(err error) bool {
@@ -551,7 +551,7 @@ func readSecret(path string) (string, error) {
 	if err != nil || !info.Mode().IsRegular() {
 		return "", errors.New("invalid secret file")
 	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // G304: operator-configured secret file path
 	if err != nil {
 		return "", err
 	}
@@ -573,7 +573,7 @@ func loadRoots(caFile string) (*x509.CertPool, error) {
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, errors.New("invalid ca file")
 	}
-	pemBytes, err := os.ReadFile(caFile)
+	pemBytes, err := os.ReadFile(caFile) //nolint:gosec // G304: operator-configured CA bundle path
 	if err != nil {
 		return nil, err
 	}

@@ -5,11 +5,12 @@ import (
 	"encoding/json"
 	"log/slog"
 
-	"example.com/backend/internal/platform/runtime/correlation"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"github.com/riverqueue/river/rivertype"
+
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 const MaxAttempts = 10

@@ -3,11 +3,11 @@ package catalog_test
 import (
 	"testing"
 
-	"example.com/backend/examples/rpc/catalog"
-	"example.com/backend/examples/rpc/gen/catalogv1"
-
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/examples/rpc/catalog"
+	"example.com/backend/examples/rpc/gen/catalogv1"
 )
 
 func TestGetOffer(t *testing.T) {

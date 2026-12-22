@@ -160,7 +160,7 @@ func TestLoadApprovalSecurityGuards(t *testing.T) {
 	dir := t.TempDir()
 	const payload = `{"decision_id":"10000000-0000-7000-8000-0000000000aa","payment_id":"20000000-0000-7000-8000-0000000000bb","action":"inspect","actor":"ops-pay","reason":"triage"}`
 	good := filepath.Join(dir, "good.json")
-	if err := os.WriteFile(good, []byte(payload), 0600); err != nil {
+	if err := os.WriteFile(good, []byte(payload), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := payrecover.LoadApproval(good, "ops-pay"); err != nil {
@@ -170,14 +170,14 @@ func TestLoadApprovalSecurityGuards(t *testing.T) {
 		t.Fatalf("actor mismatch got %v, want ErrDenied", err)
 	}
 	loose := filepath.Join(dir, "loose.json")
-	if err := os.WriteFile(loose, []byte(payload), 0644); err != nil {
+	if err := os.WriteFile(loose, []byte(payload), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := payrecover.LoadApproval(loose, "ops-pay"); !errors.Is(err, payrecover.ErrDenied) {
 		t.Fatalf("world-readable file got %v, want ErrDenied", err)
 	}
 	unknown := filepath.Join(dir, "unknown.json")
-	if err := os.WriteFile(unknown, []byte(`{"decision_id":"10000000-0000-7000-8000-0000000000aa","payment_id":"20000000-0000-7000-8000-0000000000bb","action":"inspect","actor":"ops-pay","reason":"triage","unexpected":1}`), 0600); err != nil {
+	if err := os.WriteFile(unknown, []byte(`{"decision_id":"10000000-0000-7000-8000-0000000000aa","payment_id":"20000000-0000-7000-8000-0000000000bb","action":"inspect","actor":"ops-pay","reason":"triage","unexpected":1}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := payrecover.LoadApproval(unknown, "ops-pay"); !errors.Is(err, payrecover.ErrDenied) {

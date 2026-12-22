@@ -11,14 +11,13 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/tests/fixtures/oidc"
+	"github.com/google/uuid"
+	"github.com/zeromicro/go-zero/core/logx/logtest"
 
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/internal/types"
-
-	"github.com/google/uuid"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
+	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/tests/fixtures/oidc"
 )
 
 func invitationIssuer(t *testing.T) (*identitytest.Provider, *identity.Trust, identity.Profile) {

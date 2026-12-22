@@ -1,15 +1,15 @@
 package rpcaccess
 
 import (
+	"github.com/zeromicro/go-zero/zrpc"
+	"google.golang.org/grpc"
+	health "google.golang.org/grpc/health/grpc_health_v1"
+
 	"example.com/backend/examples/rpc/gen/ratesv1"
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/runtime"
-
-	"github.com/zeromicro/go-zero/zrpc"
-	"google.golang.org/grpc"
-	health "google.golang.org/grpc/health/grpc_health_v1"
 )
 
 type Grant = delegation.Grant

@@ -8,15 +8,15 @@ import (
 	"os"
 	"time"
 
+	"github.com/zeromicro/go-zero/core/logx"
+	"github.com/zeromicro/go-zero/core/proc"
+
 	"example.com/backend/examples/messaging/audit/internal/consumer"
 	"example.com/backend/examples/messaging/internal/drafted"
 	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
-
-	"github.com/zeromicro/go-zero/core/logx"
-	"github.com/zeromicro/go-zero/core/proc"
 )
 
 type config struct {
@@ -83,7 +83,7 @@ func run(ctx context.Context, file string) (err error) {
 		return err
 	}
 	defer func() {
-		drain, done := context.WithTimeout(context.Background(), time.Second)
+		drain, done := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer done()
 		err = errors.Join(err, client.Drain(drain))
 	}()

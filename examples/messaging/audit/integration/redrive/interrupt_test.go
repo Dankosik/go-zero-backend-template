@@ -15,13 +15,13 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/inbox/consume"
-	"example.com/backend/internal/platform/inbox/redrive"
-	"example.com/backend/tests/fixtures/pgtest"
-
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/backend/internal/platform/inbox/consume"
+	"example.com/backend/internal/platform/inbox/redrive"
+	"example.com/backend/tests/fixtures/pgtest"
 )
 
 type barrier struct {

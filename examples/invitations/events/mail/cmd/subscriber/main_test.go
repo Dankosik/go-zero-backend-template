@@ -1,8 +1,9 @@
 package main
 
 import (
-	"example.com/backend/internal/platform/runtime"
 	"testing"
+
+	"example.com/backend/internal/platform/runtime"
 )
 
 func TestSubscriberConfigLoadsExampleYAML(t *testing.T) {

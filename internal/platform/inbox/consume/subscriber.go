@@ -6,10 +6,10 @@ import (
 	"math/rand/v2"
 	"time"
 
-	"example.com/backend/internal/platform/event"
-
 	js "github.com/nats-io/nats.go/jetstream"
 	"github.com/zeromicro/go-zero/core/logx"
+
+	"example.com/backend/internal/platform/event"
 )
 
 const (
@@ -29,14 +29,14 @@ func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsu
 		if err != nil {
 			cancel()
 			if ctx.Err() != nil {
-				return nil
+				return nil //nolint:nilerr // clean subscriber shutdown on parent context cancellation
 			}
 			return errors.New("inbox pull failed")
 		}
 		msg := <-batch.Messages()
 		cancel()
 		if ctx.Err() != nil {
-			return nil
+			return nil //nolint:nilerr // clean subscriber shutdown on parent context cancellation
 		}
 		if err := batch.Error(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
 			return errors.New("inbox fetch failed")
@@ -54,7 +54,7 @@ func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsu
 			Final:   md.NumDelivered >= uint64(info.Config.MaxDeliver),
 		}
 		if ctx.Err() != nil {
-			return nil
+			return nil //nolint:nilerr // clean subscriber shutdown on parent context cancellation
 		}
 		if err := s.consume(ctx, msg, d, &info.Config, md.NumDelivered, apply); err != nil {
 			return err

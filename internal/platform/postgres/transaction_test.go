@@ -9,13 +9,13 @@ import (
 	"testing/synctest"
 	"time"
 
-	"example.com/backend/internal/platform/postgres"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"example.com/backend/internal/platform/postgres"
 )
 
-type unsentCommit struct{ error }
+type unsentCommitError struct{ error }
 
 func TestWorkContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -36,7 +36,7 @@ func TestWorkContext(t *testing.T) {
 	})
 }
 
-func (unsentCommit) SafeToRetry() bool { return true }
+func (unsentCommitError) SafeToRetry() bool { return true }
 
 type transaction struct {
 	pgx.Tx
@@ -66,7 +66,7 @@ func TestCommitOutcome(t *testing.T) {
 		cause, outcome error
 	}{
 		{"success", nil, nil},
-		{"unsent", unsentCommit{io.ErrClosedPipe}, postgres.ErrCommitAborted},
+		{"unsent", unsentCommitError{io.ErrClosedPipe}, postgres.ErrCommitAborted},
 		{"rollback", pgx.ErrTxCommitRollback, postgres.ErrCommitAborted},
 		{"serialization", &pgconn.PgError{Code: "40001"}, postgres.ErrCommitAborted},
 		{"deadlock", &pgconn.PgError{Code: "40P01"}, postgres.ErrCommitAborted},

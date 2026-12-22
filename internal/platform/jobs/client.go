@@ -8,9 +8,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"example.com/backend/internal/platform/jobs/enqueue"
-	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
@@ -21,6 +18,10 @@ import (
 	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
+
+	"example.com/backend/internal/platform/jobs/enqueue"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
 )
 
 const jobScopeName = "example.com/backend/internal/platform/jobs"
@@ -223,7 +224,7 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 
 type admission struct {
 	river.MiddlewareDefaults
-	parent   context.Context
+	parent   context.Context //nolint:containedctx // worker lifecycle context checked on job admission
 	stopWait time.Duration
 }
 
@@ -313,13 +314,13 @@ func startJobSpan(ctx context.Context, job *rivertype.JobRow, parent, opRef stri
 	tracer := otel.Tracer(jobScopeName)
 	remote := local.ParseTraceparent(parent)
 	if !remote.IsValid() {
-		return tracer.Start(ctx, "river.attempt", trace.WithNewRoot(), trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(attrs...))
+		return tracer.Start(ctx, "river.attempt", trace.WithNewRoot(), trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(attrs...)) //nolint:spancheck // caller ends returned span
 	}
 	delayed := !job.CreatedAt.IsZero() && job.ScheduledAt.After(job.CreatedAt.Add(time.Second))
 	if job.Attempt <= 1 && !delayed {
-		return tracer.Start(trace.ContextWithRemoteSpanContext(ctx, remote), "river.attempt", trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(attrs...))
+		return tracer.Start(trace.ContextWithRemoteSpanContext(ctx, remote), "river.attempt", trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(attrs...)) //nolint:spancheck // caller ends returned span
 	}
-	return tracer.Start(ctx, "river.attempt", trace.WithNewRoot(), trace.WithSpanKind(trace.SpanKindConsumer),
+	return tracer.Start(ctx, "river.attempt", trace.WithNewRoot(), trace.WithSpanKind(trace.SpanKindConsumer), //nolint:spancheck // caller ends returned span
 		trace.WithLinks(trace.Link{SpanContext: remote}), trace.WithAttributes(attrs...))
 }
 
@@ -333,7 +334,7 @@ type safeTokenError string
 func (e safeTokenError) Error() string { return string(e) }
 
 func validReasonToken(s string) bool {
-	if len(s) == 0 || len(s) > 64 {
+	if s == "" || len(s) > 64 {
 		return false
 	}
 	for i := range len(s) {
@@ -353,49 +354,49 @@ func validReasonToken(s string) bool {
 	return true
 }
 
-func directSafeReason(err error) (error, bool) {
+func directSafeReason(err error) error {
 	switch err {
 	case ErrNotAuthorized, ErrBrokerUnavailable, ErrRejected, ErrUnconfirmed, //nolint:errorlint // single-chain unwrap intentionally refuses joined errors
 		ErrMailRejected, ErrMailAuthOrDomain, ErrMailRateLimited, ErrMailUnavailable,
 		ErrMailUnconfirmed, ErrMailInvalidReply, ErrMailConcurrent, ErrMailConflict,
 		ErrMailRenderFailed, ErrMailReconciliationRequired, ErrMailRevokedAfterUncertain,
 		ErrMailRecipientMissing, ErrMailSourceUnavailable:
-		return err, true
+		return err
 	}
 	if re, ok := err.(ReasonError); ok { //nolint:errorlint // rejects wrapped ReasonError values that may carry private details
 		if _, wraps := err.(interface{ Unwrap() error }); wraps {
-			return nil, false
+			return nil
 		}
 		if _, wraps := err.(interface{ Unwrap() []error }); wraps {
-			return nil, false
+			return nil
 		}
 		code := re.JobReason()
 		if validReasonToken(code) && re.Error() == code {
-			return safeTokenError(code), true
+			return safeTokenError(code)
 		}
 	}
-	return nil, false
+	return nil
 }
 
-func safeReason(err error) (error, bool) {
+func safeReason(err error) error {
 	for ; err != nil; err = errors.Unwrap(err) {
-		if reason, ok := directSafeReason(err); ok {
-			return reason, true
+		if reason := directSafeReason(err); reason != nil {
+			return reason
 		}
 	}
-	return nil, false
+	return nil
 }
 
 func classifyFailure(ctx context.Context, err error) (string, error) {
 	orig := err
 	for ; err != nil; err = errors.Unwrap(err) {
 		if cancel, ok := err.(*river.JobCancelError); ok { //nolint:errorlint // single-chain unwrap intentionally refuses joined errors
-			if reason, ok := safeReason(cancel.Unwrap()); ok {
+			if reason := safeReason(cancel.Unwrap()); reason != nil {
 				return "cancelled", river.JobCancel(reason)
 			}
 			return "cancelled", river.JobCancel(errFailed)
 		}
-		if reason, ok := directSafeReason(err); ok {
+		if reason := directSafeReason(err); reason != nil {
 			return "failed", reason
 		}
 		switch err {
@@ -411,7 +412,7 @@ func classifyFailure(ctx context.Context, err error) (string, error) {
 	if errors.Is(orig, postgres.ErrCommitUnknown) {
 		return "failed", errCommitUnknown
 	}
-	switch kind, _ := postgres.Classify(context.Background(), orig); kind {
+	switch kind, _ := postgres.Classify(context.WithoutCancel(ctx), orig); kind {
 	case postgres.Target:
 		return "failed", errTargetRejected
 	case postgres.Unavailable:

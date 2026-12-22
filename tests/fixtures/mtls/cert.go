@@ -78,5 +78,5 @@ func WriteServer(dir, serverName string, now time.Time, roles ...string) error {
 }
 
 func write(dir, name, kind string, data []byte) error {
-	return os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0600)
+	return os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0o600)
 }

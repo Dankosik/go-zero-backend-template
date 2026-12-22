@@ -16,7 +16,7 @@ import (
 )
 
 func (t *Trust) fetch() (map[string]*rsa.PublicKey, error) {
-	req, err := http.NewRequestWithContext(t.ctx, http.MethodGet, t.cfg.Issuer+"/protocol/openid-connect/certs", nil)
+	req, err := http.NewRequestWithContext(t.ctx, http.MethodGet, t.cfg.Issuer+"/protocol/openid-connect/certs", http.NoBody)
 	if err != nil {
 		return nil, err
 	}

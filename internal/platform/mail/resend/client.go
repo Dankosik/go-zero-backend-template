@@ -133,7 +133,7 @@ func New(cfg Config) (*Client, error) {
 	}, nil
 }
 
-func (c *Client) ProviderName() string {
+func (*Client) ProviderName() string {
 	return providerName
 }
 
@@ -144,7 +144,7 @@ func (c *Client) DedupeScope() string {
 	return c.dedupeScope
 }
 
-func (c *Client) IdempotencyWindow() time.Duration {
+func (*Client) IdempotencyWindow() time.Duration {
 	return idempotencyWindow
 }
 
@@ -329,7 +329,7 @@ func (c *Client) Retrieve(ctx context.Context, emailID string) (EmailStatus, err
 		strings.ContainsAny(emailID, "/?#\r\n\x00") {
 		return EmailStatus{}, jobs.ErrMailRejected
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/emails/"+url.PathEscape(emailID), nil)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/emails/"+url.PathEscape(emailID), http.NoBody)
 	if err != nil {
 		return EmailStatus{}, jobs.ErrMailRejected
 	}
@@ -418,7 +418,7 @@ func readSecret(path string) (string, error) {
 	if err != nil || !info.Mode().IsRegular() {
 		return "", errors.New("invalid secret file")
 	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // G304: operator-configured secret file path
 	if err != nil {
 		return "", err
 	}
@@ -440,7 +440,7 @@ func loadRoots(caFile string) (*x509.CertPool, error) {
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, errors.New("invalid ca file")
 	}
-	pemBytes, err := os.ReadFile(caFile)
+	pemBytes, err := os.ReadFile(caFile) //nolint:gosec // G304: operator-configured CA bundle path
 	if err != nil {
 		return nil, err
 	}

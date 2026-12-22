@@ -2,5 +2,9 @@ target-version = "py311"
 line-length = 120
 
 [lint]
-select = ["E", "F", "W", "I", "B", "UP", "SIM", "PLW"]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "PLE", "PLW", "RUF", "C4", "PIE", "S"]
 ignore = ["E501"]
+
+[lint.per-file-ignores]
+"dev/*.py" = ["S603", "S607"]
+"tests/**/*.py" = ["S101", "S603", "S607"]

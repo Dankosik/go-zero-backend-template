@@ -20,6 +20,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zeromicro/go-zero/core/logx/logtest"
+	"github.com/zeromicro/go-zero/rest"
+
 	payenqueue "example.com/backend/examples/payments/enqueue"
 	"example.com/backend/examples/payments/httpprovider"
 	payapp "example.com/backend/examples/payments/internal/app"
@@ -33,11 +39,6 @@ import (
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/paymenttest"
 	"example.com/backend/tests/fixtures/pgtest"
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 type commitTracer struct {
@@ -52,7 +53,7 @@ func (c *commitTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pg
 	return ctx
 }
 
-func (c *commitTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+func (*commitTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 type nthCommitTracer struct {
 	target  int
@@ -74,7 +75,7 @@ func (c *nthCommitTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data
 	return ctx
 }
 
-func (c *nthCommitTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+func (*nthCommitTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 type syncBuffer struct {
 	mu  sync.Mutex
@@ -144,7 +145,7 @@ func postPayment(t *testing.T, baseURL, idemKey string, body map[string]any) (in
 
 func getPayment(t *testing.T, baseURL, paymentID string) (int, svc.PaymentView) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/v1/payments/"+paymentID, nil)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/v1/payments/"+paymentID, http.NoBody)
 	check(t, err)
 	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
 	check(t, err)
@@ -317,7 +318,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			"Postgres":      appCfg,
 		})
 		check(t, err)
-		check(t, os.WriteFile(apiCfgPath, apiCfgBytes, 0600))
+		check(t, os.WriteFile(apiCfgPath, apiCfgBytes, 0o600))
 
 		workerCfgPath := filepath.Join(t.TempDir(), "worker.yaml")
 		workerCfgBytes, err := json.Marshal(map[string]any{
@@ -326,7 +327,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			"DispatchSettleWaitMillis": 50,
 		})
 		check(t, err)
-		check(t, os.WriteFile(workerCfgPath, workerCfgBytes, 0600))
+		check(t, os.WriteFile(workerCfgPath, workerCfgBytes, 0o600))
 
 		var api1Buf, worker1Buf syncBuffer
 		api1 := exec.Command(apiBin, "-f", apiCfgPath)
@@ -414,7 +415,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			"Postgres":      appCfg,
 		})
 		check(t, err)
-		check(t, os.WriteFile(apiCfgPath2, apiCfgBytes2, 0600))
+		check(t, os.WriteFile(apiCfgPath2, apiCfgBytes2, 0o600))
 
 		var api2Buf, worker2Buf syncBuffer
 		api2 := exec.Command(apiBin, "-f", apiCfgPath2)
@@ -787,7 +788,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		approvalPath := filepath.Join(t.TempDir(), "approval.json")
 		approvalRaw, err := json.Marshal(approval)
 		check(t, err)
-		check(t, os.WriteFile(approvalPath, approvalRaw, 0600))
+		check(t, os.WriteFile(approvalPath, approvalRaw, 0o600))
 		recCfgPath := filepath.Join(t.TempDir(), "recover.json")
 		recCfgRaw, err := json.Marshal(map[string]any{
 			"Postgres":                 workerCfg,
@@ -798,7 +799,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			"DispatchSettleWaitMillis": 10,
 		})
 		check(t, err)
-		check(t, os.WriteFile(recCfgPath, recCfgRaw, 0600))
+		check(t, os.WriteFile(recCfgPath, recCfgRaw, 0o600))
 		stdout, err := exec.CommandContext(ctx, recoverBin, "-f", recCfgPath).Output()
 		check(t, err)
 		for _, secret := range []string{sim.APIKey, sim.OperatorAPIKey, "tok_synth_ok"} {
@@ -1636,7 +1637,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 						"DispatchSettleWaitMillis": 50,
 					})
 					check(t, err)
-					check(t, os.WriteFile(configPath, settings, 0600))
+					check(t, os.WriteFile(configPath, settings, 0o600))
 					_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args @> jsonb_build_object('payment_id', $1::text)`, acc.PaymentID)
 					check(t, err)
 					var logs syncBuffer
@@ -1894,7 +1895,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 				"DispatchSettleWaitMillis": 50,
 			})
 			check(t, err)
-			check(t, os.WriteFile(shortWorkerCfgPath, shortWorkerBytes, 0600))
+			check(t, os.WriteFile(shortWorkerCfgPath, shortWorkerBytes, 0o600))
 
 			var w1Buf syncBuffer
 			w1 := exec.Command(workerBin, "-f", shortWorkerCfgPath)
@@ -1948,7 +1949,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 				"DispatchSettleWaitMillis": 50,
 			})
 			check(t, err)
-			check(t, os.WriteFile(normalWorkerCfgPath, normalWorkerBytes, 0600))
+			check(t, os.WriteFile(normalWorkerCfgPath, normalWorkerBytes, 0o600))
 			var w2Buf syncBuffer
 			w2 := exec.Command(workerBin, "-f", normalWorkerCfgPath)
 			w2.Stdout = &w2Buf
@@ -1990,9 +1991,9 @@ func TestPaymentSchemaUpgradeAndVariantABoundary(t *testing.T) {
 	check(t, err)
 
 	stage1 := t.TempDir()
-	check(t, os.MkdirAll(filepath.Join(stage1, "migrations"), 0750))
-	check(t, os.WriteFile(filepath.Join(stage1, "migrations", "00001_river.sql"), mig001, 0600))
-	check(t, os.WriteFile(filepath.Join(stage1, "verify.sql"), []byte("SELECT true;\n"), 0600))
+	check(t, os.MkdirAll(filepath.Join(stage1, "migrations"), 0o750))
+	check(t, os.WriteFile(filepath.Join(stage1, "migrations", "00001_river.sql"), mig001, 0o600))
+	check(t, os.WriteFile(filepath.Join(stage1, "verify.sql"), []byte("SELECT true;\n"), 0o600))
 
 	t.Run("compatibleUpgradePreservesDeclinedHistoryAndRejectsOldPartialIndex", func(t *testing.T) {
 		c := pgtest.Start(t)

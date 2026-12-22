@@ -11,6 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/protobuf/proto"
+
 	"example.com/backend/examples/messaging/audit/internal/consumer"
 	"example.com/backend/examples/messaging/internal/drafted"
 	v1 "example.com/backend/examples/messaging/internal/gen/events/orders/v1"
@@ -19,11 +24,6 @@ import (
 	"example.com/backend/internal/platform/inbox/redrive"
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/tests/fixtures/pgtest"
-
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"google.golang.org/protobuf/proto"
 )
 
 var audit = redrive.Handler{Apply: consumer.Apply, Match: consumer.Match}
@@ -61,8 +61,10 @@ func capture(t *testing.T, pool *pgxpool.Pool, d inbox.Delivery, reason inbox.Re
 	t.Helper()
 	ctx := t.Context()
 	check(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return inbox.CaptureTx(ctx, tx, d, reason) }))
-	a := redrive.Approval{ID: uuid.NewString(), Consumer: d.LogicalConsumer, Actor: "oncall",
-		Reason: "decoder repaired", Action: "redrive", Budget: 2}
+	a := redrive.Approval{
+		ID: uuid.NewString(), Consumer: d.LogicalConsumer, Actor: "oncall",
+		Reason: "decoder repaired", Action: "redrive", Budget: 2,
+	}
 	check(t, pool.QueryRow(ctx, `SELECT quarantine_id::text FROM app.inbox_quarantine
 		WHERE logical_consumer=$1 AND stream_sequence=$2`, d.LogicalConsumer, d.Sequence).Scan(&a.CaseID))
 	return a
@@ -97,7 +99,7 @@ func TestRedriveDisposition(t *testing.T) {
 	file := t.TempDir() + "/inspect.json"
 	raw, err := json.Marshal(map[string]any{"Postgres": cluster.Config("audit_worker"), "Approval": a})
 	check(t, err)
-	check(t, os.WriteFile(file, raw, 0600))
+	check(t, os.WriteFile(file, raw, 0o600))
 	out, err := exec.CommandContext(ctx, "go", "run", "../../cmd/audit-redrive", "-f", file).CombinedOutput()
 	if err != nil || bytes.Contains(out, []byte("sensitive-probe")) {
 		t.Fatalf("inspection failed or disclosed evidence: %v", err)

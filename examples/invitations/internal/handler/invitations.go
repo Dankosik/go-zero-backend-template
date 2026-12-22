@@ -4,14 +4,14 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/google/uuid"
+
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
-
-	"github.com/google/uuid"
 )
 
 const maxInvitationBytes = 4096

@@ -13,6 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zeromicro/go-zero/rest"
+
 	"example.com/backend/examples/browser-confirm"
 	"example.com/backend/examples/browser-confirm/internal/handler"
 	"example.com/backend/examples/browser-confirm/internal/svc"
@@ -22,12 +28,6 @@ import (
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/pgtest"
-
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 const (
@@ -200,12 +200,12 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 	login := func(t *testing.T, api http.Handler, idp *identitytest.Provider) (*http.Cookie, string) {
 		t.Helper()
 		w := httptest.NewRecorder()
-		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+"/auth/login", nil))
+		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+"/auth/login", http.NoBody))
 		if w.Code != http.StatusFound {
 			t.Fatalf("login returned %d", w.Code)
 		}
 		cb := idp.Authorize(t, w.Header().Get("Location"), "employee", "sid-1")
-		cbReq := httptest.NewRequest(http.MethodGet, cb, nil)
+		cbReq := httptest.NewRequest(http.MethodGet, cb, http.NoBody)
 		for _, c := range w.Result().Cookies() {
 			cbReq.AddCookie(c)
 		}
@@ -223,7 +223,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 		if sess == nil {
 			t.Fatal("missing session cookie")
 		}
-		sReq := httptest.NewRequest(http.MethodGet, origin+"/auth/session", nil)
+		sReq := httptest.NewRequest(http.MethodGet, origin+"/auth/session", http.NoBody)
 		sReq.AddCookie(sess)
 		w = httptest.NewRecorder()
 		api.ServeHTTP(w, sReq)
@@ -242,7 +242,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 	t.Run("readiness", func(t *testing.T) {
 		api, _, pool := setupServer(t, nil, nil)
 		w := httptest.NewRecorder()
-		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+"/readyz", nil))
+		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+"/readyz", http.NoBody))
 		if w.Code != http.StatusOK {
 			t.Fatalf("readyz returned %d, want 200", w.Code)
 		}
@@ -250,7 +250,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 			t.Fatal(err)
 		}
 		w = httptest.NewRecorder()
-		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+"/readyz", nil))
+		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+"/readyz", http.NoBody))
 		if w.Code != http.StatusServiceUnavailable {
 			t.Fatalf("readyz without confirmations returned %d, want 503", w.Code)
 		}
@@ -258,7 +258,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 			t.Fatal(err)
 		}
 		w = httptest.NewRecorder()
-		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+"/readyz", nil))
+		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+"/readyz", http.NoBody))
 		if w.Code != http.StatusOK {
 			t.Fatalf("readyz after restore returned %d, want 200", w.Code)
 		}
@@ -274,7 +274,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 		r.Header.Set("Origin", origin)
 		r.Header.Set("Sec-Fetch-Site", "same-origin")
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("X-CSRF-Token", csrf)
+		r.Header.Set("X-Csrf-Token", csrf)
 		r.AddCookie(sess)
 		w := httptest.NewRecorder()
 		api.ServeHTTP(w, r)
@@ -303,7 +303,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 		r.Header.Set("Origin", origin)
 		r.Header.Set("Sec-Fetch-Site", "same-origin")
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("X-CSRF-Token", csrf)
+		r.Header.Set("X-Csrf-Token", csrf)
 		r.AddCookie(sess)
 		w := httptest.NewRecorder()
 		api.ServeHTTP(w, r)

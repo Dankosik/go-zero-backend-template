@@ -18,10 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/telemetry"
-	"example.com/backend/internal/platform/web"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/core/logx"
@@ -31,6 +27,11 @@ import (
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/protobuf/proto"
+
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/telemetry"
+	"example.com/backend/internal/platform/web"
 )
 
 func saveGlobals(t *testing.T) {
@@ -51,7 +52,7 @@ func writeCertPEM(t *testing.T, cert *x509.Certificate) string {
 	t.Helper()
 	file := filepath.Join(t.TempDir(), "ca.pem")
 	data := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
-	if err := os.WriteFile(file, data, 0600); err != nil {
+	if err := os.WriteFile(file, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return file
@@ -111,7 +112,7 @@ func TestConfigValidation(t *testing.T) {
 		t.Fatalf("rejected disabled config: %v", err)
 	}
 	badFile := filepath.Join(t.TempDir(), "bad.pem")
-	if err := os.WriteFile(badFile, []byte("not pem"), 0600); err != nil {
+	if err := os.WriteFile(badFile, []byte("not pem"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for name, cfg := range map[string]telemetry.Config{
@@ -133,7 +134,7 @@ func TestConfigValidation(t *testing.T) {
 		t.Fatal("accepted invalid service name")
 	}
 	yamlFile := filepath.Join(t.TempDir(), "service.yaml")
-	if err := os.WriteFile(yamlFile, []byte("Telemetry:\n  Enabled: true\n  Endpoint: "+endpoint+"\n  CAFile: "+caFile+"\n  SampleRatio: 1\n"), 0600); err != nil {
+	if err := os.WriteFile(yamlFile, []byte("Telemetry:\n  Enabled: true\n  Endpoint: "+endpoint+"\n  CAFile: "+caFile+"\n  SampleRatio: 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var loaded struct{ Telemetry *telemetry.Config }
@@ -383,7 +384,7 @@ func TestCollectorOutageNeverBlocksRequestsOrShutdown(t *testing.T) {
 	startReq := time.Now()
 	for range 100 {
 		w := httptest.NewRecorder()
-		router.Serve(w, httptest.NewRequest("GET", "/ping", nil))
+		router.Serve(w, httptest.NewRequest(http.MethodGet, "/ping", http.NoBody))
 		if w.Code != http.StatusOK {
 			t.Fatalf("request failed during collector outage: %d", w.Code)
 		}

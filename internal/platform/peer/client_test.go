@@ -10,8 +10,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"example.com/backend/internal/platform/runtime"
-
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -19,6 +17,8 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+
+	"example.com/backend/internal/platform/runtime"
 )
 
 func TestClientReservesTimeForCaller(t *testing.T) {

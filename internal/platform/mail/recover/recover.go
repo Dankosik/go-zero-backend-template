@@ -9,17 +9,18 @@ import (
 	"strings"
 	"time"
 
-	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
-	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
-	mailtemplate "example.com/backend/internal/platform/mail/template"
-	mailworker "example.com/backend/internal/platform/mail/worker"
-	"example.com/backend/internal/platform/postgres"
 	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river/rivertype"
+
+	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
+	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
+	mailtemplate "example.com/backend/internal/platform/mail/template"
+	mailworker "example.com/backend/internal/platform/mail/worker"
+	"example.com/backend/internal/platform/postgres"
 )
 
 const defaultDispatchSettleWait = 15 * time.Second
@@ -916,15 +917,21 @@ func loadDecisions(ctx context.Context, tx pgx.Tx, deliveryID string) (priorSumm
 	if err != nil {
 		return priorSummary{}, err
 	}
-	var s priorSummary
-	var r DecisionRecord
-	_, err = pgx.ForEachRow(rows, []any{
-		&r.DecisionID, &r.Action, &r.Actor, &r.Reason, &r.DependentOutcome,
-		&r.EvidenceRef, &r.RiskAcknowledged, &r.PriorStatus, &r.PriorJobState, &r.PriorAttemptCount,
-		&r.PriorJobAttempt, &r.ProviderName, &r.ProviderMessageID, &r.VerificationMode,
-		&r.ReplacementDeliveryID, &r.DecidedAt,
-	}, func() error {
-		s.records = append(s.records, r)
+	records, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (DecisionRecord, error) {
+		var r DecisionRecord
+		err := row.Scan(
+			&r.DecisionID, &r.Action, &r.Actor, &r.Reason, &r.DependentOutcome,
+			&r.EvidenceRef, &r.RiskAcknowledged, &r.PriorStatus, &r.PriorJobState, &r.PriorAttemptCount,
+			&r.PriorJobAttempt, &r.ProviderName, &r.ProviderMessageID, &r.VerificationMode,
+			&r.ReplacementDeliveryID, &r.DecidedAt,
+		)
+		return r, err
+	})
+	if err != nil {
+		return priorSummary{}, err
+	}
+	s := priorSummary{records: records}
+	for _, r := range records {
 		switch r.Action {
 		case ActionRetry, ActionRetryIdempotent:
 			s.operatorRetries++
@@ -936,10 +943,6 @@ func loadDecisions(ctx context.Context, tx pgx.Tx, deliveryID string) (priorSumm
 		case ActionConfirmAccepted:
 			s.hasConfirm = true
 		}
-		return nil
-	})
-	if err != nil {
-		return priorSummary{}, err
 	}
 	return s, nil
 }

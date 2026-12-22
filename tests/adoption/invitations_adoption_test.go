@@ -11,8 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"example.com/backend/tests/fixtures/adoptiontest"
 	"golang.org/x/mod/modfile"
+
+	"example.com/backend/tests/fixtures/adoptiontest"
 )
 
 const productService = "examples/invitations"

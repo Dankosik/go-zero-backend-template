@@ -11,9 +11,6 @@ import (
 	"os"
 	"time"
 
-	"example.com/backend/internal/platform/endpoint"
-	"example.com/backend/internal/platform/runtime"
-
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
@@ -21,6 +18,9 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+
+	"example.com/backend/internal/platform/endpoint"
+	"example.com/backend/internal/platform/runtime"
 )
 
 const (
@@ -134,7 +134,9 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 		otlpmetrichttp.WithMaxResponseSize(maxCollectorResponse),
 	)
 	if err != nil {
-		_ = traceExp.Shutdown(context.Background())
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), exportTimeout)
+		defer cancel()
+		_ = traceExp.Shutdown(shutdownCtx)
 		transport.CloseIdleConnections()
 		return nil, ErrConfig
 	}
@@ -188,7 +190,7 @@ func loadRoots(file string) (*x509.CertPool, error) {
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, ErrConfig
 	}
-	pem, err := os.ReadFile(file)
+	pem, err := os.ReadFile(file) //nolint:gosec // G304: operator-configured collector CA bundle path
 	if err != nil {
 		return nil, ErrConfig
 	}
@@ -200,7 +202,7 @@ func loadRoots(file string) (*x509.CertPool, error) {
 }
 
 func validServiceName(name string) bool {
-	if len(name) == 0 || len(name) > 64 {
+	if name == "" || len(name) > 64 {
 		return false
 	}
 	for i := range len(name) {

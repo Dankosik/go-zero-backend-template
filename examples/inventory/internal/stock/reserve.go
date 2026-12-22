@@ -5,14 +5,14 @@ import (
 	"errors"
 	"time"
 
-	"example.com/backend/internal/platform/idempotency"
-	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
-
 	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
 )
 
 type reserveResult struct {
@@ -181,7 +181,7 @@ func (s Store) lookupReservation(ctx context.Context, actor Actor, req ReserveRe
 	}
 	released = true
 	conn.Release()
-	if err = s.classifyAndObserve(ctx, "replay", start, err); err != nil {
+	if err := s.classifyAndObserve(ctx, "replay", start, err); err != nil {
 		return Reservation{}, false, err
 	}
 	return saved, true, nil

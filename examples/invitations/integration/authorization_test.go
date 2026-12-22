@@ -14,18 +14,17 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/idempotency"
-	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/tests/fixtures/oidc"
-
-	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/examples/invitations/internal/types"
-
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
+
+	"example.com/backend/examples/invitations/internal/svc"
+	"example.com/backend/examples/invitations/internal/types"
+	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/tests/fixtures/oidc"
 )
 
 const changed = `{"email":"second@example.test"}`
@@ -74,7 +73,8 @@ func (site *invitationSite) mount(t *testing.T, pool *pgxpool.Pool, team string)
 	}
 	t.Cleanup(trust.Close)
 	api := new(replica)
-	inv := svc.Invitations{DB: pool,
+	inv := svc.Invitations{
+		DB: pool,
 		AfterCreate: func(context.Context, pgx.Tx, string) error {
 			api.writes.Add(1)
 			if api.beforeCommit != nil {
@@ -211,12 +211,24 @@ func TestProtectedInvitation(t *testing.T) {
 	}
 	checkAccessLog(t, signals, []accessOutcome{
 		{401, "", ""},
-		{403, "user", "action_denied"}, {403, "user", "action_denied"}, {403, "user", "action_denied"},
-		{403, "user", "resource_denied"}, {201, "user", "allowed"}, {200, "user", "allowed"},
-		{403, "user", "action_denied"}, {403, "user", "action_denied"}, {403, "user", "action_denied"}, {200, "user", "allowed"},
-		{404, "user", "resource_denied"}, {403, "user", "replay_denied"}, {403, "user", "replay_denied"},
-		{201, "user", "allowed"}, {422, "user", "allowed"}, {503, "user", "source_unavailable"},
-		{503, "user", "source_unavailable"}, {403, "user", "action_denied"},
+		{403, "user", "action_denied"},
+		{403, "user", "action_denied"},
+		{403, "user", "action_denied"},
+		{403, "user", "resource_denied"},
+		{201, "user", "allowed"},
+		{200, "user", "allowed"},
+		{403, "user", "action_denied"},
+		{403, "user", "action_denied"},
+		{403, "user", "action_denied"},
+		{200, "user", "allowed"},
+		{404, "user", "resource_denied"},
+		{403, "user", "replay_denied"},
+		{403, "user", "replay_denied"},
+		{201, "user", "allowed"},
+		{422, "user", "allowed"},
+		{503, "user", "source_unavailable"},
+		{503, "user", "source_unavailable"},
+		{403, "user", "action_denied"},
 	})
 	site.count(t, 1)
 	var dbOpRef string

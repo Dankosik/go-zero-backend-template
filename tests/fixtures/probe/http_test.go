@@ -12,9 +12,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/zeromicro/go-zero/rest"
+
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 func TestSendRequest(t *testing.T) {
@@ -187,11 +188,11 @@ func TestOptionalPeerRecovery(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/readyz", "/livez":
-			w.WriteHeader(200)
+			w.WriteHeader(http.StatusOK)
 		case "/final":
 			if calls.Add(1) <= 2 {
 				w.Header().Set("Content-Type", "application/problem+json")
-				w.WriteHeader(503)
+				w.WriteHeader(http.StatusServiceUnavailable)
 				_, _ = fmt.Fprint(w, `{"code":"offline","status":503,"title":"Dependency unavailable"}`)
 				return
 			}

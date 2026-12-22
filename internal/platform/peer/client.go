@@ -7,17 +7,19 @@ import (
 	"net/netip"
 	"time"
 
-	"example.com/backend/internal/platform/endpoint"
-	"example.com/backend/internal/platform/runtime"
-
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/zrpc"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	health "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/internal/platform/endpoint"
+	"example.com/backend/internal/platform/runtime"
 )
 
 func Connect(c local.Config, p local.Peer) (*grpc.ClientConn, error) {
@@ -145,6 +147,7 @@ func callBudget(peerName string, timeout time.Duration, reserveCaller bool) grpc
 				attribute.String("rpc.method", methodName),
 			),
 		)
+		defer span.End()
 		err := invoke(injectTraceContext(spanCtx), method, req, reply, conn, opts...)
 		if ctx.Err() != nil {
 			err = status.FromContextError(ctx.Err()).Err()
@@ -154,7 +157,13 @@ func callBudget(peerName string, timeout time.Duration, reserveCaller bool) grpc
 		elapsed := time.Since(start)
 		code := status.Code(err)
 		outcome := rpcOutcome(err, false)
-		finishSpan(span, code, attribute.String("rpc.outcome", outcome))
+		span.SetAttributes(
+			attribute.Int("rpc.grpc.status_code", int(code)),
+			attribute.String("rpc.outcome", outcome),
+		)
+		if code != codes.OK {
+			span.SetStatus(otelcodes.Error, code.String())
+		}
 		observeClientCall(spanCtx, peerName, svcName, methodName, method, err, false, elapsed)
 		return err
 	}

@@ -91,9 +91,11 @@ func (l *lab) releaseJob(t *testing.T, d delivery) string {
 
 func (l *lab) prepareJob(t *testing.T, d delivery) string {
 	t.Helper()
-	return l.create(t, "65532:65532", "/release/migrate", []string{"--workdir", "/release",
+	return l.create(t, "65532:65532", "/release/migrate", []string{
+		"--workdir", "/release",
 		"--mount", bind(d.path, "/release"), "--mount", bind(l.scratch+"/notes_migrator", "/run/migration"),
-		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS=127.0.0.1:5432"}, d.runtime,
+		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS=127.0.0.1:5432",
+	}, d.runtime,
 		"--release", d.revision, d.image, d.hash)
 }
 
@@ -144,9 +146,9 @@ func (l *lab) rejectDelivery(t *testing.T, d delivery) {
 			write(t, bad.path+"/verify.sql", []byte("SELECT true;"))
 		case "binary":
 			binary := bad.path + "/migrate"
-			check(t, os.Chmod(binary, 0755))
+			check(t, os.Chmod(binary, 0o755))
 			write(t, binary, append(read(t, binary), 0))
-			check(t, os.Chmod(binary, 0555))
+			check(t, os.Chmod(binary, 0o555))
 		}
 		reject(name, bad)
 	}

@@ -335,12 +335,12 @@ func testRefreshProviderFailures(t *testing.T) {
 			f.provider.Refresh(func(w http.ResponseWriter, r *http.Request) {
 				switch tc.name {
 				case "invalid-grant":
-					w.WriteHeader(400)
+					w.WriteHeader(http.StatusBadRequest)
 					_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"provider-secret"}`))
 				case "lost-response":
 					panic(http.ErrAbortHandler)
 				default:
-					w.WriteHeader(503)
+					w.WriteHeader(http.StatusServiceUnavailable)
 				}
 			})
 			f.check(t, a, cookie, true, tc.immediate)
@@ -360,8 +360,10 @@ func testRefreshProviderFailures(t *testing.T) {
 func testRefreshRejectsChangedGrants(t *testing.T) {
 	f := newSessionTest(t)
 	s := f.replica(t)
-	for _, name := range []string{"issuer", "audience", "client", "subject", "sid", "signature", "expired",
-		"broader-scope", "missing-scope", "nonce", "id-subject", "id-sid", "missing-refresh", "same-refresh"} {
+	for _, name := range []string{
+		"issuer", "audience", "client", "subject", "sid", "signature", "expired",
+		"broader-scope", "missing-scope", "nonce", "id-subject", "id-sid", "missing-refresh", "same-refresh",
+	} {
 		t.Run(name, func(t *testing.T) {
 			cookie := f.login(t, s, "device-a")
 			p := f.provider

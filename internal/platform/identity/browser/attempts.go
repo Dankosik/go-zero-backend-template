@@ -8,11 +8,11 @@ import (
 	"net/http"
 	"time"
 
-	"example.com/backend/internal/platform/identity/bearer"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/oauth2"
+
+	"example.com/backend/internal/platform/identity/bearer"
 )
 
 const bindingCookie = "__Host-authorization"

@@ -8,15 +8,16 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+
 	payenqueue "example.com/backend/examples/payments/enqueue"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/riverqueue/river"
 )
 
 const (
@@ -150,7 +151,7 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 	lookupStart := time.Now()
 	if saved, err := idempotency.Lookup(work, s.Pool, scope); err == nil {
 		replayed, err := s.replay(work, s.Pool, actor, saved, req)
-		if err = s.classifyAndObserve(work, "replay", lookupStart, err); err != nil {
+		if err := s.classifyAndObserve(work, "replay", lookupStart, err); err != nil {
 			return AcceptedPayment{}, "", err
 		}
 		return replayed, idempotency.OutcomeReplayed, nil
@@ -187,7 +188,7 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 		if !inserted {
 			replayStart := time.Now()
 			winner, err := s.replay(work, tx, actor, saved, req)
-			if err = s.classifyAndObserve(work, "replay", replayStart, err); err != nil {
+			if err := s.classifyAndObserve(work, "replay", replayStart, err); err != nil {
 				return startResult{}, false, err
 			}
 			return startResult{accepted: winner, outcome: idempotency.OutcomeReplayedRace}, false, nil
@@ -261,7 +262,7 @@ func (s *Service) GetPayment(ctx context.Context, actor Actor, paymentID string)
 	return v, nil
 }
 
-func (s *Service) replay(ctx context.Context, db idempotency.RowQuerier, actor Actor, saved idempotency.Receipt, req StartRequest) (AcceptedPayment, error) {
+func (*Service) replay(ctx context.Context, db idempotency.RowQuerier, actor Actor, saved idempotency.Receipt, req StartRequest) (AcceptedPayment, error) {
 	var accepted AcceptedPayment
 	if saved.ResponseVersion != 1 || saved.HTTPStatus != http.StatusAccepted ||
 		jsonv2.Unmarshal(saved.Response, &accepted, jsonv2.RejectUnknownMembers(true)) != nil ||

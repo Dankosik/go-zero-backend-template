@@ -11,17 +11,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zeromicro/go-zero/rest"
+
 	"example.com/backend/examples/booking"
 	"example.com/backend/examples/booking/internal/handler"
 	"example.com/backend/examples/booking/internal/svc"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
-
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
@@ -39,7 +39,7 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 				Customer: func(context.Context) (uuid.UUID, error) { return uuid.Nil, tc.err },
 			})
 			w := httptest.NewRecorder()
-			h(w, httptest.NewRequest(http.MethodGet, "/v1/reservations/count", nil))
+			h(w, httptest.NewRequest(http.MethodGet, "/v1/reservations/count", http.NoBody))
 			var problem struct {
 				Status int    `json:"status"`
 				Code   string `json:"code"`
@@ -127,7 +127,7 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 			Customer: func(context.Context) (uuid.UUID, error) { return uuid.New(), nil },
 		})
 		w := httptest.NewRecorder()
-		h(w, httptest.NewRequest(http.MethodGet, "/v1/reservations/count", nil))
+		h(w, httptest.NewRequest(http.MethodGet, "/v1/reservations/count", http.NoBody))
 		var problem struct {
 			Status int    `json:"status"`
 			Code   string `json:"code"`

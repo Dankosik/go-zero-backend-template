@@ -1,0 +1,12 @@
+[default]
+extend-ignore-re = [
+  "00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}",
+  "-[0-9a-f]{16}-[0-9a-f]{2}",
+]
+
+[default.extend-words]
+RTO = "RTO"
+Mor = "Mor"
+
+[type.go.extend-identifiers]
+allo = "allo"

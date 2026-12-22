@@ -5,13 +5,13 @@ import (
 	"errors"
 	"time"
 
+	goredis "github.com/redis/go-redis/v9"
+	"github.com/zeromicro/go-zero/core/logx"
+
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/redis"
 	"example.com/backend/internal/platform/redis/display"
 	"example.com/backend/internal/platform/runtime"
-
-	goredis "github.com/redis/go-redis/v9"
-	"github.com/zeromicro/go-zero/core/logx"
 )
 
 type Config struct {
