@@ -20,8 +20,107 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
 )
+
+type beforeTargetRead struct {
+	once sync.Once
+	win  func()
+}
+
+func (b *beforeTargetRead) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(q.SQL, "LEFT JOIN app.stock_reservation_decision") {
+		b.once.Do(b.win)
+	}
+	return ctx
+}
+
+func (*beforeTargetRead) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestDecisionCommittedBetweenReads(t *testing.T) {
+	w := newWarehouse(t)
+	ctx := t.Context()
+	actor := stock.Actor{TenantID: uuid.Must(uuid.NewV7()), PrincipalID: uuid.Must(uuid.NewV7())}
+	writer := stock.Store{DB: w.app, Authorize: allowAuthorizer}
+	for _, tc := range []struct {
+		name                  string
+		direct, confirm, deny bool
+	}{
+		{"store_release", false, false, false},
+		{"store_confirm_denied", false, true, true},
+		{"tx_confirm", true, true, false},
+		{"tx_release_denied", true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w.seed(t, actor.TenantID, tc.name, 1)
+			hold, _, err := writer.Reserve(ctx, actor, stock.ReserveRequest{
+				OrderID: uuid.Must(uuid.NewV7()), SKU: tc.name, Quantity: 1, Key: uuid.Must(uuid.NewV7()),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			decide, decideTx := writer.Release, stock.ReleaseTx
+			reason, available := stock.ReasonPaymentDeclined, int64(1)
+			if tc.confirm {
+				decide, decideTx = writer.Confirm, stock.ConfirmTx
+				reason, available = stock.ReasonPaymentSettled, 0
+			}
+			req := stock.DecisionRequest{ReservationID: hold.ID, OrderID: hold.OrderID, Key: uuid.Must(uuid.NewV7()), Reason: reason, EvidenceRef: "payment-1"}
+			var winner stock.Decision
+			var winErr error
+			cfg := w.app.Config()
+			cfg.ConnConfig.Tracer = &beforeTargetRead{win: func() {
+				winner, winErr = decide(ctx, actor, req)
+			}}
+			reader, err := pgxpool.NewWithConfig(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			authorize := func(_ context.Context, _ idempotency.RowQuerier, _ stock.Actor, _ stock.Action, r stock.Reservation) error {
+				if tc.deny && r.DecidedAt != nil {
+					return stock.ErrForbidden
+				}
+				return nil
+			}
+			var got stock.Decision
+			if tc.direct {
+				tx, beginErr := reader.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+				if beginErr != nil {
+					t.Fatal(beginErr)
+				}
+				defer func() { _ = postgres.Rollback(ctx, tx) }()
+				var changed bool
+				got, changed, err = decideTx(ctx, tx, actor, req, authorize)
+				if changed {
+					t.Fatal("duplicate command changed the reservation")
+				}
+			} else {
+				store := stock.Store{DB: reader, Authorize: authorize}
+				if tc.confirm {
+					got, err = store.Confirm(ctx, actor, req)
+				} else {
+					got, err = store.Release(ctx, actor, req)
+				}
+			}
+			if winErr != nil || winner.ReservationID != hold.ID || winner.Replayed {
+				t.Fatalf("concurrent decision did not commit: %+v, %v", winner, winErr)
+			}
+			w.assertConservation(t, actor.TenantID, tc.name, 1, available)
+			if tc.deny {
+				if !errors.Is(err, stock.ErrForbidden) || got != (stock.Decision{}) {
+					t.Fatalf("denied replay returned %+v, %v", got, err)
+				}
+				return
+			}
+			winner.Replayed = true
+			if err != nil || got != winner {
+				t.Fatalf("replay returned %+v, %v, want %+v", got, err, winner)
+			}
+		})
+	}
+}
 
 func TestReserveTxCallerManagedTxOnUnavailable(t *testing.T) {
 	w := newWarehouse(t)

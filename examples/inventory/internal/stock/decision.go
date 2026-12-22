@@ -85,21 +85,11 @@ func decideTx(ctx context.Context, tx pgx.Tx, actor Actor, outcome Outcome, req 
 	if tx == nil {
 		return Decision{}, false, postgres.ErrTarget
 	}
-	action := decisionAction(outcome)
-	if err := authorize(ctx, tx, actor, action, Reservation{}); err != nil {
-		return Decision{}, false, err
-	}
-	if saved, found, err := lookupDecisionByKey(ctx, tx, actor, outcome, action, req, authorize); err != nil || found {
+	if saved, found, err := readDecision(ctx, tx, actor, outcome, req, authorize); err != nil || found {
 		return saved, false, err
 	}
-	target, err := loadAuthorizedTarget(ctx, tx, actor, action, req, authorize)
-	if err != nil {
-		return Decision{}, false, err
-	}
-	if target.State != StateReserved {
-		return Decision{}, false, matchClosedReservation(target)
-	}
 	var decidedAt time.Time
+	var err error
 	if outcome == OutcomeConfirmed {
 		err = tx.QueryRow(ctx, `INSERT INTO app.stock_reservation_decision
 			(tenant_id, reservation_id, principal_id, request_key, outcome, reason, evidence_ref)
@@ -127,7 +117,7 @@ func decideTx(ctx context.Context, tx pgx.Tx, actor Actor, outcome Outcome, req 
 	if err == nil {
 		return Decision{
 			ReservationID: req.ReservationID,
-			OrderID:       target.OrderID,
+			OrderID:       req.OrderID,
 			Outcome:       outcome,
 			Reason:        req.Reason,
 			EvidenceRef:   req.EvidenceRef,
@@ -138,17 +128,11 @@ func decideTx(ctx context.Context, tx pgx.Tx, actor Actor, outcome Outcome, req 
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return Decision{}, false, err
 	}
-	if err := authorize(ctx, tx, actor, action, Reservation{}); err != nil {
-		return Decision{}, false, err
+	saved, found, err := readDecision(ctx, tx, actor, outcome, req, authorize)
+	if err == nil && !found {
+		return Decision{}, false, idempotency.ErrUnresolved
 	}
-	if saved, found, err := lookupDecisionByKey(ctx, tx, actor, outcome, action, req, authorize); err != nil || found {
-		return saved, false, err
-	}
-	closedTarget, err := loadAuthorizedTarget(ctx, tx, actor, action, req, authorize)
-	if err != nil {
-		return Decision{}, false, err
-	}
-	return Decision{}, false, matchClosedReservation(closedTarget)
+	return saved, false, err
 }
 
 func (s Store) lookupDecision(ctx context.Context, actor Actor, outcome Outcome, req DecisionRequest) (Decision, bool, error) {
@@ -156,30 +140,9 @@ func (s Store) lookupDecision(ctx context.Context, actor Actor, outcome Outcome,
 	if err != nil {
 		return Decision{}, false, err
 	}
-	released := false
-	defer func() {
-		if !released {
-			conn.Release()
-		}
-	}()
+	defer conn.Release()
 	start := time.Now()
-	action := decisionAction(outcome)
-	var (
-		saved Decision
-		found bool
-	)
-	err = s.Authorize(ctx, conn, actor, action, Reservation{})
-	if err == nil {
-		saved, found, err = lookupDecisionByKey(ctx, conn, actor, outcome, action, req, s.Authorize)
-		if err == nil && !found {
-			var target Reservation
-			target, err = loadAuthorizedTarget(ctx, conn, actor, action, req, s.Authorize)
-			if err == nil && target.State != StateReserved {
-				err = matchClosedReservation(target)
-			}
-		}
-	}
-	released = true
+	saved, found, err := readDecision(ctx, conn, actor, outcome, req, s.Authorize)
 	conn.Release()
 	if err != nil {
 		return Decision{}, false, s.classifyAndObserve(ctx, "replay", start, err)
@@ -238,24 +201,39 @@ func lookupDecisionByKey(ctx context.Context, db idempotency.RowQuerier, actor A
 	}, true, nil
 }
 
-func loadAuthorizedTarget(ctx context.Context, db idempotency.RowQuerier, actor Actor, action Action, req DecisionRequest, authorize Authorizer) (Reservation, error) {
+func readDecision(ctx context.Context, db idempotency.RowQuerier, actor Actor, outcome Outcome, req DecisionRequest, authorize Authorizer) (Decision, bool, error) {
+	action := decisionAction(outcome)
+	if err := authorize(ctx, db, actor, action, Reservation{}); err != nil {
+		return Decision{}, false, err
+	}
+	if saved, found, err := lookupDecisionByKey(ctx, db, actor, outcome, action, req, authorize); err != nil || found {
+		return saved, found, err
+	}
 	target, err := queryReservationByID(ctx, db, actor.TenantID, req.ReservationID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return Reservation{}, ErrNotFound
+		return Decision{}, false, ErrNotFound
 	}
 	if err != nil {
-		return Reservation{}, err
+		return Decision{}, false, err
+	}
+	if target.State != StateReserved {
+		if saved, found, err := lookupDecisionByKey(ctx, db, actor, outcome, action, req, authorize); err != nil || found {
+			return saved, found, err
+		}
 	}
 	if err := authorize(ctx, db, actor, action, target); err != nil {
 		if errors.Is(err, ErrForbidden) {
-			return Reservation{}, ErrNotFound
+			return Decision{}, false, ErrNotFound
 		}
-		return Reservation{}, err
+		return Decision{}, false, err
 	}
 	if target.OrderID != req.OrderID {
-		return Reservation{}, ErrNotFound
+		return Decision{}, false, ErrNotFound
 	}
-	return target, nil
+	if target.State != StateReserved {
+		return Decision{}, false, matchClosedReservation(target)
+	}
+	return Decision{}, false, nil
 }
 
 func matchClosedReservation(target Reservation) error {
