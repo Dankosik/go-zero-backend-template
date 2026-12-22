@@ -343,7 +343,7 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 	actor1 := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
 	actor2 := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
 
-	t.Run("confirm_blocks_late_release_and_conflicts_on_other_evidence", func(t *testing.T) {
+	t.Run("confirm_blocks_late_release_and_second_keys", func(t *testing.T) {
 		sku := "CONFIRM-1"
 		w.seed(t, tenant, sku, 1)
 		store := stock.Store{DB: w.rrApp, Authorize: allowAuthorizer}
@@ -364,21 +364,23 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 			ReservationID: res.ID, OrderID: orderID, Key: confirmKey,
 			Reason: stock.ReasonPaymentSettled, EvidenceRef: "pay-1",
 		})
-		if err != nil || !replay.Replayed {
+		if err != nil || !replay.Replayed || !replay.DecidedAt.Equal(dec.DecidedAt) {
 			t.Fatalf("Confirm replay failed: dec=%+v err=%v", replay, err)
 		}
-		dupKey, err := store.Confirm(ctx, actor2, stock.DecisionRequest{
-			ReservationID: res.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
-			Reason: stock.ReasonPaymentSettled, EvidenceRef: "pay-1",
-		})
-		if err != nil || !dupKey.Replayed {
-			t.Fatalf("Confirm second key with same evidence failed: dec=%+v err=%v", dupKey, err)
-		}
-		if _, err := store.Confirm(ctx, actor2, stock.DecisionRequest{
-			ReservationID: res.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
-			Reason: stock.ReasonPaymentSettled, EvidenceRef: "pay-other",
-		}); !errors.Is(err, stock.ErrDecisionConflict) {
-			t.Fatalf("Confirm with different evidence = %v, want ErrDecisionConflict", err)
+		for _, tc := range []struct {
+			actor    stock.Actor
+			evidence string
+		}{
+			{actor2, "pay-1"},
+			{actor1, "pay-1"},
+			{actor2, "pay-other"},
+		} {
+			if _, err := store.Confirm(ctx, tc.actor, stock.DecisionRequest{
+				ReservationID: res.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+				Reason: stock.ReasonPaymentSettled, EvidenceRef: tc.evidence,
+			}); !errors.Is(err, stock.ErrAlreadyConfirmed) {
+				t.Fatalf("Confirm second key (%+v) = %v, want ErrAlreadyConfirmed", tc, err)
+			}
 		}
 		if _, err := store.Confirm(ctx, actor1, stock.DecisionRequest{
 			ReservationID: res.ID, OrderID: orderID, Key: confirmKey,
@@ -391,6 +393,10 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-1",
 		}); !errors.Is(err, stock.ErrAlreadyConfirmed) {
 			t.Fatalf("late Release after Confirm = %v, want ErrAlreadyConfirmed", err)
+		}
+		got, err := store.Get(ctx, actor2, res.ID)
+		if err != nil || got.State != stock.StateConfirmed || got.Reason != stock.ReasonPaymentSettled || got.EvidenceRef != "pay-1" || got.DecidedAt == nil {
+			t.Fatalf("Get confirmed reservation = (res=%+v, err=%v)", got, err)
 		}
 		w.assertConservation(t, tenant, sku, 1, 0)
 	})
@@ -529,6 +535,19 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 		}
 		w.assertConservation(t, tenant, sku, 1, 1)
 
+		k2 := uuid.Must(uuid.NewV7())
+		if _, err := store.Release(ctx, actor1, stock.DecisionRequest{
+			ReservationID: h1.ID, OrderID: order1, Key: k2,
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-1",
+		}); !errors.Is(err, stock.ErrAlreadyReleased) {
+			t.Fatalf("Release(H1, K2) = %v, want ErrAlreadyReleased", err)
+		}
+		gotH1, err := store.Get(ctx, actor1, h1.ID)
+		if err != nil || gotH1.State != stock.StateReleased || gotH1.Reason != stock.ReasonPaymentDeclined || gotH1.EvidenceRef != "pay-decl-1" || gotH1.DecidedAt == nil {
+			t.Fatalf("Get(H1) after K2 = (res=%+v, err=%v)", gotH1, err)
+		}
+		w.assertConservation(t, tenant, sku, 1, 1)
+
 		order2 := uuid.Must(uuid.NewV7())
 		h2, _, err := store.Reserve(ctx, actor2, stock.ReserveRequest{OrderID: order2, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
 		if err != nil {
@@ -536,20 +555,18 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 		}
 		w.assertConservation(t, tenant, sku, 1, 0)
 
-		for _, tc := range []struct {
-			actor stock.Actor
-			key   uuid.UUID
-		}{
-			{actor1, relKey},
-			{actor2, uuid.Must(uuid.NewV7())},
-		} {
-			late, err := store.Release(ctx, tc.actor, stock.DecisionRequest{
-				ReservationID: h1.ID, OrderID: order1, Key: tc.key,
-				Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-1",
-			})
-			if err != nil || !late.Replayed || late.ReservationID != h1.ID {
-				t.Fatalf("late Release(H1) after H2 failed: dec=%+v err=%v", late, err)
-			}
+		late, err := store.Release(ctx, actor1, stock.DecisionRequest{
+			ReservationID: h1.ID, OrderID: order1, Key: relKey,
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-1",
+		})
+		if err != nil || !late.Replayed || late.ReservationID != h1.ID {
+			t.Fatalf("late Release(H1, K1) after H2 failed: dec=%+v err=%v", late, err)
+		}
+		if _, err := store.Release(ctx, actor2, stock.DecisionRequest{
+			ReservationID: h1.ID, OrderID: order1, Key: uuid.Must(uuid.NewV7()),
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-1",
+		}); !errors.Is(err, stock.ErrAlreadyReleased) {
+			t.Fatalf("late Release(H1, otherKey) after H2 = %v, want ErrAlreadyReleased", err)
 		}
 		w.assertConservation(t, tenant, sku, 1, 0)
 
@@ -578,6 +595,38 @@ func TestInventoryConfirmAndRelease(t *testing.T) {
 			t.Fatalf("H2 unexpectedly changed: res=%+v err=%v", gotH2, err)
 		}
 		w.assertConservation(t, tenant, sku, 1, 0)
+
+		dec2, err := store.Release(ctx, actor1, stock.DecisionRequest{
+			ReservationID: h2.ID, OrderID: order2, Key: k2,
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-2",
+		})
+		if err != nil || dec2.Replayed || dec2.ReservationID != h2.ID || dec2.Outcome != stock.OutcomeReleased {
+			t.Fatalf("Release(H2, K2) = (dec=%+v, err=%v), want fresh release on H2", dec2, err)
+		}
+		w.assertConservation(t, tenant, sku, 1, 1)
+
+		dec2Retry, err := store.Release(ctx, actor1, stock.DecisionRequest{
+			ReservationID: h2.ID, OrderID: order2, Key: k2,
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-2",
+		})
+		if err != nil || !dec2Retry.Replayed || dec2Retry.ReservationID != h2.ID {
+			t.Fatalf("Release(H2, K2) replay = (dec=%+v, err=%v)", dec2Retry, err)
+		}
+		if _, err := store.Release(ctx, actor1, stock.DecisionRequest{
+			ReservationID: h1.ID, OrderID: order1, Key: k2,
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-1",
+		}); !errors.Is(err, idempotency.ErrMismatch) {
+			t.Fatalf("Release(H1, K2) after K2 bound to H2 = %v, want ErrMismatch", err)
+		}
+		gotH1After, err := store.Get(ctx, actor1, h1.ID)
+		if err != nil || gotH1After.State != stock.StateReleased || gotH1After.EvidenceRef != "pay-decl-1" {
+			t.Fatalf("H1 unexpectedly changed after H2 release: res=%+v err=%v", gotH1After, err)
+		}
+		gotH2After, err := store.Get(ctx, actor2, h2.ID)
+		if err != nil || gotH2After.State != stock.StateReleased || gotH2After.EvidenceRef != "pay-decl-2" {
+			t.Fatalf("H2 after release = (res=%+v, err=%v)", gotH2After, err)
+		}
+		w.assertConservation(t, tenant, sku, 1, 1)
 	})
 
 	t.Run("release_vs_reserve_epq", func(t *testing.T) {
@@ -742,10 +791,23 @@ func TestInventoryHTTPWorkflow(t *testing.T) {
 		t.Fatalf("outsider GET = %d, want 404", outsiderW.Code)
 	}
 
-	confirmW := call(http.MethodPost, "/v1/reservations/"+created.ID.String()+"/confirm", "buyer1", uuid.Must(uuid.NewV7()).String(),
+	confirmKey := uuid.Must(uuid.NewV7()).String()
+	confirmW := call(http.MethodPost, "/v1/reservations/"+created.ID.String()+"/confirm", "buyer1", confirmKey,
 		`{"orderId":"`+order1+`","reason":"payment_settled","evidenceRef":"pay-http-1"}`)
 	if confirmW.Code != http.StatusOK {
 		t.Fatalf("confirm = %d body=%s, want 200", confirmW.Code, confirmW.Body.String())
+	}
+
+	replayConfirmW := call(http.MethodPost, "/v1/reservations/"+created.ID.String()+"/confirm", "buyer1", confirmKey,
+		`{"orderId":"`+order1+`","reason":"payment_settled","evidenceRef":"pay-http-1"}`)
+	if replayConfirmW.Code != http.StatusOK {
+		t.Fatalf("confirm original-key replay = %d body=%s, want 200", replayConfirmW.Code, replayConfirmW.Body.String())
+	}
+
+	secondKeyConfirmW := call(http.MethodPost, "/v1/reservations/"+created.ID.String()+"/confirm", "buyer1", uuid.Must(uuid.NewV7()).String(),
+		`{"orderId":"`+order1+`","reason":"payment_settled","evidenceRef":"pay-http-1"}`)
+	if secondKeyConfirmW.Code != http.StatusConflict {
+		t.Fatalf("confirm second key = %d body=%s, want 409", secondKeyConfirmW.Code, secondKeyConfirmW.Body.String())
 	}
 
 	getW := call(http.MethodGet, "/v1/reservations/"+created.ID.String(), "buyer1", "", "")

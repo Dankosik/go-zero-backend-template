@@ -34,7 +34,6 @@ var (
 	ErrUnavailable           = errors.New("stock unavailable")
 	ErrAlreadyConfirmed      = errors.New("reservation already confirmed")
 	ErrAlreadyReleased       = errors.New("reservation already released")
-	ErrDecisionConflict      = errors.New("reservation closed with different evidence")
 	ErrDependencyTimeout     = errors.New("inventory database timed out")
 	ErrDependencyUnavailable = errors.New("inventory database unavailable")
 	errQuery                 = errors.New("inventory query failed")
@@ -254,8 +253,6 @@ func commandResult(ctx context.Context, err error) (error, string) {
 		return ErrAlreadyConfirmed, "already_confirmed"
 	case errors.Is(err, ErrAlreadyReleased):
 		return ErrAlreadyReleased, "already_released"
-	case errors.Is(err, ErrDecisionConflict):
-		return ErrDecisionConflict, "decision_conflict"
 	}
 	return errQuery, cause
 }
@@ -293,8 +290,7 @@ func outcomeLabel(err error) string {
 		return "mismatch"
 	case errors.Is(err, ErrInvalidInput):
 		return "invalid"
-	case errors.Is(err, ErrUnavailable), errors.Is(err, ErrAlreadyConfirmed),
-		errors.Is(err, ErrAlreadyReleased), errors.Is(err, ErrDecisionConflict):
+	case errors.Is(err, ErrUnavailable), errors.Is(err, ErrAlreadyConfirmed), errors.Is(err, ErrAlreadyReleased):
 		return "conflict"
 	case errors.Is(err, postgres.ErrCommitAborted):
 		return "aborted"

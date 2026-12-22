@@ -213,8 +213,7 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		web.Problem(w, http.StatusForbidden)
 	case errors.Is(err, stock.ErrNotFound):
 		web.Problem(w, http.StatusNotFound)
-	case errors.Is(err, stock.ErrUnavailable), errors.Is(err, stock.ErrAlreadyConfirmed),
-		errors.Is(err, stock.ErrAlreadyReleased), errors.Is(err, stock.ErrDecisionConflict):
+	case errors.Is(err, stock.ErrUnavailable), errors.Is(err, stock.ErrAlreadyConfirmed), errors.Is(err, stock.ErrAlreadyReleased):
 		web.Problem(w, http.StatusConflict)
 	case errors.Is(err, idempotency.ErrMismatch):
 		web.PayloadMismatch(w)
