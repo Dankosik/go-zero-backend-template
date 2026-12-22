@@ -334,16 +334,11 @@ func publicStatus(dbStatus string) string {
 }
 
 func validateStartRequest(req StartRequest) error {
-	if !validUUID(req.ReservationID) || req.AmountMinor <= 0 || len(req.Currency) != 3 {
+	if !validUUID(req.ReservationID) || req.AmountMinor <= 0 || !payenqueue.ValidCurrency(req.Currency) {
 		return ErrInvalid
 	}
 	if req.OrderID != "" && !validUUID(req.OrderID) {
 		return ErrInvalid
-	}
-	for i := range 3 {
-		if req.Currency[i] < 'A' || req.Currency[i] > 'Z' {
-			return ErrInvalid
-		}
 	}
 	if !payenqueue.ValidPaymentToken(req.PaymentToken) {
 		return ErrInvalid

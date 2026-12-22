@@ -9,6 +9,7 @@ import (
 	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/web"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/zeromicro/go-zero/rest/httpx"
 )
@@ -33,7 +34,7 @@ func ConfirmHandler(service *svc.ServiceContext) http.HandlerFunc {
 			if r.Context().Err() != nil {
 				return
 			}
-			if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == "23503" {
+			if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == pgerrcode.ForeignKeyViolation {
 				web.Problem(w, http.StatusForbidden)
 				return
 			}

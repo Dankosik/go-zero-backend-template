@@ -10,6 +10,7 @@ import (
 
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
@@ -83,7 +84,7 @@ func (s Spec) Validate() error {
 	if !validUUID(s.OrderID) {
 		return ErrInvalid
 	}
-	if s.AmountMinor <= 0 || !validCurrency(s.Currency) {
+	if s.AmountMinor <= 0 || !ValidCurrency(s.Currency) {
 		return ErrInvalid
 	}
 	if s.PaymentToken != "" && !ValidPaymentToken(s.PaymentToken) {
@@ -121,7 +122,7 @@ func StartTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec 
 		paymentID, spec.TenantID, spec.PrincipalID, spec.ReservationID, spec.OrderID,
 		spec.AmountMinor, spec.Currency, tokenArg, spec.PayBy.UTC())
 	if err != nil {
-		if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == "23505" &&
+		if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == pgerrcode.UniqueViolation &&
 			(pg.ConstraintName == "payments_reservation_unique_idx" || pg.ConstraintName == "payments_active_reservation_idx") {
 			return "", ErrReservationPaymentExists
 		}
@@ -138,7 +139,7 @@ func validUUID(s string) bool {
 	return err == nil && id != uuid.Nil && id.String() == s
 }
 
-func validCurrency(s string) bool {
+func ValidCurrency(s string) bool {
 	if len(s) != 3 {
 		return false
 	}

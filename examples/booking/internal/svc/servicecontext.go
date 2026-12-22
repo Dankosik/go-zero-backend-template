@@ -8,6 +8,7 @@ import (
 	"example.com/backend/internal/platform/postgres"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -44,7 +45,7 @@ func CheckReservationAccess(ctx context.Context, pool *pgxpool.Pool, accessSQL s
 func targetAccessError(err error) error {
 	if pg, ok := errors.AsType[*pgconn.PgError](err); ok {
 		switch pg.Code {
-		case "42501", "42703", "42704", "42883", "42P01":
+		case pgerrcode.InsufficientPrivilege, pgerrcode.UndefinedColumn, pgerrcode.UndefinedObject, pgerrcode.UndefinedFunction, pgerrcode.UndefinedTable:
 			return fmt.Errorf("%w: %w", postgres.ErrTarget, err)
 		}
 	}
