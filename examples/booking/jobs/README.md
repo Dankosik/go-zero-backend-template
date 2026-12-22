@@ -18,7 +18,7 @@ With local Docker, run from the repository root:
 
 ```sh
 go test -count=1 -race ./examples/booking/...
-go test -count=1 -race -tags=integration -run '^TestBookingMailDelivery$' ./examples/booking/integration
+go test -count=1 -race -tags=integration -run '^TestBooking(MailDelivery|HTTPAndRPCMailDelivery)$' ./examples/booking/integration
 ```
 
 [TestBookingMailDelivery](../integration/mail_test.go) applies [00001_booking.sql](../migrations/00001_booking.sql) and [00002_river.sql](migrations/00002_river.sql), checks [verify.sql](verify.sql), exercises rollback on missing mail grants, replay without duplicate mail, room revocation, staff removal, reservation deletion, missing-contact retry and recovery before `send_by`, missing-contact expiry and lost-reply recovery over TLS.

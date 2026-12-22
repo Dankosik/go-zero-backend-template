@@ -55,6 +55,7 @@ func TestLateAdmissionWaitsForRiverStopWithinDrain(t *testing.T) {
 
 func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 	log := logtest.NewCollector(t)
+	local.InstallSafeLogger()
 	cause := errors.New("stop")
 	private := errors.New("private")
 	for _, tc := range []struct {
@@ -102,8 +103,12 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 		if !errors.Is(err, tc.want) || err.Error() != tc.want.Error() {
 			t.Errorf("worker returned %v, got %v, want %v", tc.returned, err, tc.want)
 		}
+		wantReason := tc.want.Error()
+		if tc.outcome == "cancelled" {
+			wantReason = errors.Unwrap(tc.want).Error()
+		}
 		var entry struct{ Outcome, Reason string }
-		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != tc.outcome || entry.Reason != tc.want.Error() || strings.Contains(log.String(), "private") {
+		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != tc.outcome || entry.Reason != wantReason || strings.Contains(log.String(), "private") {
 			t.Errorf("worker returned %v, unexpected attempt log %s", tc.returned, log.String())
 		}
 	}

@@ -20,5 +20,5 @@ The owner can pass `bookingrpc.Delivery{AccessSQL: producer.AccessSQL, Enqueue: 
 ```sh
 buf lint
 go test -count=1 -race ./examples/booking/...
-go test -count=1 -race -p=1 -tags=integration -run '^TestBookingDelegation$' ./examples/booking/integration
+go test -count=1 -race -p=1 -tags=integration -run '^TestBooking(Delegation|HTTPAndRPCMailDelivery)$' ./examples/booking/integration
 ```

@@ -2,7 +2,6 @@ package mailenqueue
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"regexp"
 	"strings"
@@ -14,8 +13,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
-	"go.opentelemetry.io/otel/propagation"
-	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -95,20 +92,8 @@ func RecordTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec
 		return "", false, nil
 	}
 	opts := &river.InsertOpts{Queue: Queue}
-	if parent := traceparent(ctx); parent != "" {
-		opts.Metadata, _ = json.Marshal(map[string]string{"traceparent": parent})
-	}
 	if _, err := client.InsertTx(ctx, tx, Args{DeliveryID: deliveryID.String()}, opts); err != nil {
 		return "", false, err
 	}
 	return deliveryID.String(), true, nil
-}
-
-func traceparent(ctx context.Context) string {
-	if !trace.SpanContextFromContext(ctx).IsValid() {
-		return ""
-	}
-	carrier := propagation.MapCarrier{}
-	propagation.TraceContext{}.Inject(ctx, carrier)
-	return carrier["traceparent"]
 }

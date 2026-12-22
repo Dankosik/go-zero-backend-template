@@ -259,7 +259,9 @@ func (a admission) Work(ctx context.Context, job *rivertype.JobRow, next func(co
 			outcome, err = classifyFailure(spanCtx, err)
 		}
 		var reason string
-		if err != nil {
+		if cancelled, ok := err.(*river.JobCancelError); ok {
+			reason = cancelled.Unwrap().Error()
+		} else if err != nil {
 			reason = err.Error()
 		}
 		elapsed := time.Since(start)

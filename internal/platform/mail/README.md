@@ -6,7 +6,7 @@
 
 ## Package layout
 
-* [enqueue](enqueue/) (`mailenqueue`): `Spec`, `Args`, `RecordTx`, `AccessSQL` and [schema.sql](enqueue/schema.sql). Copy into API or Inbox producers. Imports neither `net/http` nor provider packages.
+* [enqueue](enqueue/) (`mailenqueue`) provides `Spec`, `Args`, `RecordTx`, `AccessSQL` and [schema.sql](enqueue/schema.sql). Use [enqueue.NewInserter](../jobs/enqueue/client.go) in both API and Inbox producers. Its insert middleware attaches `traceparent` and `op_ref` once. The mail producer has no provider dependencies.
 * [template](template/) (`mailtemplate`): versioned `text/template` and `html/template` sets with `missingkey=error`, HTML escaping, CRLF subject rejection and body size caps. Treat shipped versions as immutable; add a new version instead of editing an active one in place.
 * [worker](worker/) (`mailworker`): River worker running `Tx 1` (row lock, service eligibility view, template render, `Transport.Prepare`, `dedupe_scope` and wire `request_sha256` verification, decision-time `clock_timestamp()` check on `send_by` and idempotency window, `active_attempt_id`) → outbound `Outbound.Send` outside SQL → `Tx 2` (`active_attempt_id` fencing, outcome persistence and `river.JobCompleteTx`). Continues an active River attempt span when present in `ctx`.
 * [resend](resend/): Resend HTTPS `POST /emails` transport on standard `net/http` with verified TLS, explicit non-secret `AccountID` for `DedupeScope()`, disabled redirects, `httpReq.GetBody = nil`, explicit `User-Agent`, `Idempotency-Key`, `X-Entity-Ref-ID`, tags and a 22-hour safe replay budget inside Resend's 24-hour key retention, plus an operator-only `Retrieve` helper for `GET /emails/{id}`.

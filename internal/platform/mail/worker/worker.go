@@ -17,6 +17,7 @@ import (
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	mailtemplate "example.com/backend/internal/platform/mail/template"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -24,7 +25,6 @@ import (
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"github.com/riverqueue/river/rivertype"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -748,7 +748,7 @@ func startAttempt(ctx context.Context, rawMetadata []byte, retry bool) (context.
 		Traceparent string `json:"traceparent"`
 	}
 	_ = json.Unmarshal(rawMetadata, &meta)
-	remote := parseTraceparent(meta.Traceparent)
+	remote := correlation.ParseTraceparent(meta.Traceparent)
 	if !remote.IsValid() {
 		return tracer.Start(ctx, "mail.send", trace.WithNewRoot())
 	}
@@ -756,12 +756,4 @@ func startAttempt(ctx context.Context, rawMetadata []byte, retry bool) (context.
 		return tracer.Start(trace.ContextWithRemoteSpanContext(ctx, remote), "mail.send")
 	}
 	return tracer.Start(ctx, "mail.send", trace.WithNewRoot(), trace.WithLinks(trace.Link{SpanContext: remote}))
-}
-
-func parseTraceparent(s string) trace.SpanContext {
-	if len(s) != 55 || !strings.HasPrefix(s, "00-") {
-		return trace.SpanContext{}
-	}
-	ctx := propagation.TraceContext{}.Extract(context.Background(), propagation.MapCarrier{"traceparent": s})
-	return trace.SpanContextFromContext(ctx)
 }

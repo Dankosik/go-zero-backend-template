@@ -54,7 +54,7 @@ River tracks each admitted execution and joins it before closing `Stopped()`. Re
 
 ## Detect and repair stalled work
 
-The worker logs queue, kind, attempt, duration, overdue milliseconds, outcome and reason in one `river attempt` entry. A successful attempt leaves the reason empty. Check startup diagnostics on stderr first. `job_registry_invalid` means the worker wiring is incomplete or invalid. `job_kind_unregistered` requires compatible decoders. `job_access_check_failed` means the service could not verify its data access. Check connectivity, schema and grants before restarting.
+The worker logs queue, kind, attempt, duration, overdue milliseconds, outcome and reason in one `river attempt` entry. A successful attempt leaves the reason empty. For a cancellation the log and span carry a bounded reason such as `mail_conflict`. The job still returns `river.JobCancel` so River records the cancellation. Check startup diagnostics on stderr first. `job_registry_invalid` means the worker wiring is incomplete or invalid. `job_kind_unregistered` requires compatible decoders. `job_access_check_failed` means the service could not verify its data access. Check connectivity, schema and grants before restarting.
 
 | Attempt reason | What the worker established |
 | --- | --- |
