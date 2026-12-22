@@ -217,6 +217,9 @@ func readDecision(ctx context.Context, db idempotency.RowQuerier, actor Actor, o
 		return Decision{}, false, err
 	}
 	if target.State != StateReserved {
+		if err := authorize(ctx, db, actor, action, Reservation{}); err != nil {
+			return Decision{}, false, err
+		}
 		if saved, found, err := lookupDecisionByKey(ctx, db, actor, outcome, action, req, authorize); err != nil || found {
 			return saved, found, err
 		}

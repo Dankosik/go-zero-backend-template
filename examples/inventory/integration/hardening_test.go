@@ -44,13 +44,15 @@ func TestDecisionCommittedBetweenReads(t *testing.T) {
 	actor := stock.Actor{TenantID: uuid.Must(uuid.NewV7()), PrincipalID: uuid.Must(uuid.NewV7())}
 	writer := stock.Store{DB: w.app, Authorize: allowAuthorizer}
 	for _, tc := range []struct {
-		name                  string
-		direct, confirm, deny bool
+		name                          string
+		direct, confirm, deny, revoke bool
 	}{
-		{"store_release", false, false, false},
-		{"store_confirm_denied", false, true, true},
-		{"tx_confirm", true, true, false},
-		{"tx_release_denied", true, false, true},
+		{name: "store_release"},
+		{name: "store_confirm_denied", confirm: true, deny: true},
+		{name: "tx_confirm", direct: true, confirm: true},
+		{name: "tx_release_denied", direct: true, deny: true},
+		{name: "store_release_revoked", revoke: true},
+		{name: "tx_confirm_revoked", direct: true, confirm: true, revoke: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w.seed(t, actor.TenantID, tc.name, 1)
@@ -79,6 +81,9 @@ func TestDecisionCommittedBetweenReads(t *testing.T) {
 			}
 			defer reader.Close()
 			authorize := func(_ context.Context, _ idempotency.RowQuerier, _ stock.Actor, _ stock.Action, r stock.Reservation) error {
+				if tc.revoke && winner.ReservationID != uuid.Nil && r.ID == uuid.Nil {
+					return stock.ErrForbidden
+				}
 				if tc.deny && r.DecidedAt != nil {
 					return stock.ErrForbidden
 				}
@@ -96,6 +101,11 @@ func TestDecisionCommittedBetweenReads(t *testing.T) {
 				if changed {
 					t.Fatal("duplicate command changed the reservation")
 				}
+				if err == nil {
+					if commitErr := postgres.Commit(ctx, tx); commitErr != nil {
+						t.Fatal(commitErr)
+					}
+				}
 			} else {
 				store := stock.Store{DB: reader, Authorize: authorize}
 				if tc.confirm {
@@ -108,7 +118,7 @@ func TestDecisionCommittedBetweenReads(t *testing.T) {
 				t.Fatalf("concurrent decision did not commit: %+v, %v", winner, winErr)
 			}
 			w.assertConservation(t, actor.TenantID, tc.name, 1, available)
-			if tc.deny {
+			if tc.deny || tc.revoke {
 				if !errors.Is(err, stock.ErrForbidden) || got != (stock.Decision{}) {
 					t.Fatalf("denied replay returned %+v, %v", got, err)
 				}
