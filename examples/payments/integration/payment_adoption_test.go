@@ -71,23 +71,15 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 	adoptiontest.Product(t, dir, "github.com/nats-io/", "golang.org/x/oauth2")
 	runInDir(t, dir, "go", "mod", "verify")
 
-	testOut := runInDir(t, dir, "go", "test", "-mod=readonly", "-race", "-count=1", "-v", "./services/payments/...")
-	if strings.Contains(testOut, "--- SKIP:") {
-		t.Fatalf("unexpected skipped test in standalone payments module:\n%s", testOut)
-	}
-	for _, wantPass := range []string{
-		"--- PASS: TestSpecValidation",
-		"--- PASS: TestReasonErrorsImplementJobReason",
-		"--- PASS: TestWorkerValidation",
-		"--- PASS: TestApprovalValidation",
-		"--- PASS: TestLoadApprovalSecurityGuards",
-		"--- PASS: TestMountedPaymentValidationGuards",
-		"--- PASS: TestConfigRejectsTimeoutBelowWriteReserve",
-	} {
-		if !strings.Contains(testOut, wantPass) {
-			t.Fatalf("missing expected standalone test pass %q:\n%s", wantPass, testOut)
-		}
-	}
+	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./services/payments/..."},
+		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/enqueue", Test: "TestSpecValidation"},
+		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/enqueue", Test: "TestReasonErrorsImplementJobReason"},
+		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/worker", Test: "TestWorkerValidation"},
+		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/recover", Test: "TestApprovalValidation"},
+		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/recover", Test: "TestLoadApprovalSecurityGuards"},
+		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/internal/app", Test: "TestMountedPaymentValidationGuards"},
+		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/internal/app", Test: "TestConfigRejectsTimeoutBelowWriteReserve"},
+	)
 
 	bins := []struct {
 		name      string

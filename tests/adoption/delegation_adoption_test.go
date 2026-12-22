@@ -47,15 +47,13 @@ func TestDelegationAdoption(t *testing.T) {
 	adoptiontest.Product(t, dir, "github.com/riverqueue/", "github.com/nats-io/")
 	run(t, dir, "go", "mod", "verify")
 
-	results := run(t, dir, "go", "test", "-mod=readonly", "-race", "-count=1", "-v", "./...")
-	if strings.Contains(results, "--- SKIP:") {
-		t.Fatalf("unexpected skipped tests in adopted module:\n%s", results)
-	}
-	for _, required := range []string{"--- PASS: TestHandlerAndPortalValidation (", "--- PASS: TestBookingRPCValidation (", "--- PASS: TestBookingPortalValidation (", "--- PASS: TestNewServerAndExchangerValidation (", "--- PASS: TestDelegationEndToEndOverMTLS ("} {
-		if !strings.Contains(results, required) {
-			t.Fatalf("missing expected test pass %q in adopted module", required)
-		}
-	}
+	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./..."},
+		adoptiontest.RequiredTest{Package: "example.org/acme/examples/invitations/rpc", Test: "TestHandlerAndPortalValidation"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/examples/booking/rpc", Test: "TestBookingRPCValidation"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/examples/booking/rpc/portal", Test: "TestBookingPortalValidation"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/delegation", Test: "TestNewServerAndExchangerValidation"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/delegation", Test: "TestDelegationEndToEndOverMTLS"},
+	)
 
 	run(t, dir, "go", "build", "-mod=readonly", "./...")
 	bearerDeps := run(t, dir, "go", "list", "-deps", "./internal/platform/identity/bearer")

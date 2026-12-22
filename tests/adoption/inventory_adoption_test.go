@@ -47,20 +47,12 @@ func TestInventoryAdoption(t *testing.T) {
 	adoptiontest.Product(t, dir, "github.com/riverqueue/", "github.com/nats-io/", "golang.org/x/oauth2")
 	run(t, dir, "go", "mod", "verify")
 
-	testOut := run(t, dir, "go", "test", "-mod=readonly", "-race", "-count=1", "-v", "./...")
-	if strings.Contains(testOut, "--- SKIP:") {
-		t.Fatalf("unexpected skipped tests in inventory product:\n%s", testOut)
-	}
-	for _, required := range []string{
-		"--- PASS: TestValidReasonRejectsTimeoutAndWrongOutcome (",
-		"--- PASS: TestStoreFailsClosedOnZeroValueAndInvalidInputs (",
-		"--- PASS: TestHandlersRejectUnauthorizedAndBadKeysBeforeBodyRead (",
-		"--- PASS: TestHandlersValidateStrictInputAndRejectTimeoutRelease (",
-	} {
-		if !strings.Contains(testOut, required) {
-			t.Fatalf("missing expected test pass %q in inventory product", required)
-		}
-	}
+	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./..."},
+		adoptiontest.RequiredTest{Package: "example.org/acme/" + inventoryProductApp + "/internal/stock", Test: "TestValidReasonRejectsTimeoutAndWrongOutcome"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/" + inventoryProductApp + "/internal/stock", Test: "TestStoreFailsClosedOnZeroValueAndInvalidInputs"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/" + inventoryProductApp + "/internal/handler", Test: "TestHandlersRejectUnauthorizedAndBadKeysBeforeBodyRead"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/" + inventoryProductApp + "/internal/handler", Test: "TestHandlersValidateStrictInputAndRejectTimeoutRelease"},
+	)
 
 	runtimeDeps := run(t, dir, "go", "list", "-deps", "./"+inventoryProductApp+"/internal/stock", "./"+inventoryProductApp+"/internal/handler")
 	for _, forbidden := range []string{"github.com/pressly/goose/v3", "github.com/riverqueue/", "github.com/nats-io/", "golang.org/x/oauth2", "example.com/backend"} {

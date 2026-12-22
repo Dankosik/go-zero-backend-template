@@ -51,11 +51,10 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	run(t, dir, "go", "mod", "tidy")
 	adoptiontest.Product(t, dir)
 	run(t, dir, "go", "mod", "verify")
-	results := run(t, dir, "go", "test", "-mod=readonly", "-count=1", "-v", "./...")
-	if strings.Contains(results, "--- SKIP:") || !strings.Contains(results, "--- PASS: TestDecodeInvitationCreated (") ||
-		!strings.Contains(results, "--- PASS: TestPrepareRemoteOutcomes (") {
-		t.Fatalf("expected event-mail product unit tests to run without skips:\n%s", results)
-	}
+	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-count=1", "./..."},
+		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/mail/subscriber", Test: "TestDecodeInvitationCreated"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/mail/worker", Test: "TestPrepareRemoteOutcomes"},
+	)
 
 	checks := []struct {
 		name     string
