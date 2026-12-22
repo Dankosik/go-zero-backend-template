@@ -80,6 +80,9 @@ func TestDecisionCommittedBetweenReads(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reader.Close()
+			if err := reader.Ping(ctx); err != nil {
+				t.Fatal(err)
+			}
 			authorize := func(_ context.Context, _ idempotency.RowQuerier, _ stock.Actor, _ stock.Action, r stock.Reservation) error {
 				if tc.revoke && winner.ReservationID != uuid.Nil && r.ID == uuid.Nil {
 					return stock.ErrForbidden
