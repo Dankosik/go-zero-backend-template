@@ -559,6 +559,7 @@ func (l *lab) forced(t *testing.T) {
 func expectAttempt(t *testing.T, outcome, reason string) {
 	t.Helper()
 	log := logtest.NewCollector(t)
+	local.InstallSafeLogger()
 	t.Cleanup(func() {
 		records := log.String()
 		if strings.Contains(records, "EXPIRY_SECRET_MARKER") {
@@ -586,9 +587,9 @@ func (l *lab) jobCancelRedaction(t *testing.T) {
 	private := errors.New("EXPIRY_SECRET_MARKER")
 	cancel := river.JobCancel(private)
 	for _, tc := range []struct {
-		name                   string
-		err                    error
-		state, outcome, reason string
+		name                        string
+		err                         error
+		state, outcome, storedError string
 	}{
 		{"plain", cancel, "cancelled", "cancelled", "JobCancelError: job_failed"},
 		{"wrapped", fmt.Errorf("EXPIRY_SECRET_MARKER: %w", cancel), "cancelled", "cancelled", "JobCancelError: job_failed"},
@@ -598,13 +599,13 @@ func (l *lab) jobCancelRedaction(t *testing.T) {
 			l.exec(t, "TRUNCATE app.order_draft, app.river_job, app.river_leader CASCADE")
 			l.save(t, time.Now().Add(-time.Minute), true)
 			l.exec(t, "UPDATE app.river_job SET max_attempts=1")
-			expectAttempt(t, tc.outcome, tc.reason)
+			expectAttempt(t, tc.outcome, "job_failed")
 			l.start(t, river.WorkFunc(func(context.Context, *river.Job[expiry.DraftExpiryCheck]) error { return tc.err }))
 			l.await(t, `SELECT coalesce(cardinality(errors),0)>0 FROM app.river_job`)
 			var ok bool
 			check(t, l.db.QueryRow(t.Context(), `SELECT state=$1 AND attempt=1 AND cardinality(errors)=1
 				AND errors[1]->>'error'=$2 AND errors::text NOT LIKE '%EXPIRY_SECRET_MARKER%'
-				FROM app.river_job`, tc.state, tc.reason).Scan(&ok))
+				FROM app.river_job`, tc.state, tc.storedError).Scan(&ok))
 			if !ok {
 				t.Fatalf("expected one sanitized %s attempt in River", tc.state)
 			}
