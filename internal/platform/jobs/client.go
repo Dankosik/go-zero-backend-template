@@ -26,27 +26,28 @@ import (
 const jobScopeName = "example.com/backend/internal/platform/jobs"
 
 var (
-	ErrConfig                     = errors.New("worker_config_invalid")
-	ErrRegistry                   = errors.New("job_registry_invalid")
+	ErrConfig                     = enqueue.ErrConfig
+	ErrRegistry                   = enqueue.ErrRegistry
 	ErrUnknownKind                = errors.New("job_kind_unregistered")
 	ErrDrainTimeout               = errors.New("job_drain_timeout")
-	ErrAccess                     = errors.New("job_access_check_failed")
+	ErrAccess                     = enqueue.ErrAccess
 	ErrNotAuthorized              = errors.New("publication_not_authorized")
 	ErrBrokerUnavailable          = errors.New("publication_unavailable")
 	ErrRejected                   = errors.New("publication_rejected")
 	ErrUnconfirmed                = errors.New("publication_unconfirmed")
-	ErrMailRejected               = errors.New("mail_rejected")
-	ErrMailAuthOrDomain           = errors.New("mail_auth_or_domain")
-	ErrMailRateLimited            = errors.New("mail_rate_limited")
-	ErrMailUnavailable            = errors.New("mail_unavailable")
-	ErrMailUnconfirmed            = errors.New("mail_unconfirmed")
-	ErrMailInvalidReply           = errors.New("mail_invalid_reply")
-	ErrMailConcurrent             = errors.New("mail_concurrent")
-	ErrMailConflict               = errors.New("mail_conflict")
-	ErrMailRenderFailed           = errors.New("mail_render_failed")
-	ErrMailReconciliationRequired = errors.New("mail_reconciliation_required")
-	ErrMailRevokedAfterUncertain  = errors.New("mail_revoked_after_uncertain")
-	ErrMailRecipientMissing       = errors.New("mail_recipient_missing")
+	ErrMailRejected               = enqueue.ErrMailRejected
+	ErrMailAuthOrDomain           = enqueue.ErrMailAuthOrDomain
+	ErrMailRateLimited            = enqueue.ErrMailRateLimited
+	ErrMailUnavailable            = enqueue.ErrMailUnavailable
+	ErrMailUnconfirmed            = enqueue.ErrMailUnconfirmed
+	ErrMailInvalidReply           = enqueue.ErrMailInvalidReply
+	ErrMailConcurrent             = enqueue.ErrMailConcurrent
+	ErrMailConflict               = enqueue.ErrMailConflict
+	ErrMailRenderFailed           = enqueue.ErrMailRenderFailed
+	ErrMailReconciliationRequired = enqueue.ErrMailReconciliationRequired
+	ErrMailRevokedAfterUncertain  = enqueue.ErrMailRevokedAfterUncertain
+	ErrMailRecipientMissing       = enqueue.ErrMailRecipientMissing
+	ErrMailSourceUnavailable      = enqueue.ErrMailSourceUnavailable
 	errStartup                    = errors.New("job_startup_failed")
 	errFailed                     = errors.New("job_failed")
 	errPanic                      = errors.New("job_panic")
@@ -329,7 +330,7 @@ func safeReason(err error) (error, bool) {
 			ErrMailRejected, ErrMailAuthOrDomain, ErrMailRateLimited, ErrMailUnavailable,
 			ErrMailUnconfirmed, ErrMailInvalidReply, ErrMailConcurrent, ErrMailConflict,
 			ErrMailRenderFailed, ErrMailReconciliationRequired, ErrMailRevokedAfterUncertain,
-			ErrMailRecipientMissing:
+			ErrMailRecipientMissing, ErrMailSourceUnavailable:
 			return err, true
 		}
 	}

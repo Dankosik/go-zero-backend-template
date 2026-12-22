@@ -24,6 +24,7 @@ import (
 const (
 	Publisher            = "orders_pub"
 	Subscriber           = "audit_sub"
+	MailSubscriber       = "mail_sub"
 	AuditObserver        = "audit_observer"
 	Secondary            = "second_sub"
 	Recovery             = "audit_recovery"
@@ -63,7 +64,7 @@ func prepare(t testing.TB, projection bool) *Server {
 	if err := os.CopyFS(s.dir, os.DirFS(source)); err != nil {
 		t.Fatal(err)
 	}
-	roles := []string{Publisher, Subscriber, Secondary, Recovery, Provisioner}
+	roles := []string{Publisher, Subscriber, MailSubscriber, Secondary, Recovery, Provisioner}
 	if projection {
 		roles = append(roles, ProjectionPublisher, ProjectionSubscriber, ProjectionRecovery, AuditObserver)
 		if err := os.Rename(filepath.Join(s.dir, "publication-projection.conf"), filepath.Join(s.dir, "publication.conf")); err != nil {
@@ -81,19 +82,29 @@ func StartInvitations(t testing.TB) *Server {
 	t.Helper()
 	s := prepare(t, false)
 	names := strings.NewReplacer("orders.drafted.v1", "invitations.created.v1", "ORDERS", "INVITATIONS", "ORDER_DRAFTED", "INVITATION_CREATED")
-	for _, file := range []string{"nats.conf", "publication.conf", "orders.json", "audit.json"} {
+	for _, file := range []string{"nats.conf", "publication.conf", "orders.json", "audit.json", "advisories.json"} {
 		path := filepath.Join(s.dir, file)
 		data, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, []byte(names.Replace(string(data))), 0600); err != nil {
+		updated := names.Replace(string(data))
+		if file == "advisories.json" {
+			updated = strings.Replace(updated,
+				`"$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.INVITATIONS.AUDIT_INVITATION_CREATED"`,
+				`"$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.INVITATIONS.AUDIT_INVITATION_CREATED", "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.INVITATIONS.MAIL_INVITATION_CREATED"`,
+				1,
+			)
+		}
+		if err := os.WriteFile(path, []byte(updated), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	s.Restart(t)
 	s.provision(t, "stream", "add", "--config=orders.json")
+	s.provision(t, "stream", "add", "--config=advisories.json")
 	s.provision(t, "consumer", "add", "INVITATIONS", "--config=audit.json")
+	s.provision(t, "consumer", "add", "INVITATIONS", "--config=mail.json")
 	return s
 }
 

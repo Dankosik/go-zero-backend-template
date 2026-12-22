@@ -56,22 +56,37 @@ Take the [River mail example](../../examples/invitations/jobs/) to record a dura
 ```bash
 role=$svc/jobs
 cp -R "$role" "$dst/"
-cp -R "$p"/{jobs,mail} "$product/$p/"
+cp -R "$p"/{jobs,mail,recovery} "$product/$p/"
 ```
 
 Continue with [the selected extension](#use-the-selected-extension).
 
 #### Record an event for another service
 
-Take just the [producer side](../../examples/invitations/events/) to record an immutable publication and a River job. The API can commit while JetStream is offline. Deploy a relay and a consuming service separately. See [Outbox](../../internal/platform/outbox/README.md) and [Inbox](../../internal/platform/inbox/README.md) for the corresponding worker and acknowledgement contracts.
+Take just the [producer side](../../examples/invitations/events/) to record an immutable publication and a River job. The API can commit while JetStream is offline. Deploy a relay (`events/cmd/worker`) and a consuming service separately — for example the [event-driven mail service](../../examples/invitations/events/mail/README.md) with [`rpc/mailserver`](../../examples/invitations/rpc/mailserver/server.go) (verified in [`TestInvitationEventMailAdoption`](../../tests/adoption/event_mail_adoption_test.go)). See [Outbox](../../internal/platform/outbox/README.md) and [Inbox](../../internal/platform/inbox/README.md) for the corresponding worker and acknowledgement contracts.
 
 ```bash
 role=$svc/events
-mkdir -p "$dst/events" "$product/$p"/{outbox,jobs}
-cp -R "$role"/{cmd,api,contract,producer,migrations,verify.sql,buf.gen.yaml} "$dst/events/"
+mkdir -p "$dst/events/cmd" "$product/$p"/{outbox,jobs}
+cp -R "$role/cmd"/{api,migrate} "$dst/events/cmd/"
+cp -R "$role"/{api,contract,producer,migrations,verify.sql,buf.gen.yaml} "$dst/events/"
 cp -R "$p/event" "$product/$p/"
 cp -R "$p/outbox/record" "$product/$p/outbox/"
 cp -R "$p/jobs"/{enqueue,migrate} "$product/$p/jobs/"
+```
+
+To run the [separate mail service](../../examples/invitations/events/mail/README.md) as well, add these directories after the producer copy and before generation. The Invitations service hosts the mail source. The subscriber and mail worker own a different database. Copy just the preparation package from local Jobs to reuse the invitation templates.
+
+```bash
+mkdir -p "$dst/rpc" "$dst/jobs" "$product/$p/inbox"
+cp -R "$role/cmd"/{worker,mail-source} "$dst/events/cmd/"
+cp -R "$role"/{worker,mail} "$dst/events/"
+cp -R "$svc/rpc"/{api,mailserver,buf.gen.yaml} "$dst/rpc/"
+cp -R "$svc/jobs/prepare" "$dst/jobs/"
+cp -R "$p"/{peer,jetstream,mail,recovery} "$product/$p/"
+cp -R "$p/jobs/." "$product/$p/jobs/"
+cp -R "$p/inbox"/{consume,redrive} "$product/$p/inbox/"
+cp -R "$p/outbox/relay" "$product/$p/outbox/"
 ```
 
 #### Use the selected extension
@@ -88,15 +103,18 @@ Preserve applied SQL. Provision the worker role and check the new migration plan
 
 ### Generate the HTTP bindings
 
-Switch to the new module. The remaining steps use only the product, installed tools and module dependencies. Change one import prefix, including the module path used by the event generator.
+Switch to the new module. The remaining steps use only the product, installed tools and module dependencies. Change the import prefix in Go files, Protobuf `go_package` options and Buf configurations together.
 
 ```bash
 cd "$product"
 go mod edit -module=example.org/acme
-find examples internal \( -name '*.go' -o -name buf.gen.yaml \) \
+find examples internal \( -name '*.go' -o -name '*.proto' -o -name buf.gen.yaml \) \
   -exec perl -pi -e 's!example\.com/backend/!example.org/acme/!g' {} +
 if test -d "$svc/events"; then
   (cd "$svc/events" && buf generate api/events)
+fi
+if test -f "$svc/rpc/buf.gen.yaml"; then
+  (cd "$svc/rpc" && buf generate api/proto)
 fi
 ```
 
@@ -137,6 +155,7 @@ go version -m "$bin/api" "$bin/migrate"
 (cd "$svc" && "$bin/migrate" --plan)
 if [[ "$role" == "$svc/jobs" ]]; then
   go build -o "$bin/worker" "./$role/cmd/worker"
+  go build -o "$bin/mail-recover" "./$role/cmd/mail-recover"
 fi
 ```
 

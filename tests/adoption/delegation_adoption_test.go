@@ -71,7 +71,7 @@ func TestDelegationAdoption(t *testing.T) {
 	if strings.Contains(results, "--- SKIP:") {
 		t.Fatalf("unexpected skipped tests in adopted module:\n%s", results)
 	}
-	for _, required := range []string{"--- PASS: TestHandlerAndPortalValidation (", "--- PASS: TestBookingRPCValidation (", "--- PASS: TestNewServerAndExchangerValidation (", "--- PASS: TestDelegationEndToEndOverMTLS ("} {
+	for _, required := range []string{"--- PASS: TestHandlerAndPortalValidation (", "--- PASS: TestBookingRPCValidation (", "--- PASS: TestBookingPortalValidation (", "--- PASS: TestNewServerAndExchangerValidation (", "--- PASS: TestDelegationEndToEndOverMTLS ("} {
 		if !strings.Contains(results, required) {
 			t.Fatalf("missing expected test pass %q in adopted module", required)
 		}
@@ -84,10 +84,16 @@ func TestDelegationAdoption(t *testing.T) {
 			t.Fatalf("identity/bearer pulled forbidden dependency %q", forbidden)
 		}
 	}
-	deps := run(t, dir, "go", "list", "-deps", "./examples/invitations/rpc", "./examples/booking/rpc")
+	deps := run(t, dir, "go", "list", "-deps", "./examples/invitations/rpc", "./examples/booking/rpc", "./examples/booking/rpc/portal")
 	for _, forbidden := range []string{"identity/browser", "github.com/riverqueue/", "github.com/nats-io/", "github.com/pressly/goose/", "tests/fixtures"} {
 		if strings.Contains(deps, forbidden) {
 			t.Fatalf("delegated RPC package pulled forbidden dependency %q", forbidden)
+		}
+	}
+	bookingRPCDeps := run(t, dir, "go", "list", "-deps", "./examples/booking/rpc")
+	for _, forbidden := range []string{"examples/booking/internal/types", "examples/booking/rpc/portal"} {
+		if strings.Contains(bookingRPCDeps, forbidden) {
+			t.Fatalf("booking RPC server pulled HTTP portal dependency %q", forbidden)
 		}
 	}
 }

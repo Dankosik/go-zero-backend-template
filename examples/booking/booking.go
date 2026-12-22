@@ -32,12 +32,7 @@ func NewAPIWithDelivery(c local.Config, profile identity.Profile, scope string, 
 	if err != nil {
 		return nil, err
 	}
-	var accessSQL string
-	var afterReserve func(context.Context, pgx.Tx, string) error
-	if delivery != nil {
-		accessSQL = delivery.AccessSQL
-		afterReserve = delivery.Enqueue
-	}
+	accessSQL, afterReserve := deliveryHooks(delivery)
 	server, err := web.NewNoStore("booking-api", c, func(ctx context.Context) bool {
 		if trust.Ready(ctx) != nil {
 			return false
@@ -48,12 +43,61 @@ func NewAPIWithDelivery(c local.Config, profile identity.Profile, scope string, 
 		return nil, err
 	}
 	server.Routes.Use(bearer)
-	handler.RegisterHandlers(server.Routes, &svc.ServiceContext{Pool: pool, MaxBytes: c.MaxBytes, AfterReserve: afterReserve, Customer: func(ctx context.Context) (uuid.UUID, error) {
-		caller, ok := identity.Caller(ctx)
-		if !ok {
-			return uuid.Nil, identity.ErrInvalid
-		}
-		return svc.CustomerID(ctx, pool, caller.Issuer, caller.Subject)
-	}})
+	handler.RegisterHandlers(server.Routes, newServiceContext(pool, c.MaxBytes, afterReserve))
 	return server, nil
+}
+
+func NewProtectedAPI(ctx context.Context, c local.Server, tls web.TLS, profile identity.Profile, scope string, trust *identity.Trust, pool *pgxpool.Pool) (*web.Server, error) {
+	return NewProtectedAPIWithDelivery(ctx, c, tls, profile, scope, trust, pool, nil)
+}
+
+func NewProtectedAPIWithDelivery(ctx context.Context, c local.Server, tls web.TLS, profile identity.Profile, scope string, trust *identity.Trust, pool *pgxpool.Pool, delivery *Delivery) (*web.Server, error) {
+	if pool == nil {
+		return nil, errors.New("booking database pool is required")
+	}
+	if err := delivery.Validate(); err != nil {
+		return nil, err
+	}
+	if err := web.ValidateHTTPS(c); err != nil {
+		return nil, err
+	}
+	bearer, err := identity.Bearer(trust, profile, scope)
+	if err != nil {
+		return nil, err
+	}
+	accessSQL, afterReserve := deliveryHooks(delivery)
+	if err := svc.CheckReservationAccess(ctx, pool, accessSQL); err != nil {
+		return nil, err
+	}
+	server, err := web.NewProtectedWithMiddleware(ctx, "booking-api", c, tls, bearer,
+		func(ctx context.Context) bool { return trust.Ready(ctx) == nil },
+		func(ctx context.Context) bool { return svc.CheckReservationAccess(ctx, pool, accessSQL) == nil },
+	)
+	if err != nil {
+		return nil, err
+	}
+	handler.RegisterHandlers(server.Routes, newServiceContext(pool, c.MaxBytes, afterReserve))
+	return server, nil
+}
+
+func deliveryHooks(delivery *Delivery) (string, func(context.Context, pgx.Tx, string) error) {
+	if delivery == nil {
+		return "", nil
+	}
+	return delivery.AccessSQL, delivery.Enqueue
+}
+
+func newServiceContext(pool *pgxpool.Pool, maxBytes int64, afterReserve func(context.Context, pgx.Tx, string) error) *svc.ServiceContext {
+	return &svc.ServiceContext{
+		Pool:         pool,
+		MaxBytes:     maxBytes,
+		AfterReserve: afterReserve,
+		Customer: func(ctx context.Context) (uuid.UUID, error) {
+			caller, ok := identity.Caller(ctx)
+			if !ok {
+				return uuid.Nil, identity.ErrInvalid
+			}
+			return svc.CustomerID(ctx, pool, caller.Issuer, caller.Subject)
+		},
+	}
 }

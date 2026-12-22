@@ -1,6 +1,6 @@
 # Transactional mail delivery
 
-[Catalog](../README.md) · [Durable local jobs](../jobs/README.md) · [Invitations example](../../../examples/invitations/jobs/README.md) · [Booking example](../../../examples/booking/jobs/README.md)
+[Catalog](../README.md) · [Durable local jobs](../jobs/README.md) · [Invitations local job](../../../examples/invitations/jobs/README.md) · [Invitations event mail](../../../examples/invitations/events/mail/README.md) · [Booking example](../../../examples/booking/jobs/README.md)
 
 **Promise.** One winning business write or Inbox receipt records at most one logical mail obligation in `app.mail_deliveries` and one `mail_send_v1` River job in the `mail` queue. The API never performs network calls inside its PostgreSQL transaction and never links the mail transport or templates. Before the first external call, the worker records a non-secret `dedupe_scope` (provider, normalized endpoint and account identifier—never secrets, so API key rotation inside the same account preserves scope) and the SHA-256 fingerprint (`request_sha256`) of the actual wire request including `From` and effective `ReplyTo`. Within a provider's verified idempotency window, retries after a lost reply reuse the original `Idempotency-Key` (`delivery_id`) only when `dedupe_scope`, `request_sha256`, `send_by` and the idempotency window all hold at the exact database transition into `dispatching`. Otherwise—or on a provider without idempotency keys—the worker halts in `needs_reconciliation` before any network call.
 
@@ -8,8 +8,9 @@
 
 * [enqueue](enqueue/) (`mailenqueue`) provides `Spec`, `Args`, `RecordTx`, `AccessSQL` and [schema.sql](enqueue/schema.sql). Use [enqueue.NewInserter](../jobs/enqueue/client.go) in both API and Inbox producers. Its insert middleware attaches `traceparent` and `op_ref` once. The mail producer has no provider dependencies.
 * [template](template/) (`mailtemplate`): versioned `text/template` and `html/template` sets with `missingkey=error`, HTML escaping, CRLF subject rejection and body size caps. Treat shipped versions as immutable; add a new version instead of editing an active one in place.
-* [worker](worker/) (`mailworker`): River worker running `Tx 1` (row lock, service eligibility view, template render, `Transport.Prepare`, `dedupe_scope` and wire `request_sha256` verification, decision-time `clock_timestamp()` check on `send_by` and idempotency window, `active_attempt_id`) → outbound `Outbound.Send` outside SQL → `Tx 2` (`active_attempt_id` fencing, outcome persistence and `river.JobCompleteTx`). Continues an active River attempt span when present in `ctx`.
-* [resend](resend/): Resend HTTPS `POST /emails` transport on standard `net/http` with verified TLS, explicit non-secret `AccountID` for `DedupeScope()`, disabled redirects, `httpReq.GetBody = nil`, explicit `User-Agent`, `Idempotency-Key`, `X-Entity-Ref-ID`, tags and a 22-hour safe replay budget inside Resend's 24-hour key retention, plus an operator-only `Retrieve` helper for `GET /emails/{id}`.
+* [worker](worker/) accepts exactly one preparation path. Local `PrepareTx` reads and locks the source inside the delivery claim transaction. Remote `Prepare` calls the source before opening that transaction. Both paths check the deadline, deduplication scope and request hash under the delivery lock. The provider call runs after commit. A second transaction stores its result and completes the River job on acceptance. An uncertain commit requires reconciliation.
+* [resend](resend/): Resend HTTPS `POST /emails` transport on standard `net/http` with verified TLS, explicit non-secret `AccountID` for `DedupeScope()`, disabled redirects, `httpReq.GetBody = nil`, explicit `User-Agent`, `Idempotency-Key`, `X-Entity-Ref-ID`, tags and a 22-hour safe replay budget inside Resend's 24-hour key retention, plus operator-only `Retrieve` and `VerifyDelivery` helpers for `GET /emails/{id}`.
+* [recover](recover/) (`mailrecover`): audited operator recovery (`Inspect`, `Run`, `CheckAccess`, `MainWith` and [schema.sql](recover/schema.sql)) enforcing the delivery/River decision matrix, `mail_deliveries → river_job` lock order, idempotent `decision_id` replay after `ErrOutcomeUnknown`, provider tag verification and single-reissue uniqueness without linking `go-zero/core/proc`.
 
 ## Provider boundary
 
@@ -34,22 +35,16 @@ type Transport interface {
 
 | Outcome | Database status | River state | Operator action |
 | --- | --- | --- | --- |
+| Queued before first `Tx 1` commit | `pending` (`attempt_count = 0`, `river_job_id IS NULL`) | `available` / `scheduled` / `retryable` / `discarded` | Fix DB/worker health; if `discarded` before `send_by`, run `mailrecover` `retry`. |
+| Active external call or `Tx 2` failure | `dispatching` (`active_attempt_id IS NOT NULL`, `uncertain_since` may be `NULL`) | `running` / `retryable` / `discarded` | Never mutate while `running`. Once `discarded`, treat as uncertain (`retry_idempotent` inside window or reconcile). |
 | Accepted (`200 OK`) | `accepted` (`provider_message_id` set) | `completed` | Optional `GET /emails/{id}` with separate operator credential to inspect `last_event`. |
-| Revoked or expired before uncertain send | `cancelled` (`uncertain_since IS NULL`) | `completed` | None; terminal local decision. |
-| Permanent rejection (`400`/`422`, render error) | `failed_permanent` | `cancelled` (retained `-1`) | Fix input or template version and create a new authorized obligation if needed. |
-| Transient refusal (`429`, `401`/`403`, dial error) or retryable pre-send refusal (`mail_recipient_missing`) | `retryable` (`uncertain_since IS NULL`) | `retryable` / `discarded` | Fix API key, domain verification, quota or missing contact before `send_by`; safe to run `JobRetryTx` after repair. |
-| Lost reply or crash after `Tx 1` inside window | `uncertain` (`uncertain_since` set) | `retryable` | Automatic retry reuses `Idempotency-Key` only while `dedupe_scope`, wire `request_sha256`, `send_by` and the window match. |
-| Lost reply past window, zero-window transport, scope or payload/sender drift, `409` payload conflict, `422`/expiry/revocation after uncertain send | `needs_reconciliation` | `cancelled` (retained `-1`) | Inspect provider logs under `delivery_id` / `(to, subject)` before recording an accepted ID or authorizing a new send. |
+| Revoked or expired before uncertain send | `cancelled` (`uncertain_since IS NULL`) | `completed` | None; terminal local decision (or `reissue` after expiry if authorized). |
+| Permanent rejection (`400`/`422`, render error) | `failed_permanent` | `cancelled` (retained `-1`) | Fix input or template version and run `mailrecover` `reissue` or `dispose`. |
+| Transient refusal (`429`, `401`/`403`, dial error) or retryable pre-send refusal (`mail_recipient_missing`, `mail_source_unavailable`) | `retryable` (`uncertain_since IS NULL`) | `retryable` / `discarded` | Fix API key, domain verification, quota, missing contact or source availability before `send_by`; safe to run `mailrecover` `retry`. |
+| Lost reply or crash after `Tx 1` inside window | `uncertain` (`uncertain_since` set) | `retryable` / `discarded` | Automatic retry reuses `Idempotency-Key` only while `dedupe_scope`, wire `request_sha256`, `send_by` and window match; if `discarded` inside window, use explicit `retry_idempotent`. |
+| Lost reply past window, zero-window transport, scope or payload/sender drift, `409` payload conflict, `422`/expiry/revocation after uncertain send | `needs_reconciliation` | `cancelled` (retained `-1`) | Inspect provider logs under original `dedupe_scope` / `delivery_id`, then run `mailrecover` `confirm_accepted` (with `VerifyDelivery`), `dispose`, or risk-acknowledged `reissue`. |
 
-Inspect unresolved mail without exporting recipient addresses or credentials:
-
-```sql
-SELECT delivery_id, source_kind, source_id, status, dedupe_scope, attempt_count,
-       uncertain_since, last_error_code, provider_name, provider_message_id
-FROM app.mail_deliveries
-WHERE status NOT IN ('accepted', 'cancelled')
-ORDER BY created_at;
-```
+See [mail recovery](recover/README.md) for the full decision matrix, concurrency/crash guarantees and the open-backlog query excluding closed `dispose`/`reissue` cases.
 
 ## Live provider qualification
 

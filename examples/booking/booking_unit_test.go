@@ -2,13 +2,16 @@ package booking_test
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"example.com/backend/examples/booking"
 	"example.com/backend/examples/booking/internal/handler"
 	"example.com/backend/examples/booking/internal/svc"
 	"example.com/backend/internal/platform/identity/bearer"
@@ -136,4 +139,58 @@ func TestCountHandlerFailsClosedAndSkips503OnCancel(t *testing.T) {
 			t.Fatalf("got status=%d body=%q, want 503 dependency_unavailable", w.Code, w.Body.String())
 		}
 	})
+}
+
+func TestNewProtectedAPIFailsClosedOnInvalidInputs(t *testing.T) {
+	oidcSrv := httptest.NewTLSServer(http.NotFoundHandler())
+	defer oidcSrv.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(oidcSrv.Certificate())
+	trust, err := identity.NewTrust(identity.Config{
+		Issuer: oidcSrv.URL + "/realms/test", Roots: roots,
+		RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second, MaxBytes: 16 << 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer trust.Close()
+
+	cfg, err := pgxpool.ParseConfig("postgres://127.0.0.1:1/test?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.BeforeConnect = func(context.Context, *pgx.ConnConfig) error {
+		t.Fatal("touched database before validating inputs")
+		return errors.New("unexpected connect")
+	}
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	srvCfg := local.Server{
+		ListenOn: "127.0.0.1:8444", TimeoutMillis: 2000, ShutdownWaitMillis: 5000, MaxBytes: 4096, MaxConcurrent: 4,
+	}
+	profile := identity.Profile{ClientID: "booking-web", Audience: "booking-api"}
+
+	if _, err := booking.NewProtectedAPI(t.Context(), srvCfg, web.TLS{}, profile, "booking.read", trust, nil); err == nil {
+		t.Fatal("accepted nil pool")
+	}
+	for _, delivery := range []*booking.Delivery{
+		{AccessSQL: "SELECT true"},
+		{Enqueue: func(context.Context, pgx.Tx, string) error { return nil }},
+	} {
+		if _, err := booking.NewProtectedAPIWithDelivery(t.Context(), srvCfg, web.TLS{}, profile, "booking.read", trust, pool, delivery); err == nil {
+			t.Fatal("accepted incomplete delivery")
+		}
+	}
+	badSrv := srvCfg
+	badSrv.ShutdownWaitMillis = 4000
+	if _, err := booking.NewProtectedAPI(t.Context(), badSrv, web.TLS{}, profile, "booking.read", trust, pool); err == nil {
+		t.Fatal("accepted invalid HTTPS server config")
+	}
+	if _, err := booking.NewProtectedAPI(t.Context(), srvCfg, web.TLS{}, profile, "booking.read", nil, pool); err == nil {
+		t.Fatal("accepted nil trust")
+	}
 }

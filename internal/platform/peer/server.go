@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"example.com/backend/internal/platform/peer/rpctls"
 	"example.com/backend/internal/platform/runtime"
 
 	"github.com/zeromicro/go-zero/core/logx"
@@ -41,11 +43,11 @@ func NewTLSServer(name string, c local.Server, files TLS, allowedPeers []string,
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	peers, err := normalizePeers(allowedPeers)
+	peers, err := rpctls.NormalizePeers(allowedPeers)
 	if err != nil {
 		return nil, err
 	}
-	creds, err := files.credentials(peers, x509.ExtKeyUsageServerAuth)
+	creds, err := files.Credentials(peers, x509.ExtKeyUsageServerAuth)
 	if err != nil {
 		return nil, err
 	}
@@ -165,6 +167,59 @@ func ObserveOperation(ctx context.Context, ref, outcome string) {
 	}
 }
 
+func AllowedMetadata(md metadata.MD, allowAuthorization bool) bool {
+	for key := range md {
+		switch key {
+		case ":authority", "content-type", "user-agent", "grpc-accept-encoding", "traceparent", "tracestate":
+		case "authorization":
+			if !allowAuthorization {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func ServiceOnlyInterceptor(allowedPeers, allowedMethods []string) (grpc.UnaryServerInterceptor, error) {
+	peers, err := rpctls.NormalizePeers(allowedPeers)
+	if err != nil {
+		return nil, err
+	}
+	if len(allowedMethods) == 0 {
+		return nil, errors.New("RPC requires at least one explicit method")
+	}
+	methods := make(map[string]struct{}, len(allowedMethods))
+	for _, method := range allowedMethods {
+		if !strings.HasPrefix(method, "/") || strings.Count(method, "/") != 2 || strings.TrimSpace(method) != method {
+			return nil, errors.New("RPC method must be a canonical gRPC full method name")
+		}
+		if _, dup := methods[method]; dup {
+			return nil, errors.New("RPC methods must be unique")
+		}
+		methods[method] = struct{}{}
+	}
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
+		peerDNS, ok := Identity(ctx)
+		if !ok || !slices.Contains(peers, peerDNS) {
+			ObserveAccess(ctx, "service", "peer_denied")
+			return nil, status.Error(codes.PermissionDenied, "forbidden")
+		}
+		if _, ok := methods[info.FullMethod]; !ok {
+			ObserveAccess(ctx, "service", "peer_denied")
+			return nil, status.Error(codes.PermissionDenied, "forbidden")
+		}
+		md, _ := metadata.FromIncomingContext(ctx)
+		if !AllowedMetadata(md, false) {
+			ObserveAccess(ctx, "service", "delegation_denied")
+			return nil, status.Error(codes.Unauthenticated, "unauthorized")
+		}
+		ObserveAccess(ctx, "service", "allowed")
+		return handle(ctx, req)
+	}, nil
+}
+
 func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}, allowedPeers []string) grpc.UnaryServerInterceptor {
 	slots := syncx.NewLimit(limit)
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (reply any, err error) {
@@ -245,7 +300,7 @@ func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}, all
 				ObserveAccess(ctx, "service", "peer_denied")
 				return nil, publicStatus(status.Error(codes.PermissionDenied, "forbidden"))
 			}
-			id, ok := matchPeer(tlsInfo.State, allowedPeers)
+			id, ok := rpctls.MatchPeer(tlsInfo.State, allowedPeers)
 			if !ok {
 				ObserveAccess(ctx, "service", "peer_denied")
 				return nil, publicStatus(status.Error(codes.PermissionDenied, "forbidden"))

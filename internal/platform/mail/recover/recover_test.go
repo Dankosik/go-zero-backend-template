@@ -1,0 +1,262 @@
+package mailrecover_test
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	mailrecover "example.com/backend/internal/platform/mail/recover"
+)
+
+func TestApprovalValidation(t *testing.T) {
+	const (
+		decisionID = "10000000-0000-4000-8000-00000000000a"
+		deliveryID = "20000000-0000-4000-8000-00000000000b"
+	)
+	future := time.Now().UTC().Add(time.Hour)
+
+	valid := []struct {
+		name string
+		a    mailrecover.Approval
+	}{
+		{
+			name: "inspect",
+			a: mailrecover.Approval{
+				ID: decisionID, DeliveryID: deliveryID, Action: mailrecover.ActionInspect,
+				Actor: "ops-1", Reason: "triage stalled delivery",
+			},
+		},
+		{
+			name: "retry_discarded_retryable",
+			a: mailrecover.Approval{
+				ID: decisionID, DeliveryID: deliveryID, Action: mailrecover.ActionRetry,
+				Actor: "ops-1", Reason: "contact restored",
+				ExpectedStatus: "retryable", ExpectedAttempt: 0,
+				ExpectedJobState: "discarded", ExpectedJobAttempt: 10, Budget: 1,
+			},
+		},
+		{
+			name: "retry_idempotent_uncertain",
+			a: mailrecover.Approval{
+				ID: decisionID, DeliveryID: deliveryID, Action: mailrecover.ActionRetryIdempotent,
+				Actor: "ops-1", Reason: "replay within 22h",
+				ExpectedStatus: "uncertain", ExpectedAttempt: 1,
+				ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,
+			},
+		},
+		{
+			name: "confirm_accepted_retrieved",
+			a: mailrecover.Approval{
+				ID: decisionID, DeliveryID: deliveryID, Action: mailrecover.ActionConfirmAccepted,
+				Actor: "ops-1", Reason: "matched in resend",
+				ExpectedStatus: "needs_reconciliation", ExpectedAttempt: 1,
+				ExpectedJobState: "cancelled", ExpectedJobAttempt: 2,
+				ProviderName: "resend", ProviderMessageID: "re_123", RequireProviderCheck: true,
+			},
+		},
+		{
+			name: "confirm_accepted_operator_asserted",
+			a: mailrecover.Approval{
+				ID: decisionID, DeliveryID: deliveryID, Action: mailrecover.ActionConfirmAccepted,
+				Actor: "ops-1", Reason: "smtp receipt confirmed",
+				EvidenceRef:    "ticket-42",
+				ExpectedStatus: "needs_reconciliation", ExpectedAttempt: 1,
+				ExpectedJobState: "cancelled", ExpectedJobAttempt: 1,
+				ProviderName: "postbox", ProviderMessageID: "pb-9",
+			},
+		},
+		{
+			name: "dispose_needs_reconciliation",
+			a: mailrecover.Approval{
+				ID: decisionID, DeliveryID: deliveryID, Action: mailrecover.ActionDispose,
+				Actor: "ops-1", Reason: "invitation obsolete",
+				DependentOutcome: "owner accepted no email",
+				ExpectedStatus:   "needs_reconciliation", ExpectedAttempt: 1,
+				ExpectedJobState: "cancelled", ExpectedJobAttempt: 2,
+			},
+		},
+		{
+			name: "reissue_failed_permanent",
+			a: mailrecover.Approval{
+				ID: decisionID, DeliveryID: deliveryID, Action: mailrecover.ActionReissue,
+				Actor: "ops-1", Reason: "recipient fixed",
+				DependentOutcome: "single replacement email authorized",
+				ExpectedStatus:   "failed_permanent", ExpectedAttempt: 1,
+				ExpectedJobState: "cancelled", ExpectedJobAttempt: 1,
+				ReissueSendBy: future,
+			},
+		},
+		{
+			name: "reissue_needs_reconciliation_with_risk",
+			a: mailrecover.Approval{
+				ID: decisionID, DeliveryID: deliveryID, Action: mailrecover.ActionReissue,
+				Actor: "ops-1", Reason: "window expired",
+				DependentOutcome: "owner accepted possible duplicate",
+				RiskAcknowledged: true,
+				ExpectedStatus:   "needs_reconciliation", ExpectedAttempt: 1,
+				ExpectedJobState: "cancelled", ExpectedJobAttempt: 2,
+				ReissueTemplateVer: 2, ReissueSendBy: future,
+			},
+		},
+	}
+
+	for _, tc := range valid {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			if err := tc.a.Validate(); err != nil {
+				t.Fatalf("unexpected validation error: %v", err)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name string
+		a    mailrecover.Approval
+	}{
+		{name: "zero_value", a: mailrecover.Approval{}},
+		{
+			name: "uppercase_uuid",
+			a: mailrecover.Approval{
+				ID: strings.ToUpper(decisionID), DeliveryID: deliveryID, Action: mailrecover.ActionInspect,
+				Actor: "ops-1", Reason: "check",
+			},
+		},
+		{
+			name: "retry_uncertain_rejected",
+			a: mailrecover.Approval{
+				ID: decisionID, DeliveryID: deliveryID, Action: mailrecover.ActionRetry,
+				Actor: "ops-1", Reason: "wrong action",
+				ExpectedStatus: "uncertain", ExpectedAttempt: 1,
+				ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,
+			},
+		},
+		{
+			name: "retry_running_rejected",
+			a: mailrecover.Approval{
+				ID: decisionID, DeliveryID: deliveryID, Action: mailrecover.ActionRetry,
+				Actor: "ops-1", Reason: "job running",
+				ExpectedStatus: "retryable", ExpectedAttempt: 0,
+				ExpectedJobState: "running", ExpectedJobAttempt: 1, Budget: 1,
+			},
+		},
+		{
+			name: "retry_zero_budget",
+			a: mailrecover.Approval{
+				ID: decisionID, DeliveryID: deliveryID, Action: mailrecover.ActionRetry,
+				Actor: "ops-1", Reason: "no budget",
+				ExpectedStatus: "retryable", ExpectedAttempt: 0,
+				ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 0,
+			},
+		},
+		{
+			name: "retry_idempotent_on_needs_reconciliation",
+			a: mailrecover.Approval{
+				ID: decisionID, DeliveryID: deliveryID, Action: mailrecover.ActionRetryIdempotent,
+				Actor: "ops-1", Reason: "not allowed",
+				ExpectedStatus: "needs_reconciliation", ExpectedAttempt: 1,
+				ExpectedJobState: "cancelled", ExpectedJobAttempt: 2, Budget: 1,
+			},
+		},
+		{
+			name: "confirm_accepted_asserted_without_evidence",
+			a: mailrecover.Approval{
+				ID: decisionID, DeliveryID: deliveryID, Action: mailrecover.ActionConfirmAccepted,
+				Actor: "ops-1", Reason: "missing evidence",
+				ExpectedStatus: "needs_reconciliation", ExpectedAttempt: 1,
+				ExpectedJobState: "cancelled", ExpectedJobAttempt: 1,
+				ProviderName: "postbox", ProviderMessageID: "pb-1",
+			},
+		},
+		{
+			name: "dispose_without_dependent_outcome",
+			a: mailrecover.Approval{
+				ID: decisionID, DeliveryID: deliveryID, Action: mailrecover.ActionDispose,
+				Actor: "ops-1", Reason: "close",
+				ExpectedStatus: "needs_reconciliation", ExpectedAttempt: 1,
+				ExpectedJobState: "cancelled", ExpectedJobAttempt: 1,
+			},
+		},
+		{
+			name: "reissue_needs_reconciliation_without_risk_ack",
+			a: mailrecover.Approval{
+				ID: decisionID, DeliveryID: deliveryID, Action: mailrecover.ActionReissue,
+				Actor: "ops-1", Reason: "forgot risk ack",
+				DependentOutcome: "new email",
+				ExpectedStatus:   "needs_reconciliation", ExpectedAttempt: 1,
+				ExpectedJobState: "cancelled", ExpectedJobAttempt: 1,
+				ReissueSendBy: future,
+			},
+		},
+		{
+			name: "reissue_accepted_rejected",
+			a: mailrecover.Approval{
+				ID: decisionID, DeliveryID: deliveryID, Action: mailrecover.ActionReissue,
+				Actor: "ops-1", Reason: "already sent",
+				DependentOutcome: "dup",
+				ExpectedStatus:   "accepted", ExpectedAttempt: 1,
+				ExpectedJobState: "completed", ExpectedJobAttempt: 1,
+				ReissueSendBy: future,
+			},
+		},
+		{
+			name: "reissue_without_send_by",
+			a: mailrecover.Approval{
+				ID: decisionID, DeliveryID: deliveryID, Action: mailrecover.ActionReissue,
+				Actor: "ops-1", Reason: "no deadline",
+				DependentOutcome: "new email",
+				ExpectedStatus:   "failed_permanent", ExpectedAttempt: 1,
+				ExpectedJobState: "cancelled", ExpectedJobAttempt: 1,
+			},
+		},
+		{
+			name: "control_char_in_reason",
+			a: mailrecover.Approval{
+				ID: decisionID, DeliveryID: deliveryID, Action: mailrecover.ActionInspect,
+				Actor: "ops-1", Reason: "line1\nline2",
+			},
+		},
+	}
+
+	for _, tc := range invalid {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			if err := tc.a.Validate(); !errors.Is(err, mailrecover.ErrDenied) {
+				t.Fatalf("got %v, want ErrDenied", err)
+			}
+		})
+	}
+}
+
+func TestLoadApprovalSecurityGuards(t *testing.T) {
+	dir := t.TempDir()
+	const payload = `{"decision_id":"10000000-0000-4000-8000-000000000001","delivery_id":"20000000-0000-4000-8000-000000000002","action":"inspect","actor":"ops-1","reason":"triage"}`
+
+	good := filepath.Join(dir, "good.json")
+	if err := os.WriteFile(good, []byte(payload), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := mailrecover.LoadApproval(good, "ops-1")
+	if err != nil || a.Action != mailrecover.ActionInspect {
+		t.Fatalf("valid approval failed: %+v, %v", a, err)
+	}
+	if _, err := mailrecover.LoadApproval(good, "ops-2"); !errors.Is(err, mailrecover.ErrDenied) {
+		t.Fatalf("actor mismatch got %v, want ErrDenied", err)
+	}
+
+	worldReadable := filepath.Join(dir, "loose.json")
+	if err := os.WriteFile(worldReadable, []byte(payload), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mailrecover.LoadApproval(worldReadable, "ops-1"); !errors.Is(err, mailrecover.ErrDenied) {
+		t.Fatalf("world-readable approval got %v, want ErrDenied", err)
+	}
+
+	unknownField := filepath.Join(dir, "unknown.json")
+	if err := os.WriteFile(unknownField, []byte(`{"decision_id":"10000000-0000-4000-8000-000000000001","delivery_id":"20000000-0000-4000-8000-000000000002","action":"inspect","actor":"ops-1","reason":"triage","extra":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mailrecover.LoadApproval(unknownField, "ops-1"); !errors.Is(err, mailrecover.ErrDenied) {
+		t.Fatalf("unknown JSON member got %v, want ErrDenied", err)
+	}
+}

@@ -4,6 +4,7 @@ package adoption_test
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -22,11 +23,11 @@ func TestInvitationObligations(t *testing.T) {
 				COMMIT;`)
 			i.migrate(t, "invitations", "applied=3")
 			for _, checkFile := range []string{"verify.sql", profile + "/verify.sql"} {
-				path := i.checkout + "/" + productService + "/" + checkFile
-				original := read(t, path)
-				write(t, path, []byte("SELECT false;"))
-				i.migrate(t, "invitations", "migration_postconditions")
-				write(t, path, original)
+				bad := *i.lab
+				bad.checkout = t.TempDir()
+				check(t, os.CopyFS(bad.checkout+"/"+productService, os.DirFS(i.checkout+"/"+productService)))
+				write(t, bad.checkout+"/"+productService+"/"+checkFile, []byte("SELECT false;"))
+				bad.migrate(t, "invitations", "migration_postconditions")
 			}
 			i.migrate(t, "invitations", "applied=0")
 			i.psql(t, "invitations", "GRANT CONNECT ON DATABASE invitations TO invitations_app")
@@ -62,6 +63,7 @@ func TestInvitationObligations(t *testing.T) {
 func (i *invitations) runDispatch(t *testing.T) {
 	t.Helper()
 	i.compile(t, i.checkout, i.scratch+"/worker", "build", "./"+productService+"/jobs/cmd/worker")
+	i.compile(t, i.checkout, i.scratch+"/mail-recover", "build", "./"+productService+"/jobs/cmd/mail-recover")
 	config := i.scratch + "/invitations_worker"
 	password := probe.Password()
 	mailKey := probe.Password()

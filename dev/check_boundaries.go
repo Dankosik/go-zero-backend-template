@@ -62,13 +62,14 @@ func check(target []string) error {
 					strings.HasPrefix(dep, "github.com/nats-io/nats.go") ||
 					strings.HasPrefix(dep, module+"internal/platform/mail/template") ||
 					strings.HasPrefix(dep, module+"internal/platform/mail/worker") ||
-					strings.HasPrefix(dep, module+"internal/platform/mail/resend") {
+					strings.HasPrefix(dep, module+"internal/platform/mail/resend") ||
+					strings.HasPrefix(dep, module+"internal/platform/mail/recover") {
 					return fmt.Errorf("%s links %s", name, dep)
 				}
 			}
 		}
 		if pkg.ForTest == "" {
-			for _, path := range pkg.Imports {
+			for _, path := range pkg.Deps {
 				if path == module+"internal/platform/recovery" {
 					for _, dep := range pkg.Deps {
 						if dep == "github.com/zeromicro/go-zero/core/proc" {

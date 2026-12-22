@@ -21,6 +21,14 @@ const invitationSQL = `SELECT i.id, i.email, i.team_id, i.created_by, i.access_r
 	JOIN app.team_members m ON m.team_id=i.team_id AND m.account_id=$2
 	WHERE i.team_id=$1 AND i.id=$3`
 
+const mailSourceSQL = `SELECT id::text, email, access_revoked FROM app.invitations WHERE id=$1`
+
+type MailSource struct {
+	ID            string
+	Email         string
+	AccessRevoked bool
+}
+
 func CheckInvitations(ctx context.Context, db *pgxpool.Pool) error {
 	if _, err := db.Exec(ctx, accountSQL+" LIMIT 0", nil, nil); err != nil {
 		return sourceError(err)
@@ -54,6 +62,30 @@ func (inv Invitations) Get(parent context.Context, actor Actor, id string) (type
 		return types.Invitation{}, ErrForbidden
 	}
 	return result, nil
+}
+
+func (inv Invitations) MailSource(parent context.Context, id string) (MailSource, error) {
+	if !validScopeID(id) {
+		return MailSource{}, ErrNotFound
+	}
+	ctx, cancel := local.OperationContext(parent, readTimeout)
+	defer cancel()
+	conn, err := inv.acquire(ctx)
+	if err != nil {
+		return MailSource{}, err
+	}
+	start := time.Now()
+	var src MailSource
+	err = conn.QueryRow(ctx, mailSourceSQL, id).Scan(&src.ID, &src.Email, &src.AccessRevoked)
+	conn.Release()
+	if errors.Is(err, pgx.ErrNoRows) {
+		_ = inv.classifyAndObserve(ctx, "read", start, ErrNotFound)
+		return MailSource{}, ErrNotFound
+	}
+	if err = inv.classifyAndObserve(ctx, "read", start, err); err != nil {
+		return MailSource{}, sourceError(err)
+	}
+	return src, nil
 }
 
 func invitation(ctx context.Context, db idempotency.RowQuerier, actor Actor, id string) (types.Invitation, Membership, InvitationAccess, error) {

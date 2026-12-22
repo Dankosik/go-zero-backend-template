@@ -35,12 +35,31 @@ func (s stubTransport) Prepare(mailworker.ProviderRequest) (mailworker.Outbound,
 	}, nil
 }
 
+func TestWorkerRequiresOneSource(t *testing.T) {
+	w := mailworker.Worker{Pool: &pgxpool.Pool{}, Transport: stubTransport{}}
+	if !errors.Is(w.ValidateWorker(), jobs.ErrRegistry) {
+		t.Fatal("worker accepted no source")
+	}
+	w.PrepareTx = func(context.Context, pgx.Tx, mailworker.Delivery) (mailworker.Prepared, error) {
+		return mailworker.Cancel("revoked"), nil
+	}
+	if err := w.ValidateWorker(); err != nil {
+		t.Fatal(err)
+	}
+	w.Prepare = func(context.Context, mailworker.Delivery) (mailworker.Prepared, error) {
+		return mailworker.Cancel("expired"), nil
+	}
+	if !errors.Is(w.ValidateWorker(), jobs.ErrRegistry) {
+		t.Fatal("worker accepted both remote and transaction-local preparation")
+	}
+}
+
 func TestWorkerValidation(t *testing.T) {
 	if err := (&mailworker.Worker{}).ValidateWorker(); !errors.Is(err, jobs.ErrRegistry) {
 		t.Fatalf("empty worker returned %v, want ErrRegistry", err)
 	}
 	dummyPool := &pgxpool.Pool{}
-	dummyPrepare := func(context.Context, pgx.Tx, mailworker.Delivery) (mailworker.Prepared, error) {
+	dummyPrepare := func(context.Context, mailworker.Delivery) (mailworker.Prepared, error) {
 		return mailworker.Cancel("noop"), nil
 	}
 	cases := []struct {
@@ -102,6 +121,58 @@ func TestWorkerValidation(t *testing.T) {
 				SendTimeout: 10 * time.Second,
 			},
 			ok: false,
+		},
+		{
+			name: "negative_prepare_timeout_rejected",
+			w: &mailworker.Worker{
+				Pool:           dummyPool,
+				Transport:      stubTransport{scope: "resend|https://api.resend.com|acct-1", window: time.Hour},
+				Prepare:        dummyPrepare,
+				PrepareTimeout: -time.Millisecond,
+			},
+			ok: false,
+		},
+		{
+			name: "excessive_prepare_timeout_rejected",
+			w: &mailworker.Worker{
+				Pool:           dummyPool,
+				Transport:      stubTransport{scope: "resend|https://api.resend.com|acct-1", window: time.Hour},
+				Prepare:        dummyPrepare,
+				PrepareTimeout: 4 * time.Second,
+			},
+			ok: false,
+		},
+		{
+			name: "combined_prepare_and_send_budget_exceeded",
+			w: &mailworker.Worker{
+				Pool:           dummyPool,
+				Transport:      stubTransport{scope: "resend|https://api.resend.com|acct-1", window: time.Hour},
+				Prepare:        dummyPrepare,
+				PrepareTimeout: 2 * time.Second,
+				SendTimeout:    7 * time.Second,
+			},
+			ok: false,
+		},
+		{
+			name: "max_send_with_default_prepare_allowed",
+			w: &mailworker.Worker{
+				Pool:        dummyPool,
+				Transport:   stubTransport{scope: "resend|https://api.resend.com|acct-1", window: time.Hour},
+				Prepare:     dummyPrepare,
+				SendTimeout: 7 * time.Second,
+			},
+			ok: true,
+		},
+		{
+			name: "explicit_prepare_and_send_within_budget_allowed",
+			w: &mailworker.Worker{
+				Pool:           dummyPool,
+				Transport:      stubTransport{scope: "resend|https://api.resend.com|acct-1", window: time.Hour},
+				Prepare:        dummyPrepare,
+				PrepareTimeout: 1500 * time.Millisecond,
+				SendTimeout:    5 * time.Second,
+			},
+			ok: true,
 		},
 	}
 	for _, tc := range cases {

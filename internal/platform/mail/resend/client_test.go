@@ -362,6 +362,22 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 	if err != nil || status.ID != "email-123" || status.LastEvent != "delivered" || len(status.Tags) != 1 {
 		t.Fatalf("retrieve got %+v, %v", status, err)
 	}
+	if client.ProviderName() != "resend" {
+		t.Fatalf("unexpected provider name %q", client.ProviderName())
+	}
+	verified, err := client.VerifyDelivery(t.Context(), "019ff8c0-7248-795e-8260-53bec31e66a1", "email-123")
+	if err != nil || verified.ID != "email-123" {
+		t.Fatalf("verify delivery got %+v, %v", verified, err)
+	}
+	if _, err := client.VerifyDelivery(t.Context(), "019ff8c0-7248-795e-8260-53bec31e66a2", "email-123"); !errors.Is(err, jobs.ErrMailConflict) {
+		t.Fatalf("mismatched delivery_id tag returned %v, want ErrMailConflict", err)
+	}
+	handler = func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"other-id","last_event":"delivered","tags":[{"name":"delivery_id","value":"019ff8c0-7248-795e-8260-53bec31e66a1"}]}`))
+	}
+	if _, err := client.VerifyDelivery(t.Context(), "019ff8c0-7248-795e-8260-53bec31e66a1", "email-123"); !errors.Is(err, jobs.ErrMailInvalidReply) {
+		t.Fatalf("mismatched response id returned %v, want ErrMailInvalidReply", err)
+	}
 	if _, err := client.Retrieve(t.Context(), ".."); !errors.Is(err, jobs.ErrMailRejected) {
 		t.Fatalf("dot-dot retrieve returned %v, want ErrMailRejected", err)
 	}
@@ -374,6 +390,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 	}
 
 	stalledSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1")
 		w.WriteHeader(http.StatusOK)
 		if flusher, ok := w.(http.Flusher); ok {
 			flusher.Flush()

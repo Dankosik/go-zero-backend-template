@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"time"
 
+	"example.com/backend/internal/platform/endpoint"
 	"example.com/backend/internal/platform/runtime"
 
 	"github.com/zeromicro/go-zero/core/logx"
@@ -30,12 +31,19 @@ func ConnectNamed(peerName string, c local.Config, p local.Peer) (*grpc.ClientCo
 	if err := p.Validate(c); err != nil {
 		return nil, err
 	}
-	return connect(peerName, c.Server(), p)
+	return connect(peerName, c.Server(), p, true)
 }
 
 func ConnectTLS(c local.Server, p local.Peer, files TLS, serverName string) (*grpc.ClientConn, error) {
 	return ConnectTLSNamed("peer", c, p, files, serverName)
 }
+
+const (
+	minWorkerMaxBytes      = 256
+	maxWorkerMaxBytes      = 1 << 20
+	minWorkerTimeoutMillis = 100
+	maxWorkerTimeoutMillis = 10000
+)
 
 func ConnectTLSNamed(peerName string, c local.Server, p local.Peer, files TLS, serverName string) (*grpc.ClientConn, error) {
 	if !validPeerName(peerName) {
@@ -44,14 +52,35 @@ func ConnectTLSNamed(peerName string, c local.Server, p local.Peer, files TLS, s
 	if err := p.ValidateServer(c); err != nil {
 		return nil, err
 	}
-	creds, err := files.credentials([]string{serverName}, x509.ExtKeyUsageClientAuth)
+	creds, err := files.Credentials([]string{serverName}, x509.ExtKeyUsageClientAuth)
 	if err != nil {
 		return nil, err
 	}
-	return connect(peerName, c, p, zrpc.WithTransportCredentials(creds), zrpc.WithDialOption(grpc.WithAuthority(serverName)))
+	return connect(peerName, c, p, true, zrpc.WithTransportCredentials(creds), zrpc.WithDialOption(grpc.WithAuthority(serverName)))
 }
 
-func connect(peerName string, c local.Server, p local.Peer, opts ...zrpc.ClientOption) (*grpc.ClientConn, error) {
+func ConnectWorkerTLS(peerName string, maxBytes int64, p local.Peer, files TLS, serverName string) (*grpc.ClientConn, error) {
+	if !validPeerName(peerName) {
+		return nil, errors.New("RPC peer name must be a lowercase identifier")
+	}
+	if maxBytes < minWorkerMaxBytes || maxBytes > maxWorkerMaxBytes {
+		return nil, errors.New("RPC client MaxBytes must be 256..1048576")
+	}
+	if _, _, err := endpoint.Target(p.Target); err != nil {
+		return nil, err
+	}
+	if p.TimeoutMillis < minWorkerTimeoutMillis || p.TimeoutMillis > maxWorkerTimeoutMillis {
+		return nil, errors.New("RPC client timeout must be 100..10000ms")
+	}
+	creds, err := files.Credentials([]string{serverName}, x509.ExtKeyUsageClientAuth)
+	if err != nil {
+		return nil, err
+	}
+	return connect(peerName, local.Server{MaxBytes: maxBytes}, p, false,
+		zrpc.WithTransportCredentials(creds), zrpc.WithDialOption(grpc.WithAuthority(serverName)))
+}
+
+func connect(peerName string, c local.Server, p local.Peer, reserveCaller bool, opts ...zrpc.ClientOption) (*grpc.ClientConn, error) {
 	opts = append(opts,
 		zrpc.WithDialOption(grpc.WithNoProxy()),
 		zrpc.WithDialOption(grpc.WithDisableRetry()),
@@ -60,7 +89,7 @@ func connect(peerName string, c local.Server, p local.Peer, opts ...zrpc.ClientO
 		zrpc.WithDialOption(grpc.WithDefaultCallOptions(
 			grpc.MaxCallSendMsgSize(int(c.MaxBytes)), grpc.MaxCallRecvMsgSize(int(c.MaxBytes)),
 		)),
-		zrpc.WithUnaryClientInterceptor(callBudget(peerName, time.Duration(p.TimeoutMillis)*time.Millisecond)),
+		zrpc.WithUnaryClientInterceptor(callBudget(peerName, time.Duration(p.TimeoutMillis)*time.Millisecond, reserveCaller)),
 	)
 	conf := zrpc.RpcClientConf{
 		BalancerName: grpc.PickFirstBalancerName,
@@ -89,13 +118,13 @@ func WithReserve(ctx context.Context, reserve time.Duration) (context.Context, c
 	return context.WithDeadline(context.WithValue(ctx, reserveKey{}, true), end.Add(-reserve))
 }
 
-func callBudget(peerName string, timeout time.Duration) grpc.UnaryClientInterceptor {
+func callBudget(peerName string, timeout time.Duration, reserveCaller bool) grpc.UnaryClientInterceptor {
 	return func(parent context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		start := time.Now()
 		svcName, methodName := splitFullMethod(method)
 		var ctx context.Context
 		var cancel context.CancelFunc
-		if parent.Value(reserveKey{}) != nil {
+		if !reserveCaller || parent.Value(reserveKey{}) != nil {
 			ctx, cancel = context.WithTimeout(parent, timeout)
 		} else {
 			ctx, cancel = local.OperationContext(parent, timeout)
