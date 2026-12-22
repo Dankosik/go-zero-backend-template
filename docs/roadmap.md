@@ -11,7 +11,7 @@
 | [P0](#p0-repair-the-first-development-loop) and [simplification](#simplify-the-existing-template) | Change one example and verify it independently | Source and repository checks are in place. Maintain coverage when changing behavior. |
 | [P1](#p1-create-a-protected-resource) | A client can sign in, create and read a protected resource and retry safely | Application examples, delegated RPC, diagnostics and the two-version rollout have local checks. Verify the product's provider and deployment separately. |
 | [P2](#p2-deliver-an-email-and-reuse-the-components) | Durable work, reliable event delivery and a replaceable mail integration | Local and event-driven workers share mail delivery and audited recovery. Booking exercises independent adoption. Live provider receipt remains open. |
-| [P3](#p3-demonstrate-distributed-patterns) | Focused demonstrations of concurrency, uncertain outcomes and compensation | Reuse existing examples first. Add the missing failure cases. |
+| [P3](#p3-demonstrate-distributed-patterns) | Focused demonstrations of concurrency, uncertain outcomes and compensation | [Payments](../examples/payments/README.md) locally exercises P3.4 unknown-outcome reconciliation with an independent PostgreSQL simulator. Reuse existing examples first and add remaining failure cases. |
 | [P4](#p4-prepare-the-backend-for-handoff) | A tested, buildable backend with its operating contract | Define the handoff per product and verify it with the infrastructure owner. |
 
 ## Current state
@@ -21,6 +21,7 @@
 * [Invitations](../examples/invitations/README.md) verifies Bearer access, commits one authorized decision and [checks access again on replay](../tests/authorization.md). [Delegation](../internal/platform/delegation/README.md) adds RFC 8693 token exchange and mTLS peer-to-client RPC verification across [Invitations RPC](../examples/invitations/rpc/README.md) and [Booking RPC](../examples/booking/rpc/README.md). [Independent adoption](../tests/adoption/invitations_adoption_test.go) covers the base, local job, publication, [event-driven mail](../tests/adoption/event_mail_adoption_test.go) and [delegation](../tests/adoption/delegation_adoption_test.go) choices.
 * [Identity](../internal/platform/identity/README.md) supports API tokens and browser sign-in. [Browser confirmation](../examples/browser-confirm/) and [Booking](../examples/booking/) have their own business rules. [Keycloak and Chrome](../tests/authentication/keycloak/README.md) require a separate run.
 * [Messaging](architecture/messaging/qualification.md) includes local jobs, publication, redelivery and recovery exercises. Service owners supply [business decisions, registrations and grants](architecture/messaging/product.md). [Promotion remains on hold](../tests/messaging-release.md).
+* [Payments](../examples/payments/README.md) demonstrates P3.4 unknown-outcome reconciliation across an API, River worker, audited recovery command and disposable PostgreSQL simulator ([integration checks](../examples/payments/integration/payment_reconciliation_test.go)). Live gateway semantics remain separate checks.
 
 Evidence applies to the revision and environment tested. Local checks, hosted CI and a verified deployment have different scopes.
 
@@ -98,7 +99,7 @@ Use focused integration tests first. Add only the business steps needed to expos
 | **P3.1 Cache-aside** | Delay a fill and interrupt an optional [display cache](../examples/notes/internal/notes/display.go). | Staleness and fallback traffic stay bounded. A stale value cannot authorize a purchase. |
 | **P3.2 Idempotent transition** | Race a state transition against expiry and retry after losing a response. | One legal transition wins. The authorized retry recovers the saved decision. |
 | **P3.3 Reservation** | Race two requests for one unit, then repeat a release. | Stock is neither oversold nor credited twice. A late release cannot undo confirmation. |
-| **P3.4 Reconciliation** | Simulate a payment accepted before the reply disappears. | Restart inquiry under the original identity. A timeout alone causes neither a second charge nor premature release. |
+| **P3.4 Reconciliation** | Simulate a payment accepted before the reply disappears ([Payments](../examples/payments/README.md)). | Restart inquiry under the original identity ([local checks](../examples/payments/integration/payment_reconciliation_test.go)). A timeout alone causes neither a second charge nor premature release. Verify real gateway semantics separately. |
 | **P3.5 Saga** | Combine a reservation, simulated payment and [compensation](patterns/research/saga-choreography.md) after a definitive decline. | Interrupt compensation and resume it after restart. Observe one release. Check the successful path as a control. |
 
 **Exit.** A runnable check detects a broken implementation of each promise. Reuse an existing fixture whenever it already demonstrates that result.

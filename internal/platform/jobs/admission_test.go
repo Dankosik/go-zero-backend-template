@@ -53,11 +53,42 @@ func TestLateAdmissionWaitsForRiverStopWithinDrain(t *testing.T) {
 	})
 }
 
+type testReason string
+
+func (r testReason) Error() string     { return string(r) }
+func (r testReason) JobReason() string { return string(r) }
+
+type mismatchedReason struct {
+	msg, code string
+}
+
+func (r mismatchedReason) Error() string     { return r.msg }
+func (r mismatchedReason) JobReason() string { return r.code }
+
+type sliceReason struct {
+	code string
+	tags []string
+}
+
+func (r sliceReason) Error() string     { return r.code }
+func (r sliceReason) JobReason() string { return r.code }
+
+type wrappingReason struct {
+	code string
+	err  error
+}
+
+func (r wrappingReason) Error() string     { return r.code }
+func (r wrappingReason) JobReason() string { return r.code }
+func (r wrappingReason) Unwrap() error     { return r.err }
+
 func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 	log := logtest.NewCollector(t)
 	local.InstallSafeLogger()
 	cause := errors.New("stop")
 	private := errors.New("private")
+	customReason := testReason("payment_unconfirmed")
+	nonComparableReason := sliceReason{code: "payment_processing", tags: []string{"private"}}
 	for _, tc := range []struct {
 		returned, want error
 		outcome        string
@@ -82,6 +113,22 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 		{river.JobCancel(errors.Join(ErrMailRejected, private)), river.JobCancel(errFailed), "cancelled"},
 		{errors.Join(river.JobCancel(ErrMailRejected), private), errFailed, "failed"},
 		{errors.Join(ErrNotAuthorized, private), errFailed, "failed"},
+		{customReason, safeTokenError("payment_unconfirmed"), "failed"},
+		{fmt.Errorf("private: %w", customReason), safeTokenError("payment_unconfirmed"), "failed"},
+		{river.JobCancel(customReason), river.JobCancel(safeTokenError("payment_unconfirmed")), "cancelled"},
+		{fmt.Errorf("private: %w", river.JobCancel(customReason)), river.JobCancel(safeTokenError("payment_unconfirmed")), "cancelled"},
+		{river.JobCancel(fmt.Errorf("private: %w", customReason)), river.JobCancel(safeTokenError("payment_unconfirmed")), "cancelled"},
+		{errors.Join(customReason, private), errFailed, "failed"},
+		{nonComparableReason, safeTokenError("payment_processing"), "failed"},
+		{wrappingReason{code: "payment_unconfirmed", err: river.JobCancel(private)}, river.JobCancel(errFailed), "cancelled"},
+		{wrappingReason{code: "payment_unconfirmed", err: river.JobSnooze(time.Hour)}, errFailed, "failed"},
+		{wrappingReason{code: "payment_unconfirmed", err: private}, errFailed, "failed"},
+		{testReason(""), errFailed, "failed"},
+		{testReason("has space private"), errFailed, "failed"},
+		{testReason("UPPER_private"), errFailed, "failed"},
+		{testReason("secret@example.test"), errFailed, "failed"},
+		{testReason(strings.Repeat("a", 65)), errFailed, "failed"},
+		{mismatchedReason{msg: "private leak", code: "payment_conflict"}, errFailed, "failed"},
 		{fmt.Errorf("private: %w", postgres.ErrCommitUnknown), errCommitUnknown, "failed"},
 		{fmt.Errorf("private: %w", postgres.ErrTarget), errTargetRejected, "failed"},
 		{&pgconn.PgError{Code: "57P01", Detail: "private"}, errDBUnavailable, "failed"},
@@ -100,8 +147,18 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 			}
 			return tc.returned
 		})
-		if !errors.Is(err, tc.want) || err.Error() != tc.want.Error() {
+		if err == nil || err.Error() != tc.want.Error() {
 			t.Errorf("worker returned %v, got %v, want %v", tc.returned, err, tc.want)
+		}
+		if !errors.Is(err, tc.want) {
+			t.Errorf("worker returned %v, errors.Is(%v, %v) = false", tc.returned, err, tc.want)
+		}
+		if strings.Contains(fmt.Sprintf("%#v", err), "private") {
+			t.Errorf("worker returned %v, sanitized error %#v retained private detail", tc.returned, err)
+		}
+		var snoozeErr *river.JobSnoozeError
+		if errors.As(err, &snoozeErr) {
+			t.Errorf("worker returned %v, sanitized error smuggled JobSnoozeError", tc.returned)
 		}
 		wantReason := tc.want.Error()
 		if tc.outcome == "cancelled" {

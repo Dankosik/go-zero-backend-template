@@ -11,5 +11,6 @@ Start with the [action and test index](../README.md#create-a-product) and [copy 
 | [Notes](notes/) | How a revision protects an edit and how a display read tolerates an optional cache outage. |
 | [RPC](rpc/README.md) | When to require a peer, when a partial preview is safe and where to authorize a method. |
 | [Messaging](messaging/) | How Orders, Audit and Projection handle delayed work, publication, duplicates and recovery. |
+| [Payments](payments/README.md) | How a payment API, River worker and recovery command reconcile a lost charge reply after restart without a second debit or premature reservation release. |
 
 Run an ordinary package test such as `go test -count=1 ./examples/invitations/...` from the repository root. See [integration prerequisites](../tests/README.md) for checks with external dependencies.
