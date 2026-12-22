@@ -15,6 +15,7 @@ func TestSpecValidation(t *testing.T) {
 		TenantID:      "10000000-0000-4000-8000-000000000001",
 		PrincipalID:   "10000000-0000-4000-8000-000000000002",
 		ReservationID: "10000000-0000-4000-8000-0000000000ab",
+		OrderID:       "10000000-0000-4000-8000-0000000000cd",
 		AmountMinor:   1500,
 		Currency:      "USD",
 		PaymentToken:  "tok_synth_ok",
@@ -25,7 +26,6 @@ func TestSpecValidation(t *testing.T) {
 	}
 	withID := valid
 	withID.PaymentID = "10000000-0000-7000-8000-000000000004"
-	withID.OrderID = "10000000-0000-4000-8000-0000000000cd"
 	if err := withID.Validate(); err != nil {
 		t.Fatalf("valid spec with explicit payment_id and order_id failed: %v", err)
 	}
@@ -34,6 +34,7 @@ func TestSpecValidation(t *testing.T) {
 		mutate func(*payenqueue.Spec)
 	}{
 		{"bad_payment_id", func(s *payenqueue.Spec) { s.PaymentID = "not-a-uuid" }},
+		{"missing_order_id", func(s *payenqueue.Spec) { s.OrderID = "" }},
 		{"bad_order_id", func(s *payenqueue.Spec) { s.OrderID = "not-a-uuid" }},
 		{"nil_order_id", func(s *payenqueue.Spec) { s.OrderID = "00000000-0000-0000-0000-000000000000" }},
 		{"nil_tenant", func(s *payenqueue.Spec) { s.TenantID = "00000000-0000-0000-0000-000000000000" }},

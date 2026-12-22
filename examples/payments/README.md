@@ -6,6 +6,8 @@
 
 Only the River worker contacts the payment provider to charge, always outside PostgreSQL transactions (`Tx 1 → HTTPS → Tx 2`). After a lost reply, HTTP timeout or process crash, recovery runs read-only status inquiry (`GET /v1/charges?merchant_ref={payment_id}` or `GET /v1/charges/{id}`) before any guarded idempotent `POST` replay. If both `provider_charge_id` and reference lookup are unavailable, automatic execution stops in `needs_reconciliation` without issuing another `POST`. Absence (`not_found`), `processing`, provider outage, timeout and `needs_reconciliation` never authorize releasing the reservation.
 
+Every new payment needs a nonzero `order_id` at both the HTTP and transactional entry points. A missing order on a new request returns 400 and creates no payment, receipt or job. The original owner can still replay a receipt created before order correlation was introduced.
+
 ## What to copy, what to replace and what stays test-only
 
 | Layer | Path | Product responsibility |
@@ -23,7 +25,11 @@ Only the River worker contacts the payment provider to charge, always outside Po
 * **`payment-recover` (`payments_worker` + read-only `OperatorProvider` key):** runs as an explicit audited one-shot CLI (`internal/platform/recovery.Load`, never linking `go-zero/core/proc`). Queries `app.payments`, `app.river_job` and `app.payment_recovery`, records immutable decisions in `app.payment_recovery`, executes read-only `GET /v1/charges/{id}` against the provider when `require_provider_check: true` (using a restricted read-only key that cannot `POST /v1/charges`), and atomically updates `app.payments`, `app.river_job` and `app.payment_facts`. Action `requeue_inquiry` only authorizes a single read-only inquiry attempt (`max_attempts = attempt + 1`) and never authorizes a `POST` charge, even if the worker runs with `DisableLookupByRef=true`.
 * **`payments-migrate` (`payments_migrator`):** runs River and Goose migrations separately from serving binaries.
 
+A reference to a ticket or a report alone cannot finalize a potentially dispatched charge. For either confirmation after dispatch, set `require_provider_check` and supply the provider and charge ID. The operator command verifies the terminal result before opening its write transaction. It then checks the locked payment, provider scope, amount and currency. If lookup is unavailable or still reports processing, keep the payment open for reconciliation. A local operator can record a documented pre-send decline only for a pending or retryable payment with zero dispatches and no charge or uncertainty.
+
 ## Schema history and Variant A upgrade boundary
+
+Stop old API processes, workers and recovery commands before changing the schema. Let in-flight calls drain, apply the migrations, run `verify.sql` and start the new binaries only after it succeeds. Old workers cannot supply the tenant required on new facts. The new worker checks for the correlation columns before claiming work. For legacy payments without an order, reconcile the original reservation with its owner before using any outcome for fulfilment or compensation. Never guess an order or replay an external charge to fill missing history.
 
 * `00001_river.sql` is preserved unchanged.
 * `00002_payment_reservation_unique.sql` creates `app.payments_reservation_unique_idx` (`UNIQUE (tenant_id, reservation_id)` without a partial predicate) concurrently (`NO TRANSACTION`), leaving historical rows and facts intact. After verifying the release, operators may separately drop the superseded partial index `app.payments_active_reservation_idx`.
@@ -37,13 +43,13 @@ Only the River worker contacts the payment provider to charge, always outside Po
 
 ## Fact handoff for reservations and sagas
 
-Every emitted [payworker.Outcome](worker/worker.go) and new `app.payment_facts` row carries `(event_id, tenant_id, reservation_id, order_id, payment_id, outcome, evidence_source, decided_at)` so Inventory or Saga consumers correlate `tenant_id`, `reservation_id` and `order_id` directly from the fact without reading foreign tables:
+For payments created through the current entry points, each [payworker.Outcome](worker/worker.go) and `app.payment_facts` row carries `(event_id, tenant_id, reservation_id, order_id, payment_id, outcome, evidence_source, decided_at)` so Inventory or Saga consumers correlate `tenant_id`, `reservation_id` and `order_id` directly from the fact without reading foreign tables:
 
 * **`succeeded` (`PaymentSecured`):** emitted only after provider-verified `succeeded` (direct `POST`, read-only `GET` or audited `confirm_succeeded`). Authorizes confirming `(tenant_id, reservation_id)`.
-* **`declined` (`PaymentDeclined`):** emitted only after provider-verified terminal `declined`, confirmed pre-send rejection (`uncertain_since IS NULL`) or audited `confirm_declined`. Because Variant A forbids any second payment on `(tenant_id, reservation_id)`, a `declined` fact permanently closes payment eligibility for that reservation and authorizes releasing `(tenant_id, reservation_id)`. A delayed `declined` fact for `R1` carries `reservation_id = R1` and cannot match a replacement reservation `R2` even when both belong to the same `order_id`.
+* **`declined` (`PaymentDeclined`):** emitted only after provider-verified terminal `declined`, a definitive pre-send rejection or audited confirmation with the evidence required above. Because Variant A forbids any second payment on `(tenant_id, reservation_id)`, a `declined` fact permanently closes payment eligibility for that reservation and authorizes releasing `(tenant_id, reservation_id)`. A delayed `declined` fact for `R1` carries `reservation_id = R1` and cannot match a replacement reservation `R2` even when both belong to the same `order_id`.
 * **Open states (`pending`, `retryable`, `dispatching`, `reconciling`, `uncertain`, `processing`, `needs_reconciliation`):** no terminal fact is emitted. Keep `(tenant_id, reservation_id)` withheld.
 
-Payments tests verify emitted facts, database invariants and simulator ledger counts; actual Inventory stock reservation and release balances are verified in Inventory / P3.5.
+Payments tests verify emitted facts, database invariants and simulator ledger counts. P3.5 must exercise the handoff against the actual Inventory balance.
 
 ## Diagnostics without sensitive data
 

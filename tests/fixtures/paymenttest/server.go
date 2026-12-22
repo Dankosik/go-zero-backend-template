@@ -43,9 +43,10 @@ type ChargeAction struct {
 }
 
 type InquiryAction struct {
-	Status         int
-	ErrorCode      string
-	MismatchAmount bool
+	HoldUntilDisconnect chan<- struct{}
+	Status              int
+	ErrorCode           string
+	MismatchAmount      bool
 }
 
 type StoredCharge struct {
@@ -384,6 +385,11 @@ func (s *Server) handleInquiryByRef(w http.ResponseWriter, r *http.Request, acco
 		return
 	}
 	s.recordAudit(r.Context(), "status_inquiry", accountID, merchantRef, resRef, "", http.StatusOK)
+	if act.HoldUntilDisconnect != nil {
+		close(act.HoldUntilDisconnect)
+		<-r.Context().Done()
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
 		Charges []wireCharge `json:"charges"`

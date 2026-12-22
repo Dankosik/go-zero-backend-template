@@ -80,7 +80,7 @@ func (s Spec) Validate() error {
 	if !validUUID(s.TenantID) || !validUUID(s.PrincipalID) || !validUUID(s.ReservationID) {
 		return ErrInvalid
 	}
-	if s.OrderID != "" && !validUUID(s.OrderID) {
+	if !validUUID(s.OrderID) {
 		return ErrInvalid
 	}
 	if s.AmountMinor <= 0 || !validCurrency(s.Currency) {
@@ -110,19 +110,15 @@ func StartTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec 
 		}
 		paymentID = id.String()
 	}
-	var tokenArg, orderArg *string
+	var tokenArg *string
 	if spec.PaymentToken != "" {
 		t := spec.PaymentToken
 		tokenArg = &t
 	}
-	if spec.OrderID != "" {
-		o := spec.OrderID
-		orderArg = &o
-	}
 	_, err := tx.Exec(ctx, `INSERT INTO app.payments
 		(payment_id, tenant_id, principal_id, reservation_id, order_id, amount_minor, currency, payment_token, pay_by)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-		paymentID, spec.TenantID, spec.PrincipalID, spec.ReservationID, orderArg,
+		paymentID, spec.TenantID, spec.PrincipalID, spec.ReservationID, spec.OrderID,
 		spec.AmountMinor, spec.Currency, tokenArg, spec.PayBy.UTC())
 	if err != nil {
 		if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == "23505" &&

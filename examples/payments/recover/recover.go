@@ -530,6 +530,22 @@ func applyRetryPreDispatch(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []
 	return retryRiverJob(ctx, tx, primary)
 }
 
+func confirmationEvidence(p paymentRow, a Approval, verified provider.VerifiedCharge) (string, string, error) {
+	if !a.RequireProviderCheck {
+		if a.Action == ActionConfirmDeclined && (p.status == "pending" || p.status == "retryable") &&
+			p.dispatchCount == 0 && p.uncertainSince == nil && p.providerChargeID == nil &&
+			a.ProviderChargeID == "" && a.ProviderName == "" {
+			return VerificationOperatorAsserted, payworker.EvidenceOperatorAsserted, nil
+		}
+		return "", "", ErrIneligible
+	}
+	if p.dedupeScope == nil || *p.dedupeScope != verified.DedupeScope ||
+		verified.AmountMinor != p.amountMinor || verified.Currency != p.currency {
+		return "", "", ErrIneligible
+	}
+	return VerificationProviderRetrieved, payworker.EvidenceOperatorVerified, nil
+}
+
 func applyConfirmSucceeded(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []jobRow, a Approval, verified provider.VerifiedCharge, h Handler, settleWait time.Duration) (string, error) {
 	if p.status == "succeeded" || p.status == "declined" || p.status == "pending" || p.status == "retryable" {
 		return VerificationNone, ErrIneligible
@@ -543,15 +559,9 @@ func applyConfirmSucceeded(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []
 	if p.providerName != nil && *p.providerName != "" && *p.providerName != a.ProviderName {
 		return VerificationNone, ErrConflict
 	}
-	mode := VerificationOperatorAsserted
-	evidenceSource := payworker.EvidenceOperatorAsserted
-	if a.RequireProviderCheck {
-		if p.dedupeScope == nil || *p.dedupeScope != verified.DedupeScope ||
-			verified.AmountMinor != p.amountMinor || verified.Currency != p.currency {
-			return VerificationNone, ErrIneligible
-		}
-		mode = VerificationProviderRetrieved
-		evidenceSource = payworker.EvidenceOperatorVerified
+	mode, evidenceSource, err := confirmationEvidence(p, a, verified)
+	if err != nil {
+		return VerificationNone, err
 	}
 	eventID, err := uuid.NewV7()
 	if err != nil {
@@ -617,15 +627,9 @@ func applyConfirmDeclined(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []j
 	if p.providerName != nil && *p.providerName != "" && a.ProviderName != "" && *p.providerName != a.ProviderName {
 		return VerificationNone, ErrConflict
 	}
-	mode := VerificationOperatorAsserted
-	evidenceSource := payworker.EvidenceOperatorAsserted
-	if a.RequireProviderCheck {
-		if p.dedupeScope == nil || *p.dedupeScope != verified.DedupeScope ||
-			verified.AmountMinor != p.amountMinor || verified.Currency != p.currency {
-			return VerificationNone, ErrIneligible
-		}
-		mode = VerificationProviderRetrieved
-		evidenceSource = payworker.EvidenceOperatorVerified
+	mode, evidenceSource, err := confirmationEvidence(p, a, verified)
+	if err != nil {
+		return VerificationNone, err
 	}
 	eventID, err := uuid.NewV7()
 	if err != nil {

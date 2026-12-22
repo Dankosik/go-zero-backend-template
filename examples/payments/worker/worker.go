@@ -136,6 +136,7 @@ func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 	var ok bool
 	err := pool.QueryRow(ctx, `SELECT has_table_privilege('app.payments', 'SELECT')
+		AND NOT EXISTS (SELECT order_id FROM app.payments WHERE false)
 		AND (SELECT bool_and(has_column_privilege('app.payments', col, 'UPDATE'))
 			FROM unnest(ARRAY['payment_token','status','dedupe_scope','request_sha256','active_attempt_id',
 				'dispatch_count','inquiry_count','first_dispatched_at','last_dispatched_at',
@@ -153,7 +154,9 @@ func CheckFactAccess(ctx context.Context, pool *pgxpool.Pool) error {
 		return jobs.ErrAccess
 	}
 	var ok bool
-	err := pool.QueryRow(ctx, `SELECT has_table_privilege('app.payment_facts', 'INSERT')`).Scan(&ok)
+	err := pool.QueryRow(ctx, `SELECT has_table_privilege('app.payment_facts', 'INSERT')
+		AND has_column_privilege('app.payment_facts', 'tenant_id', 'INSERT')
+		AND has_column_privilege('app.payment_facts', 'order_id', 'INSERT')`).Scan(&ok)
 	if err != nil || !ok {
 		return jobs.ErrAccess
 	}

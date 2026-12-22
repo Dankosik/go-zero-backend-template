@@ -158,6 +158,9 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 		return AcceptedPayment{}, "", s.classifyAndObserve(work, "lookup", lookupStart, err)
 	}
 
+	if req.OrderID == "" {
+		return AcceptedPayment{}, "", ErrInvalid
+	}
 	conn, err := s.acquire(work)
 	if err != nil {
 		return AcceptedPayment{}, "", err
