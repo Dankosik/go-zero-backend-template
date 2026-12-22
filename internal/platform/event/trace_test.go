@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"example.com/backend/internal/platform/runtime/correlation"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -22,12 +23,12 @@ func TestAttemptCorrelation(t *testing.T) {
 	otel.SetTracerProvider(provider)
 	http, request := provider.Tracer("api").Start(t.Context(), "create")
 	request.End()
-	parent := Traceparent(http)
+	parent := correlation.Traceparent(http)
 	deadline := time.Now().Add(time.Minute)
 	ctx, cancel := context.WithDeadline(t.Context(), deadline)
 	send, first := StartAttempt(ctx, "publish", parent, false)
 	first.End()
-	message := Message{Header: map[string][]string{"TraceParent": {Traceparent(send)}}}
+	message := Message{Header: map[string][]string{"TraceParent": {correlation.Traceparent(send)}}}
 	_, delivery := message.StartAttempt(t.Context(), "receive", false)
 	delivery.End()
 	message.Header["TraceParent"] = []string{parent}

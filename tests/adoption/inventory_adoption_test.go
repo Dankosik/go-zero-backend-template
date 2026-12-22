@@ -3,10 +3,8 @@
 package adoption_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +13,7 @@ import (
 	"time"
 
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/tests/fixtures/adoptiontest"
 	"example.com/backend/tests/fixtures/pgtest"
 
 	"github.com/google/uuid"
@@ -47,27 +46,10 @@ func TestInventoryAdoption(t *testing.T) {
 	for _, sub := range []string{"cmd", "internal", "migrations"} {
 		check(t, os.CopyFS(filepath.Join(dst, sub), os.DirFS(filepath.Join(src, sub))))
 	}
-	check(t, filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
-			return err
-		}
-		raw := read(t, path)
-		if !bytes.Contains(raw, []byte("example.com/backend")) {
-			return nil
-		}
-		out := bytes.ReplaceAll(raw, []byte("example.com/backend/examples/inventory"), []byte("example.org/acme/"+inventoryProductApp))
-		out = bytes.ReplaceAll(out, []byte("example.com/backend"), []byte("example.org/acme"))
-		write(t, path, out)
-		return nil
-	}))
+	rewriteProduct(t, dir, "example.com/backend/examples/inventory", "example.org/acme/"+inventoryProductApp)
 
 	run(t, dir, "go", "mod", "tidy")
-	modFile := string(read(t, filepath.Join(dir, "go.mod")))
-	for _, forbidden := range []string{"example.com/backend", "replace ", "github.com/riverqueue/", "github.com/nats-io/", "golang.org/x/oauth2"} {
-		if strings.Contains(modFile, forbidden) {
-			t.Fatalf("inventory product pulled unexpected dependency %q", forbidden)
-		}
-	}
+	adoptiontest.Product(t, dir, "github.com/riverqueue/", "github.com/nats-io/", "golang.org/x/oauth2")
 	run(t, dir, "go", "mod", "verify")
 
 	testOut := run(t, dir, "go", "test", "-mod=readonly", "-race", "-count=1", "-v", "./...")
@@ -94,8 +76,8 @@ func TestInventoryAdoption(t *testing.T) {
 
 	migrateBin := filepath.Join(bin, "inventory-migrate")
 	run(t, dir, "go", "build", "-mod=readonly", "-o", migrateBin, "./"+inventoryProductApp+"/cmd/migrate")
-	migrateInfo := run(t, dir, "go", "version", "-m", migrateBin)
-	if !strings.Contains(migrateInfo, "github.com/pressly/goose/v3") || strings.Contains(migrateInfo, "github.com/riverqueue/") {
+	migrateInfo := adoptiontest.Binary(t, migrateBin)
+	if !migrateInfo.Has("github.com/pressly/goose/v3") || migrateInfo.Has("github.com/riverqueue/") {
 		t.Fatalf("unexpected inventory migrator dependencies")
 	}
 
@@ -122,8 +104,8 @@ func TestInventoryAdoption(t *testing.T) {
 	write(t, filepath.Join(serviceDir, "cmd/runtimecheck/main.go"), []byte(inventoryRuntimeCheckSource))
 	runtimeBin := filepath.Join(bin, "inventory-runtime")
 	run(t, dir, "go", "build", "-mod=readonly", "-race", "-o", runtimeBin, "./"+inventoryProductApp+"/cmd/runtimecheck")
-	runtimeInfo := run(t, dir, "go", "version", "-m", runtimeBin)
-	if strings.Contains(runtimeInfo, "example.com/backend") || strings.Contains(runtimeInfo, "github.com/pressly/goose/v3") {
+	runtimeInfo := adoptiontest.Binary(t, runtimeBin)
+	if runtimeInfo.Has("github.com/pressly/goose/v3") {
 		t.Fatalf("unexpected inventory runtime binary dependencies")
 	}
 

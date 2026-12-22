@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"example.com/backend/internal/platform/runtime/correlation"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/riverqueue/river"
@@ -66,7 +67,7 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[outbox.PublishEventV1]
 		ctx, span = event.StartAttempt(ctx, "outbox.publish", pub.ApprovedTraceparent, job.Attempt > 1)
 	}
 	defer span.End()
-	if trace := event.Traceparent(ctx); trace != "" {
+	if trace := correlation.Traceparent(ctx); trace != "" {
 		msg.Header["traceparent"] = []string{trace}
 	}
 	ack, err := w.Publish(ctx, pub.Destination, &nats.Msg{

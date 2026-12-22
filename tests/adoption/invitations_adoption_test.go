@@ -4,12 +4,15 @@ package adoption_test
 
 import (
 	"bytes"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
+
+	"example.com/backend/tests/fixtures/adoptiontest"
+	"golang.org/x/mod/modfile"
 )
 
 const productService = "examples/invitations"
@@ -31,9 +34,11 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 		run(t, service+"/events", "buf", "generate", "api/events")
 	}
 	run(t, dir, "go", "mod", "tidy")
-	mod := string(read(t, dir+"/go.mod"))
-	if strings.Contains(mod, "example.com/backend") || strings.Contains(mod, "replace ") ||
-		strings.Contains(mod, "github.com/riverqueue/") != (profile != "") {
+	mod := adoptiontest.Product(t, dir)
+	hasRiver := slices.ContainsFunc(mod.Require, func(req *modfile.Require) bool {
+		return strings.HasPrefix(req.Mod.Path, "github.com/riverqueue/")
+	})
+	if hasRiver != (profile != "") {
 		t.Fatal("unexpected independent product dependencies")
 	}
 	run(t, dir, "go", "mod", "verify")
@@ -64,10 +69,10 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 	for _, binary := range []string{"api", "migrate"} {
 		path := l.scratch + "/" + binary
 		l.compile(t, dir, path, "build", commands+"/"+binary)
-		info := run(t, dir, "go", "version", "-m", path)
-		if strings.Contains(info, "github.com/riverqueue/") != (profile != "") ||
-			strings.Contains(info, "github.com/nats-io/") || strings.Contains(info, "golang.org/x/oauth2") ||
-			strings.Contains(info, "example.com/backend") || strings.Contains(info, "github.com/pressly/goose/v3") != (binary == "migrate") {
+		info := adoptiontest.Binary(t, path)
+		if info.Has("github.com/riverqueue/") != (profile != "") ||
+			info.Has("github.com/nats-io/") || info.Has("golang.org/x/oauth2") ||
+			info.Has("github.com/pressly/goose/v3") != (binary == "migrate") {
 			t.Fatalf("unexpected runtime dependencies for %s", binary)
 		}
 	}
@@ -99,16 +104,7 @@ func (l *lab) copyInvitations(t *testing.T, profile string) {
 	for _, dir := range product {
 		check(t, os.CopyFS(l.checkout+"/"+productService+"/"+dir, os.DirFS(l.root+"/"+productService+"/"+dir)))
 	}
-	check(t, filepath.WalkDir(l.checkout, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
-			return err
-		}
-		source := read(t, path)
-		if bytes.Contains(source, []byte("example.com/backend")) {
-			write(t, path, bytes.ReplaceAll(source, []byte("example.com/backend"), []byte("example.org/acme")))
-		}
-		return nil
-	}))
+	rewriteProduct(t, l.checkout)
 }
 
 func invitationBindings(t *testing.T, service string) {

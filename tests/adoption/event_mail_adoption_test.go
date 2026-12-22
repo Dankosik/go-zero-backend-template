@@ -3,12 +3,11 @@
 package adoption_test
 
 import (
-	"bytes"
-	"io/fs"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
+
+	"example.com/backend/tests/fixtures/adoptiontest"
 )
 
 func TestInvitationEventMailAdoption(t *testing.T) {
@@ -41,16 +40,7 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	for _, dir := range product {
 		check(t, os.CopyFS(l.checkout+"/"+productService+"/"+dir, os.DirFS(l.root+"/"+productService+"/"+dir)))
 	}
-	check(t, filepath.WalkDir(l.checkout, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
-			return err
-		}
-		source := read(t, path)
-		if bytes.Contains(source, []byte("example.com/backend")) {
-			write(t, path, bytes.ReplaceAll(source, []byte("example.com/backend"), []byte("example.org/acme")))
-		}
-		return nil
-	}))
+	rewriteProduct(t, l.checkout)
 
 	t.Setenv("GOWORK", "off")
 	t.Setenv("GOPROXY", "off")
@@ -61,10 +51,7 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	run(t, service+"/events", "buf", "generate", "api/events")
 	run(t, service+"/rpc", "buf", "generate", "api/proto")
 	run(t, dir, "go", "mod", "tidy")
-	mod := string(read(t, dir+"/go.mod"))
-	if strings.Contains(mod, "example.com/backend") || strings.Contains(mod, "replace ") {
-		t.Fatal("independent module retained template references")
-	}
+	adoptiontest.Product(t, dir)
 	run(t, dir, "go", "mod", "verify")
 	results := run(t, dir, "go", "test", "-mod=readonly", "-count=1", "-v", "./...")
 	if strings.Contains(results, "--- SKIP:") || !strings.Contains(results, "--- PASS: TestDecodeInvitationCreated (") ||
@@ -136,12 +123,10 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 		}
 		bin := l.scratch + "/" + tc.name
 		l.compile(t, dir, bin, "build", tc.pkg)
-		info := run(t, dir, "go", "version", "-m", bin)
-		if strings.Contains(info, "example.com/backend") {
-			t.Fatalf("%s retained template module path", tc.name)
-		}
+		info := adoptiontest.Binary(t, bin)
+
 		for _, want := range tc.required {
-			if !strings.Contains(info, want) {
+			if !info.Has(want) {
 				t.Fatalf("%s missing expected dependency %s", tc.name, want)
 			}
 		}

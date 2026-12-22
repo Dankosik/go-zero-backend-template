@@ -3,11 +3,30 @@
 package adoption_test
 
 import (
+	"io/fs"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v2"
 )
+
+func rewriteProduct(t *testing.T, dir string, moves ...string) {
+	t.Helper()
+	run(t, dir, "go", "mod", "edit", "-module=example.org/acme")
+	paths := strings.NewReplacer(append(moves, "example.com/backend", "example.org/acme")...)
+	check(t, filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || entry.Name() == "go.mod" || entry.Name() == "go.sum" {
+			return err
+		}
+		src := string(read(t, path))
+		if updated := paths.Replace(src); updated != src {
+			write(t, path, []byte(updated))
+		}
+		return nil
+	}))
+}
 
 func (l *lab) prepare(t *testing.T) {
 	t.Helper()

@@ -11,6 +11,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"example.com/backend/internal/platform/runtime/correlation"
 	"github.com/google/uuid"
 )
 
@@ -129,7 +130,7 @@ func Parse(m Message) (Identity, error) {
 			return Identity{}, ErrInvalid
 		}
 	}
-	if v, ok := h["traceparent"]; ok && !parseTraceparent(v).IsValid() {
+	if v, ok := h["traceparent"]; ok && !correlation.ParseTraceparent(v).IsValid() {
 		return Identity{}, ErrInvalid
 	}
 	return Identity{
@@ -213,7 +214,7 @@ func ExtractID(m Message) string {
 
 func (m Message) Traceparent() string {
 	s := single(m.Header, "traceparent")
-	if !parseTraceparent(s).IsValid() {
+	if !correlation.ParseTraceparent(s).IsValid() {
 		return ""
 	}
 	return s

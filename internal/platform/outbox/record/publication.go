@@ -11,6 +11,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"example.com/backend/internal/platform/runtime/correlation"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 
@@ -133,7 +134,7 @@ func Record(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], destin
 		return Recording{}, err
 	}
 	if pub.ApprovedTraceparent == "" {
-		pub.ApprovedTraceparent = event.Traceparent(ctx)
+		pub.ApprovedTraceparent = correlation.Traceparent(ctx)
 	}
 	jobID, err := insert(ctx, tx, client, pub)
 	if err != nil {

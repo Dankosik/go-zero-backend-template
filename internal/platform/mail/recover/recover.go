@@ -881,16 +881,12 @@ func loadJobs(ctx context.Context, tx pgx.Tx, deliveryID string, recordedJobID *
 	if err != nil {
 		return nil, nil, err
 	}
-	defer rows.Close()
-	var list []jobRow
-	for rows.Next() {
+	list, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (jobRow, error) {
 		var j jobRow
-		if err := rows.Scan(&j.id, &j.state, &j.attempt, &j.maxAttempts, &j.scheduledAt, &j.finalizedAt, &j.metadata); err != nil {
-			return nil, nil, err
-		}
-		list = append(list, j)
-	}
-	if err := rows.Err(); err != nil {
+		err := row.Scan(&j.id, &j.state, &j.attempt, &j.maxAttempts, &j.scheduledAt, &j.finalizedAt, &j.metadata)
+		return j, err
+	})
+	if err != nil {
 		return nil, nil, err
 	}
 	if len(list) == 0 {
@@ -919,16 +915,14 @@ func loadDecisions(ctx context.Context, tx pgx.Tx, deliveryID string) (priorSumm
 	if err != nil {
 		return priorSummary{}, err
 	}
-	defer rows.Close()
 	var s priorSummary
-	for rows.Next() {
-		var r DecisionRecord
-		if err := rows.Scan(&r.DecisionID, &r.Action, &r.Actor, &r.Reason, &r.DependentOutcome,
-			&r.EvidenceRef, &r.RiskAcknowledged, &r.PriorStatus, &r.PriorJobState, &r.PriorAttemptCount,
-			&r.PriorJobAttempt, &r.ProviderName, &r.ProviderMessageID, &r.VerificationMode,
-			&r.ReplacementDeliveryID, &r.DecidedAt); err != nil {
-			return priorSummary{}, err
-		}
+	var r DecisionRecord
+	_, err = pgx.ForEachRow(rows, []any{
+		&r.DecisionID, &r.Action, &r.Actor, &r.Reason, &r.DependentOutcome,
+		&r.EvidenceRef, &r.RiskAcknowledged, &r.PriorStatus, &r.PriorJobState, &r.PriorAttemptCount,
+		&r.PriorJobAttempt, &r.ProviderName, &r.ProviderMessageID, &r.VerificationMode,
+		&r.ReplacementDeliveryID, &r.DecidedAt,
+	}, func() error {
 		s.records = append(s.records, r)
 		switch r.Action {
 		case ActionRetry, ActionRetryIdempotent:
@@ -941,8 +935,12 @@ func loadDecisions(ctx context.Context, tx pgx.Tx, deliveryID string) (priorSumm
 		case ActionConfirmAccepted:
 			s.hasConfirm = true
 		}
+		return nil
+	})
+	if err != nil {
+		return priorSummary{}, err
 	}
-	return s, rows.Err()
+	return s, nil
 }
 
 type recordedDecision struct {

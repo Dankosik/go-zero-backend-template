@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"example.com/backend/tests/fixtures/adoptiontest"
 )
 
 func TestPaymentsStandaloneAdoption(t *testing.T) {
@@ -44,8 +46,8 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 	check(t, err)
 	goSumBytes, err := os.ReadFile(filepath.Join(root, "go.sum"))
 	check(t, err)
-	rewrittenMod := strings.Replace(string(goModBytes), "module example.com/backend", "module example.com/acme-payments", 1)
-	check(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(rewrittenMod), 0600))
+	check(t, os.WriteFile(filepath.Join(dir, "go.mod"), goModBytes, 0600))
+	runInDir(t, dir, "go", "mod", "edit", "-module=example.com/acme-payments")
 	check(t, os.WriteFile(filepath.Join(dir, "go.sum"), goSumBytes, 0600))
 
 	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
@@ -66,14 +68,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 	check(t, err)
 
 	runInDir(t, dir, "go", "mod", "tidy")
-	modTextBytes, err := os.ReadFile(filepath.Join(dir, "go.mod"))
-	check(t, err)
-	modText := string(modTextBytes)
-	for _, forbidden := range []string{"example.com/backend", "replace ", "github.com/nats-io/", "golang.org/x/oauth2"} {
-		if strings.Contains(modText, forbidden) {
-			t.Fatalf("standalone payments module pulled unexpected dependency %q", forbidden)
-		}
-	}
+	adoptiontest.Product(t, dir, "github.com/nats-io/", "golang.org/x/oauth2")
 	runInDir(t, dir, "go", "mod", "verify")
 
 	testOut := runInDir(t, dir, "go", "test", "-mod=readonly", "-race", "-count=1", "-v", "./services/payments/...")
@@ -95,78 +90,43 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 	}
 
 	bins := []struct {
-		name          string
-		pkg           string
-		forbidden     []string
-		forbiddenDeps []string
+		name      string
+		pkg       string
+		forbidden []string
+		exact     []string
 	}{
-		{
-			name: "payments-api",
-			pkg:  "./services/payments/cmd/api",
-			forbidden: []string{
-				"example.com/backend",
-				"services/payments/httpprovider",
-				"services/payments/worker",
-				"services/payments/recover",
-				"services/payments/provider",
-				"github.com/pressly/goose/v3",
-				"github.com/nats-io/",
-			},
-			forbiddenDeps: []string{
-				"example.com/acme-payments/internal/platform/jobs",
-				"example.com/acme-payments/internal/platform/jobs/migrate",
-			},
-		},
-		{
-			name: "payments-worker",
-			pkg:  "./services/payments/cmd/worker",
-			forbidden: []string{
-				"example.com/backend",
-				"github.com/pressly/goose/v3",
-				"github.com/nats-io/",
-			},
-		},
-		{
-			name: "payment-recover",
-			pkg:  "./services/payments/cmd/payment-recover",
-			forbidden: []string{
-				"example.com/backend",
-				"github.com/zeromicro/go-zero/core/proc",
-				"github.com/pressly/goose/v3",
-				"github.com/nats-io/",
-			},
-		},
-		{
-			name: "payments-migrate",
-			pkg:  "./services/payments/cmd/migrate",
-			forbidden: []string{
-				"example.com/backend",
-				"services/payments/httpprovider",
-				"github.com/zeromicro/go-zero/rest",
-				"github.com/nats-io/",
-			},
-		},
+		{"payments-api", "./services/payments/cmd/api", []string{
+			"example.com/acme-payments/services/payments/httpprovider",
+			"example.com/acme-payments/services/payments/worker",
+			"example.com/acme-payments/services/payments/recover",
+			"example.com/acme-payments/services/payments/provider",
+		}, []string{
+			"example.com/acme-payments/internal/platform/jobs",
+			"example.com/acme-payments/internal/platform/jobs/migrate",
+		}},
+		{"payments-worker", "./services/payments/cmd/worker", nil, nil},
+		{"payment-recover", "./services/payments/cmd/payment-recover", []string{"github.com/zeromicro/go-zero/core/proc"}, nil},
+		{"payments-migrate", "./services/payments/cmd/migrate", []string{
+			"example.com/acme-payments/services/payments/httpprovider",
+			"github.com/zeromicro/go-zero/rest",
+		}, nil},
 	}
-
 	for _, b := range bins {
 		outBin := filepath.Join(binDir, b.name)
 		runInDir(t, dir, "go", "build", "-mod=readonly", "-o", outBin, b.pkg)
-		depsOut := runInDir(t, dir, "go", "list", "-mod=readonly", "-f", "{{range .Deps}}{{.}}\n{{end}}", b.pkg)
-		verOut := runInDir(t, dir, "go", "version", "-m", outBin)
-		combined := depsOut + "\n" + verOut
+		modules := adoptiontest.Binary(t, outBin)
+		modules.Reject(t, "github.com/nats-io/")
+		if modules.Has("github.com/pressly/goose/v3") != (b.name == "payments-migrate") {
+			t.Fatalf("unexpected Goose dependency in %s", b.name)
+		}
+		deps := adoptiontest.Paths(strings.Fields(runInDir(t, dir, "go", "list", "-mod=readonly", "-deps", b.pkg)))
+		deps.Reject(t, "example.com/backend", "example.com/backend/", "github.com/nats-io/")
+		if b.name != "payments-migrate" {
+			deps.Reject(t, "github.com/pressly/goose/v3", "github.com/pressly/goose/v3/")
+		}
+		deps.Reject(t, b.exact...)
 		for _, bad := range b.forbidden {
-			if strings.Contains(combined, bad) {
-				t.Fatalf("standalone binary %s linked forbidden package/module %q", b.name, bad)
-			}
-		}
-		depSet := make(map[string]bool)
-		for line := range strings.SplitSeq(depsOut, "\n") {
-			depSet[strings.TrimSpace(line)] = true
-		}
-		for _, exactBad := range b.forbiddenDeps {
-			if depSet[exactBad] {
-				t.Fatalf("standalone binary %s linked forbidden package %q", b.name, exactBad)
-			}
+			deps.Reject(t, bad, bad+"/")
 		}
 	}
 }

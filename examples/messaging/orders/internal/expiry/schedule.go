@@ -6,7 +6,7 @@ import (
 	"errors"
 	"time"
 
-	"example.com/backend/internal/platform/event"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 )
@@ -29,7 +29,7 @@ func Schedule(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], chec
 		return ErrSchedule
 	}
 	opts := &river.InsertOpts{ScheduledAt: deadline}
-	if parent := event.Traceparent(ctx); parent != "" {
+	if parent := correlation.Traceparent(ctx); parent != "" {
 		opts.Metadata, _ = json.Marshal(map[string]string{"traceparent": parent})
 	}
 	if _, err := client.InsertTx(ctx, tx, check, opts); err != nil {
