@@ -1,13 +1,41 @@
 package correlation_test
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
 	"example.com/backend/internal/platform/runtime/correlation"
 )
+
+func TestOperationContextRespectsCallerReserve(t *testing.T) {
+	ctx, cancel := correlation.OperationContext(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	got, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("expected deadline on OperationContext")
+	}
+	if remaining := time.Until(got); remaining <= 0 || remaining > 250*time.Millisecond {
+		t.Fatalf("unexpected unbounded OperationContext remaining=%v", remaining)
+	}
+
+	parentLimit := time.Now().Add(300 * time.Millisecond)
+	parent, stopParent := context.WithDeadline(t.Context(), parentLimit)
+	defer stopParent()
+	bounded, stopBounded := correlation.OperationContext(parent, time.Second)
+	defer stopBounded()
+	gotBounded, ok := bounded.Deadline()
+	if !ok {
+		t.Fatal("expected bounded deadline")
+	}
+	wantBounded := parentLimit.Add(-correlation.CallerReserve)
+	if !gotBounded.Equal(wantBounded) {
+		t.Fatalf("bounded deadline = %v, want %v", gotBounded, wantBounded)
+	}
+}
 
 func TestParseTraceparentMatchesOTelExtractor(t *testing.T) {
 	cases := []string{
