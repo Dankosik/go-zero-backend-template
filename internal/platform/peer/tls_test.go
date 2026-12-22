@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"example.com/backend/internal/platform/peer/rpctls"
 	"example.com/backend/internal/platform/runtime"
 
 	"google.golang.org/grpc"
@@ -125,7 +126,7 @@ func TestTLSRequiresTrustBeforeStartup(t *testing.T) {
 			wrongUsage = "quotes.test"
 			usage = x509.ExtKeyUsageServerAuth
 		}
-		if _, err := files(role).credentials([]string{"peer.test"}, usage); err != nil {
+		if _, err := files(role).Credentials([]string{"peer.test"}, usage); err != nil {
 			t.Fatalf("valid %s credentials rejected: %v", role, err)
 		}
 		for _, invalid := range []struct {
@@ -297,7 +298,7 @@ func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) 
 	if id, ok := Identity(t.Context()); ok || id != "" {
 		t.Fatalf("empty context returned identity %q, %t", id, ok)
 	}
-	if _, ok := matchPeer(tls.ConnectionState{Version: tls.VersionTLS12}, []string{"portal.test"}); ok {
+	if _, ok := rpctls.MatchPeer(tls.ConnectionState{Version: tls.VersionTLS12}, []string{"portal.test"}); ok {
 		t.Fatal("matchPeer accepted TLS 1.2")
 	}
 	dir := writeMultiPeerCerts(t)

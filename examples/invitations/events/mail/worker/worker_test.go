@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	mailsource "example.com/backend/examples/invitations/events/mail/source"
 	invmailv1 "example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/mail/resend"
@@ -38,7 +39,7 @@ func TestPrepareRemoteOutcomes(t *testing.T) {
 		TemplateVersion: 1,
 	}
 
-	got, err := prepare(t.Context(), stubSource(func(_ context.Context, req *invmailv1.GetInvitationMailDataRequest, _ ...grpc.CallOption) (*invmailv1.GetInvitationMailDataResponse, error) {
+	got, err := mailsource.Prepare(t.Context(), stubSource(func(_ context.Context, req *invmailv1.GetInvitationMailDataRequest, _ ...grpc.CallOption) (*invmailv1.GetInvitationMailDataResponse, error) {
 		if req.GetInvitationId() != invID {
 			t.Fatalf("unexpected invitation_id %q", req.GetInvitationId())
 		}
@@ -82,7 +83,7 @@ func TestPrepareRemoteOutcomes(t *testing.T) {
 		},
 	} {
 		t.Run("cancel/"+tc.name, func(t *testing.T) {
-			p, err := prepare(t.Context(), stubSource(func(context.Context, *invmailv1.GetInvitationMailDataRequest, ...grpc.CallOption) (*invmailv1.GetInvitationMailDataResponse, error) {
+			p, err := mailsource.Prepare(t.Context(), stubSource(func(context.Context, *invmailv1.GetInvitationMailDataRequest, ...grpc.CallOption) (*invmailv1.GetInvitationMailDataResponse, error) {
 				return tc.reply, tc.rpcErr
 			}), delivery)
 			if err != nil || p.Eligible || p.RetryErr != nil || p.CancelReason != tc.reason {
@@ -125,7 +126,7 @@ func TestPrepareRemoteOutcomes(t *testing.T) {
 		}, nil},
 	} {
 		t.Run("retry/"+tc.name, func(t *testing.T) {
-			p, err := prepare(t.Context(), stubSource(func(context.Context, *invmailv1.GetInvitationMailDataRequest, ...grpc.CallOption) (*invmailv1.GetInvitationMailDataResponse, error) {
+			p, err := mailsource.Prepare(t.Context(), stubSource(func(context.Context, *invmailv1.GetInvitationMailDataRequest, ...grpc.CallOption) (*invmailv1.GetInvitationMailDataResponse, error) {
 				return tc.reply, tc.rpcErr
 			}), delivery)
 			if err != nil || !errors.Is(p.RetryErr, jobs.ErrMailSourceUnavailable) {
@@ -136,7 +137,7 @@ func TestPrepareRemoteOutcomes(t *testing.T) {
 
 	canceledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := prepare(canceledCtx, stubSource(func(context.Context, *invmailv1.GetInvitationMailDataRequest, ...grpc.CallOption) (*invmailv1.GetInvitationMailDataResponse, error) {
+	if _, err := mailsource.Prepare(canceledCtx, stubSource(func(context.Context, *invmailv1.GetInvitationMailDataRequest, ...grpc.CallOption) (*invmailv1.GetInvitationMailDataResponse, error) {
 		return nil, status.Error(codes.Canceled, "canceled")
 	}), delivery); !errors.Is(err, context.Canceled) {
 		t.Fatalf("shutdown cancel returned %v, want context.Canceled", err)
@@ -144,7 +145,7 @@ func TestPrepareRemoteOutcomes(t *testing.T) {
 
 	badTemplate := delivery
 	badTemplate.TemplateVersion = 99
-	if _, err := prepare(t.Context(), stubSource(func(context.Context, *invmailv1.GetInvitationMailDataRequest, ...grpc.CallOption) (*invmailv1.GetInvitationMailDataResponse, error) {
+	if _, err := mailsource.Prepare(t.Context(), stubSource(func(context.Context, *invmailv1.GetInvitationMailDataRequest, ...grpc.CallOption) (*invmailv1.GetInvitationMailDataResponse, error) {
 		return &invmailv1.GetInvitationMailDataResponse{
 			InvitationId:   new(invID),
 			Status:         invmailv1.InvitationMailStatus_INVITATION_MAIL_STATUS_ACTIVE.Enum(),

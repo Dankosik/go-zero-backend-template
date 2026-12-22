@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"example.com/backend/internal/platform/peer/rpctls"
 	"example.com/backend/internal/platform/runtime"
 
 	"github.com/zeromicro/go-zero/core/logx"
@@ -42,11 +43,11 @@ func NewTLSServer(name string, c local.Server, files TLS, allowedPeers []string,
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	peers, err := normalizePeers(allowedPeers)
+	peers, err := rpctls.NormalizePeers(allowedPeers)
 	if err != nil {
 		return nil, err
 	}
-	creds, err := files.credentials(peers, x509.ExtKeyUsageServerAuth)
+	creds, err := files.Credentials(peers, x509.ExtKeyUsageServerAuth)
 	if err != nil {
 		return nil, err
 	}
@@ -182,7 +183,7 @@ func AllowedMetadata(md metadata.MD, allowAuthorization bool) bool {
 }
 
 func ServiceOnlyInterceptor(allowedPeers, allowedMethods []string) (grpc.UnaryServerInterceptor, error) {
-	peers, err := normalizePeers(allowedPeers)
+	peers, err := rpctls.NormalizePeers(allowedPeers)
 	if err != nil {
 		return nil, err
 	}
@@ -299,7 +300,7 @@ func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}, all
 				ObserveAccess(ctx, "service", "peer_denied")
 				return nil, publicStatus(status.Error(codes.PermissionDenied, "forbidden"))
 			}
-			id, ok := matchPeer(tlsInfo.State, allowedPeers)
+			id, ok := rpctls.MatchPeer(tlsInfo.State, allowedPeers)
 			if !ok {
 				ObserveAccess(ctx, "service", "peer_denied")
 				return nil, publicStatus(status.Error(codes.PermissionDenied, "forbidden"))

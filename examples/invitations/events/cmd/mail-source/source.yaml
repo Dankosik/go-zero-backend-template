@@ -1,0 +1,20 @@
+Postgres:
+  Address: postgres.test:5432
+  Database: invitations
+  User: invitations_app
+  PasswordFile: /config/password
+  CAFile: /config/ca.crt
+  MaxConns: 4
+RPC:
+  Server:
+    ListenOn: 0.0.0.0:8443
+    TimeoutMillis: 2000
+    MaxBytes: 65536
+    MaxConcurrent: 8
+    ShutdownWaitMillis: 5000
+  TLS:
+    CAFile: /config/rpc_ca.crt
+    CertFile: /config/invitations_mail.crt
+    KeyFile: /config/invitations_mail.key
+  AllowedPeers:
+    - mail-worker.backend.internal

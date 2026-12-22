@@ -56,7 +56,7 @@ Take the [River mail example](../../examples/invitations/jobs/) to record a dura
 ```bash
 role=$svc/jobs
 cp -R "$role" "$dst/"
-cp -R "$p"/{jobs,mail} "$product/$p/"
+cp -R "$p"/{jobs,mail,recovery} "$product/$p/"
 ```
 
 Continue with [the selected extension](#use-the-selected-extension).
@@ -73,6 +73,20 @@ cp -R "$role"/{api,contract,producer,migrations,verify.sql,buf.gen.yaml} "$dst/e
 cp -R "$p/event" "$product/$p/"
 cp -R "$p/outbox/record" "$product/$p/outbox/"
 cp -R "$p/jobs"/{enqueue,migrate} "$product/$p/jobs/"
+```
+
+To run the [separate mail service](../../examples/invitations/events/mail/README.md) as well, add these directories after the producer copy and before generation. The Invitations service hosts the mail source. The subscriber and mail worker own a different database. Copy just the preparation package from local Jobs to reuse the invitation templates.
+
+```bash
+mkdir -p "$dst/rpc" "$dst/jobs" "$product/$p/inbox"
+cp -R "$role/cmd"/{worker,mail-source} "$dst/events/cmd/"
+cp -R "$role"/{worker,mail} "$dst/events/"
+cp -R "$svc/rpc"/{api,mailserver,buf.gen.yaml} "$dst/rpc/"
+cp -R "$svc/jobs/prepare" "$dst/jobs/"
+cp -R "$p"/{peer,jetstream,mail,recovery} "$product/$p/"
+cp -R "$p/jobs/." "$product/$p/jobs/"
+cp -R "$p/inbox"/{consume,redrive} "$product/$p/inbox/"
+cp -R "$p/outbox/relay" "$product/$p/outbox/"
 ```
 
 #### Use the selected extension
@@ -98,6 +112,9 @@ find examples internal \( -name '*.go' -o -name buf.gen.yaml \) \
   -exec perl -pi -e 's!example\.com/backend/!example.org/acme/!g' {} +
 if test -d "$svc/events"; then
   (cd "$svc/events" && buf generate api/events)
+fi
+if test -f "$svc/rpc/buf.gen.yaml"; then
+  (cd "$svc/rpc" && buf generate api/proto)
 fi
 ```
 
@@ -138,6 +155,7 @@ go version -m "$bin/api" "$bin/migrate"
 (cd "$svc" && "$bin/migrate" --plan)
 if [[ "$role" == "$svc/jobs" ]]; then
   go build -o "$bin/worker" "./$role/cmd/worker"
+  go build -o "$bin/mail-recover" "./$role/cmd/mail-recover"
 fi
 ```
 

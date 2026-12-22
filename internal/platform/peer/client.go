@@ -52,7 +52,7 @@ func ConnectTLSNamed(peerName string, c local.Server, p local.Peer, files TLS, s
 	if err := p.ValidateServer(c); err != nil {
 		return nil, err
 	}
-	creds, err := files.credentials([]string{serverName}, x509.ExtKeyUsageClientAuth)
+	creds, err := files.Credentials([]string{serverName}, x509.ExtKeyUsageClientAuth)
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +72,7 @@ func ConnectWorkerTLS(peerName string, maxBytes int64, p local.Peer, files TLS, 
 	if p.TimeoutMillis < minWorkerTimeoutMillis || p.TimeoutMillis > maxWorkerTimeoutMillis {
 		return nil, errors.New("RPC client timeout must be 100..10000ms")
 	}
-	creds, err := files.credentials([]string{serverName}, x509.ExtKeyUsageClientAuth)
+	creds, err := files.Credentials([]string{serverName}, x509.ExtKeyUsageClientAuth)
 	if err != nil {
 		return nil, err
 	}

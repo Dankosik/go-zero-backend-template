@@ -8,7 +8,6 @@ import (
 	"example.com/backend/examples/invitations/events/contract"
 	v1 "example.com/backend/examples/invitations/events/internal/gen/events/invitations/v1"
 	"example.com/backend/internal/platform/event"
-	"example.com/backend/internal/platform/runtime"
 
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
@@ -108,16 +107,5 @@ func TestDecodeInvitationCreated(t *testing.T) {
 	}
 	if _, _, err := decode(unsupportedMsg); !errors.Is(err, event.ErrUnsupported) {
 		t.Fatalf("unsupported type returned %v, want ErrUnsupported", err)
-	}
-}
-
-func TestSubscriberConfigLoadsExampleYAML(t *testing.T) {
-	var cfg Config
-	if err := local.LoadWithOptional("../cmd/subscriber/subscriber.yaml", &cfg); err != nil {
-		t.Fatalf("subscriber.yaml failed to load: %v", err)
-	}
-	if cfg.Postgres.Database != "mail" || cfg.Postgres.User != "mail_worker" ||
-		cfg.LogicalConsumer != "mail.invitation_created" || cfg.Durable != "MAIL_INVITATION_CREATED" || cfg.Generation != "g1" {
-		t.Fatalf("unexpected subscriber.yaml config: %+v", cfg)
 	}
 }

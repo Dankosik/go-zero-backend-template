@@ -9,11 +9,8 @@ import (
 	v1 "example.com/backend/examples/invitations/events/internal/gen/events/invitations/v1"
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/inbox/consume"
-	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
-	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/telemetry"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -38,15 +35,6 @@ var (
 	ErrConfig = errors.New("mail_subscriber_config_invalid")
 	ErrAccess = errors.New("mail_subscriber_access_failed")
 )
-
-type Config struct {
-	Postgres        postgres.Config
-	JetStream       jetstream.Config
-	LogicalConsumer string
-	Durable         string
-	Generation      string
-	Telemetry       *telemetry.Config
-}
 
 type parsedInvitation struct {
 	id         string
@@ -90,76 +78,6 @@ func Run(ctx context.Context, pool *pgxpool.Pool, sub js.Consumer, logicalConsum
 		return err
 	}
 	return runner.Run(ctx, sub, logicalConsumer, generation, apply)
-}
-
-func RunWithConfig(ctx context.Context, cfg Config) (err error) {
-	if cfg.LogicalConsumer == "" || cfg.Durable == "" || cfg.Generation == "" {
-		return ErrConfig
-	}
-	var telCfg telemetry.Config
-	if cfg.Telemetry != nil {
-		telCfg = *cfg.Telemetry
-	}
-	tel, err := telemetry.Start(ctx, "mail-subscriber", telCfg)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tel.Shutdown(500 * time.Millisecond) }()
-
-	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	pool, err := postgres.NewWorkerPool(startup, "mail", cfg.Postgres)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
-		return err
-	}
-	stopPoolMetrics := postgres.ObservePool(pool, "worker")
-	defer stopPoolMetrics()
-	defer pool.Close()
-
-	runner, err := inbox.NewSubscriber(startup, pool)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
-		return ErrAccess
-	}
-	if err := CheckAccess(startup, pool); err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
-		return err
-	}
-	client, err := jetstream.Open(startup, cfg.JetStream)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
-		return err
-	}
-	defer func() {
-		drain, stop := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		defer stop()
-		err = errors.Join(err, client.Drain(drain))
-	}()
-	sub, err := client.Bind(startup, contract.Stream, cfg.Durable, contract.Created.Subject, inbox.HandlerBudget)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
-		return err
-	}
-	cancel()
-	if ctx.Err() != nil {
-		return nil
-	}
-	apply, err := NewApply()
-	if err != nil {
-		return err
-	}
-	return runner.Run(ctx, sub, cfg.LogicalConsumer, cfg.Generation, apply)
 }
 
 func Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {

@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | [P0](#p0-repair-the-first-development-loop) and [simplification](#simplify-the-existing-template) | Change one example and verify it independently | Source and repository checks are in place. Maintain coverage when changing behavior. |
 | [P1](#p1-create-a-protected-resource) | A client can sign in, create and read a protected resource and retry safely | Application examples, delegated RPC, diagnostics and the two-version rollout have local checks. Verify the product's provider and deployment separately. |
-| [P2](#p2-deliver-an-email-and-reuse-the-components) | Durable work, reliable event delivery and a replaceable mail integration | Invitations and Booking share a River worker and a Resend client tested against a local provider fixture; Invitations also exercises an event-driven mail service over JetStream and `ServiceOnly` mTLS. Live receipt and controlled mail redrive (P2.5) remain open. |
+| [P2](#p2-deliver-an-email-and-reuse-the-components) | Durable work, reliable event delivery and a replaceable mail integration | Local and event-driven workers share mail delivery and audited recovery. Booking exercises independent adoption. Live provider receipt remains open. |
 | [P3](#p3-demonstrate-distributed-patterns) | Focused demonstrations of concurrency, uncertain outcomes and compensation | Reuse existing examples first. Add the missing failure cases. |
 | [P4](#p4-prepare-the-backend-for-handoff) | A tested, buildable backend with its operating contract | Define the handoff per product and verify it with the infrastructure owner. |
 
@@ -76,7 +76,7 @@ Exercise browser login, logout across clients, key overlap, issuer outage and re
 
 ## P2 Deliver an email and reuse the components
 
-The [Invitations local job](../examples/invitations/jobs/README.md), [Invitations event-driven mail service](../examples/invitations/events/mail/README.md) and [Booking mail extension](../examples/booking/jobs/README.md) share [internal/platform/mail](../internal/platform/mail/README.md) over River and the Resend HTTPS client. The [event example](../examples/invitations/events/README.md) exercises both an audit subscriber and a separate mail service that commits Inbox receipts and mail jobs atomically and fetches current recipient and revocation state over `ServiceOnly` mTLS. Live Resend acceptance/receipt at an approved test address and controlled mail redrive (P2.5) remain open.
+The [Invitations local job](../examples/invitations/jobs/README.md), [event-driven mail service](../examples/invitations/events/mail/README.md) and [Booking extension](../examples/booking/jobs/README.md) share River, the Resend adapter and [mail recovery](../internal/platform/mail/recover/README.md). Local tests use a disposable HTTPS mail provider. The [event recovery test](../examples/invitations/integration/inbox_mail_boundary_test.go) checks the real subscriber against the mail database. [Booking adoption](../tests/adoption/booking_delivery_test.go) builds a standalone product and adds Jobs to its existing module. Live provider acceptance and actual receipt remain separate checks.
 
 | Task | Technical work | Acceptance |
 | --- | --- | --- |

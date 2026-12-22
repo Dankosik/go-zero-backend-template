@@ -10,6 +10,7 @@ import (
 
 	"example.com/backend/examples/invitations/events/contract"
 	v1 "example.com/backend/examples/invitations/events/internal/gen/events/invitations/v1"
+	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/outbox/record"
 )
@@ -23,6 +24,14 @@ func Routes() outbox.Routes {
 	return outbox.Routes{contract.Created: contract.Stream}
 }
 
+func Created(id, invitation string, at time.Time) (event.Message, error) {
+	data, err := proto.Marshal(&v1.InvitationCreated{InvitationId: invitation})
+	if err != nil {
+		return event.Message{}, err
+	}
+	return contract.Created.Encode(id, invitation, 1, at, data)
+}
+
 func New() (func(context.Context, pgx.Tx, string) error, error) {
 	client, err := enqueue.NewInserter()
 	if err != nil {
@@ -34,11 +43,7 @@ func New() (func(context.Context, pgx.Tx, string) error, error) {
 		if err != nil {
 			return err
 		}
-		data, err := proto.Marshal(&v1.InvitationCreated{InvitationId: invitation})
-		if err != nil {
-			return err
-		}
-		msg, err := contract.Created.Encode(id.String(), invitation, 1, time.Now(), data)
+		msg, err := Created(id.String(), invitation, time.Now())
 		if err != nil {
 			return err
 		}

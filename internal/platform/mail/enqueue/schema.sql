@@ -28,13 +28,19 @@ CREATE TABLE app.mail_deliveries (
     accepted_at timestamptz,
     finalized_at timestamptz,
     CHECK ((status = 'dispatching') = (active_attempt_id IS NOT NULL)),
+    CHECK (status <> 'pending' OR (attempt_count = 0 AND uncertain_since IS NULL)),
     CHECK (status <> 'dispatching' OR request_sha256 IS NOT NULL),
     CHECK (status <> 'retryable' OR uncertain_since IS NULL),
     CHECK (status <> 'accepted' OR (provider_message_id IS NOT NULL AND accepted_at IS NOT NULL AND finalized_at IS NOT NULL)),
     CHECK (status <> 'cancelled' OR (cancel_reason IS NOT NULL AND finalized_at IS NOT NULL AND uncertain_since IS NULL)),
     CHECK (status <> 'failed_permanent' OR (last_error_code IS NOT NULL AND finalized_at IS NOT NULL AND uncertain_since IS NULL)),
-    CHECK (status <> 'uncertain' OR uncertain_since IS NOT NULL)
+    CHECK (status <> 'uncertain' OR uncertain_since IS NOT NULL),
+    CHECK (status <> 'needs_reconciliation' OR (last_error_code IS NOT NULL AND finalized_at IS NOT NULL AND uncertain_since IS NOT NULL))
 );
+
+CREATE INDEX mail_deliveries_open_idx ON app.mail_deliveries (created_at)
+    WHERE status NOT IN ('accepted', 'cancelled');
+CREATE INDEX mail_deliveries_source_idx ON app.mail_deliveries (source_kind, source_id, created_at);
 
 GRANT INSERT (delivery_id, delivery_key, source_kind, source_id, template_name, template_version, send_by)
     ON app.mail_deliveries TO __APP__;

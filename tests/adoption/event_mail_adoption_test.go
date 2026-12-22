@@ -16,12 +16,12 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	platform := []string{
 		"endpoint", "runtime", "telemetry", "web", "postgres", "idempotency",
 		"identity/bearer", "event", "outbox/record", "outbox/relay",
-		"inbox/consume", "jetstream", "jobs", "mail", "peer",
+		"inbox/consume", "inbox/redrive", "jetstream", "jobs", "mail", "recovery", "peer",
 	}
 	product := []string{
 		"cmd", "internal", "migrations",
 		"events/cmd", "events/api", "events/contract", "events/producer",
-		"events/worker", "events/migrations", "events/mail",
+		"events/worker", "events/migrations", "events/mail", "jobs/prepare",
 		"rpc/api", "rpc/mailserver",
 	}
 	files := []string{
@@ -85,6 +85,12 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 			forbid:   []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/mail/", "example.org/acme/internal/platform/peer", "example.org/acme/internal/platform/delegation"},
 		},
 		{
+			name:     "mail-source",
+			pkg:      "./" + productService + "/events/cmd/mail-source",
+			required: []string{"google.golang.org/grpc", "github.com/jackc/pgx/v5"},
+			forbid:   []string{"github.com/pressly/goose/v3", "github.com/nats-io/", "github.com/riverqueue/", "example.org/acme/internal/platform/mail/"},
+		},
+		{
 			name:     "invitations-relay",
 			pkg:      "./" + productService + "/events/cmd/worker",
 			required: []string{"github.com/riverqueue/river", "github.com/nats-io/nats.go"},
@@ -101,6 +107,18 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 			pkg:      "./" + productService + "/events/mail/cmd/subscriber",
 			required: []string{"github.com/nats-io/nats.go", "github.com/riverqueue/river"},
 			forbid:   []string{"github.com/pressly/goose/v3", "example.org/acme/internal/platform/mail/worker", "example.org/acme/internal/platform/mail/resend", "example.org/acme/internal/platform/mail/template", "example.org/acme/internal/platform/peer", "example.org/acme/internal/platform/delegation"},
+		},
+		{
+			name:     "inbox-redrive",
+			pkg:      "./" + productService + "/events/mail/cmd/inbox-redrive",
+			required: []string{"github.com/riverqueue/river"},
+			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "example.org/acme/internal/platform/mail/resend", "example.org/acme/internal/platform/mail/worker"},
+		},
+		{
+			name:     "mail-recover",
+			pkg:      "./" + productService + "/events/mail/cmd/mail-recover",
+			required: []string{"google.golang.org/grpc", "github.com/riverqueue/river"},
+			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/nats-io/", "github.com/pressly/goose/v3"},
 		},
 		{
 			name:     "mail-worker",

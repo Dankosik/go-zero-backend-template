@@ -1,4 +1,0 @@
-You have been invited to join the team.
-
-Invitation ID: {{.InvitationID}}
-Open this invitation from your organization portal within 24 hours.

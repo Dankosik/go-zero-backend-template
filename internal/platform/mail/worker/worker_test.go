@@ -10,6 +10,7 @@ import (
 	"example.com/backend/internal/platform/jobs"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	mailworker "example.com/backend/internal/platform/mail/worker"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
@@ -32,6 +33,25 @@ func (s stubTransport) Prepare(mailworker.ProviderRequest) (mailworker.Outbound,
 			return mailworker.SendResult{}, nil
 		},
 	}, nil
+}
+
+func TestWorkerRequiresOneSource(t *testing.T) {
+	w := mailworker.Worker{Pool: &pgxpool.Pool{}, Transport: stubTransport{}}
+	if !errors.Is(w.ValidateWorker(), jobs.ErrRegistry) {
+		t.Fatal("worker accepted no source")
+	}
+	w.PrepareTx = func(context.Context, pgx.Tx, mailworker.Delivery) (mailworker.Prepared, error) {
+		return mailworker.Cancel("revoked"), nil
+	}
+	if err := w.ValidateWorker(); err != nil {
+		t.Fatal(err)
+	}
+	w.Prepare = func(context.Context, mailworker.Delivery) (mailworker.Prepared, error) {
+		return mailworker.Cancel("expired"), nil
+	}
+	if !errors.Is(w.ValidateWorker(), jobs.ErrRegistry) {
+		t.Fatal("worker accepted both remote and transaction-local preparation")
+	}
 }
 
 func TestWorkerValidation(t *testing.T) {

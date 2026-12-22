@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"example.com/backend/examples/invitations/jobs/prepare"
 	"example.com/backend/examples/invitations/jobs/producer"
 	"example.com/backend/examples/invitations/jobs/worker"
 	platform "example.com/backend/internal/platform/jobs"
@@ -383,7 +384,7 @@ func TestInvitationDispatch(t *testing.T) {
 	runUntil(client, `SELECT status='accepted' AND attempt_count=3 FROM app.mail_deliveries WHERE delivery_id=$1`, retryDelivery)
 
 	crashedDelivery := createInvitation(crashedTx1, "crashed@example.test")
-	crashedRendered, err := worker.RenderInvitation(1, crashedTx1)
+	crashedRendered, err := prepare.RenderInvitation(1, crashedTx1)
 	check(t, err)
 	crashedOut, err := client.Prepare(mailworker.ProviderRequest{
 		IdempotencyKey: crashedDelivery,

@@ -6,11 +6,12 @@ Unlike [Invitations](../../invitations/jobs/README.md), Booking applies its own 
 
 * **Recipient:** the reserving employee's email from `app.booking_contacts`, never supplied in the `POST /v1/reservations` body.
 * **Window:** 1 hour (`SendWindow = time.Hour`) instead of 24 hours.
-* **Recheck before send:** [worker.go](worker/worker.go) reads `app.booking_mail_source` (`LEFT JOIN` on `app.booking_contacts` and `app.office_staff`) outside any SQL transaction and distinguishes three states:
+* **Recheck before send:** [prepare.go](prepare/prepare.go) reads `app.booking_mail_source` (`LEFT JOIN` on `app.booking_contacts` and `app.office_staff` with `FOR SHARE OF r`) and distinguishes three states:
   * Deleted reservation (`pgx.ErrNoRows`) → `cancelled` with `reservation_inactive`.
   * Revoked room access or removed staff membership (`still_eligible = false`) → `cancelled` with `room_access_revoked`.
   * Active booking and valid room access with a missing `app.booking_contacts` row (`email IS NULL`) → `retryable` with `mail_recipient_missing` until `send_by`, so restoring the contact row before the deadline sends the confirmation under the exact same logical `delivery_id` (and missing contacts past `send_by` cancel as `expired`).
-* **Template:** immutable [booking_confirmation v1](worker/templates/) plain-text and HTML templates showing office, room and reservation ID. Add a new version (for example `v2`) instead of editing an active template in place.
+* **Template:** immutable [booking_confirmation v1](prepare/templates/) plain-text and HTML templates showing office, room and reservation ID.
+* **Operator recovery:** [cmd/mail-recover](cmd/mail-recover/main.go) reuses [prepare.go](prepare/prepare.go) and [mailrecover](../../../internal/platform/mail/recover/README.md) for audited `retry`, `retry_idempotent`, `confirm_accepted`, `dispose` and `reissue` decisions stored in `app.mail_delivery_recovery`.
 
 ## Copy and run
 
@@ -21,9 +22,9 @@ set -e
 export GOENV=off GOWORK=off GOTOOLCHAIN=local
 platform=internal/platform
 cp -R examples/booking/jobs "$product/$app/"
-cp -R "$platform/jobs" "$platform/mail" "$product/$platform/"
+cp -R "$platform/jobs" "$platform/mail" "$platform/recovery" "$product/$platform/"
 cd "$product"
-find "$app/jobs" "$platform/jobs" "$platform/mail" -name '*.go' -exec perl -pi -e \
+find "$app/jobs" "$platform/jobs" "$platform/mail" "$platform/recovery" -name '*.go' -exec perl -pi -e \
   's!example\.com/backend/examples/booking!example.org/booking/services/booking!g; s!example\.com/backend/!example.org/booking/!g' {} +
 perl -pi -e 's!examples/booking/jobs/cmd/worker/worker\.yaml!services/booking/jobs/cmd/worker/worker.yaml!g' \
   "$app/jobs/cmd/worker/main.go"
@@ -35,6 +36,7 @@ bin=$(mktemp -d)
 go build -mod=readonly -o "$bin/api" "./$app/jobs/cmd/api"
 go build -mod=readonly -o "$bin/migrate" "./$app/jobs/cmd/migrate"
 go build -mod=readonly -o "$bin/worker" "./$app/jobs/cmd/worker"
+go build -mod=readonly -o "$bin/mail-recover" "./$app/jobs/cmd/mail-recover"
 go list -deps "./$app/jobs/cmd/api"
 go list -deps "./$app/jobs/cmd/worker"
 go version -m "$bin/api" "$bin/migrate" "$bin/worker"
@@ -54,8 +56,10 @@ With local Docker, run from the repository root:
 
 ```sh
 go test -count=1 -race ./examples/booking/...
-go test -count=1 -race -tags=integration -run '^TestBooking(BaseMigration|ProtectedAPI|MailDelivery|HTTPAndRPCMailDelivery)$' ./examples/booking/integration
+go test -count=1 -race -tags=integration -run '^TestBooking(BaseMigration|ProtectedAPI|MailDelivery|MailRecovery|HTTPAndRPCMailDelivery)$' ./examples/booking/integration
 go test -count=1 -race -tags=integration -run '^TestBookingAdoption$' ./tests/adoption
 ```
 
 [TestBookingMailDelivery](../integration/mail_test.go) applies [00001_booking.sql](../migrations/00001_booking.sql), [00002_grants.sql](../migrations/00002_grants.sql) and [00003_river.sql](migrations/00003_river.sql), checks [verify.sql](verify.sql), exercises rollback on missing mail grants, replay without duplicate mail, room revocation, staff removal, reservation deletion, missing-contact retry and recovery before `send_by`, missing-contact expiry and lost-reply recovery over TLS. [TestBookingAdoption](../../../tests/adoption/booking_delivery_test.go) exercises the copied standalone API, migrator and worker binaries over TLS against disposable PostgreSQL and a local HTTPS mail fixture.
+
+[TestBookingMailRecovery](../integration/mail_recovery_test.go) covers a restored contact, guarded reissue after expiry or rejection and a changed recipient after a lost reply.

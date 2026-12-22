@@ -31,6 +31,7 @@ import (
 	"example.com/backend/internal/platform/jobs"
 	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
+	mailrecover "example.com/backend/internal/platform/mail/recover"
 	"example.com/backend/internal/platform/mail/resend"
 	mailtemplate "example.com/backend/internal/platform/mail/template"
 	mailworker "example.com/backend/internal/platform/mail/worker"
@@ -54,41 +55,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-func serveInvitationsMailRPCChild(t *testing.T) {
-	t.Helper()
-	dbJSON, err := os.ReadFile(os.Getenv("TEST_EVENT_MAIL_DB"))
-	check(t, err)
-	var dbCfg postgres.Config
-	check(t, json.Unmarshal(dbJSON, &dbCfg))
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	pool, err := postgres.NewPool(ctx, "invitations", dbCfg)
-	check(t, err)
-	defer pool.Close()
-
-	certDir := os.Getenv("TEST_EVENT_MAIL_CERT_DIR")
-	server, err := mailserver.NewServer(ctx, mailserver.ServerConfig{
-		Server: local.Server{
-			ListenOn: os.Getenv("TEST_EVENT_MAIL_LISTEN"), TimeoutMillis: 2000,
-			MaxBytes: 64 << 10, MaxConcurrent: 8, ShutdownWaitMillis: 5000,
-		},
-		TLS: peer.TLS{
-			CAFile:   filepath.Join(certDir, "ca.pem"),
-			CertFile: filepath.Join(certDir, "server.pem"),
-			KeyFile:  filepath.Join(certDir, "server.key"),
-		},
-		AllowedPeers: []string{"mail-worker.test"},
-	}, svc.Invitations{DB: pool})
-	check(t, err)
-	defer server.Stop()
-	server.Start()
-}
-
 func TestInvitationEventMailDelivery(t *testing.T) {
-	if os.Getenv("TEST_EVENT_MAIL_ROLE") == "invitations_mail_rpc" {
-		serveInvitationsMailRPCChild(t)
-		return
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	defer cancel()
 
@@ -195,20 +162,31 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 
 	certDir := t.TempDir()
 	check(t, mtls.WriteServer(certDir, "invitations-mail.test", time.Now(), "mail-worker.test", "intruder.test"))
-	dbCfgBytes, err := json.Marshal(cluster.Config("invitations_app"))
-	check(t, err)
-	dbCfgPath := filepath.Join(certDir, "invitations-db.json")
-	check(t, os.WriteFile(dbCfgPath, dbCfgBytes, 0600))
 	rpcAddr := freeAddress(t)
+	sourceBin := filepath.Join(certDir, "mail-source")
+	build := exec.CommandContext(ctx, "go", "build", "-mod=readonly", "-o", sourceBin, "../events/cmd/mail-source")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build mail source: %v\n%s", err, out)
+	}
+	cfg := mailserver.Config{
+		Postgres: cluster.Config("invitations_app"),
+		RPC: mailserver.ServerConfig{
+			Server: local.Server{ListenOn: rpcAddr, TimeoutMillis: 2000, MaxBytes: 64 << 10, MaxConcurrent: 8, ShutdownWaitMillis: 5000},
+			TLS: peer.TLS{
+				CAFile:   filepath.Join(certDir, "ca.pem"),
+				CertFile: filepath.Join(certDir, "server.pem"),
+				KeyFile:  filepath.Join(certDir, "server.key"),
+			},
+			AllowedPeers: []string{"mail-worker.test"},
+		},
+	}
+	raw, err := json.Marshal(cfg)
+	check(t, err)
+	configPath := filepath.Join(certDir, "mail-source.yaml")
+	check(t, os.WriteFile(configPath, raw, 0600))
 	startMailRPC := func() *childProc {
 		t.Helper()
-		p := &childProc{cmd: exec.Command(os.Args[0], "-test.run=^TestInvitationEventMailDelivery$")}
-		p.cmd.Env = append(os.Environ(),
-			"TEST_EVENT_MAIL_ROLE=invitations_mail_rpc",
-			"TEST_EVENT_MAIL_DB="+dbCfgPath,
-			"TEST_EVENT_MAIL_CERT_DIR="+certDir,
-			"TEST_EVENT_MAIL_LISTEN="+rpcAddr,
-		)
+		p := &childProc{cmd: exec.Command(sourceBin, "-f", configPath)}
 		p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
 		check(t, p.cmd.Start())
 		return p
@@ -231,7 +209,10 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	)
 	check(t, err)
 	defer workerConn.Close()
-	awaitCond(t, ctx, "mail RPC ready", func() bool { return peer.Ready(ctx, workerConn) })
+	readyCtx, finishStartup := context.WithTimeout(ctx, 10*time.Second)
+	defer finishStartup()
+	awaitCond(t, readyCtx, "mail RPC ready", func() bool { return peer.Ready(readyCtx, workerConn) })
+	finishStartup()
 
 	intruderConn, err := peer.ConnectWorkerTLS("invitations", 64<<10,
 		local.Peer{Target: rpcAddr, TimeoutMillis: 1000},
@@ -729,10 +710,56 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		t.Fatalf("unavailable owner RPC still contacted mail provider (%d calls)", mailSrv.Calls()-callsBeforeRPCDown)
 	}
 
+	recoverBin := filepath.Join(certDir, "mail-recover")
+	build = exec.CommandContext(ctx, "go", "build", "-mod=readonly", "-o", recoverBin, "../events/mail/cmd/mail-recover")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build mail recovery: %v\n%s", err, out)
+	}
+	current, err := mailrecover.Inspect(ctx, mailWorkerPool, rpcDownDelID, mailrecover.Handler{})
+	check(t, err)
+	if current.Status != "retryable" || current.JobState != "retryable" || current.JobAttempt < 1 || current.AttemptCount != 0 {
+		t.Fatal("expected a retryable source failure without a send attempt")
+	}
+	approval := mailrecover.Approval{
+		ID: uuid.NewString(), DeliveryID: rpcDownDelID, Action: mailrecover.ActionRetry,
+		Actor: "operator", Reason: "source restored", Budget: 1,
+		ExpectedStatus: current.Status, ExpectedJobState: current.JobState, ExpectedJobAttempt: current.JobAttempt,
+	}
+	approvalFile := filepath.Join(certDir, "decision.json")
+	decision, err := json.Marshal(approval)
+	check(t, err)
+	check(t, os.WriteFile(approvalFile, decision, 0600))
+	recoveryFile := filepath.Join(certDir, "mail-recovery.json")
+	settings, err := json.Marshal(map[string]any{
+		"Postgres": cluster.Config("mail_worker"), "ApprovalFile": approvalFile, "Operator": approval.Actor,
+		"Source": map[string]any{"Target": rpcAddr, "ServerName": "invitations-mail.test", "TimeoutMillis": 1500},
+		"WorkloadTLS": peer.TLS{CAFile: filepath.Join(certDir, "ca.pem"),
+			CertFile: filepath.Join(certDir, "mail-worker.test.pem"), KeyFile: filepath.Join(certDir, "mail-worker.test.key")},
+	})
+	check(t, err)
+	check(t, os.WriteFile(recoveryFile, settings, 0600))
+	retry := func() ([]byte, error) {
+		return exec.CommandContext(ctx, recoverBin, "-f", recoveryFile).Output()
+	}
+	if _, err := retry(); err == nil {
+		t.Fatal("retry approved without the invitation owner")
+	}
+	expect(t, mailAdmin, "SELECT count(*)=0 FROM app.mail_delivery_recovery WHERE decision_id=$1", approval.ID)
 	rpcServer = startMailRPC()
 	awaitCond(t, ctx, "mail RPC recovered", func() bool { return peer.Ready(ctx, workerConn) })
-	_, err = mailAdmin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1`, rpcDownDelID)
-	check(t, err)
+	for _, repeated := range []bool{false, true} {
+		out, err := retry()
+		if failure, ok := err.(*exec.ExitError); ok {
+			t.Fatalf("recovery failed (replay=%t): %s", repeated, failure.Stderr)
+		}
+		check(t, err)
+		var report mailrecover.Report
+		check(t, json.Unmarshal(out, &report))
+		if report.DeliveryID != rpcDownDelID || report.AlreadyApplied != repeated || bytes.Contains(out, []byte(rpcDownEmail)) {
+			t.Fatal("incorrect mail recovery outcome")
+		}
+	}
+	expect(t, mailAdmin, "SELECT count(*)=1 FROM app.mail_delivery_recovery WHERE decision_id=$1", approval.ID)
 	runMailWorkerUntil(`SELECT status='accepted' AND attempt_count=1 FROM app.mail_deliveries WHERE delivery_id=$1`, rpcDownDelID)
 	if sent, ok := mailSrv.ByKey(rpcDownDelID); !ok || sent.To[0] != rpcDownEmail {
 		t.Fatalf("rpc-down recovery email missing: ok=%v msg=%+v", ok, sent)

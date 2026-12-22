@@ -8,6 +8,23 @@ AND has_column_privilege('mail_worker', 'app.inbox_quarantine', 'attempt_count',
 AND NOT has_column_privilege('mail_worker', 'app.inbox_quarantine', 'original_headers', 'UPDATE')
 AND NOT has_column_privilege('mail_worker', 'app.inbox_quarantine', 'original_payload', 'UPDATE')
 AND NOT has_table_privilege('mail_worker', 'app.inbox_quarantine', 'UPDATE,DELETE,TRUNCATE')
+AND has_column_privilege('mail_worker', 'app.inbox_quarantine', 'redrive_id', 'UPDATE')
+AND has_column_privilege('mail_worker', 'app.inbox_quarantine', 'resolution_state', 'UPDATE')
+AND has_table_privilege('mail_worker', 'app.inbox_recovery', 'INSERT')
+AND has_table_privilege('mail_worker', 'app.inbox_recovery', 'SELECT')
+AND has_column_privilege('mail_worker', 'app.inbox_recovery', 'result', 'UPDATE')
+AND has_column_privilege('mail_worker', 'app.inbox_recovery', 'finished_at', 'UPDATE')
+AND NOT has_table_privilege('mail_worker', 'app.inbox_recovery', 'UPDATE,DELETE,TRUNCATE')
+AND has_table_privilege('mail_worker', 'app.mail_delivery_recovery', 'INSERT')
+AND has_table_privilege('mail_worker', 'app.mail_delivery_recovery', 'SELECT')
+AND NOT has_any_column_privilege('mail_worker', 'app.mail_delivery_recovery', 'UPDATE')
+AND NOT has_table_privilege('mail_worker', 'app.mail_delivery_recovery', 'DELETE,TRUNCATE')
+AND EXISTS (SELECT FROM pg_index WHERE indexrelid=to_regclass('app.mail_delivery_recovery_closed_once')
+            AND indrelid='app.mail_delivery_recovery'::regclass AND indisunique)
+AND to_regclass('app.mail_deliveries_open_idx') IS NOT NULL
+AND to_regclass('app.mail_deliveries_source_idx') IS NOT NULL
+AND EXISTS (SELECT FROM pg_constraint WHERE conrelid='app.mail_deliveries'::regclass
+            AND conname='mail_reconciliation_evidence' AND convalidated)
 AND EXISTS (SELECT FROM pg_catalog.pg_constraint
             WHERE conrelid='app.inbox'::regclass AND contype='p'
               AND convalidated AND NOT condeferrable

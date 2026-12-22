@@ -173,16 +173,20 @@ func TestBookingAdoption(t *testing.T) {
 	assertBookingLogsRedacted(t, baseLogs, probe.Marker, token, keyR1, idR1, "employee@example.test")
 	assertBookingSessionsZero(t, baseCtx, admin, "booking_app")
 
+	const productExclusion = "github.com/riverqueue/river@v0.51.1"
+	run(t, dir, "go", "mod", "edit", "-exclude="+productExclusion)
 	copyBookingJobs(t, root, dir)
 	rewriteBookingModule(t, dir)
 	workerMain := filepath.Join(dir, bookingProductApp, "jobs/cmd/worker/main.go")
 	write(t, workerMain, bytes.ReplaceAll(read(t, workerMain),
 		[]byte("examples/booking/jobs/cmd/worker/worker.yaml"),
 		[]byte(bookingProductApp+"/jobs/cmd/worker/worker.yaml")))
-	write(t, dir+"/go.mod", bytes.ReplaceAll(read(t, root+"/go.mod"), []byte("example.com/backend"), []byte("example.org/acme")))
-	write(t, dir+"/go.sum", read(t, root+"/go.sum"))
+	run(t, dir, "go", "get", "github.com/riverqueue/river@v0.51.2", "github.com/riverqueue/river/riverdriver/riverpgxv5@v0.51.2")
 	run(t, dir, "go", "mod", "tidy")
 	run(t, dir, "go", "mod", "verify")
+	if !strings.Contains(string(read(t, dir+"/go.mod")), "exclude github.com/riverqueue/river v0.51.1") {
+		t.Fatal("adding Jobs removed the product's module exclusion")
+	}
 
 	jobsTests := run(t, dir, "go", "test", "-mod=readonly", "-race", "-count=1", "-v", "./internal/platform/jobs/...", "./internal/platform/mail/...", "./"+bookingProductApp+"/jobs/...")
 	if strings.Contains(jobsTests, "--- SKIP:") || !strings.Contains(jobsTests, "--- PASS: TestBookingConfirmationTemplateV1 (") {
@@ -367,7 +371,7 @@ func copyBookingBase(t *testing.T, root, dir string) {
 
 func copyBookingJobs(t *testing.T, root, dir string) {
 	t.Helper()
-	for _, pkg := range []string{"jobs", "mail"} {
+	for _, pkg := range []string{"jobs", "mail", "recovery"} {
 		check(t, os.CopyFS(filepath.Join(dir, "internal/platform", pkg), os.DirFS(filepath.Join(root, "internal/platform", pkg))))
 	}
 	check(t, os.CopyFS(filepath.Join(dir, bookingProductApp, "jobs"), os.DirFS(filepath.Join(root, "examples/booking/jobs"))))

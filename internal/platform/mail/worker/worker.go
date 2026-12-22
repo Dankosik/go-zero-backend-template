@@ -13,7 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"example.com/backend/internal/platform/jobs"
+	jobs "example.com/backend/internal/platform/jobs/enqueue"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	mailtemplate "example.com/backend/internal/platform/mail/template"
 	"example.com/backend/internal/platform/postgres"
@@ -163,6 +163,7 @@ type Worker struct {
 	Pool           *pgxpool.Pool
 	Transport      Transport
 	Prepare        func(ctx context.Context, d Delivery) (Prepared, error)
+	PrepareTx      func(ctx context.Context, tx pgx.Tx, d Delivery) (Prepared, error)
 	PrepareTimeout time.Duration
 	SendTimeout    time.Duration
 }
@@ -182,7 +183,7 @@ func (w *Worker) sendTimeout() time.Duration {
 }
 
 func (w *Worker) ValidateWorker() error {
-	if w == nil || w.Pool == nil || w.Transport == nil || w.Prepare == nil {
+	if w == nil || w.Pool == nil || w.Transport == nil || (w.Prepare == nil) == (w.PrepareTx == nil) {
 		return jobs.ErrRegistry
 	}
 	if w.PrepareTimeout < 0 || w.PrepareTimeout > maxPrepareTimeout {
@@ -247,19 +248,22 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) err
 	if err != nil || deliveryID == uuid.Nil || deliveryID.String() != job.Args.DeliveryID || job.Queue != mailenqueue.Queue {
 		return river.JobCancel(jobs.ErrMailRejected)
 	}
-	pre, err := w.preflight(ctx, deliveryID)
-	if err != nil {
-		return err
-	}
 	var outcome preparedOutcome
-	if pre.skipPrepare {
-		outcome.skipped = true
-	} else {
-		prepCtx, cancelPrep := context.WithTimeout(ctx, w.prepareTimeout())
-		outcome = w.prepareOutsideTx(prepCtx, pre.delivery)
-		cancelPrep()
-		if outcome.abortErr != nil {
-			return preSendError(ctx, outcome.abortErr)
+	if w.Prepare != nil {
+		pre, err := w.preflight(ctx, deliveryID)
+		if err != nil {
+			return err
+		}
+		if pre.skipPrepare {
+			outcome.skipped = true
+		} else {
+			prepCtx, cancelPrep := context.WithTimeout(ctx, w.prepareTimeout())
+			prepared, err := w.Prepare(prepCtx, pre.delivery)
+			cancelPrep()
+			outcome = w.prepareOutbound(pre.delivery, prepared, err)
+			if outcome.abortErr != nil {
+				return preSendError(ctx, outcome.abortErr)
+			}
 		}
 	}
 	claim, err := w.beginAttempt(ctx, job, deliveryID, outcome)
@@ -335,8 +339,7 @@ func uncertainState(status string, firstAttempted, lastAttempted, uncertainSince
 	}
 }
 
-func (w *Worker) prepareOutsideTx(ctx context.Context, d Delivery) preparedOutcome {
-	prepared, err := w.Prepare(ctx, d)
+func (w *Worker) prepareOutbound(d Delivery, prepared Prepared, err error) preparedOutcome {
 	if err != nil {
 		if errors.Is(err, mailtemplate.ErrUnknown) || errors.Is(err, mailtemplate.ErrInvalid) {
 			return preparedOutcome{renderFailed: true}
@@ -353,7 +356,7 @@ func (w *Worker) prepareOutsideTx(ctx context.Context, d Delivery) preparedOutco
 		}
 		return preparedOutcome{cancelReason: reason}
 	}
-	req, err := buildRequest(d, prepared)
+	req, err := BuildRequest(d, prepared)
 	if err != nil {
 		return preparedOutcome{renderFailed: true}
 	}
@@ -437,6 +440,15 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[mailenqueue.Ar
 		}
 	}
 
+	if w.PrepareTx != nil {
+		prepCtx, cancel := context.WithTimeout(ctx, w.prepareTimeout())
+		prepared, err := w.PrepareTx(prepCtx, tx, d)
+		cancel()
+		outcome = w.prepareOutbound(d, prepared, err)
+		if outcome.abortErr != nil {
+			return claimResult{}, preSendError(ctx, outcome.abortErr)
+		}
+	}
 	if outcome.skipped {
 		return claimResult{}, jobs.ErrMailUnavailable
 	}
@@ -806,7 +818,7 @@ func markPrepareRetry(ctx context.Context, tx pgx.Tx, deliveryID uuid.UUID, jobI
 	return postgres.Commit(ctx, tx)
 }
 
-func buildRequest(d Delivery, p Prepared) (ProviderRequest, error) {
+func BuildRequest(d Delivery, p Prepared) (ProviderRequest, error) {
 	if !validBareEmail(p.To) {
 		return ProviderRequest{}, mailtemplate.ErrInvalid
 	}

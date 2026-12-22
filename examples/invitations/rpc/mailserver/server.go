@@ -7,6 +7,7 @@ import (
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
 	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 
 	"github.com/google/uuid"
@@ -16,6 +17,11 @@ import (
 	health "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 )
+
+type Config struct {
+	Postgres postgres.Config
+	RPC      ServerConfig
+}
 
 type ServerConfig struct {
 	Server       local.Server
