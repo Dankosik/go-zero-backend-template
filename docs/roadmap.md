@@ -97,7 +97,7 @@ Use focused integration tests first. Add only the business steps needed to expos
 | --- | --- | --- |
 | **P3.1 Cache-aside** | Delay a fill and interrupt an optional [display cache](../examples/notes/internal/notes/display.go). | Staleness and fallback traffic stay bounded. A stale value cannot authorize a purchase. |
 | **P3.2 Idempotent transition** | Race a state transition against expiry and retry after losing a response. | One legal transition wins. The authorized retry recovers the saved decision. |
-| **P3.3 Reservation** | Race two requests for one unit, then repeat a release. | Stock is neither oversold nor credited twice. A late release cannot undo confirmation. |
+| **P3.3 Reservation** | Race two requests for one unit, confirm or release, and repeat a release in [Inventory](../examples/inventory/README.md). | [Verified locally](../examples/inventory/integration/reservation_test.go) with [commit-loss recovery](../examples/inventory/integration/faults_test.go) and [independent adoption](../tests/adoption/inventory_adoption_test.go): stock is neither oversold nor credited twice, and a late release cannot undo confirmation. |
 | **P3.4 Reconciliation** | Simulate a payment accepted before the reply disappears. | Restart inquiry under the original identity. A timeout alone causes neither a second charge nor premature release. |
 | **P3.5 Saga** | Combine a reservation, simulated payment and [compensation](patterns/research/saga-choreography.md) after a definitive decline. | Interrupt compensation and resume it after restart. Observe one release. Check the successful path as a control. |
 
