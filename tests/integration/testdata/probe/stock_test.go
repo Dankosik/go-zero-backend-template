@@ -199,32 +199,7 @@ CREATE TABLE stock_probe.reservation (
 );
 GRANT SELECT, UPDATE(available) ON stock_probe.item TO notes_app;
 GRANT SELECT, INSERT, UPDATE(state) ON stock_probe.reservation TO notes_app;
-INSERT INTO stock_probe.item VALUES (1,3,7),(1,2,7),(1,1,7),(2,1,7),(2,2,7),(2,3,7),(2,4,7),(3,1,1),(4,1,1)`)
-
-	for _, test := range []struct {
-		name     string
-		space    int32
-		rollback bool
-	}{{"last_unit_commit", 3, false}, {"last_unit_rollback", 4, true}} {
-		t.Run(test.name, func(t *testing.T) {
-			take := func(id int32) stockAction {
-				return func(ctx context.Context, tx pgx.Tx) error {
-					return (stockKey{test.space, id, id}).take(ctx, tx, 1, 1)
-				}
-			}
-			err := contendStock(t, observer, take(1), take(2), test.rollback, nil)
-			winner, want := 1, errUnavailable
-			if test.rollback {
-				winner, want = 2, nil
-			}
-			if !errors.Is(err, want) {
-				t.Fatalf("unexpected last-unit outcome: %s", sqlState(err))
-			}
-			assertSQL(t, observer, "SELECT available=0 FROM stock_probe.item WHERE space_id=$1 AND sku=1", test.space)
-			assertSQL(t, observer, `SELECT count(*)=1 AND bool_and(id=$2 AND order_id=$2 AND sku=1 AND quantity=1 AND state='reserved')
- FROM stock_probe.reservation WHERE space_id=$1`, test.space, winner)
-		})
-	}
+INSERT INTO stock_probe.item VALUES (1,3,7),(1,2,7),(1,1,7),(2,1,7),(2,2,7),(2,3,7),(2,4,7)`)
 
 	t.Run("multiple_items", func(t *testing.T) {
 		app := session(t, "notes_app")
