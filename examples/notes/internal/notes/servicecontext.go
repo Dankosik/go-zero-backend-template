@@ -7,6 +7,7 @@ import (
 
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/redis"
+	"example.com/backend/internal/platform/redis/display"
 	"example.com/backend/internal/platform/runtime"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -34,6 +35,9 @@ func NewServiceContext(c Config, spaceID, actor int64, allowed func() bool) (*Se
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
+	if c.Cache == nil && c.TrustedClock {
+		return nil, display.ErrConfig
+	}
 	if c.ImmutableSource {
 		if c.Postgres != nil || c.Cache == nil {
 			return nil, errors.New("immutable source requires cache only")
@@ -60,8 +64,16 @@ func NewServiceContext(c Config, spaceID, actor int64, allowed func() bool) (*Se
 			return nil, errors.Join(err, s.Close())
 		}
 		s.cache = cache
-		s.Preview = NewPreview(s.Notes, cache, c.TrustedClock)
 	}
+	slots := 2
+	if c.Postgres != nil && c.Postgres.MaxConns < 4 {
+		slots = max(1, int(c.Postgres.MaxConns)/2)
+	}
+	preview, err := newPreview(s.Notes, s.cache, defaultDisplayPolicy(c.TrustedClock, slots))
+	if err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
+	s.Preview = preview
 	return s, nil
 }
 

@@ -8,6 +8,8 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,12 +17,21 @@ import (
 	"example.com/backend/internal/platform/redis"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	goredis "github.com/redis/go-redis/v9"
 	"golang.org/x/time/rate"
 )
 
+type previewEnvelope struct {
+	Format          int         `json:"format"`
+	Key             string      `json:"key"`
+	SampledBeforeMS int64       `json:"sampled_before_ms"`
+	Value           displayNote `json:"value"`
+}
+
 type previewTrace struct {
+	mu          sync.Mutex
 	reader      *pgxpool.Pool
 	events      []string
 	startedMS   int64
@@ -29,16 +40,72 @@ type previewTrace struct {
 	afterSet    func()
 }
 
+func (p *previewTrace) reset() {
+	p.mu.Lock()
+	p.events = nil
+	p.startedMS = 0
+	p.afterSelect = nil
+	p.afterGet = nil
+	p.afterSet = nil
+	p.mu.Unlock()
+}
+
+func (p *previewTrace) setAfterSelect(fn func()) {
+	p.mu.Lock()
+	p.afterSelect = fn
+	p.mu.Unlock()
+}
+
+func (p *previewTrace) setAfterGet(fn func(context.Context)) {
+	p.mu.Lock()
+	p.afterGet = fn
+	p.mu.Unlock()
+}
+
+func (p *previewTrace) setAfterSet(fn func()) {
+	p.mu.Lock()
+	p.afterSet = fn
+	p.mu.Unlock()
+}
+
+func (p *previewTrace) lastStartedMS() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.startedMS
+}
+
+func (p *previewTrace) appendEvent(ev string) {
+	p.mu.Lock()
+	p.events = append(p.events, ev)
+	p.mu.Unlock()
+}
+
+func (p *previewTrace) takeEvents() []string {
+	p.mu.Lock()
+	out := p.events
+	p.events = nil
+	p.mu.Unlock()
+	return out
+}
+
 func (p *previewTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	p.mu.Lock()
 	p.startedMS = time.Now().UnixMilli()
 	p.events = append(p.events, "source")
+	p.mu.Unlock()
 	return ctx
 }
 
 func (p *previewTrace) TraceQueryEnd(_ context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
-	if data.Err == nil && data.CommandTag.Select() && p.afterSelect != nil {
-		run := p.afterSelect
+	p.mu.Lock()
+	run := p.afterSelect
+	if data.Err == nil && data.CommandTag.Select() && run != nil {
 		p.afterSelect = nil
+	} else {
+		run = nil
+	}
+	p.mu.Unlock()
+	if run != nil {
 		run()
 	}
 }
@@ -53,15 +120,18 @@ func (p *previewTrace) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook
 	return func(ctx context.Context, cmd goredis.Cmder) error {
 		name := cmd.Name()
 		if name == "set" && p.reader.Stat().AcquiredConns() != 0 {
-			p.events = append(p.events, "lease")
+			p.appendEvent("lease")
 		}
-		p.events = append(p.events, name)
+		p.appendEvent(name)
 		err := next(ctx, cmd)
-		if name == "get" && err == nil && p.afterGet != nil {
-			p.afterGet(ctx)
+		p.mu.Lock()
+		afterGet, afterSet := p.afterGet, p.afterSet
+		p.mu.Unlock()
+		if name == "get" && err == nil && afterGet != nil {
+			afterGet(ctx)
 		}
-		if name == "set" && err == nil && p.afterSet != nil {
-			p.afterSet()
+		if name == "set" && err == nil && afterSet != nil {
+			afterSet()
 		}
 		return err
 	}
@@ -70,20 +140,24 @@ func (p *previewTrace) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook
 func (p *previewTrace) show(t *testing.T, ctx context.Context, v *Preview, id int64, want Note, wantErr error, events string) {
 	t.Helper()
 	got, err := v.Show(ctx, id, func() bool { return true })
-	if got != want || !errors.Is(err, wantErr) || strings.Join(p.events, " ") != events {
-		t.Fatalf("unexpected display outcome %T, matching note=%t, observed steps=%v", err, got == want, p.events)
+	observed := p.takeEvents()
+	if got != want || !errors.Is(err, wantErr) || strings.Join(observed, " ") != events {
+		t.Fatalf("unexpected display outcome %T, matching note=%t, observed steps=%v", err, got == want, observed)
 	}
-	p.events = nil
+}
+
+func mustPreview(t *testing.T, n Notes, c *goredis.Client, trustedClock bool) *Preview {
+	t.Helper()
+	v, err := NewPreview(n, c, trustedClock)
+	if err != nil {
+		t.Fatalf("preview setup failed: %v", err)
+	}
+	return v
 }
 
 func TestPreview(t *testing.T) {
 	const horizon = 1949
-	const sample = 10000
-	if displayLimitMS != horizon || fresh(0, 0) || fresh(sample+1, sample) || !fresh(sample, sample) ||
-		!fresh(sample, sample+horizon-1) || fresh(sample, sample+horizon) {
-		t.Fatal("expected a positive sample aged zero through 1948 milliseconds")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	writer, err := postgres.NewPool(ctx, "notes", postgres.Config{
 		Address: "127.0.0.1:5432", Database: "notes", User: "notes_app", MaxConns: 1,
@@ -105,7 +179,7 @@ func TestPreview(t *testing.T) {
 		t.Fatal("observer connection failed")
 	}
 	defer observer.Close(ctx)
-	if _, err := observer.Exec(ctx, `INSERT INTO app.note(space_id,id,title) SELECT 1,id,'before' FROM generate_series(140,142) id`); err != nil {
+	if _, err := observer.Exec(ctx, `INSERT INTO app.note(space_id,id,title) SELECT 1,id,'before' FROM generate_series(140,143) id`); err != nil {
 		t.Fatal("could not seed display cases")
 	}
 	var trace previewTrace
@@ -131,13 +205,27 @@ func TestPreview(t *testing.T) {
 		return c
 	}
 	cache, witness := newCache(), newCache()
-	if cache.Del(ctx, displayKey(1, 142)).Err() != nil {
+	adminOpts := *witness.Options()
+	adminPassword, err := os.ReadFile("/run/probe/valkey_admin")
+	if err != nil {
+		t.Fatal("cache operator credentials unavailable")
+	}
+	adminOpts.Username = "operator"
+	adminOpts.Password = string(adminPassword)
+	admin := goredis.NewClient(&adminOpts)
+	defer admin.Close()
+	if cache.Del(ctx, displayKey(1, 142), displayKey(1, 143)).Err() != nil {
 		t.Fatal("cache setup failed")
 	}
-	trace = previewTrace{reader: reader}
+	trace.mu.Lock()
+	trace.reader = reader
+	trace.mu.Unlock()
 	cache.AddHook(&trace)
 	before := Note{Title: "before", Revision: 1}
 	after := Note{Title: "after", Revision: 2}
+	if mustPreview(t, notes, cache, true).Limit() != horizon*time.Millisecond {
+		t.Fatal("expected a 1949 millisecond freshness horizon")
+	}
 
 	t.Run("late_set", func(t *testing.T) {
 		key := displayKey(1, 140)
@@ -146,8 +234,9 @@ func TestPreview(t *testing.T) {
 		}
 		edit := Edit{ID: 140, Actor: 7, Expected: 1, Op: [16]byte{140}, Title: "after"}
 		editor := Notes{DB: writer, SpaceID: 1}
-		view := NewPreview(notes, cache, true)
-		trace.afterSelect = func() {
+		view := mustPreview(t, notes, cache, true)
+		trace.reset()
+		trace.setAfterSelect(func() {
 			result, err := editor.Rename(ctx, edit)
 			if err != nil || result != (EditResult{Revision: 2, Changed: true}) {
 				t.Fatal("concurrent edit failed")
@@ -160,14 +249,18 @@ func TestPreview(t *testing.T) {
 			if !errors.Is(witness.Get(ctx, key).Err(), goredis.Nil) {
 				t.Fatal("invalidation did not remove the old value")
 			}
-		}
+		})
 		start := time.Now().UnixMilli()
 		trace.show(t, ctx, view, 140, before, nil, "get source del set")
 		raw, err := witness.Get(ctx, key).Bytes()
-		var entry displayEntry
-		if err != nil || json.Unmarshal(raw, &entry) != nil || entry.Revision != 1 || entry.Title != "before" ||
-			entry.SampledBeforeMS < start || entry.SampledBeforeMS > trace.startedMS {
+		var env previewEnvelope
+		if err != nil || json.Unmarshal(raw, &env) != nil || env.Value.Revision != 1 || env.Value.Title != "before" ||
+			env.Key != key || env.Format != 1 ||
+			env.SampledBeforeMS < start || env.SampledBeforeMS > trace.lastStartedMS() {
 			t.Fatal("late fill lost the original value or source timestamp")
+		}
+		if pttl, err := admin.PTTL(ctx, key).Result(); err != nil || pttl <= 0 || pttl > horizon*time.Millisecond {
+			t.Fatal("late fill exceeded bounded TTL")
 		}
 		replay, err := editor.Rename(ctx, edit)
 		if err != nil || replay != (EditResult{Revision: 2}) {
@@ -175,47 +268,68 @@ func TestPreview(t *testing.T) {
 		}
 		view.Invalidate(ctx, edit.ID, replay)
 		trace.show(t, ctx, view, 140, before, nil, "get")
+		staleWrite := Edit{ID: 140, Actor: 7, Expected: 1, Op: [16]byte{141}, Title: "from-stale"}
+		if got, err := editor.Rename(ctx, staleWrite); !errors.Is(err, ErrConflict) || got != (EditResult{}) {
+			t.Fatal("stale cached revision authorized a protected rename")
+		}
+		var intact bool
+		if err := observer.QueryRow(ctx, `SELECT revision=2 AND title='after'
+			AND NOT EXISTS(SELECT FROM app.edit WHERE space_id=1 AND actor=7 AND op=$1)
+			FROM app.note WHERE space_id=1 AND id=140`, pgtype.UUID{Bytes: staleWrite.Op, Valid: true}).Scan(&intact); err != nil || !intact {
+			t.Fatal("rejected stale rename altered committed state")
+		}
 		if got, err := notes.Get(ctx, 140); err != nil || got != after {
 			t.Fatal("authoritative read followed the late fill")
 		}
+		trace.takeEvents()
+		if !admin.Expire(ctx, key, time.Minute).Val() {
+			t.Fatal("could not retain late fill for age expiry proof")
+		}
+		if wait := time.Until(time.UnixMilli(env.SampledBeforeMS + horizon + 5)); wait > 0 {
+			time.Sleep(wait)
+		}
+		trace.show(t, ctx, view, 140, after, nil, "get source set")
 	})
 
 	cached := Note{Title: "cached", Revision: 9}
 	seed := func(t *testing.T, mode string) {
 		t.Helper()
-		entry := displayEntry{Format: 1, SpaceID: 1, ID: 141, Visibility: "public", Locale: "ru",
-			Title: cached.Title, Revision: cached.Revision, SampledBeforeMS: time.Now().UnixMilli()}
+		key := displayKey(1, 141)
+		env := previewEnvelope{
+			Format: 1, Key: key, SampledBeforeMS: time.Now().UnixMilli(),
+			Value: displayNote{SpaceID: 1, ID: 141, Visibility: "public", Locale: "ru", Title: cached.Title, Revision: cached.Revision},
+		}
 		switch mode {
 		case "future":
-			entry.SampledBeforeMS += 60000
+			env.SampledBeforeMS += 60000
 		case "expired":
-			entry.SampledBeforeMS -= horizon
+			env.SampledBeforeMS -= horizon
 		case "identity":
-			entry.SpaceID = 2
+			env.Value.SpaceID = 2
 		}
-		data, err := json.Marshal(entry)
-		if err != nil || witness.Set(ctx, displayKey(1, 141), data, time.Minute).Err() != nil {
+		data, err := json.Marshal(env)
+		if err != nil || witness.Set(ctx, key, data, time.Minute).Err() != nil {
 			t.Fatal("cache seed failed")
 		}
-		trace = previewTrace{reader: reader}
+		trace.reset()
 	}
 	for _, mode := range []string{"future", "expired", "identity", "untrusted", "late_get", "cancel_get"} {
 		t.Run(mode, func(t *testing.T) {
 			seed(t, mode)
-			view := NewPreview(notes, cache, mode != "untrusted")
+			view := mustPreview(t, notes, cache, mode != "untrusted")
 			switch mode {
 			case "untrusted":
 				trace.show(t, ctx, view, 141, before, nil, "source")
 			case "late_get":
-				trace.afterGet = func(get context.Context) {
+				trace.setAfterGet(func(get context.Context) {
 					<-get.Done()
-					trace.events = append(trace.events, "expired")
-				}
+					trace.appendEvent("expired")
+				})
 				trace.show(t, ctx, view, 141, before, nil, "get expired source")
 			case "cancel_get":
 				call, stop := context.WithCancel(ctx)
 				defer stop()
-				trace.afterGet = func(context.Context) { stop() }
+				trace.setAfterGet(func(context.Context) { stop() })
 				trace.show(t, call, view, 141, Note{}, context.Canceled, "get")
 			default:
 				trace.show(t, ctx, view, 141, before, nil, "get source set")
@@ -224,81 +338,138 @@ func TestPreview(t *testing.T) {
 		})
 	}
 
+	t.Run("no_cache", func(t *testing.T) {
+		trace.reset()
+		direct := mustPreview(t, notes, nil, false)
+		trace.show(t, ctx, direct, 141, before, nil, "source")
+		direct.Invalidate(ctx, 141, EditResult{Revision: 2, Changed: true})
+		if len(trace.takeEvents()) != 0 {
+			t.Fatal("cache-less invalidation touched Valkey")
+		}
+	})
+
 	t.Run("permission", func(t *testing.T) {
 		seed(t, "valid")
-		view := NewPreview(notes, cache, true)
-		allowed := true
-		trace.afterGet = func(context.Context) { allowed = false }
-		got, err := view.Show(ctx, 141, func() bool { return allowed })
-		if got != (Note{}) || err != ErrPermission || allowed || strings.Join(trace.events, " ") != "get" {
+		view := mustPreview(t, notes, cache, true)
+		var allowed atomic.Bool
+		allowed.Store(true)
+		trace.setAfterGet(func(context.Context) { allowed.Store(false) })
+		got, err := view.Show(ctx, 141, allowed.Load)
+		if got != (Note{}) || err != ErrPermission || allowed.Load() || strings.Join(trace.takeEvents(), " ") != "get" {
 			t.Fatal("revocation during GET exposed a display")
 		}
-		seed(t, "valid")
-		view = NewPreview(notes, cache, false)
-		allowed = true
-		trace.afterSelect = func() { allowed = false }
-		got, err = view.Show(ctx, 141, func() bool { return allowed })
-		if got != (Note{}) || err != ErrPermission || allowed {
-			t.Fatal("revocation during SELECT exposed a display")
+		if witness.Del(ctx, displayKey(1, 143)).Err() != nil {
+			t.Fatal("could not clear revocation miss key")
+		}
+		trace.reset()
+		view = mustPreview(t, notes, cache, true)
+		allowed.Store(true)
+		trace.setAfterSelect(func() { allowed.Store(false) })
+		got, err = view.Show(ctx, 143, allowed.Load)
+		if got != (Note{}) || err != ErrPermission || allowed.Load() || strings.Join(trace.takeEvents(), " ") != "get source" {
+			t.Fatal("revocation during SELECT exposed or cached a display")
+		}
+		if !errors.Is(witness.Get(ctx, displayKey(1, 143)).Err(), goredis.Nil) {
+			t.Fatal("revocation during SELECT populated Valkey")
+		}
+		trace.reset()
+		view = mustPreview(t, notes, cache, false)
+		allowed.Store(true)
+		trace.setAfterSelect(func() { allowed.Store(false) })
+		got, err = view.Show(ctx, 141, allowed.Load)
+		if got != (Note{}) || err != ErrPermission || allowed.Load() {
+			t.Fatal("revocation during untrusted SELECT exposed a display")
 		}
 	})
 	t.Run("final_age", func(t *testing.T) {
 		seed(t, "valid")
-		view := NewPreview(notes, cache, true)
+		view := mustPreview(t, notes, cache, true)
 		recheck := 0
 		got, err := view.Show(ctx, 141, func() bool {
 			recheck++
-			if recheck == 1 {
+			if recheck == 2 {
 				time.Sleep(2 * time.Second)
 			}
 			return true
 		})
-		if err != nil || got != before || recheck != 2 || strings.Join(trace.events, " ") != "get source set" {
+		if err != nil || got != before || recheck != 3 || strings.Join(trace.takeEvents(), " ") != "get source set" {
 			t.Fatal("entry that expired during reauthorization was not replaced by a fresh source read")
 		}
 	})
 	t.Run("admission", func(t *testing.T) {
 		seed(t, "valid")
-		view := NewPreview(notes, cache, true)
+		view := mustPreview(t, notes, cache, true)
+		entered := make(chan struct{}, 2)
+		release := make(chan struct{})
+		var wg sync.WaitGroup
 		for range 2 {
-			if !view.slots.TryBorrow() {
-				t.Fatal("missing display slots")
-			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var calls int
+				_, _ = view.Show(ctx, 141, func() bool {
+					calls++
+					if calls == 2 {
+						entered <- struct{}{}
+						<-release
+					}
+					return true
+				})
+			}()
 		}
+		<-entered
+		<-entered
+		trace.takeEvents()
 		trace.show(t, ctx, view, 141, Note{}, ErrUnavailable, "")
 		changed := EditResult{Changed: true, Revision: 10}
 		view.Invalidate(ctx, 141, changed)
-		_ = view.slots.Return()
-		_ = view.slots.Return()
+		if len(trace.takeEvents()) != 0 {
+			t.Fatal("saturated slots did not skip Invalidate")
+		}
+		close(release)
+		wg.Wait()
+		trace.takeEvents()
+
 		short, stop := context.WithTimeout(ctx, 20*time.Millisecond)
 		view.Invalidate(short, 141, changed)
 		stop()
 		canceled, cancel := context.WithCancel(ctx)
 		cancel()
 		view.Invalidate(canceled, 141, changed)
-		if len(trace.events) > 0 || witness.Get(ctx, displayKey(1, 141)).Err() != nil {
+		if len(trace.takeEvents()) > 0 || witness.Get(ctx, displayKey(1, 141)).Err() != nil {
 			t.Fatal("cache work escaped its admission budget")
 		}
 		view.Invalidate(ctx, 141, changed)
-		if strings.Join(trace.events, " ") != "del" || !errors.Is(witness.Get(ctx, displayKey(1, 141)).Err(), goredis.Nil) {
+		if strings.Join(trace.takeEvents(), " ") != "del" || !errors.Is(witness.Get(ctx, displayKey(1, 141)).Err(), goredis.Nil) {
 			t.Fatal("admitted DEL did not run")
 		}
-		trace.events = nil
-		view.starts = rate.NewLimiter(0, 0)
+
+		limitedPolicy := defaultDisplayPolicy(true, 2)
+		limitedPolicy.SourceRate = rate.Limit(0.001)
+		limitedPolicy.SourceBurst = 1
+		limited, err := newPreview(notes, cache, limitedPolicy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		trace.show(t, ctx, limited, 141, before, nil, "get source set")
+		if witness.Del(ctx, displayKey(1, 141)).Err() != nil {
+			t.Fatal("could not clear rate test key")
+		}
 		acquires := reader.Stat().AcquireCount()
-		trace.show(t, ctx, view, 141, Note{}, ErrUnavailable, "get")
+		trace.show(t, ctx, limited, 141, Note{}, ErrUnavailable, "get")
 		if reader.Stat().AcquireCount() != acquires {
 			t.Fatal("source rate refusal occurred after pool checkout")
 		}
 	})
 	t.Run("stale_source", func(t *testing.T) {
-		trace = previewTrace{reader: reader, afterSet: func() { <-time.After(2 * time.Second) }}
-		trace.show(t, ctx, NewPreview(notes, cache, true), 142, Note{}, ErrUnavailable, "get source set")
+		trace.reset()
+		trace.setAfterSet(func() { <-time.After(2 * time.Second) })
+		trace.show(t, ctx, mustPreview(t, notes, cache, true), 142, Note{}, ErrUnavailable, "get source set")
 	})
 
 	t.Run("pools", func(t *testing.T) {
 		seed(t, "valid")
-		view := NewPreview(notes, cache, true)
+		view := mustPreview(t, notes, cache, true)
 		busy, err := reader.Acquire(ctx)
 		if err != nil {
 			t.Fatal("could not borrow the database connection")
@@ -310,7 +481,7 @@ func TestPreview(t *testing.T) {
 		if hold.Get(ctx, displayKey(1, 141)).Err() != nil {
 			t.Fatal("could not borrow the cache connection")
 		}
-		trace.events = nil
+		trace.takeEvents()
 		timeouts := cache.PoolStats().Timeouts
 		canceled := reader.Stat().CanceledAcquireCount()
 		trace.show(t, ctx, view, 141, Note{}, ErrUnavailable, "get")

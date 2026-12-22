@@ -164,7 +164,7 @@ func result(t *testing.T, id, name string) {
 		"TestAdjacent": {"cold", "warm"},
 		"TestRollback": {"panic", "cancel", "cancel_after_acquire", "cancel_after_write", "stale", "update", "constraint", "serialization", "deadlock", "unknown_statement", "unknown_transaction", "aborted"},
 		"TestStock":    {"last_unit_commit", "last_unit_rollback", "multiple_items"},
-		"TestPreview":  {"late_set", "future", "expired", "identity", "untrusted", "late_get", "cancel_get", "permission", "final_age", "admission", "stale_source", "pools"},
+		"TestPreview":  {"late_set", "future", "expired", "identity", "untrusted", "late_get", "cancel_get", "no_cache", "permission", "final_age", "admission", "stale_source", "pools"},
 	}
 	for _, sub := range required[name] {
 		if bytes.Count(logs, []byte("--- PASS: "+name+"/"+sub+" (")) != 1 {

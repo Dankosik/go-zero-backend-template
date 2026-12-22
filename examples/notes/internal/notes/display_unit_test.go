@@ -1,0 +1,47 @@
+package notes
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"example.com/backend/internal/platform/redis/display"
+	local "example.com/backend/internal/platform/runtime"
+)
+
+func TestPreviewWithoutCache(t *testing.T) {
+	if p, err := NewPreview(Notes{SpaceID: 1}, nil, true); p != nil || !errors.Is(err, display.ErrConfig) {
+		t.Fatalf("expected TrustedClock without cache to fail closed, got preview=%v err=%v", p != nil, err)
+	}
+	view, err := NewPreview(Notes{SpaceID: 1}, nil, false)
+	if err != nil || view.Limit() != 1949*time.Millisecond {
+		t.Fatalf("expected cache-bypass preview with 1949ms horizon, got limit=%v err=%v", view.Limit(), err)
+	}
+	got, err := view.Show(t.Context(), 1, func() bool { return true })
+	if err != nil || got != (Note{Title: "local", Revision: 1}) {
+		t.Fatalf("cache-bypass show failed: got=%+v err=%v", got, err)
+	}
+	if _, err := view.Show(t.Context(), 2, func() bool { return true }); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	if _, err := view.Show(t.Context(), 1, func() bool { return false }); !errors.Is(err, ErrPermission) {
+		t.Fatalf("expected ErrPermission, got %v", err)
+	}
+	view.Invalidate(t.Context(), 1, EditResult{Revision: 2, Changed: true})
+}
+
+func TestServiceContextRejectsTrustedClockWithoutCache(t *testing.T) {
+	cfg := Config{
+		Config: local.Config{
+			Profile:       "local",
+			ListenOn:      "127.0.0.1:8080",
+			TimeoutMillis: 1600,
+			MaxBytes:      4096,
+			MaxConcurrent: 32,
+		},
+		TrustedClock: true,
+	}
+	if s, err := NewServiceContext(cfg, 1, 7, func() bool { return true }); s != nil || !errors.Is(err, display.ErrConfig) {
+		t.Fatalf("expected ErrConfig when TrustedClock is true without Cache, got ctx=%v err=%v", s != nil, err)
+	}
+}
