@@ -53,11 +53,14 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[expiry.DraftExpiryChec
 	}
 	ctx, span := event.StartAttempt(ctx, "order.expiry", metadata.Traceparent, true)
 	defer span.End()
-	tx, err := w.Pool.Begin(ctx)
+	tx, err := w.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return preCommitError(ctx, err, errFailure)
 	}
 	defer func() { _ = postgres.Rollback(ctx, tx) }()
+	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout='650ms'; SET LOCAL statement_timeout='750ms'`); err != nil {
+		return preCommitError(ctx, err, errFailure)
+	}
 	if err := expire(ctx, tx, job.Args); err != nil {
 		return err
 	}

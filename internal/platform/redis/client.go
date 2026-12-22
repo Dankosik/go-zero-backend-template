@@ -5,12 +5,13 @@ import (
 	"crypto/x509"
 	"errors"
 	"math"
-	"net/netip"
 	"os"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
+
+	"example.com/backend/internal/platform/endpoint"
 
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/logging"
@@ -35,8 +36,8 @@ func NewClient(owner string, cfg Config) (*goredis.Client, error) {
 	if !ownerName.MatchString(owner) || cfg.User != owner+"_display" || cfg.MaxConns < 1 || cfg.MaxConns > math.MaxInt32 {
 		return nil, ErrConfig
 	}
-	address, err := netip.ParseAddrPort(cfg.Address)
-	if err != nil || !address.Addr().IsLoopback() || address.Addr().Zone() != "" || address.Port() == 0 || address.String() != cfg.Address {
+	host, _, err := endpoint.Target(cfg.Address)
+	if err != nil || cfg.CAFile == "system" {
 		return nil, ErrConfig
 	}
 	roots := x509.NewCertPool()
@@ -63,7 +64,7 @@ func NewClient(owner string, cfg Config) (*goredis.Client, error) {
 		Password: password,
 		TLSConfig: &tls.Config{
 			RootCAs:    roots,
-			ServerName: address.Addr().String(),
+			ServerName: host,
 			MinVersion: tls.VersionTLS12,
 		},
 		Protocol:                 3,

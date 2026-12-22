@@ -16,11 +16,13 @@ import (
 
 	"example.com/backend/examples/messaging/orders/internal/expiry"
 	"example.com/backend/examples/messaging/orders/internal/expiryworker"
+	"example.com/backend/examples/messaging/orders/internal/repository"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/pgtest"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -209,7 +211,7 @@ func TestBrokerlessExpiryRecovery(t *testing.T) {
 		{"job_cancel_redaction", l.jobCancelRedaction},
 		{"panic_redaction", l.panicRedaction},
 	} {
-		_, err := db.Exec(t.Context(), "TRUNCATE app.order_draft, app.river_job, app.river_leader CASCADE")
+		_, err := db.Exec(t.Context(), "TRUNCATE app.order_draft, app.request_receipt, app.river_job, app.river_leader CASCADE")
 		check(t, err)
 		t.Run(tc.name, tc.run)
 	}
@@ -271,7 +273,12 @@ func (l *lab) obsolete(t *testing.T, cancelled bool) {
 			t.Error("delayed expiry did not link back to the extension")
 		})
 	}
-	l.save(t, time.Now().Add(-time.Minute), true)
+	if cancelled {
+		l.save(t, time.Now().Add(time.Minute), true)
+		l.exec(t, "UPDATE app.river_job SET scheduled_at=now()")
+	} else {
+		l.save(t, time.Now().Add(-time.Minute), true)
+	}
 	worker := &expiryworker.Worker{Pool: workerPool(t, l.c.Config("orders_worker"))}
 	claimed, resume := make(chan struct{}), make(chan struct{})
 	l.start(t, river.WorkFunc(func(ctx context.Context, job *river.Job[expiry.DraftExpiryCheck]) error {
@@ -291,18 +298,33 @@ func (l *lab) obsolete(t *testing.T, cancelled bool) {
 		t.Fatal("revision 4 was not claimed")
 	}
 	ctx := t.Context()
-	tx, err := l.app.Begin(ctx)
-	check(t, err)
-	defer rollback(t, tx)
 	if cancelled {
-		check(t, expiry.Cancel(ctx, tx, l.args))
+		store := repository.Store{Pool: l.app}
+		got, _, err := store.Cancel(ctx, repository.CancelRequest{
+			TenantID:    l.args.TenantID,
+			PrincipalID: l.args.TenantID,
+			Key:         uuid.NewString(),
+			Intent: repository.CancelIntent{
+				DraftID:          l.args.DraftID,
+				ExpectedRevision: l.args.Revision,
+			},
+			CanOrder: func(id uuid.UUID) bool { return id.String() == l.args.DraftID },
+		})
+		check(t, err)
+		if got.Status != "cancelled" || got.Revision != l.args.Revision+1 {
+			t.Fatalf("unexpected cancel response %+v", got)
+		}
+		l.exec(t, `UPDATE app.order_draft SET expires_at=now()-interval '1 second' WHERE draft_id=$1`, l.args.DraftID)
 	} else {
+		tx, err := l.app.Begin(ctx)
+		check(t, err)
+		defer rollback(t, tx)
 		ctx, span := provider.Tracer("orders").Start(ctx, "extend")
 		extension = span.SpanContext().SpanID()
 		check(t, expiry.Extend(ctx, tx, l.client, l.args, time.Now().Add(2*time.Second)))
 		span.End()
+		check(t, tx.Commit(ctx))
 	}
-	check(t, tx.Commit(ctx))
 	close(resume)
 	l.await(t, `SELECT state='completed' AND attempt=1 FROM app.river_job WHERE args->>'revision'='4'`)
 	if cancelled {

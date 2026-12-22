@@ -46,7 +46,7 @@ func run(file string, spaceID, actor int64, allowed func() bool) (err error) {
 	if err != nil {
 		return err
 	}
-	server, err := web.New("notes", c.Config, ctx.Ready)
+	server, err := web.NewNoStore("notes", c.Config, ctx.Ready)
 	if err != nil {
 		return errors.Join(err, ctx.Close())
 	}

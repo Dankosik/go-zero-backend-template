@@ -63,6 +63,9 @@ func IssueTLS(t *testing.T, root string, servers ...string) []byte {
 		if server == "postgres" {
 			cert.DNSNames = []string{"postgres.test"}
 		}
+		if server == "valkey" {
+			cert.DNSNames = []string{"valkey.test"}
+		}
 		signed, err := x509.CreateCertificate(rand.Reader, cert, ca, &key.PublicKey, caKey)
 		check(t, err)
 		private, err := x509.MarshalPKCS8PrivateKey(key)

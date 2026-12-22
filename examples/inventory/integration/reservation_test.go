@@ -1,0 +1,831 @@
+//go:build integration
+
+package integration_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"example.com/backend/examples/inventory/internal/handler"
+	"example.com/backend/examples/inventory/internal/stock"
+	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/tests/fixtures/pgtest"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zeromicro/go-zero/rest"
+)
+
+type warehouse struct {
+	cluster *pgtest.Cluster
+	admin   *pgxpool.Pool
+	app     *pgxpool.Pool
+	rrApp   *pgxpool.Pool
+}
+
+func newWarehouse(t *testing.T) *warehouse {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cluster := pgtest.Start(t)
+	cluster.Provision(t, "..", "inventory", "app")
+	admin, err := pgxpool.New(ctx, cluster.AdminDSN("inventory"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(admin.Close)
+	app, err := postgres.NewPool(ctx, "inventory", cluster.Config("inventory_app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(app.Close)
+	rrCfg, err := pgxpool.ParseConfig(cluster.DSN("inventory_app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rrCfg.ConnConfig.RuntimeParams["default_transaction_isolation"] = "repeatable read"
+	rrApp, err := pgxpool.NewWithConfig(ctx, rrCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rrApp.Close)
+	return &warehouse{cluster: cluster, admin: admin, app: app, rrApp: rrApp}
+}
+
+func (w *warehouse) seed(t *testing.T, tenant uuid.UUID, sku string, available int64) {
+	t.Helper()
+	if _, err := w.admin.Exec(t.Context(),
+		"INSERT INTO app.stock_item (tenant_id, sku, available) VALUES ($1, $2, $3)",
+		tenant, sku, available); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (w *warehouse) assertConservation(t *testing.T, tenant uuid.UUID, sku string, wantTotal, wantAvailable int64) {
+	t.Helper()
+	var available, openQty, confirmedQty int64
+	err := w.admin.QueryRow(t.Context(), `SELECT i.available,
+		COALESCE(SUM(r.quantity) FILTER (WHERE d.reservation_id IS NULL), 0),
+		COALESCE(SUM(r.quantity) FILTER (WHERE d.outcome = 'confirmed'), 0)
+		FROM app.stock_item i
+		LEFT JOIN app.stock_reservation r ON r.tenant_id = i.tenant_id AND r.sku = i.sku
+		LEFT JOIN app.stock_reservation_decision d ON d.tenant_id = r.tenant_id AND d.reservation_id = r.reservation_id
+		WHERE i.tenant_id = $1 AND i.sku = $2
+		GROUP BY i.available`, tenant, sku).Scan(&available, &openQty, &confirmedQty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if available != wantAvailable || available+openQty+confirmedQty != wantTotal {
+		t.Fatalf("conservation failed for %s: available=%d (want %d), open=%d, confirmed=%d, total=%d (want %d)",
+			sku, available, wantAvailable, openQty, confirmedQty, available+openQty+confirmedQty, wantTotal)
+	}
+}
+
+func allowAuthorizer(context.Context, idempotency.RowQuerier, stock.Actor, stock.Action, stock.Reservation) error {
+	return nil
+}
+
+func waitBlocked(t *testing.T, admin *pgxpool.Pool, holderPID uint32, waiterRole string, done <-chan struct{}) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for {
+		var waiting bool
+		err := admin.QueryRow(ctx, `SELECT EXISTS (
+			SELECT FROM pg_stat_activity
+			WHERE usename = $2 AND pid <> $1 AND $1 = ANY(pg_blocking_pids(pid))
+		)`, holderPID, waiterRole).Scan(&waiting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			return
+		}
+		select {
+		case <-done:
+			t.Fatal("contender completed without waiting on holder lock")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+func TestInventoryMigrationAndAccess(t *testing.T) {
+	w := newWarehouse(t)
+	ctx := t.Context()
+
+	out, err := w.cluster.Migration(t, "..", "inventory").CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "applied=0" {
+		t.Fatalf("repeat migration got %q (%v), want applied=0", string(out), err)
+	}
+
+	store := stock.Store{DB: w.app, Authorize: allowAuthorizer}
+	if err := store.CheckStartup(ctx); err != nil {
+		t.Fatalf("CheckStartup failed: %v", err)
+	}
+	if !store.Ready(ctx) {
+		t.Fatal("Ready = false, want true")
+	}
+
+	for _, tc := range []struct {
+		name   string
+		revoke string
+		grant  string
+	}{
+		{"update_available", "REVOKE UPDATE (available) ON app.stock_item FROM inventory_app", "GRANT UPDATE (available) ON app.stock_item TO inventory_app"},
+		{"select_evidence", "REVOKE SELECT (evidence_ref) ON app.stock_reservation_decision FROM inventory_app", "GRANT SELECT (evidence_ref) ON app.stock_reservation_decision TO inventory_app"},
+		{"insert_quantity", "REVOKE INSERT (quantity) ON app.stock_reservation FROM inventory_app", "GRANT INSERT (quantity) ON app.stock_reservation TO inventory_app"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := w.admin.Exec(ctx, tc.revoke); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_, _ = w.admin.Exec(context.Background(), tc.grant)
+			})
+			if store.Ready(ctx) {
+				t.Fatalf("Ready stayed true after %s", tc.revoke)
+			}
+			if _, err := w.admin.Exec(ctx, tc.grant); err != nil {
+				t.Fatal(err)
+			}
+			if !store.Ready(ctx) {
+				t.Fatalf("Ready stayed false after %s", tc.grant)
+			}
+		})
+	}
+
+	t.Run("read_only_session", func(t *testing.T) {
+		poolCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		cfg := w.cluster.Config("inventory_app")
+		cfg.MaxConns = 1
+		roPool, err := postgres.NewPool(poolCtx, "inventory", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer roPool.Close()
+		if _, err := roPool.Exec(ctx, "SET default_transaction_read_only = on"); err != nil {
+			t.Fatal(err)
+		}
+		roStore := stock.Store{DB: roPool, Authorize: allowAuthorizer}
+		if roStore.Ready(ctx) {
+			t.Fatal("Ready = true on read-only session")
+		}
+	})
+
+	t.Run("denied_dml", func(t *testing.T) {
+		for _, sql := range []string{
+			"UPDATE app.stock_reservation SET quantity = 99",
+			"DELETE FROM app.stock_reservation",
+			"UPDATE app.stock_reservation_decision SET outcome = 'released'",
+			"DELETE FROM app.stock_reservation_decision",
+			"INSERT INTO app.stock_reservation (tenant_id, reservation_id, order_id, principal_id, request_key, sku, quantity, created_at) VALUES (gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),'X',1,now())",
+			"INSERT INTO app.stock_reservation_decision (tenant_id, reservation_id, principal_id, request_key, outcome, reason, evidence_ref, decided_at) VALUES (gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),'released','payment_declined','p1',now())",
+		} {
+			_, err := w.app.Exec(ctx, sql)
+			if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "42501" {
+				t.Fatalf("%q returned %v, want SQLSTATE 42501", sql, err)
+			}
+		}
+	})
+}
+
+func TestInventoryLastUnitContention(t *testing.T) {
+	w := newWarehouse(t)
+	ctx := t.Context()
+	tenant := uuid.Must(uuid.NewV7())
+	actor1 := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
+	actor2 := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
+
+	for _, tc := range []struct {
+		name     string
+		sku      string
+		rollback bool
+	}{
+		{"commit", "LAST-COMMIT", false},
+		{"rollback", "LAST-ROLLBACK", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w.seed(t, tenant, tc.sku, 1)
+			var mu sync.Mutex
+			denied := make(map[uuid.UUID]bool)
+			auth := func(_ context.Context, _ idempotency.RowQuerier, _ stock.Actor, _ stock.Action, target stock.Reservation) error {
+				mu.Lock()
+				defer mu.Unlock()
+				if target.ID != uuid.Nil && denied[target.ID] {
+					return stock.ErrForbidden
+				}
+				return nil
+			}
+			store := stock.Store{DB: w.rrApp, Authorize: auth}
+
+			holder, err := w.rrApp.Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer holder.Release()
+			tx, err := holder.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = postgres.Rollback(ctx, tx) }()
+
+			req1 := stock.ReserveRequest{OrderID: uuid.Must(uuid.NewV7()), SKU: tc.sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())}
+			req2 := stock.ReserveRequest{OrderID: uuid.Must(uuid.NewV7()), SKU: tc.sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())}
+			res1, changed1, err := stock.ReserveTx(ctx, tx, actor1, req1, auth)
+			if err != nil || !changed1 {
+				t.Fatalf("first ReserveTx failed: changed=%v err=%v", changed1, err)
+			}
+
+			done := make(chan struct{})
+			var (
+				res2     stock.Reservation
+				outcome2 idempotency.Outcome
+				err2     error
+			)
+			go func() {
+				defer close(done)
+				res2, outcome2, err2 = store.Reserve(ctx, actor2, req2)
+			}()
+			waitBlocked(t, w.admin, holder.Conn().PgConn().PID(), "inventory_app", done)
+
+			if tc.rollback {
+				if err := tx.Rollback(ctx); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := postgres.Commit(ctx, tx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			<-done
+
+			w.assertConservation(t, tenant, tc.sku, 1, 0)
+			if tc.rollback {
+				if err2 != nil || outcome2 != idempotency.OutcomeCreated || res2.ID == uuid.Nil {
+					t.Fatalf("second reserve after rollback: res=%+v outcome=%q err=%v", res2, outcome2, err2)
+				}
+				var ok bool
+				if err := w.admin.QueryRow(ctx, `SELECT count(*) = 1 AND bool_and(reservation_id = $2 AND order_id = $3 AND quantity = 1)
+					FROM app.stock_reservation WHERE tenant_id = $1 AND sku = $4`,
+					tenant, res2.ID, req2.OrderID, tc.sku).Scan(&ok); err != nil || !ok {
+					t.Fatalf("expected only second reservation after rollback: ok=%v err=%v", ok, err)
+				}
+				return
+			}
+
+			if !errors.Is(err2, stock.ErrUnavailable) {
+				t.Fatalf("losing reserve returned %v, want ErrUnavailable", err2)
+			}
+			var ok bool
+			if err := w.admin.QueryRow(ctx, `SELECT count(*) = 1 AND bool_and(reservation_id = $2 AND order_id = $3 AND quantity = 1)
+				FROM app.stock_reservation WHERE tenant_id = $1 AND sku = $4`,
+				tenant, res1.ID, req1.OrderID, tc.sku).Scan(&ok); err != nil || !ok {
+				t.Fatalf("expected only first reservation after commit: ok=%v err=%v", ok, err)
+			}
+
+			if _, err := w.admin.Exec(ctx, "REVOKE INSERT ON app.stock_reservation FROM inventory_app; REVOKE UPDATE (available) ON app.stock_item FROM inventory_app"); err != nil {
+				t.Fatal(err)
+			}
+			replayed, replayOutcome, err := store.Reserve(ctx, actor1, req1)
+			if _, restoreErr := w.admin.Exec(ctx, `GRANT INSERT (tenant_id, reservation_id, order_id, principal_id, request_key, sku, quantity) ON app.stock_reservation TO inventory_app;
+				GRANT UPDATE (available) ON app.stock_item TO inventory_app`); restoreErr != nil {
+				t.Fatal(restoreErr)
+			}
+			if err != nil || replayOutcome != idempotency.OutcomeReplayed || replayed.ID != res1.ID {
+				t.Fatalf("replay at available=0 failed: res=%+v outcome=%q err=%v", replayed, replayOutcome, err)
+			}
+
+			for _, mismatchReq := range []stock.ReserveRequest{
+				{OrderID: req1.OrderID, SKU: tc.sku, Quantity: 2, Key: req1.Key},
+				{OrderID: uuid.Must(uuid.NewV7()), SKU: tc.sku, Quantity: 1, Key: req1.Key},
+				{OrderID: req1.OrderID, SKU: "NONEXISTENT-SKU", Quantity: 1, Key: req1.Key},
+			} {
+				if _, _, err := store.Reserve(ctx, actor1, mismatchReq); !errors.Is(err, idempotency.ErrMismatch) {
+					t.Fatalf("mismatch replay %+v returned %v, want ErrMismatch", mismatchReq, err)
+				}
+			}
+
+			mu.Lock()
+			denied[res1.ID] = true
+			mu.Unlock()
+			changedReq := stock.ReserveRequest{OrderID: req1.OrderID, SKU: tc.sku, Quantity: 2, Key: req1.Key}
+			if _, _, err := store.Reserve(ctx, actor1, changedReq); !errors.Is(err, stock.ErrForbidden) {
+				t.Fatalf("revoked replay returned %v, want ErrForbidden before ErrMismatch", err)
+			}
+			mu.Lock()
+			delete(denied, res1.ID)
+			mu.Unlock()
+
+			missingReq := stock.ReserveRequest{OrderID: uuid.Must(uuid.NewV7()), SKU: "NONEXISTENT-SKU", Quantity: 1, Key: uuid.Must(uuid.NewV7())}
+			if _, _, err := store.Reserve(ctx, actor1, missingReq); !errors.Is(err, stock.ErrUnavailable) {
+				t.Fatalf("fresh missing SKU returned %v, want ErrUnavailable", err)
+			}
+			w.assertConservation(t, tenant, tc.sku, 1, 0)
+		})
+	}
+}
+
+func TestInventoryConfirmAndRelease(t *testing.T) {
+	w := newWarehouse(t)
+	ctx := t.Context()
+	tenant := uuid.Must(uuid.NewV7())
+	actor1 := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
+	actor2 := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
+
+	t.Run("confirm_blocks_late_release_and_second_keys", func(t *testing.T) {
+		sku := "CONFIRM-1"
+		w.seed(t, tenant, sku, 1)
+		store := stock.Store{DB: w.rrApp, Authorize: allowAuthorizer}
+		orderID := uuid.Must(uuid.NewV7())
+		res, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: orderID, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+		if err != nil {
+			t.Fatal(err)
+		}
+		confirmKey := uuid.Must(uuid.NewV7())
+		dec, err := store.Confirm(ctx, actor1, stock.DecisionRequest{
+			ReservationID: res.ID, OrderID: orderID, Key: confirmKey,
+			Reason: stock.ReasonPaymentSettled, EvidenceRef: "pay-1",
+		})
+		if err != nil || dec.Outcome != stock.OutcomeConfirmed || dec.Replayed {
+			t.Fatalf("Confirm failed: dec=%+v err=%v", dec, err)
+		}
+		replay, err := store.Confirm(ctx, actor1, stock.DecisionRequest{
+			ReservationID: res.ID, OrderID: orderID, Key: confirmKey,
+			Reason: stock.ReasonPaymentSettled, EvidenceRef: "pay-1",
+		})
+		if err != nil || !replay.Replayed || !replay.DecidedAt.Equal(dec.DecidedAt) {
+			t.Fatalf("Confirm replay failed: dec=%+v err=%v", replay, err)
+		}
+		for _, tc := range []struct {
+			actor    stock.Actor
+			evidence string
+		}{
+			{actor2, "pay-1"},
+			{actor1, "pay-1"},
+			{actor2, "pay-other"},
+		} {
+			if _, err := store.Confirm(ctx, tc.actor, stock.DecisionRequest{
+				ReservationID: res.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+				Reason: stock.ReasonPaymentSettled, EvidenceRef: tc.evidence,
+			}); !errors.Is(err, stock.ErrAlreadyConfirmed) {
+				t.Fatalf("Confirm second key (%+v) = %v, want ErrAlreadyConfirmed", tc, err)
+			}
+		}
+		if _, err := store.Confirm(ctx, actor1, stock.DecisionRequest{
+			ReservationID: res.ID, OrderID: orderID, Key: confirmKey,
+			Reason: stock.ReasonPaymentSettled, EvidenceRef: "pay-other",
+		}); !errors.Is(err, idempotency.ErrMismatch) {
+			t.Fatalf("Confirm same key different evidence = %v, want ErrMismatch", err)
+		}
+		if _, err := store.Release(ctx, actor1, stock.DecisionRequest{
+			ReservationID: res.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-1",
+		}); !errors.Is(err, stock.ErrAlreadyConfirmed) {
+			t.Fatalf("late Release after Confirm = %v, want ErrAlreadyConfirmed", err)
+		}
+		got, err := store.Get(ctx, actor2, res.ID)
+		if err != nil || got.State != stock.StateConfirmed || got.Reason != stock.ReasonPaymentSettled || got.EvidenceRef != "pay-1" || got.DecidedAt == nil {
+			t.Fatalf("Get confirmed reservation = (res=%+v, err=%v)", got, err)
+		}
+		w.assertConservation(t, tenant, sku, 1, 0)
+	})
+
+	t.Run("concurrent_confirm_vs_release", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			sku          string
+			holderAction stock.Outcome
+			rollback     bool
+		}{
+			{"confirm_commits", "RACE-C-COMMIT", stock.OutcomeConfirmed, false},
+			{"confirm_rollbacks", "RACE-C-ROLLBACK", stock.OutcomeConfirmed, true},
+			{"release_commits", "RACE-R-COMMIT", stock.OutcomeReleased, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				w.seed(t, tenant, tc.sku, 1)
+				store := stock.Store{DB: w.rrApp, Authorize: allowAuthorizer}
+				orderID := uuid.Must(uuid.NewV7())
+				res, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: orderID, SKU: tc.sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+				if err != nil {
+					t.Fatal(err)
+				}
+				holder, err := w.rrApp.Acquire(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer holder.Release()
+				tx, err := holder.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = postgres.Rollback(ctx, tx) }()
+
+				if tc.holderAction == stock.OutcomeConfirmed {
+					if _, changed, err := stock.ConfirmTx(ctx, tx, actor1, stock.DecisionRequest{
+						ReservationID: res.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+						Reason: stock.ReasonPaymentSettled, EvidenceRef: "pay-race",
+					}, allowAuthorizer); err != nil || !changed {
+						t.Fatalf("ConfirmTx failed: changed=%v err=%v", changed, err)
+					}
+				} else {
+					if _, changed, err := stock.ReleaseTx(ctx, tx, actor1, stock.DecisionRequest{
+						ReservationID: res.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+						Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-race",
+					}, allowAuthorizer); err != nil || !changed {
+						t.Fatalf("ReleaseTx failed: changed=%v err=%v", changed, err)
+					}
+				}
+
+				done := make(chan struct{})
+				var contenderErr error
+				go func() {
+					defer close(done)
+					if tc.holderAction == stock.OutcomeConfirmed {
+						_, contenderErr = store.Release(ctx, actor2, stock.DecisionRequest{
+							ReservationID: res.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+							Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-race",
+						})
+					} else {
+						_, contenderErr = store.Confirm(ctx, actor2, stock.DecisionRequest{
+							ReservationID: res.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+							Reason: stock.ReasonPaymentSettled, EvidenceRef: "pay-race",
+						})
+					}
+				}()
+				waitBlocked(t, w.admin, holder.Conn().PgConn().PID(), "inventory_app", done)
+				if tc.rollback {
+					if err := tx.Rollback(ctx); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := postgres.Commit(ctx, tx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				<-done
+
+				switch {
+				case tc.holderAction == stock.OutcomeConfirmed && !tc.rollback:
+					if !errors.Is(contenderErr, stock.ErrAlreadyConfirmed) {
+						t.Fatalf("contender err = %v, want ErrAlreadyConfirmed", contenderErr)
+					}
+					w.assertConservation(t, tenant, tc.sku, 1, 0)
+				case tc.holderAction == stock.OutcomeConfirmed && tc.rollback:
+					if contenderErr != nil {
+						t.Fatalf("release after confirm rollback failed: %v", contenderErr)
+					}
+					w.assertConservation(t, tenant, tc.sku, 1, 1)
+				default:
+					if !errors.Is(contenderErr, stock.ErrAlreadyReleased) {
+						t.Fatalf("contender err = %v, want ErrAlreadyReleased", contenderErr)
+					}
+					w.assertConservation(t, tenant, tc.sku, 1, 1)
+				}
+			})
+		}
+	})
+
+	t.Run("release_retry_after_new_capture_and_key_reuse", func(t *testing.T) {
+		sku := "RECAPTURE-1"
+		w.seed(t, tenant, sku, 1)
+		var mu sync.Mutex
+		denied := make(map[uuid.UUID]bool)
+		auth := func(_ context.Context, _ idempotency.RowQuerier, _ stock.Actor, _ stock.Action, target stock.Reservation) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if target.ID != uuid.Nil && denied[target.ID] {
+				return stock.ErrForbidden
+			}
+			return nil
+		}
+		store := stock.Store{DB: w.rrApp, Authorize: auth}
+
+		order1 := uuid.Must(uuid.NewV7())
+		h1, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: order1, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+		if err != nil {
+			t.Fatal(err)
+		}
+		relKey := uuid.Must(uuid.NewV7())
+		dec1, err := store.Release(ctx, actor1, stock.DecisionRequest{
+			ReservationID: h1.ID, OrderID: order1, Key: relKey,
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-1",
+		})
+		if err != nil || dec1.Outcome != stock.OutcomeReleased || dec1.Replayed {
+			t.Fatalf("Release(H1) failed: dec=%+v err=%v", dec1, err)
+		}
+		w.assertConservation(t, tenant, sku, 1, 1)
+
+		dec1Retry, err := store.Release(ctx, actor1, stock.DecisionRequest{
+			ReservationID: h1.ID, OrderID: order1, Key: relKey,
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-1",
+		})
+		if err != nil || !dec1Retry.Replayed {
+			t.Fatalf("immediate Release(H1) retry failed: dec=%+v err=%v", dec1Retry, err)
+		}
+		w.assertConservation(t, tenant, sku, 1, 1)
+
+		k2 := uuid.Must(uuid.NewV7())
+		if _, err := store.Release(ctx, actor1, stock.DecisionRequest{
+			ReservationID: h1.ID, OrderID: order1, Key: k2,
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-1",
+		}); !errors.Is(err, stock.ErrAlreadyReleased) {
+			t.Fatalf("Release(H1, K2) = %v, want ErrAlreadyReleased", err)
+		}
+		gotH1, err := store.Get(ctx, actor1, h1.ID)
+		if err != nil || gotH1.State != stock.StateReleased || gotH1.Reason != stock.ReasonPaymentDeclined || gotH1.EvidenceRef != "pay-decl-1" || gotH1.DecidedAt == nil {
+			t.Fatalf("Get(H1) after K2 = (res=%+v, err=%v)", gotH1, err)
+		}
+		w.assertConservation(t, tenant, sku, 1, 1)
+
+		order2 := uuid.Must(uuid.NewV7())
+		h2, _, err := store.Reserve(ctx, actor2, stock.ReserveRequest{OrderID: order2, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.assertConservation(t, tenant, sku, 1, 0)
+
+		late, err := store.Release(ctx, actor1, stock.DecisionRequest{
+			ReservationID: h1.ID, OrderID: order1, Key: relKey,
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-1",
+		})
+		if err != nil || !late.Replayed || late.ReservationID != h1.ID {
+			t.Fatalf("late Release(H1, K1) after H2 failed: dec=%+v err=%v", late, err)
+		}
+		if _, err := store.Release(ctx, actor2, stock.DecisionRequest{
+			ReservationID: h1.ID, OrderID: order1, Key: uuid.Must(uuid.NewV7()),
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-1",
+		}); !errors.Is(err, stock.ErrAlreadyReleased) {
+			t.Fatalf("late Release(H1, otherKey) after H2 = %v, want ErrAlreadyReleased", err)
+		}
+		w.assertConservation(t, tenant, sku, 1, 0)
+
+		if _, err := store.Release(ctx, actor1, stock.DecisionRequest{
+			ReservationID: h2.ID, OrderID: order2, Key: relKey,
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-1",
+		}); !errors.Is(err, idempotency.ErrMismatch) {
+			t.Fatalf("reusing relKey on H2 = %v, want ErrMismatch", err)
+		}
+
+		mu.Lock()
+		denied[h1.ID] = true
+		mu.Unlock()
+		if _, err := store.Release(ctx, actor1, stock.DecisionRequest{
+			ReservationID: h2.ID, OrderID: order2, Key: relKey,
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-1",
+		}); !errors.Is(err, stock.ErrForbidden) {
+			t.Fatalf("reusing relKey after revoking H1 = %v, want ErrForbidden before ErrMismatch", err)
+		}
+		mu.Lock()
+		delete(denied, h1.ID)
+		mu.Unlock()
+
+		gotH2, err := store.Get(ctx, actor2, h2.ID)
+		if err != nil || gotH2.State != stock.StateReserved {
+			t.Fatalf("H2 unexpectedly changed: res=%+v err=%v", gotH2, err)
+		}
+		w.assertConservation(t, tenant, sku, 1, 0)
+
+		dec2, err := store.Release(ctx, actor1, stock.DecisionRequest{
+			ReservationID: h2.ID, OrderID: order2, Key: k2,
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-2",
+		})
+		if err != nil || dec2.Replayed || dec2.ReservationID != h2.ID || dec2.Outcome != stock.OutcomeReleased {
+			t.Fatalf("Release(H2, K2) = (dec=%+v, err=%v), want fresh release on H2", dec2, err)
+		}
+		w.assertConservation(t, tenant, sku, 1, 1)
+
+		dec2Retry, err := store.Release(ctx, actor1, stock.DecisionRequest{
+			ReservationID: h2.ID, OrderID: order2, Key: k2,
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-2",
+		})
+		if err != nil || !dec2Retry.Replayed || dec2Retry.ReservationID != h2.ID {
+			t.Fatalf("Release(H2, K2) replay = (dec=%+v, err=%v)", dec2Retry, err)
+		}
+		if _, err := store.Release(ctx, actor1, stock.DecisionRequest{
+			ReservationID: h1.ID, OrderID: order1, Key: k2,
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-decl-1",
+		}); !errors.Is(err, idempotency.ErrMismatch) {
+			t.Fatalf("Release(H1, K2) after K2 bound to H2 = %v, want ErrMismatch", err)
+		}
+		gotH1After, err := store.Get(ctx, actor1, h1.ID)
+		if err != nil || gotH1After.State != stock.StateReleased || gotH1After.EvidenceRef != "pay-decl-1" {
+			t.Fatalf("H1 unexpectedly changed after H2 release: res=%+v err=%v", gotH1After, err)
+		}
+		gotH2After, err := store.Get(ctx, actor2, h2.ID)
+		if err != nil || gotH2After.State != stock.StateReleased || gotH2After.EvidenceRef != "pay-decl-2" {
+			t.Fatalf("H2 after release = (res=%+v, err=%v)", gotH2After, err)
+		}
+		w.assertConservation(t, tenant, sku, 1, 1)
+	})
+
+	t.Run("release_vs_reserve_epq", func(t *testing.T) {
+		sku := "EPQ-2"
+		w.seed(t, tenant, sku, 2)
+		store := stock.Store{DB: w.rrApp, Authorize: allowAuthorizer}
+		order1 := uuid.Must(uuid.NewV7())
+		h1, _, err := store.Reserve(ctx, actor1, stock.ReserveRequest{OrderID: order1, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7())})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		holder, err := w.rrApp.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer holder.Release()
+		tx, err := holder.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = postgres.Rollback(ctx, tx) }()
+		if _, changed, err := stock.ReserveTx(ctx, tx, actor2, stock.ReserveRequest{
+			OrderID: uuid.Must(uuid.NewV7()), SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7()),
+		}, allowAuthorizer); err != nil || !changed {
+			t.Fatalf("ReserveTx failed: changed=%v err=%v", changed, err)
+		}
+
+		done := make(chan struct{})
+		var relErr error
+		go func() {
+			defer close(done)
+			_, relErr = store.Release(ctx, actor1, stock.DecisionRequest{
+				ReservationID: h1.ID, OrderID: order1, Key: uuid.Must(uuid.NewV7()),
+				Reason: stock.ReasonCancelledBeforePayment, EvidenceRef: "cancel-epq",
+			})
+		}()
+		waitBlocked(t, w.admin, holder.Conn().PgConn().PID(), "inventory_app", done)
+		if err := postgres.Commit(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		if relErr != nil {
+			t.Fatalf("EPQ release failed: %v", relErr)
+		}
+		w.assertConservation(t, tenant, sku, 2, 1)
+	})
+
+	t.Run("after_hooks_rollback", func(t *testing.T) {
+		sku := "HOOKS-1"
+		w.seed(t, tenant, sku, 1)
+		boom := errors.New("downstream enqueue failed")
+		failReserve := stock.Store{
+			DB:        w.app,
+			Authorize: allowAuthorizer,
+			AfterReserve: func(context.Context, pgx.Tx, stock.Reservation) error {
+				return boom
+			},
+		}
+		if _, _, err := failReserve.Reserve(ctx, actor1, stock.ReserveRequest{
+			OrderID: uuid.Must(uuid.NewV7()), SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7()),
+		}); err == nil {
+			t.Fatal("expected error from failing AfterReserve")
+		}
+		w.assertConservation(t, tenant, sku, 1, 1)
+
+		okStore := stock.Store{DB: w.app, Authorize: allowAuthorizer}
+		orderID := uuid.Must(uuid.NewV7())
+		res, _, err := okStore.Reserve(ctx, actor1, stock.ReserveRequest{
+			OrderID: orderID, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7()),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		failDecision := stock.Store{
+			DB:        w.app,
+			Authorize: allowAuthorizer,
+			AfterDecision: func(context.Context, pgx.Tx, stock.Decision) error {
+				return boom
+			},
+		}
+		if _, err := failDecision.Release(ctx, actor1, stock.DecisionRequest{
+			ReservationID: res.ID, OrderID: orderID, Key: uuid.Must(uuid.NewV7()),
+			Reason: stock.ReasonPaymentDeclined, EvidenceRef: "pay-hook",
+		}); err == nil {
+			t.Fatal("expected error from failing AfterDecision")
+		}
+		w.assertConservation(t, tenant, sku, 1, 0)
+	})
+}
+
+func TestInventoryHTTPWorkflow(t *testing.T) {
+	w := newWarehouse(t)
+	tenant := uuid.Must(uuid.NewV7())
+	otherTenant := uuid.Must(uuid.NewV7())
+	buyer1 := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
+	buyer2 := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
+	outsider := stock.Actor{TenantID: otherTenant, PrincipalID: uuid.Must(uuid.NewV7())}
+	w.seed(t, tenant, "HTTP-1", 1)
+
+	store := stock.Store{DB: w.app, Authorize: allowAuthorizer}
+	server, err := rest.NewServer(rest.RestConf{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	actors := map[string]stock.Actor{"buyer1": buyer1, "buyer2": buyer2, "outsider": outsider}
+	handler.Register(server, store, 4096, func(r *http.Request) (stock.Actor, bool) {
+		a, ok := actors[r.Header.Get("X-Test-Actor")]
+		return a, ok
+	})
+	router, err := rest.NewServerless(server)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	call := func(method, path, who, key, body string) *httptest.ResponseRecorder {
+		var rdr *strings.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		} else {
+			rdr = strings.NewReader("")
+		}
+		req := httptest.NewRequestWithContext(t.Context(), method, path, rdr)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if who != "" {
+			req.Header.Set("X-Test-Actor", who)
+		}
+		if key != "" {
+			req.Header.Set("Idempotency-Key", `"`+key+`"`)
+		}
+		rec := httptest.NewRecorder()
+		router.Serve(rec, req)
+		if rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s %s missing Cache-Control: no-store", method, path)
+		}
+		return rec
+	}
+
+	order1 := uuid.Must(uuid.NewV7()).String()
+	key1 := uuid.Must(uuid.NewV7()).String()
+	resW := call(http.MethodPost, "/v1/reservations", "buyer1", key1, `{"orderId":"`+order1+`","sku":"HTTP-1","quantity":1}`)
+	if resW.Code != http.StatusCreated {
+		t.Fatalf("reserve = %d body=%s, want 201", resW.Code, resW.Body.String())
+	}
+	var created stock.Reservation
+	if err := json.Unmarshal(resW.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if resW.Header().Get("Location") != "/v1/reservations/"+created.ID.String() || created.State != stock.StateReserved {
+		t.Fatalf("unexpected reserve response: location=%q res=%+v", resW.Header().Get("Location"), created)
+	}
+
+	loserW := call(http.MethodPost, "/v1/reservations", "buyer2", uuid.Must(uuid.NewV7()).String(),
+		`{"orderId":"`+uuid.Must(uuid.NewV7()).String()+`","sku":"HTTP-1","quantity":1}`)
+	if loserW.Code != http.StatusConflict {
+		t.Fatalf("loser reserve = %d, want 409", loserW.Code)
+	}
+
+	if outsiderW := call(http.MethodGet, "/v1/reservations/"+created.ID.String(), "outsider", "", ""); outsiderW.Code != http.StatusNotFound {
+		t.Fatalf("outsider GET = %d, want 404", outsiderW.Code)
+	}
+
+	confirmKey := uuid.Must(uuid.NewV7()).String()
+	confirmW := call(http.MethodPost, "/v1/reservations/"+created.ID.String()+"/confirm", "buyer1", confirmKey,
+		`{"orderId":"`+order1+`","reason":"payment_settled","evidenceRef":"pay-http-1"}`)
+	if confirmW.Code != http.StatusOK {
+		t.Fatalf("confirm = %d body=%s, want 200", confirmW.Code, confirmW.Body.String())
+	}
+
+	replayConfirmW := call(http.MethodPost, "/v1/reservations/"+created.ID.String()+"/confirm", "buyer1", confirmKey,
+		`{"orderId":"`+order1+`","reason":"payment_settled","evidenceRef":"pay-http-1"}`)
+	if replayConfirmW.Code != http.StatusOK {
+		t.Fatalf("confirm original-key replay = %d body=%s, want 200", replayConfirmW.Code, replayConfirmW.Body.String())
+	}
+
+	secondKeyConfirmW := call(http.MethodPost, "/v1/reservations/"+created.ID.String()+"/confirm", "buyer1", uuid.Must(uuid.NewV7()).String(),
+		`{"orderId":"`+order1+`","reason":"payment_settled","evidenceRef":"pay-http-1"}`)
+	if secondKeyConfirmW.Code != http.StatusConflict {
+		t.Fatalf("confirm second key = %d body=%s, want 409", secondKeyConfirmW.Code, secondKeyConfirmW.Body.String())
+	}
+
+	getW := call(http.MethodGet, "/v1/reservations/"+created.ID.String(), "buyer1", "", "")
+	if getW.Code != http.StatusOK {
+		t.Fatalf("GET confirmed = %d, want 200", getW.Code)
+	}
+	var loaded stock.Reservation
+	if err := json.Unmarshal(getW.Body.Bytes(), &loaded); err != nil {
+		t.Fatal(err)
+	}
+	if loaded.State != stock.StateConfirmed || loaded.EvidenceRef != "pay-http-1" {
+		t.Fatalf("unexpected loaded reservation: %+v", loaded)
+	}
+
+	lateReleaseW := call(http.MethodPost, "/v1/reservations/"+created.ID.String()+"/release", "buyer1", uuid.Must(uuid.NewV7()).String(),
+		`{"orderId":"`+order1+`","reason":"payment_declined","evidenceRef":"pay-http-1"}`)
+	if lateReleaseW.Code != http.StatusConflict {
+		t.Fatalf("late release = %d, want 409", lateReleaseW.Code)
+	}
+	w.assertConservation(t, tenant, "HTTP-1", 1, 0)
+}

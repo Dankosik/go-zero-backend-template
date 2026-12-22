@@ -89,6 +89,16 @@ cp -R "$p/inbox"/{consume,redrive} "$product/$p/inbox/"
 cp -R "$p/outbox/relay" "$product/$p/outbox/"
 ```
 
+#### Add an optional display cache
+
+Copy the Valkey client, display cache mechanism and server config into a product that serves a public, explicitly delay-tolerant card alongside its authoritative PostgreSQL paths. See [display cache-aside](../../internal/platform/redis/display/README.md) and [Notes](../../examples/notes/internal/notes/display.go) for wiring, pool reservation (`Postgres.MaxConns >= 2` with `MaxInFlight < Postgres.MaxConns`) and post-commit invalidation. Leave `examples/notes/integration` and `tests/fixtures/` outside the product.
+
+```bash
+mkdir -p "$product/deploy"
+cp -R "$p/redis" "$product/$p/"
+cp deploy/valkey.conf "$product/deploy/"
+```
+
 #### Use the selected extension
 
 Keep the base and extension directories intact. Run the selected migrator from `examples/invitations`. It reads both migration directories in version order and checks both `verify.sql` files. Jobs and Events each supply version 00003. Choose one. For a fresh product, continue to [generation](#generate-the-http-bindings).
