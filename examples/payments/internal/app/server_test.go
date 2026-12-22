@@ -75,6 +75,14 @@ func TestMountedPaymentValidationGuards(t *testing.T) {
 			wantStatus: http.StatusBadRequest,
 		},
 		{
+			name:       "post_invalid_order_id",
+			method:     http.MethodPost,
+			target:     "/v1/payments",
+			body:       `{"reservation_id":"30000000-0000-4000-8000-0000000000cc","order_id":"not-a-uuid","amount_minor":1000,"currency":"USD","payment_token":"tok_synth_ok"}`,
+			headers:    map[string]string{"Content-Type": "application/json", "Idempotency-Key": `"40000000-0000-4000-8000-0000000000dd"`},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
 			name:       "get_invalid_uuid",
 			method:     http.MethodGet,
 			target:     "/v1/payments/not-a-uuid",

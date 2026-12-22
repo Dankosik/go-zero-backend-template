@@ -53,6 +53,7 @@ type Report struct {
 	PaymentID          string           `json:"payment_id"`
 	TenantID           string           `json:"tenant_id"`
 	ReservationID      string           `json:"reservation_id"`
+	OrderID            string           `json:"order_id,omitzero"`
 	AmountMinor        int64            `json:"amount_minor"`
 	Currency           string           `json:"currency"`
 	PayBy              time.Time        `json:"pay_by"`
@@ -111,6 +112,7 @@ type paymentRow struct {
 	tenantID          string
 	principalID       string
 	reservationID     string
+	orderID           *string
 	amountMinor       int64
 	currency          string
 	payBy             time.Time
@@ -486,15 +488,7 @@ func applyRequeueInquiry(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []jo
 			return ErrIneligible
 		}
 	} else if h.Provider != nil && p.dedupeScope != nil && *p.dedupeScope != "" {
-		caps := h.Provider.Capabilities()
-		scope := caps.DedupeScope
-		if scope == "" {
-			scope = caps.ProviderName
-		}
-		if scope == "" {
-			scope = "provider"
-		}
-		if *p.dedupeScope != scope {
+		if *p.dedupeScope != payworker.EffectiveScope(h.Provider.Capabilities()) {
 			return ErrIneligible
 		}
 	}
@@ -582,10 +576,16 @@ func applyConfirmSucceeded(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []
 		return VerificationNone, mapWriteError(err)
 	}
 	if h.OnSettledTx != nil {
+		orderID := ""
+		if p.orderID != nil {
+			orderID = *p.orderID
+		}
 		if err := h.OnSettledTx(ctx, tx, payworker.Outcome{
 			EventID:          eventID.String(),
+			TenantID:         p.tenantID,
 			PaymentID:        p.paymentID,
 			ReservationID:    p.reservationID,
+			OrderID:          orderID,
 			Status:           provider.StatusSucceeded,
 			ProviderName:     a.ProviderName,
 			ProviderChargeID: a.ProviderChargeID,
@@ -663,10 +663,16 @@ func applyConfirmDeclined(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []j
 		return VerificationNone, mapWriteError(err)
 	}
 	if h.OnSettledTx != nil {
+		orderID := ""
+		if p.orderID != nil {
+			orderID = *p.orderID
+		}
 		if err := h.OnSettledTx(ctx, tx, payworker.Outcome{
 			EventID:          eventID.String(),
+			TenantID:         p.tenantID,
 			PaymentID:        p.paymentID,
 			ReservationID:    p.reservationID,
+			OrderID:          orderID,
 			Status:           provider.StatusDeclined,
 			ProviderName:     resolvedProvName,
 			ProviderChargeID: resolvedProvCharge,
@@ -757,7 +763,7 @@ func cancelOpenJobs(ctx context.Context, tx pgx.Tx, jobs []jobRow) error {
 }
 
 func loadPayment(ctx context.Context, tx pgx.Tx, paymentID string, forUpdate bool) (paymentRow, error) {
-	query := `SELECT tenant_id::text, principal_id::text, reservation_id::text, amount_minor, currency,
+	query := `SELECT tenant_id::text, principal_id::text, reservation_id::text, order_id::text, amount_minor, currency,
 		pay_by, status, dedupe_scope, active_attempt_id::text, dispatch_count, inquiry_count,
 		first_dispatched_at, last_dispatched_at, last_inquired_at, uncertain_since, not_found_since,
 		provider_name, provider_charge_id, decline_code, evidence_source, outcome_event_id::text,
@@ -770,7 +776,7 @@ func loadPayment(ctx context.Context, tx pgx.Tx, paymentID string, forUpdate boo
 	var p paymentRow
 	p.paymentID = paymentID
 	err := tx.QueryRow(ctx, query, paymentID).Scan(
-		&p.tenantID, &p.principalID, &p.reservationID, &p.amountMinor, &p.currency,
+		&p.tenantID, &p.principalID, &p.reservationID, &p.orderID, &p.amountMinor, &p.currency,
 		&p.payBy, &p.status, &p.dedupeScope, &p.activeAttemptID, &p.dispatchCount, &p.inquiryCount,
 		&p.firstDispatchedAt, &p.lastDispatchedAt, &p.lastInquiredAt, &p.uncertainSince, &p.notFoundSince,
 		&p.providerName, &p.providerChargeID, &p.declineCode, &p.evidenceSource, &p.outcomeEventID,
@@ -978,6 +984,9 @@ func buildReport(p paymentRow, primary *jobRow, jobCount int, prior priorSummary
 		OperatorRequeues:  prior.operatorRequeues,
 		Closed:            p.status == "succeeded" || p.status == "declined",
 		Decisions:         prior.records,
+	}
+	if p.orderID != nil {
+		r.OrderID = *p.orderID
 	}
 	if p.dedupeScope != nil {
 		r.DedupeScope = *p.dedupeScope

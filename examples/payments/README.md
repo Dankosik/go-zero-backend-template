@@ -2,17 +2,33 @@
 
 [Delivery roadmap](../../docs/roadmap.md#p3-demonstrate-distributed-patterns) · [Saga choreography study](../../docs/patterns/research/saga-choreography.md#a-successful-charge-with-no-answer) · [Request idempotency study](../../docs/patterns/research/request-idempotency.md#when-the-payment-provider-has-already-acted) · [Durable local jobs](../../internal/platform/jobs/README.md) · [Request idempotency](../../internal/platform/idempotency/README.md)
 
-**Promise.** The API commits a durable payment intent (`app.payments`), an HTTP replay receipt (`app.request_receipt`) and one River job (`payment_settle_v1`) atomically before returning `202 Accepted` with `Location: /v1/payments/{payment_id}`. The API holds no payment provider credentials and never links the provider transport. Only the River worker contacts the payment provider, always outside PostgreSQL transactions (`Tx 1 → HTTPS → Tx 2`). After a lost reply, timeout or process crash, recovery runs read-only status inquiry (`GET /v1/charges?merchant_ref={payment_id}`) before any guarded idempotent `POST` replay. Absence (`not_found`), `processing`, provider outage and `needs_reconciliation` never release the reservation.
+**Promise (Variant A — one logical payment per reservation).** Within `(tenant_id, reservation_id)`, PostgreSQL enforces at most one logical payment for the entire lifetime of the reservation, including `declined` (`app.payments_reservation_unique_idx` with no partial predicate). The API commits the payment intent (`app.payments`), an HTTP replay receipt (`app.request_receipt`) and one River job (`payment_settle_v1`) atomically before returning `202 Accepted` with `Location: /v1/payments/{payment_id}`. Retrying the original `Idempotency-Key` replays the preserved `202` receipt while `GET /v1/payments/{payment_id}` reports live status (`pending`, `processing`, `succeeded`, `declined`, `under_review`). Trying a different card after a definitive decline requires a **new reservation** (`R2`); submitting a new key for the old reservation returns `409 Conflict` (`payenqueue.ErrReservationPaymentExists`) with zero extra database or provider side effects.
+
+Only the River worker contacts the payment provider to charge, always outside PostgreSQL transactions (`Tx 1 → HTTPS → Tx 2`). After a lost reply, HTTP timeout or process crash, recovery runs read-only status inquiry (`GET /v1/charges?merchant_ref={payment_id}` or `GET /v1/charges/{id}`) before any guarded idempotent `POST` replay. If both `provider_charge_id` and reference lookup are unavailable, automatic execution stops in `needs_reconciliation` without issuing another `POST`. Absence (`not_found`), `processing`, provider outage, timeout and `needs_reconciliation` never authorize releasing the reservation.
 
 ## What to copy, what to replace and what stays test-only
 
 | Layer | Path | Product responsibility |
 | --- | --- | --- |
-| Copy unchanged | `internal/platform/{postgres,idempotency,jobs,runtime,web,telemetry,recovery}` (plus `outbox`, `inbox`, `event` for microservices) | Shared pools, commit classification, `202` replay, River worker and `ReasonError` sanitization, allowlist logging and strict recovery config loading |
-| Copy and adapt | `enqueue/`, `provider/`, `worker/`, `recover/`, `migrations/00001_river.sql`, `verify.sql`, `cmd/{api,migrate,worker,payment-recover}` | Portable state machine, `active_attempt_id` fencing, `dedupe_scope` and `request_sha256` checks, `ErrCommitUnknown` readback and audited operator recovery |
+| Copy unchanged | `internal/platform/{endpoint,idempotency,jobs,postgres,recovery,runtime,telemetry,web}` (plus `outbox`, `inbox`, `event` for microservices) | Endpoint/TLS guards, shared pools, `postgres.Write` and commit classification, `202` replay, River worker and `ReasonError` sanitization, allowlist logging and strict recovery config loading |
+| Copy and adapt | `enqueue/`, `provider/`, `worker/`, `recover/`, `migrations/00001_river.sql`..`00005_payment_facts_tenant_idx.sql`, `verify.sql`, `cmd/{api,migrate,worker,payment-recover}` | Portable state machine, unconditional reservation uniqueness, `active_attempt_id` fencing, completed post-lag inquiry proof, `dedupe_scope` and `request_sha256` checks, `ErrCommitUnknown` readback and audited operator recovery |
 | Replace per provider | `httpprovider/` implementing [provider.Provider](provider/provider.go) | Translate real provider wire format, `Capabilities`, `Idempotency-Key` window, read-only reference lookup and error codes |
-| Own in the product | `internal/svc/`, `internal/app/`, `OnSettledTx` callback, auth middleware | Derive `Actor` from verified Bearer credentials (`internal/platform/identity/bearer`), validate reservation ownership/pricing, wire `OnSettledTx` to local reservation confirmation/release or [Outbox](../../internal/platform/outbox/README.md) |
-| Keep test-only | `../../tests/fixtures/paymenttest/`, `integration/payment_reconciliation_test.go` | Independent PostgreSQL-backed simulator, fault injection and negative duplicate-charge detection |
+| Own in the product | `internal/svc/`, `internal/app/`, `OnSettledTx` callback, auth middleware | Replace the static local `Actor` in `cmd/api/api.yaml` with verified Bearer identity (`internal/platform/identity/bearer`), authorize reservation ownership, derive authoritative `amount_minor`/`currency`/`order_id` server-side and wire `OnSettledTx` to local reservation confirmation/release or [Outbox](../../internal/platform/outbox/README.md) |
+| Keep test-only | `../../tests/fixtures/paymenttest/`, `integration/payment_reconciliation_test.go`, `integration/payment_adoption_test.go` | Independent PostgreSQL-backed simulator, fault injection, negative duplicate-charge detection, upgrade boundary tests and standalone module build verification |
+
+## Process privileges and boundaries
+
+* **`payments-api` (`payments_app`):** holds no payment provider credentials and never links `provider`, `httpprovider`, `worker`, `recover` or `goose`. Can `SELECT`/`INSERT` `app.request_receipt` and `app.payments` create columns only (no `SELECT` on `payment_token`, no `UPDATE` on `app.payments`). Unrelated lock timeouts (`55P03`) on `app.request_receipt` return `503 Service Unavailable` via shared `postgres.Classify` rather than `409`. Note that `cmd/api/api.yaml` pins a synthetic `TenantID`/`PrincipalID` for local testing only; production services must authenticate callers via Bearer tokens and verify reservation ownership and pricing from product-owned state.
+* **`payments-worker` (`payments_worker`):** holds the provider charge/inquiry API key, reads `app.payments`, updates only mutable workflow columns (cannot alter `payment_id`, `tenant_id`, `principal_id`, `reservation_id`, `order_id`, `amount_minor`, `currency`, `pay_by`, `created_at`), inserts terminal facts into `app.payment_facts` and runs River jobs.
+* **`payment-recover` (`payments_worker` + read-only `OperatorProvider` key):** runs as an explicit audited one-shot CLI (`internal/platform/recovery.Load`, never linking `go-zero/core/proc`). Queries `app.payments`, `app.river_job` and `app.payment_recovery`, records immutable decisions in `app.payment_recovery`, executes read-only `GET /v1/charges/{id}` against the provider when `require_provider_check: true` (using a restricted read-only key that cannot `POST /v1/charges`), and atomically updates `app.payments`, `app.river_job` and `app.payment_facts`. Action `requeue_inquiry` only authorizes a single read-only inquiry attempt (`max_attempts = attempt + 1`) and never authorizes a `POST` charge, even if the worker runs with `DisableLookupByRef=true`.
+* **`payments-migrate` (`payments_migrator`):** runs River and Goose migrations separately from serving binaries.
+
+## Schema history and Variant A upgrade boundary
+
+* `00001_river.sql` is preserved unchanged.
+* `00002_payment_reservation_unique.sql` creates `app.payments_reservation_unique_idx` (`UNIQUE (tenant_id, reservation_id)` without a partial predicate) concurrently (`NO TRANSACTION`), leaving historical rows and facts intact. After verifying the release, operators may separately drop the superseded partial index `app.payments_active_reservation_idx`.
+* **Automatic upgrade boundary:** `00002_payment_reservation_unique.sql` succeeds automatically only when existing data has at most one payment per `(tenant_id, reservation_id)`. If an already-populated database contains multiple payments for the same `(tenant_id, reservation_id)` (for example, an older declined payment plus a retry on the same reservation), PostgreSQL fails index creation (`23505`) without deleting payments or rewriting `app.payment_facts`, and [verify.sql](verify.sql) returns `false` because it checks `indisunique`, `indisvalid`, `indisready`, `indpred IS NULL` and exact ordered columns `(tenant_id, reservation_id)` on `app.payments`. Operators must reconcile incompatible legacy rows explicitly before re-running.
+* `00003_payment_correlation.sql`, `00004_validate_correlation.sql` and `00005_payment_facts_tenant_idx.sql` add optional `order_id` on `app.payments` and `(tenant_id, order_id)` on `app.payment_facts`, enforcing non-null `tenant_id` on all new facts via a `NOT VALID` constraint without modifying historical facts.
 
 ## Monolith and microservices wiring
 
@@ -21,19 +37,23 @@
 
 ## Fact handoff for reservations and sagas
 
-* **`succeeded` (`PaymentSecured`):** emitted only after provider-verified `succeeded` (direct `POST`, read-only `GET`, or audited `confirm_succeeded`). Authorizes confirming `reservation_id`.
-* **`declined` (`PaymentDeclined`):** emitted only after provider-verified terminal `declined`, confirmed pre-send rejection (`uncertain_since IS NULL`), or audited `confirm_declined`. Authorizes releasing `reservation_id`.
-* **Open states (`pending`, `retryable`, `dispatching`, `reconciling`, `uncertain`, `processing`, `needs_reconciliation`):** no terminal fact is emitted. Keep `reservation_id` withheld.
+Every emitted [payworker.Outcome](worker/worker.go) and new `app.payment_facts` row carries `(event_id, tenant_id, reservation_id, order_id, payment_id, outcome, evidence_source, decided_at)` so Inventory or Saga consumers correlate `tenant_id`, `reservation_id` and `order_id` directly from the fact without reading foreign tables:
+
+* **`succeeded` (`PaymentSecured`):** emitted only after provider-verified `succeeded` (direct `POST`, read-only `GET` or audited `confirm_succeeded`). Authorizes confirming `(tenant_id, reservation_id)`.
+* **`declined` (`PaymentDeclined`):** emitted only after provider-verified terminal `declined`, confirmed pre-send rejection (`uncertain_since IS NULL`) or audited `confirm_declined`. Because Variant A forbids any second payment on `(tenant_id, reservation_id)`, a `declined` fact permanently closes payment eligibility for that reservation and authorizes releasing `(tenant_id, reservation_id)`. A delayed `declined` fact for `R1` carries `reservation_id = R1` and cannot match a replacement reservation `R2` even when both belong to the same `order_id`.
+* **Open states (`pending`, `retryable`, `dispatching`, `reconciling`, `uncertain`, `processing`, `needs_reconciliation`):** no terminal fact is emitted. Keep `(tenant_id, reservation_id)` withheld.
+
+Payments tests verify emitted facts, database invariants and simulator ledger counts; actual Inventory stock reservation and release balances are verified in Inventory / P3.5.
 
 ## Diagnostics without sensitive data
 
-`app.river_job.args` stores only `{"payment_id":"<uuid>"}`. Raw `Idempotency-Key`, provider keys and payment tokens never appear in logs, `app.river_job.errors` or `payment-recover` JSON reports; `payment_token` is cleared to `NULL` by database `CHECK` constraints upon finalization (`succeeded` or `declined`).
+`app.river_job.args` stores only `{"payment_id":"<uuid>"}`. Raw `Idempotency-Key`, provider keys and payment tokens never appear in logs, `app.request_receipt`, `app.river_job.errors` or `payment-recover` JSON reports; `payment_token` is cleared to `NULL` by database `CHECK` constraints upon finalization (`succeeded` or `declined`).
 
 Inspect unresolved payments safely:
 
 ```sql
-SELECT p.payment_id, p.reservation_id, p.status, p.dedupe_scope,
-       p.dispatch_count, p.inquiry_count, p.uncertain_since,
+SELECT p.payment_id, p.tenant_id, p.reservation_id, p.order_id, p.status,
+       p.dedupe_scope, p.dispatch_count, p.inquiry_count, p.uncertain_since,
        p.last_dispatched_at, p.last_inquired_at, p.pay_by,
        p.provider_name, p.provider_charge_id, p.last_error_code,
        p.river_job_id, j.state AS job_state, j.attempt AS job_attempt,
@@ -66,5 +86,5 @@ From the repository root:
 
 ```sh
 go test -race -count=1 ./examples/payments/...
-go test -race -count=1 -tags=integration ./examples/payments/integration
+python3 -IB dev/check_no_skip.py -- go test -race -count=1 -tags=integration ./examples/payments/integration
 ```

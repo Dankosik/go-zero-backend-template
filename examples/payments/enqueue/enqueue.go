@@ -21,10 +21,10 @@ const (
 
 	AccessSQL = enqueue.InsertAccess + `
 	AND (SELECT bool_and(has_column_privilege('app.payments', col, 'INSERT'))
-		FROM unnest(ARRAY['payment_id','tenant_id','principal_id','reservation_id',
+		FROM unnest(ARRAY['payment_id','tenant_id','principal_id','reservation_id','order_id',
 			'amount_minor','currency','payment_token','pay_by']) AS col)
 	AND (SELECT bool_and(has_column_privilege('app.payments', col, 'SELECT'))
-		FROM unnest(ARRAY['payment_id','tenant_id','principal_id','reservation_id',
+		FROM unnest(ARRAY['payment_id','tenant_id','principal_id','reservation_id','order_id',
 			'amount_minor','currency','pay_by','status','decline_code','created_at','finalized_at']) AS col)`
 )
 
@@ -51,8 +51,8 @@ const (
 )
 
 var (
-	ErrInvalid             = errors.New("payment_spec_invalid")
-	ErrActivePaymentExists = errors.New("payment_active_for_reservation")
+	ErrInvalid                  = errors.New("payment_spec_invalid")
+	ErrReservationPaymentExists = errors.New("payment_exists_for_reservation")
 )
 
 type Args struct {
@@ -66,6 +66,7 @@ type Spec struct {
 	TenantID      string
 	PrincipalID   string
 	ReservationID string
+	OrderID       string
 	AmountMinor   int64
 	Currency      string
 	PaymentToken  string
@@ -77,6 +78,9 @@ func (s Spec) Validate() error {
 		return ErrInvalid
 	}
 	if !validUUID(s.TenantID) || !validUUID(s.PrincipalID) || !validUUID(s.ReservationID) {
+		return ErrInvalid
+	}
+	if s.OrderID != "" && !validUUID(s.OrderID) {
 		return ErrInvalid
 	}
 	if s.AmountMinor <= 0 || !validCurrency(s.Currency) {
@@ -106,19 +110,24 @@ func StartTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec 
 		}
 		paymentID = id.String()
 	}
-	var tokenArg *string
+	var tokenArg, orderArg *string
 	if spec.PaymentToken != "" {
 		t := spec.PaymentToken
 		tokenArg = &t
 	}
+	if spec.OrderID != "" {
+		o := spec.OrderID
+		orderArg = &o
+	}
 	_, err := tx.Exec(ctx, `INSERT INTO app.payments
-		(payment_id, tenant_id, principal_id, reservation_id, amount_minor, currency, payment_token, pay_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-		paymentID, spec.TenantID, spec.PrincipalID, spec.ReservationID,
+		(payment_id, tenant_id, principal_id, reservation_id, order_id, amount_minor, currency, payment_token, pay_by)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		paymentID, spec.TenantID, spec.PrincipalID, spec.ReservationID, orderArg,
 		spec.AmountMinor, spec.Currency, tokenArg, spec.PayBy.UTC())
 	if err != nil {
-		if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == "23505" && pg.ConstraintName == "payments_active_reservation_idx" {
-			return "", ErrActivePaymentExists
+		if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == "23505" &&
+			(pg.ConstraintName == "payments_reservation_unique_idx" || pg.ConstraintName == "payments_active_reservation_idx") {
+			return "", ErrReservationPaymentExists
 		}
 		return "", err
 	}

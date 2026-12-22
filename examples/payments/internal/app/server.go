@@ -176,8 +176,6 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		web.OutcomeUnknown(w)
 	case errors.Is(err, idempotency.ErrMismatch):
 		web.PayloadMismatch(w)
-	case errors.Is(err, svc.ErrInProgress):
-		web.InProgress(w)
 	case errors.Is(err, svc.ErrInvalid):
 		web.Problem(w, http.StatusBadRequest)
 	case errors.Is(err, svc.ErrForbidden):
@@ -203,8 +201,6 @@ func errorOutcome(err error) string {
 		return string(idempotency.OutcomeUnknown)
 	case errors.Is(err, idempotency.ErrMismatch):
 		return string(idempotency.OutcomeMismatch)
-	case errors.Is(err, svc.ErrInProgress):
-		return string(idempotency.OutcomeInProgress)
 	case errors.Is(err, svc.ErrForbidden):
 		return string(idempotency.OutcomeDenied)
 	case errors.Is(err, svc.ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):

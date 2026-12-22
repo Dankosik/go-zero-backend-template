@@ -52,6 +52,7 @@ type Payment struct {
 	TenantID      string
 	PrincipalID   string
 	ReservationID string
+	OrderID       string
 	AmountMinor   int64
 	Currency      string
 	PaymentToken  string
@@ -88,8 +89,10 @@ func RetryPrepare(err error) Prepared {
 
 type Outcome struct {
 	EventID          string
+	TenantID         string
 	PaymentID        string
 	ReservationID    string
+	OrderID          string
 	Status           provider.ChargeStatus
 	ProviderName     string
 	ProviderChargeID string
@@ -101,7 +104,11 @@ type Outcome struct {
 type OnSettledTx func(ctx context.Context, tx pgx.Tx, outcome Outcome) error
 
 func RecordFactTx(ctx context.Context, tx pgx.Tx, o Outcome) error {
-	var provName, provChargeID, declineCode *string
+	var orderID, provName, provChargeID, declineCode *string
+	if o.OrderID != "" {
+		v := o.OrderID
+		orderID = &v
+	}
 	if o.ProviderName != "" {
 		v := o.ProviderName
 		provName = &v
@@ -115,10 +122,10 @@ func RecordFactTx(ctx context.Context, tx pgx.Tx, o Outcome) error {
 		declineCode = &v
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO app.payment_facts
-		(event_id, payment_id, reservation_id, outcome, provider_name, provider_charge_id, decline_code, evidence_source, decided_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		(event_id, tenant_id, payment_id, reservation_id, order_id, outcome, provider_name, provider_charge_id, decline_code, evidence_source, decided_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		ON CONFLICT (payment_id) DO NOTHING`,
-		o.EventID, o.PaymentID, o.ReservationID, string(o.Status),
+		o.EventID, o.TenantID, o.PaymentID, o.ReservationID, orderID, string(o.Status),
 		provName, provChargeID, declineCode, o.EvidenceSource, o.DecidedAt.UTC())
 	return err
 }
@@ -305,6 +312,7 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[payenqueue.Arg
 
 	var (
 		p                Payment
+		orderID          *string
 		token            *string
 		status           string
 		savedScope       *string
@@ -321,14 +329,14 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[payenqueue.Arg
 		dbNow            time.Time
 	)
 	p.ID = paymentID.String()
-	err = tx.QueryRow(ctx, `SELECT tenant_id::text, principal_id::text, reservation_id::text,
+	err = tx.QueryRow(ctx, `SELECT tenant_id::text, principal_id::text, reservation_id::text, order_id::text,
 			amount_minor, currency, payment_token, pay_by, status, dedupe_scope, request_sha256,
 			dispatch_count, inquiry_count, first_dispatched_at, last_dispatched_at, last_inquired_at,
 			uncertain_since, not_found_since, provider_charge_id, last_error_code, clock_timestamp()
 		FROM app.payments
 		WHERE payment_id = $1
 		FOR UPDATE`, paymentID).Scan(
-		&p.TenantID, &p.PrincipalID, &p.ReservationID,
+		&p.TenantID, &p.PrincipalID, &p.ReservationID, &orderID,
 		&p.AmountMinor, &p.Currency, &token, &p.PayBy, &status, &savedScope, &savedHash,
 		&dispatchCount, &inquiryCount, &firstDispatched, &lastDispatched, &lastInquired,
 		&uncertainSince, &notFoundSince, &providerChargeID, &lastErrorCode, &dbNow,
@@ -338,6 +346,9 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[payenqueue.Arg
 	}
 	if err != nil {
 		return claimResult{}, preSendError(ctx, err)
+	}
+	if orderID != nil {
+		p.OrderID = *orderID
 	}
 	if token != nil {
 		p.PaymentToken = *token
@@ -357,7 +368,7 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[payenqueue.Arg
 	hadUncertain, effectiveUncertain := uncertainState(status, firstDispatched, lastDispatched, uncertainSince, dbNow)
 
 	if providerChargeID != nil && *providerChargeID != "" {
-		if savedScope != nil && *savedScope != "" && *savedScope != effectiveScope(caps) {
+		if savedScope != nil && *savedScope != "" && *savedScope != EffectiveScope(caps) {
 			if err := markNeedsReconciliation(ctx, tx, paymentID, job.ID, effectiveUncertainOr(effectiveUncertain, dbNow), payenqueue.ErrReconciliationRequired); err != nil {
 				return claimResult{}, preSendError(ctx, err)
 			}
@@ -377,6 +388,7 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[payenqueue.Arg
 				inquiry_count = inquiry_count + 1,
 				last_inquired_at = clock_timestamp(),
 				uncertain_since = COALESCE(uncertain_since, $3::timestamptz),
+				last_error_code = NULL,
 				river_job_id = $4
 			WHERE payment_id = $1`, paymentID, attemptID, uncertainArg, job.ID); err != nil {
 			return claimResult{}, preSendError(ctx, err)
@@ -393,53 +405,35 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[payenqueue.Arg
 	}
 
 	if hadUncertain {
-		if savedScope == nil || *savedScope == "" || caps.DedupeScope == "" || *savedScope != caps.DedupeScope {
+		if savedScope == nil || *savedScope == "" || caps.DedupeScope == "" || *savedScope != caps.DedupeScope || !caps.LookupByReference {
 			if err := markNeedsReconciliation(ctx, tx, paymentID, job.ID, effectiveUncertain, payenqueue.ErrReconciliationRequired); err != nil {
 				return claimResult{}, preSendError(ctx, err)
 			}
 			return claimResult{}, river.JobCancel(payenqueue.ErrReconciliationRequired)
 		}
 
-		if caps.LookupByReference {
-			postLagConfirmed := notFoundSince != nil &&
-				dbNow.Sub(*notFoundSince) >= caps.LookupLagGrace &&
-				lastInquired != nil &&
-				lastInquired.Sub(*notFoundSince) >= caps.LookupLagGrace &&
-				lastErrorCode != nil &&
-				*lastErrorCode == payenqueue.ErrNotFound.Error()
-			if !postLagConfirmed {
-				return w.startInquiryTx(ctx, tx, job, paymentID, p, effectiveUncertain)
-			}
-			replayEligible := caps.IdempotencyWindow > 0 &&
-				dbNow.Sub(effectiveUncertain) < caps.IdempotencyWindow &&
-				dbNow.Before(p.PayBy) &&
-				dispatchCount < w.maxDispatchAttempts()
-			if !replayEligible {
-				if err := markNeedsReconciliation(ctx, tx, paymentID, job.ID, effectiveUncertain, payenqueue.ErrReconciliationRequired); err != nil {
-					return claimResult{}, preSendError(ctx, err)
-				}
-				return claimResult{}, river.JobCancel(payenqueue.ErrReconciliationRequired)
-			}
-			settleElapsed := lastDispatched == nil || dbNow.Sub(*lastDispatched) >= w.dispatchSettleWait()
-			if !settleElapsed {
-				if job.Attempt >= job.MaxAttempts {
-					if err := markNeedsReconciliation(ctx, tx, paymentID, job.ID, effectiveUncertain, payenqueue.ErrReconciliationRequired); err != nil {
-						return claimResult{}, preSendError(ctx, err)
-					}
-					return claimResult{}, river.JobCancel(payenqueue.ErrReconciliationRequired)
-				}
-				return claimResult{}, payenqueue.ErrInFlight
-			}
-			return w.startGuardedPostTx(ctx, tx, job, paymentID, p, savedHash, effectiveUncertain, caps)
+		postLagConfirmed := status == "uncertain" &&
+			notFoundSince != nil &&
+			dbNow.Sub(*notFoundSince) >= caps.LookupLagGrace &&
+			lastInquired != nil &&
+			lastInquired.Sub(*notFoundSince) >= caps.LookupLagGrace &&
+			lastErrorCode != nil &&
+			*lastErrorCode == payenqueue.ErrNotFound.Error()
+		if !postLagConfirmed {
+			return w.startInquiryTx(ctx, tx, job, paymentID, p, effectiveUncertain)
 		}
-
-		if caps.IdempotencyWindow <= 0 || !dbNow.Before(p.PayBy) || dbNow.Sub(effectiveUncertain) >= caps.IdempotencyWindow || dispatchCount >= w.maxDispatchAttempts() {
+		replayEligible := caps.IdempotencyWindow > 0 &&
+			dbNow.Sub(effectiveUncertain) < caps.IdempotencyWindow &&
+			dbNow.Before(p.PayBy) &&
+			dispatchCount < w.maxDispatchAttempts()
+		if !replayEligible {
 			if err := markNeedsReconciliation(ctx, tx, paymentID, job.ID, effectiveUncertain, payenqueue.ErrReconciliationRequired); err != nil {
 				return claimResult{}, preSendError(ctx, err)
 			}
 			return claimResult{}, river.JobCancel(payenqueue.ErrReconciliationRequired)
 		}
-		if lastDispatched != nil && dbNow.Sub(*lastDispatched) < w.dispatchSettleWait() {
+		settleElapsed := lastDispatched == nil || dbNow.Sub(*lastDispatched) >= w.dispatchSettleWait()
+		if !settleElapsed {
 			if job.Attempt >= job.MaxAttempts {
 				if err := markNeedsReconciliation(ctx, tx, paymentID, job.ID, effectiveUncertain, payenqueue.ErrReconciliationRequired); err != nil {
 					return claimResult{}, preSendError(ctx, err)
@@ -499,7 +493,7 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[payenqueue.Arg
 		return claimResult{mode: modeDone}, nil
 	}
 
-	scopeArg := effectiveScope(caps)
+	scopeArg := EffectiveScope(caps)
 	tag, err := tx.Exec(ctx, `WITH decision AS (SELECT clock_timestamp() AS now)
 		UPDATE app.payments p
 		SET status = 'dispatching',
@@ -540,6 +534,7 @@ func (w *Worker) startInquiryTx(ctx context.Context, tx pgx.Tx, job *river.Job[p
 			inquiry_count = inquiry_count + 1,
 			last_inquired_at = clock_timestamp(),
 			uncertain_since = COALESCE(uncertain_since, $3),
+			last_error_code = NULL,
 			river_job_id = $4
 		WHERE payment_id = $1`, paymentID, attemptID, effectiveUncertain, job.ID); err != nil {
 		return claimResult{}, preSendError(ctx, err)
@@ -602,6 +597,7 @@ func (w *Worker) startGuardedPostTx(ctx context.Context, tx pgx.Tx, job *river.J
 			last_dispatched_at = decision.now,
 			uncertain_since = COALESCE(p.uncertain_since, $3),
 			not_found_since = NULL,
+			last_error_code = NULL,
 			river_job_id = $4
 		FROM decision
 		WHERE p.payment_id = $1
@@ -745,7 +741,7 @@ func (w *Worker) finishCharge(ctx context.Context, job *river.Job[payenqueue.Arg
 		return code
 	default:
 		caps := w.Provider.Capabilities()
-		noRecoveryPath := !caps.LookupByReference && caps.IdempotencyWindow <= 0
+		noRecoveryPath := !caps.LookupByReference
 		if noRecoveryPath || job.Attempt >= job.MaxAttempts {
 			if err := markNeedsReconciliationActive(persistCtx, tx, paymentID, attemptID, code); err != nil {
 				return payenqueue.ErrUnconfirmed
@@ -801,15 +797,12 @@ func (w *Worker) finishInquiry(ctx context.Context, job *river.Job[payenqueue.Ar
 				}
 				return river.JobCancel(payenqueue.ErrReconciliationRequired)
 			}
-			_, err = tx.Exec(persistCtx, `WITH ts AS (SELECT clock_timestamp() AS now)
-				UPDATE app.payments
+			_, err = tx.Exec(persistCtx, `UPDATE app.payments
 				SET status = 'uncertain',
 					active_attempt_id = NULL,
-					uncertain_since = COALESCE(uncertain_since, last_dispatched_at, ts.now),
-					not_found_since = COALESCE(not_found_since, ts.now),
-					last_inquired_at = ts.now,
+					uncertain_since = COALESCE(uncertain_since, last_dispatched_at, clock_timestamp()),
+					not_found_since = COALESCE(not_found_since, last_inquired_at, clock_timestamp()),
 					last_error_code = $2
-				FROM ts
 				WHERE payment_id = $1 AND active_attempt_id = $3`,
 				paymentID, payenqueue.ErrNotFound.Error(), attemptID)
 			if err != nil {
@@ -931,8 +924,10 @@ func (w *Worker) finalizeSucceededTx(ctx context.Context, tx pgx.Tx, job *river.
 	if w.OnSettledTx != nil {
 		if err := w.OnSettledTx(ctx, tx, Outcome{
 			EventID:          eventID.String(),
+			TenantID:         p.TenantID,
 			PaymentID:        p.ID,
 			ReservationID:    p.ReservationID,
+			OrderID:          p.OrderID,
 			Status:           provider.StatusSucceeded,
 			ProviderName:     res.ProviderName,
 			ProviderChargeID: res.ProviderChargeID,
@@ -967,7 +962,11 @@ func (w *Worker) finalizeDeclinedTx(ctx context.Context, tx pgx.Tx, job *river.J
 	if provChargeID != "" {
 		provChargeArg = &provChargeID
 	}
-	var decidedAt time.Time
+	var (
+		resolvedProvName   string
+		resolvedProvCharge string
+		decidedAt          time.Time
+	)
 	err = tx.QueryRow(ctx, `UPDATE app.payments
 		SET status = 'declined',
 			payment_token = NULL,
@@ -981,19 +980,21 @@ func (w *Worker) finalizeDeclinedTx(ctx context.Context, tx pgx.Tx, job *river.J
 			last_error_code = NULL,
 			finalized_at = clock_timestamp()
 		WHERE payment_id = $1 AND active_attempt_id = $8
-		RETURNING finalized_at`,
-		paymentID, provNameArg, provChargeArg, replayed, declineCode, evidenceSource, eventID, attemptID).Scan(&decidedAt)
+		RETURNING COALESCE(provider_name, ''), COALESCE(provider_charge_id, ''), finalized_at`,
+		paymentID, provNameArg, provChargeArg, replayed, declineCode, evidenceSource, eventID, attemptID).Scan(&resolvedProvName, &resolvedProvCharge, &decidedAt)
 	if err != nil {
 		return payenqueue.ErrUnconfirmed
 	}
 	if w.OnSettledTx != nil {
 		if err := w.OnSettledTx(ctx, tx, Outcome{
 			EventID:          eventID.String(),
+			TenantID:         p.TenantID,
 			PaymentID:        p.ID,
 			ReservationID:    p.ReservationID,
+			OrderID:          p.OrderID,
 			Status:           provider.StatusDeclined,
-			ProviderName:     provName,
-			ProviderChargeID: provChargeID,
+			ProviderName:     resolvedProvName,
+			ProviderChargeID: resolvedProvCharge,
 			DeclineCode:      declineCode,
 			EvidenceSource:   evidenceSource,
 			DecidedAt:        decidedAt.UTC(),
@@ -1039,8 +1040,10 @@ func (w *Worker) declinePreSendAndComplete(ctx context.Context, tx pgx.Tx, job *
 	if w.OnSettledTx != nil {
 		if err := w.OnSettledTx(ctx, tx, Outcome{
 			EventID:        eventID.String(),
+			TenantID:       p.TenantID,
 			PaymentID:      p.ID,
 			ReservationID:  p.ReservationID,
+			OrderID:        p.OrderID,
 			Status:         provider.StatusDeclined,
 			DeclineCode:    declineCode,
 			EvidenceSource: EvidencePreSendRejected,
@@ -1064,7 +1067,7 @@ func (w *Worker) confirmFinalized(jobID int64, paymentID uuid.UUID, wantStatus s
 	return err == nil && ok
 }
 
-func effectiveScope(caps provider.Capabilities) string {
+func EffectiveScope(caps provider.Capabilities) string {
 	if caps.DedupeScope != "" {
 		return caps.DedupeScope
 	}

@@ -15,7 +15,6 @@ import (
 	"example.com/backend/internal/platform/runtime"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 )
@@ -36,7 +35,6 @@ var (
 	ErrInvalid               = errors.New("payment_invalid")
 	ErrNotFound              = errors.New("payment_not_found")
 	ErrConflict              = errors.New("payment_conflict")
-	ErrInProgress            = errors.New("payment_in_progress")
 	ErrDependencyTimeout     = errors.New("payment_dependency_timeout")
 	ErrDependencyUnavailable = errors.New("payment_dependency_unavailable")
 )
@@ -52,6 +50,7 @@ func (a Actor) valid() bool {
 
 type StartRequest struct {
 	ReservationID string `json:"reservation_id"`
+	OrderID       string `json:"order_id,omitzero"`
 	AmountMinor   int64  `json:"amount_minor"`
 	Currency      string `json:"currency"`
 	PaymentToken  string `json:"payment_token"`
@@ -61,12 +60,14 @@ type StartRequest struct {
 type AcceptedPayment struct {
 	PaymentID     string `json:"payment_id"`
 	ReservationID string `json:"reservation_id"`
+	OrderID       string `json:"order_id,omitzero"`
 	Status        string `json:"status"`
 }
 
 type PaymentView struct {
 	PaymentID     string     `json:"payment_id"`
 	ReservationID string     `json:"reservation_id"`
+	OrderID       string     `json:"order_id,omitzero"`
 	AmountMinor   int64      `json:"amount_minor"`
 	Currency      string     `json:"currency"`
 	Status        string     `json:"status"`
@@ -77,6 +78,7 @@ type PaymentView struct {
 
 type storedIntent struct {
 	ReservationID string `json:"reservation_id"`
+	OrderID       string `json:"order_id,omitzero"`
 	AmountMinor   int64  `json:"amount_minor"`
 	Currency      string `json:"currency"`
 }
@@ -168,6 +170,7 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 		accepted := AcceptedPayment{
 			PaymentID:     paymentUUID.String(),
 			ReservationID: req.ReservationID,
+			OrderID:       req.OrderID,
 			Status:        "pending",
 		}
 		candidate, err := marshalReceipt(req, accepted)
@@ -176,9 +179,6 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 		}
 		saved, inserted, err := idempotency.SaveTx(work, tx, scope, candidate)
 		if err != nil {
-			if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == "55P03" {
-				return startResult{}, false, ErrInProgress
-			}
 			return startResult{}, false, err
 		}
 		if !inserted {
@@ -198,13 +198,14 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 			TenantID:      actor.TenantID,
 			PrincipalID:   actor.PrincipalID,
 			ReservationID: req.ReservationID,
+			OrderID:       req.OrderID,
 			AmountMinor:   req.AmountMinor,
 			Currency:      req.Currency,
 			PaymentToken:  req.PaymentToken,
 			PayBy:         time.Now().UTC().Add(time.Duration(payBySec) * time.Second),
 		})
 		if err != nil {
-			if errors.Is(err, payenqueue.ErrActivePaymentExists) {
+			if errors.Is(err, payenqueue.ErrReservationPaymentExists) {
 				return startResult{}, false, ErrConflict
 			}
 			if errors.Is(err, payenqueue.ErrInvalid) {
@@ -229,23 +230,27 @@ func (s *Service) GetPayment(ctx context.Context, actor Actor, paymentID string)
 	}
 	var (
 		v           PaymentView
+		orderID     *string
 		dbStatus    string
 		declineCode *string
 	)
 	v.PaymentID = paymentID
 	start := time.Now()
-	err := s.Pool.QueryRow(ctx, `SELECT reservation_id::text, amount_minor, currency, status,
+	err := s.Pool.QueryRow(ctx, `SELECT reservation_id::text, order_id::text, amount_minor, currency, status,
 			decline_code, created_at, finalized_at
 		FROM app.payments
 		WHERE payment_id = $1 AND tenant_id = $2 AND principal_id = $3`,
 		paymentID, actor.TenantID, actor.PrincipalID).Scan(
-		&v.ReservationID, &v.AmountMinor, &v.Currency, &dbStatus,
+		&v.ReservationID, &orderID, &v.AmountMinor, &v.Currency, &dbStatus,
 		&declineCode, &v.CreatedAt, &v.FinalizedAt,
 	)
 	if err != nil {
 		return PaymentView{}, s.classifyAndObserve(ctx, "read", start, err)
 	}
 	s.observe(ctx, "read", time.Since(start), nil, "none")
+	if orderID != nil {
+		v.OrderID = *orderID
+	}
 	v.Status = publicStatus(dbStatus)
 	if declineCode != nil {
 		v.DeclineCode = *declineCode
@@ -277,6 +282,7 @@ func (s *Service) replay(ctx context.Context, db idempotency.RowQuerier, actor A
 			return false, idempotency.ErrUnresolved
 		}
 		return orig.ReservationID == req.ReservationID &&
+			orig.OrderID == req.OrderID &&
 			orig.AmountMinor == req.AmountMinor &&
 			orig.Currency == req.Currency, nil
 	})
@@ -289,6 +295,7 @@ func (s *Service) replay(ctx context.Context, db idempotency.RowQuerier, actor A
 func marshalReceipt(req StartRequest, accepted AcceptedPayment) (idempotency.Receipt, error) {
 	intent, err := jsonv2.Marshal(storedIntent{
 		ReservationID: req.ReservationID,
+		OrderID:       req.OrderID,
 		AmountMinor:   req.AmountMinor,
 		Currency:      req.Currency,
 	})
@@ -325,6 +332,9 @@ func publicStatus(dbStatus string) string {
 
 func validateStartRequest(req StartRequest) error {
 	if !validUUID(req.ReservationID) || req.AmountMinor <= 0 || len(req.Currency) != 3 {
+		return ErrInvalid
+	}
+	if req.OrderID != "" && !validUUID(req.OrderID) {
 		return ErrInvalid
 	}
 	for i := range 3 {
@@ -389,8 +399,6 @@ func classifyError(ctx context.Context, err error) (error, string) {
 		return nil, "none"
 	}
 	switch {
-	case errors.Is(err, ErrInProgress):
-		return ErrInProgress, "in_progress"
 	case errors.Is(err, ErrConflict):
 		return ErrConflict, "conflict"
 	case errors.Is(err, ErrInvalid):
@@ -431,8 +439,6 @@ func observeOutcome(err error) string {
 		return "outcome_unknown"
 	case errors.Is(err, idempotency.ErrMismatch):
 		return "mismatch"
-	case errors.Is(err, ErrInProgress):
-		return "in_progress"
 	case errors.Is(err, ErrConflict):
 		return "conflict"
 	case errors.Is(err, ErrForbidden):

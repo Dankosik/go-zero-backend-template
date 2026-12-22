@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 
 	payenqueue "example.com/backend/examples/payments/enqueue"
 	"example.com/backend/examples/payments/httpprovider"
+	payapp "example.com/backend/examples/payments/internal/app"
 	"example.com/backend/examples/payments/internal/svc"
 	"example.com/backend/examples/payments/provider"
 	payrecover "example.com/backend/examples/payments/recover"
@@ -28,12 +30,14 @@ import (
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/paymenttest"
 	"example.com/backend/tests/fixtures/pgtest"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
+	"github.com/zeromicro/go-zero/rest"
 )
 
 type commitTracer struct {
@@ -261,7 +265,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		check(t, payAdmin.QueryRow(ctx, `SELECT
 			count(*) FILTER (WHERE outcome = 'succeeded'),
 			count(*) FILTER (WHERE outcome = 'declined')
-			FROM app.payment_facts WHERE reservation_id = $1`, reservationID).Scan(&succ, &dec))
+			FROM app.payment_facts WHERE tenant_id = $1 AND reservation_id = $2`, tenantID, reservationID).Scan(&succ, &dec))
 		if succ != wantSucceeded || dec != wantDeclined {
 			t.Fatalf("facts for reservation %s: succeeded=%d declined=%d, want %d/%d",
 				reservationID, succ, dec, wantSucceeded, wantDeclined)
@@ -280,6 +284,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 
 	t.Run("lostReplyAfterCommitAndProcessRestart", func(t *testing.T) {
 		resID := uuid.NewString()
+		orderID := uuid.NewString()
 		idemKey := uuid.NewString()
 
 		apiAddr1 := freePort(t)
@@ -321,6 +326,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 
 		status, body, loc := postPayment(t, "http://"+apiAddr1, idemKey, map[string]any{
 			"reservation_id": resID,
+			"order_id":       orderID,
 			"amount_minor":   4200,
 			"currency":       "USD",
 			"payment_token":  "tok_synth_ok",
@@ -415,6 +421,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 
 		status2, body2, loc2 := postPayment(t, "http://"+apiAddr2, idemKey, map[string]any{
 			"reservation_id": resID,
+			"order_id":       orderID,
 			"amount_minor":   4200,
 			"currency":       "USD",
 			"payment_token":  "tok_synth_ok",
@@ -438,8 +445,8 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
-		if finalView.Status != "succeeded" {
-			t.Fatalf("payment did not reconcile to succeeded after restart; worker2 logs:\n%s", worker2Buf.String())
+		if finalView.Status != "succeeded" || finalView.OrderID != orderID {
+			t.Fatalf("payment did not reconcile to succeeded after restart: view=%+v\nworker2 logs:\n%s", finalView, worker2Buf.String())
 		}
 
 		charges, err := sim.ChargesForReference(ctx, accepted1.PaymentID)
@@ -469,6 +476,22 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		}
 		assertCounts(t, resID, 1, 1, 1)
 		assertFacts(t, resID, 1, 0)
+		var factOrderID string
+		check(t, payAdmin.QueryRow(ctx, `SELECT COALESCE(order_id::text, '') FROM app.payment_facts WHERE tenant_id=$1 AND reservation_id=$2`, tenantID, resID).Scan(&factOrderID))
+		if factOrderID != orderID {
+			t.Fatalf("payment_facts order_id=%q, want %q", factOrderID, orderID)
+		}
+
+		dupStatus, dupBody, _ := postPayment(t, "http://"+apiAddr2, uuid.NewString(), map[string]any{
+			"reservation_id": resID,
+			"order_id":       orderID,
+			"amount_minor":   4200,
+			"currency":       "USD",
+			"payment_token":  "tok_synth_ok",
+		})
+		if dupStatus != http.StatusConflict {
+			t.Fatalf("second key for settled reservation after restart status=%d body=%s, want 409", dupStatus, dupBody)
+		}
 
 		combinedLogs := api1Buf.String() + api2Buf.String() + worker1Buf.String() + worker2Buf.String()
 		for _, secret := range []string{sim.APIKey, sim.OperatorAPIKey, "tok_synth_ok", idemKey} {
@@ -479,9 +502,10 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 	})
 
 	t.Run("normalSuccessAndDefinitiveDeclineControls", func(t *testing.T) {
+		orderOK := uuid.NewString()
 		resOK := uuid.NewString()
 		accOK, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
-			ReservationID: resOK, AmountMinor: 1900, Currency: "USD", PaymentToken: "tok_synth_ok",
+			ReservationID: resOK, OrderID: orderOK, AmountMinor: 1900, Currency: "USD", PaymentToken: "tok_synth_ok",
 		})
 		check(t, err)
 		runWorkerUntil(t, ctx, payAdmin, workerPool, workerClient, 50*time.Millisecond,
@@ -489,9 +513,11 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		assertCounts(t, resOK, 1, 0, 1)
 		assertFacts(t, resOK, 1, 0)
 
+		orderRetry := uuid.NewString()
 		resDec := uuid.NewString()
-		accDec, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
-			ReservationID: resDec, AmountMinor: 2100, Currency: "USD", PaymentToken: "tok_synth_decline",
+		idemKeyDec := uuid.NewString()
+		accDec, _, err := paySvc.StartPayment(ctx, actor, idemKeyDec, svc.StartRequest{
+			ReservationID: resDec, OrderID: orderRetry, AmountMinor: 2100, Currency: "USD", PaymentToken: "tok_synth_decline",
 		})
 		check(t, err)
 		sim.QueueCharge(accDec.PaymentID, paymenttest.ChargeAction{
@@ -503,16 +529,112 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		assertCounts(t, resDec, 1, 1, 0)
 		assertFacts(t, resDec, 0, 1)
 
-		accRetryCard, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
-			ReservationID: resDec, AmountMinor: 2100, Currency: "USD", PaymentToken: "tok_synth_ok",
+		replayedDec, outcomeDec, err := paySvc.StartPayment(ctx, actor, idemKeyDec, svc.StartRequest{
+			ReservationID: resDec, OrderID: orderRetry, AmountMinor: 2100, Currency: "USD", PaymentToken: "tok_synth_decline",
 		})
 		check(t, err)
-		if accRetryCard.PaymentID == accDec.PaymentID {
-			t.Fatal("fresh payment after definitive decline reused old payment_id")
+		if outcomeDec != idempotency.OutcomeReplayed || replayedDec.PaymentID != accDec.PaymentID || replayedDec.Status != "pending" {
+			t.Fatalf("replay of original declined key got %+v outcome=%q", replayedDec, outcomeDec)
+		}
+		viewDec, err := paySvc.GetPayment(ctx, actor, accDec.PaymentID)
+		check(t, err)
+		if viewDec.Status != "declined" || viewDec.DeclineCode != "insufficient_funds" || viewDec.OrderID != orderRetry {
+			t.Fatalf("GET declined payment returned %+v", viewDec)
+		}
+
+		rejectedKey := uuid.NewString()
+		if _, _, err := paySvc.StartPayment(ctx, actor, rejectedKey, svc.StartRequest{
+			ReservationID: resDec, OrderID: orderRetry, AmountMinor: 2100, Currency: "USD", PaymentToken: "tok_synth_ok",
+		}); !errors.Is(err, svc.ErrConflict) {
+			t.Fatalf("new payment on declined reservation got %v, want svc.ErrConflict", err)
+		}
+		var decPayments, decReceipts, decJobs int
+		check(t, payAdmin.QueryRow(ctx, `SELECT
+			(SELECT count(*) FROM app.payments WHERE tenant_id=$1 AND reservation_id=$2),
+			(SELECT count(*) FROM app.request_receipt WHERE idempotency_key=$3),
+			(SELECT count(*) FROM app.river_job WHERE args @> jsonb_build_object('payment_id', $4::text))`,
+			tenantID, resDec, rejectedKey, accDec.PaymentID).Scan(&decPayments, &decReceipts, &decJobs))
+		if decPayments != 1 || decReceipts != 0 || decJobs != 1 {
+			t.Fatalf("rejected payment on declined reservation mutated state: payments=%d receipts=%d jobs=%d", decPayments, decReceipts, decJobs)
+		}
+		assertCounts(t, resDec, 1, 1, 0)
+		assertFacts(t, resDec, 0, 1)
+
+		resNew := uuid.NewString()
+		accNewRes, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
+			ReservationID: resNew, OrderID: orderRetry, AmountMinor: 2100, Currency: "USD", PaymentToken: "tok_synth_ok",
+		})
+		check(t, err)
+		if accNewRes.PaymentID == accDec.PaymentID {
+			t.Fatal("fresh payment on new reservation reused declined payment_id")
 		}
 		runWorkerUntil(t, ctx, payAdmin, workerPool, workerClient, 50*time.Millisecond,
-			`SELECT status='succeeded' FROM app.payments WHERE payment_id=$1`, accRetryCard.PaymentID)
-		assertCounts(t, resDec, 2, 1, 1)
+			`SELECT status='succeeded' FROM app.payments WHERE payment_id=$1`, accNewRes.PaymentID)
+		assertCounts(t, resNew, 1, 0, 1)
+		assertFacts(t, resNew, 1, 0)
+
+		var decFactRes, decFactOrder, decFactPay, okFactRes, okFactOrder, okFactPay string
+		check(t, payAdmin.QueryRow(ctx, `SELECT reservation_id::text, COALESCE(order_id::text, ''), payment_id::text
+			FROM app.payment_facts WHERE tenant_id=$1 AND reservation_id=$2 AND outcome='declined'`,
+			tenantID, resDec).Scan(&decFactRes, &decFactOrder, &decFactPay))
+		check(t, payAdmin.QueryRow(ctx, `SELECT reservation_id::text, COALESCE(order_id::text, ''), payment_id::text
+			FROM app.payment_facts WHERE tenant_id=$1 AND reservation_id=$2 AND outcome='succeeded'`,
+			tenantID, resNew).Scan(&okFactRes, &okFactOrder, &okFactPay))
+		if decFactRes != resDec || okFactRes != resNew || decFactOrder != orderRetry || okFactOrder != orderRetry || decFactPay == okFactPay {
+			t.Fatalf("fact correlation mismatch: declined=(%s,%s,%s) succeeded=(%s,%s,%s)",
+				decFactRes, decFactOrder, decFactPay, okFactRes, okFactOrder, okFactPay)
+		}
+
+		resRaceKeys := uuid.NewString()
+		keyA := uuid.NewString()
+		keyB := uuid.NewString()
+		startBarrier := make(chan struct{})
+		type raceRes struct {
+			acc svc.AcceptedPayment
+			out idempotency.Outcome
+			err error
+		}
+		results := make(chan raceRes, 2)
+		for _, k := range []string{keyA, keyB} {
+			go func(idem string) {
+				<-startBarrier
+				acc, out, runErr := paySvc.StartPayment(ctx, actor, idem, svc.StartRequest{
+					ReservationID: resRaceKeys, OrderID: orderRetry, AmountMinor: 2200, Currency: "USD", PaymentToken: "tok_synth_ok",
+				})
+				results <- raceRes{acc: acc, out: out, err: runErr}
+			}(k)
+		}
+		close(startBarrier)
+		var winners, conflicts int
+		var winnerID string
+		for range 2 {
+			r := <-results
+			switch {
+			case r.err == nil && r.out == idempotency.OutcomeCreated:
+				winners++
+				winnerID = r.acc.PaymentID
+			case errors.Is(r.err, svc.ErrConflict):
+				conflicts++
+			default:
+				t.Fatalf("unexpected concurrent reservation race result: %+v", r)
+			}
+		}
+		if winners != 1 || conflicts != 1 || winnerID == "" {
+			t.Fatalf("expected 1 winner and 1 conflict, got winners=%d conflicts=%d", winners, conflicts)
+		}
+		var racePayments, raceReceipts, raceJobs int
+		check(t, payAdmin.QueryRow(ctx, `SELECT
+			(SELECT count(*) FROM app.payments WHERE tenant_id=$1 AND reservation_id=$2),
+			(SELECT count(*) FROM app.request_receipt WHERE idempotency_key IN ($3, $4)),
+			(SELECT count(*) FROM app.river_job WHERE args @> jsonb_build_object('payment_id', $5::text))`,
+			tenantID, resRaceKeys, keyA, keyB, winnerID).Scan(&racePayments, &raceReceipts, &raceJobs))
+		if racePayments != 1 || raceReceipts != 1 || raceJobs != 1 {
+			t.Fatalf("concurrent race left extraneous state: payments=%d receipts=%d jobs=%d", racePayments, raceReceipts, raceJobs)
+		}
+		runWorkerUntil(t, ctx, payAdmin, workerPool, workerClient, 50*time.Millisecond,
+			`SELECT status='succeeded' FROM app.payments WHERE payment_id=$1`, winnerID)
+		assertCounts(t, resRaceKeys, 1, 0, 1)
+		assertFacts(t, resRaceKeys, 1, 0)
 	})
 
 	t.Run("temporaryUnknownProcessingLaggedLookupAndOperatorRecovery", func(t *testing.T) {
@@ -565,8 +687,9 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		assertFacts(t, resLag, 1, 0)
 
 		resEsc := uuid.NewString()
+		orderEsc := uuid.NewString()
 		accEsc, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
-			ReservationID: resEsc, AmountMinor: 5500, Currency: "USD", PaymentToken: "tok_synth_ok",
+			ReservationID: resEsc, OrderID: orderEsc, AmountMinor: 5500, Currency: "USD", PaymentToken: "tok_synth_ok",
 		})
 		check(t, err)
 		_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET max_attempts=2 WHERE args @> jsonb_build_object('payment_id', $1::text)`, accEsc.PaymentID)
@@ -668,10 +791,15 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		}
 		var rep payrecover.Report
 		check(t, json.Unmarshal(stdout, &rep))
-		if !rep.AlreadyApplied || rep.Status != "succeeded" || rep.ProviderChargeID != chargesEsc[0].ID || rep.UncertainSince == nil {
+		if !rep.AlreadyApplied || rep.Status != "succeeded" || rep.ProviderChargeID != chargesEsc[0].ID || rep.UncertainSince == nil || rep.OrderID != orderEsc {
 			t.Fatalf("unexpected idempotent recovery replay report: %+v", rep)
 		}
 		assertFacts(t, resEsc, 1, 0)
+		var escFactOrder string
+		check(t, payAdmin.QueryRow(ctx, `SELECT COALESCE(order_id::text, '') FROM app.payment_facts WHERE payment_id=$1`, accEsc.PaymentID).Scan(&escFactOrder))
+		if escFactOrder != orderEsc {
+			t.Fatalf("confirm_succeeded payment_facts order_id=%q, want %q", escFactOrder, orderEsc)
+		}
 	})
 
 	t.Run("guardedIdempotentReplayPayloadDriftAndOperatorActions", func(t *testing.T) {
@@ -785,8 +913,9 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		assertFacts(t, resReq, 1, 0)
 
 		resDecRec := uuid.NewString()
+		orderDecRec := uuid.NewString()
 		accDecRec, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
-			ReservationID: resDecRec, AmountMinor: 3250, Currency: "USD", PaymentToken: "tok_synth_decline",
+			ReservationID: resDecRec, OrderID: orderDecRec, AmountMinor: 3250, Currency: "USD", PaymentToken: "tok_synth_decline",
 		})
 		check(t, err)
 		_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET max_attempts=2 WHERE args @> jsonb_build_object('payment_id', $1::text)`, accDecRec.PaymentID)
@@ -811,17 +940,27 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			DeclineCode: "card_expired", RequireProviderCheck: true,
 		}, recHandler)
 		check(t, err)
-		if decRep.Status != "declined" || decRep.EvidenceSource != payworker.EvidenceOperatorVerified || !decRep.Closed {
+		if decRep.Status != "declined" || decRep.EvidenceSource != payworker.EvidenceOperatorVerified || !decRep.Closed || decRep.OrderID != orderDecRec {
 			t.Fatalf("unexpected confirm_declined report: %+v", decRep)
 		}
 		assertFacts(t, resDecRec, 0, 1)
+		var decRecFactOrder string
+		check(t, payAdmin.QueryRow(ctx, `SELECT COALESCE(order_id::text, '') FROM app.payment_facts WHERE payment_id=$1`, accDecRec.PaymentID).Scan(&decRecFactOrder))
+		if decRecFactOrder != orderDecRec {
+			t.Fatalf("confirm_declined payment_facts order_id=%q, want %q", decRecFactOrder, orderDecRec)
+		}
 		assertCounts(t, resDecRec, 1, 2, 0)
-		replacement, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
+		if _, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
 			ReservationID: resDecRec, AmountMinor: 3250, Currency: "USD", PaymentToken: "tok_synth_ok",
+		}); !errors.Is(err, svc.ErrConflict) {
+			t.Fatalf("new payment on operator-declined reservation got %v, want svc.ErrConflict", err)
+		}
+		replacement, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
+			ReservationID: uuid.NewString(), AmountMinor: 3250, Currency: "USD", PaymentToken: "tok_synth_ok",
 		})
 		check(t, err)
 		if replacement.PaymentID == accDecRec.PaymentID {
-			t.Fatal("new payment after operator confirm_declined reused declined payment_id")
+			t.Fatal("new payment on new reservation reused declined payment_id")
 		}
 	})
 
@@ -863,6 +1002,11 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			ReservationID: resRace, AmountMinor: 9999, Currency: "USD", PaymentToken: "tok_synth_ok",
 		}); !errors.Is(err, idempotency.ErrMismatch) {
 			t.Fatalf("same key with mutated amount got %v, want idempotency.ErrMismatch", err)
+		}
+		if _, _, err := paySvc.StartPayment(ctx, actor, idemKey, svc.StartRequest{
+			ReservationID: resRace, OrderID: uuid.NewString(), AmountMinor: 6100, Currency: "USD", PaymentToken: "tok_synth_ok",
+		}); !errors.Is(err, idempotency.ErrMismatch) {
+			t.Fatalf("same key with mutated order_id got %v, want idempotency.ErrMismatch", err)
 		}
 
 		if _, err := payrecover.Run(ctx, workerPool, payrecover.Approval{
@@ -1086,8 +1230,13 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		}
 		if _, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
 			ReservationID: resDeadEnd, AmountMinor: 1600, Currency: "USD", PaymentToken: "tok_synth_ok",
+		}); !errors.Is(err, svc.ErrConflict) {
+			t.Fatalf("second payment on pre-send declined reservation got %v, want svc.ErrConflict", err)
+		}
+		if _, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
+			ReservationID: uuid.NewString(), AmountMinor: 1600, Currency: "USD", PaymentToken: "tok_synth_ok",
 		}); err != nil {
-			t.Fatalf("replacement payment after pre-send dead-end recovery failed: %v", err)
+			t.Fatalf("payment on fresh reservation after pre-send dead-end recovery failed: %v", err)
 		}
 
 		resRetryPre := uuid.NewString()
@@ -1347,5 +1496,521 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			t.Fatalf("simulator masked expired idempotency key duplicate: %+v", second3)
 		}
 		assertCounts(t, resExpBug, 2, 0, 2)
+	})
+
+	t.Run("reviewDefectRegressions", func(t *testing.T) {
+		liveClient, err := httpprovider.New(sim.Config())
+		check(t, err)
+		caps := liveClient.Capabilities()
+
+		t.Run("interruptedPostLagInquiryMustRunGetNotPost", func(t *testing.T) {
+			resID := uuid.NewString()
+			acc, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
+				ReservationID: resID, AmountMinor: 4100, Currency: "USD", PaymentToken: "tok_synth_ok",
+			})
+			check(t, err)
+			sim.QueueCharge(acc.PaymentID, paymenttest.ChargeAction{
+				VisibleDelay:    time.Hour,
+				DropAfterCommit: true,
+			})
+			runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+				`SELECT status='uncertain' AND dispatch_count=1 FROM app.payments WHERE payment_id=$1`, acc.PaymentID)
+			_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args @> jsonb_build_object('payment_id', $1::text)`, acc.PaymentID)
+			check(t, err)
+			runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+				`SELECT status='uncertain' AND not_found_since IS NOT NULL AND inquiry_count=1 FROM app.payments WHERE payment_id=$1`, acc.PaymentID)
+
+			_, err = payAdmin.Exec(ctx, `UPDATE app.payments
+				SET not_found_since = now() - interval '1 minute',
+					last_inquired_at = now() - interval '1 minute',
+					last_dispatched_at = now() - interval '1 minute'
+				WHERE payment_id=$1`, acc.PaymentID)
+			check(t, err)
+			charges, err := sim.ChargesForReference(ctx, acc.PaymentID)
+			check(t, err)
+			check(t, sim.MakeVisible(ctx, charges[0].ID))
+
+			_, err = payAdmin.Exec(ctx, `UPDATE app.payments
+				SET status='reconciling', active_attempt_id=$2, inquiry_count=inquiry_count+1, last_inquired_at=now()
+				WHERE payment_id=$1`, acc.PaymentID, uuid.NewString())
+			check(t, err)
+			_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args @> jsonb_build_object('payment_id', $1::text)`, acc.PaymentID)
+			check(t, err)
+
+			runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+				`SELECT status='succeeded' FROM app.payments WHERE payment_id=$1`, acc.PaymentID)
+			var dispatchCount, inquiryCount int64
+			var evidence string
+			check(t, payAdmin.QueryRow(ctx, `SELECT dispatch_count, inquiry_count, evidence_source FROM app.payments WHERE payment_id=$1`, acc.PaymentID).
+				Scan(&dispatchCount, &inquiryCount, &evidence))
+			if dispatchCount != 1 || evidence != payworker.EvidenceProviderInquiry {
+				t.Fatalf("interrupted post-lag inquiry triggered POST: dispatch=%d inquiry=%d evidence=%q", dispatchCount, inquiryCount, evidence)
+			}
+			assertCounts(t, resID, 1, 2, 1)
+			assertFacts(t, resID, 1, 0)
+		})
+
+		t.Run("requeueInquiryNeverSendsPostWhenWorkerDisablesLookupByRef", func(t *testing.T) {
+			resID := uuid.NewString()
+			acc, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
+				ReservationID: resID, AmountMinor: 4200, Currency: "USD", PaymentToken: "tok_synth_ok",
+			})
+			check(t, err)
+			preparedOut, err := liveClient.PrepareCharge(provider.ChargeRequest{
+				PaymentID: acc.PaymentID, ReservationID: resID, AmountMinor: 4200, Currency: "USD", PaymentToken: "tok_synth_ok",
+			})
+			check(t, err)
+			_, err = payAdmin.Exec(ctx, `UPDATE app.payments
+				SET status='needs_reconciliation', dedupe_scope=$2, request_sha256=$3, dispatch_count=1,
+					first_dispatched_at=now() - interval '1 minute', last_dispatched_at=now() - interval '1 minute',
+					uncertain_since=now() - interval '1 minute', last_error_code='payment_reconciliation_required',
+					finalized_at=now() - interval '30 seconds'
+				WHERE payment_id=$1`, acc.PaymentID, caps.DedupeScope, preparedOut.RequestSHA256[:])
+			check(t, err)
+			_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET state='cancelled', attempt=2, max_attempts=10, finalized_at=now() WHERE args @> jsonb_build_object('payment_id', $1::text)`, acc.PaymentID)
+			check(t, err)
+
+			recRep, err := payrecover.Run(ctx, workerPool, payrecover.Approval{
+				ID: uuid.NewString(), PaymentID: acc.PaymentID, Action: payrecover.ActionRequeueInquiry,
+				Actor: "ops-pay", Reason: "check provider status only",
+				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 0,
+				ExpectedJobState: "cancelled", ExpectedJobAttempt: 2, Budget: 1,
+			}, payrecover.Handler{Provider: liveClient, DispatchSettleWait: 10 * time.Millisecond})
+			check(t, err)
+			if recRep.Status != "uncertain" || recRep.JobState != "available" || recRep.JobMaxAttempts != 3 {
+				t.Fatalf("unexpected requeue_inquiry report: %+v", recRep)
+			}
+
+			noLookupCfg := sim.Config()
+			noLookupCfg.DisableLookupByRef = true
+			noLookupCfg.DisableIdempotency = false
+			noLookupWorker, err := httpprovider.New(noLookupCfg)
+			check(t, err)
+
+			runWorkerUntil(t, ctx, payAdmin, workerPool, noLookupWorker, 50*time.Millisecond,
+				`SELECT p.status='needs_reconciliation' AND j.state='cancelled'
+					FROM app.payments p JOIN app.river_job j ON j.args @> jsonb_build_object('payment_id', p.payment_id::text)
+					WHERE p.payment_id=$1`, acc.PaymentID)
+			assertCounts(t, resID, 0, 0, 0)
+			assertFacts(t, resID, 0, 0)
+
+			resKnownID := uuid.NewString()
+			accKnown, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
+				ReservationID: resKnownID, AmountMinor: 4250, Currency: "USD", PaymentToken: "tok_synth_async",
+			})
+			check(t, err)
+			runWorkerUntil(t, ctx, payAdmin, workerPool, noLookupWorker, 50*time.Millisecond,
+				`SELECT status='processing' AND provider_charge_id IS NOT NULL FROM app.payments WHERE payment_id=$1`, accKnown.PaymentID)
+			knownCharges, err := sim.ChargesForReference(ctx, accKnown.PaymentID)
+			check(t, err)
+			check(t, sim.SettleCharge(ctx, knownCharges[0].ID, "succeeded", ""))
+			_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET state='cancelled', finalized_at=now() WHERE args @> jsonb_build_object('payment_id', $1::text)`, accKnown.PaymentID)
+			check(t, err)
+			knownRep, err := payrecover.Run(ctx, workerPool, payrecover.Approval{
+				ID: uuid.NewString(), PaymentID: accKnown.PaymentID, Action: payrecover.ActionRequeueInquiry,
+				Actor: "ops-pay", Reason: "poll known provider charge id",
+				ExpectedStatus: "processing", ExpectedDispatchCount: 1, ExpectedInquiryCount: 0,
+				ExpectedJobState: "cancelled", ExpectedJobAttempt: 1, Budget: 1,
+			}, payrecover.Handler{Provider: noLookupWorker, DispatchSettleWait: 10 * time.Millisecond})
+			check(t, err)
+			if knownRep.Status != "processing" || knownRep.JobState != "available" || knownRep.JobMaxAttempts != 2 {
+				t.Fatalf("unexpected known-id requeue_inquiry report: %+v", knownRep)
+			}
+			runWorkerUntil(t, ctx, payAdmin, workerPool, noLookupWorker, 50*time.Millisecond,
+				`SELECT status='succeeded' AND dispatch_count=1 AND inquiry_count=1 FROM app.payments WHERE payment_id=$1`, accKnown.PaymentID)
+			assertCounts(t, resKnownID, 1, 1, 1)
+			assertFacts(t, resKnownID, 1, 0)
+
+			resSingleInq := uuid.NewString()
+			accSingleInq, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
+				ReservationID: resSingleInq, AmountMinor: 4275, Currency: "USD", PaymentToken: "tok_synth_ok",
+			})
+			check(t, err)
+			outSingleInq, err := liveClient.PrepareCharge(provider.ChargeRequest{
+				PaymentID: accSingleInq.PaymentID, ReservationID: resSingleInq, AmountMinor: 4275, Currency: "USD", PaymentToken: "tok_synth_ok",
+			})
+			check(t, err)
+			_, err = payAdmin.Exec(ctx, `UPDATE app.payments
+				SET status='needs_reconciliation', dedupe_scope=$2, request_sha256=$3, dispatch_count=1, inquiry_count=2,
+					first_dispatched_at=now() - interval '1 minute', last_dispatched_at=now() - interval '1 minute',
+					uncertain_since=now() - interval '1 minute', not_found_since=now() - interval '1 minute',
+					last_inquired_at=now() - interval '30 seconds', last_error_code='payment_not_found',
+					finalized_at=now() - interval '20 seconds'
+				WHERE payment_id=$1`, accSingleInq.PaymentID, caps.DedupeScope, outSingleInq.RequestSHA256[:])
+			check(t, err)
+			_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET state='cancelled', attempt=2, max_attempts=10, finalized_at=now() WHERE args @> jsonb_build_object('payment_id', $1::text)`, accSingleInq.PaymentID)
+			check(t, err)
+			singleRep, err := payrecover.Run(ctx, workerPool, payrecover.Approval{
+				ID: uuid.NewString(), PaymentID: accSingleInq.PaymentID, Action: payrecover.ActionRequeueInquiry,
+				Actor: "ops-pay", Reason: "single inquiry check must never escalate to POST",
+				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 2,
+				ExpectedJobState: "cancelled", ExpectedJobAttempt: 2, Budget: 1,
+			}, payrecover.Handler{Provider: liveClient, DispatchSettleWait: 10 * time.Millisecond})
+			check(t, err)
+			if singleRep.Status != "uncertain" || singleRep.JobState != "available" || singleRep.JobMaxAttempts != 3 || singleRep.NotFoundSince != nil {
+				t.Fatalf("unexpected single-inquiry requeue report: %+v", singleRep)
+			}
+			runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+				`SELECT p.status='needs_reconciliation' AND p.dispatch_count=1 AND p.inquiry_count=3 AND j.state='cancelled'
+					FROM app.payments p JOIN app.river_job j ON j.args @> jsonb_build_object('payment_id', p.payment_id::text)
+					WHERE p.payment_id=$1`, accSingleInq.PaymentID)
+			assertCounts(t, resSingleInq, 0, 0, 0)
+			inqsSingle, err := sim.InquiriesForReference(ctx, accSingleInq.PaymentID)
+			check(t, err)
+			if inqsSingle != 1 {
+				t.Fatalf("expected exactly 1 provider status inquiry after requeue_inquiry, got %d", inqsSingle)
+			}
+			assertFacts(t, resSingleInq, 0, 0)
+		})
+
+		t.Run("unrelatedReceiptTableLockReturns503AndLeavesNoState", func(t *testing.T) {
+			srv, err := payapp.Mount(local.Config{
+				Profile:       "local",
+				ListenOn:      "127.0.0.1:18091",
+				TimeoutMillis: 2000,
+				MaxBytes:      4096,
+				MaxConcurrent: 16,
+			}, paySvc, actor)
+			check(t, err)
+			t.Cleanup(srv.Routes.Stop)
+			mounted, err := rest.NewServerless(srv.Routes)
+			check(t, err)
+
+			var beforeJobs int
+			check(t, payAdmin.QueryRow(ctx, `SELECT count(*) FROM app.river_job`).Scan(&beforeJobs))
+
+			locker, err := pgx.Connect(ctx, cluster.AdminDSN("payments"))
+			check(t, err)
+			defer locker.Close(t.Context())
+			lockTx, err := locker.Begin(ctx)
+			check(t, err)
+			defer func() { _ = lockTx.Rollback(t.Context()) }()
+			_, err = lockTx.Exec(ctx, `LOCK TABLE app.request_receipt IN EXCLUSIVE MODE`)
+			check(t, err)
+
+			resID := uuid.NewString()
+			idemKey := uuid.NewString()
+			payload, err := json.Marshal(map[string]any{
+				"reservation_id": resID,
+				"amount_minor":   4300,
+				"currency":       "USD",
+				"payment_token":  "tok_synth_ok",
+			})
+			check(t, err)
+			req := httptest.NewRequest(http.MethodPost, "/v1/payments", bytes.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Idempotency-Key", `"`+idemKey+`"`)
+			rec := httptest.NewRecorder()
+			mounted.Serve(rec, req)
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("unrelated receipt lock status=%d body=%s, want 503", rec.Code, rec.Body.String())
+			}
+
+			var receipts, payments, afterJobs, orphanJobs int
+			check(t, payAdmin.QueryRow(ctx, `SELECT
+				(SELECT count(*) FROM app.request_receipt WHERE idempotency_key=$1),
+				(SELECT count(*) FROM app.payments WHERE reservation_id=$2),
+				(SELECT count(*) FROM app.river_job),
+				(SELECT count(*) FROM app.river_job j
+					WHERE NOT EXISTS (SELECT 1 FROM app.payments p WHERE j.args @> jsonb_build_object('payment_id', p.payment_id::text)))`,
+				idemKey, resID).Scan(&receipts, &payments, &afterJobs, &orphanJobs))
+			if receipts != 0 || payments != 0 || afterJobs != beforeJobs || orphanJobs != 0 {
+				t.Fatalf("failed locked request left state: receipts=%d payments=%d beforeJobs=%d afterJobs=%d orphanJobs=%d",
+					receipts, payments, beforeJobs, afterJobs, orphanJobs)
+			}
+
+			check(t, lockTx.Rollback(ctx))
+
+			req2 := httptest.NewRequest(http.MethodPost, "/v1/payments", bytes.NewReader(payload))
+			req2.Header.Set("Content-Type", "application/json")
+			req2.Header.Set("Idempotency-Key", `"`+idemKey+`"`)
+			rec2 := httptest.NewRecorder()
+			mounted.Serve(rec2, req2)
+			if rec2.Code != http.StatusAccepted {
+				t.Fatalf("retry after lock release status=%d body=%s, want 202", rec2.Code, rec2.Body.String())
+			}
+		})
+
+		t.Run("realHTTPTimeoutAfterCommitAndExpiredPayByReconcilesSucceeded", func(t *testing.T) {
+			resID := uuid.NewString()
+			orderID := uuid.NewString()
+			acc, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
+				ReservationID: resID, OrderID: orderID, AmountMinor: 4900, Currency: "USD", PaymentToken: "tok_synth_ok",
+			})
+			check(t, err)
+
+			committed := make(chan struct{})
+			sim.QueueCharge(acc.PaymentID, paymenttest.ChargeAction{
+				Committed:        committed,
+				DelayAfterCommit: 5 * time.Second,
+			})
+
+			shortProv := sim.Config()
+			shortProv.RequestTimeoutMillis = 300
+			shortWorkerCfgPath := filepath.Join(t.TempDir(), "worker-short.yaml")
+			shortWorkerBytes, err := json.Marshal(map[string]any{
+				"Postgres":                 workerCfg,
+				"Provider":                 shortProv,
+				"DispatchSettleWaitMillis": 50,
+			})
+			check(t, err)
+			check(t, os.WriteFile(shortWorkerCfgPath, shortWorkerBytes, 0600))
+
+			var w1Buf syncBuffer
+			w1 := exec.Command(workerBin, "-f", shortWorkerCfgPath)
+			w1.Stdout = &w1Buf
+			w1.Stderr = &w1Buf
+			check(t, w1.Start())
+			t.Cleanup(func() {
+				if w1.Process != nil {
+					_ = w1.Process.Kill()
+					_ = w1.Wait()
+				}
+			})
+
+			select {
+			case <-committed:
+			case <-time.After(15 * time.Second):
+				t.Fatalf("provider did not commit delayed charge; worker logs:\n%s", w1Buf.String())
+			}
+
+			timeoutDeadline := time.Now().Add(10 * time.Second)
+			observedTimeout := false
+			for time.Now().Before(timeoutDeadline) {
+				var ok bool
+				check(t, payAdmin.QueryRow(ctx, `SELECT status='uncertain' AND provider_charge_id IS NULL AND last_error_code='payment_unconfirmed' AND dispatch_count=1
+					FROM app.payments WHERE payment_id=$1`, acc.PaymentID).Scan(&ok))
+				if ok {
+					observedTimeout = true
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			check(t, w1.Process.Kill())
+			_ = w1.Wait()
+			if !observedTimeout {
+				t.Fatalf("worker did not record real HTTP client timeout as uncertain; logs:\n%s", w1Buf.String())
+			}
+			assertCounts(t, resID, 1, 0, 1)
+			assertFacts(t, resID, 0, 0)
+
+			_, err = payAdmin.Exec(ctx, `UPDATE app.payments SET pay_by = now() - interval '1 minute' WHERE payment_id=$1`, acc.PaymentID)
+			check(t, err)
+			_, err = payAdmin.Exec(ctx, `UPDATE app.river_leader SET expires_at = now() - interval '1 second'`)
+			check(t, err)
+			_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args @> jsonb_build_object('payment_id', $1::text)`, acc.PaymentID)
+			check(t, err)
+
+			normalWorkerCfgPath := filepath.Join(t.TempDir(), "worker-normal.yaml")
+			normalWorkerBytes, err := json.Marshal(map[string]any{
+				"Postgres":                 workerCfg,
+				"Provider":                 sim.Config(),
+				"DispatchSettleWaitMillis": 50,
+			})
+			check(t, err)
+			check(t, os.WriteFile(normalWorkerCfgPath, normalWorkerBytes, 0600))
+			var w2Buf syncBuffer
+			w2 := exec.Command(workerBin, "-f", normalWorkerCfgPath)
+			w2.Stdout = &w2Buf
+			w2.Stderr = &w2Buf
+			check(t, w2.Start())
+			defer func() {
+				_ = w2.Process.Kill()
+				_ = w2.Wait()
+			}()
+
+			reconcileDeadline := time.Now().Add(15 * time.Second)
+			reconciled := false
+			for time.Now().Before(reconcileDeadline) {
+				var ok bool
+				check(t, payAdmin.QueryRow(ctx, `SELECT status='succeeded' AND evidence_source='provider_inquiry' AND dispatch_count=1 AND inquiry_count=1 AND payment_token IS NULL
+					FROM app.payments WHERE payment_id=$1`, acc.PaymentID).Scan(&ok))
+				if ok {
+					reconciled = true
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			if !reconciled {
+				t.Fatalf("expired pay_by payment after real HTTP timeout did not reconcile to succeeded; worker2 logs:\n%s", w2Buf.String())
+			}
+			assertCounts(t, resID, 1, 1, 1)
+			assertFacts(t, resID, 1, 0)
+		})
+	})
+}
+
+func TestPaymentSchemaUpgradeAndVariantABoundary(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+
+	verifySQL, err := os.ReadFile("../verify.sql")
+	check(t, err)
+	mig001, err := os.ReadFile("../migrations/00001_river.sql")
+	check(t, err)
+
+	stage1 := t.TempDir()
+	check(t, os.MkdirAll(filepath.Join(stage1, "migrations"), 0750))
+	check(t, os.WriteFile(filepath.Join(stage1, "migrations", "00001_river.sql"), mig001, 0600))
+	check(t, os.WriteFile(filepath.Join(stage1, "verify.sql"), []byte("SELECT true;\n"), 0600))
+
+	t.Run("compatibleUpgradePreservesDeclinedHistoryAndRejectsOldPartialIndex", func(t *testing.T) {
+		c := pgtest.Start(t)
+		c.Prepare(t, "payments", "app,worker")
+		if out, err := c.MigrationFrom(t, "..", stage1, "payments").CombinedOutput(); err != nil {
+			t.Fatalf("stage1 migrate failed: %v\n%s", err, out)
+		}
+		admin, err := pgx.Connect(ctx, c.AdminDSN("payments"))
+		check(t, err)
+		defer admin.Close(t.Context())
+
+		var ok bool
+		check(t, admin.QueryRow(ctx, string(verifySQL)).Scan(&ok))
+		if ok {
+			t.Fatal("verify.sql accepted 00001-only schema with partial index")
+		}
+
+		_, err = admin.Exec(ctx, `CREATE UNIQUE INDEX payments_reservation_unique_idx ON app.payments (tenant_id, reservation_id) WHERE status <> 'declined'`)
+		check(t, err)
+		check(t, admin.QueryRow(ctx, string(verifySQL)).Scan(&ok))
+		if ok {
+			t.Fatal("verify.sql accepted partial index bearing target name")
+		}
+		_, err = admin.Exec(ctx, `DROP INDEX app.payments_reservation_unique_idx`)
+		check(t, err)
+
+		tenantID := uuid.NewString()
+		principalID := uuid.NewString()
+		resID := uuid.NewString()
+		payID := uuid.NewString()
+		evID := uuid.NewString()
+		_, err = admin.Exec(ctx, `INSERT INTO app.payments
+			(payment_id, tenant_id, principal_id, reservation_id, amount_minor, currency, pay_by, status, decline_code, evidence_source, outcome_event_id, finalized_at)
+			VALUES ($1, $2, $3, $4, 1500, 'USD', now() + interval '1 hour', 'declined', 'insufficient_funds', 'provider_direct', $5, now())`,
+			payID, tenantID, principalID, resID, evID)
+		check(t, err)
+		_, err = admin.Exec(ctx, `INSERT INTO app.payment_facts
+			(event_id, payment_id, reservation_id, outcome, decline_code, evidence_source)
+			VALUES ($1, $2, $3, 'declined', 'insufficient_funds', 'provider_direct')`,
+			evID, payID, resID)
+		check(t, err)
+
+		if out, err := c.Migration(t, "..", "payments").CombinedOutput(); err != nil {
+			t.Fatalf("compatible upgrade failed: %v\n%s", err, out)
+		}
+		check(t, admin.QueryRow(ctx, string(verifySQL)).Scan(&ok))
+		if !ok {
+			t.Fatal("verify.sql returned false after compatible upgrade")
+		}
+
+		for _, badIndex := range []struct {
+			name string
+			ddl  string
+		}{
+			{
+				name: "partial_predicate_rejected",
+				ddl:  `CREATE UNIQUE INDEX payments_reservation_unique_idx ON app.payments (tenant_id, reservation_id) WHERE status <> 'declined'`,
+			},
+			{
+				name: "wrong_keys_rejected",
+				ddl:  `CREATE UNIQUE INDEX payments_reservation_unique_idx ON app.payments (reservation_id)`,
+			},
+			{
+				name: "non_unique_rejected",
+				ddl:  `CREATE INDEX payments_reservation_unique_idx ON app.payments (tenant_id, reservation_id)`,
+			},
+		} {
+			_, err = admin.Exec(ctx, `DROP INDEX app.payments_reservation_unique_idx`)
+			check(t, err)
+			_, err = admin.Exec(ctx, badIndex.ddl)
+			check(t, err)
+			check(t, admin.QueryRow(ctx, string(verifySQL)).Scan(&ok))
+			if ok {
+				t.Fatalf("verify.sql accepted invalid index variant %s", badIndex.name)
+			}
+		}
+		_, err = admin.Exec(ctx, `DROP INDEX app.payments_reservation_unique_idx`)
+		check(t, err)
+		_, err = admin.Exec(ctx, `CREATE UNIQUE INDEX payments_reservation_unique_idx ON app.payments (tenant_id, reservation_id)`)
+		check(t, err)
+		check(t, admin.QueryRow(ctx, string(verifySQL)).Scan(&ok))
+		if !ok {
+			t.Fatal("verify.sql failed after restoring valid unconditional unique index")
+		}
+
+		var preservedStatus string
+		var preservedFactOutcome string
+		var legacyFactTenant *string
+		check(t, admin.QueryRow(ctx, `SELECT status FROM app.payments WHERE payment_id=$1`, payID).Scan(&preservedStatus))
+		check(t, admin.QueryRow(ctx, `SELECT outcome, tenant_id::text FROM app.payment_facts WHERE event_id=$1`, evID).Scan(&preservedFactOutcome, &legacyFactTenant))
+		if preservedStatus != "declined" || preservedFactOutcome != "declined" || legacyFactTenant != nil {
+			t.Fatalf("upgrade altered historical data: status=%q fact=%q tenant=%v", preservedStatus, preservedFactOutcome, legacyFactTenant)
+		}
+
+		appPool, err := postgres.NewPool(ctx, "payments", c.Config("payments_app"))
+		check(t, err)
+		defer appPool.Close()
+		upgradedSvc, err := svc.New(appPool)
+		check(t, err)
+		if _, _, err := upgradedSvc.StartPayment(ctx, svc.Actor{TenantID: tenantID, PrincipalID: principalID}, uuid.NewString(), svc.StartRequest{
+			ReservationID: resID, AmountMinor: 1500, Currency: "USD", PaymentToken: "tok_synth_ok",
+		}); !errors.Is(err, svc.ErrConflict) {
+			t.Fatalf("second payment on legacy declined reservation after upgrade got %v, want svc.ErrConflict", err)
+		}
+	})
+
+	t.Run("incompatibleLegacyDuplicatesFailClosedWithoutDataLoss", func(t *testing.T) {
+		c := pgtest.Start(t)
+		c.Prepare(t, "payments", "app,worker")
+		if out, err := c.MigrationFrom(t, "..", stage1, "payments").CombinedOutput(); err != nil {
+			t.Fatalf("stage1 migrate failed: %v\n%s", err, out)
+		}
+		admin, err := pgx.Connect(ctx, c.AdminDSN("payments"))
+		check(t, err)
+		defer admin.Close(t.Context())
+
+		tenantID := uuid.NewString()
+		principalID := uuid.NewString()
+		resID := uuid.NewString()
+		pay1, pay2 := uuid.NewString(), uuid.NewString()
+		ev1, ev2 := uuid.NewString(), uuid.NewString()
+		_, err = admin.Exec(ctx, `INSERT INTO app.payments
+			(payment_id, tenant_id, principal_id, reservation_id, amount_minor, currency, pay_by, status, decline_code, evidence_source, outcome_event_id, finalized_at)
+			VALUES ($1, $2, $3, $4, 1500, 'USD', now() + interval '1 hour', 'declined', 'insufficient_funds', 'provider_direct', $5, now())`,
+			pay1, tenantID, principalID, resID, ev1)
+		check(t, err)
+		_, err = admin.Exec(ctx, `INSERT INTO app.payments
+			(payment_id, tenant_id, principal_id, reservation_id, amount_minor, currency, pay_by, status, provider_name, provider_charge_id, evidence_source, outcome_event_id, finalized_at)
+			VALUES ($1, $2, $3, $4, 1500, 'USD', now() + interval '1 hour', 'succeeded', 'simpay', 'chg_legacy_2', 'provider_direct', $5, now())`,
+			pay2, tenantID, principalID, resID, ev2)
+		check(t, err)
+		_, err = admin.Exec(ctx, `INSERT INTO app.payment_facts
+			(event_id, payment_id, reservation_id, outcome, decline_code, evidence_source)
+			VALUES ($1, $2, $3, 'declined', 'insufficient_funds', 'provider_direct')`,
+			ev1, pay1, resID)
+		check(t, err)
+		_, err = admin.Exec(ctx, `INSERT INTO app.payment_facts
+			(event_id, payment_id, reservation_id, outcome, provider_name, provider_charge_id, evidence_source)
+			VALUES ($1, $2, $3, 'succeeded', 'simpay', 'chg_legacy_2', 'provider_direct')`,
+			ev2, pay2, resID)
+		check(t, err)
+
+		if out, err := c.Migration(t, "..", "payments").CombinedOutput(); err == nil {
+			t.Fatalf("upgrade unexpectedly succeeded with legacy duplicate payments:\n%s", out)
+		}
+
+		var paymentRows, factRows int
+		check(t, admin.QueryRow(ctx, `SELECT
+			(SELECT count(*) FROM app.payments WHERE tenant_id=$1 AND reservation_id=$2),
+			(SELECT count(*) FROM app.payment_facts WHERE reservation_id=$2)`,
+			tenantID, resID).Scan(&paymentRows, &factRows))
+		if paymentRows != 2 || factRows != 2 {
+			t.Fatalf("failed upgrade deleted or modified historical records: payments=%d facts=%d", paymentRows, factRows)
+		}
+		var ok bool
+		check(t, admin.QueryRow(ctx, string(verifySQL)).Scan(&ok))
+		if ok {
+			t.Fatal("verify.sql passed despite invalid unique index after failed upgrade")
+		}
 	})
 }

@@ -29,16 +29,17 @@ import (
 var SchemaSQL string
 
 type ChargeAction struct {
-	Status          int
-	ErrorCode       string
-	Processing      bool
-	DeclineCode     string
-	VisibleDelay    time.Duration
-	DropAfterCommit bool
-	InvalidJSON200  bool
-	Started         chan<- struct{}
-	Committed       chan<- struct{}
-	Block           <-chan struct{}
+	Status           int
+	ErrorCode        string
+	Processing       bool
+	DeclineCode      string
+	VisibleDelay     time.Duration
+	DelayAfterCommit time.Duration
+	DropAfterCommit  bool
+	InvalidJSON200   bool
+	Started          chan<- struct{}
+	Committed        chan<- struct{}
+	Block            <-chan struct{}
 }
 
 type InquiryAction struct {
@@ -627,6 +628,15 @@ func (s *Server) handleCharge(w http.ResponseWriter, r *http.Request, accountID 
 
 	if hasAct && act.Committed != nil {
 		close(act.Committed)
+	}
+	if hasAct && act.DelayAfterCommit > 0 {
+		timer := time.NewTimer(act.DelayAfterCommit)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-r.Context().Done():
+			return
+		}
 	}
 	if hasAct && act.DropAfterCommit {
 		panic(http.ErrAbortHandler)
