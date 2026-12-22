@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,7 +23,7 @@ func main() {
 }
 
 func check(target []string) error {
-	cmd := exec.Command("go", "list", "-tags=integration,keycloak", "-deps", "-test",
+	cmd := exec.CommandContext(context.Background(), "go", "list", "-tags=integration,keycloak", "-deps", "-test",
 		"-json=ImportPath,ForTest,Imports,Deps", "./internal/...", "./examples/...")
 	cmd.Env = append(os.Environ(), target...)
 	cmd.Stderr = os.Stderr
@@ -56,7 +57,14 @@ func check(target []string) error {
 				return fmt.Errorf("%s imports %s", pkg.ImportPath, path)
 			}
 		}
-		if pkg.ForTest == "" && (strings.HasSuffix(from, "/cmd/api") || strings.HasSuffix(from, "/producer")) {
+		if pkg.ForTest == "" && strings.Contains(from, "/cmd/") && !strings.HasSuffix(from, "/cmd/migrate") {
+			for _, dep := range pkg.Deps {
+				if strings.HasPrefix(dep, "github.com/pressly/goose/") {
+					return fmt.Errorf("%s links %s", name, dep)
+				}
+			}
+		}
+		if pkg.ForTest == "" && isServingCommand(from) {
 			for _, dep := range pkg.Deps {
 				if strings.HasPrefix(dep, "github.com/pressly/goose/") ||
 					strings.HasPrefix(dep, "github.com/nats-io/nats.go") ||
@@ -83,6 +91,24 @@ func check(target []string) error {
 				}
 			}
 		}
+	}
+}
+
+func isServingCommand(from string) bool {
+	if strings.HasSuffix(from, "/cmd/api") || strings.HasSuffix(from, "/producer") {
+		return true
+	}
+	switch from {
+	case "examples/notes/cmd/notes",
+		"examples/standalone/cmd/standalone",
+		"examples/invitations/events/cmd/mail-source",
+		"examples/rpc/calculations/cmd/calculations",
+		"examples/rpc/catalog/cmd/catalog",
+		"examples/rpc/quotes/cmd/quotes",
+		"examples/rpc/rates/cmd/rates":
+		return true
+	default:
+		return false
 	}
 }
 

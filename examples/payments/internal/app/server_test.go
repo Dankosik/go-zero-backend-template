@@ -156,15 +156,13 @@ func TestMountedPaymentValidationGuards(t *testing.T) {
 
 func TestConfigRejectsTimeoutBelowWriteReserve(t *testing.T) {
 	cfg := app.Config{
-		Config: local.Config{
-			Profile:       "local",
-			ListenOn:      "127.0.0.1:18090",
-			TimeoutMillis: 600,
-			MaxBytes:      4096,
-			MaxConcurrent: 16,
-		},
-		TenantID:    "10000000-0000-4000-8000-0000000000aa",
-		PrincipalID: "20000000-0000-4000-8000-0000000000bb",
+		Profile:       "local",
+		ListenOn:      "127.0.0.1:18090",
+		TimeoutMillis: 600,
+		MaxBytes:      4096,
+		MaxConcurrent: 16,
+		TenantID:      "10000000-0000-4000-8000-0000000000aa",
+		PrincipalID:   "20000000-0000-4000-8000-0000000000bb",
 	}
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("Config.Validate accepted TimeoutMillis <= WriteReserve")

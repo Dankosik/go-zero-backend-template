@@ -64,15 +64,16 @@ func Failure(err error) (phase, cause string) {
 		return "startup", "postgres_timeout"
 	case postgres.Unavailable:
 		return "startup", "postgres_unavailable"
+	default:
+		return "lifecycle", "unexpected_error"
 	}
-	return "lifecycle", "unexpected_error"
 }
 
 func (c Config) Validate() error {
 	if err := web.ValidateHTTPS(c.Server); err != nil {
 		return err
 	}
-	if err := c.Identity.Profile.Validate(); err != nil {
+	if err := c.Identity.Validate(); err != nil {
 		return err
 	}
 	if c.Telemetry != nil {

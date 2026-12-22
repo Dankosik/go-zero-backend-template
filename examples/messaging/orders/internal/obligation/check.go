@@ -35,7 +35,7 @@ func Check(ctx context.Context, db reader, jobID int64, pub outbox.PublishEventV
 		return ErrInvalid
 	}
 	var stored []byte
-	err = db.QueryRow(ctx, bindingSQL, jobID, pub.EventID, payload.DraftId).Scan(&stored)
+	err = db.QueryRow(ctx, bindingSQL, jobID, pub.EventID, payload.GetDraftId()).Scan(&stored)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrInvalid
 	}

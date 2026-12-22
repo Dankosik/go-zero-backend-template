@@ -59,7 +59,7 @@ func writeCertPEM(t *testing.T, cert *x509.Certificate) string {
 
 func newTLSCollector(t *testing.T, status int) (*httptest.Server, string, *collectorCapture) {
 	t.Helper()
-	cap := &collectorCapture{}
+	capture := &collectorCapture{}
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var reader io.Reader = r.Body
 		if r.Header.Get("Content-Encoding") == "gzip" {
@@ -72,14 +72,14 @@ func newTLSCollector(t *testing.T, status int) (*httptest.Server, string, *colle
 			reader = gz
 		}
 		body, _ := io.ReadAll(reader)
-		cap.add(r.URL.Path, body)
+		capture.add(r.URL.Path, body)
 		w.WriteHeader(status)
 	}))
 	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	caFile := writeCertPEM(t, srv.Certificate())
-	return srv, caFile, cap
+	return srv, caFile, capture
 }
 
 type collectorCapture struct {
@@ -276,10 +276,10 @@ func TestOTLPExportMarkerGate(t *testing.T) {
 			t.Fatal(err)
 		}
 		combined.WriteString(req.String())
-		for _, rs := range req.ResourceSpans {
-			for _, ss := range rs.ScopeSpans {
-				for _, sp := range ss.Spans {
-					spanNames = append(spanNames, sp.Name)
+		for _, rs := range req.GetResourceSpans() {
+			for _, ss := range rs.GetScopeSpans() {
+				for _, sp := range ss.GetSpans() {
+					spanNames = append(spanNames, sp.GetName())
 				}
 			}
 		}
@@ -291,10 +291,10 @@ func TestOTLPExportMarkerGate(t *testing.T) {
 			t.Fatal(err)
 		}
 		combined.WriteString(req.String())
-		for _, rm := range req.ResourceMetrics {
-			for _, sm := range rm.ScopeMetrics {
-				for _, m := range sm.Metrics {
-					metricNames[m.Name] = true
+		for _, rm := range req.GetResourceMetrics() {
+			for _, sm := range rm.GetScopeMetrics() {
+				for _, m := range sm.GetMetrics() {
+					metricNames[m.GetName()] = true
 				}
 			}
 		}

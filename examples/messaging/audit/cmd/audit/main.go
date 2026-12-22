@@ -28,6 +28,10 @@ type config struct {
 }
 
 func main() {
+	os.Exit(runMain())
+}
+
+func runMain() int {
 	ctx, stop := local.WorkerContext(4 * time.Second)
 	defer stop()
 	wrapped := proc.AddWrapUpListener(func() {
@@ -35,7 +39,7 @@ func main() {
 	})
 	select {
 	case <-proc.Done():
-		return
+		return 0
 	default:
 	}
 	file := flag.String("f", "examples/messaging/audit/etc/audit.yaml", "subscriber configuration")
@@ -46,9 +50,10 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "audit failed, check configuration, dependencies and shutdown")
-		os.Exit(1)
+		return 1
 	}
 	logx.Info("audit_drained")
+	return 0
 }
 
 func run(ctx context.Context, file string) (err error) {

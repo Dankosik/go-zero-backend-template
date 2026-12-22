@@ -95,7 +95,7 @@ func newServer(c local.Server, conf service.ServiceConf, allowedPeers []string, 
 		grpc.MaxHeaderListSize(maxHeaderBytes),
 		grpc.MaxRecvMsgSize(int(c.MaxBytes)),
 		grpc.MaxSendMsgSize(int(c.MaxBytes)),
-		grpc.MaxConcurrentStreams(uint32(c.MaxConcurrent+1)),
+		grpc.MaxConcurrentStreams(uint32(min(max(c.MaxConcurrent, 1), 1024)+1)),
 	)
 	server.AddUnaryInterceptors(unaryServer(c.MaxConcurrent, timeout, proc.Done(), allowedPeers))
 	server.AddStreamInterceptors(func(any, grpc.ServerStream, *grpc.StreamServerInfo, grpc.StreamHandler) error {

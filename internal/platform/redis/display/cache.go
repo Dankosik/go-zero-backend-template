@@ -305,7 +305,7 @@ func (c *Cache[T]) store(ctx context.Context, key string, value T, sample time.T
 	}
 	jitter := int64(0)
 	if bound := 1 + c.limitMS/10; bound > 1 {
-		jitter = rand.Int64N(bound)
+		jitter = rand.Int64N(bound) //nolint:gosec // G404: non-security cache TTL jitter
 	}
 	ms := c.limitMS - (nowMS - sampleMS) - jitter
 	if ms <= 0 || !c.cacheAllowed(ctx, c.updateBudget) {

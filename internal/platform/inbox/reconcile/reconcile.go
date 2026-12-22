@@ -104,6 +104,9 @@ func (s Subscription) Scan(ctx context.Context, pool *pgxpool.Pool, broker js.Je
 		msg, err := stream.GetMsg(ctx, seq)
 		if errors.Is(err, js.ErrMsgNotFound) {
 			if seq > prior.through {
+				if seq > math.MaxInt64 {
+					return Report{}, ErrSubscription
+				}
 				pass.unverified = append(pass.unverified, int64(seq))
 			}
 			continue

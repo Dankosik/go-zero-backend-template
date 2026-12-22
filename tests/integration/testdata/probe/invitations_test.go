@@ -177,7 +177,11 @@ func TestInvitationTLS(t *testing.T) {
 		t.Fatalf("expected a plaintext rejection without redirect, got HTTP %d (%T)", res.Status, res.Err)
 	}
 	dialer := &net.Dialer{Timeout: 2 * time.Second}
-	roots := c.http.Transport.(*http.Transport).TLSClientConfig.RootCAs
+	tr, ok := c.http.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("unexpected transport type %T", c.http.Transport)
+	}
+	roots := tr.TLSClientConfig.RootCAs
 	legacy, err := tls.DialWithDialer(dialer, "tcp", address, &tls.Config{RootCAs: roots, MaxVersion: tls.VersionTLS12})
 	if err == nil {
 		legacy.Close()

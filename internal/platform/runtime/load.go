@@ -51,7 +51,7 @@ func ReadYAML(file string, config any) ([]byte, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.SetStrict(true)
 	var fields map[any]any
-	if err := dec.Decode(&fields); err != nil || fields == nil || dec.Decode(new(any)) != io.EOF {
+	if err := dec.Decode(&fields); err != nil || fields == nil || !errors.Is(dec.Decode(new(any)), io.EOF) {
 		return nil, errors.New("expected one YAML mapping with unique keys")
 	}
 	if !validKeys(reflect.TypeOf(config), fields) {

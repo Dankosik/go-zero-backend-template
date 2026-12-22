@@ -299,7 +299,7 @@ func (s Store) reportCancelWrite(ctx context.Context, phase string, start time.T
 }
 
 func (s Store) classifyAndObserveCancel(ctx context.Context, phase string, start time.Time, err error) error {
-	mapped, cause := classifyCancelError(ctx, err)
+	cause, mapped := classifyCancelError(ctx, err)
 	postgres.Observe(ctx, s.Pool, "orders cancel postgres", phase, time.Since(start), cancelOutcomeLabel(mapped), cause)
 	return mapped
 }
@@ -320,36 +320,36 @@ func classifyCancelCommit(err error) error {
 	return errors.Join(ErrUnknown, err)
 }
 
-func classifyCancelError(ctx context.Context, err error) (error, string) {
+func classifyCancelError(ctx context.Context, err error) (string, error) {
 	if err == nil {
-		return nil, "none"
+		return "none", nil
 	}
 	switch {
 	case errors.Is(err, idempotency.ErrUnresolved):
-		return errors.Join(ErrUnknown, err), "unresolved"
+		return "unresolved", errors.Join(ErrUnknown, err)
 	case errors.Is(err, idempotency.ErrMismatch):
-		return idempotency.ErrMismatch, "mismatch"
+		return "mismatch", idempotency.ErrMismatch
 	case errors.Is(err, errReplayDenied):
-		return errReplayDenied, "replay_denied"
+		return "replay_denied", errReplayDenied
 	case errors.Is(err, ErrForbidden):
-		return ErrForbidden, "denied"
+		return "denied", ErrForbidden
 	case errors.Is(err, ErrNotFound):
-		return ErrNotFound, "not_found"
+		return "not_found", ErrNotFound
 	case errors.Is(err, ErrExpired):
-		return ErrExpired, "expired"
+		return "expired", ErrExpired
 	case errors.Is(err, ErrVersionConflict):
-		return ErrVersionConflict, "version_conflict"
+		return "version_conflict", ErrVersionConflict
 	case errors.Is(err, ErrInvariant):
-		return ErrInvariant, "invariant"
+		return "invariant", ErrInvariant
 	}
 	kind, cause := postgres.Classify(ctx, err)
 	switch kind {
 	case postgres.Canceled:
-		return context.Canceled, cause
+		return cause, context.Canceled
 	case postgres.Timeout:
-		return context.DeadlineExceeded, cause
+		return cause, context.DeadlineExceeded
 	default:
-		return errors.Join(ErrUnavailable, err), cause
+		return cause, errors.Join(ErrUnavailable, err)
 	}
 }
 

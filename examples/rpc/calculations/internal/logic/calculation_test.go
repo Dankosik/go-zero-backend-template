@@ -2,6 +2,7 @@ package logic_test
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"slices"
 	"strings"
@@ -29,7 +30,7 @@ func TestDirectCalculation(t *testing.T) {
 		t.Fatalf("direct result: %+v, %v", result, err)
 	}
 	c.Amount = func(context.Context, string) (int64, error) { return 0, logic.ErrUnavailable }
-	if _, err := c.Final(t.Context(), "priority", "book"); err != logic.ErrUnavailable {
+	if _, err := c.Final(t.Context(), "priority", "book"); !errors.Is(err, logic.ErrUnavailable) {
 		t.Fatalf("missing amount accepted for final calculation: %v", err)
 	}
 	result, err = c.Preview(t.Context(), "priority", "book")

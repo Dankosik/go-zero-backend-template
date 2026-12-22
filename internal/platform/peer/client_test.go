@@ -126,7 +126,7 @@ func TestClientHealthLimitsAndCancellation(t *testing.T) {
 	defer cancel()
 	observed := make(chan error, 1)
 	server := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
-		if check, ok := req.(*healthpb.HealthCheckRequest); ok && check.Service == "block" {
+		if check, ok := req.(*healthpb.HealthCheckRequest); ok && check.GetService() == "block" {
 			cancel()
 			<-ctx.Done()
 			observed <- ctx.Err()
@@ -165,7 +165,7 @@ func TestClientHealthLimitsAndCancellation(t *testing.T) {
 	if proto.Size(req) != int(c.MaxBytes) {
 		t.Fatal("expected a request at the exact wire limit")
 	}
-	probe.SetServingStatus(req.Service, healthpb.HealthCheckResponse_SERVING)
+	probe.SetServingStatus(req.GetService(), healthpb.HealthCheckResponse_SERVING)
 	if _, err := client.Check(t.Context(), req); err != nil {
 		t.Fatalf("at limit: %v", err)
 	}

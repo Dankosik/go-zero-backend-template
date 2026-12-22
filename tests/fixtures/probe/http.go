@@ -153,6 +153,7 @@ func HTTP(t *testing.T, healthy []Post, deps map[string]Dependency) {
 }
 
 func waitForPeers(t *testing.T, post Post) {
+	t.Helper()
 	if post.WaitForPeers == "" {
 		return
 	}
@@ -174,6 +175,7 @@ func waitForPeers(t *testing.T, post Post) {
 }
 
 func drain(t *testing.T, post Post, peers map[string]string, deps map[string]Dependency) {
+	t.Helper()
 	armed, release := make(chan struct{}), make(chan struct{})
 	holds := make(map[string]*Hold, len(peers))
 	for id, peer := range peers {

@@ -66,7 +66,7 @@ func (s *Server) insertAttempt(w http.ResponseWriter, r *http.Request, a attempt
 	if err != nil {
 		return dbErr(r.Context())
 	}
-	c := hostCookie(bindingCookie, binding)
+	c := hostCookie(bindingCookie, binding) //nolint:gosec // G124: hostCookie sets Secure, HttpOnly, and SameSite=Lax for OIDC redirect binding
 	c.MaxAge = max(1, int(s.cfg.AttemptTTL/time.Second))
 	http.SetCookie(w, &c)
 	return nil

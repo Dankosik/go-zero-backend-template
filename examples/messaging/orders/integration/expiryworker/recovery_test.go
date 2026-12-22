@@ -59,6 +59,7 @@ func workerPool(t *testing.T, cfg postgres.Config) *pgxpool.Pool {
 }
 
 func runChild(t *testing.T, cfg postgres.Config) {
+	t.Helper()
 	ctx, stop := local.WorkerContext(4 * time.Second)
 	defer stop()
 	pool := workerPool(t, cfg)
@@ -66,7 +67,7 @@ func runChild(t *testing.T, cfg postgres.Config) {
 	jobs.Register(r, "default", 2, &claimant{Worker: &expiryworker.Worker{Pool: pool}})
 	err := jobs.Run(ctx, pool, r)
 	if errors.Is(err, jobs.ErrDrainTimeout) {
-		os.Exit(42)
+		os.Exit(42) //nolint:gocritic // exitAfterDefer: child exits immediately on drain timeout without closing stuck pool
 	}
 	check(t, err)
 }
@@ -484,7 +485,8 @@ func (l *lab) turnover(t *testing.T) {
 	other.save(t, time.Now().Add(-time.Minute), true)
 	l.await(t, waitingCommit)
 	check(t, first.Process.Kill())
-	if err := first.Wait(); err == nil || first.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+	err := first.Wait()
+	if status, ok := first.ProcessState.Sys().(syscall.WaitStatus); err == nil || !ok || status.Signal() != syscall.SIGKILL {
 		t.Fatal("claimant survived SIGKILL")
 	}
 	l.await(t, "SELECT NOT ("+waitingCommit+")")

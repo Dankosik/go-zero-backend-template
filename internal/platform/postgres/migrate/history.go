@@ -257,6 +257,7 @@ func readRows(ctx context.Context, tx *sql.Tx, query string, valid func(int, *sq
 	if err != nil {
 		return 0, false
 	}
+	defer func() { _ = rows.Close() }()
 	count, ok := 0, true
 	for rows.Next() {
 		if !valid(count, rows) {

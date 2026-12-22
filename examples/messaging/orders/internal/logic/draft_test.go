@@ -25,7 +25,7 @@ func (c catalog) GetOffer(ctx context.Context, req *catalogv1.GetOfferRequest) (
 	end, _ := ctx.Deadline()
 	c.budgets <- time.Until(end)
 	return &catalogv1.GetOfferResponse{
-		ProductId: req.ProductId, AmountMinor: new(int64(100)), Currency: "USD", OfferRevision: new(int64(7)),
+		ProductId: req.GetProductId(), AmountMinor: new(int64(100)), Currency: "USD", OfferRevision: new(int64(7)),
 	}, nil
 }
 

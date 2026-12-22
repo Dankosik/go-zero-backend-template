@@ -108,8 +108,9 @@ func commandFailure(ctx context.Context, err error) error {
 		return errors.Join(ErrUnavailable, err)
 	case postgres.Timeout:
 		return errors.Join(ErrTimeout, err)
+	default:
+		return err
 	}
-	return err
 }
 
 func commitFailure(err error) error {

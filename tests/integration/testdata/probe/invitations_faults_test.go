@@ -97,8 +97,12 @@ func TestInvitationsDelayedConnect(t *testing.T) {
 func TestInvitationsTerm(t *testing.T) {
 	c := invitationClient(t)
 	c.ready(t)
+	tr, ok := c.http.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("unexpected transport type %T", c.http.Transport)
+	}
 	idle, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", "127.0.0.1:8443", &tls.Config{
-		RootCAs: c.http.Transport.(*http.Transport).TLSClientConfig.RootCAs, NextProtos: []string{"h2", "http/1.1"},
+		RootCAs: tr.TLSClientConfig.RootCAs, NextProtos: []string{"h2", "http/1.1"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -355,10 +359,8 @@ func TestInvitationsCollectorOutage(t *testing.T) {
 		t.Fatal("could not signal Invitations during collector outage")
 	}
 	exitDeadline := time.Now().Add(4 * time.Second)
-	for {
-		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
-			break
-		}
+	for !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+
 		if time.Now().After(exitDeadline) {
 			t.Fatalf("process did not exit within 4s while collector remained blocked (%v)", time.Since(stopStart))
 		}

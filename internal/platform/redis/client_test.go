@@ -191,7 +191,7 @@ func requireRefusal(t *testing.T, owner string, cfg redis.Config) {
 	if client != nil {
 		client.Close()
 	}
-	if client != nil || err != redis.ErrConfig {
+	if client != nil || !errors.Is(err, redis.ErrConfig) {
 		t.Fatalf("NewClient returned handle=%t, want only ErrConfig", client != nil)
 	}
 }

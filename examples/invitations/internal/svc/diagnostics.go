@@ -13,44 +13,45 @@ import (
 
 var errQuery = errors.New("invitation query failed")
 
-func commandResult(ctx context.Context, err error) (error, string) {
+func commandResult(ctx context.Context, err error) (string, error) {
 	kind, cause := postgres.Classify(ctx, err)
 	switch kind {
 	case postgres.Canceled:
-		return context.Canceled, cause
+		return cause, context.Canceled
 	case postgres.Timeout:
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return errors.Join(ErrDependencyTimeout, context.DeadlineExceeded), cause
+			return cause, errors.Join(ErrDependencyTimeout, context.DeadlineExceeded)
 		}
-		return ErrDependencyTimeout, cause
+		return cause, ErrDependencyTimeout
 	case postgres.Unavailable:
-		return ErrDependencyUnavailable, cause
+		return cause, ErrDependencyUnavailable
 	case postgres.Target:
-		return postgres.ErrTarget, cause
+		return cause, postgres.ErrTarget
+	default:
 	}
 	switch {
 	case err == nil:
-		return nil, cause
+		return cause, nil
 	case errors.Is(err, idempotency.ErrUnresolved):
-		return idempotency.ErrUnresolved, "unresolved"
+		return "unresolved", idempotency.ErrUnresolved
 	case errors.Is(err, idempotency.ErrMismatch):
-		return idempotency.ErrMismatch, "mismatch"
+		return "mismatch", idempotency.ErrMismatch
 	case errors.Is(err, ErrReplayDenied):
-		return ErrReplayDenied, "replay_denied"
+		return "replay_denied", ErrReplayDenied
 	case errors.Is(err, ErrForbidden):
-		return ErrForbidden, "denied"
+		return "denied", ErrForbidden
 	case errors.Is(err, ErrNotFound), errors.Is(err, pgx.ErrNoRows):
-		return ErrNotFound, "not_found"
+		return "not_found", ErrNotFound
 	case errors.Is(err, ErrSourceTimeout):
-		return ErrSourceTimeout, "deadline"
+		return "deadline", ErrSourceTimeout
 	case errors.Is(err, ErrSourceUnavailable):
-		return ErrSourceUnavailable, "source"
+		return "source", ErrSourceUnavailable
 	}
-	return errQuery, cause
+	return cause, errQuery
 }
 
 func (inv Invitations) classifyAndObserve(ctx context.Context, phase string, start time.Time, err error) error {
-	result, cause := commandResult(ctx, err)
+	cause, result := commandResult(ctx, err)
 	inv.observe(ctx, phase, time.Since(start), result, cause)
 	return result
 }

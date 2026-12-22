@@ -190,7 +190,8 @@ func (p *process) wait(t *testing.T) error {
 func (p *process) kill(t *testing.T) {
 	t.Helper()
 	check(t, p.cmd.Process.Kill())
-	if p.wait(t) == nil || p.cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+	err := p.wait(t)
+	if status, ok := p.cmd.ProcessState.Sys().(syscall.WaitStatus); err == nil || !ok || status.Signal() != syscall.SIGKILL {
 		t.Fatal("expected process death by SIGKILL")
 	}
 }

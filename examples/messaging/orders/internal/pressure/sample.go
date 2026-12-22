@@ -30,7 +30,7 @@ func (s sample) fresh(now time.Time, ms int64) bool {
 }
 
 func read(path string, value any) bool {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // G703: path comes from operator config or ORDERS_PRESSURE_CONFIG
 	return err == nil && json.Unmarshal(data, value, json.RejectUnknownMembers(true)) == nil
 }
 

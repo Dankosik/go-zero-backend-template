@@ -30,7 +30,7 @@ func Encode(id string, at time.Time, payload *v1.OrderDrafted) (event.Message, e
 	if err != nil {
 		return event.Message{}, event.ErrInvalid
 	}
-	return binding.Encode(id, payload.DraftId, 1, at, data)
+	return binding.Encode(id, payload.GetDraftId(), 1, at, data)
 }
 
 func Decode(m event.Message) (event.Identity, *v1.OrderDrafted, error) {
@@ -60,15 +60,15 @@ func DecodePublication(pub boundPublication) (*v1.OrderDrafted, error) {
 func decodePayload(id event.Identity, data []byte) (*v1.OrderDrafted, error) {
 	payload := new(v1.OrderDrafted)
 	if id.Revision != 1 || id.CausationID != "" || proto.Unmarshal(data, payload) != nil ||
-		id.Entity != payload.DraftId || Validate(payload) != nil {
+		id.Entity != payload.GetDraftId() || Validate(payload) != nil {
 		return nil, event.ErrInvalid
 	}
 	return payload, nil
 }
 
 func Validate(p *v1.OrderDrafted) error {
-	if p == nil || !identifier(p.DraftId) || !identifier(p.ProductId) || p.GetQuantity() <= 0 ||
-		p.AmountMinor == nil || p.GetAmountMinor() < 0 || p.Currency != "USD" || p.GetOfferRevision() <= 0 {
+	if p == nil || !identifier(p.GetDraftId()) || !identifier(p.GetProductId()) || p.GetQuantity() <= 0 ||
+		p.AmountMinor == nil || p.GetAmountMinor() < 0 || p.GetCurrency() != "USD" || p.GetOfferRevision() <= 0 {
 		return event.ErrInvalid
 	}
 	return nil

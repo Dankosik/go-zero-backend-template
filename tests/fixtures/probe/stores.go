@@ -82,11 +82,12 @@ func Password() []byte {
 }
 
 func DisplayACL(passwords map[string][]byte) string {
-	acl := "user default off\n"
+	var acl strings.Builder
+	acl.WriteString("user default off\n")
 	for _, owner := range slices.Sorted(maps.Keys(passwords)) {
-		acl += fmt.Sprintf("user %s_display on #%x ~local:%s:display:* -@all +get +set +del\n", owner, sha256.Sum256(passwords[owner]), owner)
+		fmt.Fprintf(&acl, "user %s_display on #%x ~local:%s:display:* -@all +get +set +del\n", owner, sha256.Sum256(passwords[owner]), owner)
 	}
-	return acl
+	return acl.String()
 }
 
 func PSQL(t *testing.T, id, database, sql string, opts ...string) string {
@@ -124,10 +125,8 @@ func WaitPostgres(t *testing.T, id string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
-	for {
-		if exec.CommandContext(ctx, "docker", "exec", id, "pg_isready", "-U", "postgres", "-h", "127.0.0.1", "-q").Run() == nil {
-			break
-		}
+	for exec.CommandContext(ctx, "docker", "exec", id, "pg_isready", "-U", "postgres", "-h", "127.0.0.1", "-q").Run() != nil {
+
 		state, err := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.State.Running}}", id).Output()
 		if err != nil || strings.TrimSpace(string(state)) != "true" {
 			t.Fatal("PostgreSQL did not accept TCP connections")

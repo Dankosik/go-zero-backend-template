@@ -138,14 +138,14 @@ func decode(msg event.Message) (event.Identity, parsedInvitation, error) {
 	var data v1.InvitationCreated
 	invUUID, err := uuid.Parse(id.Entity)
 	if err != nil || invUUID == uuid.Nil || invUUID.String() != id.Entity || id.Revision != 1 ||
-		proto.Unmarshal(msg.Data, &data) != nil || data.InvitationId != id.Entity {
+		proto.Unmarshal(msg.Data, &data) != nil || data.GetInvitationId() != id.Entity {
 		return event.Identity{}, parsedInvitation{}, event.ErrInvalid
 	}
 	occurredAt, err := id.OccurredAt()
 	if err != nil {
 		return event.Identity{}, parsedInvitation{}, event.ErrInvalid
 	}
-	return id, parsedInvitation{id: data.InvitationId, occurredAt: occurredAt}, nil
+	return id, parsedInvitation{id: data.GetInvitationId(), occurredAt: occurredAt}, nil
 }
 
 func recordMail(ctx context.Context, tx pgx.Tx, inserter *river.Client[pgx.Tx], inv parsedInvitation) error {

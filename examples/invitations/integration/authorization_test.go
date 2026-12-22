@@ -282,7 +282,7 @@ func pending(t *testing.T, api *replica, r *http.Request) func(int, string) repl
 	var err error
 	go func() {
 		defer close(done)
-		res, err = api.Client().Do(r.WithContext(ctx))
+		res, err = api.Client().Do(r.WithContext(ctx)) //nolint:bodyclose // closed in t.Cleanup and checkResponse
 	}()
 	t.Cleanup(func() {
 		cancel()

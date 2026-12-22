@@ -2,24 +2,123 @@ version: "2"
 linters:
   default: none
   enable:
+    - asasalint
+    - bidichk
+    - bodyclose
+    - copyloopvar
+    - durationcheck
     - errcheck
+    - errorlint
+    - exhaustive
+    - exptostd
+    - fatcontext
+    - gocheckcompilerdirectives
+    - gocritic
+    - gomoddirectives
+    - gosec
     - govet
-    - staticcheck
-    - unused
     - ineffassign
+    - intrange
+    - loggercheck
+    - makezero
+    - modernize
+    - nilnesserr
+    - noctx
+    - nolintlint
+    - nosprintfhostport
+    - predeclared
+    - protogetter
+    - reassign
+    - recvcheck
+    - revive
+    - rowserrcheck
+    - sloglint
+    - sqlclosecheck
+    - staticcheck
+    - thelper
+    - tparallel
+    - unconvert
+    - unused
+    - usetesting
+    - wastedassign
   settings:
+    errcheck:
+      check-type-assertions: true
+    exhaustive:
+      default-signifies-exhaustive: true
+    gosec:
+      excludes:
+        - G104
+        - G304
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+        - shadow
+    nolintlint:
+      allow-unused: false
+      require-explanation: true
+      require-specific: true
+    recvcheck:
+      exclusions:
+        - "*.String"
+        - "*.GoString"
+    revive:
+      rules:
+        - name: atomic
+        - name: context-as-argument
+          arguments:
+            - allowTypesBefore: "*testing.T,*testing.B,testing.TB"
+        - name: context-keys-type
+        - name: duplicated-imports
+        - name: empty-block
+        - name: error-strings
+        - name: errorf
+        - name: identical-branches
+        - name: increment-decrement
+        - name: range-val-in-closure
+        - name: range-val-address
+        - name: redefines-builtin-id
+        - name: superfluous-else
+        - name: time-equal
+        - name: unconditional-recursion
+        - name: unreachable-code
+        - name: waitgroup-by-value
     staticcheck:
       checks:
-        - SA*
-        - S*
-        - -ST*
+        - all
+        - -ST1000
+    thelper:
+      test:
+        begin: false
+        name: false
+      tb:
+        name: false
   exclusions:
+    generated: strict
     rules:
       - linters:
+          - staticcheck
+        text: 'SA5008: invalid appearance of unknown `optional` tag option'
+      - linters:
           - errcheck
-        path: _test.go$
+        path: _test\.go$
         text: Close|Stop|RemoveAll|Serve|Signal|Kill|Wait
       - linters:
           - errcheck
-        path: internal/platform/web/server.go$
-        text: limit.Return
+        path: internal/platform/web/server\.go$
+        text: limit\.Return
+      - linters:
+          - gosec
+        path: (_test\.go$|^tests/|/integration/)
+      - linters:
+          - noctx
+        path: (_test\.go$|^tests/)
+formatters:
+  enable:
+    - gofmt
+  settings:
+    gofmt:
+      simplify: true
+  exclusions:
+    generated: strict

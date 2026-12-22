@@ -1312,15 +1312,13 @@ func TestAdmissionBudgetsAndNonBlockingInvalidate(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 2 {
 		id := int64(60 + i)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			_, _, _ = cache.Get(t.Context(), cardKey(id), display.Public, func(context.Context) (card, bool, error) {
 				entered <- struct{}{}
 				<-release
 				return card{ID: id, Title: "held", Revision: 1}, true, nil
 			})
-		}()
+		})
 	}
 	<-entered
 	<-entered
