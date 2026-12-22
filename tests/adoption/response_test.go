@@ -15,6 +15,7 @@ import (
 )
 
 func TestResponseGuard(t *testing.T) {
+	t.Parallel()
 	var count atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

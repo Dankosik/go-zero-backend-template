@@ -26,6 +26,7 @@ type invitations struct {
 const invitationDB = "postgres.test:5432"
 
 func TestInvitations(t *testing.T) {
+	t.Parallel()
 	i := adoptInvitations(t, "")
 	if !t.Run("schema", i.schema) || !t.Run("startup", i.startup) {
 		return

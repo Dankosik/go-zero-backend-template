@@ -13,8 +13,10 @@ import (
 )
 
 func TestInvitationObligations(t *testing.T) {
+	t.Parallel()
 	for _, profile := range []string{"jobs", "events"} {
 		t.Run(profile, func(t *testing.T) {
+			t.Parallel()
 			i := adoptInvitations(t, profile)
 			i.psql(t, "invitations", `BEGIN;
 				CREATE ROLE invitations_worker LOGIN;

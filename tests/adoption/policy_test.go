@@ -12,6 +12,7 @@ import (
 )
 
 func TestPolicy(t *testing.T) {
+	t.Parallel()
 	t.Run("unavailable", func(t *testing.T) {
 		cmd := exec.CommandContext(t.Context(), "go", "test", "-mod=readonly", "-count=1", "-tags=integration", "-run", "^TestData$", ".")
 		cmd.Env = append(cmd.Environ(), "DOCKER_CONFIG="+t.TempDir(), "DOCKER_CONTEXT=missing-data-test-context")

@@ -19,6 +19,7 @@ import (
 )
 
 func TestOrdersShutdown(t *testing.T) {
+	t.Parallel()
 	l := newLab(t)
 	db := l.admin(t, "orders")
 	const connected = "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE usename='orders_app')"
@@ -327,6 +328,7 @@ func (l *lab) finalDelivery(t *testing.T, addr string, sub jetstream.Consumer, s
 }
 
 func TestMessagingShutdown(t *testing.T) {
+	t.Parallel()
 	l := newLab(t)
 	l.partialStartup(t)
 	addr, _ := l.startOrders(t, l.pg.Config("orders_app"), nil)

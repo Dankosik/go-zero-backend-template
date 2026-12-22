@@ -12,12 +12,7 @@ import (
 )
 
 func TestDelegationAdoption(t *testing.T) {
-	t.Setenv("GOWORK", "off")
-	t.Setenv("GOPROXY", "off")
-	t.Setenv("GOENV", "off")
-	t.Setenv("GOFLAGS", "")
-	t.Setenv("GOTOOLCHAIN", "local")
-
+	t.Parallel()
 	root, err := filepath.Abs("../..")
 	check(t, err)
 	dir := t.TempDir()
@@ -45,7 +40,6 @@ func TestDelegationAdoption(t *testing.T) {
 
 	rewriteProduct(t, dir)
 
-	t.Chdir(dir)
 	run(t, dir+"/examples/invitations/rpc", "buf", "generate", "api/proto")
 	run(t, dir+"/examples/booking/rpc", "buf", "generate", "api/proto")
 	run(t, dir, "go", "mod", "tidy")

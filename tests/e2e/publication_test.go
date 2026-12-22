@@ -32,6 +32,7 @@ type followUp struct{ EventID string }
 func (followUp) Kind() string { return "follow_up_v1" }
 
 func TestPublicationDecisions(t *testing.T) {
+	t.Parallel()
 	l := &lab{pg: pgtest.Start(t)}
 	schema, err := os.ReadFile("../../internal/platform/outbox/record/schema.sql")
 	check(t, err)

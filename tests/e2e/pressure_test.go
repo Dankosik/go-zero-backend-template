@@ -74,6 +74,7 @@ func storageObserver(t *testing.T, container string) func() int64 {
 }
 
 func TestMessagingPressure(t *testing.T) {
+	t.Parallel()
 	l := newLab(t)
 	neighbor := l.startStandalone(t)
 	ctx := t.Context()

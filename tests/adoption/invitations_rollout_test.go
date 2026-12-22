@@ -22,6 +22,7 @@ import (
 )
 
 func TestInvitationsRollout(t *testing.T) {
+	t.Parallel()
 	i := adoptInvitations(t, "")
 	i.migrate(t, "invitations", "applied=2")
 	i.psql(t, "invitations", "GRANT CONNECT ON DATABASE invitations TO invitations_app")

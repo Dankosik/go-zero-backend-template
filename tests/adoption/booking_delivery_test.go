@@ -55,12 +55,7 @@ func (b *syncBuffer) String() string {
 }
 
 func TestBookingAdoption(t *testing.T) {
-	t.Setenv("GOWORK", "off")
-	t.Setenv("GOPROXY", "off")
-	t.Setenv("GOENV", "off")
-	t.Setenv("GOFLAGS", "")
-	t.Setenv("GOTOOLCHAIN", "local")
-
+	t.Parallel()
 	root, err := filepath.Abs("../..")
 	check(t, err)
 	dir := t.TempDir()

@@ -51,10 +51,24 @@ func write(t *testing.T, name string, b []byte) {
 	check(t, os.WriteFile(name, b, 0644))
 }
 
+func isolatedEnv(extra ...string) []string {
+	env := append(os.Environ(),
+		"GOWORK=off",
+		"GOPROXY=off",
+		"GOENV=off",
+		"GOFLAGS=",
+		"GOTOOLCHAIN=local",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_CONFIG_NOSYSTEM=1",
+	)
+	return append(env, extra...)
+}
+
 func run(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), args[0], args[1:]...)
 	cmd.Dir = dir
+	cmd.Env = isolatedEnv()
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
