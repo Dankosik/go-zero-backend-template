@@ -58,7 +58,11 @@ func check(target []string) error {
 		}
 		if pkg.ForTest == "" && (strings.HasSuffix(from, "/cmd/api") || strings.HasSuffix(from, "/producer")) {
 			for _, dep := range pkg.Deps {
-				if strings.HasPrefix(dep, "github.com/pressly/goose/") || strings.HasPrefix(dep, "github.com/nats-io/nats.go") {
+				if strings.HasPrefix(dep, "github.com/pressly/goose/") ||
+					strings.HasPrefix(dep, "github.com/nats-io/nats.go") ||
+					strings.HasPrefix(dep, module+"internal/platform/mail/template") ||
+					strings.HasPrefix(dep, module+"internal/platform/mail/worker") ||
+					strings.HasPrefix(dep, module+"internal/platform/mail/resend") {
 					return fmt.Errorf("%s links %s", name, dep)
 				}
 			}

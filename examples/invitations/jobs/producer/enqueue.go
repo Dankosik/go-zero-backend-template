@@ -2,19 +2,20 @@ package producer
 
 import (
 	"context"
+	"time"
 
 	"example.com/backend/internal/platform/jobs/enqueue"
+	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	"github.com/jackc/pgx/v5"
 )
 
-const AccessSQL = "SELECT " + enqueue.InsertAccess + `
-	AND has_column_privilege('app.invitation_dispatch', 'invitation_id', 'INSERT')`
-
-type Dispatch struct {
-	InvitationID string `json:"invitation_id"`
-}
-
-func (Dispatch) Kind() string { return "invitation_dispatch_v1" }
+const (
+	AccessSQL    = "SELECT " + mailenqueue.AccessSQL
+	SendWindow   = 24 * time.Hour
+	TemplateName = "invitation"
+	TemplateV1   = int64(1)
+	SourceKind   = "invitation"
+)
 
 func New() (func(context.Context, pgx.Tx, string) error, error) {
 	client, err := enqueue.NewInserter()
@@ -22,10 +23,14 @@ func New() (func(context.Context, pgx.Tx, string) error, error) {
 		return nil, err
 	}
 	return func(ctx context.Context, tx pgx.Tx, id string) error {
-		if _, err := tx.Exec(ctx, "INSERT INTO app.invitation_dispatch (invitation_id) VALUES ($1)", id); err != nil {
-			return err
-		}
-		_, err := client.InsertTx(ctx, tx, Dispatch{InvitationID: id}, nil)
+		_, _, err := mailenqueue.RecordTx(ctx, tx, client, mailenqueue.Spec{
+			DeliveryKey:     "invitation:" + id,
+			SourceKind:      SourceKind,
+			SourceID:        id,
+			TemplateName:    TemplateName,
+			TemplateVersion: TemplateV1,
+			SendBy:          time.Now().UTC().Add(SendWindow),
+		})
 		return err
 	}, nil
 }

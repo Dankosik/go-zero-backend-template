@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/jobs/enqueue"
@@ -41,6 +42,16 @@ func TestWorkerRefusesEmptyRegistryAndEarlyStop(t *testing.T) {
 		t.Error("work admitted during stop")
 		return nil
 	}))
+	invalid := jobs.NewRegistry()
+	jobs.Register(invalid, "default", 1, river.WorkFunc(func(context.Context, *river.Job[args]) error { return nil }))
+	invalid.SetStopBudget(3*time.Second, 3*time.Second)
+	if err := jobs.Run(t.Context(), nil, invalid); !errors.Is(err, jobs.ErrRegistry) {
+		t.Fatalf("invalid stop budget returned %v", err)
+	}
+	invalid.SetStopBudget(-time.Second, 2*time.Second)
+	if err := jobs.Run(t.Context(), nil, invalid); !errors.Is(err, jobs.ErrRegistry) {
+		t.Fatalf("negative stop budget returned %v", err)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if err := jobs.Run(ctx, nil, registry); !errors.Is(err, context.Canceled) {

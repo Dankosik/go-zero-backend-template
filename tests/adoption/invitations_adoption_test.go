@@ -45,8 +45,11 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 	commands := "./" + filepath.Join(productService, profile, "cmd")
 	deps := run(t, dir, "go", "list", "-deps", commands+"/api")
 	const jobs = "example.org/acme/internal/platform/jobs"
+	const mailPkg = "example.org/acme/internal/platform/mail"
 	for dep := range strings.Lines(deps) {
 		if name := strings.TrimSpace(dep); strings.HasPrefix(name, jobs) && name != jobs+"/enqueue" {
+			t.Fatalf("producer API pulled in %s", name)
+		} else if strings.HasPrefix(name, mailPkg) && name != mailPkg+"/enqueue" {
 			t.Fatalf("producer API pulled in %s", name)
 		}
 	}
@@ -54,6 +57,9 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 		strings.Contains(deps, "example.org/acme/internal/platform/delegation") ||
 		strings.Contains(deps, "example.org/acme/internal/platform/peer") {
 		t.Fatal("unexpected enqueue or delegation dependencies")
+	}
+	if strings.Contains(deps, mailPkg+"/enqueue") != (profile == "jobs") {
+		t.Fatal("unexpected mail enqueue dependencies")
 	}
 	for _, binary := range []string{"api", "migrate"} {
 		path := l.scratch + "/" + binary
@@ -78,7 +84,7 @@ func (l *lab) copyInvitations(t *testing.T, profile string) {
 	switch profile {
 	case "jobs":
 		product = append(product, "jobs")
-		platform = append(platform, "jobs")
+		platform = append(platform, "jobs", "mail")
 	case "events":
 		product = append(product, "events/cmd", "events/api", "events/contract", "events/producer", "events/migrations")
 		platform = append(platform, "event", "outbox/record", "jobs/enqueue", "jobs/migrate")

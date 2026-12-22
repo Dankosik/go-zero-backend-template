@@ -1,20 +1,31 @@
-SELECT has_column_privilege('invitations_app', 'app.invitation_dispatch', 'invitation_id', 'INSERT')
-AND NOT has_column_privilege('invitations_app', 'app.invitation_dispatch', 'prepare_by', 'INSERT')
-AND NOT has_column_privilege('invitations_app', 'app.invitation_dispatch', 'prepared_at', 'INSERT')
-AND NOT has_column_privilege('invitations_app', 'app.invitation_dispatch', 'cancelled_at', 'INSERT')
-AND NOT has_any_column_privilege('invitations_app', 'app.invitation_dispatch', 'SELECT,UPDATE')
-AND NOT has_table_privilege('invitations_app', 'app.invitation_dispatch', 'DELETE,TRUNCATE')
-AND has_table_privilege('invitations_worker', 'app.dispatch_access', 'SELECT')
+SELECT (SELECT bool_and(has_column_privilege('invitations_app', 'app.mail_deliveries', col, 'INSERT'))
+        FROM unnest(ARRAY['delivery_id','delivery_key','source_kind','source_id',
+            'template_name','template_version','send_by']) AS col)
+AND (SELECT bool_and(NOT has_column_privilege('invitations_app', 'app.mail_deliveries', col, 'INSERT'))
+        FROM unnest(ARRAY['status','dedupe_scope','request_sha256','active_attempt_id','attempt_count',
+            'first_attempted_at','last_attempted_at','uncertain_since',
+            'provider_name','provider_message_id','provider_replayed',
+            'cancel_reason','last_error_code','river_job_id','created_at','accepted_at','finalized_at']) AS col)
+AND NOT has_any_column_privilege('invitations_app', 'app.mail_deliveries', 'SELECT,UPDATE')
+AND NOT has_table_privilege('invitations_app', 'app.mail_deliveries', 'DELETE,TRUNCATE')
+AND has_table_privilege('invitations_worker', 'app.invitation_mail_source', 'SELECT')
 AND NOT has_any_column_privilege('invitations_worker', 'app.invitations', 'SELECT,INSERT,UPDATE')
-AND NOT has_any_column_privilege('invitations_worker', 'app.dispatch_access', 'INSERT,UPDATE')
-AND NOT has_table_privilege('invitations_worker', 'app.dispatch_access', 'DELETE')
-AND has_table_privilege('invitations_worker', 'app.invitation_dispatch', 'SELECT')
-AND has_column_privilege('invitations_worker', 'app.invitation_dispatch', 'prepared_at', 'UPDATE')
-AND has_column_privilege('invitations_worker', 'app.invitation_dispatch', 'cancelled_at', 'UPDATE')
-AND NOT has_column_privilege('invitations_worker', 'app.invitation_dispatch', 'prepare_by', 'UPDATE')
-AND NOT has_column_privilege('invitations_worker', 'app.invitation_dispatch', 'invitation_id', 'UPDATE')
-AND NOT has_any_column_privilege('invitations_worker', 'app.invitation_dispatch', 'INSERT')
-AND NOT has_table_privilege('invitations_worker', 'app.invitation_dispatch', 'DELETE,TRUNCATE')
+AND NOT has_any_column_privilege('invitations_worker', 'app.invitation_mail_source', 'INSERT,UPDATE')
+AND NOT has_table_privilege('invitations_worker', 'app.invitation_mail_source', 'DELETE')
+AND has_table_privilege('invitations_worker', 'app.mail_deliveries', 'SELECT')
+AND (SELECT bool_and(has_column_privilege('invitations_worker', 'app.mail_deliveries', col, 'UPDATE'))
+        FROM unnest(ARRAY['status','dedupe_scope','request_sha256','active_attempt_id','attempt_count',
+            'first_attempted_at','last_attempted_at','uncertain_since',
+            'provider_name','provider_message_id','provider_replayed',
+            'cancel_reason','last_error_code','river_job_id','accepted_at','finalized_at']) AS col)
+AND (SELECT bool_and(NOT has_column_privilege('invitations_worker', 'app.mail_deliveries', col, 'UPDATE'))
+        FROM unnest(ARRAY['delivery_id','delivery_key','source_kind','source_id',
+            'template_name','template_version','send_by','created_at']) AS col)
+AND NOT has_any_column_privilege('invitations_worker', 'app.mail_deliveries', 'INSERT')
+AND NOT has_table_privilege('invitations_worker', 'app.mail_deliveries', 'DELETE,TRUNCATE')
 AND EXISTS (SELECT FROM pg_catalog.pg_constraint
-            WHERE conrelid='app.invitation_dispatch'::regclass AND contype='p'
-              AND convalidated AND NOT condeferrable AND pg_get_constraintdef(oid)='PRIMARY KEY (invitation_id)')
+            WHERE conrelid='app.mail_deliveries'::regclass AND contype='p'
+              AND convalidated AND NOT condeferrable AND pg_get_constraintdef(oid)='PRIMARY KEY (delivery_id)')
+AND EXISTS (SELECT FROM pg_catalog.pg_constraint
+            WHERE conrelid='app.mail_deliveries'::regclass AND contype='u'
+              AND convalidated AND NOT condeferrable AND pg_get_constraintdef(oid)='UNIQUE (delivery_key)')

@@ -43,7 +43,7 @@ func GetReservation(ctx context.Context, pool *pgxpool.Pool, member Staff, reser
 	return room, err
 }
 
-func Reserve(ctx context.Context, pool *pgxpool.Pool, member Staff, key, room string) (string, error) {
+func Reserve(ctx context.Context, pool *pgxpool.Pool, member Staff, key, room string, afterReserve func(context.Context, pgx.Tx, string) error) (string, error) {
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return "", err
@@ -84,6 +84,11 @@ func Reserve(ctx context.Context, pool *pgxpool.Pool, member Staff, key, room st
 	}
 	if err != nil {
 		return "", err
+	}
+	if afterReserve != nil {
+		if err := afterReserve(ctx, tx, id); err != nil {
+			return "", err
+		}
 	}
 	if err := postgres.Commit(ctx, tx); err != nil {
 		return "", err

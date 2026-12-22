@@ -23,6 +23,8 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+type Delivery = svc.Delivery
+
 type ServerConfig struct {
 	Server   local.Server
 	TLS      peer.TLS
@@ -32,18 +34,34 @@ type ServerConfig struct {
 
 type Handler struct {
 	bookingv1.UnimplementedBookingServiceServer
-	pool *pgxpool.Pool
+	pool         *pgxpool.Pool
+	afterReserve func(context.Context, pgx.Tx, string) error
 }
 
 func NewHandler(pool *pgxpool.Pool) (*Handler, error) {
+	return NewHandlerWithDelivery(pool, nil)
+}
+
+func NewHandlerWithDelivery(pool *pgxpool.Pool, delivery *Delivery) (*Handler, error) {
 	if pool == nil {
 		return nil, errors.New("booking RPC requires a database pool")
 	}
-	return &Handler{pool: pool}, nil
+	if err := delivery.Validate(); err != nil {
+		return nil, err
+	}
+	h := &Handler{pool: pool}
+	if delivery != nil {
+		h.afterReserve = delivery.Enqueue
+	}
+	return h, nil
 }
 
 func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, pool *pgxpool.Pool) (*zrpc.RpcServer, error) {
-	handler, err := NewHandler(pool)
+	return NewServerWithDelivery(ctx, cfg, trust, pool, nil)
+}
+
+func NewServerWithDelivery(ctx context.Context, cfg ServerConfig, trust *identity.Trust, pool *pgxpool.Pool, delivery *Delivery) (*zrpc.RpcServer, error) {
+	handler, err := NewHandlerWithDelivery(pool, delivery)
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +72,11 @@ func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, poo
 	if err != nil {
 		return nil, err
 	}
-	if _, err := pool.Exec(ctx, svc.ReservationProjection+" FOR UPDATE OF m"); err != nil {
+	var accessSQL string
+	if delivery != nil {
+		accessSQL = delivery.AccessSQL
+	}
+	if err := svc.CheckReservationAccess(ctx, pool, accessSQL); err != nil {
 		return nil, err
 	}
 	server, err := peer.NewTLSServer("booking-rpc", cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
@@ -65,18 +87,18 @@ func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, poo
 	}
 	server.AddUnaryInterceptors(
 		guard.UnaryServerInterceptor(),
-		readinessInterceptor(trust, pool),
+		readinessInterceptor(trust, pool, accessSQL),
 	)
 	return server, nil
 }
 
-func readinessInterceptor(trust *identity.Trust, pool *pgxpool.Pool) grpc.UnaryServerInterceptor {
+func readinessInterceptor(trust *identity.Trust, pool *pgxpool.Pool, accessSQL string) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
 		if info.FullMethod == health.Health_Check_FullMethodName {
 			if trust != nil && trust.Ready(ctx) != nil {
 				return &health.HealthCheckResponse{Status: health.HealthCheckResponse_NOT_SERVING}, nil
 			}
-			if _, err := pool.Exec(ctx, svc.ReservationProjection+" FOR UPDATE OF m"); err != nil {
+			if svc.CheckReservationAccess(ctx, pool, accessSQL) != nil {
 				return &health.HealthCheckResponse{Status: health.HealthCheckResponse_NOT_SERVING}, nil
 			}
 		}
@@ -119,7 +141,7 @@ func (h *Handler) CreateReservation(ctx context.Context, req *bookingv1.CreateRe
 	if !validUUID(key) || room == "" {
 		return nil, status.Error(codes.InvalidArgument, "invalid_request")
 	}
-	id, err := svc.Reserve(ctx, h.pool, member, key, room)
+	id, err := svc.Reserve(ctx, h.pool, member, key, room, h.afterReserve)
 	if err != nil {
 		return nil, rpcError(ctx, err)
 	}

@@ -14,7 +14,7 @@ An administrator creates an invitation with `POST /v1/invitations`. A 201 respon
 | API | What a successful write records | Still to supply |
 | --- | --- | --- |
 | [Base](cmd/api/) | Invitation and receipt | Account administration, membership policy, retention and any delivery requirement |
-| [Jobs](jobs/) | Also a local dispatch record and River job | [Worker settings](jobs/cmd/worker/worker.yaml), recipient policy and actual mail delivery |
+| [Jobs](jobs/) | Also a durable mail delivery row and River mail job | [Worker settings](jobs/cmd/worker/worker.yaml), sender domain, Resend API key and product templates |
 | [Events](events/) | Also an Outbox obligation and publication job | Relay process, stream and consumer settings, subscriber and its own database |
 
 Choose one [copy recipe](../../docs/development/README.md#take-the-protected-operation). The two extensions each own migration 00003. Combining their effects requires an explicit product decision, grants, SQL history and verification query. When HTTP entry and invitation ownership live in separate services, copy [rpc/](rpc/README.md) with [delegation](../../internal/platform/delegation/README.md). The [browser example](../browser-confirm/) exposes a different action, `POST /v1/confirm`.

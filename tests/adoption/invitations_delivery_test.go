@@ -64,9 +64,18 @@ func (i *invitations) runDispatch(t *testing.T) {
 	i.compile(t, i.checkout, i.scratch+"/worker", "build", "./"+productService+"/jobs/cmd/worker")
 	config := i.scratch + "/invitations_worker"
 	password := probe.Password()
+	mailKey := probe.Password()
 	write(t, config+"/password", password)
 	write(t, config+"/ca.crt", read(t, i.scratch+"/probe/ca.crt"))
+	write(t, config+"/mail.crt", probe.IssueTLS(t, i.scratch, "mail"))
+	write(t, i.scratch+"/mail/api_key", mailKey)
+	write(t, config+"/mail_api_key", mailKey)
 	write(t, config+"/worker.yaml", read(t, i.checkout+"/"+productService+"/jobs/cmd/worker/worker.yaml"))
+	mailSrv := i.start(t, "65532:65532", "/case", []string{
+		"--mount", bind(i.scratch+"/case", "/case"),
+		"--mount", bind(i.scratch+"/mail", "/mail"),
+	}, i.runtime, "-test.v", "-test.timeout=15m", "-test.run=^TestInvitationMailProvider$")
+	waitLog(t, mailSrv, "mail ready")
 	i.psql(t, "invitations", fmt.Sprintf(`ALTER ROLE invitations_worker PASSWORD '%s';
 		GRANT CONNECT ON DATABASE invitations TO invitations_worker;`, password))
 	id := i.start(t, "65532:65532", "/worker", []string{
@@ -75,15 +84,17 @@ func (i *invitations) runDispatch(t *testing.T) {
 		"--mount", bind(config, "/config"),
 	}, i.runtime, "-f", "/config/worker.yaml")
 	deadline := time.Now().Add(20 * time.Second)
-	for i.psql(t, "invitations", `SELECT count(*) FROM app.invitation_dispatch d
-		JOIN app.river_job j ON j.args->>'invitation_id'=d.invitation_id::text
-		WHERE d.prepared_at IS NOT NULL AND d.cancelled_at IS NULL AND j.state='completed'`) != "1" {
+	for i.psql(t, "invitations", `SELECT count(*) FROM app.mail_deliveries d
+		JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.status='accepted' AND d.provider_name='resend' AND d.provider_message_id='adopt-msg-1'
+			AND d.accepted_at IS NOT NULL AND d.finalized_at IS NOT NULL AND j.state='completed'`) != "1" {
 		if time.Now().After(deadline) || docker(t, "inspect", "--format", "{{.State.Running}}", id) != "true" {
-			t.Fatal("worker did not complete the dispatch")
+			t.Fatal("worker did not complete the mail delivery")
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	stop(t, id)
+	i.output(t, id)
 	if i.psql(t, "postgres", "SELECT count(*) FROM pg_stat_activity WHERE usename='invitations_worker'") != "0" {
 		t.Fatal("worker kept a session after shutdown")
 	}
@@ -98,9 +109,11 @@ func (i *invitations) obligation(t *testing.T, profile string) string {
 		WHERE (SELECT count(*) FROM app.invitations)=1 AND (SELECT count(*) FROM app.request_receipt)=1
 			AND (SELECT count(*) FROM app.river_job)=1 AND j.state='available' AND j.attempt=0`
 	if profile == "jobs" {
-		query += ` AND j.kind='invitation_dispatch_v1' AND j.args->>'invitation_id'=i.id::text
-			AND (SELECT count(*)=1 AND bool_and(invitation_id=i.id AND prepared_at IS NULL)
-				FROM app.invitation_dispatch)`
+		query += ` AND j.kind='mail_send_v1' AND j.queue='mail'
+			AND (SELECT count(*)=1 AND bool_and(source_kind='invitation' AND source_id=i.id
+				AND delivery_key='invitation:'||i.id::text AND template_name='invitation'
+				AND template_version=1 AND status='pending' AND j.args->>'delivery_id'=delivery_id::text)
+				FROM app.mail_deliveries)`
 	} else {
 		query += ` AND j.kind='publish_event_v1' AND j.args->>'destination'='INVITATIONS'
 			AND j.args->>'subject'='invitations.created.v1'

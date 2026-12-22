@@ -1,0 +1,5 @@
+Your room reservation is confirmed.
+
+Office: {{.Office}}
+Room: {{.Room}}
+Reservation ID: {{.ReservationID}}

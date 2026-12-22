@@ -40,5 +40,6 @@ Call [`telemetry.Start`](../../internal/platform/telemetry/telemetry.go) once at
 {"content":"http request","method":"POST","route":"/v1/invitations","status":500,"code":"outcome_unknown","caller_kind":"user","access_reason":"allowed","op_ref":"0123456789abcdef","op_outcome":"unknown"}
 {"content":"http request","method":"POST","route":"/v1/invitations","status":201,"caller_kind":"user","access_reason":"allowed","op_ref":"0123456789abcdef","op_outcome":"replayed"}
 {"content":"rpc client","peer":"catalog","rpc_method":"/catalog.v1.CatalogService/GetOffer","grpc_code":"DeadlineExceeded","outcome":"timeout"}
-{"content":"river attempt","job_id":42,"queue":"default","kind":"invitation_dispatch_v1","attempt":1,"max_attempts":10,"exhausted":false,"outcome":"success","op_ref":"0123456789abcdef"}
+{"content":"river attempt","job_id":42,"queue":"mail","kind":"mail_send_v1","attempt":1,"max_attempts":10,"exhausted":false,"outcome":"success","op_ref":"0123456789abcdef"}
+{"content":"river attempt","job_id":43,"queue":"mail","kind":"mail_send_v1","attempt":2,"max_attempts":10,"exhausted":false,"outcome":"cancelled","reason":"mail_conflict"}
 ```

@@ -90,7 +90,7 @@ func CreateReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
-		id, err := svc.Reserve(r.Context(), s.Pool, member, key, req.Room)
+		id, err := svc.Reserve(r.Context(), s.Pool, member, key, req.Room, s.AfterReserve)
 		if err != nil {
 			problem(w, r, err)
 			return

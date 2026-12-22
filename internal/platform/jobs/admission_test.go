@@ -39,11 +39,23 @@ func TestLateAdmissionWaitsForRiverStopWithinDrain(t *testing.T) {
 		if err := a.Work(t.Context(), nil, next); err == nil || time.Since(start) >= 3*time.Second {
 			t.Errorf("late admission without River cancellation returned %v after %v", err, time.Since(start))
 		}
+		mailSoftStop, mailDrain := 6*time.Second, 8*time.Second
+		mailAdmission := admission{parent: parent, stopWait: mailSoftStop + (mailDrain-mailSoftStop)/2}
+		mailCtx, mailCancel := context.WithCancel(t.Context())
+		time.AfterFunc(mailSoftStop, mailCancel)
+		if err := mailAdmission.Work(mailCtx, nil, next); err != context.Canceled || mailCtx.Err() == nil {
+			t.Errorf("mail late admission returned %v before 6s SoftStopTimeout", err)
+		}
+		mailStart := time.Now()
+		if err := mailAdmission.Work(t.Context(), nil, next); err == nil || time.Since(mailStart) <= mailSoftStop || time.Since(mailStart) >= mailDrain {
+			t.Errorf("mail late admission without cancel returned %v after %v", err, time.Since(mailStart))
+		}
 	})
 }
 
 func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 	log := logtest.NewCollector(t)
+	local.InstallSafeLogger()
 	cause := errors.New("stop")
 	private := errors.New("private")
 	for _, tc := range []struct {
@@ -61,6 +73,14 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 		{ErrNotAuthorized, ErrNotAuthorized, "failed"},
 		{ErrBrokerUnavailable, ErrBrokerUnavailable, "failed"},
 		{ErrUnconfirmed, ErrUnconfirmed, "failed"},
+		{fmt.Errorf("private: %w", ErrMailUnconfirmed), ErrMailUnconfirmed, "failed"},
+		{ErrMailRateLimited, ErrMailRateLimited, "failed"},
+		{ErrMailAuthOrDomain, ErrMailAuthOrDomain, "failed"},
+		{river.JobCancel(ErrMailRejected), river.JobCancel(ErrMailRejected), "cancelled"},
+		{fmt.Errorf("private: %w", river.JobCancel(ErrMailConflict)), river.JobCancel(ErrMailConflict), "cancelled"},
+		{river.JobCancel(fmt.Errorf("private: %w", ErrMailReconciliationRequired)), river.JobCancel(ErrMailReconciliationRequired), "cancelled"},
+		{river.JobCancel(errors.Join(ErrMailRejected, private)), river.JobCancel(errFailed), "cancelled"},
+		{errors.Join(river.JobCancel(ErrMailRejected), private), errFailed, "failed"},
 		{errors.Join(ErrNotAuthorized, private), errFailed, "failed"},
 		{fmt.Errorf("private: %w", postgres.ErrCommitUnknown), errCommitUnknown, "failed"},
 		{fmt.Errorf("private: %w", postgres.ErrTarget), errTargetRejected, "failed"},
@@ -83,8 +103,12 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 		if !errors.Is(err, tc.want) || err.Error() != tc.want.Error() {
 			t.Errorf("worker returned %v, got %v, want %v", tc.returned, err, tc.want)
 		}
+		wantReason := tc.want.Error()
+		if tc.outcome == "cancelled" {
+			wantReason = errors.Unwrap(tc.want).Error()
+		}
 		var entry struct{ Outcome, Reason string }
-		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != tc.outcome || entry.Reason != tc.want.Error() || strings.Contains(log.String(), "private") {
+		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != tc.outcome || entry.Reason != wantReason || strings.Contains(log.String(), "private") {
 			t.Errorf("worker returned %v, unexpected attempt log %s", tc.returned, log.String())
 		}
 	}
