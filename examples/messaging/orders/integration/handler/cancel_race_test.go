@@ -954,11 +954,18 @@ func TestDraftCancelTransition(t *testing.T) {
 			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.status='cancelled')
 			EXECUTE FUNCTION app.abort_cancel_commit()`)
 		check(t, err)
+		dropAbortTrigger := func() {
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cleanCancel()
+			if _, err := observer.Exec(cleanCtx, `DROP TRIGGER IF EXISTS abort_cancel_commit ON app.order_draft;
+				DROP FUNCTION IF EXISTS app.abort_cancel_commit()`); err != nil {
+				t.Errorf("drop abort_cancel_commit: %v", err)
+			}
+		}
+		t.Cleanup(dropAbortTrigger)
 		abortRaw := uuid.NewString()
 		problem(t, cancelDraft(t.Context(), replica, draftContended.DraftID, 1, record(abortRaw, "aborted")), http.StatusServiceUnavailable, "dependency_unavailable")
-		_, err = observer.Exec(t.Context(), `DROP TRIGGER abort_cancel_commit ON app.order_draft;
-			DROP FUNCTION app.abort_cancel_commit()`)
-		check(t, err)
+		dropAbortTrigger()
 		assertSQLTrue(t, observer, `SELECT status='draft' AND revision=1 FROM app.order_draft WHERE draft_id=$1`, draftContended.DraftID)
 		if w := cancelDraft(t.Context(), replica, draftContended.DraftID, 1, record(abortRaw, "created")); w.Code != http.StatusOK {
 			t.Fatalf("retry after commit abort got %d %s", w.Code, w.Body.String())
@@ -1038,6 +1045,76 @@ func TestDraftCancelTransition(t *testing.T) {
 			if gotMetrics[k] != wantCount {
 				t.Fatalf("idempotency_outcomes_total[%q] = %d, want %d (all=%v)", k, gotMetrics[k], wantCount, gotMetrics)
 			}
+		}
+	})
+
+	t.Run("refusal_leaves_key_unbound_across_extend", func(t *testing.T) {
+		reset(t)
+		service, replica := mountWithConfig(t, cluster.Config("orders_app"), target, buyer.Access(""))
+		draft := createDraft(t, replica)
+
+		cancelKey := `"` + uuid.NewString() + `"`
+		problem(t, cancelDraft(t.Context(), replica, draft.DraftID, 2, cancelKey), http.StatusConflict, "version_conflict")
+		assertSQLTrue(t, observer, `SELECT status='draft' AND revision=1 FROM app.order_draft WHERE draft_id=$1`, draft.DraftID)
+		assertSQLTrue(t, observer, `SELECT NOT EXISTS(SELECT FROM app.request_receipt WHERE operation='cancel_draft')`)
+		if got := transitionCount(t, observer); got != 0 {
+			t.Fatalf("expected 0 transitions after 409 refusal, got %d", got)
+		}
+
+		tx, err := service.Drafts.Store.Pool.Begin(t.Context())
+		check(t, err)
+		defer func() { _ = tx.Rollback(t.Context()) }()
+		check(t, expiry.Extend(t.Context(), tx, service.Drafts.Store.Inserter, expiry.DraftExpiryCheck{
+			TenantID: "10000000-0000-4000-8000-000000000001",
+			DraftID:  draft.DraftID,
+			Revision: 1,
+		}, draft.ExpiresAt.Add(15*time.Minute)))
+		check(t, tx.Commit(t.Context()))
+		assertSQLTrue(t, observer, `SELECT status='draft' AND revision=2 FROM app.order_draft WHERE draft_id=$1`, draft.DraftID)
+		assertSQLTrue(t, observer, `SELECT count(*)=2 FROM app.river_job WHERE kind='order_draft_expiry_v1'`)
+		if got := transitionCount(t, observer); got != 1 {
+			t.Fatalf("expected 1 transition after extend, got %d", got)
+		}
+
+		accepted := cancelDraft(t.Context(), replica, draft.DraftID, 2, cancelKey)
+		if accepted.Code != http.StatusOK {
+			t.Fatalf("cancel after extend with unbound key got %d %s", accepted.Code, accepted.Body.String())
+		}
+		var canceled repository.CancelResponse
+		check(t, json.Unmarshal(accepted.Body.Bytes(), &canceled))
+		if canceled != (repository.CancelResponse{DraftID: draft.DraftID, Status: "cancelled", Revision: 3}) {
+			t.Fatalf("unexpected cancel response after extend: %+v", canceled)
+		}
+		assertSQLTrue(t, observer, `SELECT status='cancelled' AND revision=3 FROM app.order_draft WHERE draft_id=$1`, draft.DraftID)
+		assertSQLTrue(t, observer, `SELECT count(*)=1 FROM app.request_receipt WHERE operation='cancel_draft'`)
+		if got := transitionCount(t, observer); got != 2 {
+			t.Fatalf("expected 2 transitions after extend and cancel, got %d", got)
+		}
+
+		replay := cancelDraft(t.Context(), replica, draft.DraftID, 2, cancelKey)
+		if replay.Code != http.StatusOK || !bytes.Equal(replay.Body.Bytes(), accepted.Body.Bytes()) {
+			t.Fatalf("replay after extend cancel got %d %s", replay.Code, replay.Body.String())
+		}
+		assertSQLTrue(t, observer, `SELECT status='cancelled' AND revision=3 FROM app.order_draft WHERE draft_id=$1`, draft.DraftID)
+		assertSQLTrue(t, observer, `SELECT count(*)=1 FROM app.request_receipt WHERE operation='cancel_draft'`)
+		if got := transitionCount(t, observer); got != 2 {
+			t.Fatalf("replay must not trigger another transition, got %d", got)
+		}
+
+		_, err = observer.Exec(t.Context(), `UPDATE app.river_job SET scheduled_at=now() WHERE kind='order_draft_expiry_v1'`)
+		check(t, err)
+		stopWorker := startExpiryWorker(t, cluster)
+		awaitSQL(t, observer, `SELECT count(*)=2 FROM app.river_job WHERE kind='order_draft_expiry_v1' AND state='completed' AND attempt=1`)
+		stopWorker()
+		assertSQLTrue(t, observer, `SELECT status='cancelled' AND revision=3 FROM app.order_draft WHERE draft_id=$1`, draft.DraftID)
+		assertSQLTrue(t, observer, `SELECT count(*)=1 FROM app.request_receipt WHERE operation='cancel_draft'`)
+		if got := transitionCount(t, observer); got != 2 {
+			t.Fatalf("scheduled expiry jobs must not mutate cancelled draft, got %d transitions", got)
+		}
+
+		afterWorkerReplay := cancelDraft(t.Context(), replica, draft.DraftID, 2, cancelKey)
+		if afterWorkerReplay.Code != http.StatusOK || !bytes.Equal(afterWorkerReplay.Body.Bytes(), accepted.Body.Bytes()) {
+			t.Fatalf("replay after expiry jobs got %d %s", afterWorkerReplay.Code, afterWorkerReplay.Body.String())
 		}
 	})
 }

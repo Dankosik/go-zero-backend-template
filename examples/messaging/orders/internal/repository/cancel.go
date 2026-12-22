@@ -41,12 +41,25 @@ type CancelIntent struct {
 	ExpectedRevision int64  `json:"expectedRevision"`
 }
 
+func (i CancelIntent) Valid() bool {
+	return validCanonicalUUID(i.DraftID) && i.ExpectedRevision >= 1 && i.ExpectedRevision < math.MaxInt64
+}
+
 type CancelRequest struct {
 	TenantID    string
 	PrincipalID string
 	Key         string
 	Intent      CancelIntent
 	CanOrder    func(uuid.UUID) bool
+}
+
+func (r CancelRequest) Scope() idempotency.Scope {
+	return idempotency.Scope{
+		TenantID:    r.TenantID,
+		PrincipalID: r.PrincipalID,
+		Operation:   CancelOperation,
+		Key:         r.Key,
+	}
 }
 
 type CancelResponse struct {
@@ -86,19 +99,13 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 	if req.CanOrder == nil || !validCanonicalUUID(req.TenantID) || !validCanonicalUUID(req.PrincipalID) {
 		return CancelResponse{}, "", ErrForbidden
 	}
-	if !validCanonicalUUID(req.Key) || !validCanonicalUUID(req.Intent.DraftID) ||
-		req.Intent.ExpectedRevision < 1 || req.Intent.ExpectedRevision == math.MaxInt64 {
+	if !validCanonicalUUID(req.Key) || !req.Intent.Valid() {
 		return CancelResponse{}, "", ErrInvalidInput
 	}
 	if s.Pool == nil {
 		return CancelResponse{}, "", ErrUnavailable
 	}
-	scope := idempotency.Scope{
-		TenantID:    req.TenantID,
-		PrincipalID: req.PrincipalID,
-		Operation:   CancelOperation,
-		Key:         req.Key,
-	}
+	scope := req.Scope()
 	if local.OperationRef(parent) == "" {
 		parent = local.WithOperationRef(parent, scope.Ref())
 	}
@@ -120,17 +127,11 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 	if err != nil {
 		return CancelResponse{}, "", err
 	}
-	release := true
-	defer func() {
-		if release {
-			conn.Release()
-		}
-	}()
+	defer conn.Release()
 	lookupStart := time.Now()
 	saved, err := idempotency.Lookup(work, conn, scope)
 	if err == nil {
 		resp, replayErr := replayCancel(work, conn, req, saved)
-		release = false
 		conn.Release()
 		if replayErr = s.classifyAndObserveCancel(work, "replay", lookupStart, replayErr); replayErr != nil {
 			return CancelResponse{}, "", replayErr
@@ -138,11 +139,9 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 		return resp, idempotency.OutcomeReplayed, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		release = false
 		conn.Release()
 		return CancelResponse{}, "", s.classifyAndObserveCancel(work, "replay", lookupStart, err)
 	}
-	release = false
 
 	type writeOutcome struct {
 		resp    CancelResponse
@@ -219,8 +218,7 @@ func replayCancel(ctx context.Context, db idempotency.RowQuerier, req CancelRequ
 	_, err := saved.Match(func(version int, raw json.RawMessage) (bool, error) {
 		var original CancelIntent
 		if version != 1 || jsonv2.Unmarshal(raw, &original, jsonv2.RejectUnknownMembers(true)) != nil ||
-			!validCanonicalUUID(original.DraftID) || original.ExpectedRevision < 1 || original.ExpectedRevision == math.MaxInt64 ||
-			original.DraftID != resp.DraftID || original.ExpectedRevision+1 != resp.Revision {
+			!original.Valid() || original.DraftID != resp.DraftID || original.ExpectedRevision+1 != resp.Revision {
 			return false, idempotency.ErrUnresolved
 		}
 		return original == req.Intent, nil

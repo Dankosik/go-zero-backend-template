@@ -12,7 +12,7 @@ go test -count=1 -tags=integration -run '^TestDraftCancelTransition$' ./examples
 
 `TestOrdersReplay` builds [Catalog](../integration/cmd/catalog/main.go), provisions the Orders database and mounts the REST route on two independent service contexts. It blocks publication inside the winning transaction, observes two competing inserts waiting in PostgreSQL and checks the committed rows from a fresh connection. It also checks refusal, rollback, access revocation and replay with Catalog stopped. The [process rehearsal](../../../tests/e2e/messaging_test.go) exercises a lost COMMIT reply and the relay separately.
 
-`TestDraftCancelTransition` races `POST /v1/drafts/:draftId/cancel` against the real [expiry worker](internal/expiryworker/worker.go) with each side winning, holds a winning cancel at `COMMIT` to lose the database reply while a second replica replays the same key, checks the deadline boundary after a rolled-back row lock, checks an overdue draft while the worker is stopped, checks stale-revision delivery, revokes product access before replay and exercises readiness grant checks and lock timeouts.
+`TestDraftCancelTransition` races `POST /v1/drafts/:draftId/cancel` against the real [expiry worker](internal/expiryworker/worker.go) with each side winning, holds a winning cancel at `COMMIT` to lose the database reply while a second replica replays the same key, checks the deadline boundary after a rolled-back row lock, checks an overdue draft while the worker is stopped, checks stale-revision delivery, verifies that a `409` refusal leaves the key unbound across `expiry.Extend` before a successful cancel and replay, revokes product access before replay and exercises readiness grant checks, lock timeouts and observability.
 
 ## Save a draft
 
@@ -63,7 +63,7 @@ curl -i "http://127.0.0.1:8080/v1/drafts/$draft_id/cancel" \
   --data '{"expectedRevision":1}'
 ```
 
-The API looks up `cancel_draft` in `app.request_receipt` on the primary first. On a miss, `idempotency.SaveTx` elects one writer per `(tenant_id, principal_id, 'cancel_draft', idempotency_key)` before `SELECT ... FOR UPDATE` locks the draft row and `UPDATE app.order_draft` enforces `status = 'draft'`, `revision = expectedRevision` and `expires_at > clock_timestamp()`. Only an accepted `200` transition saves a receipt; `409` refusals roll back because `(status='draft', revision=R, clock_timestamp() < expires_at)` is monotonically irreversible. Both `Lookup` and the conflict branch of `SaveTx` authorize the saved draft's `principal_id` and `product_id` before comparing `{draftId, expectedRevision}` and return the historical receipt without reading live `status` or `revision`.
+The API looks up `cancel_draft` in `app.request_receipt` on the primary first. On a miss, `idempotency.SaveTx` elects one writer per `(tenant_id, principal_id, 'cancel_draft', idempotency_key)` before `SELECT ... FOR UPDATE` locks the draft row and `UPDATE app.order_draft` enforces `status = 'draft'`, `revision = expectedRevision` and `expires_at > clock_timestamp()`. Only a successful `200` cancellation binds the idempotency key and saves a receipt. Refusals (`403`, `404`, `409`) roll back and leave the key unbound, so a retry evaluates current access, state, revision and deadline again (for example, after `expiry.Extend` raises the draft to `expectedRevision` with a future deadline, the same unbound key can succeed). Both `Lookup` and the conflict branch of `SaveTx` authorize the saved draft's `principal_id` and `product_id` before comparing `{draftId, expectedRevision}` and return the historical receipt without reading live `status` or `revision`.
 
 | Status | Meaning |
 | --- | --- |
@@ -71,8 +71,8 @@ The API looks up `cancel_draft` in `app.request_receipt` on the primary first. O
 | 400 | Invalid key, draft ID, query string or `expectedRevision`. |
 | 401 / 403 | Missing credentials, missing grant or revoked access to the saved or requested draft's product. |
 | 404 | Draft absent or owned by another principal. |
-| 409 `conflict` | The draft is already expired or past PostgreSQL `clock_timestamp()`. |
-| 409 `version_conflict` | The draft is no longer at `expectedRevision` or is already cancelled under another key. |
+| 409 `conflict` | The draft is already expired or past PostgreSQL `clock_timestamp()`. Leaves the key unbound. |
+| 409 `version_conflict` | The draft is not at `expectedRevision` or is already cancelled under another key. Leaves the key unbound. |
 | 422 `idempotency_payload_mismatch` | The caller can access both targets and this key was committed for a different draft or revision. |
 | 500 `outcome_unknown` | Commit outcome is unknown; retry only the original request and key on the primary. |
 | 503 `dependency_unavailable` | Database unavailable or lock wait exceeded `lock_timeout`; retry with the same key. |

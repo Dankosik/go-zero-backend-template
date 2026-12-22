@@ -3,7 +3,6 @@ package handler
 import (
 	"context"
 	"errors"
-	"math"
 	"net/http"
 
 	"example.com/backend/examples/messaging/orders/internal/logic"
@@ -119,33 +118,30 @@ func Register(server *rest.Server, drafts *logic.Drafts, limit int64, authorize 
 				web.Problem(w, http.StatusBadRequest)
 				return
 			}
-			opRef := idempotency.Scope{
+			req := repository.CancelRequest{
 				TenantID:    buyer.TenantID.String(),
 				PrincipalID: buyer.PrincipalID.String(),
-				Operation:   repository.CancelOperation,
 				Key:         key,
-			}.Ref()
+				CanOrder:    buyer.CanOrder,
+			}
+			opRef := req.Scope().Ref()
 			web.ObserveOperation(w, opRef, "")
 			ctx := local.WithOperationRef(r.Context(), opRef)
 			var body cancelInput
 			if !bindCancel(w, r, limit, &body) {
 				return
 			}
-			id, err := uuid.Parse(body.DraftID)
-			if err != nil || id == uuid.Nil || id.String() != body.DraftID ||
-				body.ExpectedRevision == nil || *body.ExpectedRevision < 1 || *body.ExpectedRevision == math.MaxInt64 {
+			if body.ExpectedRevision == nil {
 				web.Problem(w, http.StatusBadRequest)
 				return
 			}
-			req := repository.CancelRequest{
-				TenantID:    buyer.TenantID.String(),
-				PrincipalID: buyer.PrincipalID.String(),
-				Key:         key,
-				Intent: repository.CancelIntent{
-					DraftID:          body.DraftID,
-					ExpectedRevision: *body.ExpectedRevision,
-				},
-				CanOrder: buyer.CanOrder,
+			req.Intent = repository.CancelIntent{
+				DraftID:          body.DraftID,
+				ExpectedRevision: *body.ExpectedRevision,
+			}
+			if !req.Intent.Valid() {
+				web.Problem(w, http.StatusBadRequest)
+				return
 			}
 			result, outcome, err := drafts.Store.Cancel(ctx, req)
 			if err == nil {
@@ -153,43 +149,29 @@ func Register(server *rest.Server, drafts *logic.Drafts, limit int64, authorize 
 				web.JSON(w, http.StatusOK, result, "")
 				return
 			}
-			opOutcome := repository.CancelOperationOutcome(err)
+			web.ObserveOperation(w, opRef, repository.CancelOperationOutcome(err))
 			switch {
 			case errors.Is(err, repository.ErrUnknown), errors.Is(err, idempotency.ErrUnresolved):
-				web.ObserveOperation(w, opRef, opOutcome)
 				web.OutcomeUnknown(w)
 			case errors.Is(err, idempotency.ErrMismatch):
-				web.ObserveOperation(w, opRef, opOutcome)
 				web.PayloadMismatch(w)
 			case errors.Is(err, repository.ErrForbidden):
-				web.ObserveOperation(w, opRef, opOutcome)
 				web.Problem(w, http.StatusForbidden)
 			case errors.Is(err, repository.ErrNotFound):
-				web.ObserveOperation(w, opRef, opOutcome)
 				web.Problem(w, http.StatusNotFound)
 			case errors.Is(err, repository.ErrExpired):
-				web.ObserveOperation(w, opRef, opOutcome)
 				web.Problem(w, http.StatusConflict)
 			case errors.Is(err, repository.ErrVersionConflict):
-				web.ObserveOperation(w, opRef, opOutcome)
 				web.VersionConflict(w)
 			case errors.Is(err, repository.ErrInvalidInput):
-				web.ObserveOperation(w, opRef, opOutcome)
 				web.Problem(w, http.StatusBadRequest)
 			case errors.Is(err, repository.ErrInvariant):
-				web.ObserveOperation(w, opRef, opOutcome)
 				web.Problem(w, http.StatusInternalServerError)
 			case errors.Is(err, repository.ErrUnavailable):
-				web.ObserveOperation(w, opRef, opOutcome)
 				web.DependencyUnavailable(w)
-			case errors.Is(err, context.DeadlineExceeded), errors.Is(r.Context().Err(), context.DeadlineExceeded):
-				if opOutcome == "failed" {
-					opOutcome = "timeout"
-				}
-				web.ObserveOperation(w, opRef, opOutcome)
+			case errors.Is(err, context.DeadlineExceeded):
 				web.Problem(w, http.StatusGatewayTimeout)
 			default:
-				web.ObserveOperation(w, opRef, opOutcome)
 				web.DependencyUnavailable(w)
 			}
 		}},

@@ -89,3 +89,41 @@ func TestCancelOperationOutcome(t *testing.T) {
 		})
 	}
 }
+
+func TestCancelIntentAndScope(t *testing.T) {
+	const draftID = "40000000-0000-4000-8000-0000000000ab"
+	for _, tc := range []struct {
+		name   string
+		intent repository.CancelIntent
+		want   bool
+	}{
+		{"valid_min", repository.CancelIntent{DraftID: draftID, ExpectedRevision: 1}, true},
+		{"valid_max_minus_one", repository.CancelIntent{DraftID: draftID, ExpectedRevision: math.MaxInt64 - 1}, true},
+		{"zero_revision", repository.CancelIntent{DraftID: draftID, ExpectedRevision: 0}, false},
+		{"negative_revision", repository.CancelIntent{DraftID: draftID, ExpectedRevision: -1}, false},
+		{"max_int64_revision", repository.CancelIntent{DraftID: draftID, ExpectedRevision: math.MaxInt64}, false},
+		{"nil_draft_id", repository.CancelIntent{DraftID: uuid.Nil.String(), ExpectedRevision: 1}, false},
+		{"noncanonical_draft_id", repository.CancelIntent{DraftID: strings.ToUpper(draftID), ExpectedRevision: 1}, false},
+		{"empty_draft_id", repository.CancelIntent{DraftID: "", ExpectedRevision: 1}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.intent.Valid(); got != tc.want {
+				t.Fatalf("Valid() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	req := repository.CancelRequest{
+		TenantID:    "10000000-0000-4000-8000-0000000000ab",
+		PrincipalID: "20000000-0000-4000-8000-0000000000cd",
+		Key:         "30000000-0000-4000-8000-0000000000ef",
+	}
+	wantScope := idempotency.Scope{
+		TenantID:    req.TenantID,
+		PrincipalID: req.PrincipalID,
+		Operation:   repository.CancelOperation,
+		Key:         req.Key,
+	}
+	if got := req.Scope(); got != wantScope {
+		t.Fatalf("Scope() = %+v, want %+v", got, wantScope)
+	}
+}
