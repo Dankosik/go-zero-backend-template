@@ -103,12 +103,12 @@ Preserve applied SQL. Provision the worker role and check the new migration plan
 
 ### Generate the HTTP bindings
 
-Switch to the new module. The remaining steps use only the product, installed tools and module dependencies. Change one import prefix, including the module path used by the event generator.
+Switch to the new module. The remaining steps use only the product, installed tools and module dependencies. Change the import prefix in Go files, Protobuf `go_package` options and Buf configurations together.
 
 ```bash
 cd "$product"
 go mod edit -module=example.org/acme
-find examples internal \( -name '*.go' -o -name buf.gen.yaml \) \
+find examples internal \( -name '*.go' -o -name '*.proto' -o -name buf.gen.yaml \) \
   -exec perl -pi -e 's!example\.com/backend/!example.org/acme/!g' {} +
 if test -d "$svc/events"; then
   (cd "$svc/events" && buf generate api/events)

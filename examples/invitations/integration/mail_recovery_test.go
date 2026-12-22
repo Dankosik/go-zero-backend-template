@@ -152,6 +152,45 @@ func TestInvitationMailRecovery(t *testing.T) {
 		}
 	})
 
+	t.Run("remoteReissueCommittedDuringLookup", func(t *testing.T) {
+		const email = "reissue-race@example.test"
+		_, id := createInvitation(t, email)
+		_, err := admin.Exec(ctx, "UPDATE app.mail_deliveries SET send_by=now()-interval '1 minute' WHERE delivery_id=$1", id)
+		check(t, err)
+		approval := mailrecover.Approval{
+			ID: uuid.NewString(), DeliveryID: id, Action: mailrecover.ActionReissue,
+			Actor: "ops-inv", Reason: "expired before dispatch", DependentOutcome: "send replacement",
+			ExpectedStatus: "pending", ExpectedJobState: "available",
+			ReissueSendBy: time.Now().UTC().Add(time.Hour),
+		}
+		remote := func(pool *pgxpool.Pool) mailrecover.Handler {
+			return mailrecover.Handler{PrepareRemote: func(_ context.Context, d mailworker.Delivery) (mailworker.Prepared, error) {
+				if pool.Stat().AcquiredConns() != 0 {
+					t.Error("recovery held a database connection during remote preparation")
+				}
+				return prepare.Render(d, email)
+			}}
+		}
+		var first mailrecover.Report
+		cfg := workerPool.Config()
+		cfg.ConnConfig.Tracer = &queryHook{
+			startMatch: "FROM app.mail_deliveries",
+			onStart: func() {
+				var runErr error
+				first, runErr = mailrecover.Run(ctx, workerPool, approval, remote(workerPool))
+				check(t, runErr)
+			},
+		}
+		reader, err := pgxpool.NewWithConfig(ctx, cfg)
+		check(t, err)
+		defer reader.Close()
+		replay, err := mailrecover.Run(ctx, reader, approval, remote(reader))
+		check(t, err)
+		if !replay.AlreadyApplied || first.ReplacementDeliveryID == "" || replay.ReplacementDeliveryID != first.ReplacementDeliveryID {
+			t.Fatalf("replayed decision did not return the same replacement: first=%q replay=%q", first.ReplacementDeliveryID, replay.ReplacementDeliveryID)
+		}
+	})
+
 	t.Run("previouslyAcceptedPastWindowVerifiedAndConfirmedViaBinary", func(t *testing.T) {
 		_, otherDel := createInvitation(t, "other-accepted@example.test")
 		runUntil(t, `SELECT status='accepted' FROM app.mail_deliveries WHERE delivery_id=$1`, otherDel)

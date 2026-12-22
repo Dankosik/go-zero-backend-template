@@ -23,7 +23,7 @@ Determine uncertainty from both status and timestamp: `had_uncertain = status IN
 
 ## Three distinct recovery operations
 
-1. **Mail job retry (`retry` / `retry_idempotent`):** re-enables the existing River job (`JobRetryTx`) under the same `delivery_id` and `Idempotency-Key`. Requires a passing `Prepare` check inside the recovery transaction; the worker rechecks `Prepare` and `send_by` again in `Tx 1` before calling the provider.
+1. **Mail job retry (`retry` / `retry_idempotent`)** re-enables the existing River job (`JobRetryTx`) under the same `delivery_id` and `Idempotency-Key`. Recovery checks local eligibility inside the transaction or looks up a remote source before the transaction. The worker checks eligibility and `send_by` again before contacting the provider.
 2. **Inbox event redrive (`internal/platform/inbox/redrive`):** applies only when an event failed *before* committing `app.inbox` + `app.mail_deliveries` + `app.river_job`. Once committed, redelivery or Inbox redrive matches the existing receipt (`inbox.ApplyTx`) and `UNIQUE (delivery_key)` and never restarts or resets an uncertain or failed mail delivery.
 3. **New authorized send (`reissue`):** freezes the prior obligation, cancels any open River job for it, records the link in `app.mail_delivery_recovery` (`UNIQUE (delivery_id) WHERE action IN ('dispose', 'reissue')`), and inserts a new `app.mail_deliveries` row (`delivery_key = 'reissue:' || decision_id`) and `mail_send_v1` job atomically.
 

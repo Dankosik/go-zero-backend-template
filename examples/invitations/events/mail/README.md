@@ -46,9 +46,6 @@ With Docker and the repository toolchain, run from the repository root:
 ```sh
 just tools
 export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local
-go test -count=1 -race -tags=integration -run '^Test(InvitationEventMailDelivery|InboxRedriveDoesNotResumeUncertainMail) ./examples/invitations/integration
-go test -count=1 -race -tags=integration -run '^TestInvitationEventMailAdoption$' ./tests/adoption
-```
- ./examples/invitations/integration
+go test -count=1 -race -tags=integration -run '^Test(InvitationEventMailDelivery|InboxRedriveDoesNotResumeUncertainMail)$' ./examples/invitations/integration
 go test -count=1 -race -tags=integration -run '^TestInvitationEventMailAdoption$' ./tests/adoption
 ```

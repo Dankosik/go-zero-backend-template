@@ -238,22 +238,13 @@ func Run(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler) (Report
 		return Report{}, err
 	}
 
-	if rep, handled, err := checkCommittedDecision(ctx, pool, a); handled {
-		return rep, err
+	remote := h.PrepareRemote != nil && (a.Action == ActionRetry || a.Action == ActionRetryIdempotent || a.Action == ActionReissue)
+	replay, candidate, err := readDecision(ctx, pool, a, remote)
+	if err != nil || replay.AlreadyApplied {
+		return replay, err
 	}
 
-	if h.PrepareRemote != nil && (a.Action == ActionRetry || a.Action == ActionRetryIdempotent || a.Action == ActionReissue) {
-		row, err := loadDelivery(ctx, pool, a.DeliveryID, false)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return Report{}, ErrIneligible
-		}
-		if err != nil {
-			return Report{}, ErrUnavailable
-		}
-		if row.status != a.ExpectedStatus || row.attemptCount != a.ExpectedAttempt {
-			return Report{}, ErrIneligible
-		}
-		candidate := row.delivery
+	if remote {
 		if a.Action == ActionReissue {
 			candidate.SendBy = a.ReissueSendBy.UTC()
 			if a.ReissueTemplateVer > 0 {
@@ -271,7 +262,6 @@ func Run(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler) (Report
 
 	var verified VerifiedMessage
 	if a.Action == ActionConfirmAccepted && a.RequireProviderCheck {
-		var err error
 		verified, err = h.Verify(ctx, a.DeliveryID, a.ProviderMessageID)
 		if err != nil {
 			if errors.Is(err, jobenqueue.ErrMailRejected) || errors.Is(err, jobenqueue.ErrMailConflict) || errors.Is(err, ErrIneligible) {
@@ -461,42 +451,51 @@ func validateHandler(a Approval, h Handler) error {
 	return nil
 }
 
-func checkCommittedDecision(ctx context.Context, pool *pgxpool.Pool, a Approval) (Report, bool, error) {
+func readDecision(ctx context.Context, pool *pgxpool.Pool, a Approval, needDelivery bool) (Report, mailworker.Delivery, error) {
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
-		return Report{}, true, ErrUnavailable
+		return Report{}, mailworker.Delivery{}, ErrUnavailable
 	}
 	defer func() { _ = postgres.Rollback(ctx, tx) }()
 
 	if _, err := tx.Exec(ctx, `SELECT set_config('statement_timeout', '1s', true)`); err != nil {
-		return Report{}, true, ErrUnavailable
+		return Report{}, mailworker.Delivery{}, ErrUnavailable
 	}
 
 	existing, found, err := loadDecisionByID(ctx, tx, a.ID)
 	if err != nil {
-		return Report{}, true, ErrUnavailable
+		return Report{}, mailworker.Delivery{}, ErrUnavailable
 	}
-	if !found {
-		return Report{}, false, nil
+	if !found && !needDelivery {
+		return Report{}, mailworker.Delivery{}, nil
 	}
-	if !sameDecision(existing, a) {
-		return Report{}, true, ErrConflict
+	if found && !sameDecision(existing, a) {
+		return Report{}, mailworker.Delivery{}, ErrConflict
 	}
 	d, err := loadDelivery(ctx, tx, a.DeliveryID, false)
+	if !found && errors.Is(err, pgx.ErrNoRows) {
+		return Report{}, mailworker.Delivery{}, ErrIneligible
+	}
 	if err != nil {
-		return Report{}, true, ErrUnavailable
+		return Report{}, mailworker.Delivery{}, ErrUnavailable
+	}
+	if !found {
+		if d.status != a.ExpectedStatus || d.attemptCount != a.ExpectedAttempt {
+			return Report{}, mailworker.Delivery{}, ErrIneligible
+		}
+		return Report{}, d.delivery, nil
 	}
 	jobs, primary, err := loadJobs(ctx, tx, a.DeliveryID, d.riverJobID, false)
 	if err != nil {
-		return Report{}, true, ErrUnavailable
+		return Report{}, mailworker.Delivery{}, ErrUnavailable
 	}
 	prior, err := loadDecisions(ctx, tx, a.DeliveryID)
 	if err != nil {
-		return Report{}, true, ErrUnavailable
+		return Report{}, mailworker.Delivery{}, ErrUnavailable
 	}
 	report := buildReport(d, primary, len(jobs), prior)
 	report.AlreadyApplied = true
-	return report, true, nil
+	return report, mailworker.Delivery{}, nil
 }
 
 func hasConflictingSiblingJob(jobs []jobRow, primaryID int64) bool {
@@ -844,11 +843,7 @@ func cancelOpenJobs(ctx context.Context, tx pgx.Tx, jobs []jobRow) error {
 	return nil
 }
 
-type rowQuerier interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}
-
-func loadDelivery(ctx context.Context, tx rowQuerier, deliveryID string, forUpdate bool) (deliveryRow, error) {
+func loadDelivery(ctx context.Context, tx pgx.Tx, deliveryID string, forUpdate bool) (deliveryRow, error) {
 	query := `SELECT delivery_key, source_kind, source_id::text, template_name, template_version,
 		send_by, status, dedupe_scope, request_sha256, active_attempt_id::text,
 		attempt_count, first_attempted_at, last_attempted_at, uncertain_since,
