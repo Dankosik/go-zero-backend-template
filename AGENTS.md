@@ -6,7 +6,9 @@
 
 Use the smallest test or example that exposes the failure. When callers repeat a technical decision, share the mechanism if one fix should cover them all. Keep business rules explicit.
 
-Prefer self-hostable open source, native APIs and go-zero where useful. Use standard contract generators. No custom project generator, central SDK or template updater.
+When adding or reviewing infrastructure, check existing code, the Go standard library, go-zero and installed dependencies first. Replace custom mechanisms with mature libraries when they meet the caller’s needs and reduce total maintenance, even if that adds a dependency. Verify failure behavior on the chosen version. Keep custom code only for a concrete gap.
+
+Prefer self-hostable open source and native APIs. Use standard contract generators. No custom project generator, central SDK or template updater.
 
 Challenge requirements against the [product vision](docs/vision.md). Remove obsolete paths completely. Protect product data and obligations. The template has no compatibility requirement.
 
