@@ -1193,6 +1193,8 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 	})
 
 	t.Run("expiredRetryAfterLastProviderRefusal", func(t *testing.T) {
+		liveClient, err := httpprovider.New(sim.Config())
+		check(t, err)
 		resID := uuid.NewString()
 		acc, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
 			ReservationID: resID, OrderID: uuid.NewString(), AmountMinor: 1200, Currency: "USD", PaymentToken: "tok_synth_ok",
@@ -1201,13 +1203,13 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		sim.QueueCharge(acc.PaymentID, paymenttest.ChargeAction{Status: http.StatusTooManyRequests})
 		_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET max_attempts=1 WHERE args->>'payment_id'=$1`, acc.PaymentID)
 		check(t, err)
-		runWorkerUntil(t, ctx, payAdmin, workerPool, workerClient, 50*time.Millisecond,
+		runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
 			`SELECT EXISTS (SELECT FROM app.payments p JOIN app.river_job j ON j.id=p.river_job_id
 				WHERE p.payment_id=$1 AND p.status='retryable' AND p.dispatch_count=1
 				AND p.uncertain_since IS NULL AND j.state='discarded')`, acc.PaymentID)
 		_, err = payAdmin.Exec(ctx, `UPDATE app.payments SET pay_by=now()-interval '1 minute' WHERE payment_id=$1`, acc.PaymentID)
 		check(t, err)
-		h := payrecover.Handler{Provider: workerClient, OnSettledTx: payworker.RecordFactTx}
+		h := payrecover.Handler{Provider: liveClient, OnSettledTx: payworker.RecordFactTx}
 		a := payrecover.Approval{
 			ID: uuid.NewString(), PaymentID: acc.PaymentID, Action: payrecover.ActionConfirmDeclined,
 			Actor: "ops-pay", Reason: "last attempt rate limited", EvidenceRef: "rate-limit", DeclineCode: "expired",
@@ -1220,7 +1222,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		a.Action, a.DeclineCode, a.Budget = payrecover.ActionRetryPreDispatch, "", 1
 		_, err = payrecover.Run(ctx, workerPool, a, h)
 		check(t, err)
-		runWorkerUntil(t, ctx, payAdmin, workerPool, workerClient, 50*time.Millisecond,
+		runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
 			`SELECT p.status='declined' AND p.decline_code='expired_before_dispatch' AND j.state='completed'
 				FROM app.payments p JOIN app.river_job j ON j.id=p.river_job_id WHERE p.payment_id=$1`, acc.PaymentID)
 		assertCounts(t, resID, 1, 0, 0)
