@@ -26,6 +26,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 type sanitizedTraceRouter struct {
@@ -66,7 +67,10 @@ func (rt sanitizedTraceRouter) trace(method, route string, next http.Handler) ht
 		if rw, ok := w.(*routeWriter); ok {
 			w = rw.ResponseWriter
 		}
-		parentCtx := (propagation.TraceContext{}).Extract(r.Context(), traceparentHeader(r.Header))
+		parentCtx := r.Context()
+		if tp := r.Header.Get("Traceparent"); tp != "" {
+			parentCtx = (propagation.TraceContext{}).Extract(parentCtx, propagation.MapCarrier{"traceparent": tp})
+		}
 		proto := fmt.Sprintf("%d.%d", r.ProtoMajor, r.ProtoMinor)
 		spanCtx, span := otel.Tracer(webScopeName).Start(parentCtx, route,
 			trace.WithSpanKind(trace.SpanKindServer),
@@ -78,7 +82,9 @@ func (rt sanitizedTraceRouter) trace(method, route string, next http.Handler) ht
 			),
 		)
 		defer span.End()
-		(propagation.TraceContext{}).Inject(spanCtx, traceparentHeader(w.Header()))
+		if value := correlation.Traceparent(spanCtx); value != "" {
+			w.Header().Set("Traceparent", value)
+		}
 		ctx := context.WithValue(spanCtx, routeInfoKey{}, info)
 		ctx = logx.ContextWithFields(ctx, routeFields...)
 		next.ServeHTTP(w, r.WithContext(ctx))

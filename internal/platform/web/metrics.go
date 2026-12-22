@@ -2,7 +2,6 @@ package web
 
 import (
 	"context"
-	"net/http"
 	"sync/atomic"
 	"time"
 
@@ -54,26 +53,6 @@ type routeInfoKey struct{}
 type routeInfo struct {
 	method string
 	route  string
-}
-
-type traceparentHeader http.Header
-
-func (h traceparentHeader) Get(key string) string {
-	if http.CanonicalHeaderKey(key) != "Traceparent" {
-		return ""
-	}
-	return http.Header(h).Get("Traceparent")
-}
-
-func (h traceparentHeader) Set(key, value string) {
-	if http.CanonicalHeaderKey(key) != "Traceparent" || value == "" {
-		return
-	}
-	http.Header(h).Set("Traceparent", value)
-}
-
-func (traceparentHeader) Keys() []string {
-	return []string{"Traceparent"}
 }
 
 func recordHTTPMetrics(ctx context.Context, info routeInfo, rw *response, elapsed time.Duration) {

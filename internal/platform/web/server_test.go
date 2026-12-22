@@ -23,8 +23,11 @@ import (
 	"github.com/zeromicro/go-zero/rest"
 	"github.com/zeromicro/go-zero/rest/pathvar"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/baggage"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
@@ -1031,4 +1034,94 @@ func checkReply(t *testing.T, reader *bufio.Reader, status int) http.Header {
 		}
 	}
 	return resp.Header
+}
+
+func TestHTTPTraceparentPropagationBoundaries(t *testing.T) {
+	recorder := recordSpans(t)
+	logtest.Discard(t)
+
+	var (
+		gotSC      trace.SpanContext
+		gotBaggage string
+	)
+	serve := mounted(t, nil, rest.Route{Method: http.MethodGet, Path: "/trace", Handler: func(w http.ResponseWriter, r *http.Request) {
+		gotSC = trace.SpanContextFromContext(r.Context())
+		gotBaggage = baggage.FromContext(r.Context()).String()
+		w.WriteHeader(http.StatusNoContent)
+	}})
+
+	const (
+		firstTrace  = "4bf92f3577b34da6a3ce929d0e0e4736"
+		secondTrace = "11111111111111111111111111111111"
+		futureTrace = "22222222222222222222222222222222"
+		badVerTrace = "33333333333333333333333333333333"
+	)
+
+	t.Run("firstValueWinsAndDropsTracestateAndBaggage", func(t *testing.T) {
+		recorder.Reset()
+		baseCtx := t.Context()
+		r := httptest.NewRequestWithContext(baseCtx, http.MethodGet, "/trace", nil)
+		r.Header.Add("Traceparent", "00-"+firstTrace+"-00f067aa0ba902b7-01")
+		r.Header.Add("Traceparent", "00-"+secondTrace+"-00f067aa0ba902b8-01")
+		r.Header.Set("Tracestate", "vendor=secret")
+		r.Header.Set("Baggage", "k=secret")
+		w := httptest.NewRecorder()
+		serve(w, r)
+
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", w.Code)
+		}
+		if gotSC.TraceID().String() != firstTrace {
+			t.Fatalf("trace = %s, want %s", gotSC.TraceID(), firstTrace)
+		}
+		if gotSC.TraceState().Len() != 0 {
+			t.Fatalf("imported tracestate: %s", gotSC.TraceState())
+		}
+		if gotBaggage != "" {
+			t.Fatalf("imported baggage: %q", gotBaggage)
+		}
+		if trace.SpanContextFromContext(baseCtx).IsValid() {
+			t.Fatal("mutated base request context")
+		}
+		if tp := w.Header().Get("Traceparent"); !strings.HasPrefix(tp, "00-"+firstTrace+"-") {
+			t.Fatalf("response traceparent = %q, want prefix 00-%s-", tp, firstTrace)
+		}
+		if len(w.Header().Values("Tracestate")) != 0 || len(w.Header().Values("Baggage")) != 0 {
+			t.Fatalf("response leaked extra trace headers: %v", w.Header())
+		}
+	})
+
+	t.Run("preservesW3CVersionSemantics", func(t *testing.T) {
+		rFuture := httptest.NewRequest(http.MethodGet, "/trace", http.NoBody)
+		rFuture.Header.Set("Traceparent", "01-"+futureTrace+"-00f067aa0ba902b7-01-extra-field")
+		wFuture := httptest.NewRecorder()
+		serve(wFuture, rFuture)
+		if gotSC.TraceID().String() != futureTrace {
+			t.Fatalf("future version trace = %s, want %s", gotSC.TraceID(), futureTrace)
+		}
+
+		rBad := httptest.NewRequest(http.MethodGet, "/trace", http.NoBody)
+		rBad.Header.Set("Traceparent", "ff-"+badVerTrace+"-00f067aa0ba902b7-01")
+		wBad := httptest.NewRecorder()
+		serve(wBad, rBad)
+		if gotSC.TraceID().String() == badVerTrace {
+			t.Fatalf("accepted forbidden traceparent version ff: %s", gotSC.TraceID())
+		}
+	})
+
+	t.Run("omitsResponseTraceparentWithoutValidSpan", func(t *testing.T) {
+		prev := otel.GetTracerProvider()
+		otel.SetTracerProvider(noop.NewTracerProvider())
+		t.Cleanup(func() { otel.SetTracerProvider(prev) })
+
+		r := httptest.NewRequest(http.MethodGet, "/trace", http.NoBody)
+		w := httptest.NewRecorder()
+		serve(w, r)
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", w.Code)
+		}
+		if vals := w.Header().Values("Traceparent"); len(vals) != 0 {
+			t.Fatalf("emitted traceparent without valid span: %v", vals)
+		}
+	})
 }

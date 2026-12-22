@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -342,4 +343,134 @@ func TestObserveOperationRecordsSafeLogSpanAndMetric(t *testing.T) {
 		strings.Contains(logs.String(), "invalid-secret-key") || strings.Contains(logs.String(), "invalid-outcome") {
 		t.Fatalf("invalid operation fields leaked into rpc log: %s", logs.String())
 	}
+}
+
+func TestRPCTraceparentMetadataBoundaries(t *testing.T) {
+	const (
+		firstTrace  = "4bf92f3577b34da6a3ce929d0e0e4736"
+		secondTrace = "11111111111111111111111111111111"
+		futureTrace = "22222222222222222222222222222222"
+		badVerTrace = "33333333333333333333333333333333"
+		spanHex     = "0123456789abcdef"
+	)
+
+	t.Run("extractUsesFirstValuePreservesVersionsAndDropsTracestateAndBaggage", func(t *testing.T) {
+		baseCtx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(
+			"traceparent", "00-"+firstTrace+"-"+spanHex+"-01",
+			"traceparent", "00-"+secondTrace+"-00f067aa0ba902b8-01",
+			"tracestate", "vendor=secret",
+			"baggage", "k=secret",
+		))
+		got := extractTraceContext(baseCtx)
+		sc := trace.SpanContextFromContext(got)
+		if !sc.IsValid() || sc.TraceID().String() != firstTrace || sc.SpanID().String() != spanHex {
+			t.Fatalf("extracted span context = %+v, want trace %s", sc, firstTrace)
+		}
+		if sc.TraceState().Len() != 0 {
+			t.Fatalf("extracted tracestate: %s", sc.TraceState())
+		}
+		if b := baggage.FromContext(got).String(); b != "" {
+			t.Fatalf("extracted baggage: %q", b)
+		}
+		if trace.SpanContextFromContext(baseCtx).IsValid() {
+			t.Fatal("mutated base incoming context")
+		}
+
+		futureCtx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(
+			"traceparent", "01-"+futureTrace+"-"+spanHex+"-01-extra",
+		))
+		if sc := trace.SpanContextFromContext(extractTraceContext(futureCtx)); !sc.IsValid() || sc.TraceID().String() != futureTrace {
+			t.Fatalf("future version extracted %+v, want trace %s", sc, futureTrace)
+		}
+
+		badVerCtx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(
+			"traceparent", "ff-"+badVerTrace+"-"+spanHex+"-01",
+		))
+		if sc := trace.SpanContextFromContext(extractTraceContext(badVerCtx)); sc.IsValid() {
+			t.Fatalf("accepted forbidden version ff: %+v", sc)
+		}
+	})
+
+	t.Run("injectPreservesOutgoingMetadataKeepsSourceImmutableAndOnlySetsTraceparent", func(t *testing.T) {
+		tid, err := trace.TraceIDFromHex(firstTrace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid, err := trace.SpanIDFromHex(spanHex)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts, err := trace.ParseTraceState("vendor=secret")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bag, err := baggage.Parse("k=secret")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc := trace.NewSpanContext(trace.SpanContextConfig{
+			TraceID:    tid,
+			SpanID:     sid,
+			TraceFlags: trace.FlagsSampled,
+			TraceState: ts,
+		})
+		origMD := metadata.Pairs(
+			"authorization", "Bearer keep-token",
+			"x-custom", "keep-value",
+			"traceparent", "00-"+secondTrace+"-00f067aa0ba902b8-01",
+		)
+		srcCtx := metadata.NewOutgoingContext(t.Context(), origMD)
+		srcCtx = metadata.AppendToOutgoingContext(srcCtx, "x-appended", "keep-appended")
+		srcCtx = trace.ContextWithSpanContext(srcCtx, sc)
+		srcCtx = baggage.ContextWithBaggage(srcCtx, bag)
+
+		outCtx := injectTraceContext(srcCtx)
+		outMD, ok := metadata.FromOutgoingContext(outCtx)
+		if !ok {
+			t.Fatal("missing outgoing metadata after inject")
+		}
+		wantTP := "00-" + firstTrace + "-" + spanHex + "-01"
+		if vals := outMD.Get("traceparent"); len(vals) != 1 || vals[0] != wantTP {
+			t.Fatalf("outgoing traceparent = %v, want [%s]", vals, wantTP)
+		}
+		if vals := outMD.Get("authorization"); len(vals) != 1 || vals[0] != "Bearer keep-token" {
+			t.Fatalf("lost authorization metadata: %v", vals)
+		}
+		if vals := outMD.Get("x-custom"); len(vals) != 1 || vals[0] != "keep-value" {
+			t.Fatalf("lost x-custom metadata: %v", vals)
+		}
+		if vals := outMD.Get("x-appended"); len(vals) != 1 || vals[0] != "keep-appended" {
+			t.Fatalf("lost x-appended metadata: %v", vals)
+		}
+		if len(outMD.Get("tracestate")) != 0 || len(outMD.Get("baggage")) != 0 {
+			t.Fatalf("injected forbidden propagation headers: %v", outMD)
+		}
+
+		srcMD, ok := metadata.FromOutgoingContext(srcCtx)
+		if !ok {
+			t.Fatal("source context lost outgoing metadata")
+		}
+		if vals := srcMD.Get("traceparent"); len(vals) != 1 || vals[0] != "00-"+secondTrace+"-00f067aa0ba902b8-01" {
+			t.Fatalf("source context traceparent mutated: %v", vals)
+		}
+		if vals := origMD.Get("traceparent"); len(vals) != 1 || vals[0] != "00-"+secondTrace+"-00f067aa0ba902b8-01" {
+			t.Fatalf("original metadata map mutated: %v", vals)
+		}
+	})
+
+	t.Run("injectWithoutValidSpanLeavesContextUnchanged", func(t *testing.T) {
+		noSpan := t.Context()
+		if got := injectTraceContext(noSpan); got != noSpan {
+			t.Fatal("changed context without valid span or metadata")
+		}
+		withMD := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("x-keep", "1"))
+		got := injectTraceContext(withMD)
+		if got != withMD {
+			t.Fatal("changed context with outgoing metadata and no valid span")
+		}
+		md, _ := metadata.FromOutgoingContext(got)
+		if len(md.Get("traceparent")) != 0 || len(md.Get("x-keep")) != 1 || md.Get("x-keep")[0] != "1" {
+			t.Fatalf("unexpected outgoing metadata without valid span: %v", md)
+		}
+	})
 }
