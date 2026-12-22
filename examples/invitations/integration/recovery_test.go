@@ -645,6 +645,17 @@ func TestInvitationDispatch(t *testing.T) {
 		hookErrMu.Unlock()
 		check(t, err)
 	}
+	testInvitation := uuid.NewString()
+	testDelivery := createInvitation(testInvitation, "race@example.test")
+	runHooked(&queryHook{startMatch: "dedupe_scope, request_sha256", onStart: func() {
+		_, err := lockConn.Exec(ctx, "UPDATE app.invitations SET access_revoked=true WHERE id=$1", testInvitation)
+		recordHookErr(err)
+	}}, `SELECT state IN ('completed','cancelled') FROM app.river_job WHERE args->>'delivery_id'=$1`, testDelivery)
+	checkHookErr()
+	assert("SELECT access_revoked FROM app.invitations WHERE id=$1", testInvitation)
+	if _, sent := mailSrv.ByKey(testDelivery); sent {
+		t.Fatal("provider accepted invitation revoked before delivery row lock")
+	}
 	waitUntilClock := func(query string, arg any) {
 		for {
 			var passed bool
