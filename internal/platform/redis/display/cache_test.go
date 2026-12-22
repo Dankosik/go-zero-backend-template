@@ -721,6 +721,60 @@ func TestOutageTimeoutAuthTLSAndRecovery(t *testing.T) {
 	if err != nil || !found || got != want || !rec.has("cache_tls") {
 		t.Fatalf("TLS failure did not classify as cache_tls: got=%+v found=%t err=%v", got, found, err)
 	}
+
+	caCert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trustedRoots := x509.NewCertPool()
+	trustedRoots.AddCert(caCert)
+	trusted := newTestClient(t, tlsSrv.addr, &tls.Config{
+		RootCAs:    trustedRoots,
+		ServerName: "127.0.0.1",
+		MinVersion: tls.VersionTLS12,
+	})
+	trustedCache, err := display.New(trusted, fastPolicy(true), cardCodec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.reset()
+	beforeTLS := loads.Load()
+	got, found, err = trustedCache.Get(t.Context(), key, display.Public, loader)
+	if err != nil || !found || got != want || loads.Load() != beforeTLS+1 || !rec.has("cache_set") {
+		t.Fatalf("trusted TLS miss/set failed: got=%+v found=%t err=%v", got, found, err)
+	}
+	rec.reset()
+	got, found, err = trustedCache.Get(t.Context(), key, display.Public, loader)
+	if err != nil || !found || got != want || loads.Load() != beforeTLS+1 || !rec.has("cache_hit") {
+		t.Fatalf("trusted TLS warm hit failed: got=%+v found=%t err=%v", got, found, err)
+	}
+
+	ttlPolicy := fastPolicy(true)
+	ttlPolicy.MaxAge = 120 * time.Millisecond
+	ttlPolicy.ClockError = 20 * time.Millisecond
+	ttlCache, err := display.New(client, ttlPolicy, cardCodec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ttlKey := cardKey(21)
+	rec.reset()
+	beforeTTL := loads.Load()
+	got, found, err = ttlCache.Get(t.Context(), ttlKey, display.Public, func(context.Context) (card, bool, error) {
+		loads.Add(1)
+		return card{ID: 21, Title: "ttl", Revision: 1}, true, nil
+	})
+	if err != nil || !found || got.ID != 21 || loads.Load() != beforeTTL+1 || !rec.has("cache_set") {
+		t.Fatalf("TTL cold fill failed: got=%+v found=%t err=%v", got, found, err)
+	}
+	time.Sleep(ttlPolicy.MaxAge + 20*time.Millisecond)
+	rec.reset()
+	got, found, err = ttlCache.Get(t.Context(), ttlKey, display.Public, func(context.Context) (card, bool, error) {
+		loads.Add(1)
+		return card{ID: 21, Title: "ttl", Revision: 2}, true, nil
+	})
+	if err != nil || !found || got.Revision != 2 || loads.Load() != beforeTTL+2 || !rec.has("cache_miss") || rec.has("cache_stale") {
+		t.Fatalf("expired TTL did not miss in real time: got=%+v found=%t err=%v loads=%d", got, found, err, loads.Load())
+	}
 }
 
 func TestCacheBypassWithoutClientAndUntrustedClock(t *testing.T) {

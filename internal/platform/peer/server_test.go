@@ -12,6 +12,7 @@ import (
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/baggage"
+	otelcodes "go.opentelemetry.io/otel/codes"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -389,6 +390,21 @@ func TestRPCTraceparentMetadataBoundaries(t *testing.T) {
 		if sc := trace.SpanContextFromContext(extractTraceContext(badVerCtx)); sc.IsValid() {
 			t.Fatalf("accepted forbidden version ff: %+v", sc)
 		}
+
+		malformedCtx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(
+			"traceparent", "not-a-traceparent",
+		))
+		if sc := trace.SpanContextFromContext(extractTraceContext(malformedCtx)); sc.IsValid() {
+			t.Fatalf("accepted malformed traceparent: %+v", sc)
+		}
+
+		if sc := trace.SpanContextFromContext(extractTraceContext(t.Context())); sc.IsValid() {
+			t.Fatalf("extracted span without incoming metadata: %+v", sc)
+		}
+		noTraceMD := metadata.NewIncomingContext(t.Context(), metadata.Pairs("x-other", "value"))
+		if sc := trace.SpanContextFromContext(extractTraceContext(noTraceMD)); sc.IsValid() {
+			t.Fatalf("extracted span without traceparent metadata: %+v", sc)
+		}
 	})
 
 	t.Run("injectPreservesOutgoingMetadataKeepsSourceImmutableAndOnlySetsTraceparent", func(t *testing.T) {
@@ -471,6 +487,41 @@ func TestRPCTraceparentMetadataBoundaries(t *testing.T) {
 		md, _ := metadata.FromOutgoingContext(got)
 		if len(md.Get("traceparent")) != 0 || len(md.Get("x-keep")) != 1 || md.Get("x-keep")[0] != "1" {
 			t.Fatalf("unexpected outgoing metadata without valid span: %v", md)
+		}
+	})
+
+	t.Run("serverAndClientEndSpansWithErrorStatus", func(t *testing.T) {
+		recorder := tracetest.NewSpanRecorder()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+		prev := otel.GetTracerProvider()
+		otel.SetTracerProvider(tp)
+		t.Cleanup(func() {
+			otel.SetTracerProvider(prev)
+			if err := tp.Shutdown(context.Background()); err != nil {
+				t.Error(err)
+			}
+		})
+		logtest.Discard(t)
+
+		serve := unaryServer(1, time.Second, nil, nil)
+		info := &grpc.UnaryServerInfo{FullMethod: "/rates.v1.RatesService/GetRate"}
+		_, err := serve(t.Context(), nil, info, func(ctx context.Context, _ any) (any, error) {
+			call := callBudget("catalog", 500*time.Millisecond, true)
+			return nil, call(ctx, "/catalog.v1.CatalogService/GetOffer", nil, nil, nil, func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+				return status.Error(codes.Unavailable, "downstream unavailable")
+			})
+		})
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("err = %v, want Unavailable", err)
+		}
+		spans := recorder.Ended()
+		if len(spans) != 2 {
+			t.Fatalf("ended spans = %d, want 2", len(spans))
+		}
+		for _, sp := range spans {
+			if sp.Status().Code != otelcodes.Error || sp.Status().Description != codes.Unavailable.String() {
+				t.Errorf("span %s status = %+v, want Error/%s", sp.Name(), sp.Status(), codes.Unavailable)
+			}
 		}
 	})
 }
