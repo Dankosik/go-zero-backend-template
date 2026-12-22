@@ -64,7 +64,33 @@ func (inv Invitations) writeResult(ctx context.Context, phase string, start time
 	if err != nil {
 		return inv.classifyAndObserve(ctx, phase, start, err)
 	}
+	if phase == "write" {
+		inv.observe(ctx, phase, time.Since(start), nil, "none")
+	}
 	return nil
+}
+
+func OperationOutcome(err error) string {
+	switch {
+	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
+		return string(idempotency.OutcomeUnknown)
+	case errors.Is(err, idempotency.ErrMismatch):
+		return string(idempotency.OutcomeMismatch)
+	case errors.Is(err, ErrInProgress):
+		return string(idempotency.OutcomeInProgress)
+	case errors.Is(err, ErrReplayDenied), errors.Is(err, ErrForbidden):
+		return string(idempotency.OutcomeDenied)
+	case errors.Is(err, postgres.ErrCommitAborted):
+		return string(idempotency.OutcomeAborted)
+	case errors.Is(err, ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, ErrDependencyUnavailable):
+		return "unavailable"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "failed"
+	}
 }
 
 func outcome(err error) string {

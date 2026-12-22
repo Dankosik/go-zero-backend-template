@@ -43,8 +43,15 @@ and reconcile reservations and permissions before reopening writes.
 Both servers check the read projection for readiness. The API checks the
 privilege to lock staff membership. It can recover an existing booking
 without INSERT. Verify the INSERT grant separately before enabling new
-reservations. To send confirmation emails after a winning booking, add the
-[local mail worker extension](jobs/README.md).
+reservations. When HTTP entry and reservation ownership live in separate
+services, see [Booking RPC](rpc/README.md).
+
+For confirmation emails, pass the same [delivery settings](internal/svc/servicecontext.go)
+to `NewAPIWithDelivery` and `bookingrpc.NewServerWithDelivery` when both serve
+the same database. [Reserve](internal/svc/reserve.go) queues mail only for a new
+booking, in its transaction. A retry through either transport recovers the
+original reservation. See the [mail worker](jobs/README.md) and the
+[cross-transport check](integration/mail_test.go).
 
 ## Copy the example
 
@@ -65,7 +72,7 @@ cp LICENSE go.mod go.sum "$product/"
 cp -R "$src"/*.go "$src/booking.api" "$src/site" "$src/migrations" "$product/$app/"
 cp -R "$src/internal/svc" "$product/$app/internal/"
 cp "$src/internal/handler/counthandler.go" "$src/internal/handler/reservations.go" "$product/$app/internal/handler/"
-for package in endpoint idempotency runtime postgres web identity/bearer identity/browser
+for package in endpoint idempotency runtime runtime/correlation postgres web identity/bearer identity/browser
 do
   mkdir -p "$product/$platform/$package"
   find "$platform/$package" -maxdepth 1 -name '*.go' ! -name '*_test.go' -exec cp {} "$product/$platform/$package/" \;

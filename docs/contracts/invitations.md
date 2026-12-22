@@ -54,7 +54,7 @@ Cache-Control: no-store
 {"id":"2155b307-ffc6-4d60-90e6-dfc62701be85","email":"alex@example.test"}
 ```
 
-GET requires the `invitations.get` scope and active membership with read permission. Losing only the permission to invite leaves this read available. The server denies the action with 403 before validating the ID. After admission, only the author can read a visible invitation in the selected team. Another author's, another team's, hidden and missing invitations all return the same 404. This includes a revocation committed before the final [visibility query](../../examples/invitations/internal/svc/invitation.go).
+GET requires the `invitations.get` scope and active membership with read permission. Losing only the permission to invite leaves this read available. Missing scope returns 403 before ID validation. The direct service checks membership first too. The portal rejects a malformed ID with 400 before contacting the owner for a membership check. After admission, only the author can read a visible invitation in the selected team. Another author's, another team's, hidden and missing invitations all return the same 404. This includes a revocation committed before the final [visibility query](../../examples/invitations/internal/svc/invitation.go).
 
 GET returns the current representation. If a read fails transiently, retry the read with valid access and a bounded delay. Keep the known ID. A failed read does not require another creation.
 
@@ -62,7 +62,9 @@ GET returns the current representation. If a read fails transiently, retry the r
 
 Keep the original path, key, input, account and team together. An access token can be renewed for the same caller. While a write is uncertain, never substitute a new key. Stop and ask the owner to reconcile if the key is lost, the caller or team changes, the replay window expires or history is unavailable. A failed retry cannot undo an earlier write.
 
-Both routes check authentication and current action permission before parsing the request. POST checks the key before reading the body. An early rejection with an unread HTTP/1.x body closes the connection. Protected successes and problems carry `Cache-Control: no-store`. The health probes `/livez` and `/readyz` remain accessible without a token.
+Both routes check authentication and required token scopes before parsing the key, body or ID. POST checks the key before reading the body. The direct HTTP service also checks current membership before parsing. The [RPC portal](../../examples/invitations/rpc/README.md) validates HTTP syntax before contacting the owner. A caller with the required scopes can therefore receive 400 for a malformed key even after membership has been revoked. A valid request still requires current permission at the owner before any business operation or replay.
+
+An early rejection with an unread HTTP/1.x body closes the connection. Protected successes and problems carry `Cache-Control: no-store`. The health probes `/livez` and `/readyz` remain accessible without a token.
 
 Each replay must [recheck access to the original invitation](../../examples/invitations/internal/svc/replay.go) before comparing addresses. If access has been revoked, POST returns 403 even for a different permitted address. Restoring access within the replay window allows the same intent to recover the original 201, ID and `Location`. Another account or team cannot retrieve that decision with the same key. The product owns intent equality and retention.
 

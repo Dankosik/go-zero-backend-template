@@ -104,7 +104,7 @@ func serveProtectedRates(t *testing.T, c local.Config, dir string) {
 		t.Fatal(err)
 	}
 	rates := new(countedRates)
-	server, err := peer.NewTLSServer("rates", c.Server(), peerFiles(dir, "server"), "quotes.test", func(g *grpc.Server) {
+	server, err := peer.NewTLSServer("rates", c.Server(), peerFiles(dir, "server"), []string{"quotes.test"}, func(g *grpc.Server) {
 		ratesv1.RegisterRatesServiceServer(g, rates)
 	})
 	if err != nil {

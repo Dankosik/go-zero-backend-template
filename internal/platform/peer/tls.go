@@ -42,9 +42,50 @@ func trustBundle(data []byte, now time.Time) *x509.CertPool {
 	return roots
 }
 
-func (f TLS) credentials(peerName string, usage x509.ExtKeyUsage) (credentials.TransportCredentials, error) {
-	if !endpoint.DNSName(peerName) {
-		return nil, errors.New("RPC requires an explicit peer DNS name")
+func normalizePeers(names []string) ([]string, error) {
+	if len(names) == 0 {
+		return nil, errors.New("RPC requires at least one explicit peer DNS name")
+	}
+	peers := make([]string, 0, len(names))
+	seen := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if !endpoint.DNSName(name) {
+			return nil, errors.New("RPC requires an explicit peer DNS name")
+		}
+		if _, dup := seen[name]; dup {
+			return nil, errors.New("RPC peer DNS names must be unique")
+		}
+		seen[name] = struct{}{}
+		peers = append(peers, name)
+	}
+	slices.Sort(peers)
+	return peers, nil
+}
+
+func matchPeer(state tls.ConnectionState, allowed []string) (string, bool) {
+	if state.Version != tls.VersionTLS13 || len(state.VerifiedChains) == 0 || len(state.VerifiedChains[0]) == 0 {
+		return "", false
+	}
+	var matched string
+	for _, san := range state.VerifiedChains[0][0].DNSNames {
+		if !slices.Contains(allowed, san) {
+			continue
+		}
+		if matched != "" && matched != san {
+			return "", false
+		}
+		matched = san
+	}
+	return matched, matched != ""
+}
+
+func (f TLS) credentials(allowed []string, usage x509.ExtKeyUsage) (credentials.TransportCredentials, error) {
+	peers, err := normalizePeers(allowed)
+	if err != nil {
+		return nil, err
+	}
+	if usage == x509.ExtKeyUsageClientAuth && len(peers) != 1 {
+		return nil, errors.New("RPC client requires one explicit server DNS name")
 	}
 	for _, path := range []string{f.CAFile, f.CertFile, f.KeyFile} {
 		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
@@ -73,7 +114,7 @@ func (f TLS) credentials(peerName string, usage x509.ExtKeyUsage) (credentials.T
 		MinVersion:   tls.VersionTLS13,
 		Certificates: []tls.Certificate{pair},
 		VerifyConnection: func(state tls.ConnectionState) error {
-			if !slices.Contains(state.PeerCertificates[0].DNSNames, peerName) {
+			if _, ok := matchPeer(state, peers); !ok {
 				return errors.New("unauthorized RPC identity")
 			}
 			return nil
@@ -83,7 +124,7 @@ func (f TLS) credentials(peerName string, usage x509.ExtKeyUsage) (credentials.T
 		cfg.ClientAuth = tls.RequireAndVerifyClientCert
 		cfg.ClientCAs = roots
 	} else {
-		cfg.ServerName = peerName
+		cfg.ServerName = peers[0]
 		cfg.RootCAs = roots
 	}
 	return credentials.NewTLS(cfg), nil

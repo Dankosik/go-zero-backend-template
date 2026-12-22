@@ -39,28 +39,32 @@ func NewServiceContext(maxBytes int64, teamID string, inv Invitations) (*Service
 				CreateScope: access.HasScope(string(CreateInvitation)),
 				ReadScope:   access.HasScope(string(GetInvitation)),
 			}
-			if !action.permittedBy(caller.CreateScope, caller.ReadScope) {
-				return Actor{}, ErrForbidden
-			}
-			if err := inv.resolveAccount(ctx, access, &caller); err != nil {
-				return Actor{}, err
-			}
-			actor, err := caller.Candidate(action)
-			if err != nil {
-				return Actor{}, err
-			}
-			member, err := ReadMembership(ctx, inv.DB, actor)
-			if err != nil {
-				return Actor{}, err
-			}
-			if !member.Allows(action) {
-				return Actor{}, ErrForbidden
-			}
-			return actor, nil
+			return inv.AuthorizeCaller(ctx, access, caller, action)
 		},
 		Create: inv.Create,
 		Get:    inv.Get,
 	}, nil
+}
+
+func (inv Invitations) AuthorizeCaller(ctx context.Context, access identity.Access, caller Caller, action Action) (Actor, error) {
+	if !action.permittedBy(caller.CreateScope, caller.ReadScope) {
+		return Actor{}, ErrForbidden
+	}
+	if err := inv.resolveAccount(ctx, access, &caller); err != nil {
+		return Actor{}, err
+	}
+	actor, err := caller.Candidate(action)
+	if err != nil {
+		return Actor{}, err
+	}
+	member, err := ReadMembership(ctx, inv.DB, actor)
+	if err != nil {
+		return Actor{}, err
+	}
+	if !member.Allows(action) {
+		return Actor{}, ErrForbidden
+	}
+	return actor, nil
 }
 
 func (inv Invitations) resolveAccount(parent context.Context, access identity.Access, caller *Caller) error {

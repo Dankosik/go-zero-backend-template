@@ -2,11 +2,37 @@ package svc
 
 import (
 	"context"
+	"errors"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+type Delivery struct {
+	AccessSQL string
+	Enqueue   func(context.Context, pgx.Tx, string) error
+}
+
+func (d *Delivery) Validate() error {
+	if d != nil && (d.AccessSQL == "" || d.Enqueue == nil) {
+		return errors.New("booking delivery requires AccessSQL and Enqueue")
+	}
+	return nil
+}
+
+func CheckReservationAccess(ctx context.Context, pool *pgxpool.Pool, accessSQL string) error {
+	if _, err := pool.Exec(ctx, ReservationProjection+" FOR UPDATE OF m"); err != nil {
+		return err
+	}
+	if accessSQL != "" {
+		var ok bool
+		if err := pool.QueryRow(ctx, accessSQL).Scan(&ok); err != nil || !ok {
+			return errors.New("booking delivery access check failed")
+		}
+	}
+	return nil
+}
 
 type ServiceContext struct {
 	Pool         *pgxpool.Pool

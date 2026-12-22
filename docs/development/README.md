@@ -40,14 +40,14 @@ name=invitations
 svc=examples/$name
 dst="$product/$svc"
 mkdir -p "$dst" "$product/$p/identity" "$product/deploy"
-cp -R "$p"/{postgres,idempotency} "$product/$p/"
+cp -R "$p"/{postgres,idempotency,telemetry} "$product/$p/"
 cp -R "$p/identity/bearer" "$product/$p/identity/"
 cp -R "$svc"/{cmd,internal,migrations,invitations.api,verify.sql} "$dst/"
 cp deploy/postgres.sql "$product/deploy/"
 role=$svc
 ```
 
-For the base API, [go straight to generation](#generate-the-http-bindings). Goose belongs in the migration command. The API needs neither a broker nor a browser session.
+For the base API, [go straight to generation](#generate-the-http-bindings). Goose belongs in the migration command. Telemetry stays disabled by default, and the API starts without a collector, broker or browser session.
 
 #### Add a local job
 

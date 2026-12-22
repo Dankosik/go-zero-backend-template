@@ -417,6 +417,16 @@ func TestBearerTelemetry(t *testing.T) {
 		if len(spans) != 1 || len(spans[0].Events()) != 1 || !strings.Contains(logs.String(), `"outcome":"`+tc.outcome+`"`) {
 			t.Fatalf("missing authentication telemetry for %s", tc.outcome)
 		}
+		switch tc.outcome {
+		case "insufficient_scope":
+			if !strings.Contains(logs.String(), `"caller_kind":"user"`) || !strings.Contains(logs.String(), `"access_reason":"action_denied"`) {
+				t.Fatalf("missing access decision for %s: %s", tc.outcome, logs.String())
+			}
+		case "jwks_unavailable":
+			if !strings.Contains(logs.String(), `"caller_kind":"unknown"`) || !strings.Contains(logs.String(), `"access_reason":"source_unavailable"`) {
+				t.Fatalf("missing access decision for %s: %s", tc.outcome, logs.String())
+			}
+		}
 		span := spans[0]
 		event := span.Events()[0]
 		if event.Name != "bearer authentication" || len(event.Attributes) != 1 || event.Attributes[0].Value.AsString() != tc.outcome {

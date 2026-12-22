@@ -2,17 +2,28 @@ package jobs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"example.com/backend/internal/platform/jobs/enqueue"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/zeromicro/go-zero/core/logx"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
 )
+
+const jobScopeName = "example.com/backend/internal/platform/jobs"
 
 var (
 	ErrConfig                     = errors.New("worker_config_invalid")
@@ -39,7 +50,33 @@ var (
 	errStartup                    = errors.New("job_startup_failed")
 	errFailed                     = errors.New("job_failed")
 	errPanic                      = errors.New("job_panic")
+	errCommitUnknown              = errors.New("job_commit_unknown")
+	errTargetRejected             = errors.New("job_target_rejected")
+	errDBUnavailable              = errors.New("job_db_unavailable")
+	errDBTimeout                  = errors.New("job_db_timeout")
 )
+
+type jobMetrics struct {
+	provider metric.MeterProvider
+	attempts metric.Int64Counter
+	duration metric.Float64Histogram
+}
+
+var cachedJobMetrics atomic.Pointer[jobMetrics]
+
+func jobInstruments() *jobMetrics {
+	mp := otel.GetMeterProvider()
+	if cur := cachedJobMetrics.Load(); cur != nil && cur.provider == mp {
+		return cur
+	}
+	meter := mp.Meter(jobScopeName)
+	attempts, _ := meter.Int64Counter("jobs_attempts_total")
+	duration, _ := meter.Float64Histogram("jobs_attempt_duration_seconds",
+		metric.WithExplicitBucketBoundaries(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10))
+	next := &jobMetrics{provider: mp, attempts: attempts, duration: duration}
+	cachedJobMetrics.Store(next)
+	return next
+}
 
 func StartupReason(err error) string {
 	switch {
@@ -203,24 +240,84 @@ func (a admission) Work(ctx context.Context, job *rivertype.JobRow, next func(co
 		}
 	}
 	start := time.Now()
+	var meta struct {
+		Traceparent string `json:"traceparent"`
+		OpRef       string `json:"op_ref"`
+	}
+	if len(job.Metadata) > 0 {
+		_ = json.Unmarshal(job.Metadata, &meta)
+	}
+	if local.ValidOperationRef(meta.OpRef) {
+		ctx = local.WithOperationRef(ctx, meta.OpRef)
+	}
+	spanCtx, span := startJobSpan(ctx, job, meta.Traceparent, local.OperationRef(ctx))
 	defer func() {
 		outcome := "success"
 		if recover() != nil {
 			outcome, err = "panic", errPanic
 		} else if err != nil {
-			outcome, err = classifyFailure(ctx, err)
+			outcome, err = classifyFailure(spanCtx, err)
 		}
 		var reason string
 		if err != nil {
 			reason = err.Error()
 		}
-		logx.WithContext(ctx).WithDuration(time.Since(start)).Infow("river attempt",
+		elapsed := time.Since(start)
+		exhausted := job.MaxAttempts > 0 && job.Attempt >= job.MaxAttempts && (outcome == "failed" || outcome == "panic")
+		span.SetAttributes(
+			attribute.String("job.outcome", outcome),
+			attribute.String("job.reason", reason),
+			attribute.Bool("job.exhausted", exhausted),
+		)
+		if err != nil {
+			span.SetStatus(otelcodes.Error, reason)
+		}
+		span.End()
+		m := jobInstruments()
+		m.attempts.Add(spanCtx, 1, metric.WithAttributes(
+			attribute.String("job.queue", job.Queue),
+			attribute.String("job.kind", job.Kind),
+			attribute.String("job.outcome", outcome),
+			attribute.Bool("job.exhausted", exhausted),
+		))
+		m.duration.Record(spanCtx, elapsed.Seconds(), metric.WithAttributes(
+			attribute.String("job.queue", job.Queue),
+			attribute.String("job.kind", job.Kind),
+			attribute.String("job.outcome", outcome),
+		))
+		logx.WithContext(spanCtx).WithDuration(elapsed).Infow("river attempt",
+			logx.Field("job_id", job.ID),
 			logx.Field("queue", job.Queue), logx.Field("kind", job.Kind),
-			logx.Field("attempt", job.Attempt), logx.Field("outcome", outcome),
-			logx.Field("reason", reason),
+			logx.Field("attempt", job.Attempt), logx.Field("max_attempts", job.MaxAttempts),
+			logx.Field("exhausted", exhausted),
+			logx.Field("outcome", outcome), logx.Field("reason", reason),
 			logx.Field("overdue_ms", max(0, start.Sub(job.ScheduledAt).Milliseconds())))
 	}()
-	return next(ctx)
+	return next(spanCtx)
+}
+
+func startJobSpan(ctx context.Context, job *rivertype.JobRow, parent, opRef string) (context.Context, trace.Span) {
+	attrs := []attribute.KeyValue{
+		attribute.Int64("job.id", job.ID),
+		attribute.String("job.queue", job.Queue),
+		attribute.String("job.kind", job.Kind),
+		attribute.Int("job.attempt", job.Attempt),
+		attribute.Int("job.max_attempts", job.MaxAttempts),
+	}
+	if opRef != "" {
+		attrs = append(attrs, attribute.String("operation.ref", opRef))
+	}
+	tracer := otel.Tracer(jobScopeName)
+	remote := local.ParseTraceparent(parent)
+	if !remote.IsValid() {
+		return tracer.Start(ctx, "river.attempt", trace.WithNewRoot(), trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(attrs...))
+	}
+	delayed := !job.CreatedAt.IsZero() && job.ScheduledAt.After(job.CreatedAt.Add(time.Second))
+	if job.Attempt <= 1 && !delayed {
+		return tracer.Start(trace.ContextWithRemoteSpanContext(ctx, remote), "river.attempt", trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(attrs...))
+	}
+	return tracer.Start(ctx, "river.attempt", trace.WithNewRoot(), trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithLinks(trace.Link{SpanContext: remote}), trace.WithAttributes(attrs...))
 }
 
 func safeReason(err error) (error, bool) {
@@ -238,6 +335,7 @@ func safeReason(err error) (error, bool) {
 }
 
 func classifyFailure(ctx context.Context, err error) (string, error) {
+	orig := err
 	for ; err != nil; err = errors.Unwrap(err) {
 		if cancel, ok := err.(*river.JobCancelError); ok {
 			if reason, ok := safeReason(cancel.Unwrap()); ok {
@@ -248,9 +346,26 @@ func classifyFailure(ctx context.Context, err error) (string, error) {
 		if reason, ok := safeReason(err); ok && reason == err {
 			return "failed", reason
 		}
+		switch err {
+		case postgres.ErrCommitUnknown:
+			return "failed", errCommitUnknown
+		case postgres.ErrTarget:
+			return "failed", errTargetRejected
+		}
 		if ctx.Err() == context.Canceled && (err == context.Canceled || err == context.Cause(ctx)) {
 			return "interrupted", context.Canceled
 		}
+	}
+	if errors.Is(orig, postgres.ErrCommitUnknown) {
+		return "failed", errCommitUnknown
+	}
+	switch kind, _ := postgres.Classify(context.Background(), orig); kind {
+	case postgres.Target:
+		return "failed", errTargetRejected
+	case postgres.Unavailable:
+		return "failed", errDBUnavailable
+	case postgres.Timeout:
+		return "failed", errDBTimeout
 	}
 	return "failed", errFailed
 }

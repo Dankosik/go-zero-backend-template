@@ -11,6 +11,7 @@ import (
 
 	"github.com/zeromicro/go-zero/core/conf"
 	"gopkg.in/yaml.v2"
+	kyaml "sigs.k8s.io/yaml"
 )
 
 func Load(file string, config any) error {
@@ -19,6 +20,20 @@ func Load(file string, config any) error {
 		return err
 	}
 	return conf.LoadFromYamlBytes(data, config)
+}
+
+func LoadWithOptional(file string, config any) error {
+	data, err := ReadYAML(file, config)
+	if err != nil {
+		return err
+	}
+	if err := kyaml.UnmarshalStrict(data, config); err != nil {
+		return err
+	}
+	if v, ok := config.(interface{ Validate() error }); ok {
+		return v.Validate()
+	}
+	return nil
 }
 
 func ReadYAML(file string, config any) ([]byte, error) {

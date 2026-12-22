@@ -2,11 +2,27 @@ package idempotency
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type Outcome string
+
+const (
+	OutcomeCreated      Outcome = "created"
+	OutcomeReplayed     Outcome = "replayed"
+	OutcomeReplayedRace Outcome = "replayed_race"
+	OutcomeMismatch     Outcome = "mismatch"
+	OutcomeDenied       Outcome = "denied"
+	OutcomeUnknown      Outcome = "unknown"
+	OutcomeInProgress   Outcome = "in_progress"
+	OutcomeAborted      Outcome = "aborted"
 )
 
 var (
@@ -16,6 +32,16 @@ var (
 
 type Scope struct {
 	TenantID, PrincipalID, Operation, Key string
+}
+
+func (s Scope) Ref() string {
+	for _, part := range []string{s.TenantID, s.PrincipalID, s.Operation, s.Key} {
+		if part == "" || strings.ContainsAny(part, "|\x00\r\n") {
+			return ""
+		}
+	}
+	sum := sha256.Sum256([]byte("v1|" + s.TenantID + "|" + s.PrincipalID + "|" + s.Operation + "|" + s.Key))
+	return hex.EncodeToString(sum[:8])
 }
 
 type Receipt struct {

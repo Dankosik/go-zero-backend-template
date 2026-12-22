@@ -8,11 +8,14 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/riverqueue/river"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
 
 	"example.com/backend/internal/platform/event"
 	broker "example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/outbox/record"
+	"example.com/backend/internal/platform/runtime"
 )
 
 var errConfiguration = errors.New("publication_worker_incomplete")
@@ -54,7 +57,14 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[outbox.PublishEventV1]
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	ctx, span := event.StartAttempt(ctx, "outbox.publish", pub.ApprovedTraceparent, job.Attempt > 1)
+	var span trace.Span
+	active := trace.SpanContextFromContext(ctx)
+	approved := local.ParseTraceparent(pub.ApprovedTraceparent)
+	if active.IsValid() && (job.Attempt > 1 || !approved.IsValid() || active.TraceID() == approved.TraceID()) {
+		ctx, span = otel.Tracer("messaging").Start(ctx, "outbox.publish")
+	} else {
+		ctx, span = event.StartAttempt(ctx, "outbox.publish", pub.ApprovedTraceparent, job.Attempt > 1)
+	}
 	defer span.End()
 	if trace := event.Traceparent(ctx); trace != "" {
 		msg.Header["traceparent"] = []string{trace}

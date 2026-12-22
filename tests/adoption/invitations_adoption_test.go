@@ -53,8 +53,10 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 			t.Fatalf("producer API pulled in %s", name)
 		}
 	}
-	if strings.Contains(deps, jobs+"/enqueue") != (profile != "") {
-		t.Fatal("unexpected enqueue dependencies")
+	if strings.Contains(deps, jobs+"/enqueue") != (profile != "") ||
+		strings.Contains(deps, "example.org/acme/internal/platform/delegation") ||
+		strings.Contains(deps, "example.org/acme/internal/platform/peer") {
+		t.Fatal("unexpected enqueue or delegation dependencies")
 	}
 	if strings.Contains(deps, mailPkg+"/enqueue") != (profile == "jobs") {
 		t.Fatal("unexpected mail enqueue dependencies")
@@ -76,7 +78,7 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 
 func (l *lab) copyInvitations(t *testing.T, profile string) {
 	t.Helper()
-	platform := []string{"endpoint", "runtime", "web", "postgres", "idempotency", "identity/bearer"}
+	platform := []string{"endpoint", "runtime", "telemetry", "web", "postgres", "idempotency", "identity/bearer"}
 	product := []string{"cmd", "internal", "migrations"}
 	files := []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql", productService + "/verify.sql", productService + "/invitations.api"}
 	switch profile {

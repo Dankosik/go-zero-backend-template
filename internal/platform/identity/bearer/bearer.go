@@ -17,6 +17,13 @@ const SessionCookie = "__Host-session"
 
 type callerKey struct{}
 
+type subjectKey struct{}
+
+type subjectToken struct {
+	raw    string
+	access Access
+}
+
 func Caller(ctx context.Context) (Access, bool) {
 	caller, ok := ctx.Value(callerKey{}).(Access)
 	return caller, ok
@@ -35,7 +42,7 @@ func Bearer(trust *Trust, profile Profile, scope string) (rest.Middleware, error
 				next(w, r)
 				return
 			}
-			caller, outcome, status := authenticateBearer(r, trust, profile, scope)
+			caller, raw, outcome, status := authenticateBearer(r, trust, profile, scope)
 			if status == 0 {
 				return
 			}
@@ -45,11 +52,16 @@ func Bearer(trust *Trust, profile Profile, scope string) (rest.Middleware, error
 			w.Header().Set("Cache-Control", "no-store")
 			switch status {
 			case http.StatusOK:
-				next(w, r.WithContext(context.WithValue(ctx, callerKey{}, caller)))
+				ctx = context.WithValue(ctx, callerKey{}, caller)
+				ctx = context.WithValue(ctx, subjectKey{}, subjectToken{raw: raw, access: caller})
+				next(w, r.WithContext(ctx))
 				return
 			case http.StatusUnauthorized:
 				w.Header().Set("WWW-Authenticate", "Bearer")
+			case http.StatusForbidden:
+				web.ObserveAccess(w, "user", "action_denied")
 			case http.StatusServiceUnavailable:
+				web.ObserveAccess(w, "unknown", "source_unavailable")
 				web.CloseUnread(w, r)
 				web.DependencyUnavailable(w)
 				return
@@ -59,31 +71,31 @@ func Bearer(trust *Trust, profile Profile, scope string) (rest.Middleware, error
 	}, nil
 }
 
-func authenticateBearer(r *http.Request, trust *Trust, profile Profile, scope string) (Access, string, int) {
+func authenticateBearer(r *http.Request, trust *Trust, profile Profile, scope string) (Access, string, string, int) {
 	headers := r.Header.Values("Authorization")
 	if len(headers) == 0 {
-		return Access{}, "missing", http.StatusUnauthorized
+		return Access{}, "", "missing", http.StatusUnauthorized
 	}
 	if len(headers) != 1 || strings.Contains(headers[0], ",") || len(r.CookiesNamed(SessionCookie)) != 0 {
-		return Access{}, "ambiguous", http.StatusUnauthorized
+		return Access{}, "", "ambiguous", http.StatusUnauthorized
 	}
 	scheme, token, _ := strings.Cut(headers[0], " ")
 	token = strings.TrimLeft(token, " ")
 	if !strings.EqualFold(scheme, "Bearer") || token == "" || strings.ContainsAny(token, " \t") {
-		return Access{}, "invalid", http.StatusUnauthorized
+		return Access{}, "", "invalid", http.StatusUnauthorized
 	}
 	caller, err := trust.Access(r.Context(), token, profile)
 	switch {
 	case r.Context().Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)):
-		return Access{}, "", 0
+		return Access{}, "", "", 0
 	case errors.Is(err, ErrUnavailable):
-		return Access{}, "jwks_unavailable", http.StatusServiceUnavailable
+		return Access{}, "", "jwks_unavailable", http.StatusServiceUnavailable
 	case errors.Is(err, ErrExpired):
-		return Access{}, "expired", http.StatusUnauthorized
+		return Access{}, "", "expired", http.StatusUnauthorized
 	case err != nil:
-		return Access{}, "invalid", http.StatusUnauthorized
+		return Access{}, "", "invalid", http.StatusUnauthorized
 	case !caller.HasScope(scope):
-		return Access{}, "insufficient_scope", http.StatusForbidden
+		return Access{}, "", "insufficient_scope", http.StatusForbidden
 	}
-	return caller, "accepted", http.StatusOK
+	return caller, token, "accepted", http.StatusOK
 }

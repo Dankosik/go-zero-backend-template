@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -15,18 +16,27 @@ import (
 	"example.com/backend/examples/booking"
 	"example.com/backend/examples/booking/jobs/producer"
 	"example.com/backend/examples/booking/jobs/worker"
+	bookingrpc "example.com/backend/examples/booking/rpc"
+	"example.com/backend/examples/booking/rpc/gen/bookingv1"
+	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/identity/bearer"
 	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	"example.com/backend/internal/platform/mail/resend"
+	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/mailtest"
+	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/pgtest"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/zeromicro/go-zero/rest"
+	"google.golang.org/grpc/codes"
+	health "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 func TestBookingMailDelivery(t *testing.T) {
@@ -327,5 +337,202 @@ func TestBookingMailDelivery(t *testing.T) {
 	}
 	if len(mailSrv.Accepted()) != 5 {
 		t.Fatalf("expected exactly 5 distinct emails accepted (R1, R4, R5, R8, R9), got %d", len(mailSrv.Accepted()))
+	}
+}
+
+func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
+	cluster := pgtest.Start(t)
+	cluster.Prepare(t, "booking", "app,worker")
+	applied, err := migrate.Run(t.Context(), migrate.Options{
+		Owner: "booking", Roles: []string{"app", "worker"}, River: jobsmigrate.River{},
+		Dir: "../migrations", VerifyFile: "../verify.sql", Extension: "../jobs",
+		Config: cluster.Config("booking_migrator"),
+	})
+	check(t, err)
+	if applied != 2 {
+		t.Fatalf("applied %d booking migrations, want 2", applied)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, cluster.AdminDSN("booking"))
+	check(t, err)
+	defer admin.Close(t.Context())
+	appPool, err := postgres.NewPool(ctx, "booking", cluster.Config("booking_app"))
+	check(t, err)
+	defer appPool.Close()
+	workerPool, err := postgres.NewWorkerPool(ctx, "booking", cluster.Config("booking_worker"))
+	check(t, err)
+	defer workerPool.Close()
+
+	p, trust := issuer(t)
+	_, err = admin.Exec(ctx, `WITH person AS (
+		INSERT INTO app.customers (issuer, subject) VALUES ($1, 'employee') RETURNING account_id
+	), staff AS (
+		INSERT INTO app.office_staff (customer_id, office, rooms, manages)
+		SELECT account_id, 'west', ARRAY['R1','R2','R3'], '{}'::text[] FROM person RETURNING customer_id
+	) INSERT INTO app.booking_contacts (customer_id, email)
+		SELECT customer_id, 'employee@example.test' FROM staff`, p.Issuer)
+	check(t, err)
+
+	enqueue, err := producer.New()
+	check(t, err)
+	delivery := &booking.Delivery{AccessSQL: producer.AccessSQL, Enqueue: enqueue}
+
+	api, err := booking.NewAPIWithDelivery(local.Config{
+		Profile: "local", ListenOn: "127.0.0.1:8081", MaxConcurrent: 8,
+		TimeoutMillis: 2000, MaxBytes: 4096,
+	}, identity.Profile{ClientID: "booking-web", Audience: "booking-api"}, "booking.read", trust, appPool, delivery)
+	check(t, err)
+	httpServer, err := rest.NewServerless(api.Routes)
+	check(t, err)
+
+	dir := t.TempDir()
+	check(t, mtls.Write(dir, "portal.test"))
+	rpcAddr := bookingFreeAddr(t)
+	rpcServer, err := bookingrpc.NewServerWithDelivery(ctx, bookingrpc.ServerConfig{
+		Server: local.Server{
+			ListenOn: rpcAddr, TimeoutMillis: 2500,
+			MaxBytes: 4096, MaxConcurrent: 8, ShutdownWaitMillis: 5000,
+		},
+		TLS: peer.TLS{
+			CAFile:   filepath.Join(dir, "ca.pem"),
+			CertFile: filepath.Join(dir, "server.pem"),
+			KeyFile:  filepath.Join(dir, "server.key"),
+		},
+		Audience: "booking-rpc",
+		Peers: map[string]delegation.PeerPolicy{
+			"portal.test": {
+				ClientID: "booking-portal",
+				Methods: map[string]delegation.Grant{
+					health.Health_Check_FullMethodName:                        delegation.ServiceOnly,
+					bookingv1.BookingService_CreateReservation_FullMethodName: delegation.RequiresUser,
+					bookingv1.BookingService_GetReservation_FullMethodName:    delegation.RequiresUser,
+				},
+			},
+		},
+	}, trust, appPool, delivery)
+	check(t, err)
+	go rpcServer.Start()
+	t.Cleanup(rpcServer.Stop)
+
+	conn, err := peer.ConnectTLS(
+		local.Server{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 6000},
+		local.Peer{Target: rpcAddr, TimeoutMillis: 2000},
+		peer.TLS{CAFile: filepath.Join(dir, "ca.pem"), CertFile: filepath.Join(dir, "portal.test.pem"), KeyFile: filepath.Join(dir, "portal.test.key")},
+		"server.test",
+	)
+	check(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	rpcClient := bookingv1.NewBookingServiceClient(conn)
+	healthClient := health.NewHealthClient(conn)
+
+	for deadline := time.Now().Add(5 * time.Second); !peer.Ready(ctx, conn); time.Sleep(25 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("booking RPC did not become ready with the mail grant")
+		}
+	}
+
+	rpcCtx := func() context.Context {
+		delegTok := p.SignAccess(t, map[string]any{
+			"sub": "employee", "sid": "sess-b1", "aud": "booking-rpc",
+			"client_id": "booking-portal", "azp": "booking-portal", "scope": "booking.read booking.write",
+		})
+		return metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+delegTok))
+	}
+	postHTTP := func(room, key string, wantStatus int) string {
+		t.Helper()
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, reservations, strings.NewReader(`{"room":"`+room+`"}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", `"`+key+`"`)
+		r.Header.Set("Authorization", "Bearer "+p.SignAccess(t, map[string]any{
+			"sub": "employee", "scope": "booking.read booking.write",
+		}))
+		w := expect(t, httpServer.Serve, r, wantStatus)
+		if wantStatus != http.StatusCreated {
+			return ""
+		}
+		var out struct{ ID string }
+		check(t, json.Unmarshal(w.Body.Bytes(), &out))
+		return out.ID
+	}
+
+	var ok bool
+	_, err = admin.Exec(ctx, "REVOKE INSERT (send_by) ON app.mail_deliveries FROM booking_app")
+	check(t, err)
+	hc, err := healthClient.Check(ctx, &health.HealthCheckRequest{})
+	check(t, err)
+	if hc.GetStatus() != health.HealthCheckResponse_NOT_SERVING {
+		t.Fatalf("RPC health without mail grant = %v, want NOT_SERVING", hc.GetStatus())
+	}
+	_, rpcErr := rpcClient.CreateReservation(rpcCtx(), &bookingv1.CreateReservationRequest{
+		RequestKey: new(uuid.NewString()),
+		Room:       new("R3"),
+	})
+	if status.Code(rpcErr) != codes.Unavailable {
+		t.Fatalf("RPC CreateReservation without mail grant = %v, want Unavailable", rpcErr)
+	}
+	check(t, admin.QueryRow(ctx, `SELECT NOT EXISTS(TABLE app.reservations)
+		AND NOT EXISTS(TABLE app.mail_deliveries) AND NOT EXISTS(TABLE app.river_job)`).Scan(&ok))
+	if !ok {
+		t.Fatal("failed mail enqueue via RPC did not roll back reservation, delivery and job")
+	}
+	_, err = admin.Exec(ctx, "GRANT INSERT (send_by) ON app.mail_deliveries TO booking_app")
+	check(t, err)
+
+	if !peer.Ready(ctx, conn) {
+		t.Fatal("booking RPC did not recover after the mail grant was restored")
+	}
+	keyRPCFirst := uuid.NewString()
+	rpcCreated, err := rpcClient.CreateReservation(rpcCtx(), &bookingv1.CreateReservationRequest{
+		RequestKey: new(keyRPCFirst),
+		Room:       new("R1"),
+	})
+	check(t, err)
+	httpReplayID := postHTTP("R1", keyRPCFirst, http.StatusCreated)
+	if httpReplayID != rpcCreated.GetId() {
+		t.Fatalf("HTTP replay after RPC create returned %q, want %q", httpReplayID, rpcCreated.GetId())
+	}
+	check(t, admin.QueryRow(ctx, `SELECT (SELECT count(*) FROM app.reservations WHERE reservation_id=$1)=1
+		AND (SELECT count(*) FROM app.mail_deliveries WHERE source_id=$1)=1
+		AND (SELECT count(*) FROM app.river_job WHERE queue=$2)=1`, rpcCreated.GetId(), mailenqueue.Queue).Scan(&ok))
+	if !ok {
+		t.Fatal("RPC create + HTTP replay did not produce exactly 1 reservation, 1 delivery and 1 job")
+	}
+
+	keyHTTPFirst := uuid.NewString()
+	httpCreatedID := postHTTP("R2", keyHTTPFirst, http.StatusCreated)
+	rpcReplay, err := rpcClient.CreateReservation(rpcCtx(), &bookingv1.CreateReservationRequest{
+		RequestKey: new(keyHTTPFirst),
+		Room:       new("R2"),
+	})
+	check(t, err)
+	if rpcReplay.GetId() != httpCreatedID {
+		t.Fatalf("RPC replay after HTTP create returned %q, want %q", rpcReplay.GetId(), httpCreatedID)
+	}
+	check(t, admin.QueryRow(ctx, `SELECT (SELECT count(*) FROM app.reservations)=2
+		AND (SELECT count(*) FROM app.mail_deliveries)=2
+		AND (SELECT count(*) FROM app.river_job WHERE queue=$1)=2`, mailenqueue.Queue).Scan(&ok))
+	if !ok {
+		t.Fatal("HTTP create + RPC replay did not produce exactly 2 reservations, 2 deliveries and 2 jobs")
+	}
+
+	mailSrv := mailtest.Start(t)
+	client, err := resend.New(mailSrv.Config("Booking <no-reply@example.test>"))
+	check(t, err)
+	run, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- worker.Run(run, workerPool, client, 2, 2*time.Second) }()
+	for {
+		check(t, admin.QueryRow(ctx, `SELECT count(*)=2 FROM app.mail_deliveries WHERE status='accepted'`).Scan(&ok))
+		if ok {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	stop()
+	check(t, <-done)
+	if len(mailSrv.Accepted()) != 2 {
+		t.Fatalf("expected 2 delivered confirmation emails across HTTP and RPC, got %d", len(mailSrv.Accepted()))
 	}
 }

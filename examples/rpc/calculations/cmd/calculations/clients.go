@@ -39,11 +39,11 @@ type serviceContext struct {
 
 func (s *serviceContext) connect(c config) error {
 	var err error
-	s.rates, err = peer.Connect(c.Config, c.Peers.Rates)
+	s.rates, err = peer.ConnectNamed("rates", c.Config, c.Peers.Rates)
 	if err != nil {
 		return err
 	}
-	s.catalog, err = peer.Connect(c.Config, c.Peers.Catalog)
+	s.catalog, err = peer.ConnectNamed("catalog", c.Config, c.Peers.Catalog)
 	if err != nil {
 		return errors.Join(err, s.rates.Close())
 	}

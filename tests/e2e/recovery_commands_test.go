@@ -82,6 +82,9 @@ func TestRecoveryCommands(t *testing.T) {
 		if bytes.Contains(stdout.Bytes(), []byte(marker)) || bytes.Contains(stderr.Bytes(), []byte(marker)) {
 			t.Fatalf("%s exposed private configuration", name)
 		}
+		if bytes.Contains(stderr.Bytes(), []byte("Got signal")) || bytes.Contains(stderr.Bytes(), []byte("shutting down...")) {
+			t.Fatalf("%s invoked go-zero proc signal handler: %s", name, stderr.String())
+		}
 		if failure != "" {
 			if err == nil || cmd.ProcessState.ExitCode() != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), failure) {
 				t.Fatalf("%s: expected %q on stderr, got %v, stdout %q, stderr %q", name, failure, err, stdout.String(), stderr.String())

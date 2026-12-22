@@ -15,15 +15,22 @@ import (
 	"example.com/backend/examples/invitations/jobs/producer"
 	"example.com/backend/examples/invitations/jobs/worker"
 	platform "example.com/backend/internal/platform/jobs"
+	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	"example.com/backend/internal/platform/mail/resend"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/pgtest"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+	"github.com/zeromicro/go-zero/core/logx/logtest"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 type stopAfterCompletion struct{ stop context.CancelFunc }
@@ -133,14 +140,16 @@ func TestInvitationDispatch(t *testing.T) {
 		check(t, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", invID).Scan(&d))
 		return d
 	}
-	createInvitation := func(invID, email string) string {
+	const opRef = "0123456789abcdef"
+	logs := logtest.NewCollector(t)
+	createInvitationWithCtx := func(enqueueCtx context.Context, invID, email string) string {
 		t.Helper()
 		tx, err := app.Begin(ctx)
 		check(t, err)
 		_, err = tx.Exec(ctx, `INSERT INTO app.invitations (id, team_id, created_by, email)
 			VALUES ($1, gen_random_uuid(), gen_random_uuid(), $2)`, invID, email)
 		if err == nil {
-			err = enqueue(ctx, tx, invID)
+			err = enqueue(enqueueCtx, tx, invID)
 		}
 		if err != nil {
 			check(t, tx.Rollback(ctx))
@@ -148,6 +157,10 @@ func TestInvitationDispatch(t *testing.T) {
 		}
 		check(t, tx.Commit(ctx))
 		return deliveryIDFor(invID)
+	}
+	createInvitation := func(invID, email string) string {
+		t.Helper()
+		return createInvitationWithCtx(ctx, invID, email)
 	}
 	runUntil := func(transport mailworker.Transport, cond string, args ...any) {
 		t.Helper()
@@ -198,7 +211,8 @@ func TestInvitationDispatch(t *testing.T) {
 	assert("SELECT NOT EXISTS(SELECT FROM app.invitations WHERE id=$1) AND NOT EXISTS(SELECT FROM app.mail_deliveries WHERE source_id=$1) AND NOT EXISTS(TABLE app.river_job)", rollbackID)
 	exec("GRANT INSERT (send_by) ON app.mail_deliveries TO invitations_app")
 
-	activeDelivery := createInvitation(active, "active@example.test")
+	activeDelivery := createInvitationWithCtx(local.WithOperationRef(ctx, opRef), active, "active@example.test")
+	assert(`SELECT metadata->>'op_ref'=$1 FROM app.river_job WHERE args->>'delivery_id'=$2`, opRef, activeDelivery)
 	txDup, err := app.Begin(ctx)
 	check(t, err)
 	check(t, enqueue(ctx, txDup, active))
@@ -394,6 +408,9 @@ func TestInvitationDispatch(t *testing.T) {
 	runUntil(zeroWindowTransport{inner: client}, `SELECT status='needs_reconciliation' AND last_error_code='mail_reconciliation_required' FROM app.mail_deliveries WHERE delivery_id=$1`, zeroDelivery)
 	if mailSrv.Calls() != callsBeforeZero+1 {
 		t.Fatalf("zero-window transport made %d calls, want 1", mailSrv.Calls()-callsBeforeZero)
+	}
+	if !strings.Contains(logs.String(), `"op_ref":"`+opRef+`"`) || !strings.Contains(logs.String(), `"job_id":`) {
+		t.Fatalf("missing correlated op_ref or job_id in river attempt logs: %s", logs.String())
 	}
 
 	exec("UPDATE app.invitations SET access_revoked=false WHERE id=$1", revoked)
@@ -788,4 +805,105 @@ func TestInvitationDispatch(t *testing.T) {
 		return mailworker.SendResult{}, errors.New("must not send")
 	}}}, `SELECT status='failed_permanent' AND last_error_code='mail_render_failed' AND attempt_count=0
 		FROM app.mail_deliveries WHERE delivery_id=$1`, zeroHashDel)
+
+	t.Run("riverAttemptSpanContinuedByMailSend", func(t *testing.T) {
+		rec := tracetest.NewSpanRecorder()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+		prev := otel.GetTracerProvider()
+		otel.SetTracerProvider(tp)
+		t.Cleanup(func() {
+			otel.SetTracerProvider(prev)
+			_ = tp.Shutdown(context.Background())
+		})
+		const tracedID = "5f5cd30f-cea4-4c33-9bbc-247cd68a0551"
+		reqCtx, reqSpan := tp.Tracer("test").Start(local.WithOperationRef(ctx, opRef), "create.invitation")
+		tracedDel := createInvitationWithCtx(reqCtx, tracedID, "traced@example.test")
+		reqSpan.End()
+		mailSrv.QueueFor(tracedDel, mailtest.Action{DropAfterAccept: true})
+
+		rec.Reset()
+		runUntil(client, `SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$1`, tracedDel)
+		var attempt1, mail1 sdktrace.ReadOnlySpan
+		for _, s := range rec.Ended() {
+			switch s.Name() {
+			case "river.attempt":
+				attempt1 = s
+			case "mail.send":
+				mail1 = s
+			}
+		}
+		if attempt1 == nil || mail1 == nil {
+			t.Fatalf("attempt 1 missing spans: river.attempt=%v mail.send=%v", attempt1 != nil, mail1 != nil)
+		}
+		if mail1.SpanContext().TraceID() != attempt1.SpanContext().TraceID() ||
+			mail1.Parent().SpanID() != attempt1.SpanContext().SpanID() ||
+			attempt1.SpanContext().TraceID() != reqSpan.SpanContext().TraceID() {
+			t.Fatalf("attempt 1 span mismatch: req=%s river=%s mail=%s mailParent=%s",
+				reqSpan.SpanContext().TraceID(), attempt1.SpanContext().TraceID(),
+				mail1.SpanContext().TraceID(), mail1.Parent().SpanID())
+		}
+
+		rec.Reset()
+		exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", tracedDel)
+		runUntil(client, `SELECT status='accepted' AND provider_replayed=true FROM app.mail_deliveries WHERE delivery_id=$1`, tracedDel)
+		var attempt2, mail2 sdktrace.ReadOnlySpan
+		for _, s := range rec.Ended() {
+			switch s.Name() {
+			case "river.attempt":
+				attempt2 = s
+			case "mail.send":
+				mail2 = s
+			}
+		}
+		if attempt2 == nil || mail2 == nil {
+			t.Fatalf("attempt 2 missing spans: river.attempt=%v mail.send=%v", attempt2 != nil, mail2 != nil)
+		}
+		if mail2.SpanContext().TraceID() != attempt2.SpanContext().TraceID() ||
+			mail2.Parent().SpanID() != attempt2.SpanContext().SpanID() ||
+			len(mail2.Links()) != 0 {
+			t.Fatalf("attempt 2 mail.send did not continue river.attempt: river=%s mail=%s mailParent=%s links=%d",
+				attempt2.SpanContext().TraceID(), mail2.SpanContext().TraceID(),
+				mail2.Parent().SpanID(), len(mail2.Links()))
+		}
+	})
+
+	t.Run("insertTxMetadata", func(t *testing.T) {
+		inserter, err := jobenqueue.NewInserter()
+		check(t, err)
+		tp := sdktrace.NewTracerProvider()
+		t.Cleanup(func() {
+			if err := tp.Shutdown(context.Background()); err != nil {
+				t.Error(err)
+			}
+		})
+		insertCtx, span := tp.Tracer("test").Start(local.WithOperationRef(ctx, opRef), "enqueue")
+		defer span.End()
+
+		const existingTP = "00-11111111111111111111111111111111-1111111111111111-01"
+		const metaID = "c8d8b0ab-4f58-4a38-9c6e-91c2a50d7e11"
+		tx, err := app.Begin(ctx)
+		check(t, err)
+		res, err := inserter.InsertTx(insertCtx, tx, mailenqueue.Args{DeliveryID: metaID}, &river.InsertOpts{
+			Queue:    mailenqueue.Queue,
+			Metadata: []byte(`{"sequence":9007199254740993,"nested":{"count":9007199254740993,"u64":18446744073709551615,"tag":"preserve"},"traceparent":"` + existingTP + `"}`),
+		})
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatal(err)
+		}
+		check(t, tx.Commit(ctx))
+
+		var gotSeq, gotNestedCount, gotNestedU64, gotNestedTag, gotTP, gotOpRef string
+		check(t, admin.QueryRow(ctx, `SELECT metadata->>'sequence', metadata->'nested'->>'count',
+			metadata->'nested'->>'u64', metadata->'nested'->>'tag',
+			metadata->>'traceparent', metadata->>'op_ref'
+			FROM app.river_job WHERE id=$1`, res.Job.ID).
+			Scan(&gotSeq, &gotNestedCount, &gotNestedU64, &gotNestedTag, &gotTP, &gotOpRef))
+		if gotSeq != "9007199254740993" || gotNestedCount != "9007199254740993" ||
+			gotNestedU64 != "18446744073709551615" || gotNestedTag != "preserve" ||
+			gotTP != existingTP || gotOpRef != opRef {
+			t.Fatalf("persisted metadata mismatch: seq=%q count=%q u64=%q tag=%q traceparent=%q op_ref=%q",
+				gotSeq, gotNestedCount, gotNestedU64, gotNestedTag, gotTP, gotOpRef)
+		}
+	})
 }

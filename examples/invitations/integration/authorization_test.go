@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/oidc"
@@ -87,13 +88,13 @@ func (site *invitationSite) mount(t *testing.T, pool *pgxpool.Pool, team string)
 		t.Fatal(err)
 	}
 	create := service.Create
-	service.Create = func(ctx context.Context, actor svc.Actor, key, email string) (types.Created, error) {
+	service.Create = func(ctx context.Context, actor svc.Actor, key, email string) (types.Created, idempotency.Outcome, error) {
 		api.attempts.Add(1)
-		result, err := create(ctx, actor, key, email)
+		result, outcome, err := create(ctx, actor, key, email)
 		if err == nil && api.afterCommit != nil {
 			api.afterCommit(ctx)
 		}
-		return result, err
+		return result, outcome, err
 	}
 	if err := inv.CheckStartup(t.Context()); err != nil {
 		t.Fatal(err)
@@ -218,6 +219,19 @@ func TestProtectedInvitation(t *testing.T) {
 		{503, "user", "source_unavailable"}, {403, "user", "action_denied"},
 	})
 	site.count(t, 1)
+	var dbOpRef string
+	if err := site.Admin.QueryRow(t.Context(), `SELECT left(encode(sha256(convert_to(
+		'v1|' || tenant_id || '|' || principal_id || '|' || operation || '|' || idempotency_key,
+		'UTF8')), 'hex'), 16) FROM app.request_receipt`).Scan(&dbOpRef); err != nil {
+		t.Fatal(err)
+	}
+	wantOpRef := idempotency.Scope{
+		TenantID: site.team, PrincipalID: site.account,
+		Operation: string(svc.CreateInvitation), Key: strings.Trim(key, `"`),
+	}.Ref()
+	if dbOpRef != wantOpRef || !strings.Contains(signals, `"op_ref":"`+wantOpRef+`"`) || !strings.Contains(signals, `"phase":"membership"`) || !strings.Contains(signals, `"cause":"42501"`) {
+		t.Fatalf("missing correlated op_ref %q (db=%q) or membership 42501 diagnostic", wantOpRef, dbOpRef)
+	}
 }
 
 type accessOutcome struct {
@@ -302,6 +316,7 @@ func TestLostInvitationReply(t *testing.T) {
 			first := site.mount(t, writer, site.team)
 			second := site.mount(t, site.App, site.team)
 			second.beforeCommit = func() error { return svc.ErrDependencyUnavailable }
+			logs := logtest.NewCollector(t)
 			defer gate.Drop()
 			r := site.post(t, first, payload)
 			if phase == "Commit" {
@@ -344,6 +359,16 @@ func TestLostInvitationReply(t *testing.T) {
 				t.Fatal("recovery repeated a follow-up or returned a different invitation")
 			}
 			site.count(t, 1)
+			wantOpRef := idempotency.Scope{
+				TenantID: site.team, PrincipalID: site.account,
+				Operation: string(svc.CreateInvitation), Key: strings.Trim(key, `"`),
+			}.Ref()
+			if !strings.Contains(logs.String(), `"op_ref":"`+wantOpRef+`"`) || !strings.Contains(logs.String(), `"op_outcome":"replayed"`) {
+				t.Fatalf("missing correlated recovery logs for op_ref %s", wantOpRef)
+			}
+			if phase == "Commit" && (!strings.Contains(logs.String(), `"op_outcome":"unknown"`) || !strings.Contains(logs.String(), `"access_reason":"allowed"`)) {
+				t.Fatalf("missing unknown outcome or allowed access on commit-unknown request")
+			}
 		})
 	}
 }
@@ -474,6 +499,7 @@ func TestInvitationWinner(t *testing.T) {
 			check(t, err)
 			t.Cleanup(pool.Close)
 			other := site.mount(t, pool, site.team)
+			logs := logtest.NewCollector(t)
 			k := `"` + uuid.NewString() + `"`
 			attempt := func(api *replica, body string) *http.Request {
 				r := site.post(t, api, body)
@@ -510,6 +536,9 @@ func TestInvitationWinner(t *testing.T) {
 			}
 			if other.writes.Load() != 0 {
 				t.Fatal("contender repeated the winner's follow-up")
+			}
+			if !tc.hide && (!strings.Contains(logs.String(), `"op_outcome":"replayed_race"`) || !strings.Contains(logs.String(), `"phase":"replay"`)) {
+				t.Fatalf("missing SaveTx race replay diagnostic")
 			}
 			site.count(t, pairs)
 		})

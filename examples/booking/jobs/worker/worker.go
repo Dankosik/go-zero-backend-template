@@ -13,6 +13,7 @@ import (
 	mailtemplate "example.com/backend/internal/platform/mail/template"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/telemetry"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -21,9 +22,12 @@ import (
 var templateFiles embed.FS
 
 type Config struct {
-	Postgres postgres.Config
-	Mail     resend.Config
+	Postgres  postgres.Config
+	Mail      resend.Config
+	Telemetry *telemetry.Config
 }
+
+func (c *Config) TelemetryConfig() *telemetry.Config { return c.Telemetry }
 
 type bookingTemplateData struct {
 	ReservationID string

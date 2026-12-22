@@ -1,20 +1,31 @@
 package peer
 
 import (
+	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"math/big"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"example.com/backend/internal/platform/runtime"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	health "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
 )
 
 func certificates(t *testing.T, now time.Time) string {
@@ -78,7 +89,7 @@ func TestTLSRequiresTrustBeforeStartup(t *testing.T) {
 			t.Errorf("accepted client with only a CA offset by %v", offset)
 		}
 		trust = TLS{CAFile: dir + "/ca.pem", CertFile: expired + "/server.pem", KeyFile: expired + "/server.key"}
-		if server, err := NewTLSServer("rates", c, trust, "quotes.test", func(*grpc.Server) {}); err == nil || server != nil {
+		if server, err := NewTLSServer("rates", c, trust, []string{"quotes.test"}, func(*grpc.Server) {}); err == nil || server != nil {
 			t.Errorf("accepted server offset %v", offset)
 		}
 		trust.CertFile, trust.KeyFile = expired+"/quotes.test.pem", expired+"/quotes.test.key"
@@ -89,7 +100,7 @@ func TestTLSRequiresTrustBeforeStartup(t *testing.T) {
 	bad := c
 	bad.MaxConcurrent = 0
 	trust := TLS{CAFile: dir + "/ca.pem", CertFile: dir + "/server.pem", KeyFile: dir + "/server.key"}
-	if server, err := NewTLSServer("rates", bad, trust, "quotes.test", func(*grpc.Server) {}); err == nil || server != nil {
+	if server, err := NewTLSServer("rates", bad, trust, []string{"quotes.test"}, func(*grpc.Server) {}); err == nil || server != nil {
 		t.Fatal("invalid TLS server accepted")
 	}
 	trust.CertFile, trust.KeyFile = dir+"/quotes.test.pem", dir+"/quotes.test.key"
@@ -113,7 +124,7 @@ func TestTLSRequiresTrustBeforeStartup(t *testing.T) {
 			wrongUsage = "quotes.test"
 			usage = x509.ExtKeyUsageServerAuth
 		}
-		if _, err := files(role).credentials("peer.test", usage); err != nil {
+		if _, err := files(role).credentials([]string{"peer.test"}, usage); err != nil {
 			t.Fatalf("valid %s credentials rejected: %v", role, err)
 		}
 		for _, invalid := range []struct {
@@ -135,7 +146,7 @@ func TestTLSRequiresTrustBeforeStartup(t *testing.T) {
 				invalid.edit(&trust, &identity)
 				var err error
 				if role == "server" {
-					_, err = NewTLSServer("rates", c, trust, identity, func(*grpc.Server) {})
+					_, err = NewTLSServer("rates", c, trust, []string{identity}, func(*grpc.Server) {})
 				} else {
 					conn, openErr := ConnectTLS(c, p, trust, identity)
 					if conn != nil {
@@ -147,6 +158,170 @@ func TestTLSRequiresTrustBeforeStartup(t *testing.T) {
 					t.Errorf("expected safe startup refusal, got %v", err)
 				}
 			})
+		}
+	}
+	serverTrust := TLS{CAFile: dir + "/ca.pem", CertFile: dir + "/server.pem", KeyFile: dir + "/server.key"}
+	for _, peers := range [][]string{nil, {}, {"quotes.test", "quotes.test"}, {"quotes.test", "*.test"}} {
+		if server, err := NewTLSServer("rates", c, serverTrust, peers, func(*grpc.Server) {}); err == nil || server != nil {
+			t.Errorf("accepted invalid peer list %v", peers)
+		}
+	}
+}
+
+func writeMultiPeerCerts(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	now := time.Now()
+	write := func(name, kind string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var ca *x509.Certificate
+	var signer ed25519.PrivateKey
+	specs := []struct {
+		name string
+		sans []string
+		eku  x509.ExtKeyUsage
+	}{
+		{"ca", nil, 0},
+		{"server", []string{"server.test"}, x509.ExtKeyUsageServerAuth},
+		{"portal.test", []string{"portal.test", "extra.unrelated.test"}, x509.ExtKeyUsageClientAuth},
+		{"probe.test", []string{"probe.test"}, x509.ExtKeyUsageClientAuth},
+		{"both.test", []string{"portal.test", "probe.test"}, x509.ExtKeyUsageClientAuth},
+		{"other.test", []string{"other.test"}, x509.ExtKeyUsageClientAuth},
+	}
+	for i, spec := range specs {
+		pub, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert := &x509.Certificate{
+			SerialNumber: big.NewInt(int64(i) + 1),
+			NotBefore:    now.Add(-time.Minute),
+			NotAfter:     now.Add(time.Hour),
+			DNSNames:     spec.sans,
+		}
+		if spec.name == "ca" {
+			cert.IsCA, cert.BasicConstraintsValid, cert.KeyUsage = true, true, x509.KeyUsageCertSign
+			ca, signer = cert, key
+		} else {
+			cert.KeyUsage = x509.KeyUsageDigitalSignature
+			cert.ExtKeyUsage = []x509.ExtKeyUsage{spec.eku}
+		}
+		raw, err := x509.CreateCertificate(rand.Reader, cert, ca, pub, signer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(spec.name+".pem", "CERTIFICATE", raw)
+		if spec.name != "ca" {
+			der, err := x509.MarshalPKCS8PrivateKey(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(spec.name+".key", "PRIVATE KEY", der)
+		}
+	}
+	return dir
+}
+
+func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) {
+	if addr := os.Getenv("TEST_MULTIPEER_ADDR"); addr != "" {
+		dir := os.Getenv("TEST_MULTIPEER_DIR")
+		files := TLS{
+			CAFile:   filepath.Join(dir, "ca.pem"),
+			CertFile: filepath.Join(dir, "server.pem"),
+			KeyFile:  filepath.Join(dir, "server.key"),
+		}
+		allowed := []string{"portal.test", "probe.test"}
+		c := local.Server{ListenOn: addr, TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4000}
+		server, err := NewTLSServer("multi", c, files, allowed, func(*grpc.Server) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		allowed[0] = "other.test"
+		defer server.Stop()
+		var mu sync.Mutex
+		var seen []string
+		server.AddUnaryInterceptors(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
+			id, ok := Identity(ctx)
+			if !ok {
+				return nil, status.Error(codes.PermissionDenied, "missing identity")
+			}
+			mu.Lock()
+			seen = append(seen, id)
+			mu.Unlock()
+			return handle(ctx, req)
+		})
+		server.Start()
+		mu.Lock()
+		got := append([]string(nil), seen...)
+		mu.Unlock()
+		if !slices.Equal(got, []string{"portal.test", "probe.test"}) {
+			t.Fatalf("verified identities = %v, want [portal.test probe.test]", got)
+		}
+		return
+	}
+	if id, ok := Identity(t.Context()); ok || id != "" {
+		t.Fatalf("empty context returned identity %q, %t", id, ok)
+	}
+	if _, ok := matchPeer(tls.ConnectionState{Version: tls.VersionTLS12}, []string{"portal.test"}); ok {
+		t.Fatal("matchPeer accepted TLS 1.2")
+	}
+	dir := writeMultiPeerCerts(t)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity$")
+	cmd.Env = append(os.Environ(), "TEST_MULTIPEER_ADDR="+addr, "TEST_MULTIPEER_DIR="+dir)
+	var logs bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &logs, &logs
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Error(err)
+		}
+		guard := time.AfterFunc(5*time.Second, func() { cmd.Process.Kill() })
+		defer guard.Stop()
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("multi-peer server failed: %v\n%s", err, logs.String())
+		}
+	})
+
+	dial := func(role string) *grpc.ClientConn {
+		t.Helper()
+		clientCfg := local.Server{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 6000}
+		files := TLS{
+			CAFile:   filepath.Join(dir, "ca.pem"),
+			CertFile: filepath.Join(dir, role+".pem"),
+			KeyFile:  filepath.Join(dir, role+".key"),
+		}
+		conn, err := ConnectTLS(clientCfg, local.Peer{Target: addr, TimeoutMillis: 3000}, files, "server.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+	for _, role := range []string{"portal.test", "probe.test"} {
+		resp, err := health.NewHealthClient(dial(role)).Check(t.Context(), &health.HealthCheckRequest{}, grpc.WaitForReady(true))
+		if err != nil || resp.GetStatus() != health.HealthCheckResponse_SERVING {
+			t.Fatalf("%s health check failed: %v, %v", role, resp, err)
+		}
+	}
+	for _, rejected := range []string{"other.test", "both.test"} {
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		resp, err := health.NewHealthClient(dial(rejected)).Check(ctx, &health.HealthCheckRequest{})
+		cancel()
+		if resp != nil || status.Code(err) != codes.Unavailable {
+			t.Fatalf("%s unexpectedly succeeded: %v, %v", rejected, resp, err)
 		}
 	}
 }

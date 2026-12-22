@@ -81,25 +81,25 @@ type model struct {
 	bodyReads             atomic.Int32
 }
 
-func (m *model) create(ctx context.Context, who svc.Actor, key, email string) (types.Created, error) {
+func (m *model) create(ctx context.Context, who svc.Actor, key, email string) (types.Created, idempotency.Outcome, error) {
 	scope := idempotency.Scope{PrincipalID: who.PrincipalID, TenantID: who.TenantID, Operation: string(svc.CreateInvitation), Key: key}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.creates++
 	if saved, ok := m.records[scope]; ok {
 		if saved.ID == m.revoked {
-			return types.Created{}, svc.ErrReplayDenied
+			return types.Created{}, "", svc.ErrReplayDenied
 		}
 		if saved.Email != email {
-			return types.Created{}, idempotency.ErrMismatch
+			return types.Created{}, "", idempotency.ErrMismatch
 		}
-		return types.Created{ID: saved.ID}, nil
+		return types.Created{ID: saved.ID}, idempotency.OutcomeReplayed, nil
 	}
 	if running, ok := m.active[scope]; ok {
 		if running != email {
-			return types.Created{}, idempotency.ErrMismatch
+			return types.Created{}, "", idempotency.ErrMismatch
 		}
-		return types.Created{}, svc.ErrInProgress
+		return types.Created{}, "", svc.ErrInProgress
 	}
 
 	m.active[scope] = email
@@ -110,14 +110,14 @@ func (m *model) create(ctx context.Context, who svc.Actor, key, email string) (t
 	m.mu.Lock()
 	delete(m.active, scope)
 	if err != nil {
-		return types.Created{}, err
+		return types.Created{}, "", err
 	}
 	if m.commitErr != nil {
-		return types.Created{}, m.commitErr
+		return types.Created{}, "", m.commitErr
 	}
 	id := uuid.NewString()
 	m.records[scope] = types.Invitation{ID: id, Email: email}
-	return types.Created{ID: id}, nil
+	return types.Created{ID: id}, idempotency.OutcomeCreated, nil
 }
 
 func (m *model) get(_ context.Context, who svc.Actor, id string) (types.Invitation, error) {
@@ -511,6 +511,7 @@ func (res reply) hides(t *testing.T, id string) {
 
 func TestRecoverWithoutResponseBody(t *testing.T) {
 	s, m := startServer(t)
+	logs := logtest.NewCollector(t)
 	first, err := s.Client().Do(post(t, s, payload))
 	if err != nil {
 		t.Fatal(err)
@@ -529,6 +530,27 @@ func TestRecoverWithoutResponseBody(t *testing.T) {
 	}
 	send(t, s, post(t, s, `{"email":"new@example.test"}`), 422, "idempotency_payload_mismatch").hides(t, id)
 	m.expect(t, 3, 0, 1, 1)
+	wantRef := idempotency.Scope{
+		TenantID: "one", PrincipalID: "alex",
+		Operation: string(svc.CreateInvitation), Key: strings.Trim(key, `"`),
+	}.Ref()
+	var outcomes []string
+	for line := range strings.Lines(logs.String()) {
+		var event struct {
+			Content   string `json:"content"`
+			OpRef     string `json:"op_ref"`
+			OpOutcome string `json:"op_outcome"`
+		}
+		if json.Unmarshal([]byte(line), &event) == nil && event.Content == "http request" {
+			if event.OpRef != wantRef {
+				t.Fatalf("op_ref = %q, want %q", event.OpRef, wantRef)
+			}
+			outcomes = append(outcomes, event.OpOutcome)
+		}
+	}
+	if !slices.Equal(outcomes, []string{"created", "replayed", "mismatch"}) {
+		t.Fatalf("op_outcomes = %v, want [created replayed mismatch]", outcomes)
+	}
 }
 
 func TestCurrentAccessAndScope(t *testing.T) {

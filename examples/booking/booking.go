@@ -15,10 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-type Delivery struct {
-	AccessSQL string
-	Enqueue   func(context.Context, pgx.Tx, string) error
-}
+type Delivery = svc.Delivery
 
 func NewAPI(c local.Config, profile identity.Profile, scope string, trust *identity.Trust, pool *pgxpool.Pool) (*web.Server, error) {
 	return NewAPIWithDelivery(c, profile, scope, trust, pool, nil)
@@ -28,8 +25,8 @@ func NewAPIWithDelivery(c local.Config, profile identity.Profile, scope string, 
 	if pool == nil {
 		return nil, errors.New("booking database pool is required")
 	}
-	if delivery != nil && (delivery.Enqueue == nil || delivery.AccessSQL == "") {
-		return nil, errors.New("booking delivery configuration is incomplete")
+	if err := delivery.Validate(); err != nil {
+		return nil, err
 	}
 	bearer, err := identity.Bearer(trust, profile, scope)
 	if err != nil {
@@ -45,16 +42,7 @@ func NewAPIWithDelivery(c local.Config, profile identity.Profile, scope string, 
 		if trust.Ready(ctx) != nil {
 			return false
 		}
-		if _, err := pool.Exec(ctx, svc.ReservationProjection+" FOR UPDATE OF m"); err != nil {
-			return false
-		}
-		if accessSQL != "" {
-			var ok bool
-			if err := pool.QueryRow(ctx, accessSQL).Scan(&ok); err != nil || !ok {
-				return false
-			}
-		}
-		return true
+		return svc.CheckReservationAccess(ctx, pool, accessSQL) == nil
 	})
 	if err != nil {
 		return nil, err
