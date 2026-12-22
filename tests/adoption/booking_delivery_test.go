@@ -11,13 +11,13 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -25,12 +25,14 @@ import (
 	"time"
 
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/tests/fixtures/adoptiontest"
 	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/pgtest"
 	"example.com/backend/tests/fixtures/probe"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"golang.org/x/mod/modfile"
 )
 
 const bookingProductApp = "services/booking"
@@ -65,16 +67,11 @@ func TestBookingAdoption(t *testing.T) {
 	bin := t.TempDir()
 
 	copyBookingBase(t, root, dir)
-	rewriteBookingModule(t, dir)
+	rewriteProduct(t, dir, "example.com/backend/examples/booking", "example.org/acme/"+bookingProductApp)
 	regenerateBookingBindings(t, dir)
 
 	run(t, dir, "go", "mod", "tidy")
-	baseMod := string(read(t, dir+"/go.mod"))
-	for _, forbidden := range []string{"example.com/backend", "replace ", "github.com/riverqueue/", "github.com/nats-io/", "golang.org/x/oauth2"} {
-		if strings.Contains(baseMod, forbidden) {
-			t.Fatalf("base booking product pulled unexpected dependency %q", forbidden)
-		}
-	}
+	adoptiontest.Product(t, dir, "github.com/riverqueue/", "github.com/nats-io/", "golang.org/x/oauth2")
 	run(t, dir, "go", "mod", "verify")
 	baseTests := run(t, dir, "go", "test", "-mod=readonly", "-race", "-count=1", "-v", "./...")
 	if strings.Contains(baseTests, "--- SKIP:") {
@@ -96,14 +93,10 @@ func TestBookingAdoption(t *testing.T) {
 	baseMigrate := filepath.Join(bin, "booking-migrate-base")
 	run(t, dir, "go", "build", "-mod=readonly", "-o", baseAPI, "./"+bookingProductApp+"/cmd/api")
 	run(t, dir, "go", "build", "-mod=readonly", "-o", baseMigrate, "./"+bookingProductApp+"/cmd/migrate")
-	baseAPIInfo := run(t, dir, "go", "version", "-m", baseAPI)
-	for _, forbidden := range []string{"github.com/riverqueue/", "github.com/nats-io/", "github.com/pressly/goose/v3", "golang.org/x/oauth2", "example.com/backend"} {
-		if strings.Contains(baseAPIInfo, forbidden) {
-			t.Fatalf("base booking API linked forbidden module %q", forbidden)
-		}
-	}
-	baseMigrateInfo := run(t, dir, "go", "version", "-m", baseMigrate)
-	if !strings.Contains(baseMigrateInfo, "github.com/pressly/goose/v3") || strings.Contains(baseMigrateInfo, "github.com/riverqueue/") {
+	baseAPIInfo := adoptiontest.Binary(t, baseAPI)
+	baseAPIInfo.Reject(t, "github.com/riverqueue/", "github.com/nats-io/", "github.com/pressly/goose/v3", "golang.org/x/oauth2")
+	baseMigrateInfo := adoptiontest.Binary(t, baseMigrate)
+	if !baseMigrateInfo.Has("github.com/pressly/goose/v3") || baseMigrateInfo.Has("github.com/riverqueue/") {
 		t.Fatalf("unexpected base booking migrator dependencies")
 	}
 
@@ -176,7 +169,7 @@ func TestBookingAdoption(t *testing.T) {
 	const productExclusion = "github.com/riverqueue/river@v0.51.1"
 	run(t, dir, "go", "mod", "edit", "-exclude="+productExclusion)
 	copyBookingJobs(t, root, dir)
-	rewriteBookingModule(t, dir)
+	rewriteProduct(t, dir, "example.com/backend/examples/booking", "example.org/acme/"+bookingProductApp)
 	workerMain := filepath.Join(dir, bookingProductApp, "jobs/cmd/worker/main.go")
 	write(t, workerMain, bytes.ReplaceAll(read(t, workerMain),
 		[]byte("examples/booking/jobs/cmd/worker/worker.yaml"),
@@ -184,7 +177,10 @@ func TestBookingAdoption(t *testing.T) {
 	run(t, dir, "go", "get", "github.com/riverqueue/river@v0.51.2", "github.com/riverqueue/river/riverdriver/riverpgxv5@v0.51.2")
 	run(t, dir, "go", "mod", "tidy")
 	run(t, dir, "go", "mod", "verify")
-	if !strings.Contains(string(read(t, dir+"/go.mod")), "exclude github.com/riverqueue/river v0.51.1") {
+	jobsMod := adoptiontest.Product(t, dir)
+	if !slices.ContainsFunc(jobsMod.Exclude, func(ex *modfile.Exclude) bool {
+		return ex.Mod.String() == productExclusion
+	}) {
 		t.Fatal("adding Jobs removed the product's module exclusion")
 	}
 
@@ -375,23 +371,6 @@ func copyBookingJobs(t *testing.T, root, dir string) {
 		check(t, os.CopyFS(filepath.Join(dir, "internal/platform", pkg), os.DirFS(filepath.Join(root, "internal/platform", pkg))))
 	}
 	check(t, os.CopyFS(filepath.Join(dir, bookingProductApp, "jobs"), os.DirFS(filepath.Join(root, "examples/booking/jobs"))))
-}
-
-func rewriteBookingModule(t *testing.T, dir string) {
-	t.Helper()
-	check(t, filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
-			return err
-		}
-		src := read(t, path)
-		if !bytes.Contains(src, []byte("example.com/backend")) {
-			return nil
-		}
-		out := bytes.ReplaceAll(src, []byte("example.com/backend/examples/booking"), []byte("example.org/acme/"+bookingProductApp))
-		out = bytes.ReplaceAll(out, []byte("example.com/backend"), []byte("example.org/acme"))
-		write(t, path, out)
-		return nil
-	}))
 }
 
 func regenerateBookingBindings(t *testing.T, dir string) {

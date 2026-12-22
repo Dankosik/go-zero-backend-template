@@ -211,16 +211,7 @@ func (s *Server) ChargesForReference(ctx context.Context, merchantRef string) ([
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []StoredCharge
-	for rows.Next() {
-		var c StoredCharge
-		if err := rows.Scan(&c.ID, &c.MerchantRef, &c.ReservationRef, &c.AmountMinor, &c.Currency, &c.Status, &c.DeclineCode, &c.SettledAt); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
+	return pgx.AppendRows([]StoredCharge(nil), rows, pgx.RowToStructByPos[StoredCharge])
 }
 
 func (s *Server) SettleCharge(ctx context.Context, chargeID, status, declineCode string) error {
@@ -357,17 +348,12 @@ func (s *Server) handleInquiryByRef(w http.ResponseWriter, r *http.Request, acco
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	defer rows.Close()
-	charges := make([]wireCharge, 0)
 	resRef := ""
-	for rows.Next() {
-		var (
-			wc        wireCharge
-			settledAt *time.Time
-		)
-		if err := rows.Scan(&wc.ID, &wc.MerchantRef, &wc.ReservationRef, &wc.AmountMinor, &wc.Currency, &wc.Status, &wc.DeclineCode, &settledAt); err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
+	charges, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (wireCharge, error) {
+		var wc wireCharge
+		var settledAt *time.Time
+		if err := row.Scan(&wc.ID, &wc.MerchantRef, &wc.ReservationRef, &wc.AmountMinor, &wc.Currency, &wc.Status, &wc.DeclineCode, &settledAt); err != nil {
+			return wireCharge{}, err
 		}
 		if resRef == "" {
 			resRef = wc.ReservationRef
@@ -378,9 +364,9 @@ func (s *Server) handleInquiryByRef(w http.ResponseWriter, r *http.Request, acco
 		if hasAct && act.MismatchAmount {
 			wc.AmountMinor++
 		}
-		charges = append(charges, wc)
-	}
-	if err := rows.Err(); err != nil {
+		return wc, nil
+	})
+	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}

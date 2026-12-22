@@ -153,6 +153,8 @@ go build -mod=readonly ./...
 
 Keep the generated files, `go.mod` and `go.sum`. Review the resolved dependencies and remove any local replacements. Use the same Buf command after changing an event. In the template checkout, [use Just](../../dev/README.md#mapping-goctl-to-this-repository) for regeneration.
 
+The [Invitations adoption test](../../tests/adoption/invitations_adoption_test.go) checks the product at three levels. Its [test helpers](../../tests/fixtures/adoptiontest/modules.go) parse the module requirements and inspect the modules linked into each binary. Use `go list -deps` to check individual packages within the same module. Keep these helpers in the template test suite.
+
 ### Run and verify the API
 
 For Invitations, build the selected pair in the product module. Use the same service root for all three migration commands. Inspect the linked dependencies. Only the migration command should include Goose. No API needs the NATS client. The base pair also excludes River and browser OAuth.

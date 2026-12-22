@@ -802,16 +802,12 @@ func loadJobs(ctx context.Context, tx pgx.Tx, paymentID string, recordedJobID *i
 	if err != nil {
 		return nil, nil, err
 	}
-	defer rows.Close()
-	var list []jobRow
-	for rows.Next() {
+	list, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (jobRow, error) {
 		var j jobRow
-		if err := rows.Scan(&j.id, &j.state, &j.attempt, &j.maxAttempts, &j.metadata); err != nil {
-			return nil, nil, err
-		}
-		list = append(list, j)
-	}
-	if err := rows.Err(); err != nil {
+		err := row.Scan(&j.id, &j.state, &j.attempt, &j.maxAttempts, &j.metadata)
+		return j, err
+	})
+	if err != nil {
 		return nil, nil, err
 	}
 	if len(list) == 0 {
@@ -841,23 +837,25 @@ func loadDecisions(ctx context.Context, tx pgx.Tx, paymentID string) (priorSumma
 	if err != nil {
 		return priorSummary{}, err
 	}
-	defer rows.Close()
 	var s priorSummary
-	for rows.Next() {
-		var r DecisionRecord
-		if err := rows.Scan(&r.DecisionID, &r.Action, &r.Actor, &r.Reason, &r.DependentOutcome,
-			&r.EvidenceRef, &r.RiskAcknowledged, &r.PriorStatus, &r.PriorJobState,
-			&r.PriorDispatchCount, &r.PriorInquiryCount, &r.PriorJobAttempt,
-			&r.ProviderName, &r.ProviderChargeID, &r.DeclineCode,
-			&r.VerificationMode, &r.DecidedAt); err != nil {
-			return priorSummary{}, err
-		}
+	var r DecisionRecord
+	_, err = pgx.ForEachRow(rows, []any{
+		&r.DecisionID, &r.Action, &r.Actor, &r.Reason, &r.DependentOutcome,
+		&r.EvidenceRef, &r.RiskAcknowledged, &r.PriorStatus, &r.PriorJobState,
+		&r.PriorDispatchCount, &r.PriorInquiryCount, &r.PriorJobAttempt,
+		&r.ProviderName, &r.ProviderChargeID, &r.DeclineCode,
+		&r.VerificationMode, &r.DecidedAt,
+	}, func() error {
 		s.records = append(s.records, r)
 		if r.Action == ActionRequeueInquiry || r.Action == ActionRetryPreDispatch {
 			s.operatorRequeues++
 		}
+		return nil
+	})
+	if err != nil {
+		return priorSummary{}, err
 	}
-	return s, rows.Err()
+	return s, nil
 }
 
 type recordedDecision struct {

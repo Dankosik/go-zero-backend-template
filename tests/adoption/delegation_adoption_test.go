@@ -3,12 +3,12 @@
 package adoption_test
 
 import (
-	"bytes"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"example.com/backend/tests/fixtures/adoptiontest"
 )
 
 func TestDelegationAdoption(t *testing.T) {
@@ -43,28 +43,14 @@ func TestDelegationAdoption(t *testing.T) {
 	check(t, os.RemoveAll(dir+"/examples/invitations/rpc/gen"))
 	check(t, os.RemoveAll(dir+"/examples/booking/rpc/gen"))
 
-	check(t, filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
-			return err
-		}
-		src := read(t, path)
-		if bytes.Contains(src, []byte("example.com/backend")) {
-			write(t, path, bytes.ReplaceAll(src, []byte("example.com/backend"), []byte("example.org/acme")))
-		}
-		return nil
-	}))
+	rewriteProduct(t, dir)
 
 	t.Chdir(dir)
 	run(t, dir+"/examples/invitations/rpc", "buf", "generate", "api/proto")
 	run(t, dir+"/examples/booking/rpc", "buf", "generate", "api/proto")
 	run(t, dir, "go", "mod", "tidy")
 
-	mod := string(read(t, dir+"/go.mod"))
-	for _, forbidden := range []string{"example.com/backend", "replace ", "github.com/riverqueue/", "github.com/nats-io/"} {
-		if strings.Contains(mod, forbidden) {
-			t.Fatalf("adopted delegated module pulled unexpected dependency %q", forbidden)
-		}
-	}
+	adoptiontest.Product(t, dir, "github.com/riverqueue/", "github.com/nats-io/")
 	run(t, dir, "go", "mod", "verify")
 
 	results := run(t, dir, "go", "test", "-mod=readonly", "-race", "-count=1", "-v", "./...")
