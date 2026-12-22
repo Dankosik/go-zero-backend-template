@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/core/logx"
@@ -77,11 +78,15 @@ func Classify(ctx context.Context, err error) (Kind, string) {
 	}
 	if pg, ok := errors.AsType[*pgconn.PgError](err); ok {
 		switch pg.Code {
-		case "40001", "40P01", "42501", "42P01", "42703", "53300", "55P03", "57P01", "57P02", "57P03", "28P01", "28000", "3D000":
+		case pgerrcode.SerializationFailure, pgerrcode.DeadlockDetected,
+			pgerrcode.InsufficientPrivilege, pgerrcode.UndefinedTable, pgerrcode.UndefinedColumn,
+			pgerrcode.TooManyConnections, pgerrcode.LockNotAvailable,
+			pgerrcode.AdminShutdown, pgerrcode.CrashShutdown, pgerrcode.CannotConnectNow,
+			pgerrcode.InvalidPassword, pgerrcode.InvalidAuthorizationSpecification, pgerrcode.InvalidCatalogName:
 			return Unavailable, pg.Code
-		case "57014":
+		case pgerrcode.QueryCanceled:
 			return Timeout, pg.Code
-		case "23505":
+		case pgerrcode.UniqueViolation:
 			return UniqueViolation, pg.Code
 		}
 	}

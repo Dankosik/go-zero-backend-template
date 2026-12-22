@@ -8,6 +8,7 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -126,7 +127,7 @@ func commitFailure(err error) error {
 		}
 		return errors.Join(ErrAborted, err)
 	}
-	if serverError && p.Code == "23514" && p.SeverityUnlocalized == "ERROR" &&
+	if serverError && p.Code == pgerrcode.CheckViolation && p.SeverityUnlocalized == "ERROR" &&
 		p.SchemaName == "app" && p.TableName == "note" && p.ConstraintName == "note_confirmed" {
 		return ErrAborted
 	}

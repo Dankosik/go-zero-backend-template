@@ -93,6 +93,18 @@ func TestClientChargeAndInquiryClassifications(t *testing.T) {
 		PaymentToken:  "tok_synth_ok",
 		AttemptID:     "10000000-0000-7000-8000-000000000012",
 	}
+	t.Run("currency_format_before_dispatch", func(t *testing.T) {
+		for _, code := range []string{"usd", "UsD", "123", "US", "USD "} {
+			bad := req
+			bad.Currency = code
+			_, err := client.PrepareCharge(bad)
+			pe, ok := errors.AsType[*provider.Error](err)
+			if !ok || pe.Kind != provider.OutcomeRejectedPermanent || !errors.Is(err, payenqueue.ErrRejected) {
+				t.Errorf("prepare %q: got %v, want permanent rejection", code, err)
+			}
+		}
+	})
+
 	out1, err := client.PrepareCharge(req)
 	if err != nil {
 		t.Fatal(err)
@@ -104,6 +116,35 @@ func TestClientChargeAndInquiryClassifications(t *testing.T) {
 	if out1.RequestSHA256 != out2.RequestSHA256 {
 		t.Fatal("RequestSHA256 is not deterministic")
 	}
+
+	t.Run("currency_evidence", func(t *testing.T) {
+		for _, tc := range []struct {
+			currency string
+			kind     provider.OutcomeKind
+			code     error
+		}{
+			{"usd", provider.OutcomeConflict, payenqueue.ErrConflict},
+			{"123", provider.OutcomeConflict, payenqueue.ErrConflict},
+			{"US", provider.OutcomeInvalidReply, payenqueue.ErrInvalidReply},
+		} {
+			handler = func(w http.ResponseWriter, r *http.Request) {
+				body := `{"id":"chg-1","merchant_ref":"` + req.PaymentID + `","amount_minor":2500,"currency":"` + tc.currency + `","status":"succeeded"}`
+				if r.Method == http.MethodGet && r.URL.Query().Has("merchant_ref") {
+					body = `{"charges":[` + body + `]}`
+				}
+				_, _ = w.Write([]byte(body))
+			}
+			_, postErr := out1.Send(t.Context())
+			_, listErr := client.Inquire(t.Context(), req.PaymentID, "")
+			_, verifyErr := client.VerifyCharge(t.Context(), req.PaymentID, "chg-1")
+			for op, err := range map[string]error{"post": postErr, "inquire": listErr, "verify": verifyErr} {
+				pe, ok := errors.AsType[*provider.Error](err)
+				if !ok || pe.Kind != tc.kind || !errors.Is(err, tc.code) {
+					t.Errorf("%s %q: got %v, want %v", op, tc.currency, err, tc.code)
+				}
+			}
+		}
+	})
 
 	t.Run("post_conflict_distinguishes_concurrent_and_mismatch", func(t *testing.T) {
 		handler = func(w http.ResponseWriter, _ *http.Request) {

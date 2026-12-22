@@ -10,6 +10,7 @@ import (
 	"example.com/backend/internal/platform/runtime"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -112,7 +113,7 @@ func ReserveTx(ctx context.Context, tx pgx.Tx, actor Actor, req ReserveRequest, 
 		return saved, false, nil
 	}
 	if err != nil {
-		if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == "23503" {
+		if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == pgerrcode.ForeignKeyViolation {
 			spDone = true
 			if rbErr := sp.Rollback(ctx); rbErr != nil {
 				return Reservation{}, false, rbErr

@@ -208,7 +208,7 @@ type apiError struct {
 
 func (c *Client) PrepareCharge(req provider.ChargeRequest) (provider.OutboundCharge, error) {
 	if c == nil || c.http == nil || req.PaymentID == "" || req.ReservationID == "" ||
-		req.AmountMinor <= 0 || len(req.Currency) != 3 || strings.TrimSpace(req.PaymentToken) == "" {
+		req.AmountMinor <= 0 || !payenqueue.ValidCurrency(req.Currency) || strings.TrimSpace(req.PaymentToken) == "" {
 		return provider.OutboundCharge{}, &provider.Error{
 			Kind: provider.OutcomeRejectedPermanent,
 			Code: payenqueue.ErrRejected,
@@ -294,19 +294,9 @@ func (c *Client) sendCharge(ctx context.Context, idemKey, attemptID string, body
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusAccepted {
 		var wc wireCharge
 		if err := json.Unmarshal(raw, &wc); err != nil {
-			return provider.ChargeResult{}, &provider.Error{
-				Kind: provider.OutcomeInvalidReply,
-				Code: payenqueue.ErrInvalidReply,
-			}
+			return provider.ChargeResult{}, invalidReply()
 		}
-		res, err := c.parseCharge(wc, strings.EqualFold(resp.Header.Get("Idempotent-Replayed"), "true"))
-		if err != nil {
-			return provider.ChargeResult{}, &provider.Error{
-				Kind: provider.OutcomeInvalidReply,
-				Code: payenqueue.ErrInvalidReply,
-			}
-		}
-		return res, nil
+		return c.parseCharge(wc, strings.EqualFold(resp.Header.Get("Idempotent-Replayed"), "true"))
 	}
 	return provider.ChargeResult{}, classifyPostFailure(resp.StatusCode, raw)
 }
@@ -364,10 +354,7 @@ func (c *Client) Inquire(ctx context.Context, paymentID, providerChargeID string
 		}
 	}
 	if len(raw) > maxResponseBytes {
-		return provider.InquiryResult{}, &provider.Error{
-			Kind: provider.OutcomeInvalidReply,
-			Code: payenqueue.ErrInvalidReply,
-		}
+		return provider.InquiryResult{}, invalidReply()
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		return provider.InquiryResult{Found: false}, nil
@@ -384,17 +371,11 @@ func (c *Client) Inquire(ctx context.Context, paymentID, providerChargeID string
 	if providerChargeID != "" {
 		var wc wireCharge
 		if err := json.Unmarshal(raw, &wc); err != nil {
-			return provider.InquiryResult{}, &provider.Error{
-				Kind: provider.OutcomeInvalidReply,
-				Code: payenqueue.ErrInvalidReply,
-			}
+			return provider.InquiryResult{}, invalidReply()
 		}
 		res, err := c.parseCharge(wc, false)
 		if err != nil {
-			return provider.InquiryResult{}, &provider.Error{
-				Kind: provider.OutcomeInvalidReply,
-				Code: payenqueue.ErrInvalidReply,
-			}
+			return provider.InquiryResult{}, err
 		}
 		if res.ProviderChargeID != providerChargeID || res.MerchantRef != paymentID {
 			return provider.InquiryResult{}, &provider.Error{
@@ -407,10 +388,7 @@ func (c *Client) Inquire(ctx context.Context, paymentID, providerChargeID string
 
 	var list listChargesResponse
 	if err := json.Unmarshal(raw, &list); err != nil || list.Charges == nil {
-		return provider.InquiryResult{}, &provider.Error{
-			Kind: provider.OutcomeInvalidReply,
-			Code: payenqueue.ErrInvalidReply,
-		}
+		return provider.InquiryResult{}, invalidReply()
 	}
 	if len(list.Charges) == 0 {
 		return provider.InquiryResult{Found: false}, nil
@@ -423,10 +401,7 @@ func (c *Client) Inquire(ctx context.Context, paymentID, providerChargeID string
 	}
 	res, err := c.parseCharge(list.Charges[0], false)
 	if err != nil {
-		return provider.InquiryResult{}, &provider.Error{
-			Kind: provider.OutcomeInvalidReply,
-			Code: payenqueue.ErrInvalidReply,
-		}
+		return provider.InquiryResult{}, err
 	}
 	if res.MerchantRef != paymentID {
 		return provider.InquiryResult{}, &provider.Error{
@@ -461,13 +436,17 @@ func (c *Client) VerifyCharge(ctx context.Context, paymentID, providerChargeID s
 	}, nil
 }
 
+func invalidReply() *provider.Error {
+	return &provider.Error{Kind: provider.OutcomeInvalidReply, Code: payenqueue.ErrInvalidReply}
+}
+
 func (c *Client) parseCharge(wc wireCharge, replayed bool) (provider.ChargeResult, error) {
 	if !cleanWireField(wc.ID, 128) || !cleanWireField(wc.MerchantRef, 128) ||
 		wc.AmountMinor <= 0 || len(wc.Currency) != 3 {
-		return provider.ChargeResult{}, payenqueue.ErrInvalidReply
+		return provider.ChargeResult{}, invalidReply()
 	}
 	if wc.DeclineCode != "" && !cleanWireField(wc.DeclineCode, 128) {
-		return provider.ChargeResult{}, payenqueue.ErrInvalidReply
+		return provider.ChargeResult{}, invalidReply()
 	}
 	var status provider.ChargeStatus
 	switch wc.Status {
@@ -478,18 +457,21 @@ func (c *Client) parseCharge(wc wireCharge, replayed bool) (provider.ChargeResul
 	case string(provider.StatusDeclined):
 		status = provider.StatusDeclined
 		if !cleanWireField(wc.DeclineCode, 128) {
-			return provider.ChargeResult{}, payenqueue.ErrInvalidReply
+			return provider.ChargeResult{}, invalidReply()
 		}
 	default:
-		return provider.ChargeResult{}, payenqueue.ErrInvalidReply
+		return provider.ChargeResult{}, invalidReply()
 	}
 	var settledAt time.Time
 	if wc.SettledAt != "" {
 		parsed, err := time.Parse(time.RFC3339Nano, wc.SettledAt)
 		if err != nil {
-			return provider.ChargeResult{}, payenqueue.ErrInvalidReply
+			return provider.ChargeResult{}, invalidReply()
 		}
 		settledAt = parsed.UTC()
+	}
+	if !payenqueue.ValidCurrency(wc.Currency) {
+		return provider.ChargeResult{}, &provider.Error{Kind: provider.OutcomeConflict, Code: payenqueue.ErrConflict}
 	}
 	return provider.ChargeResult{
 		ProviderName:     c.providerName,

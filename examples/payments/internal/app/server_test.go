@@ -59,6 +59,14 @@ func TestMountedPaymentValidationGuards(t *testing.T) {
 			wantStatus: http.StatusBadRequest,
 		},
 		{
+			name:       "post_noncanonical_currency",
+			method:     http.MethodPost,
+			target:     "/v1/payments",
+			body:       `{"reservation_id":"30000000-0000-4000-8000-0000000000cc","order_id":"30000000-0000-4000-8000-0000000000cd","amount_minor":1000,"currency":"usd","payment_token":"tok_synth_ok"}`,
+			headers:    map[string]string{"Content-Type": "application/json", "Idempotency-Key": `"40000000-0000-4000-8000-0000000000dd"`},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
 			name:       "post_unknown_json_field",
 			method:     http.MethodPost,
 			target:     "/v1/payments",
