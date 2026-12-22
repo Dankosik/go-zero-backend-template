@@ -524,7 +524,8 @@ func applyRetryPreDispatch(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []
 	if hasConflictingSiblingJob(jobs, primary.id) {
 		return ErrConflict
 	}
-	if prior.operatorRequeues >= a.Budget || !p.dbNow.Before(p.payBy) {
+	expiredRetry := p.status == "retryable" && p.dispatchCount > 0 && p.providerChargeID == nil
+	if prior.operatorRequeues >= a.Budget || (!p.dbNow.Before(p.payBy) && !expiredRetry) {
 		return ErrIneligible
 	}
 	return retryRiverJob(ctx, tx, primary)

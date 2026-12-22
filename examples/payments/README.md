@@ -27,6 +27,8 @@ Every new payment needs a nonzero `order_id` at both the HTTP and transactional 
 
 A reference to a ticket or a report alone cannot finalize a potentially dispatched charge. For either confirmation after dispatch, set `require_provider_check` and supply the provider and charge ID. The operator command verifies the terminal result before opening its write transaction. It then checks the locked payment, provider scope, amount and currency. If lookup is unavailable or still reports processing, keep the payment open for reconciliation. A local operator can record a documented pre-send decline only for a pending or retryable payment with zero dispatches and no charge or uncertainty.
 
+If a definitive refusal such as HTTP 429 exhausts the job, the payment stays `retryable` with a positive dispatch count. Use `retry_pre_dispatch` within the operator budget. After `pay_by` this lets the worker record `expired_before_dispatch` without another POST. This path requires no outstanding uncertainty and no charge ID.
+
 ## Schema history and Variant A upgrade boundary
 
 Stop old API processes, workers and recovery commands before changing the schema. Let in-flight calls drain, apply the migrations, run `verify.sql` and start the new binaries only after it succeeds. Old workers cannot supply the tenant required on new facts. The new worker checks for the correlation columns before claiming work. For legacy payments without an order, reconcile the original reservation with its owner before using any outcome for fulfilment or compensation. Never guess an order or replay an external charge to fill missing history.
