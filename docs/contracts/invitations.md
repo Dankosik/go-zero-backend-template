@@ -54,7 +54,7 @@ Cache-Control: no-store
 {"id":"2155b307-ffc6-4d60-90e6-dfc62701be85","email":"alex@example.test"}
 ```
 
-GET requires the `invitations.get` scope and active membership with read permission. Losing only the permission to invite leaves this read available. The server denies the action with 403 before validating the ID. After admission, only the author can read a visible invitation in the selected team. Another author's, another team's, hidden and missing invitations all return the same 404. This includes a revocation committed before the final [visibility query](../../examples/invitations/internal/svc/invitation.go).
+GET requires the `invitations.get` scope and active membership with read permission. Losing only the permission to invite leaves this read available. Missing scope returns 403 before ID validation. The direct service checks membership first too. The portal rejects a malformed ID with 400 before contacting the owner for a membership check. After admission, only the author can read a visible invitation in the selected team. Another author's, another team's, hidden and missing invitations all return the same 404. This includes a revocation committed before the final [visibility query](../../examples/invitations/internal/svc/invitation.go).
 
 GET returns the current representation. If a read fails transiently, retry the read with valid access and a bounded delay. Keep the known ID. A failed read does not require another creation.
 

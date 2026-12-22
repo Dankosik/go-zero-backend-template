@@ -28,6 +28,7 @@ import (
 	invitationsrpc "example.com/backend/examples/invitations/rpc"
 	"example.com/backend/examples/invitations/rpc/gen/invitationsv1"
 	"example.com/backend/internal/platform/delegation"
+	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
@@ -495,8 +496,10 @@ func TestInvitationsDelegation(t *testing.T) {
 		beforeExchanges := site.issuer.TokenExchanges()
 		st, h, body = portalPost(portal1Addr, userToken, "bad", "{")
 		checkProblem(st, h, body, http.StatusBadRequest, "invalid_request", firstID, email)
+		st, h, body = portalGet(portal1Addr, userToken, collection+"/invalid-id")
+		checkProblem(st, h, body, http.StatusBadRequest, "invalid_request", firstID, email)
 		if site.issuer.TokenExchanges() != beforeExchanges {
-			t.Fatal("portal bad-key syntax check unexpectedly contacted token exchange")
+			t.Fatal("portal syntax checks unexpectedly contacted token exchange")
 		}
 		site.exec(t, "UPDATE app.team_members SET active=true")
 		st, h, body = portalGet(portal1Addr, userToken, location)
@@ -571,6 +574,10 @@ func TestInvitationsDelegation(t *testing.T) {
 
 		inv1Logs := inv1.stop(t)
 		portal1Logs := portal1.stop(t)
+		ref := idempotency.Scope{
+			TenantID: site.team, PrincipalID: site.account, Operation: string(svc.CreateInvitation), Key: strings.Trim(k2, `"`),
+		}.Ref()
+		requireRPCOutcome(t, inv1Logs, ref, "unknown")
 		for _, private := range []string{portalExchangeSecret, userToken, site.account, site.team, committedID, email, strings.Trim(k2, `"`)} {
 			if strings.Contains(inv1Logs, private) || strings.Contains(portal1Logs, private) {
 				t.Fatalf("logs exposed private marker %q", private)
@@ -653,7 +660,9 @@ func TestInvitationsDelegation(t *testing.T) {
 
 		inv2Logs := inv2.stop(t)
 		portal2Logs := portal2.stop(t)
-		for _, private := range []string{portalExchangeSecret, renewedToken, site.account, site.team, committedID, email, "second@example.test"} {
+		requireRPCOutcome(t, inv2Logs, ref, "replayed")
+		requireRPCOutcome(t, inv2Logs, ref, "mismatch")
+		for _, private := range []string{portalExchangeSecret, renewedToken, site.account, site.team, committedID, email, "second@example.test", strings.Trim(k2, `"`)} {
 			if strings.Contains(inv2Logs, private) || strings.Contains(portal2Logs, private) {
 				t.Fatalf("replica logs exposed private marker %q", private)
 			}
@@ -723,4 +732,19 @@ func TestInvitationsDelegation(t *testing.T) {
 		invBusy.stop(t)
 		portalBusy.stop(t)
 	})
+}
+
+func requireRPCOutcome(t *testing.T, logs, ref, outcome string) {
+	t.Helper()
+	for line := range strings.Lines(logs) {
+		var event struct {
+			Content string `json:"content"`
+			Ref     string `json:"op_ref"`
+			Outcome string `json:"op_outcome"`
+		}
+		if json.Unmarshal([]byte(line), &event) == nil && event.Content == "rpc" && ref != "" && event.Ref == ref && event.Outcome == outcome {
+			return
+		}
+	}
+	t.Fatalf("missing RPC outcome %q for the original operation", outcome)
 }

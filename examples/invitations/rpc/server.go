@@ -126,37 +126,12 @@ func (h *Handler) CreateInvitation(ctx context.Context, req *invitationsv1.Creat
 	}
 	created, outcome, err := h.inv.Create(ctx, actor, key, email)
 	if err != nil {
-		observeCreateError(ctx, opRef, err)
+		peer.ObserveOperation(ctx, opRef, svc.OperationOutcome(err))
 		return nil, rpcError(ctx, err)
 	}
 	peer.ObserveAccess(ctx, "delegated", "allowed")
 	peer.ObserveOperation(ctx, opRef, string(outcome))
 	return &invitationsv1.CreateInvitationResponse{Id: new(created.ID)}, nil
-}
-
-func observeCreateError(ctx context.Context, opRef string, err error) {
-	var outcome string
-	switch {
-	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		outcome = string(idempotency.OutcomeUnknown)
-	case errors.Is(err, idempotency.ErrMismatch):
-		outcome = string(idempotency.OutcomeMismatch)
-	case errors.Is(err, svc.ErrInProgress):
-		outcome = string(idempotency.OutcomeInProgress)
-	case errors.Is(err, svc.ErrReplayDenied), errors.Is(err, svc.ErrForbidden):
-		outcome = string(idempotency.OutcomeDenied)
-	case errors.Is(err, postgres.ErrCommitAborted):
-		outcome = string(idempotency.OutcomeAborted)
-	case errors.Is(err, svc.ErrSourceTimeout), errors.Is(err, svc.ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):
-		outcome = "timeout"
-	case errors.Is(err, svc.ErrSourceUnavailable), errors.Is(err, svc.ErrDependencyUnavailable):
-		outcome = "unavailable"
-	case errors.Is(err, context.Canceled):
-		outcome = "canceled"
-	default:
-		outcome = "failed"
-	}
-	peer.ObserveOperation(ctx, opRef, outcome)
 }
 
 func (h *Handler) GetInvitation(ctx context.Context, req *invitationsv1.GetInvitationRequest) (*invitationsv1.GetInvitationResponse, error) {
