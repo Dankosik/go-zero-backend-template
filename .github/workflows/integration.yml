@@ -142,6 +142,7 @@ jobs:
           - adoption-0/3
           - adoption-1/3
           - adoption-2/3
+          - examples-invitations
           - examples-other
           - examples-messaging
           - tests-and-platform
