@@ -44,7 +44,7 @@ func ConnectTLSNamed(peerName string, c local.Server, p local.Peer, files TLS, s
 	if err := p.ValidateServer(c); err != nil {
 		return nil, err
 	}
-	creds, err := files.credentials(serverName, x509.ExtKeyUsageClientAuth)
+	creds, err := files.credentials([]string{serverName}, x509.ExtKeyUsageClientAuth)
 	if err != nil {
 		return nil, err
 	}

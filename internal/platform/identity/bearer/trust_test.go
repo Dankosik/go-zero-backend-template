@@ -469,6 +469,9 @@ func TestZeroTrustFailsClosed(t *testing.T) {
 			if _, err := tc.trust.Access(t.Context(), "a.b.c", profile); !errors.Is(err, identity.ErrUnavailable) {
 				t.Fatalf("Access() = %v, want ErrUnavailable", err)
 			}
+			if _, err := tc.trust.DelegatedAccess(t.Context(), "a.b.c", identity.DelegatedProfile{DelegatorClientID: "portal", Audience: "invitations"}); !errors.Is(err, identity.ErrUnavailable) {
+				t.Fatalf("DelegatedAccess() = %v, want ErrUnavailable", err)
+			}
 			if _, err := tc.trust.VerifyLoginID(t.Context(), "a.b.c", identity.IDBinding{ClientID: "web", Nonce: "nonce", AccessToken: "access"}); !errors.Is(err, identity.ErrUnavailable) {
 				t.Fatalf("VerifyLoginID() = %v, want ErrUnavailable", err)
 			}

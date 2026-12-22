@@ -50,8 +50,10 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 			t.Fatalf("producer API pulled in %s", name)
 		}
 	}
-	if strings.Contains(deps, jobs+"/enqueue") != (profile != "") {
-		t.Fatal("unexpected enqueue dependencies")
+	if strings.Contains(deps, jobs+"/enqueue") != (profile != "") ||
+		strings.Contains(deps, "example.org/acme/internal/platform/delegation") ||
+		strings.Contains(deps, "example.org/acme/internal/platform/peer") {
+		t.Fatal("unexpected enqueue or delegation dependencies")
 	}
 	for _, binary := range []string{"api", "migrate"} {
 		path := l.scratch + "/" + binary

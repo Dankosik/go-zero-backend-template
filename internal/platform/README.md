@@ -10,7 +10,8 @@ Choose the smallest set of packages that serves the operation. The application o
 | [telemetry](telemetry/) | Opt-in TLS 1.3 OTLP/HTTP trace and metric export with bounded non-blocking flush and redacted errors | Enabling export, collector endpoint, trust root and sampling ratio |
 | [recovery](recovery/) | Configuration and cancellation for one-shot commands | Who may run a repair and how to verify the result |
 | [peer](peer/) | Unary connections, deadline reserve and workload trust | Allowed peers, required answers, response checks and lifecycle |
-| [Bearer](identity/bearer/) and [browser](identity/browser/) | Token verification and optional OIDC sessions | Enrollment, account mapping, resource permissions and revocation |
+| [Bearer](identity/bearer/) and [browser](identity/browser/) | Token verification, RFC 8693 exchange and optional OIDC sessions | Enrollment, account mapping, resource permissions and revocation |
+| [delegation](delegation/README.md) | RFC 8693 caller exchange and mTLS peer-to-client gRPC guard | Target audiences, peer-to-client bindings, method grants and resource authorization |
 | [postgres](postgres/README.md) and [migrate](postgres/migrate/) | Verified pgx pool, bounded acquisition, transaction outcomes and a separate migration runner | Queries, time budgets, atomic boundary, SQL history and grants |
 | [idempotency](idempotency/README.md) | Receipt lookup and election of a single writer | Key scope, semantic equality, retention and current access to a saved decision |
 | [redis](redis/README.md) | go-redis client and connection limits | [Display freshness](../../examples/notes/internal/notes/display.go), keys, invalidation and fallback |
@@ -22,6 +23,7 @@ Choose the smallest set of packages that serves the operation. The application o
 ## Composition rules
 
 * A stateless HTTP operation needs no store. A client calling a peer needs no local RPC server.
+* Copy `delegation` only when a downstream unary RPC service must act on behalf of an authenticated end user. Keep monolith calls in process and non-user RPCs on `ServiceOnly` mTLS.
 * Reuse the pool for a given database, process, role and purpose. Keep migration, application and worker credentials separate.
 * An optional cache must leave authoritative writes independent of cache availability.
 * A local job needs PostgreSQL and River. Add a relay and broker when another service must receive a durable event. The API can commit a publication obligation during a broker outage.

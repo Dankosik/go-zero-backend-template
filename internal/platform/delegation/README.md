@@ -1,0 +1,27 @@
+# Delegated RPC authentication
+
+[Capability catalog](../README.md) · [Identity](../identity/README.md) · [Service clients](../../../docs/architecture/service-clients/README.md) · [Authorization checks](../../../tests/authorization.md)
+
+Use `delegation` only when a downstream unary RPC service must act on behalf of an authenticated end user. Keep direct monolith calls in process and keep non-user lookups on `ServiceOnly` mTLS without importing this package.
+
+## Caller side
+
+1. Verify the incoming user token with [`identity.Bearer`](../identity/bearer/bearer.go) so the verified subject token stays confined to the request context.
+2. Construct [`delegation.NewExchanger`](exchanger.go) once with the process [`identity.Trust`](../identity/bearer/trust.go), confidential client credentials, bounded timeout and size limit, and explicit named targets.
+3. Reserve response time with [`peer.WithReserve`](../peer/client.go), call `exchanger.Exchange(stageCtx, target, scopes...)`, attach the returned [`Credentials`](exchanger.go) per RPC via `grpc.PerRPCCredentials(creds)` and `grpc.Trailer(&trailer)` over `peer.ConnectTLS`, and map errors with [`WriteExchangeProblem`](http.go), [`WriteRPCWriteProblem`](http.go) or [`WriteRPCReadProblem`](http.go). Never forward raw HTTP `Authorization`, cookies or `Idempotency-Key` headers.
+
+`Exchanger.Exchange` intersects requested scopes against the verified incoming user token before contacting Keycloak, requires a nonempty subject `sid`, enforces `RequireTransportSecurity() == true`, verifies the returned JWT locally, and redacts raw credentials from formatting and marshaling.
+
+On writes, only errors accompanied by [`MarkUncommitted`](http.go) (`write-outcome: uncommitted` trailer from pre-handler admission/drain/delegation checks or confirmed pre-commit database failures) map to `503 dependency_unavailable` or `504 timeout`; any unconfirmed `Unavailable`, `ResourceExhausted` or `DeadlineExceeded` stays `500 outcome_unknown`.
+
+## Receiver side
+
+1. Construct [`delegation.NewServer`](server.go) once with the receiver's `Audience` (a registered Keycloak client ID) and a per-peer policy mapping each allowed mTLS DNS SAN to its unique expected Keycloak `ClientID` (`azp` and `client_id`) and method grants (`ServiceOnly` or `RequiresUser`).
+2. Pass `guard.AllowedPeers()` to [`peer.NewTLSServer`](../peer/server.go) and register `guard.UnaryServerInterceptor()`.
+3. In `RequiresUser` handlers, read [`delegation.Caller(ctx)`](server.go), map `(Access.Issuer, Access.Subject)` to the service's own account and current resource permissions in PostgreSQL, and recheck access before returning any saved idempotency decision or conflict.
+
+## Provider settings (Keycloak 26.8.3)
+
+- Enable Standard Token Exchange V2 (`standard.token.exchange.enabled=true`) only on confidential calling clients. Set `fullScopeAllowed=false`, `serviceAccountsEnabled=false`, `access.token.header.type.rfc9068=true`, a short `access.token.lifespan` and an `oidc-hardcoded-claim-mapper` for `client_id`.
+- Register each receiving service as a client in the realm and grant access through a client scope using `included.client.audience` with `include.in.token.scope=false` (custom non-client audiences are rejected by Keycloak V2).
+- Verify actual realm policies, mTLS certificates, key rotation and network isolation separately in the product environment.

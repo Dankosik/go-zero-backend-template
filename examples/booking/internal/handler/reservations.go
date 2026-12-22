@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"slices"
 
 	"example.com/backend/examples/booking/internal/svc"
 	"example.com/backend/examples/booking/internal/types"
@@ -15,40 +14,31 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-type staff struct {
-	id     uuid.UUID
-	office string
-}
-
-func employee(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (staff, bool) {
+func employee(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (svc.Staff, bool) {
 	id, err := s.Customer(r.Context())
 	if errors.Is(err, pgx.ErrNoRows) {
 		web.Problem(w, http.StatusForbidden)
-		return staff{}, false
+		return svc.Staff{}, false
 	}
 	if err != nil {
 		problem(w, r, err)
-		return staff{}, false
+		return svc.Staff{}, false
 	}
-	member := staff{id: id}
-	err = s.Pool.QueryRow(r.Context(), "SELECT office FROM office_staff WHERE customer_id = $1", id).Scan(&member.office)
+	member, err := svc.OfficeStaff(r.Context(), s.Pool, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		web.Problem(w, http.StatusForbidden)
-		return staff{}, false
+		return svc.Staff{}, false
 	}
 	if err != nil {
 		problem(w, r, err)
-		return staff{}, false
+		return svc.Staff{}, false
 	}
 	return member, true
 }
 
-const visible = `FROM reservations r JOIN office_staff m USING (office)
-	WHERE m.customer_id = $1 AND m.office = $2 AND
-	((r.customer_id = $1 AND r.room = ANY(m.rooms)) OR r.room = ANY(m.manages))`
+const visible = svc.VisibleReservationSQL
 
 func GetReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 	bind := web.Bind[types.GetReservationRequest]()
@@ -63,9 +53,7 @@ func GetReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
-		result := types.Reservation{ID: req.ID}
-		err = s.Pool.QueryRow(r.Context(), "SELECT r.room "+visible+" AND r.reservation_id = $3",
-			member.id, member.office, id).Scan(&result.Room)
+		room, err := svc.GetReservation(r.Context(), s.Pool, member, id)
 		if errors.Is(err, pgx.ErrNoRows) {
 			web.Problem(w, http.StatusNotFound)
 			return
@@ -74,7 +62,7 @@ func GetReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 			problem(w, r, err)
 			return
 		}
-		web.JSON(w, http.StatusOK, result, "")
+		web.JSON(w, http.StatusOK, types.Reservation{ID: req.ID, Room: room}, "")
 	}
 }
 
@@ -102,7 +90,7 @@ func CreateReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
-		id, err := reserve(r.Context(), s.Pool, member, key, req.Room)
+		id, err := svc.Reserve(r.Context(), s.Pool, member, key, req.Room)
 		if err != nil {
 			problem(w, r, err)
 			return
@@ -111,68 +99,15 @@ func CreateReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 	}
 }
 
-var (
-	errRoomDenied = errors.New("room access denied")
-	errOccupied   = errors.New("room occupied")
-)
-
-func reserve(ctx context.Context, pool *pgxpool.Pool, member staff, key, room string) (string, error) {
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = postgres.Rollback(ctx, tx) }()
-	var rooms []string
-	err = tx.QueryRow(ctx, `SELECT rooms FROM office_staff
-		WHERE customer_id = $1 AND office = $2 FOR UPDATE`, member.id, member.office).Scan(&rooms)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", errRoomDenied
-	}
-	if err != nil {
-		return "", err
-	}
-	if !slices.Contains(rooms, room) {
-		return "", errRoomDenied
-	}
-	var id, original string
-	err = tx.QueryRow(ctx, `SELECT reservation_id, room FROM reservations
-		WHERE customer_id = $1 AND office = $2 AND request_key = $3`, member.id, member.office, key).Scan(&id, &original)
-	if err == nil {
-		if !slices.Contains(rooms, original) {
-			return "", errRoomDenied
-		}
-		if original != room {
-			return "", idempotency.ErrMismatch
-		}
-		return id, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return "", err
-	}
-	err = tx.QueryRow(ctx, `INSERT INTO reservations (customer_id, office, request_key, room)
-		VALUES ($1, $2, $3, $4) ON CONFLICT (office, room) DO NOTHING RETURNING reservation_id`,
-		member.id, member.office, key, room).Scan(&id)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", errOccupied
-	}
-	if err != nil {
-		return "", err
-	}
-	if err := postgres.Commit(ctx, tx); err != nil {
-		return "", err
-	}
-	return id, nil
-}
-
 func problem(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, postgres.ErrCommitUnknown):
 		web.OutcomeUnknown(w)
 	case errors.Is(err, identity.ErrInvalid):
 		web.Problem(w, http.StatusUnauthorized)
-	case errors.Is(err, errRoomDenied):
+	case errors.Is(err, svc.ErrRoomDenied):
 		web.Problem(w, http.StatusForbidden)
-	case errors.Is(err, errOccupied):
+	case errors.Is(err, svc.ErrOccupied):
 		web.Problem(w, http.StatusConflict)
 	case errors.Is(err, idempotency.ErrMismatch):
 		web.PayloadMismatch(w)

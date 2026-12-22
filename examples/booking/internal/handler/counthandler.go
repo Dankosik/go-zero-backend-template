@@ -16,7 +16,7 @@ func CountHandler(service *svc.ServiceContext) http.HandlerFunc {
 		}
 		var result types.ReservationCount
 		err := service.Pool.QueryRow(r.Context(), "SELECT count(*) "+visible+" AND r.customer_id = $1",
-			member.id, member.office).Scan(&result.Count)
+			member.ID, member.Office).Scan(&result.Count)
 		if err != nil {
 			problem(w, r, err)
 			return

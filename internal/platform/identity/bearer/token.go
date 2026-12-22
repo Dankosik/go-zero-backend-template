@@ -42,6 +42,39 @@ func (t *Trust) Access(ctx context.Context, raw string, p Profile) (Access, erro
 	return Access{Issuer: t.cfg.Issuer, Subject: sub, ClientID: p.ClientID, SID: sid, Scope: scope, ExpiresAt: exp}, nil
 }
 
+func (t *Trust) DelegatedAccess(ctx context.Context, raw string, p DelegatedProfile) (Access, error) {
+	if t == nil || t.ctx == nil || t.parser == nil {
+		return Access{}, ErrUnavailable
+	}
+	if p.Validate() != nil {
+		return Access{}, ErrInvalid
+	}
+	c, exp, expired, err := t.parse(ctx, raw, "at+jwt", p.Audience)
+	if err != nil {
+		return Access{}, err
+	}
+	sub, _ := c["sub"].(string)
+	id, _ := c["jti"].(string)
+	sid, _ := c["sid"].(string)
+	azp, _ := c["azp"].(string)
+	if !validName(sub) || !validName(id) || !validName(sid) ||
+		c["client_id"] != p.DelegatorClientID || azp != p.DelegatorClientID {
+		return Access{}, ErrInvalid
+	}
+	scope, _ := c["scope"].(string)
+	if _, present := c["scope"]; present {
+		for s := range strings.SplitSeq(scope, " ") {
+			if !ValidScope(s) {
+				return Access{}, ErrInvalid
+			}
+		}
+	}
+	if expired {
+		return Access{}, ErrExpired
+	}
+	return Access{Issuer: t.cfg.Issuer, Subject: sub, ClientID: p.DelegatorClientID, SID: sid, Scope: scope, ExpiresAt: exp}, nil
+}
+
 func (t *Trust) parse(ctx context.Context, raw, typ, audience string) (jwt.MapClaims, time.Time, bool, error) {
 	if t == nil || t.ctx == nil || t.parser == nil {
 		return nil, time.Time{}, false, ErrUnavailable

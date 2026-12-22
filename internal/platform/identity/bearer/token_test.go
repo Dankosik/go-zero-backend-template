@@ -111,3 +111,67 @@ func TestAccessDistinguishesExpiredFromInvalid(t *testing.T) {
 		})
 	}
 }
+
+func TestDelegatedAccessEnforcesAZPSIDAndAudience(t *testing.T) {
+	s := newKeySource(t)
+	key := newSigningKey(t, "key")
+	s.publish(key.public)
+	trust := s.trust(t)
+	p := identity.DelegatedProfile{DelegatorClientID: "portal-api", Audience: "invitations-rpc"}
+
+	validClaims := func() jwt.MapClaims {
+		c := s.claims("at+jwt")
+		c["aud"] = "invitations-rpc"
+		c["client_id"] = "portal-api"
+		c["azp"] = "portal-api"
+		c["sid"] = "user-session"
+		return c
+	}
+
+	got, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", validClaims()), p)
+	if err != nil || got.Subject != "user" || got.ClientID != "portal-api" || got.SID != "user-session" || !got.HasScope("create") {
+		t.Fatalf("valid delegated access = %+v, %v", got, err)
+	}
+
+	for _, badProfile := range []identity.DelegatedProfile{{}, {Audience: "invitations-rpc"}, {DelegatorClientID: "portal-api"}, {DelegatorClientID: " ", Audience: "invitations-rpc"}} {
+		if _, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", validClaims()), badProfile); err != identity.ErrInvalid {
+			t.Fatalf("accepted invalid profile %+v: %v", badProfile, err)
+		}
+	}
+
+	for name, mutate := range map[string]func(jwt.MapClaims){
+		"missing_azp":     func(c jwt.MapClaims) { delete(c, "azp") },
+		"wrong_azp":       func(c jwt.MapClaims) { c["azp"] = "other-api" },
+		"wrong_client_id": func(c jwt.MapClaims) { c["client_id"] = "other-api" },
+		"missing_sid":     func(c jwt.MapClaims) { delete(c, "sid") },
+		"blank_sid":       func(c jwt.MapClaims) { c["sid"] = " " },
+		"wrong_aud":       func(c jwt.MapClaims) { c["aud"] = "portal-api" },
+		"multi_aud":       func(c jwt.MapClaims) { c["aud"] = []string{"invitations-rpc", "booking-rpc"} },
+		"wrong_iss":       func(c jwt.MapClaims) { c["iss"] = s.cfg.Issuer + "/other" },
+		"invalid_scope":   func(c jwt.MapClaims) { c["scope"] = "read\tcreate" },
+		"missing_jti":     func(c jwt.MapClaims) { delete(c, "jti") },
+		"missing_sub":     func(c jwt.MapClaims) { delete(c, "sub") },
+		"blank_sub":       func(c jwt.MapClaims) { c["sub"] = " " },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := validClaims()
+			mutate(c)
+			if a, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", c), p); err != identity.ErrInvalid || a != (identity.Access{}) {
+				t.Fatalf("%s = %+v, %v, want ErrInvalid", name, a, err)
+			}
+			c["exp"] = s.clock.Load()
+			if _, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", c), p); err != identity.ErrInvalid {
+				t.Fatalf("expired+%s = %v, want ErrInvalid", name, err)
+			}
+		})
+	}
+
+	expired := validClaims()
+	expired["exp"] = s.clock.Load()
+	if a, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", expired), p); err != identity.ErrExpired || a != (identity.Access{}) {
+		t.Fatalf("expired delegated access = %+v, %v, want ErrExpired", a, err)
+	}
+	if _, err := trust.DelegatedAccess(t.Context(), key.sign(t, "JWT", validClaims()), p); err != identity.ErrInvalid {
+		t.Fatalf("accepted JWT typ as delegated access: %v", err)
+	}
+}
