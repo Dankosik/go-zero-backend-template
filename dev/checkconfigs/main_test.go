@@ -12,6 +12,9 @@ func TestCheckYAML(t *testing.T) {
 	if err := checkYAML("tab.yaml", []byte("a:\n\tb: 1\n")); err == nil {
 		t.Fatal("tab in YAML accepted")
 	}
+	if err := checkYAML("multi.yaml", []byte("a: 1\n---\nb: 2\n")); err == nil {
+		t.Fatal("second YAML document accepted")
+	}
 }
 
 func TestCheckJSON(t *testing.T) {
