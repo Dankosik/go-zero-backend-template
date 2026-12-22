@@ -57,12 +57,12 @@ test:
 
 test-integration:
     go mod tidy -diff
-    python3 -IB dev/check_no_skip.py -- go test -race -count=1 -p=2 -parallel=2 -tags=integration -timeout=20m ./...
+    python3 -IB dev/check_no_skip.py -- go test -race -count=1 -p=2 -parallel=1 -tags=integration -timeout=20m ./...
 
 test-integration-shard shard:
     go mod download
     go mod tidy -diff
-    python3 -IB dev/check_no_skip.py --shard "$1" -- go test -race -count=1 -p=2 -parallel=2 -tags=integration -timeout=15m
+    python3 -IB dev/check_no_skip.py --shard "$1" -- go test -race -count=1 -p=2 -tags=integration -timeout=15m
 
 test-keycloak:
     python3 -IB dev/check_no_skip.py -- go test -race -count=1 -tags=keycloak -timeout=5m ./tests/authentication/keycloak

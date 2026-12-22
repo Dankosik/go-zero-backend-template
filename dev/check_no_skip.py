@@ -50,7 +50,7 @@ def resolve_shard(shard, module):
         if not selected:
             sys.exit(f"Adoption shard {shard} matched no tests")
         pattern = "^(" + "|".join(re.escape(name) for name in selected) + ")$"
-        return ["-run", pattern, "./tests/adoption"], {"tests/adoption"}, set(selected)
+        return ["-parallel=1", "-run", pattern, "./tests/adoption"], {"tests/adoption"}, set(selected)
 
     packages = integration_packages(module)
     is_messaging = lambda p: p == "examples/messaging" or p.startswith("examples/messaging/")
@@ -67,7 +67,7 @@ def resolve_shard(shard, module):
         sys.exit(f"Unknown shard: {shard}")
     if not chosen:
         sys.exit(f"Shard {shard} matched no packages")
-    return [f"./{p}" for p in chosen], set(chosen), set()
+    return ["-parallel=2", *(f"./{p}" for p in chosen)], set(chosen), set()
 
 
 argv = sys.argv[1:]
