@@ -1,12 +1,35 @@
 # Delivery roadmap
 
-[Product vision](vision.md) · [Architecture](architecture/README.md) · [Decisions](decisions/README.md) · [Verification](../tests/README.md)
+[Product vision](vision.md) · [Platform transition tasks](roadmap/platform-transition.md) · [Architecture](architecture/README.md) · [Decisions](decisions/README.md) · [Verification](../tests/README.md)
 
-**Goal.** An agent can assemble a backend from tested technical implementations, write the business rules and hand it over for frontend integration and deployment. Use the same components in a single application or across services. Each product owns the source it takes.
+**Goal.** Give an agent a product brief and a library of working server components. The agent should be able to write the business rules, connect the components and hand over a backend ready for frontend integration and deployment. The product [owns the whole library or selected packages](decisions/003-distribution.md) and can share one implementation across services.
 
 ## Delivery order
 
-| Priority | Outcome | Status |
+**Start with the [local mail worker](roadmap/platform-transition.md#m1-share-the-local-mail-worker).** Booking and Invitations already share delivery and recovery. Each still assembles the provider, startup checks, queue and shutdown policy. Move that work into one reusable implementation and verify both products independently.
+
+Before that change lands, capture the [appointment service baseline](roadmap/platform-transition.md#stage-0-record-the-baseline-and-reconcile-existing-work). In parallel, reproduce the reliability issues, reconcile overlapping changes and finish [P3.5](#p3-demonstrate-distributed-patterns). Start [P4](#p4-prepare-the-backend-for-handoff) adoption work now. A product that has no distributed reservation does not need to wait for the Saga example.
+
+### Platform transition
+
+The stages below group implementation work. The P0–P4 sections track what a product can do. Use the [first wave and dependencies](roadmap/platform-transition.md#first-wave-and-dependencies) to start independent changes in parallel. Each task describes the affected callers, the work they should be able to stop doing and the checks that demonstrate the result.
+
+| Stage and priority | What changes for the next service | Evidence to close the stage |
+| --- | --- | --- |
+| [0 · Start now](roadmap/platform-transition.md#stage-0-record-the-baseline-and-reconcile-existing-work) | Establish the work needed for a fresh product. Reconcile existing library, testing and Saga changes. | A reproducible baseline and a decision on each outstanding change against the current tree. |
+| [1 · Fix now](roadmap/platform-transition.md#stage-1-repair-observable-failures) | D1–D4 cover first-attempt evidence, startup cancellation, mail data integrity and RPC refusal during drain. | Each reproduced failure has a passing control and a regression check at the boundary that observes it. |
+| [2 · First shared implementation](roadmap/platform-transition.md#stage-2-share-worker-startup-and-recovery) | M1–M5 remove repeated mail startup, recovery and job handling decisions. | Both products run the same worker assembly. Operator commands retain independent lifecycles and safe outcomes. |
+| [3 · In parallel](roadmap/platform-transition.md#stage-3-transport-and-identity) | T1–T3 share trust setup and evaluate direct gRPC against the full client and server path. | The selected transport preserves access, readiness, deadlines, tracing and shutdown. Retain zrpc if the replacement falls short. |
+| [4 · After pgx integration](roadmap/platform-transition.md#stage-4-database-operations-and-replay) | B1–B2 clarify who owns the connection, transaction outcome and replay. | The same request survives contention and a lost commit reply without duplicating an effect or bypassing access checks. |
+| [5 · Start the Saga now](roadmap/platform-transition.md#stage-5-delivery-recovery-and-compensation) | S1–S3 connect recovery to actual business obligations and finish P3.5. | A missed delivery has an owner and a safe next action. Verified payment, decline and uncertainty preserve the correct reservation. |
+| [6 · Conditional](roadmap/platform-transition.md#stage-6-external-provider-clients) | V1 compares common HTTP mechanics across mail and payments. | Provider-specific recovery remains correct after a lost reply. Keep separate adapters if sharing hides the decision. |
+| [7 · Start adoption now, finish at handoff](roadmap/platform-transition.md#stage-7-independent-adoption-and-handoff) | A1–A2 repeat the product exercise with both adoption paths and port one fix. | The product runs independently. The final comparison identifies technical decisions removed, work left to the application and outstanding deployment checks. |
+
+### Product capabilities
+
+Status describes what is available in this repository. An experimental implementation or a passing local scenario establishes only the behavior it exercised.
+
+| Milestone | Outcome | Status |
 | --- | --- | --- |
 | [P0](#p0-repair-the-first-development-loop) and [simplification](#simplify-the-existing-template) | Change one example and verify it independently | Source and repository checks are in place. Maintain coverage when changing behavior. |
 | [P1](#p1-create-a-protected-resource) | A client can sign in, create and read a protected resource and retry safely | Application examples, delegated RPC, diagnostics and the two-version rollout have local checks. Verify the product's provider and deployment separately. |
@@ -34,7 +57,7 @@ Judge [reuse in the next service](vision.md#design-for-the-next-service) alongsi
 3. **Change the business rule.** A second use keeps the same technical mechanism without introducing unrelated infrastructure. Identify any repeated technical decisions and explain why they remain with the caller.
 4. **Locate the fix.** A correction to shared behavior has one implementation within the product. Verify it through the affected callers. Independent products can port it selectively.
 
-Use existing callers and checks where possible. If only a fixture was exercised, state which parts of adoption or production use remain unverified.
+Use existing callers and checks where possible. If only a fixture was exercised, state which parts of adoption or production use remain unverified. Close a transition task when its named callers use the chosen path and the relevant failure and success cases pass on the combined revision. For a conditional change, record the comparison and the reason to adopt or retain the existing implementation.
 
 ## P0 Repair the first development loop
 
@@ -54,6 +77,8 @@ Use [ordinary Go packages](decisions/009-repository.md), [standard contract tool
 
 Use [Invitations](contracts/invitations.md) as a small example of a protected write and read. The product owns account models, membership, invitation validity and business permissions.
 
+**Next priorities.** Preserve [startup and drain outcomes](roadmap/platform-transition.md#stage-1-repair-observable-failures) before changing the [transport](roadmap/platform-transition.md#stage-3-transport-and-identity). Compare [database operations and replay](roadmap/platform-transition.md#stage-4-database-operations-and-replay) through existing callers. The table below defines the behavior those changes must keep.
+
 P1.1 has a [locally exercised runtime](../tests/foundation.md#protected-runtime) and [operating contract](operations/README.md#protected-service-runtime). The [Invitations example](../examples/invitations/) combines restricted grants, a separate migration command, restart and authorized replay. [Notes](../tests/data.md#schema-upgrade-rehearsal) exercises populated expansion and interruption.
 
 | Task | Technical work | Acceptance |
@@ -69,13 +94,15 @@ P1.1 has a [locally exercised runtime](../tests/foundation.md#protected-runtime)
 
 **Exit.** The server handles the protected operation and a second use of its technical mechanisms. The frontend team has a concrete API contract. Record provider checks that remain open.
 
-**P1.8 rollout exercise, verified locally in [`TestInvitationsRollout`](../tests/data.md#durable-invitations).** Runs distinct predecessor (`v1`) and candidate (`v2`) Linux HTTPS binaries against one disposable PostgreSQL 18.7 instance and local issuer: `v1` keeps serving `A` while invalid `v2` trust (expired server certificate, wrong identity CA, wrong database CA) fails closed with zero leaked sessions; valid `v1` + `v2` overlap verifies fresh credentials, shared access to `A` and pool bounds (`<= 4`); `v1` holds `B` at `COMMIT`, drains on `SIGTERM` (`/readyz` 503, `/livez` 200, new writes 503) while `v2` serves `A`, loses the commit reply (`500 outcome_unknown`), and `v2` recovers exact `B` with `op_ref` and `op_outcome` correlated in the same log event; pre-commit failure on `v1` leaves zero rows before `v2` creates one `C` and a policy-expanded `D` (`guest+rollout@example.test`); revocation blocks both reads and replays; compatible rollback serves and replays `A`, `B`, `C` on `v1` while `v1` refuses replay of `D` with `403` under its own policy until a compatible `v2` replays `D` without a second write or manual receipt edit; a separate format-boundary check verifies `v1` fails closed on `response_version=2` until forward repair on `v2`. Real-database collector outage resilience is verified separately in [`TestInvitations/faults/collectorOutage`](../tests/data.md#durable-invitations). Live collector navigation, real ingress/load-balancer draining, provider key rotation and multi-replica failover remain deployment-environment checks.
+**P1.8 local evidence.** [`TestInvitationsRollout`](../tests/data.md#durable-invitations) checks two HTTPS binaries against one database. It covers invalid trust, pool limits during overlap, drain during COMMIT, recovery of a lost reply on the other instance, revocation and the boundary between safe rollback and forward repair. [Collector outage](../tests/data.md#durable-invitations) has a separate local check. Live collector navigation, ingress drain, provider key rotation and multi-replica failover require deployment evidence.
 
 ### P1.5 local verification
 
 Exercise browser login, logout across clients, key overlap, issuer outage and retirement with [Keycloak and Chrome](../tests/authentication/keycloak/README.md). Check the product's actual realm, TLS and ingress, key rotation, backup restore and rollback separately. Authenticating an RPC peer alone cannot establish delegation on behalf of a user.
 
 ## P2 Deliver an email and reuse the components
+
+**Next priorities.** Share [worker startup and recovery](roadmap/platform-transition.md#stage-2-share-worker-startup-and-recovery) across local applications. For a required cross-service email, [follow the obligation through exhausted delivery](roadmap/platform-transition.md#s1-account-for-the-last-delivery-attempt). A local mail job remains a complete choice when one service owns the data and the send decision.
 
 The [Invitations local job](../examples/invitations/jobs/README.md), [event-driven mail service](../examples/invitations/events/mail/README.md) and [Booking extension](../examples/booking/jobs/README.md) share River, the Resend adapter and [mail recovery](../internal/platform/mail/recover/README.md). Local tests use a disposable HTTPS mail provider. The [event recovery test](../examples/invitations/integration/inbox_mail_boundary_test.go) checks the real subscriber against the mail database. [Booking adoption](../tests/adoption/booking_delivery_test.go) builds a standalone product and adds Jobs to its existing module. Live provider acceptance and actual receipt remain separate checks.
 
@@ -94,6 +121,8 @@ The [Invitations local job](../examples/invitations/jobs/README.md), [event-driv
 
 Use focused integration tests first. Add only the business steps needed to expose the failure. The [purchase scenarios](patterns/README.md) are examples, with no requirement to build a shop, gateway or separate service per row.
 
+**Next priority.** Use the [P3.5 acceptance scenarios](roadmap/platform-transition.md#s3-complete-the-inventory-and-payments-saga) to join existing Inventory and Payments behavior. Keep the reservation owner responsible for stock and the payment owner responsible for the monetary outcome. A common subscriber runner and a new RPC transport are independent decisions.
+
 | Task | Minimal scenario | What to observe |
 | --- | --- | --- |
 | **P3.1 Cache-aside** | Delay a fill and interrupt an optional [display cache](../internal/platform/redis/display/README.md) wired in [Notes](../examples/notes/internal/notes/display.go). | Staleness and fallback traffic stay bounded. A stale cached revision cannot authorize a protected write (`TestCache`, `internal/platform/redis/display`). |
@@ -108,6 +137,8 @@ Use focused integration tests first. Add only the business steps needed to expos
 
 The [backend handoff](decisions/007-release.md) ends at the running server contract and application artifacts. A separate infrastructure repository owns deployment and operation.
 
+**Start now.** Capture the [baseline](roadmap/platform-transition.md#stage-0-record-the-baseline-and-reconcile-existing-work) before extraction. Verify [independent adoption](roadmap/platform-transition.md#stage-7-independent-adoption-and-handoff) as components change. Complete the remaining checks for the capabilities the product actually uses. A release that depends on a required external effect needs its recovery path and provider evidence.
+
 | Task | Backend deliverable | Acceptance |
 | --- | --- | --- |
 | **P4.1 Independent adoption** | A product that owns the whole library or a selected subset and shares fixes across its callers. | Build, test and run the chosen product without the template checkout, a custom assembly command or a template release. |
@@ -120,6 +151,6 @@ The [backend handoff](decisions/007-release.md) ends at the running server contr
 
 ## Maintenance and experiments
 
-Keep independent maintenance work scoped to a concrete failure. Reproduce failures on the exact revision and verify the proposed correction. Compare the full client and server path before replacing zrpc. Additional providers, orchestration, CDC or stronger recovery promises need an identified consumer or failure.
+Reproduce failures on the exact revision and verify the proposed correction. Keep [conditional decisions](roadmap/platform-transition.md#decisions-to-revisit) tied to a real caller or failure. Additional providers, orchestration, CDC or stronger recovery promises need an identified consumer or failure.
 
 Use the [pattern catalog](patterns/README.md) to pick an example and the [verification plan](../tests/README.md) to choose the layer that can observe the effect.
