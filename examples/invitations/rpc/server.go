@@ -5,6 +5,13 @@ import (
 	"errors"
 	"net/mail"
 
+	"github.com/google/uuid"
+	"github.com/zeromicro/go-zero/zrpc"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	health "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/rpc/gen/invitationsv1"
 	"example.com/backend/internal/platform/delegation"
@@ -13,13 +20,6 @@ import (
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
-
-	"github.com/google/uuid"
-	"github.com/zeromicro/go-zero/zrpc"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	health "google.golang.org/grpc/health/grpc_health_v1"
-	"google.golang.org/grpc/status"
 )
 
 type ServerConfig struct {
@@ -78,7 +78,7 @@ func readinessInterceptor(trust *identity.Trust, inv svc.Invitations) grpc.Unary
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
 		if info.FullMethod == health.Health_Check_FullMethodName {
 			if (trust != nil && trust.Ready(ctx) != nil) || !inv.Ready(ctx) {
-				return &health.HealthCheckResponse{Status: health.HealthCheckResponse_NOT_SERVING}, nil
+				return &health.HealthCheckResponse{Status: health.HealthCheckResponse_NOT_SERVING}, nil //nolint:nilerr // gRPC health check reports NOT_SERVING without transport error
 			}
 		}
 		return handle(ctx, req)

@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 
-	"example.com/backend/internal/platform/identity/browser"
-
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/backend/internal/platform/identity/browser"
 )
 
 type ServiceContext struct {

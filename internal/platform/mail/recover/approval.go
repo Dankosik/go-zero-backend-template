@@ -59,7 +59,7 @@ func (a Approval) Validate() error {
 	if !validUUID(a.ID) || !validUUID(a.DeliveryID) {
 		return ErrDenied
 	}
-	if !cleanBounded(a.Actor, 1, 128) || !cleanBounded(a.Reason, 1, 512) {
+	if !cleanBounded(a.Actor, 128) || !cleanBounded(a.Reason, 512) {
 		return ErrDenied
 	}
 	if !cleanOptional(a.DependentOutcome, 512) || !cleanOptional(a.EvidenceRef, 256) {
@@ -98,7 +98,7 @@ func (a Approval) Validate() error {
 		if (a.ExpectedStatus != "uncertain" && a.ExpectedStatus != "dispatching" &&
 			a.ExpectedStatus != "needs_reconciliation" && a.ExpectedStatus != "accepted") ||
 			a.ExpectedAttempt < 1 || !nonRunningJobState(a.ExpectedJobState) ||
-			!cleanBounded(a.ProviderName, 1, 64) || !cleanBounded(a.ProviderMessageID, 1, 256) ||
+			!cleanBounded(a.ProviderName, 64) || !cleanBounded(a.ProviderMessageID, 256) ||
 			(!a.RequireProviderCheck && strings.TrimSpace(a.EvidenceRef) == "") ||
 			a.RiskAcknowledged || a.Budget != 0 || a.ReissueTemplateVer != 0 || !a.ReissueSendBy.IsZero() {
 			return ErrDenied
@@ -161,9 +161,9 @@ func validUUID(s string) bool {
 	return err == nil && id != uuid.Nil && id.String() == s
 }
 
-func cleanBounded(s string, minLen, maxLen int) bool {
+func cleanBounded(s string, maxLen int) bool {
 	trimmed := strings.TrimSpace(s)
-	if len(trimmed) < minLen || len(s) > maxLen || trimmed != s {
+	if trimmed == "" || len(s) > maxLen || trimmed != s {
 		return false
 	}
 	return utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0

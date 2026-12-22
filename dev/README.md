@@ -6,7 +6,7 @@ Build and test committed bindings directly with `go build ./...` and `go test -c
 
 ## Installed foundation
 
-[go.mod](../go.mod) selects the Go and application dependencies. [mise.toml](../mise.toml) and [mise.lock](../mise.lock) pin the external tools. [The tools module](tools/go.mod) pins goctl, the two Protobuf plugins and govulncheck independently of the application. `just tools` runs [tools.sh](tools.sh) to install them, Squawk and NATS tools under `.tools/bin` (or `TOOLS_BIN` when set). `just tools check` installs only the Docker-free check tools (goctl, Protobuf plugins and Squawk). Just prepends that directory to PATH. For direct commands, export its absolute path before changing directories.
+[go.mod](../go.mod) selects the Go and application dependencies. [mise.toml](../mise.toml) and [mise.lock](../mise.lock) pin the external tools, including Squawk, NATS Server, NATS CLI, rumdl and typos. [The tools module](tools/go.mod) pins goctl, the two Protobuf plugins and govulncheck independently of the application. `just tools` runs [tools.sh](tools.sh) to install them under `.tools/bin` (or `TOOLS_BIN` when set). `just tools check` installs only the Docker-free check tools (goctl and the Protobuf plugins). Just prepends that directory to PATH. For direct commands, export its absolute path before changing directories.
 
 ### Mapping goctl to this repository
 
@@ -24,7 +24,7 @@ Use `just generate http` for HTTP only or `just generate` for all outputs. `pyth
 
 * **Contract authors** edit the specification and regenerate. Review the diff, repeat generation and confirm that the second pass changes nothing. Resolve stale or unexpected files deliberately.
 * **Application authors** write commands, handlers, logic, settings, SQL, authorization, worker registrations and operation tests. Exercise generated routes with the real handler after a contract change.
-* **Repository maintainers** check [import boundaries](check_boundaries.go), [migration sources](check_migrations.py), [test results](check_no_skip.py) and a [representative image](smoke_image.sh). See the [justfile](../justfile) for the exact commands.
+* **Repository maintainers** check [import boundaries](check_boundaries.go), [YAML and JSON configs](checkconfigs/main.go), [migration and SQL sources](check_migrations.py), [test results](check_no_skip.py) and a [representative image](smoke_image.sh). See the [justfile](../justfile) for the exact commands.
 
 ## Updating the Go tools
 

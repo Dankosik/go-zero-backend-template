@@ -56,9 +56,10 @@ type RiverHook interface {
 }
 
 func (o Options) Main() {
-	o.Dir, o.VerifyFile = "migrations", "verify.sql"
+	opts := o
+	opts.Dir, opts.VerifyFile = "migrations", "verify.sql"
 	if len(os.Args) == 2 && os.Args[1] == "--plan" {
-		p, err := o.Plan()
+		p, err := opts.Plan()
 		if err != nil || json.MarshalWrite(os.Stdout, p) != nil {
 			fmt.Fprintln(os.Stderr, "migration_bundle")
 			os.Exit(1)
@@ -74,15 +75,15 @@ func (o Options) Main() {
 		return
 	}
 	if len(os.Args) == 5 && os.Args[1] == "--release" {
-		o.Release = &Release{Revision: os.Args[2], Image: os.Args[3], Manifest: os.Args[4]}
+		opts.Release = &Release{Revision: os.Args[2], Image: os.Args[3], Manifest: os.Args[4]}
 	} else if len(os.Args) != 1 {
 		fmt.Fprintln(os.Stderr, "migration_usage")
 		os.Exit(2)
 	}
-	o.Config = postgres.Config{
+	opts.Config = postgres.Config{
 		Address:      os.Getenv("DATA_ADDRESS"),
-		Database:     o.Owner,
-		User:         o.Owner + "_migrator",
+		Database:     opts.Owner,
+		User:         opts.Owner + "_migrator",
 		PasswordFile: os.Getenv("DATA_PASSWORD_FILE"),
 		CAFile:       os.Getenv("DATA_CA_FILE"),
 	}
@@ -90,7 +91,7 @@ func (o Options) Main() {
 		fmt.Fprintln(os.Stderr, "migration_timeout")
 		os.Exit(1)
 	})
-	applied, err := Run(context.Background(), o)
+	applied, err := Run(context.Background(), opts)
 	watchdog.Stop()
 	if err != nil {
 		code := "migration_failed"
@@ -115,7 +116,7 @@ func (o Options) Main() {
 		fmt.Fprintln(os.Stderr, code)
 		os.Exit(1)
 	}
-	fmt.Printf("applied=%d\n", applied)
+	fmt.Printf("applied=%d\n", applied) //nolint:forbidigo // CLI command result on stdout
 }
 
 func Run(ctx context.Context, o Options) (applied int, err error) {

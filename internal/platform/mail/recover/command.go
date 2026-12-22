@@ -13,9 +13,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/zeromicro/go-zero/core/logx"
+
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/recovery"
-	"github.com/zeromicro/go-zero/core/logx"
 )
 
 type Config struct {
@@ -28,12 +29,12 @@ func LoadApproval(path, operator string) (Approval, error) {
 	if strings.TrimSpace(path) == "" || strings.TrimSpace(operator) == "" {
 		return Approval{}, ErrDenied
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(path) //nolint:gosec // G304: operator-supplied approval file path
 	if err != nil {
 		return Approval{}, ErrDenied
 	}
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
 		_ = f.Close()
 		return Approval{}, ErrDenied
 	}

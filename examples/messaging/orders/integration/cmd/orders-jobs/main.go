@@ -6,11 +6,12 @@ import (
 	"context"
 	"os"
 
+	"github.com/riverqueue/river"
+
 	"example.com/backend/examples/messaging/orders/internal/expiry"
 	"example.com/backend/examples/messaging/orders/internal/expiryworker"
 	"example.com/backend/examples/messaging/orders/internal/jobregistry"
 	"example.com/backend/internal/platform/jobs"
-	"github.com/riverqueue/river"
 )
 
 func main() {

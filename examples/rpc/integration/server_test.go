@@ -18,15 +18,6 @@ import (
 	"testing"
 	"time"
 
-	rpc "example.com/backend/examples/rpc/access"
-	"example.com/backend/examples/rpc/gen/ratesv1"
-	"example.com/backend/internal/platform/delegation"
-	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/peer"
-	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/tests/fixtures/mtls"
-	"example.com/backend/tests/fixtures/oidc"
-
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -36,6 +27,15 @@ import (
 	health "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+
+	rpc "example.com/backend/examples/rpc/access"
+	"example.com/backend/examples/rpc/gen/ratesv1"
+	"example.com/backend/internal/platform/delegation"
+	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/tests/fixtures/mtls"
+	"example.com/backend/tests/fixtures/oidc"
 )
 
 const marker = "private-invitation-probe"
@@ -270,7 +270,7 @@ func TestServiceAccess(t *testing.T) {
 			if tc.profile.GetRate == rpc.RequiresUser {
 				provider = identitytest.New(t, "gateway-api", "rates-rpc", "rates.read")
 				issuerURL = provider.Issuer
-				if err := os.WriteFile(filepath.Join(dir, "oidc-ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: provider.Certificate().Raw}), 0600); err != nil {
+				if err := os.WriteFile(filepath.Join(dir, "oidc-ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: provider.Certificate().Raw}), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}

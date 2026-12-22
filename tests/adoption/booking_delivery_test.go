@@ -24,15 +24,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"golang.org/x/mod/modfile"
+
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/adoptiontest"
 	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/pgtest"
 	"example.com/backend/tests/fixtures/probe"
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"golang.org/x/mod/modfile"
 )
 
 const bookingProductApp = "services/booking"
@@ -165,7 +166,7 @@ func TestBookingAdoption(t *testing.T) {
 	run(t, dir, "go", "mod", "edit", "-exclude="+productExclusion)
 	copyBookingJobs(t, root, dir)
 	rewriteProduct(t, dir, "example.com/backend/examples/booking", "example.org/acme/"+bookingProductApp)
-	workerMain := filepath.Join(dir, bookingProductApp, "jobs/cmd/worker/main.go")
+	workerMain := filepath.Join(dir, bookingProductApp, "jobs", "cmd", "worker", "main.go")
 	write(t, workerMain, bytes.ReplaceAll(read(t, workerMain),
 		[]byte("examples/booking/jobs/cmd/worker/worker.yaml"),
 		[]byte(bookingProductApp+"/jobs/cmd/worker/worker.yaml")))
@@ -348,10 +349,10 @@ func copyBookingBase(t *testing.T, root, dir string) {
 		write(t, filepath.Join(dir, file), read(t, filepath.Join(root, file)))
 	}
 	for _, pkg := range []string{"endpoint", "idempotency", "runtime", "postgres", "telemetry", "web", "identity/bearer"} {
-		check(t, os.CopyFS(filepath.Join(dir, "internal/platform", pkg), os.DirFS(filepath.Join(root, "internal/platform", pkg))))
+		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 	}
 	dst := filepath.Join(dir, bookingProductApp)
-	src := filepath.Join(root, "examples/booking")
+	src := filepath.Join(root, "examples", "booking")
 	for _, file := range []string{"booking.go", "booking_unit_test.go", "booking.api", "verify.sql", "internal/handler/counthandler.go", "internal/handler/reservations.go"} {
 		write(t, filepath.Join(dst, file), read(t, filepath.Join(src, file)))
 	}
@@ -363,9 +364,9 @@ func copyBookingBase(t *testing.T, root, dir string) {
 func copyBookingJobs(t *testing.T, root, dir string) {
 	t.Helper()
 	for _, pkg := range []string{"jobs", "mail", "recovery"} {
-		check(t, os.CopyFS(filepath.Join(dir, "internal/platform", pkg), os.DirFS(filepath.Join(root, "internal/platform", pkg))))
+		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 	}
-	check(t, os.CopyFS(filepath.Join(dir, bookingProductApp, "jobs"), os.DirFS(filepath.Join(root, "examples/booking/jobs"))))
+	check(t, os.CopyFS(filepath.Join(dir, bookingProductApp, "jobs"), os.DirFS(filepath.Join(root, "examples", "booking", "jobs"))))
 }
 
 func regenerateBookingBindings(t *testing.T, dir string) {

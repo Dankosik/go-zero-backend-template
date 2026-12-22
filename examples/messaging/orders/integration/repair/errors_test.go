@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"example.com/backend/examples/messaging/orders/internal/repaircmd"
 	"os"
 	"testing"
 	"time"
@@ -16,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"example.com/backend/examples/messaging/orders/integration"
+	"example.com/backend/examples/messaging/orders/internal/repaircmd"
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/outbox/record"
@@ -43,8 +43,10 @@ func TestPublicationRepairDatabaseErrors(t *testing.T) {
 	check(t, err)
 	defer worker.Close()
 
-	a := repaircmd.Approval{ID: uuid.NewString(), State: "discarded", Actor: "dispatch",
-		Action: "dispose", Reason: "exhausted", DependentOutcome: "owner accepted missing delivery"}
+	a := repaircmd.Approval{
+		ID: uuid.NewString(), State: "discarded", Actor: "dispatch",
+		Action: "dispose", Reason: "exhausted", DependentOutcome: "owner accepted missing delivery",
+	}
 	var pub outbox.PublishEventV1
 	check(t, admin.QueryRow(ctx, `UPDATE app.river_job SET state='discarded', finalized_at=now()
 		WHERE kind=$1 RETURNING id, args`, outbox.Kind).Scan(&a.JobID, &pub))
@@ -58,12 +60,12 @@ func TestPublicationRepairDatabaseErrors(t *testing.T) {
 	cfg := repaircmd.Config{Postgres: workerCfg, Operator: a.Actor, ApprovalFile: dir + "/approval.json"}
 	raw, err := json.Marshal(cfg)
 	check(t, err)
-	check(t, os.WriteFile(dir+"/config.json", raw, 0600))
+	check(t, os.WriteFile(dir+"/config.json", raw, 0o600))
 	preflight := func(t *testing.T, a repaircmd.Approval) error {
 		t.Helper()
 		raw, err := json.Marshal(a)
 		check(t, err)
-		check(t, os.WriteFile(cfg.ApprovalFile, raw, 0600))
+		check(t, os.WriteFile(cfg.ApprovalFile, raw, 0o600))
 		_, err = repaircmd.Run(ctx, dir+"/config.json")
 		return err
 	}

@@ -10,6 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nats-io/nats.go"
+	js "github.com/nats-io/nats.go/jetstream"
+
 	"example.com/backend/examples/messaging/audit/internal/consumer"
 	"example.com/backend/examples/messaging/internal/drafted"
 	"example.com/backend/internal/platform/event"
@@ -17,11 +22,6 @@ import (
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/nats-io/nats.go"
-	js "github.com/nats-io/nats.go/jetstream"
 )
 
 func subscriber(t *testing.T, b *broker.Server) (*jetstream.Client, js.Consumer) {

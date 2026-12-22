@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/probe"
-
-	"github.com/google/uuid"
 )
 
 func TestMessagingProcesses(t *testing.T) {
@@ -69,7 +69,7 @@ func TestMessagingProcesses(t *testing.T) {
 		return true
 	})
 
-	check(t, os.WriteFile(hold, nil, 0600))
+	check(t, os.WriteFile(hold, nil, 0o600))
 	before, err := os.Stat(l.calls)
 	check(t, err)
 	fourth := uuid.NewString()

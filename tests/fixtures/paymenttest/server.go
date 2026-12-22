@@ -19,10 +19,11 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/examples/payments/httpprovider"
-	"example.com/backend/tests/fixtures/probe"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/backend/examples/payments/httpprovider"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 //go:embed schema.sql
@@ -109,13 +110,13 @@ func Start(t *testing.T, pool *pgxpool.Pool) *Server {
 	keyPath := filepath.Join(dir, "payment_api_key")
 	opKeyPath := filepath.Join(dir, "payment_operator_api_key")
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.srv.Certificate().Raw})
-	if err := os.WriteFile(caPath, caPEM, 0600); err != nil {
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(keyPath, []byte(key+"\n"), 0600); err != nil {
+	if err := os.WriteFile(keyPath, []byte(key+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(opKeyPath, []byte(opKey+"\n"), 0600); err != nil {
+	if err := os.WriteFile(opKeyPath, []byte(opKey+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	s.URL = s.srv.URL
@@ -162,7 +163,7 @@ func (s *Server) RotateAPIKey(t *testing.T) string {
 	t.Helper()
 	newKey := string(probe.Password())
 	path := filepath.Join(t.TempDir(), "payment_api_key_rotated")
-	if err := os.WriteFile(path, []byte(newKey+"\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(newKey+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	s.mu.Lock()

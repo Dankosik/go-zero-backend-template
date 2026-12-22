@@ -23,6 +23,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	health "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
 	bookingrpc "example.com/backend/examples/booking/rpc"
 	"example.com/backend/examples/booking/rpc/gen/bookingv1"
 	bookingportal "example.com/backend/examples/booking/rpc/portal"
@@ -33,14 +41,6 @@ import (
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
-
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	health "google.golang.org/grpc/health/grpc_health_v1"
-	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 )
 
 type kcChild struct {
@@ -340,7 +340,7 @@ func TestKeycloakDelegation(t *testing.T) {
 	dir := t.TempDir()
 	check(t, mtls.Write(dir, "portal.test", "probe.test", "other.test", "stranger.test"))
 	check(t, os.WriteFile(filepath.Join(dir, "oidc-ca.pem"),
-		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: k.TLS.Certificates[0].Certificate[0]}), 0600))
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: k.TLS.Certificates[0].Certificate[0]}), 0o600))
 
 	startChild := func(env ...string) *kcChild {
 		p := &kcChild{cmd: exec.Command(os.Args[0], "-test.run=^TestKeycloakDelegation$")}
@@ -458,7 +458,7 @@ func TestKeycloakDelegation(t *testing.T) {
 
 	get := func(tok, path string) (int, http.Header, []byte) {
 		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+portalAddr+path, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+portalAddr+path, http.NoBody)
 		check(t, err)
 		req.Header.Set("Authorization", "Bearer "+tok)
 		resp, err := httpsClient.Do(req)
@@ -658,7 +658,7 @@ func TestKeycloakDelegation(t *testing.T) {
 }
 
 func httptestRequest(ctx context.Context, tok string) *http.Request {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://portal.test/v1/reservations", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://portal.test/v1/reservations", http.NoBody)
 	if err != nil {
 		panic(err)
 	}
@@ -671,6 +671,6 @@ type noopWriter struct {
 	code int
 }
 
-func (n *noopWriter) Header() http.Header         { return n.h }
-func (n *noopWriter) Write(p []byte) (int, error) { return len(p), nil }
-func (n *noopWriter) WriteHeader(code int)        { n.code = code }
+func (n *noopWriter) Header() http.Header       { return n.h }
+func (*noopWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (n *noopWriter) WriteHeader(code int)      { n.code = code }

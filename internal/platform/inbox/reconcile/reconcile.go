@@ -211,7 +211,7 @@ func (p *scan) advisories(ctx context.Context, broker js.JetStream, start uint64
 			a.Stream != p.Stream || a.Consumer != p.Durable || a.Sequence == 0 ||
 			a.Time.Before(p.source.Created) || m.Time.Before(p.source.Created) {
 			p.report.UnverifiedAdvisories++
-			return nil
+			return nil //nolint:nilerr // malformed advisory is counted as unverified without aborting scan
 		}
 		if a.Sequence >= start && a.Sequence <= p.report.ThroughSequence {
 			alerts = append(alerts, a.Sequence)
@@ -228,8 +228,10 @@ func (p *scan) inspect(ctx context.Context, msg *js.RawStreamMsg, exhausted bool
 	if msg.Subject != p.Filter {
 		return ErrGeneration
 	}
-	d := inbox.Delivery{LogicalConsumer: p.LogicalConsumer, Stream: p.Stream, Generation: p.Generation, Sequence: msg.Sequence,
-		Message: event.Message{Subject: msg.Subject, Header: msg.Header, Data: msg.Data}}
+	d := inbox.Delivery{
+		LogicalConsumer: p.LogicalConsumer, Stream: p.Stream, Generation: p.Generation, Sequence: msg.Sequence,
+		Message: event.Message{Subject: msg.Subject, Header: msg.Header, Data: msg.Data},
+	}
 	id, parseErr := event.Parse(d.Message)
 	reason, err := captureReason(ctx, p.pool, d, id, parseErr)
 	if err != nil {

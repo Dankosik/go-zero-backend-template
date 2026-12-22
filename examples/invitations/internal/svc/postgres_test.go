@@ -6,11 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/examples/invitations/internal/types"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/backend/examples/invitations/internal/svc"
+	"example.com/backend/examples/invitations/internal/types"
 )
 
 type trace struct {

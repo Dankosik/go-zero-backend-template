@@ -16,9 +16,10 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/tests/fixtures/probe"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"example.com/backend/tests/fixtures/probe"
 )
 
 const (
@@ -167,7 +168,7 @@ func TestInvitationTLS(t *testing.T) {
 	invalid := invitationsClient{http: c.http, token: probe.Marker}
 	invalid.request(t.Context(), invitationsPath, invitationKey, invitationEmail).expect(t, 401, "unauthorized")
 	const address = "127.0.0.1:8443"
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+address+invitationsPath, nil)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+address+invitationsPath, http.NoBody)
 	if err != nil {
 		t.Fatal(err)
 	}

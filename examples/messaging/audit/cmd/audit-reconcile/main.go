@@ -72,12 +72,14 @@ func run(parent context.Context, file string, register bool, start uint64, windo
 		return report, err
 	}
 	defer func() {
-		drain, done := context.WithTimeout(context.Background(), 3*time.Second)
+		drain, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer done()
 		err = errors.Join(err, client.Drain(drain))
 	}()
-	sub := reconcile.Subscription{LogicalConsumer: cfg.LogicalConsumer, Stream: drafted.Destination,
-		Generation: cfg.Generation, Filter: drafted.Subject, Durable: cfg.Durable}
+	sub := reconcile.Subscription{
+		LogicalConsumer: cfg.LogicalConsumer, Stream: drafted.Destination,
+		Generation: cfg.Generation, Filter: drafted.Subject, Durable: cfg.Durable,
+	}
 	if register {
 		if err := sub.Register(ctx, pool, client.JS, start, window); err != nil {
 			return report, err

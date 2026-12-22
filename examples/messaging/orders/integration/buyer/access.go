@@ -6,8 +6,9 @@ import (
 	"net/http"
 	"os"
 
-	"example.com/backend/examples/messaging/orders/internal/handler"
 	"github.com/google/uuid"
+
+	"example.com/backend/examples/messaging/orders/internal/handler"
 )
 
 func Access(path string) func(*http.Request) handler.Buyer {

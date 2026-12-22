@@ -260,12 +260,12 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "provider-error-canary", http.StatusServiceUnavailable)
 		return
 	}
-	if r.URL.Path == endpoint+"/certs" && r.Method == "GET" {
+	if r.URL.Path == endpoint+"/certs" && r.Method == http.MethodGet {
 		_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{p.key.Load().public}})
 		return
 	}
-	if r.Method != "POST" || r.ParseForm() != nil {
-		w.WriteHeader(400)
+	if r.Method != http.MethodPost || r.ParseForm() != nil {
+		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 	if r.URL.Path == endpoint+"/token" && r.PostForm.Get("grant_type") == "urn:ietf:params:oauth:grant-type:token-exchange" {
@@ -292,18 +292,18 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if user, pass, ok := r.BasicAuth(); !ok || user != p.client || pass != Secret {
-		w.WriteHeader(401)
+		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if r.URL.Path == endpoint+"/revoke" {
 		delete(p.refreshTokens, r.PostForm.Get("token"))
-		w.WriteHeader(200)
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 	if r.URL.Path != endpoint+"/token" {
-		w.WriteHeader(404)
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	var g grant
@@ -321,7 +321,7 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		valid = valid && g.challenge == base64.RawURLEncoding.EncodeToString(sum[:]) && g.redirect == r.PostForm.Get("redirect_uri")
 	}
 	if !valid {
-		w.WriteHeader(400)
+		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
 		return
 	}

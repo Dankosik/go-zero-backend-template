@@ -4,12 +4,13 @@ import (
 	"context"
 	"testing"
 
-	bookingrpc "example.com/backend/examples/booking/rpc"
-	"example.com/backend/examples/booking/rpc/gen/bookingv1"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	bookingrpc "example.com/backend/examples/booking/rpc"
+	"example.com/backend/examples/booking/rpc/gen/bookingv1"
 )
 
 func TestBookingRPCValidation(t *testing.T) {

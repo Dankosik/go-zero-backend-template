@@ -16,10 +16,11 @@ import (
 	"testing"
 	"time"
 
-	cache "example.com/backend/internal/platform/redis"
-	"example.com/backend/tests/fixtures/probe"
 	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
+
+	cache "example.com/backend/internal/platform/redis"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 const display = "/v1/notes/display"
@@ -322,18 +323,18 @@ func TestRevoked(t *testing.T) {
 	}
 	reader := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(reader, nil)
-	if err != nil || resp.StatusCode != 100 {
+	if err != nil || resp.StatusCode != http.StatusContinue {
 		t.Fatal("display did not admit request to body decoding")
 	}
 	resp.Body.Close()
-	if err := os.WriteFile("/grant", []byte("closed"), 0600); err != nil {
+	if err := os.WriteFile("/grant", []byte("closed"), 0o600); err != nil {
 		t.Fatal("cannot revoke fixture permission")
 	}
 	if _, err := conn.Write([]byte(body)); err != nil {
 		t.Fatal("cannot complete request")
 	}
 	resp, err = http.ReadResponse(reader, nil)
-	if err != nil || resp.StatusCode != 403 {
+	if err != nil || resp.StatusCode != http.StatusForbidden {
 		t.Fatal("permission changed during request but display was served")
 	}
 	resp.Body.Close()

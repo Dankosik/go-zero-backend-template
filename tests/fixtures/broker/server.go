@@ -54,13 +54,13 @@ func StartProjection(t testing.TB) *Server {
 func prepare(t testing.TB, projection bool) *Server {
 	t.Helper()
 	s := &Server{dir: t.TempDir()}
-	for name, version := range map[string]string{"nats-server": "nats-server: v2.15.4", "nats": "v0.5.2"} {
-		if output, err := s.run(t, name, "--version"); err != nil || strings.TrimSpace(string(output)) != version {
-			t.Fatalf("require %s %s on PATH, run just tools: %v", name, version, err)
+	for name, version := range map[string]string{"nats-server": "nats-server: v2.15.4", "nats": "0.5.2"} {
+		if output, err := s.run(t, name, "--version"); err != nil || strings.TrimPrefix(strings.TrimSpace(string(output)), "v") != version {
+			t.Fatalf("require %s %s on PATH, run mise install --locked: %v", name, version, err)
 		}
 	}
 	_, file, _, _ := runtime.Caller(0)
-	source := filepath.Join(filepath.Dir(file), "../../../deploy/nats/testdata")
+	source := filepath.Join(filepath.Dir(file), "..", "..", "..", "deploy", "nats", "testdata")
 	if err := os.CopyFS(s.dir, os.DirFS(source)); err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func StartInvitations(t testing.TB) *Server {
 				1,
 			)
 		}
-		if err := os.WriteFile(path, []byte(updated), 0600); err != nil {
+		if err := os.WriteFile(path, []byte(updated), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}

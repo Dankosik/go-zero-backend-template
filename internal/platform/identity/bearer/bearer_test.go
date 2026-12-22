@@ -15,15 +15,16 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/web"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/web"
 )
 
 type bearerIssuer struct {
@@ -415,7 +416,7 @@ func TestBearerTelemetry(t *testing.T) {
 		}
 		logs.Reset()
 		recorder.Reset()
-		r := httptest.NewRequest("POST", "/items?private-query", strings.NewReader(`{"name":"private-body"}`))
+		r := httptest.NewRequest(http.MethodPost, "/items?private-query", strings.NewReader(`{"name":"private-body"}`))
 		r.Header["Authorization"] = tc.auth
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Cookie", "other=private-cookie")

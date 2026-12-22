@@ -301,9 +301,9 @@ func TestRolloutRecoverPreCommitAndRevoke(t *testing.T) {
 
 	execSQL(t, admin, "UPDATE app.team_members SET active=true")
 	execSQL(t, admin, "UPDATE app.invitations SET access_revoked=false WHERE id=$1", idB)
-	mis := v2.request(ctx, invitationsPath, rolloutKeyB, "changed@example.test")
-	mis.expect(t, 422, "idempotency_payload_mismatch")
-	if strings.Contains(mis.body, idB) {
+	mismatch := v2.request(ctx, invitationsPath, rolloutKeyB, "changed@example.test")
+	mismatch.expect(t, 422, "idempotency_payload_mismatch")
+	if strings.Contains(mismatch.body, idB) {
 		t.Fatal("mismatch disclosed ID")
 	}
 	v2.request(ctx, invitationsPath, rolloutKeyB, invitationEmail).expect(t, 201, fmt.Sprintf(`{"id":%q}`, idB))

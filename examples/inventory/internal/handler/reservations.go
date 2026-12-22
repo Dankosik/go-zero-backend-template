@@ -5,13 +5,13 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/google/uuid"
+	"github.com/zeromicro/go-zero/rest"
+
 	"example.com/backend/examples/inventory/internal/stock"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/web"
-
-	"github.com/google/uuid"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 type Authenticate func(*http.Request) (stock.Actor, bool)

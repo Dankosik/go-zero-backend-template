@@ -23,6 +23,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	health "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/internal/types"
 	invitationsrpc "example.com/backend/examples/invitations/rpc"
@@ -36,14 +44,6 @@ import (
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
-
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	health "google.golang.org/grpc/health/grpc_health_v1"
-	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 )
 
 const portalExchangeSecret = "portal-secret-canary"
@@ -114,7 +114,7 @@ func serveInvitationsRPCChild(t *testing.T) {
 	inv := svc.Invitations{DB: pool}
 	if armURL := os.Getenv("TEST_DELEG_ARM_URL"); armURL != "" {
 		inv.AfterCreate = func(ctx context.Context, _ pgx.Tx, _ string) error {
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, armURL, nil)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, armURL, http.NoBody)
 			if err != nil {
 				return err
 			}
@@ -230,13 +230,13 @@ func TestInvitationsDelegation(t *testing.T) {
 
 	dir := t.TempDir()
 	check(t, mtls.Write(dir, "portal.test", "probe.test", "other.test", "stranger.test"))
-	check(t, os.WriteFile(filepath.Join(dir, "oidc-ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: site.issuer.Certificate().Raw}), 0600))
+	check(t, os.WriteFile(filepath.Join(dir, "oidc-ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: site.issuer.Certificate().Raw}), 0o600))
 
 	writeDB := func(name string, cfg postgres.Config) string {
 		path := filepath.Join(dir, name)
 		data, err := json.Marshal(cfg)
 		check(t, err)
-		check(t, os.WriteFile(path, data, 0600))
+		check(t, os.WriteFile(path, data, 0o600))
 		return path
 	}
 
@@ -343,7 +343,7 @@ func TestInvitationsDelegation(t *testing.T) {
 
 	portalGet := func(addr, token, path string) (int, http.Header, []byte) {
 		t.Helper()
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+addr+path, nil)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+addr+path, http.NoBody)
 		check(t, err)
 		req.Header.Set("Authorization", "Bearer "+token)
 		resp, err := httpsClient.Do(req)

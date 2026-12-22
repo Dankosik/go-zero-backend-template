@@ -15,12 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/examples/rpc/gen/ratesv1"
-	"example.com/backend/internal/platform/peer"
-	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/web"
-	"example.com/backend/tests/fixtures/mtls"
-
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
@@ -32,6 +26,12 @@ import (
 	"google.golang.org/grpc/metadata"
 	grpcpeer "google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/examples/rpc/gen/ratesv1"
+	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/web"
+	"example.com/backend/tests/fixtures/mtls"
 )
 
 type countedRates struct {

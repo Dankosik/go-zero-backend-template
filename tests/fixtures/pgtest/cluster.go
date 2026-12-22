@@ -59,9 +59,9 @@ func Start(t *testing.T) *Cluster {
 	}
 	probe.IssueTLS(t, c.dir, "postgres")
 	server := c.dir + "/postgres"
-	check(t, os.WriteFile(server+"/password", raw, 0644))
+	check(t, os.WriteFile(server+"/password", raw, 0o644))
 	hba := strings.Replace(probe.HostAuthentication, "127.0.0.0/8", "0.0.0.0/0", 1)
-	check(t, os.WriteFile(server+"/pg_hba.conf", []byte(hba), 0644))
+	check(t, os.WriteFile(server+"/pg_hba.conf", []byte(hba), 0o644))
 	startup := strings.Replace(probe.PostgresStartup, "127.0.0.1,127.0.0.2", "0.0.0.0", 1)
 	c.Container = run(t, "", "docker", "create", "--publish", "127.0.0.1::5432", "--user", "999:999",
 		"--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only",
@@ -100,7 +100,7 @@ func (c *Cluster) Prepare(t *testing.T, owner, roles string) {
 		login := owner + "_" + role
 		pw := probe.Password()
 		c.passwords[login] = string(pw)
-		check(t, os.WriteFile(c.dir+"/"+login, pw, 0600))
+		check(t, os.WriteFile(c.dir+"/"+login, pw, 0o600))
 		fmt.Fprintf(&grants, "ALTER ROLE %s PASSWORD '%s'; GRANT CONNECT ON DATABASE %s TO %s;\n", login, pw, owner, login)
 	}
 	probe.PSQL(t, c.Container, "postgres", grants.String())

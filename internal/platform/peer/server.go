@@ -10,9 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"example.com/backend/internal/platform/peer/rpctls"
-	"example.com/backend/internal/platform/runtime"
-
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/core/service"
@@ -20,6 +17,7 @@ import (
 	"github.com/zeromicro/go-zero/zrpc"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -28,6 +26,9 @@ import (
 	grpcpeer "google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/tap"
+
+	"example.com/backend/internal/platform/peer/rpctls"
+	"example.com/backend/internal/platform/runtime"
 )
 
 const maxHeaderBytes = 8 << 10
@@ -106,8 +107,10 @@ func newServer(c local.Server, conf service.ServiceConf, allowedPeers []string, 
 
 type accessKey struct{}
 
-type identityKey struct{}
-type operationKey struct{}
+type (
+	identityKey  struct{}
+	operationKey struct{}
+)
 
 type accessReport struct {
 	kind   string
@@ -233,6 +236,7 @@ func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}, all
 				attribute.String("rpc.method", methodName),
 			),
 		)
+		defer span.End()
 		var access atomic.Pointer[accessReport]
 		var operation operationReport
 		defer func() {
@@ -263,7 +267,10 @@ func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}, all
 				logger = logger.WithFields(logx.Field("op_outcome", opOutcome))
 				extra = append(extra, attribute.String("operation.outcome", opOutcome))
 			}
-			finishSpan(span, code, extra...)
+			span.SetAttributes(append(extra, attribute.Int("rpc.grpc.status_code", int(code)))...)
+			if code != codes.OK {
+				span.SetStatus(otelcodes.Error, code.String())
+			}
 			recordServerMetrics(ctx, svcName, methodName, code, accessReason, opOutcome, elapsed)
 			logger.Infow("rpc", logx.Field("method", info.FullMethod), logx.Field("code", code.String()))
 		}()

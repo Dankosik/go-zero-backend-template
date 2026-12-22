@@ -11,8 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/tests/fixtures/probe"
 	"github.com/jackc/pgx/v5"
+
+	"example.com/backend/tests/fixtures/probe"
 )
 
 const api = "http://127.0.0.1:8080"

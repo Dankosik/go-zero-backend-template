@@ -13,17 +13,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zeromicro/go-zero/rest"
+
 	"example.com/backend/examples/booking"
 	bookingsite "example.com/backend/examples/booking/site"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/oidc"
-
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 const (
@@ -67,7 +67,7 @@ func TestBooking(t *testing.T) {
 		return r
 	}
 	for _, serve := range []http.HandlerFunc{site.Serve, api.Serve} {
-		w := expect(t, serve, httptest.NewRequest(http.MethodDelete, reservations, nil), http.StatusMethodNotAllowed)
+		w := expect(t, serve, httptest.NewRequest(http.MethodDelete, reservations, http.NoBody), http.StatusMethodNotAllowed)
 		if w.Result().Header.Get("Cache-Control") != "no-store" {
 			t.Error("method rejection allowed caching")
 		}

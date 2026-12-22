@@ -5,15 +5,15 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
 	"example.com/backend/examples/booking/internal/svc"
 	"example.com/backend/examples/booking/internal/types"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/web"
-
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 )
 
 func employee(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (svc.Staff, bool) {

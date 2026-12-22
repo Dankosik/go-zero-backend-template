@@ -5,10 +5,10 @@ import (
 	"errors"
 	"time"
 
-	"example.com/backend/internal/platform/runtime"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/backend/internal/platform/runtime"
 )
 
 const membershipSQL = `SELECT active, can_invite, can_read_invitations

@@ -9,9 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"example.com/backend/examples/messaging/orders/internal/handler"
 	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/rest"
+
+	"example.com/backend/examples/messaging/orders/internal/handler"
 )
 
 func TestDraftRequiresBuyerScope(t *testing.T) {

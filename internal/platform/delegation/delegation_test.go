@@ -24,11 +24,6 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/delegation"
-	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/peer"
-	"example.com/backend/internal/platform/runtime"
-
 	"github.com/MicahParks/jwkset"
 	"github.com/golang-jwt/jwt/v5"
 	"google.golang.org/grpc"
@@ -36,6 +31,11 @@ import (
 	health "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/internal/platform/delegation"
+	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/runtime"
 )
 
 func TestNewServerAndExchangerValidation(t *testing.T) {
@@ -146,7 +146,7 @@ func writeTestPKI(t *testing.T, dir string, clients ...string) {
 	now := time.Now()
 	write := func(name, kind string, data []byte) {
 		t.Helper()
-		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -328,7 +328,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 
 	dir := t.TempDir()
 	writeTestPKI(t, dir, "portal.test", "other.test", "probe.test")
-	if err := os.WriteFile(filepath.Join(dir, "oidc-ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: oidcSrv.Certificate().Raw}), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "oidc-ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: oidcSrv.Certificate().Raw}), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")

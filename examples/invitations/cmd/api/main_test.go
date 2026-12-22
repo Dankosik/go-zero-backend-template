@@ -24,10 +24,10 @@ func TestCommandRejectsBadConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	badDB := strings.Replace(string(settings), "Database: invitations", "Database: other", 1)
-	if err := os.WriteFile(dir+"/wrong.yaml", []byte(badDB), 0600); err != nil {
+	if err := os.WriteFile(dir+"/wrong.yaml", []byte(badDB), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(dir+"/legacy.yaml", append(settings, "TokenFile: /config/canary\n"...), 0600); err != nil {
+	if err := os.WriteFile(dir+"/legacy.yaml", append(settings, "TokenFile: /config/canary\n"...), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {

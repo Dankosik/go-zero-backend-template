@@ -3,29 +3,45 @@ linters:
   default: none
   enable:
     - asasalint
+    - asciicheck
     - bidichk
     - bodyclose
+    - canonicalheader
+    - containedctx
+    - contextcheck
     - copyloopvar
+    - depguard
     - durationcheck
     - errcheck
+    - errchkjson
+    - errname
     - errorlint
     - exhaustive
     - exptostd
     - fatcontext
+    - forbidigo
     - gocheckcompilerdirectives
+    - gochecknoinits
     - gocritic
     - gomoddirectives
+    - goprintffuncname
     - gosec
     - govet
     - ineffassign
     - intrange
+    - iotamixing
     - loggercheck
     - makezero
+    - mirror
     - modernize
+    - musttag
+    - nilerr
     - nilnesserr
+    - nilnil
     - noctx
     - nolintlint
     - nosprintfhostport
+    - perfsprint
     - predeclared
     - protogetter
     - reassign
@@ -33,23 +49,62 @@ linters:
     - revive
     - rowserrcheck
     - sloglint
+    - spancheck
     - sqlclosecheck
     - staticcheck
     - thelper
     - tparallel
     - unconvert
+    - unparam
+    - unqueryvet
     - unused
+    - usestdlibvars
     - usetesting
     - wastedassign
   settings:
+    depguard:
+      rules:
+        main:
+          deny:
+            - pkg: io/ioutil
+              desc: "use io and os packages instead"
+            - pkg: math/rand$
+              desc: "use math/rand/v2 or crypto/rand"
     errcheck:
       check-type-assertions: true
     exhaustive:
       default-signifies-exhaustive: true
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: '^http\.(DefaultClient|DefaultTransport|Get|Post|PostForm|Head)$'
+          pkg: '^net/http$'
+          msg: "use an explicit *http.Client with bounded timeouts and verified TLS"
+        - pattern: '^log\.(Print|Printf|Println|Fatal|Fatalf|Fatalln|Panic|Panicf|Panicln|Output|SetOutput|SetFlags|SetPrefix)$'
+          pkg: '^log$'
+          msg: "use structured logx instead of standard log"
+        - pattern: '^fmt\.Print(f|ln)?$'
+          pkg: '^fmt$'
+          msg: "use structured logx instead of stdout fmt.Print*"
+        - pattern: '^logx\.(Debug|Info|Error|Slow|Stat)f$'
+          pkg: '^github\.com/zeromicro/go-zero/core/logx$'
+          msg: "use structured logx messages with logx.Field instead of format strings"
+    gocritic:
+      enabled-tags:
+        - diagnostic
+        - performance
+      enabled-checks:
+        - emptyStringTest
+        - httpNoBody
+        - octalLiteral
+      disabled-checks:
+        - equalFold # Unicode case-folding maps non-ASCII runes (e.g. U+017F 'ſ', U+212A 'K') to ASCII
+        - hugeParam
+        - rangeValCopy
+        - commentedOutCode
     gosec:
       excludes:
         - G104
-        - G304
     govet:
       enable-all: true
       disable:
@@ -65,25 +120,42 @@ linters:
         - "*.GoString"
     revive:
       rules:
-        - name: atomic
         - name: context-as-argument
           arguments:
             - allowTypesBefore: "*testing.T,*testing.B,testing.TB"
-        - name: context-keys-type
+        - name: datarace
+        - name: defer
+          arguments:
+            - - loop
+              - method-call
+              - recover
+              - immediate-recover
+              - return
         - name: duplicated-imports
+        - name: early-return
         - name: empty-block
-        - name: error-strings
-        - name: errorf
-        - name: identical-branches
+        - name: error-naming
+        - name: error-return
         - name: increment-decrement
-        - name: range-val-in-closure
-        - name: range-val-address
-        - name: redefines-builtin-id
+        - name: modifies-value-receiver
         - name: superfluous-else
         - name: time-equal
-        - name: unconditional-recursion
-        - name: unreachable-code
-        - name: waitgroup-by-value
+        - name: time-naming
+        - name: unused-receiver
+        - name: useless-break
+    rowserrcheck:
+      packages:
+        - github.com/jackc/pgx/v5
+        - github.com/jackc/pgx/v5/pgxpool
+    sloglint:
+      context: scope
+      static-msg: true
+      no-raw-keys: true
+      key-naming-case: snake
+    spancheck:
+      checks:
+        - end
+        - set-status
     staticcheck:
       checks:
         - all
@@ -110,15 +182,30 @@ linters:
         text: limit\.Return
       - linters:
           - gosec
+          - contextcheck
+          - containedctx
+          - errchkjson
+          - nilnil
         path: (_test\.go$|^tests/|/integration/)
       - linters:
           - noctx
+          - unqueryvet
+          - musttag
+          - unparam
         path: (_test\.go$|^tests/)
+      - linters:
+          - forbidigo
+        path: (_test\.go$|^tests/|^dev/)
+        text: fmt\.Print
 formatters:
   enable:
-    - gofmt
+    - gci
+    - gofumpt
   settings:
-    gofmt:
-      simplify: true
+    gci:
+      sections:
+        - standard
+        - default
+        - prefix(example.com/backend)
   exclusions:
     generated: strict

@@ -6,12 +6,12 @@ package handler
 import (
 	"net/http"
 
+	"github.com/zeromicro/go-zero/rest/httpx"
+
 	"example.com/backend/examples/standalone/internal/logic"
 	"example.com/backend/examples/standalone/internal/svc"
 	"example.com/backend/examples/standalone/internal/types"
 	"example.com/backend/internal/platform/web"
-
-	"github.com/zeromicro/go-zero/rest/httpx"
 )
 
 func DoubleHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {

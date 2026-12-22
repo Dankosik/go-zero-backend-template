@@ -6,9 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"example.com/backend/internal/platform/identity/bearer"
-
 	"google.golang.org/grpc/credentials"
+
+	"example.com/backend/internal/platform/identity/bearer"
 )
 
 type Credentials = identity.DelegatedToken

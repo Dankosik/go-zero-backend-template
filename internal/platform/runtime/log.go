@@ -69,7 +69,7 @@ func (w *safeLogWriter) Stat(v any, fields ...logx.LogField) {
 
 func sanitizeMessage(v any) string {
 	s, ok := v.(string)
-	if !ok || len(s) == 0 || len(s) > 80 {
+	if !ok || s == "" || len(s) > 80 {
 		return redactedLogMessage
 	}
 	if isSafeShutdownMessage(s) {
@@ -87,12 +87,12 @@ func sanitizeMessage(v any) string {
 func isSafeShutdownMessage(s string) bool {
 	if middle, ok := strings.CutPrefix(s, "Got signal "); ok {
 		if middle, ok = strings.CutSuffix(middle, ", shutting down..."); ok {
-			return len(middle) > 0 && safeTokenValue(middle)
+			return middle != "" && safeTokenValue(middle)
 		}
 	}
 	if middle, ok := strings.CutPrefix(s, "Still alive after "); ok {
 		if middle, ok = strings.CutSuffix(middle, ", going to force kill the process..."); ok {
-			return len(middle) > 0 && len(middle) <= 24 && safeDurationValue(middle)
+			return middle != "" && len(middle) <= 24 && safeDurationValue(middle)
 		}
 	}
 	return false
@@ -210,7 +210,7 @@ func safeTokenValue(s string) bool {
 }
 
 func safePathValue(s string, allowColon bool) bool {
-	if len(s) == 0 || len(s) > 128 {
+	if s == "" || len(s) > 128 {
 		return false
 	}
 	for i := range len(s) {

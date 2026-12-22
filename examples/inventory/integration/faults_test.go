@@ -12,14 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/zeromicro/go-zero/rest"
+
 	"example.com/backend/examples/inventory/internal/handler"
 	"example.com/backend/examples/inventory/internal/stock"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
-
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 func installCommitBarrier(t *testing.T, admin *pgx.Conn, table string, lockID int64) {

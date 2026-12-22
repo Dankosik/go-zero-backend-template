@@ -9,8 +9,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"example.com/backend/internal/platform/runtime"
-
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/baggage"
@@ -22,6 +20,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/internal/platform/runtime"
 )
 
 type captureStream struct {

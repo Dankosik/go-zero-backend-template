@@ -10,15 +10,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"example.com/backend/examples/booking"
 	"example.com/backend/examples/booking/internal/app"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/telemetry"
 	"example.com/backend/internal/platform/web"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func validConfig() app.Config {
@@ -61,7 +61,7 @@ func TestLoadConfig(t *testing.T) {
 	}
 
 	badYAML := filepath.Join(t.TempDir(), "bad.yaml")
-	if err := os.WriteFile(badYAML, []byte("UnknownKey: 1\n"), 0600); err != nil {
+	if err := os.WriteFile(badYAML, []byte("UnknownKey: 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{

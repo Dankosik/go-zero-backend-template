@@ -11,13 +11,13 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/idempotency"
-	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/tests/fixtures/pgtest"
-
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/tests/fixtures/pgtest"
 )
 
 func TestReceiptReplay(t *testing.T) {

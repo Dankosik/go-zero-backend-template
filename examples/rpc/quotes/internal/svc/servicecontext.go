@@ -3,11 +3,11 @@ package svc
 import (
 	"context"
 
+	"google.golang.org/grpc"
+
 	"example.com/backend/examples/rpc/gen/ratesv1"
 	"example.com/backend/examples/rpc/quotes/internal/config"
 	"example.com/backend/internal/platform/peer"
-
-	"google.golang.org/grpc"
 )
 
 type ServiceContext struct {

@@ -70,7 +70,7 @@ func (g *Gate) watch(ctx context.Context, pool *pgxpool.Pool) {
 
 func writeStatus(path string, s status) bool {
 	data, err := json.Marshal(s)
-	return err == nil && os.WriteFile(path+".tmp", data, 0600) == nil && os.Rename(path+".tmp", path) == nil
+	return err == nil && os.WriteFile(path+".tmp", data, 0o600) == nil && os.Rename(path+".tmp", path) == nil
 }
 
 func sampleStore(ctx context.Context, pool *pgxpool.Pool, p policy) (sample, string) {

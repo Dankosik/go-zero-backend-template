@@ -8,10 +8,10 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"example.com/backend/internal/platform/web"
-
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/zeromicro/go-zero/rest/httpx"
+
+	"example.com/backend/internal/platform/web"
 )
 
 func decodeNote[T any](s *ServiceContext, w http.ResponseWriter, r *http.Request, req *T) bool {
@@ -71,7 +71,7 @@ func (s *ServiceContext) rename(w http.ResponseWriter, r *http.Request) {
 	}
 	var op pgtype.UUID
 	if req.ID < 1 || req.Expected < 1 || req.Expected == math.MaxInt64 ||
-		len(req.Title) == 0 || len(req.Title) > 512 || !utf8.ValidString(req.Title) || strings.ContainsRune(req.Title, 0) ||
+		req.Title == "" || len(req.Title) > 512 || !utf8.ValidString(req.Title) || strings.ContainsRune(req.Title, 0) ||
 		op.Scan(req.Op) != nil || op.String() != req.Op || op.Bytes == [16]byte{} {
 		web.Problem(w, http.StatusBadRequest)
 		return

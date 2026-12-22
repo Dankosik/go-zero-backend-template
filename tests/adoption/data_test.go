@@ -16,21 +16,22 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/tests/fixtures/probe"
 	"gopkg.in/yaml.v2"
+
+	"example.com/backend/tests/fixtures/probe"
 )
 
-var (
-	probeOnce sync.Once
-	probeDir  string
-	probeBin  string
-	probeErr  error
-)
+var probeCache struct {
+	once sync.Once
+	dir  string
+	bin  string
+	err  error
+}
 
 func TestMain(m *testing.M) {
 	code := m.Run()
-	if probeDir != "" {
-		_ = os.RemoveAll(probeDir)
+	if probeCache.dir != "" {
+		_ = os.RemoveAll(probeCache.dir)
 	}
 	os.Exit(code)
 }
@@ -73,16 +74,16 @@ func compileProbe(root, arch string) (string, string, error) {
 
 func (l *lab) prepareCase(t *testing.T) {
 	t.Helper()
-	probeOnce.Do(func() {
-		probeDir, probeBin, probeErr = compileProbe(l.root, l.arch)
+	probeCache.once.Do(func() {
+		probeCache.dir, probeCache.bin, probeCache.err = compileProbe(l.root, l.arch)
 	})
-	if probeErr != nil {
-		t.Fatal(probeErr)
+	if probeCache.err != nil {
+		t.Fatal(probeCache.err)
 	}
 	dst := l.scratch + "/case"
-	if err := os.Link(probeBin, dst); err != nil {
-		write(t, dst, read(t, probeBin))
-		check(t, os.Chmod(dst, 0755))
+	if err := os.Link(probeCache.bin, dst); err != nil {
+		write(t, dst, read(t, probeCache.bin))
+		check(t, os.Chmod(dst, 0o755))
 	}
 }
 
@@ -102,11 +103,13 @@ var migrationOutcome = regexp.MustCompile("^(postgres_config|postgres_target|mig
 func (l *lab) migrate(t *testing.T, owner, expect string) {
 	t.Helper()
 	service := l.checkout + "/examples/" + owner
-	options := []string{"--workdir", "/service", "--mount", bind(l.scratch+"/migrate", "/migrate"),
+	options := []string{
+		"--workdir", "/service", "--mount", bind(l.scratch+"/migrate", "/migrate"),
 		"--mount", bind(l.scratch+"/"+owner+"_migrator", "/run/migration"),
 		"--mount", bind(service+"/migrations", "/service/migrations"),
 		"--mount", bind(service+"/verify.sql", "/service/verify.sql"),
-		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS=127.0.0.1:5432"}
+		"-e", "DATA_CA_FILE=/run/migration/ca.crt", "-e", "DATA_PASSWORD_FILE=/run/migration/password", "-e", "DATA_ADDRESS=127.0.0.1:5432",
+	}
 	if l.extension != "" {
 		for _, file := range []string{"migrations", "verify.sql"} {
 			path := "/" + l.extension + "/" + file

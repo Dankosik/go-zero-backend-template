@@ -7,9 +7,10 @@ import (
 	"testing/synctest"
 	"time"
 
-	"example.com/backend/internal/platform/runtime"
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
+
+	"example.com/backend/internal/platform/runtime"
 )
 
 func TestOperationContext(t *testing.T) {

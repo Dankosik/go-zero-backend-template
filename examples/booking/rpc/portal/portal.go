@@ -6,6 +6,13 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/zeromicro/go-zero/rest"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
 	"example.com/backend/examples/booking/internal/types"
 	"example.com/backend/examples/booking/rpc/gen/bookingv1"
 	"example.com/backend/internal/platform/delegation"
@@ -14,13 +21,6 @@ import (
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
-
-	"github.com/google/uuid"
-	"github.com/zeromicro/go-zero/rest"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 )
 
 const maxPortalBytes = 4096

@@ -83,7 +83,7 @@ func executableDigest() (string, error) {
 	if err != nil {
 		return "", ErrBundle
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(path) //nolint:gosec // G304: operator-supplied release manifest path
 	if err != nil {
 		return "", ErrBundle
 	}
@@ -100,7 +100,7 @@ func regularFile(name string) ([]byte, error) {
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, ErrBundle
 	}
-	data, err := os.ReadFile(name)
+	data, err := os.ReadFile(name) //nolint:gosec // G304: service-owned verification SQL path
 	if err != nil || len(data) == 0 {
 		return nil, ErrBundle
 	}
@@ -134,7 +134,7 @@ func (o Options) admit(profile Profile, files []Source) (string, []string, error
 		}
 		return "local", queries, nil
 	}
-	if len(check) == 0 || !commitName.MatchString(r.Revision) || !digestName.MatchString(r.Image) || !digestName.MatchString(r.Manifest) {
+	if check == "" || !commitName.MatchString(r.Revision) || !digestName.MatchString(r.Image) || !digestName.MatchString(r.Manifest) {
 		return "", nil, ErrBundle
 	}
 	data, err := regularFile(record)

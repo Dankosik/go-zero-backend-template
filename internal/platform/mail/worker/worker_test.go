@@ -7,9 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/jobs"
-	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
-	mailworker "example.com/backend/internal/platform/mail/worker"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -17,6 +14,10 @@ import (
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	"example.com/backend/internal/platform/jobs"
+	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
+	mailworker "example.com/backend/internal/platform/mail/worker"
 )
 
 type stubTransport struct {
@@ -26,7 +27,7 @@ type stubTransport struct {
 
 func (s stubTransport) DedupeScope() string              { return s.scope }
 func (s stubTransport) IdempotencyWindow() time.Duration { return s.window }
-func (s stubTransport) Prepare(mailworker.ProviderRequest) (mailworker.Outbound, error) {
+func (stubTransport) Prepare(mailworker.ProviderRequest) (mailworker.Outbound, error) {
 	return mailworker.Outbound{
 		RequestSHA256: sha256.Sum256([]byte("payload")),
 		Send: func(context.Context) (mailworker.SendResult, error) {

@@ -17,14 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/examples/invitations/internal/svc"
-	invitationsrpc "example.com/backend/examples/invitations/rpc"
-	"example.com/backend/examples/invitations/rpc/gen/invitationsv1"
-	"example.com/backend/internal/platform/delegation"
-	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/web"
-
 	"github.com/MicahParks/jwkset"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
@@ -33,6 +25,14 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/examples/invitations/internal/svc"
+	invitationsrpc "example.com/backend/examples/invitations/rpc"
+	"example.com/backend/examples/invitations/rpc/gen/invitationsv1"
+	"example.com/backend/internal/platform/delegation"
+	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/web"
 )
 
 type stubClient struct {
@@ -368,10 +368,10 @@ func writeSelfSigned(t *testing.T, certPath, keyPath string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600); err != nil {
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}), 0600); err != nil {
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -14,15 +14,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zeromicro/go-zero/rest"
+
 	"example.com/backend/examples/browser-confirm"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/oidc"
-
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 const (
@@ -41,13 +41,17 @@ func mount(t *testing.T, k *realm, db *pgxpool.Pool, key []byte) replica {
 	pool, err := pgxpool.NewWithConfig(t.Context(), db.Config())
 	check(t, err)
 	t.Cleanup(pool.Close)
-	trust, err := identity.NewTrust(identity.Config{Issuer: k.URL + "/realms/p15", Roots: k.roots, MaxAge: snapshotAge,
-		RefreshInterval: snapshotInterval, Timeout: 1800 * time.Millisecond, MaxBytes: 1 << 18})
+	trust, err := identity.NewTrust(identity.Config{
+		Issuer: k.URL + "/realms/p15", Roots: k.roots, MaxAge: snapshotAge,
+		RefreshInterval: snapshotInterval, Timeout: 1800 * time.Millisecond, MaxBytes: 1 << 18,
+	})
 	check(t, err)
 	t.Cleanup(trust.Close)
-	cfg := browser.Config{ClientID: clientA, Audience: "invitations-api", Scope: "read", ClientSecret: k.secret[clientA], Origin: k.origin,
+	cfg := browser.Config{
+		ClientID: clientA, Audience: "invitations-api", Scope: "read", ClientSecret: k.secret[clientA], Origin: k.origin,
 		ActiveKey: "current", Keys: map[string][]byte{"current": key}, IdleTTL: time.Minute, AbsoluteTTL: 5 * time.Minute,
-		AttemptTTL: time.Minute, RefreshBefore: before, RefreshTimeout: 1800 * time.Millisecond}
+		AttemptTTL: time.Minute, RefreshBefore: before, RefreshTimeout: 1800 * time.Millisecond,
+	}
 	c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 32, MaxBytes: 4096}
 	server, err := browserconfirm.New(c, cfg, trust, pool)
 	check(t, err)
@@ -57,7 +61,7 @@ func mount(t *testing.T, k *realm, db *pgxpool.Pool, key []byte) replica {
 }
 
 func (app replica) session(cookie string) int {
-	r := httptest.NewRequest("GET", "/auth/session", nil)
+	r := httptest.NewRequest(http.MethodGet, "/auth/session", http.NoBody)
 	r.AddCookie(&http.Cookie{Name: identity.SessionCookie, Value: cookie})
 	w := httptest.NewRecorder()
 	app.ServeHTTP(w, r)
@@ -68,10 +72,10 @@ func (app replica) bearer(t *testing.T, token string, want int) {
 	t.Helper()
 	auth, err := identity.Bearer(app.trust, identity.Profile{ClientID: clientA, Audience: "invitations-api"}, "read")
 	check(t, err)
-	r := httptest.NewRequest("GET", "/v1/read", nil)
+	r := httptest.NewRequest(http.MethodGet, "/v1/read", http.NoBody)
 	r.Header.Set("Authorization", "Bearer "+token)
 	w := httptest.NewRecorder()
-	auth(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })(w, r)
+	auth(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })(w, r)
 	if w.Code != want {
 		t.Fatalf("Bearer HTTP %d, want %d", w.Code, want)
 	}
@@ -104,7 +108,7 @@ func TestKeycloak(t *testing.T) {
 			_, _ = io.WriteString(w, `<form action="/auth/logout/sso" method="POST"><button id="sso">Sign out</button></form>`)
 			return
 		case "/favicon.ico":
-			w.WriteHeader(204)
+			w.WriteHeader(http.StatusNoContent)
 			return
 		case "/auth/callback":
 			if _, err := r.Cookie("__Host-authorization"); err != nil {
@@ -260,7 +264,7 @@ func TestKeycloak(t *testing.T) {
 		t.Fatal("new login reused revoked sid")
 	}
 	form := url.Values{"logout_token": {*notification.Load()}}
-	r := httptest.NewRequest("POST", "/auth/backchannel-logout", bytes.NewBufferString(form.Encode()))
+	r := httptest.NewRequest(http.MethodPost, "/auth/backchannel-logout", bytes.NewBufferString(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
 	replicas[0].ServeHTTP(w, r)

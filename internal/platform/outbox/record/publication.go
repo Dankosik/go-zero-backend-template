@@ -11,11 +11,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"example.com/backend/internal/platform/runtime/correlation"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 
 	"example.com/backend/internal/platform/event"
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 const (
@@ -85,8 +85,9 @@ func producerHeaders(h map[string][]string, id string) bool {
 }
 
 func (pub PublishEventV1) Binding() [32]byte {
-	pub.ApprovedTraceparent = ""
-	data, _ := json.Marshal(pub)
+	canonical := pub
+	canonical.ApprovedTraceparent = ""
+	data, _ := json.Marshal(canonical) //nolint:errchkjson // PublishEventV1 contains only JSON-serializable fields
 	return sha256.Sum256(data)
 }
 

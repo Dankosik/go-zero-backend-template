@@ -20,14 +20,14 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/peer/rpctls"
-	"example.com/backend/internal/platform/runtime"
-
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	health "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/internal/platform/peer/rpctls"
+	"example.com/backend/internal/platform/runtime"
 )
 
 func certificates(t *testing.T, now time.Time) string {
@@ -35,7 +35,7 @@ func certificates(t *testing.T, now time.Time) string {
 	dir := t.TempDir()
 	write := func(name, kind string, data []byte) {
 		t.Helper()
-		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -206,7 +206,7 @@ func writeMultiPeerCerts(t *testing.T) string {
 	now := time.Now()
 	write := func(name, kind string, data []byte) {
 		t.Helper()
-		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}

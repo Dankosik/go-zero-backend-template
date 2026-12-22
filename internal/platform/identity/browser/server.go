@@ -12,14 +12,14 @@ import (
 	"strings"
 	"time"
 
-	"example.com/backend/internal/platform/identity/bearer"
-
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/oauth2"
+
+	"example.com/backend/internal/platform/identity/bearer"
 )
 
 var ErrForbidden = errors.New("account or scope denied")

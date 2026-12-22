@@ -27,6 +27,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, "publication repair unconfirmed, check authorization and decision history")
 		os.Exit(1)
 	}
-	fmt.Printf("publication review recorded first=%d last=%d accepted_sequence=%d\n",
+	fmt.Printf("publication review recorded first=%d last=%d accepted_sequence=%d\n", //nolint:forbidigo // CLI command result on stdout
 		evidence.First, evidence.Last, evidence.Accepted)
 }

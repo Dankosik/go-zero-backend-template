@@ -71,7 +71,7 @@ func serveWith[C any](ctx context.Context, owner, file string,
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tel.Shutdown(500 * time.Millisecond) }()
+	defer func() { _ = tel.Shutdown(500 * time.Millisecond) }() //nolint:contextcheck // detached telemetry flush during shutdown
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	pool, err := postgres.NewWorkerPool(startup, owner, pg(&c))
 	cancel()

@@ -5,10 +5,11 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/runtime/correlation"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 func TestAttemptCorrelation(t *testing.T) {

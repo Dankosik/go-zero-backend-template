@@ -10,13 +10,13 @@ import (
 	"net/http"
 	"time"
 
-	"example.com/backend/internal/platform/idempotency"
-	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
-
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
 )
 
 const (
@@ -133,7 +133,7 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 	if err == nil {
 		resp, replayErr := replayCancel(work, conn, req, saved)
 		conn.Release()
-		if replayErr = s.classifyAndObserveCancel(work, "replay", lookupStart, replayErr); replayErr != nil {
+		if replayErr := s.classifyAndObserveCancel(work, "replay", lookupStart, replayErr); replayErr != nil {
 			return CancelResponse{}, "", replayErr
 		}
 		return resp, idempotency.OutcomeReplayed, nil

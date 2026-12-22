@@ -7,13 +7,13 @@ import (
 	"slices"
 	"time"
 
-	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/web"
-
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/web"
 )
 
 const (

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -47,8 +48,8 @@ func read(t *testing.T, name string) []byte {
 
 func write(t *testing.T, name string, b []byte) {
 	t.Helper()
-	check(t, os.MkdirAll(filepath.Dir(name), 0755))
-	check(t, os.WriteFile(name, b, 0644))
+	check(t, os.MkdirAll(filepath.Dir(name), 0o755))
+	check(t, os.WriteFile(name, b, 0o644))
 }
 
 func isolatedEnv(extra ...string) []string {
@@ -194,7 +195,7 @@ func expectExit(t *testing.T, id string, code int) string {
 	defer cancel()
 	status, out, err := waitOutput(ctx, id)
 	check(t, err)
-	if status != fmt.Sprint(code) {
+	if status != strconv.Itoa(code) {
 		info := "unspecified"
 		if token := strings.TrimSpace(string(out)); migrationOutcome.MatchString(token) {
 			info = token
@@ -213,8 +214,10 @@ func (l *lab) startPostgres(t *testing.T, owner string) {
 	t.Helper()
 	write(t, l.scratch+"/postgres/pg_hba.conf", []byte(probe.HostAuthentication))
 	l.network = l.start(t, "65532:65532", "sleep", nil, pgImage, "infinity")
-	l.pg = l.start(t, "999:999", "bash", []string{"--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777", "--tmpfs", "/var/run/postgresql:rw,noexec,nosuid,uid=999,gid=999,mode=0700",
-		"--mount", bind(l.scratch+"/postgres", "/server"), "-e", "POSTGRES_PASSWORD_FILE=/server/password"}, pgImage,
+	l.pg = l.start(t, "999:999", "bash", []string{
+		"--tmpfs", "/tmp:rw,noexec,nosuid,mode=1777", "--tmpfs", "/var/run/postgresql:rw,noexec,nosuid,uid=999,gid=999,mode=0700",
+		"--mount", bind(l.scratch+"/postgres", "/server"), "-e", "POSTGRES_PASSWORD_FILE=/server/password",
+	}, pgImage,
 		"-euc", probe.PostgresStartup)
 	probe.WaitPostgres(t, l.pg)
 	sql := string(read(t, l.checkout+"/deploy/postgres.sql"))

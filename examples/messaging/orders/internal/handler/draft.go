@@ -5,14 +5,14 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/google/uuid"
+	"github.com/zeromicro/go-zero/rest"
+
 	"example.com/backend/examples/messaging/orders/internal/logic"
 	"example.com/backend/examples/messaging/orders/internal/repository"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
-
-	"github.com/google/uuid"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 type input struct {
@@ -75,7 +75,7 @@ func Register(server *rest.Server, drafts *logic.Drafts, limit int64, authorize 
 				},
 			}
 			result, err := drafts.Create(r.Context(), req)
-			var mismatch *repository.Mismatch
+			var mismatch *repository.MismatchError
 			switch {
 			case err == nil:
 				web.JSON(w, http.StatusCreated, result, "")

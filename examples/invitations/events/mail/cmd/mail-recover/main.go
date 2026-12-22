@@ -5,6 +5,8 @@ import (
 	"crypto/x509"
 	"time"
 
+	"google.golang.org/grpc"
+
 	"example.com/backend/examples/invitations/events/mail/source"
 	invmailv1 "example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
 	"example.com/backend/internal/platform/endpoint"
@@ -12,7 +14,6 @@ import (
 	"example.com/backend/internal/platform/mail/recover/resendcmd"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/peer/rpctls"
-	"google.golang.org/grpc"
 )
 
 type config struct {

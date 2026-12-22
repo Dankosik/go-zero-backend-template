@@ -6,6 +6,10 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/zeromicro/go-zero/rest"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/examples/invitations/rpc/gen/invitationsv1"
@@ -15,10 +19,6 @@ import (
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
-
-	"github.com/zeromicro/go-zero/rest"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/metadata"
 )
 
 const maxPortalBytes = 4096

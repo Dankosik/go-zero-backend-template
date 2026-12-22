@@ -67,8 +67,11 @@ func checkAuditValues(t *testing.T, db *pgx.Conn) {
 		INSERT INTO app.audit_entry (logical_consumer,event_id,draft_id,product_id,quantity,amount_minor,currency,offer_revision)
 		SELECT logical_consumer,event_id,gen_random_uuid(),gen_random_uuid(),$1,$2,$3,$4 FROM receipt`
 	for _, values := range [][]any{
-		{0, 1, "USD", 1}, {int64(2147483648), 1, "USD", 1}, {1, -1, "USD", 1},
-		{1, 1, "EUR", 1}, {1, 1, "USD", 0},
+		{0, 1, "USD", 1},
+		{int64(2147483648), 1, "USD", 1},
+		{1, -1, "USD", 1},
+		{1, 1, "EUR", 1},
+		{1, 1, "USD", 0},
 	} {
 		if _, err := db.Exec(t.Context(), add, values...); state(err) != "23514" {
 			t.Errorf("invalid audit values %v returned SQLSTATE %q", values, state(err))

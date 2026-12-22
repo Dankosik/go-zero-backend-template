@@ -1,4 +1,5 @@
 """Exercise generation against an edited operation in a disposable module."""
+
 import shutil
 import subprocess
 import sys

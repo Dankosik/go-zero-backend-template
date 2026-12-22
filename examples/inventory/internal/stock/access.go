@@ -40,7 +40,7 @@ func (s Store) CheckStartup(ctx context.Context) error {
 	if err == nil && !compatible {
 		err = postgres.ErrTarget
 	}
-	if err = s.classifyAndObserve(ctx, "schema", start, err); err != nil {
+	if err := s.classifyAndObserve(ctx, "schema", start, err); err != nil {
 		return err
 	}
 	return s.checkAccess(ctx)

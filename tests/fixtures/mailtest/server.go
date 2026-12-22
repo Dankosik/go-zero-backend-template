@@ -84,13 +84,13 @@ func Start(t *testing.T) *Server {
 	keyPath := filepath.Join(dir, "mail_api_key")
 	opKeyPath := filepath.Join(dir, "mail_operator_api_key")
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.srv.Certificate().Raw})
-	if err := os.WriteFile(caPath, caPEM, 0600); err != nil {
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(keyPath, []byte(key+"\n"), 0600); err != nil {
+	if err := os.WriteFile(keyPath, []byte(key+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(opKeyPath, []byte(opKey+"\n"), 0600); err != nil {
+	if err := os.WriteFile(opKeyPath, []byte(opKey+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	s.URL = s.srv.URL
@@ -136,7 +136,7 @@ func (s *Server) RotateAPIKey(t *testing.T) string {
 	t.Helper()
 	newKey := string(probe.Password())
 	path := filepath.Join(t.TempDir(), "mail_api_key_rotated")
-	if err := os.WriteFile(path, []byte(newKey+"\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(newKey+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	s.mu.Lock()

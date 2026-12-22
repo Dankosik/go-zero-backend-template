@@ -34,8 +34,10 @@ func check(target []string) error {
 	dec := json.NewDecoder(bytes.NewReader(out))
 	for {
 		var pkg struct {
-			ImportPath, ForTest string
-			Imports, Deps       []string
+			ImportPath string   `json:"ImportPath"`
+			ForTest    string   `json:"ForTest"`
+			Imports    []string `json:"Imports"`
+			Deps       []string `json:"Deps"`
 		}
 		if err := dec.Decode(&pkg); err == io.EOF {
 			return nil
@@ -56,6 +58,10 @@ func check(target []string) error {
 			if ok && forbidden(from, to) {
 				return fmt.Errorf("%s imports %s", pkg.ImportPath, path)
 			}
+		}
+		if pkg.ForTest == "" && strings.Contains(from, "/cmd/") && !strings.Contains(from, "/integration/") &&
+			!strings.HasSuffix(from, "/cmd/migrate") && !isServingCommand(from) && !isBackgroundCommand(from) {
+			return fmt.Errorf("unclassified command %s", name)
 		}
 		if pkg.ForTest == "" && strings.Contains(from, "/cmd/") && !strings.HasSuffix(from, "/cmd/migrate") {
 			for _, dep := range pkg.Deps {
@@ -110,6 +116,27 @@ func isServingCommand(from string) bool {
 	default:
 		return false
 	}
+}
+
+func isBackgroundCommand(from string) bool {
+	if from == "examples/messaging/audit/cmd/audit" {
+		return true
+	}
+	for _, suffix := range []string{
+		"/cmd/worker",
+		"/cmd/subscriber",
+		"-worker",
+		"-jobs",
+		"-recover",
+		"-redrive",
+		"-reconcile",
+		"-repair",
+	} {
+		if strings.HasSuffix(from, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func forbidden(from, to string) bool {

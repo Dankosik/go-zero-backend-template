@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	mailsource "example.com/backend/examples/invitations/events/mail/source"
 	invmailv1 "example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
 	"example.com/backend/internal/platform/jobs"
@@ -14,8 +16,6 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/telemetry"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const maxSourceResponseBytes = 64 << 10
@@ -72,7 +72,7 @@ func Run(ctx context.Context, pool *pgxpool.Pool, transport mailworker.Transport
 	cancel()
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil
+			return nil //nolint:nilerr // clean exit when parent context cancels startup
 		}
 		return err
 	}

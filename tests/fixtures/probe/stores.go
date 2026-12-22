@@ -43,23 +43,27 @@ func IssueTLS(t *testing.T, root string, servers ...string) []byte {
 	}
 	write := func(t *testing.T, path string, b []byte) {
 		t.Helper()
-		check(t, os.MkdirAll(filepath.Dir(path), 0755))
-		check(t, os.WriteFile(path+".next", b, 0644))
+		check(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		check(t, os.WriteFile(path+".next", b, 0o644))
 		check(t, os.Rename(path+".next", path))
 	}
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	check(t, err)
 	now := time.Now()
-	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Disposable smoke authority"}, IsCA: true, BasicConstraintsValid: true,
-		KeyUsage: x509.KeyUsageCertSign, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour)}
+	ca := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Disposable smoke authority"}, IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
+	}
 	der, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
 	check(t, err)
 	crt := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	for i, server := range servers {
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		check(t, err)
-		cert := &x509.Certificate{SerialNumber: big.NewInt(2 + int64(i)), Subject: pkix.Name{CommonName: server}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
-			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, NotBefore: ca.NotBefore, NotAfter: ca.NotAfter}
+		cert := &x509.Certificate{
+			SerialNumber: big.NewInt(2 + int64(i)), Subject: pkix.Name{CommonName: server}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, NotBefore: ca.NotBefore, NotAfter: ca.NotAfter,
+		}
 		if server == "postgres" {
 			cert.DNSNames = []string{"postgres.test"}
 		}

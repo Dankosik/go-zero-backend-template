@@ -17,6 +17,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/zeromicro/go-zero/rest"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"example.com/backend/examples/messaging/orders/integration/buyer"
 	"example.com/backend/examples/messaging/orders/internal/handler"
 	"example.com/backend/examples/messaging/orders/internal/repository"
@@ -25,13 +32,6 @@ import (
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/pgtest"
-
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/zeromicro/go-zero/rest"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 const (
@@ -315,7 +315,7 @@ func TestOrdersReplay(t *testing.T) {
 	dir := t.TempDir()
 	target, catalog := startCatalog(t, dir)
 	access := dir + "/grant"
-	check(t, os.WriteFile(access, []byte("allow"), 0600))
+	check(t, os.WriteFile(access, []byte("allow"), 0o600))
 	service, a := mount(t, cluster, target, access)
 	_, b := mount(t, cluster, target, access)
 	for _, keys := range [][]string{nil, {key, key}, {key + ", " + key}, {strings.Trim(key, `"`)}} {
@@ -415,11 +415,11 @@ func TestOrdersReplay(t *testing.T) {
 	if unread.Len() != len(body) {
 		t.Fatal("unauthenticated body was read")
 	}
-	check(t, os.WriteFile(access, []byte("deny"), 0600))
+	check(t, os.WriteFile(access, []byte("deny"), 0o600))
 	problem(t, post(ctx, b, "bad input", key), 403, "forbidden")
 	problem(t, post(ctx, b, body, key), 403, "forbidden")
 	problem(t, post(ctx, b, changed, key), 403, "forbidden")
-	check(t, os.WriteFile(access, []byte("allow"), 0600))
+	check(t, os.WriteFile(access, []byte("allow"), 0o600))
 	problem(t, post(ctx, b, changed, key), 422, "idempotency_payload_mismatch")
 	if replay := post(ctx, b, body, key); replay.Code != 201 || !bytes.Equal(original.Body.Bytes(), replay.Body.Bytes()) {
 		t.Fatal("expiry changed the historical reply")

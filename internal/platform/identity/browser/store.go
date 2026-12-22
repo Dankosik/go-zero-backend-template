@@ -200,7 +200,7 @@ func (s *Server) revoke(ctx context.Context, cookie, priorBinding string) (strin
 	}
 	pair, err := s.open(row, sealed)
 	if err != nil || pending || pair.Refresh == "" {
-		return "", true, nil
+		return "", true, nil //nolint:nilerr // unreadable or pending vault state triggers re-authentication
 	}
 	return pair.Refresh, false, nil
 }

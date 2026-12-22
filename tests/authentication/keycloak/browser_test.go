@@ -51,8 +51,10 @@ func open(t *testing.T, k *realm, account string) chrome {
 }
 
 func (k *realm) other(t *testing.T, run chrome, signedIn bool) *pair {
-	cfg := oauth2.Config{ClientID: clientB, ClientSecret: k.secret[clientB], RedirectURL: k.origin + "/other", Scopes: []string{"openid", "read"},
-		Endpoint: oauth2.Endpoint{AuthURL: k.URL + oidcPath + "/auth", TokenURL: k.URL + oidcPath + "/token", AuthStyle: oauth2.AuthStyleInHeader}}
+	cfg := oauth2.Config{
+		ClientID: clientB, ClientSecret: k.secret[clientB], RedirectURL: k.origin + "/other", Scopes: []string{"openid", "read"},
+		Endpoint: oauth2.Endpoint{AuthURL: k.URL + oidcPath + "/auth", TokenURL: k.URL + oidcPath + "/token", AuthStyle: oauth2.AuthStyleInHeader},
+	}
 	state, verifier := rand.Text(), oauth2.GenerateVerifier()
 	address := cfg.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier), oauth2.SetAuthURLParam("prompt", "none"))
 	result := run("0", "other", address)
@@ -73,7 +75,7 @@ func (k *realm) other(t *testing.T, run chrome, signedIn bool) *pair {
 
 func (k *realm) refresh(t *testing.T, client string, token *pair, valid bool) *pair {
 	data := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {token.Refresh}}
-	req, err := http.NewRequestWithContext(t.Context(), "POST", k.URL+oidcPath+"/token", strings.NewReader(data.Encode()))
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, k.URL+oidcPath+"/token", strings.NewReader(data.Encode()))
 	check(t, err)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.SetBasicAuth(client, k.secret[client])
@@ -83,10 +85,10 @@ func (k *realm) refresh(t *testing.T, client string, token *pair, valid bool) *p
 	var p pair
 	check(t, json.NewDecoder(res.Body).Decode(&p))
 	if valid {
-		if res.StatusCode != 200 || p.Access == "" || p.Refresh == "" || p.Refresh == token.Refresh {
+		if res.StatusCode != http.StatusOK || p.Access == "" || p.Refresh == "" || p.Refresh == token.Refresh {
 			t.Fatalf("expected refresh rotation, HTTP %d", res.StatusCode)
 		}
-	} else if res.StatusCode != 400 || p.Error != "invalid_grant" {
+	} else if res.StatusCode != http.StatusBadRequest || p.Error != "invalid_grant" {
 		t.Fatalf("expected invalid_grant, HTTP %d", res.StatusCode)
 	}
 	return &p

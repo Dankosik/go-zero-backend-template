@@ -6,14 +6,14 @@ import (
 	"slices"
 	"strings"
 
-	"example.com/backend/internal/platform/endpoint"
-	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/peer"
-
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/internal/platform/endpoint"
+	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/peer"
 )
 
 type Grant uint8

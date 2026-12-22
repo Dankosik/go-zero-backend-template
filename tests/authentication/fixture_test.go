@@ -12,15 +12,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zeromicro/go-zero/rest"
+
 	"example.com/backend/examples/browser-confirm"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/pgtest"
-
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 const (
@@ -153,7 +153,7 @@ func get(path string, cookies ...*http.Cookie) *http.Request {
 	if strings.HasPrefix(path, "/") {
 		path = origin + path
 	}
-	r := httptest.NewRequest("GET", path, nil)
+	r := httptest.NewRequest(http.MethodGet, path, http.NoBody)
 	r.RequestURI = r.URL.RequestURI()
 	for _, c := range cookies {
 		r.AddCookie(c)
@@ -162,7 +162,7 @@ func get(path string, cookies ...*http.Cookie) *http.Request {
 }
 
 func post(path string, cookie *http.Cookie, csrf, body string) *http.Request {
-	r := httptest.NewRequest("POST", origin+path, strings.NewReader(body))
+	r := httptest.NewRequest(http.MethodPost, origin+path, strings.NewReader(body))
 	r.RequestURI = r.URL.RequestURI()
 	r.Header.Set("Origin", origin)
 	r.Header.Set("Sec-Fetch-Site", "same-origin")
@@ -173,7 +173,7 @@ func post(path string, cookie *http.Cookie, csrf, body string) *http.Request {
 		r.Header.Set("Content-Type", "application/json")
 	}
 	if csrf != "" {
-		r.Header.Set("X-CSRF-Token", csrf)
+		r.Header.Set("X-Csrf-Token", csrf)
 	}
 	return r
 }

@@ -10,10 +10,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"example.com/backend/internal/platform/endpoint"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/backend/internal/platform/endpoint"
 )
 
 type Config struct {

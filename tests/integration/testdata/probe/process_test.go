@@ -19,10 +19,11 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/tests/fixtures/probe"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/redis/go-redis/v9"
+
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 func TestMarkers(t *testing.T) {
@@ -62,7 +63,7 @@ CREATE TRIGGER mark BEFORE INSERT ON app.edit FOR EACH ROW EXECUTE FUNCTION app.
 			t.Fatal("cannot hold body decoding")
 		}
 		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-		if err != nil || resp.StatusCode != 100 || strings.Contains(fmt.Sprint(resp.Header), probe.Marker) {
+		if err != nil || resp.StatusCode != http.StatusContinue || strings.Contains(fmt.Sprint(resp.Header), probe.Marker) {
 			t.Fatal("overload control did not reach decoding")
 		}
 		resp.Body.Close()

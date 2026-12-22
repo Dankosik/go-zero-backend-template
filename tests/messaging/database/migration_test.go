@@ -63,8 +63,8 @@ func read(t *testing.T, path string) []byte {
 
 func write(t *testing.T, path, body string) {
 	t.Helper()
-	check(t, os.MkdirAll(filepath.Dir(path), 0755))
-	check(t, os.WriteFile(path, []byte(body), 0644))
+	check(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	check(t, os.WriteFile(path, []byte(body), 0o644))
 }
 
 func hash(data []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(data)) }

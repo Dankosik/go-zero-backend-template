@@ -15,10 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/web"
-	"example.com/backend/tests/fixtures/mtls"
-
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
@@ -26,6 +22,10 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+
+	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/web"
+	"example.com/backend/tests/fixtures/mtls"
 )
 
 func protectedSettings(t *testing.T) (local.Server, web.TLS) {
@@ -77,7 +77,7 @@ func TestProtectedRoutes(t *testing.T) {
 		if r.Context().Value(actorKey{}) != "approved" {
 			t.Error("verified identity did not reach the handler")
 		}
-		w.WriteHeader(204)
+		w.WriteHeader(http.StatusNoContent)
 	}
 	s.Routes.AddRoute(rest.Route{Method: "GET", Path: "/read", Handler: handle})
 	s.Routes.AddRoutes([]rest.Route{{Method: "POST", Path: "/new/:id", Handler: handle}, {Method: "POST", Path: "/livez", Handler: handle}})
@@ -128,7 +128,7 @@ func TestProtectedRoutes(t *testing.T) {
 		t.Error("business requests performed a separate readiness check")
 	}
 	w = httptest.NewRecorder()
-	routes.Serve(w, httptest.NewRequest("GET", "/readyz", nil))
+	routes.Serve(w, httptest.NewRequest(http.MethodGet, "/readyz", http.NoBody))
 	if w.Code != 503 || probes != startupProbes+1 {
 		t.Error("readiness did not check current trust")
 	}
@@ -256,7 +256,7 @@ func TestProtectedRoutingFailures(t *testing.T) {
 		if checks != before {
 			t.Error("saturated requests or liveness reached the verifier")
 		}
-		w.WriteHeader(204)
+		w.WriteHeader(http.StatusNoContent)
 	}})
 	routes, err = rest.NewServerless(s.Routes)
 	if err != nil {

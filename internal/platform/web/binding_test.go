@@ -10,9 +10,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"example.com/backend/internal/platform/web"
 	"github.com/zeromicro/go-zero/rest"
 	"github.com/zeromicro/go-zero/rest/httpx"
+
+	"example.com/backend/internal/platform/web"
 )
 
 type lookup struct {

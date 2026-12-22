@@ -43,8 +43,10 @@ func attributes(header map[string][]string) (map[string]string, string, error) {
 		}
 		h[key] = value
 	}
-	for _, key := range []string{"ce-specversion", "ce-id", "ce-source", "ce-type", "ce-subject", "ce-time",
-		"ce-dataschema", "ce-datacontenttype", "nats-msg-id"} {
+	for _, key := range []string{
+		"ce-specversion", "ce-id", "ce-source", "ce-type", "ce-subject", "ce-time",
+		"ce-dataschema", "ce-datacontenttype", "nats-msg-id",
+	} {
 		if h[key] == "" {
 			return nil, "", ErrInvalid
 		}
@@ -152,7 +154,7 @@ func UnmarshalHeader(raw []byte) (map[string][]string, error) {
 		return nil, ErrInvalid
 	}
 	if wire == nil {
-		return nil, nil
+		return nil, nil //nolint:nilnil // JSON null decodes to nil header map
 	}
 	header := make(map[string][]string, len(wire))
 	for key, bytes := range wire {

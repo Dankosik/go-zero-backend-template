@@ -7,9 +7,9 @@ import (
 	"os"
 	"testing"
 
-	"example.com/backend/tests/fixtures/pgtest"
-
 	"github.com/jackc/pgx/v5"
+
+	"example.com/backend/tests/fixtures/pgtest"
 )
 
 func TestInvitationHistory(t *testing.T) {
@@ -20,14 +20,18 @@ func TestInvitationHistory(t *testing.T) {
 	for _, tc := range []struct {
 		name, seed, intact, failure string
 	}{
-		{"release",
+		{
+			"release",
 			"INSERT INTO app.invitation VALUES (gen_random_uuid(),'team','author',gen_random_uuid(),'alex@example.test')",
 			"SELECT email='alex@example.test' AND to_regclass('app.invitations') IS NULL FROM app.invitation",
-			"migration_failed"},
-		{"authorization",
+			"migration_failed",
+		},
+		{
+			"authorization",
 			"INSERT INTO app.invitations (team_id,id,created_by,email) VALUES (gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),'alex@example.test')",
 			"SELECT email='alex@example.test' AND to_regclass('app.invitation') IS NULL FROM app.invitations",
-			"migration_history"},
+			"migration_history",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cluster := pgtest.Start(t)
@@ -39,7 +43,7 @@ func TestInvitationHistory(t *testing.T) {
 				const name = "/00001_invitation.sql"
 				data, err := os.ReadFile("../migrations" + name)
 				check(t, err)
-				check(t, os.WriteFile(old+name, data, 0600))
+				check(t, os.WriteFile(old+name, data, 0o600))
 				count = 1
 			}
 			migrateInvitations(t, cluster, old, "", count)

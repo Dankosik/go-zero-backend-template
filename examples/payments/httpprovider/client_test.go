@@ -22,10 +22,10 @@ func testTLSFiles(t *testing.T, srv *httptest.Server, apiKey string) (string, st
 	caPath := filepath.Join(dir, "ca.crt")
 	keyPath := filepath.Join(dir, "api.key")
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
-	if err := os.WriteFile(caPath, caPEM, 0600); err != nil {
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(keyPath, []byte(apiKey+"\n"), 0600); err != nil {
+	if err := os.WriteFile(keyPath, []byte(apiKey+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return caPath, keyPath

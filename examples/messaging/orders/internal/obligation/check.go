@@ -5,11 +5,11 @@ import (
 	"context"
 	"errors"
 
-	"example.com/backend/examples/messaging/internal/drafted"
-	"example.com/backend/internal/platform/outbox/record"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/backend/examples/messaging/internal/drafted"
+	"example.com/backend/internal/platform/outbox/record"
 )
 
 var ErrInvalid = errors.New("publication binding invalid")

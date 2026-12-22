@@ -108,8 +108,10 @@ func recoverPrevious(t *testing.T, c *pgtest.Cluster) {
 	check(t, err)
 	var id string
 	check(t, pool.QueryRow(ctx, "SELECT quarantine_id::text FROM app.inbox_quarantine").Scan(&id))
-	approval := redrive.Approval{ID: uuid.NewString(), CaseID: id, Consumer: logical,
-		Actor: "operator", Action: "redrive", Reason: "restore predecessor", Budget: 1}
+	approval := redrive.Approval{
+		ID: uuid.NewString(), CaseID: id, Consumer: logical,
+		Actor: "operator", Action: "redrive", Reason: "restore predecessor", Budget: 1,
+	}
 	_, err = redrive.Run(ctx, pool, approval, redrive.Handler{Apply: s.Apply, Match: s.Match})
 	check(t, err)
 	ok, err := s.Repair(ctx, logical)

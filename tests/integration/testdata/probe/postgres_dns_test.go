@@ -35,8 +35,10 @@ func TestDNSLogin(t *testing.T) {
 		}
 		return err
 	}
-	cfg := postgres.Config{Address: "postgres.test:5432", Database: "notes", User: role, MaxConns: 1,
-		CAFile: "/run/login/ca.crt", PasswordFile: "/run/login/password"}
+	cfg := postgres.Config{
+		Address: "postgres.test:5432", Database: "notes", User: role, MaxConns: 1,
+		CAFile: "/run/login/ca.crt", PasswordFile: "/run/login/password",
+	}
 	if err := connect(cfg); err != nil {
 		t.Fatalf("%s login failed: %T (%s)", role, err, sqlState(err))
 	}

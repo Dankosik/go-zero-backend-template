@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/tests/fixtures/broker"
-	"example.com/backend/tests/fixtures/probe"
-
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go/jetstream"
+
+	"example.com/backend/tests/fixtures/broker"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 func TestOrdersShutdown(t *testing.T) {

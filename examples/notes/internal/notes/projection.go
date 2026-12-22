@@ -2,9 +2,11 @@ package notes
 
 import "github.com/jackc/pgx/v5"
 
-const projection = "title, revision"
-const projectionTypes = `pg_typeof((NULL::app.note).title) = 'text'::regtype
+const (
+	projection      = "title, revision"
+	projectionTypes = `pg_typeof((NULL::app.note).title) = 'text'::regtype
 	AND pg_typeof((NULL::app.note).revision) = 'bigint'::regtype`
+)
 
 type Note struct {
 	Title    string `json:"title"`

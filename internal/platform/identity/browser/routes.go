@@ -10,11 +10,11 @@ import (
 	"net/http"
 	"path"
 
-	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/web"
-
 	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/rest"
+
+	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/web"
 )
 
 const (
@@ -117,7 +117,7 @@ func (s *Server) sessionView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.MarshalWrite(w, struct {
+	_ = json.MarshalWrite(w, struct { //nolint:errchkjson // HTTP response write failure is tracked by response.Write
 		ID   uuid.UUID `json:"accountId"`
 		CSRF string    `json:"csrfToken"`
 	}{id, token})
@@ -138,7 +138,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, touch bool) (
 		}
 		digest = csrfDigest(cookie)
 		hashed = true
-		if subtle.ConstantTimeCompare([]byte(one(r.Header.Values("X-CSRF-Token"))), digest[:]) != 1 {
+		if subtle.ConstantTimeCompare([]byte(one(r.Header.Values("X-Csrf-Token"))), digest[:]) != 1 {
 			reject(w, r, "csrf", http.StatusForbidden)
 			return uuid.Nil, "", false
 		}

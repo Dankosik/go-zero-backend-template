@@ -7,17 +7,18 @@ import (
 	"strings"
 	"time"
 
-	payenqueue "example.com/backend/examples/payments/enqueue"
-	"example.com/backend/examples/payments/provider"
-	payworker "example.com/backend/examples/payments/worker"
-	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
-	"example.com/backend/internal/platform/postgres"
 	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river/rivertype"
+
+	payenqueue "example.com/backend/examples/payments/enqueue"
+	"example.com/backend/examples/payments/provider"
+	payworker "example.com/backend/examples/payments/worker"
+	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
+	"example.com/backend/internal/platform/postgres"
 )
 
 const defaultDispatchSettleWait = 15 * time.Second
@@ -838,23 +839,25 @@ func loadDecisions(ctx context.Context, tx pgx.Tx, paymentID string) (priorSumma
 	if err != nil {
 		return priorSummary{}, err
 	}
-	var s priorSummary
-	var r DecisionRecord
-	_, err = pgx.ForEachRow(rows, []any{
-		&r.DecisionID, &r.Action, &r.Actor, &r.Reason, &r.DependentOutcome,
-		&r.EvidenceRef, &r.RiskAcknowledged, &r.PriorStatus, &r.PriorJobState,
-		&r.PriorDispatchCount, &r.PriorInquiryCount, &r.PriorJobAttempt,
-		&r.ProviderName, &r.ProviderChargeID, &r.DeclineCode,
-		&r.VerificationMode, &r.DecidedAt,
-	}, func() error {
-		s.records = append(s.records, r)
-		if r.Action == ActionRequeueInquiry || r.Action == ActionRetryPreDispatch {
-			s.operatorRequeues++
-		}
-		return nil
+	records, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (DecisionRecord, error) {
+		var r DecisionRecord
+		err := row.Scan(
+			&r.DecisionID, &r.Action, &r.Actor, &r.Reason, &r.DependentOutcome,
+			&r.EvidenceRef, &r.RiskAcknowledged, &r.PriorStatus, &r.PriorJobState,
+			&r.PriorDispatchCount, &r.PriorInquiryCount, &r.PriorJobAttempt,
+			&r.ProviderName, &r.ProviderChargeID, &r.DeclineCode,
+			&r.VerificationMode, &r.DecidedAt,
+		)
+		return r, err
 	})
 	if err != nil {
 		return priorSummary{}, err
+	}
+	s := priorSummary{records: records}
+	for _, r := range records {
+		if r.Action == ActionRequeueInquiry || r.Action == ActionRetryPreDispatch {
+			s.operatorRequeues++
+		}
 	}
 	return s, nil
 }

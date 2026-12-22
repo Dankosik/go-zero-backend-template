@@ -1,13 +1,15 @@
 package enqueue
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"testing"
 
-	"example.com/backend/internal/platform/runtime"
 	"github.com/riverqueue/river/rivertype"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+
+	"example.com/backend/internal/platform/runtime"
 )
 
 func TestTraceMetadataInjectsAndPreservesExistingFields(t *testing.T) {
@@ -70,7 +72,7 @@ func TestTraceMetadataInjectsAndPreservesExistingFields(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if string(params.Metadata) != string(untouched) {
+		if !bytes.Equal(params.Metadata, untouched) {
 			t.Fatalf("metadata %s changed to %s", untouched, params.Metadata)
 		}
 	}

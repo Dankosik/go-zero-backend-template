@@ -10,6 +10,7 @@ lint:
     - STANDARD
     - UNARY_RPC
   disallow_comment_ignores: true
+# Retained as the adopting product's compatibility baseline (ADR 004); the template itself has no compatibility requirement.
 breaking:
   use:
     - FILE

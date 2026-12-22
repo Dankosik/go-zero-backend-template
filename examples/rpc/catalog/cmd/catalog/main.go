@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"os"
 
+	"google.golang.org/grpc"
+
 	"example.com/backend/examples/rpc/catalog"
 	"example.com/backend/examples/rpc/gen/catalogv1"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/runtime"
-
-	"google.golang.org/grpc"
 )
 
 func main() {

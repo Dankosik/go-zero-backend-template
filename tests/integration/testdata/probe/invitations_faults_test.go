@@ -17,9 +17,10 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/tests/fixtures/probe"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"example.com/backend/tests/fixtures/probe"
 )
 
 func (c *invitationsClient) submit(t *testing.T, ctx context.Context, key string) <-chan reply {

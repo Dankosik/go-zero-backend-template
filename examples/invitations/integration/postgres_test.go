@@ -12,11 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/examples/invitations/internal/handler"
-	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/internal/platform/idempotency"
-	"example.com/backend/internal/platform/postgres"
-
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -24,6 +19,11 @@ import (
 	"go.opentelemetry.io/otel"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+
+	"example.com/backend/examples/invitations/internal/handler"
+	"example.com/backend/examples/invitations/internal/svc"
+	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/postgres"
 )
 
 type invitationTrace struct {

@@ -13,8 +13,6 @@ import (
 	"slices"
 	"time"
 
-	"example.com/backend/internal/platform/runtime"
-
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/core/syncx"
@@ -26,6 +24,8 @@ import (
 	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+
+	"example.com/backend/internal/platform/runtime"
 )
 
 type sanitizedTraceRouter struct {
@@ -407,10 +407,10 @@ func (s *Server) observe(next http.HandlerFunc) http.HandlerFunc {
 		start := time.Now()
 		w.Header().Del("Tracestate")
 		rw := &response{ResponseWriter: w, noStore: s.noStore, unreadBody: r.ProtoMajor == 1 && r.ContentLength != 0}
-		defer func() {
+		defer func(ctx context.Context) {
 			panicked := recover() != nil
 			abort := panicked && rw.status != 0
-			interrupted := r.Context().Err()
+			interrupted := ctx.Err()
 			if rw.status == 0 {
 				if panicked || interrupted != nil {
 					clear(w.Header())
@@ -420,7 +420,7 @@ func (s *Server) observe(next http.HandlerFunc) http.HandlerFunc {
 				}
 			}
 			elapsed := time.Since(start)
-			logger := logx.WithContext(r.Context()).WithDuration(elapsed)
+			logger := logx.WithContext(ctx).WithDuration(elapsed)
 			if interrupted != nil && rw.status != http.StatusRequestTimeout {
 				logger = logger.WithFields(logx.Field("context", interrupted.Error()))
 			}
@@ -439,7 +439,7 @@ func (s *Server) observe(next http.HandlerFunc) http.HandlerFunc {
 				)
 			}
 			if rw.opRef != "" {
-				if local.OperationRef(r.Context()) == "" {
+				if local.OperationRef(ctx) == "" {
 					logger = logger.WithFields(logx.Field("op_ref", rw.opRef))
 				}
 				spanAttrs = append(spanAttrs, attribute.String("operation.ref", rw.opRef))
@@ -452,7 +452,7 @@ func (s *Server) observe(next http.HandlerFunc) http.HandlerFunc {
 				logger = logger.WithFields(logx.Field("degraded", rw.degraded))
 				spanAttrs = append(spanAttrs, attribute.String("http.response.degraded", rw.degraded))
 			}
-			span := trace.SpanFromContext(r.Context())
+			span := trace.SpanFromContext(ctx)
 			span.SetAttributes(spanAttrs...)
 			if rw.status >= http.StatusInternalServerError {
 				desc := rw.code
@@ -461,13 +461,13 @@ func (s *Server) observe(next http.HandlerFunc) http.HandlerFunc {
 				}
 				span.SetStatus(otelcodes.Error, desc)
 			}
-			info, _ := r.Context().Value(routeInfoKey{}).(routeInfo)
-			recordHTTPMetrics(r.Context(), info, rw, elapsed)
+			info, _ := ctx.Value(routeInfoKey{}).(routeInfo)
+			recordHTTPMetrics(ctx, info, rw, elapsed)
 			logger.Infow("http request", logx.Field("status", rw.status), logx.Field("panic", panicked), logx.Field("write_failed", rw.writeFailed))
 			if abort {
 				panic(http.ErrAbortHandler)
 			}
-		}()
+		}(r.Context())
 		next(rw, r)
 	}
 }

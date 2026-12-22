@@ -126,7 +126,7 @@ func TestWorkerRecovery(t *testing.T) {
 		}
 		raw, err := yaml.Marshal(config)
 		checkWorker(t, err)
-		checkWorker(t, os.WriteFile(bin+"/"+name+".yaml", raw, 0600))
+		checkWorker(t, os.WriteFile(bin+"/"+name+".yaml", raw, 0o600))
 	}
 	command := func(ctx context.Context, name string, env ...string) *exec.Cmd {
 		dir := bin

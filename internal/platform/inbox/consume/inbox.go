@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 
-	"example.com/backend/internal/platform/event"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/zeromicro/go-zero/core/logx"
+
+	"example.com/backend/internal/platform/event"
 )
 
 var (
@@ -17,12 +17,12 @@ var (
 )
 
 type Delivery struct {
-	LogicalConsumer string
-	Stream          string
-	Generation      string
-	Sequence        uint64
-	Message         event.Message
-	Final           bool
+	LogicalConsumer string        `json:"LogicalConsumer"`
+	Stream          string        `json:"Stream"`
+	Generation      string        `json:"Generation"`
+	Sequence        uint64        `json:"Sequence"`
+	Message         event.Message `json:"Message"`
+	Final           bool          `json:"Final"`
 }
 
 type Apply func(context.Context, pgx.Tx, Delivery) error

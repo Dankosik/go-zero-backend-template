@@ -7,16 +7,17 @@ import (
 	"testing"
 	"time"
 
-	payenqueue "example.com/backend/examples/payments/enqueue"
-	"example.com/backend/examples/payments/provider"
-	payworker "example.com/backend/examples/payments/worker"
-	"example.com/backend/internal/platform/jobs"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	payenqueue "example.com/backend/examples/payments/enqueue"
+	"example.com/backend/examples/payments/provider"
+	payworker "example.com/backend/examples/payments/worker"
+	"example.com/backend/internal/platform/jobs"
 )
 
 type stubProvider struct {
@@ -25,7 +26,7 @@ type stubProvider struct {
 
 func (s stubProvider) Capabilities() provider.Capabilities { return s.caps }
 
-func (s stubProvider) PrepareCharge(provider.ChargeRequest) (provider.OutboundCharge, error) {
+func (stubProvider) PrepareCharge(provider.ChargeRequest) (provider.OutboundCharge, error) {
 	return provider.OutboundCharge{
 		RequestSHA256: sha256.Sum256([]byte("charge")),
 		Send: func(context.Context) (provider.ChargeResult, error) {
@@ -34,7 +35,7 @@ func (s stubProvider) PrepareCharge(provider.ChargeRequest) (provider.OutboundCh
 	}, nil
 }
 
-func (s stubProvider) Inquire(context.Context, string, string) (provider.InquiryResult, error) {
+func (stubProvider) Inquire(context.Context, string, string) (provider.InquiryResult, error) {
 	return provider.InquiryResult{}, nil
 }
 

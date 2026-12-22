@@ -15,14 +15,14 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/identity/bearer"
-
 	"github.com/MicahParks/jwkset"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	"example.com/backend/internal/platform/identity/bearer"
 )
 
 type exchangeProvider struct {
@@ -117,7 +117,7 @@ func (p *exchangeProvider) signExchanged(t *testing.T, overrides map[string]any)
 	return p.key.sign(t, "at+jwt", claims)
 }
 
-func (p *exchangeProvider) authenticatedContext(t *testing.T, trust *identity.Trust, raw string) context.Context {
+func (*exchangeProvider) authenticatedContext(t *testing.T, trust *identity.Trust, raw string) context.Context {
 	t.Helper()
 	mw, err := identity.Bearer(trust, identity.Profile{ClientID: "frontend-web", Audience: "portal-api"}, "invitations.get")
 	if err != nil {

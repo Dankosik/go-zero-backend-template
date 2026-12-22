@@ -4,13 +4,14 @@ import (
 	"context"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	payenqueue "example.com/backend/examples/payments/enqueue"
 	"example.com/backend/examples/payments/httpprovider"
 	payworker "example.com/backend/examples/payments/worker"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/telemetry"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Config struct {

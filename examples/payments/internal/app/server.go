@@ -9,14 +9,15 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/zeromicro/go-zero/rest"
+
 	"example.com/backend/examples/payments/internal/svc"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/telemetry"
 	"example.com/backend/internal/platform/web"
-	"github.com/google/uuid"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 type Config struct {
@@ -143,12 +144,12 @@ func Run(startup context.Context, c Config) error {
 	}
 	pool, err := postgres.NewPool(startup, "payments", c.Postgres)
 	if err != nil {
-		_ = tel.Shutdown(500 * time.Millisecond)
+		_ = tel.Shutdown(500 * time.Millisecond) //nolint:contextcheck // detached telemetry flush during shutdown
 		return err
 	}
 	stopMetrics := postgres.ObservePool(pool, "app")
 	var server *web.Server
-	defer func() {
+	defer func() { //nolint:contextcheck // detached telemetry flush during shutdown
 		stopMetrics()
 		pool.Close()
 		_ = tel.Shutdown(500 * time.Millisecond)

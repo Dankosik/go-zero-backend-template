@@ -10,10 +10,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/zeromicro/go-zero/core/logx"
+
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/recovery"
-
-	"github.com/zeromicro/go-zero/core/logx"
 )
 
 type config struct {

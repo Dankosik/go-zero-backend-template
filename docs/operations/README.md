@@ -42,8 +42,8 @@ Protected routing errors follow the same admission and authentication rules. An 
 
 **Size HTTPS shutdown from the signal.** All values below are milliseconds. Let `T = TimeoutMillis` and `H = min(T, 1000)`. The fixed wrap-up overlaps active requests. A connection accepted just before listener closure can still need a TLS handshake and header read. Use the longer of the following bounds.
 
-- An admitted operation and its response need `T + 500`.
-- Wrap-up, handshake and headers need `1000 + 2 × H`.
+* An admitted operation and its response need `T + 500`.
+* Wrap-up, handshake and headers need `1000 + 2 × H`.
 
 [ValidateHTTPS](../../internal/platform/web/serve.go) requires that longer bound plus 550 for shutdown polling including jitter and 1000 for cleanup. The minimum is 4550 at T = 1000 and 7050 at T = 5000. Update older HTTPS settings before replacing the process. The common server check still requires `ShutdownWaitMillis >= TimeoutMillis + 2000`. A peer cap starts at 25 and reserves at least 50 for the caller. Local anonymous commands keep their four-second budget. Infrastructure adds withdrawal time and a safety margin for scheduling and actual cleanup. Recheck both during rollouts.
 

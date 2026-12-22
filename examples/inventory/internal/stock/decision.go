@@ -5,11 +5,11 @@ import (
 	"errors"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
-
-	"github.com/jackc/pgx/v5"
 )
 
 func (s Store) Confirm(parent context.Context, actor Actor, req DecisionRequest) (Decision, error) {

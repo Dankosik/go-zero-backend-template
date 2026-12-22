@@ -23,7 +23,7 @@ func TestLoadOneConfiguration(t *testing.T) {
 			Window *uint32 `yaml:"WindowSeconds"`
 		}
 		path := t.TempDir() + "/config"
-		if err := os.WriteFile(path, []byte(tc.input), 0600); err != nil {
+		if err := os.WriteFile(path, []byte(tc.input), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		err := Load(path, &c)

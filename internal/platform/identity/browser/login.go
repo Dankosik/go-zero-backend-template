@@ -7,10 +7,10 @@ import (
 	"net/url"
 	"strings"
 
+	"golang.org/x/oauth2"
+
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/web"
-
-	"golang.org/x/oauth2"
 )
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {

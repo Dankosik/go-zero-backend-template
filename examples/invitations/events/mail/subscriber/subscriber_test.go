@@ -5,12 +5,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
+
 	"example.com/backend/examples/invitations/events/contract"
 	v1 "example.com/backend/examples/invitations/events/internal/gen/events/invitations/v1"
 	"example.com/backend/internal/platform/event"
-
-	"github.com/google/uuid"
-	"google.golang.org/protobuf/proto"
 )
 
 func TestDecodeInvitationCreated(t *testing.T) {

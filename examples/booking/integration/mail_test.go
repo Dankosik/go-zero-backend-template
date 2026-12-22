@@ -14,6 +14,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/zeromicro/go-zero/rest"
+	"google.golang.org/grpc/codes"
+	health "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
 	"example.com/backend/examples/booking"
 	"example.com/backend/examples/booking/jobs/producer"
 	"example.com/backend/examples/booking/jobs/worker"
@@ -32,13 +40,6 @@ import (
 	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/pgtest"
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/zeromicro/go-zero/rest"
-	"google.golang.org/grpc/codes"
-	health "google.golang.org/grpc/health/grpc_health_v1"
-	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 )
 
 func TestBookingBaseMigration(t *testing.T) {

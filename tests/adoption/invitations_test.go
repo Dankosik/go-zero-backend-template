@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -65,7 +66,7 @@ func (i *invitations) issuer(t *testing.T) {
 	provider := identitytest.New(t, "team-web", "team-api", "invitations.get invitations.create")
 	i.provider = provider
 	keys := httptest.NewRecorder()
-	provider.ServeHTTP(keys, httptest.NewRequest("GET", provider.Issuer+"/protocol/openid-connect/certs", nil))
+	provider.ServeHTTP(keys, httptest.NewRequest(http.MethodGet, provider.Issuer+"/protocol/openid-connect/certs", http.NoBody))
 	if keys.Code != 200 {
 		t.Fatal("test issuer did not publish its keys")
 	}
@@ -73,8 +74,10 @@ func (i *invitations) issuer(t *testing.T) {
 	write(t, i.scratch+"/issuer/keys", keys.Body.Bytes())
 	token := provider.SignAccess(t, map[string]any{"iss": invitationIssuer, "exp": time.Now().Add(time.Hour).Unix()})
 	write(t, i.scratch+"/probe/token", []byte(token))
-	id := i.start(t, "65532:65532", "/case", []string{"--mount", bind(i.scratch+"/case", "/case"),
-		"--mount", bind(i.scratch+"/issuer", "/issuer")}, i.runtime, "-test.v", "-test.timeout=15m", "-test.run=^TestInvitationIssuer$")
+	id := i.start(t, "65532:65532", "/case", []string{
+		"--mount", bind(i.scratch+"/case", "/case"),
+		"--mount", bind(i.scratch+"/issuer", "/issuer"),
+	}, i.runtime, "-test.v", "-test.timeout=15m", "-test.run=^TestInvitationIssuer$")
 	waitLog(t, id, "issuer ready")
 }
 
@@ -105,8 +108,10 @@ func (i *invitations) output(t *testing.T, id string) string {
 	if regexp.MustCompile(`\b(\d+\.){3}\d+\b`).Match(logs) {
 		t.Fatal("raw address in application output")
 	}
-	markers := []string{probe.Marker, "@example.test", "/config/", "postgres.test", "PRIVATE KEY",
-		"30000000-0000-4000-8000-0000000000", string(read(t, i.scratch+"/probe/token"))}
+	markers := []string{
+		probe.Marker, "@example.test", "/config/", "postgres.test", "PRIVATE KEY",
+		"30000000-0000-4000-8000-0000000000", string(read(t, i.scratch+"/probe/token")),
+	}
 	if token2, err := os.ReadFile(i.scratch + "/probe/token2"); err == nil && len(token2) > 0 {
 		markers = append(markers, string(token2))
 	}

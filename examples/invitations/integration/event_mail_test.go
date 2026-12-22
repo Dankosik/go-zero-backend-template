@@ -17,6 +17,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/nats-io/nats.go"
+	js "github.com/nats-io/nats.go/jetstream"
+	"google.golang.org/grpc/codes"
+	health "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
 	"example.com/backend/examples/invitations/events/contract"
 	mailsub "example.com/backend/examples/invitations/events/mail/subscriber"
 	mailwkr "example.com/backend/examples/invitations/events/mail/worker"
@@ -44,15 +53,6 @@ import (
 	"example.com/backend/tests/fixtures/mtls"
 	identitytest "example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/pgtest"
-
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/nats-io/nats.go"
-	js "github.com/nats-io/nats.go/jetstream"
-	"google.golang.org/grpc/codes"
-	health "google.golang.org/grpc/health/grpc_health_v1"
-	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 )
 
 func TestInvitationEventMailDelivery(t *testing.T) {
@@ -183,7 +183,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	raw, err := json.Marshal(cfg)
 	check(t, err)
 	configPath := filepath.Join(certDir, "mail-source.yaml")
-	check(t, os.WriteFile(configPath, raw, 0600))
+	check(t, os.WriteFile(configPath, raw, 0o600))
 	startMailRPC := func() *childProc {
 		t.Helper()
 		p := &childProc{cmd: exec.Command(sourceBin, "-f", configPath)}
@@ -728,16 +728,18 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	approvalFile := filepath.Join(certDir, "decision.json")
 	decision, err := json.Marshal(approval)
 	check(t, err)
-	check(t, os.WriteFile(approvalFile, decision, 0600))
+	check(t, os.WriteFile(approvalFile, decision, 0o600))
 	recoveryFile := filepath.Join(certDir, "mail-recovery.json")
 	settings, err := json.Marshal(map[string]any{
 		"Postgres": cluster.Config("mail_worker"), "ApprovalFile": approvalFile, "Operator": approval.Actor,
 		"Source": map[string]any{"Target": rpcAddr, "ServerName": "invitations-mail.test", "TimeoutMillis": 1500},
-		"WorkloadTLS": peer.TLS{CAFile: filepath.Join(certDir, "ca.pem"),
-			CertFile: filepath.Join(certDir, "mail-worker.test.pem"), KeyFile: filepath.Join(certDir, "mail-worker.test.key")},
+		"WorkloadTLS": peer.TLS{
+			CAFile:   filepath.Join(certDir, "ca.pem"),
+			CertFile: filepath.Join(certDir, "mail-worker.test.pem"), KeyFile: filepath.Join(certDir, "mail-worker.test.key"),
+		},
 	})
 	check(t, err)
-	check(t, os.WriteFile(recoveryFile, settings, 0600))
+	check(t, os.WriteFile(recoveryFile, settings, 0o600))
 	retry := func() ([]byte, error) {
 		return exec.CommandContext(ctx, recoverBin, "-f", recoveryFile).Output()
 	}

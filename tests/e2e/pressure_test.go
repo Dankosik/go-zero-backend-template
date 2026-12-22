@@ -4,6 +4,7 @@ package e2e_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"os"
@@ -101,7 +102,7 @@ func TestMessagingPressure(t *testing.T) {
 		check(t, admin.QueryRow(ctx, `SELECT sum(size)::bigint, pg_size_bytes(current_setting('wal_segment_size')) FROM pg_ls_waldir()`).Scan(&wal, &segment))
 		data, err := json.Marshal(map[string]any{"ObservedAt": sampled, "FreeBytes": free, "WALBytes": wal})
 		check(t, err)
-		check(t, os.WriteFile(probe+".tmp", data, 0600))
+		check(t, os.WriteFile(probe+".tmp", data, 0o600))
 		check(t, os.Rename(probe+".tmp", probe))
 	}
 	refresh()
@@ -189,7 +190,7 @@ func TestMessagingPressure(t *testing.T) {
 		}
 		after, err := os.ReadFile(l.calls)
 		check(t, err)
-		if string(after) != string(calls) {
+		if !bytes.Equal(after, calls) {
 			t.Fatal("pressure invoked Catalog")
 		}
 		t.Logf("%s: 8 exact replays, 8 useful neighbor replies, %d refusals in %s", phase, refusals, time.Since(began))

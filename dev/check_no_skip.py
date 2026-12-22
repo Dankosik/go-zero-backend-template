@@ -1,4 +1,5 @@
 """Verify Go test events, including subtests, shards and the roots of each full suite."""
+
 import json
 import re
 import subprocess
@@ -96,7 +97,9 @@ else:
     if "./..." in args:
         required_packages.update({"tests/contract", "internal/platform/postgres", "examples/invitations/internal/svc"})
         if "-tags=integration" in args or "integration" in args:
-            required_packages.update({"tests/adoption", "tests/authentication", "tests/e2e", "tests/integration/jetstream"})
+            required_packages.update(
+                {"tests/adoption", "tests/authentication", "tests/e2e", "tests/integration/jetstream"}
+            )
     if "-tags=keycloak" in args or "keycloak" in args:
         required_packages.add("tests/authentication/keycloak")
 

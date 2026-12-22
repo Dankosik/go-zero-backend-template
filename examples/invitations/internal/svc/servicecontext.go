@@ -5,10 +5,10 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/zeromicro/go-zero/rest"
+
 	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/idempotency"
-
-	"github.com/zeromicro/go-zero/rest"
 )
 
 type Action string

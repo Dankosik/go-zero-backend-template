@@ -40,7 +40,7 @@ type Trust struct {
 	transport *http.Transport
 	client    http.Client
 	parser    *jwt.Parser
-	ctx       context.Context
+	ctx       context.Context //nolint:containedctx // Trust lifecycle context canceled on Close
 	cancel    context.CancelFunc
 
 	mu          sync.Mutex
@@ -118,7 +118,7 @@ func (closedTransport) RoundTrip(*http.Request) (*http.Response, error) {
 }
 
 type readOnlyTransport struct {
-	ctx  context.Context
+	ctx  context.Context //nolint:containedctx // Trust lifecycle context checked during RoundTrip
 	base *http.Transport
 }
 

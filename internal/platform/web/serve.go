@@ -9,11 +9,11 @@ import (
 	"net/http"
 	"time"
 
-	"example.com/backend/internal/platform/runtime"
-
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/rest"
+
+	"example.com/backend/internal/platform/runtime"
 )
 
 var (
@@ -111,7 +111,7 @@ func (s *Server) Serve(startup context.Context) error {
 func serveBound(startup context.Context, server *http.Server, listener net.Listener) error {
 	stopped := make(chan error, 1)
 	proc.AddShutdownListener(func() {
-		stopped <- server.Shutdown(context.Background())
+		stopped <- server.Shutdown(context.WithoutCancel(startup))
 	})
 	if err := startup.Err(); err != nil {
 		return errors.Join(err, listener.Close())
@@ -128,5 +128,5 @@ func serveBound(startup context.Context, server *http.Server, listener net.Liste
 	if errors.Is(err, http.ErrServerClosed) {
 		return <-stopped
 	}
-	return errors.Join(ErrServe, server.Shutdown(context.Background()))
+	return errors.Join(ErrServe, server.Shutdown(context.WithoutCancel(startup)))
 }

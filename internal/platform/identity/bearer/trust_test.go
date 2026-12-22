@@ -69,7 +69,7 @@ func newKeySource(t *testing.T) *keySource {
 	s.handle(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.requests.Add(1)
-		if r.Method != "GET" || r.URL.RequestURI() != "/realms/test/protocol/openid-connect/certs" {
+		if r.Method != http.MethodGet || r.URL.RequestURI() != "/realms/test/protocol/openid-connect/certs" {
 			t.Errorf("unexpected JWKS request %s %s", r.Method, r.URL.RequestURI())
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -131,10 +131,12 @@ func (s *keySource) claims(typ string) jwt.MapClaims {
 
 func TestTrustRejectsIncompleteSettings(t *testing.T) {
 	s := newKeySource(t)
-	for _, issuer := range []string{"", "http://host/realms/test", "https://host", "https://host/realms/", "https://host/realms/test/",
+	for _, issuer := range []string{
+		"", "http://host/realms/test", "https://host", "https://host/realms/", "https://host/realms/test/",
 		"https://host:99999/realms/test", "https://host/realms/../test", "https://host/realms/test?override",
 		"https://host/realms/test#fragment", "https://user@host/realms/test", "https://host/realms/test%2Fadmin",
-		"https://*/realms/test", "https://host/realms/*"} {
+		"https://*/realms/test", "https://host/realms/*",
+	} {
 		cfg := s.cfg
 		cfg.Issuer = issuer
 		if trust, err := identity.NewTrust(cfg); err == nil {

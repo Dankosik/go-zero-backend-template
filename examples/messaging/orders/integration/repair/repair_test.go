@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"example.com/backend/examples/messaging/orders/internal/repaircmd"
 	"os"
 	"os/exec"
 	"testing"
@@ -22,6 +21,7 @@ import (
 	"github.com/riverqueue/river/rivertype"
 
 	"example.com/backend/examples/messaging/orders/integration"
+	"example.com/backend/examples/messaging/orders/internal/repaircmd"
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/jobs/enqueue"
@@ -121,8 +121,10 @@ func TestExhaustedPublicationRepair(t *testing.T) {
 		t.Helper()
 		key := uuid.NewString()
 		check(t, rehearsal.Save(ctx, app, key))
-		a := repaircmd.Approval{ID: uuid.NewString(), State: "discarded", Attempt: 1, Actor: "dispatch",
-			Action: "inspect", Reason: "final claim interrupted"}
+		a := repaircmd.Approval{
+			ID: uuid.NewString(), State: "discarded", Attempt: 1, Actor: "dispatch",
+			Action: "inspect", Reason: "final claim interrupted",
+		}
 		check(t, db.QueryRow(ctx, `SELECT publication_job_id, event_id::text FROM app.draft_request
 			WHERE idempotency_key=$1`, key).Scan(&a.JobID, &a.EventID))
 		_, err := db.Exec(ctx, "UPDATE app.river_job SET max_attempts=1 WHERE id=$1", a.JobID)
@@ -168,7 +170,7 @@ func TestExhaustedPublicationRepair(t *testing.T) {
 	cfg := repaircmd.Config{Postgres: workerCfg, JetStream: s.Config(broker.Recovery), Operator: "dispatch", ApprovalFile: dir + "/approval.json"}
 	raw, err := json.Marshal(cfg)
 	check(t, err)
-	check(t, os.WriteFile(dir+"/config.json", raw, 0600))
+	check(t, os.WriteFile(dir+"/config.json", raw, 0o600))
 	build := exec.CommandContext(ctx, "go", "build", "-o", dir+"/repair", "../../cmd/orders-repair")
 	build.Stderr = os.Stderr
 	check(t, build.Run())
@@ -176,7 +178,7 @@ func TestExhaustedPublicationRepair(t *testing.T) {
 		t.Helper()
 		data, err := json.Marshal(a)
 		check(t, err)
-		check(t, os.WriteFile(cfg.ApprovalFile, data, 0600))
+		check(t, os.WriteFile(cfg.ApprovalFile, data, 0o600))
 		cmd := exec.CommandContext(ctx, dir+"/repair", "-f", dir+"/config.json")
 		out, err := cmd.CombinedOutput()
 		failed := expected == ""

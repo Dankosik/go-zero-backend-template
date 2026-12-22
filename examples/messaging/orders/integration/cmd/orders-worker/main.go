@@ -6,15 +6,15 @@ import (
 	"context"
 	"os"
 
+	"github.com/nats-io/nats.go"
+	js "github.com/nats-io/nats.go/jetstream"
+
 	"example.com/backend/examples/messaging/orders/internal/jobregistry"
 	"example.com/backend/examples/messaging/orders/internal/obligation"
 	"example.com/backend/examples/messaging/orders/internal/relayworker"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/outbox/relay"
-
-	"github.com/nats-io/nats.go"
-	js "github.com/nats-io/nats.go/jetstream"
 )
 
 func main() {
@@ -41,7 +41,7 @@ func main() {
 
 func barrier(ctx context.Context, name string) error {
 	if path := os.Getenv(name); path != "" {
-		if err := os.WriteFile(path, []byte("reached\n"), 0600); err != nil {
+		if err := os.WriteFile(path, []byte("reached\n"), 0o600); err != nil {
 			return err
 		}
 		<-ctx.Done()

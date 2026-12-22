@@ -4,18 +4,18 @@ import (
 	"context"
 	"errors"
 
-	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
-	"example.com/backend/internal/platform/peer"
-	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
-
 	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/zrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	health "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/examples/invitations/internal/svc"
+	"example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
+	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
 )
 
 type Config struct {

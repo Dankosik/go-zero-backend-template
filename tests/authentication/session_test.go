@@ -392,6 +392,9 @@ func testPruneSkipsLockedRowsAndDeletesInBatches(t *testing.T) {
 		plan.WriteByte('\n')
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(plan.String(), "identity_attempts_expiry") {
 		t.Fatalf("PruneAttempts query did not use identity_attempts_expiry index:\n%s", plan.String())
 	}

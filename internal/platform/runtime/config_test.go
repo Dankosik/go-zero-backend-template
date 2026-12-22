@@ -53,7 +53,7 @@ Display:
 		{"self", strings.Replace(valid, "8081", "8080", 1), false},
 		{"address", strings.Replace(valid, "127.0.0.1", "0.0.0.0", 1), false},
 	} {
-		if err := os.WriteFile(file, []byte(tc.input), 0600); err != nil {
+		if err := os.WriteFile(file, []byte(tc.input), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		var c ownerConfig
@@ -80,7 +80,7 @@ func TestLoadNestedSettings(t *testing.T) {
 		{"Host: example.org, wrong: 0", false},
 	} {
 		data := "Group:\n  Targets:\n    - {" + tc.entry + "}\n"
-		if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+		if err := os.WriteFile(file, []byte(data), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		var c struct{ Group struct{ Targets []target } }
@@ -94,7 +94,7 @@ func TestLoadNestedSettings(t *testing.T) {
 func TestLoadRequiresYAML(t *testing.T) {
 	for _, input := range []string{"null\n", "~\n"} {
 		file := filepath.Join(t.TempDir(), "service.yaml")
-		if err := os.WriteFile(file, []byte(input), 0600); err != nil {
+		if err := os.WriteFile(file, []byte(input), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := ReadYAML(file, &struct{}{}); err == nil {
@@ -107,7 +107,7 @@ func TestLoadRequiresYAML(t *testing.T) {
 		if ext == ".toml" {
 			data = "Limit = 10"
 		}
-		if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+		if err := os.WriteFile(file, []byte(data), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		var c struct{ Limit int }
@@ -133,7 +133,7 @@ MaxBytes: 4096
 		strings.Replace(valid, "7000", "9223372036854775808", 1),
 		valid,
 	} {
-		if err := os.WriteFile(file, []byte(input), 0600); err != nil {
+		if err := os.WriteFile(file, []byte(input), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		var c struct{ Server }

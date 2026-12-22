@@ -7,12 +7,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zeromicro/go-zero/rest"
+
 	"example.com/backend/examples/browser-confirm/internal/handler"
 	"example.com/backend/examples/browser-confirm/internal/svc"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
-
-	"github.com/zeromicro/go-zero/rest"
 )
 
 func TestConfirmFailsClosedWithoutSessionMiddleware(t *testing.T) {
@@ -30,7 +30,7 @@ func TestConfirmFailsClosedWithoutSessionMiddleware(t *testing.T) {
 	body := strings.NewReader(payload)
 	r := httptest.NewRequest(http.MethodPost, "/v1/confirm", body)
 	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("X-Account-ID", "217485ff-fde7-47a5-b473-b9a91a1eb971")
+	r.Header.Set("X-Account-Id", "217485ff-fde7-47a5-b473-b9a91a1eb971")
 	w := httptest.NewRecorder()
 	router.Serve(w, r)
 	var problem struct {

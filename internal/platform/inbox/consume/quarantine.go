@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 
-	"example.com/backend/internal/platform/event"
-
 	"github.com/jackc/pgx/v5"
+
+	"example.com/backend/internal/platform/event"
 )
 
 var ErrQuarantineMismatch = errors.New("inconsistent delivery at quarantine coordinates")

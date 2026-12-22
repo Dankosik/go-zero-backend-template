@@ -10,8 +10,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
@@ -19,6 +17,9 @@ import (
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
 )
 
 func TestLateAdmissionWaitsForRiverStopWithinDrain(t *testing.T) {
@@ -53,42 +54,42 @@ func TestLateAdmissionWaitsForRiverStopWithinDrain(t *testing.T) {
 	})
 }
 
-type testReason string
+type testReasonError string
 
-func (r testReason) Error() string     { return string(r) }
-func (r testReason) JobReason() string { return string(r) }
+func (r testReasonError) Error() string     { return string(r) }
+func (r testReasonError) JobReason() string { return string(r) }
 
-type mismatchedReason struct {
+type mismatchedReasonError struct {
 	msg, code string
 }
 
-func (r mismatchedReason) Error() string     { return r.msg }
-func (r mismatchedReason) JobReason() string { return r.code }
+func (r mismatchedReasonError) Error() string     { return r.msg }
+func (r mismatchedReasonError) JobReason() string { return r.code }
 
-type sliceReason struct {
+type sliceReasonError struct {
 	code string
 	tags []string
 }
 
-func (r sliceReason) Error() string     { return r.code }
-func (r sliceReason) JobReason() string { return r.code }
+func (r sliceReasonError) Error() string     { return r.code }
+func (r sliceReasonError) JobReason() string { return r.code }
 
-type wrappingReason struct {
+type wrappingReasonError struct {
 	code string
 	err  error
 }
 
-func (r wrappingReason) Error() string     { return r.code }
-func (r wrappingReason) JobReason() string { return r.code }
-func (r wrappingReason) Unwrap() error     { return r.err }
+func (r wrappingReasonError) Error() string     { return r.code }
+func (r wrappingReasonError) JobReason() string { return r.code }
+func (r wrappingReasonError) Unwrap() error     { return r.err }
 
 func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 	log := logtest.NewCollector(t)
 	local.InstallSafeLogger()
 	cause := errors.New("stop")
 	private := errors.New("private")
-	customReason := testReason("payment_unconfirmed")
-	nonComparableReason := sliceReason{code: "payment_processing", tags: []string{"private"}}
+	customReason := testReasonError("payment_unconfirmed")
+	nonComparableReason := sliceReasonError{code: "payment_processing", tags: []string{"private"}}
 	for _, tc := range []struct {
 		returned, want error
 		outcome        string
@@ -120,15 +121,15 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 		{river.JobCancel(fmt.Errorf("private: %w", customReason)), river.JobCancel(safeTokenError("payment_unconfirmed")), "cancelled"},
 		{errors.Join(customReason, private), errFailed, "failed"},
 		{nonComparableReason, safeTokenError("payment_processing"), "failed"},
-		{wrappingReason{code: "payment_unconfirmed", err: river.JobCancel(private)}, river.JobCancel(errFailed), "cancelled"},
-		{wrappingReason{code: "payment_unconfirmed", err: river.JobSnooze(time.Hour)}, errFailed, "failed"},
-		{wrappingReason{code: "payment_unconfirmed", err: private}, errFailed, "failed"},
-		{testReason(""), errFailed, "failed"},
-		{testReason("has space private"), errFailed, "failed"},
-		{testReason("UPPER_private"), errFailed, "failed"},
-		{testReason("secret@example.test"), errFailed, "failed"},
-		{testReason(strings.Repeat("a", 65)), errFailed, "failed"},
-		{mismatchedReason{msg: "private leak", code: "payment_conflict"}, errFailed, "failed"},
+		{wrappingReasonError{code: "payment_unconfirmed", err: river.JobCancel(private)}, river.JobCancel(errFailed), "cancelled"},
+		{wrappingReasonError{code: "payment_unconfirmed", err: river.JobSnooze(time.Hour)}, errFailed, "failed"},
+		{wrappingReasonError{code: "payment_unconfirmed", err: private}, errFailed, "failed"},
+		{testReasonError(""), errFailed, "failed"},
+		{testReasonError("has space private"), errFailed, "failed"},
+		{testReasonError("UPPER_private"), errFailed, "failed"},
+		{testReasonError("secret@example.test"), errFailed, "failed"},
+		{testReasonError(strings.Repeat("a", 65)), errFailed, "failed"},
+		{mismatchedReasonError{msg: "private leak", code: "payment_conflict"}, errFailed, "failed"},
 		{fmt.Errorf("private: %w", postgres.ErrCommitUnknown), errCommitUnknown, "failed"},
 		{fmt.Errorf("private: %w", postgres.ErrTarget), errTargetRejected, "failed"},
 		{&pgconn.PgError{Code: "57P01", Detail: "private"}, errDBUnavailable, "failed"},

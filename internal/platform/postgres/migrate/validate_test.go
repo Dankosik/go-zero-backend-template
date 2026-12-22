@@ -78,12 +78,12 @@ func TestMigrationInput(t *testing.T) {
 func TestMigrationVersions(t *testing.T) {
 	t.Chdir(t.TempDir())
 	const dir = "migrations/"
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	write := func(name, contents string) {
 		t.Helper()
-		if err := os.WriteFile(dir+name, []byte(contents), 0644); err != nil {
+		if err := os.WriteFile(dir+name, []byte(contents), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}

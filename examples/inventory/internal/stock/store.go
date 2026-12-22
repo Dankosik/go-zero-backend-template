@@ -7,13 +7,13 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"example.com/backend/internal/platform/idempotency"
-	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
-
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
 )
 
 const (
@@ -198,7 +198,7 @@ func (s Store) Get(parent context.Context, actor Actor, reservationID uuid.UUID)
 			}
 		}
 	}
-	if err = s.classifyAndObserve(op, "read", start, err); err != nil {
+	if err := s.classifyAndObserve(op, "read", start, err); err != nil {
 		return Reservation{}, err
 	}
 	return res, nil

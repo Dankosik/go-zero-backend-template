@@ -14,6 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"example.com/backend/examples/invitations/jobs/prepare"
 	"example.com/backend/examples/invitations/jobs/producer"
 	"example.com/backend/examples/invitations/jobs/worker"
@@ -23,9 +27,6 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/pgtest"
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type commitTracer struct {
@@ -40,7 +41,7 @@ func (c *commitTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pg
 	return ctx
 }
 
-func (c *commitTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+func (*commitTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 func resendVerify(opClient *resend.Client) func(context.Context, string, string) (mailrecover.VerifiedMessage, error) {
 	return func(ctx context.Context, deliveryID, providerMessageID string) (mailrecover.VerifiedMessage, error) {
@@ -266,7 +267,7 @@ func TestInvitationMailRecovery(t *testing.T) {
 			ProviderName: "resend", ProviderMessageID: stored1.ID, RequireProviderCheck: true,
 		})
 		check(t, err)
-		check(t, os.WriteFile(approvalPath, approvalBytes, 0600))
+		check(t, os.WriteFile(approvalPath, approvalBytes, 0o600))
 		cfgBytes, err := json.Marshal(map[string]any{
 			"Postgres":     workerCfg,
 			"Operator":     "ops-inv",
@@ -275,7 +276,7 @@ func TestInvitationMailRecovery(t *testing.T) {
 		})
 		check(t, err)
 		cfgPath := filepath.Join(binDir, "recover.json")
-		check(t, os.WriteFile(cfgPath, cfgBytes, 0600))
+		check(t, os.WriteFile(cfgPath, cfgBytes, 0o600))
 
 		cmd := exec.CommandContext(ctx, filepath.Join(binDir, "mail-recover"), "-f", cfgPath)
 		stdout, err := cmd.Output()

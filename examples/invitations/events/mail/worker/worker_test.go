@@ -8,6 +8,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	mailsource "example.com/backend/examples/invitations/events/mail/source"
 	invmailv1 "example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
 	"example.com/backend/internal/platform/jobs"
@@ -15,11 +20,6 @@ import (
 	mailtemplate "example.com/backend/internal/platform/mail/template"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/runtime"
-
-	"github.com/jackc/pgx/v5/pgxpool"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 type stubSource func(context.Context, *invmailv1.GetInvitationMailDataRequest, ...grpc.CallOption) (*invmailv1.GetInvitationMailDataResponse, error)
@@ -169,7 +169,7 @@ func TestWorkerConfigLoadsExampleYAML(t *testing.T) {
 
 func TestRunWithConfigRejectsInvalidTimeoutBudgetAsErrConfig(t *testing.T) {
 	keyFile := filepath.Join(t.TempDir(), "api_key")
-	if err := os.WriteFile(keyFile, []byte("re_test_key"), 0600); err != nil {
+	if err := os.WriteFile(keyFile, []byte("re_test_key"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	baseMail := resend.Config{

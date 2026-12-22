@@ -12,18 +12,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/nats-io/nats.go"
+	js "github.com/nats-io/nats.go/jetstream"
+
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/probe"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/nats-io/nats.go"
-	js "github.com/nats-io/nats.go/jetstream"
 )
 
-const key = "30000000-0000-4000-8000-000000000001"
-const nextKey = "30000000-0000-4000-8000-000000000002"
+const (
+	key     = "30000000-0000-4000-8000-000000000001"
+	nextKey = "30000000-0000-4000-8000-000000000002"
+)
 
 func execSQL(t *testing.T, db *pgx.Conn, sql string) {
 	t.Helper()
@@ -128,7 +130,7 @@ func (l *lab) offlineDraft(t *testing.T) outbox.PublishEventV1 {
 	l.peer.stop(t)
 	replica.stop(t)
 	grant := t.TempDir() + "/grant"
-	check(t, os.WriteFile(grant, []byte("allow"), 0600))
+	check(t, os.WriteFile(grant, []byte("allow"), 0o600))
 	other, _ = l.startOrders(t, l.pg.Config("orders_app"), map[string]string{"ORDERS_ACCESS_FILE": grant})
 	ready := probe.Get(ctx, "http://"+other+"/readyz", 4096)
 	if ready.Err != nil || ready.Status != 200 {
@@ -148,7 +150,7 @@ func (l *lab) offlineDraft(t *testing.T) outbox.PublishEventV1 {
 	if revoked.body != absent.body || strings.Contains(revoked.body, "draftId") {
 		t.Fatal("missing grant disclosed a saved draft")
 	}
-	check(t, os.WriteFile(grant, []byte("allow"), 0600))
+	check(t, os.WriteFile(grant, []byte("allow"), 0o600))
 	replayed := request(ctx, other, key, draftBody)
 	replayed.expect(t, 201, "draftId")
 	if replayed.body != accepted.body {

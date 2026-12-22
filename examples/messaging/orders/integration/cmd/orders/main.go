@@ -9,14 +9,14 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/zeromicro/go-zero/core/logx"
+
 	"example.com/backend/examples/messaging/orders/integration/buyer"
 	"example.com/backend/examples/messaging/orders/internal/handler"
 	"example.com/backend/examples/messaging/orders/internal/svc"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
-
-	"github.com/zeromicro/go-zero/core/logx"
 )
 
 type config struct {

@@ -12,12 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/adoptiontest"
 	"example.com/backend/tests/fixtures/pgtest"
-
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const inventoryProductApp = "services/inventory"
@@ -33,10 +33,10 @@ func TestInventoryAdoption(t *testing.T) {
 		write(t, filepath.Join(dir, file), read(t, filepath.Join(root, file)))
 	}
 	for _, pkg := range []string{"endpoint", "idempotency", "runtime", "postgres", "web"} {
-		check(t, os.CopyFS(filepath.Join(dir, "internal/platform", pkg), os.DirFS(filepath.Join(root, "internal/platform", pkg))))
+		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 	}
 	dst := filepath.Join(dir, inventoryProductApp)
-	src := filepath.Join(root, "examples/inventory")
+	src := filepath.Join(root, "examples", "inventory")
 	write(t, filepath.Join(dst, "verify.sql"), read(t, filepath.Join(src, "verify.sql")))
 	for _, sub := range []string{"cmd", "internal", "migrations"} {
 		check(t, os.CopyFS(filepath.Join(dst, sub), os.DirFS(filepath.Join(src, sub))))
@@ -96,7 +96,7 @@ func TestInventoryAdoption(t *testing.T) {
 	write(t, verifyPath, origVerify)
 	runInventoryMigrate(t, migrateBin, serviceDir, migCfg, "applied=0")
 
-	write(t, filepath.Join(serviceDir, "cmd/runtimecheck/main.go"), []byte(inventoryRuntimeCheckSource))
+	write(t, filepath.Join(serviceDir, "cmd", "runtimecheck", "main.go"), []byte(inventoryRuntimeCheckSource))
 	runtimeBin := filepath.Join(bin, "inventory-runtime")
 	run(t, dir, "go", "build", "-mod=readonly", "-race", "-o", runtimeBin, "./"+inventoryProductApp+"/cmd/runtimecheck")
 	runtimeInfo := adoptiontest.Binary(t, runtimeBin)

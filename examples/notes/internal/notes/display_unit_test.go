@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/redis/display"
-
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/backend/internal/platform/redis/display"
 )
 
 func TestPreviewWithoutCache(t *testing.T) {

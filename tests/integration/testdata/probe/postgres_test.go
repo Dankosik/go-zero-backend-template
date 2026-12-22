@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/postgres"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"example.com/backend/internal/platform/postgres"
 )
 
 const trust = "/run/probe/ca.crt"
@@ -102,11 +102,13 @@ func TestRoles(t *testing.T) {
 	execSQL(t, owner, "INSERT INTO app.future DEFAULT VALUES")
 	assertSQL(t, owner, "SELECT id=1 FROM app.future")
 	assertSQL(t, app, "SELECT NOT has_table_privilege('app.note','MAINTAIN') AND NOT has_schema_privilege('migrations','USAGE')")
-	for _, stmt := range []string{"ALTER TABLE app.note ADD COLUMN extra int", "CREATE TABLE app.extra(i int)", "CREATE FUNCTION app.extra() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+	for _, stmt := range []string{
+		"ALTER TABLE app.note ADD COLUMN extra int", "CREATE TABLE app.extra(i int)", "CREATE FUNCTION app.extra() RETURNS int LANGUAGE sql AS 'SELECT 1'",
 		"SELECT version_id FROM migrations.goose_db_version", "DELETE FROM app.note", "TRUNCATE app.note",
 		"INSERT INTO app.note(space_id,id,title) VALUES(3,3,'extra')", "UPDATE app.note SET space_id=space_id",
 		"UPDATE app.edit SET title='other'", "DELETE FROM app.edit", "TRUNCATE app.edit",
-		"SELECT id FROM app.future", "SELECT app.future_value()", "SELECT setval('app.future_id_seq',100)", "SELECT nextval('app.future_id_seq')"} {
+		"SELECT id FROM app.future", "SELECT app.future_value()", "SELECT setval('app.future_id_seq',100)", "SELECT nextval('app.future_id_seq')",
+	} {
 		_, err := app.Exec(t.Context(), stmt)
 		if sqlState(err) != "42501" {
 			t.Fatalf("expected application denial, got %s", sqlState(err))

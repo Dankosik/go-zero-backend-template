@@ -8,12 +8,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	"google.golang.org/grpc"
+
 	"example.com/backend/examples/messaging/orders/internal/repository"
 	"example.com/backend/examples/rpc/gen/catalogv1"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/runtime"
-
-	"google.golang.org/grpc"
 )
 
 type catalog struct {

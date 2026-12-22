@@ -5,8 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	"example.com/backend/internal/platform/postgres"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"example.com/backend/internal/platform/postgres"
 )
 
 func TestStatementTimeoutAndLostCommit(t *testing.T) {

@@ -233,7 +233,7 @@ func TestLoadApprovalSecurityGuards(t *testing.T) {
 	const payload = `{"decision_id":"10000000-0000-4000-8000-000000000001","delivery_id":"20000000-0000-4000-8000-000000000002","action":"inspect","actor":"ops-1","reason":"triage"}`
 
 	good := filepath.Join(dir, "good.json")
-	if err := os.WriteFile(good, []byte(payload), 0600); err != nil {
+	if err := os.WriteFile(good, []byte(payload), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	a, err := mailrecover.LoadApproval(good, "ops-1")
@@ -245,7 +245,7 @@ func TestLoadApprovalSecurityGuards(t *testing.T) {
 	}
 
 	worldReadable := filepath.Join(dir, "loose.json")
-	if err := os.WriteFile(worldReadable, []byte(payload), 0644); err != nil {
+	if err := os.WriteFile(worldReadable, []byte(payload), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := mailrecover.LoadApproval(worldReadable, "ops-1"); !errors.Is(err, mailrecover.ErrDenied) {
@@ -253,7 +253,7 @@ func TestLoadApprovalSecurityGuards(t *testing.T) {
 	}
 
 	unknownField := filepath.Join(dir, "unknown.json")
-	if err := os.WriteFile(unknownField, []byte(`{"decision_id":"10000000-0000-4000-8000-000000000001","delivery_id":"20000000-0000-4000-8000-000000000002","action":"inspect","actor":"ops-1","reason":"triage","extra":true}`), 0600); err != nil {
+	if err := os.WriteFile(unknownField, []byte(`{"decision_id":"10000000-0000-4000-8000-000000000001","delivery_id":"20000000-0000-4000-8000-000000000002","action":"inspect","actor":"ops-1","reason":"triage","extra":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := mailrecover.LoadApproval(unknownField, "ops-1"); !errors.Is(err, mailrecover.ErrDenied) {

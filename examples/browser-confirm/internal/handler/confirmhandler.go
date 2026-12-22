@@ -4,14 +4,14 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/zeromicro/go-zero/rest/httpx"
+
 	"example.com/backend/examples/browser-confirm/internal/svc"
 	"example.com/backend/examples/browser-confirm/internal/types"
 	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/web"
-
-	"github.com/jackc/pgerrcode"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/zeromicro/go-zero/rest/httpx"
 )
 
 func ConfirmHandler(service *svc.ServiceContext) http.HandlerFunc {

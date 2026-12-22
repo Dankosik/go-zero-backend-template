@@ -4,14 +4,14 @@ import (
 	"context"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
-
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
@@ -53,7 +53,7 @@ func (inv Invitations) CheckStartup(ctx context.Context) error {
 	if err == nil && !compatible {
 		err = postgres.ErrTarget
 	}
-	if err = inv.classifyAndObserve(ctx, "schema", start, err); err != nil {
+	if err := inv.classifyAndObserve(ctx, "schema", start, err); err != nil {
 		return err
 	}
 	return inv.checkAccess(ctx)
@@ -163,7 +163,7 @@ func (inv Invitations) save(ctx context.Context, tx pgx.Tx, actor Actor, scope i
 	if !inserted {
 		replayStart := time.Now()
 		winner, err := replay(ctx, tx, actor, saved, email)
-		if err = inv.classifyAndObserve(ctx, "replay", replayStart, err); err != nil {
+		if err := inv.classifyAndObserve(ctx, "replay", replayStart, err); err != nil {
 			return createResult{}, false, err
 		}
 		return createResult{created: winner, outcome: idempotency.OutcomeReplayedRace}, false, nil

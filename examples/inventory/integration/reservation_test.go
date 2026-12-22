@@ -13,17 +13,17 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/examples/inventory/internal/handler"
-	"example.com/backend/examples/inventory/internal/stock"
-	"example.com/backend/internal/platform/idempotency"
-	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/tests/fixtures/pgtest"
-
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/rest"
+
+	"example.com/backend/examples/inventory/internal/handler"
+	"example.com/backend/examples/inventory/internal/stock"
+	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/tests/fixtures/pgtest"
 )
 
 type warehouse struct {

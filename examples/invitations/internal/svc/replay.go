@@ -8,10 +8,10 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/idempotency"
-
-	"github.com/jackc/pgx/v5"
 )
 
 func receipt(created types.Created, email string) (idempotency.Receipt, error) {
@@ -44,7 +44,7 @@ func (inv Invitations) lookup(ctx context.Context, actor Actor, scope idempotenc
 		result, err = replay(ctx, conn, actor, saved, email)
 	}
 	conn.Release()
-	if err = inv.classifyAndObserve(ctx, "replay", start, err); err != nil {
+	if err := inv.classifyAndObserve(ctx, "replay", start, err); err != nil {
 		return types.Created{}, false, err
 	}
 	return result, true, nil

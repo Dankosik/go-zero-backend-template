@@ -11,13 +11,13 @@ import (
 	"strings"
 	"time"
 
-	local "example.com/backend/internal/platform/runtime"
-
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/core/syncx"
 	"golang.org/x/time/rate"
+
+	local "example.com/backend/internal/platform/runtime"
 )
 
 const (
@@ -360,7 +360,7 @@ func isBufferTooSmall(err error) bool {
 }
 
 func safeOperation(s string) bool {
-	if len(s) == 0 || len(s) > 80 {
+	if s == "" || len(s) > 80 {
 		return false
 	}
 	for i := range len(s) {

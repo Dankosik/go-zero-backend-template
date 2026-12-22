@@ -23,14 +23,14 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/redis/display"
-	local "example.com/backend/internal/platform/runtime"
-
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/logging"
 	"github.com/redis/go-redis/v9/maintnotifications"
 	"github.com/zeromicro/go-zero/core/logx"
 	"golang.org/x/time/rate"
+
+	"example.com/backend/internal/platform/redis/display"
+	local "example.com/backend/internal/platform/runtime"
 )
 
 type card struct {
@@ -427,7 +427,7 @@ func cardCodec() display.Codec[card] {
 	return display.Codec[card]{
 		Format: 1,
 		Validate: func(key string, v card) bool {
-			return v.ID > 0 && key == cardKey(v.ID) && v.Revision > 0 && len(v.Title) > 0 && len(v.Title) <= 256
+			return v.ID > 0 && key == cardKey(v.ID) && v.Revision > 0 && v.Title != "" && len(v.Title) <= 256
 		},
 	}
 }

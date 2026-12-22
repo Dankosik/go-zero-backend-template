@@ -7,8 +7,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"example.com/backend/internal/platform/postgres"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/backend/internal/platform/postgres"
 )
 
 func TestServeWithRejectsInvalidConfigAndNilHooks(t *testing.T) {
@@ -20,7 +21,7 @@ func TestServeWithRejectsInvalidConfigAndNilHooks(t *testing.T) {
 		t.Fatalf("nil hooks returned %v", err)
 	}
 	file := filepath.Join(t.TempDir(), "worker.yaml")
-	if err := os.WriteFile(file, []byte("Postgres:\n  Address: 127.0.0.1:5432\nUnknown: value\n"), 0600); err != nil {
+	if err := os.WriteFile(file, []byte("Postgres:\n  Address: 127.0.0.1:5432\nUnknown: value\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	err := serveWith(t.Context(), "test", file,

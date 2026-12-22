@@ -7,10 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zeromicro/go-zero/rest"
+
 	"example.com/backend/examples/payments/internal/app"
 	"example.com/backend/examples/payments/internal/svc"
 	"example.com/backend/internal/platform/runtime"
-	"github.com/zeromicro/go-zero/rest"
 )
 
 func TestMountedPaymentValidationGuards(t *testing.T) {
