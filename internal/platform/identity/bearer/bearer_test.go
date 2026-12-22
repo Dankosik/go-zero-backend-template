@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -153,9 +154,7 @@ func (api *bearerAPI) request(t *testing.T, want int, method, path, body string,
 	if err != nil {
 		t.Fatal(err)
 	}
-	for k, v := range headers {
-		req.Header[k] = v
-	}
+	maps.Copy(req.Header, headers)
 	req.Header.Set("X-User-Id", "spoofed")
 	req.Header.Set("Content-Type", "application/json")
 	before := api.calls.Load()
@@ -201,9 +200,18 @@ func TestBearerResourceAndIssuerIsolation(t *testing.T) {
 	otherAPI := mountBearer(t, other.trust(t), "a")
 	otherAPI.post(t, 401, tokenA)
 	otherToken := issuer.token("a")
-	otherToken.Claims.(jwt.MapClaims)["iss"] = other.cfg.Issuer
+	mapClaims(t, otherToken)["iss"] = other.cfg.Issuer
 	otherAPI.post(t, 200, issuer.sign(t, otherToken))
 	a.request(t, 400, "POST", "/items", "{", http.Header{"Authorization": {tokenA}})
+}
+
+func mapClaims(t *testing.T, tok *jwt.Token) jwt.MapClaims {
+	t.Helper()
+	claims, ok := tok.Claims.(jwt.MapClaims)
+	if !ok {
+		t.Fatalf("unexpected token claims type %T", tok.Claims)
+	}
+	return claims
 }
 
 func TestBearerRejectsInvalidCredentialsBeforeOperation(t *testing.T) {
@@ -227,30 +235,30 @@ func TestBearerRejectsInvalidCredentialsBeforeOperation(t *testing.T) {
 	for _, claim := range []string{"iss", "aud", "sub", "client_id", "iat", "exp", "jti"} {
 		t.Run("missing_"+claim, func(t *testing.T) {
 			token := issuer.token("a")
-			delete(token.Claims.(jwt.MapClaims), claim)
+			delete(mapClaims(t, token), claim)
 			api.post(t, 401, issuer.sign(t, token))
 		})
 	}
-	for name, modify := range map[string]func(*jwt.Token){
-		"id": func(v *jwt.Token) {
+	for name, modify := range map[string]func(*testing.T, *jwt.Token){
+		"id": func(t *testing.T, v *jwt.Token) {
 			v.Header["typ"] = "JWT"
-			v.Claims.(jwt.MapClaims)["aud"] = "web"
+			mapClaims(t, v)["aud"] = "web"
 		},
-		"id_matching_audience": func(v *jwt.Token) { v.Header["typ"] = "JWT" },
-		"missing_kid":          func(v *jwt.Token) { delete(v.Header, "kid") },
-		"unsupported_algorithm": func(v *jwt.Token) {
+		"id_matching_audience": func(_ *testing.T, v *jwt.Token) { v.Header["typ"] = "JWT" },
+		"missing_kid":          func(_ *testing.T, v *jwt.Token) { delete(v.Header, "kid") },
+		"unsupported_algorithm": func(_ *testing.T, v *jwt.Token) {
 			v.Header["alg"] = "RS512"
 			v.Method = jwt.SigningMethodRS512
 		},
-		"jku":            func(v *jwt.Token) { v.Header["jku"] = issuer.cfg.Issuer },
-		"x5u":            func(v *jwt.Token) { v.Header["x5u"] = issuer.cfg.Issuer },
-		"expired":        func(v *jwt.Token) { v.Claims.(jwt.MapClaims)["exp"] = issuer.clock.Load() - 1 },
-		"future":         func(v *jwt.Token) { v.Claims.(jwt.MapClaims)["nbf"] = issuer.clock.Load() + 60 },
-		"extra_audience": func(v *jwt.Token) { v.Claims.(jwt.MapClaims)["aud"] = []string{"a", "b"} },
+		"jku":            func(_ *testing.T, v *jwt.Token) { v.Header["jku"] = issuer.cfg.Issuer },
+		"x5u":            func(_ *testing.T, v *jwt.Token) { v.Header["x5u"] = issuer.cfg.Issuer },
+		"expired":        func(t *testing.T, v *jwt.Token) { mapClaims(t, v)["exp"] = issuer.clock.Load() - 1 },
+		"future":         func(t *testing.T, v *jwt.Token) { mapClaims(t, v)["nbf"] = issuer.clock.Load() + 60 },
+		"extra_audience": func(t *testing.T, v *jwt.Token) { mapClaims(t, v)["aud"] = []string{"a", "b"} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			token := issuer.token("a")
-			modify(token)
+			modify(t, token)
 			api.post(t, 401, issuer.sign(t, token))
 		})
 	}
@@ -353,9 +361,9 @@ func TestBearerTrustFailuresAndRecovery(t *testing.T) {
 	api.post(t, 401, unrecognized)
 	api.withholdBody(t, 401, unrecognized)
 	limited := issuer.token("a")
-	limited.Claims.(jwt.MapClaims)["scope"] = "read recreate"
+	mapClaims(t, limited)["scope"] = "read recreate"
 	api.withholdBody(t, 403, issuer.sign(t, limited))
-	delete(limited.Claims.(jwt.MapClaims), "scope")
+	delete(mapClaims(t, limited), "scope")
 	api.post(t, 403, issuer.sign(t, limited))
 	issuer.offline()
 	issuer.clock.Add(60)
@@ -387,8 +395,8 @@ func TestBearerTelemetry(t *testing.T) {
 	logs := logtest.NewCollector(t)
 	valid := issuer.sign(t, issuer.token("a"))
 	expired, denied := issuer.token("a"), issuer.token("a")
-	expired.Claims.(jwt.MapClaims)["exp"] = issuer.clock.Load() - 1
-	denied.Claims.(jwt.MapClaims)["scope"] = "read"
+	mapClaims(t, expired)["exp"] = issuer.clock.Load() - 1
+	mapClaims(t, denied)["scope"] = "read"
 	for _, tc := range []struct {
 		outcome string
 		auth    []string

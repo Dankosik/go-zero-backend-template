@@ -326,7 +326,8 @@ func TestPanicAfterCommitAbortsWithoutAppendingProblem(t *testing.T) {
 			}})
 			w := httptest.NewRecorder()
 			defer func() {
-				if recover() != http.ErrAbortHandler || w.Body.String() != prefix {
+				got, ok := recover().(error)
+				if !ok || !errors.Is(got, http.ErrAbortHandler) || w.Body.String() != prefix {
 					t.Fatal("committed response was not safely aborted")
 				}
 			}()
@@ -563,7 +564,10 @@ func TestResetDuringJSONResponse(t *testing.T) {
 	web.ConfigureServerForTest(server.Config, c.Server())
 	server.Start()
 	defer server.Close()
-	conn := connect(t, server).(*net.TCPConn)
+	conn, ok := connect(t, server).(*net.TCPConn)
+	if !ok {
+		t.Fatal("expected TCP connection")
+	}
 	defer conn.Close()
 	if err := conn.SetLinger(0); err != nil {
 		t.Fatal(err)

@@ -18,7 +18,7 @@ func Load(path string, target any) error {
 	defer func() { _ = f.Close() }()
 	d := yaml.NewDecoder(f)
 	d.SetStrict(true)
-	if d.Decode(target) != nil || d.Decode(new(any)) != io.EOF {
+	if d.Decode(target) != nil || !errors.Is(d.Decode(new(any)), io.EOF) {
 		return ErrConfig
 	}
 	return nil

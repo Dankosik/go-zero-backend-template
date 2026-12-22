@@ -17,8 +17,8 @@ type Config struct {
 	Postgres                 postgres.Config
 	Provider                 httpprovider.Config
 	Telemetry                *telemetry.Config
-	DispatchSettleWaitMillis int64 `json:",optional" yaml:"DispatchSettleWaitMillis"` //nolint:staticcheck
-	MaxDispatchAttempts      int64 `json:",optional" yaml:"MaxDispatchAttempts"`      //nolint:staticcheck
+	DispatchSettleWaitMillis int64 `json:",optional" yaml:"DispatchSettleWaitMillis"`
+	MaxDispatchAttempts      int64 `json:",optional" yaml:"MaxDispatchAttempts"`
 }
 
 func (c *Config) TelemetryConfig() *telemetry.Config { return c.Telemetry }

@@ -26,7 +26,7 @@ func Main(owner string, h mailrecover.Handler) {
 	})
 }
 
-func (c Config) Handler(h mailrecover.Handler) (mailrecover.Handler, error) {
+func (c *Config) Handler(h mailrecover.Handler) (mailrecover.Handler, error) {
 	if c.Mail != nil {
 		transport, err := resend.New(*c.Mail)
 		if err != nil {

@@ -131,7 +131,11 @@ func (l *lab) rejectDelivery(t *testing.T, d delivery) {
 			path := bad.path + "/manifest.json"
 			var manifest map[string]any
 			check(t, json.Unmarshal(read(t, path), &manifest))
-			slices.Reverse(manifest["files"].([]any))
+			files, ok := manifest["files"].([]any)
+			if !ok {
+				t.Fatalf("unexpected manifest files type %T", manifest["files"])
+			}
+			slices.Reverse(files)
 			data, err := json.Marshal(manifest)
 			check(t, err)
 			write(t, path, data)

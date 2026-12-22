@@ -96,7 +96,7 @@ func (c *Cluster) Prepare(t *testing.T, owner, roles string) {
 	check(t, err)
 	probe.PSQL(t, c.Container, "postgres", string(sql), "-v", "owner="+owner, "-v", "roles="+roles)
 	var grants strings.Builder
-	for _, role := range strings.Split(roles+",migrator", ",") {
+	for role := range strings.SplitSeq(roles+",migrator", ",") {
 		login := owner + "_" + role
 		pw := probe.Password()
 		c.passwords[login] = string(pw)

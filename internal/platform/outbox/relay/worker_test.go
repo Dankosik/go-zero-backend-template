@@ -44,7 +44,7 @@ func TestRelayRefusesUnconfirmedOrUnauthorizedPublication(t *testing.T) {
 				return nil, nil
 			},
 		}
-		if err := w.Work(ctx, job); err != context.Canceled {
+		if err := w.Work(ctx, job); !errors.Is(err, context.Canceled) {
 			t.Fatalf("interrupted authorization returned %v", err)
 		}
 	})
@@ -62,7 +62,7 @@ func TestRelayRefusesUnconfirmedOrUnauthorizedPublication(t *testing.T) {
 				return nil, nil
 			},
 		}
-		if err := w.Work(ctx, job); err != context.Canceled {
+		if err := w.Work(ctx, job); !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancelled before publish: %v", err)
 		}
 	})

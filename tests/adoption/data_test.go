@@ -107,7 +107,10 @@ func (l *lab) prepareReplica(t *testing.T, port string, fault bool) string {
 	check(t, yaml.UnmarshalStrict(read(t, l.config), &cfg))
 	cfg["ListenOn"] = "127.0.0.1:" + port
 	if fault {
-		db := cfg["Postgres"].(map[any]any)
+		db, ok := cfg["Postgres"].(map[any]any)
+		if !ok {
+			t.Fatalf("unexpected Postgres config type %T", cfg["Postgres"])
+		}
 		db["Address"] = "127.0.0.1:55432"
 		db["MaxConns"] = 1
 	}

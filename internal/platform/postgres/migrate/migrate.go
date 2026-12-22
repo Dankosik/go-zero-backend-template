@@ -191,7 +191,7 @@ func Run(ctx context.Context, o Options) (applied int, err error) {
 	}
 	for {
 		result, err := provider.UpByOne(ctx)
-		if err == goose.ErrNoNextVersion {
+		if errors.Is(err, goose.ErrNoNextVersion) {
 			break
 		}
 		if err != nil {

@@ -32,7 +32,7 @@ func TestLateAdmissionWaitsForRiverStopWithinDrain(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		time.AfterFunc(config().SoftStopTimeout, cancel)
-		if err := a.Work(ctx, nil, next); err != context.Canceled || ctx.Err() == nil {
+		if err := a.Work(ctx, nil, next); !errors.Is(err, context.Canceled) || ctx.Err() == nil {
 			t.Errorf("returned %v before River cancelled the attempt", err)
 		}
 		start := time.Now()
@@ -43,7 +43,7 @@ func TestLateAdmissionWaitsForRiverStopWithinDrain(t *testing.T) {
 		mailAdmission := admission{parent: parent, stopWait: mailSoftStop + (mailDrain-mailSoftStop)/2}
 		mailCtx, mailCancel := context.WithCancel(t.Context())
 		time.AfterFunc(mailSoftStop, mailCancel)
-		if err := mailAdmission.Work(mailCtx, nil, next); err != context.Canceled || mailCtx.Err() == nil {
+		if err := mailAdmission.Work(mailCtx, nil, next); !errors.Is(err, context.Canceled) || mailCtx.Err() == nil {
 			t.Errorf("mail late admission returned %v before 6s SoftStopTimeout", err)
 		}
 		mailStart := time.Now()
@@ -156,8 +156,7 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 		if strings.Contains(fmt.Sprintf("%#v", err), "private") {
 			t.Errorf("worker returned %v, sanitized error %#v retained private detail", tc.returned, err)
 		}
-		var snoozeErr *river.JobSnoozeError
-		if errors.As(err, &snoozeErr) {
+		if _, ok := errors.AsType[*river.JobSnoozeError](err); ok {
 			t.Errorf("worker returned %v, sanitized error smuggled JobSnoozeError", tc.returned)
 		}
 		wantReason := tc.want.Error()

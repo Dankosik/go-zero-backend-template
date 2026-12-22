@@ -38,7 +38,7 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 	}
 	defer listener.Close()
 	c := app.Config{
-		Server:   local.Server{ListenOn: listener.Addr().String(), TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 8, ShutdownWaitMillis: 5000},
+		ListenOn: listener.Addr().String(), TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 8, ShutdownWaitMillis: 5000,
 		Postgres: db.Cluster.Config("invitations_app"),
 		TLS:      web.TLS{CertFile: dir + "/server.pem", KeyFile: dir + "/server.key"},
 	}
@@ -76,6 +76,7 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			connections.Add(1)
 		case http.StateClosed:
 			connections.Add(-1)
+		default:
 		}
 	}
 	issuer.StartTLS()

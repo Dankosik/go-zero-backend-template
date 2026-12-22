@@ -17,7 +17,7 @@ func newFixture(now time.Time) (*Gate, sample) {
 	}
 	g := &Gate{maxLimit: 3, policy: p, status: status{ProjectedConnections: 20}}
 	s := sample{
-		storage:   storage{ObservedAt: now, FreeBytes: 12500, WALBytes: 5000},
+		ObservedAt: now, FreeBytes: 12500, WALBytes: 5000,
 		SampledAt: now, UsableConnections: 24, Sessions: 10, LSNBytes: 1000,
 	}
 	return g, s

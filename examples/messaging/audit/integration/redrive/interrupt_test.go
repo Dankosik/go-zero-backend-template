@@ -122,7 +122,10 @@ func interrupt(t *testing.T, cluster *pgtest.Cluster, a redrive.Approval, stage 
 		return
 	}
 	check(t, cmd.Process.Kill())
-	if cmd.Wait() == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+	if cmd.Wait() == nil {
+		t.Fatalf("missed process death at %s", stage)
+	}
+	if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); !ok || status.Signal() != syscall.SIGKILL {
 		t.Fatalf("missed process death at %s", stage)
 	}
 }
@@ -229,7 +232,7 @@ func TestRedriveInterruption(t *testing.T) {
 		}
 		close(start)
 		first, second := <-results, <-results
-		if !(first == nil && errors.Is(second, redrive.ErrDenied) || second == nil && errors.Is(first, redrive.ErrDenied)) {
+		if (first != nil || !errors.Is(second, redrive.ErrDenied)) && (second != nil || !errors.Is(first, redrive.ErrDenied)) {
 			t.Fatalf("operators: %v %v", first, second)
 		}
 		verify(t, pool, `SELECT count(*) FILTER(WHERE result='applied')=1 AND count(*) FILTER(WHERE result='refused')=1

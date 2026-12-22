@@ -76,7 +76,7 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[outbox.PublishEventV1]
 	if err != nil {
 		for ; err != nil; err = errors.Unwrap(err) {
 			switch err {
-			case broker.ErrUnavailable:
+			case broker.ErrUnavailable: //nolint:errorlint // single-chain unwrap intentionally refuses joined errors
 				return jobs.ErrBrokerUnavailable
 			case broker.ErrRejected:
 				return jobs.ErrRejected

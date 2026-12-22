@@ -92,6 +92,8 @@ func ValidReason(outcome Outcome, reason Reason) bool {
 		case ReasonPaymentDeclined, ReasonPaymentCancelled, ReasonPaymentReversed,
 			ReasonCancelledBeforePayment, ReasonOperatorRemedy:
 			return true
+		default:
+			return false
 		}
 	}
 	return false
@@ -219,46 +221,47 @@ func (s Store) acquire(ctx context.Context) (*pgxpool.Conn, error) {
 	return nil, ErrDependencyUnavailable
 }
 
-func commandResult(ctx context.Context, err error) (error, string) {
+func commandResult(ctx context.Context, err error) (string, error) {
 	kind, cause := postgres.Classify(ctx, err)
 	switch kind {
 	case postgres.Canceled:
-		return context.Canceled, cause
+		return cause, context.Canceled
 	case postgres.Timeout:
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return errors.Join(ErrDependencyTimeout, context.DeadlineExceeded), cause
+			return cause, errors.Join(ErrDependencyTimeout, context.DeadlineExceeded)
 		}
-		return ErrDependencyTimeout, cause
+		return cause, ErrDependencyTimeout
 	case postgres.Unavailable:
-		return ErrDependencyUnavailable, cause
+		return cause, ErrDependencyUnavailable
 	case postgres.Target:
-		return postgres.ErrTarget, cause
+		return cause, postgres.ErrTarget
+	default:
 	}
 	switch {
 	case err == nil:
-		return nil, cause
+		return cause, nil
 	case errors.Is(err, idempotency.ErrUnresolved):
-		return idempotency.ErrUnresolved, "unresolved"
+		return "unresolved", idempotency.ErrUnresolved
 	case errors.Is(err, idempotency.ErrMismatch):
-		return idempotency.ErrMismatch, "mismatch"
+		return "mismatch", idempotency.ErrMismatch
 	case errors.Is(err, ErrInvalidInput):
-		return ErrInvalidInput, "invalid"
+		return "invalid", ErrInvalidInput
 	case errors.Is(err, ErrForbidden):
-		return ErrForbidden, "denied"
+		return "denied", ErrForbidden
 	case errors.Is(err, ErrNotFound):
-		return ErrNotFound, "not_found"
+		return "not_found", ErrNotFound
 	case errors.Is(err, ErrUnavailable):
-		return ErrUnavailable, "unavailable"
+		return "unavailable", ErrUnavailable
 	case errors.Is(err, ErrAlreadyConfirmed):
-		return ErrAlreadyConfirmed, "already_confirmed"
+		return "already_confirmed", ErrAlreadyConfirmed
 	case errors.Is(err, ErrAlreadyReleased):
-		return ErrAlreadyReleased, "already_released"
+		return "already_released", ErrAlreadyReleased
 	}
-	return errQuery, cause
+	return cause, errQuery
 }
 
 func (s Store) classifyAndObserve(ctx context.Context, phase string, start time.Time, err error) error {
-	result, cause := commandResult(ctx, err)
+	cause, result := commandResult(ctx, err)
 	s.observe(ctx, phase, time.Since(start), result, cause)
 	return result
 }

@@ -74,7 +74,13 @@ func newKeySource(t *testing.T) *keySource {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		s.handler.Load().(http.HandlerFunc)(w, r)
+		handler, ok := s.handler.Load().(http.HandlerFunc)
+		if !ok {
+			t.Error("missing JWKS test handler")
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		handler(w, r)
 	}))
 	t.Cleanup(server.Close)
 	roots := x509.NewCertPool()
@@ -232,7 +238,7 @@ func TestKeyOutageHasBoundedTrustAndColdRecovery(t *testing.T) {
 	s.clock.Add(59)
 	check(nil)
 	s.clock.Add(1)
-	if _, err := trust.VerifyLoginID(t.Context(), missing, bind); err != identity.ErrUnavailable {
+	if _, err := trust.VerifyLoginID(t.Context(), missing, bind); !errors.Is(err, identity.ErrUnavailable) {
 		t.Fatalf("failed refresh = %v", err)
 	}
 	check(identity.ErrRefreshLimited)
@@ -284,7 +290,7 @@ func TestJWKSRejectsRedirectAndOversizeBody(t *testing.T) {
 	}
 	key := newSigningKey(t, "signing")
 	s.handle(func(w http.ResponseWriter, _ *http.Request) {
-		w.(http.Flusher).Flush()
+		_ = http.NewResponseController(w).Flush()
 		_ = json.NewEncoder(w).Encode(jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{key.public}})
 		_, _ = w.Write([]byte(strings.Repeat(" ", int(s.cfg.MaxBytes))))
 	})
@@ -404,7 +410,7 @@ func TestShutdownAndTimeoutCancelProviderRequest(t *testing.T) {
 		trust := s.trust(t)
 		started, ended := make(chan struct{}), make(chan struct{})
 		s.handle(func(w http.ResponseWriter, r *http.Request) {
-			w.(http.Flusher).Flush()
+			_ = http.NewResponseController(w).Flush()
 			close(started)
 			<-r.Context().Done()
 			close(ended)

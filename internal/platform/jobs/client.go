@@ -260,7 +260,7 @@ func (a admission) Work(ctx context.Context, job *rivertype.JobRow, next func(co
 			outcome, err = classifyFailure(spanCtx, err)
 		}
 		var reason string
-		if cancelled, ok := err.(*river.JobCancelError); ok {
+		if cancelled, ok := errors.AsType[*river.JobCancelError](err); ok {
 			reason = cancelled.Unwrap().Error()
 		} else if err != nil {
 			reason = err.Error()
@@ -355,14 +355,14 @@ func validReasonToken(s string) bool {
 
 func directSafeReason(err error) (error, bool) {
 	switch err {
-	case ErrNotAuthorized, ErrBrokerUnavailable, ErrRejected, ErrUnconfirmed,
+	case ErrNotAuthorized, ErrBrokerUnavailable, ErrRejected, ErrUnconfirmed, //nolint:errorlint // single-chain unwrap intentionally refuses joined errors
 		ErrMailRejected, ErrMailAuthOrDomain, ErrMailRateLimited, ErrMailUnavailable,
 		ErrMailUnconfirmed, ErrMailInvalidReply, ErrMailConcurrent, ErrMailConflict,
 		ErrMailRenderFailed, ErrMailReconciliationRequired, ErrMailRevokedAfterUncertain,
 		ErrMailRecipientMissing, ErrMailSourceUnavailable:
 		return err, true
 	}
-	if re, ok := err.(ReasonError); ok {
+	if re, ok := err.(ReasonError); ok { //nolint:errorlint // rejects wrapped ReasonError values that may carry private details
 		if _, wraps := err.(interface{ Unwrap() error }); wraps {
 			return nil, false
 		}
@@ -389,7 +389,7 @@ func safeReason(err error) (error, bool) {
 func classifyFailure(ctx context.Context, err error) (string, error) {
 	orig := err
 	for ; err != nil; err = errors.Unwrap(err) {
-		if cancel, ok := err.(*river.JobCancelError); ok {
+		if cancel, ok := err.(*river.JobCancelError); ok { //nolint:errorlint // single-chain unwrap intentionally refuses joined errors
 			if reason, ok := safeReason(cancel.Unwrap()); ok {
 				return "cancelled", river.JobCancel(reason)
 			}
@@ -399,12 +399,12 @@ func classifyFailure(ctx context.Context, err error) (string, error) {
 			return "failed", reason
 		}
 		switch err {
-		case postgres.ErrCommitUnknown:
+		case postgres.ErrCommitUnknown: //nolint:errorlint // single-chain unwrap intentionally refuses joined errors
 			return "failed", errCommitUnknown
 		case postgres.ErrTarget:
 			return "failed", errTargetRejected
 		}
-		if ctx.Err() == context.Canceled && (err == context.Canceled || err == context.Cause(ctx)) {
+		if ctx.Err() == context.Canceled && (err == context.Canceled || err == context.Cause(ctx)) { //nolint:errorlint // single-chain unwrap intentionally refuses joined errors
 			return "interrupted", context.Canceled
 		}
 	}
@@ -418,6 +418,7 @@ func classifyFailure(ctx context.Context, err error) (string, error) {
 		return "failed", errDBUnavailable
 	case postgres.Timeout:
 		return "failed", errDBTimeout
+	default:
+		return "failed", errFailed
 	}
-	return "failed", errFailed
 }

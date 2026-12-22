@@ -130,7 +130,7 @@ func TestRedriveDisposition(t *testing.T) {
 			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION app.interrupt_commit()`)
 		check(t, err)
 		approval := capture(t, pool, delivery(t, 4), inbox.Missing)
-		if _, err := redrive.Run(ctx, pool, approval, audit); err != inbox.ErrUncertain {
+		if _, err := redrive.Run(ctx, pool, approval, audit); !errors.Is(err, inbox.ErrUncertain) {
 			t.Fatalf("commit error: %v", err)
 		}
 		verify(t, pool, `SELECT resolution_state='outcome_unknown' AND redrive_id=$1

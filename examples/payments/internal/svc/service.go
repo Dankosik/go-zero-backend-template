@@ -387,41 +387,41 @@ func (s *Service) writeResult(ctx context.Context, phase string, start time.Time
 }
 
 func (s *Service) classifyAndObserve(ctx context.Context, phase string, start time.Time, err error) error {
-	result, cause := classifyError(ctx, err)
+	cause, result := classifyError(ctx, err)
 	s.observe(ctx, phase, time.Since(start), result, cause)
 	return result
 }
 
-func classifyError(ctx context.Context, err error) (error, string) {
+func classifyError(ctx context.Context, err error) (string, error) {
 	if err == nil {
-		return nil, "none"
+		return "none", nil
 	}
 	switch {
 	case errors.Is(err, ErrConflict):
-		return ErrConflict, "conflict"
+		return "conflict", ErrConflict
 	case errors.Is(err, ErrInvalid):
-		return ErrInvalid, "invalid"
+		return "invalid", ErrInvalid
 	case errors.Is(err, ErrForbidden):
-		return ErrForbidden, "denied"
+		return "denied", ErrForbidden
 	case errors.Is(err, ErrNotFound), errors.Is(err, pgx.ErrNoRows):
-		return ErrNotFound, "not_found"
+		return "not_found", ErrNotFound
 	case errors.Is(err, idempotency.ErrMismatch):
-		return idempotency.ErrMismatch, "mismatch"
+		return "mismatch", idempotency.ErrMismatch
 	case errors.Is(err, idempotency.ErrUnresolved):
-		return idempotency.ErrUnresolved, "unresolved"
+		return "unresolved", idempotency.ErrUnresolved
 	}
 	kind, cause := postgres.Classify(ctx, err)
 	switch kind {
 	case postgres.Canceled:
-		return context.Canceled, cause
+		return cause, context.Canceled
 	case postgres.Timeout:
-		return ErrDependencyTimeout, cause
+		return cause, ErrDependencyTimeout
 	case postgres.Unavailable:
-		return ErrDependencyUnavailable, cause
+		return cause, ErrDependencyUnavailable
 	case postgres.Target:
-		return postgres.ErrTarget, cause
+		return cause, postgres.ErrTarget
 	default:
-		return ErrDependencyUnavailable, cause
+		return cause, ErrDependencyUnavailable
 	}
 }
 

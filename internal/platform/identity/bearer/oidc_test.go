@@ -43,13 +43,13 @@ func TestVerifyIDBindsLoginAndRefreshedTokens(t *testing.T) {
 	for _, badHash := range []any{nil, "", 123} {
 		bad := s.claims("JWT")
 		bad["at_hash"] = badHash
-		if _, err := trust.VerifyLoginID(t.Context(), key.sign(t, "JWT", bad), identity.IDBinding{ClientID: "web", Nonce: "nonce", AccessToken: "access"}); err != identity.ErrInvalid {
+		if _, err := trust.VerifyLoginID(t.Context(), key.sign(t, "JWT", bad), identity.IDBinding{ClientID: "web", Nonce: "nonce", AccessToken: "access"}); !errors.Is(err, identity.ErrInvalid) {
 			t.Fatalf("at_hash=%v returned %v, want ErrInvalid", badHash, err)
 		}
 	}
 	emptyNonce := s.claims("JWT")
 	emptyNonce["nonce"] = ""
-	if _, err := trust.VerifyLoginID(t.Context(), key.sign(t, "JWT", emptyNonce), identity.IDBinding{ClientID: "web", Nonce: "", AccessToken: "access"}); err != identity.ErrInvalid {
+	if _, err := trust.VerifyLoginID(t.Context(), key.sign(t, "JWT", emptyNonce), identity.IDBinding{ClientID: "web", Nonce: "", AccessToken: "access"}); !errors.Is(err, identity.ErrInvalid) {
 		t.Fatalf("empty nonce returned %v, want ErrInvalid", err)
 	}
 	delete(c, "nonce")
@@ -79,7 +79,7 @@ func TestVerifyIDAndLogoutRejectMisdirectedOrUnverifiedTokens(t *testing.T) {
 				} else {
 					id, err = trust.VerifyLogout(t.Context(), raw, "web")
 				}
-				if err != identity.ErrInvalid || id != (identity.Principal{}) {
+				if !errors.Is(err, identity.ErrInvalid) || id != (identity.Principal{}) {
 					t.Fatalf("expected rejection, got %v", err)
 				}
 			}

@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"example.com/backend/internal/platform/redis/display"
-	local "example.com/backend/internal/platform/runtime"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -34,14 +33,12 @@ func TestPreviewWithoutCache(t *testing.T) {
 
 func TestServiceContextRejectsTrustedClockWithoutCache(t *testing.T) {
 	cfg := Config{
-		Config: local.Config{
-			Profile:       "local",
-			ListenOn:      "127.0.0.1:8080",
-			TimeoutMillis: 1600,
-			MaxBytes:      4096,
-			MaxConcurrent: 32,
-		},
-		TrustedClock: true,
+		Profile:       "local",
+		ListenOn:      "127.0.0.1:8080",
+		TimeoutMillis: 1600,
+		MaxBytes:      4096,
+		MaxConcurrent: 32,
+		TrustedClock:  true,
 	}
 	if s, err := NewServiceContext(cfg, 1, 7, func() bool { return true }); s != nil || !errors.Is(err, display.ErrConfig) {
 		t.Fatalf("expected ErrConfig when TrustedClock is true without Cache, got ctx=%v err=%v", s != nil, err)

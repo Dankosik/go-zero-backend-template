@@ -98,8 +98,8 @@ type catalog struct {
 }
 
 func (s *catalog) GetOffer(ctx context.Context, req *catalogv1.GetOfferRequest) (*catalogv1.GetOfferResponse, error) {
-	if req.ProductId != product {
-		return nil, fmt.Errorf("unexpected product %q", req.ProductId)
+	if req.GetProductId() != product {
+		return nil, fmt.Errorf("unexpected product %q", req.GetProductId())
 	}
 	if err := s.begin(ctx); err != nil {
 		return nil, err

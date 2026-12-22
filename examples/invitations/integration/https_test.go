@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
@@ -32,7 +31,7 @@ func TestInvitationHTTPS(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := app.Config{
-		Server: local.Server{ListenOn: "127.0.0.1:8443", TimeoutMillis: 2000, MaxBytes: 512, MaxConcurrent: 8, ShutdownWaitMillis: 5000},
+		ListenOn: "127.0.0.1:8443", TimeoutMillis: 2000, MaxBytes: 512, MaxConcurrent: 8, ShutdownWaitMillis: 5000,
 		TLS:    web.TLS{CertFile: dir + "/server.pem", KeyFile: dir + "/server.key"},
 		TeamID: uuid.NewString(),
 	}

@@ -26,7 +26,7 @@ type config struct {
 
 func (c config) Validate() error {
 	if c.Peers.Rates.Target == c.Peers.Catalog.Target {
-		return errors.New("Rates and Catalog require distinct targets")
+		return errors.New("rates and catalog require distinct targets")
 	}
 	return errors.Join(c.Peers.Rates.Validate(c.Config), c.Peers.Catalog.Validate(c.Config))
 }
@@ -68,7 +68,7 @@ func (s *serviceContext) rate(ctx context.Context, tier string) (int64, error) {
 	if r.GetTier() != tier || r.RateBps == nil {
 		return 0, logic.ErrInvalidReply
 	}
-	return *r.RateBps, nil
+	return r.GetRateBps(), nil
 }
 
 func (s *serviceContext) amount(ctx context.Context, product string) (int64, error) {
@@ -76,10 +76,10 @@ func (s *serviceContext) amount(ctx context.Context, product string) (int64, err
 	if err != nil {
 		return 0, lookupError(ctx, err)
 	}
-	if r.GetProductId() != product || r.AmountMinor == nil || r.Currency != "USD" || r.GetOfferRevision() < 1 {
+	if r.GetProductId() != product || r.AmountMinor == nil || r.GetCurrency() != "USD" || r.GetOfferRevision() < 1 {
 		return 0, logic.ErrInvalidReply
 	}
-	return *r.AmountMinor, nil
+	return r.GetAmountMinor(), nil
 }
 
 type refusal int

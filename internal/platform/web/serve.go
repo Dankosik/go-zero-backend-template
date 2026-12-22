@@ -82,7 +82,10 @@ func (s *Server) Serve(startup context.Context) error {
 	if err != nil {
 		return err
 	}
-	server := &http.Server{Handler: http.HandlerFunc(routes.Serve)}
+	server := &http.Server{
+		Handler:           http.HandlerFunc(routes.Serve),
+		ReadHeaderTimeout: min(time.Duration(s.config.TimeoutMillis)*time.Millisecond, headerLimit),
+	}
 	configureServer(server, s.config)
 	if s.identity != nil {
 		server.Protocols = new(http.Protocols)

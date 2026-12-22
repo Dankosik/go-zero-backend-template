@@ -1,6 +1,7 @@
 package svc_test
 
 import (
+	"errors"
 	"testing"
 
 	"example.com/backend/examples/invitations/internal/svc"
@@ -75,7 +76,7 @@ func TestInvitationCaller(t *testing.T) {
 				tt.change(&tt.caller)
 			}
 			got, err := tt.caller.Candidate(tt.action)
-			if err != svc.ErrForbidden || got != (svc.Actor{}) {
+			if !errors.Is(err, svc.ErrForbidden) || got != (svc.Actor{}) {
 				t.Fatalf("candidate = %+v, %v, want no actor and forbidden", got, err)
 			}
 		})

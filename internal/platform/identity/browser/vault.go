@@ -67,7 +67,7 @@ func (s *Server) seal(row session, pair tokens) ([]byte, error) {
 	if err != nil {
 		return nil, identity.ErrUnavailable
 	}
-	return aead.Seal(nil, nil, data, binding), nil
+	return aead.Seal(nil, nil, data, binding), nil //nolint:gosec // G407: cipher.NewGCMWithRandomNonce generates the nonce
 }
 
 func (s *Server) open(row session, sealed []byte) (tokens, error) {

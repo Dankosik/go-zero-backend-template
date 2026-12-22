@@ -19,6 +19,6 @@ func (s Service) GetOffer(_ context.Context, req *catalogv1.GetOfferRequest) (*c
 		return nil, status.Error(codes.NotFound, "unknown product")
 	}
 	return &catalogv1.GetOfferResponse{
-		ProductId: req.ProductId, AmountMinor: new(s.AmountMinor), Currency: "USD", OfferRevision: new(int64(7)),
+		ProductId: req.GetProductId(), AmountMinor: new(s.AmountMinor), Currency: "USD", OfferRevision: new(int64(7)),
 	}, nil
 }

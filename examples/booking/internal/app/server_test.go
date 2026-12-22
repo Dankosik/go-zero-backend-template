@@ -14,7 +14,6 @@ import (
 	"example.com/backend/examples/booking/internal/app"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/telemetry"
 	"example.com/backend/internal/platform/web"
 
@@ -24,10 +23,8 @@ import (
 
 func validConfig() app.Config {
 	c := app.Config{
-		Server: local.Server{
-			ListenOn: "127.0.0.1:8444", MaxBytes: 4096, MaxConcurrent: 8,
-			TimeoutMillis: 2000, ShutdownWaitMillis: 5000,
-		},
+		ListenOn: "127.0.0.1:8444", MaxBytes: 4096, MaxConcurrent: 8,
+		TimeoutMillis: 2000, ShutdownWaitMillis: 5000,
 	}
 	c.Identity.Profile = identity.Profile{ClientID: "booking-web", Audience: "booking-api"}
 	return c

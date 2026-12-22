@@ -50,12 +50,12 @@ func prevLock(issuer, clientID string, sessionHash []byte) (int32, int32) {
 	h.Write([]byte("prev\x00" + issuer + "\x00" + clientID + "\x00"))
 	h.Write(sessionHash)
 	sum := h.Sum(nil)
-	return int32(binary.BigEndian.Uint32(sum[:4])), int32(binary.BigEndian.Uint32(sum[4:8]))
+	return int32(binary.BigEndian.Uint32(sum[:4])), int32(binary.BigEndian.Uint32(sum[4:8])) //nolint:gosec // G115: bit-preserving advisory lock key
 }
 
 func sidLock(issuer, clientID, sid string) int64 {
 	sum := sha256.Sum256([]byte(issuer + "\x00" + clientID + "\x00" + sid))
-	return int64(binary.BigEndian.Uint64(sum[:8]))
+	return int64(binary.BigEndian.Uint64(sum[:8])) //nolint:gosec // G115: bit-preserving advisory lock key
 }
 
 func scanSession(r pgx.Row, dst *session) ([]byte, bool, error) {

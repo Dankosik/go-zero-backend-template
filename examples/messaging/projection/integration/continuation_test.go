@@ -39,8 +39,8 @@ func check(t *testing.T, err error) {
 func message(t *testing.T, draft string, revision int64, quantity int32) event.Message {
 	t.Helper()
 	payload := &v1.OrderDrafted{
-		DraftId: draft, ProductId: "81254c63-9f7d-46c1-8134-479092e76ebb", Quantity: proto.Int32(quantity),
-		Currency: "USD", AmountMinor: proto.Int64(120 * int64(quantity)), OfferRevision: proto.Int64(8),
+		DraftId: draft, ProductId: "81254c63-9f7d-46c1-8134-479092e76ebb", Quantity: new(quantity),
+		Currency: "USD", AmountMinor: new(120 * int64(quantity)), OfferRevision: proto.Int64(8),
 	}
 	id, err := uuid.NewV7()
 	check(t, err)

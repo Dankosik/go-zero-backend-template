@@ -146,6 +146,7 @@ func (s *Server) Config(role string) jetstream.Config {
 }
 
 func (s *Server) run(t testing.TB, name string, args ...string) ([]byte, error) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)

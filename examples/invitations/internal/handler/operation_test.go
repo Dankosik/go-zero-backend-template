@@ -59,7 +59,10 @@ func authenticate(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func authorize(ctx context.Context, action svc.Action) (svc.Actor, error) {
-	who := ctx.Value(actorKey{}).(svc.Actor)
+	who, ok := ctx.Value(actorKey{}).(svc.Actor)
+	if !ok {
+		return svc.Actor{}, svc.ErrForbidden
+	}
 	switch {
 	case who.PrincipalID == "unavailable":
 		return svc.Actor{}, svc.ErrDependencyUnavailable
