@@ -6,7 +6,7 @@
 
 Use Valkey for local provisioning and direct go-redis for a narrow common protocol surface. Allow an operator-managed Redis deployment after compatibility tests and license review. Services without the capability require neither. An optional cache cannot authorize a price, payment or replay.
 
-Use the [client](../../internal/platform/redis/README.md) directly in commands that need it. The [display policy](../../examples/notes/internal/notes/display.go) stays with the operation. Enable reuse only with an explicit stale-data allowance, trusted time and a bounded origin path. A separate client flag and shared request coalescing wait for an independent consumer or measured need. See the [failure exercises](../../tests/data.md#optional-display).
+Use the [client](../../internal/platform/redis/README.md) (supporting verified DNS and non-wildcard IP TLS targets via `endpoint.Target`) and the shared [display cache-aside package](../../internal/platform/redis/display/README.md) directly in commands that need bounded display reuse. The [display policy](../../examples/notes/internal/notes/display.go) (projection, key scope, `MaxAge`, authorization, primary queries and pool reservation) stays with the operation. Enable reuse only with an explicit stale-data allowance, trusted time and a bounded origin path; omitting `Cache` keeps the display path serving bounded primary reads in `cache_bypass` mode. A separate client flag and shared request coalescing wait for an independent consumer or measured need. See the [failure exercises](../../tests/data.md#optional-display).
 
 ## Alternatives and consequences
 

@@ -20,7 +20,7 @@ Pick the user action first. Each row links to the implementation, an application
 | Notify another service after commit | [Outbox](internal/platform/outbox/) and [Inbox](internal/platform/inbox/) | [Producer and Audit](examples/invitations/events/) | [Delivery and redelivery](examples/invitations/integration/delivery_test.go) |
 | Call another service | [Unary RPC](internal/platform/peer/) | [Quotes and Rates](examples/rpc/) | [Outage and recovery](tests/contract/foundation_test.go) |
 | Sign in from a browser | [OIDC sessions](internal/platform/identity/browser/) | [Browser confirmation](examples/browser-confirm/) | [Provider and browser](tests/authentication/keycloak/) |
-| Cache a display read | [Redis client](internal/platform/redis/) | [Notes](examples/notes/) | [Optional cache](tests/data.md#optional-display) |
+| Cache a display read | [Redis client](internal/platform/redis/) and [display cache](internal/platform/redis/display/) | [Notes](examples/notes/) | [Optional cache](tests/data.md#optional-display) |
 
 Follow the [copy instructions](docs/development/README.md#use-a-pattern-in-a-product) for a standalone HTTP command or a [protected Invitations API](examples/invitations/README.md) with optional jobs or events. Your product owns the source, dependencies, permissions, SQL history and deployment. Keep synthetic identities and fault controls in tests. Local mail delivery is verified against a TLS provider fixture; [live provider acceptance and event-driven mail](docs/roadmap.md#p2-deliver-an-email-and-reuse-the-components) remain separate checks.
 

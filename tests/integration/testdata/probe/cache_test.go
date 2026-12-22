@@ -24,7 +24,7 @@ import (
 
 const display = "/v1/notes/display"
 
-func key(id int) string { return fmt.Sprintf("local:notes:display:v1:1:public:ru:%d", id) }
+func key(id int) string { return fmt.Sprintf("local:notes:display:v2:1:public:ru:%d", id) }
 
 func cacheConfig() cache.Config {
 	return cache.Config{
@@ -52,15 +52,20 @@ func operator(t *testing.T) *redis.Client {
 	cfg.Username = "operator"
 	cfg.Password = string(password)
 	cfg.MaxRetries = -1
+	cfg.DialTimeout = time.Second
 	cfg.ReadTimeout = time.Second
 	cfg.WriteTimeout = time.Second
 	c := redis.NewClient(&cfg)
 	t.Cleanup(func() { _ = c.Close() })
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	for c.Ping(ctx).Err() != nil {
+	for {
+		err := c.Ping(ctx).Err()
+		if err == nil {
+			break
+		}
 		if ctx.Err() != nil {
-			t.Fatal("Valkey not accepting authenticated TLS connections")
+			t.Fatalf("Valkey not accepting authenticated TLS connections (%T)", err)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -107,7 +112,7 @@ func TestValkey(t *testing.T) {
 	if _, ok := errors.AsType[x509.UnknownAuthorityError](openCache(t, bad).Get(ctx, k).Err()); !ok {
 		t.Fatal("untrusted CA was not rejected")
 	}
-	for _, err := range []error{client.Get(ctx, "local:other:display:v1:1:public:ru:1").Err(), client.Do(ctx, "INCR", k).Err()} {
+	for _, err := range []error{client.Get(ctx, "local:other:display:v2:1:public:ru:1").Err(), client.Do(ctx, "INCR", k).Err()} {
 		if err == nil || !strings.HasPrefix(err.Error(), "NOPERM") {
 			t.Fatal("expected a specific ACL denial")
 		}
@@ -120,6 +125,56 @@ func TestValkey(t *testing.T) {
 	if op.Do(ctx, "ACL", "LOG", "RESET").Err() != nil {
 		t.Fatal("ACL log reset failed")
 	}
+}
+
+func TestValkeyDNS(t *testing.T) {
+	ctx := t.Context()
+	op := operator(t)
+	cfg := cacheConfig()
+	cfg.Address = "valkey.test:6380"
+	client := openCache(t, cfg)
+	k := key(101)
+	if !errors.Is(client.Get(ctx, k).Err(), redis.Nil) {
+		t.Fatal("expected cold miss over DNS TLS")
+	}
+	if client.Set(ctx, k, "dns", time.Second).Err() != nil {
+		t.Fatal("DNS SET failed")
+	}
+	if got, err := client.Get(ctx, k).Result(); err != nil || got != "dns" {
+		t.Fatal("DNS GET failed")
+	}
+	if client.Del(ctx, k).Val() != 1 {
+		t.Fatal("DNS DEL failed")
+	}
+	wrong := cfg
+	wrong.Address = "other.test:6380"
+	if hostErr, ok := errors.AsType[x509.HostnameError](openCache(t, wrong).Get(ctx, k).Err()); !ok || hostErr.Host != "other.test" {
+		t.Fatal("expected DNS SAN mismatch at same IP")
+	}
+	checkACL(t, op)
+}
+
+func TestNoCache(t *testing.T) {
+	ctx := t.Context()
+	awaitReady(t, api)
+	observer := session(t, "postgres")
+	execSQL(t, observer, "SELECT public.pg_stat_statements_reset()")
+	first := request(ctx, api, display, item(110))
+	first.expect(t, 200, representation(110))
+	if first.header.Get("Cache-Control") != "no-store" {
+		t.Fatal("missing Cache-Control no-store on cache-less display")
+	}
+	if reads(t, observer) != 1 {
+		t.Fatal("expected one source read on cache-less display")
+	}
+	request(ctx, api, display, item(110)).expect(t, 200, representation(110))
+	if reads(t, observer) != 2 {
+		t.Fatal("expected direct primary read without cache")
+	}
+	request(ctx, api, rename, change(110, 1, 110, "nocache")).expect(t, 200, `{"revision":2}`)
+	time.Sleep(55 * time.Millisecond)
+	request(ctx, api, display, item(110)).expect(t, 200, `{"title":"nocache","revision":2}`)
+	get(ctx, api, "/readyz").expect(t, 200, "")
 }
 
 func reads(t *testing.T, c *pgx.Conn) int {
@@ -141,7 +196,11 @@ func TestDisplay(t *testing.T) {
 	op := operator(t)
 	observer := session(t, "postgres")
 	execSQL(t, observer, "SELECT public.pg_stat_statements_reset()")
-	request(ctx, api, display, item(1)).expect(t, 200, representation(1))
+	first := request(ctx, api, display, item(1))
+	first.expect(t, 200, representation(1))
+	if first.header.Get("Cache-Control") != "no-store" {
+		t.Fatal("missing Cache-Control no-store on cold display")
+	}
 	if reads(t, observer) != 1 {
 		t.Fatal("cold miss did not cause exactly one source read")
 	}
@@ -154,37 +213,53 @@ func TestDisplay(t *testing.T) {
 		t.Fatal("missing bounded fill")
 	}
 	execSQL(t, observer, "BEGIN; LOCK TABLE app.note IN ACCESS EXCLUSIVE MODE")
-	request(ctx, replica, display, item(1)).expect(t, 200, representation(1))
+	warm := request(ctx, replica, display, item(1))
+	warm.expect(t, 200, representation(1))
+	if warm.header.Get("Cache-Control") != "no-store" {
+		t.Fatal("missing Cache-Control no-store on warm display")
+	}
 	execSQL(t, observer, "ROLLBACK")
 	if reads(t, observer) != 1 {
 		t.Fatal("cache hit entered SQL")
 	}
-	for _, invalid := range []string{"", "{}", probe.Marker, strings.Repeat("x", 4097), "format", "space_id", "visibility", "locale", "id", "title", "revision", "unknown", "future", "old"} {
+	for _, invalid := range []string{"", "{}", probe.Marker, strings.Repeat("x", 4097), strings.Repeat("y", 8192), "format", "key", "space_id", "visibility", "locale", "id", "title", "revision", "unknown_envelope", "unknown_value", "future", "old"} {
 		value := invalid
-		var dto map[string]any
-		if json.Unmarshal(raw, &dto) != nil {
+		var env map[string]any
+		if json.Unmarshal(raw, &env) != nil {
 			t.Fatal("stored representation cannot be decoded")
 		}
-		dto["title"] = "wrong"
-		dto["sampled_before_ms"] = time.Now().UnixMilli()
-		switch invalid {
-		case "format", "id", "space_id":
-			dto[invalid] = 2
-		case "visibility", "locale", "unknown":
-			dto[invalid] = "private"
-		case "title":
-			delete(dto, "title")
-		case "revision":
-			dto["revision"] = 0
-		case "old":
-			dto["sampled_before_ms"] = time.Now().UnixMilli() - 1949
-		case "future":
-			dto["sampled_before_ms"] = time.Now().UnixMilli() + 60000
-		default:
-			dto = nil
+		inner, ok := env["value"].(map[string]any)
+		if !ok {
+			t.Fatal("stored envelope missing value")
 		}
-		if dto != nil {
-			encoded, err := json.Marshal(dto)
+		inner["title"] = "wrong"
+		env["sampled_before_ms"] = time.Now().UnixMilli()
+		switch invalid {
+		case "format":
+			env["format"] = 2
+		case "key":
+			env["key"] = key(2)
+		case "unknown_envelope":
+			env["unknown"] = "private"
+		case "id", "space_id":
+			inner[invalid] = 2
+		case "visibility", "locale":
+			inner[invalid] = "private"
+		case "unknown_value":
+			inner["unknown"] = "private"
+		case "title":
+			delete(inner, "title")
+		case "revision":
+			inner["revision"] = 0
+		case "old":
+			env["sampled_before_ms"] = time.Now().UnixMilli() - 1949
+		case "future":
+			env["sampled_before_ms"] = time.Now().UnixMilli() + 60000
+		default:
+			env = nil
+		}
+		if env != nil {
+			encoded, err := json.Marshal(env)
 			if err != nil {
 				t.Fatal("fixture encoding failed")
 			}
@@ -197,6 +272,10 @@ func TestDisplay(t *testing.T) {
 		request(ctx, api, display, item(1)).expect(t, 200, representation(1))
 		if reads(t, observer) != before+1 {
 			t.Fatal("invalid entry did not use authoritative data")
+		}
+		request(ctx, replica, display, item(1)).expect(t, 200, representation(1))
+		if reads(t, observer) != before+1 {
+			t.Fatal("invalid or oversized entry was not repaired into a warm cache hit")
 		}
 		time.Sleep(55 * time.Millisecond)
 	}
@@ -220,7 +299,7 @@ func TestDisplay(t *testing.T) {
 
 func TestCacheDenied(t *testing.T) {
 	op := operator(t)
-	dto := fmt.Sprintf(`{"format":1,"id":1,"space_id":1,"visibility":"public","locale":"ru","revision":2,"title":"revised","sampled_before_ms":%d}`, time.Now().UnixMilli())
+	dto := fmt.Sprintf(`{"format":1,"key":%q,"sampled_before_ms":%d,"value":{"id":1,"space_id":1,"visibility":"public","locale":"ru","revision":2,"title":"revised"}}`, key(1), time.Now().UnixMilli())
 	if op.Set(t.Context(), key(1), dto, time.Minute).Err() != nil {
 		t.Fatal("missing warm denial control")
 	}
@@ -360,7 +439,9 @@ func TestCacheRecovery(t *testing.T) {
 	if op.PTTL(ctx, key(80)).Val() <= 0 {
 		t.Fatal("process did not resume filling cache")
 	}
+	execSQL(t, observer, "BEGIN; LOCK TABLE app.note IN ACCESS EXCLUSIVE MODE")
 	request(ctx, replica, display, item(80)).expect(t, 200, representation(80))
+	execSQL(t, observer, "ROLLBACK")
 	if reads(t, observer) != before+1 {
 		t.Fatal("cache hits did not recover across replicas")
 	}
