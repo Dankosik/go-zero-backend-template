@@ -323,15 +323,64 @@ func startJobSpan(ctx context.Context, job *rivertype.JobRow, parent, opRef stri
 		trace.WithLinks(trace.Link{SpanContext: remote}), trace.WithAttributes(attrs...))
 }
 
+type ReasonError interface {
+	error
+	JobReason() string
+}
+
+type safeTokenError string
+
+func (e safeTokenError) Error() string { return string(e) }
+
+func validReasonToken(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLower && !isDigit {
+				return false
+			}
+			continue
+		}
+		if !isLower && !isDigit && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func directSafeReason(err error) (error, bool) {
+	switch err {
+	case ErrNotAuthorized, ErrBrokerUnavailable, ErrRejected, ErrUnconfirmed,
+		ErrMailRejected, ErrMailAuthOrDomain, ErrMailRateLimited, ErrMailUnavailable,
+		ErrMailUnconfirmed, ErrMailInvalidReply, ErrMailConcurrent, ErrMailConflict,
+		ErrMailRenderFailed, ErrMailReconciliationRequired, ErrMailRevokedAfterUncertain,
+		ErrMailRecipientMissing, ErrMailSourceUnavailable:
+		return err, true
+	}
+	if re, ok := err.(ReasonError); ok {
+		if _, wraps := err.(interface{ Unwrap() error }); wraps {
+			return nil, false
+		}
+		if _, wraps := err.(interface{ Unwrap() []error }); wraps {
+			return nil, false
+		}
+		code := re.JobReason()
+		if validReasonToken(code) && re.Error() == code {
+			return safeTokenError(code), true
+		}
+	}
+	return nil, false
+}
+
 func safeReason(err error) (error, bool) {
 	for ; err != nil; err = errors.Unwrap(err) {
-		switch err {
-		case ErrNotAuthorized, ErrBrokerUnavailable, ErrRejected, ErrUnconfirmed,
-			ErrMailRejected, ErrMailAuthOrDomain, ErrMailRateLimited, ErrMailUnavailable,
-			ErrMailUnconfirmed, ErrMailInvalidReply, ErrMailConcurrent, ErrMailConflict,
-			ErrMailRenderFailed, ErrMailReconciliationRequired, ErrMailRevokedAfterUncertain,
-			ErrMailRecipientMissing, ErrMailSourceUnavailable:
-			return err, true
+		if reason, ok := directSafeReason(err); ok {
+			return reason, true
 		}
 	}
 	return nil, false
@@ -346,7 +395,7 @@ func classifyFailure(ctx context.Context, err error) (string, error) {
 			}
 			return "cancelled", river.JobCancel(errFailed)
 		}
-		if reason, ok := safeReason(err); ok && reason == err {
+		if reason, ok := directSafeReason(err); ok {
 			return "failed", reason
 		}
 		switch err {

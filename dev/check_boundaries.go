@@ -63,7 +63,11 @@ func check(target []string) error {
 					strings.HasPrefix(dep, module+"internal/platform/mail/template") ||
 					strings.HasPrefix(dep, module+"internal/platform/mail/worker") ||
 					strings.HasPrefix(dep, module+"internal/platform/mail/resend") ||
-					strings.HasPrefix(dep, module+"internal/platform/mail/recover") {
+					strings.HasPrefix(dep, module+"internal/platform/mail/recover") ||
+					strings.HasPrefix(dep, module+"examples/payments/worker") ||
+					strings.HasPrefix(dep, module+"examples/payments/httpprovider") ||
+					strings.HasPrefix(dep, module+"examples/payments/provider") ||
+					strings.HasPrefix(dep, module+"examples/payments/recover") {
 					return fmt.Errorf("%s links %s", name, dep)
 				}
 			}

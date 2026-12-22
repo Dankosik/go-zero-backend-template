@@ -1,0 +1,14 @@
+Profile: local
+ListenOn: 127.0.0.1:18090
+TimeoutMillis: 2000
+MaxBytes: 4096
+MaxConcurrent: 32
+TenantID: 10000000-0000-4000-8000-0000000000aa
+PrincipalID: 20000000-0000-4000-8000-0000000000bb
+Postgres:
+  Address: 127.0.0.1:5432
+  Database: payments
+  User: payments_app
+  PasswordFile: /run/secrets/payments_app_password
+  CAFile: /run/secrets/postgres_ca.crt
+  MaxConns: 8
