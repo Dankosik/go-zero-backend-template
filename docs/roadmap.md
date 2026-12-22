@@ -29,7 +29,7 @@ Evidence applies to the revision and environment tested. Local checks, hosted CI
 
 Judge [reuse in the next service](vision.md#design-for-the-next-service) alongside the behavior checks.
 
-1. **Find and adopt.** From the guide, a new agent can locate the source, dependencies, configuration and working example. It is clear what to copy, what the product supplies and which pieces are test-only.
+1. **Find and adopt.** From the guide, a new agent can locate the source, dependencies, configuration and working example. The agent can [take the library whole or select packages](decisions/003-distribution.md) and identify what the product supplies and which pieces are test-only.
 2. **Verify the effect.** A real request or job exercises the implementation the product takes. Check the caller’s result and the actual effect. A representative failure is diagnosable and has a safe next action. A positive control still succeeds.
 3. **Change the business rule.** A second use keeps the same technical mechanism without introducing unrelated infrastructure. Identify any repeated technical decisions and explain why they remain with the caller.
 4. **Locate the fix.** A correction to shared behavior has one implementation within the product. Verify it through the affected callers. Independent products can port it selectively.
@@ -46,7 +46,7 @@ Apply the [source ownership decision](decisions/003-distribution.md) to all mech
 
 ### Integration and exit
 
-Use the [copy guide](development/README.md) in a fresh module. Check that the selected packages build and test independently. Change a rule, regenerate from the copied contract and [port a fix](development/README.md#port-a-fix). Verify that the application can run without this checkout and that each selected process links only the integrations it needs. Keep synthetic identities and fault controls in [test fixtures](../tests/fixtures/).
+Use the [copy guide](development/README.md) in a fresh module. Build and test the adopted source. Change a rule, regenerate from the copied contract and [port a fix](development/README.md#port-a-fix). Verify that the application runs without this checkout and that each process links only the integrations it needs, even when the product owns the whole library. Keep synthetic identities and fault controls in [test fixtures](../tests/fixtures/).
 
 Use [ordinary Go packages](decisions/009-repository.md), [standard contract tools](../dev/README.md) and [one Dockerfile](decisions/010-build.md). Verify the release artifacts, data recovery and recipients of the [actual product](operations/release.md) separately.
 
@@ -110,7 +110,7 @@ The [backend handoff](decisions/007-release.md) ends at the running server contr
 
 | Task | Backend deliverable | Acceptance |
 | --- | --- | --- |
-| **P4.1 Independent adoption** | A product with its own code and tests. | Build, test and run without the original checkout, a custom assembly command or a central library release. |
+| **P4.1 Independent adoption** | A product that owns the whole library or a selected subset and shares fixes across its callers. | Build, test and run the chosen product without the template checkout, a custom assembly command or a template release. |
 | **P4.2 Schema and data** | Migration inputs, grants, verification queries and recovery guidance. | Rehearse a populated change and interruption. Identify safe rollback and forward repair using real product obligations. |
 | **P4.3 Trust and providers** | Required inputs for identity, discovery, certificates and mail. | Exercise missing and incorrect inputs. Identify checks still requiring a configured environment or an approved account. |
 | **P4.4 Operations** | Diagnostic signals, application dashboards, alert rules and instructions for retry or escalation. | An operator can locate a dependency failure, uncertain result or stalled job and determine the next safe action. |

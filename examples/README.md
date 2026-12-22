@@ -2,6 +2,8 @@
 
 Start with the [action and test index](../README.md#create-a-product) and [copy guide](../docs/development/README.md). Each example owns its business decisions and contracts. The [platform](../internal/platform/README.md) supplies the reusable mechanisms. Keep example-specific integration tests and [fixtures](../tests/fixtures/) in the test environment.
 
+The package lists in the examples show how to take a subset. A product that already owns the [whole library](../docs/decisions/003-distribution.md) can import those packages directly. When adding a second service, reuse the product's copy and bring over the new service's contracts, settings, SQL and application code.
+
 | Start here | Decision to study |
 | --- | --- |
 | [Standalone](standalone/) | How to mount a single JSON operation and change its rule. [Run it locally](../README.md#first-request). |

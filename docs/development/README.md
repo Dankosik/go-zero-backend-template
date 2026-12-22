@@ -4,7 +4,12 @@
 
 ## Use a pattern in a product
 
-Pick [Standalone](#take-the-http-operation) for anonymous loopback HTTP or [Invitations](#take-the-protected-operation) for a protected PostgreSQL write. Each recipe takes whole directories, keeps package paths relative to the module and uses the same [regeneration and build steps](#generate-the-http-bindings). For an existing product, [port the relevant change](#port-a-fix) instead of replacing its module or migration history.
+Pick [Standalone](#take-the-http-operation) for anonymous loopback HTTP or [Invitations](#take-the-protected-operation) for a protected PostgreSQL write. Decide how much of [the library](../../internal/platform/README.md) the product will own. Both paths use the same [regeneration and build steps](#generate-the-http-bindings).
+
+* **Selected packages.** Follow the recipe as written. It includes the dependencies of the chosen example. When adapting it, take the internal packages needed by both the operation and its portable tests.
+* **Whole library.** Follow the same recipe and [include the rest of the library](#include-the-whole-library) before changing imports. Services share this copy. Each command still chooses which components to start.
+
+These recipes create a fresh module. In an existing product, reuse its shared packages and [port the relevant changes](#port-a-fix) without overwriting local edits or applied migrations.
 
 Use Bash with Perl, Go and the [pinned generators](#set-up-the-tools) on PATH. Start in the template root. Keep the same shell for the selected blocks. The following creates a fresh product outside the checkout. The license and module files preserve notices and initial dependency versions.
 
@@ -103,7 +108,7 @@ cp deploy/valkey.conf "$product/deploy/"
 
 Keep the base and extension directories intact. Run the selected migrator from `examples/invitations`. It reads both migration directories in version order and checks both `verify.sql` files. Jobs and Events each supply version 00003. Choose one. For a fresh product, continue to [generation](#generate-the-http-bindings).
 
-**Adding delivery later.** A base-only `go mod tidy` removes River. After copying the extension and rewriting imports, run this once in the product module before the next tidy. Review the dependency diff and the [pinned migration plan](../../internal/platform/jobs/migrate/river.go) if the product already uses River.
+**Adding delivery later.** With only the base packages, `go mod tidy` removes River. A full library copy retains it. If River is absent, run this once in the product module after copying the extension and rewriting imports, before the next tidy. If the product already uses River, review its versions against the [pinned migration plan](../../internal/platform/jobs/migrate/river.go).
 
 ```bash
 go get github.com/riverqueue/river{,/riverdriver/riverpgxv5}@v0.51.2
@@ -111,9 +116,19 @@ go get github.com/riverqueue/river{,/riverdriver/riverpgxv5}@v0.51.2
 
 Preserve applied SQL. Provision the worker role and check the new migration plan against the existing database before enabling either writer. Existing invitations retain their original decisions. Adding a producer affects new writes.
 
+### Include the whole library
+
+For a fresh product taking all of `internal/platform`, run this once from the template root after copying the example. Skip this step for a selected subset.
+
+```bash
+cp -R "$p/." "$product/$p/"
+```
+
+This copies the library, including its portable tests and reference SQL. Keep one copy under the product root and import it from the commands that need it. Choose application contracts, configuration, migration history and processes separately. For example, the two Invitations extensions still supply competing migration versions even when both sets of library packages are available.
+
 ### Generate the HTTP bindings
 
-Switch to the new module. The remaining steps use only the product, installed tools and module dependencies. Change the import prefix in Go files, Protobuf `go_package` options and Buf configurations together.
+If you chose the [whole library](#include-the-whole-library), finish copying it before switching to the new module. The remaining steps use only the product, installed tools and module dependencies. Change the import prefix in Go files, Protobuf `go_package` options and Buf configurations together.
 
 ```bash
 cd "$product"
@@ -153,7 +168,9 @@ go build -mod=readonly ./...
 
 Keep the generated files, `go.mod` and `go.sum`. Review the resolved dependencies and remove any local replacements. Use the same Buf command after changing an event. In the template checkout, [use Just](../../dev/README.md#mapping-goctl-to-this-repository) for regeneration.
 
-The [Invitations adoption test](../../tests/adoption/invitations_adoption_test.go) checks the product at three levels. Its [test helpers](../../tests/fixtures/adoptiontest/modules.go) parse the module requirements and inspect the modules linked into each binary. Use `go list -deps` to check individual packages within the same module. Keep these helpers in the template test suite.
+The [Invitations adoption test](../../tests/adoption/invitations_adoption_test.go) exercises a selected set of packages. Its [test helpers](../../tests/fixtures/adoptiontest/modules.go) check the resulting module and binaries. Keep these helpers in the template test suite.
+
+With the whole library, `go mod tidy` accounts for packages and tests outside the chosen command. Review those dependencies as part of the product's maintenance cost. Inspect the command separately with `go list -deps` and the built binary with `go version -m`. For example, Standalone should still answer the [first request](../../README.md#first-request) without a database or broker.
 
 ### Run and verify the API
 
@@ -178,6 +195,8 @@ fi
 4. Change the [recipient rule](../../examples/invitations/internal/svc/email.go), add positive and negative operation tests and regenerate. For example, restrict addresses with a plus sign to the `+invite` suffix and add an optional source field to the request. The template's [independent adoption test](../../tests/adoption/invitations_adoption_test.go) demonstrates the three builds. Keep its credentials, fault injection and [test fixtures](../../tests/fixtures/) outside the product.
 
 ### Port a fix
+
+Within one product, correct the shared package once, test the affected callers and rebuild the binaries that use it. For a separate product, bring over the fix and its regression test only where the same failure applies.
 
 Reproduce the failure in the product first. For example, test a repeated charset parameter with [the web decoder cases](../../internal/platform/web/json_test.go). Port the matching [decoder](../../internal/platform/web/json.go) change and repeat the mounted request. Expect 415 for the duplicate and a valid response for a single supported charset. Retain the product's rules and configuration.
 

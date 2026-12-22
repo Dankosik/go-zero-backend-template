@@ -26,7 +26,7 @@ For a separate subscriber, follow the [process rehearsal](../../../tests/e2e/REA
 3. [Audit](../../../examples/messaging/audit/README.md) commits its receipt and local effect together before acknowledging. Restart after commit and before acknowledgement. Verify redelivery against one stored effect. A conflicting duplicate requires investigation.
 4. Keep recovery available if normal consumption stops. Check the [reconciliation result](../../../internal/platform/inbox/reconcile/README.md#read-the-result) and verify the subscriber's own records.
 
-Take just the transaction, configuration, SQL and tests that the product needs. Define product contracts and review generated bindings. Leave test identities, process barriers, broker credentials and shop data in the fixture.
+The product can [own the whole library or selected packages](../../decisions/003-distribution.md). Choose the transactions, configuration, SQL and tests for the obligations the product accepts. Define product contracts and review generated bindings. Leave test identities, process barriers, broker credentials and shop data in the fixture.
 
 ## Check the command boundary
 
