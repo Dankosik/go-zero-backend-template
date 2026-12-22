@@ -47,6 +47,7 @@ var (
 	ErrMailReconciliationRequired = errors.New("mail_reconciliation_required")
 	ErrMailRevokedAfterUncertain  = errors.New("mail_revoked_after_uncertain")
 	ErrMailRecipientMissing       = errors.New("mail_recipient_missing")
+	ErrMailSourceUnavailable      = errors.New("mail_source_unavailable")
 	errStartup                    = errors.New("job_startup_failed")
 	errFailed                     = errors.New("job_failed")
 	errPanic                      = errors.New("job_panic")
@@ -329,7 +330,7 @@ func safeReason(err error) (error, bool) {
 			ErrMailRejected, ErrMailAuthOrDomain, ErrMailRateLimited, ErrMailUnavailable,
 			ErrMailUnconfirmed, ErrMailInvalidReply, ErrMailConcurrent, ErrMailConflict,
 			ErrMailRenderFailed, ErrMailReconciliationRequired, ErrMailRevokedAfterUncertain,
-			ErrMailRecipientMissing:
+			ErrMailRecipientMissing, ErrMailSourceUnavailable:
 			return err, true
 		}
 	}

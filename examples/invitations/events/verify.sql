@@ -34,4 +34,5 @@ AND (
     ]
     FROM pg_catalog.pg_constraint
     WHERE conrelid = 'app.outbox_publication'::regclass AND contype IN ('c', 'p', 'u')
-);
+)
+AND to_regclass('app.mail_deliveries') IS NULL;

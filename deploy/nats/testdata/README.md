@@ -21,6 +21,8 @@ The server maps client certificate subjects to users. Each user has a separate r
 | `audit_recovery` | Ordinary lookup and info for `ORDERS` and `JS_ADVISORIES`, primary audit consumer info |
 | `js_provisioner` | Stream management for this isolated server and consumer management for `ORDERS` |
 
+`StartInvitations` provisions `INVITATIONS` (`invitations.created.v1`), `AUDIT_INVITATION_CREATED` (for `audit_sub`), `MAIL_INVITATION_CREATED` (for `mail_sub`, using [mail.json](mail.json)), and `JS_ADVISORIES` capturing max-delivery advisories for both durables. Each subscriber identity can only access its own durable consumer and reply inbox.
+
 `StartProjection` adds `orders.amended.v1` to `ORDERS` and its producer's permissions. It issues separate credentials to `projection_sub` on `PROJECTION_ORDERS`, `projection_pub` on `projection.applied.v1` and `projection_recovery` for `PROJECTIONS`. Recovery authorizations cover a whole stream, including its extra subject.
 
 The [subscriber commit check](../../../tests/resilience/subscriber_test.go) uses a separate `audit_observer` certificate issued by `StartProjection`. This observer can read the primary Audit consumer's acknowledgement signals and its own reply inbox. It cannot publish.

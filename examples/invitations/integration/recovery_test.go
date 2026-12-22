@@ -104,6 +104,19 @@ func TestInvitationDispatch(t *testing.T) {
 	admin, err := pgx.Connect(ctx, cluster.AdminDSN("invitations"))
 	check(t, err)
 	defer admin.Close(t.Context())
+	jobsVerify, err := os.ReadFile("../jobs/verify.sql")
+	check(t, err)
+	expect(t, admin, string(jobsVerify))
+	mutTx, err := admin.Begin(ctx)
+	check(t, err)
+	_, err = mutTx.Exec(ctx, "CREATE TABLE app.outbox_publication (job_id bigint)")
+	check(t, err)
+	var jobsVerifyWithOutbox bool
+	check(t, mutTx.QueryRow(ctx, string(jobsVerify)).Scan(&jobsVerifyWithOutbox))
+	check(t, mutTx.Rollback(ctx))
+	if jobsVerifyWithOutbox {
+		t.Fatal("jobs/verify.sql passed while app.outbox_publication existed")
+	}
 	app, err := postgres.NewPool(ctx, "invitations", cluster.Config("invitations_app"))
 	check(t, err)
 	defer app.Close()
@@ -650,8 +663,8 @@ func TestInvitationDispatch(t *testing.T) {
 	callsBeforeLockExp := mailSrv.Calls()
 	preReached := false
 	runHooked(&queryHook{
-		startMatch: "FROM app.mail_deliveries",
-		endMatch:   "FROM app.invitation_mail_source",
+		startMatch: "dedupe_scope, request_sha256",
+		endMatch:   "dedupe_scope, request_sha256",
 		onStart: func() {
 			_, err := lockConn.Exec(ctx, "UPDATE app.mail_deliveries SET send_by=clock_timestamp()+interval '400 milliseconds' WHERE delivery_id=$1", lockExpirePreDel)
 			recordHookErr(err)
@@ -689,8 +702,8 @@ func TestInvitationDispatch(t *testing.T) {
 	callsBeforeUncExp := mailSrv.Calls()
 	uncExpReached := false
 	runHooked(&queryHook{
-		startMatch: "FROM app.mail_deliveries",
-		endMatch:   "FROM app.invitation_mail_source",
+		startMatch: "dedupe_scope, request_sha256",
+		endMatch:   "dedupe_scope, request_sha256",
 		onStart: func() {
 			_, err := lockConn.Exec(ctx, "UPDATE app.mail_deliveries SET send_by=clock_timestamp()+interval '400 milliseconds' WHERE delivery_id=$1", lockExpireUncDel)
 			recordHookErr(err)
@@ -720,8 +733,8 @@ func TestInvitationDispatch(t *testing.T) {
 	callsBeforeWinExp := mailSrv.Calls()
 	winReached := false
 	runHooked(&queryHook{
-		startMatch: "FROM app.mail_deliveries",
-		endMatch:   "FROM app.invitation_mail_source",
+		startMatch: "dedupe_scope, request_sha256",
+		endMatch:   "dedupe_scope, request_sha256",
 		onStart: func() {
 			_, err := lockConn.Exec(ctx, "UPDATE app.mail_deliveries SET uncertain_since=clock_timestamp()-interval '22 hours'+interval '400 milliseconds' WHERE delivery_id=$1", lockWindowUncDel)
 			recordHookErr(err)
@@ -771,7 +784,7 @@ func TestInvitationDispatch(t *testing.T) {
 	}()
 	callsBeforeRowExp := mailSrv.Calls()
 	runHooked(&queryHook{
-		startMatch: "FROM app.mail_deliveries",
+		startMatch: "dedupe_scope, request_sha256",
 		onStart:    func() { close(rowQueryStarted) },
 	}, `SELECT state IN ('completed','cancelled') FROM app.river_job WHERE args->>'delivery_id'=$1`, lockRowExpDel)
 	check(t, <-lockReleaseDone)

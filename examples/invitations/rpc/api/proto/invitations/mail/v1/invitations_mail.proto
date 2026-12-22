@@ -1,0 +1,26 @@
+syntax = "proto3";
+
+package invitations.mail.v1;
+
+option go_package = "example.com/backend/examples/invitations/rpc/gen/invitationsmailv1";
+
+service InvitationsMailService {
+  rpc GetInvitationMailData(GetInvitationMailDataRequest) returns (GetInvitationMailDataResponse);
+}
+
+enum InvitationMailStatus {
+  INVITATION_MAIL_STATUS_UNSPECIFIED = 0;
+  INVITATION_MAIL_STATUS_ACTIVE = 1;
+  INVITATION_MAIL_STATUS_REVOKED = 2;
+  INVITATION_MAIL_STATUS_EXPIRED = 3;
+}
+
+message GetInvitationMailDataRequest {
+  optional string invitation_id = 1;
+}
+
+message GetInvitationMailDataResponse {
+  optional string invitation_id = 1;
+  optional InvitationMailStatus status = 2;
+  optional string recipient_email = 3;
+}

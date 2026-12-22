@@ -119,13 +119,7 @@ func Parse(m Message) (Identity, error) {
 	if !validReferences(h["ce-source"], h["ce-dataschema"]) {
 		return Identity{}, ErrInvalid
 	}
-	raw := h["ce-time"]
-	layout := microseconds
-	if len(raw) == len(nanoseconds) {
-		layout = nanoseconds
-	}
-	var formatted [len(nanoseconds)]byte
-	if at, err := time.Parse(layout, raw); err != nil || at.IsZero() || string(at.AppendFormat(formatted[:0], layout)) != raw {
+	if _, err := parseTime(h["ce-time"]); err != nil {
 		return Identity{}, ErrInvalid
 	}
 	var revision int64
@@ -150,6 +144,30 @@ func Parse(m Message) (Identity, error) {
 		Revision:    revision,
 		SHA256:      m.PayloadSHA256(),
 	}, nil
+}
+
+func (id Identity) OccurredAt() (time.Time, error) {
+	if !printable(id.TimeRaw) {
+		return time.Time{}, ErrInvalid
+	}
+	decoded, err := decodeAttribute(id.TimeRaw)
+	if err != nil {
+		return time.Time{}, ErrInvalid
+	}
+	return parseTime(decoded)
+}
+
+func parseTime(raw string) (time.Time, error) {
+	layout := microseconds
+	if len(raw) == len(nanoseconds) {
+		layout = nanoseconds
+	}
+	var formatted [len(nanoseconds)]byte
+	at, err := time.Parse(layout, raw)
+	if err != nil || at.IsZero() || string(at.AppendFormat(formatted[:0], layout)) != raw {
+		return time.Time{}, ErrInvalid
+	}
+	return at.UTC(), nil
 }
 
 func (m Message) PayloadSHA256() string {

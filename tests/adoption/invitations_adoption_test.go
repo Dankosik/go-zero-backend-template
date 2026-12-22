@@ -86,7 +86,7 @@ func (l *lab) copyInvitations(t *testing.T, profile string) {
 		product = append(product, "jobs")
 		platform = append(platform, "jobs", "mail")
 	case "events":
-		product = append(product, "events/cmd", "events/api", "events/contract", "events/producer", "events/migrations")
+		product = append(product, "events/cmd/api", "events/cmd/migrate", "events/api", "events/contract", "events/producer", "events/migrations")
 		platform = append(platform, "event", "outbox/record", "jobs/enqueue", "jobs/migrate")
 		files = append(files, productService+"/events/buf.gen.yaml", productService+"/events/verify.sql")
 	}

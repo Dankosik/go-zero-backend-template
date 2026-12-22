@@ -75,18 +75,20 @@ func Run(ctx context.Context, pool *pgxpool.Pool, transport mailworker.Transport
 	r := jobs.NewRegistry()
 	r.SetStopBudget(mailworker.DefaultSoftStop, mailworker.DefaultDrain)
 	jobs.Register(r, mailenqueue.Queue, maxWorkers, &mailworker.Worker{
-		Pool:        pool,
-		Transport:   transport,
-		Prepare:     prepare,
+		Pool:      pool,
+		Transport: transport,
+		Prepare: func(ctx context.Context, d mailworker.Delivery) (mailworker.Prepared, error) {
+			return prepare(ctx, pool, d)
+		},
 		SendTimeout: sendTimeout,
 	})
 	return jobs.Run(ctx, pool, r)
 }
 
-func prepare(ctx context.Context, tx pgx.Tx, d mailworker.Delivery) (mailworker.Prepared, error) {
+func prepare(ctx context.Context, pool *pgxpool.Pool, d mailworker.Delivery) (mailworker.Prepared, error) {
 	var email string
 	var revoked bool
-	err := tx.QueryRow(ctx, `SELECT email, access_revoked
+	err := pool.QueryRow(ctx, `SELECT email, access_revoked
 		FROM app.invitation_mail_source
 		WHERE id = $1`, d.SourceID).Scan(&email, &revoked)
 	if errors.Is(err, pgx.ErrNoRows) {

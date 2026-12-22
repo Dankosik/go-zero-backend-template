@@ -25,6 +25,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	health "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -166,6 +167,36 @@ func TestTLSRequiresTrustBeforeStartup(t *testing.T) {
 			t.Errorf("accepted invalid peer list %v", peers)
 		}
 	}
+	workerTrust := TLS{CAFile: dir + "/ca.pem", CertFile: dir + "/quotes.test.pem", KeyFile: dir + "/quotes.test.key"}
+	conn, err := ConnectWorkerTLS("invitations", 4096, p, workerTrust, "server.test")
+	if err != nil {
+		t.Fatalf("ConnectWorkerTLS rejected valid worker client: %v", err)
+	}
+	_ = conn.Close()
+	for _, tc := range []struct {
+		name       string
+		peerName   string
+		maxBytes   int64
+		peer       local.Peer
+		serverName string
+	}{
+		{"badName", "Bad", 4096, p, "server.test"},
+		{"smallBytes", "invitations", 128, p, "server.test"},
+		{"largeBytes", "invitations", 2 << 20, p, "server.test"},
+		{"badTarget", "invitations", 4096, local.Peer{Target: "not-an-endpoint", TimeoutMillis: 500}, "server.test"},
+		{"shortTimeout", "invitations", 4096, local.Peer{Target: p.Target, TimeoutMillis: 99}, "server.test"},
+		{"longTimeout", "invitations", 4096, local.Peer{Target: p.Target, TimeoutMillis: 20000}, "server.test"},
+		{"wildcardServer", "invitations", 4096, p, "*.test"},
+	} {
+		t.Run("worker/"+tc.name, func(t *testing.T) {
+			if badConn, err := ConnectWorkerTLS(tc.peerName, tc.maxBytes, tc.peer, workerTrust, tc.serverName); err == nil || badConn != nil {
+				if badConn != nil {
+					_ = badConn.Close()
+				}
+				t.Fatalf("ConnectWorkerTLS accepted invalid %s", tc.name)
+			}
+		})
+	}
 }
 
 func writeMultiPeerCerts(t *testing.T) string {
@@ -258,8 +289,8 @@ func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) 
 		mu.Lock()
 		got := append([]string(nil), seen...)
 		mu.Unlock()
-		if !slices.Equal(got, []string{"portal.test", "probe.test"}) {
-			t.Fatalf("verified identities = %v, want [portal.test probe.test]", got)
+		if !slices.Equal(got, []string{"portal.test", "probe.test", "portal.test", "portal.test"}) {
+			t.Fatalf("verified identities = %v, want [portal.test probe.test portal.test portal.test]", got)
 		}
 		return
 	}
@@ -316,6 +347,25 @@ func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) 
 			t.Fatalf("%s health check failed: %v, %v", role, resp, err)
 		}
 	}
+	workerFiles := TLS{
+		CAFile:   filepath.Join(dir, "ca.pem"),
+		CertFile: filepath.Join(dir, "portal.test.pem"),
+		KeyFile:  filepath.Join(dir, "portal.test.key"),
+	}
+	workerConn, err := ConnectWorkerTLS("invitations", 4096, local.Peer{Target: addr, TimeoutMillis: 100}, workerFiles, "server.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = workerConn.Close() })
+	if resp, err := health.NewHealthClient(workerConn).Check(t.Context(), &health.HealthCheckRequest{}, grpc.WaitForReady(true)); err != nil || resp.GetStatus() != health.HealthCheckResponse_SERVING {
+		t.Fatalf("worker warm health check failed: %v, %v", resp, err)
+	}
+	shortCtx, stopShort := context.WithTimeout(t.Context(), 45*time.Millisecond)
+	resp, err := health.NewHealthClient(workerConn).Check(shortCtx, &health.HealthCheckRequest{})
+	stopShort()
+	if err != nil || resp.GetStatus() != health.HealthCheckResponse_SERVING {
+		t.Fatalf("worker client with 45ms parent deadline failed (unexpected CallerReserve subtraction): %v, %v", resp, err)
+	}
 	for _, rejected := range []string{"other.test", "both.test"} {
 		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 		resp, err := health.NewHealthClient(dial(rejected)).Check(ctx, &health.HealthCheckRequest{})
@@ -323,5 +373,74 @@ func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) 
 		if resp != nil || status.Code(err) != codes.Unavailable {
 			t.Fatalf("%s unexpectedly succeeded: %v, %v", rejected, resp, err)
 		}
+	}
+}
+
+func TestServiceOnlyInterceptor(t *testing.T) {
+	const allowedMethod = "/example.v1.Service/Lookup"
+	for _, bad := range []struct {
+		name    string
+		peers   []string
+		methods []string
+	}{
+		{"no_peers", nil, []string{allowedMethod}},
+		{"no_methods", []string{"worker.test"}, nil},
+		{"bad_method", []string{"worker.test"}, []string{"no-leading-slash"}},
+		{"dup_method", []string{"worker.test"}, []string{allowedMethod, allowedMethod}},
+	} {
+		t.Run("invalid/"+bad.name, func(t *testing.T) {
+			if _, err := ServiceOnlyInterceptor(bad.peers, bad.methods); err == nil {
+				t.Fatalf("accepted invalid config %s", bad.name)
+			}
+		})
+	}
+	interceptor, err := ServiceOnlyInterceptor([]string{"worker.test"}, []string{allowedMethod})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := &grpc.UnaryServerInfo{FullMethod: allowedMethod}
+	called := false
+	next := func(context.Context, any) (any, error) {
+		called = true
+		return "ok", nil
+	}
+	authed := context.WithValue(t.Context(), identityKey{}, "worker.test")
+	cleanMD := metadata.NewIncomingContext(authed, metadata.Pairs(
+		":authority", "server.test",
+		"content-type", "application/grpc",
+		"traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"tracestate", "congo=t61rcWkgMzE",
+	))
+	if reply, err := interceptor(cleanMD, nil, info, next); err != nil || reply != "ok" || !called {
+		t.Fatalf("valid ServiceOnly call failed: reply=%v err=%v called=%v", reply, err, called)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		ctx    context.Context
+		method string
+		want   codes.Code
+	}{
+		{"missing_identity", t.Context(), allowedMethod, codes.PermissionDenied},
+		{"unlisted_peer", context.WithValue(t.Context(), identityKey{}, "other.test"), allowedMethod, codes.PermissionDenied},
+		{"unlisted_method", authed, "/example.v1.Service/Other", codes.PermissionDenied},
+		{"authorization_header", metadata.NewIncomingContext(authed, metadata.Pairs("authorization", "Bearer token")), allowedMethod, codes.Unauthenticated},
+		{"extra_metadata", metadata.NewIncomingContext(authed, metadata.Pairs("x-extra", "1")), allowedMethod, codes.Unauthenticated},
+	} {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			called = false
+			if _, err := interceptor(tc.ctx, nil, &grpc.UnaryServerInfo{FullMethod: tc.method}, next); status.Code(err) != tc.want || called {
+				t.Fatalf("%s: err=%v called=%v, want %v", tc.name, err, called, tc.want)
+			}
+		})
+	}
+	if !AllowedMetadata(metadata.Pairs("authorization", "Bearer x"), true) {
+		t.Fatal("AllowedMetadata rejected authorization when allowed")
+	}
+	if AllowedMetadata(metadata.Pairs("authorization", "Bearer x"), false) {
+		t.Fatal("AllowedMetadata accepted authorization when forbidden")
+	}
+	if AllowedMetadata(metadata.Pairs("x-custom", "1"), true) {
+		t.Fatal("AllowedMetadata accepted unknown header")
 	}
 }
