@@ -124,8 +124,6 @@ func TestInventoryAdoption(t *testing.T) {
 	appCfg := cluster.Config("inventory_app")
 	outFile := filepath.Join(bin, "result.json")
 
-	runInventoryRuntime(t, runtimeBin, serviceDir, appCfg, outFile, "check")
-
 	order1 := uuid.Must(uuid.NewV7())
 	resKey1 := uuid.Must(uuid.NewV7())
 	first := runInventoryRuntime(t, runtimeBin, serviceDir, appCfg, outFile,
@@ -186,9 +184,6 @@ func runInventoryRuntime(t *testing.T, binary, workdir string, cfg postgres.Conf
 	if err != nil {
 		t.Fatalf("inventory runtime %v failed: %v\n%s", args, err, out)
 	}
-	if len(args) > 0 && args[0] == "check" {
-		return adoptedRuntimeResult{}
-	}
 	var res adoptedRuntimeResult
 	check(t, json.Unmarshal(read(t, outFile), &res))
 	return res
@@ -237,7 +232,7 @@ type output struct {
 
 func main() {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: runtimecheck <out> <check|reserve|release> ...")
+		fmt.Fprintln(os.Stderr, "usage: runtimecheck <out> <reserve|release> ...")
 		os.Exit(2)
 	}
 	outPath, action := os.Args[1], os.Args[2]
@@ -264,18 +259,17 @@ func main() {
 		},
 	}
 
+	if err := store.CheckStartup(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if !store.Ready(ctx) {
+		fmt.Fprintln(os.Stderr, "store not ready")
+		os.Exit(1)
+	}
+
 	var result output
 	switch action {
-	case "check":
-		if err := store.CheckStartup(ctx); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		if !store.Ready(ctx) {
-			fmt.Fprintln(os.Stderr, "store not ready")
-			os.Exit(1)
-		}
-		return
 	case "reserve":
 		if len(os.Args) != 9 {
 			fmt.Fprintln(os.Stderr, "bad reserve args")
