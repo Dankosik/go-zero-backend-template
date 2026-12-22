@@ -15,7 +15,7 @@ Inventory owns fungible stock quantities (`available bigint >= 0`), individual h
    * **Agreed payment contract (Option A).** Within a tenant, one reservation permits one logical payment. Payment settlement authorizes `Confirm` (`payment_settled`); a definitive refusal, cancellation, reversal or pre-payment cancellation of that payment authorizes `Release`. A new payment attempt after refusal requires a new reservation (`H2`); a late outcome for `H1` targets `H1` by `(reservation_id, order_id)` and cannot close `H2`. Unknown payment outcome, temporary absence during reconciliation, timeout or local hold age (`created_at`) alone never authorize `Release`: `ValidReason` rejects `"timeout"` and `"expired"`, and proof of payment outcome must come from a trusted workflow owner (`handler.Authenticate` + `stock.Authorizer`) — a client-supplied `reason` string alone proves nothing.
 3. **Monolith, microservices and multi-SKU extension.**
    * In a monolith, call `store.Reserve` / `Confirm` / `Release` directly or compose `stock.ReserveTx` / `ConfirmTx` / `ReleaseTx` inside a shared `pgx.Tx` alongside River jobs or order writes (or attach `Store.AfterReserve` / `Store.AfterDecision`).
-   * Across services, mount [`internal/handler`](internal/handler/reservations.go) behind [`internal/platform/identity/bearer`](../../internal/platform/identity/bearer/), wrap `stock.Store` in a delegated RPC server as in [Booking RPC](../booking/rpc/README.md), or call `ConfirmTx` / `ReleaseTx` inside an [Inbox](../../internal/platform/inbox/README.md) transaction with [Outbox](../../internal/platform/outbox/README.md).
+   * Across services, mount [`internal/handler`](internal/handler/reservations.go) behind [`internal/platform/identity/bearer`](../../internal/platform/identity/bearer/), wrap `stock.Store` in a delegated RPC server as in [Booking RPC](../booking/rpc/README.md), or adopt the [`events/`](events/subscriber/subscriber.go) Inbox consumer (`payments.outcome.v1` on stream `PAYMENTS`) together with [Payments `events/`](../payments/README.md#monolith-and-microservices-wiring). The `events/` extension provisions `inventory_worker` without River (`roles=app,worker`, [00002_inbox.sql](events/migrations/00002_inbox.sql), [events/verify.sql](events/verify.sql)), binds durable `INVENTORY_PAYMENT_OUTCOME`, commits `app.inbox` + `stock.ConfirmTx` / `stock.ReleaseTx` (`Key = event_id`, `EvidenceRef = "payment:<payment_id>:<event_id>"`) before `DoubleAck`, quarantines conflicting/duplicate-key outcomes, and ships [inbox-reconcile](events/cmd/inbox-reconcile/main.go) and [inbox-redrive](events/cmd/inbox-redrive/main.go).
    * The base schema holds one SKU per reservation (matching [Orders](../messaging/orders/migrations/00001_drafts.sql)). Products that need multi-SKU baskets can move `(sku, quantity)` into a child `stock_reservation_line` table and lock `stock_item` rows with `ORDER BY sku FOR NO KEY UPDATE` on both reserve and release, following the lock-order check in [`TestStock/multiple_items`](../../tests/integration/testdata/probe/stock_test.go).
 
 ## Copy into a product
@@ -51,14 +51,16 @@ go build -mod=readonly -o "$bin/migrate" "./$app/cmd/migrate"
 (cd "$app" && "$bin/migrate" --plan)
 ```
 
-Supply your own `stock.Authorizer`, caller authentication (`handler.Authenticate`), stock catalog seeding and server wiring (`web.NewProtectedWithMiddleware` or `peer.NewTLSServer`). Provision PostgreSQL with [deploy/postgres.sql](../../deploy/postgres.sql) (`-v owner=inventory -v roles=app`) and run `"$bin/migrate"` from `$app` under `inventory_migrator` (`search_path = app, pg_temp`), which applies migrations and runs `verify.sql`, before granting `CONNECT` to `inventory_app`.
+Supply your own `stock.Authorizer`, caller authentication (`handler.Authenticate`), stock catalog seeding and server wiring (`web.NewProtectedWithMiddleware` or `peer.NewTLSServer`). Provision PostgreSQL with [deploy/postgres.sql](../../deploy/postgres.sql) (`-v owner=inventory -v roles=app`, or `-v roles=app,worker` when adopting `events/`) and run `"$bin/migrate"` from `$app` under `inventory_migrator` (`search_path = app, pg_temp`), which applies migrations and runs `verify.sql`, before granting `CONNECT` to `inventory_app` (and `inventory_worker` for `events/`).
 
 ## Verify in the template
 
 ```sh
+just tools
+export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local
 go test -race -count=1 ./examples/inventory/...
-go test -race -count=1 -tags=integration ./examples/inventory/integration
-go test -race -count=1 -tags=integration -run '^TestInventoryAdoption$' ./tests/adoption
+python3 -IB dev/check_no_skip.py -- go test -race -count=1 -tags=integration ./examples/inventory/integration
+python3 -IB dev/check_no_skip.py -- go test -race -count=1 -tags=integration -run '^(TestInventoryAdoption|TestInventoryPaymentsSagaAdoption)$' ./tests/adoption
 ```
 
 Keep [integration](integration/) and [tests/fixtures](../../tests/fixtures/) outside product code.

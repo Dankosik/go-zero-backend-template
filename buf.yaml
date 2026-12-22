@@ -5,6 +5,7 @@ modules:
   - path: examples/invitations/events/api/events
   - path: examples/invitations/rpc/api/proto
   - path: examples/booking/rpc/api/proto
+  - path: examples/payments/events/api/events
 lint:
   use:
     - STANDARD

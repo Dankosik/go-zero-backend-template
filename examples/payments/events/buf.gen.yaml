@@ -1,0 +1,7 @@
+version: v2
+plugins:
+  - local: protoc-gen-go
+    out: .
+    opt:
+      - module=example.com/backend/examples/payments/events
+      - Mpayments/events/v1/payment_outcome.proto=example.com/backend/examples/payments/events/gen/events/payments/v1;paymentseventsv1

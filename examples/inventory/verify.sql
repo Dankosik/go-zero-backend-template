@@ -47,7 +47,11 @@ SELECT count(*) = 3 AND bool_and(
                 (attrelid = 'app.stock_item'::regclass AND attname = 'available')
             AND NOT EXISTS (
                 SELECT FROM aclexplode(attacl)
-                WHERE grantee <> 'inventory_app'::regrole OR is_grantable
+                WHERE (grantee <> 'inventory_app'::regrole
+                       AND NOT (to_regclass('app.inbox') IS NOT NULL
+                                AND to_regrole('inventory_worker') IS NOT NULL
+                                AND grantee = to_regrole('inventory_worker')))
+                    OR is_grantable
                     OR privilege_type NOT IN ('INSERT', 'SELECT', 'UPDATE')
             )
             AND CASE attname
