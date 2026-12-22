@@ -13,7 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"example.com/backend/internal/platform/jobs"
+	jobs "example.com/backend/internal/platform/jobs/enqueue"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	mailtemplate "example.com/backend/internal/platform/mail/template"
 	"example.com/backend/internal/platform/postgres"
@@ -354,7 +354,7 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[mailenqueue.Ar
 		return claimResult{}, river.JobCancel(jobs.ErrMailRevokedAfterUncertain)
 	}
 
-	req, err := buildRequest(d, prepared)
+	req, err := BuildRequest(d, prepared)
 	if err != nil {
 		if hadUncertain {
 			if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailRenderFailed); err != nil {
@@ -703,7 +703,7 @@ func markPrepareRetry(ctx context.Context, tx pgx.Tx, deliveryID uuid.UUID, jobI
 	return postgres.Commit(ctx, tx)
 }
 
-func buildRequest(d Delivery, p Prepared) (ProviderRequest, error) {
+func BuildRequest(d Delivery, p Prepared) (ProviderRequest, error) {
 	if !validBareEmail(p.To) {
 		return ProviderRequest{}, mailtemplate.ErrInvalid
 	}

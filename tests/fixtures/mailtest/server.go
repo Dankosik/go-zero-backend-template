@@ -42,39 +42,47 @@ type StoredEmail struct {
 }
 
 type Server struct {
-	URL        string
-	AccountID  string
-	CAFile     string
-	APIKeyFile string
-	APIKey     string
+	URL                string
+	AccountID          string
+	CAFile             string
+	APIKeyFile         string
+	APIKey             string
+	OperatorAPIKeyFile string
+	OperatorAPIKey     string
 
 	srv *httptest.Server
 
-	mu      sync.Mutex
-	apiKey  string
-	calls   int
-	seq     int
-	byKey   map[string]*StoredEmail
-	byID    map[string]*StoredEmail
-	actions map[string][]Action
+	mu            sync.Mutex
+	apiKey        string
+	operatorKey   string
+	calls         int
+	retrieveCalls int
+	seq           int
+	byKey         map[string]*StoredEmail
+	byID          map[string]*StoredEmail
+	actions       map[string][]Action
 }
 
 func Start(t *testing.T) *Server {
 	t.Helper()
 	key := string(probe.Password())
+	opKey := string(probe.Password())
 	s := &Server{
-		AccountID: "test-account",
-		APIKey:    key,
-		apiKey:    key,
-		byKey:     make(map[string]*StoredEmail),
-		byID:      make(map[string]*StoredEmail),
-		actions:   make(map[string][]Action),
+		AccountID:      "test-account",
+		APIKey:         key,
+		OperatorAPIKey: opKey,
+		apiKey:         key,
+		operatorKey:    opKey,
+		byKey:          make(map[string]*StoredEmail),
+		byID:           make(map[string]*StoredEmail),
+		actions:        make(map[string][]Action),
 	}
 	s.srv = httptest.NewTLSServer(http.HandlerFunc(s.handle))
 	t.Cleanup(s.srv.Close)
 	dir := t.TempDir()
 	caPath := filepath.Join(dir, "mail_ca.crt")
 	keyPath := filepath.Join(dir, "mail_api_key")
+	opKeyPath := filepath.Join(dir, "mail_operator_api_key")
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.srv.Certificate().Raw})
 	if err := os.WriteFile(caPath, caPEM, 0600); err != nil {
 		t.Fatal(err)
@@ -82,9 +90,13 @@ func Start(t *testing.T) *Server {
 	if err := os.WriteFile(keyPath, []byte(key+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(opKeyPath, []byte(opKey+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	s.URL = s.srv.URL
 	s.CAFile = caPath
 	s.APIKeyFile = keyPath
+	s.OperatorAPIKeyFile = opKeyPath
 	return s
 }
 
@@ -101,6 +113,22 @@ func (s *Server) Config(from string) resend.Config {
 		From:                 from,
 		RequestTimeoutMillis: 2000,
 		MaxWorkers:           2,
+	}
+}
+
+func (s *Server) OperatorConfig(from string) resend.Config {
+	s.mu.Lock()
+	keyFile := s.OperatorAPIKeyFile
+	accountID := s.AccountID
+	s.mu.Unlock()
+	return resend.Config{
+		BaseURL:              s.URL,
+		AccountID:            accountID,
+		APIKeyFile:           keyFile,
+		CAFile:               s.CAFile,
+		From:                 from,
+		RequestTimeoutMillis: 2000,
+		MaxWorkers:           1,
 	}
 }
 
@@ -128,6 +156,12 @@ func (s *Server) Calls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.calls
+}
+
+func (s *Server) RetrieveCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.retrieveCalls
 }
 
 func (s *Server) Accepted() []*StoredEmail {
@@ -164,8 +198,12 @@ func (s *Server) popAction(key string) (Action, bool) {
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	expectedKey := s.apiKey
+	operatorKey := s.operatorKey
 	s.mu.Unlock()
-	if r.Header.Get("Authorization") != "Bearer "+expectedKey {
+	auth := r.Header.Get("Authorization")
+	isWorkerKey := auth == "Bearer "+expectedKey
+	isOperatorKey := auth == "Bearer "+operatorKey
+	if !isWorkerKey && !isOperatorKey {
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"statusCode":401,"name":"missing_api_key"}`))
 		return
@@ -178,6 +216,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && len(r.URL.Path) > len("/emails/") && r.URL.Path[:len("/emails/")] == "/emails/" {
 		id := r.URL.Path[len("/emails/"):]
 		s.mu.Lock()
+		s.retrieveCalls++
 		m, ok := s.byID[id]
 		s.mu.Unlock()
 		if !ok {
@@ -192,6 +231,11 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			CreatedAt: "2026-12-22T00:00:00Z",
 			Tags:      m.Tags,
 		})
+		return
+	}
+	if !isWorkerKey {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"statusCode":403,"name":"restricted_api_key"}`))
 		return
 	}
 	if r.Method != http.MethodPost || r.URL.Path != "/emails" {

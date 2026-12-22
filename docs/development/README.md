@@ -56,7 +56,7 @@ Take the [River mail example](../../examples/invitations/jobs/) to record a dura
 ```bash
 role=$svc/jobs
 cp -R "$role" "$dst/"
-cp -R "$p"/{jobs,mail} "$product/$p/"
+cp -R "$p"/{jobs,mail,recovery} "$product/$p/"
 ```
 
 Continue with [the selected extension](#use-the-selected-extension).
@@ -137,6 +137,7 @@ go version -m "$bin/api" "$bin/migrate"
 (cd "$svc" && "$bin/migrate" --plan)
 if [[ "$role" == "$svc/jobs" ]]; then
   go build -o "$bin/worker" "./$role/cmd/worker"
+  go build -o "$bin/mail-recover" "./$role/cmd/mail-recover"
 fi
 ```
 

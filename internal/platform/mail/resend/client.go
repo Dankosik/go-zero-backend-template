@@ -21,7 +21,7 @@ import (
 	"time"
 	"unicode"
 
-	"example.com/backend/internal/platform/jobs"
+	jobs "example.com/backend/internal/platform/jobs/enqueue"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 )
 
@@ -131,6 +131,10 @@ func New(cfg Config) (*Client, error) {
 			},
 		},
 	}, nil
+}
+
+func (c *Client) ProviderName() string {
+	return providerName
 }
 
 func (c *Client) DedupeScope() string {
@@ -309,6 +313,17 @@ type EmailStatus struct {
 	Tags      []Tag  `json:"tags"`
 }
 
+func (s EmailStatus) AcceptedTime() time.Time {
+	if s.CreatedAt == "" {
+		return time.Time{}
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, s.CreatedAt)
+	if err != nil {
+		return time.Time{}
+	}
+	return parsed.UTC()
+}
+
 func (c *Client) Retrieve(ctx context.Context, emailID string) (EmailStatus, error) {
 	if c == nil || c.http == nil || emailID == "" || emailID == "." || emailID == ".." ||
 		strings.ContainsAny(emailID, "/?#\r\n\x00") {
@@ -344,6 +359,25 @@ func (c *Client) Retrieve(ctx context.Context, emailID string) (EmailStatus, err
 		return EmailStatus{}, jobs.ErrMailInvalidReply
 	}
 	return status, nil
+}
+
+func (c *Client) VerifyDelivery(ctx context.Context, deliveryID, emailID string) (EmailStatus, error) {
+	if c == nil || deliveryID == "" {
+		return EmailStatus{}, jobs.ErrMailRejected
+	}
+	status, err := c.Retrieve(ctx, emailID)
+	if err != nil {
+		return EmailStatus{}, err
+	}
+	if status.ID != emailID {
+		return EmailStatus{}, jobs.ErrMailInvalidReply
+	}
+	for _, tag := range status.Tags {
+		if tag.Name == "delivery_id" && tag.Value == deliveryID {
+			return status, nil
+		}
+	}
+	return EmailStatus{}, jobs.ErrMailConflict
 }
 
 func isDialError(err error) bool {
