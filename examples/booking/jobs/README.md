@@ -11,6 +11,7 @@ Unlike [Invitations](../../invitations/jobs/README.md), Booking applies its own 
   * Revoked room access or removed staff membership (`still_eligible = false`) → `cancelled` with `room_access_revoked`.
   * Active booking and valid room access with a missing `app.booking_contacts` row (`email IS NULL`) → `retryable` with `mail_recipient_missing` until `send_by`, so restoring the contact row before the deadline sends the confirmation under the exact same logical `delivery_id` (and missing contacts past `send_by` cancel as `expired`).
 * **Template:** immutable [booking_confirmation v1](prepare/templates/) plain-text and HTML templates showing office, room and reservation ID.
+* **Worker assembly:** [cmd/worker](cmd/worker/main.go) passes `prepare.CheckSourceAccess` and `prepare.Prepare` to [resendworker.Local](../../../internal/platform/mail/resendworker/worker.go), which reuses `jobs.MainWith`, checks source and delivery grants before processing, configures Resend and registers the `mail` queue. Callers combining multiple queues in one registry can still register [mailworker.Worker](../../../internal/platform/mail/worker/worker.go) directly.
 * **Operator recovery:** [cmd/mail-recover](cmd/mail-recover/main.go) reuses [prepare.go](prepare/prepare.go) and [mailrecover](../../../internal/platform/mail/recover/README.md) for audited `retry`, `retry_idempotent`, `confirm_accepted`, `dispose` and `reissue` decisions stored in `app.mail_delivery_recovery`.
 
 ## Copy and run
@@ -42,7 +43,7 @@ go list -deps "./$app/jobs/cmd/worker"
 go version -m "$bin/api" "$bin/migrate" "$bin/worker"
 ```
 
-Verify that `jobs/cmd/api` excludes `nats`, `goose`, `mail/resend`, `mail/worker` and `mail/template`, and that `worker` excludes `nats`, `goose` and `go-zero/rest`.
+Verify that `jobs/cmd/api` excludes `nats`, `goose`, `mail/resend`, `mail/resendworker`, `mail/worker` and `mail/template`, and that `worker` excludes `nats`, `goose` and `go-zero/rest`.
 
 1. Provision `booking_worker` (either upfront via `deploy/postgres.sql -v owner=booking -v roles=app,worker`, or incrementally on an existing base database with `CREATE ROLE booking_worker LOGIN`, `GRANT USAGE ON SCHEMA app TO booking_worker`, and `ALTER ROLE booking_worker IN DATABASE booking SET search_path = app, pg_temp`).
 2. Run `$bin/migrate` from `$app` with `DATA_ADDRESS`, `DATA_CA_FILE` and `DATA_PASSWORD_FILE` for `booking_migrator`. On a fresh database it reports `applied=3` (`00001_booking.sql`, `00002_grants.sql`, `00003_river.sql`); on an already migrated base database it reports `applied=1` after applying native River versions and verifies both `verify.sql` files.

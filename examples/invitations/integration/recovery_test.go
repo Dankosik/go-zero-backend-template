@@ -23,11 +23,11 @@ import (
 
 	"example.com/backend/examples/invitations/jobs/prepare"
 	"example.com/backend/examples/invitations/jobs/producer"
-	"example.com/backend/examples/invitations/jobs/worker"
 	platform "example.com/backend/internal/platform/jobs"
 	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	"example.com/backend/internal/platform/mail/resend"
+	"example.com/backend/internal/platform/mail/resendworker"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
@@ -189,11 +189,15 @@ func TestInvitationDispatch(t *testing.T) {
 		t.Helper()
 		return createInvitationAt(t, ctx, invID, email)
 	}
+	mailWorker := resendworker.Local{
+		CheckAccess: prepare.CheckSourceAccess,
+		PrepareTx:   prepare.Prepare,
+	}
 	runUntilAt := func(tb *testing.T, transport mailworker.Transport, cond string, args ...any) {
 		tb.Helper()
 		run, stop := context.WithCancel(ctx)
 		done := make(chan error, 1)
-		go func() { done <- worker.Run(run, pool, transport, 2, 2*time.Second) }()
+		go func() { done <- mailWorker.Run(run, pool, transport, 2, 2*time.Second) }()
 		defer func() {
 			stop()
 			check(tb, <-done)
@@ -305,18 +309,18 @@ func TestInvitationDispatch(t *testing.T) {
 
 	exec("REVOKE UPDATE (provider_message_id) ON app.mail_deliveries FROM invitations_worker")
 	assert("SELECT NOT (" + string(verify) + ")")
-	if err := worker.Run(ctx, pool, client, 1, time.Second); !errors.Is(err, platform.ErrAccess) {
+	if err := mailWorker.Run(ctx, pool, client, 1, time.Second); !errors.Is(err, platform.ErrAccess) {
 		t.Fatalf("missing delivery update grant: %v", err)
 	}
 	exec("GRANT UPDATE (provider_message_id) ON app.mail_deliveries TO invitations_worker")
 	exec("REVOKE SELECT ON app.invitation_mail_source FROM invitations_worker")
-	if err := worker.Run(ctx, pool, client, 1, time.Second); !errors.Is(err, platform.ErrAccess) {
+	if err := mailWorker.Run(ctx, pool, client, 1, time.Second); !errors.Is(err, platform.ErrAccess) {
 		t.Fatalf("missing mail source grant: %v", err)
 	}
 	exec("GRANT SELECT ON app.invitation_mail_source TO invitations_worker")
 
 	exec("UPDATE app.river_job SET kind='unknown' WHERE args->>'delivery_id'=$1", activeDelivery)
-	if err := worker.Run(ctx, pool, client, 1, time.Second); !errors.Is(err, platform.ErrUnknownKind) {
+	if err := mailWorker.Run(ctx, pool, client, 1, time.Second); !errors.Is(err, platform.ErrUnknownKind) {
 		t.Fatalf("unregistered retained kind: %v", err)
 	}
 	assert("SELECT bool_and(attempt=0) AND NOT EXISTS (TABLE app.river_leader) FROM app.river_job")
@@ -549,7 +553,7 @@ func TestInvitationDispatch(t *testing.T) {
 	interrupted, err := pgxpool.NewWithConfig(run, cfg)
 	check(t, err)
 	defer interrupted.Close()
-	check(t, worker.Run(run, interrupted, client, 1, time.Second))
+	check(t, mailWorker.Run(run, interrupted, client, 1, time.Second))
 	assert(`SELECT state='available' AND attempt=0 AND cardinality(attempted_by)=1
 		AND coalesce(cardinality(errors),0)=0 FROM app.river_job WHERE id=(SELECT max(id) FROM app.river_job)`)
 	runUntil(client, `SELECT state='completed' FROM app.river_job WHERE id=(SELECT max(id) FROM app.river_job)`)
@@ -568,7 +572,7 @@ func TestInvitationDispatch(t *testing.T) {
 	mailSrv.QueueFor(fencedDelivery, mailtest.Action{Started: started, Block: release})
 	runFence, stopFence := context.WithCancel(ctx)
 	fenceDone := make(chan error, 1)
-	go func() { fenceDone <- worker.Run(runFence, pool, client, 2, 2*time.Second) }()
+	go func() { fenceDone <- mailWorker.Run(runFence, pool, client, 2, 2*time.Second) }()
 	<-started
 	newAttempt := uuid.NewString()
 	exec(`UPDATE app.mail_deliveries SET active_attempt_id=$2 WHERE delivery_id=$1`, fencedDelivery, newAttempt)
@@ -760,7 +764,7 @@ func TestInvitationDispatch(t *testing.T) {
 		check(t, err)
 		defer hookPool.Close()
 		done := make(chan error, 1)
-		go func() { done <- worker.Run(run, hookPool, client, 1, 2*time.Second) }()
+		go func() { done <- mailWorker.Run(run, hookPool, client, 1, 2*time.Second) }()
 		defer func() {
 			stop()
 			check(t, <-done)
@@ -1014,7 +1018,7 @@ func TestInvitationDispatch(t *testing.T) {
 
 		run, stop := context.WithCancel(ctx)
 		done := make(chan error, 1)
-		go func() { done <- worker.Run(run, pool, client, 2, 2*time.Second) }()
+		go func() { done <- mailWorker.Run(run, pool, client, 2, 2*time.Second) }()
 		stopped := false
 		defer func() {
 			if !stopped {

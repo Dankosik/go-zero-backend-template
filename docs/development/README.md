@@ -56,7 +56,7 @@ For the base API, [go straight to generation](#generate-the-http-bindings). Goos
 
 #### Add a local job
 
-Take the [River mail example](../../examples/invitations/jobs/) to record a durable mail obligation alongside the invitation. The copy includes a [worker command](../../examples/invitations/jobs/cmd/worker/) with its own PostgreSQL login and [Resend HTTPS client](../../internal/platform/mail/README.md). The product chooses the recipient policy, templates and provider settings.
+Take the [River mail example](../../examples/invitations/jobs/) to record a durable mail obligation alongside the invitation. The copy includes a [worker command](../../examples/invitations/jobs/cmd/worker/) wired to the shared [local Resend worker](../../internal/platform/mail/resendworker/) with its own PostgreSQL login and [Resend HTTPS client](../../internal/platform/mail/README.md). The product chooses the recipient policy, templates and provider settings.
 
 ```bash
 role=$svc/jobs

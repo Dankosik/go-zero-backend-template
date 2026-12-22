@@ -1,15 +1,13 @@
 package main
 
 import (
-	"example.com/backend/examples/booking/jobs/worker"
-	"example.com/backend/internal/platform/jobs"
-	mailworker "example.com/backend/internal/platform/mail/worker"
-	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/examples/booking/jobs/prepare"
+	"example.com/backend/internal/platform/mail/resendworker"
 )
 
 func main() {
-	jobs.MainWith("booking", "examples/booking/jobs/cmd/worker/worker.yaml", mailworker.DefaultShutdown,
-		func(c *worker.Config) postgres.Config { return c.Postgres },
-		worker.RunWithConfig,
-	)
+	resendworker.Local{
+		CheckAccess: prepare.CheckSourceAccess,
+		PrepareTx:   prepare.Prepare,
+	}.Main("booking", "examples/booking/jobs/cmd/worker/worker.yaml")
 }
