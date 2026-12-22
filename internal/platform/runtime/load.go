@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"github.com/zeromicro/go-zero/core/conf"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v2"
 	kyaml "sigs.k8s.io/yaml"
 )
 

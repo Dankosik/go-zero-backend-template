@@ -1,6 +1,8 @@
 package pressure
 
 import (
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -8,6 +10,41 @@ import (
 
 	"example.com/backend/internal/platform/postgres"
 )
+
+func TestPublishStatusLeavesOtherFilesIntact(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "status")
+	probe := path + ".tmp"
+	if err := os.WriteFile(probe, []byte("owner data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !writeStatus(path, status{Reason: "healthy", Limit: 5}) {
+		t.Fatal("status publication failed")
+	}
+	var got status
+	if !read(path, &got) || got.Reason != "healthy" || got.Limit != 5 {
+		t.Fatalf("unexpected status: %+v", got)
+	}
+	if data, err := os.ReadFile(probe); err != nil || string(data) != "owner data" {
+		t.Fatalf("changed adjacent file: %q, %v", data, err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("status permissions: %v, %v", info, err)
+	}
+	blocked := filepath.Join(dir, "blocked")
+	if err := os.Mkdir(blocked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if writeStatus(blocked, status{}) {
+		t.Fatal("replaced a directory")
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 3 {
+		t.Fatalf("failed publication left temporary files: %v, %v", files, err)
+	}
+}
 
 func newFixture(now time.Time) (*Gate, sample) {
 	p := policy{

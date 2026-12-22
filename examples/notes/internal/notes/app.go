@@ -9,7 +9,6 @@ import (
 
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/rest"
-	"sigs.k8s.io/yaml"
 
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
@@ -26,19 +25,9 @@ func Main(file string, spaceID, actor int64, allowed func() bool) {
 	}
 }
 
-func loadConfig(file string) (Config, error) {
-	var c Config
-	data, err := local.ReadYAML(file, &c)
-	if err != nil {
-		return Config{}, err
-	}
-	err = yaml.UnmarshalStrict(data, &c)
-	return c, err
-}
-
 func run(file string, spaceID, actor int64, allowed func() bool) (err error) {
-	c, err := loadConfig(file)
-	if err != nil {
+	var c Config
+	if err := local.LoadWithOptional(file, &c); err != nil {
 		return err
 	}
 
