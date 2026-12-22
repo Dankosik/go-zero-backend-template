@@ -3,6 +3,7 @@ package local
 import (
 	"os"
 	"strings"
+	"time"
 
 	"github.com/zeromicro/go-zero/core/logx"
 )
@@ -99,21 +100,8 @@ func isSafeShutdownMessage(s string) bool {
 }
 
 func safeDurationValue(s string) bool {
-	dots := 0
-	for i := range len(s) {
-		c := s[i]
-		if c == '.' {
-			dots++
-			if dots > 1 {
-				return false
-			}
-			continue
-		}
-		if (c < '0' || c > '9') && (c < 'a' || c > 'z') {
-			return false
-		}
-	}
-	return true
+	d, err := time.ParseDuration(s)
+	return err == nil && d > 0 && d.String() == s
 }
 
 func filterFields(fields []logx.LogField) []logx.LogField {
