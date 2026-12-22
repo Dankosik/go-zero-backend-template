@@ -8,6 +8,7 @@ import (
 	"example.com/backend/examples/messaging/internal/drafted"
 	ordersv1 "example.com/backend/examples/messaging/internal/gen/events/orders/v1"
 	"example.com/backend/examples/messaging/orders/internal/expiry"
+	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/postgres"
 
@@ -59,7 +60,13 @@ const lookupSQL = `SELECT comparison_version, intent, response_version, http_sta
         AND operation='create_draft' AND idempotency_key=$3`
 
 func (s Store) CheckReplay(ctx context.Context) error {
-	_, err := s.Pool.Exec(ctx, lookupSQL+" LIMIT 0", nil, nil, nil)
+	if _, err := s.Pool.Exec(ctx, lookupSQL+" LIMIT 0", nil, nil, nil); err != nil {
+		return err
+	}
+	if err := idempotency.CheckReplay(ctx, s.Pool); err != nil {
+		return err
+	}
+	_, err := s.Pool.Exec(ctx, cancelAuthSQL+" LIMIT 0", nil, nil)
 	return err
 }
 
