@@ -48,3 +48,5 @@ The matrix below includes design targets for future capabilities and checks that
 `just check` adds generation, static checks and builds to the untagged suite. Run the integration suite against prebuilt binaries. Run `bash dev/smoke_image.sh` separately to test the [Dockerfile](../build/Dockerfile). The [backend handoff](../docs/operations/release.md) belongs to the adopting product.
 
 Repeat the [source adoption example](../docs/development/README.md#use-a-pattern-in-a-product) in a new module. Run it independently and change one operation. Confirm the original test rejects the wrong result. Review later fixes against the product’s own rules, privileges and migration history.
+
+Match the check to the adoption path. The [Invitations test](adoption/invitations_adoption_test.go) checks which dependencies remain after copying selected packages. With the whole library, a module can retain River even when an API uses no jobs. Check the API's actual imports and built binary separately. In either case keep the product independent of this checkout and verify that unused integrations add no startup requirements.

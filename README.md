@@ -1,6 +1,6 @@
 # Go Zero Backend Template
 
-Copy a working Go operation into your own module. Keep its tested handling of retries, timeouts and shutdown. Choose the business rules and whether the operation runs in a monolith or calls another service.
+Start with a working Go operation. Take the whole [internal library](internal/platform/README.md) or the packages your operation needs. Your product owns the source and can share it across services or use it in a monolith. Keep the tested handling of retries, timeouts and shutdown while you write the business rules.
 
 [Adoption guide](docs/development/README.md) · [Examples](examples/README.md) · [Platform packages](internal/platform/README.md) · [Roadmap](docs/roadmap.md) · [Product vision](docs/vision.md)
 

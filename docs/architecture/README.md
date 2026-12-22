@@ -48,9 +48,11 @@ Prefer go-zero where it reduces total work. A common package is appropriate for 
 
 ## Repository map
 
-[Examples](../../examples/README.md) own application contracts, generated bindings, command entry points, SQL and business policy. Copy reusable technical packages from [internal/platform](../../internal/platform/README.md). These packages cannot import an application. Keep synthetic identities and fault controls in [tests](../../tests/README.md) and example integration harnesses. Use the [development tools](../../dev/README.md) for contract generation and checks.
+[Examples](../../examples/README.md) own application contracts, generated bindings, command entry points, SQL and business policy. They share technical mechanisms through [internal/platform](../../internal/platform/README.md). Platform packages can import one another and must stay independent of applications and test harnesses. Keep synthetic identities and fault controls in [tests](../../tests/README.md) and example integration harnesses. Use the [development tools](../../dev/README.md) for contract generation and checks.
 
-[ADR 009](../decisions/009-repository.md) defines the build boundary. This checkout uses one runtime module. A standalone product can keep its own modules of business logic in process. Across service boundaries, keep storage private, communicate through contracts and release each service independently.
+[ADR 003](../decisions/003-distribution.md) covers the source a product owns. [ADR 009](../decisions/009-repository.md) covers what each command builds. This checkout uses one runtime module. Across service boundaries, keep storage private, communicate through contracts and release each service independently.
+
+For example, the API can enqueue a job and the worker can execute it. Both use the product's copy of [Jobs](../../internal/platform/jobs/README.md). Keeping the enqueue operation in its [own package](../../internal/platform/jobs/enqueue/) lets the API use the caller's transaction without starting a worker or loading provider credentials.
 
 ## Service layout
 

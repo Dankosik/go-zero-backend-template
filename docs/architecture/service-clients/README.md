@@ -4,7 +4,7 @@
 
 [Calculations](../../../examples/rpc/calculations) opens one zrpc connection per named peer. Its two operations choose which answers are required, how long to wait and what the caller may use if one answer is missing. [Reproduce the checks](../../../tests/foundation.md#named-service-clients) or [take the example into a product](../../../examples/rpc/README.md).
 
-Use RPC when another service owns the data, ships independently or controls access across a trust boundary. Within a monolith pass ordinary Go functions to the same operation. Copy only the selected source, settings, contract inputs and tests into the product. The agent writes the business rules and wiring. Invitations needs no extra service for this exercise.
+Use RPC when another service owns the data, ships independently or controls access across a trust boundary. Within a monolith pass ordinary Go functions to the same operation. Whether the product takes the whole library or selected packages, choose the peer contracts, settings and tests for the calls it makes. The agent writes the business rules and wiring. Invitations needs no extra service for this exercise.
 
 ## Client responsibilities
 

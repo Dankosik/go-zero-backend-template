@@ -2,7 +2,9 @@
 
 [Action and test index](../../README.md#create-a-product) · [Copy guide](../../docs/development/README.md) · [Architecture](../../docs/architecture/README.md)
 
-Choose the smallest set of packages that serves the operation. The application opens and closes its resources. A module dependency alone implies no running infrastructure.
+Treat this directory as a modular Go library. [Take it whole or select packages](../../docs/development/README.md#use-a-pattern-in-a-product) with their dependencies and portable tests. Share the product's copy across callers. The table describes what each component supplies and which decisions stay with the application.
+
+Each command opens and closes the resources it uses. For example, an API can record a publication through [outbox/record](outbox/record/) while a separate worker uses [outbox/relay](outbox/relay/) to contact the broker. Both packages can live in the same product without the API importing the relay.
 
 | Reuse | The package supplies | The product decides |
 | --- | --- | --- |
@@ -24,7 +26,7 @@ Choose the smallest set of packages that serves the operation. The application o
 ## Composition rules
 
 * A stateless HTTP operation needs no store. A client calling a peer needs no local RPC server.
-* Copy `delegation` only when a downstream unary RPC service must act on behalf of an authenticated end user. Keep monolith calls in process and non-user RPCs on `ServiceOnly` mTLS.
+* Use delegated user identity when a downstream unary RPC service must act on behalf of an authenticated end user. Keep monolith calls in process and non-user RPCs on `ServiceOnly` mTLS.
 * Reuse the pool for a given database, process, role and purpose. Keep migration, application and worker credentials separate.
 * An optional cache must leave authoritative writes independent of cache availability.
 * A local job needs PostgreSQL and River. Add a relay and broker when another service must receive a durable event. The API can commit a publication obligation during a broker outage.

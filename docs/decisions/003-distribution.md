@@ -2,9 +2,20 @@
 
 ## Decision
 
-An agent takes the relevant Go packages, contract definitions, configuration examples, SQL and tests into an independent product repository. The product owns its copy from the first commit. Preserve applicable license notices. Keep credentials, test identities and project-specific risk exceptions out of the copy.
+[The platform](../../internal/platform/README.md) is a modular Go library. Each product owns the source it adopts from the first commit. Its agent can take the whole library or a subset. Both choices use ordinary Go imports and allow a monolith or independently released services to share one implementation.
 
-Use ordinary Go imports inside the product. A single binary and a group of independently released services can both use the same internal packages. The product team chooses its module boundaries, service boundaries and deployment model.
+| What the product takes | When it helps | What the product maintains |
+| --- | --- | --- |
+| All of `internal/platform` | The product will use several capabilities and wants them available locally as services evolve. | All retained packages, their dependencies and portable tests, including those outside the first binary. |
+| Selected packages and their dependencies | The required operations are known or the product limits the dependencies it carries. | The selected source and tests. When adding a capability, bring over any missing dependencies too. |
+
+Choose the contract definitions, configuration, migration inputs and application tests for the actual operation in either case. Preserve applicable license notices. Keep live credentials, synthetic identities and project-specific risk exceptions out of the application.
+
+## What stays independent
+
+The product chooses its module layout, service boundaries and deployment model. Put shared packages where their callers can import them under Go's `internal` rules. Each command selects its own dependencies, privileges and lifecycle. Copying a package creates no obligation to start its service, provision its infrastructure or apply its SQL.
+
+The template supplies source. Products must build, test and run without access to this checkout, a centrally published template SDK or a coordinated template release. Products may organize and release their own shared libraries.
 
 ## Where a fix belongs
 
@@ -14,7 +25,7 @@ Use ordinary Go imports inside the product. A single binary and a group of indep
 | Two independent products | Port the relevant change and its regression test into each product that needs it. Adapt the change to that product’s interfaces and data. |
 | The reference repository | Improve the implementation and its example for the next adopter. Existing products remain under their owners’ control. |
 
-Independent copies can diverge. We accept the cost of porting fixes to avoid coupling products to a centrally versioned library, shared release schedule or template update protocol.
+Independent copies can diverge. We accept the cost of [porting fixes](../development/README.md#port-a-fix) across products. Within the library, keep a shared technical decision in one place even if that adds a package to several copy recipes. Separate decisions that can change independently.
 
 ## What to generate
 
@@ -30,4 +41,4 @@ Each product defines compatibility from its own consumers, persisted state and o
 
 ## Acceptance
 
-An independent product can build, test and run with its selected dependencies after access to this repository has been removed. The product can change its business model and port a selected fix without reconstructing the original starter revision.
+Verify the [chosen adoption path](../development/README.md#use-a-pattern-in-a-product) in a fresh product module. Exercise the operation without the original checkout. Check the dependencies of the product and each affected binary separately. A product can change its business rules and port a fix without reconstructing the original starter revision.
