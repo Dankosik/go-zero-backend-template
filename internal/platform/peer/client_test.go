@@ -2,6 +2,7 @@ package peer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"example.com/backend/internal/platform/runtime"
 
+	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health"
@@ -21,7 +23,8 @@ import (
 
 func TestClientReservesTimeForCaller(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		call := callBudget(400 * time.Millisecond)
+		logs := logtest.NewCollector(t)
+		call := callBudget("rates", 400*time.Millisecond)
 		for _, tc := range []struct{ parent, want time.Duration }{
 			{time.Second, 400 * time.Millisecond},
 			{425 * time.Millisecond, 375 * time.Millisecond},
@@ -32,9 +35,10 @@ func TestClientReservesTimeForCaller(t *testing.T) {
 			{50 * time.Millisecond, 0},
 			{10 * time.Millisecond, 0},
 		} {
+			logs.Reset()
 			parent, cancel := context.WithTimeout(t.Context(), tc.parent)
 			var budget time.Duration
-			err := call(parent, "", nil, nil, nil, func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+			err := call(parent, "/rates.v1.RatesService/GetRate", nil, nil, nil, func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
 				deadline, ok := ctx.Deadline()
 				if !ok || tc.want == 0 {
 					t.Fatal("sent a request without a budget")
@@ -46,23 +50,40 @@ func TestClientReservesTimeForCaller(t *testing.T) {
 			if budget != tc.want || status.Code(err) != codes.DeadlineExceeded || parent.Err() != nil {
 				t.Errorf("parent %s: budget %s, error %v, parent error %v", tc.parent, budget, err, parent.Err())
 			}
+			var event struct {
+				Content, Peer, Outcome string
+				RPCMethod              string `json:"rpc_method"`
+				Code                   string `json:"grpc_code"`
+			}
+			if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
+				t.Fatalf("missing client log: %v (%s)", err, logs.String())
+			}
+			wantOutcome := "timeout"
+			if tc.want == 0 {
+				wantOutcome = "budget_exhausted"
+			}
+			if event.Content != "rpc client" || event.Peer != "rates" || event.RPCMethod != "/rates.v1.RatesService/GetRate" || event.Outcome != wantOutcome || event.Code != codes.DeadlineExceeded.String() {
+				t.Errorf("parent %s: got log %+v, want outcome %s", tc.parent, event, wantOutcome)
+			}
 			cancel()
 		}
+		logs.Reset()
 		parent, cancel := context.WithTimeout(t.Context(), local.CallerReserve)
 		cancel()
-		err := call(parent, "", nil, nil, nil, func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+		err := call(parent, "/rates.v1.RatesService/GetRate", nil, nil, nil, func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
 			t.Fatal("sent a canceled request")
 			return nil
 		})
-		if status.Code(err) != codes.Canceled {
-			t.Errorf("canceled at the reserve boundary: %v", err)
+		if status.Code(err) != codes.Canceled || !strings.Contains(logs.String(), `"outcome":"canceled"`) {
+			t.Errorf("canceled at the reserve boundary: %v %s", err, logs.String())
 		}
 	})
 }
 
 func TestClientReservedStage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		call := callBudget(time.Second)
+		logtest.Discard(t)
+		call := callBudget("catalog", time.Second)
 		check := func(ctx context.Context, want time.Duration) {
 			t.Helper()
 			var got time.Duration

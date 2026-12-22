@@ -42,7 +42,7 @@ func New(config local.Config, remote local.Peer, db postgres.Config) (*ServiceCo
 		pool.Close()
 		return nil, err
 	}
-	conn, err := peer.Connect(config, remote)
+	conn, err := peer.ConnectNamed("catalog", config, remote)
 	if err != nil {
 		gate.Close()
 		pool.Close()

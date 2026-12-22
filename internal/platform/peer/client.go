@@ -9,20 +9,38 @@ import (
 
 	"example.com/backend/internal/platform/runtime"
 
+	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/zrpc"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	health "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 )
 
 func Connect(c local.Config, p local.Peer) (*grpc.ClientConn, error) {
+	return ConnectNamed("peer", c, p)
+}
+
+func ConnectNamed(peerName string, c local.Config, p local.Peer) (*grpc.ClientConn, error) {
+	if !validPeerName(peerName) {
+		return nil, errors.New("RPC peer name must be a lowercase identifier")
+	}
 	if err := p.Validate(c); err != nil {
 		return nil, err
 	}
-	return connect(c.Server(), p)
+	return connect(peerName, c.Server(), p)
 }
 
 func ConnectTLS(c local.Server, p local.Peer, files TLS, serverName string) (*grpc.ClientConn, error) {
+	return ConnectTLSNamed("peer", c, p, files, serverName)
+}
+
+func ConnectTLSNamed(peerName string, c local.Server, p local.Peer, files TLS, serverName string) (*grpc.ClientConn, error) {
+	if !validPeerName(peerName) {
+		return nil, errors.New("RPC peer name must be a lowercase identifier")
+	}
 	if err := p.ValidateServer(c); err != nil {
 		return nil, err
 	}
@@ -30,10 +48,10 @@ func ConnectTLS(c local.Server, p local.Peer, files TLS, serverName string) (*gr
 	if err != nil {
 		return nil, err
 	}
-	return connect(c, p, zrpc.WithTransportCredentials(creds), zrpc.WithDialOption(grpc.WithAuthority(serverName)))
+	return connect(peerName, c, p, zrpc.WithTransportCredentials(creds), zrpc.WithDialOption(grpc.WithAuthority(serverName)))
 }
 
-func connect(c local.Server, p local.Peer, opts ...zrpc.ClientOption) (*grpc.ClientConn, error) {
+func connect(peerName string, c local.Server, p local.Peer, opts ...zrpc.ClientOption) (*grpc.ClientConn, error) {
 	opts = append(opts,
 		zrpc.WithDialOption(grpc.WithNoProxy()),
 		zrpc.WithDialOption(grpc.WithDisableRetry()),
@@ -42,12 +60,12 @@ func connect(c local.Server, p local.Peer, opts ...zrpc.ClientOption) (*grpc.Cli
 		zrpc.WithDialOption(grpc.WithDefaultCallOptions(
 			grpc.MaxCallSendMsgSize(int(c.MaxBytes)), grpc.MaxCallRecvMsgSize(int(c.MaxBytes)),
 		)),
-		zrpc.WithUnaryClientInterceptor(callBudget(time.Duration(p.TimeoutMillis)*time.Millisecond)),
+		zrpc.WithUnaryClientInterceptor(callBudget(peerName, time.Duration(p.TimeoutMillis)*time.Millisecond)),
 	)
 	conf := zrpc.RpcClientConf{
 		BalancerName: grpc.PickFirstBalancerName,
 		NonBlock:     true,
-		Middlewares:  zrpc.ClientMiddlewaresConf{Trace: true, Prometheus: true},
+		Middlewares:  zrpc.ClientMiddlewaresConf{},
 	}
 	if _, err := netip.ParseAddrPort(p.Target); err == nil {
 		conf.Endpoints = []string{p.Target}
@@ -71,24 +89,61 @@ func WithReserve(ctx context.Context, reserve time.Duration) (context.Context, c
 	return context.WithDeadline(context.WithValue(ctx, reserveKey{}, true), end.Add(-reserve))
 }
 
-func callBudget(timeout time.Duration) grpc.UnaryClientInterceptor {
-	return func(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+func callBudget(peerName string, timeout time.Duration) grpc.UnaryClientInterceptor {
+	return func(parent context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		start := time.Now()
+		svcName, methodName := splitFullMethod(method)
+		var ctx context.Context
 		var cancel context.CancelFunc
-		if ctx.Value(reserveKey{}) != nil {
-			ctx, cancel = context.WithTimeout(ctx, timeout)
+		if parent.Value(reserveKey{}) != nil {
+			ctx, cancel = context.WithTimeout(parent, timeout)
 		} else {
-			ctx, cancel = local.OperationContext(ctx, timeout)
+			ctx, cancel = local.OperationContext(parent, timeout)
 		}
 		defer cancel()
 		if ctx.Err() != nil {
-			return status.FromContextError(ctx.Err()).Err()
+			err := status.FromContextError(ctx.Err()).Err()
+			budgetExhausted := parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded)
+			observeClientCall(parent, peerName, svcName, methodName, method, err, budgetExhausted, time.Since(start))
+			return err
 		}
-		err := invoke(ctx, method, req, reply, conn, opts...)
+		spanCtx, span := otel.Tracer(scopeName).Start(ctx, method,
+			trace.WithSpanKind(trace.SpanKindClient),
+			trace.WithAttributes(
+				attribute.String("rpc.system", "grpc"),
+				attribute.String("rpc.peer", peerName),
+				attribute.String("rpc.service", svcName),
+				attribute.String("rpc.method", methodName),
+			),
+		)
+		err := invoke(injectTraceContext(spanCtx), method, req, reply, conn, opts...)
 		if ctx.Err() != nil {
-			return status.FromContextError(ctx.Err()).Err()
+			err = status.FromContextError(ctx.Err()).Err()
+		} else {
+			err = publicStatus(err)
 		}
-		return publicStatus(err)
+		elapsed := time.Since(start)
+		code := status.Code(err)
+		outcome := rpcOutcome(err, false)
+		finishSpan(span, code, attribute.String("rpc.outcome", outcome))
+		observeClientCall(spanCtx, peerName, svcName, methodName, method, err, false, elapsed)
+		return err
 	}
+}
+
+func observeClientCall(ctx context.Context, peerName, svcName, methodName, method string, err error, budgetExhausted bool, elapsed time.Duration) {
+	code := status.Code(err)
+	outcome := rpcOutcome(err, budgetExhausted)
+	recordClientMetrics(ctx, peerName, svcName, methodName, code, outcome, elapsed)
+	if err == nil && method == health.Health_Check_FullMethodName {
+		return
+	}
+	logx.WithContext(ctx).WithDuration(elapsed).Infow("rpc client",
+		logx.Field("peer", peerName),
+		logx.Field("rpc_method", method),
+		logx.Field("grpc_code", code.String()),
+		logx.Field("outcome", outcome),
+	)
 }
 
 func Ready(ctx context.Context, conn *grpc.ClientConn) bool {

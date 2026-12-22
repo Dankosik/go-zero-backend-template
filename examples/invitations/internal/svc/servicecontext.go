@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"example.com/backend/examples/invitations/internal/types"
+	"example.com/backend/internal/platform/idempotency"
 
 	"github.com/zeromicro/go-zero/rest"
 )
@@ -38,6 +39,6 @@ type ServiceContext struct {
 	MaxBytes  int64
 	Auth      rest.Middleware
 	Authorize func(context.Context, Action) (Actor, error)
-	Create    func(ctx context.Context, actor Actor, key, email string) (types.Created, error)
+	Create    func(ctx context.Context, actor Actor, key, email string) (types.Created, idempotency.Outcome, error)
 	Get       func(ctx context.Context, actor Actor, id string) (types.Invitation, error)
 }

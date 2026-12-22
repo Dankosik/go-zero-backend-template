@@ -63,6 +63,17 @@ func check(target []string) error {
 				}
 			}
 		}
+		if pkg.ForTest == "" {
+			for _, path := range pkg.Imports {
+				if path == module+"internal/platform/recovery" {
+					for _, dep := range pkg.Deps {
+						if dep == "github.com/zeromicro/go-zero/core/proc" {
+							return fmt.Errorf("%s links %s", name, dep)
+						}
+					}
+				}
+			}
+		}
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/telemetry"
 	"example.com/backend/internal/platform/web"
 
 	"github.com/jackc/pgx/v5"
@@ -23,10 +24,11 @@ import (
 
 type Config struct {
 	local.Server
-	TLS      web.TLS
-	Postgres postgres.Config
-	TeamID   string
-	Identity struct {
+	TLS       web.TLS
+	Postgres  postgres.Config
+	Telemetry *telemetry.Config
+	TeamID    string
+	Identity  struct {
 		identity.Profile
 		Issuer string
 		CAFile string
@@ -40,7 +42,7 @@ func LoadConfig(args []string) (Config, error) {
 	flags.SetOutput(io.Discard)
 	file := flags.String("f", "", "service configuration")
 	var c Config
-	if flags.Parse(args) != nil || flags.NArg() != 0 || local.Load(*file, &c) != nil {
+	if flags.Parse(args) != nil || flags.NArg() != 0 || local.LoadWithOptional(*file, &c) != nil {
 		return Config{}, ErrConfig
 	}
 	return c, nil
@@ -59,7 +61,7 @@ func Failure(err error) (phase, cause string) {
 	case errors.Is(err, svc.ErrDependencyUnavailable):
 		return "startup", "postgres_unavailable"
 	}
-	for _, known := range []error{ErrConfig, postgres.ErrConfig, postgres.ErrTarget, web.ErrTrust, web.ErrListen} {
+	for _, known := range []error{ErrConfig, telemetry.ErrConfig, postgres.ErrConfig, postgres.ErrTarget, web.ErrTrust, web.ErrListen} {
 		if errors.Is(err, known) {
 			return "startup", known.Error()
 		}
@@ -73,6 +75,11 @@ func (c Config) Validate() error {
 	}
 	if c.TimeoutMillis <= svc.WriteReserve.Milliseconds() {
 		return errors.New("TimeoutMillis must leave time for a write")
+	}
+	if c.Telemetry != nil {
+		if err := c.Telemetry.Validate(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -108,20 +115,32 @@ func Run(startup context.Context, c Config, delivery *Delivery) error {
 	if delivery != nil && (delivery.Enqueue == nil || delivery.AccessSQL == "") {
 		return ErrConfig
 	}
-	proc.AddWrapUpListener(func() { fmt.Fprintln(os.Stderr, "invitations phase=stopping") })
-	pool, err := postgres.NewPool(startup, "invitations", c.Postgres)
+	var telCfg telemetry.Config
+	if c.Telemetry != nil {
+		telCfg = *c.Telemetry
+	}
+	tel, err := telemetry.Start(startup, "invitations", telCfg)
 	if err != nil {
 		return err
 	}
+	proc.AddWrapUpListener(func() { fmt.Fprintln(os.Stderr, "invitations phase=stopping") })
+	pool, err := postgres.NewPool(startup, "invitations", c.Postgres)
+	if err != nil {
+		_ = tel.Shutdown(500 * time.Millisecond)
+		return err
+	}
+	stopPoolMetrics := postgres.ObservePool(pool, "app")
 	var server *web.Server
 	var trust *identity.Trust
 	defer func() {
+		stopPoolMetrics()
 		pool.Close()
 		fmt.Fprintln(os.Stderr, "invitations phase=postgres_closed")
 		if trust != nil {
 			trust.Close()
 			fmt.Fprintln(os.Stderr, "invitations phase=trust_closed")
 		}
+		_ = tel.Shutdown(500 * time.Millisecond)
 		if server != nil {
 			fmt.Fprintln(os.Stderr, "invitations phase=logger_closing")
 			server.Routes.Stop()

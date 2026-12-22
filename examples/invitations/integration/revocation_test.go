@@ -79,7 +79,7 @@ func TestMembershipRevocation(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				got, err := inv.Create(ctx, member, key, "member@example.test")
+				got, _, err := inv.Create(ctx, member, key, "member@example.test")
 				id, createErr = got.ID, err
 			}()
 			defer func() { cancel(); <-done }()
@@ -123,7 +123,7 @@ func TestMembershipRevocation(t *testing.T) {
 				t.Fatalf("next admission got %+v, %v", m, err)
 			}
 			if !tc.canInvite {
-				got, err := inv.Create(ctx, member, key, "member@example.test")
+				got, _, err := inv.Create(ctx, member, key, "member@example.test")
 				if !errors.Is(err, svc.ErrForbidden) || got.ID != "" {
 					t.Fatalf("same key after revocation returned %+v, err=%v", got, err)
 				}

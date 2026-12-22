@@ -306,7 +306,7 @@ func TestImplicitOKAfterEarlyHints(t *testing.T) {
 		t.Fatalf("got %d spans", len(spans))
 	}
 	for _, a := range spans[0].Attributes() {
-		if a.Key == "http.status_code" && a.Value.AsInt64() == 200 {
+		if a.Key == "http.response.status_code" && a.Value.AsInt64() == 200 {
 			return
 		}
 	}

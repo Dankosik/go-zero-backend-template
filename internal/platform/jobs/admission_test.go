@@ -10,9 +10,15 @@ import (
 	"testing/synctest"
 	"time"
 
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func TestLateAdmissionWaitsForRiverStopWithinDrain(t *testing.T) {
@@ -56,6 +62,10 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 		{ErrBrokerUnavailable, ErrBrokerUnavailable, "failed"},
 		{ErrUnconfirmed, ErrUnconfirmed, "failed"},
 		{errors.Join(ErrNotAuthorized, private), errFailed, "failed"},
+		{fmt.Errorf("private: %w", postgres.ErrCommitUnknown), errCommitUnknown, "failed"},
+		{fmt.Errorf("private: %w", postgres.ErrTarget), errTargetRejected, "failed"},
+		{&pgconn.PgError{Code: "57P01", Detail: "private"}, errDBUnavailable, "failed"},
+		{context.DeadlineExceeded, errDBTimeout, "failed"},
 		{nil, errPanic, "panic"},
 	} {
 		log.Reset()
@@ -77,5 +87,71 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != tc.outcome || entry.Reason != tc.want.Error() || strings.Contains(log.String(), "private") {
 			t.Errorf("worker returned %v, unexpected attempt log %s", tc.returned, log.String())
 		}
+	}
+}
+
+func TestAdmissionCorrelatesTraceAndOpRef(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prev)
+		if err := provider.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	log := logtest.NewCollector(t)
+	const parentTrace = "0123456789abcdef0123456789abcdef"
+	const parentSpan = "0123456789abcdef"
+	const opRef = "fedcba9876543210"
+	meta := []byte(`{"traceparent":"00-` + parentTrace + `-` + parentSpan + `-01","op_ref":"` + opRef + `"}`)
+	now := time.Now()
+	a := admission{parent: t.Context()}
+
+	var gotRef string
+	job1 := &rivertype.JobRow{ID: 42, Queue: "default", Kind: "invitation_dispatch_v1", Attempt: 1, MaxAttempts: 3, CreatedAt: now, ScheduledAt: now, Metadata: meta}
+	if err := a.Work(t.Context(), job1, func(ctx context.Context) error {
+		gotRef = local.OperationRef(ctx)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if gotRef != opRef {
+		t.Fatalf("op_ref = %q, want %q", gotRef, opRef)
+	}
+	var entry1 struct {
+		JobID       int64  `json:"job_id"`
+		MaxAttempts int    `json:"max_attempts"`
+		Exhausted   bool   `json:"exhausted"`
+		OpRef       string `json:"op_ref"`
+		Trace       string `json:"trace"`
+		Span        string `json:"span"`
+	}
+	if err := json.Unmarshal(log.Bytes(), &entry1); err != nil {
+		t.Fatal(err)
+	}
+	if entry1.JobID != 42 || entry1.MaxAttempts != 3 || entry1.Exhausted || entry1.OpRef != opRef || entry1.Trace != parentTrace || len(entry1.Span) != 16 {
+		t.Fatalf("unexpected attempt 1 log: %+v", entry1)
+	}
+
+	log.Reset()
+	recorder.Reset()
+	job2 := &rivertype.JobRow{ID: 42, Queue: "default", Kind: "invitation_dispatch_v1", Attempt: 3, MaxAttempts: 3, CreatedAt: now, ScheduledAt: now, Metadata: meta}
+	_ = a.Work(t.Context(), job2, func(context.Context) error { return errors.New("private error") })
+	var entry2 struct {
+		Exhausted bool   `json:"exhausted"`
+		OpRef     string `json:"op_ref"`
+		Trace     string `json:"trace"`
+	}
+	if err := json.Unmarshal(log.Bytes(), &entry2); err != nil {
+		t.Fatal(err)
+	}
+	if !entry2.Exhausted || entry2.OpRef != opRef || entry2.Trace == parentTrace {
+		t.Fatalf("expected exhausted retry with fresh linked trace, got %+v", entry2)
+	}
+	spans := recorder.Ended()
+	if len(spans) != 1 || len(spans[0].Links()) != 1 || spans[0].Links()[0].SpanContext.TraceID().String() != parentTrace {
+		t.Fatalf("expected retry span linked to %s, got %+v", parentTrace, spans)
 	}
 }

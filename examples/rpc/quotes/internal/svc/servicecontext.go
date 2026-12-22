@@ -18,7 +18,7 @@ type ServiceContext struct {
 }
 
 func NewServiceContext(c config.Config) (*ServiceContext, error) {
-	conn, err := peer.Connect(c.Config, c.Peers.Rates)
+	conn, err := peer.ConnectNamed("rates", c.Config, c.Peers.Rates)
 	if err != nil {
 		return nil, err
 	}

@@ -47,16 +47,22 @@ func TestInvitationIssuer(t *testing.T) {
 type invitationsClient struct {
 	http  *http.Client
 	token string
+	base  string
 }
 
 func invitationClient(t *testing.T) *invitationsClient {
+	t.Helper()
+	return invitationClientAt(t, "https://127.0.0.1:8443", "/run/probe/token")
+}
+
+func invitationClientAt(t *testing.T, base, tokenFile string) *invitationsClient {
 	t.Helper()
 	ca, err := os.ReadFile("/run/probe/api.crt")
 	roots := x509.NewCertPool()
 	if err != nil || !roots.AppendCertsFromPEM(ca) {
 		t.Fatal("invalid API authority")
 	}
-	token, err := os.ReadFile("/run/probe/token")
+	token, err := os.ReadFile(tokenFile)
 	if err != nil || len(token) == 0 {
 		t.Fatal("missing test credential")
 	}
@@ -66,7 +72,7 @@ func invitationClient(t *testing.T) *invitationsClient {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	t.Cleanup(client.CloseIdleConnections)
-	return &invitationsClient{client, string(token)}
+	return &invitationsClient{http: client, token: string(token), base: base}
 }
 
 func (c *invitationsClient) request(ctx context.Context, path, key, email string) reply {
@@ -82,7 +88,11 @@ func (c *invitationsClient) send(ctx context.Context, path, key, body string) re
 	if body != "" {
 		method = http.MethodPost
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "https://127.0.0.1:8443"+path, strings.NewReader(body))
+	base := c.base
+	if base == "" {
+		base = "https://127.0.0.1:8443"
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+path, strings.NewReader(body))
 	if err != nil {
 		return reply{err: err}
 	}
