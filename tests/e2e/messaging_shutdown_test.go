@@ -19,7 +19,6 @@ import (
 )
 
 func TestOrdersShutdown(t *testing.T) {
-	t.Parallel()
 	l := newLab(t)
 	db := l.admin(t, "orders")
 	const connected = "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE usename='orders_app')"
@@ -257,9 +256,10 @@ func (l *lab) overlap(t *testing.T, addr string, sub jetstream.Consumer) {
 	log := first.output(t)
 	gate.Drop()
 	drained := exit == nil && strings.Contains(log, "audit_drained")
-	forced := exit != nil && first.cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() == syscall.SIGTERM &&
+	ws, wsOK := first.cmd.ProcessState.Sys().(syscall.WaitStatus)
+	forced := exit != nil && wsOK && ws.Signal() == syscall.SIGTERM &&
 		strings.Contains(log, "going to force kill the process")
-	if strings.Count(log, "inbox_received") != 1 || !strings.Contains(log, "inbox_uncertain") || !(drained || forced) {
+	if strings.Count(log, "inbox_received") != 1 || !strings.Contains(log, "inbox_uncertain") || (!drained && !forced) {
 		t.Fatalf("subscriber failed to bound shutdown with one admitted delivery: %v\n%s", exit, log)
 	}
 	t.Logf("Audit with COMMIT reply withheld: drained=%t forced=%t", drained, forced)

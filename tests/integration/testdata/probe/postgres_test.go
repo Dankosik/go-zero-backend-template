@@ -51,7 +51,8 @@ func session(t *testing.T, user string) *pgx.Conn {
 		defer cancel()
 		_ = c.Close(ctx)
 	})
-	if !c.PgConn().Conn().LocalAddr().(*net.TCPAddr).IP.IsLoopback() {
+	addr, ok := c.PgConn().Conn().LocalAddr().(*net.TCPAddr)
+	if !ok || !addr.IP.IsLoopback() {
 		t.Fatal("non-local session")
 	}
 	assertSQL(t, c, "SELECT session_user::text=$1 AND current_user::text=$1 AND current_database()::text=$2 AND (SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid())", user, db)

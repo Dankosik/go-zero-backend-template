@@ -3,6 +3,7 @@ package reconcile
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"time"
 
@@ -44,7 +45,7 @@ func (p *scan) complete(ctx context.Context, prior coverage, final *js.StreamInf
 	from := max(prior.start, prior.through+1)
 	end := max(from, min(p.report.ThroughSequence+1, state.FirstSeq))
 	for _, seq := range prior.pending {
-		if !p.seen(uint64(seq)) {
+		if seq < 0 || !p.seen(uint64(seq)) {
 			p.unverified = append(p.unverified, seq)
 		}
 	}
@@ -54,15 +55,24 @@ func (p *scan) complete(ctx context.Context, prior coverage, final *js.StreamInf
 		} else if seq < from || seq > p.report.ThroughSequence {
 			continue
 		}
+		if seq > math.MaxInt64 {
+			return ErrSubscription
+		}
 		p.unverified = append(p.unverified, int64(seq))
 	}
 	verified := make([]int64, 0, len(p.verified))
 	for seq := range p.verified {
+		if seq > math.MaxInt64 {
+			return ErrSubscription
+		}
 		verified = append(verified, int64(seq))
 	}
 	var earliest time.Time
 	pending := make([]int64, 0, len(p.pending))
 	for seq, storedAt := range p.pending {
+		if seq > math.MaxInt64 {
+			return ErrSubscription
+		}
 		if seq < state.FirstSeq {
 			p.unverified = append(p.unverified, int64(seq))
 			continue

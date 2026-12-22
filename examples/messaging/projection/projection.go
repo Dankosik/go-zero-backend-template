@@ -43,7 +43,7 @@ func Amended(id string, at time.Time, revision int64, payload *v1.OrderDrafted) 
 	if err != nil {
 		return event.Message{}, err
 	}
-	return amended.Encode(id, payload.DraftId, revision, at, data)
+	return amended.Encode(id, payload.GetDraftId(), revision, at, data)
 }
 
 func decode(d inbox.Delivery) (event.Identity, *v1.OrderDrafted, error) {
@@ -59,7 +59,7 @@ func decode(d inbox.Delivery) (event.Identity, *v1.OrderDrafted, error) {
 	}
 	p := new(v1.OrderDrafted)
 	if id.Revision < 2 || id.CausationID != "" || proto.Unmarshal(d.Message.Data, p) != nil ||
-		id.Entity != p.DraftId || drafted.Validate(p) != nil {
+		id.Entity != p.GetDraftId() || drafted.Validate(p) != nil {
 		return event.Identity{}, nil, inbox.ErrInvalid
 	}
 	return id, p, nil
@@ -148,7 +148,7 @@ func (s *Store) advance(ctx context.Context, tx pgx.Tx, d inbox.Delivery, id eve
 		if current < id.Revision-1 {
 			return nil
 		}
-		if current != id.Revision-1 || product != payload.ProductId || quantity == payload.GetQuantity() {
+		if current != id.Revision-1 || product != payload.GetProductId() || quantity == payload.GetQuantity() {
 			return inbox.ErrConflict
 		}
 	}
@@ -158,7 +158,7 @@ func (s *Store) advance(ctx context.Context, tx pgx.Tx, d inbox.Delivery, id eve
 			ON CONFLICT (logical_consumer,entity) DO UPDATE SET
 				quantity=excluded.quantity, revision=excluded.revision
 			WHERE p.revision=excluded.revision-1`,
-			d.LogicalConsumer, id.Entity, payload.ProductId, payload.GetQuantity(), id.Revision)
+			d.LogicalConsumer, id.Entity, payload.GetProductId(), payload.GetQuantity(), id.Revision)
 		if err != nil {
 			return err
 		}
@@ -211,7 +211,7 @@ func (s *Store) Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, e
 		AND c.status='applied' AND p.product_id=$7
 		AND (p.revision>c.revision OR (p.revision=c.revision AND p.quantity=$8))`,
 		d.LogicalConsumer, id.ID, id.Entity, id.Revision, outbox.Kind, outbox.Queue,
-		payload.ProductId, payload.GetQuantity()).
+		payload.GetProductId(), payload.GetQuantity()).
 		Scan(&continuation, &binding, &args, &jobMatches)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, inbox.ErrConflict

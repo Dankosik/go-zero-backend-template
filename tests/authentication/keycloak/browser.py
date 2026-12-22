@@ -6,7 +6,6 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import sync_playwright
 
-
 cfg = json.loads(input())
 origin = cfg["origin"]
 account = cfg["account"]
@@ -83,25 +82,30 @@ def run(page, action, arg):
     return {}
 
 
-with sync_playwright() as pw:
-    with pw.chromium.launch(channel="chrome", args=[
-        "--no-proxy-server",
-        "--host-resolver-rules=MAP host.docker.internal 127.0.0.1",
-        "--ignore-certificate-errors-spki-list=" + cfg["pin"],
-    ]) as chrome:
-        pages = [chrome.new_page(), chrome.new_page()]
-        seen = []
-        for page in pages:
-            page.set_default_timeout(10000)
-            page.on("request", lambda r: seen.append(r.url))
-        print(json.dumps({"version": chrome.version}), flush=True)
-        for line in sys.stdin:
-            device, action, arg = json.loads(line)
-            page = pages[int(device)]
-            try:
-                reply = run(page, action, arg)
-                assert not any(jwt.search(value) for value in seen + [page.content()])
-            except Exception as err:
-                frame = next(f for f in reversed(traceback.extract_tb(err.__traceback__)) if f.filename == __file__)
-                reply = {"failure": f"{type(err).__name__} at browser.py:{frame.lineno}"}
-            print(json.dumps(reply), flush=True)
+with (
+    sync_playwright() as pw,
+    pw.chromium.launch(
+        channel="chrome",
+        args=[
+            "--no-proxy-server",
+            "--host-resolver-rules=MAP host.docker.internal 127.0.0.1",
+            "--ignore-certificate-errors-spki-list=" + cfg["pin"],
+        ],
+    ) as chrome,
+):
+    pages = [chrome.new_page(), chrome.new_page()]
+    seen = []
+    for page in pages:
+        page.set_default_timeout(10000)
+        page.on("request", lambda r: seen.append(r.url))
+    print(json.dumps({"version": chrome.version}), flush=True)
+    for line in sys.stdin:
+        device, action, arg = json.loads(line)
+        page = pages[int(device)]
+        try:
+            reply = run(page, action, arg)
+            assert not any(jwt.search(value) for value in seen + [page.content()])
+        except Exception as err:
+            frame = next(f for f in reversed(traceback.extract_tb(err.__traceback__)) if f.filename == __file__)
+            reply = {"failure": f"{type(err).__name__} at browser.py:{frame.lineno}"}
+        print(json.dumps(reply), flush=True)

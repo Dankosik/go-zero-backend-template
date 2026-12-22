@@ -66,7 +66,7 @@ func run(file string) error {
 	if addr := os.Getenv("CATALOG_ADDR"); addr != "" {
 		c.ListenOn = addr
 	}
-	server := counted{Service: catalog.Service{AmountMinor: 100}, hold: os.Getenv("CATALOG_HOLD")}
+	server := counted{AmountMinor: 100, hold: os.Getenv("CATALOG_HOLD")}
 	if path := os.Getenv("CATALOG_CALLS"); path != "" {
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
 		if err != nil {

@@ -74,10 +74,10 @@ func TestOrderDrafted(t *testing.T) {
 		}
 	}
 	for name, mutate := range map[string]func(*event.Message){
-		"entity":           func(m *event.Message) { m.Header["ce-subject"] = []string{snapshot().ProductId} },
+		"entity":           func(m *event.Message) { m.Header["ce-subject"] = []string{snapshot().GetProductId()} },
 		"revision":         func(m *event.Message) { m.Header["ce-entityrevision"] = []string{"2"} },
 		"missing revision": func(m *event.Message) { delete(m.Header, "ce-entityrevision") },
-		"cause":            func(m *event.Message) { m.Header["ce-causationid"] = []string{snapshot().DraftId} },
+		"cause":            func(m *event.Message) { m.Header["ce-causationid"] = []string{snapshot().GetDraftId()} },
 		"routing":          func(m *event.Message) { m.Subject = "orders.amended.v1" },
 		"malformed":        func(m *event.Message) { m.Data = append(bytes.Clone(m.Data), 0x80) },
 	} {

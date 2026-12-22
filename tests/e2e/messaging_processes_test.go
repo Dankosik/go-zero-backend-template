@@ -17,7 +17,6 @@ import (
 )
 
 func TestMessagingProcesses(t *testing.T) {
-	t.Parallel()
 	l := newLab(t)
 	ctx := t.Context()
 	t.Run("startup refusals", func(t *testing.T) {

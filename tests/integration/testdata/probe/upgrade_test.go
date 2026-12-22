@@ -129,10 +129,10 @@ func TestUpgrade(t *testing.T) {
     LOCK TABLE app.note IN ACCESS SHARE MODE;
     SAVEPOINT admission;
     LOCK TABLE migrations.release_file IN ACCESS EXCLUSIVE MODE`)
-	execSQL(t, observer, "SELECT pg_advisory_lock($1)", int64(lock.DefaultLockID))
+	execSQL(t, observer, "SELECT pg_advisory_lock($1)", lock.DefaultLockID)
 	t.Log("old reader ready")
 	waitForSQL(t, observer, `SELECT count(*)=2 FROM pg_stat_activity WHERE usename='notes_migrator' AND query ILIKE '%pg_try_advisory_lock%'`)
-	assertSQL(t, observer, "SELECT pg_advisory_unlock($1)", int64(lock.DefaultLockID))
+	assertSQL(t, observer, "SELECT pg_advisory_unlock($1)", lock.DefaultLockID)
 	pid := lockedMigrator(t, observer, gate, "migrations.release_file")
 	execSQL(t, gate, "ROLLBACK TO admission")
 	if lockedMigrator(t, observer, gate, "app.note") != pid {

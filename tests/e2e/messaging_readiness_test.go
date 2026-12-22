@@ -14,7 +14,6 @@ import (
 )
 
 func TestMessagingReadiness(t *testing.T) {
-	t.Parallel()
 	l := newLab(t)
 	t.Run("orders replay", func(t *testing.T) {
 		db := l.admin(t, "orders")

@@ -143,7 +143,7 @@ func (o Options) admit(profile Profile, files []Source) (string, []string, error
 	}
 	var m manifest
 	if json.Unmarshal(data, &m, json.RejectUnknownMembers(true)) != nil || m.Owner != o.Owner || m.Revision != r.Revision ||
-		m.Image != r.Image || !slices.Equal(m.Files, files) || !m.Profile.Equal(profile) || m.Check != check || m.ExtensionCheck != extensionCheck {
+		m.Image != r.Image || !slices.Equal(m.Files, files) || !m.Equal(profile) || m.Check != check || m.ExtensionCheck != extensionCheck {
 		return "", nil, ErrBundle
 	}
 	if service, command, ok := strings.Cut(m.Target, "/"); !ok || service != o.Owner || command == "" || strings.Contains(command, "/") {

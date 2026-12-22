@@ -14,6 +14,7 @@ env:
   GOTELEMETRY: off
 jobs:
   changes:
+    name: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -46,6 +47,7 @@ jobs:
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
 
   docs:
+    name: docs
     needs: changes
     if: needs.changes.outputs.docs_only == 'true'
     runs-on: ubuntu-24.04
@@ -71,6 +73,7 @@ jobs:
       - run: just lint-docs
 
   static:
+    name: static
     needs: changes
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
@@ -85,7 +88,7 @@ jobs:
           version: 2026.12.9
           sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
           cache: false
-          install_args: --locked go just protoc buf actionlint shellcheck zizmor gitleaks lychee
+          install_args: --locked go just protoc buf actionlint shellcheck zizmor gitleaks lychee ruff hadolint
       - name: Restore Go module cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -122,6 +125,7 @@ jobs:
       - run: just build-linux
 
   lint:
+    name: lint
     needs: changes
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
@@ -164,6 +168,7 @@ jobs:
         run: just lint-go
 
   test:
+    name: test
     needs: changes
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04

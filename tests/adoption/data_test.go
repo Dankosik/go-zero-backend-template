@@ -53,23 +53,28 @@ func newLab(t *testing.T) *lab {
 	return &lab{root: root, checkout: t.TempDir(), scratch: t.TempDir(), arch: arch, runtime: string(base[1])}
 }
 
+func compileProbe(root, arch string) (string, string, error) {
+	dir, err := os.MkdirTemp("", "adoption-case-*")
+	if err != nil {
+		return "", "", err
+	}
+	bin := filepath.Join(dir, "case")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "test", "-mod=readonly", "-buildvcs=false", "-trimpath", "-pgo=off",
+		"-c", "-tags=integration", "-o", bin, "./tests/integration/testdata/probe")
+	cmd.Dir = root
+	cmd.Env = isolatedEnv("GOOS=linux", "GOARCH="+arch, "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return dir, "", fmt.Errorf("compile probe: %w\n%s", err, out)
+	}
+	return dir, bin, nil
+}
+
 func (l *lab) prepareCase(t *testing.T) {
 	t.Helper()
 	probeOnce.Do(func() {
-		probeDir, probeErr = os.MkdirTemp("", "adoption-case-*")
-		if probeErr != nil {
-			return
-		}
-		probeBin = filepath.Join(probeDir, "case")
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "go", "test", "-mod=readonly", "-buildvcs=false", "-trimpath", "-pgo=off",
-			"-c", "-tags=integration", "-o", probeBin, "./tests/integration/testdata/probe")
-		cmd.Dir = l.root
-		cmd.Env = isolatedEnv("GOOS=linux", "GOARCH="+l.arch, "CGO_ENABLED=0")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			probeErr = fmt.Errorf("compile probe: %w\n%s", err, out)
-		}
+		probeDir, probeBin, probeErr = compileProbe(l.root, l.arch)
 	})
 	if probeErr != nil {
 		t.Fatal(probeErr)
@@ -147,7 +152,10 @@ func (l *lab) prepareReplica(t *testing.T, port string, fault bool) string {
 	check(t, yaml.UnmarshalStrict(read(t, l.config), &cfg))
 	cfg["ListenOn"] = "127.0.0.1:" + port
 	if fault {
-		db := cfg["Postgres"].(map[any]any)
+		db, ok := cfg["Postgres"].(map[any]any)
+		if !ok {
+			t.Fatalf("unexpected Postgres config type %T", cfg["Postgres"])
+		}
 		db["Address"] = "127.0.0.1:55432"
 		db["MaxConns"] = 1
 	}
@@ -239,7 +247,6 @@ func (l *lab) disconnect(t *testing.T, name string) {
 }
 
 func TestData(t *testing.T) {
-	t.Parallel()
 	l := newLab(t)
 	l.prepare(t)
 	l.configure(t, composition{Postgres: true})

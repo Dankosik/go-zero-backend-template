@@ -74,6 +74,22 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+func compileCommands(packages []string) (string, error) {
+	dir, err := os.MkdirTemp("", "e2e-bin-*")
+	if err != nil {
+		return "", err
+	}
+	args := append([]string{"build", "-mod=readonly", "-tags=integration", "-o", dir}, packages...)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return dir, fmt.Errorf("go %v: %w\n%s", args, err, out)
+	}
+	return dir, nil
+}
+
 func buildCommands(t *testing.T, packages ...string) string {
 	t.Helper()
 	key := strings.Join(packages, "\x00")
@@ -86,20 +102,7 @@ func buildCommands(t *testing.T, packages ...string) string {
 	commandBuildsMu.Unlock()
 
 	entry.once.Do(func() {
-		dir, err := os.MkdirTemp("", "e2e-bin-*")
-		if err != nil {
-			entry.err = err
-			return
-		}
-		entry.dir = dir
-		args := append([]string{"build", "-mod=readonly", "-tags=integration", "-o", dir}, packages...)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "go", args...)
-		cmd.Env = append(os.Environ(), "GOWORK=off")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			entry.err = fmt.Errorf("go %v: %w\n%s", args, err, out)
-		}
+		entry.dir, entry.err = compileCommands(packages)
 	})
 	if entry.err != nil {
 		t.Fatal(entry.err)
@@ -236,7 +239,8 @@ func (p *process) wait(t *testing.T) error {
 func (p *process) kill(t *testing.T) {
 	t.Helper()
 	check(t, p.cmd.Process.Kill())
-	if p.wait(t) == nil || p.cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+	err := p.wait(t)
+	if status, ok := p.cmd.ProcessState.Sys().(syscall.WaitStatus); err == nil || !ok || status.Signal() != syscall.SIGKILL {
 		t.Fatal("expected process death by SIGKILL")
 	}
 }

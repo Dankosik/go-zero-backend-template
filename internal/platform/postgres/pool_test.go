@@ -173,7 +173,7 @@ func requirePoolRefusal(t *testing.T, ctx context.Context, owner string, cfg pos
 	if pool != nil {
 		pool.Close()
 	}
-	if pool != nil || err != want {
+	if pool != nil || !errors.Is(err, want) {
 		t.Errorf("NewPool returned handle=%t, error=%v, want nil and %v", pool != nil, err, want)
 	}
 }
@@ -184,7 +184,7 @@ func requireMigrationRefusal(t *testing.T, ctx context.Context, owner string, cf
 	if db != nil {
 		db.Close()
 	}
-	if db != nil || err != want {
+	if db != nil || !errors.Is(err, want) {
 		t.Errorf("NewMigrationPool returned handle=%t, error=%v, want nil and %v", db != nil, err, want)
 	}
 }
@@ -194,7 +194,7 @@ func requireRefusal(t *testing.T, ctx context.Context, owner string, cfg postgre
 	cfg.User = owner + "_app"
 	requirePoolRefusal(t, ctx, owner, cfg, want)
 	cfg.User = owner + "_worker"
-	if pool, err := postgres.NewWorkerPool(ctx, owner, cfg); pool != nil || err != want {
+	if pool, err := postgres.NewWorkerPool(ctx, owner, cfg); pool != nil || !errors.Is(err, want) {
 		if pool != nil {
 			pool.Close()
 		}

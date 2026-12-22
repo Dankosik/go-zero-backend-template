@@ -384,17 +384,18 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 		"sub": "user-1", "sid": "sess-1", "jti": "jti-1",
 		"scope": "items.read items.write", "iat": now - 5, "exp": now + 120,
 	})
-	var authedCtx context.Context
+	authedCtxCh := make(chan context.Context, 1)
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/items", nil)
 	req.Header.Set("Authorization", "Bearer "+subjectTok)
 	w := httptest.NewRecorder()
 	authMW(func(w http.ResponseWriter, r *http.Request) {
-		authedCtx = r.Context()
+		authedCtxCh <- r.Context()
 		w.WriteHeader(http.StatusOK)
 	})(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("bearer auth HTTP %d", w.Code)
 	}
+	authedCtx := <-authedCtxCh
 
 	creds, err := ex.Exchange(authedCtx, "target", "items.write")
 	if err != nil {

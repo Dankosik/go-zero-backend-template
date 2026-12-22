@@ -81,13 +81,14 @@ func TestProjectionRepairEvidence(t *testing.T) {
 				AND NOT EXISTS (SELECT FROM app.inbox WHERE event_id=$2)
 				AND NOT EXISTS (SELECT FROM app.inbox_quarantine WHERE logical_consumer='another.consumer')`,
 				retained, event.ExtractID(bad), consumer, entity, event.ExtractID(good))
-			if tc.reason == "conflict" {
+			switch tc.reason {
+			case "conflict":
 				inspect(t, cluster, `SELECT failure_code='conflict' AND stream_sequence=1 AND attempt_count=1
 					AND event_id=$2 AND original_payload=$3 FROM app.inbox_quarantine
 					WHERE logical_consumer=$1`, consumer, event.ExtractID(bad), bad.Data)
-			} else if tc.reason == "" {
+			case "":
 				inspect(t, cluster, `SELECT NOT EXISTS (SELECT FROM app.inbox_quarantine WHERE logical_consumer=$1)`, consumer)
-			} else {
+			default:
 				inspect(t, cluster, `SELECT failure_code=$1 AND stream='ORDERS' AND stream_generation='test'
 					AND stream_sequence=1 AND event_id=$2 AND original_payload=decode($3::jsonb#>>'{Message,Data}','base64')
 					FROM app.inbox_quarantine WHERE logical_consumer=$4`, tc.reason, event.ExtractID(bad), retained, consumer)

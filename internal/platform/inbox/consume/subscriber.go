@@ -71,7 +71,7 @@ func retryDelay(cfg *js.ConsumerConfig, attempt uint64) time.Duration {
 	if delay <= HandlerBudget {
 		return HandlerBudget
 	}
-	return delay - rand.N(min(delay/10, delay-HandlerBudget))
+	return delay - rand.N(min(delay/10, delay-HandlerBudget)) //nolint:gosec // G404: non-security retry jitter
 }
 
 func (s *Subscriber) consume(parent context.Context, msg js.Msg, d Delivery, cfg *js.ConsumerConfig, attempt uint64, apply Apply) (failure error) {

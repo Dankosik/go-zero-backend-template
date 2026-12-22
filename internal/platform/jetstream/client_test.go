@@ -38,7 +38,7 @@ func TestConfigRequiresOneTLSAuthorityAndRoleInbox(t *testing.T) {
 			t.Fatal("invalid reply prefix was accepted")
 		}
 	}
-	if _, err := Open(t.Context(), good); err != ErrUnavailable {
+	if _, err := Open(t.Context(), good); !errors.Is(err, ErrUnavailable) {
 		t.Fatal("invalid PEM must return a bounded error")
 	}
 	cancelled, cancel := context.WithCancel(t.Context())
@@ -79,16 +79,16 @@ func TestEffectivePullBudget(t *testing.T) {
 
 func TestPublishRequiresStableIdentity(t *testing.T) {
 	var c Client
-	if _, err := c.Publish(t.Context(), "", nil); err != ErrConfig {
+	if _, err := c.Publish(t.Context(), "", nil); !errors.Is(err, ErrConfig) {
 		t.Fatal("accepted an empty stream")
 	}
 	msg := nats.NewMsg("sample.created.v1")
-	if _, err := c.Publish(t.Context(), "SAMPLE", msg); err != ErrConfig {
+	if _, err := c.Publish(t.Context(), "SAMPLE", msg); !errors.Is(err, ErrConfig) {
 		t.Fatal("accepted missing IDs")
 	}
 	msg.Header.Set("ce-id", "a")
 	msg.Header.Set(js.MsgIDHeader, "b")
-	if _, err := c.Publish(t.Context(), "SAMPLE", msg); err != ErrConfig {
+	if _, err := c.Publish(t.Context(), "SAMPLE", msg); !errors.Is(err, ErrConfig) {
 		t.Fatal("accepted conflicting IDs")
 	}
 }

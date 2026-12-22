@@ -17,6 +17,7 @@ env:
   GOTELEMETRY: off
 jobs:
   cache:
+    name: cache
     if: github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'schedule')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -187,6 +188,7 @@ jobs:
         run: just test-integration-shard "$SHARD"
 
   audit-and-smoke:
+    name: audit-and-smoke
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

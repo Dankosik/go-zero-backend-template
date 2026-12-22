@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -151,7 +152,7 @@ func TestRiverMigration(t *testing.T) {
 			if step.version == 0 {
 				assert(t, fresh, "SELECT to_regclass('app.river_migration') IS NULL")
 				original := read(t, root+"/manifest.json")
-				changed := append(original, '\n')
+				changed := append(slices.Clone(original), '\n')
 				write(t, root+"/manifest.json", string(changed))
 				replacement := run()
 				replacement.Args[len(replacement.Args)-1] = hash(changed)

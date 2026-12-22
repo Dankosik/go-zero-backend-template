@@ -35,7 +35,7 @@ func TestAccessRejectsAmbiguousSignedFields(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := trust.Access(t.Context(), message+"."+encode(sig), identity.Profile{ClientID: "web", Audience: "api"}); err != identity.ErrInvalid {
+		if _, err := trust.Access(t.Context(), message+"."+encode(sig), identity.Profile{ClientID: "web", Audience: "api"}); !errors.Is(err, identity.ErrInvalid) {
 			t.Errorf("ambiguous token accepted, error %v", err)
 		}
 	}
@@ -105,7 +105,7 @@ func TestAccessDistinguishesExpiredFromInvalid(t *testing.T) {
 			c := s.claims("at+jwt")
 			c["exp"] = s.clock.Load()
 			mutate(c)
-			if _, err := trust.Access(t.Context(), key.sign(t, "at+jwt", c), p); err != identity.ErrInvalid {
+			if _, err := trust.Access(t.Context(), key.sign(t, "at+jwt", c), p); !errors.Is(err, identity.ErrInvalid) {
 				t.Fatalf("expired+%s Access = %v, want ErrInvalid", name, err)
 			}
 		})
@@ -134,7 +134,7 @@ func TestDelegatedAccessEnforcesAZPSIDAndAudience(t *testing.T) {
 	}
 
 	for _, badProfile := range []identity.DelegatedProfile{{}, {Audience: "invitations-rpc"}, {DelegatorClientID: "portal-api"}, {DelegatorClientID: " ", Audience: "invitations-rpc"}} {
-		if _, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", validClaims()), badProfile); err != identity.ErrInvalid {
+		if _, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", validClaims()), badProfile); !errors.Is(err, identity.ErrInvalid) {
 			t.Fatalf("accepted invalid profile %+v: %v", badProfile, err)
 		}
 	}
@@ -156,11 +156,11 @@ func TestDelegatedAccessEnforcesAZPSIDAndAudience(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c := validClaims()
 			mutate(c)
-			if a, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", c), p); err != identity.ErrInvalid || a != (identity.Access{}) {
+			if a, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", c), p); !errors.Is(err, identity.ErrInvalid) || a != (identity.Access{}) {
 				t.Fatalf("%s = %+v, %v, want ErrInvalid", name, a, err)
 			}
 			c["exp"] = s.clock.Load()
-			if _, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", c), p); err != identity.ErrInvalid {
+			if _, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", c), p); !errors.Is(err, identity.ErrInvalid) {
 				t.Fatalf("expired+%s = %v, want ErrInvalid", name, err)
 			}
 		})
@@ -168,10 +168,10 @@ func TestDelegatedAccessEnforcesAZPSIDAndAudience(t *testing.T) {
 
 	expired := validClaims()
 	expired["exp"] = s.clock.Load()
-	if a, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", expired), p); err != identity.ErrExpired || a != (identity.Access{}) {
+	if a, err := trust.DelegatedAccess(t.Context(), key.sign(t, "at+jwt", expired), p); !errors.Is(err, identity.ErrExpired) || a != (identity.Access{}) {
 		t.Fatalf("expired delegated access = %+v, %v, want ErrExpired", a, err)
 	}
-	if _, err := trust.DelegatedAccess(t.Context(), key.sign(t, "JWT", validClaims()), p); err != identity.ErrInvalid {
+	if _, err := trust.DelegatedAccess(t.Context(), key.sign(t, "JWT", validClaims()), p); !errors.Is(err, identity.ErrInvalid) {
 		t.Fatalf("accepted JWT typ as delegated access: %v", err)
 	}
 }

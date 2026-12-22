@@ -161,7 +161,7 @@ func (c *controlledCatalog) GetOffer(ctx context.Context, req *catalogv1.GetOffe
 		}
 	default:
 	}
-	return &catalogv1.GetOfferResponse{ProductId: req.ProductId, AmountMinor: new(int64(100)), Currency: "USD", OfferRevision: new(int64(7))}, nil
+	return &catalogv1.GetOfferResponse{ProductId: req.GetProductId(), AmountMinor: new(int64(100)), Currency: "USD", OfferRevision: new(int64(7))}, nil
 }
 
 func serveCatalog(t *testing.T) (*controlledCatalog, string) {

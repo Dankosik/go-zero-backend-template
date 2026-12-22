@@ -36,10 +36,11 @@ func MainWith[C any](owner, configFile string, shutdownWait time.Duration,
 		shutdownWait = 4 * time.Second
 	}
 	ctx, stop := local.WorkerContext(shutdownWait)
-	defer stop()
 	file := flag.String("f", configFile, "worker configuration")
 	flag.Parse()
-	if err := serveWith(ctx, owner, *file, pg, run); err != nil {
+	err := serveWith(ctx, owner, *file, pg, run)
+	stop()
+	if err != nil {
 		reason := StartupReason(err)
 		if errors.Is(err, ErrConfig) || errors.Is(err, postgres.ErrConfig) || errors.Is(err, telemetry.ErrConfig) {
 			reason = ErrConfig.Error()
@@ -83,7 +84,7 @@ func serveWith[C any](ctx context.Context, owner, file string,
 	err = run(ctx, pool, c)
 	if errors.Is(err, ErrDrainTimeout) {
 		fmt.Fprintln(os.Stderr, ErrDrainTimeout)
-		os.Exit(1)
+		os.Exit(1) //nolint:gocritic // exitAfterDefer: exit immediately on drain timeout without closing resources still in use
 	}
 	return err
 }

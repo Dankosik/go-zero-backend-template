@@ -749,7 +749,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	awaitCond(t, ctx, "mail RPC recovered", func() bool { return peer.Ready(ctx, workerConn) })
 	for _, repeated := range []bool{false, true} {
 		out, err := retry()
-		if failure, ok := err.(*exec.ExitError); ok {
+		if failure, ok := errors.AsType[*exec.ExitError](err); ok {
 			t.Fatalf("recovery failed (replay=%t): %s", repeated, failure.Stderr)
 		}
 		check(t, err)

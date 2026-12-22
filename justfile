@@ -16,7 +16,7 @@ generate surface="":
     python3 -IB dev/generate.py generate ${1:+"$1"}
 
 fmt:
-    gofmt -w .
+    golangci-lint fmt
 
 lint-docs:
     GITLEAKS_CONFIG_TOML=extend.useDefault=true gitleaks dir --redact --ignore-gitleaks-allow --gitleaks-ignore-path /dev/null .
@@ -25,17 +25,21 @@ lint-docs:
 lint-static: lint-docs
     just --fmt --unstable --check
     actionlint
-    zizmor --offline .github/workflows
-    shellcheck dev/*.sh
+    zizmor --offline --persona=pedantic .github/workflows
+    git ls-files -z '*.sh' | xargs -0 shellcheck --
+    ruff check dev tests
+    hadolint build/Dockerfile
     buf lint
-    @files=$(gofmt -l .); if [[ -n "$files" ]]; then printf 'Run just fmt to format\n%s\n' "$files" >&2; exit 1; fi
+    buf format -d --exit-code
+    @files=$(gofmt -s -l .); if [[ -n "$files" ]]; then printf 'Run just fmt to format\n%s\n' "$files" >&2; exit 1; fi
     go mod tidy -diff
     go mod verify
     go -C dev/tools mod tidy -diff
     go -C dev/tools mod verify
 
 lint-go:
-    golangci-lint run --allow-parallel-runners --timeout=6m --build-tags=integration,keycloak ./...
+    golangci-lint config verify
+    golangci-lint run --allow-parallel-runners --timeout=6m --build-tags=integration,keycloak ./... ./tests/fixtures/probe/testdata/standalone ./tests/integration/testdata/probe
 
 lint: lint-static lint-go
 
@@ -68,7 +72,8 @@ test-keycloak:
     python3 -IB dev/check_no_skip.py -- go test -race -count=1 -tags=keycloak -timeout=5m ./tests/authentication/keycloak
 
 audit:
-    govulncheck ./...
+    govulncheck -tags=integration,keycloak ./...
+    go -C dev/tools list tool | xargs govulncheck -C dev/tools
     osv-scanner scan source -r .
 
 [parallel]

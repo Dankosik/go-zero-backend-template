@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -122,18 +123,18 @@ func (p *exchangeProvider) authenticatedContext(t *testing.T, trust *identity.Tr
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got context.Context
+	gotCh := make(chan context.Context, 1)
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/invitations", nil)
 	r.Header.Set("Authorization", "Bearer "+raw)
 	w := httptest.NewRecorder()
 	mw(func(w http.ResponseWriter, r *http.Request) {
-		got = r.Context()
+		gotCh <- r.Context()
 		w.WriteHeader(http.StatusOK)
 	})(w, r)
-	if w.Code != http.StatusOK || got == nil {
+	if w.Code != http.StatusOK || len(gotCh) == 0 {
 		t.Fatalf("bearer auth failed with HTTP %d", w.Code)
 	}
-	return got
+	return <-gotCh
 }
 
 func TestExchangerConfigurationAndZeroValue(t *testing.T) {
@@ -335,9 +336,7 @@ func TestExchangerRejectsBadRepliesAndClassifiesErrors(t *testing.T) {
 	const validIssuedType = "urn:ietf:params:oauth:token-type:access_token"
 	baseExchanged := func(overrides map[string]any) string {
 		claims := map[string]any{"scope": "invitations.get"}
-		for k, v := range overrides {
-			claims[k] = v
-		}
+		maps.Copy(claims, overrides)
 		return p.signExchanged(t, claims)
 	}
 	badReplies := map[string]func() map[string]any{

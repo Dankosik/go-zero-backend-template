@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -94,7 +95,7 @@ func Commit(ctx context.Context, tx pgx.Tx) error {
 	if errors.Is(err, pgx.ErrTxCommitRollback) || pgconn.SafeToRetry(err) {
 		return commitError{ErrCommitAborted, err}
 	}
-	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && (pg.Code == "40001" || pg.Code == "40P01") {
+	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && (pg.Code == pgerrcode.SerializationFailure || pg.Code == pgerrcode.DeadlockDetected) {
 		return commitError{ErrCommitAborted, err}
 	}
 	return commitError{ErrCommitUnknown, err}

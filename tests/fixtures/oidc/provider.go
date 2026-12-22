@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -340,6 +341,7 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Provider) Access(t testing.TB, subject, sid, audience string) string {
+	t.Helper()
 	return p.SignAccess(t, map[string]any{"sub": subject, "sid": sid, "aud": audience})
 }
 
@@ -445,11 +447,8 @@ func (p *Provider) serveTokenExchange(w http.ResponseWriter, r *http.Request) {
 	auds, _ := claims.GetAudience()
 	azp, _ := claims["azp"].(string)
 	inAudience := azp == user
-	for _, a := range auds {
-		if a == user {
-			inAudience = true
-			break
-		}
+	if slices.Contains(auds, user) {
+		inAudience = true
 	}
 	if !inAudience {
 		w.WriteHeader(http.StatusForbidden)

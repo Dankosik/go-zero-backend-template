@@ -43,11 +43,11 @@ type Config struct {
 	BaseURL              string `json:"BaseURL" yaml:"BaseURL"`
 	AccountID            string `json:"AccountID" yaml:"AccountID"`
 	APIKeyFile           string `json:"APIKeyFile" yaml:"APIKeyFile"`
-	CAFile               string `json:",optional" yaml:"CAFile"` //nolint:staticcheck
+	CAFile               string `json:",optional" yaml:"CAFile"`
 	From                 string `json:"From" yaml:"From"`
-	ReplyTo              string `json:",optional" yaml:"ReplyTo"`              //nolint:staticcheck
-	RequestTimeoutMillis int64  `json:",optional" yaml:"RequestTimeoutMillis"` //nolint:staticcheck
-	MaxWorkers           int    `json:",optional" yaml:"MaxWorkers"`           //nolint:staticcheck
+	ReplyTo              string `json:",optional" yaml:"ReplyTo"`
+	RequestTimeoutMillis int64  `json:",optional" yaml:"RequestTimeoutMillis"`
+	MaxWorkers           int    `json:",optional" yaml:"MaxWorkers"`
 }
 
 func (c Config) WorkerLimit() int {

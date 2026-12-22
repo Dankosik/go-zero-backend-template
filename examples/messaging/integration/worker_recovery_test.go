@@ -168,7 +168,8 @@ func TestWorkerRecovery(t *testing.T) {
 			)`, ids, len(ids), attempt, leader)
 		record("before killing " + filepath.Base(cmd.Path))
 		checkWorker(t, cmd.Process.Kill())
-		if err := cmd.Wait(); err == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		err := cmd.Wait()
+		if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); err == nil || !ok || status.Signal() != syscall.SIGKILL {
 			t.Fatalf("claimant survived: %v", err)
 		}
 	}

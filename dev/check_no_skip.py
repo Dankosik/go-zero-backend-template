@@ -53,14 +53,22 @@ def resolve_shard(shard, module):
         return ["-parallel=1", "-run", pattern, "./tests/adoption"], {"tests/adoption"}, set(selected)
 
     packages = integration_packages(module)
-    is_messaging = lambda p: p == "examples/messaging" or p.startswith("examples/messaging/")
-    is_invitations = lambda p: p == "examples/invitations" or p.startswith("examples/invitations/")
+
+    def is_messaging(path):
+        return path == "examples/messaging" or path.startswith("examples/messaging/")
+
+    def is_invitations(path):
+        return path == "examples/invitations" or path.startswith("examples/invitations/")
+
     if shard == "examples-messaging":
         chosen = [p for p in packages if is_messaging(p)]
     elif shard == "examples-invitations":
         chosen = [p for p in packages if is_invitations(p)]
     elif shard == "examples-other":
         chosen = [p for p in packages if p.startswith("examples/") and not is_messaging(p) and not is_invitations(p)]
+        if not chosen:
+            sys.exit(f"Shard {shard} matched no packages")
+        return ["-p=1", "-parallel=1", *(f"./{p}" for p in chosen)], set(chosen), set()
     elif shard == "tests-and-platform":
         chosen = [p for p in packages if p != "tests/adoption" and not p.startswith("examples/")]
     else:

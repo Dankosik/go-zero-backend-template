@@ -512,15 +512,16 @@ func TestKeycloakDelegation(t *testing.T) {
 	check(t, err)
 	readBearer, err := identity.Bearer(trust, identity.Profile{ClientID: "booking-web", Audience: "booking-portal"}, "booking.read")
 	check(t, err)
-	var readCtx context.Context
+	readCtxCh := make(chan context.Context, 1)
 	{
 		r := httptestRequest(ctx, readTok)
 		w := &noopWriter{h: make(http.Header)}
-		readBearer(func(_ http.ResponseWriter, r *http.Request) { readCtx = r.Context() })(w, r)
+		readBearer(func(_ http.ResponseWriter, r *http.Request) { readCtxCh <- r.Context() })(w, r)
 	}
-	if readCtx == nil {
+	if len(readCtxCh) == 0 {
 		t.Fatal("readBearer rejected read-only token")
 	}
+	readCtx := <-readCtxCh
 	if _, err := directEx.Exchange(readCtx, "booking", "booking.read", "booking.write"); !errors.Is(err, identity.ErrScopeDenied) {
 		t.Fatalf("read-only token widening returned %v, want ErrScopeDenied", err)
 	}

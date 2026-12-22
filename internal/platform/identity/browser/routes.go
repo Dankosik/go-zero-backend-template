@@ -204,7 +204,7 @@ func csrfDigest(cookie string) [43]byte {
 }
 
 func hostCookie(name, value string) http.Cookie {
-	c := http.Cookie{Name: name, Value: value, Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode}
+	c := http.Cookie{Name: name, Value: value, Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode} //nolint:gosec // G124: sets Secure, HttpOnly, and SameSite Strict (or Lax for OIDC redirect binding)
 	if name == bindingCookie {
 		c.SameSite = http.SameSiteLaxMode
 	}

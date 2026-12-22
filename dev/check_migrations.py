@@ -1,19 +1,18 @@
-"""Check Goose sources and lint their Up statements without a database."""
+"""Check Goose sources and platform SQL schemas without a database."""
 import json
-from pathlib import Path
 import re
 import subprocess
 import tempfile
-
+from pathlib import Path
 
 TRANSACTION = {"BEGIN", "COMMIT_TRANSACTION", "ROLLBACK_TRANSACTION", "PREPARE_TRANSACTION",
                "SAVEPOINT_CREATE", "ROLLBACK_TO_SAVEPOINT", "RELEASE_SAVEPOINT", "SET_TRANSACTION",
                "COMMIT_PREPARED", "ROLLBACK_PREPARED"}
 
 
-def lint(path, work):
+def lint(path, work, *, check_goose=True):
     data = path.read_bytes()
-    if subprocess.run([work / "migrate", "--check"], input=data).returncode:
+    if check_goose and subprocess.run([work / "migrate", "--check"], check=False, input=data).returncode:
         raise SystemExit(f"{path}: unsupported migration source")
     lines = [line.rstrip() for line in data.decode().split("\n")]
     concurrent = "-- +goose NO TRANSACTION" in lines
@@ -22,7 +21,7 @@ def lint(path, work):
     up = "\n".join(lines)
     sql = work / path.name
     sql.write_text(up)
-    tree = subprocess.run(["squawk", "--debug", "ast", sql], cwd=work, stdout=subprocess.PIPE)
+    tree = subprocess.run(["squawk", "--debug", "ast", sql], check=False, cwd=work, stdout=subprocess.PIPE)
     if tree.returncode:
         raise SystemExit(f"{path}: Squawk could not parse SQL")
     kinds = [s["type"] for s in json.loads(tree.stdout)["stmts"]]
@@ -33,7 +32,7 @@ def lint(path, work):
     sql.write_text("SET lock_timeout='1s';\nSET statement_timeout='5s';\n" + up)
     mode = "--no-assume-in-transaction" if concurrent else "--assume-in-transaction"
     result = subprocess.run(["squawk", "--pg-version=18", mode, "--reporter", "json", sql],
-                            cwd=work, stdout=subprocess.PIPE)
+                            check=False, cwd=work, stdout=subprocess.PIPE)
     if result.returncode or json.loads(result.stdout):
         raise SystemExit(f"{path}: Squawk failed\n{result.stdout.decode()}")
 
@@ -43,6 +42,7 @@ def main():
     if not directories:
         raise SystemExit("No example migrations found")
     directories.extend(sorted(Path("tests/fixtures").rglob("migrations")))
+    checked = set()
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp).resolve()
         subprocess.run(["go", "build", "-o", work / "migrate", "./examples/invitations/cmd/migrate"],
@@ -57,8 +57,20 @@ def main():
                     raise SystemExit(f"Invalid migration name, version or file type: {path}")
                 previous = int(match[1])
                 lint(path, work)
+                checked.add(path.resolve())
             if not previous:
                 raise SystemExit(f"No migrations in {directory}")
+        for root in (Path("internal/platform"), Path("examples")):
+            for path in sorted(root.rglob("*.sql")):
+                if path.is_symlink() or not path.is_file() or path.resolve() in checked:
+                    continue
+                if path.name in ("verify.sql", "grants.sql"):
+                    continue
+                has_goose = "-- +goose Up" in path.read_text()
+                if root == Path("examples") and not has_goose:
+                    continue
+                lint(path, work, check_goose=has_goose)
+                checked.add(path.resolve())
 
 
 if __name__ == "__main__":

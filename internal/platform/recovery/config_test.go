@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"errors"
 	"os"
 	"testing"
 )
@@ -26,7 +27,7 @@ func TestLoadOneConfiguration(t *testing.T) {
 			t.Fatal(err)
 		}
 		err := Load(path, &c)
-		if tc.valid && (err != nil || c.Window == nil || *c.Window != 0) || !tc.valid && err != ErrConfig {
+		if tc.valid && (err != nil || c.Window == nil || *c.Window != 0) || !tc.valid && !errors.Is(err, ErrConfig) {
 			t.Errorf("load %q: %v", tc.input, err)
 		}
 	}

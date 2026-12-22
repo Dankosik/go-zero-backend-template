@@ -1,6 +1,7 @@
 package buyer
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -37,5 +38,5 @@ func hasGrant(path string) bool {
 	var grant [len(allow) + 1]byte
 	n, err := io.ReadFull(file, grant[:])
 	closeErr := file.Close()
-	return err == io.ErrUnexpectedEOF && closeErr == nil && string(grant[:n]) == allow
+	return errors.Is(err, io.ErrUnexpectedEOF) && closeErr == nil && string(grant[:n]) == allow
 }

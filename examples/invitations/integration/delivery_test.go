@@ -5,6 +5,7 @@ package integration_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -102,7 +103,7 @@ func TestInvitationDelivery(t *testing.T) {
 	if valid {
 		t.Fatal("schema verification accepted missing grant")
 	}
-	if err := worker.Run(ctx, pool, publisher.Publish); err != jobs.ErrAccess {
+	if err := worker.Run(ctx, pool, publisher.Publish); !errors.Is(err, jobs.ErrAccess) {
 		t.Fatalf("worker startup on missing grant: %v", err)
 	}
 	exec("GRANT SELECT (binding) ON app.outbox_publication TO invitations_worker")

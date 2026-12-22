@@ -53,7 +53,7 @@ func attributes(header map[string][]string) (map[string]string, string, error) {
 }
 
 func printable(s string) bool {
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		if s[i] < ' ' || s[i] > '~' {
 			return false
 		}
@@ -76,7 +76,7 @@ func needsEscape(b byte) bool {
 func encodeAttribute(s string) string {
 	const hex = "0123456789ABCDEF"
 	escapes := 0
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		if needsEscape(s[i]) {
 			escapes++
 		}
@@ -86,7 +86,7 @@ func encodeAttribute(s string) string {
 	}
 	var encoded strings.Builder
 	encoded.Grow(len(s) + 2*escapes)
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		b := s[i]
 		if needsEscape(b) {
 			encoded.WriteByte('%')

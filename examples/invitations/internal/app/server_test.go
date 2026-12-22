@@ -8,14 +8,13 @@ import (
 
 	"example.com/backend/examples/invitations/internal/app"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/telemetry"
 
 	"github.com/jackc/pgx/v5"
 )
 
 func TestServerRequiresEnoughTimeToWrite(t *testing.T) {
-	c := app.Config{Server: local.Server{ListenOn: "127.0.0.1:8443", MaxBytes: 4096, MaxConcurrent: 8, TimeoutMillis: 600, ShutdownWaitMillis: 5000}}
+	c := app.Config{ListenOn: "127.0.0.1:8443", MaxBytes: 4096, MaxConcurrent: 8, TimeoutMillis: 600, ShutdownWaitMillis: 5000}
 	if c.Validate() == nil {
 		t.Fatal("configuration cannot leave time for a write")
 	}
@@ -32,7 +31,7 @@ func TestServerRequiresEnoughTimeToWrite(t *testing.T) {
 func TestRunValidatesBeforeOpeningPostgres(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	c := app.Config{Server: local.Server{ListenOn: "127.0.0.1:8443", MaxBytes: 4096, MaxConcurrent: 8, TimeoutMillis: 600, ShutdownWaitMillis: 5000}}
+	c := app.Config{ListenOn: "127.0.0.1:8443", MaxBytes: 4096, MaxConcurrent: 8, TimeoutMillis: 600, ShutdownWaitMillis: 5000}
 	if err := app.Run(ctx, c, nil); !errors.Is(err, app.ErrConfig) {
 		t.Fatalf("600 ms leaves no time for a write, got %v", err)
 	}

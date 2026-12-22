@@ -35,7 +35,6 @@ func (l *lab) startCache(t *testing.T) string {
 }
 
 func TestCache(t *testing.T) {
-	t.Parallel()
 	l := newLab(t)
 	l.prepare(t)
 	t.Run("cacheOnly", func(t *testing.T) {

@@ -28,10 +28,10 @@ type registration func(*relay.Worker) *jobs.Registry
 
 func Main(register registration) {
 	ctx, stop := local.WorkerContext(5 * time.Second)
-	defer stop()
 	file := flag.String("f", "examples/messaging/orders/etc/orders-worker.yaml", "worker configuration")
 	flag.Parse()
 	err, drainErr := run(ctx, *file, register)
+	stop()
 	if err != nil {
 		reason := jobs.StartupReason(err)
 		switch {
@@ -84,7 +84,7 @@ func run(ctx context.Context, file string, register registration) (err, drainErr
 	err = jobs.Run(ctx, pool, register(worker))
 	if errors.Is(err, jobs.ErrDrainTimeout) {
 		fmt.Fprintln(os.Stderr, jobs.ErrDrainTimeout)
-		os.Exit(1)
+		os.Exit(1) //nolint:gocritic // exitAfterDefer: exit immediately on drain timeout without closing resources still in use
 	}
 	return err, nil
 }

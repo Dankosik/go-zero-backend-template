@@ -24,10 +24,10 @@ func decode(msg event.Message) (event.Identity, string, error) {
 	var data v1.InvitationCreated
 	invitation, err := uuid.Parse(id.Entity)
 	if err != nil || invitation == uuid.Nil || invitation.String() != id.Entity || id.Revision != 1 ||
-		proto.Unmarshal(msg.Data, &data) != nil || data.InvitationId != id.Entity {
+		proto.Unmarshal(msg.Data, &data) != nil || data.GetInvitationId() != id.Entity {
 		return event.Identity{}, "", event.ErrInvalid
 	}
-	return id, data.InvitationId, nil
+	return id, data.GetInvitationId(), nil
 }
 
 func record(ctx context.Context, tx pgx.Tx, d inbox.Delivery, id event.Identity, invitation string) error {

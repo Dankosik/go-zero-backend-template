@@ -170,7 +170,7 @@ func TestEncodeContract(t *testing.T) {
 			}
 		}
 	}
-	for _, invalid := range []time.Time{time.Time{}, time.Time{}.Add(time.Nanosecond), at.AddDate(10000, 0, 0), at.AddDate(-3000, 0, 0)} {
+	for _, invalid := range []time.Time{{}, time.Time{}.Add(time.Nanosecond), at.AddDate(10000, 0, 0), at.AddDate(-3000, 0, 0)} {
 		if _, err := b.Encode(id, "account", 1, invalid, nil); !errors.Is(err, event.ErrInvalid) {
 			t.Errorf("accepted timestamp %v: %v", invalid, err)
 		}

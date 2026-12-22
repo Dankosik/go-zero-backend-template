@@ -83,6 +83,10 @@ func run(ctx context.Context, cfg Config) (err error) {
 }
 
 func main() {
+	os.Exit(runMain())
+}
+
+func runMain() int {
 	ctx, stop := local.WorkerContext(4 * time.Second)
 	defer stop()
 	wrapped := proc.AddWrapUpListener(func() {
@@ -90,7 +94,7 @@ func main() {
 	})
 	select {
 	case <-proc.Done():
-		return
+		return 0
 	default:
 	}
 	file := flag.String("f", "examples/invitations/events/mail/cmd/subscriber/subscriber.yaml", "subscriber configuration")
@@ -98,7 +102,7 @@ func main() {
 	var cfg Config
 	if err := local.LoadWithOptional(*file, &cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "mail subscriber failed", subscriber.ErrConfig)
-		os.Exit(1)
+		return 1
 	}
 	err := run(ctx, cfg)
 	if ctx.Err() != nil {
@@ -116,7 +120,8 @@ func main() {
 			reason = err.Error()
 		}
 		fmt.Fprintln(os.Stderr, "mail subscriber failed", reason)
-		os.Exit(1)
+		return 1
 	}
 	logx.Info("mail_subscriber_drained")
+	return 0
 }

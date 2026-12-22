@@ -1,10 +1,10 @@
 """Exercise generation against an edited operation in a disposable module."""
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 
 class Generate(unittest.TestCase):
@@ -24,7 +24,7 @@ class Generate(unittest.TestCase):
             return {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
         before = snapshot()
-        check = subprocess.run([*command, "check", "http"], cwd=root, capture_output=True)
+        check = subprocess.run([*command, "check", "http"], check=False, cwd=root, capture_output=True)
         self.assertNotEqual(check.returncode, 0)
         self.assertIn(b"routes.go", check.stderr)
         self.assertEqual(snapshot(), before)

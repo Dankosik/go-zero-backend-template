@@ -26,8 +26,8 @@ func (r Rates) LookupRate(ctx context.Context, tier string) (int64, error) {
 		}
 		return 0, logic.ErrUnavailable
 	}
-	if reply == nil || reply.Tier == nil || *reply.Tier != tier || reply.RateBps == nil {
+	if reply == nil || reply.Tier == nil || reply.GetTier() != tier || reply.RateBps == nil {
 		return 0, logic.ErrInvalidReply
 	}
-	return *reply.RateBps, nil
+	return reply.GetRateBps(), nil
 }

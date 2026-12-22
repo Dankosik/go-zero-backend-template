@@ -2,11 +2,10 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-
+from pathlib import Path
 
 EXAMPLES = Path("examples")
 HTTP = ("internal/handler/routes.go", "internal/types/types.go")
