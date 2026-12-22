@@ -1,0 +1,213 @@
+package telemetry
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"time"
+
+	"example.com/backend/internal/platform/endpoint"
+	"example.com/backend/internal/platform/runtime"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+)
+
+const (
+	defaultExportInterval = 15 * time.Second
+	exportTimeout         = time.Second
+	defaultShutdownWait   = 500 * time.Millisecond
+	maxCollectorResponse  = 64 << 10
+	maxQueueSize          = 2048
+	maxExportBatchSize    = 512
+)
+
+var ErrConfig = errors.New("telemetry_config")
+
+type Config struct {
+	Enabled          bool
+	Endpoint         string
+	CAFile           string
+	SampleRatio      float64
+	ExportIntervalMs int64
+}
+
+func (c Config) Validate() error {
+	if !c.Enabled {
+		return nil
+	}
+	if _, _, err := endpoint.Target(c.Endpoint); err != nil {
+		return ErrConfig
+	}
+	if c.CAFile == "" || c.CAFile == "system" {
+		return ErrConfig
+	}
+	if _, err := loadRoots(c.CAFile); err != nil {
+		return ErrConfig
+	}
+	if math.IsNaN(c.SampleRatio) || c.SampleRatio <= 0 || c.SampleRatio > 1 {
+		return ErrConfig
+	}
+	if c.ExportIntervalMs != 0 && (c.ExportIntervalMs < 100 || c.ExportIntervalMs > 60000) {
+		return ErrConfig
+	}
+	return nil
+}
+
+type Runtime struct {
+	tracerProvider *sdktrace.TracerProvider
+	meterProvider  *sdkmetric.MeterProvider
+	transport      *http.Transport
+}
+
+func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error) {
+	if !validServiceName(serviceName) {
+		return nil, ErrConfig
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	local.ConfigureTrace()
+	local.InstallSafeLogger()
+	if !cfg.Enabled {
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.NeverSample()))
+		otel.SetTracerProvider(tp)
+		return &Runtime{tracerProvider: tp}, nil
+	}
+	roots, err := loadRoots(cfg.CAFile)
+	if err != nil {
+		return nil, ErrConfig
+	}
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout:   500 * time.Millisecond,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS13,
+			RootCAs:    roots,
+		},
+		TLSHandshakeTimeout: 500 * time.Millisecond,
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     30 * time.Second,
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   exportTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	interval := defaultExportInterval
+	if cfg.ExportIntervalMs > 0 {
+		interval = time.Duration(cfg.ExportIntervalMs) * time.Millisecond
+	}
+	res := resource.NewSchemaless(attribute.String("service.name", serviceName))
+	traceExp, err := otlptracehttp.New(ctx,
+		otlptracehttp.WithEndpoint(cfg.Endpoint),
+		otlptracehttp.WithHTTPClient(client),
+		otlptracehttp.WithTimeout(exportTimeout),
+		otlptracehttp.WithRetry(otlptracehttp.RetryConfig{Enabled: false}),
+		otlptracehttp.WithMaxResponseSize(maxCollectorResponse),
+	)
+	if err != nil {
+		transport.CloseIdleConnections()
+		return nil, ErrConfig
+	}
+	metricExp, err := otlpmetrichttp.New(ctx,
+		otlpmetrichttp.WithEndpoint(cfg.Endpoint),
+		otlpmetrichttp.WithHTTPClient(client),
+		otlpmetrichttp.WithTimeout(exportTimeout),
+		otlpmetrichttp.WithRetry(otlpmetrichttp.RetryConfig{Enabled: false}),
+		otlpmetrichttp.WithMaxResponseSize(maxCollectorResponse),
+	)
+	if err != nil {
+		_ = traceExp.Shutdown(context.Background())
+		transport.CloseIdleConnections()
+		return nil, ErrConfig
+	}
+	batchTimeout := min(interval, 2*time.Second)
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithResource(res),
+		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(cfg.SampleRatio))),
+		sdktrace.WithBatcher(traceExp,
+			sdktrace.WithMaxQueueSize(maxQueueSize),
+			sdktrace.WithMaxExportBatchSize(maxExportBatchSize),
+			sdktrace.WithBatchTimeout(batchTimeout),
+			sdktrace.WithExportTimeout(exportTimeout),
+		),
+	)
+	mp := sdkmetric.NewMeterProvider(
+		sdkmetric.WithResource(res),
+		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp,
+			sdkmetric.WithInterval(interval),
+			sdkmetric.WithTimeout(exportTimeout),
+		)),
+	)
+	otel.SetTracerProvider(tp)
+	otel.SetMeterProvider(mp)
+	return &Runtime{tracerProvider: tp, meterProvider: mp, transport: transport}, nil
+}
+
+func (r *Runtime) Shutdown(timeout time.Duration) error {
+	if r == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = defaultShutdownWait
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	var err error
+	if r.meterProvider != nil {
+		err = errors.Join(err, r.meterProvider.Shutdown(ctx))
+	}
+	if r.tracerProvider != nil {
+		err = errors.Join(err, r.tracerProvider.Shutdown(ctx))
+	}
+	if r.transport != nil {
+		r.transport.CloseIdleConnections()
+	}
+	return err
+}
+
+func loadRoots(file string) (*x509.CertPool, error) {
+	info, err := os.Stat(file)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, ErrConfig
+	}
+	pem, err := os.ReadFile(file)
+	if err != nil {
+		return nil, ErrConfig
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(pem) {
+		return nil, ErrConfig
+	}
+	return roots, nil
+}
+
+func validServiceName(name string) bool {
+	if len(name) == 0 || len(name) > 64 {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}

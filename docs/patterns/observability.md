@@ -27,3 +27,18 @@ These are selected fields from the [mounted HTTP test](../../internal/platform/w
 {"content":"http request","method":"POST","route":"/items/:id","status":403,"code":"forbidden","caller_kind":"user","access_reason":"action_denied"}
 {"content":"http request","method":"POST","route":"/items/:id","status":403,"code":"forbidden","caller_kind":"user","access_reason":"replay_denied"}
 ```
+
+## Operation correlation, RPC, jobs and opt-in export
+
+Compute a safe operation reference with [`idempotency.Scope.Ref()`](../../internal/platform/idempotency/receipt.go), attach it to context via [`local.WithOperationRef`](../../internal/platform/runtime/operation.go) and record the final outcome via [`web.ObserveOperation`](../../internal/platform/web/server.go) on HTTP or [`peer.ObserveOperation`](../../internal/platform/peer/server.go) on unary RPC (`created`, `replayed`, `replayed_race`, `mismatch`, `denied`, `unknown`, `in_progress`, `aborted`, or `svc.OperationOutcome(err)` on failures). Partial degraded HTTP replies call [`web.ObserveDegraded`](../../internal/platform/web/server.go) (for example `catalog_missing`). PostgreSQL writers observe `acquire` (on slow wait or refusal), `write`, `before_commit`, `commit` and `rollback` through `postgres.Observe` so slow SQL writes stay distinguishable from pool wait and `COMMIT` latency.
+
+Name outbound RPC dependencies with [`peer.ConnectNamed`](../../internal/platform/peer/client.go) or `peer.ConnectTLSNamed`. The `peer` interceptors propagate only `traceparent` (never `baggage` or `net.peer.ip`), emit `rpc` server logs and `rpc client` logs (`peer`, `rpc_method`, `grpc_code`, `outcome`) and record bounded OTel metrics (including `idempotency_outcomes_total` when `peer.ObserveOperation` is called). Transactional River inserts through [`enqueue.NewInserter`](../../internal/platform/jobs/enqueue/client.go) add `traceparent` and `op_ref` to `river_job.metadata` using `json.RawMessage` so foreign caller values (such as 64-bit integers or nested payloads) remain untouched; [`jobs.Run`](../../internal/platform/jobs/client.go) is the single place that forms the River attempt context (extracting `op_ref`, starting a child span on immediate first attempts or linking retries/delayed jobs, classifying PostgreSQL failures into bounded reasons and logging `job_id`, `max_attempts`, `exhausted` and `op_ref` on `river attempt`), so specialized workers with their own configuration and shutdown budgets inherit correlation automatically.
+
+Call [`telemetry.Start`](../../internal/platform/telemetry/telemetry.go) once at process startup and `Shutdown` with a bounded timeout (for example 500 ms) during drain, plus [`postgres.ObservePool`](../../internal/platform/postgres/diagnostics.go) for pool state gauges. Export stays off until `Telemetry.Enabled: true` is configured with a TLS 1.3 `Endpoint`, explicit `CAFile` and `SampleRatio`.
+
+```jsonl
+{"content":"http request","method":"POST","route":"/v1/invitations","status":500,"code":"outcome_unknown","caller_kind":"user","access_reason":"allowed","op_ref":"0123456789abcdef","op_outcome":"unknown"}
+{"content":"http request","method":"POST","route":"/v1/invitations","status":201,"caller_kind":"user","access_reason":"allowed","op_ref":"0123456789abcdef","op_outcome":"replayed"}
+{"content":"rpc client","peer":"catalog","rpc_method":"/catalog.v1.CatalogService/GetOffer","grpc_code":"DeadlineExceeded","outcome":"timeout"}
+{"content":"river attempt","job_id":42,"queue":"default","kind":"invitation_dispatch_v1","attempt":1,"max_attempts":10,"exhausted":false,"outcome":"success","op_ref":"0123456789abcdef"}
+```

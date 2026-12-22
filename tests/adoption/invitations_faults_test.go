@@ -9,8 +9,66 @@ import (
 	"strings"
 	"testing"
 
+	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/tests/fixtures/probe"
 )
+
+type httpLogEvent struct {
+	Content      string `json:"content"`
+	Status       int    `json:"status"`
+	Code         string `json:"code"`
+	CallerKind   string `json:"caller_kind"`
+	AccessReason string `json:"access_reason"`
+	OpRef        string `json:"op_ref"`
+	OpOutcome    string `json:"op_outcome"`
+}
+
+func requireHTTPEvent(t *testing.T, logs string, want httpLogEvent) {
+	t.Helper()
+	for line := range strings.Lines(logs) {
+		var got httpLogEvent
+		if json.Unmarshal([]byte(line), &got) != nil || got.Content != "http request" {
+			continue
+		}
+		if want.Status != 0 && got.Status != want.Status {
+			continue
+		}
+		if want.Code != "" && got.Code != want.Code {
+			continue
+		}
+		if want.CallerKind != "" && got.CallerKind != want.CallerKind {
+			continue
+		}
+		if want.AccessReason != "" && got.AccessReason != want.AccessReason {
+			continue
+		}
+		if want.OpRef != "" && got.OpRef != want.OpRef {
+			continue
+		}
+		if want.OpOutcome != "" && got.OpOutcome != want.OpOutcome {
+			continue
+		}
+		return
+	}
+	t.Fatalf("missing correlated http request event %+v in logs:\n%s", want, logs)
+}
+
+func requirePostgresOpEvent(t *testing.T, logs, opRef, phase, outcome string) {
+	t.Helper()
+	for line := range strings.Lines(logs) {
+		var got struct {
+			Content string `json:"content"`
+			Phase   string `json:"phase"`
+			Outcome string `json:"outcome"`
+			OpRef   string `json:"op_ref"`
+		}
+		if json.Unmarshal([]byte(line), &got) == nil && got.Content == "invitations postgres" &&
+			got.OpRef == opRef && got.Phase == phase && got.Outcome == outcome {
+			return
+		}
+	}
+	t.Fatalf("missing correlated postgres event op_ref=%s phase=%s outcome=%s in logs:\n%s", opRef, phase, outcome, logs)
+}
 
 type invitationEvent struct {
 	Content      string `json:"content"`
@@ -113,6 +171,46 @@ func (i *invitations) faults(t *testing.T) {
 		server, err := exec.CommandContext(t.Context(), "docker", "logs", i.pg).CombinedOutput()
 		if err != nil || !strings.Contains(string(server), "discarded invitation fixture") || strings.Contains(string(server), probe.Marker) {
 			t.Fatal("expected only the fixed PostgreSQL diagnostic")
+		}
+	})
+	t.Run("collectorOutage", func(t *testing.T) {
+		client := i.startProbe(t, "TestInvitationsCollectorOutage")
+		waitLog(t, client, "collector endpoint ready")
+		telemetryConfig := i.config + "\nTelemetry:\n  Enabled: true\n  Endpoint: 127.0.0.1:4318\n  CAFile: /config/ca.crt\n  SampleRatio: 1\n  ExportIntervalMs: 100\n"
+		write(t, i.scratch+"/invitations_app/service.yaml", []byte(telemetryConfig))
+		app := i.start(t, "65532:65532", "/app", []string{
+			"--pid", "container:" + i.network,
+			"--mount", bind(i.scratch+"/api", "/app"),
+			"--mount", bind(i.scratch+"/hosts", "/etc/hosts"),
+			"--mount", bind(i.scratch+"/invitations_app", "/config"),
+		}, i.runtime, "-f", "/config/service.yaml")
+		result(t, client, "TestInvitationsCollectorOutage")
+		expectExit(t, app, 0)
+		logs := i.output(t, app)
+		var phases []string
+		for line := range strings.SplitSeq(logs, "\n") {
+			if phase, ok := strings.CutPrefix(line, "invitations phase="); ok {
+				phases = append(phases, phase)
+			}
+		}
+		if !slices.Equal(phases, []string{"stopping", "users_done acquired=0", "postgres_closed", "trust_closed", "logger_closing"}) {
+			t.Fatalf("unexpected shutdown phases during collector outage: %v", phases)
+		}
+		if !strings.Contains(logs, "telemetry delivery failed") {
+			t.Fatal("expected redacted telemetry delivery failure diagnostic during collector outage")
+		}
+		ref := idempotency.Scope{
+			TenantID:    "10000000-0000-4000-8000-000000000001",
+			PrincipalID: "20000000-0000-4000-8000-000000000001",
+			Operation:   "invitations.create",
+			Key:         "30000000-0000-4000-8000-000000000003",
+		}.Ref()
+		requireHTTPEvent(t, logs, httpLogEvent{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: ref, OpOutcome: "created"})
+		requireHTTPEvent(t, logs, httpLogEvent{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: ref, OpOutcome: "replayed"})
+		requirePostgresOpEvent(t, logs, ref, "write", "ok")
+		requirePostgresOpEvent(t, logs, ref, "commit", "ok")
+		if i.psql(t, "invitations", "SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE usename='invitations_app')") != "t" {
+			t.Fatal("application session survived collector-outage shutdown")
 		}
 	})
 }

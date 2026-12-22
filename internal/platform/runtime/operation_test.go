@@ -2,11 +2,14 @@ package local_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"example.com/backend/internal/platform/runtime"
+	"github.com/zeromicro/go-zero/core/logx"
+	"github.com/zeromicro/go-zero/core/logx/logtest"
 )
 
 func TestOperationContext(t *testing.T) {
@@ -31,4 +34,38 @@ func TestOperationContext(t *testing.T) {
 			t.Fatalf("operation deadline with a 300 ms parent = %v", end)
 		}
 	})
+}
+
+func TestOperationRefAndFields(t *testing.T) {
+	const valid = "0123456789abcdef"
+	const marker = "private-marker-1"
+	logs := logtest.NewCollector(t)
+	ctx := local.WithOperationRef(t.Context(), valid)
+	if got := local.OperationRef(ctx); got != valid {
+		t.Fatalf("OperationRef = %q, want %q", got, valid)
+	}
+	logx.WithContext(ctx).Info("operation step")
+	if !strings.Contains(logs.String(), `"op_ref":"`+valid+`"`) {
+		t.Fatalf("missing op_ref in log: %s", logs.String())
+	}
+	logs.Reset()
+	for _, invalid := range []string{"", "0123456789abcde", "0123456789abcdef0", "0123456789ABCDEF", marker} {
+		ctx := local.WithOperationRef(t.Context(), invalid)
+		if got := local.OperationRef(ctx); got != "" {
+			t.Fatalf("accepted invalid ref %q -> %q", invalid, got)
+		}
+		logx.WithContext(ctx).Info("ignored step")
+	}
+	if strings.Contains(logs.String(), "op_ref") || strings.Contains(logs.String(), marker) {
+		t.Fatalf("invalid op_ref leaked into logs: %s", logs.String())
+	}
+	if fields := local.OperationFields(valid, "replayed_race"); len(fields) != 2 {
+		t.Fatalf("expected 2 operation fields, got %d", len(fields))
+	}
+	if fields := local.OperationFields(marker, marker); len(fields) != 0 {
+		t.Fatalf("expected invalid fields dropped, got %d", len(fields))
+	}
+	if !local.ValidDegradedReason("catalog_missing") || local.ValidDegradedReason(marker) {
+		t.Fatal("degraded reason validation failed")
+	}
 }

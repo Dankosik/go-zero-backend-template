@@ -62,7 +62,9 @@ GET returns the current representation. If a read fails transiently, retry the r
 
 Keep the original path, key, input, account and team together. An access token can be renewed for the same caller. While a write is uncertain, never substitute a new key. Stop and ask the owner to reconcile if the key is lost, the caller or team changes, the replay window expires or history is unavailable. A failed retry cannot undo an earlier write.
 
-Both routes check authentication and current action permission before parsing the request. POST checks the key before reading the body. An early rejection with an unread HTTP/1.x body closes the connection. Protected successes and problems carry `Cache-Control: no-store`. The health probes `/livez` and `/readyz` remain accessible without a token.
+Both routes check authentication and required token scopes before parsing the key, body or ID. POST checks the key before reading the body. The direct HTTP service also checks current membership before parsing. The [RPC portal](../../examples/invitations/rpc/README.md) validates HTTP syntax before contacting the owner. A caller with the required scopes can therefore receive 400 for a malformed key even after membership has been revoked. A valid request still requires current permission at the owner before any business operation or replay.
+
+An early rejection with an unread HTTP/1.x body closes the connection. Protected successes and problems carry `Cache-Control: no-store`. The health probes `/livez` and `/readyz` remain accessible without a token.
 
 Each replay must [recheck access to the original invitation](../../examples/invitations/internal/svc/replay.go) before comparing addresses. If access has been revoked, POST returns 403 even for a different permitted address. Restoring access within the replay window allows the same intent to recover the original 201, ID and `Location`. Another account or team cannot retrieve that decision with the same key. The product owns intent equality and retention.
 

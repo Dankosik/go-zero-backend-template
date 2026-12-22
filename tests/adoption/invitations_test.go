@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -19,6 +20,7 @@ import (
 
 type invitations struct {
 	*lab
+	provider *identitytest.Provider
 }
 
 const invitationDB = "postgres.test:5432"
@@ -61,6 +63,7 @@ const invitationIssuer = "https://127.0.0.1:9443/realms/test"
 func (i *invitations) issuer(t *testing.T) {
 	t.Helper()
 	provider := identitytest.New(t, "team-web", "team-api", "invitations.get invitations.create")
+	i.provider = provider
 	keys := httptest.NewRecorder()
 	provider.ServeHTTP(keys, httptest.NewRequest("GET", provider.Issuer+"/protocol/openid-connect/certs", nil))
 	if keys.Code != 200 {
@@ -102,8 +105,12 @@ func (i *invitations) output(t *testing.T, id string) string {
 	if regexp.MustCompile(`\b(\d+\.){3}\d+\b`).Match(logs) {
 		t.Fatal("raw address in application output")
 	}
-	for _, marker := range []string{probe.Marker, "@example.test", "/config/", "postgres.test", "PRIVATE KEY",
-		"30000000-0000-4000-8000-00000000000", string(read(t, i.scratch+"/probe/token"))} {
+	markers := []string{probe.Marker, "@example.test", "/config/", "postgres.test", "PRIVATE KEY",
+		"30000000-0000-4000-8000-0000000000", string(read(t, i.scratch+"/probe/token"))}
+	if token2, err := os.ReadFile(i.scratch + "/probe/token2"); err == nil && len(token2) > 0 {
+		markers = append(markers, string(token2))
+	}
+	for _, marker := range markers {
 		if bytes.Contains(logs, []byte(marker)) {
 			t.Fatal("sensitive Invitations process output")
 		}

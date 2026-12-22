@@ -58,7 +58,10 @@ func Bearer(trust *Trust, profile Profile, scope string) (rest.Middleware, error
 				return
 			case http.StatusUnauthorized:
 				w.Header().Set("WWW-Authenticate", "Bearer")
+			case http.StatusForbidden:
+				web.ObserveAccess(w, "user", "action_denied")
 			case http.StatusServiceUnavailable:
+				web.ObserveAccess(w, "unknown", "source_unavailable")
 				web.CloseUnread(w, r)
 				web.DependencyUnavailable(w)
 				return

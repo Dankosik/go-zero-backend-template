@@ -161,3 +161,60 @@ func checkAccessFields(t *testing.T, logs []byte, kind, reason string) {
 		t.Errorf("expected kind %q reason %q in final log", kind, reason)
 	}
 }
+
+func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
+	const ref = "0123456789abcdef"
+	const marker = "private-marker-1"
+	recorder := recordSpans(t)
+	serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/items", Handler: func(w http.ResponseWriter, r *http.Request) {
+		web.ObserveOperation(w, ref, "")
+		web.ObserveOperation(w, "", "replayed")
+		web.ObserveDegraded(w, "catalog_missing")
+		web.JSON(w, http.StatusCreated, map[string]int{"id": 1}, "/items/1")
+		web.ObserveOperation(w, "fedcba9876543210", "created")
+		web.ObserveDegraded(w, "stale_read")
+	}})
+	logs := logtest.NewCollector(t)
+	w := httptest.NewRecorder()
+	serve(w, httptest.NewRequest("POST", "/items", nil))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d", w.Code)
+	}
+	var event map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
+		t.Fatal(err)
+	}
+	if event["op_ref"] != ref || event["op_outcome"] != "replayed" || event["degraded"] != "catalog_missing" {
+		t.Fatalf("unexpected completion fields: %v", event)
+	}
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans, want 1", len(spans))
+	}
+	attrs := make(map[string]string, len(spans[0].Attributes()))
+	for _, kv := range spans[0].Attributes() {
+		attrs[string(kv.Key)] = kv.Value.AsString()
+	}
+	if attrs["operation.ref"] != ref || attrs["operation.outcome"] != "replayed" || attrs["http.response.degraded"] != "catalog_missing" {
+		t.Fatalf("unexpected span attributes: %v", attrs)
+	}
+
+	recorder.Reset()
+	logs.Reset()
+	serveInvalid := mounted(t, nil, rest.Route{Method: "POST", Path: "/items", Handler: func(w http.ResponseWriter, r *http.Request) {
+		web.ObserveOperation(w, ref, "created")
+		web.ObserveOperation(w, marker, marker)
+		web.ObserveDegraded(w, "catalog_missing")
+		web.ObserveDegraded(w, marker)
+		web.Problem(w, http.StatusForbidden)
+	}})
+	w = httptest.NewRecorder()
+	serveInvalid(w, httptest.NewRequest("POST", "/items", nil))
+	if strings.Contains(logs.String(), marker) || strings.Contains(logs.String(), "op_ref") || strings.Contains(logs.String(), "op_outcome") || strings.Contains(logs.String(), "degraded") {
+		t.Fatalf("unrecognized operation/degraded values leaked: %s", logs.String())
+	}
+	spans = recorder.Ended()
+	if len(spans) != 1 || strings.Contains(fmt.Sprint(spans[0].Attributes()), marker) {
+		t.Fatalf("unrecognized values reached span: %v", spans)
+	}
+}

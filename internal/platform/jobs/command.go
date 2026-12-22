@@ -12,6 +12,7 @@ import (
 
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/telemetry"
 )
 
 func Main(owner, configFile string, run func(context.Context, *pgxpool.Pool) error) {
@@ -21,7 +22,7 @@ func Main(owner, configFile string, run func(context.Context, *pgxpool.Pool) err
 	flag.Parse()
 	if err := serve(ctx, owner, *file, run); err != nil {
 		reason := StartupReason(err)
-		if errors.Is(err, postgres.ErrConfig) {
+		if errors.Is(err, postgres.ErrConfig) || errors.Is(err, telemetry.ErrConfig) {
 			reason = "worker_config_invalid"
 		}
 		fmt.Fprintln(os.Stderr, owner, "jobs failed", reason)
@@ -30,17 +31,30 @@ func Main(owner, configFile string, run func(context.Context, *pgxpool.Pool) err
 }
 
 func serve(ctx context.Context, owner, file string, run func(context.Context, *pgxpool.Pool) error) error {
-	defer local.StartWorkerTrace(owner + "-jobs")()
-	var c struct{ Postgres postgres.Config }
-	if err := local.Load(file, &c); err != nil {
+	var c struct {
+		Postgres  postgres.Config
+		Telemetry *telemetry.Config
+	}
+	if err := local.LoadWithOptional(file, &c); err != nil {
 		return postgres.ErrConfig
 	}
+	var telCfg telemetry.Config
+	if c.Telemetry != nil {
+		telCfg = *c.Telemetry
+	}
+	tel, err := telemetry.Start(ctx, owner+"-jobs", telCfg)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tel.Shutdown(500 * time.Millisecond) }()
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	pool, err := postgres.NewWorkerPool(startup, owner, c.Postgres)
 	cancel()
 	if err != nil {
 		return err
 	}
+	stopPoolMetrics := postgres.ObservePool(pool, "worker")
+	defer stopPoolMetrics()
 	defer pool.Close()
 	err = run(ctx, pool)
 	if errors.Is(err, ErrDrainTimeout) {
