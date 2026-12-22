@@ -132,62 +132,119 @@ func TestInvitationDispatch(t *testing.T) {
 	client, err := resend.New(mailSrv.Config("Invitations <no-reply@example.test>"))
 	check(t, err)
 
+	execAt := func(tb *testing.T, query string, args ...any) {
+		tb.Helper()
+		_, err := admin.Exec(ctx, query, args...)
+		check(tb, err)
+	}
 	exec := func(query string, args ...any) {
 		t.Helper()
-		_, err := admin.Exec(ctx, query, args...)
-		check(t, err)
+		execAt(t, query, args...)
+	}
+	matchesAt := func(tb *testing.T, query string, args ...any) bool {
+		tb.Helper()
+		var ok bool
+		check(tb, admin.QueryRow(ctx, query, args...).Scan(&ok))
+		return ok
 	}
 	matches := func(query string, args ...any) bool {
 		t.Helper()
-		var ok bool
-		check(t, admin.QueryRow(ctx, query, args...).Scan(&ok))
-		return ok
+		return matchesAt(t, query, args...)
 	}
 	assert := func(query string, args ...any) {
 		t.Helper()
-		if !matches(query, args...) {
+		if !matchesAt(t, query, args...) {
 			t.Fatalf("condition failed: %s", query)
 		}
 	}
-	deliveryIDFor := func(invID string) string {
-		t.Helper()
+	deliveryIDForAt := func(tb *testing.T, invID string) string {
+		tb.Helper()
 		var d string
-		check(t, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", invID).Scan(&d))
+		check(tb, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", invID).Scan(&d))
 		return d
 	}
 	const opRef = "0123456789abcdef"
 	logs := logtest.NewCollector(t)
-	createInvitationWithCtx := func(enqueueCtx context.Context, invID, email string) string {
-		t.Helper()
+	createInvitationAt := func(tb *testing.T, enqueueCtx context.Context, invID, email string) string {
+		tb.Helper()
 		tx, err := app.Begin(ctx)
-		check(t, err)
+		check(tb, err)
 		_, err = tx.Exec(ctx, `INSERT INTO app.invitations (id, team_id, created_by, email)
 			VALUES ($1, gen_random_uuid(), gen_random_uuid(), $2)`, invID, email)
 		if err == nil {
 			err = enqueue(enqueueCtx, tx, invID)
 		}
 		if err != nil {
-			check(t, tx.Rollback(ctx))
-			t.Fatal(err)
+			check(tb, tx.Rollback(ctx))
+			tb.Fatal(err)
 		}
-		check(t, tx.Commit(ctx))
-		return deliveryIDFor(invID)
+		check(tb, tx.Commit(ctx))
+		return deliveryIDForAt(tb, invID)
+	}
+	createInvitationWithCtx := func(enqueueCtx context.Context, invID, email string) string {
+		t.Helper()
+		return createInvitationAt(t, enqueueCtx, invID, email)
 	}
 	createInvitation := func(invID, email string) string {
 		t.Helper()
-		return createInvitationWithCtx(ctx, invID, email)
+		return createInvitationAt(t, ctx, invID, email)
 	}
-	runUntil := func(transport mailworker.Transport, cond string, args ...any) {
-		t.Helper()
+	runUntilAt := func(tb *testing.T, transport mailworker.Transport, cond string, args ...any) {
+		tb.Helper()
 		run, stop := context.WithCancel(ctx)
 		done := make(chan error, 1)
 		go func() { done <- worker.Run(run, pool, transport, 2, 2*time.Second) }()
 		defer func() {
 			stop()
-			check(t, <-done)
+			check(tb, <-done)
 		}()
-		for !matches(cond, args...) {
+		for !matchesAt(tb, cond, args...) {
 			time.Sleep(15 * time.Millisecond)
+		}
+	}
+	runUntil := func(transport mailworker.Transport, cond string, args ...any) {
+		t.Helper()
+		runUntilAt(t, transport, cond, args...)
+	}
+	assertProviderCalls := func(tb *testing.T, deliveryID string, want int) {
+		tb.Helper()
+		if got := mailSrv.CallsFor(deliveryID); got != want {
+			tb.Fatalf("delivery %s provider POST count = %d, want %d", deliveryID, got, want)
+		}
+	}
+	holdRetryAt := func(tb *testing.T, afterAttempt int, deliveryIDs ...string) {
+		tb.Helper()
+		for _, id := range deliveryIDs {
+			execAt(tb, `INSERT INTO public.test_retry_hold (delivery_id, hold_after_attempt)
+				VALUES ($1, $2)
+				ON CONFLICT (delivery_id) DO UPDATE SET hold_after_attempt = EXCLUDED.hold_after_attempt`,
+				id, afterAttempt)
+		}
+	}
+	holdRetry := func(afterAttempt int, deliveryIDs ...string) {
+		t.Helper()
+		holdRetryAt(t, afterAttempt, deliveryIDs...)
+	}
+	releaseRetryAt := func(tb *testing.T, deliveryIDs ...string) {
+		tb.Helper()
+		for _, id := range deliveryIDs {
+			execAt(tb, "DELETE FROM public.test_retry_hold WHERE delivery_id=$1", id)
+			execAt(tb, `UPDATE app.river_job
+				SET state='available', scheduled_at=now()
+				WHERE args->>'delivery_id'=$1 AND state IN ('available','retryable') AND finalized_at IS NULL`, id)
+		}
+	}
+	releaseRetry := func(deliveryIDs ...string) {
+		t.Helper()
+		releaseRetryAt(t, deliveryIDs...)
+	}
+	releaseNextAttempt := func(nextHoldAttempt int, deliveryIDs ...string) {
+		t.Helper()
+		holdRetryAt(t, nextHoldAttempt, deliveryIDs...)
+		for _, id := range deliveryIDs {
+			execAt(t, `UPDATE app.river_job
+				SET state='available', scheduled_at=now()
+				WHERE args->>'delivery_id'=$1 AND state IN ('available','retryable') AND finalized_at IS NULL`, id)
 		}
 	}
 
@@ -265,6 +322,31 @@ func TestInvitationDispatch(t *testing.T) {
 	assert("SELECT bool_and(attempt=0) AND NOT EXISTS (TABLE app.river_leader) FROM app.river_job")
 	exec("UPDATE app.river_job SET kind=$1 WHERE kind='unknown'", mailenqueue.Kind)
 
+	exec(`CREATE TABLE public.test_retry_hold (
+		delivery_id text PRIMARY KEY,
+		hold_after_attempt integer NOT NULL CHECK (hold_after_attempt >= 1)
+	)`)
+	exec(`CREATE FUNCTION public.hold_test_retry() RETURNS trigger
+		LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+		BEGIN
+			IF OLD.state = 'running'
+				AND NEW.state IN ('available', 'retryable')
+				AND NEW.attempt >= 1
+				AND EXISTS (
+					SELECT 1 FROM public.test_retry_hold h
+					WHERE h.delivery_id = NEW.args->>'delivery_id'
+						AND NEW.attempt <= h.hold_after_attempt
+				)
+			THEN
+				NEW.scheduled_at := GREATEST(NEW.scheduled_at, clock_timestamp() + interval '1 hour');
+			END IF;
+			RETURN NEW;
+		END;
+		$$`)
+	exec(`CREATE TRIGGER test_hold_retry
+		BEFORE UPDATE ON app.river_job
+		FOR EACH ROW EXECUTE FUNCTION public.hold_test_retry()`)
+
 	exec("UPDATE app.invitations SET access_revoked=true WHERE id=$1", revoked)
 	exec("UPDATE app.mail_deliveries SET send_by=now() WHERE delivery_id=$1", expiredDelivery)
 	exec("UPDATE app.river_job SET max_attempts=1 WHERE args->>'delivery_id'=$1", exhaustedDelivery)
@@ -281,13 +363,15 @@ func TestInvitationDispatch(t *testing.T) {
 	mailSrv.QueueFor(concurrentDelivery, mailtest.Action{Status: 409, ErrorName: "concurrent_idempotent_requests"})
 	mailSrv.QueueFor(exhaustedDelivery, mailtest.Action{Status: 500, ErrorName: "application_error"})
 
+	holdRetry(1, retryDelivery, lostInWinDelivery, lostPastDelivery, revokedAfterDelivery, concurrentDelivery)
 	runUntil(client, `SELECT count(*)=11 FROM app.river_job WHERE attempt >= 1 AND state <> 'running'`)
 
 	assert(`SELECT d.status='accepted' AND d.provider_name='resend' AND d.provider_message_id IS NOT NULL
-		AND d.provider_replayed=false AND d.accepted_at IS NOT NULL AND d.finalized_at IS NOT NULL
-		AND j.state='completed'
+		AND d.provider_replayed=false AND d.attempt_count=1 AND d.accepted_at IS NOT NULL AND d.finalized_at IS NOT NULL
+		AND j.state='completed' AND j.attempt=1
 		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 		WHERE d.delivery_id=$1`, activeDelivery)
+	assertProviderCalls(t, activeDelivery, 1)
 	storedActive, ok := mailSrv.ByKey(activeDelivery)
 	if !ok || len(storedActive.To) != 1 || storedActive.To[0] != "active@example.test" ||
 		storedActive.Headers["X-Entity-Ref-ID"] != activeDelivery ||
@@ -301,54 +385,71 @@ func TestInvitationDispatch(t *testing.T) {
 	}
 
 	assert(`SELECT d.status='cancelled' AND d.cancel_reason='revoked' AND d.finalized_at IS NOT NULL
-		AND d.uncertain_since IS NULL AND j.state='completed'
+		AND d.uncertain_since IS NULL AND d.attempt_count=0 AND j.state='completed' AND j.attempt=1
 		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 		WHERE d.delivery_id=$1`, revokedDelivery)
+	assertProviderCalls(t, revokedDelivery, 0)
 	if _, sent := mailSrv.ByKey(revokedDelivery); sent {
 		t.Fatal("revoked invitation contacted provider")
 	}
 
 	assert(`SELECT d.status='cancelled' AND d.cancel_reason='expired' AND d.finalized_at IS NOT NULL
-		AND d.uncertain_since IS NULL AND j.state='completed'
+		AND d.uncertain_since IS NULL AND d.attempt_count=0 AND j.state='completed' AND j.attempt=1
 		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 		WHERE d.delivery_id=$1`, expiredDelivery)
+	assertProviderCalls(t, expiredDelivery, 0)
 	if _, sent := mailSrv.ByKey(expiredDelivery); sent {
 		t.Fatal("expired invitation contacted provider")
 	}
 
 	assert(`SELECT d.status='failed_permanent' AND d.last_error_code='mail_rejected' AND d.finalized_at IS NOT NULL
-		AND j.state='cancelled' AND j.attempt=1 AND j.errors[1]->>'error'='JobCancelError: mail_rejected'
+		AND d.attempt_count=1 AND j.state='cancelled' AND j.attempt=1 AND cardinality(j.errors)=1
+		AND j.errors[1]->>'error'='JobCancelError: mail_rejected'
 		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 		WHERE d.delivery_id=$1`, rejectedDelivery)
+	assertProviderCalls(t, rejectedDelivery, 1)
 
-	assert(`SELECT d.status='needs_reconciliation' AND d.last_error_code='mail_conflict'
-		AND j.state='cancelled' AND j.errors[1]->>'error'='JobCancelError: mail_conflict'
+	assert(`SELECT d.status='needs_reconciliation' AND d.last_error_code='mail_conflict' AND d.attempt_count=1
+		AND j.state='cancelled' AND j.attempt=1 AND cardinality(j.errors)=1
+		AND j.errors[1]->>'error'='JobCancelError: mail_conflict'
 		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 		WHERE d.delivery_id=$1`, conflictDelivery)
+	assertProviderCalls(t, conflictDelivery, 1)
 
 	assert(`SELECT d.status='retryable' AND d.uncertain_since IS NULL AND d.last_error_code='mail_rate_limited'
-		AND j.state IN ('available','retryable') AND j.errors[1]->>'error'='mail_rate_limited'
+		AND d.attempt_count=1 AND j.state IN ('available','retryable') AND j.attempt=1
+		AND cardinality(j.errors)=1 AND j.errors[1]->>'error'='mail_rate_limited'
 		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 		WHERE d.delivery_id=$1`, retryDelivery)
+	assertProviderCalls(t, retryDelivery, 1)
 
-	assert(`SELECT d.status='uncertain' AND d.uncertain_since IS NOT NULL AND d.last_error_code='mail_unconfirmed'
-		AND d.provider_message_id IS NULL AND j.state IN ('available','retryable') AND j.errors[1]->>'error'='mail_unconfirmed'
-		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
-		WHERE d.delivery_id=$1`, lostInWinDelivery)
+	for _, uncertainID := range []string{lostInWinDelivery, lostPastDelivery, revokedAfterDelivery} {
+		assert(`SELECT d.status='uncertain' AND d.uncertain_since IS NOT NULL AND d.last_error_code='mail_unconfirmed'
+			AND d.provider_message_id IS NULL AND d.attempt_count=1 AND j.state IN ('available','retryable')
+			AND j.attempt=1 AND cardinality(j.errors)=1 AND j.errors[1]->>'error'='mail_unconfirmed'
+			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+			WHERE d.delivery_id=$1`, uncertainID)
+		assertProviderCalls(t, uncertainID, 1)
+	}
 
 	assert(`SELECT d.status='uncertain' AND d.uncertain_since IS NOT NULL AND d.last_error_code='mail_concurrent'
-		AND j.state IN ('available','retryable') AND j.errors[1]->>'error'='mail_concurrent'
+		AND d.provider_message_id IS NULL AND d.attempt_count=1 AND j.state IN ('available','retryable')
+		AND j.attempt=1 AND cardinality(j.errors)=1 AND j.errors[1]->>'error'='mail_concurrent'
 		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 		WHERE d.delivery_id=$1`, concurrentDelivery)
+	assertProviderCalls(t, concurrentDelivery, 1)
 
-	assert(`SELECT d.status='uncertain' AND d.uncertain_since IS NOT NULL
-		AND j.state='discarded' AND j.attempt=1 AND j.max_attempts=1 AND j.errors[1]->>'error'='mail_unconfirmed'
+	assert(`SELECT d.status='uncertain' AND d.uncertain_since IS NOT NULL AND d.attempt_count=1
+		AND j.state='discarded' AND j.attempt=1 AND j.max_attempts=1 AND cardinality(j.errors)=1
+		AND j.errors[1]->>'error'='mail_unconfirmed'
 		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 		WHERE d.delivery_id=$1`, exhaustedDelivery)
+	assertProviderCalls(t, exhaustedDelivery, 1)
 
 	exec("UPDATE app.mail_deliveries SET uncertain_since=now()-interval '23 hours' WHERE delivery_id=$1", lostPastDelivery)
 	exec("UPDATE app.invitations SET access_revoked=true WHERE id=$1", revokedAfter)
-	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE state IN ('available','retryable') AND finalized_at IS NULL")
+	releaseRetry(lostInWinDelivery, lostPastDelivery, revokedAfterDelivery, concurrentDelivery)
+	releaseNextAttempt(2, retryDelivery)
 
 	runUntil(client, `SELECT (SELECT status='accepted' FROM app.mail_deliveries WHERE delivery_id=$1)
 		AND (SELECT status='needs_reconciliation' FROM app.mail_deliveries WHERE delivery_id=$2)
@@ -359,30 +460,39 @@ func TestInvitationDispatch(t *testing.T) {
 		lostInWinDelivery, lostPastDelivery, revokedAfterDelivery, concurrentDelivery, retryDelivery)
 
 	assert(`SELECT d.status='accepted' AND d.provider_replayed=true AND d.attempt_count=2
-		AND d.provider_message_id IS NOT NULL AND j.state='completed'
+		AND d.provider_message_id IS NOT NULL AND j.state='completed' AND j.attempt=2
 		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 		WHERE d.delivery_id=$1`, lostInWinDelivery)
+	assertProviderCalls(t, lostInWinDelivery, 2)
 
 	assert(`SELECT d.status='needs_reconciliation' AND d.last_error_code='mail_reconciliation_required'
 		AND d.provider_message_id IS NULL AND d.attempt_count=1
-		AND j.state='cancelled' AND j.errors[2]->>'error'='JobCancelError: mail_reconciliation_required'
+		AND j.state='cancelled' AND j.attempt=2 AND j.errors[2]->>'error'='JobCancelError: mail_reconciliation_required'
 		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 		WHERE d.delivery_id=$1`, lostPastDelivery)
+	assertProviderCalls(t, lostPastDelivery, 1)
 
 	assert(`SELECT d.status='needs_reconciliation' AND d.last_error_code='mail_revoked_after_uncertain'
 		AND d.provider_message_id IS NULL AND d.attempt_count=1
-		AND j.state='cancelled' AND j.errors[2]->>'error'='JobCancelError: mail_revoked_after_uncertain'
+		AND j.state='cancelled' AND j.attempt=2 AND j.errors[2]->>'error'='JobCancelError: mail_revoked_after_uncertain'
 		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 		WHERE d.delivery_id=$1`, revokedAfterDelivery)
+	assertProviderCalls(t, revokedAfterDelivery, 1)
 
-	assert(`SELECT d.status='accepted' AND d.attempt_count=2 AND j.state='completed'
+	assert(`SELECT d.status='accepted' AND d.attempt_count=2 AND j.state='completed' AND j.attempt=2
 		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
 		WHERE d.delivery_id=$1`, concurrentDelivery)
+	assertProviderCalls(t, concurrentDelivery, 2)
 
-	assert(`SELECT uncertain_since IS NULL AND last_error_code='mail_auth_or_domain'
-		FROM app.mail_deliveries WHERE delivery_id=$1`, retryDelivery)
-	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", retryDelivery)
+	assert(`SELECT d.status='retryable' AND d.uncertain_since IS NULL AND d.last_error_code='mail_auth_or_domain'
+		AND d.attempt_count=2 AND j.state IN ('available','retryable') AND j.attempt=2
+		AND cardinality(j.errors)=2 AND j.errors[2]->>'error'='mail_auth_or_domain'
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, retryDelivery)
+	assertProviderCalls(t, retryDelivery, 2)
+	releaseRetry(retryDelivery)
 	runUntil(client, `SELECT status='accepted' AND attempt_count=3 FROM app.mail_deliveries WHERE delivery_id=$1`, retryDelivery)
+	assertProviderCalls(t, retryDelivery, 3)
 
 	crashedDelivery := createInvitation(crashedTx1, "crashed@example.test")
 	crashedRendered, err := prepare.RenderInvitation(1, crashedTx1)
@@ -452,6 +562,7 @@ func TestInvitationDispatch(t *testing.T) {
 
 	const fencedID = "4e5cd30f-cea4-4c33-9bbc-247cd68a0534"
 	fencedDelivery := createInvitation(fencedID, "fenced@example.test")
+	holdRetry(1, fencedDelivery)
 	started := make(chan struct{})
 	release := make(chan struct{})
 	mailSrv.QueueFor(fencedDelivery, mailtest.Action{Started: started, Block: release})
@@ -462,17 +573,19 @@ func TestInvitationDispatch(t *testing.T) {
 	newAttempt := uuid.NewString()
 	exec(`UPDATE app.mail_deliveries SET active_attempt_id=$2 WHERE delivery_id=$1`, fencedDelivery, newAttempt)
 	close(release)
-	for !matches(`SELECT state IN ('available','retryable') AND attempt=1 AND errors[1]->>'error'='mail_unconfirmed'
+	for !matches(`SELECT state IN ('available','retryable') AND attempt=1 AND cardinality(errors)=1 AND errors[1]->>'error'='mail_unconfirmed'
 		FROM app.river_job WHERE args->>'delivery_id'=$1`, fencedDelivery) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	stopFence()
 	check(t, <-fenceDone)
-	assert(`SELECT status='dispatching' AND active_attempt_id=$2 AND provider_message_id IS NULL
+	assert(`SELECT status='dispatching' AND active_attempt_id=$2 AND provider_message_id IS NULL AND attempt_count=1
 		FROM app.mail_deliveries WHERE delivery_id=$1`, fencedDelivery, newAttempt)
-	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", fencedDelivery)
+	assertProviderCalls(t, fencedDelivery, 1)
+	releaseRetry(fencedDelivery)
 	runUntil(client, `SELECT status='accepted' AND provider_replayed=true AND attempt_count=2
 		FROM app.mail_deliveries WHERE delivery_id=$1`, fencedDelivery)
+	assertProviderCalls(t, fencedDelivery, 2)
 
 	const (
 		uncertainThen422 = "5e5cd30f-cea4-4c33-9bbc-247cd68a0535"
@@ -493,6 +606,7 @@ func TestInvitationDispatch(t *testing.T) {
 	mailSrv.QueueFor(inv200Delivery, mailtest.Action{InvalidJSON200: true})
 	mailSrv.QueueFor(expAfterDelivery, mailtest.Action{DropAfterAccept: true})
 
+	holdRetry(1, u422Delivery, inv200Delivery, expAfterDelivery)
 	runUntil(client, `SELECT (SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$1)
 		AND (SELECT status='uncertain' AND last_error_code='mail_invalid_reply' FROM app.mail_deliveries WHERE delivery_id=$2)
 		AND (SELECT status='failed_permanent' AND last_error_code='mail_render_failed' FROM app.mail_deliveries WHERE delivery_id=$3)
@@ -500,8 +614,28 @@ func TestInvitationDispatch(t *testing.T) {
 		AND NOT EXISTS (SELECT FROM app.river_job WHERE state='running')`,
 		u422Delivery, inv200Delivery, renderDelivery, expAfterDelivery)
 
+	assert(`SELECT d.status='uncertain' AND d.uncertain_since IS NOT NULL AND d.last_error_code='mail_unconfirmed'
+		AND d.attempt_count=1 AND j.state IN ('available','retryable') AND j.attempt=1
+		AND cardinality(j.errors)=1 AND j.errors[1]->>'error'='mail_unconfirmed'
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, u422Delivery)
+	assertProviderCalls(t, u422Delivery, 1)
+	assert(`SELECT d.status='uncertain' AND d.uncertain_since IS NOT NULL AND d.last_error_code='mail_invalid_reply'
+		AND d.attempt_count=1 AND j.state IN ('available','retryable') AND j.attempt=1
+		AND cardinality(j.errors)=1 AND j.errors[1]->>'error'='mail_invalid_reply'
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, inv200Delivery)
+	assertProviderCalls(t, inv200Delivery, 1)
+	assert(`SELECT d.status='uncertain' AND d.uncertain_since IS NOT NULL AND d.last_error_code='mail_unconfirmed'
+		AND d.attempt_count=1 AND j.state IN ('available','retryable') AND j.attempt=1
+		AND cardinality(j.errors)=1 AND j.errors[1]->>'error'='mail_unconfirmed'
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, expAfterDelivery)
+	assertProviderCalls(t, expAfterDelivery, 1)
+	assertProviderCalls(t, renderDelivery, 0)
+
 	exec("UPDATE app.mail_deliveries SET send_by=now() WHERE delivery_id=$1", expAfterDelivery)
-	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE state IN ('available','retryable') AND finalized_at IS NULL")
+	releaseRetry(u422Delivery, inv200Delivery, expAfterDelivery)
 
 	runUntil(client, `SELECT (SELECT status='needs_reconciliation' AND last_error_code='mail_reconciliation_required' FROM app.mail_deliveries WHERE delivery_id=$1)
 		AND (SELECT status='accepted' AND provider_replayed=true AND attempt_count=2 FROM app.mail_deliveries WHERE delivery_id=$2)
@@ -509,12 +643,15 @@ func TestInvitationDispatch(t *testing.T) {
 		AND NOT EXISTS (SELECT FROM app.river_job WHERE state='running')`,
 		u422Delivery, inv200Delivery, expAfterDelivery)
 
-	assert(`SELECT state='cancelled' AND errors[2]->>'error'='JobCancelError: mail_reconciliation_required'
+	assert(`SELECT state='cancelled' AND attempt=2 AND errors[2]->>'error'='JobCancelError: mail_reconciliation_required'
 		FROM app.river_job WHERE args->>'delivery_id'=$1`, u422Delivery)
-	assert(`SELECT state='cancelled' AND errors[1]->>'error'='JobCancelError: mail_render_failed'
+	assertProviderCalls(t, u422Delivery, 2)
+	assertProviderCalls(t, inv200Delivery, 2)
+	assert(`SELECT state='cancelled' AND attempt=1 AND errors[1]->>'error'='JobCancelError: mail_render_failed'
 		FROM app.river_job WHERE args->>'delivery_id'=$1`, renderDelivery)
-	assert(`SELECT state='cancelled' AND errors[2]->>'error'='JobCancelError: mail_reconciliation_required'
+	assert(`SELECT state='cancelled' AND attempt=2 AND errors[2]->>'error'='JobCancelError: mail_reconciliation_required'
 		FROM app.river_job WHERE args->>'delivery_id'=$1`, expAfterDelivery)
+	assertProviderCalls(t, expAfterDelivery, 1)
 
 	const (
 		restartFromID    = "9e5cd30f-cea4-4c33-9bbc-247cd68a0539"
@@ -534,6 +671,7 @@ func TestInvitationDispatch(t *testing.T) {
 	mailSrv.QueueFor(restartServerDel, mailtest.Action{DropAfterAccept: true})
 	mailSrv.QueueFor(restartAccountDel, mailtest.Action{DropAfterAccept: true})
 	mailSrv.QueueFor(restartRotatedDel, mailtest.Action{DropAfterAccept: true})
+	holdRetry(1, restartFromDel, restartReplyToDel, restartServerDel, restartAccountDel, restartRotatedDel)
 	runUntil(client, `SELECT (SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$1)
 		AND (SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$2)
 		AND (SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$3)
@@ -542,12 +680,19 @@ func TestInvitationDispatch(t *testing.T) {
 		AND NOT EXISTS (SELECT FROM app.river_job WHERE state='running')`,
 		restartFromDel, restartReplyToDel, restartServerDel, restartAccountDel, restartRotatedDel)
 
-	exec("UPDATE app.river_job SET state='scheduled', scheduled_at=now()+interval '1 hour' WHERE state IN ('available','retryable') AND finalized_at IS NULL")
+	for _, restartID := range []string{restartFromDel, restartReplyToDel, restartServerDel, restartAccountDel, restartRotatedDel} {
+		assert(`SELECT d.status='uncertain' AND d.uncertain_since IS NOT NULL AND d.last_error_code='mail_unconfirmed'
+			AND d.attempt_count=1 AND j.state IN ('available','retryable') AND j.attempt=1
+			AND cardinality(j.errors)=1 AND j.errors[1]->>'error'='mail_unconfirmed'
+			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+			WHERE d.delivery_id=$1`, restartID)
+		assertProviderCalls(t, restartID, 1)
+	}
 
 	changedFromClient, err := resend.New(mailSrv.Config("Changed <other@example.test>"))
 	check(t, err)
 	callsBeforeFrom := mailSrv.Calls()
-	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", restartFromDel)
+	releaseRetry(restartFromDel)
 	runUntil(changedFromClient, `SELECT state IN ('cancelled','completed') FROM app.river_job WHERE args->>'delivery_id'=$1`, restartFromDel)
 	if mailSrv.Calls() != callsBeforeFrom {
 		t.Fatalf("changed From made %d unexpected HTTP calls", mailSrv.Calls()-callsBeforeFrom)
@@ -559,7 +704,7 @@ func TestInvitationDispatch(t *testing.T) {
 	changedReplyToClient, err := resend.New(replyToCfg)
 	check(t, err)
 	callsBeforeReplyTo := mailSrv.Calls()
-	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", restartReplyToDel)
+	releaseRetry(restartReplyToDel)
 	runUntil(changedReplyToClient, `SELECT state IN ('cancelled','completed') FROM app.river_job WHERE args->>'delivery_id'=$1`, restartReplyToDel)
 	if mailSrv.Calls() != callsBeforeReplyTo {
 		t.Fatalf("changed ReplyTo made %d unexpected HTTP calls", mailSrv.Calls()-callsBeforeReplyTo)
@@ -569,7 +714,7 @@ func TestInvitationDispatch(t *testing.T) {
 	mailSrv2 := mailtest.Start(t)
 	otherServerClient, err := resend.New(mailSrv2.Config("Invitations <no-reply@example.test>"))
 	check(t, err)
-	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", restartServerDel)
+	releaseRetry(restartServerDel)
 	runUntil(otherServerClient, `SELECT state IN ('cancelled','completed') FROM app.river_job WHERE args->>'delivery_id'=$1`, restartServerDel)
 	if mailSrv2.Calls() != 0 {
 		t.Fatalf("second provider server received %d calls, want 0", mailSrv2.Calls())
@@ -581,7 +726,7 @@ func TestInvitationDispatch(t *testing.T) {
 	otherAcctClient, err := resend.New(otherAcctCfg)
 	check(t, err)
 	callsBeforeAcct := mailSrv.Calls()
-	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", restartAccountDel)
+	releaseRetry(restartAccountDel)
 	runUntil(otherAcctClient, `SELECT state IN ('cancelled','completed') FROM app.river_job WHERE args->>'delivery_id'=$1`, restartAccountDel)
 	if mailSrv.Calls() != callsBeforeAcct {
 		t.Fatalf("changed AccountID made %d unexpected HTTP calls", mailSrv.Calls()-callsBeforeAcct)
@@ -595,10 +740,11 @@ func TestInvitationDispatch(t *testing.T) {
 	rotatedKey := mailSrv.RotateAPIKey(t)
 	rotatedClient, err := resend.New(mailSrv.Config("Invitations <no-reply@example.test>"))
 	check(t, err)
-	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", restartRotatedDel)
+	releaseRetry(restartRotatedDel)
 	runUntil(rotatedClient, `SELECT status='accepted' AND provider_replayed=true AND attempt_count=2
 		AND provider_message_id=$2 FROM app.mail_deliveries WHERE delivery_id=$1`,
 		restartRotatedDel, storedRotatedBefore.ID)
+	assertProviderCalls(t, restartRotatedDel, 2)
 	assert(`SELECT NOT EXISTS (
 		SELECT FROM app.river_job, unnest(errors) AS e
 		WHERE e::text LIKE '%` + rotatedKey + `%'
@@ -708,10 +854,17 @@ func TestInvitationDispatch(t *testing.T) {
 		zeroHashID      = "4f5cd30f-cea4-4c33-9bbc-247cd68a0550"
 	)
 	lockExpireUncDel := createInvitation(lockExpireUncID, "lock-expire-unc@example.test")
+	holdRetry(1, lockExpireUncDel)
 	mailSrv.QueueFor(lockExpireUncDel, mailtest.Action{DropAfterAccept: true})
 	runUntil(client, `SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$1`, lockExpireUncDel)
+	assert(`SELECT d.status='uncertain' AND d.uncertain_since IS NOT NULL AND d.attempt_count=1
+		AND j.state IN ('available','retryable') AND j.attempt=1 AND cardinality(j.errors)=1
+		AND j.errors[1]->>'error'='mail_unconfirmed'
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, lockExpireUncDel)
+	assertProviderCalls(t, lockExpireUncDel, 1)
 
-	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", lockExpireUncDel)
+	releaseRetry(lockExpireUncDel)
 	callsBeforeUncExp := mailSrv.Calls()
 	uncExpReached := false
 	runHooked(&queryHook{
@@ -739,10 +892,17 @@ func TestInvitationDispatch(t *testing.T) {
 		WHERE d.delivery_id=$1`, lockExpireUncDel)
 
 	lockWindowUncDel := createInvitation(lockWindowUncID, "lock-window-unc@example.test")
+	holdRetry(1, lockWindowUncDel)
 	mailSrv.QueueFor(lockWindowUncDel, mailtest.Action{DropAfterAccept: true})
 	runUntil(client, `SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$1`, lockWindowUncDel)
+	assert(`SELECT d.status='uncertain' AND d.uncertain_since IS NOT NULL AND d.attempt_count=1
+		AND j.state IN ('available','retryable') AND j.attempt=1 AND cardinality(j.errors)=1
+		AND j.errors[1]->>'error'='mail_unconfirmed'
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, lockWindowUncDel)
+	assertProviderCalls(t, lockWindowUncDel, 1)
 
-	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", lockWindowUncDel)
+	releaseRetry(lockWindowUncDel)
 	callsBeforeWinExp := mailSrv.Calls()
 	winReached := false
 	runHooked(&queryHook{
@@ -809,17 +969,31 @@ func TestInvitationDispatch(t *testing.T) {
 		WHERE d.delivery_id=$1`, lockRowExpDel)
 
 	unc429Del := createInvitation(unc429ID, "unc-429@example.test")
+	holdRetry(1, unc429Del)
 	mailSrv.QueueFor(unc429Del,
 		mailtest.Action{DropAfterAccept: true},
 		mailtest.Action{Status: 429, ErrorName: "rate_limit_exceeded"},
 	)
 	runUntil(client, `SELECT status='uncertain' AND uncertain_since IS NOT NULL FROM app.mail_deliveries WHERE delivery_id=$1`, unc429Del)
-	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", unc429Del)
+	assert(`SELECT d.status='uncertain' AND d.uncertain_since IS NOT NULL AND d.last_error_code='mail_unconfirmed'
+		AND d.attempt_count=1 AND j.state IN ('available','retryable') AND j.attempt=1
+		AND cardinality(j.errors)=1 AND j.errors[1]->>'error'='mail_unconfirmed'
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, unc429Del)
+	assertProviderCalls(t, unc429Del, 1)
+	releaseNextAttempt(2, unc429Del)
 	runUntil(client, `SELECT status='uncertain' AND uncertain_since IS NOT NULL AND last_error_code='mail_rate_limited'
 		AND attempt_count=2 FROM app.mail_deliveries WHERE delivery_id=$1`, unc429Del)
-	exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", unc429Del)
+	assert(`SELECT d.status='uncertain' AND d.uncertain_since IS NOT NULL AND d.last_error_code='mail_rate_limited'
+		AND d.attempt_count=2 AND j.state IN ('available','retryable') AND j.attempt=2
+		AND cardinality(j.errors)=2 AND j.errors[2]->>'error'='mail_rate_limited'
+		FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.delivery_id=$1`, unc429Del)
+	assertProviderCalls(t, unc429Del, 2)
+	releaseRetry(unc429Del)
 	runUntil(client, `SELECT status='accepted' AND provider_replayed=true AND attempt_count=3
 		FROM app.mail_deliveries WHERE delivery_id=$1`, unc429Del)
+	assertProviderCalls(t, unc429Del, 3)
 
 	nilSendDel := createInvitation(nilSendID, "nil-send@example.test")
 	runUntil(brokenOutboundTransport{out: mailworker.Outbound{RequestSHA256: sha256.Sum256([]byte("x"))}},
@@ -832,6 +1006,87 @@ func TestInvitationDispatch(t *testing.T) {
 	}}}, `SELECT status='failed_permanent' AND last_error_code='mail_render_failed' AND attempt_count=0
 		FROM app.mail_deliveries WHERE delivery_id=$1`, zeroHashDel)
 
+	t.Run("delayedObserverSeesFirstUncertainAttempt", func(t *testing.T) {
+		const delayedID = "6f5cd30f-cea4-4c33-9bbc-247cd68a0552"
+		delayedDel := createInvitationAt(t, ctx, delayedID, "delayed-observer@example.test")
+		holdRetryAt(t, 1, delayedDel)
+		mailSrv.QueueFor(delayedDel, mailtest.Action{DropAfterAccept: true})
+
+		run, stop := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- worker.Run(run, pool, client, 2, 2*time.Second) }()
+		stopped := false
+		defer func() {
+			if !stopped {
+				stop()
+				check(t, <-done)
+			}
+		}()
+
+		for !matchesAt(t, `SELECT attempt >= 1 AND state <> 'running' FROM app.river_job WHERE args->>'delivery_id'=$1`, delayedDel) {
+			time.Sleep(15 * time.Millisecond)
+		}
+		time.Sleep(3500 * time.Millisecond)
+
+		var heldOK bool
+		check(t, admin.QueryRow(ctx, `SELECT d.status='uncertain' AND d.uncertain_since IS NOT NULL
+			AND d.last_error_code='mail_unconfirmed' AND d.provider_message_id IS NULL AND d.attempt_count=1
+			AND j.state IN ('available','retryable') AND j.attempt=1 AND cardinality(j.errors)=1
+			AND j.errors[1]->>'error'='mail_unconfirmed'
+			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+			WHERE d.delivery_id=$1`, delayedDel).Scan(&heldOK))
+		if !heldOK {
+			t.Fatal("delayed observer did not see the first uncertain attempt intact")
+		}
+		assertProviderCalls(t, delayedDel, 1)
+
+		stop()
+		stopped = true
+		check(t, <-done)
+
+		releaseRetryAt(t, delayedDel)
+		runUntilAt(t, client, `SELECT status='accepted' AND provider_replayed=true AND attempt_count=2
+			FROM app.mail_deliveries WHERE delivery_id=$1`, delayedDel)
+		var finalOK bool
+		check(t, admin.QueryRow(ctx, `SELECT d.status='accepted' AND d.provider_replayed=true
+			AND d.attempt_count=2 AND d.uncertain_since IS NOT NULL AND d.provider_message_id IS NOT NULL
+			AND j.state='completed' AND j.attempt=2 AND cardinality(j.errors)=1
+			AND j.errors[1]->>'error'='mail_unconfirmed'
+			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+			WHERE d.delivery_id=$1`, delayedDel).Scan(&finalOK))
+		if !finalOK {
+			t.Fatal("released retry did not complete delivery as replayed acceptance")
+		}
+		assertProviderCalls(t, delayedDel, 2)
+	})
+
+	t.Run("automaticRetryUnderDefaultScheduling", func(t *testing.T) {
+		const autoID = "7f5cd30f-cea4-4c33-9bbc-247cd68a0553"
+		autoDel := createInvitationAt(t, ctx, autoID, "auto-retry@example.test")
+		mailSrv.QueueFor(autoDel, mailtest.Action{DropAfterAccept: true})
+
+		runUntilAt(t, client, `SELECT d.status='accepted' AND d.provider_replayed=true AND d.attempt_count=2
+			AND j.state='completed'
+			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+			WHERE d.delivery_id=$1`, autoDel)
+
+		storedAuto, ok := mailSrv.ByKey(autoDel)
+		if !ok {
+			t.Fatal("automatic retry delivery missing stored provider email")
+		}
+		var autoOK bool
+		check(t, admin.QueryRow(ctx, `SELECT d.status='accepted' AND d.provider_replayed=true
+			AND d.attempt_count=2 AND d.uncertain_since IS NOT NULL AND d.provider_message_id=$2
+			AND j.state='completed' AND j.attempt=2 AND cardinality(j.errors)=1
+			AND j.errors[1]->>'error'='mail_unconfirmed'
+			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+			WHERE d.delivery_id=$1`, autoDel, storedAuto.ID).Scan(&autoOK))
+		if !autoOK {
+			t.Fatal("automatic retry under default scheduling did not record first uncertainty and replayed acceptance")
+		}
+		assertProviderCalls(t, autoDel, 2)
+	})
+
 	t.Run("riverAttemptSpanContinuedByMailSend", func(t *testing.T) {
 		rec := tracetest.NewSpanRecorder()
 		tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
@@ -843,12 +1098,14 @@ func TestInvitationDispatch(t *testing.T) {
 		})
 		const tracedID = "5f5cd30f-cea4-4c33-9bbc-247cd68a0551"
 		reqCtx, reqSpan := tp.Tracer("test").Start(local.WithOperationRef(ctx, opRef), "create.invitation")
-		tracedDel := createInvitationWithCtx(reqCtx, tracedID, "traced@example.test")
+		tracedDel := createInvitationAt(t, reqCtx, tracedID, "traced@example.test")
 		reqSpan.End()
+		holdRetryAt(t, 1, tracedDel)
 		mailSrv.QueueFor(tracedDel, mailtest.Action{DropAfterAccept: true})
 
 		rec.Reset()
-		runUntil(client, `SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$1`, tracedDel)
+		runUntilAt(t, client, `SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$1`, tracedDel)
+		assertProviderCalls(t, tracedDel, 1)
 		var attempt1, mail1 sdktrace.ReadOnlySpan
 		for _, s := range rec.Ended() {
 			switch s.Name() {
@@ -870,8 +1127,9 @@ func TestInvitationDispatch(t *testing.T) {
 		}
 
 		rec.Reset()
-		exec("UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1", tracedDel)
-		runUntil(client, `SELECT status='accepted' AND provider_replayed=true FROM app.mail_deliveries WHERE delivery_id=$1`, tracedDel)
+		releaseRetryAt(t, tracedDel)
+		runUntilAt(t, client, `SELECT status='accepted' AND provider_replayed=true FROM app.mail_deliveries WHERE delivery_id=$1`, tracedDel)
+		assertProviderCalls(t, tracedDel, 2)
 		var attempt2, mail2 sdktrace.ReadOnlySpan
 		for _, s := range rec.Ended() {
 			switch s.Name() {
