@@ -12,7 +12,9 @@ import (
 )
 
 func TestPolicy(t *testing.T) {
+	t.Parallel()
 	t.Run("unavailable", func(t *testing.T) {
+		t.Parallel()
 		cmd := exec.CommandContext(t.Context(), "go", "test", "-mod=readonly", "-count=1", "-tags=integration", "-run", "^TestData$", ".")
 		cmd.Env = append(cmd.Environ(), "DOCKER_CONFIG="+t.TempDir(), "DOCKER_CONTEXT=missing-data-test-context")
 		out, err := cmd.CombinedOutput()
@@ -21,6 +23,7 @@ func TestPolicy(t *testing.T) {
 		}
 	})
 	t.Run("marker", func(t *testing.T) {
+		t.Parallel()
 		l := newLab(t)
 		id := l.start(t, "65532:65532", "printf", nil, pgImage, "%s", probe.Marker)
 		status, output, err := waitOutput(t.Context(), id)

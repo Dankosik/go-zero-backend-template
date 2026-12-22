@@ -21,6 +21,7 @@ import (
 )
 
 func TestReceiptReplay(t *testing.T) {
+	t.Parallel()
 	pg := pgtest.Start(t)
 	pg.Prepare(t, "calc", "app")
 	ctx, stop := context.WithTimeout(t.Context(), 30*time.Second)

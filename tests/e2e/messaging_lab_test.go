@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -49,20 +51,67 @@ func check(t *testing.T, err error) {
 	}
 }
 
+type commandBuild struct {
+	once sync.Once
+	dir  string
+	err  error
+}
+
+var (
+	commandBuildsMu sync.Mutex
+	commandBuilds   = map[string]*commandBuild{}
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	commandBuildsMu.Lock()
+	for _, entry := range commandBuilds {
+		if entry.dir != "" {
+			_ = os.RemoveAll(entry.dir)
+		}
+	}
+	commandBuildsMu.Unlock()
+	os.Exit(code)
+}
+
+func compileCommands(packages []string) (string, error) {
+	dir, err := os.MkdirTemp("", "e2e-bin-*")
+	if err != nil {
+		return "", err
+	}
+	args := append([]string{"build", "-mod=readonly", "-tags=integration", "-o", dir}, packages...)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return dir, fmt.Errorf("go %v: %w\n%s", args, err, out)
+	}
+	return dir, nil
+}
+
 func buildCommands(t *testing.T, packages ...string) string {
 	t.Helper()
-	bin := t.TempDir()
-	args := append([]string{"build", "-mod=readonly", "-tags=integration", "-o", bin}, packages...)
-	cmd := exec.CommandContext(t.Context(), "go", args...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("go %v: %v\n%s", args, err, out)
+	key := strings.Join(packages, "\x00")
+	commandBuildsMu.Lock()
+	entry, ok := commandBuilds[key]
+	if !ok {
+		entry = &commandBuild{}
+		commandBuilds[key] = entry
 	}
-	return bin
+	commandBuildsMu.Unlock()
+
+	entry.once.Do(func() {
+		entry.dir, entry.err = compileCommands(packages)
+	})
+	if entry.err != nil {
+		t.Fatal(entry.err)
+	}
+	return entry.dir
 }
 
 func newLab(t *testing.T) *lab {
 	t.Helper()
-	t.Setenv("GOWORK", "off")
 	bin := buildCommands(t, "../../examples/standalone/cmd/standalone", shopRoot+"/integration/cmd/catalog",
 		shopRoot+"/orders/integration/cmd/orders", shopRoot+"/orders/integration/cmd/orders-worker",
 		shopRoot+"/audit/cmd/audit", shopRoot+"/audit/cmd/audit-reconcile")
@@ -95,7 +144,7 @@ type process struct {
 func (l *lab) start(t *testing.T, name string, env map[string]string, args ...string) *process {
 	t.Helper()
 	cmd := exec.Command(filepath.Join(l.bin, name), args...)
-	cmd.Dir = l.bin
+	cmd.Dir = t.TempDir()
 	cmd.Env = []string{"HOME=" + t.TempDir()}
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)

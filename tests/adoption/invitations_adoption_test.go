@@ -21,13 +21,10 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 	t.Helper()
 	l := newLab(t)
 	l.extension = profile
-	l.compile(t, l.root, l.scratch+"/case", "test", "-c", "-tags=integration", "./tests/integration/testdata/probe")
+	l.prepareCase(t)
 	l.copyInvitations(t, profile)
 
-	t.Setenv("GOWORK", "off")
-	t.Setenv("GOPROXY", "off")
 	dir := l.checkout
-	t.Chdir(dir)
 	service := dir + "/" + productService
 	invitationBindings(t, service)
 	if profile == "events" {

@@ -4,12 +4,15 @@ package adoption_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/v2"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,14 +20,23 @@ import (
 	"gopkg.in/yaml.v2"
 )
 
+var (
+	probeOnce sync.Once
+	probeDir  string
+	probeBin  string
+	probeErr  error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if probeDir != "" {
+		_ = os.RemoveAll(probeDir)
+	}
+	os.Exit(code)
+}
+
 func newLab(t *testing.T) *lab {
 	t.Helper()
-	t.Setenv("GOWORK", "off")
-	t.Setenv("GOENV", "off")
-	t.Setenv("GOFLAGS", "")
-	t.Setenv("GOTOOLCHAIN", "local")
-	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
-	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	root, err := filepath.Abs("../..")
 	check(t, err)
 	if !strings.HasPrefix(docker(t, "context", "inspect", "--format", "{{(index .Endpoints \"docker\").Host}}"), "unix://") {
@@ -41,12 +53,45 @@ func newLab(t *testing.T) *lab {
 	return &lab{root: root, checkout: t.TempDir(), scratch: t.TempDir(), arch: arch, runtime: string(base[1])}
 }
 
+func compileProbe(root, arch string) (string, string, error) {
+	dir, err := os.MkdirTemp("", "adoption-case-*")
+	if err != nil {
+		return "", "", err
+	}
+	bin := filepath.Join(dir, "case")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "test", "-mod=readonly", "-buildvcs=false", "-trimpath", "-pgo=off",
+		"-c", "-tags=integration", "-o", bin, "./tests/integration/testdata/probe")
+	cmd.Dir = root
+	cmd.Env = isolatedEnv("GOOS=linux", "GOARCH="+arch, "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return dir, "", fmt.Errorf("compile probe: %w\n%s", err, out)
+	}
+	return dir, bin, nil
+}
+
+func (l *lab) prepareCase(t *testing.T) {
+	t.Helper()
+	probeOnce.Do(func() {
+		probeDir, probeBin, probeErr = compileProbe(l.root, l.arch)
+	})
+	if probeErr != nil {
+		t.Fatal(probeErr)
+	}
+	dst := l.scratch + "/case"
+	if err := os.Link(probeBin, dst); err != nil {
+		write(t, dst, read(t, probeBin))
+		check(t, os.Chmod(dst, 0755))
+	}
+}
+
 func (l *lab) compile(t *testing.T, dir, output string, args ...string) {
 	t.Helper()
 	flags := []string{args[0], "-mod=readonly", "-buildvcs=false", "-trimpath", "-pgo=off", "-o", output}
 	cmd := exec.CommandContext(t.Context(), "go", append(flags, args[1:]...)...)
 	cmd.Dir = dir
-	cmd.Env = append(cmd.Environ(), "GOOS=linux", "GOARCH="+l.arch, "CGO_ENABLED=0")
+	cmd.Env = isolatedEnv("GOOS=linux", "GOARCH="+l.arch, "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("compile %s: %v\n%s", args, err, out)
 	}

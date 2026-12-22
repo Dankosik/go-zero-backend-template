@@ -30,6 +30,7 @@ import (
 )
 
 func TestWorkerAndRecoveryConfiguration(t *testing.T) {
+	t.Parallel()
 	db := postgres.Config{
 		Address: "127.0.0.1:5432", Database: "audit", User: "audit_worker",
 		PasswordFile: "password", CAFile: "postgres.pem", MaxConns: 4,
@@ -52,6 +53,7 @@ func TestWorkerAndRecoveryConfiguration(t *testing.T) {
 }
 
 func TestRecoveryCommands(t *testing.T) {
+	t.Parallel()
 	const marker = "private-diagnostic-marker"
 	bin := buildCommands(t, shopRoot+"/audit/cmd/audit-reconcile", shopRoot+"/audit/cmd/audit-redrive", shopRoot+"/orders/cmd/orders-repair")
 	pg := pgtest.Start(t)

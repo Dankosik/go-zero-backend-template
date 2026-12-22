@@ -257,6 +257,7 @@ func acknowledged(t *testing.T, sub js.Consumer, seq uint64) {
 }
 
 func TestMessagingDraftDelivery(t *testing.T) {
+	t.Parallel()
 	l := newLab(t)
 	l.broker.Stop(t)
 	job := l.offlineDraft(t)

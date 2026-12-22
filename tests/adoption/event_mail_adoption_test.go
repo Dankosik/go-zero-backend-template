@@ -11,6 +11,7 @@ import (
 )
 
 func TestInvitationEventMailAdoption(t *testing.T) {
+	t.Parallel()
 	l := newLab(t)
 	platform := []string{
 		"endpoint", "runtime", "telemetry", "web", "postgres", "idempotency",
@@ -42,10 +43,7 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	}
 	rewriteProduct(t, l.checkout)
 
-	t.Setenv("GOWORK", "off")
-	t.Setenv("GOPROXY", "off")
 	dir := l.checkout
-	t.Chdir(dir)
 	service := dir + "/" + productService
 	invitationBindings(t, service)
 	run(t, service+"/events", "buf", "generate", "api/events")
