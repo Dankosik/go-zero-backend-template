@@ -196,6 +196,8 @@ just tools
 export PATH="$PWD/.tools/bin:$PATH"
 ```
 
+Use `just tools check` when you only need code generation and migration linting without NATS or `govulncheck`, or point `TOOLS_BIN` to a shared tool directory across sibling worktrees with identical tool pins.
+
 ### Add an HTTP operation
 
 In [standalone.api](../../examples/standalone/standalone.api) add a handler and route inside the service block, then run `just generate http`.

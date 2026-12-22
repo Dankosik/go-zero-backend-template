@@ -46,7 +46,7 @@ func (l *lab) prepare(t *testing.T) {
 	l.compile(t, l.checkout, l.scratch+"/migrate", "build", "./examples/notes/cmd/migrate")
 	check(t, os.CopyFS(l.checkout+notes+"/internal/notes", os.DirFS(l.checkout+notes+"/integration/testdata/notes")))
 	l.compile(t, l.checkout, l.scratch+"/repository", "test", "-c", "-tags=integration", "./examples/notes/internal/notes")
-	l.compile(t, l.root, l.scratch+"/case", "test", "-c", "-tags=integration", "./tests/integration/testdata/probe")
+	l.prepareCase(t)
 }
 
 func (l *lab) configure(t *testing.T, c composition) {

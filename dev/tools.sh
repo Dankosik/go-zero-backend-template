@@ -1,12 +1,34 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export GOBIN="$PWD/.tools/bin"
+GOBIN="${TOOLS_BIN:-$PWD/.tools/bin}"
 mkdir -p "$GOBIN"
+GOBIN=$(cd "$GOBIN" && pwd -P)
+export GOBIN
 [[ $(go env GOVERSION) == "go$(awk '$1 == "go" {print $2}' go.mod)" ]] || { echo "Use Go from go.mod" >&2; exit 1; }
-go -C dev/tools install -mod=readonly tool
-go install github.com/nats-io/nats-server/v2@v2.15.4
-go install github.com/nats-io/natscli/nats@v0.5.2
+
+profile="${1:-all}"
+case "$profile" in
+  check)
+    go -C dev/tools install -mod=readonly \
+      github.com/zeromicro/go-zero/tools/goctl \
+      google.golang.org/protobuf/cmd/protoc-gen-go \
+      google.golang.org/grpc/cmd/protoc-gen-go-grpc
+    ;;
+  all)
+    go -C dev/tools install -mod=readonly tool
+    if [[ ! -x "$GOBIN/nats-server" ]] || [[ "$("$GOBIN/nats-server" --version 2>/dev/null || true)" != "nats-server: v2.15.4" ]]; then
+      go install github.com/nats-io/nats-server/v2@v2.15.4
+    fi
+    if [[ ! -x "$GOBIN/nats" ]] || [[ "$("$GOBIN/nats" --version 2>/dev/null || true)" != "v0.5.2" ]]; then
+      go install github.com/nats-io/natscli/nats@v0.5.2
+    fi
+    ;;
+  *)
+    echo "Usage: $0 [all|check]" >&2
+    exit 2
+    ;;
+esac
 
 case "$(uname -sm)" in
   'Darwin arm64') target=darwin-arm64; digest=7bf59e81ba20e523cf31bfad4cb2664fec300456bf9014b35cba6d49e5d5c5aa ;;

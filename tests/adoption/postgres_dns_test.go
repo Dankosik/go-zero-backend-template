@@ -10,9 +10,10 @@ import (
 )
 
 func TestPostgresDNS(t *testing.T) {
+	t.Parallel()
 	l := newLab(t)
 	write(t, l.checkout+"/deploy/postgres.sql", read(t, l.root+"/deploy/postgres.sql"))
-	l.compile(t, l.root, l.scratch+"/case", "test", "-c", "-tags=integration", "./tests/integration/testdata/probe")
+	l.prepareCase(t)
 	l.secrets(t, "notes", composition{Postgres: true})
 	l.startPostgres(t, "notes")
 	l.psql(t, "postgres", "GRANT CONNECT ON DATABASE notes TO notes_app;")
