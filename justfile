@@ -61,6 +61,7 @@ test-integration:
 
 test-integration-shard shard:
     go mod download
+    go mod tidy -diff
     python3 -IB dev/check_no_skip.py --shard "$1" -- go test -race -count=1 -p=2 -parallel=2 -tags=integration -timeout=15m
 
 test-keycloak:

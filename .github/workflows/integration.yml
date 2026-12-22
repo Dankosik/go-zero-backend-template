@@ -46,6 +46,7 @@ jobs:
         run: |-
           set -euo pipefail
           go mod download
+          go mod tidy -diff
           go -C dev/tools mod download
       - name: Save Go module cache
         if: steps.mod-cache.outputs.cache-hit != 'true'
