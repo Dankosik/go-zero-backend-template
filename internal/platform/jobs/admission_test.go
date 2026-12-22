@@ -83,6 +83,15 @@ func (r wrappingReasonError) Error() string     { return r.code }
 func (r wrappingReasonError) JobReason() string { return r.code }
 func (r wrappingReasonError) Unwrap() error     { return r.err }
 
+type multiWrappingReasonError struct {
+	code string
+	errs []error
+}
+
+func (r multiWrappingReasonError) Error() string     { return r.code }
+func (r multiWrappingReasonError) JobReason() string { return r.code }
+func (r multiWrappingReasonError) Unwrap() []error   { return r.errs }
+
 func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 	log := logtest.NewCollector(t)
 	local.InstallSafeLogger()
@@ -124,11 +133,22 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 		{wrappingReasonError{code: "payment_unconfirmed", err: river.JobCancel(private)}, river.JobCancel(errFailed), "cancelled"},
 		{wrappingReasonError{code: "payment_unconfirmed", err: river.JobSnooze(time.Hour)}, errFailed, "failed"},
 		{wrappingReasonError{code: "payment_unconfirmed", err: private}, errFailed, "failed"},
+		{multiWrappingReasonError{code: "payment_unconfirmed", errs: []error{private}}, errFailed, "failed"},
+		{testReasonError("a"), safeTokenError("a"), "failed"},
+		{testReasonError("0"), safeTokenError("0"), "failed"},
+		{testReasonError("9_a-b"), safeTokenError("9_a-b"), "failed"},
+		{testReasonError(strings.Repeat("a", 64)), safeTokenError(strings.Repeat("a", 64)), "failed"},
 		{testReasonError(""), errFailed, "failed"},
+		{testReasonError("_leading"), errFailed, "failed"},
+		{testReasonError("-leading"), errFailed, "failed"},
 		{testReasonError("has space private"), errFailed, "failed"},
 		{testReasonError("UPPER_private"), errFailed, "failed"},
 		{testReasonError("secret@example.test"), errFailed, "failed"},
 		{testReasonError(strings.Repeat("a", 65)), errFailed, "failed"},
+		{testReasonError("aб"), errFailed, "failed"},
+		{testReasonError("é_code"), errFailed, "failed"},
+		{testReasonError("０123"), errFailed, "failed"},
+		{testReasonError("valid_code\n"), errFailed, "failed"},
 		{mismatchedReasonError{msg: "private leak", code: "payment_conflict"}, errFailed, "failed"},
 		{fmt.Errorf("private: %w", postgres.ErrCommitUnknown), errCommitUnknown, "failed"},
 		{fmt.Errorf("private: %w", postgres.ErrTarget), errTargetRejected, "failed"},
