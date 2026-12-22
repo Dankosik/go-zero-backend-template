@@ -24,7 +24,7 @@ import (
 
 const display = "/v1/notes/display"
 
-func key(id int) string { return fmt.Sprintf("local:notes:display:v1:1:public:ru:%d", id) }
+func key(id int) string { return fmt.Sprintf("local:notes:display:v2:1:public:ru:%d", id) }
 
 func cacheConfig() cache.Config {
 	return cache.Config{
@@ -112,7 +112,7 @@ func TestValkey(t *testing.T) {
 	if _, ok := errors.AsType[x509.UnknownAuthorityError](openCache(t, bad).Get(ctx, k).Err()); !ok {
 		t.Fatal("untrusted CA was not rejected")
 	}
-	for _, err := range []error{client.Get(ctx, "local:other:display:v1:1:public:ru:1").Err(), client.Do(ctx, "INCR", k).Err()} {
+	for _, err := range []error{client.Get(ctx, "local:other:display:v2:1:public:ru:1").Err(), client.Do(ctx, "INCR", k).Err()} {
 		if err == nil || !strings.HasPrefix(err.Error(), "NOPERM") {
 			t.Fatal("expected a specific ACL denial")
 		}

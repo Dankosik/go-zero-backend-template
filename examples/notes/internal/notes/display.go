@@ -9,17 +9,19 @@ import (
 
 	"example.com/backend/internal/platform/redis/display"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/time/rate"
 )
 
 const (
-	displayAge   = 2 * time.Second
-	clockError   = 25 * time.Millisecond
-	displayBytes = 4096
-	getBudget    = 120 * time.Millisecond
-	sourceBudget = 150 * time.Millisecond
-	updateBudget = 30 * time.Millisecond
+	displayAge          = 2 * time.Second
+	clockError          = 25 * time.Millisecond
+	displayBytes        = 4096
+	getBudget           = 120 * time.Millisecond
+	sourceBudget        = 150 * time.Millisecond
+	updateBudget        = 30 * time.Millisecond
+	defaultDisplaySlots = 2
 )
 
 type Preview struct {
@@ -39,10 +41,21 @@ type displayNote struct {
 }
 
 func displayKey(space, id int64) string {
-	return fmt.Sprintf("local:notes:display:v1:%d:public:ru:%d", space, id)
+	return fmt.Sprintf("local:notes:display:v2:%d:public:ru:%d", space, id)
 }
 
-func defaultDisplayPolicy(trustedClock bool, slots int) display.Policy {
+func displaySlots(db *pgxpool.Pool) int {
+	if db == nil {
+		return defaultDisplaySlots
+	}
+	maxConns := db.Stat().MaxConns()
+	if maxConns <= 1 {
+		return 1
+	}
+	return min(defaultDisplaySlots, int(maxConns)/2)
+}
+
+func defaultDisplayPolicy(db *pgxpool.Pool, trustedClock bool) display.Policy {
 	return display.Policy{
 		Operation:    "notes display",
 		MaxAge:       displayAge,
@@ -52,14 +65,14 @@ func defaultDisplayPolicy(trustedClock bool, slots int) display.Policy {
 		GetBudget:    getBudget,
 		SourceBudget: sourceBudget,
 		UpdateBudget: updateBudget,
-		MaxInFlight:  slots,
+		MaxInFlight:  displaySlots(db),
 		SourceRate:   rate.Limit(20),
 		SourceBurst:  2,
 	}
 }
 
 func NewPreview(notes Notes, cache *redis.Client, trustedClock bool) (*Preview, error) {
-	return newPreview(notes, cache, defaultDisplayPolicy(trustedClock, 2))
+	return newPreview(notes, cache, defaultDisplayPolicy(notes.DB, trustedClock))
 }
 
 func newPreview(notes Notes, cache *redis.Client, policy display.Policy) (*Preview, error) {

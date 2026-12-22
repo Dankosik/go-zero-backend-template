@@ -65,11 +65,7 @@ func NewServiceContext(c Config, spaceID, actor int64, allowed func() bool) (*Se
 		}
 		s.cache = cache
 	}
-	slots := 2
-	if c.Postgres != nil && c.Postgres.MaxConns < 4 {
-		slots = max(1, int(c.Postgres.MaxConns)/2)
-	}
-	preview, err := newPreview(s.Notes, s.cache, defaultDisplayPolicy(c.TrustedClock, slots))
+	preview, err := NewPreview(s.Notes, s.cache, c.TrustedClock)
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}

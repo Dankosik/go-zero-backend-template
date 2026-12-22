@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -155,9 +156,52 @@ func mustPreview(t *testing.T, n Notes, c *goredis.Client, trustedClock bool) *P
 	return v
 }
 
+type selectGateKey struct{}
+
+type selectGate struct {
+	mu      sync.Mutex
+	armed   bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *selectGate) arm() (chan struct{}, chan struct{}) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	g.mu.Lock()
+	g.armed = true
+	g.entered = entered
+	g.release = release
+	g.mu.Unlock()
+	return entered, release
+}
+
+func (g *selectGate) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.HasPrefix(data.SQL, "SELECT "+projection+" FROM app.note") {
+		return context.WithValue(ctx, selectGateKey{}, true)
+	}
+	return ctx
+}
+
+func (g *selectGate) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
+	if data.Err != nil || ctx.Value(selectGateKey{}) == nil {
+		return
+	}
+	g.mu.Lock()
+	if !g.armed {
+		g.mu.Unlock()
+		return
+	}
+	g.armed = false
+	entered, release := g.entered, g.release
+	g.mu.Unlock()
+	close(entered)
+	<-release
+}
+
 func TestPreview(t *testing.T) {
 	const horizon = 1949
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	writer, err := postgres.NewPool(ctx, "notes", postgres.Config{
 		Address: "127.0.0.1:5432", Database: "notes", User: "notes_app", MaxConns: 1,
@@ -179,12 +223,14 @@ func TestPreview(t *testing.T) {
 		t.Fatal("observer connection failed")
 	}
 	defer observer.Close(ctx)
-	if _, err := observer.Exec(ctx, `INSERT INTO app.note(space_id,id,title) SELECT 1,id,'before' FROM generate_series(140,143) id`); err != nil {
+	if _, err := observer.Exec(ctx, `INSERT INTO app.note(space_id,id,title) SELECT 1,id,'before' FROM generate_series(140,145) id`); err != nil {
 		t.Fatal("could not seed display cases")
 	}
 	var trace previewTrace
-	cfg.ConnConfig.Tracer = &trace
-	reader, err := pgxpool.NewWithConfig(ctx, cfg)
+	readerCfg := writer.Config()
+	readerCfg.MaxConns = 4
+	readerCfg.ConnConfig.Tracer = &trace
+	reader, err := pgxpool.NewWithConfig(ctx, readerCfg)
 	if err != nil {
 		t.Fatal("reader pool failed")
 	}
@@ -380,21 +426,46 @@ func TestPreview(t *testing.T) {
 		if got != (Note{}) || err != ErrPermission || allowed.Load() {
 			t.Fatal("revocation during untrusted SELECT exposed a display")
 		}
+		if witness.Del(ctx, displayKey(1, 143)).Err() != nil {
+			t.Fatal("could not clear post-SET revocation key")
+		}
+		trace.reset()
+		view = mustPreview(t, notes, cache, true)
+		allowed.Store(true)
+		trace.setAfterSet(func() { allowed.Store(false) })
+		got, err = view.Show(ctx, 143, allowed.Load)
+		if got != (Note{}) || err != ErrPermission || allowed.Load() || strings.Join(trace.takeEvents(), " ") != "get source set" {
+			t.Fatal("revocation during SET exposed a display")
+		}
+		if witness.Del(ctx, displayKey(1, 143)).Err() != nil {
+			t.Fatal("could not clear post-SET positive control key")
+		}
+		trace.reset()
+		view = mustPreview(t, notes, cache, true)
+		var setCompleted atomic.Bool
+		allowed.Store(true)
+		trace.setAfterSet(func() { setCompleted.Store(true) })
+		got, err = view.Show(ctx, 143, allowed.Load)
+		if err != nil || got != before || !setCompleted.Load() || strings.Join(trace.takeEvents(), " ") != "get source set" {
+			t.Fatal("unchanged permission after SET did not return fresh display")
+		}
 	})
 	t.Run("final_age", func(t *testing.T) {
 		seed(t, "valid")
 		view := mustPreview(t, notes, cache, true)
-		recheck := 0
+		var afterGet atomic.Bool
+		trace.setAfterGet(func(context.Context) { afterGet.Store(true) })
 		got, err := view.Show(ctx, 141, func() bool {
-			recheck++
-			if recheck == 2 {
+			if afterGet.Swap(false) {
 				time.Sleep(2 * time.Second)
 			}
 			return true
 		})
-		if err != nil || got != before || recheck != 3 || strings.Join(trace.takeEvents(), " ") != "get source set" {
+		if err != nil || got != before || afterGet.Load() || strings.Join(trace.takeEvents(), " ") != "get source set" {
 			t.Fatal("entry that expired during reauthorization was not replaced by a fresh source read")
 		}
+		trace.setAfterGet(nil)
+		trace.show(t, ctx, view, 141, before, nil, "get")
 	})
 	t.Run("admission", func(t *testing.T) {
 		seed(t, "valid")
@@ -444,7 +515,7 @@ func TestPreview(t *testing.T) {
 			t.Fatal("admitted DEL did not run")
 		}
 
-		limitedPolicy := defaultDisplayPolicy(true, 2)
+		limitedPolicy := defaultDisplayPolicy(notes.DB, true)
 		limitedPolicy.SourceRate = rate.Limit(0.001)
 		limitedPolicy.SourceBurst = 1
 		limited, err := newPreview(notes, cache, limitedPolicy)
@@ -461,6 +532,111 @@ func TestPreview(t *testing.T) {
 			t.Fatal("source rate refusal occurred after pool checkout")
 		}
 	})
+	t.Run("contention", func(t *testing.T) {
+		var gate selectGate
+		sharedCfg := writer.Config()
+		sharedCfg.MaxConns = 2
+		sharedCfg.ConnConfig.Tracer = &gate
+		shared, err := pgxpool.NewWithConfig(ctx, sharedCfg)
+		if err != nil {
+			t.Fatal("shared pool failed")
+		}
+		defer shared.Close()
+		sharedNotes := Notes{DB: shared, SpaceID: 1}
+		if sharedNotes.Check(ctx) != nil {
+			t.Fatal("shared pool readiness check failed")
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal("could not reserve closed cache port")
+		}
+		deadAddr := ln.Addr().String()
+		_ = ln.Close()
+		deadCache, err := redis.NewClient("notes", redis.Config{
+			Address: deadAddr, User: "notes_display", MaxConns: 1,
+			PasswordFile: "/run/probe/notes_display", CAFile: "/run/probe/ca.crt",
+		})
+		if err != nil {
+			t.Fatal("unavailable cache client setup failed")
+		}
+		defer deadCache.Close()
+
+		cases := []struct {
+			name  string
+			id    int64
+			title string
+			op    byte
+			view  *Preview
+		}{
+			{"valkey_unavailable", 144, "contended-outage", 144, mustPreview(t, sharedNotes, deadCache, true)},
+			{"no_cache", 145, "contended-nocache", 145, mustPreview(t, sharedNotes, nil, false)},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				entered, release := gate.arm()
+				type showResult struct {
+					note Note
+					err  error
+				}
+				done := make(chan showResult, 1)
+				heldAt := time.Now()
+				go func() {
+					got, err := tc.view.Show(ctx, tc.id, func() bool { return true })
+					done <- showResult{note: got, err: err}
+				}()
+				select {
+				case <-entered:
+				case <-ctx.Done():
+					t.Fatal("display read did not reach primary SELECT")
+				}
+				if shared.Stat().AcquiredConns() != 1 {
+					close(release)
+					<-done
+					t.Fatalf("expected 1 acquired pool connection during held display read, got %d", shared.Stat().AcquiredConns())
+				}
+				acquires := shared.Stat().AcquireCount()
+				if got, err := tc.view.Show(ctx, tc.id, func() bool { return true }); got != (Note{}) || !errors.Is(err, ErrUnavailable) || shared.Stat().AcquireCount() != acquires {
+					close(release)
+					<-done
+					t.Fatalf("second display read breached pool slot cap: got=%+v err=%v", got, err)
+				}
+				edit := Edit{ID: tc.id, Actor: 7, Expected: 1, Op: [16]byte{tc.op}, Title: tc.title}
+				res, err := sharedNotes.Rename(ctx, edit)
+				if err != nil || res != (EditResult{Revision: 2, Changed: true}) {
+					close(release)
+					<-done
+					t.Fatalf("write failed on reserved pool connection: res=%+v err=%v", res, err)
+				}
+				if err := sharedNotes.Check(ctx); err != nil {
+					close(release)
+					<-done
+					t.Fatalf("readiness check failed on reserved pool connection: %v", err)
+				}
+				if shared.Stat().AcquiredConns() != 1 {
+					close(release)
+					<-done
+					t.Fatalf("expected display read to stay held during write and readiness, got %d", shared.Stat().AcquiredConns())
+				}
+				holdElapsed := time.Since(heldAt)
+				close(release)
+				first := <-done
+				if first.err != nil {
+					if !errors.Is(first.err, context.DeadlineExceeded) || holdElapsed < 400*time.Millisecond {
+						t.Fatalf("held display read failed unexpectedly after %v: %v", holdElapsed, first.err)
+					}
+				} else if first.note != before {
+					t.Fatalf("held display read returned unexpected note: %+v", first.note)
+				}
+				if shared.Stat().AcquiredConns() != 0 {
+					t.Fatalf("expected 0 acquired connections after release, got %d", shared.Stat().AcquiredConns())
+				}
+				got, err := tc.view.Show(ctx, tc.id, func() bool { return true })
+				if err != nil || got != (Note{Title: tc.title, Revision: 2}) {
+					t.Fatalf("post-release display read did not observe committed revision: got=%+v err=%v", got, err)
+				}
+			})
+		}
+	})
 	t.Run("stale_source", func(t *testing.T) {
 		trace.reset()
 		trace.setAfterSet(func() { <-time.After(2 * time.Second) })
@@ -468,9 +644,20 @@ func TestPreview(t *testing.T) {
 	})
 
 	t.Run("pools", func(t *testing.T) {
+		singleCfg := writer.Config()
+		singleCfg.MaxConns = 1
+		singleCfg.ConnConfig.Tracer = &trace
+		single, err := pgxpool.NewWithConfig(ctx, singleCfg)
+		if err != nil {
+			t.Fatal("single pool failed")
+		}
+		defer single.Close()
+		if single.Ping(ctx) != nil {
+			t.Fatal("single pool login failed")
+		}
 		seed(t, "valid")
-		view := mustPreview(t, notes, cache, true)
-		busy, err := reader.Acquire(ctx)
+		view := mustPreview(t, Notes{DB: single, SpaceID: 1}, cache, true)
+		busy, err := single.Acquire(ctx)
 		if err != nil {
 			t.Fatal("could not borrow the database connection")
 		}
@@ -483,11 +670,11 @@ func TestPreview(t *testing.T) {
 		}
 		trace.takeEvents()
 		timeouts := cache.PoolStats().Timeouts
-		canceled := reader.Stat().CanceledAcquireCount()
+		canceled := single.Stat().CanceledAcquireCount()
 		trace.show(t, ctx, view, 141, Note{}, ErrUnavailable, "get")
 		busy.Release()
 		trace.show(t, ctx, view, 141, before, nil, "get source")
-		if reader.Stat().CanceledAcquireCount() != canceled+1 || cache.PoolStats().Timeouts != timeouts+2 {
+		if single.Stat().CanceledAcquireCount() != canceled+1 || cache.PoolStats().Timeouts != timeouts+2 {
 			t.Fatal("expected one database wait and two cache waits")
 		}
 	})

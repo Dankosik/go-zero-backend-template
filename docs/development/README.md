@@ -91,7 +91,7 @@ cp -R "$p/outbox/relay" "$product/$p/outbox/"
 
 #### Add an optional display cache
 
-Copy the Valkey client, display cache mechanism and server config into a product that serves a public, explicitly delay-tolerant card alongside its authoritative PostgreSQL paths. See [display cache-aside](../../internal/platform/redis/display/README.md) and [Notes](../../examples/notes/internal/notes/display.go) for wiring, pool reservation (`MaxInFlight < Postgres.MaxConns`) and post-commit invalidation. Leave `examples/notes/integration` and `tests/fixtures/` outside the product.
+Copy the Valkey client, display cache mechanism and server config into a product that serves a public, explicitly delay-tolerant card alongside its authoritative PostgreSQL paths. See [display cache-aside](../../internal/platform/redis/display/README.md) and [Notes](../../examples/notes/internal/notes/display.go) for wiring, pool reservation (`Postgres.MaxConns >= 2` with `MaxInFlight < Postgres.MaxConns`) and post-commit invalidation. Leave `examples/notes/integration` and `tests/fixtures/` outside the product.
 
 ```bash
 mkdir -p "$product/deploy"

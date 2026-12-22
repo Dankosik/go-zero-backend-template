@@ -56,6 +56,7 @@ type respServer struct {
 	delErr   string
 	getDelay time.Duration
 	onGet    func()
+	onSet    func()
 	conns    map[net.Conn]struct{}
 	wg       sync.WaitGroup
 }
@@ -258,8 +259,12 @@ func (s *respServer) handle(w *bufio.Writer, cmd string, args []string) error {
 		s.mu.Lock()
 		s.cmds = append(s.cmds, "set")
 		setErr := s.setErr
+		hook := s.onSet
 		s.mu.Unlock()
 		if setErr != "" {
+			if hook != nil {
+				hook()
+			}
 			_, err := fmt.Fprintf(w, "-%s\r\n", setErr)
 			return err
 		}
@@ -291,6 +296,9 @@ func (s *respServer) handle(w *bufio.Writer, cmd string, args []string) error {
 		s.mu.Lock()
 		s.data[args[0]] = entry
 		s.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
 		_, err := w.WriteString("+OK\r\n")
 		return err
 	case "DEL":
@@ -967,18 +975,35 @@ func TestAuthorizationOrderingAndErrors(t *testing.T) {
 	srv.mu.Unlock()
 
 	rec.reset()
-	rechecks := 0
+	srv.takeCmds()
+	var afterGet atomic.Bool
+	var slowLoads atomic.Int32
+	srv.mu.Lock()
+	srv.onGet = func() { afterGet.Store(true) }
+	srv.mu.Unlock()
 	got, found, err := cache.Get(t.Context(), key, func(context.Context) error {
-		rechecks++
-		if rechecks == 2 {
+		if afterGet.Swap(false) {
 			time.Sleep(cache.Limit() + 20*time.Millisecond)
 		}
 		return nil
 	}, func(context.Context) (card, bool, error) {
+		slowLoads.Add(1)
 		return card{ID: 50, Title: "refreshed", Revision: 2}, true, nil
 	})
-	if err != nil || !found || got.Revision != 2 || rechecks != 3 || !rec.has("cache_stale") {
-		t.Fatalf("slow re-auth did not invalidate expired hit: got=%+v rechecks=%d err=%v", got, rechecks, err)
+	srv.mu.Lock()
+	srv.onGet = nil
+	srv.mu.Unlock()
+	if err != nil || !found || got.Revision != 2 || afterGet.Load() || slowLoads.Load() != 1 ||
+		!rec.has("cache_stale") || !rec.has("cache_set") || !slices.Equal(srv.takeCmds(), []string{"get", "set"}) {
+		t.Fatalf("slow re-auth did not invalidate expired hit: got=%+v loads=%d err=%v", got, slowLoads.Load(), err)
+	}
+	rec.reset()
+	got, found, err = cache.Get(t.Context(), key, display.Public, func(context.Context) (card, bool, error) {
+		slowLoads.Add(1)
+		return card{ID: 50, Title: "unexpected", Revision: 3}, true, nil
+	})
+	if err != nil || !found || got.Revision != 2 || slowLoads.Load() != 1 || !rec.has("cache_hit") {
+		t.Fatalf("refreshed entry was not reused on next read: got=%+v loads=%d err=%v", got, slowLoads.Load(), err)
 	}
 
 	missKey := cardKey(51)
@@ -1031,6 +1056,242 @@ func TestAuthorizationOrderingAndErrors(t *testing.T) {
 	if _, ok := srv.getEntry(absentKey); ok {
 		t.Fatal("source error must not be cached")
 	}
+}
+
+func TestPostSetAuthorizationAndContext(t *testing.T) {
+	rec := captureOutcomes(t)
+	srv := startRespServer(t, "127.0.0.1:0", nil)
+	client := newTestClient(t, srv.addr, nil)
+	p := fastPolicy(true)
+	p.SourceBurst = 20
+	cache, err := display.New(client, p, cardCodec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	errDenied := errors.New("denied")
+
+	t.Run("revoked_during_set", func(t *testing.T) {
+		rec.reset()
+		key := cardKey(80)
+		var allow atomic.Bool
+		allow.Store(true)
+		var loads atomic.Int32
+		srv.mu.Lock()
+		srv.onSet = func() { allow.Store(false) }
+		srv.mu.Unlock()
+		defer func() {
+			srv.mu.Lock()
+			srv.onSet = nil
+			srv.mu.Unlock()
+		}()
+		got, found, err := cache.Get(t.Context(), key, func(context.Context) error {
+			if !allow.Load() {
+				return errDenied
+			}
+			return nil
+		}, func(context.Context) (card, bool, error) {
+			loads.Add(1)
+			return card{ID: 80, Title: "revoked", Revision: 1}, true, nil
+		})
+		if got != (card{}) || found || !errors.Is(err, errDenied) || loads.Load() != 1 || !rec.has("cache_set") {
+			t.Fatalf("revocation during SET returned data: got=%+v found=%t err=%v loads=%d", got, found, err, loads.Load())
+		}
+	})
+
+	t.Run("unchanged_after_set", func(t *testing.T) {
+		rec.reset()
+		key := cardKey(81)
+		want := card{ID: 81, Title: "fresh", Revision: 1}
+		var setDone atomic.Bool
+		var loads atomic.Int32
+		srv.mu.Lock()
+		srv.onSet = func() { setDone.Store(true) }
+		srv.mu.Unlock()
+		defer func() {
+			srv.mu.Lock()
+			srv.onSet = nil
+			srv.mu.Unlock()
+		}()
+		got, found, err := cache.Get(t.Context(), key, display.Public, func(context.Context) (card, bool, error) {
+			loads.Add(1)
+			return want, true, nil
+		})
+		if err != nil || !found || got != want || !setDone.Load() || loads.Load() != 1 || !rec.has("cache_set") {
+			t.Fatalf("unchanged permission after SET failed: got=%+v found=%t err=%v setDone=%t", got, found, err, setDone.Load())
+		}
+	})
+
+	t.Run("revoked_during_failed_set", func(t *testing.T) {
+		rec.reset()
+		key := cardKey(82)
+		var allow atomic.Bool
+		allow.Store(true)
+		srv.mu.Lock()
+		srv.setErr = "NOPERM denied"
+		srv.onSet = func() { allow.Store(false) }
+		srv.mu.Unlock()
+		defer func() {
+			srv.mu.Lock()
+			srv.setErr = ""
+			srv.onSet = nil
+			srv.mu.Unlock()
+		}()
+		got, found, err := cache.Get(t.Context(), key, func(context.Context) error {
+			if !allow.Load() {
+				return errDenied
+			}
+			return nil
+		}, func(context.Context) (card, bool, error) {
+			return card{ID: 82, Title: "failed-set", Revision: 1}, true, nil
+		})
+		if got != (card{}) || found || !errors.Is(err, errDenied) || !rec.has("cache_set_failed") {
+			t.Fatalf("revocation during failed SET returned data: got=%+v found=%t err=%v", got, found, err)
+		}
+	})
+
+	t.Run("canceled_during_set", func(t *testing.T) {
+		key := cardKey(83)
+		callCtx, stop := context.WithCancel(t.Context())
+		defer stop()
+		var afterSet atomic.Bool
+		var authAfterSet atomic.Bool
+		srv.mu.Lock()
+		srv.onSet = func() {
+			afterSet.Store(true)
+			stop()
+		}
+		srv.mu.Unlock()
+		defer func() {
+			srv.mu.Lock()
+			srv.onSet = nil
+			srv.mu.Unlock()
+		}()
+		got, found, err := cache.Get(callCtx, key, func(context.Context) error {
+			if afterSet.Load() {
+				authAfterSet.Store(true)
+			}
+			return nil
+		}, func(context.Context) (card, bool, error) {
+			return card{ID: 83, Title: "canceled", Revision: 1}, true, nil
+		})
+		if got != (card{}) || found || !errors.Is(err, context.Canceled) || authAfterSet.Load() {
+			t.Fatalf("cancel during SET did not stop before post-SET auth: got=%+v found=%t err=%v authAfterSet=%t", got, found, err, authAfterSet.Load())
+		}
+	})
+
+	t.Run("canceled_during_post_set_auth", func(t *testing.T) {
+		key := cardKey(84)
+		callCtx, stop := context.WithCancel(t.Context())
+		defer stop()
+		var afterSet atomic.Bool
+		srv.mu.Lock()
+		srv.onSet = func() { afterSet.Store(true) }
+		srv.mu.Unlock()
+		defer func() {
+			srv.mu.Lock()
+			srv.onSet = nil
+			srv.mu.Unlock()
+		}()
+		got, found, err := cache.Get(callCtx, key, func(context.Context) error {
+			if afterSet.Swap(false) {
+				stop()
+			}
+			return nil
+		}, func(context.Context) (card, bool, error) {
+			return card{ID: 84, Title: "cancel-auth", Revision: 1}, true, nil
+		})
+		if got != (card{}) || found || !errors.Is(err, context.Canceled) || afterSet.Load() {
+			t.Fatalf("cancel during post-SET auth exposed data: got=%+v found=%t err=%v", got, found, err)
+		}
+	})
+
+	t.Run("deadline_during_post_set_auth", func(t *testing.T) {
+		key := cardKey(85)
+		callCtx, stop := context.WithTimeout(t.Context(), 350*time.Millisecond)
+		defer stop()
+		var afterSet atomic.Bool
+		srv.mu.Lock()
+		srv.onSet = func() { afterSet.Store(true) }
+		srv.mu.Unlock()
+		defer func() {
+			srv.mu.Lock()
+			srv.onSet = nil
+			srv.mu.Unlock()
+		}()
+		got, found, err := cache.Get(callCtx, key, func(ctx context.Context) error {
+			if afterSet.Swap(false) {
+				<-ctx.Done()
+			}
+			return nil
+		}, func(context.Context) (card, bool, error) {
+			return card{ID: 85, Title: "deadline-auth", Revision: 1}, true, nil
+		})
+		if got != (card{}) || found || !errors.Is(err, context.DeadlineExceeded) || afterSet.Load() {
+			t.Fatalf("deadline expiry during post-SET auth exposed data: got=%+v found=%t err=%v", got, found, err)
+		}
+	})
+
+	t.Run("stale_during_post_set_auth", func(t *testing.T) {
+		rec.reset()
+		key := cardKey(86)
+		var afterSet atomic.Bool
+		srv.mu.Lock()
+		srv.onSet = func() { afterSet.Store(true) }
+		srv.mu.Unlock()
+		defer func() {
+			srv.mu.Lock()
+			srv.onSet = nil
+			srv.mu.Unlock()
+		}()
+		got, found, err := cache.Get(t.Context(), key, func(context.Context) error {
+			if afterSet.Swap(false) {
+				time.Sleep(cache.Limit() + 20*time.Millisecond)
+			}
+			return nil
+		}, func(context.Context) (card, bool, error) {
+			return card{ID: 86, Title: "stale-auth", Revision: 1}, true, nil
+		})
+		if got != (card{}) || found || !errors.Is(err, display.ErrUnavailable) || !rec.has("source_stale") || afterSet.Load() {
+			t.Fatalf("slow post-SET auth did not reject stale source: got=%+v found=%t err=%v", got, found, err)
+		}
+	})
+
+	t.Run("hit_path_no_extra_auth", func(t *testing.T) {
+		key := cardKey(87)
+		want := card{ID: 87, Title: "warm", Revision: 1}
+		if _, _, err := cache.Get(t.Context(), key, display.Public, func(context.Context) (card, bool, error) {
+			return want, true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		srv.takeCmds()
+		rec.reset()
+		var gotHit atomic.Bool
+		var beforeGet, afterGet atomic.Int32
+		srv.mu.Lock()
+		srv.onGet = func() { gotHit.Store(true) }
+		srv.mu.Unlock()
+		defer func() {
+			srv.mu.Lock()
+			srv.onGet = nil
+			srv.mu.Unlock()
+		}()
+		got, found, err := cache.Get(t.Context(), key, func(context.Context) error {
+			if gotHit.Load() {
+				afterGet.Add(1)
+			} else {
+				beforeGet.Add(1)
+			}
+			return nil
+		}, func(context.Context) (card, bool, error) {
+			t.Fatal("warm hit called load")
+			return card{}, false, nil
+		})
+		if err != nil || !found || got != want || beforeGet.Load() != 1 || afterGet.Load() != 1 ||
+			!rec.has("cache_hit") || !slices.Equal(srv.takeCmds(), []string{"get"}) {
+			t.Fatalf("warm hit did extra work: got=%+v before=%d after=%d err=%v", got, beforeGet.Load(), afterGet.Load(), err)
+		}
+	})
 }
 
 func TestAdmissionBudgetsAndNonBlockingInvalidate(t *testing.T) {

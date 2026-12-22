@@ -190,8 +190,13 @@ func (c *Cache[T]) Get(
 	if err := ctx.Err(); err != nil {
 		return zero, false, err
 	}
-	if fill && found {
-		c.store(ctx, key, value, sample)
+	if fill && found && c.store(ctx, key, value, sample) {
+		if err := ctx.Err(); err != nil {
+			return zero, false, err
+		}
+		if err := authorize(ctx); err != nil {
+			return zero, false, err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return zero, false, err
@@ -278,11 +283,11 @@ func (c *Cache[T]) lookup(ctx context.Context, key string) (*envelope[T], bool) 
 	return &env, false
 }
 
-func (c *Cache[T]) store(ctx context.Context, key string, value T, sample time.Time) {
+func (c *Cache[T]) store(ctx context.Context, key string, value T, sample time.Time) bool {
 	start := time.Now()
 	if !c.cacheAllowed(ctx, c.updateBudget) || !c.validate(key, value) {
 		c.event(ctx, start, "cache_set_skipped")
-		return
+		return false
 	}
 	sampleMS := sample.UnixMilli()
 	env := envelope[T]{
@@ -296,7 +301,7 @@ func (c *Cache[T]) store(ctx context.Context, key string, value T, sample time.T
 	nowMS := now.UnixMilli()
 	if err != nil || len(data) > c.maxBytes || now.Sub(sample) >= c.maxAge || !fresh(sampleMS, nowMS, c.limitMS) {
 		c.event(ctx, start, "cache_set_skipped")
-		return
+		return false
 	}
 	jitter := int64(0)
 	if bound := 1 + c.limitMS/10; bound > 1 {
@@ -305,15 +310,16 @@ func (c *Cache[T]) store(ctx context.Context, key string, value T, sample time.T
 	ms := c.limitMS - (nowMS - sampleMS) - jitter
 	if ms <= 0 || !c.cacheAllowed(ctx, c.updateBudget) {
 		c.event(ctx, start, "cache_set_skipped")
-		return
+		return false
 	}
 	set, cancel := context.WithTimeout(ctx, c.updateBudget)
 	defer cancel()
 	if c.client.Set(set, key, data, time.Duration(ms)*time.Millisecond).Err() != nil || set.Err() != nil {
 		c.event(ctx, start, "cache_set_failed")
-		return
+		return true
 	}
 	c.event(ctx, start, "cache_set")
+	return true
 }
 
 func (c *Cache[T]) cacheAllowed(ctx context.Context, cost time.Duration) bool {
