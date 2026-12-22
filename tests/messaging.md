@@ -14,6 +14,7 @@ export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=
 go test -tags=integration -count=1 -p=1 -timeout=15m ./tests/messaging/database
 go test -tags=integration -count=1 -timeout=15m ./examples/messaging/orders/integration/expiryworker
 go test -tags=integration -count=1 -timeout=15m -run '^TestOrdersReplay$' ./examples/messaging/orders/integration/handler
+go test -tags=integration -count=1 -timeout=15m -run '^TestDraftCancelTransition$' ./examples/messaging/orders/integration/handler
 go test -tags=integration -count=1 -timeout=15m -run '^TestMessaging(Readiness|DraftDelivery)$' ./tests/e2e
 go test -tags=integration -count=1 -timeout=15m -run '^TestRetainedRiverHistory$' ./tests/compatibility/messaging
 go test -tags=integration -count=1 -timeout=15m -run '^TestRecoveryCommands$' ./tests/e2e
@@ -23,7 +24,7 @@ go test -tags=integration -count=1 -timeout=15m -run '^TestRecoveryCommands$' ./
 | --- | --- |
 | What does the migration session own? | [Worker access and grants](messaging/database/database_test.go), [interrupted migration](messaging/database/migration_test.go), [existing Data matrix](data.md) |
 | What survives without a broker? | [Scheduled expiry across replacement](../examples/messaging/orders/integration/expiryworker/recovery_test.go), [mixed jobs and publication](../examples/messaging/integration/worker_recovery_test.go) |
-| What can a sender or subscriber repeat? | [Orders](../examples/messaging/orders/README.md), [wire](compatibility/events/), [job arguments](compatibility/jobs/), [transport](integration/jetstream/), [process rehearsal](e2e/) |
+| What can a sender or subscriber repeat? | [Orders](../examples/messaging/orders/README.md), [idempotent draft cancel race](../examples/messaging/orders/integration/handler/cancel_race_test.go), [wire](compatibility/events/), [job arguments](compatibility/jobs/), [transport](integration/jetstream/), [process rehearsal](e2e/) |
 | Did the transaction commit? | [Audit cancellation and deferred SQLSTATEs](../examples/messaging/audit/integration/consumer/transaction_test.go), [broker responses](resilience/subscriber_test.go), [Orders reply loss and canceled receipt replay](../examples/messaging/orders/integration/handler/transaction_test.go), [Notes rollback and socket faults](data.md#atomic-edits) |
 | How does a service reuse receipts and routes? | [Receipt replay after a lost commit reply](e2e/receipt_test.go), [publication routes and authorization](e2e/publication_test.go) |
 | Who resolves missing work? | [Last delivery](resilience/reconcile_test.go), [redrive](../examples/messaging/audit/cmd/audit-redrive/), [revision gaps](../examples/messaging/projection/), [exhausted publications](../examples/messaging/orders/cmd/orders-repair/) |

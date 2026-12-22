@@ -1,0 +1,91 @@
+package repository_test
+
+import (
+	"context"
+	"errors"
+	"math"
+	"strings"
+	"testing"
+
+	"example.com/backend/examples/messaging/orders/internal/repository"
+	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
+
+	"github.com/google/uuid"
+)
+
+func TestCancelGuardsFailClosed(t *testing.T) {
+	valid := repository.CancelRequest{
+		TenantID:    "10000000-0000-4000-8000-0000000000ab",
+		PrincipalID: "20000000-0000-4000-8000-0000000000cd",
+		Key:         "30000000-0000-4000-8000-0000000000ef",
+		Intent: repository.CancelIntent{
+			DraftID:          "40000000-0000-4000-8000-0000000000ab",
+			ExpectedRevision: 1,
+		},
+		CanOrder: func(uuid.UUID) bool { return true },
+	}
+	var store repository.Store
+	for _, tc := range []struct {
+		name string
+		edit func(*repository.CancelRequest)
+		want error
+	}{
+		{"nil_can_order", func(r *repository.CancelRequest) { r.CanOrder = nil }, repository.ErrForbidden},
+		{"nil_tenant", func(r *repository.CancelRequest) { r.TenantID = uuid.Nil.String() }, repository.ErrForbidden},
+		{"noncanonical_tenant", func(r *repository.CancelRequest) { r.TenantID = strings.ToUpper(r.TenantID) }, repository.ErrForbidden},
+		{"nil_principal", func(r *repository.CancelRequest) { r.PrincipalID = "" }, repository.ErrForbidden},
+		{"noncanonical_principal", func(r *repository.CancelRequest) { r.PrincipalID = strings.ToUpper(r.PrincipalID) }, repository.ErrForbidden},
+		{"nil_key", func(r *repository.CancelRequest) { r.Key = uuid.Nil.String() }, repository.ErrInvalidInput},
+		{"noncanonical_key", func(r *repository.CancelRequest) { r.Key = strings.ToUpper(r.Key) }, repository.ErrInvalidInput},
+		{"nil_draft_id", func(r *repository.CancelRequest) { r.Intent.DraftID = uuid.Nil.String() }, repository.ErrInvalidInput},
+		{"noncanonical_draft_id", func(r *repository.CancelRequest) { r.Intent.DraftID = strings.ToUpper(r.Intent.DraftID) }, repository.ErrInvalidInput},
+		{"zero_revision", func(r *repository.CancelRequest) { r.Intent.ExpectedRevision = 0 }, repository.ErrInvalidInput},
+		{"negative_revision", func(r *repository.CancelRequest) { r.Intent.ExpectedRevision = -1 }, repository.ErrInvalidInput},
+		{"max_int64_revision", func(r *repository.CancelRequest) { r.Intent.ExpectedRevision = math.MaxInt64 }, repository.ErrInvalidInput},
+		{"nil_pool", func(*repository.CancelRequest) {}, repository.ErrUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := valid
+			tc.edit(&req)
+			got, outcome, err := store.Cancel(t.Context(), req)
+			if !errors.Is(err, tc.want) || got != (repository.CancelResponse{}) || outcome != "" {
+				t.Fatalf("got (%+v, %q, %v), want %v", got, outcome, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCancelOperationOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"unknown", repository.ErrUnknown, "unknown"},
+		{"commit_unknown_with_deadline", errors.Join(repository.ErrUnknown, postgres.ErrCommitUnknown, context.DeadlineExceeded), "unknown"},
+		{"unresolved", idempotency.ErrUnresolved, "unknown"},
+		{"mismatch", idempotency.ErrMismatch, "mismatch"},
+		{"forbidden", repository.ErrForbidden, "denied"},
+		{"commit_aborted_wrapped_unavailable", errors.Join(repository.ErrUnavailable, postgres.ErrCommitAborted), "aborted"},
+		{"commit_aborted_with_deadline", errors.Join(postgres.ErrCommitAborted, context.DeadlineExceeded), "aborted"},
+		{"commit_aborted_with_canceled", errors.Join(postgres.ErrCommitAborted, context.Canceled), "aborted"},
+		{"deadline", context.DeadlineExceeded, "timeout"},
+		{"canceled", context.Canceled, "canceled"},
+		{"unavailable", repository.ErrUnavailable, "unavailable"},
+		{"not_found", repository.ErrNotFound, "failed"},
+		{"expired", repository.ErrExpired, "failed"},
+		{"version_conflict", repository.ErrVersionConflict, "failed"},
+		{"invalid_input", repository.ErrInvalidInput, "failed"},
+		{"invariant", repository.ErrInvariant, "failed"},
+		{"other", errors.New("other"), "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := repository.CancelOperationOutcome(tc.err)
+			if got != tc.want || !local.ValidOperationOutcome(got) {
+				t.Fatalf("got %q (valid=%v), want %q", got, local.ValidOperationOutcome(got), tc.want)
+			}
+		})
+	}
+}

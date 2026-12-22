@@ -12,7 +12,7 @@ The producer saves a deadline and [versioned check](../expiry/schedule.go) on th
 | Intervention | Evidence to inspect |
 | --- | --- |
 | Roll back a save, then save again and stop the process before the deadline | Empty draft and job tables after rollback. One transition after restart. |
-| Pause the revision 4 claimant across extension or cancellation | The old check completes without expiry. Only the scheduled revision 5 can expire the extended draft. Its span links to the extension. Cancellation remains terminal. |
+| Pause the revision 4 claimant across extension or cancellation | The old check completes without expiry. Only the scheduled revision 5 can expire the extended draft. Its span links to the extension. Cancellation runs through [repository.Store.Cancel](../repository/cancel.go) and remains terminal. See [cancel_race_test.go](../../integration/handler/cancel_race_test.go) for two-transaction races with both winners and lost COMMIT replies. |
 | Force an early claim or remove successor coverage | The early check schedules a replacement at the saved deadline. An uncovered revision remains unmodified with retained failure evidence. |
 | Replace the completion state or withhold the reply to COMMIT | A rejected completion rolls back expiry. A cancelled attempt confirms the committed transition on another connection. Cutting all connections leaves the outcome unconfirmed. |
 | Attempt leadership with an unknown retained kind | Startup fails before election. The other queue's running job stays untouched. |

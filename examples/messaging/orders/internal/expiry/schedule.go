@@ -53,14 +53,3 @@ func Extend(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], check 
 	}
 	return Schedule(ctx, tx, client, check, deadline)
 }
-
-func Cancel(ctx context.Context, tx pgx.Tx, check DraftExpiryCheck) error {
-	tag, err := tx.Exec(ctx, `UPDATE app.order_draft
-		SET revision = revision + 1, status = 'cancelled'
-		WHERE tenant_id = $1 AND draft_id = $2 AND revision = $3 AND status = 'draft'`,
-		check.TenantID, check.DraftID, check.Revision)
-	if err != nil || tag.RowsAffected() != 1 {
-		return ErrChange
-	}
-	return nil
-}
