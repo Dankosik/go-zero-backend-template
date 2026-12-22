@@ -129,6 +129,7 @@ func isBackgroundCommand(from string) bool {
 	}
 	for _, suffix := range []string{
 		"/cmd/worker",
+		"/cmd/relay",
 		"/cmd/subscriber",
 		"-worker",
 		"-jobs",
@@ -157,5 +158,7 @@ func forbidden(from, to string) bool {
 	}
 	owner, _, _ := strings.Cut(example, "/")
 	other, _, _ := strings.Cut(strings.TrimPrefix(to, "examples/"), "/")
-	return strings.HasPrefix(to, "examples/") && owner != other && !strings.HasPrefix(to, "examples/rpc/gen/")
+	return strings.HasPrefix(to, "examples/") && owner != other &&
+		!strings.HasPrefix(to, "examples/rpc/gen/") &&
+		!strings.HasPrefix(to, "examples/payments/events/gen/")
 }
