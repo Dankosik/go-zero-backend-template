@@ -1,7 +1,6 @@
 package display_test
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -11,7 +10,6 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"math/big"
 	"net"
@@ -23,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2/server"
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/logging"
 	"github.com/redis/go-redis/v9/maintnotifications"
@@ -48,7 +47,7 @@ type storedEntry struct {
 type respServer struct {
 	mu       sync.Mutex
 	addr     string
-	ln       net.Listener
+	server   *server.Server
 	data     map[string]storedEntry
 	cmds     []string
 	getErr   string
@@ -57,164 +56,69 @@ type respServer struct {
 	getDelay time.Duration
 	onGet    func()
 	onSet    func()
-	conns    map[net.Conn]struct{}
-	wg       sync.WaitGroup
 }
 
 func startRespServer(t *testing.T, addr string, tlsCfg *tls.Config) *respServer {
 	t.Helper()
-	var ln net.Listener
-	var err error
-	if tlsCfg != nil {
-		ln, err = tls.Listen("tcp", addr, tlsCfg)
-	} else {
-		ln, err = net.Listen("tcp", addr)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := &respServer{
-		addr:  ln.Addr().String(),
-		ln:    ln,
-		data:  map[string]storedEntry{},
-		conns: map[net.Conn]struct{}{},
-	}
-	s.wg.Add(1)
-	go s.accept()
+	s := &respServer{addr: addr}
+	s.start(t, tlsCfg)
 	t.Cleanup(s.stop)
 	return s
 }
 
+func (s *respServer) start(t *testing.T, tlsCfg *tls.Config) {
+	t.Helper()
+	s.mu.Lock()
+	s.data = map[string]storedEntry{}
+	addr := s.addr
+	s.mu.Unlock()
+	var (
+		srv *server.Server
+		err error
+	)
+	if tlsCfg != nil {
+		srv, err = server.NewServerTLS(addr, tlsCfg)
+	} else {
+		srv, err = server.NewServer(addr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{"HELLO", "PING", "GET", "SET", "DEL"} {
+		if err := srv.Register(cmd, s.handle); err != nil {
+			srv.Close()
+			t.Fatal(err)
+		}
+	}
+	s.mu.Lock()
+	s.server = srv
+	s.addr = srv.Addr().String()
+	s.mu.Unlock()
+}
+
 func (s *respServer) stop() {
 	s.mu.Lock()
-	ln := s.ln
-	s.ln = nil
-	conns := make([]net.Conn, 0, len(s.conns))
-	for c := range s.conns {
-		conns = append(conns, c)
-	}
+	srv := s.server
+	s.server = nil
 	s.mu.Unlock()
-	if ln != nil {
-		_ = ln.Close()
+	if srv != nil {
+		srv.Close()
 	}
-	for _, c := range conns {
-		_ = c.Close()
-	}
-	s.wg.Wait()
 }
 
 func (s *respServer) restart(t *testing.T) {
 	t.Helper()
-	ln, err := net.Listen("tcp", s.addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.mu.Lock()
-	s.ln = ln
-	s.data = map[string]storedEntry{}
-	s.mu.Unlock()
-	s.wg.Add(1)
-	go s.accept()
+	s.stop()
+	s.start(t, nil)
 }
 
-func (s *respServer) accept() {
-	defer s.wg.Done()
-	for {
-		s.mu.Lock()
-		ln := s.ln
-		s.mu.Unlock()
-		if ln == nil {
-			return
-		}
-		conn, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		s.mu.Lock()
-		if s.ln == nil {
-			s.mu.Unlock()
-			_ = conn.Close()
-			return
-		}
-		s.conns[conn] = struct{}{}
-		s.wg.Add(1)
-		s.mu.Unlock()
-		go s.serve(conn)
-	}
-}
-
-func (s *respServer) serve(conn net.Conn) {
-	defer s.wg.Done()
-	defer func() {
-		s.mu.Lock()
-		delete(s.conns, conn)
-		s.mu.Unlock()
-		_ = conn.Close()
-	}()
-	r := bufio.NewReader(conn)
-	w := bufio.NewWriter(conn)
-	for {
-		args, err := readRESPArray(r)
-		if err != nil {
-			return
-		}
-		if len(args) == 0 {
-			continue
-		}
-		cmd := strings.ToUpper(args[0])
-		if err := s.handle(w, cmd, args[1:]); err != nil {
-			return
-		}
-		if err := w.Flush(); err != nil {
-			return
-		}
-	}
-}
-
-func readRESPArray(r *bufio.Reader) ([]string, error) {
-	line, err := r.ReadString('\n')
-	if err != nil {
-		return nil, err
-	}
-	line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
-	if len(line) < 2 || line[0] != '*' {
-		return nil, errors.New("expected array")
-	}
-	n, err := strconv.Atoi(line[1:])
-	if err != nil || n < 0 {
-		return nil, errors.New("invalid array length")
-	}
-	args := make([]string, n)
-	for i := range n {
-		hdr, err := r.ReadString('\n')
-		if err != nil {
-			return nil, err
-		}
-		hdr = strings.TrimSuffix(strings.TrimSuffix(hdr, "\n"), "\r")
-		if len(hdr) < 2 || hdr[0] != '$' {
-			return nil, errors.New("expected bulk string")
-		}
-		size, err := strconv.Atoi(hdr[1:])
-		if err != nil || size < 0 {
-			return nil, errors.New("invalid bulk length")
-		}
-		buf := make([]byte, size+2)
-		if _, err := io.ReadFull(r, buf); err != nil {
-			return nil, err
-		}
-		args[i] = string(buf[:size])
-	}
-	return args, nil
-}
-
-func (s *respServer) handle(w *bufio.Writer, cmd string, args []string) error {
+func (s *respServer) handle(w *server.Peer, cmd string, args []string) {
 	switch cmd {
 	case "HELLO":
-		_, err := w.WriteString("%0\r\n")
-		return err
+		w.Resp3 = true
+		w.WriteMapLen(0)
 	case "PING":
-		_, err := w.WriteString("+PONG\r\n")
-		return err
+		w.WriteInline("PONG")
 	case "GET":
 		s.mu.Lock()
 		s.cmds = append(s.cmds, "get")
@@ -229,12 +133,12 @@ func (s *respServer) handle(w *bufio.Writer, cmd string, args []string) error {
 			hook()
 		}
 		if getErr != "" {
-			_, err := fmt.Fprintf(w, "-%s\r\n", getErr)
-			return err
+			w.WriteError(getErr)
+			return
 		}
 		if len(args) != 1 {
-			_, err := w.WriteString("-ERR wrong number of arguments\r\n")
-			return err
+			w.WriteError("ERR wrong number of arguments")
+			return
 		}
 		s.mu.Lock()
 		entry, ok := s.data[args[0]]
@@ -244,17 +148,10 @@ func (s *respServer) handle(w *bufio.Writer, cmd string, args []string) error {
 		}
 		s.mu.Unlock()
 		if !ok {
-			_, err := w.WriteString("_\r\n")
-			return err
+			w.WriteNull()
+			return
 		}
-		if _, err := fmt.Fprintf(w, "$%d\r\n", len(entry.data)); err != nil {
-			return err
-		}
-		if _, err := w.Write(entry.data); err != nil {
-			return err
-		}
-		_, err := w.WriteString("\r\n")
-		return err
+		w.WriteBulk(string(entry.data))
 	case "SET":
 		s.mu.Lock()
 		s.cmds = append(s.cmds, "set")
@@ -265,12 +162,12 @@ func (s *respServer) handle(w *bufio.Writer, cmd string, args []string) error {
 			if hook != nil {
 				hook()
 			}
-			_, err := fmt.Fprintf(w, "-%s\r\n", setErr)
-			return err
+			w.WriteError(setErr)
+			return
 		}
 		if len(args) < 2 {
-			_, err := w.WriteString("-ERR wrong number of arguments\r\n")
-			return err
+			w.WriteError("ERR wrong number of arguments")
+			return
 		}
 		entry := storedEntry{data: []byte(args[1])}
 		for i := 2; i+1 < len(args); i += 2 {
@@ -278,16 +175,16 @@ func (s *respServer) handle(w *bufio.Writer, cmd string, args []string) error {
 			case "PX":
 				ms, err := strconv.ParseInt(args[i+1], 10, 64)
 				if err != nil {
-					_, werr := w.WriteString("-ERR invalid px\r\n")
-					return werr
+					w.WriteError("ERR invalid px")
+					return
 				}
 				entry.ttlMS = ms
 				entry.expires = time.Now().Add(time.Duration(ms) * time.Millisecond)
 			case "EX":
 				sec, err := strconv.ParseInt(args[i+1], 10, 64)
 				if err != nil {
-					_, werr := w.WriteString("-ERR invalid ex\r\n")
-					return werr
+					w.WriteError("ERR invalid ex")
+					return
 				}
 				entry.ttlMS = sec * 1000
 				entry.expires = time.Now().Add(time.Duration(sec) * time.Second)
@@ -299,16 +196,15 @@ func (s *respServer) handle(w *bufio.Writer, cmd string, args []string) error {
 		if hook != nil {
 			hook()
 		}
-		_, err := w.WriteString("+OK\r\n")
-		return err
+		w.WriteOK()
 	case "DEL":
 		s.mu.Lock()
 		s.cmds = append(s.cmds, "del")
 		delErr := s.delErr
 		s.mu.Unlock()
 		if delErr != "" {
-			_, err := fmt.Fprintf(w, "-%s\r\n", delErr)
-			return err
+			w.WriteError(delErr)
+			return
 		}
 		var removed int
 		s.mu.Lock()
@@ -319,11 +215,7 @@ func (s *respServer) handle(w *bufio.Writer, cmd string, args []string) error {
 			}
 		}
 		s.mu.Unlock()
-		_, err := fmt.Fprintf(w, ":%d\r\n", removed)
-		return err
-	default:
-		_, err := fmt.Fprintf(w, "-ERR unknown command %s\r\n", cmd)
-		return err
+		w.WriteInt(removed)
 	}
 }
 
@@ -766,6 +658,15 @@ func TestOutageTimeoutAuthTLSAndRecovery(t *testing.T) {
 	_ = hold1.Close()
 	_ = hold2.Close()
 
+	rec.reset()
+	got, found, err = cache.Get(t.Context(), key, display.Public, loader)
+	if err != nil || !found || got != want || !rec.has("cache_set") {
+		t.Fatalf("pre-outage warm fill failed: got=%+v found=%t err=%v", got, found, err)
+	}
+	if _, ok := srv.getEntry(key); !ok {
+		t.Fatal("expected stored entry before server stop")
+	}
+
 	srv.stop()
 	rec.reset()
 	got, found, err = cache.Get(t.Context(), key, display.Public, loader)
@@ -774,10 +675,14 @@ func TestOutageTimeoutAuthTLSAndRecovery(t *testing.T) {
 	}
 
 	srv.restart(t)
+	if _, ok := srv.getEntry(key); ok {
+		t.Fatal("restarted server retained prior entry")
+	}
 	rec.reset()
+	beforeRecovery := loads.Load()
 	got, found, err = cache.Get(t.Context(), key, display.Public, loader)
-	if err != nil || !found || got != want || !rec.has("cache_set") {
-		t.Fatalf("recovery fill failed: got=%+v found=%t err=%v", got, found, err)
+	if err != nil || !found || got != want || loads.Load() != beforeRecovery+1 || !rec.has("cache_miss") || !rec.has("cache_set") {
+		t.Fatalf("recovery fill failed: got=%+v found=%t err=%v loads=%d before=%d", got, found, err, loads.Load(), beforeRecovery)
 	}
 	beforeHit := loads.Load()
 	rec.reset()

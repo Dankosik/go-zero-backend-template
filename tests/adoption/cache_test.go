@@ -6,13 +6,16 @@ import (
 	"crypto/sha256"
 	"encoding/json/v2"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v2"
 
+	"example.com/backend/tests/fixtures/adoptiontest"
 	"example.com/backend/tests/fixtures/probe"
 )
 
@@ -196,4 +199,46 @@ func TestCache(t *testing.T) {
 			t.Errorf("missing observed display outcome %s", name)
 		}
 	}
+}
+
+func TestCacheAdoptionExcludesTestServer(t *testing.T) {
+	t.Parallel()
+	root, err := filepath.Abs("../..")
+	check(t, err)
+	dir := t.TempDir()
+	binDir := t.TempDir()
+
+	for _, file := range []string{"LICENSE", "go.mod", "go.sum", "deploy/valkey.conf"} {
+		write(t, filepath.Join(dir, file), read(t, filepath.Join(root, file)))
+	}
+	for _, pkg := range []string{"endpoint", "runtime", "web", "postgres", "redis"} {
+		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
+	}
+	for _, sub := range [][]string{{"cmd", "notes"}, {"internal", "notes"}} {
+		dst := append([]string{dir, "services", "notes"}, sub...)
+		src := append([]string{root, "examples", "notes"}, sub...)
+		check(t, os.CopyFS(filepath.Join(dst...), os.DirFS(filepath.Join(src...))))
+	}
+	rewriteProduct(t, dir, "example.com/backend/examples/notes", "example.org/acme/services/notes")
+
+	run(t, dir, "go", "mod", "tidy")
+	run(t, dir, "go", "mod", "verify")
+	withTestsBin := filepath.Join(binDir, "notes-with-tests")
+	run(t, dir, "go", "build", "-mod=readonly", "-o", withTestsBin, "./services/notes/cmd/notes")
+	adoptiontest.Binary(t, withTestsBin).Reject(t, "github.com/alicebob/miniredis/")
+	deps := adoptiontest.Paths(strings.Fields(run(t, dir, "go", "list", "-mod=readonly", "-deps", "./services/notes/cmd/notes")))
+	deps.Reject(t, "github.com/alicebob/miniredis/", "example.com/backend", "example.com/backend/")
+
+	check(t, filepath.WalkDir(filepath.Join(dir, "internal", "platform", "redis"), func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() || !strings.HasSuffix(d.Name(), "_test.go") {
+			return walkErr
+		}
+		return os.Remove(path)
+	}))
+	run(t, dir, "go", "mod", "tidy")
+	adoptiontest.Product(t, dir, "github.com/alicebob/miniredis/")
+	run(t, dir, "go", "mod", "verify")
+	noTestsBin := filepath.Join(binDir, "notes-without-tests")
+	run(t, dir, "go", "build", "-mod=readonly", "-o", noTestsBin, "./services/notes/cmd/notes")
+	adoptiontest.Binary(t, noTestsBin).Reject(t, "github.com/alicebob/miniredis/")
 }

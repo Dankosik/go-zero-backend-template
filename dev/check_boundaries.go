@@ -87,6 +87,11 @@ func check(target []string) error {
 			}
 		}
 		if pkg.ForTest == "" {
+			for _, dep := range pkg.Deps {
+				if strings.HasPrefix(dep, "github.com/alicebob/miniredis/") {
+					return fmt.Errorf("%s links %s", name, dep)
+				}
+			}
 			for _, path := range pkg.Deps {
 				if path == module+"internal/platform/recovery" {
 					for _, dep := range pkg.Deps {
