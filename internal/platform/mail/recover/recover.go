@@ -907,31 +907,22 @@ func loadJobs(ctx context.Context, tx pgx.Tx, deliveryID string, recordedJobID *
 }
 
 func loadDecisions(ctx context.Context, tx pgx.Tx, deliveryID string) (priorSummary, error) {
-	rows, err := tx.Query(ctx, `SELECT decision_id::text, action, actor, reason, dependent_outcome,
+	rows, err := tx.Query(ctx, `SELECT decision_id::text AS decision_id, action, actor, reason, dependent_outcome,
 		evidence_ref, risk_acknowledged, prior_status, prior_job_state, prior_attempt_count,
-		prior_job_attempt, COALESCE(provider_name, ''), COALESCE(provider_message_id, ''),
-		verification_mode, COALESCE(replacement_delivery_id::text, ''), decided_at
+		prior_job_attempt, COALESCE(provider_name, '') AS provider_name, COALESCE(provider_message_id, '') AS provider_message_id,
+		verification_mode, COALESCE(replacement_delivery_id::text, '') AS replacement_delivery_id, decided_at
 		FROM app.mail_delivery_recovery
 		WHERE delivery_id = $1
 		ORDER BY decided_at ASC, decision_id ASC`, deliveryID)
 	if err != nil {
 		return priorSummary{}, err
 	}
-	records, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (DecisionRecord, error) {
-		var r DecisionRecord
-		err := row.Scan(
-			&r.DecisionID, &r.Action, &r.Actor, &r.Reason, &r.DependentOutcome,
-			&r.EvidenceRef, &r.RiskAcknowledged, &r.PriorStatus, &r.PriorJobState, &r.PriorAttemptCount,
-			&r.PriorJobAttempt, &r.ProviderName, &r.ProviderMessageID, &r.VerificationMode,
-			&r.ReplacementDeliveryID, &r.DecidedAt,
-		)
-		return r, err
-	})
+	var s priorSummary
+	s.records, err = pgx.AppendRows(s.records, rows, pgx.RowToStructByName[DecisionRecord])
 	if err != nil {
 		return priorSummary{}, err
 	}
-	s := priorSummary{records: records}
-	for _, r := range records {
+	for _, r := range s.records {
 		switch r.Action {
 		case ActionRetry, ActionRetryIdempotent:
 			s.operatorRetries++
@@ -969,23 +960,20 @@ type recordedDecision struct {
 }
 
 func loadDecisionByID(ctx context.Context, tx pgx.Tx, decisionID string) (recordedDecision, bool, error) {
-	var r recordedDecision
-	err := tx.QueryRow(ctx, `SELECT r.delivery_id::text, r.action, r.actor, r.reason, r.dependent_outcome,
+	rows, err := tx.Query(ctx, `SELECT r.delivery_id::text AS delivery_id, r.action, r.actor, r.reason, r.dependent_outcome,
 		r.evidence_ref, r.risk_acknowledged, r.prior_status, r.prior_job_state,
 		r.prior_attempt_count, r.prior_job_attempt,
-		COALESCE(r.provider_name, ''), COALESCE(r.provider_message_id, ''),
-		r.verification_mode, COALESCE(r.replacement_delivery_id::text, ''),
-		orig.template_version, repl.template_version, repl.send_by
+		COALESCE(r.provider_name, '') AS provider_name, COALESCE(r.provider_message_id, '') AS provider_message_id,
+		r.verification_mode, COALESCE(r.replacement_delivery_id::text, '') AS replacement_delivery_id,
+		orig.template_version AS orig_template_ver, repl.template_version AS repl_template_ver, repl.send_by AS repl_send_by
 		FROM app.mail_delivery_recovery r
 		JOIN app.mail_deliveries orig ON orig.delivery_id = r.delivery_id
 		LEFT JOIN app.mail_deliveries repl ON repl.delivery_id = r.replacement_delivery_id
-		WHERE r.decision_id = $1`, decisionID).Scan(
-		&r.DeliveryID, &r.Action, &r.Actor, &r.Reason, &r.DependentOutcome,
-		&r.EvidenceRef, &r.RiskAcknowledged, &r.PriorStatus, &r.PriorJobState,
-		&r.PriorAttemptCount, &r.PriorJobAttempt,
-		&r.ProviderName, &r.ProviderMessageID, &r.VerificationMode,
-		&r.ReplacementDeliveryID, &r.OrigTemplateVer, &r.ReplTemplateVer, &r.ReplSendBy,
-	)
+		WHERE r.decision_id = $1`, decisionID)
+	if err != nil {
+		return recordedDecision{}, false, err
+	}
+	r, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[recordedDecision])
 	if errors.Is(err, pgx.ErrNoRows) {
 		return recordedDecision{}, false, nil
 	}

@@ -1979,6 +1979,96 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			assertFacts(t, resID, 1, 0)
 		})
 	})
+
+	t.Run("decisionHistoryOrderDistinctFieldsReplayAndConflict", func(t *testing.T) {
+		liveClient, err := httpprovider.New(sim.Config())
+		check(t, err)
+		recHandler := payrecover.Handler{Provider: liveClient, OnSettledTx: payworker.RecordFactTx}
+
+		resID, orderID := uuid.NewString(), uuid.NewString()
+		acc, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
+			ReservationID: resID, OrderID: orderID, AmountMinor: 1900, Currency: "USD", PaymentToken: "tok_synth_ok",
+		})
+		check(t, err)
+
+		emptyRep, err := payrecover.Inspect(ctx, workerPool, acc.PaymentID, recHandler)
+		check(t, err)
+		if emptyRep.Decisions != nil || emptyRep.OperatorRequeues != 0 {
+			t.Fatalf("expected empty decision history, got %+v", emptyRep)
+		}
+
+		_, err = payAdmin.Exec(ctx, `UPDATE app.payments SET status='retryable' WHERE payment_id=$1`, acc.PaymentID)
+		check(t, err)
+		_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET state='discarded', attempt=2, finalized_at=now() WHERE args @> jsonb_build_object('payment_id', $1::text)`, acc.PaymentID)
+		check(t, err)
+
+		firstApp := payrecover.Approval{
+			ID: uuid.NewString(), PaymentID: acc.PaymentID, Action: payrecover.ActionRetryPreDispatch,
+			Actor: "ops-first", Reason: "restore gateway credentials",
+			ExpectedStatus: "retryable", ExpectedDispatchCount: 0, ExpectedInquiryCount: 0,
+			ExpectedJobState: "discarded", ExpectedJobAttempt: 2, Budget: 1,
+		}
+		firstRep, err := payrecover.Run(ctx, workerPool, firstApp, recHandler)
+		check(t, err)
+		if firstRep.OperatorRequeues != 1 || len(firstRep.Decisions) != 1 ||
+			firstRep.Decisions[0].DecisionID != firstApp.ID ||
+			firstRep.Decisions[0].Actor != firstApp.Actor ||
+			firstRep.Decisions[0].Reason != firstApp.Reason {
+			t.Fatalf("unexpected first payment decision report: %+v", firstRep)
+		}
+		firstReplay, err := payrecover.Run(ctx, workerPool, firstApp, recHandler)
+		check(t, err)
+		if !firstReplay.AlreadyApplied || firstReplay.OperatorRequeues != 1 || len(firstReplay.Decisions) != 1 {
+			t.Fatalf("unexpected first payment replay report: %+v", firstReplay)
+		}
+		swappedFirst := firstApp
+		swappedFirst.Actor, swappedFirst.Reason = firstApp.Reason, firstApp.Actor
+		if _, err := payrecover.Run(ctx, workerPool, swappedFirst, recHandler); !errors.Is(err, payrecover.ErrConflict) {
+			t.Fatalf("swapped actor/reason on first payment replay returned %v, want ErrConflict", err)
+		}
+
+		_, err = payAdmin.Exec(ctx, `UPDATE app.payments SET status='retryable', pay_by = now() - interval '1 minute' WHERE payment_id=$1`, acc.PaymentID)
+		check(t, err)
+		_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET state='discarded', attempt=3, finalized_at=now() WHERE args @> jsonb_build_object('payment_id', $1::text)`, acc.PaymentID)
+		check(t, err)
+
+		secondApp := payrecover.Approval{
+			ID: uuid.NewString(), PaymentID: acc.PaymentID, Action: payrecover.ActionConfirmDeclined,
+			Actor: "ops-second", Reason: "expired before dispatch",
+			EvidenceRef: "inc-history-2", ExpectedStatus: "retryable",
+			ExpectedDispatchCount: 0, ExpectedInquiryCount: 0,
+			ExpectedJobState: "discarded", ExpectedJobAttempt: 3,
+			DeclineCode: "expired_before_dispatch",
+		}
+		secondRep, err := payrecover.Run(ctx, workerPool, secondApp, recHandler)
+		check(t, err)
+		if secondRep.Status != "declined" || secondRep.OperatorRequeues != 1 || len(secondRep.Decisions) != 2 {
+			t.Fatalf("unexpected second payment decision report: %+v", secondRep)
+		}
+
+		inspected, err := payrecover.Inspect(ctx, workerPool, acc.PaymentID, recHandler)
+		check(t, err)
+		if len(inspected.Decisions) != 2 || inspected.OperatorRequeues != 1 {
+			t.Fatalf("unexpected multi-decision payment inspect report: %+v", inspected)
+		}
+		if inspected.Decisions[0].DecisionID != firstApp.ID || inspected.Decisions[0].Actor != "ops-first" || inspected.Decisions[0].Reason != "restore gateway credentials" ||
+			inspected.Decisions[1].DecisionID != secondApp.ID || inspected.Decisions[1].Actor != "ops-second" || inspected.Decisions[1].Reason != "expired before dispatch" ||
+			inspected.Decisions[1].EvidenceRef != "inc-history-2" || inspected.Decisions[1].DeclineCode != "expired_before_dispatch" ||
+			inspected.Decisions[1].DecidedAt.Before(inspected.Decisions[0].DecidedAt) {
+			t.Fatalf("payment decision history fields or order mismatch: %+v", inspected.Decisions)
+		}
+
+		secondReplay, err := payrecover.Run(ctx, workerPool, secondApp, recHandler)
+		check(t, err)
+		if !secondReplay.AlreadyApplied || secondReplay.OperatorRequeues != 1 || len(secondReplay.Decisions) != 2 {
+			t.Fatalf("unexpected second payment replay report: %+v", secondReplay)
+		}
+		swappedSecond := secondApp
+		swappedSecond.Actor, swappedSecond.Reason = secondApp.Reason, secondApp.Actor
+		if _, err := payrecover.Run(ctx, workerPool, swappedSecond, recHandler); !errors.Is(err, payrecover.ErrConflict) {
+			t.Fatalf("swapped actor/reason on second payment replay returned %v, want ErrConflict", err)
+		}
+	})
 }
 
 func TestPaymentSchemaUpgradeAndVariantABoundary(t *testing.T) {

@@ -828,10 +828,10 @@ func loadJobs(ctx context.Context, tx pgx.Tx, paymentID string, recordedJobID *i
 }
 
 func loadDecisions(ctx context.Context, tx pgx.Tx, paymentID string) (priorSummary, error) {
-	rows, err := tx.Query(ctx, `SELECT decision_id::text, action, actor, reason, dependent_outcome,
+	rows, err := tx.Query(ctx, `SELECT decision_id::text AS decision_id, action, actor, reason, dependent_outcome,
 		evidence_ref, risk_acknowledged, prior_status, prior_job_state,
 		prior_dispatch_count, prior_inquiry_count, prior_job_attempt,
-		COALESCE(provider_name, ''), COALESCE(provider_charge_id, ''), COALESCE(decline_code, ''),
+		COALESCE(provider_name, '') AS provider_name, COALESCE(provider_charge_id, '') AS provider_charge_id, COALESCE(decline_code, '') AS decline_code,
 		verification_mode, decided_at
 		FROM app.payment_recovery
 		WHERE payment_id = $1
@@ -839,22 +839,12 @@ func loadDecisions(ctx context.Context, tx pgx.Tx, paymentID string) (priorSumma
 	if err != nil {
 		return priorSummary{}, err
 	}
-	records, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (DecisionRecord, error) {
-		var r DecisionRecord
-		err := row.Scan(
-			&r.DecisionID, &r.Action, &r.Actor, &r.Reason, &r.DependentOutcome,
-			&r.EvidenceRef, &r.RiskAcknowledged, &r.PriorStatus, &r.PriorJobState,
-			&r.PriorDispatchCount, &r.PriorInquiryCount, &r.PriorJobAttempt,
-			&r.ProviderName, &r.ProviderChargeID, &r.DeclineCode,
-			&r.VerificationMode, &r.DecidedAt,
-		)
-		return r, err
-	})
+	var s priorSummary
+	s.records, err = pgx.AppendRows(s.records, rows, pgx.RowToStructByName[DecisionRecord])
 	if err != nil {
 		return priorSummary{}, err
 	}
-	s := priorSummary{records: records}
-	for _, r := range records {
+	for _, r := range s.records {
 		if r.Action == ActionRequeueInquiry || r.Action == ActionRetryPreDispatch {
 			s.operatorRequeues++
 		}
@@ -882,19 +872,17 @@ type recordedDecision struct {
 }
 
 func loadDecisionByID(ctx context.Context, tx pgx.Tx, decisionID string) (recordedDecision, bool, error) {
-	var r recordedDecision
-	err := tx.QueryRow(ctx, `SELECT payment_id::text, action, actor, reason, dependent_outcome,
+	rows, err := tx.Query(ctx, `SELECT payment_id::text AS payment_id, action, actor, reason, dependent_outcome,
 		evidence_ref, risk_acknowledged, prior_status, prior_job_state,
 		prior_dispatch_count, prior_inquiry_count, prior_job_attempt,
-		COALESCE(provider_name, ''), COALESCE(provider_charge_id, ''), COALESCE(decline_code, ''),
+		COALESCE(provider_name, '') AS provider_name, COALESCE(provider_charge_id, '') AS provider_charge_id, COALESCE(decline_code, '') AS decline_code,
 		verification_mode
 		FROM app.payment_recovery
-		WHERE decision_id = $1`, decisionID).Scan(
-		&r.PaymentID, &r.Action, &r.Actor, &r.Reason, &r.DependentOutcome,
-		&r.EvidenceRef, &r.RiskAcknowledged, &r.PriorStatus, &r.PriorJobState,
-		&r.PriorDispatchCount, &r.PriorInquiryCount, &r.PriorJobAttempt,
-		&r.ProviderName, &r.ProviderChargeID, &r.DeclineCode, &r.VerificationMode,
-	)
+		WHERE decision_id = $1`, decisionID)
+	if err != nil {
+		return recordedDecision{}, false, err
+	}
+	r, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[recordedDecision])
 	if errors.Is(err, pgx.ErrNoRows) {
 		return recordedDecision{}, false, nil
 	}
