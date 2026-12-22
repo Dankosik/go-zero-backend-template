@@ -105,29 +105,12 @@ type Outcome struct {
 type OnSettledTx func(ctx context.Context, tx pgx.Tx, outcome Outcome) error
 
 func RecordFactTx(ctx context.Context, tx pgx.Tx, o Outcome) error {
-	var orderID, provName, provChargeID, declineCode *string
-	if o.OrderID != "" {
-		v := o.OrderID
-		orderID = &v
-	}
-	if o.ProviderName != "" {
-		v := o.ProviderName
-		provName = &v
-	}
-	if o.ProviderChargeID != "" {
-		v := o.ProviderChargeID
-		provChargeID = &v
-	}
-	if o.DeclineCode != "" {
-		v := o.DeclineCode
-		declineCode = &v
-	}
+	o.DecidedAt = o.DecidedAt.UTC()
 	_, err := tx.Exec(ctx, `INSERT INTO app.payment_facts
 		(event_id, tenant_id, payment_id, reservation_id, order_id, outcome, provider_name, provider_charge_id, decline_code, evidence_source, decided_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-		ON CONFLICT (payment_id) DO NOTHING`,
-		o.EventID, o.TenantID, o.PaymentID, o.ReservationID, orderID, string(o.Status),
-		provName, provChargeID, declineCode, o.EvidenceSource, o.DecidedAt.UTC())
+		VALUES (@EventID, @TenantID, @PaymentID, @ReservationID, NULLIF(@OrderID::text, '')::uuid,
+			@Status, NULLIF(@ProviderName::text, ''), NULLIF(@ProviderChargeID::text, ''), NULLIF(@DeclineCode::text, ''), @EvidenceSource, @DecidedAt)
+		ON CONFLICT (payment_id) DO NOTHING`, pgx.StrictStructArgs(o))
 	return err
 }
 
