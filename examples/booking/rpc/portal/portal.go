@@ -1,4 +1,4 @@
-package bookingrpc
+package portal
 
 import (
 	"context"
@@ -15,6 +15,7 @@ import (
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 
+	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -24,7 +25,7 @@ import (
 
 const maxPortalBytes = 4096
 
-type PortalConfig struct {
+type Config struct {
 	Server     local.Server
 	TLS        web.TLS
 	Profile    identity.Profile
@@ -33,7 +34,7 @@ type PortalConfig struct {
 	Ready      func(context.Context) bool
 }
 
-func MountPortal(ctx context.Context, cfg PortalConfig, trust *identity.Trust, exchanger *delegation.Exchanger, client bookingv1.BookingServiceClient) (*web.Server, error) {
+func Mount(ctx context.Context, cfg Config, trust *identity.Trust, exchanger *delegation.Exchanger, client bookingv1.BookingServiceClient) (*web.Server, error) {
 	if exchanger == nil || client == nil || cfg.TargetName == "" || !exchanger.HasTarget(cfg.TargetName) {
 		return nil, errors.New("booking portal requires an exchanger with the target name and an RPC client")
 	}
@@ -169,4 +170,9 @@ func getPortalHandler(target string, now func() time.Time, exchanger *delegation
 		web.ObserveAccess(w, "user", "allowed")
 		web.JSON(w, http.StatusOK, types.Reservation{ID: reply.GetId(), Room: reply.GetRoom()}, "")
 	}
+}
+
+func validUUID(raw string) bool {
+	id, err := uuid.Parse(raw)
+	return err == nil && id != uuid.Nil && id.String() == raw
 }

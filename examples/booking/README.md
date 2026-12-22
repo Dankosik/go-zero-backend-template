@@ -5,11 +5,14 @@ PostgreSQL enforces one UUID per exact issuer and subject. After an insert or a
 conflict, the next statement reads the committed UUID. A later request or a
 Bearer token for an unknown customer cannot register anyone.
 
-[booking.NewAPI](booking.go) mounts the [routes](booking.api) on a go-zero
-server that requires a Bearer token for `booking-api` from client `booking-web`
-with scope `booking.read`. [site.New](site/server.go) mounts the same routes on
-a separate server with browser sessions. Keep the client secret and session
-keys on that server.
+[booking.NewProtectedAPI](booking.go) mounts the [routes](booking.api) on a
+TLS 1.3 go-zero server (`web.NewProtectedWithMiddleware`) that requires a Bearer
+token for `booking-api` from client `booking-web` with scope `booking.read`,
+including on `404` and `405` responses. [cmd/api](cmd/api/main.go) runs this
+server from [booking.yaml](cmd/api/booking.yaml) via [internal/app](internal/app/server.go).
+[booking.NewAPI](booking.go) provides a loopback-only HTTP server for local
+checks alongside [site.New](site/server.go), which mounts the same routes with
+browser sessions. Keep the client secret and session keys on the browser server.
 
 ## Reserve a room
 
@@ -47,62 +50,77 @@ reservations. When HTTP entry and reservation ownership live in separate
 services, see [Booking RPC](rpc/README.md).
 
 For confirmation emails, pass the same [delivery settings](internal/svc/servicecontext.go)
-to `NewAPIWithDelivery` and `bookingrpc.NewServerWithDelivery` when both serve
-the same database. [Reserve](internal/svc/reserve.go) queues mail only for a new
-booking, in its transaction. A retry through either transport recovers the
-original reservation. See the [mail worker](jobs/README.md) and the
+to `NewProtectedAPIWithDelivery`, `NewAPIWithDelivery` and
+`bookingrpc.NewServerWithDelivery` when both serve the same database.
+[Reserve](internal/svc/reserve.go) queues mail only for a new booking, in its
+transaction. A retry through either transport recovers the original reservation.
+See the [mail extension](jobs/README.md) and the
 [cross-transport check](integration/mail_test.go).
 
 ## Copy the example
 
-Start at the repository root with the Go toolchain from `go.mod` and goctl 1.11.0 on PATH. This copies
-the Bearer API, the browser site and the database-free tests into a new module.
-The product supplies the command, pool, issuer trust and listener settings.
-For a Bearer-only product omit `site`, `identity/browser` and the session SQL.
-Supply an enrollment process for new customers in that case.
+Start at the repository root with the Go toolchain from `go.mod` and goctl 1.11.0 on PATH.
+This copies the Bearer API commands, migrations, verification SQL, platform packages
+and their unit tests into a new module. To also include browser sign-in, copy
+`examples/booking/site` and `internal/platform/identity/browser`; for a Bearer-only
+product omit them and supply an enrollment process for new customers.
 
 ```sh
+set -e
 export GOENV=off GOWORK=off GOTOOLCHAIN=local
 product=$(mktemp -d)
 platform=internal/platform
 app=services/booking
 src=examples/booking
-mkdir -p "$product/$app/internal/handler" "$product/$app/internal/types"
+mkdir -p "$product/$app/internal/handler" "$product/$app/internal/types" "$product/$platform/identity" "$product/deploy"
 cp LICENSE go.mod go.sum "$product/"
-cp -R "$src"/*.go "$src/booking.api" "$src/site" "$src/migrations" "$product/$app/"
-cp -R "$src/internal/svc" "$product/$app/internal/"
+cp deploy/postgres.sql "$product/deploy/"
+cp "$src"/*.go "$src/booking.api" "$src/verify.sql" "$product/$app/"
+cp -R "$src/cmd" "$src/migrations" "$product/$app/"
+cp -R "$src/internal/app" "$src/internal/svc" "$product/$app/internal/"
 cp "$src/internal/handler/counthandler.go" "$src/internal/handler/reservations.go" "$product/$app/internal/handler/"
-for package in endpoint idempotency runtime runtime/correlation postgres web identity/bearer identity/browser
-do
-  mkdir -p "$product/$platform/$package"
-  find "$platform/$package" -maxdepth 1 -name '*.go' ! -name '*_test.go' -exec cp {} "$product/$platform/$package/" \;
+for package in endpoint idempotency runtime postgres telemetry web; do
+  cp -R "$platform/$package" "$product/$platform/"
 done
-cp "$platform/identity/browser/"*.sql "$product/$platform/identity/browser/"
+cp -R "$platform/identity/bearer" "$product/$platform/identity/"
 cd "$product"
 go mod edit -module=example.org/booking
 find services internal -name '*.go' -exec perl -pi -e \
   's!example\.com/backend/examples/booking!example.org/booking/services/booking!g; s!example\.com/backend/!example.org/booking/!g' {} +
 stage=$(mktemp -d)
-cp go.mod "$app/booking.api" "$stage/"
+stage=$(cd "$stage" && pwd -P)
+mkdir -p "$stage/$app"
+cp "$app/booking.api" "$stage/$app/"
+awk '/^(module|go) /' go.mod > "$stage/go.mod"
 (
   cd "$stage"
-  mkdir -p "$app"
   go work init .
-  HOME="$PWD" TMPDIR="$PWD" GOWORK="$PWD/go.work" goctl api go --api booking.api --dir "$app"
+  HOME="$stage" TMPDIR="$stage" GOWORK="$stage/go.work" goctl api go --api "$app/booking.api" --dir "$app"
 )
 cp "$stage/$app/internal/handler/routes.go" "$app/internal/handler/"
 cp "$stage/$app/internal/types/types.go" "$app/internal/types/"
+rm -rf "$stage"
 go mod tidy
+go mod verify
 go build -mod=readonly ./...
 go vet -mod=readonly ./...
 go test -mod=readonly -race -count=1 ./...
-go list -deps ./services/booking
+bin=$(mktemp -d)
+go build -mod=readonly -o "$bin/api" "./$app/cmd/api"
+go build -mod=readonly -o "$bin/migrate" "./$app/cmd/migrate"
+go list -deps "./$app/cmd/api"
+go version -m "$bin/api" "$bin/migrate"
+(cd "$app" && "$bin/migrate" --plan)
 ```
 
-Check that the API dependency list excludes `identity/browser`, `oauth2` and
-the template's test fixtures. Keep the resulting module files. Regenerate
-from `booking.api` in a temporary workspace with goctl when changing the
-contract. Copy back only `internal/handler/routes.go` and `internal/types/types.go`.
+Check that `$bin/api` excludes `identity/browser`, `oauth2`, `river`, `nats`,
+`goose` and the template's test fixtures, and that only `$bin/migrate` includes
+`goose`. Keep the resulting module files and copied platform unit tests so later
+platform fixes can be verified directly in the product. Regenerate from
+`booking.api` in a temporary workspace with goctl when changing the contract,
+copying back only `internal/handler/routes.go` and `internal/types/types.go`.
+To add confirmation emails on River without NATS, continue with the
+[mail extension guide](jobs/README.md#copy-and-run).
 
 ## Verify in the template
 
@@ -114,6 +132,7 @@ Keep [integration](integration/) and the test fixtures outside product code.
 just generate http
 go test -count=1 -race ./examples/booking/...
 go test -count=1 -race -tags=integration ./examples/booking/integration
+go test -count=1 -race -tags=integration -run '^TestBookingAdoption$' ./tests/adoption
 ```
 
 Check that `TestBooking` passed. It holds a table lock until both callbacks
@@ -129,18 +148,30 @@ Check the room list constraints and office and customer isolation in [TestBookin
 withdraws read access while preserving the owner's access. `Replay`
 revokes R1 while leaving R2 available, then restores R1 and renews the
 token. The same key still recovers one reservation with INSERT revoked.
-The tests inspect committed rows from a separate pool. `TestBookingContention` uses an application pool with a Repeatable Read default and verifies that the write selects Read Committed. It waits for real lock contention before commit, revocation and cancellation. `TestBookingReadiness` verifies loss and recovery of the required grants.
+The tests inspect committed rows from a separate pool. `TestBookingContention` uses an application pool with a Repeatable Read default and verifies that the write selects Read Committed. It waits for real lock contention before commit, revocation and cancellation. `TestBookingReadiness` verifies loss and recovery of the required grants. `TestBookingBaseMigration` verifies applying [00001_booking.sql](migrations/00001_booking.sql) and [00002_grants.sql](migrations/00002_grants.sql) against [verify.sql](verify.sql) before adding jobs. `TestBookingProtectedAPI` verifies startup grant checks on the TLS server and `401` Bearer challenges on unauthenticated `404`/`405` requests. [TestBookingAdoption](../../tests/adoption/booking_delivery_test.go) builds and runs the copied base and mail binaries in an independent module.
 
 ## Provision the database
 
-Apply the [booking migration](migrations/00001_booking.sql) through the
-product's migration process. For browser sign-in include the platform's
+Provision a PostgreSQL database with [deploy/postgres.sql](../../deploy/postgres.sql)
+(`-v owner=booking -v roles=app` for base Booking, or `-v roles=app,worker`
+when enabling mail), SCRAM-SHA-256 passwords and verified TLS
+(`sslmode=verify-full`, no ambient `PG*` environment variables, as required by
+[postgres.NewPool](../../internal/platform/postgres/pool.go)).
+For base Booking (`-v roles=app`), run [cmd/migrate](cmd/migrate/main.go) from
+the booking directory to apply [00001_booking.sql](migrations/00001_booking.sql)
+and [00002_grants.sql](migrations/00002_grants.sql) and verify
+[verify.sql](verify.sql). When enabling mail (`-v roles=app,worker`), run
+[jobs/cmd/migrate](jobs/cmd/migrate/main.go) instead so River,
+[00003_river.sql](jobs/migrations/00003_river.sql) and both `verify.sql` files
+are checked together.
+After verification succeeds, assign SCRAM-SHA-256 passwords and run
+`GRANT CONNECT ON DATABASE booking TO booking_app` (and `booking_worker` when
+enabling mail) before starting runtime processes; see
+[PostgreSQL provisioning](../../internal/platform/postgres/README.md#select-and-add-a-worker).
+For browser sign-in include the platform's
 [session](../../internal/platform/identity/browser/schema.sql) and
-[attempt](../../internal/platform/identity/browser/attempts.sql) tables.
-Set the application's search path to its private schema. Both roles need SELECT on customers,
-office_staff and reservations. Grant the browser role access to session
-and attempt storage and INSERT on customers. Grant the API role INSERT on
-reservations and UPDATE only on the generated `office_staff.lock_anchor`
-column for row locking. Only the office owner changes room permissions.
+[attempt](../../internal/platform/identity/browser/attempts.sql) tables and grant
+the browser role access to session and attempt storage plus INSERT on customers.
+Only the office owner changes room permissions.
 Use your own registered origin, client, audience, scopes and key material.
 Drain the servers before closing trust and the pool.

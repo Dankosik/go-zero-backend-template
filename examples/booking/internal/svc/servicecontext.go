@@ -3,9 +3,13 @@ package svc
 import (
 	"context"
 	"errors"
+	"fmt"
+
+	"example.com/backend/internal/platform/postgres"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -23,15 +27,28 @@ func (d *Delivery) Validate() error {
 
 func CheckReservationAccess(ctx context.Context, pool *pgxpool.Pool, accessSQL string) error {
 	if _, err := pool.Exec(ctx, ReservationProjection+" FOR UPDATE OF m"); err != nil {
-		return err
+		return targetAccessError(err)
 	}
 	if accessSQL != "" {
 		var ok bool
-		if err := pool.QueryRow(ctx, accessSQL).Scan(&ok); err != nil || !ok {
-			return errors.New("booking delivery access check failed")
+		if err := pool.QueryRow(ctx, accessSQL).Scan(&ok); err != nil {
+			return targetAccessError(err)
+		}
+		if !ok {
+			return postgres.ErrTarget
 		}
 	}
 	return nil
+}
+
+func targetAccessError(err error) error {
+	if pg, ok := errors.AsType[*pgconn.PgError](err); ok {
+		switch pg.Code {
+		case "42501", "42703", "42704", "42883", "42P01":
+			return fmt.Errorf("%w: %w", postgres.ErrTarget, err)
+		}
+	}
+	return err
 }
 
 type ServiceContext struct {

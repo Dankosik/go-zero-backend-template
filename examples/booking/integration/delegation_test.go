@@ -23,6 +23,7 @@ import (
 
 	bookingrpc "example.com/backend/examples/booking/rpc"
 	"example.com/backend/examples/booking/rpc/gen/bookingv1"
+	bookingportal "example.com/backend/examples/booking/rpc/portal"
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
@@ -180,7 +181,7 @@ func serveBookingPortalChild(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	server, err := bookingrpc.MountPortal(ctx, bookingrpc.PortalConfig{
+	server, err := bookingportal.Mount(ctx, bookingportal.Config{
 		Server:     srvCfg,
 		TLS:        web.TLS{CertFile: filepath.Join(dir, "server.pem"), KeyFile: filepath.Join(dir, "server.key")},
 		Profile:    identity.Profile{ClientID: "booking-web", Audience: "booking-portal"},

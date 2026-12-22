@@ -1,8 +1,4 @@
 -- +goose Up
-GRANT SELECT ON app.customers, app.office_staff, app.reservations TO booking_app;
-GRANT UPDATE (lock_anchor) ON app.office_staff TO booking_app;
-GRANT INSERT ON app.reservations TO booking_app;
-
 GRANT USAGE ON SEQUENCE app.river_job_id_seq TO booking_app, booking_worker;
 GRANT EXECUTE ON FUNCTION app.river_job_state_in_bitmask(bit, app.river_job_state) TO booking_app, booking_worker;
 GRANT SELECT, INSERT (id, args, created_at, kind, max_attempts, metadata, priority, queue, scheduled_at, state, tags, unique_key, unique_states), UPDATE (kind)

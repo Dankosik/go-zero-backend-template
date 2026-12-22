@@ -5,6 +5,7 @@ package booking_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -27,6 +28,7 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/pgtest"
@@ -39,6 +41,171 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+func TestBookingBaseMigration(t *testing.T) {
+	cluster := pgtest.Start(t)
+	cluster.Prepare(t, "booking", "app")
+	applied, err := migrate.Run(t.Context(), migrate.Options{
+		Owner: "booking", Roles: []string{"app"},
+		Dir: "../migrations", VerifyFile: "../verify.sql",
+		Config: cluster.Config("booking_migrator"),
+	})
+	check(t, err)
+	if applied != 2 {
+		t.Fatalf("applied %d base booking migrations, want 2", applied)
+	}
+	applied, err = migrate.Run(t.Context(), migrate.Options{
+		Owner: "booking", Roles: []string{"app"},
+		Dir: "../migrations", VerifyFile: "../verify.sql",
+		Config: cluster.Config("booking_migrator"),
+	})
+	check(t, err)
+	if applied != 0 {
+		t.Fatalf("re-applied %d base booking migrations, want 0", applied)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, cluster.AdminDSN("booking"))
+	check(t, err)
+	defer admin.Close(context.Background())
+	basePool, err := postgres.NewPool(ctx, "booking", cluster.Config("booking_app"))
+	check(t, err)
+	defer basePool.Close()
+
+	_, trust := issuer(t)
+	dir := t.TempDir()
+	check(t, mtls.Write(dir))
+	enqueue, err := producer.New()
+	check(t, err)
+	if _, err := booking.NewProtectedAPIWithDelivery(ctx, local.Server{
+		ListenOn: "127.0.0.1:8444", TimeoutMillis: 2000, ShutdownWaitMillis: 5000, MaxBytes: 4096, MaxConcurrent: 8,
+	}, web.TLS{
+		CertFile: filepath.Join(dir, "server.pem"),
+		KeyFile:  filepath.Join(dir, "server.key"),
+	}, identity.Profile{ClientID: "booking-web", Audience: "booking-api"}, "booking.read", trust, basePool,
+		&booking.Delivery{AccessSQL: producer.AccessSQL, Enqueue: enqueue}); !errors.Is(err, postgres.ErrTarget) {
+		t.Fatalf("jobs delivery on base-only schema = %v, want postgres.ErrTarget", err)
+	}
+
+	_, err = admin.Exec(ctx, `CREATE ROLE booking_worker LOGIN;
+		GRANT USAGE ON SCHEMA app TO booking_worker;
+		ALTER ROLE booking_worker IN DATABASE booking SET search_path = app, pg_temp;`)
+	check(t, err)
+	applied, err = migrate.Run(t.Context(), migrate.Options{
+		Owner: "booking", Roles: []string{"app", "worker"}, River: jobsmigrate.River{},
+		Dir: "../migrations", VerifyFile: "../verify.sql", Extension: "../jobs",
+		Config: cluster.Config("booking_migrator"),
+	})
+	check(t, err)
+	if applied != 1 {
+		t.Fatalf("applied %d incremental booking jobs migrations, want 1", applied)
+	}
+	applied, err = migrate.Run(t.Context(), migrate.Options{
+		Owner: "booking", Roles: []string{"app", "worker"}, River: jobsmigrate.River{},
+		Dir: "../migrations", VerifyFile: "../verify.sql", Extension: "../jobs",
+		Config: cluster.Config("booking_migrator"),
+	})
+	check(t, err)
+	if applied != 0 {
+		t.Fatalf("re-applied %d booking jobs migrations, want 0", applied)
+	}
+}
+
+func TestBookingProtectedAPI(t *testing.T) {
+	cluster := pgtest.Start(t)
+	cluster.Prepare(t, "booking", "app,worker")
+	applied, err := migrate.Run(t.Context(), migrate.Options{
+		Owner: "booking", Roles: []string{"app", "worker"}, River: jobsmigrate.River{},
+		Dir: "../migrations", VerifyFile: "../verify.sql", Extension: "../jobs",
+		Config: cluster.Config("booking_migrator"),
+	})
+	check(t, err)
+	if applied != 3 {
+		t.Fatalf("applied %d booking migrations, want 3", applied)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, cluster.AdminDSN("booking"))
+	check(t, err)
+	defer admin.Close(context.Background())
+	appPool, err := postgres.NewPool(ctx, "booking", cluster.Config("booking_app"))
+	check(t, err)
+	defer appPool.Close()
+
+	p, trust := issuer(t)
+	_, err = admin.Exec(ctx, `WITH person AS (
+		INSERT INTO app.customers (issuer, subject) VALUES ($1, 'employee') RETURNING account_id
+	) INSERT INTO app.office_staff (customer_id, office, rooms, manages)
+		SELECT account_id, 'west', ARRAY['R1'], '{}'::text[] FROM person`, p.Issuer)
+	check(t, err)
+
+	dir := t.TempDir()
+	check(t, mtls.Write(dir))
+	srvCfg := local.Server{
+		ListenOn: "127.0.0.1:8444", TimeoutMillis: 2000, ShutdownWaitMillis: 5000, MaxBytes: 4096, MaxConcurrent: 8,
+	}
+	tlsCfg := web.TLS{
+		CertFile: filepath.Join(dir, "server.pem"),
+		KeyFile:  filepath.Join(dir, "server.key"),
+	}
+	profile := identity.Profile{ClientID: "booking-web", Audience: "booking-api"}
+	enqueue, err := producer.New()
+	check(t, err)
+	delivery := &booking.Delivery{AccessSQL: producer.AccessSQL, Enqueue: enqueue}
+
+	_, err = admin.Exec(ctx, "REVOKE INSERT (send_by) ON app.mail_deliveries FROM booking_app")
+	check(t, err)
+	if _, err := booking.NewProtectedAPIWithDelivery(ctx, srvCfg, tlsCfg, profile, "booking.read", trust, appPool, delivery); !errors.Is(err, postgres.ErrTarget) {
+		t.Fatalf("startup without mail grant = %v, want postgres.ErrTarget", err)
+	}
+	_, err = admin.Exec(ctx, "GRANT INSERT (send_by) ON app.mail_deliveries TO booking_app")
+	check(t, err)
+
+	_, err = admin.Exec(ctx, "REVOKE UPDATE (lock_anchor) ON app.office_staff FROM booking_app")
+	check(t, err)
+	if _, err := booking.NewProtectedAPIWithDelivery(ctx, srvCfg, tlsCfg, profile, "booking.read", trust, appPool, delivery); !errors.Is(err, postgres.ErrTarget) {
+		t.Fatalf("startup without lock_anchor grant = %v, want postgres.ErrTarget", err)
+	}
+	_, err = admin.Exec(ctx, "GRANT UPDATE (lock_anchor) ON app.office_staff TO booking_app")
+	check(t, err)
+
+	api, err := booking.NewProtectedAPIWithDelivery(ctx, srvCfg, tlsCfg, profile, "booking.read", trust, appPool, delivery)
+	check(t, err)
+	defer api.Routes.Stop()
+	server, err := rest.NewServerless(api.Routes)
+	check(t, err)
+
+	expect(t, server.Serve, get(t, "/livez", nil), http.StatusOK)
+	expect(t, server.Serve, get(t, "/readyz", nil), http.StatusOK)
+
+	for _, req := range []*http.Request{
+		httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/unknown", nil),
+		httptest.NewRequestWithContext(ctx, http.MethodDelete, reservations, nil),
+	} {
+		w := expect(t, server.Serve, req, http.StatusUnauthorized)
+		if w.Header().Get("WWW-Authenticate") != "Bearer" || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s %s missing Bearer challenge or no-store: %v", req.Method, req.URL.Path, w.Header())
+		}
+	}
+
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, reservations, strings.NewReader(`{"room":"R1"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", `"`+uuid.NewString()+`"`)
+	req.Header.Set("Authorization", "Bearer "+p.SignAccess(t, map[string]any{
+		"sub": "employee", "scope": "booking.read booking.write",
+	}))
+	w := expect(t, server.Serve, req, http.StatusCreated)
+	var out struct{ ID string }
+	check(t, json.Unmarshal(w.Body.Bytes(), &out))
+	var ok bool
+	check(t, admin.QueryRow(ctx, `SELECT (SELECT count(*) FROM app.reservations WHERE reservation_id=$1)=1
+		AND (SELECT count(*) FROM app.mail_deliveries WHERE source_id=$1)=1`, out.ID).Scan(&ok))
+	if !ok {
+		t.Fatal("protected API did not commit reservation and mail obligation together")
+	}
+}
+
 func TestBookingMailDelivery(t *testing.T) {
 	cluster := pgtest.Start(t)
 	cluster.Prepare(t, "booking", "app,worker")
@@ -48,8 +215,8 @@ func TestBookingMailDelivery(t *testing.T) {
 		Config: cluster.Config("booking_migrator"),
 	})
 	check(t, err)
-	if applied != 2 {
-		t.Fatalf("applied %d booking migrations, want 2", applied)
+	if applied != 3 {
+		t.Fatalf("applied %d booking migrations, want 3", applied)
 	}
 
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
@@ -349,8 +516,8 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 		Config: cluster.Config("booking_migrator"),
 	})
 	check(t, err)
-	if applied != 2 {
-		t.Fatalf("applied %d booking migrations, want 2", applied)
+	if applied != 3 {
+		t.Fatalf("applied %d booking migrations, want 3", applied)
 	}
 
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
