@@ -69,21 +69,13 @@ func TestBookingAdoption(t *testing.T) {
 	run(t, dir, "go", "mod", "tidy")
 	adoptiontest.Product(t, dir, "github.com/riverqueue/", "github.com/nats-io/", "golang.org/x/oauth2")
 	run(t, dir, "go", "mod", "verify")
-	baseTests := run(t, dir, "go", "test", "-mod=readonly", "-race", "-count=1", "-v", "./...")
-	if strings.Contains(baseTests, "--- SKIP:") {
-		t.Fatalf("unexpected skipped tests in base booking product:\n%s", baseTests)
-	}
-	for _, required := range []string{
-		"--- PASS: TestCountHandlerFailsClosedAndSkips503OnCancel (",
-		"--- PASS: TestNewProtectedAPIFailsClosedOnInvalidInputs (",
-		"--- PASS: TestConfigValidation (",
-		"--- PASS: TestLoadConfig (",
-		"--- PASS: TestDecodeRejectsUnsupportedRepresentation (",
-	} {
-		if !strings.Contains(baseTests, required) {
-			t.Fatalf("missing expected test pass %q in base booking product", required)
-		}
-	}
+	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./..."},
+		adoptiontest.RequiredTest{Package: "example.org/acme/" + bookingProductApp, Test: "TestCountHandlerFailsClosedAndSkips503OnCancel"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/" + bookingProductApp, Test: "TestNewProtectedAPIFailsClosedOnInvalidInputs"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/" + bookingProductApp + "/internal/app", Test: "TestConfigValidation"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/" + bookingProductApp + "/internal/app", Test: "TestLoadConfig"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/web", Test: "TestDecodeRejectsUnsupportedRepresentation"},
+	)
 
 	baseAPI := filepath.Join(bin, "booking-api-base")
 	baseMigrate := filepath.Join(bin, "booking-migrate-base")
@@ -180,10 +172,9 @@ func TestBookingAdoption(t *testing.T) {
 		t.Fatal("adding Jobs removed the product's module exclusion")
 	}
 
-	jobsTests := run(t, dir, "go", "test", "-mod=readonly", "-race", "-count=1", "-v", "./internal/platform/jobs/...", "./internal/platform/mail/...", "./"+bookingProductApp+"/jobs/...")
-	if strings.Contains(jobsTests, "--- SKIP:") || !strings.Contains(jobsTests, "--- PASS: TestBookingConfirmationTemplateV1 (") {
-		t.Fatalf("unexpected booking jobs unit test output:\n%s", jobsTests)
-	}
+	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./internal/platform/jobs/...", "./internal/platform/mail/...", "./" + bookingProductApp + "/jobs/..."},
+		adoptiontest.RequiredTest{Package: "example.org/acme/" + bookingProductApp + "/jobs/prepare", Test: "TestBookingConfirmationTemplateV1"},
+	)
 
 	jobsAPI := filepath.Join(bin, "booking-api-jobs")
 	jobsMigrate := filepath.Join(bin, "booking-migrate-jobs")

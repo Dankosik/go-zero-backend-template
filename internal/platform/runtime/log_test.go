@@ -66,3 +66,45 @@ func TestSafeLogWriterFiltersUnknownFieldsAndRawErrors(t *testing.T) {
 		t.Fatalf("raw bind error was not redacted: %v", second)
 	}
 }
+
+func TestSafeLogWriterShutdownDurationFilter(t *testing.T) {
+	cases := []struct {
+		value  string
+		retain bool
+	}{
+		{"4s", true},
+		{"5.5s", true},
+		{"1m0s", true},
+		{"100ms", true},
+		{"1µs", true},
+		{"0s", false},
+		{"4.0s", false},
+		{"abc", false},
+		{"4foo", false},
+		{"1.2.3", false},
+		{"-4s", false},
+		{"127.0.0.1", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.value, func(t *testing.T) {
+			var buf bytes.Buffer
+			writer := local.NewSafeLogWriter(logx.NewWriter(&buf))
+			msg := "Still alive after " + tc.value + ", going to force kill the process..."
+			writer.Info(msg)
+
+			var entry struct {
+				Content string `json:"content"`
+			}
+			if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+				t.Fatalf("unmarshal log line %q: %v", buf.String(), err)
+			}
+			want := "redacted_log_message"
+			if tc.retain {
+				want = msg
+			}
+			if entry.Content != want {
+				t.Fatalf("duration %q content = %q, want %q", tc.value, entry.Content, want)
+			}
+		})
+	}
+}

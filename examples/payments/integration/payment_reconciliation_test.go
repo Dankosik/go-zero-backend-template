@@ -1979,6 +1979,235 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			assertFacts(t, resID, 1, 0)
 		})
 	})
+
+	t.Run("decisionHistoryOrderDistinctFieldsReplayAndConflict", func(t *testing.T) {
+		liveClient, err := httpprovider.New(sim.Config())
+		check(t, err)
+		recHandler := payrecover.Handler{Provider: liveClient, OnSettledTx: payworker.RecordFactTx}
+
+		resID, orderID := uuid.NewString(), uuid.NewString()
+		acc, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
+			ReservationID: resID, OrderID: orderID, AmountMinor: 1900, Currency: "USD", PaymentToken: "tok_synth_ok",
+		})
+		check(t, err)
+
+		emptyRep, err := payrecover.Inspect(ctx, workerPool, acc.PaymentID, recHandler)
+		check(t, err)
+		if emptyRep.Decisions != nil || emptyRep.OperatorRequeues != 0 {
+			t.Fatalf("expected empty decision history, got %+v", emptyRep)
+		}
+
+		_, err = payAdmin.Exec(ctx, `UPDATE app.payments SET status='retryable' WHERE payment_id=$1`, acc.PaymentID)
+		check(t, err)
+		_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET state='discarded', attempt=2, finalized_at=now() WHERE args @> jsonb_build_object('payment_id', $1::text)`, acc.PaymentID)
+		check(t, err)
+
+		firstApp := payrecover.Approval{
+			ID: uuid.NewString(), PaymentID: acc.PaymentID, Action: payrecover.ActionRetryPreDispatch,
+			Actor: "ops-first", Reason: "restore gateway credentials",
+			ExpectedStatus: "retryable", ExpectedDispatchCount: 0, ExpectedInquiryCount: 0,
+			ExpectedJobState: "discarded", ExpectedJobAttempt: 2, Budget: 1,
+		}
+		firstRep, err := payrecover.Run(ctx, workerPool, firstApp, recHandler)
+		check(t, err)
+		if firstRep.OperatorRequeues != 1 || len(firstRep.Decisions) != 1 ||
+			firstRep.Decisions[0].DecisionID != firstApp.ID ||
+			firstRep.Decisions[0].Actor != firstApp.Actor ||
+			firstRep.Decisions[0].Reason != firstApp.Reason {
+			t.Fatalf("unexpected first payment decision report: %+v", firstRep)
+		}
+		firstReplay, err := payrecover.Run(ctx, workerPool, firstApp, recHandler)
+		check(t, err)
+		if !firstReplay.AlreadyApplied || firstReplay.OperatorRequeues != 1 || len(firstReplay.Decisions) != 1 {
+			t.Fatalf("unexpected first payment replay report: %+v", firstReplay)
+		}
+		swappedFirst := firstApp
+		swappedFirst.Actor, swappedFirst.Reason = firstApp.Reason, firstApp.Actor
+		if _, err := payrecover.Run(ctx, workerPool, swappedFirst, recHandler); !errors.Is(err, payrecover.ErrConflict) {
+			t.Fatalf("swapped actor/reason on first payment replay returned %v, want ErrConflict", err)
+		}
+
+		_, err = payAdmin.Exec(ctx, `UPDATE app.payments SET status='retryable', pay_by = now() - interval '1 minute' WHERE payment_id=$1`, acc.PaymentID)
+		check(t, err)
+		_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET state='discarded', attempt=3, finalized_at=now() WHERE args @> jsonb_build_object('payment_id', $1::text)`, acc.PaymentID)
+		check(t, err)
+
+		secondApp := payrecover.Approval{
+			ID: uuid.NewString(), PaymentID: acc.PaymentID, Action: payrecover.ActionConfirmDeclined,
+			Actor: "ops-second", Reason: "expired before dispatch",
+			EvidenceRef: "inc-history-2", ExpectedStatus: "retryable",
+			ExpectedDispatchCount: 0, ExpectedInquiryCount: 0,
+			ExpectedJobState: "discarded", ExpectedJobAttempt: 3,
+			DeclineCode: "expired_before_dispatch",
+		}
+		secondRep, err := payrecover.Run(ctx, workerPool, secondApp, recHandler)
+		check(t, err)
+		if secondRep.Status != "declined" || secondRep.OperatorRequeues != 1 || len(secondRep.Decisions) != 2 {
+			t.Fatalf("unexpected second payment decision report: %+v", secondRep)
+		}
+
+		inspected, err := payrecover.Inspect(ctx, workerPool, acc.PaymentID, recHandler)
+		check(t, err)
+		if len(inspected.Decisions) != 2 || inspected.OperatorRequeues != 1 {
+			t.Fatalf("unexpected multi-decision payment inspect report: %+v", inspected)
+		}
+		if inspected.Decisions[0].DecisionID != firstApp.ID || inspected.Decisions[0].Actor != "ops-first" || inspected.Decisions[0].Reason != "restore gateway credentials" ||
+			inspected.Decisions[1].DecisionID != secondApp.ID || inspected.Decisions[1].Actor != "ops-second" || inspected.Decisions[1].Reason != "expired before dispatch" ||
+			inspected.Decisions[1].EvidenceRef != "inc-history-2" || inspected.Decisions[1].DeclineCode != "expired_before_dispatch" ||
+			inspected.Decisions[1].DecidedAt.Before(inspected.Decisions[0].DecidedAt) {
+			t.Fatalf("payment decision history fields or order mismatch: %+v", inspected.Decisions)
+		}
+
+		secondReplay, err := payrecover.Run(ctx, workerPool, secondApp, recHandler)
+		check(t, err)
+		if !secondReplay.AlreadyApplied || secondReplay.OperatorRequeues != 1 || len(secondReplay.Decisions) != 2 {
+			t.Fatalf("unexpected second payment replay report: %+v", secondReplay)
+		}
+		swappedSecond := secondApp
+		swappedSecond.Actor, swappedSecond.Reason = secondApp.Reason, secondApp.Actor
+		if _, err := payrecover.Run(ctx, workerPool, swappedSecond, recHandler); !errors.Is(err, payrecover.ErrConflict) {
+			t.Fatalf("swapped actor/reason on second payment replay returned %v, want ErrConflict", err)
+		}
+	})
+
+	t.Run("recordFactTxNullMatrixUTCAndIdempotentReplay", func(t *testing.T) {
+		plus3 := time.FixedZone("UTC+3", 3*3600)
+		insertPaymentRow := func(tb *testing.T, resID string, orderID *string) string {
+			tb.Helper()
+			payID := uuid.NewString()
+			_, err := payAdmin.Exec(ctx, `INSERT INTO app.payments
+				(payment_id, tenant_id, principal_id, reservation_id, order_id, amount_minor, currency, pay_by, status)
+				VALUES ($1, $2, $3, $4, $5, 1250, 'USD', now() + interval '1 hour', 'pending')`,
+				payID, tenantID, principalID, resID, orderID)
+			check(tb, err)
+			return payID
+		}
+		record := func(tb *testing.T, o payworker.Outcome) {
+			tb.Helper()
+			tx, err := workerPool.Begin(ctx)
+			check(tb, err)
+			defer func() { _ = tx.Rollback(ctx) }()
+			check(tb, payworker.RecordFactTx(ctx, tx, o))
+			check(tb, tx.Commit(ctx))
+		}
+		type factRow struct {
+			eventID          string
+			tenantID         string
+			orderID          *string
+			outcome          string
+			providerName     *string
+			providerChargeID *string
+			declineCode      *string
+			evidenceSource   string
+			decidedAt        time.Time
+		}
+		readFact := func(tb *testing.T, payID string) (int, factRow) {
+			tb.Helper()
+			var count int
+			check(tb, payAdmin.QueryRow(ctx, `SELECT count(*) FROM app.payment_facts WHERE payment_id=$1`, payID).Scan(&count))
+			var row factRow
+			check(tb, payAdmin.QueryRow(ctx, `SELECT event_id::text, tenant_id::text, order_id::text, outcome,
+				provider_name, provider_charge_id, decline_code, evidence_source, decided_at
+				FROM app.payment_facts WHERE payment_id=$1`, payID).Scan(
+				&row.eventID, &row.tenantID, &row.orderID, &row.outcome,
+				&row.providerName, &row.providerChargeID, &row.declineCode, &row.evidenceSource, &row.decidedAt))
+			return count, row
+		}
+
+		orderSucc := uuid.NewString()
+		resSucc := uuid.NewString()
+		paySucc := insertPaymentRow(t, resSucc, &orderSucc)
+		decidedSucc := time.Date(2026, 12, 23, 14, 15, 16, 123456000, plus3)
+		evSucc := uuid.NewString()
+		record(t, payworker.Outcome{
+			EventID:          evSucc,
+			TenantID:         tenantID,
+			PaymentID:        paySucc,
+			ReservationID:    resSucc,
+			OrderID:          orderSucc,
+			Status:           provider.StatusSucceeded,
+			ProviderName:     "simpay",
+			ProviderChargeID: "chg_fact_succ",
+			EvidenceSource:   payworker.EvidenceProviderDirect,
+			DecidedAt:        decidedSucc,
+		})
+		record(t, payworker.Outcome{
+			EventID:        uuid.NewString(),
+			TenantID:       tenantID,
+			PaymentID:      paySucc,
+			ReservationID:  resSucc,
+			OrderID:        orderSucc,
+			Status:         provider.StatusDeclined,
+			DeclineCode:    "duplicate_ignored",
+			EvidenceSource: payworker.EvidenceOperatorAsserted,
+			DecidedAt:      decidedSucc.Add(time.Minute),
+		})
+		count, gotSucc := readFact(t, paySucc)
+		if count != 1 || gotSucc.eventID != evSucc || gotSucc.tenantID != tenantID ||
+			gotSucc.orderID == nil || *gotSucc.orderID != orderSucc ||
+			gotSucc.outcome != "succeeded" ||
+			gotSucc.providerName == nil || *gotSucc.providerName != "simpay" ||
+			gotSucc.providerChargeID == nil || *gotSucc.providerChargeID != "chg_fact_succ" ||
+			gotSucc.declineCode != nil ||
+			gotSucc.evidenceSource != payworker.EvidenceProviderDirect ||
+			!gotSucc.decidedAt.UTC().Equal(decidedSucc.UTC()) {
+			t.Fatalf("unexpected succeeded fact after replay: count=%d row=%+v", count, gotSucc)
+		}
+
+		resNulls := uuid.NewString()
+		payNulls := insertPaymentRow(t, resNulls, nil)
+		decidedNulls := time.Date(2026, 12, 23, 15, 16, 17, 654321000, plus3)
+		evNulls := uuid.NewString()
+		record(t, payworker.Outcome{
+			EventID:        evNulls,
+			TenantID:       tenantID,
+			PaymentID:      payNulls,
+			ReservationID:  resNulls,
+			Status:         provider.StatusDeclined,
+			DeclineCode:    "expired_before_dispatch",
+			EvidenceSource: payworker.EvidencePreSendRejected,
+			DecidedAt:      decidedNulls,
+		})
+		count, gotNulls := readFact(t, payNulls)
+		if count != 1 || gotNulls.eventID != evNulls || gotNulls.tenantID != tenantID ||
+			gotNulls.orderID != nil || gotNulls.outcome != "declined" ||
+			gotNulls.providerName != nil || gotNulls.providerChargeID != nil ||
+			gotNulls.declineCode == nil || *gotNulls.declineCode != "expired_before_dispatch" ||
+			gotNulls.evidenceSource != payworker.EvidencePreSendRejected ||
+			!gotNulls.decidedAt.UTC().Equal(decidedNulls.UTC()) {
+			t.Fatalf("unexpected declined NULL-optional fact: count=%d row=%+v", count, gotNulls)
+		}
+
+		orderDecl := uuid.NewString()
+		resDecl := uuid.NewString()
+		payDecl := insertPaymentRow(t, resDecl, &orderDecl)
+		decidedDecl := time.Date(2026, 12, 23, 16, 17, 18, 111222000, plus3)
+		evDecl := uuid.NewString()
+		record(t, payworker.Outcome{
+			EventID:          evDecl,
+			TenantID:         tenantID,
+			PaymentID:        payDecl,
+			ReservationID:    resDecl,
+			OrderID:          orderDecl,
+			Status:           provider.StatusDeclined,
+			ProviderName:     "simpay",
+			ProviderChargeID: "chg_fact_decl",
+			DeclineCode:      "insufficient_funds",
+			EvidenceSource:   payworker.EvidenceProviderInquiry,
+			DecidedAt:        decidedDecl,
+		})
+		count, gotDecl := readFact(t, payDecl)
+		if count != 1 || gotDecl.eventID != evDecl || gotDecl.tenantID != tenantID ||
+			gotDecl.orderID == nil || *gotDecl.orderID != orderDecl ||
+			gotDecl.outcome != "declined" ||
+			gotDecl.providerName == nil || *gotDecl.providerName != "simpay" ||
+			gotDecl.providerChargeID == nil || *gotDecl.providerChargeID != "chg_fact_decl" ||
+			gotDecl.declineCode == nil || *gotDecl.declineCode != "insufficient_funds" ||
+			gotDecl.evidenceSource != payworker.EvidenceProviderInquiry ||
+			!gotDecl.decidedAt.UTC().Equal(decidedDecl.UTC()) {
+			t.Fatalf("unexpected declined populated-optional fact: count=%d row=%+v", count, gotDecl)
+		}
+	})
 }
 
 func TestPaymentSchemaUpgradeAndVariantABoundary(t *testing.T) {

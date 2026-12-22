@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"regexp"
 	"sync/atomic"
 	"time"
 
@@ -333,26 +334,9 @@ type safeTokenError string
 
 func (e safeTokenError) Error() string { return string(e) }
 
-func validReasonToken(s string) bool {
-	if s == "" || len(s) > 64 {
-		return false
-	}
-	for i := range len(s) {
-		c := s[i]
-		isLower := c >= 'a' && c <= 'z'
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 {
-			if !isLower && !isDigit {
-				return false
-			}
-			continue
-		}
-		if !isLower && !isDigit && c != '_' && c != '-' {
-			return false
-		}
-	}
-	return true
-}
+var reasonPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+
+func validReasonToken(s string) bool { return reasonPattern.MatchString(s) }
 
 func directSafeReason(err error) error {
 	switch err {

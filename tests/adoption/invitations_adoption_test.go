@@ -40,10 +40,9 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 		t.Fatal("unexpected independent product dependencies")
 	}
 	run(t, dir, "go", "mod", "verify")
-	results := run(t, dir, "go", "test", "-mod=readonly", "-count=1", "-v", "./...")
-	if strings.Contains(results, "--- SKIP:") || !strings.Contains(results, "--- PASS: TestInvitations (") {
-		t.Fatal("expected portable HTTP checks without skipped product tests")
-	}
+	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-count=1", "./..."},
+		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/internal/handler", Test: "TestInvitations"},
+	)
 
 	commands := "./" + filepath.Join(productService, profile, "cmd")
 	deps := run(t, dir, "go", "list", "-deps", commands+"/api")

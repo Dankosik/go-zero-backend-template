@@ -2,7 +2,7 @@
 
 [Catalog](../../internal/platform/README.md) · [Verification plan](../README.md)
 
-The [OIDC issuer](oidc/), [mutual TLS certificates](mtls/), [payment provider simulator](paymenttest/), [process probes](probe/) and [retained payload checks](retained/) belong to the test suite. Leave them here when copying platform packages. Pass module-relative SQL paths to `identitytest.Apply` and `identitytest.ReadSQL`.
+The [adoption checks](adoptiontest/), [OIDC issuer](oidc/), [mutual TLS certificates](mtls/), [payment provider simulator](paymenttest/), [process probes](probe/) and [retained payload checks](retained/) belong to the test suite. Leave them here when copying platform packages. Pass module-relative SQL paths to `identitytest.Apply` and `identitytest.ReadSQL`.
 
 Provide reusable assertions for actual mounted HTTP handlers, loopback RPC calls, transaction rollback, broker redelivery and shutdown. Resource helpers own unique database, stream, port and network allocation plus bounded cleanup. Never reuse a developer's persistent stack for destructive tests.
 

@@ -1038,6 +1038,110 @@ func TestInvitationMailRecovery(t *testing.T) {
 		}
 		runUntil(t, `SELECT status='accepted' FROM app.mail_deliveries WHERE delivery_id=$1`, reissueRep.ReplacementDeliveryID)
 	})
+
+	t.Run("decisionHistoryDistinctFieldsAndTemplateVersions", func(t *testing.T) {
+		_, delID := createInvitation(t, "history-fields@example.test")
+		emptyRep, err := mailrecover.Inspect(ctx, workerPool, delID, handler)
+		check(t, err)
+		if emptyRep.Decisions != nil || emptyRep.OperatorRetries != 0 || emptyRep.ReplacementDeliveryID != "" {
+			t.Fatalf("expected empty decision history, got %+v", emptyRep)
+		}
+
+		_, err = admin.Exec(ctx, "UPDATE app.mail_deliveries SET status='retryable', attempt_count=0 WHERE delivery_id=$1", delID)
+		check(t, err)
+		_, err = admin.Exec(ctx, "UPDATE app.river_job SET state='discarded', attempt=10, finalized_at=now() WHERE args @> jsonb_build_object('delivery_id', $1::text)", delID)
+		check(t, err)
+
+		retryApp := mailrecover.Approval{
+			ID: uuid.NewString(), DeliveryID: delID, Action: mailrecover.ActionRetry,
+			Actor: "ops-alpha", Reason: "contact restored after bounce",
+			ExpectedStatus: "retryable", ExpectedAttempt: 0,
+			ExpectedJobState: "discarded", ExpectedJobAttempt: 10, Budget: 1,
+		}
+		retryRep, err := mailrecover.Run(ctx, workerPool, retryApp, handler)
+		check(t, err)
+		if retryRep.OperatorRetries != 1 || len(retryRep.Decisions) != 1 ||
+			retryRep.Decisions[0].DecisionID != retryApp.ID ||
+			retryRep.Decisions[0].Actor != retryApp.Actor ||
+			retryRep.Decisions[0].Reason != retryApp.Reason ||
+			retryRep.Decisions[0].ReplacementDeliveryID != "" {
+			t.Fatalf("unexpected first decision report: %+v", retryRep)
+		}
+		retryReplay, err := mailrecover.Run(ctx, workerPool, retryApp, handler)
+		check(t, err)
+		if !retryReplay.AlreadyApplied || retryReplay.OperatorRetries != 1 || len(retryReplay.Decisions) != 1 {
+			t.Fatalf("unexpected retry replay report: %+v", retryReplay)
+		}
+		swappedRetry := retryApp
+		swappedRetry.Actor, swappedRetry.Reason = retryApp.Reason, retryApp.Actor
+		if _, err := mailrecover.Run(ctx, workerPool, swappedRetry, handler); !errors.Is(err, mailrecover.ErrConflict) {
+			t.Fatalf("swapped actor/reason on retry replay returned %v, want ErrConflict", err)
+		}
+
+		mailSrv.QueueFor(delID, mailtest.Action{Status: 422, ErrorName: "validation_error"})
+		runUntil(t, `SELECT status='failed_permanent' AND attempt_count=1 FROM app.mail_deliveries WHERE delivery_id=$1`, delID)
+
+		v2Handler := handler
+		v2Handler.Prepare = func(pctx context.Context, tx pgx.Tx, d mailworker.Delivery) (mailworker.Prepared, error) {
+			if d.TemplateVersion == 2 {
+				d.TemplateVersion = 1
+			}
+			return prepare.Prepare(pctx, tx, d)
+		}
+		reissueApp := mailrecover.Approval{
+			ID: uuid.NewString(), DeliveryID: delID, Action: mailrecover.ActionReissue,
+			Actor: "ops-beta", Reason: "upgrade template version on reissue",
+			DependentOutcome: "single replacement email authorized",
+			ExpectedStatus:   "failed_permanent", ExpectedAttempt: 1,
+			ExpectedJobState: "cancelled", ExpectedJobAttempt: 11,
+			ReissueTemplateVer: 2,
+			ReissueSendBy:      time.Now().UTC().Add(2 * time.Hour).Truncate(time.Microsecond),
+		}
+		reissueRep, err := mailrecover.Run(ctx, workerPool, reissueApp, v2Handler)
+		check(t, err)
+		if reissueRep.ReplacementDeliveryID == "" || reissueRep.OperatorRetries != 1 || len(reissueRep.Decisions) != 2 {
+			t.Fatalf("unexpected upgraded reissue report: %+v", reissueRep)
+		}
+		var origVer, replVer int64
+		check(t, admin.QueryRow(ctx, "SELECT template_version FROM app.mail_deliveries WHERE delivery_id=$1", delID).Scan(&origVer))
+		check(t, admin.QueryRow(ctx, "SELECT template_version FROM app.mail_deliveries WHERE delivery_id=$1", reissueRep.ReplacementDeliveryID).Scan(&replVer))
+		if origVer != 1 || replVer != 2 {
+			t.Fatalf("template versions orig=%d repl=%d, want 1 and 2", origVer, replVer)
+		}
+
+		inspected, err := mailrecover.Inspect(ctx, workerPool, delID, v2Handler)
+		check(t, err)
+		if len(inspected.Decisions) != 2 || inspected.OperatorRetries != 1 || inspected.ReplacementDeliveryID != reissueRep.ReplacementDeliveryID {
+			t.Fatalf("unexpected multi-decision inspect report: %+v", inspected)
+		}
+		if inspected.Decisions[0].DecisionID != retryApp.ID || inspected.Decisions[0].Actor != "ops-alpha" || inspected.Decisions[0].Reason != "contact restored after bounce" ||
+			inspected.Decisions[1].DecisionID != reissueApp.ID || inspected.Decisions[1].Actor != "ops-beta" || inspected.Decisions[1].Reason != "upgrade template version on reissue" ||
+			inspected.Decisions[1].ReplacementDeliveryID != reissueRep.ReplacementDeliveryID {
+			t.Fatalf("decision history fields or order mismatch: %+v", inspected.Decisions)
+		}
+
+		reissueReplay, err := mailrecover.Run(ctx, workerPool, reissueApp, v2Handler)
+		check(t, err)
+		if !reissueReplay.AlreadyApplied || reissueReplay.ReplacementDeliveryID != reissueRep.ReplacementDeliveryID || len(reissueReplay.Decisions) != 2 {
+			t.Fatalf("unexpected upgraded reissue replay report: %+v", reissueReplay)
+		}
+
+		defaultVerReplay := reissueApp
+		defaultVerReplay.ReissueTemplateVer = 0
+		if _, err := mailrecover.Run(ctx, workerPool, defaultVerReplay, v2Handler); !errors.Is(err, mailrecover.ErrConflict) {
+			t.Fatalf("reissue replay with default template version returned %v, want ErrConflict", err)
+		}
+		origVerReplay := reissueApp
+		origVerReplay.ReissueTemplateVer = 1
+		if _, err := mailrecover.Run(ctx, workerPool, origVerReplay, v2Handler); !errors.Is(err, mailrecover.ErrConflict) {
+			t.Fatalf("reissue replay with original template version returned %v, want ErrConflict", err)
+		}
+		swappedReissue := reissueApp
+		swappedReissue.Actor, swappedReissue.Reason = reissueApp.Reason, reissueApp.Actor
+		if _, err := mailrecover.Run(ctx, workerPool, swappedReissue, v2Handler); !errors.Is(err, mailrecover.ErrConflict) {
+			t.Fatalf("swapped actor/reason on reissue replay returned %v, want ErrConflict", err)
+		}
+	})
 }
 
 func mailworkerRequest(deliveryID, to string) (req mailworker.ProviderRequest) {

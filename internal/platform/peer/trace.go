@@ -10,10 +10,11 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 const scopeName = "example.com/backend/internal/platform/peer"
@@ -54,49 +55,24 @@ func instruments() *rpcMetrics {
 	return next
 }
 
-type traceparentCarrier metadata.MD
-
-func (c traceparentCarrier) Get(key string) string {
-	if !strings.EqualFold(key, "traceparent") {
-		return ""
-	}
-	values := metadata.MD(c).Get("traceparent")
-	if len(values) == 0 {
-		return ""
-	}
-	return values[0]
-}
-
-func (c traceparentCarrier) Set(key, value string) {
-	if !strings.EqualFold(key, "traceparent") || value == "" {
-		return
-	}
-	metadata.MD(c).Set("traceparent", value)
-}
-
-func (traceparentCarrier) Keys() []string {
-	return []string{"traceparent"}
-}
-
 func extractTraceContext(ctx context.Context) context.Context {
-	md, ok := metadata.FromIncomingContext(ctx)
-	if !ok {
+	values := metadata.ValueFromIncomingContext(ctx, "traceparent")
+	if len(values) == 0 {
 		return ctx
 	}
-	return (propagation.TraceContext{}).Extract(ctx, traceparentCarrier(md))
+	return (propagation.TraceContext{}).Extract(ctx, propagation.MapCarrier{"traceparent": values[0]})
 }
 
 func injectTraceContext(ctx context.Context) context.Context {
-	if !trace.SpanFromContext(ctx).SpanContext().IsValid() {
+	value := correlation.Traceparent(ctx)
+	if value == "" {
 		return ctx
 	}
-	var out metadata.MD
-	if existing, ok := metadata.FromOutgoingContext(ctx); ok {
-		out = existing.Copy()
-	} else {
+	out, ok := metadata.FromOutgoingContext(ctx)
+	if !ok {
 		out = metadata.MD{}
 	}
-	(propagation.TraceContext{}).Inject(ctx, traceparentCarrier(out))
+	out.Set("traceparent", value)
 	return metadata.NewOutgoingContext(ctx, out)
 }
 
