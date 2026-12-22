@@ -6,7 +6,7 @@ Two editors rename the same note. [Rename](internal/notes/rename.go) commits an 
 
 * Copy [the service](internal/notes), [API command](cmd/notes), [settings](etc/notes.yaml), [migration command](cmd/migrate), [SQL](migrations) and [postconditions](verify.sql). Include the platform packages these commands import. [PostgreSQL](../../internal/platform/postgres) owns connection checks, time budgets and commit classification. The service owns access, scope, revision checks, replay equality and HTTP outcomes.
 * The command listens on loopback. The local editor and space are process settings. With either missing, access is denied. A multi-user product must derive both from the authenticated request and enforce current access before reads, edits and replay. See [Invitations](../invitations) for a protected API.
-* Omit `Cache` and `TrustedClock` for PostgreSQL alone. With a cache, [display](internal/notes/display.go) tolerates up to two seconds of staleness and checks access again before returning. Enable clock trust only within the configured 25 ms error bound. Use `/v1/notes/get` for authoritative reads. The cache-only exercise uses an immutable local record.
+* Omit `Cache` and `TrustedClock` for PostgreSQL alone: `/v1/notes/display` stays mounted in `cache_bypass` mode with the same admission limits and local monotonic age check (`TrustedClock: true` without `Cache` is rejected). With a cache, [display](internal/notes/display.go) reuses [the platform display cache](../../internal/platform/redis/display/README.md) under the `local:notes:display:v2:...` namespace, tolerates up to two seconds of staleness, sends `Cache-Control: no-store` and checks access before lookup, after `GET`, after a primary read before `SET`, and again after `SET` before the final age check. Display slot sizing is derived in one place from the shared PostgreSQL pool (`min(2, MaxConns/2)` when `MaxConns >= 2`, reserving headroom for writes and `/readyz`; `MaxConns == 1` runs unisolated with one slot). Enable clock trust only within the configured 25 ms error bound. Use `/v1/notes/get` for authoritative reads. The cache-only exercise uses an immutable local record.
 
 ## Run locally
 
@@ -24,6 +24,6 @@ Grant the application login database access after verification. Seed a note unde
 
 ## Verify
 
-From the repository root, run `go test -race -count=1 ./examples/notes/...`. With local Docker, run `go test -race -count=1 -tags=integration -run '^Test(Data|Cache|Policy|PostgresDNS|ResponseGuard)$' ./tests/adoption`.
+From the repository root, run `go test -race -count=1 ./internal/platform/redis/... ./examples/notes/...`. With local Docker, run `go test -race -count=1 -tags=integration -run '^Test(Data|Cache|Policy|PostgresDNS|ResponseGuard)$' ./tests/adoption`.
 
 The [database tests](../../tests/adoption/data_test.go) race edits and lose a commit reply. The [upgrade exercise](../../tests/adoption/upgrade_test.go) checks populated schema changes, interrupted releases and rollback to the previous reader. Its local manifest identifies the prebuilt application by binary digest. The [cache tests](../../tests/adoption/cache_test.go) check revocation, stale fills, outages and process shutdown. Leave [integration](integration), its file-based permission switch and its alternate projection in the test harness.

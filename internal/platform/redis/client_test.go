@@ -45,7 +45,8 @@ func testConfig(t *testing.T) (redis.Config, *x509.Certificate) {
 	cert := &x509.Certificate{
 		SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true,
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback, net.IPv4(192, 0, 2, 1)},
+		DNSNames:    []string{"valkey.test"},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
 	if err != nil {
@@ -87,6 +88,9 @@ func TestNewClientPinsAddressCredentialsAndTrust(t *testing.T) {
 	}{
 		{"127.0.0.1", "\r\n", true},
 		{"::1", "\n", true},
+		{"192.0.2.1", "", true},
+		{"valkey.test", "", true},
+		{"other.test", "", false},
 		{"127.0.0.2", "", false},
 	} {
 		t.Run(tc.host, func(t *testing.T) {
@@ -209,8 +213,9 @@ func TestNewClientRejectsInvalidTargets(t *testing.T) {
 		})
 	}
 	for _, addr := range []string{
-		"", "localhost:6379", "192.0.2.1:6379", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:06379",
+		"", "0.0.0.0:6379", "[::]:6379", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:06379",
 		"[::1%lo0]:6379", "redis://127.0.0.1:6379", "127.0.0.1:6379?max_retries=5",
+		"valkey.test,other.test:6379", "user@valkey.test:6379", "VALKEY.test:6379",
 	} {
 		t.Run("address_"+addr, func(t *testing.T) {
 			cfg := base
@@ -255,6 +260,9 @@ func TestNewClientRequiresExternalCAAndSingleLinePassword(t *testing.T) {
 			requireRefusal(t, "service2", cfg)
 		})
 	}
-	base.CAFile = testFile(t, "ca.pem", "invalid certificate")
-	requireRefusal(t, "service2", base)
+	for _, path := range []string{"system", testFile(t, "ca.pem", "invalid certificate")} {
+		cfg := base
+		cfg.CAFile = path
+		requireRefusal(t, "service2", cfg)
+	}
 }

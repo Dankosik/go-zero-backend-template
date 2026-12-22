@@ -130,7 +130,7 @@ func (c *invitationsClient) send(ctx context.Context, path, key, body string) re
 	} else if res.Header.Get("Location") != "" {
 		return reply{err: errors.New("unexpected Location")}
 	}
-	return reply{res.Status, strings.TrimSpace(string(res.Body)), nil}
+	return reply{status: res.Status, body: strings.TrimSpace(string(res.Body)), header: res.Header}
 }
 
 func (c *invitationsClient) ready(t *testing.T) {

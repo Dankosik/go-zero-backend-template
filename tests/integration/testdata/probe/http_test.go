@@ -26,12 +26,13 @@ func TestStandalone(t *testing.T) {
 type reply struct {
 	status int
 	body   string
+	header http.Header
 	err    error
 }
 
 func get(ctx context.Context, address, path string) reply {
 	r := probe.Get(ctx, address+path, 8192)
-	return reply{r.Status, strings.TrimSpace(string(r.Body)), r.Err}
+	return reply{r.Status, strings.TrimSpace(string(r.Body)), r.Header, r.Err}
 }
 
 func request(ctx context.Context, address, path, body string) reply {
@@ -42,7 +43,7 @@ func request(ctx context.Context, address, path, body string) reply {
 	req.Header.Set("Content-Type", "application/json")
 	probe.Mark(req)
 	r := probe.Send(req, 8192)
-	return reply{r.Status, strings.TrimSpace(string(r.Body)), r.Err}
+	return reply{r.Status, strings.TrimSpace(string(r.Body)), r.Header, r.Err}
 }
 
 func (r reply) expect(t *testing.T, status int, body string) {

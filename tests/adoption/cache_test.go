@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"example.com/backend/tests/fixtures/probe"
+	"gopkg.in/yaml.v2"
 )
 
 const valkeyImage = probe.ValkeyImage
@@ -64,8 +65,36 @@ func TestCache(t *testing.T) {
 	l.psql(t, "notes", `GRANT CONNECT ON DATABASE notes TO notes_app;
  CREATE EXTENSION pg_stat_statements;
  INSERT INTO app.note(space_id,id,title) SELECT 1,id,'item-'||id FROM generate_series(1,120) id;`)
+	t.Run("noCache", func(t *testing.T) {
+		var cfg map[string]any
+		check(t, yaml.UnmarshalStrict(read(t, l.config), &cfg))
+		delete(cfg, "Cache")
+		delete(cfg, "TrustedClock")
+		data, err := yaml.Marshal(cfg)
+		check(t, err)
+		noCacheConfig := l.scratch + "/nocache.yaml"
+		write(t, noCacheConfig, data)
+		app := l.prepareService(t, noCacheConfig)
+		docker(t, "start", app)
+		l.probe(t, "TestNoCache")
+		out := stop(t, app)
+		if !strings.Contains(out, `"outcome":"cache_bypass"`) {
+			t.Fatal("missing cache_bypass outcome in cache-less mode")
+		}
+	})
 	cache := l.startCache(t)
 	if !t.Run("client", func(t *testing.T) { l.probe(t, "TestValkey") }) {
+		return
+	}
+	if !t.Run("dns", func(t *testing.T) {
+		write(t, l.scratch+"/hosts", []byte("127.0.0.1 valkey.test other.test\n"))
+		id := l.start(t, "65532:65532", "/case", []string{
+			"--mount", bind(l.scratch+"/case", "/case"),
+			"--mount", bind(l.scratch+"/probe", "/run/probe"),
+			"--mount", bind(l.scratch+"/hosts", "/etc/hosts"),
+		}, l.runtime, "-test.v", "-test.timeout=15s", "-test.run=^TestValkeyDNS$")
+		result(t, id, "TestValkeyDNS")
+	}) {
 		return
 	}
 	t.Run("close", func(t *testing.T) {
