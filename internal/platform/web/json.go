@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/zeromicro/go-zero/core/validation"
@@ -113,54 +114,37 @@ func NoBody(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func hasMetadataTag(tag reflect.StructTag) bool {
-	return tag.Get("path") != "" || tag.Get("form") != "" || tag.Get("header") != ""
+	_, path := tag.Lookup("path")
+	_, form := tag.Lookup("form")
+	_, header := tag.Lookup("header")
+	return path || form || header
 }
 
 func hasMetadataFields(t reflect.Type) bool {
-	if t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
-	if t.Kind() != reflect.Struct {
-		return false
-	}
-	for _, field := range reflect.VisibleFields(t) {
-		if field.IsExported() && !field.Anonymous && hasMetadataTag(field.Tag) {
-			return true
+	seen := make(map[reflect.Type]bool)
+	var visit func(reflect.Type) bool
+	visit = func(t reflect.Type) bool {
+		if seen[t] {
+			return false
 		}
-	}
-	return false
-}
-
-func jsonTag(tag reflect.StructTag) (string, bool) {
-	raw := tag.Get("json")
-	if raw == "-" {
-		return "", true
-	}
-	name, _, _ := strings.Cut(raw, ",")
-	return name, false
-}
-
-func fieldAncestors(t reflect.Type, index []int) (jsonIgnored, underNamed, unsettablePtr bool) {
-	cur := t
-	for _, i := range index[:len(index)-1] {
-		sf := cur.Field(i)
-		name, ignored := jsonTag(sf.Tag)
-		if ignored {
-			jsonIgnored = true
-		}
-		if name != "" {
-			underNamed = true
-		}
-		if sf.Type.Kind() == reflect.Pointer {
-			if !sf.IsExported() {
-				unsettablePtr = true
+		seen[t] = true
+		switch t.Kind() {
+		case reflect.Array, reflect.Slice, reflect.Pointer:
+			return visit(t.Elem())
+		case reflect.Map:
+			return visit(t.Key()) || visit(t.Elem())
+		case reflect.Struct:
+			for field := range t.Fields() {
+				if (field.IsExported() || field.Anonymous) && (hasMetadataTag(field.Tag) || visit(field.Type)) {
+					return true
+				}
 			}
-			cur = sf.Type.Elem()
-		} else {
-			cur = sf.Type
+			return false
+		default:
+			return false
 		}
 	}
-	return jsonIgnored, underNamed, unsettablePtr
+	return visit(t)
 }
 
 func setFieldByIndex(target reflect.Value, index []int, val reflect.Value) {
@@ -177,40 +161,63 @@ func setFieldByIndex(target reflect.Value, index []int, val reflect.Value) {
 	cur.Field(index[len(index)-1]).Set(val)
 }
 
-func inspectBindFields(t reflect.Type) (body []reflect.StructField, paths [][]int, metadata, invalid bool) {
-	for _, field := range reflect.VisibleFields(t) {
-		jsonIgnored, underNamed, unsettablePtr := fieldAncestors(t, field.Index)
-		if field.Anonymous {
-			name, ignored := jsonTag(field.Tag)
-			if field.IsExported() && !ignored && name != "" && !jsonIgnored && !underNamed {
-				if hasMetadataFields(field.Type) || unsettablePtr {
-					invalid = true
-					continue
+type bindFields struct {
+	root     reflect.Type
+	visiting map[reflect.Type]bool
+	body     []reflect.StructField
+	paths    [][]int
+	metadata bool
+}
+
+func (b *bindFields) collect(t reflect.Type, prefix []int) bool {
+	if t.Kind() != reflect.Struct || b.visiting[t] {
+		return false
+	}
+	b.visiting[t] = true
+	defer delete(b.visiting, t)
+	for field := range t.Fields() {
+		if !field.IsExported() && !field.Anonymous {
+			continue
+		}
+		index := slices.Concat(prefix, field.Index)
+		visible, ok := b.root.FieldByName(field.Name)
+		if !ok || !slices.Equal(index, visible.Index) {
+			return false
+		}
+		if hasMetadataTag(field.Tag) {
+			if field.Anonymous {
+				return false
+			}
+			b.metadata = true
+			continue
+		}
+		if (!field.Anonymous || field.Tag != "") && hasMetadataFields(field.Type) {
+			return false
+		}
+		raw := field.Tag.Get("json")
+		if raw == "-" {
+			continue
+		}
+		if field.Anonymous && (raw == "" || strings.HasPrefix(raw, ",")) {
+			embedded := field.Type
+			if embedded.Kind() == reflect.Pointer {
+				if !field.IsExported() {
+					return false
 				}
-				body = append(body, reflect.StructField{Name: field.Name, Type: field.Type, Tag: field.Tag})
-				paths = append(paths, field.Index)
+				embedded = embedded.Elem()
+			}
+			if !b.collect(embedded, index) {
+				return false
 			}
 			continue
 		}
 		if !field.IsExported() {
-			continue
+			return false
 		}
-		if hasMetadataTag(field.Tag) {
-			metadata = true
-			continue
-		}
-		_, ignored := jsonTag(field.Tag)
-		if ignored || jsonIgnored || underNamed {
-			continue
-		}
-		if unsettablePtr {
-			invalid = true
-			continue
-		}
-		body = append(body, reflect.StructField{Name: field.Name, Type: field.Type, Tag: field.Tag})
-		paths = append(paths, field.Index)
+		b.body = append(b.body, reflect.StructField{Name: field.Name, Type: field.Type, Tag: field.Tag})
+		b.paths = append(b.paths, index)
 	}
-	return body, paths, metadata, invalid
+	return true
 }
 
 func Bind[T any]() func(http.ResponseWriter, *http.Request, int64, *T) bool {
@@ -218,15 +225,11 @@ func Bind[T any]() func(http.ResponseWriter, *http.Request, int64, *T) bool {
 		Problem(w, http.StatusInternalServerError)
 		return false
 	}
-	t := reflect.TypeFor[T]()
-	if t.Kind() != reflect.Struct {
+	fields := bindFields{root: reflect.TypeFor[T](), visiting: make(map[reflect.Type]bool)}
+	if !fields.collect(fields.root, nil) {
 		return failClosed
 	}
-	body, bodyPaths, metadata, invalid := inspectBindFields(t)
-	if invalid {
-		return failClosed
-	}
-	if len(body) == 0 {
+	if len(fields.body) == 0 {
 		return func(w http.ResponseWriter, r *http.Request, _ int64, dst *T) bool {
 			if dst == nil {
 				Problem(w, http.StatusInternalServerError)
@@ -244,10 +247,10 @@ func Bind[T any]() func(http.ResponseWriter, *http.Request, int64, *T) bool {
 			return true
 		}
 	}
-	if !metadata {
+	if !fields.metadata {
 		return Decode[T]
 	}
-	bodyType := reflect.StructOf(body)
+	bodyType, bodyPaths := reflect.StructOf(fields.body), fields.paths
 	return func(w http.ResponseWriter, r *http.Request, limit int64, dst *T) bool {
 		if dst == nil {
 			Problem(w, http.StatusInternalServerError)

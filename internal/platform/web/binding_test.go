@@ -113,6 +113,8 @@ func TestPriceRequests(t *testing.T) {
 		{"GET", path, "na", form, "units=99", true, 400, 0, 0, 0},
 		{"POST", "/v1/empty", "", jsonType, "{}", false, 400, 0, 0, 0},
 		{"PATCH", path + "&id=90&value=66", "na", jsonType, `{"value":7}`, false, 200, 0, 1, 7},
+		{"PATCH", path + "&units=3", "na", jsonType, `{"value":7}`, false, 200, 0, 1, 7},
+		{"PATCH", path + "&units=3", "na", jsonType, `{"Units":9,"value":7}`, false, 400, 0, 0, 0},
 		{"PATCH", path, "na", jsonType, zero, true, 200, 0, 1, 0},
 		{"PATCH", path, "na", jsonType, zero + strings.Repeat(" ", 256), true, 413, 0, 0, 0},
 		{"PATCH", path, "na", form, "units=99", false, 415, 0, 0, 0},
@@ -185,6 +187,109 @@ type goctlMixedRequest struct {
 	Tenant string  `header:"X-Tenant"`
 	Source *string `json:"source,optional"`
 	Caller string  `json:"-"`
+}
+
+func rejectMetadataBody[T comparable](t *testing.T, before T, payload string) {
+	t.Helper()
+	for name, bind := range map[string]func(http.ResponseWriter, *http.Request, int64, *T) bool{
+		"Bind": web.Bind[T](), "Decode": web.Decode[T],
+	} {
+		t.Run(name, func(t *testing.T) {
+			dst := before
+			var rejected bool
+			serve := mounted(t, nil, rest.Route{
+				Method: http.MethodPatch,
+				Path:   "/v1/reservations/:id",
+				Handler: func(w http.ResponseWriter, r *http.Request) {
+					rejected = !bind(w, r, 256, &dst)
+				},
+			})
+			body := strings.NewReader(payload)
+			r := httptest.NewRequest(http.MethodPatch, "/v1/reservations/path-id?units=2&units=3", body)
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("X-Region", "na")
+			w := httptest.NewRecorder()
+			serve(w, r)
+			if !rejected || dst != before || body.Len() != len(payload) {
+				t.Fatalf("rejected=%v dst=%+v read=%d", rejected, dst, len(payload)-body.Len())
+			}
+			checkProblem(t, w, http.StatusInternalServerError, "internal")
+		})
+	}
+}
+
+func TestMetadataCannotEnterThroughJSON(t *testing.T) {
+	t.Run("AmbiguousEmbedding", func(t *testing.T) {
+		type Reservation struct {
+			ID   string `json:"id"`
+			Room string `json:"room"`
+		}
+		type request struct {
+			embeddedPath
+			Reservation
+		}
+		rejectMetadataBody(t, request{embeddedPath: embeddedPath{ID: "original"}}, `{"ID":"body-id","id":"second","room":"R1"}`)
+	})
+	t.Run("ShadowedField", func(t *testing.T) {
+		type request struct {
+			embeddedPath
+			ID string `json:"id"`
+		}
+		rejectMetadataBody(t, request{ID: "original"}, `{"ID":"body-id","id":"second"}`)
+	})
+	t.Run("NamedField", func(t *testing.T) {
+		type details struct {
+			Region string `header:"X-Region"`
+		}
+		type request struct {
+			Details details `json:"details"`
+		}
+		rejectMetadataBody(t, request{Details: details{Region: "original"}}, `{"details":{"Region":"spoof"}}`)
+	})
+	t.Run("TaggedEmbedding", func(t *testing.T) {
+		type request struct {
+			embeddedPath `json:",inline"`
+			Room         string `json:"room"`
+		}
+		rejectMetadataBody(t, request{Room: "original"}, `{"room":"R1"}`)
+	})
+	t.Run("TaggedAnonymousField", func(t *testing.T) {
+		type Region struct{ Name string }
+		type request struct {
+			Region `header:"X-Region"`
+		}
+		rejectMetadataBody(t, request{Region{Name: "original"}}, `{"Name":"spoof"}`)
+	})
+	t.Run("MixedCollection", func(t *testing.T) {
+		type item struct {
+			Units int `form:"units"`
+		}
+		type request struct {
+			ID    string                 `path:"id"`
+			Items *map[string][][1]*item `json:"items"`
+		}
+		rejectMetadataBody(t, request{ID: "original"}, `{"items":{"a":[[{"Units":9}]]}}`)
+	})
+}
+
+func TestRecursiveRequestFields(t *testing.T) {
+	type node struct {
+		Next *node  `json:"next"`
+		Name string `json:"name"`
+	}
+	for _, read := range []func(http.ResponseWriter, *http.Request, int64, *node) bool{web.Bind[node](), web.Decode[node]} {
+		w := httptest.NewRecorder()
+		var dst node
+		if !read(w, request(`{"next":{"name":"child"}}`), 256, &dst) || dst.Next == nil || dst.Next.Name != "child" {
+			t.Fatalf("recursive JSON = %+v, status %d", dst, w.Code)
+		}
+	}
+	type Recursive struct {
+		*Recursive
+		ID   string `path:"id"`
+		Room string `json:"room"`
+	}
+	rejectMetadataBody(t, Recursive{ID: "original"}, `{"room":"R1"}`)
 }
 
 func TestGoctlBindingIsolatesMetadataAndIdentity(t *testing.T) {
