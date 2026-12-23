@@ -24,7 +24,16 @@ Call `outbox.Record(ctx, tx, client, destination, msg)` on the winning transacti
 
 The v1 argument preserves original binary data as base64, its SHA-256 digest, subject, event ID, timestamp spelling and header arrays. Duplicate attribute values are invalid. The binding is SHA-256 over the v1 JSON encoding with the trace field omitted. Keep that representation stable while retained jobs exist. Existing callers with a mutable `PublishEventV1` can still use `Enqueue`, which revalidates the argument before insertion.
 
-The worker registers `relay.Worker` on `outbox.Queue` with bounded concurrency. Its required `Authorize` callback checks the original stream's current permission and the binding in the owner's decision. The owner may also check producer-specific payload rules. If any check fails the worker sends nothing. Supply the platform JetStream client's `Publish` method. The relay sends outside SQL and retains the stream, positive sequence and duplicate flag in River metadata on confirmation. The delivery must still be safe to repeat across process loss and beyond the broker duplicate window. Concurrent workers provide no per-entity ordering.
+The worker registers `relay.Worker` on `outbox.Queue` with bounded concurrency. Its required `Authorize` callback checks the original stream's current permission and the binding in the owner's decision. The owner may also check producer-specific payload rules. If any check fails the worker sends nothing. Supply the platform JetStream client's `Publish` method. The relay sends outside SQL and retains the stream, positive sequence and duplicate flag in River metadata (`metadata.publication`) on confirmation. The delivery must still be safe to repeat across process loss and beyond the broker duplicate window. Concurrent workers provide no per-entity ordering.
+
+[relay/errors.go](relay/errors.go) owns the relay attempt reason sentinels (`ErrNotAuthorized` -> `publication_not_authorized`, `ErrUnavailable` -> `publication_unavailable`, `ErrRejected` -> `publication_rejected`, `ErrUnconfirmed` -> `publication_unconfirmed`), implementing `jobs.ReasonError` structurally without importing `internal/platform/jobs`:
+
+| Attempt reason | What the relay established |
+| --- | --- |
+| `publication_not_authorized` | Authorization failed or could not be verified. The publisher was never called. |
+| `publication_unavailable` | The disconnected client refused to buffer the message or no stream responded to the request. |
+| `publication_rejected` | The broker returned a structured client error for this publish. |
+| `publication_unconfirmed` | The publisher was called and acceptance remains unknown. Inspect retained evidence and reuse the original event ID and bytes. |
 
 ## Service author experience
 

@@ -74,7 +74,7 @@ func Prepare(ctx context.Context, tx pgx.Tx, d mailworker.Delivery) (mailworker.
 		return mailworker.Cancel("room_access_revoked"), nil
 	}
 	if email == nil || strings.TrimSpace(*email) == "" {
-		return mailworker.Retry(jobenqueue.ErrMailRecipientMissing), nil
+		return mailworker.Retry(mailworker.ErrRecipientMissing), nil
 	}
 	rendered, err := templates.Render(d.TemplateName, d.TemplateVersion, bookingTemplateData{
 		ReservationID: d.SourceID,

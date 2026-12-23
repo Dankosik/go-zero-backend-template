@@ -28,8 +28,11 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
+	payenqueue "example.com/backend/examples/payments/enqueue"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/jobs/enqueue"
+	mailworker "example.com/backend/internal/platform/mail/worker"
+	"example.com/backend/internal/platform/outbox/relay"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/pgtest"
@@ -87,6 +90,22 @@ type mwReasonError string
 
 func (e mwReasonError) Error() string     { return string(e) }
 func (e mwReasonError) JobReason() string { return string(e) }
+
+type mwWrappingReasonError struct {
+	code string
+	err  error
+}
+
+func (e mwWrappingReasonError) Error() string     { return e.code }
+func (e mwWrappingReasonError) JobReason() string { return e.code }
+func (e mwWrappingReasonError) Unwrap() error     { return e.err }
+
+type mwPtrReasonError struct {
+	code string
+}
+
+func (e *mwPtrReasonError) Error() string     { return e.code }
+func (e *mwPtrReasonError) JobReason() string { return e.code }
 
 type testMiddlewareWorker struct {
 	river.WorkerDefaults[mwArgs]
@@ -179,6 +198,15 @@ func (at *attemptTelemetry) attempts(t *testing.T) []attemptRecord {
 	return out
 }
 
+func checkMetricAttrsRedacted(t *testing.T, metricName string, attrs attribute.Set) {
+	t.Helper()
+	for _, kv := range attrs.ToSlice() {
+		if strings.Contains(string(kv.Key), privateMarker) || strings.Contains(kv.Value.String(), privateMarker) {
+			t.Fatalf("private marker leaked into metric %s attribute %s=%q", metricName, kv.Key, kv.Value.String())
+		}
+	}
+}
+
 func (at *attemptTelemetry) metricCounts(t *testing.T) map[string]int64 {
 	t.Helper()
 	var rm metricdata.ResourceMetrics
@@ -186,41 +214,57 @@ func (at *attemptTelemetry) metricCounts(t *testing.T) map[string]int64 {
 	counts := make(map[string]int64)
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {
-			if m.Name != "jobs_attempts_total" {
-				continue
+			if strings.Contains(m.Name, privateMarker) || strings.Contains(m.Description, privateMarker) {
+				t.Fatalf("private marker leaked into metric metadata %s", m.Name)
 			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			if !ok {
-				t.Fatalf("unexpected jobs_attempts_total metric data type %T", m.Data)
-			}
-			for _, dp := range sum.DataPoints {
-				val, ok := dp.Attributes.Value(attribute.Key("job.outcome"))
-				if !ok {
-					t.Fatalf("jobs_attempts_total point missing job.outcome")
+			switch data := m.Data.(type) {
+			case metricdata.Sum[int64]:
+				for _, dp := range data.DataPoints {
+					checkMetricAttrsRedacted(t, m.Name, dp.Attributes)
+					if m.Name != "jobs_attempts_total" {
+						continue
+					}
+					val, ok := dp.Attributes.Value(attribute.Key("job.outcome"))
+					if !ok {
+						t.Fatalf("jobs_attempts_total point missing job.outcome")
+					}
+					counts[val.AsString()] += dp.Value
 				}
-				counts[val.AsString()] += dp.Value
+			case metricdata.Histogram[float64]:
+				for _, dp := range data.DataPoints {
+					checkMetricAttrsRedacted(t, m.Name, dp.Attributes)
+				}
+			default:
+				if m.Name == "jobs_attempts_total" {
+					t.Fatalf("unexpected jobs_attempts_total metric data type %T", m.Data)
+				}
 			}
 		}
 	}
 	return counts
 }
 
-func (at *attemptTelemetry) assertSingleAttempt(t *testing.T, wantOutcome, wantReason string) {
+func (at *attemptTelemetry) assertAttemptSequence(t *testing.T, want ...struct{ outcome, reason string }) {
 	t.Helper()
 	logs := at.attempts(t)
-	if len(logs) != 1 {
-		t.Fatalf("expected 1 river attempt log, got %d (%+v)", len(logs), logs)
+	if len(logs) != len(want) {
+		t.Fatalf("expected %d river attempt logs, got %d (%+v)", len(want), len(logs), logs)
 	}
-	if logs[0].Outcome != wantOutcome || logs[0].Reason != wantReason {
-		t.Fatalf("attempt log = %+v, want outcome=%q reason=%q", logs[0], wantOutcome, wantReason)
+	wantCounts := make(map[string]int64, len(want))
+	for i, w := range want {
+		if logs[i].Outcome != w.outcome || logs[i].Reason != w.reason {
+			t.Fatalf("attempt log[%d] = %+v, want outcome=%q reason=%q", i, logs[i], w.outcome, w.reason)
+		}
+		wantCounts[w.outcome]++
 	}
 	counts := at.metricCounts(t)
-	var total int64
-	for _, v := range counts {
-		total += v
+	if len(counts) != len(wantCounts) {
+		t.Fatalf("jobs_attempts_total = %v, want %v", counts, wantCounts)
 	}
-	if total != 1 || counts[wantOutcome] != 1 {
-		t.Fatalf("jobs_attempts_total = %v, want single %q count", counts, wantOutcome)
+	for outcome, wantCount := range wantCounts {
+		if counts[outcome] != wantCount {
+			t.Fatalf("jobs_attempts_total = %v, want %v", counts, wantCounts)
+		}
 	}
 	var attemptSpans []sdktrace.ReadOnlySpan
 	for _, s := range at.spanRecorder.Ended() {
@@ -228,23 +272,30 @@ func (at *attemptTelemetry) assertSingleAttempt(t *testing.T, wantOutcome, wantR
 			attemptSpans = append(attemptSpans, s)
 		}
 	}
-	if len(attemptSpans) != 1 {
-		t.Fatalf("expected 1 river.attempt span, got %d", len(attemptSpans))
+	if len(attemptSpans) != len(want) {
+		t.Fatalf("expected %d river.attempt spans, got %d", len(want), len(attemptSpans))
 	}
-	if strings.Contains(attemptSpans[0].Status().Description, privateMarker) {
-		t.Fatalf("private marker leaked into span status description: %q", attemptSpans[0].Status().Description)
-	}
-	attrs := make(map[string]string)
-	for _, a := range attemptSpans[0].Attributes() {
-		val := a.Value.String()
-		if strings.Contains(val, privateMarker) {
-			t.Fatalf("private marker leaked into span attribute %s=%q", a.Key, val)
+	for i, span := range attemptSpans {
+		if strings.Contains(span.Status().Description, privateMarker) {
+			t.Fatalf("private marker leaked into span[%d] status description: %q", i, span.Status().Description)
 		}
-		attrs[string(a.Key)] = val
+		attrs := make(map[string]string)
+		for _, a := range span.Attributes() {
+			val := a.Value.String()
+			if strings.Contains(val, privateMarker) {
+				t.Fatalf("private marker leaked into span[%d] attribute %s=%q", i, a.Key, val)
+			}
+			attrs[string(a.Key)] = val
+		}
+		if attrs["job.outcome"] != want[i].outcome || attrs["job.reason"] != want[i].reason {
+			t.Fatalf("span[%d] attributes = %v, want outcome=%q reason=%q", i, attrs, want[i].outcome, want[i].reason)
+		}
 	}
-	if attrs["job.outcome"] != wantOutcome || attrs["job.reason"] != wantReason {
-		t.Fatalf("span attributes = %v, want outcome=%q reason=%q", attrs, wantOutcome, wantReason)
-	}
+}
+
+func (at *attemptTelemetry) assertSingleAttempt(t *testing.T, wantOutcome, wantReason string) {
+	t.Helper()
+	at.assertAttemptSequence(t, struct{ outcome, reason string }{wantOutcome, wantReason})
 }
 
 type storedJob struct {
@@ -1213,5 +1264,240 @@ func TestRiverWorkerMiddlewareExecutionPaths(t *testing.T) {
 			t.Fatalf("queued job was claimed despite rejected registry: %+v", sj)
 		}
 		assertNoLeader(t, db)
+	})
+
+	t.Run("domain_reasons_direct_wrapped_retry_and_next_attempt", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			firstErr   error
+			wantReason string
+		}{
+			{"mail_unconfirmed_direct", mailworker.ErrUnconfirmed, "mail_unconfirmed"},
+			{"mail_unconfirmed_wrapped", fmt.Errorf("smtp lost %s: %w", privateMarker, mailworker.ErrUnconfirmed), "mail_unconfirmed"},
+			{"publication_unconfirmed_direct", relay.ErrUnconfirmed, "publication_unconfirmed"},
+			{"publication_unconfirmed_wrapped", fmt.Errorf("jetstream lost %s: %w", privateMarker, relay.ErrUnconfirmed), "publication_unconfirmed"},
+			{"payment_unconfirmed_direct", payenqueue.ErrUnconfirmed, "payment_unconfirmed"},
+			{"custom_app_reason_direct", mwReasonError("billing_ledger_pending"), "billing_ledger_pending"},
+			{"custom_app_reason_wrapped", fmt.Errorf("gateway %s: %w", privateMarker, mwReasonError("billing_ledger_pending")), "billing_ledger_pending"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reset(t)
+				tel := captureAttemptTelemetry(t)
+				id := enqueueMWJob(t, appPool, inserter, tc.name, 2, nil)
+				var workCalls, effects atomic.Int32
+				stop1 := startMiddlewareWorker(t, workerPool, &testMiddlewareWorker{
+					work: func(context.Context, *river.Job[mwArgs]) error {
+						workCalls.Add(1)
+						effects.Add(1)
+						return tc.firstErr
+					},
+				}, 1)
+				pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond,
+					`SELECT attempt=1 AND coalesce(cardinality(errors),0)=1 FROM app.river_job WHERE id=$1`, id)
+				stop1()
+
+				if workCalls.Load() != 1 || effects.Load() != 1 {
+					t.Fatalf("attempt 1 workCalls=%d effects=%d, want 1/1", workCalls.Load(), effects.Load())
+				}
+				sj1 := inspectJob(t, db, id)
+				if (sj1.state != "retryable" && sj1.state != "available") || sj1.attempt != 1 || sj1.finalized || sj1.errorCount != 1 || sj1.firstError != tc.wantReason {
+					t.Fatalf("unexpected retryable job after attempt 1: %+v", sj1)
+				}
+				tel.assertSingleAttempt(t, "failed", tc.wantReason)
+
+				_, err := db.Exec(t.Context(), `UPDATE app.river_job SET state='available', scheduled_at=now() - interval '1 second' WHERE id=$1`, id)
+				check(t, err)
+				stop2 := startMiddlewareWorker(t, workerPool, &testMiddlewareWorker{
+					work: func(context.Context, *river.Job[mwArgs]) error {
+						workCalls.Add(1)
+						effects.Add(1)
+						return nil
+					},
+				}, 1)
+				pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond,
+					`SELECT state='completed' AND attempt=2 FROM app.river_job WHERE id=$1`, id)
+				stop2()
+
+				if workCalls.Load() != 2 || effects.Load() != 2 {
+					t.Fatalf("attempt 2 workCalls=%d effects=%d, want 2/2", workCalls.Load(), effects.Load())
+				}
+				sj2 := inspectJob(t, db, id)
+				if sj2.state != "completed" || sj2.attempt != 2 || !sj2.finalized || sj2.errorCount != 1 || sj2.firstError != tc.wantReason {
+					t.Fatalf("unexpected completed job after retry: %+v", sj2)
+				}
+				tel.assertAttemptSequence(t,
+					struct{ outcome, reason string }{"failed", tc.wantReason},
+					struct{ outcome, reason string }{"success", ""},
+				)
+			})
+		}
+	})
+
+	t.Run("permanent_cancel_safe_reasons_and_joined_collapse_block_retry", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			workErr    error
+			wantReason string
+			wantStored string
+		}{
+			{"mail_rejected_direct", river.JobCancel(mailworker.ErrRejected), "mail_rejected", "JobCancelError: mail_rejected"},
+			{"mail_conflict_wrapped", fmt.Errorf("conflict %s: %w", privateMarker, river.JobCancel(mailworker.ErrConflict)), "mail_conflict", "JobCancelError: mail_conflict"},
+			{"payment_rejected_wrapped", river.JobCancel(fmt.Errorf("card %s: %w", privateMarker, payenqueue.ErrRejected)), "payment_rejected", "JobCancelError: payment_rejected"},
+			{"custom_app_cancel_wrapped", river.JobCancel(fmt.Errorf("account %s: %w", privateMarker, mwReasonError("billing_account_closed"))), "billing_account_closed", "JobCancelError: billing_account_closed"},
+			{"joined_inside_cancel", river.JobCancel(errors.Join(mailworker.ErrRejected, errors.New(privateMarker))), "job_failed", "JobCancelError: job_failed"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reset(t)
+				tel := captureAttemptTelemetry(t)
+				id := enqueueMWJob(t, appPool, inserter, tc.name, 5, nil)
+				var workCalls, effects atomic.Int32
+				stop := startMiddlewareWorker(t, workerPool, &testMiddlewareWorker{
+					work: func(context.Context, *river.Job[mwArgs]) error {
+						workCalls.Add(1)
+						effects.Add(1)
+						return tc.workErr
+					},
+				}, 1)
+				pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond,
+					`SELECT state='cancelled' AND finalized_at IS NOT NULL FROM app.river_job WHERE id=$1`, id)
+				stop()
+
+				if workCalls.Load() != 1 || effects.Load() != 1 {
+					t.Fatalf("workCalls=%d effects=%d, want 1/1", workCalls.Load(), effects.Load())
+				}
+				sj := inspectJob(t, db, id)
+				if sj.state != "cancelled" || sj.attempt != 1 || !sj.finalized || sj.errorCount != 1 || sj.firstError != tc.wantStored {
+					t.Fatalf("unexpected cancelled job: %+v", sj)
+				}
+				tel.assertSingleAttempt(t, "cancelled", tc.wantReason)
+
+				var replayStart time.Time
+				check(t, db.QueryRow(t.Context(), `SELECT clock_timestamp()`).Scan(&replayStart))
+				replayStop := startMiddlewareWorker(t, workerPool, &testMiddlewareWorker{
+					work: func(context.Context, *river.Job[mwArgs]) error {
+						workCalls.Add(1)
+						effects.Add(1)
+						return nil
+					},
+				}, 1)
+				pgtest.AwaitSQL(t, db, 5*time.Second, 20*time.Millisecond,
+					`SELECT EXISTS (SELECT FROM app.river_leader WHERE expires_at > now())
+						AND EXISTS (SELECT FROM app.river_queue WHERE name = $1 AND updated_at >= $2)`, mwQueue, replayStart)
+				time.Sleep(150 * time.Millisecond)
+				replayStop()
+				if workCalls.Load() != 1 || effects.Load() != 1 {
+					t.Fatalf("cancelled job re-executed after restart: workCalls=%d effects=%d", workCalls.Load(), effects.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("unsafe_joined_unknown_malformed_and_typed_nil_reasons_fail_closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			workErr     error
+			wantOutcome string
+			wantReason  string
+		}{
+			{"joined_mail_and_private", errors.Join(mailworker.ErrUnconfirmed, errors.New(privateMarker)), "failed", "job_failed"},
+			{"joined_cancel_and_private", errors.Join(river.JobCancel(mailworker.ErrRejected), errors.New(privateMarker)), "failed", "job_failed"},
+			{"unknown_private_error", errors.New("raw provider body " + privateMarker), "failed", "job_failed"},
+			{"invalid_token_with_marker", mwReasonError("INVALID_" + privateMarker), "failed", "job_failed"},
+			{"wrapping_reason_error", mwWrappingReasonError{code: "billing_ledger_pending", err: errors.New(privateMarker)}, "failed", "job_failed"},
+			{"typed_nil_reason_error", (*mwPtrReasonError)(nil), "failed", "job_failed"},
+			{"wrapped_typed_nil_cancel_error", fmt.Errorf("private %s: %w", privateMarker, (*river.JobCancelError)(nil)), "failed", "job_failed"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reset(t)
+				tel := captureAttemptTelemetry(t)
+				id := enqueueMWJob(t, appPool, inserter, tc.name, 1, nil)
+				var workCalls atomic.Int32
+				stop := startMiddlewareWorker(t, workerPool, &testMiddlewareWorker{
+					work: func(context.Context, *river.Job[mwArgs]) error {
+						workCalls.Add(1)
+						return tc.workErr
+					},
+				}, 1)
+				pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond,
+					`SELECT state='discarded' AND finalized_at IS NOT NULL FROM app.river_job WHERE id=$1`, id)
+				stop()
+
+				if workCalls.Load() != 1 {
+					t.Fatalf("workCalls=%d, want 1", workCalls.Load())
+				}
+				sj := inspectJob(t, db, id)
+				if sj.state != "discarded" || sj.attempt != 1 || !sj.finalized || sj.errorCount != 1 || sj.firstError != tc.wantReason {
+					t.Fatalf("unexpected %s job: %+v", tc.name, sj)
+				}
+				tel.assertSingleAttempt(t, tc.wantOutcome, tc.wantReason)
+			})
+		}
+	})
+
+	t.Run("post_work_safe_and_joined_reasons_cancel_without_replay", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			postErr    error
+			wantReason string
+			wantStored string
+		}{
+			{"wrapped_safe_reason", fmt.Errorf("post-work %s: %w", privateMarker, mwReasonError("billing_post_commit_failed")), "billing_post_commit_failed", "JobCancelError: billing_post_commit_failed"},
+			{"joined_safe_reason", errors.Join(mwReasonError("billing_post_commit_failed"), errors.New(privateMarker)), "job_failed", "JobCancelError: job_failed"},
+			{"wrapped_typed_nil_cancel", fmt.Errorf("post-work %s: %w", privateMarker, (*river.JobCancelError)(nil)), "job_failed", "JobCancelError: job_failed"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reset(t)
+				tel := captureAttemptTelemetry(t)
+				id := enqueueMWJob(t, appPool, inserter, tc.name, 5, nil)
+				var workCalls, effects atomic.Int32
+				stop := startMiddlewareWorker(t, workerPool, &testMiddlewareWorker{
+					middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+						return []rivertype.WorkerMiddleware{
+							river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+								if err := next(ctx); err != nil {
+									return err
+								}
+								return tc.postErr
+							}),
+						}
+					},
+					work: func(context.Context, *river.Job[mwArgs]) error {
+						workCalls.Add(1)
+						effects.Add(1)
+						return nil
+					},
+				}, 1)
+				pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond,
+					`SELECT state='cancelled' AND finalized_at IS NOT NULL FROM app.river_job WHERE id=$1`, id)
+				stop()
+
+				if workCalls.Load() != 1 || effects.Load() != 1 {
+					t.Fatalf("workCalls=%d effects=%d, want 1/1", workCalls.Load(), effects.Load())
+				}
+				sj := inspectJob(t, db, id)
+				if sj.state != "cancelled" || sj.attempt != 1 || !sj.finalized || sj.errorCount != 1 || sj.firstError != tc.wantStored {
+					t.Fatalf("unexpected post-work %s job: %+v", tc.name, sj)
+				}
+				tel.assertSingleAttempt(t, "cancelled", tc.wantReason)
+
+				var replayStart time.Time
+				check(t, db.QueryRow(t.Context(), `SELECT clock_timestamp()`).Scan(&replayStart))
+				replayStop := startMiddlewareWorker(t, workerPool, &testMiddlewareWorker{
+					work: func(context.Context, *river.Job[mwArgs]) error {
+						workCalls.Add(1)
+						effects.Add(1)
+						return nil
+					},
+				}, 1)
+				pgtest.AwaitSQL(t, db, 5*time.Second, 20*time.Millisecond,
+					`SELECT EXISTS (SELECT FROM app.river_leader WHERE expires_at > now())
+						AND EXISTS (SELECT FROM app.river_queue WHERE name = $1 AND updated_at >= $2)`, mwQueue, replayStart)
+				time.Sleep(150 * time.Millisecond)
+				replayStop()
+				if workCalls.Load() != 1 || effects.Load() != 1 {
+					t.Fatalf("post-work cancelled job replayed committed effect: workCalls=%d effects=%d", workCalls.Load(), effects.Load())
+				}
+			})
+		}
 	})
 }

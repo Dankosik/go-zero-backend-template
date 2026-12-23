@@ -13,9 +13,7 @@ import (
 
 	"example.com/backend/internal/platform/event"
 	broker "example.com/backend/internal/platform/jetstream"
-	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/outbox/record"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
 )
 
@@ -54,13 +52,13 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[outbox.PublishEventV1]
 		return context.Canceled
 	}
 	if err != nil {
-		return jobs.ErrNotAuthorized
+		return ErrNotAuthorized
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var span trace.Span
 	active := trace.SpanContextFromContext(ctx)
-	approved := local.ParseTraceparent(pub.ApprovedTraceparent)
+	approved := correlation.ParseTraceparent(pub.ApprovedTraceparent)
 	if active.IsValid() && (job.Attempt > 1 || !approved.IsValid() || active.TraceID() == approved.TraceID()) {
 		ctx, span = otel.Tracer("messaging").Start(ctx, "outbox.publish")
 	} else {
@@ -77,15 +75,15 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[outbox.PublishEventV1]
 		for ; err != nil; err = errors.Unwrap(err) {
 			switch err {
 			case broker.ErrUnavailable: //nolint:errorlint // single-chain unwrap intentionally refuses joined errors
-				return jobs.ErrBrokerUnavailable
+				return ErrUnavailable
 			case broker.ErrRejected:
-				return jobs.ErrRejected
+				return ErrRejected
 			}
 		}
-		return jobs.ErrUnconfirmed
+		return ErrUnconfirmed
 	}
 	if ack == nil || ack.Stream != pub.Destination || ack.Sequence == 0 {
-		return jobs.ErrUnconfirmed
+		return ErrUnconfirmed
 	}
 	return river.MetadataSet(ctx, "publication", confirmation{ack.Stream, ack.Sequence, ack.Duplicate})
 }
