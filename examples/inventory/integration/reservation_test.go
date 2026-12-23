@@ -35,10 +35,10 @@ type warehouse struct {
 
 func newWarehouse(t *testing.T) *warehouse {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
 	cluster := pgtest.Start(t)
 	cluster.Provision(t, "..", "inventory", "app")
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 	admin, err := pgxpool.New(ctx, cluster.AdminDSN("inventory"))
 	if err != nil {
 		t.Fatal(err)
