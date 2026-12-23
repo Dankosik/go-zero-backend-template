@@ -3,12 +3,14 @@ package repair
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/riverqueue/river"
 
@@ -114,14 +116,41 @@ func (c Case) snapshot() claim {
 	return claim{c.State, c.Attempt, c.Confirmed, c.Publication.Binding()}
 }
 
+func LoadPublication(ctx context.Context, pool *pgxpool.Pool, jobID int64, state string, attempt int) (outbox.PublishEventV1, error) {
+	var args []byte
+	err := pool.QueryRow(ctx, `SELECT args FROM app.river_job
+		WHERE id=$1 AND kind=$2 AND queue=$3 AND state=$4 AND attempt=$5`,
+		jobID, outbox.Kind, outbox.Queue, state, attempt).Scan(&args)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return outbox.PublishEventV1{}, ErrIneligible
+	}
+	if err != nil {
+		return outbox.PublishEventV1{}, err
+	}
+	return decodePublication(args)
+}
+
+func decodePublication(args []byte) (outbox.PublishEventV1, error) {
+	var pub outbox.PublishEventV1
+	if err := json.Unmarshal(args, &pub); err != nil {
+		return outbox.PublishEventV1{}, ErrIneligible
+	}
+	return pub, nil
+}
+
 func Lock(ctx context.Context, tx pgx.Tx, jobID int64) (Case, error) {
 	c := Case{locked: tx, jobID: jobID}
+	var args []byte
 	err := tx.QueryRow(ctx, `SELECT state::text, attempt, metadata ? 'publication', args
 		FROM app.river_job WHERE id=$1 AND kind=$2 AND queue=$3 AND state IN ('cancelled', 'discarded')
-		FOR UPDATE`, jobID, outbox.Kind, outbox.Queue).Scan(&c.State, &c.Attempt, &c.Confirmed, &c.Publication)
+		FOR UPDATE`, jobID, outbox.Kind, outbox.Queue).Scan(&c.State, &c.Attempt, &c.Confirmed, &args)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Case{}, ErrIneligible
 	}
+	if err != nil {
+		return Case{}, err
+	}
+	c.Publication, err = decodePublication(args)
 	if err != nil {
 		return Case{}, err
 	}

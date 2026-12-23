@@ -12,6 +12,7 @@ import (
 
 	eventsrepair "example.com/backend/examples/invitations/events/repair"
 	outboxrepair "example.com/backend/internal/platform/outbox/repair"
+	"example.com/backend/internal/platform/recovery"
 )
 
 func TestRepairConfigAndApproval(t *testing.T) {
@@ -96,8 +97,12 @@ func TestRepairConfigAndApproval(t *testing.T) {
 				}
 				cfg = eventsrepair.Config{Operator: "ops-invitations", ApprovalFile: writeApproval(tc.name+".json", b, 0o600)}
 			}
-			if _, err := eventsrepair.LoadApproval(cfg); !errors.Is(err, outboxrepair.ErrIneligible) {
-				t.Fatalf("LoadApproval(%s) = %v, want ErrIneligible", tc.name, err)
+			want := recovery.ErrApproval
+			if tc.mod != nil {
+				want = outboxrepair.ErrIneligible
+			}
+			if _, err := eventsrepair.LoadApproval(cfg); !errors.Is(err, want) {
+				t.Fatalf("LoadApproval(%s) = %v, want %v", tc.name, err, want)
 			}
 		})
 	}

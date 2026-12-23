@@ -27,6 +27,9 @@ func TestPublicationRepairConfig(t *testing.T) {
 		want string
 	}{
 		{recovery.ErrConfig, recovery.ErrConfig.Error()},
+		{recovery.ErrUsage, "recovery_usage_invalid"},
+		{recovery.ErrApproval, "recovery_approval_invalid"},
+		{errors.Join(postgres.ErrCommitUnknown, errors.New("sensitive-sql-detail")), "publication_repair_commit_unknown"},
 		{postgres.ErrConfig, recovery.ErrConfig.Error()},
 		{jetstream.ErrConfig, recovery.ErrConfig.Error()},
 		{eventsrepair.ErrAccess, eventsrepair.ErrAccess.Error()},
@@ -34,8 +37,8 @@ func TestPublicationRepairConfig(t *testing.T) {
 		{outboxrepair.ErrHistory, outboxrepair.ErrHistory.Error()},
 		{errors.New("sensitive-sql-detail"), "publication_repair_unavailable"},
 	} {
-		if got := errorReason(tc.err); got != tc.want {
-			t.Fatalf("errorReason(%v) = %q, want %q", tc.err, got, tc.want)
+		if got := publicError(tc.err).Error(); got != tc.want {
+			t.Fatalf("publicError(%v) = %q, want %q", tc.err, got, tc.want)
 		}
 	}
 }

@@ -665,9 +665,18 @@ func TestEventMailReconcileAndRedrive(t *testing.T) {
 
 	var del2 string
 	check(t, mailAdmin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", inv2).Scan(&del2))
+	_, err = mailAdmin.Exec(ctx, `UPDATE app.river_job SET max_attempts=1
+		WHERE queue='mail' AND args @> jsonb_build_object('delivery_id', $1::text)`, del2)
+	check(t, err)
 	mailSrv.QueueFor(del2, mailtest.Action{DropAfterAccept: true})
-	runMailWorkerUntil(`SELECT status='uncertain' AND attempt_count=1 AND uncertain_since IS NOT NULL FROM app.mail_deliveries WHERE delivery_id=$1`, del2)
+	runMailWorkerUntil(`SELECT d.status='uncertain' AND d.attempt_count=1 AND d.uncertain_since IS NOT NULL
+		AND j.state='discarded' AND j.attempt=1 FROM app.mail_deliveries d
+		JOIN app.river_job j ON j.args @> jsonb_build_object('delivery_id', d.delivery_id::text)
+		WHERE d.delivery_id=$1`, del2)
 	callsAfterUncertain := mailSrv.Calls()
+	if sent, ok := mailSrv.ByKey(del2); !ok || len(sent.To) != 1 || sent.To[0] != secondEmail || callsAfterUncertain != 2 {
+		t.Fatalf("lost response should leave one accepted mail for each invitation, calls=%d", callsAfterUncertain)
+	}
 
 	check(t, inbox.Process(ctx, mailWorkerPool, deliv2, applyFn))
 	dupEvt2 := uuid.Must(uuid.NewV7())
@@ -678,7 +687,7 @@ func TestEventMailReconcileAndRedrive(t *testing.T) {
 	}, applyFn))
 	expect(t, mailAdmin, `SELECT status='uncertain' AND attempt_count=1 AND uncertain_since IS NOT NULL
 		FROM app.mail_deliveries WHERE delivery_id=$1`, del2)
-	expect(t, mailAdmin, `SELECT count(*)=1 FROM app.river_job WHERE queue='mail'
+	expect(t, mailAdmin, `SELECT count(*)=1 AND bool_and(state='discarded' AND attempt=1) FROM app.river_job WHERE queue='mail'
 		AND args @> jsonb_build_object('delivery_id', $1::text)`, del2)
 	if mailSrv.Calls() != callsAfterUncertain {
 		t.Fatalf("replay resumed uncertain mail: calls=%d want %d", mailSrv.Calls(), callsAfterUncertain)
