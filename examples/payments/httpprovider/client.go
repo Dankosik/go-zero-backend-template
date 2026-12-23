@@ -2,6 +2,7 @@ package httpprovider
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -18,11 +19,11 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	payenqueue "example.com/backend/examples/payments/enqueue"
 	"example.com/backend/examples/payments/provider"
 	jobs "example.com/backend/internal/platform/jobs/enqueue"
+	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/secretfile"
 	"example.com/backend/internal/platform/tlsroots"
 )
@@ -38,6 +39,7 @@ const (
 	maxWorkersLimit          = 10
 	minTimeoutMillis         = 100
 	maxTimeoutMillis         = 7000
+	maxBaseURLLen            = 360
 )
 
 var accountPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
@@ -57,10 +59,7 @@ type Config struct {
 }
 
 func (c Config) WorkerLimit() int {
-	if c.MaxWorkers == 0 {
-		return defaultMaxWorkers
-	}
-	return c.MaxWorkers
+	return cmp.Or(c.MaxWorkers, defaultMaxWorkers)
 }
 
 func (c Config) Timeout() time.Duration {
@@ -83,10 +82,7 @@ type Client struct {
 }
 
 func New(cfg Config) (*Client, error) {
-	name := cfg.ProviderName
-	if name == "" {
-		name = defaultProviderName
-	}
+	name := cmp.Or(cfg.ProviderName, defaultProviderName)
 	if !accountPattern.MatchString(name) {
 		return nil, jobs.ErrConfig
 	}
@@ -95,6 +91,10 @@ func New(cfg Config) (*Client, error) {
 		return nil, jobs.ErrConfig
 	}
 	if !accountPattern.MatchString(cfg.AccountID) {
+		return nil, jobs.ErrConfig
+	}
+	dedupeScope := name + "|" + parsedURL + "|" + cfg.AccountID
+	if len(dedupeScope) > provider.MaxDedupeScopeBytes {
 		return nil, jobs.ErrConfig
 	}
 	if cfg.RequestTimeoutMillis != 0 && (cfg.RequestTimeoutMillis < minTimeoutMillis || cfg.RequestTimeoutMillis > maxTimeoutMillis) {
@@ -149,7 +149,7 @@ func New(cfg Config) (*Client, error) {
 	return &Client{
 		providerName:      name,
 		baseURL:           parsedURL,
-		dedupeScope:       name + "|" + parsedURL + "|" + cfg.AccountID,
+		dedupeScope:       dedupeScope,
 		apiKey:            apiKey,
 		timeout:           timeout,
 		idempotencyWindow: idemWindow,
@@ -314,84 +314,51 @@ func (c *Client) Inquire(ctx context.Context, paymentID, providerChargeID string
 			Code: payenqueue.ErrProviderUnavailable,
 		}
 	}
-	var endpoint string
 	if providerChargeID != "" {
-		if providerChargeID == "." || providerChargeID == ".." || strings.ContainsAny(providerChargeID, "/?#\r\n\x00") {
-			return provider.InquiryResult{}, &provider.Error{
-				Kind: provider.OutcomeConflict,
-				Code: payenqueue.ErrConflict,
-			}
-		}
-		endpoint = c.baseURL + "/v1/charges/" + url.PathEscape(providerChargeID)
-	} else {
-		if !c.lookupByRef {
-			return provider.InquiryResult{}, &provider.Error{
-				Kind: provider.OutcomeInquiryUnavailable,
-				Code: payenqueue.ErrReconciliationRequired,
-			}
-		}
-		endpoint = c.baseURL + "/v1/charges?merchant_ref=" + url.QueryEscape(paymentID)
+		return c.inquireByID(ctx, paymentID, providerChargeID)
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
-	if err != nil {
-		return provider.InquiryResult{}, &provider.Error{
-			Kind: provider.OutcomeInquiryUnavailable,
-			Code: payenqueue.ErrProviderUnavailable,
-		}
-	}
-	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
-	httpReq.Header.Set("Accept", "application/json")
-	httpReq.Header.Set("User-Agent", userAgent)
+	return c.inquireByMerchantRef(ctx, paymentID)
+}
 
-	resp, err := c.http.Do(httpReq)
-	if err != nil {
-		return provider.InquiryResult{}, &provider.Error{
-			Kind: provider.OutcomeInquiryUnavailable,
-			Code: payenqueue.ErrProviderUnavailable,
-		}
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	if readErr != nil {
-		return provider.InquiryResult{}, &provider.Error{
-			Kind: provider.OutcomeInquiryUnavailable,
-			Code: payenqueue.ErrProviderUnavailable,
-		}
-	}
-	if len(raw) > maxResponseBytes {
-		return provider.InquiryResult{}, invalidReply()
-	}
-	if resp.StatusCode == http.StatusNotFound {
-		return provider.InquiryResult{Found: false}, nil
-	}
-	if resp.StatusCode == http.StatusConflict {
+func (c *Client) inquireByID(ctx context.Context, paymentID, providerChargeID string) (provider.InquiryResult, error) {
+	if providerChargeID == "." || providerChargeID == ".." || strings.ContainsAny(providerChargeID, "/?#\r\n\x00") {
 		return provider.InquiryResult{}, &provider.Error{
 			Kind: provider.OutcomeConflict,
 			Code: payenqueue.ErrConflict,
 		}
 	}
-	if resp.StatusCode != http.StatusOK {
-		return provider.InquiryResult{}, classifyInquiryFailure(resp.StatusCode)
+	raw, found, err := c.inquireRaw(ctx, c.baseURL+"/v1/charges/"+url.PathEscape(providerChargeID))
+	if err != nil || !found {
+		return provider.InquiryResult{Found: false}, err
 	}
-	if providerChargeID != "" {
-		var wc wireCharge
-		if err := json.Unmarshal(raw, &wc); err != nil {
-			return provider.InquiryResult{}, invalidReply()
-		}
-		res, err := c.parseCharge(wc, false)
-		if err != nil {
-			return provider.InquiryResult{}, err
-		}
-		if res.ProviderChargeID != providerChargeID || res.MerchantRef != paymentID {
-			return provider.InquiryResult{}, &provider.Error{
-				Kind: provider.OutcomeConflict,
-				Code: payenqueue.ErrConflict,
-			}
-		}
-		return provider.InquiryResult{Found: true, Charge: res}, nil
+	var wc wireCharge
+	if err := json.Unmarshal(raw, &wc); err != nil {
+		return provider.InquiryResult{}, invalidReply()
 	}
+	res, err := c.parseCharge(wc, false)
+	if err != nil {
+		return provider.InquiryResult{}, err
+	}
+	if res.ProviderChargeID != providerChargeID || res.MerchantRef != paymentID {
+		return provider.InquiryResult{}, &provider.Error{
+			Kind: provider.OutcomeConflict,
+			Code: payenqueue.ErrConflict,
+		}
+	}
+	return provider.InquiryResult{Found: true, Charge: res}, nil
+}
 
+func (c *Client) inquireByMerchantRef(ctx context.Context, paymentID string) (provider.InquiryResult, error) {
+	if !c.lookupByRef {
+		return provider.InquiryResult{}, &provider.Error{
+			Kind: provider.OutcomeInquiryUnavailable,
+			Code: payenqueue.ErrReconciliationRequired,
+		}
+	}
+	raw, found, err := c.inquireRaw(ctx, c.baseURL+"/v1/charges?merchant_ref="+url.QueryEscape(paymentID))
+	if err != nil || !found {
+		return provider.InquiryResult{Found: false}, err
+	}
 	var list listChargesResponse
 	if err := json.Unmarshal(raw, &list); err != nil || list.Charges == nil {
 		return provider.InquiryResult{}, invalidReply()
@@ -416,6 +383,52 @@ func (c *Client) Inquire(ctx context.Context, paymentID, providerChargeID string
 		}
 	}
 	return provider.InquiryResult{Found: true, Charge: res}, nil
+}
+
+func (c *Client) inquireRaw(ctx context.Context, endpoint string) ([]byte, bool, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
+	if err != nil {
+		return nil, false, &provider.Error{
+			Kind: provider.OutcomeInquiryUnavailable,
+			Code: payenqueue.ErrProviderUnavailable,
+		}
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	httpReq.Header.Set("Accept", "application/json")
+	httpReq.Header.Set("User-Agent", userAgent)
+
+	resp, err := c.http.Do(httpReq)
+	if err != nil {
+		return nil, false, &provider.Error{
+			Kind: provider.OutcomeInquiryUnavailable,
+			Code: payenqueue.ErrProviderUnavailable,
+		}
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if readErr != nil {
+		return nil, false, &provider.Error{
+			Kind: provider.OutcomeInquiryUnavailable,
+			Code: payenqueue.ErrProviderUnavailable,
+		}
+	}
+	if len(raw) > maxResponseBytes {
+		return nil, false, invalidReply()
+	}
+	switch resp.StatusCode {
+	case http.StatusNotFound:
+		return nil, false, nil
+	case http.StatusConflict:
+		return nil, false, &provider.Error{
+			Kind: provider.OutcomeConflict,
+			Code: payenqueue.ErrConflict,
+		}
+	case http.StatusOK:
+		return raw, true, nil
+	default:
+		return nil, false, classifyInquiryFailure(resp.StatusCode)
+	}
 }
 
 func (c *Client) VerifyCharge(ctx context.Context, paymentID, providerChargeID string) (provider.VerifiedCharge, error) {
@@ -524,7 +537,7 @@ func classifyInquiryFailure(status int) error {
 }
 
 func cleanWireField(s string) bool {
-	return s != "" && len(s) <= 128 && strings.TrimSpace(s) == s && utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0
+	return strict.CleanBounded(s, provider.MaxDeclineCodeBytes)
 }
 
 func isDialError(err error) bool {
@@ -536,7 +549,7 @@ func isDialError(err error) bool {
 }
 
 func validateBaseURL(raw string) (string, error) {
-	if strings.ContainsAny(raw, "|?# \t\r\n") || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
+	if strings.ContainsAny(raw, "|?# \t\r\n") || strings.ContainsFunc(raw, unicode.IsControl) {
 		return "", errors.New("invalid base url")
 	}
 	u, err := url.Parse(raw)
@@ -546,7 +559,7 @@ func validateBaseURL(raw string) (string, error) {
 	u.Scheme = "https"
 	u.Host = strings.ToLower(u.Host)
 	normalized := strings.TrimRight(u.String(), "/")
-	if len(normalized) > 360 {
+	if len(normalized) > maxBaseURLLen {
 		return "", errors.New("invalid base url")
 	}
 	return normalized, nil

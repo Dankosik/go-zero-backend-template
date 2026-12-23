@@ -19,15 +19,15 @@ import (
 )
 
 func customers(pool *pgxpool.Pool) browser.Accounts {
-	return func(ctx context.Context, issuer, subject string, login bool) (uuid.UUID, error) {
-		if login {
+	return func(ctx context.Context, q browser.AccountQuery) (uuid.UUID, error) {
+		if q.Provision {
 			_, err := pool.Exec(ctx, `INSERT INTO customers (issuer, subject) VALUES ($1, $2)
-				ON CONFLICT (issuer, subject) DO NOTHING`, issuer, subject)
+				ON CONFLICT (issuer, subject) DO NOTHING`, q.Issuer, q.Subject)
 			if err != nil {
 				return uuid.Nil, err
 			}
 		}
-		id, err := svc.CustomerID(ctx, pool, issuer, subject)
+		id, err := svc.CustomerID(ctx, pool, q.Issuer, q.Subject)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return uuid.Nil, browser.ErrForbidden
 		}

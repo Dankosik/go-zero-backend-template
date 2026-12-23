@@ -126,6 +126,28 @@ func TestPublishRequiresStableIdentity(t *testing.T) {
 	if _, err := c.Publish(t.Context(), "SAMPLE", msg); !errors.Is(err, ErrConfig) {
 		t.Fatal("accepted conflicting IDs")
 	}
+	msg.Header.Set(js.MsgIDHeader, "a")
+	if _, err := c.Publish(t.Context(), "SAMPLE", msg); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("zero client Publish got %v, want ErrUnavailable", err)
+	}
+	var nilClient *Client
+	if _, err := nilClient.Publish(t.Context(), "SAMPLE", msg); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("nil client Publish got %v, want ErrUnavailable", err)
+	}
+	if _, err := c.Bind(t.Context(), ConsumerSpec{
+		Stream:        "SAMPLE",
+		Durable:       "DURABLE",
+		Subject:       "sample.created.v1",
+		HandlerBudget: time.Second,
+	}); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("zero client Bind got %v, want ErrUnavailable", err)
+	}
+	if err := c.Drain(t.Context()); !errors.Is(err, ErrDrain) {
+		t.Fatalf("zero client Drain got %v, want ErrDrain", err)
+	}
+	if err := nilClient.Drain(t.Context()); !errors.Is(err, ErrDrain) {
+		t.Fatalf("nil client Drain got %v, want ErrDrain", err)
+	}
 }
 
 type fakeMode uint8

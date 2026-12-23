@@ -43,12 +43,17 @@ func (s *gooseState) applyDirective(line []byte, text string) bool {
 			return false
 		}
 		s.concurrent = true
-	case "-- +goose StatementBegin", "-- +goose StatementEnd":
-		if !s.up || s.concurrent || s.block == strings.HasSuffix(text, "Begin") {
+	case "-- +goose StatementBegin":
+		if !s.up || s.concurrent || s.block {
 			return false
 		}
-		s.block = !s.block
-		if !s.block && !s.down {
+		s.block = true
+	case "-- +goose StatementEnd":
+		if !s.up || s.concurrent || !s.block {
+			return false
+		}
+		s.block = false
+		if !s.down {
 			s.sections = append(s.sections, s.body.String())
 			s.body.Reset()
 		}
@@ -62,7 +67,8 @@ func validateUp(data []byte) (string, bool) {
 	var state gooseState
 	for line := range bytes.Lines(data) {
 		text := strings.TrimSpace(string(line))
-		if strings.HasPrefix(text, "--") && strings.Contains(strings.ToLower(text), "+goose") {
+		hasGoose := strings.Contains(strings.ToLower(text), "+goose")
+		if strings.HasPrefix(text, "--") && hasGoose {
 			if !state.applyDirective(line, text) {
 				return "", false
 			}
@@ -71,7 +77,7 @@ func validateUp(data []byte) (string, bool) {
 		if !state.up && (text == "" || strings.HasPrefix(text, "--")) {
 			continue
 		}
-		if !state.up || strings.Contains(strings.ToLower(text), "+goose") {
+		if !state.up || hasGoose {
 			return "", false
 		}
 		state.body.Write(line)
@@ -160,8 +166,10 @@ func unquotedSQL(sql string) (string, bool) {
 		case strings.HasPrefix(sql[i:], "/*"):
 			return "", false
 		case strings.HasPrefix(sql[i:], "--"):
-			for i < len(sql) && sql[i] != '\n' && sql[i] != '\r' {
-				i++
+			if nl := strings.IndexAny(sql[i:], "\r\n"); nl >= 0 {
+				i += nl
+			} else {
+				i = len(sql)
 			}
 			continue
 		case c == '$':

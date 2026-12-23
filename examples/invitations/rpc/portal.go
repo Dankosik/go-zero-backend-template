@@ -18,6 +18,7 @@ import (
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -67,12 +68,12 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := identity.Caller(r.Context())
 		if !ok {
-			web.ObserveAccess(w, "unknown", "missing_caller")
+			web.ObserveAccess(w, local.CallerUnknown, local.AccessMissingCaller)
 			web.Problem(w, http.StatusInternalServerError)
 			return
 		}
 		if !caller.HasScope(string(svc.CreateInvitation)) || !caller.HasScope(string(svc.GetInvitation)) {
-			web.ObserveAccess(w, "user", "action_denied")
+			web.ObserveAccess(w, local.CallerUser, local.AccessActionDenied)
 			web.Problem(w, http.StatusForbidden)
 			return
 		}
@@ -85,7 +86,7 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 		if !web.Decode(w, r, limit, &req) {
 			return
 		}
-		if req.Email == nil || !validEmail(*req.Email) {
+		if req.Email == nil || !strict.ValidBareEmail(*req.Email) {
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
@@ -104,14 +105,19 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 			Email:          new(*req.Email),
 		}, grpc.PerRPCCredentials(creds), grpc.Trailer(&trailer))
 		if err != nil {
-			delegation.WriteRPCWriteProblem(w, r, creds, trailer, now, err)
+			delegation.WriteRPCWriteProblem(w, r, delegation.RPCFailure{
+				Err:     err,
+				Creds:   creds,
+				Trailer: trailer,
+				Now:     now,
+			})
 			return
 		}
-		if !validUUID(reply.GetId()) {
+		if !strict.ValidUUID(reply.GetId()) {
 			web.Problem(w, http.StatusBadGateway)
 			return
 		}
-		web.ObserveAccess(w, "user", "allowed")
+		web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
 		web.JSON(w, http.StatusCreated, types.Created{ID: reply.GetId()}, "/v1/invitations/"+reply.GetId())
 	}
 }
@@ -121,12 +127,12 @@ func getPortalHandler(target string, now func() time.Time, exchanger *delegation
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := identity.Caller(r.Context())
 		if !ok {
-			web.ObserveAccess(w, "unknown", "missing_caller")
+			web.ObserveAccess(w, local.CallerUnknown, local.AccessMissingCaller)
 			web.Problem(w, http.StatusInternalServerError)
 			return
 		}
 		if !caller.HasScope(string(svc.GetInvitation)) {
-			web.ObserveAccess(w, "user", "action_denied")
+			web.ObserveAccess(w, local.CallerUser, local.AccessActionDenied)
 			web.Problem(w, http.StatusForbidden)
 			return
 		}
@@ -134,7 +140,7 @@ func getPortalHandler(target string, now func() time.Time, exchanger *delegation
 		if !bind(w, r, 0, &req) {
 			return
 		}
-		if !validUUID(req.ID) || r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 {
+		if !strict.ValidUUID(req.ID) || r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 {
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
@@ -152,14 +158,19 @@ func getPortalHandler(target string, now func() time.Time, exchanger *delegation
 			Id: new(req.ID),
 		}, grpc.PerRPCCredentials(creds), grpc.Trailer(&trailer))
 		if err != nil {
-			delegation.WriteRPCReadProblem(w, r, creds, trailer, now, err)
+			delegation.WriteRPCReadProblem(w, r, delegation.RPCFailure{
+				Err:     err,
+				Creds:   creds,
+				Trailer: trailer,
+				Now:     now,
+			})
 			return
 		}
-		if reply.GetId() != req.ID || !validEmail(reply.GetEmail()) {
+		if reply.GetId() != req.ID || !strict.ValidBareEmail(reply.GetEmail()) {
 			web.Problem(w, http.StatusBadGateway)
 			return
 		}
-		web.ObserveAccess(w, "user", "allowed")
+		web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
 		web.JSON(w, http.StatusOK, types.Invitation{ID: reply.GetId(), Email: reply.GetEmail()}, "")
 	}
 }

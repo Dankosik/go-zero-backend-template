@@ -163,8 +163,8 @@ func TestExchangerConfigurationAndZeroValue(t *testing.T) {
 		{trust, identity.ExchangeConfig{ClientID: "portal", ClientSecret: "s", Timeout: 0, MaxBytes: 4096}},
 		{trust, identity.ExchangeConfig{ClientID: "portal", ClientSecret: "s", Timeout: time.Second, MaxBytes: 0}},
 	} {
-		if ex, err := identity.NewExchanger(tc.trust, tc.cfg); ex != nil || err == nil {
-			t.Fatal("accepted invalid exchanger configuration")
+		if ex, err := identity.NewExchanger(tc.trust, tc.cfg); ex != nil || !errors.Is(err, identity.ErrConfig) {
+			t.Fatalf("invalid exchanger configuration got (%v, %v), want ErrConfig", ex, err)
 		}
 	}
 }

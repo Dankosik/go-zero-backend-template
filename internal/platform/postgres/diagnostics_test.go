@@ -77,7 +77,13 @@ func TestObservePool(t *testing.T) {
 	_, cause := postgres.Classify(ctx, &pgconn.PgError{
 		Code: "42501", Message: "secret@example.test", Detail: "SELECT secret",
 	})
-	postgres.Observe(ctx, pool, "ledger postgres", "write", time.Millisecond, "unavailable", cause)
+	postgres.Observe(ctx, pool, postgres.Observation{
+		Message: "ledger postgres",
+		Phase:   "write",
+		Elapsed: time.Millisecond,
+		Outcome: "unavailable",
+		Cause:   cause,
+	})
 	var event map[string]any
 	if json.Unmarshal(logs.Bytes(), &event) != nil || bytes.Contains(logs.Bytes(), []byte("secret")) || bytes.Contains(logs.Bytes(), []byte("pgxTestCanary")) {
 		t.Fatal("diagnostic malformed or leaked sensitive data")

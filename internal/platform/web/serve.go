@@ -24,15 +24,15 @@ var (
 const (
 	headerLimit  = time.Second
 	writeReserve = 500 * time.Millisecond
+	wrapUp       = time.Second
+	shutdownPoll = 550 * time.Millisecond
+	cleanup      = time.Second
 )
 
 func ValidateHTTPS(c local.Server) error {
 	if err := c.Validate(); err != nil {
 		return err
 	}
-	const wrapUp = time.Second
-	const shutdownPoll = 550 * time.Millisecond
-	const cleanup = time.Second
 	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
 	setup := wrapUp + 2*min(timeout, headerLimit)
 	wait := time.Duration(c.ShutdownWaitMillis) * time.Millisecond
@@ -78,6 +78,12 @@ func configureServer(server *http.Server, c local.Server) {
 }
 
 func (s *Server) Serve(startup context.Context) error {
+	if s == nil || s.Routes == nil {
+		return errors.New("HTTP server is not initialized")
+	}
+	if startup == nil {
+		return errors.New("HTTP server startup requires a context")
+	}
 	routes, err := rest.NewServerless(s.Routes)
 	if err != nil {
 		return err
@@ -105,13 +111,38 @@ func (s *Server) Serve(startup context.Context) error {
 	if err != nil {
 		return ErrListen
 	}
-	return serveBound(startup, server, listener)
+	return serveBound(startup, server, listener, shutdownBudget(s.config))
 }
 
-func serveBound(startup context.Context, server *http.Server, listener net.Listener) error {
+func shutdownBudget(c local.Server) time.Duration {
+	timeout := time.Duration(c.TimeoutMillis) * time.Millisecond
+	header := min(timeout, headerLimit)
+	budget := max(2*header, timeout+writeReserve) + shutdownPoll
+	if wait := time.Duration(c.ShutdownWaitMillis) * time.Millisecond; wait > 0 {
+		return min(budget, max(writeReserve, wait-wrapUp-cleanup))
+	}
+	return budget
+}
+
+func shutdownServer(parent context.Context, server *http.Server, budget time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), budget)
+	defer cancel()
+	if err := server.Shutdown(ctx); err != nil {
+		return errors.Join(ErrServe, err, server.Close())
+	}
+	return nil
+}
+
+func serveBound(startup context.Context, server *http.Server, listener net.Listener, budget time.Duration) error {
+	if err := startup.Err(); err != nil {
+		return errors.Join(err, listener.Close())
+	}
+	if draining() {
+		return errors.Join(context.Canceled, listener.Close())
+	}
 	stopped := make(chan error, 1)
 	proc.AddShutdownListener(func() {
-		stopped <- server.Shutdown(context.WithoutCancel(startup))
+		stopped <- shutdownServer(startup, server, budget)
 	})
 	if err := startup.Err(); err != nil {
 		return errors.Join(err, listener.Close())
@@ -128,5 +159,8 @@ func serveBound(startup context.Context, server *http.Server, listener net.Liste
 	if errors.Is(err, http.ErrServerClosed) {
 		return <-stopped
 	}
-	return errors.Join(ErrServe, server.Shutdown(context.WithoutCancel(startup)))
+	if stopErr := shutdownServer(startup, server, budget); stopErr != nil {
+		return stopErr
+	}
+	return ErrServe
 }

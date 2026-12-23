@@ -13,7 +13,11 @@ import (
 	"example.com/backend/internal/platform/inbox/consume"
 )
 
-var Apply = inbox.Handle(drafted.Decode, record)
+var applyHandler = inbox.Handle(drafted.Decode, record)
+
+func Apply(ctx context.Context, tx pgx.Tx, d inbox.Delivery) error {
+	return applyHandler(ctx, tx, d)
+}
 
 func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	return inbox.CheckAccess(ctx, pool, `SELECT has_table_privilege('app.audit_entry', 'INSERT')`)

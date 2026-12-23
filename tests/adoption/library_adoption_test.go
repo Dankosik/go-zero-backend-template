@@ -107,7 +107,7 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 	required := []adoptiontest.RequiredTest{
 		{Package: module + "/internal/platform/endpoint", Test: "TestTarget"},
 		{Package: module + "/internal/platform/runtime", Test: "TestServerConfig"},
-		{Package: module + "/internal/platform/runtime", Test: "TestSafeLogWriterFiltersUnknownFieldsAndRawErrors"},
+		{Package: module + "/internal/platform/runtime/safelog", Test: "TestWriterFiltersUnknownFieldsAndRawErrors"},
 		{Package: module + "/internal/platform/runtime/correlation", Test: "TestParseTraceparentMatchesOTelExtractor"},
 		{Package: module + "/internal/platform/web", Test: "TestDecodeRejectsUnsupportedRepresentation"},
 		{Package: module + "/internal/platform/web", Test: "TestLocalServer"},

@@ -70,11 +70,17 @@ func TestBookingMailRecovery(t *testing.T) {
 
 	enqueue, err := producer.New()
 	check(t, err)
-	api, err := booking.NewAPIWithDelivery(local.Config{
-		Profile: "local", ListenOn: "127.0.0.1:8081", MaxConcurrent: 8,
-		TimeoutMillis: 2000, MaxBytes: 4096,
-	}, identity.Profile{ClientID: "booking-web", Audience: "booking-api"}, "booking.read", trust, appPool,
-		&booking.Delivery{AccessSQL: producer.AccessSQL, Enqueue: enqueue})
+	api, err := booking.NewAPI(booking.APIConfig{
+		Config: local.Config{
+			Profile: "local", ListenOn: "127.0.0.1:8081", MaxConcurrent: 8,
+			TimeoutMillis: 2000, MaxBytes: 4096,
+		},
+		Profile:  identity.Profile{ClientID: "booking-web", Audience: "booking-api"},
+		Scope:    "booking.read",
+		Trust:    trust,
+		Pool:     appPool,
+		Delivery: &booking.Delivery{AccessSQL: producer.AccessSQL, Enqueue: enqueue},
+	})
 	check(t, err)
 	server, err := rest.NewServerless(api.Routes)
 	check(t, err)

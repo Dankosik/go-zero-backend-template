@@ -2,16 +2,23 @@ package app_test
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/payments/internal/app"
 	"example.com/backend/examples/payments/internal/svc"
+	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/telemetry"
+	"example.com/backend/internal/platform/web"
 )
 
 func TestMountedPaymentValidationGuards(t *testing.T) {
@@ -179,5 +186,30 @@ func TestConfigRejectsTimeoutBelowWriteReserve(t *testing.T) {
 	cfg.TimeoutMillis = 2000
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("valid config failed: %v", err)
+	}
+}
+
+func TestFailureRedactsRawErrors(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{err: app.ErrConfig, want: "configuration_invalid"},
+		{err: fmt.Errorf("%w: %w", app.ErrConfig, telemetry.ErrConfig), want: "telemetry_config"},
+		{err: postgres.ErrConfig, want: "postgres_config"},
+		{err: postgres.ErrTarget, want: "postgres_target"},
+		{err: web.ErrListen, want: "listen_failed"},
+		{err: web.ErrServe, want: "serve_failed"},
+		{err: errors.Join(web.ErrServe, context.DeadlineExceeded), want: "serve_failed"},
+		{err: context.Canceled, want: "startup_canceled"},
+		{err: context.DeadlineExceeded, want: "startup_timeout"},
+		{err: &pgconn.PgError{Code: "57014"}, want: "postgres_timeout"},
+		{err: &pgconn.PgError{Code: "53300"}, want: "postgres_unavailable"},
+		{err: errors.New("raw pg password=secret"), want: "unexpected_error"},
+	}
+	for _, tc := range cases {
+		if got := app.Failure(tc.err); got != tc.want {
+			t.Fatalf("Failure(%v) = %q, want %q", tc.err, got, tc.want)
+		}
 	}
 }

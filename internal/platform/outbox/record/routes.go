@@ -21,7 +21,7 @@ func (r Routes) Record(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.
 	if err != nil {
 		return Recording{}, ErrInvalid
 	}
-	pub, err := Record(ctx, tx, client, r.destination(id), msg)
+	pub, err := recordWithIdentity(ctx, tx, client, r.destination(id), msg, id)
 	if err != nil {
 		return Recording{}, err
 	}

@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -17,12 +15,16 @@ import (
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/inbox/consume"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 const (
-	Stream          = "PAYMENTS"
-	LogicalConsumer = "inventory.payment_outcome"
-	DefaultDurable  = "INVENTORY_PAYMENT_OUTCOME"
+	Stream                      = "PAYMENTS"
+	LogicalConsumer             = "inventory.payment_outcome"
+	DefaultDurable              = "INVENTORY_PAYMENT_OUTCOME"
+	maxProviderNameOutcomeBytes = 64
+	maxDeclineCodeBytes         = 128
+	maxProviderChargeIDBytes    = 256
 
 	AccessSQL = `SELECT NOT pg_is_in_recovery()
 		AND NOT current_setting('transaction_read_only')::boolean
@@ -103,7 +105,7 @@ func Decode(msg event.Message) (event.Identity, Outcome, error) {
 	if id.Revision != 1 {
 		return event.Identity{}, Outcome{}, inbox.ErrInvalid
 	}
-	eventID, ok := parseCanonicalUUID(id.ID)
+	eventID, ok := strict.ParseUUID(id.ID)
 	if !ok {
 		return event.Identity{}, Outcome{}, inbox.ErrInvalid
 	}
@@ -111,10 +113,10 @@ func Decode(msg event.Message) (event.Identity, Outcome, error) {
 	if proto.Unmarshal(msg.Data, &pb) != nil {
 		return event.Identity{}, Outcome{}, inbox.ErrInvalid
 	}
-	tenantID, okTenant := parseCanonicalUUID(pb.GetTenantId())
-	paymentID, okPay := parseCanonicalUUID(pb.GetPaymentId())
-	reservationID, okRes := parseCanonicalUUID(pb.GetReservationId())
-	orderID, okOrder := parseCanonicalUUID(pb.GetOrderId())
+	tenantID, okTenant := strict.ParseUUID(pb.GetTenantId())
+	paymentID, okPay := strict.ParseUUID(pb.GetPaymentId())
+	reservationID, okRes := strict.ParseUUID(pb.GetReservationId())
+	orderID, okOrder := strict.ParseUUID(pb.GetOrderId())
 	if !okTenant || !okPay || !okRes || !okOrder || id.Entity != pb.GetReservationId() {
 		return event.Identity{}, Outcome{}, inbox.ErrInvalid
 	}
@@ -130,20 +132,20 @@ func Decode(msg event.Message) (event.Identity, Outcome, error) {
 	switch pb.GetStatus() {
 	case v1.PaymentOutcomeStatus_PAYMENT_OUTCOME_STATUS_SUCCEEDED:
 		if !isProviderEvidence(evidence) ||
-			!cleanBounded(pb.GetProviderName(), 64) ||
-			!cleanBounded(pb.GetProviderChargeId(), 256) ||
+			!strict.CleanBounded(pb.GetProviderName(), maxProviderNameOutcomeBytes) ||
+			!strict.CleanBounded(pb.GetProviderChargeId(), maxProviderChargeIDBytes) ||
 			pb.GetDeclineCode() != "" {
 			return event.Identity{}, Outcome{}, inbox.ErrInvalid
 		}
 		out.Outcome = stock.OutcomeConfirmed
 		out.Reason = stock.ReasonPaymentSettled
 	case v1.PaymentOutcomeStatus_PAYMENT_OUTCOME_STATUS_DECLINED:
-		if !cleanBounded(pb.GetDeclineCode(), 128) {
+		if !strict.CleanBounded(pb.GetDeclineCode(), maxDeclineCodeBytes) {
 			return event.Identity{}, Outcome{}, inbox.ErrInvalid
 		}
 		switch {
 		case isProviderEvidence(evidence):
-			if !cleanBounded(pb.GetProviderName(), 64) || !cleanBounded(pb.GetProviderChargeId(), 256) {
+			if !strict.CleanBounded(pb.GetProviderName(), maxProviderNameOutcomeBytes) || !strict.CleanBounded(pb.GetProviderChargeId(), maxProviderChargeIDBytes) {
 				return event.Identity{}, Outcome{}, inbox.ErrInvalid
 			}
 			out.Reason = stock.ReasonPaymentDeclined
@@ -278,14 +280,4 @@ func CheckStockAccess(ctx context.Context, pool *pgxpool.Pool) error {
 
 func isProviderEvidence(s string) bool {
 	return s == "provider_direct" || s == "provider_inquiry" || s == "operator_verified"
-}
-
-func parseCanonicalUUID(raw string) (uuid.UUID, bool) {
-	id, err := uuid.Parse(raw)
-	return id, err == nil && id != uuid.Nil && id.String() == raw
-}
-
-func cleanBounded(s string, maxLen int) bool {
-	return s != "" && len(s) <= maxLen && strings.TrimSpace(s) == s &&
-		utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0
 }

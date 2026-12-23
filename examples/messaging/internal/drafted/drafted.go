@@ -3,11 +3,11 @@ package drafted
 import (
 	"time"
 
-	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 
 	v1 "example.com/backend/examples/messaging/internal/gen/events/orders/v1"
 	"example.com/backend/internal/platform/event"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 const (
@@ -45,11 +45,14 @@ func Decode(m event.Message) (event.Identity, *v1.OrderDrafted, error) {
 	return id, payload, nil
 }
 
-type boundPublication interface {
+type BoundPublication interface {
 	BoundMessage(event.Binding) (event.Message, event.Identity, error)
 }
 
-func DecodePublication(pub boundPublication) (*v1.OrderDrafted, error) {
+func DecodePublication(pub BoundPublication) (*v1.OrderDrafted, error) {
+	if pub == nil {
+		return nil, event.ErrInvalid
+	}
 	m, id, err := pub.BoundMessage(binding)
 	if err != nil {
 		return nil, err
@@ -67,14 +70,9 @@ func decodePayload(id event.Identity, data []byte) (*v1.OrderDrafted, error) {
 }
 
 func Validate(p *v1.OrderDrafted) error {
-	if p == nil || !identifier(p.GetDraftId()) || !identifier(p.GetProductId()) || p.GetQuantity() <= 0 ||
+	if p == nil || !strict.ValidUUID(p.GetDraftId()) || !strict.ValidUUID(p.GetProductId()) || p.GetQuantity() <= 0 ||
 		p.AmountMinor == nil || p.GetAmountMinor() < 0 || p.GetCurrency() != "USD" || p.GetOfferRevision() <= 0 {
 		return event.ErrInvalid
 	}
 	return nil
-}
-
-func identifier(s string) bool {
-	id, err := uuid.Parse(s)
-	return err == nil && id != uuid.Nil && id.String() == s
 }

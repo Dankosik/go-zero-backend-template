@@ -1,6 +1,6 @@
 package svc
 
-import "github.com/google/uuid"
+import "example.com/backend/internal/platform/runtime/strict"
 
 type CallerKind string
 
@@ -39,12 +39,7 @@ func (c Caller) Candidate(action Action) (Actor, error) {
 }
 
 func (a Actor) valid() bool {
-	return validScopeID(a.TenantID) && validScopeID(a.PrincipalID)
-}
-
-func validScopeID(s string) bool {
-	id, err := uuid.Parse(s)
-	return err == nil && id != uuid.Nil && id.String() == s
+	return strict.ValidUUID(a.TenantID) && strict.ValidUUID(a.PrincipalID)
 }
 
 type Membership struct {

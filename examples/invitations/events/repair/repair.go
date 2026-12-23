@@ -7,17 +7,18 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/invitations/events/contract"
+	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/outbox/record"
 	outboxrepair "example.com/backend/internal/platform/outbox/repair"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/recovery"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 const (
@@ -85,12 +86,7 @@ type RowQuerier interface {
 }
 
 func (a Approval) Validate() error {
-	id, err := uuid.Parse(a.ID)
-	if err != nil || id == uuid.Nil || id.String() != a.ID {
-		return outboxrepair.ErrIneligible
-	}
-	evt, err := uuid.Parse(a.EventID)
-	if err != nil || evt.Version() != 7 || evt.Variant() != uuid.RFC4122 || evt.String() != a.EventID {
+	if !strict.ValidUUID(a.ID) || !event.ValidID(a.EventID) {
 		return outboxrepair.ErrIneligible
 	}
 	if a.JobID <= 0 || a.Attempt < 0 || (a.State != "cancelled" && a.State != "discarded") ||

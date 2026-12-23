@@ -76,7 +76,7 @@ func TestProjectionRepairAfterRestart(t *testing.T) {
 		var s subscriber
 		check(t, json.Unmarshal([]byte(config), &s))
 		_, store := worker(t, s.Database)
-		c, err := connect(t, s.Broker).Bind(ctx, "ORDERS", "PROJECTION_ORDERS", "orders.*.v1", inbox.HandlerBudget)
+		c, err := connect(t, s.Broker).Bind(ctx, jetstream.ConsumerSpec{Stream: "ORDERS", Durable: "PROJECTION_ORDERS", Subject: "orders.*.v1", HandlerBudget: inbox.HandlerBudget})
 		check(t, err)
 		check(t, store.Run(ctx, c, logical, s.Generation))
 		return

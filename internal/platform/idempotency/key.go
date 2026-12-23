@@ -3,18 +3,26 @@ package idempotency
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/google/uuid"
 )
+
+const canonicalUUIDLen = 36
 
 var ErrKey = errors.New("expected a single quoted nonzero UUID")
 
 func Key(header http.Header) (string, error) {
 	values := header.Values("Idempotency-Key")
-	if len(values) != 1 || len(values[0]) != 38 || values[0][0] != '"' || values[0][37] != '"' {
+	if len(values) != 1 {
 		return "", ErrKey
 	}
-	id, err := uuid.Parse(values[0][1:37])
+	raw, hasPrefix := strings.CutPrefix(values[0], `"`)
+	raw, hasSuffix := strings.CutSuffix(raw, `"`)
+	if !hasPrefix || !hasSuffix || len(raw) != canonicalUUIDLen {
+		return "", ErrKey
+	}
+	id, err := uuid.Parse(raw)
 	if err != nil || id == uuid.Nil {
 		return "", ErrKey
 	}

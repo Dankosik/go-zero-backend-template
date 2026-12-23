@@ -45,7 +45,19 @@ func New() *Set {
 	return &Set{entries: make(map[key]entry)}
 }
 
-func (s *Set) Add(name string, version int64, subjectSrc, textSrc, htmlSrc string) error {
+type Parts struct {
+	Subject string
+	Text    string
+	HTML    string
+}
+
+type Files struct {
+	Subject string
+	Text    string
+	HTML    string
+}
+
+func (s *Set) Add(name string, version int64, src Parts) error {
 	if s == nil || name == "" || version < 1 {
 		return ErrInvalid
 	}
@@ -56,15 +68,15 @@ func (s *Set) Add(name string, version int64, subjectSrc, textSrc, htmlSrc strin
 	if _, exists := s.entries[k]; exists {
 		return ErrInvalid
 	}
-	subj, err := texttmpl.New(name + ".subject").Option("missingkey=error").Parse(subjectSrc)
+	subj, err := texttmpl.New(name + ".subject").Option("missingkey=error").Parse(src.Subject)
 	if err != nil {
 		return err
 	}
-	txt, err := texttmpl.New(name + ".text").Option("missingkey=error").Parse(textSrc)
+	txt, err := texttmpl.New(name + ".text").Option("missingkey=error").Parse(src.Text)
 	if err != nil {
 		return err
 	}
-	htm, err := htmltmpl.New(name + ".html").Option("missingkey=error").Parse(htmlSrc)
+	htm, err := htmltmpl.New(name + ".html").Option("missingkey=error").Parse(src.HTML)
 	if err != nil {
 		return err
 	}
@@ -72,23 +84,23 @@ func (s *Set) Add(name string, version int64, subjectSrc, textSrc, htmlSrc strin
 	return nil
 }
 
-func (s *Set) AddFS(fsys fs.FS, name string, version int64, subjectPath, textPath, htmlPath string) error {
+func (s *Set) AddFS(fsys fs.FS, name string, version int64, paths Files) error {
 	if fsys == nil {
 		return ErrInvalid
 	}
-	subj, err := fs.ReadFile(fsys, subjectPath)
+	subj, err := fs.ReadFile(fsys, paths.Subject)
 	if err != nil {
 		return err
 	}
-	txt, err := fs.ReadFile(fsys, textPath)
+	txt, err := fs.ReadFile(fsys, paths.Text)
 	if err != nil {
 		return err
 	}
-	htm, err := fs.ReadFile(fsys, htmlPath)
+	htm, err := fs.ReadFile(fsys, paths.HTML)
 	if err != nil {
 		return err
 	}
-	return s.Add(name, version, string(subj), string(txt), string(htm))
+	return s.Add(name, version, Parts{Subject: string(subj), Text: string(txt), HTML: string(htm)})
 }
 
 func (s *Set) Render(name string, version int64, data any) (Rendered, error) {
@@ -109,10 +121,17 @@ func (s *Set) Render(name string, version int64, data any) (Rendered, error) {
 	if err := e.html.Execute(&htmlBuf, data); err != nil {
 		return Rendered{}, ErrInvalid
 	}
-	subject := strings.TrimRight(subjBuf.String(), "\r\n")
-	subject = strings.TrimSpace(subject)
-	text := strings.TrimSpace(textBuf.String())
-	html := strings.TrimSpace(htmlBuf.String())
+	return Rendered{
+		Subject: subjBuf.String(),
+		Text:    textBuf.String(),
+		HTML:    htmlBuf.String(),
+	}.Normalize()
+}
+
+func (r Rendered) Normalize() (Rendered, error) {
+	subject := strings.TrimSpace(r.Subject)
+	text := strings.TrimSpace(r.Text)
+	html := strings.TrimSpace(r.HTML)
 	if !validSubject(subject) || text == "" || html == "" ||
 		!utf8.ValidString(text) || !utf8.ValidString(html) ||
 		len(text)+len(html) > MaxBodyBytes {

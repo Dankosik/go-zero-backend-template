@@ -56,7 +56,13 @@ func TestBooking(t *testing.T) {
 	site, err := rest.NewServerless(app.Routes)
 	check(t, err)
 	c.ListenOn = "127.0.0.1:8081"
-	resource, err := booking.NewAPI(c, identity.Profile{ClientID: cfg.ClientID, Audience: cfg.Audience}, cfg.Scope, trust, pool)
+	resource, err := booking.NewAPI(booking.APIConfig{
+		Config:  c,
+		Profile: identity.Profile{ClientID: cfg.ClientID, Audience: cfg.Audience},
+		Scope:   cfg.Scope,
+		Trust:   trust,
+		Pool:    pool,
+	})
 	check(t, err)
 	api, err := rest.NewServerless(resource.Routes)
 	check(t, err)

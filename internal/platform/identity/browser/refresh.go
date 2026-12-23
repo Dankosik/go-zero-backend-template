@@ -135,20 +135,18 @@ func (s *Server) exchangeToken(ctx context.Context, pair tokens) (*oauth2.Token,
 	})
 	token, err := s.oauth.TokenSource(ctx, &oauth2.Token{RefreshToken: pair.Refresh}).Token()
 	if err != nil {
-		var response *oauth2.RetrieveError
-		switch {
-		case errors.As(err, &response):
+		if response, ok := errors.AsType[*oauth2.RetrieveError](err); ok {
 			if response.ErrorCode == "invalid_grant" {
 				record(ctx, "refresh", "invalid_grant")
 				return nil, identity.ErrInvalid
 			}
 			return nil, identity.ErrUnavailable
-		case !connected.Load():
-			return nil, errNotSent
-		default:
-			record(ctx, "refresh", "ambiguous")
-			return nil, identity.ErrInvalid
 		}
+		if !connected.Load() {
+			return nil, errNotSent
+		}
+		record(ctx, "refresh", "ambiguous")
+		return nil, identity.ErrInvalid
 	}
 	return token, nil
 }

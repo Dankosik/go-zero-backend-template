@@ -6,7 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
 	"example.com/backend/internal/platform/runtime/correlation"
@@ -90,5 +93,48 @@ func TestParseTraceparentMatchesOTelExtractor(t *testing.T) {
 		if !got.Equal(want) {
 			t.Errorf("ParseTraceparent(%q) = %+v, want %+v", raw, got, want)
 		}
+	}
+}
+
+func TestStartAttemptChildLinkAndNewRoot(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prev)
+		_ = tp.Shutdown(t.Context())
+	})
+
+	const parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa01234567-01"
+	remote := correlation.ParseTraceparent(parent)
+
+	activeCtx, active := tp.Tracer("local").Start(t.Context(), "caller")
+	defer active.End()
+
+	_, s1 := correlation.StartAttempt(activeCtx, correlation.Attempt{Scope: "test", Name: "first", Parent: parent}, trace.WithSpanKind(trace.SpanKindConsumer))
+	s1.End()
+	_, s2 := correlation.StartAttempt(activeCtx, correlation.Attempt{Scope: "test", Name: "retry", Parent: parent, Retry: true}, trace.WithSpanKind(trace.SpanKindConsumer))
+	s2.End()
+	_, s3 := correlation.StartAttempt(activeCtx, correlation.Attempt{Scope: "test", Name: "invalid", Parent: "bad"}, trace.WithSpanKind(trace.SpanKindConsumer))
+	s3.End()
+
+	ended := rec.Ended()
+	if len(ended) != 3 {
+		t.Fatalf("ended spans = %d, want 3", len(ended))
+	}
+	for i, sp := range ended {
+		if sp.SpanKind() != trace.SpanKindConsumer {
+			t.Fatalf("span[%d] kind = %v, want Consumer", i, sp.SpanKind())
+		}
+	}
+	if ended[0].Parent().TraceID() != remote.TraceID() || ended[0].Parent().SpanID() != remote.SpanID() || len(ended[0].Links()) != 0 {
+		t.Fatalf("first attempt parent=%+v links=%+v", ended[0].Parent(), ended[0].Links())
+	}
+	if ended[1].Parent().IsValid() || len(ended[1].Links()) != 1 || ended[1].Links()[0].SpanContext.TraceID() != remote.TraceID() || ended[1].Links()[0].SpanContext.SpanID() != remote.SpanID() {
+		t.Fatalf("retry attempt parent=%+v links=%+v", ended[1].Parent(), ended[1].Links())
+	}
+	if ended[2].Parent().IsValid() || len(ended[2].Links()) != 0 {
+		t.Fatalf("invalid parent span parent=%+v links=%+v", ended[2].Parent(), ended[2].Links())
 	}
 }

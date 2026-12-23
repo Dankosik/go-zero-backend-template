@@ -19,6 +19,7 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -27,28 +28,29 @@ func TestAccessInHTTPCompletion(t *testing.T) {
 	recorder := recordSpans(t)
 	wrap := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			web.ObserveAccess(w, "user", "allowed")
+			web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
 			ctx := logx.ContextWithFields(r.Context(), logx.Field("account", marker))
 			next(transparentWriter{w}, r.WithContext(ctx))
-			web.ObserveAccess(w, "service", "peer_denied")
+			web.ObserveAccess(w, local.CallerService, local.AccessPeerDenied)
 		}
 	}
 	for _, tc := range []struct {
-		kind, reason string
-		status       int
-		code         string
+		kind   local.CallerKind
+		reason local.AccessReason
+		status int
+		code   string
 	}{
-		{"unknown", "missing_caller", 401, "unauthorized"},
-		{"service", "caller_kind_denied", 403, "forbidden"},
-		{"delegated", "peer_denied", 403, "forbidden"},
-		{"delegated", "delegation_denied", 403, "forbidden"},
-		{"user", "action_denied", 403, "forbidden"},
-		{"user", "resource_denied", 404, "not_found"},
-		{"user", "replay_denied", 403, "forbidden"},
-		{"user", "source_unavailable", 503, "dependency_unavailable"},
-		{"user", "source_timeout", 504, "timeout"},
+		{local.CallerUnknown, local.AccessMissingCaller, 401, "unauthorized"},
+		{local.CallerService, local.AccessCallerKindDenied, 403, "forbidden"},
+		{local.CallerDelegated, local.AccessPeerDenied, 403, "forbidden"},
+		{local.CallerDelegated, local.AccessDelegationDenied, 403, "forbidden"},
+		{local.CallerUser, local.AccessActionDenied, 403, "forbidden"},
+		{local.CallerUser, local.AccessResourceDenied, 404, "not_found"},
+		{local.CallerUser, local.AccessReplayDenied, 403, "forbidden"},
+		{local.CallerUser, local.AccessSourceUnavailable, 503, "dependency_unavailable"},
+		{local.CallerUser, local.AccessSourceTimeout, 504, "timeout"},
 	} {
-		t.Run(tc.reason, func(t *testing.T) {
+		t.Run(string(tc.reason), func(t *testing.T) {
 			routes := rest.WithMiddlewares([]rest.Middleware{wrap}, rest.Route{Method: "POST", Path: "/items/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
 				web.ObserveAccess(w, tc.kind, tc.reason)
 				if tc.status == 503 {
@@ -67,9 +69,9 @@ func TestAccessInHTTPCompletion(t *testing.T) {
 			serve(w, r)
 			checkProblem(t, w, tc.status, tc.code)
 			checkCompletion(t, logs.Bytes(), "POST", "/items/:id", tc.status, tc.code, false)
-			checkAccessFields(t, logs.Bytes(), tc.kind, tc.reason)
+			checkAccessFields(t, logs.Bytes(), string(tc.kind), string(tc.reason))
 			public := fmt.Sprint(w.Result().Header, w.Body)
-			if strings.Contains(public, tc.reason) || strings.Contains(public+logs.String(), marker) {
+			if strings.Contains(public, string(tc.reason)) || strings.Contains(public+logs.String(), marker) {
 				t.Fatal("exposed private data")
 			}
 			spans := recorder.Ended()
@@ -83,13 +85,16 @@ func TestAccessInHTTPCompletion(t *testing.T) {
 func TestAccessDropsUnrecognizedValues(t *testing.T) {
 	const marker = "private-marker"
 	for _, tc := range []struct {
-		kind, reason, wantKind, wantReason string
+		kind       local.CallerKind
+		reason     local.AccessReason
+		wantKind   string
+		wantReason string
 	}{
-		{marker, "action_denied", "unknown", "action_denied"},
-		{"user", marker, "", ""},
+		{local.CallerKind(marker), local.AccessActionDenied, "unknown", "action_denied"},
+		{local.CallerUser, local.AccessReason(marker), "", ""},
 	} {
 		serve := mounted(t, nil, rest.Route{Method: "GET", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
-			web.ObserveAccess(w, "user", "allowed")
+			web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
 			web.ObserveAccess(w, tc.kind, tc.reason)
 			web.Problem(w, 403)
 		}})
@@ -104,17 +109,17 @@ func TestAccessDropsUnrecognizedValues(t *testing.T) {
 
 func TestAccessWithCompletionLoggingDisabled(t *testing.T) {
 	for _, tc := range []struct {
-		reason          string
+		reason          local.AccessReason
 		status, effects int
 	}{
-		{"action_denied", 403, 0},
-		{"allowed", 201, 1},
+		{local.AccessActionDenied, 403, 0},
+		{local.AccessAllowed, 201, 1},
 	} {
-		t.Run(tc.reason, func(t *testing.T) {
+		t.Run(string(tc.reason), func(t *testing.T) {
 			effects := 0
 			serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
-				web.ObserveAccess(w, "user", tc.reason)
-				if tc.reason == "action_denied" {
+				web.ObserveAccess(w, local.CallerUser, tc.reason)
+				if tc.reason == local.AccessActionDenied {
 					web.Problem(w, 403)
 					return
 				}
@@ -132,7 +137,7 @@ func TestAccessWithCompletionLoggingDisabled(t *testing.T) {
 				return w
 			}
 			enabled := send()
-			checkAccessFields(t, logs.Bytes(), "user", tc.reason)
+			checkAccessFields(t, logs.Bytes(), "user", string(tc.reason))
 			logs.Reset()
 			defer logx.SetLevel(logx.InfoLevel)
 			logx.SetLevel(logx.ErrorLevel)
@@ -203,10 +208,10 @@ func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
 	recorder := recordSpans(t)
 	serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/items", Handler: func(w http.ResponseWriter, r *http.Request) {
 		web.ObserveOperation(w, ref, "")
-		web.ObserveOperation(w, "", "replayed")
+		web.ObserveOperation(w, "", local.OutcomeReplayed)
 		web.ObserveDegraded(w, domainReason)
 		web.JSON(w, http.StatusCreated, map[string]int{"id": 1}, "/items/1")
-		web.ObserveOperation(w, "fedcba9876543210", "created")
+		web.ObserveOperation(w, "fedcba9876543210", local.OutcomeCreated)
 		web.ObserveDegraded(w, staleRead)
 	}})
 	logs := logtest.NewCollector(t)
@@ -237,8 +242,8 @@ func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
 	recorder.Reset()
 	logs.Reset()
 	serveInvalid := mounted(t, nil, rest.Route{Method: "POST", Path: "/items", Handler: func(w http.ResponseWriter, r *http.Request) {
-		web.ObserveOperation(w, ref, "created")
-		web.ObserveOperation(w, marker, marker)
+		web.ObserveOperation(w, ref, local.OutcomeCreated)
+		web.ObserveOperation(w, marker, local.OperationOutcome(marker))
 		web.ObserveDegraded(w, domainReason)
 		web.ObserveDegraded(w, web.DegradedReason{})
 		web.Problem(w, http.StatusForbidden)

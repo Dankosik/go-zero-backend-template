@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -80,8 +79,7 @@ func newPreview(notes Notes, cache *redis.Client, policy display.Policy) (*Previ
 		Format: 1,
 		Validate: func(key string, v displayNote) bool {
 			return v.SpaceID > 0 && v.SpaceID == notes.SpaceID && v.ID > 0 && key == displayKey(v.SpaceID, v.ID) &&
-				v.Visibility == "public" && v.Locale == "ru" && v.Revision > 0 &&
-				v.Title != "" && len(v.Title) <= 512 && !strings.ContainsRune(v.Title, 0)
+				v.Visibility == "public" && v.Locale == "ru" && v.Revision > 0 && validTitle(v.Title)
 		},
 	})
 	if err != nil {

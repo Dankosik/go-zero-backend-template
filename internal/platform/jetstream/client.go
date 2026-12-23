@@ -145,11 +145,14 @@ func newStartupDialer(ctx context.Context, tcp *net.Dialer) *startupDialer {
 			defer close(done)
 			_ = conn.Close()
 		})
-		d.stop = func() {
+		stopFn := func() {
 			if !stop() {
 				<-done
 			}
 		}
+		d.mu.Lock()
+		d.stop = stopFn
+		d.mu.Unlock()
 		return conn, nil
 	}
 	return d
@@ -171,9 +174,12 @@ func (d *startupDialer) Dial(network, address string) (net.Conn, error) {
 }
 
 func (d *startupDialer) disarmConnect() {
-	if d.stop != nil {
-		d.stop()
-		d.stop = nil
+	d.mu.Lock()
+	stop := d.stop
+	d.stop = nil
+	d.mu.Unlock()
+	if stop != nil {
+		stop()
 	}
 }
 
@@ -202,6 +208,9 @@ func (cfg Config) valid() bool {
 }
 
 func (c *Client) Drain(ctx context.Context) error {
+	if c == nil || c.Conn == nil || c.closed == nil {
+		return ErrDrain
+	}
 	c.draining.Store(true)
 	if err := c.Conn.Drain(); err != nil {
 		c.Conn.Close()

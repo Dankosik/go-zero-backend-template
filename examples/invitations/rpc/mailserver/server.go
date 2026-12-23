@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 
-	"github.com/google/uuid"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	health "google.golang.org/grpc/health/grpc_health_v1"
@@ -15,6 +14,7 @@ import (
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 type Config struct {
@@ -65,11 +65,11 @@ func (h *Handler) GetInvitationMailData(ctx context.Context, req *invitationsmai
 		return nil, status.Error(codes.Unavailable, "unavailable")
 	}
 	if _, ok := peer.Identity(ctx); !ok {
-		peer.ObserveAccess(ctx, "service", "peer_denied")
+		peer.ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
 		return nil, status.Error(codes.PermissionDenied, "forbidden")
 	}
 	id := req.GetInvitationId()
-	if !validUUID(id) {
+	if !strict.ValidUUID(id) {
 		return nil, status.Error(codes.InvalidArgument, "invalid_request")
 	}
 	src, err := h.inv.MailSource(ctx, id)
@@ -94,19 +94,14 @@ func mapError(ctx context.Context, err error) error {
 	case errors.Is(err, svc.ErrNotFound):
 		return status.Error(codes.NotFound, "not_found")
 	case errors.Is(err, svc.ErrSourceTimeout), errors.Is(err, svc.ErrDependencyTimeout):
-		peer.ObserveAccess(ctx, "service", "source_timeout")
+		peer.ObserveAccess(ctx, local.CallerService, local.AccessSourceTimeout)
 		return status.Error(codes.DeadlineExceeded, "timeout")
 	case errors.Is(err, svc.ErrSourceUnavailable), errors.Is(err, svc.ErrDependencyUnavailable):
-		peer.ObserveAccess(ctx, "service", "source_unavailable")
+		peer.ObserveAccess(ctx, local.CallerService, local.AccessSourceUnavailable)
 		return status.Error(codes.Unavailable, "dependency_unavailable")
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, "canceled")
 	default:
 		return status.Error(codes.Internal, "internal")
 	}
-}
-
-func validUUID(raw string) bool {
-	id, err := uuid.Parse(raw)
-	return err == nil && id != uuid.Nil && id.String() == raw
 }

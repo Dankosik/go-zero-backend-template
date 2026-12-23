@@ -14,6 +14,11 @@ import (
 	"example.com/backend/internal/platform/runtime"
 )
 
+const (
+	renameBudget        = 1350 * time.Millisecond
+	renameCommitReserve = 550 * time.Millisecond
+)
+
 var (
 	ErrConflict       = errors.New("note edit conflict")
 	ErrInvariant      = errors.New("unexpected note revision")
@@ -34,18 +39,18 @@ type EditResult struct {
 }
 
 func (n Notes) Rename(parent context.Context, edit Edit) (EditResult, error) {
-	op, cancel := local.OperationContext(parent, 1350*time.Millisecond)
+	op, cancel := local.OperationContext(parent, renameBudget)
 	defer cancel()
-	work, stop := postgres.WorkContext(op, 550*time.Millisecond)
+	work, stop := postgres.WorkContext(op, renameCommitReserve)
 	defer stop()
 	db := n.db()
-	conn, err := db.Acquire(work, 50*time.Millisecond, 0)
+	conn, err := db.Acquire(work, acquireTimeout, 0)
 	if err != nil {
 		return EditResult{}, err
 	}
 	defer conn.Release()
-	return postgres.Write(op, work, conn, db.Report, func(tx pgx.Tx) (EditResult, bool, error) {
-		result, err := save(work, tx, n.SpaceID, edit)
+	return postgres.Write(op, conn, renameCommitReserve, db.Report, func(ctx context.Context, tx pgx.Tx) (EditResult, bool, error) {
+		result, err := save(ctx, tx, n.SpaceID, edit)
 		return result, result.Changed, err
 	})
 }

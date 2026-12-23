@@ -52,7 +52,11 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[expiry.DraftExpiryChec
 	if err := json.Unmarshal(job.Metadata, &metadata); err != nil {
 		metadata.Traceparent = ""
 	}
-	ctx, span := event.StartAttempt(ctx, "order.expiry", metadata.Traceparent, true)
+	ctx, span := event.StartAttempt(ctx, event.Attempt{
+		Name:   "order.expiry",
+		Parent: metadata.Traceparent,
+		Retry:  true,
+	})
 	defer span.End()
 	tx, err := w.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {

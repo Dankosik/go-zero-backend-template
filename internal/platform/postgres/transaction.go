@@ -26,23 +26,24 @@ func (e commitError) Unwrap() []error { return []error{e.outcome, e.cause} }
 
 func WorkContext(op context.Context, commitReserve time.Duration) (context.Context, context.CancelFunc) {
 	deadline, ok := op.Deadline()
-	if !ok {
+	if !ok || commitReserve <= 0 {
 		return context.WithCancel(op)
 	}
 	return context.WithDeadline(op, deadline.Add(-commitReserve))
 }
 
-func Write[T any](op, work context.Context, conn *pgxpool.Conn,
+func Write[T any](op context.Context, conn *pgxpool.Conn, commitReserve time.Duration,
 	report func(context.Context, string, time.Time, error) error,
-	save func(pgx.Tx) (T, bool, error),
+	save func(context.Context, pgx.Tx) (T, bool, error),
 ) (result T, err error) {
-	var zero T
 	if conn == nil {
-		return zero, ErrTarget
+		return result, ErrTarget
 	}
 	if report == nil {
 		report = func(context.Context, string, time.Time, error) error { return nil }
 	}
+	work, stop := WorkContext(op, commitReserve)
+	defer stop()
 	var tx pgx.Tx
 	phase, start := "begin", time.Now()
 	defer func() {
@@ -67,16 +68,16 @@ func Write[T any](op, work context.Context, conn *pgxpool.Conn,
 	}()
 	tx, err = conn.BeginTx(work, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
-		return zero, err
+		return result, err
 	}
 	_ = report(work, phase, start, nil)
 	phase, start = "write", time.Now()
 	if _, err = tx.Exec(work, "SET LOCAL lock_timeout='650ms'; SET LOCAL statement_timeout='750ms'"); err != nil {
-		return zero, err
+		return result, err
 	}
-	value, changed, err := save(tx)
+	value, changed, err := save(work, tx)
 	if err != nil {
-		return zero, err
+		return result, err
 	}
 	_ = report(work, phase, start, nil)
 	if !changed {
@@ -84,30 +85,30 @@ func Write[T any](op, work context.Context, conn *pgxpool.Conn,
 	}
 	phase, start = "before_commit", time.Now()
 	if err := work.Err(); err != nil {
-		return zero, err
+		return result, err
 	}
 	phase, start = "commit", time.Now()
 	if err := Commit(op, tx); err != nil {
-		return zero, err
+		return result, err
 	}
 	return value, nil
 }
 
 func Commit(ctx context.Context, tx pgx.Tx) error {
 	if err := ctx.Err(); err != nil {
-		return commitError{ErrCommitAborted, err}
+		return commitError{outcome: ErrCommitAborted, cause: err}
 	}
 	err := tx.Commit(ctx)
 	if err == nil {
 		return nil
 	}
 	if errors.Is(err, pgx.ErrTxCommitRollback) || pgconn.SafeToRetry(err) {
-		return commitError{ErrCommitAborted, err}
+		return commitError{outcome: ErrCommitAborted, cause: err}
 	}
 	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && (pg.Code == pgerrcode.SerializationFailure || pg.Code == pgerrcode.DeadlockDetected) {
-		return commitError{ErrCommitAborted, err}
+		return commitError{outcome: ErrCommitAborted, cause: err}
 	}
-	return commitError{ErrCommitUnknown, err}
+	return commitError{outcome: ErrCommitUnknown, cause: err}
 }
 
 func Rollback(parent context.Context, tx pgx.Tx) error {

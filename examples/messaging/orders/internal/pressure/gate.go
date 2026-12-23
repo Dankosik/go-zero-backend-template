@@ -3,6 +3,7 @@ package pressure
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"sync"
 	"time"
@@ -22,8 +23,8 @@ type policy struct {
 func (p policy) valid() bool {
 	return p.ProbeFile != "" && p.ProbeFile != p.StatusFile &&
 		p.IntervalMS > 0 && p.IntervalMS < p.FreshMS && p.FreshMS < p.MaxAgeMS &&
-		p.MaxAgeMS <= (1<<63-1)/int64(time.Millisecond) &&
-		p.ReserveBytes > 0 && p.MarginBytes > 0 && p.MarginBytes <= (1<<63-1)/2 &&
+		p.MaxAgeMS <= math.MaxInt64/int64(time.Millisecond) &&
+		p.ReserveBytes > 0 && p.MarginBytes > 0 && p.MarginBytes <= math.MaxInt64/2 &&
 		p.WALMarginBytes > 0 && p.WALMarginBytes < p.MaxWALBytes/2 &&
 		p.ReopenBacklog >= 0 && p.ReopenBacklog < p.CloseBacklog &&
 		p.Replicas > 0 && p.OtherConnections > 0 && p.ReserveConnections > 0
@@ -161,10 +162,7 @@ func (g *Gate) observe(now time.Time, next sample, fault string) status {
 		s.Reason = "age"
 	case s.Pending >= p.CloseBacklog:
 		s.Reason = "backlog"
-	case s.ObservedAt.After(g.closedAt) && age <= p.MaxAgeMS/2 &&
-		diskRoom > 2*p.MarginBytes && s.DiskLossBytes <= p.MarginBytes/2 &&
-		walRoom > 2*p.WALMarginBytes && s.WALGrowthBytes <= p.WALMarginBytes/2 &&
-		s.Pending <= p.ReopenBacklog && (s.Pending == 0 || s.Pending < prev.Pending && s.Completed > prev.Completed):
+	case g.canRecover(prev, age, diskRoom, walRoom):
 		s.Limit = min(s.Limit+1, g.maxLimit)
 		s.Reason = "recovering"
 		if s.Limit == g.maxLimit {
@@ -183,4 +181,14 @@ func (g *Gate) observe(now time.Time, next sample, fault string) status {
 	s.Limit, s.Remaining = 0, 0
 	g.closedAt = now
 	return *s
+}
+
+func (g *Gate) canRecover(prev sample, age, diskRoom, walRoom int64) bool {
+	s, p := &g.status, g.policy
+	draining := s.Pending == 0 || (s.Pending < prev.Pending && s.Completed > prev.Completed)
+	return s.ObservedAt.After(g.closedAt) &&
+		age <= p.MaxAgeMS/2 &&
+		diskRoom > 2*p.MarginBytes && s.DiskLossBytes <= p.MarginBytes/2 &&
+		walRoom > 2*p.WALMarginBytes && s.WALGrowthBytes <= p.WALMarginBytes/2 &&
+		s.Pending <= p.ReopenBacklog && draining
 }

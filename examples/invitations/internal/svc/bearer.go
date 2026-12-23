@@ -8,13 +8,14 @@ import (
 
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/web"
 )
 
 func requireCaller(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := identity.Caller(r.Context()); !ok {
-			web.ObserveAccess(w, "unknown", "missing_caller")
+			web.ObserveAccess(w, local.CallerUnknown, local.AccessMissingCaller)
 			web.Problem(w, http.StatusInternalServerError)
 			return
 		}
@@ -23,7 +24,7 @@ func requireCaller(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func NewServiceContext(maxBytes int64, teamID string, inv Invitations) (*ServiceContext, error) {
-	if maxBytes <= 0 || !validScopeID(teamID) || inv.DB == nil {
+	if maxBytes <= 0 || !strict.ValidUUID(teamID) || inv.DB == nil {
 		return nil, errors.New("invitations requires a body limit, team and database")
 	}
 	return &ServiceContext{

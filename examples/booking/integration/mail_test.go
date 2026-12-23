@@ -82,13 +82,20 @@ func TestBookingBaseMigration(t *testing.T) {
 	check(t, mtls.Write(dir))
 	enqueue, err := producer.New()
 	check(t, err)
-	if _, err := booking.NewProtectedAPIWithDelivery(ctx, local.Server{
-		ListenOn: "127.0.0.1:8444", TimeoutMillis: 2000, ShutdownWaitMillis: 5000, MaxBytes: 4096, MaxConcurrent: 8,
-	}, web.TLS{
-		CertFile: filepath.Join(dir, "server.pem"),
-		KeyFile:  filepath.Join(dir, "server.key"),
-	}, identity.Profile{ClientID: "booking-web", Audience: "booking-api"}, "booking.read", trust, basePool,
-		&booking.Delivery{AccessSQL: producer.AccessSQL, Enqueue: enqueue}); !errors.Is(err, postgres.ErrTarget) {
+	if _, err := booking.NewProtectedAPI(ctx, booking.ProtectedAPIConfig{
+		Server: local.Server{
+			ListenOn: "127.0.0.1:8444", TimeoutMillis: 2000, ShutdownWaitMillis: 5000, MaxBytes: 4096, MaxConcurrent: 8,
+		},
+		TLS: web.TLS{
+			CertFile: filepath.Join(dir, "server.pem"),
+			KeyFile:  filepath.Join(dir, "server.key"),
+		},
+		Profile:  identity.Profile{ClientID: "booking-web", Audience: "booking-api"},
+		Scope:    "booking.read",
+		Trust:    trust,
+		Pool:     basePool,
+		Delivery: &booking.Delivery{AccessSQL: producer.AccessSQL, Enqueue: enqueue},
+	}); !errors.Is(err, postgres.ErrTarget) {
 		t.Fatalf("jobs delivery on base-only schema = %v, want postgres.ErrTarget", err)
 	}
 
@@ -162,20 +169,28 @@ func TestBookingProtectedAPI(t *testing.T) {
 	for _, timeout := range []int64{500, 600} {
 		short := srvCfg
 		short.TimeoutMillis = timeout
-		if _, err := booking.NewProtectedAPI(ctx, short, tlsCfg, profile, "booking.read", trust, appPool); err == nil || !strings.Contains(err.Error(), "TimeoutMillis") {
+		if _, err := booking.NewProtectedAPI(ctx, booking.ProtectedAPIConfig{
+			Server: short, TLS: tlsCfg, Profile: profile, Scope: "booking.read", Trust: trust, Pool: appPool,
+		}); err == nil || !strings.Contains(err.Error(), "TimeoutMillis") {
 			t.Errorf("HTTPS with TimeoutMillis=%d returned %v, want timeout configuration error", timeout, err)
 		}
 		cfg := local.Config{
 			Profile: "local", ListenOn: "127.0.0.1:8081", MaxConcurrent: 8, TimeoutMillis: timeout, MaxBytes: 4096,
 		}
-		if _, err := booking.NewAPI(cfg, profile, "booking.read", trust, appPool); err == nil || !strings.Contains(err.Error(), "TimeoutMillis") {
+		if _, err := booking.NewAPI(booking.APIConfig{
+			Config: cfg, Profile: profile, Scope: "booking.read", Trust: trust, Pool: appPool,
+		}); err == nil || !strings.Contains(err.Error(), "TimeoutMillis") {
 			t.Errorf("local HTTP with TimeoutMillis=%d returned %v, want timeout configuration error", timeout, err)
 		}
 	}
 
+	protectedCfg := booking.ProtectedAPIConfig{
+		Server: srvCfg, TLS: tlsCfg, Profile: profile, Scope: "booking.read", Trust: trust, Pool: appPool, Delivery: delivery,
+	}
+
 	_, err = admin.Exec(ctx, "REVOKE INSERT (send_by) ON app.mail_deliveries FROM booking_app")
 	check(t, err)
-	if _, err := booking.NewProtectedAPIWithDelivery(ctx, srvCfg, tlsCfg, profile, "booking.read", trust, appPool, delivery); !errors.Is(err, postgres.ErrTarget) {
+	if _, err := booking.NewProtectedAPI(ctx, protectedCfg); !errors.Is(err, postgres.ErrTarget) {
 		t.Fatalf("startup without mail grant = %v, want postgres.ErrTarget", err)
 	}
 	_, err = admin.Exec(ctx, "GRANT INSERT (send_by) ON app.mail_deliveries TO booking_app")
@@ -183,13 +198,13 @@ func TestBookingProtectedAPI(t *testing.T) {
 
 	_, err = admin.Exec(ctx, "REVOKE UPDATE (lock_anchor) ON app.office_staff FROM booking_app")
 	check(t, err)
-	if _, err := booking.NewProtectedAPIWithDelivery(ctx, srvCfg, tlsCfg, profile, "booking.read", trust, appPool, delivery); !errors.Is(err, postgres.ErrTarget) {
+	if _, err := booking.NewProtectedAPI(ctx, protectedCfg); !errors.Is(err, postgres.ErrTarget) {
 		t.Fatalf("startup without lock_anchor grant = %v, want postgres.ErrTarget", err)
 	}
 	_, err = admin.Exec(ctx, "GRANT UPDATE (lock_anchor) ON app.office_staff TO booking_app")
 	check(t, err)
 
-	api, err := booking.NewProtectedAPIWithDelivery(ctx, srvCfg, tlsCfg, profile, "booking.read", trust, appPool, delivery)
+	api, err := booking.NewProtectedAPI(ctx, protectedCfg)
 	check(t, err)
 	defer api.Routes.Stop()
 	server, err := rest.NewServerless(api.Routes)
@@ -270,11 +285,17 @@ func TestBookingMailDelivery(t *testing.T) {
 
 	enqueue, err := producer.New()
 	check(t, err)
-	api, err := booking.NewAPIWithDelivery(local.Config{
-		Profile: "local", ListenOn: "127.0.0.1:8081", MaxConcurrent: 8,
-		TimeoutMillis: 2000, MaxBytes: 4096,
-	}, identity.Profile{ClientID: "booking-web", Audience: "booking-api"}, "booking.read", trust, appPool,
-		&booking.Delivery{AccessSQL: producer.AccessSQL, Enqueue: enqueue})
+	api, err := booking.NewAPI(booking.APIConfig{
+		Config: local.Config{
+			Profile: "local", ListenOn: "127.0.0.1:8081", MaxConcurrent: 8,
+			TimeoutMillis: 2000, MaxBytes: 4096,
+		},
+		Profile:  identity.Profile{ClientID: "booking-web", Audience: "booking-api"},
+		Scope:    "booking.read",
+		Trust:    trust,
+		Pool:     appPool,
+		Delivery: &booking.Delivery{AccessSQL: producer.AccessSQL, Enqueue: enqueue},
+	})
 	check(t, err)
 	server, err := rest.NewServerless(api.Routes)
 	check(t, err)
@@ -597,10 +618,17 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 	check(t, err)
 	delivery := &booking.Delivery{AccessSQL: producer.AccessSQL, Enqueue: enqueue}
 
-	api, err := booking.NewAPIWithDelivery(local.Config{
-		Profile: "local", ListenOn: "127.0.0.1:8081", MaxConcurrent: 8,
-		TimeoutMillis: 2000, MaxBytes: 4096,
-	}, identity.Profile{ClientID: "booking-web", Audience: "booking-api"}, "booking.read", trust, appPool, delivery)
+	api, err := booking.NewAPI(booking.APIConfig{
+		Config: local.Config{
+			Profile: "local", ListenOn: "127.0.0.1:8081", MaxConcurrent: 8,
+			TimeoutMillis: 2000, MaxBytes: 4096,
+		},
+		Profile:  identity.Profile{ClientID: "booking-web", Audience: "booking-api"},
+		Scope:    "booking.read",
+		Trust:    trust,
+		Pool:     appPool,
+		Delivery: delivery,
+	})
 	check(t, err)
 	httpServer, err := rest.NewServerless(api.Routes)
 	check(t, err)
@@ -637,7 +665,8 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 			t.Errorf("RPC with TimeoutMillis=%d returned %v, want timeout configuration error", timeout, err)
 		}
 	}
-	rpcServer, err := bookingrpc.NewServerWithDelivery(ctx, rpcCfg, trust, appPool, delivery)
+	rpcCfg.Delivery = delivery
+	rpcServer, err := bookingrpc.NewServer(ctx, rpcCfg, trust, appPool)
 	check(t, err)
 	rpcDone := make(chan error, 1)
 	go func() { rpcDone <- rpcServer.Serve(ctx) }()

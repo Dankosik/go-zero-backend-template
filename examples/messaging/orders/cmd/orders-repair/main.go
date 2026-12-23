@@ -9,13 +9,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx"
-
 	"example.com/backend/examples/messaging/orders/internal/repaircmd"
+	"example.com/backend/internal/platform/runtime/safelog"
 )
 
 func main() {
-	logx.SetWriter(logx.NewWriter(os.Stderr))
+	safelog.InstallStderr()
 	file := flag.String("f", "", "operator configuration")
 	flag.Parse()
 	parent, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

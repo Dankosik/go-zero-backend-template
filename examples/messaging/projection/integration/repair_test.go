@@ -14,6 +14,7 @@ import (
 
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/inbox/consume"
+	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/tests/fixtures/broker"
 )
 
@@ -107,7 +108,7 @@ func TestProjectionRepairRetry(t *testing.T) {
 		check(t, inbox.Process(ctx, pool, d, store.Apply))
 	}
 	server := broker.StartProjection(t)
-	consumer, err := connect(t, server.Config(broker.ProjectionSubscriber)).Bind(ctx, "ORDERS", "PROJECTION_ORDERS", "orders.*.v1", inbox.HandlerBudget)
+	consumer, err := connect(t, server.Config(broker.ProjectionSubscriber)).Bind(ctx, jetstream.ConsumerSpec{Stream: "ORDERS", Durable: "PROJECTION_ORDERS", Subject: "orders.*.v1", HandlerBudget: inbox.HandlerBudget})
 	check(t, err)
 	admin, err := pgx.Connect(ctx, cluster.AdminDSN("projection"))
 	check(t, err)

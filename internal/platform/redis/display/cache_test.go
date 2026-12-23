@@ -30,6 +30,7 @@ import (
 
 	"example.com/backend/internal/platform/redis/display"
 	local "example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/safelog"
 )
 
 type card struct {
@@ -302,7 +303,7 @@ func captureOutcomes(t *testing.T) *outcomeRecorder {
 	t.Helper()
 	rec := &outcomeRecorder{}
 	prev := logx.Reset()
-	logx.SetWriter(local.NewSafeLogWriter(logx.NewWriter(rec)))
+	logx.SetWriter(safelog.NewWriter(logx.NewWriter(rec)))
 	t.Cleanup(func() {
 		if prev != nil {
 			logx.SetWriter(prev)
@@ -624,17 +625,19 @@ func TestOutageTimeoutAuthTLSAndRecovery(t *testing.T) {
 	if cmds := srv.takeCmds(); slices.Contains(cmds, "set") {
 		t.Fatalf("SET must not run after cache_timeout: %v", cmds)
 	}
-	srv.mu.Lock()
-	srv.getDelay = 0
-	srv.getErr = "NOPERM denied"
-	srv.mu.Unlock()
-	rec.reset()
-	got, found, err = cache.Get(t.Context(), key, display.Public, loader)
-	if err != nil || !found || got != want || !rec.has("cache_auth") {
-		t.Fatalf("auth error fallback failed: got=%+v found=%t err=%v", got, found, err)
-	}
-	if cmds := srv.takeCmds(); slices.Contains(cmds, "set") {
-		t.Fatalf("SET must not run after cache_auth: %v", cmds)
+	for _, authErr := range []string{"NOPERM denied", "unauthenticated"} {
+		srv.mu.Lock()
+		srv.getDelay = 0
+		srv.getErr = authErr
+		srv.mu.Unlock()
+		rec.reset()
+		got, found, err = cache.Get(t.Context(), key, display.Public, loader)
+		if err != nil || !found || got != want || !rec.has("cache_auth") {
+			t.Fatalf("auth error %q fallback failed: got=%+v found=%t err=%v", authErr, got, found, err)
+		}
+		if cmds := srv.takeCmds(); slices.Contains(cmds, "set") {
+			t.Fatalf("SET must not run after cache_auth (%q): %v", authErr, cmds)
+		}
 	}
 	srv.mu.Lock()
 	srv.getErr = ""

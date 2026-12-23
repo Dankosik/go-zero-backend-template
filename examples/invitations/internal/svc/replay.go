@@ -14,6 +14,7 @@ import (
 	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 func receipt(created types.Created, email string) (idempotency.Receipt, error) {
@@ -50,7 +51,7 @@ func (Invitations) lookup(ctx context.Context, db postgres.Observer, conn *pgxpo
 func replay(ctx context.Context, db idempotency.RowQuerier, actor Actor, saved idempotency.Receipt, email string) (types.Created, error) {
 	var created types.Created
 	if saved.ResponseVersion != 1 || saved.HTTPStatus != http.StatusCreated ||
-		jsonv2.Unmarshal(saved.Response, &created, jsonv2.RejectUnknownMembers(true)) != nil || !validScopeID(created.ID) {
+		jsonv2.Unmarshal(saved.Response, &created, jsonv2.RejectUnknownMembers(true)) != nil || !strict.ValidUUID(created.ID) {
 		return types.Created{}, idempotency.ErrUnresolved
 	}
 	if err := AuthorizeReplay(ctx, db, actor, created.ID); err != nil {

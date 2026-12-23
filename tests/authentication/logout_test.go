@@ -295,7 +295,7 @@ func testLocalLogoutInvalidatesInFlightBrowserCallback(t *testing.T) {
 			started := make(chan struct{})
 			resume := make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(resume) })
-			paused, err := browser.New(f.cfg, f.trust(t), f.pool, func(ctx context.Context, issuer, subject string, login bool) (uuid.UUID, error) {
+			paused, err := browser.New(f.cfg, f.trust(t), f.pool, func(ctx context.Context, _ browser.AccountQuery) (uuid.UUID, error) {
 				close(started)
 				select {
 				case <-ctx.Done():

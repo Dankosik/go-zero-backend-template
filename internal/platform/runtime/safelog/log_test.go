@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/zeromicro/go-zero/core/logx"
@@ -205,5 +206,57 @@ func TestNewWriterIdempotentAndInstallStderr(t *testing.T) {
 		!strings.Contains(stderrText, `"phase":"startup"`) ||
 		!strings.Contains(stderrText, `"content":"redacted_log_message"`) {
 		t.Fatalf("InstallStderr did not emit sanitized logs on stderr: %s", stderrText)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestInstallConcurrentAndDefinedStringReason(t *testing.T) {
+	type definedReason string
+	var buf bytes.Buffer
+	writer := safelog.NewWriter(logx.NewWriter(&buf))
+	writer.Info("inbox_quarantined", logx.Field("reason", definedReason("invalid")))
+	writer.Info("inbox_quarantined", logx.Field("reason", string(definedReason("invalid"))))
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("got %d lines, want 2: %s", len(lines), buf.String())
+	}
+	if strings.Contains(lines[0], `"reason"`) {
+		t.Fatalf("defined string unexpectedly passed string type check: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], `"reason":"invalid"`) {
+		t.Fatalf("converted string reason was dropped: %s", lines[1])
+	}
+
+	var captured syncBuffer
+	prev := logx.Reset()
+	t.Cleanup(func() { logx.SetWriter(prev) })
+	logx.SetWriter(logx.NewWriter(&captured))
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			safelog.Install()
+		})
+	}
+	wg.Wait()
+	logx.Infow("http request", logx.Field("method", "GET"), logx.Field("secret", "private-leak"))
+	out := captured.String()
+	if !strings.Contains(out, `"method":"GET"`) || strings.Contains(out, "private-leak") {
+		t.Fatalf("concurrent Install lost custom writer or sanitization: %q", out)
 	}
 }

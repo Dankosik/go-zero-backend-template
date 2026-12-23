@@ -36,6 +36,7 @@ const (
 	maxWorkersLimit   = 10
 	minTimeoutMillis  = 100
 	maxTimeoutMillis  = 7000
+	maxBaseURLLen     = 360
 )
 
 var accountPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
@@ -155,6 +156,9 @@ func (*Client) IdempotencyWindow() time.Duration {
 }
 
 func (c *Client) Timeout() time.Duration {
+	if c == nil {
+		return 0
+	}
 	return c.timeout
 }
 
@@ -384,7 +388,7 @@ func validateBaseURL(raw string) (string, error) {
 	u.Scheme = "https"
 	u.Host = strings.ToLower(u.Host)
 	normalized := strings.TrimRight(u.String(), "/")
-	if len(normalized) > 360 {
+	if len(normalized) > maxBaseURLLen {
 		return "", errors.New("invalid base url")
 	}
 	return normalized, nil

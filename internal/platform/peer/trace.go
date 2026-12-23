@@ -2,57 +2,37 @@ package peer
 
 import (
 	"context"
-	"reflect"
-	"strings"
-	"sync/atomic"
 	"time"
 
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+
+	"example.com/backend/internal/platform/peer/internal/rpcmeta"
+	"example.com/backend/internal/platform/runtime/otelcache"
 )
 
-const scopeName = "example.com/backend/internal/platform/peer"
-
-var durationBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
-
 type rpcMetrics struct {
-	provider       metric.MeterProvider
 	serverCalls    metric.Int64Counter
 	serverDuration metric.Float64Histogram
 	opOutcomes     metric.Int64Counter
 }
 
-var cachedMetrics atomic.Pointer[rpcMetrics]
+var cachedMetrics otelcache.Cache[rpcMetrics]
 
-func sameProvider(a, b metric.MeterProvider) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
-	}
-	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
-	return ta == tb && ta.Comparable() && a == b
-}
-
-func instruments() *rpcMetrics {
-	mp := otel.GetMeterProvider()
-	if cur := cachedMetrics.Load(); cur != nil && sameProvider(cur.provider, mp) {
-		return cur
-	}
-	meter := mp.Meter(scopeName)
-	serverCalls, _ := meter.Int64Counter("rpc_server_calls_total")
-	serverDuration, _ := meter.Float64Histogram("rpc_server_duration_seconds", metric.WithExplicitBucketBoundaries(durationBuckets...))
-	opOutcomes, _ := meter.Int64Counter("idempotency_outcomes_total")
-	next := &rpcMetrics{
-		provider:       mp,
-		serverCalls:    serverCalls,
-		serverDuration: serverDuration,
-		opOutcomes:     opOutcomes,
-	}
-	cachedMetrics.Store(next)
-	return next
+func instruments() rpcMetrics {
+	return cachedMetrics.Get(rpcmeta.ScopeName, func(meter metric.Meter) rpcMetrics {
+		serverCalls, _ := meter.Int64Counter("rpc_server_calls_total")
+		serverDuration, _ := meter.Float64Histogram("rpc_server_duration_seconds", otelcache.DurationBucketBoundaries())
+		opOutcomes, _ := meter.Int64Counter("idempotency_outcomes_total")
+		return rpcMetrics{
+			serverCalls:    serverCalls,
+			serverDuration: serverDuration,
+			opOutcomes:     opOutcomes,
+		}
+	})
 }
 
 func extractTraceContext(ctx context.Context) context.Context {
@@ -61,15 +41,6 @@ func extractTraceContext(ctx context.Context) context.Context {
 		return ctx
 	}
 	return (propagation.TraceContext{}).Extract(ctx, propagation.MapCarrier{"traceparent": values[0]})
-}
-
-func splitFullMethod(fullMethod string) (string, string) {
-	trimmed := strings.TrimPrefix(fullMethod, "/")
-	svc, method, ok := strings.Cut(trimmed, "/")
-	if !ok {
-		return "", trimmed
-	}
-	return svc, method
 }
 
 func recordServerMetrics(ctx context.Context, svc, method string, code codes.Code, accessReason, opOutcome string, elapsed time.Duration) {

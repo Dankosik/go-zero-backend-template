@@ -41,7 +41,7 @@ func (s *Store) Repair(ctx context.Context, logical string) (bool, error) {
 		return err
 	})
 	if err == nil && blocked != "" {
-		logx.WithContext(ctx).Errorw("projection_repair_blocked", logx.Field("reason", blocked))
+		logx.WithContext(ctx).Errorw("projection_repair_blocked", logx.Field("reason", string(blocked)))
 	}
 	return found && err == nil, err
 }

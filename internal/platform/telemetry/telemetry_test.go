@@ -214,17 +214,23 @@ func TestOTLPExportMarkerGate(t *testing.T) {
 	server.Routes.AddRoutes([]rest.Route{
 		{Method: "POST", Path: "/v1/invitations", Handler: func(w http.ResponseWriter, r *http.Request) {
 			gotBaggage = baggage.FromContext(r.Context()).String()
-			web.ObserveAccess(w, "user", "allowed")
-			web.ObserveOperation(w, opRef, "created")
+			web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
+			web.ObserveOperation(w, opRef, local.OutcomeCreated)
 			ctx := local.WithOperationRef(r.Context(), opRef)
 			_, cause := postgres.Classify(ctx, &pgconn.PgError{Code: "42501", Message: sqlMarker, Detail: emailMarker})
-			postgres.Observe(ctx, pool, "invitations postgres", "commit", 5*time.Millisecond, "ok", cause)
+			postgres.Observe(ctx, pool, postgres.Observation{
+				Message: "invitations postgres",
+				Phase:   "commit",
+				Elapsed: 5 * time.Millisecond,
+				Outcome: "ok",
+				Cause:   cause,
+			})
 			logx.WithContext(ctx).Infow("invitations postgres", logx.Field("email", emailMarker), logx.Field("phase", "write"))
 			web.JSON(w, http.StatusCreated, map[string]string{"id": "1"}, "/v1/invitations/1")
 		}},
 		{Method: "POST", Path: "/v1/unknown", Handler: func(w http.ResponseWriter, r *http.Request) {
-			web.ObserveAccess(w, "user", "allowed")
-			web.ObserveOperation(w, opRef, "unknown")
+			web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
+			web.ObserveOperation(w, opRef, local.OutcomeUnknown)
 			web.OutcomeUnknown(w)
 		}},
 		{Method: "POST", Path: "/v1/degraded", Handler: func(w http.ResponseWriter, r *http.Request) {

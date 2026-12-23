@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"net"
+	"regexp"
 	"strings"
 	"time"
 
@@ -23,7 +24,10 @@ import (
 const (
 	minPayloadBytes = 64
 	maxPayloadBytes = 1 << 20
+	respCRLFScratch = 2
 )
+
+var safeOperationPattern = regexp.MustCompile(`^[a-zA-Z0-9 _-]{1,80}$`)
 
 var (
 	ErrConfig      = errors.New("display_config")
@@ -79,23 +83,12 @@ func Public(context.Context) error {
 }
 
 func New[T any](client *goredis.Client, policy Policy, codec Codec[T]) (*Cache[T], error) {
-	if !safeOperation(policy.Operation) ||
-		policy.MaxAge <= 0 || policy.ClockError < 0 || policy.ClockError > policy.MaxAge/2 ||
-		client == nil && policy.TrustedClock ||
-		policy.MaxBytes < minPayloadBytes || policy.MaxBytes > maxPayloadBytes ||
-		policy.GetBudget <= 0 || policy.SourceBudget <= 0 || policy.UpdateBudget <= 0 ||
-		policy.SourceBudget > math.MaxInt64-local.CallerReserve ||
-		policy.GetBudget > math.MaxInt64-local.CallerReserve-policy.SourceBudget ||
-		policy.UpdateBudget > math.MaxInt64-local.CallerReserve ||
-		policy.MaxInFlight < 1 ||
-		policy.SourceRate <= 0 || policy.SourceRate >= rate.Inf || math.IsNaN(float64(policy.SourceRate)) || math.IsInf(float64(policy.SourceRate), 0) ||
-		policy.SourceBurst < 1 ||
-		codec.Format < 1 || codec.Validate == nil {
+	if !validPolicy(client, policy, codec) {
 		return nil, ErrConfig
 	}
 	horizon := policy.MaxAge - 2*policy.ClockError - time.Millisecond
-	limitMS := int64(horizon / time.Millisecond)
-	if horizon <= 0 || limitMS < 1 {
+	limitMS := horizon.Milliseconds()
+	if limitMS < 1 {
 		return nil, ErrConfig
 	}
 	return &Cache[T]{
@@ -117,11 +110,39 @@ func New[T any](client *goredis.Client, policy Policy, codec Codec[T]) (*Cache[T
 	}, nil
 }
 
+func validPolicy[T any](client *goredis.Client, policy Policy, codec Codec[T]) bool {
+	if !safeOperation(policy.Operation) || codec.Format < 1 || codec.Validate == nil {
+		return false
+	}
+	if policy.MaxAge <= 0 || policy.ClockError < 0 || policy.ClockError > policy.MaxAge/2 {
+		return false
+	}
+	if client == nil && policy.TrustedClock {
+		return false
+	}
+	if policy.MaxBytes < minPayloadBytes || policy.MaxBytes > maxPayloadBytes {
+		return false
+	}
+	if policy.GetBudget <= 0 || policy.SourceBudget <= 0 || policy.UpdateBudget <= 0 ||
+		policy.SourceBudget > math.MaxInt64-local.CallerReserve ||
+		policy.GetBudget > math.MaxInt64-local.CallerReserve-policy.SourceBudget ||
+		policy.UpdateBudget > math.MaxInt64-local.CallerReserve {
+		return false
+	}
+	return policy.MaxInFlight >= 1 && policy.SourceBurst >= 1 &&
+		policy.SourceRate > 0 && policy.SourceRate < rate.Inf
+}
+
 func (c *Cache[T]) Limit() time.Duration {
 	if c == nil || !c.initialized {
 		return 0
 	}
 	return time.Duration(c.limitMS) * time.Millisecond
+}
+
+type cacheLookup[T any] struct {
+	entry *envelope[T]
+	fill  bool
 }
 
 func (c *Cache[T]) Get(
@@ -138,10 +159,7 @@ func (c *Cache[T]) Get(
 	if err := ctx.Err(); err != nil {
 		return zero, false, err
 	}
-	if err := authorize(ctx); err != nil {
-		return zero, false, err
-	}
-	if err := ctx.Err(); err != nil {
+	if err := checkAccess(ctx, authorize); err != nil {
 		return zero, false, err
 	}
 	if !c.slots.TryBorrow() {
@@ -150,27 +168,54 @@ func (c *Cache[T]) Get(
 	}
 	defer func() { _ = c.slots.Return() }()
 
-	var fill bool
-	if c.client != nil && c.trustedClock && c.cacheAllowed(ctx, c.getBudget+c.sourceBudget) {
-		var entry *envelope[T]
-		entry, fill = c.lookup(ctx, key)
-		if entry != nil {
-			if err := authorize(ctx); err != nil {
-				return zero, false, err
-			}
-			if err := ctx.Err(); err != nil {
-				return zero, false, err
-			}
-			if fresh(entry.SampledBeforeMS, time.Now().UnixMilli(), c.limitMS) {
-				return entry.Value, true, nil
-			}
-			c.event(ctx, start, "cache_stale")
-			fill = true
-		}
-	} else {
-		c.event(ctx, start, "cache_bypass")
+	value, hit, fill, err := c.tryCache(ctx, start, key, authorize)
+	if err != nil || hit {
+		return value, hit, err
 	}
+	return c.loadFromSource(ctx, start, key, fill, authorize, load)
+}
 
+func checkAccess(ctx context.Context, authorize func(context.Context) error) error {
+	if err := authorize(ctx); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func (c *Cache[T]) tryCache(
+	ctx context.Context,
+	start time.Time,
+	key string,
+	authorize func(context.Context) error,
+) (T, bool, bool, error) {
+	var zero T
+	if c.client == nil || !c.trustedClock || !c.cacheAllowed(ctx, c.getBudget+c.sourceBudget) {
+		c.event(ctx, start, "cache_bypass")
+		return zero, false, false, nil
+	}
+	res := c.lookup(ctx, key)
+	if res.entry == nil {
+		return zero, false, res.fill, nil
+	}
+	if err := checkAccess(ctx, authorize); err != nil {
+		return zero, false, false, err
+	}
+	if fresh(res.entry.SampledBeforeMS, time.Now().UnixMilli(), c.limitMS) {
+		return res.entry.Value, true, false, nil
+	}
+	c.event(ctx, start, "cache_stale")
+	return zero, false, true, nil
+}
+
+func (c *Cache[T]) loadFromSource(
+	ctx context.Context,
+	start time.Time,
+	key string,
+	fill bool,
+	authorize func(context.Context) error,
+	load func(context.Context) (T, bool, error),
+) (T, bool, error) {
+	var zero T
 	if err := ctx.Err(); err != nil {
 		return zero, false, err
 	}
@@ -184,17 +229,14 @@ func (c *Cache[T]) Get(
 	if err != nil {
 		return zero, false, err
 	}
-	if err := authorize(ctx); err != nil {
-		return zero, false, err
-	}
-	if err := ctx.Err(); err != nil {
+	if err := checkAccess(ctx, authorize); err != nil {
 		return zero, false, err
 	}
 	if fill && found && c.store(ctx, key, value, sample) {
 		if err := ctx.Err(); err != nil {
 			return zero, false, err
 		}
-		if err := authorize(ctx); err != nil {
+		if err := checkAccess(ctx, authorize); err != nil {
 			return zero, false, err
 		}
 	}
@@ -231,11 +273,11 @@ func (c *Cache[T]) Invalidate(ctx context.Context, key string) {
 	c.event(ctx, start, "cache_del")
 }
 
-func (c *Cache[T]) lookup(ctx context.Context, key string) (*envelope[T], bool) {
+func (c *Cache[T]) lookup(ctx context.Context, key string) cacheLookup[T] {
 	start := time.Now()
 	get, cancel := context.WithTimeout(ctx, c.getBudget)
 	defer cancel()
-	buf := make([]byte, c.maxBytes+2)
+	buf := make([]byte, c.maxBytes+respCRLFScratch)
 	n, err := c.client.GetToBuffer(get, key, buf).Result()
 	end, _ := get.Deadline()
 	netErr, network := errors.AsType[net.Error](err)
@@ -243,44 +285,44 @@ func (c *Cache[T]) lookup(ctx context.Context, key string) (*envelope[T], bool) 
 	case time.Until(end) <= 0 || network && netErr.Timeout() ||
 		errors.Is(err, goredis.ErrPoolTimeout) || errors.Is(err, context.DeadlineExceeded):
 		c.event(ctx, start, "cache_timeout")
-		return nil, false
+		return cacheLookup[T]{}
 	case get.Err() != nil:
 		c.event(ctx, start, "cache_error")
-		return nil, false
+		return cacheLookup[T]{}
 	case errors.Is(err, goredis.Nil):
 		c.event(ctx, start, "cache_miss")
-		return nil, true
+		return cacheLookup[T]{fill: true}
 	case err != nil && isBufferTooSmall(err):
 		c.event(ctx, start, "cache_invalid")
-		return nil, true
+		return cacheLookup[T]{fill: true}
 	case err != nil:
 		outcome := "cache_error"
 		if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
 			outcome = "cache_tls"
-		} else if goredis.HasErrorPrefix(err, "WRONGPASS") || goredis.HasErrorPrefix(err, "NOAUTH") || goredis.HasErrorPrefix(err, "NOPERM") {
+		} else if goredis.IsAuthError(err) || goredis.IsPermissionError(err) {
 			outcome = "cache_auth"
 		}
 		c.event(ctx, start, outcome)
-		return nil, false
+		return cacheLookup[T]{}
 	case n == 0:
 		c.event(ctx, start, "cache_empty")
-		return nil, true
+		return cacheLookup[T]{fill: true}
 	case n > c.maxBytes:
 		c.event(ctx, start, "cache_invalid")
-		return nil, true
+		return cacheLookup[T]{fill: true}
 	}
 	var env envelope[T]
 	if json.Unmarshal(buf[:n], &env, json.RejectUnknownMembers(true)) != nil ||
 		env.Format != c.format || env.Key != key || env.SampledBeforeMS <= 0 || !c.validate(key, env.Value) {
 		c.event(ctx, start, "cache_invalid")
-		return nil, true
+		return cacheLookup[T]{fill: true}
 	}
 	if !fresh(env.SampledBeforeMS, time.Now().UnixMilli(), c.limitMS) {
 		c.event(ctx, start, "cache_stale")
-		return nil, true
+		return cacheLookup[T]{fill: true}
 	}
 	c.event(ctx, start, "cache_hit")
-	return &env, false
+	return cacheLookup[T]{entry: &env}
 }
 
 func (c *Cache[T]) store(ctx context.Context, key string, value T, sample time.Time) bool {
@@ -360,14 +402,5 @@ func isBufferTooSmall(err error) bool {
 }
 
 func safeOperation(s string) bool {
-	if s == "" || len(s) > 80 {
-		return false
-	}
-	for i := range len(s) {
-		c := s[i]
-		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != ' ' && c != '_' && c != '-' {
-			return false
-		}
-	}
-	return true
+	return safeOperationPattern.MatchString(s)
 }

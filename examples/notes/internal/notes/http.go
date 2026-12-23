@@ -8,11 +8,15 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/zeromicro/go-zero/rest/httpx"
-
+	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/web"
 )
+
+const maxTitleBytes = 512
+
+func validTitle(s string) bool {
+	return s != "" && len(s) <= maxTitleBytes && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
+}
 
 func decodeNote[T any](s *ServiceContext, w http.ResponseWriter, r *http.Request, req *T) bool {
 	if !s.allowed() {
@@ -49,12 +53,12 @@ func (s *ServiceContext) read(display bool) http.HandlerFunc {
 		case err != nil:
 			web.Problem(w, http.StatusServiceUnavailable)
 		case display:
-			httpx.OkJsonCtx(r.Context(), w, struct {
+			web.JSON(w, http.StatusOK, struct {
 				Title    string `json:"title"`
 				Revision int64  `json:"revision"`
-			}{note.Title, note.Revision})
+			}{Title: note.Title, Revision: note.Revision}, "")
 		default:
-			httpx.OkJsonCtx(r.Context(), w, note)
+			web.JSON(w, http.StatusOK, note, "")
 		}
 	}
 }
@@ -69,15 +73,13 @@ func (s *ServiceContext) rename(w http.ResponseWriter, r *http.Request) {
 	if !decodeNote(s, w, r, &req) {
 		return
 	}
-	var op pgtype.UUID
-	if req.ID < 1 || req.Expected < 1 || req.Expected == math.MaxInt64 ||
-		req.Title == "" || len(req.Title) > 512 || !utf8.ValidString(req.Title) || strings.ContainsRune(req.Title, 0) ||
-		op.Scan(req.Op) != nil || op.String() != req.Op || op.Bytes == [16]byte{} {
+	op, ok := strict.ParseUUID(req.Op)
+	if req.ID < 1 || req.Expected < 1 || req.Expected == math.MaxInt64 || !validTitle(req.Title) || !ok {
 		web.Problem(w, http.StatusBadRequest)
 		return
 	}
 	result, err := s.Notes.Rename(r.Context(), Edit{
-		Actor: s.Actor, ID: req.ID, Expected: req.Expected, Op: op.Bytes, Title: req.Title,
+		Actor: s.Actor, ID: req.ID, Expected: req.Expected, Op: op, Title: req.Title,
 	})
 	switch {
 	case errors.Is(err, ErrConflict):
@@ -94,8 +96,8 @@ func (s *ServiceContext) rename(w http.ResponseWriter, r *http.Request) {
 		if s.Preview != nil {
 			s.Preview.Invalidate(r.Context(), req.ID, result)
 		}
-		httpx.OkJsonCtx(r.Context(), w, struct {
+		web.JSON(w, http.StatusOK, struct {
 			Revision int64 `json:"revision"`
-		}{result.Revision})
+		}{Revision: result.Revision}, "")
 	}
 }

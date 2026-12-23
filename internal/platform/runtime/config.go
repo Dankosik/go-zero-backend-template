@@ -39,20 +39,19 @@ func OperationContext(parent context.Context, maximum time.Duration) (context.Co
 }
 
 func cancelOnStop(ctx context.Context, cancel context.CancelFunc) (context.Context, context.CancelFunc) {
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		select {
 		case <-proc.Done():
 			cancel()
 		case <-ctx.Done():
 		}
 	}()
-	return ctx, cancel
-}
-
-func StartWorkerTrace(_ string) func() {
-	ConfigureTrace()
-	InstallSafeLogger()
-	return func() {}
+	return ctx, func() {
+		cancel()
+		<-done
+	}
 }
 
 func ConfigureTrace() {

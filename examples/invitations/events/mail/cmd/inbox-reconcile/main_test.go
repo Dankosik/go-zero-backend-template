@@ -12,7 +12,7 @@ import (
 )
 
 func TestReconcileCommandValidation(t *testing.T) {
-	var cfg config
+	var cfg reconcile.CommandConfig
 	if err := recovery.Load("reconcile.yaml", &cfg); err != nil {
 		t.Fatalf("load reconcile.yaml: %v", err)
 	}
@@ -41,28 +41,26 @@ func TestReconcileCommandValidation(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name     string
-		file     string
-		register bool
-		start    uint64
-		window   time.Duration
+		name string
+		opts reconcile.RunOptions
 	}{
-		{"empty_file", "", false, 0, time.Second},
-		{"init_without_start", "reconcile.yaml", true, 0, time.Second},
-		{"start_without_init", "reconcile.yaml", false, 1, time.Second},
-		{"negative_window", "reconcile.yaml", false, 0, -time.Second},
-		{"blank_generation", blankGen, false, 0, time.Second},
-		{"padded_generation", paddedGen, false, 0, time.Second},
-		{"padded_consumer", paddedConsumer, false, 0, time.Second},
-		{"unknown_yaml_field", unknownField, false, 0, time.Second},
+		{"empty_file", reconcile.RunOptions{Window: time.Second}},
+		{"negative_window", reconcile.RunOptions{ConfigFile: "reconcile.yaml", Window: -time.Second}},
+		{"blank_generation", reconcile.RunOptions{ConfigFile: blankGen, Window: time.Second}},
+		{"padded_generation", reconcile.RunOptions{ConfigFile: paddedGen, Window: time.Second}},
+		{"padded_consumer", reconcile.RunOptions{ConfigFile: paddedConsumer, Window: time.Second}},
+		{"unknown_yaml_field", reconcile.RunOptions{ConfigFile: unknownField, Window: time.Second}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := run(t.Context(), tc.file, tc.register, tc.start, tc.window); !errors.Is(err, reconcile.ErrSubscription) {
-				t.Fatalf("run(%s) = %v, want reconcile.ErrSubscription", tc.name, err)
+			if _, err := reconcile.RunCommand(t.Context(), command, tc.opts); !errors.Is(err, reconcile.ErrSubscription) {
+				t.Fatalf("RunCommand(%s) = %v, want reconcile.ErrSubscription", tc.name, err)
 			}
 		})
 	}
-	if err := checkReconcileAccess(t.Context(), nil); !errors.Is(err, errAccess) {
-		t.Fatalf("checkReconcileAccess(nil) = %v, want errAccess", err)
+	if !command.CheckAccess {
+		t.Fatal("command.CheckAccess must be enabled")
+	}
+	if err := command.CheckPool(t.Context(), nil); !errors.Is(err, errAccess) {
+		t.Fatalf("command.CheckPool(nil) = %v, want errAccess", err)
 	}
 }

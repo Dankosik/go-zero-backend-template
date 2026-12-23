@@ -47,7 +47,7 @@ func runCommand(ctx context.Context, owner, file string, handler Handler) (Repor
 		return Report{}, ErrDenied
 	}
 	approval := Approval{
-		ID: a.ID, Actor: a.Actor, Consumer: a.Consumer, CaseID: a.CaseID, Action: a.Action, Reason: a.Reason,
+		ID: a.ID, Actor: a.Actor, Consumer: a.Consumer, CaseID: a.CaseID, Action: Action(a.Action), Reason: a.Reason,
 		Budget: *a.Budget, AttemptID: *a.AttemptID, Dependents: *a.Dependents,
 	}
 	if err := approval.Validate(); err != nil {

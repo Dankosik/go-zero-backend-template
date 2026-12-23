@@ -50,8 +50,8 @@ func (s Store) Reserve(parent context.Context, actor Actor, req ReserveRequest) 
 		}
 		return saved, idempotency.OutcomeReplayed, nil
 	}
-	result, err := postgres.Write(op, work, conn, db.Report, func(tx pgx.Tx) (reserveResult, bool, error) {
-		res, changed, err := ReserveTx(work, tx, actor, req, s.Authorize)
+	result, err := postgres.Write(op, conn, commitReserve, db.Report, func(ctx context.Context, tx pgx.Tx) (reserveResult, bool, error) {
+		res, changed, err := ReserveTx(ctx, tx, actor, req, s.Authorize)
 		if err != nil {
 			return reserveResult{}, false, err
 		}
@@ -59,7 +59,7 @@ func (s Store) Reserve(parent context.Context, actor Actor, req ReserveRequest) 
 			return reserveResult{reservation: res, outcome: idempotency.OutcomeReplayedRace}, false, nil
 		}
 		if s.AfterReserve != nil {
-			if err := s.AfterReserve(work, tx, res); err != nil {
+			if err := s.AfterReserve(ctx, tx, res); err != nil {
 				return reserveResult{}, false, err
 			}
 		}

@@ -21,7 +21,7 @@ func TestCanceledBoundListener(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	done := make(chan error, 1)
-	go func() { done <- serveBound(ctx, &http.Server{}, listener) }()
+	go func() { done <- serveBound(ctx, &http.Server{}, listener, time.Second) }()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) {

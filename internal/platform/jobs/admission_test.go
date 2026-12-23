@@ -26,7 +26,7 @@ func TestLateAdmissionWaitsForRiverStopWithinDrain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		parent, stop := context.WithCancel(t.Context())
 		stop()
-		a := admission{parent: parent}
+		a := admission{done: parent.Done()}
 		next := func(context.Context) error {
 			t.Fatal("late claim entered the worker")
 			return nil
@@ -41,7 +41,7 @@ func TestLateAdmissionWaitsForRiverStopWithinDrain(t *testing.T) {
 			t.Errorf("late admission without River cancellation returned %v after %v", err, time.Since(start))
 		}
 		mailSoftStop, mailDrain := 6*time.Second, 8*time.Second
-		mailAdmission := admission{parent: parent, stopWait: mailSoftStop + (mailDrain-mailSoftStop)/2}
+		mailAdmission := admission{done: parent.Done(), stopWait: mailSoftStop + (mailDrain-mailSoftStop)/2}
 		mailCtx, mailCancel := context.WithCancel(t.Context())
 		time.AfterFunc(mailSoftStop, mailCancel)
 		if err := mailAdmission.work(mailCtx, nil, nil, next); !errors.Is(err, context.Canceled) || mailCtx.Err() == nil {
@@ -246,7 +246,7 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 		log.Reset()
 		parent, stop := context.WithCancel(t.Context())
 		ctx, cancel := context.WithCancelCause(t.Context())
-		a := admission{parent: parent}
+		a := admission{done: parent.Done()}
 		err := a.work(ctx, &rivertype.JobRow{}, nil, func(context.Context) error {
 			stop()
 			cancel(cause)
@@ -295,7 +295,7 @@ func TestAdmissionCorrelatesTraceAndOpRef(t *testing.T) {
 	const opRef = "fedcba9876543210"
 	meta := []byte(`{"traceparent":"00-` + parentTrace + `-` + parentSpan + `-01","op_ref":"` + opRef + `"}`)
 	now := time.Now()
-	a := admission{parent: t.Context()}
+	a := admission{done: t.Context().Done()}
 
 	var gotRef string
 	job1 := &rivertype.JobRow{ID: 42, Queue: "default", Kind: "invitation_dispatch_v1", Attempt: 1, MaxAttempts: 3, CreatedAt: now, ScheduledAt: now, Metadata: meta}
@@ -385,7 +385,7 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 						return nil
 					},
 				},
-				admission: &admission{parent: parent},
+				admission: &admission{done: parent.Done()},
 			}
 			if !bw.NextRetry(&river.Job[testBoundedArgs]{}).IsZero() {
 				t.Fatal("boundedWorker did not override custom NextRetry")
@@ -428,7 +428,7 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 				log := logtest.NewCollector(t)
 				local.InstallSafeLogger()
 				ctx, cancel := context.WithCancelCause(t.Context())
-				a := admission{parent: t.Context()}
+				a := admission{done: t.Context().Done()}
 				err := a.work(ctx, &rivertype.JobRow{Attempt: 3, MaxAttempts: 3}, nil, func(context.Context) error {
 					cancel(tc.cause)
 					return tc.returned
@@ -468,7 +468,7 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 					},
 					work: func(context.Context, *river.Job[testBoundedArgs]) error { return nil },
 				},
-				admission: &admission{parent: t.Context()},
+				admission: &admission{done: t.Context().Done()},
 			}
 			err := bw.Middleware(&rivertype.JobRow{})[0].Work(t.Context(), &rivertype.JobRow{}, func(context.Context) error {
 				panic("unmarshal panic private")
@@ -497,7 +497,7 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 					},
 					work: func(context.Context, *river.Job[testBoundedArgs]) error { return nil },
 				},
-				admission: &admission{parent: t.Context()},
+				admission: &admission{done: t.Context().Done()},
 			}
 			err := bw.Middleware(&rivertype.JobRow{})[0].Work(t.Context(), &rivertype.JobRow{}, func(ctx context.Context) error {
 				if err := bw.Work(ctx, &river.Job[testBoundedArgs]{}); err != nil {
@@ -551,7 +551,7 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 							},
 							work: func(context.Context, *river.Job[testBoundedArgs]) error { return nil },
 						},
-						admission: &admission{parent: t.Context()},
+						admission: &admission{done: t.Context().Done()},
 					}
 					err := bw.Middleware(&rivertype.JobRow{})[0].Work(t.Context(), &rivertype.JobRow{}, func(ctx context.Context) error {
 						return bw.Work(ctx, &river.Job[testBoundedArgs]{})
@@ -590,7 +590,7 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 						panic("work panic during shutdown private")
 					},
 				},
-				admission: &admission{parent: t.Context()},
+				admission: &admission{done: t.Context().Done()},
 			}
 			err := bw.Middleware(&rivertype.JobRow{})[0].Work(ctx, &rivertype.JobRow{}, func(ctx context.Context) error {
 				return bw.Work(ctx, &river.Job[testBoundedArgs]{})
@@ -621,7 +621,7 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 						return river.JobCancel(testReasonError("mail_conflict"))
 					},
 				},
-				admission: &admission{parent: t.Context()},
+				admission: &admission{done: t.Context().Done()},
 			}
 			err := bw.Middleware(&rivertype.JobRow{})[0].Work(t.Context(), &rivertype.JobRow{}, func(ctx context.Context) error {
 				return bw.Work(ctx, &river.Job[testBoundedArgs]{})
@@ -639,7 +639,7 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 	t.Run("live_context_canceled_error_consumes_attempt", func(t *testing.T) {
 		log := logtest.NewCollector(t)
 		local.InstallSafeLogger()
-		a := admission{parent: t.Context()}
+		a := admission{done: t.Context().Done()}
 		err := a.work(t.Context(), &rivertype.JobRow{}, nil, func(context.Context) error {
 			return fmt.Errorf("private: %w", context.Canceled)
 		})
@@ -657,7 +657,7 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 		local.InstallSafeLogger()
 		ctx, cancel := context.WithCancelCause(t.Context())
 		nonComparableCause := nonComparableWrapError{err: errors.New("stop"), tags: []string{"private"}}
-		a := admission{parent: t.Context()}
+		a := admission{done: t.Context().Done()}
 		err := a.work(ctx, &rivertype.JobRow{}, nil, func(context.Context) error {
 			cancel(nonComparableCause)
 			return nonComparableWrapError{err: testReasonError("payment_unconfirmed"), tags: []string{"private"}}
@@ -684,7 +684,7 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 					return nil
 				},
 			},
-			admission: &admission{parent: t.Context()},
+			admission: &admission{done: t.Context().Done()},
 		}
 		err := bw.Middleware(&rivertype.JobRow{})[0].Work(t.Context(), &rivertype.JobRow{}, func(context.Context) error {
 			t.Fatal("next entered despite nil middleware")

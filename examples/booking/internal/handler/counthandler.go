@@ -5,6 +5,7 @@ import (
 
 	"example.com/backend/examples/booking/internal/svc"
 	"example.com/backend/examples/booking/internal/types"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -18,14 +19,12 @@ func CountHandler(service *svc.ServiceContext) http.HandlerFunc {
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
-		var result types.ReservationCount
-		err := service.Pool.QueryRow(r.Context(), "SELECT count(*) "+visible+" AND r.customer_id = $1",
-			member.ID, member.Office).Scan(&result.Count)
+		count, err := svc.CountReservations(r.Context(), service.Pool, member)
 		if err != nil {
 			problem(w, r, err)
 			return
 		}
-		web.ObserveAccess(w, "user", "allowed")
-		web.JSON(w, http.StatusOK, result, "")
+		web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
+		web.JSON(w, http.StatusOK, types.ReservationCount{Count: count}, "")
 	}
 }

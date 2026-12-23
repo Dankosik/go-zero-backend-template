@@ -87,8 +87,8 @@ func TestServerReturnsAndLogsOnlyPublicStatus(t *testing.T) {
 		}},
 		{codes.Unknown, func(context.Context, any) (any, error) { return private, errors.New(private) }},
 		{codes.OK, func(ctx context.Context, _ any) (any, error) {
-			ObserveAccess(ctx, "service", "allowed")
-			ObserveAccess(ctx, private, private)
+			ObserveAccess(ctx, local.CallerService, local.AccessAllowed)
+			ObserveAccess(ctx, local.CallerKind(private), local.AccessReason(private))
 			return private, nil
 		}},
 	} {
@@ -244,7 +244,7 @@ func TestRPCTracingPropagatesOnlyTraceparentAndDropsPeerIP(t *testing.T) {
 	var gotBaggage string
 	if _, err := serve(incoming, nil, info, func(ctx context.Context, _ any) (any, error) {
 		gotBaggage = baggage.FromContext(ctx).String()
-		ObserveAccess(ctx, "service", "allowed")
+		ObserveAccess(ctx, local.CallerService, local.AccessAllowed)
 		return healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{})
 	}); err != nil {
 		t.Fatal(err)
@@ -298,9 +298,9 @@ func TestObserveOperationRecordsSafeLogSpanAndMetric(t *testing.T) {
 	const opRef = "0123456789abcdef"
 
 	if _, err := serve(t.Context(), nil, info, func(ctx context.Context, _ any) (any, error) {
-		ObserveAccess(ctx, "delegated", "allowed")
+		ObserveAccess(ctx, local.CallerDelegated, local.AccessAllowed)
 		ObserveOperation(ctx, opRef, "")
-		ObserveOperation(ctx, "", "replayed")
+		ObserveOperation(ctx, "", local.OutcomeReplayed)
 		return "ok", nil
 	}); err != nil {
 		t.Fatal(err)
@@ -366,8 +366,8 @@ func TestObserveOperationRecordsSafeLogSpanAndMetric(t *testing.T) {
 	logs.Reset()
 	recorder.Reset()
 	if _, err := serve(t.Context(), nil, info, func(ctx context.Context, _ any) (any, error) {
-		ObserveOperation(ctx, opRef, "created")
-		ObserveOperation(ctx, "invalid-secret-key", "invalid-outcome")
+		ObserveOperation(ctx, opRef, local.OutcomeCreated)
+		ObserveOperation(ctx, "invalid-secret-key", local.OperationOutcome("invalid-outcome"))
 		return "ok", nil
 	}); err != nil {
 		t.Fatal(err)

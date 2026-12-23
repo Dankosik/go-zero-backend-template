@@ -1,6 +1,7 @@
 package svc
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
@@ -18,6 +19,7 @@ import (
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 const (
@@ -47,7 +49,7 @@ type Actor struct {
 }
 
 func (a Actor) valid() bool {
-	return validUUID(a.TenantID) && validUUID(a.PrincipalID)
+	return strict.ValidUUID(a.TenantID) && strict.ValidUUID(a.PrincipalID)
 }
 
 type StartRequest struct {
@@ -137,11 +139,14 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 	if !actor.valid() {
 		return AcceptedPayment{}, "", ErrForbidden
 	}
-	if !validUUID(key) {
+	if !strict.ValidUUID(key) {
 		return AcceptedPayment{}, "", ErrInvalid
 	}
 	if err := validateStartRequest(req); err != nil {
 		return AcceptedPayment{}, "", err
+	}
+	if s == nil || s.Pool == nil || s.Inserter == nil {
+		return AcceptedPayment{}, "", ErrDependencyUnavailable
 	}
 	scope := idempotency.Scope{
 		TenantID:    actor.TenantID,
@@ -180,59 +185,8 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 	if req.OrderID == "" {
 		return AcceptedPayment{}, "", ErrInvalid
 	}
-	res, err := postgres.Write(op, work, conn, db.Report, func(tx pgx.Tx) (startResult, bool, error) {
-		paymentUUID, err := uuid.NewV7()
-		if err != nil {
-			return startResult{}, false, ErrDependencyUnavailable
-		}
-		accepted := AcceptedPayment{
-			PaymentID:     paymentUUID.String(),
-			ReservationID: req.ReservationID,
-			OrderID:       req.OrderID,
-			Status:        "pending",
-		}
-		candidate, err := marshalReceipt(req, accepted)
-		if err != nil {
-			return startResult{}, false, ErrInvalid
-		}
-		saved, inserted, err := idempotency.SaveTx(work, tx, scope, candidate)
-		if err != nil {
-			return startResult{}, false, err
-		}
-		if !inserted {
-			replayStart := time.Now()
-			winner, err := s.replay(work, tx, actor, saved, req)
-			if err != nil {
-				return startResult{}, false, err
-			}
-			_ = db.Observe(work, "replay", replayStart, nil)
-			return startResult{accepted: winner, outcome: idempotency.OutcomeReplayedRace}, false, nil
-		}
-		payBySec := req.PayBySeconds
-		if payBySec == 0 {
-			payBySec = defaultPayBySeconds
-		}
-		_, err = payenqueue.StartTx(work, tx, s.Inserter, payenqueue.Spec{
-			PaymentID:     accepted.PaymentID,
-			TenantID:      actor.TenantID,
-			PrincipalID:   actor.PrincipalID,
-			ReservationID: req.ReservationID,
-			OrderID:       req.OrderID,
-			AmountMinor:   req.AmountMinor,
-			Currency:      req.Currency,
-			PaymentToken:  req.PaymentToken,
-			PayBy:         time.Now().UTC().Add(time.Duration(payBySec) * time.Second),
-		})
-		if err != nil {
-			if errors.Is(err, payenqueue.ErrReservationPaymentExists) {
-				return startResult{}, false, ErrConflict
-			}
-			if errors.Is(err, payenqueue.ErrInvalid) {
-				return startResult{}, false, ErrInvalid
-			}
-			return startResult{}, false, err
-		}
-		return startResult{accepted: accepted, outcome: idempotency.OutcomeCreated}, true, nil
+	res, err := postgres.Write(op, conn, commitReserve, db.Report, func(ctx context.Context, tx pgx.Tx) (startResult, bool, error) {
+		return s.startPaymentTx(ctx, db, tx, actor, scope, req)
 	})
 	if err != nil {
 		return AcceptedPayment{}, "", err
@@ -240,12 +194,68 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 	return res.accepted, res.outcome, nil
 }
 
+func (s *Service) startPaymentTx(ctx context.Context, db postgres.Observer, tx pgx.Tx, actor Actor, scope idempotency.Scope, req StartRequest) (startResult, bool, error) {
+	paymentUUID, err := uuid.NewV7()
+	if err != nil {
+		return startResult{}, false, ErrDependencyUnavailable
+	}
+	accepted := AcceptedPayment{
+		PaymentID:     paymentUUID.String(),
+		ReservationID: req.ReservationID,
+		OrderID:       req.OrderID,
+		Status:        "pending",
+	}
+	candidate, err := marshalReceipt(req, accepted)
+	if err != nil {
+		return startResult{}, false, ErrInvalid
+	}
+	saved, inserted, err := idempotency.SaveTx(ctx, tx, scope, candidate)
+	if err != nil {
+		return startResult{}, false, err
+	}
+	if !inserted {
+		replayStart := time.Now()
+		winner, err := s.replay(ctx, tx, actor, saved, req)
+		if err != nil {
+			return startResult{}, false, err
+		}
+		_ = db.Observe(ctx, "replay", replayStart, nil)
+		return startResult{accepted: winner, outcome: idempotency.OutcomeReplayedRace}, false, nil
+	}
+	payBySec := cmp.Or(req.PayBySeconds, defaultPayBySeconds)
+	_, err = payenqueue.StartTx(ctx, tx, s.Inserter, payenqueue.Spec{
+		PaymentID:     accepted.PaymentID,
+		TenantID:      actor.TenantID,
+		PrincipalID:   actor.PrincipalID,
+		ReservationID: req.ReservationID,
+		OrderID:       req.OrderID,
+		AmountMinor:   req.AmountMinor,
+		Currency:      req.Currency,
+		PaymentToken:  req.PaymentToken,
+		PayBy:         time.Now().UTC().Add(time.Duration(payBySec) * time.Second),
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, payenqueue.ErrReservationPaymentExists):
+			return startResult{}, false, ErrConflict
+		case errors.Is(err, payenqueue.ErrInvalid):
+			return startResult{}, false, ErrInvalid
+		default:
+			return startResult{}, false, err
+		}
+	}
+	return startResult{accepted: accepted, outcome: idempotency.OutcomeCreated}, true, nil
+}
+
 func (s *Service) GetPayment(parent context.Context, actor Actor, paymentID string) (PaymentView, error) {
 	if !actor.valid() {
 		return PaymentView{}, ErrForbidden
 	}
-	if !validUUID(paymentID) {
+	if !strict.ValidUUID(paymentID) {
 		return PaymentView{}, ErrInvalid
+	}
+	if s == nil || s.Pool == nil {
+		return PaymentView{}, ErrDependencyUnavailable
 	}
 	ctx, cancel := local.OperationContext(parent, readTimeout)
 	defer cancel()
@@ -289,7 +299,7 @@ func (*Service) replay(ctx context.Context, db idempotency.RowQuerier, actor Act
 	var accepted AcceptedPayment
 	if saved.ResponseVersion != 1 || saved.HTTPStatus != http.StatusAccepted ||
 		jsonv2.Unmarshal(saved.Response, &accepted, jsonv2.RejectUnknownMembers(true)) != nil ||
-		!validUUID(accepted.PaymentID) || !validUUID(accepted.ReservationID) {
+		!strict.ValidUUID(accepted.PaymentID) || !strict.ValidUUID(accepted.ReservationID) {
 		return AcceptedPayment{}, idempotency.ErrUnresolved
 	}
 	var ownerExists bool
@@ -358,10 +368,10 @@ func publicStatus(dbStatus string) string {
 }
 
 func validateStartRequest(req StartRequest) error {
-	if !validUUID(req.ReservationID) || req.AmountMinor <= 0 || !payenqueue.ValidCurrency(req.Currency) {
+	if !strict.ValidUUID(req.ReservationID) || req.AmountMinor <= 0 || !payenqueue.ValidCurrency(req.Currency) {
 		return ErrInvalid
 	}
-	if req.OrderID != "" && !validUUID(req.OrderID) {
+	if req.OrderID != "" && !strict.ValidUUID(req.OrderID) {
 		return ErrInvalid
 	}
 	if !payenqueue.ValidPaymentToken(req.PaymentToken) {
@@ -371,11 +381,6 @@ func validateStartRequest(req StartRequest) error {
 		return ErrInvalid
 	}
 	return nil
-}
-
-func validUUID(s string) bool {
-	id, err := uuid.Parse(s)
-	return err == nil && id != uuid.Nil && id.String() == s
 }
 
 func mapPaymentError(ctx context.Context, err error) postgres.Result {

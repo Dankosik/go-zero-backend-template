@@ -24,7 +24,13 @@ import (
 
 var ErrForbidden = errors.New("account or scope denied")
 
-type Accounts func(ctx context.Context, issuer, subject string, login bool) (uuid.UUID, error)
+type AccountQuery struct {
+	Issuer    string
+	Subject   string
+	Provision bool
+}
+
+type Accounts func(ctx context.Context, q AccountQuery) (uuid.UUID, error)
 
 type Config struct {
 	Origin         string

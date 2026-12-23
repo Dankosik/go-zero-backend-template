@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,11 +22,10 @@ import (
 	mailtemplate "example.com/backend/internal/platform/mail/template"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 const defaultDispatchSettleWait = 15 * time.Second
-
-var riverClient = sync.OnceValues(jobenqueue.NewInserter)
 
 type VerifiedMessage struct {
 	ProviderName      string
@@ -167,7 +165,7 @@ func (d deliveryRow) effectiveUncertain() (time.Time, bool) {
 
 type jobRow struct {
 	id          int64
-	state       string
+	state       rivertype.JobState
 	attempt     int
 	maxAttempts int
 	scheduledAt time.Time
@@ -201,7 +199,7 @@ func Inspect(ctx context.Context, pool *pgxpool.Pool, deliveryID string, h Handl
 	if pool == nil || h.DispatchSettleWait < 0 {
 		return Report{}, ErrUnavailable
 	}
-	if !validUUID(deliveryID) {
+	if !strict.ValidUUID(deliveryID) {
 		return Report{}, ErrDenied
 	}
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
@@ -284,7 +282,7 @@ func Run(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler) (Report
 		return Report{}, ErrUnavailable
 	}
 	for _, j := range jobs {
-		if j.state == "running" {
+		if j.state == rivertype.JobStateRunning {
 			return Report{}, ErrRunning
 		}
 	}
@@ -352,9 +350,11 @@ func verifyAcceptedProvider(ctx context.Context, a Approval, h Handler) (Verifie
 func loadLockedDelivery(ctx context.Context, tx pgx.Tx, a Approval) (deliveryRow, error) {
 	d, err := loadDelivery(ctx, tx, a.DeliveryID, true)
 	if errors.Is(err, pgx.ErrNoRows) {
-		if _, found, lookupErr := loadDecisionByID(ctx, tx, a.ID); lookupErr != nil {
+		_, found, lookupErr := loadDecisionByID(ctx, tx, a.ID)
+		if lookupErr != nil {
 			return deliveryRow{}, ErrUnavailable
-		} else if found {
+		}
+		if found {
 			return deliveryRow{}, ErrConflict
 		}
 		return deliveryRow{}, ErrIneligible
@@ -408,7 +408,7 @@ func primaryJobSnapshot(primary *jobRow) (*int64, string, int) {
 		return nil, JobStateMissing, 0
 	}
 	id := primary.id
-	return &id, primary.state, primary.attempt
+	return &id, string(primary.state), primary.attempt
 }
 
 func applyMailAction(ctx context.Context, tx pgx.Tx, d deliveryRow, jobs []jobRow, primary *jobRow, prior priorSummary, a Approval, h Handler, verified VerifiedMessage) (string, string, error) {
@@ -532,8 +532,10 @@ func hasConflictingSiblingJob(jobs []jobRow, primaryID int64) bool {
 			continue
 		}
 		switch j.state {
-		case "available", "retryable", "scheduled", "pending", "running", "completed":
+		case rivertype.JobStateAvailable, rivertype.JobStateRetryable, rivertype.JobStateScheduled,
+			rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateCompleted:
 			return true
+		case rivertype.JobStateCancelled, rivertype.JobStateDiscarded:
 		}
 	}
 	return false
@@ -769,7 +771,7 @@ func applyReissue(ctx context.Context, tx pgx.Tx, d deliveryRow, jobs []jobRow, 
 	if err := cancelOpenJobs(ctx, tx, jobs); err != nil {
 		return "", err
 	}
-	inserter, err := riverClient()
+	inserter, err := jobenqueue.NewInserter()
 	if err != nil {
 		return "", ErrUnavailable
 	}
@@ -822,7 +824,7 @@ func verifyEligible(ctx context.Context, tx pgx.Tx, d mailworker.Delivery, h Han
 }
 
 func retryRiverJob(ctx context.Context, tx pgx.Tx, primary *jobRow) error {
-	client, err := riverClient()
+	client, err := jobenqueue.NewInserter()
 	if err != nil {
 		return ErrUnavailable
 	}
@@ -848,16 +850,17 @@ func cancelOpenJobs(ctx context.Context, tx pgx.Tx, jobs []jobRow) error {
 	var open []int64
 	for _, j := range jobs {
 		switch j.state {
-		case "available", "retryable", "scheduled", "pending":
+		case rivertype.JobStateAvailable, rivertype.JobStateRetryable, rivertype.JobStateScheduled, rivertype.JobStatePending:
 			open = append(open, j.id)
-		case "running":
+		case rivertype.JobStateRunning:
 			return ErrRunning
+		case rivertype.JobStateCancelled, rivertype.JobStateCompleted, rivertype.JobStateDiscarded:
 		}
 	}
 	if len(open) == 0 {
 		return nil
 	}
-	client, err := riverClient()
+	client, err := jobenqueue.NewInserter()
 	if err != nil {
 		return ErrUnavailable
 	}
@@ -1135,7 +1138,7 @@ func buildReport(d deliveryRow, primary *jobRow, jobCount int, prior priorSummar
 	}
 	if primary != nil {
 		r.RiverJobID = primary.id
-		r.JobState = primary.state
+		r.JobState = string(primary.state)
 		r.JobAttempt = primary.attempt
 		r.JobMaxAttempts = primary.maxAttempts
 		r.OpRef = primary.opRef()
@@ -1147,16 +1150,13 @@ func populateDiagnostics(ctx context.Context, tx pgx.Tx, d deliveryRow, h Handle
 	if h.Transport != nil {
 		currentScope := h.Transport.DedupeScope()
 		if d.hadUncertain() {
-			matches := d.dedupeScope != nil && *d.dedupeScope != "" && currentScope != "" && *d.dedupeScope == currentScope
-			r.ScopeMatches = &matches
+			r.ScopeMatches = new(d.dedupeScope != nil && *d.dedupeScope != "" && currentScope != "" && *d.dedupeScope == currentScope)
 		} else if d.dedupeScope != nil && *d.dedupeScope != "" && currentScope != "" {
-			matches := *d.dedupeScope == currentScope
-			r.ScopeMatches = &matches
+			r.ScopeMatches = new(*d.dedupeScope == currentScope)
 		}
 		if effective, ok := d.effectiveUncertain(); ok && d.hadUncertain() {
 			window := h.Transport.IdempotencyWindow()
-			within := window > 0 && d.dbNow.Sub(effective) < window
-			r.WithinDedupeWindow = &within
+			r.WithinDedupeWindow = new(window > 0 && d.dbNow.Sub(effective) < window)
 		}
 	}
 	if h.Prepare == nil {
@@ -1164,8 +1164,7 @@ func populateDiagnostics(ctx context.Context, tx pgx.Tx, d deliveryRow, h Handle
 	}
 	prepared, err := h.Prepare(ctx, tx, d.delivery)
 	if err != nil {
-		eligible := false
-		r.Eligible = &eligible
+		r.Eligible = new(false)
 		if errors.Is(err, mailtemplate.ErrUnknown) || errors.Is(err, mailtemplate.ErrInvalid) {
 			r.EligibilityReason = mailworker.ErrRenderFailed.Error()
 		} else {
@@ -1174,8 +1173,7 @@ func populateDiagnostics(ctx context.Context, tx pgx.Tx, d deliveryRow, h Handle
 		return
 	}
 	if prepared.RetryErr != nil {
-		eligible := false
-		r.Eligible = &eligible
+		r.Eligible = new(false)
 		if errors.Is(prepared.RetryErr, mailworker.ErrRecipientMissing) {
 			r.EligibilityReason = mailworker.ErrRecipientMissing.Error()
 		} else {
@@ -1184,8 +1182,7 @@ func populateDiagnostics(ctx context.Context, tx pgx.Tx, d deliveryRow, h Handle
 		return
 	}
 	if !prepared.Eligible {
-		eligible := false
-		r.Eligible = &eligible
+		r.Eligible = new(false)
 		reason := strings.TrimSpace(prepared.CancelReason)
 		if reason == "" {
 			reason = "ineligible"
@@ -1195,18 +1192,15 @@ func populateDiagnostics(ctx context.Context, tx pgx.Tx, d deliveryRow, h Handle
 	}
 	req, err := mailworker.BuildRequest(d.delivery, prepared)
 	if err != nil {
-		eligible := false
-		r.Eligible = &eligible
+		r.Eligible = new(false)
 		r.EligibilityReason = mailworker.ErrRenderFailed.Error()
 		return
 	}
-	eligible := true
-	r.Eligible = &eligible
+	r.Eligible = new(true)
 	if h.Transport != nil && len(d.requestSHA256) == sha256.Size {
 		outbound, err := h.Transport.Prepare(req)
 		if err == nil {
-			matches := bytes.Equal(d.requestSHA256, outbound.RequestSHA256[:])
-			r.HashMatches = &matches
+			r.HashMatches = new(bytes.Equal(d.requestSHA256, outbound.RequestSHA256[:]))
 		}
 	}
 }

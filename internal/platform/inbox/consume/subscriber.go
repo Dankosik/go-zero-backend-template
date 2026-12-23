@@ -9,6 +9,7 @@ import (
 
 	js "github.com/nats-io/nats.go/jetstream"
 	"github.com/zeromicro/go-zero/core/logx"
+	"go.opentelemetry.io/otel/trace"
 
 	"example.com/backend/internal/platform/event"
 )
@@ -87,7 +88,12 @@ func (s *Subscriber) consume(parent context.Context, msg js.Msg, d Delivery, cfg
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), HandlerBudget)
 	defer cancel()
 	retry := attempt > 1
-	ctx, span := d.Message.StartAttempt(ctx, "inbox.receive", retry)
+	var span trace.Span
+	if retry {
+		ctx, span = d.Message.StartRetryAttempt(ctx, "inbox.receive")
+	} else {
+		ctx, span = d.Message.StartAttempt(ctx, "inbox.receive")
+	}
 	defer span.End()
 	defer func() {
 		if recover() != nil {

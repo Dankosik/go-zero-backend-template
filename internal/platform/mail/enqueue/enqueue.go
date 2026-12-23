@@ -4,16 +4,14 @@ import (
 	"context"
 	"errors"
 	"regexp"
-	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 
 	"example.com/backend/internal/platform/jobs/enqueue"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 const (
@@ -47,24 +45,19 @@ type Spec struct {
 }
 
 func (s Spec) Validate() error {
-	if s.DeliveryKey == "" || len(s.DeliveryKey) > 256 || !cleanText(s.DeliveryKey) {
+	if s.DeliveryKey == "" || len(s.DeliveryKey) > 256 || !strict.CleanText(s.DeliveryKey) {
 		return ErrInvalid
 	}
-	if s.SourceKind == "" || len(s.SourceKind) > 64 || !cleanText(s.SourceKind) {
+	if s.SourceKind == "" || len(s.SourceKind) > 64 || !strict.CleanText(s.SourceKind) {
 		return ErrInvalid
 	}
-	id, err := uuid.Parse(s.SourceID)
-	if err != nil || id == uuid.Nil || id.String() != s.SourceID {
+	if !strict.ValidUUID(s.SourceID) {
 		return ErrInvalid
 	}
 	if !templateName.MatchString(s.TemplateName) || s.TemplateVersion < 1 || s.SendBy.IsZero() {
 		return ErrInvalid
 	}
 	return nil
-}
-
-func cleanText(s string) bool {
-	return utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0
 }
 
 func RecordTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec Spec) (string, bool, error) {

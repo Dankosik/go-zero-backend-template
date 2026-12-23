@@ -60,11 +60,8 @@ func TestOperationRefAndFields(t *testing.T) {
 	if strings.Contains(logs.String(), "op_ref") || strings.Contains(logs.String(), marker) {
 		t.Fatalf("invalid op_ref leaked into logs: %s", logs.String())
 	}
-	if fields := local.OperationFields(valid, "replayed_race"); len(fields) != 2 {
-		t.Fatalf("expected 2 operation fields, got %d", len(fields))
-	}
-	if fields := local.OperationFields(marker, marker); len(fields) != 0 {
-		t.Fatalf("expected invalid fields dropped, got %d", len(fields))
+	if !local.ValidOperationOutcome(local.OutcomeReplayedRace) || local.ValidOperationOutcome(local.OperationOutcome(marker)) {
+		t.Fatal("operation outcome validation failed")
 	}
 	for _, validReason := range []string{"partial_result", "recommendations_fallback", strings.Repeat("a", 48)} {
 		if !local.ValidDegradedReason(validReason) {

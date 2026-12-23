@@ -7,11 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/mail"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -27,14 +24,16 @@ import (
 	mailtemplate "example.com/backend/internal/platform/mail/template"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/correlation"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 const (
 	defaultPrepareTimeout = 1500 * time.Millisecond
-	maxPrepareTimeout     = 3 * time.Second
+	MaxPrepareTimeout     = 3 * time.Second
 	defaultSendTimeout    = 5 * time.Second
 	maxSendTimeout        = 7 * time.Second
 	maxWorkTimeout        = 8500 * time.Millisecond
+	maxDedupeScopeBytes   = 512
 	DefaultSoftStop       = 6 * time.Second
 	DefaultDrain          = 8 * time.Second
 	DefaultShutdown       = 10 * time.Second
@@ -151,40 +150,43 @@ func (w *Worker) sendTimeout() time.Duration {
 	return w.SendTimeout
 }
 
+func ValidateTimeouts(prepare, send time.Duration) error {
+	if prepare < 0 || prepare > MaxPrepareTimeout {
+		return jobs.ErrRegistry
+	}
+	if send < 0 || send > maxSendTimeout {
+		return jobs.ErrRegistry
+	}
+	if prepare == 0 {
+		prepare = defaultPrepareTimeout
+	}
+	if send == 0 {
+		send = defaultSendTimeout
+	}
+	if prepare+send > maxWorkTimeout {
+		return jobs.ErrRegistry
+	}
+	return nil
+}
+
 func (w *Worker) ValidateWorker() error {
 	if w == nil || w.Pool == nil || w.Transport == nil || (w.Prepare == nil) == (w.PrepareTx == nil) {
 		return jobs.ErrRegistry
 	}
-	if w.PrepareTimeout < 0 || w.PrepareTimeout > maxPrepareTimeout {
-		return jobs.ErrRegistry
-	}
-	if w.SendTimeout < 0 || w.SendTimeout > maxSendTimeout {
-		return jobs.ErrRegistry
-	}
-	if w.prepareTimeout()+w.sendTimeout() > maxWorkTimeout {
-		return jobs.ErrRegistry
+	if err := ValidateTimeouts(w.PrepareTimeout, w.SendTimeout); err != nil {
+		return err
 	}
 	if w.Transport.IdempotencyWindow() < 0 {
 		return jobs.ErrRegistry
 	}
 	scope := w.Transport.DedupeScope()
-	if !cleanScope(scope) {
+	if !strict.CleanOptionalTrimmed(scope, maxDedupeScopeBytes) {
 		return jobs.ErrRegistry
 	}
 	if w.Transport.IdempotencyWindow() > 0 && scope == "" {
 		return jobs.ErrRegistry
 	}
 	return nil
-}
-
-func cleanScope(s string) bool {
-	if s == "" {
-		return true
-	}
-	if len(s) > 512 || strings.TrimSpace(s) != s || !utf8.ValidString(s) {
-		return false
-	}
-	return strings.IndexFunc(s, unicode.IsControl) < 0
 }
 
 type claimResult struct {
@@ -213,8 +215,8 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) err
 	if err := w.ValidateWorker(); err != nil {
 		return err
 	}
-	deliveryID, err := uuid.Parse(job.Args.DeliveryID)
-	if err != nil || deliveryID == uuid.Nil || deliveryID.String() != job.Args.DeliveryID || job.Queue != mailenqueue.Queue {
+	deliveryID, ok := strict.ParseUUID(job.Args.DeliveryID)
+	if !ok || job.Queue != mailenqueue.Queue {
 		return river.JobCancel(ErrRejected)
 	}
 	var outcome preparedOutcome
@@ -340,7 +342,7 @@ func (w *Worker) prepareOutbound(d Delivery, prepared Prepared, err error) prepa
 type lockedDelivery struct {
 	delivery       Delivery
 	status         string
-	savedScope     *string
+	savedScope     string
 	savedHash      []byte
 	firstAttempted *time.Time
 	lastAttempted  *time.Time
@@ -394,7 +396,7 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[mailenqueue.Ar
 func lockDeliveryForAttempt(ctx context.Context, tx pgx.Tx, deliveryID uuid.UUID) (lockedDelivery, error) {
 	row := lockedDelivery{delivery: Delivery{ID: deliveryID.String()}}
 	err := tx.QueryRow(ctx, `SELECT delivery_key, source_kind, source_id::text, template_name,
-			template_version, send_by, status, dedupe_scope, request_sha256, first_attempted_at,
+			template_version, send_by, status, COALESCE(dedupe_scope, ''), request_sha256, first_attempted_at,
 			last_attempted_at, uncertain_since, clock_timestamp()
 		FROM app.mail_deliveries
 		WHERE delivery_id = $1
@@ -511,8 +513,8 @@ func handleNonSendOutcome(ctx context.Context, tx pgx.Tx, job *river.Job[mailenq
 	return claimResult{}, true, river.JobCancel(ErrRevokedAfterUncertain)
 }
 
-func verifyUncertainMailReplay(ctx context.Context, tx pgx.Tx, deliveryID uuid.UUID, jobID int64, savedScope *string, savedHash []byte, currentScope string, requestHash [sha256.Size]byte, effectiveUncertain time.Time) error {
-	if savedScope == nil || *savedScope == "" || currentScope == "" || *savedScope != currentScope {
+func verifyUncertainMailReplay(ctx context.Context, tx pgx.Tx, deliveryID uuid.UUID, jobID int64, savedScope string, savedHash []byte, currentScope string, requestHash [sha256.Size]byte, effectiveUncertain time.Time) error {
+	if savedScope == "" || currentScope == "" || savedScope != currentScope {
 		if err := markNeedsReconciliation(ctx, tx, deliveryID, jobID, effectiveUncertain, ErrReconciliationRequired); err != nil {
 			return preSendError(ctx, err)
 		}
@@ -792,56 +794,44 @@ func markPrepareRetry(ctx context.Context, tx pgx.Tx, deliveryID uuid.UUID, jobI
 }
 
 func BuildRequest(d Delivery, p Prepared) (ProviderRequest, error) {
-	if !validBareEmail(p.To) {
+	if !strict.ValidBareEmail(p.To) {
 		return ProviderRequest{}, mailtemplate.ErrInvalid
 	}
-	if p.ReplyTo != "" && !validBareEmail(p.ReplyTo) {
+	if p.ReplyTo != "" && !strict.ValidBareEmail(p.ReplyTo) {
 		return ProviderRequest{}, mailtemplate.ErrInvalid
 	}
-	subject := strings.TrimSpace(p.Subject)
-	text := strings.TrimSpace(p.Text)
-	html := strings.TrimSpace(p.HTML)
-	if subject == "" || len(subject) > mailtemplate.MaxSubjectBytes ||
-		strings.ContainsAny(subject, "\r\n\x00") || !utf8.ValidString(subject) ||
-		text == "" || html == "" || !utf8.ValidString(text) || !utf8.ValidString(html) ||
-		len(text)+len(html) > mailtemplate.MaxBodyBytes {
-		return ProviderRequest{}, mailtemplate.ErrInvalid
+	normalized, err := mailtemplate.Rendered{
+		Subject: p.Subject,
+		Text:    p.Text,
+		HTML:    p.HTML,
+	}.Normalize()
+	if err != nil {
+		return ProviderRequest{}, err
 	}
 	return ProviderRequest{
 		IdempotencyKey: d.ID,
 		To:             p.To,
-		Subject:        subject,
-		Text:           text,
-		HTML:           html,
+		Subject:        normalized.Subject,
+		Text:           normalized.Text,
+		HTML:           normalized.HTML,
 		ReplyTo:        p.ReplyTo,
 		ReferenceID:    d.ID,
 		TemplateTag:    fmt.Sprintf("%s_v%d", d.TemplateName, d.TemplateVersion),
 	}, nil
 }
 
-func validBareEmail(addr string) bool {
-	if addr == "" || strings.ContainsAny(addr, "\r\n\x00") {
-		return false
-	}
-	parsed, err := mail.ParseAddress(addr)
-	return err == nil && parsed.Name == "" && parsed.Address == addr
-}
-
 func startAttempt(ctx context.Context, rawMetadata []byte, retry bool) (context.Context, trace.Span) {
-	tracer := otel.Tracer("mail")
 	if active := trace.SpanContextFromContext(ctx); active.IsValid() && !active.IsRemote() {
-		return tracer.Start(ctx, "mail.send") //nolint:spancheck // caller ends returned span
+		return otel.Tracer("mail").Start(ctx, "mail.send") //nolint:spancheck // caller ends returned span
 	}
 	var meta struct {
 		Traceparent string `json:"traceparent"`
 	}
 	_ = json.Unmarshal(rawMetadata, &meta)
-	remote := correlation.ParseTraceparent(meta.Traceparent)
-	if !remote.IsValid() {
-		return tracer.Start(ctx, "mail.send", trace.WithNewRoot()) //nolint:spancheck // caller ends returned span
-	}
-	if !retry {
-		return tracer.Start(trace.ContextWithRemoteSpanContext(ctx, remote), "mail.send") //nolint:spancheck // caller ends returned span
-	}
-	return tracer.Start(ctx, "mail.send", trace.WithNewRoot(), trace.WithLinks(trace.Link{SpanContext: remote})) //nolint:spancheck // caller ends returned span
+	return correlation.StartAttempt(ctx, correlation.Attempt{
+		Scope:  "mail",
+		Name:   "mail.send",
+		Parent: meta.Traceparent,
+		Retry:  retry,
+	})
 }

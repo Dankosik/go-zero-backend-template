@@ -3,7 +3,6 @@ package recovery
 import (
 	"encoding/json/v2"
 	"errors"
-	"os"
 	"strings"
 
 	"example.com/backend/internal/platform/postgres"
@@ -23,21 +22,12 @@ func LoadApproval[A any](
 	validate func(A) error,
 ) (A, error) {
 	var zero A
-	if strings.TrimSpace(path) == "" || strings.TrimSpace(operator) == "" || actor == nil || validate == nil {
+	if strings.TrimSpace(operator) == "" || actor == nil || validate == nil {
 		return zero, ErrApproval
 	}
-	stat, err := os.Stat(path)
-	if err != nil || !stat.Mode().IsRegular() || stat.Mode().Perm()&0o077 != 0 {
-		return zero, ErrApproval
-	}
-	f, err := os.Open(path) //nolint:gosec // G304: operator-supplied approval file path
+	f, err := openRegularFile(path, true, ErrApproval)
 	if err != nil {
-		return zero, ErrApproval
-	}
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
-		_ = f.Close()
-		return zero, ErrApproval
+		return zero, err
 	}
 	var a A
 	err = json.UnmarshalRead(f, &a, json.RejectUnknownMembers(true))

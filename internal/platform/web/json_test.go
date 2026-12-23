@@ -85,6 +85,35 @@ func TestErrorIgnoresGlobalHandler(t *testing.T) {
 	w := httptest.NewRecorder()
 	web.Error(w, errors.New("private-marker"))
 	checkProblem(t, w, 500, "internal")
+
+	w = httptest.NewRecorder()
+	web.Error(w, web.StatusError(http.StatusNotFound))
+	checkProblem(t, w, http.StatusNotFound, "not_found")
+}
+
+func TestBindGuardsNonStructAndNilTarget(t *testing.T) {
+	w := httptest.NewRecorder()
+	var n int
+	if web.Bind[int]()(w, request(`{}`), 256, &n) {
+		t.Fatal("Bind[int] unexpectedly succeeded")
+	}
+	checkProblem(t, w, http.StatusInternalServerError, "internal")
+
+	w = httptest.NewRecorder()
+	if web.Bind[query]()(w, httptest.NewRequest(http.MethodGet, "/?units=2", http.NoBody), 256, nil) {
+		t.Fatal("Bind[query] accepted nil target")
+	}
+	checkProblem(t, w, http.StatusInternalServerError, "internal")
+
+	type metaBody struct {
+		ID    string `form:"id"`
+		Value int    `json:"value"`
+	}
+	w = httptest.NewRecorder()
+	if web.Bind[metaBody]()(w, request(`{"value":1}`), 256, nil) {
+		t.Fatal("Bind[metaBody] accepted nil target")
+	}
+	checkProblem(t, w, http.StatusInternalServerError, "internal")
 }
 
 type input struct {

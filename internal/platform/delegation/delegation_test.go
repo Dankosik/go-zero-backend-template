@@ -564,7 +564,12 @@ func TestWriteRPCProblems(t *testing.T) {
 		t.Run("write/"+tc.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
 			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/op", nil)
-			delegation.WriteRPCWriteProblem(w, r, tc.creds, tc.trailer, func() time.Time { return now }, tc.err)
+			delegation.WriteRPCWriteProblem(w, r, delegation.RPCFailure{
+				Err:     tc.err,
+				Creds:   tc.creds,
+				Trailer: tc.trailer,
+				Now:     func() time.Time { return now },
+			})
 			var p struct {
 				Status int
 				Code   string
@@ -600,7 +605,12 @@ func TestWriteRPCProblems(t *testing.T) {
 		t.Run("read/"+tc.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
 			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/op/1", nil)
-			delegation.WriteRPCReadProblem(w, r, tc.creds, tc.trailer, func() time.Time { return now }, tc.err)
+			delegation.WriteRPCReadProblem(w, r, delegation.RPCFailure{
+				Err:     tc.err,
+				Creds:   tc.creds,
+				Trailer: tc.trailer,
+				Now:     func() time.Time { return now },
+			})
 			var p struct {
 				Status int
 				Code   string
@@ -779,7 +789,12 @@ func TestDelegatedWriteShutdownAndOverloadOverNetwork(t *testing.T) {
 		t.Helper()
 		w := httptest.NewRecorder()
 		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/op", nil)
-		delegation.WriteRPCWriteProblem(w, r, liveCreds, trailer, func() time.Time { return now }, rpcErr)
+		delegation.WriteRPCWriteProblem(w, r, delegation.RPCFailure{
+			Err:     rpcErr,
+			Creds:   liveCreds,
+			Trailer: trailer,
+			Now:     func() time.Time { return now },
+		})
 		var p struct {
 			Code string
 		}

@@ -62,7 +62,11 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[outbox.PublishEventV1]
 	if active.IsValid() && (job.Attempt > 1 || !approved.IsValid() || active.TraceID() == approved.TraceID()) {
 		ctx, span = otel.Tracer("messaging").Start(ctx, "outbox.publish")
 	} else {
-		ctx, span = event.StartAttempt(ctx, "outbox.publish", pub.ApprovedTraceparent, job.Attempt > 1)
+		ctx, span = event.StartAttempt(ctx, event.Attempt{
+			Name:   "outbox.publish",
+			Parent: pub.ApprovedTraceparent,
+			Retry:  job.Attempt > 1,
+		})
 	}
 	defer span.End()
 	if trace := correlation.Traceparent(ctx); trace != "" {
@@ -85,5 +89,9 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[outbox.PublishEventV1]
 	if ack == nil || ack.Stream != pub.Destination || ack.Sequence == 0 {
 		return ErrUnconfirmed
 	}
-	return river.MetadataSet(ctx, "publication", confirmation{ack.Stream, ack.Sequence, ack.Duplicate})
+	return river.MetadataSet(ctx, "publication", confirmation{
+		Stream:    ack.Stream,
+		Sequence:  ack.Sequence,
+		Duplicate: ack.Duplicate,
+	})
 }

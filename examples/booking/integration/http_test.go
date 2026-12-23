@@ -310,9 +310,14 @@ func TestBookingProtectedHTTPBoundary(t *testing.T) {
 		CertFile: filepath.Join(dir, "server.pem"),
 		KeyFile:  filepath.Join(dir, "server.key"),
 	}
-	api, err := booking.NewProtectedAPI(ctx, local.Server{
-		ListenOn: "127.0.0.1:8444", TimeoutMillis: 2000, ShutdownWaitMillis: 5000, MaxBytes: maxBytes, MaxConcurrent: 8,
-	}, tlsCfg, identity.Profile{ClientID: "booking-web", Audience: "booking-api"}, "booking.read", trust, appPool)
+	api, err := booking.NewProtectedAPI(ctx, booking.ProtectedAPIConfig{
+		Server:  local.Server{ListenOn: "127.0.0.1:8444", TimeoutMillis: 2000, ShutdownWaitMillis: 5000, MaxBytes: maxBytes, MaxConcurrent: 8},
+		TLS:     tlsCfg,
+		Profile: identity.Profile{ClientID: "booking-web", Audience: "booking-api"},
+		Scope:   "booking.read",
+		Trust:   trust,
+		Pool:    appPool,
+	})
 	check(t, err)
 	defer api.Routes.Stop()
 	routes, err := rest.NewServerless(api.Routes)

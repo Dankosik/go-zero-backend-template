@@ -41,7 +41,7 @@ func TestClosedByDefault(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	accounts := func(context.Context, string, string, bool) (uuid.UUID, error) {
+	accounts := func(context.Context, browser.AccountQuery) (uuid.UUID, error) {
 		t.Fatal("account lookup before authentication")
 		return uuid.Nil, nil
 	}

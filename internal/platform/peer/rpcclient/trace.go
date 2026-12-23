@@ -2,56 +2,38 @@ package rpcclient
 
 import (
 	"context"
-	"reflect"
-	"strings"
-	"sync/atomic"
+	"regexp"
 	"time"
 
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"example.com/backend/internal/platform/peer/internal/rpcmeta"
 	"example.com/backend/internal/platform/runtime/correlation"
+	"example.com/backend/internal/platform/runtime/otelcache"
 )
 
-const scopeName = "example.com/backend/internal/platform/peer"
-
-var durationBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
+var peerNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 
 type clientMetrics struct {
-	provider       metric.MeterProvider
 	clientCalls    metric.Int64Counter
 	clientDuration metric.Float64Histogram
 }
 
-var cachedMetrics atomic.Pointer[clientMetrics]
+var cachedMetrics otelcache.Cache[clientMetrics]
 
-func sameProvider(a, b metric.MeterProvider) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
-	}
-	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
-	return ta == tb && ta.Comparable() && a == b
-}
-
-func instruments() *clientMetrics {
-	mp := otel.GetMeterProvider()
-	if cur := cachedMetrics.Load(); cur != nil && sameProvider(cur.provider, mp) {
-		return cur
-	}
-	meter := mp.Meter(scopeName)
-	clientCalls, _ := meter.Int64Counter("rpc_client_calls_total")
-	clientDuration, _ := meter.Float64Histogram("rpc_client_duration_seconds", metric.WithExplicitBucketBoundaries(durationBuckets...))
-	next := &clientMetrics{
-		provider:       mp,
-		clientCalls:    clientCalls,
-		clientDuration: clientDuration,
-	}
-	cachedMetrics.Store(next)
-	return next
+func instruments() clientMetrics {
+	return cachedMetrics.Get(rpcmeta.ScopeName, func(meter metric.Meter) clientMetrics {
+		clientCalls, _ := meter.Int64Counter("rpc_client_calls_total")
+		clientDuration, _ := meter.Float64Histogram("rpc_client_duration_seconds", otelcache.DurationBucketBoundaries())
+		return clientMetrics{
+			clientCalls:    clientCalls,
+			clientDuration: clientDuration,
+		}
+	})
 }
 
 func injectTraceContext(ctx context.Context) context.Context {
@@ -73,29 +55,8 @@ func injectTraceContext(ctx context.Context) context.Context {
 	return metadata.NewOutgoingContext(ctx, out)
 }
 
-func splitFullMethod(fullMethod string) (string, string) {
-	trimmed := strings.TrimPrefix(fullMethod, "/")
-	svc, method, ok := strings.Cut(trimmed, "/")
-	if !ok {
-		return "", trimmed
-	}
-	return svc, method
-}
-
 func validPeerName(name string) bool {
-	if name == "" || len(name) > 32 {
-		return false
-	}
-	if name[0] < 'a' || name[0] > 'z' {
-		return false
-	}
-	for i := 1; i < len(name); i++ {
-		c := name[i]
-		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' && c != '-' {
-			return false
-		}
-	}
-	return true
+	return peerNamePattern.MatchString(name)
 }
 
 func rpcOutcome(err error, budgetExhausted bool) string {

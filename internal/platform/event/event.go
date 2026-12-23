@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"example.com/backend/internal/platform/runtime/correlation"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 var (
@@ -63,7 +64,7 @@ func (b Binding) Encode(id, entity string, revision int64, at time.Time, data []
 	if year := at.Year(); at.IsZero() || year < 0 || year > 9999 {
 		return Message{}, ErrInvalid
 	}
-	if !b.Valid() || !validID(id) || revision < 0 || !validAttribute(entity) {
+	if !b.Valid() || !ValidID(id) || revision < 0 || !validAttribute(entity) {
 		return Message{}, ErrInvalid
 	}
 	m := Message{
@@ -112,10 +113,10 @@ func Parse(m Message) (Identity, error) {
 	if h["ce-specversion"] != "1.0" || h["ce-datacontenttype"] != contentType {
 		return Identity{}, ErrUnsupported
 	}
-	if !validID(h["ce-id"]) || h["ce-id"] != h["nats-msg-id"] {
+	if !ValidID(h["ce-id"]) || h["ce-id"] != h["nats-msg-id"] {
 		return Identity{}, ErrInvalid
 	}
-	if cause, ok := h["ce-causationid"]; ok && (!validID(cause) || cause == h["ce-id"]) {
+	if cause, ok := h["ce-causationid"]; ok && (!ValidID(cause) || cause == h["ce-id"]) {
 		return Identity{}, ErrInvalid
 	}
 	if !validReferences(h["ce-source"], h["ce-dataschema"]) {
@@ -189,16 +190,13 @@ func validReferences(source, schema string) bool {
 
 func validSubject(subject string) bool {
 	return subject != "" && utf8.ValidString(subject) && !strings.ContainsAny(subject, "*>") &&
-		!strings.Contains(subject, "..") && subject[0] != '.' && subject[len(subject)-1] != '.' &&
-		strings.IndexFunc(subject, unicode.IsSpace) == -1 && strings.IndexFunc(subject, unicode.IsControl) == -1
+		!strings.Contains(subject, "..") && !strings.HasPrefix(subject, ".") && !strings.HasSuffix(subject, ".") &&
+		!strings.ContainsFunc(subject, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) })
 }
 
-func validID(s string) bool {
-	if len(s) != 36 || strings.ContainsAny(s, "ABCDEF") {
-		return false
-	}
-	id, err := uuid.Parse(s)
-	return err == nil && id.Version() == 7 && id.Variant() == uuid.RFC4122
+func ValidID(s string) bool {
+	id, ok := strict.ParseUUID(s)
+	return ok && id.Version() == 7 && id.Variant() == uuid.RFC4122
 }
 
 func ExtractID(m Message) string {
@@ -207,7 +205,7 @@ func ExtractID(m Message) string {
 		return ""
 	}
 	id, err := decodeAttribute(s)
-	if err != nil || !validID(id) || single(m.Header, "Nats-Msg-Id") != id {
+	if err != nil || !ValidID(id) || single(m.Header, "Nats-Msg-Id") != id {
 		return ""
 	}
 	return id

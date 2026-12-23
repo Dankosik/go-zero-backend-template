@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"time"
 
@@ -35,7 +36,7 @@ func (c counted) GetOffer(ctx context.Context, req *catalogv1.GetOfferRequest) (
 		}
 	}
 	for c.hold != "" {
-		if _, err := os.Stat(c.hold); os.IsNotExist(err) {
+		if _, err := os.Stat(c.hold); errors.Is(err, fs.ErrNotExist) {
 			break
 		} else if err != nil {
 			return nil, status.Error(codes.Unavailable, "hold unavailable")
