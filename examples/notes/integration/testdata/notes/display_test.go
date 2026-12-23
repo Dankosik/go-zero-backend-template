@@ -240,7 +240,8 @@ func TestPreview(t *testing.T) {
 		t.Fatal("application login failed")
 	}
 	notes := Notes{DB: reader, SpaceID: 1}
-	newCache := func() *goredis.Client {
+	newCache := func(t *testing.T) *goredis.Client {
+		t.Helper()
 		c, err := redis.NewClient("notes", redis.Config{
 			Address: "127.0.0.1:6380", User: "notes_display", MaxConns: 1,
 			PasswordFile: "/run/probe/notes_display", CAFile: "/run/probe/ca.crt",
@@ -251,7 +252,7 @@ func TestPreview(t *testing.T) {
 		t.Cleanup(func() { _ = c.Close() })
 		return c
 	}
-	cache, witness := newCache(), newCache()
+	cache, witness := newCache(t), newCache(t)
 	adminOpts := *witness.Options()
 	adminPassword, err := os.ReadFile("/run/probe/valkey_admin")
 	if err != nil {
@@ -340,7 +341,7 @@ func TestPreview(t *testing.T) {
 
 	t.Run("oversized_repair", func(t *testing.T) {
 		key := displayKey(1, 141)
-		peer := newCache()
+		peer := newCache(t)
 		if err := peer.Set(ctx, key, strings.Repeat("y", 8192), time.Minute).Err(); err != nil {
 			t.Fatal("could not seed oversized display")
 		}
