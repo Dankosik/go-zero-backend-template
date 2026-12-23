@@ -97,7 +97,7 @@ func TestLoadApprovalGuardsPermissionsTypesAndDocuments(t *testing.T) {
 		return nil
 	}
 
-	for _, mode := range []os.FileMode{0o600, 0o400} {
+	for _, mode := range []os.FileMode{0o600, 0o400, 0o500, 0o700} {
 		t.Run("allowed_"+mode.String(), func(t *testing.T) {
 			t.Parallel()
 			path := filepath.Join(t.TempDir(), "approval.json")
@@ -288,6 +288,9 @@ func TestExecuteFlagsOutputErrorsAndCancellation(t *testing.T) {
 			"extraArg":     {"-f", "/tmp/cfg.json", marker},
 			"doubleDash":   {"-f", "/tmp/cfg.json", "--", marker},
 			"missingValue": {"-f"},
+			"repeated":     {"-f", "inspect.yaml", "-f", "apply.yaml"},
+			"mixed":        {"-f", "inspect.yaml", "--f=" + marker},
+			"emptyFirst":   {"-f=", "-f", "apply.yaml"},
 		} {
 			t.Run(name, func(t *testing.T) {
 				var stdout, stderr bytes.Buffer
@@ -340,6 +343,22 @@ func TestExecuteFlagsOutputErrorsAndCancellation(t *testing.T) {
 		var out map[string]string
 		if err := json.Unmarshal(stdout.Bytes(), &out); err != nil || out["status"] != "ok" {
 			t.Fatalf("unexpected stdout %q: %v", stdout.String(), err)
+		}
+	})
+
+	t.Run("confirmedResultSurvivesParentCancellation", func(t *testing.T) {
+		t.Parallel()
+		parent, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		code := recovery.Execute(parent, []string{"--f=apply.yaml"}, &stdout, &stderr, recovery.Command[string]{
+			Run: func(context.Context, string) (string, error) {
+				cancel()
+				return "applied", nil
+			},
+		})
+		if code != 0 || stdout.String() != "\"applied\"\n" || stderr.Len() != 0 {
+			t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 		}
 	})
 
