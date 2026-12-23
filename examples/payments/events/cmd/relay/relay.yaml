@@ -1,0 +1,13 @@
+Postgres:
+  Address: postgres.test:5432
+  Database: payments
+  User: payments_worker
+  PasswordFile: /config/payments_worker_password
+  CAFile: /config/postgres_ca.crt
+  MaxConns: 4
+JetStream:
+  URL: tls://broker.test:4222
+  CAFile: /config/broker_ca.crt
+  CertFile: /config/payments_pub.crt
+  KeyFile: /config/payments_pub.key
+  InboxPrefix: _INBOX.payments_pub

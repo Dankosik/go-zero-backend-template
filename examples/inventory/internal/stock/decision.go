@@ -9,7 +9,7 @@ import (
 
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 func (s Store) Confirm(parent context.Context, actor Actor, req DecisionRequest) (Decision, error) {
@@ -47,7 +47,7 @@ func (s Store) decide(parent context.Context, actor Actor, outcome Outcome, req 
 	}
 	action := decisionAction(outcome)
 	parent = withOperationRef(parent, actor, action, req.Key)
-	op, cancel := local.OperationContext(parent, writeTimeout)
+	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
 	work, stop := postgres.WorkContext(op, commitReserve)
 	defer stop()

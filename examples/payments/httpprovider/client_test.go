@@ -93,6 +93,26 @@ func TestClientChargeAndInquiryClassifications(t *testing.T) {
 		PaymentToken:  "tok_synth_ok",
 		AttemptID:     "10000000-0000-7000-8000-000000000012",
 	}
+	t.Run("verify_charge_with_original_long_provider_name", func(t *testing.T) {
+		name := strings.Repeat("x", 65)
+		legacy, err := httpprovider.New(httpprovider.Config{
+			ProviderName: name, BaseURL: srv.URL, AccountID: "merchant-01", APIKeyFile: keyPath, CAFile: caPath,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		handler = func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				t.Errorf("verification sent %s", r.Method)
+			}
+			_, _ = w.Write([]byte(`{"id":"chg-1","merchant_ref":"` + req.PaymentID + `","amount_minor":2500,"currency":"USD","status":"succeeded"}`))
+		}
+		charge, err := legacy.VerifyCharge(t.Context(), req.PaymentID, "chg-1")
+		if err != nil || charge.ProviderName != name || charge.DedupeScope != name+"|"+srv.URL+"|merchant-01" {
+			t.Fatalf("verification changed provider identity: name=%q scope=%q err=%v", charge.ProviderName, charge.DedupeScope, err)
+		}
+	})
+
 	t.Run("currency_format_before_dispatch", func(t *testing.T) {
 		for _, code := range []string{"usd", "UsD", "123", "US", "USD "} {
 			bad := req

@@ -108,6 +108,31 @@ func StartInvitations(t testing.TB) *Server {
 	return s
 }
 
+func StartPayments(t testing.TB) *Server {
+	t.Helper()
+	s := prepare(t, false)
+	names := strings.NewReplacer(
+		"orders.drafted.v1", "payments.outcome.v1",
+		"ORDERS", "PAYMENTS",
+		"AUDIT_ORDER_DRAFTED", "INVENTORY_PAYMENT_OUTCOME",
+	)
+	for _, file := range []string{"nats.conf", "publication.conf", "orders.json", "audit.json", "advisories.json"} {
+		path := filepath.Join(s.dir, file)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(names.Replace(string(data))), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Restart(t)
+	s.provision(t, "stream", "add", "--config=orders.json")
+	s.provision(t, "stream", "add", "--config=advisories.json")
+	s.provision(t, "consumer", "add", "PAYMENTS", "--config=audit.json")
+	return s
+}
+
 func start(t testing.TB, projection bool) *Server {
 	t.Helper()
 	s := prepare(t, projection)

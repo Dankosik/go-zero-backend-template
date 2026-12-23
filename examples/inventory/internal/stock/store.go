@@ -10,10 +10,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zeromicro/go-zero/core/logx"
 
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 const (
@@ -22,7 +23,7 @@ const (
 	readTimeout          = 450 * time.Millisecond
 	writeTimeout         = 1350 * time.Millisecond
 	commitReserve        = 550 * time.Millisecond
-	WriteReserve         = commitReserve + local.CallerReserve
+	WriteReserve         = commitReserve + correlation.CallerReserve
 	maxSKULength         = 128
 	maxEvidenceLength    = 256
 )
@@ -174,7 +175,7 @@ func (s Store) Get(parent context.Context, actor Actor, reservationID uuid.UUID)
 	if s.DB == nil {
 		return Reservation{}, postgres.ErrTarget
 	}
-	op, cancel := local.OperationContext(parent, readTimeout)
+	op, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
 	conn, err := s.acquire(op)
 	if err != nil {
@@ -317,7 +318,7 @@ func (s Store) observe(ctx context.Context, phase string, elapsed time.Duration,
 }
 
 func withOperationRef(parent context.Context, actor Actor, action Action, key uuid.UUID) context.Context {
-	if local.OperationRef(parent) != "" {
+	if correlation.OperationRef(parent) != "" {
 		return parent
 	}
 	scope := idempotency.Scope{
@@ -326,5 +327,10 @@ func withOperationRef(parent context.Context, actor Actor, action Action, key uu
 		Operation:   string(action),
 		Key:         key.String(),
 	}
-	return local.WithOperationRef(parent, scope.Ref())
+	ref := scope.Ref()
+	if !correlation.ValidOperationRef(ref) {
+		return parent
+	}
+	ctx := correlation.WithOperationRef(parent, ref)
+	return logx.ContextWithFields(ctx, logx.Field("op_ref", ref))
 }
