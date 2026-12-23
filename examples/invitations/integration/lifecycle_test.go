@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"net"
@@ -13,13 +14,16 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"example.com/backend/examples/invitations/internal/app"
+	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
@@ -65,7 +69,9 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 	provider := identitytest.New(t, c.Identity.ClientID, c.Identity.Audience, "invitations.get")
 	var connected atomic.Bool
 	var connections atomic.Int32
+	var jwksHits atomic.Int32
 	issuer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		jwksHits.Add(1)
 		connected.Store(hasSession())
 		provider.ServeHTTP(w, r)
 	}))
@@ -138,6 +144,126 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 	}
 	bin := dir + "/api"
 	check(t, exec.CommandContext(t.Context(), "go", "build", "-o", bin, "../cmd/api").Run())
+	t.Run("identityConfigVsProviderOutage", func(t *testing.T) {
+		badPEM := dir + "/bad_issuer.pem"
+		check(t, os.WriteFile(badPEM, []byte("not pem"), 0o600))
+		for _, tc := range []struct {
+			name, caFile string
+		}{
+			{"missingCA", dir + "/missing_issuer.pem"},
+			{"invalidPEM", badPEM},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := c
+				cfg.Identity.CAFile = tc.caFile
+				jwksHits.Store(0)
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				defer cancel()
+				err := app.Run(ctx, cfg, nil)
+				if !errors.Is(err, identity.ErrConfig) || errors.Is(err, web.ErrTrust) {
+					t.Fatalf("app.Run(%s) = %v, want identity.ErrConfig", tc.name, err)
+				}
+				assertClosed(t)
+				refuseStartup(t, bin, cfg, "identity_config", nil)
+				assertClosed(t)
+				if jwksHits.Load() != 0 {
+					t.Fatalf("%s contacted issuer %d times", tc.name, jwksHits.Load())
+				}
+			})
+		}
+
+		t.Run("providerOutageAndRecovery", func(t *testing.T) {
+			provider.Down(true)
+			defer provider.Down(false)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			err := app.Run(ctx, c, nil)
+			if !errors.Is(err, web.ErrTrust) || errors.Is(err, identity.ErrConfig) {
+				t.Fatalf("app.Run(outage) = %v, want web.ErrTrust", err)
+			}
+			assertClosed(t)
+			refuseStartup(t, bin, c, "trust_unavailable", nil)
+			assertClosed(t)
+
+			provider.Down(false)
+			freeLn, err := net.Listen("tcp4", "127.0.0.1:0")
+			check(t, err)
+			listenOn := freeLn.Addr().String()
+			check(t, freeLn.Close())
+			liveCfg := c
+			liveCfg.ListenOn = listenOn
+			cfgBytes, err := json.Marshal(liveCfg)
+			check(t, err)
+			cfgFile := filepath.Join(t.TempDir(), "live.yaml")
+			check(t, os.WriteFile(cfgFile, cfgBytes, 0o600))
+			cmdCtx, cmdCancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cmdCancel()
+			cmd := exec.CommandContext(cmdCtx, bin, "-f", cfgFile)
+			out := &syncLogBuffer{}
+			cmd.Stdout, cmd.Stderr = out, out
+			check(t, cmd.Start())
+			defer func() {
+				if cmd.ProcessState == nil {
+					_ = cmd.Process.Signal(syscall.SIGTERM)
+					_ = cmd.Wait()
+				}
+			}()
+			caBytes, err := os.ReadFile(dir + "/ca.pem")
+			check(t, err)
+			apiClient := &http.Client{
+				Timeout: 2 * time.Second,
+				Transport: &http.Transport{
+					TLSClientConfig: &tls.Config{
+						MinVersion: tls.VersionTLS13,
+						RootCAs:    mustCertPool(t, caBytes),
+					},
+				},
+			}
+			defer apiClient.CloseIdleConnections()
+			baseURL := "https://" + listenOn
+			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(25 * time.Millisecond) {
+				resp, reqErr := apiClient.Get(baseURL + "/readyz")
+				if reqErr == nil {
+					_ = resp.Body.Close()
+					if resp.StatusCode == http.StatusOK {
+						break
+					}
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("invitations API did not recover after provider came back: %s", out.String())
+				}
+			}
+			const (
+				accountID = "20000000-0000-4000-8000-000000000001"
+				invID     = "30000000-0000-4000-8000-000000000001"
+			)
+			_, err = db.Admin.Exec(t.Context(), `INSERT INTO app.invitation_accounts (issuer, subject, account_id) VALUES ($1, 'employee', $2) ON CONFLICT DO NOTHING`, c.Identity.Issuer, accountID)
+			check(t, err)
+			_, err = db.Admin.Exec(t.Context(), `INSERT INTO app.team_members (team_id, account_id, active, can_invite, can_read_invitations) VALUES ($1, $2, true, true, true) ON CONFLICT DO NOTHING`, c.TeamID, accountID)
+			check(t, err)
+			_, err = db.Admin.Exec(t.Context(), `INSERT INTO app.invitations (team_id, id, created_by, email) VALUES ($1, $2, $3, 'alex@example.test') ON CONFLICT DO NOTHING`, c.TeamID, invID, accountID)
+			check(t, err)
+			unauthResp, err := apiClient.Get(baseURL + "/v1/invitations/" + invID)
+			check(t, err)
+			_ = unauthResp.Body.Close()
+			if unauthResp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("unauthenticated GET = %d, want 401", unauthResp.StatusCode)
+			}
+			tok := provider.SignAccess(t, map[string]any{"iss": c.Identity.Issuer, "sub": "employee", "scope": "invitations.get"})
+			authReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/v1/invitations/"+invID, http.NoBody)
+			check(t, err)
+			authReq.Header.Set("Authorization", "Bearer "+tok)
+			authResp, err := apiClient.Do(authReq)
+			check(t, err)
+			_ = authResp.Body.Close()
+			if authResp.StatusCode != http.StatusOK {
+				t.Fatalf("authorized GET = %d, want 200", authResp.StatusCode)
+			}
+			check(t, cmd.Process.Signal(syscall.SIGTERM))
+			check(t, cmd.Wait())
+			assertClosed(t)
+		})
+	})
 	t.Run("term", func(t *testing.T) {
 		gate := db.Cluster.Gate(t, "invitations_app")
 		gate.Hold()
@@ -210,7 +336,7 @@ func refuseStartup(t *testing.T, bin string, cfg app.Config, cause string, gate 
 	}
 	err = cmd.Wait()
 	logs := output.String()
-	for _, private := range []string{probe.Marker, dir, cfg.Postgres.Address, cfg.Postgres.PasswordFile, cfg.TLS.KeyFile, "127.0.0.1", "PRIVATE KEY"} {
+	for _, private := range []string{probe.Marker, dir, cfg.Postgres.Address, cfg.Postgres.PasswordFile, cfg.TLS.KeyFile, cfg.Identity.CAFile, "127.0.0.1", "PRIVATE KEY"} {
 		if strings.Contains(logs, private) {
 			t.Fatal("private startup diagnostic")
 		}
@@ -219,4 +345,30 @@ func refuseStartup(t *testing.T, bin string, cfg app.Config, cause string, gate 
 		(cause != "postgres_config" && !strings.Contains(logs, "postgres_closed")) || strings.Contains(logs, "users_done") {
 		t.Fatalf("expected bounded startup failure %s, got %v: %s", cause, err, logs)
 	}
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func mustCertPool(t *testing.T, pemBytes []byte) *x509.CertPool {
+	t.Helper()
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		t.Fatal("invalid test CA PEM")
+	}
+	return pool
 }

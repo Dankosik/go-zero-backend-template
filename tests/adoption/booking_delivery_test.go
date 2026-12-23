@@ -88,7 +88,7 @@ func TestBookingAdoption(t *testing.T) {
 		t.Fatalf("unexpected base booking migrator dependencies")
 	}
 
-	cluster := pgtest.Start(t)
+	cluster := pgtest.StartFrom(t, dir)
 	cluster.Prepare(t, "booking", "app")
 	migCfg := cluster.Config("booking_migrator")
 	appCfg := cluster.Config("booking_app")
@@ -339,7 +339,7 @@ func copyBookingBase(t *testing.T, root, dir string) {
 	for _, file := range []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql"} {
 		write(t, filepath.Join(dir, file), read(t, filepath.Join(root, file)))
 	}
-	for _, pkg := range []string{"endpoint", "idempotency", "runtime", "postgres", "telemetry", "web", "identity/bearer"} {
+	for _, pkg := range []string{"endpoint", "idempotency", "runtime", "secretfile", "tlsroots", "postgres", "telemetry", "web", "identity/bearer"} {
 		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 	}
 	dst := filepath.Join(dir, bookingProductApp)

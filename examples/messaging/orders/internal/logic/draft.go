@@ -13,7 +13,7 @@ import (
 	"example.com/backend/examples/messaging/orders/internal/pressure"
 	"example.com/backend/examples/messaging/orders/internal/repository"
 	"example.com/backend/examples/rpc/gen/catalogv1"
-	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
 )
 
 var (
@@ -54,7 +54,7 @@ func (d *Drafts) Create(ctx context.Context, req repository.Request) (repository
 }
 
 func (d *Drafts) offer(ctx context.Context, intent repository.Intent) error {
-	stage, cancel := peer.WithReserve(ctx, 900*time.Millisecond)
+	stage, cancel := rpcclient.WithReserve(ctx, 900*time.Millisecond)
 	defer cancel()
 	if err := stage.Err(); err != nil {
 		return err

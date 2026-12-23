@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/internal/platform/endpoint"
+	"example.com/backend/internal/platform/secretfile"
 )
 
 type Config struct {
@@ -117,7 +118,7 @@ func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgx
 			return nil, ErrConfig
 		}
 	}
-	if cfg.CAFile == "system" || !regularFile(cfg.CAFile) || !regularFile(cfg.PasswordFile) {
+	if cfg.CAFile == "system" || !regularFile(cfg.CAFile) {
 		return nil, ErrConfig
 	}
 	params := url.Values{
@@ -144,15 +145,8 @@ func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgx
 		conn.TLSConfig.ServerName != conn.Host || conn.TLSConfig.RootCAs == nil || conn.SSLCertMode != "disable" {
 		return nil, ErrConfig
 	}
-	secret, err := os.ReadFile(cfg.PasswordFile)
+	password, err := secretfile.Read(cfg.PasswordFile)
 	if err != nil {
-		return nil, ErrConfig
-	}
-	password := string(secret)
-	if line, ok := strings.CutSuffix(password, "\n"); ok {
-		password = strings.TrimSuffix(line, "\r")
-	}
-	if strings.TrimSpace(password) == "" || strings.ContainsAny(password, "\x00\r\n") {
 		return nil, ErrConfig
 	}
 	if err := ctx.Err(); err != nil {

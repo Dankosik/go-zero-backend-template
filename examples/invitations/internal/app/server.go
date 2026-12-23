@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -29,9 +28,8 @@ type Config struct {
 	Telemetry *telemetry.Config
 	TeamID    string
 	Identity  struct {
+		identity.TrustSource
 		identity.Profile
-		Issuer string
-		CAFile string
 	}
 }
 
@@ -60,8 +58,10 @@ func Failure(err error) (phase, cause string) {
 		return "startup", "postgres_timeout"
 	case errors.Is(err, svc.ErrDependencyUnavailable):
 		return "startup", "postgres_unavailable"
+	case errors.Is(err, identity.ErrUnavailable):
+		return "startup", web.ErrTrust.Error()
 	}
-	for _, known := range []error{ErrConfig, telemetry.ErrConfig, postgres.ErrConfig, postgres.ErrTarget, web.ErrTrust, web.ErrListen} {
+	for _, known := range []error{ErrConfig, telemetry.ErrConfig, postgres.ErrConfig, postgres.ErrTarget, identity.ErrConfig, web.ErrTrust, web.ErrListen} {
 		if errors.Is(err, known) {
 			return "startup", known.Error()
 		}
@@ -76,31 +76,18 @@ func (c Config) Validate() error {
 	if c.TimeoutMillis <= svc.WriteReserve.Milliseconds() {
 		return errors.New("TimeoutMillis must leave time for a write")
 	}
+	if err := c.Identity.TrustSource.Validate(); err != nil {
+		return err
+	}
+	if err := c.Identity.Profile.Validate(); err != nil {
+		return err
+	}
 	if c.Telemetry != nil {
 		if err := c.Telemetry.Validate(); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-func (c Config) openTrust() (*identity.Trust, error) {
-	if info, err := os.Stat(c.Identity.CAFile); err != nil || !info.Mode().IsRegular() {
-		return nil, web.ErrTrust
-	}
-	ca, err := os.ReadFile(c.Identity.CAFile)
-	roots := x509.NewCertPool()
-	if err != nil || !roots.AppendCertsFromPEM(ca) {
-		return nil, web.ErrTrust
-	}
-	trust, err := identity.NewTrust(identity.Config{
-		Issuer: c.Identity.Issuer, Roots: roots, Timeout: time.Second, MaxBytes: 64 << 10,
-		RefreshInterval: time.Minute, MaxAge: time.Hour,
-	})
-	if err != nil {
-		return nil, ErrConfig
-	}
-	return trust, nil
 }
 
 type Delivery struct {
@@ -146,7 +133,7 @@ func Run(startup context.Context, c Config, delivery *Delivery) error {
 			server.Routes.Stop()
 		}
 	}()
-	trust, err = c.openTrust()
+	trust, err = identity.OpenTrust(c.Identity.TrustSource)
 	if err != nil {
 		return err
 	}
@@ -169,7 +156,7 @@ func Run(startup context.Context, c Config, delivery *Delivery) error {
 func Mount(startup context.Context, c Config, trust *identity.Trust, invitations svc.Invitations) (*web.Server, error) {
 	auth, err := identity.Bearer(trust, c.Identity.Profile, string(svc.GetInvitation))
 	if err != nil {
-		return nil, ErrConfig
+		return nil, fmt.Errorf("%w: %w", ErrConfig, err)
 	}
 	service, err := svc.NewServiceContext(c.MaxBytes, c.TeamID, invitations)
 	if err != nil {

@@ -60,7 +60,7 @@ Give it a new SCRAM password. Keep the application role and every applied SQL fi
 
 ## Endpoint and trust
 
-Copy the [endpoint parser](../endpoint/endpoint.go) with the pool. Set `Address` to one approved lowercase DNS name or canonical IP with a nonzero port, such as `db.example.test:5432` or `[2001:db8::10]:5432`. Use `DATA_ADDRESS` for the migration job. Keep wildcard addresses, URL options, host lists and `PG*` environment variables out of both processes.
+Copy the [endpoint parser](../endpoint/endpoint.go) and [secret file reader](../secretfile/secret.go) with the pool. Set `Address` to one approved lowercase DNS name or canonical IP with a nonzero port, such as `db.example.test:5432` or `[2001:db8::10]:5432`. Use `DATA_ADDRESS` for the migration job. Keep wildcard addresses, URL options, host lists and `PG*` environment variables out of both processes.
 
 Mount an explicit CA file and only the password file for that process. Every connection requires SCRAM-SHA-256 and verified TLS. The certificate must include the configured DNS name or IP in its subject alternative names. A DNS target keeps its name through resolution. Each new session checks identity, primary status, privileges and search path. A changed grant on an old connection needs a real projection check.
 

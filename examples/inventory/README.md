@@ -38,7 +38,7 @@ cp "$src/verify.sql" "$product/$app/"
 for part in cmd internal migrations; do
   cp -R "$src/$part" "$product/$app/"
 done
-for package in endpoint idempotency runtime postgres web; do
+for package in endpoint idempotency runtime secretfile postgres web; do
   cp -R "$platform/$package" "$product/$platform/"
 done
 cd "$product"
@@ -72,7 +72,7 @@ tar -C examples --exclude='*/integration' --exclude='payments/events/gen' -cf - 
   tar -C "$product/services" -xf -
 tar -C internal/platform --exclude='*_test.go' -cf - endpoint event idempotency \
   inbox/consume inbox/reconcile inbox/redrive jetstream jobs outbox/record outbox/relay \
-  postgres recovery runtime telemetry web | tar -C "$product/internal/platform" -xf -
+  postgres recovery runtime secretfile telemetry tlsroots web | tar -C "$product/internal/platform" -xf -
 cd "$product"
 go mod edit -module=example.org/acme
 find services internal \( -name '*.go' -o -name buf.gen.yaml \) -exec perl -pi -e \

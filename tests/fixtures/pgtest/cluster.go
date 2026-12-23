@@ -72,12 +72,17 @@ func run(t *testing.T, dir string, name string, args ...string) string {
 
 func Start(t *testing.T) *Cluster {
 	t.Helper()
+	return StartFrom(t, filepath.Dir(run(t, "", "go", "env", "GOMOD")))
+}
+
+func StartFrom(t *testing.T, root string) *Cluster {
+	t.Helper()
 	if !strings.HasPrefix(run(t, "", "docker", "context", "inspect", "--format", "{{(index .Endpoints \"docker\").Host}}"), "unix://") {
 		t.Fatal("messaging verification requires a local Docker socket")
 	}
 	raw := probe.Password()
 	c := &Cluster{
-		root: filepath.Dir(run(t, "", "go", "env", "GOMOD")), dir: t.TempDir(),
+		root: root, dir: t.TempDir(),
 		passwords: map[string]string{"postgres": string(raw)},
 		migrators: make(map[string]string),
 	}

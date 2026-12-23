@@ -237,6 +237,10 @@ func TestNewClientRejectsInvalidTargets(t *testing.T) {
 func TestNewClientRequiresExternalCAAndSingleLinePassword(t *testing.T) {
 	base, _ := testConfig(t)
 	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.Symlink(base.CAFile, "system"); err != nil {
+		t.Fatal(err)
+	}
 	for name, path := range map[string]string{
 		"unset": "", "directory": dir, "inline": filePassword,
 		"missing": filepath.Join(dir, "missing"), "empty": testFile(t, "empty", ""),
@@ -251,7 +255,7 @@ func TestNewClientRequiresExternalCAAndSingleLinePassword(t *testing.T) {
 		})
 	}
 	for name, contents := range map[string]string{
-		"blank": " \t\r\n", "multiline": "first\nsecond", "CR": "first\rsecond",
+		"blank": " \t\r\n", "multiline": "first\nsecond", "CR": "first\rsecond", "bare CR": "first\r",
 		"NUL": "first\x00second", "multiple endings": "first\n\n",
 	} {
 		t.Run(name, func(t *testing.T) {

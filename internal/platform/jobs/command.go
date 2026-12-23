@@ -57,6 +57,9 @@ func serveWith[C any](ctx context.Context, owner, file string,
 	if pg == nil || run == nil {
 		return ErrRegistry
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var c C
 	if err := local.LoadWithOptional(file, &c); err != nil {
 		return ErrConfig

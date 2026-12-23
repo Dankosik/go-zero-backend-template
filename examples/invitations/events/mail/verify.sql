@@ -63,4 +63,37 @@ AND EXISTS (SELECT FROM pg_catalog.pg_constraint
               AND convalidated AND NOT condeferrable AND pg_get_constraintdef(oid)='PRIMARY KEY (delivery_id)')
 AND EXISTS (SELECT FROM pg_catalog.pg_constraint
             WHERE conrelid='app.mail_deliveries'::regclass AND contype='u'
-              AND convalidated AND NOT condeferrable AND pg_get_constraintdef(oid)='UNIQUE (delivery_key)');
+              AND convalidated AND NOT condeferrable AND pg_get_constraintdef(oid)='UNIQUE (delivery_key)')
+AND CASE
+    WHEN to_regclass('app.inbox_subscription') IS NOT NULL
+        AND to_regclass('app.inbox_reconcile_gaps') IS NOT NULL THEN
+        has_table_privilege('mail_worker', to_regclass('app.inbox_subscription'), 'SELECT')
+        AND has_table_privilege('mail_worker', to_regclass('app.inbox_subscription'), 'INSERT')
+        AND has_column_privilege('mail_worker', to_regclass('app.inbox_subscription'), 'through_sequence', 'UPDATE')
+        AND has_column_privilege('mail_worker', to_regclass('app.inbox_subscription'), 'pending_sequences', 'UPDATE')
+        AND has_column_privilege('mail_worker', to_regclass('app.inbox_subscription'), 'earliest_deadline', 'UPDATE')
+        AND has_column_privilege('mail_worker', to_regclass('app.inbox_subscription'), 'completed_at', 'UPDATE')
+        AND has_column_privilege('mail_worker', to_regclass('app.inbox_subscription'), 'duration_ms', 'UPDATE')
+        AND has_column_privilege('mail_worker', to_regclass('app.inbox_subscription'), 'pass_count', 'UPDATE')
+        AND NOT has_column_privilege('mail_worker', to_regclass('app.inbox_subscription'), 'start_sequence', 'UPDATE')
+        AND NOT has_column_privilege('mail_worker', to_regclass('app.inbox_subscription'), 'source_created_ns', 'UPDATE')
+        AND NOT has_table_privilege('mail_worker', to_regclass('app.inbox_subscription'), 'UPDATE,DELETE,TRUNCATE')
+        AND has_table_privilege('mail_worker', to_regclass('app.inbox_reconcile_gaps'), 'SELECT')
+        AND has_column_privilege('mail_worker', to_regclass('app.inbox_reconcile_gaps'), 'logical_consumer', 'INSERT')
+        AND has_column_privilege('mail_worker', to_regclass('app.inbox_reconcile_gaps'), 'stream_generation', 'INSERT')
+        AND has_column_privilege('mail_worker', to_regclass('app.inbox_reconcile_gaps'), 'from_sequence', 'INSERT')
+        AND has_column_privilege('mail_worker', to_regclass('app.inbox_reconcile_gaps'), 'to_sequence', 'INSERT')
+        AND has_column_privilege('mail_worker', to_regclass('app.inbox_reconcile_gaps'), 'reason', 'INSERT')
+        AND NOT has_column_privilege('mail_worker', to_regclass('app.inbox_reconcile_gaps'), 'state', 'INSERT')
+        AND NOT has_any_column_privilege('mail_worker', to_regclass('app.inbox_reconcile_gaps'), 'UPDATE')
+        AND NOT has_table_privilege('mail_worker', to_regclass('app.inbox_reconcile_gaps'), 'DELETE,TRUNCATE')
+        AND EXISTS (SELECT FROM pg_catalog.pg_constraint
+                    WHERE conrelid=to_regclass('app.inbox_subscription') AND contype='p'
+                      AND convalidated AND NOT condeferrable
+                      AND pg_get_constraintdef(oid)='PRIMARY KEY (logical_consumer, stream_generation)')
+        AND EXISTS (SELECT FROM pg_catalog.pg_constraint
+                    WHERE conrelid=to_regclass('app.inbox_reconcile_gaps') AND contype='p'
+                      AND convalidated AND NOT condeferrable
+                      AND pg_get_constraintdef(oid)='PRIMARY KEY (logical_consumer, stream_generation, from_sequence, to_sequence)')
+    ELSE false
+END;

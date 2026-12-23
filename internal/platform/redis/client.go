@@ -2,12 +2,9 @@ package redis
 
 import (
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"math"
-	"os"
 	"regexp"
-	"strings"
 	"sync"
 	"time"
 
@@ -16,6 +13,8 @@ import (
 	"github.com/redis/go-redis/v9/maintnotifications"
 
 	"example.com/backend/internal/platform/endpoint"
+	"example.com/backend/internal/platform/secretfile"
+	"example.com/backend/internal/platform/tlsroots"
 )
 
 type Config struct {
@@ -40,20 +39,12 @@ func NewClient(owner string, cfg Config) (*goredis.Client, error) {
 	if err != nil || cfg.CAFile == "system" {
 		return nil, ErrConfig
 	}
-	roots := x509.NewCertPool()
-	ca, err := readFile(cfg.CAFile)
-	if err != nil || !roots.AppendCertsFromPEM(ca) {
-		return nil, ErrConfig
-	}
-	secret, err := readFile(cfg.PasswordFile)
+	roots, err := tlsroots.LoadFile(cfg.CAFile)
 	if err != nil {
 		return nil, ErrConfig
 	}
-	password := string(secret)
-	if line, ok := strings.CutSuffix(password, "\n"); ok {
-		password = strings.TrimSuffix(line, "\r")
-	}
-	if strings.TrimSpace(password) == "" || strings.ContainsAny(password, "\x00\r\n") {
+	password, err := secretfile.Read(cfg.PasswordFile)
+	if err != nil {
 		return nil, ErrConfig
 	}
 
@@ -82,12 +73,4 @@ func NewClient(owner string, cfg Config) (*goredis.Client, error) {
 		ReadTimeout:              120 * time.Millisecond,
 		WriteTimeout:             90 * time.Millisecond,
 	}), nil
-}
-
-func readFile(name string) ([]byte, error) {
-	info, err := os.Stat(name)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, ErrConfig
-	}
-	return os.ReadFile(name) //nolint:gosec // G304: operator-configured credential or CA file path
 }

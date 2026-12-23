@@ -35,7 +35,7 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 	platformDirs := []string{
 		"endpoint", "event", "idempotency", "inbox/consume", "inbox/reconcile", "inbox/redrive",
 		"jetstream", "jobs", "outbox/record", "outbox/relay", "postgres", "recovery",
-		"runtime", "telemetry", "web",
+		"runtime", "secretfile", "telemetry", "tlsroots", "web",
 	}
 	for _, rel := range platformDirs {
 		copyTreeSkip(t, filepath.Join(root, "internal", "platform", rel), filepath.Join(dir, "internal", "platform", rel), nil)
@@ -178,7 +178,7 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 		t.Fatalf("unexpected payments-migrate --plan output: %s (err=%v)", payPlanRaw, err)
 	}
 
-	cluster := pgtest.Start(t)
+	cluster := pgtest.StartFrom(t, dir)
 	for _, owner := range []string{"inventory", "payments"} {
 		cluster.Prepare(t, owner, "app,worker")
 		cfg := cluster.Config(owner + "_migrator")

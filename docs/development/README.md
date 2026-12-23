@@ -32,7 +32,7 @@ svc=examples/$name
 cp -R "$svc" "$product/examples/"
 ```
 
-Continue with [generation](#generate-the-http-bindings). After the build, run `go run ./examples/standalone/cmd/standalone` in the product and repeat the [first request](../../README.md#first-request). Add a lower bound in [Double](../../examples/standalone/internal/logic/doublelogic.go) and test the boundary and one value below it. The operation needs no database, peer or broker.
+Continue with [generation](#generate-the-http-bindings). After the build, run `go run ./examples/standalone/cmd/standalone` in the product (or pass `-f <path>` explicitly if you move the service out of `examples/standalone`) and repeat the [first request](../../README.md#first-request). Add a lower bound in [Double](../../examples/standalone/internal/logic/doublelogic.go) and test the boundary and one value below it. The operation needs no database, peer or broker.
 
 ### Take the protected operation
 
@@ -45,7 +45,7 @@ name=invitations
 svc=examples/$name
 dst="$product/$svc"
 mkdir -p "$dst" "$product/$p/identity" "$product/deploy"
-cp -R "$p"/{postgres,idempotency,telemetry} "$product/$p/"
+cp -R "$p"/{postgres,idempotency,secretfile,telemetry,tlsroots} "$product/$p/"
 cp -R "$p/identity/bearer" "$product/$p/identity/"
 cp -R "$svc"/{cmd,internal,migrations,invitations.api,verify.sql} "$dst/"
 cp deploy/postgres.sql "$product/deploy/"
@@ -84,14 +84,14 @@ To run the [separate mail service](../../examples/invitations/events/mail/README
 
 ```bash
 mkdir -p "$dst/rpc" "$dst/jobs" "$product/$p/inbox"
-cp -R "$role/cmd"/{worker,mail-source} "$dst/events/cmd/"
-cp -R "$role"/{worker,mail} "$dst/events/"
+cp -R "$role/cmd"/{worker,mail-source,publication-repair} "$dst/events/cmd/"
+cp -R "$role"/{worker,mail,repair} "$dst/events/"
 cp -R "$svc/rpc"/{api,mailserver,buf.gen.yaml} "$dst/rpc/"
 cp -R "$svc/jobs/prepare" "$dst/jobs/"
 cp -R "$p"/{peer,jetstream,mail,recovery} "$product/$p/"
 cp -R "$p/jobs/." "$product/$p/jobs/"
-cp -R "$p/inbox"/{consume,redrive} "$product/$p/inbox/"
-cp -R "$p/outbox/relay" "$product/$p/outbox/"
+cp -R "$p/inbox"/{consume,reconcile,redrive} "$product/$p/inbox/"
+cp -R "$p/outbox"/{relay,repair} "$product/$p/outbox/"
 ```
 
 #### Add an optional display cache
@@ -100,7 +100,7 @@ Copy the Valkey client, display cache mechanism and server config into a product
 
 ```bash
 mkdir -p "$product/deploy"
-cp -R "$p/redis" "$product/$p/"
+cp -R "$p"/{redis,secretfile,tlsroots} "$product/$p/"
 cp deploy/valkey.conf "$product/deploy/"
 ```
 
@@ -168,7 +168,7 @@ go build -mod=readonly ./...
 
 Keep the generated files, `go.mod` and `go.sum`. Review the resolved dependencies and remove any local replacements. Use the same Buf command after changing an event. In the template checkout, [use Just](../../dev/README.md#mapping-goctl-to-this-repository) for regeneration.
 
-The [Invitations adoption test](../../tests/adoption/invitations_adoption_test.go) exercises a selected set of packages. Its [test helpers](../../tests/fixtures/adoptiontest/modules.go) check the resulting module and binaries. Keep these helpers in the template test suite.
+The [paired Standalone adoption test](../../tests/adoption/library_adoption_test.go) verifies both adoption paths (whole `internal/platform` and selected packages with portable tests) side by side, alongside the [Invitations adoption test](../../tests/adoption/invitations_adoption_test.go) and [Payments standalone adoption test](../../examples/payments/integration/payment_adoption_test.go). Their [module](../../tests/fixtures/adoptiontest/modules.go) and [nested `go test -json`](../../tests/fixtures/adoptiontest/events.go) helpers check the resulting modules, binaries and exact executed tests. Keep these helpers in the template test suite.
 
 With the whole library, `go mod tidy` accounts for packages and tests outside the chosen command. Review those dependencies as part of the product's maintenance cost. Inspect the command separately with `go list -deps` and the built binary with `go version -m`. For example, Standalone should still answer the [first request](../../README.md#first-request) without a database or broker.
 
@@ -196,7 +196,7 @@ fi
 
 ### Port a fix
 
-Within one product, correct the shared package once, test the affected callers and rebuild the binaries that use it. For a separate product, bring over the fix and its regression test only where the same failure applies.
+Within one product, correct the shared package once, test the affected callers and rebuild the binaries that use it. For a separate product, bring over the fix and its regression test only where the same failure applies. The [paired Standalone adoption test](../../tests/adoption/library_adoption_test.go) exercises this workflow across two services in one product and a selective RED-to-GREEN port into a separate product module with independent business rules.
 
 Reproduce the failure in the product first. For example, test a repeated charset parameter with [the web decoder cases](../../internal/platform/web/json_test.go). Port the matching [decoder](../../internal/platform/web/json.go) change and repeat the mounted request. Expect 415 for the duplicate and a valid response for a single supported charset. Retain the product's rules and configuration.
 

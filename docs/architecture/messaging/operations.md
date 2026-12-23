@@ -122,7 +122,7 @@ These small disposable observations establish the transitions only. Recheck unde
 | Consumer | Include batch waiting, validation, acquire, transaction, COMMIT and ACK in effective AckWait or make bounded progress |
 | Shutdown | Termination grace must cover withdrawal, stop, drain, cancellation, joins, flush and closure |
 
-Keep the [existing call budget](../../../internal/platform/peer/client.go) as a starting point. A request cancellation ends that wait. It cannot revoke a committed obligation. Use a fresh bounded context for each asynchronous attempt and for rollback cleanup.
+Keep the [existing call budget](../../../internal/platform/peer/rpcclient/client.go) as a starting point. A request cancellation ends that wait. It cannot revoke a committed obligation. Use a fresh bounded context for each asynchronous attempt and for rollback cleanup.
 
 | Command | Required resources | Readiness |
 | --- | --- | --- |
@@ -137,7 +137,7 @@ A single HTTP readiness bit cannot express partial operation availability. Keep 
 
 ## Startup and shutdown
 
-Use go-zero conf, explicit ServiceContext constructors, logx, proc and existing REST or zrpc facilities. Validate selected resources only, register owners incrementally and unwind partial startup in reverse order. [The local service configuration](../../../internal/platform/runtime/config.go) sets a four-second wait. Qualify the actual worker budget with [go-zero proc](https://github.com/zeromicro/go-zero/blob/v1.11.0/core/proc/shutdown.go). Preserve the tested single-server drain and avoid an independent shutdown of the underlying REST server.
+Use go-zero conf, explicit ServiceContext constructors, logx, proc and the existing REST or gRPC server. Validate selected resources only, register owners incrementally and unwind partial startup in reverse order. [The local service configuration](../../../internal/platform/runtime/config.go) sets a four-second wait. Qualify the actual worker budget with [go-zero proc](https://github.com/zeromicro/go-zero/blob/v1.11.0/core/proc/shutdown.go). Preserve the tested single-server drain and avoid an independent shutdown of the underlying REST server.
 
 ```mermaid
 flowchart TD

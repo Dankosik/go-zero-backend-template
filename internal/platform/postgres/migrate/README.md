@@ -1,6 +1,6 @@
 # Apply one service's migrations
 
-Copy the PostgreSQL and endpoint packages. Keep the [migration command](../../../../examples/invitations/cmd/migrate/main.go) separate from the API. Supply your database owner, runtime roles, ordered Goose SQL and a read-only `verify.sql` that returns exactly one row with a single boolean `true`. Check the constraints and effective grants your service needs. Provision the database and logins before running migrations.
+Copy the PostgreSQL, endpoint and secretfile packages. Keep the [migration command](../../../../examples/invitations/cmd/migrate/main.go) separate from the API. Supply your database owner, runtime roles, ordered Goose SQL and a read-only `verify.sql` that returns exactly one row with a single boolean `true`. Check the constraints and effective grants your service needs. Provision the database and logins before running migrations.
 
 The command runs in the directory containing `migrations/` and `verify.sql`. Set `DATA_ADDRESS`, `DATA_CA_FILE` and `DATA_PASSWORD_FILE` for the direct PostgreSQL endpoint and the owner's `_migrator` login. Use a clean environment without ambient `PG*` variables.
 

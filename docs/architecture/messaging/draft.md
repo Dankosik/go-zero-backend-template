@@ -13,7 +13,7 @@ sequenceDiagram
     box Orders API process
         participant A as API replica
     end
-    participant C as Catalog zrpc
+    participant C as Catalog gRPC
     box Orders PostgreSQL
         participant P as Draft, receipt and River
     end
@@ -171,7 +171,7 @@ sequenceDiagram
     B-->>U: Bounded 503
 ```
 
-Perform the first lookup locally before any volatile dependency or new-work quota. On a miss, check Catalog outside the transaction only if time remains to persist and reply. If it fails, one more local lookup within budget may find a concurrent winner. Keep a mixed replay/write route reachable during a peer outage. Reserve capacity by bounding concurrent Catalog calls and avoid a route-wide dependency breaker. [The existing peer client](../../../internal/platform/peer/client.go) already dials nonblocking, disables client retries and reserves caller time. [Quotes readiness](../../../examples/rpc/quotes/internal/svc/servicecontext.go) requires its peer. Copying that readiness into Orders would remove usable replicas.
+Perform the first lookup locally before any volatile dependency or new-work quota. On a miss, check Catalog outside the transaction only if time remains to persist and reply. If it fails, one more local lookup within budget may find a concurrent winner. Keep a mixed replay/write route reachable during a peer outage. Reserve capacity by bounding concurrent Catalog calls and avoid a route-wide dependency breaker. [The existing peer client](../../../internal/platform/peer/rpcclient/client.go) already dials nonblocking, disables client retries and reserves caller time. [Quotes readiness](../../../examples/rpc/quotes/internal/svc/servicecontext.go) requires its peer. Copying that readiness into Orders would remove usable replicas.
 
 If Catalog returns price 100 at revision 7, changes to 110 at revision 8 and Orders commits 100, the draft preserves the checked snapshot. Placement may require a new check. A current-at-commit price requires a Catalog promise such as a binding quote with validity terms or participation by that authority. A local revision cannot validate a remote price. See [optimistic locking](../../patterns/research/optimistic-locking.md#when-another-service-owns-the-price).
 

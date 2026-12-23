@@ -31,7 +31,7 @@ The fixture accepts a positive int32 quantity and a nonnegative expected unit am
 
 An authorized retry reads the saved decision on the primary before requesting capacity or calling Catalog. Startup and `/readyz` execute a bounded, zero-row query under the API login to check access to the columns used for replay. An empty receipt table passes. The API stays ready while only Catalog is down.
 
-On a miss, Orders uses [peer.WithReserve](../../../internal/platform/peer/client.go) to keep 900 ms of its 1,800 ms request budget for persistence and the response. This replaces the ordinary 50 ms reserve. Catalog gets the remaining time up to 400 ms. With 900 ms or less left, Orders skips Catalog.
+On a miss, Orders uses [rpcclient.WithReserve](../../../internal/platform/peer/rpcclient/client.go) to keep 900 ms of its 1,800 ms request budget for persistence and the response. This replaces the ordinary 50 ms reserve. Catalog gets the remaining time up to 400 ms. With 900 ms or less left, Orders skips Catalog.
 
 After a skipped or failed lookup, Orders uses the original request context to check for a concurrent winner while time remains. If the key is still unbound, a depleted budget or expired RPC gives 504 `timeout`. An unavailable Catalog gives 503 `dependency_unavailable`. Neither failure leaves a receipt. The accepted price is the peer snapshot at lookup time. Placement would require its own decision.
 

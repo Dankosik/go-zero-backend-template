@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +14,8 @@ import (
 
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
+
+	"example.com/backend/internal/platform/endpoint"
 )
 
 type Config struct {
@@ -184,12 +185,12 @@ func (d *startupDialer) enableReconnect() {
 
 func (cfg Config) valid() bool {
 	u, err := url.Parse(cfg.URL)
-	if err != nil || u.Scheme != "tls" || u.Hostname() == "" || cfg.URL != "tls://"+u.Host ||
-		strings.Contains(cfg.URL, ",") || !inbox.MatchString(cfg.InboxPrefix) {
+	if err != nil || u.Scheme != "tls" || cfg.URL != "tls://"+u.Host || !inbox.MatchString(cfg.InboxPrefix) {
 		return false
 	}
-	port, err := strconv.ParseUint(u.Port(), 10, 16)
-	if err != nil || port == 0 {
+	port := u.Port()
+	target := strings.ToLower(strings.TrimSuffix(u.Host, port)) + strings.TrimLeft(port, "0")
+	if _, _, err := endpoint.Target(target); err != nil {
 		return false
 	}
 	for _, path := range []string{cfg.CAFile, cfg.CertFile, cfg.KeyFile} {

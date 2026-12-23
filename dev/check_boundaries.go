@@ -103,6 +103,7 @@ func isForbiddenServingDep(dep string) bool {
 	for _, prefix := range []string{
 		"github.com/pressly/goose/",
 		"github.com/nats-io/nats.go",
+		module + "internal/platform/jobs/repair",
 		module + "internal/platform/mail/template",
 		module + "internal/platform/mail/worker",
 		module + "internal/platform/mail/resend",
@@ -120,7 +121,7 @@ func isForbiddenServingDep(dep string) bool {
 }
 
 func checkRuntimeDeps(name string, deps []string) error {
-	hasRecovery := false
+	hasRecovery := name == module+"internal/platform/recovery" || name == module+"internal/platform/runtime/safelog"
 	hasProc := false
 	for _, dep := range deps {
 		if strings.HasPrefix(dep, "github.com/alicebob/miniredis/") {

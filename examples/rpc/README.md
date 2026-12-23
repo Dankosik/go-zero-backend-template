@@ -47,13 +47,7 @@ product=$(mktemp -d)
 mkdir -p "$product/examples/rpc" "$product/internal/platform"
 cp LICENSE go.mod go.sum "$product/"
 cp -R examples/rpc/{api,buf.gen.yaml,calculations} "$product/examples/rpc/"
-for pkg in endpoint runtime peer web; do
-  mkdir "$product/internal/platform/$pkg"
-  for file in internal/platform/"$pkg"/*.go; do
-    case "$file" in *_test.go) continue ;; esac
-    cp "$file" "$product/internal/platform/$pkg/"
-  done
-done
+cp -R internal/platform/{endpoint,runtime,peer,web} "$product/internal/platform/"
 cd "$product"
 export GOWORK=off
 go mod edit -module=example.org/pricing
@@ -74,4 +68,4 @@ From the template root run `just generate` after changing the [Quotes API](quote
 GOFLAGS=-race go test -count=1 ./examples/rpc/...
 ```
 
-The [method access example](access/server.go) demonstrates mutual TLS and service-specific grants separately. The [loopback test](integration/server_test.go) supplies disposable certificates and verifies refusals. Methods requiring user identity deny access until the product supplies verified delegation. Keep those test identities out of a deployment.
+The [method access example](access/server.go) demonstrates mutual TLS and service-specific grants separately. The [loopback test](integration/server_test.go) supplies disposable certificates and verifies refusals. When `GetRate` requires a user, the service reports `NOT_SERVING` until it has usable keys for verifying delegated tokens. A `ServiceOnly` method needs only the authorized peer identity. The health check itself uses the peer identity in both profiles. Keep those test identities out of a deployment.

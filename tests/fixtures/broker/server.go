@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -60,8 +59,11 @@ func prepare(t testing.TB, projection bool) *Server {
 			t.Fatalf("require %s %s on PATH, run mise install --locked: %v", name, version, err)
 		}
 	}
-	_, file, _, _ := runtime.Caller(0)
-	source := filepath.Join(filepath.Dir(file), "..", "..", "..", "deploy", "nats", "testdata")
+	mod, err := exec.CommandContext(t.Context(), "go", "env", "GOMOD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(filepath.Dir(strings.TrimSpace(string(mod))), "deploy", "nats", "testdata")
 	if err := os.CopyFS(s.dir, os.DirFS(source)); err != nil {
 		t.Fatal(err)
 	}

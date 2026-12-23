@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,6 +18,7 @@ import (
 	"github.com/riverqueue/river/rivertype"
 
 	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
+	jobrepair "example.com/backend/internal/platform/jobs/repair"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	mailtemplate "example.com/backend/internal/platform/mail/template"
 	mailworker "example.com/backend/internal/platform/mail/worker"
@@ -24,6 +26,8 @@ import (
 )
 
 const defaultDispatchSettleWait = 15 * time.Second
+
+var riverClient = sync.OnceValues(jobenqueue.NewInserter)
 
 type VerifiedMessage struct {
 	ProviderName      string
@@ -223,6 +227,9 @@ func Inspect(ctx context.Context, pool *pgxpool.Pool, deliveryID string, h Handl
 	}
 	report := buildReport(d, primary, len(jobs), prior)
 	populateDiagnostics(ctx, tx, d, h, &report)
+	if ctx.Err() != nil {
+		return Report{}, ErrUnavailable
+	}
 	return report, nil
 }
 
@@ -762,7 +769,7 @@ func applyReissue(ctx context.Context, tx pgx.Tx, d deliveryRow, jobs []jobRow, 
 	if err := cancelOpenJobs(ctx, tx, jobs); err != nil {
 		return "", err
 	}
-	inserter, err := jobenqueue.NewInserter()
+	inserter, err := riverClient()
 	if err != nil {
 		return "", ErrUnavailable
 	}
@@ -796,6 +803,9 @@ func checkDispatchSettled(d deliveryRow, settleWait time.Duration) error {
 func verifyEligible(ctx context.Context, tx pgx.Tx, d mailworker.Delivery, h Handler) (mailworker.ProviderRequest, error) {
 	prepared, err := h.Prepare(ctx, tx, d)
 	if err != nil {
+		if errors.Is(err, ErrConflict) {
+			return mailworker.ProviderRequest{}, ErrConflict
+		}
 		if errors.Is(err, mailtemplate.ErrUnknown) || errors.Is(err, mailtemplate.ErrInvalid) {
 			return mailworker.ProviderRequest{}, ErrIneligible
 		}
@@ -812,24 +822,26 @@ func verifyEligible(ctx context.Context, tx pgx.Tx, d mailworker.Delivery, h Han
 }
 
 func retryRiverJob(ctx context.Context, tx pgx.Tx, primary *jobRow) error {
-	client, err := jobenqueue.NewInserter()
+	client, err := riverClient()
 	if err != nil {
 		return ErrUnavailable
 	}
-	retried, err := client.JobRetryTx(ctx, tx, primary.id)
-	if errors.Is(err, rivertype.ErrNotFound) {
+	_, err = jobrepair.RetryTx(ctx, tx, client, jobrepair.Target{
+		ID:      primary.id,
+		Kind:    mailenqueue.Kind,
+		Queue:   mailenqueue.Queue,
+		Attempt: primary.attempt,
+	})
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, jobrepair.ErrRunning):
+		return ErrRunning
+	case errors.Is(err, jobrepair.ErrNotFound), errors.Is(err, jobrepair.ErrMismatch):
 		return ErrIneligible
-	}
-	if err != nil {
+	default:
 		return ErrUnavailable
 	}
-	if retried.ID != primary.id || retried.State != rivertype.JobStateAvailable ||
-		retried.Kind != mailenqueue.Kind || retried.Queue != mailenqueue.Queue ||
-		retried.Attempt != primary.attempt || retried.FinalizedAt != nil ||
-		retried.MaxAttempts <= retried.Attempt {
-		return ErrIneligible
-	}
-	return nil
 }
 
 func cancelOpenJobs(ctx context.Context, tx pgx.Tx, jobs []jobRow) error {
@@ -845,7 +857,7 @@ func cancelOpenJobs(ctx context.Context, tx pgx.Tx, jobs []jobRow) error {
 	if len(open) == 0 {
 		return nil
 	}
-	client, err := jobenqueue.NewInserter()
+	client, err := riverClient()
 	if err != nil {
 		return ErrUnavailable
 	}

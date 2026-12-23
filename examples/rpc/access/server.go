@@ -1,7 +1,8 @@
 package rpcaccess
 
 import (
-	"github.com/zeromicro/go-zero/zrpc"
+	"context"
+
 	"google.golang.org/grpc"
 	health "google.golang.org/grpc/health/grpc_health_v1"
 
@@ -28,7 +29,7 @@ type Profile struct {
 	DelegatorClientID string
 }
 
-func NewServer(c local.Server, tls peer.TLS, profile Profile, rates ratesv1.RatesServiceServer) (*zrpc.RpcServer, error) {
+func NewServer(c local.Server, tls peer.TLS, profile Profile, rates ratesv1.RatesServiceServer) (*peer.Server, error) {
 	methods := make(map[string]delegation.Grant)
 	if profile.CheckHealth {
 		methods[health.Health_Check_FullMethodName] = ServiceOnly
@@ -48,12 +49,9 @@ func NewServer(c local.Server, tls peer.TLS, profile Profile, rates ratesv1.Rate
 	if err != nil {
 		return nil, err
 	}
-	server, err := peer.NewTLSServer("rates", c, tls, guard.AllowedPeers(), func(g *grpc.Server) {
+	return peer.NewTLSServer("rates", c, tls, guard.AllowedPeers(), func(g *grpc.Server) {
 		ratesv1.RegisterRatesServiceServer(g, rates)
-	})
-	if err != nil {
-		return nil, err
-	}
-	server.AddUnaryInterceptors(guard.UnaryServerInterceptor())
-	return server, nil
+	}, peer.WithUnaryInterceptors(guard.UnaryServerInterceptor()), peer.WithReadiness(func(ctx context.Context) bool {
+		return profile.GetRate != RequiresUser || profile.Trust.Ready(ctx) == nil
+	}))
 }

@@ -3,18 +3,16 @@ package subscriber
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	js "github.com/nats-io/nats.go/jetstream"
 	"github.com/riverqueue/river"
 	"github.com/zeromicro/go-zero/core/logx"
-	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/examples/invitations/events/contract"
-	v1 "example.com/backend/examples/invitations/events/internal/gen/events/invitations/v1"
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/jobs/enqueue"
@@ -22,6 +20,9 @@ import (
 )
 
 const (
+	LogicalConsumer = "mail.invitation_created"
+	DefaultDurable  = "MAIL_INVITATION_CREATED"
+
 	SendWindow      = 24 * time.Hour
 	SourceKind      = "invitation"
 	TemplateName    = "invitation"
@@ -36,22 +37,20 @@ var (
 	ErrAccess = errors.New("mail_subscriber_access_failed")
 )
 
-type parsedInvitation struct {
-	id         string
-	occurredAt time.Time
-}
-
 func NewApply() (inbox.Apply, error) {
 	inserter, err := enqueue.NewInserter()
 	if err != nil {
 		return nil, err
 	}
-	return inbox.Handle(decode, func(ctx context.Context, tx pgx.Tx, _ inbox.Delivery, _ event.Identity, inv parsedInvitation) error {
+	return inbox.Handle(contract.DecodeCreated, func(ctx context.Context, tx pgx.Tx, _ inbox.Delivery, _ event.Identity, inv contract.InvitationCreated) error {
 		return recordMail(ctx, tx, inserter, inv)
 	}), nil
 }
 
 func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
+	if pool == nil {
+		return ErrAccess
+	}
 	var ok bool
 	err := pool.QueryRow(ctx, AccessSQL).Scan(&ok)
 	if err != nil || !ok {
@@ -61,6 +60,13 @@ func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 func Run(ctx context.Context, pool *pgxpool.Pool, sub js.Consumer, logicalConsumer, generation string) error {
+	if logicalConsumer == "" || strings.TrimSpace(logicalConsumer) != logicalConsumer ||
+		generation == "" || strings.TrimSpace(generation) != generation || sub == nil {
+		return ErrConfig
+	}
+	if pool == nil {
+		return ErrAccess
+	}
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	runner, err := inbox.NewSubscriber(startup, pool)
 	if err == nil {
@@ -81,47 +87,50 @@ func Run(ctx context.Context, pool *pgxpool.Pool, sub js.Consumer, logicalConsum
 }
 
 func Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {
-	id, inv, err := decode(d.Message)
+	id, inv, err := contract.DecodeCreated(d.Message)
 	if err != nil {
 		return false, err
 	}
 	found, err := inbox.Match(ctx, tx, d.LogicalConsumer, id)
-	if err != nil || !found {
+	if err != nil {
 		return false, err
 	}
 	var (
-		deliveryID  string
-		gotKind     string
-		gotSourceID string
-		gotTemplate string
-		gotVersion  int64
-		status      string
+		gotKind      string
+		gotSourceID  string
+		gotTemplate  string
+		gotVersion   int64
+		jobAccounted bool
 	)
-	err = tx.QueryRow(ctx, `SELECT delivery_id::text, source_kind, source_id::text,
-			template_name, template_version, status
-		FROM app.mail_deliveries WHERE delivery_key = $1`, deliveryKey(inv.id)).
-		Scan(&deliveryID, &gotKind, &gotSourceID, &gotTemplate, &gotVersion, &status)
+	err = tx.QueryRow(ctx, `SELECT d.source_kind, d.source_id::text, d.template_name, d.template_version,
+			d.status <> 'pending' OR (
+				SELECT count(*) > 0 FROM app.river_job j
+				WHERE j.kind = $2 AND j.queue = $3
+				  AND j.args @> jsonb_build_object('delivery_id', d.delivery_id::text)
+			)
+		FROM app.mail_deliveries d
+		WHERE d.delivery_key = $1`, deliveryKey(inv.InvitationID), mailenqueue.Kind, mailenqueue.Queue).
+		Scan(&gotKind, &gotSourceID, &gotTemplate, &gotVersion, &jobAccounted)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, inbox.ErrConflict
+		if found {
+			return false, inbox.ErrConflict
+		}
+		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if gotKind != SourceKind || gotSourceID != inv.id || gotTemplate != TemplateName || gotVersion != TemplateVersion {
+	if gotKind != SourceKind || gotSourceID != inv.InvitationID || gotTemplate != TemplateName || gotVersion != TemplateVersion {
 		return false, inbox.ErrConflict
 	}
-	if status == "pending" {
-		var hasJob bool
-		err = tx.QueryRow(ctx, `SELECT EXISTS (
-			SELECT FROM app.river_job
-			WHERE kind = $1 AND queue = $2 AND args->>'delivery_id' = $3
-		)`, mailenqueue.Kind, mailenqueue.Queue, deliveryID).Scan(&hasJob)
-		if err != nil {
+	if !found {
+		found, err = inbox.Match(ctx, tx, d.LogicalConsumer, id)
+		if err != nil || !found {
 			return false, err
 		}
-		if !hasJob {
-			return false, inbox.ErrUncertain
-		}
+	}
+	if !jobAccounted {
+		return false, inbox.ErrUncertain
 	}
 	return true, nil
 }
@@ -130,32 +139,14 @@ func deliveryKey(invitationID string) string {
 	return "invitation:" + invitationID
 }
 
-func decode(msg event.Message) (event.Identity, parsedInvitation, error) {
-	id, err := contract.Created.Parse(msg)
-	if err != nil {
-		return event.Identity{}, parsedInvitation{}, err
-	}
-	var data v1.InvitationCreated
-	invUUID, err := uuid.Parse(id.Entity)
-	if err != nil || invUUID == uuid.Nil || invUUID.String() != id.Entity || id.Revision != 1 ||
-		proto.Unmarshal(msg.Data, &data) != nil || data.GetInvitationId() != id.Entity {
-		return event.Identity{}, parsedInvitation{}, event.ErrInvalid
-	}
-	occurredAt, err := id.OccurredAt()
-	if err != nil {
-		return event.Identity{}, parsedInvitation{}, event.ErrInvalid
-	}
-	return id, parsedInvitation{id: data.GetInvitationId(), occurredAt: occurredAt}, nil
-}
-
-func recordMail(ctx context.Context, tx pgx.Tx, inserter *river.Client[pgx.Tx], inv parsedInvitation) error {
+func recordMail(ctx context.Context, tx pgx.Tx, inserter *river.Client[pgx.Tx], inv contract.InvitationCreated) error {
 	spec := mailenqueue.Spec{
-		DeliveryKey:     deliveryKey(inv.id),
+		DeliveryKey:     deliveryKey(inv.InvitationID),
 		SourceKind:      SourceKind,
-		SourceID:        inv.id,
+		SourceID:        inv.InvitationID,
 		TemplateName:    TemplateName,
 		TemplateVersion: TemplateVersion,
-		SendBy:          inv.occurredAt.Add(SendWindow),
+		SendBy:          inv.OccurredAt.Add(SendWindow),
 	}
 	_, created, err := mailenqueue.RecordTx(ctx, tx, inserter, spec)
 	if err != nil {

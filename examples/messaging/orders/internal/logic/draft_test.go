@@ -12,8 +12,7 @@ import (
 
 	"example.com/backend/examples/messaging/orders/internal/repository"
 	"example.com/backend/examples/rpc/gen/catalogv1"
-	"example.com/backend/internal/platform/peer"
-	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/peer/rpcclient"
 )
 
 type catalog struct {
@@ -44,8 +43,8 @@ func TestCatalogBudget(t *testing.T) {
 			}
 		}()
 		defer server.Stop()
-		cfg := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", MaxBytes: 4096, MaxConcurrent: 32, TimeoutMillis: 1800}
-		conn, err := peer.Connect(cfg, local.Peer{Target: listener.Addr().String(), TimeoutMillis: 400})
+		caller := rpcclient.Caller{ListenOn: "127.0.0.1:8080", MaxBytes: 4096, TimeoutMillis: 1800}
+		conn, err := rpcclient.ConnectLocal("catalog", caller, rpcclient.Target{Target: listener.Addr().String(), TimeoutMillis: 400})
 		if err != nil {
 			t.Fatal(err)
 		}

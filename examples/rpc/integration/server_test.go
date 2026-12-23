@@ -33,6 +33,7 @@ import (
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
@@ -127,7 +128,9 @@ func serve(t *testing.T, addr, dir string, tc scenario) {
 			}
 		}()
 	}
-	server.Start()
+	if err := server.Serve(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if n := s.calls.Load(); n != tc.calls {
 		t.Errorf("want %d business calls, got %d", tc.calls, n)
 	}
@@ -231,8 +234,8 @@ func checkLogs(t *testing.T, tc scenario, logs []byte) {
 
 func connect(t *testing.T, addr, dir, client string) *grpc.ClientConn {
 	t.Helper()
-	c := local.Server{ListenOn: "127.0.0.2:8080", MaxConcurrent: 2, MaxBytes: 4096, TimeoutMillis: 4000, ShutdownWaitMillis: 6000}
-	conn, err := peer.ConnectTLS(c, local.Peer{Target: addr, TimeoutMillis: 3000}, files(dir, client), "server.test")
+	c := rpcclient.Caller{ListenOn: "127.0.0.2:8080", MaxBytes: 4096, TimeoutMillis: 4000}
+	conn, err := rpcclient.ConnectTLS("rates", c, rpcclient.Target{Target: addr, TimeoutMillis: 3000}, files(dir, client), "server.test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +243,81 @@ func connect(t *testing.T, addr, dir, client string) *grpc.ClientConn {
 	return conn
 }
 
+func TestRatesReadinessTracksRequiredKeys(t *testing.T) {
+	provider := identitytest.New(t, "gateway-api", "rates-rpc", "rates.read")
+	provider.Down(true)
+	trust, err := identity.NewTrust(identity.Config{
+		Issuer: provider.Issuer, Roots: provider.Roots, Now: provider.Now,
+		RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second, MaxBytes: 64 << 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(trust.Close)
+	dir := t.TempDir()
+	if err := mtls.Write(dir, "gateway.test", "worker.test"); err != nil {
+		t.Fatal(err)
+	}
+	startRates := func(profile rpc.Profile) *grpc.ClientConn {
+		t.Helper()
+		addr := address(t)
+		cfg := local.Server{ListenOn: addr, MaxConcurrent: 2, MaxBytes: 4096, TimeoutMillis: 1000, ShutdownWaitMillis: 4000}
+		server, err := rpc.NewServer(cfg, files(dir, "server"), profile, &rates{expectDelegate: profile.GetRate == rpc.RequiresUser})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- server.Serve(t.Context()) }()
+		t.Cleanup(func() {
+			server.Stop()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		})
+		return connect(t, addr, dir, profile.ClientDNS)
+	}
+	check := func(conn *grpc.ClientConn, want health.HealthCheckResponse_ServingStatus) {
+		t.Helper()
+		reply, err := health.NewHealthClient(conn).Check(t.Context(), &health.HealthCheckRequest{}, grpc.WaitForReady(true))
+		if err != nil || reply.GetStatus() != want {
+			t.Fatalf("health = (%v, %v), want %v", reply, err, want)
+		}
+	}
+
+	worker := startRates(rpc.Profile{ClientDNS: "worker.test", CheckHealth: true, GetRate: rpc.ServiceOnly, Trust: trust})
+	check(worker, health.HealthCheckResponse_SERVING)
+	gateway := startRates(rpc.Profile{
+		ClientDNS: "gateway.test", CheckHealth: true, GetRate: rpc.RequiresUser,
+		Audience: "rates-rpc", DelegatorClientID: "gateway-api", Trust: trust,
+	})
+	check(gateway, health.HealthCheckResponse_NOT_SERVING)
+	token := provider.SignAccess(t, map[string]any{"sub": "admin", "azp": "gateway-api"})
+	ctx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+token))
+	lookup := ratesv1.NewRatesServiceClient(gateway)
+	req := &ratesv1.GetRateRequest{Tier: new("priority")}
+	if _, err := lookup.GetRate(ctx, req); status.Code(err) != codes.Unavailable {
+		t.Fatalf("lookup without verification keys = %v, want Unavailable", err)
+	}
+	provider.Down(false)
+	provider.Advance(time.Minute)
+	check(gateway, health.HealthCheckResponse_SERVING)
+	if got, err := lookup.GetRate(ctx, req); err != nil || got.GetRateBps() != 250 {
+		t.Fatalf("lookup with recovered keys = (%v, %v)", got, err)
+	}
+}
+
 func TestServiceAccess(t *testing.T) {
+	if os.Getenv("TEST_RPC_ADDRESS") == "" {
+		previous := otel.GetTracerProvider()
+		clientTraces := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()))
+		otel.SetTracerProvider(clientTraces)
+		t.Cleanup(func() {
+			otel.SetTracerProvider(previous)
+			if err := clientTraces.Shutdown(context.Background()); err != nil {
+				t.Error(err)
+			}
+		})
+	}
 	allowed := outcome{codes.OK, "allowed"}
 	denied := outcome{codes.PermissionDenied, "peer_denied"}
 	missingUser := outcome{codes.PermissionDenied, "caller_kind_denied"}

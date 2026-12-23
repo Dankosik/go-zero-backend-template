@@ -435,6 +435,23 @@ func TestMailPendingInvariant(t *testing.T) {
 	}
 }
 
+func countMigrations(t *testing.T, srcDir string) int {
+	t.Helper()
+	entries, err := os.ReadDir(srcDir)
+	check(t, err)
+	total := 0
+	for _, entry := range entries {
+		verText, _, ok := strings.Cut(entry.Name(), "_")
+		if !ok {
+			continue
+		}
+		_, err := strconv.Atoi(verText)
+		check(t, err)
+		total++
+	}
+	return total
+}
+
 func copyMigrationsUpTo(t *testing.T, srcDir string, maxVersion int) string {
 	t.Helper()
 	dst := filepath.Join(t.TempDir(), "migrations")
@@ -648,7 +665,8 @@ func TestEventMailPendingUpgrade(t *testing.T) {
 			concurrentID, uuid.Must(uuid.NewV7()))
 		check(t, err)
 
-		migration(t, c.Migration(t, eventMailRoot, "mail"), "applied=1")
+		totalMigrations := countMigrations(t, filepath.Join(eventMailRoot, "migrations"))
+		migration(t, c.Migration(t, eventMailRoot, "mail"), "applied="+strconv.Itoa(totalMigrations-8))
 		check(t, concurrentTx.Commit(ctx))
 		migration(t, c.Migration(t, eventMailRoot, "mail"), "applied=0")
 
@@ -789,16 +807,17 @@ func TestEventMailPendingUpgrade(t *testing.T) {
 			t.Fatalf("pre-upgrade scan found %d contradictions, want 2", len(found))
 		}
 
+		totalMigrations := countMigrations(t, filepath.Join(eventMailRoot, "migrations"))
 		releaseDir := t.TempDir()
 		runRelease := eventMailReleaseBundle(t, c, releaseDir)
 		migration(t, runRelease(), "migration_failed")
 
-		assert(t, admin, `SELECT (SELECT max(version_id) = 8 FROM migrations.goose_db_version)
-			AND (SELECT count(*) = 9 FROM migrations.release_file)
+		assertSQL(t, ctx, admin, `SELECT (SELECT max(version_id) = 8 FROM migrations.goose_db_version)
+			AND (SELECT count(*) = $1 FROM migrations.release_file)
 			AND EXISTS (SELECT FROM pg_catalog.pg_constraint
 				WHERE conrelid = 'app.mail_deliveries'::regclass
 					AND conname = 'mail_pending_invariant'
-					AND NOT convalidated)`)
+					AND NOT convalidated)`, totalMigrations)
 
 		verifySQL := string(read(t, filepath.Join(eventMailRoot, "verify.sql")))
 		var verifyBefore bool
@@ -897,7 +916,7 @@ func TestEventMailPendingUpgrade(t *testing.T) {
 		migration(t, wrongRelease, "migration_history")
 		write(t, filepath.Join(releaseDir, "manifest.json"), string(originalManifest))
 
-		migration(t, runRelease(), "applied=1")
+		migration(t, runRelease(), "applied="+strconv.Itoa(totalMigrations-8))
 		migration(t, runRelease(), "applied=0")
 		assert(t, admin, verifySQL)
 		if remaining := scanContradictoryPending(t, ctx, workerConn); len(remaining) != 0 {

@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -35,6 +36,7 @@ import (
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
 )
 
@@ -77,6 +79,11 @@ func TestNewServerAndExchangerValidation(t *testing.T) {
 		"wildcard_peer": {Peers: map[string]delegation.PeerPolicy{"*.test": {Methods: map[string]delegation.Grant{health.Health_Check_FullMethodName: delegation.ServiceOnly}}}},
 		"empty_methods": {Peers: map[string]delegation.PeerPolicy{"portal.test": {}}},
 		"bad_method":    {Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{"relative": delegation.ServiceOnly}}}},
+		"root_method":   {Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{"/": delegation.ServiceOnly}}}},
+		"single_method": {Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{"/svc": delegation.ServiceOnly}}}},
+		"empty_op":      {Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{"/svc/": delegation.ServiceOnly}}}},
+		"extra_slash":   {Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{"/a/b/c": delegation.ServiceOnly}}}},
+		"spaced_method": {Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{"/svc /Op": delegation.ServiceOnly}}}},
 		"bad_grant":     {Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{health.Health_Check_FullMethodName: delegation.Grant(99)}}}},
 		"missing_aud":   {Peers: map[string]delegation.PeerPolicy{"portal.test": {ClientID: "portal-api", Methods: map[string]delegation.Grant{"/svc/Write": delegation.RequiresUser}}}},
 		"missing_cid":   {Audience: "invitations-rpc", Peers: map[string]delegation.PeerPolicy{"portal.test": {Methods: map[string]delegation.Grant{"/svc/Write": delegation.RequiresUser}}}},
@@ -246,21 +253,25 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 			KeyFile:  filepath.Join(dir, "server.key"),
 		}
 		c := local.Server{ListenOn: addr, TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4000}
-		server, err := peer.NewTLSServer("target", c, files, guard.AllowedPeers(), func(*grpc.Server) {})
+		server, err := peer.NewTLSServer("target", c, files, guard.AllowedPeers(), func(*grpc.Server) {}, peer.WithUnaryInterceptors(
+			guard.UnaryServerInterceptor(),
+			func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
+				if id, _ := peer.Identity(ctx); id == "portal.test" {
+					c, ok := delegation.Caller(ctx)
+					if !ok || c.Peer != "portal.test" || c.Delegator != "portal.test" || c.ClientID != "portal-api" || c.Access.Subject != "user-1" || !c.Access.HasScope("items.write") {
+						return nil, status.Error(codes.Internal, "missing verified delegation")
+					}
+				}
+				return handle(ctx, req)
+			},
+		))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer server.Stop()
-		server.AddUnaryInterceptors(guard.UnaryServerInterceptor(), func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
-			if id, _ := peer.Identity(ctx); id == "portal.test" {
-				c, ok := delegation.Caller(ctx)
-				if !ok || c.Peer != "portal.test" || c.Delegator != "portal.test" || c.ClientID != "portal-api" || c.Access.Subject != "user-1" || !c.Access.HasScope("items.write") {
-					return nil, status.Error(codes.Internal, "missing verified delegation")
-				}
-			}
-			return handle(ctx, req)
-		})
-		server.Start()
+		if err := server.Serve(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		return
 	}
 
@@ -413,9 +424,9 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 
 	dial := func(role string) *grpc.ClientConn {
 		t.Helper()
-		clientCfg := local.Server{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 6000}
+		clientCfg := rpcclient.Caller{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096}
 		files := peer.TLS{CAFile: filepath.Join(dir, "ca.pem"), CertFile: filepath.Join(dir, role+".pem"), KeyFile: filepath.Join(dir, role+".key")}
-		conn, err := peer.ConnectTLS(clientCfg, local.Peer{Target: addr, TimeoutMillis: 3000}, files, "server.test")
+		conn, err := rpcclient.ConnectTLS("target", clientCfg, rpcclient.Target{Target: addr, TimeoutMillis: 3000}, files, "server.test")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -602,4 +613,272 @@ func TestWriteRPCProblems(t *testing.T) {
 			}
 		})
 	}
+}
+
+type writeService interface {
+	Create(context.Context, *health.HealthCheckRequest) (*health.HealthCheckResponse, error)
+}
+
+type writeHandler func(context.Context, *health.HealthCheckRequest) (*health.HealthCheckResponse, error)
+
+func (fn writeHandler) Create(ctx context.Context, req *health.HealthCheckRequest) (*health.HealthCheckResponse, error) {
+	return fn(ctx, req)
+}
+
+const writeCreateMethod = "/test.v1.Write/Create"
+
+var writeServiceDesc = grpc.ServiceDesc{
+	ServiceName: "test.v1.Write",
+	HandlerType: (*writeService)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "Create",
+			Handler: func(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+				in := new(health.HealthCheckRequest)
+				if err := dec(in); err != nil {
+					return nil, err
+				}
+				svc, ok := srv.(writeService)
+				if !ok {
+					return nil, status.Error(codes.Internal, "invalid handler")
+				}
+				if interceptor == nil {
+					return svc.Create(ctx, in)
+				}
+				info := &grpc.UnaryServerInfo{Server: srv, FullMethod: writeCreateMethod}
+				return interceptor(ctx, in, info, func(ctx context.Context, req any) (any, error) {
+					msg, ok := req.(*health.HealthCheckRequest)
+					if !ok {
+						return nil, status.Error(codes.Internal, "invalid request")
+					}
+					return svc.Create(ctx, msg)
+				})
+			},
+		},
+	},
+}
+
+func TestDelegatedWriteShutdownAndOverloadOverNetwork(t *testing.T) {
+	dir := t.TempDir()
+	writeTestPKI(t, dir, "portal.test")
+
+	lis, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := lis.Addr().String()
+	if err := lis.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	guard, err := delegation.NewServer(nil, delegation.ServerConfig{
+		Peers: map[string]delegation.PeerPolicy{
+			"portal.test": {
+				Methods: map[string]delegation.Grant{
+					health.Health_Check_FullMethodName: delegation.ServiceOnly,
+					writeCreateMethod:                  delegation.ServiceOnly,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{}, 4)
+	var gateMu sync.Mutex
+	release := make(chan struct{})
+	mode := ""
+	setGate := func(next string, resetRelease bool) {
+		gateMu.Lock()
+		mode = next
+		if resetRelease {
+			release = make(chan struct{})
+		}
+		gateMu.Unlock()
+	}
+	getGate := func() (string, chan struct{}) {
+		gateMu.Lock()
+		defer gateMu.Unlock()
+		return mode, release
+	}
+	unblockGate := func() {
+		gateMu.Lock()
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		gateMu.Unlock()
+	}
+
+	srv, err := peer.NewTLSServer("target", local.Server{
+		ListenOn: addr, TimeoutMillis: 1200, MaxBytes: 4096, MaxConcurrent: 1, ShutdownWaitMillis: 4000,
+	}, peer.TLS{
+		CAFile:   filepath.Join(dir, "ca.pem"),
+		CertFile: filepath.Join(dir, "server.pem"),
+		KeyFile:  filepath.Join(dir, "server.key"),
+	}, guard.AllowedPeers(), func(g *grpc.Server) {
+		g.RegisterService(&writeServiceDesc, writeHandler(func(ctx context.Context, _ *health.HealthCheckRequest) (*health.HealthCheckResponse, error) {
+			curMode, curRelease := getGate()
+			switch curMode {
+			case "hold":
+				entered <- struct{}{}
+				<-curRelease
+			case "expire":
+				entered <- struct{}{}
+				<-ctx.Done()
+				<-curRelease
+			}
+			return &health.HealthCheckResponse{Status: health.HealthCheckResponse_SERVING}, nil
+		}))
+	}, peer.WithUnaryInterceptors(guard.UnaryServerInterceptor()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(t.Context()) }()
+	t.Cleanup(func() {
+		srv.Stop()
+		if err := <-serveDone; err != nil {
+			t.Error(err)
+		}
+	})
+	t.Cleanup(unblockGate)
+
+	conn, err := rpcclient.ConnectTLS("target",
+		rpcclient.Caller{ListenOn: "127.0.0.1:8080", TimeoutMillis: 2500, MaxBytes: 4096},
+		rpcclient.Target{Target: addr, TimeoutMillis: 1200},
+		peer.TLS{
+			CAFile:   filepath.Join(dir, "ca.pem"),
+			CertFile: filepath.Join(dir, "portal.test.pem"),
+			KeyFile:  filepath.Join(dir, "portal.test.key"),
+		},
+		"server.test",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for deadline := time.Now().Add(5 * time.Second); !rpcclient.Ready(t.Context(), conn); time.Sleep(15 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("delegation TLS server did not become ready")
+		}
+	}
+
+	invokeWrite := func(ctx context.Context, opts ...grpc.CallOption) (*health.HealthCheckResponse, error) {
+		out := new(health.HealthCheckResponse)
+		err := conn.Invoke(ctx, writeCreateMethod, &health.HealthCheckRequest{}, out, opts...)
+		return out, err
+	}
+
+	now := time.Now()
+	liveCreds := delegation.Credentials{Access: identity.Access{ExpiresAt: now.Add(time.Minute)}}
+	checkWriteHTTP := func(t *testing.T, trailer metadata.MD, rpcErr error, wantHTTP int, wantCode string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/op", nil)
+		delegation.WriteRPCWriteProblem(w, r, liveCreds, trailer, func() time.Time { return now }, rpcErr)
+		var p struct {
+			Code string
+		}
+		if w.Code != wantHTTP || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Code != wantCode {
+			t.Fatalf("WriteRPCWriteProblem = %d %s, want %d %s (rpcErr=%v trailer=%v)", w.Code, p.Code, wantHTTP, wantCode, rpcErr, trailer)
+		}
+	}
+
+	setGate("hold", false)
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := invokeWrite(t.Context())
+		firstDone <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-firstDone:
+		t.Fatalf("first held call returned early: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("first held call did not enter handler")
+	}
+
+	var overloadTrailer metadata.MD
+	_, overloadErr := invokeWrite(t.Context(), grpc.Trailer(&overloadTrailer))
+	if status.Code(overloadErr) != codes.ResourceExhausted || !delegation.Uncommitted(overloadTrailer) {
+		t.Fatalf("overload = (%v, %v), want ResourceExhausted + uncommitted", overloadErr, overloadTrailer)
+	}
+	checkWriteHTTP(t, overloadTrailer, overloadErr, http.StatusServiceUnavailable, "dependency_unavailable")
+
+	unblockGate()
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first held call = %v, want nil", err)
+	}
+
+	setGate("expire", true)
+	expireCtx, cancelExpire := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancelExpire()
+	var expireTrailer metadata.MD
+	expireDone := make(chan error, 1)
+	go func() {
+		_, err := invokeWrite(expireCtx, grpc.Trailer(&expireTrailer))
+		expireDone <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-expireDone:
+		t.Fatalf("expiring call failed before entering handler: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("expiring call did not enter handler")
+	}
+	expireErr := <-expireDone
+	if status.Code(expireErr) != codes.DeadlineExceeded || delegation.Uncommitted(expireTrailer) {
+		t.Fatalf("mid-execution expiry = (%v, %v), want DeadlineExceeded without uncommitted", expireErr, expireTrailer)
+	}
+	checkWriteHTTP(t, expireTrailer, expireErr, http.StatusInternalServerError, "outcome_unknown")
+	var heldSlotTrailer metadata.MD
+	if _, err := invokeWrite(t.Context(), grpc.Trailer(&heldSlotTrailer)); status.Code(err) != codes.ResourceExhausted || !delegation.Uncommitted(heldSlotTrailer) {
+		t.Fatalf("slot released before expired handler exited: err=%v trailer=%v", err, heldSlotTrailer)
+	}
+	unblockGate()
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		setGate("", false)
+		if _, err := invokeWrite(t.Context()); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("slot did not reopen after expired handler exited")
+		}
+	}
+
+	setGate("hold", true)
+	type callRes struct {
+		resp *health.HealthCheckResponse
+		err  error
+	}
+	inFlight := make(chan callRes, 1)
+	go func() {
+		resp, err := invokeWrite(t.Context())
+		inFlight <- callRes{resp, err}
+	}()
+	select {
+	case <-entered:
+	case res := <-inFlight:
+		t.Fatalf("in-flight call returned before Stop: %+v", res)
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight call did not enter handler")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		srv.Stop()
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	unblockGate()
+	got := <-inFlight
+	if got.err != nil || got.resp.GetStatus() != health.HealthCheckResponse_SERVING {
+		t.Fatalf("in-flight RPC lost result on Stop: resp=%v err=%v", got.resp, got.err)
+	}
+	<-stopDone
 }

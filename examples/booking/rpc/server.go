@@ -7,10 +7,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/zrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	health "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 
 	"example.com/backend/examples/booking/internal/svc"
@@ -56,11 +54,11 @@ func NewHandlerWithDelivery(pool *pgxpool.Pool, delivery *Delivery) (*Handler, e
 	return h, nil
 }
 
-func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, pool *pgxpool.Pool) (*zrpc.RpcServer, error) {
+func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, pool *pgxpool.Pool) (*peer.Server, error) {
 	return NewServerWithDelivery(ctx, cfg, trust, pool, nil)
 }
 
-func NewServerWithDelivery(ctx context.Context, cfg ServerConfig, trust *identity.Trust, pool *pgxpool.Pool, delivery *Delivery) (*zrpc.RpcServer, error) {
+func NewServerWithDelivery(ctx context.Context, cfg ServerConfig, trust *identity.Trust, pool *pgxpool.Pool, delivery *Delivery) (*peer.Server, error) {
 	handler, err := NewHandlerWithDelivery(pool, delivery)
 	if err != nil {
 		return nil, err
@@ -79,31 +77,11 @@ func NewServerWithDelivery(ctx context.Context, cfg ServerConfig, trust *identit
 	if err := svc.CheckReservationAccess(ctx, pool, accessSQL); err != nil {
 		return nil, err
 	}
-	server, err := peer.NewTLSServer("booking-rpc", cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
+	return peer.NewTLSServer("booking-rpc", cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
 		bookingv1.RegisterBookingServiceServer(g, handler)
-	})
-	if err != nil {
-		return nil, err
-	}
-	server.AddUnaryInterceptors(
-		guard.UnaryServerInterceptor(),
-		readinessInterceptor(trust, pool, accessSQL),
-	)
-	return server, nil
-}
-
-func readinessInterceptor(trust *identity.Trust, pool *pgxpool.Pool, accessSQL string) grpc.UnaryServerInterceptor {
-	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
-		if info.FullMethod == health.Health_Check_FullMethodName {
-			if trust != nil && trust.Ready(ctx) != nil {
-				return &health.HealthCheckResponse{Status: health.HealthCheckResponse_NOT_SERVING}, nil //nolint:nilerr // gRPC health check reports NOT_SERVING without transport error
-			}
-			if svc.CheckReservationAccess(ctx, pool, accessSQL) != nil {
-				return &health.HealthCheckResponse{Status: health.HealthCheckResponse_NOT_SERVING}, nil //nolint:nilerr // gRPC health check reports NOT_SERVING without transport error
-			}
-		}
-		return handle(ctx, req)
-	}
+	}, peer.WithUnaryInterceptors(guard.UnaryServerInterceptor()), peer.WithReadiness(func(ctx context.Context) bool {
+		return (trust == nil || trust.Ready(ctx) == nil) && svc.CheckReservationAccess(ctx, pool, accessSQL) == nil
+	}))
 }
 
 func (h *Handler) CreateReservation(ctx context.Context, req *bookingv1.CreateReservationRequest) (*bookingv1.CreateReservationResponse, error) {

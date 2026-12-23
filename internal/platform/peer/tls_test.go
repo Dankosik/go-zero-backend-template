@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/peer/rpctls"
 	"example.com/backend/internal/platform/runtime"
 )
@@ -81,10 +82,12 @@ func TestTLSRequiresTrustBeforeStartup(t *testing.T) {
 	dir := certificates(t, time.Now())
 	c := local.Server{ListenOn: "[::]:8443", TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 2, ShutdownWaitMillis: 4000}
 	p := local.Peer{Target: "rates.test:8444", TimeoutMillis: 250}
+	caller := rpcclient.Caller{ListenOn: c.ListenOn, TimeoutMillis: c.TimeoutMillis, MaxBytes: c.MaxBytes}
+	target := rpcclient.Target{Target: p.Target, TimeoutMillis: p.TimeoutMillis}
 	for _, offset := range []time.Duration{-2 * time.Hour, 2 * time.Hour} {
 		expired := certificates(t, time.Now().Add(offset))
 		trust := TLS{CAFile: expired + "/ca.pem", CertFile: dir + "/quotes.test.pem", KeyFile: dir + "/quotes.test.key"}
-		if conn, err := ConnectTLS(c, p, trust, "server.test"); err == nil || conn != nil {
+		if conn, err := rpcclient.ConnectTLS("rates", caller, target, trust, "server.test"); err == nil || conn != nil {
 			if conn != nil {
 				conn.Close()
 			}
@@ -95,7 +98,7 @@ func TestTLSRequiresTrustBeforeStartup(t *testing.T) {
 			t.Errorf("accepted server offset %v", offset)
 		}
 		trust.CertFile, trust.KeyFile = expired+"/quotes.test.pem", expired+"/quotes.test.key"
-		if conn, err := ConnectTLS(c, p, trust, "server.test"); err == nil || conn != nil {
+		if conn, err := rpcclient.ConnectTLS("rates", caller, target, trust, "server.test"); err == nil || conn != nil {
 			t.Errorf("accepted client offset %v", offset)
 		}
 	}
@@ -106,10 +109,11 @@ func TestTLSRequiresTrustBeforeStartup(t *testing.T) {
 		t.Fatal("invalid TLS server accepted")
 	}
 	trust.CertFile, trust.KeyFile = dir+"/quotes.test.pem", dir+"/quotes.test.key"
-	if conn, err := ConnectTLS(bad, p, trust, "server.test"); err == nil || conn != nil {
+	badCaller := rpcclient.Caller{ListenOn: bad.ListenOn, TimeoutMillis: bad.TimeoutMillis, MaxBytes: 0}
+	if conn, err := rpcclient.ConnectTLS("rates", badCaller, target, trust, "server.test"); err == nil || conn != nil {
 		t.Fatal("invalid caller accepted")
 	}
-	if conn, err := ConnectTLS(c, local.Peer{Target: p.Target, TimeoutMillis: 1000}, trust, "server.test"); err == nil || conn != nil {
+	if conn, err := rpcclient.ConnectTLS("rates", caller, rpcclient.Target{Target: p.Target, TimeoutMillis: 1000}, trust, "server.test"); err == nil || conn != nil {
 		t.Fatal("missing caller reserve accepted")
 	}
 	for _, role := range []string{"server", "quotes.test"} {
@@ -150,7 +154,7 @@ func TestTLSRequiresTrustBeforeStartup(t *testing.T) {
 				if role == "server" {
 					_, err = NewTLSServer("rates", c, trust, []string{identity}, func(*grpc.Server) {})
 				} else {
-					conn, openErr := ConnectTLS(c, p, trust, identity)
+					conn, openErr := rpcclient.ConnectTLS("rates", caller, target, trust, identity)
 					if conn != nil {
 						conn.Close()
 					}
@@ -169,7 +173,7 @@ func TestTLSRequiresTrustBeforeStartup(t *testing.T) {
 		}
 	}
 	workerTrust := TLS{CAFile: dir + "/ca.pem", CertFile: dir + "/quotes.test.pem", KeyFile: dir + "/quotes.test.key"}
-	conn, err := ConnectWorkerTLS("invitations", 4096, p, workerTrust, "server.test")
+	conn, err := rpcclient.ConnectWorkerTLS("invitations", 4096, target, workerTrust, "server.test")
 	if err != nil {
 		t.Fatalf("ConnectWorkerTLS rejected valid worker client: %v", err)
 	}
@@ -178,19 +182,19 @@ func TestTLSRequiresTrustBeforeStartup(t *testing.T) {
 		name       string
 		peerName   string
 		maxBytes   int64
-		peer       local.Peer
+		peer       rpcclient.Target
 		serverName string
 	}{
-		{"badName", "Bad", 4096, p, "server.test"},
-		{"smallBytes", "invitations", 128, p, "server.test"},
-		{"largeBytes", "invitations", 2 << 20, p, "server.test"},
-		{"badTarget", "invitations", 4096, local.Peer{Target: "not-an-endpoint", TimeoutMillis: 500}, "server.test"},
-		{"shortTimeout", "invitations", 4096, local.Peer{Target: p.Target, TimeoutMillis: 99}, "server.test"},
-		{"longTimeout", "invitations", 4096, local.Peer{Target: p.Target, TimeoutMillis: 20000}, "server.test"},
-		{"wildcardServer", "invitations", 4096, p, "*.test"},
+		{"badName", "Bad", 4096, target, "server.test"},
+		{"smallBytes", "invitations", 128, target, "server.test"},
+		{"largeBytes", "invitations", 2 << 20, target, "server.test"},
+		{"badTarget", "invitations", 4096, rpcclient.Target{Target: "not-an-endpoint", TimeoutMillis: 500}, "server.test"},
+		{"shortTimeout", "invitations", 4096, rpcclient.Target{Target: p.Target, TimeoutMillis: 99}, "server.test"},
+		{"longTimeout", "invitations", 4096, rpcclient.Target{Target: p.Target, TimeoutMillis: 20000}, "server.test"},
+		{"wildcardServer", "invitations", 4096, target, "*.test"},
 	} {
 		t.Run("worker/"+tc.name, func(t *testing.T) {
-			if badConn, err := ConnectWorkerTLS(tc.peerName, tc.maxBytes, tc.peer, workerTrust, tc.serverName); err == nil || badConn != nil {
+			if badConn, err := rpcclient.ConnectWorkerTLS(tc.peerName, tc.maxBytes, tc.peer, workerTrust, tc.serverName); err == nil || badConn != nil {
 				if badConn != nil {
 					_ = badConn.Close()
 				}
@@ -268,15 +272,9 @@ func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) 
 		}
 		allowed := []string{"portal.test", "probe.test"}
 		c := local.Server{ListenOn: addr, TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4000}
-		server, err := NewTLSServer("multi", c, files, allowed, func(*grpc.Server) {})
-		if err != nil {
-			t.Fatal(err)
-		}
-		allowed[0] = "other.test"
-		defer server.Stop()
 		var mu sync.Mutex
 		var seen []string
-		server.AddUnaryInterceptors(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
+		server, err := NewTLSServer("multi", c, files, allowed, func(*grpc.Server) {}, WithUnaryInterceptors(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
 			id, ok := Identity(ctx)
 			if !ok {
 				return nil, status.Error(codes.PermissionDenied, "missing identity")
@@ -285,8 +283,15 @@ func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) 
 			seen = append(seen, id)
 			mu.Unlock()
 			return handle(ctx, req)
-		})
-		server.Start()
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		allowed[0] = "other.test"
+		defer server.Stop()
+		if err := server.Serve(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		mu.Lock()
 		got := append([]string(nil), seen...)
 		mu.Unlock()
@@ -329,13 +334,13 @@ func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) 
 
 	dial := func(role string) *grpc.ClientConn {
 		t.Helper()
-		clientCfg := local.Server{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 6000}
+		clientCfg := rpcclient.Caller{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096}
 		files := TLS{
 			CAFile:   filepath.Join(dir, "ca.pem"),
 			CertFile: filepath.Join(dir, role+".pem"),
 			KeyFile:  filepath.Join(dir, role+".key"),
 		}
-		conn, err := ConnectTLS(clientCfg, local.Peer{Target: addr, TimeoutMillis: 3000}, files, "server.test")
+		conn, err := rpcclient.ConnectTLS("multi", clientCfg, rpcclient.Target{Target: addr, TimeoutMillis: 3000}, files, "server.test")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -353,7 +358,7 @@ func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) 
 		CertFile: filepath.Join(dir, "portal.test.pem"),
 		KeyFile:  filepath.Join(dir, "portal.test.key"),
 	}
-	workerConn, err := ConnectWorkerTLS("invitations", 4096, local.Peer{Target: addr, TimeoutMillis: 100}, workerFiles, "server.test")
+	workerConn, err := rpcclient.ConnectWorkerTLS("invitations", 4096, rpcclient.Target{Target: addr, TimeoutMillis: 100}, workerFiles, "server.test")
 	if err != nil {
 		t.Fatal(err)
 	}

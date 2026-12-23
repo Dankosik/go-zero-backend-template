@@ -14,7 +14,6 @@ import (
 	"net/http/httptrace"
 	"net/mail"
 	"net/url"
-	"os"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -23,6 +22,8 @@ import (
 
 	jobs "example.com/backend/internal/platform/jobs/enqueue"
 	mailworker "example.com/backend/internal/platform/mail/worker"
+	"example.com/backend/internal/platform/secretfile"
+	"example.com/backend/internal/platform/tlsroots"
 )
 
 const (
@@ -91,11 +92,16 @@ func New(cfg Config) (*Client, error) {
 	if cfg.MaxWorkers != 0 && (cfg.MaxWorkers < 1 || cfg.MaxWorkers > maxWorkersLimit) {
 		return nil, jobs.ErrConfig
 	}
-	apiKey, err := readSecret(cfg.APIKeyFile)
+	apiKey, err := secretfile.Read(cfg.APIKeyFile)
 	if err != nil {
 		return nil, jobs.ErrConfig
 	}
-	roots, err := loadRoots(cfg.CAFile)
+	var roots *x509.CertPool
+	if cfg.CAFile == "" {
+		roots, err = x509.SystemCertPool()
+	} else {
+		roots, err = tlsroots.LoadFile(cfg.CAFile)
+	}
 	if err != nil {
 		return nil, jobs.ErrConfig
 	}
@@ -411,42 +417,4 @@ func validSender(raw string) bool {
 	}
 	addr, err := mail.ParseAddress(raw)
 	return err == nil && addr.Address != ""
-}
-
-func readSecret(path string) (string, error) {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return "", errors.New("invalid secret file")
-	}
-	data, err := os.ReadFile(path) //nolint:gosec // G304: operator-configured secret file path
-	if err != nil {
-		return "", err
-	}
-	secret := string(data)
-	if line, ok := strings.CutSuffix(secret, "\n"); ok {
-		secret = strings.TrimSuffix(line, "\r")
-	}
-	if strings.TrimSpace(secret) == "" || strings.ContainsAny(secret, "\x00\r\n") {
-		return "", errors.New("empty secret")
-	}
-	return secret, nil
-}
-
-func loadRoots(caFile string) (*x509.CertPool, error) {
-	if caFile == "" {
-		return x509.SystemCertPool()
-	}
-	info, err := os.Stat(caFile)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, errors.New("invalid ca file")
-	}
-	pemBytes, err := os.ReadFile(caFile) //nolint:gosec // G304: operator-configured CA bundle path
-	if err != nil {
-		return nil, err
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(pemBytes) {
-		return nil, errors.New("invalid ca pem")
-	}
-	return pool, nil
 }

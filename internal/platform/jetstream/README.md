@@ -2,7 +2,9 @@
 
 [Deployment profile](../../../deploy/nats/README.md)
 
-Use `Open(ctx, Config{...})` from the worker process. Set `URL` to one `tls://host:port`, provide `CAFile`, `CertFile` and `KeyFile`, and assign the role's exact `InboxPrefix` such as `_INBOX.example_pub`. The client checks subscription access to that prefix. Authentication uses mutual TLS. Application configuration contains file paths only. The client ignores discovered servers and reconnects to the configured endpoint without buffering outbound work.
+Use `Open(ctx, Config{...})` from the worker process. Copy [endpoint](../endpoint/endpoint.go) with this package. Set `URL` to one `tls://host:port`. JetStream lowercases the host (including IPv6 hex digits) and removes leading zeros from the decimal port for `endpoint.Target` validation only. The resulting target must contain a DNS name or canonical unicast IP and a port from 1 to 65535. Replace wildcard or ambiguous numeric addresses with the broker's actual name or IP to identify one destination.
+
+Provide `CAFile`, `CertFile` and `KeyFile`, and assign the role's exact `InboxPrefix` such as `_INBOX.example_pub`. The client checks subscription access to that prefix. Authentication uses mutual TLS. Application configuration contains file paths only. The client ignores discovered servers and reconnects to the configured endpoint without buffering outbound work.
 
 **Startup and cancellation.** `Open` validates configuration (`ErrConfig`). Initial DNS/TCP dialing, TLS handshake, NATS `CONNECT`/`PONG` and the inbox probe share the caller's deadline and a three-second startup limit. When the caller cancels or its deadline expires, `Open` interrupts the active socket or flush, closes acquired resources and returns an error matching `context.Canceled` or `context.DeadlineExceeded`. Other connection failures, inbox permission rejections and the internal timeout return `ErrUnavailable`.
 
