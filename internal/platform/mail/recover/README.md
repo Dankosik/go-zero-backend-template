@@ -39,7 +39,7 @@ The [local commands](resendcmd/command.go) share Resend configuration and verifi
 
 ## Schema, open backlog and one-shot command
 
-Add [schema.sql](schema.sql) alongside [mailenqueue/schema.sql](../enqueue/schema.sql) for fresh databases (for already-deployed products, append an additive migration creating `app.mail_delivery_recovery`, its indexes and role grants without editing applied SQL).
+Add [schema.sql](schema.sql) verbatim alongside [mailenqueue/schema.sql](../enqueue/schema.sql) for fresh databases (for already-deployed products, append an additive migration creating `app.mail_delivery_recovery`, its indexes and role grants without editing applied SQL). `schema.sql` derives `<owner>_worker` from `current_database()` and verifies explicit `USAGE` on `app`, and [jobs/migrate.River](../../jobs/migrate/mail.go) verifies `app.mail_delivery_recovery` columns, constraints, indexes and exact `aclexplode` grants alongside `app.mail_deliveries` automatically on every migration and release run.
 
 Query open deliveries requiring attention without exporting recipient addresses or credentials:
 

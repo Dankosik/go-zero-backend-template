@@ -42,11 +42,37 @@ CREATE INDEX mail_deliveries_open_idx ON app.mail_deliveries (created_at)
     WHERE status NOT IN ('accepted', 'cancelled');
 CREATE INDEX mail_deliveries_source_idx ON app.mail_deliveries (source_kind, source_id, created_at);
 
-GRANT INSERT (delivery_id, delivery_key, source_kind, source_id, template_name, template_version, send_by)
-    ON app.mail_deliveries TO __APP__;
-GRANT SELECT, UPDATE (
-    status, dedupe_scope, request_sha256, active_attempt_id, attempt_count,
-    first_attempted_at, last_attempted_at, uncertain_since,
-    provider_name, provider_message_id, provider_replayed,
-    cancel_reason, last_error_code, river_job_id, accepted_at, finalized_at
-) ON app.mail_deliveries TO __OWNER___worker;
+-- +goose StatementBegin
+DO $$
+DECLARE
+    app_role text := current_database() || '_app';
+    worker_role text := current_database() || '_worker';
+    app_oid regrole := to_regrole(quote_ident(app_role));
+    worker_oid regrole := to_regrole(quote_ident(worker_role));
+BEGIN
+    IF worker_oid IS NULL OR NOT EXISTS (
+        SELECT FROM pg_catalog.pg_namespace n, pg_catalog.aclexplode(n.nspacl) a
+        WHERE n.nspname = 'app' AND a.grantee = worker_oid AND a.privilege_type = 'USAGE'
+    ) THEN
+        RAISE EXCEPTION 'runtime worker role % lacks USAGE on app', worker_role;
+    END IF;
+    IF app_oid IS NOT NULL AND EXISTS (
+        SELECT FROM pg_catalog.pg_namespace n, pg_catalog.aclexplode(n.nspacl) a
+        WHERE n.nspname = 'app' AND a.grantee = app_oid AND a.privilege_type = 'USAGE'
+    ) THEN
+        EXECUTE format(
+            'GRANT INSERT (delivery_id, delivery_key, source_kind, source_id, template_name, template_version, send_by) ON app.mail_deliveries TO %I',
+            app_role
+        );
+    ELSE
+        EXECUTE format(
+            'GRANT INSERT (delivery_id, delivery_key, source_kind, source_id, template_name, template_version, send_by) ON app.mail_deliveries TO %I',
+            worker_role
+        );
+    END IF;
+    EXECUTE format(
+        'GRANT SELECT, UPDATE (status, dedupe_scope, request_sha256, active_attempt_id, attempt_count, first_attempted_at, last_attempted_at, uncertain_since, provider_name, provider_message_id, provider_replayed, cancel_reason, last_error_code, river_job_id, accepted_at, finalized_at) ON app.mail_deliveries TO %I',
+        worker_role
+    );
+END $$;
+-- +goose StatementEnd
