@@ -22,4 +22,3 @@ FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c86
 COPY --from=builder --chown=0:0 --chmod=0555 /out/app /app
 USER 65532:65532
 ENTRYPOINT ["/app"]
-CMD ["-f", "/config/service.yaml"]
