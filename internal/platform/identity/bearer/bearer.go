@@ -3,6 +3,7 @@ package identity
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -32,7 +33,7 @@ func Caller(ctx context.Context) (Access, bool) {
 
 func Bearer(trust *Trust, profile Profile, scope string) (rest.Middleware, error) {
 	if trust == nil || trust.Issuer() == "" || !ValidScope(scope) {
-		return nil, errors.New("bearer requires a trust source and one scope")
+		return nil, fmt.Errorf("%w: bearer requires a trust source and one scope", ErrConfig)
 	}
 	if err := profile.Validate(); err != nil {
 		return nil, err

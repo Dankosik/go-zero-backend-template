@@ -14,7 +14,7 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	t.Parallel()
 	l := newLab(t)
 	platform := []string{
-		"endpoint", "runtime", "telemetry", "web", "postgres", "idempotency",
+		"endpoint", "runtime", "secretfile", "tlsroots", "telemetry", "web", "postgres", "idempotency",
 		"identity/bearer", "event", "outbox/record", "outbox/relay",
 		"inbox/consume", "inbox/redrive", "jetstream", "jobs", "mail", "recovery", "peer",
 	}

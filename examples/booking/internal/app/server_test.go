@@ -26,6 +26,10 @@ func validConfig() app.Config {
 		ListenOn: "127.0.0.1:8444", MaxBytes: 4096, MaxConcurrent: 8,
 		TimeoutMillis: 2000, ShutdownWaitMillis: 5000,
 	}
+	c.Identity.TrustSource = identity.TrustSource{
+		Issuer: "https://127.0.0.1:9443/realms/test",
+		CAFile: "/config/issuer.crt",
+	}
 	c.Identity.Profile = identity.Profile{ClientID: "booking-web", Audience: "booking-api"}
 	return c
 }
@@ -39,10 +43,21 @@ func TestConfigValidation(t *testing.T) {
 	if c.Validate() == nil {
 		t.Fatal("drain cannot cover HTTPS setup and cleanup")
 	}
-	c = validConfig()
-	c.Identity.ClientID = ""
-	if c.Validate() == nil {
-		t.Fatal("empty identity client ID must fail validation")
+	for name, mutate := range map[string]func(*app.Config){
+		"empty_client_id": func(c *app.Config) { c.Identity.ClientID = "" },
+		"empty_audience":  func(c *app.Config) { c.Identity.Audience = "" },
+		"empty_issuer":    func(c *app.Config) { c.Identity.Issuer = "" },
+		"http_issuer":     func(c *app.Config) { c.Identity.Issuer = "http://127.0.0.1:9443/realms/test" },
+		"empty_ca":        func(c *app.Config) { c.Identity.CAFile = "" },
+		"system_ca":       func(c *app.Config) { c.Identity.CAFile = "system" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := validConfig()
+			mutate(&cfg)
+			if err := cfg.Validate(); !errors.Is(err, identity.ErrConfig) {
+				t.Fatalf("Validate(%s) = %v, want identity.ErrConfig", name, err)
+			}
+		})
 	}
 }
 
@@ -93,6 +108,11 @@ func TestRunValidatesBeforeOpeningPostgres(t *testing.T) {
 			t.Fatal("incomplete delivery must stop startup before opening PostgreSQL")
 		}
 	}
+	badID := c
+	badID.Identity.Issuer = "http://127.0.0.1:9443/realms/test"
+	if err := app.Run(ctx, badID, nil); !errors.Is(err, app.ErrConfig) || !errors.Is(err, identity.ErrConfig) {
+		t.Fatalf("invalid identity config was not rejected before opening PostgreSQL: %v", err)
+	}
 	if err := app.Run(ctx, c, nil); !errors.Is(err, postgres.ErrConfig) {
 		t.Fatalf("expected PostgreSQL configuration check after validating server settings, got %v", err)
 	}
@@ -114,6 +134,8 @@ func TestFailureClassification(t *testing.T) {
 		{postgres.ErrTarget, "startup", "postgres_target"},
 		{fmt.Errorf("wrapped: %w", postgres.ErrTarget), "startup", "postgres_target"},
 		{fmt.Errorf("%w: %w", postgres.ErrTarget, &pgconn.PgError{Code: "42501"}), "startup", "postgres_target"},
+		{identity.ErrConfig, "startup", "identity_config"},
+		{identity.ErrUnavailable, "startup", "trust_unavailable"},
 		{web.ErrTrust, "startup", "trust_unavailable"},
 		{web.ErrListen, "startup", "listen_failed"},
 		{web.ErrServe, "serve", "serve_failed"},

@@ -251,7 +251,7 @@ func TestNewClientRequiresExternalCAAndSingleLinePassword(t *testing.T) {
 		})
 	}
 	for name, contents := range map[string]string{
-		"blank": " \t\r\n", "multiline": "first\nsecond", "CR": "first\rsecond",
+		"blank": " \t\r\n", "multiline": "first\nsecond", "CR": "first\rsecond", "bare CR": "first\r",
 		"NUL": "first\x00second", "multiple endings": "first\n\n",
 	} {
 		t.Run(name, func(t *testing.T) {

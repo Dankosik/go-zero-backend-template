@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -285,8 +286,8 @@ func TestBearerRequiresConfiguration(t *testing.T) {
 		{trust, profile, ""},
 		{trust, profile, "read create"},
 	} {
-		if middleware, err := identity.Bearer(tc.trust, tc.profile, tc.scope); middleware != nil || err == nil {
-			t.Fatal("accepted incomplete bearer configuration")
+		if middleware, err := identity.Bearer(tc.trust, tc.profile, tc.scope); middleware != nil || !errors.Is(err, identity.ErrConfig) {
+			t.Fatalf("incomplete bearer configuration = (%v, %v), want nil and ErrConfig", middleware, err)
 		}
 	}
 }

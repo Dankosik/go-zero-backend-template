@@ -270,7 +270,7 @@ func TestConstructorsRejectInvalidFiles(t *testing.T) {
 		cfg.PasswordFile = path
 		requireRefusal(t, ctx, cfg.Database, cfg, postgres.ErrConfig)
 	}
-	for _, contents := range []string{" \t\r\n", "first\nsecond", "first\rsecond", "first\x00second", "first\n\n"} {
+	for _, contents := range []string{" \t\r\n", "first\nsecond", "first\rsecond", "first\r", "first\x00second", "first\n\n"} {
 		cfg := base
 		cfg.PasswordFile = testFile(t, "password", contents)
 		requireRefusal(t, ctx, cfg.Database, cfg, postgres.ErrConfig)

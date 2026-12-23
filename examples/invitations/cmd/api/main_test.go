@@ -10,6 +10,7 @@ import (
 
 	"example.com/backend/examples/invitations/internal/app"
 	"example.com/backend/examples/invitations/internal/svc"
+	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/web"
 )
@@ -57,6 +58,8 @@ func TestCommandFailureReasons(t *testing.T) {
 		err          error
 		phase, cause string
 	}{
+		{identity.ErrConfig, "startup", "identity_config"},
+		{identity.ErrUnavailable, "startup", "trust_unavailable"},
 		{web.ErrTrust, "startup", "trust_unavailable"},
 		{web.ErrListen, "startup", "listen_failed"},
 		{postgres.ErrTarget, "startup", "postgres_target"},
