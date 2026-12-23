@@ -156,7 +156,14 @@ func (o Observer) Acquire(ctx context.Context, maxWait, slowThreshold time.Durat
 	if err == nil {
 		elapsed := time.Since(start)
 		if slowThreshold <= 0 || elapsed >= slowThreshold {
+			handedOff := false
+			defer func() {
+				if !handedOff {
+					conn.Release()
+				}
+			}()
 			o.emit(ctx, "acquire", elapsed, "ok", "none")
+			handedOff = true
 		}
 		return conn, nil
 	}

@@ -20,6 +20,7 @@ import (
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
 
+	payenqueue "example.com/backend/examples/payments/enqueue"
 	payapp "example.com/backend/examples/payments/internal/app"
 	"example.com/backend/examples/payments/internal/svc"
 	"example.com/backend/internal/platform/idempotency"
@@ -333,6 +334,13 @@ func TestPaymentsConnectionOwnership(t *testing.T) {
 			Currency:      "USD",
 			PaymentToken:  "tok_synth_abort",
 		}
+		settlementJobs := func() int {
+			t.Helper()
+			var n int
+			check(t, admin.QueryRow(ctx, "SELECT count(*) FROM app.river_job WHERE kind = $1", payenqueue.Kind).Scan(&n))
+			return n
+		}
+		jobsBefore := settlementJobs()
 		beforeAbort := logs.String()
 		abortResp := postJSON(t, ctx, serve, abortKey, abortReq)
 		if abortResp.Code != http.StatusServiceUnavailable || pool.Stat().AcquiredConns() != 0 {
@@ -350,11 +358,13 @@ func TestPaymentsConnectionOwnership(t *testing.T) {
 		var persistedAfterAbort int
 		check(t, admin.QueryRow(ctx, `SELECT
 			(SELECT count(*) FROM app.payments WHERE reservation_id = $1) +
-			(SELECT count(*) FROM app.request_receipt WHERE idempotency_key = $2) +
-			(SELECT count(*) FROM app.river_job WHERE args @> jsonb_build_object('reservation_id', $1::text))`,
+			(SELECT count(*) FROM app.request_receipt WHERE idempotency_key = $2)`,
 			abortReq.ReservationID, abortKey).Scan(&persistedAfterAbort))
 		if persistedAfterAbort != 0 {
-			t.Fatalf("confirmed commit abort persisted %d rows/jobs", persistedAfterAbort)
+			t.Fatalf("confirmed commit abort persisted %d payments or receipts", persistedAfterAbort)
+		}
+		if delta := settlementJobs() - jobsBefore; delta != 0 {
+			t.Fatalf("settlement job count changed by %d after confirmed abort, want 0", delta)
 		}
 
 		_, err = admin.Exec(ctx, `DROP TRIGGER b1_pay_abort ON app.payments`)
@@ -366,6 +376,9 @@ func TestPaymentsConnectionOwnership(t *testing.T) {
 		var retried svc.AcceptedPayment
 		check(t, json.Unmarshal(retryAbortResp.Body.Bytes(), &retried))
 		assertCounts(t, abortKey, retried.PaymentID, 1, 1, 1)
+		if delta := settlementJobs() - jobsBefore; delta != 1 {
+			t.Fatalf("settlement job count changed by %d after successful retry, want 1", delta)
+		}
 
 		gate := cluster.Gate(t, "payments_app")
 		defer gate.Drop()
