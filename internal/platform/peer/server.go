@@ -380,11 +380,11 @@ type readinessHealthServer struct {
 }
 
 func (h *readinessHealthServer) Check(ctx context.Context, req *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
-	resp, err := h.base.Check(ctx, req)
-	if err != nil || resp.GetStatus() != healthpb.HealthCheckResponse_SERVING {
-		return resp, err
-	}
 	for _, check := range h.ready {
+		resp, err := h.base.Check(ctx, req)
+		if err != nil || resp.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+			return resp, err
+		}
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}
@@ -398,7 +398,7 @@ func (h *readinessHealthServer) Check(ctx context.Context, req *healthpb.HealthC
 	if ctx.Err() != nil {
 		return nil, status.FromContextError(ctx.Err()).Err()
 	}
-	return resp, nil
+	return h.base.Check(ctx, req)
 }
 
 func isClosed(ch <-chan struct{}) bool {

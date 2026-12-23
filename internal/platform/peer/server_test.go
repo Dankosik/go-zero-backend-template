@@ -1055,7 +1055,9 @@ func TestServerReadinessAndMethodContracts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := NewTLSServer("contracts", local.Server{
+	var drainDuringProbe atomic.Bool
+	var srv *Server
+	srv, err = NewTLSServer("contracts", local.Server{
 		ListenOn: addr, TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4000,
 	}, TLS{
 		CAFile:   filepath.Join(dir, "ca.pem"),
@@ -1067,6 +1069,9 @@ func TestServerReadinessAndMethodContracts(t *testing.T) {
 		}))
 	}, WithUnaryInterceptors(serviceOnly), WithReadiness(func(context.Context) bool {
 		callsA.Add(1)
+		if drainDuringProbe.Load() {
+			srv.beginDrain()
+		}
 		return readyA.Load()
 	}), WithReadiness(func(context.Context) bool {
 		callsB.Add(1)
@@ -1156,6 +1161,18 @@ func TestServerReadinessAndMethodContracts(t *testing.T) {
 		t.Fatalf("registered method = (%v, %v), want SERVING", out, err)
 	}
 
+	t.Run("drainDuringFirstProbe", func(t *testing.T) {
+		bBefore := callsB.Load()
+		drainDuringProbe.Store(true)
+		resp, err := hc.Check(t.Context(), &healthpb.HealthCheckRequest{})
+		if err != nil || resp.GetStatus() != healthpb.HealthCheckResponse_NOT_SERVING {
+			t.Errorf("health during drain = (%v, %v), want NOT_SERVING", resp, err)
+		}
+		if callsB.Load() != bBefore {
+			t.Error("second readiness probe ran after drain began")
+		}
+	})
+
 	t.Run("unprotectedListDisabledAndDirectCheckContextErrors", func(t *testing.T) {
 		localAddr := freeTestAddr(t)
 		localSrv, err := NewServer("localhealth", local.Config{
@@ -1222,9 +1239,17 @@ func TestServerReadinessAndMethodContracts(t *testing.T) {
 			t.Fatalf("timed-out readiness Check = %v, want DeadlineExceeded", err)
 		}
 
-		base.Shutdown()
-		beforeShutdown := directCalls.Load()
+		rhs.ready[0] = func(context.Context) bool {
+			directCalls.Add(1)
+			base.Shutdown()
+			return true
+		}
 		resp, err := rhs.Check(t.Context(), &healthpb.HealthCheckRequest{})
+		if err != nil || resp.GetStatus() != healthpb.HealthCheckResponse_NOT_SERVING {
+			t.Fatalf("drain during last probe = (%v, %v), want NOT_SERVING", resp, err)
+		}
+		beforeShutdown := directCalls.Load()
+		resp, err = rhs.Check(t.Context(), &healthpb.HealthCheckRequest{})
 		if err != nil || resp.GetStatus() != healthpb.HealthCheckResponse_NOT_SERVING {
 			t.Fatalf("shutdown base Check = (%v, %v), want NOT_SERVING", resp, err)
 		}
