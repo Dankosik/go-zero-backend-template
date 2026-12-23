@@ -18,10 +18,13 @@ const (
 	ackReserve    = 500 * time.Millisecond
 )
 
+func ValidSubscriptionName(name string) bool {
+	return name != "" && strings.TrimSpace(name) == name
+}
+
 func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsumer, generation string, apply Apply) error {
 	if s == nil || s.pool == nil || consumer == nil || apply == nil ||
-		logicalConsumer == "" || strings.TrimSpace(logicalConsumer) != logicalConsumer ||
-		generation == "" || strings.TrimSpace(generation) != generation {
+		!ValidSubscriptionName(logicalConsumer) || !ValidSubscriptionName(generation) {
 		return ErrConfig
 	}
 	info := consumer.CachedInfo()

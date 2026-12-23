@@ -77,7 +77,7 @@ type Outcome struct {
 }
 
 func ServicePrincipal(logicalConsumer string) uuid.UUID {
-	if logicalConsumer == "" || strings.TrimSpace(logicalConsumer) != logicalConsumer {
+	if strings.TrimSpace(logicalConsumer) == "" {
 		return uuid.Nil
 	}
 	return uuid.NewSHA1(uuid.NameSpaceURL, []byte("urn:example:inventory:subscriber:"+logicalConsumer))
@@ -262,9 +262,6 @@ func NewMatch(sagaPrincipal uuid.UUID) (func(context.Context, pgx.Tx, inbox.Deli
 
 func NewConsumerApply(logicalConsumer string) (inbox.Apply, error) {
 	principal := ServicePrincipal(logicalConsumer)
-	if principal == uuid.Nil {
-		return nil, ErrConfig
-	}
 	return NewApply(principal, AuthorizePrincipal(principal))
 }
 

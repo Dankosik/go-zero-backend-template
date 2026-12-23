@@ -43,9 +43,8 @@ type Config struct {
 }
 
 func (c Config) Validate() error {
-	if c.LogicalConsumer == "" || strings.TrimSpace(c.LogicalConsumer) != c.LogicalConsumer ||
-		c.Durable == "" || strings.TrimSpace(c.Durable) != c.Durable ||
-		c.Generation == "" || strings.TrimSpace(c.Generation) != c.Generation {
+	if !inbox.ValidSubscriptionName(c.LogicalConsumer) || !inbox.ValidSubscriptionName(c.Durable) ||
+		!inbox.ValidSubscriptionName(c.Generation) {
 		return ErrConfig
 	}
 	return nil
