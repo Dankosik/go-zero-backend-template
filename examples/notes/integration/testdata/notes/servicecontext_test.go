@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	display "example.com/backend/internal/platform/redis"
-
 	"github.com/redis/go-redis/v9"
+
+	display "example.com/backend/internal/platform/redis"
 )
 
 func TestCloseClients(t *testing.T) {

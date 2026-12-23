@@ -2,7 +2,29 @@ target-version = "py311"
 line-length = 120
 
 [lint]
-select = ["E", "F", "W", "I", "B", "UP", "SIM", "PLE", "PLW", "RUF", "C4", "PIE", "S"]
+select = [
+  "E",
+  "F",
+  "W",
+  "I",
+  "B",
+  "UP",
+  "SIM",
+  "PLE",
+  "PLW",
+  "RUF",
+  "C4",
+  "PIE",
+  "S",
+  "BLE",
+  "RSE",
+  "PERF",
+  "DTZ",
+  "PTH",
+  "RET",
+  "FURB",
+  "TRY004",
+]
 ignore = ["E501"]
 
 [lint.per-file-ignores]

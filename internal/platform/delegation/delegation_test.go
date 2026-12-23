@@ -308,13 +308,13 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			now := time.Now().Unix()
+			nowSec := time.Now().Unix()
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"access_token": sign(jwt.MapClaims{
 					"iss": issuerURL, "aud": r.PostForm.Get("audience"),
 					"client_id": "portal-api", "azp": "portal-api",
 					"sub": "user-1", "sid": "sess-1", "jti": "jti-2",
-					"scope": r.PostForm.Get("scope"), "iat": now, "exp": now + 30,
+					"scope": r.PostForm.Get("scope"), "iat": nowSec, "exp": nowSec + 30,
 				}),
 				"token_type":        "Bearer",
 				"issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
@@ -378,11 +378,11 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now().Unix()
+	nowSec := time.Now().Unix()
 	subjectTok := sign(jwt.MapClaims{
 		"iss": issuerURL, "aud": "portal-api", "client_id": "web", "azp": "web",
 		"sub": "user-1", "sid": "sess-1", "jti": "jti-1",
-		"scope": "items.read items.write", "iat": now - 5, "exp": now + 120,
+		"scope": "items.read items.write", "iat": nowSec - 5, "exp": nowSec + 120,
 	})
 	authedCtxCh := make(chan context.Context, 1)
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/items", nil)
@@ -451,7 +451,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	unknownKeyTok := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
 		"iss": issuerURL, "aud": "target-rpc", "client_id": "portal-api", "azp": "portal-api",
 		"sub": "user-1", "sid": "sess-1", "jti": "jti-jwks", "scope": "items.write",
-		"iat": now, "exp": now + 30,
+		"iat": nowSec, "exp": nowSec + 30,
 	})
 	unknownKeyTok.Header["typ"] = "at+jwt"
 	unknownKeyTok.Header["kid"] = "k-unknown"

@@ -22,6 +22,13 @@ func main() {
 	}
 }
 
+type listedPackage struct {
+	ImportPath string   `json:"ImportPath"`
+	ForTest    string   `json:"ForTest"`
+	Imports    []string `json:"Imports"`
+	Deps       []string `json:"Deps"`
+}
+
 func check(target []string) error {
 	cmd := exec.CommandContext(context.Background(), "go", "list", "-tags=integration,keycloak", "-deps", "-test",
 		"-json=ImportPath,ForTest,Imports,Deps", "./internal/...", "./examples/...")
@@ -33,76 +40,103 @@ func check(target []string) error {
 	}
 	dec := json.NewDecoder(bytes.NewReader(out))
 	for {
-		var pkg struct {
-			ImportPath string   `json:"ImportPath"`
-			ForTest    string   `json:"ForTest"`
-			Imports    []string `json:"Imports"`
-			Deps       []string `json:"Deps"`
-		}
+		var pkg listedPackage
 		if err := dec.Decode(&pkg); err == io.EOF {
 			return nil
 		} else if err != nil {
 			return err
 		}
-		name, _, _ := strings.Cut(pkg.ImportPath, " [")
-		if name == pkg.ForTest+"_test" {
-			name = pkg.ForTest
+		if err := checkPackage(pkg); err != nil {
+			return err
 		}
-		from, ok := strings.CutPrefix(name, module)
-		if !ok || strings.HasSuffix(from, ".test") {
-			continue
+	}
+}
+
+func checkPackage(pkg listedPackage) error {
+	name, _, _ := strings.Cut(pkg.ImportPath, " [")
+	if name == pkg.ForTest+"_test" {
+		name = pkg.ForTest
+	}
+	from, ok := strings.CutPrefix(name, module)
+	if !ok || strings.HasSuffix(from, ".test") {
+		return nil
+	}
+	for _, path := range pkg.Imports {
+		imported, _, _ := strings.Cut(path, " [")
+		to, ok := strings.CutPrefix(imported, module)
+		if ok && forbidden(from, to) {
+			return fmt.Errorf("%s imports %s", pkg.ImportPath, path)
 		}
-		for _, path := range pkg.Imports {
-			imported, _, _ := strings.Cut(path, " [")
-			to, ok := strings.CutPrefix(imported, module)
-			if ok && forbidden(from, to) {
-				return fmt.Errorf("%s imports %s", pkg.ImportPath, path)
-			}
-		}
-		if pkg.ForTest == "" && strings.Contains(from, "/cmd/") && !strings.Contains(from, "/integration/") &&
-			!strings.HasSuffix(from, "/cmd/migrate") && !isServingCommand(from) && !isBackgroundCommand(from) {
-			return fmt.Errorf("unclassified command %s", name)
-		}
-		if pkg.ForTest == "" && strings.Contains(from, "/cmd/") && !strings.HasSuffix(from, "/cmd/migrate") {
-			for _, dep := range pkg.Deps {
-				if strings.HasPrefix(dep, "github.com/pressly/goose/") {
-					return fmt.Errorf("%s links %s", name, dep)
-				}
-			}
-		}
-		if pkg.ForTest == "" && isServingCommand(from) {
-			for _, dep := range pkg.Deps {
-				if strings.HasPrefix(dep, "github.com/pressly/goose/") ||
-					strings.HasPrefix(dep, "github.com/nats-io/nats.go") ||
-					strings.HasPrefix(dep, module+"internal/platform/mail/template") ||
-					strings.HasPrefix(dep, module+"internal/platform/mail/worker") ||
-					strings.HasPrefix(dep, module+"internal/platform/mail/resend") ||
-					strings.HasPrefix(dep, module+"internal/platform/mail/recover") ||
-					strings.HasPrefix(dep, module+"examples/payments/worker") ||
-					strings.HasPrefix(dep, module+"examples/payments/httpprovider") ||
-					strings.HasPrefix(dep, module+"examples/payments/provider") ||
-					strings.HasPrefix(dep, module+"examples/payments/recover") {
-					return fmt.Errorf("%s links %s", name, dep)
-				}
-			}
-		}
-		if pkg.ForTest == "" {
-			for _, dep := range pkg.Deps {
-				if strings.HasPrefix(dep, "github.com/alicebob/miniredis/") {
-					return fmt.Errorf("%s links %s", name, dep)
-				}
-			}
-			for _, path := range pkg.Deps {
-				if path == module+"internal/platform/recovery" {
-					for _, dep := range pkg.Deps {
-						if dep == "github.com/zeromicro/go-zero/core/proc" {
-							return fmt.Errorf("%s links %s", name, dep)
-						}
-					}
-				}
+	}
+	if pkg.ForTest != "" {
+		return nil
+	}
+	if err := checkCommandDeps(name, from, pkg.Deps); err != nil {
+		return err
+	}
+	return checkRuntimeDeps(name, pkg.Deps)
+}
+
+func checkCommandDeps(name, from string, deps []string) error {
+	if strings.Contains(from, "/cmd/") && !strings.Contains(from, "/integration/") &&
+		!strings.HasSuffix(from, "/cmd/migrate") && !isServingCommand(from) && !isBackgroundCommand(from) {
+		return fmt.Errorf("unclassified command %s", name)
+	}
+	if strings.Contains(from, "/cmd/") && !strings.HasSuffix(from, "/cmd/migrate") {
+		for _, dep := range deps {
+			if strings.HasPrefix(dep, "github.com/pressly/goose/") {
+				return fmt.Errorf("%s links %s", name, dep)
 			}
 		}
 	}
+	if isServingCommand(from) {
+		for _, dep := range deps {
+			if isForbiddenServingDep(dep) {
+				return fmt.Errorf("%s links %s", name, dep)
+			}
+		}
+	}
+	return nil
+}
+
+func isForbiddenServingDep(dep string) bool {
+	for _, prefix := range []string{
+		"github.com/pressly/goose/",
+		"github.com/nats-io/nats.go",
+		module + "internal/platform/mail/template",
+		module + "internal/platform/mail/worker",
+		module + "internal/platform/mail/resend",
+		module + "internal/platform/mail/recover",
+		module + "examples/payments/worker",
+		module + "examples/payments/httpprovider",
+		module + "examples/payments/provider",
+		module + "examples/payments/recover",
+	} {
+		if strings.HasPrefix(dep, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkRuntimeDeps(name string, deps []string) error {
+	hasRecovery := false
+	hasProc := false
+	for _, dep := range deps {
+		if strings.HasPrefix(dep, "github.com/alicebob/miniredis/") {
+			return fmt.Errorf("%s links %s", name, dep)
+		}
+		if dep == module+"internal/platform/recovery" {
+			hasRecovery = true
+		}
+		if dep == "github.com/zeromicro/go-zero/core/proc" {
+			hasProc = true
+		}
+	}
+	if hasRecovery && hasProc {
+		return fmt.Errorf("%s links github.com/zeromicro/go-zero/core/proc", name)
+	}
+	return nil
 }
 
 func isServingCommand(from string) bool {

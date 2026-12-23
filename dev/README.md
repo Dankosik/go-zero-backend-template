@@ -6,7 +6,7 @@ Build and test committed bindings directly with `go build ./...` and `go test -c
 
 ## Installed foundation
 
-[go.mod](../go.mod) selects the Go and application dependencies. [mise.toml](../mise.toml) and [mise.lock](../mise.lock) pin the external tools, including Squawk, NATS Server, NATS CLI, rumdl and typos. [The tools module](tools/go.mod) pins goctl, the two Protobuf plugins and govulncheck independently of the application. `just tools` runs [tools.sh](tools.sh) to install them under `.tools/bin` (or `TOOLS_BIN` when set). `just tools check` installs only the Docker-free check tools (goctl and the Protobuf plugins). Just prepends that directory to PATH. For direct commands, export its absolute path before changing directories.
+[go.mod](../go.mod) selects the Go and application dependencies. [mise.toml](../mise.toml) and [mise.lock](../mise.lock) pin the external tools, including Squawk, sqruff, NATS Server, NATS CLI, shfmt, taplo, editorconfig-checker, rumdl and typos. [The tools module](tools/go.mod) pins goctl, the two Protobuf plugins and govulncheck independently of the application. `just tools` runs [tools.sh](tools.sh) to install them under `.tools/bin` (or `TOOLS_BIN` when set). `just tools check` installs only the Docker-free check tools (goctl and the Protobuf plugins). Just prepends that directory to PATH. For direct commands, export its absolute path before changing directories.
 
 ### Mapping goctl to this repository
 

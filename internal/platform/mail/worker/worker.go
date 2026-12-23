@@ -369,6 +369,17 @@ func (w *Worker) prepareOutbound(d Delivery, prepared Prepared, err error) prepa
 	return preparedOutcome{outbound: outbound}
 }
 
+type lockedDelivery struct {
+	delivery       Delivery
+	status         string
+	savedScope     *string
+	savedHash      []byte
+	firstAttempted *time.Time
+	lastAttempted  *time.Time
+	uncertainSince *time.Time
+	dbNow          time.Time
+}
+
 func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[mailenqueue.Args], deliveryID uuid.UUID, outcome preparedOutcome) (claimResult, error) {
 	tx, err := w.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
@@ -376,119 +387,25 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[mailenqueue.Ar
 	}
 	defer func() { _ = postgres.Rollback(ctx, tx) }()
 
-	var (
-		d              Delivery
-		status         string
-		savedScope     *string
-		savedHash      []byte
-		firstAttempted *time.Time
-		lastAttempted  *time.Time
-		uncertainSince *time.Time
-		dbNow          time.Time
-	)
-	d.ID = deliveryID.String()
-	err = tx.QueryRow(ctx, `SELECT delivery_key, source_kind, source_id::text, template_name,
-			template_version, send_by, status, dedupe_scope, request_sha256, first_attempted_at,
-			last_attempted_at, uncertain_since, clock_timestamp()
-		FROM app.mail_deliveries
-		WHERE delivery_id = $1
-		FOR UPDATE`, deliveryID).Scan(
-		&d.DeliveryKey, &d.SourceKind, &d.SourceID, &d.TemplateName,
-		&d.TemplateVersion, &d.SendBy, &status, &savedScope, &savedHash, &firstAttempted,
-		&lastAttempted, &uncertainSince, &dbNow,
-	)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return claimResult{}, river.JobCancel(jobs.ErrMailRejected)
-	}
+	row, err := lockDeliveryForAttempt(ctx, tx, deliveryID)
 	if err != nil {
-		return claimResult{}, preSendError(ctx, err)
+		return claimResult{}, err
+	}
+	if res, handled, err := handleTerminalDelivery(ctx, tx, job, row.status); handled {
+		return res, err
 	}
 
-	switch status {
-	case "accepted", "cancelled":
-		if err := completeAndCommit(ctx, tx, job); err != nil {
-			return claimResult{}, preSendError(ctx, err)
-		}
-		return claimResult{done: true}, nil
-	case "failed_permanent":
-		return claimResult{}, river.JobCancel(jobs.ErrMailRejected)
-	case "needs_reconciliation":
-		return claimResult{}, river.JobCancel(jobs.ErrMailReconciliationRequired)
+	hadUncertain, effectiveUncertain := uncertainState(row.status, row.firstAttempted, row.lastAttempted, row.uncertainSince, row.dbNow)
+	if res, handled, err := w.checkAttemptDeadlines(ctx, tx, job, deliveryID, row, hadUncertain, effectiveUncertain); handled {
+		return res, err
 	}
 
-	hadUncertain, effectiveUncertain := uncertainState(status, firstAttempted, lastAttempted, uncertainSince, dbNow)
-
-	if !dbNow.Before(d.SendBy) {
-		if !hadUncertain {
-			if err := cancelAndComplete(ctx, tx, job, deliveryID, "expired"); err != nil {
-				return claimResult{}, preSendError(ctx, err)
-			}
-			return claimResult{done: true}, nil
-		}
-		if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailReconciliationRequired); err != nil {
-			return claimResult{}, preSendError(ctx, err)
-		}
-		return claimResult{}, river.JobCancel(jobs.ErrMailReconciliationRequired)
+	outcome, err = w.resolvePreparedOutcome(ctx, tx, row.delivery, outcome)
+	if err != nil {
+		return claimResult{}, err
 	}
-
-	if hadUncertain {
-		window := w.Transport.IdempotencyWindow()
-		if window <= 0 || dbNow.Sub(effectiveUncertain) >= window {
-			if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailReconciliationRequired); err != nil {
-				return claimResult{}, preSendError(ctx, err)
-			}
-			return claimResult{}, river.JobCancel(jobs.ErrMailReconciliationRequired)
-		}
-	}
-
-	if w.PrepareTx != nil {
-		prepCtx, cancel := context.WithTimeout(ctx, w.prepareTimeout())
-		prepared, err := w.PrepareTx(prepCtx, tx, d)
-		cancel()
-		outcome = w.prepareOutbound(d, prepared, err)
-		if outcome.abortErr != nil {
-			return claimResult{}, preSendError(ctx, outcome.abortErr)
-		}
-	}
-	if outcome.skipped {
-		return claimResult{}, jobs.ErrMailUnavailable
-	}
-
-	if outcome.renderFailed {
-		if hadUncertain {
-			if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailRenderFailed); err != nil {
-				return claimResult{}, preSendError(ctx, err)
-			}
-		} else {
-			if err := markPermanentFailure(ctx, tx, deliveryID, job.ID, jobs.ErrMailRenderFailed); err != nil {
-				return claimResult{}, preSendError(ctx, err)
-			}
-		}
-		return claimResult{}, river.JobCancel(jobs.ErrMailRenderFailed)
-	}
-
-	if outcome.retryErr != nil {
-		var uncertainArg *time.Time
-		if hadUncertain {
-			uncertainArg = &effectiveUncertain
-		}
-		if err := markPrepareRetry(ctx, tx, deliveryID, job.ID, hadUncertain, uncertainArg, outcome.retryErr); err != nil {
-			return claimResult{}, preSendError(ctx, err)
-		}
-		return claimResult{}, outcome.retryErr
-	}
-
-	if outcome.cancelReason != "" {
-		if !hadUncertain {
-			if err := cancelAndComplete(ctx, tx, job, deliveryID, outcome.cancelReason); err != nil {
-				return claimResult{}, preSendError(ctx, err)
-			}
-			return claimResult{done: true}, nil
-		}
-		if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailRevokedAfterUncertain); err != nil {
-			return claimResult{}, preSendError(ctx, err)
-		}
-		return claimResult{}, river.JobCancel(jobs.ErrMailRevokedAfterUncertain)
+	if res, handled, err := handleNonSendOutcome(ctx, tx, job, deliveryID, outcome, hadUncertain, effectiveUncertain); handled {
+		return res, err
 	}
 
 	outbound := outcome.outbound
@@ -499,20 +416,150 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[mailenqueue.Ar
 
 	currentScope := w.Transport.DedupeScope()
 	if hadUncertain {
-		if savedScope == nil || *savedScope == "" || currentScope == "" || *savedScope != currentScope {
-			if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailReconciliationRequired); err != nil {
-				return claimResult{}, preSendError(ctx, err)
-			}
-			return claimResult{}, river.JobCancel(jobs.ErrMailReconciliationRequired)
-		}
-		if len(savedHash) != sha256.Size || !bytes.Equal(savedHash, outbound.RequestSHA256[:]) {
-			if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailConflict); err != nil {
-				return claimResult{}, preSendError(ctx, err)
-			}
-			return claimResult{}, river.JobCancel(jobs.ErrMailConflict)
+		if err := verifyUncertainMailReplay(ctx, tx, deliveryID, job.ID, row.savedScope, row.savedHash, currentScope, outbound.RequestSHA256, effectiveUncertain); err != nil {
+			return claimResult{}, err
 		}
 	}
+	return w.claimMailAttemptTx(ctx, tx, job, deliveryID, outbound, currentScope, hadUncertain, effectiveUncertain)
+}
 
+func lockDeliveryForAttempt(ctx context.Context, tx pgx.Tx, deliveryID uuid.UUID) (lockedDelivery, error) {
+	row := lockedDelivery{delivery: Delivery{ID: deliveryID.String()}}
+	err := tx.QueryRow(ctx, `SELECT delivery_key, source_kind, source_id::text, template_name,
+			template_version, send_by, status, dedupe_scope, request_sha256, first_attempted_at,
+			last_attempted_at, uncertain_since, clock_timestamp()
+		FROM app.mail_deliveries
+		WHERE delivery_id = $1
+		FOR UPDATE`, deliveryID).Scan(
+		&row.delivery.DeliveryKey, &row.delivery.SourceKind, &row.delivery.SourceID, &row.delivery.TemplateName,
+		&row.delivery.TemplateVersion, &row.delivery.SendBy, &row.status, &row.savedScope, &row.savedHash,
+		&row.firstAttempted, &row.lastAttempted, &row.uncertainSince, &row.dbNow,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return lockedDelivery{}, river.JobCancel(jobs.ErrMailRejected)
+	}
+	if err != nil {
+		return lockedDelivery{}, preSendError(ctx, err)
+	}
+	return row, nil
+}
+
+func handleTerminalDelivery(ctx context.Context, tx pgx.Tx, job *river.Job[mailenqueue.Args], status string) (claimResult, bool, error) {
+	switch status {
+	case "accepted", "cancelled":
+		if err := completeAndCommit(ctx, tx, job); err != nil {
+			return claimResult{}, true, preSendError(ctx, err)
+		}
+		return claimResult{done: true}, true, nil
+	case "failed_permanent":
+		return claimResult{}, true, river.JobCancel(jobs.ErrMailRejected)
+	case "needs_reconciliation":
+		return claimResult{}, true, river.JobCancel(jobs.ErrMailReconciliationRequired)
+	default:
+		return claimResult{}, false, nil
+	}
+}
+
+func (w *Worker) checkAttemptDeadlines(ctx context.Context, tx pgx.Tx, job *river.Job[mailenqueue.Args], deliveryID uuid.UUID, row lockedDelivery, hadUncertain bool, effectiveUncertain time.Time) (claimResult, bool, error) {
+	if !row.dbNow.Before(row.delivery.SendBy) {
+		return finishExpiredDelivery(ctx, tx, job, deliveryID, hadUncertain, effectiveUncertain)
+	}
+	if hadUncertain {
+		window := w.Transport.IdempotencyWindow()
+		if window <= 0 || row.dbNow.Sub(effectiveUncertain) >= window {
+			if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailReconciliationRequired); err != nil {
+				return claimResult{}, true, preSendError(ctx, err)
+			}
+			return claimResult{}, true, river.JobCancel(jobs.ErrMailReconciliationRequired)
+		}
+	}
+	return claimResult{}, false, nil
+}
+
+func finishExpiredDelivery(ctx context.Context, tx pgx.Tx, job *river.Job[mailenqueue.Args], deliveryID uuid.UUID, hadUncertain bool, effectiveUncertain time.Time) (claimResult, bool, error) {
+	if !hadUncertain {
+		if err := cancelAndComplete(ctx, tx, job, deliveryID, "expired"); err != nil {
+			return claimResult{}, true, preSendError(ctx, err)
+		}
+		return claimResult{done: true}, true, nil
+	}
+	if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailReconciliationRequired); err != nil {
+		return claimResult{}, true, preSendError(ctx, err)
+	}
+	return claimResult{}, true, river.JobCancel(jobs.ErrMailReconciliationRequired)
+}
+
+func (w *Worker) resolvePreparedOutcome(ctx context.Context, tx pgx.Tx, d Delivery, outcome preparedOutcome) (preparedOutcome, error) {
+	if w.PrepareTx != nil {
+		prepCtx, cancel := context.WithTimeout(ctx, w.prepareTimeout())
+		prepared, err := w.PrepareTx(prepCtx, tx, d)
+		cancel()
+		outcome = w.prepareOutbound(d, prepared, err)
+		if outcome.abortErr != nil {
+			return preparedOutcome{}, preSendError(ctx, outcome.abortErr)
+		}
+	}
+	if outcome.skipped {
+		return preparedOutcome{}, jobs.ErrMailUnavailable
+	}
+	return outcome, nil
+}
+
+func handleNonSendOutcome(ctx context.Context, tx pgx.Tx, job *river.Job[mailenqueue.Args], deliveryID uuid.UUID, outcome preparedOutcome, hadUncertain bool, effectiveUncertain time.Time) (claimResult, bool, error) {
+	if outcome.renderFailed {
+		var err error
+		if hadUncertain {
+			err = markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailRenderFailed)
+		} else {
+			err = markPermanentFailure(ctx, tx, deliveryID, job.ID, jobs.ErrMailRenderFailed)
+		}
+		if err != nil {
+			return claimResult{}, true, preSendError(ctx, err)
+		}
+		return claimResult{}, true, river.JobCancel(jobs.ErrMailRenderFailed)
+	}
+	if outcome.retryErr != nil {
+		var uncertainArg *time.Time
+		if hadUncertain {
+			uncertainArg = &effectiveUncertain
+		}
+		if err := markPrepareRetry(ctx, tx, deliveryID, job.ID, hadUncertain, uncertainArg, outcome.retryErr); err != nil {
+			return claimResult{}, true, preSendError(ctx, err)
+		}
+		return claimResult{}, true, outcome.retryErr
+	}
+	if outcome.cancelReason == "" {
+		return claimResult{}, false, nil
+	}
+	if !hadUncertain {
+		if err := cancelAndComplete(ctx, tx, job, deliveryID, outcome.cancelReason); err != nil {
+			return claimResult{}, true, preSendError(ctx, err)
+		}
+		return claimResult{done: true}, true, nil
+	}
+	if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailRevokedAfterUncertain); err != nil {
+		return claimResult{}, true, preSendError(ctx, err)
+	}
+	return claimResult{}, true, river.JobCancel(jobs.ErrMailRevokedAfterUncertain)
+}
+
+func verifyUncertainMailReplay(ctx context.Context, tx pgx.Tx, deliveryID uuid.UUID, jobID int64, savedScope *string, savedHash []byte, currentScope string, requestHash [sha256.Size]byte, effectiveUncertain time.Time) error {
+	if savedScope == nil || *savedScope == "" || currentScope == "" || *savedScope != currentScope {
+		if err := markNeedsReconciliation(ctx, tx, deliveryID, jobID, effectiveUncertain, jobs.ErrMailReconciliationRequired); err != nil {
+			return preSendError(ctx, err)
+		}
+		return river.JobCancel(jobs.ErrMailReconciliationRequired)
+	}
+	if len(savedHash) != sha256.Size || !bytes.Equal(savedHash, requestHash[:]) {
+		if err := markNeedsReconciliation(ctx, tx, deliveryID, jobID, effectiveUncertain, jobs.ErrMailConflict); err != nil {
+			return preSendError(ctx, err)
+		}
+		return river.JobCancel(jobs.ErrMailConflict)
+	}
+	return nil
+}
+
+func (w *Worker) claimMailAttemptTx(ctx context.Context, tx pgx.Tx, job *river.Job[mailenqueue.Args], deliveryID uuid.UUID, outbound Outbound, currentScope string, hadUncertain bool, effectiveUncertain time.Time) (claimResult, error) {
 	attemptID, err := uuid.NewV7()
 	if err != nil {
 		return claimResult{}, err
@@ -548,16 +595,8 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[mailenqueue.Ar
 		return claimResult{}, preSendError(ctx, err)
 	}
 	if tag.RowsAffected() == 0 {
-		if !hadUncertain {
-			if err := cancelAndComplete(ctx, tx, job, deliveryID, "expired"); err != nil {
-				return claimResult{}, preSendError(ctx, err)
-			}
-			return claimResult{done: true}, nil
-		}
-		if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailReconciliationRequired); err != nil {
-			return claimResult{}, preSendError(ctx, err)
-		}
-		return claimResult{}, river.JobCancel(jobs.ErrMailReconciliationRequired)
+		res, _, err := finishExpiredDelivery(ctx, tx, job, deliveryID, hadUncertain, effectiveUncertain)
+		return res, err
 	}
 	if err := postgres.Commit(ctx, tx); err != nil {
 		return claimResult{}, preSendError(ctx, err)
@@ -586,131 +625,102 @@ func (w *Worker) finishAttempt(ctx context.Context, job *river.Job[mailenqueue.A
 	if sendErr == nil && (res.ProviderName == "" || res.ProviderMessageID == "") {
 		sendErr = &SendError{Kind: OutcomeInvalidReply, Code: jobs.ErrMailInvalidReply}
 	}
-
 	if sendErr == nil {
-		tag, err := tx.Exec(persistCtx, `UPDATE app.mail_deliveries
-			SET status = 'accepted',
-				active_attempt_id = NULL,
-				provider_name = $2,
-				provider_message_id = $3,
-				provider_replayed = $4,
-				last_error_code = NULL,
-				accepted_at = clock_timestamp(),
-				finalized_at = clock_timestamp()
-			WHERE delivery_id = $1 AND active_attempt_id = $5`,
-			deliveryID, res.ProviderName, res.ProviderMessageID, res.Replayed, attemptID)
-		if err != nil || tag.RowsAffected() != 1 {
-			return jobs.ErrMailUnconfirmed
-		}
-		done, err := river.JobCompleteTx[*riverpgxv5.Driver](persistCtx, tx, job)
-		if err != nil || done.State != rivertype.JobStateCompleted {
-			return jobs.ErrMailUnconfirmed
-		}
-		if err := postgres.Commit(persistCtx, tx); err != nil {
-			if errors.Is(err, postgres.ErrCommitUnknown) && w.confirmAccepted(ctx, job.ID, deliveryID) {
-				return nil
-			}
-			return jobs.ErrMailUnconfirmed
-		}
-		return nil
+		return w.finishAcceptedAttempt(ctx, persistCtx, tx, job, deliveryID, attemptID, res)
 	}
+	return w.finishFailedAttempt(persistCtx, tx, deliveryID, attemptID, hadUncertain, sendErr)
+}
 
+func (w *Worker) finishAcceptedAttempt(ctx, persistCtx context.Context, tx pgx.Tx, job *river.Job[mailenqueue.Args], deliveryID, attemptID uuid.UUID, res SendResult) error {
+	tag, err := tx.Exec(persistCtx, `UPDATE app.mail_deliveries
+		SET status = 'accepted',
+			active_attempt_id = NULL,
+			provider_name = $2,
+			provider_message_id = $3,
+			provider_replayed = $4,
+			last_error_code = NULL,
+			accepted_at = clock_timestamp(),
+			finalized_at = clock_timestamp()
+		WHERE delivery_id = $1 AND active_attempt_id = $5`,
+		deliveryID, res.ProviderName, res.ProviderMessageID, res.Replayed, attemptID)
+	if err != nil || tag.RowsAffected() != 1 {
+		return jobs.ErrMailUnconfirmed
+	}
+	done, err := river.JobCompleteTx[*riverpgxv5.Driver](persistCtx, tx, job)
+	if err != nil || done.State != rivertype.JobStateCompleted {
+		return jobs.ErrMailUnconfirmed
+	}
+	if err := postgres.Commit(persistCtx, tx); err != nil {
+		if errors.Is(err, postgres.ErrCommitUnknown) && w.confirmAccepted(ctx, job.ID, deliveryID) {
+			return nil
+		}
+		return jobs.ErrMailUnconfirmed
+	}
+	return nil
+}
+
+func (w *Worker) finishFailedAttempt(persistCtx context.Context, tx pgx.Tx, deliveryID, attemptID uuid.UUID, hadUncertain bool, sendErr error) error {
 	kind, code := classifySendError(sendErr)
 	switch kind {
 	case OutcomeRejectedPermanent:
+		status := "failed_permanent"
+		finalCode := code
 		if hadUncertain {
-			_, err = tx.Exec(persistCtx, `UPDATE app.mail_deliveries
-				SET status = 'needs_reconciliation',
-					active_attempt_id = NULL,
-					last_error_code = $2,
-					finalized_at = clock_timestamp()
-				WHERE delivery_id = $1 AND active_attempt_id = $3`,
-				deliveryID, jobs.ErrMailReconciliationRequired.Error(), attemptID)
-			if err != nil {
-				return jobs.ErrMailUnconfirmed
-			}
-			if err := postgres.Commit(persistCtx, tx); err != nil {
-				return jobs.ErrMailUnconfirmed
-			}
-			return river.JobCancel(jobs.ErrMailReconciliationRequired)
+			status = "needs_reconciliation"
+			finalCode = jobs.ErrMailReconciliationRequired
 		}
-		_, err = tx.Exec(persistCtx, `UPDATE app.mail_deliveries
-			SET status = 'failed_permanent',
+		return commitDeliveryUpdate(persistCtx, tx, `UPDATE app.mail_deliveries
+			SET status = $2,
 				active_attempt_id = NULL,
-				last_error_code = $2,
+				last_error_code = $3,
 				finalized_at = clock_timestamp()
-			WHERE delivery_id = $1 AND active_attempt_id = $3`,
-			deliveryID, code.Error(), attemptID)
-		if err != nil {
-			return jobs.ErrMailUnconfirmed
-		}
-		if err := postgres.Commit(persistCtx, tx); err != nil {
-			return jobs.ErrMailUnconfirmed
-		}
-		return river.JobCancel(code)
+			WHERE delivery_id = $1 AND active_attempt_id = $4`,
+			river.JobCancel(finalCode), deliveryID, status, finalCode.Error(), attemptID)
 	case OutcomeConflict:
-		_, err = tx.Exec(persistCtx, `UPDATE app.mail_deliveries
+		return commitDeliveryUpdate(persistCtx, tx, `UPDATE app.mail_deliveries
 			SET status = 'needs_reconciliation',
 				active_attempt_id = NULL,
 				uncertain_since = COALESCE(uncertain_since, last_attempted_at, clock_timestamp()),
 				last_error_code = $2,
 				finalized_at = clock_timestamp()
 			WHERE delivery_id = $1 AND active_attempt_id = $3`,
-			deliveryID, code.Error(), attemptID)
-		if err != nil {
-			return jobs.ErrMailUnconfirmed
-		}
-		if err := postgres.Commit(persistCtx, tx); err != nil {
-			return jobs.ErrMailUnconfirmed
-		}
-		return river.JobCancel(code)
+			river.JobCancel(code), deliveryID, code.Error(), attemptID)
 	case OutcomeRetryableConfig, OutcomeRateLimited, OutcomeUnavailable:
-		_, err = tx.Exec(persistCtx, `UPDATE app.mail_deliveries
+		return commitDeliveryUpdate(persistCtx, tx, `UPDATE app.mail_deliveries
 			SET status = CASE WHEN uncertain_since IS NOT NULL THEN 'uncertain' ELSE 'retryable' END,
 				active_attempt_id = NULL,
 				last_error_code = $2
 			WHERE delivery_id = $1 AND active_attempt_id = $3`,
-			deliveryID, code.Error(), attemptID)
-		if err != nil {
-			return jobs.ErrMailUnconfirmed
-		}
-		if err := postgres.Commit(persistCtx, tx); err != nil {
-			return jobs.ErrMailUnconfirmed
-		}
-		return code
+			code, deliveryID, code.Error(), attemptID)
 	default:
 		if w.Transport.IdempotencyWindow() <= 0 {
-			_, err = tx.Exec(persistCtx, `UPDATE app.mail_deliveries
+			return commitDeliveryUpdate(persistCtx, tx, `UPDATE app.mail_deliveries
 				SET status = 'needs_reconciliation',
 					active_attempt_id = NULL,
 					uncertain_since = COALESCE(uncertain_since, last_attempted_at, clock_timestamp()),
 					last_error_code = $2,
 					finalized_at = clock_timestamp()
 				WHERE delivery_id = $1 AND active_attempt_id = $3`,
-				deliveryID, jobs.ErrMailReconciliationRequired.Error(), attemptID)
-			if err != nil {
-				return jobs.ErrMailUnconfirmed
-			}
-			if err := postgres.Commit(persistCtx, tx); err != nil {
-				return jobs.ErrMailUnconfirmed
-			}
-			return river.JobCancel(jobs.ErrMailReconciliationRequired)
+				river.JobCancel(jobs.ErrMailReconciliationRequired), deliveryID, jobs.ErrMailReconciliationRequired.Error(), attemptID)
 		}
-		_, err = tx.Exec(persistCtx, `UPDATE app.mail_deliveries
+		return commitDeliveryUpdate(persistCtx, tx, `UPDATE app.mail_deliveries
 			SET status = 'uncertain',
 				active_attempt_id = NULL,
 				uncertain_since = COALESCE(uncertain_since, last_attempted_at, clock_timestamp()),
 				last_error_code = $2
 			WHERE delivery_id = $1 AND active_attempt_id = $3`,
-			deliveryID, code.Error(), attemptID)
-		if err != nil {
-			return jobs.ErrMailUnconfirmed
-		}
-		if err := postgres.Commit(persistCtx, tx); err != nil {
-			return jobs.ErrMailUnconfirmed
-		}
-		return code
+			code, deliveryID, code.Error(), attemptID)
 	}
+}
+
+func commitDeliveryUpdate(persistCtx context.Context, tx pgx.Tx, query string, resultErr error, args ...any) error {
+	if _, err := tx.Exec(persistCtx, query, args...); err != nil {
+		return jobs.ErrMailUnconfirmed
+	}
+	if err := postgres.Commit(persistCtx, tx); err != nil {
+		return jobs.ErrMailUnconfirmed
+	}
+	return resultErr
 }
 
 func (w *Worker) confirmAccepted(ctx context.Context, jobID int64, deliveryID uuid.UUID) bool {

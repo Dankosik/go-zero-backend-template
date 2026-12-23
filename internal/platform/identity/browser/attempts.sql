@@ -1,3 +1,5 @@
+-- Schema-agnostic template: products qualify or target via search_path.
+-- squawk-ignore require-table-schema
 CREATE TABLE identity_attempts (
     state_hash bytea PRIMARY KEY,
     binding_hash bytea NOT NULL UNIQUE,

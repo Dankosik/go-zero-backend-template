@@ -415,65 +415,74 @@ func (s *Server) observe(next http.HandlerFunc) http.HandlerFunc {
 		rw := &response{ResponseWriter: w, noStore: s.noStore, unreadBody: r.ProtoMajor == 1 && r.ContentLength != 0}
 		defer func(ctx context.Context) {
 			panicked := recover() != nil
-			abort := panicked && rw.status != 0
-			interrupted := ctx.Err()
-			if rw.status == 0 {
-				if panicked || interrupted != nil {
-					clear(w.Header())
-					Problem(rw, http.StatusInternalServerError)
-				} else {
-					rw.WriteHeader(http.StatusOK)
-				}
-			}
-			elapsed := time.Since(start)
-			logger := logx.WithContext(ctx).WithDuration(elapsed)
-			if interrupted != nil && rw.status != http.StatusRequestTimeout {
-				logger = logger.WithFields(logx.Field("context", interrupted.Error()))
-			}
-			spanAttrs := []attribute.KeyValue{
-				attribute.Int("http.response.status_code", rw.status),
-			}
-			if rw.code != "" {
-				logger = logger.WithFields(logx.Field("code", rw.code))
-				spanAttrs = append(spanAttrs, attribute.String("error.type", rw.code))
-			}
-			if rw.accessReason != "" {
-				logger = logger.WithFields(logx.Field("caller_kind", rw.accessKind), logx.Field("access_reason", rw.accessReason))
-				spanAttrs = append(spanAttrs,
-					attribute.String("access.caller_kind", rw.accessKind),
-					attribute.String("access.reason", rw.accessReason),
-				)
-			}
-			if rw.opRef != "" {
-				if local.OperationRef(ctx) == "" {
-					logger = logger.WithFields(logx.Field("op_ref", rw.opRef))
-				}
-				spanAttrs = append(spanAttrs, attribute.String("operation.ref", rw.opRef))
-			}
-			if rw.opOutcome != "" {
-				logger = logger.WithFields(logx.Field("op_outcome", rw.opOutcome))
-				spanAttrs = append(spanAttrs, attribute.String("operation.outcome", rw.opOutcome))
-			}
-			if rw.degraded != "" {
-				logger = logger.WithFields(logx.Field("degraded", rw.degraded))
-				spanAttrs = append(spanAttrs, attribute.String("http.response.degraded", rw.degraded))
-			}
-			span := trace.SpanFromContext(ctx)
-			span.SetAttributes(spanAttrs...)
-			if rw.status >= http.StatusInternalServerError {
-				desc := rw.code
-				if desc == "" {
-					desc = http.StatusText(rw.status)
-				}
-				span.SetStatus(otelcodes.Error, desc)
-			}
-			info, _ := ctx.Value(routeInfoKey{}).(routeInfo)
-			recordHTTPMetrics(ctx, info, rw, elapsed)
-			logger.Infow("http request", logx.Field("status", rw.status), logx.Field("panic", panicked), logx.Field("write_failed", rw.writeFailed))
-			if abort {
+			if finishObservation(ctx, w, rw, start, panicked) {
 				panic(http.ErrAbortHandler)
 			}
 		}(r.Context())
 		next(rw, r)
 	}
+}
+
+func finishObservation(ctx context.Context, w http.ResponseWriter, rw *response, start time.Time, panicked bool) bool {
+	abort := panicked && rw.status != 0
+	interrupted := ctx.Err()
+	if rw.status == 0 {
+		if panicked || interrupted != nil {
+			clear(w.Header())
+			Problem(rw, http.StatusInternalServerError)
+		} else {
+			rw.WriteHeader(http.StatusOK)
+		}
+	}
+	elapsed := time.Since(start)
+	logger, spanAttrs := buildObservationFields(ctx, rw, interrupted, elapsed)
+	span := trace.SpanFromContext(ctx)
+	span.SetAttributes(spanAttrs...)
+	if rw.status >= http.StatusInternalServerError {
+		desc := rw.code
+		if desc == "" {
+			desc = http.StatusText(rw.status)
+		}
+		span.SetStatus(otelcodes.Error, desc)
+	}
+	info, _ := ctx.Value(routeInfoKey{}).(routeInfo)
+	recordHTTPMetrics(ctx, info, rw, elapsed)
+	logger.Infow("http request", logx.Field("status", rw.status), logx.Field("panic", panicked), logx.Field("write_failed", rw.writeFailed))
+	return abort
+}
+
+func buildObservationFields(ctx context.Context, rw *response, interrupted error, elapsed time.Duration) (logx.Logger, []attribute.KeyValue) {
+	logger := logx.WithContext(ctx).WithDuration(elapsed)
+	if interrupted != nil && rw.status != http.StatusRequestTimeout {
+		logger = logger.WithFields(logx.Field("context", interrupted.Error()))
+	}
+	spanAttrs := []attribute.KeyValue{
+		attribute.Int("http.response.status_code", rw.status),
+	}
+	if rw.code != "" {
+		logger = logger.WithFields(logx.Field("code", rw.code))
+		spanAttrs = append(spanAttrs, attribute.String("error.type", rw.code))
+	}
+	if rw.accessReason != "" {
+		logger = logger.WithFields(logx.Field("caller_kind", rw.accessKind), logx.Field("access_reason", rw.accessReason))
+		spanAttrs = append(spanAttrs,
+			attribute.String("access.caller_kind", rw.accessKind),
+			attribute.String("access.reason", rw.accessReason),
+		)
+	}
+	if rw.opRef != "" {
+		if local.OperationRef(ctx) == "" {
+			logger = logger.WithFields(logx.Field("op_ref", rw.opRef))
+		}
+		spanAttrs = append(spanAttrs, attribute.String("operation.ref", rw.opRef))
+	}
+	if rw.opOutcome != "" {
+		logger = logger.WithFields(logx.Field("op_outcome", rw.opOutcome))
+		spanAttrs = append(spanAttrs, attribute.String("operation.outcome", rw.opOutcome))
+	}
+	if rw.degraded != "" {
+		logger = logger.WithFields(logx.Field("degraded", rw.degraded))
+		spanAttrs = append(spanAttrs, attribute.String("http.response.degraded", rw.degraded))
+	}
+	return logger, spanAttrs
 }

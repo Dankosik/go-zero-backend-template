@@ -1,4 +1,9 @@
 version: "2"
+run:
+  modules-download-mode: readonly
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
 linters:
   default: none
   enable:
@@ -22,19 +27,21 @@ linters:
     - forbidigo
     - gocheckcompilerdirectives
     - gochecknoinits
+    - gocognit
     - gocritic
     - gomoddirectives
     - goprintffuncname
     - gosec
     - govet
+    - iface
     - ineffassign
     - intrange
     - iotamixing
-    - loggercheck
     - makezero
     - mirror
     - modernize
     - musttag
+    - nakedret
     - nilerr
     - nilnesserr
     - nilnil
@@ -48,10 +55,10 @@ linters:
     - recvcheck
     - revive
     - rowserrcheck
-    - sloglint
     - spancheck
     - sqlclosecheck
     - staticcheck
+    - testableexamples
     - thelper
     - tparallel
     - unconvert
@@ -70,6 +77,32 @@ linters:
               desc: "use io and os packages instead"
             - pkg: math/rand$
               desc: "use math/rand/v2 or crypto/rand"
+            - pkg: github.com/golang-jwt/jwt/v4
+              desc: "use github.com/golang-jwt/jwt/v5"
+            - pkg: github.com/gogo/protobuf
+              desc: "use google.golang.org/protobuf"
+            - pkg: github.com/golang/protobuf
+              desc: "use google.golang.org/protobuf"
+            - pkg: github.com/json-iterator/go
+              desc: "use encoding/json or encoding/json/v2"
+            - pkg: go.uber.org/zap
+              desc: "use structured logx"
+            - pkg: go.uber.org/multierr
+              desc: "use errors.Join"
+            - pkg: go.uber.org/atomic
+              desc: "use sync/atomic"
+            - pkg: github.com/pkg/errors
+              desc: "use standard library errors and fmt.Errorf"
+            - pkg: net/http/pprof
+              desc: "do not register pprof on http.DefaultServeMux via init"
+            - pkg: crypto/md5
+              desc: "use modern cryptographic primitives"
+            - pkg: crypto/sha1
+              desc: "use modern cryptographic primitives"
+            - pkg: crypto/des
+              desc: "use modern cryptographic primitives"
+            - pkg: crypto/rc4
+              desc: "use modern cryptographic primitives"
     errcheck:
       check-type-assertions: true
     exhaustive:
@@ -77,31 +110,46 @@ linters:
     forbidigo:
       analyze-types: true
       forbid:
-        - pattern: '^http\.(DefaultClient|DefaultTransport|Get|Post|PostForm|Head)$'
+        - pattern: '^http\.(DefaultClient|DefaultTransport|DefaultServeMux|Get|Post|PostForm|Head|Handle|HandleFunc|ListenAndServe|ListenAndServeTLS)$'
           pkg: '^net/http$'
-          msg: "use an explicit *http.Client with bounded timeouts and verified TLS"
+          msg: "use an explicit *http.Client or *http.Server with bounded timeouts, explicit mux, and verified TLS"
         - pattern: '^log\.(Print|Printf|Println|Fatal|Fatalf|Fatalln|Panic|Panicf|Panicln|Output|SetOutput|SetFlags|SetPrefix)$'
           pkg: '^log$'
           msg: "use structured logx instead of standard log"
+        - pattern: '^slog\.(Debug|Info|Warn|Error|Log)(Context|Attrs)?$'
+          pkg: '^log/slog$'
+          msg: "use structured logx instead of log/slog"
         - pattern: '^fmt\.Print(f|ln)?$'
           pkg: '^fmt$'
           msg: "use structured logx instead of stdout fmt.Print*"
-        - pattern: '^logx\.(Debug|Info|Error|Slow|Stat)f$'
+        - pattern: '^print(ln)?$'
+          msg: "use structured logx instead of built-in print/println"
+        - pattern: '^(logx\.)?(Debug|Info|Error|Slow|Stat)f$'
           pkg: '^github\.com/zeromicro/go-zero/core/logx$'
           msg: "use structured logx messages with logx.Field instead of format strings"
+    gocognit:
+      min-complexity: 40
     gocritic:
       enabled-tags:
         - diagnostic
         - performance
       enabled-checks:
+        - boolExprSimplify
         - emptyStringTest
+        - exposedSyncMutex
         - httpNoBody
         - octalLiteral
+        - redundantSprint
+        - timeExprSimplify
       disabled-checks:
         - equalFold # Unicode case-folding maps non-ASCII runes (e.g. U+017F 'ſ', U+212A 'K') to ASCII
         - hugeParam
         - rangeValCopy
         - commentedOutCode
+    gomoddirectives:
+      replace-local: false
+      retract-allow-no-explanation: false
+      toolchain-forbidden: true
     gosec:
       excludes:
         - G104
@@ -120,9 +168,12 @@ linters:
         - "*.GoString"
     revive:
       rules:
+        - name: call-to-gc
+        - name: constant-logical-expr
         - name: context-as-argument
           arguments:
             - allowTypesBefore: "*testing.T,*testing.B,testing.TB"
+        - name: context-keys-type
         - name: datarace
         - name: defer
           arguments:
@@ -134,24 +185,28 @@ linters:
         - name: duplicated-imports
         - name: early-return
         - name: empty-block
+        - name: epoch-naming
         - name: error-naming
         - name: error-return
+        - name: get-return
+        - name: identical-branches
         - name: increment-decrement
         - name: modifies-value-receiver
         - name: superfluous-else
+        - name: time-date
         - name: time-equal
         - name: time-naming
+        - name: unconditional-recursion
+        - name: unnecessary-stmt
+        - name: unreachable-code
         - name: unused-receiver
+        - name: use-errors-new
         - name: useless-break
+        - name: waitgroup-by-value
     rowserrcheck:
       packages:
         - github.com/jackc/pgx/v5
         - github.com/jackc/pgx/v5/pgxpool
-    sloglint:
-      context: scope
-      static-msg: true
-      no-raw-keys: true
-      key-naming-case: snake
     spancheck:
       checks:
         - end
@@ -182,16 +237,17 @@ linters:
         text: limit\.Return
       - linters:
           - gosec
+        path: (_test\.go$|^tests/|/integration/)
+      - linters:
           - contextcheck
           - containedctx
           - errchkjson
           - nilnil
-        path: (_test\.go$|^tests/|/integration/)
-      - linters:
           - noctx
           - unqueryvet
           - musttag
           - unparam
+          - gocognit
         path: (_test\.go$|^tests/)
       - linters:
           - forbidigo
