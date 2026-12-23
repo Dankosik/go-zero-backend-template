@@ -268,7 +268,7 @@ func TestGoctlBindingIsolatesMetadataAndIdentity(t *testing.T) {
 		s := httptest.NewServer(serve)
 		defer s.Close()
 
-		send := func(target, tenant, body string) (*http.Response, []byte) {
+		send := func(target, tenant, body string) (int, []byte) {
 			t.Helper()
 			req, err := http.NewRequestWithContext(t.Context(), http.MethodPatch, s.URL+target, strings.NewReader(body))
 			if err != nil {
@@ -287,21 +287,21 @@ func TestGoctlBindingIsolatesMetadataAndIdentity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			return res, raw
+			return res.StatusCode, raw
 		}
 
-		res, raw := send("/v1/reservations/res-1?id=spoof&room=R9&caller=admin", "tenant-a", `{"room":"R1","source":"portal"}`)
+		status, raw := send("/v1/reservations/res-1?id=spoof&room=R9&caller=admin", "tenant-a", `{"room":"R1","source":"portal"}`)
 		var got map[string]string
-		if res.StatusCode != http.StatusOK || json.Unmarshal(raw, &got) != nil ||
+		if status != http.StatusOK || json.Unmarshal(raw, &got) != nil ||
 			got["id"] != "res-1" || got["tenant"] != "tenant-a" || got["room"] != "R1" ||
 			got["source"] != "portal" || got["caller"] != "" || calls.Load() != 1 {
-			t.Fatalf("valid mixed goctl bind = %d %s (calls=%d)", res.StatusCode, raw, calls.Load())
+			t.Fatalf("valid mixed goctl bind = %d %s (calls=%d)", status, raw, calls.Load())
 		}
 
-		res, raw = send("/v1/reservations/res-2", "tenant-a", `{"room":"R2"}`)
-		if res.StatusCode != http.StatusOK || json.Unmarshal(raw, &got) != nil ||
+		status, raw = send("/v1/reservations/res-2", "tenant-a", `{"room":"R2"}`)
+		if status != http.StatusOK || json.Unmarshal(raw, &got) != nil ||
 			got["id"] != "res-2" || got["room"] != "R2" || got["source"] != "" || calls.Load() != 2 {
-			t.Fatalf("optional field omitted = %d %s (calls=%d)", res.StatusCode, raw, calls.Load())
+			t.Fatalf("optional field omitted = %d %s (calls=%d)", status, raw, calls.Load())
 		}
 
 		before := calls.Load()
@@ -315,9 +315,9 @@ func TestGoctlBindingIsolatesMetadataAndIdentity(t *testing.T) {
 			`{"room":"R1","embeddedPath":{"ID":"other"}}`,
 			`{"room":"R1","embeddedBody":{"room":"R2"}}`,
 		} {
-			res, raw = send("/v1/reservations/res-1", "tenant-a", spoof)
-			if res.StatusCode != http.StatusBadRequest || calls.Load() != before {
-				t.Fatalf("spoof %s got HTTP %d %s (calls=%d)", spoof, res.StatusCode, raw, calls.Load())
+			status, raw = send("/v1/reservations/res-1", "tenant-a", spoof)
+			if status != http.StatusBadRequest || calls.Load() != before {
+				t.Fatalf("spoof %s got HTTP %d %s (calls=%d)", spoof, status, raw, calls.Load())
 			}
 		}
 	})
