@@ -7,10 +7,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -139,9 +142,11 @@ func TestTrustRejectsIncompleteSettings(t *testing.T) {
 	} {
 		cfg := s.cfg
 		cfg.Issuer = issuer
-		if trust, err := identity.NewTrust(cfg); err == nil {
-			trust.Close()
-			t.Errorf("accepted issuer %q", issuer)
+		if trust, err := identity.NewTrust(cfg); err == nil || !errors.Is(err, identity.ErrConfig) || errors.Is(err, identity.ErrUnavailable) {
+			if trust != nil {
+				trust.Close()
+			}
+			t.Errorf("issuer %q: got (%v, %v), want nil and ErrConfig", issuer, trust, err)
 		}
 	}
 	for _, change := range []func(*identity.Config){
@@ -154,14 +159,16 @@ func TestTrustRejectsIncompleteSettings(t *testing.T) {
 	} {
 		cfg := s.cfg
 		change(&cfg)
-		if trust, err := identity.NewTrust(cfg); err == nil {
-			trust.Close()
-			t.Errorf("accepted incomplete trust settings")
+		if trust, err := identity.NewTrust(cfg); err == nil || !errors.Is(err, identity.ErrConfig) || errors.Is(err, identity.ErrUnavailable) {
+			if trust != nil {
+				trust.Close()
+			}
+			t.Errorf("incomplete trust settings: got (%v, %v), want nil and ErrConfig", trust, err)
 		}
 	}
 	for _, p := range []identity.Profile{{Audience: "api"}, {ClientID: "web"}, {ClientID: " ", Audience: "api"}} {
-		if p.Validate() == nil {
-			t.Error("accepted incomplete profile")
+		if err := p.Validate(); !errors.Is(err, identity.ErrConfig) {
+			t.Errorf("incomplete profile %+v = %v, want ErrConfig", p, err)
 		}
 	}
 	if s.requests.Load() != 0 {
@@ -538,4 +545,112 @@ func TestTrustRequiresTLS13(t *testing.T) {
 	if hits.Load() != 0 {
 		t.Fatalf("TLS 1.2 server received %d requests", hits.Load())
 	}
+}
+
+func TestOpenTrustDistinguishesConfigFromProviderOutage(t *testing.T) {
+	s := newKeySource(t)
+	dir := t.TempDir()
+	const canary = "identityTrustCanaryPath881"
+	caFile := filepath.Join(dir, "issuer.crt")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.cert.Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badPEM := filepath.Join(dir, "bad_"+canary+".crt")
+	if err := os.WriteFile(badPEM, []byte("not pem "+canary), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unrelatedKey := newSigningKey(t, "unrelated")
+	unrelatedCA := &x509.Certificate{SerialNumber: big.NewInt(99), IsCA: true, BasicConstraintsValid: true}
+	unrelatedDER, err := x509.CreateCertificate(rand.Reader, unrelatedCA, unrelatedCA, &unrelatedKey.private.PublicKey, unrelatedKey.private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongCAFile := filepath.Join(dir, "wrong.crt")
+	if err := os.WriteFile(wrongCAFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: unrelatedDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	valid := identity.TrustSource{Issuer: s.cfg.Issuer, CAFile: caFile}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid TrustSource failed Validate: %v", err)
+	}
+
+	for name, src := range map[string]identity.TrustSource{
+		"empty_issuer":   {Issuer: "", CAFile: caFile},
+		"http_issuer":    {Issuer: "http://127.0.0.1:9443/realms/test", CAFile: caFile},
+		"empty_ca":       {Issuer: s.cfg.Issuer, CAFile: ""},
+		"system_ca":      {Issuer: s.cfg.Issuer, CAFile: "system"},
+		"missing_ca":     {Issuer: s.cfg.Issuer, CAFile: filepath.Join(dir, "missing_"+canary)},
+		"directory_ca":   {Issuer: s.cfg.Issuer, CAFile: dir},
+		"invalid_ca_pem": {Issuer: s.cfg.Issuer, CAFile: badPEM},
+	} {
+		t.Run("config_"+name, func(t *testing.T) {
+			trust, err := identity.OpenTrust(src)
+			if trust != nil || !errors.Is(err, identity.ErrConfig) || errors.Is(err, identity.ErrUnavailable) {
+				if trust != nil {
+					trust.Close()
+				}
+				t.Fatalf("OpenTrust(%s) = (%v, %v), want nil and ErrConfig", name, trust, err)
+			}
+			if strings.Contains(err.Error(), canary) || strings.Contains(err.Error(), dir) {
+				t.Fatalf("OpenTrust(%s) disclosed path or content: %q", name, err.Error())
+			}
+		})
+	}
+	if s.requests.Load() != 0 {
+		t.Fatal("invalid OpenTrust contacted provider")
+	}
+
+	t.Run("wrong_ca_fails_readiness_as_unavailable", func(t *testing.T) {
+		trust, err := identity.OpenTrust(identity.TrustSource{Issuer: s.cfg.Issuer, CAFile: wrongCAFile})
+		if err != nil {
+			t.Fatalf("OpenTrust with valid PEM failed: %v", err)
+		}
+		defer trust.Close()
+		if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) || errors.Is(err, identity.ErrConfig) {
+			t.Fatalf("Ready with wrong CA = %v, want ErrUnavailable", err)
+		}
+		if s.requests.Load() != 0 {
+			t.Fatalf("untrusted provider received %d HTTP requests", s.requests.Load())
+		}
+	})
+
+	t.Run("provider_outage_is_unavailable_not_config", func(t *testing.T) {
+		trust, err := identity.OpenTrust(valid)
+		if err != nil {
+			t.Fatalf("OpenTrust during outage failed: %v", err)
+		}
+		defer trust.Close()
+		if s.requests.Load() != 0 {
+			t.Fatal("OpenTrust contacted provider before Ready")
+		}
+		if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) || errors.Is(err, identity.ErrConfig) {
+			t.Fatalf("Ready during 503 outage = %v, want ErrUnavailable", err)
+		}
+		if s.requests.Load() != 1 {
+			t.Fatalf("expected 1 JWKS attempt, got %d", s.requests.Load())
+		}
+	})
+
+	t.Run("healthy_provider_verifies_access_token", func(t *testing.T) {
+		key := newSigningKey(t, "k1")
+		s.publish(key.public)
+		trust, err := identity.OpenTrust(valid)
+		if err != nil {
+			t.Fatalf("OpenTrust failed: %v", err)
+		}
+		defer trust.Close()
+		if err := trust.Ready(t.Context()); err != nil {
+			t.Fatalf("Ready failed: %v", err)
+		}
+		tok := key.sign(t, "at+jwt", s.claims("at+jwt"))
+		access, err := trust.Access(t.Context(), tok, identity.Profile{ClientID: "web", Audience: "api"})
+		if err != nil || access.Subject != "user" || !access.HasScope("read") {
+			t.Fatalf("Access = (%+v, %v)", access, err)
+		}
+		trust.Close()
+		if err := trust.Ready(t.Context()); !errors.Is(err, identity.ErrUnavailable) {
+			t.Fatalf("closed trust Ready = %v, want ErrUnavailable", err)
+		}
+	})
 }

@@ -1,7 +1,7 @@
 package identity
 
 import (
-	"errors"
+	"fmt"
 	"strings"
 	"time"
 	"unicode"
@@ -14,7 +14,7 @@ type Profile struct {
 
 func (p Profile) Validate() error {
 	if !validName(p.ClientID) || !validName(p.Audience) {
-		return errors.New("identity client and audience are required")
+		return fmt.Errorf("%w: identity client and audience are required", ErrConfig)
 	}
 	return nil
 }
@@ -26,7 +26,7 @@ type DelegatedProfile struct {
 
 func (p DelegatedProfile) Validate() error {
 	if !validName(p.DelegatorClientID) || !validName(p.Audience) {
-		return errors.New("delegated identity client and audience are required")
+		return fmt.Errorf("%w: delegated identity client and audience are required", ErrConfig)
 	}
 	return nil
 }

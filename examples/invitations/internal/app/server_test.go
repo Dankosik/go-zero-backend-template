@@ -9,12 +9,24 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/examples/invitations/internal/app"
+	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/telemetry"
 )
 
+func validConfig() app.Config {
+	c := app.Config{ListenOn: "127.0.0.1:8443", MaxBytes: 4096, MaxConcurrent: 8, TimeoutMillis: 2000, ShutdownWaitMillis: 5000}
+	c.Identity.TrustSource = identity.TrustSource{
+		Issuer: "https://127.0.0.1:9443/realms/test",
+		CAFile: "/config/issuer.crt",
+	}
+	c.Identity.Profile = identity.Profile{ClientID: "team-web", Audience: "team-api"}
+	return c
+}
+
 func TestServerRequiresEnoughTimeToWrite(t *testing.T) {
-	c := app.Config{ListenOn: "127.0.0.1:8443", MaxBytes: 4096, MaxConcurrent: 8, TimeoutMillis: 600, ShutdownWaitMillis: 5000}
+	c := validConfig()
+	c.TimeoutMillis = 600
 	if c.Validate() == nil {
 		t.Fatal("configuration cannot leave time for a write")
 	}
@@ -26,12 +38,29 @@ func TestServerRequiresEnoughTimeToWrite(t *testing.T) {
 	if c.Validate() == nil {
 		t.Fatal("drain cannot cover HTTPS setup and cleanup")
 	}
+	for name, mutate := range map[string]func(*app.Config){
+		"empty_client_id": func(c *app.Config) { c.Identity.ClientID = "" },
+		"empty_audience":  func(c *app.Config) { c.Identity.Audience = "" },
+		"empty_issuer":    func(c *app.Config) { c.Identity.Issuer = "" },
+		"http_issuer":     func(c *app.Config) { c.Identity.Issuer = "http://127.0.0.1:9443/realms/test" },
+		"empty_ca":        func(c *app.Config) { c.Identity.CAFile = "" },
+		"system_ca":       func(c *app.Config) { c.Identity.CAFile = "system" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := validConfig()
+			mutate(&cfg)
+			if err := cfg.Validate(); !errors.Is(err, identity.ErrConfig) {
+				t.Fatalf("Validate(%s) = %v, want identity.ErrConfig", name, err)
+			}
+		})
+	}
 }
 
 func TestRunValidatesBeforeOpeningPostgres(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	c := app.Config{ListenOn: "127.0.0.1:8443", MaxBytes: 4096, MaxConcurrent: 8, TimeoutMillis: 600, ShutdownWaitMillis: 5000}
+	c := validConfig()
+	c.TimeoutMillis = 600
 	if err := app.Run(ctx, c, nil); !errors.Is(err, app.ErrConfig) {
 		t.Fatalf("600 ms leaves no time for a write, got %v", err)
 	}
@@ -43,6 +72,11 @@ func TestRunValidatesBeforeOpeningPostgres(t *testing.T) {
 		if err := app.Run(ctx, c, delivery); !errors.Is(err, app.ErrConfig) {
 			t.Fatal("incomplete delivery must stop startup before opening PostgreSQL")
 		}
+	}
+	badID := c
+	badID.Identity.Issuer = "http://127.0.0.1:9443/realms/test"
+	if err := app.Run(ctx, badID, nil); !errors.Is(err, app.ErrConfig) || !errors.Is(err, identity.ErrConfig) {
+		t.Fatalf("invalid identity config was not rejected before opening PostgreSQL: %v", err)
 	}
 	if err := app.Run(ctx, c, nil); !errors.Is(err, postgres.ErrConfig) {
 		t.Fatalf("expected PostgreSQL configuration check after validating server settings, got %v", err)
