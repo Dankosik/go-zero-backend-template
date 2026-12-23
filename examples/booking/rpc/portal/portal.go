@@ -3,6 +3,7 @@ package portal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"example.com/backend/examples/booking/internal/svc"
 	"example.com/backend/examples/booking/internal/types"
 	"example.com/backend/examples/booking/rpc/gen/bookingv1"
 	"example.com/backend/internal/platform/delegation"
@@ -37,6 +39,10 @@ type Config struct {
 func Mount(ctx context.Context, cfg Config, trust *identity.Trust, exchanger *delegation.Exchanger, client bookingv1.BookingServiceClient) (*web.Server, error) {
 	if exchanger == nil || client == nil || cfg.TargetName == "" || !exchanger.HasTarget(cfg.TargetName) {
 		return nil, errors.New("booking portal requires an exchanger with the target name and an RPC client")
+	}
+	const reserved = svc.WriteReserve + local.CallerReserve
+	if cfg.Server.TimeoutMillis <= reserved.Milliseconds() {
+		return nil, fmt.Errorf("booking portal TimeoutMillis must exceed %d for reservation writes", reserved.Milliseconds())
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now

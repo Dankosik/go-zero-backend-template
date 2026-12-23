@@ -22,12 +22,12 @@ const (
 	readTimeout          = 450 * time.Millisecond
 	writeTimeout         = 1350 * time.Millisecond
 	commitReserve        = 550 * time.Millisecond
+	WriteReserve         = commitReserve + correlation.CallerReserve
 )
 
 func ValidateWriteTimeout(timeoutMillis int64) error {
-	const reserved = commitReserve + correlation.CallerReserve
-	if timeoutMillis <= reserved.Milliseconds() {
-		return fmt.Errorf("TimeoutMillis must exceed %d for reservation writes", reserved.Milliseconds())
+	if timeoutMillis <= WriteReserve.Milliseconds() {
+		return fmt.Errorf("TimeoutMillis must exceed %d for reservation writes", WriteReserve.Milliseconds())
 	}
 	return nil
 }
