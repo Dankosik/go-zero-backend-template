@@ -10,8 +10,6 @@ import (
 	"os"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -68,18 +66,22 @@ func (r Runner) Main(defaultConfig string) {
 	if len(os.Args) > 1 {
 		args = os.Args[1:]
 	}
-	code := r.execute(ctx, args, os.Stderr, defaultConfig, r.Run)
+	code := r.execute(ctx, args, os.Stderr, defaultConfig)
 	stop()
 	if code != 0 {
 		os.Exit(code)
 	}
 }
 
-func (r Runner) Run(ctx context.Context, cfg Config) (err error) {
-	checkAccess, authorize, err := r.resolveProcess()
+func (r Runner) Run(ctx context.Context, cfg Config) error {
+	process, err := r.resolveProcess()
 	if err != nil {
 		return err
 	}
+	return process.runProcess(ctx, cfg)
+}
+
+func (r Runner) runProcess(ctx context.Context, cfg Config) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -125,41 +127,10 @@ func (r Runner) Run(ctx context.Context, cfg Config) (err error) {
 		}
 	}()
 
-	return r.runWithPool(ctx, pool, cfg.JetStream, checkAccess, authorize)
-}
-
-func (r Runner) RunWithPublisher(
-	ctx context.Context,
-	pool *pgxpool.Pool,
-	publish func(context.Context, string, *nats.Msg) (*jetstream.PubAck, error),
-) error {
-	checkAccess, authorize, err := r.resolveWorker()
-	if err != nil {
+	if err := r.checkStartupAccess(ctx, pool); err != nil {
 		return err
 	}
-	if pool == nil || publish == nil {
-		return jobs.ErrRegistry
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := checkStartupAccess(ctx, pool, checkAccess); err != nil {
-		return err
-	}
-	return normalizeRunError(r.runPrepared(ctx, pool, publish, authorize))
-}
-
-func (r Runner) runWithPool(
-	ctx context.Context,
-	pool *pgxpool.Pool,
-	jsCfg broker.Config,
-	checkAccess func(context.Context, *pgxpool.Pool) error,
-	authorize func(context.Context, *pgxpool.Pool, int64, outbox.PublishEventV1) error,
-) (err error) {
-	if err := checkStartupAccess(ctx, pool, checkAccess); err != nil {
-		return err
-	}
-	client, err := broker.Open(ctx, jsCfg)
+	client, err := broker.Open(ctx, cfg.JetStream)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -179,22 +150,42 @@ func (r Runner) runWithPool(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return normalizeRunError(r.runPrepared(ctx, pool, client.Publish, authorize))
+	return r.runJobs(ctx, pool, client.Publish)
 }
 
-func (r Runner) runPrepared(
+func (r Runner) RunWithPublisher(
 	ctx context.Context,
 	pool *pgxpool.Pool,
 	publish func(context.Context, string, *nats.Msg) (*jetstream.PubAck, error),
-	authorize func(context.Context, *pgxpool.Pool, int64, outbox.PublishEventV1) error,
+) error {
+	worker, err := r.resolveWorker()
+	if err != nil {
+		return err
+	}
+	if pool == nil || publish == nil {
+		return jobs.ErrRegistry
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := worker.checkStartupAccess(ctx, pool); err != nil {
+		return err
+	}
+	return worker.runJobs(ctx, pool, publish)
+}
+
+func (r Runner) runJobs(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	publish func(context.Context, string, *nats.Msg) (*jetstream.PubAck, error),
 ) error {
 	registry := r.Register(&Worker{
 		Authorize: func(workCtx context.Context, jobID int64, pub outbox.PublishEventV1) error {
-			return authorize(workCtx, pool, jobID, pub)
+			return r.Authorize(workCtx, pool, jobID, pub)
 		},
 		Publish: publish,
 	})
-	return jobs.Run(ctx, pool, registry)
+	return normalizeRunError(jobs.Run(ctx, pool, registry))
 }
 
 func (r Runner) execute(
@@ -202,14 +193,10 @@ func (r Runner) execute(
 	args []string,
 	stderr io.Writer,
 	defaultConfig string,
-	runFn func(context.Context, Config) error,
 ) int {
-	if stderr == nil {
-		stderr = os.Stderr
-	}
-	if _, _, err := r.resolveProcess(); err != nil || runFn == nil {
-		_, _ = fmt.Fprintln(stderr, r.commandLabel(), "failed", jobs.ErrRegistry.Error())
-		return 1
+	process, err := r.resolveProcess()
+	if err != nil {
+		return r.report(stderr, err)
 	}
 	flags := flag.NewFlagSet(r.ServiceName, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -223,19 +210,20 @@ func (r Runner) execute(
 		file = value
 		return nil
 	})
-	var err error
 	if flags.Parse(args) != nil || flags.NArg() != 0 || strings.TrimSpace(file) == "" {
-		err = jobs.ErrConfig
-	} else if ctxErr := ctx.Err(); ctxErr != nil {
-		err = ctxErr
-	} else {
-		var cfg Config
-		if local.LoadWithOptional(file, &cfg) != nil {
-			err = jobs.ErrConfig
-		} else {
-			err = runFn(ctx, cfg)
-		}
+		return r.report(stderr, jobs.ErrConfig)
 	}
+	if err := ctx.Err(); err != nil {
+		return r.report(stderr, err)
+	}
+	var cfg Config
+	if local.LoadWithOptional(file, &cfg) != nil {
+		return r.report(stderr, jobs.ErrConfig)
+	}
+	return r.report(stderr, process.runProcess(ctx, cfg))
+}
+
+func (r Runner) report(stderr io.Writer, err error) int {
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, r.commandLabel(), "failed", reason(err))
 		return 1
@@ -243,46 +231,29 @@ func (r Runner) execute(
 	return 0
 }
 
-func (r Runner) resolveProcess() (
-	func(context.Context, *pgxpool.Pool) error,
-	func(context.Context, *pgxpool.Pool, int64, outbox.PublishEventV1) error,
-	error,
-) {
+func (r Runner) resolveProcess() (Runner, error) {
 	if r.Owner == "" || strings.TrimSpace(r.Owner) != r.Owner || !telemetry.ValidServiceName(r.ServiceName) {
-		return nil, nil, jobs.ErrRegistry
+		return Runner{}, jobs.ErrRegistry
 	}
 	return r.resolveWorker()
 }
 
-func (r Runner) resolveWorker() (
-	func(context.Context, *pgxpool.Pool) error,
-	func(context.Context, *pgxpool.Pool, int64, outbox.PublishEventV1) error,
-	error,
-) {
+func (r Runner) resolveWorker() (Runner, error) {
 	if r.Register == nil {
-		return nil, nil, jobs.ErrRegistry
+		return Runner{}, jobs.ErrRegistry
 	}
-	hasRoutes := r.Routes != nil
-	hasCustom := r.CheckAccess != nil || r.Authorize != nil
-	if hasRoutes == hasCustom {
-		return nil, nil, jobs.ErrRegistry
-	}
-	if hasRoutes {
+	if r.Routes != nil {
 		routes := maps.Clone(r.Routes)
-		if len(routes) == 0 {
-			return nil, nil, jobs.ErrRegistry
+		if !routes.Valid() || r.CheckAccess != nil || r.Authorize != nil {
+			return Runner{}, jobs.ErrRegistry
 		}
-		for binding, destination := range routes {
-			if !binding.Valid() || !validDestination(destination) {
-				return nil, nil, jobs.ErrRegistry
-			}
-		}
-		return routes.CheckAccess, routes.Authorize, nil
+		r.Routes = nil
+		r.CheckAccess, r.Authorize = routes.CheckAccess, routes.Authorize
 	}
 	if r.CheckAccess == nil || r.Authorize == nil {
-		return nil, nil, jobs.ErrRegistry
+		return Runner{}, jobs.ErrRegistry
 	}
-	return r.CheckAccess, r.Authorize, nil
+	return r, nil
 }
 
 func (r Runner) commandLabel() string {
@@ -292,14 +263,13 @@ func (r Runner) commandLabel() string {
 	return strings.ReplaceAll(r.ServiceName, "-", " ")
 }
 
-func checkStartupAccess(
-	ctx context.Context,
-	pool *pgxpool.Pool,
-	checkAccess func(context.Context, *pgxpool.Pool) error,
-) error {
+func (r Runner) checkStartupAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	startup, cancel := context.WithTimeout(ctx, startupTimeout)
 	defer cancel()
-	if err := checkAccess(startup, pool); err != nil {
+	if err := r.CheckAccess(startup, pool); err != nil {
+		return classifyAccessError(ctx, startup, err)
+	}
+	if err := jobs.CheckWorkerAccess(startup, pool); err != nil {
 		return classifyAccessError(ctx, startup, err)
 	}
 	return ctx.Err()
@@ -310,10 +280,10 @@ func classifyAccessError(parent, startup context.Context, err error) error {
 		return parentErr
 	}
 	if errors.Is(err, jobs.ErrAccess) {
-		return jobs.ErrAccess
+		return err
 	}
 	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == pgerrcode.InsufficientPrivilege {
-		return jobs.ErrAccess
+		return fmt.Errorf("%w: %w", jobs.ErrAccess, err)
 	}
 	if errors.Is(err, outbox.ErrInvalid) {
 		return jobs.ErrRegistry
@@ -362,9 +332,4 @@ func reason(err error) string {
 	default:
 		return jobs.StartupReason(err)
 	}
-}
-
-func validDestination(name string) bool {
-	return name != "" && utf8.ValidString(name) && !strings.ContainsAny(name, ".*>/\\") &&
-		strings.IndexFunc(name, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
 }

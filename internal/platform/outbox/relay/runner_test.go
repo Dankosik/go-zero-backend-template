@@ -364,8 +364,8 @@ func TestRunnerValidationAndRoutesSnapshot(t *testing.T) {
 			Routes:      routes,
 			Register:    SingleQueue(1),
 		}
-		checkAccess, authorize, err := r.resolveProcess()
-		if err != nil || checkAccess == nil || authorize == nil {
+		worker, err := r.resolveProcess()
+		if err != nil || worker.CheckAccess == nil || worker.Authorize == nil {
 			t.Fatalf("resolveProcess valid routes = %v", err)
 		}
 		delete(routes, testBinding())
@@ -378,7 +378,7 @@ func TestRunnerValidationAndRoutesSnapshot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := authorize(t.Context(), pool, 1, tamperedPub); !errors.Is(err, outbox.ErrInvalid) {
+		if err := worker.Authorize(t.Context(), pool, 1, tamperedPub); !errors.Is(err, outbox.ErrInvalid) {
 			t.Fatalf("mutated caller route map accepted TAMPERED destination: %v", err)
 		}
 		origPub, err := outbox.New("ORDERS", msg)
@@ -387,7 +387,7 @@ func TestRunnerValidationAndRoutesSnapshot(t *testing.T) {
 		}
 		origCtx, origCancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 		defer origCancel()
-		if err := authorize(origCtx, pool, 1, origPub); err == nil || errors.Is(err, outbox.ErrInvalid) {
+		if err := worker.Authorize(origCtx, pool, 1, origPub); err == nil || errors.Is(err, outbox.ErrInvalid) {
 			t.Fatalf("cloned ORDERS route was lost after caller map mutation: %v", err)
 		}
 	})
@@ -452,12 +452,13 @@ func TestRunWithPublisherFailClosedAndErrorClassification(t *testing.T) {
 	t.Run("check_access_deadline_and_error_classification", func(t *testing.T) {
 		var sawDeadline bool
 		var remaining time.Duration
+		denied := &pgconn.PgError{Code: pgerrcode.InsufficientPrivilege}
 		r := Runner{
 			CheckAccess: func(ctx context.Context, _ *pgxpool.Pool) error {
 				d, ok := ctx.Deadline()
 				sawDeadline = ok
 				remaining = time.Until(d)
-				return &pgconn.PgError{Code: pgerrcode.InsufficientPrivilege}
+				return denied
 			},
 			Authorize: noopAuthorize,
 			Register: func(*Worker) *jobs.Registry {
@@ -465,8 +466,8 @@ func TestRunWithPublisherFailClosedAndErrorClassification(t *testing.T) {
 				return nil
 			},
 		}
-		if err := r.RunWithPublisher(t.Context(), pool, noopPublish); !errors.Is(err, jobs.ErrAccess) {
-			t.Fatalf("42501 error = %v, want jobs.ErrAccess", err)
+		if err := r.RunWithPublisher(t.Context(), pool, noopPublish); !errors.Is(err, jobs.ErrAccess) || !errors.Is(err, denied) {
+			t.Fatalf("42501 error = %v, want jobs.ErrAccess and original SQL error", err)
 		}
 		if !sawDeadline || remaining <= 0 || remaining > startupTimeout {
 			t.Fatalf("unexpected startup deadline: ok=%v remaining=%v", sawDeadline, remaining)
@@ -562,18 +563,7 @@ func TestRunWithPublisherFailClosedAndErrorClassification(t *testing.T) {
 		}
 	})
 
-	t.Run("nil_registry_rejected", func(t *testing.T) {
-		r := Runner{
-			CheckAccess: noopCheckAccess,
-			Authorize:   noopAuthorize,
-			Register:    func(*Worker) *jobs.Registry { return nil },
-		}
-		if err := r.RunWithPublisher(t.Context(), pool, noopPublish); !errors.Is(err, jobs.ErrRegistry) {
-			t.Fatalf("nil registry = %v, want jobs.ErrRegistry", err)
-		}
-	})
-
-	t.Run("river_startup_failure_wrapped_as_err_startup_over_drain", func(t *testing.T) {
+	t.Run("river_access_query_failure_wrapped_as_err_startup_over_drain", func(t *testing.T) {
 		r := Runner{
 			CheckAccess: noopCheckAccess,
 			Authorize:   noopAuthorize,
@@ -758,7 +748,7 @@ func TestRunConfigYAMLTelemetryOrderAndNoBrokerDialOnAccessFailure(t *testing.T)
 		}
 	})
 
-	t.Run("observe_pool_unregistered_while_pool_open_on_jetstream_config_error", func(t *testing.T) {
+	t.Run("observe_pool_unregistered_while_pool_open_on_river_access_query_failure", func(t *testing.T) {
 		isolateRelayTelemetry(t)
 		addr, caPath, passPath := writeTestPGFixture(t)
 		reader := sdkmetric.NewManualReader()
@@ -786,8 +776,8 @@ func TestRunConfigYAMLTelemetryOrderAndNoBrokerDialOnAccessFailure(t *testing.T)
 			Postgres:  validPGConfig("orders", addr, caPath, passPath),
 			JetStream: broker.Config{URL: "http://not-tls:4222"},
 		}
-		if err := r.Run(t.Context(), cfg); !errors.Is(err, broker.ErrConfig) {
-			t.Fatalf("bad jetstream config Run = %v, want jetstream.ErrConfig", err)
+		if err := r.Run(t.Context(), cfg); !errors.Is(err, errStartup) || errors.Is(err, jobs.ErrAccess) {
+			t.Fatalf("unreachable PostgreSQL Run = %v, want startup failure before JetStream", err)
 		}
 		for _, wantMetric := range []string{"db_pool_connections", "db_pool_acquire_canceled_total", "db_pool_empty_wait_seconds_total"} {
 			if !observedDuringCheck[wantMetric] {
@@ -795,7 +785,7 @@ func TestRunConfigYAMLTelemetryOrderAndNoBrokerDialOnAccessFailure(t *testing.T)
 			}
 		}
 		if poolRef == nil || !isClosedPool(poolRef) {
-			t.Fatal("pool was not closed after jetstream config error")
+			t.Fatal("pool was not closed after River access query failure")
 		}
 		if after := collectPoolMetricNames(t, reader); len(after) != 0 {
 			t.Fatalf("pool metrics still emitted after Run exit: %v", after)
@@ -842,10 +832,7 @@ func TestExecuteFlagsRedactionAndReasonPrecedence(t *testing.T) {
 
 	t.Run("invalid_spec_reports_registry_invalid", func(t *testing.T) {
 		var stderr bytes.Buffer
-		code := (Runner{}).execute(t.Context(), []string{"-f", validPath}, &stderr, validPath, func(context.Context, Config) error {
-			t.Fatal("runFn entered on invalid spec")
-			return nil
-		})
+		code := (Runner{}).execute(t.Context(), []string{"-f", validPath}, &stderr, validPath)
 		if code != 1 || stderr.String() != "relay failed job_registry_invalid\n" {
 			t.Fatalf("invalid spec got code=%d stderr=%q", code, stderr.String())
 		}
@@ -868,10 +855,7 @@ func TestExecuteFlagsRedactionAndReasonPrecedence(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				var stderr bytes.Buffer
-				code := validRunner().execute(t.Context(), tc.args, &stderr, tc.defaultCfg, func(context.Context, Config) error {
-					t.Fatal("runFn entered despite invalid flags/config")
-					return nil
-				})
+				code := validRunner().execute(t.Context(), tc.args, &stderr, tc.defaultCfg)
 				want := "orders worker failed worker_config_invalid\n"
 				if code != 1 || stderr.String() != want {
 					t.Fatalf("%s got code=%d stderr=%q, want %q", tc.name, code, stderr.String(), want)
@@ -889,10 +873,7 @@ func TestExecuteFlagsRedactionAndReasonPrecedence(t *testing.T) {
 		canceled, cancel := context.WithCancel(t.Context())
 		cancel()
 		var stderr bytes.Buffer
-		code := validRunner().execute(canceled, []string{"-f", validPath}, &stderr, validPath, func(context.Context, Config) error {
-			t.Fatal("runFn entered on pre-canceled context")
-			return nil
-		})
+		code := validRunner().execute(canceled, []string{"-f", "missing.yaml"}, &stderr, validPath)
 		if code != 1 || stderr.String() != "orders worker failed startup_canceled\n" {
 			t.Fatalf("pre-canceled execute got code=%d stderr=%q", code, stderr.String())
 		}
@@ -930,9 +911,7 @@ func TestExecuteFlagsRedactionAndReasonPrecedence(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				var stderr bytes.Buffer
-				code := validRunner().execute(t.Context(), []string{"-f", validPath}, &stderr, validPath, func(context.Context, Config) error {
-					return tc.runErr
-				})
+				code := validRunner().report(&stderr, tc.runErr)
 				if code != tc.wantCode || stderr.String() != tc.wantStderr {
 					t.Fatalf("%s got code=%d stderr=%q, want code=%d stderr=%q", tc.name, code, stderr.String(), tc.wantCode, tc.wantStderr)
 				}
