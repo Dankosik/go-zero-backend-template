@@ -16,7 +16,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
-	js "github.com/nats-io/nats.go/jetstream"
 
 	"example.com/backend/examples/messaging/audit/internal/consumer"
 	"example.com/backend/examples/messaging/internal/drafted"
@@ -132,12 +131,19 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 	check(t, err)
 	natsProxy := startCountingTCPProxy(t, parsedBrokerURL.Host)
 
-	publish := func(t *testing.T, seq uint64) uint64 {
+	type publication struct {
+		id              string
+		sequence        uint64
+		deliveredBefore uint64
+	}
+	publish := func(t *testing.T) publication {
 		t.Helper()
-		msg := delivery(t, seq).Message
+		before, err := obsCons.Info(ctx)
+		check(t, err)
+		msg := delivery(t, 0).Message
 		ack, err := pub.Publish(ctx, drafted.Destination, &nats.Msg{Subject: msg.Subject, Header: msg.Header, Data: msg.Data})
 		check(t, err)
-		return ack.Sequence
+		return publication{id: msg.Header["ce-id"][0], sequence: ack.Sequence, deliveredBefore: before.Delivered.Consumer}
 	}
 	pgSessions := func(t *testing.T) (int, int64) {
 		t.Helper()
@@ -162,16 +168,34 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 			}
 		}
 	}
-	awaitConsumer := func(t *testing.T, cond func(*js.ConsumerInfo) bool) *js.ConsumerInfo {
+	expectPending := func(t *testing.T, p publication) {
+		t.Helper()
+		info, err := obsCons.Info(ctx)
+		check(t, err)
+		if info.Delivered.Consumer != p.deliveredBefore || info.NumPending != 1 || info.NumAckPending != 0 || info.NumWaiting != 0 {
+			t.Fatalf("expected event %s to remain unpulled after %d deliveries, got %+v", p.id, p.deliveredBefore, info)
+		}
+		expectSQL(t, admin, `SELECT NOT EXISTS(SELECT FROM app.inbox WHERE event_id=$1)
+			AND NOT EXISTS(SELECT FROM app.audit_entry WHERE event_id=$1)`, p.id)
+	}
+	expectApplied := func(t *testing.T, p publication) {
+		t.Helper()
+		expectSQL(t, admin, `SELECT (SELECT count(*)=1 AND bool_and(logical_consumer=$2 AND stream_sequence=$3)
+			FROM app.inbox WHERE event_id=$1)
+			AND (SELECT count(*)=1 AND bool_and(logical_consumer=$2) FROM app.audit_entry WHERE event_id=$1)`,
+			p.id, logical, p.sequence)
+	}
+	awaitAck := func(t *testing.T, p publication, deliveries uint64) {
 		t.Helper()
 		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 			info, err := obsCons.Info(ctx)
 			check(t, err)
-			if cond(info) {
-				return info
+			if info.Delivered.Consumer == p.deliveredBefore+deliveries && info.NumPending == 0 &&
+				info.NumAckPending == 0 && info.AckFloor.Stream == p.sequence {
+				return
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for consumer state, last=%+v", info)
+				t.Fatalf("waiting for ACK of sequence %d after %d deliveries, last=%+v", p.sequence, p.deliveredBefore+deliveries, info)
 			}
 		}
 	}
@@ -193,14 +217,23 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 		CheckAccess: consumer.CheckAccess,
 		Apply:       func(string) (inbox.Apply, error) { return consumer.Apply, nil },
 	}
+	recoverDelivery := func(t *testing.T, p publication, deliveries uint64) {
+		t.Helper()
+		runCtx, stopRun := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- baseSpec.Run(runCtx, baseCfg) }()
+		defer func() {
+			stopRun()
+			check(t, <-done)
+			awaitReleased(t, 0, func(int64) bool { return true })
+		}()
+		awaitAck(t, p, deliveries)
+		expectApplied(t, p)
+	}
 
 	t.Run("revoked_db_grants_no_pull_releases_pool_and_recovers", func(t *testing.T) {
-		seq := publish(t, 1)
-		info, err := obsCons.Info(ctx)
-		check(t, err)
-		if info.Delivered.Consumer != 0 || info.NumPending != 1 || info.NumAckPending != 0 {
-			t.Fatalf("unexpected initial consumer state: %+v", info)
-		}
+		p := publish(t)
+		expectPending(t, p)
 
 		for _, tc := range []struct {
 			name   string
@@ -222,32 +255,15 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 					t.Fatalf("Run with %s revoked = %v, want runner.ErrAccess", tc.name, err)
 				}
 				awaitReleased(t, pgBefore+1, func(total int64) bool { return total == natsBefore })
-				info, err := obsCons.Info(ctx)
-				check(t, err)
-				if info.Delivered.Consumer != 0 || info.NumPending != 1 || info.NumAckPending != 0 || info.NumWaiting != 0 {
-					t.Fatalf("revoked %s caused consumer activity: %+v", tc.name, info)
-				}
-				expectSQL(t, admin, `SELECT NOT EXISTS(TABLE app.inbox) AND NOT EXISTS(TABLE app.audit_entry)`)
+				expectPending(t, p)
 			})
 		}
 
-		runCtx, stopRun := context.WithCancel(ctx)
-		done := make(chan error, 1)
-		go func() { done <- baseSpec.Run(runCtx, baseCfg) }()
-		info = awaitConsumer(t, func(ci *js.ConsumerInfo) bool {
-			return ci.Delivered.Consumer == 1 && ci.NumPending == 0 && ci.NumAckPending == 0 && ci.AckFloor.Stream == seq
-		})
-		stopRun()
-		check(t, <-done)
-		awaitReleased(t, 0, func(int64) bool { return true })
-		if info.Delivered.Consumer != 1 {
-			t.Fatalf("expected 1 delivery after grant restore, got %+v", info)
-		}
-		expectSQL(t, admin, `SELECT (SELECT count(*)=1 FROM app.inbox) AND (SELECT count(*)=1 FROM app.audit_entry)`)
+		recoverDelivery(t, p, 1)
 	})
 
 	t.Run("consumer_bind_error_no_pull_releases_pg_and_nats_and_recovers", func(t *testing.T) {
-		seq := publish(t, 2)
+		p := publish(t)
 		_, pgBefore := pgSessions(t)
 		_, natsBefore := natsProxy.Stats()
 
@@ -257,49 +273,22 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 			t.Fatalf("missing durable Run = %v, want jetstream.ErrUnavailable", err)
 		}
 		awaitReleased(t, pgBefore+1, func(total int64) bool { return total > natsBefore })
-		info, err := obsCons.Info(ctx)
-		check(t, err)
-		if info.Delivered.Consumer != 1 || info.NumPending != 1 || info.NumAckPending != 0 || info.NumWaiting != 0 {
-			t.Fatalf("missing durable caused pull on real consumer: %+v", info)
-		}
+		expectPending(t, p)
 
-		origCfg := info.Config
-		driftedCfg := origCfg
-		driftedCfg.MaxAckPending = 5
-		_, err = prov.JS.UpdateConsumer(ctx, drafted.Destination, driftedCfg)
-		check(t, err)
-		defer func() {
-			_, _ = prov.JS.UpdateConsumer(context.Background(), drafted.Destination, origCfg)
-		}()
-
+		mismatched := baseSpec
+		mismatched.Subject = drafted.Subject + ".other"
 		_, pgBefore = pgSessions(t)
 		_, natsBefore = natsProxy.Stats()
-		if err := baseSpec.Run(ctx, baseCfg); !errors.Is(err, jetstream.ErrConsumer) {
-			t.Fatalf("drifted consumer Run = %v, want jetstream.ErrConsumer", err)
+		if err := mismatched.Run(ctx, baseCfg); !errors.Is(err, jetstream.ErrConsumer) {
+			t.Fatalf("mismatched subject Run = %v, want jetstream.ErrConsumer", err)
 		}
 		awaitReleased(t, pgBefore+1, func(total int64) bool { return total > natsBefore })
-		info, err = obsCons.Info(ctx)
-		check(t, err)
-		if info.Delivered.Consumer != 1 || info.NumPending != 1 || info.NumAckPending != 0 || info.NumWaiting != 0 {
-			t.Fatalf("drifted consumer bind caused pull: %+v", info)
-		}
-
-		_, err = prov.JS.UpdateConsumer(ctx, drafted.Destination, origCfg)
-		check(t, err)
-		runCtx, stopRun := context.WithCancel(ctx)
-		done := make(chan error, 1)
-		go func() { done <- baseSpec.Run(runCtx, baseCfg) }()
-		awaitConsumer(t, func(ci *js.ConsumerInfo) bool {
-			return ci.Delivered.Consumer == 2 && ci.NumPending == 0 && ci.NumAckPending == 0 && ci.AckFloor.Stream == seq
-		})
-		stopRun()
-		check(t, <-done)
-		awaitReleased(t, 0, func(int64) bool { return true })
-		expectSQL(t, admin, `SELECT (SELECT count(*)=2 FROM app.inbox) AND (SELECT count(*)=2 FROM app.audit_entry)`)
+		expectPending(t, p)
+		recoverDelivery(t, p, 1)
 	})
 
 	t.Run("cancel_during_partial_startup_distinct_from_stop_and_releases_resources", func(t *testing.T) {
-		_ = publish(t, 3)
+		p := publish(t)
 
 		t.Run("during_db_access_check", func(t *testing.T) {
 			_, pgBefore := pgSessions(t)
@@ -320,11 +309,7 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 				t.Fatalf("cancel during CheckAccess = %v, want context.Canceled", err)
 			}
 			awaitReleased(t, pgBefore+1, func(total int64) bool { return total == natsBefore })
-			info, err := obsCons.Info(ctx)
-			check(t, err)
-			if info.Delivered.Consumer != 2 || info.NumPending != 1 {
-				t.Fatalf("canceled DB startup pulled delivery: %+v", info)
-			}
+			expectPending(t, p)
 		})
 
 		t.Run("during_jetstream_dial_after_pg_init", func(t *testing.T) {
@@ -362,11 +347,7 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 			}
 			subCancel()
 			awaitReleased(t, pgBefore+1, func(int64) bool { return true })
-			info, err := obsCons.Info(ctx)
-			check(t, err)
-			if info.Delivered.Consumer != 2 || info.NumPending != 1 {
-				t.Fatalf("canceled JetStream startup pulled delivery: %+v", info)
-			}
+			expectPending(t, p)
 		})
 
 		t.Run("during_jetstream_bind_after_pg_and_nats_open", func(t *testing.T) {
@@ -399,15 +380,13 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 				t.Fatalf("cancel during JetStream bind = %v, want context.Canceled", err)
 			}
 			awaitReleased(t, pgBefore+1, func(total int64) bool { return total > natsBefore })
-			info, err := obsCons.Info(ctx)
-			check(t, err)
-			if info.Delivered.Consumer != 2 || info.NumPending != 1 || info.NumAckPending != 0 || info.NumWaiting != 0 {
-				t.Fatalf("canceled JetStream bind pulled delivery: %+v", info)
-			}
+			expectPending(t, p)
 		})
+		recoverDelivery(t, p, 1)
 	})
 
 	t.Run("stop_during_active_handler_waits_before_releasing_resources", func(t *testing.T) {
+		p := publish(t)
 		inHandler := make(chan struct{})
 		releaseHandler := make(chan struct{})
 		var releaseOnce sync.Once
@@ -443,17 +422,12 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 		release()
 		check(t, <-done)
 		awaitReleased(t, 0, func(int64) bool { return true })
-		info := awaitConsumer(t, func(ci *js.ConsumerInfo) bool {
-			return ci.Delivered.Consumer == 3 && ci.NumPending == 0 && ci.NumAckPending == 0 && ci.AckFloor.Stream == 3
-		})
-		if info.Delivered.Consumer != 3 {
-			t.Fatalf("unexpected consumer state after active stop: %+v", info)
-		}
-		expectSQL(t, admin, `SELECT (SELECT count(*)=3 FROM app.inbox) AND (SELECT count(*)=3 FROM app.audit_entry)`)
+		awaitAck(t, p, 1)
+		expectApplied(t, p)
 	})
 
 	t.Run("lost_ack_after_commit_distinct_and_single_effect_on_redelivery", func(t *testing.T) {
-		seq := publish(t, 4)
+		p := publish(t)
 		_, err := admin.Exec(ctx, `CREATE OR REPLACE FUNCTION app.hold_runner_commit() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN PERFORM pg_advisory_xact_lock(932); RETURN NEW; END $$;
 		CREATE CONSTRAINT TRIGGER hold_runner_commit AFTER INSERT ON app.audit_entry
@@ -484,32 +458,19 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 			t.Fatalf("lost ACK + broken broker drain = %v, want jetstream.ErrDrain", runErr)
 		}
 		awaitReleased(t, 0, func(int64) bool { return true })
-		expectSQL(t, admin, `SELECT (SELECT count(*)=4 FROM app.inbox) AND (SELECT count(*)=4 FROM app.audit_entry)`)
+		expectApplied(t, p)
 
 		info, err := obsCons.Info(ctx)
 		check(t, err)
-		if info.Delivered.Consumer != 4 || info.NumAckPending != 1 || info.AckFloor.Stream >= seq {
+		if info.Delivered.Consumer != p.deliveredBefore+1 || info.NumAckPending != 1 || info.AckFloor.Stream >= p.sequence {
 			t.Fatalf("delivery acknowledged despite lost ACK: %+v", info)
 		}
 
 		_, err = admin.Exec(ctx, `DROP TRIGGER hold_runner_commit ON app.audit_entry; DROP FUNCTION app.hold_runner_commit()`)
 		check(t, err)
 
-		replCtx, stopRepl := context.WithCancel(ctx)
-		replDone := make(chan error, 1)
-		go func() { replDone <- baseSpec.Run(replCtx, baseCfg) }()
-		info = awaitConsumer(t, func(ci *js.ConsumerInfo) bool {
-			return ci.Delivered.Consumer == 5 && ci.NumPending == 0 && ci.NumAckPending == 0 && ci.AckFloor.Stream == seq
-		})
-		stopRepl()
-		check(t, <-replDone)
-		awaitReleased(t, 0, func(int64) bool { return true })
-		if info.Delivered.Consumer != 5 {
-			t.Fatalf("unexpected redelivery count: %+v", info)
-		}
-		expectSQL(t, admin, `SELECT (SELECT count(*)=4 FROM app.inbox)
-			AND (SELECT count(*)=4 FROM app.audit_entry)
-			AND NOT EXISTS(TABLE app.inbox_quarantine)`)
+		recoverDelivery(t, p, 2)
+		expectSQL(t, admin, `SELECT NOT EXISTS(TABLE app.inbox_quarantine)`)
 	})
 
 	t.Run("inbox_check_access_branches", func(t *testing.T) {
