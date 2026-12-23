@@ -6,8 +6,6 @@ package handler
 import (
 	"net/http"
 
-	"github.com/zeromicro/go-zero/rest/httpx"
-
 	"example.com/backend/examples/standalone/internal/logic"
 	"example.com/backend/examples/standalone/internal/svc"
 	"example.com/backend/examples/standalone/internal/types"
@@ -27,6 +25,6 @@ func DoubleHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 			web.Error(w, err)
 			return
 		}
-		httpx.OkJsonCtx(r.Context(), w, resp)
+		web.JSON(w, http.StatusOK, resp, "")
 	}
 }

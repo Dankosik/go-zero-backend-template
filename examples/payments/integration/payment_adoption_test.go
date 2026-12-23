@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -114,7 +115,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/internal/app", Test: "TestConfigRejectsTimeoutBelowWriteReserve"},
 	)
 	for _, excluded := range []string{"events", "integration"} {
-		if _, statErr := os.Stat(filepath.Join(dir, "services", "payments", excluded)); !os.IsNotExist(statErr) {
+		if _, statErr := os.Stat(filepath.Join(dir, "services", "payments", excluded)); !errors.Is(statErr, fs.ErrNotExist) {
 			t.Fatalf("adopted standalone payments unexpectedly contains %s (err=%v)", excluded, statErr)
 		}
 	}

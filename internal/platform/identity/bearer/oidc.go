@@ -85,15 +85,15 @@ func (t *Trust) VerifyLogout(ctx context.Context, raw, clientID string) (Princip
 }
 
 func (t *Trust) verifyOIDC(ctx context.Context, raw, typ, clientID string) (jwt.MapClaims, error) {
-	c, _, expired, err := t.parse(ctx, raw, typ, clientID)
+	tok, err := t.parse(ctx, raw, typ, clientID)
 	if err != nil {
 		if errors.Is(err, ErrUnavailable) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
 		return nil, ErrInvalid
 	}
-	if expired || !azpMatches(c, clientID) {
+	if tok.expired || !azpMatches(tok.claims, clientID) {
 		return nil, ErrInvalid
 	}
-	return c, nil
+	return tok.claims, nil
 }

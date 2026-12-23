@@ -71,14 +71,14 @@ func replay(ctx context.Context, db idempotency.RowQuerier, actor Actor, saved i
 }
 
 func AuthorizeReplay(ctx context.Context, db idempotency.RowQuerier, actor Actor, savedID string) error {
-	_, member, target, err := invitation(ctx, db, actor, savedID)
+	rec, err := invitation(ctx, db, actor, savedID)
 	if errors.Is(err, ErrNotFound) {
 		return ErrReplayDenied
 	}
 	if err != nil {
 		return sourceError(err)
 	}
-	if !member.Allows(CreateInvitation) || !member.CanReadInvitation(actor, target) {
+	if !rec.member.Allows(CreateInvitation) || !rec.member.CanReadInvitation(actor, rec.target) {
 		return ErrReplayDenied
 	}
 	return nil

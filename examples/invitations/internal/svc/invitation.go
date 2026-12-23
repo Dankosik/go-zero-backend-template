@@ -53,7 +53,7 @@ func (inv Invitations) Get(parent context.Context, actor Actor, id string) (type
 	}
 	defer conn.Release()
 	start := time.Now()
-	result, member, target, err := invitation(ctx, conn, actor, id)
+	rec, err := invitation(ctx, conn, actor, id)
 	conn.Release()
 	if err = db.Observe(ctx, "read", start, err); err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -61,10 +61,10 @@ func (inv Invitations) Get(parent context.Context, actor Actor, id string) (type
 		}
 		return types.Invitation{}, sourceError(err)
 	}
-	if !member.CanReadInvitation(actor, target) {
+	if !rec.member.CanReadInvitation(actor, rec.target) {
 		return types.Invitation{}, ErrForbidden
 	}
-	return result, nil
+	return rec.invitation, nil
 }
 
 func (inv Invitations) MailSource(parent context.Context, id string) (MailSource, error) {
@@ -93,18 +93,22 @@ func (inv Invitations) MailSource(parent context.Context, id string) (MailSource
 	return src, nil
 }
 
-func invitation(ctx context.Context, db idempotency.RowQuerier, actor Actor, id string) (types.Invitation, Membership, InvitationAccess, error) {
-	var result types.Invitation
-	var member Membership
-	var target InvitationAccess
+type invitationRecord struct {
+	invitation types.Invitation
+	member     Membership
+	target     InvitationAccess
+}
+
+func invitation(ctx context.Context, db idempotency.RowQuerier, actor Actor, id string) (invitationRecord, error) {
+	var rec invitationRecord
 	err := db.QueryRow(ctx, invitationSQL, actor.TenantID, actor.PrincipalID, id).Scan(
-		&result.ID, &result.Email, &target.TeamID, &target.CreatedBy, &target.AccessRevoked,
-		&member.Active, &member.CanInvite, &member.CanRead)
+		&rec.invitation.ID, &rec.invitation.Email, &rec.target.TeamID, &rec.target.CreatedBy, &rec.target.AccessRevoked,
+		&rec.member.Active, &rec.member.CanInvite, &rec.member.CanRead)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return types.Invitation{}, Membership{}, InvitationAccess{}, ErrNotFound
+		return invitationRecord{}, ErrNotFound
 	}
 	if err != nil {
-		return types.Invitation{}, Membership{}, InvitationAccess{}, err
+		return invitationRecord{}, err
 	}
-	return result, member, target, nil
+	return rec, nil
 }

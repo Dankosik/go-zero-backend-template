@@ -16,6 +16,7 @@ linters:
     - contextcheck
     - copyloopvar
     - depguard
+    - dogsled
     - durationcheck
     - errcheck
     - errchkjson
@@ -29,12 +30,14 @@ linters:
     - gochecknoinits
     - gocognit
     - gocritic
+    - godox
     - gomoddirectives
     - goprintffuncname
     - gosec
     - govet
     - iface
     - ineffassign
+    - interfacebloat
     - intrange
     - iotamixing
     - makezero
@@ -42,6 +45,7 @@ linters:
     - modernize
     - musttag
     - nakedret
+    - nestif
     - nilerr
     - nilnesserr
     - nilnil
@@ -127,6 +131,21 @@ linters:
         - pattern: '^(logx\.)?(Debug|Info|Error|Slow|Stat)f$'
           pkg: '^github\.com/zeromicro/go-zero/core/logx$'
           msg: "use structured logx messages with logx.Field instead of format strings"
+        - pattern: '^httpx\.(OkJson|WriteJson|Error)(Ctx)?$'
+          pkg: '^github\.com/zeromicro/go-zero/rest/httpx$'
+          msg: "use web.JSON, web.Problem, or web.Error for buffered encoding/json/v2 responses and RFC 9457 error handling"
+        - pattern: '^logx\.(NewWriter|SetWriter|Reset)$'
+          pkg: '^github\.com/zeromicro/go-zero/core/logx$'
+          msg: "use safelog.Install or safelog.InstallStderr instead of bypassing safelog"
+        - pattern: '^os\.Is(Not)?Exist$|^os\.IsPermission$|^os\.IsTimeout$'
+          pkg: '^os$'
+          msg: "use errors.Is with fs.ErrNotExist, fs.ErrExist, fs.ErrPermission, or os.ErrDeadlineExceeded"
+        - pattern: '^netip\.MustParse(Addr|AddrPort|Prefix)$'
+          pkg: '^net/netip$'
+          msg: "use netip.Parse* and return an error instead of panicking"
+        - pattern: '^uuid\.Must(Parse|ParseBytes)?$'
+          pkg: '^github\.com/google/uuid$'
+          msg: "use uuid.Parse or strict.ParseUUID and return an error instead of panicking"
     gocognit:
       min-complexity: 32
     gocritic:
@@ -138,9 +157,12 @@ linters:
         - emptyStringTest
         - exposedSyncMutex
         - httpNoBody
+        - nestingReduce
         - octalLiteral
         - redundantSprint
         - timeExprSimplify
+        - unnecessaryBlock
+        - yodaStyleExpr
       disabled-checks:
         - equalFold # Unicode case-folding maps non-ASCII runes (e.g. U+017F 'ſ', U+212A 'K') to ASCII
         - hugeParam
@@ -158,6 +180,10 @@ linters:
       disable:
         - fieldalignment
         - shadow
+    nakedret:
+      max-func-lines: 0
+    nestif:
+      min-complexity: 6
     nolintlint:
       allow-unused: false
       require-explanation: true
@@ -168,7 +194,11 @@ linters:
         - "*.GoString"
     revive:
       rules:
+        - name: argument-limit
+          arguments:
+            - 9
         - name: call-to-gc
+        - name: confusing-results
         - name: constant-logical-expr
         - name: context-as-argument
           arguments:
@@ -188,20 +218,31 @@ linters:
         - name: epoch-naming
         - name: error-naming
         - name: error-return
+        - name: error-strings
+        - name: errorf
+        - name: function-result-limit
+          arguments:
+            - 3
         - name: get-return
         - name: identical-branches
         - name: increment-decrement
         - name: modifies-value-receiver
+        - name: redundant-build-tag
+        - name: string-of-int
         - name: superfluous-else
         - name: time-date
         - name: time-equal
         - name: time-naming
         - name: unconditional-recursion
+        - name: unexported-return
         - name: unnecessary-stmt
         - name: unreachable-code
         - name: unused-receiver
+        - name: use-any
         - name: use-errors-new
+        - name: use-slices-sort
         - name: useless-break
+        - name: var-declaration
         - name: waitgroup-by-value
     rowserrcheck:
       packages:
@@ -242,6 +283,7 @@ linters:
           - contextcheck
           - containedctx
           - errchkjson
+          - nestif
           - nilnil
           - noctx
           - unqueryvet
@@ -253,6 +295,22 @@ linters:
           - forbidigo
         path: (_test\.go$|^tests/|^dev/)
         text: fmt\.Print
+      - linters:
+          - forbidigo
+        path: (_test\.go$|^tests/)
+        text: (httpx\.(OkJson|WriteJson|Error)|logx\.(NewWriter|SetWriter|Reset))
+      - linters:
+          - forbidigo
+        path: (_test\.go$|^tests/|/integration/)
+        text: (uuid\.Must|netip\.MustParse)
+      - linters:
+          - forbidigo
+        path: ^internal/platform/runtime/safelog/
+        text: logx\.(NewWriter|SetWriter|Reset)
+      - linters:
+          - revive
+        path: (_test\.go$|^tests/)
+        text: (argument-limit|function-result-limit|confusing-results|unexported-return)
 formatters:
   enable:
     - gci

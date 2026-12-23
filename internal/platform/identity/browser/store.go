@@ -45,7 +45,7 @@ func Ready(ctx context.Context, pool *pgxpool.Pool) bool {
 	return err == nil && ok
 }
 
-func prevLock(issuer, clientID string, sessionHash []byte) (int32, int32) {
+func prevLock(issuer, clientID string, sessionHash []byte) (hi, lo int32) {
 	h := sha256.New()
 	h.Write([]byte("prev\x00" + issuer + "\x00" + clientID + "\x00"))
 	h.Write(sessionHash)

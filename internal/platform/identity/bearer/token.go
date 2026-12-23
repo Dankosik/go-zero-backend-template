@@ -16,10 +16,11 @@ func (t *Trust) Access(ctx context.Context, raw string, p Profile) (Access, erro
 	if p.Validate() != nil {
 		return Access{}, ErrInvalid
 	}
-	c, exp, expired, err := t.parse(ctx, raw, "at+jwt", p.Audience)
+	tok, err := t.parse(ctx, raw, "at+jwt", p.Audience)
 	if err != nil {
 		return Access{}, err
 	}
+	c := tok.claims
 	sub, _ := c["sub"].(string)
 	id, _ := c["jti"].(string)
 	sid, _ := c["sid"].(string)
@@ -36,10 +37,10 @@ func (t *Trust) Access(ctx context.Context, raw string, p Profile) (Access, erro
 			}
 		}
 	}
-	if expired {
+	if tok.expired {
 		return Access{}, ErrExpired
 	}
-	return Access{Issuer: t.cfg.Issuer, Subject: sub, ClientID: p.ClientID, SID: sid, Scope: scope, ExpiresAt: exp}, nil
+	return Access{Issuer: t.cfg.Issuer, Subject: sub, ClientID: p.ClientID, SID: sid, Scope: scope, ExpiresAt: tok.expiresAt}, nil
 }
 
 func (t *Trust) DelegatedAccess(ctx context.Context, raw string, p DelegatedProfile) (Access, error) {
@@ -49,10 +50,11 @@ func (t *Trust) DelegatedAccess(ctx context.Context, raw string, p DelegatedProf
 	if p.Validate() != nil {
 		return Access{}, ErrInvalid
 	}
-	c, exp, expired, err := t.parse(ctx, raw, "at+jwt", p.Audience)
+	tok, err := t.parse(ctx, raw, "at+jwt", p.Audience)
 	if err != nil {
 		return Access{}, err
 	}
+	c := tok.claims
 	sub, _ := c["sub"].(string)
 	id, _ := c["jti"].(string)
 	sid, _ := c["sid"].(string)
@@ -69,18 +71,24 @@ func (t *Trust) DelegatedAccess(ctx context.Context, raw string, p DelegatedProf
 			}
 		}
 	}
-	if expired {
+	if tok.expired {
 		return Access{}, ErrExpired
 	}
-	return Access{Issuer: t.cfg.Issuer, Subject: sub, ClientID: p.DelegatorClientID, SID: sid, Scope: scope, ExpiresAt: exp}, nil
+	return Access{Issuer: t.cfg.Issuer, Subject: sub, ClientID: p.DelegatorClientID, SID: sid, Scope: scope, ExpiresAt: tok.expiresAt}, nil
 }
 
-func (t *Trust) parse(ctx context.Context, raw, typ, audience string) (jwt.MapClaims, time.Time, bool, error) {
+type parsedToken struct {
+	claims    jwt.MapClaims
+	expiresAt time.Time
+	expired   bool
+}
+
+func (t *Trust) parse(ctx context.Context, raw, typ, audience string) (parsedToken, error) {
 	if t == nil || t.ctx == nil || t.parser == nil {
-		return nil, time.Time{}, false, ErrUnavailable
+		return parsedToken{}, ErrUnavailable
 	}
 	if !validName(typ) || !validName(audience) {
-		return nil, time.Time{}, false, ErrInvalid
+		return parsedToken{}, ErrInvalid
 	}
 	c := jwt.MapClaims{}
 	if _, err := t.parser.ParseWithClaims(raw, c, func(token *jwt.Token) (any, error) {
@@ -88,15 +96,15 @@ func (t *Trust) parse(ctx context.Context, raw, typ, audience string) (jwt.MapCl
 	}); err != nil {
 		switch {
 		case errors.Is(err, context.Canceled):
-			return nil, time.Time{}, false, context.Canceled
+			return parsedToken{}, context.Canceled
 		case errors.Is(err, context.DeadlineExceeded):
-			return nil, time.Time{}, false, context.DeadlineExceeded
+			return parsedToken{}, context.DeadlineExceeded
 		case errors.Is(err, ErrRefreshLimited):
-			return nil, time.Time{}, false, ErrRefreshLimited
+			return parsedToken{}, ErrRefreshLimited
 		case errors.Is(err, ErrUnavailable):
-			return nil, time.Time{}, false, ErrUnavailable
+			return parsedToken{}, ErrUnavailable
 		default:
-			return nil, time.Time{}, false, ErrInvalid
+			return parsedToken{}, ErrInvalid
 		}
 	}
 	now := t.cfg.Now()
@@ -108,9 +116,9 @@ func (t *Trust) parse(ctx context.Context, raw, typ, audience string) (jwt.MapCl
 		expErr != nil || exp == nil ||
 		iatErr != nil || iat == nil || iat.Unix() <= 0 || now.Before(iat.Time) ||
 		nbfErr != nil || (nbf != nil && now.Before(nbf.Time)) {
-		return nil, time.Time{}, false, ErrInvalid
+		return parsedToken{}, ErrInvalid
 	}
-	return c, exp.Time, !now.Before(exp.Time), nil
+	return parsedToken{claims: c, expiresAt: exp.Time, expired: !now.Before(exp.Time)}, nil
 }
 
 func azpMatches(c jwt.MapClaims, client string) bool {

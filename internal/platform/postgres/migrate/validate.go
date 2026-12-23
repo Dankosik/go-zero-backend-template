@@ -122,7 +122,7 @@ func isSQLIdentByte(c byte) bool {
 	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '$' || c >= 128
 }
 
-func scanDollarQuote(sql string, i int) (int, bool, bool) {
+func scanDollarQuote(sql string, i int) (next int, matched, ok bool) {
 	if i > 0 && isSQLIdentByte(sql[i-1]) {
 		return i, false, true
 	}

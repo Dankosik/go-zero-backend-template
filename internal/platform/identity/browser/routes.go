@@ -98,14 +98,14 @@ func (s *Server) Register(server *rest.Server) {
 	server.AddRoutes(routes)
 }
 
-func matchAuthRoute(r *http.Request, specs []authRoute, origin string) (bool, bool) {
+func matchAuthRoute(r *http.Request, specs []authRoute, origin string) (matched, valid bool) {
 	clean := path.Clean(r.URL.Path)
 	escaped := r.URL.EscapedPath()
 	for _, spec := range specs {
 		if r.Method == spec.method && clean == spec.path {
-			valid := escaped == spec.path &&
+			ok := escaped == spec.path &&
 				(!spec.returning || ("https://"+r.Host == origin && (r.URL.Scheme == "" || r.URL.Scheme == "https")))
-			return true, valid
+			return true, ok
 		}
 	}
 	return false, false
