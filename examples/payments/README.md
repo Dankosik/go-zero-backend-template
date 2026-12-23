@@ -14,7 +14,7 @@ Every new payment needs a nonzero `order_id` at both the HTTP and transactional 
 
 ### Standalone Payments
 
-The [standalone adoption test](integration/payment_adoption_test.go) takes `examples/payments` without `events/` or `integration/` into `services/payments`. Copy the platform packages below without their tests, the license, Go module files and [PostgreSQL provisioning script](../../deploy/postgres.sql). Rewrite the module and service imports, run `go mod tidy`, then build `./services/payments/cmd/...`. No broker or event bindings are required.
+The [standalone adoption test](integration/payment_adoption_test.go) takes `examples/payments` without `events/` or `integration/` into `services/payments`. Copy the platform packages below with their portable tests, the license, Go module files and [PostgreSQL provisioning script](../../deploy/postgres.sql). Rewrite the module and service imports, run `go mod tidy`, verify `go test -mod=readonly -race -count=1 ./...`, then build `./services/payments/cmd/...`. Pass `-f` explicitly to `api`, `worker` and `payment-recover` when running from the renamed product root. No broker or event bindings are required.
 
 | Layer | Path | Product responsibility |
 | --- | --- | --- |
