@@ -223,7 +223,7 @@ func TestDisplay(t *testing.T) {
 	if reads(t, observer) != 1 {
 		t.Fatal("cache hit entered SQL")
 	}
-	for _, invalid := range []string{"", "{}", probe.Marker, strings.Repeat("x", 4097), "format", "key", "space_id", "visibility", "locale", "id", "title", "revision", "unknown_envelope", "unknown_value", "future", "old"} {
+	for _, invalid := range []string{"", "{}", probe.Marker, "oversized", "format", "key", "space_id", "visibility", "locale", "id", "title", "revision", "unknown_envelope", "unknown_value", "future", "old"} {
 		value := invalid
 		var env map[string]any
 		if json.Unmarshal(raw, &env) != nil {
@@ -236,6 +236,8 @@ func TestDisplay(t *testing.T) {
 		inner["title"] = "wrong"
 		env["sampled_before_ms"] = time.Now().UnixMilli()
 		switch invalid {
+		case "", "{}", probe.Marker:
+			env = nil
 		case "format":
 			env["format"] = 2
 		case "key":
@@ -256,8 +258,6 @@ func TestDisplay(t *testing.T) {
 			env["sampled_before_ms"] = time.Now().UnixMilli() - 1949
 		case "future":
 			env["sampled_before_ms"] = time.Now().UnixMilli() + 60000
-		default:
-			env = nil
 		}
 		if env != nil {
 			encoded, err := json.Marshal(env)
@@ -265,6 +265,9 @@ func TestDisplay(t *testing.T) {
 				t.Fatal("fixture encoding failed")
 			}
 			value = string(encoded)
+			if invalid == "oversized" {
+				value += strings.Repeat(" ", 4097-len(value))
+			}
 		}
 		if op.Set(ctx, key(1), value, time.Minute).Err() != nil {
 			t.Fatal("fixture SET failed")
