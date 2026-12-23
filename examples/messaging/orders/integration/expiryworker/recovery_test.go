@@ -206,6 +206,15 @@ func TestBrokerlessExpiryRecovery(t *testing.T) {
 	}
 }
 
+func killWorker(t *testing.T, child *exec.Cmd) {
+	t.Helper()
+	check(t, child.Process.Kill())
+	err := child.Wait()
+	if status, ok := child.ProcessState.Sys().(syscall.WaitStatus); err == nil || !ok || status.Signal() != syscall.SIGKILL {
+		t.Fatalf("worker did not exit on SIGKILL: %v", err)
+	}
+}
+
 func (l *lab) restart(t *testing.T) {
 	l.save(t, time.Now(), false)
 	l.assert(t, `SELECT NOT EXISTS(SELECT FROM app.order_draft) AND NOT EXISTS(SELECT FROM app.river_job)`)
@@ -216,15 +225,23 @@ func (l *lab) restart(t *testing.T) {
 	check(t, l.db.QueryRow(t.Context(), `SELECT clock_timestamp()`).Scan(&startedAt))
 	first := l.child(t)
 	l.await(t, `SELECT EXISTS(SELECT FROM app.river_leader) AND EXISTS(SELECT FROM app.river_queue WHERE updated_at>=$1)`, startedAt)
-	check(t, first.Process.Signal(syscall.SIGTERM))
-	check(t, first.Wait())
-	l.assert(t, `SELECT status='draft' FROM app.order_draft`)
+	var leader string
+	var jobID int64
+	var deadline time.Time
+	check(t, l.db.QueryRow(t.Context(), `SELECT leader_id, id, scheduled_at FROM app.river_leader CROSS JOIN app.river_job`).
+		Scan(&leader, &jobID, &deadline))
+	killWorker(t, first)
+	l.assert(t, `SELECT count(*)=1 FROM app.river_job j JOIN app.order_draft d ON d.expires_at=j.scheduled_at
+		WHERE j.id=$1 AND j.state='scheduled' AND j.attempt=0 AND d.status='draft' AND d.revision=4
+		AND d.expires_at=$2 AND d.expires_at>clock_timestamp()`, jobID, deadline)
 	l.await(t, `SELECT expires_at<=now() FROM app.order_draft`)
 	second := l.child(t)
-	l.await(t, `SELECT count(*)=1 FROM app.river_job WHERE state='completed'`)
+	l.await(t, `SELECT count(*)=1 FROM app.river_job j CROSS JOIN app.river_leader l
+		WHERE j.id=$1 AND j.state='completed' AND j.attempt=1 AND j.scheduled_at=$2
+		AND l.leader_id<>$3 AND l.leader_id=j.attempted_by[1] AND l.expires_at>now()`, jobID, deadline, leader)
 	check(t, second.Process.Signal(syscall.SIGTERM))
 	check(t, second.Wait())
-	l.assert(t, `SELECT status='expired' AND revision=5 FROM app.order_draft`)
+	l.assert(t, `SELECT status='expired' AND revision=5 AND expires_at=$1 FROM app.order_draft`, deadline)
 }
 
 func (l *lab) start(t *testing.T, worker river.Worker[expiry.DraftExpiryCheck]) context.CancelFunc {
@@ -474,11 +491,7 @@ func (l *lab) turnover(t *testing.T) {
 	other.args.DraftID = "20000000-0000-4000-8000-000000000003"
 	other.save(t, time.Now().Add(-time.Minute), true)
 	l.await(t, waitingCommit)
-	check(t, first.Process.Kill())
-	err := first.Wait()
-	if status, ok := first.ProcessState.Sys().(syscall.WaitStatus); err == nil || !ok || status.Signal() != syscall.SIGKILL {
-		t.Fatal("claimant survived SIGKILL")
-	}
+	killWorker(t, first)
 	l.await(t, "SELECT NOT ("+waitingCommit+")")
 	l.unblock(t)
 	l.assert(t, `SELECT count(*)=2 AND bool_and(status='draft' AND revision=4) FROM app.order_draft`)
