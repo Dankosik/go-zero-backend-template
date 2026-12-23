@@ -5,7 +5,9 @@ package integration_test
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -18,6 +20,8 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
@@ -26,6 +30,7 @@ import (
 	platform "example.com/backend/internal/platform/jobs"
 	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
+	mailrecover "example.com/backend/internal/platform/mail/recover"
 	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/mail/resendworker"
 	mailworker "example.com/backend/internal/platform/mail/worker"
@@ -998,6 +1003,83 @@ func TestInvitationDispatch(t *testing.T) {
 	runUntil(client, `SELECT status='accepted' AND provider_replayed=true AND attempt_count=3
 		FROM app.mail_deliveries WHERE delivery_id=$1`, unc429Del)
 	assertProviderCalls(t, unc429Del, 3)
+
+	for _, tc := range []struct {
+		name string
+		kind mailworker.OutcomeKind
+		want string
+	}{
+		{"wrappedTransportOutcome", mailworker.OutcomeConcurrent, "mail_concurrent"},
+		{"unknownTransportOutcome", 99, "mail_unconfirmed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const marker = "mail_private_marker"
+			id := createInvitationAt(t, ctx, uuid.NewString(), "transport@example.test")
+			holdRetryAt(t, 1, id)
+			transport := brokenOutboundTransport{out: mailworker.Outbound{
+				RequestSHA256: sha256.Sum256([]byte("transport")),
+				Send: func(context.Context) (mailworker.SendResult, error) {
+					return mailworker.SendResult{}, fmt.Errorf("%s: %w", marker, &mailworker.SendError{Kind: tc.kind})
+				},
+			}}
+
+			rec := tracetest.NewSpanRecorder()
+			tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+			reader := sdkmetric.NewManualReader()
+			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+			prevTP, prevMP := otel.GetTracerProvider(), otel.GetMeterProvider()
+			otel.SetTracerProvider(tp)
+			otel.SetMeterProvider(mp)
+			t.Cleanup(func() {
+				otel.SetTracerProvider(prevTP)
+				otel.SetMeterProvider(prevMP)
+				_ = tp.Shutdown(context.Background())
+				_ = mp.Shutdown(context.Background())
+			})
+			before := logs.String()
+			runUntilAt(t, transport, `SELECT attempt >= 1 AND state <> 'running' FROM app.river_job WHERE args->>'delivery_id'=$1`, id)
+			if !matchesAt(t, `SELECT d.status='uncertain' AND d.uncertain_since IS NOT NULL AND d.attempt_count=1
+				AND d.last_error_code=$2 AND j.state IN ('available','retryable') AND j.attempt=1
+				AND cardinality(j.errors)=1 AND j.errors[1]->>'error'=$2 AND strpos(j.errors::text,$3)=0
+				FROM app.mail_deliveries d JOIN app.river_job j ON j.id=d.river_job_id
+				WHERE d.delivery_id=$1`, id, tc.want, marker) {
+				t.Fatalf("expected one uncertain delivery and retryable job with reason %s", tc.want)
+			}
+			report, err := mailrecover.Inspect(ctx, pool, id, mailrecover.Handler{})
+			check(t, err)
+			if !report.HadUncertain || report.LastErrorCode != tc.want {
+				t.Fatalf("expected inspect to report uncertainty and %s", tc.want)
+			}
+			attemptLog := strings.TrimPrefix(logs.String(), before)
+			if strings.Contains(attemptLog, marker) || !strings.Contains(attemptLog, `"reason":"`+tc.want+`"`) {
+				t.Fatal("attempt log leaked transport details or lost its reason")
+			}
+			var traced bool
+			for _, span := range rec.Ended() {
+				if strings.Contains(fmt.Sprint(span.Status(), span.Attributes(), span.Events()), marker) {
+					t.Fatal("attempt span leaked transport details")
+				}
+				if span.Name() != "river.attempt" || span.Status().Description != tc.want {
+					continue
+				}
+				for _, attr := range span.Attributes() {
+					if attr.Key == "job.reason" && attr.Value.AsString() == tc.want {
+						traced = true
+					}
+				}
+			}
+			if !traced {
+				t.Fatal("missing attempt span with safe reason")
+			}
+			var metrics metricdata.ResourceMetrics
+			check(t, reader.Collect(ctx, &metrics))
+			raw, err := json.Marshal(metrics)
+			check(t, err)
+			if !strings.Contains(string(raw), "jobs_attempts_total") || strings.Contains(string(raw), marker) {
+				t.Fatal("attempt metrics missing or leaked transport details")
+			}
+		})
+	}
 
 	nilSendDel := createInvitation(nilSendID, "nil-send@example.test")
 	runUntil(brokenOutboundTransport{out: mailworker.Outbound{RequestSHA256: sha256.Sum256([]byte("x"))}},

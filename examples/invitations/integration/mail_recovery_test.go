@@ -163,6 +163,42 @@ func TestInvitationMailRecovery(t *testing.T) {
 		}
 	})
 
+	t.Run("inspectStoredFailureReasons", func(t *testing.T) {
+		_, id := createInvitation(t, "historical@example.test")
+		_, err := admin.Exec(ctx, "UPDATE app.river_job SET max_attempts=1 WHERE args->>'delivery_id'=$1", id)
+		check(t, err)
+		mailSrv.QueueFor(id, mailtest.Action{DropAfterAccept: true})
+		runUntil(t, `SELECT state='discarded' FROM app.river_job WHERE args->>'delivery_id'=$1`, id)
+
+		const marker = "mail_private_marker"
+		for _, raw := range []string{marker, marker + ": mail_unconfirmed"} {
+			_, err = admin.Exec(ctx, "UPDATE app.mail_deliveries SET last_error_code=$2 WHERE delivery_id=$1", id, raw)
+			check(t, err)
+			report, err := mailrecover.Inspect(ctx, workerPool, id, handler)
+			check(t, err)
+			if report.Status != "uncertain" || !report.HadUncertain || report.LastErrorCode != "mail_unknown" {
+				t.Fatal("inspect must mask unknown codes and preserve uncertainty")
+			}
+			var unchanged bool
+			check(t, admin.QueryRow(ctx, "SELECT last_error_code=$2 FROM app.mail_deliveries WHERE delivery_id=$1", id, raw).Scan(&unchanged))
+			if !unchanged {
+				t.Fatal("inspection rewrote historical evidence")
+			}
+		}
+		dispose := mailrecover.Approval{
+			ID: uuid.NewString(), DeliveryID: id, Action: mailrecover.ActionDispose,
+			Actor: "ops-inv", Reason: "stop recovery", DependentOutcome: "no further send",
+			ExpectedStatus: "uncertain", ExpectedAttempt: 1, ExpectedJobState: "discarded", ExpectedJobAttempt: 1,
+		}
+		for _, replay := range []bool{false, true} {
+			report, err := mailrecover.Run(ctx, workerPool, dispose, handler)
+			check(t, err)
+			if report.AlreadyApplied != replay || !report.Closed || !report.HadUncertain || report.LastErrorCode != "mail_unknown" {
+				t.Fatal("decision report must mask unknown codes and preserve uncertainty")
+			}
+		}
+	})
+
 	t.Run("remoteReissueCommittedDuringLookup", func(t *testing.T) {
 		const email = "reissue-race@example.test"
 		_, id := createInvitation(t, email)

@@ -1128,7 +1128,7 @@ func buildReport(d deliveryRow, primary *jobRow, jobCount int, prior priorSummar
 		r.CancelReason = *d.cancelReason
 	}
 	if d.lastErrorCode != nil {
-		r.LastErrorCode = *d.lastErrorCode
+		r.LastErrorCode = mailworker.ReportErrorCode(*d.lastErrorCode)
 	}
 	if d.riverJobID != nil {
 		r.RiverJobID = *d.riverJobID
