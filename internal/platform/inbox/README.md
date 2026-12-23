@@ -26,7 +26,7 @@ Copy [runner](runner/) (`package runner`) alongside [consume](consume/) to assem
 
 - Missing database permissions fail before opening JetStream, closing the pool with zero consumer pulls (`ErrAccess`).
 - Missing or drifted consumers fail before pulling, draining JetStream and closing the pool (`jetstream.ErrUnavailable` / `jetstream.ErrConsumer`).
-- Cancellation or deadline expiry during startup returns `ctx.Err()` (`startup_canceled` / `startup_timeout`, exit `1`) without logging ready or drained, and releases all opened resources.
+- If the caller cancels startup or its deadline expires, `Run` returns the caller's `ctx.Err()` and releases opened resources. The command reports `startup_canceled` or `startup_timeout` and exits with status 1. When the caller is still active, a failed JetStream consumer lookup, including expiry of the internal bind budget, returns `jetstream.ErrUnavailable`.
 - Stop after startup waits for any admitted delivery to finish committing and sending `DoubleAck`/`Term`/`NakWithDelay` before draining JetStream, unregistering pool metrics, closing the pool and flushing telemetry (`<service>_drained`, exit `0`). A broken broker drain returns `jetstream.ErrDrain` (exit `1`).
 
 See [Audit](../../../examples/messaging/audit/cmd/audit/main.go), [Event Mail](../../../examples/invitations/events/mail/cmd/subscriber/main.go) and [Inventory](../../../examples/inventory/events/cmd/subscriber/main.go) for the three reference commands, and [`TestSubscriberRunnerLifecycle`](../../../examples/messaging/audit/integration/consumer/runner_test.go) for real PostgreSQL and JetStream verification.

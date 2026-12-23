@@ -232,7 +232,7 @@ func (s Subscriber) execute(
 
 func (s Subscriber) validate() error {
 	if s.Owner == "" || strings.TrimSpace(s.Owner) != s.Owner ||
-		!validServiceName(s.ServiceName) ||
+		!telemetry.ValidServiceName(s.ServiceName) ||
 		s.Stream == "" || strings.TrimSpace(s.Stream) != s.Stream ||
 		s.Subject == "" || strings.TrimSpace(s.Subject) != s.Subject ||
 		s.CheckAccess == nil || s.Apply == nil {
@@ -242,14 +242,14 @@ func (s Subscriber) validate() error {
 }
 
 func (s Subscriber) logPrefix() string {
-	if !validServiceName(s.ServiceName) {
+	if !telemetry.ValidServiceName(s.ServiceName) {
 		return "subscriber"
 	}
 	return strings.ReplaceAll(s.ServiceName, "-", "_")
 }
 
 func (s Subscriber) commandLabel() string {
-	if !validServiceName(s.ServiceName) {
+	if !telemetry.ValidServiceName(s.ServiceName) {
 		return "subscriber"
 	}
 	return strings.ReplaceAll(s.ServiceName, "-", " ")
@@ -265,17 +265,4 @@ func (s Subscriber) stoppingEvent() string {
 
 func (s Subscriber) drainedEvent() string {
 	return s.logPrefix() + "_drained"
-}
-
-func validServiceName(name string) bool {
-	if name == "" || len(name) > 64 {
-		return false
-	}
-	for i := range len(name) {
-		c := name[i]
-		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' {
-			return false
-		}
-	}
-	return true
 }

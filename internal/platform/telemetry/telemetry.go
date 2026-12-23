@@ -67,7 +67,7 @@ type Runtime struct {
 }
 
 func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error) {
-	if !validServiceName(serviceName) {
+	if !ValidServiceName(serviceName) {
 		return nil, ErrConfig
 	}
 	if err := cfg.Validate(); err != nil {
@@ -181,7 +181,7 @@ func (r *Runtime) Shutdown(timeout time.Duration) error {
 	return err
 }
 
-func validServiceName(name string) bool {
+func ValidServiceName(name string) bool {
 	if name == "" || len(name) > 64 {
 		return false
 	}
