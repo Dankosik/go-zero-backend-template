@@ -27,8 +27,6 @@ type Config struct {
 	MaxDispatchAttempts      int64 `json:",optional" yaml:"MaxDispatchAttempts"`
 }
 
-func (c *Config) TelemetryConfig() *telemetry.Config { return c.Telemetry }
-
 func prepareSagaPayment(_ context.Context, _ pgx.Tx, p payworker.Payment) (payworker.Prepared, error) {
 	if p.OrderID == "" {
 		return payworker.Prepared{}, river.JobCancel(payenqueue.ErrReconciliationRequired)
@@ -75,6 +73,7 @@ func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 func main() {
 	jobs.MainWith("payments", "examples/payments/events/cmd/worker/worker.yaml", payworker.DefaultShutdown,
 		func(c *Config) postgres.Config { return c.Postgres },
+		func(c *Config) *telemetry.Config { return c.Telemetry },
 		runWithConfig,
 	)
 }

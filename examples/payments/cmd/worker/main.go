@@ -22,8 +22,6 @@ type Config struct {
 	MaxDispatchAttempts      int64 `json:",optional" yaml:"MaxDispatchAttempts"`
 }
 
-func (c *Config) TelemetryConfig() *telemetry.Config { return c.Telemetry }
-
 func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 	client, err := httpprovider.New(cfg.Provider)
 	if err != nil {
@@ -53,6 +51,7 @@ func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 func main() {
 	jobs.MainWith("payments", "examples/payments/cmd/worker/worker.yaml", payworker.DefaultShutdown,
 		func(c *Config) postgres.Config { return c.Postgres },
+		func(c *Config) *telemetry.Config { return c.Telemetry },
 		runWithConfig,
 	)
 }
