@@ -79,7 +79,7 @@ cp "$src"/*.go "$src/booking.api" "$src/verify.sql" "$product/$app/"
 cp -R "$src/cmd" "$src/migrations" "$product/$app/"
 cp -R "$src/internal/app" "$src/internal/svc" "$product/$app/internal/"
 cp "$src/internal/handler/counthandler.go" "$src/internal/handler/reservations.go" "$product/$app/internal/handler/"
-for package in endpoint idempotency runtime postgres telemetry web; do
+for package in endpoint idempotency runtime secretfile tlsroots postgres telemetry web; do
   cp -R "$platform/$package" "$product/$platform/"
 done
 cp -R "$platform/identity/bearer" "$product/$platform/identity/"

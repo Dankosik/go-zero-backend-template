@@ -45,7 +45,7 @@ name=invitations
 svc=examples/$name
 dst="$product/$svc"
 mkdir -p "$dst" "$product/$p/identity" "$product/deploy"
-cp -R "$p"/{postgres,idempotency,telemetry} "$product/$p/"
+cp -R "$p"/{postgres,idempotency,secretfile,telemetry,tlsroots} "$product/$p/"
 cp -R "$p/identity/bearer" "$product/$p/identity/"
 cp -R "$svc"/{cmd,internal,migrations,invitations.api,verify.sql} "$dst/"
 cp deploy/postgres.sql "$product/deploy/"
@@ -100,7 +100,7 @@ Copy the Valkey client, display cache mechanism and server config into a product
 
 ```bash
 mkdir -p "$product/deploy"
-cp -R "$p/redis" "$product/$p/"
+cp -R "$p"/{redis,secretfile,tlsroots} "$product/$p/"
 cp deploy/valkey.conf "$product/deploy/"
 ```
 

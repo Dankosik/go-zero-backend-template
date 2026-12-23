@@ -32,7 +32,9 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		"internal/platform/postgres",
 		"internal/platform/recovery",
 		"internal/platform/runtime",
+		"internal/platform/secretfile",
 		"internal/platform/telemetry",
+		"internal/platform/tlsroots",
 		"internal/platform/web",
 	}
 	for _, rel := range platformDirs {
