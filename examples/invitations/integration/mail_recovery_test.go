@@ -1155,7 +1155,7 @@ func TestInvitationMailRecovery(t *testing.T) {
 
 	t.Run("providerErrorRedactionInterruptAndRemoteOnlyInspect", func(t *testing.T) {
 		const providerMarker = "private-mail-provider-response-marker"
-		_, delID := createInvitation(t, "provider-marker@example.test")
+		invID, delID := createInvitation(t, "provider-marker@example.test")
 		mailSrv.QueueFor(delID, mailtest.Action{DropAfterAccept: true})
 		runUntil(t, `SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$1`, delID)
 		stored, ok := mailSrv.ByKey(delID)
@@ -1316,6 +1316,45 @@ func TestInvitationMailRecovery(t *testing.T) {
 		if okRep.Status != "accepted" || okRep.AlreadyApplied || okRep.ProviderMessageID != stored.ID {
 			t.Fatalf("unexpected separate completion report: %+v", okRep)
 		}
+
+		t.Run("interruptDuringInspection", func(t *testing.T) {
+			inspect, err := json.Marshal(mailrecover.Approval{
+				ID: uuid.NewString(), DeliveryID: delID, Action: mailrecover.ActionInspect,
+				Actor: "ops-inv", Reason: "check confirmed delivery",
+			})
+			check(t, err)
+			check(t, os.WriteFile(approvalPath, inspect, 0o600))
+
+			holder, err := admin.Begin(ctx)
+			check(t, err)
+			defer func() { check(t, holder.Rollback(ctx)) }()
+			_, err = holder.Exec(ctx, "SELECT id FROM app.invitations WHERE id=$1 FOR UPDATE", invID)
+			check(t, err)
+
+			report, err := mailrecover.Inspect(ctx, workerPool, delID, handler)
+			check(t, err)
+			if report.Status != "accepted" || report.EligibilityReason != "mail_unavailable" {
+				t.Fatalf("source lock timeout: status=%q reason=%q", report.Status, report.EligibilityReason)
+			}
+
+			var out, diag bytes.Buffer
+			cmd := exec.CommandContext(ctx, recoverBin, "-f", okCfgPath)
+			cmd.Stdout, cmd.Stderr = &out, &diag
+			check(t, cmd.Start())
+			defer func() {
+				if cmd.ProcessState == nil {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+				}
+			}()
+			pgtest.AwaitSQL(t, admin, 5*time.Second, time.Millisecond,
+				`SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))`)
+			check(t, cmd.Process.Signal(syscall.SIGTERM))
+			if err := cmd.Wait(); err == nil || cmd.ProcessState.ExitCode() != 1 || out.Len() != 0 ||
+				strings.TrimSpace(diag.String()) != mailrecover.ErrUnavailable.Error() {
+				t.Fatalf("interrupted inspect: err=%v stdout bytes=%d stderr=%q", err, out.Len(), diag.String())
+			}
+		})
 	})
 
 	t.Run("remoteSourceDriftConflictVsUnavailable", func(t *testing.T) {

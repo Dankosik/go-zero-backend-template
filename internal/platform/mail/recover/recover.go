@@ -227,6 +227,9 @@ func Inspect(ctx context.Context, pool *pgxpool.Pool, deliveryID string, h Handl
 	}
 	report := buildReport(d, primary, len(jobs), prior)
 	populateDiagnostics(ctx, tx, d, h, &report)
+	if ctx.Err() != nil {
+		return Report{}, ErrUnavailable
+	}
 	return report, nil
 }
 

@@ -82,8 +82,15 @@ func Execute[R any](ctx context.Context, args []string, stdout, stderr io.Writer
 	}
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	file := flags.String("f", "", cmd.Usage)
-	if flags.Parse(args) != nil || flags.NArg() != 0 || strings.TrimSpace(*file) == "" {
+	var file string
+	flags.Func("f", cmd.Usage, func(value string) error {
+		if file != "" || strings.TrimSpace(value) == "" {
+			return ErrUsage
+		}
+		file = value
+		return nil
+	})
+	if flags.Parse(args) != nil || flags.NArg() != 0 || file == "" {
 		_, _ = fmt.Fprintln(stderr, safeError(cmd.PublicError, ErrUsage))
 		return 1
 	}
@@ -96,7 +103,7 @@ func Execute[R any](ctx context.Context, args []string, stdout, stderr io.Writer
 		timeout = defaultCommandTimeout
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	report, err := cmd.Run(runCtx, *file)
+	report, err := cmd.Run(runCtx, file)
 	cancel()
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, safeError(cmd.PublicError, err))
