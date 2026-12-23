@@ -27,11 +27,12 @@ func CheckMembership(ctx context.Context, db *pgxpool.Pool) error {
 func ReadMembership(parent context.Context, db *pgxpool.Pool, actor Actor) (Membership, error) {
 	ctx, cancel := local.OperationContext(parent, readTimeout)
 	defer cancel()
-	inv := Invitations{DB: db}
-	conn, err := inv.acquire(ctx)
+	obs := (Invitations{DB: db}).db()
+	conn, err := obs.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
 	if err != nil {
 		return Membership{}, sourceError(err)
 	}
+	defer conn.Release()
 	start := time.Now()
 	var m Membership
 	err = conn.QueryRow(ctx, membershipSQL, actor.TenantID, actor.PrincipalID).Scan(&m.Active, &m.CanInvite, &m.CanRead)
@@ -41,13 +42,13 @@ func ReadMembership(parent context.Context, db *pgxpool.Pool, actor Actor) (Memb
 		if errors.Is(err, pgx.ErrNoRows) {
 			observed = ErrForbidden
 		}
-		_ = inv.classifyAndObserve(ctx, "membership", start, observed)
+		_ = obs.Observe(ctx, "membership", start, observed)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Membership{}, ErrForbidden
 		}
 		return Membership{}, sourceError(err)
 	}
-	inv.observe(ctx, "membership", time.Since(start), nil, "none")
+	_ = obs.Observe(ctx, "membership", start, nil)
 	return m, nil
 }
 

@@ -16,6 +16,13 @@ import (
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
+)
+
+const (
+	draftAcquireTimeout       = 50 * time.Millisecond
+	draftSlowAcquireThreshold = 10 * time.Millisecond
+	draftReadTimeout          = 450 * time.Millisecond
 )
 
 var (
@@ -70,8 +77,22 @@ func (s Store) CheckReplay(ctx context.Context) error {
 	return err
 }
 
+func (s Store) draftDB() postgres.Observer {
+	return postgres.Observer{
+		Pool:    s.Pool,
+		Message: "orders draft postgres",
+	}
+}
+
 func (s Store) Lookup(ctx context.Context, req Request) (Response, error) {
-	return lookup(ctx, s.Pool, req)
+	readCtx, cancel := local.OperationContext(ctx, draftReadTimeout)
+	defer cancel()
+	conn, err := s.draftDB().Acquire(readCtx, draftAcquireTimeout, draftSlowAcquireThreshold)
+	if err != nil {
+		return Response{}, err
+	}
+	defer conn.Release()
+	return lookup(readCtx, conn, req)
 }
 
 type reader interface {
@@ -101,7 +122,12 @@ func lookup(ctx context.Context, db reader, req Request) (Response, error) {
 }
 
 func (s Store) Save(ctx context.Context, req Request, permit func() bool) (Response, error) {
-	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	conn, err := s.draftDB().Acquire(ctx, draftAcquireTimeout, draftSlowAcquireThreshold)
+	if err != nil {
+		return Response{}, err
+	}
+	defer conn.Release()
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return Response{}, err
 	}

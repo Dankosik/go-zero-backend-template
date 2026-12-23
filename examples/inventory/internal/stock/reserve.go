@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
@@ -35,17 +36,21 @@ func (s Store) Reserve(parent context.Context, actor Actor, req ReserveRequest) 
 	defer cancel()
 	work, stop := postgres.WorkContext(op, commitReserve)
 	defer stop()
-	if saved, found, err := s.lookupReservation(work, actor, req); err != nil || found {
+
+	db := s.db()
+	conn, err := db.Acquire(work, acquireTimeout, slowAcquireThreshold)
+	if err != nil {
+		return Reservation{}, "", err
+	}
+	defer conn.Release()
+
+	if saved, found, err := s.lookupReservation(work, db, conn, actor, req); err != nil || found {
 		if err != nil {
 			return Reservation{}, "", err
 		}
 		return saved, idempotency.OutcomeReplayed, nil
 	}
-	conn, err := s.acquire(work)
-	if err != nil {
-		return Reservation{}, "", err
-	}
-	result, err := postgres.Write(op, work, conn, s.writeResult, func(tx pgx.Tx) (reserveResult, bool, error) {
+	result, err := postgres.Write(op, work, conn, db.Report, func(tx pgx.Tx) (reserveResult, bool, error) {
 		res, changed, err := ReserveTx(work, tx, actor, req, s.Authorize)
 		if err != nil {
 			return reserveResult{}, false, err
@@ -152,36 +157,22 @@ func ReserveTx(ctx context.Context, tx pgx.Tx, actor Actor, req ReserveRequest, 
 	}, true, nil
 }
 
-func (s Store) lookupReservation(ctx context.Context, actor Actor, req ReserveRequest) (Reservation, bool, error) {
-	conn, err := s.acquire(ctx)
-	if err != nil {
-		return Reservation{}, false, err
-	}
-	released := false
-	defer func() {
-		if !released {
-			conn.Release()
-		}
-	}()
+func (s Store) lookupReservation(ctx context.Context, db postgres.Observer, conn *pgxpool.Conn, actor Actor, req ReserveRequest) (Reservation, bool, error) {
 	start := time.Now()
 	requested := Reservation{OrderID: req.OrderID, SKU: req.SKU, Quantity: req.Quantity, State: StateReserved}
 	if err := s.Authorize(ctx, conn, actor, ActionReserve, requested); err != nil {
-		released = true
 		conn.Release()
-		return Reservation{}, false, s.classifyAndObserve(ctx, "replay", start, err)
+		return Reservation{}, false, db.Observe(ctx, "replay", start, err)
 	}
 	saved, err := queryReservationByKey(ctx, conn, actor.TenantID, actor.PrincipalID, req.Key)
 	if errors.Is(err, pgx.ErrNoRows) {
-		released = true
-		conn.Release()
 		return Reservation{}, false, nil
 	}
 	if err == nil {
 		err = authorizeAndMatchReservation(ctx, conn, actor, req, saved, s.Authorize)
 	}
-	released = true
 	conn.Release()
-	if err := s.classifyAndObserve(ctx, "replay", start, err); err != nil {
+	if err := db.Observe(ctx, "replay", start, err); err != nil {
 		return Reservation{}, false, err
 	}
 	return saved, true, nil

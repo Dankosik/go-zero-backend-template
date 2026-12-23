@@ -165,6 +165,14 @@ func validateDecisionRequest(outcome Outcome, req DecisionRequest) error {
 	return nil
 }
 
+func (s Store) db() postgres.Observer {
+	return postgres.Observer{
+		Pool:     s.DB,
+		Message:  "inventory postgres",
+		MapError: mapStockError,
+	}
+}
+
 func (s Store) Get(parent context.Context, actor Actor, reservationID uuid.UUID) (Reservation, error) {
 	if !actor.Valid() || s.Authorize == nil {
 		return Reservation{}, ErrForbidden
@@ -177,14 +185,16 @@ func (s Store) Get(parent context.Context, actor Actor, reservationID uuid.UUID)
 	}
 	op, cancel := correlation.OperationContext(parent, readTimeout)
 	defer cancel()
-	conn, err := s.acquire(op)
+	db := s.db()
+	conn, err := db.Acquire(op, acquireTimeout, slowAcquireThreshold)
 	if err != nil {
 		return Reservation{}, err
 	}
 	defer conn.Release()
 	start := time.Now()
 	if err := s.Authorize(op, conn, actor, ActionRead, Reservation{}); err != nil {
-		return Reservation{}, s.classifyAndObserve(op, "read", start, err)
+		conn.Release()
+		return Reservation{}, db.Observe(op, "read", start, err)
 	}
 	res, err := queryReservationByID(op, conn, actor.TenantID, reservationID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -199,122 +209,50 @@ func (s Store) Get(parent context.Context, actor Actor, reservationID uuid.UUID)
 			}
 		}
 	}
-	if err := s.classifyAndObserve(op, "read", start, err); err != nil {
+	conn.Release()
+	if err := db.Observe(op, "read", start, err); err != nil {
 		return Reservation{}, err
 	}
 	return res, nil
 }
 
-func (s Store) acquire(ctx context.Context) (*pgxpool.Conn, error) {
-	start := time.Now()
-	conn, err := postgres.Acquire(ctx, s.DB, acquireTimeout)
-	if err == nil {
-		if elapsed := time.Since(start); elapsed >= slowAcquireThreshold {
-			s.observe(ctx, "acquire", elapsed, nil, "none")
-		}
-		return conn, nil
-	}
-	if ctx.Err() != nil {
-		return nil, s.classifyAndObserve(ctx, "acquire", start, err)
-	}
-	_, cause := postgres.Classify(ctx, err)
-	s.observe(ctx, "acquire", time.Since(start), ErrDependencyUnavailable, cause)
-	return nil, ErrDependencyUnavailable
-}
-
-func commandResult(ctx context.Context, err error) (string, error) {
-	kind, cause := postgres.Classify(ctx, err)
+func mapStockError(ctx context.Context, err error) postgres.Result {
+	kind, outcome, cause := postgres.TechnicalOutcome(ctx, err)
 	switch kind {
 	case postgres.Canceled:
-		return cause, context.Canceled
+		return postgres.Result{Outcome: outcome, Cause: cause, Err: context.Canceled}
 	case postgres.Timeout:
+		mapped := ErrDependencyTimeout
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return cause, errors.Join(ErrDependencyTimeout, context.DeadlineExceeded)
+			mapped = errors.Join(ErrDependencyTimeout, context.DeadlineExceeded)
 		}
-		return cause, ErrDependencyTimeout
+		return postgres.Result{Outcome: outcome, Cause: cause, Err: mapped}
 	case postgres.Unavailable:
-		return cause, ErrDependencyUnavailable
+		return postgres.Result{Outcome: outcome, Cause: cause, Err: ErrDependencyUnavailable}
 	case postgres.Target:
-		return cause, postgres.ErrTarget
+		return postgres.Result{Outcome: outcome, Cause: cause, Err: postgres.ErrTarget}
 	default:
 	}
 	switch {
-	case err == nil:
-		return cause, nil
 	case errors.Is(err, idempotency.ErrUnresolved):
-		return "unresolved", idempotency.ErrUnresolved
+		return postgres.Result{Outcome: "outcome_unknown", Cause: "unresolved", Err: idempotency.ErrUnresolved}
 	case errors.Is(err, idempotency.ErrMismatch):
-		return "mismatch", idempotency.ErrMismatch
+		return postgres.Result{Outcome: "mismatch", Cause: "mismatch", Err: idempotency.ErrMismatch}
 	case errors.Is(err, ErrInvalidInput):
-		return "invalid", ErrInvalidInput
+		return postgres.Result{Outcome: "invalid", Cause: "invalid", Err: ErrInvalidInput}
 	case errors.Is(err, ErrForbidden):
-		return "denied", ErrForbidden
+		return postgres.Result{Outcome: "denied", Cause: "denied", Err: ErrForbidden}
 	case errors.Is(err, ErrNotFound):
-		return "not_found", ErrNotFound
+		return postgres.Result{Outcome: "not_found", Cause: "not_found", Err: ErrNotFound}
 	case errors.Is(err, ErrUnavailable):
-		return "unavailable", ErrUnavailable
+		return postgres.Result{Outcome: "conflict", Cause: "unavailable", Err: ErrUnavailable}
 	case errors.Is(err, ErrAlreadyConfirmed):
-		return "already_confirmed", ErrAlreadyConfirmed
+		return postgres.Result{Outcome: "conflict", Cause: "already_confirmed", Err: ErrAlreadyConfirmed}
 	case errors.Is(err, ErrAlreadyReleased):
-		return "already_released", ErrAlreadyReleased
+		return postgres.Result{Outcome: "conflict", Cause: "already_released", Err: ErrAlreadyReleased}
+	default:
+		return postgres.Result{Outcome: "failed", Cause: cause, Err: errQuery}
 	}
-	return cause, errQuery
-}
-
-func (s Store) classifyAndObserve(ctx context.Context, phase string, start time.Time, err error) error {
-	cause, result := commandResult(ctx, err)
-	s.observe(ctx, phase, time.Since(start), result, cause)
-	return result
-}
-
-func (s Store) writeResult(ctx context.Context, phase string, start time.Time, err error) error {
-	if phase == "commit" || phase == "rollback" {
-		_, cause := postgres.Classify(ctx, err)
-		s.observe(ctx, phase, time.Since(start), err, cause)
-		return err
-	}
-	if err != nil {
-		return s.classifyAndObserve(ctx, phase, start, err)
-	}
-	if phase == "write" {
-		s.observe(ctx, phase, time.Since(start), nil, "none")
-	}
-	return nil
-}
-
-func outcomeLabel(err error) string {
-	switch {
-	case err == nil:
-		return "ok"
-	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		return "outcome_unknown"
-	case errors.Is(err, ErrForbidden):
-		return "denied"
-	case errors.Is(err, idempotency.ErrMismatch):
-		return "mismatch"
-	case errors.Is(err, ErrInvalidInput):
-		return "invalid"
-	case errors.Is(err, ErrUnavailable), errors.Is(err, ErrAlreadyConfirmed), errors.Is(err, ErrAlreadyReleased):
-		return "conflict"
-	case errors.Is(err, postgres.ErrCommitAborted):
-		return "aborted"
-	case errors.Is(err, ErrNotFound):
-		return "not_found"
-	case errors.Is(err, ErrDependencyUnavailable), errors.Is(err, postgres.ErrTarget):
-		return "unavailable"
-	case errors.Is(err, ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):
-		return "timeout"
-	case errors.Is(err, context.Canceled):
-		return "canceled"
-	}
-	return "failed"
-}
-
-func (s Store) observe(ctx context.Context, phase string, elapsed time.Duration, result error, cause string) {
-	if s.DB == nil {
-		return
-	}
-	postgres.Observe(ctx, s.DB, "inventory postgres", phase, elapsed, outcomeLabel(result), cause)
 }
 
 func withOperationRef(parent context.Context, actor Actor, action Action, key uuid.UUID) context.Context {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
@@ -12,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 type Delivery struct {
@@ -59,10 +61,23 @@ type ServiceContext struct {
 	AfterReserve func(context.Context, pgx.Tx, string) error
 }
 
-func CustomerID(ctx context.Context, pool *pgxpool.Pool, issuer, subject string) (uuid.UUID, error) {
+func CustomerID(parent context.Context, pool *pgxpool.Pool, issuer, subject string) (uuid.UUID, error) {
+	ctx, cancel := correlation.OperationContext(parent, readTimeout)
+	defer cancel()
+	db := bookingDB(pool)
+	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	defer conn.Release()
+	start := time.Now()
 	var id uuid.UUID
-	err := pool.QueryRow(ctx, "SELECT account_id FROM customers WHERE issuer = $1 AND subject = $2", issuer, subject).Scan(&id)
-	return id, err
+	err = conn.QueryRow(ctx, "SELECT account_id FROM customers WHERE issuer = $1 AND subject = $2", issuer, subject).Scan(&id)
+	conn.Release()
+	if err := db.Observe(ctx, "read", start, err); err != nil {
+		return uuid.Nil, err
+	}
+	return id, nil
 }
 
 const ReservationProjection = `SELECT c.account_id, c.issuer, c.subject,
