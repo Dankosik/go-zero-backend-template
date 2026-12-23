@@ -23,7 +23,11 @@ func TestInvitationObligations(t *testing.T) {
 				GRANT USAGE ON SCHEMA app TO invitations_worker;
 				ALTER ROLE invitations_worker IN DATABASE invitations SET search_path = app, pg_temp;
 				COMMIT;`)
-			i.migrate(t, "invitations", "applied=3")
+			wantApplied := "applied=3"
+			if profile == "events" {
+				wantApplied = "applied=4"
+			}
+			i.migrate(t, "invitations", wantApplied)
 			for _, checkFile := range []string{"verify.sql", profile + "/verify.sql"} {
 				bad := *i.lab
 				bad.checkout = t.TempDir()

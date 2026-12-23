@@ -10,11 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
 
 	"example.com/backend/examples/invitations/events/audit"
+	"example.com/backend/examples/invitations/events/contract"
 	"example.com/backend/examples/invitations/events/producer"
 	"example.com/backend/examples/invitations/events/worker"
 	"example.com/backend/internal/platform/event"
@@ -250,5 +252,17 @@ func verifyAudit(t *testing.T, ctx context.Context, db *pgtest.Cluster, server *
 	}
 	consume(ack.Sequence)
 	expect(t, admin, "SELECT count(*)=1 FROM app.inbox_quarantine WHERE event_id=$1 AND failure_code='conflict' AND stream_sequence=$2 AND original_payload=$3", id, ack.Sequence, data)
+	expect(t, admin, oneEffect, id, invitation)
+
+	unsupportedID, err := uuid.NewV7()
+	check(t, err)
+	v2 := contract.Created
+	v2.Type = "example.invitations.created.v2"
+	v2Msg, err := v2.Encode(unsupportedID.String(), other, 1, time.Now(), data)
+	check(t, err)
+	v2Ack, err := publisher.Publish(ctx, contract.Stream, &nats.Msg{Subject: v2Msg.Subject, Header: v2Msg.Header, Data: v2Msg.Data})
+	check(t, err)
+	consume(v2Ack.Sequence)
+	expect(t, admin, "SELECT count(*)=1 FROM app.inbox_quarantine WHERE event_id=$1 AND failure_code='incompatible' AND stream_sequence=$2", unsupportedID.String(), v2Ack.Sequence)
 	expect(t, admin, oneEffect, id, invitation)
 }
