@@ -11,9 +11,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/rivertype"
 
 	"example.com/backend/internal/platform/event"
+	jobrepair "example.com/backend/internal/platform/jobs/repair"
 	"example.com/backend/internal/platform/outbox/record"
 )
 
@@ -140,17 +140,14 @@ func (c Case) Retry(ctx context.Context, client *river.Client[pgx.Tx], evidence 
 	if !c.Matches(evidence) || c.Confirmed || evidence.Accepted != 0 {
 		return ErrIneligible
 	}
-	job, err := client.JobRetryTx(ctx, c.locked, c.jobID)
-	if errors.Is(err, rivertype.ErrNotFound) {
+	_, err := jobrepair.RetryTx(ctx, c.locked, client, jobrepair.Target{
+		ID:      c.jobID,
+		Kind:    outbox.Kind,
+		Queue:   outbox.Queue,
+		Attempt: c.Attempt,
+	})
+	if errors.Is(err, jobrepair.ErrNotFound) || errors.Is(err, jobrepair.ErrRunning) || errors.Is(err, jobrepair.ErrMismatch) {
 		return ErrIneligible
 	}
-	if err != nil {
-		return err
-	}
-	if job.ID != c.jobID || job.State != rivertype.JobStateAvailable ||
-		job.Kind != outbox.Kind || job.Queue != outbox.Queue || job.Attempt != c.Attempt ||
-		job.FinalizedAt != nil || job.MaxAttempts <= job.Attempt {
-		return ErrIneligible
-	}
-	return nil
+	return err
 }
