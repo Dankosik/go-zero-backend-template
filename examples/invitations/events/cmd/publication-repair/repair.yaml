@@ -1,0 +1,15 @@
+Postgres:
+  Address: postgres.test:5432
+  Database: invitations
+  User: invitations_worker
+  PasswordFile: /config/password
+  CAFile: /config/ca.crt
+  MaxConns: 1
+JetStream:
+  URL: tls://broker.test:4222
+  CAFile: /config/broker_ca.crt
+  CertFile: /config/invitations_recovery.crt
+  KeyFile: /config/invitations_recovery.key
+  InboxPrefix: _INBOX.invitations_recovery
+Operator: ops-invitations
+ApprovalFile: /config/approval.json
