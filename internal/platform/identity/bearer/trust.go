@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 
+	"example.com/backend/internal/platform/endpoint"
 	"example.com/backend/internal/platform/tlsroots"
 )
 
@@ -44,7 +46,8 @@ func (s TrustSource) Validate() error {
 	if !validIssuer(s.Issuer) {
 		return fmt.Errorf("identity issuer must be a canonical HTTPS realm URL: %w", ErrConfig)
 	}
-	if s.CAFile == "" || s.CAFile == "system" {
+	caFile := strings.TrimSpace(s.CAFile)
+	if caFile == "" || caFile == "system" {
 		return fmt.Errorf("identity CA file is required: %w", ErrConfig)
 	}
 	return nil
@@ -142,16 +145,26 @@ func NewTrust(cfg Config) (*Trust, error) {
 func validIssuer(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.String() != raw ||
-		strings.HasSuffix(u.Host, ":") || strings.ContainsAny(raw, "?#%*;") || path.Clean(u.Path) != u.Path {
+		strings.HasSuffix(u.Host, ":") || strings.ContainsAny(raw, "?#%*;") || path.Clean(u.Path) != u.Path ||
+		!validIssuerHost(u) {
 		return false
 	}
 	if port := u.Port(); port != "" {
 		n, err := strconv.ParseUint(port, 10, 16)
-		if err != nil || n == 0 {
+		if err != nil || n == 0 || port[0] == '0' {
 			return false
 		}
 	}
 	return path.Base(path.Dir(u.Path)) == "realms"
+}
+
+func validIssuerHost(u *url.URL) bool {
+	host := u.Hostname()
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.String() == host && ip.Zone() == "" && !ip.IsUnspecified() && !ip.Is4In6() && !ip.IsMulticast() &&
+			ip.Is6() == strings.HasPrefix(u.Host, "[")
+	}
+	return !strings.HasPrefix(u.Host, "[") && endpoint.DNSName(host)
 }
 
 type closedTransport struct{}

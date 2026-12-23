@@ -450,3 +450,103 @@ func TestServiceOnlyInterceptor(t *testing.T) {
 		t.Fatal("AllowedMetadata accepted unknown header")
 	}
 }
+
+func TestRPCTLSRejectsSystemCAAndUnusableDNSNames(t *testing.T) {
+	dir := certificates(t, time.Now())
+	caPEM, err := os.ReadFile(filepath.Join(dir, "ca.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("system_ca_even_if_file_exists", func(t *testing.T) {
+		work := t.TempDir()
+		if err := os.WriteFile(filepath.Join(work, "system"), caPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(work)
+		files := TLS{
+			CAFile:   "system",
+			CertFile: filepath.Join(dir, "server.pem"),
+			KeyFile:  filepath.Join(dir, "server.key"),
+		}
+		if creds, err := files.Credentials([]string{"quotes.test"}, x509.ExtKeyUsageServerAuth); err == nil || creds != nil {
+			t.Fatalf("Credentials accepted CAFile=system: creds=%v err=%v", creds, err)
+		}
+	})
+
+	t.Run("wildcard_and_noncanonical_leaf_sans", func(t *testing.T) {
+		now := time.Now()
+		caPub, caKey, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		caTmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			NotBefore:             now.Add(-time.Minute),
+			NotAfter:              now.Add(time.Hour),
+			IsCA:                  true,
+			BasicConstraintsValid: true,
+			KeyUsage:              x509.KeyUsageCertSign,
+		}
+		caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caPub, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		caCert, err := x509.ParseCertificate(caDER)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outDir := t.TempDir()
+		caPath := filepath.Join(outDir, "ca.pem")
+		if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name string
+			sans []string
+			ok   bool
+		}{
+			{"wildcard_only", []string{"*.backend.internal"}, false},
+			{"uppercase_only", []string{"SERVER.TEST"}, false},
+			{"mixed_wildcard_and_canonical", []string{"*.backend.internal", "server.test"}, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				leafPub, leafKey, err := ed25519.GenerateKey(rand.Reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				leafTmpl := &x509.Certificate{
+					SerialNumber: big.NewInt(2),
+					NotBefore:    now.Add(-time.Minute),
+					NotAfter:     now.Add(time.Hour),
+					DNSNames:     tc.sans,
+					KeyUsage:     x509.KeyUsageDigitalSignature,
+					ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+				}
+				leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, leafPub, caKey)
+				if err != nil {
+					t.Fatal(err)
+				}
+				keyDER, err := x509.MarshalPKCS8PrivateKey(leafKey)
+				if err != nil {
+					t.Fatal(err)
+				}
+				certPath := filepath.Join(outDir, tc.name+".pem")
+				keyPath := filepath.Join(outDir, tc.name+".key")
+				if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				creds, err := (TLS{CAFile: caPath, CertFile: certPath, KeyFile: keyPath}).Credentials([]string{"quotes.test"}, x509.ExtKeyUsageServerAuth)
+				if tc.ok && (err != nil || creds == nil) {
+					t.Fatalf("expected valid creds, got (%v, %v)", creds, err)
+				}
+				if !tc.ok && (err == nil || creds != nil) {
+					t.Fatalf("expected refusal for %v, got (%v, %v)", tc.sans, creds, err)
+				}
+			})
+		}
+	})
+}
