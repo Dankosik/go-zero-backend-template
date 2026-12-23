@@ -156,13 +156,24 @@ type attemptState struct {
 	workCompleted bool
 	workPanicked  bool
 	workErr       error
-	nextCalls     int
 	nextCompleted bool
 	nextPanicked  bool
 	nextErr       error
 	mwPanicked    bool
 	mwErr         error
 	duplicateNext bool
+}
+
+func (s *attemptState) guardNext(next func(context.Context) error) func(context.Context) error {
+	called := false
+	return func(ctx context.Context) error {
+		if called {
+			s.duplicateNext = true
+			return errFailed
+		}
+		called = true
+		return next(ctx)
+	}
 }
 
 type boundedWorker[T river.JobArgs] struct {
@@ -424,12 +435,7 @@ func (a admission) work(
 		span.End()
 		recordAttemptTelemetry(spanCtx, job, start, elapsed, outcome, reason, exhausted)
 	}()
-	guardedNext := func(innerCtx context.Context) (innerErr error) {
-		if state.nextCalls > 0 {
-			state.duplicateNext = true
-			return errFailed
-		}
-		state.nextCalls++
+	run := func(innerCtx context.Context) (innerErr error) {
 		if innerCtx == nil {
 			innerCtx = attemptCtx
 		} else if innerCtx.Value(attemptStateKey{}) == nil {
@@ -451,15 +457,13 @@ func (a admission) work(
 		panicked = false
 		return innerErr
 	}
-	run := guardedNext
 	if workerMW != nil {
 		mws := workerMW(job)
 		for _, mw := range slices.Backward(mws) {
 			if mw == nil {
 				return errFailed
 			}
-			prev := run
-			current := mw
+			prev := state.guardNext(run)
 			run = func(innerCtx context.Context) (mwErr error) {
 				panicked := true
 				defer func() {
@@ -471,7 +475,7 @@ func (a admission) work(
 						state.mwErr = mwErr
 					}
 				}()
-				mwErr = current.Work(innerCtx, job, prev)
+				mwErr = mw.Work(innerCtx, job, prev)
 				panicked = false
 				return mwErr
 			}
@@ -500,13 +504,21 @@ func reconcileAttempt(ctx context.Context, state *attemptState, panicked bool, e
 		}
 		return "success", nil
 	}
+	var workOutcome string
+	var workClassified error
+	if state.workErr != nil {
+		workOutcome, workClassified = classifyFailure(ctx, state.workErr)
+		if workOutcome == "cancelled" {
+			return workOutcome, workClassified
+		}
+	}
 	if panicked || state.workPanicked || state.nextPanicked || state.mwPanicked {
 		return "panic", errPanic
 	}
 	if err == nil {
 		switch {
 		case state.workErr != nil:
-			err = state.workErr
+			return workOutcome, workClassified
 		case state.nextErr != nil:
 			err = state.nextErr
 		case state.mwErr != nil:
@@ -516,11 +528,8 @@ func reconcileAttempt(ctx context.Context, state *attemptState, panicked bool, e
 		}
 	}
 	outcome, classified := classifyFailure(ctx, err)
-	if state.workErr != nil {
-		workOutcome, workClassified := classifyFailure(ctx, state.workErr)
-		if (outcome == "interrupted" && workOutcome != "interrupted") || (outcome != "cancelled" && workOutcome == "cancelled") {
-			return workOutcome, workClassified
-		}
+	if outcome == "interrupted" && state.workErr != nil && workOutcome != "interrupted" {
+		return workOutcome, workClassified
 	}
 	return outcome, classified
 }
