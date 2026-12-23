@@ -12,7 +12,9 @@ Use `delegation` only when a downstream unary RPC service must act on behalf of 
 
 `Exchanger.Exchange` intersects requested scopes against the verified incoming user token before contacting Keycloak, requires a nonempty subject `sid`, enforces `RequireTransportSecurity() == true`, verifies the returned JWT locally, and redacts raw credentials from formatting and marshaling.
 
-On writes, only errors accompanied by [`MarkUncommitted`](http.go) (`write-outcome: uncommitted` trailer from pre-handler admission/drain/delegation checks or confirmed pre-commit database failures) map to `503 dependency_unavailable` or `504 timeout`; any unconfirmed `Unavailable`, `ResourceExhausted` or `DeadlineExceeded` stays `500 outcome_unknown`.
+The [peer server](../peer/server.go) bounds the request read before the unary interceptor checks admission. A busy or draining server rejects a complete request before the handler and sends `write-outcome: uncommitted`. The owner can also set this trailer with [`MarkUncommitted`](http.go) after a confirmed database abort.
+
+For writes, the portal maps `Unavailable` and `ResourceExhausted` with that trailer to `503 dependency_unavailable`, and `DeadlineExceeded` with it to `504 timeout`. Without the trailer these statuses yield `500 outcome_unknown`. Recover with the original operation key and payload. The client's `budget_exhausted` diagnostic means the stage ran out of time before dispatch while the caller was still live. It supplies no server trailer.
 
 ## Receiver side
 
