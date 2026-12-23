@@ -52,6 +52,7 @@ func main() {
 				return payrecover.Handler{}, err
 			}
 			h.Verify = func(ctx context.Context, paymentID, providerChargeID string) (provider.VerifiedCharge, error) {
+				defer opClient.CloseIdleConnections()
 				return opClient.VerifyCharge(ctx, paymentID, providerChargeID)
 			}
 		}

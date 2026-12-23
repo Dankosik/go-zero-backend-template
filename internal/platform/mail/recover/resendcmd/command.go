@@ -40,6 +40,7 @@ func (c *Config) Handler(h mailrecover.Handler) (mailrecover.Handler, error) {
 			return mailrecover.Handler{}, err
 		}
 		h.Verify = func(ctx context.Context, deliveryID, providerMessageID string) (mailrecover.VerifiedMessage, error) {
+			defer opClient.CloseIdleConnections()
 			status, err := opClient.VerifyDelivery(ctx, deliveryID, providerMessageID)
 			if err != nil {
 				return mailrecover.VerifiedMessage{}, err

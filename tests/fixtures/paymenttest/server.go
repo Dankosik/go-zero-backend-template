@@ -30,21 +30,24 @@ import (
 var SchemaSQL string
 
 type ChargeAction struct {
-	Status           int
-	ErrorCode        string
-	Processing       bool
-	DeclineCode      string
-	VisibleDelay     time.Duration
-	DelayAfterCommit time.Duration
-	DropAfterCommit  bool
-	InvalidJSON200   bool
-	Started          chan<- struct{}
-	Committed        chan<- struct{}
-	Block            <-chan struct{}
+	Status               int
+	ErrorCode            string
+	ChargeID             string
+	Processing           bool
+	DeclineCode          string
+	VisibleDelay         time.Duration
+	DelayAfterCommit     time.Duration
+	DropAfterCommit      bool
+	RawReply             string
+	HoldCommittedAttempt chan<- string
+	Started              chan<- struct{}
+	Committed            chan<- struct{}
+	Block                <-chan struct{}
 }
 
 type InquiryAction struct {
 	HoldUntilDisconnect chan<- struct{}
+	RawReply            string
 	Status              int
 	ErrorCode           string
 	MismatchAmount      bool
@@ -378,6 +381,10 @@ func (s *Server) handleInquiryByRef(w http.ResponseWriter, r *http.Request, acco
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	if act.RawReply != "" {
+		_, _ = io.WriteString(w, act.RawReply)
+		return
+	}
 	_ = json.NewEncoder(w).Encode(struct {
 		Charges []wireCharge `json:"charges"`
 	}{Charges: charges})
@@ -578,6 +585,9 @@ func (s *Server) handleCharge(w http.ResponseWriter, r *http.Request, accountID 
 		return
 	}
 	chargeID := fmt.Sprintf("chg_%06d", seq)
+	if act.ChargeID != "" {
+		chargeID = act.ChargeID
+	}
 	visibleDelaySec := act.VisibleDelay.Seconds()
 	var settledAt *time.Time
 	err = tx.QueryRow(r.Context(), `INSERT INTO app.provider_charges
@@ -622,6 +632,14 @@ func (s *Server) handleCharge(w http.ResponseWriter, r *http.Request, accountID 
 	if hasAct && act.Committed != nil {
 		close(act.Committed)
 	}
+	if act.HoldCommittedAttempt != nil {
+		select {
+		case act.HoldCommittedAttempt <- r.Header.Get("X-Attempt-Id"):
+			<-r.Context().Done()
+		case <-r.Context().Done():
+		}
+		return
+	}
 	if hasAct && act.DelayAfterCommit > 0 {
 		timer := time.NewTimer(act.DelayAfterCommit)
 		defer timer.Stop()
@@ -634,9 +652,9 @@ func (s *Server) handleCharge(w http.ResponseWriter, r *http.Request, accountID 
 	if hasAct && act.DropAfterCommit {
 		panic(http.ErrAbortHandler)
 	}
-	if hasAct && act.InvalidJSON200 {
+	if act.RawReply != "" {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":""}`))
+		_, _ = io.WriteString(w, act.RawReply)
 		return
 	}
 

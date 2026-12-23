@@ -47,6 +47,14 @@ A reference to a ticket or a report alone cannot finalize a potentially dispatch
 
 If a definitive refusal such as HTTP 429 exhausts the job, the payment stays `retryable` with a positive dispatch count. Use `retry_pre_dispatch` within the operator budget. After `pay_by` this lets the worker record `expired_before_dispatch` without another POST. This path requires no outstanding uncertainty and no charge ID.
 
+### Recover a charge whose stored ID cannot be used in a URL
+
+An older worker could save an ID such as `chg/1` or `chg\1` from a `processing` reply. A worker encountering that ID stops in `needs_reconciliation`. Keep the reservation on hold. Preserve the stored ID, provider scope and payment ID. Never clear or replace the charge ID to retry the payment.
+
+1. Use `inspect` to obtain the exact stored ID, status and attempt counts. Wait for the worker to stop and check the original provider account.
+2. With the read-only operator key, submit `confirm_succeeded` or `confirm_declined` for the stored ID with `require_provider_check: true`. Supply the provider's exact decline code for a decline. For a bounded ID that cannot be used in a path, [VerifyCharge](httpprovider/client.go) uses only `GET /v1/charges?merchant_ref={payment_id}`. It requires a single matching charge and an exact ID match. [Recovery](recover/recover.go) checks the terminal outcome and rechecks the ID on the locked payment before recording the audited fact. A reference match cannot introduce a new unusable ID.
+3. If the operator client disables reference lookup, or the result is absent, ambiguous, still processing or inconsistent, leave the payment open. Obtain matching ledger evidence from the original provider before trying confirmation again.
+
 ## Schema history and Variant A upgrade boundary
 
 Stop old API processes, workers and recovery commands before changing the schema. Let in-flight calls drain, apply the migrations, run `verify.sql` and start the new binaries only after it succeeds. Old workers cannot supply the tenant required on new facts. The new worker checks for the correlation columns before claiming work. For legacy payments without an order, reconcile the original reservation with its owner before using any outcome for fulfilment or compensation. Never guess an order or replay an external charge to fill missing history.
@@ -97,13 +105,26 @@ WHERE p.status NOT IN ('succeeded', 'declined')
 ORDER BY p.created_at;
 ```
 
+## Payment HTTP adapter contract
+
+The [HTTP provider adapter](httpprovider/client.go) enforces transport boundaries before the [worker](worker/worker.go) or [recovery handler](recover/recover.go) decides the next state transition:
+
+* **Provider evidence.** The adapter accepts additional JSON fields and rejects duplicate names, including escaped duplicates. A 400 or 422 POST response needs an unambiguous, nonempty JSON error code before the worker can record a definitive rejection. Empty or plain-text 401, 403 and 429 responses retain their configuration or rate-limit classification. A 409 without a code remains a conflict. A 404 inquiry can have an empty body or a JSON `not_found` code. The adapter retains the original outbound JSON encoding and hashes the payment ID, a zero byte and the exact POST body.
+* **Charge identity.** New IDs from a POST or reference lookup must also work in a subsequent lookup by ID. They must be nonempty, at most 256 bytes, free of surrounding whitespace and control characters, and contain none of `/`, `\`, `?` or `#`. The path segments `.` and `..` are invalid. An unusable response ID leaves the payment unresolved without saving that ID.
+* **Transport and single-dispatch guards:** requires `https://` with valid host and port syntax, rejects control characters in API keys and request headers (`Idempotency-Key`, `X-Attempt-Id`), disables environment proxies (`Proxy: nil`), enforces TLS 1.2 or newer over HTTP/1.1 and HTTP/2, disables automatic redirects (`http.ErrUseLastResponse`) so `Authorization` and `payment_token` never reach a redirect target, caps response reads at 32 KiB, and sets `GetBody = nil` on non-empty `POST /v1/charges` requests so `net/http.Transport` never issues a hidden retry after a dropped reused keep-alive reply. Commands own the client and call `CloseIdleConnections()` on shutdown or after operator verification.
+* **Fact-based pre-send vs unconfirmed errors:** `sendCharge` returns `OutcomeUnavailablePreSend` (keeping a fresh payment `retryable` without unnecessary manual escalation) only when the caller context is already done before `http.Client.Do` or when a single connection-acquisition attempt fails positively during TCP dial, DNS resolution or TLS handshake with zero connection acquisition (`GotConn`), body read, write progress or completed TLS handshake. Any failure after connection acquisition, body read, multiple connection-acquisition attempts, timeout, redirect, oversized reply or lost response fails closed to `OutcomeUnconfirmed` (`uncertain`, then read-only inquiry). Absence of `httptrace` write callbacks never proves non-dispatch, and a later dial error cannot erase a prior attempt.
+* **Five-way `Inquire` classification:** separates confirmed terminal results (`succeeded`, `declined`), temporarily absent records (`Found: false` on `404` or `{"charges":[]}`), in-progress charges (`processing`), unavailable inquiries (lost `GET` reply after reaching the provider, read timeout, `3xx`, `401`/`403`, `429`, `5xx`), and inconsistent evidence (malformed or path-traversal `provider_charge_id` rejected before dialing, mismatched `provider_charge_id` or `merchant_ref`, duplicate charges, malformed or non-uppercase currency, contradictory `decline_code` on `succeeded`/`processing`, missing `charges` key, malformed JSON or oversized reply). A lost `GET` reply returns `OutcomeInquiryUnavailable` and never proves absence of a charge; `worker` and `recover` also match `amount_minor`, `currency` and `dedupe_scope` against PostgreSQL before emitting a terminal fact.
+* **Sanitized errors and telemetry:** adapter errors return static domain reason codes without raw provider bodies, redirect `Location` targets, API keys, `payment_token` values or private transport messages, and `Client` redacts its fields in `fmt` and `slog` output.
+
+The [reconciliation suite](integration/payment_reconciliation_test.go) checks `X-Attempt-Id` against the active PostgreSQL attempt after the simulator commits and before killing the worker. It counts provider POSTs, inquiries and debits separately across restart. It also checks missing facts during invalid responses, recovery by reference and operator confirmation of a stored legacy ID.
+
 ## Simulator guarantees requiring live provider verification
 
 Local tests exercise a disposable PostgreSQL-backed HTTPS simulator with synthetic data only. Before enabling a real payment gateway, separately verify:
 
-1. Actual `Idempotency-Key` retention window, post-expiry behavior, concurrent-key serialization and `500` caching semantics.
-2. Availability, consistency and indexing lag of read-only lookup by `merchant_ref`.
-3. Account, sandbox/live and regional scoping of keys and `merchant_ref` uniqueness.
+1. Actual `Idempotency-Key` retention window, post-expiry behavior, concurrent-key serialization, key-rotation scope and `500`/timeout caching semantics.
+2. Availability, consistency, read-after-write lag and error status codes (`404` vs empty list) of read-only lookup by `merchant_ref` and by `provider_charge_id`.
+3. Account, sandbox/live, regional and endpoint-path scoping of keys and `merchant_ref` uniqueness, plus TLS/HTTP/2 and redirect behavior behind the provider's edge.
 4. Asynchronous flows (3DS/SCA, auth/capture, webhooks, late reversals and chargebacks), PCI-DSS tokenization boundaries and live rate limits.
 
 ## Verify locally
