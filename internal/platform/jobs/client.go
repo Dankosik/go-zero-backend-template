@@ -93,6 +93,10 @@ func StartupReason(err error) string {
 		return ErrAccess.Error()
 	case errors.Is(err, ErrDrainTimeout):
 		return ErrDrainTimeout.Error()
+	case errors.Is(err, context.Canceled):
+		return "startup_canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "startup_timeout"
 	default:
 		return errStartup.Error()
 	}
@@ -202,23 +206,44 @@ func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	if err := pool.QueryRow(ctx, `SELECT EXISTS (
 		SELECT FROM app.river_job WHERE kind <> ALL($1::text[])
 	)`, r.kinds).Scan(&unknown); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return errStartup
 	}
 	if unknown {
 		return ErrUnknownKind
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := client.Start(ctx); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return errStartup
+	}
+	if startErr := ctx.Err(); startErr != nil {
+		timer := time.NewTimer(drain)
+		defer timer.Stop()
+		select {
+		case <-client.Stopped():
+			return startErr
+		case <-timer.C:
+			return ErrDrainTimeout
+		}
 	}
 	select {
 	case <-client.Stopped():
 		return nil
 	case <-ctx.Done():
 	}
+	timer := time.NewTimer(drain)
+	defer timer.Stop()
 	select {
 	case <-client.Stopped():
 		return nil
-	case <-time.After(drain):
+	case <-timer.C:
 		return ErrDrainTimeout
 	}
 }

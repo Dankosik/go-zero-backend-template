@@ -58,4 +58,32 @@ func TestWorkerRefusesEmptyRegistryAndEarlyStop(t *testing.T) {
 	if err := jobs.Run(ctx, nil, registry); !errors.Is(err, context.Canceled) {
 		t.Fatalf("pre-cancelled start returned %v", err)
 	}
+	expired, expireCancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer expireCancel()
+	if err := jobs.Run(expired, nil, registry); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("pre-expired start returned %v", err)
+	}
+}
+
+func TestStartupReasonDistinguishesInterruptionsFromDependencyFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"config", jobs.ErrConfig, "worker_config_invalid"},
+		{"registry", jobs.ErrRegistry, "job_registry_invalid"},
+		{"unknown_kind", jobs.ErrUnknownKind, "job_kind_unregistered, restore a worker with compatible job decoders before retrying"},
+		{"access", jobs.ErrAccess, "job_access_check_failed"},
+		{"drain_timeout", jobs.ErrDrainTimeout, "job_drain_timeout"},
+		{"canceled", context.Canceled, "startup_canceled"},
+		{"deadline", context.DeadlineExceeded, "startup_timeout"},
+		{"unknown", errors.New("raw sql secret"), "job_startup_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := jobs.StartupReason(tc.err); got != tc.want {
+				t.Fatalf("StartupReason(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
+	}
 }
