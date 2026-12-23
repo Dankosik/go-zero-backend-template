@@ -35,6 +35,7 @@ import (
 	"example.com/backend/internal/platform/outbox/record"
 	outboxrepair "example.com/backend/internal/platform/outbox/repair"
 	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/internal/platform/runtime"
@@ -120,8 +121,8 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 	check(t, rpcProc.cmd.Start())
 	t.Cleanup(func() { rpcProc.stop(t) })
 
-	workerConn, err := peer.ConnectWorkerTLS("invitations", 64<<10,
-		local.Peer{Target: rpcAddr, TimeoutMillis: 1500},
+	workerConn, err := rpcclient.ConnectWorkerTLS("invitations", 64<<10,
+		rpcclient.Target{Target: rpcAddr, TimeoutMillis: 1500},
 		peer.TLS{
 			CAFile:   filepath.Join(workDir, "ca.pem"),
 			CertFile: filepath.Join(workDir, "mail-worker.test.pem"),
@@ -131,7 +132,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 	)
 	check(t, err)
 	defer workerConn.Close()
-	awaitCond(t, ctx, "mail RPC ready", func() bool { return peer.Ready(ctx, workerConn) })
+	awaitCond(t, ctx, "mail RPC ready", func() bool { return rpcclient.Ready(ctx, workerConn) })
 	sourceClient := invmailv1.NewInvitationsMailServiceClient(workerConn)
 
 	mailSrv := mailtest.Start(t)
