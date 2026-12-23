@@ -11,6 +11,10 @@ Use this package only when the product places HTTP entry and invitation ownershi
 3. **Mail lookup (`ServiceOnly` mTLS, [`mailserver/`](mailserver/server.go)):** exposes `InvitationsMailService.GetInvitationMailData` ([`invitations_mail.proto`](api/proto/invitations/mail/v1/invitations_mail.proto)) to the event-driven [mail worker](../events/mail/README.md) over `peer.NewTLSServer` without user JWTs or Keycloak. Rejects unlisted mTLS peers, unlisted methods and any `authorization` or unexpected metadata, omits `recipient_email` when the invitation is revoked, and delegates reads to `svc.Invitations.MailSource`.
 4. **Background workers:** local River dispatch, Outbox relay and `ServiceOnly` mail lookup remain independent of live user sessions and delegation tokens.
 
+## Recover a failed write
+
+The [owner](server.go) marks a [confirmed commit abort](../../../internal/platform/postgres/README.md#further-boundaries) as uncommitted. With that trailer, the portal returns `503 dependency_unavailable` or `504 timeout` if the deadline expired before commit. An unknown commit or a lost reply leaves the result pending. Retry only with the original key and payload. The [mapping tests](server_test.go) cover the owner's status and trailer, and the [portal tests](rpc_test.go) check the HTTP response with and without proof.
+
 ## Verify locally
 
 ```sh

@@ -117,6 +117,48 @@ func TestClientReservedStage(t *testing.T) {
 	})
 }
 
+func TestClientExpiredStageBeforeDispatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := logtest.NewCollector(t)
+		call := callBudget("invitations", time.Second, true)
+		check := func(ctx context.Context, want codes.Code, outcome string) {
+			t.Helper()
+			logs.Reset()
+			err := call(ctx, "/invitations.v1.InvitationsService/CreateInvitation", nil, nil, nil,
+				func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+					t.Fatal("sent a request after stage cancellation")
+					return nil
+				})
+			var event struct{ Outcome string }
+			if status.Code(err) != want || json.Unmarshal(logs.Bytes(), &event) != nil || event.Outcome != outcome {
+				t.Fatalf("want %s/%s, got %v and %s", want, outcome, err, logs.String())
+			}
+		}
+
+		caller, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		stage, finish := WithReserve(caller, local.CallerReserve)
+		defer finish()
+		preview, stop := context.WithTimeout(stage, 10*time.Millisecond)
+		defer stop()
+		<-preview.Done()
+		check(preview, codes.DeadlineExceeded, "timeout")
+		<-stage.Done()
+		check(stage, codes.DeadlineExceeded, "budget_exhausted")
+		<-caller.Done()
+		check(stage, codes.DeadlineExceeded, "timeout")
+
+		short, closeCaller := context.WithTimeout(t.Context(), local.CallerReserve)
+		exhausted, closeStage := WithReserve(short, local.CallerReserve)
+		defer closeStage()
+		check(exhausted, codes.DeadlineExceeded, "budget_exhausted")
+		closeCaller()
+		canceled, release := WithReserve(short, local.CallerReserve)
+		defer release()
+		check(canceled, codes.Canceled, "canceled")
+	})
+}
+
 func TestClientHealthLimitsAndCancellation(t *testing.T) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

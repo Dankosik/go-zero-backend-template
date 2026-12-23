@@ -173,6 +173,7 @@ func (h *Handler) GetInvitation(ctx context.Context, req *invitationsv1.GetInvit
 }
 
 func rpcError(ctx context.Context, err error) error {
+	aborted := errors.Is(err, postgres.ErrCommitAborted)
 	switch {
 	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
 		return status.Error(codes.Internal, "outcome_unknown")
@@ -188,16 +189,16 @@ func rpcError(ctx context.Context, err error) error {
 	case errors.Is(err, svc.ErrNotFound):
 		peer.ObserveAccess(ctx, "delegated", "resource_denied")
 		return status.Error(codes.NotFound, "not_found")
-	case errors.Is(err, svc.ErrSourceTimeout), errors.Is(err, svc.ErrDependencyTimeout):
+	case errors.Is(err, context.Canceled) && (ctx.Err() != nil || !aborted):
+		return status.Error(codes.Canceled, "canceled")
+	case errors.Is(err, svc.ErrDependencyTimeout), aborted && errors.Is(err, context.DeadlineExceeded):
 		peer.ObserveAccess(ctx, "delegated", "source_timeout")
 		delegation.MarkUncommitted(ctx)
 		return status.Error(codes.DeadlineExceeded, "timeout")
-	case errors.Is(err, svc.ErrSourceUnavailable), errors.Is(err, svc.ErrDependencyUnavailable):
+	case errors.Is(err, svc.ErrDependencyUnavailable), aborted:
 		peer.ObserveAccess(ctx, "delegated", "source_unavailable")
 		delegation.MarkUncommitted(ctx)
 		return status.Error(codes.Unavailable, "dependency_unavailable")
-	case errors.Is(err, context.Canceled):
-		return status.Error(codes.Canceled, "canceled")
 	default:
 		return status.Error(codes.Internal, "internal")
 	}
