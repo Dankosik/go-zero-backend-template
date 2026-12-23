@@ -7,16 +7,16 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx"
-
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/recovery"
+	"example.com/backend/internal/platform/runtime/safelog"
 )
 
 type Config struct {
@@ -95,10 +95,11 @@ func MainWith[C any](
 	base func(*C) Config,
 	build func(C) (Handler, error),
 ) {
-	logx.SetWriter(logx.NewWriter(os.Stderr))
-	file := flag.String("f", "", "operator-approved mail recovery configuration")
-	flag.Parse()
-	if flag.NArg() != 0 || *file == "" {
+	safelog.InstallStderr()
+	flags := flag.NewFlagSet("mail-recover", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	file := flags.String("f", "", "operator-approved mail recovery configuration")
+	if flags.Parse(os.Args[1:]) != nil || flags.NArg() != 0 || strings.TrimSpace(*file) == "" {
 		fmt.Fprintln(os.Stderr, ErrDenied)
 		os.Exit(1)
 	}
@@ -111,7 +112,12 @@ func MainWith[C any](
 		fmt.Fprintln(os.Stderr, publicError(err))
 		os.Exit(1)
 	}
-	if err := stdjson.NewEncoder(os.Stdout).Encode(report); err != nil {
+	raw, err := stdjson.Marshal(report)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, ErrUnavailable)
+		os.Exit(1)
+	}
+	if _, err := os.Stdout.Write(append(raw, '\n')); err != nil {
 		fmt.Fprintln(os.Stderr, ErrUnavailable)
 		os.Exit(1)
 	}
