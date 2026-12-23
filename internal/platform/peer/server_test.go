@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -20,9 +21,11 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
 )
 
@@ -48,17 +51,6 @@ func TestRuntimeRejectsInvalidSettingsBeforeStartup(t *testing.T) {
 	}
 	if _, err := NewServer(" ", c, func(*grpc.Server) {}); err == nil {
 		t.Error("accepted blank service name")
-	}
-	if conn, err := Connect(c, local.Peer{Target: c.ListenOn, TimeoutMillis: 250}); err == nil {
-		conn.Close()
-		t.Error("accepted a connection to the caller's own listener")
-	}
-	if conn, err := ConnectNamed("Bad Name", c, local.Peer{Target: "127.0.0.1:8081", TimeoutMillis: 250}); err == nil {
-		conn.Close()
-		t.Error("accepted an invalid peer name")
-	}
-	if Ready(t.Context(), nil) {
-		t.Error("missing connection reported ready")
 	}
 }
 
@@ -196,24 +188,46 @@ func TestRPCTracingPropagatesOnlyTraceparentAndDropsPeerIP(t *testing.T) {
 		"baggage", "k="+private,
 		"authorization", "Bearer "+private,
 	))
+	var gotTrace string
+	downstreamLis, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	downstream := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+		md, _ := metadata.FromIncomingContext(ctx)
+		if vals := md.Get("traceparent"); len(vals) == 1 {
+			gotTrace = vals[0]
+		}
+		if len(md.Get("baggage")) != 0 {
+			t.Errorf("client forwarded baggage: %v", md.Get("baggage"))
+		}
+		return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_SERVING}, nil
+	}))
+	healthpb.RegisterHealthServer(downstream, &healthpb.UnimplementedHealthServer{})
+	downstreamDone := make(chan error, 1)
+	go func() { downstreamDone <- downstream.Serve(downstreamLis) }()
+	t.Cleanup(func() {
+		downstream.Stop()
+		if err := <-downstreamDone; err != nil {
+			t.Error(err)
+		}
+	})
+	conn, err := rpcclient.ConnectLocal("catalog",
+		rpcclient.Caller{ListenOn: "127.0.0.1:8080", TimeoutMillis: 1500, MaxBytes: 4096},
+		rpcclient.Target{Target: downstreamLis.Addr().String(), TimeoutMillis: 500},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
 	serve := unaryServer(1, time.Second, nil, nil)
 	info := &grpc.UnaryServerInfo{FullMethod: "/rates.v1.RatesService/GetRate"}
 	var gotBaggage string
-	var gotTrace string
 	if _, err := serve(incoming, nil, info, func(ctx context.Context, _ any) (any, error) {
 		gotBaggage = baggage.FromContext(ctx).String()
 		ObserveAccess(ctx, "service", "allowed")
-		call := callBudget("catalog", 500*time.Millisecond, true)
-		return nil, call(ctx, "/catalog.v1.CatalogService/GetOffer", nil, nil, nil, func(outCtx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
-			md, _ := metadata.FromOutgoingContext(outCtx)
-			if vals := md.Get("traceparent"); len(vals) == 1 {
-				gotTrace = vals[0]
-			}
-			if len(md.Get("baggage")) != 0 {
-				t.Errorf("client forwarded baggage: %v", md.Get("baggage"))
-			}
-			return nil
-		})
+		return healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{})
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -407,89 +421,6 @@ func TestRPCTraceparentMetadataBoundaries(t *testing.T) {
 		}
 	})
 
-	t.Run("injectPreservesOutgoingMetadataKeepsSourceImmutableAndOnlySetsTraceparent", func(t *testing.T) {
-		tid, err := trace.TraceIDFromHex(firstTrace)
-		if err != nil {
-			t.Fatal(err)
-		}
-		sid, err := trace.SpanIDFromHex(spanHex)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ts, err := trace.ParseTraceState("vendor=secret")
-		if err != nil {
-			t.Fatal(err)
-		}
-		bag, err := baggage.Parse("k=secret")
-		if err != nil {
-			t.Fatal(err)
-		}
-		sc := trace.NewSpanContext(trace.SpanContextConfig{
-			TraceID:    tid,
-			SpanID:     sid,
-			TraceFlags: trace.FlagsSampled,
-			TraceState: ts,
-		})
-		origMD := metadata.Pairs(
-			"authorization", "Bearer keep-token",
-			"x-custom", "keep-value",
-			"traceparent", "00-"+secondTrace+"-00f067aa0ba902b8-01",
-		)
-		srcCtx := metadata.NewOutgoingContext(t.Context(), origMD)
-		srcCtx = metadata.AppendToOutgoingContext(srcCtx, "x-appended", "keep-appended")
-		srcCtx = trace.ContextWithSpanContext(srcCtx, sc)
-		srcCtx = baggage.ContextWithBaggage(srcCtx, bag)
-
-		outCtx := injectTraceContext(srcCtx)
-		outMD, ok := metadata.FromOutgoingContext(outCtx)
-		if !ok {
-			t.Fatal("missing outgoing metadata after inject")
-		}
-		wantTP := "00-" + firstTrace + "-" + spanHex + "-01"
-		if vals := outMD.Get("traceparent"); len(vals) != 1 || vals[0] != wantTP {
-			t.Fatalf("outgoing traceparent = %v, want [%s]", vals, wantTP)
-		}
-		if vals := outMD.Get("authorization"); len(vals) != 1 || vals[0] != "Bearer keep-token" {
-			t.Fatalf("lost authorization metadata: %v", vals)
-		}
-		if vals := outMD.Get("x-custom"); len(vals) != 1 || vals[0] != "keep-value" {
-			t.Fatalf("lost x-custom metadata: %v", vals)
-		}
-		if vals := outMD.Get("x-appended"); len(vals) != 1 || vals[0] != "keep-appended" {
-			t.Fatalf("lost x-appended metadata: %v", vals)
-		}
-		if len(outMD.Get("tracestate")) != 0 || len(outMD.Get("baggage")) != 0 {
-			t.Fatalf("injected forbidden propagation headers: %v", outMD)
-		}
-
-		srcMD, ok := metadata.FromOutgoingContext(srcCtx)
-		if !ok {
-			t.Fatal("source context lost outgoing metadata")
-		}
-		if vals := srcMD.Get("traceparent"); len(vals) != 1 || vals[0] != "00-"+secondTrace+"-00f067aa0ba902b8-01" {
-			t.Fatalf("source context traceparent mutated: %v", vals)
-		}
-		if vals := origMD.Get("traceparent"); len(vals) != 1 || vals[0] != "00-"+secondTrace+"-00f067aa0ba902b8-01" {
-			t.Fatalf("original metadata map mutated: %v", vals)
-		}
-	})
-
-	t.Run("injectWithoutValidSpanLeavesContextUnchanged", func(t *testing.T) {
-		noSpan := t.Context()
-		if got := injectTraceContext(noSpan); got != noSpan {
-			t.Fatal("changed context without valid span or metadata")
-		}
-		withMD := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("x-keep", "1"))
-		got := injectTraceContext(withMD)
-		if got != withMD {
-			t.Fatal("changed context with outgoing metadata and no valid span")
-		}
-		md, _ := metadata.FromOutgoingContext(got)
-		if len(md.Get("traceparent")) != 0 || len(md.Get("x-keep")) != 1 || md.Get("x-keep")[0] != "1" {
-			t.Fatalf("unexpected outgoing metadata without valid span: %v", md)
-		}
-	})
-
 	t.Run("serverAndClientEndSpansWithErrorStatus", func(t *testing.T) {
 		recorder := tracetest.NewSpanRecorder()
 		tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
@@ -503,14 +434,30 @@ func TestRPCTraceparentMetadataBoundaries(t *testing.T) {
 		})
 		logtest.Discard(t)
 
-		serve := unaryServer(1, time.Second, nil, nil)
-		info := &grpc.UnaryServerInfo{FullMethod: "/rates.v1.RatesService/GetRate"}
-		_, err := serve(t.Context(), nil, info, func(ctx context.Context, _ any) (any, error) {
-			call := callBudget("catalog", 500*time.Millisecond, true)
-			return nil, call(ctx, "/catalog.v1.CatalogService/GetOffer", nil, nil, nil, func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
-				return status.Error(codes.Unavailable, "downstream unavailable")
-			})
+		lis, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := grpc.NewServer(grpc.UnaryInterceptor(unaryServer(1, time.Second, nil, nil)))
+		healthpb.RegisterHealthServer(srv, unavailableHealth{})
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(lis) }()
+		t.Cleanup(func() {
+			srv.Stop()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
 		})
+		conn, err := rpcclient.ConnectLocal("catalog",
+			rpcclient.Caller{ListenOn: "127.0.0.1:8080", TimeoutMillis: 1500, MaxBytes: 4096},
+			rpcclient.Target{Target: lis.Addr().String(), TimeoutMillis: 500},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		_, err = healthpb.NewHealthClient(conn).Check(t.Context(), &healthpb.HealthCheckRequest{})
 		if status.Code(err) != codes.Unavailable {
 			t.Fatalf("err = %v, want Unavailable", err)
 		}
@@ -524,4 +471,12 @@ func TestRPCTraceparentMetadataBoundaries(t *testing.T) {
 			}
 		}
 	})
+}
+
+type unavailableHealth struct {
+	healthpb.UnimplementedHealthServer
+}
+
+func (unavailableHealth) Check(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
+	return nil, status.Error(codes.Unavailable, "downstream unavailable")
 }

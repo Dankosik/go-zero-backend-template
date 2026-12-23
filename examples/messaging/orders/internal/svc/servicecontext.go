@@ -11,7 +11,7 @@ import (
 	"example.com/backend/examples/messaging/orders/internal/repository"
 	"example.com/backend/examples/rpc/gen/catalogv1"
 	"example.com/backend/internal/platform/jobs/enqueue"
-	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 )
@@ -42,7 +42,15 @@ func New(config local.Config, remote local.Peer, db postgres.Config) (*ServiceCo
 		pool.Close()
 		return nil, err
 	}
-	conn, err := peer.ConnectNamed("catalog", config, remote)
+	if err := remote.Validate(config); err != nil {
+		gate.Close()
+		pool.Close()
+		return nil, err
+	}
+	conn, err := rpcclient.ConnectLocal("catalog",
+		rpcclient.Caller{ListenOn: config.ListenOn, TimeoutMillis: config.TimeoutMillis, MaxBytes: config.MaxBytes},
+		rpcclient.Target{Target: remote.Target, TimeoutMillis: remote.TimeoutMillis},
+	)
 	if err != nil {
 		gate.Close()
 		pool.Close()

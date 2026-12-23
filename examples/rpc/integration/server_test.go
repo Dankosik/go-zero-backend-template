@@ -33,6 +33,7 @@ import (
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
@@ -231,8 +232,8 @@ func checkLogs(t *testing.T, tc scenario, logs []byte) {
 
 func connect(t *testing.T, addr, dir, client string) *grpc.ClientConn {
 	t.Helper()
-	c := local.Server{ListenOn: "127.0.0.2:8080", MaxConcurrent: 2, MaxBytes: 4096, TimeoutMillis: 4000, ShutdownWaitMillis: 6000}
-	conn, err := peer.ConnectTLS(c, local.Peer{Target: addr, TimeoutMillis: 3000}, files(dir, client), "server.test")
+	c := rpcclient.Caller{ListenOn: "127.0.0.2:8080", MaxBytes: 4096, TimeoutMillis: 4000}
+	conn, err := rpcclient.ConnectTLS("rates", c, rpcclient.Target{Target: addr, TimeoutMillis: 3000}, files(dir, client), "server.test")
 	if err != nil {
 		t.Fatal(err)
 	}

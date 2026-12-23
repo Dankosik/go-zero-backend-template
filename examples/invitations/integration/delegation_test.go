@@ -39,6 +39,7 @@ import (
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
@@ -189,11 +190,14 @@ func servePortalChild(t *testing.T) {
 		ListenOn: os.Getenv("TEST_DELEG_LISTEN"), TimeoutMillis: 3000,
 		MaxBytes: 4096, MaxConcurrent: 8, ShutdownWaitMillis: 6000,
 	}
-	conn, err := peer.ConnectTLS(srvCfg, local.Peer{Target: os.Getenv("TEST_DELEG_TARGET"), TimeoutMillis: 2000}, peer.TLS{
-		CAFile:   filepath.Join(dir, "ca.pem"),
-		CertFile: filepath.Join(dir, "portal.test.pem"),
-		KeyFile:  filepath.Join(dir, "portal.test.key"),
-	}, "server.test")
+	conn, err := rpcclient.ConnectTLS("invitations",
+		rpcclient.Caller{ListenOn: srvCfg.ListenOn, TimeoutMillis: srvCfg.TimeoutMillis, MaxBytes: srvCfg.MaxBytes},
+		rpcclient.Target{Target: os.Getenv("TEST_DELEG_TARGET"), TimeoutMillis: 2000},
+		peer.TLS{
+			CAFile:   filepath.Join(dir, "ca.pem"),
+			CertFile: filepath.Join(dir, "portal.test.pem"),
+			KeyFile:  filepath.Join(dir, "portal.test.key"),
+		}, "server.test")
 	check(t, err)
 	defer conn.Close()
 
@@ -210,7 +214,7 @@ func servePortalChild(t *testing.T) {
 		TLS:        web.TLS{CertFile: filepath.Join(dir, "server.pem"), KeyFile: filepath.Join(dir, "server.key")},
 		Profile:    identity.Profile{ClientID: "frontend-web", Audience: "portal-api"},
 		TargetName: "invitations",
-		Ready:      func(ctx context.Context) bool { return peer.Ready(ctx, conn) },
+		Ready:      func(ctx context.Context) bool { return rpcclient.Ready(ctx, conn) },
 	}, trust, ex, invitationsv1.NewInvitationsServiceClient(conn))
 	check(t, err)
 	defer server.Routes.Stop()
@@ -323,9 +327,9 @@ func TestInvitationsDelegation(t *testing.T) {
 
 	dialRPC := func(addr, role string) *grpc.ClientConn {
 		t.Helper()
-		c := local.Server{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 6000}
+		c := rpcclient.Caller{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096}
 		files := peer.TLS{CAFile: filepath.Join(dir, "ca.pem"), CertFile: filepath.Join(dir, role+".pem"), KeyFile: filepath.Join(dir, role+".key")}
-		conn, err := peer.ConnectTLS(c, local.Peer{Target: addr, TimeoutMillis: 2000}, files, "server.test")
+		conn, err := rpcclient.ConnectTLS("invitations", c, rpcclient.Target{Target: addr, TimeoutMillis: 2000}, files, "server.test")
 		check(t, err)
 		t.Cleanup(func() { conn.Close() })
 		return conn
@@ -650,11 +654,11 @@ func TestInvitationsDelegation(t *testing.T) {
 		site.exec(t, "REVOKE SELECT (active) ON app.team_members FROM invitations_app")
 		st, h, body = portalPost(portal2Addr, renewedToken, k2, payload)
 		checkProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", committedID, email)
-		if peer.Ready(t.Context(), dialRPC(rpc2Addr, "probe.test")) {
+		if rpcclient.Ready(t.Context(), dialRPC(rpc2Addr, "probe.test")) {
 			t.Fatal("invitations RPC reported ready without team_members SELECT")
 		}
 		site.exec(t, "GRANT SELECT (active) ON app.team_members TO invitations_app")
-		if !peer.Ready(t.Context(), dialRPC(rpc2Addr, "probe.test")) {
+		if !rpcclient.Ready(t.Context(), dialRPC(rpc2Addr, "probe.test")) {
 			t.Fatal("invitations RPC did not recover readiness")
 		}
 

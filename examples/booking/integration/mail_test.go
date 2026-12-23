@@ -35,6 +35,7 @@ import (
 	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/mail/resendworker"
 	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/internal/platform/runtime"
@@ -618,9 +619,9 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 	go rpcServer.Start()
 	t.Cleanup(rpcServer.Stop)
 
-	conn, err := peer.ConnectTLS(
-		local.Server{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 6000},
-		local.Peer{Target: rpcAddr, TimeoutMillis: 2000},
+	conn, err := rpcclient.ConnectTLS("booking",
+		rpcclient.Caller{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096},
+		rpcclient.Target{Target: rpcAddr, TimeoutMillis: 2000},
 		peer.TLS{CAFile: filepath.Join(dir, "ca.pem"), CertFile: filepath.Join(dir, "portal.test.pem"), KeyFile: filepath.Join(dir, "portal.test.key")},
 		"server.test",
 	)
@@ -629,7 +630,7 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 	rpcClient := bookingv1.NewBookingServiceClient(conn)
 	healthClient := health.NewHealthClient(conn)
 
-	for deadline := time.Now().Add(5 * time.Second); !peer.Ready(ctx, conn); time.Sleep(25 * time.Millisecond) {
+	for deadline := time.Now().Add(5 * time.Second); !rpcclient.Ready(ctx, conn); time.Sleep(25 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("booking RPC did not become ready with the mail grant")
 		}
@@ -682,7 +683,7 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 	_, err = admin.Exec(ctx, "GRANT INSERT (send_by) ON app.mail_deliveries TO booking_app")
 	check(t, err)
 
-	if !peer.Ready(ctx, conn) {
+	if !rpcclient.Ready(ctx, conn) {
 		t.Fatal("booking RPC did not recover after the mail grant was restored")
 	}
 	keyRPCFirst := uuid.NewString()

@@ -12,7 +12,7 @@ import (
 	"example.com/backend/examples/rpc/calculations/internal/logic"
 	"example.com/backend/examples/rpc/gen/catalogv1"
 	"example.com/backend/examples/rpc/gen/ratesv1"
-	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
 )
 
@@ -38,12 +38,15 @@ type serviceContext struct {
 }
 
 func (s *serviceContext) connect(c config) error {
+	caller := rpcclient.Caller{ListenOn: c.ListenOn, TimeoutMillis: c.TimeoutMillis, MaxBytes: c.MaxBytes}
 	var err error
-	s.rates, err = peer.ConnectNamed("rates", c.Config, c.Peers.Rates)
+	s.rates, err = rpcclient.ConnectLocal("rates", caller,
+		rpcclient.Target{Target: c.Peers.Rates.Target, TimeoutMillis: c.Peers.Rates.TimeoutMillis})
 	if err != nil {
 		return err
 	}
-	s.catalog, err = peer.ConnectNamed("catalog", c.Config, c.Peers.Catalog)
+	s.catalog, err = rpcclient.ConnectLocal("catalog", caller,
+		rpcclient.Target{Target: c.Peers.Catalog.Target, TimeoutMillis: c.Peers.Catalog.TimeoutMillis})
 	if err != nil {
 		return errors.Join(err, s.rates.Close())
 	}
@@ -57,7 +60,7 @@ func (s *serviceContext) close() error {
 }
 
 func (s *serviceContext) ready(ctx context.Context) bool {
-	return peer.Ready(ctx, s.rates)
+	return rpcclient.Ready(ctx, s.rates)
 }
 
 func (s *serviceContext) rate(ctx context.Context, tier string) (int64, error) {

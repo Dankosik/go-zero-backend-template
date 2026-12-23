@@ -53,9 +53,16 @@ func TestDelegationAdoption(t *testing.T) {
 		adoptiontest.RequiredTest{Package: "example.org/acme/examples/booking/rpc/portal", Test: "TestBookingPortalValidation"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/delegation", Test: "TestNewServerAndExchangerValidation"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/delegation", Test: "TestDelegationEndToEndOverMTLS"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/peer/rpcclient", Test: "TestClientExpiredStageBeforeDispatch"},
 	)
 
 	run(t, dir, "go", "build", "-mod=readonly", "./...")
+	clientDeps := run(t, dir, "go", "list", "-deps", "./internal/platform/peer/rpcclient")
+	for _, forbidden := range []string{"github.com/zeromicro/go-zero/core/proc", "github.com/zeromicro/go-zero/zrpc", "k8s.io/", "go.etcd.io/etcd/"} {
+		if strings.Contains(clientDeps, forbidden) {
+			t.Fatalf("peer/rpcclient pulled forbidden dependency %q", forbidden)
+		}
+	}
 	bearerDeps := run(t, dir, "go", "list", "-deps", "./internal/platform/identity/bearer")
 	for _, forbidden := range []string{"identity/browser", "golang.org/x/oauth2", "internal/platform/delegation", "internal/platform/peer"} {
 		if strings.Contains(bearerDeps, forbidden) {

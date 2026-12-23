@@ -29,6 +29,7 @@ import (
 
 	"example.com/backend/examples/rpc/gen/ratesv1"
 	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
@@ -122,7 +123,7 @@ func requireUnavailable(t *testing.T, ch *grpc.ClientConn) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	reply, err := ratesv1.NewRatesServiceClient(ch).GetRate(ctx, &ratesv1.GetRateRequest{Tier: new("priority")})
-	if status.Code(err) != codes.Unavailable || reply != nil || peer.Ready(ctx, ch) {
+	if status.Code(err) != codes.Unavailable || reply != nil || rpcclient.Ready(ctx, ch) {
 		t.Fatalf("expected unavailable peer and no rate, got %v, %v", reply, err)
 	}
 }
@@ -143,10 +144,11 @@ func TestProtectedPeer(t *testing.T) {
 	addr := listener.Addr().String()
 	api := httptest.NewUnstartedServer(nil)
 	c.ListenOn = api.Listener.Addr().String()
-	p := local.Peer{Target: addr, TimeoutMillis: 1000}
+	p := rpcclient.Target{Target: addr, TimeoutMillis: 1000}
+	caller := rpcclient.Caller{ListenOn: c.ListenOn, TimeoutMillis: c.TimeoutMillis, MaxBytes: c.MaxBytes}
 	dial := func(t *testing.T, files peer.TLS, name string) *grpc.ClientConn {
 		t.Helper()
-		conn, err := peer.ConnectTLS(c.Server(), p, files, name)
+		conn, err := rpcclient.ConnectTLS("rates", caller, p, files, name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -155,7 +157,7 @@ func TestProtectedPeer(t *testing.T) {
 	}
 	files := peerFiles(dir, "quotes.test")
 	conn := dial(t, files, "server.test")
-	probes, err := web.New("caller", c, func(ctx context.Context) bool { return peer.Ready(ctx, conn) })
+	probes, err := web.New("caller", c, func(ctx context.Context) bool { return rpcclient.Ready(ctx, conn) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,8 +371,8 @@ func TestRPCClientTrust(t *testing.T) {
 			if _, err := ratesv1.NewRatesServiceClient(control).GetRate(ctx, &ratesv1.GetRateRequest{Tier: new("priority")}, grpc.WaitForReady(true)); err != nil {
 				t.Fatalf("ordinary TLS control failed: %v", err)
 			}
-			c := local.Server{ListenOn: address(t), TimeoutMillis: 1000, MaxConcurrent: 2, MaxBytes: 4096, ShutdownWaitMillis: 4000}
-			conn, err := peer.ConnectTLS(c, local.Peer{Target: addr, TimeoutMillis: 500}, files, "server.test")
+			caller := rpcclient.Caller{ListenOn: address(t), TimeoutMillis: 1000, MaxBytes: 4096}
+			conn, err := rpcclient.ConnectTLS("rates", caller, rpcclient.Target{Target: addr, TimeoutMillis: 500}, files, "server.test")
 			if err != nil {
 				t.Fatal(err)
 			}

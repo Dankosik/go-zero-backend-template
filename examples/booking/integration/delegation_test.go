@@ -35,6 +35,7 @@ import (
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
@@ -165,11 +166,14 @@ func serveBookingPortalChild(t *testing.T) {
 		ListenOn: os.Getenv("TEST_BKG_LISTEN"), TimeoutMillis: 3000,
 		MaxBytes: 4096, MaxConcurrent: 8, ShutdownWaitMillis: 6000,
 	}
-	conn, err := peer.ConnectTLS(srvCfg, local.Peer{Target: os.Getenv("TEST_BKG_TARGET"), TimeoutMillis: 2000}, peer.TLS{
-		CAFile:   filepath.Join(dir, "ca.pem"),
-		CertFile: filepath.Join(dir, "portal.test.pem"),
-		KeyFile:  filepath.Join(dir, "portal.test.key"),
-	}, "server.test")
+	conn, err := rpcclient.ConnectTLS("booking",
+		rpcclient.Caller{ListenOn: srvCfg.ListenOn, TimeoutMillis: srvCfg.TimeoutMillis, MaxBytes: srvCfg.MaxBytes},
+		rpcclient.Target{Target: os.Getenv("TEST_BKG_TARGET"), TimeoutMillis: 2000},
+		peer.TLS{
+			CAFile:   filepath.Join(dir, "ca.pem"),
+			CertFile: filepath.Join(dir, "portal.test.pem"),
+			KeyFile:  filepath.Join(dir, "portal.test.key"),
+		}, "server.test")
 	check(t, err)
 	defer conn.Close()
 
@@ -186,7 +190,7 @@ func serveBookingPortalChild(t *testing.T) {
 		TLS:        web.TLS{CertFile: filepath.Join(dir, "server.pem"), KeyFile: filepath.Join(dir, "server.key")},
 		Profile:    identity.Profile{ClientID: "booking-web", Audience: "booking-portal"},
 		TargetName: "booking",
-		Ready:      func(ctx context.Context) bool { return peer.Ready(ctx, conn) },
+		Ready:      func(ctx context.Context) bool { return rpcclient.Ready(ctx, conn) },
 	}, trust, ex, bookingv1.NewBookingServiceClient(conn))
 	check(t, err)
 	defer server.Routes.Stop()
@@ -303,9 +307,9 @@ func TestBookingDelegation(t *testing.T) {
 
 	dialRPC := func(clientRole string) *grpc.ClientConn {
 		t.Helper()
-		c := local.Server{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 6000}
+		c := rpcclient.Caller{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096}
 		files := peer.TLS{CAFile: filepath.Join(dir, "ca.pem"), CertFile: filepath.Join(dir, clientRole+".pem"), KeyFile: filepath.Join(dir, clientRole+".key")}
-		conn, err := peer.ConnectTLS(c, local.Peer{Target: rpcAddr, TimeoutMillis: 2000}, files, "server.test")
+		conn, err := rpcclient.ConnectTLS("booking", c, rpcclient.Target{Target: rpcAddr, TimeoutMillis: 2000}, files, "server.test")
 		check(t, err)
 		t.Cleanup(func() { conn.Close() })
 		return conn
@@ -503,12 +507,12 @@ func TestBookingDelegation(t *testing.T) {
 
 		_, err = owner.Exec(ctx, "REVOKE UPDATE (lock_anchor) ON office_staff FROM "+role)
 		check(t, err)
-		if peer.Ready(ctx, dialRPC("probe.test")) {
+		if rpcclient.Ready(ctx, dialRPC("probe.test")) {
 			t.Fatal("booking RPC reported ready without lock_anchor UPDATE grant")
 		}
 		_, err = owner.Exec(ctx, "GRANT UPDATE (lock_anchor) ON office_staff TO "+role)
 		check(t, err)
-		if !peer.Ready(ctx, dialRPC("probe.test")) {
+		if !rpcclient.Ready(ctx, dialRPC("probe.test")) {
 			t.Fatal("booking RPC did not recover readiness")
 		}
 

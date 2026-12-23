@@ -2,19 +2,17 @@ package main
 
 import (
 	"context"
-	"crypto/x509"
-	"time"
-
-	"google.golang.org/grpc"
 
 	"example.com/backend/examples/invitations/events/mail/source"
 	invmailv1 "example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
-	"example.com/backend/internal/platform/endpoint"
 	mailrecover "example.com/backend/internal/platform/mail/recover"
 	"example.com/backend/internal/platform/mail/recover/resendcmd"
 	mailworker "example.com/backend/internal/platform/mail/worker"
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/peer/rpctls"
 )
+
+const maxSourceResponseBytes = 64 << 10
 
 type config struct {
 	resendcmd.Config `yaml:",inline"`
@@ -30,21 +28,15 @@ func main() {
 }
 
 func (c config) prepare(ctx context.Context, d mailworker.Delivery) (mailworker.Prepared, error) {
-	if _, _, err := endpoint.Target(c.Source.Target); err != nil || c.Source.TimeoutMillis < 100 || c.Source.TimeoutMillis > 3000 {
+	if c.Source.TimeoutMillis < 100 || c.Source.TimeoutMillis > 3000 {
 		return mailworker.Prepared{}, mailrecover.ErrUnavailable
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(c.Source.TimeoutMillis)*time.Millisecond)
-	defer cancel()
-	creds, err := c.WorkloadTLS.Credentials([]string{c.Source.ServerName}, x509.ExtKeyUsageClientAuth)
+	conn, err := rpcclient.ConnectWorkerTLS("invitations", maxSourceResponseBytes,
+		rpcclient.Target{Target: c.Source.Target, TimeoutMillis: c.Source.TimeoutMillis},
+		c.WorkloadTLS, c.Source.ServerName,
+	)
 	if err != nil {
-		return mailworker.Prepared{}, err
-	}
-	conn, err := grpc.NewClient("passthrough:///"+c.Source.Target, grpc.WithTransportCredentials(creds),
-		grpc.WithAuthority(c.Source.ServerName), grpc.WithNoProxy(), grpc.WithDisableRetry(),
-		grpc.WithDisableServiceConfig(), grpc.WithMaxHeaderListSize(16<<10),
-		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<10), grpc.MaxCallSendMsgSize(64<<10)))
-	if err != nil {
-		return mailworker.Prepared{}, err
+		return mailworker.Prepared{}, mailrecover.ErrUnavailable
 	}
 	defer func() { _ = conn.Close() }()
 	return source.Prepare(ctx, invmailv1.NewInvitationsMailServiceClient(conn), d)

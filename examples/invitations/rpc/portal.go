@@ -16,7 +16,7 @@ import (
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 )
@@ -91,7 +91,7 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 			return
 		}
 
-		stageCtx, cancel := peer.WithReserve(r.Context(), local.CallerReserve)
+		stageCtx, cancel := rpcclient.WithReserve(r.Context(), local.CallerReserve)
 		defer cancel()
 
 		creds, err := exchanger.Exchange(stageCtx, target, string(svc.CreateInvitation), string(svc.GetInvitation))
@@ -140,7 +140,7 @@ func getPortalHandler(target string, now func() time.Time, exchanger *delegation
 			return
 		}
 
-		stageCtx, cancel := peer.WithReserve(r.Context(), local.CallerReserve)
+		stageCtx, cancel := rpcclient.WithReserve(r.Context(), local.CallerReserve)
 		defer cancel()
 
 		creds, err := exchanger.Exchange(stageCtx, target, string(svc.GetInvitation))

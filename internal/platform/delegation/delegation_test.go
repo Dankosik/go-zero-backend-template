@@ -35,6 +35,7 @@ import (
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
 )
 
@@ -413,9 +414,9 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 
 	dial := func(role string) *grpc.ClientConn {
 		t.Helper()
-		clientCfg := local.Server{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 6000}
+		clientCfg := rpcclient.Caller{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096}
 		files := peer.TLS{CAFile: filepath.Join(dir, "ca.pem"), CertFile: filepath.Join(dir, role+".pem"), KeyFile: filepath.Join(dir, role+".key")}
-		conn, err := peer.ConnectTLS(clientCfg, local.Peer{Target: addr, TimeoutMillis: 3000}, files, "server.test")
+		conn, err := rpcclient.ConnectTLS("target", clientCfg, rpcclient.Target{Target: addr, TimeoutMillis: 3000}, files, "server.test")
 		if err != nil {
 			t.Fatal(err)
 		}

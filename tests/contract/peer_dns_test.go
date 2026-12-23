@@ -25,7 +25,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"example.com/backend/examples/rpc/gen/ratesv1"
-	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
@@ -184,7 +184,11 @@ func TestPeerRestart(t *testing.T) {
 func callRates(t *testing.T, target, dir string) {
 	t.Helper()
 	c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 2, MaxBytes: 4096}
-	conn, err := peer.ConnectTLS(c.Server(), local.Peer{Target: target, TimeoutMillis: 1000}, peerFiles(dir, "quotes.test"), "server.test")
+	conn, err := rpcclient.ConnectTLS("rates",
+		rpcclient.Caller{ListenOn: c.ListenOn, TimeoutMillis: c.TimeoutMillis, MaxBytes: c.MaxBytes},
+		rpcclient.Target{Target: target, TimeoutMillis: 1000},
+		peerFiles(dir, "quotes.test"), "server.test",
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,9 +248,9 @@ func TestPeerAddressChange(t *testing.T) {
 	server, before := routeResponder(t, old, dir)
 	_, after := routeResponder(t, replacement, dir)
 	ipv6 := routeDNS(t)
-	c := local.Server{ListenOn: address(t), TimeoutMillis: 2000, MaxConcurrent: 2, MaxBytes: 4096, ShutdownWaitMillis: 4000}
-	p := local.Peer{Target: net.JoinHostPort(ratesRoute, port), TimeoutMillis: 1000}
-	conn, err := peer.ConnectTLS(c, p, peerFiles(dir, "quotes.test"), "server.test")
+	caller := rpcclient.Caller{ListenOn: address(t), TimeoutMillis: 2000, MaxBytes: 4096}
+	p := rpcclient.Target{Target: net.JoinHostPort(ratesRoute, port), TimeoutMillis: 1000}
+	conn, err := rpcclient.ConnectTLS("rates", caller, p, peerFiles(dir, "quotes.test"), "server.test")
 	if err != nil {
 		t.Fatal(err)
 	}
