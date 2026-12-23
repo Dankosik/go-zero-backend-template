@@ -48,6 +48,7 @@ func (l Local) RunWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config
 	if err != nil {
 		return err
 	}
+	defer transport.CloseIdleConnections()
 	return l.Run(ctx, pool, transport, cfg.Mail.WorkerLimit(), transport.Timeout())
 }
 
