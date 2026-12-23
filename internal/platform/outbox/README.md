@@ -26,7 +26,7 @@ The v1 argument preserves original binary data as base64, its SHA-256 digest, su
 
 The worker registers `relay.Worker` on `outbox.Queue` with bounded concurrency. Its required `Authorize` callback checks the original stream's current permission and the binding in the owner's decision. The owner may also check producer-specific payload rules. If any check fails the worker sends nothing. Supply the platform JetStream client's `Publish` method. The relay sends outside SQL and retains the stream, positive sequence and duplicate flag in River metadata (`metadata.publication`) on confirmation. The delivery must still be safe to repeat across process loss and beyond the broker duplicate window. Concurrent workers provide no per-entity ordering.
 
-[relay/errors.go](relay/errors.go) owns the relay attempt reason sentinels (`ErrNotAuthorized` -> `publication_not_authorized`, `ErrUnavailable` -> `publication_unavailable`, `ErrRejected` -> `publication_rejected`, `ErrUnconfirmed` -> `publication_unconfirmed`), implementing `jobs.ReasonError` structurally without importing `internal/platform/jobs`:
+[relay/errors.go](relay/errors.go) owns the relay attempt reason sentinels (`ErrNotAuthorized` -> `publication_not_authorized`, `ErrUnavailable` -> `publication_unavailable`, `ErrRejected` -> `publication_rejected`, `ErrUnconfirmed` -> `publication_unconfirmed`), implementing `jobs.ReasonError` structurally so `internal/platform/jobs` stays independent of `outbox/relay` and NATS. Keep `outbox/record` and `outbox/repair` free of `outbox/relay`, `internal/platform/jobs` and `go-zero/core/proc` so API producers and one-shot repair commands never pull in relay startup or server signal handling.
 
 | Attempt reason | What the relay established |
 | --- | --- |
@@ -34,6 +34,31 @@ The worker registers `relay.Worker` on `outbox.Queue` with bounded concurrency. 
 | `publication_unavailable` | The disconnected client refused to buffer the message or no stream responded to the request. |
 | `publication_rejected` | The broker returned a structured client error for this publish. |
 | `publication_unconfirmed` | The publisher was called and acceptance remains unknown. Inspect retained evidence and reuse the original event ID and bytes. |
+
+## Shared relay process lifecycle
+
+Use [relay.Runner](relay/runner.go) (`relay.Config`, `relay.Runner`, `relay.SingleQueue`) in `internal/platform/outbox/relay` to assemble an Outbox relay process without rebuilding startup, resource ordering, telemetry or shutdown handling in each service.
+
+| Provided by the service | Handled once by `outbox/relay` |
+| --- | --- |
+| `Owner`, `ServiceName` | Strict single-document YAML loading (`relay.Config`), single `-f` flag parsing, extra-argument and unknown-flag rejection with redacted stderr output |
+| `Routes` (`outbox.Routes`, snapshotted on entry) **or** custom `CheckAccess` + `Authorize` callbacks for service-owned receipt tables | Opt-in TLS 1.3 OTLP telemetry (`telemetry.Start`) or local safe logging/tracing when omitted, worker pool creation, `postgres.ObservePool` metrics and startup permission check **before** opening JetStream |
+| `Register` (`func(*relay.Worker) *jobs.Registry`), e.g. `relay.SingleQueue(1)` or a service `jobregistry.Relay` that registers sibling kinds via `jobs.RegisterMaintenance` | JetStream `Open`, River execution (`jobs.Run`), graceful wait for admitted publishes, reverse-order teardown (`client.Drain` -> stop pool metrics -> `pool.Close` -> telemetry flush), `jobs.ErrDrainTimeout` active-resource preservation and safe stderr classification |
+
+`relay.Runner.Run` executes startup in fixed order: validate runner spec (and snapshot `Routes` when configured) -> check cancellation -> start telemetry -> open PostgreSQL worker pool and register `ObservePool` -> verify database grants (`CheckAccess` with a 5-second startup budget) -> check cancellation -> open JetStream -> check cancellation -> build registry via `Register` and run `jobs.Run`.
+
+- Missing PostgreSQL privileges fail with `jobs.ErrAccess` (`job_access_check_failed`) **before** opening JetStream, closing the pool with zero jobs claimed and zero broker connections.
+- Invalid runner wiring, empty or malformed routes, or a `nil` registry fail closed with `jobs.ErrRegistry` (`job_registry_invalid`). Unknown retained River job kinds fail closed with `jobs.ErrUnknownKind` (`job_kind_unregistered`), draining JetStream and closing the pool without electing a leader.
+- Caller cancellation or deadline expiry before admission returns `ctx.Err()` (`startup_canceled` / `startup_timeout`), releasing opened resources cleanly and staying distinct from dependency failures (`job_startup_failed`, `jetstream_unavailable`).
+- Graceful shutdown waits for admitted publishes to finish before draining JetStream (1-second detached budget), unregistering pool metrics, closing the pool and flushing telemetry. A failed or timed-out broker drain returns `jetstream.ErrDrain` (`jetstream_drain`, exit `1`) without collapsing into `job_startup_failed` or `startup_timeout`.
+- If River's stop budget expires (`jobs.ErrDrainTimeout`), `Run` returns `jobs.ErrDrainTimeout` (`job_drain_timeout`, exit `1`) without closing the PostgreSQL pool or JetStream client while a handler may still be running.
+- Integration tests that own `*pgxpool.Pool` and inject a custom publisher can call `Runner.RunWithPublisher(ctx, pool, publish)` without reconfiguring global telemetry or logging. Services that compose a multi-queue worker alongside custom non-outbox queues can still register `relay.Worker` directly with `jobs.Register`.
+
+Reference callers and checks:
+
+- [Invitations relay](../../../examples/invitations/events/worker/relay.go) ([command](../../../examples/invitations/events/cmd/worker/main.go)) uses `Routes` (`producer.Routes()`) and `relay.SingleQueue(1)`. See [`TestInvitationRelayRunnerLifecycle`](../../../examples/invitations/integration/relay_runner_test.go).
+- [Payments relay](../../../examples/payments/events/worker/relay.go) ([command](../../../examples/payments/events/cmd/relay/main.go), [registry](../../../examples/payments/events/jobregistry/registry.go)) uses `Routes` (`outcome.Routes()`) and `jobregistry.Relay` so the relay maintains retained `payment_settle_v1` jobs during leader changes without running the payment charge worker. See [`TestPaymentsRelayLifecycleAndRecovery`](../../../examples/payments/integration/relay_runner_test.go).
+- [Orders relay](../../../examples/messaging/orders/internal/relayworker/command.go) ([command](../../../examples/messaging/orders/cmd/orders-worker/main.go), [registry](../../../examples/messaging/orders/internal/jobregistry/registry.go)) uses custom `obligation.CheckAccess` / `obligation.Check` against `app.draft_request` and registers `DraftExpiryCheck` for maintenance. See [`TestWorkerRecovery`](../../../examples/messaging/integration/worker_recovery_test.go) and [`TestMessagingShutdown`](../../../tests/e2e/messaging_shutdown_test.go).
 
 ## Service author experience
 
@@ -50,7 +75,7 @@ Roll back on any error. A replay must recover the prior decision without calling
 
 **Schema.** Follow the [Jobs role plan and migration order](../jobs/README.md#enqueue-and-execute). `Routes.Record` inserts one row in `app.outbox_publication` per job. Add the [schema](record/schema.sql) to the owner's migrations with `__APP__` set to the writing login (app or worker) and `__OWNER__` to the database owner name. Keep the decision rows and readers through the retry and recovery window. If the owner stores the binding on a custom receipt, follow [Orders](../../../examples/messaging/orders/internal/repository/draft.go) for the [lower-level writer](#enqueue-and-deliver) and supply the corresponding authorization check.
 
-**Relay.** With the worker login check `routes.CheckAccess(ctx, pool)` before starting River. In `relay.Worker.Authorize`, call `routes.Authorize(ctx, pool, jobID, pub)` before each send. For process wiring see the [registry](../../../examples/messaging/orders/internal/jobregistry/registry.go), [command](../../../examples/messaging/orders/cmd/orders-worker/main.go), [settings](../../../examples/messaging/orders/etc/orders-worker.yaml) and [broker rights](../../../deploy/nats/README.md). Leave synthetic identities, `RELAY_*` barriers and shop rules in the fixture.
+**Relay.** Wire a [relay.Runner](relay/runner.go) with `Owner`, `ServiceName`, `Routes` (or custom `CheckAccess`/`Authorize`) and `Register`, then call `Main(defaultConfig)` from `cmd/relay/main.go`. For process wiring see [Invitations](../../../examples/invitations/events/worker/relay.go), [Payments](../../../examples/payments/events/worker/relay.go), [Orders](../../../examples/messaging/orders/internal/relayworker/command.go), [settings](../../../examples/messaging/orders/etc/orders-worker.yaml) and [broker rights](../../../deploy/nats/README.md). Leave synthetic identities, `RELAY_*` barriers and shop rules in the fixture.
 
 **Subscriber.** Broker confirmation alone cannot establish the consumer's effect. Follow [Audit](../../../examples/messaging/audit/internal/consumer/audit.go) to commit the [Inbox receipt](../inbox/README.md) and effect before ACK. Exercise [interruption and redelivery](../../../tests/e2e/README.md).
 
