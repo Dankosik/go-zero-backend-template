@@ -435,6 +435,47 @@ func TestRiverWorkerMiddlewareExecutionPaths(t *testing.T) {
 		tel.assertSingleAttempt(t, "failed", "job_failed")
 	})
 
+	t.Run("outer_retry_cannot_reenter_inner_after_refusal", func(t *testing.T) {
+		reset(t)
+		tel := captureAttemptTelemetry(t)
+		id := enqueueMWJob(t, appPool, inserter, "duplicate_next_after_refusal", 1, nil)
+		var innerCalls, workCalls atomic.Int32
+		worker := &testMiddlewareWorker{
+			middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+				return []rivertype.WorkerMiddleware{
+					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+						if err := next(ctx); err != nil {
+							return next(ctx)
+						}
+						return nil
+					}),
+					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+						if innerCalls.Add(1) == 1 {
+							return errors.New(privateMarker)
+						}
+						return next(ctx)
+					}),
+				}
+			},
+			work: func(context.Context, *river.Job[mwArgs]) error {
+				workCalls.Add(1)
+				return nil
+			},
+		}
+		stop := startMiddlewareWorker(t, workerPool, worker, 1)
+		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond, `SELECT finalized_at IS NOT NULL FROM app.river_job WHERE id=$1`, id)
+		stop()
+
+		if innerCalls.Load() != 1 || workCalls.Load() != 0 {
+			t.Fatalf("inner calls=%d work calls=%d, want 1/0", innerCalls.Load(), workCalls.Load())
+		}
+		sj := inspectJob(t, db, id)
+		if sj.state != "discarded" || sj.attempt != 1 || sj.errorCount != 1 || sj.firstError != "job_failed" {
+			t.Fatalf("unexpected job after refusal: %+v", sj)
+		}
+		tel.assertSingleAttempt(t, "failed", "job_failed")
+	})
+
 	t.Run("middleware_skipping_next_with_nil_fails_closed", func(t *testing.T) {
 		reset(t)
 		tel := captureAttemptTelemetry(t)
@@ -1049,6 +1090,39 @@ func TestRiverWorkerMiddlewareExecutionPaths(t *testing.T) {
 				tel.assertSingleAttempt(t, "cancelled", tc.wantReason)
 			})
 		}
+	})
+
+	t.Run("middleware_panic_preserves_worker_cancellation", func(t *testing.T) {
+		reset(t)
+		tel := captureAttemptTelemetry(t)
+		id := enqueueMWJob(t, appPool, inserter, "cancel_before_panic", 5, nil)
+		var workCalls atomic.Int32
+		worker := &testMiddlewareWorker{
+			middleware: func(*rivertype.JobRow) []rivertype.WorkerMiddleware {
+				return []rivertype.WorkerMiddleware{
+					river.WorkerMiddlewareFunc(func(ctx context.Context, _ *rivertype.JobRow, next func(context.Context) error) error {
+						defer func() { panic(privateMarker) }()
+						return next(ctx)
+					}),
+				}
+			},
+			work: func(context.Context, *river.Job[mwArgs]) error {
+				workCalls.Add(1)
+				return river.JobCancel(mwReasonError("payment_unconfirmed"))
+			},
+		}
+		stop := startMiddlewareWorker(t, workerPool, worker, 1)
+		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond, `SELECT coalesce(cardinality(errors), 0) > 0 FROM app.river_job WHERE id=$1`, id)
+		stop()
+
+		sj := inspectJob(t, db, id)
+		if sj.state != "cancelled" || !sj.finalized || sj.attempt != 1 || sj.errorCount != 1 || sj.firstError != "JobCancelError: payment_unconfirmed" {
+			t.Fatalf("worker cancellation lost after middleware panic: %+v", sj)
+		}
+		if workCalls.Load() != 1 {
+			t.Fatalf("work called %d times, want 1", workCalls.Load())
+		}
+		tel.assertSingleAttempt(t, "cancelled", "payment_unconfirmed")
 	})
 
 	t.Run("shutdown_stops_intake_and_restores_attempt", func(t *testing.T) {
