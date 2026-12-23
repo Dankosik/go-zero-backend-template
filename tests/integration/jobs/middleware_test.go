@@ -1284,11 +1284,13 @@ func TestRiverWorkerMiddlewareExecutionPaths(t *testing.T) {
 				reset(t)
 				tel := captureAttemptTelemetry(t)
 				id := enqueueMWJob(t, appPool, inserter, tc.name, 2, nil)
-				var workCalls, effects atomic.Int32
+				var workCalls atomic.Int32
 				stop1 := startMiddlewareWorker(t, workerPool, &testMiddlewareWorker{
-					work: func(context.Context, *river.Job[mwArgs]) error {
+					work: func(_ context.Context, job *river.Job[mwArgs]) error {
 						workCalls.Add(1)
-						effects.Add(1)
+						if job.ID != id || job.Attempt != 1 || len(job.Errors) != 0 {
+							t.Errorf("unexpected first delivery: id=%d attempt=%d errors=%d", job.ID, job.Attempt, len(job.Errors))
+						}
 						return tc.firstErr
 					},
 				}, 1)
@@ -1296,8 +1298,8 @@ func TestRiverWorkerMiddlewareExecutionPaths(t *testing.T) {
 					`SELECT attempt=1 AND coalesce(cardinality(errors),0)=1 FROM app.river_job WHERE id=$1`, id)
 				stop1()
 
-				if workCalls.Load() != 1 || effects.Load() != 1 {
-					t.Fatalf("attempt 1 workCalls=%d effects=%d, want 1/1", workCalls.Load(), effects.Load())
+				if calls := workCalls.Load(); calls != 1 {
+					t.Fatalf("first attempt ran %d times, want 1", calls)
 				}
 				sj1 := inspectJob(t, db, id)
 				if (sj1.state != "retryable" && sj1.state != "available") || sj1.attempt != 1 || sj1.finalized || sj1.errorCount != 1 || sj1.firstError != tc.wantReason {
@@ -1308,9 +1310,11 @@ func TestRiverWorkerMiddlewareExecutionPaths(t *testing.T) {
 				_, err := db.Exec(t.Context(), `UPDATE app.river_job SET state='available', scheduled_at=now() - interval '1 second' WHERE id=$1`, id)
 				check(t, err)
 				stop2 := startMiddlewareWorker(t, workerPool, &testMiddlewareWorker{
-					work: func(context.Context, *river.Job[mwArgs]) error {
+					work: func(_ context.Context, job *river.Job[mwArgs]) error {
 						workCalls.Add(1)
-						effects.Add(1)
+						if job.ID != id || job.Attempt != 2 || len(job.Errors) != 1 || job.Errors[0].Error != tc.wantReason {
+							t.Errorf("retry did not receive the original job and safe reason: id=%d attempt=%d errors=%d", job.ID, job.Attempt, len(job.Errors))
+						}
 						return nil
 					},
 				}, 1)
@@ -1318,8 +1322,8 @@ func TestRiverWorkerMiddlewareExecutionPaths(t *testing.T) {
 					`SELECT state='completed' AND attempt=2 FROM app.river_job WHERE id=$1`, id)
 				stop2()
 
-				if workCalls.Load() != 2 || effects.Load() != 2 {
-					t.Fatalf("attempt 2 workCalls=%d effects=%d, want 2/2", workCalls.Load(), effects.Load())
+				if calls := workCalls.Load(); calls != 2 {
+					t.Fatalf("worker ran %d times after retry, want 2", calls)
 				}
 				sj2 := inspectJob(t, db, id)
 				if sj2.state != "completed" || sj2.attempt != 2 || !sj2.finalized || sj2.errorCount != 1 || sj2.firstError != tc.wantReason {
