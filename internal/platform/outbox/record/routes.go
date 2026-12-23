@@ -36,14 +36,18 @@ func (r Routes) Record(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.
 	return pub, nil
 }
 
-func (r Routes) CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
-	if len(r) == 0 {
-		return ErrInvalid
-	}
+func (r Routes) Valid() bool {
 	for binding, destination := range r {
 		if !binding.Valid() || !validDestination(destination) {
-			return ErrInvalid
+			return false
 		}
+	}
+	return len(r) != 0
+}
+
+func (r Routes) CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
+	if !r.Valid() {
+		return ErrInvalid
 	}
 	_, err := pool.Exec(ctx, "SELECT job_id,event_id,binding FROM app.outbox_publication LIMIT 0")
 	return err

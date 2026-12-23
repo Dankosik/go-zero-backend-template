@@ -364,8 +364,8 @@ func TestRunnerValidationAndRoutesSnapshot(t *testing.T) {
 			Routes:      routes,
 			Register:    SingleQueue(1),
 		}
-		checkAccess, authorize, err := r.resolveProcess()
-		if err != nil || checkAccess == nil || authorize == nil {
+		worker, err := r.resolveProcess()
+		if err != nil || worker.CheckAccess == nil || worker.Authorize == nil {
 			t.Fatalf("resolveProcess valid routes = %v", err)
 		}
 		delete(routes, testBinding())
@@ -378,7 +378,7 @@ func TestRunnerValidationAndRoutesSnapshot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := authorize(t.Context(), pool, 1, tamperedPub); !errors.Is(err, outbox.ErrInvalid) {
+		if err := worker.Authorize(t.Context(), pool, 1, tamperedPub); !errors.Is(err, outbox.ErrInvalid) {
 			t.Fatalf("mutated caller route map accepted TAMPERED destination: %v", err)
 		}
 		origPub, err := outbox.New("ORDERS", msg)
@@ -387,7 +387,7 @@ func TestRunnerValidationAndRoutesSnapshot(t *testing.T) {
 		}
 		origCtx, origCancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 		defer origCancel()
-		if err := authorize(origCtx, pool, 1, origPub); err == nil || errors.Is(err, outbox.ErrInvalid) {
+		if err := worker.Authorize(origCtx, pool, 1, origPub); err == nil || errors.Is(err, outbox.ErrInvalid) {
 			t.Fatalf("cloned ORDERS route was lost after caller map mutation: %v", err)
 		}
 	})
@@ -832,10 +832,7 @@ func TestExecuteFlagsRedactionAndReasonPrecedence(t *testing.T) {
 
 	t.Run("invalid_spec_reports_registry_invalid", func(t *testing.T) {
 		var stderr bytes.Buffer
-		code := (Runner{}).execute(t.Context(), []string{"-f", validPath}, &stderr, validPath, func(context.Context, Config) error {
-			t.Fatal("runFn entered on invalid spec")
-			return nil
-		})
+		code := (Runner{}).execute(t.Context(), []string{"-f", validPath}, &stderr, validPath)
 		if code != 1 || stderr.String() != "relay failed job_registry_invalid\n" {
 			t.Fatalf("invalid spec got code=%d stderr=%q", code, stderr.String())
 		}
@@ -858,10 +855,7 @@ func TestExecuteFlagsRedactionAndReasonPrecedence(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				var stderr bytes.Buffer
-				code := validRunner().execute(t.Context(), tc.args, &stderr, tc.defaultCfg, func(context.Context, Config) error {
-					t.Fatal("runFn entered despite invalid flags/config")
-					return nil
-				})
+				code := validRunner().execute(t.Context(), tc.args, &stderr, tc.defaultCfg)
 				want := "orders worker failed worker_config_invalid\n"
 				if code != 1 || stderr.String() != want {
 					t.Fatalf("%s got code=%d stderr=%q, want %q", tc.name, code, stderr.String(), want)
@@ -879,10 +873,7 @@ func TestExecuteFlagsRedactionAndReasonPrecedence(t *testing.T) {
 		canceled, cancel := context.WithCancel(t.Context())
 		cancel()
 		var stderr bytes.Buffer
-		code := validRunner().execute(canceled, []string{"-f", validPath}, &stderr, validPath, func(context.Context, Config) error {
-			t.Fatal("runFn entered on pre-canceled context")
-			return nil
-		})
+		code := validRunner().execute(canceled, []string{"-f", "missing.yaml"}, &stderr, validPath)
 		if code != 1 || stderr.String() != "orders worker failed startup_canceled\n" {
 			t.Fatalf("pre-canceled execute got code=%d stderr=%q", code, stderr.String())
 		}
@@ -920,9 +911,7 @@ func TestExecuteFlagsRedactionAndReasonPrecedence(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				var stderr bytes.Buffer
-				code := validRunner().execute(t.Context(), []string{"-f", validPath}, &stderr, validPath, func(context.Context, Config) error {
-					return tc.runErr
-				})
+				code := validRunner().report(&stderr, tc.runErr)
 				if code != tc.wantCode || stderr.String() != tc.wantStderr {
 					t.Fatalf("%s got code=%d stderr=%q, want code=%d stderr=%q", tc.name, code, stderr.String(), tc.wantCode, tc.wantStderr)
 				}
