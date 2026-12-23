@@ -41,12 +41,17 @@ Choose one mail owner per product. When using the event-driven mail service, run
 
 ## Upgrade and pending delivery invariant
 
-`app.mail_deliveries` requires every `pending` row to have `attempt_count = 0` and `uncertain_since IS NULL`, matching [the platform mail schema](../../../../internal/platform/mail/enqueue/schema.sql) and the local Jobs variants. Earlier Event Mail schemas (`00001`–`00007`) omitted this check. Existing deployments adopt it without altering applied SQL:
+`app.mail_deliveries` requires every `pending` row to have `attempt_count = 0` and `uncertain_since IS NULL`, matching [the platform mail schema](../../../../internal/platform/mail/enqueue/schema.sql) and the local Jobs variants. Event Mail through `00007` omitted this check.
 
-1. [00008_pending_delivery.sql](migrations/00008_pending_delivery.sql) adds `mail_pending_invariant` with `NOT VALID` in one Goose transaction (short metadata-only `ACCESS EXCLUSIVE` lock bounded by `lock_timeout = 1s`). New contradictory inserts or updates fail immediately with SQLSTATE `23514`.
-2. [00009_validate_pending_delivery.sql](migrations/00009_validate_pending_delivery.sql) runs `VALIDATE CONSTRAINT mail_pending_invariant` in a separate Goose transaction under `SHARE UPDATE EXCLUSIVE`, allowing concurrent `mail_worker` reads and writes to proceed. [verify.sql](verify.sql) requires `mail_pending_invariant` to exist, be validated and non-deferrable, and match the exact check expression.
+**Stop dispatch before the first scan or migration on a populated database.** Disable automatic restarts, autoscaling and scheduled launches. Stop every replica consuming the `mail` queue and wait for all in-flight attempts and processes to finish. Suspend the subscriber, redrive, recovery and other writers for the maintenance window. Keep them stopped through quarantine, validation and the final checks below. If you cannot establish or maintain this pause, stop the upgrade.
 
-Before applying `00008`–`00009` to a populated database (or after `00009` fails closed with SQLSTATE `23514` while `00008` stays in place to block new contradictions), inspect any contradictory `pending` rows without exposing recipient PII:
+Verify that no `mail` job remains `running`. Investigate stranded attempts and their provider outcomes before proceeding. A snapshot of zero running jobs cannot prevent the next claim. A live worker could take an available job with prior attempts and no uncertainty timestamp, move it to `dispatching` and send again even after `00008`.
+
+[00008](migrations/00008_pending_delivery.sql) adds `mail_pending_invariant` with `NOT VALID`, blocking new contradictions. [00009](migrations/00009_validate_pending_delivery.sql) validates existing rows in a separate Goose transaction. A contradiction raises PostgreSQL SQLSTATE `23514`. The [migration CLI](../../../../internal/platform/postgres/migrate/migrate.go) reports the generic `migration_failed`. If a release already failed, establish the same pause, inspect migration history and confirm the constraint state in `pg_constraint`. A committed `00008` with `convalidated = false` still protects new writes. Diagnose other failures separately.
+
+### Find and quarantine contradictory deliveries
+
+Run this scan under the pause. Record the results and provider evidence for each original `dedupe_scope` and `delivery_id` in a restricted incident record. Match jobs by delivery ID in their arguments because `river_job_id` may be stale or missing.
 
 ```sql
 SELECT d.delivery_id, d.delivery_key, d.source_kind, d.source_id,
@@ -76,27 +81,32 @@ WHERE d.status = 'pending'
 ORDER BY d.created_at, d.delivery_id;
 ```
 
-Never zero `attempt_count`, clear `uncertain_since`, or resend an email automatically to make validation pass. For each contradictory row:
+For each result, bind its UUID as `$1` in each statement. Lock the delivery first, then all matching jobs in ID order. Compare the locked rows with the recorded evidence. Roll back on a mismatch, a running job, a lock timeout or any unexpected result. Investigate before repeating the scan. Keep provider lookups outside the transaction.
 
-1. Fence workers or confirm `running_jobs = 0`, and inspect external provider records under `dedupe_scope` and `delivery_id`.
-2. When delivery evidence is insufficient or prior provider acceptance cannot be ruled out, lock `app.mail_deliveries` before `app.river_job` inside one transaction, recheck that no matching `mail_send_v1` job is `running`, move the row to `needs_reconciliation` while preserving all stored evidence, and cancel open (`available`, `scheduled`, `retryable`, `pending`) `mail_send_v1` River jobs only when that delivery transitioned:
+Preserve the original count, timestamps, request hash, provider identifiers, job attempts and recovery history. Never reset evidence or resend to make validation pass. Quarantine stops automatic sends while the owner reconciles the outcome. A fallback uncertainty timestamp marks the hold and cannot establish when a provider received the request.
 
 ```sql
 BEGIN;
 SET LOCAL lock_timeout = '1s';
 
-SELECT delivery_id, status, attempt_count, uncertain_since
+SELECT delivery_id, status, attempt_count, first_attempted_at, last_attempted_at,
+       uncertain_since, dedupe_scope, request_sha256 IS NOT NULL AS has_request_hash,
+       provider_name, provider_message_id, last_error_code, river_job_id
 FROM app.mail_deliveries
 WHERE delivery_id = $1
 FOR UPDATE;
 
-SELECT id, state, attempt
+SELECT id, state, attempt, max_attempts, finalized_at
 FROM app.river_job
 WHERE kind = 'mail_send_v1' AND queue = 'mail'
   AND args @> jsonb_build_object('delivery_id', $1::text)
 ORDER BY id ASC
 FOR UPDATE;
+```
 
+Only if the evidence still matches, run the following statements in the same transaction.
+
+```sql
 WITH quarantined AS (
     UPDATE app.mail_deliveries
     SET status = 'needs_reconciliation',
@@ -120,15 +130,21 @@ SET state = 'cancelled',
 FROM quarantined q
 WHERE j.kind = 'mail_send_v1' AND j.queue = 'mail'
   AND j.args @> jsonb_build_object('delivery_id', q.delivery_id::text)
-  AND j.state IN ('available', 'scheduled', 'retryable', 'pending');
+  AND j.state IN ('available', 'scheduled', 'retryable', 'pending')
+RETURNING j.id, j.state, j.attempt;
 
-COMMIT;
+SELECT delivery_id, status, attempt_count, uncertain_since, last_error_code, finalized_at
+FROM app.mail_deliveries
+WHERE delivery_id = $1;
 ```
 
-3. Resume the exact same approved migration release package (unchanged SQL and manifest) so `00009` validates `mail_pending_invariant` and `verify.sql` passes.
-4. Resolve each quarantined row afterward through audited `mail-recover`: `dispose` and risk-acknowledged `reissue` apply to every quarantined row; `confirm_accepted` additionally requires `attempt_count >= 1` (if external evidence confirms acceptance on a corrupted row whose `attempt_count = 0`, reconcile it explicitly under operator review rather than fabricating attempts).
+Issue `COMMIT` only if the delivery is now `needs_reconciliation` with its evidence intact and exactly the previously open jobs were cancelled. Zero cancellations can be correct when all jobs were terminal or absent. Otherwise issue `ROLLBACK`. Record the result. If the commit reply is lost, inspect the persisted delivery and jobs before deciding what remains to do.
 
-Current template writers (`mailenqueue.RecordTx`, `mailworker.Worker`, `mailrecover`, and the subscriber) never write `status = 'pending'` with `attempt_count > 0` or `uncertain_since IS NOT NULL`, so restoring compatible earlier builds of those writers remains safe after `00008`–`00009` apply. Do not run `Down` or drop `mail_pending_invariant`; if an older or custom writer violates the constraint, fence it and repair forward.
+### Validate before resuming
+
+1. Repeat the scan. Require zero contradictory rows. Check each quarantined delivery against the incident record and verify that it has no open or running jobs.
+2. Apply or resume the same approved release with unchanged SQL and manifest. Require successful `00009` and [verify.sql](verify.sql), then repeat the checks in step 1 before restoring any workers, writers or automatic restarts. On failure keep dispatch stopped and repair forward. Never drop the constraint or run `Down`.
+3. Use [mail-recover](../../../../internal/platform/mail/recover/README.md) to inspect each hold and obtain approval for an eligible action. Check the [approval rules](../../../../internal/platform/mail/recover/approval.go) and prior decisions first. For example, `dispose` rejects a completed job. A `reissue` requires fresh eligibility, a future deadline and acknowledged duplicate risk. `confirm_accepted` requires provider evidence and a positive attempt count. If no action fits the facts, keep the hold and escalate to the service owner. Never invent attempts.
 
 ## Check locally
 

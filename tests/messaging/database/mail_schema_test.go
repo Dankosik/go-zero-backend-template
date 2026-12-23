@@ -691,21 +691,21 @@ func TestEventMailPendingUpgrade(t *testing.T) {
 		client, err := resend.New(mailSrv.Config("Invitations <no-reply@example.test>"))
 		check(t, err)
 
-		runMailWorkerUntil(t, ctx, admin, workerPool, client, `SELECT
-			(SELECT status = 'accepted' AND attempt_count = 1 FROM app.mail_deliveries WHERE delivery_id = $1)
-			AND (SELECT status = 'retryable' AND attempt_count = 1 AND uncertain_since IS NULL FROM app.mail_deliveries WHERE delivery_id = $2)
-			AND (SELECT status = 'uncertain' AND attempt_count = 1 AND uncertain_since IS NOT NULL FROM app.mail_deliveries WHERE delivery_id = $3)`,
+		runMailWorkerUntil(t, ctx, admin, workerPool, client, `SELECT count(*) = 3
+			FROM app.river_job WHERE kind = 'mail_send_v1' AND queue = 'mail'
+				AND args->>'delivery_id' IN ($1, $2, $3) AND state = 'completed'`,
 			pendingID, retryID, uncertainID)
 
-		_, err = admin.Exec(ctx, `UPDATE app.river_job
-			SET state = 'available', scheduled_at = now()
-			WHERE args->>'delivery_id' IN ($1, $2)`, retryID, uncertainID)
-		check(t, err)
-
-		runMailWorkerUntil(t, ctx, admin, workerPool, client, `SELECT
-			(SELECT status = 'accepted' AND attempt_count = 2 AND uncertain_since IS NULL FROM app.mail_deliveries WHERE delivery_id = $1)
-			AND (SELECT status = 'accepted' AND attempt_count = 2 AND uncertain_since IS NOT NULL AND provider_replayed IS TRUE FROM app.mail_deliveries WHERE delivery_id = $2)`,
-			retryID, uncertainID)
+		assertSQL(t, ctx, admin, `SELECT status = 'accepted' AND attempt_count = 1
+			FROM app.mail_deliveries WHERE delivery_id = $1`, pendingID)
+		assertSQL(t, ctx, admin, `SELECT d.status = 'accepted' AND d.attempt_count = 2 AND d.uncertain_since IS NULL
+			AND j.attempt = 2 AND j.errors[1]->>'error' = 'mail_rate_limited'
+			FROM app.mail_deliveries d JOIN app.river_job j ON j.id = d.river_job_id
+			WHERE d.delivery_id = $1`, retryID)
+		assertSQL(t, ctx, admin, `SELECT d.status = 'accepted' AND d.attempt_count = 2 AND d.uncertain_since IS NOT NULL
+			AND d.provider_replayed IS TRUE AND j.attempt = 2 AND j.errors[1]->>'error' = 'mail_unconfirmed'
+			FROM app.mail_deliveries d JOIN app.river_job j ON j.id = d.river_job_id
+			WHERE d.delivery_id = $1`, uncertainID)
 
 		assertSQL(t, ctx, admin, `SELECT (SELECT status = 'accepted' AND attempt_count = 2 FROM app.mail_deliveries WHERE delivery_id = $1)
 			AND (SELECT status = 'needs_reconciliation' AND attempt_count = 1 FROM app.mail_deliveries WHERE delivery_id = $2)`,
@@ -780,6 +780,15 @@ func TestEventMailPendingUpgrade(t *testing.T) {
 			WHERE args->>'delivery_id' = $1`, badUncertainID)
 		check(t, err)
 
+		assertSQL(t, ctx, workerConn, `SELECT NOT EXISTS (
+			SELECT FROM app.river_job WHERE queue = 'mail' AND state = 'running'
+		) AND EXISTS (
+			SELECT FROM app.river_job WHERE args->>'delivery_id' = $1 AND state = 'available' AND attempt = 0
+		)`, badAttemptID)
+		if found := scanContradictoryPending(t, ctx, workerConn); len(found) != 2 {
+			t.Fatalf("pre-upgrade scan found %d contradictions, want 2", len(found))
+		}
+
 		releaseDir := t.TempDir()
 		runRelease := eventMailReleaseBundle(t, c, releaseDir)
 		migration(t, runRelease(), "migration_failed")
@@ -797,6 +806,10 @@ func TestEventMailPendingUpgrade(t *testing.T) {
 		if verifyBefore {
 			t.Fatal("verify.sql passed while mail_pending_invariant was NOT VALID")
 		}
+
+		migrator := connect(t, c.DSN("mail_migrator"))
+		_, err = migrator.Exec(ctx, `ALTER TABLE app.mail_deliveries VALIDATE CONSTRAINT mail_pending_invariant`)
+		requirePendingConstraintViolation(t, ctx, migrator, "validate_existing_rows", false, err)
 
 		_, err = workerConn.Exec(ctx, `UPDATE app.mail_deliveries SET attempt_count = 1 WHERE delivery_id = $1`, validID)
 		requirePendingConstraintViolation(t, ctx, workerConn, "not_valid_blocks_new_attempt_count", false, err)
@@ -866,7 +879,7 @@ func TestEventMailPendingUpgrade(t *testing.T) {
 		assertSQL(t, ctx, admin, `SELECT d.status = 'needs_reconciliation' AND d.attempt_count = 2
 			AND d.first_attempted_at = $2 AND d.last_attempted_at = $3
 			AND d.uncertain_since = $3 AND d.last_error_code = 'mail_unavailable' AND d.finalized_at IS NOT NULL
-			AND j.state = 'cancelled'
+			AND j.state = 'cancelled' AND j.attempt = 0
 			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id' = d.delivery_id::text
 			WHERE d.delivery_id = $1`, badAttemptID, firstAttempted, lastAttempted)
 		assertSQL(t, ctx, admin, `SELECT d.status = 'needs_reconciliation' AND d.attempt_count = 0
@@ -887,12 +900,21 @@ func TestEventMailPendingUpgrade(t *testing.T) {
 		migration(t, runRelease(), "applied=1")
 		migration(t, runRelease(), "applied=0")
 		assert(t, admin, verifySQL)
+		if remaining := scanContradictoryPending(t, ctx, workerConn); len(remaining) != 0 {
+			t.Fatalf("found contradictions before restart: %+v", remaining)
+		}
+		assertSQL(t, ctx, workerConn, `SELECT NOT EXISTS (
+			SELECT FROM app.river_job
+			WHERE queue = 'mail' AND kind = 'mail_send_v1' AND args->>'delivery_id' IN ($1, $2)
+				AND state IN ('available', 'scheduled', 'retryable', 'pending', 'running')
+		)`, badAttemptID, badUncertainID)
 
 		mailSrv := mailtest.Start(t)
 		client, err := resend.New(mailSrv.Config("Invitations <no-reply@example.test>"))
 		check(t, err)
-		runMailWorkerUntil(t, ctx, admin, workerPool, client,
-			`SELECT status = 'accepted' AND attempt_count = 1 FROM app.mail_deliveries WHERE delivery_id = $1`, validID)
+		runMailWorkerUntil(t, ctx, admin, workerPool, client, `SELECT d.status = 'accepted' AND d.attempt_count = 1
+			AND j.state = 'completed' FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id' = d.delivery_id::text
+			WHERE d.delivery_id = $1`, validID)
 		if mailSrv.Calls() != 1 {
 			t.Fatalf("expected only clean pending delivery to send, got %d provider calls", mailSrv.Calls())
 		}
