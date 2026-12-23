@@ -33,6 +33,7 @@ func testTLSFiles(t *testing.T, srv *httptest.Server, apiKey string) (string, st
 }
 
 func TestClientConfigAndDedupeScopeExcludesSecret(t *testing.T) {
+	t.Chdir(t.TempDir())
 	var srvHits atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		srvHits.Add(1)
@@ -96,7 +97,7 @@ func TestClientConfigAndDedupeScopeExcludesSecret(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, ca := range map[string]string{
-		"system_keyword": "system",
+		"missing_system": "system",
 		"directory":      t.TempDir(),
 		"missing":        filepath.Join(t.TempDir(), "missing.crt"),
 		"invalid_pem":    badCA,
@@ -141,12 +142,15 @@ func TestClientConfigAndDedupeScopeExcludesSecret(t *testing.T) {
 	}))
 	t.Cleanup(authSrv.Close)
 	authCA, _ := testTLSFiles(t, authSrv, "unused")
+	if err := os.Symlink(authCA, "system"); err != nil {
+		t.Fatal(err)
+	}
 	spacedFile := filepath.Join(t.TempDir(), "spaced_key")
 	if err := os.WriteFile(spacedFile, []byte(spacedKey+"\r\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	spacedClient, err := httpprovider.New(httpprovider.Config{
-		BaseURL: authSrv.URL, AccountID: "merchant-01", APIKeyFile: spacedFile, CAFile: authCA,
+		BaseURL: authSrv.URL, AccountID: "merchant-01", APIKeyFile: spacedFile, CAFile: "system",
 	})
 	if err != nil {
 		t.Fatalf("spaced CRLF key rejected: %v", err)

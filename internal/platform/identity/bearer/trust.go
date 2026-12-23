@@ -44,7 +44,7 @@ func (s TrustSource) Validate() error {
 	if !validIssuer(s.Issuer) {
 		return fmt.Errorf("%w: identity issuer must be a canonical HTTPS realm URL", ErrConfig)
 	}
-	if !tlsroots.ValidPath(s.CAFile) {
+	if s.CAFile == "" || s.CAFile == "system" {
 		return fmt.Errorf("%w: identity CA file is required", ErrConfig)
 	}
 	return nil

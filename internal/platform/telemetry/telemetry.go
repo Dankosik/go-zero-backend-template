@@ -45,7 +45,7 @@ func (c Config) Validate() error {
 	if !c.Enabled {
 		return nil
 	}
-	if _, _, err := endpoint.Target(c.Endpoint); err != nil {
+	if _, _, err := endpoint.Target(c.Endpoint); err != nil || c.CAFile == "system" {
 		return ErrConfig
 	}
 	if _, err := tlsroots.LoadFile(c.CAFile); err != nil {

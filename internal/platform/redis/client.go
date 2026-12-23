@@ -36,7 +36,7 @@ func NewClient(owner string, cfg Config) (*goredis.Client, error) {
 		return nil, ErrConfig
 	}
 	host, _, err := endpoint.Target(cfg.Address)
-	if err != nil {
+	if err != nil || cfg.CAFile == "system" {
 		return nil, ErrConfig
 	}
 	roots, err := tlsroots.LoadFile(cfg.CAFile)

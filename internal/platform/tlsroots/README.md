@@ -6,8 +6,9 @@
 
 ## Contract
 
-* Rejects empty paths and the literal `"system"` keyword before touching the filesystem (`ValidPath`). Callers that allow the OS trust store for an external public provider (such as Resend or a payment gateway when `CAFile` is omitted) call `x509.SystemCertPool()` explicitly at the call site instead of passing `"system"`.
-* Checks `os.Stat` before `os.Open` and re-checks `f.Stat()` on the open descriptor so directories, devices and named pipes fail closed without blocking.
-* Bounds bundle reads to 1 MiB and requires `AppendCertsFromPEM` to parse at least one certificate.
+* Rejects empty paths. Every nonempty path, including `system`, names a file. Loading a file never adds the OS trust store.
+* Resend and Payments use `x509.SystemCertPool()` only when `CAFile` is omitted. Redis, Telemetry and issuer trust reject the ambiguous setting `CAFile: system`. To supply a file with that name, use an explicit path such as `./system`.
+* Requires a regular file before opening it and checks the open descriptor again. Use a trusted mount and replace bundles atomically.
+* Reads the bundle in memory up to its initial size plus one byte to detect growth. Rejects a length change or a bundle where `AppendCertsFromPEM` cannot parse any certificate.
 * Returns static sentinel errors (`ErrNotRegular`, `ErrRead`, `ErrInvalid`) without disclosing file paths or contents.
 * Keeps TLS protocol version, `ServerName`, client certificate authentication, certificate purpose and expiry policy with each client.

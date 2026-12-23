@@ -7,20 +7,14 @@ import (
 	"os"
 )
 
-const maxBundleBytes = 1 << 20
-
 var (
 	ErrNotRegular = errors.New("CA file must be a regular file")
 	ErrRead       = errors.New("CA file cannot be read")
 	ErrInvalid    = errors.New("CA file must contain valid PEM certificates")
 )
 
-func ValidPath(path string) bool {
-	return path != "" && path != "system"
-}
-
 func LoadFile(path string) (*x509.CertPool, error) {
-	if !ValidPath(path) {
+	if path == "" {
 		return nil, ErrInvalid
 	}
 	info, err := os.Stat(path)
@@ -42,12 +36,9 @@ func LoadFile(path string) (*x509.CertPool, error) {
 	if !info.Mode().IsRegular() {
 		return nil, ErrNotRegular
 	}
-	pemBytes, err := io.ReadAll(io.LimitReader(f, maxBundleBytes+1))
-	if err != nil {
+	pemBytes, err := io.ReadAll(io.LimitReader(f, info.Size()+1))
+	if err != nil || int64(len(pemBytes)) != info.Size() {
 		return nil, ErrRead
-	}
-	if len(pemBytes) > maxBundleBytes {
-		return nil, ErrInvalid
 	}
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(pemBytes) {
