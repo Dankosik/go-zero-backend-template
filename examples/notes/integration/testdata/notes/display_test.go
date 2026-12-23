@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -335,6 +336,31 @@ func TestPreview(t *testing.T) {
 			time.Sleep(wait)
 		}
 		trace.show(t, ctx, view, 140, after, nil, "get source set")
+	})
+
+	t.Run("oversized_repair", func(t *testing.T) {
+		key := displayKey(1, 141)
+		peer := newCache()
+		if err := peer.Set(ctx, key, strings.Repeat("y", 8192), time.Minute).Err(); err != nil {
+			t.Fatal("could not seed oversized display")
+		}
+		peer.AddHook(&trace)
+		policy := defaultDisplayPolicy(notes.DB, true)
+		policy.UpdateBudget = policy.GetBudget
+		view, err := newPreview(notes, cache, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		trace.reset()
+		got, err := view.Show(ctx, 141, func() bool { return true })
+		steps := slices.DeleteFunc(trace.takeEvents(), func(step string) bool { return step == "hello" })
+		if err != nil || got != before || strings.Join(steps, " ") != "get source set" {
+			t.Fatalf("oversized repair: err=%T matching note=%t steps=%v", err, got == before, steps)
+		}
+		if ttl, err := admin.PTTL(ctx, key).Result(); err != nil || ttl <= 0 || ttl > view.Limit() {
+			t.Fatalf("oversized entry was not replaced with a bounded fill: ttl=%v err=%T", ttl, err)
+		}
+		trace.show(t, ctx, mustPreview(t, notes, peer, true), 141, before, nil, "get")
 	})
 
 	cached := Note{Title: "cached", Revision: 9}
