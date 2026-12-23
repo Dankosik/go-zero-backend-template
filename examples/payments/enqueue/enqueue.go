@@ -3,10 +3,7 @@ package payenqueue
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
@@ -15,6 +12,7 @@ import (
 	"github.com/riverqueue/river"
 
 	"example.com/backend/internal/platform/jobs/enqueue"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 const (
@@ -76,13 +74,13 @@ type Spec struct {
 }
 
 func (s Spec) Validate() error {
-	if s.PaymentID != "" && !validUUID(s.PaymentID) {
+	if s.PaymentID != "" && !strict.ValidUUID(s.PaymentID) {
 		return ErrInvalid
 	}
-	if !validUUID(s.TenantID) || !validUUID(s.PrincipalID) || !validUUID(s.ReservationID) {
+	if !strict.ValidUUID(s.TenantID) || !strict.ValidUUID(s.PrincipalID) || !strict.ValidUUID(s.ReservationID) {
 		return ErrInvalid
 	}
-	if !validUUID(s.OrderID) {
+	if !strict.ValidUUID(s.OrderID) {
 		return ErrInvalid
 	}
 	if s.AmountMinor <= 0 || !ValidCurrency(s.Currency) {
@@ -114,8 +112,7 @@ func StartTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec 
 	}
 	var tokenArg *string
 	if spec.PaymentToken != "" {
-		t := spec.PaymentToken
-		tokenArg = &t
+		tokenArg = new(spec.PaymentToken)
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO app.payments
 		(payment_id, tenant_id, principal_id, reservation_id, order_id, amount_minor, currency, payment_token, pay_by)
@@ -135,11 +132,6 @@ func StartTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], spec 
 	return paymentID, nil
 }
 
-func validUUID(s string) bool {
-	id, err := uuid.Parse(s)
-	return err == nil && id != uuid.Nil && id.String() == s
-}
-
 func ValidCurrency(s string) bool {
 	if len(s) != 3 {
 		return false
@@ -153,9 +145,5 @@ func ValidCurrency(s string) bool {
 }
 
 func ValidPaymentToken(s string) bool {
-	return s != "" && len(s) <= 256 && cleanText(s) && strings.TrimSpace(s) == s
-}
-
-func cleanText(s string) bool {
-	return utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0
+	return strict.CleanBounded(s, 256)
 }

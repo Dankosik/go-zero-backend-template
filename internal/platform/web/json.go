@@ -37,6 +37,11 @@ type statusError interface {
 	HTTPStatus() int
 }
 
+type StatusError int
+
+func (s StatusError) Error() string   { return http.StatusText(int(s)) }
+func (s StatusError) HTTPStatus() int { return int(s) }
+
 func JSON(w http.ResponseWriter, status int, value any, location string) {
 	body, err := json.Marshal(value)
 	if err != nil {
@@ -102,7 +107,7 @@ func writeProblem(w http.ResponseWriter, status int, code, title string) {
 		Status int    `json:"status"`
 		Code   string `json:"code"`
 		Title  string `json:"title"`
-	}{status, code, title})
+	}{Status: status, Code: code, Title: title})
 }
 
 func NoBody(w http.ResponseWriter, r *http.Request) bool {
@@ -176,47 +181,51 @@ func (b *bindFields) collect(t reflect.Type, prefix []int) bool {
 	b.visiting[t] = true
 	defer delete(b.visiting, t)
 	for field := range t.Fields() {
-		if !field.IsExported() && !field.Anonymous {
-			continue
-		}
-		index := slices.Concat(prefix, field.Index)
-		visible, ok := b.root.FieldByName(field.Name)
-		if !ok || !slices.Equal(index, visible.Index) {
+		if !b.collectField(field, prefix) {
 			return false
 		}
-		if hasMetadataTag(field.Tag) {
-			if field.Anonymous {
-				return false
-			}
-			b.metadata = true
-			continue
-		}
-		if (!field.Anonymous || field.Tag != "") && hasMetadataFields(field.Type) {
-			return false
-		}
-		raw := field.Tag.Get("json")
-		if raw == "-" {
-			continue
-		}
-		if field.Anonymous && (raw == "" || strings.HasPrefix(raw, ",")) {
-			embedded := field.Type
-			if embedded.Kind() == reflect.Pointer {
-				if !field.IsExported() {
-					return false
-				}
-				embedded = embedded.Elem()
-			}
-			if !b.collect(embedded, index) {
-				return false
-			}
-			continue
-		}
-		if !field.IsExported() {
-			return false
-		}
-		b.body = append(b.body, reflect.StructField{Name: field.Name, Type: field.Type, Tag: field.Tag})
-		b.paths = append(b.paths, index)
 	}
+	return true
+}
+
+func (b *bindFields) collectField(field reflect.StructField, prefix []int) bool {
+	if !field.IsExported() && !field.Anonymous {
+		return true
+	}
+	index := slices.Concat(prefix, field.Index)
+	visible, ok := b.root.FieldByName(field.Name)
+	if !ok || !slices.Equal(index, visible.Index) {
+		return false
+	}
+	if hasMetadataTag(field.Tag) {
+		if field.Anonymous {
+			return false
+		}
+		b.metadata = true
+		return true
+	}
+	if (!field.Anonymous || field.Tag != "") && hasMetadataFields(field.Type) {
+		return false
+	}
+	raw := field.Tag.Get("json")
+	if raw == "-" {
+		return true
+	}
+	if field.Anonymous && (raw == "" || strings.HasPrefix(raw, ",")) {
+		embedded := field.Type
+		if embedded.Kind() == reflect.Pointer {
+			if !field.IsExported() {
+				return false
+			}
+			embedded = embedded.Elem()
+		}
+		return b.collect(embedded, index)
+	}
+	if !field.IsExported() {
+		return false
+	}
+	b.body = append(b.body, reflect.StructField{Name: field.Name, Type: field.Type, Tag: field.Tag})
+	b.paths = append(b.paths, index)
 	return true
 }
 
@@ -324,23 +333,32 @@ func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, int)
 		return nil, http.StatusInternalServerError
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
-	if err == nil {
-		if rw := observedResponse(w); rw != nil {
-			rw.unreadBody = false
+	if err != nil {
+		switch {
+		case isMaxBytesError(err):
+			return nil, http.StatusRequestEntityTooLarge
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			return nil, http.StatusRequestTimeout
+		case r.Context().Err() != nil:
+			clear(w.Header())
+			return nil, http.StatusInternalServerError
+		default:
+			return nil, http.StatusBadRequest
 		}
-	} else if _, exceeded := errors.AsType[*http.MaxBytesError](err); exceeded {
-		return nil, http.StatusRequestEntityTooLarge
-	} else if errors.Is(err, os.ErrDeadlineExceeded) {
-		return nil, http.StatusRequestTimeout
+	}
+	if rw := observedResponse(w); rw != nil {
+		rw.unreadBody = false
 	}
 	if r.Context().Err() != nil {
 		clear(w.Header())
 		return nil, http.StatusInternalServerError
 	}
-	if err != nil {
-		return nil, http.StatusBadRequest
-	}
 	return body, 0
+}
+
+func isMaxBytesError(err error) bool {
+	_, ok := errors.AsType[*http.MaxBytesError](err)
+	return ok
 }
 
 func jsonMediaType(header http.Header) bool {

@@ -2,22 +2,44 @@ package source
 
 import (
 	"context"
-	"net/mail"
-	"strings"
-	"unicode"
+	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"example.com/backend/examples/invitations/jobs/prepare"
 	invmailv1 "example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
+	jobs "example.com/backend/internal/platform/jobs/enqueue"
 	mailworker "example.com/backend/internal/platform/mail/worker"
+	"example.com/backend/internal/platform/peer/rpcclient"
+	"example.com/backend/internal/platform/peer/rpctls"
+	"example.com/backend/internal/platform/runtime/strict"
+)
+
+const (
+	maxResponseBytes = 64 << 10
+	minTimeoutMillis = 100
 )
 
 type Config struct {
 	Target        string `json:"Target" yaml:"Target"`
 	ServerName    string `json:"ServerName" yaml:"ServerName"`
 	TimeoutMillis int64  `json:"TimeoutMillis" yaml:"TimeoutMillis"`
+}
+
+func (c Config) Timeout() time.Duration {
+	return time.Duration(c.TimeoutMillis) * time.Millisecond
+}
+
+func Connect(cfg Config, tlsCfg rpctls.TLS) (*grpc.ClientConn, error) {
+	if cfg.TimeoutMillis < minTimeoutMillis || cfg.TimeoutMillis > mailworker.MaxPrepareTimeout.Milliseconds() {
+		return nil, jobs.ErrConfig
+	}
+	return rpcclient.ConnectWorkerTLS("invitations", maxResponseBytes,
+		rpcclient.Target{Target: cfg.Target, TimeoutMillis: cfg.TimeoutMillis},
+		tlsCfg, cfg.ServerName,
+	)
 }
 
 func Prepare(ctx context.Context, source invmailv1.InvitationsMailServiceClient, d mailworker.Delivery) (mailworker.Prepared, error) {
@@ -46,23 +68,12 @@ func Prepare(ctx context.Context, source invmailv1.InvitationsMailServiceClient,
 	case invmailv1.InvitationMailStatus_INVITATION_MAIL_STATUS_EXPIRED:
 		return mailworker.Cancel("expired"), nil
 	case invmailv1.InvitationMailStatus_INVITATION_MAIL_STATUS_ACTIVE:
-		recipient, ok := validRecipientEmail(reply.GetRecipientEmail())
-		if !ok {
+		recipient := reply.GetRecipientEmail()
+		if !strict.ValidBareEmail(recipient) {
 			return mailworker.Retry(mailworker.ErrSourceUnavailable), nil
 		}
 		return prepare.Render(d, recipient)
 	default:
 		return mailworker.Retry(mailworker.ErrSourceUnavailable), nil
 	}
-}
-
-func validRecipientEmail(raw string) (string, bool) {
-	if raw == "" || strings.TrimSpace(raw) != raw || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
-		return "", false
-	}
-	parsed, err := mail.ParseAddress(raw)
-	if err != nil || parsed.Name != "" || parsed.Address != raw {
-		return "", false
-	}
-	return parsed.Address, true
 }

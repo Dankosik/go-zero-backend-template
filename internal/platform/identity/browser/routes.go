@@ -120,7 +120,7 @@ func (s *Server) sessionView(w http.ResponseWriter, r *http.Request) {
 	_ = json.MarshalWrite(w, struct { //nolint:errchkjson // HTTP response write failure is tracked by response.Write
 		ID   uuid.UUID `json:"accountId"`
 		CSRF string    `json:"csrfToken"`
-	}{id, token})
+	}{ID: id, CSRF: token})
 }
 
 func (s *Server) authorize(w http.ResponseWriter, r *http.Request, touch bool) (uuid.UUID, string, bool) {
@@ -129,16 +129,14 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, touch bool) (
 		reject(w, r, "session", http.StatusUnauthorized)
 		return uuid.Nil, "", false
 	}
-	var digest [43]byte
-	var hashed bool
+	var digest string
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		if !s.sameOrigin(r) {
 			reject(w, r, "csrf", http.StatusForbidden)
 			return uuid.Nil, "", false
 		}
 		digest = csrfDigest(cookie)
-		hashed = true
-		if subtle.ConstantTimeCompare([]byte(one(r.Header.Values("X-Csrf-Token"))), digest[:]) != 1 {
+		if subtle.ConstantTimeCompare([]byte(one(r.Header.Values("X-Csrf-Token"))), []byte(digest)) != 1 {
 			reject(w, r, "csrf", http.StatusForbidden)
 			return uuid.Nil, "", false
 		}
@@ -155,7 +153,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, touch bool) (
 		reject(w, r, action, status(err, http.StatusUnauthorized))
 		return uuid.Nil, "", false
 	}
-	current, err := s.resolveAccount(r.Context(), access.Issuer, access.Subject, false)
+	current, err := s.resolveAccount(r.Context(), AccountQuery{Issuer: access.Issuer, Subject: access.Subject})
 	if err != nil {
 		if isCanceled(r.Context(), err) {
 			return uuid.Nil, "", false
@@ -169,17 +167,17 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, touch bool) (
 	}
 	var csrf string
 	if !touch {
-		if !hashed {
+		if digest == "" {
 			digest = csrfDigest(cookie)
 		}
-		csrf = string(digest[:])
+		csrf = digest
 	}
 	record(r.Context(), "session", "accepted")
 	return current, csrf, true
 }
 
-func (s *Server) resolveAccount(ctx context.Context, issuer, subject string, login bool) (uuid.UUID, error) {
-	id, err := s.accounts(ctx, issuer, subject, login)
+func (s *Server) resolveAccount(ctx context.Context, q AccountQuery) (uuid.UUID, error) {
+	id, err := s.accounts(ctx, q)
 	if err != nil {
 		if errors.Is(err, ErrForbidden) {
 			return uuid.Nil, ErrForbidden
@@ -192,15 +190,13 @@ func (s *Server) resolveAccount(ctx context.Context, issuer, subject string, log
 	return id, nil
 }
 
-func csrfDigest(cookie string) [43]byte {
+func csrfDigest(cookie string) string {
 	h := sha256.New()
 	_, _ = h.Write([]byte("csrf:"))
 	_, _ = h.Write([]byte(cookie))
 	var sum [sha256.Size]byte
 	h.Sum(sum[:0])
-	var out [43]byte
-	base64.RawURLEncoding.Encode(out[:], sum[:])
-	return out
+	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
 func hostCookie(name, value string) http.Cookie {

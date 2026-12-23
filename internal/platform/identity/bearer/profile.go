@@ -14,7 +14,7 @@ type Profile struct {
 
 func (p Profile) Validate() error {
 	if !validName(p.ClientID) || !validName(p.Audience) {
-		return fmt.Errorf("%w: identity client and audience are required", ErrConfig)
+		return fmt.Errorf("identity client and audience are required: %w", ErrConfig)
 	}
 	return nil
 }
@@ -26,7 +26,7 @@ type DelegatedProfile struct {
 
 func (p DelegatedProfile) Validate() error {
 	if !validName(p.DelegatorClientID) || !validName(p.Audience) {
-		return fmt.Errorf("%w: delegated identity client and audience are required", ErrConfig)
+		return fmt.Errorf("delegated identity client and audience are required: %w", ErrConfig)
 	}
 	return nil
 }

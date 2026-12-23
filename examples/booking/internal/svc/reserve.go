@@ -42,7 +42,7 @@ type Staff struct {
 	Office string
 }
 
-const VisibleReservationSQL = `FROM reservations r JOIN office_staff m USING (office)
+const visibleReservationSQL = `FROM reservations r JOIN office_staff m USING (office)
 	WHERE m.customer_id = $1 AND m.office = $2 AND
 	((r.customer_id = $1 AND r.room = ANY(m.rooms)) OR r.room = ANY(m.manages))`
 
@@ -99,13 +99,33 @@ func GetReservation(parent context.Context, pool *pgxpool.Pool, member Staff, re
 	defer conn.Release()
 	start := time.Now()
 	var room string
-	err = conn.QueryRow(ctx, "SELECT r.room "+VisibleReservationSQL+" AND r.reservation_id = $3",
+	err = conn.QueryRow(ctx, "SELECT r.room "+visibleReservationSQL+" AND r.reservation_id = $3",
 		member.ID, member.Office, reservationID).Scan(&room)
 	conn.Release()
 	if err := db.Observe(ctx, "read", start, err); err != nil {
 		return "", err
 	}
 	return room, nil
+}
+
+func CountReservations(parent context.Context, pool *pgxpool.Pool, member Staff) (int64, error) {
+	ctx, cancel := correlation.OperationContext(parent, readTimeout)
+	defer cancel()
+	db := bookingDB(pool)
+	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Release()
+	start := time.Now()
+	var count int64
+	err = conn.QueryRow(ctx, "SELECT count(*) "+visibleReservationSQL+" AND r.customer_id = $1",
+		member.ID, member.Office).Scan(&count)
+	conn.Release()
+	if err := db.Observe(ctx, "read", start, err); err != nil {
+		return 0, err
+	}
+	return count, nil
 }
 
 func Reserve(parent context.Context, pool *pgxpool.Pool, member Staff, key, room string, afterReserve func(context.Context, pgx.Tx, string) error) (string, error) {
@@ -119,9 +139,9 @@ func Reserve(parent context.Context, pool *pgxpool.Pool, member Staff, key, room
 		return "", err
 	}
 	defer conn.Release()
-	return postgres.Write(op, work, conn, db.Report, func(tx pgx.Tx) (string, bool, error) {
+	return postgres.Write(op, conn, commitReserve, db.Report, func(ctx context.Context, tx pgx.Tx) (string, bool, error) {
 		var rooms []string
-		err := tx.QueryRow(work, `SELECT rooms FROM office_staff
+		err := tx.QueryRow(ctx, `SELECT rooms FROM office_staff
 			WHERE customer_id = $1 AND office = $2 FOR UPDATE`, member.ID, member.Office).Scan(&rooms)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", false, ErrRoomDenied
@@ -133,7 +153,7 @@ func Reserve(parent context.Context, pool *pgxpool.Pool, member Staff, key, room
 			return "", false, ErrRoomDenied
 		}
 		var id, original string
-		err = tx.QueryRow(work, `SELECT reservation_id, room FROM reservations
+		err = tx.QueryRow(ctx, `SELECT reservation_id, room FROM reservations
 			WHERE customer_id = $1 AND office = $2 AND request_key = $3`, member.ID, member.Office, key).Scan(&id, &original)
 		if err == nil {
 			if !slices.Contains(rooms, original) {
@@ -147,7 +167,7 @@ func Reserve(parent context.Context, pool *pgxpool.Pool, member Staff, key, room
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return "", false, err
 		}
-		err = tx.QueryRow(work, `INSERT INTO reservations (customer_id, office, request_key, room)
+		err = tx.QueryRow(ctx, `INSERT INTO reservations (customer_id, office, request_key, room)
 			VALUES ($1, $2, $3, $4) ON CONFLICT (office, room) DO NOTHING RETURNING reservation_id`,
 			member.ID, member.Office, key, room).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -157,7 +177,7 @@ func Reserve(parent context.Context, pool *pgxpool.Pool, member Staff, key, room
 			return "", false, err
 		}
 		if afterReserve != nil {
-			if err := afterReserve(work, tx, id); err != nil {
+			if err := afterReserve(ctx, tx, id); err != nil {
 				return "", false, err
 			}
 		}

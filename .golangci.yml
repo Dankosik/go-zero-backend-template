@@ -128,7 +128,7 @@ linters:
           pkg: '^github\.com/zeromicro/go-zero/core/logx$'
           msg: "use structured logx messages with logx.Field instead of format strings"
     gocognit:
-      min-complexity: 40
+      min-complexity: 32
     gocritic:
       enabled-tags:
         - diagnostic

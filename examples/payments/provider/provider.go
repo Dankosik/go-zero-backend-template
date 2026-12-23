@@ -3,10 +3,16 @@ package provider
 import (
 	"context"
 	"crypto/sha256"
-	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
+
+	"example.com/backend/internal/platform/runtime/strict"
+)
+
+const (
+	MaxProviderNameOutcomeBytes = 64
+	MaxDeclineCodeBytes         = 128
+	MaxProviderChargeIDBytes    = 256
+	MaxDedupeScopeBytes         = 512
 )
 
 type ChargeStatus string
@@ -59,8 +65,7 @@ type Capabilities struct {
 }
 
 func ValidNameForOutcome(name string) bool {
-	return name != "" && len(name) <= 64 && strings.TrimSpace(name) == name &&
-		utf8.ValidString(name) && strings.IndexFunc(name, unicode.IsControl) < 0
+	return strict.CleanBounded(name, MaxProviderNameOutcomeBytes)
 }
 
 type ChargeRequest struct {

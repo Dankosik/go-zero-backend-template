@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"net/url"
 	"strings"
-	"unicode"
-	"unicode/utf8"
+
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 func attributes(header map[string][]string) (map[string]string, string, error) {
@@ -64,11 +64,7 @@ func printable(s string) bool {
 }
 
 func validAttribute(s string) bool {
-	return s != "" && validAttributeText(s)
-}
-
-func validAttributeText(s string) bool {
-	return utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) == -1
+	return s != "" && strict.CleanText(s)
 }
 
 func needsEscape(b byte) bool {
@@ -102,29 +98,30 @@ func encodeAttribute(s string) string {
 }
 
 func decodeAttribute(s string) (string, error) {
-	if strings.HasPrefix(s, `"`) {
-		if len(s) < 2 || s[len(s)-1] != '"' {
+	if inner, quoted := strings.CutPrefix(s, `"`); quoted {
+		inner, ok := strings.CutSuffix(inner, `"`)
+		if !ok {
 			return "", ErrInvalid
 		}
 		var unquoted strings.Builder
-		for i := 1; i < len(s)-1; i++ {
-			switch s[i] {
+		for i := 0; i < len(inner); i++ {
+			switch inner[i] {
 			case '\\':
 				i++
-				if i == len(s)-1 {
+				if i == len(inner) {
 					return "", ErrInvalid
 				}
 			case '"':
 				return "", ErrInvalid
 			}
-			unquoted.WriteByte(s[i])
+			unquoted.WriteByte(inner[i])
 		}
 		s = unquoted.String()
 	} else if strings.ContainsAny(s, ` "`) {
 		return "", ErrInvalid
 	}
 	value, err := url.PathUnescape(s)
-	if err != nil || !validAttributeText(value) {
+	if err != nil || !strict.CleanText(value) {
 		return "", ErrInvalid
 	}
 	return value, nil

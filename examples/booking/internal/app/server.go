@@ -132,7 +132,15 @@ func Run(startup context.Context, c Config, delivery *booking.Delivery) error {
 	if err != nil {
 		return err
 	}
-	server, err = booking.NewProtectedAPIWithDelivery(startup, c.Server, c.TLS, c.Identity.Profile, "booking.read", trust, pool, delivery)
+	server, err = booking.NewProtectedAPI(startup, booking.ProtectedAPIConfig{
+		Server:   c.Server,
+		TLS:      c.TLS,
+		Profile:  c.Identity.Profile,
+		Scope:    "booking.read",
+		Trust:    trust,
+		Pool:     pool,
+		Delivery: delivery,
+	})
 	if err != nil {
 		return err
 	}

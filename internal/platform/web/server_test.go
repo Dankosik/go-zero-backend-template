@@ -1219,3 +1219,22 @@ func TestErrorHeaderBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestServeNilGuards(t *testing.T) {
+	var nilServer *web.Server
+	if err := nilServer.Serve(t.Context()); err == nil {
+		t.Fatal("nil server Serve unexpectedly succeeded")
+	}
+	var zeroServer web.Server
+	if err := zeroServer.Serve(t.Context()); err == nil {
+		t.Fatal("zero server Serve unexpectedly succeeded")
+	}
+	srv, err := web.New("nil-ctx", config(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Routes.Stop()
+	if err := srv.Serve(nil); err == nil { //nolint:staticcheck // testing fail-closed nil context guard
+		t.Fatal("Serve(nil) unexpectedly succeeded")
+	}
+}

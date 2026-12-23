@@ -6,7 +6,6 @@ import (
 
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/zeromicro/go-zero/rest/httpx"
 
 	"example.com/backend/examples/browser-confirm/internal/svc"
 	"example.com/backend/examples/browser-confirm/internal/types"
@@ -41,6 +40,6 @@ func ConfirmHandler(service *svc.ServiceContext) http.HandlerFunc {
 			web.DependencyUnavailable(w)
 			return
 		}
-		httpx.OkJsonCtx(r.Context(), w, types.ConfirmResponse{AccountID: id.String(), Value: *req.Value})
+		web.JSON(w, http.StatusOK, types.ConfirmResponse{AccountID: id.String(), Value: *req.Value}, "")
 	}
 }

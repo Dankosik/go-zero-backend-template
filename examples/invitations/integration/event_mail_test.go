@@ -38,6 +38,7 @@ import (
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/inbox/runner"
+	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs"
 	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
@@ -259,7 +260,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	recovery := connect(t, brokerSrv, broker.Recovery)
 	mailSubClient := connect(t, brokerSrv, broker.MailSubscriber)
 	denyCtx, cancelDeny := context.WithTimeout(ctx, time.Second)
-	_, err = mailSubClient.Bind(denyCtx, contract.Stream, "AUDIT_INVITATION_CREATED", contract.Created.Subject, inbox.HandlerBudget)
+	_, err = mailSubClient.Bind(denyCtx, jetstream.ConsumerSpec{Stream: contract.Stream, Durable: "AUDIT_INVITATION_CREATED", Subject: contract.Created.Subject, HandlerBudget: inbox.HandlerBudget})
 	cancelDeny()
 	if err == nil {
 		t.Fatal("mail_sub bound AUDIT_INVITATION_CREATED")
@@ -544,7 +545,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	check(t, invAdmin.QueryRow(ctx, `SELECT (metadata->'publication'->>'sequence')::bigint
 		FROM app.river_job WHERE args->>'event_id'=$1`, lostAckEventID).Scan(&secondLostSeq))
 	subCheck := connect(t, brokerSrv, broker.MailSubscriber)
-	mailSubInfo, err := subCheck.Bind(ctx, contract.Stream, "MAIL_INVITATION_CREATED", contract.Created.Subject, inbox.HandlerBudget)
+	mailSubInfo, err := subCheck.Bind(ctx, jetstream.ConsumerSpec{Stream: contract.Stream, Durable: "MAIL_INVITATION_CREATED", Subject: contract.Created.Subject, HandlerBudget: inbox.HandlerBudget})
 	check(t, err)
 	beforeLost, err := mailSubInfo.Info(ctx)
 	check(t, err)
@@ -576,7 +577,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	runRelayUntil(publisher2.Publish, `SELECT state='completed' FROM app.river_job WHERE args->>'event_id'=$1`, preCommitEventID)
 
 	preClient := connect(t, brokerSrv, broker.MailSubscriber)
-	preSub, err := preClient.Bind(ctx, contract.Stream, "MAIL_INVITATION_CREATED", contract.Created.Subject, inbox.HandlerBudget)
+	preSub, err := preClient.Bind(ctx, jetstream.ConsumerSpec{Stream: contract.Stream, Durable: "MAIL_INVITATION_CREATED", Subject: contract.Created.Subject, HandlerBudget: inbox.HandlerBudget})
 	check(t, err)
 	batch, err := preSub.Fetch(1, js.FetchMaxBytes(preSub.CachedInfo().Config.MaxRequestMaxBytes), js.FetchMaxWait(2*time.Second))
 	check(t, err)
@@ -616,7 +617,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	runRelayUntil(publisher2.Publish, `SELECT state='completed' FROM app.river_job WHERE args->>'event_id'=$1`, postCommitEventID)
 
 	postClient := connect(t, brokerSrv, broker.MailSubscriber)
-	postSub, err := postClient.Bind(ctx, contract.Stream, "MAIL_INVITATION_CREATED", contract.Created.Subject, inbox.HandlerBudget)
+	postSub, err := postClient.Bind(ctx, jetstream.ConsumerSpec{Stream: contract.Stream, Durable: "MAIL_INVITATION_CREATED", Subject: contract.Created.Subject, HandlerBudget: inbox.HandlerBudget})
 	check(t, err)
 	postBatch, err := postSub.Fetch(1, js.FetchMaxBytes(postSub.CachedInfo().Config.MaxRequestMaxBytes), js.FetchMaxWait(2*time.Second))
 	check(t, err)
@@ -636,7 +637,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	expectOneMail(postCommitEventID, postCommitID, postCommitDelID, postMD.Sequence.Stream)
 
 	postCheck := connect(t, brokerSrv, broker.MailSubscriber)
-	postSubCheck, err := postCheck.Bind(ctx, contract.Stream, "MAIL_INVITATION_CREATED", contract.Created.Subject, inbox.HandlerBudget)
+	postSubCheck, err := postCheck.Bind(ctx, jetstream.ConsumerSpec{Stream: contract.Stream, Durable: "MAIL_INVITATION_CREATED", Subject: contract.Created.Subject, HandlerBudget: inbox.HandlerBudget})
 	check(t, err)
 	info, err := postSubCheck.Info(ctx)
 	check(t, err)

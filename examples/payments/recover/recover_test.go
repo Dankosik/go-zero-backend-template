@@ -70,6 +70,16 @@ func TestApprovalValidation(t *testing.T) {
 				DeclineCode: "expired_before_dispatch",
 			},
 		},
+		{
+			name: "confirm_declined_max_decline_code_128",
+			a: payrecover.Approval{
+				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmDeclined,
+				Actor: "ops-pay", Reason: "provider returned long decline code",
+				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
+				ExpectedJobState: "cancelled", ProviderName: "simpay", ProviderChargeID: "chg_0001",
+				RequireProviderCheck: true, DeclineCode: strings.Repeat("d", 128),
+			},
+		},
 	}
 	for _, tc := range valid {
 		t.Run("valid_"+tc.name, func(t *testing.T) {
@@ -92,6 +102,15 @@ func TestApprovalValidation(t *testing.T) {
 				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
 				ExpectedJobState: "cancelled", ProviderName: strings.Repeat("x", 65),
 				ProviderChargeID: "chg_0001", RequireProviderCheck: true,
+			},
+		},
+		{
+			name: "confirm_declined_over_128_decline_code",
+			a: payrecover.Approval{
+				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmDeclined,
+				Actor: "ops-pay", Reason: "too long decline code",
+				EvidenceRef: "inc-01", ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
+				ExpectedJobState: "cancelled", DeclineCode: strings.Repeat("d", 129),
 			},
 		},
 		{

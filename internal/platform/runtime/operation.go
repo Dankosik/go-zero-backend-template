@@ -9,14 +9,31 @@ import (
 	"example.com/backend/internal/platform/runtime/correlation"
 )
 
+type OperationOutcome string
+
+const (
+	OutcomeCreated      OperationOutcome = "created"
+	OutcomeReplayed     OperationOutcome = "replayed"
+	OutcomeReplayedRace OperationOutcome = "replayed_race"
+	OutcomeMismatch     OperationOutcome = "mismatch"
+	OutcomeDenied       OperationOutcome = "denied"
+	OutcomeUnknown      OperationOutcome = "unknown"
+	OutcomeInProgress   OperationOutcome = "in_progress"
+	OutcomeAborted      OperationOutcome = "aborted"
+	OutcomeFailed       OperationOutcome = "failed"
+	OutcomeTimeout      OperationOutcome = "timeout"
+	OutcomeUnavailable  OperationOutcome = "unavailable"
+	OutcomeCanceled     OperationOutcome = "canceled"
+)
+
 func ValidOperationRef(ref string) bool {
 	return correlation.ValidOperationRef(ref)
 }
 
-func ValidOperationOutcome(outcome string) bool {
+func ValidOperationOutcome(outcome OperationOutcome) bool {
 	switch outcome {
-	case "created", "replayed", "replayed_race", "mismatch", "denied",
-		"unknown", "in_progress", "aborted", "failed", "timeout", "unavailable", "canceled":
+	case OutcomeCreated, OutcomeReplayed, OutcomeReplayedRace, OutcomeMismatch, OutcomeDenied,
+		OutcomeUnknown, OutcomeInProgress, OutcomeAborted, OutcomeFailed, OutcomeTimeout, OutcomeUnavailable, OutcomeCanceled:
 		return true
 	default:
 		return false
@@ -57,17 +74,6 @@ func WithOperationRef(ctx context.Context, ref string) context.Context {
 
 func OperationRef(ctx context.Context) string {
 	return correlation.OperationRef(ctx)
-}
-
-func OperationFields(ref, outcome string) []logx.LogField {
-	var fields []logx.LogField
-	if ValidOperationRef(ref) {
-		fields = append(fields, logx.Field("op_ref", ref))
-	}
-	if ValidOperationOutcome(outcome) {
-		fields = append(fields, logx.Field("op_outcome", outcome))
-	}
-	return fields
 }
 
 func Traceparent(ctx context.Context) string {

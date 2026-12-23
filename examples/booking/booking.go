@@ -17,68 +17,79 @@ import (
 
 type Delivery = svc.Delivery
 
-func NewAPI(c local.Config, profile identity.Profile, scope string, trust *identity.Trust, pool *pgxpool.Pool) (*web.Server, error) {
-	return NewAPIWithDelivery(c, profile, scope, trust, pool, nil)
+type APIConfig struct {
+	Config   local.Config
+	Profile  identity.Profile
+	Scope    string
+	Trust    *identity.Trust
+	Pool     *pgxpool.Pool
+	Delivery *Delivery
 }
 
-func NewAPIWithDelivery(c local.Config, profile identity.Profile, scope string, trust *identity.Trust, pool *pgxpool.Pool, delivery *Delivery) (*web.Server, error) {
-	if pool == nil {
+type ProtectedAPIConfig struct {
+	Server   local.Server
+	TLS      web.TLS
+	Profile  identity.Profile
+	Scope    string
+	Trust    *identity.Trust
+	Pool     *pgxpool.Pool
+	Delivery *Delivery
+}
+
+func NewAPI(cfg APIConfig) (*web.Server, error) {
+	if cfg.Pool == nil {
 		return nil, errors.New("booking database pool is required")
 	}
-	if err := delivery.Validate(); err != nil {
+	if err := cfg.Delivery.Validate(); err != nil {
 		return nil, err
 	}
-	if err := svc.ValidateWriteTimeout(c.TimeoutMillis); err != nil {
+	if err := svc.ValidateWriteTimeout(cfg.Config.TimeoutMillis); err != nil {
 		return nil, err
 	}
-	auth, err := identity.Bearer(trust, profile, scope)
+	auth, err := identity.Bearer(cfg.Trust, cfg.Profile, cfg.Scope)
 	if err != nil {
 		return nil, err
 	}
-	accessSQL, afterReserve := deliveryHooks(delivery)
-	server, err := web.NewNoStore("booking-api", c, func(ctx context.Context) bool {
-		return auth.Ready(ctx) && svc.CheckReservationAccess(ctx, pool, accessSQL) == nil
+	accessSQL, afterReserve := deliveryHooks(cfg.Delivery)
+	server, err := web.NewNoStore("booking-api", cfg.Config, func(ctx context.Context) bool {
+		return auth.Ready(ctx) && svc.CheckReservationAccess(ctx, cfg.Pool, accessSQL) == nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	server.Routes.Use(auth.Middleware)
-	handler.RegisterHandlers(server.Routes, newServiceContext(pool, c.MaxBytes, afterReserve))
+	handler.RegisterHandlers(server.Routes, newServiceContext(cfg.Pool, cfg.Config.MaxBytes, afterReserve))
 	return server, nil
 }
 
-func NewProtectedAPI(ctx context.Context, c local.Server, tls web.TLS, profile identity.Profile, scope string, trust *identity.Trust, pool *pgxpool.Pool) (*web.Server, error) {
-	return NewProtectedAPIWithDelivery(ctx, c, tls, profile, scope, trust, pool, nil)
-}
-
-func NewProtectedAPIWithDelivery(ctx context.Context, c local.Server, tls web.TLS, profile identity.Profile, scope string, trust *identity.Trust, pool *pgxpool.Pool, delivery *Delivery) (*web.Server, error) {
-	if pool == nil {
+func NewProtectedAPI(ctx context.Context, cfg ProtectedAPIConfig) (*web.Server, error) {
+	if cfg.Pool == nil {
 		return nil, errors.New("booking database pool is required")
 	}
-	if err := delivery.Validate(); err != nil {
+	if err := cfg.Delivery.Validate(); err != nil {
 		return nil, err
 	}
-	if err := web.ValidateHTTPS(c); err != nil {
+	if err := web.ValidateHTTPS(cfg.Server); err != nil {
 		return nil, err
 	}
-	if err := svc.ValidateWriteTimeout(c.TimeoutMillis); err != nil {
+	if err := svc.ValidateWriteTimeout(cfg.Server.TimeoutMillis); err != nil {
 		return nil, err
 	}
-	auth, err := identity.Bearer(trust, profile, scope)
+	auth, err := identity.Bearer(cfg.Trust, cfg.Profile, cfg.Scope)
 	if err != nil {
 		return nil, err
 	}
-	accessSQL, afterReserve := deliveryHooks(delivery)
-	if err := svc.CheckReservationAccess(ctx, pool, accessSQL); err != nil {
+	accessSQL, afterReserve := deliveryHooks(cfg.Delivery)
+	if err := svc.CheckReservationAccess(ctx, cfg.Pool, accessSQL); err != nil {
 		return nil, err
 	}
-	server, err := web.NewProtected(ctx, "booking-api", c, tls, auth,
-		func(ctx context.Context) bool { return svc.CheckReservationAccess(ctx, pool, accessSQL) == nil },
+	server, err := web.NewProtected(ctx, "booking-api", cfg.Server, cfg.TLS, auth,
+		func(ctx context.Context) bool { return svc.CheckReservationAccess(ctx, cfg.Pool, accessSQL) == nil },
 	)
 	if err != nil {
 		return nil, err
 	}
-	handler.RegisterHandlers(server.Routes, newServiceContext(pool, c.MaxBytes, afterReserve))
+	handler.RegisterHandlers(server.Routes, newServiceContext(cfg.Pool, cfg.Server.MaxBytes, afterReserve))
 	return server, nil
 }
 

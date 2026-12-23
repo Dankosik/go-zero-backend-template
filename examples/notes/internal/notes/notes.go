@@ -12,6 +12,11 @@ import (
 	"example.com/backend/internal/platform/runtime"
 )
 
+const (
+	acquireTimeout = 50 * time.Millisecond
+	readBudget     = 450 * time.Millisecond
+)
+
 var (
 	ErrNotFound    = errors.New("note not found")
 	ErrUnavailable = errors.New("notes unavailable")
@@ -63,10 +68,10 @@ func (n Notes) Get(parent context.Context, id int64) (Note, error) {
 		}
 		return Note{Title: "local", Revision: 1}, nil
 	}
-	ctx, cancel := local.OperationContext(parent, 450*time.Millisecond)
+	ctx, cancel := local.OperationContext(parent, readBudget)
 	defer cancel()
 	db := n.db()
-	conn, err := db.Acquire(ctx, 50*time.Millisecond, 0)
+	conn, err := db.Acquire(ctx, acquireTimeout, 0)
 	if err != nil {
 		return Note{}, err
 	}

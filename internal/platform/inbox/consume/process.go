@@ -38,7 +38,7 @@ func Process(ctx context.Context, pool *pgxpool.Pool, d Delivery, apply func(con
 	if err := Transact(ctx, pool, func(tx pgx.Tx) error { return CaptureTx(ctx, tx, d, reason) }); err != nil {
 		return err
 	}
-	logx.WithContext(ctx).Infow("inbox_quarantined", logx.Field("reason", reason))
+	logx.WithContext(ctx).Infow("inbox_quarantined", logx.Field("reason", string(reason)))
 	return ErrQuarantined
 }
 

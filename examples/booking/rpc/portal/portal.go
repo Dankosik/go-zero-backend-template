@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -22,6 +21,7 @@ import (
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -75,12 +75,12 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := identity.Caller(r.Context())
 		if !ok {
-			web.ObserveAccess(w, "unknown", "missing_caller")
+			web.ObserveAccess(w, local.CallerUnknown, local.AccessMissingCaller)
 			web.Problem(w, http.StatusInternalServerError)
 			return
 		}
 		if !caller.HasScope("booking.read") || !caller.HasScope("booking.write") {
-			web.ObserveAccess(w, "user", "action_denied")
+			web.ObserveAccess(w, local.CallerUser, local.AccessActionDenied)
 			web.Problem(w, http.StatusForbidden)
 			return
 		}
@@ -117,18 +117,23 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 		}, grpc.PerRPCCredentials(creds), grpc.Trailer(&trailer))
 		if err != nil {
 			if status.Code(err) == codes.AlreadyExists {
-				web.ObserveAccess(w, "user", "allowed")
+				web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
 				web.Problem(w, http.StatusConflict)
 				return
 			}
-			delegation.WriteRPCWriteProblem(w, r, creds, trailer, now, err)
+			delegation.WriteRPCWriteProblem(w, r, delegation.RPCFailure{
+				Err:     err,
+				Creds:   creds,
+				Trailer: trailer,
+				Now:     now,
+			})
 			return
 		}
-		if !validUUID(reply.GetId()) {
+		if !strict.ValidUUID(reply.GetId()) {
 			web.Problem(w, http.StatusBadGateway)
 			return
 		}
-		web.ObserveAccess(w, "user", "allowed")
+		web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
 		web.JSON(w, http.StatusCreated, types.Created{ID: reply.GetId()}, "/v1/reservations/"+reply.GetId())
 	}
 }
@@ -138,12 +143,12 @@ func getPortalHandler(target string, now func() time.Time, exchanger *delegation
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := identity.Caller(r.Context())
 		if !ok {
-			web.ObserveAccess(w, "unknown", "missing_caller")
+			web.ObserveAccess(w, local.CallerUnknown, local.AccessMissingCaller)
 			web.Problem(w, http.StatusInternalServerError)
 			return
 		}
 		if !caller.HasScope("booking.read") {
-			web.ObserveAccess(w, "user", "action_denied")
+			web.ObserveAccess(w, local.CallerUser, local.AccessActionDenied)
 			web.Problem(w, http.StatusForbidden)
 			return
 		}
@@ -151,7 +156,7 @@ func getPortalHandler(target string, now func() time.Time, exchanger *delegation
 		if !bind(w, r, 0, &req) {
 			return
 		}
-		if !validUUID(req.ID) || r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 {
+		if !strict.ValidUUID(req.ID) || r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 {
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
@@ -169,19 +174,19 @@ func getPortalHandler(target string, now func() time.Time, exchanger *delegation
 			Id: new(req.ID),
 		}, grpc.PerRPCCredentials(creds), grpc.Trailer(&trailer))
 		if err != nil {
-			delegation.WriteRPCReadProblem(w, r, creds, trailer, now, err)
+			delegation.WriteRPCReadProblem(w, r, delegation.RPCFailure{
+				Err:     err,
+				Creds:   creds,
+				Trailer: trailer,
+				Now:     now,
+			})
 			return
 		}
 		if reply.GetId() != req.ID || reply.GetRoom() == "" {
 			web.Problem(w, http.StatusBadGateway)
 			return
 		}
-		web.ObserveAccess(w, "user", "allowed")
+		web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
 		web.JSON(w, http.StatusOK, types.Reservation{ID: reply.GetId(), Room: reply.GetRoom()}, "")
 	}
-}
-
-func validUUID(raw string) bool {
-	id, err := uuid.Parse(raw)
-	return err == nil && id != uuid.Nil && id.String() == raw
 }

@@ -27,11 +27,11 @@ var templates = mustTemplates()
 
 func mustTemplates() *mailtemplate.Set {
 	set := mailtemplate.New()
-	if err := set.AddFS(templateFiles, "booking_confirmation", 1,
-		"templates/booking_confirmation.v1.subject.txt",
-		"templates/booking_confirmation.v1.txt",
-		"templates/booking_confirmation.v1.html",
-	); err != nil {
+	if err := set.AddFS(templateFiles, "booking_confirmation", 1, mailtemplate.Files{
+		Subject: "templates/booking_confirmation.v1.subject.txt",
+		Text:    "templates/booking_confirmation.v1.txt",
+		HTML:    "templates/booking_confirmation.v1.html",
+	}); err != nil {
 		panic(err)
 	}
 	return set

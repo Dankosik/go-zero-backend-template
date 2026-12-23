@@ -61,25 +61,25 @@ func TestCancelOperationOutcome(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		err  error
-		want string
+		want local.OperationOutcome
 	}{
-		{"unknown", repository.ErrUnknown, "unknown"},
-		{"commit_unknown_with_deadline", errors.Join(repository.ErrUnknown, postgres.ErrCommitUnknown, context.DeadlineExceeded), "unknown"},
-		{"unresolved", idempotency.ErrUnresolved, "unknown"},
-		{"mismatch", idempotency.ErrMismatch, "mismatch"},
-		{"forbidden", repository.ErrForbidden, "denied"},
-		{"commit_aborted_wrapped_unavailable", errors.Join(repository.ErrUnavailable, postgres.ErrCommitAborted), "aborted"},
-		{"commit_aborted_with_deadline", errors.Join(postgres.ErrCommitAborted, context.DeadlineExceeded), "aborted"},
-		{"commit_aborted_with_canceled", errors.Join(postgres.ErrCommitAborted, context.Canceled), "aborted"},
-		{"deadline", context.DeadlineExceeded, "timeout"},
-		{"canceled", context.Canceled, "canceled"},
-		{"unavailable", repository.ErrUnavailable, "unavailable"},
-		{"not_found", repository.ErrNotFound, "failed"},
-		{"expired", repository.ErrExpired, "failed"},
-		{"version_conflict", repository.ErrVersionConflict, "failed"},
-		{"invalid_input", repository.ErrInvalidInput, "failed"},
-		{"invariant", repository.ErrInvariant, "failed"},
-		{"other", errors.New("other"), "failed"},
+		{"unknown", repository.ErrUnknown, local.OutcomeUnknown},
+		{"commit_unknown_with_deadline", errors.Join(repository.ErrUnknown, postgres.ErrCommitUnknown, context.DeadlineExceeded), local.OutcomeUnknown},
+		{"unresolved", idempotency.ErrUnresolved, local.OutcomeUnknown},
+		{"mismatch", idempotency.ErrMismatch, local.OutcomeMismatch},
+		{"forbidden", repository.ErrForbidden, local.OutcomeDenied},
+		{"commit_aborted_wrapped_unavailable", errors.Join(repository.ErrUnavailable, postgres.ErrCommitAborted), local.OutcomeAborted},
+		{"commit_aborted_with_deadline", errors.Join(postgres.ErrCommitAborted, context.DeadlineExceeded), local.OutcomeAborted},
+		{"commit_aborted_with_canceled", errors.Join(postgres.ErrCommitAborted, context.Canceled), local.OutcomeAborted},
+		{"deadline", context.DeadlineExceeded, local.OutcomeTimeout},
+		{"canceled", context.Canceled, local.OutcomeCanceled},
+		{"unavailable", repository.ErrUnavailable, local.OutcomeUnavailable},
+		{"not_found", repository.ErrNotFound, local.OutcomeFailed},
+		{"expired", repository.ErrExpired, local.OutcomeFailed},
+		{"version_conflict", repository.ErrVersionConflict, local.OutcomeFailed},
+		{"invalid_input", repository.ErrInvalidInput, local.OutcomeFailed},
+		{"invariant", repository.ErrInvariant, local.OutcomeFailed},
+		{"other", errors.New("other"), local.OutcomeFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := repository.CancelOperationOutcome(tc.err)

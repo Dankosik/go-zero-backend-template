@@ -927,7 +927,7 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cons, err := jsClient.Bind(ctx, subscriber.Stream, subscriber.DefaultDurable, subscriber.PaymentOutcome.Subject, inbox.HandlerBudget)
+		cons, err := jsClient.Bind(ctx, jetstream.ConsumerSpec{Stream: subscriber.Stream, Durable: subscriber.DefaultDurable, Subject: subscriber.PaymentOutcome.Subject, HandlerBudget: inbox.HandlerBudget})
 		if err != nil {
 			t.Fatal(err)
 		}

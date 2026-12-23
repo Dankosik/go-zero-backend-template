@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"net/http"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,6 +18,7 @@ import (
 	"example.com/backend/internal/platform/outbox/record"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 const (
@@ -95,11 +97,7 @@ func (s Store) Lookup(ctx context.Context, req Request) (Response, error) {
 	return lookup(readCtx, conn, req)
 }
 
-type reader interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}
-
-func lookup(ctx context.Context, db reader, req Request) (Response, error) {
+func lookup(ctx context.Context, db idempotency.RowQuerier, req Request) (Response, error) {
 	var comparison, representation, status int
 	var intent Intent
 	var result Response
@@ -108,12 +106,12 @@ func lookup(ctx context.Context, db reader, req Request) (Response, error) {
 	if err != nil {
 		return Response{}, err
 	}
-	if comparison != 1 || representation != 1 || status != 201 {
+	if comparison != 1 || representation != 1 || status != http.StatusCreated {
 		return Response{}, ErrUnknown
 	}
 	if intent != req.Intent {
-		product, err := uuid.Parse(intent.ProductID)
-		if err != nil || product == uuid.Nil {
+		product, ok := strict.ParseUUID(intent.ProductID)
+		if !ok {
 			return Response{}, ErrUnknown
 		}
 		return Response{}, &MismatchError{SavedProduct: product}
@@ -199,8 +197,8 @@ func record(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], req Re
         (tenant_id, principal_id, operation, idempotency_key, comparison_version,
          intent, response_version, http_status, response, draft_id, event_id,
          publication_job_id, publication_binding)
-        VALUES ($1,$2,'create_draft',$3,1,$4,1,201,$5,$6,$7,$8,$9)`,
-		req.TenantID, req.PrincipalID, req.Key, req.Intent, result,
+        VALUES ($1,$2,'create_draft',$3,1,$4,1,$5,$6,$7,$8,$9,$10)`,
+		req.TenantID, req.PrincipalID, req.Key, req.Intent, http.StatusCreated, result,
 		result.DraftID, pub.EventID, pub.JobID, pub.Binding[:])
 	if err != nil {
 		return err

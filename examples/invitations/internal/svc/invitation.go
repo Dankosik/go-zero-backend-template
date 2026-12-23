@@ -11,6 +11,7 @@ import (
 	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 const accountSQL = `SELECT account_id FROM app.invitation_accounts WHERE issuer=$1 AND subject=$2`
@@ -67,7 +68,7 @@ func (inv Invitations) Get(parent context.Context, actor Actor, id string) (type
 }
 
 func (inv Invitations) MailSource(parent context.Context, id string) (MailSource, error) {
-	if !validScopeID(id) {
+	if !strict.ValidUUID(id) {
 		return MailSource{}, ErrNotFound
 	}
 	ctx, cancel := local.OperationContext(parent, readTimeout)

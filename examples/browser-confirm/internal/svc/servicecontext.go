@@ -32,9 +32,9 @@ func Ready(ctx context.Context, pool *pgxpool.Pool) bool {
 }
 
 func Employees(pool *pgxpool.Pool) browser.Accounts {
-	return func(ctx context.Context, issuer, subject string, _ bool) (uuid.UUID, error) {
+	return func(ctx context.Context, q browser.AccountQuery) (uuid.UUID, error) {
 		var id uuid.UUID
-		err := pool.QueryRow(ctx, "SELECT account_id FROM employees WHERE issuer = $1 AND subject = $2", issuer, subject).Scan(&id)
+		err := pool.QueryRow(ctx, "SELECT account_id FROM employees WHERE issuer = $1 AND subject = $2", q.Issuer, q.Subject).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return uuid.Nil, browser.ErrForbidden
 		}

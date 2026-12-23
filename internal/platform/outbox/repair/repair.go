@@ -39,7 +39,13 @@ type inspection struct {
 }
 
 func (e Evidence) snapshot(binding [32]byte) inspection {
-	return inspection{binding, e.Created, e.First, e.Last, e.Accepted}
+	return inspection{
+		binding:  binding,
+		created:  e.Created,
+		first:    e.First,
+		last:     e.Last,
+		accepted: e.Accepted,
+	}
 }
 
 func Inspect(ctx context.Context, js jetstream.JetStream, pub outbox.PublishEventV1) (Evidence, error) {
@@ -113,7 +119,12 @@ type claim struct {
 }
 
 func (c Case) snapshot() claim {
-	return claim{c.State, c.Attempt, c.Confirmed, c.Publication.Binding()}
+	return claim{
+		state:     c.State,
+		attempt:   c.Attempt,
+		confirmed: c.Confirmed,
+		binding:   c.Publication.Binding(),
+	}
 }
 
 func LoadPublication(ctx context.Context, pool *pgxpool.Pool, jobID int64, state string, attempt int) (outbox.PublishEventV1, error) {

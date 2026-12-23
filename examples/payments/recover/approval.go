@@ -3,12 +3,11 @@ package payrecover
 import (
 	"errors"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
-	"github.com/google/uuid"
+	"github.com/riverqueue/river/rivertype"
 
 	"example.com/backend/examples/payments/provider"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 var (
@@ -56,13 +55,13 @@ type Approval struct {
 }
 
 func (a Approval) Validate() error {
-	if !validUUID(a.ID) || !validUUID(a.PaymentID) {
+	if !strict.ValidUUID(a.ID) || !strict.ValidUUID(a.PaymentID) {
 		return ErrDenied
 	}
-	if !cleanBounded(a.Actor, 128) || !cleanBounded(a.Reason, 512) {
+	if !strict.CleanBounded(a.Actor, 128) || !strict.CleanBounded(a.Reason, 512) {
 		return ErrDenied
 	}
-	if !cleanOptional(a.DependentOutcome, 512) || !cleanOptional(a.EvidenceRef, 256) {
+	if !strict.CleanOptional(a.DependentOutcome, 512) || !strict.CleanOptional(a.EvidenceRef, 256) {
 		return ErrDenied
 	}
 	if a.ExpectedDispatchCount < 0 || a.ExpectedInquiryCount < 0 || a.ExpectedJobAttempt < 0 || a.Budget < 0 {
@@ -85,10 +84,7 @@ func (a Approval) Validate() error {
 }
 
 func (a Approval) validateInspect() error {
-	if a.DependentOutcome != "" || a.EvidenceRef != "" || a.RiskAcknowledged ||
-		a.ExpectedStatus != "" || a.ExpectedDispatchCount != 0 || a.ExpectedInquiryCount != 0 ||
-		a.ExpectedJobState != "" || a.ExpectedJobAttempt != 0 || a.Budget != 0 ||
-		a.ProviderName != "" || a.ProviderChargeID != "" || a.DeclineCode != "" || a.RequireProviderCheck {
+	if a != (Approval{ID: a.ID, PaymentID: a.PaymentID, Action: a.Action, Actor: a.Actor, Reason: a.Reason}) {
 		return ErrDenied
 	}
 	return nil
@@ -96,7 +92,7 @@ func (a Approval) validateInspect() error {
 
 func (a Approval) validateRequeueInquiry() error {
 	if !isPostDispatchStatus(a.ExpectedStatus) ||
-		a.ExpectedDispatchCount < 1 || !requeueableJobState(a.ExpectedJobState) || a.Budget <= 0 ||
+		a.ExpectedDispatchCount < 1 || !requeueableJobState(rivertype.JobState(a.ExpectedJobState)) || a.Budget <= 0 ||
 		a.RiskAcknowledged || a.ProviderName != "" || a.ProviderChargeID != "" || a.DeclineCode != "" || a.RequireProviderCheck {
 		return ErrDenied
 	}
@@ -105,7 +101,7 @@ func (a Approval) validateRequeueInquiry() error {
 
 func (a Approval) validateRetryPreDispatch() error {
 	if (a.ExpectedStatus != "pending" && a.ExpectedStatus != "retryable") ||
-		!requeueableJobState(a.ExpectedJobState) || a.Budget <= 0 ||
+		!requeueableJobState(rivertype.JobState(a.ExpectedJobState)) || a.Budget <= 0 ||
 		a.RiskAcknowledged || a.ProviderName != "" || a.ProviderChargeID != "" || a.DeclineCode != "" || a.RequireProviderCheck {
 		return ErrDenied
 	}
@@ -115,7 +111,7 @@ func (a Approval) validateRetryPreDispatch() error {
 func (a Approval) validateConfirmSucceeded() error {
 	if (!isPostDispatchStatus(a.ExpectedStatus) && a.ExpectedStatus != "succeeded") ||
 		a.ExpectedDispatchCount < 1 || !nonRunningJobState(a.ExpectedJobState) ||
-		!provider.ValidNameForOutcome(a.ProviderName) || !cleanBounded(a.ProviderChargeID, 256) ||
+		!provider.ValidNameForOutcome(a.ProviderName) || !strict.CleanBounded(a.ProviderChargeID, provider.MaxProviderChargeIDBytes) ||
 		(!a.RequireProviderCheck && strings.TrimSpace(a.EvidenceRef) == "") ||
 		a.DeclineCode != "" || a.RiskAcknowledged || a.Budget != 0 {
 		return ErrDenied
@@ -126,12 +122,12 @@ func (a Approval) validateConfirmSucceeded() error {
 func (a Approval) validateConfirmDeclined() error {
 	if (!isPostDispatchStatus(a.ExpectedStatus) && a.ExpectedStatus != "pending" && a.ExpectedStatus != "retryable" && a.ExpectedStatus != "declined") ||
 		!nonRunningJobState(a.ExpectedJobState) ||
-		!cleanBounded(a.DeclineCode, 64) || a.Budget != 0 {
+		!strict.CleanBounded(a.DeclineCode, provider.MaxDeclineCodeBytes) || a.Budget != 0 {
 		return ErrDenied
 	}
 	if a.RequireProviderCheck {
 		if (a.ExpectedStatus == "pending" || a.ExpectedStatus == "retryable") ||
-			!provider.ValidNameForOutcome(a.ProviderName) || !cleanBounded(a.ProviderChargeID, 256) {
+			!provider.ValidNameForOutcome(a.ProviderName) || !strict.CleanBounded(a.ProviderChargeID, provider.MaxProviderChargeIDBytes) {
 			return ErrDenied
 		}
 		return nil
@@ -142,7 +138,7 @@ func (a Approval) validateConfirmDeclined() error {
 	if a.ProviderName != "" && !provider.ValidNameForOutcome(a.ProviderName) {
 		return ErrDenied
 	}
-	if a.ProviderChargeID != "" && (!cleanBounded(a.ProviderChargeID, 256) || a.ProviderName == "") {
+	if a.ProviderChargeID != "" && (!strict.CleanBounded(a.ProviderChargeID, provider.MaxProviderChargeIDBytes) || a.ProviderName == "") {
 		return ErrDenied
 	}
 	return nil
@@ -157,9 +153,10 @@ func isPostDispatchStatus(s string) bool {
 	}
 }
 
-func requeueableJobState(s string) bool {
+func requeueableJobState(s rivertype.JobState) bool {
 	switch s {
-	case "cancelled", "discarded", "retryable", "scheduled", "pending":
+	case rivertype.JobStateCancelled, rivertype.JobStateDiscarded, rivertype.JobStateRetryable,
+		rivertype.JobStateScheduled, rivertype.JobStatePending:
 		return true
 	default:
 		return false
@@ -167,30 +164,14 @@ func requeueableJobState(s string) bool {
 }
 
 func nonRunningJobState(s string) bool {
-	switch s {
-	case "available", "cancelled", "completed", "discarded", "pending", "retryable", "scheduled", JobStateMissing:
+	if s == JobStateMissing {
+		return true
+	}
+	switch rivertype.JobState(s) {
+	case rivertype.JobStateAvailable, rivertype.JobStateCancelled, rivertype.JobStateCompleted,
+		rivertype.JobStateDiscarded, rivertype.JobStatePending, rivertype.JobStateRetryable, rivertype.JobStateScheduled:
 		return true
 	default:
 		return false
 	}
-}
-
-func validUUID(s string) bool {
-	id, err := uuid.Parse(s)
-	return err == nil && id != uuid.Nil && id.String() == s
-}
-
-func cleanBounded(s string, maxLen int) bool {
-	trimmed := strings.TrimSpace(s)
-	if trimmed == "" || len(s) > maxLen || trimmed != s {
-		return false
-	}
-	return utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0
-}
-
-func cleanOptional(s string, maxLen int) bool {
-	if s == "" {
-		return true
-	}
-	return len(s) <= maxLen && utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0
 }

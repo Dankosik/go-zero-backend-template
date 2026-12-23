@@ -24,9 +24,7 @@ type config struct {
 
 var errConfig = errors.New("worker_config_invalid")
 
-type registration func(*relay.Worker) *jobs.Registry
-
-func Main(register registration) {
+func Main(register func(*relay.Worker) *jobs.Registry) {
 	ctx, stop := local.WorkerContext(5 * time.Second)
 	file := flag.String("f", "examples/messaging/orders/etc/orders-worker.yaml", "worker configuration")
 	flag.Parse()
@@ -50,8 +48,9 @@ func Main(register registration) {
 	}
 }
 
-func run(ctx context.Context, file string, register registration) (err, drainErr error) {
-	defer local.StartWorkerTrace("orders-worker")()
+func run(ctx context.Context, file string, register func(*relay.Worker) *jobs.Registry) (err, drainErr error) {
+	local.ConfigureTrace()
+	local.InstallSafeLogger()
 	var c config
 	if err := local.Load(file, &c); err != nil {
 		return errConfig, nil

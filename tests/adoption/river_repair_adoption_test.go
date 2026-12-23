@@ -35,7 +35,9 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 		"postgres",
 		"recovery",
 		"runtime/correlation",
+		"runtime/otelcache",
 		"runtime/safelog",
+		"runtime/strict",
 		"secretfile",
 		"tlsroots",
 	}

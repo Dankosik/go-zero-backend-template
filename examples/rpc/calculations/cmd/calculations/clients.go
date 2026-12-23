@@ -14,6 +14,7 @@ import (
 	"example.com/backend/examples/rpc/gen/ratesv1"
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/web"
 )
 
 type config struct {
@@ -85,11 +86,6 @@ func (s *serviceContext) amount(ctx context.Context, product string) (int64, err
 	return r.GetAmountMinor(), nil
 }
 
-type refusal int
-
-func (r refusal) HTTPStatus() int { return int(r) }
-func (r refusal) Error() string   { return http.StatusText(int(r)) }
-
 func lookupError(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -100,11 +96,11 @@ func lookupError(ctx context.Context, err error) error {
 	case codes.DeadlineExceeded:
 		return context.DeadlineExceeded
 	case codes.PermissionDenied, codes.Unauthenticated:
-		return refusal(http.StatusForbidden)
+		return web.StatusError(http.StatusForbidden)
 	case codes.NotFound:
-		return refusal(http.StatusNotFound)
+		return web.StatusError(http.StatusNotFound)
 	case codes.Aborted, codes.FailedPrecondition:
-		return refusal(http.StatusConflict)
+		return web.StatusError(http.StatusConflict)
 	default:
 		return logic.ErrInvalidReply
 	}

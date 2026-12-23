@@ -67,7 +67,4 @@ func TestPublicationMessage(t *testing.T) {
 	if _, _, err := pub.BoundMessage(binding); !errors.Is(err, outbox.ErrInvalid) {
 		t.Fatalf("wrong payload hash returned %v", err)
 	}
-	if _, err := outbox.Enqueue(t.Context(), nil, nil, pub); !errors.Is(err, outbox.ErrInvalid) {
-		t.Fatalf("invalid enqueue returned %v", err)
-	}
 }

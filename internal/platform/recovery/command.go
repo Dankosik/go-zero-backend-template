@@ -2,7 +2,7 @@ package recovery
 
 import (
 	"context"
-	stdjson "encoding/json"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -109,7 +109,7 @@ func Execute[R any](ctx context.Context, args []string, stdout, stderr io.Writer
 		_, _ = fmt.Fprintln(stderr, safeError(cmd.PublicError, err))
 		return 1
 	}
-	raw, err := stdjson.Marshal(report)
+	raw, err := json.Marshal(report)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, safeError(cmd.PublicError, ErrUnavailable))
 		return 1

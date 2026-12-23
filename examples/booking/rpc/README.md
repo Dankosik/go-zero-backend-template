@@ -4,7 +4,7 @@
 
 Booking reuses the same [`internal/platform/delegation`](../../../internal/platform/delegation/README.md) and [`internal/platform/peer`](../../../internal/platform/peer/) packages as Invitations without copying token exchange, JWT verification or mTLS peer-binding code.
 
-The owner gRPC server lives in [`examples/booking/rpc`](server.go) (`bookingrpc.NewServer`, `bookingrpc.NewServerWithDelivery`). The calling HTTP portal lives in its own subpackage [`examples/booking/rpc/portal`](portal/portal.go) (`portal.Mount`), so an RPC-only owner service does not need `examples/booking/internal/types`, `booking.api` or the HTTP Booking application.
+The owner gRPC server lives in [`examples/booking/rpc`](server.go) (`bookingrpc.NewServer`, with optional `ServerConfig.Delivery`). The calling HTTP portal lives in its own subpackage [`examples/booking/rpc/portal`](portal/portal.go) (`portal.Mount`), so an RPC-only owner service does not need `examples/booking/internal/types`, `booking.api` or the HTTP Booking application.
 
 ## What stays specific to Booking
 
@@ -54,7 +54,7 @@ go test -mod=readonly -race -count=1 ./...
 
 ## Add confirmation mail
 
-The owner can pass `bookingrpc.Delivery{AccessSQL: producer.AccessSQL, Enqueue: enqueue}` by pointer to `NewServerWithDelivery`. Use the [Booking producer](../jobs/producer/enqueue.go) to construct `enqueue`. The HTTP and RPC entry points share [one delivery type and grant check](../internal/svc/servicecontext.go). The standalone RPC example uses `NewServer` without email dependencies.
+The owner can set `ServerConfig.Delivery` to `&bookingrpc.Delivery{AccessSQL: producer.AccessSQL, Enqueue: enqueue}` when calling `NewServer` (or pass it to `NewHandler`). Use the [Booking producer](../jobs/producer/enqueue.go) to construct `enqueue`. The HTTP and RPC entry points share [one delivery type and grant check](../internal/svc/servicecontext.go). Leave `Delivery` nil for the standalone RPC example without email dependencies.
 
 [TestBookingHTTPAndRPCMailDelivery](../integration/mail_test.go) checks the readiness response after permission loss and recovery, rollback on failed enqueue and replay through the other transport. Both directions must leave one reservation, one delivery and one job per operation.
 

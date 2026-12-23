@@ -16,6 +16,7 @@ import (
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 const (
@@ -42,7 +43,7 @@ type CancelIntent struct {
 }
 
 func (i CancelIntent) Valid() bool {
-	return validCanonicalUUID(i.DraftID) && i.ExpectedRevision >= 1 && i.ExpectedRevision < math.MaxInt64
+	return strict.ValidUUID(i.DraftID) && i.ExpectedRevision >= 1 && i.ExpectedRevision < math.MaxInt64
 }
 
 type CancelRequest struct {
@@ -72,11 +73,6 @@ const cancelAuthSQL = `SELECT principal_id, product_id
 	FROM app.order_draft
 	WHERE tenant_id=$1 AND draft_id=$2`
 
-func validCanonicalUUID(s string) bool {
-	id, err := uuid.Parse(s)
-	return err == nil && id != uuid.Nil && id.String() == s
-}
-
 func encodeCancelReceipt(intent CancelIntent, resp CancelResponse) (idempotency.Receipt, error) {
 	rawIntent, err := jsonv2.Marshal(intent)
 	if err != nil {
@@ -104,11 +100,16 @@ func (s Store) cancelDB() postgres.Observer {
 	}
 }
 
+type cancelWriteOutcome struct {
+	resp    CancelResponse
+	outcome idempotency.Outcome
+}
+
 func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse, idempotency.Outcome, error) {
-	if req.CanOrder == nil || !validCanonicalUUID(req.TenantID) || !validCanonicalUUID(req.PrincipalID) {
+	if req.CanOrder == nil || !strict.ValidUUID(req.TenantID) || !strict.ValidUUID(req.PrincipalID) {
 		return CancelResponse{}, "", ErrForbidden
 	}
-	if !validCanonicalUUID(req.Key) || !req.Intent.Valid() {
+	if !strict.ValidUUID(req.Key) || !req.Intent.Valid() {
 		return CancelResponse{}, "", ErrInvalidInput
 	}
 	if s.Pool == nil {
@@ -138,9 +139,10 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 		return CancelResponse{}, "", err
 	}
 	defer conn.Release()
+
 	lookupStart := time.Now()
-	saved, err := idempotency.Lookup(work, conn, scope)
-	if err == nil {
+	saved, lookupErr := idempotency.Lookup(work, conn, scope)
+	if lookupErr == nil {
 		resp, replayErr := replayCancel(work, conn, req, saved)
 		conn.Release()
 		if replayErr := db.Observe(work, "replay", lookupStart, replayErr); replayErr != nil {
@@ -148,66 +150,13 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 		}
 		return resp, idempotency.OutcomeReplayed, nil
 	}
-	if !errors.Is(err, pgx.ErrNoRows) {
+	if !errors.Is(lookupErr, pgx.ErrNoRows) {
 		conn.Release()
-		return CancelResponse{}, "", db.Observe(work, "replay", lookupStart, err)
+		return CancelResponse{}, "", db.Observe(work, "replay", lookupStart, lookupErr)
 	}
 
-	type writeOutcome struct {
-		resp    CancelResponse
-		outcome idempotency.Outcome
-	}
-	got, err := postgres.Write(op, work, conn, db.Report, func(tx pgx.Tx) (writeOutcome, bool, error) {
-		saved, inserted, err := idempotency.SaveTx(work, tx, scope, candReceipt)
-		if err != nil {
-			return writeOutcome{}, false, err
-		}
-		if !inserted {
-			resp, err := replayCancel(work, tx, req, saved)
-			if err != nil {
-				return writeOutcome{}, false, err
-			}
-			return writeOutcome{resp: resp, outcome: idempotency.OutcomeReplayedRace}, false, nil
-		}
-		var productID uuid.UUID
-		var status string
-		var revision int64
-		err = tx.QueryRow(work, `SELECT product_id, status, revision
-			FROM app.order_draft
-			WHERE tenant_id=$1 AND draft_id=$2 AND principal_id=$3
-			FOR UPDATE`, req.TenantID, req.Intent.DraftID, req.PrincipalID).Scan(&productID, &status, &revision)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return writeOutcome{}, false, ErrNotFound
-		}
-		if err != nil {
-			return writeOutcome{}, false, err
-		}
-		if !req.CanOrder(productID) {
-			return writeOutcome{}, false, ErrForbidden
-		}
-		if status == "expired" {
-			return writeOutcome{}, false, ErrExpired
-		}
-		if status != "draft" || revision != req.Intent.ExpectedRevision {
-			return writeOutcome{}, false, ErrVersionConflict
-		}
-		var nextRevision int64
-		err = tx.QueryRow(work, `UPDATE app.order_draft
-			SET status='cancelled', revision=revision+1
-			WHERE tenant_id=$1 AND draft_id=$2 AND principal_id=$3
-			  AND status='draft' AND revision=$4 AND expires_at > clock_timestamp()
-			RETURNING revision`,
-			req.TenantID, req.Intent.DraftID, req.PrincipalID, req.Intent.ExpectedRevision).Scan(&nextRevision)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return writeOutcome{}, false, ErrExpired
-		}
-		if err != nil {
-			return writeOutcome{}, false, err
-		}
-		if nextRevision != candResp.Revision {
-			return writeOutcome{}, false, ErrInvariant
-		}
-		return writeOutcome{resp: candResp, outcome: idempotency.OutcomeCreated}, true, nil
+	got, err := postgres.Write(op, conn, cancelCommitReserve, db.Report, func(ctx context.Context, tx pgx.Tx) (cancelWriteOutcome, bool, error) {
+		return cancelTx(ctx, tx, scope, req, candResp, candReceipt)
 	})
 	if err != nil {
 		return CancelResponse{}, "", err
@@ -215,11 +164,64 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 	return got.resp, got.outcome, nil
 }
 
+func cancelTx(ctx context.Context, tx pgx.Tx, scope idempotency.Scope, req CancelRequest, candResp CancelResponse, candReceipt idempotency.Receipt) (cancelWriteOutcome, bool, error) {
+	saved, inserted, err := idempotency.SaveTx(ctx, tx, scope, candReceipt)
+	if err != nil {
+		return cancelWriteOutcome{}, false, err
+	}
+	if !inserted {
+		resp, err := replayCancel(ctx, tx, req, saved)
+		if err != nil {
+			return cancelWriteOutcome{}, false, err
+		}
+		return cancelWriteOutcome{resp: resp, outcome: idempotency.OutcomeReplayedRace}, false, nil
+	}
+	var productID uuid.UUID
+	var status string
+	var revision int64
+	err = tx.QueryRow(ctx, `SELECT product_id, status, revision
+		FROM app.order_draft
+		WHERE tenant_id=$1 AND draft_id=$2 AND principal_id=$3
+		FOR UPDATE`, req.TenantID, req.Intent.DraftID, req.PrincipalID).Scan(&productID, &status, &revision)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return cancelWriteOutcome{}, false, ErrNotFound
+	}
+	if err != nil {
+		return cancelWriteOutcome{}, false, err
+	}
+	if !req.CanOrder(productID) {
+		return cancelWriteOutcome{}, false, ErrForbidden
+	}
+	if status == "expired" {
+		return cancelWriteOutcome{}, false, ErrExpired
+	}
+	if status != "draft" || revision != req.Intent.ExpectedRevision {
+		return cancelWriteOutcome{}, false, ErrVersionConflict
+	}
+	var nextRevision int64
+	err = tx.QueryRow(ctx, `UPDATE app.order_draft
+		SET status='cancelled', revision=revision+1
+		WHERE tenant_id=$1 AND draft_id=$2 AND principal_id=$3
+		  AND status='draft' AND revision=$4 AND expires_at > clock_timestamp()
+		RETURNING revision`,
+		req.TenantID, req.Intent.DraftID, req.PrincipalID, req.Intent.ExpectedRevision).Scan(&nextRevision)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return cancelWriteOutcome{}, false, ErrExpired
+	}
+	if err != nil {
+		return cancelWriteOutcome{}, false, err
+	}
+	if nextRevision != candResp.Revision {
+		return cancelWriteOutcome{}, false, ErrInvariant
+	}
+	return cancelWriteOutcome{resp: candResp, outcome: idempotency.OutcomeCreated}, true, nil
+}
+
 func replayCancel(ctx context.Context, db idempotency.RowQuerier, req CancelRequest, saved idempotency.Receipt) (CancelResponse, error) {
 	var resp CancelResponse
 	if saved.ResponseVersion != 1 || saved.HTTPStatus != http.StatusOK ||
 		jsonv2.Unmarshal(saved.Response, &resp, jsonv2.RejectUnknownMembers(true)) != nil ||
-		!validCanonicalUUID(resp.DraftID) || resp.Status != "cancelled" || resp.Revision < 2 {
+		!strict.ValidUUID(resp.DraftID) || resp.Status != "cancelled" || resp.Revision < 2 {
 		return CancelResponse{}, idempotency.ErrUnresolved
 	}
 	if err := authorizeSavedDraft(ctx, db, req, resp.DraftID); err != nil {
@@ -317,23 +319,23 @@ func mapCancelError(ctx context.Context, err error) postgres.Result {
 	}
 }
 
-func CancelOperationOutcome(err error) string {
+func CancelOperationOutcome(err error) local.OperationOutcome {
 	switch {
 	case errors.Is(err, ErrUnknown), errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		return string(idempotency.OutcomeUnknown)
+		return local.OutcomeUnknown
 	case errors.Is(err, idempotency.ErrMismatch):
-		return string(idempotency.OutcomeMismatch)
+		return local.OutcomeMismatch
 	case errors.Is(err, ErrForbidden):
-		return string(idempotency.OutcomeDenied)
+		return local.OutcomeDenied
 	case errors.Is(err, postgres.ErrCommitAborted):
-		return string(idempotency.OutcomeAborted)
+		return local.OutcomeAborted
 	case errors.Is(err, context.DeadlineExceeded):
-		return "timeout"
+		return local.OutcomeTimeout
 	case errors.Is(err, context.Canceled):
-		return "canceled"
+		return local.OutcomeCanceled
 	case errors.Is(err, ErrUnavailable):
-		return "unavailable"
+		return local.OutcomeUnavailable
 	default:
-		return "failed"
+		return local.OutcomeFailed
 	}
 }

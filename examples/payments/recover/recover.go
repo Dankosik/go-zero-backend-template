@@ -1,11 +1,11 @@
 package payrecover
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,11 +21,10 @@ import (
 	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
 	jobrepair "example.com/backend/internal/platform/jobs/repair"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 const defaultDispatchSettleWait = 15 * time.Second
-
-var riverClient = sync.OnceValues(jobenqueue.NewInserter)
 
 type Handler struct {
 	Provider           provider.Provider
@@ -149,21 +148,15 @@ func (p paymentRow) hadUncertain() bool {
 }
 
 func (p paymentRow) effectiveUncertain() (time.Time, bool) {
-	switch {
-	case p.uncertainSince != nil:
-		return *p.uncertainSince, true
-	case p.lastDispatchedAt != nil:
-		return *p.lastDispatchedAt, true
-	case p.firstDispatchedAt != nil:
-		return *p.firstDispatchedAt, true
-	default:
-		return time.Time{}, false
+	if ts := cmp.Or(p.uncertainSince, p.lastDispatchedAt, p.firstDispatchedAt); ts != nil {
+		return *ts, true
 	}
+	return time.Time{}, false
 }
 
 type jobRow struct {
 	id          int64
-	state       string
+	state       rivertype.JobState
 	attempt     int
 	maxAttempts int
 	metadata    []byte
@@ -191,7 +184,7 @@ func Inspect(ctx context.Context, pool *pgxpool.Pool, paymentID string, h Handle
 	if pool == nil || h.DispatchSettleWait < 0 {
 		return Report{}, ErrUnavailable
 	}
-	if !validUUID(paymentID) {
+	if !strict.ValidUUID(paymentID) {
 		return Report{}, ErrDenied
 	}
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
@@ -267,7 +260,7 @@ func Run(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler) (Report
 		return Report{}, ErrUnavailable
 	}
 	for _, j := range jobs {
-		if j.state == "running" {
+		if j.state == rivertype.JobStateRunning {
 			return Report{}, ErrRunning
 		}
 	}
@@ -325,9 +318,11 @@ func verifyProviderOutcome(ctx context.Context, a Approval, h Handler) (provider
 func loadLockedPayment(ctx context.Context, tx pgx.Tx, a Approval) (paymentRow, error) {
 	p, err := loadPayment(ctx, tx, a.PaymentID, true)
 	if errors.Is(err, pgx.ErrNoRows) {
-		if _, found, lookupErr := loadDecisionByID(ctx, tx, a.ID); lookupErr != nil {
+		_, found, lookupErr := loadDecisionByID(ctx, tx, a.ID)
+		if lookupErr != nil {
 			return paymentRow{}, ErrUnavailable
-		} else if found {
+		}
+		if found {
 			return paymentRow{}, ErrConflict
 		}
 		return paymentRow{}, ErrIneligible
@@ -394,8 +389,7 @@ func primaryJobSnapshot(primary *jobRow) (*int64, string, int) {
 	if primary == nil {
 		return nil, JobStateMissing, 0
 	}
-	id := primary.id
-	return &id, primary.state, primary.attempt
+	return new(primary.id), string(primary.state), primary.attempt
 }
 
 func applyPaymentAction(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []jobRow, primary *jobRow, prior priorSummary, a Approval, verified provider.VerifiedCharge, h Handler) (string, error) {
@@ -485,8 +479,10 @@ func hasConflictingSiblingJob(jobs []jobRow, primaryID int64) bool {
 			continue
 		}
 		switch j.state {
-		case "available", "retryable", "scheduled", "pending", "running", "completed":
+		case rivertype.JobStateAvailable, rivertype.JobStateRetryable, rivertype.JobStateScheduled,
+			rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateCompleted:
 			return true
+		case rivertype.JobStateCancelled, rivertype.JobStateDiscarded:
 		}
 	}
 	return false
@@ -750,7 +746,7 @@ func checkDispatchSettled(p paymentRow, settleWait time.Duration) error {
 }
 
 func retryRiverJob(ctx context.Context, tx pgx.Tx, primary *jobRow) (*rivertype.JobRow, error) {
-	client, err := riverClient()
+	client, err := jobenqueue.NewInserter()
 	if err != nil {
 		return nil, ErrUnavailable
 	}
@@ -776,16 +772,17 @@ func cancelOpenJobs(ctx context.Context, tx pgx.Tx, jobs []jobRow) error {
 	var open []int64
 	for _, j := range jobs {
 		switch j.state {
-		case "available", "retryable", "scheduled", "pending":
+		case rivertype.JobStateAvailable, rivertype.JobStateRetryable, rivertype.JobStateScheduled, rivertype.JobStatePending:
 			open = append(open, j.id)
-		case "running":
+		case rivertype.JobStateRunning:
 			return ErrRunning
+		case rivertype.JobStateCancelled, rivertype.JobStateCompleted, rivertype.JobStateDiscarded:
 		}
 	}
 	if len(open) == 0 {
 		return nil
 	}
-	client, err := riverClient()
+	client, err := jobenqueue.NewInserter()
 	if err != nil {
 		return ErrUnavailable
 	}
@@ -960,16 +957,13 @@ func sameDecision(r recordedDecision, a Approval) bool {
 func insertDecision(ctx context.Context, tx pgx.Tx, a Approval, p paymentRow, jobID *int64, jobState string, jobAttempt int, verificationMode string) error {
 	var provName, provChargeID, declineCode *string
 	if a.ProviderName != "" {
-		v := a.ProviderName
-		provName = &v
+		provName = new(a.ProviderName)
 	}
 	if a.ProviderChargeID != "" {
-		v := a.ProviderChargeID
-		provChargeID = &v
+		provChargeID = new(a.ProviderChargeID)
 	}
 	if a.DeclineCode != "" {
-		v := a.DeclineCode
-		declineCode = &v
+		declineCode = new(a.DeclineCode)
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO app.payment_recovery
 		(decision_id, payment_id, river_job_id, action, actor, reason, dependent_outcome,
@@ -1044,7 +1038,7 @@ func buildReport(p paymentRow, primary *jobRow, jobCount int, prior priorSummary
 	}
 	if primary != nil {
 		r.RiverJobID = primary.id
-		r.JobState = primary.state
+		r.JobState = string(primary.state)
 		r.JobAttempt = primary.attempt
 		r.JobMaxAttempts = primary.maxAttempts
 		r.OpRef = primary.opRef()
@@ -1058,11 +1052,9 @@ func populateDiagnostics(p paymentRow, h Handler, r *Report) {
 	}
 	caps := h.Provider.Capabilities()
 	if p.dedupeScope != nil && *p.dedupeScope != "" && caps.DedupeScope != "" {
-		matches := *p.dedupeScope == caps.DedupeScope
-		r.ScopeMatches = &matches
+		r.ScopeMatches = new(*p.dedupeScope == caps.DedupeScope)
 	}
 	if effective, ok := p.effectiveUncertain(); ok && p.hadUncertain() {
-		within := caps.IdempotencyWindow > 0 && p.dbNow.Sub(effective) < caps.IdempotencyWindow
-		r.WithinDedupeWindow = &within
+		r.WithinDedupeWindow = new(caps.IdempotencyWindow > 0 && p.dbNow.Sub(effective) < caps.IdempotencyWindow)
 	}
 }

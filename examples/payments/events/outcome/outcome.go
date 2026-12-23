@@ -3,11 +3,7 @@ package outcome
 import (
 	"context"
 	"errors"
-	"strings"
-	"unicode"
-	"unicode/utf8"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/proto"
@@ -19,6 +15,7 @@ import (
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/outbox/record"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 const AccessSQL = "SELECT " + enqueue.InsertAccess + `
@@ -45,25 +42,25 @@ func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 func Encode(o payworker.Outcome) (event.Message, error) {
-	if !validUUID(o.EventID) || !validUUID(o.TenantID) || !validUUID(o.PaymentID) ||
-		!validUUID(o.ReservationID) || !validUUID(o.OrderID) || o.DecidedAt.IsZero() {
+	if !strict.ValidUUID(o.EventID) || !strict.ValidUUID(o.TenantID) || !strict.ValidUUID(o.PaymentID) ||
+		!strict.ValidUUID(o.ReservationID) || !strict.ValidUUID(o.OrderID) || o.DecidedAt.IsZero() {
 		return event.Message{}, ErrInvalid
 	}
 	var status v1.PaymentOutcomeStatus
 	switch o.Status {
 	case provider.StatusSucceeded:
 		if !validProviderEvidence(o.EvidenceSource) || !provider.ValidNameForOutcome(o.ProviderName) ||
-			!cleanBounded(o.ProviderChargeID, 256) || o.DeclineCode != "" {
+			!strict.CleanBounded(o.ProviderChargeID, provider.MaxProviderChargeIDBytes) || o.DeclineCode != "" {
 			return event.Message{}, ErrInvalid
 		}
 		status = v1.PaymentOutcomeStatus_PAYMENT_OUTCOME_STATUS_SUCCEEDED
 	case provider.StatusDeclined:
-		if !cleanBounded(o.DeclineCode, 128) {
+		if !strict.CleanBounded(o.DeclineCode, provider.MaxDeclineCodeBytes) {
 			return event.Message{}, ErrInvalid
 		}
 		switch {
 		case validProviderEvidence(o.EvidenceSource):
-			if !provider.ValidNameForOutcome(o.ProviderName) || !cleanBounded(o.ProviderChargeID, 256) {
+			if !provider.ValidNameForOutcome(o.ProviderName) || !strict.CleanBounded(o.ProviderChargeID, provider.MaxProviderChargeIDBytes) {
 				return event.Message{}, ErrInvalid
 			}
 		case o.EvidenceSource == payworker.EvidencePreSendRejected || o.EvidenceSource == payworker.EvidenceOperatorAsserted:
@@ -121,14 +118,4 @@ func validProviderEvidence(s string) bool {
 	return s == payworker.EvidenceProviderDirect ||
 		s == payworker.EvidenceProviderInquiry ||
 		s == payworker.EvidenceOperatorVerified
-}
-
-func validUUID(s string) bool {
-	id, err := uuid.Parse(s)
-	return err == nil && id != uuid.Nil && id.String() == s
-}
-
-func cleanBounded(s string, maxLen int) bool {
-	return s != "" && len(s) <= maxLen && strings.TrimSpace(s) == s &&
-		utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0
 }

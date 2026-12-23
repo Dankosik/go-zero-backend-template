@@ -2,13 +2,10 @@ package repaircmd
 
 import (
 	"context"
-	"encoding/json/v2"
 	"errors"
-	"os"
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/examples/messaging/orders/internal/obligation"
@@ -18,6 +15,7 @@ import (
 	"example.com/backend/internal/platform/outbox/repair"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/recovery"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 type Config struct {
@@ -39,30 +37,33 @@ type Approval struct {
 	DependentOutcome string `json:"dependent_outcome"`
 }
 
+func (a Approval) validate() error {
+	if !strict.ValidUUID(a.ID) || a.JobID <= 0 || a.EventID == "" || a.Attempt < 0 {
+		return repair.ErrIneligible
+	}
+	if (a.State != "cancelled" && a.State != "discarded") ||
+		strings.TrimSpace(a.Actor) == "" || strings.TrimSpace(a.Reason) == "" {
+		return repair.ErrIneligible
+	}
+	switch a.Action {
+	case "inspect":
+		return nil
+	case "retry", "dispose":
+		if strings.TrimSpace(a.DependentOutcome) == "" {
+			return repair.ErrIneligible
+		}
+		return nil
+	default:
+		return repair.ErrIneligible
+	}
+}
+
 func authorized(cfg Config) (Approval, error) {
-	var a Approval
-	f, err := os.Open(cfg.ApprovalFile)
-	if err != nil {
+	a, err := recovery.LoadApproval(cfg.ApprovalFile, cfg.Operator, func(a Approval) string { return a.Actor }, Approval.validate)
+	if errors.Is(err, recovery.ErrApproval) {
 		return Approval{}, repair.ErrIneligible
 	}
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
-		_ = f.Close()
-		return Approval{}, repair.ErrIneligible
-	}
-	err = json.UnmarshalRead(f, &a, json.RejectUnknownMembers(true))
-	if err := errors.Join(err, f.Close()); err != nil {
-		return Approval{}, repair.ErrIneligible
-	}
-	id, err := uuid.Parse(a.ID)
-	if err != nil || id == uuid.Nil || id.String() != a.ID || a.JobID <= 0 || a.EventID == "" || a.Attempt < 0 ||
-		(a.State != "cancelled" && a.State != "discarded") || strings.TrimSpace(a.Actor) == "" ||
-		a.Actor != cfg.Operator || strings.TrimSpace(a.Reason) == "" ||
-		(a.Action != "inspect" && a.Action != "retry" && a.Action != "dispose") ||
-		(a.Action != "inspect" && strings.TrimSpace(a.DependentOutcome) == "") {
-		return Approval{}, repair.ErrIneligible
-	}
-	return a, nil
+	return a, err
 }
 
 func Run(ctx context.Context, file string) (repair.Evidence, error) {
@@ -97,22 +98,21 @@ func Run(ctx context.Context, file string) (repair.Evidence, error) {
 		return repair.Evidence{}, err
 	}
 	evidence, err := repair.Inspect(ctx, client.JS, pub)
-	if err := errors.Join(err, client.Drain(ctx)); err != nil {
+	drain, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	drainErr := client.Drain(drain)
+	done()
+	if err := errors.Join(err, drainErr); err != nil {
 		return repair.Evidence{}, err
 	}
-	tx, err := pool.Begin(ctx)
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return repair.Evidence{}, err
 	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		defer cancel()
-		_ = tx.Rollback(cleanup)
-	}()
+	defer func() { _ = postgres.Rollback(ctx, tx) }()
 	if err := Record(ctx, tx, a, evidence); err != nil {
 		return repair.Evidence{}, err
 	}
-	return evidence, tx.Commit(ctx)
+	return evidence, postgres.Commit(ctx, tx)
 }
 
 func Record(ctx context.Context, tx pgx.Tx, a Approval, evidence repair.Evidence) error {

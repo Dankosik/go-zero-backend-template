@@ -8,11 +8,8 @@ import (
 	mailrecover "example.com/backend/internal/platform/mail/recover"
 	"example.com/backend/internal/platform/mail/recover/resendcmd"
 	mailworker "example.com/backend/internal/platform/mail/worker"
-	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/peer/rpctls"
 )
-
-const maxSourceResponseBytes = 64 << 10
 
 type config struct {
 	resendcmd.Config `yaml:",inline"`
@@ -28,13 +25,7 @@ func main() {
 }
 
 func (c config) prepare(ctx context.Context, d mailworker.Delivery) (mailworker.Prepared, error) {
-	if c.Source.TimeoutMillis < 100 || c.Source.TimeoutMillis > 3000 {
-		return mailworker.Prepared{}, mailrecover.ErrUnavailable
-	}
-	conn, err := rpcclient.ConnectWorkerTLS("invitations", maxSourceResponseBytes,
-		rpcclient.Target{Target: c.Source.Target, TimeoutMillis: c.Source.TimeoutMillis},
-		c.WorkloadTLS, c.Source.ServerName,
-	)
+	conn, err := source.Connect(c.Source, c.WorkloadTLS)
 	if err != nil {
 		return mailworker.Prepared{}, mailrecover.ErrUnavailable
 	}

@@ -47,8 +47,8 @@ if saved, err := idempotency.Lookup(work, conn, scope); err == nil {
     return AcceptedPayment{}, "", db.Observe(work, "lookup", lookupStart, err)
 }
 
-res, err := postgres.Write(op, work, conn, db.Report, func(tx pgx.Tx) (startResult, bool, error) {
-    return save(work, tx, actor, scope, req)
+res, err := postgres.Write(op, conn, commitReserve, db.Report, func(ctx context.Context, tx pgx.Tx) (startResult, bool, error) {
+    return save(ctx, tx, actor, scope, req)
 })
 if err != nil {
     return AcceptedPayment{}, "", err
@@ -67,7 +67,7 @@ Ownership of the native `*pgxpool.Conn` changes at two points.
 | After `Acquire` returns a connection | The caller immediately defers `conn.Release()` to cover early returns and panics. Release explicitly before reporting a final lookup result or calling an external peer. |
 | After passing the connection to `Write` | `Write` rolls back any open transaction and releases the connection on return or panic. The caller's deferred release is an idempotent no-op. |
 
-[Payments](../../../examples/payments/internal/svc/service.go), [Invitations](../../../examples/invitations/internal/svc/postgres.go), [Inventory](../../../examples/inventory/internal/stock/reserve.go), [Booking](../../../examples/booking/internal/svc/reserve.go), [Notes](../../../examples/notes/internal/notes/rename.go) and [Orders cancellation](../../../examples/messaging/orders/internal/repository/cancel.go) acquire once and pass that connection to [postgres.Write](transaction.go). Supply a function that uses the provided `pgx.Tx` and returns the result, whether it changed state, and an error. A change requests commit. An unchanged result means replay and rolls back the transaction. An error discards the provisional result.
+[Payments](../../../examples/payments/internal/svc/service.go), [Invitations](../../../examples/invitations/internal/svc/postgres.go), [Inventory](../../../examples/inventory/internal/stock/reserve.go), [Booking](../../../examples/booking/internal/svc/reserve.go), [Notes](../../../examples/notes/internal/notes/rename.go) and [Orders cancellation](../../../examples/messaging/orders/internal/repository/cancel.go) acquire once and pass `op`, `commitReserve` and that connection to [postgres.Write](transaction.go), which derives the inner mutation context and releases the lease on every exit. Supply a function that uses the provided mutation context and `pgx.Tx` and returns the result, whether it changed state, and an error. A change requests commit. An unchanged result means replay and rolls back the transaction. An error discards the provisional result.
 
 `Write` uses Read Committed, a 650 ms lock timeout and a 750 ms statement timeout. It checks `work.Err()` before committing with `op`. Use native pgx with `db.Acquire`, `postgres.Rollback`, and `postgres.Commit` when a flow needs a different statement budget or external calls between lookup and write, as in [Orders draft creation](../../../examples/messaging/orders/internal/repository/draft.go), which releases its lookup connection before calling Catalog.
 
@@ -97,7 +97,7 @@ Give it a new SCRAM password. Keep the application role and every applied SQL fi
 
 ## Endpoint and trust
 
-Copy the [endpoint parser](../endpoint/endpoint.go) and [secret file reader](../secretfile/secret.go) with the pool. Set `Address` to one approved lowercase DNS name or canonical IP with a nonzero port, such as `db.example.test:5432` or `[2001:db8::10]:5432`. Use `DATA_ADDRESS` for the migration job. Keep wildcard addresses, URL options, host lists and `PG*` environment variables out of both processes.
+Copy the [endpoint parser](../endpoint/endpoint.go), [secret file reader](../secretfile/secret.go) and [runtime/otelcache](../runtime/otelcache/cache.go) with the pool. Set `Address` to one approved lowercase DNS name or canonical IP with a nonzero port, such as `db.example.test:5432` or `[2001:db8::10]:5432`. Use `DATA_ADDRESS` for the migration job. Keep wildcard addresses, URL options, host lists and `PG*` environment variables out of both processes.
 
 Mount an explicit CA file and only the password file for that process. Every connection requires SCRAM-SHA-256 and verified TLS. The certificate must include the configured DNS name or IP in its subject alternative names. A DNS target keeps its name through resolution. Each new session checks identity, primary status, privileges and search path. A changed grant on an old connection needs a real projection check.
 

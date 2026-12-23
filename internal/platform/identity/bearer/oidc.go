@@ -51,8 +51,9 @@ func (t *Trust) verifyID(ctx context.Context, raw string, want IDBinding, refres
 			return Principal{}, ErrInvalid
 		}
 		sum := sha256.Sum256([]byte(want.AccessToken))
-		wantHash := base64.RawURLEncoding.EncodeToString(sum[:len(sum)/2])
-		if subtle.ConstantTimeCompare([]byte(hash), []byte(wantHash)) != 1 {
+		var wantHash [22]byte
+		base64.RawURLEncoding.Encode(wantHash[:], sum[:len(sum)/2])
+		if subtle.ConstantTimeCompare([]byte(hash), wantHash[:]) != 1 {
 			return Principal{}, ErrInvalid
 		}
 	}

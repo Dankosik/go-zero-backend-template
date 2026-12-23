@@ -9,13 +9,13 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/payments/internal/svc"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/telemetry"
 	"example.com/backend/internal/platform/web"
 )
@@ -29,6 +29,30 @@ type Config struct {
 }
 
 var ErrConfig = errors.New("configuration_invalid")
+
+func Failure(err error) string {
+	switch {
+	case errors.Is(err, web.ErrServe):
+		return web.ErrServe.Error()
+	case errors.Is(err, context.Canceled):
+		return "startup_canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "startup_timeout"
+	}
+	for _, known := range []error{telemetry.ErrConfig, postgres.ErrConfig, postgres.ErrTarget, web.ErrListen, ErrConfig} {
+		if errors.Is(err, known) {
+			return known.Error()
+		}
+	}
+	switch kind, _ := postgres.Classify(context.Background(), err); kind {
+	case postgres.Timeout:
+		return "postgres_timeout"
+	case postgres.Unavailable:
+		return "postgres_unavailable"
+	default:
+		return "unexpected_error"
+	}
+}
 
 func LoadConfig(args []string) (Config, error) {
 	flags := flag.NewFlagSet("payments-api", flag.ContinueOnError)
@@ -48,7 +72,7 @@ func (c Config) Validate() error {
 	if time.Duration(c.TimeoutMillis)*time.Millisecond <= svc.WriteReserve {
 		return errors.New("timeout must exceed postgres write reserve")
 	}
-	if !validUUID(c.TenantID) || !validUUID(c.PrincipalID) {
+	if !strict.ValidUUID(c.TenantID) || !strict.ValidUUID(c.PrincipalID) {
 		return errors.New("tenant and principal IDs must be canonical UUIDs")
 	}
 	if c.Telemetry != nil {
@@ -97,7 +121,7 @@ func Mount(c local.Config, service *svc.Service, actor svc.Actor) (*web.Server, 
 					writeError(w, r, err)
 					return
 				}
-				web.ObserveOperation(w, opRef, string(outcome))
+				web.ObserveOperation(w, opRef, local.OperationOutcome(outcome))
 				web.JSON(w, http.StatusAccepted, accepted, "/v1/payments/"+accepted.PaymentID)
 			},
 		},
@@ -111,7 +135,7 @@ func Mount(c local.Config, service *svc.Service, actor svc.Actor) (*web.Server, 
 				if !getBind(w, r, 0, &req) {
 					return
 				}
-				if r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 || !validUUID(req.ID) {
+				if r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 || !strict.ValidUUID(req.ID) {
 					web.Problem(w, http.StatusBadRequest)
 					return
 				}
@@ -138,25 +162,26 @@ func Run(startup context.Context, c Config) error {
 	if c.Telemetry != nil {
 		telCfg = *c.Telemetry
 	}
-	tel, err := telemetry.Start(startup, "payments-api", telCfg)
-	if err != nil {
-		return err
-	}
-	pool, err := postgres.NewPool(startup, "payments", c.Postgres)
-	if err != nil {
-		_ = tel.Shutdown(500 * time.Millisecond) //nolint:contextcheck // detached telemetry flush during shutdown
-		return err
-	}
-	stopMetrics := postgres.ObservePool(pool, "app")
 	var server *web.Server
-	defer func() { //nolint:contextcheck // detached telemetry flush during shutdown
-		stopMetrics()
-		pool.Close()
-		_ = tel.Shutdown(500 * time.Millisecond)
+	defer func() {
 		if server != nil {
 			server.Routes.Stop()
 		}
 	}()
+	tel, err := telemetry.Start(startup, "payments-api", telCfg)
+	if err != nil {
+		return err
+	}
+	defer func() { //nolint:contextcheck // detached telemetry flush during shutdown
+		_ = tel.Shutdown(500 * time.Millisecond)
+	}()
+	pool, err := postgres.NewPool(startup, "payments", c.Postgres)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	stopMetrics := postgres.ObservePool(pool, "app")
+	defer stopMetrics()
 	service, err := svc.New(pool)
 	if err != nil {
 		return err
@@ -196,26 +221,21 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	}
 }
 
-func errorOutcome(err error) string {
+func errorOutcome(err error) local.OperationOutcome {
 	switch {
 	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		return string(idempotency.OutcomeUnknown)
+		return local.OutcomeUnknown
 	case errors.Is(err, idempotency.ErrMismatch):
-		return string(idempotency.OutcomeMismatch)
+		return local.OutcomeMismatch
 	case errors.Is(err, svc.ErrForbidden):
-		return string(idempotency.OutcomeDenied)
+		return local.OutcomeDenied
 	case errors.Is(err, svc.ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):
-		return "timeout"
+		return local.OutcomeTimeout
 	case errors.Is(err, context.Canceled):
-		return "canceled"
+		return local.OutcomeCanceled
 	case errors.Is(err, svc.ErrDependencyUnavailable):
-		return "unavailable"
+		return local.OutcomeUnavailable
 	default:
-		return string(idempotency.OutcomeAborted)
+		return local.OutcomeAborted
 	}
-}
-
-func validUUID(s string) bool {
-	id, err := uuid.Parse(s)
-	return err == nil && id != uuid.Nil && id.String() == s
 }

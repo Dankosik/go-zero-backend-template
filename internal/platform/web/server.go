@@ -191,7 +191,10 @@ func NewProtected(ctx context.Context, name string, c local.Server, files TLS, a
 }
 
 func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, noStore bool, authenticate rest.Middleware, ready func(context.Context) bool) (*Server, error) {
-	address := netip.MustParseAddrPort(c.ListenOn)
+	address, err := netip.ParseAddrPort(c.ListenOn)
+	if err != nil {
+		return nil, err
+	}
 	s := &Server{config: c, identity: identity, noStore: noStore}
 	admission := s.admit(authenticate)
 	onMiss := s.observe
@@ -325,18 +328,18 @@ func observedResponse(w http.ResponseWriter) *response {
 	}
 }
 
-func ObserveAccess(w http.ResponseWriter, callerKind, reason string) {
+func ObserveAccess(w http.ResponseWriter, callerKind local.CallerKind, reason local.AccessReason) {
 	if rw := observedResponse(w); rw != nil && rw.status == 0 {
 		kind, normalized, ok := local.NormalizeAccess(callerKind, reason)
 		if !ok {
 			rw.accessKind, rw.accessReason = "", ""
 			return
 		}
-		rw.accessKind, rw.accessReason = kind, normalized
+		rw.accessKind, rw.accessReason = string(kind), string(normalized)
 	}
 }
 
-func ObserveOperation(w http.ResponseWriter, ref, outcome string) {
+func ObserveOperation(w http.ResponseWriter, ref string, outcome local.OperationOutcome) {
 	rw := observedResponse(w)
 	if rw == nil || rw.status != 0 {
 		return
@@ -350,7 +353,7 @@ func ObserveOperation(w http.ResponseWriter, ref, outcome string) {
 	}
 	if outcome != "" {
 		if local.ValidOperationOutcome(outcome) {
-			rw.opOutcome = outcome
+			rw.opOutcome = string(outcome)
 		} else {
 			rw.opOutcome = ""
 		}

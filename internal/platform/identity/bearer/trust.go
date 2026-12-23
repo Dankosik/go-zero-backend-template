@@ -30,9 +30,9 @@ const (
 var (
 	ErrConfig         = errors.New("identity_config")
 	ErrUnavailable    = errors.New("identity dependency unavailable")
-	ErrRefreshLimited = fmt.Errorf("%w: refresh limited", ErrUnavailable)
+	ErrRefreshLimited = fmt.Errorf("refresh limited: %w", ErrUnavailable)
 	ErrInvalid        = errors.New("invalid identity token")
-	ErrExpired        = fmt.Errorf("%w: expired", ErrInvalid)
+	ErrExpired        = fmt.Errorf("expired: %w", ErrInvalid)
 )
 
 type TrustSource struct {
@@ -42,10 +42,10 @@ type TrustSource struct {
 
 func (s TrustSource) Validate() error {
 	if !validIssuer(s.Issuer) {
-		return fmt.Errorf("%w: identity issuer must be a canonical HTTPS realm URL", ErrConfig)
+		return fmt.Errorf("identity issuer must be a canonical HTTPS realm URL: %w", ErrConfig)
 	}
 	if s.CAFile == "" || s.CAFile == "system" {
-		return fmt.Errorf("%w: identity CA file is required", ErrConfig)
+		return fmt.Errorf("identity CA file is required: %w", ErrConfig)
 	}
 	return nil
 }
@@ -56,7 +56,7 @@ func OpenTrust(src TrustSource) (*Trust, error) {
 	}
 	roots, err := tlsroots.LoadFile(src.CAFile)
 	if err != nil {
-		return nil, fmt.Errorf("%w: load identity CA file", ErrConfig)
+		return nil, fmt.Errorf("load identity CA file: %w", ErrConfig)
 	}
 	return NewTrust(Config{
 		Issuer:          src.Issuer,
@@ -101,22 +101,22 @@ type keySnapshot struct {
 
 func NewTrust(cfg Config) (*Trust, error) {
 	if !validIssuer(cfg.Issuer) {
-		return nil, fmt.Errorf("%w: identity issuer must be a canonical HTTPS realm URL", ErrConfig)
+		return nil, fmt.Errorf("identity issuer must be a canonical HTTPS realm URL: %w", ErrConfig)
 	}
 	if cfg.Roots == nil || cfg.Roots.Equal(x509.NewCertPool()) {
-		return nil, fmt.Errorf("%w: identity trust requires non-empty certificate roots", ErrConfig)
+		return nil, fmt.Errorf("identity trust requires non-empty certificate roots: %w", ErrConfig)
 	}
 	if cfg.RefreshInterval <= 0 {
-		return nil, fmt.Errorf("%w: identity refresh interval must be positive", ErrConfig)
+		return nil, fmt.Errorf("identity refresh interval must be positive: %w", ErrConfig)
 	}
 	if cfg.MaxAge < cfg.RefreshInterval {
-		return nil, fmt.Errorf("%w: identity max age must be at least the refresh interval", ErrConfig)
+		return nil, fmt.Errorf("identity max age must be at least the refresh interval: %w", ErrConfig)
 	}
 	if cfg.Timeout <= 0 {
-		return nil, fmt.Errorf("%w: identity timeout must be positive", ErrConfig)
+		return nil, fmt.Errorf("identity timeout must be positive: %w", ErrConfig)
 	}
 	if cfg.MaxBytes <= 0 {
-		return nil, fmt.Errorf("%w: identity max bytes must be positive", ErrConfig)
+		return nil, fmt.Errorf("identity max bytes must be positive: %w", ErrConfig)
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now

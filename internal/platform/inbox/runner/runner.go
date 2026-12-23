@@ -138,7 +138,12 @@ func (s Subscriber) Run(ctx context.Context, cfg Config) (err error) {
 		}
 	}()
 
-	consumer, err := client.Bind(startup, s.Stream, cfg.Durable, s.Subject, inbox.HandlerBudget)
+	consumer, err := client.Bind(startup, jetstream.ConsumerSpec{
+		Stream:        s.Stream,
+		Durable:       cfg.Durable,
+		Subject:       s.Subject,
+		HandlerBudget: inbox.HandlerBudget,
+	})
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()

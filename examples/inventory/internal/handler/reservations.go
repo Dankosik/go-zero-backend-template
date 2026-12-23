@@ -11,6 +11,7 @@ import (
 	"example.com/backend/examples/inventory/internal/stock"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -67,7 +68,7 @@ func reserveHandler(store stock.Store, limit int64, authenticate Authenticate) h
 		if !web.Decode(w, r, limit, &body) {
 			return
 		}
-		orderID, ok := parseCanonicalUUID(body.OrderID)
+		orderID, ok := strict.ParseUUID(body.OrderID)
 		if !ok || body.SKU == "" || body.Quantity == nil || *body.Quantity <= 0 {
 			web.Problem(w, http.StatusBadRequest)
 			return
@@ -111,8 +112,8 @@ func decisionHandler(
 		if !bind(w, r, limit, &in) {
 			return
 		}
-		reservationID, okID := parseCanonicalUUID(in.ID)
-		orderID, okOrder := parseCanonicalUUID(in.OrderID)
+		reservationID, okID := strict.ParseUUID(in.ID)
+		orderID, okOrder := strict.ParseUUID(in.OrderID)
 		reason := stock.Reason(in.Reason)
 		if !okID || !okOrder || !stock.ValidReason(outcome, reason) || in.EvidenceRef == "" {
 			web.Problem(w, http.StatusBadRequest)
@@ -157,7 +158,7 @@ func getHandler(
 		if !bind(w, r, 0, &in) {
 			return
 		}
-		id, ok := parseCanonicalUUID(in.ID)
+		id, ok := strict.ParseUUID(in.ID)
 		if !ok || r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 {
 			web.Problem(w, http.StatusBadRequest)
 			return
@@ -196,11 +197,6 @@ func parseOperationKey(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool)
 		return uuid.Nil, false
 	}
 	return key, true
-}
-
-func parseCanonicalUUID(raw string) (uuid.UUID, bool) {
-	id, err := uuid.Parse(raw)
-	return id, err == nil && id != uuid.Nil && id.String() == raw
 }
 
 func writeError(w http.ResponseWriter, r *http.Request, err error) {

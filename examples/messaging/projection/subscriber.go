@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	js "github.com/nats-io/nats.go/jetstream"
 	"github.com/zeromicro/go-zero/core/logx"
+	"golang.org/x/sync/errgroup"
 
 	"example.com/backend/internal/platform/inbox/consume"
 )
@@ -18,15 +19,18 @@ func (s *Store) Run(ctx context.Context, consumer js.Consumer, logical, generati
 	if err != nil {
 		return err
 	}
-	ctx, stop := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go func() {
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	var group errgroup.Group
+	group.Go(func() error {
 		defer stop()
-		done <- s.repairLoop(ctx, logical)
-	}()
-	err = subscriber.Run(ctx, consumer, logical, generation, s.Apply)
-	stop()
-	return errors.Join(err, <-done)
+		return s.repairLoop(runCtx, logical)
+	})
+	group.Go(func() error {
+		defer stop()
+		return subscriber.Run(runCtx, consumer, logical, generation, s.Apply)
+	})
+	return group.Wait()
 }
 
 func (s *Store) repairLoop(ctx context.Context, logical string) error {

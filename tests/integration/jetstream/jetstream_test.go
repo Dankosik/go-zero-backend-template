@@ -60,11 +60,11 @@ func TestDeliveryAndReconnect(t *testing.T) {
 			t.Fatal("publish", ack, err)
 		}
 	}
-	consumer, err := sub.Bind(ctx, stream, durable, subject, time.Second)
+	consumer, err := sub.Bind(ctx, jetstream.ConsumerSpec{Stream: stream, Durable: durable, Subject: subject, HandlerBudget: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
-	subscriber, err := second.Bind(ctx, stream, "SECOND_ORDER_DRAFTED", subject, time.Second)
+	subscriber, err := second.Bind(ctx, jetstream.ConsumerSpec{Stream: stream, Durable: "SECOND_ORDER_DRAFTED", Subject: subject, HandlerBudget: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +250,7 @@ func TestConsumerDrift(t *testing.T) {
 	s := broker.Start(t)
 	ctx := t.Context()
 	sub := open(t, s, broker.Subscriber)
-	consumer, err := sub.Bind(ctx, stream, durable, subject, time.Second)
+	consumer, err := sub.Bind(ctx, jetstream.ConsumerSpec{Stream: stream, Durable: durable, Subject: subject, HandlerBudget: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +271,7 @@ func TestConsumerDrift(t *testing.T) {
 		if _, err := admin.JS.UpdateConsumer(ctx, stream, drift); err != nil {
 			t.Fatal("unable to inject drift", err)
 		}
-		if _, err := sub.Bind(ctx, stream, durable, subject, time.Second); !errors.Is(err, jetstream.ErrConsumer) {
+		if _, err := sub.Bind(ctx, jetstream.ConsumerSpec{Stream: stream, Durable: durable, Subject: subject, HandlerBudget: time.Second}); !errors.Is(err, jetstream.ErrConsumer) {
 			t.Fatal("accepted incompatible consumer", err)
 		}
 	}

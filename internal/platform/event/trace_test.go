@@ -27,13 +27,13 @@ func TestAttemptCorrelation(t *testing.T) {
 	parent := correlation.Traceparent(http)
 	deadline := time.Now().Add(time.Minute)
 	ctx, cancel := context.WithDeadline(t.Context(), deadline)
-	send, first := StartAttempt(ctx, "publish", parent, false)
+	send, first := StartAttempt(ctx, Attempt{Name: "publish", Parent: parent})
 	first.End()
 	message := Message{Header: map[string][]string{"TraceParent": {correlation.Traceparent(send)}}}
-	_, delivery := message.StartAttempt(t.Context(), "receive", false)
+	_, delivery := message.StartAttempt(t.Context(), "receive")
 	delivery.End()
 	message.Header["TraceParent"] = []string{parent}
-	_, retry := message.StartAttempt(send, "retry", true)
+	_, retry := message.StartRetryAttempt(send, "retry")
 	retry.End()
 	for _, message := range []Message{
 		{},
@@ -41,7 +41,7 @@ func TestAttemptCorrelation(t *testing.T) {
 		{Header: map[string][]string{"traceparent": {parent, parent}}},
 		{Header: map[string][]string{"traceparent": {parent}, "TraceParent": {parent}}},
 	} {
-		_, invalid := message.StartAttempt(send, "invalid", false)
+		_, invalid := message.StartAttempt(send, "invalid")
 		invalid.End()
 	}
 	cancel()

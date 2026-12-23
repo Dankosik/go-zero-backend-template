@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strings"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -14,6 +13,7 @@ import (
 	"example.com/backend/internal/platform/endpoint"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/runtime"
 )
 
 type Grant uint8
@@ -127,40 +127,40 @@ func (s *Server) AllowedPeers() []string {
 func (s *Server) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
 		if s == nil || len(s.peers) == 0 {
-			peer.ObserveAccess(ctx, "service", "peer_denied")
+			peer.ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
 			return nil, status.Error(codes.PermissionDenied, "forbidden")
 		}
 		peerDNS, ok := peer.Identity(ctx)
 		if !ok {
-			peer.ObserveAccess(ctx, "service", "peer_denied")
+			peer.ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
 			return nil, status.Error(codes.PermissionDenied, "forbidden")
 		}
 		policy, ok := s.peers[peerDNS]
 		if !ok {
-			peer.ObserveAccess(ctx, "service", "peer_denied")
+			peer.ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
 			return nil, status.Error(codes.PermissionDenied, "forbidden")
 		}
 		grant := policy.methods[info.FullMethod]
 		if grant != ServiceOnly && grant != RequiresUser {
-			peer.ObserveAccess(ctx, "service", "peer_denied")
+			peer.ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
 			return nil, status.Error(codes.PermissionDenied, "forbidden")
 		}
 		md, _ := metadata.FromIncomingContext(ctx)
 		if !peer.AllowedMetadata(md, grant == RequiresUser) {
-			peer.ObserveAccess(ctx, "service", "delegation_denied")
+			peer.ObserveAccess(ctx, local.CallerService, local.AccessDelegationDenied)
 			return nil, status.Error(codes.Unauthenticated, "unauthorized")
 		}
 		if grant == ServiceOnly {
-			peer.ObserveAccess(ctx, "service", "allowed")
+			peer.ObserveAccess(ctx, local.CallerService, local.AccessAllowed)
 			return handle(ctx, req)
 		}
 		raw, present, valid := bearerMetadata(md)
 		if !present {
-			peer.ObserveAccess(ctx, "service", "caller_kind_denied")
+			peer.ObserveAccess(ctx, local.CallerService, local.AccessCallerKindDenied)
 			return nil, status.Error(codes.PermissionDenied, "forbidden")
 		}
 		if !valid || s.trust == nil || policy.clientID == "" {
-			peer.ObserveAccess(ctx, "service", "delegation_denied")
+			peer.ObserveAccess(ctx, local.CallerService, local.AccessDelegationDenied)
 			return nil, status.Error(codes.Unauthenticated, "unauthorized")
 		}
 		access, err := s.trust.DelegatedAccess(ctx, raw, identity.DelegatedProfile{
@@ -172,21 +172,21 @@ func (s *Server) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 			case ctx.Err() != nil && errors.Is(err, context.Canceled):
 				return nil, status.Error(codes.Canceled, "canceled")
 			case errors.Is(err, context.DeadlineExceeded):
-				peer.ObserveAccess(ctx, "delegated", "source_timeout")
+				peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceTimeout)
 				MarkUncommitted(ctx)
 				return nil, status.Error(codes.DeadlineExceeded, "deadline exceeded")
 			case errors.Is(err, identity.ErrUnavailable):
-				peer.ObserveAccess(ctx, "delegated", "source_unavailable")
+				peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceUnavailable)
 				MarkUncommitted(ctx)
 				return nil, status.Error(codes.Unavailable, "unavailable")
 			default:
-				peer.ObserveAccess(ctx, "service", "delegation_denied")
+				peer.ObserveAccess(ctx, local.CallerService, local.AccessDelegationDenied)
 				return nil, status.Error(codes.Unauthenticated, "unauthorized")
 			}
 		}
 		delegatorPeer, ok := s.clientToPeer[access.ClientID]
 		if !ok || delegatorPeer != peerDNS {
-			peer.ObserveAccess(ctx, "service", "delegation_denied")
+			peer.ObserveAccess(ctx, local.CallerService, local.AccessDelegationDenied)
 			return nil, status.Error(codes.Unauthenticated, "unauthorized")
 		}
 		verified := VerifiedCaller{
@@ -195,23 +195,12 @@ func (s *Server) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 			ClientID:  access.ClientID,
 			Access:    access,
 		}
-		peer.ObserveAccess(ctx, "delegated", "allowed")
+		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessAllowed)
 		return handle(context.WithValue(ctx, callerKey{}, verified), req)
 	}
 }
 
 func bearerMetadata(md metadata.MD) (raw string, present bool, valid bool) {
-	values := md.Get("authorization")
-	if len(values) == 0 {
-		return "", false, false
-	}
-	if len(values) != 1 || strings.Contains(values[0], ",") {
-		return "", true, false
-	}
-	scheme, token, _ := strings.Cut(values[0], " ")
-	token = strings.TrimLeft(token, " ")
-	if !strings.EqualFold(scheme, "Bearer") || token == "" || strings.ContainsAny(token, " \t") {
-		return "", true, false
-	}
-	return token, true, true
+	token, bearerStatus := identity.ParseBearer(md.Get("authorization"))
+	return token, bearerStatus != identity.BearerMissing, bearerStatus == identity.BearerValid
 }

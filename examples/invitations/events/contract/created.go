@@ -4,11 +4,11 @@ import (
 	"errors"
 	"time"
 
-	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 
 	v1 "example.com/backend/examples/invitations/events/internal/gen/events/invitations/v1"
 	"example.com/backend/internal/platform/event"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 const Stream = "INVITATIONS"
@@ -25,12 +25,12 @@ type InvitationCreated struct {
 	OccurredAt   time.Time
 }
 
-type boundPublication interface {
+type BoundPublication interface {
 	BoundMessage(event.Binding) (event.Message, event.Identity, error)
 }
 
 func EncodeCreated(id, invitation string, at time.Time) (event.Message, error) {
-	if !canonicalUUID(invitation) {
+	if !strict.ValidUUID(invitation) {
 		return event.Message{}, event.ErrInvalid
 	}
 	data, err := proto.Marshal(&v1.InvitationCreated{InvitationId: invitation})
@@ -52,7 +52,7 @@ func DecodeCreated(msg event.Message) (event.Identity, InvitationCreated, error)
 	return id, fact, nil
 }
 
-func DecodePublication(pub boundPublication) (event.Identity, InvitationCreated, error) {
+func DecodePublication(pub BoundPublication) (event.Identity, InvitationCreated, error) {
 	if pub == nil {
 		return event.Identity{}, InvitationCreated{}, event.ErrInvalid
 	}
@@ -69,7 +69,7 @@ func DecodePublication(pub boundPublication) (event.Identity, InvitationCreated,
 
 func decodePayload(id event.Identity, raw []byte) (InvitationCreated, error) {
 	var data v1.InvitationCreated
-	if id.Revision != 1 || !canonicalUUID(id.Entity) ||
+	if id.Revision != 1 || !strict.ValidUUID(id.Entity) ||
 		proto.Unmarshal(raw, &data) != nil || data.GetInvitationId() != id.Entity {
 		return InvitationCreated{}, event.ErrInvalid
 	}
@@ -78,9 +78,4 @@ func decodePayload(id event.Identity, raw []byte) (InvitationCreated, error) {
 		return InvitationCreated{}, event.ErrInvalid
 	}
 	return InvitationCreated{InvitationID: data.GetInvitationId(), OccurredAt: occurredAt}, nil
-}
-
-func canonicalUUID(raw string) bool {
-	parsed, err := uuid.Parse(raw)
-	return err == nil && parsed != uuid.Nil && parsed.String() == raw
 }

@@ -52,7 +52,7 @@ func (o Options) Plan() (Profile, error) {
 		(o.River != nil || !slices.Equal(o.Roles, []string{"app"})) {
 		return Profile{}, ErrBundle
 	}
-	p := Profile{Roles: o.Roles}
+	p := Profile{Roles: slices.Clone(o.Roles)}
 	if o.River != nil {
 		var err error
 		if p.River, err = o.River.Plan(); err != nil || p.River == nil {
@@ -112,19 +112,27 @@ func (o Options) admit(profile Profile, files []Source) (string, []string, error
 	var check, extensionCheck string
 	if o.VerifyFile != "" {
 		data, err := regularFile(o.VerifyFile)
-		if err != nil || strings.TrimSpace(string(data)) == "" {
+		if err != nil {
+			return "", nil, ErrBundle
+		}
+		sqlText := string(data)
+		if strings.TrimSpace(sqlText) == "" {
 			return "", nil, ErrBundle
 		}
 		check = digest(data)
-		queries = append(queries, string(data))
+		queries = append(queries, sqlText)
 	}
 	if o.Extension != "" {
 		data, err := regularFile(filepath.Join(o.Extension, "verify.sql"))
-		if check == "" || err != nil || strings.TrimSpace(string(data)) == "" {
+		if check == "" || err != nil {
+			return "", nil, ErrBundle
+		}
+		sqlText := string(data)
+		if strings.TrimSpace(sqlText) == "" {
 			return "", nil, ErrBundle
 		}
 		extensionCheck = digest(data)
-		queries = append(queries, string(data))
+		queries = append(queries, sqlText)
 	}
 	record := filepath.Join(filepath.Dir(o.Dir), "manifest.json")
 	r := o.Release

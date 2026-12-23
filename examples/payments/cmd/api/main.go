@@ -1,25 +1,29 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"time"
 
 	"example.com/backend/examples/payments/internal/app"
+	"example.com/backend/internal/platform/runtime"
 )
 
 func main() {
-	cfg, err := app.LoadConfig(os.Args[1:])
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	cfg, err := app.LoadConfig(args)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		fmt.Fprintln(os.Stderr, app.Failure(err))
+		return 1
 	}
-	startup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	err = app.Run(startup, cfg)
-	cancel()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	startup, cancel := local.Startup(10 * time.Second)
+	defer cancel()
+	if err := app.Run(startup, cfg); err != nil {
+		fmt.Fprintln(os.Stderr, app.Failure(err))
+		return 1
 	}
+	return 0
 }

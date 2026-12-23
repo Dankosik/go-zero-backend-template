@@ -46,7 +46,14 @@ func (PublishEventV1) Kind() string { return Kind }
 
 func New(destination string, msg event.Message) (PublishEventV1, error) {
 	id, err := event.Parse(msg)
-	if err != nil || !validDestination(destination) || !producerHeaders(msg.Header, id.ID) {
+	if err != nil {
+		return PublishEventV1{}, ErrInvalid
+	}
+	return newWithIdentity(destination, msg, id)
+}
+
+func newWithIdentity(destination string, msg event.Message, id event.Identity) (PublishEventV1, error) {
+	if !validDestination(destination) || !producerHeaders(msg.Header, id.ID) {
 		return PublishEventV1{}, ErrInvalid
 	}
 	headers := make(map[string][]string, len(msg.Header))
@@ -130,7 +137,15 @@ func (pub PublishEventV1) message(parse func(event.Message) (event.Identity, err
 }
 
 func Record(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], destination string, msg event.Message) (Recording, error) {
-	pub, err := New(destination, msg)
+	id, err := event.Parse(msg)
+	if err != nil {
+		return Recording{}, ErrInvalid
+	}
+	return recordWithIdentity(ctx, tx, client, destination, msg, id)
+}
+
+func recordWithIdentity(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], destination string, msg event.Message, id event.Identity) (Recording, error) {
+	pub, err := newWithIdentity(destination, msg, id)
 	if err != nil {
 		return Recording{}, err
 	}
@@ -142,13 +157,6 @@ func Record(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], destin
 		return Recording{}, err
 	}
 	return Recording{EventID: pub.EventID, JobID: jobID, Binding: pub.Binding()}, nil
-}
-
-func Enqueue(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], pub PublishEventV1) (int64, error) {
-	if _, _, err := pub.message(event.Parse, false); err != nil {
-		return 0, err
-	}
-	return insert(ctx, tx, client, pub)
 }
 
 func insert(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], pub PublishEventV1) (int64, error) {

@@ -11,6 +11,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -32,7 +33,7 @@ func Caller(ctx context.Context) (Access, bool) {
 
 func Bearer(trust *Trust, profile Profile, scope string) (web.Auth, error) {
 	if trust == nil || trust.Issuer() == "" || !ValidScope(scope) {
-		return web.Auth{}, fmt.Errorf("%w: bearer requires a trust source and one scope", ErrConfig)
+		return web.Auth{}, fmt.Errorf("bearer requires a trust source and one scope: %w", ErrConfig)
 	}
 	if err := profile.Validate(); err != nil {
 		return web.Auth{}, err
@@ -45,61 +46,89 @@ func Bearer(trust *Trust, profile Profile, scope string) (web.Auth, error) {
 					next(w, r)
 					return
 				}
-				caller, raw, outcome, status := authenticateBearer(r, trust, profile, scope)
-				if status == 0 {
+				auth, ok := authenticateBearer(r, trust, profile, scope)
+				if !ok {
 					return
 				}
 				ctx := r.Context()
-				logx.WithContext(ctx).Infow("bearer authentication", logx.Field("outcome", outcome))
-				trace.SpanFromContext(ctx).AddEvent("bearer authentication", trace.WithAttributes(attribute.String("outcome", outcome)))
+				logx.WithContext(ctx).Infow("bearer authentication", logx.Field("outcome", auth.outcome))
+				trace.SpanFromContext(ctx).AddEvent("bearer authentication", trace.WithAttributes(attribute.String("outcome", auth.outcome)))
 				w.Header().Set("Cache-Control", "no-store")
-				switch status {
+				switch auth.status {
 				case http.StatusOK:
-					ctx = context.WithValue(ctx, callerKey{}, caller)
-					ctx = context.WithValue(ctx, subjectKey{}, subjectToken{raw: raw, access: caller})
+					ctx = context.WithValue(ctx, callerKey{}, auth.caller)
+					ctx = context.WithValue(ctx, subjectKey{}, subjectToken{raw: auth.raw, access: auth.caller})
 					next(w, r.WithContext(ctx))
 					return
 				case http.StatusUnauthorized:
 					w.Header().Set("WWW-Authenticate", "Bearer")
 				case http.StatusForbidden:
-					web.ObserveAccess(w, "user", "action_denied")
+					web.ObserveAccess(w, local.CallerUser, local.AccessActionDenied)
 				case http.StatusServiceUnavailable:
-					web.ObserveAccess(w, "unknown", "source_unavailable")
+					web.ObserveAccess(w, local.CallerUnknown, local.AccessSourceUnavailable)
 					web.CloseUnread(w, r)
 					web.DependencyUnavailable(w)
 					return
 				}
-				web.Problem(w, status)
+				web.Problem(w, auth.status)
 			}
 		},
 	}, nil
 }
 
-func authenticateBearer(r *http.Request, trust *Trust, profile Profile, scope string) (Access, string, string, int) {
-	headers := r.Header.Values("Authorization")
-	if len(headers) == 0 {
-		return Access{}, "", "missing", http.StatusUnauthorized
+type BearerStatus uint8
+
+const (
+	BearerMissing BearerStatus = iota
+	BearerAmbiguous
+	BearerInvalid
+	BearerValid
+)
+
+func ParseBearer(values []string) (string, BearerStatus) {
+	if len(values) == 0 {
+		return "", BearerMissing
 	}
-	if len(headers) != 1 || strings.Contains(headers[0], ",") || len(r.CookiesNamed(SessionCookie)) != 0 {
-		return Access{}, "", "ambiguous", http.StatusUnauthorized
+	if len(values) != 1 || strings.Contains(values[0], ",") {
+		return "", BearerAmbiguous
 	}
-	scheme, token, _ := strings.Cut(headers[0], " ")
+	scheme, token, _ := strings.Cut(values[0], " ")
 	token = strings.TrimLeft(token, " ")
 	if !strings.EqualFold(scheme, "Bearer") || token == "" || strings.ContainsAny(token, " \t") {
-		return Access{}, "", "invalid", http.StatusUnauthorized
+		return "", BearerInvalid
+	}
+	return token, BearerValid
+}
+
+type bearerAuth struct {
+	caller  Access
+	raw     string
+	outcome string
+	status  int
+}
+
+func authenticateBearer(r *http.Request, trust *Trust, profile Profile, scope string) (bearerAuth, bool) {
+	token, bearerStatus := ParseBearer(r.Header.Values("Authorization"))
+	switch {
+	case bearerStatus == BearerMissing:
+		return bearerAuth{outcome: "missing", status: http.StatusUnauthorized}, true
+	case bearerStatus == BearerAmbiguous || len(r.CookiesNamed(SessionCookie)) != 0:
+		return bearerAuth{outcome: "ambiguous", status: http.StatusUnauthorized}, true
+	case bearerStatus != BearerValid:
+		return bearerAuth{outcome: "invalid", status: http.StatusUnauthorized}, true
 	}
 	caller, err := trust.Access(r.Context(), token, profile)
 	switch {
 	case r.Context().Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)):
-		return Access{}, "", "", 0
+		return bearerAuth{}, false
 	case errors.Is(err, ErrUnavailable):
-		return Access{}, "", "jwks_unavailable", http.StatusServiceUnavailable
+		return bearerAuth{outcome: "jwks_unavailable", status: http.StatusServiceUnavailable}, true
 	case errors.Is(err, ErrExpired):
-		return Access{}, "", "expired", http.StatusUnauthorized
+		return bearerAuth{outcome: "expired", status: http.StatusUnauthorized}, true
 	case err != nil:
-		return Access{}, "", "invalid", http.StatusUnauthorized
+		return bearerAuth{outcome: "invalid", status: http.StatusUnauthorized}, true
 	case !caller.HasScope(scope):
-		return Access{}, "", "insufficient_scope", http.StatusForbidden
+		return bearerAuth{outcome: "insufficient_scope", status: http.StatusForbidden}, true
 	}
-	return caller, token, "accepted", http.StatusOK
+	return bearerAuth{caller: caller, raw: token, outcome: "accepted", status: http.StatusOK}, true
 }

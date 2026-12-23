@@ -104,7 +104,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		reject(w, r, "scope", http.StatusForbidden)
 		return
 	}
-	account, err := s.resolveAccount(ctx, id.Issuer, id.Subject, true)
+	account, err := s.resolveAccount(ctx, AccountQuery{Issuer: id.Issuer, Subject: id.Subject, Provision: true})
 	if err != nil {
 		if isCanceled(ctx, err) {
 			return

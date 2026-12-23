@@ -14,7 +14,7 @@ import (
 )
 
 func TestBookingRPCValidation(t *testing.T) {
-	if _, err := bookingrpc.NewHandler(nil); err == nil {
+	if _, err := bookingrpc.NewHandler(nil, nil); err == nil {
 		t.Fatal("accepted nil database pool")
 	}
 	pool, err := pgxpool.New(t.Context(), "postgres://127.0.0.1:1/test?sslmode=disable")
@@ -26,8 +26,8 @@ func TestBookingRPCValidation(t *testing.T) {
 		{AccessSQL: "SELECT true"},
 		{Enqueue: func(context.Context, pgx.Tx, string) error { return nil }},
 	} {
-		if _, err := bookingrpc.NewHandlerWithDelivery(pool, delivery); err == nil {
-			t.Fatal("accepted incomplete delivery in NewHandlerWithDelivery")
+		if _, err := bookingrpc.NewHandler(pool, delivery); err == nil {
+			t.Fatal("accepted incomplete delivery in NewHandler")
 		}
 	}
 	var nilHandler *bookingrpc.Handler

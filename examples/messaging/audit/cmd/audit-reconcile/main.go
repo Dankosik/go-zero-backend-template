@@ -1,89 +1,15 @@
 package main
 
 import (
-	"context"
-	"encoding/json"
-	"errors"
-	"flag"
-	"fmt"
-	"os"
-	"os/signal"
-	"syscall"
-	"time"
-
-	"github.com/zeromicro/go-zero/core/logx"
-
 	"example.com/backend/examples/messaging/internal/drafted"
 	"example.com/backend/internal/platform/inbox/reconcile"
-	"example.com/backend/internal/platform/jetstream"
-	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/recovery"
 )
 
-type config struct {
-	Postgres        postgres.Config  `yaml:"Postgres"`
-	JetStream       jetstream.Config `yaml:"JetStream"`
-	LogicalConsumer string           `yaml:"LogicalConsumer"`
-	Durable         string           `yaml:"Durable"`
-	Generation      string           `yaml:"Generation"`
-}
-
 func main() {
-	logx.SetWriter(logx.NewWriter(os.Stderr))
-	file := flag.String("f", "examples/messaging/audit/etc/audit-reconcile.yaml", "recovery configuration")
-	init := flag.Bool("init", false, "register the subscription before scanning")
-	start := flag.Uint64("start", 0, "inclusive sequence for registration")
-	window := flag.Duration("window", 10*time.Second, "ordinary processing grace")
-	flag.Parse()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	report, err := run(ctx, *file, *init, *start, *window)
-	stop()
-	if err != nil {
-		switch {
-		case errors.Is(err, reconcile.ErrGeneration):
-			fmt.Fprintln(os.Stderr, "source history changed, fence recovery and verify the generation")
-		case errors.Is(err, reconcile.ErrSubscription):
-			fmt.Fprintln(os.Stderr, "verify subscription, registration and processing grace")
-		default:
-			fmt.Fprintln(os.Stderr, "reconciliation incomplete, check dependencies and inspect coverage before retry")
-		}
-		os.Exit(1)
-	}
-	if err := json.NewEncoder(os.Stdout).Encode(report); err != nil {
-		os.Exit(1)
-	}
-}
-
-func run(parent context.Context, file string, register bool, start uint64, window time.Duration) (report reconcile.Report, err error) {
-	var cfg config
-	if register != (start > 0) || window < 0 || recovery.Load(file, &cfg) != nil ||
-		cfg.LogicalConsumer == "" || cfg.Durable == "" || cfg.Generation == "" {
-		return report, reconcile.ErrSubscription
-	}
-	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
-	defer cancel()
-	pool, err := postgres.NewWorkerPool(ctx, "audit", cfg.Postgres)
-	if err != nil {
-		return report, err
-	}
-	defer pool.Close()
-	client, err := jetstream.Open(ctx, cfg.JetStream)
-	if err != nil {
-		return report, err
-	}
-	defer func() {
-		drain, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer done()
-		err = errors.Join(err, client.Drain(drain))
-	}()
-	sub := reconcile.Subscription{
-		LogicalConsumer: cfg.LogicalConsumer, Stream: drafted.Destination,
-		Generation: cfg.Generation, Filter: drafted.Subject, Durable: cfg.Durable,
-	}
-	if register {
-		if err := sub.Register(ctx, pool, client.JS, start, window); err != nil {
-			return report, err
-		}
-	}
-	return sub.Scan(ctx, pool, client.JS, window)
+	reconcile.Main(reconcile.Command{
+		Owner:       "audit",
+		Stream:      drafted.Destination,
+		Filter:      drafted.Subject,
+		DefaultFile: "examples/messaging/audit/etc/audit-reconcile.yaml",
+	})
 }

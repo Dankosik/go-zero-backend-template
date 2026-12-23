@@ -61,8 +61,8 @@ reservations. When HTTP entry and reservation ownership live in separate
 services, see [Booking RPC](rpc/README.md).
 
 For confirmation emails, pass the same [delivery settings](internal/svc/servicecontext.go)
-to `NewProtectedAPIWithDelivery`, `NewAPIWithDelivery` and
-`bookingrpc.NewServerWithDelivery` when both serve the same database.
+in `ProtectedAPIConfig.Delivery`, `APIConfig.Delivery` and
+`bookingrpc.ServerConfig.Delivery` when both serve the same database.
 [Reserve](internal/svc/reserve.go) queues mail only for a new booking, in its
 transaction. A retry through either transport recovers the original reservation.
 See the [mail extension](jobs/README.md) and the

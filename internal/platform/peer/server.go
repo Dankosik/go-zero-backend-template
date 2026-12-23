@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"net"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -27,18 +28,24 @@ import (
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	grpcpeer "google.golang.org/grpc/peer"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/tap"
 
+	"example.com/backend/internal/platform/peer/internal/rpcmeta"
 	"example.com/backend/internal/platform/peer/rpctls"
 	"example.com/backend/internal/platform/runtime"
 )
 
 const (
-	maxHeaderBytes    = 8 << 10
-	maxConnectionIdle = 5 * time.Minute
-	minForceStopWait  = 500 * time.Millisecond
+	maxHeaderBytes       = 8 << 10
+	maxConnectionIdle    = 5 * time.Minute
+	minForceStopWait     = 500 * time.Millisecond
+	maxConcurrentRPCs    = 1024
+	healthStreamHeadroom = 1
 )
+
+var methodSegmentPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
 var (
 	ErrListen = errors.New("listen_failed")
@@ -136,7 +143,7 @@ func newServer(c local.Server, conf service.ServiceConf, allowedPeers []string, 
 	draining := make(chan struct{})
 	peers := slices.Clone(allowedPeers)
 
-	opts := make([]grpc.ServerOption, 0, len(grpcOpts)+6)
+	opts := make([]grpc.ServerOption, 0, len(grpcOpts)+7)
 	opts = append(opts, grpcOpts...)
 	opts = append(opts,
 		grpc.InTapHandle(func(ctx context.Context, _ *tap.Info) (context.Context, error) {
@@ -144,14 +151,14 @@ func newServer(c local.Server, conf service.ServiceConf, allowedPeers []string, 
 				return ctx, nil
 			}
 			bounded, cancel := context.WithTimeout(ctx, timeout)
-			context.AfterFunc(ctx, cancel)
-			return bounded, nil
+			return context.WithValue(bounded, tapCancelKey{}, cancel), nil
 		}),
+		grpc.StatsHandler(tapCancelStats{}),
 		grpc.ConnectionTimeout(min(timeout, 2*time.Second)),
 		grpc.MaxHeaderListSize(maxHeaderBytes),
 		grpc.MaxRecvMsgSize(int(c.MaxBytes)),
 		grpc.MaxSendMsgSize(int(c.MaxBytes)),
-		grpc.MaxConcurrentStreams(uint32(min(max(c.MaxConcurrent, 1), 1024)+1)),
+		grpc.MaxConcurrentStreams(uint32(min(max(c.MaxConcurrent, 1), maxConcurrentRPCs)+healthStreamHeadroom)),
 	)
 
 	unary := make([]grpc.UnaryServerInterceptor, 0, 1+len(parsed.unary))
@@ -369,6 +376,28 @@ func (s *Server) forceStopBudget(drainAt time.Time) time.Duration {
 	return max(minForceStopWait, total-time.Since(drainAt))
 }
 
+type tapCancelKey struct{}
+
+type tapCancelStats struct{}
+
+func (tapCancelStats) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	return ctx
+}
+
+func (tapCancelStats) HandleRPC(ctx context.Context, st stats.RPCStats) {
+	if _, ok := st.(*stats.End); ok {
+		if cancel, ok := ctx.Value(tapCancelKey{}).(context.CancelFunc); ok {
+			cancel()
+		}
+	}
+}
+
+func (tapCancelStats) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+
+func (tapCancelStats) HandleConn(context.Context, stats.ConnStats) {}
+
 func disableStream(any, grpc.ServerStream, *grpc.StreamServerInfo, grpc.StreamHandler) error {
 	return status.Error(codes.Unimplemented, "streaming is disabled")
 }
@@ -414,33 +443,20 @@ func isClosed(ch <-chan struct{}) bool {
 }
 
 func ValidFullMethod(method string) bool {
-	if !strings.HasPrefix(method, "/") {
+	rest, ok := strings.CutPrefix(method, "/")
+	if !ok {
 		return false
 	}
-	svc, op, ok := strings.Cut(method[1:], "/")
+	svc, op, ok := strings.Cut(rest, "/")
 	if !ok || svc == "" || op == "" || strings.Contains(op, "/") {
 		return false
 	}
 	for seg := range strings.SplitSeq(svc, ".") {
-		if !validMethodSegment(seg) {
+		if !methodSegmentPattern.MatchString(seg) {
 			return false
 		}
 	}
-	return validMethodSegment(op)
-}
-
-func validMethodSegment(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := range len(s) {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
-			continue
-		}
-		return false
-	}
-	return true
+	return methodSegmentPattern.MatchString(op)
 }
 
 type accessKey struct{}
@@ -461,7 +477,7 @@ type operationReport struct {
 	outcome string
 }
 
-func (o *operationReport) update(ref, outcome string) {
+func (o *operationReport) update(ref string, outcome local.OperationOutcome) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if ref != "" {
@@ -473,7 +489,7 @@ func (o *operationReport) update(ref, outcome string) {
 	}
 	if outcome != "" {
 		if local.ValidOperationOutcome(outcome) {
-			o.outcome = outcome
+			o.outcome = string(outcome)
 		} else {
 			o.outcome = ""
 		}
@@ -491,18 +507,18 @@ func Identity(ctx context.Context) (string, bool) {
 	return id, ok && id != ""
 }
 
-func ObserveAccess(ctx context.Context, callerKind, reason string) {
+func ObserveAccess(ctx context.Context, callerKind local.CallerKind, reason local.AccessReason) {
 	if report, ok := ctx.Value(accessKey{}).(*atomic.Pointer[accessReport]); ok {
 		kind, normalized, valid := local.NormalizeAccess(callerKind, reason)
 		if !valid {
 			report.Store(&accessReport{})
 			return
 		}
-		report.Store(&accessReport{kind: kind, reason: normalized})
+		report.Store(&accessReport{kind: string(kind), reason: string(normalized)})
 	}
 }
 
-func ObserveOperation(ctx context.Context, ref, outcome string) {
+func ObserveOperation(ctx context.Context, ref string, outcome local.OperationOutcome) {
 	if report, ok := ctx.Value(operationKey{}).(*operationReport); ok {
 		report.update(ref, outcome)
 	}
@@ -544,19 +560,19 @@ func ServiceOnlyInterceptor(allowedPeers, allowedMethods []string) (grpc.UnarySe
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
 		peerDNS, ok := Identity(ctx)
 		if !ok || !slices.Contains(peers, peerDNS) {
-			ObserveAccess(ctx, "service", "peer_denied")
+			ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
 			return nil, status.Error(codes.PermissionDenied, "forbidden")
 		}
 		if _, ok := methods[info.FullMethod]; !ok {
-			ObserveAccess(ctx, "service", "peer_denied")
+			ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
 			return nil, status.Error(codes.PermissionDenied, "forbidden")
 		}
 		md, _ := metadata.FromIncomingContext(ctx)
 		if !AllowedMetadata(md, false) {
-			ObserveAccess(ctx, "service", "delegation_denied")
+			ObserveAccess(ctx, local.CallerService, local.AccessDelegationDenied)
 			return nil, status.Error(codes.Unauthenticated, "unauthorized")
 		}
-		ObserveAccess(ctx, "service", "allowed")
+		ObserveAccess(ctx, local.CallerService, local.AccessAllowed)
 		return handle(ctx, req)
 	}, nil
 }
@@ -565,8 +581,8 @@ func unaryServer(limit int, timeout time.Duration, draining, procDone <-chan str
 	slots := syncx.NewLimit(limit)
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (reply any, err error) {
 		start := time.Now()
-		svcName, methodName := splitFullMethod(info.FullMethod)
-		spanCtx, span := otel.Tracer(scopeName).Start(extractTraceContext(ctx), info.FullMethod,
+		svcName, methodName := rpcmeta.SplitFullMethod(info.FullMethod)
+		spanCtx, span := otel.Tracer(rpcmeta.ScopeName).Start(extractTraceContext(ctx), info.FullMethod,
 			trace.WithSpanKind(trace.SpanKindServer),
 			trace.WithAttributes(
 				attribute.String("rpc.system", "grpc"),
@@ -618,7 +634,7 @@ func unaryServer(limit int, timeout time.Duration, draining, procDone <-chan str
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}
 		if err != nil {
-			return nil, publicStatus(err)
+			return nil, rpcmeta.PublicStatus(err)
 		}
 		return reply, nil
 	}
@@ -659,29 +675,18 @@ func authenticatePeer(ctx context.Context, allowedPeers []string) (context.Conte
 	}
 	p, ok := grpcpeer.FromContext(ctx)
 	if !ok {
-		ObserveAccess(ctx, "service", "peer_denied")
-		return ctx, publicStatus(status.Error(codes.PermissionDenied, "forbidden"))
+		ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
+		return ctx, rpcmeta.PublicStatus(status.Error(codes.PermissionDenied, "forbidden"))
 	}
 	tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
 	if !ok {
-		ObserveAccess(ctx, "service", "peer_denied")
-		return ctx, publicStatus(status.Error(codes.PermissionDenied, "forbidden"))
+		ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
+		return ctx, rpcmeta.PublicStatus(status.Error(codes.PermissionDenied, "forbidden"))
 	}
 	id, ok := rpctls.MatchPeer(tlsInfo.State, allowedPeers)
 	if !ok {
-		ObserveAccess(ctx, "service", "peer_denied")
-		return ctx, publicStatus(status.Error(codes.PermissionDenied, "forbidden"))
+		ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
+		return ctx, rpcmeta.PublicStatus(status.Error(codes.PermissionDenied, "forbidden"))
 	}
 	return context.WithValue(ctx, identityKey{}, id), nil
-}
-
-func publicStatus(err error) error {
-	if err == nil {
-		return nil
-	}
-	code := status.Code(err)
-	if code == codes.Unknown {
-		code = status.FromContextError(err).Code()
-	}
-	return status.Error(code, code.String())
 }

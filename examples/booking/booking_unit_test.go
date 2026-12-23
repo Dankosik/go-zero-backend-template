@@ -178,23 +178,31 @@ func TestNewProtectedAPIFailsClosedOnInvalidInputs(t *testing.T) {
 	}
 	profile := identity.Profile{ClientID: "booking-web", Audience: "booking-api"}
 
-	if _, err := booking.NewProtectedAPI(t.Context(), srvCfg, web.TLS{}, profile, "booking.read", trust, nil); err == nil {
+	if _, err := booking.NewProtectedAPI(t.Context(), booking.ProtectedAPIConfig{
+		Server: srvCfg, Profile: profile, Scope: "booking.read", Trust: trust,
+	}); err == nil {
 		t.Fatal("accepted nil pool")
 	}
 	for _, delivery := range []*booking.Delivery{
 		{AccessSQL: "SELECT true"},
 		{Enqueue: func(context.Context, pgx.Tx, string) error { return nil }},
 	} {
-		if _, err := booking.NewProtectedAPIWithDelivery(t.Context(), srvCfg, web.TLS{}, profile, "booking.read", trust, pool, delivery); err == nil {
+		if _, err := booking.NewProtectedAPI(t.Context(), booking.ProtectedAPIConfig{
+			Server: srvCfg, Profile: profile, Scope: "booking.read", Trust: trust, Pool: pool, Delivery: delivery,
+		}); err == nil {
 			t.Fatal("accepted incomplete delivery")
 		}
 	}
 	badSrv := srvCfg
 	badSrv.ShutdownWaitMillis = 4000
-	if _, err := booking.NewProtectedAPI(t.Context(), badSrv, web.TLS{}, profile, "booking.read", trust, pool); err == nil {
+	if _, err := booking.NewProtectedAPI(t.Context(), booking.ProtectedAPIConfig{
+		Server: badSrv, Profile: profile, Scope: "booking.read", Trust: trust, Pool: pool,
+	}); err == nil {
 		t.Fatal("accepted invalid HTTPS server config")
 	}
-	if _, err := booking.NewProtectedAPI(t.Context(), srvCfg, web.TLS{}, profile, "booking.read", nil, pool); err == nil {
+	if _, err := booking.NewProtectedAPI(t.Context(), booking.ProtectedAPIConfig{
+		Server: srvCfg, Profile: profile, Scope: "booking.read", Pool: pool,
+	}); err == nil {
 		t.Fatal("accepted nil trust")
 	}
 }

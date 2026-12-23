@@ -4,10 +4,10 @@ import (
 	"errors"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
-	"github.com/google/uuid"
+	"github.com/riverqueue/river/rivertype"
+
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 var (
@@ -56,13 +56,13 @@ type Approval struct {
 }
 
 func (a Approval) Validate() error {
-	if !validUUID(a.ID) || !validUUID(a.DeliveryID) {
+	if !strict.ValidUUID(a.ID) || !strict.ValidUUID(a.DeliveryID) {
 		return ErrDenied
 	}
-	if !cleanBounded(a.Actor, 128) || !cleanBounded(a.Reason, 512) {
+	if !strict.CleanBounded(a.Actor, 128) || !strict.CleanBounded(a.Reason, 512) {
 		return ErrDenied
 	}
-	if !cleanOptional(a.DependentOutcome, 512) || !cleanOptional(a.EvidenceRef, 256) {
+	if !strict.CleanOptional(a.DependentOutcome, 512) || !strict.CleanOptional(a.EvidenceRef, 256) {
 		return ErrDenied
 	}
 	if a.ExpectedAttempt < 0 || a.ExpectedJobAttempt < 0 || a.Budget < 0 || a.ReissueTemplateVer < 0 {
@@ -70,73 +70,138 @@ func (a Approval) Validate() error {
 	}
 	switch a.Action {
 	case ActionInspect:
-		if a.DependentOutcome != "" || a.EvidenceRef != "" || a.RiskAcknowledged ||
-			a.ExpectedStatus != "" || a.ExpectedAttempt != 0 || a.ExpectedJobState != "" || a.ExpectedJobAttempt != 0 ||
-			a.Budget != 0 || a.ProviderName != "" || a.ProviderMessageID != "" || a.RequireProviderCheck ||
-			a.ReissueTemplateVer != 0 || !a.ReissueSendBy.IsZero() {
-			return ErrDenied
-		}
-		return nil
+		return a.validateInspect()
 	case ActionRetry:
-		if (a.ExpectedStatus != "pending" && a.ExpectedStatus != "retryable") ||
-			!retryableJobState(a.ExpectedJobState) || a.Budget <= 0 ||
-			a.RiskAcknowledged || a.ProviderName != "" || a.ProviderMessageID != "" || a.RequireProviderCheck ||
-			a.ReissueTemplateVer != 0 || !a.ReissueSendBy.IsZero() {
-			return ErrDenied
-		}
-		return nil
+		return a.validateRetry()
 	case ActionRetryIdempotent:
-		if (a.ExpectedStatus != "uncertain" && a.ExpectedStatus != "dispatching") ||
-			a.ExpectedAttempt < 1 || a.ExpectedJobAttempt < 1 ||
-			!retryableJobState(a.ExpectedJobState) || a.Budget <= 0 ||
-			a.RiskAcknowledged || a.ProviderName != "" || a.ProviderMessageID != "" || a.RequireProviderCheck ||
-			a.ReissueTemplateVer != 0 || !a.ReissueSendBy.IsZero() {
-			return ErrDenied
-		}
-		return nil
+		return a.validateRetryIdempotent()
 	case ActionConfirmAccepted:
-		if (a.ExpectedStatus != "uncertain" && a.ExpectedStatus != "dispatching" &&
-			a.ExpectedStatus != "needs_reconciliation" && a.ExpectedStatus != "accepted") ||
-			a.ExpectedAttempt < 1 || !nonRunningJobState(a.ExpectedJobState) ||
-			!cleanBounded(a.ProviderName, 64) || !cleanBounded(a.ProviderMessageID, 256) ||
-			(!a.RequireProviderCheck && strings.TrimSpace(a.EvidenceRef) == "") ||
-			a.RiskAcknowledged || a.Budget != 0 || a.ReissueTemplateVer != 0 || !a.ReissueSendBy.IsZero() {
-			return ErrDenied
-		}
-		return nil
+		return a.validateConfirmAccepted()
 	case ActionDispose:
-		if (a.ExpectedStatus != "pending" && a.ExpectedStatus != "retryable" &&
-			a.ExpectedStatus != "uncertain" && a.ExpectedStatus != "dispatching" &&
-			a.ExpectedStatus != "failed_permanent" && a.ExpectedStatus != "needs_reconciliation") ||
-			!disposableJobState(a.ExpectedJobState) ||
-			strings.TrimSpace(a.DependentOutcome) == "" ||
-			a.RiskAcknowledged || a.Budget != 0 || a.ProviderName != "" || a.ProviderMessageID != "" ||
-			a.RequireProviderCheck || a.ReissueTemplateVer != 0 || !a.ReissueSendBy.IsZero() {
-			return ErrDenied
-		}
-		return nil
+		return a.validateDispose()
 	case ActionReissue:
-		if (a.ExpectedStatus != "failed_permanent" && a.ExpectedStatus != "cancelled" &&
-			a.ExpectedStatus != "needs_reconciliation" && a.ExpectedStatus != "uncertain" &&
-			a.ExpectedStatus != "dispatching" && a.ExpectedStatus != "pending" && a.ExpectedStatus != "retryable") ||
-			!nonRunningJobState(a.ExpectedJobState) ||
-			strings.TrimSpace(a.DependentOutcome) == "" ||
-			a.Budget != 0 || a.ProviderName != "" || a.ProviderMessageID != "" || a.RequireProviderCheck ||
-			a.ReissueSendBy.IsZero() {
-			return ErrDenied
-		}
-		if (a.ExpectedStatus == "uncertain" || a.ExpectedStatus == "dispatching" || a.ExpectedStatus == "needs_reconciliation") && !a.RiskAcknowledged {
-			return ErrDenied
-		}
-		return nil
+		return a.validateReissue()
 	default:
 		return ErrDenied
 	}
 }
 
-func retryableJobState(s string) bool {
+func (a Approval) validateInspect() error {
+	if !a.ReissueSendBy.IsZero() {
+		return ErrDenied
+	}
+	want := Approval{
+		ID:            a.ID,
+		DeliveryID:    a.DeliveryID,
+		Action:        a.Action,
+		Actor:         a.Actor,
+		Reason:        a.Reason,
+		ReissueSendBy: a.ReissueSendBy,
+	}
+	if a != want {
+		return ErrDenied
+	}
+	return nil
+}
+
+func (a Approval) validateRetry() error {
+	if !isPreDispatchStatus(a.ExpectedStatus) || !retryableJobState(rivertype.JobState(a.ExpectedJobState)) || a.Budget <= 0 {
+		return ErrDenied
+	}
+	if a.RiskAcknowledged || a.hasProviderFields() || a.hasReissueFields() {
+		return ErrDenied
+	}
+	return nil
+}
+
+func (a Approval) validateRetryIdempotent() error {
+	if (a.ExpectedStatus != "uncertain" && a.ExpectedStatus != "dispatching") ||
+		a.ExpectedAttempt < 1 || a.ExpectedJobAttempt < 1 ||
+		!retryableJobState(rivertype.JobState(a.ExpectedJobState)) || a.Budget <= 0 {
+		return ErrDenied
+	}
+	if a.RiskAcknowledged || a.hasProviderFields() || a.hasReissueFields() {
+		return ErrDenied
+	}
+	return nil
+}
+
+func (a Approval) validateConfirmAccepted() error {
+	if !isConfirmableStatus(a.ExpectedStatus) || a.ExpectedAttempt < 1 || !nonRunningJobState(a.ExpectedJobState) {
+		return ErrDenied
+	}
+	if !strict.CleanBounded(a.ProviderName, 64) || !strict.CleanBounded(a.ProviderMessageID, 256) {
+		return ErrDenied
+	}
+	if !a.RequireProviderCheck && strings.TrimSpace(a.EvidenceRef) == "" {
+		return ErrDenied
+	}
+	if a.RiskAcknowledged || a.Budget != 0 || a.hasReissueFields() {
+		return ErrDenied
+	}
+	return nil
+}
+
+func (a Approval) validateDispose() error {
+	if !isDisposableStatus(a.ExpectedStatus) || !disposableJobState(a.ExpectedJobState) || strings.TrimSpace(a.DependentOutcome) == "" {
+		return ErrDenied
+	}
+	if a.RiskAcknowledged || a.Budget != 0 || a.hasProviderFields() || a.hasReissueFields() {
+		return ErrDenied
+	}
+	return nil
+}
+
+func (a Approval) validateReissue() error {
+	if !isReissuableStatus(a.ExpectedStatus) || !nonRunningJobState(a.ExpectedJobState) ||
+		strings.TrimSpace(a.DependentOutcome) == "" || a.ReissueSendBy.IsZero() {
+		return ErrDenied
+	}
+	if a.Budget != 0 || a.hasProviderFields() {
+		return ErrDenied
+	}
+	if isUncertainMailStatus(a.ExpectedStatus) && !a.RiskAcknowledged {
+		return ErrDenied
+	}
+	return nil
+}
+
+func (a Approval) hasProviderFields() bool {
+	return a.ProviderName != "" || a.ProviderMessageID != "" || a.RequireProviderCheck
+}
+
+func (a Approval) hasReissueFields() bool {
+	return a.ReissueTemplateVer != 0 || !a.ReissueSendBy.IsZero()
+}
+
+func isPreDispatchStatus(s string) bool {
+	return s == "pending" || s == "retryable"
+}
+
+func isUncertainMailStatus(s string) bool {
 	switch s {
-	case "discarded", "retryable", "scheduled", "pending":
+	case "uncertain", "dispatching", "needs_reconciliation":
+		return true
+	default:
+		return false
+	}
+}
+
+func isConfirmableStatus(s string) bool {
+	return isUncertainMailStatus(s) || s == "accepted"
+}
+
+func isDisposableStatus(s string) bool {
+	return isPreDispatchStatus(s) || isUncertainMailStatus(s) || s == "failed_permanent"
+}
+
+func isReissuableStatus(s string) bool {
+	return isDisposableStatus(s) || s == "cancelled"
+}
+
+func retryableJobState(s rivertype.JobState) bool {
+	switch s {
+	case rivertype.JobStateDiscarded, rivertype.JobStateRetryable, rivertype.JobStateScheduled, rivertype.JobStatePending:
 		return true
 	default:
 		return false
@@ -144,8 +209,12 @@ func retryableJobState(s string) bool {
 }
 
 func disposableJobState(s string) bool {
-	switch s {
-	case "cancelled", "discarded", "retryable", "scheduled", "available", "pending", JobStateMissing:
+	if s == JobStateMissing {
+		return true
+	}
+	switch rivertype.JobState(s) {
+	case rivertype.JobStateCancelled, rivertype.JobStateDiscarded, rivertype.JobStateRetryable,
+		rivertype.JobStateScheduled, rivertype.JobStateAvailable, rivertype.JobStatePending:
 		return true
 	default:
 		return false
@@ -153,25 +222,5 @@ func disposableJobState(s string) bool {
 }
 
 func nonRunningJobState(s string) bool {
-	return disposableJobState(s) || s == "completed"
-}
-
-func validUUID(s string) bool {
-	id, err := uuid.Parse(s)
-	return err == nil && id != uuid.Nil && id.String() == s
-}
-
-func cleanBounded(s string, maxLen int) bool {
-	trimmed := strings.TrimSpace(s)
-	if trimmed == "" || len(s) > maxLen || trimmed != s {
-		return false
-	}
-	return utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0
-}
-
-func cleanOptional(s string, maxLen int) bool {
-	if s == "" {
-		return true
-	}
-	return len(s) <= maxLen && utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0
+	return disposableJobState(s) || rivertype.JobState(s) == rivertype.JobStateCompleted
 }

@@ -219,3 +219,19 @@ func TestPeerValidate(t *testing.T) {
 		t.Error("accepted peer for an invalid caller")
 	}
 }
+
+func TestLoadRejectsNilTarget(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "service.yaml")
+	if err := os.WriteFile(file, []byte("Limit: 10\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var typedNil *struct{ Limit int }
+	for _, target := range []any{nil, typedNil, struct{ Limit int }{}} {
+		if Load(file, target) == nil {
+			t.Errorf("Load accepted invalid target %T", target)
+		}
+		if LoadWithOptional(file, target) == nil {
+			t.Errorf("LoadWithOptional accepted invalid target %T", target)
+		}
+	}
+}

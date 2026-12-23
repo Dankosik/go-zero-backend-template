@@ -186,7 +186,7 @@ func verifyAudit(t *testing.T, ctx context.Context, db *pgtest.Cluster, server *
 	check(t, err)
 	bind := func() (*jetstream.Client, js.Consumer) {
 		client := connect(t, server, broker.Subscriber)
-		sub, err := client.Bind(ctx, "INVITATIONS", "AUDIT_INVITATION_CREATED", "invitations.created.v1", inbox.HandlerBudget)
+		sub, err := client.Bind(ctx, jetstream.ConsumerSpec{Stream: "INVITATIONS", Durable: "AUDIT_INVITATION_CREATED", Subject: "invitations.created.v1", HandlerBudget: inbox.HandlerBudget})
 		check(t, err)
 		return client, sub
 	}

@@ -3,11 +3,12 @@ package main
 import (
 	"testing"
 
+	"example.com/backend/internal/platform/inbox/reconcile"
 	"example.com/backend/internal/platform/recovery"
 )
 
 func TestExampleConfig(t *testing.T) {
-	var cfg config
+	var cfg reconcile.CommandConfig
 	if err := recovery.Load("../../etc/audit-reconcile.yaml", &cfg); err != nil {
 		t.Fatalf("load audit-reconcile.yaml: %v", err)
 	}

@@ -22,12 +22,14 @@ type Handler struct {
 	Match func(context.Context, pgx.Tx, inbox.Delivery) (bool, error)
 }
 
+type State string
+
 const (
-	StateInvestigating     = "investigating"
-	StateRedriveRequested  = "redrive_requested"
-	StateOutcomeUnknown    = "outcome_unknown"
-	StateResolvedRedriven  = "resolved_redriven"
-	StateResolvedDiscarded = "resolved_discarded"
+	StateInvestigating     State = "investigating"
+	StateRedriveRequested  State = "redrive_requested"
+	StateOutcomeUnknown    State = "outcome_unknown"
+	StateResolvedRedriven  State = "resolved_redriven"
+	StateResolvedDiscarded State = "resolved_discarded"
 )
 
 type recoveryResult string
@@ -47,7 +49,7 @@ const (
 
 type Report struct {
 	CaseID    string       `json:"CaseID"`
-	State     string       `json:"State"`
+	State     State        `json:"State"`
 	Failure   inbox.Reason `json:"Failure"`
 	EventID   string       `json:"EventID"`
 	AttemptID string       `json:"AttemptID"`
@@ -289,7 +291,7 @@ func (r Report) reconcile(ctx context.Context, tx pgx.Tx, a Approval, h Handler)
 	return next, absent, err
 }
 
-func (r Report) transition(ctx context.Context, tx pgx.Tx, state, attemptID string) (Report, error) {
+func (r Report) transition(ctx context.Context, tx pgx.Tx, state State, attemptID string) (Report, error) {
 	tag, err := tx.Exec(ctx, `UPDATE app.inbox_quarantine SET resolution_state=$1, redrive_id=NULLIF($2,'')::uuid
 		WHERE quarantine_id=$3 AND resolution_state=$4 AND coalesce(redrive_id::text,'')=$5`,
 		state, attemptID, r.CaseID, r.State, r.AttemptID)
@@ -303,7 +305,7 @@ func (r Report) transition(ctx context.Context, tx pgx.Tx, state, attemptID stri
 	return r, nil
 }
 
-func (r Report) finish(ctx context.Context, tx pgx.Tx, state string, result recoveryResult) (Report, error) {
+func (r Report) finish(ctx context.Context, tx pgx.Tx, state State, result recoveryResult) (Report, error) {
 	next, err := r.transition(ctx, tx, state, r.AttemptID)
 	if err != nil {
 		return Report{}, err

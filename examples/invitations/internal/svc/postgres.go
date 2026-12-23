@@ -133,8 +133,8 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 		}
 		return saved, idempotency.OutcomeReplayed, nil
 	}
-	result, err := postgres.Write(op, work, conn, db.Report, func(tx pgx.Tx) (createResult, bool, error) {
-		return inv.save(work, db, tx, actor, scope, email)
+	result, err := postgres.Write(op, conn, commitReserve, db.Report, func(ctx context.Context, tx pgx.Tx) (createResult, bool, error) {
+		return inv.save(ctx, db, tx, actor, scope, email)
 	})
 	if err != nil {
 		return types.Created{}, "", err

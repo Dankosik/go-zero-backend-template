@@ -2,20 +2,17 @@ package web
 
 import (
 	"context"
-	"sync/atomic"
 	"time"
 
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+
+	"example.com/backend/internal/platform/runtime/otelcache"
 )
 
 const webScopeName = "example.com/backend/internal/platform/web"
 
-var httpDurationBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
-
 type webMetrics struct {
-	provider        metric.MeterProvider
 	requests        metric.Int64Counter
 	duration        metric.Float64Histogram
 	accessDecisions metric.Int64Counter
@@ -23,29 +20,23 @@ type webMetrics struct {
 	degraded        metric.Int64Counter
 }
 
-var cachedWebMetrics atomic.Pointer[webMetrics]
+var cachedWebMetrics otelcache.Cache[webMetrics]
 
-func webInstruments() *webMetrics {
-	mp := otel.GetMeterProvider()
-	if cur := cachedWebMetrics.Load(); cur != nil && cur.provider == mp {
-		return cur
-	}
-	meter := mp.Meter(webScopeName)
-	requests, _ := meter.Int64Counter("http_server_requests_total")
-	duration, _ := meter.Float64Histogram("http_server_duration_seconds", metric.WithExplicitBucketBoundaries(httpDurationBuckets...))
-	accessDecisions, _ := meter.Int64Counter("access_decisions_total")
-	opOutcomes, _ := meter.Int64Counter("idempotency_outcomes_total")
-	degraded, _ := meter.Int64Counter("http_degraded_responses_total")
-	next := &webMetrics{
-		provider:        mp,
-		requests:        requests,
-		duration:        duration,
-		accessDecisions: accessDecisions,
-		opOutcomes:      opOutcomes,
-		degraded:        degraded,
-	}
-	cachedWebMetrics.Store(next)
-	return next
+func webInstruments() webMetrics {
+	return cachedWebMetrics.Get(webScopeName, func(meter metric.Meter) webMetrics {
+		requests, _ := meter.Int64Counter("http_server_requests_total")
+		duration, _ := meter.Float64Histogram("http_server_duration_seconds", otelcache.DurationBucketBoundaries())
+		accessDecisions, _ := meter.Int64Counter("access_decisions_total")
+		opOutcomes, _ := meter.Int64Counter("idempotency_outcomes_total")
+		degraded, _ := meter.Int64Counter("http_degraded_responses_total")
+		return webMetrics{
+			requests:        requests,
+			duration:        duration,
+			accessDecisions: accessDecisions,
+			opOutcomes:      opOutcomes,
+			degraded:        degraded,
+		}
+	})
 }
 
 type routeInfoKey struct{}

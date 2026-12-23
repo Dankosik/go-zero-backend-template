@@ -33,6 +33,7 @@ import (
 	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/inbox/reconcile"
 	"example.com/backend/internal/platform/inbox/redrive"
+	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/jobs"
 	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
@@ -502,7 +503,7 @@ func TestEventMailReconcileAndRedrive(t *testing.T) {
 	exhaustMailConsumer := func(seq uint64) js.Stream {
 		t.Helper()
 		subClient := connect(t, brokerSrv, broker.MailSubscriber)
-		cons, err := subClient.Bind(ctx, contract.Stream, mailsub.DefaultDurable, contract.Created.Subject, inbox.HandlerBudget)
+		cons, err := subClient.Bind(ctx, jetstream.ConsumerSpec{Stream: contract.Stream, Durable: mailsub.DefaultDurable, Subject: contract.Created.Subject, HandlerBudget: inbox.HandlerBudget})
 		check(t, err)
 		alerts, err := provisioner.JS.Stream(ctx, "JS_ADVISORIES")
 		check(t, err)
@@ -531,7 +532,7 @@ func TestEventMailReconcileAndRedrive(t *testing.T) {
 			return err == nil && info.State.LastSeq > beforeAlerts.State.LastSeq
 		})
 		checkClient := connect(t, brokerSrv, broker.MailSubscriber)
-		checkCons, err := checkClient.Bind(ctx, contract.Stream, mailsub.DefaultDurable, contract.Created.Subject, inbox.HandlerBudget)
+		checkCons, err := checkClient.Bind(ctx, jetstream.ConsumerSpec{Stream: contract.Stream, Durable: mailsub.DefaultDurable, Subject: contract.Created.Subject, HandlerBudget: inbox.HandlerBudget})
 		check(t, err)
 		awaitCond(t, ctx, "consumer exhausted", func() bool {
 			info, err := checkCons.Info(ctx)

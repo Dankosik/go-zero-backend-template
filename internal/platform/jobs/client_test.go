@@ -138,7 +138,7 @@ func TestWorkerRejectsUnsupportedExtensionsAndNilWorkers(t *testing.T) {
 	})
 }
 
-func TestRegistryZeroValuePanicsAndReuse(t *testing.T) {
+func TestRegistryZeroValueValidationAndReuse(t *testing.T) {
 	pool, err := pgxpool.New(t.Context(), "postgres://127.0.0.1:1/orders?sslmode=disable")
 	if err != nil {
 		t.Fatal(err)
@@ -157,48 +157,50 @@ func TestRegistryZeroValuePanicsAndReuse(t *testing.T) {
 		}
 	})
 
-	assertPanicsRegistry := func(t *testing.T, fn func()) {
-		t.Helper()
-		defer func() {
-			got := recover()
-			err, ok := got.(error)
-			if !ok || !errors.Is(err, jobs.ErrRegistry) {
-				t.Fatalf("panic = %v, want ErrRegistry", got)
-			}
-		}()
-		fn()
-		t.Fatal("expected panic")
-	}
-
-	t.Run("duplicate_kind_panics", func(t *testing.T) {
-		r := jobs.NewRegistry()
+	t.Run("nil_registry_calls_are_safe", func(t *testing.T) {
+		var r *jobs.Registry
+		r.SetStopBudget(time.Second, 2*time.Second)
 		jobs.Register(r, "default", 1, river.WorkFunc(func(context.Context, *river.Job[args]) error { return nil }))
-		assertPanicsRegistry(t, func() {
-			jobs.Register(r, "default", 1, river.WorkFunc(func(context.Context, *river.Job[args]) error { return nil }))
-		})
+		jobs.RegisterMaintenance[args](r)
+		if err := jobs.Run(t.Context(), pool, r); !errors.Is(err, jobs.ErrRegistry) {
+			t.Fatalf("nil registry Run got %v, want ErrRegistry", err)
+		}
 	})
 
-	t.Run("duplicate_alias_across_kinds_panics", func(t *testing.T) {
+	t.Run("duplicate_kind_rejected", func(t *testing.T) {
 		r := jobs.NewRegistry()
 		jobs.Register(r, "default", 1, river.WorkFunc(func(context.Context, *river.Job[args]) error { return nil }))
-		assertPanicsRegistry(t, func() {
-			jobs.Register(r, "default", 1, river.WorkFunc(func(context.Context, *river.Job[argsWithAlias]) error { return nil }))
-		})
+		jobs.Register(r, "default", 1, river.WorkFunc(func(context.Context, *river.Job[args]) error { return nil }))
+		if err := jobs.Run(t.Context(), pool, r); !errors.Is(err, jobs.ErrRegistry) {
+			t.Fatalf("duplicate kind Run got %v, want ErrRegistry", err)
+		}
 	})
 
-	t.Run("duplicate_alias_within_kind_panics", func(t *testing.T) {
-		r := jobs.NewRegistry()
-		assertPanicsRegistry(t, func() {
-			jobs.RegisterMaintenance[argsWithDupAlias](r)
-		})
-	})
-
-	t.Run("conflicting_queue_max_workers_panics", func(t *testing.T) {
+	t.Run("duplicate_alias_across_kinds_rejected", func(t *testing.T) {
 		r := jobs.NewRegistry()
 		jobs.Register(r, "default", 1, river.WorkFunc(func(context.Context, *river.Job[args]) error { return nil }))
-		assertPanicsRegistry(t, func() {
-			jobs.Register(r, "default", 2, river.WorkFunc(func(context.Context, *river.Job[argsWithHooks]) error { return nil }))
-		})
+		jobs.Register(r, "default", 1, river.WorkFunc(func(context.Context, *river.Job[argsWithAlias]) error { return nil }))
+		if err := jobs.Run(t.Context(), pool, r); !errors.Is(err, jobs.ErrRegistry) {
+			t.Fatalf("duplicate alias across kinds Run got %v, want ErrRegistry", err)
+		}
+	})
+
+	t.Run("duplicate_alias_within_kind_rejected", func(t *testing.T) {
+		r := jobs.NewRegistry()
+		jobs.Register(r, "default", 1, river.WorkFunc(func(context.Context, *river.Job[args]) error { return nil }))
+		jobs.RegisterMaintenance[argsWithDupAlias](r)
+		if err := jobs.Run(t.Context(), pool, r); !errors.Is(err, jobs.ErrRegistry) {
+			t.Fatalf("duplicate alias within kind Run got %v, want ErrRegistry", err)
+		}
+	})
+
+	t.Run("conflicting_queue_max_workers_rejected", func(t *testing.T) {
+		r := jobs.NewRegistry()
+		jobs.Register(r, "default", 1, river.WorkFunc(func(context.Context, *river.Job[args]) error { return nil }))
+		jobs.Register(r, "default", 2, river.WorkFunc(func(context.Context, *river.Job[argsWithHooks]) error { return nil }))
+		if err := jobs.Run(t.Context(), pool, r); !errors.Is(err, jobs.ErrRegistry) {
+			t.Fatalf("conflicting queue maxWorkers Run got %v, want ErrRegistry", err)
+		}
 	})
 }
 

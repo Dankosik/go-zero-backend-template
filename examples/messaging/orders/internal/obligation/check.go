@@ -22,11 +22,11 @@ func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	return err
 }
 
-type reader interface {
+type RowQuerier interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
-func Check(ctx context.Context, db reader, jobID int64, pub outbox.PublishEventV1) error {
+func Check(ctx context.Context, db RowQuerier, jobID int64, pub outbox.PublishEventV1) error {
 	if pub.Destination != drafted.Destination {
 		return ErrInvalid
 	}

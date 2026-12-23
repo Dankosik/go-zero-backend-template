@@ -3,12 +3,15 @@ package safelog
 import (
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zeromicro/go-zero/core/logx"
 )
 
 const redactedLogMessage = "redacted_log_message"
+
+var installMu sync.Mutex
 
 type safeLogWriter struct {
 	inner logx.Writer
@@ -25,14 +28,14 @@ func NewWriter(inner logx.Writer) logx.Writer {
 }
 
 func Install() {
-	prev := logx.Reset()
-	if prev == nil {
-		prev = logx.NewWriter(os.Stdout)
-	}
-	logx.SetWriter(NewWriter(prev))
+	installMu.Lock()
+	defer installMu.Unlock()
+	logx.SetWriter(NewWriter(logx.Reset()))
 }
 
 func InstallStderr() {
+	installMu.Lock()
+	defer installMu.Unlock()
 	logx.SetWriter(NewWriter(logx.NewWriter(os.Stderr)))
 }
 
@@ -77,16 +80,10 @@ func sanitizeMessage(v any) string {
 	if !ok || s == "" || len(s) > 80 {
 		return redactedLogMessage
 	}
-	if isSafeShutdownMessage(s) {
+	if isSafeShutdownMessage(s) || safeToken(s, 80) {
 		return s
 	}
-	for i := range len(s) {
-		c := s[i]
-		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != ' ' && c != '_' && c != '-' {
-			return redactedLogMessage
-		}
-	}
-	return s
+	return redactedLogMessage
 }
 
 func isSafeShutdownMessage(s string) bool {
@@ -189,7 +186,11 @@ func isLowerHex(s string, n int) bool {
 }
 
 func safeTokenValue(s string) bool {
-	if len(s) > 64 {
+	return safeToken(s, 64)
+}
+
+func safeToken(s string, maxLen int) bool {
+	if len(s) > maxLen {
 		return false
 	}
 	for i := range len(s) {

@@ -14,13 +14,21 @@ func TestTemplateRenderingAndSafety(t *testing.T) {
 		"invite.v1.txt":         {Data: []byte("Room: {{.Room}} ({{.ID}})")},
 		"invite.v1.html":        {Data: []byte("<p>Room: {{.Room}} ({{.ID}})</p>")},
 	}
-	if err := set.AddFS(fsys, "invite", 1, "invite.v1.subject.txt", "invite.v1.txt", "invite.v1.html"); err != nil {
+	if err := set.AddFS(fsys, "invite", 1, Files{
+		Subject: "invite.v1.subject.txt",
+		Text:    "invite.v1.txt",
+		HTML:    "invite.v1.html",
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := set.Add("invite", 1, "dup", "dup", "dup"); !errors.Is(err, ErrInvalid) {
+	if err := set.Add("invite", 1, Parts{Subject: "dup", Text: "dup", HTML: "dup"}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("duplicate registration returned %v, want ErrInvalid", err)
 	}
-	if err := set.Add("invite", 2, "V2 {{.Room}}", "V2 {{.Room}}", "<p>V2 {{.Room}}</p>"); err != nil {
+	if err := set.Add("invite", 2, Parts{
+		Subject: "V2 {{.Room}}",
+		Text:    "V2 {{.Room}}",
+		HTML:    "<p>V2 {{.Room}}</p>",
+	}); err != nil {
 		t.Fatal(err)
 	}
 	out, err := set.Render("invite", 1, map[string]string{

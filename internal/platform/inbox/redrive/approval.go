@@ -4,16 +4,18 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/google/uuid"
+	"example.com/backend/internal/platform/runtime/strict"
 )
 
 var ErrDenied = errors.New("recovery_denied")
 
+type Action string
+
 const (
-	ActionInspect   = "inspect"
-	ActionRedrive   = "redrive"
-	ActionReconcile = "reconcile"
-	ActionDiscard   = "discard"
+	ActionInspect   Action = "inspect"
+	ActionRedrive   Action = "redrive"
+	ActionReconcile Action = "reconcile"
+	ActionDiscard   Action = "discard"
 )
 
 type Approval struct {
@@ -21,7 +23,7 @@ type Approval struct {
 	Actor      string
 	Consumer   string
 	CaseID     string
-	Action     string
+	Action     Action
 	Reason     string
 	Budget     int64
 	AttemptID  string
@@ -29,7 +31,7 @@ type Approval struct {
 }
 
 func (a Approval) Validate() error {
-	if !validID(a.ID) || !validID(a.CaseID) || strings.TrimSpace(a.Actor) == "" ||
+	if !strict.ValidUUID(a.ID) || !strict.ValidUUID(a.CaseID) || strings.TrimSpace(a.Actor) == "" ||
 		strings.TrimSpace(a.Consumer) == "" || strings.TrimSpace(a.Reason) == "" {
 		return ErrDenied
 	}
@@ -43,7 +45,7 @@ func (a Approval) Validate() error {
 			return nil
 		}
 	case ActionReconcile:
-		if a.Budget == 0 && validID(a.AttemptID) && a.Dependents == "" {
+		if a.Budget == 0 && strict.ValidUUID(a.AttemptID) && a.Dependents == "" {
 			return nil
 		}
 	case ActionDiscard:
@@ -52,9 +54,4 @@ func (a Approval) Validate() error {
 		}
 	}
 	return ErrDenied
-}
-
-func validID(s string) bool {
-	id, err := uuid.Parse(s)
-	return err == nil && id != uuid.Nil && id.String() == s
 }

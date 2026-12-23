@@ -1,26 +1,40 @@
 package local
 
-import "github.com/zeromicro/go-zero/core/logx"
+type CallerKind string
 
-func NormalizeAccess(callerKind, reason string) (string, string, bool) {
+const (
+	CallerUnknown   CallerKind = "unknown"
+	CallerUser      CallerKind = "user"
+	CallerDelegated CallerKind = "delegated"
+	CallerService   CallerKind = "service"
+)
+
+type AccessReason string
+
+const (
+	AccessAllowed           AccessReason = "allowed"
+	AccessMissingCaller     AccessReason = "missing_caller"
+	AccessCallerKindDenied  AccessReason = "caller_kind_denied"
+	AccessPeerDenied        AccessReason = "peer_denied"
+	AccessDelegationDenied  AccessReason = "delegation_denied"
+	AccessActionDenied      AccessReason = "action_denied"
+	AccessResourceDenied    AccessReason = "resource_denied"
+	AccessReplayDenied      AccessReason = "replay_denied"
+	AccessSourceUnavailable AccessReason = "source_unavailable"
+	AccessSourceTimeout     AccessReason = "source_timeout"
+)
+
+func NormalizeAccess(callerKind CallerKind, reason AccessReason) (CallerKind, AccessReason, bool) {
 	switch callerKind {
-	case "user", "delegated", "service":
+	case CallerUser, CallerDelegated, CallerService:
 	default:
-		callerKind = "unknown"
+		callerKind = CallerUnknown
 	}
 	switch reason {
-	case "allowed", "missing_caller", "caller_kind_denied", "peer_denied", "delegation_denied",
-		"action_denied", "resource_denied", "replay_denied", "source_unavailable", "source_timeout":
+	case AccessAllowed, AccessMissingCaller, AccessCallerKindDenied, AccessPeerDenied, AccessDelegationDenied,
+		AccessActionDenied, AccessResourceDenied, AccessReplayDenied, AccessSourceUnavailable, AccessSourceTimeout:
 	default:
 		return "", "", false
 	}
 	return callerKind, reason, true
-}
-
-func AccessFields(callerKind, reason string) []logx.LogField {
-	kind, normalized, ok := NormalizeAccess(callerKind, reason)
-	if !ok {
-		return nil
-	}
-	return []logx.LogField{logx.Field("caller_kind", kind), logx.Field("access_reason", normalized)}
 }

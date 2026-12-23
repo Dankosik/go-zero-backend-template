@@ -29,7 +29,7 @@ func subscriber(t *testing.T, b *broker.Server) (*jetstream.Client, js.Consumer)
 	client, err := jetstream.Open(t.Context(), b.Config(broker.Subscriber))
 	check(t, err)
 	t.Cleanup(client.Conn.Close)
-	sub, err := client.Bind(t.Context(), drafted.Destination, "AUDIT_ORDER_DRAFTED", drafted.Subject, inbox.HandlerBudget)
+	sub, err := client.Bind(t.Context(), jetstream.ConsumerSpec{Stream: drafted.Destination, Durable: "AUDIT_ORDER_DRAFTED", Subject: drafted.Subject, HandlerBudget: inbox.HandlerBudget})
 	check(t, err)
 	return client, sub
 }
@@ -87,7 +87,7 @@ func TestPullOne(t *testing.T) {
 			cfg.MaxRequestBatch = limit
 			_, err = provisioner.JS.UpdateConsumer(ctx, drafted.Destination, cfg)
 			check(t, err)
-			sub, err = client.Bind(ctx, drafted.Destination, cfg.Durable, drafted.Subject, inbox.HandlerBudget)
+			sub, err = client.Bind(ctx, jetstream.ConsumerSpec{Stream: drafted.Destination, Durable: cfg.Durable, Subject: drafted.Subject, HandlerBudget: inbox.HandlerBudget})
 			check(t, err)
 		}
 		if sub.CachedInfo().Config.MaxRequestBatch != limit {

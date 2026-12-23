@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"example.com/backend/internal/platform/endpoint"
+	"example.com/backend/internal/platform/peer/internal/rpcmeta"
 	"example.com/backend/internal/platform/peer/rpctls"
 	"example.com/backend/internal/platform/runtime/correlation"
 )
@@ -191,7 +192,7 @@ func WithReserve(ctx context.Context, reserve time.Duration) (context.Context, c
 func callBudget(peerName string, timeout time.Duration, reserveCaller bool) grpc.UnaryClientInterceptor {
 	return func(parent context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		start := time.Now()
-		svcName, methodName := splitFullMethod(method)
+		svcName, methodName := rpcmeta.SplitFullMethod(method)
 		var ctx context.Context
 		var cancel context.CancelFunc
 		caller, reserved := parent.Value(reserveKey{}).(context.Context)
@@ -210,7 +211,7 @@ func callBudget(peerName string, timeout time.Duration, reserveCaller bool) grpc
 			observeClientCall(parent, peerName, svcName, methodName, method, err, budgetExhausted, time.Since(start))
 			return err
 		}
-		spanCtx, span := otel.Tracer(scopeName).Start(ctx, method,
+		spanCtx, span := otel.Tracer(rpcmeta.ScopeName).Start(ctx, method,
 			trace.WithSpanKind(trace.SpanKindClient),
 			trace.WithAttributes(
 				attribute.String("rpc.system", "grpc"),
@@ -224,7 +225,7 @@ func callBudget(peerName string, timeout time.Duration, reserveCaller bool) grpc
 		if ctx.Err() != nil {
 			err = status.FromContextError(ctx.Err()).Err()
 		} else {
-			err = publicStatus(err)
+			err = rpcmeta.PublicStatus(err)
 		}
 		elapsed := time.Since(start)
 		code := status.Code(err)
@@ -262,15 +263,4 @@ func Ready(ctx context.Context, conn *grpc.ClientConn) bool {
 	}
 	reply, err := health.NewHealthClient(conn).Check(ctx, &health.HealthCheckRequest{})
 	return err == nil && reply.GetStatus() == health.HealthCheckResponse_SERVING
-}
-
-func publicStatus(err error) error {
-	if err == nil {
-		return nil
-	}
-	code := status.Code(err)
-	if code == codes.Unknown {
-		code = status.FromContextError(err).Code()
-	}
-	return status.Error(code, code.String())
 }

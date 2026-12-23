@@ -37,6 +37,9 @@ func LoadWithOptional(file string, config any) error {
 }
 
 func readYAML(file string, config any) ([]byte, error) {
+	if rv := reflect.ValueOf(config); !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() {
+		return nil, errors.New("expected a non-nil pointer configuration target")
+	}
 	ext := strings.ToLower(filepath.Ext(file))
 	if ext != ".yaml" && ext != ".yml" {
 		return nil, errors.New("expected a .yaml or .yml configuration")

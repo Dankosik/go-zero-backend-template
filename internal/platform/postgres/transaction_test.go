@@ -39,10 +39,18 @@ func TestWorkContext(t *testing.T) {
 			t.Fatalf("unbounded WorkContext expired immediately: %v", unbounded.Err())
 		}
 	})
+	work, stop := postgres.WorkContext(t.Context(), 300*time.Millisecond)
+	defer stop()
+	if work.Err() != nil {
+		t.Fatalf("deadline-less parent returned expired context: %v", work.Err())
+	}
+	if _, hasDeadline := work.Deadline(); hasDeadline {
+		t.Fatal("deadline-less parent unexpectedly got a deadline")
+	}
 }
 
 func TestWriteRejectsNilConnection(t *testing.T) {
-	got, err := postgres.Write(t.Context(), t.Context(), nil, nil, func(pgx.Tx) (int, bool, error) {
+	got, err := postgres.Write(t.Context(), nil, 0, nil, func(context.Context, pgx.Tx) (int, bool, error) {
 		t.Fatal("save ran with nil connection")
 		return 1, true, nil
 	})

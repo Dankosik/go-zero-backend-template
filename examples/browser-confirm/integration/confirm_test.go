@@ -111,11 +111,11 @@ func TestEmployeeMatchRequiresExactPair(t *testing.T) {
 	resolve := svc.Employees(pool)
 	for _, login := range []bool{true, false} {
 		for _, pair := range [][2]string{{issuer + "/other", "Employee"}, {issuer, "employee"}, {issuer, "new-customer"}} {
-			if got, err := resolve(ctx, pair[0], pair[1], login); !errors.Is(err, browser.ErrForbidden) || got != uuid.Nil {
+			if got, err := resolve(ctx, browser.AccountQuery{Issuer: pair[0], Subject: pair[1], Provision: login}); !errors.Is(err, browser.ErrForbidden) || got != uuid.Nil {
 				t.Fatalf("unlinked pair %q on login=%v returned %s, %v", pair, login, got, err)
 			}
 		}
-		if got, err := resolve(ctx, issuer, "Employee", login); err != nil || got != id {
+		if got, err := resolve(ctx, browser.AccountQuery{Issuer: issuer, Subject: "Employee", Provision: login}); err != nil || got != id {
 			t.Fatalf("linked pair on login=%v returned %s, %v", login, got, err)
 		}
 	}
@@ -126,7 +126,7 @@ func TestEmployeeMatchRequiresExactPair(t *testing.T) {
 	if _, err := pool.Exec(ctx, "ALTER TABLE employees RENAME TO unavailable"); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := resolve(ctx, issuer, "Employee", true); err == nil || errors.Is(err, browser.ErrForbidden) || got != uuid.Nil {
+	if got, err := resolve(ctx, browser.AccountQuery{Issuer: issuer, Subject: "Employee", Provision: true}); err == nil || errors.Is(err, browser.ErrForbidden) || got != uuid.Nil {
 		t.Fatalf("missing table was not reported as a storage error, got %s, %v", got, err)
 	}
 }
@@ -266,7 +266,7 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 
 	t.Run("deleted-employee-fk", func(t *testing.T) {
 		ghostID := uuid.New()
-		api, idp, _ := setupServer(t, func(context.Context, string, string, bool) (uuid.UUID, error) {
+		api, idp, _ := setupServer(t, func(context.Context, browser.AccountQuery) (uuid.UUID, error) {
 			return ghostID, nil
 		}, nil)
 		sess, csrf := login(t, api, idp)

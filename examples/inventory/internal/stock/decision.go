@@ -66,13 +66,13 @@ func (s Store) decide(parent context.Context, actor Actor, outcome Outcome, req 
 		}
 		return saved, nil
 	}
-	return postgres.Write(op, work, conn, db.Report, func(tx pgx.Tx) (Decision, bool, error) {
-		dec, changed, err := decideTx(work, tx, actor, outcome, req, s.Authorize)
+	return postgres.Write(op, conn, commitReserve, db.Report, func(ctx context.Context, tx pgx.Tx) (Decision, bool, error) {
+		dec, changed, err := decideTx(ctx, tx, actor, outcome, req, s.Authorize)
 		if err != nil {
 			return Decision{}, false, err
 		}
 		if changed && s.AfterDecision != nil {
-			if err := s.AfterDecision(work, tx, dec); err != nil {
+			if err := s.AfterDecision(ctx, tx, dec); err != nil {
 				return Decision{}, false, err
 			}
 		}

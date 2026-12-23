@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -38,10 +39,10 @@ type ExchangeConfig struct {
 
 func (c ExchangeConfig) Validate() error {
 	if !validName(c.ClientID) || strings.TrimSpace(c.ClientSecret) == "" {
-		return errors.New("token exchange requires client credentials")
+		return fmt.Errorf("token exchange requires client credentials: %w", ErrConfig)
 	}
 	if c.Timeout <= 0 || c.MaxBytes <= 0 {
-		return errors.New("token exchange requires positive timeout and size limit")
+		return fmt.Errorf("token exchange requires positive timeout and size limit: %w", ErrConfig)
 	}
 	return nil
 }
@@ -108,7 +109,7 @@ func (Exchanger) GoString() string { return "identity.Exchanger{[redacted]}" }
 
 func NewExchanger(trust *Trust, cfg ExchangeConfig) (*Exchanger, error) {
 	if trust == nil || trust.Issuer() == "" {
-		return nil, errors.New("token exchange requires an initialized trust source")
+		return nil, fmt.Errorf("token exchange requires an initialized trust source: %w", ErrConfig)
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err

@@ -74,8 +74,8 @@ func (f sessionTest) withPool(t *testing.T, cfg *pgxpool.Config) *sessionReplica
 		t.Fatal(err)
 	}
 	t.Cleanup(trust.Close)
-	s, err := browser.New(f.cfg, trust, pool, func(_ context.Context, issuer, subject string, _ bool) (uuid.UUID, error) {
-		if issuer != f.provider.Issuer || subject != "employee" {
+	s, err := browser.New(f.cfg, trust, pool, func(_ context.Context, q browser.AccountQuery) (uuid.UUID, error) {
+		if q.Issuer != f.provider.Issuer || q.Subject != "employee" {
 			t.Error("session identity changed")
 			return uuid.Nil, browser.ErrForbidden
 		}

@@ -533,4 +533,8 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 	if !ok || se.Kind != mailworker.OutcomeUnavailable || !errors.Is(err, mailworker.ErrUnavailable) {
 		t.Fatalf("closed server dial error got %v, want OutcomeUnavailable", err)
 	}
+	var nilClient *resend.Client
+	if nilClient.Timeout() != 0 {
+		t.Fatalf("nil client timeout = %v, want 0", nilClient.Timeout())
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,8 +15,9 @@ import (
 const module = "example.com/backend/"
 
 func main() {
+	ctx := context.Background()
 	for _, target := range [][]string{nil, {"GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0"}} {
-		if err := check(target); err != nil {
+		if err := check(ctx, target); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -29,8 +31,8 @@ type listedPackage struct {
 	Deps       []string `json:"Deps"`
 }
 
-func check(target []string) error {
-	cmd := exec.CommandContext(context.Background(), "go", "list", "-tags=integration,keycloak", "-deps", "-test",
+func check(ctx context.Context, target []string) error {
+	cmd := exec.CommandContext(ctx, "go", "list", "-tags=integration,keycloak", "-deps", "-test",
 		"-json=ImportPath,ForTest,Imports,Deps", "./internal/...", "./examples/...")
 	cmd.Env = append(os.Environ(), target...)
 	cmd.Stderr = os.Stderr
@@ -41,9 +43,11 @@ func check(target []string) error {
 	dec := json.NewDecoder(bytes.NewReader(out))
 	for {
 		var pkg listedPackage
-		if err := dec.Decode(&pkg); err == io.EOF {
+		err := dec.Decode(&pkg)
+		if errors.Is(err, io.EOF) {
 			return nil
-		} else if err != nil {
+		}
+		if err != nil {
 			return err
 		}
 		if err := checkPackage(pkg); err != nil {
@@ -192,8 +196,12 @@ func forbidden(from, to string) bool {
 		return true
 	}
 	owner, _, _ := strings.Cut(example, "/")
-	other, _, _ := strings.Cut(strings.TrimPrefix(to, "examples/"), "/")
-	return strings.HasPrefix(to, "examples/") && owner != other &&
+	otherExample, ok := strings.CutPrefix(to, "examples/")
+	if !ok {
+		return false
+	}
+	other, _, _ := strings.Cut(otherExample, "/")
+	return owner != other &&
 		!strings.HasPrefix(to, "examples/rpc/gen/") &&
 		!strings.HasPrefix(to, "examples/payments/events/gen/")
 }
