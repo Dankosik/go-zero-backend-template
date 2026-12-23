@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 
@@ -16,6 +18,26 @@ import (
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestResendTransportDisablesProxy(t *testing.T) {
+	key := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(key, []byte("synthetic-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client, err := New(Config{
+		BaseURL:    "https://provider.test",
+		AccountID:  "acct-main",
+		APIKeyFile: key,
+		From:       "Invitations <no-reply@example.test>",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseIdleConnections()
+	if tr, ok := client.http.Transport.(*http.Transport); !ok || tr.Proxy != nil {
+		t.Fatal("expected a direct HTTP transport with Proxy disabled")
+	}
+}
 
 func newSyntheticClient(rt http.RoundTripper) *Client {
 	return &Client{

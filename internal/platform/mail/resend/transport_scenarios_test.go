@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -453,12 +454,6 @@ func TestResendTransportPreSendRefusalsAndProtocolBounds(t *testing.T) {
 		t.Setenv("NO_PROXY", "")
 		t.Setenv("no_proxy", "")
 
-		nonLoopbackClient := newTestResendClient(t, "https://192.0.2.1:443", writeUnrelatedCA(t), secretCanary, 150)
-		_, err := sendReq(t, nonLoopbackClient, sampleProviderRequest("k-no-proxy-remote"))
-		if err == nil || proxyHits.Load() != 0 {
-			t.Fatalf("non-loopback send with HTTPS_PROXY = %v proxyHits=%d, want direct failure with 0 proxy hits", err, proxyHits.Load())
-		}
-
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte(`{"id":"email-direct"}`))
 		}))
@@ -680,6 +675,87 @@ func TestResendTransportRedirectsCorruptOversizedAndRecovery(t *testing.T) {
 	status, err := client.Retrieve(t.Context(), "email-ok")
 	if err != nil || status.ID != "email-ok" || status.LastEvent != "delivered" {
 		t.Fatalf("subsequent retrieve after faults = (%+v, %v)", status, err)
+	}
+}
+
+func TestResendReplyEvidence(t *testing.T) {
+	for name, body := range map[string]string{
+		"id_first_wrong":    `{"id":"other","id":"m1"}`,
+		"id_last_wrong":     `{"id":"m1","id":"other"}`,
+		"tags_twice":        `{"id":"m1","tags":[],"tags":[{"name":"delivery_id","value":"key"}]}`,
+		"value_first_wrong": `{"id":"m1","tags":[{"name":"delivery_id","value":"other","value":"key"}]}`,
+		"value_last_wrong":  `{"id":"m1","tags":[{"name":"delivery_id","value":"key","value":"other"}]}`,
+		"escaped_duplicate": `{"id":"m1","\u0069d":"m1"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			t.Cleanup(srv.Close)
+			client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), "test-key", 1000)
+			res, err := sendReq(t, client, sampleProviderRequest("key"))
+			if !errors.Is(err, mailworker.ErrInvalidReply) || res.ProviderMessageID != "" {
+				t.Errorf("ambiguous POST = (%+v, %v), want no ID and ErrInvalidReply", res, err)
+			}
+			status, err := client.VerifyDelivery(t.Context(), "key", "m1")
+			if !errors.Is(err, mailworker.ErrInvalidReply) || status.ID != "" {
+				t.Errorf("ambiguous GET = (%+v, %v), want no ID and ErrInvalidReply", status, err)
+			}
+		})
+	}
+
+	t.Run("additional_fields_and_maximum_id", func(t *testing.T) {
+		id := "m+" + strings.Repeat("x", 254)
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"id":"` + id + `","extra":true}`))
+				return
+			}
+			if r.Method != http.MethodGet || r.URL.Path != "/emails/"+id {
+				t.Error("unexpected verification request")
+			}
+			_, _ = w.Write([]byte(`{"id":"` + id + `","object":"email","tags":[{"name":"delivery_id","value":"key","extra":true}]}`))
+		}))
+		t.Cleanup(srv.Close)
+		client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), "test-key", 1000)
+		res, err := sendReq(t, client, sampleProviderRequest("key"))
+		if err != nil || res.ProviderMessageID != id {
+			t.Fatalf("extended POST = (%+v, %v)", res, err)
+		}
+		status, err := client.VerifyDelivery(t.Context(), "key", res.ProviderMessageID)
+		if err != nil || status.ID != id {
+			t.Fatalf("extended GET = (%+v, %v)", status, err)
+		}
+	})
+}
+
+func TestResendRejectsUnusableMessageIDs(t *testing.T) {
+	for name, id := range map[string]string{
+		"dot": ".", "dotdot": "..", "slash": "a/b", "backslash": `a\b`,
+		"query": "a?b", "fragment": "a#b", "space": "a b",
+		"over_limit": strings.Repeat("x", 255) + "é",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var posts, gets atomic.Int32
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					posts.Add(1)
+				} else {
+					gets.Add(1)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]string{"id": id})
+			}))
+			t.Cleanup(srv.Close)
+			client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), "test-key", 1000)
+			res, err := sendReq(t, client, sampleProviderRequest("key"))
+			if !errors.Is(err, mailworker.ErrInvalidReply) || res.ProviderMessageID != "" || posts.Load() != 1 {
+				t.Errorf("POST = (%+v, %v), requests=%d, want one attempt without confirmation", res, err, posts.Load())
+			}
+			if _, err := client.VerifyDelivery(t.Context(), "key", id); !errors.Is(err, mailworker.ErrRejected) || gets.Load() != 0 {
+				t.Errorf("VerifyDelivery = %v, GETs=%d, want ErrRejected before GET", err, gets.Load())
+			}
+		})
 	}
 }
 
