@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -174,6 +175,72 @@ func TestIsolated(t *testing.T) {}
 			adoptiontest.RequiredTest{Package: "example.org/check/target", Test: "TestIsolated"},
 		)
 	})
+
+	t.Run("rejectsLongerPrefixSubtestAndEmptySelection", func(t *testing.T) {
+		dir := t.TempDir()
+		writeModuleFile(t, dir, "go.mod", "module example.org/check\n\ngo 1.27.5\n")
+		writeModuleFile(t, dir, "target/a_test.go", `package target
+import "testing"
+func TestSpecValidation(t *testing.T) {
+	t.Run("child_extra", func(t *testing.T) {})
+}
+`)
+		stdout, stderr, err := runRawGoTest(t, dir, "-count=1", "./...")
+		verifyErr := adoptiontest.VerifyGoTest(stdout, stderr, err,
+			adoptiontest.RequiredTest{Package: "example.org/check/target", Test: "TestSpecValidation/child"},
+		)
+		if verifyErr == nil || !strings.Contains(verifyErr.Error(), "example.org/check/target.TestSpecValidation/child passed 0 times") {
+			t.Fatalf("longer subtest name falsely satisfied shorter requirement: err=%v", verifyErr)
+		}
+
+		emptyOut, emptyErr, emptyRunErr := runRawGoTest(t, dir, "-count=1", "-run", "^DoesNotMatch$", "./...")
+		emptyVerifyErr := adoptiontest.VerifyGoTest(emptyOut, emptyErr, emptyRunErr)
+		if emptyVerifyErr == nil || !strings.Contains(emptyVerifyErr.Error(), "no tests passed") {
+			t.Fatalf("empty -run selection was not rejected: err=%v", emptyVerifyErr)
+		}
+	})
+
+	t.Run("reportsExactSortedExecutedPackagesAndTests", func(t *testing.T) {
+		dir := t.TempDir()
+		writeModuleFile(t, dir, "go.mod", "module example.org/check\n\ngo 1.27.5\n")
+		writeModuleFile(t, dir, "notests/a.go", "package notests\nfunc Value() int { return 1 }\n")
+		writeModuleFile(t, dir, "beta/b_test.go", `package beta
+import "testing"
+func TestBeta(t *testing.T) {}
+`)
+		writeModuleFile(t, dir, "alpha/a_test.go", `package alpha
+import "testing"
+func TestAlpha(t *testing.T) {
+	t.Run("second", func(t *testing.T) {})
+	t.Run("first", func(t *testing.T) {})
+}
+`)
+		got := adoptiontest.RunGoTestResult(t, dir, []string{"-count=1", "./..."},
+			adoptiontest.RequiredTest{Package: "example.org/check/alpha", Test: "TestAlpha/first"},
+			adoptiontest.RequiredTest{Package: "example.org/check/beta", Test: "TestBeta"},
+		)
+		wantPkgs := []string{"example.org/check/alpha", "example.org/check/beta"}
+		if !slices.Equal(got.Packages, wantPkgs) {
+			t.Fatalf("executed packages = %v, want %v", got.Packages, wantPkgs)
+		}
+		wantTests := []adoptiontest.RequiredTest{
+			{Package: "example.org/check/alpha", Test: "TestAlpha"},
+			{Package: "example.org/check/alpha", Test: "TestAlpha/first"},
+			{Package: "example.org/check/alpha", Test: "TestAlpha/second"},
+			{Package: "example.org/check/beta", Test: "TestBeta"},
+		}
+		if !slices.Equal(got.Tests, wantTests) {
+			t.Fatalf("executed tests = %v, want %v", got.Tests, wantTests)
+		}
+
+		stdout, stderr, err := runRawGoTest(t, dir, "-count=1", "./...")
+		badRes, badErr := adoptiontest.VerifyGoTestResult(stdout, stderr, err,
+			adoptiontest.RequiredTest{Package: "example.org/check/alpha", Test: "TestMissing"},
+		)
+		if badErr == nil || len(badRes.Packages) != 0 || len(badRes.Tests) != 0 {
+			t.Fatalf("failed verification returned non-zero result: res=%+v err=%v", badRes, badErr)
+		}
+	})
 }
 
 func TestVerifyGoTestStreamFailures(t *testing.T) {
@@ -232,6 +299,12 @@ func TestVerifyGoTestStreamFailures(t *testing.T) {
 	})
 
 	t.Run("rejectsPassWithoutRunDuplicatePassAndSurfacesPackageFailureOutput", func(t *testing.T) {
+		noStart := "{\"Action\":\"run\",\"Package\":\"example.org/check/target\",\"Test\":\"TestOne\"}\n" +
+			"{\"Action\":\"pass\",\"Package\":\"example.org/check/target\",\"Test\":\"TestOne\"}\n"
+		if _, err := adoptiontest.VerifyGoTestResult([]byte(noStart), nil, nil); err == nil || !strings.Contains(err.Error(), "run without package start") {
+			t.Fatalf("run without package start was not rejected: err=%v", err)
+		}
+
 		noRun := "{\"Action\":\"start\",\"Package\":\"example.org/check/target\"}\n" +
 			"{\"Action\":\"pass\",\"Package\":\"example.org/check/target\",\"Test\":\"TestOne\"}\n" +
 			"{\"Action\":\"pass\",\"Package\":\"example.org/check/target\"}\n"

@@ -3,10 +3,12 @@ package adoptiontest
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"slices"
@@ -19,6 +21,11 @@ type RequiredTest struct {
 	Test    string
 }
 
+type GoTestResult struct {
+	Packages []string
+	Tests    []RequiredTest
+}
+
 type testEvent struct {
 	Action      string `json:"Action"`
 	Package     string `json:"Package"`
@@ -29,6 +36,11 @@ type testEvent struct {
 }
 
 func RunGoTest(t *testing.T, dir string, args []string, required ...RequiredTest) {
+	t.Helper()
+	_ = RunGoTestResult(t, dir, args, required...)
+}
+
+func RunGoTestResult(t *testing.T, dir string, args []string, required ...RequiredTest) GoTestResult {
 	t.Helper()
 	cmdArgs := append([]string{"test", "-json"}, args...)
 	cmd := exec.CommandContext(t.Context(), "go", cmdArgs...)
@@ -44,12 +56,19 @@ func RunGoTest(t *testing.T, dir string, args []string, required ...RequiredTest
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
-	if verifyErr := VerifyGoTest(stdout.Bytes(), stderr.Bytes(), err, required...); verifyErr != nil {
+	result, verifyErr := VerifyGoTestResult(stdout.Bytes(), stderr.Bytes(), err, required...)
+	if verifyErr != nil {
 		t.Fatalf("go %v failed: %v", cmdArgs, verifyErr)
 	}
+	return result
 }
 
 func VerifyGoTest(stdout, stderr []byte, runErr error, required ...RequiredTest) error {
+	_, err := VerifyGoTestResult(stdout, stderr, runErr, required...)
+	return err
+}
+
+func VerifyGoTestResult(stdout, stderr []byte, runErr error, required ...RequiredTest) (GoTestResult, error) {
 	var (
 		activePkgs    = map[string]int{}
 		activeTests   = map[RequiredTest]int{}
@@ -118,6 +137,10 @@ func VerifyGoTest(stdout, stderr []byte, runErr error, required ...RequiredTest)
 		case "run":
 			if ev.Package == "" || ev.Test == "" {
 				parseErr = fmt.Errorf("run event missing Package or Test: %q", string(trimmed))
+				break
+			}
+			if activePkgs[ev.Package] == 0 {
+				parseErr = fmt.Errorf("run without package start for %s.%s", ev.Package, ev.Test)
 				break
 			}
 			activeTests[RequiredTest{Package: ev.Package, Test: ev.Test}]++
@@ -253,7 +276,20 @@ func VerifyGoTest(stdout, stderr []byte, runErr error, required ...RequiredTest)
 		}
 	}
 	if len(problems) == 0 {
-		return nil
+		tests := slices.Collect(maps.Keys(passedTests))
+		slices.SortFunc(tests, func(a, b RequiredTest) int {
+			return cmp.Or(cmp.Compare(a.Package, b.Package), cmp.Compare(a.Test, b.Test))
+		})
+		executedPkgs := make(map[string]struct{}, len(passedPkgs))
+		for _, test := range tests {
+			if passedPkgs[test.Package] {
+				executedPkgs[test.Package] = struct{}{}
+			}
+		}
+		return GoTestResult{
+			Packages: slices.Sorted(maps.Keys(executedPkgs)),
+			Tests:    tests,
+		}, nil
 	}
 
 	var b strings.Builder
@@ -288,7 +324,7 @@ func VerifyGoTest(stdout, stderr []byte, runErr error, required ...RequiredTest)
 		b.WriteString("\nstderr:\n")
 		b.WriteString(errText)
 	}
-	return errors.New(b.String())
+	return GoTestResult{}, errors.New(b.String())
 }
 
 func decrement[K comparable](counts map[K]int, key K) {
