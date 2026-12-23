@@ -1,16 +1,26 @@
+# Protected API configuration for Booking (see docs/development/trust.md).
+# All mounted files are read once at startup; rotate cert/CA/password files via rolling restart.
+# OIDC JWKS signing keys refresh automatically after 1m without restart.
+# Local API + PostgreSQL needs no RPC, broker or browser session config.
 ListenOn: 127.0.0.1:8444
 TimeoutMillis: 2000
 ShutdownWaitMillis: 5000
 MaxBytes: 4096
 MaxConcurrent: 8
+# Server HTTPS certificate and key presented to ingress or local TLS callers.
 TLS:
   CertFile: /config/server.crt
   KeyFile: /config/server.key
+# OIDC issuer trust and RFC 9068 access-token profile (typ=at+jwt, RS256).
+# Replace Issuer with the canonical HTTPS realm URL and CAFile with the issuer CA bundle (never "system").
 Identity:
   Issuer: https://127.0.0.1:9443/realms/test
   CAFile: /config/issuer.crt
   ClientID: booking-web
   Audience: booking-api
+# PostgreSQL TLS verify-full connection for the runtime API role (distinct from migrate and worker roles).
+# CAFile is required and never accepts "system"; PasswordFile holds one single-line secret.
+# Optional Telemetry block may be appended when OTLP export is enabled.
 Postgres:
   Address: postgres.test:5432
   Database: booking

@@ -1,3 +1,5 @@
+# Service-only mTLS RPC source configuration for split Invitations mail (see docs/development/trust.md).
+# All mounted files are read once at startup; rotate cert/CA/password files via rolling restart.
 Postgres:
   Address: postgres.test:5432
   Database: invitations
@@ -5,6 +7,8 @@ Postgres:
   PasswordFile: /config/password
   CAFile: /config/ca.crt
   MaxConns: 4
+# Internal gRPC server: authenticates callers by mTLS client cert DNS SAN listed in AllowedPeers.
+# Server certificate must include a canonical lowercase DNS SAN and serverAuth EKU; CAFile rejects "system".
 RPC:
   Server:
     ListenOn: 0.0.0.0:8443
