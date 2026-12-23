@@ -3,10 +3,7 @@ package repair
 import (
 	"bytes"
 	"context"
-	"encoding/json/v2"
 	"errors"
-	"io"
-	"os"
 	"strings"
 	"time"
 
@@ -33,8 +30,6 @@ const (
 	NextEscalateIncompleteHistory = "escalate_incomplete_history"
 	NextMonitorRelay              = "monitor_relay_delivery"
 	NextDisposed                  = "disposed"
-
-	maxApprovalBytes = 16 << 10
 
 	AccessSQL = `SELECT NOT pg_is_in_recovery()
 		AND NOT current_setting('transaction_read_only')::boolean
@@ -73,15 +68,16 @@ type Approval struct {
 }
 
 type Report struct {
-	JobID             int64  `json:"job_id"`
-	Action            string `json:"action"`
-	FirstSeq          uint64 `json:"first_seq"`
-	LastSeq           uint64 `json:"last_seq"`
-	AcceptedSeq       uint64 `json:"accepted_seq"`
-	ConfirmedMetadata bool   `json:"confirmed_metadata"`
-	HistoryComplete   bool   `json:"history_complete"`
-	EligibleForRetry  bool   `json:"eligible_for_retry"`
-	NextAction        string `json:"next_action"`
+	JobID             int64     `json:"job_id"`
+	Action            string    `json:"action"`
+	StreamCreatedAt   time.Time `json:"stream_created_at"`
+	FirstSeq          uint64    `json:"first_seq"`
+	LastSeq           uint64    `json:"last_seq"`
+	AcceptedSeq       uint64    `json:"accepted_seq"`
+	ConfirmedMetadata bool      `json:"confirmed_metadata"`
+	HistoryComplete   bool      `json:"history_complete"`
+	EligibleForRetry  bool      `json:"eligible_for_retry"`
+	NextAction        string    `json:"next_action"`
 }
 
 type RowQuerier interface {
@@ -115,30 +111,7 @@ func (a Approval) Validate() error {
 }
 
 func LoadApproval(cfg Config) (Approval, error) {
-	if strings.TrimSpace(cfg.Operator) == "" || strings.TrimSpace(cfg.ApprovalFile) == "" {
-		return Approval{}, outboxrepair.ErrIneligible
-	}
-	f, err := os.Open(cfg.ApprovalFile)
-	if err != nil {
-		return Approval{}, outboxrepair.ErrIneligible
-	}
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
-		_ = f.Close()
-		return Approval{}, outboxrepair.ErrIneligible
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxApprovalBytes+1))
-	if err := errors.Join(err, f.Close()); err != nil || len(data) == 0 || len(data) > maxApprovalBytes {
-		return Approval{}, outboxrepair.ErrIneligible
-	}
-	var a Approval
-	if err := json.Unmarshal(data, &a, json.RejectUnknownMembers(true)); err != nil {
-		return Approval{}, outboxrepair.ErrIneligible
-	}
-	if err := a.Validate(); err != nil || a.Actor != cfg.Operator {
-		return Approval{}, outboxrepair.ErrIneligible
-	}
-	return a, nil
+	return recovery.LoadApproval(cfg.ApprovalFile, cfg.Operator, func(a Approval) string { return a.Actor }, Approval.Validate)
 }
 
 func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
@@ -208,13 +181,7 @@ func Run(ctx context.Context, file string) (Report, error) {
 	if err := CheckAccess(ctx, pool); err != nil {
 		return Report{}, err
 	}
-	var pub outbox.PublishEventV1
-	err = pool.QueryRow(ctx, `SELECT args FROM app.river_job
-		WHERE id=$1 AND kind=$2 AND queue=$3 AND state=$4 AND attempt=$5`,
-		a.JobID, outbox.Kind, outbox.Queue, a.State, a.Attempt).Scan(&pub)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Report{}, outboxrepair.ErrIneligible
-	}
+	pub, err := outboxrepair.LoadPublication(ctx, pool, a.JobID, a.State, a.Attempt)
 	if err != nil {
 		return Report{}, err
 	}
@@ -334,7 +301,6 @@ func Record(ctx context.Context, tx pgx.Tx, a Approval, evidence outboxrepair.Ev
 		return Report{}, outboxrepair.ErrIneligible
 	}
 
-	eligibleForRetry := !alreadyPublished && complete
 	var nextAction string
 	switch a.Action {
 	case ActionRetry:
@@ -354,12 +320,13 @@ func Record(ctx context.Context, tx pgx.Tx, a Approval, evidence outboxrepair.Ev
 	return Report{
 		JobID:             a.JobID,
 		Action:            a.Action,
+		StreamCreatedAt:   evidence.Created,
 		FirstSeq:          evidence.First,
 		LastSeq:           evidence.Last,
 		AcceptedSeq:       evidence.Accepted,
 		ConfirmedMetadata: c.Confirmed,
 		HistoryComplete:   complete,
-		EligibleForRetry:  eligibleForRetry,
+		EligibleForRetry:  nextAction == NextRetryOrDispose,
 		NextAction:        nextAction,
 	}, nil
 }

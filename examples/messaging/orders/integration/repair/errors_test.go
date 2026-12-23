@@ -92,6 +92,15 @@ func TestPublicationRepairDatabaseErrors(t *testing.T) {
 		defer func() { check(t, tx.Rollback(ctx)) }()
 		requireIneligible(t, repaircmd.Record(ctx, tx, missing, evidence))
 	})
+	t.Run("malformed job arguments", func(t *testing.T) {
+		_, err := admin.Exec(ctx, `UPDATE app.river_job SET args=jsonb_set(args, '{envelope_version}', '"unknown"') WHERE id=$1`, a.JobID)
+		check(t, err)
+		defer func() {
+			_, err := admin.Exec(ctx, "UPDATE app.river_job SET args=$1 WHERE id=$2", pub, a.JobID)
+			check(t, err)
+		}()
+		requireIneligible(t, preflight(t, a))
+	})
 	t.Run("preflight query failures", func(t *testing.T) {
 		for _, table := range []string{"river_job", "draft_request"} {
 			t.Run(table, func(t *testing.T) {

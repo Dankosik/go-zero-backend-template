@@ -38,6 +38,7 @@ import (
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
+	"example.com/backend/internal/platform/recovery"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/mailtest"
@@ -194,6 +195,14 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 	}
 	approvalPath := filepath.Join(workDir, "approval.json")
 	cfgPath := writeRepairConfig(t, "repair.json", broker.Recovery, "ops-invitations", approvalPath)
+	t.Run("explicit_config_required", func(t *testing.T) {
+		cmd := exec.CommandContext(ctx, repairBin)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); err == nil || stdout.Len() != 0 || strings.TrimSpace(stderr.String()) != recovery.ErrUsage.Error() {
+			t.Fatalf("missing -f: err=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+		}
+	})
 
 	invokeRepair := func(t *testing.T, cfgFile string, a eventsrepair.Approval, wantErr string) eventsrepair.Report {
 		t.Helper()
@@ -224,6 +233,11 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		}
 		var rep eventsrepair.Report
 		check(t, json.Unmarshal(stdout.Bytes(), &rep))
+		var fields map[string]json.RawMessage
+		check(t, json.Unmarshal(stdout.Bytes(), &fields))
+		if fields["eligible_for_retry"] == nil || fields["stream_created_at"] == nil {
+			t.Fatalf("missing repair decision or stream creation time in %s", stdout.String())
+		}
 		return rep
 	}
 
@@ -250,7 +264,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		ID: uuid.Must(uuid.NewV7()).String(), JobID: missingOb.jobID, EventID: missingOb.eventID,
 		State: "discarded", Attempt: 1, Actor: "intruder", Action: eventsrepair.ActionInspect, Reason: "unauthorized actor",
 	}
-	invokeRepair(t, cfgPath, denied, outboxrepair.ErrIneligible.Error())
+	invokeRepair(t, cfgPath, denied, recovery.ErrApproval.Error())
 
 	unauthNatsCfg := writeRepairConfig(t, "repair-unauth-nats.json", broker.Publisher, "ops-invitations", approvalPath)
 	validInspectMissing := eventsrepair.Approval{
@@ -315,6 +329,14 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 	recClient := connect(t, brokerSrv, broker.Recovery)
 	missingEvidence, err := outboxrepair.Inspect(ctx, recClient.JS, missingOb.pub)
 	check(t, err)
+	var streamCreated time.Time
+	if !repMissingInspect.StreamCreatedAt.Equal(missingEvidence.Created) {
+		t.Fatalf("reported creation time = %v, want %v", repMissingInspect.StreamCreatedAt, missingEvidence.Created)
+	}
+	check(t, invAdmin.QueryRow(ctx, "SELECT stream_created_at FROM app.publication_repair WHERE approval_id=$1", validInspectMissing.ID).Scan(&streamCreated))
+	if !streamCreated.Equal(missingEvidence.Created.Truncate(time.Microsecond)) {
+		t.Fatalf("journal creation time = %v, want %v", streamCreated, missingEvidence.Created)
+	}
 	interruptedConn, err := pgx.Connect(ctx, cluster.DSN("invitations_worker"))
 	check(t, err)
 	interruptedTx, err := interruptedConn.Begin(ctx)
@@ -335,9 +357,11 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		Reason: "verified absent from intact stream", DependentOutcome: "mail subscriber idle and duplicate-safe",
 	}
 	repRetry := invokeRepair(t, cfgPath, retryApproval, "")
-	if repRetry.NextAction != eventsrepair.NextMonitorRelay || !repRetry.HistoryComplete || repRetry.AcceptedSeq != 0 {
+	if repRetry.NextAction != eventsrepair.NextMonitorRelay || repRetry.EligibleForRetry || !repRetry.HistoryComplete || repRetry.AcceptedSeq != 0 {
 		t.Fatalf("unexpected retry report: %+v", repRetry)
 	}
+	expect(t, invAdmin, `SELECT state='available' AND attempt=1 AND EXISTS (SELECT FROM app.publication_repair
+		WHERE job_id=$1 AND approval_id=$2 AND action='retry') FROM app.river_job WHERE id=$1`, retryApproval.JobID, retryApproval.ID)
 	invokeRepair(t, cfgPath, retryApproval, outboxrepair.ErrIneligible.Error())
 
 	relayCtx, stopRelay := context.WithCancel(ctx)
@@ -542,6 +566,19 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		if !neverRep.HistoryComplete || !neverRep.EligibleForRetry || neverRep.NextAction != eventsrepair.NextRetryOrDispose {
 			t.Fatalf("never-attempted cancelled job should remain eligible on clean stream: %+v", neverRep)
 		}
+		dispose := eventsrepair.Approval{
+			ID: uuid.Must(uuid.NewV7()).String(), JobID: neverAttemptedOb.jobID, EventID: neverAttemptedOb.eventID,
+			State: "cancelled", Attempt: 0, Actor: "ops-invitations", Action: eventsrepair.ActionDispose,
+			Reason: "invitation revoked", DependentOutcome: "no mail required",
+		}
+		disposed := invokeRepair(t, cfgPath, dispose, "")
+		if disposed.NextAction != eventsrepair.NextDisposed || disposed.EligibleForRetry {
+			t.Fatalf("disposed job still eligible: %+v", disposed)
+		}
+		expect(t, invAdmin, `SELECT state='cancelled' AND EXISTS (SELECT FROM app.publication_repair
+			WHERE job_id=$1 AND approval_id=$2 AND action='dispose') FROM app.river_job WHERE id=$1`, dispose.JobID, dispose.ID)
+		dispose.ID, dispose.Action = uuid.Must(uuid.NewV7()).String(), eventsrepair.ActionRetry
+		invokeRepair(t, cfgPath, dispose, outboxrepair.ErrIneligible.Error())
 
 		conflictMsg, err := producer.Created(recreatedOb.eventID, uuid.Must(uuid.NewV7()).String(), time.Now().UTC())
 		check(t, err)
@@ -573,6 +610,23 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 				t.Fatalf("want SQLSTATE %s distinct from ineligible/history, got %v", code, err)
 			}
 		}
+
+		t.Run("malformed_arguments", func(t *testing.T) {
+			_, err := invAdmin.Exec(ctx, `UPDATE app.river_job SET args=jsonb_set(args, '{envelope_version}', '"unknown"') WHERE id=$1`, a.JobID)
+			check(t, err)
+			defer func() {
+				_, err := invAdmin.Exec(ctx, "UPDATE app.river_job SET args=$1 WHERE id=$2", dbErrOb.pub, a.JobID)
+				check(t, err)
+			}()
+			tx, err := invWorkerPool.Begin(ctx)
+			check(t, err)
+			defer func() { check(t, tx.Rollback(ctx)) }()
+			if _, err := eventsrepair.Record(ctx, tx, a, dbErrEvidence); !errors.Is(err, outboxrepair.ErrIneligible) {
+				t.Errorf("malformed locked job: %v, want ineligible", err)
+			}
+			invokeRepair(t, cfgPath, a, outboxrepair.ErrIneligible.Error())
+			expect(t, invAdmin, "SELECT NOT EXISTS (SELECT FROM app.publication_repair WHERE approval_id=$1)", a.ID)
+		})
 
 		t.Run("missing_table", func(t *testing.T) {
 			_, err := invAdmin.Exec(ctx, "ALTER TABLE app.publication_repair RENAME TO publication_repair_unavailable")

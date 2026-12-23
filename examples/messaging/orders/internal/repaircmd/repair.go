@@ -79,13 +79,7 @@ func Run(ctx context.Context, file string) (repair.Evidence, error) {
 		return repair.Evidence{}, err
 	}
 	defer pool.Close()
-	var pub outbox.PublishEventV1
-	err = pool.QueryRow(ctx, `SELECT args FROM app.river_job
-		WHERE id=$1 AND kind=$2 AND queue=$3 AND state=$4 AND attempt=$5`,
-		a.JobID, outbox.Kind, outbox.Queue, a.State, a.Attempt).Scan(&pub)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return repair.Evidence{}, repair.ErrIneligible
-	}
+	pub, err := repair.LoadPublication(ctx, pool, a.JobID, a.State, a.Attempt)
 	if err != nil {
 		return repair.Evidence{}, err
 	}
