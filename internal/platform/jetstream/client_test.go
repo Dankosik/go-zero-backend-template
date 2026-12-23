@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -42,26 +43,26 @@ func TestConfigRequiresOneTLSAuthorityAndRoleInbox(t *testing.T) {
 	} {
 		cfg := good
 		cfg.URL = bad
-		if _, err := Open(t.Context(), cfg); !errors.Is(err, ErrConfig) {
+		if err := failedOpen(t, t.Context(), cfg); !errors.Is(err, ErrConfig) {
 			t.Fatal("invalid address was accepted")
 		}
 	}
 	for _, prefix := range []string{"", "_INBOX", "_INBOX.*", "_INBOX.other.>", "_INBOX.example\r\n"} {
 		cfg := good
 		cfg.InboxPrefix = prefix
-		if _, err := Open(t.Context(), cfg); !errors.Is(err, ErrConfig) {
+		if err := failedOpen(t, t.Context(), cfg); !errors.Is(err, ErrConfig) {
 			t.Fatal("invalid reply prefix was accepted")
 		}
 	}
-	if _, err := Open(t.Context(), good); !errors.Is(err, ErrUnavailable) || err.Error() != ErrUnavailable.Error() {
+	if err := failedOpen(t, t.Context(), good); !errors.Is(err, ErrUnavailable) || err.Error() != ErrUnavailable.Error() {
 		t.Fatal("invalid PEM must return a bounded error")
 	}
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := Open(cancelled, good); !errors.Is(err, context.Canceled) {
+	if err := failedOpen(t, cancelled, good); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if _, err := Open(cancelled, Config{}); !errors.Is(err, context.Canceled) || errors.Is(err, ErrConfig) {
+	if err := failedOpen(t, cancelled, Config{}); !errors.Is(err, context.Canceled) || errors.Is(err, ErrConfig) {
 		t.Fatal("pre-canceled context with invalid config must return context.Canceled")
 	}
 }
@@ -131,7 +132,6 @@ type fakeNATSServer struct {
 	tlsCfg           *tls.Config
 	cfg              Config
 	mode             fakeMode
-	reconnectDelay   time.Duration
 	reached          chan struct{}
 	release          chan struct{}
 	releaseOnce      sync.Once
@@ -335,9 +335,9 @@ func (s *fakeNATSServer) handle(raw net.Conn, attempt int32) {
 		_, _ = io.WriteString(raw, fakeInfoLine)
 		return
 	}
-	if s.mode == fakeSlowReconnect && attempt > 1 && s.reconnectDelay > 0 {
+	if s.mode == fakeSlowReconnect && attempt > 1 {
 		select {
-		case <-time.After(s.reconnectDelay):
+		case <-time.After(350 * time.Millisecond):
 		case <-s.release:
 			return
 		}
@@ -475,6 +475,103 @@ func (s *fakeNATSServer) waitEOFOrRelease(conn net.Conn) {
 	}
 }
 
+type openResult struct {
+	client *Client
+	err    error
+}
+
+func startOpen(ctx context.Context, cfg Config) <-chan openResult {
+	done := make(chan openResult, 1)
+	go func() {
+		c, err := Open(ctx, cfg)
+		done <- openResult{c, err}
+	}()
+	return done
+}
+
+func failedOpen(t *testing.T, ctx context.Context, cfg Config) error {
+	t.Helper()
+	c, err := Open(ctx, cfg)
+	requireNoClient(t, c)
+	return err
+}
+
+func requireNoClient(t *testing.T, c *Client) {
+	t.Helper()
+	if c != nil {
+		if c.Conn != nil {
+			t.Cleanup(c.Conn.Close)
+		}
+		t.Fatal("failed Open returned a non-nil client")
+	}
+}
+
+type pendingDeadline struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c pendingDeadline) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func TestOpenTCPDial(t *testing.T) {
+	srv := startFakeNATS(t, newTestPKI(t), fakeHealthy)
+	t.Run("cancel_before_connect", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		tcp := &net.Dialer{ControlContext: func(dial context.Context, _, _ string, _ syscall.RawConn) error {
+			cancel()
+			return dial.Err()
+		}}
+		c, err := openWithDialer(ctx, srv.cfg, tcp)
+		requireNoClient(t, c)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("TCP cancellation = %v, want context.Canceled", err)
+		}
+	})
+	t.Run("internal_timeout_with_live_parent", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		tcp := &net.Dialer{ControlContext: func(dial context.Context, _, _ string, _ syscall.RawConn) error {
+			<-dial.Done()
+			return dial.Err()
+		}}
+		start := time.Now()
+		c, err := openWithDialer(ctx, srv.cfg, tcp)
+		requireNoClient(t, c)
+		if ctx.Err() != nil || !errors.Is(err, ErrUnavailable) || time.Since(start) < openTimeout {
+			t.Fatalf("TCP timeout = %v with parent %v after %v", err, ctx.Err(), time.Since(start))
+		}
+	})
+	for _, tc := range []struct {
+		name  string
+		cause error
+		want  error
+	}{
+		{"socket_deadline_before_parent_timer", os.ErrDeadlineExceeded, context.DeadlineExceeded},
+		{"refused_before_parent_timer", syscall.ECONNREFUSED, ErrUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := pendingDeadline{t.Context(), time.Now().Add(100 * time.Millisecond)}
+			tcp := &net.Dialer{ControlContext: func(dial context.Context, _, _ string, _ syscall.RawConn) error {
+				deadline, ok := dial.Deadline()
+				if !ok || !deadline.Equal(ctx.deadline) {
+					t.Errorf("dial deadline = %v, want %v", deadline, ctx.deadline)
+				}
+				time.Sleep(time.Until(ctx.deadline))
+				return tc.cause
+			}}
+			c, err := openWithDialer(ctx, srv.cfg, tcp)
+			requireNoClient(t, c)
+			if ctx.Err() != nil || !errors.Is(err, tc.want) {
+				t.Fatalf("TCP dial = %v with parent %v, want %v", err, ctx.Err(), tc.want)
+			}
+		})
+	}
+	if got := srv.accepts.Load(); got != 0 {
+		t.Fatalf("accepted %d connections during failed TCP dials", got)
+	}
+}
+
 func TestOpenCancellationAndDeadline(t *testing.T) {
 	pki := newTestPKI(t)
 
@@ -524,7 +621,6 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 
 	t.Run("runtime_reconnect_outlives_canceled_short_startup_deadline", func(t *testing.T) {
 		srv := startFakeNATS(t, pki, fakeSlowReconnect)
-		srv.reconnectDelay = 350 * time.Millisecond
 		startup, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
 		c, err := Open(startup, srv.cfg)
 		cancel()
@@ -554,24 +650,18 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 		srv := startFakeNATS(t, pki, fakeHealthy)
 		canceled, cancel := context.WithCancel(t.Context())
 		cancel()
-		if c, err := Open(canceled, srv.cfg); !errors.Is(err, context.Canceled) || errors.Is(err, ErrUnavailable) {
-			if c != nil {
-				c.Conn.Close()
-			}
+		if err := failedOpen(t, canceled, srv.cfg); !errors.Is(err, context.Canceled) || errors.Is(err, ErrUnavailable) {
 			t.Fatalf("pre-canceled Open = %v, want context.Canceled", err)
 		}
 		expired, expireCancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 		defer expireCancel()
-		if c, err := Open(expired, srv.cfg); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrUnavailable) {
-			if c != nil {
-				c.Conn.Close()
-			}
+		if err := failedOpen(t, expired, srv.cfg); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrUnavailable) {
 			t.Fatalf("pre-expired Open = %v, want context.DeadlineExceeded", err)
 		}
 		if got := srv.accepts.Load(); got != 0 {
 			t.Fatalf("pre-done context dialed %d times, want 0", got)
 		}
-		if conn, err := newStartupDialer(canceled).Dial("tcp", srv.ln.Addr().String()); !errors.Is(err, context.Canceled) {
+		if conn, err := newStartupDialer(canceled, &net.Dialer{}).Dial("tcp", srv.ln.Addr().String()); !errors.Is(err, context.Canceled) || conn != nil {
 			if conn != nil {
 				_ = conn.Close()
 			}
@@ -631,19 +721,14 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 		t.Run(tc.name+"_canceled", func(t *testing.T) {
 			srv := startFakeNATS(t, pki, tc.mode)
 			ctx, cancel := context.WithCancel(t.Context())
-			done := make(chan error, 1)
-			go func() {
-				c, err := Open(ctx, srv.cfg)
-				if c != nil {
-					c.Conn.Close()
-				}
-				done <- err
-			}()
+			done := startOpen(ctx, srv.cfg)
 			srv.waitReached(t)
 			tc.check(t, srv)
 			cancelAt := time.Now()
 			cancel()
-			err := <-done
+			result := <-done
+			requireNoClient(t, result.client)
+			err := result.err
 			if !errors.Is(err, context.Canceled) || errors.Is(err, ErrUnavailable) {
 				t.Fatalf("%s cancel = %v, want context.Canceled", tc.name, err)
 			}
@@ -661,18 +746,13 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 			srv := startFakeNATS(t, pki, tc.mode)
 			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 			defer cancel()
-			done := make(chan error, 1)
 			start := time.Now()
-			go func() {
-				c, err := Open(ctx, srv.cfg)
-				if c != nil {
-					c.Conn.Close()
-				}
-				done <- err
-			}()
+			done := startOpen(ctx, srv.cfg)
 			srv.waitReached(t)
 			tc.check(t, srv)
-			err := <-done
+			result := <-done
+			requireNoClient(t, result.client)
+			err := result.err
 			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrUnavailable) {
 				t.Fatalf("%s deadline = %v, want context.DeadlineExceeded", tc.name, err)
 			}
@@ -692,12 +772,9 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 			srv := startFakeNATS(t, pki, fakeDropAfterConnectPong)
 			ctx, cancel := context.WithTimeout(t.Context(), 1200*time.Millisecond)
 			start := time.Now()
-			c, err := Open(ctx, srv.cfg)
+			err := failedOpen(t, ctx, srv.cfg)
 			elapsed := time.Since(start)
 			cancel()
-			if c != nil {
-				c.Conn.Close()
-			}
 			if !srv.sawConnect.Load() {
 				t.Fatal("did not reach CONNECT PONG")
 			}
@@ -717,10 +794,7 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 			srv := startFakeNATS(t, pki, fakePermErrOnFlush)
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
-			c, err := Open(ctx, srv.cfg)
-			if c != nil {
-				c.Conn.Close()
-			}
+			err := failedOpen(t, ctx, srv.cfg)
 			if !srv.sawSub.Load() || !srv.sawFlushPing.Load() {
 				t.Fatal("did not reach Flush stage")
 			}
@@ -735,13 +809,8 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 			for range 20 {
 				srv := startFakeNATS(t, pki, fakePermErrThenDropOnFlush)
 				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-				c, err := Open(ctx, srv.cfg)
+				err := failedOpen(t, ctx, srv.cfg)
 				cancel()
-				if c != nil {
-					c.Conn.Close()
-					srv.close()
-					t.Fatal("accepted unauthorized inbox when broker dropped right after PONG")
-				}
 				if !errors.Is(err, ErrUnavailable) || err.Error() != ErrUnavailable.Error() ||
 					errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					srv.close()
@@ -756,11 +825,8 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			start := time.Now()
-			c, err := Open(ctx, srv.cfg)
+			err := failedOpen(t, ctx, srv.cfg)
 			elapsed := time.Since(start)
-			if c != nil {
-				c.Conn.Close()
-			}
 			if !srv.sawSub.Load() || !srv.sawFlushPing.Load() {
 				t.Fatal("did not reach Flush stage")
 			}
@@ -780,10 +846,7 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 			cfg.CAFile = otherPKI.caFile
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
-			c, err := Open(ctx, cfg)
-			if c != nil {
-				c.Conn.Close()
-			}
+			err := failedOpen(t, ctx, cfg)
 			if !errors.Is(err, ErrUnavailable) || err.Error() != ErrUnavailable.Error() ||
 				errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("tls failure = %v, want ErrUnavailable", err)
@@ -800,17 +863,12 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 				} {
 					srv := startFakeNATS(t, pki, mode)
 					ctx, cancel := context.WithCancel(t.Context())
-					done := make(chan error, 1)
-					go func() {
-						c, err := Open(ctx, srv.cfg)
-						if c != nil {
-							c.Conn.Close()
-						}
-						done <- err
-					}()
+					done := startOpen(ctx, srv.cfg)
 					srv.waitReached(t)
 					if mode == fakeDropAfterConnectPong || mode == fakeDropDuringFlush {
-						err := <-done
+						result := <-done
+						requireNoClient(t, result.client)
+						err := result.err
 						cancel()
 						if !errors.Is(err, ErrUnavailable) {
 							srv.close()
@@ -818,7 +876,9 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 						}
 					} else {
 						cancel()
-						if err := <-done; !errors.Is(err, context.Canceled) {
+						result := <-done
+						requireNoClient(t, result.client)
+						if err := result.err; !errors.Is(err, context.Canceled) {
 							srv.close()
 							t.Fatalf("mode %d cancel = %v, want context.Canceled", mode, err)
 						}
@@ -859,11 +919,8 @@ func TestOpenInternalTimeoutWithLiveParent(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			start := time.Now()
-			c, err := Open(ctx, srv.cfg)
+			err := failedOpen(t, ctx, srv.cfg)
 			elapsed := time.Since(start)
-			if c != nil {
-				c.Conn.Close()
-			}
 			if ctx.Err() != nil {
 				t.Fatalf("parent ended unexpectedly: %v", ctx.Err())
 			}

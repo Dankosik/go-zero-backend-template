@@ -380,6 +380,37 @@ func (p *stageProxy) waitClientClosed(t *testing.T) {
 	}
 }
 
+type openResult struct {
+	client *jetstream.Client
+	err    error
+}
+
+func startOpen(ctx context.Context, cfg jetstream.Config) <-chan openResult {
+	done := make(chan openResult, 1)
+	go func() {
+		c, err := jetstream.Open(ctx, cfg)
+		done <- openResult{c, err}
+	}()
+	return done
+}
+
+func failedOpen(t *testing.T, ctx context.Context, cfg jetstream.Config) error {
+	t.Helper()
+	c, err := jetstream.Open(ctx, cfg)
+	requireNoClient(t, c)
+	return err
+}
+
+func requireNoClient(t *testing.T, c *jetstream.Client) {
+	t.Helper()
+	if c != nil {
+		if c.Conn != nil {
+			t.Cleanup(c.Conn.Close)
+		}
+		t.Fatal("failed Open returned a non-nil client")
+	}
+}
+
 func TestOpenStartupControlAndPause(t *testing.T) {
 	s := broker.Start(t)
 	cfg := s.Config(broker.Publisher)
@@ -424,10 +455,7 @@ func TestOpenStartupControlAndPause(t *testing.T) {
 		canceled, cancel := context.WithCancel(t.Context())
 		cancel()
 		start := time.Now()
-		if c, err := jetstream.Open(canceled, cfg); !errors.Is(err, context.Canceled) || errors.Is(err, jetstream.ErrUnavailable) {
-			if c != nil {
-				c.Conn.Close()
-			}
+		if err := failedOpen(t, canceled, cfg); !errors.Is(err, context.Canceled) || errors.Is(err, jetstream.ErrUnavailable) {
 			t.Fatalf("pre-canceled Open = %v, want context.Canceled", err)
 		}
 		if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
@@ -436,10 +464,7 @@ func TestOpenStartupControlAndPause(t *testing.T) {
 
 		expired, expireCancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 		defer expireCancel()
-		if c, err := jetstream.Open(expired, cfg); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, jetstream.ErrUnavailable) {
-			if c != nil {
-				c.Conn.Close()
-			}
+		if err := failedOpen(t, expired, cfg); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, jetstream.ErrUnavailable) {
 			t.Fatalf("pre-expired Open = %v, want context.DeadlineExceeded", err)
 		}
 	})
@@ -451,11 +476,8 @@ func TestOpenStartupControlAndPause(t *testing.T) {
 		timer := time.AfterFunc(100*time.Millisecond, cancel)
 		defer timer.Stop()
 		start := time.Now()
-		c, err := jetstream.Open(ctx, cfg)
+		err := failedOpen(t, ctx, cfg)
 		elapsed := time.Since(start)
-		if c != nil {
-			c.Conn.Close()
-		}
 		if !errors.Is(err, context.Canceled) || errors.Is(err, jetstream.ErrUnavailable) {
 			t.Fatalf("paused cancel Open = %v (elapsed %v), want context.Canceled", err, elapsed)
 		}
@@ -469,11 +491,8 @@ func TestOpenStartupControlAndPause(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
 		defer cancel()
 		start := time.Now()
-		c, err := jetstream.Open(ctx, cfg)
+		err := failedOpen(t, ctx, cfg)
 		elapsed := time.Since(start)
-		if c != nil {
-			c.Conn.Close()
-		}
 		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, jetstream.ErrUnavailable) {
 			t.Fatalf("paused deadline Open = %v (elapsed %v), want context.DeadlineExceeded", err, elapsed)
 		}
@@ -487,11 +506,8 @@ func TestOpenStartupControlAndPause(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		start := time.Now()
-		c, err := jetstream.Open(ctx, cfg)
+		err := failedOpen(t, ctx, cfg)
 		elapsed := time.Since(start)
-		if c != nil {
-			c.Conn.Close()
-		}
 		if ctx.Err() != nil {
 			t.Fatalf("parent context unexpectedly ended: %v", ctx.Err())
 		}
@@ -602,20 +618,15 @@ func TestOpenStartupStages(t *testing.T) {
 		t.Run(tc.name+"_canceled", func(t *testing.T) {
 			p := startStageProxy(t, baseCfg, tc.stage)
 			ctx, cancel := context.WithCancel(t.Context())
-			done := make(chan error, 1)
 			start := time.Now()
-			go func() {
-				c, err := jetstream.Open(ctx, p.cfg)
-				if c != nil {
-					c.Conn.Close()
-				}
-				done <- err
-			}()
+			done := startOpen(ctx, p.cfg)
 			p.waitReached(t)
 			tc.check(t, p)
 			cancelAt := time.Now()
 			cancel()
-			err := <-done
+			result := <-done
+			requireNoClient(t, result.client)
+			err := result.err
 			cancelLatency := time.Since(cancelAt)
 			if !errors.Is(err, context.Canceled) || errors.Is(err, jetstream.ErrUnavailable) {
 				t.Fatalf("%s cancel = %v (total %v, after cancel %v), want context.Canceled", tc.name, err, time.Since(start), cancelLatency)
@@ -634,18 +645,13 @@ func TestOpenStartupStages(t *testing.T) {
 			p := startStageProxy(t, baseCfg, tc.stage)
 			ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
 			defer cancel()
-			done := make(chan error, 1)
 			start := time.Now()
-			go func() {
-				c, err := jetstream.Open(ctx, p.cfg)
-				if c != nil {
-					c.Conn.Close()
-				}
-				done <- err
-			}()
+			done := startOpen(ctx, p.cfg)
 			p.waitReached(t)
 			tc.check(t, p)
-			err := <-done
+			result := <-done
+			requireNoClient(t, result.client)
+			err := result.err
 			elapsed := time.Since(start)
 			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, jetstream.ErrUnavailable) {
 				t.Fatalf("%s deadline = %v (elapsed %v), want context.DeadlineExceeded", tc.name, err, elapsed)
@@ -666,11 +672,8 @@ func TestOpenStartupStages(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		start := time.Now()
-		c, err := jetstream.Open(ctx, p.cfg)
+		err := failedOpen(t, ctx, p.cfg)
 		elapsed := time.Since(start)
-		if c != nil {
-			c.Conn.Close()
-		}
 		if !p.sawSub.Load() || !p.sawFlushPing.Load() {
 			t.Fatal("flush internal timeout did not reach Flush stage")
 		}
@@ -692,12 +695,9 @@ func TestOpenStartupStages(t *testing.T) {
 			p := startStageProxy(t, baseCfg, stageDropAfterConnectPong)
 			ctx, cancel := context.WithTimeout(t.Context(), 1200*time.Millisecond)
 			start := time.Now()
-			c, err := jetstream.Open(ctx, p.cfg)
+			err := failedOpen(t, ctx, p.cfg)
 			elapsed := time.Since(start)
 			cancel()
-			if c != nil {
-				c.Conn.Close()
-			}
 			if !p.sawConnectPong.Load() {
 				t.Fatal("drop test did not reach CONNECT PONG")
 			}
@@ -717,11 +717,8 @@ func TestOpenStartupStages(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
 		start := time.Now()
-		c, err := jetstream.Open(ctx, p.cfg)
+		err := failedOpen(t, ctx, p.cfg)
 		elapsed := time.Since(start)
-		if c != nil {
-			c.Conn.Close()
-		}
 		if !p.sawSub.Load() || !p.sawFlushPing.Load() {
 			t.Fatal("drop test did not reach Flush stage")
 		}
@@ -739,10 +736,7 @@ func TestOpenStartupStages(t *testing.T) {
 		cfg.InboxPrefix = s.Config(broker.Subscriber).InboxPrefix
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
-		c, err := jetstream.Open(ctx, cfg)
-		if c != nil {
-			c.Conn.Close()
-		}
+		err := failedOpen(t, ctx, cfg)
 		if !errors.Is(err, jetstream.ErrUnavailable) || err.Error() != jetstream.ErrUnavailable.Error() ||
 			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("wrong inbox prefix Open = %v, want ErrUnavailable", err)
@@ -758,10 +752,7 @@ func TestOpenStartupStages(t *testing.T) {
 		cfg.CAFile = filepath.Join(otherDir, "ca.pem")
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
-		c, err := jetstream.Open(ctx, cfg)
-		if c != nil {
-			c.Conn.Close()
-		}
+		err := failedOpen(t, ctx, cfg)
 		if !errors.Is(err, jetstream.ErrUnavailable) || err.Error() != jetstream.ErrUnavailable.Error() ||
 			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("wrong CA Open = %v, want ErrUnavailable", err)
@@ -779,10 +770,7 @@ func TestOpenStartupStages(t *testing.T) {
 		cfg.URL = "tls://" + addr
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
-		c, err := jetstream.Open(ctx, cfg)
-		if c != nil {
-			c.Conn.Close()
-		}
+		err = failedOpen(t, ctx, cfg)
 		if !errors.Is(err, jetstream.ErrUnavailable) || err.Error() != jetstream.ErrUnavailable.Error() ||
 			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("closed port Open = %v, want ErrUnavailable", err)
