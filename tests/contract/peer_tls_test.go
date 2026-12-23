@@ -128,7 +128,7 @@ func requireUnavailable(t *testing.T, ch *grpc.ClientConn) {
 }
 
 func TestProtectedPeer(t *testing.T) {
-	c := local.Config{Profile: "local", ListenOn: os.Getenv("TEST_RATES_ADDRESS"), TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 2}
+	c := local.Config{Profile: "local", ListenOn: os.Getenv("TEST_RATES_ADDRESS"), TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 1}
 	if c.ListenOn != "" {
 		serveProtectedRates(t, c, os.Getenv("TEST_RATES_DIR"))
 		return
@@ -248,11 +248,22 @@ func TestProtectedPeer(t *testing.T) {
 	if err != nil || len(header.Get("admitted")) != 1 {
 		t.Fatalf("missing admission confirmation: %v", err)
 	}
+	checkRefusal := func(want codes.Code) {
+		t.Helper()
+		var trailer metadata.MD
+		reply, err := client.GetRate(t.Context(), req, grpc.Trailer(&trailer))
+		outcome := trailer.Get("write-outcome")
+		if reply != nil || status.Code(err) != want || len(outcome) != 1 || outcome[0] != "uncommitted" {
+			t.Fatalf("expected %s refusal before handler entry, got %v, %v, trailer %v", want, reply, err, trailer)
+		}
+	}
+	checkRefusal(codes.ResourceExhausted)
 	server.signal(t)
 	var got ratesv1.GetRateResponse
 	if err := active.RecvMsg(&got); err != nil || got.GetRateBps() != 250 {
 		t.Fatalf("lost admitted lookup: %v", err)
 	}
+	checkRefusal(codes.Unavailable)
 	awaitReady(t, c.ListenOn, 503)
 	requireUnavailable(t, conn)
 	server.wait(t)

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/renameio/v2"
 	"github.com/google/uuid"
 
 	"example.com/backend/internal/platform/jetstream"
@@ -102,8 +103,7 @@ func TestMessagingPressure(t *testing.T) {
 		check(t, admin.QueryRow(ctx, `SELECT sum(size)::bigint, pg_size_bytes(current_setting('wal_segment_size')) FROM pg_ls_waldir()`).Scan(&wal, &segment))
 		data, err := json.Marshal(map[string]any{"ObservedAt": sampled, "FreeBytes": free, "WALBytes": wal})
 		check(t, err)
-		check(t, os.WriteFile(probe+".tmp", data, 0o600))
-		check(t, os.Rename(probe+".tmp", probe))
+		check(t, renameio.WriteFile(probe, data, 0o600, renameio.WithTempDir(filepath.Dir(probe))))
 	}
 	refresh()
 	interval := max(int64(250), 2*time.Since(sampled).Milliseconds())

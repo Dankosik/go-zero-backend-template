@@ -10,12 +10,12 @@ import (
 	"strings"
 
 	"github.com/zeromicro/go-zero/core/conf"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v2"
 	kyaml "sigs.k8s.io/yaml"
 )
 
 func Load(file string, config any) error {
-	data, err := ReadYAML(file, config)
+	data, err := readYAML(file, config)
 	if err != nil {
 		return err
 	}
@@ -23,7 +23,7 @@ func Load(file string, config any) error {
 }
 
 func LoadWithOptional(file string, config any) error {
-	data, err := ReadYAML(file, config)
+	data, err := readYAML(file, config)
 	if err != nil {
 		return err
 	}
@@ -36,7 +36,7 @@ func LoadWithOptional(file string, config any) error {
 	return nil
 }
 
-func ReadYAML(file string, config any) ([]byte, error) {
+func readYAML(file string, config any) ([]byte, error) {
 	ext := strings.ToLower(filepath.Ext(file))
 	if ext != ".yaml" && ext != ".yml" {
 		return nil, errors.New("expected a .yaml or .yml configuration")

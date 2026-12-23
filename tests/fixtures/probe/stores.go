@@ -22,6 +22,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/renameio/v2"
 )
 
 const (
@@ -44,8 +46,9 @@ func IssueTLS(t *testing.T, root string, servers ...string) []byte {
 	write := func(t *testing.T, path string, b []byte) {
 		t.Helper()
 		check(t, os.MkdirAll(filepath.Dir(path), 0o755))
-		check(t, os.WriteFile(path+".next", b, 0o644))
-		check(t, os.Rename(path+".next", path))
+		version := path + "." + rand.Text()
+		check(t, os.WriteFile(version, b, 0o644))
+		check(t, renameio.Symlink(filepath.Base(version), path))
 	}
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	check(t, err)

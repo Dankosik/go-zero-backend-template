@@ -35,10 +35,11 @@ const (
 )
 
 type Server struct {
-	dir     string
-	address string
-	cmd     *exec.Cmd
-	done    chan error
+	MonitorURL string
+	dir        string
+	address    string
+	cmd        *exec.Cmd
+	done       chan error
 }
 
 func Start(t testing.TB) *Server {
@@ -105,6 +106,34 @@ func StartInvitations(t testing.TB) *Server {
 	s.provision(t, "stream", "add", "--config=advisories.json")
 	s.provision(t, "consumer", "add", "INVITATIONS", "--config=audit.json")
 	s.provision(t, "consumer", "add", "INVITATIONS", "--config=mail.json")
+	return s
+}
+
+func StartPayments(t testing.TB) *Server {
+	t.Helper()
+	s := prepare(t, false)
+	names := strings.NewReplacer(
+		"orders.drafted.v1", "payments.outcome.v1",
+		"ORDERS", "PAYMENTS",
+		"AUDIT_ORDER_DRAFTED", "INVENTORY_PAYMENT_OUTCOME",
+	)
+	for _, file := range []string{"nats.conf", "publication.conf", "orders.json", "audit.json", "advisories.json"} {
+		path := filepath.Join(s.dir, file)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if file == "nats.conf" {
+			data = append(data, "\nhttp: \"127.0.0.1:-1\"\n"...)
+		}
+		if err := os.WriteFile(path, []byte(names.Replace(string(data))), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Restart(t)
+	s.provision(t, "stream", "add", "--config=orders.json")
+	s.provision(t, "stream", "add", "--config=advisories.json")
+	s.provision(t, "consumer", "add", "PAYMENTS", "--config=audit.json")
 	return s
 }
 
@@ -190,9 +219,12 @@ func (s *Server) Restart(t testing.TB) {
 	path := filepath.Join(s.dir, fmt.Sprintf("nats-server_%d.ports", cmd.Process.Pid))
 	deadline := time.After(8 * time.Second)
 	for {
-		var ports struct{ Nats []string }
+		var ports struct{ Nats, Monitoring []string }
 		if b, err := os.ReadFile(path); err == nil && json.Unmarshal(b, &ports) == nil && len(ports.Nats) == 1 {
 			s.address = ports.Nats[0]
+			if len(ports.Monitoring) == 1 {
+				s.MonitorURL = ports.Monitoring[0]
+			}
 			return
 		}
 		select {

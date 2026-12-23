@@ -15,12 +15,14 @@ Inventory owns fungible stock quantities (`available bigint >= 0`), individual h
    * **Agreed payment contract (Option A).** Within a tenant, one reservation permits one logical payment. Payment settlement authorizes `Confirm` (`payment_settled`); a definitive refusal, cancellation, reversal or pre-payment cancellation of that payment authorizes `Release`. A new payment attempt after refusal requires a new reservation (`H2`); a late outcome for `H1` targets `H1` by `(reservation_id, order_id)` and cannot close `H2`. Unknown payment outcome, temporary absence during reconciliation, timeout or local hold age (`created_at`) alone never authorize `Release`: `ValidReason` rejects `"timeout"` and `"expired"`, and proof of payment outcome must come from a trusted workflow owner (`handler.Authenticate` + `stock.Authorizer`) — a client-supplied `reason` string alone proves nothing.
 3. **Monolith, microservices and multi-SKU extension.**
    * In a monolith, call `store.Reserve` / `Confirm` / `Release` directly or compose `stock.ReserveTx` / `ConfirmTx` / `ReleaseTx` inside a shared `pgx.Tx` alongside River jobs or order writes (or attach `Store.AfterReserve` / `Store.AfterDecision`).
-   * Across services, mount [`internal/handler`](internal/handler/reservations.go) behind [`internal/platform/identity/bearer`](../../internal/platform/identity/bearer/), wrap `stock.Store` in a delegated RPC server as in [Booking RPC](../booking/rpc/README.md), or call `ConfirmTx` / `ReleaseTx` inside an [Inbox](../../internal/platform/inbox/README.md) transaction with [Outbox](../../internal/platform/outbox/README.md).
+   * Across services, mount [`internal/handler`](internal/handler/reservations.go) behind [`internal/platform/identity/bearer`](../../internal/platform/identity/bearer/), wrap `stock.Store` in a delegated RPC server as in [Booking RPC](../booking/rpc/README.md), or adopt the [`events/`](events/subscriber/subscriber.go) Inbox consumer (`payments.outcome.v1` on stream `PAYMENTS`) together with [Payments `events/`](../payments/README.md#monolith-and-microservices-wiring). The `events/` extension provisions `inventory_worker` without River (`roles=app,worker`, [00002_inbox.sql](events/migrations/00002_inbox.sql), [events/verify.sql](events/verify.sql)), binds durable `INVENTORY_PAYMENT_OUTCOME`, commits `app.inbox` + `stock.ConfirmTx` / `stock.ReleaseTx` (`Key = event_id`, `EvidenceRef = "payment:<payment_id>:<event_id>"`) before `DoubleAck`, quarantines conflicting/duplicate-key outcomes, and ships [inbox-reconcile](events/cmd/inbox-reconcile/main.go) and [inbox-redrive](events/cmd/inbox-redrive/main.go).
    * The base schema holds one SKU per reservation (matching [Orders](../messaging/orders/migrations/00001_drafts.sql)). Products that need multi-SKU baskets can move `(sku, quantity)` into a child `stock_reservation_line` table and lock `stock_item` rows with `ORDER BY sku FOR NO KEY UPDATE` on both reserve and release, following the lock-order check in [`TestStock/multiple_items`](../../tests/integration/testdata/probe/stock_test.go).
 
 ## Copy into a product
 
-Start at the repository root with Go from `go.mod` on `PATH`.
+### Standalone Inventory
+
+Start at the repository root with Go from `go.mod` on `PATH`. This path needs only an application role and a migrator. For payment events, use the [two-service recipe](#inventory-and-payments-saga) in a fresh directory.
 
 ```sh
 set -e
@@ -51,14 +53,62 @@ go build -mod=readonly -o "$bin/migrate" "./$app/cmd/migrate"
 (cd "$app" && "$bin/migrate" --plan)
 ```
 
-Supply your own `stock.Authorizer`, caller authentication (`handler.Authenticate`), stock catalog seeding and server wiring (`web.NewProtectedWithMiddleware` or `peer.NewTLSServer`). Provision PostgreSQL with [deploy/postgres.sql](../../deploy/postgres.sql) (`-v owner=inventory -v roles=app`) and run `"$bin/migrate"` from `$app` under `inventory_migrator` (`search_path = app, pg_temp`), which applies migrations and runs `verify.sql`, before granting `CONNECT` to `inventory_app`.
+Supply your own `stock.Authorizer`, caller authentication (`handler.Authenticate`), stock catalog seeding and server wiring (`web.NewProtectedWithMiddleware`). Provision PostgreSQL with [deploy/postgres.sql](../../deploy/postgres.sql) using `-v owner=inventory -v roles=app`. Set `DATA_ADDRESS`, `DATA_CA_FILE` and `DATA_PASSWORD_FILE` for `inventory_migrator`. Run `(cd "$app" && "$bin/migrate")` to apply the schema and run `verify.sql` before granting `CONNECT` on `inventory` to `inventory_app`.
+
+### Inventory and Payments Saga
+
+Start again at the template root with the pinned Go and Buf tools available. The [adoption test](../../tests/adoption/saga_adoption_test.go) copies both services, their unit tests and the selected platform sources. The only generated binding is the [Payments event](../payments/events/api/events/payments/events/v1/payment_outcome.proto). Rewrite both Go imports and the Buf module mapping before generating it. The HTTP wiring is handwritten and needs no goctl step.
+
+```sh
+set -e
+just tools
+export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local
+product=$(mktemp -d)
+bin=$(mktemp -d)
+mkdir -p "$product/services" "$product/internal/platform" "$product/deploy"
+cp LICENSE go.mod go.sum "$product/"
+cp deploy/postgres.sql "$product/deploy/"
+tar -C examples --exclude='*/integration' --exclude='payments/events/gen' -cf - inventory payments |
+  tar -C "$product/services" -xf -
+tar -C internal/platform --exclude='*_test.go' -cf - endpoint event idempotency \
+  inbox/consume inbox/reconcile inbox/redrive jetstream jobs outbox/record outbox/relay \
+  postgres recovery runtime telemetry web | tar -C "$product/internal/platform" -xf -
+cd "$product"
+go mod edit -module=example.org/acme
+find services internal \( -name '*.go' -o -name buf.gen.yaml \) -exec perl -pi -e \
+  's!example\.com/backend/examples/(inventory|payments)!example.org/acme/services/$1!g; s!example\.com/backend/!example.org/acme/!g' {} +
+(cd services/payments/events && buf generate api/events)
+go mod tidy
+go mod verify
+go test -mod=readonly -race -count=1 ./services/...
+for owner in inventory payments; do
+  go build -mod=readonly -o "$bin/$owner-migrate" "./services/$owner/events/cmd/migrate"
+done
+go build -mod=readonly -o "$bin/" ./services/payments/cmd/api \
+  ./services/payments/events/cmd/worker ./services/payments/events/cmd/relay \
+  ./services/payments/events/cmd/payment-recover ./services/inventory/events/cmd/subscriber \
+  ./services/inventory/events/cmd/inbox-reconcile ./services/inventory/events/cmd/inbox-redrive
+```
+
+Provision each database separately with `deploy/postgres.sql`, set login passwords and supply the endpoint, CA and matching migrator password file as above. Run each binary from its service root so it reads both `migrations/` and `events/migrations/` and checks both `verify.sql` files. Grant runtime `CONNECT` only after successful verification, scoped to the matching database.
+
+| Provisioning arguments | Migrator and working directory | Runtime roles and event tables |
+| --- | --- | --- |
+| `-v owner=inventory -v roles=app,worker` | [Inventory](events/cmd/migrate/main.go) as `inventory_migrator` via `(cd services/inventory && "$bin/inventory-migrate")` | `inventory_app` serves requests. `inventory_worker` records `app.inbox` and applies stock decisions without River. |
+| `-v owner=payments -v roles=app,worker` | [Payments](../payments/events/cmd/migrate/main.go) as `payments_migrator` via `(cd services/payments && "$bin/payments-migrate")` | `payments_app` enqueues payments. `payments_worker` runs River and records `app.outbox_publication`. |
+
+Provision a JetStream limits stream `PAYMENTS` for `payments.outcome.v1` and a durable pull consumer `INVENTORY_PAYMENT_OUTCOME` filtered to that subject. Use explicit acknowledgements, deliver-all and the [consumer limits](../../internal/platform/jetstream/delivery.go). The [test broker](../../tests/fixtures/broker/server.go) adapts [disposable configurations](../../deploy/nats/testdata/) for this topology. Supply separate mTLS identities for publishing, consuming and recovery, each with its own inbox prefix. Keep `inventory.payment_outcome` stable across restarts and change the generation when replacing stream history.
+
+Use the [Payments event commands](../payments/README.md#monolith-and-microservices-wiring) and the [Inventory subscriber](events/cmd/subscriber/subscriber.yaml). Pass product configuration paths with `-f` because the built-in paths refer to the template. The product owns user authorization, stock seeding, provider credentials and the decision to start a payment for a specific hold.
 
 ## Verify in the template
 
 ```sh
+just tools
+export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local
 go test -race -count=1 ./examples/inventory/...
-go test -race -count=1 -tags=integration ./examples/inventory/integration
-go test -race -count=1 -tags=integration -run '^TestInventoryAdoption$' ./tests/adoption
+python3 -IB dev/check_no_skip.py -- go test -race -count=1 -tags=integration ./examples/inventory/integration
+python3 -IB dev/check_no_skip.py -- go test -race -count=1 -tags=integration -run '^(TestInventoryAdoption|TestInventoryPaymentsSagaAdoption)$' ./tests/adoption
 ```
 
 Keep [integration](integration/) and [tests/fixtures](../../tests/fixtures/) outside product code.

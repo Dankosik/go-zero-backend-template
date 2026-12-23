@@ -23,15 +23,17 @@ import (
 	"google.golang.org/grpc/status"
 
 	"example.com/backend/examples/booking"
+	"example.com/backend/examples/booking/jobs/prepare"
 	"example.com/backend/examples/booking/jobs/producer"
-	"example.com/backend/examples/booking/jobs/worker"
 	bookingrpc "example.com/backend/examples/booking/rpc"
 	"example.com/backend/examples/booking/rpc/gen/bookingv1"
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/jobs"
 	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	"example.com/backend/internal/platform/mail/resend"
+	"example.com/backend/internal/platform/mail/resendworker"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
@@ -323,12 +325,44 @@ func TestBookingMailDelivery(t *testing.T) {
 	mailSrv.QueueFor(delR4, mailtest.Action{DropAfterAccept: true})
 	client, err := resend.New(mailSrv.Config("Booking <no-reply@example.test>"))
 	check(t, err)
+	mailWorker := resendworker.Local{
+		CheckAccess: prepare.CheckSourceAccess,
+		PrepareTx:   prepare.Prepare,
+	}
+
+	_, err = admin.Exec(ctx, "REVOKE SELECT ON app.booking_mail_source FROM booking_worker")
+	check(t, err)
+	if err := mailWorker.Run(ctx, workerPool, client, 1, time.Second); !errors.Is(err, jobs.ErrAccess) {
+		t.Fatalf("missing booking mail source grant: %v", err)
+	}
+	_, err = admin.Exec(ctx, "GRANT SELECT ON app.booking_mail_source TO booking_worker")
+	check(t, err)
+
+	_, err = admin.Exec(ctx, "REVOKE UPDATE (provider_message_id) ON app.mail_deliveries FROM booking_worker")
+	check(t, err)
+	if err := mailWorker.Run(ctx, workerPool, client, 1, time.Second); !errors.Is(err, jobs.ErrAccess) {
+		t.Fatalf("missing booking delivery update grant: %v", err)
+	}
+	_, err = admin.Exec(ctx, "GRANT UPDATE (provider_message_id) ON app.mail_deliveries TO booking_worker")
+	check(t, err)
+
+	_, err = admin.Exec(ctx, "UPDATE app.river_job SET kind='unknown' WHERE args->>'delivery_id'=$1", delR1)
+	check(t, err)
+	if err := mailWorker.Run(ctx, workerPool, client, 1, time.Second); !errors.Is(err, jobs.ErrUnknownKind) {
+		t.Fatalf("unregistered retained kind in booking: %v", err)
+	}
+	check(t, admin.QueryRow(ctx, "SELECT bool_and(attempt=0) AND NOT EXISTS (TABLE app.river_leader) FROM app.river_job").Scan(&ok))
+	if !ok || mailSrv.Calls() != 0 {
+		t.Fatalf("failed booking worker startup mutated jobs or contacted provider: ok=%v calls=%d", ok, mailSrv.Calls())
+	}
+	_, err = admin.Exec(ctx, "UPDATE app.river_job SET kind=$1 WHERE kind='unknown'", mailenqueue.Kind)
+	check(t, err)
 
 	runUntil := func(cond string, args ...any) {
 		t.Helper()
 		run, stop := context.WithCancel(ctx)
 		done := make(chan error, 1)
-		go func() { done <- worker.Run(run, workerPool, client, 2, 2*time.Second) }()
+		go func() { done <- mailWorker.Run(run, workerPool, client, 2, 2*time.Second) }()
 		defer func() {
 			stop()
 			check(t, <-done)
@@ -688,9 +722,13 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 	mailSrv := mailtest.Start(t)
 	client, err := resend.New(mailSrv.Config("Booking <no-reply@example.test>"))
 	check(t, err)
+	mailWorker := resendworker.Local{
+		CheckAccess: prepare.CheckSourceAccess,
+		PrepareTx:   prepare.Prepare,
+	}
 	run, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- worker.Run(run, workerPool, client, 2, 2*time.Second) }()
+	go func() { done <- mailWorker.Run(run, workerPool, client, 0, 2*time.Second) }()
 	for {
 		check(t, admin.QueryRow(ctx, `SELECT count(*)=2 FROM app.mail_deliveries WHERE status='accepted'`).Scan(&ok))
 		if ok {

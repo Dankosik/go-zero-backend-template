@@ -16,10 +16,11 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
 	"example.com/backend/internal/platform/endpoint"
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 const (
-	CallerReserve     = 50 * time.Millisecond
+	CallerReserve     = correlation.CallerReserve
 	shutdownReserve   = 2 * time.Second
 	maxDurationMillis = math.MaxInt64 / int64(time.Millisecond)
 )
@@ -34,11 +35,7 @@ func Startup(timeout time.Duration) (context.Context, context.CancelFunc) {
 }
 
 func OperationContext(parent context.Context, maximum time.Duration) (context.Context, context.CancelFunc) {
-	deadline := time.Now().Add(maximum)
-	if limit, ok := parent.Deadline(); ok && limit.Add(-CallerReserve).Before(deadline) {
-		deadline = limit.Add(-CallerReserve)
-	}
-	return context.WithDeadline(parent, deadline)
+	return correlation.OperationContext(parent, maximum)
 }
 
 func cancelOnStop(ctx context.Context, cancel context.CancelFunc) (context.Context, context.CancelFunc) {

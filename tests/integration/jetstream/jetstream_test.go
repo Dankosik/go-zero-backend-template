@@ -101,8 +101,7 @@ func TestDeliveryAndReconnect(t *testing.T) {
 	}
 	s.Restart(t)
 	waitStatus(t, changed, nats.CONNECTED)
-	if stale, err := jetstream.Open(ctx, previous); err == nil {
-		stale.Conn.Close()
+	if err := failedOpen(t, ctx, previous); err == nil {
 		t.Fatal("server accepted expired trust after rotation")
 	}
 	ack, err := pub.Publish(ctx, stream, message("2"))
@@ -146,8 +145,7 @@ func TestScopedIdentities(t *testing.T) {
 	ctx := t.Context()
 	cfg := s.Config(broker.Publisher)
 	cfg.InboxPrefix = s.Config(broker.Subscriber).InboxPrefix
-	if c, err := jetstream.Open(ctx, cfg); err == nil {
-		c.Conn.Close()
+	if err := failedOpen(t, ctx, cfg); err == nil {
 		t.Fatal("foreign reply prefix accepted")
 	}
 	dir := t.TempDir()
@@ -161,8 +159,7 @@ func TestScopedIdentities(t *testing.T) {
 	wrongName := s.Config(broker.Publisher)
 	wrongName.URL = strings.Replace(wrongName.URL, "127.0.0.1", "localhost", 1)
 	for _, bad := range []jetstream.Config{unknown, wrongCA, wrongName} {
-		if c, err := jetstream.Open(ctx, bad); err == nil {
-			c.Conn.Close()
+		if err := failedOpen(t, ctx, bad); err == nil {
 			t.Fatal("unverified TLS identity")
 		}
 	}

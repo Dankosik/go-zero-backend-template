@@ -20,9 +20,9 @@ import (
 
 	"example.com/backend/examples/invitations/jobs/prepare"
 	"example.com/backend/examples/invitations/jobs/producer"
-	"example.com/backend/examples/invitations/jobs/worker"
 	mailrecover "example.com/backend/internal/platform/mail/recover"
 	"example.com/backend/internal/platform/mail/resend"
+	"example.com/backend/internal/platform/mail/resendworker"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/mailtest"
@@ -104,11 +104,16 @@ func TestInvitationMailRecovery(t *testing.T) {
 		return invID, deliveryID
 	}
 
+	mailWorker := resendworker.Local{
+		CheckAccess: prepare.CheckSourceAccess,
+		PrepareTx:   prepare.Prepare,
+	}
+
 	runUntil := func(tb *testing.T, cond string, args ...any) {
 		tb.Helper()
 		run, stop := context.WithCancel(ctx)
 		done := make(chan error, 1)
-		go func() { done <- worker.Run(run, workerPool, workerClient, 2, 2*time.Second) }()
+		go func() { done <- mailWorker.Run(run, workerPool, workerClient, 2, 2*time.Second) }()
 		defer func() {
 			stop()
 			check(tb, <-done)
@@ -550,7 +555,7 @@ func TestInvitationMailRecovery(t *testing.T) {
 		mailSrv.QueueFor(delRunning, mailtest.Action{Started: started, Block: release})
 		runCtx, stopWorker := context.WithCancel(ctx)
 		workerDone := make(chan error, 1)
-		go func() { workerDone <- worker.Run(runCtx, workerPool, workerClient, 2, 2*time.Second) }()
+		go func() { workerDone <- mailWorker.Run(runCtx, workerPool, workerClient, 2, 2*time.Second) }()
 		<-started
 
 		_, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{

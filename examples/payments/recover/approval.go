@@ -7,6 +7,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+
+	"example.com/backend/examples/payments/provider"
 )
 
 var (
@@ -113,7 +115,7 @@ func (a Approval) validateRetryPreDispatch() error {
 func (a Approval) validateConfirmSucceeded() error {
 	if (!isPostDispatchStatus(a.ExpectedStatus) && a.ExpectedStatus != "succeeded") ||
 		a.ExpectedDispatchCount < 1 || !nonRunningJobState(a.ExpectedJobState) ||
-		!cleanBounded(a.ProviderName, 64) || !cleanBounded(a.ProviderChargeID, 256) ||
+		!provider.ValidNameForOutcome(a.ProviderName) || !cleanBounded(a.ProviderChargeID, 256) ||
 		(!a.RequireProviderCheck && strings.TrimSpace(a.EvidenceRef) == "") ||
 		a.DeclineCode != "" || a.RiskAcknowledged || a.Budget != 0 {
 		return ErrDenied
@@ -129,7 +131,7 @@ func (a Approval) validateConfirmDeclined() error {
 	}
 	if a.RequireProviderCheck {
 		if (a.ExpectedStatus == "pending" || a.ExpectedStatus == "retryable") ||
-			!cleanBounded(a.ProviderName, 64) || !cleanBounded(a.ProviderChargeID, 256) {
+			!provider.ValidNameForOutcome(a.ProviderName) || !cleanBounded(a.ProviderChargeID, 256) {
 			return ErrDenied
 		}
 		return nil
@@ -137,7 +139,7 @@ func (a Approval) validateConfirmDeclined() error {
 	if strings.TrimSpace(a.EvidenceRef) == "" {
 		return ErrDenied
 	}
-	if a.ProviderName != "" && !cleanBounded(a.ProviderName, 64) {
+	if a.ProviderName != "" && !provider.ValidNameForOutcome(a.ProviderName) {
 		return ErrDenied
 	}
 	if a.ProviderChargeID != "" && (!cleanBounded(a.ProviderChargeID, 256) || a.ProviderName == "") {

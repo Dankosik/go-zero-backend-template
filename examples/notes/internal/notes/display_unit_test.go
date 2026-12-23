@@ -2,12 +2,16 @@ package notes
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/internal/platform/redis/display"
+	"example.com/backend/internal/platform/runtime"
 )
 
 func TestPreviewWithoutCache(t *testing.T) {
@@ -86,6 +90,57 @@ func TestDisplaySlotsByPoolSize(t *testing.T) {
 		}
 		if p := defaultDisplayPolicy(pool, false); p.MaxInFlight != tc.want {
 			t.Fatalf("MaxConns=%d: policy MaxInFlight=%d, want %d", tc.maxConns, p.MaxInFlight, tc.want)
+		}
+	}
+}
+
+func TestNotesUsesSharedLoadWithOptional(t *testing.T) {
+	const base = `Profile: local
+ListenOn: 127.0.0.1:8080
+TimeoutMillis: 1600
+MaxConcurrent: 32
+MaxBytes: 4096
+TrustedClock: true
+Postgres:
+  Address: 127.0.0.1:5432
+  Database: notes
+  User: notes_app
+  PasswordFile: /run/notes/password
+  CAFile: /run/notes/ca.crt
+  MaxConns: 4
+`
+	dir := t.TempDir()
+	path := filepath.Join(dir, "notes.yaml")
+
+	if err := os.WriteFile(path, []byte(base), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var omitted Config
+	if err := local.LoadWithOptional(path, &omitted); err != nil {
+		t.Fatalf("LoadWithOptional rejected valid notes config with omitted Cache: %v", err)
+	}
+	if omitted.Postgres == nil || omitted.Postgres.Database != "notes" || omitted.Cache != nil || !omitted.TrustedClock {
+		t.Fatalf("unexpected loaded configuration: %+v", omitted)
+	}
+
+	if err := run(path, 1, 7, func() bool { return true }); !errors.Is(err, display.ErrConfig) {
+		t.Fatalf("run with omitted Cache and TrustedClock returned %v, want display.ErrConfig", err)
+	}
+
+	for name, content := range map[string]string{
+		"second_document": base + "---\nMaxBytes: 512\n",
+		"unknown_field":   base + "ExtraField: 1\n",
+		"invalid_profile": strings.Replace(base, "Profile: local", "Profile: production", 1),
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var bad Config
+		if err := local.LoadWithOptional(path, &bad); err == nil {
+			t.Errorf("%s: LoadWithOptional accepted invalid notes config", name)
+		}
+		if err := run(path, 1, 7, func() bool { return true }); err == nil || errors.Is(err, display.ErrConfig) {
+			t.Errorf("%s: expected configuration rejection before cache setup, got %v", name, err)
 		}
 	}
 }

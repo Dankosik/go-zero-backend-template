@@ -68,20 +68,7 @@ func mountWithConfig(t *testing.T, cfg postgres.Config, target string, authorize
 
 func awaitSQL(t *testing.T, db *pgx.Conn, sql string, args ...any) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	for {
-		var ok bool
-		err := db.QueryRow(ctx, sql, args...).Scan(&ok)
-		if ctx.Err() != nil {
-			t.Fatalf("condition timed out: %s", sql)
-		}
-		check(t, err)
-		if ok {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	pgtest.AwaitSQL(t, db, 10*time.Second, 5*time.Millisecond, sql, args...)
 }
 
 func assertSQLTrue(t *testing.T, db *pgx.Conn, sql string, args ...any) {

@@ -80,11 +80,6 @@ func newServer(c local.Server, conf service.ServiceConf, allowedPeers []string, 
 	server.AddOptions(opts...)
 	server.AddOptions(
 		grpc.InTapHandle(func(ctx context.Context, _ *tap.Info) (context.Context, error) {
-			select {
-			case <-proc.Done():
-				return ctx, status.Error(codes.Unavailable, "shutting down")
-			default:
-			}
 			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= timeout {
 				return ctx, nil
 			}

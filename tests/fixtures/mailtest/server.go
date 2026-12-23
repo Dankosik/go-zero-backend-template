@@ -56,6 +56,7 @@ type Server struct {
 	apiKey        string
 	operatorKey   string
 	calls         int
+	callsByKey    map[string]int
 	retrieveCalls int
 	seq           int
 	byKey         map[string]*StoredEmail
@@ -73,6 +74,7 @@ func Start(t *testing.T) *Server {
 		OperatorAPIKey: opKey,
 		apiKey:         key,
 		operatorKey:    opKey,
+		callsByKey:     make(map[string]int),
 		byKey:          make(map[string]*StoredEmail),
 		byID:           make(map[string]*StoredEmail),
 		actions:        make(map[string][]Action),
@@ -156,6 +158,12 @@ func (s *Server) Calls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.calls
+}
+
+func (s *Server) CallsFor(key string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.callsByKey[key]
 }
 
 func (s *Server) RetrieveCalls() int {
@@ -272,6 +280,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	s.calls++
+	s.callsByKey[idemKey]++
 	act, hasAct := s.popAction(idemKey)
 	s.mu.Unlock()
 

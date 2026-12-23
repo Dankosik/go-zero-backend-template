@@ -2,9 +2,11 @@
 
 [Delivery roadmap](../roadmap.md) · [Product vision](../vision.md) · [Source ownership](../decisions/003-distribution.md) · [Package catalog](../../internal/platform/README.md) · [Verification](../../tests/README.md)
 
-**First architectural change — [M1](#m1-share-the-local-mail-worker).** Let a service supply the source of a message and its delivery rules. Give the worker startup sequence one owner. Use Booking and Invitations to prove a single correction reaches both.
+**First architectural change — [M1](#m1-share-the-local-mail-worker).** Booking and Invitations now supply their own message sources and delivery rules to one shared worker assembly.
 
-This page describes planned work. The [capability status](../roadmap.md#current-state) records what is available. The [source ownership decision](../decisions/003-distribution.md) applies throughout. A product can copy the library whole or take packages with their dependencies and tests. Its processes share one product-owned implementation.
+This plan tracks implementation and acceptance separately. See the [capability status](../roadmap.md#current-state) for the available examples. A product [owns the whole library or selected packages](../decisions/003-distribution.md) with their dependencies and tests. Its processes can share one implementation.
+
+The first wave includes the [first-attempt check](../../examples/invitations/integration/recovery_test.go), [JetStream startup tests](../../tests/integration/jetstream/startup_test.go), [mail schema upgrade](../../tests/messaging/database/mail_schema_test.go), [delegated write during RPC drain](../../examples/invitations/integration/delegation_test.go) and [Saga](#s3-complete-the-inventory-and-payments-saga). F-009 covers JetStream only. F-010 and F-011 remain separate work. The RPC implementation still uses zrpc.
 
 ## Target architecture
 
@@ -112,7 +114,7 @@ Reproduce the early [server rejection](../../internal/platform/peer/server.go) o
 
 ### M1 Share the local mail worker
 
-**First architecture PR.** [Booking](../../examples/booking/jobs/worker/worker.go) and [Invitations](../../examples/invitations/jobs/worker/worker.go) repeat the same worker setup with different source packages. Keep [mail enqueue](../../examples/booking/jobs/producer/enqueue.go) inside the business transaction. Leave remote preparation on its own path.
+**First architecture PR.** [Booking](../../examples/booking/jobs/cmd/worker/main.go) and [Invitations](../../examples/invitations/jobs/cmd/worker/main.go) supply different source packages to the [shared local worker](../../internal/platform/mail/resendworker/worker.go). Keep [mail enqueue](../../examples/booking/jobs/producer/enqueue.go) inside the business transaction. Leave remote preparation on its own path.
 
 1. Introduce a local Resend assembly under `internal/platform/mail/resendworker`. The proposed `Local` value takes the application's source access check and transactional preparation function. Require both. Keep transport injection available for tests.
 2. Reuse [Jobs startup](../../internal/platform/jobs/command.go) for signals, pool ownership, telemetry and shutdown. The assembly checks source and delivery access, builds the provider, registers the queue and sets the worker budgets. The application still owns recipient selection, templates, expiry and cancellation.
@@ -234,7 +236,7 @@ Keep schema and query changes separate. Check readers, retained rows and restore
 
 ### S3 Complete the Inventory and Payments Saga
 
-**Start now for [P3.5](../roadmap.md#p3-demonstrate-distributed-patterns).** Reconcile existing work with the current [Inventory](../../examples/inventory/README.md) and [Payments](../../examples/payments/README.md) examples. Keep each decision with its data owner. Use Outbox and Inbox for handoff. No new coordinator or common settlement engine is required.
+**[P3.5](../roadmap.md#p3-demonstrate-distributed-patterns)** connects [Inventory](../../examples/inventory/README.md#inventory-and-payments-saga) and [Payments](../../examples/payments/README.md#payments-with-inventory-events) through Outbox and Inbox. Each service commits its own decision.
 
 | Scenario | Durable result to inspect |
 | --- | --- |
@@ -245,7 +247,7 @@ Keep schema and query changes separate. Check readers, retained rows and restore
 | An old result arrives after a new reservation takes the unit | The new reservation and remaining stock are unchanged. |
 | The final release delivery is missed | Reconciliation detects the omission and controlled redrive completes the release. |
 
-**Done** when the scenarios and fresh-product adoption pass on the combined revision. Check the proposed `TestInventoryPaymentsSaga` and `TestInventoryPaymentsSagaAdoption` against the actual implementation. Verify startup failure and cleanup before process exit. Distinguish a controlled disconnect from an actual restart, and manual rescheduling from automatic retry. Record which behavior each test establishes.
+**Local verification.** [`TestInventoryPaymentsSaga`](../../examples/inventory/integration/saga_test.go) exercises automatic retry and restarts a worker after decline. The lost ACK case closes the connection after local commit and observes redelivery to a new subscriber. [`TestInventoryPaymentsSagaAdoption`](../../tests/adoption/saga_adoption_test.go) applies the copied migration commands and checks subscriber cleanup before process exit. Verify the product's actual payment gateway separately.
 
 **Rollback.** Pause new event production first. Retain readers for stored events and job kinds. Reconcile unresolved payments and reservations. Reverting code must never trigger blanket release or another charge.
 

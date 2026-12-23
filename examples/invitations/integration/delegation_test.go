@@ -59,6 +59,11 @@ func (p *childProc) stop(t *testing.T) string {
 		return p.logs.String()
 	}
 	_ = p.cmd.Process.Signal(syscall.SIGTERM)
+	return p.wait(t)
+}
+
+func (p *childProc) wait(t *testing.T) string {
+	t.Helper()
 	guard := time.AfterFunc(6*time.Second, func() { _ = p.cmd.Process.Kill() })
 	defer guard.Stop()
 	err := p.cmd.Wait()
@@ -254,7 +259,7 @@ func TestInvitationsDelegation(t *testing.T) {
 	db1 := writeDB("db1.json", gate.Config)
 	db2 := writeDB("db2.json", site.Cluster.Config("invitations_app"))
 
-	startChild := func(env ...string) *childProc {
+	startChild := func(t *testing.T, env ...string) *childProc {
 		p := &childProc{cmd: exec.Command(os.Args[0], "-test.run=^TestInvitationsDelegation$")}
 		p.cmd.Env = append(os.Environ(), env...)
 		p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
@@ -268,7 +273,7 @@ func TestInvitationsDelegation(t *testing.T) {
 	}
 
 	rpc1Addr := freeAddress(t)
-	inv1 := startChild(
+	inv1 := startChild(t,
 		"TEST_DELEG_ROLE=invitations",
 		"TEST_DELEG_LISTEN="+rpc1Addr,
 		"TEST_DELEG_DIR="+dir,
@@ -279,7 +284,7 @@ func TestInvitationsDelegation(t *testing.T) {
 	)
 
 	portal1Addr := freeAddress(t)
-	portal1 := startChild(
+	portal1 := startChild(t,
 		"TEST_DELEG_ROLE=portal",
 		"TEST_DELEG_LISTEN="+portal1Addr,
 		"TEST_DELEG_TARGET="+rpc1Addr,
@@ -299,22 +304,22 @@ func TestInvitationsDelegation(t *testing.T) {
 	}
 	defer httpsClient.CloseIdleConnections()
 
-	waitPortal := func(addr string) {
+	waitPortal := func(t *testing.T, addr string, want int) {
 		t.Helper()
 		deadline := time.Now().Add(8 * time.Second)
 		for time.Now().Before(deadline) {
 			resp, err := httpsClient.Get("https://" + addr + "/readyz")
 			if err == nil {
 				_ = resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
+				if resp.StatusCode == want {
 					return
 				}
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
-		t.Fatalf("portal %s did not become ready", addr)
+		t.Fatalf("portal %s did not report readiness status %d", addr, want)
 	}
-	waitPortal(portal1Addr)
+	waitPortal(t, portal1Addr, http.StatusOK)
 
 	dialRPC := func(addr, role string) *grpc.ClientConn {
 		t.Helper()
@@ -354,7 +359,7 @@ func TestInvitationsDelegation(t *testing.T) {
 		return resp.StatusCode, resp.Header, raw
 	}
 
-	checkProblem := func(status int, h http.Header, body []byte, wantStatus int, wantCode string, hidden ...string) {
+	checkProblem := func(t *testing.T, status int, h http.Header, body []byte, wantStatus int, wantCode string, hidden ...string) {
 		t.Helper()
 		var p struct {
 			Status int
@@ -466,7 +471,7 @@ func TestInvitationsDelegation(t *testing.T) {
 
 		site.exec(t, "UPDATE app.team_members SET can_invite=false")
 		st, h, body = portalPost(portal1Addr, userToken, `"`+uuid.NewString()+`"`, payload)
-		checkProblem(st, h, body, http.StatusForbidden, "forbidden", firstID, email)
+		checkProblem(t, st, h, body, http.StatusForbidden, "forbidden", firstID, email)
 		st, h, body = portalGet(portal1Addr, userToken, location)
 		if st != http.StatusOK || h.Get("Cache-Control") != "no-store" {
 			t.Fatalf("GET after revoking can_invite only returned HTTP %d: %s", st, string(body))
@@ -475,12 +480,12 @@ func TestInvitationsDelegation(t *testing.T) {
 
 		site.exec(t, "UPDATE app.invitations SET access_revoked=true WHERE id=$1", firstID)
 		st, h, body = portalGet(portal1Addr, userToken, location)
-		checkProblem(st, h, body, http.StatusNotFound, "not_found", firstID, email)
+		checkProblem(t, st, h, body, http.StatusNotFound, "not_found", firstID, email)
 		site.exec(t, "UPDATE app.invitations SET access_revoked=false WHERE id=$1", firstID)
 
 		site.exec(t, "UPDATE app.team_members SET active=false")
 		st, h, body = portalGet(portal1Addr, userToken, location)
-		checkProblem(st, h, body, http.StatusForbidden, "forbidden", firstID, email)
+		checkProblem(t, st, h, body, http.StatusForbidden, "forbidden", firstID, email)
 		portalDeleg := site.issuer.SignAccess(t, map[string]any{
 			"sub": "admin", "sid": "sess-1", "aud": "invitations-rpc",
 			"client_id": "portal-api", "azp": "portal-api", "scope": "invitations.get invitations.create",
@@ -495,9 +500,9 @@ func TestInvitationsDelegation(t *testing.T) {
 		}
 		beforeExchanges := site.issuer.TokenExchanges()
 		st, h, body = portalPost(portal1Addr, userToken, "bad", "{")
-		checkProblem(st, h, body, http.StatusBadRequest, "invalid_request", firstID, email)
+		checkProblem(t, st, h, body, http.StatusBadRequest, "invalid_request", firstID, email)
 		st, h, body = portalGet(portal1Addr, userToken, collection+"/invalid-id")
-		checkProblem(st, h, body, http.StatusBadRequest, "invalid_request", firstID, email)
+		checkProblem(t, st, h, body, http.StatusBadRequest, "invalid_request", firstID, email)
 		if site.issuer.TokenExchanges() != beforeExchanges {
 			t.Fatal("portal syntax checks unexpectedly contacted token exchange")
 		}
@@ -535,7 +540,7 @@ func TestInvitationsDelegation(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION app.fail_57014()`)
 		k57014 := `"` + uuid.NewString() + `"`
 		st, h, body := portalPost(portal1Addr, userToken, k57014, payload)
-		checkProblem(st, h, body, http.StatusGatewayTimeout, "timeout", firstID, email)
+		checkProblem(t, st, h, body, http.StatusGatewayTimeout, "timeout", firstID, email)
 		site.count(t, 1)
 
 		site.exec(t, `DROP TRIGGER trg_fail_57014 ON app.invitations; DROP FUNCTION app.fail_57014()`)
@@ -570,7 +575,7 @@ func TestInvitationsDelegation(t *testing.T) {
 		check(t, site.Admin.QueryRow(t.Context(), `SELECT response->>'id' FROM app.request_receipt
 			WHERE tenant_id=$1 AND principal_id=$2 AND idempotency_key=$3`,
 			site.team, site.account, strings.Trim(k2, `"`)).Scan(&committedID))
-		checkProblem(st, h, body, http.StatusInternalServerError, "outcome_unknown", committedID, email)
+		checkProblem(t, st, h, body, http.StatusInternalServerError, "outcome_unknown", committedID, email)
 
 		inv1Logs := inv1.stop(t)
 		portal1Logs := portal1.stop(t)
@@ -585,7 +590,7 @@ func TestInvitationsDelegation(t *testing.T) {
 		}
 
 		rpc2Addr := freeAddress(t)
-		inv2 := startChild(
+		inv2 := startChild(t,
 			"TEST_DELEG_ROLE=invitations",
 			"TEST_DELEG_LISTEN="+rpc2Addr,
 			"TEST_DELEG_DIR="+dir,
@@ -594,30 +599,30 @@ func TestInvitationsDelegation(t *testing.T) {
 			"TEST_DELEG_TEAM="+site.team,
 		)
 		portal2Addr := freeAddress(t)
-		portal2 := startChild(
+		portal2 := startChild(t,
 			"TEST_DELEG_ROLE=portal",
 			"TEST_DELEG_LISTEN="+portal2Addr,
 			"TEST_DELEG_TARGET="+rpc2Addr,
 			"TEST_DELEG_DIR="+dir,
 			"TEST_DELEG_ISSUER="+site.issuer.Issuer,
 		)
-		waitPortal(portal2Addr)
+		waitPortal(t, portal2Addr, http.StatusOK)
 
 		site.exec(t, "UPDATE app.team_members SET active=false")
 		for _, reqBody := range []string{payload, changed} {
 			st, h, body := portalPost(portal2Addr, userToken, k2, reqBody)
-			checkProblem(st, h, body, http.StatusForbidden, "forbidden", committedID, email)
+			checkProblem(t, st, h, body, http.StatusForbidden, "forbidden", committedID, email)
 		}
 		site.exec(t, "UPDATE app.team_members SET active=true")
 		site.exec(t, "UPDATE app.invitations SET access_revoked=true WHERE id=$1", committedID)
 		for _, reqBody := range []string{payload, changed} {
 			st, h, body := portalPost(portal2Addr, userToken, k2, reqBody)
-			checkProblem(st, h, body, http.StatusForbidden, "forbidden", committedID, email)
+			checkProblem(t, st, h, body, http.StatusForbidden, "forbidden", committedID, email)
 		}
 
 		site.issuer.RevokeSession("sess-1")
 		st, h, body = portalPost(portal2Addr, userToken, k2, payload)
-		checkProblem(st, h, body, http.StatusUnauthorized, "unauthorized", committedID, email)
+		checkProblem(t, st, h, body, http.StatusUnauthorized, "unauthorized", committedID, email)
 		if h.Get("WWW-Authenticate") != "Bearer" {
 			t.Fatalf("missing Bearer challenge on revoked session: %q", h.Get("WWW-Authenticate"))
 		}
@@ -626,7 +631,7 @@ func TestInvitationsDelegation(t *testing.T) {
 		renewedToken := site.issuer.Access(t, "admin", "sess-2", "portal-api")
 		for _, opKey := range []string{`"` + uuid.NewString() + `"`, k2} {
 			st, h, body = portalPost(portal2Addr, renewedToken, opKey, `{"email":"alex@outside.test"}`)
-			checkProblem(st, h, body, http.StatusForbidden, "forbidden", committedID, email)
+			checkProblem(t, st, h, body, http.StatusForbidden, "forbidden", committedID, email)
 		}
 		st, h, body = portalPost(portal2Addr, renewedToken, k2, payload)
 		var recovered types.Created
@@ -639,12 +644,12 @@ func TestInvitationsDelegation(t *testing.T) {
 			t.Fatalf("replica GET Location HTTP %d %s", st, string(body))
 		}
 		st, h, body = portalPost(portal2Addr, renewedToken, k2, changed)
-		checkProblem(st, h, body, http.StatusUnprocessableEntity, "idempotency_payload_mismatch", committedID, email)
+		checkProblem(t, st, h, body, http.StatusUnprocessableEntity, "idempotency_payload_mismatch", committedID, email)
 		site.count(t, 3)
 
 		site.exec(t, "REVOKE SELECT (active) ON app.team_members FROM invitations_app")
 		st, h, body = portalPost(portal2Addr, renewedToken, k2, payload)
-		checkProblem(st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", committedID, email)
+		checkProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", committedID, email)
 		if peer.Ready(t.Context(), dialRPC(rpc2Addr, "probe.test")) {
 			t.Fatal("invitations RPC reported ready without team_members SELECT")
 		}
@@ -655,7 +660,7 @@ func TestInvitationsDelegation(t *testing.T) {
 
 		site.issuer.Down(true)
 		st, h, body = portalPost(portal2Addr, renewedToken, k2, payload)
-		checkProblem(st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", committedID, email)
+		checkProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", committedID, email)
 		site.issuer.Down(false)
 
 		inv2Logs := inv2.stop(t)
@@ -672,9 +677,10 @@ func TestInvitationsDelegation(t *testing.T) {
 		}
 	})
 
-	t.Run("S03f_OverloadConfirmedUncommitted", func(t *testing.T) {
+	startSingleSlotPair := func(t *testing.T) (string, *childProc, *childProc) {
+		t.Helper()
 		rpcBusyAddr := freeAddress(t)
-		invBusy := startChild(
+		invBusy := startChild(t,
 			"TEST_DELEG_ROLE=invitations",
 			"TEST_DELEG_LISTEN="+rpcBusyAddr,
 			"TEST_DELEG_DIR="+dir,
@@ -684,15 +690,19 @@ func TestInvitationsDelegation(t *testing.T) {
 			"TEST_DELEG_MAX_CONCURRENT=1",
 		)
 		portalBusyAddr := freeAddress(t)
-		portalBusy := startChild(
+		portalBusy := startChild(t,
 			"TEST_DELEG_ROLE=portal",
 			"TEST_DELEG_LISTEN="+portalBusyAddr,
 			"TEST_DELEG_TARGET="+rpcBusyAddr,
 			"TEST_DELEG_DIR="+dir,
 			"TEST_DELEG_ISSUER="+site.issuer.Issuer,
 		)
-		waitPortal(portalBusyAddr)
+		waitPortal(t, portalBusyAddr, http.StatusOK)
+		return portalBusyAddr, invBusy, portalBusy
+	}
 
+	t.Run("S03f_OverloadConfirmedUncommitted", func(t *testing.T) {
+		portalBusyAddr, invBusy, portalBusy := startSingleSlotPair(t)
 		busyToken := site.issuer.Access(t, "admin", "sess-3", "portal-api")
 		tx, err := site.Admin.Begin(t.Context())
 		check(t, err)
@@ -721,7 +731,7 @@ func TestInvitationsDelegation(t *testing.T) {
 		}
 
 		st, h, body := portalPost(portalBusyAddr, busyToken, `"`+uuid.NewString()+`"`, payload)
-		checkProblem(st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", email)
+		checkProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", email)
 
 		check(t, tx.Commit(t.Context()))
 		<-firstDone
@@ -731,6 +741,45 @@ func TestInvitationsDelegation(t *testing.T) {
 		site.count(t, 4)
 		invBusy.stop(t)
 		portalBusy.stop(t)
+	})
+
+	t.Run("S03g_DrainRefusesWriteAndReplicaAcceptsSameKey", func(t *testing.T) {
+		addr, draining, portal := startSingleSlotPair(t)
+		token := site.issuer.Access(t, "admin", "sess-drain", "portal-api")
+		id := uuid.NewString()
+		opKey := `"` + id + `"`
+		const request = `{"email":"drain@example.test"}`
+		assertStored := func(want int) {
+			t.Helper()
+			var invites, receipts int
+			check(t, site.Admin.QueryRow(t.Context(), `SELECT
+				(SELECT count(*) FROM app.invitations WHERE email='drain@example.test'),
+				(SELECT count(*) FROM app.request_receipt WHERE idempotency_key=$1)`, id).Scan(&invites, &receipts))
+			if invites != want || receipts != want {
+				t.Fatalf("invitations=%d receipts=%d, want %d each", invites, receipts, want)
+			}
+		}
+
+		check(t, draining.cmd.Process.Signal(syscall.SIGTERM))
+		waitPortal(t, addr, http.StatusServiceUnavailable)
+		st, h, body := portalPost(addr, token, opKey, request)
+		checkProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", id)
+		draining.wait(t)
+		portal.stop(t)
+		assertStored(0)
+
+		otherAddr, replica, otherPortal := startSingleSlotPair(t)
+		st, h, body = portalPost(otherAddr, token, opKey, request)
+		if st != http.StatusCreated || h.Get("Location") == "" {
+			t.Fatalf("replica create after drain HTTP %d %s", st, body)
+		}
+		replayed, replayHeader, replayBody := portalPost(otherAddr, token, opKey, request)
+		if replayed != st || replayHeader.Get("Location") != h.Get("Location") || !bytes.Equal(replayBody, body) {
+			t.Fatalf("replica replay after drain HTTP %d %s", replayed, replayBody)
+		}
+		assertStored(1)
+		otherPortal.stop(t)
+		replica.stop(t)
 	})
 }
 

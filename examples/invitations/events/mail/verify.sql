@@ -26,6 +26,13 @@ AND to_regclass('app.mail_deliveries_source_idx') IS NOT NULL
 AND EXISTS (SELECT FROM pg_constraint WHERE conrelid='app.mail_deliveries'::regclass
             AND conname='mail_reconciliation_evidence' AND convalidated)
 AND EXISTS (SELECT FROM pg_catalog.pg_constraint
+            WHERE conrelid='app.mail_deliveries'::regclass
+              AND conname='mail_pending_invariant'
+              AND contype='c'
+              AND convalidated
+              AND NOT condeferrable
+              AND pg_get_constraintdef(oid)=$$CHECK (((status <> 'pending'::text) OR ((attempt_count = 0) AND (uncertain_since IS NULL))))$$)
+AND EXISTS (SELECT FROM pg_catalog.pg_constraint
             WHERE conrelid='app.inbox'::regclass AND contype='p'
               AND convalidated AND NOT condeferrable
               AND pg_get_constraintdef(oid)='PRIMARY KEY (logical_consumer, event_id)')

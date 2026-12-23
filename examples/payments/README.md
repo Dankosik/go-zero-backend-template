@@ -12,13 +12,29 @@ Every new payment needs a nonzero `order_id` at both the HTTP and transactional 
 
 ## What to copy, what to replace and what stays test-only
 
+### Standalone Payments
+
+The [standalone adoption test](integration/payment_adoption_test.go) takes `examples/payments` without `events/` or `integration/` into `services/payments`. Copy the platform packages below without their tests, the license, Go module files and [PostgreSQL provisioning script](../../deploy/postgres.sql). Rewrite the module and service imports, run `go mod tidy`, then build `./services/payments/cmd/...`. No broker or event bindings are required.
+
 | Layer | Path | Product responsibility |
 | --- | --- | --- |
-| Copy unchanged | `internal/platform/{endpoint,idempotency,jobs,postgres,recovery,runtime,telemetry,web}` (plus `outbox`, `inbox`, `event` for microservices) | Endpoint/TLS guards, shared pools, `postgres.Write` and commit classification, `202` replay, River worker and `ReasonError` sanitization, allowlist logging and strict recovery config loading |
+| Copy unchanged | `internal/platform/{endpoint,idempotency,jobs,postgres,recovery,runtime,telemetry,web}` | Endpoint/TLS guards, shared pools, `postgres.Write` and commit classification, `202` replay, River worker and `ReasonError` sanitization, allowlist logging and strict recovery config loading |
 | Copy and adapt | `enqueue/`, `provider/`, `worker/`, `recover/`, `migrations/00001_river.sql`..`00005_payment_facts_tenant_idx.sql`, `verify.sql`, `cmd/{api,migrate,worker,payment-recover}` | Portable state machine, unconditional reservation uniqueness, `active_attempt_id` fencing, completed post-lag inquiry proof, `dedupe_scope` and `request_sha256` checks, `ErrCommitUnknown` readback and audited operator recovery |
 | Replace per provider | `httpprovider/` implementing [provider.Provider](provider/provider.go) | Translate real provider wire format, `Capabilities`, `Idempotency-Key` window, read-only reference lookup and error codes |
 | Own in the product | `internal/svc/`, `internal/app/`, `OnSettledTx` callback, auth middleware | Replace the static local `Actor` in `cmd/api/api.yaml` with verified Bearer identity (`internal/platform/identity/bearer`), authorize reservation ownership, derive authoritative `amount_minor`/`currency`/`order_id` server-side and wire `OnSettledTx` to local reservation confirmation/release or [Outbox](../../internal/platform/outbox/README.md) |
 | Keep test-only | `../../tests/fixtures/paymenttest/`, `integration/payment_reconciliation_test.go`, `integration/payment_adoption_test.go` | Independent PostgreSQL-backed simulator, fault injection, negative duplicate-charge detection, upgrade boundary tests and standalone module build verification |
+
+Provision with `-v owner=payments -v roles=app,worker`. Set `DATA_ADDRESS`, `DATA_CA_FILE` and `DATA_PASSWORD_FILE` for `payments_migrator` and run the [base migrator](cmd/migrate/main.go) from `services/payments`. Grant `CONNECT` on `payments` to `payments_app` and `payments_worker` after verification.
+
+### Payments with Inventory events
+
+Follow the [complete Saga copy and build recipe](../inventory/README.md#inventory-and-payments-saga) from a fresh directory. Include both services’ `events/` trees, regenerate the shared Payments binding with Buf, and add `event`, `jetstream`, `outbox/{record,relay}` and `inbox/{consume,reconcile,redrive}` under `internal/platform`.
+
+Provision `payments` and `inventory` separately with `-v roles=app,worker` for each owner. Run [Payments events/cmd/migrate](events/cmd/migrate/main.go) as `payments_migrator` from `services/payments` and [Inventory events/cmd/migrate](../inventory/events/cmd/migrate/main.go) as `inventory_migrator` from `services/inventory`. Only these commands select the event SQL and its grant checks. Keep `payments_app` and `payments_worker` on Payments, `inventory_app` and `inventory_worker` on Inventory. The worker roles need their own Outbox and Inbox grants respectively.
+
+Keep `cmd/api`. Use `events/cmd/{worker,payment-recover,relay}` for event delivery and recovery. Supply the [worker](events/cmd/worker/worker.yaml) and [relay](events/cmd/relay/relay.yaml) configurations with `-f`. Give the relay publish access to `payments.outcome.v1` on JetStream stream `PAYMENTS` and give Inventory its own pull consumer `INVENTORY_PAYMENT_OUTCOME`.
+
+Use the same `ProviderName` for dispatch, inquiry and operator verification. The event contract allows at most 64 bytes. The HTTP adapter accepts ASCII identifiers. If an active provider identity exceeds this limit, stop new dispatches and reconcile outstanding charges under the original identity. Verify the provider evidence and resolve any pending facts before switching. Never truncate or silently rename the provider on existing payments.
 
 ## Process privileges and boundaries
 
@@ -42,18 +58,18 @@ Stop old API processes, workers and recovery commands before changing the schema
 
 ## Monolith and microservices wiring
 
-* **Monolith:** `POST /v1/payments` calls `payenqueue.StartTx` inside the same PostgreSQL transaction as `idempotency.SaveTx`. In [worker/worker.go](worker/worker.go), `OnSettledTx` runs inside `Tx 2` to confirm or release the matching reservation (or record a fact in `app.payment_facts`). No broker is required.
-* **Microservices:** An [Inbox](../../internal/platform/inbox/README.md) consumer calls `payenqueue.StartTx` inside `inbox.ApplyTx` upon receiving `inventory.stock_reserved.v1`, and `OnSettledTx` records `payments.secured.v1` or `payments.declined.v1` through `outbox.Routes.Record` using `outcome.EventID` as `ce-id` / `Nats-Msg-Id`. The worker, SQL invariants and operator recovery remain identical.
+* **Monolith:** `POST /v1/payments` calls `payenqueue.StartTx` inside the same PostgreSQL transaction as `idempotency.SaveTx`. In [worker/worker.go](worker/worker.go) (and [recover/recover.go](recover/recover.go)), `OnSettledTx` runs inside `Tx 2` to confirm or release the matching reservation directly via `stock.ConfirmTx` / `stock.ReleaseTx` (or record a fact in `app.payment_facts`). No broker is required.
+* **Microservices (P3.5 saga extension in [`events/`](events/outcome/outcome.go)):** Adopt the `events/` extension alongside the base schema ([00006_outbox.sql](events/migrations/00006_outbox.sql), [events/verify.sql](events/verify.sql), [events/cmd/migrate](events/cmd/migrate/main.go)). Both [events/cmd/worker](events/cmd/worker/main.go) and [events/cmd/payment-recover](events/cmd/payment-recover/main.go) wire the same `outcome.NewOnSettledTx()` callback, which atomically writes `app.payment_facts` and records `payments.outcome.v1` on stream `PAYMENTS` through `outbox.Routes.Record` using `outcome.EventID` as `ce-id` / `Nats-Msg-Id` (never leaking payment tokens). [events/cmd/relay](events/cmd/relay/main.go) publishes to JetStream without provider credentials, while [jobregistry](events/jobregistry/registry.go) registers the sibling River job kind for maintenance on both processes. Inventory consumes `payments.outcome.v1` via [`examples/inventory/events`](../inventory/events/subscriber/subscriber.go).
 
 ## Fact handoff for reservations and sagas
 
-For payments created through the current entry points, each [payworker.Outcome](worker/worker.go) and `app.payment_facts` row carries `(event_id, tenant_id, reservation_id, order_id, payment_id, outcome, evidence_source, decided_at)` so Inventory or Saga consumers correlate `tenant_id`, `reservation_id` and `order_id` directly from the fact without reading foreign tables:
+For payments created through the current entry points, each [payworker.Outcome](worker/worker.go), `app.payment_facts` row and `payments.outcome.v1` event ([payment_outcome.proto](events/api/events/payments/events/v1/payment_outcome.proto)) carries `(event_id, tenant_id, reservation_id, order_id, payment_id, status, evidence_source)` so Inventory or Saga consumers correlate `tenant_id`, `reservation_id` and `order_id` directly from the fact without reading foreign tables:
 
-* **`succeeded` (`PaymentSecured`):** emitted only after provider-verified `succeeded` (direct `POST`, read-only `GET` or audited `confirm_succeeded`). Authorizes confirming `(tenant_id, reservation_id)`.
-* **`declined` (`PaymentDeclined`):** emitted only after provider-verified terminal `declined`, a definitive pre-send rejection or audited confirmation with the evidence required above. Because Variant A forbids any second payment on `(tenant_id, reservation_id)`, a `declined` fact permanently closes payment eligibility for that reservation and authorizes releasing `(tenant_id, reservation_id)`. A delayed `declined` fact for `R1` carries `reservation_id = R1` and cannot match a replacement reservation `R2` even when both belong to the same `order_id`.
-* **Open states (`pending`, `retryable`, `dispatching`, `reconciling`, `uncertain`, `processing`, `needs_reconciliation`):** no terminal fact is emitted. Keep `(tenant_id, reservation_id)` withheld.
+* **`succeeded` (`PAYMENT_OUTCOME_STATUS_SUCCEEDED`):** emitted only after provider-verified `succeeded` (direct `POST`, read-only `GET` or audited `confirm_succeeded`). Authorizes confirming `(tenant_id, reservation_id)` (`payment_settled`).
+* **`declined` (`PAYMENT_OUTCOME_STATUS_DECLINED`):** emitted only after provider-verified terminal `declined`, a definitive pre-send rejection or audited confirmation with the evidence required above. Because Variant A forbids any second payment on `(tenant_id, reservation_id)`, a `declined` fact permanently closes payment eligibility for that reservation and authorizes releasing `(tenant_id, reservation_id)`. A delayed `declined` fact for `R1` carries `reservation_id = R1` and cannot match a replacement reservation `R2` even when both belong to the same `order_id`.
+* **Open states (`pending`, `retryable`, `dispatching`, `reconciling`, `uncertain`, `processing`, `needs_reconciliation`):** no terminal fact or Outbox event is emitted. Keep `(tenant_id, reservation_id)` withheld.
 
-Payments tests verify emitted facts, database invariants and simulator ledger counts. P3.5 must exercise the handoff against the actual Inventory balance.
+Payments tests verify emitted facts, database invariants and simulator ledger counts. [Inventory Saga checks](../inventory/integration/saga_test.go) exercise the handoff across separate databases, JetStream redelivery and Inventory balances. After a lost provider reply a restarted worker picks up the automatic River retry. The lost acknowledgement check closes a client after the Inventory commit and starts a subscriber to receive the redelivery. [Saga adoption](../../tests/adoption/saga_adoption_test.go) runs the copied migrators, checks runtime permissions and verifies that a subscriber refused a stock grant closes its PostgreSQL and NATS connections before process exit.
 
 ## Diagnostics without sensitive data
 
@@ -95,6 +111,9 @@ Local tests exercise a disposable PostgreSQL-backed HTTPS simulator with synthet
 From the repository root:
 
 ```sh
+just tools
+export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local
 go test -race -count=1 ./examples/payments/...
 python3 -IB dev/check_no_skip.py -- go test -race -count=1 -tags=integration ./examples/payments/integration
+python3 -IB dev/check_no_skip.py -- go test -race -count=1 -tags=integration -run '^TestInventoryPaymentsSagaAdoption$' ./tests/adoption
 ```

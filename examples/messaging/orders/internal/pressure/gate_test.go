@@ -1,6 +1,9 @@
 package pressure
 
 import (
+	"io"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -8,6 +11,77 @@ import (
 
 	"example.com/backend/internal/platform/postgres"
 )
+
+func TestPublishStatusLeavesOtherFilesIntact(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "status")
+	probe := path + ".tmp"
+	if err := os.WriteFile(probe, []byte("owner data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	previous, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = previous.Close() }()
+	if !writeStatus(path, status{Reason: "healthy", Limit: 5}) {
+		t.Fatal("status publication failed")
+	}
+	if data, err := io.ReadAll(previous); err != nil || string(data) != "old" {
+		t.Fatalf("changed status for an existing reader: %q, %v", data, err)
+	}
+	var got status
+	if !read(path, &got) || got.Reason != "healthy" || got.Limit != 5 {
+		t.Fatalf("unexpected status: %+v", got)
+	}
+	if data, err := os.ReadFile(probe); err != nil || string(data) != "owner data" {
+		t.Fatalf("changed adjacent file: %q, %v", data, err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("status permissions: %v, %v", info, err)
+	}
+	blocked := filepath.Join(dir, "blocked")
+	if err := os.Mkdir(blocked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if writeStatus(blocked, status{}) {
+		t.Fatal("replaced a directory")
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 3 {
+		t.Fatalf("failed publication left temporary files: %v, %v", files, err)
+	}
+}
+
+func TestPublishStatusPreservesReadersOnEncodingError(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "status")
+	const original = `{"Reason":"healthy","Limit":5}`
+	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	previous, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = previous.Close() }()
+
+	invalidTime := time.Date(10000, time.January, 1, 0, 0, 0, 0, time.UTC)
+	if writeStatus(path, status{SampledAt: invalidTime, Reason: "disk"}) {
+		t.Fatal("published a timestamp outside the RFC 3339 year range")
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != original {
+		t.Errorf("changed published status: %q, %v", data, err)
+	}
+	if data, err := io.ReadAll(previous); err != nil || string(data) != original {
+		t.Errorf("changed status for an existing reader: %q, %v", data, err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 1 || files[0].Name() != "status" {
+		t.Errorf("failed publication left temporary files: %v, %v", files, err)
+	}
+}
 
 func newFixture(now time.Time) (*Gate, sample) {
 	p := policy{

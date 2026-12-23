@@ -110,6 +110,8 @@ func connect(peerName string, c local.Server, p local.Peer, reserveCaller bool, 
 	return client.Conn(), nil
 }
 
+var errCallerReserve = errors.New("caller reserve exhausted")
+
 type reserveKey struct{}
 
 func WithReserve(ctx context.Context, reserve time.Duration) (context.Context, context.CancelFunc) {
@@ -117,7 +119,10 @@ func WithReserve(ctx context.Context, reserve time.Duration) (context.Context, c
 	if !ok || reserve <= 0 {
 		return context.WithCancel(ctx)
 	}
-	return context.WithDeadline(context.WithValue(ctx, reserveKey{}, true), end.Add(-reserve))
+	if ctx.Value(reserveKey{}) == nil {
+		ctx = context.WithValue(ctx, reserveKey{}, ctx)
+	}
+	return context.WithDeadlineCause(ctx, end.Add(-reserve), errCallerReserve)
 }
 
 func callBudget(peerName string, timeout time.Duration, reserveCaller bool) grpc.UnaryClientInterceptor {
@@ -126,7 +131,8 @@ func callBudget(peerName string, timeout time.Duration, reserveCaller bool) grpc
 		svcName, methodName := splitFullMethod(method)
 		var ctx context.Context
 		var cancel context.CancelFunc
-		if !reserveCaller || parent.Value(reserveKey{}) != nil {
+		caller, reserved := parent.Value(reserveKey{}).(context.Context)
+		if !reserveCaller || reserved {
 			ctx, cancel = context.WithTimeout(parent, timeout)
 		} else {
 			ctx, cancel = local.OperationContext(parent, timeout)
@@ -135,6 +141,9 @@ func callBudget(peerName string, timeout time.Duration, reserveCaller bool) grpc
 		if ctx.Err() != nil {
 			err := status.FromContextError(ctx.Err()).Err()
 			budgetExhausted := parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded)
+			if reserved && errors.Is(context.Cause(ctx), errCallerReserve) {
+				budgetExhausted = caller.Err() == nil
+			}
 			observeClientCall(parent, peerName, svcName, methodName, method, err, budgetExhausted, time.Since(start))
 			return err
 		}

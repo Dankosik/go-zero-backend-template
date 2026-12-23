@@ -74,19 +74,7 @@ func registry(pool *pgxpool.Pool, publisher *jetstream.Client, mode string) *job
 
 func waitFor(t *testing.T, db *pgx.Conn, sql string, args ...any) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	for {
-		var ok bool
-		check(t, db.QueryRow(ctx, sql, args...).Scan(&ok))
-		if ok {
-			return
-		}
-		if ctx.Err() != nil {
-			t.Fatalf("condition timed out: %s", sql)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	pgtest.AwaitSQL(t, db, 30*time.Second, 20*time.Millisecond, sql, args...)
 }
 
 func TestExhaustedPublicationRepair(t *testing.T) {

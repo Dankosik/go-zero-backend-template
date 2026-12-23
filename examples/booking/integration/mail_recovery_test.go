@@ -22,12 +22,12 @@ import (
 	"example.com/backend/examples/booking"
 	"example.com/backend/examples/booking/jobs/prepare"
 	"example.com/backend/examples/booking/jobs/producer"
-	"example.com/backend/examples/booking/jobs/worker"
 	"example.com/backend/internal/platform/identity/bearer"
 	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	mailrecover "example.com/backend/internal/platform/mail/recover"
 	"example.com/backend/internal/platform/mail/resend"
+	"example.com/backend/internal/platform/mail/resendworker"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/internal/platform/runtime"
@@ -99,11 +99,16 @@ func TestBookingMailRecovery(t *testing.T) {
 	client, err := resend.New(mailSrv.Config("Booking <no-reply@example.test>"))
 	check(t, err)
 
+	mailWorker := resendworker.Local{
+		CheckAccess: prepare.CheckSourceAccess,
+		PrepareTx:   prepare.Prepare,
+	}
+
 	runUntil := func(tb *testing.T, cond string, args ...any) {
 		tb.Helper()
 		run, stop := context.WithCancel(ctx)
 		done := make(chan error, 1)
-		go func() { done <- worker.Run(run, workerPool, client, 2, 2*time.Second) }()
+		go func() { done <- mailWorker.Run(run, workerPool, client, 2, 2*time.Second) }()
 		defer func() {
 			stop()
 			check(tb, <-done)

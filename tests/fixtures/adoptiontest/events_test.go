@@ -230,4 +230,30 @@ func TestVerifyGoTestStreamFailures(t *testing.T) {
 			t.Fatalf("empty output was not rejected: err=%v", err)
 		}
 	})
+
+	t.Run("rejectsPassWithoutRunDuplicatePassAndSurfacesPackageFailureOutput", func(t *testing.T) {
+		noRun := "{\"Action\":\"start\",\"Package\":\"example.org/check/target\"}\n" +
+			"{\"Action\":\"pass\",\"Package\":\"example.org/check/target\",\"Test\":\"TestOne\"}\n" +
+			"{\"Action\":\"pass\",\"Package\":\"example.org/check/target\"}\n"
+		if err := adoptiontest.VerifyGoTest([]byte(noRun), nil, nil, req); err == nil || !strings.Contains(err.Error(), "pass without run") {
+			t.Fatalf("pass without run was not rejected: err=%v", err)
+		}
+
+		dupPass := "{\"Action\":\"start\",\"Package\":\"example.org/check/target\"}\n" +
+			"{\"Action\":\"run\",\"Package\":\"example.org/check/target\",\"Test\":\"TestOne\"}\n" +
+			"{\"Action\":\"pass\",\"Package\":\"example.org/check/target\",\"Test\":\"TestOne\"}\n" +
+			"{\"Action\":\"run\",\"Package\":\"example.org/check/target\",\"Test\":\"TestOne\"}\n" +
+			"{\"Action\":\"pass\",\"Package\":\"example.org/check/target\",\"Test\":\"TestOne\"}\n" +
+			"{\"Action\":\"pass\",\"Package\":\"example.org/check/target\"}\n"
+		if err := adoptiontest.VerifyGoTest([]byte(dupPass), nil, nil, req); err == nil || !strings.Contains(err.Error(), "passed 2 times, want 1") {
+			t.Fatalf("duplicate required test pass was not rejected: err=%v", err)
+		}
+
+		pkgCrash := "{\"Action\":\"start\",\"Package\":\"example.org/check/target\"}\n" +
+			"{\"Action\":\"output\",\"Package\":\"example.org/check/target\",\"Output\":\"panic: testmain boom\\n\"}\n" +
+			"{\"Action\":\"fail\",\"Package\":\"example.org/check/target\"}\n"
+		if err := adoptiontest.VerifyGoTest([]byte(pkgCrash), nil, errors.New("exit status 1"), req); err == nil || !strings.Contains(err.Error(), "testmain boom") {
+			t.Fatalf("package failure output missing: err=%v", err)
+		}
+	})
 }
