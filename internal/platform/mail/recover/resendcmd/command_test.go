@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/jobs"
+	jobs "example.com/backend/internal/platform/jobs/enqueue"
 	mailrecover "example.com/backend/internal/platform/mail/recover"
 	"example.com/backend/internal/platform/mail/recover/resendcmd"
 	"example.com/backend/internal/platform/mail/resend"

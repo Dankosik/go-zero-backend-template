@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"net"
@@ -23,6 +24,7 @@ import (
 
 	jobs "example.com/backend/internal/platform/jobs/enqueue"
 	mailworker "example.com/backend/internal/platform/mail/worker"
+	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/secretfile"
 	"example.com/backend/internal/platform/tlsroots"
 )
@@ -74,7 +76,6 @@ type Client struct {
 	from        string
 	replyTo     string
 	timeout     time.Duration
-	transport   *http.Transport
 	http        *http.Client
 }
 
@@ -96,7 +97,7 @@ func New(cfg Config) (*Client, error) {
 		return nil, jobs.ErrConfig
 	}
 	apiKey, err := secretfile.Read(cfg.APIKeyFile)
-	if err != nil {
+	if err != nil || !strict.CleanText(apiKey) {
 		return nil, jobs.ErrConfig
 	}
 	var roots *x509.CertPool
@@ -133,7 +134,6 @@ func New(cfg Config) (*Client, error) {
 		from:        cfg.From,
 		replyTo:     cfg.ReplyTo,
 		timeout:     timeout,
-		transport:   transport,
 		http: &http.Client{
 			Transport: transport,
 			Timeout:   timeout,
@@ -167,10 +167,10 @@ func (c *Client) Timeout() time.Duration {
 }
 
 func (c *Client) CloseIdleConnections() {
-	if c == nil || c.transport == nil {
+	if c == nil || c.http == nil {
 		return
 	}
-	c.transport.CloseIdleConnections()
+	c.http.CloseIdleConnections()
 }
 
 type Tag struct {
@@ -309,12 +309,15 @@ func (c *Client) sendBody(ctx context.Context, idemKey string, body []byte) (mai
 
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if readErr != nil || len(raw) > maxResponseBytes {
+		if resp.StatusCode == http.StatusConflict {
+			return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeConflict}
+		}
 		return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeUnconfirmed}
 	}
 
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated {
 		var ok sendResponse
-		if err := json.Unmarshal(raw, &ok); err != nil || !validMessageID(ok.ID) {
+		if err := jsonv2.Unmarshal(raw, &ok); err != nil || !validMessageID(ok.ID) {
 			return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeInvalidReply}
 		}
 		return mailworker.SendResult{
@@ -328,15 +331,14 @@ func (c *Client) sendBody(ctx context.Context, idemKey string, body []byte) (mai
 }
 
 func classifyHTTPFailure(status int, raw []byte) error {
-	var parsed apiError
-	_ = json.Unmarshal(raw, &parsed)
 	switch status {
 	case http.StatusBadRequest, http.StatusUnprocessableEntity:
 		return &mailworker.SendError{Kind: mailworker.OutcomeRejectedPermanent}
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return &mailworker.SendError{Kind: mailworker.OutcomeRetryableConfig}
 	case http.StatusConflict:
-		if parsed.Name == "concurrent_idempotent_requests" {
+		var parsed apiError
+		if err := jsonv2.Unmarshal(raw, &parsed); err == nil && parsed.Name == "concurrent_idempotent_requests" {
 			return &mailworker.SendError{Kind: mailworker.OutcomeConcurrent}
 		}
 		return &mailworker.SendError{Kind: mailworker.OutcomeConflict}
@@ -367,8 +369,7 @@ func (s EmailStatus) AcceptedTime() time.Time {
 }
 
 func (c *Client) Retrieve(ctx context.Context, emailID string) (EmailStatus, error) {
-	if c == nil || c.http == nil || emailID == "" || emailID == "." || emailID == ".." ||
-		strings.ContainsAny(emailID, "/?# \t\r\n") || strings.ContainsFunc(emailID, unicode.IsControl) {
+	if c == nil || c.http == nil || !validMessageID(emailID) {
 		return EmailStatus{}, mailworker.ErrRejected
 	}
 	if ctx.Err() != nil {
@@ -403,7 +404,7 @@ func (c *Client) Retrieve(ctx context.Context, emailID string) (EmailStatus, err
 		return EmailStatus{}, classifyHTTPFailure(resp.StatusCode, raw)
 	}
 	var status EmailStatus
-	if err := json.Unmarshal(raw, &status); err != nil || !validMessageID(status.ID) {
+	if err := jsonv2.Unmarshal(raw, &status); err != nil || status.ID != emailID {
 		return EmailStatus{}, mailworker.ErrInvalidReply
 	}
 	return status, nil
@@ -416,9 +417,6 @@ func (c *Client) VerifyDelivery(ctx context.Context, deliveryID, emailID string)
 	status, err := c.Retrieve(ctx, emailID)
 	if err != nil {
 		return EmailStatus{}, err
-	}
-	if status.ID != emailID {
-		return EmailStatus{}, mailworker.ErrInvalidReply
 	}
 	matched := false
 	for _, tag := range status.Tags {
@@ -481,7 +479,7 @@ func isTLSError(err error) bool {
 }
 
 func validMessageID(id string) bool {
-	return id != "" && strings.TrimSpace(id) == id && !strings.ContainsFunc(id, unicode.IsControl)
+	return strict.CleanBounded(id, 256) && id != "." && id != ".." && !strings.ContainsAny(id, "/\\?# ")
 }
 
 func validateBaseURL(raw string) (string, error) {

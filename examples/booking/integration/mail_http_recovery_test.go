@@ -37,6 +37,11 @@ import (
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
+type bookingCrashRecord struct {
+	id   string
+	body []byte
+}
+
 type bookingCrashProvider struct {
 	srv        *httptest.Server
 	caFile     string
@@ -45,12 +50,9 @@ type bookingCrashProvider struct {
 	accountID  string
 	mu         sync.Mutex
 	postsByKey map[string]int
-	accepted   map[string]struct {
-		id         string
-		bodySHA256 [32]byte
-	}
-	seq  int
-	hold map[string]struct {
+	accepted   map[string]bookingCrashRecord
+	seq        int
+	hold       map[string]struct {
 		accepted chan struct{}
 		release  chan struct{}
 	}
@@ -62,10 +64,7 @@ func startBookingCrashProvider(t *testing.T) *bookingCrashProvider {
 		apiKey:     "booking-worker-secret-" + uuid.NewString(),
 		accountID:  "booking-crash-acct",
 		postsByKey: make(map[string]int),
-		accepted: make(map[string]struct {
-			id         string
-			bodySHA256 [32]byte
-		}),
+		accepted:   make(map[string]bookingCrashRecord),
 		hold: make(map[string]struct {
 			accepted chan struct{}
 			release  chan struct{}
@@ -132,13 +131,11 @@ func (p *bookingCrashProvider) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := r.Header.Get("Idempotency-Key")
-	sum := sha256.Sum256(raw)
-
 	p.mu.Lock()
 	p.postsByKey[key]++
 	if existing, ok := p.accepted[key]; ok {
 		p.mu.Unlock()
-		if existing.bodySHA256 != sum {
+		if !bytes.Equal(existing.body, raw) {
 			w.WriteHeader(http.StatusConflict)
 			_, _ = w.Write([]byte(`{"statusCode":409,"name":"invalid_idempotent_request"}`))
 			return
@@ -149,10 +146,7 @@ func (p *bookingCrashProvider) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	p.seq++
 	id := fmt.Sprintf("booking-msg-%04d", p.seq)
-	p.accepted[key] = struct {
-		id         string
-		bodySHA256 [32]byte
-	}{id: id, bodySHA256: sum}
+	p.accepted[key] = bookingCrashRecord{id: id, body: raw}
 	h, hasHold := p.hold[key]
 	if hasHold {
 		delete(p.hold, key)
@@ -363,6 +357,15 @@ func TestBookingMailRestartAfterLostReply(t *testing.T) {
 			if posts != 1 || accepted != 1 {
 				t.Fatalf("after crash counts posts=%d accepted=%d, want 1 and 1", posts, accepted)
 			}
+			prov.mu.Lock()
+			first := prov.accepted[delID]
+			prov.mu.Unlock()
+			wantHash := sha256.Sum256(append([]byte(delID+"\x00"), first.body...))
+			var savedHash []byte
+			check(t, admin.QueryRow(ctx, "SELECT request_sha256 FROM app.mail_deliveries WHERE delivery_id=$1", delID).Scan(&savedHash))
+			if !bytes.Equal(savedHash, wantHash[:]) {
+				t.Fatal("stored request hash differs from the accepted key and body")
+			}
 
 			if tc.mutateAfter != nil {
 				tc.mutateAfter(t, resID)
@@ -401,7 +404,7 @@ func TestBookingMailRestartAfterLostReply(t *testing.T) {
 				t.Fatalf("unexpected final booking Inspect: %+v", finalRep)
 			}
 			if tc.wantReplay {
-				if finalRep.ProviderReplayed == nil || !*finalRep.ProviderReplayed || finalRep.AttemptCount != 2 {
+				if finalRep.ProviderMessageID != first.id || finalRep.ProviderReplayed == nil || !*finalRep.ProviderReplayed || finalRep.AttemptCount != 2 {
 					t.Fatalf("expected replayed booking acceptance: %+v", finalRep)
 				}
 			} else if finalRep.LastErrorCode != tc.wantErrCode || finalRep.AttemptCount != 1 {

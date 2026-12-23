@@ -1,6 +1,7 @@
 package resend_test
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -13,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/jobs"
+	jobs "example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/mail/resend"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/runtime"
@@ -106,6 +107,9 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 		"internal_cr": canary + "\rnext",
 		"bare_cr":     canary + "\r",
 		"nul":         canary + "\x00end",
+		"del":         canary + "\x7fend",
+		"tab":         canary + "\tend",
+		"control":     canary + "\x1fend",
 		"double_lf":   canary + "\n\n",
 	} {
 		t.Run("secret_"+name, func(t *testing.T) {
@@ -115,8 +119,8 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 			}
 			cfg := valid
 			cfg.APIKeyFile = p
-			if _, err := resend.New(cfg); !errors.Is(err, jobs.ErrConfig) || strings.Contains(err.Error(), canary) {
-				t.Fatalf("secret %s: got %v, want ErrConfig without disclosure", name, err)
+			if client, err := resend.New(cfg); client != nil || !errors.Is(err, jobs.ErrConfig) || strings.Contains(err.Error(), canary) {
+				t.Fatal("expected configuration refusal without a client or secret disclosure")
 			}
 		})
 	}
@@ -135,7 +139,7 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 		t.Fatalf("system roots against self-signed server = %v (hits=%d), want OutcomeUnavailable with 0 hits", sendErr, srvHits.Load())
 	}
 
-	const spacedKey = " spaced resend key"
+	const spacedKey = " spaced resend key+%?&=value"
 	var gotAuth string
 	authSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
@@ -165,7 +169,7 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 		t.Fatalf("send with spaced key failed: %v", err)
 	}
 	if gotAuth != "Bearer "+spacedKey {
-		t.Fatalf("Authorization = %q, want %q", gotAuth, "Bearer "+spacedKey)
+		t.Fatal("Authorization did not preserve the API key")
 	}
 }
 
@@ -220,6 +224,10 @@ func TestDedupeScopeAndOutboundHash(t *testing.T) {
 	o1, err := c1.Prepare(req)
 	if err != nil {
 		t.Fatal(err)
+	}
+	const persistedFingerprint = "a5f3fe5c72496421c2495e435a5c778d7485eec1923fbbeb400fd9a40f8fcb10"
+	if got := hex.EncodeToString(o1.RequestSHA256[:]); got != persistedFingerprint {
+		t.Fatalf("unchanged invitation no longer matches its stored request hash: got %s", got)
 	}
 	oRotated, err := cRotated.Prepare(req)
 	if err != nil {
@@ -435,6 +443,33 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 		})
 	}
 
+	for _, tc := range []struct {
+		name          string
+		body          string
+		contentLength string
+	}{
+		{"409_concurrent_name_last", `{"name":"invalid_idempotent_request","name":"concurrent_idempotent_requests"}`, ""},
+		{"409_concurrent_name_first", `{"name":"concurrent_idempotent_requests","name":"invalid_idempotent_request"}`, ""},
+		{"409_partial_decode", `{"name":"concurrent_idempotent_requests","statusCode":"bad"}`, ""},
+		{"409_incomplete_body", `{"name":"concurrent_idempotent_requests"}`, "100"},
+		{"409_oversized_body", `{"name":"concurrent_idempotent_requests"}` + strings.Repeat(" ", 32<<10), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler = func(w http.ResponseWriter, _ *http.Request) {
+				if tc.contentLength != "" {
+					w.Header().Set("Content-Length", tc.contentLength)
+				}
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(tc.body))
+			}
+			_, err := sendReq(t, client, req)
+			se, ok := errors.AsType[*mailworker.SendError](err)
+			if !ok || se.Kind != mailworker.OutcomeConflict || !errors.Is(err, mailworker.ErrConflict) {
+				t.Fatalf("ambiguous HTTP 409 = %v, want OutcomeConflict", err)
+			}
+		})
+	}
+
 	handler = func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/emails/email-123" {
 			t.Errorf("unexpected retrieve %s %s", r.Method, r.URL.Path)
@@ -457,6 +492,9 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 	}
 	handler = func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"id":"other-id","last_event":"delivered","tags":[{"name":"delivery_id","value":"019ff8c0-7248-795e-8260-53bec31e66a1"}]}`))
+	}
+	if status, err := client.Retrieve(t.Context(), "email-123"); !errors.Is(err, mailworker.ErrInvalidReply) || status.ID != "" {
+		t.Fatalf("mismatched retrieve ID = (%+v, %v), want no ID and ErrInvalidReply", status, err)
 	}
 	if _, err := client.VerifyDelivery(t.Context(), "019ff8c0-7248-795e-8260-53bec31e66a1", "email-123"); !errors.Is(err, mailworker.ErrInvalidReply) {
 		t.Fatalf("mismatched response id returned %v, want ErrInvalidReply", err)

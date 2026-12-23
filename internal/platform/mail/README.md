@@ -34,6 +34,16 @@ type Transport interface {
 
 For a known failure, return a `*mailworker.SendError` from `Outbound.Send`, for example `&mailworker.SendError{Kind: mailworker.OutcomeRateLimited}`. The worker derives the [reason](worker/errors.go) from `Kind` even when the error is wrapped. It uses that same reason for the delivery and the River attempt. Unknown kinds and unclassified send errors default to `mail_unconfirmed`. Use a rejection or pre-acceptance refusal only when the provider guarantees it did not accept the message. An earlier uncertain attempt still requires the replay checks above, and a later pre-send or network refusal (`OutcomeUnavailable`) never clears `uncertain_since` or downgrades `status = 'uncertain'` back to `retryable`.
 
+### Resend acceptance and verification
+
+The [client](resend/client.go) rejects API keys containing control characters during setup. It preserves spaces and punctuation after [secretfile](../secretfile/secret.go) removes a single trailing LF or CRLF. The request fingerprint covers the exact `Idempotency-Key` bytes, one zero byte and the JSON body in that order. Keep the existing `encoding/json` serialization for outstanding deliveries. Changing the bytes would block a safe replay.
+
+For POST 200 or 201 and GET 200, the client accepts extra JSON fields but rejects duplicate names, including names inside tags. A Resend ID must fit the [operator approval](recover/approval.go) limit of 256 bytes and identify one URL path segment. It must be nonempty UTF-8 without surrounding whitespace, control characters, spaces, slashes, backslashes, `?` or `#`. The segments `.` and `..` are invalid. GET must return the requested ID. Verification also requires a matching `delivery_id` tag and rejects conflicting tags.
+
+An unusable ID or duplicate field in a POST 200 or 201 reply yields `mail_invalid_reply`. The provider may already have accepted the email. Preserve the original key, scope and hash for replay or reconciliation. If a provider check fails during recovery, the delivery stays unresolved. Retry verification with the provider's actual ID and a clear response before confirming acceptance.
+
+On HTTP 409, only a successfully decoded response named `concurrent_idempotent_requests` allows a retry under the normal replay checks. Other conflicts, including ambiguous or malformed JSON, require reconciliation.
+
 ### Replacing Resend with another adapter
 
 When replacing [resend](resend/client.go) with a custom `mailworker.Transport` (and optional operator verification), verify each guarantee on a local HTTPS fixture and against real PostgreSQL before enabling production traffic:
@@ -51,7 +61,7 @@ When replacing [resend](resend/client.go) with a custom `mailworker.Transport` (
 | --- | --- | --- | --- |
 | Queued before first `Tx 1` commit | `pending` (`attempt_count = 0`, `uncertain_since IS NULL`, `river_job_id IS NULL`) | `available` / `scheduled` / `retryable` / `discarded` | Fix DB/worker health; if `discarded` before `send_by`, run `mailrecover` `retry`. |
 | Active external call or `Tx 2` failure | `dispatching` (`active_attempt_id IS NOT NULL`, `uncertain_since` may be `NULL`) | `running` / `retryable` / `discarded` | Never mutate while `running`. Once `discarded`, treat as uncertain (`retry_idempotent` inside window or reconcile). |
-| Accepted (`200 OK`) | `accepted` (`provider_message_id` set) | `completed` | Optional `GET /emails/{id}` with separate operator credential to inspect `last_event`. |
+| Accepted (valid ID in `200 OK` or `201 Created`) | `accepted` (`provider_message_id` set) | `completed` | Optional `GET /emails/{id}` with separate operator credential to inspect `last_event`. |
 | Revoked or expired before uncertain send | `cancelled` (`uncertain_since IS NULL`) | `completed` | None; terminal local decision (or `reissue` after expiry if authorized). |
 | Permanent rejection (`400`/`422`, render error: `mail_rejected`, `mail_render_failed`) | `failed_permanent` | `cancelled` (retained `-1`) | Fix input or template version and run `mailrecover` `reissue` or `dispose`. |
 | Transient refusal (`429`, `401`/`403`, pre-send dial/TLS/pre-cancel: `mail_auth_or_domain`, `mail_rate_limited`, `mail_unavailable`) or retryable pre-send refusal (`mail_recipient_missing`, `mail_source_unavailable`) | `retryable` (`uncertain_since IS NULL`; stays `uncertain` if an earlier attempt was uncertain) | `retryable` / `discarded` | Fix API key, domain verification, TLS/network, quota, missing contact or source availability before `send_by`; safe to run `mailrecover` `retry` only while `uncertain_since IS NULL`. |
