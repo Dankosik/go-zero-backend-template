@@ -108,7 +108,33 @@ type Verifier struct {
 	Authenticate func(*http.Request) (*http.Request, error)
 }
 
-var ErrTrust = errors.New("trust_unavailable")
+var (
+	ErrTrust                 = errors.New("trust_unavailable")
+	ErrInvalidDegradedReason = errors.New("invalid_degraded_reason")
+)
+
+type DegradedReason struct {
+	code string
+}
+
+func ParseDegradedReason(code string) (DegradedReason, error) {
+	if !local.ValidDegradedReason(code) {
+		return DegradedReason{}, ErrInvalidDegradedReason
+	}
+	return DegradedReason{code: code}, nil
+}
+
+func MustDegradedReason(code string) DegradedReason {
+	reason, err := ParseDegradedReason(code)
+	if err != nil {
+		panic(err)
+	}
+	return reason
+}
+
+func (r DegradedReason) String() string {
+	return r.code
+}
 
 func New(name string, c local.Config, ready func(context.Context) bool) (*Server, error) {
 	if err := c.Validate(); err != nil {
@@ -356,10 +382,10 @@ func ObserveOperation(w http.ResponseWriter, ref, outcome string) {
 	}
 }
 
-func ObserveDegraded(w http.ResponseWriter, reason string) {
+func ObserveDegraded(w http.ResponseWriter, reason DegradedReason) {
 	if rw := observedResponse(w); rw != nil && rw.status == 0 {
-		if local.ValidDegradedReason(reason) {
-			rw.degraded = reason
+		if local.ValidDegradedReason(reason.code) {
+			rw.degraded = reason.code
 		} else {
 			rw.degraded = ""
 		}

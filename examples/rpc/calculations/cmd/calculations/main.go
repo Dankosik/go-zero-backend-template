@@ -16,6 +16,8 @@ import (
 	"example.com/backend/internal/platform/web"
 )
 
+var degradedCatalogMissing = web.MustDegradedReason("catalog_missing")
+
 func main() {
 	file := flag.String("f", "examples/rpc/calculations/etc/calculations.yaml", "service configuration")
 	flag.Parse()
@@ -76,7 +78,7 @@ func handler(limit int64, calculate func(context.Context, string, string) (logic
 			web.Error(w, err)
 		default:
 			if result.Missing == "catalog" {
-				web.ObserveDegraded(w, "catalog_missing")
+				web.ObserveDegraded(w, degradedCatalogMissing)
 			}
 			web.JSON(w, http.StatusOK, result, "")
 		}
