@@ -1317,6 +1317,53 @@ func TestInvitationMailRecovery(t *testing.T) {
 			t.Fatalf("unexpected separate completion report: %+v", okRep)
 		}
 	})
+
+	t.Run("remoteSourceDriftConflictVsUnavailable", func(t *testing.T) {
+		const email = "remote-drift@example.test"
+		_, delID := createInvitation(t, email)
+		_, err := admin.Exec(ctx, "UPDATE app.mail_deliveries SET status='retryable', attempt_count=0 WHERE delivery_id=$1", delID)
+		check(t, err)
+		_, err = admin.Exec(ctx, "UPDATE app.river_job SET state='discarded', attempt=1, max_attempts=1, finalized_at=now() WHERE args @> jsonb_build_object('delivery_id', $1::text)", delID)
+		check(t, err)
+
+		retryApp := mailrecover.Approval{
+			ID: uuid.NewString(), DeliveryID: delID, Action: mailrecover.ActionRetry,
+			Actor: "ops-inv", Reason: "retry after remote source recovery",
+			ExpectedStatus: "retryable", ExpectedAttempt: 0,
+			ExpectedJobState: "discarded", ExpectedJobAttempt: 1, Budget: 1,
+		}
+
+		driftHandler := mailrecover.Handler{
+			PrepareRemote: func(rctx context.Context, d mailworker.Delivery) (mailworker.Prepared, error) {
+				if _, execErr := admin.Exec(rctx, "UPDATE app.mail_deliveries SET send_by = send_by + interval '5 minutes' WHERE delivery_id=$1", delID); execErr != nil {
+					return mailworker.Prepared{}, execErr
+				}
+				return prepare.Render(d, email)
+			},
+		}
+		if _, err := mailrecover.Run(ctx, workerPool, retryApp, driftHandler); !errors.Is(err, mailrecover.ErrConflict) {
+			t.Fatalf("delivery drift after remote prepare got %v, want ErrConflict", err)
+		}
+
+		outageApp := retryApp
+		outageApp.ID = uuid.NewString()
+		outageHandler := mailrecover.Handler{
+			PrepareRemote: func(context.Context, mailworker.Delivery) (mailworker.Prepared, error) {
+				return mailworker.Prepared{}, errors.New("remote source rpc unavailable")
+			},
+		}
+		if _, err := mailrecover.Run(ctx, workerPool, outageApp, outageHandler); !errors.Is(err, mailrecover.ErrUnavailable) {
+			t.Fatalf("remote prepare outage got %v, want ErrUnavailable", err)
+		}
+
+		var decisionCount int
+		var jobState string
+		check(t, admin.QueryRow(ctx, "SELECT count(*) FROM app.mail_delivery_recovery WHERE delivery_id=$1", delID).Scan(&decisionCount))
+		check(t, admin.QueryRow(ctx, "SELECT state::text FROM app.river_job WHERE args @> jsonb_build_object('delivery_id', $1::text)", delID).Scan(&jobState))
+		if decisionCount != 0 || jobState != "discarded" {
+			t.Fatalf("failed remote recovery mutated state: decisions=%d jobState=%q", decisionCount, jobState)
+		}
+	})
 }
 
 func mailworkerRequest(deliveryID, to string) (req mailworker.ProviderRequest) {

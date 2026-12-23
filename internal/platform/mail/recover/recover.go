@@ -796,6 +796,9 @@ func checkDispatchSettled(d deliveryRow, settleWait time.Duration) error {
 func verifyEligible(ctx context.Context, tx pgx.Tx, d mailworker.Delivery, h Handler) (mailworker.ProviderRequest, error) {
 	prepared, err := h.Prepare(ctx, tx, d)
 	if err != nil {
+		if errors.Is(err, ErrConflict) {
+			return mailworker.ProviderRequest{}, ErrConflict
+		}
 		if errors.Is(err, mailtemplate.ErrUnknown) || errors.Is(err, mailtemplate.ErrInvalid) {
 			return mailworker.ProviderRequest{}, ErrIneligible
 		}
