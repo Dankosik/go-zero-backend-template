@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -68,6 +70,31 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 	if _, err := resend.New(valid); err != nil {
 		t.Fatalf("valid config failed: %v", err)
 	}
+	redactedClient, err := resend.New(valid)
+	if err != nil {
+		t.Fatalf("valid config for redaction failed: %v", err)
+	}
+	t.Cleanup(redactedClient.CloseIdleConnections)
+	var nilClient *resend.Client
+	var logBuf, jsonBuf strings.Builder
+	slog.New(slog.NewTextHandler(&logBuf, nil)).Info("client", "ptr", redactedClient, "val", *redactedClient, "nil", nilClient)
+	slog.New(slog.NewJSONHandler(&jsonBuf, nil)).Info("client", "ptr", redactedClient, "val", *redactedClient, "nil", nilClient)
+	if !strings.Contains(jsonBuf.String(), `"ptr":"[redacted]"`) || !strings.Contains(jsonBuf.String(), `"nil":"[redacted]"`) {
+		t.Fatalf("unexpected slog JSON redaction output: %q", jsonBuf.String())
+	}
+	for surface, rendered := range map[string]string{
+		"string":    redactedClient.String(),
+		"plusv":     fmt.Sprintf("%+v", redactedClient),
+		"sharp":     fmt.Sprintf("%#v", redactedClient),
+		"valv":      fmt.Sprintf("%+v", *redactedClient),
+		"valsharp":  fmt.Sprintf("%#v", *redactedClient),
+		"slog_text": logBuf.String(),
+		"slog_json": jsonBuf.String(),
+	} {
+		if strings.Contains(rendered, "test-mail-secret") {
+			t.Fatalf("%s leaked apiKey: %q", surface, rendered)
+		}
+	}
 	cases := []resend.Config{
 		func() resend.Config { c := valid; c.BaseURL = "http://127.0.0.1:8080"; return c }(),
 		func() resend.Config { c := valid; c.BaseURL = "https://user:pass@example.test"; return c }(),
@@ -77,6 +104,13 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 		func() resend.Config { c := valid; c.BaseURL = "https://api.resend.com:0443"; return c }(),
 		func() resend.Config { c := valid; c.BaseURL = "https://api.resend.com:99999"; return c }(),
 		func() resend.Config { c := valid; c.BaseURL = srv.URL + "|bad"; return c }(),
+		func() resend.Config { c := valid; c.BaseURL = srv.URL + "/v1|bad"; return c }(),
+		func() resend.Config {
+			c := valid
+			c.BaseURL = "https://api.example.test/" + strings.Repeat("a", 340)
+			return c
+		}(),
+		func() resend.Config { c := valid; c.BaseURL = "https://api.example.test\u00a0/emails"; return c }(),
 		func() resend.Config { c := valid; c.BaseURL = srv.URL + "/?"; return c }(),
 		func() resend.Config { c := valid; c.BaseURL = srv.URL + "/#frag"; return c }(),
 		func() resend.Config { c := valid; c.AccountID = ""; return c }(),

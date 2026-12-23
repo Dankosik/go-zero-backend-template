@@ -2,6 +2,7 @@ package resend
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	mailworker "example.com/backend/internal/platform/mail/worker"
 )
@@ -25,17 +27,22 @@ func TestResendTransportDisablesProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	client, err := New(Config{
-		BaseURL:    "https://provider.test",
-		AccountID:  "acct-main",
-		APIKeyFile: key,
-		From:       "Invitations <no-reply@example.test>",
+		BaseURL:              "https://provider.test",
+		AccountID:            "acct-main",
+		APIKeyFile:           key,
+		From:                 "Invitations <no-reply@example.test>",
+		RequestTimeoutMillis: 150,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.CloseIdleConnections()
-	if tr, ok := client.http.Transport.(*http.Transport); !ok || tr.Proxy != nil {
+	tr, ok := client.http.Transport.(*http.Transport)
+	if !ok || tr.Proxy != nil {
 		t.Fatal("expected a direct HTTP transport with Proxy disabled")
+	}
+	if tr.TLSHandshakeTimeout != 150*time.Millisecond || tr.ResponseHeaderTimeout != 150*time.Millisecond {
+		t.Fatalf("timeouts not clamped to caller budget: tls=%v header=%v", tr.TLSHandshakeTimeout, tr.ResponseHeaderTimeout)
 	}
 }
 
@@ -165,8 +172,82 @@ func TestSendBodySyntheticMultiAttemptAndSilentTrace(t *testing.T) {
 		}
 	})
 
-	t.Run("fresh_dial_error_with_no_dispatch_evidence_stays_unavailable", func(t *testing.T) {
-		cl := newSyntheticClient(roundTripFunc(func(*http.Request) (*http.Response, error) {
+	t.Run("silent_trace_dial_and_tls_alert_and_multi_getconn_and_tls_succeeded_stay_unconfirmed", func(t *testing.T) {
+		dialErr := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+		for _, tc := range []struct {
+			name string
+			rt   roundTripFunc
+		}{
+			{
+				name: "zero_get_conn_dial",
+				rt: func(*http.Request) (*http.Response, error) {
+					return nil, dialErr
+				},
+			},
+			{
+				name: "multiple_get_conn_dial",
+				rt: func(r *http.Request) (*http.Response, error) {
+					if tr := httptrace.ContextClientTrace(r.Context()); tr != nil && tr.GetConn != nil {
+						tr.GetConn("provider.test:443")
+						tr.GetConn("provider.test:443")
+					}
+					return nil, dialErr
+				},
+			},
+			{
+				name: "tls_succeeded_then_dial",
+				rt: func(r *http.Request) (*http.Response, error) {
+					if tr := httptrace.ContextClientTrace(r.Context()); tr != nil {
+						if tr.GetConn != nil {
+							tr.GetConn("provider.test:443")
+						}
+						if tr.TLSHandshakeDone != nil {
+							tr.TLSHandshakeDone(tls.ConnectionState{}, nil)
+						}
+					}
+					return nil, dialErr
+				},
+			},
+			{
+				name: "got_first_response_byte_then_dial",
+				rt: func(r *http.Request) (*http.Response, error) {
+					if tr := httptrace.ContextClientTrace(r.Context()); tr != nil {
+						if tr.GetConn != nil {
+							tr.GetConn("provider.test:443")
+						}
+						if tr.GotFirstResponseByte != nil {
+							tr.GotFirstResponseByte()
+						}
+					}
+					return nil, dialErr
+				},
+			},
+			{
+				name: "tls_alert_without_handshake_failure",
+				rt: func(r *http.Request) (*http.Response, error) {
+					if tr := httptrace.ContextClientTrace(r.Context()); tr != nil && tr.GetConn != nil {
+						tr.GetConn("provider.test:443")
+					}
+					return nil, tls.AlertError(40)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cl := newSyntheticClient(tc.rt)
+				_, err := cl.sendBody(t.Context(), "k-failclosed", payload)
+				se, ok := errors.AsType[*mailworker.SendError](err)
+				if !ok || se.Kind != mailworker.OutcomeUnconfirmed || !errors.Is(err, mailworker.ErrUnconfirmed) {
+					t.Fatalf("%s = %v, want OutcomeUnconfirmed", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("fresh_dial_error_with_single_getconn_stays_unavailable", func(t *testing.T) {
+		cl := newSyntheticClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if tr := httptrace.ContextClientTrace(r.Context()); tr != nil && tr.GetConn != nil {
+				tr.GetConn("provider.test:443")
+			}
 			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
 		}))
 		_, err := cl.sendBody(t.Context(), "k-dial-ok", payload)

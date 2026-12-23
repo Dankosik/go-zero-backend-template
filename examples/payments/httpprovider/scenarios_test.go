@@ -277,6 +277,78 @@ func TestClientPreSendAndPostConnectClassification(t *testing.T) {
 		assertProviderError(t, err, provider.OutcomeUnavailablePreSend, payenqueue.ErrProviderUnavailable, apiKey, req.PaymentToken)
 	})
 
+	t.Run("plain_http_and_tls_handshake_timeout_vs_cancel_during_tls_handshake", func(t *testing.T) {
+		var plainHits atomic.Int32
+		plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			plainHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(plainSrv.Close)
+
+		dummy := newLocalTLSServer(t, false, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		ca, key := testTLSFiles(t, dummy, apiKey)
+		plainCl, err := httpprovider.New(httpprovider.Config{
+			BaseURL: "https://" + strings.TrimPrefix(plainSrv.URL, "http://"), AccountID: "merchant-01", APIKeyFile: key, CAFile: ca,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(plainCl.CloseIdleConnections)
+		plainOut, err := plainCl.PrepareCharge(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = plainOut.Send(t.Context())
+		assertProviderError(t, err, provider.OutcomeUnavailablePreSend, payenqueue.ErrProviderUnavailable, apiKey, req.PaymentToken)
+		if plainHits.Load() != 0 {
+			t.Fatalf("plain HTTP server received %d hits, want 0", plainHits.Load())
+		}
+
+		stallLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		stopStall := make(chan struct{})
+		t.Cleanup(func() {
+			close(stopStall)
+			_ = stallLn.Close()
+		})
+		go func() {
+			for {
+				conn, acceptErr := stallLn.Accept()
+				if acceptErr != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					<-stopStall
+				}(conn)
+			}
+		}()
+
+		stallCl, err := httpprovider.New(httpprovider.Config{
+			BaseURL: "https://" + stallLn.Addr().String(), AccountID: "merchant-01", APIKeyFile: key, CAFile: ca, RequestTimeoutMillis: 2500,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(stallCl.CloseIdleConnections)
+		stallOut, err := stallCl.PrepareCharge(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = stallOut.Send(t.Context())
+		assertProviderError(t, err, provider.OutcomeUnavailablePreSend, payenqueue.ErrProviderUnavailable, apiKey, req.PaymentToken)
+
+		for i := range 10 {
+			cancelCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+			_, err := stallOut.Send(cancelCtx)
+			cancel()
+			assertProviderError(t, err, provider.OutcomeUnconfirmed, payenqueue.ErrUnconfirmed, apiKey, req.PaymentToken)
+			_ = i
+		}
+	})
+
 	for _, proto := range []struct {
 		name        string
 		enableHTTP2 bool
