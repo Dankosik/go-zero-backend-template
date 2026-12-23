@@ -44,11 +44,12 @@ func TestOrdersConnectionOwnership(t *testing.T) {
 		check(t, json.Unmarshal(first.Body.Bytes(), &seedDraft))
 
 		entered := make(chan struct{})
-		release := make(chan struct{})
+		hold, release := context.WithCancel(ctx)
+		defer release()
 		catalog.next <- func(rpcCtx context.Context) error {
 			close(entered)
 			select {
-			case <-release:
+			case <-hold.Done():
 				return nil
 			case <-rpcCtx.Done():
 				return rpcCtx.Err()
@@ -58,18 +59,22 @@ func TestOrdersConnectionOwnership(t *testing.T) {
 		k2 := `"` + uuid.NewString() + `"`
 		resCh := make(chan *httptest.ResponseRecorder, 1)
 		go func() { resCh <- post(ctx, replica, body, k2) }()
-		<-entered
+		select {
+		case <-entered:
+		case early := <-resCh:
+			t.Fatalf("Create finished before the Catalog hook ran: %d %s", early.Code, early.Body.String())
+		case <-ctx.Done():
+			t.Fatalf("waiting for Catalog: %v", ctx.Err())
+		}
 
 		if got := service.Drafts.Store.Pool.Stat().AcquiredConns(); got != 0 {
-			close(release)
 			t.Fatalf("Create held %d pool connections during Catalog RPC", got)
 		}
 		concurrentCancel := cancelDraft(ctx, replica, seedDraft.DraftID, 1, `"`+uuid.NewString()+`"`)
 		if concurrentCancel.Code != http.StatusOK {
-			close(release)
 			t.Fatalf("concurrent cancel during Catalog RPC returned %d %s", concurrentCancel.Code, concurrentCancel.Body.String())
 		}
-		close(release)
+		release()
 		second := <-resCh
 		if second.Code != http.StatusCreated {
 			t.Fatalf("Create after RPC returned %d %s", second.Code, second.Body.String())

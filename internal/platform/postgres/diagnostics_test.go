@@ -175,6 +175,9 @@ func TestTechnicalOutcomeAndObserver(t *testing.T) {
 	if err := obs.Report(ctx, "rollback", time.Now(), context.DeadlineExceeded); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Report(rollback, err) = %v, want DeadlineExceeded", err)
 	}
+	if err := obs.Report(ctx, "rollback", time.Now(), pgconn.ErrConnClosed); !errors.Is(err, pgconn.ErrConnClosed) {
+		t.Fatalf("Report(rollback, closed) = %v, want ErrConnClosed", err)
+	}
 	pool.Close()
 	if conn, err := obs.Acquire(ctx, time.Second, 10*time.Millisecond); conn != nil || !errors.Is(err, sentinel) {
 		t.Fatalf("Observer.Acquire(closed pool) = (%v, %v), want mapped unavailable", conn, err)
@@ -201,6 +204,7 @@ func TestTechnicalOutcomeAndObserver(t *testing.T) {
 		"commit=outcome_unknown/connection",
 		"commit=aborted/40001",
 		"rollback=timeout/deadline",
+		"rollback=unavailable/connection",
 		"acquire=unavailable/failed",
 	}
 	if len(phases) != len(want) {

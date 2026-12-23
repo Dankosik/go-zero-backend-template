@@ -14,12 +14,19 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 )
+
+type panickingLogWriter struct{}
+
+func (panickingLogWriter) Write([]byte) (int, error) {
+	panic("synthetic_log_panic")
+}
 
 type ownershipTracer struct {
 	mu            sync.Mutex
@@ -98,6 +105,31 @@ func TestInvitationsConnectionOwnership(t *testing.T) {
 		return a
 	}
 
+	t.Run("acquire_diagnostic_panic_releases_slot", func(t *testing.T) {
+		cfg := db.Cluster.Config("invitations_app")
+		cfg.MaxConns = 1
+		pool, err := postgres.NewPool(ctx, "invitations", cfg)
+		check(t, err)
+		observer := postgres.Observer{Pool: pool, Message: "invitations postgres"}
+		var caught any
+		func() {
+			defer logx.SetWriter(logx.Reset())
+			logx.SetWriter(logx.NewWriter(panickingLogWriter{}))
+			defer func() { caught = recover() }()
+			conn, err := observer.Acquire(ctx, time.Second, 0)
+			check(t, err)
+			conn.Release()
+		}()
+		if got := pool.Stat().AcquiredConns(); got != 0 {
+			t.Fatalf("acquire diagnostic panic leaked %d connections", got)
+		}
+		defer pool.Close()
+		if caught != "synthetic_log_panic" {
+			t.Fatalf("unexpected panic from acquire diagnostic: %v", caught)
+		}
+		check(t, pool.Ping(ctx))
+	})
+
 	t.Run("lookup_panic_releases_slot_and_unblocks_close", func(t *testing.T) {
 		actor := seedMember(t)
 		tr := &ownershipTracer{}
@@ -161,28 +193,36 @@ func TestInvitationsConnectionOwnership(t *testing.T) {
 			t.Fatalf("fresh Create acquired %d times, want 1", delta)
 		}
 
-		stealDone := make(chan struct{})
+		hold, release := context.WithCancel(ctx)
+		defer release()
+		var stealDone chan error
 		var contended *pgxpool.Pool
 		tr := &ownershipTracer{
 			onLookupMiss: func() {
+				stealDone = make(chan error, 1)
 				go func() {
-					defer close(stealDone)
 					c, err := contended.Acquire(ctx)
-					if err != nil {
-						return
+					if err == nil {
+						<-hold.Done()
+						c.Release()
 					}
-					time.Sleep(120 * time.Millisecond)
-					c.Release()
+					stealDone <- err
 				}()
-				time.Sleep(5 * time.Millisecond)
 			},
 		}
 		contended = newSingleSlot(t, db.Cluster.Config("invitations_app"), tr)
 		inv2 := svc.Invitations{DB: contended}
 		got2, out2, err2 := inv2.Create(ctx, actor, uuid.NewString(), "handoff-contended@example.test")
-		<-stealDone
+		release()
+		if stealDone == nil {
+			t.Fatalf("Create returned before the lookup miss hook ran: %v", err2)
+		}
+		check(t, <-stealDone)
 		if err2 != nil || got2.ID == "" || out2 != idempotency.OutcomeCreated {
 			t.Fatalf("Create failed under miss contention: (%+v, %q, %v)", got2, out2, err2)
+		}
+		if got := contended.Stat().AcquireCount(); got != 2 {
+			t.Fatalf("expected one acquisition each for Create and the contender, got %d", got)
 		}
 		if contended.Stat().AcquiredConns() != 0 {
 			t.Fatalf("contended handoff leaked %d connections", contended.Stat().AcquiredConns())

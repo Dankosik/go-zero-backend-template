@@ -58,17 +58,22 @@ return res.accepted, res.outcome, nil
 
 The earlier deadline wins. An exhausted budget skips acquisition. `Acquire` distinguishes a local wait expiry (`postgres.ErrAcquireTimeout`) from parent cancellation or deadline (`context.Canceled`, `context.DeadlineExceeded`), giving parent cancellation or expiry priority if both occur together. Non-parent failures from `pool.Acquire` (such as a failed `AfterConnect` check or a closed pool) classify as `Unavailable` while preserving the safe `cause` (`target`, `connection`, `failed`). If pgx hands out a connection as the wait expires, `Acquire` returns it to the pool and reports an error with a nil connection. See the [deadline checks](../runtime/operation_test.go) and [late handoff on a real single-slot pool](../../../examples/notes/integration/testdata/notes/rename_test.go).
 
-The caller owns the native `*pgxpool.Conn` on every exit:
+Ownership of the native `*pgxpool.Conn` changes at two points.
 
 | Exit path | Who releases the connection |
 | --- | --- |
 | `Acquire` fails or late handoff races with wait expiry | `postgres.Acquire` releases any late handoff before returning `(nil, err)` |
-| Early replay hit, lookup error, validation return, or panic before `Write` | Caller releases explicitly before emitting diagnostics or external RPCs, with `defer conn.Release()` guaranteeing release on every early return or panic |
-| Normal commit, unchanged replay, SQL error, cancellation, or panic inside `Write` | `postgres.Write` rolls back any open transaction and calls `conn.Release()` before calling `report`; caller's `defer conn.Release()` is an idempotent no-op |
+| Successful acquisition diagnostic panics before handoff | `Observer.Acquire` releases the slot and the panic propagates |
+| After `Acquire` returns a connection | The caller immediately defers `conn.Release()` to cover early returns and panics. Release explicitly before reporting a final lookup result or calling an external peer. |
+| After passing the connection to `Write` | `Write` rolls back any open transaction and releases the connection on return or panic. The caller's deferred release is an idempotent no-op. |
 
 [Payments](../../../examples/payments/internal/svc/service.go), [Invitations](../../../examples/invitations/internal/svc/postgres.go), [Inventory](../../../examples/inventory/internal/stock/reserve.go), [Booking](../../../examples/booking/internal/svc/reserve.go), [Notes](../../../examples/notes/internal/notes/rename.go) and [Orders cancellation](../../../examples/messaging/orders/internal/repository/cancel.go) acquire once and pass that connection to [postgres.Write](transaction.go). Supply a function that uses the provided `pgx.Tx` and returns the result, whether it changed state, and an error. A change requests commit. An unchanged result means replay and rolls back the transaction. An error discards the provisional result.
 
-`Write` uses Read Committed, a 650 ms lock timeout and a 750 ms statement timeout. It checks `work.Err()` before committing with `op`. Passing `db.Report` translates phase failures via `MapError` and commit failures via `MapCommit` (or `postgres.TechnicalOutcome`), logs rollback failures separately, and emits each phase at most once. Preserve commit uncertainty even when the caller has timed out. Use native pgx with `db.Acquire`, `postgres.Rollback`, and `postgres.Commit` when a flow needs a different statement budget or external calls between lookup and write, as in [Orders draft creation](../../../examples/messaging/orders/internal/repository/draft.go), which releases its lookup connection before calling Catalog.
+`Write` uses Read Committed, a 650 ms lock timeout and a 750 ms statement timeout. It checks `work.Err()` before committing with `op`. Use native pgx with `db.Acquire`, `postgres.Rollback`, and `postgres.Commit` when a flow needs a different statement budget or external calls between lookup and write, as in [Orders draft creation](../../../examples/messaging/orders/internal/repository/draft.go), which releases its lookup connection before calling Catalog.
+
+Keep synchronous diagnostics fast. A slow acquisition log holds the slot before handoff. `Write` calls `report` for successful `begin` and `write` while the transaction is open, before checking for cancellation. `Observer.Report` suppresses a successful `begin` and emits a successful `write` even if commit later fails. `Write` releases the connection before reporting errors, commit outcomes and rollback results.
+
+`Observer.Report` maps work errors through `MapError` and commit errors through `MapCommit` when provided. Preserve commit uncertainty even when the caller has timed out. Rollback uses `TechnicalOutcome` independently of the original error. For example, [canceling a blocked write](../../../tests/adoption/invitations_faults_test.go) can produce `write/canceled/canceled` followed by `rollback/unavailable/connection` if the connection closed before cleanup. The caller still receives the write error.
 
 Services report 503 when only the local acquire wait expires (`postgres.ErrAcquireTimeout`) and 504 when the parent or query deadline expires before commit. The [HTTP contract](../../../docs/contracts/invitations.md#recover-a-submission) gives an unknown commit priority over either timeout.
 
