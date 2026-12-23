@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/examples/invitations/events/mail/subscriber"
 	"example.com/backend/internal/platform/inbox/reconcile"
 	"example.com/backend/internal/platform/recovery"
 )
@@ -18,7 +17,7 @@ func TestReconcileCommandValidation(t *testing.T) {
 		t.Fatalf("load reconcile.yaml: %v", err)
 	}
 	if cfg.Postgres.Database != "mail" || cfg.Postgres.User != "mail_worker" ||
-		cfg.LogicalConsumer != subscriber.LogicalConsumer || cfg.Durable != subscriber.DefaultDurable ||
+		cfg.LogicalConsumer != "mail.invitation_created" || cfg.Durable != "MAIL_INVITATION_CREATED" ||
 		cfg.Generation != "g1" || cfg.JetStream.InboxPrefix != "_INBOX.mail_recovery" {
 		t.Fatalf("unexpected reconcile.yaml config: %+v", cfg)
 	}
@@ -26,6 +25,14 @@ func TestReconcileCommandValidation(t *testing.T) {
 	dir := t.TempDir()
 	blankGen := filepath.Join(dir, "blank-gen.yaml")
 	if err := os.WriteFile(blankGen, []byte("LogicalConsumer: mail.invitation_created\nDurable: MAIL_INVITATION_CREATED\nGeneration: \"   \"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	paddedGen := filepath.Join(dir, "padded-gen.yaml")
+	if err := os.WriteFile(paddedGen, []byte("LogicalConsumer: mail.invitation_created\nDurable: MAIL_INVITATION_CREATED\nGeneration: \" g1 \"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	paddedConsumer := filepath.Join(dir, "padded-consumer.yaml")
+	if err := os.WriteFile(paddedConsumer, []byte("LogicalConsumer: \" mail.invitation_created \"\nDurable: MAIL_INVITATION_CREATED\nGeneration: g1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	unknownField := filepath.Join(dir, "unknown.yaml")
@@ -45,6 +52,8 @@ func TestReconcileCommandValidation(t *testing.T) {
 		{"start_without_init", "reconcile.yaml", false, 1, time.Second},
 		{"negative_window", "reconcile.yaml", false, 0, -time.Second},
 		{"blank_generation", blankGen, false, 0, time.Second},
+		{"padded_generation", paddedGen, false, 0, time.Second},
+		{"padded_consumer", paddedConsumer, false, 0, time.Second},
 		{"unknown_yaml_field", unknownField, false, 0, time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -52,5 +61,8 @@ func TestReconcileCommandValidation(t *testing.T) {
 				t.Fatalf("run(%s) = %v, want reconcile.ErrSubscription", tc.name, err)
 			}
 		})
+	}
+	if err := checkReconcileAccess(t.Context(), nil); !errors.Is(err, errAccess) {
+		t.Fatalf("checkReconcileAccess(nil) = %v, want errAccess", err)
 	}
 }

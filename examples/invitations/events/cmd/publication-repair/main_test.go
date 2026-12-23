@@ -5,7 +5,9 @@ import (
 	"testing"
 
 	eventsrepair "example.com/backend/examples/invitations/events/repair"
+	"example.com/backend/internal/platform/jetstream"
 	outboxrepair "example.com/backend/internal/platform/outbox/repair"
+	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/recovery"
 )
 
@@ -25,6 +27,8 @@ func TestPublicationRepairConfig(t *testing.T) {
 		want string
 	}{
 		{recovery.ErrConfig, recovery.ErrConfig.Error()},
+		{postgres.ErrConfig, recovery.ErrConfig.Error()},
+		{jetstream.ErrConfig, recovery.ErrConfig.Error()},
 		{eventsrepair.ErrAccess, eventsrepair.ErrAccess.Error()},
 		{outboxrepair.ErrIneligible, outboxrepair.ErrIneligible.Error()},
 		{outboxrepair.ErrHistory, outboxrepair.ErrHistory.Error()},

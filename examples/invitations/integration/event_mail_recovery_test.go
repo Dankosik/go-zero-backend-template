@@ -51,12 +51,12 @@ import (
 
 type queryRowHookTx struct {
 	pgx.Tx
-	onQuery func(sql string)
+	onQuery func(sql string, args []any)
 }
 
 func (tx *queryRowHookTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
 	if tx.onQuery != nil {
-		tx.onQuery(sql)
+		tx.onQuery(sql, args)
 	}
 	return tx.Tx.QueryRow(ctx, sql, args...)
 }
@@ -127,9 +127,12 @@ func TestMailMatchReadCommittedAndConflictAdmission(t *testing.T) {
 		deliveryQueries := 0
 		triggered := false
 		check(t, inbox.Transact(ctx, pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, "SET LOCAL idle_in_transaction_session_timeout = '30s'"); err != nil {
+				return err
+			}
 			hooked := &queryRowHookTx{
 				Tx: tx,
-				onQuery: func(sql string) {
+				onQuery: func(sql string, _ []any) {
 					if strings.Contains(sql, "FROM app.mail_deliveries") || strings.Contains(sql, "FROM app.river_job") {
 						deliveryQueries++
 					}
@@ -163,9 +166,12 @@ func TestMailMatchReadCommittedAndConflictAdmission(t *testing.T) {
 		}
 		delivered := false
 		check(t, inbox.Transact(ctx, pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, "SET LOCAL idle_in_transaction_session_timeout = '30s'"); err != nil {
+				return err
+			}
 			hooked := &queryRowHookTx{
 				Tx: tx,
-				onQuery: func(sql string) {
+				onQuery: func(sql string, _ []any) {
 					if !delivered && strings.Contains(sql, "FROM app.mail_deliveries") {
 						delivered = true
 						check(t, inbox.Process(ctx, pool, d, apply))
@@ -223,36 +229,46 @@ func TestMailMatchReadCommittedAndConflictAdmission(t *testing.T) {
 		invID := uuid.Must(uuid.NewV7()).String()
 		msg, err := producer.Created(eventID.String(), invID, time.Now().UTC())
 		check(t, err)
-		check(t, inbox.Process(ctx, pool, inbox.Delivery{
+		d := inbox.Delivery{
 			LogicalConsumer: mailsub.LogicalConsumer, Stream: contract.Stream, Generation: "g1", Sequence: 4, Message: msg,
-		}, apply))
-		var sampleDeliveryKey string
-		check(t, admin.QueryRow(ctx, "SELECT delivery_key FROM app.mail_deliveries WHERE source_id=$1", invID).Scan(&sampleDeliveryKey))
+		}
+		check(t, inbox.Process(ctx, pool, d, apply))
 		_, err = admin.Exec(ctx, "VACUUM ANALYZE app.river_job, app.mail_deliveries")
 		check(t, err)
 
-		explain := func(query string, args ...any) string {
-			t.Helper()
-			rows, err := pool.Query(ctx, "EXPLAIN (ANALYZE, BUFFERS) "+query, args...)
-			check(t, err)
-			defer rows.Close()
-			var lines []string
-			for rows.Next() {
-				var line string
-				check(t, rows.Scan(&line))
-				lines = append(lines, line)
+		var capturedSQL string
+		var capturedArgs []any
+		check(t, inbox.Transact(ctx, pool, func(tx pgx.Tx) error {
+			hooked := &queryRowHookTx{
+				Tx: tx,
+				onQuery: func(sql string, args []any) {
+					if strings.Contains(sql, "FROM app.mail_deliveries") {
+						capturedSQL = sql
+						capturedArgs = slices.Clone(args)
+					}
+				},
 			}
-			check(t, rows.Err())
-			return strings.Join(lines, "\n")
+			matched, matchErr := mailsub.Match(ctx, hooked, d)
+			if matchErr != nil || !matched {
+				t.Fatalf("Match on 20k-job table = (%v, %v), want (true, nil)", matched, matchErr)
+			}
+			return nil
+		}))
+		if capturedSQL == "" {
+			t.Fatal("failed to capture Match SQL query")
 		}
-		plan := explain(`SELECT d.source_kind, d.source_id::text, d.template_name, d.template_version,
-				d.status <> 'pending' OR (
-					SELECT count(*) > 0 FROM app.river_job j
-					WHERE j.kind = $2 AND j.queue = $3
-					  AND j.args @> jsonb_build_object('delivery_id', d.delivery_id::text)
-				)
-			FROM app.mail_deliveries d
-			WHERE d.delivery_key = $1`, sampleDeliveryKey, mailenqueue.Kind, mailenqueue.Queue)
+
+		rows, err := pool.Query(ctx, "EXPLAIN (ANALYZE, BUFFERS) "+capturedSQL, capturedArgs...)
+		check(t, err)
+		defer rows.Close()
+		var lines []string
+		for rows.Next() {
+			var line string
+			check(t, rows.Scan(&line))
+			lines = append(lines, line)
+		}
+		check(t, rows.Err())
+		plan := strings.Join(lines, "\n")
 		if !strings.Contains(plan, "river_job_args_index") {
 			t.Fatalf("expected Match query plan to use river_job_args_index:\n%s", plan)
 		}
@@ -390,11 +406,14 @@ func TestEventMailReconcileAndRedrive(t *testing.T) {
 		return stderr.String()
 	}
 	runRedrive := func(a redrive.Approval) (redrive.Report, []byte, error) {
-		t.Helper()
 		raw, err := json.Marshal(map[string]any{"Postgres": cluster.Config("mail_worker"), "Approval": a})
-		check(t, err)
+		if err != nil {
+			return redrive.Report{}, nil, err
+		}
 		cfgPath := filepath.Join(certDir, "redrive-"+a.ID+".json")
-		check(t, os.WriteFile(cfgPath, raw, 0o600))
+		if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+			return redrive.Report{}, nil, err
+		}
 		cmd := exec.CommandContext(ctx, redriveBin, "-f", cfgPath)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -408,14 +427,46 @@ func TestEventMailReconcileAndRedrive(t *testing.T) {
 		return rep, stdout.Bytes(), nil
 	}
 
-	check(t, mailsub.CheckReconcileAccess(ctx, mailWorkerPool))
-	_, err = mailAdmin.Exec(ctx, "REVOKE INSERT (reason) ON app.inbox_reconcile_gaps FROM mail_worker")
-	check(t, err)
-	if out := runReconcileFail(reconcileCfg, "-init", "-start", "1", "-window", "5m"); !strings.Contains(out, mailsub.ErrAccess.Error()) {
-		t.Fatalf("missing reconcile gap grant output = %q, want %q", out, mailsub.ErrAccess.Error())
+	const reconcileAccessErr = "mail_reconcile_access_failed"
+	for _, grant := range []struct {
+		name   string
+		revoke string
+		grant  string
+	}{
+		{
+			name:   "gap_insert_reason",
+			revoke: "REVOKE INSERT (reason) ON app.inbox_reconcile_gaps FROM mail_worker",
+			grant:  "GRANT INSERT (reason) ON app.inbox_reconcile_gaps TO mail_worker",
+		},
+		{
+			name:   "subscription_insert_only",
+			revoke: "REVOKE INSERT ON app.inbox_subscription FROM mail_worker",
+			grant:  "GRANT INSERT ON app.inbox_subscription TO mail_worker",
+		},
+		{
+			name:   "quarantine_insert_only",
+			revoke: "REVOKE INSERT ON app.inbox_quarantine FROM mail_worker",
+			grant:  "GRANT INSERT ON app.inbox_quarantine TO mail_worker",
+		},
+	} {
+		_, err = mailAdmin.Exec(ctx, grant.revoke)
+		check(t, err)
+		out := runReconcileFail(reconcileCfg, "-init", "-start", "1", "-window", "5m")
+		_, err = mailAdmin.Exec(ctx, grant.grant)
+		check(t, err)
+		if !strings.Contains(out, reconcileAccessErr) {
+			t.Fatalf("revoked %s output = %q, want %q", grant.name, out, reconcileAccessErr)
+		}
 	}
-	_, err = mailAdmin.Exec(ctx, "GRANT INSERT (reason) ON app.inbox_reconcile_gaps TO mail_worker")
+
+	_, err = mailAdmin.Exec(ctx, "ALTER TABLE app.inbox_reconcile_gaps RENAME TO inbox_reconcile_gaps_missing")
 	check(t, err)
+	missingSchemaOut := runReconcileFail(reconcileCfg, "-init", "-start", "1", "-window", "5m")
+	_, err = mailAdmin.Exec(ctx, "ALTER TABLE app.inbox_reconcile_gaps_missing RENAME TO inbox_reconcile_gaps")
+	check(t, err)
+	if strings.Contains(missingSchemaOut, reconcileAccessErr) || !strings.Contains(missingSchemaOut, "reconciliation incomplete") {
+		t.Fatalf("missing reconcile table output = %q, want generic incomplete error distinct from access failure", missingSchemaOut)
+	}
 
 	mailSubRecCfg := writeReconcileCfg("reconcile-mail-sub.json", broker.MailSubscriber, "g1")
 	runReconcileFail(mailSubRecCfg, "-init", "-start", "1", "-window", "5m")

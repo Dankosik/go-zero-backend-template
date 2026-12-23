@@ -14,13 +14,15 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 
 	eventsrepair "example.com/backend/examples/invitations/events/repair"
+	"example.com/backend/internal/platform/jetstream"
 	outboxrepair "example.com/backend/internal/platform/outbox/repair"
+	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/recovery"
 )
 
 func errorReason(err error) string {
 	switch {
-	case errors.Is(err, recovery.ErrConfig):
+	case errors.Is(err, recovery.ErrConfig), errors.Is(err, postgres.ErrConfig), errors.Is(err, jetstream.ErrConfig):
 		return recovery.ErrConfig.Error()
 	case errors.Is(err, eventsrepair.ErrAccess):
 		return eventsrepair.ErrAccess.Error()

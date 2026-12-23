@@ -272,6 +272,12 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 	_, err = invAdmin.Exec(ctx, "GRANT INSERT ON app.publication_repair TO invitations_worker")
 	check(t, err)
 
+	_, err = invAdmin.Exec(ctx, "REVOKE UPDATE (metadata) ON app.river_job FROM invitations_worker")
+	check(t, err)
+	invokeRepair(t, cfgPath, validInspectMissing, eventsrepair.ErrAccess.Error())
+	_, err = invAdmin.Exec(ctx, "GRANT UPDATE (metadata) ON app.river_job TO invitations_worker")
+	check(t, err)
+
 	repAcceptedInspect := invokeRepair(t, cfgPath, eventsrepair.Approval{
 		ID: uuid.Must(uuid.NewV7()).String(), JobID: acceptedOb.jobID, EventID: acceptedOb.eventID,
 		State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "check lost puback",
@@ -465,6 +471,9 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		exhaustRelay(t, recreatedOb, func(context.Context, string, *nats.Msg) (*js.PubAck, error) {
 			return nil, jetstream.ErrUnavailable
 		})
+		rescuedOb := saveObligation(t, "rescued-recreated@example.test")
+		softStoppedOb := saveObligation(t, "soft-stopped-recreated@example.test")
+		neverAttemptedOb := saveObligation(t, "never-attempted-recreated@example.test")
 		streamCfg := adminStream.CachedInfo().Config
 		check(t, provisioner.JS.DeleteStream(ctx, contract.Stream))
 		time.Sleep(25 * time.Millisecond)
@@ -484,6 +493,54 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 			State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionRetry,
 			Reason: "must refuse retry on recreated stream", DependentOutcome: "unverified",
 		}, outboxrepair.ErrHistory.Error())
+
+		_, err = invAdmin.Exec(ctx, `UPDATE app.river_job
+			SET state='discarded', attempt=2, max_attempts=2,
+				attempted_at=now(), finalized_at=now(),
+				errors=ARRAY[jsonb_build_object('at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), 'attempt', 1, 'error', 'rescued')]
+			WHERE id=$1`, rescuedOb.jobID)
+		check(t, err)
+		rescuedRep := invokeRepair(t, cfgPath, eventsrepair.Approval{
+			ID: uuid.Must(uuid.NewV7()).String(), JobID: rescuedOb.jobID, EventID: rescuedOb.eventID,
+			State: "discarded", Attempt: 2, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "rescued multi-attempt across recreated stream",
+		}, "")
+		if rescuedRep.HistoryComplete || rescuedRep.EligibleForRetry || rescuedRep.NextAction != eventsrepair.NextEscalateIncompleteHistory {
+			t.Fatalf("rescued job across recreated stream must report incomplete history: %+v", rescuedRep)
+		}
+		invokeRepair(t, cfgPath, eventsrepair.Approval{
+			ID: uuid.Must(uuid.NewV7()).String(), JobID: rescuedOb.jobID, EventID: rescuedOb.eventID,
+			State: "discarded", Attempt: 2, Actor: "ops-invitations", Action: eventsrepair.ActionRetry,
+			Reason: "must refuse rescued job across recreated stream", DependentOutcome: "unverified",
+		}, outboxrepair.ErrHistory.Error())
+
+		_, err = invAdmin.Exec(ctx, `UPDATE app.river_job
+			SET state='cancelled', attempt=0, attempted_at=now(), finalized_at=now()
+			WHERE id=$1`, softStoppedOb.jobID)
+		check(t, err)
+		softRep := invokeRepair(t, cfgPath, eventsrepair.Approval{
+			ID: uuid.Must(uuid.NewV7()).String(), JobID: softStoppedOb.jobID, EventID: softStoppedOb.eventID,
+			State: "cancelled", Attempt: 0, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "soft-stopped attempt across recreated stream",
+		}, "")
+		if softRep.HistoryComplete || softRep.EligibleForRetry || softRep.NextAction != eventsrepair.NextEscalateIncompleteHistory {
+			t.Fatalf("soft-stopped job across recreated stream must report incomplete history: %+v", softRep)
+		}
+		invokeRepair(t, cfgPath, eventsrepair.Approval{
+			ID: uuid.Must(uuid.NewV7()).String(), JobID: softStoppedOb.jobID, EventID: softStoppedOb.eventID,
+			State: "cancelled", Attempt: 0, Actor: "ops-invitations", Action: eventsrepair.ActionRetry,
+			Reason: "must refuse soft-stopped job across recreated stream", DependentOutcome: "unverified",
+		}, outboxrepair.ErrHistory.Error())
+
+		_, err = invAdmin.Exec(ctx, `UPDATE app.river_job
+			SET state='cancelled', attempt=0, attempted_at=NULL, finalized_at=now()
+			WHERE id=$1`, neverAttemptedOb.jobID)
+		check(t, err)
+		neverRep := invokeRepair(t, cfgPath, eventsrepair.Approval{
+			ID: uuid.Must(uuid.NewV7()).String(), JobID: neverAttemptedOb.jobID, EventID: neverAttemptedOb.eventID,
+			State: "cancelled", Attempt: 0, Actor: "ops-invitations", Action: eventsrepair.ActionInspect, Reason: "cancelled before any attempt",
+		}, "")
+		if !neverRep.HistoryComplete || !neverRep.EligibleForRetry || neverRep.NextAction != eventsrepair.NextRetryOrDispose {
+			t.Fatalf("never-attempted cancelled job should remain eligible on clean stream: %+v", neverRep)
+		}
 
 		conflictMsg, err := producer.Created(recreatedOb.eventID, uuid.Must(uuid.NewV7()).String(), time.Now().UTC())
 		check(t, err)

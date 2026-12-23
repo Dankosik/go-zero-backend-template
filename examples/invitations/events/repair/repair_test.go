@@ -108,25 +108,28 @@ func TestRepairConfigAndApproval(t *testing.T) {
 		t2 := t1.Add(time.Minute)
 
 		for _, tc := range []struct {
-			name     string
-			evidence outboxrepair.Evidence
-			attempt  int
-			earliest *time.Time
-			want     bool
+			name       string
+			evidence   outboxrepair.Evidence
+			attempt    int
+			hadAttempt bool
+			earliest   *time.Time
+			want       bool
 		}{
-			{"empty_intact_attempt1", outboxrepair.Evidence{Created: t0, First: 0, Last: 0}, 1, &t1, true},
-			{"seq1_intact_attempt1", outboxrepair.Evidence{Created: t0, First: 1, Last: 5}, 1, &t1, true},
-			{"cancelled_attempt0_intact", outboxrepair.Evidence{Created: t2, First: 1, Last: 3}, 0, nil, true},
-			{"expired_prefix_first_gt_1", outboxrepair.Evidence{Created: t0, First: 2, Last: 5}, 1, &t1, false},
-			{"purged_all_first_gt_last", outboxrepair.Evidence{Created: t0, First: 6, Last: 5}, 1, &t1, false},
-			{"inconsistent_first0_last_gt_0", outboxrepair.Evidence{Created: t0, First: 0, Last: 2}, 1, &t1, false},
-			{"recreated_stream_after_attempt", outboxrepair.Evidence{Created: t2, First: 0, Last: 0}, 1, &t1, false},
-			{"recreated_stream_nonempty_after_attempt", outboxrepair.Evidence{Created: t2, First: 1, Last: 2}, 2, &t1, false},
-			{"attempt_gt_0_missing_timestamp", outboxrepair.Evidence{Created: t0, First: 1, Last: 2}, 1, nil, false},
-			{"cancelled_attempt0_truncated_history", outboxrepair.Evidence{Created: t0, First: 2, Last: 5}, 0, nil, false},
+			{"empty_intact_attempt1", outboxrepair.Evidence{Created: t0, First: 0, Last: 0}, 1, true, &t1, true},
+			{"seq1_intact_attempt1", outboxrepair.Evidence{Created: t0, First: 1, Last: 5}, 1, true, &t1, true},
+			{"cancelled_never_attempted_intact", outboxrepair.Evidence{Created: t2, First: 1, Last: 3}, 0, false, &t1, true},
+			{"soft_stopped_attempt0_recreated_stream", outboxrepair.Evidence{Created: t2, First: 0, Last: 0}, 0, true, &t1, false},
+			{"soft_stopped_attempt0_intact", outboxrepair.Evidence{Created: t0, First: 1, Last: 2}, 0, true, &t1, true},
+			{"expired_prefix_first_gt_1", outboxrepair.Evidence{Created: t0, First: 2, Last: 5}, 1, true, &t1, false},
+			{"purged_all_first_gt_last", outboxrepair.Evidence{Created: t0, First: 6, Last: 5}, 1, true, &t1, false},
+			{"inconsistent_first0_last_gt_0", outboxrepair.Evidence{Created: t0, First: 0, Last: 2}, 1, true, &t1, false},
+			{"recreated_stream_after_attempt", outboxrepair.Evidence{Created: t2, First: 0, Last: 0}, 1, true, &t1, false},
+			{"recreated_stream_nonempty_after_attempt", outboxrepair.Evidence{Created: t2, First: 1, Last: 2}, 2, true, &t1, false},
+			{"attempt_gt_0_missing_timestamp", outboxrepair.Evidence{Created: t0, First: 1, Last: 2}, 1, true, nil, false},
+			{"cancelled_attempt0_truncated_history", outboxrepair.Evidence{Created: t0, First: 2, Last: 5}, 0, false, nil, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				if got := eventsrepair.HistoryComplete(tc.evidence, tc.attempt, tc.earliest); got != tc.want {
+				if got := eventsrepair.HistoryComplete(tc.evidence, tc.attempt, tc.hadAttempt, tc.earliest); got != tc.want {
 					t.Fatalf("HistoryComplete(%s) = %v, want %v", tc.name, got, tc.want)
 				}
 			})

@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -57,7 +58,7 @@ func DecodePublication(pub boundPublication) (event.Identity, InvitationCreated,
 	}
 	msg, id, err := pub.BoundMessage(Created)
 	if err != nil {
-		return event.Identity{}, InvitationCreated{}, err
+		return event.Identity{}, InvitationCreated{}, errors.Join(event.ErrInvalid, err)
 	}
 	fact, err := decodePayload(id, msg.Data)
 	if err != nil {

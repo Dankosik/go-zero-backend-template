@@ -31,7 +31,9 @@ type Config struct {
 }
 
 func run(ctx context.Context, cfg Config) (err error) {
-	if strings.TrimSpace(cfg.LogicalConsumer) == "" || strings.TrimSpace(cfg.Durable) == "" || strings.TrimSpace(cfg.Generation) == "" {
+	if cfg.LogicalConsumer == "" || strings.TrimSpace(cfg.LogicalConsumer) != cfg.LogicalConsumer ||
+		cfg.Durable == "" || strings.TrimSpace(cfg.Durable) != cfg.Durable ||
+		cfg.Generation == "" || strings.TrimSpace(cfg.Generation) != cfg.Generation {
 		return subscriber.ErrConfig
 	}
 	var telCfg telemetry.Config

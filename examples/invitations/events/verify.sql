@@ -45,7 +45,8 @@ AND CASE
         )
         AND has_table_privilege('invitations_worker', to_regclass('app.publication_repair'), 'SELECT')
         AND has_table_privilege('invitations_worker', to_regclass('app.publication_repair'), 'INSERT')
-        AND NOT has_table_privilege('invitations_worker', to_regclass('app.publication_repair'), 'UPDATE,DELETE,TRUNCATE')
+        AND NOT has_any_column_privilege('invitations_worker', to_regclass('app.publication_repair'), 'UPDATE')
+        AND NOT has_table_privilege('invitations_worker', to_regclass('app.publication_repair'), 'DELETE,TRUNCATE')
         AND NOT has_any_column_privilege('invitations_app', to_regclass('app.publication_repair'), 'SELECT,INSERT,UPDATE')
         AND NOT has_table_privilege('invitations_app', to_regclass('app.publication_repair'), 'DELETE,TRUNCATE')
         AND EXISTS (
@@ -60,6 +61,12 @@ AND CASE
             WHERE conrelid = to_regclass('app.publication_repair') AND contype = 'p'
               AND convalidated AND NOT condeferrable
               AND pg_get_constraintdef(oid) = 'PRIMARY KEY (approval_id)'
+        )
+        AND EXISTS (
+            SELECT FROM pg_catalog.pg_constraint
+            WHERE conrelid = to_regclass('app.publication_repair') AND contype = 'c'
+              AND convalidated AND NOT condeferrable
+              AND pg_get_constraintdef(oid) = $$CHECK (((action <> 'retry'::text) OR ((accepted_seq = (0)::numeric) AND (NOT confirmed_metadata) AND history_complete)))$$
         )
     ELSE false
 END

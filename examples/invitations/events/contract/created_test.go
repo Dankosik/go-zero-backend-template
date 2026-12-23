@@ -227,6 +227,18 @@ func TestCreatedContract(t *testing.T) {
 			t.Fatalf("DecodePublication mismatch = %v, want event.ErrInvalid", err)
 		}
 
+		tamperedPub := pub
+		tamperedPub.PayloadSHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
+		if _, _, err := contract.DecodePublication(tamperedPub); !errors.Is(err, event.ErrInvalid) || !errors.Is(err, outbox.ErrInvalid) {
+			t.Fatalf("DecodePublication tampered hash = %v, want event.ErrInvalid and outbox.ErrInvalid", err)
+		}
+
+		wrongSubjectPub := pub
+		wrongSubjectPub.Subject = "invitations.created.v2"
+		if _, _, err := contract.DecodePublication(wrongSubjectPub); !errors.Is(err, event.ErrInvalid) || !errors.Is(err, outbox.ErrInvalid) {
+			t.Fatalf("DecodePublication wrong subject = %v, want event.ErrInvalid and outbox.ErrInvalid", err)
+		}
+
 		if _, _, err := contract.DecodePublication(nil); !errors.Is(err, event.ErrInvalid) {
 			t.Fatalf("DecodePublication nil = %v, want event.ErrInvalid", err)
 		}

@@ -46,6 +46,7 @@ const (
 		AND has_table_privilege('app.river_job', 'SELECT')
 		AND has_column_privilege('app.river_job', 'state', 'UPDATE')
 		AND has_column_privilege('app.river_job', 'max_attempts', 'UPDATE')
+		AND has_column_privilege('app.river_job', 'metadata', 'UPDATE')
 		AND has_column_privilege('app.river_job', 'finalized_at', 'UPDATE')
 		AND has_column_privilege('app.river_job', 'scheduled_at', 'UPDATE')`
 )
@@ -178,13 +179,13 @@ func Authorize(ctx context.Context, db RowQuerier, jobID int64, pub outbox.Publi
 	return nil
 }
 
-func HistoryComplete(evidence outboxrepair.Evidence, attempt int, earliestAttempt *time.Time) bool {
+func HistoryComplete(evidence outboxrepair.Evidence, attempt int, hadAttempt bool, earliest *time.Time) bool {
 	if evidence.First != 0 || evidence.Last != 0 {
 		if evidence.First != 1 || evidence.Last < evidence.First {
 			return false
 		}
 	}
-	if attempt > 0 && (earliestAttempt == nil || evidence.Created.After(*earliestAttempt)) {
+	if (attempt > 0 || hadAttempt) && (earliest == nil || evidence.Created.After(*earliest)) {
 		return false
 	}
 	return true
@@ -276,16 +277,19 @@ func Record(ctx context.Context, tx pgx.Tx, a Approval, evidence outboxrepair.Ev
 		}
 		return Report{}, err
 	}
-	var earliestAttempt *time.Time
-	err = tx.QueryRow(ctx, `SELECT LEAST(
-			attempted_at,
-			(SELECT min((e->>'at')::timestamptz) FROM unnest(errors) AS e WHERE e ? 'at')
-		)
-		FROM app.river_job WHERE id=$1`, a.JobID).Scan(&earliestAttempt)
+	var hadAttempt bool
+	var earliest *time.Time
+	err = tx.QueryRow(ctx, `SELECT attempted_at IS NOT NULL,
+			LEAST(
+				created_at,
+				attempted_at,
+				(SELECT min((e->>'at')::timestamptz) FROM unnest(errors) AS e WHERE e ? 'at')
+			)
+		FROM app.river_job WHERE id=$1`, a.JobID).Scan(&hadAttempt, &earliest)
 	if err != nil {
 		return Report{}, err
 	}
-	complete := HistoryComplete(evidence, c.Attempt, earliestAttempt)
+	complete := HistoryComplete(evidence, c.Attempt, hadAttempt, earliest)
 
 	var priorDisposed, priorAccepted bool
 	err = tx.QueryRow(ctx, `SELECT

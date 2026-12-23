@@ -6,11 +6,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/examples/invitations/events/contract"
-	v1 "example.com/backend/examples/invitations/events/internal/gen/events/invitations/v1"
-	"example.com/backend/internal/platform/event"
 )
 
 func TestDecodeInvitationCreated(t *testing.T) {
@@ -20,11 +17,7 @@ func TestDecodeInvitationCreated(t *testing.T) {
 	}
 	const invID = "019ff8c0-7248-795e-8260-53bec31e66a1"
 	at := time.Date(2026, 12, 22, 4, 15, 30, 123456000, time.UTC)
-	payload, err := proto.Marshal(&v1.InvitationCreated{InvitationId: invID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	msg, err := contract.Created.Encode(eventID.String(), invID, 1, at, payload)
+	msg, err := contract.EncodeCreated(eventID.String(), invID, at)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,74 +32,23 @@ func TestDecodeInvitationCreated(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name string
-		key  string
-		val  string
+		name            string
+		logicalConsumer string
+		generation      string
 	}{
-		{"quoted", "ce-time", `"` + at.Format("2006-01-02T15:04:05.000000Z") + `"`},
-		{"percent_escaped", "Ce-Time", "%32" + at.Format("2006-01-02T15:04:05.000000Z")[1:]},
+		{"empty_consumer", "", "g1"},
+		{"padded_consumer", " mail.invitation_created ", "g1"},
+		{"empty_generation", LogicalConsumer, ""},
+		{"padded_generation", LogicalConsumer, " g1 "},
+		{"nil_consumer_handle", LogicalConsumer, "g1"},
 	} {
-		t.Run("ce_time/"+tc.name, func(t *testing.T) {
-			encoded, err := contract.Created.Encode(eventID.String(), invID, 1, at, payload)
-			if err != nil {
-				t.Fatal(err)
-			}
-			delete(encoded.Header, "ce-time")
-			encoded.Header[tc.key] = []string{tc.val}
-			gotID, gotParsed, err := contract.DecodeCreated(encoded)
-			if err != nil || gotID.ID != eventID.String() || !gotParsed.OccurredAt.Equal(at) {
-				t.Fatalf("%s ce-time: got (%+v, %+v, %v), want at=%v", tc.name, gotID, gotParsed, err, at)
+		t.Run("run/"+tc.name, func(t *testing.T) {
+			if err := Run(t.Context(), nil, nil, tc.logicalConsumer, tc.generation); !errors.Is(err, ErrConfig) {
+				t.Fatalf("Run(%s) = %v, want ErrConfig", tc.name, err)
 			}
 		})
 	}
-
-	badRev, err := contract.Created.Encode(eventID.String(), invID, 2, at, payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := contract.DecodeCreated(badRev); !errors.Is(err, event.ErrInvalid) {
-		t.Fatalf("revision 2 returned %v, want ErrInvalid", err)
-	}
-
-	mismatchPayload, err := proto.Marshal(&v1.InvitationCreated{InvitationId: "019ff8c0-7248-795e-8260-53bec31e66a2"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	mismatchMsg, err := contract.Created.Encode(eventID.String(), invID, 1, at, mismatchPayload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := contract.DecodeCreated(mismatchMsg); !errors.Is(err, event.ErrInvalid) {
-		t.Fatalf("entity mismatch returned %v, want ErrInvalid", err)
-	}
-
-	badBytes, err := contract.Created.Encode(eventID.String(), invID, 1, at, []byte{0xff, 0xff})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := contract.DecodeCreated(badBytes); !errors.Is(err, event.ErrInvalid) {
-		t.Fatalf("corrupt protobuf returned %v, want ErrInvalid", err)
-	}
-
-	nilIDMsg, err := contract.Created.Encode(eventID.String(), uuid.Nil.String(), 1, at, payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := contract.DecodeCreated(nilIDMsg); !errors.Is(err, event.ErrInvalid) {
-		t.Fatalf("nil invitation UUID returned %v, want ErrInvalid", err)
-	}
-
-	wrongType := event.Binding{
-		Subject: contract.Created.Subject,
-		Source:  contract.Created.Source,
-		Type:    "example.invitations.created.v2",
-		Schema:  contract.Created.Schema,
-	}
-	unsupportedMsg, err := wrongType.Encode(eventID.String(), invID, 1, at, payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := contract.DecodeCreated(unsupportedMsg); !errors.Is(err, event.ErrUnsupported) {
-		t.Fatalf("unsupported type returned %v, want ErrUnsupported", err)
+	if err := CheckAccess(t.Context(), nil); !errors.Is(err, ErrAccess) {
+		t.Fatalf("CheckAccess(nil) = %v, want ErrAccess", err)
 	}
 }

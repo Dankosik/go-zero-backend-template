@@ -30,26 +30,6 @@ const (
 
 	AccessSQL = "SELECT " + mailenqueue.AccessSQL +
 		" AND has_table_privilege('app.mail_deliveries', 'SELECT')"
-
-	ReconcileAccessSQL = `SELECT NOT pg_is_in_recovery()
-		AND NOT current_setting('transaction_read_only')::boolean
-		AND has_table_privilege('app.inbox', 'SELECT')
-		AND has_table_privilege('app.inbox_quarantine', 'SELECT,INSERT')
-		AND has_column_privilege('app.inbox_quarantine', 'last_seen_at', 'UPDATE')
-		AND has_column_privilege('app.inbox_quarantine', 'attempt_count', 'UPDATE')
-		AND has_table_privilege('app.inbox_subscription', 'SELECT,INSERT')
-		AND has_column_privilege('app.inbox_subscription', 'through_sequence', 'UPDATE')
-		AND has_column_privilege('app.inbox_subscription', 'pending_sequences', 'UPDATE')
-		AND has_column_privilege('app.inbox_subscription', 'earliest_deadline', 'UPDATE')
-		AND has_column_privilege('app.inbox_subscription', 'completed_at', 'UPDATE')
-		AND has_column_privilege('app.inbox_subscription', 'duration_ms', 'UPDATE')
-		AND has_column_privilege('app.inbox_subscription', 'pass_count', 'UPDATE')
-		AND has_table_privilege('app.inbox_reconcile_gaps', 'SELECT')
-		AND has_column_privilege('app.inbox_reconcile_gaps', 'logical_consumer', 'INSERT')
-		AND has_column_privilege('app.inbox_reconcile_gaps', 'stream_generation', 'INSERT')
-		AND has_column_privilege('app.inbox_reconcile_gaps', 'from_sequence', 'INSERT')
-		AND has_column_privilege('app.inbox_reconcile_gaps', 'to_sequence', 'INSERT')
-		AND has_column_privilege('app.inbox_reconcile_gaps', 'reason', 'INSERT')`
 )
 
 var (
@@ -79,20 +59,9 @@ func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
-func CheckReconcileAccess(ctx context.Context, pool *pgxpool.Pool) error {
-	if pool == nil {
-		return ErrAccess
-	}
-	var ok bool
-	err := pool.QueryRow(ctx, ReconcileAccessSQL).Scan(&ok)
-	if err != nil || !ok {
-		return ErrAccess
-	}
-	return nil
-}
-
 func Run(ctx context.Context, pool *pgxpool.Pool, sub js.Consumer, logicalConsumer, generation string) error {
-	if strings.TrimSpace(logicalConsumer) == "" || strings.TrimSpace(generation) == "" || sub == nil {
+	if logicalConsumer == "" || strings.TrimSpace(logicalConsumer) != logicalConsumer ||
+		generation == "" || strings.TrimSpace(generation) != generation || sub == nil {
 		return ErrConfig
 	}
 	if pool == nil {

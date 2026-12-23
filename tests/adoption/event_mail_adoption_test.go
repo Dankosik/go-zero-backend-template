@@ -131,7 +131,7 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 			name:     "inbox-reconcile",
 			pkg:      "./" + productService + "/events/mail/cmd/inbox-reconcile",
 			required: []string{"github.com/nats-io/nats.go", "github.com/jackc/pgx/v5"},
-			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/mail/worker", "example.org/acme/internal/platform/mail/resend", "example.org/acme/internal/platform/mail/template", "example.org/acme/internal/platform/peer", "example.org/acme/internal/platform/delegation"},
+			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/pressly/goose/v3", "github.com/riverqueue/", "example.org/acme/internal/platform/mail/", "example.org/acme/internal/platform/peer", "example.org/acme/internal/platform/delegation"},
 		},
 		{
 			name:     "inbox-redrive",
