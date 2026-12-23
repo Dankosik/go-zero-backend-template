@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,10 +19,13 @@ import (
 	"example.com/backend/examples/payments/provider"
 	payworker "example.com/backend/examples/payments/worker"
 	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
+	jobrepair "example.com/backend/internal/platform/jobs/repair"
 	"example.com/backend/internal/platform/postgres"
 )
 
 const defaultDispatchSettleWait = 15 * time.Second
+
+var riverClient = sync.OnceValues(jobenqueue.NewInserter)
 
 type Handler struct {
 	Provider           provider.Provider
@@ -530,11 +534,16 @@ func applyRequeueInquiry(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []jo
 		WHERE payment_id = $1`, p.paymentID, nextStatus); err != nil {
 		return mapWriteError(err)
 	}
-	if err := retryRiverJob(ctx, tx, primary); err != nil {
+	retried, err := retryRiverJob(ctx, tx, primary)
+	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE app.river_job SET max_attempts = $2 WHERE id = $1`, primary.id, primary.attempt+1); err != nil {
+	tag, err := tx.Exec(ctx, `UPDATE app.river_job SET max_attempts = $2 WHERE id = $1 AND attempt = $3`, retried.ID, retried.Attempt+1, retried.Attempt)
+	if err != nil {
 		return mapWriteError(err)
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrIneligible
 	}
 	return nil
 }
@@ -553,7 +562,8 @@ func applyRetryPreDispatch(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []
 	if prior.operatorRequeues >= a.Budget || (!p.dbNow.Before(p.payBy) && !expiredRetry) {
 		return ErrIneligible
 	}
-	return retryRiverJob(ctx, tx, primary)
+	_, err := retryRiverJob(ctx, tx, primary)
+	return err
 }
 
 func confirmationEvidence(p paymentRow, a Approval, verified provider.VerifiedCharge) (string, string, error) {
@@ -739,25 +749,27 @@ func checkDispatchSettled(p paymentRow, settleWait time.Duration) error {
 	return nil
 }
 
-func retryRiverJob(ctx context.Context, tx pgx.Tx, primary *jobRow) error {
-	client, err := jobenqueue.NewInserter()
+func retryRiverJob(ctx context.Context, tx pgx.Tx, primary *jobRow) (*rivertype.JobRow, error) {
+	client, err := riverClient()
 	if err != nil {
-		return ErrUnavailable
+		return nil, ErrUnavailable
 	}
-	retried, err := client.JobRetryTx(ctx, tx, primary.id)
-	if errors.Is(err, rivertype.ErrNotFound) {
-		return ErrIneligible
+	retried, err := jobrepair.RetryTx(ctx, tx, client, jobrepair.Target{
+		ID:      primary.id,
+		Kind:    payenqueue.Kind,
+		Queue:   payenqueue.Queue,
+		Attempt: primary.attempt,
+	})
+	switch {
+	case err == nil:
+		return retried, nil
+	case errors.Is(err, jobrepair.ErrRunning):
+		return nil, ErrRunning
+	case errors.Is(err, jobrepair.ErrNotFound), errors.Is(err, jobrepair.ErrMismatch):
+		return nil, ErrIneligible
+	default:
+		return nil, ErrUnavailable
 	}
-	if err != nil {
-		return ErrUnavailable
-	}
-	if retried.ID != primary.id || retried.State != rivertype.JobStateAvailable ||
-		retried.Kind != payenqueue.Kind || retried.Queue != payenqueue.Queue ||
-		retried.Attempt != primary.attempt || retried.FinalizedAt != nil ||
-		retried.MaxAttempts <= retried.Attempt {
-		return ErrIneligible
-	}
-	return nil
 }
 
 func cancelOpenJobs(ctx context.Context, tx pgx.Tx, jobs []jobRow) error {
@@ -773,7 +785,7 @@ func cancelOpenJobs(ctx context.Context, tx pgx.Tx, jobs []jobRow) error {
 	if len(open) == 0 {
 		return nil
 	}
-	client, err := jobenqueue.NewInserter()
+	client, err := riverClient()
 	if err != nil {
 		return ErrUnavailable
 	}
