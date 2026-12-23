@@ -34,17 +34,31 @@ func TestConfigRequiresOneTLSAuthorityAndRoleInbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	good := Config{URL: "tls://localhost:4222", CAFile: path, CertFile: path, KeyFile: path, InboxPrefix: "_INBOX.example"}
-	if !good.valid() {
-		t.Fatal("valid fields rejected")
+	for _, validURL := range []string{
+		"tls://localhost:4222",
+		"tls://broker.test:4222",
+		"tls://127.0.0.1:4222",
+		"tls://[2001:db8::1]:4222",
+	} {
+		cfg := good
+		cfg.URL = validURL
+		if !cfg.valid() {
+			t.Fatalf("valid URL %q rejected", validURL)
+		}
 	}
 	for _, bad := range []string{
-		"nats://localhost:4222", "tls://u:synthetic-secret-marker@localhost:4222",
-		"tls://localhost:0", "tls://localhost:65536", "tls://localhost:4222?x=y", "tls://localhost:4222,tls://other:4222",
+		"nats://localhost:4222", "TLS://localhost:4222", "tls://u:synthetic-secret-marker@localhost:4222",
+		"tls://localhost:0", "tls://localhost:04222", "tls://localhost:65536",
+		"tls://localhost:4222?x=y", "tls://localhost:4222/path", "tls://localhost:4222#frag",
+		"tls://localhost:4222,tls://other:4222",
+		"tls://0.0.0.0:4222", "tls://[::]:4222", "tls://[::ffff:127.0.0.1]:4222",
+		"tls://127.1:4222", "tls://300.0.0.1:4222",
+		"tls://BROKER.test:4222", "tls://*.broker.test:4222", "tls://broker..test:4222", "tls://broker.:4222",
 	} {
 		cfg := good
 		cfg.URL = bad
 		if err := failedOpen(t, t.Context(), cfg); !errors.Is(err, ErrConfig) {
-			t.Fatal("invalid address was accepted")
+			t.Fatalf("invalid address %q was accepted: %v", bad, err)
 		}
 	}
 	for _, prefix := range []string{"", "_INBOX", "_INBOX.*", "_INBOX.other.>", "_INBOX.example\r\n"} {
