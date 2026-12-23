@@ -66,8 +66,14 @@ func TestBooking(t *testing.T) {
 		r.Header.Set("Authorization", "Bearer "+p.Access(t, subject, "device-a", audience))
 		return r
 	}
-	for _, serve := range []http.HandlerFunc{site.Serve, api.Serve} {
-		w := expect(t, serve, httptest.NewRequest(http.MethodDelete, reservations, http.NoBody), http.StatusMethodNotAllowed)
+	for _, tc := range []struct {
+		serve http.HandlerFunc
+		path  string
+	}{
+		{site.Serve, operation},
+		{api.Serve, reservations},
+	} {
+		w := expect(t, tc.serve, httptest.NewRequest(http.MethodDelete, tc.path, http.NoBody), http.StatusMethodNotAllowed)
 		if w.Result().Header.Get("Cache-Control") != "no-store" {
 			t.Error("method rejection allowed caching")
 		}

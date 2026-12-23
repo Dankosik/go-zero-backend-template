@@ -194,3 +194,30 @@ func TestNewProtectedAPIFailsClosedOnInvalidInputs(t *testing.T) {
 		t.Fatal("accepted nil trust")
 	}
 }
+
+func TestCreateReservationHandlerFailsClosedWithoutCaller(t *testing.T) {
+	h := handler.CreateReservationHandler(&svc.ServiceContext{
+		MaxBytes: 4096,
+		Customer: func(context.Context) (uuid.UUID, error) {
+			t.Fatal("resolved customer without bearer caller")
+			return uuid.Nil, nil
+		},
+	})
+	body := strings.NewReader(`{"room":"R1"}`)
+	r := httptest.NewRequest(http.MethodPost, "/v1/reservations", body)
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Idempotency-Key", `"30000000-0000-4000-8000-000000000001"`)
+	w := httptest.NewRecorder()
+	h(w, r)
+	var problem struct {
+		Status int    `json:"status"`
+		Code   string `json:"code"`
+	}
+	if w.Code != http.StatusInternalServerError ||
+		w.Header().Get("Content-Type") != "application/problem+json" ||
+		body.Len() != len(`{"room":"R1"}`) ||
+		json.Unmarshal(w.Body.Bytes(), &problem) != nil ||
+		problem.Status != http.StatusInternalServerError || problem.Code != "internal" {
+		t.Fatalf("got status=%d remaining=%d body=%q, want 500 internal without reading body", w.Code, body.Len(), w.Body.String())
+	}
+}
