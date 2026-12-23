@@ -81,10 +81,13 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 	regenerateStandaloneBindings(t, dir, module)
 	assertNoTemplateReferences(t, dir)
 
-	applyDoubleLowerBound(t, serviceDir, module, 0)
-
 	run(t, dir, "go", "mod", "tidy")
 	run(t, dir, "go", "mod", "verify")
+
+	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./" + standaloneProductApp + "/internal/handler"},
+		adoptiontest.RequiredTest{Package: module + "/" + standaloneProductApp + "/internal/handler", Test: "TestHTTPOperation"},
+	)
+	applyDoubleLowerBound(t, serviceDir, module, "req.Value == nil", 0)
 
 	var mod *modfile.File
 	if wholeLibrary {
@@ -185,29 +188,32 @@ func assertStandaloneExecutedTests(t *testing.T, full, selected *adoptedStandalo
 		}
 	}
 
-	for _, pkg := range selected.tests.Packages {
-		rel := strings.TrimPrefix(pkg, selected.module+"/")
-		allowed := rel == "internal/platform/endpoint" ||
+	shared := func(rel string) bool {
+		return rel == "internal/platform/endpoint" ||
 			rel == "internal/platform/runtime" ||
 			strings.HasPrefix(rel, "internal/platform/runtime/") ||
 			rel == "internal/platform/web" ||
 			strings.HasPrefix(rel, standaloneProductApp+"/")
-		if !allowed {
-			t.Fatalf("selected product executed unexpected package %s", pkg)
-		}
 	}
-
-	fullTests := make(map[adoptiontest.RequiredTest]bool, len(full.tests.Tests))
+	fullTests := make(map[adoptiontest.RequiredTest]bool)
 	for _, test := range full.tests.Tests {
-		relPkg := strings.TrimPrefix(test.Package, full.module+"/")
-		fullTests[adoptiontest.RequiredTest{Package: relPkg, Test: test.Test}] = true
+		test.Package = strings.TrimPrefix(test.Package, full.module+"/")
+		if shared(test.Package) {
+			fullTests[test] = true
+		}
 	}
 	for _, test := range selected.tests.Tests {
-		relPkg := strings.TrimPrefix(test.Package, selected.module+"/")
-		key := adoptiontest.RequiredTest{Package: relPkg, Test: test.Test}
-		if !fullTests[key] {
-			t.Fatalf("full product missed test executed in selected product: %s.%s", key.Package, key.Test)
+		test.Package = strings.TrimPrefix(test.Package, selected.module+"/")
+		if !shared(test.Package) {
+			t.Fatalf("selected product executed unexpected package %s", test.Package)
 		}
+		if !fullTests[test] {
+			t.Fatalf("full product missed test executed in selected product: %s.%s", test.Package, test.Test)
+		}
+		delete(fullTests, test)
+	}
+	for missing := range fullTests {
+		t.Errorf("selected product missed test executed in full product: %s.%s", missing.Package, missing.Test)
 	}
 	if len(full.tests.Packages) <= len(selected.tests.Packages) {
 		t.Fatalf("expected full product to execute extra platform packages beyond selected (%d vs %d)", len(full.tests.Packages), len(selected.tests.Packages))
@@ -303,7 +309,7 @@ func verifyStandaloneProcess(t *testing.T, product *adoptedStandalone, minValue 
 func verifySharedFixAndSelectivePort(t *testing.T, full, selected *adoptedStandalone) {
 	t.Helper()
 	addTripleService(t, full)
-	applyDoubleLowerBound(t, filepath.Join(full.dir, standaloneProductApp), full.module, 10)
+	applyDoubleLowerBound(t, filepath.Join(full.dir, standaloneProductApp), full.module, "req.Value == nil || *req.Value < 0", 5)
 
 	tripleBin := filepath.Join(filepath.Dir(full.bin), "triple-full")
 	run(t, full.dir, "go", "build", "-mod=readonly", "-o", tripleBin, "./services/triple/cmd/triple")
@@ -320,7 +326,7 @@ func verifySharedFixAndSelectivePort(t *testing.T, full, selected *adoptedStanda
 
 	run(t, full.dir, "go", "build", "-mod=readonly", "-o", full.bin, "./"+standaloneProductApp+"/cmd/standalone")
 	run(t, full.dir, "go", "build", "-mod=readonly", "-o", tripleBin, "./services/triple/cmd/triple")
-	verifyStandaloneProcess(t, full, 10, "nosniff")
+	verifyStandaloneProcess(t, full, 5, "nosniff")
 	verifyTripleProcess(t, full.dir, tripleBin, "nosniff")
 
 	applyNoSniffProblemTest(t, selected.dir)
@@ -433,43 +439,20 @@ func verifyTripleProcess(t *testing.T, productDir, tripleBin, wantNoSniff string
 	stopStandaloneProc(t, proc, "full-triple")
 }
 
-func applyDoubleLowerBound(t *testing.T, serviceDir, module string, minValue int32) {
+func applyDoubleLowerBound(t *testing.T, serviceDir, module, prior string, minValue int32) {
 	t.Helper()
-	logicSrc := fmt.Sprintf(`package logic
-
-import (
-	"context"
-	"net/http"
-
-	"%s/%s/internal/svc"
-	"%s/%s/internal/types"
-)
-
-type DoubleLogic struct{}
-
-func NewDoubleLogic(ctx context.Context, s *svc.ServiceContext) *DoubleLogic {
-	return &DoubleLogic{}
-}
-
-type failure int
-
-func (f failure) Error() string   { return http.StatusText(int(f)) }
-func (f failure) HTTPStatus() int { return int(f) }
-
-func (*DoubleLogic) Double(req *types.DoubleRequest) (*types.DoubleResponse, error) {
-	if req.Value == nil || *req.Value < %d {
-		return nil, failure(http.StatusBadRequest)
+	path := filepath.Join(serviceDir, "internal", "logic", "doublelogic.go")
+	source := string(read(t, path))
+	before := "if " + prior + " {"
+	if strings.Count(source, before) != 1 {
+		t.Fatalf("expected one %q in %s", before, path)
 	}
-
-	return &types.DoubleResponse{Result: int64(*req.Value) * 2}, nil
-}
-`, module, standaloneProductApp, module, standaloneProductApp, minValue)
-	write(t, filepath.Join(serviceDir, "internal", "logic", "doublelogic.go"), []byte(logicSrc))
+	after := fmt.Sprintf("if req.Value == nil || *req.Value < %d {", minValue)
+	write(t, path, []byte(strings.Replace(source, before, after, 1)))
 
 	testSrc := fmt.Sprintf(`package handler
 
 import (
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -478,43 +461,28 @@ import (
 	"%s/%s/internal/svc"
 )
 
-func TestHTTPOperation(t *testing.T) {
-	s := &svc.ServiceContext{}
-	s.Config.MaxBytes = 4096
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/double", strings.NewReader(fmt.Sprintf(`+"`{\"value\":%%d}`"+`, %d)))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	DoubleHandler(s)(w, req)
-
-	want := fmt.Sprintf(`+"`{\"result\":%%d}`"+`, %d)
-	if got := strings.TrimSpace(w.Body.String()); w.Code != http.StatusOK || got != want {
-		t.Fatalf("POST /v1/double: got %%d %%s, want 200 %%s", w.Code, got, want)
-	}
-}
-
 func TestDoubleLowerBound(t *testing.T) {
 	s := &svc.ServiceContext{}
 	s.Config.MaxBytes = 4096
-
-	atBoundary := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/double", strings.NewReader(fmt.Sprintf(`+"`{\"value\":%%d}`"+`, %d)))
-	atBoundary.Header.Set("Content-Type", "application/json")
-	wOK := httptest.NewRecorder()
-	DoubleHandler(s)(wOK, atBoundary)
-	wantBoundary := fmt.Sprintf(`+"`{\"result\":%%d}`"+`, %d)
-	if got := strings.TrimSpace(wOK.Body.String()); wOK.Code != http.StatusOK || got != wantBoundary {
-		t.Fatalf("boundary POST /v1/double: got %%d %%s, want 200 %%s", wOK.Code, got, wantBoundary)
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/double", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		DoubleHandler(s)(w, req)
+		return w
 	}
 
-	belowBoundary := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/double", strings.NewReader(fmt.Sprintf(`+"`{\"value\":%%d}`"+`, %d)))
-	belowBoundary.Header.Set("Content-Type", "application/json")
-	wBad := httptest.NewRecorder()
-	DoubleHandler(s)(wBad, belowBoundary)
-	if wBad.Code != http.StatusBadRequest || wBad.Header().Get("Content-Type") != "application/problem+json" {
-		t.Fatalf("below boundary POST /v1/double: got %%d %%s %%s, want 400 problem+json", wBad.Code, wBad.Header().Get("Content-Type"), wBad.Body.String())
+	at := post("{\"value\":%d}")
+	if at.Code != http.StatusOK || strings.TrimSpace(at.Body.String()) != "{\"result\":%d}" {
+		t.Fatalf("at boundary: got %%d %%s", at.Code, at.Body)
+	}
+	below := post("{\"value\":%d}")
+	if below.Code != http.StatusBadRequest || below.Header().Get("Content-Type") != "application/problem+json" {
+		t.Fatalf("below boundary: got %%d %%s", below.Code, below.Body)
 	}
 }
-`, module, standaloneProductApp, minValue+5, int64(minValue+5)*2, minValue, int64(minValue)*2, minValue-1)
-	write(t, filepath.Join(serviceDir, "internal", "handler", "operation_test.go"), []byte(testSrc))
+`, module, standaloneProductApp, minValue, int64(minValue)*2, minValue-1)
+	write(t, filepath.Join(serviceDir, "internal", "handler", "lower_bound_test.go"), []byte(testSrc))
 }
 
 func applyNoSniffProblemFix(t *testing.T, productDir string) {
