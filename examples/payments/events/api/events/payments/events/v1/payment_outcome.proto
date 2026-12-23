@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+package payments.events.v1;
+
+enum PaymentOutcomeStatus {
+  PAYMENT_OUTCOME_STATUS_UNSPECIFIED = 0;
+  PAYMENT_OUTCOME_STATUS_SUCCEEDED = 1;
+  PAYMENT_OUTCOME_STATUS_DECLINED = 2;
+}
+
+message PaymentOutcome {
+  string tenant_id = 1;
+  string payment_id = 2;
+  string reservation_id = 3;
+  string order_id = 4;
+  PaymentOutcomeStatus status = 5;
+  string evidence_source = 6;
+  string provider_name = 7;
+  string provider_charge_id = 8;
+  string decline_code = 9;
+}

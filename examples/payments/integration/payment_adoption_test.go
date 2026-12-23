@@ -39,6 +39,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		copyTreeForAdoption(t, filepath.Join(root, rel), filepath.Join(dir, rel), nil)
 	}
 	copyTreeForAdoption(t, filepath.Join(root, "examples", "payments"), filepath.Join(dir, "services", "payments"), map[string]bool{
+		"events":      true,
 		"integration": true,
 	})
 
