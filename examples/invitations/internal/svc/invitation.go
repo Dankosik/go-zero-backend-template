@@ -45,14 +45,16 @@ func (inv Invitations) Get(parent context.Context, actor Actor, id string) (type
 	}
 	ctx, cancel := local.OperationContext(parent, readTimeout)
 	defer cancel()
-	conn, err := inv.acquire(ctx)
+	db := inv.db()
+	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
 	if err != nil {
 		return types.Invitation{}, err
 	}
+	defer conn.Release()
 	start := time.Now()
 	result, member, target, err := invitation(ctx, conn, actor, id)
 	conn.Release()
-	if err = inv.classifyAndObserve(ctx, "read", start, err); err != nil {
+	if err = db.Observe(ctx, "read", start, err); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return types.Invitation{}, ErrNotFound
 		}
@@ -70,19 +72,21 @@ func (inv Invitations) MailSource(parent context.Context, id string) (MailSource
 	}
 	ctx, cancel := local.OperationContext(parent, readTimeout)
 	defer cancel()
-	conn, err := inv.acquire(ctx)
+	db := inv.db()
+	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
 	if err != nil {
 		return MailSource{}, err
 	}
+	defer conn.Release()
 	start := time.Now()
 	var src MailSource
 	err = conn.QueryRow(ctx, mailSourceSQL, id).Scan(&src.ID, &src.Email, &src.AccessRevoked)
 	conn.Release()
 	if errors.Is(err, pgx.ErrNoRows) {
-		_ = inv.classifyAndObserve(ctx, "read", start, ErrNotFound)
+		_ = db.Observe(ctx, "read", start, ErrNotFound)
 		return MailSource{}, ErrNotFound
 	}
-	if err = inv.classifyAndObserve(ctx, "read", start, err); err != nil {
+	if err = db.Observe(ctx, "read", start, err); err != nil {
 		return MailSource{}, sourceError(err)
 	}
 	return src, nil

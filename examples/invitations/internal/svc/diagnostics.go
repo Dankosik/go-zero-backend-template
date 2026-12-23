@@ -3,7 +3,6 @@ package svc
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -13,62 +12,41 @@ import (
 
 var errQuery = errors.New("invitation query failed")
 
-func commandResult(ctx context.Context, err error) (string, error) {
-	kind, cause := postgres.Classify(ctx, err)
+func mapError(ctx context.Context, err error) postgres.Result {
+	kind, outcome, cause := postgres.TechnicalOutcome(ctx, err)
 	switch kind {
 	case postgres.Canceled:
-		return cause, context.Canceled
+		return postgres.Result{Outcome: outcome, Cause: cause, Err: context.Canceled}
 	case postgres.Timeout:
+		mapped := ErrDependencyTimeout
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return cause, errors.Join(ErrDependencyTimeout, context.DeadlineExceeded)
+			mapped = errors.Join(ErrDependencyTimeout, context.DeadlineExceeded)
 		}
-		return cause, ErrDependencyTimeout
+		return postgres.Result{Outcome: outcome, Cause: cause, Err: mapped}
 	case postgres.Unavailable:
-		return cause, ErrDependencyUnavailable
+		return postgres.Result{Outcome: outcome, Cause: cause, Err: ErrDependencyUnavailable}
 	case postgres.Target:
-		return cause, postgres.ErrTarget
+		return postgres.Result{Outcome: outcome, Cause: cause, Err: postgres.ErrTarget}
 	default:
 	}
 	switch {
-	case err == nil:
-		return cause, nil
 	case errors.Is(err, idempotency.ErrUnresolved):
-		return "unresolved", idempotency.ErrUnresolved
+		return postgres.Result{Outcome: "outcome_unknown", Cause: "unresolved", Err: idempotency.ErrUnresolved}
 	case errors.Is(err, idempotency.ErrMismatch):
-		return "mismatch", idempotency.ErrMismatch
+		return postgres.Result{Outcome: "mismatch", Cause: "mismatch", Err: idempotency.ErrMismatch}
 	case errors.Is(err, ErrReplayDenied):
-		return "replay_denied", ErrReplayDenied
+		return postgres.Result{Outcome: "denied", Cause: "replay_denied", Err: ErrReplayDenied}
 	case errors.Is(err, ErrForbidden):
-		return "denied", ErrForbidden
+		return postgres.Result{Outcome: "denied", Cause: "denied", Err: ErrForbidden}
 	case errors.Is(err, ErrNotFound), errors.Is(err, pgx.ErrNoRows):
-		return "not_found", ErrNotFound
+		return postgres.Result{Outcome: "not_found", Cause: "not_found", Err: ErrNotFound}
 	case errors.Is(err, ErrSourceTimeout):
-		return "deadline", ErrSourceTimeout
+		return postgres.Result{Outcome: "timeout", Cause: "deadline", Err: ErrSourceTimeout}
 	case errors.Is(err, ErrSourceUnavailable):
-		return "source", ErrSourceUnavailable
+		return postgres.Result{Outcome: "unavailable", Cause: "source", Err: ErrSourceUnavailable}
+	default:
+		return postgres.Result{Outcome: "failed", Cause: cause, Err: errQuery}
 	}
-	return cause, errQuery
-}
-
-func (inv Invitations) classifyAndObserve(ctx context.Context, phase string, start time.Time, err error) error {
-	cause, result := commandResult(ctx, err)
-	inv.observe(ctx, phase, time.Since(start), result, cause)
-	return result
-}
-
-func (inv Invitations) writeResult(ctx context.Context, phase string, start time.Time, err error) error {
-	if phase == "commit" || phase == "rollback" {
-		_, cause := postgres.Classify(ctx, err)
-		inv.observe(ctx, phase, time.Since(start), err, cause)
-		return err
-	}
-	if err != nil {
-		return inv.classifyAndObserve(ctx, phase, start, err)
-	}
-	if phase == "write" {
-		inv.observe(ctx, phase, time.Since(start), nil, "none")
-	}
-	return nil
 }
 
 func OperationOutcome(err error) string {
@@ -92,32 +70,4 @@ func OperationOutcome(err error) string {
 	default:
 		return "failed"
 	}
-}
-
-func outcome(err error) string {
-	switch {
-	case err == nil:
-		return "ok"
-	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		return "outcome_unknown"
-	case errors.Is(err, ErrForbidden):
-		return "denied"
-	case errors.Is(err, idempotency.ErrMismatch):
-		return "mismatch"
-	case errors.Is(err, postgres.ErrCommitAborted):
-		return "aborted"
-	case errors.Is(err, ErrNotFound):
-		return "not_found"
-	case errors.Is(err, ErrDependencyUnavailable), errors.Is(err, postgres.ErrTarget):
-		return "unavailable"
-	case errors.Is(err, ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):
-		return "timeout"
-	case errors.Is(err, context.Canceled):
-		return "canceled"
-	}
-	return "failed"
-}
-
-func (inv Invitations) observe(ctx context.Context, phase string, elapsed time.Duration, result error, cause string) {
-	postgres.Observe(ctx, inv.DB, "invitations postgres", phase, elapsed, outcome(result), cause)
 }

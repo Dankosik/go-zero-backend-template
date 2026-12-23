@@ -40,7 +40,7 @@ func (s Store) CheckStartup(ctx context.Context) error {
 	if err == nil && !compatible {
 		err = postgres.ErrTarget
 	}
-	if err := s.classifyAndObserve(ctx, "schema", start, err); err != nil {
+	if err := s.db().Observe(ctx, "schema", start, err); err != nil {
 		return err
 	}
 	return s.checkAccess(ctx)
@@ -76,5 +76,5 @@ func (s Store) checkAccess(ctx context.Context) error {
 	if err == nil {
 		_, err = s.DB.Exec(ctx, accessProjectionSQL)
 	}
-	return s.classifyAndObserve(ctx, "ready", start, err)
+	return s.db().Observe(ctx, "ready", start, err)
 }

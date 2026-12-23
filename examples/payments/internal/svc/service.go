@@ -26,6 +26,7 @@ const (
 	maxPayBySeconds       = int64(86400)
 	acquireTimeout        = 50 * time.Millisecond
 	slowAcquireThreshold  = 10 * time.Millisecond
+	readTimeout           = 450 * time.Millisecond
 	writeTimeout          = 2 * time.Second
 	commitReserve         = 550 * time.Millisecond
 	WriteReserve          = commitReserve + local.CallerReserve
@@ -100,6 +101,14 @@ func New(pool *pgxpool.Pool) (*Service, error) {
 	return &Service{Pool: pool, Inserter: inserter}, nil
 }
 
+func (s *Service) db() postgres.Observer {
+	return postgres.Observer{
+		Pool:     s.Pool,
+		Message:  "payments postgres",
+		MapError: mapPaymentError,
+	}
+}
+
 func (s *Service) CheckAccess(ctx context.Context) error {
 	if s == nil || s.Pool == nil || s.Inserter == nil {
 		return ErrDependencyUnavailable
@@ -148,25 +157,30 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 	work, stop := postgres.WorkContext(op, commitReserve)
 	defer stop()
 
+	db := s.db()
+	conn, err := db.Acquire(work, acquireTimeout, slowAcquireThreshold)
+	if err != nil {
+		return AcceptedPayment{}, "", err
+	}
+	defer conn.Release()
+
 	lookupStart := time.Now()
-	if saved, err := idempotency.Lookup(work, s.Pool, scope); err == nil {
-		replayed, err := s.replay(work, s.Pool, actor, saved, req)
-		if err := s.classifyAndObserve(work, "replay", lookupStart, err); err != nil {
+	if saved, err := idempotency.Lookup(work, conn, scope); err == nil {
+		replayed, err := s.replay(work, conn, actor, saved, req)
+		conn.Release()
+		if err := db.Observe(work, "replay", lookupStart, err); err != nil {
 			return AcceptedPayment{}, "", err
 		}
 		return replayed, idempotency.OutcomeReplayed, nil
 	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return AcceptedPayment{}, "", s.classifyAndObserve(work, "lookup", lookupStart, err)
+		conn.Release()
+		return AcceptedPayment{}, "", db.Observe(work, "lookup", lookupStart, err)
 	}
 
 	if req.OrderID == "" {
 		return AcceptedPayment{}, "", ErrInvalid
 	}
-	conn, err := s.acquire(work)
-	if err != nil {
-		return AcceptedPayment{}, "", err
-	}
-	res, err := postgres.Write(op, work, conn, s.writeResult, func(tx pgx.Tx) (startResult, bool, error) {
+	res, err := postgres.Write(op, work, conn, db.Report, func(tx pgx.Tx) (startResult, bool, error) {
 		paymentUUID, err := uuid.NewV7()
 		if err != nil {
 			return startResult{}, false, ErrDependencyUnavailable
@@ -188,9 +202,10 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 		if !inserted {
 			replayStart := time.Now()
 			winner, err := s.replay(work, tx, actor, saved, req)
-			if err := s.classifyAndObserve(work, "replay", replayStart, err); err != nil {
+			if err != nil {
 				return startResult{}, false, err
 			}
+			_ = db.Observe(work, "replay", replayStart, nil)
 			return startResult{accepted: winner, outcome: idempotency.OutcomeReplayedRace}, false, nil
 		}
 		payBySec := req.PayBySeconds
@@ -225,13 +240,21 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 	return res.accepted, res.outcome, nil
 }
 
-func (s *Service) GetPayment(ctx context.Context, actor Actor, paymentID string) (PaymentView, error) {
+func (s *Service) GetPayment(parent context.Context, actor Actor, paymentID string) (PaymentView, error) {
 	if !actor.valid() {
 		return PaymentView{}, ErrForbidden
 	}
 	if !validUUID(paymentID) {
 		return PaymentView{}, ErrInvalid
 	}
+	ctx, cancel := local.OperationContext(parent, readTimeout)
+	defer cancel()
+	db := s.db()
+	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
+	if err != nil {
+		return PaymentView{}, err
+	}
+	defer conn.Release()
 	var (
 		v           PaymentView
 		orderID     *string
@@ -240,7 +263,7 @@ func (s *Service) GetPayment(ctx context.Context, actor Actor, paymentID string)
 	)
 	v.PaymentID = paymentID
 	start := time.Now()
-	err := s.Pool.QueryRow(ctx, `SELECT reservation_id::text, order_id::text, amount_minor, currency, status,
+	err = conn.QueryRow(ctx, `SELECT reservation_id::text, order_id::text, amount_minor, currency, status,
 			decline_code, created_at, finalized_at
 		FROM app.payments
 		WHERE payment_id = $1 AND tenant_id = $2 AND principal_id = $3`,
@@ -248,10 +271,10 @@ func (s *Service) GetPayment(ctx context.Context, actor Actor, paymentID string)
 		&v.ReservationID, &orderID, &v.AmountMinor, &v.Currency, &dbStatus,
 		&declineCode, &v.CreatedAt, &v.FinalizedAt,
 	)
-	if err != nil {
-		return PaymentView{}, s.classifyAndObserve(ctx, "read", start, err)
+	conn.Release()
+	if err := db.Observe(ctx, "read", start, err); err != nil {
+		return PaymentView{}, err
 	}
-	s.observe(ctx, "read", time.Since(start), nil, "none")
 	if orderID != nil {
 		v.OrderID = *orderID
 	}
@@ -355,104 +378,36 @@ func validUUID(s string) bool {
 	return err == nil && id != uuid.Nil && id.String() == s
 }
 
-func (s *Service) acquire(ctx context.Context) (*pgxpool.Conn, error) {
-	start := time.Now()
-	conn, err := postgres.Acquire(ctx, s.Pool, acquireTimeout)
-	if err == nil {
-		if elapsed := time.Since(start); elapsed >= slowAcquireThreshold {
-			s.observe(ctx, "acquire", elapsed, nil, "none")
-		}
-		return conn, nil
-	}
-	if ctx.Err() != nil {
-		return nil, s.classifyAndObserve(ctx, "acquire", start, err)
-	}
-	_, cause := postgres.Classify(ctx, err)
-	s.observe(ctx, "acquire", time.Since(start), ErrDependencyUnavailable, cause)
-	return nil, ErrDependencyUnavailable
-}
-
-func (s *Service) writeResult(ctx context.Context, phase string, start time.Time, err error) error {
-	if phase == "commit" || phase == "rollback" {
-		_, cause := postgres.Classify(ctx, err)
-		s.observe(ctx, phase, time.Since(start), err, cause)
-		return err
-	}
-	if err != nil {
-		return s.classifyAndObserve(ctx, phase, start, err)
-	}
-	if phase == "write" {
-		s.observe(ctx, phase, time.Since(start), nil, "none")
-	}
-	return nil
-}
-
-func (s *Service) classifyAndObserve(ctx context.Context, phase string, start time.Time, err error) error {
-	cause, result := classifyError(ctx, err)
-	s.observe(ctx, phase, time.Since(start), result, cause)
-	return result
-}
-
-func classifyError(ctx context.Context, err error) (string, error) {
-	if err == nil {
-		return "none", nil
-	}
+func mapPaymentError(ctx context.Context, err error) postgres.Result {
 	switch {
 	case errors.Is(err, ErrConflict):
-		return "conflict", ErrConflict
+		return postgres.Result{Outcome: "conflict", Cause: "conflict", Err: ErrConflict}
 	case errors.Is(err, ErrInvalid):
-		return "invalid", ErrInvalid
+		return postgres.Result{Outcome: "failed", Cause: "invalid", Err: ErrInvalid}
 	case errors.Is(err, ErrForbidden):
-		return "denied", ErrForbidden
+		return postgres.Result{Outcome: "denied", Cause: "denied", Err: ErrForbidden}
 	case errors.Is(err, ErrNotFound), errors.Is(err, pgx.ErrNoRows):
-		return "not_found", ErrNotFound
+		return postgres.Result{Outcome: "not_found", Cause: "not_found", Err: ErrNotFound}
 	case errors.Is(err, idempotency.ErrMismatch):
-		return "mismatch", idempotency.ErrMismatch
+		return postgres.Result{Outcome: "mismatch", Cause: "mismatch", Err: idempotency.ErrMismatch}
 	case errors.Is(err, idempotency.ErrUnresolved):
-		return "unresolved", idempotency.ErrUnresolved
+		return postgres.Result{Outcome: "outcome_unknown", Cause: "unresolved", Err: idempotency.ErrUnresolved}
+	case errors.Is(err, ErrDependencyTimeout):
+		return postgres.Result{Outcome: "timeout", Cause: "deadline", Err: ErrDependencyTimeout}
+	case errors.Is(err, ErrDependencyUnavailable):
+		return postgres.Result{Outcome: "unavailable", Cause: "failed", Err: ErrDependencyUnavailable}
 	}
-	kind, cause := postgres.Classify(ctx, err)
+	kind, outcome, cause := postgres.TechnicalOutcome(ctx, err)
 	switch kind {
 	case postgres.Canceled:
-		return cause, context.Canceled
+		return postgres.Result{Outcome: outcome, Cause: cause, Err: context.Canceled}
 	case postgres.Timeout:
-		return cause, ErrDependencyTimeout
+		return postgres.Result{Outcome: outcome, Cause: cause, Err: ErrDependencyTimeout}
 	case postgres.Unavailable:
-		return cause, ErrDependencyUnavailable
+		return postgres.Result{Outcome: outcome, Cause: cause, Err: ErrDependencyUnavailable}
 	case postgres.Target:
-		return cause, postgres.ErrTarget
+		return postgres.Result{Outcome: outcome, Cause: cause, Err: postgres.ErrTarget}
 	default:
-		return cause, ErrDependencyUnavailable
-	}
-}
-
-func (s *Service) observe(ctx context.Context, phase string, elapsed time.Duration, result error, cause string) {
-	postgres.Observe(ctx, s.Pool, "payments postgres", phase, elapsed, observeOutcome(result), cause)
-}
-
-func observeOutcome(err error) string {
-	switch {
-	case err == nil:
-		return "ok"
-	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		return "outcome_unknown"
-	case errors.Is(err, idempotency.ErrMismatch):
-		return "mismatch"
-	case errors.Is(err, ErrConflict):
-		return "conflict"
-	case errors.Is(err, ErrForbidden):
-		return "denied"
-	case errors.Is(err, ErrNotFound):
-		return "not_found"
-	case errors.Is(err, postgres.ErrCommitAborted):
-		return "aborted"
-	case errors.Is(err, ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):
-		return "timeout"
-	case errors.Is(err, ErrDependencyUnavailable), errors.Is(err, postgres.ErrTarget):
-		return "unavailable"
-	case errors.Is(err, context.Canceled):
-		return "canceled"
-	default:
-		return "failed"
+		return postgres.Result{Outcome: "unavailable", Cause: cause, Err: ErrDependencyUnavailable}
 	}
 }

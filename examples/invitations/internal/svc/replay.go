@@ -9,9 +9,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/postgres"
 )
 
 func receipt(created types.Created, email string) (idempotency.Receipt, error) {
@@ -28,15 +30,10 @@ func receipt(created types.Created, email string) (idempotency.Receipt, error) {
 	}, nil
 }
 
-func (inv Invitations) lookup(ctx context.Context, actor Actor, scope idempotency.Scope, email string) (types.Created, bool, error) {
-	conn, err := inv.acquire(ctx)
-	if err != nil {
-		return types.Created{}, false, err
-	}
+func (Invitations) lookup(ctx context.Context, db postgres.Observer, conn *pgxpool.Conn, actor Actor, scope idempotency.Scope, email string) (types.Created, bool, error) {
 	start := time.Now()
 	saved, err := idempotency.Lookup(ctx, conn, scope)
 	if errors.Is(err, pgx.ErrNoRows) {
-		conn.Release()
 		return types.Created{}, false, nil
 	}
 	var result types.Created
@@ -44,7 +41,7 @@ func (inv Invitations) lookup(ctx context.Context, actor Actor, scope idempotenc
 		result, err = replay(ctx, conn, actor, saved, email)
 	}
 	conn.Release()
-	if err := inv.classifyAndObserve(ctx, "replay", start, err); err != nil {
+	if err := db.Observe(ctx, "replay", start, err); err != nil {
 		return types.Created{}, false, err
 	}
 	return result, true, nil

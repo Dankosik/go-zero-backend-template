@@ -38,24 +38,16 @@ func (n Notes) Rename(parent context.Context, edit Edit) (EditResult, error) {
 	defer cancel()
 	work, stop := postgres.WorkContext(op, 550*time.Millisecond)
 	defer stop()
-	conn, err := n.acquire(work)
+	db := n.db()
+	conn, err := db.Acquire(work, 50*time.Millisecond, 0)
 	if err != nil {
 		return EditResult{}, err
 	}
-	return postgres.Write(op, work, conn, n.writeResult, func(tx pgx.Tx) (EditResult, bool, error) {
+	defer conn.Release()
+	return postgres.Write(op, work, conn, db.Report, func(tx pgx.Tx) (EditResult, bool, error) {
 		result, err := save(work, tx, n.SpaceID, edit)
 		return result, result.Changed, err
 	})
-}
-
-func (n Notes) writeResult(ctx context.Context, phase string, start time.Time, err error) error {
-	if phase == "commit" {
-		err = commitFailure(err)
-	} else if err != nil && phase != "rollback" {
-		err = commandFailure(ctx, err)
-	}
-	n.observe(ctx, phase, start, err)
-	return err
 }
 
 func save(ctx context.Context, tx pgx.Tx, spaceID int64, edit Edit) (EditResult, error) {
