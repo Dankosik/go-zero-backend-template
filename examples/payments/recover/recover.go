@@ -235,27 +235,9 @@ func Run(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler) (Report
 		return replay, err
 	}
 
-	var verified provider.VerifiedCharge
-	if (a.Action == ActionConfirmSucceeded || a.Action == ActionConfirmDeclined) && a.RequireProviderCheck {
-		verified, err = h.Verify(ctx, a.PaymentID, a.ProviderChargeID)
-		if err != nil {
-			if errors.Is(err, payenqueue.ErrRejected) || errors.Is(err, payenqueue.ErrConflict) || errors.Is(err, ErrIneligible) {
-				return Report{}, ErrIneligible
-			}
-			return Report{}, ErrUnavailable
-		}
-		if verified.ProviderChargeID != a.ProviderChargeID ||
-			verified.ProviderName != a.ProviderName ||
-			verified.MerchantRef != a.PaymentID ||
-			strings.TrimSpace(verified.DedupeScope) == "" {
-			return Report{}, ErrIneligible
-		}
-		if a.Action == ActionConfirmSucceeded && verified.Status != provider.StatusSucceeded {
-			return Report{}, ErrIneligible
-		}
-		if a.Action == ActionConfirmDeclined && (verified.Status != provider.StatusDeclined || verified.DeclineCode != a.DeclineCode) {
-			return Report{}, ErrIneligible
-		}
+	verified, err := verifyProviderOutcome(ctx, a, h)
+	if err != nil {
+		return Report{}, err
 	}
 
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
@@ -268,39 +250,12 @@ func Run(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler) (Report
 		return Report{}, ErrUnavailable
 	}
 
-	p, err := loadPayment(ctx, tx, a.PaymentID, true)
-	if errors.Is(err, pgx.ErrNoRows) {
-		if _, found, lookupErr := loadDecisionByID(ctx, tx, a.ID); lookupErr != nil {
-			return Report{}, ErrUnavailable
-		} else if found {
-			return Report{}, ErrConflict
-		}
-		return Report{}, ErrIneligible
-	}
+	p, err := loadLockedPayment(ctx, tx, a)
 	if err != nil {
-		return Report{}, ErrUnavailable
+		return Report{}, err
 	}
-
-	existing, found, err := loadDecisionByID(ctx, tx, a.ID)
-	if err != nil {
-		return Report{}, ErrUnavailable
-	}
-	if found {
-		if !sameDecision(existing, a) {
-			return Report{}, ErrConflict
-		}
-		jobs, primary, err := loadJobs(ctx, tx, a.PaymentID, p.riverJobID, false)
-		if err != nil {
-			return Report{}, ErrUnavailable
-		}
-		prior, err := loadDecisions(ctx, tx, a.PaymentID)
-		if err != nil {
-			return Report{}, ErrUnavailable
-		}
-		rep := buildReport(p, primary, len(jobs), prior)
-		populateDiagnostics(p, h, &rep)
-		rep.AlreadyApplied = true
-		return rep, nil
+	if rep, done, err := replayDecisionInTx(ctx, tx, a, p, h); err != nil || done {
+		return rep, err
 	}
 
 	jobs, primary, err := loadJobs(ctx, tx, a.PaymentID, p.riverJobID, true)
@@ -312,22 +267,99 @@ func Run(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler) (Report
 			return Report{}, ErrRunning
 		}
 	}
-
 	prior, err := loadDecisions(ctx, tx, a.PaymentID)
 	if err != nil {
 		return Report{}, ErrUnavailable
 	}
 
-	jobState := JobStateMissing
-	jobAttempt := 0
-	var jobID *int64
-	if primary != nil {
-		jobState = primary.state
-		jobAttempt = primary.attempt
-		id := primary.id
-		jobID = &id
+	if rep, done, err := replayTerminalPayment(a, p, jobs, primary, prior, verified, h); err != nil || done {
+		return rep, err
 	}
 
+	jobID, jobState, jobAttempt := primaryJobSnapshot(primary)
+	if p.status != a.ExpectedStatus || p.dispatchCount != a.ExpectedDispatchCount ||
+		p.inquiryCount != a.ExpectedInquiryCount || jobState != a.ExpectedJobState || jobAttempt != a.ExpectedJobAttempt {
+		return Report{}, ErrIneligible
+	}
+
+	verificationMode, err := applyPaymentAction(ctx, tx, p, jobs, primary, prior, a, verified, h)
+	if err != nil {
+		return Report{}, err
+	}
+	if err := insertDecision(ctx, tx, a, p, jobID, jobState, jobAttempt, verificationMode); err != nil {
+		return Report{}, mapWriteError(err)
+	}
+	return commitAndBuildReport(ctx, tx, a.PaymentID, h)
+}
+
+func verifyProviderOutcome(ctx context.Context, a Approval, h Handler) (provider.VerifiedCharge, error) {
+	if (a.Action != ActionConfirmSucceeded && a.Action != ActionConfirmDeclined) || !a.RequireProviderCheck {
+		return provider.VerifiedCharge{}, nil
+	}
+	verified, err := h.Verify(ctx, a.PaymentID, a.ProviderChargeID)
+	if err != nil {
+		if errors.Is(err, payenqueue.ErrRejected) || errors.Is(err, payenqueue.ErrConflict) || errors.Is(err, ErrIneligible) {
+			return provider.VerifiedCharge{}, ErrIneligible
+		}
+		return provider.VerifiedCharge{}, ErrUnavailable
+	}
+	if verified.ProviderChargeID != a.ProviderChargeID ||
+		verified.ProviderName != a.ProviderName ||
+		verified.MerchantRef != a.PaymentID ||
+		strings.TrimSpace(verified.DedupeScope) == "" {
+		return provider.VerifiedCharge{}, ErrIneligible
+	}
+	if a.Action == ActionConfirmSucceeded && verified.Status != provider.StatusSucceeded {
+		return provider.VerifiedCharge{}, ErrIneligible
+	}
+	if a.Action == ActionConfirmDeclined && (verified.Status != provider.StatusDeclined || verified.DeclineCode != a.DeclineCode) {
+		return provider.VerifiedCharge{}, ErrIneligible
+	}
+	return verified, nil
+}
+
+func loadLockedPayment(ctx context.Context, tx pgx.Tx, a Approval) (paymentRow, error) {
+	p, err := loadPayment(ctx, tx, a.PaymentID, true)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if _, found, lookupErr := loadDecisionByID(ctx, tx, a.ID); lookupErr != nil {
+			return paymentRow{}, ErrUnavailable
+		} else if found {
+			return paymentRow{}, ErrConflict
+		}
+		return paymentRow{}, ErrIneligible
+	}
+	if err != nil {
+		return paymentRow{}, ErrUnavailable
+	}
+	return p, nil
+}
+
+func replayDecisionInTx(ctx context.Context, tx pgx.Tx, a Approval, p paymentRow, h Handler) (Report, bool, error) {
+	existing, found, err := loadDecisionByID(ctx, tx, a.ID)
+	if err != nil {
+		return Report{}, false, ErrUnavailable
+	}
+	if !found {
+		return Report{}, false, nil
+	}
+	if !sameDecision(existing, a) {
+		return Report{}, false, ErrConflict
+	}
+	jobs, primary, err := loadJobs(ctx, tx, a.PaymentID, p.riverJobID, false)
+	if err != nil {
+		return Report{}, false, ErrUnavailable
+	}
+	prior, err := loadDecisions(ctx, tx, a.PaymentID)
+	if err != nil {
+		return Report{}, false, ErrUnavailable
+	}
+	rep := buildReport(p, primary, len(jobs), prior)
+	populateDiagnostics(p, h, &rep)
+	rep.AlreadyApplied = true
+	return rep, true, nil
+}
+
+func replayTerminalPayment(a Approval, p paymentRow, jobs []jobRow, primary *jobRow, prior priorSummary, verified provider.VerifiedCharge, h Handler) (Report, bool, error) {
 	if a.Action == ActionConfirmSucceeded && p.status == "succeeded" {
 		if p.providerChargeID != nil && *p.providerChargeID == a.ProviderChargeID &&
 			(p.providerName == nil || *p.providerName == a.ProviderName) &&
@@ -335,9 +367,9 @@ func Run(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler) (Report
 			rep := buildReport(p, primary, len(jobs), prior)
 			populateDiagnostics(p, h, &rep)
 			rep.AlreadyApplied = true
-			return rep, nil
+			return rep, true, nil
 		}
-		return Report{}, ErrConflict
+		return Report{}, false, ErrConflict
 	}
 	if a.Action == ActionConfirmDeclined && p.status == "declined" {
 		if p.declineCode != nil && *p.declineCode == a.DeclineCode &&
@@ -347,62 +379,53 @@ func Run(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler) (Report
 			rep := buildReport(p, primary, len(jobs), prior)
 			populateDiagnostics(p, h, &rep)
 			rep.AlreadyApplied = true
-			return rep, nil
+			return rep, true, nil
 		}
-		return Report{}, ErrConflict
+		return Report{}, false, ErrConflict
 	}
+	return Report{}, false, nil
+}
 
-	if p.status != a.ExpectedStatus || p.dispatchCount != a.ExpectedDispatchCount ||
-		p.inquiryCount != a.ExpectedInquiryCount || jobState != a.ExpectedJobState || jobAttempt != a.ExpectedJobAttempt {
-		return Report{}, ErrIneligible
+func primaryJobSnapshot(primary *jobRow) (*int64, string, int) {
+	if primary == nil {
+		return nil, JobStateMissing, 0
 	}
+	id := primary.id
+	return &id, primary.state, primary.attempt
+}
 
+func applyPaymentAction(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []jobRow, primary *jobRow, prior priorSummary, a Approval, verified provider.VerifiedCharge, h Handler) (string, error) {
 	settleWait := h.DispatchSettleWait
 	if settleWait == 0 {
 		settleWait = defaultDispatchSettleWait
 	}
-
-	verificationMode := VerificationNone
 	switch a.Action {
 	case ActionRequeueInquiry:
-		if err := applyRequeueInquiry(ctx, tx, p, jobs, primary, prior, a, h, settleWait); err != nil {
-			return Report{}, err
-		}
+		return VerificationNone, applyRequeueInquiry(ctx, tx, p, jobs, primary, prior, a, h, settleWait)
 	case ActionRetryPreDispatch:
-		if err := applyRetryPreDispatch(ctx, tx, p, jobs, primary, prior, a); err != nil {
-			return Report{}, err
-		}
+		return VerificationNone, applyRetryPreDispatch(ctx, tx, p, jobs, primary, prior, a)
 	case ActionConfirmSucceeded:
-		verificationMode, err = applyConfirmSucceeded(ctx, tx, p, jobs, a, verified, h, settleWait)
-		if err != nil {
-			return Report{}, err
-		}
+		return applyConfirmSucceeded(ctx, tx, p, jobs, a, verified, h, settleWait)
 	case ActionConfirmDeclined:
-		verificationMode, err = applyConfirmDeclined(ctx, tx, p, jobs, a, verified, h, settleWait)
-		if err != nil {
-			return Report{}, err
-		}
+		return applyConfirmDeclined(ctx, tx, p, jobs, a, verified, h, settleWait)
 	default:
-		return Report{}, ErrDenied
+		return "", ErrDenied
 	}
+}
 
-	if err := insertDecision(ctx, tx, a, p, jobID, jobState, jobAttempt, verificationMode); err != nil {
-		return Report{}, mapWriteError(err)
-	}
-
-	updated, err := loadPayment(ctx, tx, a.PaymentID, false)
+func commitAndBuildReport(ctx context.Context, tx pgx.Tx, paymentID string, h Handler) (Report, error) {
+	updated, err := loadPayment(ctx, tx, paymentID, false)
 	if err != nil {
 		return Report{}, ErrUnavailable
 	}
-	updatedJobs, updatedPrimary, err := loadJobs(ctx, tx, a.PaymentID, updated.riverJobID, false)
+	updatedJobs, updatedPrimary, err := loadJobs(ctx, tx, paymentID, updated.riverJobID, false)
 	if err != nil {
 		return Report{}, ErrUnavailable
 	}
-	updatedPrior, err := loadDecisions(ctx, tx, a.PaymentID)
+	updatedPrior, err := loadDecisions(ctx, tx, paymentID)
 	if err != nil {
 		return Report{}, ErrUnavailable
 	}
-
 	if err := postgres.Commit(ctx, tx); err != nil {
 		if errors.Is(err, postgres.ErrCommitUnknown) {
 			return Report{}, ErrOutcomeUnknown

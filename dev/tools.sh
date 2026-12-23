@@ -5,7 +5,12 @@ GOBIN="${TOOLS_BIN:-$PWD/.tools/bin}"
 mkdir -p "$GOBIN"
 GOBIN=$(cd "$GOBIN" && pwd -P)
 export GOBIN
-[[ $(go env GOVERSION) == "go$(awk '$1 == "go" {print $2}' go.mod)" ]] || { echo "Use Go from go.mod" >&2; exit 1; }
+go_version=$(go env GOVERSION)
+mod_version=$(awk '$1 == "go" {print $2}' go.mod)
+[[ "$go_version" == "go$mod_version" ]] || {
+  echo "Use Go from go.mod" >&2
+  exit 1
+}
 
 profile="${1:-all}"
 case "$profile" in

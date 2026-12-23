@@ -42,7 +42,10 @@ def lint(path, work, *, check_goose=True):
     sql.write_text("SET lock_timeout='1s';\nSET statement_timeout='5s';\n" + up)
     mode = "--no-assume-in-transaction" if concurrent else "--assume-in-transaction"
     result = subprocess.run(
-        ["squawk", "--pg-version=18", mode, "--reporter", "json", sql], check=False, cwd=work, stdout=subprocess.PIPE
+        ["squawk", "--pg-version=18", mode, "--include=require-table-schema", "--reporter", "json", sql],
+        check=False,
+        cwd=work,
+        stdout=subprocess.PIPE,
     )
     if result.returncode or json.loads(result.stdout):
         raise SystemExit(f"{path}: Squawk failed\n{result.stdout.decode()}")

@@ -243,36 +243,11 @@ func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}, all
 			if recover() != nil {
 				reply, err = nil, status.Error(codes.Internal, "internal error")
 			}
-			elapsed := time.Since(start)
 			code := status.Code(err)
-			logger := logx.WithContext(ctx).WithDuration(elapsed)
-			var accessReason string
-			var extra []attribute.KeyValue
-			if report := access.Load(); report != nil && report.reason != "" {
-				accessReason = report.reason
-				logger = logger.WithFields(logx.Field("caller_kind", report.kind), logx.Field("access_reason", report.reason))
-				extra = append(extra,
-					attribute.String("access.caller_kind", report.kind),
-					attribute.String("access.reason", report.reason),
-				)
-			}
-			opRef, opOutcome := operation.snapshot()
-			if opRef != "" {
-				if local.OperationRef(ctx) == "" {
-					logger = logger.WithFields(logx.Field("op_ref", opRef))
-				}
-				extra = append(extra, attribute.String("operation.ref", opRef))
-			}
-			if opOutcome != "" {
-				logger = logger.WithFields(logx.Field("op_outcome", opOutcome))
-				extra = append(extra, attribute.String("operation.outcome", opOutcome))
-			}
-			span.SetAttributes(append(extra, attribute.Int("rpc.grpc.status_code", int(code)))...)
 			if code != codes.OK {
 				span.SetStatus(otelcodes.Error, code.String())
 			}
-			recordServerMetrics(ctx, svcName, methodName, code, accessReason, opOutcome, elapsed)
-			logger.Infow("rpc", logx.Field("method", info.FullMethod), logx.Field("code", code.String()))
+			finishUnary(ctx, span, info.FullMethod, svcName, methodName, start, &access, &operation, code)
 		}()
 
 		select {
@@ -296,23 +271,9 @@ func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}, all
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}
 		ctx = context.WithValue(ctx, accessKey{}, &access)
-		if len(allowedPeers) > 0 {
-			p, ok := grpcpeer.FromContext(ctx)
-			if !ok {
-				ObserveAccess(ctx, "service", "peer_denied")
-				return nil, publicStatus(status.Error(codes.PermissionDenied, "forbidden"))
-			}
-			tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
-			if !ok {
-				ObserveAccess(ctx, "service", "peer_denied")
-				return nil, publicStatus(status.Error(codes.PermissionDenied, "forbidden"))
-			}
-			id, ok := rpctls.MatchPeer(tlsInfo.State, allowedPeers)
-			if !ok {
-				ObserveAccess(ctx, "service", "peer_denied")
-				return nil, publicStatus(status.Error(codes.PermissionDenied, "forbidden"))
-			}
-			ctx = context.WithValue(ctx, identityKey{}, id)
+		ctx, err = authenticatePeer(ctx, allowedPeers)
+		if err != nil {
+			return nil, err
 		}
 		ctx = context.WithValue(ctx, operationKey{}, &operation)
 		reply, err = handle(ctx, req)
@@ -324,6 +285,57 @@ func unaryServer(limit int, timeout time.Duration, draining <-chan struct{}, all
 		}
 		return reply, nil
 	}
+}
+
+func finishUnary(ctx context.Context, span trace.Span, fullMethod, svcName, methodName string, start time.Time, access *atomic.Pointer[accessReport], operation *operationReport, code codes.Code) {
+	elapsed := time.Since(start)
+	logger := logx.WithContext(ctx).WithDuration(elapsed)
+	var accessReason string
+	var extra []attribute.KeyValue
+	if report := access.Load(); report != nil && report.reason != "" {
+		accessReason = report.reason
+		logger = logger.WithFields(logx.Field("caller_kind", report.kind), logx.Field("access_reason", report.reason))
+		extra = append(extra,
+			attribute.String("access.caller_kind", report.kind),
+			attribute.String("access.reason", report.reason),
+		)
+	}
+	opRef, opOutcome := operation.snapshot()
+	if opRef != "" {
+		if local.OperationRef(ctx) == "" {
+			logger = logger.WithFields(logx.Field("op_ref", opRef))
+		}
+		extra = append(extra, attribute.String("operation.ref", opRef))
+	}
+	if opOutcome != "" {
+		logger = logger.WithFields(logx.Field("op_outcome", opOutcome))
+		extra = append(extra, attribute.String("operation.outcome", opOutcome))
+	}
+	span.SetAttributes(append(extra, attribute.Int("rpc.grpc.status_code", int(code)))...)
+	recordServerMetrics(ctx, svcName, methodName, code, accessReason, opOutcome, elapsed)
+	logger.Infow("rpc", logx.Field("method", fullMethod), logx.Field("code", code.String()))
+}
+
+func authenticatePeer(ctx context.Context, allowedPeers []string) (context.Context, error) {
+	if len(allowedPeers) == 0 {
+		return ctx, nil
+	}
+	p, ok := grpcpeer.FromContext(ctx)
+	if !ok {
+		ObserveAccess(ctx, "service", "peer_denied")
+		return ctx, publicStatus(status.Error(codes.PermissionDenied, "forbidden"))
+	}
+	tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok {
+		ObserveAccess(ctx, "service", "peer_denied")
+		return ctx, publicStatus(status.Error(codes.PermissionDenied, "forbidden"))
+	}
+	id, ok := rpctls.MatchPeer(tlsInfo.State, allowedPeers)
+	if !ok {
+		ObserveAccess(ctx, "service", "peer_denied")
+		return ctx, publicStatus(status.Error(codes.PermissionDenied, "forbidden"))
+	}
+	return context.WithValue(ctx, identityKey{}, id), nil
 }
 
 func publicStatus(err error) error {

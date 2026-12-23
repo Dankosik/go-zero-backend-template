@@ -245,38 +245,13 @@ func Run(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler) (Report
 	if err != nil || replay.AlreadyApplied {
 		return replay, err
 	}
-
 	if remote {
-		if a.Action == ActionReissue {
-			candidate.SendBy = a.ReissueSendBy.UTC()
-			if a.ReissueTemplateVer > 0 {
-				candidate.TemplateVersion = a.ReissueTemplateVer
-			}
-		}
-		value, prepareErr := h.PrepareRemote(ctx, candidate)
-		h.Prepare = func(_ context.Context, _ pgx.Tx, locked mailworker.Delivery) (mailworker.Prepared, error) {
-			if locked != candidate {
-				return mailworker.Prepared{}, ErrConflict
-			}
-			return value, prepareErr
-		}
+		h.Prepare = prepareRemote(ctx, a, h, candidate)
 	}
 
-	var verified VerifiedMessage
-	if a.Action == ActionConfirmAccepted && a.RequireProviderCheck {
-		verified, err = h.Verify(ctx, a.DeliveryID, a.ProviderMessageID)
-		if err != nil {
-			if errors.Is(err, jobenqueue.ErrMailRejected) || errors.Is(err, jobenqueue.ErrMailConflict) || errors.Is(err, ErrIneligible) {
-				return Report{}, ErrIneligible
-			}
-			return Report{}, ErrUnavailable
-		}
-		if verified.ProviderMessageID != a.ProviderMessageID ||
-			verified.ProviderName != a.ProviderName ||
-			verified.DeliveryIDTag != a.DeliveryID ||
-			strings.TrimSpace(verified.DedupeScope) == "" {
-			return Report{}, ErrIneligible
-		}
+	verified, err := verifyAcceptedProvider(ctx, a, h)
+	if err != nil {
+		return Report{}, err
 	}
 
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
@@ -289,38 +264,12 @@ func Run(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler) (Report
 		return Report{}, ErrUnavailable
 	}
 
-	d, err := loadDelivery(ctx, tx, a.DeliveryID, true)
-	if errors.Is(err, pgx.ErrNoRows) {
-		if _, found, lookupErr := loadDecisionByID(ctx, tx, a.ID); lookupErr != nil {
-			return Report{}, ErrUnavailable
-		} else if found {
-			return Report{}, ErrConflict
-		}
-		return Report{}, ErrIneligible
-	}
+	d, err := loadLockedDelivery(ctx, tx, a)
 	if err != nil {
-		return Report{}, ErrUnavailable
+		return Report{}, err
 	}
-
-	existing, found, err := loadDecisionByID(ctx, tx, a.ID)
-	if err != nil {
-		return Report{}, ErrUnavailable
-	}
-	if found {
-		if !sameDecision(existing, a) {
-			return Report{}, ErrConflict
-		}
-		jobs, primary, err := loadJobs(ctx, tx, a.DeliveryID, d.riverJobID, false)
-		if err != nil {
-			return Report{}, ErrUnavailable
-		}
-		prior, err := loadDecisions(ctx, tx, a.DeliveryID)
-		if err != nil {
-			return Report{}, ErrUnavailable
-		}
-		report := buildReport(d, primary, len(jobs), prior)
-		report.AlreadyApplied = true
-		return report, nil
+	if rep, done, err := replayDecisionInTx(ctx, tx, a, d); err != nil || done {
+		return rep, err
 	}
 
 	jobs, primary, err := loadJobs(ctx, tx, a.DeliveryID, d.riverJobID, true)
@@ -332,101 +281,171 @@ func Run(ctx context.Context, pool *pgxpool.Pool, a Approval, h Handler) (Report
 			return Report{}, ErrRunning
 		}
 	}
-
 	prior, err := loadDecisions(ctx, tx, a.DeliveryID)
 	if err != nil {
 		return Report{}, ErrUnavailable
 	}
 
-	jobState := JobStateMissing
-	jobAttempt := 0
-	var jobID *int64
-	if primary != nil {
-		jobState = primary.state
-		jobAttempt = primary.attempt
-		id := primary.id
-		jobID = &id
+	if rep, done, err := replayAcceptedDelivery(a, d, jobs, primary, prior, verified); err != nil || done {
+		return rep, err
 	}
 
-	if a.Action == ActionConfirmAccepted && d.status == "accepted" {
-		if d.providerMsgID != nil && *d.providerMsgID == a.ProviderMessageID &&
-			(d.providerName == nil || *d.providerName == a.ProviderName) &&
-			(!a.RequireProviderCheck || (d.dedupeScope != nil && *d.dedupeScope == verified.DedupeScope)) {
-			report := buildReport(d, primary, len(jobs), prior)
-			report.AlreadyApplied = true
-			return report, nil
-		}
-		return Report{}, ErrConflict
-	}
-
+	jobID, jobState, jobAttempt := primaryJobSnapshot(primary)
 	if d.status != a.ExpectedStatus || d.attemptCount != a.ExpectedAttempt ||
 		jobState != a.ExpectedJobState || jobAttempt != a.ExpectedJobAttempt {
 		return Report{}, ErrIneligible
 	}
 
+	verificationMode, replacementID, err := applyMailAction(ctx, tx, d, jobs, primary, prior, a, h, verified)
+	if err != nil {
+		return Report{}, err
+	}
+	if err := insertDecision(ctx, tx, a, d, jobID, jobState, jobAttempt, verificationMode, replacementID); err != nil {
+		return Report{}, mapWriteError(err)
+	}
+	return commitAndBuildReport(ctx, tx, a.DeliveryID, replacementID)
+}
+
+func prepareRemote(ctx context.Context, a Approval, h Handler, candidate mailworker.Delivery) func(context.Context, pgx.Tx, mailworker.Delivery) (mailworker.Prepared, error) {
+	if a.Action == ActionReissue {
+		candidate.SendBy = a.ReissueSendBy.UTC()
+		if a.ReissueTemplateVer > 0 {
+			candidate.TemplateVersion = a.ReissueTemplateVer
+		}
+	}
+	value, prepareErr := h.PrepareRemote(ctx, candidate)
+	return func(_ context.Context, _ pgx.Tx, locked mailworker.Delivery) (mailworker.Prepared, error) {
+		if locked != candidate {
+			return mailworker.Prepared{}, ErrConflict
+		}
+		return value, prepareErr
+	}
+}
+
+func verifyAcceptedProvider(ctx context.Context, a Approval, h Handler) (VerifiedMessage, error) {
+	if a.Action != ActionConfirmAccepted || !a.RequireProviderCheck {
+		return VerifiedMessage{}, nil
+	}
+	verified, err := h.Verify(ctx, a.DeliveryID, a.ProviderMessageID)
+	if err != nil {
+		if errors.Is(err, jobenqueue.ErrMailRejected) || errors.Is(err, jobenqueue.ErrMailConflict) || errors.Is(err, ErrIneligible) {
+			return VerifiedMessage{}, ErrIneligible
+		}
+		return VerifiedMessage{}, ErrUnavailable
+	}
+	if verified.ProviderMessageID != a.ProviderMessageID ||
+		verified.ProviderName != a.ProviderName ||
+		verified.DeliveryIDTag != a.DeliveryID ||
+		strings.TrimSpace(verified.DedupeScope) == "" {
+		return VerifiedMessage{}, ErrIneligible
+	}
+	return verified, nil
+}
+
+func loadLockedDelivery(ctx context.Context, tx pgx.Tx, a Approval) (deliveryRow, error) {
+	d, err := loadDelivery(ctx, tx, a.DeliveryID, true)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if _, found, lookupErr := loadDecisionByID(ctx, tx, a.ID); lookupErr != nil {
+			return deliveryRow{}, ErrUnavailable
+		} else if found {
+			return deliveryRow{}, ErrConflict
+		}
+		return deliveryRow{}, ErrIneligible
+	}
+	if err != nil {
+		return deliveryRow{}, ErrUnavailable
+	}
+	return d, nil
+}
+
+func replayDecisionInTx(ctx context.Context, tx pgx.Tx, a Approval, d deliveryRow) (Report, bool, error) {
+	existing, found, err := loadDecisionByID(ctx, tx, a.ID)
+	if err != nil {
+		return Report{}, false, ErrUnavailable
+	}
+	if !found {
+		return Report{}, false, nil
+	}
+	if !sameDecision(existing, a) {
+		return Report{}, false, ErrConflict
+	}
+	jobs, primary, err := loadJobs(ctx, tx, a.DeliveryID, d.riverJobID, false)
+	if err != nil {
+		return Report{}, false, ErrUnavailable
+	}
+	prior, err := loadDecisions(ctx, tx, a.DeliveryID)
+	if err != nil {
+		return Report{}, false, ErrUnavailable
+	}
+	report := buildReport(d, primary, len(jobs), prior)
+	report.AlreadyApplied = true
+	return report, true, nil
+}
+
+func replayAcceptedDelivery(a Approval, d deliveryRow, jobs []jobRow, primary *jobRow, prior priorSummary, verified VerifiedMessage) (Report, bool, error) {
+	if a.Action != ActionConfirmAccepted || d.status != "accepted" {
+		return Report{}, false, nil
+	}
+	if d.providerMsgID != nil && *d.providerMsgID == a.ProviderMessageID &&
+		(d.providerName == nil || *d.providerName == a.ProviderName) &&
+		(!a.RequireProviderCheck || (d.dedupeScope != nil && *d.dedupeScope == verified.DedupeScope)) {
+		report := buildReport(d, primary, len(jobs), prior)
+		report.AlreadyApplied = true
+		return report, true, nil
+	}
+	return Report{}, false, ErrConflict
+}
+
+func primaryJobSnapshot(primary *jobRow) (*int64, string, int) {
+	if primary == nil {
+		return nil, JobStateMissing, 0
+	}
+	id := primary.id
+	return &id, primary.state, primary.attempt
+}
+
+func applyMailAction(ctx context.Context, tx pgx.Tx, d deliveryRow, jobs []jobRow, primary *jobRow, prior priorSummary, a Approval, h Handler, verified VerifiedMessage) (string, string, error) {
 	settleWait := h.DispatchSettleWait
 	if settleWait == 0 {
 		settleWait = defaultDispatchSettleWait
 	}
-
-	var (
-		verificationMode = VerificationNone
-		replacementID    string
-	)
-
 	switch a.Action {
 	case ActionRetry:
-		if err := applyRetry(ctx, tx, d, jobs, primary, prior, a, h); err != nil {
-			return Report{}, err
-		}
+		return VerificationNone, "", applyRetry(ctx, tx, d, jobs, primary, prior, a, h)
 	case ActionRetryIdempotent:
-		if err := applyRetryIdempotent(ctx, tx, d, jobs, primary, prior, a, h, settleWait); err != nil {
-			return Report{}, err
-		}
+		return VerificationNone, "", applyRetryIdempotent(ctx, tx, d, jobs, primary, prior, a, h, settleWait)
 	case ActionConfirmAccepted:
-		var err error
-		verificationMode, err = applyConfirmAccepted(ctx, tx, d, jobs, a, verified)
-		if err != nil {
-			return Report{}, err
-		}
+		mode, err := applyConfirmAccepted(ctx, tx, d, jobs, a, verified)
+		return mode, "", err
 	case ActionDispose:
-		if err := applyDispose(ctx, tx, d, jobs, prior, settleWait); err != nil {
-			return Report{}, err
-		}
+		return VerificationNone, "", applyDispose(ctx, tx, d, jobs, prior, settleWait)
 	case ActionReissue:
-		var err error
-		replacementID, err = applyReissue(ctx, tx, d, jobs, prior, a, h, settleWait)
-		if err != nil {
-			return Report{}, err
-		}
+		replacementID, err := applyReissue(ctx, tx, d, jobs, prior, a, h, settleWait)
+		return VerificationNone, replacementID, err
 	default:
-		return Report{}, ErrDenied
+		return "", "", ErrDenied
 	}
+}
 
-	if err := insertDecision(ctx, tx, a, d, jobID, jobState, jobAttempt, verificationMode, replacementID); err != nil {
-		return Report{}, mapWriteError(err)
-	}
-
-	updatedDelivery, err := loadDelivery(ctx, tx, a.DeliveryID, false)
+func commitAndBuildReport(ctx context.Context, tx pgx.Tx, deliveryID, replacementID string) (Report, error) {
+	updatedDelivery, err := loadDelivery(ctx, tx, deliveryID, false)
 	if err != nil {
 		return Report{}, ErrUnavailable
 	}
-	updatedJobs, updatedPrimary, err := loadJobs(ctx, tx, a.DeliveryID, updatedDelivery.riverJobID, false)
+	updatedJobs, updatedPrimary, err := loadJobs(ctx, tx, deliveryID, updatedDelivery.riverJobID, false)
 	if err != nil {
 		return Report{}, ErrUnavailable
 	}
-	updatedPrior, err := loadDecisions(ctx, tx, a.DeliveryID)
+	updatedPrior, err := loadDecisions(ctx, tx, deliveryID)
 	if err != nil {
 		return Report{}, ErrUnavailable
 	}
-
 	if err := postgres.Commit(ctx, tx); err != nil {
 		if errors.Is(err, postgres.ErrCommitUnknown) {
 			return Report{}, ErrOutcomeUnknown
 		}
 		return Report{}, mapWriteError(err)
 	}
-
 	report := buildReport(updatedDelivery, updatedPrimary, len(updatedJobs), updatedPrior)
 	if replacementID != "" {
 		report.ReplacementDeliveryID = replacementID

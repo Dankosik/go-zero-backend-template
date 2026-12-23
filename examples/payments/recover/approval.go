@@ -68,70 +68,90 @@ func (a Approval) Validate() error {
 	}
 	switch a.Action {
 	case ActionInspect:
-		if a.DependentOutcome != "" || a.EvidenceRef != "" || a.RiskAcknowledged ||
-			a.ExpectedStatus != "" || a.ExpectedDispatchCount != 0 || a.ExpectedInquiryCount != 0 ||
-			a.ExpectedJobState != "" || a.ExpectedJobAttempt != 0 || a.Budget != 0 ||
-			a.ProviderName != "" || a.ProviderChargeID != "" || a.DeclineCode != "" || a.RequireProviderCheck {
-			return ErrDenied
-		}
-		return nil
+		return a.validateInspect()
 	case ActionRequeueInquiry:
-		if (a.ExpectedStatus != "uncertain" && a.ExpectedStatus != "processing" &&
-			a.ExpectedStatus != "dispatching" && a.ExpectedStatus != "reconciling" &&
-			a.ExpectedStatus != "needs_reconciliation") ||
-			a.ExpectedDispatchCount < 1 || !requeueableJobState(a.ExpectedJobState) || a.Budget <= 0 ||
-			a.RiskAcknowledged || a.ProviderName != "" || a.ProviderChargeID != "" || a.DeclineCode != "" || a.RequireProviderCheck {
-			return ErrDenied
-		}
-		return nil
+		return a.validateRequeueInquiry()
 	case ActionRetryPreDispatch:
-		if (a.ExpectedStatus != "pending" && a.ExpectedStatus != "retryable") ||
-			!requeueableJobState(a.ExpectedJobState) || a.Budget <= 0 ||
-			a.RiskAcknowledged || a.ProviderName != "" || a.ProviderChargeID != "" || a.DeclineCode != "" || a.RequireProviderCheck {
-			return ErrDenied
-		}
-		return nil
+		return a.validateRetryPreDispatch()
 	case ActionConfirmSucceeded:
-		if (a.ExpectedStatus != "uncertain" && a.ExpectedStatus != "processing" &&
-			a.ExpectedStatus != "dispatching" && a.ExpectedStatus != "reconciling" &&
-			a.ExpectedStatus != "needs_reconciliation" && a.ExpectedStatus != "succeeded") ||
-			a.ExpectedDispatchCount < 1 || !nonRunningJobState(a.ExpectedJobState) ||
-			!cleanBounded(a.ProviderName, 64) || !cleanBounded(a.ProviderChargeID, 256) ||
-			(!a.RequireProviderCheck && strings.TrimSpace(a.EvidenceRef) == "") ||
-			a.DeclineCode != "" || a.RiskAcknowledged || a.Budget != 0 {
-			return ErrDenied
-		}
-		return nil
+		return a.validateConfirmSucceeded()
 	case ActionConfirmDeclined:
-		if (a.ExpectedStatus != "pending" && a.ExpectedStatus != "retryable" &&
-			a.ExpectedStatus != "uncertain" && a.ExpectedStatus != "processing" &&
-			a.ExpectedStatus != "dispatching" && a.ExpectedStatus != "reconciling" &&
-			a.ExpectedStatus != "needs_reconciliation" && a.ExpectedStatus != "declined") ||
-			!nonRunningJobState(a.ExpectedJobState) ||
-			!cleanBounded(a.DeclineCode, 64) || a.Budget != 0 {
-			return ErrDenied
-		}
-		if a.RequireProviderCheck {
-			if (a.ExpectedStatus == "pending" || a.ExpectedStatus == "retryable") ||
-				!cleanBounded(a.ProviderName, 64) || !cleanBounded(a.ProviderChargeID, 256) {
-				return ErrDenied
-			}
-		} else {
-			if strings.TrimSpace(a.EvidenceRef) == "" {
-				return ErrDenied
-			}
-			if a.ProviderName != "" && !cleanBounded(a.ProviderName, 64) {
-				return ErrDenied
-			}
-			if a.ProviderChargeID != "" {
-				if !cleanBounded(a.ProviderChargeID, 256) || a.ProviderName == "" {
-					return ErrDenied
-				}
-			}
-		}
-		return nil
+		return a.validateConfirmDeclined()
 	default:
 		return ErrDenied
+	}
+}
+
+func (a Approval) validateInspect() error {
+	if a.DependentOutcome != "" || a.EvidenceRef != "" || a.RiskAcknowledged ||
+		a.ExpectedStatus != "" || a.ExpectedDispatchCount != 0 || a.ExpectedInquiryCount != 0 ||
+		a.ExpectedJobState != "" || a.ExpectedJobAttempt != 0 || a.Budget != 0 ||
+		a.ProviderName != "" || a.ProviderChargeID != "" || a.DeclineCode != "" || a.RequireProviderCheck {
+		return ErrDenied
+	}
+	return nil
+}
+
+func (a Approval) validateRequeueInquiry() error {
+	if !isPostDispatchStatus(a.ExpectedStatus) ||
+		a.ExpectedDispatchCount < 1 || !requeueableJobState(a.ExpectedJobState) || a.Budget <= 0 ||
+		a.RiskAcknowledged || a.ProviderName != "" || a.ProviderChargeID != "" || a.DeclineCode != "" || a.RequireProviderCheck {
+		return ErrDenied
+	}
+	return nil
+}
+
+func (a Approval) validateRetryPreDispatch() error {
+	if (a.ExpectedStatus != "pending" && a.ExpectedStatus != "retryable") ||
+		!requeueableJobState(a.ExpectedJobState) || a.Budget <= 0 ||
+		a.RiskAcknowledged || a.ProviderName != "" || a.ProviderChargeID != "" || a.DeclineCode != "" || a.RequireProviderCheck {
+		return ErrDenied
+	}
+	return nil
+}
+
+func (a Approval) validateConfirmSucceeded() error {
+	if (!isPostDispatchStatus(a.ExpectedStatus) && a.ExpectedStatus != "succeeded") ||
+		a.ExpectedDispatchCount < 1 || !nonRunningJobState(a.ExpectedJobState) ||
+		!cleanBounded(a.ProviderName, 64) || !cleanBounded(a.ProviderChargeID, 256) ||
+		(!a.RequireProviderCheck && strings.TrimSpace(a.EvidenceRef) == "") ||
+		a.DeclineCode != "" || a.RiskAcknowledged || a.Budget != 0 {
+		return ErrDenied
+	}
+	return nil
+}
+
+func (a Approval) validateConfirmDeclined() error {
+	if (!isPostDispatchStatus(a.ExpectedStatus) && a.ExpectedStatus != "pending" && a.ExpectedStatus != "retryable" && a.ExpectedStatus != "declined") ||
+		!nonRunningJobState(a.ExpectedJobState) ||
+		!cleanBounded(a.DeclineCode, 64) || a.Budget != 0 {
+		return ErrDenied
+	}
+	if a.RequireProviderCheck {
+		if (a.ExpectedStatus == "pending" || a.ExpectedStatus == "retryable") ||
+			!cleanBounded(a.ProviderName, 64) || !cleanBounded(a.ProviderChargeID, 256) {
+			return ErrDenied
+		}
+		return nil
+	}
+	if strings.TrimSpace(a.EvidenceRef) == "" {
+		return ErrDenied
+	}
+	if a.ProviderName != "" && !cleanBounded(a.ProviderName, 64) {
+		return ErrDenied
+	}
+	if a.ProviderChargeID != "" && (!cleanBounded(a.ProviderChargeID, 256) || a.ProviderName == "") {
+		return ErrDenied
+	}
+	return nil
+}
+
+func isPostDispatchStatus(s string) bool {
+	switch s {
+	case "uncertain", "processing", "dispatching", "reconciling", "needs_reconciliation":
+		return true
+	default:
+		return false
 	}
 }
 

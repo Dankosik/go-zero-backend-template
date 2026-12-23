@@ -201,7 +201,7 @@ jobs:
           version: 2026.12.9
           sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
           cache: false
-          install_args: --locked go just osv-scanner
+          install_args: --locked go just osv-scanner zizmor
       - name: Restore Go module cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -228,4 +228,8 @@ jobs:
         run: just tools
       - run: go mod tidy -diff
       - run: just audit
+      - name: Run online workflow audit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: zizmor --persona=pedantic .github/workflows
       - run: bash dev/smoke_image.sh

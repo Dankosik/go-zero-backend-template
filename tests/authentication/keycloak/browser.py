@@ -78,7 +78,7 @@ def run(page, action, arg):
             page.goto(origin)
         request(page, "/auth/session", 401)
     else:
-        raise ValueError()
+        raise ValueError
     return {}
 
 
@@ -105,7 +105,7 @@ with (
         try:
             reply = run(page, action, arg)
             assert not any(jwt.search(value) for value in [*seen, page.content()])
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001
             frame = next(f for f in reversed(traceback.extract_tb(err.__traceback__)) if f.filename == __file__)
             reply = {"failure": f"{type(err).__name__} at browser.py:{frame.lineno}"}
         print(json.dumps(reply), flush=True)

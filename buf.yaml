@@ -9,6 +9,7 @@ lint:
   use:
     - STANDARD
     - UNARY_RPC
+    - STABLE_PACKAGE_NO_IMPORT_UNSTABLE
   disallow_comment_ignores: true
 # Retained as the adopting product's compatibility baseline (ADR 004); the template itself has no compatibility requirement.
 breaking:

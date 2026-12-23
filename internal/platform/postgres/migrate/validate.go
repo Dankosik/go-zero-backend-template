@@ -12,64 +12,82 @@ var (
 	dollarQuote  = regexp.MustCompile(`^\$(?:[a-zA-Z_\x{80}-\x{10FFFF}][a-zA-Z_0-9\x{80}-\x{10FFFF}]*)?\$`)
 )
 
+type gooseState struct {
+	up         bool
+	down       bool
+	concurrent bool
+	block      bool
+	body       strings.Builder
+	sections   []string
+}
+
+func (s *gooseState) applyDirective(line []byte, text string) bool {
+	if !bytes.HasPrefix(line, []byte("--")) {
+		return false
+	}
+	switch text {
+	case "-- +goose Up":
+		if s.up {
+			return false
+		}
+		s.up = true
+	case "-- +goose Down":
+		if !s.up || s.down || s.block {
+			return false
+		}
+		s.sections = append(s.sections, s.body.String())
+		s.body.Reset()
+		s.down = true
+	case "-- +goose NO TRANSACTION":
+		if s.up || s.concurrent {
+			return false
+		}
+		s.concurrent = true
+	case "-- +goose StatementBegin", "-- +goose StatementEnd":
+		if !s.up || s.concurrent || s.block == strings.HasSuffix(text, "Begin") {
+			return false
+		}
+		s.block = !s.block
+		if !s.block && !s.down {
+			s.sections = append(s.sections, s.body.String())
+			s.body.Reset()
+		}
+	default:
+		return false
+	}
+	return true
+}
+
 func validateUp(data []byte) (string, bool) {
-	var up, down, concurrent, block bool
-	var body strings.Builder
-	var sections []string
+	var state gooseState
 	for line := range bytes.Lines(data) {
 		text := strings.TrimSpace(string(line))
 		if strings.HasPrefix(text, "--") && strings.Contains(strings.ToLower(text), "+goose") {
-			if !bytes.HasPrefix(line, []byte("--")) {
-				return "", false
-			}
-			switch text {
-			case "-- +goose Up":
-				if up {
-					return "", false
-				}
-				up = true
-			case "-- +goose Down":
-				if !up || down || block {
-					return "", false
-				}
-				sections = append(sections, body.String())
-				body.Reset()
-				down = true
-			case "-- +goose NO TRANSACTION":
-				if up || concurrent {
-					return "", false
-				}
-				concurrent = true
-			case "-- +goose StatementBegin", "-- +goose StatementEnd":
-				if !up || concurrent || block == strings.HasSuffix(text, "Begin") {
-					return "", false
-				}
-				block = !block
-				if !block && !down {
-					sections = append(sections, body.String())
-					body.Reset()
-				}
-			default:
+			if !state.applyDirective(line, text) {
 				return "", false
 			}
 			continue
 		}
-		if !up && (text == "" || strings.HasPrefix(text, "--")) {
+		if !state.up && (text == "" || strings.HasPrefix(text, "--")) {
 			continue
 		}
-		if !up || strings.Contains(strings.ToLower(text), "+goose") {
+		if !state.up || strings.Contains(strings.ToLower(text), "+goose") {
 			return "", false
 		}
-		body.Write(line)
+		state.body.Write(line)
 	}
-	if !up || block {
+	if !state.up || state.block {
 		return "", false
 	}
-	if !down {
-		sections = append(sections, body.String())
-	} else if _, ok := unquotedSQL(body.String()); !ok {
+	if !state.down {
+		state.sections = append(state.sections, state.body.String())
+	} else if _, ok := unquotedSQL(state.body.String()); !ok {
 		return "", false
 	}
+	return validateSections(state.sections, state.concurrent)
+}
+
+func validateSections(sections []string, concurrent bool) (string, bool) {
 	var nonempty bool
 	for _, section := range sections {
 		sql, ok := unquotedSQL(section)
@@ -94,11 +112,48 @@ func validateUp(data []byte) (string, bool) {
 	return "", nonempty
 }
 
+func isSQLIdentByte(c byte) bool {
+	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '$' || c >= 128
+}
+
+func scanDollarQuote(sql string, i int) (int, bool, bool) {
+	if i > 0 && isSQLIdentByte(sql[i-1]) {
+		return i, false, true
+	}
+	tag := dollarQuote.FindString(sql[i:])
+	if tag == "" {
+		return i, false, true
+	}
+	start := i + len(tag)
+	n := strings.Index(sql[start:], tag)
+	if n < 0 {
+		return 0, false, false
+	}
+	return start + n + len(tag), true, true
+}
+
+func scanQuotedLiteral(sql string, i int) (int, bool) {
+	c := sql[i]
+	escape := c == '\'' && i > 0 && (sql[i-1] == 'e' || sql[i-1] == 'E') && (i == 1 || !isSQLIdentByte(sql[i-2]))
+	for i++; ; i++ {
+		if i >= len(sql) {
+			return 0, false
+		}
+		if escape && sql[i] == '\\' {
+			i++
+			continue
+		}
+		if sql[i] == c {
+			if i+1 == len(sql) || sql[i+1] != c {
+				return i + 1, true
+			}
+			i++
+		}
+	}
+}
+
 func unquotedSQL(sql string) (string, bool) {
 	var out strings.Builder
-	identifier := func(c byte) bool {
-		return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '$' || c >= 128
-	}
 	for i := 0; i < len(sql); {
 		c := sql[i]
 		switch {
@@ -109,33 +164,24 @@ func unquotedSQL(sql string) (string, bool) {
 				i++
 			}
 			continue
-		case c == '$' && (i == 0 || !identifier(sql[i-1])):
-			if tag := dollarQuote.FindString(sql[i:]); tag != "" {
-				i += len(tag)
-				n := strings.Index(sql[i:], tag)
-				if n < 0 {
-					return "", false
-				}
-				i += n + len(tag)
+		case c == '$':
+			next, matched, ok := scanDollarQuote(sql, i)
+			if !ok {
+				return "", false
+			}
+			if matched {
 				out.WriteByte('?')
+				i = next
 				continue
 			}
 		case c == '\'' || c == '"':
-			escape := c == '\'' && i > 0 && (sql[i-1] == 'e' || sql[i-1] == 'E') && (i == 1 || !identifier(sql[i-2]))
-			for i++; ; i++ {
-				if i >= len(sql) {
-					return "", false
-				}
-				if escape && sql[i] == '\\' {
-					i++
-				} else if sql[i] == c {
-					if i+1 == len(sql) || sql[i+1] != c {
-						break
-					}
-					i++
-				}
+			next, ok := scanQuotedLiteral(sql, i)
+			if !ok {
+				return "", false
 			}
-			c = '?'
+			out.WriteByte('?')
+			i = next
+			continue
 		}
 		out.WriteByte(c)
 		i++

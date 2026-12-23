@@ -108,12 +108,12 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			now := time.Now().Unix()
+			nowSec := time.Now().Unix()
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"access_token": sign(jwt.MapClaims{
 					"iss": issuerURL, "aud": "invitations-rpc", "client_id": "portal-api", "azp": "portal-api",
 					"sub": "admin", "sid": "s1", "jti": uuid.NewString(),
-					"scope": r.PostForm.Get("scope"), "iat": now, "exp": now + 30,
+					"scope": r.PostForm.Get("scope"), "iat": nowSec, "exp": nowSec + 30,
 				}),
 				"token_type":        "Bearer",
 				"issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
@@ -203,16 +203,16 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	now := time.Now().Unix()
+	nowSec := time.Now().Unix()
 	fullTok := sign(jwt.MapClaims{
 		"iss": issuerURL, "aud": "portal-api", "client_id": "frontend-web", "azp": "frontend-web",
 		"sub": "admin", "sid": "s1", "jti": uuid.NewString(),
-		"scope": "invitations.get invitations.create", "iat": now - 5, "exp": now + 120,
+		"scope": "invitations.get invitations.create", "iat": nowSec - 5, "exp": nowSec + 120,
 	})
 	readTok := sign(jwt.MapClaims{
 		"iss": issuerURL, "aud": "portal-api", "client_id": "frontend-web", "azp": "frontend-web",
 		"sub": "admin", "sid": "s1", "jti": uuid.NewString(),
-		"scope": "invitations.get", "iat": now - 5, "exp": now + 120,
+		"scope": "invitations.get", "iat": nowSec - 5, "exp": nowSec + 120,
 	})
 
 	call := func(tok, key, body string) *httptest.ResponseRecorder {

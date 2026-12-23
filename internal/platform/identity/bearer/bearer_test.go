@@ -320,7 +320,7 @@ func (api *bearerAPI) withholdBody(t *testing.T, status int, authorization strin
 	}
 }
 
-func (api *bearerAPI) getKeepAlive503(t *testing.T, authorization string) {
+func (api *bearerAPI) checkKeepAlive503(t *testing.T, authorization string) {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", api.server.Listener.Addr().String(), time.Second)
 	if err != nil {
@@ -372,7 +372,7 @@ func TestBearerTrustFailuresAndRecovery(t *testing.T) {
 	api.post(t, 503, unrecognized)
 	issuer.clock.Add(60)
 	api.withholdBody(t, 503, valid)
-	api.getKeepAlive503(t, valid)
+	api.checkKeepAlive503(t, valid)
 	api.request(t, 503, "GET", "/readyz", "", nil)
 	api.request(t, 200, "GET", "/livez", "", nil)
 	issuer.publish(issuer.key.public)

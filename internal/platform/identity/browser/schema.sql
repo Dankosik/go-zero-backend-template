@@ -1,3 +1,5 @@
+-- Schema-agnostic template: products qualify or target via search_path.
+-- squawk-ignore require-table-schema
 CREATE TABLE identity_sessions (
     cookie_hash bytea PRIMARY KEY,
     account_id uuid NOT NULL CHECK (account_id <> '00000000-0000-0000-0000-000000000000'),
