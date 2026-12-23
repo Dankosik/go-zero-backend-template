@@ -8,7 +8,7 @@
 
 **Start with the [local mail worker](roadmap/platform-transition.md#m1-share-the-local-mail-worker).** Booking and Invitations share the provider setup, startup checks, queue and shutdown policy. Verify that each product can use the same assembly with its own recipient rules.
 
-Compare the [appointment service baseline](roadmap/platform-transition.md#stage-0-record-the-baseline-and-reconcile-existing-work) with a product using the shared worker. In parallel, address the reliability issues, reconcile overlapping changes and finish [P3.5](#p3-demonstrate-distributed-patterns). Start [P4](#p4-prepare-the-backend-for-handoff) adoption work now. A product that has no distributed reservation does not need to wait for the Saga example.
+Compare the [appointment service baseline](roadmap/platform-transition.md#stage-0-record-the-baseline-and-reconcile-existing-work) with a product using the shared worker. Continue the [River startup and middleware checks](roadmap/platform-transition.md#d2-preserve-interruption-during-startup) and [P4](#p4-prepare-the-backend-for-handoff) adoption work in parallel. Use the Saga example when separate services own payment and stock.
 
 ### Platform transition
 
@@ -21,7 +21,7 @@ The stages below group implementation work. The P0–P4 sections track what a pr
 | [2 · First shared implementation](roadmap/platform-transition.md#stage-2-share-worker-startup-and-recovery) | M1–M5 remove repeated mail startup, recovery and job handling decisions. | Both products run the same worker assembly. Operator commands retain independent lifecycles and safe outcomes. |
 | [3 · In parallel](roadmap/platform-transition.md#stage-3-transport-and-identity) | T1–T3 share trust setup and evaluate direct gRPC against the full client and server path. | The selected transport preserves access, readiness, deadlines, tracing and shutdown. Retain zrpc if the replacement falls short. |
 | [4 · After pgx integration](roadmap/platform-transition.md#stage-4-database-operations-and-replay) | B1–B2 clarify who owns the connection, transaction outcome and replay. | The same request survives contention and a lost commit reply without duplicating an effect or bypassing access checks. |
-| [5 · Start the Saga now](roadmap/platform-transition.md#stage-5-delivery-recovery-and-compensation) | S1–S3 connect recovery to actual business obligations and finish P3.5. | A missed delivery has an owner and a safe next action. Verified payment, decline and uncertainty preserve the correct reservation. |
+| [5 · Recovery and compensation](roadmap/platform-transition.md#stage-5-delivery-recovery-and-compensation) | S1–S3 connect recovery to actual business obligations. Compare the Saga subscriber with the existing mail and audit consumers. | A missed delivery has an owner and a safe next action. Verified payment, decline and uncertainty preserve the correct reservation. |
 | [6 · Conditional](roadmap/platform-transition.md#stage-6-external-provider-clients) | V1 compares common HTTP mechanics across mail and payments. | Provider-specific recovery remains correct after a lost reply. Keep separate adapters if sharing hides the decision. |
 | [7 · Start adoption now, finish at handoff](roadmap/platform-transition.md#stage-7-independent-adoption-and-handoff) | A1–A2 repeat the product exercise with both adoption paths and port one fix. | The product runs independently. The final comparison identifies technical decisions removed, work left to the application and outstanding deployment checks. |
 
@@ -34,7 +34,7 @@ Status describes what is available in this repository. An experimental implement
 | [P0](#p0-repair-the-first-development-loop) and [simplification](#simplify-the-existing-template) | Change one example and verify it independently | Source and repository checks are in place. Maintain coverage when changing behavior. |
 | [P1](#p1-create-a-protected-resource) | A client can sign in, create and read a protected resource and retry safely | Application examples, delegated RPC, diagnostics and the two-version rollout have local checks. Verify the product's provider and deployment separately. |
 | [P2](#p2-deliver-an-email-and-reuse-the-components) | Durable work, reliable event delivery and a replaceable mail integration | Local and event-driven workers share mail delivery and audited recovery. Booking exercises independent adoption. Live provider receipt remains open. |
-| [P3](#p3-demonstrate-distributed-patterns) | Focused demonstrations of concurrency, uncertain outcomes and compensation | Notes, Orders, Inventory and Payments cover P3.1–P3.4 individually. P3.5 still needs a restartable compensation exercise across Inventory and Payments. |
+| [P3](#p3-demonstrate-distributed-patterns) | Focused demonstrations of concurrency, uncertain outcomes and compensation | Notes, Orders, Inventory and Payments cover P3.1–P3.4. The [P3.5 Saga](../examples/inventory/integration/saga_test.go) exercises recovery across Payments and Inventory with a local payment simulator. |
 | [P4](#p4-prepare-the-backend-for-handoff) | A tested, buildable backend with its operating contract | Define the handoff per product and verify it with the infrastructure owner. |
 
 ## Current state
@@ -121,7 +121,7 @@ The [Invitations local job](../examples/invitations/jobs/README.md), [event-driv
 
 Use focused integration tests first. Add only the business steps needed to expose the failure. The [purchase scenarios](patterns/README.md) are examples, with no requirement to build a shop, gateway or separate service per row.
 
-**Next priority.** Use the [P3.5 acceptance scenarios](roadmap/platform-transition.md#s3-complete-the-inventory-and-payments-saga) to join existing Inventory and Payments behavior. Keep the reservation owner responsible for stock and the payment owner responsible for the monetary outcome. A common subscriber runner and a new RPC transport are independent decisions.
+The [P3.5 acceptance scenarios](roadmap/platform-transition.md#s3-complete-the-inventory-and-payments-saga) join Inventory and Payments through durable events. Inventory owns stock and Payments owns the monetary outcome. A common subscriber runner and a new RPC transport are independent decisions.
 
 | Task | Minimal scenario | What to observe |
 | --- | --- | --- |
@@ -129,7 +129,7 @@ Use focused integration tests first. Add only the business steps needed to expos
 | **P3.2 Idempotent transition** | Race [draft cancellation](../examples/messaging/orders/README.md) against expiry and retry after losing a response. | [One transition wins](../examples/messaging/orders/integration/handler/cancel_race_test.go). An authorized retry with the winning key recovers the saved decision. |
 | **P3.3 Reservation** | Race two requests for one unit, confirm or release, and repeat a release in [Inventory](../examples/inventory/README.md). | [Concurrent requests](../examples/inventory/integration/reservation_test.go), [commit-loss recovery](../examples/inventory/integration/faults_test.go) and [independent adoption](../tests/adoption/inventory_adoption_test.go) exercise stock conservation. A late release cannot undo confirmation. |
 | **P3.4 Reconciliation** | Simulate a payment accepted before the reply disappears in [Payments](../examples/payments/README.md). | [Resume inquiry](../examples/payments/integration/payment_reconciliation_test.go) under the original identity. One logical payment can use each reservation. A timeout produces no terminal fact. Verify real gateway semantics separately. |
-| **P3.5 Saga** | Confirm a reservation on verified success, hold it while payment is unresolved and exercise [compensation](patterns/research/saga-choreography.md) after a definitive decline. | Interrupt compensation and resume it after restart. Observe one release. Check the successful path as a control. |
+| **P3.5 Saga** | Confirm a reservation on verified success, hold it while payment is unresolved and exercise [compensation](patterns/research/saga-choreography.md) after a definitive decline. | [Restart, redelivery and reconciliation](../examples/inventory/integration/saga_test.go) preserve stock. [Independent adoption](../tests/adoption/saga_adoption_test.go) applies both event migration bundles. |
 
 **Exit.** A runnable check detects a broken implementation of each promise. Reuse an existing fixture whenever it already demonstrates that result.
 
