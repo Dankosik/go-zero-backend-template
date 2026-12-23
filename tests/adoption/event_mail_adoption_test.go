@@ -35,7 +35,7 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	platform := []string{
 		"endpoint", "runtime", "secretfile", "tlsroots", "telemetry", "web", "postgres", "idempotency",
 		"identity/bearer", "event", "outbox/record", "outbox/relay", "outbox/repair",
-		"inbox/consume", "inbox/reconcile", "inbox/redrive", "jetstream", "jobs", "mail", "recovery", "peer",
+		"inbox/consume", "inbox/runner", "inbox/reconcile", "inbox/redrive", "jetstream", "jobs", "mail", "recovery", "peer",
 	}
 	product := []string{
 		"cmd", "internal", "migrations",
@@ -71,10 +71,12 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	adoptiontest.Product(t, dir)
 	run(t, dir, "go", "mod", "verify")
 	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-count=1", "./..."},
+		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/inbox/runner", Test: "TestExecuteReleasesStopAndClassifiesReasons"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/contract", Test: "TestCreatedContract"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/repair", Test: "TestRepairConfigAndApproval"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/cmd/publication-repair", Test: "TestPublicationRepairConfig"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/mail/subscriber", Test: "TestDecodeInvitationCreated"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/mail/cmd/subscriber", Test: "TestRunPreservesStartupCancellation"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/mail/cmd/inbox-reconcile", Test: "TestReconcileCommandValidation"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/" + productService + "/events/mail/worker", Test: "TestPrepareRemoteOutcomes"},
 	)
@@ -125,19 +127,19 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 			name:     "mail-subscriber",
 			pkg:      "./" + productService + "/events/mail/cmd/subscriber",
 			required: []string{"github.com/nats-io/nats.go", "github.com/riverqueue/river"},
-			forbid:   []string{"github.com/pressly/goose/v3", "example.org/acme/internal/platform/mail/worker", "example.org/acme/internal/platform/mail/resend", "example.org/acme/internal/platform/mail/template", "example.org/acme/internal/platform/peer", "example.org/acme/internal/platform/delegation"},
+			forbid:   []string{"github.com/pressly/goose/v3", "example.org/acme/internal/platform/recovery", "example.org/acme/internal/platform/mail/worker", "example.org/acme/internal/platform/mail/resend", "example.org/acme/internal/platform/mail/template", "example.org/acme/internal/platform/peer", "example.org/acme/internal/platform/delegation"},
 		},
 		{
 			name:     "inbox-reconcile",
 			pkg:      "./" + productService + "/events/mail/cmd/inbox-reconcile",
 			required: []string{"github.com/nats-io/nats.go", "github.com/jackc/pgx/v5"},
-			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/pressly/goose/v3", "github.com/riverqueue/", "example.org/acme/internal/platform/mail/", "example.org/acme/internal/platform/peer", "example.org/acme/internal/platform/delegation"},
+			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/pressly/goose/v3", "github.com/riverqueue/", "example.org/acme/internal/platform/inbox/runner", "example.org/acme/internal/platform/mail/", "example.org/acme/internal/platform/peer", "example.org/acme/internal/platform/delegation"},
 		},
 		{
 			name:     "inbox-redrive",
 			pkg:      "./" + productService + "/events/mail/cmd/inbox-redrive",
 			required: []string{"github.com/riverqueue/river"},
-			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "example.org/acme/internal/platform/mail/resend", "example.org/acme/internal/platform/mail/worker"},
+			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "example.org/acme/internal/platform/inbox/runner", "example.org/acme/internal/platform/mail/resend", "example.org/acme/internal/platform/mail/worker"},
 		},
 		{
 			name:     "mail-recover",

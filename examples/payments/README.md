@@ -28,7 +28,7 @@ Provision with `-v owner=payments -v roles=app,worker`. Set `DATA_ADDRESS`, `DAT
 
 ### Payments with Inventory events
 
-Follow the [complete Saga copy and build recipe](../inventory/README.md#inventory-and-payments-saga) from a fresh directory. Include both services’ `events/` trees, regenerate the shared Payments binding with Buf, and add `event`, `jetstream`, `outbox/{record,relay}` and `inbox/{consume,reconcile,redrive}` under `internal/platform`.
+Follow the [complete Saga copy and build recipe](../inventory/README.md#inventory-and-payments-saga) from a fresh directory. Include both services’ `events/` trees, regenerate the shared Payments binding with Buf, and add `event`, `jetstream`, `outbox/{record,relay}` and `inbox/{consume,runner,reconcile,redrive}` under `internal/platform`.
 
 Provision `payments` and `inventory` separately with `-v roles=app,worker` for each owner. Run [Payments events/cmd/migrate](events/cmd/migrate/main.go) as `payments_migrator` from `services/payments` and [Inventory events/cmd/migrate](../inventory/events/cmd/migrate/main.go) as `inventory_migrator` from `services/inventory`. Only these commands select the event SQL and its grant checks. Keep `payments_app` and `payments_worker` on Payments, `inventory_app` and `inventory_worker` on Inventory. The worker roles need their own Outbox and Inbox grants respectively.
 

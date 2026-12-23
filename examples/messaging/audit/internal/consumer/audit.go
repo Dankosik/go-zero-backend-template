@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/messaging/internal/drafted"
 	v1 "example.com/backend/examples/messaging/internal/gen/events/orders/v1"
@@ -13,6 +14,10 @@ import (
 )
 
 var Apply = inbox.Handle(drafted.Decode, record)
+
+func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
+	return inbox.CheckAccess(ctx, pool, `SELECT has_table_privilege('app.audit_entry', 'INSERT')`)
+}
 
 func record(ctx context.Context, tx pgx.Tx, d inbox.Delivery, id event.Identity, payload *v1.OrderDrafted) error {
 	tag, err := tx.Exec(ctx, `INSERT INTO app.audit_entry
