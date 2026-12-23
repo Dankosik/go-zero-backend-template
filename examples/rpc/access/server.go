@@ -1,6 +1,8 @@
 package rpcaccess
 
 import (
+	"context"
+
 	"google.golang.org/grpc"
 	health "google.golang.org/grpc/health/grpc_health_v1"
 
@@ -49,5 +51,7 @@ func NewServer(c local.Server, tls peer.TLS, profile Profile, rates ratesv1.Rate
 	}
 	return peer.NewTLSServer("rates", c, tls, guard.AllowedPeers(), func(g *grpc.Server) {
 		ratesv1.RegisterRatesServiceServer(g, rates)
-	}, peer.WithUnaryInterceptors(guard.UnaryServerInterceptor()))
+	}, peer.WithUnaryInterceptors(guard.UnaryServerInterceptor()), peer.WithReadiness(func(ctx context.Context) bool {
+		return profile.GetRate != RequiresUser || profile.Trust.Ready(ctx) == nil
+	}))
 }
