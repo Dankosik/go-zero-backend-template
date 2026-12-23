@@ -134,6 +134,8 @@ func (w *testMiddlewareWorker) Work(ctx context.Context, job *river.Job[mwArgs])
 
 type attemptRecord struct {
 	Content string `json:"content"`
+	JobID   int64  `json:"job_id"`
+	Attempt int    `json:"attempt"`
 	Level   string `json:"level"`
 	Outcome string `json:"outcome"`
 	Reason  string `json:"reason"`
@@ -176,7 +178,11 @@ func captureAttemptTelemetry(t *testing.T) *attemptTelemetry {
 
 func (at *attemptTelemetry) attempts(t *testing.T) []attemptRecord {
 	t.Helper()
-	raw := at.log.String()
+	return loggedAttempts(t, at.log.String())
+}
+
+func loggedAttempts(t *testing.T, raw string) []attemptRecord {
+	t.Helper()
 	if strings.Contains(raw, privateMarker) {
 		t.Fatalf("private marker leaked into attempt logs: %s", raw)
 	}

@@ -989,6 +989,23 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 		}
 	}
 
+	checkAttemptLog := func(t *testing.T, stdout string, jobID int64, outcome, reason string) {
+		t.Helper()
+		count := 0
+		for _, entry := range loggedAttempts(t, stdout) {
+			if entry.JobID != jobID {
+				continue
+			}
+			count++
+			if entry.Attempt != 1 || entry.Outcome != outcome || entry.Reason != reason {
+				t.Fatalf("attempt log disagrees with River job %d", jobID)
+			}
+		}
+		if count != 1 {
+			t.Fatalf("got %d attempt logs for River job %d, want 1", count, jobID)
+		}
+	}
+
 	t.Run("enabled_export_main_with_signals_pool_and_markers", func(t *testing.T) {
 		_, err := db.Exec(t.Context(), "TRUNCATE app.river_job, app.river_leader, app.river_queue")
 		check(t, err)
@@ -1060,24 +1077,7 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 		}
 		combined.WriteString(failed.rawErrors)
 
-		var failedAttempts int
-		for line := range strings.Lines(stdout.String()) {
-			var entry struct {
-				attemptRecord
-				JobID   int64 `json:"job_id"`
-				Attempt int   `json:"attempt"`
-			}
-			if json.Unmarshal([]byte(line), &entry) != nil || entry.Content != "river attempt" || entry.JobID != failJobID {
-				continue
-			}
-			failedAttempts++
-			if entry.Attempt != 1 || entry.Outcome != "failed" || entry.Reason != failed.firstError {
-				t.Fatalf("attempt log disagrees with River job %d", failJobID)
-			}
-		}
-		if failedAttempts != 1 {
-			t.Fatalf("got %d attempt logs for River job %d, want 1", failedAttempts, failJobID)
-		}
+		checkAttemptLog(t, stdout.String(), failJobID, "failed", failed.firstError)
 
 		type observedSpan struct {
 			service string
@@ -1486,6 +1486,7 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 		if elapsed := time.Since(stopAt); elapsed > 3*time.Second {
 			t.Fatalf("worker shutdown was not bounded during collector outage: %v", elapsed)
 		}
+		checkAttemptLog(t, stdout.String(), jobID, "success", "")
 		allOut := stdout.String() + stderr.String()
 		if strings.Contains(allOut, endpoint) || strings.Contains(allOut, "127.0.0.1") {
 			t.Fatalf("collector outage leaked endpoint address in worker output: %q", allOut)
