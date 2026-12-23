@@ -172,6 +172,13 @@ func TestBookingPortalValidation(t *testing.T) {
 			t.Errorf("portal accepted %d ms without time for a reservation write", timeout)
 		}
 	}
+	boundary := cfg
+	boundary.Server.TimeoutMillis = 651
+	minimal, err := bookingportal.Mount(t.Context(), boundary, trust, ex, client)
+	if err != nil {
+		t.Fatalf("portal rejected a budget above the write reserve: %v", err)
+	}
+	minimal.Routes.Stop()
 	srv, err := bookingportal.Mount(t.Context(), cfg, trust, ex, client)
 	if err != nil {
 		t.Fatal(err)
