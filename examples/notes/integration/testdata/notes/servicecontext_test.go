@@ -11,11 +11,12 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	display "example.com/backend/internal/platform/redis"
+	"example.com/backend/internal/platform/runtime"
 )
 
 func TestCloseClients(t *testing.T) {
-	c, err := loadConfig("/config/service.yaml")
-	if err != nil {
+	var c Config
+	if err := local.LoadWithOptional("/config/service.yaml", &c); err != nil {
 		t.Fatal("missing service settings")
 	}
 	invalid := c

@@ -1060,7 +1060,7 @@ func TestHTTPTraceparentPropagationBoundaries(t *testing.T) {
 	t.Run("firstValueWinsAndDropsTracestateAndBaggage", func(t *testing.T) {
 		recorder.Reset()
 		baseCtx := t.Context()
-		r := httptest.NewRequestWithContext(baseCtx, http.MethodGet, "/trace", nil)
+		r := httptest.NewRequestWithContext(baseCtx, http.MethodGet, "/trace", http.NoBody)
 		r.Header.Add("Traceparent", "00-"+firstTrace+"-00f067aa0ba902b7-01")
 		r.Header.Add("Traceparent", "00-"+secondTrace+"-00f067aa0ba902b8-01")
 		r.Header.Set("Tracestate", "vendor=secret")
@@ -1089,9 +1089,12 @@ func TestHTTPTraceparentPropagationBoundaries(t *testing.T) {
 		if len(w.Header().Values("Tracestate")) != 0 || len(w.Header().Values("Baggage")) != 0 {
 			t.Fatalf("response leaked extra trace headers: %v", w.Header())
 		}
+		if spans := recorder.Ended(); len(spans) != 1 || spans[0].SpanContext().TraceID().String() != firstTrace {
+			t.Fatalf("ended spans = %d, want 1 with trace %s", len(spans), firstTrace)
+		}
 	})
 
-	t.Run("preservesW3CVersionSemantics", func(t *testing.T) {
+	t.Run("preservesW3CVersionSemanticsAndHandlesMalformedOrMissing", func(t *testing.T) {
 		rFuture := httptest.NewRequest(http.MethodGet, "/trace", http.NoBody)
 		rFuture.Header.Set("Traceparent", "01-"+futureTrace+"-00f067aa0ba902b7-01-extra-field")
 		wFuture := httptest.NewRecorder()
@@ -1106,6 +1109,26 @@ func TestHTTPTraceparentPropagationBoundaries(t *testing.T) {
 		serve(wBad, rBad)
 		if gotSC.TraceID().String() == badVerTrace {
 			t.Fatalf("accepted forbidden traceparent version ff: %s", gotSC.TraceID())
+		}
+
+		recorder.Reset()
+		rMalformed := httptest.NewRequest(http.MethodGet, "/trace", http.NoBody)
+		rMalformed.Header.Set("Traceparent", "not-a-traceparent")
+		wMalformed := httptest.NewRecorder()
+		serve(wMalformed, rMalformed)
+		if !gotSC.IsValid() || !strings.HasPrefix(wMalformed.Header().Get("Traceparent"), "00-"+gotSC.TraceID().String()+"-") {
+			t.Fatalf("malformed traceparent did not start fresh trace: sc=%+v header=%q", gotSC, wMalformed.Header().Get("Traceparent"))
+		}
+
+		recorder.Reset()
+		rMissing := httptest.NewRequest(http.MethodGet, "/trace", http.NoBody)
+		wMissing := httptest.NewRecorder()
+		serve(wMissing, rMissing)
+		if !gotSC.IsValid() || !strings.HasPrefix(wMissing.Header().Get("Traceparent"), "00-"+gotSC.TraceID().String()+"-") {
+			t.Fatalf("missing traceparent did not start fresh trace: sc=%+v header=%q", gotSC, wMissing.Header().Get("Traceparent"))
+		}
+		if spans := recorder.Ended(); len(spans) != 1 || spans[0].SpanContext().TraceID() != gotSC.TraceID() {
+			t.Fatalf("missing traceparent ended spans = %d, want 1", len(spans))
 		}
 	})
 

@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json/v2"
 	"os"
+	"path/filepath"
 	"time"
 
+	"github.com/google/renameio/v2"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zeromicro/go-zero/core/logx"
 )
@@ -69,8 +71,12 @@ func (g *Gate) watch(ctx context.Context, pool *pgxpool.Pool) {
 }
 
 func writeStatus(path string, s status) bool {
-	data, err := json.Marshal(s)
-	return err == nil && os.WriteFile(path+".tmp", data, 0o600) == nil && os.Rename(path+".tmp", path) == nil
+	file, err := renameio.NewPendingFile(path, renameio.WithTempDir(filepath.Dir(path)))
+	if err != nil {
+		return false
+	}
+	defer func() { _ = file.Cleanup() }()
+	return json.MarshalWrite(file, s) == nil && file.CloseAtomicallyReplace() == nil
 }
 
 func sampleStore(ctx context.Context, pool *pgxpool.Pool, p policy) (sample, string) {

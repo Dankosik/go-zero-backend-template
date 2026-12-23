@@ -16,7 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v2"
 
 	orders "example.com/backend/examples/messaging/orders/integration"
 	"example.com/backend/internal/platform/jetstream"

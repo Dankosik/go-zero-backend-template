@@ -155,18 +155,22 @@ func TestPublicationDecisions(t *testing.T) {
 			})
 			rows, err := admin.Query(ctx, `SELECT args,(metadata->'publication'->>'sequence')::bigint FROM app.river_job WHERE queue='publish'`)
 			check(t, err)
-			defer rows.Close()
-			for rows.Next() {
-				var pub outbox.PublishEventV1
-				var seq uint64
-				check(t, rows.Scan(&pub, &seq))
-				evidence, err := repair.Inspect(ctx, reader.JS, pub)
+			type confirmation struct {
+				Publication outbox.PublishEventV1
+				Sequence    uint64
+			}
+			confirmations, err := pgx.CollectRows(rows, pgx.RowToStructByPos[confirmation])
+			check(t, err)
+			if len(confirmations) != len(routes) {
+				t.Fatalf("got %d publication confirmations for %d routes", len(confirmations), len(routes))
+			}
+			for _, c := range confirmations {
+				evidence, err := repair.Inspect(ctx, reader.JS, c.Publication)
 				check(t, err)
-				if seq == 0 || seq != evidence.Accepted {
+				if c.Sequence == 0 || c.Sequence != evidence.Accepted {
 					t.Fatal("job confirmation differs from retained event")
 				}
 			}
-			check(t, rows.Err())
 		})
 	}
 }

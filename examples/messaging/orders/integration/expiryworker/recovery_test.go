@@ -146,20 +146,7 @@ func (l *lab) save(t *testing.T, due time.Time, commit bool) {
 
 func (l *lab) await(t *testing.T, sql string, args ...any) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	for {
-		var ok bool
-		err := l.db.QueryRow(ctx, sql, args...).Scan(&ok)
-		if ctx.Err() != nil {
-			t.Fatalf("condition timed out: %s", sql)
-		}
-		check(t, err)
-		if ok {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	pgtest.AwaitSQL(t, l.db, 30*time.Second, 10*time.Millisecond, sql, args...)
 }
 
 func (l *lab) assert(t *testing.T, sql string, args ...any) {

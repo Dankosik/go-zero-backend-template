@@ -1,6 +1,9 @@
 package pressure
 
 import (
+	"io"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -8,6 +11,72 @@ import (
 
 	"example.com/backend/internal/platform/postgres"
 )
+
+func TestPublishStatusLeavesOtherFilesIntact(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "status")
+	probe := path + ".tmp"
+	if err := os.WriteFile(probe, []byte("owner data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	previous, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = previous.Close() }()
+	if !writeStatus(path, status{Reason: "healthy", Limit: 5}) {
+		t.Fatal("status publication failed")
+	}
+	if data, err := io.ReadAll(previous); err != nil || string(data) != "old" {
+		t.Fatalf("changed status for an existing reader: %q, %v", data, err)
+	}
+	var got status
+	if !read(path, &got) || got.Reason != "healthy" || got.Limit != 5 {
+		t.Fatalf("unexpected status: %+v", got)
+	}
+	if data, err := os.ReadFile(probe); err != nil || string(data) != "owner data" {
+		t.Fatalf("changed adjacent file: %q, %v", data, err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("status permissions: %v, %v", info, err)
+	}
+	blocked := filepath.Join(dir, "blocked")
+	if err := os.Mkdir(blocked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if writeStatus(blocked, status{}) {
+		t.Fatal("replaced a directory")
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 3 {
+		t.Fatalf("failed publication left temporary files: %v, %v", files, err)
+	}
+
+	lockedDir := filepath.Join(dir, "locked")
+	if err := os.Mkdir(lockedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o700) })
+	lockedPath := filepath.Join(lockedDir, "status")
+	if !writeStatus(lockedPath, status{Reason: "healthy", Limit: 5}) {
+		t.Fatal("initial status write in locked dir failed")
+	}
+	if err := os.Chmod(lockedDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if writeStatus(lockedPath, status{Reason: "disk", Limit: 0}) {
+		t.Fatal("replaced status in read-only directory")
+	}
+	var retained status
+	if !read(lockedPath, &retained) || retained.Reason != "healthy" || retained.Limit != 5 {
+		t.Fatalf("failed replacement altered prior status: %+v", retained)
+	}
+	if files, err := os.ReadDir(lockedDir); err != nil || len(files) != 1 || files[0].Name() != "status" {
+		t.Fatalf("failed replacement left temporary files in locked dir: %v, %v", files, err)
+	}
+}
 
 func newFixture(now time.Time) (*Gate, sample) {
 	p := policy{

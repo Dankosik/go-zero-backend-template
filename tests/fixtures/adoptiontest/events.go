@@ -56,6 +56,7 @@ func VerifyGoTest(stdout, stderr []byte, runErr error, required ...RequiredTest)
 		emptyPkgs     = map[string]bool{}
 		passedPkgs    = map[string]bool{}
 		passedTests   = map[RequiredTest]int{}
+		pkgOutputs    = map[string]*strings.Builder{}
 		testOutputs   = map[RequiredTest]*strings.Builder{}
 		failedPkgs    []string
 		failedTests   []RequiredTest
@@ -121,8 +122,17 @@ func VerifyGoTest(stdout, stderr []byte, runErr error, required ...RequiredTest)
 			}
 			activeTests[RequiredTest{Package: ev.Package, Test: ev.Test}]++
 		case "output":
-			if ev.Test == "" && ev.Package != "" && strings.HasSuffix(ev.Output, "\t"+ev.Package+"\t[no test files]\n") {
-				emptyPkgs[ev.Package] = true
+			if ev.Test == "" && ev.Package != "" {
+				if strings.HasSuffix(ev.Output, "\t"+ev.Package+"\t[no test files]\n") {
+					emptyPkgs[ev.Package] = true
+				} else {
+					out := pkgOutputs[ev.Package]
+					if out == nil {
+						out = &strings.Builder{}
+						pkgOutputs[ev.Package] = out
+					}
+					out.WriteString(ev.Output)
+				}
 			} else if ev.Test != "" && ev.Package != "" {
 				key := RequiredTest{Package: ev.Package, Test: ev.Test}
 				out := testOutputs[key]
@@ -176,7 +186,7 @@ func VerifyGoTest(stdout, stderr []byte, runErr error, required ...RequiredTest)
 			if !emptyPkgs[ev.Package] {
 				skippedPkgs = append(skippedPkgs, ev.Package)
 			}
-		case "pause", "cont", "bench":
+		case "pause", "cont", "bench", "attr", "artifacts":
 		default:
 			parseErr = fmt.Errorf("unknown go test JSON action %q", ev.Action)
 		}
@@ -251,6 +261,16 @@ func VerifyGoTest(stdout, stderr []byte, runErr error, required ...RequiredTest)
 	if buildText := strings.TrimSpace(buildOutput.String()); buildText != "" {
 		b.WriteString("\nbuild output:\n")
 		b.WriteString(buildText)
+	}
+	for _, fp := range failedPkgs {
+		if out := pkgOutputs[fp]; out != nil {
+			if text := strings.TrimSpace(out.String()); text != "" {
+				b.WriteString("\nfailed package output (")
+				b.WriteString(fp)
+				b.WriteString("):\n")
+				b.WriteString(text)
+			}
+		}
 	}
 	for _, ft := range failedTests {
 		if out := testOutputs[ft]; out != nil {

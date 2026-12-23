@@ -382,21 +382,12 @@ func testPruneSkipsLockedRowsAndDeletesInBatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var plan strings.Builder
-	for rows.Next() {
-		var line string
-		if err := rows.Scan(&line); err != nil {
-			t.Fatal(err)
-		}
-		plan.WriteString(line)
-		plan.WriteByte('\n')
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(plan.String(), "identity_attempts_expiry") {
-		t.Fatalf("PruneAttempts query did not use identity_attempts_expiry index:\n%s", plan.String())
+	if plan := strings.Join(lines, "\n"); !strings.Contains(plan, "identity_attempts_expiry") {
+		t.Fatalf("PruneAttempts query did not use identity_attempts_expiry index:\n%s", plan)
 	}
 
 	canceled, cancel := context.WithCancel(ctx)
