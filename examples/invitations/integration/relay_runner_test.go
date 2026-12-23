@@ -246,6 +246,14 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 			{"read_job", "SELECT ON app.river_job"},
 			{"claim_job", "UPDATE (attempted_by) ON app.river_job"},
 			{"complete_job", "UPDATE (metadata) ON app.river_job"},
+			{"read_queue", "SELECT ON app.river_queue"},
+			{"create_queue", "INSERT ON app.river_queue"},
+			{"refresh_queue", "UPDATE (updated_at) ON app.river_queue"},
+			{"expire_leader", "DELETE ON app.river_leader"},
+			{"elect_leader", "INSERT (leader_id) ON app.river_leader"},
+			{"renew_leader", "UPDATE (expires_at) ON app.river_leader"},
+			{"read_leader", "SELECT ON app.river_leader"},
+			{"schedule_jobs", "EXECUTE ON FUNCTION app.river_job_state_in_bitmask(bit, app.river_job_state)"},
 		} {
 			if !t.Run(tc.name, func(t *testing.T) {
 				_, err := invAdmin.Exec(ctx, "REVOKE "+tc.grant+" FROM invitations_worker")

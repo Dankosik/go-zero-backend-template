@@ -284,7 +284,16 @@ func CheckWorkerAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	err := pool.QueryRow(ctx, `SELECT has_table_privilege('app.river_job', 'SELECT')
 		AND (SELECT bool_and(has_column_privilege('app.river_job', col, 'UPDATE'))
 			FROM unnest(ARRAY['state','attempt','attempted_at','attempted_by',
-				'errors','finalized_at','metadata','scheduled_at']) AS col)`).Scan(&allowed)
+				'errors','finalized_at','metadata','scheduled_at']) AS col)
+		AND has_table_privilege('app.river_queue', 'SELECT')
+		AND has_table_privilege('app.river_queue', 'INSERT')
+		AND has_column_privilege('app.river_queue', 'updated_at', 'UPDATE')
+		AND has_table_privilege('app.river_leader', 'SELECT')
+		AND (SELECT bool_and(has_column_privilege('app.river_leader', col, 'INSERT'))
+			FROM unnest(ARRAY['leader_id','elected_at','expires_at']) AS col)
+		AND has_column_privilege('app.river_leader', 'expires_at', 'UPDATE')
+		AND has_table_privilege('app.river_leader', 'DELETE')
+		AND has_function_privilege('app.river_job_state_in_bitmask(bit, app.river_job_state)', 'EXECUTE')`).Scan(&allowed)
 	if err != nil {
 		return err
 	}
