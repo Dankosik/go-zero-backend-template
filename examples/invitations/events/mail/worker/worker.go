@@ -35,6 +35,7 @@ func RunWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	defer transport.CloseIdleConnections()
 	prepareTimeout := cfg.Source.Timeout()
 	if mailworker.ValidateTimeouts(prepareTimeout, transport.Timeout()) != nil {
 		return jobs.ErrConfig

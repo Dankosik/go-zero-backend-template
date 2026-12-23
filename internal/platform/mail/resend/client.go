@@ -15,6 +15,7 @@ import (
 	"net/mail"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -73,6 +74,7 @@ type Client struct {
 	from        string
 	replyTo     string
 	timeout     time.Duration
+	transport   *http.Transport
 	http        *http.Client
 }
 
@@ -108,6 +110,7 @@ func New(cfg Config) (*Client, error) {
 	}
 	timeout := cfg.Timeout()
 	transport := &http.Transport{
+		Proxy: nil,
 		DialContext: (&net.Dialer{
 			Timeout:   time.Second,
 			KeepAlive: 30 * time.Second,
@@ -130,11 +133,12 @@ func New(cfg Config) (*Client, error) {
 		from:        cfg.From,
 		replyTo:     cfg.ReplyTo,
 		timeout:     timeout,
+		transport:   transport,
 		http: &http.Client{
 			Transport: transport,
 			Timeout:   timeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return errors.New("redirects disabled")
+				return http.ErrUseLastResponse
 			},
 		},
 	}, nil
@@ -160,6 +164,13 @@ func (c *Client) Timeout() time.Duration {
 		return 0
 	}
 	return c.timeout
+}
+
+func (c *Client) CloseIdleConnections() {
+	if c == nil || c.transport == nil {
+		return
+	}
+	c.transport.CloseIdleConnections()
 }
 
 type Tag struct {
@@ -188,7 +199,8 @@ type apiError struct {
 }
 
 func (c *Client) Prepare(req mailworker.ProviderRequest) (mailworker.Outbound, error) {
-	if c == nil || c.http == nil || req.IdempotencyKey == "" || len(req.IdempotencyKey) > 256 {
+	if c == nil || c.http == nil || req.IdempotencyKey == "" || len(req.IdempotencyKey) > 256 ||
+		strings.ContainsFunc(req.IdempotencyKey, unicode.IsControl) {
 		return mailworker.Outbound{}, &mailworker.SendError{Kind: mailworker.OutcomeRejectedPermanent}
 	}
 	replyTo := req.ReplyTo
@@ -227,17 +239,54 @@ func (c *Client) Prepare(req mailworker.ProviderRequest) (mailworker.Outbound, e
 	}, nil
 }
 
+type readSignal struct {
+	r    *bytes.Reader
+	read *atomic.Bool
+}
+
+func (s *readSignal) Read(p []byte) (int, error) {
+	s.read.Store(true)
+	return s.r.Read(p)
+}
+
 func (c *Client) sendBody(ctx context.Context, idemKey string, body []byte) (mailworker.SendResult, error) {
-	var wrote atomic.Bool
+	if len(body) == 0 {
+		return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeRejectedPermanent}
+	}
+	if ctx.Err() != nil {
+		return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeUnavailable}
+	}
+	var (
+		dispatched   atomic.Bool
+		tlsFailedErr atomic.Pointer[error]
+	)
 	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GetConn:      func(string) { wrote.Store(false) },
-		WroteHeaders: func() { wrote.Store(true) },
-		WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) {
+			dispatched.Store(true)
+		},
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+			if err != nil {
+				tlsFailedErr.CompareAndSwap(nil, &err)
+			}
+		},
+		WroteHeaderField: func(string, []string) {
+			dispatched.Store(true)
+		},
+		WroteHeaders: func() {
+			dispatched.Store(true)
+		},
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			dispatched.Store(true)
+		},
 	})
-	httpReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, c.baseURL+"/emails", bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, c.baseURL+"/emails", &readSignal{
+		r:    bytes.NewReader(body),
+		read: &dispatched,
+	})
 	if err != nil {
 		return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeRejectedPermanent}
 	}
+	httpReq.ContentLength = int64(len(body))
 	httpReq.GetBody = nil
 	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 	httpReq.Header.Set("Content-Type", "application/json")
@@ -247,7 +296,11 @@ func (c *Client) sendBody(ctx context.Context, idemKey string, body []byte) (mai
 
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
-		if !wrote.Load() || isDialError(err) {
+		var tlsErr error
+		if p := tlsFailedErr.Load(); p != nil {
+			tlsErr = *p
+		}
+		if !dispatched.Load() && isPreSendTransportError(err, tlsErr) {
 			return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeUnavailable}
 		}
 		return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeUnconfirmed}
@@ -261,7 +314,7 @@ func (c *Client) sendBody(ctx context.Context, idemKey string, body []byte) (mai
 
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated {
 		var ok sendResponse
-		if err := json.Unmarshal(raw, &ok); err != nil || strings.TrimSpace(ok.ID) == "" {
+		if err := json.Unmarshal(raw, &ok); err != nil || !validMessageID(ok.ID) {
 			return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeInvalidReply}
 		}
 		return mailworker.SendResult{
@@ -315,8 +368,11 @@ func (s EmailStatus) AcceptedTime() time.Time {
 
 func (c *Client) Retrieve(ctx context.Context, emailID string) (EmailStatus, error) {
 	if c == nil || c.http == nil || emailID == "" || emailID == "." || emailID == ".." ||
-		strings.ContainsAny(emailID, "/?#\r\n\x00") {
+		strings.ContainsAny(emailID, "/?# \t\r\n") || strings.ContainsFunc(emailID, unicode.IsControl) {
 		return EmailStatus{}, mailworker.ErrRejected
+	}
+	if ctx.Err() != nil {
+		return EmailStatus{}, mailworker.ErrUnavailable
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/emails/"+url.PathEscape(emailID), http.NoBody)
 	if err != nil {
@@ -340,11 +396,14 @@ func (c *Client) Retrieve(ctx context.Context, emailID string) (EmailStatus, err
 	if resp.StatusCode == http.StatusNotFound {
 		return EmailStatus{}, mailworker.ErrRejected
 	}
+	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
+		return EmailStatus{}, mailworker.ErrUnavailable
+	}
 	if resp.StatusCode != http.StatusOK {
 		return EmailStatus{}, classifyHTTPFailure(resp.StatusCode, raw)
 	}
 	var status EmailStatus
-	if err := json.Unmarshal(raw, &status); err != nil || status.ID == "" {
+	if err := json.Unmarshal(raw, &status); err != nil || !validMessageID(status.ID) {
 		return EmailStatus{}, mailworker.ErrInvalidReply
 	}
 	return status, nil
@@ -361,12 +420,30 @@ func (c *Client) VerifyDelivery(ctx context.Context, deliveryID, emailID string)
 	if status.ID != emailID {
 		return EmailStatus{}, mailworker.ErrInvalidReply
 	}
+	matched := false
 	for _, tag := range status.Tags {
-		if tag.Name == "delivery_id" && tag.Value == deliveryID {
-			return status, nil
+		if tag.Name != "delivery_id" {
+			continue
 		}
+		if tag.Value != deliveryID {
+			return EmailStatus{}, mailworker.ErrConflict
+		}
+		matched = true
+	}
+	if matched {
+		return status, nil
 	}
 	return EmailStatus{}, mailworker.ErrConflict
+}
+
+func isPreSendTransportError(err, tlsErr error) bool {
+	if isDialError(err) || isTLSError(err) {
+		return true
+	}
+	return tlsErr != nil &&
+		!errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded) &&
+		errors.Is(err, tlsErr)
 }
 
 func isDialError(err error) bool {
@@ -377,13 +454,50 @@ func isDialError(err error) bool {
 	return dnsErr
 }
 
+func isTLSError(err error) bool {
+	if errors.Is(err, http.ErrSchemeMismatch) {
+		return true
+	}
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.SystemRootsError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[tls.RecordHeaderError](err); ok {
+		return true
+	}
+	_, alertErr := errors.AsType[tls.AlertError](err)
+	return alertErr
+}
+
+func validMessageID(id string) bool {
+	return id != "" && strings.TrimSpace(id) == id && !strings.ContainsFunc(id, unicode.IsControl)
+}
+
 func validateBaseURL(raw string) (string, error) {
-	if strings.ContainsAny(raw, "|?# \t\r\n") || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
+	if strings.ContainsAny(raw, "|?# \t\r\n") || strings.ContainsFunc(raw, unicode.IsControl) {
 		return "", errors.New("invalid base url")
 	}
 	u, err := url.Parse(raw)
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" || u.User != nil ||
+		u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || strings.HasSuffix(u.Host, ":") {
 		return "", errors.New("invalid base url")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 || port[0] == '0' {
+			return "", errors.New("invalid base url")
+		}
 	}
 	u.Scheme = "https"
 	u.Host = strings.ToLower(u.Host)
