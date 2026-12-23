@@ -43,8 +43,7 @@ func MountPortal(ctx context.Context, cfg PortalConfig, trust *identity.Trust, e
 	if err != nil {
 		return nil, err
 	}
-	server, err := web.NewProtectedWithMiddleware(ctx, "invitations-portal", cfg.Server, cfg.TLS, auth,
-		func(ctx context.Context) bool { return trust.Ready(ctx) == nil }, cfg.Ready)
+	server, err := web.NewProtected(ctx, "invitations-portal", cfg.Server, cfg.TLS, auth, cfg.Ready)
 	if err != nil {
 		return nil, err
 	}

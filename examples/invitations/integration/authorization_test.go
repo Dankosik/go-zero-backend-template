@@ -282,7 +282,7 @@ func newServiceContext(maxBytes int64, trust *identity.Trust, profile identity.P
 		return nil, err
 	}
 	require := service.Auth
-	service.Auth = func(next http.HandlerFunc) http.HandlerFunc { return auth(require(next)) }
+	service.Auth = func(next http.HandlerFunc) http.HandlerFunc { return auth.Middleware(require(next)) }
 	return service, nil
 }
 

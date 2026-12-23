@@ -94,6 +94,7 @@ func writeProblem(w http.ResponseWriter, status int, code, title string) {
 	if rw := observedResponse(w); rw != nil && rw.status == 0 {
 		rw.code = code
 	}
+	w.Header().Del("Location")
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(status)
 	_ = json.MarshalWrite(w, struct { //nolint:errchkjson // HTTP response write failure is tracked by response.Write
@@ -111,22 +112,126 @@ func NoBody(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-func Bind[T any]() func(http.ResponseWriter, *http.Request, int64, *T) bool {
-	var body []reflect.StructField
-	metadata := false
-	for _, field := range reflect.VisibleFields(reflect.TypeFor[T]()) {
-		if !field.IsExported() || field.Anonymous {
+func hasMetadataTag(tag reflect.StructTag) bool {
+	return tag.Get("path") != "" || tag.Get("form") != "" || tag.Get("header") != ""
+}
+
+func hasMetadataFields(t reflect.Type) bool {
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct {
+		return false
+	}
+	for _, field := range reflect.VisibleFields(t) {
+		if field.IsExported() && !field.Anonymous && hasMetadataTag(field.Tag) {
+			return true
+		}
+	}
+	return false
+}
+
+func jsonTag(tag reflect.StructTag) (string, bool) {
+	raw := tag.Get("json")
+	if raw == "-" {
+		return "", true
+	}
+	name, _, _ := strings.Cut(raw, ",")
+	return name, false
+}
+
+func fieldAncestors(t reflect.Type, index []int) (jsonIgnored, underNamed, unsettablePtr bool) {
+	cur := t
+	for _, i := range index[:len(index)-1] {
+		sf := cur.Field(i)
+		name, ignored := jsonTag(sf.Tag)
+		if ignored {
+			jsonIgnored = true
+		}
+		if name != "" {
+			underNamed = true
+		}
+		if sf.Type.Kind() == reflect.Pointer {
+			if !sf.IsExported() {
+				unsettablePtr = true
+			}
+			cur = sf.Type.Elem()
+		} else {
+			cur = sf.Type
+		}
+	}
+	return jsonIgnored, underNamed, unsettablePtr
+}
+
+func setFieldByIndex(target reflect.Value, index []int, val reflect.Value) {
+	cur := target
+	for _, i := range index[:len(index)-1] {
+		cur = cur.Field(i)
+		if cur.Kind() == reflect.Pointer {
+			if cur.IsNil() {
+				cur.Set(reflect.New(cur.Type().Elem()))
+			}
+			cur = cur.Elem()
+		}
+	}
+	cur.Field(index[len(index)-1]).Set(val)
+}
+
+func inspectBindFields(t reflect.Type) (body []reflect.StructField, paths [][]int, metadata, invalid bool) {
+	for _, field := range reflect.VisibleFields(t) {
+		jsonIgnored, underNamed, unsettablePtr := fieldAncestors(t, field.Index)
+		if field.Anonymous {
+			name, ignored := jsonTag(field.Tag)
+			if field.IsExported() && !ignored && name != "" && !jsonIgnored && !underNamed {
+				if hasMetadataFields(field.Type) || unsettablePtr {
+					invalid = true
+					continue
+				}
+				body = append(body, reflect.StructField{Name: field.Name, Type: field.Type, Tag: field.Tag})
+				paths = append(paths, field.Index)
+			}
 			continue
 		}
-		tag := field.Tag
-		if tag.Get("path") != "" || tag.Get("form") != "" || tag.Get("header") != "" {
-			metadata = true
-		} else if tag.Get("json") != "-" {
-			body = append(body, field)
+		if !field.IsExported() {
+			continue
 		}
+		if hasMetadataTag(field.Tag) {
+			metadata = true
+			continue
+		}
+		_, ignored := jsonTag(field.Tag)
+		if ignored || jsonIgnored || underNamed {
+			continue
+		}
+		if unsettablePtr {
+			invalid = true
+			continue
+		}
+		body = append(body, reflect.StructField{Name: field.Name, Type: field.Type, Tag: field.Tag})
+		paths = append(paths, field.Index)
+	}
+	return body, paths, metadata, invalid
+}
+
+func Bind[T any]() func(http.ResponseWriter, *http.Request, int64, *T) bool {
+	failClosed := func(w http.ResponseWriter, _ *http.Request, _ int64, _ *T) bool {
+		Problem(w, http.StatusInternalServerError)
+		return false
+	}
+	t := reflect.TypeFor[T]()
+	if t.Kind() != reflect.Struct {
+		return failClosed
+	}
+	body, bodyPaths, metadata, invalid := inspectBindFields(t)
+	if invalid {
+		return failClosed
 	}
 	if len(body) == 0 {
 		return func(w http.ResponseWriter, r *http.Request, _ int64, dst *T) bool {
+			if dst == nil {
+				Problem(w, http.StatusInternalServerError)
+				return false
+			}
 			if !NoBody(w, r) {
 				return false
 			}
@@ -144,6 +249,10 @@ func Bind[T any]() func(http.ResponseWriter, *http.Request, int64, *T) bool {
 	}
 	bodyType := reflect.StructOf(body)
 	return func(w http.ResponseWriter, r *http.Request, limit int64, dst *T) bool {
+		if dst == nil {
+			Problem(w, http.StatusInternalServerError)
+			return false
+		}
 		var fresh T
 		query := &http.Request{Method: http.MethodGet, URL: r.URL, Body: http.NoBody}
 		if httpx.ParsePath(r, &fresh) != nil || httpx.ParseForm(query, &fresh) != nil || httpx.ParseHeaders(r, &fresh) != nil {
@@ -155,15 +264,16 @@ func Bind[T any]() func(http.ResponseWriter, *http.Request, int64, *T) bool {
 			return false
 		}
 		target := reflect.ValueOf(&fresh).Elem()
-		for i, field := range body {
-			target.FieldByIndex(field.Index).Set(payload.Elem().Field(i))
+		for i, index := range bodyPaths {
+			setFieldByIndex(target, index, payload.Elem().Field(i))
 		}
 		return publish(w, dst, &fresh)
 	}
 }
 
 func Decode[T any](w http.ResponseWriter, r *http.Request, limit int64, dst *T) bool {
-	if dst == nil || reflect.TypeFor[T]().Kind() != reflect.Struct {
+	t := reflect.TypeFor[T]()
+	if dst == nil || t.Kind() != reflect.Struct || hasMetadataFields(t) {
 		Problem(w, http.StatusInternalServerError)
 		return false
 	}

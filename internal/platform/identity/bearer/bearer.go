@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/zeromicro/go-zero/core/logx"
-	"github.com/zeromicro/go-zero/rest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
@@ -31,45 +30,48 @@ func Caller(ctx context.Context) (Access, bool) {
 	return caller, ok
 }
 
-func Bearer(trust *Trust, profile Profile, scope string) (rest.Middleware, error) {
+func Bearer(trust *Trust, profile Profile, scope string) (web.Auth, error) {
 	if trust == nil || trust.Issuer() == "" || !ValidScope(scope) {
-		return nil, fmt.Errorf("%w: bearer requires a trust source and one scope", ErrConfig)
+		return web.Auth{}, fmt.Errorf("%w: bearer requires a trust source and one scope", ErrConfig)
 	}
 	if err := profile.Validate(); err != nil {
-		return nil, err
+		return web.Auth{}, err
 	}
-	return func(next http.HandlerFunc) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			if web.IsHealthProbe(r) {
-				next(w, r)
-				return
+	return web.Auth{
+		Ready: func(ctx context.Context) bool { return trust.Ready(ctx) == nil },
+		Middleware: func(next http.HandlerFunc) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				if web.IsHealthProbe(r) {
+					next(w, r)
+					return
+				}
+				caller, raw, outcome, status := authenticateBearer(r, trust, profile, scope)
+				if status == 0 {
+					return
+				}
+				ctx := r.Context()
+				logx.WithContext(ctx).Infow("bearer authentication", logx.Field("outcome", outcome))
+				trace.SpanFromContext(ctx).AddEvent("bearer authentication", trace.WithAttributes(attribute.String("outcome", outcome)))
+				w.Header().Set("Cache-Control", "no-store")
+				switch status {
+				case http.StatusOK:
+					ctx = context.WithValue(ctx, callerKey{}, caller)
+					ctx = context.WithValue(ctx, subjectKey{}, subjectToken{raw: raw, access: caller})
+					next(w, r.WithContext(ctx))
+					return
+				case http.StatusUnauthorized:
+					w.Header().Set("WWW-Authenticate", "Bearer")
+				case http.StatusForbidden:
+					web.ObserveAccess(w, "user", "action_denied")
+				case http.StatusServiceUnavailable:
+					web.ObserveAccess(w, "unknown", "source_unavailable")
+					web.CloseUnread(w, r)
+					web.DependencyUnavailable(w)
+					return
+				}
+				web.Problem(w, status)
 			}
-			caller, raw, outcome, status := authenticateBearer(r, trust, profile, scope)
-			if status == 0 {
-				return
-			}
-			ctx := r.Context()
-			logx.WithContext(ctx).Infow("bearer authentication", logx.Field("outcome", outcome))
-			trace.SpanFromContext(ctx).AddEvent("bearer authentication", trace.WithAttributes(attribute.String("outcome", outcome)))
-			w.Header().Set("Cache-Control", "no-store")
-			switch status {
-			case http.StatusOK:
-				ctx = context.WithValue(ctx, callerKey{}, caller)
-				ctx = context.WithValue(ctx, subjectKey{}, subjectToken{raw: raw, access: caller})
-				next(w, r.WithContext(ctx))
-				return
-			case http.StatusUnauthorized:
-				w.Header().Set("WWW-Authenticate", "Bearer")
-			case http.StatusForbidden:
-				web.ObserveAccess(w, "user", "action_denied")
-			case http.StatusServiceUnavailable:
-				web.ObserveAccess(w, "unknown", "source_unavailable")
-				web.CloseUnread(w, r)
-				web.DependencyUnavailable(w)
-				return
-			}
-			web.Problem(w, status)
-		}
+		},
 	}, nil
 }
 

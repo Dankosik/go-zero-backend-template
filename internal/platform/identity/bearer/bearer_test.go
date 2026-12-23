@@ -77,15 +77,15 @@ func mountBearer(t *testing.T, trust *identity.Trust, audience string) *bearerAP
 		Profile: "local", ListenOn: "127.0.0.1:8080",
 		TimeoutMillis: 2000, MaxBytes: 256, MaxConcurrent: 1,
 	}
-	server, err := web.New(audience, cfg, func(ctx context.Context) bool { return trust.Ready(ctx) == nil })
-	if err != nil {
-		t.Fatal(err)
-	}
 	auth, err := identity.Bearer(trust, identity.Profile{ClientID: "web", Audience: audience}, "create")
 	if err != nil {
 		t.Fatal(err)
 	}
-	server.Routes.Use(auth)
+	server, err := web.New(audience, cfg, auth.Ready)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.Routes.Use(auth.Middleware)
 	api := &bearerAPI{audience: audience}
 	operation := func(w http.ResponseWriter, r *http.Request) {
 		api.calls.Add(1)
@@ -286,8 +286,8 @@ func TestBearerRequiresConfiguration(t *testing.T) {
 		{trust, profile, ""},
 		{trust, profile, "read create"},
 	} {
-		if middleware, err := identity.Bearer(tc.trust, tc.profile, tc.scope); middleware != nil || !errors.Is(err, identity.ErrConfig) {
-			t.Fatalf("incomplete bearer configuration = (%v, %v), want nil and ErrConfig", middleware, err)
+		if auth, err := identity.Bearer(tc.trust, tc.profile, tc.scope); auth.Middleware != nil || auth.Ready != nil || !errors.Is(err, identity.ErrConfig) {
+			t.Fatalf("incomplete bearer configuration = (%+v, %v), want zero auth and ErrConfig", auth, err)
 		}
 	}
 }

@@ -45,8 +45,7 @@ func Mount(ctx context.Context, cfg Config, trust *identity.Trust, exchanger *de
 	if err != nil {
 		return nil, err
 	}
-	server, err := web.NewProtectedWithMiddleware(ctx, "booking-portal", cfg.Server, cfg.TLS, auth,
-		func(ctx context.Context) bool { return trust.Ready(ctx) == nil }, cfg.Ready)
+	server, err := web.NewProtected(ctx, "booking-portal", cfg.Server, cfg.TLS, auth, cfg.Ready)
 	if err != nil {
 		return nil, err
 	}

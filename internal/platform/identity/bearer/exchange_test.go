@@ -119,7 +119,7 @@ func (p *exchangeProvider) signExchanged(t *testing.T, overrides map[string]any)
 
 func (*exchangeProvider) authenticatedContext(t *testing.T, trust *identity.Trust, raw string) context.Context {
 	t.Helper()
-	mw, err := identity.Bearer(trust, identity.Profile{ClientID: "frontend-web", Audience: "portal-api"}, "invitations.get")
+	auth, err := identity.Bearer(trust, identity.Profile{ClientID: "frontend-web", Audience: "portal-api"}, "invitations.get")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +127,7 @@ func (*exchangeProvider) authenticatedContext(t *testing.T, trust *identity.Trus
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/invitations", nil)
 	r.Header.Set("Authorization", "Bearer "+raw)
 	w := httptest.NewRecorder()
-	mw(func(w http.ResponseWriter, r *http.Request) {
+	auth.Middleware(func(w http.ResponseWriter, r *http.Request) {
 		gotCh <- r.Context()
 		w.WriteHeader(http.StatusOK)
 	})(w, r)

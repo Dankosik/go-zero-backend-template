@@ -165,8 +165,7 @@ func Mount(startup context.Context, c Config, trust *identity.Trust, invitations
 	if err := invitations.CheckStartup(startup); err != nil {
 		return nil, err
 	}
-	server, err := web.NewProtectedWithMiddleware(startup, "invitations", c.Server, c.TLS, auth,
-		func(ctx context.Context) bool { return trust.Ready(ctx) == nil }, invitations.Ready)
+	server, err := web.NewProtected(startup, "invitations", c.Server, c.TLS, auth, invitations.Ready)
 	if err != nil {
 		return nil, err
 	}

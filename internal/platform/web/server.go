@@ -103,47 +103,64 @@ type TLS struct {
 	KeyFile  string
 }
 
-type Verifier struct {
-	Ready        func(context.Context) bool
-	Authenticate func(*http.Request) (*http.Request, error)
+type Auth struct {
+	Ready      func(context.Context) bool
+	Middleware rest.Middleware
 }
 
-var ErrTrust = errors.New("trust_unavailable")
+var (
+	ErrTrust                 = errors.New("trust_unavailable")
+	ErrInvalidDegradedReason = errors.New("invalid_degraded_reason")
+)
+
+type DegradedReason struct {
+	code string
+}
+
+func ParseDegradedReason(code string) (DegradedReason, error) {
+	if !local.ValidDegradedReason(code) {
+		return DegradedReason{}, ErrInvalidDegradedReason
+	}
+	return DegradedReason{code: code}, nil
+}
+
+func MustDegradedReason(code string) DegradedReason {
+	reason, err := ParseDegradedReason(code)
+	if err != nil {
+		panic(err)
+	}
+	return reason
+}
+
+func (r DegradedReason) String() string {
+	return r.code
+}
 
 func New(name string, c local.Config, ready func(context.Context) bool) (*Server, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	return newServer(rest.RestConf{ServiceConf: c.Service(name)}, c.Server(), nil, nil, ready)
+	return newServer(rest.RestConf{ServiceConf: c.Service(name)}, c.Server(), nil, false, nil, ready)
 }
 
 func NewNoStore(name string, c local.Config, ready func(context.Context) bool) (*Server, error) {
-	s, err := New(name, c, ready)
-	if err != nil {
+	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	s.noStore = true
-	return s, nil
+	return newServer(rest.RestConf{ServiceConf: c.Service(name)}, c.Server(), nil, true, nil, ready)
 }
 
-func NewProtected(ctx context.Context, name string, c local.Server, files TLS, verifier Verifier, ready func(context.Context) bool) (*Server, error) {
-	if verifier.Authenticate == nil {
-		return nil, ErrTrust
-	}
-	return NewProtectedWithMiddleware(ctx, name, c, files, verifier.protect, verifier.Ready, ready)
-}
-
-func NewProtectedWithMiddleware(ctx context.Context, name string, c local.Server, files TLS, authenticate rest.Middleware, trustReady, ready func(context.Context) bool) (*Server, error) {
+func NewProtected(ctx context.Context, name string, c local.Server, files TLS, auth Auth, ready func(context.Context) bool) (*Server, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err := ValidateHTTPS(c); err != nil {
 		return nil, err
 	}
-	if trustReady == nil || authenticate == nil {
+	if auth.Ready == nil || auth.Middleware == nil {
 		return nil, ErrTrust
 	}
-	usable := trustReady(ctx)
+	usable := auth.Ready(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -168,14 +185,14 @@ func NewProtectedWithMiddleware(ctx context.Context, name string, c local.Server
 		return nil, err
 	}
 	conf := rest.RestConf{ServiceConf: c.Service(name), CertFile: files.CertFile, KeyFile: files.KeyFile}
-	return newServer(conf, c, &cert, authenticate, func(ctx context.Context) bool {
-		return trustReady(ctx) && (ready == nil || ready(ctx))
+	return newServer(conf, c, &cert, true, auth.Middleware, func(ctx context.Context) bool {
+		return auth.Ready(ctx) && (ready == nil || ready(ctx))
 	})
 }
 
-func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, authenticate rest.Middleware, ready func(context.Context) bool) (*Server, error) {
+func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, noStore bool, authenticate rest.Middleware, ready func(context.Context) bool) (*Server, error) {
 	address := netip.MustParseAddrPort(c.ListenOn)
-	s := &Server{config: c, identity: identity, noStore: authenticate != nil}
+	s := &Server{config: c, identity: identity, noStore: noStore}
 	admission := s.admit(authenticate)
 	onMiss := s.observe
 	if authenticate != nil {
@@ -241,23 +258,6 @@ func draining() bool {
 	}
 }
 
-func (v Verifier) protect(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		authenticated, err := v.Authenticate(r)
-		switch {
-		case errors.Is(err, ErrTrust):
-			failure(http.StatusServiceUnavailable)(w, r)
-		case err != nil:
-			failure(http.StatusInternalServerError)(w, r)
-		case authenticated == nil:
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			failure(http.StatusUnauthorized)(w, r)
-		default:
-			next(w, authenticated)
-		}
-	}
-}
-
 func (s *Server) admit(authenticate rest.Middleware) rest.Middleware {
 	limit := syncx.NewLimit(s.config.MaxConcurrent)
 	timeout := time.Duration(s.config.TimeoutMillis) * time.Millisecond
@@ -300,6 +300,7 @@ type response struct {
 	http.ResponseWriter
 	status        int
 	code          string
+	traceparent   string
 	accessKind    string
 	accessReason  string
 	opRef         string
@@ -356,10 +357,10 @@ func ObserveOperation(w http.ResponseWriter, ref, outcome string) {
 	}
 }
 
-func ObserveDegraded(w http.ResponseWriter, reason string) {
+func ObserveDegraded(w http.ResponseWriter, reason DegradedReason) {
 	if rw := observedResponse(w); rw != nil && rw.status == 0 {
-		if local.ValidDegradedReason(reason) {
-			rw.degraded = reason
+		if local.ValidDegradedReason(reason.code) {
+			rw.degraded = reason.code
 		} else {
 			rw.degraded = ""
 		}
@@ -367,6 +368,9 @@ func ObserveDegraded(w http.ResponseWriter, reason string) {
 }
 
 func (w *response) prepareFinal() {
+	if w.traceparent != "" && w.Header().Get("Traceparent") == "" {
+		w.Header().Set("Traceparent", w.traceparent)
+	}
 	if w.noStore {
 		w.Header().Set("Cache-Control", "no-store")
 	}
@@ -384,8 +388,11 @@ func (w *response) WriteHeader(status int) {
 		w.informational = true
 		return
 	}
-	if w.noStore && status >= 400 && status != http.StatusMethodNotAllowed {
+	if status >= 400 && status != http.StatusMethodNotAllowed {
 		w.Header().Del("Allow")
+	}
+	if status >= 400 && status != http.StatusUnauthorized {
+		w.Header().Del("WWW-Authenticate")
 	}
 	w.prepareFinal()
 	w.ResponseWriter.WriteHeader(status)
@@ -412,7 +419,12 @@ func (s *Server) observe(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		w.Header().Del("Tracestate")
-		rw := &response{ResponseWriter: w, noStore: s.noStore, unreadBody: r.ProtoMajor == 1 && r.ContentLength != 0}
+		rw := &response{
+			ResponseWriter: w,
+			traceparent:    correlation.Traceparent(r.Context()),
+			noStore:        s.noStore,
+			unreadBody:     r.ProtoMajor == 1 && r.ContentLength != 0,
+		}
 		defer func(ctx context.Context) {
 			panicked := recover() != nil
 			if finishObservation(ctx, w, rw, start, panicked) {
