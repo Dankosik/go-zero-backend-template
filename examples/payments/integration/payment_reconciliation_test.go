@@ -366,10 +366,9 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			t.Fatalf("unexpected accepted response: %+v loc=%q", accepted1, loc)
 		}
 
-		committed := make(chan struct{})
+		committed := make(chan string)
 		sim.QueueCharge(accepted1.PaymentID, paymenttest.ChargeAction{
-			Committed:       committed,
-			DropAfterCommit: true,
+			HoldCommittedAttempt: committed,
 		})
 
 		worker1 := exec.Command(workerBin, "-f", workerCfgPath)
@@ -383,12 +382,19 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			}
 		})
 
+		var wireAttempt string
 		select {
-		case <-committed:
+		case wireAttempt = <-committed:
 		case <-time.After(15 * time.Second):
 			t.Fatalf("provider did not commit charge; worker1 logs:\n%s", worker1Buf.String())
 		}
 
+		var activeAttempt string
+		check(t, payAdmin.QueryRow(ctx, `SELECT active_attempt_id::text FROM app.payments
+			WHERE payment_id=$1 AND status='dispatching'`, accepted1.PaymentID).Scan(&activeAttempt))
+		if wireAttempt == "" || wireAttempt != activeAttempt {
+			t.Fatalf("X-Attempt-Id %q differs from active_attempt_id %q", wireAttempt, activeAttempt)
+		}
 		check(t, worker1.Process.Kill())
 		_ = worker1.Wait()
 		check(t, api1.Process.Kill())
@@ -406,13 +412,13 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			FROM app.payments WHERE payment_id=$1`, accepted1.PaymentID).
 			Scan(&crashedStatus, &crashedChargeID, &crashedScope, &crashedAttemptID, &crashedDispatches, &crashedInquiries))
 		wantScope := workerClient.Capabilities().DedupeScope
-		if (crashedStatus != "dispatching" && crashedStatus != "uncertain") || crashedChargeID != nil ||
+		if crashedStatus != "dispatching" || crashedChargeID != nil ||
 			crashedScope == nil || *crashedScope != wantScope || crashedDispatches != 1 || crashedInquiries != 0 {
 			t.Fatalf("expected unresolved state after crash: status=%q charge_id=%v scope=%v dispatch=%d inquiry=%d",
 				crashedStatus, crashedChargeID, crashedScope, crashedDispatches, crashedInquiries)
 		}
-		if crashedStatus == "dispatching" && (crashedAttemptID == nil || *crashedAttemptID == "") {
-			t.Fatal("expected non-empty active_attempt_id while status=dispatching after crash")
+		if crashedAttemptID == nil || *crashedAttemptID != wireAttempt {
+			t.Fatal("crash lost the active provider attempt")
 		}
 		var provAuditKey string
 		check(t, provAdmin.QueryRow(ctx, `SELECT idempotency_key FROM app.provider_audit_log
@@ -687,6 +693,159 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			`SELECT status='succeeded' FROM app.payments WHERE payment_id=$1`, winnerID)
 		assertCounts(t, resRaceKeys, 1, 0, 1)
 		assertFacts(t, resRaceKeys, 1, 0)
+	})
+
+	resumePayment := func(t *testing.T, paymentID string) {
+		t.Helper()
+		tag, err := payAdmin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now()
+			WHERE args @> jsonb_build_object('payment_id', $1::text) AND state IN ('available', 'retryable', 'scheduled')`, paymentID)
+		check(t, err)
+		if tag.RowsAffected() != 1 {
+			t.Fatalf("expected one open payment job, got %d", tag.RowsAffected())
+		}
+	}
+
+	t.Run("ambiguousDeclineAfterDebit", func(t *testing.T) {
+		resID := uuid.NewString()
+		acc, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
+			ReservationID: resID, OrderID: uuid.NewString(), AmountMinor: 4200, Currency: "USD", PaymentToken: "tok_synth_ok",
+		})
+		check(t, err)
+		sim.QueueCharge(acc.PaymentID, paymenttest.ChargeAction{
+			ChargeID: "chg-1",
+			RawReply: `{"id":"chg-1","merchant_ref":"` + acc.PaymentID + `","amount_minor":4200,"currency":"USD",
+				"status":"succeeded","status":"declined","decline_code":"declined"}`,
+		})
+		runWorkerUntil(t, ctx, payAdmin, workerPool, workerClient, 50*time.Millisecond,
+			`SELECT status='uncertain' AND last_error_code='payment_invalid_reply' AND provider_charge_id IS NULL
+				FROM app.payments WHERE payment_id=$1`, acc.PaymentID)
+		assertCounts(t, resID, 1, 0, 1)
+		assertFacts(t, resID, 0, 0)
+		resumePayment(t, acc.PaymentID)
+		runWorkerUntil(t, ctx, payAdmin, workerPool, workerClient, 50*time.Millisecond,
+			`SELECT status='succeeded' AND evidence_source='provider_inquiry' FROM app.payments WHERE payment_id=$1`, acc.PaymentID)
+		assertCounts(t, resID, 1, 1, 1)
+		assertFacts(t, resID, 1, 0)
+	})
+
+	t.Run("invalidEvidenceUntilVerifiedInquiry", func(t *testing.T) {
+		resID := uuid.NewString()
+		acc, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
+			ReservationID: resID, OrderID: uuid.NewString(), AmountMinor: 4200, Currency: "USD", PaymentToken: "tok_synth_async",
+		})
+		check(t, err)
+		const badID = `"id":"chg/1","status":"processing"`
+		charge := func(fields string) string {
+			return `{` + fields + `,"merchant_ref":"` + acc.PaymentID + `","amount_minor":4200,"currency":"USD"}`
+		}
+		sim.QueueCharge(acc.PaymentID, paymenttest.ChargeAction{RawReply: charge(badID)})
+		sim.QueueInquiry(acc.PaymentID,
+			paymenttest.InquiryAction{RawReply: `{"charges":[` + charge(badID) + `]}`},
+			paymenttest.InquiryAction{RawReply: `{"charges":[` + charge(`"id":"chg-1","status":"succeeded","status":"declined","decline_code":"declined"`) + `]}`},
+		)
+		for inquiries := range 3 {
+			runWorkerUntil(t, ctx, payAdmin, workerPool, workerClient, 50*time.Millisecond,
+				`SELECT status='uncertain' AND dispatch_count=1 AND inquiry_count=$2 AND provider_charge_id IS NULL
+					AND not_found_since IS NULL AND last_error_code='payment_invalid_reply'
+					FROM app.payments WHERE payment_id=$1`, acc.PaymentID, inquiries)
+			assertCounts(t, resID, 1, inquiries, 0)
+			assertFacts(t, resID, 0, 0)
+			resumePayment(t, acc.PaymentID)
+		}
+		charges, err := sim.ChargesForReference(ctx, acc.PaymentID)
+		check(t, err)
+		if len(charges) != 1 {
+			t.Fatalf("got %d charges, want one", len(charges))
+		}
+		runWorkerUntil(t, ctx, payAdmin, workerPool, workerClient, 50*time.Millisecond,
+			`SELECT status='processing' AND provider_charge_id=$2 AND inquiry_count=3 FROM app.payments WHERE payment_id=$1`,
+			acc.PaymentID, charges[0].ID)
+		assertFacts(t, resID, 0, 0)
+		check(t, sim.SettleCharge(ctx, charges[0].ID, "succeeded", ""))
+		resumePayment(t, acc.PaymentID)
+		runWorkerUntil(t, ctx, payAdmin, workerPool, workerClient, 50*time.Millisecond,
+			`SELECT status='succeeded' AND provider_charge_id=$2 AND dispatch_count=1 AND inquiry_count=4 FROM app.payments WHERE payment_id=$1`,
+			acc.PaymentID, charges[0].ID)
+		assertCounts(t, resID, 1, 4, 1)
+		assertFacts(t, resID, 1, 0)
+	})
+
+	t.Run("legacyChargeRequiresExactVerifiedReference", func(t *testing.T) {
+		resID := uuid.NewString()
+		acc, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
+			ReservationID: resID, OrderID: uuid.NewString(), AmountMinor: 4200, Currency: "USD", PaymentToken: "tok_synth_ok",
+		})
+		check(t, err)
+		const legacyID = `chg\legacy`
+		sim.QueueCharge(acc.PaymentID, paymenttest.ChargeAction{ChargeID: legacyID})
+		runWorkerUntil(t, ctx, payAdmin, workerPool, workerClient, 50*time.Millisecond,
+			`SELECT status='uncertain' AND dispatch_count=1 AND provider_charge_id IS NULL FROM app.payments WHERE payment_id=$1`, acc.PaymentID)
+		assertCounts(t, resID, 1, 0, 1)
+		assertFacts(t, resID, 0, 0)
+
+		handler := payrecover.Handler{
+			Provider: workerClient, Verify: opClient.VerifyCharge, OnSettledTx: payworker.RecordFactTx,
+			DispatchSettleWait: time.Millisecond,
+		}
+		baseline, err := payrecover.Inspect(ctx, workerPool, acc.PaymentID, handler)
+		check(t, err)
+		if baseline.JobAttempt != 1 || baseline.JobState == "running" {
+			t.Fatalf("unexpected first attempt state %q, attempt %d", baseline.JobState, baseline.JobAttempt)
+		}
+		approval := payrecover.Approval{
+			ID: uuid.NewString(), PaymentID: acc.PaymentID, Action: payrecover.ActionConfirmSucceeded,
+			Actor: "ops-pay", Reason: "reconcile stored charge against provider ledger",
+			ExpectedStatus: "uncertain", ExpectedDispatchCount: 1, ExpectedJobState: baseline.JobState, ExpectedJobAttempt: 1,
+			ProviderName: "simpay", ProviderChargeID: legacyID, RequireProviderCheck: true,
+		}
+		if _, err := payrecover.Run(ctx, workerPool, approval, handler); !errors.Is(err, payrecover.ErrIneligible) {
+			t.Fatalf("cannot introduce an unusable ID in recovery, got %v", err)
+		}
+		assertFacts(t, resID, 0, 0)
+
+		_, err = payAdmin.Exec(ctx, `UPDATE app.payments SET status='processing', provider_name='simpay',
+			provider_charge_id=$2, payment_token=NULL, uncertain_since=NULL, last_error_code=NULL WHERE payment_id=$1`, acc.PaymentID, legacyID)
+		check(t, err)
+		resumePayment(t, acc.PaymentID)
+		runWorkerUntil(t, ctx, payAdmin, workerPool, workerClient, 50*time.Millisecond,
+			`SELECT p.status='needs_reconciliation' AND p.provider_charge_id=$2 AND j.state='cancelled'
+				FROM app.payments p JOIN app.river_job j ON j.id=p.river_job_id WHERE p.payment_id=$1`, acc.PaymentID, legacyID)
+		approval.ExpectedStatus, approval.ExpectedInquiryCount = "needs_reconciliation", 1
+		approval.ExpectedJobState, approval.ExpectedJobAttempt = "cancelled", 2
+		noRef := sim.OperatorConfig()
+		noRef.DisableLookupByRef = true
+		disabled, err := httpprovider.New(noRef)
+		check(t, err)
+		t.Cleanup(disabled.CloseIdleConnections)
+		blocked := handler
+		blocked.Verify = disabled.VerifyCharge
+		if _, err := payrecover.Run(ctx, workerPool, approval, blocked); err == nil {
+			t.Fatal("confirmed a legacy ID while reference lookup was disabled")
+		}
+		assertCounts(t, resID, 1, 1, 1)
+		sim.QueueInquiry(acc.PaymentID,
+			paymenttest.InquiryAction{MismatchAmount: true},
+			paymenttest.InquiryAction{RawReply: `{"charges":[{"id":"other","merchant_ref":"` + acc.PaymentID + `","amount_minor":4200,"currency":"USD","status":"succeeded"}]}`},
+		)
+		for range 2 {
+			if _, err := payrecover.Run(ctx, workerPool, approval, handler); !errors.Is(err, payrecover.ErrIneligible) {
+				t.Fatalf("accepted conflicting evidence: %v", err)
+			}
+			assertFacts(t, resID, 0, 0)
+		}
+		rep, err := payrecover.Run(ctx, workerPool, approval, handler)
+		check(t, err)
+		if rep.Status != "succeeded" || rep.ProviderChargeID != legacyID || rep.EvidenceSource != payworker.EvidenceOperatorVerified ||
+			len(rep.Decisions) != 1 || rep.Decisions[0].VerificationMode != payrecover.VerificationProviderRetrieved {
+			t.Fatalf("unexpected recovery report: %+v", rep)
+		}
+		replayed, err := payrecover.Run(ctx, workerPool, approval, handler)
+		check(t, err)
+		if !replayed.AlreadyApplied {
+			t.Fatal("expected an audited decision replay")
+		}
+		assertCounts(t, resID, 1, 4, 1)
+		assertFacts(t, resID, 1, 0)
 	})
 
 	t.Run("temporaryUnknownProcessingLaggedLookupAndOperatorRecovery", func(t *testing.T) {
@@ -1470,7 +1629,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			ReservationID: resBadJSON, OrderID: uuid.NewString(), AmountMinor: 2250, Currency: "USD", PaymentToken: "tok_synth_ok",
 		})
 		check(t, err)
-		sim.QueueCharge(accBadJSON.PaymentID, paymenttest.ChargeAction{InvalidJSON200: true})
+		sim.QueueCharge(accBadJSON.PaymentID, paymenttest.ChargeAction{RawReply: `{"id":""}`})
 		runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
 			`SELECT status='uncertain' AND last_error_code='payment_invalid_reply' FROM app.payments WHERE payment_id=$1`, accBadJSON.PaymentID)
 		_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args @> jsonb_build_object('payment_id', $1::text)`, accBadJSON.PaymentID)

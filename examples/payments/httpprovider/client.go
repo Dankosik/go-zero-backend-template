@@ -8,6 +8,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"log/slog"
@@ -388,10 +390,15 @@ func (c *Client) sendCharge(ctx context.Context, idemKey, attemptID string, body
 
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusAccepted {
 		var wc wireCharge
-		if err := json.Unmarshal(raw, &wc); err != nil {
+		if err := jsonv2.Unmarshal(raw, &wc); err != nil {
 			return provider.ChargeResult{}, invalidReply()
 		}
-		return c.parseCharge(wc, strings.EqualFold(resp.Header.Get("Idempotent-Replayed"), "true"))
+		charge, err := c.parseCharge(wc, "")
+		if err != nil {
+			return provider.ChargeResult{}, err
+		}
+		charge.Replayed = strings.EqualFold(resp.Header.Get("Idempotent-Replayed"), "true")
+		return charge, nil
 	}
 	return provider.ChargeResult{}, classifyPostFailure(resp.StatusCode, raw)
 }
@@ -406,13 +413,16 @@ func (c *Client) Inquire(ctx context.Context, paymentID, providerChargeID string
 	if providerChargeID != "" {
 		return c.inquireByID(ctx, paymentID, providerChargeID)
 	}
-	return c.inquireByMerchantRef(ctx, paymentID)
+	return c.inquireByMerchantRef(ctx, paymentID, "")
+}
+
+func validChargeID(id string) bool {
+	return strict.CleanBounded(id, provider.MaxProviderChargeIDBytes) &&
+		id != "." && id != ".." && !strings.ContainsAny(id, `/\?#`)
 }
 
 func (c *Client) inquireByID(ctx context.Context, paymentID, providerChargeID string) (provider.InquiryResult, error) {
-	if !strict.CleanBounded(providerChargeID, provider.MaxProviderChargeIDBytes) ||
-		providerChargeID == "." || providerChargeID == ".." ||
-		strings.ContainsAny(providerChargeID, `/\?#`) {
+	if !validChargeID(providerChargeID) {
 		return provider.InquiryResult{}, &provider.Error{
 			Kind: provider.OutcomeConflict,
 			Code: payenqueue.ErrConflict,
@@ -423,10 +433,10 @@ func (c *Client) inquireByID(ctx context.Context, paymentID, providerChargeID st
 		return provider.InquiryResult{Found: false}, err
 	}
 	var wc wireCharge
-	if err := json.Unmarshal(raw, &wc); err != nil {
+	if err := jsonv2.Unmarshal(raw, &wc); err != nil {
 		return provider.InquiryResult{}, invalidReply()
 	}
-	res, err := c.parseCharge(wc, false)
+	res, err := c.parseCharge(wc, "")
 	if err != nil {
 		return provider.InquiryResult{}, err
 	}
@@ -439,7 +449,7 @@ func (c *Client) inquireByID(ctx context.Context, paymentID, providerChargeID st
 	return provider.InquiryResult{Found: true, Charge: res}, nil
 }
 
-func (c *Client) inquireByMerchantRef(ctx context.Context, paymentID string) (provider.InquiryResult, error) {
+func (c *Client) inquireByMerchantRef(ctx context.Context, paymentID, legacyID string) (provider.InquiryResult, error) {
 	if !c.lookupByRef {
 		return provider.InquiryResult{}, &provider.Error{
 			Kind: provider.OutcomeInquiryUnavailable,
@@ -451,7 +461,7 @@ func (c *Client) inquireByMerchantRef(ctx context.Context, paymentID string) (pr
 		return provider.InquiryResult{Found: false}, err
 	}
 	var list listChargesResponse
-	if err := json.Unmarshal(raw, &list); err != nil || list.Charges == nil {
+	if err := jsonv2.Unmarshal(raw, &list); err != nil || list.Charges == nil {
 		return provider.InquiryResult{}, invalidReply()
 	}
 	if len(list.Charges) == 0 {
@@ -463,7 +473,7 @@ func (c *Client) inquireByMerchantRef(ctx context.Context, paymentID string) (pr
 			Code: payenqueue.ErrConflict,
 		}
 	}
-	res, err := c.parseCharge(list.Charges[0], false)
+	res, err := c.parseCharge(list.Charges[0], legacyID)
 	if err != nil {
 		return provider.InquiryResult{}, err
 	}
@@ -509,6 +519,10 @@ func (c *Client) inquireRaw(ctx context.Context, endpoint string) ([]byte, bool,
 	}
 	switch resp.StatusCode {
 	case http.StatusNotFound:
+		var failure apiError
+		if len(raw) != 0 && (jsonv2.Unmarshal(raw, &failure) != nil || failure.Code != "not_found") {
+			return nil, false, invalidReply()
+		}
 		return nil, false, nil
 	case http.StatusConflict:
 		return nil, false, &provider.Error{
@@ -523,10 +537,17 @@ func (c *Client) inquireRaw(ctx context.Context, endpoint string) ([]byte, bool,
 }
 
 func (c *Client) VerifyCharge(ctx context.Context, paymentID, providerChargeID string) (provider.VerifiedCharge, error) {
-	if c == nil || paymentID == "" || providerChargeID == "" {
+	if c == nil || c.http == nil || paymentID == "" || !strict.CleanBounded(providerChargeID, provider.MaxProviderChargeIDBytes) {
 		return provider.VerifiedCharge{}, payenqueue.ErrRejected
 	}
-	res, err := c.Inquire(ctx, paymentID, providerChargeID)
+	var res provider.InquiryResult
+	var err error
+	byReference := !validChargeID(providerChargeID)
+	if byReference {
+		res, err = c.inquireByMerchantRef(ctx, paymentID, providerChargeID)
+	} else {
+		res, err = c.inquireByID(ctx, paymentID, providerChargeID)
+	}
 	if err != nil {
 		return provider.VerifiedCharge{}, err
 	}
@@ -534,6 +555,7 @@ func (c *Client) VerifyCharge(ctx context.Context, paymentID, providerChargeID s
 		return provider.VerifiedCharge{}, payenqueue.ErrRejected
 	}
 	return provider.VerifiedCharge{
+		ByReference:      byReference,
 		ProviderName:     c.providerName,
 		ProviderChargeID: res.Charge.ProviderChargeID,
 		DedupeScope:      c.dedupeScope,
@@ -550,8 +572,11 @@ func invalidReply() *provider.Error {
 	return &provider.Error{Kind: provider.OutcomeInvalidReply, Code: payenqueue.ErrInvalidReply}
 }
 
-func (c *Client) parseCharge(wc wireCharge, replayed bool) (provider.ChargeResult, error) {
-	if !strict.CleanBounded(wc.ID, provider.MaxProviderChargeIDBytes) ||
+func (c *Client) parseCharge(wc wireCharge, legacyID string) (provider.ChargeResult, error) {
+	if legacyID != "" && wc.ID != legacyID {
+		return provider.ChargeResult{}, &provider.Error{Kind: provider.OutcomeConflict, Code: payenqueue.ErrConflict}
+	}
+	if (legacyID == "" && !validChargeID(wc.ID)) ||
 		!strict.CleanBounded(wc.MerchantRef, provider.MaxProviderChargeIDBytes) ||
 		wc.AmountMinor <= 0 || len(wc.Currency) != 3 {
 		return provider.ChargeResult{}, invalidReply()
@@ -595,16 +620,22 @@ func (c *Client) parseCharge(wc wireCharge, replayed bool) (provider.ChargeResul
 		Currency:         wc.Currency,
 		Status:           status,
 		DeclineCode:      wc.DeclineCode,
-		Replayed:         replayed,
 		SettledAt:        settledAt,
 	}, nil
 }
 
 func classifyPostFailure(status int, raw []byte) error {
 	var parsed apiError
-	_ = json.Unmarshal(raw, &parsed)
+	if status >= 400 && status < 500 && jsontext.Value(raw).Kind() == jsontext.KindBeginObject {
+		if err := jsonv2.Unmarshal(raw, &parsed); err != nil {
+			return invalidReply()
+		}
+	}
 	switch status {
 	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		if strings.TrimSpace(parsed.Code) == "" || !strict.CleanText(parsed.Code) {
+			return invalidReply()
+		}
 		return &provider.Error{Kind: provider.OutcomeRejectedPermanent, Code: payenqueue.ErrRejected}
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return &provider.Error{Kind: provider.OutcomeRetryableConfig, Code: payenqueue.ErrAuthOrConfig}
