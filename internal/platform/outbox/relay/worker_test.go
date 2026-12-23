@@ -72,19 +72,20 @@ func TestRelayRefusesUnconfirmedOrUnauthorizedPublication(t *testing.T) {
 		revoke bool
 		ack    *jetstream.PubAck
 		err    error
+		want   error
 		reason string
 	}{
-		{name: "revoked", revoke: true},
-		{name: "missing"},
-		{name: "wrong stream", ack: &jetstream.PubAck{Stream: "NEXT", Sequence: 1}},
-		{name: "zero sequence", ack: &jetstream.PubAck{Stream: "METERS", Duplicate: true}},
-		{name: "uncertain", ack: &jetstream.PubAck{Stream: "METERS", Sequence: 1}, err: errors.New("private marker")},
-		{name: "rejected", err: broker.ErrRejected, reason: "publication_rejected"},
-		{name: "wrapped rejection", err: fmt.Errorf("private marker: %w", broker.ErrRejected), reason: "publication_rejected"},
-		{name: "unavailable", err: broker.ErrUnavailable, reason: "publication_unavailable"},
-		{name: "cancelled in publisher", err: context.Canceled},
-		{name: "deadline", err: context.DeadlineExceeded},
-		{name: "multiple errors", err: errors.Join(broker.ErrRejected, errors.New("private marker"))},
+		{name: "revoked", revoke: true, want: relay.ErrNotAuthorized, reason: "publication_not_authorized"},
+		{name: "missing", want: relay.ErrUnconfirmed, reason: "publication_unconfirmed"},
+		{name: "wrong stream", ack: &jetstream.PubAck{Stream: "NEXT", Sequence: 1}, want: relay.ErrUnconfirmed, reason: "publication_unconfirmed"},
+		{name: "zero sequence", ack: &jetstream.PubAck{Stream: "METERS", Duplicate: true}, want: relay.ErrUnconfirmed, reason: "publication_unconfirmed"},
+		{name: "uncertain", ack: &jetstream.PubAck{Stream: "METERS", Sequence: 1}, err: errors.New("private marker"), want: relay.ErrUnconfirmed, reason: "publication_unconfirmed"},
+		{name: "rejected", err: broker.ErrRejected, want: relay.ErrRejected, reason: "publication_rejected"},
+		{name: "wrapped rejection", err: fmt.Errorf("private marker: %w", broker.ErrRejected), want: relay.ErrRejected, reason: "publication_rejected"},
+		{name: "unavailable", err: broker.ErrUnavailable, want: relay.ErrUnavailable, reason: "publication_unavailable"},
+		{name: "cancelled in publisher", err: context.Canceled, want: relay.ErrUnconfirmed, reason: "publication_unconfirmed"},
+		{name: "deadline", err: context.DeadlineExceeded, want: relay.ErrUnconfirmed, reason: "publication_unconfirmed"},
+		{name: "multiple errors", err: errors.Join(broker.ErrRejected, errors.New("private marker")), want: relay.ErrUnconfirmed, reason: "publication_unconfirmed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			job := &river.Job[outbox.PublishEventV1]{JobRow: &rivertype.JobRow{ID: 2, Queue: outbox.Queue}, Args: pub}
@@ -105,16 +106,37 @@ func TestRelayRefusesUnconfirmedOrUnauthorizedPublication(t *testing.T) {
 					return tc.ack, tc.err
 				},
 			}
-			want, count := "publication_unconfirmed", 1
+			count := 1
 			if tc.revoke {
-				want, count = "publication_not_authorized", 0
-			} else if tc.reason != "" {
-				want = tc.reason
+				count = 0
 			}
-			if err := w.Work(t.Context(), job); err == nil || err.Error() != want || sends != count {
-				t.Fatalf("got %v after %d sends", err, sends)
+			if err := w.Work(t.Context(), job); !errors.Is(err, tc.want) || err.Error() != tc.reason || sends != count {
+				t.Fatalf("got %v after %d sends, want %v (%q) after %d", err, sends, tc.want, tc.reason, count)
 			}
 		})
+	}
+}
+
+func TestReasonErrorsImplementJobReason(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{relay.ErrNotAuthorized, "publication_not_authorized"},
+		{relay.ErrUnavailable, "publication_unavailable"},
+		{relay.ErrRejected, "publication_rejected"},
+		{relay.ErrUnconfirmed, "publication_unconfirmed"},
+	} {
+		re, ok := tc.err.(jobs.ReasonError) //nolint:errorlint // direct assertion matches jobs.directSafeReason contract
+		if !ok || re.JobReason() != tc.want || tc.err.Error() != tc.want {
+			t.Fatalf("sentinel %v does not satisfy jobs.ReasonError(%q)", tc.err, tc.want)
+		}
+		if _, wraps := tc.err.(interface{ Unwrap() error }); wraps {
+			t.Fatalf("sentinel %v must not implement Unwrap() error", tc.err)
+		}
+		if _, wraps := tc.err.(interface{ Unwrap() []error }); wraps {
+			t.Fatalf("sentinel %v must not implement Unwrap() []error", tc.err)
+		}
 	}
 }
 

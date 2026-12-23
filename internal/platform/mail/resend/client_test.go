@@ -127,7 +127,7 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 		IdempotencyKey: "k-sys-roots", To: "guest@example.test", Subject: "s", Text: "t", HTML: "<p>h</p>", ReferenceID: "ref", TemplateTag: "v1",
 	})
 	se, ok := errors.AsType[*mailworker.SendError](sendErr)
-	if !ok || se.Kind != mailworker.OutcomeUnavailable || !errors.Is(sendErr, jobs.ErrMailUnavailable) || srvHits.Load() != 0 {
+	if !ok || se.Kind != mailworker.OutcomeUnavailable || !errors.Is(sendErr, mailworker.ErrUnavailable) || srvHits.Load() != 0 {
 		t.Fatalf("system roots against self-signed server = %v (hits=%d), want OutcomeUnavailable with 0 hits", sendErr, srvHits.Load())
 	}
 
@@ -324,7 +324,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 				_, _ = w.Write([]byte(`{"id":""}`))
 			},
 			wantKind: mailworker.OutcomeInvalidReply,
-			wantCode: jobs.ErrMailInvalidReply,
+			wantCode: mailworker.ErrInvalidReply,
 		},
 		{
 			name: "422_rejected",
@@ -333,7 +333,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 				_, _ = w.Write([]byte(`{"statusCode":422,"name":"validation_error","message":"guest@example.test rejected"}`))
 			},
 			wantKind: mailworker.OutcomeRejectedPermanent,
-			wantCode: jobs.ErrMailRejected,
+			wantCode: mailworker.ErrRejected,
 		},
 		{
 			name: "401_auth",
@@ -342,7 +342,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 				_, _ = w.Write([]byte(`{"statusCode":401,"name":"missing_api_key"}`))
 			},
 			wantKind: mailworker.OutcomeRetryableConfig,
-			wantCode: jobs.ErrMailAuthOrDomain,
+			wantCode: mailworker.ErrAuthOrDomain,
 		},
 		{
 			name: "403_domain",
@@ -351,7 +351,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 				_, _ = w.Write([]byte(`{"statusCode":403,"name":"validation_error"}`))
 			},
 			wantKind: mailworker.OutcomeRetryableConfig,
-			wantCode: jobs.ErrMailAuthOrDomain,
+			wantCode: mailworker.ErrAuthOrDomain,
 		},
 		{
 			name: "409_concurrent",
@@ -360,7 +360,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 				_, _ = w.Write([]byte(`{"statusCode":409,"name":"concurrent_idempotent_requests"}`))
 			},
 			wantKind: mailworker.OutcomeConcurrent,
-			wantCode: jobs.ErrMailConcurrent,
+			wantCode: mailworker.ErrConcurrent,
 		},
 		{
 			name: "409_payload_conflict",
@@ -369,7 +369,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 				_, _ = w.Write([]byte(`{"statusCode":409,"name":"invalid_idempotent_request"}`))
 			},
 			wantKind: mailworker.OutcomeConflict,
-			wantCode: jobs.ErrMailConflict,
+			wantCode: mailworker.ErrConflict,
 		},
 		{
 			name: "429_rate_limit",
@@ -378,7 +378,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 				_, _ = w.Write([]byte(`{"statusCode":429,"name":"rate_limit_exceeded"}`))
 			},
 			wantKind: mailworker.OutcomeRateLimited,
-			wantCode: jobs.ErrMailRateLimited,
+			wantCode: mailworker.ErrRateLimited,
 		},
 		{
 			name: "500_unconfirmed",
@@ -387,7 +387,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 				_, _ = w.Write([]byte(`{"statusCode":500,"name":"application_error"}`))
 			},
 			wantKind: mailworker.OutcomeUnconfirmed,
-			wantCode: jobs.ErrMailUnconfirmed,
+			wantCode: mailworker.ErrUnconfirmed,
 		},
 		{
 			name: "dropped_connection_after_write",
@@ -405,7 +405,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 				_ = conn.Close()
 			},
 			wantKind: mailworker.OutcomeUnconfirmed,
-			wantCode: jobs.ErrMailUnconfirmed,
+			wantCode: mailworker.ErrUnconfirmed,
 		},
 		{
 			name: "redirect_refused",
@@ -413,7 +413,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 				http.Redirect(w, r, "https://evil.example.test/steal", http.StatusFound)
 			},
 			wantKind: mailworker.OutcomeUnconfirmed,
-			wantCode: jobs.ErrMailUnconfirmed,
+			wantCode: mailworker.ErrUnconfirmed,
 		},
 	}
 
@@ -448,24 +448,24 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 	if err != nil || verified.ID != "email-123" {
 		t.Fatalf("verify delivery got %+v, %v", verified, err)
 	}
-	if _, err := client.VerifyDelivery(t.Context(), "019ff8c0-7248-795e-8260-53bec31e66a2", "email-123"); !errors.Is(err, jobs.ErrMailConflict) {
-		t.Fatalf("mismatched delivery_id tag returned %v, want ErrMailConflict", err)
+	if _, err := client.VerifyDelivery(t.Context(), "019ff8c0-7248-795e-8260-53bec31e66a2", "email-123"); !errors.Is(err, mailworker.ErrConflict) {
+		t.Fatalf("mismatched delivery_id tag returned %v, want ErrConflict", err)
 	}
 	handler = func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"id":"other-id","last_event":"delivered","tags":[{"name":"delivery_id","value":"019ff8c0-7248-795e-8260-53bec31e66a1"}]}`))
 	}
-	if _, err := client.VerifyDelivery(t.Context(), "019ff8c0-7248-795e-8260-53bec31e66a1", "email-123"); !errors.Is(err, jobs.ErrMailInvalidReply) {
-		t.Fatalf("mismatched response id returned %v, want ErrMailInvalidReply", err)
+	if _, err := client.VerifyDelivery(t.Context(), "019ff8c0-7248-795e-8260-53bec31e66a1", "email-123"); !errors.Is(err, mailworker.ErrInvalidReply) {
+		t.Fatalf("mismatched response id returned %v, want ErrInvalidReply", err)
 	}
-	if _, err := client.Retrieve(t.Context(), ".."); !errors.Is(err, jobs.ErrMailRejected) {
-		t.Fatalf("dot-dot retrieve returned %v, want ErrMailRejected", err)
+	if _, err := client.Retrieve(t.Context(), ".."); !errors.Is(err, mailworker.ErrRejected) {
+		t.Fatalf("dot-dot retrieve returned %v, want ErrRejected", err)
 	}
 	handler = func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"statusCode":404,"name":"not_found"}`))
 	}
-	if _, err := client.Retrieve(t.Context(), "missing-id"); !errors.Is(err, jobs.ErrMailRejected) {
-		t.Fatalf("404 retrieve returned %v, want ErrMailRejected", err)
+	if _, err := client.Retrieve(t.Context(), "missing-id"); !errors.Is(err, mailworker.ErrRejected) {
+		t.Fatalf("404 retrieve returned %v, want ErrRejected", err)
 	}
 
 	stalledSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -491,13 +491,13 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 	start := time.Now()
 	_, err = sendReq(t, shortClient, req)
 	se, ok := errors.AsType[*mailworker.SendError](err)
-	if !ok || se.Kind != mailworker.OutcomeUnconfirmed || !errors.Is(err, jobs.ErrMailUnconfirmed) || time.Since(start) > 2*time.Second {
+	if !ok || se.Kind != mailworker.OutcomeUnconfirmed || !errors.Is(err, mailworker.ErrUnconfirmed) || time.Since(start) > 2*time.Second {
 		t.Fatalf("stalled body Send got %v in %v, want OutcomeUnconfirmed within timeout", err, time.Since(start))
 	}
 	start = time.Now()
 	_, err = shortClient.Retrieve(t.Context(), "email-123")
-	if !errors.Is(err, jobs.ErrMailUnavailable) || time.Since(start) > 2*time.Second {
-		t.Fatalf("stalled body Retrieve got %v in %v, want ErrMailUnavailable within timeout", err, time.Since(start))
+	if !errors.Is(err, mailworker.ErrUnavailable) || time.Since(start) > 2*time.Second {
+		t.Fatalf("stalled body Retrieve got %v in %v, want ErrUnavailable within timeout", err, time.Since(start))
 	}
 
 	yamlPath := filepath.Join(t.TempDir(), "worker.yaml")
@@ -530,7 +530,7 @@ func TestSendOutcomesAndRetrieve(t *testing.T) {
 	}
 	_, err = sendReq(t, offlineClient, req)
 	se, ok = errors.AsType[*mailworker.SendError](err)
-	if !ok || se.Kind != mailworker.OutcomeUnavailable || !errors.Is(err, jobs.ErrMailUnavailable) {
+	if !ok || se.Kind != mailworker.OutcomeUnavailable || !errors.Is(err, mailworker.ErrUnavailable) {
 		t.Fatalf("closed server dial error got %v, want OutcomeUnavailable", err)
 	}
 }

@@ -129,8 +129,8 @@ func TestPrepareRemoteOutcomes(t *testing.T) {
 			p, err := mailsource.Prepare(t.Context(), stubSource(func(context.Context, *invmailv1.GetInvitationMailDataRequest, ...grpc.CallOption) (*invmailv1.GetInvitationMailDataResponse, error) {
 				return tc.reply, tc.rpcErr
 			}), delivery)
-			if err != nil || !errors.Is(p.RetryErr, jobs.ErrMailSourceUnavailable) {
-				t.Fatalf("%s: got (%+v, %v), want Retry(ErrMailSourceUnavailable)", tc.name, p, err)
+			if err != nil || !errors.Is(p.RetryErr, mailworker.ErrSourceUnavailable) {
+				t.Fatalf("%s: got (%+v, %v), want Retry(ErrSourceUnavailable)", tc.name, p, err)
 			}
 		})
 	}

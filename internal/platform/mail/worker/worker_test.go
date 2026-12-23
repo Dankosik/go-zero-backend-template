@@ -242,3 +242,42 @@ func TestWorkContinuesActiveAttemptSpan(t *testing.T) {
 		t.Fatalf("fallback without active span did not continue metadata traceparent: %+v", fallback)
 	}
 }
+
+func TestReasonErrorsImplementJobReason(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{mailworker.ErrRejected, "mail_rejected"},
+		{mailworker.ErrAuthOrDomain, "mail_auth_or_domain"},
+		{mailworker.ErrRateLimited, "mail_rate_limited"},
+		{mailworker.ErrUnavailable, "mail_unavailable"},
+		{mailworker.ErrUnconfirmed, "mail_unconfirmed"},
+		{mailworker.ErrInvalidReply, "mail_invalid_reply"},
+		{mailworker.ErrConcurrent, "mail_concurrent"},
+		{mailworker.ErrConflict, "mail_conflict"},
+		{mailworker.ErrRenderFailed, "mail_render_failed"},
+		{mailworker.ErrReconciliationRequired, "mail_reconciliation_required"},
+		{mailworker.ErrRevokedAfterUncertain, "mail_revoked_after_uncertain"},
+		{mailworker.ErrRecipientMissing, "mail_recipient_missing"},
+		{mailworker.ErrSourceUnavailable, "mail_source_unavailable"},
+	} {
+		re, ok := tc.err.(jobs.ReasonError) //nolint:errorlint // direct assertion matches jobs.directSafeReason contract
+		if !ok || re.JobReason() != tc.want || tc.err.Error() != tc.want {
+			t.Fatalf("sentinel %v does not satisfy jobs.ReasonError(%q)", tc.err, tc.want)
+		}
+		if _, wraps := tc.err.(interface{ Unwrap() error }); wraps {
+			t.Fatalf("sentinel %v must not implement Unwrap() error", tc.err)
+		}
+		if _, wraps := tc.err.(interface{ Unwrap() []error }); wraps {
+			t.Fatalf("sentinel %v must not implement Unwrap() []error", tc.err)
+		}
+	}
+	var nilSend *mailworker.SendError
+	if nilSend.Error() != "mail_unconfirmed" {
+		t.Fatalf("nil SendError.Error() = %q, want mail_unconfirmed", nilSend.Error())
+	}
+	if p := mailworker.Retry(nil); !errors.Is(p.RetryErr, mailworker.ErrUnavailable) {
+		t.Fatalf("Retry(nil) = %+v, want ErrUnavailable", p)
+	}
+}
