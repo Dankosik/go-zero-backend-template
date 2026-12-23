@@ -391,6 +391,9 @@ func (w *response) WriteHeader(status int) {
 	if status >= 400 && status != http.StatusMethodNotAllowed {
 		w.Header().Del("Allow")
 	}
+	if status >= 400 && status != http.StatusUnauthorized {
+		w.Header().Del("WWW-Authenticate")
+	}
 	w.prepareFinal()
 	w.ResponseWriter.WriteHeader(status)
 	w.status = status

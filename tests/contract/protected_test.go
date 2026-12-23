@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -35,7 +36,25 @@ import (
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
+	"example.com/backend/tests/fixtures/probe"
 )
+
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *safeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *safeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 func testAuth(ready func(context.Context) bool, authenticate func(*http.Request) (*http.Request, error)) web.Auth {
 	var mw rest.Middleware
@@ -503,7 +522,7 @@ func TestProtectedRealBearerSlotsTimeoutCancelAndDrain(t *testing.T) {
 		"TEST_PROTECTED_LISTEN="+listenOn,
 		"TEST_PROTECTED_ISSUER="+provider.Issuer,
 	)
-	var childOut bytes.Buffer
+	var childOut safeBuffer
 	cmd.Stdout, cmd.Stderr = &childOut, &childOut
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -546,15 +565,14 @@ func TestProtectedRealBearerSlotsTimeoutCancelAndDrain(t *testing.T) {
 
 	readTok := provider.SignAccess(t, map[string]any{"sub": "reader", "scope": "items.read"})
 	writeTok := provider.SignAccess(t, map[string]any{"sub": "writer", "scope": "items.read items.write"})
-	doReq := func(ctx context.Context, method, path, tok, contentType, body string) (int, http.Header, []byte) {
-		t.Helper()
+	sendReq := func(ctx context.Context, method, path, tok, contentType, body string) (int, http.Header, []byte, error) {
 		var rdr io.Reader
 		if body != "" {
 			rdr = strings.NewReader(body)
 		}
 		req, err := http.NewRequestWithContext(ctx, method, baseURL+path, rdr)
 		if err != nil {
-			t.Fatal(err)
+			return 0, nil, nil, err
 		}
 		if tok != "" {
 			req.Header.Set("Authorization", "Bearer "+tok)
@@ -564,14 +582,22 @@ func TestProtectedRealBearerSlotsTimeoutCancelAndDrain(t *testing.T) {
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			t.Fatal(err)
+			return 0, nil, nil, err
 		}
 		raw, err := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		if err != nil {
+			return 0, nil, nil, err
+		}
+		return resp.StatusCode, resp.Header, raw, nil
+	}
+	doReq := func(ctx context.Context, method, path, tok, contentType, body string) (int, http.Header, []byte) {
+		t.Helper()
+		status, hdr, raw, err := sendReq(ctx, method, path, tok, contentType, body)
+		if err != nil {
 			t.Fatal(err)
 		}
-		return resp.StatusCode, resp.Header, raw
+		return status, hdr, raw
 	}
 
 	for _, tc := range []struct {
@@ -645,6 +671,14 @@ func TestProtectedRealBearerSlotsTimeoutCancelAndDrain(t *testing.T) {
 			t.Fatal("handler did not observe client cancellation")
 		}
 	}
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if readyCode, _, _, readyErr := sendReq(t.Context(), http.MethodGet, "/readyz", "", "", ""); readyErr == nil && readyCode == http.StatusOK {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("admission slot did not reopen after client cancellation: %s", childOut.String())
+		}
+	}
 	_ = os.Remove(enteredFile)
 
 	st, h, _ = doReq(t.Context(), http.MethodPost, "/v1/items", writeTok, "application/json", `{"name":"timeout"}`)
@@ -657,10 +691,14 @@ func TestProtectedRealBearerSlotsTimeoutCancelAndDrain(t *testing.T) {
 		t.Fatalf("slot was not released after cancel/timeout: GET returned %d", st)
 	}
 
-	holdRes := make(chan int, 1)
+	type holdReply struct {
+		code int
+		err  error
+	}
+	holdRes := make(chan holdReply, 1)
 	go func() {
-		code, _, _ := doReq(t.Context(), http.MethodPost, "/v1/items", writeTok, "application/json", `{"name":"hold"}`)
-		holdRes <- code
+		code, _, _, reqErr := sendReq(t.Context(), http.MethodPost, "/v1/items", writeTok, "application/json", `{"name":"hold"}`)
+		holdRes <- holdReply{code: code, err: reqErr}
 	}()
 	waitEntered()
 
@@ -683,12 +721,12 @@ func TestProtectedRealBearerSlotsTimeoutCancelAndDrain(t *testing.T) {
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(150 * time.Millisecond)
+	probe.WaitClosed(t, listenOn, 1500*time.Millisecond)
 	if err := os.WriteFile(releaseFile, []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if code := <-holdRes; code != http.StatusCreated {
-		t.Fatalf("in-flight request during drain returned %d, want 201", code)
+	if reply := <-holdRes; reply.err != nil || reply.code != http.StatusCreated {
+		t.Fatalf("in-flight request during drain returned code=%d err=%v, want 201", reply.code, reply.err)
 	}
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("protected server drain failed: %v\n%s", err, childOut.String())

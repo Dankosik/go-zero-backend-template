@@ -321,4 +321,151 @@ func TestGoctlBindingIsolatesMetadataAndIdentity(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("bindRespectsEmbeddedJSONTagsAndPointerSettability", func(t *testing.T) {
+		type callerContext struct {
+			Subject string
+		}
+		type ignoredMixed struct {
+			ID            string `path:"id"`
+			callerContext `json:"-"`
+			Room          string `json:"room"`
+		}
+		type ignoredBodyless struct {
+			ID            string `path:"id"`
+			callerContext `json:"-"`
+		}
+		type Details struct {
+			Note string `json:"note"`
+		}
+		type namedEmbed struct {
+			ID      string `path:"id"`
+			Details `json:"details"`
+		}
+		type ExportedBody struct {
+			Room string `json:"room"`
+		}
+		type exportedPtrEmbed struct {
+			ID string `path:"id"`
+			*ExportedBody
+		}
+		type unexportedPtrEmbed struct {
+			ID string `path:"id"`
+			*embeddedBody
+		}
+		type MetaDetails struct {
+			ID   string `path:"id"`
+			Note string `json:"note"`
+		}
+		type namedMetaEmbed struct {
+			MetaDetails `json:"details"`
+		}
+
+		bindIgnoredMixed := web.Bind[ignoredMixed]()
+		bindIgnoredBodyless := web.Bind[ignoredBodyless]()
+		bindNamed := web.Bind[namedEmbed]()
+		bindExportedPtr := web.Bind[exportedPtrEmbed]()
+		bindUnexportedPtr := web.Bind[unexportedPtrEmbed]()
+		bindNamedMeta := web.Bind[namedMetaEmbed]()
+
+		serve := mountConfig(t, config(), nil,
+			rest.Route{Method: http.MethodPatch, Path: "/ignored-mixed/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
+				var req ignoredMixed
+				if !bindIgnoredMixed(w, r, 1024, &req) {
+					return
+				}
+				web.JSON(w, http.StatusOK, map[string]string{"id": req.ID, "room": req.Room, "subject": req.Subject}, "")
+			}},
+			rest.Route{Method: http.MethodGet, Path: "/ignored-bodyless/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
+				var req ignoredBodyless
+				if !bindIgnoredBodyless(w, r, 1024, &req) {
+					return
+				}
+				web.JSON(w, http.StatusOK, map[string]string{"id": req.ID, "subject": req.Subject}, "")
+			}},
+			rest.Route{Method: http.MethodPatch, Path: "/named/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
+				var req namedEmbed
+				if !bindNamed(w, r, 1024, &req) {
+					return
+				}
+				web.JSON(w, http.StatusOK, map[string]string{"id": req.ID, "note": req.Note}, "")
+			}},
+			rest.Route{Method: http.MethodPatch, Path: "/ptr-ok/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
+				var req exportedPtrEmbed
+				if !bindExportedPtr(w, r, 1024, &req) {
+					return
+				}
+				web.JSON(w, http.StatusOK, map[string]string{"id": req.ID, "room": req.Room}, "")
+			}},
+			rest.Route{Method: http.MethodPatch, Path: "/ptr-unexported/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
+				var req unexportedPtrEmbed
+				if !bindUnexportedPtr(w, r, 1024, &req) {
+					return
+				}
+				web.JSON(w, http.StatusOK, map[string]string{"id": req.ID, "room": req.Room}, "")
+			}},
+			rest.Route{Method: http.MethodPatch, Path: "/named-meta/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
+				var req namedMetaEmbed
+				if !bindNamedMeta(w, r, 1024, &req) {
+					return
+				}
+				web.JSON(w, http.StatusOK, map[string]string{"id": req.ID, "note": req.Note}, "")
+			}},
+		)
+		s := httptest.NewServer(serve)
+		defer s.Close()
+
+		call := func(method, target, body string) (int, []byte) {
+			t.Helper()
+			var rdr io.Reader = http.NoBody
+			if body != "" {
+				rdr = strings.NewReader(body)
+			}
+			req, err := http.NewRequestWithContext(t.Context(), method, s.URL+target, rdr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			res, err := s.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := io.ReadAll(res.Body)
+			res.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return res.StatusCode, raw
+		}
+
+		if status, raw := call(http.MethodPatch, "/ignored-mixed/r1", `{"room":"R1","Subject":"admin"}`); status != http.StatusBadRequest {
+			t.Fatalf("spoofed json:\"-\" embedded struct got HTTP %d %s, want 400", status, raw)
+		}
+		if status, raw := call(http.MethodPatch, "/ignored-mixed/r1", `{"room":"R1"}`); status != http.StatusOK || !strings.Contains(string(raw), `"subject":""`) {
+			t.Fatalf("valid ignored-mixed got HTTP %d %s", status, raw)
+		}
+		if status, raw := call(http.MethodGet, "/ignored-bodyless/r1", `{"Subject":"admin"}`); status != http.StatusBadRequest {
+			t.Fatalf("bodyless json:\"-\" embed accepted body: HTTP %d %s", status, raw)
+		}
+		if status, raw := call(http.MethodGet, "/ignored-bodyless/r1", ""); status != http.StatusOK || !strings.Contains(string(raw), `"id":"r1"`) {
+			t.Fatalf("valid ignored-bodyless got HTTP %d %s", status, raw)
+		}
+		if status, raw := call(http.MethodPatch, "/named/r1", `{"details":{"note":"ok"}}`); status != http.StatusOK || !strings.Contains(string(raw), `"note":"ok"`) {
+			t.Fatalf("valid named embed got HTTP %d %s", status, raw)
+		}
+		if status, raw := call(http.MethodPatch, "/named/r1", `{"note":"spoof"}`); status != http.StatusBadRequest {
+			t.Fatalf("flattened named embed got HTTP %d %s, want 400", status, raw)
+		}
+		if status, raw := call(http.MethodPatch, "/ptr-ok/r1", `{"room":"R3"}`); status != http.StatusOK || !strings.Contains(string(raw), `"room":"R3"`) {
+			t.Fatalf("exported pointer embed got HTTP %d %s", status, raw)
+		}
+		if status, raw := call(http.MethodPatch, "/ptr-unexported/r1", `{"room":"R3"}`); status != http.StatusInternalServerError {
+			t.Fatalf("unexported pointer embed got HTTP %d %s, want 500", status, raw)
+		}
+		if status, raw := call(http.MethodPatch, "/named-meta/r1", `{"details":{"note":"ok"}}`); status != http.StatusInternalServerError {
+			t.Fatalf("named embed with metadata tag got HTTP %d %s, want 500", status, raw)
+		}
+	})
 }

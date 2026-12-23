@@ -1159,20 +1159,24 @@ func TestErrorHeaderBoundaries(t *testing.T) {
 			w.Header().Set("X-Private", "secret")
 			w.Header().Set("Location", "/secret")
 			w.Header().Set("Allow", "GET")
+			w.Header().Set("WWW-Authenticate", "Bearer")
 			panic("secret")
 		}},
 		rest.Route{Method: http.MethodPost, Path: "/problem", Handler: func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Location", "/secret")
 			w.Header().Set("Allow", "GET")
+			w.Header().Set("WWW-Authenticate", "Bearer")
 			web.Problem(w, http.StatusForbidden)
 		}},
 		rest.Route{Method: http.MethodPost, Path: "/marshal", Handler: func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Private", "secret")
+			w.Header().Set("WWW-Authenticate", "Bearer")
 			web.JSON(w, http.StatusCreated, brokenReply{}, "/secret")
 		}},
 		rest.Route{Method: http.MethodPost, Path: "/timeout", Handler: func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Private", "secret")
 			w.Header().Set("Location", "/secret")
+			w.Header().Set("WWW-Authenticate", "Bearer")
 			_ = web.Decode(w, r, c.MaxBytes, &input{})
 		}},
 	)
