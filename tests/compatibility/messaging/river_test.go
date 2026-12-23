@@ -36,6 +36,8 @@ func (reviewV2) KindAliases() []string { return []string{"fixture_draft_review_v
 func elect(t *testing.T, db *pgx.Conn, pool *pgxpool.Pool, r *jobs.Registry) (string, func()) {
 	t.Helper()
 	await(t, db, "SELECT NOT EXISTS(SELECT FROM app.river_leader)")
+	var startedAt time.Time
+	check(t, db.QueryRow(t.Context(), "SELECT clock_timestamp()").Scan(&startedAt))
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- jobs.Run(ctx, pool, r) }()
@@ -46,7 +48,7 @@ func elect(t *testing.T, db *pgx.Conn, pool *pgxpool.Pool, r *jobs.Registry) (st
 		}
 	})
 	t.Cleanup(stop)
-	await(t, db, "SELECT EXISTS(SELECT FROM app.river_leader WHERE expires_at>now())")
+	await(t, db, "SELECT EXISTS(SELECT FROM app.river_leader WHERE expires_at>now()) AND EXISTS(SELECT FROM app.river_queue WHERE updated_at>=$1)", startedAt)
 	var id string
 	check(t, db.QueryRow(t.Context(), "SELECT leader_id FROM app.river_leader").Scan(&id))
 	return id, stop

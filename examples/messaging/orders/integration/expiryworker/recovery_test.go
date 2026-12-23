@@ -212,8 +212,10 @@ func (l *lab) restart(t *testing.T) {
 	l.save(t, time.Now().Add(3*time.Second), true)
 	l.assert(t, `SELECT count(*)=1 FROM app.river_job j JOIN app.order_draft d ON d.expires_at=j.scheduled_at
 		WHERE j.state='scheduled' AND j.kind='order_draft_expiry_v1' AND d.status='draft' AND d.revision=4`)
+	var startedAt time.Time
+	check(t, l.db.QueryRow(t.Context(), `SELECT clock_timestamp()`).Scan(&startedAt))
 	first := l.child(t)
-	l.await(t, `SELECT EXISTS(SELECT FROM app.river_leader)`)
+	l.await(t, `SELECT EXISTS(SELECT FROM app.river_leader) AND EXISTS(SELECT FROM app.river_queue WHERE updated_at>=$1)`, startedAt)
 	check(t, first.Process.Signal(syscall.SIGTERM))
 	check(t, first.Wait())
 	l.assert(t, `SELECT status='draft' FROM app.order_draft`)
