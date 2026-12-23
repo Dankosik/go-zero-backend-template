@@ -45,6 +45,7 @@ import (
 	mailtemplate "example.com/backend/internal/platform/mail/template"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/internal/platform/runtime"
@@ -198,8 +199,8 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		}
 	})
 
-	workerConn, err := peer.ConnectWorkerTLS("invitations", 64<<10,
-		local.Peer{Target: rpcAddr, TimeoutMillis: 1500},
+	workerConn, err := rpcclient.ConnectWorkerTLS("invitations", 64<<10,
+		rpcclient.Target{Target: rpcAddr, TimeoutMillis: 1500},
 		peer.TLS{
 			CAFile:   filepath.Join(certDir, "ca.pem"),
 			CertFile: filepath.Join(certDir, "mail-worker.test.pem"),
@@ -211,11 +212,11 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	defer workerConn.Close()
 	readyCtx, finishStartup := context.WithTimeout(ctx, 10*time.Second)
 	defer finishStartup()
-	awaitCond(t, readyCtx, "mail RPC ready", func() bool { return peer.Ready(readyCtx, workerConn) })
+	awaitCond(t, readyCtx, "mail RPC ready", func() bool { return rpcclient.Ready(readyCtx, workerConn) })
 	finishStartup()
 
-	intruderConn, err := peer.ConnectWorkerTLS("invitations", 64<<10,
-		local.Peer{Target: rpcAddr, TimeoutMillis: 1000},
+	intruderConn, err := rpcclient.ConnectWorkerTLS("invitations", 64<<10,
+		rpcclient.Target{Target: rpcAddr, TimeoutMillis: 1000},
 		peer.TLS{
 			CAFile:   filepath.Join(certDir, "ca.pem"),
 			CertFile: filepath.Join(certDir, "intruder.test.pem"),
@@ -748,7 +749,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	}
 	expect(t, mailAdmin, "SELECT count(*)=0 FROM app.mail_delivery_recovery WHERE decision_id=$1", approval.ID)
 	rpcServer = startMailRPC()
-	awaitCond(t, ctx, "mail RPC recovered", func() bool { return peer.Ready(ctx, workerConn) })
+	awaitCond(t, ctx, "mail RPC recovered", func() bool { return rpcclient.Ready(ctx, workerConn) })
 	for _, repeated := range []bool{false, true} {
 		out, err := retry()
 		if failure, ok := errors.AsType[*exec.ExitError](err); ok {
@@ -843,7 +844,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		t.Fatalf("uncertain delivery with unavailable owner RPC contacted mail provider (%d calls)", mailSrv.Calls()-callsBeforeUncDown)
 	}
 	rpcServer = startMailRPC()
-	awaitCond(t, ctx, "mail RPC recovered after uncertain", func() bool { return peer.Ready(ctx, workerConn) })
+	awaitCond(t, ctx, "mail RPC recovered after uncertain", func() bool { return rpcclient.Ready(ctx, workerConn) })
 	_, err = mailAdmin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args->>'delivery_id'=$1`, uncRPCDownDelID)
 	check(t, err)
 	runMailWorkerUntil(`SELECT status='accepted' AND provider_replayed AND attempt_count=2

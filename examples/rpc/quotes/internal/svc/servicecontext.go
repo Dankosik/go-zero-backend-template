@@ -7,7 +7,7 @@ import (
 
 	"example.com/backend/examples/rpc/gen/ratesv1"
 	"example.com/backend/examples/rpc/quotes/internal/config"
-	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
 )
 
 type ServiceContext struct {
@@ -18,7 +18,13 @@ type ServiceContext struct {
 }
 
 func NewServiceContext(c config.Config) (*ServiceContext, error) {
-	conn, err := peer.ConnectNamed("rates", c.Config, c.Peers.Rates)
+	if err := c.Peers.Rates.Validate(c.Config); err != nil {
+		return nil, err
+	}
+	conn, err := rpcclient.ConnectLocal("rates",
+		rpcclient.Caller{ListenOn: c.ListenOn, TimeoutMillis: c.TimeoutMillis, MaxBytes: c.MaxBytes},
+		rpcclient.Target{Target: c.Peers.Rates.Target, TimeoutMillis: c.Peers.Rates.TimeoutMillis},
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -26,7 +32,7 @@ func NewServiceContext(c config.Config) (*ServiceContext, error) {
 }
 
 func (s *ServiceContext) Ready(ctx context.Context) bool {
-	return peer.Ready(ctx, s.conn)
+	return rpcclient.Ready(ctx, s.conn)
 }
 
 func (s *ServiceContext) Close() error {

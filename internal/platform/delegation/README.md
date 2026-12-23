@@ -8,7 +8,7 @@ Use `delegation` only when a downstream unary RPC service must act on behalf of 
 
 1. Verify the incoming user token with [`identity.Bearer`](../identity/bearer/bearer.go) so the verified subject token stays confined to the request context.
 2. Construct [`delegation.NewExchanger`](exchanger.go) once with the process [`identity.Trust`](../identity/bearer/trust.go), confidential client credentials, bounded timeout and size limit, and explicit named targets.
-3. Reserve response time with [`peer.WithReserve`](../peer/client.go), call `exchanger.Exchange(stageCtx, target, scopes...)`, attach the returned [`Credentials`](exchanger.go) per RPC via `grpc.PerRPCCredentials(creds)` and `grpc.Trailer(&trailer)` over `peer.ConnectTLS`, and map errors with [`WriteExchangeProblem`](http.go), [`WriteRPCWriteProblem`](http.go) or [`WriteRPCReadProblem`](http.go). Never forward raw HTTP `Authorization`, cookies or `Idempotency-Key` headers.
+3. Reserve response time with [`rpcclient.WithReserve`](../peer/rpcclient/client.go), call `exchanger.Exchange(stageCtx, target, scopes...)`, attach the returned [`Credentials`](exchanger.go) per RPC via `grpc.PerRPCCredentials(creds)` and `grpc.Trailer(&trailer)` over `rpcclient.ConnectTLS`, and map errors with [`WriteExchangeProblem`](http.go), [`WriteRPCWriteProblem`](http.go) or [`WriteRPCReadProblem`](http.go). Never forward raw HTTP `Authorization`, cookies or `Idempotency-Key` headers.
 
 `Exchanger.Exchange` intersects requested scopes against the verified incoming user token before contacting Keycloak, requires a nonempty subject `sid`, enforces `RequireTransportSecurity() == true`, verifies the returned JWT locally, and redacts raw credentials from formatting and marshaling.
 
@@ -18,8 +18,8 @@ For writes, the portal maps `Unavailable` and `ResourceExhausted` with that trai
 
 ## Receiver side
 
-1. Construct [`delegation.NewServer`](server.go) once with the receiver's `Audience` (a registered Keycloak client ID) and a per-peer policy mapping each allowed mTLS DNS SAN to its unique expected Keycloak `ClientID` (`azp` and `client_id`) and method grants (`ServiceOnly` or `RequiresUser`).
-2. Pass `guard.AllowedPeers()` to [`peer.NewTLSServer`](../peer/server.go) and register `guard.UnaryServerInterceptor()`.
+1. Construct [`delegation.NewServer`](server.go) once with the receiver's `Audience` (a registered Keycloak client ID) and a per-peer policy mapping each allowed mTLS DNS SAN to its unique expected Keycloak `ClientID` (`azp` and `client_id`) and canonical gRPC full method grants (`ServiceOnly` or `RequiresUser`, validated via [`peer.ValidFullMethod`](../peer/server.go)).
+2. Pass `guard.AllowedPeers()` and `peer.WithUnaryInterceptors(guard.UnaryServerInterceptor())` to [`peer.NewTLSServer`](../peer/server.go) (with [`peer.WithReadiness`](../peer/server.go) for service-owned dependency checks), and start with `server.Serve(startup)`.
 3. In `RequiresUser` handlers, read [`delegation.Caller(ctx)`](server.go), map `(Access.Issuer, Access.Subject)` to the service's own account and current resource permissions in PostgreSQL, and recheck access before returning any saved idempotency decision or conflict.
 
 ## Provider settings (Keycloak 26.8.3)

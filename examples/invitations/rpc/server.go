@@ -6,10 +6,8 @@ import (
 	"net/mail"
 
 	"github.com/google/uuid"
-	"github.com/zeromicro/go-zero/zrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	health "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 
 	"example.com/backend/examples/invitations/internal/svc"
@@ -43,7 +41,7 @@ func NewHandler(teamID string, inv svc.Invitations) (*Handler, error) {
 	return &Handler{teamID: teamID, inv: inv}, nil
 }
 
-func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, inv svc.Invitations) (*zrpc.RpcServer, error) {
+func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, inv svc.Invitations) (*peer.Server, error) {
 	if cfg.Server.TimeoutMillis <= svc.WriteReserve.Milliseconds() {
 		return nil, errors.New("TimeoutMillis must leave time for a write")
 	}
@@ -61,28 +59,11 @@ func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, inv
 	if err := inv.CheckStartup(ctx); err != nil {
 		return nil, err
 	}
-	server, err := peer.NewTLSServer("invitations-rpc", cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
+	return peer.NewTLSServer("invitations-rpc", cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
 		invitationsv1.RegisterInvitationsServiceServer(g, handler)
-	})
-	if err != nil {
-		return nil, err
-	}
-	server.AddUnaryInterceptors(
-		guard.UnaryServerInterceptor(),
-		readinessInterceptor(trust, inv),
-	)
-	return server, nil
-}
-
-func readinessInterceptor(trust *identity.Trust, inv svc.Invitations) grpc.UnaryServerInterceptor {
-	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
-		if info.FullMethod == health.Health_Check_FullMethodName {
-			if (trust != nil && trust.Ready(ctx) != nil) || !inv.Ready(ctx) {
-				return &health.HealthCheckResponse{Status: health.HealthCheckResponse_NOT_SERVING}, nil //nolint:nilerr // gRPC health check reports NOT_SERVING without transport error
-			}
-		}
-		return handle(ctx, req)
-	}
+	}, peer.WithUnaryInterceptors(guard.UnaryServerInterceptor()), peer.WithReadiness(func(ctx context.Context) bool {
+		return (trust == nil || trust.Ready(ctx) == nil) && inv.Ready(ctx)
+	}))
 }
 
 func (h *Handler) CreateInvitation(ctx context.Context, req *invitationsv1.CreateInvitationRequest) (*invitationsv1.CreateInvitationResponse, error) {

@@ -11,7 +11,7 @@ import (
 	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/rpc/calculations/internal/logic"
-	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 )
@@ -57,7 +57,7 @@ func handler(limit int64, calculate func(context.Context, string, string) (logic
 		if !web.Decode(w, r, limit, &req) {
 			return
 		}
-		reads, cancel := peer.WithReserve(r.Context(), local.CallerReserve)
+		reads, cancel := rpcclient.WithReserve(r.Context(), local.CallerReserve)
 		defer cancel()
 		result, err := calculate(reads, req.Tier, req.ProductID)
 		if err == nil {

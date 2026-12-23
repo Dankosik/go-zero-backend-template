@@ -122,7 +122,7 @@ These small disposable observations establish the transitions only. Recheck unde
 | Consumer | Include batch waiting, validation, acquire, transaction, COMMIT and ACK in effective AckWait or make bounded progress |
 | Shutdown | Termination grace must cover withdrawal, stop, drain, cancellation, joins, flush and closure |
 
-Keep the [existing call budget](../../../internal/platform/peer/client.go) as a starting point. A request cancellation ends that wait. It cannot revoke a committed obligation. Use a fresh bounded context for each asynchronous attempt and for rollback cleanup.
+Keep the [existing call budget](../../../internal/platform/peer/rpcclient/client.go) as a starting point. A request cancellation ends that wait. It cannot revoke a committed obligation. Use a fresh bounded context for each asynchronous attempt and for rollback cleanup.
 
 | Command | Required resources | Readiness |
 | --- | --- | --- |

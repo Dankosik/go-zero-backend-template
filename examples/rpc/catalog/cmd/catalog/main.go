@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 
+	"github.com/zeromicro/go-zero/core/logx"
 	"google.golang.org/grpc"
 
 	"example.com/backend/examples/rpc/catalog"
@@ -17,12 +20,16 @@ func main() {
 	file := flag.String("f", "examples/rpc/catalog/etc/catalog.yaml", "service configuration")
 	flag.Parse()
 	if err := run(*file); err != nil {
-		fmt.Fprintln(os.Stderr, "catalog startup or shutdown failed")
+		if errors.Is(err, peer.ErrListen) {
+			fmt.Fprintln(os.Stderr, "catalog listen_failed")
+		} else {
+			fmt.Fprintln(os.Stderr, "catalog startup or shutdown failed")
+		}
 		os.Exit(1)
 	}
 }
 
-func run(file string) error {
+func run(file string) (err error) {
 	var c local.Config
 	if err := local.Load(file, &c); err != nil {
 		return err
@@ -33,7 +40,7 @@ func run(file string) error {
 	if err != nil {
 		return err
 	}
+	defer func() { err = errors.Join(err, logx.Close()) }()
 	defer server.Stop()
-	server.Start()
-	return nil
+	return server.Serve(context.Background())
 }

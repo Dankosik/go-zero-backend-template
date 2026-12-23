@@ -12,9 +12,9 @@ import (
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	"example.com/backend/internal/platform/mail/resend"
 	mailworker "example.com/backend/internal/platform/mail/worker"
-	"example.com/backend/internal/platform/peer"
+	"example.com/backend/internal/platform/peer/rpcclient"
+	"example.com/backend/internal/platform/peer/rpctls"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/telemetry"
 )
 
@@ -25,7 +25,7 @@ type SourceConfig = mailsource.Config
 type Config struct {
 	Postgres    postgres.Config
 	Source      SourceConfig
-	WorkloadTLS peer.TLS
+	WorkloadTLS rpctls.TLS
 	Mail        resend.Config
 	Telemetry   *telemetry.Config
 }
@@ -49,8 +49,8 @@ func RunWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 	}).ValidateWorker() != nil {
 		return jobs.ErrConfig
 	}
-	conn, err := peer.ConnectWorkerTLS("invitations", maxSourceResponseBytes,
-		local.Peer{Target: cfg.Source.Target, TimeoutMillis: cfg.Source.TimeoutMillis},
+	conn, err := rpcclient.ConnectWorkerTLS("invitations", maxSourceResponseBytes,
+		rpcclient.Target{Target: cfg.Source.Target, TimeoutMillis: cfg.Source.TimeoutMillis},
 		cfg.WorkloadTLS, cfg.Source.ServerName,
 	)
 	if err != nil {
