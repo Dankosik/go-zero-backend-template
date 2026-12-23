@@ -61,6 +61,23 @@ func TestConfigValidation(t *testing.T) {
 	}
 }
 
+func TestReservationWriteTimeout(t *testing.T) {
+	c := validConfig()
+	for _, timeout := range []int64{500, 600} {
+		c.TimeoutMillis = timeout
+		if c.Validate() == nil {
+			t.Errorf("Validate accepted TimeoutMillis=%d with no time for a write", timeout)
+		}
+		if err := app.Run(t.Context(), c, nil); !errors.Is(err, app.ErrConfig) {
+			t.Errorf("Run with TimeoutMillis=%d returned %v, want configuration error before opening PostgreSQL", timeout, err)
+		}
+	}
+	c.TimeoutMillis = 601
+	if err := c.Validate(); err != nil {
+		t.Fatalf("Validate rejected TimeoutMillis=%d: %v", c.TimeoutMillis, err)
+	}
+}
+
 func TestLoadConfig(t *testing.T) {
 	cfgPath := filepath.Join("..", "..", "cmd", "api", "booking.yaml")
 	c, err := app.LoadConfig([]string{"-f", cfgPath})

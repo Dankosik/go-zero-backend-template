@@ -17,6 +17,14 @@ and `GET /v1/reservations/:id`). Reservation creation (`POST /v1/reservations`)
 is served only by the Bearer API and is not mounted on the browser server. Keep
 the client secret and session keys on the browser server.
 
+The local and protected Bearer APIs and the [Booking RPC server](rpc/server.go)
+reject `TimeoutMillis` values of 600 or less at startup.
+[Reservation writes](internal/svc/reserve.go) need time for database work
+in addition to 550 ms for commit and 50 ms for the caller. The
+[example configuration](cmd/api/booking.yaml) uses 2000 ms. A shorter client
+deadline still takes precedence. The browser server only reads reservations
+and does not require this write budget.
+
 ## Reserve a room
 
 The office owner enrolls an employee by adding an `office_staff` row.

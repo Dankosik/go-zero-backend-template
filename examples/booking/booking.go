@@ -28,6 +28,9 @@ func NewAPIWithDelivery(c local.Config, profile identity.Profile, scope string, 
 	if err := delivery.Validate(); err != nil {
 		return nil, err
 	}
+	if err := svc.ValidateWriteTimeout(c.TimeoutMillis); err != nil {
+		return nil, err
+	}
 	auth, err := identity.Bearer(trust, profile, scope)
 	if err != nil {
 		return nil, err
@@ -56,6 +59,9 @@ func NewProtectedAPIWithDelivery(ctx context.Context, c local.Server, tls web.TL
 		return nil, err
 	}
 	if err := web.ValidateHTTPS(c); err != nil {
+		return nil, err
+	}
+	if err := svc.ValidateWriteTimeout(c.TimeoutMillis); err != nil {
 		return nil, err
 	}
 	auth, err := identity.Bearer(trust, profile, scope)
