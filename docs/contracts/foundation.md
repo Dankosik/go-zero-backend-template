@@ -19,6 +19,8 @@ In the [mounted price example](../../internal/platform/web/binding_test.go), `GE
 
 The fixture's PATCH also requires one JSON object with a nonnegative `value`. Only body fields are JSON members. Values in the route, query and headers cannot be replaced by JSON, including by using a Go field name. The same size and representation rules apply as for Quotes. A protected operation checks access before binding any body.
 
+For `POST /v1/reservations` send `room` in the JSON body and omit query parameters. Both the [Booking API](../../examples/booking/internal/handler/reservations.go) and [delegating portal](../../examples/booking/rpc/portal/portal.go) check the caller's read and write scopes first. The direct API also checks office membership. If those checks pass, query parameters return `400 invalid_request` without creating a reservation or consuming the operation key. The portal rejects the request before exchanging the token.
+
 ## Request a quote
 
 Send `POST /v1/quotes` with `Content-Type: application/json` and one uncompressed UTF-8 JSON object.
