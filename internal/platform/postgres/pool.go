@@ -29,9 +29,10 @@ type Config struct {
 const maxPostgresBackends = 1<<18 - 1
 
 var (
-	ErrConfig = errors.New("postgres_config")
-	ErrTarget = errors.New("postgres_target")
-	ownerName = regexp.MustCompile("^[a-z][a-z0-9]{0,30}$")
+	ErrConfig         = errors.New("postgres_config")
+	ErrTarget         = errors.New("postgres_target")
+	ErrAcquireTimeout = errors.New("postgres acquire wait exceeded")
+	ownerName         = regexp.MustCompile("^[a-z][a-z0-9]{0,30}$")
 )
 
 func NewPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
@@ -42,21 +43,47 @@ func NewWorkerPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool
 	return runtimePool(ctx, owner, owner+"_worker", cfg)
 }
 
+type poolAcquireError struct {
+	err error
+}
+
+func (e poolAcquireError) Error() string { return e.err.Error() }
+func (e poolAcquireError) Unwrap() error { return e.err }
+
 func Acquire(ctx context.Context, pool *pgxpool.Pool, maxWait time.Duration) (*pgxpool.Conn, error) {
-	wait, cancel := context.WithTimeout(ctx, maxWait)
+	if pool == nil {
+		return nil, ErrTarget
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	wait, cancel := context.WithTimeoutCause(ctx, maxWait, ErrAcquireTimeout)
 	defer cancel()
 	if err := wait.Err(); err != nil {
-		return nil, err
+		return nil, acquireError(ctx, wait)
 	}
 	conn, err := pool.Acquire(wait)
 	if err != nil {
-		return nil, err
+		if ctx.Err() != nil || wait.Err() != nil {
+			return nil, acquireError(ctx, wait)
+		}
+		return nil, poolAcquireError{err: err}
 	}
-	if err := wait.Err(); err != nil {
+	if ctx.Err() != nil || wait.Err() != nil {
 		conn.Release()
-		return nil, err
+		return nil, acquireError(ctx, wait)
 	}
 	return conn, nil
+}
+
+func acquireError(ctx, wait context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if errors.Is(context.Cause(wait), ErrAcquireTimeout) {
+		return ErrAcquireTimeout
+	}
+	return wait.Err()
 }
 
 func runtimePool(ctx context.Context, owner, login string, cfg Config) (*pgxpool.Pool, error) {

@@ -33,7 +33,22 @@ func TestWorkContext(t *testing.T) {
 		if !errors.Is(short.Err(), context.DeadlineExceeded) {
 			t.Fatal("started more work inside the commit reserve")
 		}
+		unbounded, stopUnbounded := postgres.WorkContext(t.Context(), 300*time.Millisecond)
+		defer stopUnbounded()
+		if unbounded.Err() != nil {
+			t.Fatalf("unbounded WorkContext expired immediately: %v", unbounded.Err())
+		}
 	})
+}
+
+func TestWriteRejectsNilConnection(t *testing.T) {
+	got, err := postgres.Write(t.Context(), t.Context(), nil, nil, func(pgx.Tx) (int, bool, error) {
+		t.Fatal("save ran with nil connection")
+		return 1, true, nil
+	})
+	if got != 0 || !errors.Is(err, postgres.ErrTarget) {
+		t.Fatalf("Write(nil) = (%d, %v), want (0, ErrTarget)", got, err)
+	}
 }
 
 func (unsentCommitError) SafeToRetry() bool { return true }

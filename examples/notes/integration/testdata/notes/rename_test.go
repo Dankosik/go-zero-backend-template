@@ -147,7 +147,7 @@ func TestRollback(t *testing.T) {
 	}
 	trace.holdAcquire = true
 	conn, err := postgres.Acquire(ctx, pool, 50*time.Millisecond)
-	if conn != nil || !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil ||
+	if conn != nil || !errors.Is(err, postgres.ErrAcquireTimeout) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil ||
 		trace.holdAcquire || pool.Stat().AcquiredConns() != 0 {
 		t.Fatal("late acquisition did not return the slot and report only the wait timeout")
 	}
