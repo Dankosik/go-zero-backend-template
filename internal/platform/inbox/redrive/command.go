@@ -2,16 +2,10 @@ package redrive
 
 import (
 	"context"
-	"encoding/json"
-	"flag"
-	"fmt"
-	"os"
-	"os/signal"
-	"syscall"
+	"errors"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx"
-
+	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/recovery"
 )
@@ -32,47 +26,50 @@ type config struct {
 }
 
 func Main(owner string, handler Handler) {
-	logx.SetWriter(logx.NewWriter(os.Stderr))
-	file := flag.String("f", "", "operator-approved recovery configuration")
-	flag.Parse()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err := runCommand(ctx, owner, *file, handler)
-	stop()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
+	recovery.Main(recovery.Command[Report]{
+		Name:    "inbox-redrive",
+		Usage:   "operator-approved recovery configuration",
+		Timeout: 10 * time.Second,
+		Run: func(ctx context.Context, file string) (Report, error) {
+			return runCommand(ctx, owner, file, handler)
+		},
+		PublicError: publicError,
+	})
 }
 
-func runCommand(parent context.Context, owner, file string, handler Handler) error {
+func runCommand(ctx context.Context, owner, file string, handler Handler) (Report, error) {
 	var c config
-	if flag.NArg() != 0 || file == "" || recovery.Load(file, &c) != nil {
-		return ErrDenied
+	if recovery.Load(file, &c) != nil {
+		return Report{}, ErrDenied
 	}
 	a := c.Approval
 	if a.Budget == nil || a.AttemptID == nil || a.Dependents == nil {
-		return ErrDenied
+		return Report{}, ErrDenied
 	}
 	approval := Approval{
 		ID: a.ID, Actor: a.Actor, Consumer: a.Consumer, CaseID: a.CaseID, Action: a.Action, Reason: a.Reason,
 		Budget: *a.Budget, AttemptID: *a.AttemptID, Dependents: *a.Dependents,
 	}
 	if err := approval.Validate(); err != nil {
-		return err
+		return Report{}, err
 	}
-	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
-	defer cancel()
 	pool, err := postgres.NewWorkerPool(ctx, owner, c.Postgres)
 	if err != nil {
-		return ErrUnavailable
+		return Report{}, ErrUnavailable
 	}
 	defer pool.Close()
-	report, err := Run(ctx, pool, approval, handler)
-	if err != nil {
-		return err
-	}
-	if err := json.NewEncoder(os.Stdout).Encode(report); err != nil {
+	return Run(ctx, pool, approval, handler)
+}
+
+func publicError(err error) error {
+	switch {
+	case errors.Is(err, ErrDenied), errors.Is(err, recovery.ErrConfig), errors.Is(err, recovery.ErrUsage):
+		return ErrDenied
+	case errors.Is(err, ErrRolledBack):
+		return ErrRolledBack
+	case errors.Is(err, inbox.ErrUncertain):
+		return inbox.ErrUncertain
+	default:
 		return ErrUnavailable
 	}
-	return nil
 }
