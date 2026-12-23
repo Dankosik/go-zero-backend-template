@@ -3,7 +3,6 @@
 package adoption_test
 
 import (
-	"bufio"
 	"encoding/json"
 	"io/fs"
 	"os"
@@ -50,33 +49,21 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 	adoptiontest.Product(t, dir, "golang.org/x/oauth2")
 	run(t, dir, "go", "mod", "verify")
 
-	testJSON := run(t, dir, "go", "test", "-mod=readonly", "-race", "-count=1", "-json", "./services/...")
-	assertAdoptedTestEvents(t, testJSON, map[string][]string{
-		"example.org/acme/services/inventory/internal/stock": {
-			"TestValidReasonRejectsTimeoutAndWrongOutcome",
-		},
-		"example.org/acme/services/payments/events/outcome": {
-			"TestEncodeRoundTrip",
-			"TestEncodeRejectsInvalidOutcomes",
-		},
-		"example.org/acme/services/inventory/events/subscriber": {
-			"TestDecodeAcceptsValidOutcomes",
-			"TestDecodeRejectsInvalidPayloadsAndEnvelopes",
-			"TestConstructorsAndAuthorizerFailClosed",
-		},
-		"example.org/acme/services/payments/events/cmd/worker": {
-			"TestWorkerConfigLoadsExampleYAML",
-		},
-		"example.org/acme/services/payments/events/worker": {
-			"TestRelayConfigLoadsExampleYAML",
-			"TestRelayRunFailClosed",
-		},
-		"example.org/acme/services/inventory/events/cmd/subscriber": {
-			"TestSubscriberConfigLoadsExampleYAML",
-			"TestExecuteReleasesStopOnConfigAndStartupErrors",
-			"TestRunRejectsInvalidConfig",
-		},
-	})
+	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./services/..."},
+		adoptiontest.RequiredTest{Package: "example.org/acme/services/inventory/internal/stock", Test: "TestValidReasonRejectsTimeoutAndWrongOutcome"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/services/payments/events/outcome", Test: "TestEncodeRoundTrip"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/services/payments/events/outcome", Test: "TestEncodeRejectsInvalidOutcomes"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/services/inventory/events/subscriber", Test: "TestDecodeAcceptsValidOutcomes"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/services/inventory/events/subscriber", Test: "TestDecodeRejectsInvalidPayloadsAndEnvelopes"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/services/inventory/events/subscriber", Test: "TestConstructorsAndAuthorizerFailClosed"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/services/payments/events/cmd/worker", Test: "TestWorkerConfigLoadsExampleYAML"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/services/payments/events/cmd/worker", Test: "TestPrepareSagaPaymentRejectsLegacyMissingOrderID"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/services/payments/events/worker", Test: "TestRelayConfigLoadsExampleYAML"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/services/payments/events/worker", Test: "TestRelayRunFailClosed"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/services/inventory/events/cmd/subscriber", Test: "TestSubscriberConfigLoadsExampleYAML"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/services/inventory/events/cmd/subscriber", Test: "TestExecuteReleasesStopOnConfigAndStartupErrors"},
+		adoptiontest.RequiredTest{Package: "example.org/acme/services/inventory/events/cmd/subscriber", Test: "TestRunRejectsInvalidConfig"},
+	)
 
 	checks := []struct {
 		name     string
@@ -136,13 +123,20 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 			name:     "inventory-inbox-reconcile",
 			pkg:      "./services/inventory/events/cmd/inbox-reconcile",
 			required: []string{"github.com/nats-io/nats.go"},
-			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/services/payments/httpprovider"},
+			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
 		},
 	}
 
 	for _, tc := range checks {
 		deps := adoptiontest.Paths(strings.Fields(run(t, dir, "go", "list", "-mod=readonly", "-deps", tc.pkg)))
-		deps.Reject(t, append([]string{"example.com/backend", "example.com/backend/"}, tc.forbid...)...)
+		deps.Reject(t, "example.com/backend", "example.com/backend/")
+		for _, bad := range tc.forbid {
+			if strings.HasSuffix(bad, "/") {
+				deps.Reject(t, bad)
+			} else {
+				deps.Reject(t, bad, bad+"/")
+			}
+		}
 		outBin := filepath.Join(binDir, tc.name)
 		run(t, dir, "go", "build", "-mod=readonly", "-o", outBin, tc.pkg)
 		info := adoptiontest.Binary(t, outBin)
@@ -173,58 +167,6 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 		len(payPlan.Roles) != 2 || payPlan.Roles[0] != "app" || payPlan.Roles[1] != "worker" ||
 		payPlan.River == nil || payPlan.River.Line != "main" || payPlan.River.Target < 1 {
 		t.Fatalf("unexpected payments-migrate --plan output: %s (err=%v)", payPlanRaw, err)
-	}
-}
-
-func assertAdoptedTestEvents(t *testing.T, rawJSON string, required map[string][]string) {
-	t.Helper()
-	type testEvent struct {
-		Action  string `json:"Action"`
-		Package string `json:"Package"`
-		Test    string `json:"Test"`
-		Output  string `json:"Output"`
-	}
-	actions := make(map[string]map[string][]string)
-	empty := make(map[string]bool)
-	scanner := bufio.NewScanner(strings.NewReader(rawJSON))
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var ev testEvent
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			t.Fatalf("parse test event %q: %v", line, err)
-		}
-		if ev.Action == "output" && ev.Test == "" && strings.HasSuffix(ev.Output, "\t"+ev.Package+"\t[no test files]\n") {
-			empty[ev.Package] = true
-		}
-		if ev.Action == "skip" && (ev.Test != "" || !empty[ev.Package]) {
-			t.Fatalf("unexpected skipped test in adopted saga module: pkg=%s test=%s", ev.Package, ev.Test)
-		}
-		if ev.Action == "fail" {
-			t.Fatalf("unexpected failed test in adopted saga module: pkg=%s test=%s", ev.Package, ev.Test)
-		}
-		if ev.Test == "" {
-			continue
-		}
-		if ev.Action == "run" || ev.Action == "pass" {
-			if actions[ev.Package] == nil {
-				actions[ev.Package] = make(map[string][]string)
-			}
-			actions[ev.Package][ev.Test] = append(actions[ev.Package][ev.Test], ev.Action)
-		}
-	}
-	check(t, scanner.Err())
-	for pkg, tests := range required {
-		gotPkg := actions[pkg]
-		for _, name := range tests {
-			seq := gotPkg[name]
-			if len(seq) != 2 || seq[0] != "run" || seq[1] != "pass" {
-				t.Fatalf("adopted test %s.%s actions=%v, want [run pass]", pkg, name, seq)
-			}
-		}
 	}
 }
 

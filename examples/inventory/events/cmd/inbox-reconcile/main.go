@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -61,7 +62,7 @@ func main() {
 func run(parent context.Context, file string, register bool, start uint64, window time.Duration) (report reconcile.Report, err error) {
 	var cfg config
 	if file == "" || register != (start > 0) || window < 0 || recovery.Load(file, &cfg) != nil ||
-		cfg.LogicalConsumer == "" || cfg.Durable == "" || cfg.Generation == "" {
+		strings.TrimSpace(cfg.LogicalConsumer) == "" || strings.TrimSpace(cfg.Durable) == "" || strings.TrimSpace(cfg.Generation) == "" {
 		return report, reconcile.ErrSubscription
 	}
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)

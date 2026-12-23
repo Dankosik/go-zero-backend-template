@@ -2,6 +2,7 @@ package correlation_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -34,6 +35,26 @@ func TestOperationContextRespectsCallerReserve(t *testing.T) {
 	wantBounded := parentLimit.Add(-correlation.CallerReserve)
 	if !gotBounded.Equal(wantBounded) {
 		t.Fatalf("bounded deadline = %v, want %v", gotBounded, wantBounded)
+	}
+
+	looseParent, stopLoose := context.WithDeadline(t.Context(), time.Now().Add(5*time.Second))
+	defer stopLoose()
+	capped, stopCapped := correlation.OperationContext(looseParent, 150*time.Millisecond)
+	defer stopCapped()
+	gotCapped, ok := capped.Deadline()
+	if !ok {
+		t.Fatal("expected capped deadline")
+	}
+	if remaining := time.Until(gotCapped); remaining <= 0 || remaining > 200*time.Millisecond {
+		t.Fatalf("loose parent capped remaining = %v, want <= 200ms", remaining)
+	}
+
+	tightParent, stopTight := context.WithDeadline(t.Context(), time.Now().Add(correlation.CallerReserve/2))
+	defer stopTight()
+	expired, stopExpired := correlation.OperationContext(tightParent, time.Second)
+	defer stopExpired()
+	if !errors.Is(expired.Err(), context.DeadlineExceeded) {
+		t.Fatalf("sub-reserve parent err = %v, want DeadlineExceeded", expired.Err())
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
+	"github.com/riverqueue/river"
 
 	"example.com/backend/examples/inventory/events/subscriber"
 	"example.com/backend/examples/inventory/internal/stock"
@@ -1667,7 +1668,7 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 
 		if _, err := e.invAdmin.Exec(ctx, `CREATE OR REPLACE FUNCTION app.saga_busy_pause() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
-			PERFORM pg_sleep(0.18);
+			PERFORM pg_sleep(0.14);
 			RETURN NEW;
 		END;
 		$$`); err != nil {
@@ -1765,39 +1766,39 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 	t.Run("legacy_payment_without_order_id_fails_closed", func(t *testing.T) {
 		legacyPayID := uuid.Must(uuid.NewV7())
 		legacyResID := uuid.Must(uuid.NewV7())
-		if _, err := e.payAdmin.Exec(ctx, `INSERT INTO app.payments
+		ins, err := jobenqueue.NewInserter()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := e.payAdmin.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = postgres.Rollback(ctx, tx) }()
+		if _, err := tx.Exec(ctx, `INSERT INTO app.payments
 			(payment_id, tenant_id, principal_id, reservation_id, order_id, amount_minor, currency, payment_token, pay_by)
 			VALUES ($1, $2, $3, $4, NULL, 1200, 'USD', 'tok_legacy', now() + interval '5 minutes')`,
 			legacyPayID, tenant, buyer.PrincipalID, legacyResID); err != nil {
 			t.Fatal(err)
 		}
-		onSettled, err := outcome.NewOnSettledTx()
-		if err != nil {
+		if _, err := ins.InsertTx(ctx, tx, payenqueue.Args{PaymentID: legacyPayID.String()}, &river.InsertOpts{Queue: payenqueue.Queue}); err != nil {
 			t.Fatal(err)
 		}
-		tx, err := e.payWorkerPool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-		if err != nil {
+		if err := postgres.Commit(ctx, tx); err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = postgres.Rollback(ctx, tx) }()
-		err = onSettled(ctx, tx, payworker.Outcome{
-			EventID:          uuid.Must(uuid.NewV7()).String(),
-			TenantID:         tenant.String(),
-			PaymentID:        legacyPayID.String(),
-			ReservationID:    legacyResID.String(),
-			OrderID:          "",
-			Status:           provider.StatusSucceeded,
-			ProviderName:     "simpay",
-			ProviderChargeID: "chg_legacy_no_order",
-			EvidenceSource:   payworker.EvidenceProviderDirect,
-			DecidedAt:        time.Now().UTC(),
-		})
-		if !errors.Is(err, outcome.ErrInvalid) {
-			t.Fatalf("legacy OnSettledTx without order_id = %v, want outcome.ErrInvalid", err)
+
+		w := startProc(t, e.payWorkerBin, "-f", e.paymentsWorkerConfig(t, e.sim.Config()))
+		e.waitCond(t, ctx, e.payAdmin, `SELECT EXISTS (
+			SELECT FROM app.river_job
+			WHERE queue = 'payments' AND args->>'payment_id' = $1 AND state = 'cancelled' AND attempt = 1
+		)`, legacyPayID.String())
+		w.stop(t, false)
+
+		if !strings.Contains(w.logs.String(), "payment_reconciliation_required") {
+			t.Fatalf("expected payment_reconciliation_required cancel reason in worker logs:\n%s", w.logs.String())
 		}
-		if err := postgres.Rollback(ctx, tx); err != nil {
-			t.Fatal(err)
-		}
+		e.assertSimulatorExact(t, ctx, legacyResID, 0, 0, 0)
 		e.assertPaymentRows(t, ctx, legacyPayID.String(), "pending", 0, 0)
 	})
 }

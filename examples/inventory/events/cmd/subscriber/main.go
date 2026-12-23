@@ -55,9 +55,9 @@ func run(ctx context.Context, cfg Config) (err error) {
 		}
 		return err
 	}
+	defer pool.Close()
 	stopPoolMetrics := postgres.ObservePool(pool, "worker")
 	defer stopPoolMetrics()
-	defer pool.Close()
 
 	client, err := jetstream.Open(startup, cfg.JetStream)
 	if err != nil {
