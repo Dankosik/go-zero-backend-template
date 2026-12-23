@@ -78,6 +78,10 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 			web.Problem(w, http.StatusForbidden)
 			return
 		}
+		if r.URL.RawQuery != "" {
+			web.Problem(w, http.StatusBadRequest)
+			return
+		}
 		key, err := idempotency.Key(r.Header)
 		if err != nil {
 			web.Problem(w, http.StatusBadRequest)

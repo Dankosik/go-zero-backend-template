@@ -434,6 +434,14 @@ func TestBookingProtectedHTTPBoundary(t *testing.T) {
 	}
 
 	createKey := uuid.NewString()
+	queryPost := newReq(http.MethodPost, reservations+"?room=R2", writeTok("employee"), strings.NewReader(`{"room":"R1"}`))
+	queryPost.Header.Set("Content-Type", "application/json")
+	queryPost.Header.Set("Idempotency-Key", `"`+createKey+`"`)
+	doProblem(queryPost, http.StatusBadRequest, "invalid_request", "")
+	if rows := countRows(); rows != 0 || p.TokenExchanges() != 0 {
+		t.Fatalf("POST with query created %d reservations and exchanged %d tokens", rows, p.TokenExchanges())
+	}
+
 	createReq := newReq(http.MethodPost, reservations, writeTok("employee"), strings.NewReader(`{"room":"R1"}`))
 	createReq.Header.Set("Content-Type", "application/json")
 	createReq.Header.Set("Idempotency-Key", `"`+createKey+`"`)
@@ -490,11 +498,6 @@ func TestBookingProtectedHTTPBoundary(t *testing.T) {
 		req.Header.Set("Idempotency-Key", `"`+uuid.NewString()+`"`)
 		doProblem(req, http.StatusBadRequest, "invalid_request", "")
 	}
-
-	queryPost := newReq(http.MethodPost, reservations+"?room=R2", writeTok("employee"), strings.NewReader(`{"room":"R2"}`))
-	queryPost.Header.Set("Content-Type", "application/json")
-	queryPost.Header.Set("Idempotency-Key", `"`+uuid.NewString()+`"`)
-	doProblem(queryPost, http.StatusBadRequest, "invalid_request", "")
 
 	noKeyPost := newReq(http.MethodPost, reservations, writeTok("employee"), strings.NewReader(`{"room":"R2"}`))
 	noKeyPost.Header.Set("Content-Type", "application/json")
