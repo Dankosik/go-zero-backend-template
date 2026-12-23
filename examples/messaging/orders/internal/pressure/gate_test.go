@@ -53,28 +53,33 @@ func TestPublishStatusLeavesOtherFilesIntact(t *testing.T) {
 	if files, err := os.ReadDir(dir); err != nil || len(files) != 3 {
 		t.Fatalf("failed publication left temporary files: %v, %v", files, err)
 	}
+}
 
-	lockedDir := filepath.Join(dir, "locked")
-	if err := os.Mkdir(lockedDir, 0o700); err != nil {
+func TestPublishStatusPreservesReadersOnEncodingError(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "status")
+	const original = `{"Reason":"healthy","Limit":5}`
+	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o700) })
-	lockedPath := filepath.Join(lockedDir, "status")
-	if !writeStatus(lockedPath, status{Reason: "healthy", Limit: 5}) {
-		t.Fatal("initial status write in locked dir failed")
-	}
-	if err := os.Chmod(lockedDir, 0o500); err != nil {
+	previous, err := os.Open(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if writeStatus(lockedPath, status{Reason: "disk", Limit: 0}) {
-		t.Fatal("replaced status in read-only directory")
+	defer func() { _ = previous.Close() }()
+
+	invalidTime := time.Date(10000, time.January, 1, 0, 0, 0, 0, time.UTC)
+	if writeStatus(path, status{SampledAt: invalidTime, Reason: "disk"}) {
+		t.Fatal("published a timestamp outside the RFC 3339 year range")
 	}
-	var retained status
-	if !read(lockedPath, &retained) || retained.Reason != "healthy" || retained.Limit != 5 {
-		t.Fatalf("failed replacement altered prior status: %+v", retained)
+	if data, err := os.ReadFile(path); err != nil || string(data) != original {
+		t.Errorf("changed published status: %q, %v", data, err)
 	}
-	if files, err := os.ReadDir(lockedDir); err != nil || len(files) != 1 || files[0].Name() != "status" {
-		t.Fatalf("failed replacement left temporary files in locked dir: %v, %v", files, err)
+	if data, err := io.ReadAll(previous); err != nil || string(data) != original {
+		t.Errorf("changed status for an existing reader: %q, %v", data, err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 1 || files[0].Name() != "status" {
+		t.Errorf("failed publication left temporary files: %v, %v", files, err)
 	}
 }
 

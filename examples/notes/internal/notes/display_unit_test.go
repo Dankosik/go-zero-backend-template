@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -99,6 +100,7 @@ ListenOn: 127.0.0.1:8080
 TimeoutMillis: 1600
 MaxConcurrent: 32
 MaxBytes: 4096
+TrustedClock: true
 Postgres:
   Address: 127.0.0.1:5432
   Database: notes
@@ -117,13 +119,10 @@ Postgres:
 	if err := local.LoadWithOptional(path, &omitted); err != nil {
 		t.Fatalf("LoadWithOptional rejected valid notes config with omitted Cache: %v", err)
 	}
-	if omitted.Postgres == nil || omitted.Postgres.Database != "notes" || omitted.Cache != nil {
-		t.Fatalf("unexpected loaded optional blocks: postgres=%+v cache=%+v", omitted.Postgres, omitted.Cache)
+	if omitted.Postgres == nil || omitted.Postgres.Database != "notes" || omitted.Cache != nil || !omitted.TrustedClock {
+		t.Fatalf("unexpected loaded configuration: %+v", omitted)
 	}
 
-	if err := os.WriteFile(path, []byte(base+"TrustedClock: true\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	if err := run(path, 1, 7, func() bool { return true }); !errors.Is(err, display.ErrConfig) {
 		t.Fatalf("run with omitted Cache and TrustedClock returned %v, want display.ErrConfig", err)
 	}
@@ -131,7 +130,7 @@ Postgres:
 	for name, content := range map[string]string{
 		"second_document": base + "---\nMaxBytes: 512\n",
 		"unknown_field":   base + "ExtraField: 1\n",
-		"invalid_profile": "Profile: production\nListenOn: 127.0.0.1:8080\nTimeoutMillis: 1600\nMaxConcurrent: 32\nMaxBytes: 4096\n",
+		"invalid_profile": strings.Replace(base, "Profile: local", "Profile: production", 1),
 	} {
 		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
@@ -140,8 +139,8 @@ Postgres:
 		if err := local.LoadWithOptional(path, &bad); err == nil {
 			t.Errorf("%s: LoadWithOptional accepted invalid notes config", name)
 		}
-		if err := run(path, 1, 7, func() bool { return true }); err == nil {
-			t.Errorf("%s: run accepted invalid notes config", name)
+		if err := run(path, 1, 7, func() bool { return true }); err == nil || errors.Is(err, display.ErrConfig) {
+			t.Errorf("%s: expected configuration rejection before cache setup, got %v", name, err)
 		}
 	}
 }
