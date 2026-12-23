@@ -6,7 +6,7 @@ conflict, the next statement reads the committed UUID. A later request or a
 Bearer token for an unknown customer cannot register anyone.
 
 [booking.NewProtectedAPI](booking.go) mounts the [routes](booking.api) on a
-TLS 1.3 go-zero server (`web.NewProtectedWithMiddleware`) that requires a Bearer
+TLS 1.3 go-zero server (`web.NewProtected`) that requires a Bearer
 token for `booking-api` from client `booking-web` with scope `booking.read`,
 including on `404` and `405` responses. [cmd/api](cmd/api/main.go) runs this
 server from [booking.yaml](cmd/api/booking.yaml) via [internal/app](internal/app/server.go).

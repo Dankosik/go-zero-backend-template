@@ -103,9 +103,9 @@ type TLS struct {
 	KeyFile  string
 }
 
-type Verifier struct {
-	Ready        func(context.Context) bool
-	Authenticate func(*http.Request) (*http.Request, error)
+type Auth struct {
+	Ready      func(context.Context) bool
+	Middleware rest.Middleware
 }
 
 var (
@@ -140,36 +140,27 @@ func New(name string, c local.Config, ready func(context.Context) bool) (*Server
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	return newServer(rest.RestConf{ServiceConf: c.Service(name)}, c.Server(), nil, nil, ready)
+	return newServer(rest.RestConf{ServiceConf: c.Service(name)}, c.Server(), nil, false, nil, ready)
 }
 
 func NewNoStore(name string, c local.Config, ready func(context.Context) bool) (*Server, error) {
-	s, err := New(name, c, ready)
-	if err != nil {
+	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	s.noStore = true
-	return s, nil
+	return newServer(rest.RestConf{ServiceConf: c.Service(name)}, c.Server(), nil, true, nil, ready)
 }
 
-func NewProtected(ctx context.Context, name string, c local.Server, files TLS, verifier Verifier, ready func(context.Context) bool) (*Server, error) {
-	if verifier.Authenticate == nil {
-		return nil, ErrTrust
-	}
-	return NewProtectedWithMiddleware(ctx, name, c, files, verifier.protect, verifier.Ready, ready)
-}
-
-func NewProtectedWithMiddleware(ctx context.Context, name string, c local.Server, files TLS, authenticate rest.Middleware, trustReady, ready func(context.Context) bool) (*Server, error) {
+func NewProtected(ctx context.Context, name string, c local.Server, files TLS, auth Auth, ready func(context.Context) bool) (*Server, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err := ValidateHTTPS(c); err != nil {
 		return nil, err
 	}
-	if trustReady == nil || authenticate == nil {
+	if auth.Ready == nil || auth.Middleware == nil {
 		return nil, ErrTrust
 	}
-	usable := trustReady(ctx)
+	usable := auth.Ready(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -194,14 +185,14 @@ func NewProtectedWithMiddleware(ctx context.Context, name string, c local.Server
 		return nil, err
 	}
 	conf := rest.RestConf{ServiceConf: c.Service(name), CertFile: files.CertFile, KeyFile: files.KeyFile}
-	return newServer(conf, c, &cert, authenticate, func(ctx context.Context) bool {
-		return trustReady(ctx) && (ready == nil || ready(ctx))
+	return newServer(conf, c, &cert, true, auth.Middleware, func(ctx context.Context) bool {
+		return auth.Ready(ctx) && (ready == nil || ready(ctx))
 	})
 }
 
-func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, authenticate rest.Middleware, ready func(context.Context) bool) (*Server, error) {
+func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, noStore bool, authenticate rest.Middleware, ready func(context.Context) bool) (*Server, error) {
 	address := netip.MustParseAddrPort(c.ListenOn)
-	s := &Server{config: c, identity: identity, noStore: authenticate != nil}
+	s := &Server{config: c, identity: identity, noStore: noStore}
 	admission := s.admit(authenticate)
 	onMiss := s.observe
 	if authenticate != nil {
@@ -264,23 +255,6 @@ func draining() bool {
 		return true
 	default:
 		return false
-	}
-}
-
-func (v Verifier) protect(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		authenticated, err := v.Authenticate(r)
-		switch {
-		case errors.Is(err, ErrTrust):
-			failure(http.StatusServiceUnavailable)(w, r)
-		case err != nil:
-			failure(http.StatusInternalServerError)(w, r)
-		case authenticated == nil:
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			failure(http.StatusUnauthorized)(w, r)
-		default:
-			next(w, authenticated)
-		}
 	}
 }
 

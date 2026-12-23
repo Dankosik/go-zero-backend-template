@@ -520,7 +520,7 @@ func TestKeycloakDelegation(t *testing.T) {
 	{
 		r := httptestRequest(ctx, readTok)
 		w := &noopWriter{h: make(http.Header)}
-		readBearer(func(_ http.ResponseWriter, r *http.Request) { readCtxCh <- r.Context() })(w, r)
+		readBearer.Middleware(func(_ http.ResponseWriter, r *http.Request) { readCtxCh <- r.Context() })(w, r)
 	}
 	if len(readCtxCh) == 0 {
 		t.Fatal("readBearer rejected read-only token")

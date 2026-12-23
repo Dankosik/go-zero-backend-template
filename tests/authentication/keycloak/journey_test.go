@@ -75,7 +75,7 @@ func (app replica) bearer(t *testing.T, token string, want int) {
 	r := httptest.NewRequest(http.MethodGet, "/v1/read", http.NoBody)
 	r.Header.Set("Authorization", "Bearer "+token)
 	w := httptest.NewRecorder()
-	auth(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })(w, r)
+	auth.Middleware(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })(w, r)
 	if w.Code != want {
 		t.Fatalf("Bearer HTTP %d, want %d", w.Code, want)
 	}

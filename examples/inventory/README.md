@@ -53,7 +53,7 @@ go build -mod=readonly -o "$bin/migrate" "./$app/cmd/migrate"
 (cd "$app" && "$bin/migrate" --plan)
 ```
 
-Supply your own `stock.Authorizer`, caller authentication (`handler.Authenticate`), stock catalog seeding and server wiring (`web.NewProtectedWithMiddleware`). Provision PostgreSQL with [deploy/postgres.sql](../../deploy/postgres.sql) using `-v owner=inventory -v roles=app`. Set `DATA_ADDRESS`, `DATA_CA_FILE` and `DATA_PASSWORD_FILE` for `inventory_migrator`. Run `(cd "$app" && "$bin/migrate")` to apply the schema and run `verify.sql` before granting `CONNECT` on `inventory` to `inventory_app`.
+Supply your own `stock.Authorizer`, caller authentication (`handler.Authenticate`), stock catalog seeding and server wiring (`web.NewProtected`). Provision PostgreSQL with [deploy/postgres.sql](../../deploy/postgres.sql) using `-v owner=inventory -v roles=app`. Set `DATA_ADDRESS`, `DATA_CA_FILE` and `DATA_PASSWORD_FILE` for `inventory_migrator`. Run `(cd "$app" && "$bin/migrate")` to apply the schema and run `verify.sql` before granting `CONNECT` on `inventory` to `inventory_app`.
 
 ### Inventory and Payments Saga
 
