@@ -103,6 +103,7 @@ func isForbiddenServingDep(dep string) bool {
 	for _, prefix := range []string{
 		"github.com/pressly/goose/",
 		"github.com/nats-io/nats.go",
+		module + "internal/platform/jobs/repair",
 		module + "internal/platform/mail/template",
 		module + "internal/platform/mail/worker",
 		module + "internal/platform/mail/resend",
