@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -2068,6 +2070,256 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		if _, err := payrecover.Run(ctx, workerPool, swappedSecond, recHandler); !errors.Is(err, payrecover.ErrConflict) {
 			t.Fatalf("swapped actor/reason on second payment replay returned %v, want ErrConflict", err)
 		}
+	})
+
+	t.Run("recoveryReplaySettledTransitionProviderRedactionAndInterrupt", func(t *testing.T) {
+		const providerMarker = "private-payment-provider-response-marker"
+		liveClient, err := httpprovider.New(sim.Config())
+		check(t, err)
+		recHandler := payrecover.Handler{
+			Provider:           liveClient,
+			Verify:             opClient.VerifyCharge,
+			OnSettledTx:        payworker.RecordFactTx,
+			CheckAccess:        payworker.CheckFactAccess,
+			DispatchSettleWait: 10 * time.Millisecond,
+		}
+
+		resID, orderID := uuid.NewString(), uuid.NewString()
+		acc, _, err := paySvc.StartPayment(ctx, actor, uuid.NewString(), svc.StartRequest{
+			ReservationID: resID, OrderID: orderID, AmountMinor: 3750, Currency: "USD", PaymentToken: "tok_synth_ok",
+		})
+		check(t, err)
+		_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET max_attempts=2 WHERE args @> jsonb_build_object('payment_id', $1::text)`, acc.PaymentID)
+		check(t, err)
+		sim.QueueCharge(acc.PaymentID, paymenttest.ChargeAction{DropAfterCommit: true})
+		sim.QueueInquiry(acc.PaymentID, paymenttest.InquiryAction{Status: http.StatusServiceUnavailable, ErrorCode: "upstream_down"})
+		runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+			`SELECT status='uncertain' AND dispatch_count=1 FROM app.payments WHERE payment_id=$1`, acc.PaymentID)
+		_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args @> jsonb_build_object('payment_id', $1::text)`, acc.PaymentID)
+		check(t, err)
+		runWorkerUntil(t, ctx, payAdmin, workerPool, liveClient, 50*time.Millisecond,
+			`SELECT p.status='needs_reconciliation' AND j.state='cancelled'
+				FROM app.payments p JOIN app.river_job j ON j.args @> jsonb_build_object('payment_id', p.payment_id::text)
+				WHERE p.payment_id=$1`, acc.PaymentID)
+		charges, err := sim.ChargesForReference(ctx, acc.PaymentID)
+		check(t, err)
+		if len(charges) != 1 {
+			t.Fatalf("expected 1 charge, got %d", len(charges))
+		}
+
+		if _, err := payrecover.Run(ctx, workerPool, payrecover.Approval{
+			ID: uuid.NewString(), PaymentID: acc.PaymentID, Action: payrecover.ActionConfirmSucceeded,
+			Actor: "ops-pay", Reason: "unverified new success must fail", EvidenceRef: "inc-unverified",
+			ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 1,
+			ExpectedJobState: "cancelled", ExpectedJobAttempt: 2,
+			ProviderName: "simpay", ProviderChargeID: charges[0].ID, RequireProviderCheck: false,
+		}, recHandler); !errors.Is(err, payrecover.ErrIneligible) {
+			t.Fatalf("unverified new transition to succeeded got %v, want ErrIneligible", err)
+		}
+		assertFacts(t, resID, 0, 0)
+		assertCounts(t, resID, 1, 1, 1)
+
+		confirmApp := payrecover.Approval{
+			ID: uuid.NewString(), PaymentID: acc.PaymentID, Action: payrecover.ActionConfirmSucceeded,
+			Actor: "ops-pay", Reason: "verified new transition to succeeded", EvidenceRef: "inc-verified",
+			ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 1,
+			ExpectedJobState: "cancelled", ExpectedJobAttempt: 2,
+			ProviderName: "simpay", ProviderChargeID: charges[0].ID, RequireProviderCheck: true,
+		}
+		dir := t.TempDir()
+		approvalPath := filepath.Join(dir, "approval.json")
+		approvalRaw, err := json.Marshal(confirmApp)
+		check(t, err)
+		check(t, os.WriteFile(approvalPath, approvalRaw, 0o600))
+
+		failProvider := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"` + providerMarker + `"}`))
+		}))
+		defer failProvider.Close()
+		failCAPath := filepath.Join(dir, "fail_ca.crt")
+		check(t, os.WriteFile(failCAPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: failProvider.Certificate().Raw}), 0o600))
+		failKeyPath := filepath.Join(dir, "fail_key")
+		check(t, os.WriteFile(failKeyPath, []byte("op-secret-"+providerMarker+"\n"), 0o600))
+		badCfgPath := filepath.Join(dir, "bad-provider.json")
+		badCfgRaw, err := json.Marshal(map[string]any{
+			"Postgres":     workerCfg,
+			"Operator":     "ops-pay",
+			"ApprovalFile": approvalPath,
+			"Provider":     sim.Config(),
+			"OperatorProvider": map[string]any{
+				"BaseURL":    failProvider.URL,
+				"AccountID":  sim.AccountID,
+				"APIKeyFile": failKeyPath,
+				"CAFile":     failCAPath,
+			},
+			"DispatchSettleWaitMillis": 10,
+		})
+		check(t, err)
+		check(t, os.WriteFile(badCfgPath, badCfgRaw, 0o600))
+
+		var stdout, stderr bytes.Buffer
+		failCmd := exec.CommandContext(ctx, recoverBin, "-f", badCfgPath)
+		failCmd.Stdout, failCmd.Stderr = &stdout, &stderr
+		failErr := failCmd.Run()
+		if failErr == nil || failCmd.ProcessState == nil || failCmd.ProcessState.ExitCode() != 1 || stdout.Len() != 0 ||
+			strings.TrimSpace(stderr.String()) != payrecover.ErrUnavailable.Error() ||
+			strings.Contains(stderr.String(), providerMarker) {
+			t.Fatalf("failing payment provider binary: err=%v stdout=%q stderr=%q", failErr, stdout.String(), stderr.String())
+		}
+
+		blockStarted := make(chan struct{})
+		blockRelease := make(chan struct{})
+		blockingProvider := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(blockStarted)
+			select {
+			case <-blockRelease:
+			case <-r.Context().Done():
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer blockingProvider.Close()
+		defer close(blockRelease)
+		blockCAPath := filepath.Join(dir, "block_ca.crt")
+		check(t, os.WriteFile(blockCAPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: blockingProvider.Certificate().Raw}), 0o600))
+		blockCfgPath := filepath.Join(dir, "block-provider.json")
+		blockCfgRaw, err := json.Marshal(map[string]any{
+			"Postgres":     workerCfg,
+			"Operator":     "ops-pay",
+			"ApprovalFile": approvalPath,
+			"Provider":     sim.Config(),
+			"OperatorProvider": map[string]any{
+				"BaseURL":    blockingProvider.URL,
+				"AccountID":  sim.AccountID,
+				"APIKeyFile": failKeyPath,
+				"CAFile":     blockCAPath,
+			},
+			"DispatchSettleWaitMillis": 10,
+		})
+		check(t, err)
+		check(t, os.WriteFile(blockCfgPath, blockCfgRaw, 0o600))
+
+		stdout.Reset()
+		stderr.Reset()
+		intCmd := exec.CommandContext(ctx, recoverBin, "-f", blockCfgPath)
+		intCmd.Stdout, intCmd.Stderr = &stdout, &stderr
+		check(t, intCmd.Start())
+		select {
+		case <-blockStarted:
+		case <-time.After(5 * time.Second):
+			_ = intCmd.Process.Kill()
+			_ = intCmd.Wait()
+			t.Fatalf("payment-recover did not reach blocking provider; stderr=%q", stderr.String())
+		}
+		check(t, intCmd.Process.Signal(syscall.SIGTERM))
+		intErr := intCmd.Wait()
+		if intErr == nil || intCmd.ProcessState == nil || intCmd.ProcessState.ExitCode() != 1 || stdout.Len() != 0 ||
+			strings.TrimSpace(stderr.String()) != payrecover.ErrUnavailable.Error() ||
+			strings.Contains(stderr.String(), "Got signal") || strings.Contains(stderr.String(), "shutting down...") {
+			t.Fatalf("interrupted payment-recover: err=%v stdout=%q stderr=%q", intErr, stdout.String(), stderr.String())
+		}
+		var decisionsAfterInterrupt int
+		check(t, payAdmin.QueryRow(ctx, `SELECT count(*) FROM app.payment_recovery WHERE payment_id=$1`, acc.PaymentID).Scan(&decisionsAfterInterrupt))
+		if decisionsAfterInterrupt != 0 {
+			t.Fatalf("interrupted payment recovery persisted %d decisions", decisionsAfterInterrupt)
+		}
+		assertFacts(t, resID, 0, 0)
+
+		okCfgPath := filepath.Join(dir, "ok.json")
+		okCfgRaw, err := json.Marshal(map[string]any{
+			"Postgres":                 workerCfg,
+			"Operator":                 "ops-pay",
+			"ApprovalFile":             approvalPath,
+			"Provider":                 sim.Config(),
+			"OperatorProvider":         sim.OperatorConfig(),
+			"DispatchSettleWaitMillis": 10,
+		})
+		check(t, err)
+		check(t, os.WriteFile(okCfgPath, okCfgRaw, 0o600))
+
+		stdout.Reset()
+		stderr.Reset()
+		okCmd := exec.CommandContext(ctx, recoverBin, "-f", okCfgPath)
+		okCmd.Stdout, okCmd.Stderr = &stdout, &stderr
+		check(t, okCmd.Run())
+		if stderr.Len() != 0 {
+			t.Fatalf("successful payment-recover emitted stderr: %q", stderr.String())
+		}
+		var transitioned payrecover.Report
+		check(t, json.Unmarshal(stdout.Bytes(), &transitioned))
+		if transitioned.AlreadyApplied || transitioned.Status != "succeeded" || transitioned.ProviderChargeID != charges[0].ID {
+			t.Fatalf("unexpected new transition report: %+v", transitioned)
+		}
+		assertFacts(t, resID, 1, 0)
+		assertCounts(t, resID, 1, 2, 1)
+
+		offlineHandler := recHandler
+		offlineHandler.Verify = func(context.Context, string, string) (provider.VerifiedCharge, error) {
+			t.Fatal("Verify must not be called when replaying an already committed decision_id")
+			return provider.VerifiedCharge{}, nil
+		}
+		replayed, err := payrecover.Run(ctx, workerPool, confirmApp, offlineHandler)
+		check(t, err)
+		if !replayed.AlreadyApplied || replayed.Status != "succeeded" || len(replayed.Decisions) != 1 {
+			t.Fatalf("unexpected repeated decision report: %+v", replayed)
+		}
+
+		mutatedPath := filepath.Join(dir, "mutated.json")
+		mutatedApp := confirmApp
+		mutatedApp.Reason = "different reason with same decision_id"
+		mutatedRaw, err := json.Marshal(mutatedApp)
+		check(t, err)
+		check(t, os.WriteFile(mutatedPath, mutatedRaw, 0o600))
+		mutatedCfgPath := filepath.Join(dir, "mutated-cfg.json")
+		mutatedCfgRaw, err := json.Marshal(map[string]any{
+			"Postgres":                 workerCfg,
+			"Operator":                 "ops-pay",
+			"ApprovalFile":             mutatedPath,
+			"Provider":                 sim.Config(),
+			"OperatorProvider":         sim.OperatorConfig(),
+			"DispatchSettleWaitMillis": 10,
+		})
+		check(t, err)
+		check(t, os.WriteFile(mutatedCfgPath, mutatedCfgRaw, 0o600))
+		stdout.Reset()
+		stderr.Reset()
+		conflictCmd := exec.CommandContext(ctx, recoverBin, "-f", mutatedCfgPath)
+		conflictCmd.Stdout, conflictCmd.Stderr = &stdout, &stderr
+		conflictErr := conflictCmd.Run()
+		if conflictErr == nil || conflictCmd.ProcessState == nil || conflictCmd.ProcessState.ExitCode() != 1 || stdout.Len() != 0 ||
+			strings.TrimSpace(stderr.String()) != payrecover.ErrConflict.Error() {
+			t.Fatalf("modified same decision_id binary: err=%v stdout=%q stderr=%q", conflictErr, stdout.String(), stderr.String())
+		}
+
+		alreadySettledSame, err := payrecover.Run(ctx, workerPool, payrecover.Approval{
+			ID: uuid.NewString(), PaymentID: acc.PaymentID, Action: payrecover.ActionConfirmSucceeded,
+			Actor: "ops-pay", Reason: "new approval on already settled payment", EvidenceRef: "inc-settled-check",
+			ExpectedStatus: "succeeded", ExpectedDispatchCount: 1, ExpectedInquiryCount: 1,
+			ExpectedJobState: "cancelled", ExpectedJobAttempt: 2,
+			ProviderName: "simpay", ProviderChargeID: charges[0].ID, RequireProviderCheck: false,
+		}, offlineHandler)
+		check(t, err)
+		if !alreadySettledSame.AlreadyApplied || alreadySettledSame.Status != "succeeded" || len(alreadySettledSame.Decisions) != 1 {
+			t.Fatalf("unexpected new approval on already settled payment: %+v", alreadySettledSame)
+		}
+
+		if _, err := payrecover.Run(ctx, workerPool, payrecover.Approval{
+			ID: uuid.NewString(), PaymentID: acc.PaymentID, Action: payrecover.ActionConfirmSucceeded,
+			Actor: "ops-pay", Reason: "conflicting charge id on settled payment", EvidenceRef: "inc-settled-conflict",
+			ExpectedStatus: "succeeded", ExpectedDispatchCount: 1, ExpectedInquiryCount: 1,
+			ExpectedJobState: "cancelled", ExpectedJobAttempt: 2,
+			ProviderName: "simpay", ProviderChargeID: "chg_other_conflict", RequireProviderCheck: false,
+		}, offlineHandler); !errors.Is(err, payrecover.ErrConflict) {
+			t.Fatalf("conflicting charge on settled payment got %v, want ErrConflict", err)
+		}
+
+		var decisionRows int
+		check(t, payAdmin.QueryRow(ctx, `SELECT count(*) FROM app.payment_recovery WHERE payment_id=$1`, acc.PaymentID).Scan(&decisionRows))
+		if decisionRows != 1 {
+			t.Fatalf("expected 1 payment_recovery row after replay and settled checks, got %d", decisionRows)
+		}
+		assertFacts(t, resID, 1, 0)
+		assertCounts(t, resID, 1, 2, 1)
 	})
 
 	t.Run("recordFactTxNullMatrixUTCAndIdempotentReplay", func(t *testing.T) {

@@ -2,21 +2,12 @@ package redrive
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"flag"
-	"fmt"
-	"io"
-	"os"
-	"os/signal"
-	"strings"
-	"syscall"
 	"time"
 
 	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/recovery"
-	"example.com/backend/internal/platform/runtime/safelog"
 )
 
 type config struct {
@@ -35,33 +26,18 @@ type config struct {
 }
 
 func Main(owner string, handler Handler) {
-	safelog.InstallStderr()
-	flags := flag.NewFlagSet("inbox-redrive", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	file := flags.String("f", "", "operator-approved recovery configuration")
-	if flags.Parse(os.Args[1:]) != nil || flags.NArg() != 0 || strings.TrimSpace(*file) == "" {
-		fmt.Fprintln(os.Stderr, ErrDenied)
-		os.Exit(1)
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	report, err := runCommand(ctx, owner, *file, handler)
-	stop()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, publicError(err))
-		os.Exit(1)
-	}
-	raw, err := json.Marshal(report)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, ErrUnavailable)
-		os.Exit(1)
-	}
-	if _, err := os.Stdout.Write(append(raw, '\n')); err != nil {
-		fmt.Fprintln(os.Stderr, ErrUnavailable)
-		os.Exit(1)
-	}
+	recovery.Main(recovery.Command[Report]{
+		Name:    "inbox-redrive",
+		Usage:   "operator-approved recovery configuration",
+		Timeout: 10 * time.Second,
+		Run: func(ctx context.Context, file string) (Report, error) {
+			return runCommand(ctx, owner, file, handler)
+		},
+		PublicError: publicError,
+	})
 }
 
-func runCommand(parent context.Context, owner, file string, handler Handler) (Report, error) {
+func runCommand(ctx context.Context, owner, file string, handler Handler) (Report, error) {
 	var c config
 	if recovery.Load(file, &c) != nil {
 		return Report{}, ErrDenied
@@ -77,8 +53,6 @@ func runCommand(parent context.Context, owner, file string, handler Handler) (Re
 	if err := approval.Validate(); err != nil {
 		return Report{}, err
 	}
-	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
-	defer cancel()
 	pool, err := postgres.NewWorkerPool(ctx, owner, c.Postgres)
 	if err != nil {
 		return Report{}, ErrUnavailable
@@ -89,7 +63,7 @@ func runCommand(parent context.Context, owner, file string, handler Handler) (Re
 
 func publicError(err error) error {
 	switch {
-	case errors.Is(err, ErrDenied):
+	case errors.Is(err, ErrDenied), errors.Is(err, recovery.ErrConfig), errors.Is(err, recovery.ErrUsage):
 		return ErrDenied
 	case errors.Is(err, ErrRolledBack):
 		return ErrRolledBack

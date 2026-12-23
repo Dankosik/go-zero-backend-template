@@ -236,6 +236,18 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 				}
 				runFail(t, tc.denied, "-f", cfgPath)
 			})
+			t.Run("missingConfigFile", func(t *testing.T) {
+				runFail(t, tc.denied, "-f", filepath.Join(t.TempDir(), configMarker+".yaml"))
+			})
+			t.Run("configDirectoryAndFifo", func(t *testing.T) {
+				d := t.TempDir()
+				runFail(t, tc.denied, "-f", d)
+				fifo := filepath.Join(d, configMarker+".fifo")
+				if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runFail(t, tc.denied, "-f", fifo)
+			})
 
 			if tc.usesFile {
 				t.Run("unknownApprovalField", func(t *testing.T) {
@@ -243,6 +255,43 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 					badApproval["unexpected"] = approvalMarker
 					approvalPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "approval.json"), badApproval, 0o600)
 					cfgPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "cfg.json"), tc.makeConfig(t, "127.0.0.1:1", approvalPath, ""), 0o600)
+					runFail(t, tc.denied, "-f", cfgPath)
+				})
+				t.Run("secondApprovalDocument", func(t *testing.T) {
+					raw, err := json.Marshal(tc.makeApprove())
+					if err != nil {
+						t.Fatal(err)
+					}
+					approvalPath := filepath.Join(t.TempDir(), "two-approvals.json")
+					if err := os.WriteFile(approvalPath, append(append(raw, '\n'), raw...), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					cfgPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "cfg.json"), tc.makeConfig(t, "127.0.0.1:1", approvalPath, ""), 0o600)
+					runFail(t, tc.denied, "-f", cfgPath)
+				})
+				t.Run("approvalPermissionsAndType", func(t *testing.T) {
+					for _, badMode := range []os.FileMode{0o444, 0o640} {
+						approvalPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "approval.json"), tc.makeApprove(), 0o600)
+						if err := os.Chmod(approvalPath, badMode); err != nil {
+							t.Fatal(err)
+						}
+						cfgPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "cfg.json"), tc.makeConfig(t, "127.0.0.1:1", approvalPath, ""), 0o600)
+						runFail(t, tc.denied, "-f", cfgPath)
+					}
+					d := t.TempDir()
+					fifo := filepath.Join(d, "approval.fifo")
+					if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					cfgPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "cfg.json"), tc.makeConfig(t, "127.0.0.1:1", fifo, ""), 0o600)
+					runFail(t, tc.denied, "-f", cfgPath)
+				})
+				t.Run("operatorActorMismatchBeforeBuild", func(t *testing.T) {
+					approvalPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "approval.json"), tc.makeApprove(), 0o600)
+					missingKey := filepath.Join(t.TempDir(), providerMarker+".key")
+					cfg := tc.makeConfig(t, "127.0.0.1:1", approvalPath, missingKey)
+					cfg["Operator"] = "different-operator"
+					cfgPath := writeRecoveryJSON(t, filepath.Join(t.TempDir(), "cfg.json"), cfg, 0o600)
 					runFail(t, tc.denied, "-f", cfgPath)
 				})
 				t.Run("dependencyBuildFailureRedactsNestedError", func(t *testing.T) {
