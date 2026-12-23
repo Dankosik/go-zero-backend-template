@@ -6,7 +6,7 @@
 
 ## Package layout
 
-* [enqueue](enqueue/) (`mailenqueue`) provides `Spec`, `Args`, `RecordTx`, `AccessSQL` and [schema.sql](enqueue/schema.sql). Use [enqueue.NewInserter](../jobs/enqueue/client.go) in both API and Inbox producers. Its insert middleware attaches `traceparent` and `op_ref` once. The mail producer has no provider dependencies.
+* [enqueue](enqueue/) (`mailenqueue`) provides `Spec`, `Args`, `RecordTx`, `AccessSQL` and [schema.sql](enqueue/schema.sql) (enforcing `attempt_count = 0` and `uncertain_since IS NULL` for every `pending` delivery across Booking Jobs, Invitations Jobs and [Event Mail](../../../examples/invitations/events/mail/README.md#upgrade-and-pending-delivery-invariant), verified in [mail_schema_test.go](../../../tests/messaging/database/mail_schema_test.go)). Use [enqueue.NewInserter](../jobs/enqueue/client.go) in both API and Inbox producers. Its insert middleware attaches `traceparent` and `op_ref` once. The mail producer has no provider dependencies.
 * [template](template/) (`mailtemplate`): versioned `text/template` and `html/template` sets with `missingkey=error`, HTML escaping, CRLF subject rejection and body size caps. Treat shipped versions as immutable; add a new version instead of editing an active one in place.
 * [worker](worker/) accepts exactly one preparation path. Local `PrepareTx` reads and locks the source inside the delivery claim transaction. Remote `Prepare` calls the source before opening that transaction. Both paths check the deadline, deduplication scope and request hash under the delivery lock. The provider call runs after commit. A second transaction stores its result and completes the River job on acceptance. An uncertain commit requires reconciliation.
 * [resend](resend/): Resend HTTPS `POST /emails` transport on standard `net/http` with verified TLS, explicit non-secret `AccountID` for `DedupeScope()`, disabled redirects, `httpReq.GetBody = nil`, explicit `User-Agent`, `Idempotency-Key`, `X-Entity-Ref-ID`, tags and a 22-hour safe replay budget inside Resend's 24-hour key retention, plus operator-only `Retrieve` and `VerifyDelivery` helpers for `GET /emails/{id}`.
@@ -35,7 +35,7 @@ type Transport interface {
 
 | Outcome | Database status | River state | Operator action |
 | --- | --- | --- | --- |
-| Queued before first `Tx 1` commit | `pending` (`attempt_count = 0`, `river_job_id IS NULL`) | `available` / `scheduled` / `retryable` / `discarded` | Fix DB/worker health; if `discarded` before `send_by`, run `mailrecover` `retry`. |
+| Queued before first `Tx 1` commit | `pending` (`attempt_count = 0`, `uncertain_since IS NULL`, `river_job_id IS NULL`) | `available` / `scheduled` / `retryable` / `discarded` | Fix DB/worker health; if `discarded` before `send_by`, run `mailrecover` `retry`. |
 | Active external call or `Tx 2` failure | `dispatching` (`active_attempt_id IS NOT NULL`, `uncertain_since` may be `NULL`) | `running` / `retryable` / `discarded` | Never mutate while `running`. Once `discarded`, treat as uncertain (`retry_idempotent` inside window or reconcile). |
 | Accepted (`200 OK`) | `accepted` (`provider_message_id` set) | `completed` | Optional `GET /emails/{id}` with separate operator credential to inspect `last_event`. |
 | Revoked or expired before uncertain send | `cancelled` (`uncertain_since IS NULL`) | `completed` | None; terminal local decision (or `reissue` after expiry if authorized). |
