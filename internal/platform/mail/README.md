@@ -32,6 +32,8 @@ type Transport interface {
 
 `Prepare` constructs and hashes the exact outbound payload (including transport-level defaults such as `From` and fallback `ReplyTo`) so `Tx 1` and the HTTP call cannot diverge. Set `IdempotencyWindow()` to `0` (and `DedupeScope()` to `""`) for transports without provider-side idempotency keys (such as Yandex Cloud Postbox `SendEmail` or SMTP). The shared worker rejects positive windows without a non-empty `DedupeScope()` at startup and automatically escalates lost replies to `needs_reconciliation` without modifying business rules or SQL.
 
+For a known failure, return a `*mailworker.SendError` from `Outbound.Send`, for example `&mailworker.SendError{Kind: mailworker.OutcomeRateLimited}`. The worker derives the [reason](worker/errors.go) from `Kind` even when the error is wrapped. It uses that same reason for the delivery and the River attempt. Unknown kinds and unclassified send errors default to `mail_unconfirmed`. Use a rejection or pre-acceptance refusal only when the provider guarantees it did not accept the message. An earlier uncertain attempt still requires the replay checks above.
+
 ## Failure classification and operator inspection
 
 | Outcome | Database status | River state | Operator action |

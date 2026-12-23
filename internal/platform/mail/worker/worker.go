@@ -40,38 +40,6 @@ const (
 	DefaultShutdown       = 10 * time.Second
 )
 
-type OutcomeKind int
-
-const (
-	OutcomeRejectedPermanent OutcomeKind = iota + 1
-	OutcomeRetryableConfig
-	OutcomeRateLimited
-	OutcomeUnavailable
-	OutcomeConcurrent
-	OutcomeConflict
-	OutcomeUnconfirmed
-	OutcomeInvalidReply
-)
-
-type SendError struct {
-	Kind OutcomeKind
-	Code error
-}
-
-func (e *SendError) Error() string {
-	if e == nil || e.Code == nil {
-		return ErrUnconfirmed.Error()
-	}
-	return e.Code.Error()
-}
-
-func (e *SendError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
-	return e.Code
-}
-
 type ProviderRequest struct {
 	IdempotencyKey string `json:"idempotency_key"`
 	To             string `json:"to"`
@@ -623,7 +591,7 @@ func (w *Worker) finishAttempt(ctx context.Context, job *river.Job[mailenqueue.A
 	}
 
 	if sendErr == nil && (res.ProviderName == "" || res.ProviderMessageID == "") {
-		sendErr = &SendError{Kind: OutcomeInvalidReply, Code: ErrInvalidReply}
+		sendErr = &SendError{Kind: OutcomeInvalidReply}
 	}
 	if sendErr == nil {
 		return w.finishAcceptedAttempt(ctx, persistCtx, tx, job, deliveryID, attemptID, res)
@@ -660,9 +628,10 @@ func (w *Worker) finishAcceptedAttempt(ctx, persistCtx context.Context, tx pgx.T
 }
 
 func (w *Worker) finishFailedAttempt(persistCtx context.Context, tx pgx.Tx, deliveryID, attemptID uuid.UUID, hadUncertain bool, sendErr error) error {
-	kind, code := classifySendError(sendErr)
-	switch kind {
-	case OutcomeRejectedPermanent:
+	failure, _ := errors.AsType[*SendError](sendErr)
+	code := failure.reason()
+	switch code {
+	case ErrRejected:
 		status := "failed_permanent"
 		finalCode := code
 		if hadUncertain {
@@ -676,7 +645,7 @@ func (w *Worker) finishFailedAttempt(persistCtx context.Context, tx pgx.Tx, deli
 				finalized_at = clock_timestamp()
 			WHERE delivery_id = $1 AND active_attempt_id = $4`,
 			river.JobCancel(finalCode), deliveryID, status, finalCode.Error(), attemptID)
-	case OutcomeConflict:
+	case ErrConflict:
 		return commitDeliveryUpdate(persistCtx, tx, `UPDATE app.mail_deliveries
 			SET status = 'needs_reconciliation',
 				active_attempt_id = NULL,
@@ -685,7 +654,7 @@ func (w *Worker) finishFailedAttempt(persistCtx context.Context, tx pgx.Tx, deli
 				finalized_at = clock_timestamp()
 			WHERE delivery_id = $1 AND active_attempt_id = $3`,
 			river.JobCancel(code), deliveryID, code.Error(), attemptID)
-	case OutcomeRetryableConfig, OutcomeRateLimited, OutcomeUnavailable:
+	case ErrAuthOrDomain, ErrRateLimited, ErrUnavailable:
 		return commitDeliveryUpdate(persistCtx, tx, `UPDATE app.mail_deliveries
 			SET status = CASE WHEN uncertain_since IS NOT NULL THEN 'uncertain' ELSE 'retryable' END,
 				active_attempt_id = NULL,
@@ -733,13 +702,6 @@ func (w *Worker) confirmAccepted(ctx context.Context, jobID int64, deliveryID uu
 			AND d.delivery_id = $2 AND d.status = 'accepted'
 	)`, jobID, deliveryID).Scan(&ok)
 	return err == nil && ok
-}
-
-func classifySendError(err error) (OutcomeKind, error) {
-	if se, ok := errors.AsType[*SendError](err); ok && se != nil && se.Code != nil {
-		return se.Kind, se.Code
-	}
-	return OutcomeUnconfirmed, ErrUnconfirmed
 }
 
 func preSendError(ctx context.Context, err error) error {

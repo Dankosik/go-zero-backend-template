@@ -31,6 +31,8 @@ Determine uncertainty from both status and timestamp: `had_uncertain = status IN
 
 `Inspect` and the readback of a committed decision use a single PostgreSQL snapshot for the delivery, its River job and the decision history. A new operator action checks the expected state again under locks. The report can be out of date by the time the operator acts.
 
+Reports show only [known Mail reasons](../worker/errors.go) in `last_error_code`. A historical value outside that set appears as `mail_unknown`. A null code is omitted. Inspection leaves stored evidence intact. Use the status and uncertainty timestamps to decide whether another send is safe. For a delivery in the backlog below, use `inspect` to read its reason. Older adapters may have stored private text in the raw column.
+
 The [local commands](resendcmd/command.go) share Resend configuration and verification. Their product-specific preparation reads the current source inside the transaction. The [event-driven command](../../../../examples/invitations/events/mail/cmd/mail-recover/main.go) resolves the address over mTLS before taking a write lock, then rejects changes to the prepared delivery. Inspection in this mode reports stored evidence only. A committed decision can be replayed while the source is offline. The mail worker always checks eligibility again before sending.
 
 ## Schema, open backlog and one-shot command
@@ -42,7 +44,7 @@ Query open deliveries requiring attention without exporting recipient addresses 
 ```sql
 SELECT d.delivery_id, d.source_kind, d.source_id, d.status, d.dedupe_scope,
        d.attempt_count, d.uncertain_since, d.last_attempted_at, d.send_by,
-       d.last_error_code, d.river_job_id,
+       d.river_job_id,
        j.id AS matched_job_id, j.state AS job_state, j.attempt AS job_attempt,
        j.max_attempts, j.metadata->>'op_ref' AS op_ref
 FROM app.mail_deliveries d

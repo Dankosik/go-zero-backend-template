@@ -20,3 +20,63 @@ const (
 	ErrRecipientMissing       reasonError = "mail_recipient_missing"
 	ErrSourceUnavailable      reasonError = "mail_source_unavailable"
 )
+
+type OutcomeKind int
+
+const (
+	OutcomeRejectedPermanent OutcomeKind = iota + 1
+	OutcomeRetryableConfig
+	OutcomeRateLimited
+	OutcomeUnavailable
+	OutcomeConcurrent
+	OutcomeConflict
+	OutcomeUnconfirmed
+	OutcomeInvalidReply
+)
+
+var sendReasons = map[OutcomeKind]reasonError{
+	OutcomeRejectedPermanent: ErrRejected,
+	OutcomeRetryableConfig:   ErrAuthOrDomain,
+	OutcomeRateLimited:       ErrRateLimited,
+	OutcomeUnavailable:       ErrUnavailable,
+	OutcomeConcurrent:        ErrConcurrent,
+	OutcomeConflict:          ErrConflict,
+	OutcomeUnconfirmed:       ErrUnconfirmed,
+	OutcomeInvalidReply:      ErrInvalidReply,
+}
+
+type SendError struct {
+	Kind OutcomeKind
+}
+
+func (e *SendError) reason() reasonError {
+	if e != nil {
+		if reason, ok := sendReasons[e.Kind]; ok {
+			return reason
+		}
+	}
+	return ErrUnconfirmed
+}
+
+func (e *SendError) Error() string { return e.reason().Error() }
+
+func (e *SendError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.reason()
+}
+
+func ReportErrorCode(stored string) string {
+	for _, reason := range sendReasons {
+		if reason.Error() == stored {
+			return stored
+		}
+	}
+	switch reasonError(stored) {
+	case ErrRenderFailed, ErrReconciliationRequired, ErrRevokedAfterUncertain, ErrRecipientMissing, ErrSourceUnavailable:
+		return stored
+	default:
+		return "mail_unknown"
+	}
+}

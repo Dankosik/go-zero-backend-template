@@ -266,6 +266,9 @@ func TestReasonErrorsImplementJobReason(t *testing.T) {
 		if !ok || re.JobReason() != tc.want || tc.err.Error() != tc.want {
 			t.Fatalf("sentinel %v does not satisfy jobs.ReasonError(%q)", tc.err, tc.want)
 		}
+		if got := mailworker.ReportErrorCode(tc.want); got != tc.want {
+			t.Fatalf("stored reason %q reported as %q", tc.want, got)
+		}
 		if _, wraps := tc.err.(interface{ Unwrap() error }); wraps {
 			t.Fatalf("sentinel %v must not implement Unwrap() error", tc.err)
 		}
