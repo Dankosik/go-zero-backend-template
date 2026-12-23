@@ -874,11 +874,18 @@ func TestRejectedUploadReleasesConnection(t *testing.T) {
 }
 
 func TestHTTP2ReusesConnectionAfterUploadFailure(t *testing.T) {
-	for _, status := range []int{403, 408} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
+	for _, tc := range []struct {
+		status        int
+		timeoutMillis int64
+	}{
+		{http.StatusForbidden, 2000},
+		{http.StatusRequestTimeout, 300},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
 			c := config()
+			c.TimeoutMillis = tc.timeoutMillis
 			serve := mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
-				if status == 403 {
+				if tc.status == http.StatusForbidden {
 					web.Problem(w, http.StatusForbidden)
 					return
 				}
@@ -907,7 +914,7 @@ func TestHTTP2ReusesConnectionAfterUploadFailure(t *testing.T) {
 			}
 			_, err = io.Copy(io.Discard, res.Body)
 			res.Body.Close()
-			if err != nil || res.ProtoMajor != 2 || res.StatusCode != status {
+			if err != nil || res.ProtoMajor != 2 || res.StatusCode != tc.status {
 				t.Fatalf("upload: %s %s %v", res.Proto, res.Status, err)
 			}
 			next, err := client.Get(server.URL + "/livez")
@@ -916,7 +923,7 @@ func TestHTTP2ReusesConnectionAfterUploadFailure(t *testing.T) {
 			}
 			next.Body.Close()
 			if next.StatusCode != http.StatusOK || connections.Load() != 1 {
-				t.Fatalf("after %d got %s on connection %d", status, next.Status, connections.Load())
+				t.Fatalf("after %d got %s on connection %d", tc.status, next.Status, connections.Load())
 			}
 		})
 	}
