@@ -78,7 +78,7 @@ func NewServer(trust *identity.Trust, cfg ServerConfig) (*Server, error) {
 		methods := make(map[string]Grant, len(policy.Methods))
 		peerNeedsUser := false
 		for method, grant := range policy.Methods {
-			if !strings.HasPrefix(method, "/") || strings.TrimSpace(method) != method {
+			if !peer.ValidFullMethod(method) {
 				return nil, errors.New("delegation method must be a canonical gRPC full method name")
 			}
 			if grant != ServiceOnly && grant != RequiresUser {

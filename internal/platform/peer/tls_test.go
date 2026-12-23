@@ -272,15 +272,9 @@ func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) 
 		}
 		allowed := []string{"portal.test", "probe.test"}
 		c := local.Server{ListenOn: addr, TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4000}
-		server, err := NewTLSServer("multi", c, files, allowed, func(*grpc.Server) {})
-		if err != nil {
-			t.Fatal(err)
-		}
-		allowed[0] = "other.test"
-		defer server.Stop()
 		var mu sync.Mutex
 		var seen []string
-		server.AddUnaryInterceptors(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
+		server, err := NewTLSServer("multi", c, files, allowed, func(*grpc.Server) {}, WithUnaryInterceptors(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
 			id, ok := Identity(ctx)
 			if !ok {
 				return nil, status.Error(codes.PermissionDenied, "missing identity")
@@ -289,8 +283,15 @@ func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) 
 			seen = append(seen, id)
 			mu.Unlock()
 			return handle(ctx, req)
-		})
-		server.Start()
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		allowed[0] = "other.test"
+		defer server.Stop()
+		if err := server.Serve(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		mu.Lock()
 		got := append([]string(nil), seen...)
 		mu.Unlock()

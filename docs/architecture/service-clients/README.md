@@ -2,7 +2,7 @@
 
 [Roadmap](../../roadmap.md#p1-create-a-protected-resource) · [Source ownership](../../decisions/003-distribution.md) · [Runtime decisions](../../decisions/foundation.md)
 
-[Calculations](../../../examples/rpc/calculations) opens one zrpc connection per named peer. Its two operations choose which answers are required, how long to wait and what the caller may use if one answer is missing. [Reproduce the checks](../../../tests/foundation.md#named-service-clients) or [take the example into a product](../../../examples/rpc/README.md).
+[Calculations](../../../examples/rpc/calculations) opens one native gRPC connection per named peer through [`peer/rpcclient`](../../../internal/platform/peer/rpcclient/client.go). Its two operations choose which answers are required, how long to wait and what the caller may use if one answer is missing. [Reproduce the checks](../../../tests/foundation.md#named-service-clients) or [take the example into a product](../../../examples/rpc/README.md).
 
 Use RPC when another service owns the data, ships independently or controls access across a trust boundary. Within a monolith pass ordinary Go functions to the same operation. Whether the product takes the whole library or selected packages, choose the peer contracts, settings and tests for the calls it makes. The agent writes the business rules and wiring. Invitations needs no extra service for this exercise.
 
@@ -61,11 +61,12 @@ Validate required names, endpoint syntax, bounds, trust and key pairs before ope
 Use [Buf and the pinned plugins](../../../dev/README.md) for the two typed clients. The following illustrates the product's composition root. The runtime supplies validated inputs to the connection constructor. Keep the exact constructor signature aligned with P1.1.
 
 ```go
-rates, err := peer.ConnectTLS(server, c.Peers.Rates.Peer, c.WorkloadTLS, c.Peers.Rates.ServerName)
+caller := rpcclient.Caller{ListenOn: server.ListenOn, TimeoutMillis: server.TimeoutMillis, MaxBytes: server.MaxBytes}
+rates, err := rpcclient.ConnectTLS("rates", caller, rpcclient.Target{Target: c.Peers.Rates.Target, TimeoutMillis: c.Peers.Rates.TimeoutMillis}, c.WorkloadTLS, c.Peers.Rates.ServerName)
 if err != nil {
     return nil, err
 }
-catalog, err := peer.ConnectTLS(server, c.Peers.Catalog.Peer, c.WorkloadTLS, c.Peers.Catalog.ServerName)
+catalog, err := rpcclient.ConnectTLS("catalog", caller, rpcclient.Target{Target: c.Peers.Catalog.Target, TimeoutMillis: c.Peers.Catalog.TimeoutMillis}, c.WorkloadTLS, c.Peers.Catalog.ServerName)
 if err != nil {
     return nil, errors.Join(err, rates.Close())
 }
@@ -81,8 +82,8 @@ Here each named setting embeds the runtime's peer address and timeout. The conte
 
 ### Address changes and service identity
 
-* **Where to connect.** For the existing local path keep direct `Endpoints`. For a network DNS name build `Target: dns:///host:port` from the validated address and leave `Endpoints` empty. [zrpc 1.11.0](https://github.com/zeromicro/go-zero/blob/v1.11.0/zrpc/config.go#L93-L100) prefers endpoints and [uses DialContext](https://github.com/zeromicro/go-zero/blob/v1.11.0/zrpc/internal/client.go#L121-L127), whose [grpc-go 1.86.0 default scheme](https://github.com/grpc/grpc-go/blob/v1.86.0/clientconn.go#L278-L287) is passthrough. Prefer a stable service address or VIP and `pick_first`. Consider balancing over individual instances or existing platform discovery only when the deployment exposes them and needs it.
-* **Who must answer.** Use TLS 1.3, the mounted trust bundle, a workload key pair and [zrpc transport credentials](https://pkg.go.dev/github.com/zeromicro/go-zero@v1.11.0/zrpc). Set [WithAuthority](https://pkg.go.dev/google.golang.org/grpc@v1.86.0#WithAuthority) from the same trusted expected name as TLS. Retain normal chain and hostname verification. Require the exact expected DNS SAN on the verified leaf through [VerifyConnection](https://pkg.go.dev/crypto/tls@go1.27.5#Config). A wildcard alone cannot establish that service identity.
+* **Where to connect.** [rpcclient](../../../internal/platform/peer/rpcclient/client.go) dials through [grpc.NewClient](https://pkg.go.dev/google.golang.org/grpc@v1.86.0#NewClient) without importing `core/proc` or `zrpc`. For validated IPv4 and IPv6 literals it builds `passthrough:///host:port`; for DNS names it builds `dns:///host:port`. Prefer a stable service address or VIP and the default `pick_first` policy. Consider balancing over individual instances or existing platform discovery only when the deployment exposes them and needs it.
+* **Who must answer.** Use TLS 1.3, the mounted trust bundle, a workload key pair and [rpctls credentials](../../../internal/platform/peer/rpctls/tls.go) via `grpc.WithTransportCredentials`. Set [WithAuthority](https://pkg.go.dev/google.golang.org/grpc@v1.86.0#WithAuthority) from the same trusted expected name as TLS. Retain normal chain and hostname verification. Require the exact expected DNS SAN on the verified leaf through [VerifyConnection](https://pkg.go.dev/crypto/tls@go1.27.5#Config). A wildcard alone cannot establish that service identity.
 * **Who called.** Use `grpc.Creds` on the server and require a verified client certificate. Derive the service identity from the verified TLS connection. Apply the configured peer trust policy before business work. P1.6 owns method and resource authorization. A workload certificate cannot confer a user's rights.
 * **How to move.** [The DNS resolver](https://github.com/grpc/grpc-go/blob/v1.86.0/internal/resolver/dns/dns_resolver.go#L209-L240) waits for a new resolution request after success. Its [30-second minimum interval](https://github.com/grpc/grpc-go/blob/v1.86.0/internal/resolver/dns/dns_resolver.go#L50-L52) places no upper bound on recovery. DNS changes alone need not move an established connection. Bring up and verify the replacement before retiring the old endpoint. For a changed target or mounted identity, roll the same binary with updated inputs. Keep the old route and valid trust available during the transition. A fixed connection age or a recovery deadline needs workload evidence.
 
@@ -96,7 +97,7 @@ each RPC ends at min(stage end, now + peer limit, any shorter operation cap)
 local completion uses the original request context ending at D
 ```
 
-Create a read stage with `peer.WithReserve(ctx, R)`. Never dispatch on cancellation or an exhausted stage. Keep the default 50 ms caller reserve for ordinary calls outside a reserved stage. Inside the stage the interceptor applies the peer limit without subtracting the default again. A shorter preview limit uses `context.WithTimeout(stageCtx, limit)`. A cap alone must never claim that a reserve was applied. The remote handler can shorten its inherited deadline.
+Create a read stage with `rpcclient.WithReserve(ctx, R)`. Never dispatch on cancellation or an exhausted stage. Keep the default 50 ms caller reserve for ordinary calls outside a reserved stage. Inside the stage the interceptor applies the peer limit without subtracting the default again. A shorter preview limit uses `context.WithTimeout(stageCtx, limit)`. A cap alone must never claim that a reserve was applied. The remote handler can shorten its inherited deadline.
 
 Quotes uses 1,000 ms for HTTP, 400 ms for Rates and 500 ms on the Rates server. Orders reserves 900 ms for local completion. Calculations reserves 50 ms for its response and limits the optional Catalog read to 120 ms. These values describe examples. Products size the reserve for their own validation, local commit and response.
 
@@ -126,4 +127,4 @@ Under [ADR 007](../../decisions/007-release.md) the backend supplies contracts, 
 
 * **P1.6** is implemented in [internal/platform/delegation](../../../internal/platform/delegation/README.md) with two consumers ([Invitations RPC](../../../examples/invitations/rpc/README.md) and [Booking RPC](../../../examples/booking/rpc/README.md)). It authenticates each peer via multi-peer mTLS (`peer.Identity`), binds peer DNS names to Keycloak client IDs, exchanges verified user tokens via RFC 8693 without forwarding raw headers or cookies, and leaves resource authorization and replay checks with the data owner. Keep `ServiceOnly` callers free of `delegation` and `identity`.
 * **P1.7** keeps business lookups outside the transaction and skips them on authorized replay. Preserve the parent budget, the winning decision and unknown-commit precedence. Recheck rights before disclosure. Loss of access to the replay store affects readiness.
-* **P1.8** separates peer latency from local commit, cancellation, budget exhaustion, dependency refusal, bad data and partial success. Attribute DNS or TLS causes only with direct evidence. Use bounded peer and method names. Test redaction of addresses, keys, payloads and raw errors. If enabling [p2c statistics](https://github.com/zeromicro/go-zero/blob/v1.11.0/zrpc/internal/balancer/p2c/p2c.go#L184-L196), verify the effective [logx settings](https://github.com/zeromicro/go-zero/blob/v1.11.0/core/logx/logs.go#L275-L284) before export under [ADR 006](../../decisions/006-observability.md).
+* **P1.8** separates peer latency from local commit, cancellation, budget exhaustion, dependency refusal, bad data and partial success. Attribute DNS or TLS causes only with direct evidence. Use bounded peer and method names. Test redaction of addresses, keys, payloads and raw errors before export under [ADR 006](../../decisions/006-observability.md).

@@ -2,6 +2,7 @@ package peer
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -27,9 +28,17 @@ type rpcMetrics struct {
 
 var cachedMetrics atomic.Pointer[rpcMetrics]
 
+func sameProvider(a, b metric.MeterProvider) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	return ta == tb && ta.Comparable() && a == b
+}
+
 func instruments() *rpcMetrics {
 	mp := otel.GetMeterProvider()
-	if cur := cachedMetrics.Load(); cur != nil && cur.provider == mp {
+	if cur := cachedMetrics.Load(); cur != nil && sameProvider(cur.provider, mp) {
 		return cur
 	}
 	meter := mp.Meter(scopeName)

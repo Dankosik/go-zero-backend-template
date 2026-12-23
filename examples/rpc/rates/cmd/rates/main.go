@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 
+	"github.com/zeromicro/go-zero/core/logx"
 	"google.golang.org/grpc"
 
 	"example.com/backend/examples/rpc/gen/ratesv1"
@@ -19,12 +22,16 @@ func main() {
 	file := flag.String("f", "examples/rpc/rates/etc/rates.yaml", "service configuration")
 	flag.Parse()
 	if err := run(*file); err != nil {
-		fmt.Fprintln(os.Stderr, "rates failed to start or close, check configuration and local ports")
+		if errors.Is(err, peer.ErrListen) {
+			fmt.Fprintln(os.Stderr, "rates listen_failed")
+		} else {
+			fmt.Fprintln(os.Stderr, "rates failed to start or close, check configuration and local ports")
+		}
 		os.Exit(1)
 	}
 }
 
-func run(file string) error {
+func run(file string) (err error) {
 	var c config.Config
 	if err := local.Load(file, &c); err != nil {
 		return err
@@ -38,8 +45,7 @@ func run(file string) error {
 	if err != nil {
 		return err
 	}
+	defer func() { err = errors.Join(err, logx.Close()) }()
 	defer s.Stop()
-	s.Start()
-
-	return nil
+	return s.Serve(context.Background())
 }

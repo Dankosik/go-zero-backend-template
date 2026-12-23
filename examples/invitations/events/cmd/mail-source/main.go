@@ -7,6 +7,8 @@ import (
 	"os"
 	"time"
 
+	"github.com/zeromicro/go-zero/core/logx"
+
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/rpc/mailserver"
 	"example.com/backend/internal/platform/postgres"
@@ -22,11 +24,12 @@ func main() {
 	}
 }
 
-func run(file string) error {
+func run(file string) (err error) {
 	var c mailserver.Config
 	if err := local.Load(file, &c); err != nil {
 		return errors.New("configuration")
 	}
+	defer func() { err = errors.Join(err, logx.Close()) }()
 	ctx, cancel := local.Startup(5 * time.Second)
 	defer cancel()
 	pool, err := postgres.NewPool(ctx, "invitations", c.Postgres)
@@ -39,10 +42,5 @@ func run(file string) error {
 		return errors.New("RPC or database startup")
 	}
 	defer server.Stop()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	cancel()
-	server.Start()
-	return nil
+	return server.Serve(ctx)
 }

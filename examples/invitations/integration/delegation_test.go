@@ -177,7 +177,7 @@ func serveInvitationsRPCChild(t *testing.T) {
 	}, trust, inv)
 	check(t, err)
 	defer server.Stop()
-	server.Start()
+	check(t, server.Serve(t.Context()))
 }
 
 func servePortalChild(t *testing.T) {

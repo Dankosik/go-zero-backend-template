@@ -153,7 +153,7 @@ func serveBookingRPCChild(t *testing.T) {
 	}, trust, pool)
 	check(t, err)
 	defer server.Stop()
-	server.Start()
+	check(t, server.Serve(t.Context()))
 }
 
 func serveBookingPortalChild(t *testing.T) {

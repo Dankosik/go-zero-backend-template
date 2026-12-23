@@ -18,8 +18,8 @@ For writes, the portal maps `Unavailable` and `ResourceExhausted` with that trai
 
 ## Receiver side
 
-1. Construct [`delegation.NewServer`](server.go) once with the receiver's `Audience` (a registered Keycloak client ID) and a per-peer policy mapping each allowed mTLS DNS SAN to its unique expected Keycloak `ClientID` (`azp` and `client_id`) and method grants (`ServiceOnly` or `RequiresUser`).
-2. Pass `guard.AllowedPeers()` to [`peer.NewTLSServer`](../peer/server.go) and register `guard.UnaryServerInterceptor()`.
+1. Construct [`delegation.NewServer`](server.go) once with the receiver's `Audience` (a registered Keycloak client ID) and a per-peer policy mapping each allowed mTLS DNS SAN to its unique expected Keycloak `ClientID` (`azp` and `client_id`) and canonical gRPC full method grants (`ServiceOnly` or `RequiresUser`, validated via [`peer.ValidFullMethod`](../peer/server.go)).
+2. Pass `guard.AllowedPeers()` and `peer.WithUnaryInterceptors(guard.UnaryServerInterceptor())` to [`peer.NewTLSServer`](../peer/server.go) (with [`peer.WithReadiness`](../peer/server.go) for service-owned dependency checks), and start with `server.Serve(startup)`.
 3. In `RequiresUser` handlers, read [`delegation.Caller(ctx)`](server.go), map `(Access.Issuer, Access.Subject)` to the service's own account and current resource permissions in PostgreSQL, and recheck access before returning any saved idempotency decision or conflict.
 
 ## Provider settings (Keycloak 26.8.3)

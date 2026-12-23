@@ -5,7 +5,6 @@ import (
 	"errors"
 
 	"github.com/google/uuid"
-	"github.com/zeromicro/go-zero/zrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	health "google.golang.org/grpc/health/grpc_health_v1"
@@ -41,7 +40,7 @@ func NewHandler(inv svc.Invitations) (*Handler, error) {
 	return &Handler{inv: inv}, nil
 }
 
-func NewServer(ctx context.Context, cfg ServerConfig, inv svc.Invitations) (*zrpc.RpcServer, error) {
+func NewServer(ctx context.Context, cfg ServerConfig, inv svc.Invitations) (*peer.Server, error) {
 	handler, err := NewHandler(inv)
 	if err != nil {
 		return nil, err
@@ -53,26 +52,12 @@ func NewServer(ctx context.Context, cfg ServerConfig, inv svc.Invitations) (*zrp
 	if err != nil {
 		return nil, err
 	}
-	server, err := peer.NewTLSServer("invitations-mail-rpc", cfg.Server, cfg.TLS, cfg.AllowedPeers, func(g *grpc.Server) {
-		invitationsmailv1.RegisterInvitationsMailServiceServer(g, handler)
-	})
-	if err != nil {
-		return nil, err
-	}
 	if err := inv.CheckStartup(ctx); err != nil {
 		return nil, err
 	}
-	server.AddUnaryInterceptors(serviceOnly, readinessInterceptor(inv))
-	return server, nil
-}
-
-func readinessInterceptor(inv svc.Invitations) grpc.UnaryServerInterceptor {
-	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
-		if info.FullMethod == health.Health_Check_FullMethodName && !inv.Ready(ctx) {
-			return &health.HealthCheckResponse{Status: health.HealthCheckResponse_NOT_SERVING}, nil
-		}
-		return handle(ctx, req)
-	}
+	return peer.NewTLSServer("invitations-mail-rpc", cfg.Server, cfg.TLS, cfg.AllowedPeers, func(g *grpc.Server) {
+		invitationsmailv1.RegisterInvitationsMailServiceServer(g, handler)
+	}, peer.WithUnaryInterceptors(serviceOnly), peer.WithReadiness(inv.Ready))
 }
 
 func (h *Handler) GetInvitationMailData(ctx context.Context, req *invitationsmailv1.GetInvitationMailDataRequest) (*invitationsmailv1.GetInvitationMailDataResponse, error) {

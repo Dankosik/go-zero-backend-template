@@ -128,7 +128,9 @@ func serve(t *testing.T, addr, dir string, tc scenario) {
 			}
 		}()
 	}
-	server.Start()
+	if err := server.Serve(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if n := s.calls.Load(); n != tc.calls {
 		t.Errorf("want %d business calls, got %d", tc.calls, n)
 	}

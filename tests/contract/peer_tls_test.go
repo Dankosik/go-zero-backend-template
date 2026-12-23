@@ -112,7 +112,9 @@ func serveProtectedRates(t *testing.T, c local.Config, dir string) {
 		t.Fatal(err)
 	}
 	defer server.Stop()
-	server.Start()
+	if err := server.Serve(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if n := rates.calls.Load(); n != 1 {
 		t.Fatalf("want exactly one authorized lookup, got %d", n)
 	}

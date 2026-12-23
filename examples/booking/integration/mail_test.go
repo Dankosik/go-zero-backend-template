@@ -616,8 +616,14 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 		},
 	}, trust, appPool, delivery)
 	check(t, err)
-	go rpcServer.Start()
-	t.Cleanup(rpcServer.Stop)
+	rpcDone := make(chan error, 1)
+	go func() { rpcDone <- rpcServer.Serve(ctx) }()
+	t.Cleanup(func() {
+		rpcServer.Stop()
+		if err := <-rpcDone; err != nil {
+			t.Errorf("booking RPC serve: %v", err)
+		}
+	})
 
 	conn, err := rpcclient.ConnectTLS("booking",
 		rpcclient.Caller{ListenOn: "127.0.0.2:8080", TimeoutMillis: 4000, MaxBytes: 4096},
