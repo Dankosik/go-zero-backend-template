@@ -208,41 +208,40 @@ func TestPaymentRecoveryRiverRetry(t *testing.T) {
 			assertFacts(t, resRun, 1, 0)
 		})
 
-		t.Run("stale_attempt_and_attempt_exceeds_max_attempts", func(t *testing.T) {
-			resBad, payBad, jobID := startEscalatedPayment(t, 1)
-			_, err = payAdmin.Exec(ctx, `UPDATE app.river_job SET state='discarded', attempt=3, max_attempts=2, finalized_at=now() WHERE id=$1`, jobID)
-			check(t, err)
+		for _, tc := range []struct {
+			name            string
+			expectedAttempt int
+			maxAttempts     int
+		}{
+			{name: "stale_attempt", expectedAttempt: 2, maxAttempts: 10},
+			{name: "attempt_exceeds_max_attempts", expectedAttempt: 3, maxAttempts: 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				resID, payID, jobID := startEscalatedPayment(t, tc.maxAttempts)
+				_, err := payAdmin.Exec(ctx, `UPDATE app.river_job SET state='discarded', attempt=3, finalized_at=now() WHERE id=$1`, jobID)
+				check(t, err)
 
-			_, err = payrecover.Run(ctx, workerPool, payrecover.Approval{
-				ID: uuid.NewString(), PaymentID: payBad, Action: payrecover.ActionRequeueInquiry,
-				Actor: "ops-pay", Reason: "stale attempt rejected",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 1,
-				ExpectedJobState: "discarded", ExpectedJobAttempt: 2, Budget: 1,
-			}, recHandler)
-			if !errors.Is(err, payrecover.ErrIneligible) {
-				t.Fatalf("stale attempt returned %v, want ErrIneligible", err)
-			}
+				_, err = payrecover.Run(ctx, workerPool, payrecover.Approval{
+					ID: uuid.NewString(), PaymentID: payID, Action: payrecover.ActionRequeueInquiry,
+					Actor: "ops-pay", Reason: tc.name,
+					ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 1,
+					ExpectedJobState: "discarded", ExpectedJobAttempt: tc.expectedAttempt, Budget: 1,
+				}, recHandler)
+				if !errors.Is(err, payrecover.ErrIneligible) {
+					t.Fatalf("requeue returned %v, want ErrIneligible", err)
+				}
 
-			_, err = payrecover.Run(ctx, workerPool, payrecover.Approval{
-				ID: uuid.NewString(), PaymentID: payBad, Action: payrecover.ActionRequeueInquiry,
-				Actor: "ops-pay", Reason: "attempt > max_attempts must fail and roll back payment update",
-				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 1,
-				ExpectedJobState: "discarded", ExpectedJobAttempt: 3, Budget: 1,
-			}, recHandler)
-			if !errors.Is(err, payrecover.ErrIneligible) {
-				t.Fatalf("attempt > max_attempts returned %v, want ErrIneligible", err)
-			}
-
-			var unchanged bool
-			check(t, payAdmin.QueryRow(ctx, `SELECT p.status='needs_reconciliation' AND j.state='discarded'
-				AND j.attempt=3 AND j.max_attempts=2 AND j.finalized_at IS NOT NULL
-				FROM app.payments p JOIN app.river_job j ON j.id=$2 WHERE p.payment_id=$1`, payBad, jobID).Scan(&unchanged))
-			if !unchanged || decisionCount(t, payBad) != 0 {
-				t.Fatalf("failed postcondition mutated payment or job: unchanged=%v decisions=%d", unchanged, decisionCount(t, payBad))
-			}
-			assertCounts(t, resBad, 1, 1, 1)
-			assertFacts(t, resBad, 0, 0)
-		})
+				var unchanged bool
+				check(t, payAdmin.QueryRow(ctx, `SELECT p.status='needs_reconciliation' AND j.state='discarded'
+					AND j.attempt=3 AND j.max_attempts=$3 AND j.finalized_at IS NOT NULL
+					FROM app.payments p JOIN app.river_job j ON j.id=$2 WHERE p.payment_id=$1`, payID, jobID, tc.maxAttempts).Scan(&unchanged))
+				if !unchanged || decisionCount(t, payID) != 0 {
+					t.Fatalf("rejected requeue mutated payment or job: unchanged=%v decisions=%d", unchanged, decisionCount(t, payID))
+				}
+				assertCounts(t, resID, 1, 1, 1)
+				assertFacts(t, resID, 0, 0)
+			})
+		}
 	})
 
 	t.Run("requeueInquiryCapsSingleAdditionalAttemptWhilePreDispatchKeepsBudget", func(t *testing.T) {

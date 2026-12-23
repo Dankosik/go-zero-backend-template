@@ -35,6 +35,9 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 		"postgres",
 		"recovery",
 		"runtime/correlation",
+		"runtime/safelog",
+		"secretfile",
+		"tlsroots",
 	}
 	for _, rel := range platformNoTests {
 		var skip map[string]bool
