@@ -42,6 +42,7 @@ func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	defer client.CloseIdleConnections()
 	if !provider.ValidNameForOutcome(client.Capabilities().ProviderName) {
 		return jobs.ErrConfig
 	}
