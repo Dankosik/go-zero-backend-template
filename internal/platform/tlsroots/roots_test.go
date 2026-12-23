@@ -63,17 +63,9 @@ func TestLoadFileAcceptsRegularAndSymlinkPEMBundles(t *testing.T) {
 	if err := os.WriteFile(selfSigned, leafPEM, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	const maxBundleBytes = 1 << 20
-	padLen := maxBundleBytes - len(pem1)
-	exactMaxBytes := make([]byte, 0, maxBundleBytes)
-	exactMaxBytes = append(exactMaxBytes, bytes.Repeat([]byte("#"), padLen-1)...)
-	exactMaxBytes = append(exactMaxBytes, '\n')
-	exactMaxBytes = append(exactMaxBytes, pem1...)
-	if len(exactMaxBytes) != maxBundleBytes {
-		t.Fatalf("padded bundle length = %d, want %d", len(exactMaxBytes), maxBundleBytes)
-	}
-	exactMax := filepath.Join(dir, "exact_max.pem")
-	if err := os.WriteFile(exactMax, exactMaxBytes, 0o600); err != nil {
+	large := filepath.Join(dir, "large.pem")
+	padded := append(bytes.Repeat([]byte("# comment\n"), 110000), pem2...)
+	if err := os.WriteFile(large, append(bytes.Clone(pem1), padded...), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -94,12 +86,9 @@ func TestLoadFileAcceptsRegularAndSymlinkPEMBundles(t *testing.T) {
 		{"bundle", bundle, wantBundle},
 		{"symlink", link, wantSingle},
 		{"self_signed", selfSigned, wantLeaf},
-		{"exact_max_size", exactMax, wantSingle},
+		{"long_bundle", large, wantBundle},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if !tlsroots.ValidPath(tc.path) {
-				t.Fatalf("ValidPath(%q) = false, want true", tc.path)
-			}
 			got, err := tlsroots.LoadFile(tc.path)
 			if err != nil {
 				t.Fatalf("LoadFile(%s) = %v", tc.name, err)
@@ -111,20 +100,18 @@ func TestLoadFileAcceptsRegularAndSymlinkPEMBundles(t *testing.T) {
 	}
 }
 
-func TestLoadFileRejectsSystemKeywordEvenWhenFileExists(t *testing.T) {
-	_, certPEM := testCertPEM(t, 10, true)
+func TestLoadFileTreatsSystemAsAFileName(t *testing.T) {
+	cert, certPEM := testCertPEM(t, 10, true)
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "system"), certPEM, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Chdir(dir)
-	if tlsroots.ValidPath("") || tlsroots.ValidPath("system") {
-		t.Fatal("ValidPath accepted empty or system keyword")
-	}
-	for _, path := range []string{"", "system"} {
-		if pool, err := tlsroots.LoadFile(path); pool != nil || !errors.Is(err, tlsroots.ErrInvalid) {
-			t.Fatalf("LoadFile(%q) = (%v, %v), want (nil, ErrInvalid)", path, pool, err)
-		}
+	want := x509.NewCertPool()
+	want.AddCert(cert)
+	got, err := tlsroots.LoadFile("system")
+	if err != nil || !got.Equal(want) {
+		t.Fatalf("expected only the explicitly supplied certificate, got error %v", err)
 	}
 }
 
@@ -160,18 +147,12 @@ func TestLoadFileRejectsInvalidFilesWithoutDisclosure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, certPEM := testCertPEM(t, 11, true)
-	const maxBundleBytes = 1 << 20
-	overByOne := append(append(bytes.Repeat([]byte("#"), maxBundleBytes-len(certPEM)), '\n'), certPEM...)
-	if len(overByOne) != maxBundleBytes+1 {
-		t.Fatalf("over-by-one length = %d, want %d", len(overByOne), maxBundleBytes+1)
-	}
-
 	cases := []struct {
 		name string
 		path string
 		want error
 	}{
+		{"empty_path", "", tlsroots.ErrInvalid},
 		{"missing", filepath.Join(dir, "missing_"+canary), tlsroots.ErrRead},
 		{"dangling_symlink", dangling, tlsroots.ErrRead},
 		{"directory", dir, tlsroots.ErrNotRegular},
@@ -179,7 +160,6 @@ func TestLoadFileRejectsInvalidFilesWithoutDisclosure(t *testing.T) {
 		{"empty", write("empty_"+canary, nil), tlsroots.ErrInvalid},
 		{"garbage", write("bad_"+canary, []byte("not pem "+canary)), tlsroots.ErrInvalid},
 		{"private_key_pem", write("key_"+canary, keyPEM), tlsroots.ErrInvalid},
-		{"oversized", write("big_"+canary, overByOne), tlsroots.ErrInvalid},
 	}
 
 	for _, tc := range cases {

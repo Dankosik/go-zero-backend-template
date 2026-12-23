@@ -49,6 +49,7 @@ func sendReq(t *testing.T, client *resend.Client, req mailworker.ProviderRequest
 }
 
 func TestConfigRejectsUnsafeInputs(t *testing.T) {
+	t.Chdir(t.TempDir())
 	var srvHits atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		srvHits.Add(1)
@@ -137,6 +138,9 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 		_, _ = w.Write([]byte(`{"id":"email-spaced"}`))
 	}))
 	defer authSrv.Close()
+	if err := os.Symlink(writeServerCA(t, authSrv), "system"); err != nil {
+		t.Fatal(err)
+	}
 	spacedPath := filepath.Join(t.TempDir(), "spaced_key")
 	if err := os.WriteFile(spacedPath, []byte(spacedKey+"\r\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -145,7 +149,7 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 		BaseURL:    authSrv.URL,
 		AccountID:  "acct-main",
 		APIKeyFile: spacedPath,
-		CAFile:     writeServerCA(t, authSrv),
+		CAFile:     "system",
 		From:       "Team <no-reply@example.test>",
 	})
 	if err != nil {

@@ -103,6 +103,10 @@ func (c *collectorCapture) add(path string, body []byte) {
 
 func TestConfigValidation(t *testing.T) {
 	srv, caFile, _ := newTLSCollector(t, http.StatusOK)
+	t.Chdir(t.TempDir())
+	if err := os.Symlink(caFile, "system"); err != nil {
+		t.Fatal(err)
+	}
 	endpoint := strings.TrimPrefix(srv.URL, "https://")
 	valid := telemetry.Config{Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: 1}
 	if err := valid.Validate(); err != nil {

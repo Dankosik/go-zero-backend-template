@@ -37,6 +37,8 @@ func TestConfigRequiresOneTLSAuthorityAndRoleInbox(t *testing.T) {
 	for _, validURL := range []string{
 		"tls://localhost:4222",
 		"tls://broker.test:4222",
+		"tls://BROKER.test:4222",
+		"tls://localhost:04222",
 		"tls://127.0.0.1:4222",
 		"tls://[2001:db8::1]:4222",
 	} {
@@ -48,12 +50,12 @@ func TestConfigRequiresOneTLSAuthorityAndRoleInbox(t *testing.T) {
 	}
 	for _, bad := range []string{
 		"nats://localhost:4222", "TLS://localhost:4222", "tls://u:synthetic-secret-marker@localhost:4222",
-		"tls://localhost:0", "tls://localhost:04222", "tls://localhost:65536",
+		"tls://localhost:0", "tls://localhost:000", "tls://localhost:65536", "tls://localhost:065536",
 		"tls://localhost:4222?x=y", "tls://localhost:4222/path", "tls://localhost:4222#frag",
 		"tls://localhost:4222,tls://other:4222",
 		"tls://0.0.0.0:4222", "tls://[::]:4222", "tls://[::ffff:127.0.0.1]:4222",
 		"tls://127.1:4222", "tls://300.0.0.1:4222",
-		"tls://BROKER.test:4222", "tls://*.broker.test:4222", "tls://broker..test:4222", "tls://broker.:4222",
+		"tls://*.broker.test:4222", "tls://broker..test:4222", "tls://broker.:4222",
 	} {
 		cfg := good
 		cfg.URL = bad
@@ -621,7 +623,7 @@ func TestOpenCancellationAndDeadline(t *testing.T) {
 	t.Run("hostname_localhost_resolves_with_skip_host_lookup", func(t *testing.T) {
 		srv := startFakeNATS(t, pki, fakeHealthy)
 		cfg := srv.cfg
-		cfg.URL = strings.Replace(cfg.URL, "127.0.0.1", "localhost", 1)
+		cfg.URL = strings.Replace(cfg.URL, "127.0.0.1:", "LocalHost:0", 1)
 		c, err := Open(t.Context(), cfg)
 		if err != nil {
 			t.Fatalf("hostname Open failed: %v", err)

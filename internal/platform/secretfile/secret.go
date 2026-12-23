@@ -7,8 +7,6 @@ import (
 	"strings"
 )
 
-const maxSecretBytes = 64 << 10
-
 var (
 	ErrNotRegular = errors.New("secret file must be a regular file")
 	ErrRead       = errors.New("secret file cannot be read")
@@ -35,12 +33,9 @@ func Read(path string) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", ErrNotRegular
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxSecretBytes+1))
-	if err != nil {
+	data, err := io.ReadAll(io.LimitReader(f, info.Size()+1))
+	if err != nil || int64(len(data)) != info.Size() {
 		return "", ErrRead
-	}
-	if len(data) > maxSecretBytes {
-		return "", ErrInvalid
 	}
 	secret := string(data)
 	if line, ok := strings.CutSuffix(secret, "\n"); ok {

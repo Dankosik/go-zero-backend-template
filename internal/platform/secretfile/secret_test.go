@@ -22,6 +22,7 @@ func TestReadAcceptsSingleLineSecretsAndPreservesSpaces(t *testing.T) {
 	}
 
 	const spaced = " \tliteral+%?&secret=value\t "
+	long := strings.Repeat("a", 64<<10) + "z"
 	regular := write("regular", spaced+"\r\n", 0o600)
 	link := filepath.Join(dir, "symlink")
 	if err := os.Symlink(regular, link); err != nil {
@@ -45,7 +46,7 @@ func TestReadAcceptsSingleLineSecretsAndPreservesSpaces(t *testing.T) {
 		{"single_crlf", regular, spaced},
 		{"symlink_to_regular", link, spaced},
 		{"non_approval_file_mode", groupReadable, "api-key-value"},
-		{"max_size_line", write("max", strings.Repeat("a", 64<<10), 0o600), strings.Repeat("a", 64<<10)},
+		{"long_line", write("long", long+"\r\n", 0o600), long},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := secretfile.Read(tc.path)
@@ -101,7 +102,7 @@ func TestReadRejectsInvalidFilesAndContentsWithoutDisclosure(t *testing.T) {
 		{"internal_lf", write("internal_lf_"+canary, canary+"\nsecond"), secretfile.ErrInvalid},
 		{"internal_cr", write("internal_cr_"+canary, canary+"\rsecond"), secretfile.ErrInvalid},
 		{"nul_byte", write("nul_"+canary, canary+"\x00tail"), secretfile.ErrInvalid},
-		{"oversized", write("big_"+canary, canary+strings.Repeat("x", (64<<10)+1-len(canary))), secretfile.ErrInvalid},
+		{"late_nul", write("long_"+canary, strings.Repeat("x", 64<<10)+"\x00"+canary), secretfile.ErrInvalid},
 	}
 
 	for _, tc := range cases {
