@@ -2,6 +2,8 @@
 
 The recovery command runs once and exits. Schedule it separately from the subscriber, including while pulls are stopped. Read its last **completed** pass in the subscriber's PostgreSQL database. A completed pass can still have outstanding work.
 
+Registration (`-init`) and subscriber startup require a logical consumer, durable and generation without leading or trailing whitespace. To scan an existing registration, omit `-init` and supply the exact stored identity. Changing a name during recovery can select a different receipt or quarantine record.
+
 ## Run the Audit fixture
 
 Apply the [Audit migrations](../../../../examples/messaging/audit/migrations) in order. Provision [ORDERS and its durable](../../../../deploy/nats/testdata) and a recovery identity that can read stream information and messages from ORDERS and JS_ADVISORIES. Adapt [audit-reconcile.yaml](../../../../examples/messaging/audit/etc/audit-reconcile.yaml) with the recovery certificate, key and reply prefix and a separate pool for the Audit worker login. The logical consumer, durable and generation must agree with the subscriber.

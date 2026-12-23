@@ -279,6 +279,22 @@ func (h history) send(t *testing.T, m event.Message, seq uint64) {
 
 func TestReconcileSourceChecks(t *testing.T) {
 	h := newHistory(t)
+	consumer, generation, durable := h.sub, h.sub, h.sub
+	consumer.LogicalConsumer += " "
+	generation.Generation = " " + generation.Generation
+	durable.Durable += "\u00a0"
+	for field, bad := range map[string]reconcile.Subscription{
+		"consumer": consumer, "generation": generation, "durable": durable,
+	} {
+		if err := bad.Register(h.ctx, h.pool, h.recovery.JS, 1, 0); !errors.Is(err, reconcile.ErrSubscription) {
+			t.Errorf("registration with padded %s returned %v, want ErrSubscription", field, err)
+		}
+	}
+	var registrations int
+	requireHistory(t, h.pool.QueryRow(h.ctx, "SELECT count(*) FROM app.inbox_subscription").Scan(&registrations))
+	if registrations != 0 {
+		t.Fatalf("invalid names created %d subscriptions", registrations)
+	}
 	stream, err := h.recovery.JS.Stream(h.ctx, h.sub.Stream)
 	requireHistory(t, err)
 	h.publish(t, h.sub.Filter, 1)
