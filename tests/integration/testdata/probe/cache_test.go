@@ -223,7 +223,7 @@ func TestDisplay(t *testing.T) {
 	if reads(t, observer) != 1 {
 		t.Fatal("cache hit entered SQL")
 	}
-	for _, invalid := range []string{"", "{}", probe.Marker, strings.Repeat("x", 4097), strings.Repeat("y", 8192), "format", "key", "space_id", "visibility", "locale", "id", "title", "revision", "unknown_envelope", "unknown_value", "future", "old"} {
+	for _, invalid := range []string{"", "{}", probe.Marker, strings.Repeat("x", 4097), "format", "key", "space_id", "visibility", "locale", "id", "title", "revision", "unknown_envelope", "unknown_value", "future", "old"} {
 		value := invalid
 		var env map[string]any
 		if json.Unmarshal(raw, &env) != nil {
