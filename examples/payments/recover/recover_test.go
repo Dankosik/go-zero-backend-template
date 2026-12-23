@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	payrecover "example.com/backend/examples/payments/recover"
@@ -41,7 +42,7 @@ func TestApprovalValidation(t *testing.T) {
 				Actor: "ops-pay", Reason: "matched in provider ledger",
 				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1, ExpectedInquiryCount: 1,
 				ExpectedJobState: "cancelled", ExpectedJobAttempt: 2,
-				ProviderName: "simpay", ProviderChargeID: "chg_0001", RequireProviderCheck: true,
+				ProviderName: strings.Repeat("x", 64), ProviderChargeID: "chg_0001", RequireProviderCheck: true,
 			},
 		},
 		{
@@ -80,6 +81,16 @@ func TestApprovalValidation(t *testing.T) {
 		a    payrecover.Approval
 	}{
 		{name: "zero", a: payrecover.Approval{}},
+		{
+			name: "confirm_succeeded_long_provider_name",
+			a: payrecover.Approval{
+				ID: decisionID, PaymentID: paymentID, Action: payrecover.ActionConfirmSucceeded,
+				Actor: "ops-pay", Reason: "matched in provider ledger",
+				ExpectedStatus: "needs_reconciliation", ExpectedDispatchCount: 1,
+				ExpectedJobState: "cancelled", ProviderName: strings.Repeat("x", 65),
+				ProviderChargeID: "chg_0001", RequireProviderCheck: true,
+			},
+		},
 		{
 			name: "requeue_inquiry_on_pending",
 			a: payrecover.Approval{

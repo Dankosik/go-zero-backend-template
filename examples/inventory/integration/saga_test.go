@@ -17,7 +17,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
@@ -562,6 +564,20 @@ func (e *sagaEnv) waitConsumerIdle(t *testing.T, ctx context.Context, minDeliver
 	return js.ConsumerInfo{}
 }
 
+type deliveryBetweenReads struct {
+	pgx.Tx
+	reads   int
+	deliver func()
+}
+
+func (tx *deliveryBetweenReads) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	tx.reads++
+	if tx.reads == 2 {
+		tx.deliver()
+	}
+	return tx.Tx.QueryRow(ctx, sql, args...)
+}
+
 func TestInventoryPaymentsSaga(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
 	defer cancel()
@@ -569,6 +585,18 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 	e := newSagaEnv(t, ctx)
 	tenant := uuid.Must(uuid.NewV7())
 	buyer := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
+
+	t.Run("reservation_request_identity_is_private", func(t *testing.T) {
+		for _, query := range []string{
+			"SELECT principal_id FROM app.stock_reservation LIMIT 0",
+			"SELECT request_key FROM app.stock_reservation LIMIT 0",
+		} {
+			_, err := e.invWorkerPool.Exec(ctx, query)
+			if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != pgerrcode.InsufficientPrivilege {
+				t.Errorf("inventory_worker %q got %v, want insufficient privilege", query, err)
+			}
+		}
+	})
 
 	t.Run("success_with_lost_charge_reply", func(t *testing.T) {
 		sku := "SAGA-SUCCESS-LOST-1"
@@ -601,7 +629,19 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		workerCfg := e.paymentsWorkerConfig(t, e.sim.Config())
+		providerCfg := e.sim.Config()
+		providerCfg.ProviderName = strings.Repeat("x", 65)
+		startup, stop := context.WithTimeout(ctx, 5*time.Second)
+		out, err := exec.CommandContext(startup, e.payWorkerBin, "-f", e.paymentsWorkerConfig(t, providerCfg)).CombinedOutput()
+		stop()
+		e.assertSimulatorExact(t, ctx, r1.ID, 0, 0, 0)
+		e.assertPaymentRows(t, ctx, p1, "pending", 0, 0)
+		if err == nil || !strings.Contains(string(out), jobenqueue.ErrConfig.Error()) {
+			t.Fatalf("65-byte provider name startup got err=%v out=%q", err, out)
+		}
+
+		providerCfg.ProviderName = strings.Repeat("x", 64)
+		workerCfg := e.paymentsWorkerConfig(t, providerCfg)
 		beforeDelivered := e.consumerDelivered(t, ctx)
 		w1 := startProc(t, e.payWorkerBin, "-f", workerCfg)
 		select {
@@ -649,15 +689,20 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 			tokenCleared   bool
 			factOutcome    string
 			factEvidence   string
+			factProvider   string
 			jobContainsTok bool
 		)
 		if err := e.payAdmin.QueryRow(ctx, `SELECT
 			(SELECT payment_token IS NULL FROM app.payments WHERE payment_id = $1),
 			(SELECT outcome FROM app.payment_facts WHERE payment_id = $1),
 			(SELECT evidence_source FROM app.payment_facts WHERE payment_id = $1),
+			(SELECT provider_name FROM app.payment_facts WHERE payment_id = $1),
 			EXISTS (SELECT FROM app.river_job WHERE args::text LIKE '%' || $2 || '%' OR metadata::text LIKE '%' || $2 || '%' OR errors::text LIKE '%' || $2 || '%')`,
-			p1, token).Scan(&tokenCleared, &factOutcome, &factEvidence, &jobContainsTok); err != nil {
+			p1, token).Scan(&tokenCleared, &factOutcome, &factEvidence, &factProvider, &jobContainsTok); err != nil {
 			t.Fatal(err)
+		}
+		if factProvider != providerCfg.ProviderName {
+			t.Fatalf("payment fact provider = %q, want %q", factProvider, providerCfg.ProviderName)
 		}
 		if !tokenCleared || factOutcome != "succeeded" || factEvidence != payworker.EvidenceProviderInquiry || jobContainsTok {
 			t.Fatalf("unexpected payment artifact state: tokenCleared=%v fact=(%s,%s) jobLeak=%v", tokenCleared, factOutcome, factEvidence, jobContainsTok)
@@ -1492,6 +1537,69 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 		e.assertDecision(t, ctx, tenant, r2.ID, stock.OutcomeConfirmed, stock.ReasonPaymentSettled, eventID2, "payment:"+p2+":"+eventID2.String())
 		e.assertDecision(t, ctx, tenant, r1.ID, stock.OutcomeReleased, stock.ReasonPaymentDeclined, eventID1, "payment:"+p1+":"+eventID1.String())
 		e.assertStock(t, ctx, tenant, sku, 1, 0)
+	})
+
+	t.Run("delivery_commits_during_match", func(t *testing.T) {
+		apply, err := subscriber.NewApply(e.sagaPrincipal, subscriber.AuthorizePrincipal(e.sagaPrincipal))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, tc := range []struct {
+			name      string
+			principal uuid.UUID
+			wantErr   error
+		}{
+			{"matching_decision", e.sagaPrincipal, nil},
+			{"wrong_principal", uuid.Must(uuid.NewV7()), inbox.ErrConflict},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				match, err := subscriber.NewMatch(tc.principal)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sku := "SAGA-MATCH-" + tc.name
+				e.seedStock(t, ctx, tenant, sku, 1)
+				r, _, err := e.invStore.Reserve(ctx, buyer, stock.ReserveRequest{
+					OrderID: uuid.Must(uuid.NewV7()), SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7()),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				eventID := uuid.Must(uuid.NewV7())
+				paymentID := uuid.Must(uuid.NewV7()).String()
+				msg, err := outcome.Encode(payworker.Outcome{
+					EventID: eventID.String(), TenantID: tenant.String(), PaymentID: paymentID,
+					ReservationID: r.ID.String(), OrderID: r.OrderID.String(), Status: provider.StatusDeclined,
+					DeclineCode: "expired_before_dispatch", EvidenceSource: payworker.EvidencePreSendRejected,
+					DecidedAt: time.Now().UTC(),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				d := inbox.Delivery{
+					LogicalConsumer: subscriber.LogicalConsumer, Stream: subscriber.Stream,
+					Generation: "g1-concurrent", Sequence: uint64(i + 1), Message: msg,
+				}
+				err = inbox.Transact(ctx, e.invWorkerPool, func(tx pgx.Tx) error {
+					reader := &deliveryBetweenReads{Tx: tx, deliver: func() {
+						if err := inbox.Process(ctx, e.invWorkerPool, d, apply); err != nil {
+							t.Fatalf("concurrent delivery: %v", err)
+						}
+					}}
+					matched, err := match(ctx, reader, d)
+					if !errors.Is(err, tc.wantErr) || matched != (tc.wantErr == nil) {
+						t.Fatalf("matched=%v err=%v, want matched=%v err=%v", matched, err, tc.wantErr == nil, tc.wantErr)
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				e.assertInboxRow(t, ctx, eventID, r.ID)
+				e.assertDecision(t, ctx, tenant, r.ID, stock.OutcomeReleased, stock.ReasonCancelledBeforePayment, eventID, "payment:"+paymentID+":"+eventID.String())
+				e.assertStock(t, ctx, tenant, sku, 1, 1)
+			})
+		}
 	})
 
 	t.Run("inbox_reconcile_and_redrive_complete_missed_release", func(t *testing.T) {

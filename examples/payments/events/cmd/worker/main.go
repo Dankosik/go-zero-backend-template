@@ -12,6 +12,7 @@ import (
 	"example.com/backend/examples/payments/events/jobregistry"
 	"example.com/backend/examples/payments/events/outcome"
 	"example.com/backend/examples/payments/httpprovider"
+	"example.com/backend/examples/payments/provider"
 	payworker "example.com/backend/examples/payments/worker"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/postgres"
@@ -42,6 +43,9 @@ func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 	client, err := httpprovider.New(cfg.Provider)
 	if err != nil {
 		return err
+	}
+	if !provider.ValidNameForOutcome(client.Capabilities().ProviderName) {
+		return jobs.ErrConfig
 	}
 	onSettled, err := outcome.NewOnSettledTx()
 	if err != nil {

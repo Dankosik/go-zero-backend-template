@@ -3,7 +3,10 @@ package provider
 import (
 	"context"
 	"crypto/sha256"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 type ChargeStatus string
@@ -53,6 +56,11 @@ type Capabilities struct {
 	IdempotencyWindow time.Duration
 	LookupByReference bool
 	LookupLagGrace    time.Duration
+}
+
+func ValidNameForOutcome(name string) bool {
+	return name != "" && len(name) <= 64 && strings.TrimSpace(name) == name &&
+		utf8.ValidString(name) && strings.IndexFunc(name, unicode.IsControl) < 0
 }
 
 type ChargeRequest struct {

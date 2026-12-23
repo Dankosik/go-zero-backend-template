@@ -52,7 +52,7 @@ func Encode(o payworker.Outcome) (event.Message, error) {
 	var status v1.PaymentOutcomeStatus
 	switch o.Status {
 	case provider.StatusSucceeded:
-		if !validProviderEvidence(o.EvidenceSource) || !cleanBounded(o.ProviderName, 64) ||
+		if !validProviderEvidence(o.EvidenceSource) || !provider.ValidNameForOutcome(o.ProviderName) ||
 			!cleanBounded(o.ProviderChargeID, 256) || o.DeclineCode != "" {
 			return event.Message{}, ErrInvalid
 		}
@@ -63,7 +63,7 @@ func Encode(o payworker.Outcome) (event.Message, error) {
 		}
 		switch {
 		case validProviderEvidence(o.EvidenceSource):
-			if !cleanBounded(o.ProviderName, 64) || !cleanBounded(o.ProviderChargeID, 256) {
+			if !provider.ValidNameForOutcome(o.ProviderName) || !cleanBounded(o.ProviderChargeID, 256) {
 				return event.Message{}, ErrInvalid
 			}
 		case o.EvidenceSource == payworker.EvidencePreSendRejected || o.EvidenceSource == payworker.EvidenceOperatorAsserted:

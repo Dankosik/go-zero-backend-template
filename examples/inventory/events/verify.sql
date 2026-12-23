@@ -4,7 +4,8 @@ AND NOT has_table_privilege('inventory_worker', 'app.stock_reservation', 'INSERT
 AND NOT has_table_privilege('inventory_worker', 'app.stock_reservation_decision', 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
 AND (
     SELECT bool_and(
-        has_column_privilege('inventory_worker', attrelid, attnum, 'SELECT')
+        has_column_privilege('inventory_worker', attrelid, attnum, 'SELECT') =
+            (attrelid <> 'app.stock_reservation'::regclass OR attname NOT IN ('principal_id', 'request_key'))
         AND has_column_privilege('inventory_worker', attrelid, attnum, 'INSERT') =
             (attrelid = 'app.stock_reservation_decision'::regclass AND attname <> 'decided_at')
         AND has_column_privilege('inventory_worker', attrelid, attnum, 'UPDATE') =

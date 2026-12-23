@@ -102,7 +102,7 @@ CREATE TABLE app.inbox_reconcile_gaps (
 );
 
 GRANT SELECT (tenant_id, sku, available), UPDATE (available) ON app.stock_item TO inventory_worker;
-GRANT SELECT (tenant_id, reservation_id, order_id, principal_id, request_key, sku, quantity, created_at)
+GRANT SELECT (tenant_id, reservation_id, order_id, sku, quantity, created_at)
     ON app.stock_reservation TO inventory_worker;
 GRANT SELECT (tenant_id, reservation_id, principal_id, request_key, outcome, reason, evidence_ref, decided_at),
     INSERT (tenant_id, reservation_id, principal_id, request_key, outcome, reason, evidence_ref)

@@ -35,8 +35,6 @@ const (
 		AND has_column_privilege('app.stock_reservation', 'tenant_id', 'SELECT')
 		AND has_column_privilege('app.stock_reservation', 'reservation_id', 'SELECT')
 		AND has_column_privilege('app.stock_reservation', 'order_id', 'SELECT')
-		AND has_column_privilege('app.stock_reservation', 'principal_id', 'SELECT')
-		AND has_column_privilege('app.stock_reservation', 'request_key', 'SELECT')
 		AND has_column_privilege('app.stock_reservation', 'sku', 'SELECT')
 		AND has_column_privilege('app.stock_reservation', 'quantity', 'SELECT')
 		AND has_column_privilege('app.stock_reservation', 'created_at', 'SELECT')
@@ -241,10 +239,16 @@ func NewMatch(sagaPrincipal uuid.UUID) (func(context.Context, pgx.Tx, inbox.Deli
 			return false, inbox.ErrConflict
 		}
 		if !found {
-			if outcome != nil {
+			if outcome == nil {
+				return false, nil
+			}
+			found, err = inbox.Match(ctx, tx, d.LogicalConsumer, id)
+			if err != nil {
+				return false, err
+			}
+			if !found {
 				return false, inbox.ErrConflict
 			}
-			return false, nil
 		}
 		if principalID == nil || requestKey == nil || outcome == nil || reason == nil || evidenceRef == nil {
 			return false, inbox.ErrConflict

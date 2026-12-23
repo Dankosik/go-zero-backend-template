@@ -2,6 +2,7 @@ package outcome_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -49,6 +50,7 @@ func validDeclinedOutcome() payworker.Outcome {
 func TestEncodeRoundTrip(t *testing.T) {
 	t.Run("succeeded", func(t *testing.T) {
 		in := validSucceededOutcome()
+		in.ProviderName = strings.Repeat("x", 64)
 		msg, err := outcome.Encode(in)
 		if err != nil {
 			t.Fatalf("Encode succeeded failed: %v", err)
@@ -155,6 +157,7 @@ func TestEncodeRejectsInvalidOutcomes(t *testing.T) {
 		{"processing_status", func(o *payworker.Outcome) { o.Status = provider.StatusProcessing }, validSucceededOutcome},
 		{"succeeded_missing_charge_id", func(o *payworker.Outcome) { o.ProviderChargeID = "" }, validSucceededOutcome},
 		{"succeeded_missing_provider_name", func(o *payworker.Outcome) { o.ProviderName = "" }, validSucceededOutcome},
+		{"succeeded_long_provider_name", func(o *payworker.Outcome) { o.ProviderName = strings.Repeat("x", 65) }, validSucceededOutcome},
 		{"succeeded_with_decline_code", func(o *payworker.Outcome) { o.DeclineCode = "x" }, validSucceededOutcome},
 		{"succeeded_pre_send_evidence", func(o *payworker.Outcome) { o.EvidenceSource = payworker.EvidencePreSendRejected }, validSucceededOutcome},
 		{"succeeded_operator_asserted", func(o *payworker.Outcome) { o.EvidenceSource = payworker.EvidenceOperatorAsserted }, validSucceededOutcome},
