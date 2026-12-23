@@ -24,6 +24,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 
 	"example.com/backend/internal/platform/identity/bearer"
+	"example.com/backend/internal/platform/tlsroots"
 )
 
 type signingKey struct {
@@ -169,6 +170,11 @@ func TestTrustRejectsIncompleteSettings(t *testing.T) {
 	for _, p := range []identity.Profile{{Audience: "api"}, {ClientID: "web"}, {ClientID: " ", Audience: "api"}} {
 		if err := p.Validate(); !errors.Is(err, identity.ErrConfig) {
 			t.Errorf("incomplete profile %+v = %v, want ErrConfig", p, err)
+		}
+	}
+	for _, p := range []identity.DelegatedProfile{{Audience: "invitations"}, {DelegatorClientID: "portal"}, {DelegatorClientID: " ", Audience: "invitations"}} {
+		if err := p.Validate(); !errors.Is(err, identity.ErrConfig) {
+			t.Errorf("incomplete delegated profile %+v = %v, want ErrConfig", p, err)
 		}
 	}
 	if s.requests.Load() != 0 {
@@ -574,6 +580,24 @@ func TestOpenTrustDistinguishesConfigFromProviderOutage(t *testing.T) {
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("valid TrustSource failed Validate: %v", err)
 	}
+	unmounted := identity.TrustSource{Issuer: s.cfg.Issuer, CAFile: filepath.Join(dir, "unmounted_at_validate.crt")}
+	if err := unmounted.Validate(); err != nil {
+		t.Fatalf("TrustSource.Validate touched disk for unmounted path: %v", err)
+	}
+
+	for name, src := range map[string]identity.TrustSource{
+		"empty_issuer": {Issuer: "", CAFile: caFile},
+		"http_issuer":  {Issuer: "http://127.0.0.1:9443/realms/test", CAFile: caFile},
+		"empty_ca":     {Issuer: s.cfg.Issuer, CAFile: ""},
+		"system_ca":    {Issuer: s.cfg.Issuer, CAFile: "system"},
+	} {
+		t.Run("validate_"+name, func(t *testing.T) {
+			err := src.Validate()
+			if !errors.Is(err, identity.ErrConfig) || errors.Is(err, identity.ErrUnavailable) {
+				t.Fatalf("TrustSource(%s).Validate() = %v, want ErrConfig", name, err)
+			}
+		})
+	}
 
 	for name, src := range map[string]identity.TrustSource{
 		"empty_issuer":   {Issuer: "", CAFile: caFile},
@@ -591,6 +615,9 @@ func TestOpenTrustDistinguishesConfigFromProviderOutage(t *testing.T) {
 					trust.Close()
 				}
 				t.Fatalf("OpenTrust(%s) = (%v, %v), want nil and ErrConfig", name, trust, err)
+			}
+			if errors.Is(err, tlsroots.ErrInvalid) || errors.Is(err, tlsroots.ErrRead) || errors.Is(err, tlsroots.ErrNotRegular) {
+				t.Fatalf("OpenTrust(%s) leaked tlsroots sentinel: %v", name, err)
 			}
 			if strings.Contains(err.Error(), canary) || strings.Contains(err.Error(), dir) {
 				t.Fatalf("OpenTrust(%s) disclosed path or content: %q", name, err.Error())

@@ -63,6 +63,19 @@ func TestLoadFileAcceptsRegularAndSymlinkPEMBundles(t *testing.T) {
 	if err := os.WriteFile(selfSigned, leafPEM, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	const maxBundleBytes = 1 << 20
+	padLen := maxBundleBytes - len(pem1)
+	exactMaxBytes := make([]byte, 0, maxBundleBytes)
+	exactMaxBytes = append(exactMaxBytes, bytes.Repeat([]byte("#"), padLen-1)...)
+	exactMaxBytes = append(exactMaxBytes, '\n')
+	exactMaxBytes = append(exactMaxBytes, pem1...)
+	if len(exactMaxBytes) != maxBundleBytes {
+		t.Fatalf("padded bundle length = %d, want %d", len(exactMaxBytes), maxBundleBytes)
+	}
+	exactMax := filepath.Join(dir, "exact_max.pem")
+	if err := os.WriteFile(exactMax, exactMaxBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	wantSingle := x509.NewCertPool()
 	wantSingle.AddCert(ca1)
@@ -81,6 +94,7 @@ func TestLoadFileAcceptsRegularAndSymlinkPEMBundles(t *testing.T) {
 		{"bundle", bundle, wantBundle},
 		{"symlink", link, wantSingle},
 		{"self_signed", selfSigned, wantLeaf},
+		{"exact_max_size", exactMax, wantSingle},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if !tlsroots.ValidPath(tc.path) {
@@ -147,7 +161,11 @@ func TestLoadFileRejectsInvalidFilesWithoutDisclosure(t *testing.T) {
 	}
 
 	_, certPEM := testCertPEM(t, 11, true)
-	oversized := bytes.Repeat(certPEM, (1<<20)/len(certPEM)+2)
+	const maxBundleBytes = 1 << 20
+	overByOne := append(append(bytes.Repeat([]byte("#"), maxBundleBytes-len(certPEM)), '\n'), certPEM...)
+	if len(overByOne) != maxBundleBytes+1 {
+		t.Fatalf("over-by-one length = %d, want %d", len(overByOne), maxBundleBytes+1)
+	}
 
 	cases := []struct {
 		name string
@@ -161,7 +179,7 @@ func TestLoadFileRejectsInvalidFilesWithoutDisclosure(t *testing.T) {
 		{"empty", write("empty_"+canary, nil), tlsroots.ErrInvalid},
 		{"garbage", write("bad_"+canary, []byte("not pem "+canary)), tlsroots.ErrInvalid},
 		{"private_key_pem", write("key_"+canary, keyPEM), tlsroots.ErrInvalid},
-		{"oversized", write("big_"+canary, oversized), tlsroots.ErrInvalid},
+		{"oversized", write("big_"+canary, overByOne), tlsroots.ErrInvalid},
 	}
 
 	for _, tc := range cases {

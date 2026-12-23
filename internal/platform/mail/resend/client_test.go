@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,7 +49,10 @@ func sendReq(t *testing.T, client *resend.Client, req mailworker.ProviderRequest
 }
 
 func TestConfigRejectsUnsafeInputs(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	var srvHits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		srvHits.Add(1)
+	}))
 	defer srv.Close()
 	ca := writeServerCA(t, srv)
 	key := writeKey(t, "test-mail-secret")
@@ -114,8 +118,16 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 
 	systemRoots := valid
 	systemRoots.CAFile = ""
-	if _, err := resend.New(systemRoots); err != nil {
+	systemClient, err := resend.New(systemRoots)
+	if err != nil {
 		t.Fatalf("omitted CAFile should use system roots, got %v", err)
+	}
+	_, sendErr := sendReq(t, systemClient, mailworker.ProviderRequest{
+		IdempotencyKey: "k-sys-roots", To: "guest@example.test", Subject: "s", Text: "t", HTML: "<p>h</p>", ReferenceID: "ref", TemplateTag: "v1",
+	})
+	se, ok := errors.AsType[*mailworker.SendError](sendErr)
+	if !ok || se.Kind != mailworker.OutcomeUnavailable || !errors.Is(sendErr, jobs.ErrMailUnavailable) || srvHits.Load() != 0 {
+		t.Fatalf("system roots against self-signed server = %v (hits=%d), want OutcomeUnavailable with 0 hits", sendErr, srvHits.Load())
 	}
 
 	const spacedKey = " spaced resend key"

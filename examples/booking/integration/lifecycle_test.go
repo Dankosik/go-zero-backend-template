@@ -143,16 +143,24 @@ func TestBookingTrustLifecycle(t *testing.T) {
 
 	runFailBin := func(t *testing.T, cfg app.Config, wantCause string) {
 		t.Helper()
-		cfgPath := filepath.Join(t.TempDir(), "booking.yaml")
+		cfgDir := t.TempDir()
+		cfgPath := filepath.Join(cfgDir, "booking.yaml")
 		raw, err := json.Marshal(cfg)
 		check(t, err)
 		check(t, os.WriteFile(cfgPath, raw, 0o600))
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		out, err := exec.CommandContext(ctx, bin, "-f", cfgPath).CombinedOutput()
+		logs := string(out)
+		for _, private := range []string{dir, cfgDir, cfg.Postgres.Address, cfg.Postgres.PasswordFile, cfg.TLS.KeyFile, cfg.Identity.CAFile, "127.0.0.1", "PRIVATE KEY"} {
+			if strings.Contains(logs, private) {
+				t.Fatalf("private startup diagnostic leaked %q in %s", private, logs)
+			}
+		}
 		exit, ok := errors.AsType[*exec.ExitError](err)
-		if !ok || exit.ExitCode() != 1 || !strings.Contains(string(out), "booking phase=startup outcome=failed cause="+wantCause+"\n") {
-			t.Fatalf("binary got err=%v out=%s, want exit 1 with cause=%s", err, out, wantCause)
+		if !ok || exit.ExitCode() != 1 || !strings.Contains(logs, "booking phase=startup outcome=failed cause="+wantCause+"\n") ||
+			!strings.Contains(logs, "postgres_closed") || strings.Contains(logs, "users_done") {
+			t.Fatalf("binary got err=%v out=%s, want exit 1 with cause=%s", err, logs, wantCause)
 		}
 		assertClosed(t)
 	}

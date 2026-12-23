@@ -56,7 +56,7 @@ func OpenTrust(src TrustSource) (*Trust, error) {
 	}
 	roots, err := tlsroots.LoadFile(src.CAFile)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrConfig, err)
+		return nil, fmt.Errorf("%w: load identity CA file", ErrConfig)
 	}
 	return NewTrust(Config{
 		Issuer:          src.Issuer,

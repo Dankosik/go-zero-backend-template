@@ -69,7 +69,9 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 	provider := identitytest.New(t, c.Identity.ClientID, c.Identity.Audience, "invitations.get")
 	var connected atomic.Bool
 	var connections atomic.Int32
+	var jwksHits atomic.Int32
 	issuer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		jwksHits.Add(1)
 		connected.Store(hasSession())
 		provider.ServeHTTP(w, r)
 	}))
@@ -154,6 +156,7 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				cfg := c
 				cfg.Identity.CAFile = tc.caFile
+				jwksHits.Store(0)
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 				defer cancel()
 				err := app.Run(ctx, cfg, nil)
@@ -163,6 +166,9 @@ func TestRunClosesPoolOnBindFailure(t *testing.T) {
 				assertClosed(t)
 				refuseStartup(t, bin, cfg, "identity_config", nil)
 				assertClosed(t)
+				if jwksHits.Load() != 0 {
+					t.Fatalf("%s contacted issuer %d times", tc.name, jwksHits.Load())
+				}
 			})
 		}
 
@@ -330,7 +336,7 @@ func refuseStartup(t *testing.T, bin string, cfg app.Config, cause string, gate 
 	}
 	err = cmd.Wait()
 	logs := output.String()
-	for _, private := range []string{probe.Marker, dir, cfg.Postgres.Address, cfg.Postgres.PasswordFile, cfg.TLS.KeyFile, "127.0.0.1", "PRIVATE KEY"} {
+	for _, private := range []string{probe.Marker, dir, cfg.Postgres.Address, cfg.Postgres.PasswordFile, cfg.TLS.KeyFile, cfg.Identity.CAFile, "127.0.0.1", "PRIVATE KEY"} {
 		if strings.Contains(logs, private) {
 			t.Fatal("private startup diagnostic")
 		}

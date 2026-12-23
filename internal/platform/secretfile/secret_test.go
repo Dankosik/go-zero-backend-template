@@ -28,6 +28,12 @@ func TestReadAcceptsSingleLineSecretsAndPreservesSpaces(t *testing.T) {
 		t.Fatal(err)
 	}
 	groupReadable := write("readable", "api-key-value\n", 0o644)
+	if err := os.Chmod(groupReadable, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(groupReadable); err != nil || info.Mode().Perm()&0o044 != 0o044 {
+		t.Fatalf("chmod 0644 did not persist: info=%v err=%v", info, err)
+	}
 
 	for _, tc := range []struct {
 		name string
@@ -95,7 +101,7 @@ func TestReadRejectsInvalidFilesAndContentsWithoutDisclosure(t *testing.T) {
 		{"internal_lf", write("internal_lf_"+canary, canary+"\nsecond"), secretfile.ErrInvalid},
 		{"internal_cr", write("internal_cr_"+canary, canary+"\rsecond"), secretfile.ErrInvalid},
 		{"nul_byte", write("nul_"+canary, canary+"\x00tail"), secretfile.ErrInvalid},
-		{"oversized", write("big_"+canary, canary+strings.Repeat("x", 64<<10)), secretfile.ErrInvalid},
+		{"oversized", write("big_"+canary, canary+strings.Repeat("x", (64<<10)+1-len(canary))), secretfile.ErrInvalid},
 	}
 
 	for _, tc := range cases {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	payenqueue "example.com/backend/examples/payments/enqueue"
@@ -32,7 +33,9 @@ func testTLSFiles(t *testing.T, srv *httptest.Server, apiKey string) (string, st
 }
 
 func TestClientConfigAndDedupeScopeExcludesSecret(t *testing.T) {
+	var srvHits atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		srvHits.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
 	t.Cleanup(srv.Close)
@@ -67,12 +70,25 @@ func TestClientConfigAndDedupeScopeExcludesSecret(t *testing.T) {
 		t.Fatalf("non-https URL got %v, want ErrConfig", err)
 	}
 
-	if _, err := httpprovider.New(httpprovider.Config{
+	systemClient, err := httpprovider.New(httpprovider.Config{
 		BaseURL:    srv.URL,
 		AccountID:  "merchant-01",
 		APIKeyFile: keyPath,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("omitted CAFile should use system roots, got %v", err)
+	}
+	sysOut, err := systemClient.PrepareCharge(provider.ChargeRequest{
+		PaymentID: "10000000-0000-7000-8000-000000000099", ReservationID: "10000000-0000-4000-8000-000000000098",
+		AmountMinor: 500, Currency: "USD", PaymentToken: "tok_sys", AttemptID: "10000000-0000-7000-8000-000000000097",
+	})
+	if err != nil {
+		t.Fatalf("PrepareCharge failed: %v", err)
+	}
+	_, sysErr := sysOut.Send(t.Context())
+	pe, ok := errors.AsType[*provider.Error](sysErr)
+	if !ok || pe.Kind != provider.OutcomeUnavailablePreSend || !errors.Is(sysErr, payenqueue.ErrProviderUnavailable) || srvHits.Load() != 0 {
+		t.Fatalf("system roots against self-signed server = %v (hits=%d), want OutcomeUnavailablePreSend with 0 hits", sysErr, srvHits.Load())
 	}
 
 	badCA := filepath.Join(t.TempDir(), "bad.crt")

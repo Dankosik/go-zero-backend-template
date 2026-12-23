@@ -21,7 +21,7 @@ Use `display.Cache[T]` for a small, explicitly delay-tolerant public representat
 
 ## Copy and verify
 
-Copy `internal/platform/{endpoint,runtime,redis}` and `deploy/valkey.conf` into the product module. Keep `examples/notes/integration`, `tests/fixtures/probe` and the `ImmutableSource` test mode outside production code. Unit tests in `cache_test.go` use `github.com/alicebob/miniredis/v2/server` as a test-only RESP server; production binaries do not link it, and omitting `_test.go` files keeps it out of the adopted `go.mod`.
+Copy `internal/platform/{endpoint,runtime,secretfile,tlsroots,redis}` and `deploy/valkey.conf` into the product module. Keep `examples/notes/integration`, `tests/fixtures/probe` and the `ImmutableSource` test mode outside production code. Unit tests in `cache_test.go` use `github.com/alicebob/miniredis/v2/server` as a test-only RESP server; production binaries do not link it, and omitting `_test.go` files keeps it out of the adopted `go.mod`.
 
 ```sh
 go test -race -count=1 ./internal/platform/redis/...
