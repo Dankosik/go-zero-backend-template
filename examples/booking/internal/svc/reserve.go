@@ -3,6 +3,7 @@ package svc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -22,6 +23,14 @@ const (
 	writeTimeout         = 1350 * time.Millisecond
 	commitReserve        = 550 * time.Millisecond
 )
+
+func ValidateWriteTimeout(timeoutMillis int64) error {
+	const reserved = commitReserve + correlation.CallerReserve
+	if timeoutMillis <= reserved.Milliseconds() {
+		return fmt.Errorf("TimeoutMillis must exceed %d for reservation writes", reserved.Milliseconds())
+	}
+	return nil
+}
 
 var (
 	ErrRoomDenied = errors.New("room access denied")

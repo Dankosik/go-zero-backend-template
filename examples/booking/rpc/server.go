@@ -59,6 +59,9 @@ func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, poo
 }
 
 func NewServerWithDelivery(ctx context.Context, cfg ServerConfig, trust *identity.Trust, pool *pgxpool.Pool, delivery *Delivery) (*peer.Server, error) {
+	if err := svc.ValidateWriteTimeout(cfg.Server.TimeoutMillis); err != nil {
+		return nil, err
+	}
 	handler, err := NewHandlerWithDelivery(pool, delivery)
 	if err != nil {
 		return nil, err
