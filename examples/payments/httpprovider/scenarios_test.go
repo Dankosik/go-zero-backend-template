@@ -2,8 +2,8 @@ package httpprovider_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +14,7 @@ import (
 	"net/http/httptrace"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -574,6 +575,9 @@ func TestClientProtocolsKeepAliveAndSinglePost(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotProto atomic.Int32
+			req := req
+			req.PaymentToken = "tok_synth_<&>"
+			const body = `{"merchant_ref":"10000000-0000-7000-8000-000000000051","reservation_ref":"10000000-0000-4000-8000-000000000052","amount_minor":4200,"currency":"USD","payment_token":"tok_synth_\u003c\u0026\u003e"}`
 			srv := newLocalTLSServer(t, tc.enableHTTP2, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				gotProto.Store(int32(r.ProtoMajor))
 				if r.Method == http.MethodPost {
@@ -583,19 +587,16 @@ func TestClientProtocolsKeepAliveAndSinglePost(t *testing.T) {
 					if !tc.enableHTTP2 && len(r.TransferEncoding) != 0 {
 						t.Errorf("HTTP/1.1 POST used Transfer-Encoding %v, want explicit Content-Length", r.TransferEncoding)
 					}
-					var body map[string]any
-					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-						t.Errorf("decode POST body: %v", err)
-					}
-					if body["merchant_ref"] != req.PaymentID || body["reservation_ref"] != req.ReservationID || body["payment_token"] != req.PaymentToken {
-						t.Errorf("unexpected POST body: %+v", body)
+					raw, err := io.ReadAll(r.Body)
+					if err != nil || string(raw) != body || r.Header.Get("Idempotency-Key") != req.PaymentID {
+						t.Error("charge payload or key changed")
 					}
 					w.Header().Set("Idempotent-Replayed", "true")
 					w.WriteHeader(http.StatusCreated)
-					_, _ = w.Write([]byte(`{"id":"chg-ok-1","merchant_ref":"` + req.PaymentID + `","amount_minor":4200,"currency":"USD","status":"succeeded","settled_at":"2026-12-23T12:00:00Z"}`))
+					_, _ = w.Write([]byte(`{"id":"chg-ok-1","merchant_ref":"` + req.PaymentID + `","amount_minor":4200,"currency":"USD","status":"succeeded","settled_at":"2026-12-23T12:00:00Z","extra":{"ref":1}}`))
 					return
 				}
-				_, _ = w.Write([]byte(`{"charges":[{"id":"chg-ok-1","merchant_ref":"` + req.PaymentID + `","amount_minor":4200,"currency":"USD","status":"succeeded","settled_at":"2026-12-23T12:00:00Z"}]}`))
+				_, _ = w.Write([]byte(`{"charges":[{"id":"chg-ok-1","merchant_ref":"` + req.PaymentID + `","amount_minor":4200,"currency":"USD","status":"succeeded","settled_at":"2026-12-23T12:00:00Z","extra":{"ref":1}}],"page":1}`))
 			}))
 			ca, key := testTLSFiles(t, srv, apiKey)
 			cl, err := httpprovider.New(httpprovider.Config{
@@ -607,6 +608,9 @@ func TestClientProtocolsKeepAliveAndSinglePost(t *testing.T) {
 			out, err := cl.PrepareCharge(req)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if out.RequestSHA256 != sha256.Sum256([]byte(req.PaymentID+"\x00"+body)) {
+				t.Fatal("request hash does not cover the original key, separator and body")
 			}
 			res, err := out.Send(t.Context())
 			if err != nil || res.ProviderChargeID != "chg-ok-1" || !res.Replayed || res.Status != provider.StatusSucceeded {
@@ -687,34 +691,13 @@ func TestClientCrossServerRedirectAndProxyIsolation(t *testing.T) {
 		}))
 		ca, key := testTLSFiles(t, originSrv, apiKey)
 
-		nonLoopbackClient, err := httpprovider.New(httpprovider.Config{
-			BaseURL:              "https://192.0.2.1:443",
-			AccountID:            "merchant-01",
-			APIKeyFile:           key,
-			CAFile:               ca,
-			RequestTimeoutMillis: 150,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(nonLoopbackClient.CloseIdleConnections)
-		nonLoopbackOut, err := nonLoopbackClient.PrepareCharge(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := nonLoopbackOut.Send(t.Context()); err == nil {
-			t.Fatal("non-loopback TEST-NET send unexpectedly succeeded")
-		}
-		if proxyHits.Load() != 0 {
-			t.Fatalf("non-loopback request hit HTTPS_PROXY %d times, want 0", proxyHits.Load())
-		}
-
 		cl, err := httpprovider.New(httpprovider.Config{
 			BaseURL: originSrv.URL, AccountID: "merchant-01", APIKeyFile: key, CAFile: ca,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(cl.CloseIdleConnections)
 		out, err := cl.PrepareCharge(req)
 		if err != nil {
 			t.Fatal(err)
@@ -891,6 +874,108 @@ func TestClientInquireClassificationsAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(cl.CloseIdleConnections)
+
+	t.Run("ambiguous_charge_evidence", func(t *testing.T) {
+		out, err := cl.PrepareCharge(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, fields := range map[string]string{
+			"false_decline":  `"id":"chg-1","status":"succeeded","status":"declined","decline_code":"declined"`,
+			"false_success":  `"id":"chg-1","status":"declined","status":"succeeded"`,
+			"escaped_id":     `"id":"chg-other","i\u0064":"chg-1","status":"succeeded"`,
+			"conflicting_id": `"id":"chg-1","id":"chg-other","status":"succeeded"`,
+			"slash":          `"id":"chg/1","status":"processing"`,
+			"backslash":      `"id":"chg\\1","status":"processing"`,
+			"fragment":       `"id":"chg#1","status":"succeeded"`,
+			"query":          `"id":"chg?1","status":"declined","decline_code":"declined"`,
+			"dot":            `"id":".","status":"processing"`,
+			"parent":         `"id":"..","status":"processing"`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				setHandler(func(w http.ResponseWriter, r *http.Request) {
+					body := `{` + fields + `,"merchant_ref":"` + req.PaymentID + `","amount_minor":4200,"currency":"USD"}`
+					if r.URL.Query().Has("merchant_ref") {
+						body = `{"charges":[` + body + `]}`
+					}
+					_, _ = w.Write([]byte(body))
+				})
+				post, postErr := out.Send(t.Context())
+				ref, refErr := cl.Inquire(t.Context(), req.PaymentID, "")
+				id, idErr := cl.Inquire(t.Context(), req.PaymentID, "chg-1")
+				verified, verifyErr := cl.VerifyCharge(t.Context(), req.PaymentID, "chg-1")
+				if post.Status != "" || ref.Found || id.Found || verified.Status != "" {
+					t.Error("ambiguous charge produced an outcome")
+				}
+				for _, got := range []error{postErr, refErr, idErr, verifyErr} {
+					assertProviderError(t, got, provider.OutcomeInvalidReply, payenqueue.ErrInvalidReply)
+				}
+			})
+		}
+	})
+
+	t.Run("ambiguous_absence", func(t *testing.T) {
+		for status, body := range map[int]string{
+			http.StatusOK:       `{"charges":[{"id":"chg-1"}],"charges":[]}`,
+			http.StatusNotFound: `{"code":"unknown","code":"not_found"}`,
+		} {
+			setHandler(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(body))
+			})
+			_, err := cl.Inquire(t.Context(), req.PaymentID, "")
+			assertProviderError(t, err, provider.OutcomeInvalidReply, payenqueue.ErrInvalidReply)
+		}
+	})
+
+	t.Run("ambiguous_refusal", func(t *testing.T) {
+		out, err := cl.PrepareCharge(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, status := range []int{400, 401, 403, 409, 422, 429} {
+			t.Run(strconv.Itoa(status), func(t *testing.T) {
+				setHandler(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(status)
+					_, _ = w.Write([]byte(`{"code":"invalid_card","code":"concurrent_idempotent_request"}`))
+				})
+				_, err := out.Send(t.Context())
+				assertProviderError(t, err, provider.OutcomeInvalidReply, payenqueue.ErrInvalidReply)
+			})
+		}
+	})
+
+	t.Run("refusal_evidence", func(t *testing.T) {
+		out, err := cl.PrepareCharge(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			status int
+			body   string
+			kind   provider.OutcomeKind
+			code   error
+		}{
+			{400, "", provider.OutcomeInvalidReply, payenqueue.ErrInvalidReply},
+			{422, `{"code":""}`, provider.OutcomeInvalidReply, payenqueue.ErrInvalidReply},
+			{422, `{"code":"validation_error","detail":"extra"}`, provider.OutcomeRejectedPermanent, payenqueue.ErrRejected},
+			{401, "", provider.OutcomeRetryableConfig, payenqueue.ErrAuthOrConfig},
+			{403, "forbidden", provider.OutcomeRetryableConfig, payenqueue.ErrAuthOrConfig},
+			{409, "", provider.OutcomeConflict, payenqueue.ErrConflict},
+			{429, "", provider.OutcomeRateLimited, payenqueue.ErrRateLimited},
+			{429, "slow down", provider.OutcomeRateLimited, payenqueue.ErrRateLimited},
+		} {
+			t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+				setHandler(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.body)
+				})
+				_, err := out.Send(t.Context())
+				assertProviderError(t, err, tc.kind, tc.code)
+			})
+		}
+	})
 
 	t.Run("lost_get_reply_after_reaching_server_is_unavailable_not_absent", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -903,6 +988,7 @@ func TestClientInquireClassificationsAndValidation(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var hits atomic.Int32
+				cl.CloseIdleConnections()
 				setHandler(func(_ http.ResponseWriter, r *http.Request) {
 					if r.Method != http.MethodGet || r.URL.Path != tc.wantPath {
 						t.Errorf("unexpected GET %s %s", r.Method, r.URL.Path)

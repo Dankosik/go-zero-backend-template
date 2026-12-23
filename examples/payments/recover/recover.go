@@ -571,6 +571,9 @@ func confirmationEvidence(p paymentRow, a Approval, verified provider.VerifiedCh
 		}
 		return "", "", ErrIneligible
 	}
+	if verified.ByReference && (p.providerChargeID == nil || *p.providerChargeID != verified.ProviderChargeID) {
+		return "", "", ErrIneligible
+	}
 	if p.dedupeScope == nil || *p.dedupeScope != verified.DedupeScope ||
 		verified.AmountMinor != p.amountMinor || verified.Currency != p.currency {
 		return "", "", ErrIneligible

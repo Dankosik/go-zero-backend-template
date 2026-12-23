@@ -106,6 +106,7 @@ type Provider interface {
 }
 
 type VerifiedCharge struct {
+	ByReference      bool
 	ProviderName     string
 	ProviderChargeID string
 	DedupeScope      string
