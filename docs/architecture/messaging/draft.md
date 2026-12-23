@@ -13,7 +13,7 @@ sequenceDiagram
     box Orders API process
         participant A as API replica
     end
-    participant C as Catalog zrpc
+    participant C as Catalog gRPC
     box Orders PostgreSQL
         participant P as Draft, receipt and River
     end

@@ -84,14 +84,14 @@ To run the [separate mail service](../../examples/invitations/events/mail/README
 
 ```bash
 mkdir -p "$dst/rpc" "$dst/jobs" "$product/$p/inbox"
-cp -R "$role/cmd"/{worker,mail-source} "$dst/events/cmd/"
-cp -R "$role"/{worker,mail} "$dst/events/"
+cp -R "$role/cmd"/{worker,mail-source,publication-repair} "$dst/events/cmd/"
+cp -R "$role"/{worker,mail,repair} "$dst/events/"
 cp -R "$svc/rpc"/{api,mailserver,buf.gen.yaml} "$dst/rpc/"
 cp -R "$svc/jobs/prepare" "$dst/jobs/"
 cp -R "$p"/{peer,jetstream,mail,recovery} "$product/$p/"
 cp -R "$p/jobs/." "$product/$p/jobs/"
-cp -R "$p/inbox"/{consume,redrive} "$product/$p/inbox/"
-cp -R "$p/outbox/relay" "$product/$p/outbox/"
+cp -R "$p/inbox"/{consume,reconcile,redrive} "$product/$p/inbox/"
+cp -R "$p/outbox"/{relay,repair} "$product/$p/outbox/"
 ```
 
 #### Add an optional display cache

@@ -54,7 +54,7 @@ flowchart LR
         River --> Relay
         River --> Jobs
     end
-    API -->|New intent only| Catalog[Catalog zrpc]
+    API -->|New intent only| Catalog[Catalog gRPC]
     subgraph N["NATS JetStream"]
         Events[("ORDERS · orders.drafted.v1")]
         Advisory[(JS_ADVISORIES)]

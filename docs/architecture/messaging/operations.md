@@ -137,7 +137,7 @@ A single HTTP readiness bit cannot express partial operation availability. Keep 
 
 ## Startup and shutdown
 
-Use go-zero conf, explicit ServiceContext constructors, logx, proc and existing REST or zrpc facilities. Validate selected resources only, register owners incrementally and unwind partial startup in reverse order. [The local service configuration](../../../internal/platform/runtime/config.go) sets a four-second wait. Qualify the actual worker budget with [go-zero proc](https://github.com/zeromicro/go-zero/blob/v1.11.0/core/proc/shutdown.go). Preserve the tested single-server drain and avoid an independent shutdown of the underlying REST server.
+Use go-zero conf, explicit ServiceContext constructors, logx, proc and the existing REST or gRPC server. Validate selected resources only, register owners incrementally and unwind partial startup in reverse order. [The local service configuration](../../../internal/platform/runtime/config.go) sets a four-second wait. Qualify the actual worker budget with [go-zero proc](https://github.com/zeromicro/go-zero/blob/v1.11.0/core/proc/shutdown.go). Preserve the tested single-server drain and avoid an independent shutdown of the underlying REST server.
 
 ```mermaid
 flowchart TD
