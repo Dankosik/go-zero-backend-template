@@ -1602,8 +1602,38 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 		}
 	})
 
-	t.Run("inbox_reconcile_and_redrive_complete_missed_release", func(t *testing.T) {
-		sku := "SAGA-REDRIVE-1"
+	reconcileConfig := func(t *testing.T, consumer, generation string) string {
+		t.Helper()
+		return writeJSONConfig(t, "reconcile.json", map[string]any{
+			"Postgres":        e.cluster.Config("inventory_worker"),
+			"JetStream":       e.brk.Config(broker.Recovery),
+			"LogicalConsumer": consumer,
+			"Durable":         subscriber.DefaultDurable,
+			"Generation":      generation,
+		})
+	}
+
+	t.Run("inbox_rejects_padded_registration", func(t *testing.T) {
+		for _, cfg := range []string{
+			reconcileConfig(t, subscriber.LogicalConsumer+" ", "g-invalid"),
+			reconcileConfig(t, subscriber.LogicalConsumer, "g-invalid "),
+		} {
+			out, err := exec.CommandContext(ctx, e.invReconcileBin, "-f", cfg, "-init", "-start", "1", "-window", "0s").CombinedOutput()
+			if err == nil || !strings.Contains(string(out), "verify subscription") {
+				t.Errorf("registration got err=%v out=%q", err, out)
+			}
+		}
+		var count int
+		if err := e.invAdmin.QueryRow(ctx, "SELECT count(*) FROM app.inbox_subscription WHERE stream_generation IN ('g-invalid','g-invalid ')").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 {
+			t.Fatalf("invalid registrations wrote %d subscriptions", count)
+		}
+	})
+
+	publishMissedRelease := func(t *testing.T, sku string) (stock.Reservation, string, uuid.UUID, uint64) {
+		t.Helper()
 		e.seedStock(t, ctx, tenant, sku, 1)
 		orderID := uuid.Must(uuid.NewV7())
 		r1, _, err := e.invStore.Reserve(ctx, buyer, stock.ReserveRequest{
@@ -1641,14 +1671,13 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		recCfgPath := writeJSONConfig(t, "reconcile.json", map[string]any{
-			"Postgres":        e.cluster.Config("inventory_worker"),
-			"JetStream":       e.brk.Config(broker.Recovery),
-			"LogicalConsumer": subscriber.LogicalConsumer,
-			"Durable":         subscriber.DefaultDurable,
-			"Generation":      "g1",
-		})
-		recCmd := exec.CommandContext(ctx, e.invReconcileBin, "-f", recCfgPath, "-init", "-start", "1", "-window", "0s")
+		return r1, p1, eventID, ack.Sequence
+	}
+
+	captureMissedRelease := func(t *testing.T, cfg, consumer, generation string, eventID uuid.UUID, sequence uint64, flags ...string) string {
+		t.Helper()
+		args := append([]string{"-f", cfg, "-window", "0s"}, flags...)
+		recCmd := exec.CommandContext(ctx, e.invReconcileBin, args...)
 		recOut, err := recCmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("inventory-inbox-reconcile failed: %v\n%s", err, recOut)
@@ -1657,33 +1686,34 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 		if err := json.Unmarshal(recOut, &recRep); err != nil {
 			t.Fatalf("parse reconcile report: %v\n%s", err, recOut)
 		}
-		if recRep.Captured != 1 || recRep.OpenRanges != 0 {
-			t.Fatalf("expected reconcile to capture exactly 1 missed release seq=%d with 0 open ranges, report=%+v", ack.Sequence, recRep)
+		if recRep.Captured != 1 || recRep.OpenRanges != 0 || recRep.Generation != generation {
+			t.Fatalf("expected reconcile to capture exactly 1 missed release seq=%d with 0 open ranges, report=%+v", sequence, recRep)
 		}
 
 		var caseID string
-		if err := e.invAdmin.QueryRow(ctx, "SELECT quarantine_id::text FROM app.inbox_quarantine WHERE event_id = $1 AND failure_code = 'missing'", eventID).Scan(&caseID); err != nil {
+		if err := e.invAdmin.QueryRow(ctx, `SELECT quarantine_id::text FROM app.inbox_quarantine
+			WHERE event_id = $1 AND failure_code = 'missing' AND logical_consumer = $2
+			AND stream_generation = $3 AND stream_sequence = $4`, eventID, consumer, generation, sequence).Scan(&caseID); err != nil {
 			t.Fatalf("missing quarantined case for %s: %v", eventID, err)
 		}
-		e.assertNoDecision(t, ctx, tenant, r1.ID)
-		e.assertStock(t, ctx, tenant, sku, 1, 0)
+		return caseID
+	}
 
+	runRedrive := func(t *testing.T, consumer, caseID string) ([]byte, error) {
+		t.Helper()
 		redriveCfgPath := writeJSONConfig(t, "redrive.json", map[string]any{
 			"Postgres": e.cluster.Config("inventory_worker"),
-			"Approval": map[string]any{
-				"ID":         uuid.Must(uuid.NewV7()).String(),
-				"Actor":      "ops-inv",
-				"Consumer":   subscriber.LogicalConsumer,
-				"CaseID":     caseID,
-				"Action":     redrive.ActionRedrive,
-				"Reason":     "redrive captured missed release",
-				"Budget":     1,
-				"AttemptID":  "",
-				"Dependents": "",
+			"Approval": redrive.Approval{
+				ID: uuid.Must(uuid.NewV7()).String(), Actor: "ops-inv", Consumer: consumer,
+				CaseID: caseID, Action: redrive.ActionRedrive, Reason: "redrive captured missed release", Budget: 1,
 			},
 		})
-		redriveCmd := exec.CommandContext(ctx, e.invRedriveBin, "-f", redriveCfgPath)
-		redriveOut, err := redriveCmd.CombinedOutput()
+		return exec.CommandContext(ctx, e.invRedriveBin, "-f", redriveCfgPath).CombinedOutput()
+	}
+
+	redriveRelease := func(t *testing.T, consumer, caseID string) {
+		t.Helper()
+		redriveOut, err := runRedrive(t, consumer, caseID)
 		if err != nil {
 			t.Fatalf("inventory-inbox-redrive failed: %v\n%s", err, redriveOut)
 		}
@@ -1691,10 +1721,20 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 		if err := json.Unmarshal(redriveOut, &redriveRep); err != nil {
 			t.Fatalf("parse redrive report: %v\n%s", err, redriveOut)
 		}
-		if redriveRep.State != redrive.StateResolvedRedriven {
+		if redriveRep.State != redrive.StateResolvedRedriven || redriveRep.Starts != 1 || redriveRep.CaseID != caseID {
 			t.Fatalf("unexpected redrive report: %+v", redriveRep)
 		}
+	}
 
+	t.Run("inbox_reconcile_and_redrive_complete_missed_release", func(t *testing.T) {
+		const sku = "SAGA-REDRIVE-1"
+		r1, p1, eventID, seq := publishMissedRelease(t, sku)
+		recCfgPath := reconcileConfig(t, subscriber.LogicalConsumer, "g1")
+		caseID := captureMissedRelease(t, recCfgPath, subscriber.LogicalConsumer, "g1", eventID, seq, "-init", "-start", "1")
+		e.assertNoDecision(t, ctx, tenant, r1.ID)
+		e.assertStock(t, ctx, tenant, sku, 1, 0)
+
+		redriveRelease(t, subscriber.LogicalConsumer, caseID)
 		e.assertInboxRow(t, ctx, eventID, r1.ID)
 		e.assertDecision(t, ctx, tenant, r1.ID, stock.OutcomeReleased, stock.ReasonCancelledBeforePayment, eventID, "payment:"+p1+":"+eventID.String())
 		e.assertStock(t, ctx, tenant, sku, 1, 1)
@@ -1915,5 +1955,52 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 		}
 		e.assertSimulatorExact(t, ctx, legacyResID, 0, 0, 0)
 		e.assertPaymentRows(t, ctx, legacyPayID.String(), "pending", 0, 0)
+	})
+
+	t.Run("inbox_reconcile_and_redrive_historical_consumer", func(t *testing.T) {
+		const (
+			consumer   = "inventory.payment_outcome "
+			generation = "g-old "
+			sku        = "SAGA-REDRIVE-HISTORICAL"
+		)
+		r, _, eventID, seq := publishMissedRelease(t, sku)
+		client, err := jetstream.Open(ctx, e.brk.Config(broker.Recovery))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Conn.Close()
+		stream, err := client.JS.Stream(ctx, subscriber.Stream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.invAdmin.Exec(ctx, `INSERT INTO app.inbox_subscription
+			(logical_consumer,stream_generation,stream,source_created_ns,durable,subject_filter,start_sequence)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)`, consumer, generation, subscriber.Stream, stream.CachedInfo().Created.UnixNano(),
+			subscriber.DefaultDurable, subscriber.PaymentOutcome.Subject, seq); err != nil {
+			t.Fatal(err)
+		}
+		cfg := reconcileConfig(t, consumer, generation)
+		caseID := captureMissedRelease(t, cfg, consumer, generation, eventID, seq)
+		if out, err := runRedrive(t, subscriber.LogicalConsumer, caseID); err == nil || strings.TrimSpace(string(out)) != redrive.ErrDenied.Error() {
+			t.Fatalf("redrive with trimmed consumer got err=%v out=%q", err, out)
+		}
+		e.assertNoDecision(t, ctx, tenant, r.ID)
+		e.assertStock(t, ctx, tenant, sku, 1, 0)
+
+		redriveRelease(t, consumer, caseID)
+		e.assertStock(t, ctx, tenant, sku, 1, 1)
+		if out, err := runRedrive(t, consumer, caseID); err == nil || strings.TrimSpace(string(out)) != redrive.ErrDenied.Error() {
+			t.Fatalf("second redrive got err=%v out=%q", err, out)
+		}
+		var applied bool
+		if err := e.invAdmin.QueryRow(ctx, `SELECT count(*) = 1 AND bool_and(
+			i.logical_consumer = $1 AND i.stream_generation = $2 AND i.stream_sequence = $3
+			AND d.outcome = 'released' AND d.principal_id = '470d808b-7781-544a-8a3f-fc22f84dea99')
+			FROM app.inbox i JOIN app.stock_reservation_decision d ON d.request_key = i.event_id
+			WHERE i.event_id = $4 AND d.tenant_id = $5 AND d.reservation_id = $6`,
+			consumer, generation, seq, eventID, tenant, r.ID).Scan(&applied); err != nil || !applied {
+			t.Fatalf("historical consumer receipt and release mismatch: applied=%v err=%v", applied, err)
+		}
+		e.assertStock(t, ctx, tenant, sku, 1, 1)
 	})
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 
 	"example.com/backend/examples/inventory/events/subscriber"
+	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/inbox/reconcile"
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/postgres"
@@ -61,9 +62,13 @@ func main() {
 
 func run(parent context.Context, file string, register bool, start uint64, window time.Duration) (report reconcile.Report, err error) {
 	var cfg config
-	if file == "" || register != (start > 0) || window < 0 || recovery.Load(file, &cfg) != nil ||
-		strings.TrimSpace(cfg.LogicalConsumer) == "" || strings.TrimSpace(cfg.Durable) == "" || strings.TrimSpace(cfg.Generation) == "" {
+	if file == "" || register != (start > 0) || window < 0 || recovery.Load(file, &cfg) != nil {
 		return report, reconcile.ErrSubscription
+	}
+	for _, name := range []string{cfg.LogicalConsumer, cfg.Durable, cfg.Generation} {
+		if register && !inbox.ValidSubscriptionName(name) || strings.TrimSpace(name) == "" {
+			return report, reconcile.ErrSubscription
+		}
 	}
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
