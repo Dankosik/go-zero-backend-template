@@ -56,14 +56,20 @@ func instruments() *clientMetrics {
 
 func injectTraceContext(ctx context.Context) context.Context {
 	value := correlation.Traceparent(ctx)
-	if value == "" {
-		return ctx
-	}
 	out, ok := metadata.FromOutgoingContext(ctx)
 	if !ok {
+		if value == "" {
+			return ctx
+		}
 		out = metadata.MD{}
 	}
-	out.Set("traceparent", value)
+	out.Delete("tracestate")
+	out.Delete("baggage")
+	if value == "" {
+		out.Delete("traceparent")
+	} else {
+		out.Set("traceparent", value)
+	}
 	return metadata.NewOutgoingContext(ctx, out)
 }
 

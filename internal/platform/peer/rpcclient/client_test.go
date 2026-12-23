@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 	"golang.org/x/net/dns/dnsmessage"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -746,15 +748,13 @@ func TestClientDisablesDNSServiceConfigAndRetries(t *testing.T) {
 	}
 }
 
-func TestClientRejectsOversizedServerHeaders(t *testing.T) {
+func localHealthClient(t *testing.T, intercept grpc.UnaryServerInterceptor) healthpb.HealthClient {
+	t.Helper()
 	lis, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
-		_ = grpc.SetHeader(ctx, metadata.Pairs("x-pad", strings.Repeat("a", 10<<10)))
-		return handle(ctx, req)
-	}))
+	srv := grpc.NewServer(grpc.UnaryInterceptor(intercept))
 	healthpb.RegisterHealthServer(srv, health.NewServer())
 	stopped := make(chan error, 1)
 	go func() { stopped <- srv.Serve(lis) }()
@@ -772,9 +772,16 @@ func TestClientRejectsOversizedServerHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	t.Cleanup(func() { _ = conn.Close() })
+	return healthpb.NewHealthClient(conn)
+}
 
-	if _, err := healthpb.NewHealthClient(conn).Check(t.Context(), &healthpb.HealthCheckRequest{}); err == nil {
+func TestClientRejectsOversizedServerHeaders(t *testing.T) {
+	client := localHealthClient(t, func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
+		_ = grpc.SetHeader(ctx, metadata.Pairs("x-pad", strings.Repeat("a", 10<<10)))
+		return handle(ctx, req)
+	})
+	if _, err := client.Check(t.Context(), &healthpb.HealthCheckRequest{}); err == nil {
 		t.Fatal("client accepted >8 KiB response headers")
 	}
 }
@@ -786,7 +793,16 @@ func TestClientTraceparentMetadataIsolationAndSingleSpanEnd(t *testing.T) {
 		spanHex     = "0123456789abcdef"
 	)
 
-	t.Run("injectPreservesOutgoingMetadataKeepsSourceImmutableAndOnlySetsTraceparent", func(t *testing.T) {
+	t.Run("outgoingTraceHeaders", func(t *testing.T) {
+		prev := otel.GetTracerProvider()
+		otel.SetTracerProvider(noop.NewTracerProvider())
+		t.Cleanup(func() { otel.SetTracerProvider(prev) })
+		received := make(chan metadata.MD, 1)
+		client := localHealthClient(t, func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
+			md, _ := metadata.FromIncomingContext(ctx)
+			received <- md
+			return handle(ctx, req)
+		})
 		tid, err := trace.TraceIDFromHex(firstTrace)
 		if err != nil {
 			t.Fatal(err)
@@ -809,63 +825,47 @@ func TestClientTraceparentMetadataIsolationAndSingleSpanEnd(t *testing.T) {
 			TraceFlags: trace.FlagsSampled,
 			TraceState: ts,
 		})
+		const otherParent = "00-" + secondTrace + "-00f067aa0ba902b8-01"
 		origMD := metadata.Pairs(
 			"authorization", "Bearer keep-token",
 			"x-custom", "keep-value",
-			"traceparent", "00-"+secondTrace+"-00f067aa0ba902b8-01",
+			"traceparent", otherParent,
+			"tracestate", "vendor=private",
 		)
-		srcCtx := metadata.NewOutgoingContext(t.Context(), origMD)
-		srcCtx = metadata.AppendToOutgoingContext(srcCtx, "x-appended", "keep-appended")
-		srcCtx = trace.ContextWithSpanContext(srcCtx, sc)
-		srcCtx = baggage.ContextWithBaggage(srcCtx, bag)
+		src := metadata.NewOutgoingContext(t.Context(), origMD)
+		src = metadata.AppendToOutgoingContext(src, "x-custom", "keep-appended", "Baggage", "k=private")
+		src = baggage.ContextWithBaggage(src, bag)
 
-		outCtx := injectTraceContext(srcCtx)
-		outMD, ok := metadata.FromOutgoingContext(outCtx)
-		if !ok {
-			t.Fatal("missing outgoing metadata after inject")
-		}
-		wantTP := "00-" + firstTrace + "-" + spanHex + "-01"
-		if vals := outMD.Get("traceparent"); len(vals) != 1 || vals[0] != wantTP {
-			t.Fatalf("outgoing traceparent = %v, want [%s]", vals, wantTP)
-		}
-		if vals := outMD.Get("authorization"); len(vals) != 1 || vals[0] != "Bearer keep-token" {
-			t.Fatalf("lost authorization metadata: %v", vals)
-		}
-		if vals := outMD.Get("x-custom"); len(vals) != 1 || vals[0] != "keep-value" {
-			t.Fatalf("lost x-custom metadata: %v", vals)
-		}
-		if vals := outMD.Get("x-appended"); len(vals) != 1 || vals[0] != "keep-appended" {
-			t.Fatalf("lost x-appended metadata: %v", vals)
-		}
-		if len(outMD.Get("tracestate")) != 0 || len(outMD.Get("baggage")) != 0 {
-			t.Fatalf("injected forbidden propagation headers: %v", outMD)
-		}
-
-		srcMD, ok := metadata.FromOutgoingContext(srcCtx)
-		if !ok {
-			t.Fatal("source context lost outgoing metadata")
-		}
-		if vals := srcMD.Get("traceparent"); len(vals) != 1 || vals[0] != "00-"+secondTrace+"-00f067aa0ba902b8-01" {
-			t.Fatalf("source context traceparent mutated: %v", vals)
-		}
-		if vals := origMD.Get("traceparent"); len(vals) != 1 || vals[0] != "00-"+secondTrace+"-00f067aa0ba902b8-01" {
-			t.Fatalf("original metadata map mutated: %v", vals)
-		}
-	})
-
-	t.Run("injectWithoutValidSpanLeavesContextUnchanged", func(t *testing.T) {
-		noSpan := t.Context()
-		if got := injectTraceContext(noSpan); got != noSpan {
-			t.Fatal("changed context without valid span or metadata")
-		}
-		withMD := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("x-keep", "1"))
-		got := injectTraceContext(withMD)
-		if got != withMD {
-			t.Fatal("changed context with outgoing metadata and no valid span")
-		}
-		md, _ := metadata.FromOutgoingContext(got)
-		if len(md.Get("traceparent")) != 0 || len(md.Get("x-keep")) != 1 || md.Get("x-keep")[0] != "1" {
-			t.Fatalf("unexpected outgoing metadata without valid span: %v", md)
+		for _, tc := range []struct {
+			name string
+			ctx  context.Context
+			want []string
+		}{
+			{"withSpan", trace.ContextWithSpanContext(src, sc), []string{"00-" + firstTrace + "-" + spanHex + "-01"}},
+			{"withoutSpan", src, nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := client.Check(tc.ctx, &healthpb.HealthCheckRequest{}); err != nil {
+					t.Fatal(err)
+				}
+				md := <-received
+				if got := md.Get("traceparent"); !slices.Equal(got, tc.want) {
+					t.Errorf("server received traceparent %v, want %v", got, tc.want)
+				}
+				if len(md.Get("tracestate")) != 0 || len(md.Get("baggage")) != 0 {
+					t.Error("server received private tracing metadata")
+				}
+				if !slices.Equal(md.Get("authorization"), []string{"Bearer keep-token"}) ||
+					!slices.Equal(md.Get("x-custom"), []string{"keep-value", "keep-appended"}) {
+					t.Error("client changed application metadata")
+				}
+				source, _ := metadata.FromOutgoingContext(tc.ctx)
+				if !slices.Equal(source.Get("traceparent"), []string{otherParent}) ||
+					!slices.Equal(source.Get("tracestate"), []string{"vendor=private"}) ||
+					!slices.Equal(source.Get("baggage"), []string{"k=private"}) {
+					t.Error("client changed caller's outgoing metadata")
+				}
+			})
 		}
 	})
 
