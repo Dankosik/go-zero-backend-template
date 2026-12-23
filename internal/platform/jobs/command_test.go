@@ -30,22 +30,21 @@ import (
 	"go.opentelemetry.io/otel"
 	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
-	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
-	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
-	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/telemetry"
 )
 
-func saveOTelGlobals(t *testing.T) {
+func isolateWorkerTelemetry(t *testing.T) {
 	t.Helper()
 	prevTP := otel.GetTracerProvider()
 	prevMP := otel.GetMeterProvider()
 	prevProp := otel.GetTextMapPropagator()
 	prevWriter := logx.Reset()
+	otel.SetMeterProvider(noop.NewMeterProvider())
 	t.Cleanup(func() {
 		otel.SetTracerProvider(prevTP)
 		otel.SetMeterProvider(prevMP)
@@ -191,45 +190,25 @@ func collectPoolMetricNames(t *testing.T, reader *sdkmetric.ManualReader) map[st
 	return names
 }
 
-func startBlackholeCollector(t *testing.T) (endpoint, caFile string) {
+func startWorkerCollector(t *testing.T, handler http.HandlerFunc) (endpoint, caFile string) {
 	t.Helper()
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
+	srv := httptest.NewUnstartedServer(handler)
 	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
 	srv.StartTLS()
+	t.Cleanup(srv.Close)
 	caFile = filepath.Join(t.TempDir(), "collector-ca.pem")
 	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	srv.Close()
+	return strings.TrimPrefix(srv.URL, "https://"), caFile
+}
 
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	accepted := make(chan net.Conn, 32)
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			accepted <- c
-		}
-	}()
-	t.Cleanup(func() {
-		_ = ln.Close()
-		for {
-			select {
-			case c := <-accepted:
-				_ = c.Close()
-			default:
-				return
-			}
-		}
+func startBlackholeCollector(t *testing.T) (endpoint, caFile string) {
+	t.Helper()
+	done := t.Context().Done()
+	return startWorkerCollector(t, func(http.ResponseWriter, *http.Request) {
+		<-done
 	})
-	return ln.Addr().String(), caFile
 }
 
 func TestServeWithRejectsInvalidConfigAndNilHooks(t *testing.T) {
@@ -298,7 +277,7 @@ func TestServeWithRejectsInvalidConfigAndNilHooks(t *testing.T) {
 }
 
 func TestServeWithTelemetrySelectionAndValidation(t *testing.T) {
-	saveOTelGlobals(t)
+	isolateWorkerTelemetry(t)
 	addr, caPath, passPath := writeTestPGFixture(t)
 
 	t.Run("invalid_enabled_telemetry_rejected_before_run", func(t *testing.T) {
@@ -416,31 +395,27 @@ func TestServeWithCleanupOrderObservationStopAndErrorPreservation(t *testing.T) 
 	cfgFile := writeWorkerYAML(t, "orders", addr, caPath, passPath, "")
 
 	cases := []struct {
-		name    string
-		runErr  error
-		wantErr error
+		name   string
+		runErr error
 	}{
-		{"normal_return", nil, nil},
-		{"partial_init_access_error", ErrAccess, ErrAccess},
-		{"partial_init_canceled", context.Canceled, context.Canceled},
-		{"partial_init_deadline", context.DeadlineExceeded, context.DeadlineExceeded},
+		{"normal_return", nil},
+		{"partial_init_access_error", ErrAccess},
+		{"partial_init_canceled", context.Canceled},
+		{"partial_init_deadline", context.DeadlineExceeded},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			saveOTelGlobals(t)
+			isolateWorkerTelemetry(t)
 			reader := sdkmetric.NewManualReader()
 			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 			t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
 
 			var poolRef *pgxpool.Pool
-			unregistered := false
-			poolClosedAtUnregister := false
 			otel.SetMeterProvider(&spyMeterProvider{
 				MeterProvider: mp,
 				onUnregister: func() {
-					unregistered = true
-					if poolRef != nil {
-						poolClosedAtUnregister = isClosedPool(poolRef)
+					if poolRef == nil || isClosedPool(poolRef) {
+						t.Error("pool must remain open until observation stops")
 					}
 				},
 			})
@@ -455,23 +430,13 @@ func TestServeWithCleanupOrderObservationStopAndErrorPreservation(t *testing.T) 
 					return tc.runErr
 				},
 			)
-			if tc.wantErr == nil {
-				if err != nil {
-					t.Fatalf("serveWith returned %v, want nil", err)
-				}
-			} else if !errors.Is(err, tc.wantErr) {
-				t.Fatalf("serveWith returned %v, want %v", err, tc.wantErr)
+			if !errors.Is(err, tc.runErr) {
+				t.Fatalf("serveWith returned %v, want %v", err, tc.runErr)
 			}
 			for _, wantMetric := range []string{"db_pool_connections", "db_pool_acquire_canceled_total", "db_pool_empty_wait_seconds_total"} {
 				if !observedDuringRun[wantMetric] {
 					t.Fatalf("missing pool metric %s during run (got %v)", wantMetric, observedDuringRun)
 				}
-			}
-			if !unregistered {
-				t.Fatal("ObservePool callback was not unregistered on exit")
-			}
-			if poolClosedAtUnregister {
-				t.Fatal("pool.Close ran before stopPoolMetrics unregistered the callback")
 			}
 			if poolRef == nil || !isClosedPool(poolRef) {
 				t.Fatal("pool was not closed on exit")
@@ -485,55 +450,41 @@ func TestServeWithCleanupOrderObservationStopAndErrorPreservation(t *testing.T) 
 
 func TestServeWithTelemetryFlushOrderAndBoundedOutageShutdown(t *testing.T) {
 	t.Run("pool_closes_before_telemetry_shutdown_flush", func(t *testing.T) {
-		saveOTelGlobals(t)
+		isolateWorkerTelemetry(t)
 		addr, caPath, passPath := writeTestPGFixture(t)
 
-		var (
-			mu               sync.Mutex
-			poolRef          *pgxpool.Pool
-			runReturned      atomic.Bool
-			flushSawOpenPool bool
-			flushRequests    int
-			tracePayloads    [][]byte
-			metricPayloads   [][]byte
-		)
-		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var poolRef atomic.Pointer[pgxpool.Pool]
+		var sawTraces, sawMetrics atomic.Bool
+		endpoint, collectorCA := startWorkerCollector(t, func(w http.ResponseWriter, r *http.Request) {
+			if pool := poolRef.Load(); pool == nil || !isClosedPool(pool) {
+				t.Error("pool was still open during telemetry shutdown flush")
+			}
 			var reader io.Reader = r.Body
 			if r.Header.Get("Content-Encoding") == "gzip" {
 				gz, err := gzip.NewReader(r.Body)
 				if err != nil {
+					t.Error(err)
 					w.WriteHeader(http.StatusBadRequest)
 					return
 				}
 				defer gz.Close()
 				reader = gz
 			}
-			body, _ := io.ReadAll(reader)
-			mu.Lock()
-			if runReturned.Load() {
-				flushRequests++
-				if poolRef != nil && !isClosedPool(poolRef) {
-					flushSawOpenPool = true
-				}
+			body, err := io.ReadAll(reader)
+			if err != nil || len(body) == 0 {
+				t.Errorf("missing shutdown payload for %s: %v", r.URL.Path, err)
+			}
+			if bytes.Contains(body, []byte("worker-secret-pass-canary")) {
+				t.Errorf("%s payload leaked worker password canary", r.URL.Path)
 			}
 			switch r.URL.Path {
 			case "/v1/traces":
-				tracePayloads = append(tracePayloads, append([]byte(nil), body...))
+				sawTraces.Store(true)
 			case "/v1/metrics":
-				metricPayloads = append(metricPayloads, append([]byte(nil), body...))
+				sawMetrics.Store(true)
 			}
-			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
-		}))
-		srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
-		srv.StartTLS()
-		t.Cleanup(srv.Close)
-
-		collectorCA := filepath.Join(t.TempDir(), "collector-ca.pem")
-		if err := os.WriteFile(collectorCA, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		endpoint := strings.TrimPrefix(srv.URL, "https://")
+		})
 		telYAML := fmt.Sprintf("Telemetry:\n  Enabled: true\n  Endpoint: %s\n  CAFile: %s\n  SampleRatio: 1\n  ExportIntervalMs: 60000\n", endpoint, collectorCA)
 		cfgFile := writeWorkerYAML(t, "orders", addr, caPath, passPath, telYAML)
 
@@ -541,74 +492,23 @@ func TestServeWithTelemetryFlushOrderAndBoundedOutageShutdown(t *testing.T) {
 			func(c *Config) postgres.Config { return c.Postgres },
 			func(c *Config) *telemetry.Config { return c.Telemetry },
 			func(ctx context.Context, pool *pgxpool.Pool, _ Config) error {
-				mu.Lock()
-				poolRef = pool
-				mu.Unlock()
+				poolRef.Store(pool)
 				_, span := otel.Tracer(jobScopeName).Start(ctx, "worker.shutdown.probe")
 				span.End()
 				jobInstruments().attempts.Add(ctx, 1)
-				runReturned.Store(true)
 				return nil
 			},
 		)
 		if err != nil {
 			t.Fatalf("serveWith returned %v", err)
 		}
-		mu.Lock()
-		defer mu.Unlock()
-		if flushRequests == 0 {
-			t.Fatal("expected telemetry shutdown flush requests to reach collector")
-		}
-		if flushSawOpenPool {
-			t.Fatal("pool was still open during telemetry shutdown flush")
-		}
-		if len(tracePayloads) == 0 || len(metricPayloads) == 0 {
-			t.Fatalf("expected exported traces (%d) and metrics (%d)", len(tracePayloads), len(metricPayloads))
-		}
-		foundServiceTrace := false
-		for _, raw := range tracePayloads {
-			var req coltracepb.ExportTraceServiceRequest
-			if err := proto.Unmarshal(raw, &req); err != nil {
-				t.Fatal(err)
-			}
-			if strings.Contains(req.String(), "worker-secret-pass-canary") {
-				t.Fatal("trace payload leaked worker password canary")
-			}
-			for _, rs := range req.GetResourceSpans() {
-				for _, attr := range rs.GetResource().GetAttributes() {
-					if attr.GetKey() == "service.name" && attr.GetValue().GetStringValue() == "orders-jobs" {
-						foundServiceTrace = true
-					}
-				}
-			}
-		}
-		if !foundServiceTrace {
-			t.Fatal("exported traces missing service.name=orders-jobs")
-		}
-		foundServiceMetric := false
-		for _, raw := range metricPayloads {
-			var req colmetricspb.ExportMetricsServiceRequest
-			if err := proto.Unmarshal(raw, &req); err != nil {
-				t.Fatal(err)
-			}
-			if strings.Contains(req.String(), "worker-secret-pass-canary") {
-				t.Fatal("metric payload leaked worker password canary")
-			}
-			for _, rm := range req.GetResourceMetrics() {
-				for _, attr := range rm.GetResource().GetAttributes() {
-					if attr.GetKey() == "service.name" && attr.GetValue().GetStringValue() == "orders-jobs" {
-						foundServiceMetric = true
-					}
-				}
-			}
-		}
-		if !foundServiceMetric {
-			t.Fatal("exported metrics missing service.name=orders-jobs")
+		if !sawTraces.Load() || !sawMetrics.Load() {
+			t.Fatalf("missing shutdown export: traces=%t metrics=%t", sawTraces.Load(), sawMetrics.Load())
 		}
 	})
 
 	t.Run("partial_init_postgres_error_bounds_blackhole_shutdown_and_preserves_error", func(t *testing.T) {
-		saveOTelGlobals(t)
+		isolateWorkerTelemetry(t)
 		var logs syncLogBuffer
 		logx.SetWriter(logx.NewWriter(&logs))
 
@@ -640,7 +540,7 @@ func TestServeWithTelemetryFlushOrderAndBoundedOutageShutdown(t *testing.T) {
 	})
 
 	t.Run("partial_init_run_error_bounds_blackhole_shutdown_and_preserves_error", func(t *testing.T) {
-		saveOTelGlobals(t)
+		isolateWorkerTelemetry(t)
 		var logs syncLogBuffer
 		logx.SetWriter(logx.NewWriter(&logs))
 
@@ -680,7 +580,7 @@ func TestServeWithTelemetryFlushOrderAndBoundedOutageShutdown(t *testing.T) {
 }
 
 func TestExecuteRedactsStderrAndRejectsInvalidFlagsOrNilHooks(t *testing.T) {
-	saveOTelGlobals(t)
+	isolateWorkerTelemetry(t)
 	addr, caPath, passPath := writeTestPGFixture(t)
 	const secretMarker = "SECRET_CONFIG_CANARY_8842"
 

@@ -15,7 +15,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -746,10 +745,21 @@ func (c *otlpCollector) hasMetric(name string) bool {
 	return false
 }
 
+func startOTLPServer(t *testing.T, handler http.HandlerFunc) (endpoint, caFile string) {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(handler)
+	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	caFile = filepath.Join(t.TempDir(), "collector-ca.pem")
+	check(t, os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600))
+	return strings.TrimPrefix(srv.URL, "https://"), caFile
+}
+
 func startLocalOTLPCollector(t *testing.T) (endpoint, caFile string, captured *otlpCollector) {
 	t.Helper()
 	captured = &otlpCollector{}
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	endpoint, caFile = startOTLPServer(t, func(w http.ResponseWriter, r *http.Request) {
 		var reader io.Reader = r.Body
 		if r.Header.Get("Content-Encoding") == "gzip" {
 			gz, err := gzip.NewReader(r.Body)
@@ -763,51 +773,25 @@ func startLocalOTLPCollector(t *testing.T) (endpoint, caFile string, captured *o
 		body, _ := io.ReadAll(reader)
 		captured.add(r.URL.Path, body)
 		w.WriteHeader(http.StatusOK)
-	}))
-	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
-
-	caFile = filepath.Join(t.TempDir(), "collector-ca.pem")
-	check(t, os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600))
-	return strings.TrimPrefix(srv.URL, "https://"), caFile, captured
+	})
+	return endpoint, caFile, captured
 }
 
-func startBlackholeOTLPCollector(t *testing.T) (endpoint, caFile string) {
+func startBlackholeOTLPCollector(t *testing.T) (endpoint, caFile string, blocked <-chan struct{}) {
 	t.Helper()
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
-	srv.StartTLS()
-	caFile = filepath.Join(t.TempDir(), "blackhole-ca.pem")
-	check(t, os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600))
-	srv.Close()
-
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	check(t, err)
-	accepted := make(chan net.Conn, 32)
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			accepted <- c
-		}
-	}()
-	t.Cleanup(func() {
-		_ = ln.Close()
-		for {
+	started := make(chan struct{})
+	endpoint, caFile = startOTLPServer(t, func(_ http.ResponseWriter, r *http.Request) {
+		n, err := io.Copy(io.Discard, r.Body)
+		if err == nil && n > 0 && r.URL.Path == "/v1/metrics" {
 			select {
-			case c := <-accepted:
-				_ = c.Close()
-			default:
+			case started <- struct{}{}:
+			case <-r.Context().Done():
 				return
 			}
 		}
+		<-r.Context().Done()
 	})
-	return ln.Addr().String(), caFile
+	return endpoint, caFile, started
 }
 
 func cleanPGEnv(env []string) []string {
@@ -877,7 +861,7 @@ func TestJobsWorkerTelemetrySubprocess(t *testing.T) {
 				return fmt.Errorf("provider failure %s %s %s", job.Args.Email, job.Args.Token, probe.Marker)
 			case "hold":
 				_, _ = fmt.Fprintln(os.Stdout, "IN_FLIGHT")
-				_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+				<-ctx.Done()
 				return nil
 			default:
 				return nil
@@ -1070,9 +1054,30 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 		var combined strings.Builder
 		combined.WriteString(stdout.String())
 		combined.WriteString(stderr.String())
-		var dbErrors string
-		check(t, db.QueryRow(t.Context(), `SELECT coalesce(errors::text, '') FROM app.river_job WHERE id=$1`, failJobID).Scan(&dbErrors))
-		combined.WriteString(dbErrors)
+		failed := inspectJob(t, db, failJobID)
+		if failed.errorCount != 1 || failed.firstError != "job_failed" {
+			t.Fatalf("expected one job_failed error for River job %d", failJobID)
+		}
+		combined.WriteString(failed.rawErrors)
+
+		var failedAttempts int
+		for line := range strings.Lines(stdout.String()) {
+			var entry struct {
+				attemptRecord
+				JobID   int64 `json:"job_id"`
+				Attempt int   `json:"attempt"`
+			}
+			if json.Unmarshal([]byte(line), &entry) != nil || entry.Content != "river attempt" || entry.JobID != failJobID {
+				continue
+			}
+			failedAttempts++
+			if entry.Attempt != 1 || entry.Outcome != "failed" || entry.Reason != failed.firstError {
+				t.Fatalf("attempt log disagrees with River job %d", failJobID)
+			}
+		}
+		if failedAttempts != 1 {
+			t.Fatalf("got %d attempt logs for River job %d, want 1", failedAttempts, failJobID)
+		}
 
 		type observedSpan struct {
 			service string
@@ -1129,8 +1134,9 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 		}
 		failSpan, ok := byID[strconv.FormatInt(failJobID, 10)]
 		if !ok ||
+			failSpan.attrs["job.attempt"] != "1" ||
 			failSpan.attrs["job.outcome"] != "failed" ||
-			failSpan.attrs["job.reason"] != "job_failed" ||
+			failSpan.attrs["job.reason"] != failed.firstError ||
 			failSpan.attrs["job.exhausted"] != "true" ||
 			failSpan.attrs["operation.ref"] != opRef ||
 			failSpan.status != "job_failed" {
@@ -1439,8 +1445,7 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 	t.Run("collector_outage_never_alters_job_or_blocks_shutdown", func(t *testing.T) {
 		_, err := db.Exec(t.Context(), "TRUNCATE app.river_job, app.river_leader, app.river_queue")
 		check(t, err)
-		jobID := insertJob(t, telemetryJobArgs{Case: "ok"}, testQueue, 1, "", "")
-		endpoint, caFile := startBlackholeOTLPCollector(t)
+		endpoint, caFile, blocked := startBlackholeOTLPCollector(t)
 		cfgPath := writeWorkerTelemetryYAML(t, c.Config("orders_worker"), &telemetry.Config{
 			Enabled:          true,
 			Endpoint:         endpoint,
@@ -1457,7 +1462,19 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 		check(t, cmd.Start())
+		defer func() {
+			if cmd.ProcessState == nil {
+				procCancel()
+				_ = cmd.Wait()
+			}
+		}()
 
+		select {
+		case <-blocked:
+		case <-time.After(5 * time.Second):
+			t.Fatal("worker did not send metrics to the blocked collector before enqueue")
+		}
+		jobID := insertJob(t, telemetryJobArgs{Case: "ok"}, testQueue, 1, "", "")
 		pgtest.AwaitSQL(t, db, 15*time.Second, 20*time.Millisecond,
 			`SELECT state='completed' AND attempt=1 FROM app.river_job WHERE id=$1`, jobID)
 
@@ -1495,31 +1512,33 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 		defer procCancel()
 		cmd := exec.CommandContext(procCtx, os.Args[0], "-test.run=^TestJobsWorkerTelemetrySubprocess$")
 		cmd.Env = append(cleanPGEnv(os.Environ()), "JOBS_TELEMETRY_SUBPROCESS=main_with", "JOBS_TELEMETRY_CONFIG="+cfgPath)
-		stdin, err := cmd.StdinPipe()
-		check(t, err)
 		stdout, err := cmd.StdoutPipe()
 		check(t, err)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		check(t, cmd.Start())
 
-		readyCh := make(chan bool, 1)
+		readyCh := make(chan error, 1)
 		go func() {
 			scanner := bufio.NewScanner(stdout)
 			for scanner.Scan() {
 				if strings.TrimSpace(scanner.Text()) == "IN_FLIGHT" {
-					readyCh <- true
+					readyCh <- nil
 					return
 				}
 			}
-			readyCh <- false
+			if err := scanner.Err(); err != nil {
+				readyCh <- err
+				return
+			}
+			readyCh <- io.ErrUnexpectedEOF
 		}()
 		select {
-		case ok := <-readyCh:
-			if !ok {
+		case err := <-readyCh:
+			if err != nil {
 				_ = cmd.Process.Kill()
 				_ = cmd.Wait()
-				t.Fatalf("worker exited before accepting inflight job (stderr=%q)", stderr.String())
+				t.Fatalf("waiting for inflight job: %v (stderr=%q)", err, stderr.String())
 			}
 		case <-time.After(15 * time.Second):
 			_ = cmd.Process.Kill()
@@ -1531,11 +1550,6 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 		awaitCollectorMetric(t, captured, "db_pool_connections")
 
 		check(t, cmd.Process.Signal(syscall.SIGTERM))
-		time.Sleep(150 * time.Millisecond)
-		_, err = io.WriteString(stdin, "finish\n")
-		check(t, err)
-		check(t, stdin.Close())
-
 		if err := cmd.Wait(); err != nil {
 			t.Fatalf("inflight job shutdown failed: %v stderr=%q", err, stderr.String())
 		}
@@ -1592,7 +1606,7 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 			_, err := db.Exec(t.Context(), "TRUNCATE app.river_job, app.river_leader, app.river_queue")
 			check(t, err)
 			jobID := insertJob(t, telemetryJobArgs{Case: "ok"}, testQueue, 1, "", "")
-			endpoint, caFile := startBlackholeOTLPCollector(t)
+			endpoint, caFile, _ := startBlackholeOTLPCollector(t)
 			blockPG := c.Config("orders_worker")
 			blockPG.MaxConns = 4
 			cfgPath := writeWorkerTelemetryYAML(t, blockPG, &telemetry.Config{
@@ -1674,7 +1688,7 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 			_, err := db.Exec(t.Context(), "TRUNCATE app.river_job, app.river_leader, app.river_queue")
 			check(t, err)
 			jobID := insertJob(t, telemetryJobArgs{Case: "ok"}, testQueue, 1, "", "")
-			endpoint, caFile := startBlackholeOTLPCollector(t)
+			endpoint, caFile, _ := startBlackholeOTLPCollector(t)
 			cfgPath := writeWorkerTelemetryYAML(t, c.Config("orders_worker"), &telemetry.Config{
 				Enabled:          true,
 				Endpoint:         endpoint,
