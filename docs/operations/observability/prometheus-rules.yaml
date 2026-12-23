@@ -1,0 +1,240 @@
+# Portable Prometheus alerting rules for the Go backend OTLP profile.
+#
+# Metric and label names assume Prometheus 3.x default OTLP translation
+# (otlp.translation_strategy: UnderscoreEscapingWithSuffixes) or the OTel
+# Collector prometheusremotewrite exporter:
+#   - resource attribute service.name        -> job
+#   - resource attribute service.instance.id -> instance
+#   - dotted OTel attribute keys             -> underscore labels
+#
+# First-sample handling:
+# OpenTelemetry Go counters emit a new attribute set only when first incremented
+# (starting at 1 rather than 0). Without created-timestamp zero ingestion,
+# increase(m[5m]) evaluates to 0 on a single first occurrence [1, 1]. Each rule
+# therefore pairs increase(m[5m]) > 0 with a new-series guard
+# (m unless max_over_time(m[1h] offset 5m)) > 0 so a single rare incident fires
+# on stock Prometheus 3.x, resolves after 5m, and avoids false alerts across
+# brief collector outages.
+#
+# IMPORTANT OPERATING BOUNDARIES:
+# 1. These rules observe only emitted OTLP application metrics. Absence of an
+#    alert NEVER proves absence of stalled jobs, missing River leaders,
+#    stranded dispatching rows, expired mandatory notices, or held reservations.
+# 2. An aggregate alert NEVER authorizes retrying an external side effect
+#    (email send or payment charge) or releasing reserved stock. Always inspect
+#    persisted database state and provider evidence first.
+# 3. There is no universal SLA or threshold for all products. For non-zero
+#    traffic rules marked tuning_required="product", set thresholds, ratios,
+#    for-durations, and Alertmanager routes from measured product traffic.
+groups:
+  - name: backend-application-diagnostics
+    rules:
+      - alert: BackendCommitOutcomeUnknown
+        expr: >-
+          (sum by (job) (increase(db_commit_outcomes_total{db_outcome="outcome_unknown"}[5m])) > 0)
+          or
+          (sum by (job) (db_commit_outcomes_total{db_outcome="outcome_unknown"} unless max_over_time(db_commit_outcomes_total{db_outcome="outcome_unknown"}[1h] offset 5m)) > 0)
+        labels:
+          signal_class: reconciliation
+          tuning_required: "no"
+        annotations:
+          summary: "Lost PostgreSQL COMMIT reply in {{ $labels.job }}"
+          description: >-
+            At least one database COMMIT returned outcome_unknown in {{ $labels.job }}.
+            Verify persisted state by op_ref in sanitized logs or app.request_receipt
+            before any manual intervention. This alert never authorizes repeating a side effect.
+          runbook_section: "docs/operations/diagnostics.md#postgresql-pool-wait-vs-operation-error"
+
+      - alert: BackendHTTPOutcomeUnknown
+        expr: >-
+          (sum by (job, http_route) (increase(http_server_requests_total{error_type="outcome_unknown"}[5m])) > 0)
+          or
+          (sum by (job, http_route) (http_server_requests_total{error_type="outcome_unknown"} unless max_over_time(http_server_requests_total{error_type="outcome_unknown"}[1h] offset 5m)) > 0)
+        labels:
+          signal_class: reconciliation
+          tuning_required: "no"
+        annotations:
+          summary: "HTTP outcome_unknown on {{ $labels.job }} {{ $labels.http_route }}"
+          description: >-
+            {{ $labels.job }} returned 500 outcome_unknown on {{ $labels.http_route }}.
+            Trace op_ref through logs and app.request_receipt to verify whether a permitted
+            client retry recovered the original response.
+          runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+
+      - alert: BackendRiverJobExhausted
+        expr: >-
+          (sum by (job, job_queue, job_kind) (increase(jobs_attempts_total{job_exhausted="true"}[5m])) > 0)
+          or
+          (sum by (job, job_queue, job_kind) (jobs_attempts_total{job_exhausted="true"} unless max_over_time(jobs_attempts_total{job_exhausted="true"}[1h] offset 5m)) > 0)
+        labels:
+          signal_class: reconciliation
+          tuning_required: "no"
+        annotations:
+          summary: "River job exhausted attempts in {{ $labels.job }} ({{ $labels.job_queue }}/{{ $labels.job_kind }})"
+          description: >-
+            One or more River jobs in queue {{ $labels.job_queue }} ({{ $labels.job_kind }})
+            exhausted max_attempts. Inspect sanitized river attempt logs and run the owner's
+            read-only backlog SQL and recovery command (mail-recover, payment-recover, or
+            outbox repair). This alert never authorizes retrying a side effect or releasing stock.
+          runbook_section: "docs/operations/diagnostics.md#river-and-mail-stalled-work-exhausted-attempts-and-uncertain-delivery"
+
+      - alert: BackendRiverJobPanic
+        expr: >-
+          (sum by (job, job_queue, job_kind) (increase(jobs_attempts_total{job_outcome="panic"}[5m])) > 0)
+          or
+          (sum by (job, job_queue, job_kind) (jobs_attempts_total{job_outcome="panic"} unless max_over_time(jobs_attempts_total{job_outcome="panic"}[1h] offset 5m)) > 0)
+        labels:
+          signal_class: defect
+          tuning_required: "no"
+        annotations:
+          summary: "River worker panic in {{ $labels.job }} ({{ $labels.job_queue }}/{{ $labels.job_kind }})"
+          description: >-
+            A River attempt panicked in {{ $labels.job }} ({{ $labels.job_queue }}/{{ $labels.job_kind }}).
+            Check sanitized river attempt logs and database state before resuming or retrying affected work.
+          runbook_section: "docs/operations/diagnostics.md#river-and-mail-stalled-work-exhausted-attempts-and-uncertain-delivery"
+
+      - alert: BackendAccessSourceUnavailable
+        expr: >-
+          (sum by (job, access_reason) (increase(access_decisions_total{access_reason=~"source_unavailable|source_timeout"}[5m])) > 0)
+          or
+          (sum by (job, access_reason) (access_decisions_total{access_reason=~"source_unavailable|source_timeout"} unless max_over_time(access_decisions_total{access_reason=~"source_unavailable|source_timeout"}[1h] offset 5m)) > 0)
+          or
+          (sum by (job, access_reason) (increase(rpc_server_calls_total{access_reason=~"source_unavailable|source_timeout"}[5m])) > 0)
+          or
+          (sum by (job, access_reason) (rpc_server_calls_total{access_reason=~"source_unavailable|source_timeout"} unless max_over_time(rpc_server_calls_total{access_reason=~"source_unavailable|source_timeout"}[1h] offset 5m)) > 0)
+        for: 1m
+        labels:
+          signal_class: availability
+          tuning_required: product
+        annotations:
+          summary: "Authorization or JWKS source failed in {{ $labels.job }} ({{ $labels.access_reason }})"
+          description: >-
+            {{ $labels.job }} failed access verification because the trust or permission source
+            returned {{ $labels.access_reason }}. This is a dependency outage, not a caller
+            401/403 permission denial. Tune threshold and for-duration to your product traffic.
+          runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+
+      - alert: BackendHTTPAdmissionRejected
+        expr: >-
+          (sum by (job, http_route) (increase(http_server_requests_total{http_route!="/readyz", http_response_status_code="503", error_type="unavailable"}[5m])) > 0)
+          or
+          (sum by (job, http_route) (http_server_requests_total{http_route!="/readyz", http_response_status_code="503", error_type="unavailable"} unless max_over_time(http_server_requests_total{http_route!="/readyz", http_response_status_code="503", error_type="unavailable"}[1h] offset 5m)) > 0)
+        for: 1m
+        labels:
+          signal_class: capacity
+          tuning_required: product
+        annotations:
+          summary: "HTTP admission saturation or drain in {{ $labels.job }} {{ $labels.http_route }}"
+          description: >-
+            {{ $labels.job }} rejected requests on {{ $labels.http_route }} with 503 unavailable
+            (local concurrency limit reached or instance draining), distinct from 503 dependency_unavailable
+            and 401/403 access refusals. Check /readyz, stderr shutdown phases, and pool saturation.
+            Tune threshold and for-duration to your product traffic.
+          runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+
+      - alert: BackendHTTPDependencyFailure
+        expr: >-
+          (sum by (job, http_route, error_type) (increase(http_server_requests_total{http_route!="/readyz", error_type=~"dependency_unavailable|timeout|invalid_reply"}[5m])) > 0)
+          or
+          (sum by (job, http_route, error_type) (http_server_requests_total{http_route!="/readyz", error_type=~"dependency_unavailable|timeout|invalid_reply"} unless max_over_time(http_server_requests_total{http_route!="/readyz", error_type=~"dependency_unavailable|timeout|invalid_reply"}[1h] offset 5m)) > 0)
+        for: 1m
+        labels:
+          signal_class: availability
+          tuning_required: product
+        annotations:
+          summary: "HTTP dependency failure in {{ $labels.job }} {{ $labels.http_route }} ({{ $labels.error_type }})"
+          description: >-
+            {{ $labels.job }} returned {{ $labels.error_type }} on {{ $labels.http_route }}.
+            Correlate with PostgreSQL pool/operation panels, RPC client panels, and traces.
+            Tune threshold and for-duration to your product traffic.
+          runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+
+      - alert: BackendReadinessFailing
+        expr: >-
+          (sum by (job, instance) (increase(http_server_requests_total{http_route="/readyz", http_response_status_code="503"}[5m])) > 0)
+          or
+          (sum by (job, instance) (http_server_requests_total{http_route="/readyz", http_response_status_code="503"} unless max_over_time(http_server_requests_total{http_route="/readyz", http_response_status_code="503"}[1h] offset 5m)) > 0)
+        for: 1m
+        labels:
+          signal_class: availability
+          tuning_required: product
+        annotations:
+          summary: "Replica readiness failing in {{ $labels.job }} ({{ $labels.instance }})"
+          description: >-
+            GET /readyz returned 503 on {{ $labels.job }} instance {{ $labels.instance }}.
+            Check whether the replica is draining, lost JWKS trust, or failed its PostgreSQL
+            primary/privilege probe. Tune for-duration to exclude expected rollout drain.
+          runbook_section: "docs/operations/README.md#probes-failures-and-recovery"
+
+      - alert: BackendRPCOverload
+        expr: >-
+          (sum by (job, rpc_service, rpc_method) (increase(rpc_server_calls_total{rpc_grpc_status_code="ResourceExhausted"}[5m])) > 0)
+          or
+          (sum by (job, rpc_service, rpc_method) (rpc_server_calls_total{rpc_grpc_status_code="ResourceExhausted"} unless max_over_time(rpc_server_calls_total{rpc_grpc_status_code="ResourceExhausted"}[1h] offset 5m)) > 0)
+        for: 1m
+        labels:
+          signal_class: capacity
+          tuning_required: product
+        annotations:
+          summary: "RPC admission overload in {{ $labels.job }} {{ $labels.rpc_service }}/{{ $labels.rpc_method }}"
+          description: >-
+            {{ $labels.job }} rejected unary RPC calls with ResourceExhausted (concurrency limit
+            reached before handler entry, write-outcome=uncommitted), distinct from PermissionDenied
+            and Unavailable. Tune threshold and for-duration to your product traffic.
+          runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+
+      - alert: BackendRPCClientDependencyFailure
+        expr: >-
+          (sum by (job, rpc_peer, rpc_outcome) (increase(rpc_client_calls_total{rpc_outcome=~"unavailable|timeout|budget_exhausted|overloaded"}[5m])) > 0)
+          or
+          (sum by (job, rpc_peer, rpc_outcome) (rpc_client_calls_total{rpc_outcome=~"unavailable|timeout|budget_exhausted|overloaded"} unless max_over_time(rpc_client_calls_total{rpc_outcome=~"unavailable|timeout|budget_exhausted|overloaded"}[1h] offset 5m)) > 0)
+        for: 1m
+        labels:
+          signal_class: availability
+          tuning_required: product
+        annotations:
+          summary: "Outbound RPC failure from {{ $labels.job }} to {{ $labels.rpc_peer }} ({{ $labels.rpc_outcome }})"
+          description: >-
+            Outbound RPC calls from {{ $labels.job }} to peer {{ $labels.rpc_peer }} reported
+            {{ $labels.rpc_outcome }}. Distinguish budget_exhausted (caller had no reserve left
+            before dialing) from timeout/unavailable/overloaded at the peer. Tune threshold and
+            for-duration to your product traffic.
+          runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+
+      - alert: BackendDBPoolAcquireRejected
+        expr: >-
+          (sum by (job) (increase(db_pool_acquire_canceled_total[5m])) > 0)
+          or
+          (sum by (job) (increase(db_operations_total{db_phase="acquire", db_outcome="unavailable", db_cause="deadline"}[5m])) > 0)
+          or
+          (sum by (job) (db_operations_total{db_phase="acquire", db_outcome="unavailable", db_cause="deadline"} unless max_over_time(db_operations_total{db_phase="acquire", db_outcome="unavailable", db_cause="deadline"}[1h] offset 5m)) > 0)
+        for: 1m
+        labels:
+          signal_class: capacity
+          tuning_required: product
+        annotations:
+          summary: "PostgreSQL pool acquire saturation in {{ $labels.job }}"
+          description: >-
+            Callers in {{ $labels.job }} timed out or canceled while waiting for a PostgreSQL
+            pool slot (distinct from SQL operation errors). Inspect db_pool_connections by
+            instance and db_pool_role (acquired vs constructing vs max) and empty-pool wait rate.
+            Tune threshold and for-duration to your product traffic.
+          runbook_section: "docs/operations/diagnostics.md#postgresql-pool-wait-vs-operation-error"
+
+      - alert: BackendDBOperationErrors
+        expr: >-
+          (sum by (job, db_phase, db_outcome, db_cause) (increase(db_operations_total{db_phase!="acquire", db_outcome=~"unavailable|timeout|failed"}[5m])) > 0)
+          or
+          (sum by (job, db_phase, db_outcome, db_cause) (db_operations_total{db_phase!="acquire", db_outcome=~"unavailable|timeout|failed"} unless max_over_time(db_operations_total{db_phase!="acquire", db_outcome=~"unavailable|timeout|failed"}[1h] offset 5m)) > 0)
+        for: 1m
+        labels:
+          signal_class: availability
+          tuning_required: product
+        annotations:
+          summary: "PostgreSQL operation error in {{ $labels.job }} ({{ $labels.db_phase }}/{{ $labels.db_outcome }}/{{ $labels.db_cause }})"
+          description: >-
+            PostgreSQL operations in {{ $labels.job }} failed at phase {{ $labels.db_phase }}
+            with outcome {{ $labels.db_outcome }} and cause {{ $labels.db_cause }} (distinct from
+            pool acquire wait saturation). Check SQLSTATE cause, primary writability, and grants.
+            Tune threshold and for-duration to your product traffic.
+          runbook_section: "docs/operations/diagnostics.md#postgresql-pool-wait-vs-operation-error"
