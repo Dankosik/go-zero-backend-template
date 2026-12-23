@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -16,6 +15,7 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 
 	"example.com/backend/examples/invitations/events/contract"
+	"example.com/backend/internal/platform/inbox/consume"
 	"example.com/backend/internal/platform/inbox/reconcile"
 	"example.com/backend/internal/platform/jetstream"
 	"example.com/backend/internal/platform/postgres"
@@ -103,9 +103,8 @@ func main() {
 func run(parent context.Context, file string, register bool, start uint64, window time.Duration) (report reconcile.Report, err error) {
 	var cfg config
 	if file == "" || register != (start > 0) || window < 0 || recovery.Load(file, &cfg) != nil ||
-		cfg.LogicalConsumer == "" || strings.TrimSpace(cfg.LogicalConsumer) != cfg.LogicalConsumer ||
-		cfg.Durable == "" || strings.TrimSpace(cfg.Durable) != cfg.Durable ||
-		cfg.Generation == "" || strings.TrimSpace(cfg.Generation) != cfg.Generation {
+		!inbox.ValidSubscriptionName(cfg.LogicalConsumer) ||
+		!inbox.ValidSubscriptionName(cfg.Durable) || !inbox.ValidSubscriptionName(cfg.Generation) {
 		return report, reconcile.ErrSubscription
 	}
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
