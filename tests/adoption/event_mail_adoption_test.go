@@ -186,15 +186,16 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	} {
 		run(t, dir, "go", "build", "-mod=readonly", "-o", filepath.Join(hostBinDir, name), pkg)
 	}
-	verifyAdoptedEventMailRuntime(t, service, hostBinDir)
+	verifyAdoptedEventMailRuntime(t, dir, hostBinDir)
 }
 
-func verifyAdoptedEventMailRuntime(t *testing.T, service, binDir string) {
+func verifyAdoptedEventMailRuntime(t *testing.T, productDir, binDir string) {
 	t.Helper()
+	service := filepath.Join(productDir, productService)
 	assertMigrationPlan(t, service, filepath.Join(binDir, "invitations-migrate"), []string{"app", "worker"})
 	assertMigrationPlan(t, filepath.Join(service, "events", "mail"), filepath.Join(binDir, "mail-migrate"), []string{"worker"})
 
-	cluster := pgtest.Start(t)
+	cluster := pgtest.StartFrom(t, productDir)
 	server := broker.StartInvitations(t)
 
 	cluster.Prepare(t, "invitations", "app,worker")

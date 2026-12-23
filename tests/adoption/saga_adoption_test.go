@@ -178,7 +178,7 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 		t.Fatalf("unexpected payments-migrate --plan output: %s (err=%v)", payPlanRaw, err)
 	}
 
-	cluster := pgtest.Start(t)
+	cluster := pgtest.StartFrom(t, dir)
 	for _, owner := range []string{"inventory", "payments"} {
 		cluster.Prepare(t, owner, "app,worker")
 		cfg := cluster.Config(owner + "_migrator")

@@ -74,7 +74,7 @@ func TestInventoryAdoption(t *testing.T) {
 		t.Fatalf("unexpected inventory migration plan: %s", plan)
 	}
 
-	cluster := pgtest.Start(t)
+	cluster := pgtest.StartFrom(t, dir)
 	cluster.Prepare(t, "inventory", "app")
 	migCfg := cluster.Config("inventory_migrator")
 
