@@ -29,11 +29,12 @@ func TestDecodeInvitationCreated(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	id, parsed, err := decode(msg)
+	id, parsed, err := contract.DecodeCreated(msg)
 	if err != nil {
 		t.Fatalf("valid message rejected: %v", err)
 	}
-	if id.ID != eventID.String() || parsed.id != invID || !parsed.occurredAt.Equal(at) {
+	if id.ID != eventID.String() || parsed.InvitationID != invID || !parsed.OccurredAt.Equal(at) ||
+		deliveryKey(parsed.InvitationID) != "invitation:"+invID {
 		t.Fatalf("unexpected decoded values: id=%+v parsed=%+v", id, parsed)
 	}
 
@@ -52,8 +53,8 @@ func TestDecodeInvitationCreated(t *testing.T) {
 			}
 			delete(encoded.Header, "ce-time")
 			encoded.Header[tc.key] = []string{tc.val}
-			gotID, gotParsed, err := decode(encoded)
-			if err != nil || gotID.ID != eventID.String() || !gotParsed.occurredAt.Equal(at) {
+			gotID, gotParsed, err := contract.DecodeCreated(encoded)
+			if err != nil || gotID.ID != eventID.String() || !gotParsed.OccurredAt.Equal(at) {
 				t.Fatalf("%s ce-time: got (%+v, %+v, %v), want at=%v", tc.name, gotID, gotParsed, err, at)
 			}
 		})
@@ -63,7 +64,7 @@ func TestDecodeInvitationCreated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := decode(badRev); !errors.Is(err, event.ErrInvalid) {
+	if _, _, err := contract.DecodeCreated(badRev); !errors.Is(err, event.ErrInvalid) {
 		t.Fatalf("revision 2 returned %v, want ErrInvalid", err)
 	}
 
@@ -75,7 +76,7 @@ func TestDecodeInvitationCreated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := decode(mismatchMsg); !errors.Is(err, event.ErrInvalid) {
+	if _, _, err := contract.DecodeCreated(mismatchMsg); !errors.Is(err, event.ErrInvalid) {
 		t.Fatalf("entity mismatch returned %v, want ErrInvalid", err)
 	}
 
@@ -83,7 +84,7 @@ func TestDecodeInvitationCreated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := decode(badBytes); !errors.Is(err, event.ErrInvalid) {
+	if _, _, err := contract.DecodeCreated(badBytes); !errors.Is(err, event.ErrInvalid) {
 		t.Fatalf("corrupt protobuf returned %v, want ErrInvalid", err)
 	}
 
@@ -91,7 +92,7 @@ func TestDecodeInvitationCreated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := decode(nilIDMsg); !errors.Is(err, event.ErrInvalid) {
+	if _, _, err := contract.DecodeCreated(nilIDMsg); !errors.Is(err, event.ErrInvalid) {
 		t.Fatalf("nil invitation UUID returned %v, want ErrInvalid", err)
 	}
 
@@ -105,7 +106,7 @@ func TestDecodeInvitationCreated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := decode(unsupportedMsg); !errors.Is(err, event.ErrUnsupported) {
+	if _, _, err := contract.DecodeCreated(unsupportedMsg); !errors.Is(err, event.ErrUnsupported) {
 		t.Fatalf("unsupported type returned %v, want ErrUnsupported", err)
 	}
 }

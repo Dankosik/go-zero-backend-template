@@ -4,35 +4,18 @@ import (
 	"context"
 	"errors"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/examples/invitations/events/contract"
-	v1 "example.com/backend/examples/invitations/events/internal/gen/events/invitations/v1"
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/inbox/consume"
 )
 
-var Apply = inbox.Handle(decode, record)
+var Apply = inbox.Handle(contract.DecodeCreated, record)
 
-func decode(msg event.Message) (event.Identity, string, error) {
-	id, err := contract.Created.Parse(msg)
-	if err != nil {
-		return event.Identity{}, "", err
-	}
-	var data v1.InvitationCreated
-	invitation, err := uuid.Parse(id.Entity)
-	if err != nil || invitation == uuid.Nil || invitation.String() != id.Entity || id.Revision != 1 ||
-		proto.Unmarshal(msg.Data, &data) != nil || data.GetInvitationId() != id.Entity {
-		return event.Identity{}, "", event.ErrInvalid
-	}
-	return id, data.GetInvitationId(), nil
-}
-
-func record(ctx context.Context, tx pgx.Tx, d inbox.Delivery, id event.Identity, invitation string) error {
+func record(ctx context.Context, tx pgx.Tx, d inbox.Delivery, id event.Identity, created contract.InvitationCreated) error {
 	tag, err := tx.Exec(ctx, `INSERT INTO app.invitation_created (logical_consumer,event_id,invitation_id)
-        VALUES ($1,$2,$3)`, d.LogicalConsumer, id.ID, invitation)
+        VALUES ($1,$2,$3)`, d.LogicalConsumer, id.ID, created.InvitationID)
 	if err == nil && tag.RowsAffected() != 1 {
 		return errors.New("missing invitation audit entry")
 	}
