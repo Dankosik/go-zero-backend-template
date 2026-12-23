@@ -47,13 +47,7 @@ product=$(mktemp -d)
 mkdir -p "$product/examples/rpc" "$product/internal/platform"
 cp LICENSE go.mod go.sum "$product/"
 cp -R examples/rpc/{api,buf.gen.yaml,calculations} "$product/examples/rpc/"
-for pkg in endpoint runtime peer web; do
-  mkdir "$product/internal/platform/$pkg"
-  for file in internal/platform/"$pkg"/*.go; do
-    case "$file" in *_test.go) continue ;; esac
-    cp "$file" "$product/internal/platform/$pkg/"
-  done
-done
+cp -R internal/platform/{endpoint,runtime,peer,web} "$product/internal/platform/"
 cd "$product"
 export GOWORK=off
 go mod edit -module=example.org/pricing

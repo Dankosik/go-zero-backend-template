@@ -88,7 +88,7 @@ func TestBookingAdoption(t *testing.T) {
 		t.Fatalf("unexpected base booking migrator dependencies")
 	}
 
-	cluster := pgtest.Start(t)
+	cluster := pgtest.StartFrom(t, dir)
 	cluster.Prepare(t, "booking", "app")
 	migCfg := cluster.Config("booking_migrator")
 	appCfg := cluster.Config("booking_app")

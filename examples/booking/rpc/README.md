@@ -24,7 +24,7 @@ app=services/booking
 mkdir -p "$product/$platform/identity" "$product/$app/internal" "$product/$app/rpc" "$product/deploy"
 cp LICENSE go.mod go.sum "$product/"
 cp deploy/postgres.sql "$product/deploy/"
-for package in endpoint idempotency runtime postgres peer delegation web; do
+for package in endpoint idempotency runtime postgres secretfile tlsroots peer delegation web; do
   cp -R "$platform/$package" "$product/$platform/"
 done
 cp -R "$platform/identity/bearer" "$product/$platform/identity/"
