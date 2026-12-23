@@ -562,7 +562,7 @@ func applyRetryPreDispatch(ctx context.Context, tx pgx.Tx, p paymentRow, jobs []
 	return err
 }
 
-func confirmationEvidence(p paymentRow, a Approval, verified provider.VerifiedCharge) (string, string, error) {
+func confirmationEvidence(p paymentRow, a Approval, verified provider.VerifiedCharge) (verificationMode, evidenceSource string, err error) {
 	if !a.RequireProviderCheck {
 		if a.Action == ActionConfirmDeclined && (p.status == "pending" || p.status == "retryable") &&
 			p.dispatchCount == 0 && p.uncertainSince == nil && p.providerChargeID == nil &&

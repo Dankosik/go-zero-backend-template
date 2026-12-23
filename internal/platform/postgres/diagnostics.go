@@ -119,19 +119,19 @@ type Observer struct {
 	MapCommit func(err error) Result
 }
 
-func TechnicalOutcome(ctx context.Context, err error) (Kind, string, string) {
+func TechnicalOutcome(ctx context.Context, err error) (kind Kind, outcome, cause string) {
 	if err == nil {
 		return Other, "ok", "none"
 	}
 	if errors.Is(err, ErrCommitUnknown) {
-		kind, cause := Classify(context.WithoutCancel(ctx), err)
+		kind, cause = Classify(context.WithoutCancel(ctx), err)
 		return kind, "outcome_unknown", cause
 	}
 	if errors.Is(err, ErrCommitAborted) {
-		kind, cause := Classify(context.WithoutCancel(ctx), err)
+		kind, cause = Classify(context.WithoutCancel(ctx), err)
 		return kind, "aborted", cause
 	}
-	kind, cause := Classify(ctx, err)
+	kind, cause = Classify(ctx, err)
 	switch kind {
 	case Canceled:
 		return kind, "canceled", cause

@@ -8,8 +8,6 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/zeromicro/go-zero/rest/httpx"
-
 	"example.com/backend/examples/rpc/quotes/internal/clients"
 	"example.com/backend/examples/rpc/quotes/internal/logic"
 	"example.com/backend/examples/rpc/quotes/internal/svc"
@@ -45,12 +43,12 @@ func QuoteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 			}
 			return
 		}
-		httpx.OkJsonCtx(r.Context(), w, types.QuoteResponse{
+		web.JSON(w, http.StatusOK, types.QuoteResponse{
 			Source:      *req.Source,
 			Tier:        *req.Tier,
 			AmountCents: *req.AmountCents,
 			RateBps:     price.RateBPS,
 			FeeCents:    price.FeeCents,
-		})
+		}, "")
 	}
 }

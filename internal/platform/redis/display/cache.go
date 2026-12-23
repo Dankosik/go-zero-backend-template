@@ -168,11 +168,11 @@ func (c *Cache[T]) Get(
 	}
 	defer func() { _ = c.slots.Return() }()
 
-	value, hit, fill, err := c.tryCache(ctx, start, key, authorize)
-	if err != nil || hit {
-		return value, hit, err
+	attempt, err := c.tryCache(ctx, start, key, authorize)
+	if err != nil || attempt.hit {
+		return attempt.value, attempt.hit, err
 	}
-	return c.loadFromSource(ctx, start, key, fill, authorize, load)
+	return c.loadFromSource(ctx, start, key, attempt.fill, authorize, load)
 }
 
 func checkAccess(ctx context.Context, authorize func(context.Context) error) error {
@@ -182,29 +182,34 @@ func checkAccess(ctx context.Context, authorize func(context.Context) error) err
 	return ctx.Err()
 }
 
+type cacheAttempt[T any] struct {
+	value T
+	hit   bool
+	fill  bool
+}
+
 func (c *Cache[T]) tryCache(
 	ctx context.Context,
 	start time.Time,
 	key string,
 	authorize func(context.Context) error,
-) (T, bool, bool, error) {
-	var zero T
+) (cacheAttempt[T], error) {
 	if c.client == nil || !c.trustedClock || !c.cacheAllowed(ctx, c.getBudget+c.sourceBudget) {
 		c.event(ctx, start, "cache_bypass")
-		return zero, false, false, nil
+		return cacheAttempt[T]{}, nil
 	}
 	res := c.lookup(ctx, key)
 	if res.entry == nil {
-		return zero, false, res.fill, nil
+		return cacheAttempt[T]{fill: res.fill}, nil
 	}
 	if err := checkAccess(ctx, authorize); err != nil {
-		return zero, false, false, err
+		return cacheAttempt[T]{}, err
 	}
 	if fresh(res.entry.SampledBeforeMS, time.Now().UnixMilli(), c.limitMS) {
-		return res.entry.Value, true, false, nil
+		return cacheAttempt[T]{value: res.entry.Value, hit: true}, nil
 	}
 	c.event(ctx, start, "cache_stale")
-	return zero, false, true, nil
+	return cacheAttempt[T]{fill: true}, nil
 }
 
 func (c *Cache[T]) loadFromSource(

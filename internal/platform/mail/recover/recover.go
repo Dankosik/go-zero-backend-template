@@ -411,7 +411,7 @@ func primaryJobSnapshot(primary *jobRow) (*int64, string, int) {
 	return &id, string(primary.state), primary.attempt
 }
 
-func applyMailAction(ctx context.Context, tx pgx.Tx, d deliveryRow, jobs []jobRow, primary *jobRow, prior priorSummary, a Approval, h Handler, verified VerifiedMessage) (string, string, error) {
+func applyMailAction(ctx context.Context, tx pgx.Tx, d deliveryRow, jobs []jobRow, primary *jobRow, prior priorSummary, a Approval, h Handler, verified VerifiedMessage) (verificationMode, replacementID string, err error) {
 	settleWait := h.DispatchSettleWait
 	if settleWait == 0 {
 		settleWait = defaultDispatchSettleWait
@@ -422,12 +422,12 @@ func applyMailAction(ctx context.Context, tx pgx.Tx, d deliveryRow, jobs []jobRo
 	case ActionRetryIdempotent:
 		return VerificationNone, "", applyRetryIdempotent(ctx, tx, d, jobs, primary, prior, a, h, settleWait)
 	case ActionConfirmAccepted:
-		mode, err := applyConfirmAccepted(ctx, tx, d, jobs, a, verified)
-		return mode, "", err
+		verificationMode, err = applyConfirmAccepted(ctx, tx, d, jobs, a, verified)
+		return verificationMode, "", err
 	case ActionDispose:
 		return VerificationNone, "", applyDispose(ctx, tx, d, jobs, prior, settleWait)
 	case ActionReissue:
-		replacementID, err := applyReissue(ctx, tx, d, jobs, prior, a, h, settleWait)
+		replacementID, err = applyReissue(ctx, tx, d, jobs, prior, a, h, settleWait)
 		return VerificationNone, replacementID, err
 	default:
 		return "", "", ErrDenied

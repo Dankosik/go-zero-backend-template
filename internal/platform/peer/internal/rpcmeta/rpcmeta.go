@@ -20,11 +20,11 @@ func PublicStatus(err error) error {
 	return status.Error(code, code.String())
 }
 
-func SplitFullMethod(fullMethod string) (string, string) {
+func SplitFullMethod(fullMethod string) (service, method string) {
 	trimmed := strings.TrimPrefix(fullMethod, "/")
-	svc, method, ok := strings.Cut(trimmed, "/")
+	service, method, ok := strings.Cut(trimmed, "/")
 	if !ok {
 		return "", trimmed
 	}
-	return svc, method
+	return service, method
 }

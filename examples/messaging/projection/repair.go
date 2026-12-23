@@ -62,16 +62,17 @@ func (s *Store) repairChange(ctx context.Context, tx pgx.Tx, logical string, ite
 	if !ok {
 		return block(inbox.Conflict)
 	}
-	id, payload, reason, parsed, err := decodePending(d)
+	pending, err := decodePending(d)
 	if err != nil {
 		return "", err
 	}
-	if !parsed {
-		return block(reason)
+	if !pending.parsed {
+		return block(pending.reason)
 	}
-	if id.ID != item.eventID || id.Entity != item.entity || id.Revision != item.revision {
+	if pending.id.ID != item.eventID || pending.id.Entity != item.entity || pending.id.Revision != item.revision {
 		return block(inbox.Conflict)
 	}
+	reason := pending.reason
 	if reason == "" {
 		if _, err := inbox.MatchQuarantine(ctx, tx, d); err != nil {
 			if errors.Is(err, inbox.ErrConflict) {
@@ -80,7 +81,7 @@ func (s *Store) repairChange(ctx context.Context, tx pgx.Tx, logical string, ite
 			return "", err
 		}
 		err = pgx.BeginFunc(ctx, tx, func(sub pgx.Tx) error {
-			return s.advance(ctx, sub, d, id, payload)
+			return s.advance(ctx, sub, d, pending.id, pending.payload)
 		})
 		if !errors.Is(err, inbox.ErrConflict) {
 			return "", err
@@ -96,10 +97,17 @@ func (s *Store) repairChange(ctx context.Context, tx pgx.Tx, logical string, ite
 	return block(reason)
 }
 
-func decodePending(d inbox.Delivery) (event.Identity, *v1.OrderDrafted, inbox.Reason, bool, error) {
+type pendingDelivery struct {
+	id      event.Identity
+	payload *v1.OrderDrafted
+	reason  inbox.Reason
+	parsed  bool
+}
+
+func decodePending(d inbox.Delivery) (pendingDelivery, error) {
 	id, payload, err := decode(d)
 	if err == nil {
-		return id, payload, "", true, nil
+		return pendingDelivery{id: id, payload: payload, parsed: true}, nil
 	}
 	var reason inbox.Reason
 	switch {
@@ -108,8 +116,8 @@ func decodePending(d inbox.Delivery) (event.Identity, *v1.OrderDrafted, inbox.Re
 	case errors.Is(err, inbox.ErrIncompatible):
 		reason = inbox.Incompatible
 	default:
-		return event.Identity{}, nil, "", false, err
+		return pendingDelivery{}, err
 	}
 	id, parseErr := event.Parse(d.Message)
-	return id, nil, reason, parseErr == nil, nil
+	return pendingDelivery{id: id, reason: reason, parsed: parseErr == nil}, nil
 }

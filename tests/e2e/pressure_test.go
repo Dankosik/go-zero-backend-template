@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -133,7 +135,7 @@ func TestMessagingPressure(t *testing.T) {
 		}
 		var s pressureReport
 		data, err := os.ReadFile(paths[i])
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, fs.ErrNotExist) {
 			check(t, err)
 			check(t, json.Unmarshal(data, &s))
 		}

@@ -496,7 +496,7 @@ func (o *operationReport) update(ref string, outcome local.OperationOutcome) {
 	}
 }
 
-func (o *operationReport) snapshot() (string, string) {
+func (o *operationReport) snapshot() (ref, outcome string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.ref, o.outcome
