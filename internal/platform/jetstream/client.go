@@ -3,11 +3,13 @@ package jetstream
 import (
 	"context"
 	"errors"
+	"net"
 	"net/url"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -32,6 +34,8 @@ type Client struct {
 	failed   atomic.Bool
 }
 
+const openTimeout = 3 * time.Second
+
 var (
 	ErrConfig      = errors.New("jetstream_config")
 	ErrUnavailable = errors.New("jetstream_unavailable")
@@ -39,22 +43,31 @@ var (
 	inbox          = regexp.MustCompile(`^_INBOX\.[a-zA-Z0-9_-]+$`)
 )
 
-func Open(ctx context.Context, cfg Config) (*Client, error) {
-	if err := ctx.Err(); err != nil {
+func Open(parent context.Context, cfg Config) (*Client, error) {
+	return openWithDialer(parent, cfg, &net.Dialer{})
+}
+
+func openWithDialer(parent context.Context, cfg Config, tcp *net.Dialer) (*Client, error) {
+	if err := parent.Err(); err != nil {
 		return nil, err
 	}
 	if !cfg.valid() {
 		return nil, ErrConfig
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	ctx, cancel := context.WithTimeout(parent, openTimeout)
 	defer cancel()
-	deadline, _ := ctx.Deadline()
+	flushCtx, cancelFlush := context.WithCancel(ctx)
+	defer cancelFlush()
+	dialer := newStartupDialer(ctx, tcp)
+	defer dialer.disarmConnect()
 	client := &Client{closed: make(chan struct{})}
 	nc, err := nats.Connect(cfg.URL,
 		nats.RootCAs(cfg.CAFile), nats.ClientCert(cfg.CertFile, cfg.KeyFile),
 		nats.CustomInboxPrefix(cfg.InboxPrefix), nats.IgnoreDiscoveredServers(),
-		nats.Timeout(time.Until(deadline)), nats.MaxReconnects(-1),
-		nats.ReconnectBufSize(-1), nats.DrainTimeout(3*time.Second),
+		nats.SkipHostLookup(), nats.SetCustomDialer(dialer),
+		nats.Timeout(openTimeout), nats.MaxReconnects(-1),
+		nats.ReconnectBufSize(-1), nats.DrainTimeout(openTimeout),
+		nats.DisconnectErrHandler(func(*nats.Conn, error) { cancelFlush() }),
 		nats.ClosedHandler(func(*nats.Conn) { close(client.closed) }),
 		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
 			if client.draining.Load() || errors.Is(err, nats.ErrPermissionViolation) {
@@ -63,20 +76,110 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 		}),
 	)
 	if err != nil {
-		return nil, ErrUnavailable
+		return nil, openError(parent, ctx, err)
+	}
+	fail := func(err error) (*Client, error) {
+		nc.Close()
+		<-client.closed
+		return nil, err
+	}
+	if flushCtx.Err() != nil || !nc.IsConnected() {
+		return fail(openError(parent, ctx, ErrUnavailable))
 	}
 	sub, err := nc.SubscribeSync(nc.NewInbox())
-	if err != nil || nc.FlushWithContext(ctx) != nil || nc.LastError() != nil || sub.Unsubscribe() != nil {
-		nc.Close()
-		return nil, ErrUnavailable
+	if err != nil || nc.FlushWithContext(flushCtx) != nil || nc.LastError() != nil || !nc.IsConnected() || sub.Unsubscribe() != nil {
+		return fail(openError(parent, ctx, ErrUnavailable))
 	}
 	client.Conn = nc
 	client.JS, err = js.New(nc)
-	if err != nil {
-		nc.Close()
+	nc.SetDisconnectErrHandler(nil)
+	if err != nil || !nc.IsConnected() {
+		return fail(openError(parent, ctx, ErrUnavailable))
+	}
+	dialer.disarmConnect()
+	if err := openError(parent, flushCtx, nil); err != nil {
+		return fail(err)
+	}
+	dialer.enableReconnect()
+	return client, nil
+}
+
+func openError(parent, startup context.Context, cause error) error {
+	if cause == nil {
+		cause = startup.Err()
+	}
+	if err := parent.Err(); err != nil {
+		return err
+	}
+	deadline, _ := startup.Deadline()
+	if !time.Now().Before(deadline) {
+		if caller, ok := parent.Deadline(); ok && caller.Equal(deadline) &&
+			(cause == nil || errors.Is(cause, os.ErrDeadlineExceeded) || errors.Is(cause, context.DeadlineExceeded)) {
+			return context.DeadlineExceeded
+		}
+		return ErrUnavailable
+	}
+	if cause != nil {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+type startupDialer struct {
+	mu        sync.Mutex
+	reconnect bool
+	dial      func(network, address string) (net.Conn, error)
+	stop      func()
+}
+
+func newStartupDialer(ctx context.Context, tcp *net.Dialer) *startupDialer {
+	d := &startupDialer{}
+	d.dial = func(network, address string) (net.Conn, error) {
+		conn, err := tcp.DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(done)
+			_ = conn.Close()
+		})
+		d.stop = func() {
+			if !stop() {
+				<-done
+			}
+		}
+		return conn, nil
+	}
+	return d
+}
+
+func (d *startupDialer) Dial(network, address string) (net.Conn, error) {
+	d.mu.Lock()
+	dial, reconnect := d.dial, d.reconnect
+	d.dial = nil
+	d.mu.Unlock()
+	if reconnect {
+		dialer := net.Dialer{Timeout: openTimeout}
+		return dialer.DialContext(context.Background(), network, address)
+	}
+	if dial == nil {
 		return nil, ErrUnavailable
 	}
-	return client, nil
+	return dial(network, address)
+}
+
+func (d *startupDialer) disarmConnect() {
+	if d.stop != nil {
+		d.stop()
+		d.stop = nil
+	}
+}
+
+func (d *startupDialer) enableReconnect() {
+	d.mu.Lock()
+	d.reconnect = true
+	d.mu.Unlock()
 }
 
 func (cfg Config) valid() bool {
