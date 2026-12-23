@@ -1148,3 +1148,70 @@ func TestHTTPTraceparentPropagationBoundaries(t *testing.T) {
 		}
 	})
 }
+
+func TestErrorHeaderBoundaries(t *testing.T) {
+	recorder := recordSpans(t)
+	logtest.Discard(t)
+	c := config()
+	c.TimeoutMillis = 200
+	serve := mountConfig(t, c, nil,
+		rest.Route{Method: http.MethodPost, Path: "/panic", Handler: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Private", "secret")
+			w.Header().Set("Location", "/secret")
+			w.Header().Set("Allow", "GET")
+			panic("secret")
+		}},
+		rest.Route{Method: http.MethodPost, Path: "/problem", Handler: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "/secret")
+			w.Header().Set("Allow", "GET")
+			web.Problem(w, http.StatusForbidden)
+		}},
+		rest.Route{Method: http.MethodPost, Path: "/marshal", Handler: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Private", "secret")
+			web.JSON(w, http.StatusCreated, brokenReply{}, "/secret")
+		}},
+		rest.Route{Method: http.MethodPost, Path: "/timeout", Handler: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Private", "secret")
+			w.Header().Set("Location", "/secret")
+			_ = web.Decode(w, r, c.MaxBytes, &input{})
+		}},
+	)
+
+	for _, tc := range []struct {
+		path   string
+		status int
+		code   string
+	}{
+		{"/panic", http.StatusInternalServerError, "internal"},
+		{"/problem", http.StatusForbidden, "forbidden"},
+		{"/marshal", http.StatusInternalServerError, "internal"},
+	} {
+		recorder.Reset()
+		w := httptest.NewRecorder()
+		serve(w, httptest.NewRequest(http.MethodPost, tc.path, http.NoBody))
+		checkProblem(t, w, tc.status, tc.code)
+		h := w.Result().Header
+		if h.Get("Traceparent") == "" {
+			t.Errorf("%s dropped Traceparent on %d", tc.path, tc.status)
+		}
+		for _, forbidden := range []string{"X-Private", "Location", "Allow", "WWW-Authenticate"} {
+			if h.Get(forbidden) != "" {
+				t.Errorf("%s leaked header %s=%q on %d", tc.path, forbidden, h.Get(forbidden), tc.status)
+			}
+		}
+	}
+
+	server := httptest.NewUnstartedServer(serve)
+	web.ConfigureServerForTest(server.Config, c.Server())
+	server.Start()
+	defer server.Close()
+	h := checkResponses(t, server, "POST /timeout HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{", http.StatusRequestTimeout)
+	if h.Get("Traceparent") == "" {
+		t.Error("408 upload timeout dropped Traceparent")
+	}
+	for _, forbidden := range []string{"X-Private", "Location", "Allow", "WWW-Authenticate"} {
+		if h.Get(forbidden) != "" {
+			t.Errorf("408 leaked header %s=%q", forbidden, h.Get(forbidden))
+		}
+	}
+}

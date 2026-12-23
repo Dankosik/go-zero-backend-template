@@ -77,7 +77,7 @@ Use [rpcclient.WithReserve](../../internal/platform/peer/rpcclient/client.go) on
 
 ### Request binding
 
-At route registration create `bind := web.Bind[Request]()` once. In the handler call `bind(w, r, maxBytes, &req)` and return immediately on false. For an operation without a request type use `web.NoBody(w, r)`. For a JSON-only type use `web.Decode`. A metadata-only operation rejects an announced or chunked body before `httpx.Parse`. Native parsing calls a local `Validate` once and falls back to the global validator when the local method is absent.
+At route registration create `bind := web.Bind[Request]()` once. In the handler call `bind(w, r, maxBytes, &req)` and return immediately on false. For an operation without a request type use `web.NoBody(w, r)`. For a JSON-only type use `web.Decode`; it fails closed with `500 internal` on any struct carrying `path`, `form` or `header` tags so JSON cannot populate request metadata. A metadata-only operation rejects an announced or chunked body before `httpx.Parse`. Native parsing calls a local `Validate` once and falls back to the global validator when the local method is absent.
 
 For mixed requests, `ParseForm` can merge query and body. Pass it only the URL and an empty body. Keep `ParsePath` and `ParseHeaders` on the original request. The JSON type excludes metadata because JSON otherwise accepts exported Go field names. The [loopback test](../../internal/platform/web/binding_test.go) exercises the mounted routes, middleware, source separation and validation.
 

@@ -326,6 +326,7 @@ type response struct {
 	http.ResponseWriter
 	status        int
 	code          string
+	traceparent   string
 	accessKind    string
 	accessReason  string
 	opRef         string
@@ -393,6 +394,9 @@ func ObserveDegraded(w http.ResponseWriter, reason DegradedReason) {
 }
 
 func (w *response) prepareFinal() {
+	if w.traceparent != "" && w.Header().Get("Traceparent") == "" {
+		w.Header().Set("Traceparent", w.traceparent)
+	}
 	if w.noStore {
 		w.Header().Set("Cache-Control", "no-store")
 	}
@@ -410,7 +414,7 @@ func (w *response) WriteHeader(status int) {
 		w.informational = true
 		return
 	}
-	if w.noStore && status >= 400 && status != http.StatusMethodNotAllowed {
+	if status >= 400 && status != http.StatusMethodNotAllowed {
 		w.Header().Del("Allow")
 	}
 	w.prepareFinal()
@@ -438,7 +442,12 @@ func (s *Server) observe(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		w.Header().Del("Tracestate")
-		rw := &response{ResponseWriter: w, noStore: s.noStore, unreadBody: r.ProtoMajor == 1 && r.ContentLength != 0}
+		rw := &response{
+			ResponseWriter: w,
+			traceparent:    correlation.Traceparent(r.Context()),
+			noStore:        s.noStore,
+			unreadBody:     r.ProtoMajor == 1 && r.ContentLength != 0,
+		}
 		defer func(ctx context.Context) {
 			panicked := recover() != nil
 			if finishObservation(ctx, w, rw, start, panicked) {

@@ -170,3 +170,155 @@ func TestPriceRequests(t *testing.T) {
 		}
 	}
 }
+
+type embeddedPath struct {
+	ID string `path:"id"`
+}
+
+type embeddedBody struct {
+	Room string `json:"room"`
+}
+
+type goctlMixedRequest struct {
+	embeddedPath
+	embeddedBody
+	Tenant string  `header:"X-Tenant"`
+	Source *string `json:"source,optional"`
+	Caller string  `json:"-"`
+}
+
+func TestGoctlBindingIsolatesMetadataAndIdentity(t *testing.T) {
+	t.Run("DecodeRejectsMetadataStructs", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			payload string
+			run     func(http.ResponseWriter, *http.Request) bool
+		}{
+			{"direct", `{"ID":99,"Units":1,"Region":"eu","value":1}`, func(w http.ResponseWriter, r *http.Request) bool {
+				var dst change
+				return web.Decode(w, r, 256, &dst)
+			}},
+			{"embedded", `{"ID":"spoofed","Tenant":"other","room":"R1"}`, func(w http.ResponseWriter, r *http.Request) bool {
+				var dst goctlMixedRequest
+				return web.Decode(w, r, 256, &dst)
+			}},
+			{"pathOnly", `{"ID":99,"Units":1,"Region":"eu"}`, func(w http.ResponseWriter, r *http.Request) bool {
+				var dst lookup
+				return web.Decode(w, r, 256, &dst)
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				body := strings.NewReader(tc.payload)
+				r := httptest.NewRequest(http.MethodPost, "/", body)
+				r.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				if tc.run(w, r) {
+					t.Fatalf("Decode accepted metadata-bearing struct %s", tc.name)
+				}
+				checkProblem(t, w, http.StatusInternalServerError, "internal")
+				if body.Len() == 0 {
+					t.Fatalf("Decode read request body before rejecting metadata struct %s", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("BindFailsClosedOnNonStructOrNilDst", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		if web.Bind[int]()(w, httptest.NewRequest(http.MethodGet, "/", http.NoBody), 256, new(int)) {
+			t.Fatal("Bind accepted non-struct type")
+		}
+		checkProblem(t, w, http.StatusInternalServerError, "internal")
+
+		w = httptest.NewRecorder()
+		if web.Bind[lookup]()(w, httptest.NewRequest(http.MethodGet, "/", http.NoBody), 256, nil) {
+			t.Fatal("Bind accepted nil destination on bodyless struct")
+		}
+		checkProblem(t, w, http.StatusInternalServerError, "internal")
+
+		w = httptest.NewRecorder()
+		if web.Bind[goctlMixedRequest]()(w, request(`{"room":"R1"}`), 256, nil) {
+			t.Fatal("Bind accepted nil destination on mixed struct")
+		}
+		checkProblem(t, w, http.StatusInternalServerError, "internal")
+	})
+
+	t.Run("BindEmbeddedGoctlType", func(t *testing.T) {
+		bind := web.Bind[goctlMixedRequest]()
+		var calls atomic.Int32
+		serve := mounted(t, nil, rest.Route{
+			Method: http.MethodPatch,
+			Path:   "/v1/reservations/:id",
+			Handler: func(w http.ResponseWriter, r *http.Request) {
+				var req goctlMixedRequest
+				if !bind(w, r, 256, &req) {
+					return
+				}
+				calls.Add(1)
+				src := ""
+				if req.Source != nil {
+					src = *req.Source
+				}
+				web.JSON(w, http.StatusOK, map[string]string{
+					"id": req.ID, "tenant": req.Tenant, "room": req.Room,
+					"source": src, "caller": req.Caller,
+				}, "")
+			},
+		})
+		s := httptest.NewServer(serve)
+		defer s.Close()
+
+		send := func(target, tenant, body string) (*http.Response, []byte) {
+			t.Helper()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPatch, s.URL+target, strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			if tenant != "" {
+				req.Header.Set("X-Tenant", tenant)
+			}
+			res, err := s.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := io.ReadAll(res.Body)
+			res.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return res, raw
+		}
+
+		res, raw := send("/v1/reservations/res-1?id=spoof&room=R9&caller=admin", "tenant-a", `{"room":"R1","source":"portal"}`)
+		var got map[string]string
+		if res.StatusCode != http.StatusOK || json.Unmarshal(raw, &got) != nil ||
+			got["id"] != "res-1" || got["tenant"] != "tenant-a" || got["room"] != "R1" ||
+			got["source"] != "portal" || got["caller"] != "" || calls.Load() != 1 {
+			t.Fatalf("valid mixed goctl bind = %d %s (calls=%d)", res.StatusCode, raw, calls.Load())
+		}
+
+		res, raw = send("/v1/reservations/res-2", "tenant-a", `{"room":"R2"}`)
+		if res.StatusCode != http.StatusOK || json.Unmarshal(raw, &got) != nil ||
+			got["id"] != "res-2" || got["room"] != "R2" || got["source"] != "" || calls.Load() != 2 {
+			t.Fatalf("optional field omitted = %d %s (calls=%d)", res.StatusCode, raw, calls.Load())
+		}
+
+		before := calls.Load()
+		for _, spoof := range []string{
+			`{"room":"R1","ID":"other"}`,
+			`{"room":"R1","id":"other"}`,
+			`{"room":"R1","Tenant":"other"}`,
+			`{"room":"R1","X-Tenant":"other"}`,
+			`{"room":"R1","Caller":"admin"}`,
+			`{"room":"R1","caller":"admin"}`,
+			`{"room":"R1","embeddedPath":{"ID":"other"}}`,
+			`{"room":"R1","embeddedBody":{"room":"R2"}}`,
+		} {
+			res, raw = send("/v1/reservations/res-1", "tenant-a", spoof)
+			if res.StatusCode != http.StatusBadRequest || calls.Load() != before {
+				t.Fatalf("spoof %s got HTTP %d %s (calls=%d)", spoof, res.StatusCode, raw, calls.Load())
+			}
+		}
+	})
+}
