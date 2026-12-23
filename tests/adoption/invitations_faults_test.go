@@ -122,7 +122,7 @@ func (i *invitations) faults(t *testing.T) {
 		logs := i.output(t, app)
 		checkAcquireTimeout(t, logs, 1, 0)
 		invitationDiagnostic(t, logs, "write", "canceled", "canceled")
-		invitationDiagnostic(t, logs, "rollback", "failed", "connection")
+		invitationDiagnostic(t, logs, "rollback", "unavailable", "connection")
 	})
 	t.Run("delayedConnect", func(t *testing.T) {
 		checkAcquireTimeout(t, i.relayFault(t, "TestInvitationsDelayedConnect"), 0, 1)

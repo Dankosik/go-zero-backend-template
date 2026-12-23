@@ -70,14 +70,16 @@ func (inv Invitations) AuthorizeCaller(ctx context.Context, access identity.Acce
 func (inv Invitations) resolveAccount(parent context.Context, access identity.Access, caller *Caller) error {
 	ctx, cancel := local.OperationContext(parent, readTimeout)
 	defer cancel()
-	conn, err := inv.acquire(ctx)
+	db := inv.db()
+	conn, err := db.Acquire(ctx, acquireTimeout, slowAcquireThreshold)
 	if err != nil {
 		return sourceError(err)
 	}
+	defer conn.Release()
 	start := time.Now()
 	err = conn.QueryRow(ctx, accountSQL, access.Issuer, access.Subject).Scan(&caller.AccountID)
 	conn.Release()
-	if err = inv.classifyAndObserve(ctx, "account", start, err); errors.Is(err, ErrNotFound) {
+	if err = db.Observe(ctx, "account", start, err); errors.Is(err, ErrNotFound) {
 		return ErrForbidden
 	}
 	if err != nil {

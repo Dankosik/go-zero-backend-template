@@ -53,7 +53,7 @@ go build -mod=readonly -o "$bin/migrate" "./$app/cmd/migrate"
 (cd "$app" && "$bin/migrate" --plan)
 ```
 
-Supply your own `stock.Authorizer`, caller authentication (`handler.Authenticate`), stock catalog seeding and server wiring (`web.NewProtectedWithMiddleware`). Provision PostgreSQL with [deploy/postgres.sql](../../deploy/postgres.sql) using `-v owner=inventory -v roles=app`. Set `DATA_ADDRESS`, `DATA_CA_FILE` and `DATA_PASSWORD_FILE` for `inventory_migrator`. Run `(cd "$app" && "$bin/migrate")` to apply the schema and run `verify.sql` before granting `CONNECT` on `inventory` to `inventory_app`.
+Supply your own `stock.Authorizer`, caller authentication (`handler.Authenticate`), stock catalog seeding and server wiring (`web.NewProtected`). Provision PostgreSQL with [deploy/postgres.sql](../../deploy/postgres.sql) using `-v owner=inventory -v roles=app`. Set `DATA_ADDRESS`, `DATA_CA_FILE` and `DATA_PASSWORD_FILE` for `inventory_migrator`. Run `(cd "$app" && "$bin/migrate")` to apply the schema and run `verify.sql` before granting `CONNECT` on `inventory` to `inventory_app`.
 
 ### Inventory and Payments Saga
 
@@ -71,7 +71,7 @@ cp deploy/postgres.sql "$product/deploy/"
 tar -C examples --exclude='*/integration' --exclude='payments/events/gen' -cf - inventory payments |
   tar -C "$product/services" -xf -
 tar -C internal/platform --exclude='*_test.go' -cf - endpoint event idempotency \
-  inbox/consume inbox/reconcile inbox/redrive jetstream jobs outbox/record outbox/relay \
+  inbox/consume inbox/runner inbox/reconcile inbox/redrive jetstream jobs outbox/record outbox/relay \
   postgres recovery runtime secretfile telemetry tlsroots web | tar -C "$product/internal/platform" -xf -
 cd "$product"
 go mod edit -module=example.org/acme
@@ -98,6 +98,8 @@ Provision each database separately with `deploy/postgres.sql`, set login passwor
 | `-v owner=payments -v roles=app,worker` | [Payments](../payments/events/cmd/migrate/main.go) as `payments_migrator` via `(cd services/payments && "$bin/payments-migrate")` | `payments_app` enqueues payments. `payments_worker` runs River and records `app.outbox_publication`. |
 
 Provision a JetStream limits stream `PAYMENTS` for `payments.outcome.v1` and a durable pull consumer `INVENTORY_PAYMENT_OUTCOME` filtered to that subject. Use explicit acknowledgements, deliver-all and the [consumer limits](../../internal/platform/jetstream/delivery.go). The [test broker](../../tests/fixtures/broker/server.go) adapts [disposable configurations](../../deploy/nats/testdata/) for this topology. Supply separate mTLS identities for publishing, consuming and recovery, each with its own inbox prefix. Keep `inventory.payment_outcome` stable across restarts and change the generation when replacing stream history.
+
+The subscriber and [`inbox-reconcile -init`](events/cmd/inbox-reconcile/main.go) require a nonempty `LogicalConsumer`, `Durable` and `Generation` with no leading or trailing whitespace. To scan an existing subscription, omit `-init` and `-start` and supply the exact stored values. Quote historical names in YAML to preserve spaces. For [redrive](events/cmd/inbox-redrive/main.go), copy the quarantine row's exact `logical_consumer` into `Approval.Consumer`. Trimming it changes both the Inbox key and the service principal that records the stock decision. The [Saga test](integration/saga_test.go) checks that only the original consumer can recover a missed release.
 
 Use the [Payments event commands](../payments/README.md#monolith-and-microservices-wiring) and the [Inventory subscriber](events/cmd/subscriber/subscriber.yaml). Pass product configuration paths with `-f` because the built-in paths refer to the template. The product owns user authorization, stock seeding, provider credentials and the decision to start a payment for a specific hold.
 

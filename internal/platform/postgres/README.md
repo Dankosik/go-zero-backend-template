@@ -19,26 +19,63 @@ The [Invitations command](../../../examples/invitations/internal/app/server.go) 
 
 Grant the API only the [operations it uses](../../../examples/invitations/migrations/00002_authorization.sql). A table-level grant can still authorize a revoked column. The [release query](../../../examples/invitations/verify.sql) checks both, along with logged storage, ownership, required keys, extra unique indexes, types, nullability and constraints against empty values and zero UUIDs. Run that audit in [release mode](../../../docs/operations/release.md#postgresql-artifacts) even when no migration is pending. The application never runs DDL.
 
-Use [local.OperationContext](../runtime/config.go) for a request that must leave the caller time to reply. Give [postgres.Acquire](pool.go) the remaining work context and the maximum wait for a slot. The service supplies both limits.
+Use [local.OperationContext](../runtime/config.go) (or `correlation.OperationContext`) for a request that must leave the caller time to reply. Give [postgres.Acquire](pool.go) or [postgres.Observer](diagnostics.go) the remaining work context and the maximum wait for a slot. The service supplies every budget explicitly; this package defines no universal wait or write timeout.
 
 ```go
-ctx, cancel := local.OperationContext(parent, readTimeout)
+op, cancel := local.OperationContext(parent, writeTimeout)
 defer cancel()
-conn, err := postgres.Acquire(ctx, pool, acquireTimeout)
+work, stop := postgres.WorkContext(op, commitReserve)
+defer stop()
+
+db := postgres.Observer{Pool: pool, Message: "payments postgres", MapError: mapPaymentError}
+conn, err := db.Acquire(work, acquireTimeout, slowAcquireThreshold)
 if err != nil {
-    return err
+    return AcceptedPayment{}, "", err
 }
 defer conn.Release()
-return read(ctx, conn)
+
+lookupStart := time.Now()
+if saved, err := idempotency.Lookup(work, conn, scope); err == nil {
+    replayed, err := replay(work, conn, actor, saved, req)
+    conn.Release()
+    if err := db.Observe(work, "replay", lookupStart, err); err != nil {
+        return AcceptedPayment{}, "", err
+    }
+    return replayed, idempotency.OutcomeReplayed, nil
+} else if !errors.Is(err, pgx.ErrNoRows) {
+    conn.Release()
+    return AcceptedPayment{}, "", db.Observe(work, "lookup", lookupStart, err)
+}
+
+res, err := postgres.Write(op, work, conn, db.Report, func(tx pgx.Tx) (startResult, bool, error) {
+    return save(work, tx, actor, scope, req)
+})
+if err != nil {
+    return AcceptedPayment{}, "", err
+}
+return res.accepted, res.outcome, nil
 ```
 
-The earlier deadline wins. An exhausted budget skips acquisition. If pgx hands out a connection as the wait expires, Acquire returns it to the pool and reports an error with a nil connection. The caller owns a successful lease. See the [deadline checks](../runtime/operation_test.go) and [late handoff on a real single-slot pool](../../../examples/notes/integration/testdata/notes/rename_test.go).
+The earlier deadline wins. An exhausted budget skips acquisition. `Acquire` distinguishes a local wait expiry (`postgres.ErrAcquireTimeout`) from parent cancellation or deadline (`context.Canceled`, `context.DeadlineExceeded`), giving parent cancellation or expiry priority if both occur together. Non-parent failures from `pool.Acquire` (such as a failed `AfterConnect` check or a closed pool) classify as `Unavailable` while preserving the safe `cause` (`target`, `connection`, `failed`). If pgx hands out a connection as the wait expires, `Acquire` returns it to the pool and reports an error with a nil connection. See the [deadline checks](../runtime/operation_test.go) and [late handoff on a real single-slot pool](../../../examples/notes/integration/testdata/notes/rename_test.go).
 
-For writes, call `op, cancel := local.OperationContext(parent, writeTimeout)` and then [`work, stop := postgres.WorkContext(op, commitReserve)`](transaction.go). Defer both cancellation functions. Use `work` for acquisition and mutations. [Invitations](../../../examples/invitations/internal/svc/postgres.go) and [Notes](../../../examples/notes/internal/notes/rename.go) pass their acquired connection to [postgres.Write](transaction.go). It releases the lease on every exit. Supply a function that uses the provided pgx transaction and returns the result, whether it changed state, and an error. A change requests commit. An unchanged result means replay and rolls back the transaction. An error discards the provisional result.
+Ownership of the native `*pgxpool.Conn` changes at two points.
 
-This path uses Read Committed, a 650 ms lock timeout and a 750 ms statement timeout. It checks `work.Err()` before committing with `op`. The service reports phase timings and translates failures. Preserve commit uncertainty even when the caller has timed out. Use native pgx with the individual helpers for a different transaction policy.
+| Exit path | Who releases the connection |
+| --- | --- |
+| `Acquire` fails or late handoff races with wait expiry | `postgres.Acquire` releases any late handoff before returning `(nil, err)` |
+| Successful acquisition diagnostic panics before handoff | `Observer.Acquire` releases the slot and the panic propagates |
+| After `Acquire` returns a connection | The caller immediately defers `conn.Release()` to cover early returns and panics. Release explicitly before reporting a final lookup result or calling an external peer. |
+| After passing the connection to `Write` | `Write` rolls back any open transaction and releases the connection on return or panic. The caller's deferred release is an idempotent no-op. |
 
-Invitations reports 503 when only the acquire wait expires and 504 when the work deadline expires before commit. The [HTTP contract](../../../docs/contracts/invitations.md#recover-a-submission) gives an unknown commit priority over either timeout.
+[Payments](../../../examples/payments/internal/svc/service.go), [Invitations](../../../examples/invitations/internal/svc/postgres.go), [Inventory](../../../examples/inventory/internal/stock/reserve.go), [Booking](../../../examples/booking/internal/svc/reserve.go), [Notes](../../../examples/notes/internal/notes/rename.go) and [Orders cancellation](../../../examples/messaging/orders/internal/repository/cancel.go) acquire once and pass that connection to [postgres.Write](transaction.go). Supply a function that uses the provided `pgx.Tx` and returns the result, whether it changed state, and an error. A change requests commit. An unchanged result means replay and rolls back the transaction. An error discards the provisional result.
+
+`Write` uses Read Committed, a 650 ms lock timeout and a 750 ms statement timeout. It checks `work.Err()` before committing with `op`. Use native pgx with `db.Acquire`, `postgres.Rollback`, and `postgres.Commit` when a flow needs a different statement budget or external calls between lookup and write, as in [Orders draft creation](../../../examples/messaging/orders/internal/repository/draft.go), which releases its lookup connection before calling Catalog.
+
+Keep synchronous diagnostics fast. A slow acquisition log holds the slot before handoff. `Write` calls `report` for successful `begin` and `write` while the transaction is open, before checking for cancellation. `Observer.Report` suppresses a successful `begin` and emits a successful `write` even if commit later fails. `Write` releases the connection before reporting errors, commit outcomes and rollback results.
+
+`Observer.Report` maps work errors through `MapError` and commit errors through `MapCommit` when provided. Preserve commit uncertainty even when the caller has timed out. Rollback uses `TechnicalOutcome` independently of the original error. For example, [canceling a blocked write](../../../tests/adoption/invitations_faults_test.go) can produce `write/canceled/canceled` followed by `rollback/unavailable/connection` if the connection closed before cleanup. The caller still receives the write error.
+
+Services report 503 when only the local acquire wait expires (`postgres.ErrAcquireTimeout`) and 504 when the parent or query deadline expires before commit. The [HTTP contract](../../../docs/contracts/invitations.md#recover-a-submission) gives an unknown commit priority over either timeout.
 
 ### Select and add a worker
 
@@ -76,9 +113,9 @@ Sum the pool maxima of all overlapping processes. Four API processes with four s
 
 The [Invitations settings](../../../examples/invitations/cmd/api/invitations.yaml) use one slot to expose saturation. They allow three seconds for startup, 250 ms for readiness, two seconds per request and five seconds for shutdown. Reads have up to 450 ms. Writes have up to 1350 ms including 550 ms for commit. Reserve 50 ms for the response and bound acquisition to 50 ms inside the remaining work budget. Skip acquisition if the reserves cannot fit. Connection creation can continue for up to 500 ms. Application sessions use 75 ms lock, 250 ms statement and two-second idle transaction timeouts. The write transaction adjusts its own limits as described [below](#further-boundaries). These are local trial values.
 
-[`postgres.Classify(ctx, err)`](diagnostics.go) returns the technical category and a safe cause. Caller cancellation or expiry takes priority for work in progress. SQLSTATE 57014 maps to `Timeout`. The service decides whether a unique violation is a business conflict. For a commit, resolve the [outcome](#further-boundaries) before interpreting the cause. Record rollback failures separately.
+[`postgres.Classify(ctx, err)`](diagnostics.go) returns the technical category and a safe cause. Caller cancellation or expiry takes priority for work in progress. `ErrAcquireTimeout` maps to `(Unavailable, "deadline")`, keeping local pool wait saturation distinct from parent `context.DeadlineExceeded` or SQLSTATE 57014 (`Timeout`). The service decides whether a unique violation is a business conflict. [`postgres.TechnicalOutcome(ctx, err)`](diagnostics.go) resolves commit outcomes (`outcome_unknown`, `aborted`) before interpreting technical causes. Record rollback failures separately.
 
-Use `postgres.Observe` with fixed service, phase and [outcome labels](../../../examples/invitations/internal/svc/diagnostics.go) and the classified cause. Compare acquired, idle and constructing counts with cancellations and empty-pool wait time. A slot under construction and a leased slot can both cause an acquisition deadline. Inspect active sessions and blockers privately. Never log query arguments, raw driver errors or credentials.
+Use `postgres.Observer` (or `postgres.Observe` directly) with fixed service, phase and [outcome labels](../../../examples/invitations/internal/svc/diagnostics.go) and the classified cause. `Observer.Acquire` emits successful acquires only when `slowThreshold <= 0` or `elapsed >= slowThreshold`, and always reports failed acquires once. Compare acquired, idle and constructing counts with cancellations and empty-pool wait time. A slot under construction and a leased slot can both cause an acquisition deadline. Inspect active sessions and blockers privately. Never log query arguments, raw driver errors or credentials.
 
 The migration command uses a 30-second job deadline, 35-second process ceiling, one-second lock and five-second statement timeouts. `NewMigrationPool` admits one verified PostgreSQL session. Losing that session ends the attempt. The Goose session lock covers admission, River, each application migration and final checks. The native driver and Goose borrow that session sequentially. Release ordering belongs to the operator. On target refusal check identity and privileges before another attempt.
 

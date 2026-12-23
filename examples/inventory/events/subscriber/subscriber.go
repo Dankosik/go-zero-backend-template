@@ -4,14 +4,12 @@ import (
 	"context"
 	"errors"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	js "github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/examples/inventory/internal/stock"
@@ -63,8 +61,8 @@ var (
 		Schema:  "urn:example:payments:outcome:v1",
 	}
 
-	ErrConfig = errors.New("inventory_subscriber_config_invalid")
-	ErrAccess = errors.New("inventory_subscriber_access_failed")
+	ErrConfig = inbox.ErrConfig
+	ErrAccess = inbox.ErrAccess
 )
 
 type Outcome struct {
@@ -262,57 +260,20 @@ func NewMatch(sagaPrincipal uuid.UUID) (func(context.Context, pgx.Tx, inbox.Deli
 	}, nil
 }
 
+func NewConsumerApply(logicalConsumer string) (inbox.Apply, error) {
+	principal := ServicePrincipal(logicalConsumer)
+	return NewApply(principal, AuthorizePrincipal(principal))
+}
+
 func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
-	if pool == nil {
-		return ErrAccess
-	}
 	if _, err := inbox.NewSubscriber(ctx, pool); err != nil {
-		return ErrAccess
-	}
-	return checkStockAccess(ctx, pool)
-}
-
-func checkStockAccess(ctx context.Context, pool *pgxpool.Pool) error {
-	var ok bool
-	err := pool.QueryRow(ctx, AccessSQL).Scan(&ok)
-	if err != nil || !ok {
-		return ErrAccess
-	}
-	return nil
-}
-
-func Run(
-	ctx context.Context,
-	pool *pgxpool.Pool,
-	sub js.Consumer,
-	logicalConsumer, generation string,
-	sagaPrincipal uuid.UUID,
-	authorize stock.Authorizer,
-) error {
-	if strings.TrimSpace(logicalConsumer) == "" || strings.TrimSpace(generation) == "" ||
-		sagaPrincipal == uuid.Nil || authorize == nil || sub == nil {
-		return ErrConfig
-	}
-	if pool == nil {
-		return ErrAccess
-	}
-	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
-	runner, err := inbox.NewSubscriber(startup, pool)
-	if err == nil {
-		err = checkStockAccess(startup, pool)
-	}
-	cancel()
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil //nolint:nilerr // clean exit when parent context cancels startup
-		}
-		return ErrAccess
-	}
-	apply, err := NewApply(sagaPrincipal, authorize)
-	if err != nil {
 		return err
 	}
-	return runner.Run(ctx, sub, logicalConsumer, generation, apply)
+	return CheckStockAccess(ctx, pool)
+}
+
+func CheckStockAccess(ctx context.Context, pool *pgxpool.Pool) error {
+	return inbox.CheckAccess(ctx, pool, AccessSQL)
 }
 
 func isProviderEvidence(s string) bool {

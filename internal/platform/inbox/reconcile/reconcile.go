@@ -45,8 +45,9 @@ type Report struct {
 }
 
 func (s Subscription) Register(ctx context.Context, pool *pgxpool.Pool, broker js.JetStream, start uint64, window time.Duration) error {
-	if start == 0 || start >= math.MaxInt64 || s.LogicalConsumer == "" || s.Generation == "" ||
-		s.Filter == "" || s.Durable == "" || strings.ContainsAny(s.Filter+s.Durable, "*> \t\r\n") {
+	if start == 0 || start >= math.MaxInt64 || !inbox.ValidSubscriptionName(s.LogicalConsumer) ||
+		!inbox.ValidSubscriptionName(s.Generation) || !inbox.ValidSubscriptionName(s.Durable) ||
+		s.Filter == "" || strings.ContainsAny(s.Filter+s.Durable, "*> \t\r\n") {
 		return ErrSubscription
 	}
 	stream, err := broker.Stream(ctx, s.Stream)

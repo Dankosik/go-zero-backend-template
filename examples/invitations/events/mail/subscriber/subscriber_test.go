@@ -1,11 +1,13 @@
 package subscriber
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/invitations/events/contract"
 )
@@ -31,24 +33,15 @@ func TestDecodeInvitationCreated(t *testing.T) {
 		t.Fatalf("unexpected decoded values: id=%+v parsed=%+v", id, parsed)
 	}
 
-	for _, tc := range []struct {
-		name            string
-		logicalConsumer string
-		generation      string
-	}{
-		{"empty_consumer", "", "g1"},
-		{"padded_consumer", " mail.invitation_created ", "g1"},
-		{"empty_generation", LogicalConsumer, ""},
-		{"padded_generation", LogicalConsumer, " g1 "},
-		{"nil_consumer_handle", LogicalConsumer, "g1"},
-	} {
-		t.Run("run/"+tc.name, func(t *testing.T) {
-			if err := Run(t.Context(), nil, nil, tc.logicalConsumer, tc.generation); !errors.Is(err, ErrConfig) {
-				t.Fatalf("Run(%s) = %v, want ErrConfig", tc.name, err)
-			}
-		})
+	if apply, err := NewApply(); err != nil || apply == nil {
+		t.Fatalf("NewApply = (%v, %v), want non-nil apply", apply, err)
 	}
 	if err := CheckAccess(t.Context(), nil); !errors.Is(err, ErrAccess) {
 		t.Fatalf("CheckAccess(nil) = %v, want ErrAccess", err)
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := CheckAccess(canceled, &pgxpool.Pool{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("CheckAccess(canceled) = %v, want context.Canceled", err)
 	}
 }

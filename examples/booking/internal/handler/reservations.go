@@ -19,6 +19,7 @@ import (
 func employee(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (svc.Staff, bool) {
 	id, err := s.Customer(r.Context())
 	if errors.Is(err, pgx.ErrNoRows) {
+		web.ObserveAccess(w, "user", "action_denied")
 		web.Problem(w, http.StatusForbidden)
 		return svc.Staff{}, false
 	}
@@ -28,6 +29,7 @@ func employee(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (sv
 	}
 	member, err := svc.OfficeStaff(r.Context(), s.Pool, id)
 	if errors.Is(err, pgx.ErrNoRows) {
+		web.ObserveAccess(w, "user", "action_denied")
 		web.Problem(w, http.StatusForbidden)
 		return svc.Staff{}, false
 	}
@@ -55,6 +57,7 @@ func GetReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 		}
 		room, err := svc.GetReservation(r.Context(), s.Pool, member, id)
 		if errors.Is(err, pgx.ErrNoRows) {
+			web.ObserveAccess(w, "user", "resource_denied")
 			web.Problem(w, http.StatusNotFound)
 			return
 		}
@@ -62,6 +65,7 @@ func GetReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 			problem(w, r, err)
 			return
 		}
+		web.ObserveAccess(w, "user", "allowed")
 		web.JSON(w, http.StatusOK, types.Reservation{ID: req.ID, Room: room}, "")
 	}
 }
@@ -69,12 +73,22 @@ func GetReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 func CreateReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := identity.Caller(r.Context())
-		if !ok || !caller.HasScope("booking.write") {
+		if !ok {
+			web.ObserveAccess(w, "unknown", "missing_caller")
+			web.Problem(w, http.StatusInternalServerError)
+			return
+		}
+		if !caller.HasScope("booking.read") || !caller.HasScope("booking.write") {
+			web.ObserveAccess(w, "user", "action_denied")
 			web.Problem(w, http.StatusForbidden)
 			return
 		}
 		member, ok := employee(w, r, s)
 		if !ok {
+			return
+		}
+		if r.URL.RawQuery != "" {
+			web.Problem(w, http.StatusBadRequest)
 			return
 		}
 		key, err := idempotency.Key(r.Header)
@@ -95,6 +109,7 @@ func CreateReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 			problem(w, r, err)
 			return
 		}
+		web.ObserveAccess(w, "user", "allowed")
 		web.JSON(w, http.StatusCreated, types.Created{ID: id}, "/v1/reservations/"+id)
 	}
 }
@@ -102,14 +117,19 @@ func CreateReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 func problem(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, postgres.ErrCommitUnknown):
+		web.ObserveAccess(w, "user", "allowed")
 		web.OutcomeUnknown(w)
 	case errors.Is(err, identity.ErrInvalid):
+		web.ObserveAccess(w, "unknown", "missing_caller")
 		web.Problem(w, http.StatusUnauthorized)
 	case errors.Is(err, svc.ErrRoomDenied):
+		web.ObserveAccess(w, "user", "action_denied")
 		web.Problem(w, http.StatusForbidden)
 	case errors.Is(err, svc.ErrOccupied):
+		web.ObserveAccess(w, "user", "allowed")
 		web.Problem(w, http.StatusConflict)
 	case errors.Is(err, idempotency.ErrMismatch):
+		web.ObserveAccess(w, "user", "allowed")
 		web.PayloadMismatch(w)
 	case errors.Is(err, context.DeadlineExceeded):
 		web.Problem(w, http.StatusGatewayTimeout)

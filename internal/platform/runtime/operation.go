@@ -23,13 +23,28 @@ func ValidOperationOutcome(outcome string) bool {
 	}
 }
 
+const maxDegradedReasonLen = 48
+
 func ValidDegradedReason(reason string) bool {
-	switch reason {
-	case "catalog_missing", "rates_missing", "partial_result", "stale_read":
-		return true
-	default:
+	if reason == "" || len(reason) > maxDegradedReasonLen {
 		return false
 	}
+	prevUnderscore := true
+	for i := range len(reason) {
+		c := reason[i]
+		if c == '_' {
+			if prevUnderscore {
+				return false
+			}
+			prevUnderscore = true
+			continue
+		}
+		if c < 'a' || c > 'z' {
+			return false
+		}
+		prevUnderscore = false
+	}
+	return !prevUnderscore
 }
 
 func WithOperationRef(ctx context.Context, ref string) context.Context {

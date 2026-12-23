@@ -6,13 +6,24 @@ conflict, the next statement reads the committed UUID. A later request or a
 Bearer token for an unknown customer cannot register anyone.
 
 [booking.NewProtectedAPI](booking.go) mounts the [routes](booking.api) on a
-TLS 1.3 go-zero server (`web.NewProtectedWithMiddleware`) that requires a Bearer
+TLS 1.3 go-zero server (`web.NewProtected`) that requires a Bearer
 token for `booking-api` from client `booking-web` with scope `booking.read`,
 including on `404` and `405` responses. [cmd/api](cmd/api/main.go) runs this
 server from [booking.yaml](cmd/api/booking.yaml) via [internal/app](internal/app/server.go).
 [booking.NewAPI](booking.go) provides a loopback-only HTTP server for local
-checks alongside [site.New](site/server.go), which mounts the same routes with
-browser sessions. Keep the client secret and session keys on the browser server.
+checks alongside [site.New](site/server.go), which exposes browser sign-in,
+session management and the read-only reservation routes (`GET /v1/reservations/count`
+and `GET /v1/reservations/:id`). Reservation creation (`POST /v1/reservations`)
+is served only by the Bearer API and is not mounted on the browser server. Keep
+the client secret and session keys on the browser server.
+
+The local and protected Bearer APIs and the [Booking RPC server](rpc/server.go)
+reject `TimeoutMillis` values of 600 or less at startup.
+[Reservation writes](internal/svc/reserve.go) need time for database work
+in addition to 550 ms for commit and 50 ms for the caller. The
+[example configuration](cmd/api/booking.yaml) uses 2000 ms. A shorter client
+deadline still takes precedence. The browser server only reads reservations
+and does not require this write budget.
 
 ## Reserve a room
 
@@ -148,7 +159,7 @@ Check the room list constraints and office and customer isolation in [TestBookin
 withdraws read access while preserving the owner's access. `Replay`
 revokes R1 while leaving R2 available, then restores R1 and renews the
 token. The same key still recovers one reservation with INSERT revoked.
-The tests inspect committed rows from a separate pool. `TestBookingContention` uses an application pool with a Repeatable Read default and verifies that the write selects Read Committed. It waits for real lock contention before commit, revocation and cancellation. `TestBookingReadiness` verifies loss and recovery of the required grants. `TestBookingBaseMigration` verifies applying [00001_booking.sql](migrations/00001_booking.sql) and [00002_grants.sql](migrations/00002_grants.sql) against [verify.sql](verify.sql) before adding jobs. `TestBookingProtectedAPI` verifies startup grant checks on the TLS server and `401` Bearer challenges on unauthenticated `404`/`405` requests. [TestBookingAdoption](../../tests/adoption/booking_delivery_test.go) builds and runs the copied base and mail binaries in an independent module.
+The tests inspect committed rows from a separate pool. `TestBookingContention` uses an application pool with a Repeatable Read default and verifies that the write selects Read Committed. It waits for real lock contention before commit, revocation and cancellation. `TestBookingReadiness` verifies loss and recovery of the required grants. `TestBookingBaseMigration` verifies applying [00001_booking.sql](migrations/00001_booking.sql) and [00002_grants.sql](migrations/00002_grants.sql) against [verify.sql](verify.sql) before adding jobs. `TestBookingProtectedAPI` verifies startup grant checks on the TLS server and `401` Bearer challenges on unauthenticated `404`/`405` requests. [TestBookingBrowserReadOnlyContract](integration/http_test.go) verifies that `site.New` serves browser reads with a read-only reservation database role and rejects `POST /v1/reservations` with `404` and zero writes before and after login; [TestBookingProtectedHTTPBoundary](integration/http_test.go) verifies mounted TLS 1.3 Bearer reads, writes, revocations, `404`/`405`, JSON spoofing, media-type and body-size rejections with zero rows created. [TestBookingAdoption](../../tests/adoption/booking_delivery_test.go) builds and runs the copied base and mail binaries in an independent module.
 
 ## Provision the database
 

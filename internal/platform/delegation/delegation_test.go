@@ -385,7 +385,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	authMW, err := identity.Bearer(trust, identity.Profile{ClientID: "web", Audience: "portal-api"}, "items.read")
+	auth, err := identity.Bearer(trust, identity.Profile{ClientID: "web", Audience: "portal-api"}, "items.read")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +399,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/items", nil)
 	req.Header.Set("Authorization", "Bearer "+subjectTok)
 	w := httptest.NewRecorder()
-	authMW(func(w http.ResponseWriter, r *http.Request) {
+	auth.Middleware(func(w http.ResponseWriter, r *http.Request) {
 		authedCtxCh <- r.Context()
 		w.WriteHeader(http.StatusOK)
 	})(w, req)

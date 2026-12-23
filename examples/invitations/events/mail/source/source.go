@@ -11,7 +11,6 @@ import (
 
 	"example.com/backend/examples/invitations/jobs/prepare"
 	invmailv1 "example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
-	jobs "example.com/backend/internal/platform/jobs/enqueue"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 )
 
@@ -33,13 +32,13 @@ func Prepare(ctx context.Context, source invmailv1.InvitationsMailServiceClient,
 			if ctx.Err() == context.Canceled {
 				return mailworker.Prepared{}, context.Canceled
 			}
-			return mailworker.Retry(jobs.ErrMailSourceUnavailable), nil
+			return mailworker.Retry(mailworker.ErrSourceUnavailable), nil
 		default:
-			return mailworker.Retry(jobs.ErrMailSourceUnavailable), nil
+			return mailworker.Retry(mailworker.ErrSourceUnavailable), nil
 		}
 	}
 	if reply.GetInvitationId() != d.SourceID {
-		return mailworker.Retry(jobs.ErrMailSourceUnavailable), nil
+		return mailworker.Retry(mailworker.ErrSourceUnavailable), nil
 	}
 	switch reply.GetStatus() {
 	case invmailv1.InvitationMailStatus_INVITATION_MAIL_STATUS_REVOKED:
@@ -49,11 +48,11 @@ func Prepare(ctx context.Context, source invmailv1.InvitationsMailServiceClient,
 	case invmailv1.InvitationMailStatus_INVITATION_MAIL_STATUS_ACTIVE:
 		recipient, ok := validRecipientEmail(reply.GetRecipientEmail())
 		if !ok {
-			return mailworker.Retry(jobs.ErrMailSourceUnavailable), nil
+			return mailworker.Retry(mailworker.ErrSourceUnavailable), nil
 		}
 		return prepare.Render(d, recipient)
 	default:
-		return mailworker.Retry(jobs.ErrMailSourceUnavailable), nil
+		return mailworker.Retry(mailworker.ErrSourceUnavailable), nil
 	}
 }
 

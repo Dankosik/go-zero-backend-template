@@ -315,9 +315,9 @@ func TestBookingDelegation(t *testing.T) {
 		return conn
 	}
 
-	postTo := func(addr, token, key, room string) (int, http.Header, []byte) {
+	postTo := func(addr, token, path, key, room string) (int, http.Header, []byte) {
 		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+reservations, strings.NewReader(`{"room":"`+room+`"}`))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+path, strings.NewReader(`{"room":"`+room+`"}`))
 		check(t, err)
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
@@ -330,7 +330,7 @@ func TestBookingDelegation(t *testing.T) {
 		return resp.StatusCode, resp.Header, raw
 	}
 	post := func(token, key, room string) (int, http.Header, []byte) {
-		return postTo(portalAddr, token, key, room)
+		return postTo(portalAddr, token, reservations, key, room)
 	}
 	getFrom := func(addr, token, path string) (int, http.Header, []byte) {
 		t.Helper()
@@ -422,13 +422,23 @@ func TestBookingDelegation(t *testing.T) {
 		beforeExchanges := provider.TokenExchanges()
 		st, h, body := post(readOnlyToken, requestKey, "R1")
 		checkProblem(st, h, body, http.StatusForbidden, "forbidden")
+		st, h, body = postTo(portalAddr, readOnlyToken, reservations+"?room=R2", requestKey, "R1")
+		checkProblem(st, h, body, http.StatusForbidden, "forbidden")
 		if provider.TokenExchanges() != beforeExchanges {
 			t.Fatal("read-only scope contacted token exchange")
 		}
 
+		st, h, body = postTo(portalAddr, empToken, reservations+"?room=R2", requestKey, "R1")
+		var rows int
+		check(t, owner.QueryRow(ctx, "SELECT count(*) FROM reservations").Scan(&rows))
+		if exchanges := provider.TokenExchanges() - beforeExchanges; rows != 0 || exchanges != 0 {
+			t.Fatalf("POST with query returned HTTP %d, created %d reservations and exchanged %d tokens", st, rows, exchanges)
+		}
+		checkProblem(st, h, body, http.StatusBadRequest, "invalid_request")
+
 		st, h, body = post(empToken, requestKey, "R1")
-		if st != http.StatusCreated || h.Get("Cache-Control") != "no-store" {
-			t.Fatalf("delegated reserve returned HTTP %d: %s", st, string(body))
+		if exchanges := provider.TokenExchanges() - beforeExchanges; st != http.StatusCreated || h.Get("Cache-Control") != "no-store" || exchanges != 1 {
+			t.Fatalf("delegated reserve exchanged %d tokens, returned HTTP %d: %s", exchanges, st, string(body))
 		}
 		var created struct{ ID uuid.UUID }
 		check(t, json.Unmarshal(body, &created))
@@ -576,7 +586,7 @@ func TestBookingDelegation(t *testing.T) {
 		var firstBody []byte
 		go func() {
 			defer close(firstDone)
-			firstSt, firstH, firstBody = postTo(portalBusyAddr, empToken, uuid.NewString(), "R2")
+			firstSt, firstH, firstBody = postTo(portalBusyAddr, empToken, reservations, uuid.NewString(), "R2")
 		}()
 		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 			var waiting bool
@@ -590,7 +600,7 @@ func TestBookingDelegation(t *testing.T) {
 			}
 		}
 
-		st, h, body := postTo(portalBusyAddr, empToken, uuid.NewString(), "R2")
+		st, h, body := postTo(portalBusyAddr, empToken, reservations, uuid.NewString(), "R2")
 		checkProblem(st, h, body, http.StatusServiceUnavailable, "dependency_unavailable")
 
 		check(t, tx.Commit(ctx))
@@ -603,7 +613,7 @@ func TestBookingDelegation(t *testing.T) {
 		if st != http.StatusOK || h.Get("Cache-Control") != "no-store" || json.Unmarshal(body, &got) != nil || got.Room != "R2" {
 			t.Fatalf("GET R2 Location HTTP %d %s", st, string(body))
 		}
-		st, h, body = postTo(portalBusyAddr, empToken, uuid.NewString(), "R2")
+		st, h, body = postTo(portalBusyAddr, empToken, reservations, uuid.NewString(), "R2")
 		checkProblem(st, h, body, http.StatusConflict, "conflict")
 
 		rpcBusy.stop(t)

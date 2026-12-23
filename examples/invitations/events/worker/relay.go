@@ -24,8 +24,6 @@ type Config struct {
 	Telemetry *telemetry.Config
 }
 
-func (c *Config) TelemetryConfig() *telemetry.Config { return c.Telemetry }
-
 func RunWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	client, err := jetstream.Open(startup, cfg.JetStream)

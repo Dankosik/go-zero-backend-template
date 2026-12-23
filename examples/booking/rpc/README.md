@@ -11,6 +11,12 @@ The owner gRPC server lives in [`examples/booking/rpc`](server.go) (`bookingrpc.
 - **Different business policy:** Booking maps `(issuer, subject)` to `customers` and `office_staff(office, rooms, manages)` with `FOR UPDATE` locking in [`svc.Reserve`](../internal/svc/reserve.go) and shared visibility in `svc.GetReservation`, rather than team membership. The [portal](portal/portal.go) mounts both `POST /v1/reservations` and `GET /v1/reservations/:id` through `BookingService` RPCs without direct database access.
 - **Different outcomes:** Booking keeps `codes.AlreadyExists` mapped to `409 conflict` while delegating all shared write and read error rules (including `write-outcome: uncommitted` overload `503` and pre-commit timeout `504` vs `500 outcome_unknown`) to [`delegation.WriteRPCWriteProblem`](../../../internal/platform/delegation/http.go) and [`delegation.WriteRPCReadProblem`](../../../internal/platform/delegation/http.go). It enforces room access to both the requested room and any stored replay room (`403` before `422`), returns `404` on hidden or foreign reads, and checks trust and `ReservationProjection FOR UPDATE OF m` through `peer.WithReadiness`.
 
+## Write deadlines
+
+The Booking owner reserves 550 ms for commit and 50 ms for its response. The portal reserves another 50 ms for its own response. The owner rejects a server timeout of 600 ms or less and the portal rejects 650 ms or less. Allow additional time for authentication, token exchange, the network and SQL.
+
+When constructing the RPC client, set the target timeout above the [owner's write reserve](../internal/svc/reserve.go) and within the remaining portal budget. The portal receives a prebuilt client and cannot inspect its timeout. A caller can still supply a shorter deadline on an individual request.
+
 ## Copy and regenerate
 
 Start at the repository root with Go from `go.mod`, `buf`, `protoc-gen-go` and `protoc-gen-go-grpc` on PATH. The following copies only the owner gRPC server without the Booking HTTP application or mail packages. To also adopt the calling HTTP portal, copy `examples/booking/rpc/portal` and `examples/booking/internal/types`.

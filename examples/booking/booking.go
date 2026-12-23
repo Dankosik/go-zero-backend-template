@@ -28,21 +28,21 @@ func NewAPIWithDelivery(c local.Config, profile identity.Profile, scope string, 
 	if err := delivery.Validate(); err != nil {
 		return nil, err
 	}
-	bearer, err := identity.Bearer(trust, profile, scope)
+	if err := svc.ValidateWriteTimeout(c.TimeoutMillis); err != nil {
+		return nil, err
+	}
+	auth, err := identity.Bearer(trust, profile, scope)
 	if err != nil {
 		return nil, err
 	}
 	accessSQL, afterReserve := deliveryHooks(delivery)
 	server, err := web.NewNoStore("booking-api", c, func(ctx context.Context) bool {
-		if trust.Ready(ctx) != nil {
-			return false
-		}
-		return svc.CheckReservationAccess(ctx, pool, accessSQL) == nil
+		return auth.Ready(ctx) && svc.CheckReservationAccess(ctx, pool, accessSQL) == nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	server.Routes.Use(bearer)
+	server.Routes.Use(auth.Middleware)
 	handler.RegisterHandlers(server.Routes, newServiceContext(pool, c.MaxBytes, afterReserve))
 	return server, nil
 }
@@ -61,7 +61,10 @@ func NewProtectedAPIWithDelivery(ctx context.Context, c local.Server, tls web.TL
 	if err := web.ValidateHTTPS(c); err != nil {
 		return nil, err
 	}
-	bearer, err := identity.Bearer(trust, profile, scope)
+	if err := svc.ValidateWriteTimeout(c.TimeoutMillis); err != nil {
+		return nil, err
+	}
+	auth, err := identity.Bearer(trust, profile, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -69,8 +72,7 @@ func NewProtectedAPIWithDelivery(ctx context.Context, c local.Server, tls web.TL
 	if err := svc.CheckReservationAccess(ctx, pool, accessSQL); err != nil {
 		return nil, err
 	}
-	server, err := web.NewProtectedWithMiddleware(ctx, "booking-api", c, tls, bearer,
-		func(ctx context.Context) bool { return trust.Ready(ctx) == nil },
+	server, err := web.NewProtected(ctx, "booking-api", c, tls, auth,
 		func(ctx context.Context) bool { return svc.CheckReservationAccess(ctx, pool, accessSQL) == nil },
 	)
 	if err != nil {

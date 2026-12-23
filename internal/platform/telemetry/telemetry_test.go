@@ -228,7 +228,7 @@ func TestOTLPExportMarkerGate(t *testing.T) {
 			web.OutcomeUnknown(w)
 		}},
 		{Method: "POST", Path: "/v1/degraded", Handler: func(w http.ResponseWriter, r *http.Request) {
-			web.ObserveDegraded(w, "catalog_missing")
+			web.ObserveDegraded(w, web.MustDegradedReason("partial_result"))
 			web.JSON(w, http.StatusOK, map[string]string{"missing": "catalog"}, "")
 		}},
 		{Method: "POST", Path: "/v1/panic", Handler: func(w http.ResponseWriter, r *http.Request) {

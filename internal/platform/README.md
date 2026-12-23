@@ -21,7 +21,7 @@ Each command opens and closes the resources it uses. For example, an API can rec
 | [mail](mail/README.md) | [Transactional mail enqueue](mail/enqueue/), versioned [templates](mail/template/), [delivery worker](mail/worker/), [Resend HTTPS client](mail/resend/), [local Resend worker](mail/resendworker/) and [operator recovery](mail/recover/) | Recipient source, eligibility rules, templates, sender domain and provider credentials |
 | [event](event/README.md) and [jetstream](jetstream/README.md) | Binary CloudEvents mapping, connection, publication and durable subscription | Payloads, subjects, producers, ordering and retention |
 | [outbox](outbox/README.md) | [Record](outbox/record/) publication intent in PostgreSQL and [relay](outbox/relay/) it separately | Which transition creates an event, its immutable contents and allowed destination |
-| [inbox](inbox/README.md) | [Consume](inbox/consume/) with local deduplication and acknowledgement after commit | Consumer identity, local mutation, required follow-up and handling conflicts |
+| [inbox](inbox/README.md) | [Consume](inbox/consume/) with local deduplication and acknowledgement after commit. Use [runner](inbox/runner/) for subscriber startup, permission checks and shutdown. | Consumer identity, local mutation, required follow-up and handling conflicts |
 
 ## Composition rules
 

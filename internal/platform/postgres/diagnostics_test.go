@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"testing"
@@ -36,6 +37,7 @@ func TestClassify(t *testing.T) {
 	}{
 		{nil, postgres.Other, "none"},
 		{timeout, postgres.Timeout, "deadline"},
+		{postgres.ErrAcquireTimeout, postgres.Unavailable, "deadline"},
 		{context.DeadlineExceeded, postgres.Timeout, "deadline"},
 		{context.Canceled, postgres.Canceled, "canceled"},
 		{pgconn.ErrConnClosed, postgres.Unavailable, "connection"},
@@ -86,6 +88,131 @@ func TestObservePool(t *testing.T) {
 	for _, key := range []string{"acquired", "idle", "constructing", "canceled_acquires", "empty_wait_ms"} {
 		if event[key] != float64(0) {
 			t.Errorf("missing or nonzero %s on a fresh pool", key)
+		}
+	}
+}
+
+func TestTechnicalOutcomeAndObserver(t *testing.T) {
+	if errors.Is(postgres.ErrAcquireTimeout, context.DeadlineExceeded) {
+		t.Fatal("ErrAcquireTimeout matched context.DeadlineExceeded")
+	}
+	kind, outcome, cause := postgres.TechnicalOutcome(t.Context(), postgres.ErrAcquireTimeout)
+	if kind != postgres.Unavailable || outcome != "unavailable" || cause != "deadline" {
+		t.Fatalf("TechnicalOutcome(ErrAcquireTimeout) = (%v, %q, %q)", kind, outcome, cause)
+	}
+	canceled, stop := context.WithCancel(t.Context())
+	stop()
+	if kind, outcome, cause := postgres.TechnicalOutcome(canceled, postgres.ErrAcquireTimeout); kind != postgres.Canceled || outcome != "canceled" || cause != "canceled" {
+		t.Fatalf("canceled ctx did not override ErrAcquireTimeout: (%v, %q, %q)", kind, outcome, cause)
+	}
+	if _, outcome, cause := postgres.TechnicalOutcome(canceled, errors.Join(postgres.ErrCommitUnknown, io.ErrUnexpectedEOF)); outcome != "outcome_unknown" || cause != "connection" {
+		t.Fatalf("canceled ctx hid ErrCommitUnknown: (%q, %q)", outcome, cause)
+	}
+	if _, outcome, cause := postgres.TechnicalOutcome(canceled, errors.Join(postgres.ErrCommitAborted, &pgconn.PgError{Code: "40001"})); outcome != "aborted" || cause != "40001" {
+		t.Fatalf("canceled ctx hid ErrCommitAborted: (%q, %q)", outcome, cause)
+	}
+
+	var nilObs postgres.Observer
+	if conn, err := nilObs.Acquire(t.Context(), time.Second, 0); conn != nil || !errors.Is(err, postgres.ErrTarget) {
+		t.Fatalf("nil pool Observer.Acquire = (%v, %v), want ErrTarget", conn, err)
+	}
+
+	ctx, cfg, _ := testConfig(t)
+	pool, err := postgres.NewPool(ctx, "ledger2", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	var logs bytes.Buffer
+	defer logx.SetWriter(logx.Reset())
+	logx.SetWriter(logx.NewWriter(&logs))
+
+	sentinel := errors.New("mapped_unavailable")
+	commitMapped := errors.New("mapped_commit")
+	obs := postgres.Observer{
+		Pool:    pool,
+		Message: "ledger postgres",
+		MapError: func(ctx context.Context, err error) postgres.Result {
+			kind, outcome, cause := postgres.TechnicalOutcome(ctx, err)
+			if kind == postgres.Unavailable {
+				return postgres.Result{Outcome: outcome, Cause: cause, Err: sentinel}
+			}
+			return postgres.Result{Outcome: outcome, Cause: cause, Err: err}
+		},
+		MapCommit: func(err error) postgres.Result {
+			return postgres.Result{Outcome: "aborted", Cause: "23514", Err: commitMapped}
+		},
+	}
+
+	if conn, err := obs.Acquire(ctx, 0, 10*time.Millisecond); conn != nil || !errors.Is(err, sentinel) {
+		t.Fatalf("Observer.Acquire(0) = (%v, %v), want mapped unavailable", conn, err)
+	}
+	if err := obs.Report(ctx, "begin", time.Now(), nil); err != nil {
+		t.Fatalf("Report(begin, nil) = %v", err)
+	}
+	if err := obs.Report(ctx, "write", time.Now(), nil); err != nil {
+		t.Fatalf("Report(write, nil) = %v", err)
+	}
+	if err := obs.Report(ctx, "write", time.Now(), pgconn.ErrConnClosed); !errors.Is(err, sentinel) {
+		t.Fatalf("Report(write, err) = %v, want mapped unavailable", err)
+	}
+	if err := obs.Report(ctx, "commit", time.Now(), nil); err != nil {
+		t.Fatalf("Report(commit, nil) = %v", err)
+	}
+	if err := obs.Report(ctx, "commit", time.Now(), postgres.ErrCommitAborted); !errors.Is(err, commitMapped) {
+		t.Fatalf("Report(commit, err) = %v, want mapped commit error", err)
+	}
+	defaultCommitObs := postgres.Observer{Pool: pool, Message: "ledger postgres", MapError: obs.MapError}
+	unknownCommit := errors.Join(postgres.ErrCommitUnknown, io.ErrUnexpectedEOF)
+	if err := defaultCommitObs.Report(ctx, "commit", time.Now(), unknownCommit); !errors.Is(err, postgres.ErrCommitUnknown) {
+		t.Fatalf("Report(commit, unknown, MapCommit=nil) = %v, want ErrCommitUnknown", err)
+	}
+	abortedCommit := errors.Join(postgres.ErrCommitAborted, &pgconn.PgError{Code: "40001"})
+	if err := defaultCommitObs.Report(ctx, "commit", time.Now(), abortedCommit); !errors.Is(err, postgres.ErrCommitAborted) {
+		t.Fatalf("Report(commit, aborted, MapCommit=nil) = %v, want ErrCommitAborted", err)
+	}
+	if err := obs.Report(ctx, "rollback", time.Now(), context.DeadlineExceeded); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Report(rollback, err) = %v, want DeadlineExceeded", err)
+	}
+	if err := obs.Report(ctx, "rollback", time.Now(), pgconn.ErrConnClosed); !errors.Is(err, pgconn.ErrConnClosed) {
+		t.Fatalf("Report(rollback, closed) = %v, want ErrConnClosed", err)
+	}
+	pool.Close()
+	if conn, err := obs.Acquire(ctx, time.Second, 10*time.Millisecond); conn != nil || !errors.Is(err, sentinel) {
+		t.Fatalf("Observer.Acquire(closed pool) = (%v, %v), want mapped unavailable", conn, err)
+	}
+
+	var phases []string
+	for line := range bytes.SplitSeq(bytes.TrimSpace(logs.Bytes()), []byte{'\n'}) {
+		var ev struct {
+			Phase   string `json:"phase"`
+			Outcome string `json:"outcome"`
+			Cause   string `json:"cause"`
+		}
+		if err := json.Unmarshal(line, &ev); err != nil {
+			t.Fatalf("invalid log line %q: %v", line, err)
+		}
+		phases = append(phases, ev.Phase+"="+ev.Outcome+"/"+ev.Cause)
+	}
+	want := []string{
+		"acquire=unavailable/deadline",
+		"write=ok/none",
+		"write=unavailable/connection",
+		"commit=ok/none",
+		"commit=aborted/23514",
+		"commit=outcome_unknown/connection",
+		"commit=aborted/40001",
+		"rollback=timeout/deadline",
+		"rollback=unavailable/connection",
+		"acquire=unavailable/failed",
+	}
+	if len(phases) != len(want) {
+		t.Fatalf("observed phases = %v, want %v", phases, want)
+	}
+	for i := range want {
+		if phases[i] != want[i] {
+			t.Fatalf("phase[%d] = %q, want %q (all=%v)", i, phases[i], want[i], phases)
 		}
 	}
 }

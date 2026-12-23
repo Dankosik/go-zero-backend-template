@@ -21,6 +21,7 @@ import (
 	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/booking"
+	bookingsvc "example.com/backend/examples/booking/internal/svc"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
@@ -358,6 +359,65 @@ func TestBookingContention(t *testing.T) {
 			o.oneReservation(t, o.reserve(t))
 		})
 	}
+	t.Run("BusyPool", func(t *testing.T) {
+		o := newOffice(t)
+		ctx := t.Context()
+		var custID uuid.UUID
+		check(t, o.owner.QueryRow(ctx, `SELECT account_id FROM customers WHERE subject = 'employee'`).Scan(&custID))
+		cfg := o.owner.Config()
+		cfg.ConnConfig.RuntimeParams["role"] = o.role
+		cfg.MaxConns = 1
+		oneSlot, err := pgxpool.NewWithConfig(ctx, cfg)
+		check(t, err)
+		t.Cleanup(oneSlot.Close)
+
+		member := bookingsvc.Staff{ID: custID, Office: "west"}
+		held, err := oneSlot.Acquire(ctx)
+		check(t, err)
+		callCtx, stop := context.WithTimeout(ctx, 1100*time.Millisecond)
+		start := time.Now()
+		_, busyErr := bookingsvc.Reserve(callCtx, oneSlot, member, uuid.NewString(), "R1", nil)
+		elapsed := time.Since(start)
+		stop()
+		if !errors.Is(busyErr, postgres.ErrAcquireTimeout) || errors.Is(busyErr, context.DeadlineExceeded) || elapsed >= 500*time.Millisecond {
+			held.Release()
+			t.Fatalf("busy pool Reserve returned %v in %v, want ErrAcquireTimeout under 500ms", busyErr, elapsed)
+		}
+		shortCtx, stopShort := context.WithTimeout(ctx, 625*time.Millisecond)
+		_, parentErr := bookingsvc.Reserve(shortCtx, oneSlot, member, uuid.NewString(), "R1", nil)
+		stopShort()
+		if !errors.Is(parentErr, context.DeadlineExceeded) || errors.Is(parentErr, postgres.ErrAcquireTimeout) {
+			held.Release()
+			t.Fatalf("work deadline Reserve returned %v, want context.DeadlineExceeded", parentErr)
+		}
+		cancelCtx, stopCancel := context.WithCancel(ctx)
+		time.AfterFunc(15*time.Millisecond, stopCancel)
+		_, cancelErr := bookingsvc.Reserve(cancelCtx, oneSlot, member, uuid.NewString(), "R1", nil)
+		stopCancel()
+		if !errors.Is(cancelErr, context.Canceled) {
+			held.Release()
+			t.Fatalf("canceled Reserve returned %v, want context.Canceled", cancelErr)
+		}
+		readStart := time.Now()
+		_, readErr := bookingsvc.OfficeStaff(ctx, oneSlot, custID)
+		readElapsed := time.Since(readStart)
+		held.Release()
+		if !errors.Is(readErr, postgres.ErrAcquireTimeout) || readElapsed >= 500*time.Millisecond {
+			t.Fatalf("busy pool OfficeStaff returned %v in %v, want ErrAcquireTimeout under 500ms", readErr, readElapsed)
+		}
+		if oneSlot.Stat().AcquiredConns() != 0 {
+			t.Fatalf("busy pool Reserve leaked %d connections", oneSlot.Stat().AcquiredConns())
+		}
+		id, err := bookingsvc.Reserve(ctx, oneSlot, member, requestKey, "R1", nil)
+		if err != nil || id == "" {
+			t.Fatalf("follow-up Reserve failed: (%q, %v)", id, err)
+		}
+		gotRoom, err := bookingsvc.GetReservation(ctx, oneSlot, member, uuid.MustParse(id))
+		if err != nil || gotRoom != "R1" || oneSlot.Stat().AcquiredConns() != 0 {
+			t.Fatalf("follow-up GetReservation = (%q, %v) acquired=%d", gotRoom, err, oneSlot.Stat().AcquiredConns())
+		}
+		o.oneReservation(t, reservations+"/"+id)
+	})
 }
 
 func (o office) noReservations(t *testing.T) {

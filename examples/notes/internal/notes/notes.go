@@ -22,6 +22,15 @@ type Notes struct {
 	SpaceID int64
 }
 
+func (n Notes) db() postgres.Observer {
+	return postgres.Observer{
+		Pool:      n.DB,
+		Message:   "notes postgres",
+		MapError:  mapNoteError,
+		MapCommit: mapNoteCommit,
+	}
+}
+
 func (n Notes) Check(ctx context.Context) error {
 	start := time.Now()
 	var ready bool
@@ -40,21 +49,8 @@ func (n Notes) Check(ctx context.Context) error {
 	if err == nil {
 		err = ctx.Err()
 	}
-	n.observe(ctx, "ready", start, err)
+	_ = n.db().Observe(ctx, "ready", start, err)
 	return err
-}
-
-func (n Notes) acquire(ctx context.Context) (*pgxpool.Conn, error) {
-	start := time.Now()
-	conn, err := postgres.Acquire(ctx, n.DB, 50*time.Millisecond)
-	n.observe(ctx, "acquire", start, err)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, ErrUnavailable
-	}
-	return conn, nil
 }
 
 func (n Notes) Get(parent context.Context, id int64) (Note, error) {
@@ -69,14 +65,16 @@ func (n Notes) Get(parent context.Context, id int64) (Note, error) {
 	}
 	ctx, cancel := local.OperationContext(parent, 450*time.Millisecond)
 	defer cancel()
-	conn, err := n.acquire(ctx)
+	db := n.db()
+	conn, err := db.Acquire(ctx, 50*time.Millisecond, 0)
 	if err != nil {
 		return Note{}, err
 	}
 	defer conn.Release()
 	start := time.Now()
 	if err := ctx.Err(); err != nil {
-		n.observe(ctx, "before_get", start, err)
+		conn.Release()
+		_ = db.Observe(ctx, "before_get", start, err)
 		return Note{}, err
 	}
 
@@ -86,7 +84,8 @@ func (n Notes) Get(parent context.Context, id int64) (Note, error) {
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
-	n.observe(ctx, "get", start, err)
+	conn.Release()
+	err = db.Observe(ctx, "get", start, err)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Note{}, ErrNotFound
 	}
@@ -96,9 +95,16 @@ func (n Notes) Get(parent context.Context, id int64) (Note, error) {
 	return note, nil
 }
 
-func (n Notes) observe(ctx context.Context, phase string, start time.Time, err error) {
-	kind, cause := postgres.Classify(context.WithoutCancel(ctx), err)
-	postgres.Observe(ctx, n.DB, "notes postgres", phase, time.Since(start), outcome(err, kind), cause)
+func mapNoteError(ctx context.Context, err error) postgres.Result {
+	mapped := commandFailure(ctx, err)
+	kind, cause := postgres.Classify(context.WithoutCancel(ctx), mapped)
+	return postgres.Result{Outcome: outcome(mapped, kind), Cause: cause, Err: mapped}
+}
+
+func mapNoteCommit(err error) postgres.Result {
+	mapped := commitFailure(err)
+	kind, cause := postgres.Classify(context.Background(), mapped)
+	return postgres.Result{Outcome: outcome(mapped, kind), Cause: cause, Err: mapped}
 }
 
 func outcome(err error, kind postgres.Kind) string {

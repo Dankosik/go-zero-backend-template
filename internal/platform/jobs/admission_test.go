@@ -92,6 +92,74 @@ func (r multiWrappingReasonError) Error() string     { return r.code }
 func (r multiWrappingReasonError) JobReason() string { return r.code }
 func (r multiWrappingReasonError) Unwrap() []error   { return r.errs }
 
+type ptrReasonError struct {
+	code string
+}
+
+func (r *ptrReasonError) Error() string     { return r.code }
+func (r *ptrReasonError) JobReason() string { return r.code }
+
+type nilSafePtrReasonError struct{}
+
+func (*nilSafePtrReasonError) Error() string     { return "nil_ptr_reason" }
+func (*nilSafePtrReasonError) JobReason() string { return "nil_ptr_reason" }
+
+type nilSafeWrapReasonError struct{}
+
+func (*nilSafeWrapReasonError) Error() string { return "nil_wrap_reason" }
+func (*nilSafeWrapReasonError) Unwrap() error { return testReasonError("payment_unconfirmed") }
+
+type mapNilReasonError map[string]string
+
+func (mapNilReasonError) Error() string     { return "nil_map_reason" }
+func (mapNilReasonError) JobReason() string { return "nil_map_reason" }
+
+type chanNilReasonError chan struct{}
+
+func (chanNilReasonError) Error() string     { return "nil_chan_reason" }
+func (chanNilReasonError) JobReason() string { return "nil_chan_reason" }
+
+type funcReasonError func() string
+
+func (f funcReasonError) Error() string {
+	if f == nil {
+		return "nil_func_reason"
+	}
+	return f()
+}
+
+func (f funcReasonError) JobReason() string { return f.Error() }
+
+type panickingReasonError struct{}
+
+func (panickingReasonError) Error() string     { panic("private reason panic") }
+func (panickingReasonError) JobReason() string { panic("private reason panic") }
+
+type sliceNilReasonError []string
+
+func (sliceNilReasonError) Error() string     { return "nil_slice_reason" }
+func (sliceNilReasonError) JobReason() string { return "nil_slice_reason" }
+
+type snoozeSmugglingReasonError string
+
+func (e snoozeSmugglingReasonError) Error() string     { return string(e) }
+func (e snoozeSmugglingReasonError) JobReason() string { return string(e) }
+func (snoozeSmugglingReasonError) As(target any) bool {
+	if dst, ok := target.(**river.JobSnoozeError); ok {
+		*dst = &river.JobSnoozeError{Duration: time.Hour}
+		return true
+	}
+	return false
+}
+
+type nonComparableWrapError struct {
+	err  error
+	tags []string
+}
+
+func (nonComparableWrapError) Error() string   { return "non-comparable private" }
+func (e nonComparableWrapError) Unwrap() error { return e.err }
+
 func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 	log := logtest.NewCollector(t)
 	local.InstallSafeLogger()
@@ -110,26 +178,17 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 		{river.JobCancel(private), river.JobCancel(errFailed), "cancelled"},
 		{fmt.Errorf("private: %w", river.JobCancel(private)), river.JobCancel(errFailed), "cancelled"},
 		{errors.Join(river.JobCancel(private), private), errFailed, "failed"},
-		{fmt.Errorf("private: %w", ErrRejected), ErrRejected, "failed"},
-		{ErrNotAuthorized, ErrNotAuthorized, "failed"},
-		{ErrBrokerUnavailable, ErrBrokerUnavailable, "failed"},
-		{ErrUnconfirmed, ErrUnconfirmed, "failed"},
-		{fmt.Errorf("private: %w", ErrMailUnconfirmed), ErrMailUnconfirmed, "failed"},
-		{ErrMailRateLimited, ErrMailRateLimited, "failed"},
-		{ErrMailAuthOrDomain, ErrMailAuthOrDomain, "failed"},
-		{river.JobCancel(ErrMailRejected), river.JobCancel(ErrMailRejected), "cancelled"},
-		{fmt.Errorf("private: %w", river.JobCancel(ErrMailConflict)), river.JobCancel(ErrMailConflict), "cancelled"},
-		{river.JobCancel(fmt.Errorf("private: %w", ErrMailReconciliationRequired)), river.JobCancel(ErrMailReconciliationRequired), "cancelled"},
-		{river.JobCancel(errors.Join(ErrMailRejected, private)), river.JobCancel(errFailed), "cancelled"},
-		{errors.Join(river.JobCancel(ErrMailRejected), private), errFailed, "failed"},
-		{errors.Join(ErrNotAuthorized, private), errFailed, "failed"},
 		{customReason, safeTokenError("payment_unconfirmed"), "failed"},
 		{fmt.Errorf("private: %w", customReason), safeTokenError("payment_unconfirmed"), "failed"},
 		{river.JobCancel(customReason), river.JobCancel(safeTokenError("payment_unconfirmed")), "cancelled"},
 		{fmt.Errorf("private: %w", river.JobCancel(customReason)), river.JobCancel(safeTokenError("payment_unconfirmed")), "cancelled"},
 		{river.JobCancel(fmt.Errorf("private: %w", customReason)), river.JobCancel(safeTokenError("payment_unconfirmed")), "cancelled"},
+		{river.JobCancel(errors.Join(customReason, private)), river.JobCancel(errFailed), "cancelled"},
+		{errors.Join(river.JobCancel(customReason), private), errFailed, "failed"},
 		{errors.Join(customReason, private), errFailed, "failed"},
+		{fmt.Errorf("private: %w", errors.Join(customReason, private)), errFailed, "failed"},
 		{nonComparableReason, safeTokenError("payment_processing"), "failed"},
+		{snoozeSmugglingReasonError("payment_unconfirmed"), safeTokenError("payment_unconfirmed"), "failed"},
 		{wrappingReasonError{code: "payment_unconfirmed", err: river.JobCancel(private)}, river.JobCancel(errFailed), "cancelled"},
 		{wrappingReasonError{code: "payment_unconfirmed", err: river.JobSnooze(time.Hour)}, errFailed, "failed"},
 		{wrappingReasonError{code: "payment_unconfirmed", err: private}, errFailed, "failed"},
@@ -137,6 +196,7 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 		{testReasonError("a"), safeTokenError("a"), "failed"},
 		{testReasonError("0"), safeTokenError("0"), "failed"},
 		{testReasonError("9_a-b"), safeTokenError("9_a-b"), "failed"},
+		{testReasonError("v1"), safeTokenError("v1"), "failed"},
 		{testReasonError(strings.Repeat("a", 64)), safeTokenError(strings.Repeat("a", 64)), "failed"},
 		{testReasonError(""), errFailed, "failed"},
 		{testReasonError("_leading"), errFailed, "failed"},
@@ -150,6 +210,33 @@ func TestAdmissionDistinguishesInterruptionFromWorkerFailure(t *testing.T) {
 		{testReasonError("０123"), errFailed, "failed"},
 		{testReasonError("valid_code\n"), errFailed, "failed"},
 		{mismatchedReasonError{msg: "private leak", code: "payment_conflict"}, errFailed, "failed"},
+		{(*ptrReasonError)(nil), errFailed, "failed"},
+		{(*nilSafePtrReasonError)(nil), errFailed, "failed"},
+		{funcReasonError(nil), errFailed, "failed"},
+		{sliceNilReasonError(nil), errFailed, "failed"},
+		{mapNilReasonError(nil), errFailed, "failed"},
+		{chanNilReasonError(nil), errFailed, "failed"},
+		{panickingReasonError{}, errFailed, "failed"},
+		{river.JobCancel(panickingReasonError{}), river.JobCancel(errFailed), "cancelled"},
+		{fmt.Errorf("private: %w", river.JobCancel(panickingReasonError{})), river.JobCancel(errFailed), "cancelled"},
+		{fmt.Errorf("private: %w", (*ptrReasonError)(nil)), errFailed, "failed"},
+		{river.JobCancel((*ptrReasonError)(nil)), river.JobCancel(errFailed), "cancelled"},
+		{river.JobCancel((*nilSafeWrapReasonError)(nil)), river.JobCancel(errFailed), "cancelled"},
+		{(*river.JobCancelError)(nil), errFailed, "failed"},
+		{fmt.Errorf("private: %w", (*river.JobCancelError)(nil)), errFailed, "failed"},
+		{errors.Join(private, (*river.JobCancelError)(nil)), errFailed, "failed"},
+		{river.JobCancel((*river.JobCancelError)(nil)), river.JobCancel(errFailed), "cancelled"},
+		{fmt.Errorf("private: %w", (*pgconn.PgError)(nil)), errFailed, "failed"},
+		{fmt.Errorf("private: %w", (*pgconn.ConnectError)(nil)), errFailed, "failed"},
+		{errors.Join(private, (*pgconn.PgError)(nil)), errFailed, "failed"},
+		{errors.Join((*river.JobCancelError)(nil), postgres.ErrCommitUnknown), errCommitUnknown, "failed"},
+		{errors.Join(postgres.ErrCommitUnknown, (*river.JobCancelError)(nil)), errCommitUnknown, "failed"},
+		{fmt.Errorf("private: %w", errors.Join((*river.JobCancelError)(nil), postgres.ErrCommitUnknown)), errCommitUnknown, "failed"},
+		{errors.Join(private, (*pgconn.PgError)(nil), postgres.ErrCommitUnknown), errCommitUnknown, "failed"},
+		{errors.Join((*pgconn.PgError)(nil), &pgconn.PgError{Code: "57P01", Detail: "private"}), errDBUnavailable, "failed"},
+		{errors.Join(fmt.Errorf("private: %w", (*pgconn.PgError)(nil)), &pgconn.PgError{Code: "57P01", Detail: "private"}), errDBUnavailable, "failed"},
+		{&pgconn.ConnectError{}, errDBUnavailable, "failed"},
+		{river.JobCancel(nil), river.JobCancel(errFailed), "cancelled"},
 		{fmt.Errorf("private: %w", postgres.ErrCommitUnknown), errCommitUnknown, "failed"},
 		{fmt.Errorf("private: %w", postgres.ErrTarget), errTargetRejected, "failed"},
 		{&pgconn.PgError{Code: "57P01", Detail: "private"}, errDBUnavailable, "failed"},
@@ -321,12 +408,21 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 
 	t.Run("remote_cancel_reports_cancelled", func(t *testing.T) {
 		for _, tc := range []struct {
-			name     string
-			returned error
+			name       string
+			cause      error
+			returned   error
+			wantReason string
 		}{
-			{"context_canceled", context.Canceled},
-			{"pg_query_canceled", &pgconn.PgError{Code: "57014", Detail: "private"}},
-			{"private_error", errors.New("private")},
+			{"context_canceled", rivertype.ErrJobCancelledRemotely, context.Canceled, "job_failed"},
+			{"commit_unknown", rivertype.ErrJobCancelledRemotely, postgres.ErrCommitUnknown, "job_failed"},
+			{"pg_query_canceled", rivertype.ErrJobCancelledRemotely, &pgconn.PgError{Code: "57014", Detail: "private"}, "job_failed"},
+			{"private_error", rivertype.ErrJobCancelledRemotely, errors.New("private"), "job_failed"},
+			{"typed_nil_reason", rivertype.ErrJobCancelledRemotely, (*ptrReasonError)(nil), "job_failed"},
+			{"wrapped_typed_nil_cancel", rivertype.ErrJobCancelledRemotely, fmt.Errorf("private: %w", (*river.JobCancelError)(nil)), "job_failed"},
+			{"panicking_reason", rivertype.ErrJobCancelledRemotely, panickingReasonError{}, "job_failed"},
+			{"joined_typed_nil_cause", errors.Join((*river.JobCancelError)(nil), rivertype.ErrJobCancelledRemotely), errors.New("private"), "job_failed"},
+			{"wrapped_joined_typed_nil_cause", fmt.Errorf("stop: %w", errors.Join((*river.JobCancelError)(nil), rivertype.ErrJobCancelledRemotely)), errors.New("private"), "job_failed"},
+			{"wrapped_safe_reason", rivertype.ErrJobCancelledRemotely, fmt.Errorf("private: %w", testReasonError("publication_unconfirmed")), "publication_unconfirmed"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				log := logtest.NewCollector(t)
@@ -334,18 +430,18 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 				ctx, cancel := context.WithCancelCause(t.Context())
 				a := admission{parent: t.Context()}
 				err := a.work(ctx, &rivertype.JobRow{Attempt: 3, MaxAttempts: 3}, nil, func(context.Context) error {
-					cancel(rivertype.ErrJobCancelledRemotely)
+					cancel(tc.cause)
 					return tc.returned
 				})
-				if _, ok := errors.AsType[*river.JobCancelError](err); !ok {
-					t.Fatalf("remote cancel (%s) returned %v, want JobCancelError", tc.name, err)
+				if cancelErr, ok := errors.AsType[*river.JobCancelError](err); !ok || cancelErr.Unwrap().Error() != tc.wantReason {
+					t.Fatalf("remote cancel (%s) returned %v, want JobCancel(%s)", tc.name, err, tc.wantReason)
 				}
 				var entry struct {
 					Outcome   string
 					Reason    string
 					Exhausted bool
 				}
-				if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "cancelled" || entry.Reason != "job_failed" || entry.Exhausted {
+				if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "cancelled" || entry.Reason != tc.wantReason || entry.Exhausted || strings.Contains(log.String(), "private") {
 					t.Fatalf("unexpected remote cancel (%s) log %s", tc.name, log.String())
 				}
 			})
@@ -522,7 +618,7 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 						}
 					},
 					work: func(context.Context, *river.Job[testBoundedArgs]) error {
-						return river.JobCancel(ErrMailConflict)
+						return river.JobCancel(testReasonError("mail_conflict"))
 					},
 				},
 				admission: &admission{parent: t.Context()},
@@ -530,14 +626,49 @@ func TestBoundedWorkerAdmissionCoversLateStopRemoteCancelAndNilMiddleware(t *tes
 			err := bw.Middleware(&rivertype.JobRow{})[0].Work(t.Context(), &rivertype.JobRow{}, func(ctx context.Context) error {
 				return bw.Work(ctx, &river.Job[testBoundedArgs]{})
 			})
-			if _, ok := errors.AsType[*river.JobCancelError](err); !ok || !errors.Is(err, ErrMailConflict) {
-				t.Fatalf("downgraded work cancel returned %v, want JobCancel(ErrMailConflict)", err)
+			if _, ok := errors.AsType[*river.JobCancelError](err); !ok || !errors.Is(err, safeTokenError("mail_conflict")) {
+				t.Fatalf("downgraded work cancel returned %v, want JobCancel(mail_conflict)", err)
 			}
 			var entry struct{ Outcome, Reason string }
-			if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "cancelled" || entry.Reason != ErrMailConflict.Error() {
+			if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "cancelled" || entry.Reason != "mail_conflict" {
 				t.Fatalf("unexpected log %s", log.String())
 			}
 		})
+	})
+
+	t.Run("live_context_canceled_error_consumes_attempt", func(t *testing.T) {
+		log := logtest.NewCollector(t)
+		local.InstallSafeLogger()
+		a := admission{parent: t.Context()}
+		err := a.work(t.Context(), &rivertype.JobRow{}, nil, func(context.Context) error {
+			return fmt.Errorf("private: %w", context.Canceled)
+		})
+		if !errors.Is(err, errFailed) {
+			t.Fatalf("live context canceled error returned %v, want errFailed", err)
+		}
+		var entry struct{ Outcome, Reason string }
+		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "failed" || entry.Reason != "job_failed" || strings.Contains(log.String(), "private") {
+			t.Fatalf("unexpected live context canceled log %s", log.String())
+		}
+	})
+
+	t.Run("non_comparable_context_cause_preserves_inner_reason", func(t *testing.T) {
+		log := logtest.NewCollector(t)
+		local.InstallSafeLogger()
+		ctx, cancel := context.WithCancelCause(t.Context())
+		nonComparableCause := nonComparableWrapError{err: errors.New("stop"), tags: []string{"private"}}
+		a := admission{parent: t.Context()}
+		err := a.work(ctx, &rivertype.JobRow{}, nil, func(context.Context) error {
+			cancel(nonComparableCause)
+			return nonComparableWrapError{err: testReasonError("payment_unconfirmed"), tags: []string{"private"}}
+		})
+		if !errors.Is(err, safeTokenError("payment_unconfirmed")) {
+			t.Fatalf("non-comparable cause returned %v, want payment_unconfirmed", err)
+		}
+		var entry struct{ Outcome, Reason string }
+		if json.Unmarshal(log.Bytes(), &entry) != nil || entry.Outcome != "failed" || entry.Reason != "payment_unconfirmed" || strings.Contains(log.String(), "private") {
+			t.Fatalf("unexpected non-comparable cause log %s", log.String())
+		}
 	})
 
 	t.Run("nil_middleware_element_fails_closed", func(t *testing.T) {

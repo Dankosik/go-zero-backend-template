@@ -185,10 +185,7 @@ type apiError struct {
 
 func (c *Client) Prepare(req mailworker.ProviderRequest) (mailworker.Outbound, error) {
 	if c == nil || c.http == nil || req.IdempotencyKey == "" || len(req.IdempotencyKey) > 256 {
-		return mailworker.Outbound{}, &mailworker.SendError{
-			Kind: mailworker.OutcomeRejectedPermanent,
-			Code: jobs.ErrMailRejected,
-		}
+		return mailworker.Outbound{}, &mailworker.SendError{Kind: mailworker.OutcomeRejectedPermanent}
 	}
 	replyTo := req.ReplyTo
 	if replyTo == "" {
@@ -209,10 +206,7 @@ func (c *Client) Prepare(req mailworker.ProviderRequest) (mailworker.Outbound, e
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return mailworker.Outbound{}, &mailworker.SendError{
-			Kind: mailworker.OutcomeRejectedPermanent,
-			Code: jobs.ErrMailRejected,
-		}
+		return mailworker.Outbound{}, &mailworker.SendError{Kind: mailworker.OutcomeRejectedPermanent}
 	}
 	h := sha256.New()
 	_, _ = h.Write([]byte(req.IdempotencyKey))
@@ -238,10 +232,7 @@ func (c *Client) sendBody(ctx context.Context, idemKey string, body []byte) (mai
 	})
 	httpReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, c.baseURL+"/emails", bytes.NewReader(body))
 	if err != nil {
-		return mailworker.SendResult{}, &mailworker.SendError{
-			Kind: mailworker.OutcomeRejectedPermanent,
-			Code: jobs.ErrMailRejected,
-		}
+		return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeRejectedPermanent}
 	}
 	httpReq.GetBody = nil
 	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
@@ -253,33 +244,21 @@ func (c *Client) sendBody(ctx context.Context, idemKey string, body []byte) (mai
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
 		if !wrote.Load() || isDialError(err) {
-			return mailworker.SendResult{}, &mailworker.SendError{
-				Kind: mailworker.OutcomeUnavailable,
-				Code: jobs.ErrMailUnavailable,
-			}
+			return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeUnavailable}
 		}
-		return mailworker.SendResult{}, &mailworker.SendError{
-			Kind: mailworker.OutcomeUnconfirmed,
-			Code: jobs.ErrMailUnconfirmed,
-		}
+		return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeUnconfirmed}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if readErr != nil || len(raw) > maxResponseBytes {
-		return mailworker.SendResult{}, &mailworker.SendError{
-			Kind: mailworker.OutcomeUnconfirmed,
-			Code: jobs.ErrMailUnconfirmed,
-		}
+		return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeUnconfirmed}
 	}
 
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated {
 		var ok sendResponse
 		if err := json.Unmarshal(raw, &ok); err != nil || strings.TrimSpace(ok.ID) == "" {
-			return mailworker.SendResult{}, &mailworker.SendError{
-				Kind: mailworker.OutcomeInvalidReply,
-				Code: jobs.ErrMailInvalidReply,
-			}
+			return mailworker.SendResult{}, &mailworker.SendError{Kind: mailworker.OutcomeInvalidReply}
 		}
 		return mailworker.SendResult{
 			ProviderName:      providerName,
@@ -296,18 +275,18 @@ func classifyHTTPFailure(status int, raw []byte) error {
 	_ = json.Unmarshal(raw, &parsed)
 	switch status {
 	case http.StatusBadRequest, http.StatusUnprocessableEntity:
-		return &mailworker.SendError{Kind: mailworker.OutcomeRejectedPermanent, Code: jobs.ErrMailRejected}
+		return &mailworker.SendError{Kind: mailworker.OutcomeRejectedPermanent}
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return &mailworker.SendError{Kind: mailworker.OutcomeRetryableConfig, Code: jobs.ErrMailAuthOrDomain}
+		return &mailworker.SendError{Kind: mailworker.OutcomeRetryableConfig}
 	case http.StatusConflict:
 		if parsed.Name == "concurrent_idempotent_requests" {
-			return &mailworker.SendError{Kind: mailworker.OutcomeConcurrent, Code: jobs.ErrMailConcurrent}
+			return &mailworker.SendError{Kind: mailworker.OutcomeConcurrent}
 		}
-		return &mailworker.SendError{Kind: mailworker.OutcomeConflict, Code: jobs.ErrMailConflict}
+		return &mailworker.SendError{Kind: mailworker.OutcomeConflict}
 	case http.StatusTooManyRequests:
-		return &mailworker.SendError{Kind: mailworker.OutcomeRateLimited, Code: jobs.ErrMailRateLimited}
+		return &mailworker.SendError{Kind: mailworker.OutcomeRateLimited}
 	default:
-		return &mailworker.SendError{Kind: mailworker.OutcomeUnconfirmed, Code: jobs.ErrMailUnconfirmed}
+		return &mailworker.SendError{Kind: mailworker.OutcomeUnconfirmed}
 	}
 }
 
@@ -333,57 +312,57 @@ func (s EmailStatus) AcceptedTime() time.Time {
 func (c *Client) Retrieve(ctx context.Context, emailID string) (EmailStatus, error) {
 	if c == nil || c.http == nil || emailID == "" || emailID == "." || emailID == ".." ||
 		strings.ContainsAny(emailID, "/?#\r\n\x00") {
-		return EmailStatus{}, jobs.ErrMailRejected
+		return EmailStatus{}, mailworker.ErrRejected
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/emails/"+url.PathEscape(emailID), http.NoBody)
 	if err != nil {
-		return EmailStatus{}, jobs.ErrMailRejected
+		return EmailStatus{}, mailworker.ErrRejected
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 	httpReq.Header.Set("Accept", "application/json")
 	httpReq.Header.Set("User-Agent", userAgent)
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
-		return EmailStatus{}, jobs.ErrMailUnavailable
+		return EmailStatus{}, mailworker.ErrUnavailable
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return EmailStatus{}, jobs.ErrMailUnavailable
+		return EmailStatus{}, mailworker.ErrUnavailable
 	}
 	if len(raw) > maxResponseBytes {
-		return EmailStatus{}, jobs.ErrMailInvalidReply
+		return EmailStatus{}, mailworker.ErrInvalidReply
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		return EmailStatus{}, jobs.ErrMailRejected
+		return EmailStatus{}, mailworker.ErrRejected
 	}
 	if resp.StatusCode != http.StatusOK {
 		return EmailStatus{}, classifyHTTPFailure(resp.StatusCode, raw)
 	}
 	var status EmailStatus
 	if err := json.Unmarshal(raw, &status); err != nil || status.ID == "" {
-		return EmailStatus{}, jobs.ErrMailInvalidReply
+		return EmailStatus{}, mailworker.ErrInvalidReply
 	}
 	return status, nil
 }
 
 func (c *Client) VerifyDelivery(ctx context.Context, deliveryID, emailID string) (EmailStatus, error) {
 	if c == nil || deliveryID == "" {
-		return EmailStatus{}, jobs.ErrMailRejected
+		return EmailStatus{}, mailworker.ErrRejected
 	}
 	status, err := c.Retrieve(ctx, emailID)
 	if err != nil {
 		return EmailStatus{}, err
 	}
 	if status.ID != emailID {
-		return EmailStatus{}, jobs.ErrMailInvalidReply
+		return EmailStatus{}, mailworker.ErrInvalidReply
 	}
 	for _, tag := range status.Tags {
 		if tag.Name == "delivery_id" && tag.Value == deliveryID {
 			return status, nil
 		}
 	}
-	return EmailStatus{}, jobs.ErrMailConflict
+	return EmailStatus{}, mailworker.ErrConflict
 }
 
 func isDialError(err error) bool {

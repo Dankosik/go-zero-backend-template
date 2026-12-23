@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/zeromicro/go-zero/rest"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	health "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
@@ -157,6 +158,20 @@ func TestBookingProtectedAPI(t *testing.T) {
 	enqueue, err := producer.New()
 	check(t, err)
 	delivery := &booking.Delivery{AccessSQL: producer.AccessSQL, Enqueue: enqueue}
+
+	for _, timeout := range []int64{500, 600} {
+		short := srvCfg
+		short.TimeoutMillis = timeout
+		if _, err := booking.NewProtectedAPI(ctx, short, tlsCfg, profile, "booking.read", trust, appPool); err == nil || !strings.Contains(err.Error(), "TimeoutMillis") {
+			t.Errorf("HTTPS with TimeoutMillis=%d returned %v, want timeout configuration error", timeout, err)
+		}
+		cfg := local.Config{
+			Profile: "local", ListenOn: "127.0.0.1:8081", MaxConcurrent: 8, TimeoutMillis: timeout, MaxBytes: 4096,
+		}
+		if _, err := booking.NewAPI(cfg, profile, "booking.read", trust, appPool); err == nil || !strings.Contains(err.Error(), "TimeoutMillis") {
+			t.Errorf("local HTTP with TimeoutMillis=%d returned %v, want timeout configuration error", timeout, err)
+		}
+	}
 
 	_, err = admin.Exec(ctx, "REVOKE INSERT (send_by) ON app.mail_deliveries FROM booking_app")
 	check(t, err)
@@ -593,9 +608,9 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 	dir := t.TempDir()
 	check(t, mtls.Write(dir, "portal.test"))
 	rpcAddr := bookingFreeAddr(t)
-	rpcServer, err := bookingrpc.NewServerWithDelivery(ctx, bookingrpc.ServerConfig{
+	rpcCfg := bookingrpc.ServerConfig{
 		Server: local.Server{
-			ListenOn: rpcAddr, TimeoutMillis: 2500,
+			ListenOn: rpcAddr, TimeoutMillis: 2000,
 			MaxBytes: 4096, MaxConcurrent: 8, ShutdownWaitMillis: 5000,
 		},
 		TLS: peer.TLS{
@@ -614,7 +629,15 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 				},
 			},
 		},
-	}, trust, appPool, delivery)
+	}
+	for _, timeout := range []int64{500, 600} {
+		short := rpcCfg
+		short.Server.TimeoutMillis = timeout
+		if _, err := bookingrpc.NewServer(ctx, short, trust, appPool); err == nil || !strings.Contains(err.Error(), "TimeoutMillis") {
+			t.Errorf("RPC with TimeoutMillis=%d returned %v, want timeout configuration error", timeout, err)
+		}
+	}
+	rpcServer, err := bookingrpc.NewServerWithDelivery(ctx, rpcCfg, trust, appPool, delivery)
 	check(t, err)
 	rpcDone := make(chan error, 1)
 	go func() { rpcDone <- rpcServer.Serve(ctx) }()
@@ -664,6 +687,17 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 		var out struct{ ID string }
 		check(t, json.Unmarshal(w.Body.Bytes(), &out))
 		return out.ID
+	}
+
+	short, stopShort := context.WithTimeout(rpcCtx(), 500*time.Millisecond)
+	var trailer metadata.MD
+	_, shortErr := rpcClient.CreateReservation(short, &bookingv1.CreateReservationRequest{
+		RequestKey: new(uuid.NewString()),
+		Room:       new("R3"),
+	}, grpc.Trailer(&trailer))
+	stopShort()
+	if status.Code(shortErr) != codes.DeadlineExceeded || !delegation.Uncommitted(trailer) {
+		t.Fatalf("short caller deadline returned %v, want uncommitted DeadlineExceeded", shortErr)
 	}
 
 	var ok bool

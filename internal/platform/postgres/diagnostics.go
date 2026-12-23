@@ -64,11 +64,21 @@ func Classify(ctx context.Context, err error) (Kind, string) {
 	if interrupted := ctx.Err(); interrupted != nil {
 		err = interrupted
 	}
+	kind, cause := classifyError(err)
+	if _, ok := errors.AsType[poolAcquireError](err); ok {
+		return Unavailable, cause
+	}
+	return kind, cause
+}
+
+func classifyError(err error) (Kind, string) {
 	switch {
 	case err == nil:
 		return Other, "none"
 	case errors.Is(err, context.Canceled):
 		return Canceled, "canceled"
+	case errors.Is(err, ErrAcquireTimeout):
+		return Unavailable, "deadline"
 	case errors.Is(err, context.DeadlineExceeded), pgconn.Timeout(err):
 		return Timeout, "deadline"
 	case errors.Is(err, ErrTarget):
@@ -102,7 +112,116 @@ func Classify(ctx context.Context, err error) (Kind, string) {
 	return Other, "failed"
 }
 
+type Result struct {
+	Outcome string
+	Cause   string
+	Err     error
+}
+
+type Observer struct {
+	Pool      *pgxpool.Pool
+	Message   string
+	MapError  func(ctx context.Context, err error) Result
+	MapCommit func(err error) Result
+}
+
+func TechnicalOutcome(ctx context.Context, err error) (Kind, string, string) {
+	if err == nil {
+		return Other, "ok", "none"
+	}
+	if errors.Is(err, ErrCommitUnknown) {
+		kind, cause := Classify(context.WithoutCancel(ctx), err)
+		return kind, "outcome_unknown", cause
+	}
+	if errors.Is(err, ErrCommitAborted) {
+		kind, cause := Classify(context.WithoutCancel(ctx), err)
+		return kind, "aborted", cause
+	}
+	kind, cause := Classify(ctx, err)
+	switch kind {
+	case Canceled:
+		return kind, "canceled", cause
+	case Timeout:
+		return kind, "timeout", cause
+	case Unavailable, Target:
+		return kind, "unavailable", cause
+	default:
+		return kind, "failed", cause
+	}
+}
+
+func (o Observer) Acquire(ctx context.Context, maxWait, slowThreshold time.Duration) (*pgxpool.Conn, error) {
+	start := time.Now()
+	conn, err := Acquire(ctx, o.Pool, maxWait)
+	if err == nil {
+		elapsed := time.Since(start)
+		if slowThreshold <= 0 || elapsed >= slowThreshold {
+			handedOff := false
+			defer func() {
+				if !handedOff {
+					conn.Release()
+				}
+			}()
+			o.emit(ctx, "acquire", elapsed, "ok", "none")
+			handedOff = true
+		}
+		return conn, nil
+	}
+	return nil, o.Observe(ctx, "acquire", start, err)
+}
+
+func (o Observer) Observe(ctx context.Context, phase string, start time.Time, err error) error {
+	res := o.classify(ctx, err)
+	o.emit(ctx, phase, time.Since(start), res.Outcome, res.Cause)
+	return res.Err
+}
+
+func (o Observer) Report(ctx context.Context, phase string, start time.Time, err error) error {
+	elapsed := time.Since(start)
+	switch phase {
+	case "commit":
+		if err != nil && o.MapCommit != nil {
+			res := o.MapCommit(err)
+			o.emit(ctx, phase, elapsed, res.Outcome, res.Cause)
+			return res.Err
+		}
+		_, outcome, cause := TechnicalOutcome(ctx, err)
+		o.emit(ctx, phase, elapsed, outcome, cause)
+		return err
+	case "rollback":
+		_, outcome, cause := TechnicalOutcome(ctx, err)
+		o.emit(ctx, phase, elapsed, outcome, cause)
+		return err
+	default:
+		if err != nil {
+			return o.Observe(ctx, phase, start, err)
+		}
+		if phase == "write" {
+			o.emit(ctx, phase, elapsed, "ok", "none")
+		}
+		return nil
+	}
+}
+
+func (o Observer) classify(ctx context.Context, err error) Result {
+	if err == nil {
+		return Result{Outcome: "ok", Cause: "none"}
+	}
+	if o.MapError != nil {
+		return o.MapError(ctx, err)
+	}
+	_, outcome, cause := TechnicalOutcome(ctx, err)
+	return Result{Outcome: outcome, Cause: cause, Err: err}
+}
+
+func (o Observer) emit(ctx context.Context, phase string, elapsed time.Duration, outcome, cause string) {
+	Observe(ctx, o.Pool, o.Message, phase, elapsed, outcome, cause)
+}
+
 func Observe(ctx context.Context, pool *pgxpool.Pool, message, phase string, elapsed time.Duration, outcome, cause string) {
+	if pool == nil || message == "" {
+		return
+	}
 	stat := pool.Stat()
 	m := dbInstruments()
 	attrs := []attribute.KeyValue{

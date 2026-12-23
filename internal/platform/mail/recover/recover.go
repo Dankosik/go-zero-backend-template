@@ -335,7 +335,7 @@ func verifyAcceptedProvider(ctx context.Context, a Approval, h Handler) (Verifie
 	}
 	verified, err := h.Verify(ctx, a.DeliveryID, a.ProviderMessageID)
 	if err != nil {
-		if errors.Is(err, jobenqueue.ErrMailRejected) || errors.Is(err, jobenqueue.ErrMailConflict) || errors.Is(err, ErrIneligible) {
+		if errors.Is(err, mailworker.ErrRejected) || errors.Is(err, mailworker.ErrConflict) || errors.Is(err, ErrIneligible) {
 			return VerifiedMessage{}, ErrIneligible
 		}
 		return VerifiedMessage{}, ErrUnavailable
@@ -622,7 +622,7 @@ func applyRetryIdempotent(ctx context.Context, tx pgx.Tx, d deliveryRow, jobs []
 				active_attempt_id = NULL,
 				uncertain_since = COALESCE(uncertain_since, last_attempted_at, first_attempted_at, clock_timestamp()),
 				last_error_code = COALESCE(last_error_code, $2)
-			WHERE delivery_id = $1`, d.delivery.ID, jobenqueue.ErrMailUnconfirmed.Error()); err != nil {
+			WHERE delivery_id = $1`, d.delivery.ID, mailworker.ErrUnconfirmed.Error()); err != nil {
 			return mapWriteError(err)
 		}
 	}
@@ -699,7 +699,7 @@ func applyDispose(ctx context.Context, tx pgx.Tx, d deliveryRow, jobs []jobRow, 
 				uncertain_since = COALESCE(uncertain_since, last_attempted_at, first_attempted_at, clock_timestamp()),
 				last_error_code = COALESCE(last_error_code, $2),
 				finalized_at = COALESCE(finalized_at, clock_timestamp())
-			WHERE delivery_id = $1`, d.delivery.ID, jobenqueue.ErrMailReconciliationRequired.Error()); err != nil {
+			WHERE delivery_id = $1`, d.delivery.ID, mailworker.ErrReconciliationRequired.Error()); err != nil {
 			return mapWriteError(err)
 		}
 	case "failed_permanent", "needs_reconciliation":
@@ -759,7 +759,7 @@ func applyReissue(ctx context.Context, tx pgx.Tx, d deliveryRow, jobs []jobRow, 
 				uncertain_since = COALESCE(uncertain_since, last_attempted_at, first_attempted_at, clock_timestamp()),
 				last_error_code = COALESCE(last_error_code, $2),
 				finalized_at = COALESCE(finalized_at, clock_timestamp())
-			WHERE delivery_id = $1`, d.delivery.ID, jobenqueue.ErrMailReconciliationRequired.Error()); err != nil {
+			WHERE delivery_id = $1`, d.delivery.ID, mailworker.ErrReconciliationRequired.Error()); err != nil {
 			return "", mapWriteError(err)
 		}
 	case "cancelled", "failed_permanent", "needs_reconciliation":
@@ -1128,7 +1128,7 @@ func buildReport(d deliveryRow, primary *jobRow, jobCount int, prior priorSummar
 		r.CancelReason = *d.cancelReason
 	}
 	if d.lastErrorCode != nil {
-		r.LastErrorCode = *d.lastErrorCode
+		r.LastErrorCode = mailworker.ReportErrorCode(*d.lastErrorCode)
 	}
 	if d.riverJobID != nil {
 		r.RiverJobID = *d.riverJobID
@@ -1167,19 +1167,19 @@ func populateDiagnostics(ctx context.Context, tx pgx.Tx, d deliveryRow, h Handle
 		eligible := false
 		r.Eligible = &eligible
 		if errors.Is(err, mailtemplate.ErrUnknown) || errors.Is(err, mailtemplate.ErrInvalid) {
-			r.EligibilityReason = jobenqueue.ErrMailRenderFailed.Error()
+			r.EligibilityReason = mailworker.ErrRenderFailed.Error()
 		} else {
-			r.EligibilityReason = jobenqueue.ErrMailUnavailable.Error()
+			r.EligibilityReason = mailworker.ErrUnavailable.Error()
 		}
 		return
 	}
 	if prepared.RetryErr != nil {
 		eligible := false
 		r.Eligible = &eligible
-		if errors.Is(prepared.RetryErr, jobenqueue.ErrMailRecipientMissing) {
-			r.EligibilityReason = jobenqueue.ErrMailRecipientMissing.Error()
+		if errors.Is(prepared.RetryErr, mailworker.ErrRecipientMissing) {
+			r.EligibilityReason = mailworker.ErrRecipientMissing.Error()
 		} else {
-			r.EligibilityReason = jobenqueue.ErrMailUnavailable.Error()
+			r.EligibilityReason = mailworker.ErrUnavailable.Error()
 		}
 		return
 	}
@@ -1197,7 +1197,7 @@ func populateDiagnostics(ctx context.Context, tx pgx.Tx, d deliveryRow, h Handle
 	if err != nil {
 		eligible := false
 		r.Eligible = &eligible
-		r.EligibilityReason = jobenqueue.ErrMailRenderFailed.Error()
+		r.EligibilityReason = mailworker.ErrRenderFailed.Error()
 		return
 	}
 	eligible := true

@@ -14,6 +14,10 @@ func CountHandler(service *svc.ServiceContext) http.HandlerFunc {
 		if !ok || !web.NoBody(w, r) {
 			return
 		}
+		if r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 {
+			web.Problem(w, http.StatusBadRequest)
+			return
+		}
 		var result types.ReservationCount
 		err := service.Pool.QueryRow(r.Context(), "SELECT count(*) "+visible+" AND r.customer_id = $1",
 			member.ID, member.Office).Scan(&result.Count)
@@ -21,6 +25,7 @@ func CountHandler(service *svc.ServiceContext) http.HandlerFunc {
 			problem(w, r, err)
 			return
 		}
+		web.ObserveAccess(w, "user", "allowed")
 		web.JSON(w, http.StatusOK, result, "")
 	}
 }

@@ -16,6 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"example.com/backend/internal/platform/postgres"
 )
 
@@ -68,6 +71,24 @@ func testConfig(t *testing.T) (context.Context, postgres.Config, *x509.Certifica
 	}, ca
 }
 
+type cancelOnAcquireEnd struct {
+	cancel context.CancelFunc
+}
+
+func (cancelOnAcquireEnd) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	return ctx
+}
+
+func (cancelOnAcquireEnd) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func (cancelOnAcquireEnd) TraceAcquireStart(ctx context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireStartData) context.Context {
+	return ctx
+}
+
+func (c cancelOnAcquireEnd) TraceAcquireEnd(context.Context, *pgxpool.Pool, pgxpool.TraceAcquireEndData) {
+	c.cancel()
+}
+
 func TestAcquireSkipsPoolWithoutBudget(t *testing.T) {
 	ctx, cfg, _ := testConfig(t)
 	db, err := postgres.NewPool(ctx, "ledger2", cfg)
@@ -75,16 +96,70 @@ func TestAcquireSkipsPoolWithoutBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	if conn, err := postgres.Acquire(ctx, nil, time.Second); conn != nil || !errors.Is(err, postgres.ErrTarget) {
+		t.Fatalf("nil pool got connection=%t, err=%v", conn != nil, err)
+	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	if conn, err := postgres.Acquire(canceled, db, time.Second); conn != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled caller got connection=%t, err=%v", conn != nil, err)
 	}
-	if conn, err := postgres.Acquire(ctx, db, 0); conn != nil || !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+	expired, stopExpired := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer stopExpired()
+	if conn, err := postgres.Acquire(expired, db, time.Second); conn != nil || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, postgres.ErrAcquireTimeout) {
+		t.Fatalf("expired parent got connection=%t, err=%v", conn != nil, err)
+	}
+	if conn, err := postgres.Acquire(ctx, db, 0); conn != nil || !errors.Is(err, postgres.ErrAcquireTimeout) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 		t.Fatalf("expired wait got connection=%t, err=%v, parent=%v", conn != nil, err, ctx.Err())
+	}
+	if conn, err := postgres.Acquire(ctx, db, -time.Millisecond); conn != nil || !errors.Is(err, postgres.ErrAcquireTimeout) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("negative wait got connection=%t, err=%v", conn != nil, err)
 	}
 	if stats := db.Stat(); stats.CanceledAcquireCount() != 0 || stats.TotalConns() != 0 {
 		t.Fatal("attempted pool acquisition without a budget")
+	}
+
+	targetCfg := db.Config()
+	targetCfg.BeforeConnect = func(context.Context, *pgx.ConnConfig) error { return postgres.ErrTarget }
+	targetPool, err := pgxpool.NewWithConfig(ctx, targetCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer targetPool.Close()
+	if conn, err := postgres.Acquire(ctx, targetPool, time.Second); conn != nil || !errors.Is(err, postgres.ErrTarget) {
+		t.Fatalf("target failure acquire got connection=%t, err=%v", conn != nil, err)
+	} else if kind, cause := postgres.Classify(ctx, err); kind != postgres.Unavailable || cause != "target" {
+		t.Fatalf("target failure acquire classified as (%v, %q), want (Unavailable, target)", kind, cause)
+	}
+
+	raceParent, cancelRace := context.WithCancel(ctx)
+	defer cancelRace()
+	unblockConnect := make(chan struct{})
+	raceCfg := db.Config()
+	raceCfg.ConnConfig.Tracer = cancelOnAcquireEnd{cancel: cancelRace}
+	raceCfg.BeforeConnect = func(connectCtx context.Context, _ *pgx.ConnConfig) error {
+		select {
+		case <-unblockConnect:
+		case <-connectCtx.Done():
+		}
+		return errors.New("connect interrupted")
+	}
+	racePool, err := pgxpool.NewWithConfig(ctx, raceCfg)
+	if err != nil {
+		close(unblockConnect)
+		t.Fatal(err)
+	}
+	defer racePool.Close()
+	defer close(unblockConnect)
+	if conn, err := postgres.Acquire(raceParent, racePool, 5*time.Millisecond); conn != nil || !errors.Is(err, context.Canceled) || errors.Is(err, postgres.ErrAcquireTimeout) {
+		t.Fatalf("parent cancel racing wait expiry got connection=%t, err=%v, want context.Canceled", conn != nil, err)
+	}
+
+	db.Close()
+	if conn, err := postgres.Acquire(ctx, db, time.Second); conn != nil || err == nil {
+		t.Fatalf("closed pool acquire got connection=%t, err=%v", conn != nil, err)
+	} else if kind, cause := postgres.Classify(ctx, err); kind != postgres.Unavailable || cause != "failed" {
+		t.Fatalf("closed pool acquire classified as (%v, %q), want (Unavailable, failed)", kind, cause)
 	}
 }
 

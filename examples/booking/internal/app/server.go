@@ -12,6 +12,7 @@ import (
 	"github.com/zeromicro/go-zero/core/proc"
 
 	"example.com/backend/examples/booking"
+	"example.com/backend/examples/booking/internal/svc"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
@@ -71,6 +72,9 @@ func Failure(err error) (phase, cause string) {
 
 func (c Config) Validate() error {
 	if err := web.ValidateHTTPS(c.Server); err != nil {
+		return err
+	}
+	if err := svc.ValidateWriteTimeout(c.TimeoutMillis); err != nil {
 		return err
 	}
 	if err := c.Identity.TrustSource.Validate(); err != nil {

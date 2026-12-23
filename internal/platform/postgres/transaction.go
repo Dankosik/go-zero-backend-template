@@ -25,7 +25,10 @@ func (e commitError) Error() string   { return e.outcome.Error() }
 func (e commitError) Unwrap() []error { return []error{e.outcome, e.cause} }
 
 func WorkContext(op context.Context, commitReserve time.Duration) (context.Context, context.CancelFunc) {
-	deadline, _ := op.Deadline()
+	deadline, ok := op.Deadline()
+	if !ok {
+		return context.WithCancel(op)
+	}
 	return context.WithDeadline(op, deadline.Add(-commitReserve))
 }
 
@@ -34,6 +37,12 @@ func Write[T any](op, work context.Context, conn *pgxpool.Conn,
 	save func(pgx.Tx) (T, bool, error),
 ) (result T, err error) {
 	var zero T
+	if conn == nil {
+		return zero, ErrTarget
+	}
+	if report == nil {
+		report = func(context.Context, string, time.Time, error) error { return nil }
+	}
 	var tx pgx.Tx
 	phase, start := "begin", time.Now()
 	defer func() {

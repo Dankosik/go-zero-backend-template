@@ -3,10 +3,12 @@ package site
 import (
 	"context"
 	"errors"
+	"net/http"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/booking/internal/handler"
 	"example.com/backend/examples/booking/internal/svc"
@@ -53,12 +55,24 @@ func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpoo
 		return nil, err
 	}
 	auth.Register(server.Routes)
-	handler.RegisterHandlers(server.Routes, &svc.ServiceContext{Pool: pool, Customer: func(ctx context.Context) (uuid.UUID, error) {
+	service := &svc.ServiceContext{Pool: pool, Customer: func(ctx context.Context) (uuid.UUID, error) {
 		id, ok := browser.AccountID(ctx)
 		if !ok {
 			return uuid.Nil, identity.ErrInvalid
 		}
 		return id, nil
-	}})
+	}}
+	server.Routes.AddRoutes([]rest.Route{
+		{
+			Method:  http.MethodGet,
+			Path:    "/v1/reservations/:id",
+			Handler: handler.GetReservationHandler(service),
+		},
+		{
+			Method:  http.MethodGet,
+			Path:    "/v1/reservations/count",
+			Handler: handler.CountHandler(service),
+		},
+	})
 	return server, nil
 }

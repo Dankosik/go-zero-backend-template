@@ -90,7 +90,7 @@ cp -R "$svc/rpc"/{api,mailserver,buf.gen.yaml} "$dst/rpc/"
 cp -R "$svc/jobs/prepare" "$dst/jobs/"
 cp -R "$p"/{peer,jetstream,mail,recovery} "$product/$p/"
 cp -R "$p/jobs/." "$product/$p/jobs/"
-cp -R "$p/inbox"/{consume,reconcile,redrive} "$product/$p/inbox/"
+cp -R "$p/inbox"/{consume,runner,reconcile,redrive} "$product/$p/inbox/"
 cp -R "$p/outbox"/{relay,repair} "$product/$p/outbox/"
 ```
 

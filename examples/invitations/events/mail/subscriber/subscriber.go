@@ -3,12 +3,10 @@ package subscriber
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	js "github.com/nats-io/nats.go/jetstream"
 	"github.com/riverqueue/river"
 	"github.com/zeromicro/go-zero/core/logx"
 
@@ -33,8 +31,8 @@ const (
 )
 
 var (
-	ErrConfig = errors.New("mail_subscriber_config_invalid")
-	ErrAccess = errors.New("mail_subscriber_access_failed")
+	ErrConfig = inbox.ErrConfig
+	ErrAccess = inbox.ErrAccess
 )
 
 func NewApply() (inbox.Apply, error) {
@@ -48,42 +46,7 @@ func NewApply() (inbox.Apply, error) {
 }
 
 func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
-	if pool == nil {
-		return ErrAccess
-	}
-	var ok bool
-	err := pool.QueryRow(ctx, AccessSQL).Scan(&ok)
-	if err != nil || !ok {
-		return ErrAccess
-	}
-	return nil
-}
-
-func Run(ctx context.Context, pool *pgxpool.Pool, sub js.Consumer, logicalConsumer, generation string) error {
-	if logicalConsumer == "" || strings.TrimSpace(logicalConsumer) != logicalConsumer ||
-		generation == "" || strings.TrimSpace(generation) != generation || sub == nil {
-		return ErrConfig
-	}
-	if pool == nil {
-		return ErrAccess
-	}
-	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
-	runner, err := inbox.NewSubscriber(startup, pool)
-	if err == nil {
-		err = CheckAccess(startup, pool)
-	}
-	cancel()
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil //nolint:nilerr // clean exit when parent context cancels startup
-		}
-		return ErrAccess
-	}
-	apply, err := NewApply()
-	if err != nil {
-		return err
-	}
-	return runner.Run(ctx, sub, logicalConsumer, generation, apply)
+	return inbox.CheckAccess(ctx, pool, AccessSQL)
 }
 
 func Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {

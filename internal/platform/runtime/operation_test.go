@@ -66,7 +66,18 @@ func TestOperationRefAndFields(t *testing.T) {
 	if fields := local.OperationFields(marker, marker); len(fields) != 0 {
 		t.Fatalf("expected invalid fields dropped, got %d", len(fields))
 	}
-	if !local.ValidDegradedReason("catalog_missing") || local.ValidDegradedReason(marker) {
-		t.Fatal("degraded reason validation failed")
+	for _, validReason := range []string{"partial_result", "recommendations_fallback", strings.Repeat("a", 48)} {
+		if !local.ValidDegradedReason(validReason) {
+			t.Fatalf("rejected valid degraded reason %q", validReason)
+		}
+	}
+	for _, invalidReason := range []string{
+		"", marker, "user_123", "a123456789abcdef", "Partial_Result",
+		"partial result", "_partial", "partial_", "partial__result",
+		"partial-result", "partial/result", strings.Repeat("a", 49),
+	} {
+		if local.ValidDegradedReason(invalidReason) {
+			t.Fatalf("accepted invalid degraded reason %q", invalidReason)
+		}
 	}
 }

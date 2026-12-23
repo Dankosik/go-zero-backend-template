@@ -40,38 +40,6 @@ const (
 	DefaultShutdown       = 10 * time.Second
 )
 
-type OutcomeKind int
-
-const (
-	OutcomeRejectedPermanent OutcomeKind = iota + 1
-	OutcomeRetryableConfig
-	OutcomeRateLimited
-	OutcomeUnavailable
-	OutcomeConcurrent
-	OutcomeConflict
-	OutcomeUnconfirmed
-	OutcomeInvalidReply
-)
-
-type SendError struct {
-	Kind OutcomeKind
-	Code error
-}
-
-func (e *SendError) Error() string {
-	if e == nil || e.Code == nil {
-		return jobs.ErrMailUnconfirmed.Error()
-	}
-	return e.Code.Error()
-}
-
-func (e *SendError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
-	return e.Code
-}
-
 type ProviderRequest struct {
 	IdempotencyKey string `json:"idempotency_key"`
 	To             string `json:"to"`
@@ -140,7 +108,7 @@ func Cancel(reason string) Prepared {
 
 func Retry(err error) Prepared {
 	if err == nil {
-		err = jobs.ErrMailUnavailable
+		err = ErrUnavailable
 	}
 	return Prepared{RetryErr: err}
 }
@@ -247,7 +215,7 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) err
 	}
 	deliveryID, err := uuid.Parse(job.Args.DeliveryID)
 	if err != nil || deliveryID == uuid.Nil || deliveryID.String() != job.Args.DeliveryID || job.Queue != mailenqueue.Queue {
-		return river.JobCancel(jobs.ErrMailRejected)
+		return river.JobCancel(ErrRejected)
 	}
 	var outcome preparedOutcome
 	if w.Prepare != nil {
@@ -297,7 +265,7 @@ func (w *Worker) preflight(ctx context.Context, deliveryID uuid.UUID) (preflight
 		&lastAttempted, &uncertainSince, &dbNow,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return preflightResult{}, river.JobCancel(jobs.ErrMailRejected)
+		return preflightResult{}, river.JobCancel(ErrRejected)
 	}
 	if err != nil {
 		return preflightResult{}, preSendError(ctx, err)
@@ -306,9 +274,9 @@ func (w *Worker) preflight(ctx context.Context, deliveryID uuid.UUID) (preflight
 	case "accepted", "cancelled":
 		return preflightResult{delivery: d, skipPrepare: true}, nil
 	case "failed_permanent":
-		return preflightResult{}, river.JobCancel(jobs.ErrMailRejected)
+		return preflightResult{}, river.JobCancel(ErrRejected)
 	case "needs_reconciliation":
-		return preflightResult{}, river.JobCancel(jobs.ErrMailReconciliationRequired)
+		return preflightResult{}, river.JobCancel(ErrReconciliationRequired)
 	}
 	hadUncertain, effectiveUncertain := uncertainState(status, firstAttempted, lastAttempted, uncertainSince, dbNow)
 	if !dbNow.Before(d.SendBy) {
@@ -411,7 +379,7 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[mailenqueue.Ar
 	outbound := outcome.outbound
 	var zeroHash [sha256.Size]byte
 	if outbound.Send == nil || outbound.RequestSHA256 == zeroHash {
-		return claimResult{}, jobs.ErrMailUnavailable
+		return claimResult{}, ErrUnavailable
 	}
 
 	currentScope := w.Transport.DedupeScope()
@@ -436,7 +404,7 @@ func lockDeliveryForAttempt(ctx context.Context, tx pgx.Tx, deliveryID uuid.UUID
 		&row.firstAttempted, &row.lastAttempted, &row.uncertainSince, &row.dbNow,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return lockedDelivery{}, river.JobCancel(jobs.ErrMailRejected)
+		return lockedDelivery{}, river.JobCancel(ErrRejected)
 	}
 	if err != nil {
 		return lockedDelivery{}, preSendError(ctx, err)
@@ -452,9 +420,9 @@ func handleTerminalDelivery(ctx context.Context, tx pgx.Tx, job *river.Job[maile
 		}
 		return claimResult{done: true}, true, nil
 	case "failed_permanent":
-		return claimResult{}, true, river.JobCancel(jobs.ErrMailRejected)
+		return claimResult{}, true, river.JobCancel(ErrRejected)
 	case "needs_reconciliation":
-		return claimResult{}, true, river.JobCancel(jobs.ErrMailReconciliationRequired)
+		return claimResult{}, true, river.JobCancel(ErrReconciliationRequired)
 	default:
 		return claimResult{}, false, nil
 	}
@@ -467,10 +435,10 @@ func (w *Worker) checkAttemptDeadlines(ctx context.Context, tx pgx.Tx, job *rive
 	if hadUncertain {
 		window := w.Transport.IdempotencyWindow()
 		if window <= 0 || row.dbNow.Sub(effectiveUncertain) >= window {
-			if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailReconciliationRequired); err != nil {
+			if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, ErrReconciliationRequired); err != nil {
 				return claimResult{}, true, preSendError(ctx, err)
 			}
-			return claimResult{}, true, river.JobCancel(jobs.ErrMailReconciliationRequired)
+			return claimResult{}, true, river.JobCancel(ErrReconciliationRequired)
 		}
 	}
 	return claimResult{}, false, nil
@@ -483,10 +451,10 @@ func finishExpiredDelivery(ctx context.Context, tx pgx.Tx, job *river.Job[mailen
 		}
 		return claimResult{done: true}, true, nil
 	}
-	if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailReconciliationRequired); err != nil {
+	if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, ErrReconciliationRequired); err != nil {
 		return claimResult{}, true, preSendError(ctx, err)
 	}
-	return claimResult{}, true, river.JobCancel(jobs.ErrMailReconciliationRequired)
+	return claimResult{}, true, river.JobCancel(ErrReconciliationRequired)
 }
 
 func (w *Worker) resolvePreparedOutcome(ctx context.Context, tx pgx.Tx, d Delivery, outcome preparedOutcome) (preparedOutcome, error) {
@@ -500,7 +468,7 @@ func (w *Worker) resolvePreparedOutcome(ctx context.Context, tx pgx.Tx, d Delive
 		}
 	}
 	if outcome.skipped {
-		return preparedOutcome{}, jobs.ErrMailUnavailable
+		return preparedOutcome{}, ErrUnavailable
 	}
 	return outcome, nil
 }
@@ -509,14 +477,14 @@ func handleNonSendOutcome(ctx context.Context, tx pgx.Tx, job *river.Job[mailenq
 	if outcome.renderFailed {
 		var err error
 		if hadUncertain {
-			err = markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailRenderFailed)
+			err = markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, ErrRenderFailed)
 		} else {
-			err = markPermanentFailure(ctx, tx, deliveryID, job.ID, jobs.ErrMailRenderFailed)
+			err = markPermanentFailure(ctx, tx, deliveryID, job.ID, ErrRenderFailed)
 		}
 		if err != nil {
 			return claimResult{}, true, preSendError(ctx, err)
 		}
-		return claimResult{}, true, river.JobCancel(jobs.ErrMailRenderFailed)
+		return claimResult{}, true, river.JobCancel(ErrRenderFailed)
 	}
 	if outcome.retryErr != nil {
 		var uncertainArg *time.Time
@@ -537,24 +505,24 @@ func handleNonSendOutcome(ctx context.Context, tx pgx.Tx, job *river.Job[mailenq
 		}
 		return claimResult{done: true}, true, nil
 	}
-	if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, jobs.ErrMailRevokedAfterUncertain); err != nil {
+	if err := markNeedsReconciliation(ctx, tx, deliveryID, job.ID, effectiveUncertain, ErrRevokedAfterUncertain); err != nil {
 		return claimResult{}, true, preSendError(ctx, err)
 	}
-	return claimResult{}, true, river.JobCancel(jobs.ErrMailRevokedAfterUncertain)
+	return claimResult{}, true, river.JobCancel(ErrRevokedAfterUncertain)
 }
 
 func verifyUncertainMailReplay(ctx context.Context, tx pgx.Tx, deliveryID uuid.UUID, jobID int64, savedScope *string, savedHash []byte, currentScope string, requestHash [sha256.Size]byte, effectiveUncertain time.Time) error {
 	if savedScope == nil || *savedScope == "" || currentScope == "" || *savedScope != currentScope {
-		if err := markNeedsReconciliation(ctx, tx, deliveryID, jobID, effectiveUncertain, jobs.ErrMailReconciliationRequired); err != nil {
+		if err := markNeedsReconciliation(ctx, tx, deliveryID, jobID, effectiveUncertain, ErrReconciliationRequired); err != nil {
 			return preSendError(ctx, err)
 		}
-		return river.JobCancel(jobs.ErrMailReconciliationRequired)
+		return river.JobCancel(ErrReconciliationRequired)
 	}
 	if len(savedHash) != sha256.Size || !bytes.Equal(savedHash, requestHash[:]) {
-		if err := markNeedsReconciliation(ctx, tx, deliveryID, jobID, effectiveUncertain, jobs.ErrMailConflict); err != nil {
+		if err := markNeedsReconciliation(ctx, tx, deliveryID, jobID, effectiveUncertain, ErrConflict); err != nil {
 			return preSendError(ctx, err)
 		}
-		return river.JobCancel(jobs.ErrMailConflict)
+		return river.JobCancel(ErrConflict)
 	}
 	return nil
 }
@@ -610,7 +578,7 @@ func (w *Worker) finishAttempt(ctx context.Context, job *river.Job[mailenqueue.A
 
 	tx, err := w.Pool.BeginTx(persistCtx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
-		return jobs.ErrMailUnconfirmed
+		return ErrUnconfirmed
 	}
 	defer func() { _ = postgres.Rollback(persistCtx, tx) }()
 
@@ -619,11 +587,11 @@ func (w *Worker) finishAttempt(ctx context.Context, job *river.Job[mailenqueue.A
 		WHERE delivery_id = $1 AND active_attempt_id = $2 FOR UPDATE`,
 		deliveryID, attemptID).Scan(&hadUncertain)
 	if err != nil {
-		return jobs.ErrMailUnconfirmed
+		return ErrUnconfirmed
 	}
 
 	if sendErr == nil && (res.ProviderName == "" || res.ProviderMessageID == "") {
-		sendErr = &SendError{Kind: OutcomeInvalidReply, Code: jobs.ErrMailInvalidReply}
+		sendErr = &SendError{Kind: OutcomeInvalidReply}
 	}
 	if sendErr == nil {
 		return w.finishAcceptedAttempt(ctx, persistCtx, tx, job, deliveryID, attemptID, res)
@@ -644,30 +612,31 @@ func (w *Worker) finishAcceptedAttempt(ctx, persistCtx context.Context, tx pgx.T
 		WHERE delivery_id = $1 AND active_attempt_id = $5`,
 		deliveryID, res.ProviderName, res.ProviderMessageID, res.Replayed, attemptID)
 	if err != nil || tag.RowsAffected() != 1 {
-		return jobs.ErrMailUnconfirmed
+		return ErrUnconfirmed
 	}
 	done, err := river.JobCompleteTx[*riverpgxv5.Driver](persistCtx, tx, job)
 	if err != nil || done.State != rivertype.JobStateCompleted {
-		return jobs.ErrMailUnconfirmed
+		return ErrUnconfirmed
 	}
 	if err := postgres.Commit(persistCtx, tx); err != nil {
 		if errors.Is(err, postgres.ErrCommitUnknown) && w.confirmAccepted(ctx, job.ID, deliveryID) {
 			return nil
 		}
-		return jobs.ErrMailUnconfirmed
+		return ErrUnconfirmed
 	}
 	return nil
 }
 
 func (w *Worker) finishFailedAttempt(persistCtx context.Context, tx pgx.Tx, deliveryID, attemptID uuid.UUID, hadUncertain bool, sendErr error) error {
-	kind, code := classifySendError(sendErr)
-	switch kind {
-	case OutcomeRejectedPermanent:
+	failure, _ := errors.AsType[*SendError](sendErr)
+	code := failure.reason()
+	switch code {
+	case ErrRejected:
 		status := "failed_permanent"
 		finalCode := code
 		if hadUncertain {
 			status = "needs_reconciliation"
-			finalCode = jobs.ErrMailReconciliationRequired
+			finalCode = ErrReconciliationRequired
 		}
 		return commitDeliveryUpdate(persistCtx, tx, `UPDATE app.mail_deliveries
 			SET status = $2,
@@ -676,7 +645,7 @@ func (w *Worker) finishFailedAttempt(persistCtx context.Context, tx pgx.Tx, deli
 				finalized_at = clock_timestamp()
 			WHERE delivery_id = $1 AND active_attempt_id = $4`,
 			river.JobCancel(finalCode), deliveryID, status, finalCode.Error(), attemptID)
-	case OutcomeConflict:
+	case ErrConflict:
 		return commitDeliveryUpdate(persistCtx, tx, `UPDATE app.mail_deliveries
 			SET status = 'needs_reconciliation',
 				active_attempt_id = NULL,
@@ -685,7 +654,7 @@ func (w *Worker) finishFailedAttempt(persistCtx context.Context, tx pgx.Tx, deli
 				finalized_at = clock_timestamp()
 			WHERE delivery_id = $1 AND active_attempt_id = $3`,
 			river.JobCancel(code), deliveryID, code.Error(), attemptID)
-	case OutcomeRetryableConfig, OutcomeRateLimited, OutcomeUnavailable:
+	case ErrAuthOrDomain, ErrRateLimited, ErrUnavailable:
 		return commitDeliveryUpdate(persistCtx, tx, `UPDATE app.mail_deliveries
 			SET status = CASE WHEN uncertain_since IS NOT NULL THEN 'uncertain' ELSE 'retryable' END,
 				active_attempt_id = NULL,
@@ -701,7 +670,7 @@ func (w *Worker) finishFailedAttempt(persistCtx context.Context, tx pgx.Tx, deli
 					last_error_code = $2,
 					finalized_at = clock_timestamp()
 				WHERE delivery_id = $1 AND active_attempt_id = $3`,
-				river.JobCancel(jobs.ErrMailReconciliationRequired), deliveryID, jobs.ErrMailReconciliationRequired.Error(), attemptID)
+				river.JobCancel(ErrReconciliationRequired), deliveryID, ErrReconciliationRequired.Error(), attemptID)
 		}
 		return commitDeliveryUpdate(persistCtx, tx, `UPDATE app.mail_deliveries
 			SET status = 'uncertain',
@@ -715,10 +684,10 @@ func (w *Worker) finishFailedAttempt(persistCtx context.Context, tx pgx.Tx, deli
 
 func commitDeliveryUpdate(persistCtx context.Context, tx pgx.Tx, query string, resultErr error, args ...any) error {
 	if _, err := tx.Exec(persistCtx, query, args...); err != nil {
-		return jobs.ErrMailUnconfirmed
+		return ErrUnconfirmed
 	}
 	if err := postgres.Commit(persistCtx, tx); err != nil {
-		return jobs.ErrMailUnconfirmed
+		return ErrUnconfirmed
 	}
 	return resultErr
 }
@@ -733,13 +702,6 @@ func (w *Worker) confirmAccepted(ctx context.Context, jobID int64, deliveryID uu
 			AND d.delivery_id = $2 AND d.status = 'accepted'
 	)`, jobID, deliveryID).Scan(&ok)
 	return err == nil && ok
-}
-
-func classifySendError(err error) (OutcomeKind, error) {
-	if se, ok := errors.AsType[*SendError](err); ok && se != nil && se.Code != nil {
-		return se.Kind, se.Code
-	}
-	return OutcomeUnconfirmed, jobs.ErrMailUnconfirmed
 }
 
 func preSendError(ctx context.Context, err error) error {
@@ -806,12 +768,12 @@ func markPermanentFailure(ctx context.Context, tx pgx.Tx, deliveryID uuid.UUID, 
 
 func safePrepareRetryError(err error) error {
 	switch {
-	case errors.Is(err, jobs.ErrMailRecipientMissing):
-		return jobs.ErrMailRecipientMissing
-	case errors.Is(err, jobs.ErrMailSourceUnavailable):
-		return jobs.ErrMailSourceUnavailable
+	case errors.Is(err, ErrRecipientMissing):
+		return ErrRecipientMissing
+	case errors.Is(err, ErrSourceUnavailable):
+		return ErrSourceUnavailable
 	default:
-		return jobs.ErrMailUnavailable
+		return ErrUnavailable
 	}
 }
 

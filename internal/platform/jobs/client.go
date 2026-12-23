@@ -31,35 +31,18 @@ import (
 const jobScopeName = "example.com/backend/internal/platform/jobs"
 
 var (
-	ErrConfig                     = enqueue.ErrConfig
-	ErrRegistry                   = enqueue.ErrRegistry
-	ErrUnknownKind                = errors.New("job_kind_unregistered")
-	ErrDrainTimeout               = errors.New("job_drain_timeout")
-	ErrAccess                     = enqueue.ErrAccess
-	ErrNotAuthorized              = errors.New("publication_not_authorized")
-	ErrBrokerUnavailable          = errors.New("publication_unavailable")
-	ErrRejected                   = errors.New("publication_rejected")
-	ErrUnconfirmed                = errors.New("publication_unconfirmed")
-	ErrMailRejected               = enqueue.ErrMailRejected
-	ErrMailAuthOrDomain           = enqueue.ErrMailAuthOrDomain
-	ErrMailRateLimited            = enqueue.ErrMailRateLimited
-	ErrMailUnavailable            = enqueue.ErrMailUnavailable
-	ErrMailUnconfirmed            = enqueue.ErrMailUnconfirmed
-	ErrMailInvalidReply           = enqueue.ErrMailInvalidReply
-	ErrMailConcurrent             = enqueue.ErrMailConcurrent
-	ErrMailConflict               = enqueue.ErrMailConflict
-	ErrMailRenderFailed           = enqueue.ErrMailRenderFailed
-	ErrMailReconciliationRequired = enqueue.ErrMailReconciliationRequired
-	ErrMailRevokedAfterUncertain  = enqueue.ErrMailRevokedAfterUncertain
-	ErrMailRecipientMissing       = enqueue.ErrMailRecipientMissing
-	ErrMailSourceUnavailable      = enqueue.ErrMailSourceUnavailable
-	errStartup                    = errors.New("job_startup_failed")
-	errFailed                     = errors.New("job_failed")
-	errPanic                      = errors.New("job_panic")
-	errCommitUnknown              = errors.New("job_commit_unknown")
-	errTargetRejected             = errors.New("job_target_rejected")
-	errDBUnavailable              = errors.New("job_db_unavailable")
-	errDBTimeout                  = errors.New("job_db_timeout")
+	ErrConfig         = enqueue.ErrConfig
+	ErrRegistry       = enqueue.ErrRegistry
+	ErrUnknownKind    = errors.New("job_kind_unregistered")
+	ErrDrainTimeout   = errors.New("job_drain_timeout")
+	ErrAccess         = enqueue.ErrAccess
+	errStartup        = errors.New("job_startup_failed")
+	errFailed         = errors.New("job_failed")
+	errPanic          = errors.New("job_panic")
+	errCommitUnknown  = errors.New("job_commit_unknown")
+	errTargetRejected = errors.New("job_target_rejected")
+	errDBUnavailable  = errors.New("job_db_unavailable")
+	errDBTimeout      = errors.New("job_db_timeout")
 )
 
 type jobMetrics struct {
@@ -229,7 +212,7 @@ func Register[T river.JobArgs](r *Registry, queue string, maxWorkers int, worker
 		panic(ErrRegistry)
 	}
 	registerKind(r, worker)
-	if isNilWorker(worker) {
+	if isNilValue(worker) {
 		r.checks = append(r.checks, func() error { return ErrRegistry })
 	} else if v, ok := worker.(interface{ ValidateWorker() error }); ok {
 		r.checks = append(r.checks, v.ValidateWorker)
@@ -277,11 +260,11 @@ func registerKind[T river.JobArgs](r *Registry, worker river.Worker[T]) {
 	})
 }
 
-func isNilWorker(worker any) bool {
-	if worker == nil {
+func isNilValue(val any) bool {
+	if val == nil {
 		return true
 	}
-	v := reflect.ValueOf(worker)
+	v := reflect.ValueOf(val)
 	switch v.Kind() {
 	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
 		return v.IsNil()
@@ -615,31 +598,28 @@ var reasonPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 func validReasonToken(s string) bool { return reasonPattern.MatchString(s) }
 
 func directSafeReason(err error) error {
-	switch err {
-	case ErrNotAuthorized, ErrBrokerUnavailable, ErrRejected, ErrUnconfirmed, //nolint:errorlint // single-chain unwrap intentionally refuses joined errors
-		ErrMailRejected, ErrMailAuthOrDomain, ErrMailRateLimited, ErrMailUnavailable,
-		ErrMailUnconfirmed, ErrMailInvalidReply, ErrMailConcurrent, ErrMailConflict,
-		ErrMailRenderFailed, ErrMailReconciliationRequired, ErrMailRevokedAfterUncertain,
-		ErrMailRecipientMissing, ErrMailSourceUnavailable:
-		return err
+	if isNilValue(err) {
+		return nil
 	}
-	if re, ok := err.(ReasonError); ok { //nolint:errorlint // rejects wrapped ReasonError values that may carry private details
-		if _, wraps := err.(interface{ Unwrap() error }); wraps {
-			return nil
-		}
-		if _, wraps := err.(interface{ Unwrap() []error }); wraps {
-			return nil
-		}
-		code := re.JobReason()
-		if validReasonToken(code) && re.Error() == code {
-			return safeTokenError(code)
-		}
+	re, ok := err.(ReasonError) //nolint:errorlint // rejects wrapped ReasonError values that may carry private details
+	if !ok {
+		return nil
+	}
+	if _, wraps := err.(interface{ Unwrap() error }); wraps {
+		return nil
+	}
+	if _, wraps := err.(interface{ Unwrap() []error }); wraps {
+		return nil
+	}
+	code := re.JobReason()
+	if validReasonToken(code) && re.Error() == code {
+		return safeTokenError(code)
 	}
 	return nil
 }
 
 func safeReason(err error) error {
-	for ; err != nil; err = errors.Unwrap(err) {
+	for ; !isNilValue(err); err = errors.Unwrap(err) {
 		if reason := directSafeReason(err); reason != nil {
 			return reason
 		}
@@ -647,11 +627,71 @@ func safeReason(err error) error {
 	return nil
 }
 
-func classifyFailure(ctx context.Context, err error) (string, error) {
+func pruneNilErrors(err error) (bool, error) {
+	if err == nil {
+		return false, nil
+	}
+	if isNilValue(err) {
+		return true, nil
+	}
+	switch u := err.(type) { //nolint:errorlint // explicit tree walk removes typed-nil nodes before stdlib unwrap
+	case interface{ Unwrap() error }:
+		changed, pruned := pruneNilErrors(u.Unwrap())
+		if !changed {
+			return false, err
+		}
+		return true, pruned
+	case interface{ Unwrap() []error }:
+		errs := u.Unwrap()
+		var kept []error
+		changed := false
+		for i, sub := range errs {
+			subChanged, pruned := pruneNilErrors(sub)
+			if !changed && subChanged {
+				changed = true
+				kept = append(kept, errs[:i]...)
+			}
+			if changed && pruned != nil {
+				kept = append(kept, pruned)
+			}
+		}
+		if !changed {
+			return false, err
+		}
+		if len(kept) == 1 {
+			return true, kept[0]
+		}
+		return true, errors.Join(kept...)
+	default:
+		return false, err
+	}
+}
+
+func classifyFailure(ctx context.Context, err error) (outcome string, classified error) {
 	orig := err
-	remoteCancel := errors.Is(context.Cause(ctx), rivertype.ErrJobCancelledRemotely)
-	for ; err != nil; err = errors.Unwrap(err) {
+	var remoteCancel, cancelled bool
+	defer func() {
+		if recover() != nil {
+			if remoteCancel || cancelled {
+				outcome, classified = "cancelled", river.JobCancel(errFailed)
+				return
+			}
+			outcome, classified = "failed", errFailed
+		}
+	}()
+	cause := context.Cause(ctx)
+	_, cleanCause := pruneNilErrors(cause)
+	remoteCancel = errors.Is(cleanCause, rivertype.ErrJobCancelledRemotely)
+	causeComparable := cause != nil && reflect.ValueOf(cause).Comparable()
+	if isNilValue(orig) {
+		if remoteCancel {
+			return "cancelled", river.JobCancel(errFailed)
+		}
+		return "failed", errFailed
+	}
+	for ; !isNilValue(err); err = errors.Unwrap(err) {
 		if cancel, ok := err.(*river.JobCancelError); ok { //nolint:errorlint // single-chain unwrap intentionally refuses joined errors
+			cancelled = true
 			if reason := safeReason(cancel.Unwrap()); reason != nil {
 				return "cancelled", river.JobCancel(reason)
 			}
@@ -670,7 +710,7 @@ func classifyFailure(ctx context.Context, err error) (string, error) {
 			case postgres.ErrTarget:
 				return "failed", errTargetRejected
 			}
-			if ctx.Err() == context.Canceled && (err == context.Canceled || err == context.Cause(ctx)) { //nolint:errorlint // single-chain unwrap intentionally refuses joined errors
+			if ctx.Err() == context.Canceled && (err == context.Canceled || (causeComparable && err == cause)) { //nolint:errorlint // single-chain unwrap intentionally refuses joined errors
 				return "interrupted", context.Canceled
 			}
 		}
@@ -678,10 +718,11 @@ func classifyFailure(ctx context.Context, err error) (string, error) {
 	if remoteCancel {
 		return "cancelled", river.JobCancel(errFailed)
 	}
-	if errors.Is(orig, postgres.ErrCommitUnknown) {
+	_, clean := pruneNilErrors(orig)
+	if errors.Is(clean, postgres.ErrCommitUnknown) {
 		return "failed", errCommitUnknown
 	}
-	switch kind, _ := postgres.Classify(context.WithoutCancel(ctx), orig); kind {
+	switch kind, _ := postgres.Classify(context.WithoutCancel(ctx), clean); kind {
 	case postgres.Target:
 		return "failed", errTargetRejected
 	case postgres.Unavailable:

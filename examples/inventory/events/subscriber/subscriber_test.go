@@ -191,11 +191,15 @@ func TestDecodeRejectsInvalidPayloadsAndEnvelopes(t *testing.T) {
 
 func TestConstructorsAndAuthorizerFailClosed(t *testing.T) {
 	if subscriber.ServicePrincipal("") != uuid.Nil || subscriber.ServicePrincipal("   ") != uuid.Nil {
-		t.Fatal("empty logical consumer produced non-nil service principal")
+		t.Fatal("blank logical consumer produced non-nil service principal")
 	}
 	p := subscriber.ServicePrincipal(subscriber.LogicalConsumer)
-	if p == uuid.Nil || p != subscriber.ServicePrincipal(subscriber.LogicalConsumer) {
-		t.Fatalf("non-deterministic or nil service principal: %v", p)
+	if p != uuid.MustParse("73b7ec5f-0dac-574b-a933-c8fcbbf8b990") {
+		t.Fatalf("unexpected service principal: %v", p)
+	}
+	historical := subscriber.ServicePrincipal(subscriber.LogicalConsumer + " ")
+	if historical != uuid.MustParse("470d808b-7781-544a-8a3f-fc22f84dea99") {
+		t.Fatalf("unexpected historical service principal: %v", historical)
 	}
 	if _, err := subscriber.NewApply(uuid.Nil, subscriber.AuthorizePrincipal(p)); !errors.Is(err, subscriber.ErrConfig) {
 		t.Fatalf("NewApply nil principal = %v, want ErrConfig", err)
@@ -206,16 +210,21 @@ func TestConstructorsAndAuthorizerFailClosed(t *testing.T) {
 	if _, err := subscriber.NewMatch(uuid.Nil); !errors.Is(err, subscriber.ErrConfig) {
 		t.Fatalf("NewMatch nil principal = %v, want ErrConfig", err)
 	}
-	if err := subscriber.Run(t.Context(), nil, nil, subscriber.LogicalConsumer, "g1", p, subscriber.AuthorizePrincipal(p)); !errors.Is(err, subscriber.ErrConfig) {
-		t.Fatalf("Run nil consumer = %v, want ErrConfig", err)
+	if _, err := subscriber.NewConsumerApply(""); !errors.Is(err, subscriber.ErrConfig) {
+		t.Fatalf("NewConsumerApply empty = %v, want ErrConfig", err)
 	}
-	if err := subscriber.Run(t.Context(), nil, nil, "   ", "g1", p, subscriber.AuthorizePrincipal(p)); !errors.Is(err, subscriber.ErrConfig) {
-		t.Fatalf("Run whitespace consumer = %v, want ErrConfig", err)
+	if _, err := subscriber.NewConsumerApply("   "); !errors.Is(err, subscriber.ErrConfig) {
+		t.Fatalf("NewConsumerApply whitespace = %v, want ErrConfig", err)
+	}
+	for _, consumer := range []string{subscriber.LogicalConsumer, subscriber.LogicalConsumer + " "} {
+		if apply, err := subscriber.NewConsumerApply(consumer); err != nil || apply == nil {
+			t.Fatalf("NewConsumerApply(%q) = (%v, %v), want non-nil apply", consumer, apply, err)
+		}
 	}
 	auth := subscriber.AuthorizePrincipal(p)
 	tenant := uuid.Must(uuid.NewV7())
 	allowed := stock.Actor{TenantID: tenant, PrincipalID: p}
-	other := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
+	other := stock.Actor{TenantID: tenant, PrincipalID: historical}
 	if err := auth(t.Context(), nil, allowed, stock.ActionConfirm, stock.Reservation{}); err != nil {
 		t.Fatalf("confirm denied for saga principal: %v", err)
 	}
@@ -228,6 +237,6 @@ func TestConstructorsAndAuthorizerFailClosed(t *testing.T) {
 		}
 	}
 	if err := auth(t.Context(), nil, other, stock.ActionRelease, stock.Reservation{}); !errors.Is(err, stock.ErrForbidden) {
-		t.Fatalf("release allowed for unrelated principal: %v", err)
+		t.Fatalf("release allowed for another consumer's principal: %v", err)
 	}
 }

@@ -29,6 +29,14 @@ type Invitations struct {
 	DeliveryAccessSQL string
 }
 
+func (inv Invitations) db() postgres.Observer {
+	return postgres.Observer{
+		Pool:     inv.DB,
+		Message:  "invitations postgres",
+		MapError: mapError,
+	}
+}
+
 func (inv Invitations) CheckStartup(ctx context.Context) error {
 	start := time.Now()
 	var compatible bool
@@ -53,7 +61,7 @@ func (inv Invitations) CheckStartup(ctx context.Context) error {
 	if err == nil && !compatible {
 		err = postgres.ErrTarget
 	}
-	if err := inv.classifyAndObserve(ctx, "schema", start, err); err != nil {
+	if err := inv.db().Observe(ctx, "schema", start, err); err != nil {
 		return err
 	}
 	return inv.checkAccess(ctx)
@@ -91,24 +99,7 @@ func (inv Invitations) checkAccess(ctx context.Context) error {
 			err = postgres.ErrTarget
 		}
 	}
-	return inv.classifyAndObserve(ctx, "ready", start, err)
-}
-
-func (inv Invitations) acquire(ctx context.Context) (*pgxpool.Conn, error) {
-	start := time.Now()
-	conn, err := postgres.Acquire(ctx, inv.DB, acquireTimeout)
-	if err == nil {
-		if elapsed := time.Since(start); elapsed >= slowAcquireThreshold {
-			inv.observe(ctx, "acquire", elapsed, nil, "none")
-		}
-		return conn, nil
-	}
-	if ctx.Err() != nil {
-		return nil, inv.classifyAndObserve(ctx, "acquire", start, err)
-	}
-	_, cause := postgres.Classify(ctx, err)
-	inv.observe(ctx, "acquire", time.Since(start), ErrDependencyUnavailable, cause)
-	return nil, ErrDependencyUnavailable
+	return inv.db().Observe(ctx, "ready", start, err)
 }
 
 type createResult struct {
@@ -128,18 +119,22 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 	defer cancel()
 	work, stop := postgres.WorkContext(op, commitReserve)
 	defer stop()
-	if saved, found, err := inv.lookup(work, actor, scope, email); err != nil || found {
+
+	db := inv.db()
+	conn, err := db.Acquire(work, acquireTimeout, slowAcquireThreshold)
+	if err != nil {
+		return types.Created{}, "", err
+	}
+	defer conn.Release()
+
+	if saved, found, err := inv.lookup(work, db, conn, actor, scope, email); err != nil || found {
 		if err != nil {
 			return types.Created{}, "", err
 		}
 		return saved, idempotency.OutcomeReplayed, nil
 	}
-	conn, err := inv.acquire(work)
-	if err != nil {
-		return types.Created{}, "", err
-	}
-	result, err := postgres.Write(op, work, conn, inv.writeResult, func(tx pgx.Tx) (createResult, bool, error) {
-		return inv.save(work, tx, actor, scope, email)
+	result, err := postgres.Write(op, work, conn, db.Report, func(tx pgx.Tx) (createResult, bool, error) {
+		return inv.save(work, db, tx, actor, scope, email)
 	})
 	if err != nil {
 		return types.Created{}, "", err
@@ -147,7 +142,7 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 	return result.created, result.outcome, nil
 }
 
-func (inv Invitations) save(ctx context.Context, tx pgx.Tx, actor Actor, scope idempotency.Scope, email string) (createResult, bool, error) {
+func (inv Invitations) save(ctx context.Context, db postgres.Observer, tx pgx.Tx, actor Actor, scope idempotency.Scope, email string) (createResult, bool, error) {
 	if err := RecheckCreateTx(ctx, tx, actor); err != nil {
 		return createResult{}, false, err
 	}
@@ -163,9 +158,10 @@ func (inv Invitations) save(ctx context.Context, tx pgx.Tx, actor Actor, scope i
 	if !inserted {
 		replayStart := time.Now()
 		winner, err := replay(ctx, tx, actor, saved, email)
-		if err := inv.classifyAndObserve(ctx, "replay", replayStart, err); err != nil {
+		if err != nil {
 			return createResult{}, false, err
 		}
+		_ = db.Observe(ctx, "replay", replayStart, nil)
 		return createResult{created: winner, outcome: idempotency.OutcomeReplayedRace}, false, nil
 	}
 	tag, err := tx.Exec(ctx, `INSERT INTO app.invitations (id, team_id, created_by, email)

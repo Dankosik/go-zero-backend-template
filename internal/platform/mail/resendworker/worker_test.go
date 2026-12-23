@@ -310,7 +310,7 @@ Mail:
 	}
 	if minimal.Postgres.Database != "booking" || minimal.Postgres.User != "booking_worker" ||
 		minimal.Mail.AccountID != "booking-local" || minimal.Mail.WorkerLimit() != 2 ||
-		minimal.Mail.Timeout() != 5*time.Second || minimal.TelemetryConfig() != nil {
+		minimal.Mail.Timeout() != 5*time.Second || minimal.Telemetry != nil {
 		t.Fatalf("unexpected minimal config: %+v", minimal)
 	}
 
@@ -327,8 +327,8 @@ Mail:
 	if err := local.LoadWithOptional(withTelPath, &withTel); err != nil {
 		t.Fatalf("telemetry worker YAML failed to load: %v", err)
 	}
-	if withTel.TelemetryConfig() == nil || withTel.TelemetryConfig().Endpoint != "https://otel.example.test:4318" {
-		t.Fatalf("unexpected telemetry config: %+v", withTel.TelemetryConfig())
+	if withTel.Telemetry == nil || withTel.Telemetry.Endpoint != "https://otel.example.test:4318" {
+		t.Fatalf("unexpected telemetry config: %+v", withTel.Telemetry)
 	}
 
 	unknownPath := filepath.Join(dir, "unknown.yaml")
@@ -338,10 +338,6 @@ Mail:
 	var rejected resendworker.Config
 	if err := local.LoadWithOptional(unknownPath, &rejected); err == nil {
 		t.Fatal("unknown YAML field unexpectedly loaded")
-	}
-	var nilCfg *resendworker.Config
-	if nilCfg.TelemetryConfig() != nil {
-		t.Fatal("nil Config returned non-nil telemetry config")
 	}
 }
 
@@ -400,6 +396,12 @@ Mail:
 	if err := os.WriteFile(badYAML, []byte("Postgres:\n  Address: 127.0.0.1:5432\nUnknownField: 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	badTelYAML := filepath.Join(dir, "bad-telemetry.yaml")
+	const telSecretMarker = "SECRET_RESEND_OTLP_ENDPOINT"
+	badTelContent := validContent + "Telemetry:\n  Enabled: true\n  Endpoint: https://" + telSecretMarker + ".test:4318\n  SampleRatio: 1\n"
+	if err := os.WriteFile(badTelYAML, []byte(badTelContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	baseEnv := cleanPGEnv(os.Environ())
 	cases := []struct {
@@ -435,6 +437,13 @@ Mail:
 			flagCfg:    validYAML,
 			wantStderr: "test jobs failed job_access_check_failed",
 		},
+		{
+			name:       "invalid_enabled_telemetry_fails_before_access_check",
+			mode:       "flag_f_config",
+			defaultCfg: validYAML,
+			flagCfg:    badTelYAML,
+			wantStderr: "test jobs failed worker_config_invalid",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -447,6 +456,9 @@ Mail:
 			out, runErr := cmd.CombinedOutput()
 			if runErr == nil || !strings.Contains(string(out), tc.wantStderr) {
 				t.Fatalf("%s: got err=%v out=%q, want stderr containing %q", tc.name, runErr, out, tc.wantStderr)
+			}
+			if strings.Contains(string(out), telSecretMarker) {
+				t.Fatalf("%s: output leaked telemetry endpoint secret: %q", tc.name, out)
 			}
 		})
 	}

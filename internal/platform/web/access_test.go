@@ -1,7 +1,9 @@
 package web_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +14,10 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"example.com/backend/internal/platform/web"
 )
@@ -166,14 +172,42 @@ func checkAccessFields(t *testing.T, logs []byte, kind, reason string) {
 func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
 	const ref = "0123456789abcdef"
 	const marker = "private-marker-1"
+	domainReason, err := web.ParseDegradedReason("inventory_fallback")
+	if err != nil || domainReason.String() != "inventory_fallback" {
+		t.Fatalf("ParseDegradedReason = (%q, %v), want inventory_fallback", domainReason, err)
+	}
+	staleRead := web.MustDegradedReason("stale_read")
+	if invalid, err := web.ParseDegradedReason(marker); !errors.Is(err, web.ErrInvalidDegradedReason) || invalid.String() != "" {
+		t.Fatalf("ParseDegradedReason(%q) = (%q, %v), want ErrInvalidDegradedReason", marker, invalid, err)
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("MustDegradedReason accepted invalid reason")
+			}
+		}()
+		_ = web.MustDegradedReason(marker)
+	}()
+
+	reader := sdkmetric.NewManualReader()
+	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	prevMeter := otel.GetMeterProvider()
+	otel.SetMeterProvider(meterProvider)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(prevMeter)
+		if err := meterProvider.Shutdown(context.WithoutCancel(t.Context())); err != nil {
+			t.Error(err)
+		}
+	})
+
 	recorder := recordSpans(t)
 	serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/items", Handler: func(w http.ResponseWriter, r *http.Request) {
 		web.ObserveOperation(w, ref, "")
 		web.ObserveOperation(w, "", "replayed")
-		web.ObserveDegraded(w, "catalog_missing")
+		web.ObserveDegraded(w, domainReason)
 		web.JSON(w, http.StatusCreated, map[string]int{"id": 1}, "/items/1")
 		web.ObserveOperation(w, "fedcba9876543210", "created")
-		web.ObserveDegraded(w, "stale_read")
+		web.ObserveDegraded(w, staleRead)
 	}})
 	logs := logtest.NewCollector(t)
 	w := httptest.NewRecorder()
@@ -185,7 +219,7 @@ func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
 	if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
 		t.Fatal(err)
 	}
-	if event["op_ref"] != ref || event["op_outcome"] != "replayed" || event["degraded"] != "catalog_missing" {
+	if event["op_ref"] != ref || event["op_outcome"] != "replayed" || event["degraded"] != "inventory_fallback" {
 		t.Fatalf("unexpected completion fields: %v", event)
 	}
 	spans := recorder.Ended()
@@ -196,7 +230,7 @@ func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
 	for _, kv := range spans[0].Attributes() {
 		attrs[string(kv.Key)] = kv.Value.AsString()
 	}
-	if attrs["operation.ref"] != ref || attrs["operation.outcome"] != "replayed" || attrs["http.response.degraded"] != "catalog_missing" {
+	if attrs["operation.ref"] != ref || attrs["operation.outcome"] != "replayed" || attrs["http.response.degraded"] != "inventory_fallback" {
 		t.Fatalf("unexpected span attributes: %v", attrs)
 	}
 
@@ -205,8 +239,8 @@ func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
 	serveInvalid := mounted(t, nil, rest.Route{Method: "POST", Path: "/items", Handler: func(w http.ResponseWriter, r *http.Request) {
 		web.ObserveOperation(w, ref, "created")
 		web.ObserveOperation(w, marker, marker)
-		web.ObserveDegraded(w, "catalog_missing")
-		web.ObserveDegraded(w, marker)
+		web.ObserveDegraded(w, domainReason)
+		web.ObserveDegraded(w, web.DegradedReason{})
 		web.Problem(w, http.StatusForbidden)
 	}})
 	w = httptest.NewRecorder()
@@ -217,5 +251,32 @@ func TestOperationAndDegradedInHTTPCompletion(t *testing.T) {
 	spans = recorder.Ended()
 	if len(spans) != 1 || strings.Contains(fmt.Sprint(spans[0].Attributes()), marker) {
 		t.Fatalf("unrecognized values reached span: %v", spans)
+	}
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	var degradedPoints []metricdata.DataPoint[int64]
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name == "http_degraded_responses_total" {
+				sum, ok := m.Data.(metricdata.Sum[int64])
+				if !ok {
+					t.Fatalf("unexpected metric data type %T", m.Data)
+				}
+				degradedPoints = sum.DataPoints
+			}
+		}
+	}
+	if len(degradedPoints) != 1 || degradedPoints[0].Value != 1 {
+		t.Fatalf("degraded metric points = %+v, want single count=1", degradedPoints)
+	}
+	wantSet := attribute.NewSet(
+		attribute.String("http.route", "/items"),
+		attribute.String("degraded", "inventory_fallback"),
+	)
+	if !degradedPoints[0].Attributes.Equals(&wantSet) {
+		t.Fatalf("degraded metric attributes = %v, want %v", degradedPoints[0].Attributes.ToSlice(), wantSet.ToSlice())
 	}
 }

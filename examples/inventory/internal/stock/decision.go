@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
@@ -51,17 +52,21 @@ func (s Store) decide(parent context.Context, actor Actor, outcome Outcome, req 
 	defer cancel()
 	work, stop := postgres.WorkContext(op, commitReserve)
 	defer stop()
-	if saved, found, err := s.lookupDecision(work, actor, outcome, req); err != nil || found {
+
+	db := s.db()
+	conn, err := db.Acquire(work, acquireTimeout, slowAcquireThreshold)
+	if err != nil {
+		return Decision{}, err
+	}
+	defer conn.Release()
+
+	if saved, found, err := s.lookupDecision(work, db, conn, actor, outcome, req); err != nil || found {
 		if err != nil {
 			return Decision{}, err
 		}
 		return saved, nil
 	}
-	conn, err := s.acquire(work)
-	if err != nil {
-		return Decision{}, err
-	}
-	return postgres.Write(op, work, conn, s.writeResult, func(tx pgx.Tx) (Decision, bool, error) {
+	return postgres.Write(op, work, conn, db.Report, func(tx pgx.Tx) (Decision, bool, error) {
 		dec, changed, err := decideTx(work, tx, actor, outcome, req, s.Authorize)
 		if err != nil {
 			return Decision{}, false, err
@@ -135,20 +140,16 @@ func decideTx(ctx context.Context, tx pgx.Tx, actor Actor, outcome Outcome, req 
 	return saved, false, err
 }
 
-func (s Store) lookupDecision(ctx context.Context, actor Actor, outcome Outcome, req DecisionRequest) (Decision, bool, error) {
-	conn, err := s.acquire(ctx)
-	if err != nil {
-		return Decision{}, false, err
-	}
-	defer conn.Release()
+func (s Store) lookupDecision(ctx context.Context, db postgres.Observer, conn *pgxpool.Conn, actor Actor, outcome Outcome, req DecisionRequest) (Decision, bool, error) {
 	start := time.Now()
 	saved, found, err := readDecision(ctx, conn, actor, outcome, req, s.Authorize)
-	conn.Release()
 	if err != nil {
-		return Decision{}, false, s.classifyAndObserve(ctx, "replay", start, err)
+		conn.Release()
+		return Decision{}, false, db.Observe(ctx, "replay", start, err)
 	}
 	if found {
-		s.observe(ctx, "replay", time.Since(start), nil, "none")
+		conn.Release()
+		_ = db.Observe(ctx, "replay", start, nil)
 		return saved, true, nil
 	}
 	return Decision{}, false, nil
