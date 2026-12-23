@@ -3,14 +3,23 @@
 package adoption_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"example.com/backend/tests/fixtures/adoptiontest"
+	"example.com/backend/tests/fixtures/broker"
+	"example.com/backend/tests/fixtures/pgtest"
 )
 
 func TestInventoryPaymentsSagaAdoption(t *testing.T) {
@@ -167,6 +176,70 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 		len(payPlan.Roles) != 2 || payPlan.Roles[0] != "app" || payPlan.Roles[1] != "worker" ||
 		payPlan.River == nil || payPlan.River.Line != "main" || payPlan.River.Target < 1 {
 		t.Fatalf("unexpected payments-migrate --plan output: %s (err=%v)", payPlanRaw, err)
+	}
+
+	cluster := pgtest.Start(t)
+	for _, owner := range []string{"inventory", "payments"} {
+		cluster.Prepare(t, owner, "app,worker")
+		cfg := cluster.Config(owner + "_migrator")
+		cmd := exec.CommandContext(t.Context(), filepath.Join(binDir, owner+"-migrate"))
+		cmd.Dir = filepath.Join(dir, "services", owner)
+		cmd.Env = []string{"DATA_ADDRESS=" + cfg.Address, "DATA_PASSWORD_FILE=" + cfg.PasswordFile, "DATA_CA_FILE=" + cfg.CAFile}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s migration failed: %v: %s", owner, err, out)
+		}
+	}
+	checkSagaGrants(t, cluster, "inventory", "payments", "INSERT INTO app.inbox SELECT * FROM app.inbox WHERE false")
+	checkSagaGrants(t, cluster, "payments", "inventory", "INSERT INTO app.outbox_publication SELECT * FROM app.outbox_publication WHERE false")
+
+	admin, err := pgx.Connect(t.Context(), cluster.AdminDSN("inventory"))
+	check(t, err)
+	_, err = admin.Exec(t.Context(), "REVOKE UPDATE (available) ON app.stock_item FROM inventory_worker")
+	check(t, err)
+	check(t, admin.Close(t.Context()))
+	server := broker.StartPayments(t)
+	setup, err := json.Marshal(map[string]any{
+		"Postgres":   cluster.Config("inventory_worker"),
+		"JetStream":  server.Config(broker.Subscriber),
+		"MonitorURL": server.MonitorURL,
+	})
+	check(t, err)
+	const subscriber = "services/inventory/events/cmd/subscriber"
+	write(t, filepath.Join(dir, subscriber, "startup.json"), setup)
+	write(t, filepath.Join(dir, subscriber, "startup_test.go"), read(t, "testdata/saga/subscriber_test.go"))
+	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-race", "-count=1", "-run", "^TestStartupFailureClosesConnections$", "./" + subscriber},
+		adoptiontest.RequiredTest{Package: "example.org/acme/" + subscriber, Test: "TestStartupFailureClosesConnections"})
+}
+
+func checkSagaGrants(t *testing.T, cluster *pgtest.Cluster, owner, peer, statement string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for _, role := range []string{"worker", "app"} {
+		login := owner + "_" + role
+		cfg, err := pgx.ParseConfig(cluster.DSN(login))
+		check(t, err)
+		conn, err := pgx.ConnectConfig(ctx, cfg)
+		check(t, err)
+		_, err = conn.Exec(ctx, statement)
+		check(t, conn.Close(ctx))
+		if role == "worker" {
+			if err != nil {
+				t.Fatalf("%s cannot read and insert using %q: %v", login, statement, err)
+			}
+		} else if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "42501" {
+			t.Fatalf("%s executing %q: got %v, want insufficient privilege", login, statement, err)
+		}
+
+		cfg.Database = peer
+		conn, err = pgx.ConnectConfig(ctx, cfg)
+		if err == nil {
+			check(t, conn.Close(ctx))
+			t.Fatalf("%s connected to %s", login, peer)
+		}
+		if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != "42501" {
+			t.Fatalf("%s connecting to %s: got %v, want insufficient privilege", login, peer, err)
+		}
 	}
 }
 
