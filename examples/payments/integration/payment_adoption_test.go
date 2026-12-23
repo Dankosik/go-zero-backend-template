@@ -217,6 +217,7 @@ func verifyPaymentsStandaloneRuntime(t *testing.T, productDir, binDir, runtimeDi
 		}
 	}
 
+	t.Chdir(productDir)
 	cluster := pgtest.Start(t)
 	cluster.Prepare(t, "payments", "app,worker")
 	cluster.Prepare(t, "provider", "app")
