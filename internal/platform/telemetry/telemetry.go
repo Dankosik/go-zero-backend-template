@@ -2,7 +2,9 @@ package telemetry
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"math"
 	"net"
@@ -110,7 +112,10 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 	if cfg.ExportIntervalMs > 0 {
 		interval = time.Duration(cfg.ExportIntervalMs) * time.Millisecond
 	}
-	res := resource.NewSchemaless(attribute.String("service.name", serviceName))
+	res := resource.NewSchemaless(
+		attribute.String("service.name", serviceName),
+		attribute.String("service.instance.id", newInstanceID()),
+	)
 	traceExp, err := otlptracehttp.New(ctx,
 		otlptracehttp.WithEndpoint(cfg.Endpoint),
 		otlptracehttp.WithHTTPClient(client),
@@ -192,4 +197,10 @@ func ValidServiceName(name string) bool {
 		}
 	}
 	return true
+}
+
+func newInstanceID() string {
+	var raw [16]byte
+	_, _ = rand.Read(raw[:])
+	return hex.EncodeToString(raw[:])
 }
