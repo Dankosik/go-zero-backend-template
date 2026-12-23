@@ -431,7 +431,7 @@ func verifyAdoptedPublicationRepair(t *testing.T, cluster *pgtest.Cluster, serve
 	writeApproval(eventsrepair.ActionRetry, "mail_not_sent")
 	retryReport := runAdoptedJSON[eventsrepair.Report](t, bin, "-f", cfgPath)
 	if retryReport.JobID != jobID || retryReport.Action != eventsrepair.ActionRetry ||
-		retryReport.NextAction != eventsrepair.NextMonitorRelay {
+		retryReport.EligibleForRetry || retryReport.NextAction != eventsrepair.NextMonitorRelay {
 		t.Fatalf("adopted publication-repair retry report = %+v", retryReport)
 	}
 
