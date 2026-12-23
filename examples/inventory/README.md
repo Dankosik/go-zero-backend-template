@@ -20,7 +20,9 @@ Inventory owns fungible stock quantities (`available bigint >= 0`), individual h
 
 ## Copy into a product
 
-Start at the repository root with Go from `go.mod` on `PATH`.
+### Standalone Inventory
+
+Start at the repository root with Go from `go.mod` on `PATH`. This path needs only an application role and a migrator. For payment events, use the [two-service recipe](#inventory-and-payments-saga) in a fresh directory.
 
 ```sh
 set -e
@@ -51,7 +53,53 @@ go build -mod=readonly -o "$bin/migrate" "./$app/cmd/migrate"
 (cd "$app" && "$bin/migrate" --plan)
 ```
 
-Supply your own `stock.Authorizer`, caller authentication (`handler.Authenticate`), stock catalog seeding and server wiring (`web.NewProtectedWithMiddleware` or `peer.NewTLSServer`). Provision PostgreSQL with [deploy/postgres.sql](../../deploy/postgres.sql) (`-v owner=inventory -v roles=app`, or `-v roles=app,worker` when adopting `events/`) and run `"$bin/migrate"` from `$app` under `inventory_migrator` (`search_path = app, pg_temp`), which applies migrations and runs `verify.sql`, before granting `CONNECT` to `inventory_app` (and `inventory_worker` for `events/`).
+Supply your own `stock.Authorizer`, caller authentication (`handler.Authenticate`), stock catalog seeding and server wiring (`web.NewProtectedWithMiddleware`). Provision PostgreSQL with [deploy/postgres.sql](../../deploy/postgres.sql) using `-v owner=inventory -v roles=app`. Set `DATA_ADDRESS`, `DATA_CA_FILE` and `DATA_PASSWORD_FILE` for `inventory_migrator`. Run `(cd "$app" && "$bin/migrate")` to apply the schema and run `verify.sql` before granting `CONNECT` on `inventory` to `inventory_app`.
+
+### Inventory and Payments Saga
+
+Start again at the template root with the pinned Go and Buf tools available. The [adoption test](../../tests/adoption/saga_adoption_test.go) copies both services, their unit tests and the selected platform sources. The only generated binding is the [Payments event](../payments/events/api/events/payments/events/v1/payment_outcome.proto). Rewrite both Go imports and the Buf module mapping before generating it. The HTTP wiring is handwritten and needs no goctl step.
+
+```sh
+set -e
+just tools
+export PATH="$PWD/.tools/bin:$PATH" GOENV=off GOFLAGS='' GOWORK=off GOTOOLCHAIN=local
+product=$(mktemp -d)
+bin=$(mktemp -d)
+mkdir -p "$product/services" "$product/internal/platform" "$product/deploy"
+cp LICENSE go.mod go.sum "$product/"
+cp deploy/postgres.sql "$product/deploy/"
+tar -C examples --exclude='*/integration' --exclude='payments/events/gen' -cf - inventory payments |
+  tar -C "$product/services" -xf -
+tar -C internal/platform --exclude='*_test.go' -cf - endpoint event idempotency \
+  inbox/consume inbox/reconcile inbox/redrive jetstream jobs outbox/record outbox/relay \
+  postgres recovery runtime telemetry web | tar -C "$product/internal/platform" -xf -
+cd "$product"
+go mod edit -module=example.org/acme
+find services internal \( -name '*.go' -o -name buf.gen.yaml \) -exec perl -pi -e \
+  's!example\.com/backend/examples/(inventory|payments)!example.org/acme/services/$1!g; s!example\.com/backend/!example.org/acme/!g' {} +
+(cd services/payments/events && buf generate api/events)
+go mod tidy
+go mod verify
+go test -mod=readonly -race -count=1 ./services/...
+for owner in inventory payments; do
+  go build -mod=readonly -o "$bin/$owner-migrate" "./services/$owner/events/cmd/migrate"
+done
+go build -mod=readonly -o "$bin/" ./services/payments/cmd/api \
+  ./services/payments/events/cmd/worker ./services/payments/events/cmd/relay \
+  ./services/payments/events/cmd/payment-recover ./services/inventory/events/cmd/subscriber \
+  ./services/inventory/events/cmd/inbox-reconcile ./services/inventory/events/cmd/inbox-redrive
+```
+
+Provision each database separately with `deploy/postgres.sql`, set login passwords and supply the endpoint, CA and matching migrator password file as above. Run each binary from its service root so it reads both `migrations/` and `events/migrations/` and checks both `verify.sql` files. Grant runtime `CONNECT` only after successful verification, scoped to the matching database.
+
+| Provisioning arguments | Migrator and working directory | Runtime roles and event tables |
+| --- | --- | --- |
+| `-v owner=inventory -v roles=app,worker` | [Inventory](events/cmd/migrate/main.go) as `inventory_migrator` via `(cd services/inventory && "$bin/inventory-migrate")` | `inventory_app` serves requests. `inventory_worker` records `app.inbox` and applies stock decisions without River. |
+| `-v owner=payments -v roles=app,worker` | [Payments](../payments/events/cmd/migrate/main.go) as `payments_migrator` via `(cd services/payments && "$bin/payments-migrate")` | `payments_app` enqueues payments. `payments_worker` runs River and records `app.outbox_publication`. |
+
+Provision a JetStream limits stream `PAYMENTS` for `payments.outcome.v1` and a durable pull consumer `INVENTORY_PAYMENT_OUTCOME` filtered to that subject. Use explicit acknowledgements, deliver-all and the [consumer limits](../../internal/platform/jetstream/delivery.go). The [test broker](../../tests/fixtures/broker/server.go) adapts [disposable configurations](../../deploy/nats/testdata/) for this topology. Supply separate mTLS identities for publishing, consuming and recovery, each with its own inbox prefix. Keep `inventory.payment_outcome` stable across restarts and change the generation when replacing stream history.
+
+Use the [Payments event commands](../payments/README.md#monolith-and-microservices-wiring) and the [Inventory subscriber](events/cmd/subscriber/subscriber.yaml). Pass product configuration paths with `-f` because the built-in paths refer to the template. The product owns user authorization, stock seeding, provider credentials and the decision to start a payment for a specific hold.
 
 ## Verify in the template
 
