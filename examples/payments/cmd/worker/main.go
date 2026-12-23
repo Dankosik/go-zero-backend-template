@@ -27,6 +27,7 @@ func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	defer client.CloseIdleConnections()
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := payworker.CheckAccess(startup, pool); err != nil {

@@ -10,11 +10,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -81,6 +83,10 @@ type Client struct {
 	http              *http.Client
 }
 
+func (Client) String() string        { return "[redacted]" }
+func (Client) GoString() string      { return "httpprovider.Client{[redacted]}" }
+func (*Client) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
 func New(cfg Config) (*Client, error) {
 	name := cmp.Or(cfg.ProviderName, defaultProviderName)
 	if !accountPattern.MatchString(name) {
@@ -107,7 +113,7 @@ func New(cfg Config) (*Client, error) {
 		return nil, jobs.ErrConfig
 	}
 	apiKey, err := secretfile.Read(cfg.APIKeyFile)
-	if err != nil {
+	if err != nil || !strict.CleanText(apiKey) {
 		return nil, jobs.ErrConfig
 	}
 	var roots *x509.CertPool
@@ -130,16 +136,18 @@ func New(cfg Config) (*Client, error) {
 		lagGrace = time.Duration(cfg.LookupLagGraceMillis) * time.Millisecond
 	}
 	timeout := cfg.Timeout()
+	connectTimeout := min(time.Second, timeout)
 	transport := &http.Transport{
+		Proxy: nil,
 		DialContext: (&net.Dialer{
-			Timeout:   time.Second,
+			Timeout:   connectTimeout,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			RootCAs:    roots,
 		},
-		TLSHandshakeTimeout:   time.Second,
+		TLSHandshakeTimeout:   connectTimeout,
 		ResponseHeaderTimeout: timeout,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          16,
@@ -170,6 +178,13 @@ func (c *Client) Timeout() time.Duration {
 		return 0
 	}
 	return c.timeout
+}
+
+func (c *Client) CloseIdleConnections() {
+	if c == nil || c.http == nil {
+		return
+	}
+	c.http.CloseIdleConnections()
 }
 
 func (c *Client) Capabilities() provider.Capabilities {
@@ -213,8 +228,9 @@ type apiError struct {
 }
 
 func (c *Client) PrepareCharge(req provider.ChargeRequest) (provider.OutboundCharge, error) {
-	if c == nil || c.http == nil || req.PaymentID == "" || req.ReservationID == "" ||
-		req.AmountMinor <= 0 || !payenqueue.ValidCurrency(req.Currency) || strings.TrimSpace(req.PaymentToken) == "" {
+	if c == nil || c.http == nil || !strict.CleanBounded(req.PaymentID, provider.MaxProviderChargeIDBytes) || req.ReservationID == "" ||
+		req.AmountMinor <= 0 || !payenqueue.ValidCurrency(req.Currency) || strings.TrimSpace(req.PaymentToken) == "" ||
+		!strict.CleanOptionalTrimmed(req.AttemptID, provider.MaxProviderChargeIDBytes) {
 		return provider.OutboundCharge{}, &provider.Error{
 			Kind: provider.OutcomeRejectedPermanent,
 			Code: payenqueue.ErrRejected,
@@ -250,20 +266,102 @@ func (c *Client) PrepareCharge(req provider.ChargeRequest) (provider.OutboundCha
 	}, nil
 }
 
+type bodyReadTracker struct {
+	r    *bytes.Reader
+	read *atomic.Bool
+}
+
+func (b *bodyReadTracker) Read(p []byte) (int, error) {
+	b.read.Store(true)
+	return b.r.Read(p)
+}
+
+type dispatchObservation struct {
+	getConnCalls atomic.Int32
+	gotConn      atomic.Bool
+	tlsSucceeded atomic.Bool
+	tlsFailed    atomic.Bool
+	wrote        atomic.Bool
+	bodyRead     atomic.Bool
+}
+
+func (o *dispatchObservation) clientTrace() *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		GetConn: func(string) {
+			o.getConnCalls.Add(1)
+		},
+		GotConn: func(httptrace.GotConnInfo) {
+			o.gotConn.Store(true)
+		},
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+			if err != nil {
+				o.tlsFailed.Store(true)
+				return
+			}
+			o.tlsSucceeded.Store(true)
+		},
+		WroteHeaders: func() {
+			o.wrote.Store(true)
+		},
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			o.wrote.Store(true)
+		},
+		GotFirstResponseByte: func() {
+			o.wrote.Store(true)
+		},
+	}
+}
+
+func (o *dispatchObservation) preSendProven(err error) bool {
+	if o == nil || o.gotConn.Load() || o.wrote.Load() || o.bodyRead.Load() || o.tlsSucceeded.Load() || o.getConnCalls.Load() != 1 {
+		return false
+	}
+	return isDialError(err) || isTLSHandshakeError(err) || o.tlsFailed.Load()
+}
+
+func classifySendError(err error, obs *dispatchObservation) error {
+	if obs.preSendProven(err) {
+		return &provider.Error{
+			Kind: provider.OutcomeUnavailablePreSend,
+			Code: payenqueue.ErrProviderUnavailable,
+		}
+	}
+	return &provider.Error{
+		Kind: provider.OutcomeUnconfirmed,
+		Code: payenqueue.ErrUnconfirmed,
+	}
+}
+
 func (c *Client) sendCharge(ctx context.Context, idemKey, attemptID string, body []byte) (provider.ChargeResult, error) {
-	var wrote atomic.Bool
-	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GetConn:      func(string) { wrote.Store(false) },
-		WroteHeaders: func() { wrote.Store(true) },
-		WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Store(true) },
-	})
-	httpReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, c.baseURL+"/v1/charges", bytes.NewReader(body))
+	if c == nil || c.http == nil {
+		return provider.ChargeResult{}, &provider.Error{
+			Kind: provider.OutcomeUnavailablePreSend,
+			Code: payenqueue.ErrProviderUnavailable,
+		}
+	}
+	if ctx == nil || len(body) == 0 {
+		return provider.ChargeResult{}, &provider.Error{
+			Kind: provider.OutcomeRejectedPermanent,
+			Code: payenqueue.ErrRejected,
+		}
+	}
+	if ctx.Err() != nil {
+		return provider.ChargeResult{}, &provider.Error{
+			Kind: provider.OutcomeUnavailablePreSend,
+			Code: payenqueue.ErrProviderUnavailable,
+		}
+	}
+	obs := &dispatchObservation{}
+	traceCtx := httptrace.WithClientTrace(ctx, obs.clientTrace())
+	bodyReader := &bodyReadTracker{r: bytes.NewReader(body), read: &obs.bodyRead}
+	httpReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, c.baseURL+"/v1/charges", bodyReader)
 	if err != nil {
 		return provider.ChargeResult{}, &provider.Error{
 			Kind: provider.OutcomeRejectedPermanent,
 			Code: payenqueue.ErrRejected,
 		}
 	}
+	httpReq.ContentLength = int64(len(body))
 	httpReq.GetBody = nil
 	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 	httpReq.Header.Set("Content-Type", "application/json")
@@ -276,16 +374,7 @@ func (c *Client) sendCharge(ctx context.Context, idemKey, attemptID string, body
 
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
-		if !wrote.Load() || isDialError(err) {
-			return provider.ChargeResult{}, &provider.Error{
-				Kind: provider.OutcomeUnavailablePreSend,
-				Code: payenqueue.ErrProviderUnavailable,
-			}
-		}
-		return provider.ChargeResult{}, &provider.Error{
-			Kind: provider.OutcomeUnconfirmed,
-			Code: payenqueue.ErrUnconfirmed,
-		}
+		return provider.ChargeResult{}, classifySendError(err, obs)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -321,7 +410,9 @@ func (c *Client) Inquire(ctx context.Context, paymentID, providerChargeID string
 }
 
 func (c *Client) inquireByID(ctx context.Context, paymentID, providerChargeID string) (provider.InquiryResult, error) {
-	if providerChargeID == "." || providerChargeID == ".." || strings.ContainsAny(providerChargeID, "/?#\r\n\x00") {
+	if !strict.CleanBounded(providerChargeID, provider.MaxProviderChargeIDBytes) ||
+		providerChargeID == "." || providerChargeID == ".." ||
+		strings.ContainsAny(providerChargeID, `/\?#`) {
 		return provider.InquiryResult{}, &provider.Error{
 			Kind: provider.OutcomeConflict,
 			Code: payenqueue.ErrConflict,
@@ -460,22 +551,26 @@ func invalidReply() *provider.Error {
 }
 
 func (c *Client) parseCharge(wc wireCharge, replayed bool) (provider.ChargeResult, error) {
-	if !cleanWireField(wc.ID) || !cleanWireField(wc.MerchantRef) ||
+	if !strict.CleanBounded(wc.ID, provider.MaxProviderChargeIDBytes) ||
+		!strict.CleanBounded(wc.MerchantRef, provider.MaxProviderChargeIDBytes) ||
 		wc.AmountMinor <= 0 || len(wc.Currency) != 3 {
-		return provider.ChargeResult{}, invalidReply()
-	}
-	if wc.DeclineCode != "" && !cleanWireField(wc.DeclineCode) {
 		return provider.ChargeResult{}, invalidReply()
 	}
 	var status provider.ChargeStatus
 	switch wc.Status {
 	case string(provider.StatusProcessing):
+		if wc.DeclineCode != "" {
+			return provider.ChargeResult{}, invalidReply()
+		}
 		status = provider.StatusProcessing
 	case string(provider.StatusSucceeded):
+		if wc.DeclineCode != "" {
+			return provider.ChargeResult{}, invalidReply()
+		}
 		status = provider.StatusSucceeded
 	case string(provider.StatusDeclined):
 		status = provider.StatusDeclined
-		if !cleanWireField(wc.DeclineCode) {
+		if !strict.CleanBounded(wc.DeclineCode, provider.MaxDeclineCodeBytes) {
 			return provider.ChargeResult{}, invalidReply()
 		}
 	default:
@@ -536,10 +631,6 @@ func classifyInquiryFailure(status int) error {
 	}
 }
 
-func cleanWireField(s string) bool {
-	return strict.CleanBounded(s, provider.MaxDeclineCodeBytes)
-}
-
 func isDialError(err error) bool {
 	if opErr, ok := errors.AsType[*net.OpError](err); ok && opErr.Op == "dial" {
 		return true
@@ -548,13 +639,39 @@ func isDialError(err error) bool {
 	return dnsErr
 }
 
+func isTLSHandshakeError(err error) bool {
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.SystemRootsError](err); ok {
+		return true
+	}
+	_, recordErr := errors.AsType[tls.RecordHeaderError](err)
+	return recordErr
+}
+
 func validateBaseURL(raw string) (string, error) {
-	if strings.ContainsAny(raw, "|?# \t\r\n") || strings.ContainsFunc(raw, unicode.IsControl) {
+	if strings.ContainsAny(raw, "|?#") || strings.ContainsFunc(raw, unicode.IsSpace) || strings.ContainsFunc(raw, unicode.IsControl) {
 		return "", errors.New("invalid base url")
 	}
 	u, err := url.Parse(raw)
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || strings.HasSuffix(u.Host, ":") {
 		return "", errors.New("invalid base url")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 || port[0] == '0' {
+			return "", errors.New("invalid base url")
+		}
 	}
 	u.Scheme = "https"
 	u.Host = strings.ToLower(u.Host)
