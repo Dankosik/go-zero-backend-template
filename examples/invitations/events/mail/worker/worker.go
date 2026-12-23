@@ -30,8 +30,6 @@ type Config struct {
 	Telemetry   *telemetry.Config
 }
 
-func (c *Config) TelemetryConfig() *telemetry.Config { return c.Telemetry }
-
 func RunWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 	transport, err := resend.New(cfg.Mail)
 	if err != nil {

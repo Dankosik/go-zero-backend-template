@@ -23,13 +23,6 @@ type Config struct {
 	Telemetry *telemetry.Config
 }
 
-func (c *Config) TelemetryConfig() *telemetry.Config {
-	if c == nil {
-		return nil
-	}
-	return c.Telemetry
-}
-
 type Local struct {
 	CheckAccess func(context.Context, *pgxpool.Pool) error
 	PrepareTx   func(context.Context, pgx.Tx, mailworker.Delivery) (mailworker.Prepared, error)
@@ -42,6 +35,7 @@ func (l Local) Main(owner, configFile string) {
 	}
 	jobs.MainWith(owner, configFile, mailworker.DefaultShutdown,
 		func(c *Config) postgres.Config { return c.Postgres },
+		func(c *Config) *telemetry.Config { return c.Telemetry },
 		run,
 	)
 }
