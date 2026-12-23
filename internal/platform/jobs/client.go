@@ -279,6 +279,21 @@ func isNilValue(val any) bool {
 	}
 }
 
+func CheckWorkerAccess(ctx context.Context, pool *pgxpool.Pool) error {
+	var allowed bool
+	err := pool.QueryRow(ctx, `SELECT has_table_privilege('app.river_job', 'SELECT')
+		AND (SELECT bool_and(has_column_privilege('app.river_job', col, 'UPDATE'))
+			FROM unnest(ARRAY['state','attempt','attempted_at','attempted_by',
+				'errors','finalized_at','metadata','scheduled_at']) AS col)`).Scan(&allowed)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return ErrAccess
+	}
+	return nil
+}
+
 func Run(ctx context.Context, pool *pgxpool.Pool, r *Registry) error {
 	if err := ctx.Err(); err != nil {
 		return err

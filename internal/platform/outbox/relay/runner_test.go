@@ -452,12 +452,13 @@ func TestRunWithPublisherFailClosedAndErrorClassification(t *testing.T) {
 	t.Run("check_access_deadline_and_error_classification", func(t *testing.T) {
 		var sawDeadline bool
 		var remaining time.Duration
+		denied := &pgconn.PgError{Code: pgerrcode.InsufficientPrivilege}
 		r := Runner{
 			CheckAccess: func(ctx context.Context, _ *pgxpool.Pool) error {
 				d, ok := ctx.Deadline()
 				sawDeadline = ok
 				remaining = time.Until(d)
-				return &pgconn.PgError{Code: pgerrcode.InsufficientPrivilege}
+				return denied
 			},
 			Authorize: noopAuthorize,
 			Register: func(*Worker) *jobs.Registry {
@@ -465,8 +466,8 @@ func TestRunWithPublisherFailClosedAndErrorClassification(t *testing.T) {
 				return nil
 			},
 		}
-		if err := r.RunWithPublisher(t.Context(), pool, noopPublish); !errors.Is(err, jobs.ErrAccess) {
-			t.Fatalf("42501 error = %v, want jobs.ErrAccess", err)
+		if err := r.RunWithPublisher(t.Context(), pool, noopPublish); !errors.Is(err, jobs.ErrAccess) || !errors.Is(err, denied) {
+			t.Fatalf("42501 error = %v, want jobs.ErrAccess and original SQL error", err)
 		}
 		if !sawDeadline || remaining <= 0 || remaining > startupTimeout {
 			t.Fatalf("unexpected startup deadline: ok=%v remaining=%v", sawDeadline, remaining)
@@ -562,18 +563,7 @@ func TestRunWithPublisherFailClosedAndErrorClassification(t *testing.T) {
 		}
 	})
 
-	t.Run("nil_registry_rejected", func(t *testing.T) {
-		r := Runner{
-			CheckAccess: noopCheckAccess,
-			Authorize:   noopAuthorize,
-			Register:    func(*Worker) *jobs.Registry { return nil },
-		}
-		if err := r.RunWithPublisher(t.Context(), pool, noopPublish); !errors.Is(err, jobs.ErrRegistry) {
-			t.Fatalf("nil registry = %v, want jobs.ErrRegistry", err)
-		}
-	})
-
-	t.Run("river_startup_failure_wrapped_as_err_startup_over_drain", func(t *testing.T) {
+	t.Run("river_access_query_failure_wrapped_as_err_startup_over_drain", func(t *testing.T) {
 		r := Runner{
 			CheckAccess: noopCheckAccess,
 			Authorize:   noopAuthorize,
@@ -758,7 +748,7 @@ func TestRunConfigYAMLTelemetryOrderAndNoBrokerDialOnAccessFailure(t *testing.T)
 		}
 	})
 
-	t.Run("observe_pool_unregistered_while_pool_open_on_jetstream_config_error", func(t *testing.T) {
+	t.Run("observe_pool_unregistered_while_pool_open_on_river_access_query_failure", func(t *testing.T) {
 		isolateRelayTelemetry(t)
 		addr, caPath, passPath := writeTestPGFixture(t)
 		reader := sdkmetric.NewManualReader()
@@ -786,8 +776,8 @@ func TestRunConfigYAMLTelemetryOrderAndNoBrokerDialOnAccessFailure(t *testing.T)
 			Postgres:  validPGConfig("orders", addr, caPath, passPath),
 			JetStream: broker.Config{URL: "http://not-tls:4222"},
 		}
-		if err := r.Run(t.Context(), cfg); !errors.Is(err, broker.ErrConfig) {
-			t.Fatalf("bad jetstream config Run = %v, want jetstream.ErrConfig", err)
+		if err := r.Run(t.Context(), cfg); !errors.Is(err, errStartup) || errors.Is(err, jobs.ErrAccess) {
+			t.Fatalf("unreachable PostgreSQL Run = %v, want startup failure before JetStream", err)
 		}
 		for _, wantMetric := range []string{"db_pool_connections", "db_pool_acquire_canceled_total", "db_pool_empty_wait_seconds_total"} {
 			if !observedDuringCheck[wantMetric] {
@@ -795,7 +785,7 @@ func TestRunConfigYAMLTelemetryOrderAndNoBrokerDialOnAccessFailure(t *testing.T)
 			}
 		}
 		if poolRef == nil || !isClosedPool(poolRef) {
-			t.Fatal("pool was not closed after jetstream config error")
+			t.Fatal("pool was not closed after River access query failure")
 		}
 		if after := collectPoolMetricNames(t, reader); len(after) != 0 {
 			t.Fatalf("pool metrics still emitted after Run exit: %v", after)

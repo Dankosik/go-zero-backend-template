@@ -302,6 +302,9 @@ func checkStartupAccess(
 	if err := checkAccess(startup, pool); err != nil {
 		return classifyAccessError(ctx, startup, err)
 	}
+	if err := jobs.CheckWorkerAccess(startup, pool); err != nil {
+		return classifyAccessError(ctx, startup, err)
+	}
 	return ctx.Err()
 }
 
@@ -310,10 +313,10 @@ func classifyAccessError(parent, startup context.Context, err error) error {
 		return parentErr
 	}
 	if errors.Is(err, jobs.ErrAccess) {
-		return jobs.ErrAccess
+		return err
 	}
 	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == pgerrcode.InsufficientPrivilege {
-		return jobs.ErrAccess
+		return fmt.Errorf("%w: %w", jobs.ErrAccess, err)
 	}
 	if errors.Is(err, outbox.ErrInvalid) {
 		return jobs.ErrRegistry

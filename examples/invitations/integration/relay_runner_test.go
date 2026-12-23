@@ -26,7 +26,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
@@ -236,32 +238,54 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 
 	t.Run("revoked_db_grant_skips_jetstream_releases_pool_and_recovers", func(t *testing.T) {
 		_, _, jobID := enqueueInvitation(t)
-		_, err := invAdmin.Exec(ctx, "REVOKE SELECT (binding) ON app.outbox_publication FROM invitations_worker")
-		check(t, err)
-		defer func() {
-			_, _ = invAdmin.Exec(context.Background(), "GRANT SELECT (binding) ON app.outbox_publication TO invitations_worker")
-		}()
-
-		_, pgBefore := pgSessions(t)
-		_, natsBefore := natsProxy.Stats()
-		if err := relayworker.Relay().Run(ctx, baseCfg); !errors.Is(err, jobs.ErrAccess) {
-			t.Fatalf("Run with revoked grant = %v, want jobs.ErrAccess", err)
-		}
-		awaitReleased(t, pgBefore+1, func(total int64) bool { return total == natsBefore })
-		expectJobUntouched(t, jobID)
-
 		recovery := connect(t, brokerSrv, broker.Recovery)
 		stream, err := recovery.JS.Stream(ctx, contract.Stream)
 		check(t, err)
+		for _, tc := range []struct{ name, grant string }{
+			{"publication", "SELECT (binding) ON app.outbox_publication"},
+			{"read_job", "SELECT ON app.river_job"},
+			{"claim_job", "UPDATE (attempted_by) ON app.river_job"},
+			{"complete_job", "UPDATE (metadata) ON app.river_job"},
+		} {
+			if !t.Run(tc.name, func(t *testing.T) {
+				_, err := invAdmin.Exec(ctx, "REVOKE "+tc.grant+" FROM invitations_worker")
+				check(t, err)
+				defer func() {
+					_, err := invAdmin.Exec(ctx, "GRANT "+tc.grant+" TO invitations_worker")
+					check(t, err)
+				}()
+
+				_, pgBefore := pgSessions(t)
+				_, natsBefore := natsProxy.Stats()
+				probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+				defer cancel()
+				runErr := relayworker.Relay().Run(probe, baseCfg)
+				info, err := stream.Info(ctx)
+				check(t, err)
+				if info.State.Msgs != 0 {
+					t.Fatalf("revoked relay published %d messages, Run = %v", info.State.Msgs, runErr)
+				}
+				if !errors.Is(runErr, jobs.ErrAccess) {
+					t.Fatalf("Run with revoked grant = %v, want jobs.ErrAccess", runErr)
+				}
+				awaitReleased(t, pgBefore+1, func(total int64) bool { return total == natsBefore })
+				expectJobUntouched(t, jobID)
+			}) {
+				return
+			}
+		}
+		_, err = invAdmin.Exec(ctx, "REVOKE UPDATE (kind, max_attempts) ON app.river_job FROM invitations_worker")
+		check(t, err)
+		defer func() {
+			_, err := invAdmin.Exec(ctx, "GRANT UPDATE (kind, max_attempts) ON app.river_job TO invitations_worker")
+			check(t, err)
+		}()
+		deliverAndStop(t, baseCfg, jobID)
 		info, err := stream.Info(ctx)
 		check(t, err)
-		if info.State.Msgs != 0 {
-			t.Fatalf("revoked relay published %d messages", info.State.Msgs)
+		if info.State.Msgs != 1 {
+			t.Fatalf("after restoring access got %d messages, want one", info.State.Msgs)
 		}
-
-		_, err = invAdmin.Exec(ctx, "GRANT SELECT (binding) ON app.outbox_publication TO invitations_worker")
-		check(t, err)
-		deliverAndStop(t, baseCfg, jobID)
 	})
 
 	t.Run("invalid_config_and_broker_outage_preserve_obligation_and_deliver_to_subscriber", func(t *testing.T) {
@@ -325,6 +349,37 @@ func TestInvitationRelayRunnerLifecycle(t *testing.T) {
 
 	t.Run("partial_startup_cancel_caller_deadline_and_unknown_kind", func(t *testing.T) {
 		_, _, jobID := enqueueInvitation(t)
+
+		t.Run("river_access_sql_error", func(t *testing.T) {
+			_, err := invAdmin.Exec(ctx, "ALTER TABLE app.river_job RENAME TO unavailable_river_job")
+			check(t, err)
+			_, pgBefore := pgSessions(t)
+			_, natsBefore := natsProxy.Stats()
+			runErr := relayworker.Relay().Run(ctx, baseCfg)
+			_, err = invAdmin.Exec(ctx, "ALTER TABLE app.unavailable_river_job RENAME TO river_job")
+			check(t, err)
+			pg, ok := errors.AsType[*pgconn.PgError](runErr)
+			if !ok || pg.Code != pgerrcode.UndefinedTable || errors.Is(runErr, jobs.ErrAccess) || ctx.Err() != nil {
+				t.Fatalf("missing River table returned %v, want the original undefined table error", runErr)
+			}
+			awaitReleased(t, pgBefore+1, func(total int64) bool { return total == natsBefore })
+			expectJobUntouched(t, jobID)
+		})
+
+		t.Run("nil_registry_rejected", func(t *testing.T) {
+			pool, err := pgxpool.New(ctx, cluster.DSN("invitations_worker"))
+			check(t, err)
+			defer pool.Close()
+			r := relayworker.Relay()
+			r.Register = func(*relay.Worker) *jobs.Registry { return nil }
+			publish := func(context.Context, string, *nats.Msg) (*js.PubAck, error) {
+				return nil, errors.New("unexpected publish")
+			}
+			if err := r.RunWithPublisher(ctx, pool, publish); !errors.Is(err, jobs.ErrRegistry) {
+				t.Fatalf("nil registry = %v, want jobs.ErrRegistry", err)
+			}
+			expectJobUntouched(t, jobID)
+		})
 
 		t.Run("cancel_during_check_access", func(t *testing.T) {
 			_, pgBefore := pgSessions(t)
