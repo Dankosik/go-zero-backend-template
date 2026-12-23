@@ -71,7 +71,7 @@ cp deploy/postgres.sql "$product/deploy/"
 tar -C examples --exclude='*/integration' --exclude='payments/events/gen' -cf - inventory payments |
   tar -C "$product/services" -xf -
 tar -C internal/platform --exclude='*_test.go' -cf - endpoint event idempotency \
-  inbox/consume inbox/reconcile inbox/redrive jetstream jobs outbox/record outbox/relay \
+  inbox/consume inbox/runner inbox/reconcile inbox/redrive jetstream jobs outbox/record outbox/relay \
   postgres recovery runtime secretfile telemetry tlsroots web | tar -C "$product/internal/platform" -xf -
 cd "$product"
 go mod edit -module=example.org/acme

@@ -37,6 +37,7 @@ import (
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/inbox/consume"
+	"example.com/backend/internal/platform/inbox/runner"
 	"example.com/backend/internal/platform/jobs"
 	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
@@ -268,11 +269,27 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	resendClient, err := resend.New(mailSrv.Config("Invitations <no-reply@example.test>"))
 	check(t, err)
 
+	mailRunner := runner.Subscriber{
+		Owner:       "mail",
+		ServiceName: "mail-subscriber",
+		Stream:      contract.Stream,
+		Subject:     contract.Created.Subject,
+		CheckAccess: mailsub.CheckAccess,
+		Apply:       func(string) (inbox.Apply, error) { return mailsub.NewApply() },
+	}
+	mailRunnerConfig := func() runner.Config {
+		return runner.Config{
+			Postgres:        cluster.Config("mail_worker"),
+			JetStream:       brokerSrv.Config(broker.MailSubscriber),
+			LogicalConsumer: mailsub.LogicalConsumer,
+			Durable:         mailsub.DefaultDurable,
+			Generation:      "g1",
+		}
+	}
+
 	_, err = mailAdmin.Exec(ctx, "REVOKE SELECT ON app.mail_deliveries FROM mail_worker")
 	check(t, err)
-	grantSub, err := mailSubClient.Bind(ctx, contract.Stream, "MAIL_INVITATION_CREATED", contract.Created.Subject, inbox.HandlerBudget)
-	check(t, err)
-	if err := mailsub.Run(ctx, mailWorkerPool, grantSub, "mail.invitation_created", "g1"); !errors.Is(err, mailsub.ErrAccess) {
+	if err := mailRunner.Run(ctx, mailRunnerConfig()); !errors.Is(err, mailsub.ErrAccess) {
 		t.Fatalf("subscriber without SELECT on mail_deliveries returned %v, want ErrAccess", err)
 	}
 	if err := mailwkr.Run(ctx, mailWorkerPool, resendClient, sourceClient, 1, 1500*time.Millisecond, 2*time.Second); !errors.Is(err, jobs.ErrAccess) {
@@ -291,12 +308,9 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	}
 	runSubscriberUntil := func(cond string, args ...any) {
 		t.Helper()
-		subClient := connect(t, brokerSrv, broker.MailSubscriber)
-		sub, err := subClient.Bind(ctx, contract.Stream, "MAIL_INVITATION_CREATED", contract.Created.Subject, inbox.HandlerBudget)
-		check(t, err)
 		run, stop := context.WithCancel(ctx)
 		done := make(chan error, 1)
-		go func() { done <- mailsub.Run(run, mailWorkerPool, sub, "mail.invitation_created", "g1") }()
+		go func() { done <- mailRunner.Run(run, mailRunnerConfig()) }()
 		defer func() { stop(); check(t, <-done) }()
 		awaitSQL(t, ctx, mailAdmin, cond, args...)
 	}
@@ -526,7 +540,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	runSubLost, stopSubLost := context.WithCancel(ctx)
 	subLostDone := make(chan error, 1)
 	go func() {
-		subLostDone <- mailsub.Run(runSubLost, mailWorkerPool, mailSubInfo, "mail.invitation_created", "g1")
+		subLostDone <- mailRunner.Run(runSubLost, mailRunnerConfig())
 	}()
 	awaitCond(t, ctx, "both sequences acknowledged", func() bool {
 		info, err := mailSubInfo.Info(ctx)
@@ -623,7 +637,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	runRedeliv, stopRedeliv := context.WithCancel(ctx)
 	redelivDone := make(chan error, 1)
 	go func() {
-		redelivDone <- mailsub.Run(runRedeliv, mailWorkerPool, postSubCheck, "mail.invitation_created", "g1")
+		redelivDone <- mailRunner.Run(runRedeliv, mailRunnerConfig())
 	}()
 	awaitCond(t, ctx, "post-commit redelivery acknowledged", func() bool {
 		cur, err := postSubCheck.Info(ctx)
@@ -872,6 +886,82 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		WHERE d.delivery_id=$1`, revokedPostDelID)
 	if mailSrv.Calls() != callsBeforeRevokedPost {
 		t.Fatalf("revoked-after-uncertain made %d extra provider calls, want 0", mailSrv.Calls()-callsBeforeRevokedPost)
+	}
+
+	subBin := filepath.Join(certDir, "mail-subscriber")
+	build = exec.CommandContext(ctx, "go", "build", "-mod=readonly", "-o", subBin, "../events/mail/cmd/subscriber")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build mail subscriber: %v\n%s", err, out)
+	}
+	subCfgRaw, err := json.Marshal(map[string]any{
+		"Postgres":        cluster.Config("mail_worker"),
+		"JetStream":       brokerSrv.Config(broker.MailSubscriber),
+		"LogicalConsumer": mailsub.LogicalConsumer,
+		"Durable":         mailsub.DefaultDurable,
+		"Generation":      "g1",
+	})
+	check(t, err)
+	subCfgPath := filepath.Join(certDir, "mail-subscriber.yaml")
+	check(t, os.WriteFile(subCfgPath, subCfgRaw, 0o600))
+
+	const cmdSubEmail = "cmd-sub@example.test"
+	cmdSubID := postInvitation(uuid.NewString(), cmdSubEmail)
+	var cmdSubEventID string
+	check(t, invAdmin.QueryRow(ctx, `SELECT args->>'event_id' FROM app.river_job
+		WHERE queue='publish' AND args#>>'{immutable_attributes,ce-subject,0}'=$1`, cmdSubID).Scan(&cmdSubEventID))
+	runRelayUntil(publisher2.Publish, `SELECT state='completed' FROM app.river_job WHERE args->>'event_id'=$1`, cmdSubEventID)
+
+	provisioner2 := connect(t, brokerSrv, broker.Provisioner)
+	mailSubObs, err := provisioner2.JS.Consumer(ctx, contract.Stream, mailsub.DefaultDurable)
+	check(t, err)
+	infoBeforeCmd, err := mailSubObs.Info(ctx)
+	check(t, err)
+	if infoBeforeCmd.NumPending != 1 {
+		t.Fatalf("expected 1 pending delivery for mail-subscriber binary, got %+v", infoBeforeCmd)
+	}
+
+	_, err = mailAdmin.Exec(ctx, "REVOKE SELECT ON app.mail_deliveries FROM mail_worker")
+	check(t, err)
+	t.Cleanup(func() {
+		_, _ = mailAdmin.Exec(context.Background(), "GRANT SELECT ON app.mail_deliveries TO mail_worker")
+	})
+	deniedOut, err := exec.CommandContext(ctx, subBin, "-f", subCfgPath).CombinedOutput()
+	if err == nil || !strings.Contains(string(deniedOut), mailsub.ErrAccess.Error()) || strings.Contains(string(deniedOut), "mail_subscriber_ready") {
+		t.Fatalf("mail-subscriber with revoked SELECT got err=%v out=%q", err, deniedOut)
+	}
+	infoAfterDenied, err := mailSubObs.Info(ctx)
+	check(t, err)
+	if infoAfterDenied.Delivered.Consumer != infoBeforeCmd.Delivered.Consumer || infoAfterDenied.NumPending != 1 || infoAfterDenied.NumAckPending != 0 {
+		t.Fatalf("revoked mail-subscriber consumed or pulled message: before=%+v after=%+v", infoBeforeCmd, infoAfterDenied)
+	}
+
+	_, err = mailAdmin.Exec(ctx, "GRANT SELECT ON app.mail_deliveries TO mail_worker")
+	check(t, err)
+	subProc := &childProc{cmd: exec.Command(subBin, "-f", subCfgPath)}
+	subProc.cmd.Stdout, subProc.cmd.Stderr = &subProc.logs, &subProc.logs
+	check(t, subProc.cmd.Start())
+	t.Cleanup(func() {
+		if subProc.cmd != nil {
+			subProc.stop(t)
+		}
+	})
+	awaitSQL(t, ctx, mailAdmin, `SELECT (SELECT count(*)=1 FROM app.inbox WHERE event_id=$1)
+		AND (SELECT count(*)=1 FROM app.mail_deliveries WHERE source_id=$2 AND status='pending')`, cmdSubEventID, cmdSubID)
+	awaitCond(t, ctx, "mail-subscriber binary acknowledged delivery", func() bool {
+		cur, err := mailSubObs.Info(ctx)
+		return err == nil && cur.Delivered.Consumer == infoBeforeCmd.Delivered.Consumer+1 && cur.NumPending == 0 && cur.NumAckPending == 0
+	})
+	subLogs := subProc.stop(t)
+	readyIdx := strings.Index(subLogs, "mail_subscriber_ready")
+	stopIdx := strings.Index(subLogs, "mail_subscriber_stopping")
+	drainIdx := strings.Index(subLogs, "mail_subscriber_drained")
+	if readyIdx < 0 || stopIdx <= readyIdx || drainIdx <= stopIdx {
+		t.Fatalf("mail-subscriber binary lifecycle order mismatch:\n%s", subLogs)
+	}
+	cmdSubDelID := deliveryIDFor(cmdSubID)
+	runMailWorkerUntil(`SELECT status='accepted' AND attempt_count=1 FROM app.mail_deliveries WHERE delivery_id=$1`, cmdSubDelID)
+	if sent, ok := mailSrv.ByKey(cmdSubDelID); !ok || len(sent.To) != 1 || sent.To[0] != cmdSubEmail {
+		t.Fatalf("mail-subscriber binary email missing: ok=%v msg=%+v", ok, sent)
 	}
 }
 

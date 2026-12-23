@@ -13,8 +13,7 @@ import (
 func main() {
 	redrive.Main("inventory", redrive.Handler{
 		Apply: func(ctx context.Context, tx pgx.Tx, d inbox.Delivery) error {
-			principal := subscriber.ServicePrincipal(d.LogicalConsumer)
-			apply, err := subscriber.NewApply(principal, subscriber.AuthorizePrincipal(principal))
+			apply, err := subscriber.NewConsumerApply(d.LogicalConsumer)
 			if err != nil {
 				return inbox.ErrInvalid
 			}

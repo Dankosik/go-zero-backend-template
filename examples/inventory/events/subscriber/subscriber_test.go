@@ -190,8 +190,8 @@ func TestDecodeRejectsInvalidPayloadsAndEnvelopes(t *testing.T) {
 }
 
 func TestConstructorsAndAuthorizerFailClosed(t *testing.T) {
-	if subscriber.ServicePrincipal("") != uuid.Nil || subscriber.ServicePrincipal("   ") != uuid.Nil {
-		t.Fatal("empty logical consumer produced non-nil service principal")
+	if subscriber.ServicePrincipal("") != uuid.Nil || subscriber.ServicePrincipal("   ") != uuid.Nil || subscriber.ServicePrincipal(" inv ") != uuid.Nil {
+		t.Fatal("empty or padded logical consumer produced non-nil service principal")
 	}
 	p := subscriber.ServicePrincipal(subscriber.LogicalConsumer)
 	if p == uuid.Nil || p != subscriber.ServicePrincipal(subscriber.LogicalConsumer) {
@@ -206,11 +206,17 @@ func TestConstructorsAndAuthorizerFailClosed(t *testing.T) {
 	if _, err := subscriber.NewMatch(uuid.Nil); !errors.Is(err, subscriber.ErrConfig) {
 		t.Fatalf("NewMatch nil principal = %v, want ErrConfig", err)
 	}
-	if err := subscriber.Run(t.Context(), nil, nil, subscriber.LogicalConsumer, "g1", p, subscriber.AuthorizePrincipal(p)); !errors.Is(err, subscriber.ErrConfig) {
-		t.Fatalf("Run nil consumer = %v, want ErrConfig", err)
+	if _, err := subscriber.NewConsumerApply(""); !errors.Is(err, subscriber.ErrConfig) {
+		t.Fatalf("NewConsumerApply empty = %v, want ErrConfig", err)
 	}
-	if err := subscriber.Run(t.Context(), nil, nil, "   ", "g1", p, subscriber.AuthorizePrincipal(p)); !errors.Is(err, subscriber.ErrConfig) {
-		t.Fatalf("Run whitespace consumer = %v, want ErrConfig", err)
+	if _, err := subscriber.NewConsumerApply("   "); !errors.Is(err, subscriber.ErrConfig) {
+		t.Fatalf("NewConsumerApply whitespace = %v, want ErrConfig", err)
+	}
+	if _, err := subscriber.NewConsumerApply(" " + subscriber.LogicalConsumer + " "); !errors.Is(err, subscriber.ErrConfig) {
+		t.Fatalf("NewConsumerApply padded = %v, want ErrConfig", err)
+	}
+	if apply, err := subscriber.NewConsumerApply(subscriber.LogicalConsumer); err != nil || apply == nil {
+		t.Fatalf("NewConsumerApply valid = (%v, %v), want non-nil apply", apply, err)
 	}
 	auth := subscriber.AuthorizePrincipal(p)
 	tenant := uuid.Must(uuid.NewV7())

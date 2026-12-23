@@ -1738,32 +1738,6 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 			t.Fatalf("wrong role startup got err=%v out=%q", err, roleOut)
 		}
 
-		if _, err := e.invAdmin.Exec(ctx, "REVOKE UPDATE (available) ON app.stock_item FROM inventory_worker"); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			_, _ = e.invAdmin.Exec(context.Background(), "GRANT UPDATE (available) ON app.stock_item TO inventory_worker")
-		})
-		accessOut, err := exec.CommandContext(ctx, e.invSubBin, "-f", e.inventorySubscriberConfig(t)).CombinedOutput()
-		if err == nil || !strings.Contains(string(accessOut), subscriber.ErrAccess.Error()) {
-			t.Fatalf("revoked grant startup got err=%v out=%q", err, accessOut)
-		}
-		if _, err := e.invAdmin.Exec(ctx, "GRANT UPDATE (available) ON app.stock_item TO inventory_worker"); err != nil {
-			t.Fatal(err)
-		}
-
-		wrongDurableCfg := writeJSONConfig(t, "wrong-durable.yaml", map[string]any{
-			"Postgres":        e.cluster.Config("inventory_worker"),
-			"JetStream":       e.brk.Config(broker.Subscriber),
-			"LogicalConsumer": subscriber.LogicalConsumer,
-			"Durable":         "DOES_NOT_EXIST",
-			"Generation":      "g1",
-		})
-		durOut, err := exec.CommandContext(ctx, e.invSubBin, "-f", wrongDurableCfg).CombinedOutput()
-		if err == nil || strings.TrimSpace(string(durOut)) != "inventory subscriber failed "+jetstream.ErrUnavailable.Error() {
-			t.Fatalf("wrong durable startup got err=%v out=%q", err, durOut)
-		}
-
 		sku := "SAGA-BUSY-STOP-1"
 		e.seedStock(t, ctx, tenant, sku, 1)
 		orderID := uuid.Must(uuid.NewV7())
@@ -1773,26 +1747,6 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-
-		if _, err := e.invAdmin.Exec(ctx, `CREATE OR REPLACE FUNCTION app.saga_busy_pause() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN
-			PERFORM pg_sleep(0.14);
-			RETURN NEW;
-		END;
-		$$`); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := e.invAdmin.Exec(ctx, `CREATE TRIGGER saga_busy_pause_trg
-			BEFORE INSERT ON app.stock_reservation_decision
-			FOR EACH ROW
-			WHEN (NEW.reservation_id = '`+rBusy.ID.String()+`'::uuid)
-			EXECUTE FUNCTION app.saga_busy_pause()`); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			_, _ = e.invAdmin.Exec(context.Background(), "DROP TRIGGER IF EXISTS saga_busy_pause_trg ON app.stock_reservation_decision")
-			_, _ = e.invAdmin.Exec(context.Background(), "DROP FUNCTION IF EXISTS app.saga_busy_pause()")
-		})
 
 		pBusy := uuid.Must(uuid.NewV7()).String()
 		busyEventID := uuid.Must(uuid.NewV7())
@@ -1823,6 +1777,58 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+
+		if _, err := e.invAdmin.Exec(ctx, "REVOKE UPDATE (available) ON app.stock_item FROM inventory_worker"); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = e.invAdmin.Exec(context.Background(), "GRANT UPDATE (available) ON app.stock_item TO inventory_worker")
+		})
+		accessOut, err := exec.CommandContext(ctx, e.invSubBin, "-f", e.inventorySubscriberConfig(t)).CombinedOutput()
+		if err == nil || !strings.Contains(string(accessOut), subscriber.ErrAccess.Error()) || strings.Contains(string(accessOut), "inventory_subscriber_ready") {
+			t.Fatalf("revoked grant startup got err=%v out=%q", err, accessOut)
+		}
+		if got := e.consumerDelivered(t, ctx); got != beforeBusyDelivered {
+			t.Fatalf("revoked grant startup pulled waiting event: delivered=%d want %d", got, beforeBusyDelivered)
+		}
+		if _, err := e.invAdmin.Exec(ctx, "GRANT UPDATE (available) ON app.stock_item TO inventory_worker"); err != nil {
+			t.Fatal(err)
+		}
+
+		wrongDurableCfg := writeJSONConfig(t, "wrong-durable.yaml", map[string]any{
+			"Postgres":        e.cluster.Config("inventory_worker"),
+			"JetStream":       e.brk.Config(broker.Subscriber),
+			"LogicalConsumer": subscriber.LogicalConsumer,
+			"Durable":         "DOES_NOT_EXIST",
+			"Generation":      "g1",
+		})
+		durOut, err := exec.CommandContext(ctx, e.invSubBin, "-f", wrongDurableCfg).CombinedOutput()
+		if err == nil || strings.TrimSpace(string(durOut)) != "inventory subscriber failed "+jetstream.ErrUnavailable.Error() {
+			t.Fatalf("wrong durable startup got err=%v out=%q", err, durOut)
+		}
+		if got := e.consumerDelivered(t, ctx); got != beforeBusyDelivered {
+			t.Fatalf("wrong durable startup pulled waiting event: delivered=%d want %d", got, beforeBusyDelivered)
+		}
+
+		if _, err := e.invAdmin.Exec(ctx, `CREATE OR REPLACE FUNCTION app.saga_busy_pause() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			PERFORM pg_sleep(0.14);
+			RETURN NEW;
+		END;
+		$$`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.invAdmin.Exec(ctx, `CREATE TRIGGER saga_busy_pause_trg
+			BEFORE INSERT ON app.stock_reservation_decision
+			FOR EACH ROW
+			WHEN (NEW.reservation_id = '`+rBusy.ID.String()+`'::uuid)
+			EXECUTE FUNCTION app.saga_busy_pause()`); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = e.invAdmin.Exec(context.Background(), "DROP TRIGGER IF EXISTS saga_busy_pause_trg ON app.stock_reservation_decision")
+			_, _ = e.invAdmin.Exec(context.Background(), "DROP FUNCTION IF EXISTS app.saga_busy_pause()")
+		})
 
 		sub := startProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
 		sleepDeadline := time.Now().Add(10 * time.Second)
@@ -1858,12 +1864,13 @@ func TestInventoryPaymentsSaga(t *testing.T) {
 		}
 
 		logs := sub.logs.String()
+		readyIdx := strings.Index(logs, "inventory_subscriber_ready")
 		recvIdx := strings.Index(logs, "inbox_received")
 		stopIdx := strings.Index(logs, "inventory_subscriber_stopping")
 		ackIdx := strings.Index(logs, "inbox_acknowledged")
 		drainIdx := strings.Index(logs, "inventory_subscriber_drained")
-		if recvIdx < 0 || stopIdx <= recvIdx || ackIdx <= stopIdx || drainIdx <= ackIdx {
-			t.Fatalf("expected busy drain order received < stopping < acknowledged < drained, got:\n%s", logs)
+		if readyIdx < 0 || recvIdx <= readyIdx || stopIdx <= recvIdx || ackIdx <= stopIdx || drainIdx <= ackIdx {
+			t.Fatalf("expected busy drain order ready < received < stopping < acknowledged < drained, got:\n%s", logs)
 		}
 		e.assertInboxRow(t, ctx, busyEventID, rBusy.ID)
 		e.assertDecision(t, ctx, tenant, rBusy.ID, stock.OutcomeReleased, stock.ReasonPaymentDeclined, busyEventID, "payment:"+pBusy+":"+busyEventID.String())

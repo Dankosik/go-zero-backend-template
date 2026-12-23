@@ -33,7 +33,7 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 		write(t, filepath.Join(dir, file), read(t, filepath.Join(root, file)))
 	}
 	platformDirs := []string{
-		"endpoint", "event", "idempotency", "inbox/consume", "inbox/reconcile", "inbox/redrive",
+		"endpoint", "event", "idempotency", "inbox/consume", "inbox/runner", "inbox/reconcile", "inbox/redrive",
 		"jetstream", "jobs", "outbox/record", "outbox/relay", "postgres", "recovery",
 		"runtime", "secretfile", "telemetry", "tlsroots", "web",
 	}
@@ -70,7 +70,6 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 		adoptiontest.RequiredTest{Package: "example.org/acme/services/payments/events/worker", Test: "TestRelayConfigLoadsExampleYAML"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/services/payments/events/worker", Test: "TestRelayRunFailClosed"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/services/inventory/events/cmd/subscriber", Test: "TestSubscriberConfigLoadsExampleYAML"},
-		adoptiontest.RequiredTest{Package: "example.org/acme/services/inventory/events/cmd/subscriber", Test: "TestExecuteReleasesStopOnConfigAndStartupErrors"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/services/inventory/events/cmd/subscriber", Test: "TestRunRejectsInvalidConfig"},
 	)
 
@@ -120,19 +119,19 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 			name:     "inventory-subscriber",
 			pkg:      "./services/inventory/events/cmd/subscriber",
 			required: []string{"github.com/nats-io/nats.go"},
-			forbid:   []string{"github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
+			forbid:   []string{"github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/recovery", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
 		},
 		{
 			name:     "inventory-inbox-redrive",
 			pkg:      "./services/inventory/events/cmd/inbox-redrive",
 			required: []string{"github.com/jackc/pgx/v5"},
-			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
+			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/inbox/runner", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
 		},
 		{
 			name:     "inventory-inbox-reconcile",
 			pkg:      "./services/inventory/events/cmd/inbox-reconcile",
 			required: []string{"github.com/nats-io/nats.go"},
-			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
+			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/inbox/runner", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
 		},
 	}
 
@@ -196,7 +195,6 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 	check(t, err)
 	_, err = admin.Exec(t.Context(), "REVOKE UPDATE (available) ON app.stock_item FROM inventory_worker")
 	check(t, err)
-	check(t, admin.Close(t.Context()))
 	server := broker.StartPayments(t)
 	setup, err := json.Marshal(map[string]any{
 		"Postgres":   cluster.Config("inventory_worker"),
@@ -209,6 +207,12 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 	write(t, filepath.Join(dir, subscriber, "startup_test.go"), read(t, "testdata/saga/subscriber_test.go"))
 	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-race", "-count=1", "-run", "^TestStartupFailureClosesConnections$", "./" + subscriber},
 		adoptiontest.RequiredTest{Package: "example.org/acme/" + subscriber, Test: "TestStartupFailureClosesConnections"})
+
+	_, err = admin.Exec(t.Context(), "GRANT UPDATE (available) ON app.stock_item TO inventory_worker")
+	check(t, err)
+	check(t, admin.Close(t.Context()))
+	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-race", "-count=1", "-run", "^TestStartupBindFailureClosesBothConnections$", "./" + subscriber},
+		adoptiontest.RequiredTest{Package: "example.org/acme/" + subscriber, Test: "TestStartupBindFailureClosesBothConnections"})
 }
 
 func checkSagaGrants(t *testing.T, cluster *pgtest.Cluster, owner, peer, statement string) {

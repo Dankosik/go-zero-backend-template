@@ -29,6 +29,7 @@ import (
 	invmailv1 "example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
 	"example.com/backend/examples/invitations/rpc/mailserver"
 	"example.com/backend/internal/platform/inbox/consume"
+	"example.com/backend/internal/platform/inbox/runner"
 	"example.com/backend/internal/platform/jetstream"
 	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/mail/resend"
@@ -372,12 +373,25 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 	stopRelay()
 	check(t, <-relayDone)
 
-	subClient := connect(t, brokerSrv, broker.MailSubscriber)
-	mailSub, err := subClient.Bind(ctx, contract.Stream, mailsub.DefaultDurable, contract.Created.Subject, inbox.HandlerBudget)
-	check(t, err)
+	mailRunner := runner.Subscriber{
+		Owner:       "mail",
+		ServiceName: "mail-subscriber",
+		Stream:      contract.Stream,
+		Subject:     contract.Created.Subject,
+		CheckAccess: mailsub.CheckAccess,
+		Apply:       func(string) (inbox.Apply, error) { return mailsub.NewApply() },
+	}
 	subCtx, stopSub := context.WithCancel(ctx)
 	subDone := make(chan error, 1)
-	go func() { subDone <- mailsub.Run(subCtx, mailWorkerPool, mailSub, mailsub.LogicalConsumer, "g1") }()
+	go func() {
+		subDone <- mailRunner.Run(subCtx, runner.Config{
+			Postgres:        cluster.Config("mail_worker"),
+			JetStream:       brokerSrv.Config(broker.MailSubscriber),
+			LogicalConsumer: mailsub.LogicalConsumer,
+			Durable:         mailsub.DefaultDurable,
+			Generation:      "g1",
+		})
+	}()
 	awaitSQL(t, ctx, mailAdmin, `SELECT count(*)=2 FROM app.mail_deliveries WHERE source_id IN ($1,$2)`, acceptedOb.invID, missingOb.invID)
 	stopSub()
 	check(t, <-subDone)

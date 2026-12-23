@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"strings"
 	"time"
 
 	js "github.com/nats-io/nats.go/jetstream"
@@ -18,10 +19,15 @@ const (
 )
 
 func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsumer, generation string, apply Apply) error {
+	if s == nil || s.pool == nil || consumer == nil || apply == nil ||
+		logicalConsumer == "" || strings.TrimSpace(logicalConsumer) != logicalConsumer ||
+		generation == "" || strings.TrimSpace(generation) != generation {
+		return ErrConfig
+	}
 	info := consumer.CachedInfo()
-	if s.pool == nil || apply == nil || logicalConsumer == "" || generation == "" || info == nil || info.Config.MaxDeliver < 1 ||
+	if info == nil || info.Config.MaxDeliver < 1 ||
 		info.Config.MaxRequestMaxBytes <= 0 || info.Config.MaxRequestExpires <= 0 {
-		return errors.New("invalid inbox subscription")
+		return ErrConfig
 	}
 	for ctx.Err() == nil {
 		fetch, cancel := context.WithTimeout(ctx, min(time.Second, info.Config.MaxRequestExpires))
