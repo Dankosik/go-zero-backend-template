@@ -74,4 +74,4 @@ From the template root run `just generate` after changing the [Quotes API](quote
 GOFLAGS=-race go test -count=1 ./examples/rpc/...
 ```
 
-The [method access example](access/server.go) demonstrates mutual TLS and service-specific grants separately. The [loopback test](integration/server_test.go) supplies disposable certificates and verifies refusals. Methods requiring user identity deny access until the product supplies verified delegation. Keep those test identities out of a deployment.
+The [method access example](access/server.go) demonstrates mutual TLS and service-specific grants separately. The [loopback test](integration/server_test.go) supplies disposable certificates and verifies refusals. When `GetRate` requires a user, the service reports `NOT_SERVING` until it has usable keys for verifying delegated tokens. A `ServiceOnly` method needs only the authorized peer identity. The health check itself uses the peer identity in both profiles. Keep those test identities out of a deployment.
