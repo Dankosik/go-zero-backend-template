@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -187,7 +188,9 @@ func (cfg Config) valid() bool {
 	if err != nil || u.Scheme != "tls" || cfg.URL != "tls://"+u.Host || !inbox.MatchString(cfg.InboxPrefix) {
 		return false
 	}
-	if _, _, err := endpoint.Target(u.Host); err != nil {
+	port := u.Port()
+	target := strings.ToLower(strings.TrimSuffix(u.Host, port)) + strings.TrimLeft(port, "0")
+	if _, _, err := endpoint.Target(target); err != nil {
 		return false
 	}
 	for _, path := range []string{cfg.CAFile, cfg.CertFile, cfg.KeyFile} {
