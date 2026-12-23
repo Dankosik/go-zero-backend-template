@@ -66,6 +66,81 @@ func TestClientConfigAndDedupeScopeExcludesSecret(t *testing.T) {
 	}); !errors.Is(err, jobs.ErrConfig) {
 		t.Fatalf("non-https URL got %v, want ErrConfig", err)
 	}
+
+	if _, err := httpprovider.New(httpprovider.Config{
+		BaseURL:    srv.URL,
+		AccountID:  "merchant-01",
+		APIKeyFile: keyPath,
+	}); err != nil {
+		t.Fatalf("omitted CAFile should use system roots, got %v", err)
+	}
+
+	badCA := filepath.Join(t.TempDir(), "bad.crt")
+	if err := os.WriteFile(badCA, []byte("not pem"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, ca := range map[string]string{
+		"system_keyword": "system",
+		"directory":      t.TempDir(),
+		"missing":        filepath.Join(t.TempDir(), "missing.crt"),
+		"invalid_pem":    badCA,
+	} {
+		t.Run("ca_"+name, func(t *testing.T) {
+			if _, err := httpprovider.New(httpprovider.Config{
+				BaseURL: srv.URL, AccountID: "merchant-01", APIKeyFile: keyPath, CAFile: ca,
+			}); !errors.Is(err, jobs.ErrConfig) {
+				t.Fatalf("CA %s got %v, want ErrConfig", name, err)
+			}
+		})
+	}
+
+	const canary = "paymentsSecretCanary812"
+	for name, raw := range map[string]string{
+		"empty":       "",
+		"blank":       " \t\r\n",
+		"internal_lf": canary + "\nnext",
+		"internal_cr": canary + "\rnext",
+		"bare_cr":     canary + "\r",
+		"nul":         canary + "\x00end",
+		"double_lf":   canary + "\n\n",
+	} {
+		t.Run("secret_"+name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "key")
+			if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := httpprovider.New(httpprovider.Config{
+				BaseURL: srv.URL, AccountID: "merchant-01", APIKeyFile: p, CAFile: caPath,
+			}); !errors.Is(err, jobs.ErrConfig) || strings.Contains(err.Error(), canary) {
+				t.Fatalf("secret %s got %v, want ErrConfig without disclosure", name, err)
+			}
+		})
+	}
+
+	const spacedKey = " spaced pay key"
+	var gotAuth string
+	authSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"charges":[]}`))
+	}))
+	t.Cleanup(authSrv.Close)
+	authCA, _ := testTLSFiles(t, authSrv, "unused")
+	spacedFile := filepath.Join(t.TempDir(), "spaced_key")
+	if err := os.WriteFile(spacedFile, []byte(spacedKey+"\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spacedClient, err := httpprovider.New(httpprovider.Config{
+		BaseURL: authSrv.URL, AccountID: "merchant-01", APIKeyFile: spacedFile, CAFile: authCA,
+	})
+	if err != nil {
+		t.Fatalf("spaced CRLF key rejected: %v", err)
+	}
+	if _, err := spacedClient.Inquire(t.Context(), "10000000-0000-7000-8000-000000000010", ""); err != nil {
+		t.Fatalf("Inquire with spaced key failed: %v", err)
+	}
+	if gotAuth != "Bearer "+spacedKey {
+		t.Fatalf("Authorization = %q, want %q", gotAuth, "Bearer "+spacedKey)
+	}
 }
 
 func TestClientChargeAndInquiryClassifications(t *testing.T) {

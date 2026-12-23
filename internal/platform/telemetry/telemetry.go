@@ -3,12 +3,10 @@ package telemetry
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"math"
 	"net"
 	"net/http"
-	"os"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -21,6 +19,7 @@ import (
 
 	"example.com/backend/internal/platform/endpoint"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/tlsroots"
 )
 
 const (
@@ -49,10 +48,7 @@ func (c Config) Validate() error {
 	if _, _, err := endpoint.Target(c.Endpoint); err != nil {
 		return ErrConfig
 	}
-	if c.CAFile == "" || c.CAFile == "system" {
-		return ErrConfig
-	}
-	if _, err := loadRoots(c.CAFile); err != nil {
+	if _, err := tlsroots.LoadFile(c.CAFile); err != nil {
 		return ErrConfig
 	}
 	if math.IsNaN(c.SampleRatio) || c.SampleRatio <= 0 || c.SampleRatio > 1 {
@@ -84,7 +80,7 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 		otel.SetTracerProvider(tp)
 		return &Runtime{tracerProvider: tp}, nil
 	}
-	roots, err := loadRoots(cfg.CAFile)
+	roots, err := tlsroots.LoadFile(cfg.CAFile)
 	if err != nil {
 		return nil, ErrConfig
 	}
@@ -183,22 +179,6 @@ func (r *Runtime) Shutdown(timeout time.Duration) error {
 		r.transport.CloseIdleConnections()
 	}
 	return err
-}
-
-func loadRoots(file string) (*x509.CertPool, error) {
-	info, err := os.Stat(file)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, ErrConfig
-	}
-	pem, err := os.ReadFile(file) //nolint:gosec // G304: operator-configured collector CA bundle path
-	if err != nil {
-		return nil, ErrConfig
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(pem) {
-		return nil, ErrConfig
-	}
-	return roots, nil
 }
 
 func validServiceName(name string) bool {

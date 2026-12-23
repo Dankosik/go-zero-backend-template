@@ -75,6 +75,10 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 		func() resend.Config { c := valid; c.From = "bad-sender"; return c }(),
 		func() resend.Config { c := valid; c.ReplyTo = "bad\r\n@example.test"; return c }(),
 		func() resend.Config { c := valid; c.APIKeyFile = filepath.Join(t.TempDir(), "missing"); return c }(),
+		func() resend.Config { c := valid; c.APIKeyFile = t.TempDir(); return c }(),
+		func() resend.Config { c := valid; c.CAFile = "system"; return c }(),
+		func() resend.Config { c := valid; c.CAFile = t.TempDir(); return c }(),
+		func() resend.Config { c := valid; c.CAFile = writeKey(t, "not pem"); return c }(),
 		func() resend.Config { c := valid; c.RequestTimeoutMillis = 50; return c }(),
 		func() resend.Config { c := valid; c.RequestTimeoutMillis = 9000; return c }(),
 		func() resend.Config { c := valid; c.MaxWorkers = 11; return c }(),
@@ -83,6 +87,65 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 		if _, err := resend.New(c); !errors.Is(err, jobs.ErrConfig) {
 			t.Errorf("case %d: got %v, want ErrConfig", i, err)
 		}
+	}
+
+	const canary = "resendCanarySecret711"
+	for name, raw := range map[string]string{
+		"empty":       "",
+		"blank":       " \t\r\n",
+		"internal_lf": canary + "\nnext",
+		"internal_cr": canary + "\rnext",
+		"bare_cr":     canary + "\r",
+		"nul":         canary + "\x00end",
+		"double_lf":   canary + "\n\n",
+	} {
+		t.Run("secret_"+name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "key")
+			if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := valid
+			cfg.APIKeyFile = p
+			if _, err := resend.New(cfg); !errors.Is(err, jobs.ErrConfig) || strings.Contains(err.Error(), canary) {
+				t.Fatalf("secret %s: got %v, want ErrConfig without disclosure", name, err)
+			}
+		})
+	}
+
+	systemRoots := valid
+	systemRoots.CAFile = ""
+	if _, err := resend.New(systemRoots); err != nil {
+		t.Fatalf("omitted CAFile should use system roots, got %v", err)
+	}
+
+	const spacedKey = " spaced resend key"
+	var gotAuth string
+	authSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"id":"email-spaced"}`))
+	}))
+	defer authSrv.Close()
+	spacedPath := filepath.Join(t.TempDir(), "spaced_key")
+	if err := os.WriteFile(spacedPath, []byte(spacedKey+"\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spacedClient, err := resend.New(resend.Config{
+		BaseURL:    authSrv.URL,
+		AccountID:  "acct-main",
+		APIKeyFile: spacedPath,
+		CAFile:     writeServerCA(t, authSrv),
+		From:       "Team <no-reply@example.test>",
+	})
+	if err != nil {
+		t.Fatalf("spaced CRLF key rejected: %v", err)
+	}
+	if _, err := sendReq(t, spacedClient, mailworker.ProviderRequest{
+		IdempotencyKey: "k-spaced", To: "guest@example.test", Subject: "s", Text: "t", HTML: "<p>h</p>", ReferenceID: "ref", TemplateTag: "v1",
+	}); err != nil {
+		t.Fatalf("send with spaced key failed: %v", err)
+	}
+	if gotAuth != "Bearer "+spacedKey {
+		t.Fatalf("Authorization = %q, want %q", gotAuth, "Bearer "+spacedKey)
 	}
 }
 
