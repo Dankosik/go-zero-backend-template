@@ -5,6 +5,7 @@ package pgtest
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"net/url"
@@ -14,6 +15,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cenkalti/backoff/v7"
+	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/probe"
@@ -32,6 +36,26 @@ func check(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func AwaitSQL(t *testing.T, db *pgx.Conn, timeout, interval time.Duration, query string, args ...any) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	pending := errors.New("condition is still false")
+	_, err := backoff.Retry(ctx, func() (bool, error) {
+		var ok bool
+		if err := db.QueryRow(ctx, query, args...).Scan(&ok); err != nil {
+			return false, backoff.Permanent(err)
+		}
+		if !ok {
+			return false, pending
+		}
+		return true, nil
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(interval)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatalf("waiting for %s: %v", query, err)
 	}
 }
 

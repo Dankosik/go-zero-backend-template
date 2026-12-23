@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v2"
 
 	orders "example.com/backend/examples/messaging/orders/integration"
 	"example.com/backend/internal/platform/jetstream"
@@ -53,13 +53,7 @@ func assert(t *testing.T, db *pgx.Conn, sql string, args ...any) {
 
 func await(t *testing.T, db *pgx.Conn, sql string, args ...any) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for !condition(t, db, sql, args...) {
-		if time.Now().After(deadline) {
-			t.Fatalf("state did not converge: %s", sql)
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	pgtest.AwaitSQL(t, db, 20*time.Second, 25*time.Millisecond, sql, args...)
 }
 
 func TestRetainedMessagingHistory(t *testing.T) {

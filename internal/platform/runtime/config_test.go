@@ -97,7 +97,7 @@ func TestLoadRequiresYAML(t *testing.T) {
 		if err := os.WriteFile(file, []byte(input), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ReadYAML(file, &struct{}{}); err == nil {
+		if err := LoadWithOptional(file, &struct{}{}); err == nil {
 			t.Error("accepted a null document")
 		}
 	}
