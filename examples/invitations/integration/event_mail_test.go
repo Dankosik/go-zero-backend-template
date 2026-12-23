@@ -277,13 +277,14 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		CheckAccess: mailsub.CheckAccess,
 		Apply:       func(string) (inbox.Apply, error) { return mailsub.NewApply() },
 	}
+	generation := uuid.NewString()
 	mailRunnerConfig := func() runner.Config {
 		return runner.Config{
 			Postgres:        cluster.Config("mail_worker"),
 			JetStream:       brokerSrv.Config(broker.MailSubscriber),
 			LogicalConsumer: mailsub.LogicalConsumer,
 			Durable:         mailsub.DefaultDurable,
-			Generation:      "g1",
+			Generation:      generation,
 		}
 	}
 
@@ -330,6 +331,14 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		check(t, mailAdmin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", invID).Scan(&d))
 		return d
 	}
+	expectOneMail := func(eventID, invitationID, deliveryID string, firstSequence uint64) {
+		t.Helper()
+		expect(t, mailAdmin, `SELECT count(*)=1 AND bool_and(logical_consumer=$2 AND stream_generation=$3 AND stream_sequence=$4)
+			FROM app.inbox WHERE event_id=$1`, eventID, mailsub.LogicalConsumer, generation, firstSequence)
+		expect(t, mailAdmin, `SELECT (SELECT count(*)=1 AND bool_and(delivery_id::text=$2) FROM app.mail_deliveries WHERE source_id=$1)
+			AND (SELECT count(*)=1 FROM app.river_job WHERE queue='mail' AND args->>'delivery_id'=$2)
+			AND NOT EXISTS(TABLE app.inbox_quarantine)`, invitationID, deliveryID)
+	}
 
 	const happyEmail = "happy@example.test"
 	happyKey := uuid.NewString()
@@ -363,7 +372,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		happyEventID, happyID, happyOccurredAt)
 
 	happyDelivery := inbox.Delivery{
-		LogicalConsumer: "mail.invitation_created", Stream: contract.Stream, Generation: "g1", Sequence: 1,
+		LogicalConsumer: "mail.invitation_created", Stream: contract.Stream, Generation: generation, Sequence: 1,
 		Message: event.Message{Subject: rawHappy.Subject, Header: rawHappy.Header, Data: rawHappy.Data},
 	}
 	check(t, pgx.BeginFunc(ctx, mailWorkerPool, func(tx pgx.Tx) error {
@@ -381,14 +390,14 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	check(t, err)
 	check(t, pgx.BeginFunc(ctx, mailWorkerPool, func(tx pgx.Tx) error {
 		ok, err := mailsub.Match(ctx, tx, inbox.Delivery{
-			LogicalConsumer: "mail.invitation_created", Stream: contract.Stream, Generation: "g1", Sequence: 99,
+			LogicalConsumer: "mail.invitation_created", Stream: contract.Stream, Generation: generation, Sequence: 99,
 			Message: unappliedMsg,
 		})
 		if err != nil || ok {
 			t.Fatalf("mailsub.Match unapplied = (%v, %v), want (false, nil)", ok, err)
 		}
 		if _, err := mailsub.Match(ctx, tx, inbox.Delivery{
-			LogicalConsumer: "mail.invitation_created", Stream: contract.Stream, Generation: "g1", Sequence: 99,
+			LogicalConsumer: "mail.invitation_created", Stream: contract.Stream, Generation: generation, Sequence: 99,
 			Message: event.Message{Subject: contract.Created.Subject, Data: []byte{0xff}},
 		}); !errors.Is(err, event.ErrInvalid) {
 			t.Fatalf("mailsub.Match invalid = %v, want event.ErrInvalid", err)
@@ -399,7 +408,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		}
 		mismatchHdr["ce-subject"] = []string{unappliedInv}
 		if _, err := mailsub.Match(ctx, tx, inbox.Delivery{
-			LogicalConsumer: "mail.invitation_created", Stream: contract.Stream, Generation: "g1", Sequence: 1,
+			LogicalConsumer: "mail.invitation_created", Stream: contract.Stream, Generation: generation, Sequence: 1,
 			Message: event.Message{Subject: rawHappy.Subject, Header: mismatchHdr, Data: append([]byte{10, byte(len(unappliedInv))}, unappliedInv...)},
 		}); !errors.Is(err, inbox.ErrConflict) {
 			t.Fatalf("mailsub.Match inbox conflict = %v, want inbox.ErrConflict", err)
@@ -537,6 +546,8 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	subCheck := connect(t, brokerSrv, broker.MailSubscriber)
 	mailSubInfo, err := subCheck.Bind(ctx, contract.Stream, "MAIL_INVITATION_CREATED", contract.Created.Subject, inbox.HandlerBudget)
 	check(t, err)
+	beforeLost, err := mailSubInfo.Info(ctx)
+	check(t, err)
 	runSubLost, stopSubLost := context.WithCancel(ctx)
 	subLostDone := make(chan error, 1)
 	go func() {
@@ -544,15 +555,13 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	}()
 	awaitCond(t, ctx, "both sequences acknowledged", func() bool {
 		info, err := mailSubInfo.Info(ctx)
-		return err == nil && info.AckFloor.Stream >= secondLostSeq && info.NumAckPending == 0 && info.NumPending == 0
+		return err == nil && info.Delivered.Consumer == beforeLost.Delivered.Consumer+2 &&
+			info.AckFloor.Stream == secondLostSeq && info.NumAckPending == 0 && info.NumPending == 0
 	})
 	stopSubLost()
 	check(t, <-subLostDone)
-	expect(t, mailAdmin, `SELECT (SELECT count(*)=1 FROM app.inbox WHERE event_id=$1)
-		AND (SELECT count(*)=1 FROM app.mail_deliveries WHERE source_id=$2)
-		AND (SELECT count(*)=1 FROM app.river_job WHERE queue='mail' AND args->>'delivery_id'=(SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$2))
-		AND NOT EXISTS(TABLE app.inbox_quarantine)`, lostAckEventID, lostAckID)
 	lostAckDelID := deliveryIDFor(lostAckID)
+	expectOneMail(lostAckEventID, lostAckID, lostAckDelID, firstLostSeq)
 	callsBeforeLost := mailSrv.Calls()
 	runMailWorkerUntil(`SELECT status='accepted' AND attempt_count=1 FROM app.mail_deliveries WHERE delivery_id=$1`, lostAckDelID)
 	if mailSrv.Calls()-callsBeforeLost != 1 {
@@ -578,7 +587,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	preMD, err := preMsg.Metadata()
 	check(t, err)
 	preDelivery := inbox.Delivery{
-		LogicalConsumer: "mail.invitation_created", Generation: "g1", Stream: preMD.Stream, Sequence: preMD.Sequence.Stream,
+		LogicalConsumer: "mail.invitation_created", Generation: generation, Stream: preMD.Stream, Sequence: preMD.Sequence.Stream,
 		Message: event.Message{Subject: preMsg.Subject(), Header: preMsg.Headers(), Data: preMsg.Data()},
 	}
 	applyFn, err := mailsub.NewApply()
@@ -618,13 +627,13 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	postMD, err := postMsg.Metadata()
 	check(t, err)
 	postDelivery := inbox.Delivery{
-		LogicalConsumer: "mail.invitation_created", Generation: "g1", Stream: postMD.Stream, Sequence: postMD.Sequence.Stream,
+		LogicalConsumer: "mail.invitation_created", Generation: generation, Stream: postMD.Stream, Sequence: postMD.Sequence.Stream,
 		Message: event.Message{Subject: postMsg.Subject(), Header: postMsg.Headers(), Data: postMsg.Data()},
 	}
 	check(t, inbox.Process(ctx, mailWorkerPool, postDelivery, applyFn))
 	postClient.Conn.Close()
-	expect(t, mailAdmin, `SELECT (SELECT count(*)=1 FROM app.inbox WHERE event_id=$1)
-		AND (SELECT count(*)=1 FROM app.mail_deliveries WHERE source_id=$2)`, postCommitEventID, postCommitID)
+	postCommitDelID := deliveryIDFor(postCommitID)
+	expectOneMail(postCommitEventID, postCommitID, postCommitDelID, postMD.Sequence.Stream)
 
 	postCheck := connect(t, brokerSrv, broker.MailSubscriber)
 	postSubCheck, err := postCheck.Bind(ctx, contract.Stream, "MAIL_INVITATION_CREATED", contract.Created.Subject, inbox.HandlerBudget)
@@ -641,14 +650,12 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 	}()
 	awaitCond(t, ctx, "post-commit redelivery acknowledged", func() bool {
 		cur, err := postSubCheck.Info(ctx)
-		return err == nil && cur.NumAckPending == 0 && cur.AckFloor.Stream >= postMD.Sequence.Stream
+		return err == nil && cur.Delivered.Consumer == info.Delivered.Consumer+1 &&
+			cur.NumPending == 0 && cur.NumAckPending == 0 && cur.AckFloor.Stream == postMD.Sequence.Stream
 	})
 	stopRedeliv()
 	check(t, <-redelivDone)
-	expect(t, mailAdmin, `SELECT (SELECT count(*)=1 FROM app.mail_deliveries WHERE source_id=$1)
-		AND (SELECT count(*)=1 FROM app.river_job WHERE queue='mail' AND args->>'delivery_id'=(SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1))
-		AND NOT EXISTS(TABLE app.inbox_quarantine)`, postCommitID)
-	postCommitDelID := deliveryIDFor(postCommitID)
+	expectOneMail(postCommitEventID, postCommitID, postCommitDelID, postMD.Sequence.Stream)
 	runMailWorkerUntil(`SELECT status='accepted' AND attempt_count=1 FROM app.mail_deliveries WHERE delivery_id=$1`, postCommitDelID)
 
 	dupEventUUID, err := uuid.NewV7()
@@ -898,7 +905,7 @@ func TestInvitationEventMailDelivery(t *testing.T) {
 		"JetStream":       brokerSrv.Config(broker.MailSubscriber),
 		"LogicalConsumer": mailsub.LogicalConsumer,
 		"Durable":         mailsub.DefaultDurable,
-		"Generation":      "g1",
+		"Generation":      generation,
 	})
 	check(t, err)
 	subCfgPath := filepath.Join(certDir, "mail-subscriber.yaml")
