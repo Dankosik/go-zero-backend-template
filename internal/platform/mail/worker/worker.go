@@ -395,14 +395,15 @@ func (w *Worker) beginAttempt(ctx context.Context, job *river.Job[mailenqueue.Ar
 
 func lockDeliveryForAttempt(ctx context.Context, tx pgx.Tx, deliveryID uuid.UUID) (lockedDelivery, error) {
 	row := lockedDelivery{delivery: Delivery{ID: deliveryID.String()}}
+	var savedScope *string
 	err := tx.QueryRow(ctx, `SELECT delivery_key, source_kind, source_id::text, template_name,
-			template_version, send_by, status, COALESCE(dedupe_scope, ''), request_sha256, first_attempted_at,
+			template_version, send_by, status, dedupe_scope, request_sha256, first_attempted_at,
 			last_attempted_at, uncertain_since, clock_timestamp()
 		FROM app.mail_deliveries
 		WHERE delivery_id = $1
 		FOR UPDATE`, deliveryID).Scan(
 		&row.delivery.DeliveryKey, &row.delivery.SourceKind, &row.delivery.SourceID, &row.delivery.TemplateName,
-		&row.delivery.TemplateVersion, &row.delivery.SendBy, &row.status, &row.savedScope, &row.savedHash,
+		&row.delivery.TemplateVersion, &row.delivery.SendBy, &row.status, &savedScope, &row.savedHash,
 		&row.firstAttempted, &row.lastAttempted, &row.uncertainSince, &row.dbNow,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -410,6 +411,9 @@ func lockDeliveryForAttempt(ctx context.Context, tx pgx.Tx, deliveryID uuid.UUID
 	}
 	if err != nil {
 		return lockedDelivery{}, preSendError(ctx, err)
+	}
+	if savedScope != nil {
+		row.savedScope = *savedScope
 	}
 	return row, nil
 }
