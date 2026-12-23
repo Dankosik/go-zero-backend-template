@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/zeromicro/go-zero/core/logx"
@@ -30,7 +31,7 @@ type Config struct {
 }
 
 func run(ctx context.Context, cfg Config) (err error) {
-	if cfg.LogicalConsumer == "" || cfg.Durable == "" || cfg.Generation == "" {
+	if strings.TrimSpace(cfg.LogicalConsumer) == "" || strings.TrimSpace(cfg.Durable) == "" || strings.TrimSpace(cfg.Generation) == "" {
 		return subscriber.ErrConfig
 	}
 	var telCfg telemetry.Config
@@ -99,6 +100,10 @@ func runMain() int {
 	}
 	file := flag.String("f", "examples/invitations/events/mail/cmd/subscriber/subscriber.yaml", "subscriber configuration")
 	flag.Parse()
+	if flag.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "mail subscriber failed", subscriber.ErrConfig)
+		return 1
+	}
 	var cfg Config
 	if err := local.LoadWithOptional(*file, &cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "mail subscriber failed", subscriber.ErrConfig)

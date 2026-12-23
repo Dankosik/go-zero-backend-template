@@ -3,6 +3,7 @@ package subscriber
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -19,6 +20,9 @@ import (
 )
 
 const (
+	LogicalConsumer = "mail.invitation_created"
+	DefaultDurable  = "MAIL_INVITATION_CREATED"
+
 	SendWindow      = 24 * time.Hour
 	SourceKind      = "invitation"
 	TemplateName    = "invitation"
@@ -26,6 +30,26 @@ const (
 
 	AccessSQL = "SELECT " + mailenqueue.AccessSQL +
 		" AND has_table_privilege('app.mail_deliveries', 'SELECT')"
+
+	ReconcileAccessSQL = `SELECT NOT pg_is_in_recovery()
+		AND NOT current_setting('transaction_read_only')::boolean
+		AND has_table_privilege('app.inbox', 'SELECT')
+		AND has_table_privilege('app.inbox_quarantine', 'SELECT,INSERT')
+		AND has_column_privilege('app.inbox_quarantine', 'last_seen_at', 'UPDATE')
+		AND has_column_privilege('app.inbox_quarantine', 'attempt_count', 'UPDATE')
+		AND has_table_privilege('app.inbox_subscription', 'SELECT,INSERT')
+		AND has_column_privilege('app.inbox_subscription', 'through_sequence', 'UPDATE')
+		AND has_column_privilege('app.inbox_subscription', 'pending_sequences', 'UPDATE')
+		AND has_column_privilege('app.inbox_subscription', 'earliest_deadline', 'UPDATE')
+		AND has_column_privilege('app.inbox_subscription', 'completed_at', 'UPDATE')
+		AND has_column_privilege('app.inbox_subscription', 'duration_ms', 'UPDATE')
+		AND has_column_privilege('app.inbox_subscription', 'pass_count', 'UPDATE')
+		AND has_table_privilege('app.inbox_reconcile_gaps', 'SELECT')
+		AND has_column_privilege('app.inbox_reconcile_gaps', 'logical_consumer', 'INSERT')
+		AND has_column_privilege('app.inbox_reconcile_gaps', 'stream_generation', 'INSERT')
+		AND has_column_privilege('app.inbox_reconcile_gaps', 'from_sequence', 'INSERT')
+		AND has_column_privilege('app.inbox_reconcile_gaps', 'to_sequence', 'INSERT')
+		AND has_column_privilege('app.inbox_reconcile_gaps', 'reason', 'INSERT')`
 )
 
 var (
@@ -44,6 +68,9 @@ func NewApply() (inbox.Apply, error) {
 }
 
 func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
+	if pool == nil {
+		return ErrAccess
+	}
 	var ok bool
 	err := pool.QueryRow(ctx, AccessSQL).Scan(&ok)
 	if err != nil || !ok {
@@ -52,7 +79,25 @@ func CheckAccess(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
+func CheckReconcileAccess(ctx context.Context, pool *pgxpool.Pool) error {
+	if pool == nil {
+		return ErrAccess
+	}
+	var ok bool
+	err := pool.QueryRow(ctx, ReconcileAccessSQL).Scan(&ok)
+	if err != nil || !ok {
+		return ErrAccess
+	}
+	return nil
+}
+
 func Run(ctx context.Context, pool *pgxpool.Pool, sub js.Consumer, logicalConsumer, generation string) error {
+	if strings.TrimSpace(logicalConsumer) == "" || strings.TrimSpace(generation) == "" || sub == nil {
+		return ErrConfig
+	}
+	if pool == nil {
+		return ErrAccess
+	}
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	runner, err := inbox.NewSubscriber(startup, pool)
 	if err == nil {
@@ -78,23 +123,30 @@ func Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {
 		return false, err
 	}
 	found, err := inbox.Match(ctx, tx, d.LogicalConsumer, id)
-	if err != nil || !found {
+	if err != nil {
 		return false, err
 	}
 	var (
-		deliveryID  string
-		gotKind     string
-		gotSourceID string
-		gotTemplate string
-		gotVersion  int64
-		status      string
+		gotKind      string
+		gotSourceID  string
+		gotTemplate  string
+		gotVersion   int64
+		jobAccounted bool
 	)
-	err = tx.QueryRow(ctx, `SELECT delivery_id::text, source_kind, source_id::text,
-			template_name, template_version, status
-		FROM app.mail_deliveries WHERE delivery_key = $1`, deliveryKey(inv.InvitationID)).
-		Scan(&deliveryID, &gotKind, &gotSourceID, &gotTemplate, &gotVersion, &status)
+	err = tx.QueryRow(ctx, `SELECT d.source_kind, d.source_id::text, d.template_name, d.template_version,
+			d.status <> 'pending' OR (
+				SELECT count(*) > 0 FROM app.river_job j
+				WHERE j.kind = $2 AND j.queue = $3
+				  AND j.args @> jsonb_build_object('delivery_id', d.delivery_id::text)
+			)
+		FROM app.mail_deliveries d
+		WHERE d.delivery_key = $1`, deliveryKey(inv.InvitationID), mailenqueue.Kind, mailenqueue.Queue).
+		Scan(&gotKind, &gotSourceID, &gotTemplate, &gotVersion, &jobAccounted)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, inbox.ErrConflict
+		if found {
+			return false, inbox.ErrConflict
+		}
+		return false, nil
 	}
 	if err != nil {
 		return false, err
@@ -102,18 +154,14 @@ func Match(ctx context.Context, tx pgx.Tx, d inbox.Delivery) (bool, error) {
 	if gotKind != SourceKind || gotSourceID != inv.InvitationID || gotTemplate != TemplateName || gotVersion != TemplateVersion {
 		return false, inbox.ErrConflict
 	}
-	if status == "pending" {
-		var hasJob bool
-		err = tx.QueryRow(ctx, `SELECT EXISTS (
-			SELECT FROM app.river_job
-			WHERE kind = $1 AND queue = $2 AND args->>'delivery_id' = $3
-		)`, mailenqueue.Kind, mailenqueue.Queue, deliveryID).Scan(&hasJob)
-		if err != nil {
+	if !found {
+		found, err = inbox.Match(ctx, tx, d.LogicalConsumer, id)
+		if err != nil || !found {
 			return false, err
 		}
-		if !hasJob {
-			return false, inbox.ErrUncertain
-		}
+	}
+	if !jobAccounted {
+		return false, inbox.ErrUncertain
 	}
 	return true, nil
 }
