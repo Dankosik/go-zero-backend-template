@@ -112,7 +112,7 @@ Reproduce the early [server rejection](../../internal/platform/peer/server.go) o
 
 ### M1 Share the local mail worker
 
-**First architecture PR.** [Booking](../../examples/booking/jobs/worker/worker.go) and [Invitations](../../examples/invitations/jobs/worker/worker.go) repeat the same worker setup with different source packages. Keep [mail enqueue](../../examples/booking/jobs/producer/enqueue.go) inside the business transaction. Leave remote preparation on its own path.
+**First architecture PR.** [Booking](../../examples/booking/jobs/cmd/worker/main.go) and [Invitations](../../examples/invitations/jobs/cmd/worker/main.go) supply different source packages to the [shared local worker](../../internal/platform/mail/resendworker/worker.go). Keep [mail enqueue](../../examples/booking/jobs/producer/enqueue.go) inside the business transaction. Leave remote preparation on its own path.
 
 1. Introduce a local Resend assembly under `internal/platform/mail/resendworker`. The proposed `Local` value takes the application's source access check and transactional preparation function. Require both. Keep transport injection available for tests.
 2. Reuse [Jobs startup](../../internal/platform/jobs/command.go) for signals, pool ownership, telemetry and shutdown. The assembly checks source and delivery access, builds the provider, registers the queue and sets the worker budgets. The application still owns recipient selection, templates, expiry and cancellation.

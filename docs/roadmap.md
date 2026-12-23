@@ -6,9 +6,9 @@
 
 ## Delivery order
 
-**Start with the [local mail worker](roadmap/platform-transition.md#m1-share-the-local-mail-worker).** Booking and Invitations already share delivery and recovery. Each still assembles the provider, startup checks, queue and shutdown policy. Move that work into one reusable implementation and verify both products independently.
+**Start with the [local mail worker](roadmap/platform-transition.md#m1-share-the-local-mail-worker).** Booking and Invitations share the provider setup, startup checks, queue and shutdown policy. Verify that each product can use the same assembly with its own recipient rules.
 
-Before that change lands, capture the [appointment service baseline](roadmap/platform-transition.md#stage-0-record-the-baseline-and-reconcile-existing-work). In parallel, reproduce the reliability issues, reconcile overlapping changes and finish [P3.5](#p3-demonstrate-distributed-patterns). Start [P4](#p4-prepare-the-backend-for-handoff) adoption work now. A product that has no distributed reservation does not need to wait for the Saga example.
+Compare the [appointment service baseline](roadmap/platform-transition.md#stage-0-record-the-baseline-and-reconcile-existing-work) with a product using the shared worker. In parallel, address the reliability issues, reconcile overlapping changes and finish [P3.5](#p3-demonstrate-distributed-patterns). Start [P4](#p4-prepare-the-backend-for-handoff) adoption work now. A product that has no distributed reservation does not need to wait for the Saga example.
 
 ### Platform transition
 
