@@ -6,10 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
 	"os/exec"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -17,7 +14,6 @@ import (
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgtype"
 
 	"example.com/backend/examples/inventory/events/subscriber"
 	"example.com/backend/examples/inventory/internal/stock"
@@ -27,283 +23,8 @@ import (
 	"example.com/backend/internal/platform/inbox/redrive"
 	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/paymenttest"
+	"example.com/backend/tests/fixtures/pgtest"
 )
-
-type paymentSagaDiagRow struct {
-	paymentID      string
-	tenantID       string
-	reservationID  string
-	orderID        string
-	status         string
-	hadUncertain   bool
-	factOutcome    *string
-	outboxJobID    *int64
-	outboxJobState *string
-}
-
-type inventorySagaDiagRow struct {
-	tenantID      string
-	reservationID string
-	orderID       string
-	sku           string
-	quantity      int64
-	skuAvailable  int64
-}
-
-type outboxBacklogDiagRow struct {
-	jobID    int64
-	eventID  string
-	jobState string
-}
-
-type inboxSubDiagRow struct {
-	logicalConsumer  string
-	streamGeneration string
-	throughSequence  int64
-	pendingCount     int
-}
-
-type inboxQuarantineDiagRow struct {
-	quarantineID    string
-	logicalConsumer string
-	streamSequence  int64
-	eventID         *string
-	failureCode     string
-	resolutionState string
-}
-
-func readSagaDiagSQL(t *testing.T, rel string) string {
-	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", rel))
-	if err != nil {
-		t.Fatalf("read %s: %v", rel, err)
-	}
-	return string(raw)
-}
-
-func splitDiagStatements(src string) []string {
-	var out []string
-	for part := range strings.SplitSeq(src, ";") {
-		if trimmed := strings.TrimSpace(part); trimmed != "" {
-			out = append(out, trimmed)
-		}
-	}
-	return out
-}
-
-func assertInsufficientPrivilege(t *testing.T, err error, what string) {
-	t.Helper()
-	pgErr, ok := errors.AsType[*pgconn.PgError](err)
-	if !ok || pgErr.Code != pgerrcode.InsufficientPrivilege {
-		t.Fatalf("expected insufficient_privilege (42501) for %s, got %v", what, err)
-	}
-}
-
-func queryPaymentsSagaRO(t *testing.T, ctx context.Context, conn *pgx.Conn, query string) []paymentSagaDiagRow {
-	t.Helper()
-	rows, err := conn.Query(ctx, query)
-	if err != nil {
-		t.Fatalf("payments_saga.sql: %v", err)
-	}
-	defer rows.Close()
-	var out []paymentSagaDiagRow
-	for rows.Next() {
-		var (
-			r                  paymentSagaDiagRow
-			dedupeScope        *string
-			dispatchCount      int64
-			inquiryCount       int64
-			uncertainSince     *time.Time
-			lastDispatchedAt   *time.Time
-			lastInquiredAt     *time.Time
-			payBy              time.Time
-			providerName       *string
-			providerChargeID   *string
-			lastErrorCode      *string
-			outcomeEventID     *string
-			factEvidenceSource *string
-			payJobID           *int64
-			payJobState        *string
-			payJobAttempt      *int
-			payJobMaxAttempts  *int
-			outboxStream       *string
-			outboxSequence     *string
-			opRef              *string
-		)
-		if err := rows.Scan(
-			&r.paymentID, &r.tenantID, &r.reservationID, &r.orderID, &r.status,
-			&r.hadUncertain, &dedupeScope, &dispatchCount, &inquiryCount, &uncertainSince,
-			&lastDispatchedAt, &lastInquiredAt, &payBy, &providerName, &providerChargeID,
-			&lastErrorCode, &outcomeEventID, &r.factOutcome, &factEvidenceSource,
-			&payJobID, &payJobState, &payJobAttempt, &payJobMaxAttempts,
-			&r.outboxJobID, &r.outboxJobState, &outboxStream, &outboxSequence, &opRef,
-		); err != nil {
-			t.Fatalf("scan payments_saga.sql: %v", err)
-		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("payments_saga.sql rows: %v", err)
-	}
-	return out
-}
-
-func queryOutboxBacklogRO(t *testing.T, ctx context.Context, conn *pgx.Conn, query string) []outboxBacklogDiagRow {
-	t.Helper()
-	rows, err := conn.Query(ctx, query)
-	if err != nil {
-		t.Fatalf("outbox_backlog.sql: %v", err)
-	}
-	defer rows.Close()
-	var out []outboxBacklogDiagRow
-	for rows.Next() {
-		var (
-			r               outboxBacklogDiagRow
-			attempt         int
-			maxAttempts     int
-			createdAt       time.Time
-			scheduledAt     time.Time
-			attemptedAt     *time.Time
-			finalizedAt     *time.Time
-			opRef           *string
-			publishedStream *string
-			publishedSeq    *string
-			publishedDup    *string
-			lastError       *string
-		)
-		if err := rows.Scan(
-			&r.jobID, &r.eventID, &r.jobState, &attempt, &maxAttempts,
-			&createdAt, &scheduledAt, &attemptedAt, &finalizedAt,
-			&opRef, &publishedStream, &publishedSeq, &publishedDup, &lastError,
-		); err != nil {
-			t.Fatalf("scan outbox_backlog.sql: %v", err)
-		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("outbox_backlog.sql rows: %v", err)
-	}
-	return out
-}
-
-func queryInventorySagaRO(t *testing.T, ctx context.Context, conn *pgx.Conn, query string) []inventorySagaDiagRow {
-	t.Helper()
-	rows, err := conn.Query(ctx, query)
-	if err != nil {
-		t.Fatalf("inventory_saga.sql: %v", err)
-	}
-	defer rows.Close()
-	var out []inventorySagaDiagRow
-	for rows.Next() {
-		var (
-			r         inventorySagaDiagRow
-			createdAt time.Time
-			heldFor   pgtype.Interval
-		)
-		if err := rows.Scan(
-			&r.tenantID, &r.reservationID, &r.orderID, &r.sku,
-			&r.quantity, &r.skuAvailable, &createdAt, &heldFor,
-		); err != nil {
-			t.Fatalf("scan inventory_saga.sql: %v", err)
-		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("inventory_saga.sql rows: %v", err)
-	}
-	return out
-}
-
-func queryInboxDiagRO(t *testing.T, ctx context.Context, conn *pgx.Conn, stmts []string) ([]inboxSubDiagRow, int, []inboxQuarantineDiagRow) {
-	t.Helper()
-	if len(stmts) != 3 {
-		t.Fatalf("expected 3 statements in inbox_diagnostics.sql, got %d", len(stmts))
-	}
-
-	subRows, err := conn.Query(ctx, stmts[0])
-	if err != nil {
-		t.Fatalf("inbox_diagnostics.sql stmt 0: %v", err)
-	}
-	var subs []inboxSubDiagRow
-	for subRows.Next() {
-		var (
-			r                inboxSubDiagRow
-			stream           string
-			durable          string
-			subjectFilter    string
-			startSeq         int64
-			earliestDeadline *time.Time
-			completedAt      *time.Time
-			durationMS       *int64
-			passCount        int64
-		)
-		if err := subRows.Scan(
-			&r.logicalConsumer, &r.streamGeneration, &stream, &durable, &subjectFilter,
-			&startSeq, &r.throughSequence, &r.pendingCount, &earliestDeadline,
-			&completedAt, &durationMS, &passCount,
-		); err != nil {
-			subRows.Close()
-			t.Fatalf("scan inbox_subscription: %v", err)
-		}
-		subs = append(subs, r)
-	}
-	subRows.Close()
-	if err := subRows.Err(); err != nil {
-		t.Fatalf("inbox_subscription rows: %v", err)
-	}
-
-	gapRows, err := conn.Query(ctx, stmts[1])
-	if err != nil {
-		t.Fatalf("inbox_diagnostics.sql stmt 1: %v", err)
-	}
-	openGaps := 0
-	for gapRows.Next() {
-		openGaps++
-	}
-	gapRows.Close()
-	if err := gapRows.Err(); err != nil {
-		t.Fatalf("inbox_reconcile_gaps rows: %v", err)
-	}
-
-	qRows, err := conn.Query(ctx, stmts[2])
-	if err != nil {
-		t.Fatalf("inbox_diagnostics.sql stmt 2: %v", err)
-	}
-	var quarantine []inboxQuarantineDiagRow
-	for qRows.Next() {
-		var (
-			r                inboxQuarantineDiagRow
-			stream           string
-			streamGen        string
-			subject          string
-			failureClass     string
-			attemptCount     int64
-			firstSeenAt      time.Time
-			lastSeenAt       time.Time
-			recoveryDeadline *time.Time
-			redriveID        *string
-			activeDecisionID *string
-			activeAction     *string
-			activeResult     *string
-			activeRecordedAt *time.Time
-		)
-		if err := qRows.Scan(
-			&r.quarantineID, &r.logicalConsumer, &stream, &streamGen, &r.streamSequence,
-			&subject, &r.eventID, &failureClass, &r.failureCode, &attemptCount,
-			&firstSeenAt, &lastSeenAt, &recoveryDeadline, &r.resolutionState, &redriveID,
-			&activeDecisionID, &activeAction, &activeResult, &activeRecordedAt,
-		); err != nil {
-			qRows.Close()
-			t.Fatalf("scan inbox_quarantine: %v", err)
-		}
-		quarantine = append(quarantine, r)
-	}
-	qRows.Close()
-	if err := qRows.Err(); err != nil {
-		t.Fatalf("inbox_quarantine rows: %v", err)
-	}
-	return subs, openGaps, quarantine
-}
 
 func TestInventoryPaymentsSagaDiagnosticSignalsAndRecovery(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
@@ -312,215 +33,249 @@ func TestInventoryPaymentsSagaDiagnosticSignalsAndRecovery(t *testing.T) {
 	e := newSagaEnv(t, ctx)
 	tenant := uuid.Must(uuid.NewV7())
 	buyer := stock.Actor{TenantID: tenant, PrincipalID: uuid.Must(uuid.NewV7())}
+	payRO := pgtest.DiagnosticReader(t, e.payAdmin, "payments_saga.sql", "outbox_payments.sql")
+	invRO := pgtest.DiagnosticReader(t, e.invAdmin, "inventory_saga.sql", "inbox_diagnostics.sql")
 
-	if _, err := e.payAdmin.Exec(ctx, `
-		CREATE ROLE payments_diag_ro LOGIN PASSWORD 'diag-pay-ro-pw';
-		GRANT CONNECT ON DATABASE payments TO payments_diag_ro;
-		GRANT USAGE ON SCHEMA app TO payments_diag_ro;
-		GRANT SELECT (
-			payment_id, tenant_id, reservation_id, order_id, status, dedupe_scope,
-			dispatch_count, inquiry_count, uncertain_since, first_dispatched_at,
-			last_dispatched_at, last_inquired_at, pay_by, provider_name,
-			provider_charge_id, decline_code, evidence_source, outcome_event_id,
-			last_error_code, river_job_id, created_at, finalized_at
-		) ON app.payments TO payments_diag_ro;
-		GRANT SELECT (event_id, payment_id, outcome, evidence_source, decided_at)
-			ON app.payment_facts TO payments_diag_ro;
-		GRANT SELECT (job_id, event_id) ON app.outbox_publication TO payments_diag_ro;
-		GRANT SELECT (
-			id, queue, kind, state, attempt, max_attempts, created_at,
-			scheduled_at, attempted_at, finalized_at, metadata, errors, args
-		) ON app.river_job TO payments_diag_ro;
-	`); err != nil {
-		t.Fatalf("provision payments_diag_ro: %v", err)
-	}
-
-	if _, err := e.invAdmin.Exec(ctx, `
-		CREATE ROLE inventory_diag_ro LOGIN PASSWORD 'diag-inv-ro-pw';
-		GRANT CONNECT ON DATABASE inventory TO inventory_diag_ro;
-		GRANT USAGE ON SCHEMA app TO inventory_diag_ro;
-		GRANT SELECT (tenant_id, sku, available) ON app.stock_item TO inventory_diag_ro;
-		GRANT SELECT (tenant_id, reservation_id, order_id, sku, quantity, created_at)
-			ON app.stock_reservation TO inventory_diag_ro;
-		GRANT SELECT (tenant_id, reservation_id, outcome, reason, evidence_ref, decided_at)
-			ON app.stock_reservation_decision TO inventory_diag_ro;
-		GRANT SELECT ON app.inbox_subscription, app.inbox_reconcile_gaps, app.inbox_recovery
-			TO inventory_diag_ro;
-		GRANT SELECT (
-			quarantine_id, logical_consumer, stream, stream_generation, stream_sequence,
-			subject, payload_sha256, event_id, failure_class, failure_code,
-			first_seen_at, last_seen_at, attempt_count, recovery_deadline,
-			resolution_state, redrive_id
-		) ON app.inbox_quarantine TO inventory_diag_ro;
-	`); err != nil {
-		t.Fatalf("provision inventory_diag_ro: %v", err)
-	}
-
-	payROCfg, err := pgx.ParseConfig(e.cluster.AdminDSN("payments"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	payROCfg.User = "payments_diag_ro"
-	payROCfg.Password = "diag-pay-ro-pw"
-	payRO, err := pgx.ConnectConfig(ctx, payROCfg)
-	if err != nil {
-		t.Fatalf("connect payments_diag_ro: %v", err)
-	}
-	t.Cleanup(func() { _ = payRO.Close(context.Background()) })
-
-	invROCfg, err := pgx.ParseConfig(e.cluster.AdminDSN("inventory"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	invROCfg.User = "inventory_diag_ro"
-	invROCfg.Password = "diag-inv-ro-pw"
-	invRO, err := pgx.ConnectConfig(ctx, invROCfg)
-	if err != nil {
-		t.Fatalf("connect inventory_diag_ro: %v", err)
-	}
-	t.Cleanup(func() { _ = invRO.Close(context.Background()) })
-
-	_, err = payRO.Exec(ctx, "SELECT payment_token FROM app.payments LIMIT 1")
-	assertInsufficientPrivilege(t, err, "payments_diag_ro reading payment_token")
-	_, err = payRO.Exec(ctx, "UPDATE app.payments SET status = 'declined'")
-	assertInsufficientPrivilege(t, err, "payments_diag_ro writing app.payments")
-
-	_, err = invRO.Exec(ctx, "SELECT principal_id FROM app.stock_reservation LIMIT 1")
-	assertInsufficientPrivilege(t, err, "inventory_diag_ro reading stock_reservation.principal_id")
-	_, err = invRO.Exec(ctx, "SELECT original_payload FROM app.inbox_quarantine LIMIT 1")
-	assertInsufficientPrivilege(t, err, "inventory_diag_ro reading inbox_quarantine.original_payload")
-	_, err = invRO.Exec(ctx, "UPDATE app.stock_item SET available = 999")
-	assertInsufficientPrivilege(t, err, "inventory_diag_ro writing app.stock_item")
-
-	paymentsSQL := readSagaDiagSQL(t, "docs/operations/sql/payments_saga.sql")
-	outboxSQL := readSagaDiagSQL(t, "docs/operations/sql/outbox_backlog.sql")
-	inventorySQL := readSagaDiagSQL(t, "docs/operations/sql/inventory_saga.sql")
-	inboxStmts := splitDiagStatements(readSagaDiagSQL(t, "docs/operations/sql/inbox_diagnostics.sql"))
-
-	assertAllDiagClear := func(tb *testing.T) {
-		tb.Helper()
-		if rows := queryPaymentsSagaRO(tb, ctx, payRO, paymentsSQL); len(rows) != 0 {
-			tb.Fatalf("expected 0 open payments_saga rows, got %+v", rows)
+	assertDenied := func(conn *pgx.Conn, queries ...string) {
+		t.Helper()
+		for _, query := range queries {
+			_, err := conn.Exec(ctx, query)
+			pgErr, ok := errors.AsType[*pgconn.PgError](err)
+			if !ok || pgErr.Code != pgerrcode.InsufficientPrivilege {
+				t.Fatalf("expected insufficient_privilege for %q, got %v", query, err)
+			}
 		}
-		if rows := queryOutboxBacklogRO(tb, ctx, payRO, outboxSQL); len(rows) != 0 {
-			tb.Fatalf("expected 0 open outbox_backlog rows, got %+v", rows)
+	}
+	assertDenied(payRO,
+		"SELECT payment_token FROM app.payments",
+		"SELECT args FROM app.river_job",
+		"SELECT errors FROM app.river_job",
+		"SELECT reason FROM app.payment_recovery",
+		"UPDATE app.payments SET status = 'declined'",
+	)
+	assertDenied(invRO,
+		"SELECT principal_id FROM app.stock_reservation",
+		"SELECT request_key FROM app.stock_reservation_decision",
+		"SELECT evidence_ref FROM app.stock_reservation_decision",
+		"SELECT original_payload FROM app.inbox_quarantine",
+		"SELECT reason FROM app.inbox_recovery",
+		"UPDATE app.stock_item SET available = 999",
+	)
+
+	assertSignal := func(t *testing.T, conn *pgx.Conn, query string, args ...any) {
+		t.Helper()
+		var ok bool
+		if err := conn.QueryRow(ctx, query, args...).Scan(&ok); err != nil || !ok {
+			t.Fatalf("diagnostic expectation failed for %v: %s (%v)", args, query, err)
 		}
-		if rows := queryInventorySagaRO(tb, ctx, invRO, inventorySQL); len(rows) != 0 {
-			tb.Fatalf("expected 0 held inventory_saga rows, got %+v", rows)
+	}
+	reserve := func(t *testing.T, sku string) stock.Reservation {
+		t.Helper()
+		e.seedStock(t, ctx, tenant, sku, 1)
+		res, _, err := e.invStore.Reserve(ctx, buyer, stock.ReserveRequest{
+			OrderID: uuid.Must(uuid.NewV7()), SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7()),
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		_, openGaps, openQ := queryInboxDiagRO(tb, ctx, invRO, inboxStmts)
-		if openGaps != 0 || len(openQ) != 0 {
-			tb.Fatalf("expected 0 open inbox gaps/quarantine, got gaps=%d quarantine=%+v", openGaps, openQ)
+		return res
+	}
+	start := func(t *testing.T, res stock.Reservation, payBy time.Time) string {
+		t.Helper()
+		payID := uuid.Must(uuid.NewV7()).String()
+		if _, err := e.payInsert.Start(ctx, payenqueue.Spec{
+			PaymentID: payID, TenantID: tenant.String(), PrincipalID: buyer.PrincipalID.String(),
+			ReservationID: res.ID.String(), OrderID: res.OrderID.String(), AmountMinor: 2500,
+			Currency: "USD", PaymentToken: "tok_diag_private", PayBy: payBy,
+		}); err != nil {
+			t.Fatal(err)
 		}
+		return payID
+	}
+	runWorker := func(t *testing.T, payID, status string) {
+		t.Helper()
+		w := startProc(t, e.payWorkerBin, "-f", e.paymentsWorkerConfig(t, e.sim.Config()))
+		e.waitCond(t, ctx, payRO, "SELECT status = $2 FROM diagnostics.payments_saga WHERE payment_id = $1", payID, status)
+		w.stop(t, false)
+	}
+	inspect := func(t *testing.T, res stock.Reservation, payID string) payrecover.Report {
+		t.Helper()
+		report := e.runPaymentRecover(t, ctx, payrecover.Approval{
+			ID: uuid.Must(uuid.NewV7()).String(), PaymentID: payID, Action: payrecover.ActionInspect,
+			Actor: "ops-diag", Reason: "inspect payment holding stock reservation",
+		})
+		assertSignal(t, payRO, `SELECT payment_id = $4 AND status = $5 AND dispatch_count = $6 AND inquiry_count = $7
+			AND uncertain_since IS NOT DISTINCT FROM $8 AND (payment_job_id IS NULL OR payment_job_state = $9)
+			AND strpos(to_jsonb(p)::text, 'tok_diag_private') = 0
+			AND NOT (to_jsonb(p) ?| ARRAY['principal_id', 'provider_charge_id', 'last_error_code', 'args', 'errors'])
+			FROM diagnostics.payments_saga p WHERE tenant_id = $1 AND reservation_id = $2 AND order_id = $3`,
+			tenant, res.ID, res.OrderID, payID, report.Status, report.DispatchCount, report.InquiryCount, report.UncertainSince, report.JobState)
+		return report
+	}
+	assertHeld := func(t *testing.T, res stock.Reservation) {
+		t.Helper()
+		assertSignal(t, invRO, `SELECT decision_outcome IS NULL AND decision_event_id IS NULL
+			AND sku = $4 AND quantity = 1 AND sku_available = 0 AND held_for IS NOT NULL
+			FROM diagnostics.inventory_saga WHERE tenant_id = $1 AND reservation_id = $2 AND order_id = $3`,
+			tenant, res.ID, res.OrderID, res.SKU)
+	}
+	assertUnsettled := func(t *testing.T, res stock.Reservation) {
+		t.Helper()
+		assertHeld(t, res)
+		assertSignal(t, payRO, `SELECT outcome_event_id IS NULL AND fact_event_id IS NULL AND outbox_job_id IS NULL
+			FROM diagnostics.payments_saga WHERE tenant_id = $1 AND reservation_id = $2 AND order_id = $3`,
+			tenant, res.ID, res.OrderID)
+	}
+	assertPendingPublication := func(t *testing.T, res stock.Reservation, eventID string) {
+		t.Helper()
+		assertHeld(t, res)
+		assertSignal(t, payRO, `SELECT p.fact_outcome = 'succeeded' AND p.fact_event_id = $4 AND p.outcome_event_id = $4
+			AND p.outbox_job_state = 'available' AND p.outbox_sequence IS NULL AND b.job_state = 'available'
+			FROM diagnostics.payments_saga p JOIN diagnostics.outbox_payments b
+			  ON b.event_id = p.fact_event_id AND b.job_id = p.outbox_job_id
+			WHERE p.tenant_id = $1 AND p.reservation_id = $2 AND p.order_id = $3`, tenant, res.ID, res.OrderID, eventID)
+	}
+	published := func(t *testing.T, res stock.Reservation, payID, outcome string) (uuid.UUID, int64) {
+		t.Helper()
+		var eventID uuid.UUID
+		var seq int64
+		err := payRO.QueryRow(ctx, `SELECT fact_event_id, outbox_sequence::bigint FROM diagnostics.payments_saga
+			WHERE tenant_id = $1 AND reservation_id = $2 AND order_id = $3 AND payment_id = $4
+			  AND status = $5 AND fact_outcome = $5 AND fact_event_id = outcome_event_id
+			  AND outbox_job_state = 'completed' AND outbox_stream = 'PAYMENTS'`,
+			tenant, res.ID, res.OrderID, payID, outcome).Scan(&eventID, &seq)
+		if err != nil || eventID == uuid.Nil || seq <= 0 {
+			t.Fatalf("no confirmed %s publication for payment %s: event=%s seq=%d err=%v", outcome, payID, eventID, seq, err)
+		}
+		assertSignal(t, payRO, "SELECT NOT EXISTS (SELECT FROM diagnostics.outbox_payments WHERE event_id = $1)", eventID)
+		return eventID, seq
+	}
+	assertApplied := func(t *testing.T, res stock.Reservation, eventID uuid.UUID, seq int64, outcome stock.Outcome, reason stock.Reason, available int) {
+		t.Helper()
+		assertSignal(t, invRO, `SELECT r.decision_event_id = $4 AND r.decision_outcome = $5 AND r.decision_reason = $6
+			AND r.sku_available = $7 AND r.quantity = 1 AND r.held_for IS NULL
+			AND NOT (to_jsonb(r) ?| ARRAY['principal_id', 'request_key', 'evidence_ref'])
+			AND i.stream = 'PAYMENTS' AND i.stream_generation = 'g1' AND i.stream_sequence = $8
+			FROM diagnostics.inventory_saga r JOIN diagnostics.inbox_receipts i
+			  ON i.event_id = r.decision_event_id AND i.logical_consumer = 'inventory.payment_outcome'
+			WHERE r.tenant_id = $1 AND r.reservation_id = $2 AND r.order_id = $3`,
+			tenant, res.ID, res.OrderID, eventID, string(outcome), string(reason), available, seq)
+		assertSignal(t, invRO, `SELECT NOT EXISTS (SELECT FROM diagnostics.inbox_quarantine WHERE logical_consumer = $1 AND event_id = $2)
+			AND NOT EXISTS (SELECT FROM diagnostics.inbox_reconcile_gaps WHERE logical_consumer = $1 AND stream_generation = 'g1')`,
+			subscriber.LogicalConsumer, eventID)
+	}
+	deliverSuccess := func(t *testing.T, res stock.Reservation, payID string) {
+		t.Helper()
+		beforeDelivered := e.consumerDelivered(t, ctx)
+		relay := startProc(t, e.payRelayBin, "-f", e.paymentsRelayConfig(t))
+		sub := startProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
+		e.waitCond(t, ctx, invRO, "SELECT decision_outcome IS NOT NULL FROM diagnostics.inventory_saga WHERE tenant_id = $1 AND reservation_id = $2 AND order_id = $3", tenant, res.ID, res.OrderID)
+		e.waitCond(t, ctx, payRO, "SELECT outbox_job_state = 'completed' FROM diagnostics.payments_saga WHERE payment_id = $1", payID)
+		e.waitConsumerIdle(t, ctx, beforeDelivered+1)
+		relay.stop(t, false)
+		sub.stop(t, false)
+		eventID, seq := published(t, res, payID, "succeeded")
+		assertApplied(t, res, eventID, seq, stock.OutcomeConfirmed, stock.ReasonPaymentSettled, 0)
 	}
 
 	t.Run("normal_completed_saga_has_zero_diagnostic_backlog", func(t *testing.T) {
-		const sku = "DIAG-OK-1"
-		e.seedStock(t, ctx, tenant, sku, 1)
-		orderID := uuid.Must(uuid.NewV7())
-		res, _, err := e.invStore.Reserve(ctx, buyer, stock.ReserveRequest{
-			OrderID: orderID, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7()),
+		res := reserve(t, "DIAG-OK-1")
+		assertHeld(t, res)
+		assertSignal(t, payRO, `SELECT NOT EXISTS (SELECT FROM diagnostics.payments_saga
+			WHERE tenant_id = $1 AND reservation_id = $2 AND order_id = $3)`, tenant, res.ID, res.OrderID)
+
+		payID := start(t, res, time.Now().Add(5*time.Minute))
+		assertUnsettled(t, res)
+		if report := inspect(t, res, payID); report.Status != "pending" || report.HadUncertain || report.DispatchCount != 0 {
+			t.Fatalf("unexpected pending payment: %+v", report)
+		}
+		runWorker(t, payID, "succeeded")
+		report := inspect(t, res, payID)
+		if report.HadUncertain || report.OutcomeEventID == "" {
+			t.Fatalf("unexpected direct success: %+v", report)
+		}
+		assertPendingPublication(t, res, report.OutcomeEventID)
+		deliverSuccess(t, res, payID)
+		e.assertSimulatorExact(t, ctx, res.ID, 1, 0, 1)
+
+		if _, err := e.payAdmin.Exec(ctx, `DELETE FROM app.river_job WHERE state = 'completed' AND id = (
+			SELECT job_id FROM app.outbox_publication WHERE event_id = $1)`, report.OutcomeEventID); err != nil {
+			t.Fatal(err)
+		}
+		assertSignal(t, payRO, `SELECT fact_outcome = 'succeeded' AND outbox_job_id IS NOT NULL
+			AND outbox_job_state IS NULL AND outbox_stream IS NULL AND outbox_sequence IS NULL
+			FROM diagnostics.payments_saga WHERE fact_event_id = $1`, report.OutcomeEventID)
+	})
+
+	t.Run("exhausted_429_allows_retry_pre_dispatch", func(t *testing.T) {
+		res := reserve(t, "DIAG-429-1")
+		payID := start(t, res, time.Now().Add(5*time.Minute))
+		e.sim.QueueCharge(payID, paymenttest.ChargeAction{Status: 429})
+		if _, err := e.payAdmin.Exec(ctx, "UPDATE app.river_job SET max_attempts = 1 WHERE queue = 'payments' AND args->>'payment_id' = $1", payID); err != nil {
+			t.Fatal(err)
+		}
+		runWorker(t, payID, "retryable")
+		assertUnsettled(t, res)
+		report := inspect(t, res, payID)
+		if report.JobState != "discarded" || report.LastErrorCode != "payment_rate_limited" ||
+			report.HadUncertain || report.DispatchCount != 1 || report.InquiryCount != 0 {
+			t.Fatalf("unexpected exhausted 429: %+v", report)
+		}
+		e.assertSimulatorExact(t, ctx, res.ID, 1, 0, 0)
+		retried := e.runPaymentRecover(t, ctx, payrecover.Approval{
+			ID: uuid.Must(uuid.NewV7()).String(), PaymentID: payID, Action: payrecover.ActionRetryPreDispatch,
+			Actor: "ops-diag", Reason: "provider rate limit lifted", Budget: 1,
+			ExpectedStatus: report.Status, ExpectedDispatchCount: report.DispatchCount, ExpectedInquiryCount: report.InquiryCount,
+			ExpectedJobState: report.JobState, ExpectedJobAttempt: report.JobAttempt,
 		})
-		if err != nil {
+		if retried.JobState != "available" || retried.OperatorRequeues != 1 {
+			t.Fatalf("unexpected retry_pre_dispatch: %+v", retried)
+		}
+		runWorker(t, payID, "succeeded")
+		deliverSuccess(t, res, payID)
+		e.assertSimulatorExact(t, ctx, res.ID, 2, 0, 1)
+	})
+
+	t.Run("direct_processing_needs_inquiry_without_prior_uncertainty", func(t *testing.T) {
+		res := reserve(t, "DIAG-PROCESSING-1")
+		payID := start(t, res, time.Now().Add(5*time.Minute))
+		e.sim.QueueCharge(payID, paymenttest.ChargeAction{Processing: true})
+		runWorker(t, payID, "processing")
+		assertUnsettled(t, res)
+		report := inspect(t, res, payID)
+		if report.ProviderChargeID == "" || report.HadUncertain || report.UncertainSince != nil || report.InquiryCount != 0 {
+			t.Fatalf("unexpected direct processing: %+v", report)
+		}
+		e.assertSimulatorExact(t, ctx, res.ID, 1, 0, 0)
+		if err := e.sim.SettleCharge(ctx, report.ProviderChargeID, "succeeded", ""); err != nil {
 			t.Fatal(err)
 		}
-		payID := uuid.Must(uuid.NewV7()).String()
-		if _, err := e.payInsert.Start(ctx, payenqueue.Spec{
-			PaymentID:     payID,
-			TenantID:      tenant.String(),
-			PrincipalID:   buyer.PrincipalID.String(),
-			ReservationID: res.ID.String(),
-			OrderID:       orderID.String(),
-			AmountMinor:   2500,
-			Currency:      "USD",
-			PaymentToken:  "tok_diag_ok",
-			PayBy:         time.Now().UTC().Add(5 * time.Minute),
-		}); err != nil {
-			t.Fatal(err)
-		}
-
-		beforeDelivered := e.consumerDelivered(t, ctx)
-		w := startProc(t, e.payWorkerBin, "-f", e.paymentsWorkerConfig(t, e.sim.Config()))
-		relay := startProc(t, e.payRelayBin, "-f", e.paymentsRelayConfig(t))
-		sub := startProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
-		e.waitCond(t, ctx, e.invAdmin, "SELECT EXISTS (SELECT FROM app.stock_reservation_decision WHERE tenant_id = $1 AND reservation_id = $2)", tenant, res.ID)
-		e.waitConsumerIdle(t, ctx, beforeDelivered+1)
-		w.stop(t, false)
-		relay.stop(t, false)
-		sub.stop(t, false)
-
-		eventID := e.paymentOutcomeEventID(t, ctx, payID)
-		e.assertDecision(t, ctx, tenant, res.ID, stock.OutcomeConfirmed, stock.ReasonPaymentSettled, eventID, "payment:"+payID+":"+eventID.String())
-		e.assertStock(t, ctx, tenant, sku, 1, 0)
-		assertAllDiagClear(t)
+		runWorker(t, payID, "succeeded")
+		deliverSuccess(t, res, payID)
+		e.assertSimulatorExact(t, ctx, res.ID, 1, 1, 1)
 	})
 
 	t.Run("accepted_payment_with_lost_reply_correlates_held_reservation_and_recovers", func(t *testing.T) {
-		const sku = "DIAG-LOST-REPLY-1"
-		e.seedStock(t, ctx, tenant, sku, 1)
-		orderID := uuid.Must(uuid.NewV7())
-		res, _, err := e.invStore.Reserve(ctx, buyer, stock.ReserveRequest{
-			OrderID: orderID, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7()),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		payID := uuid.Must(uuid.NewV7()).String()
-		payBy := time.Now().UTC().Add(1200 * time.Millisecond)
+		res := reserve(t, "DIAG-LOST-REPLY-1")
+		payBy := time.Now().Add(1200 * time.Millisecond)
+		payID := start(t, res, payBy)
 		e.sim.QueueCharge(payID, paymenttest.ChargeAction{DropAfterCommit: true})
 		e.sim.QueueInquiry(payID, paymenttest.InquiryAction{Status: 503, ErrorCode: "gateway_down"})
-
-		if _, err := e.payInsert.Start(ctx, payenqueue.Spec{
-			PaymentID:     payID,
-			TenantID:      tenant.String(),
-			PrincipalID:   buyer.PrincipalID.String(),
-			ReservationID: res.ID.String(),
-			OrderID:       orderID.String(),
-			AmountMinor:   4800,
-			Currency:      "USD",
-			PaymentToken:  "tok_diag_lost_reply",
-			PayBy:         payBy,
-		}); err != nil {
-			t.Fatal(err)
-		}
 		if _, err := e.payAdmin.Exec(ctx, "UPDATE app.river_job SET max_attempts = 2 WHERE queue = 'payments' AND args->>'payment_id' = $1", payID); err != nil {
 			t.Fatal(err)
 		}
 
-		w1 := startProc(t, e.payWorkerBin, "-f", e.paymentsWorkerConfig(t, e.sim.Config()))
-		e.waitCond(t, ctx, e.payAdmin, "SELECT status = 'uncertain' FROM app.payments WHERE payment_id = $1", payID)
-		w1.stop(t, false)
-
+		runWorker(t, payID, "uncertain")
+		assertUnsettled(t, res)
+		if report := inspect(t, res, payID); !report.HadUncertain || report.UncertainSince == nil {
+			t.Fatalf("unexpected lost reply: %+v", report)
+		}
 		if wait := time.Until(payBy.Add(150 * time.Millisecond)); wait > 0 {
 			time.Sleep(wait)
 		}
-		w2 := startProc(t, e.payWorkerBin, "-f", e.paymentsWorkerConfig(t, e.sim.Config()))
-		e.waitCond(t, ctx, e.payAdmin, "SELECT status = 'needs_reconciliation' FROM app.payments WHERE payment_id = $1", payID)
-		w2.stop(t, false)
-
-		held := queryInventorySagaRO(t, ctx, invRO, inventorySQL)
-		if len(held) != 1 || held[0].tenantID != tenant.String() || held[0].reservationID != res.ID.String() ||
-			held[0].orderID != orderID.String() || held[0].skuAvailable != 0 {
-			t.Fatalf("unexpected held inventory_saga rows: %+v", held)
-		}
-		openPay := queryPaymentsSagaRO(t, ctx, payRO, paymentsSQL)
-		if len(openPay) != 1 || openPay[0].paymentID != payID || openPay[0].reservationID != res.ID.String() ||
-			openPay[0].orderID != orderID.String() || openPay[0].status != "needs_reconciliation" ||
-			!openPay[0].hadUncertain || openPay[0].factOutcome != nil || openPay[0].outboxJobID != nil {
-			t.Fatalf("unexpected open payments_saga rows: %+v", openPay)
-		}
-		if outboxRows := queryOutboxBacklogRO(t, ctx, payRO, outboxSQL); len(outboxRows) != 0 {
-			t.Fatalf("expected 0 outbox_backlog rows before payment settles, got %+v", outboxRows)
-		}
-
-		inspected := e.runPaymentRecover(t, ctx, payrecover.Approval{
-			ID:        uuid.Must(uuid.NewV7()).String(),
-			PaymentID: payID,
-			Action:    payrecover.ActionInspect,
-			Actor:     "ops-diag",
-			Reason:    "inspect uncertain payment holding stock reservation",
-		})
+		runWorker(t, payID, "needs_reconciliation")
+		assertUnsettled(t, res)
+		inspected := inspect(t, res, payID)
 		if !inspected.HadUncertain || inspected.Status != "needs_reconciliation" {
 			t.Fatalf("unexpected payment-recover inspect report: %+v", inspected)
 		}
@@ -579,75 +334,24 @@ func TestInventoryPaymentsSagaDiagnosticSignalsAndRecovery(t *testing.T) {
 			t.Fatalf("unexpected confirm_succeeded report: %+v", confirmed)
 		}
 
-		pendingOutbox := queryOutboxBacklogRO(t, ctx, payRO, outboxSQL)
-		if len(pendingOutbox) != 1 || pendingOutbox[0].eventID != confirmed.OutcomeEventID || pendingOutbox[0].jobState == "completed" {
-			t.Fatalf("expected 1 uncompleted outbox_backlog row before relay starts, got %+v", pendingOutbox)
-		}
-
-		beforeDelivered := e.consumerDelivered(t, ctx)
-		relay := startProc(t, e.payRelayBin, "-f", e.paymentsRelayConfig(t))
-		sub := startProc(t, e.invSubBin, "-f", e.inventorySubscriberConfig(t))
-		e.waitCond(t, ctx, e.invAdmin, "SELECT EXISTS (SELECT FROM app.stock_reservation_decision WHERE tenant_id = $1 AND reservation_id = $2)", tenant, res.ID)
-		e.waitConsumerIdle(t, ctx, beforeDelivered+1)
-		relay.stop(t, false)
-		sub.stop(t, false)
-
-		eventID := uuid.MustParse(confirmed.OutcomeEventID)
+		assertPendingPublication(t, res, confirmed.OutcomeEventID)
+		deliverSuccess(t, res, payID)
 		e.assertSimulatorExact(t, ctx, res.ID, 1, 3, 1)
-		e.assertDecision(t, ctx, tenant, res.ID, stock.OutcomeConfirmed, stock.ReasonPaymentSettled, eventID, "payment:"+payID+":"+eventID.String())
-		e.assertStock(t, ctx, tenant, sku, 1, 0)
-		assertAllDiagClear(t)
 	})
 
 	t.Run("declined_payment_with_missed_compensation_located_reconciled_and_redriven", func(t *testing.T) {
-		const sku = "DIAG-MISSED-COMP-1"
-		e.seedStock(t, ctx, tenant, sku, 1)
-		orderID := uuid.Must(uuid.NewV7())
-		res, _, err := e.invStore.Reserve(ctx, buyer, stock.ReserveRequest{
-			OrderID: orderID, SKU: sku, Quantity: 1, Key: uuid.Must(uuid.NewV7()),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		payID := uuid.Must(uuid.NewV7()).String()
+		res := reserve(t, "DIAG-MISSED-COMP-1")
+		payID := start(t, res, time.Now().Add(5*time.Minute))
 		e.sim.QueueCharge(payID, paymenttest.ChargeAction{DeclineCode: "insufficient_funds"})
-		if _, err := e.payInsert.Start(ctx, payenqueue.Spec{
-			PaymentID:     payID,
-			TenantID:      tenant.String(),
-			PrincipalID:   buyer.PrincipalID.String(),
-			ReservationID: res.ID.String(),
-			OrderID:       orderID.String(),
-			AmountMinor:   2100,
-			Currency:      "USD",
-			PaymentToken:  "tok_diag_declined",
-			PayBy:         time.Now().UTC().Add(5 * time.Minute),
-		}); err != nil {
-			t.Fatal(err)
-		}
-
-		w := startProc(t, e.payWorkerBin, "-f", e.paymentsWorkerConfig(t, e.sim.Config()))
+		runWorker(t, payID, "declined")
 		relay := startProc(t, e.payRelayBin, "-f", e.paymentsRelayConfig(t))
-		e.waitCond(t, ctx, e.payAdmin, `SELECT EXISTS (
-			SELECT FROM app.river_job j
-			JOIN app.payments p ON p.outcome_event_id::text = j.args->>'event_id'
-			WHERE p.payment_id = $1 AND j.queue = 'publish' AND j.state = 'completed'
-		)`, payID)
-		w.stop(t, false)
+		e.waitCond(t, ctx, payRO, "SELECT outbox_job_state = 'completed' FROM diagnostics.payments_saga WHERE payment_id = $1", payID)
 		relay.stop(t, false)
 
-		eventID := e.paymentOutcomeEventID(t, ctx, payID)
-
-		if rows := queryPaymentsSagaRO(t, ctx, payRO, paymentsSQL); len(rows) != 0 {
-			t.Fatalf("expected 0 open payments_saga rows after decline published, got %+v", rows)
-		}
-		if rows := queryOutboxBacklogRO(t, ctx, payRO, outboxSQL); len(rows) != 0 {
-			t.Fatalf("expected 0 open outbox_backlog rows after decline published, got %+v", rows)
-		}
-		held := queryInventorySagaRO(t, ctx, invRO, inventorySQL)
-		if len(held) != 1 || held[0].reservationID != res.ID.String() || held[0].skuAvailable != 0 {
-			t.Fatalf("expected 1 held reservation waiting for missed compensation, got %+v", held)
-		}
+		eventID, seq := published(t, res, payID, "declined")
+		assertHeld(t, res)
+		assertSignal(t, invRO, `SELECT NOT EXISTS (SELECT FROM diagnostics.inbox_receipts
+			WHERE logical_consumer = $1 AND event_id = $2)`, subscriber.LogicalConsumer, eventID)
 
 		recCfgPath := writeJSONConfig(t, "reconcile-diag.json", map[string]any{
 			"Postgres":        e.cluster.Config("inventory_worker"),
@@ -668,18 +372,18 @@ func TestInventoryPaymentsSagaDiagnosticSignalsAndRecovery(t *testing.T) {
 			t.Fatalf("expected reconcile to capture 1 missed compensation with 0 open ranges, got %+v", recRep)
 		}
 
-		subs, openGaps, openQ := queryInboxDiagRO(t, ctx, invRO, inboxStmts)
-		if len(subs) != 1 || subs[0].logicalConsumer != subscriber.LogicalConsumer || subs[0].throughSequence < 3 || subs[0].pendingCount != 0 {
-			t.Fatalf("unexpected inbox_subscription diagnostic rows: %+v", subs)
+		var caseID string
+		err = invRO.QueryRow(ctx, `SELECT q.quarantine_id FROM diagnostics.inbox_quarantine q
+			JOIN diagnostics.inbox_subscription s USING (logical_consumer, stream_generation, stream)
+			WHERE q.logical_consumer = $1 AND q.stream = 'PAYMENTS' AND q.stream_generation = 'g1'
+			  AND q.event_id = $2 AND q.stream_sequence = $3 AND q.failure_code = 'missing' AND q.resolution_state = $4
+			  AND NOT (to_jsonb(q) ?| ARRAY['original_headers', 'original_payload', 'actor', 'reason'])
+			  AND s.through_sequence >= q.stream_sequence AND s.pending_count = 0`,
+			subscriber.LogicalConsumer, eventID, seq, string(redrive.StateInvestigating)).Scan(&caseID)
+		if err != nil {
+			t.Fatalf("missing reconciled case for %s at PAYMENTS/g1/%d: %v", eventID, seq, err)
 		}
-		if openGaps != 0 {
-			t.Fatalf("expected 0 open reconcile gaps, got %d", openGaps)
-		}
-		if len(openQ) != 1 || openQ[0].failureCode != "missing" || openQ[0].resolutionState != string(redrive.StateInvestigating) ||
-			openQ[0].eventID == nil || *openQ[0].eventID != eventID.String() {
-			t.Fatalf("unexpected open inbox_quarantine diagnostic rows: %+v", openQ)
-		}
-		caseID := openQ[0].quarantineID
+		assertHeld(t, res)
 
 		inspectCfg := writeJSONConfig(t, "redrive-inspect.json", map[string]any{
 			"Postgres": e.cluster.Config("inventory_worker"),
@@ -719,9 +423,6 @@ func TestInventoryPaymentsSagaDiagnosticSignalsAndRecovery(t *testing.T) {
 			t.Fatalf("unexpected redrive report: %+v", redriveRep)
 		}
 
-		e.assertInboxRow(t, ctx, eventID, res.ID)
-		e.assertDecision(t, ctx, tenant, res.ID, stock.OutcomeReleased, stock.ReasonPaymentDeclined, eventID, "payment:"+payID+":"+eventID.String())
-		e.assertStock(t, ctx, tenant, sku, 1, 1)
-		assertAllDiagClear(t)
+		assertApplied(t, res, eventID, seq, stock.OutcomeReleased, stock.ReasonPaymentDeclined, 1)
 	})
 }
