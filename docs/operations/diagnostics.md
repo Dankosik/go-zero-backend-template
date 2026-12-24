@@ -211,24 +211,53 @@ See [messaging recovery](../architecture/messaging/recovery.md) and [inbox recon
 
 ## Saga: uncertain payment and held reservation
 
-Payments and Inventory own separate databases. Never run cross-service SQL, never release a reservation on timeout or alert alone, and never select `app.payments.payment_token` or `app.stock_reservation.{principal_id, request_key}` in diagnostic queries.
+**Keep the reservation held until Inventory applies a verified payment decision.** A timeout, an empty backlog or a provider lookup that found nothing cannot establish the outcome.
 
-### Step 1: Inspect both owners by `(tenant_id, reservation_id, order_id)`
+### Check the exact reservation
 
-1. On the **Payments database**, run [sql/payments_saga.sql](sql/payments_saga.sql).
-2. On the **Inventory database**, run [sql/inventory_saga.sql](sql/inventory_saga.sql) and [sql/inbox_diagnostics.sql](sql/inbox_diagnostics.sql).
-3. On worker logs, check `content:"river attempt" AND queue:"payments"` and `content:"river attempt" AND queue:"publish"`.
+Use the diagnostic login on each primary separately. Start with [held reservations](sql/inventory_saga.sql) (`decision_outcome IS NULL`) or [open payments](sql/payments_saga.sql) (`status NOT IN ('succeeded', 'declined')`). Bind the same tenant, reservation and order UUIDs for both lookups. Each view retains settled rows.
 
-### Step 2: Decide the safe action from combined state
+```sql
+-- Payments
+SELECT * FROM diagnostics.payments_saga
+WHERE tenant_id = $1 AND reservation_id = $2 AND order_id = $3;
 
-| Payments DB (`payments_saga.sql`) | Inventory DB (`inventory_saga.sql` + `inbox_diagnostics.sql`) | Diagnosis | Why the next step is safe | Operator action |
-| --- | --- | --- | --- | --- |
-| Row present with `status IN ('pending', 'retryable', 'dispatching', 'reconciling', 'uncertain', 'processing', 'needs_reconciliation')`, `fact_outcome IS NULL` | Matching `reservation_id` open (held) | Payment is **unresolved** (for example, provider accepted the charge and the reply dropped). No terminal fact exists. | **Keep the reservation held.** Releasing stock now risks double-selling inventory for a charge the provider already captured. | Wait for automatic worker read-only inquiry (`GET /v1/charges`) if River job is `available`/`retryable`/`running`. If `discarded`/`needs_reconciliation`, run `payment-recover` `inspect`, then `requeue_inquiry` (capped at one read-only inquiry, never issues `POST`) or `confirm_succeeded`/`confirm_declined` with `require_provider_check: true` (read-only `OperatorProvider` key). Once confirmed, `OnSettledTx` commits `app.payment_facts` + Outbox atomically. |
-| Row present with `status IN ('succeeded', 'declined')`, `fact_outcome` set, `outbox_job_state <> 'completed'` (or missing stream/sequence) | Matching `reservation_id` open (held) | Payment settled, break is at **Payments Outbox Relay**. | Payment decision is immutable; only event publication is incomplete. | Check `payments-relay` health, JetStream reachability, and `river_backlog.sql`. If `publish_event_v1` is `discarded`/`cancelled`, inspect the `PAYMENTS` stream before retrying the same `event_id`. |
-| **0 rows** in `payments_saga.sql` (payment settled and `payments.outcome.v1` published with confirmed sequence) | Matching `reservation_id` still open (held); event absent from `app.inbox` | Break is at **Inventory Subscriber** (for example, **missed compensation** after a `declined` fact because the final delivery failed and the advisory was lost). | `app.payment_facts` already proves the terminal `succeeded` or `declined` decision under `outcome_event_id`. Replaying that exact event through Inventory's Inbox guarantees at-most-once confirmation or stock release. | Check `inbox_diagnostics.sql`. If not yet quarantined, run `inventory` `inbox-reconcile` to capture the retained `PAYMENTS` message into `app.inbox_quarantine`, then run `inventory` `inbox-redrive` (`inspect` → `redrive` using exact `logical_consumer = "inventory.payment_outcome"`). Verify `app.stock_reservation_decision` and restored `available` stock, and confirm `inventory_saga.sql` and `inbox_diagnostics.sql` return 0 open rows. |
-| **0 rows** in `payments_saga.sql` | **0 rows** in `inventory_saga.sql` and **0 open rows** in `inbox_diagnostics.sql` | Saga settled and applied (`confirmed` or `released`). | Complete and consistent — no false signal. | None. |
+-- Inventory
+SELECT * FROM diagnostics.inventory_saga
+WHERE tenant_id = $1 AND reservation_id = $2 AND order_id = $3;
+```
 
-See [Payments guide](../../examples/payments/README.md) and [Inventory guide](../../examples/inventory/README.md) for provider verification, legacy charge ID lookup by `merchant_ref`, and Variant A reservation uniqueness rules.
+A missing payment can mean the buyer reserved stock before starting payment. Verify the original request and identifiers with the owner. If either record is missing, a legacy payment lacks an order, or evidence conflicts, leave the outcome unknown. Never reuse a reservation for a different payment.
+
+### Choose the next payment action
+
+Run [`payment-recover`](../../examples/payments/README.md) with `action: inspect` under the recovery role. Use that snapshot for `had_uncertain`, stored charge details, job details and all `expected_*` approval fields. A job can exist before the worker records its ID on the payment. Wait for a running job to finish or for River to rescue it. The [recovery command](../../examples/payments/recover/recover.go) checks the current state and budget again.
+
+| Payment state | What can happen next |
+| --- | --- |
+| `pending` or `retryable`, no uncertainty | The [worker](../../examples/payments/worker/worker.go) can POST a charge before `pay_by`. After a definitive 429 exhausts the job, fix the rate limit and approve `retry_pre_dispatch` if eligible. For an expired retryable payment with a prior dispatch and no charge ID, this records a pre-send decline without another POST. A documented local `confirm_declined` requires zero dispatches, no charge ID and no uncertainty. |
+| `processing` with a known charge | A direct response can have `had_uncertain = false`. The worker checks that charge by GET. Keep holding stock. |
+| `dispatching`, `reconciling` or `uncertain` | Allow the attempt to settle. Automatic recovery looks up the charge. With no known ID, a confirmed negative lookup after the provider's visibility delay can allow a guarded POST under the same scope, request hash, idempotency window, deadline and dispatch limits. |
+| `needs_reconciliation` or a stopped job after possible dispatch | For an eligible job, `requeue_inquiry` allows one read-only inquiry. For `confirm_succeeded` or `confirm_declined`, use `require_provider_check: true` and the read-only `OperatorProvider` key. Inconclusive evidence leaves the payment open. |
+
+### Trace the terminal fact through Inventory
+
+1. **Payments fact.** Require `status = fact_outcome` (`succeeded` or `declined`) and matching, present `outcome_event_id` and `fact_event_id`. If the fact or Outbox binding is missing, escalate to Payments. Never repeat the charge to repair delivery.
+
+2. **Publication.** A retained `completed` Outbox job with `outbox_stream = 'PAYMENTS'` and positive `outbox_sequence` records broker acceptance. For incomplete work check [`diagnostics.outbox_payments`](sql/outbox_payments.sql), relay health and retained stream history. A pruned job leaves publication unverified in SQL. Check the original event before considering any replay.
+
+3. **Inbox.** On Inventory, bind the exact `fact_event_id` and check [the receipt](sql/inbox_diagnostics.sql) independently of the reservation decision.
+
+   ```sql
+   SELECT * FROM diagnostics.inbox_receipts
+   WHERE logical_consumer = 'inventory.payment_outcome' AND event_id = $1;
+   ```
+
+4. **Missing receipt with a held reservation.** Check the subscriber, stream generation, quarantine and reconciliation gaps. For a confirmed publication past the processing window, run Inventory's `inbox-reconcile` against retained history. Match the event ID, consumer, generation and stream sequence before using `inbox-redrive` to inspect and redrive the captured case. Escalate gaps and conflicting evidence to the owners.
+
+5. **Application.** Read both Inventory views again. Require the exact receipt and `decision_event_id = fact_event_id`. Success requires `confirmed` with `payment_settled`. Decline requires `released` with `payment_declined` or, for pre-send rejection or a documented local decline, `cancelled_before_payment`. Check [Inventory](../../examples/inventory/README.md) if the receipt and decision disagree.
+
+[Integration checks](../../examples/inventory/integration/saga_signals_test.go) exercise the diagnostic roles, lost provider replies and missed compensation.
 
 ## Least-privilege read-only SQL access
 
