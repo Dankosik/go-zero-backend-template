@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
@@ -28,8 +31,21 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 			t.Error(err)
 		}
 	}()
-	defer otel.SetTracerProvider(otel.GetTracerProvider())
+	prevTP := otel.GetTracerProvider()
+	defer otel.SetTracerProvider(prevTP)
 	otel.SetTracerProvider(provider)
+
+	metricReader := sdkmetric.NewManualReader()
+	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
+	defer func() {
+		if err := meterProvider.Shutdown(t.Context()); err != nil {
+			t.Error(err)
+		}
+	}()
+	prevMP := otel.GetMeterProvider()
+	defer otel.SetMeterProvider(prevMP)
+	otel.SetMeterProvider(meterProvider)
+
 	logs := logtest.NewCollector(t)
 
 	var observed strings.Builder
@@ -81,6 +97,49 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 				fields[string(attr.Key)] = attr.Value.AsString()
 			}
 			traced = append(traced, fields["action"]+" "+fields["outcome"])
+		}
+	}
+	var rm metricdata.ResourceMetrics
+	if err := metricReader.Collect(t.Context(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	httpMetrics := map[string]int64{}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != "http_server_requests_total" {
+				continue
+			}
+			sum, ok := m.Data.(metricdata.Sum[int64])
+			if !ok {
+				continue
+			}
+			for _, dp := range sum.DataPoints {
+				var route, status, errType string
+				for _, attr := range dp.Attributes.ToSlice() {
+					fmt.Fprintf(&observed, "%s=%s ", attr.Key, attr.Value.String())
+					switch attr.Key {
+					case "http.route":
+						route = attr.Value.AsString()
+					case "http.response.status_code":
+						status = strconv.FormatInt(attr.Value.AsInt64(), 10)
+					case "error.type":
+						errType = attr.Value.AsString()
+					}
+				}
+				httpMetrics[route+"|"+status+"|"+errType] += dp.Value
+			}
+		}
+	}
+	for _, wantMetric := range []string{
+		session + "|401|unauthorized",
+		confirm + "|403|forbidden",
+		"/auth/backchannel-logout|400|invalid_request",
+		session + "|503|dependency_unavailable",
+		session + "|200|",
+		logout + "|204|",
+	} {
+		if httpMetrics[wantMetric] == 0 {
+			t.Fatalf("missing expected HTTP metric %s (got %v)", wantMetric, httpMetrics)
 		}
 	}
 	q := parse(t, callback).Query()

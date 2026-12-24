@@ -66,24 +66,32 @@ See the [real process checks](../../tests/data.md#process-failures) for the scop
 
 ## Signals and dashboards
 
+Start with [application diagnostics and safe recovery](diagnostics.md) for the exact OTLP-to-Prometheus metric map, known telemetry gaps, LogsQL/TraceQL queries, least-privilege read-only SQL checks (`docs/operations/sql/`), and recovery command transitions.
+
+Portable application artifacts shipped beside these instructions:
+
+* [Application diagnostics Grafana dashboard](observability/grafana-application-diagnostics.json) (importable JSON using `${datasource}` and `$job`, covering readiness, unknown outcomes, HTTP, RPC, PostgreSQL pools/operations, and River workers)
+* [Prometheus alerting rules](observability/prometheus-rules.yaml) and [`promtool` verification suite](observability/prometheus-rules-test.yaml)
+* Read-only diagnostic SQL in [request_receipt_by_op_ref.sql](sql/request_receipt_by_op_ref.sql), [river_backlog.sql](sql/river_backlog.sql), [mail_backlog.sql](sql/mail_backlog.sql), [outbox_backlog.sql](sql/outbox_backlog.sql), [inbox_diagnostics.sql](sql/inbox_diagnostics.sql), [payments_saga.sql](sql/payments_saga.sql), and [inventory_saga.sql](sql/inventory_saga.sql)
+
 For PostgreSQL inspect the [role and migration procedure](../../internal/platform/postgres/README.md). Startup, pool pressure, query outcomes and migration errors use bounded diagnostic categories. Stop rollout on target refusal or incomplete history. Keep administrative investigation outside public logs. Restore the last compatible application only after checking current data and grants.
 
-The proposed monitoring profile uses Collector, Prometheus, VictoriaLogs, Tempo and Grafana. Collect Go application metrics and traces via OTLP/HTTP. Use local OTLP logs or tail sanitized production stdout once. In the [production reference](../technology.md#observability), Prometheus evaluates rules and Alertmanager delivers notifications. Exercise the [operator walkthrough](../technology.md#operator-walkthrough) and check for duplicate ingestion.
+The monitoring profile uses Collector, Prometheus, VictoriaLogs, Tempo and Grafana. Collect Go application metrics and traces via OTLP/HTTP (`service.name` maps to `job` and opaque per-process `service.instance.id` maps to `instance` under Prometheus `UnderscoreEscapingWithSuffixes`). Use local OTLP logs or tail sanitized production stdout once. In the [production reference](../technology.md#observability), Prometheus evaluates rules and Alertmanager delivers notifications. Exercise the [operator walkthrough](../technology.md#operator-walkthrough) and check for duplicate ingestion.
 
-| Dashboard | Questions it must answer |
-| --- | --- |
-| Services overview | Which build is serving, which replicas are ready and what is failing? |
-| HTTP | How do request rate, latency, failures, overload and cancellations change by route? |
-| RPC | Which peer and operation consume the budget or return errors? Are [retries delaying recovery](../patterns/research/retry-with-backoff.md#detecting-delayed-recovery)? |
-| PostgreSQL | Are pool waits, saturation, query time or transaction age growing? |
-| Valkey or Redis | Are misses, errors, fallback load and latency changing independently? |
-| JetStream | Which consumer is behind, redelivering or approaching retention limits? |
-| Outbox | How old is the oldest unsent event? Which jobs have exhausted attempts? |
-| Inbox | Are duplicates, rejected payloads or transaction failures rising? |
-| Jobs | Which queues are delayed, retrying, discarded or running too long? |
-| Go runtime | Are memory, goroutines or garbage collection costs growing? |
+| Area | Questions it must answer | Primary available source |
+| --- | --- | --- |
+| Services overview | Which replicas are ready, what is failing, and are unknown commits or exhausted jobs occurring? | Application OTLP metrics (`/readyz`, `db_commit_outcomes_total`, `jobs_attempts_total`), deployment image metadata |
+| HTTP | How do request rate, latency, access refusals, overload, dependency failures and cancellations change by route? | Application OTLP metrics (`http_server_*`, `access_decisions_total`, `idempotency_outcomes_total`, `http_degraded_responses_total`), LogsQL, Tempo |
+| RPC | Which peer and operation consume the budget, hit overload or return access or dependency errors? Are [retries delaying recovery](../patterns/research/retry-with-backoff.md#detecting-delayed-recovery)? | Application OTLP metrics (`rpc_server_*`, `rpc_client_*`), LogsQL, Tempo |
+| PostgreSQL | Are pool waits, saturation, query time, SQL errors or unknown commits growing? | Application OTLP metrics (`db_pool_*`, `db_operations_total`, `db_operation_duration_seconds`, `db_commit_outcomes_total`), LogsQL, infrastructure `postgres_exporter` |
+| Valkey or Redis | Are misses, errors, fallback load and latency changing independently? | Display cache LogsQL (`cache_*` outcomes), origin DB/RPC panels, infrastructure Valkey/Redis exporter |
+| JetStream | Which consumer is behind, redelivering or approaching retention limits? | Infrastructure NATS/JetStream exporter and `nats` CLI (never rely on `AckFloor` or `num_pending=0` alone) |
+| Outbox | How old is the oldest unsent event? Which jobs have exhausted attempts or lost confirmation? | Application OTLP metrics (`jobs_attempts_total{job_queue="publish"}`), LogsQL, [outbox_backlog.sql](sql/outbox_backlog.sql), `outbox/repair` |
+| Inbox | Are duplicates, rejected payloads, quarantine cases, reconciliation gaps or transaction failures rising? | Inbox LogsQL (`inbox_*`), `inbox.receive` spans, [inbox_diagnostics.sql](sql/inbox_diagnostics.sql), `inbox-reconcile`, `inbox-redrive` |
+| Jobs and mail | Which queues are delayed, retrying, discarded, stranded in `dispatching` or expired on mandatory notices? | Application OTLP metrics (`jobs_attempts_total`, `jobs_attempt_duration_seconds`), LogsQL (`river attempt`), [river_backlog.sql](sql/river_backlog.sql), [mail_backlog.sql](sql/mail_backlog.sql), `mail-recover` |
+| Go runtime | Are memory, goroutines or garbage collection costs growing? | Infrastructure container/host metrics (not emitted by `internal/platform/telemetry` today) |
 
-Queue depth alone cannot tell an operator whether an old message is stuck. Define service-specific age objectives, remaining capacity and escalation ownership. Never put event IDs, order IDs, user IDs or raw errors into metric labels.
+Queue depth and metric absence alone cannot tell an operator whether an old message is stuck, a worker crashed before recording uncertainty, or a mandatory notice expired. Define service-specific age objectives, remaining capacity and escalation ownership. Never put event IDs, order IDs, payment IDs, delivery IDs, user IDs or raw errors into metric labels, and never treat an aggregate alert as authorization to retry an external side effect or release reserved stock.
 
 ## Lifecycle
 

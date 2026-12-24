@@ -1,0 +1,382 @@
+rule_files:
+  - prometheus-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  - name: normal_traffic_and_caller_access_refusals_do_not_alert
+    interval: 1m
+    input_series:
+      - series: 'http_server_requests_total{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="201"}'
+        values: '0+10x10'
+      - series: 'http_server_requests_total{job="invitations", instance="a1", http_request_method="GET", http_route="/readyz", http_response_status_code="200"}'
+        values: '0+4x10'
+      - series: 'http_server_requests_total{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="401", error_type="unauthorized"}'
+        values: '0+2x10'
+      - series: 'http_server_requests_total{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="403", error_type="forbidden"}'
+        values: '0+2x10'
+      - series: 'access_decisions_total{job="invitations", instance="a1", caller_kind="user", access_reason="action_denied"}'
+        values: '0+2x10'
+      - series: 'access_decisions_total{job="invitations", instance="a1", caller_kind="user", access_reason="allowed"}'
+        values: '0+10x10'
+      - series: 'rpc_server_calls_total{job="invitations-rpc", instance="r1", rpc_service="invitations.v1.InvitationsService", rpc_method="Create", rpc_grpc_status_code="OK", access_reason="allowed"}'
+        values: '0+5x10'
+      - series: 'rpc_server_calls_total{job="invitations-rpc", instance="r1", rpc_service="invitations.v1.InvitationsService", rpc_method="Create", rpc_grpc_status_code="PermissionDenied", access_reason="action_denied"}'
+        values: '0+1x10'
+      - series: 'rpc_client_calls_total{job="portal", instance="p1", rpc_peer="invitations", rpc_service="invitations.v1.InvitationsService", rpc_method="Create", rpc_grpc_status_code="PermissionDenied", rpc_outcome="denied"}'
+        values: '0+1x10'
+      - series: 'db_operations_total{job="invitations", instance="a1", db_phase="write", db_outcome="ok", db_cause="none"}'
+        values: '0+10x10'
+      - series: 'db_commit_outcomes_total{job="invitations", instance="a1", db_outcome="ok"}'
+        values: '0+10x10'
+      - series: 'db_pool_acquire_canceled_total{job="invitations", instance="a1", db_pool_role="app"}'
+        values: '0x10'
+      - series: 'jobs_attempts_total{job="invitations-jobs", instance="w1", job_queue="mail", job_kind="mail_send_v1", job_outcome="success", job_exhausted="false"}'
+        values: '0+5x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BackendCommitOutcomeUnknown
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BackendHTTPOutcomeUnknown
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BackendRiverJobExhausted
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BackendRiverJobPanic
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BackendAccessSourceUnavailable
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BackendHTTPAdmissionRejected
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BackendHTTPDependencyFailure
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BackendReadinessFailing
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BackendRPCOverload
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BackendRPCClientDependencyFailure
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BackendDBPoolAcquireRejected
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BackendDBOperationErrors
+        exp_alerts: []
+
+  - name: commit_unknown_and_http_unknown_fire_and_resolve
+    interval: 1m
+    input_series:
+      - series: 'db_commit_outcomes_total{job="invitations", instance="a1", db_outcome="outcome_unknown"}'
+        values: '0 0 1 1 1 1 1 1 1 1 1 1'
+      - series: 'http_server_requests_total{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="500", error_type="outcome_unknown"}'
+        values: '0 0 1 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: BackendCommitOutcomeUnknown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: BackendCommitOutcomeUnknown
+        exp_alerts:
+          - exp_labels:
+              job: invitations
+              signal_class: reconciliation
+              tuning_required: "no"
+            exp_annotations:
+              summary: "Lost PostgreSQL COMMIT reply in invitations"
+              description: "At least one database COMMIT returned outcome_unknown in invitations. Verify persisted state by op_ref in sanitized logs or app.request_receipt before any manual intervention. This alert never authorizes repeating a side effect."
+              runbook_section: "docs/operations/diagnostics.md#postgresql-pool-wait-vs-operation-error"
+      - eval_time: 2m
+        alertname: BackendHTTPOutcomeUnknown
+        exp_alerts:
+          - exp_labels:
+              job: invitations
+              http_route: /v1/invitations
+              signal_class: reconciliation
+              tuning_required: "no"
+            exp_annotations:
+              summary: "HTTP outcome_unknown on invitations /v1/invitations"
+              description: "invitations returned 500 outcome_unknown on /v1/invitations. Trace op_ref through logs and app.request_receipt to verify whether a permitted client retry recovered the original response."
+              runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+      - eval_time: 9m
+        alertname: BackendCommitOutcomeUnknown
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: BackendHTTPOutcomeUnknown
+        exp_alerts: []
+
+  - name: river_job_exhausted_and_panic_fire_and_resolve
+    interval: 1m
+    input_series:
+      - series: 'jobs_attempts_total{job="invitations-jobs", instance="w1", job_queue="mail", job_kind="mail_send_v1", job_outcome="failed", job_exhausted="true"}'
+        values: '0 0 1 1 1 1 1 1 1 1 1 1'
+      - series: 'jobs_attempts_total{job="payments-relay", instance="r1", job_queue="publish", job_kind="publish_event_v1", job_outcome="panic", job_exhausted="false"}'
+        values: '0 0 1 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: BackendRiverJobExhausted
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: BackendRiverJobExhausted
+        exp_alerts:
+          - exp_labels:
+              job: invitations-jobs
+              job_queue: mail
+              job_kind: mail_send_v1
+              signal_class: reconciliation
+              tuning_required: "no"
+            exp_annotations:
+              summary: "River job exhausted attempts in invitations-jobs (mail/mail_send_v1)"
+              description: "One or more River jobs in queue mail (mail_send_v1) exhausted max_attempts. Inspect sanitized river attempt logs and run the owner's read-only backlog SQL and recovery command (mail-recover, payment-recover, or outbox repair). This alert never authorizes retrying a side effect or releasing stock."
+              runbook_section: "docs/operations/diagnostics.md#river-and-mail-stalled-work-exhausted-attempts-and-uncertain-delivery"
+      - eval_time: 2m
+        alertname: BackendRiverJobPanic
+        exp_alerts:
+          - exp_labels:
+              job: payments-relay
+              job_queue: publish
+              job_kind: publish_event_v1
+              signal_class: defect
+              tuning_required: "no"
+            exp_annotations:
+              summary: "River worker panic in payments-relay (publish/publish_event_v1)"
+              description: "A River attempt panicked in payments-relay (publish/publish_event_v1). Check sanitized river attempt logs and database state before resuming or retrying affected work."
+              runbook_section: "docs/operations/diagnostics.md#river-and-mail-stalled-work-exhausted-attempts-and-uncertain-delivery"
+      - eval_time: 9m
+        alertname: BackendRiverJobExhausted
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: BackendRiverJobPanic
+        exp_alerts: []
+
+  - name: http_overload_vs_dependency_vs_access_source_and_readiness
+    interval: 1m
+    input_series:
+      - series: 'http_server_requests_total{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="503", error_type="unavailable"}'
+        values: '0 0 2 4 4 4 4 4 4 4 4 4 4'
+      - series: 'http_server_requests_total{job="invitations", instance="a2", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="503", error_type="dependency_unavailable"}'
+        values: '0 0 3 6 6 6 6 6 6 6 6 6 6'
+      - series: 'http_server_requests_total{job="invitations", instance="a2", http_request_method="GET", http_route="/readyz", http_response_status_code="503", error_type="unavailable"}'
+        values: '0 0 2 4 4 4 4 4 4 4 4 4 4'
+      - series: 'access_decisions_total{job="invitations", instance="a2", caller_kind="unknown", access_reason="source_unavailable"}'
+        values: '0 0 3 6 6 6 6 6 6 6 6 6 6'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: BackendHTTPAdmissionRejected
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: BackendHTTPAdmissionRejected
+        exp_alerts:
+          - exp_labels:
+              job: invitations
+              http_route: /v1/invitations
+              signal_class: capacity
+              tuning_required: product
+            exp_annotations:
+              summary: "HTTP admission saturation or drain in invitations /v1/invitations"
+              description: "invitations rejected requests on /v1/invitations with 503 unavailable (local concurrency limit reached or instance draining), distinct from 503 dependency_unavailable and 401/403 access refusals. Check /readyz, stderr shutdown phases, and pool saturation. Tune threshold and for-duration to your product traffic."
+              runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+      - eval_time: 3m
+        alertname: BackendHTTPDependencyFailure
+        exp_alerts:
+          - exp_labels:
+              job: invitations
+              http_route: /v1/invitations
+              error_type: dependency_unavailable
+              signal_class: availability
+              tuning_required: product
+            exp_annotations:
+              summary: "HTTP dependency failure in invitations /v1/invitations (dependency_unavailable)"
+              description: "invitations returned dependency_unavailable on /v1/invitations. Correlate with PostgreSQL pool/operation panels, RPC client panels, and traces. Tune threshold and for-duration to your product traffic."
+              runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+      - eval_time: 3m
+        alertname: BackendAccessSourceUnavailable
+        exp_alerts:
+          - exp_labels:
+              job: invitations
+              access_reason: source_unavailable
+              signal_class: availability
+              tuning_required: product
+            exp_annotations:
+              summary: "Authorization or JWKS source failed in invitations (source_unavailable)"
+              description: "invitations failed access verification because the trust or permission source returned source_unavailable. This is a dependency outage, not a caller 401/403 permission denial. Tune threshold and for-duration to your product traffic."
+              runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+      - eval_time: 3m
+        alertname: BackendReadinessFailing
+        exp_alerts:
+          - exp_labels:
+              job: invitations
+              instance: a2
+              signal_class: availability
+              tuning_required: product
+            exp_annotations:
+              summary: "Replica readiness failing in invitations (a2)"
+              description: "GET /readyz returned 503 on invitations instance a2. Check whether the replica is draining, lost JWKS trust, or failed its PostgreSQL primary/privilege probe. Tune for-duration to exclude expected rollout drain."
+              runbook_section: "docs/operations/README.md#probes-failures-and-recovery"
+      - eval_time: 11m
+        alertname: BackendHTTPAdmissionRejected
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: BackendHTTPDependencyFailure
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: BackendAccessSourceUnavailable
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: BackendReadinessFailing
+        exp_alerts: []
+
+  - name: rpc_overload_and_client_dependency_failure_fire_and_resolve
+    interval: 1m
+    input_series:
+      - series: 'rpc_server_calls_total{job="invitations-rpc", instance="r1", rpc_service="invitations.v1.InvitationsService", rpc_method="Create", rpc_grpc_status_code="ResourceExhausted"}'
+        values: '0 0 2 4 4 4 4 4 4 4 4 4 4'
+      - series: 'rpc_server_calls_total{job="invitations-rpc", instance="r1", rpc_service="invitations.v1.InvitationsService", rpc_method="Create", rpc_grpc_status_code="Unavailable", access_reason="source_timeout"}'
+        values: '0 0 1 2 2 2 2 2 2 2 2 2 2'
+      - series: 'rpc_client_calls_total{job="portal", instance="p1", rpc_peer="invitations", rpc_service="invitations.v1.InvitationsService", rpc_method="Create", rpc_grpc_status_code="DeadlineExceeded", rpc_outcome="timeout"}'
+        values: '0 0 2 3 3 3 3 3 3 3 3 3 3'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: BackendRPCOverload
+        exp_alerts:
+          - exp_labels:
+              job: invitations-rpc
+              rpc_service: invitations.v1.InvitationsService
+              rpc_method: Create
+              signal_class: capacity
+              tuning_required: product
+            exp_annotations:
+              summary: "RPC admission overload in invitations-rpc invitations.v1.InvitationsService/Create"
+              description: "invitations-rpc rejected unary RPC calls with ResourceExhausted (concurrency limit reached before handler entry, write-outcome=uncommitted), distinct from PermissionDenied and Unavailable. Tune threshold and for-duration to your product traffic."
+              runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+      - eval_time: 3m
+        alertname: BackendAccessSourceUnavailable
+        exp_alerts:
+          - exp_labels:
+              job: invitations-rpc
+              access_reason: source_timeout
+              signal_class: availability
+              tuning_required: product
+            exp_annotations:
+              summary: "Authorization or JWKS source failed in invitations-rpc (source_timeout)"
+              description: "invitations-rpc failed access verification because the trust or permission source returned source_timeout. This is a dependency outage, not a caller 401/403 permission denial. Tune threshold and for-duration to your product traffic."
+              runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+      - eval_time: 3m
+        alertname: BackendRPCClientDependencyFailure
+        exp_alerts:
+          - exp_labels:
+              job: portal
+              rpc_peer: invitations
+              rpc_outcome: timeout
+              signal_class: availability
+              tuning_required: product
+            exp_annotations:
+              summary: "Outbound RPC failure from portal to invitations (timeout)"
+              description: "Outbound RPC calls from portal to peer invitations reported timeout. Distinguish budget_exhausted (caller had no reserve left before dialing) from timeout/unavailable/overloaded at the peer. Tune threshold and for-duration to your product traffic."
+              runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
+      - eval_time: 11m
+        alertname: BackendRPCOverload
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: BackendAccessSourceUnavailable
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: BackendRPCClientDependencyFailure
+        exp_alerts: []
+
+  - name: postgres_pool_acquire_saturation_vs_operation_error
+    interval: 1m
+    input_series:
+      - series: 'db_pool_acquire_canceled_total{job="invitations", instance="a1", db_pool_role="app"}'
+        values: '0 0 2 4 4 4 4 4 4 4 4 4 4'
+      - series: 'db_operations_total{job="invitations", instance="a1", db_phase="acquire", db_outcome="unavailable", db_cause="deadline"}'
+        values: '0 0 2 4 4 4 4 4 4 4 4 4 4'
+      - series: 'db_operations_total{job="payments-api", instance="p1", db_phase="write", db_outcome="timeout", db_cause="57014"}'
+        values: '0 0 1 2 2 2 2 2 2 2 2 2 2'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: BackendDBPoolAcquireRejected
+        exp_alerts:
+          - exp_labels:
+              job: invitations
+              signal_class: capacity
+              tuning_required: product
+            exp_annotations:
+              summary: "PostgreSQL pool acquire saturation in invitations"
+              description: "Callers in invitations timed out or canceled while waiting for a PostgreSQL pool slot (distinct from SQL operation errors). Inspect db_pool_connections by instance and db_pool_role (acquired vs constructing vs max) and empty-pool wait rate. Tune threshold and for-duration to your product traffic."
+              runbook_section: "docs/operations/diagnostics.md#postgresql-pool-wait-vs-operation-error"
+      - eval_time: 3m
+        alertname: BackendDBOperationErrors
+        exp_alerts:
+          - exp_labels:
+              job: payments-api
+              db_phase: write
+              db_outcome: timeout
+              db_cause: "57014"
+              signal_class: availability
+              tuning_required: product
+            exp_annotations:
+              summary: "PostgreSQL operation error in payments-api (write/timeout/57014)"
+              description: "PostgreSQL operations in payments-api failed at phase write with outcome timeout and cause 57014 (distinct from pool acquire wait saturation). Check SQLSTATE cause, primary writability, and grants. Tune threshold and for-duration to your product traffic."
+              runbook_section: "docs/operations/diagnostics.md#postgresql-pool-wait-vs-operation-error"
+      - eval_time: 11m
+        alertname: BackendDBPoolAcquireRejected
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: BackendDBOperationErrors
+        exp_alerts: []
+
+  - name: first_time_otel_counter_fires_resolves_and_ignores_collector_gap
+    interval: 1m
+    input_series:
+      - series: 'db_commit_outcomes_total{job="invitations", instance="a1", db_outcome="outcome_unknown"}'
+        values: '_ _ 1 1 1 1 1 1 1 1 _ _ _ _ _ _ 1 1 1'
+      - series: 'jobs_attempts_total{job="invitations-jobs", instance="w1", job_queue="mail", job_kind="mail_send_v1", job_outcome="failed", job_exhausted="true"}'
+        values: '_ _ 1 1 1 1 1 1 1 1 _ _ _ _ _ _ 1 1 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: BackendCommitOutcomeUnknown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: BackendCommitOutcomeUnknown
+        exp_alerts:
+          - exp_labels:
+              job: invitations
+              signal_class: reconciliation
+              tuning_required: "no"
+            exp_annotations:
+              summary: "Lost PostgreSQL COMMIT reply in invitations"
+              description: "At least one database COMMIT returned outcome_unknown in invitations. Verify persisted state by op_ref in sanitized logs or app.request_receipt before any manual intervention. This alert never authorizes repeating a side effect."
+              runbook_section: "docs/operations/diagnostics.md#postgresql-pool-wait-vs-operation-error"
+      - eval_time: 2m
+        alertname: BackendRiverJobExhausted
+        exp_alerts:
+          - exp_labels:
+              job: invitations-jobs
+              job_queue: mail
+              job_kind: mail_send_v1
+              signal_class: reconciliation
+              tuning_required: "no"
+            exp_annotations:
+              summary: "River job exhausted attempts in invitations-jobs (mail/mail_send_v1)"
+              description: "One or more River jobs in queue mail (mail_send_v1) exhausted max_attempts. Inspect sanitized river attempt logs and run the owner's read-only backlog SQL and recovery command (mail-recover, payment-recover, or outbox repair). This alert never authorizes retrying a side effect or releasing stock."
+              runbook_section: "docs/operations/diagnostics.md#river-and-mail-stalled-work-exhausted-attempts-and-uncertain-delivery"
+      - eval_time: 8m
+        alertname: BackendCommitOutcomeUnknown
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: BackendRiverJobExhausted
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: BackendCommitOutcomeUnknown
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: BackendRiverJobExhausted
+        exp_alerts: []

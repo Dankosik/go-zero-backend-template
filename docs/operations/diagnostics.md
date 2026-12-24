@@ -1,0 +1,221 @@
+# Application diagnostics and safe recovery
+
+[Operations overview](README.md) · [Observability decision](../decisions/006-observability.md) · [Release handoff](release.md) · [Independent restore](restore.md)
+
+A worker claimed a job, a mail or payment provider may have accepted the request, and the user sees no result. Use this guide to locate the failure with real emitted signals, establish persisted truth in PostgreSQL and the provider, and choose a safe recovery command without duplicating side effects.
+
+**Three non-negotiable rules.**
+
+1. **Absence of a metric never proves absence of work.** Stopped workers, missing River leaders, stranded `dispatching` rows after a crash, expired mandatory cancellation notices whose River job completed, and missed final JetStream deliveries produce zero failure metric increments. Always check PostgreSQL read-only state before declaring a queue healthy.
+2. **An aggregate alert never authorizes a mutation.** Prometheus alerts and Grafana panels tell an operator where to look. They never authorize retrying an email send, issuing another payment charge, or releasing reserved inventory.
+3. **Keep identifiers and secrets out of telemetry.** Never put user IDs, payment IDs, delivery IDs, order IDs, raw idempotency keys, recipient addresses, email bodies, payment tokens, or unfiltered provider errors in metric labels, logs, alert annotations, or diagnostic SQL output.
+
+## Portable artifacts and ownership boundary
+
+Copy only the artifacts that match the capabilities adopted by the product. The environment owner wires ingestion, retention, alerting routes, and access control without making monitoring availability a prerequisite for backend startup.
+
+| Artifact | Purpose | What the product owns | What the environment owner supplies |
+| --- | --- | --- | --- |
+| [grafana-application-diagnostics.json](observability/grafana-application-diagnostics.json) | Importable Grafana 13.x dashboard using `${datasource}` and `$job` | Copy as-is; keep metric/label names aligned with adopted `internal/platform` packages | Grafana deployment, Prometheus datasource, folder/RBAC, VictoriaLogs and Tempo drilldown links |
+| [prometheus-rules.yaml](observability/prometheus-rules.yaml) | Verified Prometheus alerting rules for emitted OTLP metrics | Copy and tune thresholds, ratios, and `for:` durations for rules marked `tuning_required: product` | Prometheus 3.x OTLP ingestion or Collector remote write, rule loading, Alertmanager routing, paging, and silences |
+| [prometheus-rules-test.yaml](observability/prometheus-rules-test.yaml) | `promtool test rules` suite proving firing, zero false alerts on normal traffic, and resolution | Update whenever product-tuned thresholds change | CI or deployment rule checks before loading rules |
+| [sql/request_receipt_by_op_ref.sql](sql/request_receipt_by_op_ref.sql) | Read-only receipt check by 16-hex `op_ref` | Keep aligned with `app.request_receipt` | Least-privilege read-only DB session |
+| [sql/river_backlog.sql](sql/river_backlog.sql) | Leader presence and non-completed River jobs without `args` | Use with any River worker service | Scheduled or on-call read-only DB check |
+| [sql/mail_backlog.sql](sql/mail_backlog.sql) | Open mail deliveries, stranded `dispatching` (even with `uncertain_since IS NULL`), and optional mandatory expired notices | Set `app.mandatory_mail_source_kinds` for required notices (for example `appointment_cancellation`) | Read-only DB role and operator `mail-recover` custody |
+| [sql/outbox_backlog.sql](sql/outbox_backlog.sql) | Uncompleted or unconfirmed `publish_event_v1` jobs | Pair with producer repair (`outbox/repair`) | Read-only DB role and JetStream recovery credentials |
+| [sql/inbox_diagnostics.sql](sql/inbox_diagnostics.sql) | Reconciliation coverage, open gaps, quarantine cases, and active redrives without raw payloads | Pair with `inbox-reconcile` and `inbox-redrive` | Scheduled `inbox-reconcile` execution and read-only DB role |
+| [sql/payments_saga.sql](sql/payments_saga.sql) and [sql/inventory_saga.sql](sql/inventory_saga.sql) | Separate read-only views correlating open payments and held stock reservations | Correlate by `(tenant_id, reservation_id, order_id, payment_id, outcome_event_id)` | Separate least-privilege read-only roles per database |
+
+## Signal authority and OTLP translation
+
+Different questions require different evidence layers. Use the weakest layer that can narrow the failure, and the authoritative layer to prove state before acting.
+
+| Operator question | Prometheus metrics | LogsQL (sanitized stdout) and Tempo traces | PostgreSQL read-only state and external provider |
+| --- | --- | --- | --- |
+| Is a service overloaded, refusing access, or failing a dependency? | Primary (`http_server_requests_total`, `access_decisions_total`, `rpc_*_calls_total`, `http_degraded_responses_total`) | Confirms exact `code`, `access_reason`, `bearer/browser authentication` `outcome`, `rpc client` `peer`, and child trace | Only needed when `outcome_unknown` occurred |
+| Is PostgreSQL waiting on a pool slot or failing SQL execution? | Primary (`db_pool_connections`, `db_pool_empty_wait_seconds_total`, `db_pool_acquire_canceled_total`, `db_operations_total`, `db_commit_outcomes_total`) | Confirms `phase`, `outcome`, `cause`, pool stats, and `op_ref` on the affected request | `app.request_receipt` proves commit after `outcome_unknown`; server blockers require DBA role |
+| Did a River worker exhaust attempts or panic? | Primary for completed attempts (`jobs_attempts_total`, `jobs_attempt_duration_seconds`) | `river attempt` adds bounded `reason`, `job_id`, `attempt`/`max_attempts`, `overdue_ms`, and `op_ref`; span `river.attempt` links retries | Required to inspect stuck `running` jobs, missing leader, or unattempted backlog |
+| Is a mail delivery or payment uncertain, stranded in `dispatching`, or holding stock? | Cannot prove (crash or expired cancellation leaves zero error increments) | Narrows attempt history by `op_ref` and `reason` (`mail_unconfirmed`, `payment_unconfirmed`, etc.) | **Authoritative**: `mail_backlog.sql`, `payments_saga.sql`, `inventory_saga.sql`, `mail-recover inspect`, `payment-recover inspect`, and read-only provider verification |
+| Where did an Outbox → JetStream → Inbox event break? | Outbox attempts via `jobs_attempts_total{job_queue="publish"}`; broker via infrastructure JetStream exporter | `river attempt`, `outbox.publish`, `inbox.receive`, and `inbox_*` logs (`inbox_quarantined`, `inbox_uncertain`, `inbox_ack_uncertain`) | **Authoritative**: `outbox_backlog.sql` (producer DB), retained JetStream stream, `inbox_diagnostics.sql` (consumer DB), `outbox/repair`, `inbox-reconcile`, and `inbox-redrive` |
+
+### Exact OTLP to Prometheus metric map
+
+[telemetry.Start](../../internal/platform/telemetry/telemetry.go) attaches two resource attributes: `service.name` and an opaque per-process 32-hex `service.instance.id`. Under Prometheus 3.x default OTLP translation (`otlp.translation_strategy: UnderscoreEscapingWithSuffixes`) and the OpenTelemetry Collector `prometheusremotewrite` exporter:
+
+- `service.name` translates to label `job`, and `service.instance.id` translates to label `instance` (preventing multi-replica cumulative counter collisions and separating per-replica gauges).
+- All Go instruments embed `_total` or `_seconds` in their name and omit OTel `unit`, so Prometheus preserves the exact names below without duplicating suffixes.
+- Dotted OTel attribute keys translate to underscore Prometheus labels (`http.route` → `http_route`, `db.phase` → `db_phase`, `job.exhausted` → `job_exhausted`). If an environment enables `NoUTF8EscapingWithSuffixes`, quote dotted labels in PromQL accordingly.
+- OpenTelemetry Go counters emit a new attribute combination only on its first increment (starting at `1` instead of `0`). On stock Prometheus 3.x without zero-sample synthesis, `increase(m[5m])` evaluates to `0` for a single `[1, 1]` occurrence; [prometheus-rules.yaml](observability/prometheus-rules.yaml) therefore pairs `increase(m[5m]) > 0` with `(m unless max_over_time(m[1h] offset 5m)) > 0` so single rare events fire immediately, resolve after 5 minutes, and avoid false alerts across brief collector outages.
+
+| OTel instrument and Prometheus name | Type and unit | Prometheus labels (plus `job`, `instance`) | Emitting package |
+| --- | --- | --- | --- |
+| `http_server_requests_total` | Counter (requests) | `http_request_method`, `http_route`, `http_response_status_code`, optional `error_type` | [web](../../internal/platform/web/metrics.go) |
+| `http_server_duration_seconds` (`_bucket`, `_sum`, `_count`) | Histogram (seconds) | `http_request_method`, `http_route`, `http_response_status_code` | [web](../../internal/platform/web/metrics.go) |
+| `access_decisions_total` | Counter (decisions) | `caller_kind`, `access_reason` | [web](../../internal/platform/web/metrics.go) |
+| `idempotency_outcomes_total` | Counter (outcomes) | `op_outcome`, plus `http_route` (HTTP) or `rpc_service`, `rpc_method` (RPC) | [web](../../internal/platform/web/metrics.go), [peer](../../internal/platform/peer/trace.go) |
+| `http_degraded_responses_total` | Counter (responses) | `http_route`, `degraded` | [web](../../internal/platform/web/metrics.go) |
+| `rpc_server_calls_total` | Counter (calls) | `rpc_service`, `rpc_method`, `rpc_grpc_status_code`, optional `access_reason` | [peer](../../internal/platform/peer/trace.go) |
+| `rpc_server_duration_seconds` (`_bucket`, `_sum`, `_count`) | Histogram (seconds) | `rpc_service`, `rpc_method`, `rpc_grpc_status_code` | [peer](../../internal/platform/peer/trace.go) |
+| `rpc_client_calls_total` | Counter (calls) | `rpc_peer`, `rpc_service`, `rpc_method`, `rpc_grpc_status_code`, `rpc_outcome` | [rpcclient](../../internal/platform/peer/rpcclient/trace.go) |
+| `rpc_client_duration_seconds` (`_bucket`, `_sum`, `_count`) | Histogram (seconds) | `rpc_peer`, `rpc_service`, `rpc_method`, `rpc_outcome` | [rpcclient](../../internal/platform/peer/rpcclient/trace.go) |
+| `db_operations_total` | Counter (operations) | `db_phase`, `db_outcome`, `db_cause` | [postgres](../../internal/platform/postgres/diagnostics.go) |
+| `db_operation_duration_seconds` (`_bucket`, `_sum`, `_count`) | Histogram (seconds) | `db_phase`, `db_outcome`, `db_cause` | [postgres](../../internal/platform/postgres/diagnostics.go) |
+| `db_commit_outcomes_total` | Counter (commits) | `db_outcome` | [postgres](../../internal/platform/postgres/diagnostics.go) |
+| `db_pool_connections` | Gauge (connections) | `db_pool_role` (`app` or `worker`), `state` (`acquired`, `idle`, `constructing`, `max`) | [postgres](../../internal/platform/postgres/diagnostics.go) |
+| `db_pool_acquire_canceled_total` | Counter (cancels) | `db_pool_role` | [postgres](../../internal/platform/postgres/diagnostics.go) |
+| `db_pool_empty_wait_seconds_total` | Counter (seconds) | `db_pool_role` | [postgres](../../internal/platform/postgres/diagnostics.go) |
+| `jobs_attempts_total` | Counter (attempts) | `job_queue`, `job_kind`, `job_outcome`, `job_exhausted` | [jobs](../../internal/platform/jobs/client.go) |
+| `jobs_attempt_duration_seconds` (`_bucket`, `_sum`, `_count`) | Histogram (seconds) | `job_queue`, `job_kind`, `job_outcome` | [jobs](../../internal/platform/jobs/client.go) |
+
+### Known telemetry gaps
+
+The earlier design notes in [messaging operations](../architecture/messaging/operations.md#minimum-signals-and-data-protection) and [operations overview](README.md#signals-and-dashboards) proposed additional signals that are **not** emitted as OTel metrics by the current codebase. Do not build alert rules on missing metric names; use the actual available signals instead:
+
+| Surface | Not emitted in OTLP metrics today | What to use instead right now |
+| --- | --- | --- |
+| Inbox consumer | No `messaging_inbox_*` OTel counters | LogsQL on `inbox_*` events (`inbox_quarantined`, `inbox_uncertain`, `inbox_ack_uncertain`, `inbox_retry`, `inbox_duplicate`), `inbox.receive` spans, worker `db_pool_*` metrics, and [sql/inbox_diagnostics.sql](sql/inbox_diagnostics.sql) |
+| Queue age, leader, and reconciliation gauges | No `messaging_publish_oldest_unresolved_seconds`, `messaging_job_overdue_seconds`, `messaging_quarantine_open`, or `messaging_reconciliation_*` gauges | Scheduled read-only runs of [sql/river_backlog.sql](sql/river_backlog.sql), [sql/mail_backlog.sql](sql/mail_backlog.sql), [sql/outbox_backlog.sql](sql/outbox_backlog.sql), and [sql/inbox_diagnostics.sql](sql/inbox_diagnostics.sql) plus `river attempt` `overdue_ms` logs |
+| Bearer `401` rejections | [bearer.go](../../internal/platform/identity/bearer/bearer.go) emits `http_server_requests_total{http_response_status_code="401", error_type="unauthorized"}` and `bearer authentication` logs without calling `web.ObserveAccess` | Filter `http_server_requests_total{http_response_status_code="401"}` and LogsQL `content:"bearer authentication"` (`missing`, `ambiguous`, `invalid`, `expired`) |
+| Valkey or Redis display cache | No OTel cache counters in [redis/display](../../internal/platform/redis/display/cache.go) | LogsQL on `<operation>` `outcome` (`cache_hit`, `cache_miss`, `cache_bypass`, `cache_stale`, `cache_failed`, `cache_set_failed`), infrastructure Valkey exporter, and origin DB/RPC panels |
+| Go runtime and build metadata | No `go_goroutines`/`go_memstats_*` or `service.version` in `telemetry.Start` | Infrastructure container/host metrics and deployment image digest metadata attached at the Collector |
+| PostgreSQL server and JetStream broker internals | Intentionally out of application OTLP | Infrastructure `postgres_exporter` and NATS/JetStream exporter |
+
+## HTTP and RPC: access refusal vs overload vs dependency failure
+
+Use the HTTP and RPC rows of [grafana-application-diagnostics.json](observability/grafana-application-diagnostics.json) first, then drill down into VictoriaLogs and Tempo by `trace` and `op_ref`.
+
+| Failure class | HTTP Prometheus selector | RPC server selector | RPC client selector | Logs and next safe action |
+| --- | --- | --- | --- | --- |
+| **Access refusal** (caller or policy denial) | `http_server_requests_total{http_response_status_code=~"401\|403"}` and `access_decisions_total{access_reason=~"missing_caller\|caller_kind_denied\|peer_denied\|delegation_denied\|action_denied\|resource_denied\|replay_denied"}` | `rpc_server_calls_total{rpc_grpc_status_code=~"PermissionDenied\|Unauthenticated"}` or `access_reason=~".*_denied\|missing_caller"` | `rpc_client_calls_total{rpc_outcome="denied"}` | Search LogsQL `content:"bearer authentication"`, `content:"browser authentication"`, or `access_reason:*`. Do not restart servers or loosen auth; check caller token, scope, tenant membership, or revoked access. |
+| **Overload or drain** (local admission full) | `http_server_requests_total{http_route!="/readyz", http_response_status_code="503", error_type="unavailable"}` | `rpc_server_calls_total{rpc_grpc_status_code="ResourceExhausted"}` (carries trailer `write-outcome: uncommitted`; draining returns `Unavailable` with `write-outcome: uncommitted`) | `rpc_client_calls_total{rpc_outcome="overloaded"}` | Check `/readyz` panel and stderr lifecycle phases (`phase=stopping` means graceful drain). If not draining, correlate with `db_pool_connections` and `http_server_duration_seconds` to find what holds concurrency slots. |
+| **Dependency or permission source failure** | `http_server_requests_total{http_route!="/readyz", error_type=~"dependency_unavailable\|timeout\|invalid_reply"}`, `access_decisions_total{access_reason=~"source_unavailable\|source_timeout"}`, and `http_degraded_responses_total` | `rpc_server_calls_total{rpc_grpc_status_code=~"Unavailable\|DeadlineExceeded", access_reason=~"\|allowed\|source_unavailable\|source_timeout"}` | `rpc_client_calls_total{rpc_outcome=~"unavailable\|timeout\|budget_exhausted\|failed"}` | Note `rpc_outcome="budget_exhausted"` means the caller had no deadline reserve left before dialing the peer (check upstream latency before blaming the peer). For `source_unavailable`, check JWKS or membership DB. |
+| **Unknown write outcome** | `http_server_requests_total{error_type="outcome_unknown"}` and `idempotency_outcomes_total{op_outcome="unknown"}` | `idempotency_outcomes_total{rpc_method!="", op_outcome="unknown"}` | `rpc_client_calls_total{rpc_outcome=~"timeout\|unavailable"}` on a write without `write-outcome: uncommitted` | Search LogsQL by `op_ref:<16-hex>` across replicas. If logs are absent, run [sql/request_receipt_by_op_ref.sql](sql/request_receipt_by_op_ref.sql) on the primary. Only retry the exact original request under the same `Idempotency-Key`. |
+
+Example LogsQL queries for VictoriaLogs (sanitized stdout):
+
+```text
+content:"http request" AND (code:"dependency_unavailable" OR code:"unavailable" OR code:"outcome_unknown")
+content:"http request" AND op_ref:"0123456789abcdef"
+content:"rpc client" AND outcome:in("unavailable", "timeout", "overloaded", "budget_exhausted", "denied")
+```
+
+Note that [Quotes](../../examples/rpc/quotes/internal/handler/quotehandler.go) is an anonymous loopback example that maps upstream errors to plain `503 unavailable`; all protected services (`invitations`, `booking`, `payments`, `inventory`, `orders`, `browser-confirm`, `delegation`, `calculations`) use `dependency_unavailable` for dependency failures so `error_type` separates admission saturation (`unavailable`) from dependency failures (`dependency_unavailable`).
+
+## PostgreSQL: pool wait vs operation error
+
+Never treat a pool acquire wait as a broken SQL query, and never raise `MaxConns` above the cluster budget before checking what holds active leases.
+
+1. **Identify pool wait saturation (caller waited for a slot):**
+   - Watch `db_pool_connections{db_pool_role=~"app|worker"}` per `(job, instance)`: `acquired == max` means in-flight queries hold every slot; `constructing > 0` with `idle == 0` means slow TCP/TLS/SCRAM handshakes or `AfterConnect` checks block slot creation.
+   - Watch `rate(db_pool_empty_wait_seconds_total[5m])`, `rate(db_pool_acquire_canceled_total[5m])`, and `db_operations_total{db_phase="acquire", db_outcome="unavailable", db_cause="deadline"}` (`postgres.ErrAcquireTimeout`).
+   - Compare `db_operation_duration_seconds_bucket{db_phase="acquire"}` against `write` and `commit`.
+2. **Identify operation errors (caller had a slot, SQL or commit failed):**
+   - Watch `db_operations_total{db_phase!="acquire", db_outcome!="ok"}` grouped by `(db_phase, db_outcome, db_cause)`:
+     - `db_cause="57014"` (`QueryCanceled`) or `deadline` on `write`/`lookup`: slow query or lock hold exceeded `SET LOCAL statement_timeout` or request deadline.
+     - `db_cause="55P03"` (`LockNotAvailable`): row/table lock wait exceeded `SET LOCAL lock_timeout`.
+     - `db_cause=~"40001|40P01"`: serialization failure or deadlock (`ErrCommitAborted`, safe rollback confirmed).
+     - `db_cause="42501"` or `target`: revoked privilege, non-primary server, or wrong role (`postgres.ErrTarget`).
+     - `db_cause=~"connection|trust"`: network break, closed backend, or TLS certificate mismatch.
+   - Watch `db_commit_outcomes_total{db_outcome="outcome_unknown"}`: the network dropped or timed out after `COMMIT` dispatch.
+3. **Verify persisted state after `outcome_unknown`:**
+   - Correlate `op_ref` in sanitized stdout (`content:"postgres" AND op_ref:"<16-hex>"`).
+   - Run [sql/request_receipt_by_op_ref.sql](sql/request_receipt_by_op_ref.sql) inside `BEGIN TRANSACTION READ ONLY` on the primary. A committed row proves the original decision and any transactional River job or Outbox row committed together; an authorized retry under the same `Idempotency-Key` recovers the saved response safely.
+
+## River and mail: stalled work, exhausted attempts and uncertain delivery
+
+### Step 1: Check active worker metrics and logs
+
+- Check `BackendRiverJobExhausted` and `BackendRiverJobPanic`, and the River row of [grafana-application-diagnostics.json](observability/grafana-application-diagnostics.json).
+- Query VictoriaLogs for the exact bounded `reason`, `job_id`, `overdue_ms`, and `op_ref`:
+
+```text
+content:"river attempt" AND queue:"mail" AND (outcome:in("failed", "cancelled", "panic") OR exhausted:true)
+```
+
+Remember: `jobs_attempts_total` records only finished attempts. If the mail worker died, lost its River leader, crashed after provider acceptance before committing `Tx 2`, or completed a job by cancelling an expired mandatory notice, metrics will show zero errors.
+
+### Step 2: Run least-privilege read-only backlog SQL
+
+Run [sql/river_backlog.sql](sql/river_backlog.sql) first to verify `leader_present = true` and inspect `oldest_due`, `longest_running`, and non-completed jobs without exposing `river_job.args`.
+
+Then run [sql/mail_backlog.sql](sql/mail_backlog.sql) in a read-only transaction. For products with mandatory notices (such as `appointment_cancellation` in the Appointments adoption product), set `app.mandatory_mail_source_kinds` so expired required notices stay visible even though River marked the job `completed`:
+
+```sql
+BEGIN TRANSACTION READ ONLY;
+SET LOCAL app.mandatory_mail_source_kinds = 'appointment_cancellation';
+\i docs/operations/sql/mail_backlog.sql
+COMMIT;
+```
+
+### Step 3: Classify dangerous mail states and hand off to `mail-recover`
+
+Always run `mail-recover -f <recover.yaml>` with `action: "inspect"` first to obtain a single-snapshot report with sanitized `last_error_code`, `had_uncertain`, `within_send_window`, `within_dedupe_window`, `scope_matches`, `hash_matches`, `eligible`, `job_state`, and `job_attempt`. Copy those exact observed values into `expected_*` on any mutating approval (`0400` or `0600` regular file, unique `decision_id`).
+
+| Observed backlog / `inspect` state | What it proves | Why the next step is safe | Next command (`mail-recover`) |
+| --- | --- | --- | --- |
+| `status = 'dispatching'`, **`uncertain_since IS NULL`**, `had_uncertain = true` | Worker recorded `Tx 1` before calling the provider, then crashed or failed `Tx 2` after the provider may have accepted the message. `effective_uncertain` falls back to `last_attempted_at` / `first_attempted_at`. | If `job_state = 'running'`, mutating actions fail closed (`ErrRunning`). Wait for River `JobRescuer` + `DispatchSettleWait` (15s). Plain `retry` is refused; only provider-verified confirmation or an eligible within-window `retry_idempotent` is permitted. | Check provider under `dedupe_scope` and `delivery_id` tag. If accepted, run `confirm_accepted` with `require_provider_check: true` (read-only `OperatorMail` key verifies `GET /emails/{id}` tag match, zero extra POSTs). Otherwise use `retry_idempotent` only if `within_send_window`, `within_dedupe_window`, `scope_matches`, `hash_matches`, and `eligible` are all true. |
+| `status = 'cancelled'`, `cancel_reason = 'expired'` on a mandatory notice (`job_state = 'completed'`) | Worker passed `send_by` before any uncertain send (`had_uncertain = false`) and completed the River job with zero provider calls. Metrics showed `job_outcome="success"`. | `had_uncertain = false` proves no provider request is in flight or unconfirmed. Checking `replacement_delivery_id` avoids duplicate replacements; `reissue` freezes the old row and inserts one new delivery atomically. | Confirm `eligible = true` and current recipient in product records, then approve one `reissue` with `expected_status: "cancelled"`, `expected_job_state: "completed"`, and a future `reissue_send_by`. Track the returned `replacement_delivery_id` to `accepted`. |
+| `status IN ('pending', 'retryable')`, `had_uncertain = false`, `job_state = 'discarded'` | Confirmed pre-send refusal (`401`/`403`/`429`/pre-send dial or TLS failure) exhausted River attempts with zero provider acceptance. | `had_uncertain = false` establishes zero uncertain provider acceptance. Fix the root cause (API key, domain, rate limit, or contact) before re-enabling the job. | Before `send_by`: approve `retry` (`JobRetryTx` with `max_attempts + 1`). Past `send_by`: approve `dispose` or `reissue`. |
+| `status = 'needs_reconciliation'` or `uncertain` outside replay window | Automatic dispatch stopped because replay could duplicate an accepted email. | `retry` and `retry_idempotent` are refused. Reconcile in the original `dedupe_scope` first. | `confirm_accepted` (`require_provider_check: true`), `dispose` (with `dependent_outcome` and `evidence_ref`), or `reissue` with `risk_acknowledged: true` only when the product owner accepts duplicate risk. |
+| `status = 'accepted'` (or closed by `dispose`/`reissue` with accepted replacement) | Terminal settled delivery. | Zero rows returned by `mail_backlog.sql` — no operator action required. | None. |
+
+See [mail recovery](../../internal/platform/mail/recover/README.md) for the full decision matrix and `mail_recovery_outcome_unknown` idempotent replay rules.
+
+## Outbox and Inbox: locate where event delivery broke
+
+When a producer committed a business write but the downstream consumer has no effect, isolate the exact hop before taking any recovery action:
+
+1. **Hop 1 — Producer Outbox (`app.outbox_publication` + `app.river_job` queue `publish`):**
+   - Check `jobs_attempts_total{job_queue="publish", job_kind="publish_event_v1"}` and LogsQL:
+
+     ```text
+     content:"river attempt" AND queue:"publish" AND (outcome:in("failed", "cancelled", "panic") OR exhausted:true)
+     ```
+
+   - Run [sql/outbox_backlog.sql](sql/outbox_backlog.sql) on the producer database.
+
+   - If a row appears in `discarded` or `cancelled` state (for example after `publication_unavailable` or `publication_unconfirmed`), do **not** manually reset `app.river_job.state`. Run the producer's `outbox/repair` command (`orders-repair` or `invitations-repair`) with `action: "inspect"` to scan the retained JetStream stream before deciding between `retry` (only when `history_complete = true` and `accepted_seq = 0`) and `dispose` (when already published or explicitly closed).
+
+   - If `outbox_backlog.sql` returns zero rows, verify the completed job's `metadata -> 'publication'` (`stream`, `sequence`) or producer event ID and move to Hop 2.
+2. **Hop 2 — JetStream stream and durable consumer:**
+   - Check the infrastructure NATS/JetStream exporter or `nats stream info` / `nats consumer info` for stream retention (`first_seq`, `last_seq`), `num_pending`, `num_ack_pending`, `num_redelivered`, and `JS_ADVISORIES`.
+   - **Critical caveat:** `num_pending = 0` and an advanced `AckFloor` do **not** prove the consumer applied every event. A handler killed on `MaxDeliver` with a lost advisory leaves zero pending messages in JetStream while the Limits stream still retains the original message.
+3. **Hop 3 — Consumer Inbox (`app.inbox`, `app.inbox_quarantine`, `app.inbox_subscription`, `app.inbox_reconcile_gaps`):**
+   - Search consumer stdout logs in VictoriaLogs:
+
+     ```text
+     content:in("inbox_quarantined", "inbox_uncertain", "inbox_ack_uncertain", "inbox_retry", "inbox_redelivery")
+     ```
+
+   - Run [sql/inbox_diagnostics.sql](sql/inbox_diagnostics.sql) on the consumer database (never selects `original_headers` or `original_payload`).
+
+   - **If the event is in `app.inbox_quarantine`:** inspect with `inbox-redrive` (`audit-redrive` or `inventory/events/cmd/inbox-redrive`, `Action: inspect`), fix the root cause (or reconcile an active `redrive_requested`/`outcome_unknown` attempt with `Action: reconcile`), then run `Action: redrive` under the **exact** stored `logical_consumer` or record `Action: discard` with `Dependents`. Never republish to the public stream (broker deduplication can suppress it or wake unrelated subscribers).
+
+   - **If the event is absent from both `app.inbox` and `app.inbox_quarantine`:** run `inbox-reconcile` (`audit-reconcile` or `inventory/events/cmd/inbox-reconcile`) against the retained stream. It captures missing deliveries past the processing window into `app.inbox_quarantine` (`failure_code = 'missed_delivery'`) without mutating business state, and records any expired unverified range in `app.inbox_reconcile_gaps`. Then recover the captured case through `inbox-redrive`.
+
+See [messaging recovery](../architecture/messaging/recovery.md) and [inbox reconciliation](../../internal/platform/inbox/reconcile/README.md) for generation changes and divergent-restore fencing.
+
+## Saga: uncertain payment and held reservation
+
+Payments and Inventory own separate databases. Never run cross-service SQL, never release a reservation on timeout or alert alone, and never select `app.payments.payment_token` or `app.stock_reservation.{principal_id, request_key}` in diagnostic queries.
+
+### Step 1: Inspect both owners by `(tenant_id, reservation_id, order_id)`
+
+1. On the **Payments database**, run [sql/payments_saga.sql](sql/payments_saga.sql).
+2. On the **Inventory database**, run [sql/inventory_saga.sql](sql/inventory_saga.sql) and [sql/inbox_diagnostics.sql](sql/inbox_diagnostics.sql).
+3. On worker logs, check `content:"river attempt" AND queue:"payments"` and `content:"river attempt" AND queue:"publish"`.
+
+### Step 2: Decide the safe action from combined state
+
+| Payments DB (`payments_saga.sql`) | Inventory DB (`inventory_saga.sql` + `inbox_diagnostics.sql`) | Diagnosis | Why the next step is safe | Operator action |
+| --- | --- | --- | --- | --- |
+| Row present with `status IN ('pending', 'retryable', 'dispatching', 'reconciling', 'uncertain', 'processing', 'needs_reconciliation')`, `fact_outcome IS NULL` | Matching `reservation_id` open (held) | Payment is **unresolved** (for example, provider accepted the charge and the reply dropped). No terminal fact exists. | **Keep the reservation held.** Releasing stock now risks double-selling inventory for a charge the provider already captured. | Wait for automatic worker read-only inquiry (`GET /v1/charges`) if River job is `available`/`retryable`/`running`. If `discarded`/`needs_reconciliation`, run `payment-recover` `inspect`, then `requeue_inquiry` (capped at one read-only inquiry, never issues `POST`) or `confirm_succeeded`/`confirm_declined` with `require_provider_check: true` (read-only `OperatorProvider` key). Once confirmed, `OnSettledTx` commits `app.payment_facts` + Outbox atomically. |
+| Row present with `status IN ('succeeded', 'declined')`, `fact_outcome` set, `outbox_job_state <> 'completed'` (or missing stream/sequence) | Matching `reservation_id` open (held) | Payment settled, break is at **Payments Outbox Relay**. | Payment decision is immutable; only event publication is incomplete. | Check `payments-relay` health, JetStream reachability, and `river_backlog.sql`. If `publish_event_v1` is `discarded`/`cancelled`, inspect the `PAYMENTS` stream before retrying the same `event_id`. |
+| **0 rows** in `payments_saga.sql` (payment settled and `payments.outcome.v1` published with confirmed sequence) | Matching `reservation_id` still open (held); event absent from `app.inbox` | Break is at **Inventory Subscriber** (for example, **missed compensation** after a `declined` fact because the final delivery failed and the advisory was lost). | `app.payment_facts` already proves the terminal `succeeded` or `declined` decision under `outcome_event_id`. Replaying that exact event through Inventory's Inbox guarantees at-most-once confirmation or stock release. | Check `inbox_diagnostics.sql`. If not yet quarantined, run `inventory` `inbox-reconcile` to capture the retained `PAYMENTS` message into `app.inbox_quarantine`, then run `inventory` `inbox-redrive` (`inspect` → `redrive` using exact `logical_consumer = "inventory.payment_outcome"`). Verify `app.stock_reservation_decision` and restored `available` stock, and confirm `inventory_saga.sql` and `inbox_diagnostics.sql` return 0 open rows. |
+| **0 rows** in `payments_saga.sql` | **0 rows** in `inventory_saga.sql` and **0 open rows** in `inbox_diagnostics.sql` | Saga settled and applied (`confirmed` or `released`). | Complete and consistent — no false signal. | None. |
+
+See [Payments guide](../../examples/payments/README.md) and [Inventory guide](../../examples/inventory/README.md) for provider verification, legacy charge ID lookup by `merchant_ref`, and Variant A reservation uniqueness rules.
+
+## Least-privilege read-only SQL access
+
+All SQL files in `docs/operations/sql/` execute inside `BEGIN TRANSACTION READ ONLY` and omit sensitive columns (`payment_token`, `principal_id`, `request_key`, `intent`, `response`, `original_headers`, `original_payload`, `river_job.args` projection, email addresses, and message bodies). Production environments that separate on-call read access from worker logins should provision a dedicated `<service>_diag_ro` role with only the column-level `SELECT` privileges documented at the top of each `.sql` file and zero `INSERT`, `UPDATE`, `DELETE`, or DDL privileges.
