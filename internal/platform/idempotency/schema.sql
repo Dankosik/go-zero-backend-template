@@ -13,4 +13,18 @@ CREATE TABLE app.request_receipt (
     PRIMARY KEY (tenant_id, principal_id, operation, idempotency_key)
 );
 
-GRANT SELECT, INSERT ON app.request_receipt TO __OWNER___app;
+-- +goose StatementBegin
+DO $$
+DECLARE
+    app_role text := current_database() || '_app';
+    app_oid regrole := to_regrole(quote_ident(app_role));
+BEGIN
+    IF app_oid IS NULL OR NOT EXISTS (
+        SELECT FROM pg_catalog.pg_namespace n, pg_catalog.aclexplode(n.nspacl) a
+        WHERE n.nspname = 'app' AND a.grantee = app_oid AND a.privilege_type = 'USAGE'
+    ) THEN
+        RAISE EXCEPTION 'runtime app role % lacks USAGE on app', app_role;
+    END IF;
+    EXECUTE format('GRANT SELECT, INSERT ON app.request_receipt TO %I', app_role);
+END $$;
+-- +goose StatementEnd

@@ -39,6 +39,22 @@ CREATE UNIQUE INDEX mail_delivery_recovery_closed_once
     ON app.mail_delivery_recovery (delivery_id)
     WHERE action IN ('dispose', 'reissue');
 
-GRANT INSERT (delivery_id, delivery_key, source_kind, source_id, template_name, template_version, send_by)
-    ON app.mail_deliveries TO __OWNER___worker;
-GRANT SELECT, INSERT ON app.mail_delivery_recovery TO __OWNER___worker;
+-- +goose StatementBegin
+DO $$
+DECLARE
+    worker_role text := current_database() || '_worker';
+    worker_oid regrole := to_regrole(quote_ident(worker_role));
+BEGIN
+    IF worker_oid IS NULL OR NOT EXISTS (
+        SELECT FROM pg_catalog.pg_namespace n, pg_catalog.aclexplode(n.nspacl) a
+        WHERE n.nspname = 'app' AND a.grantee = worker_oid AND a.privilege_type = 'USAGE'
+    ) THEN
+        RAISE EXCEPTION 'runtime worker role % lacks USAGE on app', worker_role;
+    END IF;
+    EXECUTE format(
+        'GRANT INSERT (delivery_id, delivery_key, source_kind, source_id, template_name, template_version, send_by) ON app.mail_deliveries TO %I',
+        worker_role
+    );
+    EXECUTE format('GRANT SELECT, INSERT ON app.mail_delivery_recovery TO %I', worker_role);
+END $$;
+-- +goose StatementEnd

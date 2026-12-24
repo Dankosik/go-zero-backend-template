@@ -124,15 +124,7 @@ func (g *releaseLock) inspect(ctx context.Context, conn *sql.Conn, complete bool
 		}
 	}
 	if complete {
-		if len(checkSQL) == 0 && g.release != "local" {
-			return failure(ctx, ErrPostconditions)
-		}
-		for _, query := range checkSQL {
-			if !passes(ctx, tx, query) {
-				return failure(ctx, ErrPostconditions)
-			}
-		}
-		return ctx.Err()
+		return g.verifyChecks(ctx, tx, checkSQL)
 	}
 	for _, file := range g.files[admitted:] {
 		var inserted int64
@@ -146,6 +138,29 @@ func (g *releaseLock) inspect(ctx context.Context, conn *sql.Conn, complete bool
 		return failure(ctx, ErrHistory)
 	}
 	return nil
+}
+
+func (g *releaseLock) verifyChecks(ctx context.Context, tx *sql.Tx, checkSQL []string) error {
+	if len(checkSQL) == 0 {
+		if g.release != "local" {
+			return failure(ctx, ErrPostconditions)
+		}
+		return ctx.Err()
+	}
+	if !verifyStandardTables(ctx, tx, g.profile) {
+		return failure(ctx, ErrPostconditions)
+	}
+	if g.profile.River != nil {
+		if err := g.river.VerifyPostconditions(ctx, tx, g.profile); err != nil {
+			return failure(ctx, err)
+		}
+	}
+	for _, query := range checkSQL {
+		if !passes(ctx, tx, query) {
+			return failure(ctx, ErrPostconditions)
+		}
+	}
+	return ctx.Err()
 }
 
 func initializeHistory(ctx context.Context, tx *sql.Tx) bool {
