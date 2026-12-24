@@ -27,6 +27,8 @@ tests:
         values: '0+1x10'
       - series: 'db_operations_total{job="invitations", instance="a1", db_phase="write", db_outcome="ok", db_cause="none"}'
         values: '0+10x10'
+      - series: 'db_operations_total{job="invitations", instance="a1", db_phase="lookup", db_outcome="not_found", db_cause="not_found"}'
+        values: '0+2x10'
       - series: 'db_commit_outcomes_total{job="invitations", instance="a1", db_outcome="ok"}'
         values: '0+10x10'
       - series: 'db_pool_acquire_canceled_total{job="invitations", instance="a1", db_pool_role="app"}'
@@ -91,7 +93,7 @@ tests:
               tuning_required: "no"
             exp_annotations:
               summary: "Lost PostgreSQL COMMIT reply in invitations"
-              description: "At least one database COMMIT returned outcome_unknown in invitations. Verify persisted state by op_ref in sanitized logs or app.request_receipt before any manual intervention. This alert never authorizes repeating a side effect."
+              description: "At least one database COMMIT returned outcome_unknown in invitations. Find op_ref in sanitized logs and check the read-only receipt view where available. A missing receipt leaves the outcome unknown. This alert never authorizes repeating a side effect."
               runbook_section: "docs/operations/diagnostics.md#postgresql-pool-wait-vs-operation-error"
       - eval_time: 2m
         alertname: BackendHTTPOutcomeUnknown
@@ -103,7 +105,7 @@ tests:
               tuning_required: "no"
             exp_annotations:
               summary: "HTTP outcome_unknown on invitations /v1/invitations"
-              description: "invitations returned 500 outcome_unknown on /v1/invitations. Trace op_ref through logs and app.request_receipt to verify whether a permitted client retry recovered the original response."
+              description: "invitations returned 500 outcome_unknown on /v1/invitations. Trace op_ref through logs and the read-only receipt view where available. Verify whether a permitted client retry recovered the original response."
               runbook_section: "docs/operations/diagnostics.md#http-and-rpc-access-refusal-vs-overload-vs-dependency-failure"
       - eval_time: 9m
         alertname: BackendCommitOutcomeUnknown
@@ -134,7 +136,7 @@ tests:
               tuning_required: "no"
             exp_annotations:
               summary: "River job exhausted attempts in invitations-jobs (mail/mail_send_v1)"
-              description: "One or more River jobs in queue mail (mail_send_v1) exhausted max_attempts. Inspect sanitized river attempt logs and run the owner's read-only backlog SQL and recovery command (mail-recover, payment-recover, or outbox repair). This alert never authorizes retrying a side effect or releasing stock."
+              description: "One or more River jobs in queue mail (mail_send_v1) exhausted max_attempts. Check sanitized River attempt logs and the owner's backlog view. Use the owner's recovery command in inspect mode where available. This alert never authorizes retrying a side effect or releasing stock."
               runbook_section: "docs/operations/diagnostics.md#river-and-mail-stalled-work-exhausted-attempts-and-uncertain-delivery"
       - eval_time: 2m
         alertname: BackendRiverJobPanic
@@ -338,45 +340,45 @@ tests:
     input_series:
       - series: 'db_commit_outcomes_total{job="invitations", instance="a1", db_outcome="outcome_unknown"}'
         values: '_ _ 1 1 1 1 1 1 1 1 _ _ _ _ _ _ 1 1 1'
+      - series: 'http_server_requests_total{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="500", error_type="outcome_unknown"}'
+        values: '_ _ 1 1 1 1 1 1 1 1 _ _ _ _ _ _ 1 1 1'
+      - series: 'http_server_requests_total{job="invitations", instance="a1", http_request_method="GET", http_route="/readyz", http_response_status_code="503", error_type="unavailable"}'
+        values: '_ _ 1 1 1 1 1 1 1 1 _ _ _ _ _ _ 1 1 1'
       - series: 'jobs_attempts_total{job="invitations-jobs", instance="w1", job_queue="mail", job_kind="mail_send_v1", job_outcome="failed", job_exhausted="true"}'
         values: '_ _ 1 1 1 1 1 1 1 1 _ _ _ _ _ _ 1 1 1'
-    alert_rule_test:
-      - eval_time: 1m
-        alertname: BackendCommitOutcomeUnknown
-        exp_alerts: []
-      - eval_time: 2m
-        alertname: BackendCommitOutcomeUnknown
-        exp_alerts:
-          - exp_labels:
-              job: invitations
-              signal_class: reconciliation
-              tuning_required: "no"
-            exp_annotations:
-              summary: "Lost PostgreSQL COMMIT reply in invitations"
-              description: "At least one database COMMIT returned outcome_unknown in invitations. Verify persisted state by op_ref in sanitized logs or app.request_receipt before any manual intervention. This alert never authorizes repeating a side effect."
-              runbook_section: "docs/operations/diagnostics.md#postgresql-pool-wait-vs-operation-error"
-      - eval_time: 2m
-        alertname: BackendRiverJobExhausted
-        exp_alerts:
-          - exp_labels:
-              job: invitations-jobs
-              job_queue: mail
-              job_kind: mail_send_v1
-              signal_class: reconciliation
-              tuning_required: "no"
-            exp_annotations:
-              summary: "River job exhausted attempts in invitations-jobs (mail/mail_send_v1)"
-              description: "One or more River jobs in queue mail (mail_send_v1) exhausted max_attempts. Inspect sanitized river attempt logs and run the owner's read-only backlog SQL and recovery command (mail-recover, payment-recover, or outbox repair). This alert never authorizes retrying a side effect or releasing stock."
-              runbook_section: "docs/operations/diagnostics.md#river-and-mail-stalled-work-exhausted-attempts-and-uncertain-delivery"
-      - eval_time: 8m
-        alertname: BackendCommitOutcomeUnknown
-        exp_alerts: []
-      - eval_time: 8m
-        alertname: BackendRiverJobExhausted
-        exp_alerts: []
-      - eval_time: 17m
-        alertname: BackendCommitOutcomeUnknown
-        exp_alerts: []
-      - eval_time: 17m
-        alertname: BackendRiverJobExhausted
-        exp_alerts: []
+      - series: 'jobs_attempts_total{job="payments-relay", instance="r1", job_queue="publish", job_kind="publish_event_v1", job_outcome="panic", job_exhausted="false"}'
+        values: '_ _ 1 1 1 1 1 1 1 1 _ _ _ _ _ _ 1 1 1'
+    promql_expr_test:
+      - expr: ALERTS
+        eval_time: 1m
+        exp_samples: []
+      - expr: max by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 2m
+        exp_samples:
+          - labels: '{alertname="BackendCommitOutcomeUnknown"}'
+            value: 1
+          - labels: '{alertname="BackendHTTPOutcomeUnknown"}'
+            value: 1
+          - labels: '{alertname="BackendRiverJobExhausted"}'
+            value: 1
+          - labels: '{alertname="BackendRiverJobPanic"}'
+            value: 1
+      - expr: max by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 3m
+        exp_samples:
+          - labels: '{alertname="BackendCommitOutcomeUnknown"}'
+            value: 1
+          - labels: '{alertname="BackendHTTPOutcomeUnknown"}'
+            value: 1
+          - labels: '{alertname="BackendReadinessFailing"}'
+            value: 1
+          - labels: '{alertname="BackendRiverJobExhausted"}'
+            value: 1
+          - labels: '{alertname="BackendRiverJobPanic"}'
+            value: 1
+      - expr: ALERTS
+        eval_time: 8m
+        exp_samples: []
+      - expr: ALERTS
+        eval_time: 17m
+        exp_samples: []

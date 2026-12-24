@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -282,7 +283,12 @@ func (p *promServer) queryRange(t *testing.T, expr string, start, end time.Time)
 	return out
 }
 
-func (p *promServer) alerts(t *testing.T) map[string]string {
+type promAlert struct {
+	Labels map[string]string `json:"labels"`
+	State  string            `json:"state"`
+}
+
+func (p *promServer) alerts(t *testing.T) map[string][]promAlert {
 	t.Helper()
 	resp, err := p.client.Get(p.baseURL + "/api/v1/alerts")
 	if err != nil {
@@ -292,10 +298,7 @@ func (p *promServer) alerts(t *testing.T) map[string]string {
 	var body struct {
 		Status string `json:"status"`
 		Data   struct {
-			Alerts []struct {
-				Labels map[string]string `json:"labels"`
-				State  string            `json:"state"`
-			} `json:"alerts"`
+			Alerts []promAlert `json:"alerts"`
 		} `json:"data"`
 	}
 	raw, err := io.ReadAll(resp.Body)
@@ -305,12 +308,13 @@ func (p *promServer) alerts(t *testing.T) map[string]string {
 	if err := json.Unmarshal(raw, &body); err != nil {
 		t.Fatal(err)
 	}
-	out := map[string]string{}
+	if resp.StatusCode != http.StatusOK || body.Status != "success" {
+		t.Fatalf("alerts returned HTTP %d status=%q", resp.StatusCode, body.Status)
+	}
+	out := map[string][]promAlert{}
 	for _, a := range body.Data.Alerts {
 		name := a.Labels["alertname"]
-		if out[name] != "firing" {
-			out[name] = a.State
-		}
+		out[name] = append(out[name], a)
 	}
 	return out
 }
@@ -327,12 +331,92 @@ func saveOtelGlobals(t *testing.T) {
 	})
 }
 
+func emitRPCSignals(t *testing.T, telCfg telemetry.Config) {
+	t.Helper()
+	rtRPC, err := telemetry.Start(t.Context(), "invitations-rpc", telCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := rtRPC.Shutdown(2 * time.Second); err != nil {
+			t.Error(err)
+		}
+	}()
+	rpcAddr := address(t)
+	rpcSvc := &signalRatesServer{
+		enteredSlow: make(chan struct{}),
+		releaseSlow: make(chan struct{}),
+	}
+	rpcServer, err := peer.NewServer("invitations-rpc", local.Config{
+		Profile: "local", ListenOn: rpcAddr, TimeoutMillis: 1500, MaxBytes: 1024, MaxConcurrent: 1,
+	}, func(s *grpc.Server) {
+		ratesv1.RegisterRatesServiceServer(s, rpcSvc)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpcErrCh := make(chan error, 1)
+	go func() {
+		rpcErrCh <- rpcServer.Serve(t.Context())
+	}()
+	defer func() {
+		rpcServer.Stop()
+		if err := <-rpcErrCh; err != nil {
+			t.Errorf("rpcServer.Serve returned %v", err)
+		}
+	}()
+	rpcConn, err := rpcclient.ConnectLocal("rates", rpcclient.Caller{
+		ListenOn: "127.0.0.1:8080", TimeoutMillis: 1500, MaxBytes: 1024,
+	}, rpcclient.Target{Target: rpcAddr, TimeoutMillis: 150})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rpcConn.Close()
+	readyDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(readyDeadline) && !rpcclient.Ready(t.Context(), rpcConn) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !rpcclient.Ready(t.Context(), rpcConn) {
+		t.Fatal("RPC server did not become ready")
+	}
+	ratesClient := ratesv1.NewRatesServiceClient(rpcConn)
+	for range 2 {
+		_, _ = ratesClient.GetRate(t.Context(), &ratesv1.GetRateRequest{Tier: new("ok")})
+		_, _ = ratesClient.GetRate(t.Context(), &ratesv1.GetRateRequest{Tier: new("denied")})
+		_, _ = ratesClient.GetRate(t.Context(), &ratesv1.GetRateRequest{Tier: new("source_unavailable")})
+		_, _ = ratesClient.GetRate(t.Context(), &ratesv1.GetRateRequest{Tier: new("timeout")})
+		tightCtx, tightCancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		_, _ = ratesClient.GetRate(tightCtx, &ratesv1.GetRateRequest{Tier: new("ok")})
+		tightCancel()
+		time.Sleep(150 * time.Millisecond)
+	}
+	rpcSlowDone := make(chan error, 1)
+	go func() {
+		_, err := ratesClient.GetRate(t.Context(), &ratesv1.GetRateRequest{Tier: new("slow_overload")})
+		rpcSlowDone <- err
+	}()
+	select {
+	case <-rpcSvc.enteredSlow:
+	case err := <-rpcSlowDone:
+		t.Fatalf("RPC overload probe returned before entering the handler: %v", err)
+	}
+	_, overloadErr := ratesClient.GetRate(t.Context(), &ratesv1.GetRateRequest{Tier: new("ok")})
+	close(rpcSvc.releaseSlow)
+	if err := <-rpcSlowDone; err != nil {
+		t.Fatalf("RPC overload probe failed: %v", err)
+	}
+	if status.Code(overloadErr) != codes.ResourceExhausted {
+		t.Fatalf("expected ResourceExhausted under RPC overload, got %v", overloadErr)
+	}
+	time.Sleep(250 * time.Millisecond)
+}
+
 func TestPrometheusLiveDashboardAndRules(t *testing.T) {
 	saveOtelGlobals(t)
 	root := filepath.Join("..", "..")
 	rulesPath := filepath.Join(root, "docs", "operations", "observability", "prometheus-rules.yaml")
 	rulesTestPath := filepath.Join(root, "docs", "operations", "observability", "prometheus-rules-test.yaml")
-	dashboardPath := filepath.Join(root, "docs", "operations", "observability", "grafana-application-diagnostics.json")
+	dash := readDashboard(t)
 
 	promtoolBin, err := exec.LookPath("promtool")
 	if err != nil {
@@ -509,6 +593,12 @@ func TestPrometheusLiveDashboardAndRules(t *testing.T) {
 	stopPool2 := postgres.ObservePool(appPool, "app")
 	router2 := buildRouter()
 	for range 2 {
+		postgres.Observe(t.Context(), appPool, postgres.Observation{
+			Message: "invitations postgres",
+			Phase:   "lookup",
+			Outcome: "not_found",
+			Cause:   "not_found",
+		})
 		if code := callHTTP(router2, http.MethodPost, "/v1/invitations", "ok"); code != http.StatusCreated {
 			t.Fatalf("replica2 ok returned %d", code)
 		}
@@ -538,7 +628,11 @@ func TestPrometheusLiveDashboardAndRules(t *testing.T) {
 		defer close(slowDone)
 		_ = callHTTP(router2, http.MethodPost, "/v1/invitations", "slow")
 	}()
-	<-enteredHTTP
+	select {
+	case <-enteredHTTP:
+	case <-slowDone:
+		t.Fatal("HTTP overload probe returned before entering the handler")
+	}
 	_ = callHTTP(router2, http.MethodPost, "/v1/invitations", "ok")
 	close(releaseHTTP)
 	<-slowDone
@@ -553,12 +647,11 @@ func TestPrometheusLiveDashboardAndRules(t *testing.T) {
 	_ = callHTTP(router2, http.MethodPost, "/v1/invitations", "source_unavailable")
 	_ = callHTTP(router2, http.MethodPost, "/v1/invitations", "degraded")
 	_ = callHTTP(router2, http.MethodPost, "/v1/invitations", "dep_unavailable")
-	_ = callHTTP(router2, http.MethodPost, "/v1/invitations", "db_stmt_timeout")
-	_ = callHTTP(router2, http.MethodPost, "/v1/invitations", "commit_unknown")
 	_ = callHTTP(router2, http.MethodPost, "/v1/invitations", "panic")
 	_ = callHTTP(router2, http.MethodPost, "/v1/invitations", "db_acquire_timeout")
 	time.Sleep(250 * time.Millisecond)
 	heldConn.Release()
+	_ = callHTTP(router2, http.MethodPost, "/v1/invitations", "db_stmt_timeout")
 
 	readyFlag.Store(true)
 	if code := callHTTP(router2, http.MethodGet, "/readyz", ""); code != http.StatusOK {
@@ -573,72 +666,7 @@ func TestPrometheusLiveDashboardAndRules(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rtRPC, err := telemetry.Start(t.Context(), "invitations-rpc", telCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rpcAddr := address(t)
-	rpcSvc := &signalRatesServer{
-		enteredSlow: make(chan struct{}),
-		releaseSlow: make(chan struct{}),
-	}
-	rpcServer, err := peer.NewServer("invitations-rpc", local.Config{
-		Profile: "local", ListenOn: rpcAddr, TimeoutMillis: 1500, MaxBytes: 1024, MaxConcurrent: 1,
-	}, func(s *grpc.Server) {
-		ratesv1.RegisterRatesServiceServer(s, rpcSvc)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rpcErrCh := make(chan error, 1)
-	go func() {
-		rpcErrCh <- rpcServer.Serve(t.Context())
-	}()
-	rpcConn, err := rpcclient.ConnectLocal("rates", rpcclient.Caller{
-		ListenOn: "127.0.0.1:8080", TimeoutMillis: 1500, MaxBytes: 1024,
-	}, rpcclient.Target{Target: rpcAddr, TimeoutMillis: 150})
-	if err != nil {
-		t.Fatal(err)
-	}
-	readyDeadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(readyDeadline) && !rpcclient.Ready(t.Context(), rpcConn) {
-		time.Sleep(25 * time.Millisecond)
-	}
-	if !rpcclient.Ready(t.Context(), rpcConn) {
-		t.Fatal("RPC server did not become ready")
-	}
-	ratesClient := ratesv1.NewRatesServiceClient(rpcConn)
-	for range 2 {
-		_, _ = ratesClient.GetRate(t.Context(), &ratesv1.GetRateRequest{Tier: new("ok")})
-		_, _ = ratesClient.GetRate(t.Context(), &ratesv1.GetRateRequest{Tier: new("denied")})
-		_, _ = ratesClient.GetRate(t.Context(), &ratesv1.GetRateRequest{Tier: new("source_unavailable")})
-		_, _ = ratesClient.GetRate(t.Context(), &ratesv1.GetRateRequest{Tier: new("timeout")})
-		tightCtx, tightCancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
-		_, _ = ratesClient.GetRate(tightCtx, &ratesv1.GetRateRequest{Tier: new("ok")})
-		tightCancel()
-		time.Sleep(150 * time.Millisecond)
-	}
-	rpcSlowDone := make(chan struct{})
-	go func() {
-		defer close(rpcSlowDone)
-		_, _ = ratesClient.GetRate(t.Context(), &ratesv1.GetRateRequest{Tier: new("slow_overload")})
-	}()
-	<-rpcSvc.enteredSlow
-	_, overloadErr := ratesClient.GetRate(t.Context(), &ratesv1.GetRateRequest{Tier: new("ok")})
-	if status.Code(overloadErr) != codes.ResourceExhausted {
-		t.Fatalf("expected ResourceExhausted under RPC overload, got %v", overloadErr)
-	}
-	close(rpcSvc.releaseSlow)
-	<-rpcSlowDone
-	time.Sleep(250 * time.Millisecond)
-	_ = rpcConn.Close()
-	rpcServer.Stop()
-	if err := <-rpcErrCh; err != nil {
-		t.Fatalf("rpcServer.Serve returned %v", err)
-	}
-	if err := rtRPC.Shutdown(2 * time.Second); err != nil {
-		t.Fatal(err)
-	}
+	emitRPCSignals(t, telCfg)
 
 	rtWorker, err := telemetry.Start(t.Context(), "invitations-jobs", telCfg)
 	if err != nil {
@@ -672,6 +700,7 @@ func TestPrometheusLiveDashboardAndRules(t *testing.T) {
 	jobs.Register(reg, "mail", 2, mailSignalWorker{})
 	jobs.Register(reg, "publish", 2, publishSignalWorker{})
 	runCtx, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
 	runDone := make(chan error, 1)
 	go func() { runDone <- jobs.Run(runCtx, workerPool, reg) }()
 
@@ -688,13 +717,8 @@ func TestPrometheusLiveDashboardAndRules(t *testing.T) {
 	time.Sleep(250 * time.Millisecond)
 
 	okJob2 := insertRiverJob(mailSignalArgs{Mode: "ok"}, "mail", 1)
-	failJob2 := insertRiverJob(mailSignalArgs{Mode: "fail"}, "mail", 1)
-	panicJob2 := insertRiverJob(publishSignalArgs{Mode: "panic"}, "publish", 1)
 	pgtest.AwaitSQL(t, adminDB, 15*time.Second, 25*time.Millisecond,
-		`SELECT (SELECT state='completed' FROM app.river_job WHERE id=$1)
-		    AND (SELECT state='discarded' FROM app.river_job WHERE id=$2)
-		    AND (SELECT state='discarded' FROM app.river_job WHERE id=$3)`,
-		okJob2, failJob2, panicJob2)
+		`SELECT state='completed' FROM app.river_job WHERE id=$1`, okJob2)
 	time.Sleep(350 * time.Millisecond)
 
 	cancelRun()
@@ -707,26 +731,16 @@ func TestPrometheusLiveDashboardAndRules(t *testing.T) {
 	}
 
 	deadline := time.Now().Add(10 * time.Second)
-	var liveAlerts map[string]string
-	for time.Now().Before(deadline) {
+	var liveAlerts map[string][]promAlert
+	for {
 		liveAlerts = prom.alerts(t)
-		if liveAlerts["BackendCommitOutcomeUnknown"] == "firing" &&
-			liveAlerts["BackendHTTPOutcomeUnknown"] == "firing" &&
-			liveAlerts["BackendRiverJobExhausted"] == "firing" &&
-			liveAlerts["BackendRiverJobPanic"] == "firing" {
+		if len(liveAlerts["BackendRiverJobExhausted"]) == 2 && len(liveAlerts["BackendRiverJobPanic"]) == 1 {
 			break
 		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	for _, immediate := range []string{
-		"BackendCommitOutcomeUnknown",
-		"BackendHTTPOutcomeUnknown",
-		"BackendRiverJobExhausted",
-		"BackendRiverJobPanic",
-	} {
-		if liveAlerts[immediate] != "firing" {
-			t.Errorf("expected immediate alert %s to be firing in live Prometheus, got %q (all=%v)", immediate, liveAlerts[immediate], liveAlerts)
+		if time.Now().After(deadline) {
+			t.Fatalf("expected mail and publish exhaustion plus a publish panic, got %v", liveAlerts)
 		}
+		time.Sleep(200 * time.Millisecond)
 	}
 	for _, sustained := range []string{
 		"BackendAccessSourceUnavailable",
@@ -738,31 +752,13 @@ func TestPrometheusLiveDashboardAndRules(t *testing.T) {
 		"BackendDBPoolAcquireRejected",
 		"BackendDBOperationErrors",
 	} {
-		if liveAlerts[sustained] != "pending" && liveAlerts[sustained] != "firing" {
-			t.Errorf("expected sustained alert %s to activate in live Prometheus, got %q (all=%v)", sustained, liveAlerts[sustained], liveAlerts)
+		if len(liveAlerts[sustained]) == 0 {
+			t.Errorf("expected sustained alert %s to activate in live Prometheus, got %v", sustained, liveAlerts)
 		}
 	}
 
-	rawDash, err := os.ReadFile(dashboardPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var dash struct {
-		Panels []struct {
-			ID      int    `json:"id"`
-			Title   string `json:"title"`
-			Type    string `json:"type"`
-			Targets []struct {
-				RefID string `json:"refId"`
-				Expr  string `json:"expr"`
-			} `json:"targets"`
-		} `json:"panels"`
-	}
-	if err := json.Unmarshal(rawDash, &dash); err != nil {
-		t.Fatal(err)
-	}
 	endTime := time.Now().Add(time.Second)
-	var verifiedPanels int
+	panels := map[string]promQueryResponse{}
 	for _, p := range dash.Panels {
 		if p.Type == "row" || p.Type == "text" {
 			continue
@@ -771,6 +767,7 @@ func TestPrometheusLiveDashboardAndRules(t *testing.T) {
 			expr := strings.ReplaceAll(tgt.Expr, "$job", ".+")
 			expr = strings.ReplaceAll(expr, "$__rate_interval", "2m")
 			instant := prom.query(t, expr)
+			panels[fmt.Sprintf("%d/%s", p.ID, tgt.RefID)] = instant
 			if len(instant.Data.Result) == 0 {
 				t.Errorf("panel %d (%s/%s) returned empty instant vector on real data: %s", p.ID, p.Title, tgt.RefID, expr)
 			}
@@ -778,11 +775,45 @@ func TestPrometheusLiveDashboardAndRules(t *testing.T) {
 			if len(ranged.Data.Result) == 0 {
 				t.Errorf("panel %d (%s/%s) returned empty range matrix on real data: %s", p.ID, p.Title, tgt.RefID, expr)
 			}
-			verifiedPanels++
 		}
 	}
-	if verifiedPanels < 20 {
-		t.Fatalf("expected >= 20 live-verified dashboard queries, got %d", verifiedPanels)
+	for id, name := range map[string]string{
+		"1/A": "BackendReadinessFailing",
+		"2/A": "BackendCommitOutcomeUnknown",
+		"2/B": "BackendHTTPOutcomeUnknown",
+		"3/A": "BackendRiverJobExhausted",
+		"3/B": "BackendRiverJobPanic",
+	} {
+		alerts := liveAlerts[name]
+		samples := panels[id].Data.Result
+		if len(alerts) == 0 || len(samples) != len(alerts) {
+			t.Errorf("panel %s: expected active %s alerts %v, got %v", id, name, alerts, samples)
+		}
+		for _, alert := range alerts {
+			if name != "BackendReadinessFailing" && alert.State != "firing" {
+				t.Errorf("expected immediate alert %s to fire, got %s", name, alert.State)
+			}
+			labels := maps.Clone(alert.Labels)
+			labels["__name__"] = "ALERTS"
+			labels["alertstate"] = alert.State
+			found := false
+			for _, sample := range samples {
+				if maps.Equal(sample.Metric, labels) && sample.Value[1] == "1" {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("panel %s: expected 1 for %v, got %v", id, labels, samples)
+			}
+		}
+	}
+	misses := prom.query(t, `db_operations_total{job="invitations",db_outcome="not_found"}`)
+	if len(misses.Data.Result) != 1 || misses.Data.Result[0].Value[1] != "2" {
+		t.Fatalf("missing normal PostgreSQL lookup outcomes: %v", misses.Data.Result)
+	}
+	dbErrors := panels["14/A"].Data.Result
+	if len(dbErrors) != 1 || dbErrors[0].Metric["db_phase"] != "write" || dbErrors[0].Metric["db_outcome"] != "timeout" {
+		t.Errorf("expected only the statement timeout on the PostgreSQL errors panel, got %v", dbErrors)
 	}
 
 	acquiredNow := prom.query(t, `max(db_pool_connections{job="invitations", db_pool_role="app", state="acquired"})`)
