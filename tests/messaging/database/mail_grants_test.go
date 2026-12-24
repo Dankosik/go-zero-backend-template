@@ -1130,8 +1130,22 @@ AND NOT has_any_column_privilege('orders_worker', 'app.bookings', 'SELECT,INSERT
 		WHERE delivery_id = $1`, uncertainDeliveryID, reqHash, uncertainAt)
 	check(t, err)
 
+	reader := pgtest.DiagnosticReader(t, admin, "mail_backlog.sql", "river_backlog.sql", "request_receipt_by_op_ref.sql")
+	_, err = reader.Exec(ctx, "SELECT set_config('app.op_ref', $1, false)", receiptScope.Ref())
+	check(t, err)
 	assertPreserved := func(t *testing.T) {
 		t.Helper()
+		assertSQL(t, ctx, reader, `SELECT NOT has_schema_privilege('app','USAGE')
+			AND NOT has_schema_privilege('migrations','USAGE')
+			AND NOT has_schema_privilege('diagnostics','CREATE')
+			AND NOT has_table_privilege('diagnostics.mail_backlog','UPDATE,INSERT,DELETE')
+			AND (SELECT count(*) = 1 FROM diagnostics.request_receipt_by_op_ref WHERE http_status = 201)
+			AND (SELECT count(*) = 2 AND count(matched_job_id) = 2
+				FROM diagnostics.mail_backlog
+				WHERE (delivery_id = $1 AND status = 'pending' AND NOT had_uncertain)
+				OR (delivery_id = $2 AND status = 'uncertain' AND had_uncertain))
+			AND (SELECT job_count = 2 FROM diagnostics.river_backlog WHERE queue = 'mail')`,
+			pendingDeliveryID, uncertainDeliveryID)
 		saved, err := idempotency.Lookup(ctx, appPool, receiptScope)
 		check(t, err)
 		var resp struct {
@@ -1150,6 +1164,7 @@ AND NOT has_any_column_privilege('orders_worker', 'app.bookings', 'SELECT,INSERT
 		assertSQL(t, ctx, admin, `SELECT count(*) = 2 FROM app.river_job WHERE queue = 'mail' AND kind = 'mail_send_v1'`)
 	}
 	assertPreserved(t)
+	migration(t, runV1(), "applied=0")
 
 	write(t, filepath.Join(migDir, "00007_bookings_clinic_idx.sql"), `-- +goose NO TRANSACTION
 -- +goose Up
