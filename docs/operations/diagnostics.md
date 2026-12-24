@@ -2,17 +2,17 @@
 
 [Operations overview](README.md) · [Observability decision](../decisions/006-observability.md) · [Release handoff](release.md) · [Independent restore](restore.md)
 
-A worker claimed a job, a mail or payment provider may have accepted the request, and the user sees no result. Use this guide to locate the failure with real emitted signals, establish persisted truth in PostgreSQL and the provider, and choose a safe recovery command without duplicating side effects.
+When a worker stops before recording a result, check the stored obligation and any evidence from the provider. Use the steps below to choose a safe action and verify the outcome.
 
-**Three non-negotiable rules.**
+**Before taking action**
 
 1. **Absence of a metric never proves absence of work.** Stopped workers, missing River leaders, stranded `dispatching` rows after a crash, expired mandatory cancellation notices whose River job completed, and missed final JetStream deliveries produce zero failure metric increments. Always check PostgreSQL read-only state before declaring a queue healthy.
 2. **An aggregate alert never authorizes a mutation.** Prometheus alerts and Grafana panels tell an operator where to look. They never authorize retrying an email send, issuing another payment charge, or releasing reserved inventory.
-3. **Keep identifiers and secrets out of telemetry.** Never put user IDs, payment IDs, delivery IDs, order IDs, raw idempotency keys, recipient addresses, email bodies, payment tokens, or unfiltered provider errors in metric labels, logs, alert annotations, or diagnostic SQL output.
+3. **Restrict correlation data.** Keep raw keys, addresses, payloads, tokens and unfiltered errors out of the reports. Do not put individual IDs in metric labels or alert annotations. The restricted database views expose the identifiers needed to locate one delivery, reservation, payment or event. Limit access to the authorized support team.
 
 ## Portable artifacts and ownership boundary
 
-Copy only the artifacts that match the capabilities adopted by the product. The environment owner wires ingestion, retention, alerting routes, and access control without making monitoring availability a prerequisite for backend startup.
+Copy the artifacts for the capabilities the product uses. The [SQL files install views](#least-privilege-read-only-sql-access) under the schema owner. On-call staff query the installed views. The environment owner configures ingestion, retention, routing and access. An application can start while monitoring is unavailable.
 
 | Artifact | Purpose | What the product owns | What the environment owner supplies |
 | --- | --- | --- | --- |
@@ -22,7 +22,7 @@ Copy only the artifacts that match the capabilities adopted by the product. The 
 | [sql/request_receipt_by_op_ref.sql](sql/request_receipt_by_op_ref.sql) | Read-only receipt check by 16-hex `op_ref` | Keep aligned with `app.request_receipt` | Least-privilege read-only DB session |
 | [sql/river_backlog.sql](sql/river_backlog.sql) | Leader presence and non-completed River jobs without `args` | Use with any River worker service | Scheduled or on-call read-only DB check |
 | [sql/mail_backlog.sql](sql/mail_backlog.sql) | Open mail deliveries, stranded `dispatching` (even with `uncertain_since IS NULL`), and optional mandatory expired notices | Set `app.mandatory_mail_source_kinds` for required notices (for example `appointment_cancellation`) | Read-only DB role and operator `mail-recover` custody |
-| [sql/outbox_backlog.sql](sql/outbox_backlog.sql) | Uncompleted or unconfirmed `publish_event_v1` jobs | Pair with producer repair (`outbox/repair`) | Read-only DB role and JetStream recovery credentials |
+| [Orders](sql/outbox_orders.sql), [Invitations](sql/outbox_invitations.sql) and [Payments](sql/outbox_payments.sql) | Retained Outbox work for each publisher | Select the correct publisher schema and repair command | Read-only access to the selected view and separately authorized JetStream recovery |
 | [sql/inbox_diagnostics.sql](sql/inbox_diagnostics.sql) | Reconciliation coverage, open gaps, quarantine cases, and active redrives without raw payloads | Pair with `inbox-reconcile` and `inbox-redrive` | Scheduled `inbox-reconcile` execution and read-only DB role |
 | [sql/payments_saga.sql](sql/payments_saga.sql) and [sql/inventory_saga.sql](sql/inventory_saga.sql) | Separate read-only views correlating open payments and held stock reservations | Correlate by `(tenant_id, reservation_id, order_id, payment_id, outcome_event_id)` | Separate least-privilege read-only roles per database |
 
@@ -36,7 +36,21 @@ Different questions require different evidence layers. Use the weakest layer tha
 | Is PostgreSQL waiting on a pool slot or failing SQL execution? | Primary (`db_pool_connections`, `db_pool_empty_wait_seconds_total`, `db_pool_acquire_canceled_total`, `db_operations_total`, `db_commit_outcomes_total`) | Confirms `phase`, `outcome`, `cause`, pool stats, and `op_ref` on the affected request | `app.request_receipt` proves commit after `outcome_unknown`; server blockers require DBA role |
 | Did a River worker exhaust attempts or panic? | Primary for completed attempts (`jobs_attempts_total`, `jobs_attempt_duration_seconds`) | `river attempt` adds bounded `reason`, `job_id`, `attempt`/`max_attempts`, `overdue_ms`, and `op_ref`; span `river.attempt` links retries | Required to inspect stuck `running` jobs, missing leader, or unattempted backlog |
 | Is a mail delivery or payment uncertain, stranded in `dispatching`, or holding stock? | Cannot prove (crash or expired cancellation leaves zero error increments) | Narrows attempt history by `op_ref` and `reason` (`mail_unconfirmed`, `payment_unconfirmed`, etc.) | **Authoritative**: `mail_backlog.sql`, `payments_saga.sql`, `inventory_saga.sql`, `mail-recover inspect`, `payment-recover inspect`, and read-only provider verification |
-| Where did an Outbox → JetStream → Inbox event break? | Outbox attempts via `jobs_attempts_total{job_queue="publish"}`; broker via infrastructure JetStream exporter | `river attempt`, `outbox.publish`, `inbox.receive`, and `inbox_*` logs (`inbox_quarantined`, `inbox_uncertain`, `inbox_ack_uncertain`) | **Authoritative**: `outbox_backlog.sql` (producer DB), retained JetStream stream, `inbox_diagnostics.sql` (consumer DB), `outbox/repair`, `inbox-reconcile`, and `inbox-redrive` |
+| Where did an Outbox → JetStream → Inbox event break? | Attempts via `jobs_attempts_total{job_queue="publish"}` and the broker exporter | `river attempt`, `outbox.publish`, `inbox.receive` and `inbox_*` | Publisher-specific view, retained stream and generation, subscriber coverage, quarantine and local decision |
+
+### Verify the dashboard and alerts
+
+Load the [rules](observability/prometheus-rules.yaml) into the Prometheus instance queried by Grafana. A first observation can already be one, so a rate or increase graph can stay at zero even while an alert is active. Check the alert state and absence of telemetry separately. Service startup does not depend on these checks.
+
+To test with Prometheus and promtool 3.5.5 on PATH, run the following from the repository root with a local Docker daemon. The extra `promtest` build tag enables the live check. The ordinary integration command omits it.
+
+```sh
+promtool check rules docs/operations/observability/prometheus-rules.yaml
+promtool test rules docs/operations/observability/prometheus-rules-test.yaml
+go test -race -count=1 -tags=integration,promtest -run '^TestPrometheusLiveDashboardAndRules$' ./tests/contract
+```
+
+Check routing and delivery to the intended on-call channel in the target environment.
 
 ### Exact OTLP to Prometheus metric map
 
@@ -74,7 +88,7 @@ The earlier design notes in [messaging operations](../architecture/messaging/ope
 | Surface | Not emitted in OTLP metrics today | What to use instead right now |
 | --- | --- | --- |
 | Inbox consumer | No `messaging_inbox_*` OTel counters | LogsQL on `inbox_*` events (`inbox_quarantined`, `inbox_uncertain`, `inbox_ack_uncertain`, `inbox_retry`, `inbox_duplicate`), `inbox.receive` spans, worker `db_pool_*` metrics, and [sql/inbox_diagnostics.sql](sql/inbox_diagnostics.sql) |
-| Queue age, leader, and reconciliation gauges | No `messaging_publish_oldest_unresolved_seconds`, `messaging_job_overdue_seconds`, `messaging_quarantine_open`, or `messaging_reconciliation_*` gauges | Scheduled read-only runs of [sql/river_backlog.sql](sql/river_backlog.sql), [sql/mail_backlog.sql](sql/mail_backlog.sql), [sql/outbox_backlog.sql](sql/outbox_backlog.sql), and [sql/inbox_diagnostics.sql](sql/inbox_diagnostics.sql) plus `river attempt` `overdue_ms` logs |
+| Queue age, leader, and reconciliation gauges | No `messaging_publish_oldest_unresolved_seconds`, `messaging_job_overdue_seconds`, `messaging_quarantine_open` or `messaging_reconciliation_*` gauges | Query the installed River, mail, publisher and Inbox views. Compare with `overdue_ms` in worker logs. |
 | Bearer `401` rejections | [bearer.go](../../internal/platform/identity/bearer/bearer.go) emits `http_server_requests_total{http_response_status_code="401", error_type="unauthorized"}` and `bearer authentication` logs without calling `web.ObserveAccess` | Filter `http_server_requests_total{http_response_status_code="401"}` and LogsQL `content:"bearer authentication"` (`missing`, `ambiguous`, `invalid`, `expired`) |
 | Valkey or Redis display cache | No OTel cache counters in [redis/display](../../internal/platform/redis/display/cache.go) | LogsQL on `<operation>` `outcome` (`cache_hit`, `cache_miss`, `cache_bypass`, `cache_stale`, `cache_failed`, `cache_set_failed`), infrastructure Valkey exporter, and origin DB/RPC panels |
 | Go runtime and build metadata | No `go_goroutines`/`go_memstats_*` or `service.version` in `telemetry.Start` | Infrastructure container/host metrics and deployment image digest metadata attached at the Collector |
@@ -110,7 +124,7 @@ Never treat a pool acquire wait as a broken SQL query, and never raise `MaxConns
    - Watch `rate(db_pool_empty_wait_seconds_total[5m])`, `rate(db_pool_acquire_canceled_total[5m])`, and `db_operations_total{db_phase="acquire", db_outcome="unavailable", db_cause="deadline"}` (`postgres.ErrAcquireTimeout`).
    - Compare `db_operation_duration_seconds_bucket{db_phase="acquire"}` against `write` and `commit`.
 2. **Identify operation errors (caller had a slot, SQL or commit failed):**
-   - Watch `db_operations_total{db_phase!="acquire", db_outcome!="ok"}` grouped by `(db_phase, db_outcome, db_cause)`:
+   - Group technical failures by `(db_phase, db_outcome, db_cause)`. Exclude expected application outcomes such as `not_found` when investigating database errors.
      - `db_cause="57014"` (`QueryCanceled`) or `deadline` on `write`/`lookup`: slow query or lock hold exceeded `SET LOCAL statement_timeout` or request deadline.
      - `db_cause="55P03"` (`LockNotAvailable`): row/table lock wait exceeded `SET LOCAL lock_timeout`.
      - `db_cause=~"40001|40P01"`: serialization failure or deadlock (`ErrCommitAborted`, safe rollback confirmed).
@@ -119,7 +133,7 @@ Never treat a pool acquire wait as a broken SQL query, and never raise `MaxConns
    - Watch `db_commit_outcomes_total{db_outcome="outcome_unknown"}`: the network dropped or timed out after `COMMIT` dispatch.
 3. **Verify persisted state after `outcome_unknown`:**
    - Correlate `op_ref` in sanitized stdout (`content:"postgres" AND op_ref:"<16-hex>"`).
-   - Run [sql/request_receipt_by_op_ref.sql](sql/request_receipt_by_op_ref.sql) inside `BEGIN TRANSACTION READ ONLY` on the primary. A committed row proves the original decision and any transactional River job or Outbox row committed together; an authorized retry under the same `Idempotency-Key` recovers the saved response safely.
+   - In a read-only transaction on the primary, set `app.op_ref` locally and query `diagnostics.request_receipt_by_op_ref` as shown [below](#least-privilege-read-only-sql-access). A short reference helps find a candidate. Confirm identity with the service before acting. An authorized retry with the original key can recover the saved response. Check the actual delivery or publication separately.
 
 ## River and mail: stalled work, exhausted attempts and uncertain delivery
 
@@ -218,4 +232,34 @@ See [Payments guide](../../examples/payments/README.md) and [Inventory guide](..
 
 ## Least-privilege read-only SQL access
 
-All SQL files in `docs/operations/sql/` execute inside `BEGIN TRANSACTION READ ONLY` and omit sensitive columns (`payment_token`, `principal_id`, `request_key`, `intent`, `response`, `original_headers`, `original_payload`, `river_job.args` projection, email addresses, and message bodies). Production environments that separate on-call read access from worker logins should provision a dedicated `<service>_diag_ro` role with only the column-level `SELECT` privileges documented at the top of each `.sql` file and zero `INSERT`, `UPDATE`, `DELETE`, or DDL privileges.
+Install only the selected views in each service database. The schema owner evaluates access to the underlying relations. The diagnostic login receives no membership, no access to the `app` or `migrations` schemas and no grants on underlying tables. Direct grants can expose private fields and invalidate the migration checks. Keep the existing application and worker roles unchanged.
+
+For example, after deploying Invitations with local mail, run this once as the database administrator in the **invitations** database. Start psql in the repository root. Supply authentication to the new login through the environment's secret management. The schema is reserved for these reviewed views.
+
+```sql
+\set ON_ERROR_STOP on
+BEGIN;
+CREATE ROLE invitations_diag_ro LOGIN;
+GRANT CONNECT ON DATABASE invitations TO invitations_diag_ro;
+CREATE SCHEMA diagnostics AUTHORIZATION invitations_migrator;
+SET LOCAL ROLE invitations_migrator;
+SET LOCAL search_path = pg_catalog;
+\i docs/operations/sql/request_receipt_by_op_ref.sql
+\i docs/operations/sql/river_backlog.sql
+\i docs/operations/sql/mail_backlog.sql
+GRANT USAGE ON SCHEMA diagnostics TO invitations_diag_ro;
+GRANT SELECT ON ALL TABLES IN SCHEMA diagnostics TO invitations_diag_ro;
+COMMIT;
+```
+
+The views expose data across the service. They are for authorized operators only. Grant access by view name if responsibilities differ. Use a fresh restricted connection for the investigation. For example, replace the sample reference with the one from the service.
+
+```sql
+BEGIN READ ONLY;
+SET LOCAL app.op_ref = '0123456789abcdef';
+SELECT * FROM diagnostics.request_receipt_by_op_ref;
+SELECT * FROM diagnostics.mail_backlog;
+COMMIT;
+```
+
+For another database, choose its own migrator and diagnostic login, and load only the files for installed tables. Use one publisher definition per database. To update compatible views, rerun the selected definitions as the owning migrator in a transaction with the same search path. Review and grant access to new views explicitly. Before a table change that breaks a view, coordinate its removal and replacement with the migration. Keep existing mail, jobs and receipts intact. Check a fresh read-only session after the change, verify that direct table access fails, and repeat migration verification before resuming service.
