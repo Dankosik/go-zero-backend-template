@@ -15,7 +15,7 @@
       }
     ]
   },
-  "description": "Portable application diagnostics dashboard for Go backend services exporting OTLP/HTTP metrics under Prometheus UnderscoreEscapingWithSuffixes. Metrics show active traffic, failures, pool pressure, and completed job attempts; always verify stalled work, uncertainty, and recovery safety in PostgreSQL and provider evidence.",
+  "description": "Application diagnostics for Go services exporting OTLP/HTTP metrics with Prometheus UnderscoreEscapingWithSuffixes. Load prometheus-rules.yaml in the selected Prometheus server for the alert panels. A first occurrence may leave the traffic rate at zero. Verify stalled work and uncertain outcomes in PostgreSQL and with the provider before acting.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -40,7 +40,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Per-replica GET /readyz 503 responses. Distinguishes a single draining or failing replica using service.instance.id mapped to instance.",
+      "description": "A value of 1 marks a pending or firing GET /readyz 503 alert for this replica. Check whether it is draining. The series ends when the alert clears.",
       "fieldConfig": {
         "defaults": {
           "unit": "short"
@@ -69,12 +69,12 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, instance) (increase(http_server_requests_total{job=~\"$job\", http_route=\"/readyz\", http_response_status_code=\"503\"}[$__rate_interval]))",
-          "legendFormat": "{{job}} {{instance}}",
+          "expr": "ALERTS{job=~\"$job\", alertname=\"BackendReadinessFailing\"}",
+          "legendFormat": "{{job}} {{instance}} {{alertstate}}",
           "refId": "A"
         }
       ],
-      "title": "Readiness Failures (/readyz 503)",
+      "title": "Readiness Alerts (/readyz 503)",
       "type": "timeseries"
     },
     {
@@ -82,7 +82,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Lost PostgreSQL COMMIT replies and HTTP 500 outcome_unknown responses. Verify persisted state by op_ref or app.request_receipt before acting.",
+      "description": "A value of 1 marks a firing alert for a lost COMMIT reply or an HTTP 500 outcome_unknown, including the first occurrence. The series ends when the alert clears. Use op_ref to check the read-only receipt view where available. A missing receipt leaves the outcome unknown.",
       "fieldConfig": {
         "defaults": {
           "unit": "short"
@@ -111,7 +111,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job) (increase(db_commit_outcomes_total{job=~\"$job\", db_outcome=\"outcome_unknown\"}[$__rate_interval]))",
+          "expr": "ALERTS{job=~\"$job\", alertname=\"BackendCommitOutcomeUnknown\", alertstate=\"firing\"}",
           "legendFormat": "db commit unknown ({{job}})",
           "refId": "A"
         },
@@ -120,12 +120,12 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, http_route) (increase(http_server_requests_total{job=~\"$job\", error_type=\"outcome_unknown\"}[$__rate_interval]))",
+          "expr": "ALERTS{job=~\"$job\", alertname=\"BackendHTTPOutcomeUnknown\", alertstate=\"firing\"}",
           "legendFormat": "http unknown ({{job}} {{http_route}})",
           "refId": "B"
         }
       ],
-      "title": "Unknown Commit and HTTP Outcomes",
+      "title": "Unknown Commit and HTTP Outcome Alerts",
       "type": "timeseries"
     },
     {
@@ -133,7 +133,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "River jobs that exhausted max_attempts or panicked across mail, payments, publish (Outbox), and local queues. Zero does not prove no job is stalled or dispatching.",
+      "description": "A value of 1 marks a firing River alert by queue and job kind, including the first exhausted attempt or panic. The series ends when the alert clears. Check durable work even when no alert is active.",
       "fieldConfig": {
         "defaults": {
           "unit": "short"
@@ -162,7 +162,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, job_queue, job_kind) (increase(jobs_attempts_total{job=~\"$job\", job_exhausted=\"true\"}[$__rate_interval]))",
+          "expr": "ALERTS{job=~\"$job\", alertname=\"BackendRiverJobExhausted\", alertstate=\"firing\"}",
           "legendFormat": "exhausted {{job}} {{job_queue}}/{{job_kind}}",
           "refId": "A"
         },
@@ -171,12 +171,12 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, job_queue, job_kind) (increase(jobs_attempts_total{job=~\"$job\", job_outcome=\"panic\"}[$__rate_interval]))",
+          "expr": "ALERTS{job=~\"$job\", alertname=\"BackendRiverJobPanic\", alertstate=\"firing\"}",
           "legendFormat": "panic {{job}} {{job_queue}}/{{job_kind}}",
           "refId": "B"
         }
       ],
-      "title": "River Exhausted Attempts and Panics",
+      "title": "River Alerts for Exhausted Attempts and Panics",
       "type": "timeseries"
     },
     {
@@ -706,7 +706,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Non-acquire PostgreSQL failures broken down by phase (lookup, replay, write, commit, rollback), outcome, and classified cause or SQLSTATE.",
+      "description": "PostgreSQL operation failures by phase, outcome and cause or SQLSTATE. Check pool waits and unknown COMMIT outcomes separately. Normal lookup misses are excluded.",
       "fieldConfig": {
         "defaults": {
           "unit": "ops"
@@ -735,7 +735,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, db_phase, db_outcome, db_cause) (rate(db_operations_total{job=~\"$job\", db_phase!=\"acquire\", db_outcome!=\"ok\"}[$__rate_interval]))",
+          "expr": "sum by (job, db_phase, db_outcome, db_cause) (rate(db_operations_total{job=~\"$job\", db_phase!=\"acquire\", db_outcome=~\"unavailable|timeout|failed\"}[$__rate_interval]))",
           "legendFormat": "{{job}} {{db_phase}} {{db_outcome}} ({{db_cause}})",
           "refId": "A"
         }
@@ -895,7 +895,7 @@
           "language": "markdown",
           "showLineNumbers": false
         },
-        "content": "### What Metrics Cannot Prove\n\nZero rate here **never proves** there is no stalled, uncertain, or missing work:\n\n- **Stopped worker / missing River leader / stranded `dispatching` (with `uncertain_since IS NULL`)**: run `docs/operations/sql/river_backlog.sql` and `docs/operations/sql/mail_backlog.sql`.\n- **Expired mandatory cancellation notice**: River completes the job (`job_outcome=success`); only `mail_backlog.sql` with `app.mandatory_mail_source_kinds` surfaces it.\n- **Outbox & Inbox break**: check `outbox_backlog.sql`, JetStream consumer/stream telemetry, LogsQL (`inbox_quarantined`, `inbox_uncertain`), and `inbox_diagnostics.sql`.\n- **Saga held reservation**: correlate `payments_saga.sql` (Payments DB) with `inventory_saga.sql` (Inventory DB) by `reservation_id` and `outcome_event_id`.\n\n**Never retry an email/charge or release stock from an alert alone.** Use `mail-recover`, `payment-recover`, `outbox/repair`, `inbox-reconcile`, and `inbox-redrive` per `docs/operations/diagnostics.md`.",
+        "content": "### Verify durable work before recovery\n\nA zero rate or a cleared alert leaves the outcome open. Follow the read-only queries in `docs/operations/diagnostics.md`.\n\n- Check River and mail for stalled jobs, stranded sends and expired mandatory notices.\n- Use the producer's Outbox view from `outbox_orders.sql`, `outbox_invitations.sql` or `outbox_payments.sql`. Check JetStream and the receiving Inbox separately.\n- For a held reservation, match Payments and Inventory by tenant, reservation and order. Follow the Payments event ID to the Inbox. Missing evidence leaves the result unknown.\n\n**An alert alone never authorizes another send, a charge or a stock release.**",
         "mode": "markdown"
       },
       "title": "Mandatory DB, Log and Provider Checks",
