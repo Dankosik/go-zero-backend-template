@@ -11,6 +11,8 @@ import (
 	"math"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,7 +36,6 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
@@ -539,91 +540,57 @@ func TestClientIgnoresProxyAndDisablesUnauthorizedRetries(t *testing.T) {
 }
 
 func TestClientIgnoresProxyWithNonLoopbackSubprocess(t *testing.T) {
-	if phase := os.Getenv("TEST_RPCCLIENT_NO_PROXY"); phase != "" {
-		dir := os.Getenv("TEST_RPCCLIENT_TLS_DIR")
-		files := rpctls.TLS{
-			CAFile:   filepath.Join(dir, "ca.pem"),
-			CertFile: filepath.Join(dir, "quotes.test.pem"),
-			KeyFile:  filepath.Join(dir, "quotes.test.key"),
+	if os.Getenv("TEST_RPCCLIENT_NO_PROXY") == "" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestClientIgnoresProxyWithNonLoopbackSubprocess$")
+		cmd.Env = append(os.Environ(), "TEST_RPCCLIENT_NO_PROXY=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("proxy subprocess: %v\n%s", err, out)
 		}
-		if phase == "client" {
-			conn, err := ConnectWorkerTLS("rates", 4096, Target{Target: "192.0.2.1:8443", TimeoutMillis: 150}, files, "server.test")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer conn.Close()
-			ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
-			defer cancel()
-			_, _ = healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{})
-			return
-		}
-		conn, err := grpc.NewClient("passthrough:///192.0.2.1:8443", grpc.WithTransportCredentials(insecure.NewCredentials()))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-		defer cancel()
-		_, _ = healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{})
 		return
 	}
 
-	dir := writeClientPKI(t, time.Now())
-	proxyListener, err := net.Listen("tcp4", "127.0.0.1:0")
+	target, files := startDNSHealthServer(t, "rates.proxy.test", "", nil)
+	var proxyHits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.Host != target {
+			t.Errorf("unexpected proxy request: %s %s", r.Method, r.Host)
+		}
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(proxy.Close)
+	t.Setenv("HTTPS_PROXY", proxy.URL)
+	t.Setenv("https_proxy", proxy.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	conn, err := ConnectWorkerTLS("rates", 4096, Target{Target: target, TimeoutMillis: 1000}, files, "server.test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var proxyHits atomic.Int32
-	proxyDone := make(chan struct{})
-	go func() {
-		defer close(proxyDone)
-		for {
-			c, acceptErr := proxyListener.Accept()
-			if acceptErr != nil {
-				return
-			}
-			proxyHits.Add(1)
-			_ = c.Close()
-		}
-	}()
-	t.Cleanup(func() {
-		_ = proxyListener.Close()
-		<-proxyDone
-	})
-
-	runPhase := func(phase string) {
-		t.Helper()
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestClientIgnoresProxyWithNonLoopbackSubprocess$")
-		proxyURL := "http://" + proxyListener.Addr().String()
-		cmd.Env = append(os.Environ(),
-			"TEST_RPCCLIENT_NO_PROXY="+phase,
-			"TEST_RPCCLIENT_TLS_DIR="+dir,
-			"HTTP_PROXY="+proxyURL,
-			"HTTPS_PROXY="+proxyURL,
-			"http_proxy="+proxyURL,
-			"https_proxy="+proxyURL,
-			"NO_PROXY=",
-			"no_proxy=",
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("phase %s failed: %v\n%s", phase, err, out)
-		}
+	defer conn.Close()
+	if !Ready(t.Context(), conn) || proxyHits.Load() != 0 {
+		t.Fatalf("expected direct mTLS health check, proxy hits = %d", proxyHits.Load())
 	}
 
-	runPhase("client")
-	if got := proxyHits.Load(); got != 0 {
-		t.Fatalf("rpcclient contacted proxy %d times, want 0", got)
+	creds, err := files.Credentials([]string{"server.test"}, x509.ExtKeyUsageClientAuth)
+	if err != nil {
+		t.Fatal(err)
 	}
-	runPhase("control")
-	if got := proxyHits.Load(); got == 0 {
-		t.Fatal("control grpc.NewClient without WithNoProxy did not contact proxy")
+	control, err := grpc.NewClient("dns:///"+target, grpc.WithTransportCredentials(creds), grpc.WithAuthority("server.test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer control.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if Ready(ctx, control) || proxyHits.Load() == 0 {
+		t.Fatal("control client did not reach the rejecting proxy")
 	}
 }
 
-func TestClientDisablesDNSServiceConfigAndRetries(t *testing.T) {
-	const host = "retry.test"
-	const retryTXT = `grpc_config=[{"serviceConfig":{"methodConfig":[{"name":[{}],"retryPolicy":{"maxAttempts":4,"initialBackoff":"0.01s","maxBackoff":"0.02s","backoffMultiplier":1.5,"retryableStatusCodes":["UNAVAILABLE"]}}]}}]`
-
+func startDNSHealthServer(t *testing.T, host, serviceConfig string, intercept grpc.UnaryServerInterceptor) (string, rpctls.TLS) {
+	t.Helper()
 	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -654,8 +621,8 @@ func TestClientDisablesDNSServiceConfigAndRetries(t *testing.T) {
 			switch {
 			case q.Name.String() == host+"." && q.Type == dnsmessage.TypeA:
 				a.Body = &dnsmessage.AResource{A: [4]byte{127, 0, 0, 1}}
-			case q.Name.String() == "_grpc_config."+host+"." && q.Type == dnsmessage.TypeTXT:
-				a.Body = &dnsmessage.TXTResource{TXT: []string{retryTXT}}
+			case serviceConfig != "" && q.Name.String() == "_grpc_config."+host+"." && q.Type == dnsmessage.TypeTXT:
+				a.Body = &dnsmessage.TXTResource{TXT: []string{serviceConfig}}
 			default:
 				msg.RCode = dnsmessage.RCodeNameError
 			}
@@ -686,14 +653,7 @@ func TestClientDisablesDNSServiceConfigAndRetries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var attempts atomic.Int32
-	srv := grpc.NewServer(
-		grpc.Creds(srvCreds),
-		grpc.UnaryInterceptor(func(context.Context, any, *grpc.UnaryServerInfo, grpc.UnaryHandler) (any, error) {
-			attempts.Add(1)
-			return nil, status.Error(codes.Unavailable, "forced unavailable")
-		}),
-	)
+	srv := grpc.NewServer(grpc.Creds(srvCreds), grpc.UnaryInterceptor(intercept))
 	healthpb.RegisterHealthServer(srv, health.NewServer())
 	stopped := make(chan error, 1)
 	go func() { stopped <- srv.Serve(lis) }()
@@ -713,12 +673,23 @@ func TestClientDisablesDNSServiceConfigAndRetries(t *testing.T) {
 		CertFile: filepath.Join(dir, "quotes.test.pem"),
 		KeyFile:  filepath.Join(dir, "quotes.test.key"),
 	}
+	return net.JoinHostPort(host, port), clientFiles
+}
+
+func TestClientDisablesDNSServiceConfigAndRetries(t *testing.T) {
+	const retryTXT = `grpc_config=[{"serviceConfig":{"methodConfig":[{"name":[{}],"retryPolicy":{"maxAttempts":4,"initialBackoff":"0.01s","maxBackoff":"0.02s","backoffMultiplier":1.5,"retryableStatusCodes":["UNAVAILABLE"]}}]}}]`
+	var attempts atomic.Int32
+	target, clientFiles := startDNSHealthServer(t, "retry.test", retryTXT,
+		func(context.Context, any, *grpc.UnaryServerInfo, grpc.UnaryHandler) (any, error) {
+			attempts.Add(1)
+			return nil, status.Error(codes.Unavailable, "forced unavailable")
+		})
 	clientCreds, err := clientFiles.Credentials([]string{"server.test"}, x509.ExtKeyUsageClientAuth)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	control, err := grpc.NewClient("dns:///"+host+":"+port,
+	control, err := grpc.NewClient("dns:///"+target,
 		grpc.WithTransportCredentials(clientCreds),
 		grpc.WithAuthority("server.test"),
 		grpc.WithNoProxy(),
@@ -735,7 +706,7 @@ func TestClientDisablesDNSServiceConfigAndRetries(t *testing.T) {
 	}
 
 	attempts.Store(0)
-	conn, err := ConnectWorkerTLS("rates", 4096, Target{Target: host + ":" + port, TimeoutMillis: 1000}, clientFiles, "server.test")
+	conn, err := ConnectWorkerTLS("rates", 4096, Target{Target: target, TimeoutMillis: 1000}, clientFiles, "server.test")
 	if err != nil {
 		t.Fatal(err)
 	}

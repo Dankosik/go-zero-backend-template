@@ -706,93 +706,60 @@ func TestOpenTrustDistinguishesConfigFromProviderOutage(t *testing.T) {
 }
 
 func TestTrustIgnoresAmbientProxy(t *testing.T) {
-	const nonLoopbackIssuer = "https://192.0.2.1:9443/realms/test"
-	if phase := os.Getenv("TEST_IDENTITY_NO_PROXY"); phase != "" {
-		if phase == "control" {
-			client := &http.Client{
-				Timeout:   300 * time.Millisecond,
-				Transport: &http.Transport{Proxy: http.ProxyFromEnvironment},
-			}
-			if resp, err := client.Get(nonLoopbackIssuer + "/protocol/openid-connect/certs"); err == nil {
-				_ = resp.Body.Close()
-			}
-			return
+	if os.Getenv("TEST_IDENTITY_NO_PROXY") == "" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestTrustIgnoresAmbientProxy$")
+		cmd.Env = append(os.Environ(), "TEST_IDENTITY_NO_PROXY=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("proxy subprocess: %v\n%s", err, out)
 		}
-		key := newSigningKey(t, "proxy-ca")
-		ca := &x509.Certificate{SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true}
-		der, err := x509.CreateCertificate(rand.Reader, ca, ca, &key.private.PublicKey, key.private)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cert, err := x509.ParseCertificate(der)
-		if err != nil {
-			t.Fatal(err)
-		}
-		roots := x509.NewCertPool()
-		roots.AddCert(cert)
-		trust, err := identity.NewTrust(identity.Config{
-			Issuer:          nonLoopbackIssuer,
-			Roots:           roots,
-			RefreshInterval: time.Minute,
-			MaxAge:          2 * time.Minute,
-			Timeout:         150 * time.Millisecond,
-			MaxBytes:        4096,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer trust.Close()
-		_ = trust.Ready(t.Context())
 		return
 	}
 
-	proxyListener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
+	const issuerHost = "issuer.example.com:9443"
+	var proxyHits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.Host != issuerHost {
+			t.Errorf("unexpected proxy request: %s %s", r.Method, r.Host)
+		}
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(proxy.Close)
+	t.Setenv("HTTPS_PROXY", proxy.URL)
+	t.Setenv("https_proxy", proxy.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	issuer := newBearerIssuer(t)
+	origin := strings.TrimSuffix(strings.TrimPrefix(issuer.cfg.Issuer, "https://"), "/realms/test")
+	issuer.cfg.Issuer = "https://" + issuerHost + "/realms/test"
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		switch addr {
+		case issuerHost:
+			addr = origin
+		case proxy.Listener.Addr().String():
+		default:
+			return nil, errors.New("unexpected dial target")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+
+	control := &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, DialContext: dial}}
+	defer control.CloseIdleConnections()
+	if resp, err := control.Get(issuer.cfg.Issuer + "/protocol/openid-connect/certs"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("control client bypassed the proxy")
+	}
+	if proxyHits.Load() != 1 || issuer.requests.Load() != 0 {
+		t.Fatal("control client did not reach only the proxy")
+	}
+
+	trust := issuer.trust(t)
+	trust.SetDialContextForTest(dial)
+	if err := trust.Ready(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	var proxyHits atomic.Int32
-	proxyDone := make(chan struct{})
-	go func() {
-		defer close(proxyDone)
-		for {
-			conn, acceptErr := proxyListener.Accept()
-			if acceptErr != nil {
-				return
-			}
-			proxyHits.Add(1)
-			_ = conn.Close()
-		}
-	}()
-	t.Cleanup(func() {
-		_ = proxyListener.Close()
-		<-proxyDone
-	})
-
-	runPhase := func(phase string) {
-		t.Helper()
-		proxyURL := "http://" + proxyListener.Addr().String()
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestTrustIgnoresAmbientProxy$")
-		cmd.Env = append(os.Environ(),
-			"TEST_IDENTITY_NO_PROXY="+phase,
-			"HTTP_PROXY="+proxyURL,
-			"HTTPS_PROXY="+proxyURL,
-			"http_proxy="+proxyURL,
-			"https_proxy="+proxyURL,
-			"NO_PROXY=",
-			"no_proxy=",
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("proxy subprocess %s failed: %v\n%s", phase, err, out)
-		}
-	}
-
-	runPhase("control")
-	if proxyHits.Load() == 0 {
-		t.Fatal("control client did not contact ambient proxy; test premise invalid")
-	}
-	proxyHits.Store(0)
-	runPhase("trust")
-	if got := proxyHits.Load(); got != 0 {
-		t.Fatalf("Trust contacted ambient proxy %d times", got)
+	if proxyHits.Load() != 1 || issuer.requests.Load() != 1 {
+		t.Fatalf("expected direct JWKS fetch: proxy=%d issuer=%d", proxyHits.Load(), issuer.requests.Load())
 	}
 }
