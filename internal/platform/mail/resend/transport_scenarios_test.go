@@ -247,6 +247,33 @@ func TestResendTransportFreshVsReusedAndHTTP2LostReply(t *testing.T) {
 			t.Fatalf("follow-up send after stale idle close = (%+v, %v) postHits=%d", res, err, postHits.Load())
 		}
 	})
+
+	t.Run("http2_reused_conn_closed_then_dial_refused_stays_unconfirmed", func(t *testing.T) {
+		var sawH2 atomic.Bool
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.ProtoMajor == 2 {
+				sawH2.Store(true)
+			}
+			_, _ = w.Write([]byte(`{"id":"warm-h2","last_event":"delivered"}`))
+		}))
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+
+		client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), secretCanary, 1000)
+		if _, err := client.Retrieve(t.Context(), "warm-h2"); err != nil {
+			t.Fatalf("warmup H2 Retrieve failed: %v", err)
+		}
+		if !sawH2.Load() {
+			t.Fatal("expected HTTP/2 negotiation during warmup")
+		}
+		srv.Close()
+		_, _, err := sendWithTrace(t.Context(), client, sampleProviderRequest("k-h2-closed"))
+		se, ok := errors.AsType[*mailworker.SendError](err)
+		if !ok || se.Kind != mailworker.OutcomeUnconfirmed || !errors.Is(err, mailworker.ErrUnconfirmed) {
+			t.Fatalf("dead H2 reused conn fallback = %v, want OutcomeUnconfirmed", err)
+		}
+	})
 }
 
 func TestResendTransportPreSendRefusalsAndProtocolBounds(t *testing.T) {

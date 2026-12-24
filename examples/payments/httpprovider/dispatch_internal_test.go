@@ -1,7 +1,6 @@
 package httpprovider
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -18,7 +17,22 @@ import (
 	"example.com/backend/examples/payments/provider"
 )
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func newSyntheticClient(rt http.RoundTripper) *Client {
+	return &Client{
+		providerName: defaultProviderName,
+		baseURL:      "https://api.example.test",
+		dedupeScope:  "simpay|https://api.example.test|merchant-01",
+		apiKey:       "synthetic-key",
+		http:         &http.Client{Transport: rt},
+	}
+}
+
 func TestDispatchObservationMonotonicAndFailClosed(t *testing.T) {
+	payload := []byte(`{"merchant_ref":"pay-1"}`)
 	dialErr := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
 	dnsErr := &net.DNSError{Err: "no such host", Name: "api.example.test"}
 	x509Err := x509.UnknownAuthorityError{}
@@ -26,14 +40,24 @@ func TestDispatchObservationMonotonicAndFailClosed(t *testing.T) {
 	tlsRecordErr := tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}
 
 	t.Run("synthetic_getconn_after_write_cannot_erase_prior_attempt", func(t *testing.T) {
-		obs := &dispatchObservation{}
-		tr := obs.clientTrace()
-		tr.GetConn("api.example.test:443")
-		tr.GotConn(httptrace.GotConnInfo{Reused: true})
-		tr.WroteHeaders()
-		tr.GetConn("api.example.test:443")
-
-		err := classifySendError(dialErr, obs)
+		cl := newSyntheticClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if tr := httptrace.ContextClientTrace(r.Context()); tr != nil {
+				if tr.GetConn != nil {
+					tr.GetConn("api.example.test:443")
+				}
+				if tr.GotConn != nil {
+					tr.GotConn(httptrace.GotConnInfo{Reused: true})
+				}
+				if tr.WroteHeaders != nil {
+					tr.WroteHeaders()
+				}
+				if tr.GetConn != nil {
+					tr.GetConn("api.example.test:443")
+				}
+			}
+			return nil, dialErr
+		}))
+		_, err := cl.sendCharge(t.Context(), "pay-1", "att-1", payload)
 		pe, ok := errors.AsType[*provider.Error](err)
 		if !ok || pe.Kind != provider.OutcomeUnconfirmed || !errors.Is(err, payenqueue.ErrUnconfirmed) {
 			t.Fatalf("second GetConn + dialErr after write got %v, want OutcomeUnconfirmed", err)
@@ -53,8 +77,10 @@ func TestDispatchObservationMonotonicAndFailClosed(t *testing.T) {
 			{name: "generic", err: errors.New("transport failed")},
 		} {
 			t.Run(errCase.name, func(t *testing.T) {
-				obs := &dispatchObservation{}
-				got := classifySendError(errCase.err, obs)
+				cl := newSyntheticClient(roundTripFunc(func(*http.Request) (*http.Response, error) {
+					return nil, errCase.err
+				}))
+				_, got := cl.sendCharge(t.Context(), "pay-1", "att-1", payload)
 				pe, ok := errors.AsType[*provider.Error](got)
 				if !ok || pe.Kind != provider.OutcomeUnconfirmed || !errors.Is(got, payenqueue.ErrUnconfirmed) {
 					t.Fatalf("missing trace with %s got %v, want OutcomeUnconfirmed", errCase.name, got)
@@ -65,84 +91,153 @@ func TestDispatchObservationMonotonicAndFailClosed(t *testing.T) {
 
 	t.Run("any_post_connect_signal_or_second_getconn_blocks_pre_send_even_with_dial_error", func(t *testing.T) {
 		for _, tc := range []struct {
-			name  string
-			setup func(*dispatchObservation)
+			name string
+			rt   roundTripFunc
 		}{
 			{
 				name: "got_conn",
-				setup: func(o *dispatchObservation) {
-					tr := o.clientTrace()
-					tr.GetConn("api.example.test:443")
-					tr.GotConn(httptrace.GotConnInfo{})
+				rt: func(r *http.Request) (*http.Response, error) {
+					if tr := httptrace.ContextClientTrace(r.Context()); tr != nil {
+						if tr.GetConn != nil {
+							tr.GetConn("api.example.test:443")
+						}
+						if tr.GotConn != nil {
+							tr.GotConn(httptrace.GotConnInfo{})
+						}
+					}
+					return nil, dialErr
+				},
+			},
+			{
+				name: "wrote_header_field",
+				rt: func(r *http.Request) (*http.Response, error) {
+					if tr := httptrace.ContextClientTrace(r.Context()); tr != nil {
+						if tr.GetConn != nil {
+							tr.GetConn("api.example.test:443")
+						}
+						if tr.WroteHeaderField != nil {
+							tr.WroteHeaderField("Authorization", []string{"Bearer x"})
+						}
+					}
+					return nil, dialErr
 				},
 			},
 			{
 				name: "wrote_headers",
-				setup: func(o *dispatchObservation) {
-					tr := o.clientTrace()
-					tr.GetConn("api.example.test:443")
-					tr.WroteHeaders()
+				rt: func(r *http.Request) (*http.Response, error) {
+					if tr := httptrace.ContextClientTrace(r.Context()); tr != nil {
+						if tr.GetConn != nil {
+							tr.GetConn("api.example.test:443")
+						}
+						if tr.WroteHeaders != nil {
+							tr.WroteHeaders()
+						}
+					}
+					return nil, dialErr
 				},
 			},
 			{
 				name: "wrote_request",
-				setup: func(o *dispatchObservation) {
-					tr := o.clientTrace()
-					tr.GetConn("api.example.test:443")
-					tr.WroteRequest(httptrace.WroteRequestInfo{})
+				rt: func(r *http.Request) (*http.Response, error) {
+					if tr := httptrace.ContextClientTrace(r.Context()); tr != nil {
+						if tr.GetConn != nil {
+							tr.GetConn("api.example.test:443")
+						}
+						if tr.WroteRequest != nil {
+							tr.WroteRequest(httptrace.WroteRequestInfo{})
+						}
+					}
+					return nil, dialErr
 				},
 			},
 			{
 				name: "got_first_response_byte",
-				setup: func(o *dispatchObservation) {
-					tr := o.clientTrace()
-					tr.GetConn("api.example.test:443")
-					tr.GotFirstResponseByte()
+				rt: func(r *http.Request) (*http.Response, error) {
+					if tr := httptrace.ContextClientTrace(r.Context()); tr != nil {
+						if tr.GetConn != nil {
+							tr.GetConn("api.example.test:443")
+						}
+						if tr.GotFirstResponseByte != nil {
+							tr.GotFirstResponseByte()
+						}
+					}
+					return nil, dialErr
 				},
 			},
 			{
 				name: "body_read",
-				setup: func(o *dispatchObservation) {
-					tr := o.clientTrace()
-					tr.GetConn("api.example.test:443")
-					tracker := &bodyReadTracker{r: bytes.NewReader([]byte(`{"k":1}`)), read: &o.bodyRead}
+				rt: func(r *http.Request) (*http.Response, error) {
+					if tr := httptrace.ContextClientTrace(r.Context()); tr != nil && tr.GetConn != nil {
+						tr.GetConn("api.example.test:443")
+					}
 					var buf [1]byte
-					_, _ = tracker.Read(buf[:])
+					_, _ = r.Body.Read(buf[:])
+					return nil, dialErr
 				},
 			},
 			{
 				name: "tls_succeeded",
-				setup: func(o *dispatchObservation) {
-					tr := o.clientTrace()
-					tr.GetConn("api.example.test:443")
-					tr.TLSHandshakeDone(tls.ConnectionState{}, nil)
-					tr.TLSHandshakeDone(tls.ConnectionState{}, x509Err)
+				rt: func(r *http.Request) (*http.Response, error) {
+					if tr := httptrace.ContextClientTrace(r.Context()); tr != nil {
+						if tr.GetConn != nil {
+							tr.GetConn("api.example.test:443")
+						}
+						if tr.TLSHandshakeDone != nil {
+							tr.TLSHandshakeDone(tls.ConnectionState{}, nil)
+							tr.TLSHandshakeDone(tls.ConnectionState{}, x509Err)
+						}
+					}
+					return nil, dialErr
 				},
 			},
 			{
 				name: "multiple_get_conn_attempts",
-				setup: func(o *dispatchObservation) {
-					tr := o.clientTrace()
-					tr.GetConn("api.example.test:443")
-					tr.GetConn("api.example.test:443")
+				rt: func(r *http.Request) (*http.Response, error) {
+					if tr := httptrace.ContextClientTrace(r.Context()); tr != nil && tr.GetConn != nil {
+						tr.GetConn("api.example.test:443")
+						tr.GetConn("api.example.test:443")
+					}
+					return nil, dialErr
 				},
 			},
 			{
-				name:  "zero_get_conn_attempts",
-				setup: func(*dispatchObservation) {},
+				name: "zero_get_conn_attempts",
+				rt: func(*http.Request) (*http.Response, error) {
+					return nil, dialErr
+				},
 			},
 			{
-				name:  "nil_observation",
-				setup: nil,
+				name: "tls_handshake_canceled_stays_unconfirmed",
+				rt: func(r *http.Request) (*http.Response, error) {
+					if tr := httptrace.ContextClientTrace(r.Context()); tr != nil {
+						if tr.GetConn != nil {
+							tr.GetConn("api.example.test:443")
+						}
+						if tr.TLSHandshakeDone != nil {
+							tr.TLSHandshakeDone(tls.ConnectionState{}, context.Canceled)
+						}
+					}
+					return nil, context.Canceled
+				},
+			},
+			{
+				name: "tls_handshake_deadline_stays_unconfirmed",
+				rt: func(r *http.Request) (*http.Response, error) {
+					if tr := httptrace.ContextClientTrace(r.Context()); tr != nil {
+						if tr.GetConn != nil {
+							tr.GetConn("api.example.test:443")
+						}
+						if tr.TLSHandshakeDone != nil {
+							tr.TLSHandshakeDone(tls.ConnectionState{}, context.DeadlineExceeded)
+						}
+					}
+					return nil, context.DeadlineExceeded
+				},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				var obs *dispatchObservation
-				if tc.setup != nil {
-					obs = &dispatchObservation{}
-					tc.setup(obs)
-				}
-				got := classifySendError(dialErr, obs)
+				cl := newSyntheticClient(tc.rt)
+				_, got := cl.sendCharge(t.Context(), "pay-1", "att-1", payload)
 				pe, ok := errors.AsType[*provider.Error](got)
 				if !ok || pe.Kind != provider.OutcomeUnconfirmed || !errors.Is(got, payenqueue.ErrUnconfirmed) {
 					t.Fatalf("%s got %v, want OutcomeUnconfirmed", tc.name, got)
@@ -162,16 +257,22 @@ func TestDispatchObservationMonotonicAndFailClosed(t *testing.T) {
 			{name: "x509_unknown_authority", err: x509Err},
 			{name: "tls_cert_verification", err: tlsVerifyErr},
 			{name: "tls_record_header", err: tlsRecordErr},
+			{name: "scheme_mismatch", err: http.ErrSchemeMismatch},
 			{name: "tls_handshake_done_failed_eof", err: io.EOF, tlsFailed: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				obs := &dispatchObservation{}
-				tr := obs.clientTrace()
-				tr.GetConn("api.example.test:443")
-				if tc.tlsFailed {
-					tr.TLSHandshakeDone(tls.ConnectionState{}, tc.err)
-				}
-				got := classifySendError(tc.err, obs)
+				cl := newSyntheticClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if tr := httptrace.ContextClientTrace(r.Context()); tr != nil {
+						if tr.GetConn != nil {
+							tr.GetConn("api.example.test:443")
+						}
+						if tc.tlsFailed && tr.TLSHandshakeDone != nil {
+							tr.TLSHandshakeDone(tls.ConnectionState{}, tc.err)
+						}
+					}
+					return nil, tc.err
+				}))
+				_, got := cl.sendCharge(t.Context(), "pay-1", "att-1", payload)
 				pe, ok := errors.AsType[*provider.Error](got)
 				if !ok || pe.Kind != provider.OutcomeUnavailablePreSend || !errors.Is(got, payenqueue.ErrProviderUnavailable) {
 					t.Fatalf("%s got %v, want OutcomeUnavailablePreSend", tc.name, got)
