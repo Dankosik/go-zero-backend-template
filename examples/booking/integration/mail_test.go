@@ -336,7 +336,23 @@ func TestBookingMailDelivery(t *testing.T) {
 	if replayID := postRoom("R1", keyR1, http.StatusCreated); replayID != resR1 {
 		t.Fatalf("replay returned %q, want %q", replayID, resR1)
 	}
-	resR2 := postRoom("R2", uuid.NewString(), http.StatusCreated)
+	_, err = admin.Exec(ctx, "CREATE UNIQUE INDEX one_notice_per_kind ON app.mail_deliveries (source_kind)")
+	check(t, err)
+	keyR2 := uuid.NewString()
+	postRoom("R2", keyR2, http.StatusServiceUnavailable)
+	check(t, admin.QueryRow(ctx, `SELECT count(*) = 1 AND bool_and(reservation_id = $1)
+		AND (SELECT count(*) = 1 FROM app.mail_deliveries)
+		AND (SELECT count(*) = 1 FROM app.river_job)
+		FROM app.reservations`, resR1).Scan(&ok))
+	if !ok {
+		t.Fatal("mail collision committed another reservation or changed the first confirmation")
+	}
+	_, err = admin.Exec(ctx, "DROP INDEX app.one_notice_per_kind")
+	check(t, err)
+	resR2 := postRoom("R2", keyR2, http.StatusCreated)
+	if replayID := postRoom("R2", keyR2, http.StatusCreated); replayID != resR2 {
+		t.Fatalf("replay after rollback returned %q, want %q", replayID, resR2)
+	}
 	resR3 := postRoom("R3", uuid.NewString(), http.StatusCreated)
 	resR4 := postRoom("R4", uuid.NewString(), http.StatusCreated)
 

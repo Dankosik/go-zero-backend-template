@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +27,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
+	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/jobs/prepare"
 	"example.com/backend/examples/invitations/jobs/producer"
 	platform "example.com/backend/internal/platform/jobs"
@@ -103,6 +106,68 @@ func (zeroWindowTransport) IdempotencyWindow() time.Duration { return 0 }
 
 func (z zeroWindowTransport) Prepare(req mailworker.ProviderRequest) (mailworker.Outbound, error) {
 	return z.inner.Prepare(req)
+}
+
+func TestInvitationRequiresNewMail(t *testing.T) {
+	cluster := pgtest.Start(t)
+	provisionDelivery(t, cluster, "../jobs")
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, cluster.AdminDSN("invitations"))
+	check(t, err)
+	defer admin.Close(ctx)
+	app, err := postgres.NewPool(ctx, "invitations", cluster.Config("invitations_app"))
+	check(t, err)
+	defer app.Close()
+
+	provider, trust, profile := invitationIssuer(t)
+	team, account := uuid.NewString(), uuid.NewString()
+	_, err = admin.Exec(ctx, "INSERT INTO app.invitation_accounts VALUES ($1,'admin',$2)", provider.Issuer, account)
+	check(t, err)
+	_, err = admin.Exec(ctx, `INSERT INTO app.team_members (team_id,account_id,active,can_invite,can_read_invitations)
+		VALUES ($1,$2,true,true,true)`, team, account)
+	check(t, err)
+	enqueue, err := producer.New()
+	check(t, err)
+	inv := svc.Invitations{DB: app, AfterCreate: enqueue, DeliveryAccessSQL: producer.AccessSQL}
+	check(t, inv.CheckStartup(ctx))
+	service, err := newServiceContext(4096, trust, profile, team, inv)
+	check(t, err)
+	api := mountInvitations(t, service, inv.Ready, new(atomic.Int32))
+	token := provider.Access(t, "admin", "session", profile.Audience)
+	invite := func(key, body string) *http.Request {
+		t.Helper()
+		req := post(t, api, body)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Idempotency-Key", `"`+key+`"`)
+		return req
+	}
+	checkState := func(want int) {
+		t.Helper()
+		expect(t, admin, `SELECT (SELECT count(*) FROM app.invitations) = $1
+			AND (SELECT count(*) FROM app.request_receipt) = $1
+			AND (SELECT count(*) FROM app.mail_deliveries) = $1
+			AND (SELECT count(*) FROM app.river_job) = $1
+			AND count(DISTINCT i.id) = $1
+			FROM app.invitations i
+			JOIN app.request_receipt r ON r.response->>'id' = i.id::text
+			JOIN app.mail_deliveries d ON d.source_id = i.id
+			JOIN app.river_job j ON j.args->>'delivery_id' = d.delivery_id::text`, want)
+	}
+
+	create(t, api, invite(uuid.NewString(), payload))
+	_, err = admin.Exec(ctx, "CREATE UNIQUE INDEX one_notice_per_kind ON app.mail_deliveries (source_kind)")
+	check(t, err)
+	next := uuid.NewString()
+	send(t, api, invite(next, changed), http.StatusInternalServerError, "internal")
+	checkState(1)
+	_, err = admin.Exec(ctx, "DROP INDEX app.one_notice_per_kind")
+	check(t, err)
+	id := create(t, api, invite(next, changed))
+	if replay := create(t, api, invite(next, changed)); replay != id {
+		t.Fatalf("replay after rollback returned %q, want %q", replay, id)
+	}
+	checkState(2)
 }
 
 func TestInvitationDispatch(t *testing.T) {
@@ -296,9 +361,22 @@ func TestInvitationDispatch(t *testing.T) {
 
 	activeDelivery := createInvitationWithCtx(local.WithOperationRef(ctx, opRef), active, "active@example.test")
 	assert(`SELECT metadata->>'op_ref'=$1 FROM app.river_job WHERE args->>'delivery_id'=$2`, opRef, activeDelivery)
+	inserter, err := jobenqueue.NewInserter()
+	check(t, err)
 	txDup, err := app.Begin(ctx)
 	check(t, err)
-	check(t, enqueue(ctx, txDup, active))
+	_, created, err := mailenqueue.RecordTx(ctx, txDup, inserter, mailenqueue.Spec{
+		DeliveryKey:     "invitation:" + active,
+		SourceKind:      producer.SourceKind,
+		SourceID:        active,
+		TemplateName:    producer.TemplateName,
+		TemplateVersion: producer.TemplateV1,
+		SendBy:          time.Now().UTC().Add(producer.SendWindow),
+	})
+	check(t, err)
+	if created {
+		t.Fatal("duplicate delivery key created another invitation email")
+	}
 	check(t, txDup.Commit(ctx))
 	assert("SELECT count(*)=1 FROM app.mail_deliveries WHERE source_id=$1", active)
 	assert("SELECT count(*)=1 FROM app.river_job WHERE queue='mail' AND kind=$1", mailenqueue.Kind)
