@@ -5,9 +5,6 @@ package integration_test
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -39,35 +36,10 @@ type mailBacklogRow struct {
 	effectiveUncertain *time.Time
 	uncertainSince     *time.Time
 	jobState           *string
+	matchedJobID       *int64
 }
 
-func readSQLFile(t *testing.T, relPath string) string {
-	t.Helper()
-	data, err := os.ReadFile(filepath.Join("..", "..", "..", relPath))
-	check(t, err)
-	return string(data)
-}
-
-func splitSQLStatements(sqlText string) []string {
-	var out []string
-	for part := range strings.SplitSeq(sqlText, ";") {
-		var kept []string
-		for line := range strings.Lines(part) {
-			trimmed := strings.TrimSpace(line)
-			if trimmed == "" || strings.HasPrefix(trimmed, "--") {
-				continue
-			}
-			kept = append(kept, line)
-		}
-		stmt := strings.TrimSpace(strings.Join(kept, ""))
-		if stmt != "" {
-			out = append(out, stmt)
-		}
-	}
-	return out
-}
-
-func queryMailBacklogRO(t *testing.T, ctx context.Context, roConn *pgx.Conn, sqlText, mandatoryKinds string) []mailBacklogRow {
+func queryMailBacklogRO(t *testing.T, ctx context.Context, roConn *pgx.Conn, mandatoryKinds string) []mailBacklogRow {
 	t.Helper()
 	tx, err := roConn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	check(t, err)
@@ -76,33 +48,15 @@ func queryMailBacklogRO(t *testing.T, ctx context.Context, roConn *pgx.Conn, sql
 		_, err = tx.Exec(ctx, "SELECT set_config('app.mandatory_mail_source_kinds', $1, true)", mandatoryKinds)
 		check(t, err)
 	}
-	rows, err := tx.Query(ctx, sqlText)
+	rows, err := tx.Query(ctx, `SELECT delivery_id, source_kind, status, cancel_reason, had_uncertain,
+		effective_uncertain, uncertain_since, job_state, matched_job_id FROM diagnostics.mail_backlog`)
 	check(t, err)
 	defer rows.Close()
 	var out []mailBacklogRow
 	for rows.Next() {
-		var (
-			row              mailBacklogRow
-			deliveryKey      string
-			sourceID         string
-			dedupeScope      *string
-			attemptCount     int64
-			firstAttemptedAt *time.Time
-			lastAttemptedAt  *time.Time
-			sendBy           time.Time
-			riverJobID       *int64
-			matchedJobID     *int64
-			jobAttempt       *int
-			maxAttempts      *int
-			opRef            *string
-		)
-		check(t, rows.Scan(
-			&row.deliveryID, &deliveryKey, &row.sourceKind, &sourceID,
-			&row.status, &row.cancelReason, &dedupeScope, &attemptCount,
-			&row.hadUncertain, &row.effectiveUncertain, &row.uncertainSince,
-			&firstAttemptedAt, &lastAttemptedAt, &sendBy, &riverJobID,
-			&matchedJobID, &row.jobState, &jobAttempt, &maxAttempts, &opRef,
-		))
+		var row mailBacklogRow
+		check(t, rows.Scan(&row.deliveryID, &row.sourceKind, &row.status, &row.cancelReason, &row.hadUncertain,
+			&row.effectiveUncertain, &row.uncertainSince, &row.jobState, &row.matchedJobID))
 		out = append(out, row)
 	}
 	check(t, rows.Err())
@@ -165,40 +119,26 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 	check(t, err)
 	defer admin.Close(t.Context())
 
-	_, err = admin.Exec(ctx, `
-		CREATE ROLE mail_diag_ro LOGIN PASSWORD 'diag-readonly-pw';
-		GRANT CONNECT ON DATABASE invitations TO mail_diag_ro;
-		GRANT USAGE ON SCHEMA app TO mail_diag_ro;
-		GRANT SELECT (tenant_id, principal_id, operation, idempotency_key,
-			comparison_version, response_version, http_status, accepted_at)
-			ON app.request_receipt TO mail_diag_ro;
-		GRANT SELECT (expires_at) ON app.river_leader TO mail_diag_ro;
-		GRANT SELECT (id, queue, kind, state, attempt, max_attempts,
-			scheduled_at, attempted_at, finalized_at, metadata, errors, args)
-			ON app.river_job TO mail_diag_ro;
-		GRANT SELECT ON app.mail_deliveries, app.mail_delivery_recovery TO mail_diag_ro;
-	`)
-	check(t, err)
-
-	roCfg, err := pgx.ParseConfig(cluster.AdminDSN("invitations"))
-	check(t, err)
-	roCfg.User = "mail_diag_ro"
-	roCfg.Password = "diag-readonly-pw"
-	roConn, err := pgx.ConnectConfig(ctx, roCfg)
-	check(t, err)
-	defer roConn.Close(t.Context())
-
-	if _, err := roConn.Exec(ctx, "SELECT email FROM app.invitations LIMIT 1"); func() bool {
-		pgErr, ok := errors.AsType[*pgconn.PgError](err)
-		return !ok || pgErr.Code != pgerrcode.InsufficientPrivilege
-	}() {
-		t.Fatalf("expected least-privilege diagnostic role to be denied app.invitations.email, got %v", err)
-	}
-	if _, err := roConn.Exec(ctx, "UPDATE app.mail_deliveries SET status = 'cancelled'"); func() bool {
-		pgErr, ok := errors.AsType[*pgconn.PgError](err)
-		return !ok || pgErr.Code != pgerrcode.InsufficientPrivilege
-	}() {
-		t.Fatalf("expected least-privilege diagnostic role to be denied UPDATE, got %v", err)
+	roConn := pgtest.DiagnosticReader(t, admin, "mail_backlog.sql", "river_backlog.sql", "request_receipt_by_op_ref.sql")
+	for _, stmt := range []string{
+		"SELECT email FROM app.invitations",
+		"SELECT principal_id FROM app.request_receipt",
+		"SELECT idempotency_key FROM app.request_receipt",
+		"SELECT response FROM app.request_receipt",
+		"SELECT args FROM app.river_job",
+		"SELECT errors FROM app.river_job",
+		"SELECT metadata FROM app.river_job",
+		"SELECT last_error_code FROM app.mail_deliveries",
+		"SELECT actor FROM app.mail_delivery_recovery",
+		"SELECT reason FROM app.mail_delivery_recovery",
+		"SELECT evidence_ref FROM app.mail_delivery_recovery",
+		"SELECT dependent_outcome FROM app.mail_delivery_recovery",
+		"UPDATE app.mail_deliveries SET status = 'cancelled'",
+	} {
+		_, err := roConn.Exec(ctx, stmt)
+		if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != pgerrcode.InsufficientPrivilege {
+			t.Fatalf("diagnostic access to %q = %v, want 42501", stmt, err)
+		}
 	}
 
 	appPool, err := postgres.NewPool(ctx, "invitations", cluster.Config("invitations_app"))
@@ -215,10 +155,6 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 	check(t, err)
 	opClient, err := resend.New(mailSrv.OperatorConfig("Invitations <no-reply@example.test>"))
 	check(t, err)
-
-	mailSQL := readSQLFile(t, "docs/operations/sql/mail_backlog.sql")
-	riverStmts := splitSQLStatements(readSQLFile(t, "docs/operations/sql/river_backlog.sql"))
-	receiptSQL := readSQLFile(t, "docs/operations/sql/request_receipt_by_op_ref.sql")
 
 	mailWorker := resendworker.Local{
 		CheckAccess: prepare.CheckSourceAccess,
@@ -278,54 +214,36 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 		check(t, err)
 
 		_, delID := createInvitation(t, "normal-signal@example.test")
+		expect(t, roConn, `SELECT status='pending' AND river_job_id IS NULL AND matched_job_id IS NOT NULL
+			AND job_state='available' FROM diagnostics.mail_backlog WHERE delivery_id=$1`, delID)
+		expect(t, roConn, `SELECT oldest_due IS NOT NULL AND job_count=1 FROM diagnostics.river_backlog
+			WHERE queue='mail' AND job_state='available'`)
 		runWorkerUntil(t, "SELECT status = 'accepted' FROM app.mail_deliveries WHERE delivery_id = $1", delID)
 
-		if rows := queryMailBacklogRO(t, ctx, roConn, mailSQL, "invitation"); len(rows) != 0 {
+		if rows := queryMailBacklogRO(t, ctx, roConn, "invitation"); len(rows) != 0 {
 			t.Fatalf("expected 0 backlog rows for completed delivery, got %+v", rows)
 		}
 
+		expect(t, roConn, "SELECT NOT EXISTS (SELECT FROM diagnostics.request_receipt_by_op_ref)")
 		tx, err := roConn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 		check(t, err)
+		defer func() { _ = tx.Rollback(ctx) }()
 		_, err = tx.Exec(ctx, "SELECT set_config('app.op_ref', $1, true)", scope.Ref())
 		check(t, err)
 		var operation string
 		var compVer, respVer, httpStatus int64
 		var acceptedAt time.Time
-		check(t, tx.QueryRow(ctx, receiptSQL).Scan(&operation, &compVer, &respVer, &httpStatus, &acceptedAt))
+		check(t, tx.QueryRow(ctx, "SELECT * FROM diagnostics.request_receipt_by_op_ref").Scan(&operation, &compVer, &respVer, &httpStatus, &acceptedAt))
 		check(t, tx.Commit(ctx))
 		if operation != "invitations.create" || httpStatus != 201 {
 			t.Fatalf("unexpected op_ref receipt lookup: op=%q status=%d", operation, httpStatus)
 		}
 
-		if len(riverStmts) != 3 {
-			t.Fatalf("expected 3 statements in river_backlog.sql, got %d", len(riverStmts))
-		}
 		var leaderPresent bool
 		var leaderExpires *time.Time
-		check(t, roConn.QueryRow(ctx, riverStmts[0]).Scan(&leaderPresent, &leaderExpires))
-
-		var openRiver int
-		rows, err := roConn.Query(ctx, riverStmts[1])
-		check(t, err)
-		for rows.Next() {
-			openRiver++
-		}
-		rows.Close()
-		check(t, rows.Err())
-		if openRiver != 0 {
-			t.Fatalf("expected 0 open River summary rows after completion, got %d", openRiver)
-		}
-		detailRows, err := roConn.Query(ctx, riverStmts[2])
-		check(t, err)
-		openDetail := 0
-		for detailRows.Next() {
-			openDetail++
-		}
-		detailRows.Close()
-		check(t, detailRows.Err())
-		if openDetail != 0 {
-			t.Fatalf("expected 0 open River detail rows after completion, got %d", openDetail)
-		}
+		check(t, roConn.QueryRow(ctx, "SELECT * FROM diagnostics.river_leader").Scan(&leaderPresent, &leaderExpires))
+		expect(t, roConn, `SELECT NOT EXISTS (SELECT FROM diagnostics.river_backlog)
+			AND NOT EXISTS (SELECT FROM diagnostics.river_jobs)`)
 		counts := collectJobAttempts(t, ctx, reader)
 		if counts["mail|mail_send_v1|success|false"] < 1 {
 			t.Fatalf("expected successful mail job attempt metric, got %v", counts)
@@ -345,17 +263,22 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 		_, err := admin.Exec(ctx, `UPDATE app.mail_deliveries
 			SET status = 'dispatching',
 			    active_attempt_id = gen_random_uuid(),
+			    last_error_code = 'private-legacy-provider-error',
 			    uncertain_since = NULL,
 			    last_attempted_at = now() - interval '30 seconds',
 			    finalized_at = NULL
 			WHERE delivery_id = $1`, delID)
 		check(t, err)
 		_, err = admin.Exec(ctx, `UPDATE app.river_job
-			SET state = 'discarded', finalized_at = now()
+			SET state = 'discarded', finalized_at = now(), metadata = '{"op_ref":"private-legacy-provider-error"}'
 			WHERE id = (SELECT river_job_id FROM app.mail_deliveries WHERE delivery_id = $1)`, delID)
 		check(t, err)
+		expect(t, roConn, `SELECT to_jsonb(d)::text NOT LIKE '%private-legacy-provider-error%'
+			AND to_jsonb(j)::text NOT LIKE '%private-legacy-provider-error%'
+			FROM diagnostics.mail_backlog d JOIN diagnostics.river_jobs j ON j.job_id=d.matched_job_id
+			WHERE d.delivery_id=$1`, delID)
 
-		backlog := queryMailBacklogRO(t, ctx, roConn, mailSQL, "")
+		backlog := queryMailBacklogRO(t, ctx, roConn, "")
 		if len(backlog) != 1 {
 			t.Fatalf("expected 1 stranded dispatching backlog row, got %+v", backlog)
 		}
@@ -367,7 +290,7 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 
 		rep, err := mailrecover.Inspect(ctx, workerPool, delID, recoverHandler)
 		check(t, err)
-		if !rep.HadUncertain || rep.Status != "dispatching" || rep.UncertainSince != nil {
+		if !rep.HadUncertain || rep.Status != "dispatching" || rep.UncertainSince != nil || rep.LastErrorCode != "mail_unknown" {
 			t.Fatalf("unexpected mail-recover inspect report: %+v", rep)
 		}
 
@@ -409,7 +332,7 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 		if mailSrv.Calls() != callsBefore {
 			t.Fatalf("confirm_accepted triggered extra provider POST calls: %d -> %d", callsBefore, mailSrv.Calls())
 		}
-		if rows := queryMailBacklogRO(t, ctx, roConn, mailSQL, "invitation"); len(rows) != 0 {
+		if rows := queryMailBacklogRO(t, ctx, roConn, "invitation"); len(rows) != 0 {
 			t.Fatalf("expected 0 backlog rows after confirm_accepted, got %+v", rows)
 		}
 	})
@@ -425,10 +348,10 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 			t.Fatalf("expired delivery should make 0 provider POSTs, got %d", mailSrv.Calls()-callsBefore)
 		}
 
-		if rows := queryMailBacklogRO(t, ctx, roConn, mailSQL, ""); len(rows) != 0 {
+		if rows := queryMailBacklogRO(t, ctx, roConn, ""); len(rows) != 0 {
 			t.Fatalf("expected optional backlog query to ignore expired notice without mandatory filter, got %+v", rows)
 		}
-		backlog := queryMailBacklogRO(t, ctx, roConn, mailSQL, "invitation")
+		backlog := queryMailBacklogRO(t, ctx, roConn, "invitation")
 		if len(backlog) != 1 || backlog[0].deliveryID != delID || backlog[0].status != "cancelled" ||
 			backlog[0].hadUncertain || backlog[0].cancelReason == nil || *backlog[0].cancelReason != "expired" ||
 			backlog[0].jobState == nil || *backlog[0].jobState != "completed" {
@@ -465,7 +388,7 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 		if mailSrv.Calls() != callsBefore+1 {
 			t.Fatalf("expected exactly 1 provider POST for replacement, got %d", mailSrv.Calls()-callsBefore)
 		}
-		if rows := queryMailBacklogRO(t, ctx, roConn, mailSQL, "invitation"); len(rows) != 0 {
+		if rows := queryMailBacklogRO(t, ctx, roConn, "invitation"); len(rows) != 0 {
 			t.Fatalf("expected 0 backlog rows after replacement accepted, got %+v", rows)
 		}
 	})
@@ -490,35 +413,24 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 		if counts["mail|mail_send_v1|failed|true"] < 1 {
 			t.Fatalf("expected exhausted mail job metric, got %v", counts)
 		}
-		backlog := queryMailBacklogRO(t, ctx, roConn, mailSQL, "invitation")
+		backlog := queryMailBacklogRO(t, ctx, roConn, "invitation")
 		if len(backlog) != 1 || backlog[0].deliveryID != delID || backlog[0].status != "retryable" ||
 			backlog[0].hadUncertain || backlog[0].jobState == nil || *backlog[0].jobState != "discarded" {
 			t.Fatalf("unexpected exhausted 429 backlog row: %+v", backlog)
 		}
-		var (
-			riverJobID   int64
-			riverQueue   string
-			riverKind    string
-			riverState   string
-			riverAttempt int
-			riverMax     int
-			riverSched   time.Time
-			riverAttAt   *time.Time
-			riverFinAt   *time.Time
-			riverOpRef   *string
-			riverLastErr *string
-		)
-		check(t, roConn.QueryRow(ctx, riverStmts[2]).Scan(
-			&riverJobID, &riverQueue, &riverKind, &riverState,
-			&riverAttempt, &riverMax, &riverSched, &riverAttAt,
-			&riverFinAt, &riverOpRef, &riverLastErr,
-		))
-		if riverQueue != "mail" || riverKind != "mail_send_v1" || riverState != "discarded" || riverLastErr == nil || *riverLastErr == "" {
-			t.Fatalf("unexpected river_backlog.sql detail row: queue=%q kind=%q state=%q err=%v", riverQueue, riverKind, riverState, riverLastErr)
-		}
-
 		rep, err := mailrecover.Inspect(ctx, workerPool, delID, recoverHandler)
 		check(t, err)
+		if backlog[0].matchedJobID == nil || *backlog[0].matchedJobID != rep.RiverJobID ||
+			rep.JobState != "discarded" || rep.LastErrorCode != "mail_rate_limited" {
+			t.Fatalf("discarded job mismatch: id=%d state=%q reason=%q", rep.RiverJobID, rep.JobState, rep.LastErrorCode)
+		}
+		expect(t, roConn, `SELECT queue = 'mail' AND kind = 'mail_send_v1'
+			AND job_state = 'discarded' AND attempt = max_attempts FROM diagnostics.river_jobs
+			WHERE job_id = $1`, rep.RiverJobID)
+		expect(t, roConn, `SELECT oldest_due IS NULL FROM diagnostics.river_backlog
+			WHERE queue='mail' AND kind='mail_send_v1' AND job_state='discarded'`)
+		expect(t, admin, `SELECT errors[cardinality(errors)]->>'error'='mail_rate_limited'
+			FROM app.river_job WHERE id=$1`, rep.RiverJobID)
 		retried, err := mailrecover.Run(ctx, workerPool, mailrecover.Approval{
 			ID:                 uuid.NewString(),
 			DeliveryID:         delID,
@@ -536,7 +448,7 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 			t.Fatalf("expected available job after retry, got %+v", retried)
 		}
 		runWorkerUntil(t, "SELECT status = 'accepted' FROM app.mail_deliveries WHERE delivery_id = $1", delID)
-		if rows := queryMailBacklogRO(t, ctx, roConn, mailSQL, "invitation"); len(rows) != 0 {
+		if rows := queryMailBacklogRO(t, ctx, roConn, "invitation"); len(rows) != 0 {
 			t.Fatalf("expected 0 backlog rows after retry accepted, got %+v", rows)
 		}
 	})

@@ -1,12 +1,20 @@
--- Read-only Inbox reconciliation coverage, unverified gaps, and open quarantine cases.
---
--- Minimum privileges:
---   SELECT ON app.inbox_subscription, app.inbox_reconcile_gaps, app.inbox_recovery
---   SELECT (quarantine_id, logical_consumer, stream, stream_generation, stream_sequence,
---           subject, payload_sha256, event_id, failure_class, failure_code,
---           first_seen_at, last_seen_at, attempt_count, recovery_deadline,
---           resolution_state, redrive_id) ON app.inbox_quarantine.
--- Never selects original_headers or original_payload.
+-- Consumer database. Read each view with SELECT * FROM diagnostics.<name>.
+-- View owner needs SELECT on these app columns:
+--   inbox(logical_consumer, event_id, stream, stream_generation, stream_sequence, applied_at)
+--   inbox_subscription(logical_consumer, stream_generation, stream, durable,
+--     subject_filter, start_sequence, through_sequence, pending_sequences,
+--     earliest_deadline, completed_at, duration_ms, pass_count)
+--   inbox_reconcile_gaps(logical_consumer, stream_generation, from_sequence,
+--     to_sequence, detected_at, reason, state)
+--   inbox_quarantine(quarantine_id, logical_consumer, stream, stream_generation,
+--     stream_sequence, subject, event_id, failure_class, failure_code, attempt_count,
+--     first_seen_at, last_seen_at, recovery_deadline, resolution_state, redrive_id)
+--   inbox_recovery(quarantine_id, decision_id, action, result, recorded_at, finished_at)
+CREATE OR REPLACE VIEW diagnostics.inbox_receipts WITH (security_barrier = true) AS
+SELECT logical_consumer, event_id, stream, stream_generation, stream_sequence, applied_at
+FROM app.inbox;
+
+CREATE OR REPLACE VIEW diagnostics.inbox_subscription WITH (security_barrier = true) AS
 SELECT
     s.logical_consumer,
     s.stream_generation,
@@ -23,6 +31,7 @@ SELECT
 FROM app.inbox_subscription AS s
 ORDER BY s.logical_consumer ASC, s.stream_generation ASC;
 
+CREATE OR REPLACE VIEW diagnostics.inbox_reconcile_gaps WITH (security_barrier = true) AS
 SELECT
     g.logical_consumer,
     g.stream_generation,
@@ -34,6 +43,7 @@ FROM app.inbox_reconcile_gaps AS g
 WHERE g.state = 'open'
 ORDER BY g.detected_at ASC;
 
+CREATE OR REPLACE VIEW diagnostics.inbox_quarantine WITH (security_barrier = true) AS
 SELECT
     q.quarantine_id,
     q.logical_consumer,

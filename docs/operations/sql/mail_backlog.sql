@@ -4,22 +4,23 @@
 -- Usage for products with mandatory notices (for example appointment_cancellation):
 --   BEGIN TRANSACTION READ ONLY;
 --   SET LOCAL app.mandatory_mail_source_kinds = 'appointment_cancellation';
---   \i docs/operations/sql/mail_backlog.sql
+--   SELECT * FROM diagnostics.mail_backlog;
 --   COMMIT;
 --
--- Minimum privileges:
---   SELECT ON app.mail_deliveries, app.mail_delivery_recovery
---   SELECT (id, state, attempt, max_attempts, kind, queue, args, metadata) ON app.river_job.
--- Does not export recipient email addresses, templates, bodies, or river_job.args.
--- Use `mail-recover` with `action: inspect` for sanitized last_error_code and eligibility.
+-- View owner needs SELECT on these app columns:
+--   mail_deliveries(delivery_id, source_kind, source_id, status, cancel_reason,
+--     attempt_count, uncertain_since, first_attempted_at, last_attempted_at,
+--     send_by, river_job_id, created_at)
+--   mail_delivery_recovery(delivery_id, action)
+--   river_job(id, state, attempt, max_attempts, kind, queue, args, metadata)
+-- Only mail-recover inspect reports a sanitized last_error_code and eligibility.
+CREATE OR REPLACE VIEW diagnostics.mail_backlog WITH (security_barrier = true) AS
 SELECT
     d.delivery_id,
-    d.delivery_key,
     d.source_kind,
     d.source_id,
     d.status,
     d.cancel_reason,
-    d.dedupe_scope,
     d.attempt_count,
     (
         d.status IN ('dispatching', 'uncertain', 'needs_reconciliation')
@@ -35,7 +36,7 @@ SELECT
     j.state::text AS job_state,
     j.attempt AS job_attempt,
     j.max_attempts,
-    j.metadata ->> 'op_ref' AS op_ref
+    CASE WHEN j.metadata ->> 'op_ref' ~ '^[0-9a-f]{16}$' THEN j.metadata ->> 'op_ref' END AS op_ref
 FROM app.mail_deliveries AS d
 LEFT JOIN LATERAL (
     SELECT
@@ -46,13 +47,10 @@ LEFT JOIN LATERAL (
         rj.metadata
     FROM app.river_job AS rj
     WHERE
-        (d.river_job_id IS NOT NULL AND rj.id = d.river_job_id)
-        OR (
-            d.river_job_id IS NULL
-            AND rj.kind = 'mail_send_v1'
-            AND rj.queue = 'mail'
-            AND rj.args @> jsonb_build_object('delivery_id', d.delivery_id::text)
-        )
+        rj.kind = 'mail_send_v1'
+        AND rj.queue = 'mail'
+        AND (d.river_job_id IS NULL OR rj.id = d.river_job_id)
+        AND rj.args @> jsonb_build_object('delivery_id', d.delivery_id::text)
     ORDER BY rj.id DESC
     LIMIT 1
 ) AS j ON true
