@@ -10,9 +10,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -137,7 +139,12 @@ func TestTrustRejectsIncompleteSettings(t *testing.T) {
 	s := newKeySource(t)
 	for _, issuer := range []string{
 		"", "http://host/realms/test", "https://host", "https://host/realms/", "https://host/realms/test/",
-		"https://host:99999/realms/test", "https://host/realms/../test", "https://host/realms/test?override",
+		"https://host:99999/realms/test", "https://host:09443/realms/test", "https://127.0.0.1:09443/realms/test",
+		"https://0.0.0.0:9443/realms/test", "https://[::]:9443/realms/test",
+		"https://[::ffff:127.0.0.1]:9443/realms/test", "https://224.0.0.1:9443/realms/test",
+		"https://[0:0::1]:9443/realms/test", "https://HOST.test/realms/test",
+		"https://a,b/realms/test", "https://bad_host/realms/test", "https://-bad/realms/test",
+		"https://host/realms/../test", "https://host/realms/test?override",
 		"https://host/realms/test#fragment", "https://user@host/realms/test", "https://host/realms/test%2Fadmin",
 		"https://*/realms/test", "https://host/realms/*",
 	} {
@@ -149,6 +156,20 @@ func TestTrustRejectsIncompleteSettings(t *testing.T) {
 			}
 			t.Errorf("issuer %q: got (%v, %v), want nil and ErrConfig", issuer, trust, err)
 		}
+	}
+	for _, issuer := range []string{
+		"https://127.0.0.1:9443/realms/test",
+		"https://[::1]:9443/realms/test",
+		"https://auth.example.com/realms/prod",
+	} {
+		cfg := s.cfg
+		cfg.Issuer = issuer
+		trust, err := identity.NewTrust(cfg)
+		if err != nil {
+			t.Errorf("valid issuer %q rejected: %v", issuer, err)
+			continue
+		}
+		trust.Close()
 	}
 	for _, change := range []func(*identity.Config){
 		func(c *identity.Config) { c.Roots = nil },
@@ -586,10 +607,12 @@ func TestOpenTrustDistinguishesConfigFromProviderOutage(t *testing.T) {
 	}
 
 	for name, src := range map[string]identity.TrustSource{
-		"empty_issuer": {Issuer: "", CAFile: caFile},
-		"http_issuer":  {Issuer: "http://127.0.0.1:9443/realms/test", CAFile: caFile},
-		"empty_ca":     {Issuer: s.cfg.Issuer, CAFile: ""},
-		"system_ca":    {Issuer: s.cfg.Issuer, CAFile: "system"},
+		"empty_issuer":     {Issuer: "", CAFile: caFile},
+		"http_issuer":      {Issuer: "http://127.0.0.1:9443/realms/test", CAFile: caFile},
+		"empty_ca":         {Issuer: s.cfg.Issuer, CAFile: ""},
+		"blank_ca":         {Issuer: s.cfg.Issuer, CAFile: "   "},
+		"system_ca":        {Issuer: s.cfg.Issuer, CAFile: "system"},
+		"padded_system_ca": {Issuer: s.cfg.Issuer, CAFile: " system "},
 	} {
 		t.Run("validate_"+name, func(t *testing.T) {
 			err := src.Validate()
@@ -680,4 +703,96 @@ func TestOpenTrustDistinguishesConfigFromProviderOutage(t *testing.T) {
 			t.Fatalf("closed trust Ready = %v, want ErrUnavailable", err)
 		}
 	})
+}
+
+func TestTrustIgnoresAmbientProxy(t *testing.T) {
+	const nonLoopbackIssuer = "https://192.0.2.1:9443/realms/test"
+	if phase := os.Getenv("TEST_IDENTITY_NO_PROXY"); phase != "" {
+		if phase == "control" {
+			client := &http.Client{
+				Timeout:   300 * time.Millisecond,
+				Transport: &http.Transport{Proxy: http.ProxyFromEnvironment},
+			}
+			if resp, err := client.Get(nonLoopbackIssuer + "/protocol/openid-connect/certs"); err == nil {
+				_ = resp.Body.Close()
+			}
+			return
+		}
+		key := newSigningKey(t, "proxy-ca")
+		ca := &x509.Certificate{SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true}
+		der, err := x509.CreateCertificate(rand.Reader, ca, ca, &key.private.PublicKey, key.private)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := x509.NewCertPool()
+		roots.AddCert(cert)
+		trust, err := identity.NewTrust(identity.Config{
+			Issuer:          nonLoopbackIssuer,
+			Roots:           roots,
+			RefreshInterval: time.Minute,
+			MaxAge:          2 * time.Minute,
+			Timeout:         150 * time.Millisecond,
+			MaxBytes:        4096,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer trust.Close()
+		_ = trust.Ready(t.Context())
+		return
+	}
+
+	proxyListener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proxyHits atomic.Int32
+	proxyDone := make(chan struct{})
+	go func() {
+		defer close(proxyDone)
+		for {
+			conn, acceptErr := proxyListener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			proxyHits.Add(1)
+			_ = conn.Close()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = proxyListener.Close()
+		<-proxyDone
+	})
+
+	runPhase := func(phase string) {
+		t.Helper()
+		proxyURL := "http://" + proxyListener.Addr().String()
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestTrustIgnoresAmbientProxy$")
+		cmd.Env = append(os.Environ(),
+			"TEST_IDENTITY_NO_PROXY="+phase,
+			"HTTP_PROXY="+proxyURL,
+			"HTTPS_PROXY="+proxyURL,
+			"http_proxy="+proxyURL,
+			"https_proxy="+proxyURL,
+			"NO_PROXY=",
+			"no_proxy=",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("proxy subprocess %s failed: %v\n%s", phase, err, out)
+		}
+	}
+
+	runPhase("control")
+	if proxyHits.Load() == 0 {
+		t.Fatal("control client did not contact ambient proxy; test premise invalid")
+	}
+	proxyHits.Store(0)
+	runPhase("trust")
+	if got := proxyHits.Load(); got != 0 {
+		t.Fatalf("Trust contacted ambient proxy %d times", got)
+	}
 }
