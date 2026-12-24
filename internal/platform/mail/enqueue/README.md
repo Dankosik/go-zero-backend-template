@@ -2,7 +2,9 @@
 
 [Transactional mail](../README.md) · [Mail recovery](../recover/README.md) · [River migrations](../../jobs/migrate/README.md) · [PostgreSQL migrations](../../postgres/migrate/README.md)
 
-`RecordTx` commits a durable delivery record in `app.mail_deliveries` and a `mail_send_v1` River job in the `mail` queue on the caller's `pgx.Tx`. `AccessSQL` verifies the runtime login's River and `INSERT` column privileges at startup and readiness.
+`RecordTx` inserts a delivery in `app.mail_deliveries` and a `mail_send_v1` River job in the `mail` queue on the caller's `pgx.Tx`. The caller commits both with the business change. Roll back on any error. Give each notice its own `delivery_key`. A confirmation and a cancellation can share a `source_id`. Repeating a key returns `created=false` and enqueues no new job.
+
+The application login can insert deliveries without reading them. PostgreSQL [requires `SELECT` on conflict target columns](https://www.postgresql.org/docs/18/sql-insert.html), so `RecordTx` uses `ON CONFLICT DO NOTHING` without a target. Run final migration verification after every schema change and before admitting writers. It rejects extra unique indexes and exclusion constraints that could suppress a different notice. `AccessSQL` checks River and column privileges at startup and readiness. It cannot detect later changes to constraints. If the operation requires a new notice, roll back on `created=false`.
 
 ## Portable schema and verification
 
@@ -13,7 +15,7 @@ Copy [schema.sql](schema.sql) directly into `migrations/` alongside [jobs/migrat
 | Database role profile | `INSERT` (7 enqueue columns) on `app.mail_deliveries` | `SELECT`, `UPDATE` (16 state columns) on `app.mail_deliveries` |
 | --- | --- | --- |
 | `app,worker` (local mail) | `<owner>_app` (from `enqueue/schema.sql`) and `<owner>_worker` (from `recover/schema.sql` for `reissue`) | `<owner>_worker` |
-| `worker` (event-driven mail) | `<owner>_worker` | `<owner>_worker` |
+| `worker` (event-driven mail) | `<owner>_worker` (from `recover/schema.sql`) | `<owner>_worker` |
 
 When final verification runs (every CLI and `--release` run), [jobs/migrate.River](../../jobs/migrate/mail.go) automatically checks both `app.mail_deliveries` and `app.mail_delivery_recovery` for ownership, logged storage, columns, defaults, primary/unique/foreign keys, validated non-deferrable check constraints (including the pending invariant), required indexes, and exact `aclexplode` grants for the declared `Roles`. Any missing column privilege or extra privilege—such as `INSERT (status)` on the worker, `PUBLIC` access, or `WITH GRANT OPTION`—fails with `migration_postconditions`.
 

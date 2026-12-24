@@ -10,9 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -188,6 +186,16 @@ func TestMailAndReceiptPostconditions(t *testing.T) {
 					restore: []string{"ALTER TABLE app.mail_deliveries ADD CONSTRAINT mail_deliveries_delivery_key_key UNIQUE (delivery_key)"},
 				},
 				{
+					name:    "exclude_second_delivery_for_source",
+					apply:   []string{"ALTER TABLE app.mail_deliveries ADD CONSTRAINT one_per_source EXCLUDE USING btree (source_id WITH =)"},
+					restore: []string{"ALTER TABLE app.mail_deliveries DROP CONSTRAINT one_per_source"},
+				},
+				{
+					name:    "exclude_second_recovery_for_delivery",
+					apply:   []string{"ALTER TABLE app.mail_delivery_recovery ADD CONSTRAINT one_per_delivery EXCLUDE USING btree (delivery_id WITH =)"},
+					restore: []string{"ALTER TABLE app.mail_delivery_recovery DROP CONSTRAINT one_per_delivery"},
+				},
+				{
 					name:    "drop_attempt_count_default",
 					apply:   []string{"ALTER TABLE app.mail_deliveries ALTER COLUMN attempt_count DROP DEFAULT"},
 					restore: []string{"ALTER TABLE app.mail_deliveries ALTER COLUMN attempt_count SET DEFAULT 0"},
@@ -317,6 +325,45 @@ func TestMailAndReceiptPostconditions(t *testing.T) {
 				if reapplied != 0 {
 					t.Fatalf("restore pending invariant in %s: got applied=%d, want 0", variant.name, reapplied)
 				}
+			})
+
+			t.Run("two_notices_for_one_source", func(t *testing.T) {
+				writer := connect(t, c.DSN(variant.inserter))
+				if variant.inserter != variant.worker {
+					deny(t, writer, "SELECT delivery_key FROM app.mail_deliveries")
+				}
+				inserter, err := jobenqueue.NewInserter()
+				check(t, err)
+				source := uuid.NewString()
+				sendBy := time.Now().UTC().Add(time.Hour)
+				for _, notice := range []struct {
+					kind    string
+					created bool
+				}{{"confirmation", true}, {"confirmation", false}, {"cancellation", true}} {
+					check(t, pgx.BeginFunc(ctx, writer, func(tx pgx.Tx) error {
+						_, created, err := mailenqueue.RecordTx(ctx, tx, inserter, mailenqueue.Spec{
+							DeliveryKey:     notice.kind + ":" + source,
+							SourceKind:      notice.kind,
+							SourceID:        source,
+							TemplateName:    notice.kind,
+							TemplateVersion: 1,
+							SendBy:          sendBy,
+						})
+						if err != nil {
+							return err
+						}
+						if created != notice.created {
+							return fmt.Errorf("%s created=%t, want %t", notice.kind, created, notice.created)
+						}
+						return nil
+					}))
+				}
+				assertSQL(t, ctx, admin, `SELECT count(*) = 2 AND count(j.id) = 2
+					AND count(DISTINCT d.delivery_id) = 2
+					FROM app.mail_deliveries d
+					LEFT JOIN app.river_job j ON j.args->>'delivery_id' = d.delivery_id::text
+						AND j.queue = 'mail' AND j.kind = 'mail_send_v1'
+					WHERE d.source_id = $1`, source)
 			})
 		})
 	}
@@ -471,6 +518,12 @@ AND to_regclass('app.mail_delivery_recovery') IS NOT NULL;
 		}
 		assert(t, admin, "SELECT NOT has_any_column_privilege('mailer_app', 'app.mail_deliveries', 'SELECT,INSERT,UPDATE') AND NOT has_any_column_privilege('mailer_app', 'app.river_job', 'SELECT,INSERT,UPDATE')")
 
+		t.Run("reordered_recovery_columns", func(t *testing.T) {
+			sql(t, admin, "ALTER TABLE app.mail_delivery_recovery DROP COLUMN river_job_id, ADD COLUMN river_job_id bigint")
+			_, err := migrate.Run(ctx, opts)
+			check(t, err)
+		})
+
 		sql(t, admin, "GRANT INSERT (status) ON app.mail_deliveries TO mailer_worker")
 		if _, err := migrate.Run(ctx, opts); !errors.Is(err, migrate.ErrPostconditions) {
 			t.Fatalf("expected ErrPostconditions after mailer_worker INSERT(status), got %v", err)
@@ -609,6 +662,11 @@ GRANT SELECT, INSERT ON app.mail_delivery_recovery TO reconly_worker;
 				name:    "extra_unique_index",
 				apply:   []string{"SET ROLE recchk_migrator; CREATE UNIQUE INDEX receipt_global_key ON app.request_receipt (idempotency_key); RESET ROLE"},
 				restore: []string{"DROP INDEX app.receipt_global_key"},
+			},
+			{
+				name:    "exclude_key_across_scopes",
+				apply:   []string{"ALTER TABLE app.request_receipt ADD CONSTRAINT global_key EXCLUDE USING btree (idempotency_key WITH =)"},
+				restore: []string{"ALTER TABLE app.request_receipt DROP CONSTRAINT global_key"},
 			},
 			{
 				name: "weakened_pk",
@@ -959,43 +1017,6 @@ GRANT SELECT, INSERT ON app.request_receipt TO recwork_worker;
 			t.Fatalf("reapplied=%d, want 0", reapplied)
 		}
 	})
-}
-
-func ordersRelease(t *testing.T, c *pgtest.Cluster, root, rev string) func() *exec.Cmd {
-	t.Helper()
-	const owner = "orders"
-	cmd := c.MigrationFrom(t, fixture+"/orders", root, owner)
-	plan := exec.CommandContext(t.Context(), cmd.Path, "--plan")
-	plan.Dir = root
-	raw, err := plan.Output()
-	check(t, err)
-	var m map[string]any
-	check(t, json.Unmarshal(raw, &m))
-
-	entries, err := os.ReadDir(filepath.Join(root, "migrations"))
-	check(t, err)
-	var files []map[string]any
-	for _, entry := range entries {
-		verText, _, _ := strings.Cut(entry.Name(), "_")
-		ver, err := strconv.Atoi(verText)
-		check(t, err)
-		files = append(files, map[string]any{
-			"name":    entry.Name(),
-			"version": ver,
-			"sha256":  hash(read(t, filepath.Join(root, "migrations", entry.Name()))),
-		})
-	}
-	image := hash([]byte("clinic-image-" + rev))
-	m["owner"], m["target"], m["revision"], m["image"] = owner, owner+"/"+owner, rev, image
-	m["binary"], m["check"], m["files"] = hash(read(t, cmd.Path)), hash(read(t, filepath.Join(root, "verify.sql"))), files
-	data, err := json.Marshal(m)
-	check(t, err)
-	write(t, filepath.Join(root, "manifest.json"), string(data))
-	return func() *exec.Cmd {
-		runCmd := c.MigrationFrom(t, fixture+"/orders", root, owner)
-		runCmd.Args = append(runCmd.Args, "--release", rev, image, hash(data))
-		return runCmd
-	}
 }
 
 func TestPopulatedMailUpgradeInterruption(t *testing.T) {

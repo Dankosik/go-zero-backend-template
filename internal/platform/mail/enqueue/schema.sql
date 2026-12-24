@@ -64,11 +64,6 @@ BEGIN
             'GRANT INSERT (delivery_id, delivery_key, source_kind, source_id, template_name, template_version, send_by) ON app.mail_deliveries TO %I',
             app_role
         );
-    ELSE
-        EXECUTE format(
-            'GRANT INSERT (delivery_id, delivery_key, source_kind, source_id, template_name, template_version, send_by) ON app.mail_deliveries TO %I',
-            worker_role
-        );
     END IF;
     EXECUTE format(
         'GRANT SELECT, UPDATE (status, dedupe_scope, request_sha256, active_attempt_id, attempt_count, first_attempted_at, last_attempted_at, uncertain_since, provider_name, provider_message_id, provider_replayed, cancel_reason, last_error_code, river_job_id, accepted_at, finalized_at) ON app.mail_deliveries TO %I',
