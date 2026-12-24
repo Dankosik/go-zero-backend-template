@@ -6,7 +6,13 @@ Use the single [Dockerfile](Dockerfile) and [`.dockerignore`](../.dockerignore) 
 
 ## Quick check in this repository
 
-Run these commands from the repository root:
+Run the image check from the repository root.
+
+```sh
+bash dev/smoke_image.sh
+```
+
+To run Standalone in the foreground, pass the mounted configuration path explicitly. Use Ctrl+C to stop the server.
 
 ```sh
 docker build -f build/Dockerfile -t standalone .
@@ -14,11 +20,9 @@ docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   --network none \
   --mount "type=bind,src=$PWD/examples/standalone/etc/standalone.yaml,dst=/config/service.yaml,readonly" \
   standalone -f /config/service.yaml
-
-bash dev/smoke_image.sh
 ```
 
-The default `TARGET` is `./examples/standalone/cmd/standalone`. [`dev/smoke_image.sh`](../dev/smoke_image.sh) verifies:
+The default `TARGET` is `./examples/standalone/cmd/standalone`. [`dev/smoke_image.sh`](../dev/smoke_image.sh) uses the [HTTP probes](../tests/fixtures/probe/testdata/images/smoke_test.go) to check these images.
 
 1. **Standalone** (`./examples/standalone/cmd/standalone`): user `65532:65532`, `ENTRYPOINT ["/app"]`, empty `CMD`, read-only `/config/service.yaml` mount, HTTP probe responses, log redaction and clean `SIGTERM` exit (`exited 0 false`).
 2. **One-shot migrator** (`./examples/invitations/cmd/migrate`): `--plan`, `--check` and zero-argument launch without `--entrypoint` (exits `1` with `postgres_config` rather than `2` / `migration_usage`, confirming no `-f /config/service.yaml` default is passed).
@@ -54,31 +58,7 @@ Why `services/<name>/` is the supported product layout:
 
 Copy `build/Dockerfile` and `.dockerignore` from this repository into the product root. Match the `golang:<version>-bookworm` builder image in `build/Dockerfile` to the `go` directive in the product's `go.mod`.
 
-Run `goctl` in an isolated staging workspace whenever `services/<name>/<name>.api` changes, and copy **only** `internal/handler/routes.go` and `internal/types/types.go` back. Keeping `$stage/mod`, `$stage/home` and `$stage/tmp` separate prevents Go from ignoring `go.mod` in a `TMPDIR` root, prevents `goctl` v1.11.0 from failing under `GOWORK=off` or symlinked `/tmp` paths, and never overwrites handwritten handlers or custom `svc`/`config`/`cmd` files:
-
-```bash
-# Run from the product module root with goctl v1.11.0 on PATH.
-name=appointments
-svc="services/$name"
-
-stage=$(mktemp -d)
-stage=$(cd "$stage" && pwd -P)
-mkdir -p "$stage/mod/$svc" "$stage/home" "$stage/tmp"
-cp "$svc/$name.api" "$stage/mod/$svc/"
-awk '/^(module|go) /' go.mod > "$stage/mod/go.mod"
-(
-  cd "$stage/mod"
-  GOWORK=off go work init .
-  HOME="$stage/home" TMPDIR="$stage/tmp" GOWORK="$stage/mod/go.work" GOENV=off \
-    goctl api go --api "$svc/$name.api" --dir "$svc"
-)
-mkdir -p "$svc/internal"/{handler,types}
-cp "$stage/mod/$svc/internal/handler/routes.go" "$svc/internal/handler/"
-cp "$stage/mod/$svc/internal/types/types.go" "$svc/internal/types/"
-rm -rf "$stage"
-```
-
-The same staging block works unchanged for `svc="examples/<name>"` or a single-service root module (`svc="."`).
+After changing `services/appointments/appointments.api`, set `name=appointments` and `svc=services/appointments` in Bash at the product root. Follow [Regenerate HTTP routes and types](../docs/development/README.md#regenerate-http-routes-and-types). The recipe stages goctl in a temporary module and copies only `internal/handler/routes.go` and `internal/types/types.go` after both are available. The product keeps its handwritten handlers, configuration and commands.
 
 ## Build context rules (`.dockerignore`)
 
@@ -106,6 +86,8 @@ docker image inspect -f '{{.ID}} user={{.Config.User}} entrypoint={{json .Config
 
 ## Process matrix
 
+The image supplies no arguments. With no arguments the migrator applies local migrations. The Invitations API and mail recovery command require `-f`. The [worker](../examples/invitations/jobs/cmd/worker/main.go) defaults to `examples/invitations/jobs/cmd/worker/worker.yaml`, Standalone to `examples/standalone/etc/standalone.yaml` and the RPC examples to `examples/rpc/<name>/etc/<name>.yaml`. Those files are absent from the runtime image. Pass the mounted paths explicitly.
+
 | Process | `TARGET` | Container args | Working dir and read-only mounts | Env vars | Health and shutdown |
 | --- | --- | --- | --- | --- | --- |
 | Protected API | `./services/<name>/cmd/api` | `-f /config/api.yaml` | `/config` (YAML, TLS cert/key, CA, app password file) | None (`PG*` forbidden) | HTTPS `GET /livez`, `GET /readyz`; `SIGTERM` drains and exits `0` |
@@ -119,7 +101,7 @@ docker image inspect -f '{{.ID}} user={{.Config.User}} entrypoint={{json .Config
 
 ## Run hardened containers
 
-Always run containers with `--read-only --cap-drop=ALL --security-opt=no-new-privileges` and read-only mounts readable by UID/GID `65532`.
+Always run containers with `--read-only --cap-drop=ALL --security-opt=no-new-privileges` and read-only mounts readable by UID/GID `65532`. Set `PRODUCT_NET` to the product network and `MIGRATOR_CONFIG`, `API_CONFIG`, `WORKER_CONFIG` and `RECOVER_CONFIG` to the absolute host configuration directories for the processes you run.
 
 ### 1. Run migrations before granting runtime `CONNECT`
 
@@ -132,11 +114,11 @@ docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
 
 # Local / staging migration run (no manifest.json in /work)
 docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
-  --network <product-net> \
+  --network "${PRODUCT_NET:?}" \
   -w /work \
   --mount "type=bind,src=$PWD/services/appointments/migrations,dst=/work/migrations,readonly" \
   --mount "type=bind,src=$PWD/services/appointments/verify.sql,dst=/work/verify.sql,readonly" \
-  --mount "type=bind,src=/path/to/migrator-config,dst=/config,readonly" \
+  --mount "type=bind,src=${MIGRATOR_CONFIG:?},dst=/config,readonly" \
   -e DATA_ADDRESS=postgres:5432 \
   -e DATA_CA_FILE=/config/ca.crt \
   -e DATA_PASSWORD_FILE=/config/migrator.pass \
@@ -149,29 +131,62 @@ For release mode, place the operator-approved `manifest.json` in the read-only `
 
 ```sh
 docker run -d --read-only --cap-drop=ALL --security-opt=no-new-privileges \
-  --network <product-net> \
-  --mount "type=bind,src=/path/to/api-config,dst=/config,readonly" \
+  --network "${PRODUCT_NET:?}" \
+  --mount "type=bind,src=${API_CONFIG:?},dst=/config,readonly" \
   appointments-api:local -f /config/api.yaml
 
 docker run -d --read-only --cap-drop=ALL --security-opt=no-new-privileges \
-  --network <product-net> \
-  --mount "type=bind,src=/path/to/worker-config,dst=/config,readonly" \
+  --network "${PRODUCT_NET:?}" \
+  --mount "type=bind,src=${WORKER_CONFIG:?},dst=/config,readonly" \
   appointments-worker:local -f /config/worker.yaml
 ```
 
 ### 3. Run operator mail recovery with a private approval file
 
-`mail-recover` rejects approval files with any group or other permission bits (`mode & 0077 != 0`). Mount the approval file read-only with mode `0400` or `0600` owned by `65532:65532` (for example from a Kubernetes Secret with `defaultMode: 0400` and `fsGroup`/`runAsUser: 65532`, or a staged Docker volume). Keep the worker's `sending_access` key out of the recovery mount; supply a separate read-only operator key only when verifying via provider `GET`:
+For `inspect`, mount only `recover.yaml`, the PostgreSQL CA and worker password under `/config`. Omit both `Mail` and `OperatorMail`. The [recovery command](../internal/platform/mail/recover/resendcmd/command.go) needs no provider key for this operation. Use the actual database owner, TLS hostname and operator identity in `recover.yaml`.
 
-```sh
-docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
-  --network <product-net> \
-  --mount "type=bind,src=/path/to/recover-config,dst=/config,readonly" \
-  --volume <private-approval-volume>:/private:ro \
-  appointments-mail-recover:local -f /config/recover.yaml
+```yaml
+Postgres:
+  Address: postgres:5432
+  Database: appointments
+  User: appointments_worker
+  PasswordFile: /config/worker.pass
+  CAFile: /config/ca.crt
+  MaxConns: 2
+Operator: oncall-1
+ApprovalFile: /private/approval.json
 ```
 
-See [mail recovery](../internal/platform/mail/recover/README.md) for the approval schema and decision matrix.
+Set `APPROVAL_FILE` to the approved JSON on the host. Use a fresh decision ID, the actual delivery ID and an actor matching `Operator`.
+
+```json
+{
+  "decision_id": "10000000-0000-4000-8000-000000000001",
+  "delivery_id": "20000000-0000-4000-8000-000000000002",
+  "action": "inspect",
+  "actor": "oncall-1",
+  "reason": "triage unresolved delivery"
+}
+```
+
+The [loader](../internal/platform/recovery/config.go) rejects any group or other permission bits, including `0440`. Verify that the mounted regular file is readable by UID `65532` with mode `0400` or `0600`. On a Linux Docker host without UID remapping, an administrator can stage the file in a fresh private directory and bind it read-only.
+
+```sh
+(
+  set -e
+  private=$(mktemp -d) || exit 1
+  : "${private:?}"
+  trap 'rm -f -- "$private/approval.json"; rmdir -- "$private"' EXIT
+  install -o 65532 -g 65532 -m 0400 "${APPROVAL_FILE:?}" "$private/approval.json"
+  docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+    --network "${PRODUCT_NET:?}" \
+    --mount "type=bind,src=${RECOVER_CONFIG:?},dst=/config,readonly" \
+    --mount "type=bind,src=$private/approval.json,dst=/private/approval.json,readonly" \
+    appointments-mail-recover:local -f /config/recover.yaml
+)
+```
+
+Retain the original approval and report under the operator's audit policy. See [mail recovery](../internal/platform/mail/recover/README.md) for other actions and their credential requirements.
 
 ### 4. Run the representative local RPC pair (`quotes` and `rates`)
 
@@ -190,7 +205,10 @@ rates=$(docker run -d --read-only --cap-drop=ALL --security-opt=no-new-privilege
   --network "container:$quotes" \
   --mount "type=bind,src=$PWD/examples/rpc/rates/etc/rates.yaml,dst=/config/rates.yaml,readonly" \
   rpc-rates:local -f /config/rates.yaml)
+printf 'Quotes %s\nRates %s\n' "$quotes" "$rates"
 ```
+
+When finished, run `docker stop "$rates" "$quotes"` and `docker rm "$rates" "$quotes"` in the same shell.
 
 For cross-host or cross-container production RPC, use mTLS (`peer.NewTLSServer` and `rpcclient.ConnectTLS`) with separate per-service certificates and allowed peer identities instead of `Profile: local`.
 

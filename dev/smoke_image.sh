@@ -35,24 +35,30 @@ stop_clean() {
 
 options=(--read-only --cap-drop=ALL --security-opt=no-new-privileges)
 
+run_probe() {
+  local test_name="$1" image="$2" cid="$3"
+  shift 3
+  docker run --rm "${options[@]}" --network "container:$cid" \
+    --mount "type=bind,src=$scratch/probe,dst=/probe,readonly" \
+    "$@" --entrypoint /probe "$image" -test.run="^${test_name}$" -test.timeout=30s -test.v | tee "$scratch/probe.log"
+  grep -q "^--- PASS: $test_name (" "$scratch/probe.log"
+  if grep -q -- '--- SKIP:' "$scratch/probe.log"; then return 1; fi
+}
+
 # 1. Default build (Standalone)
 docker build --iidfile "$scratch/standalone.id" -f build/Dockerfile .
 standalone_image=$(<"$scratch/standalone.id")
 check_image "$standalone_image"
 arch=$(docker image inspect -f '{{.Architecture}}' "$standalone_image")
 GOWORK=off GOENV=off GOFLAGS="" GOTOOLCHAIN=local GOOS=linux GOARCH="$arch" CGO_ENABLED=0 \
-  go test -c -o "$scratch/probe" ./tests/fixtures/probe/testdata/standalone
+  go test -c -o "$scratch/probe" ./tests/fixtures/probe/testdata/images
 
 app=$(docker run -d "${options[@]}" --network none \
   --mount "type=bind,src=$PWD/examples/standalone/etc/standalone.yaml,dst=/config/service.yaml,readonly" \
   "$standalone_image" -f /config/service.yaml)
 containers+=("$app")
-docker run --rm "${options[@]}" --network "container:$app" \
-  --mount "type=bind,src=$scratch/probe,dst=/probe,readonly" \
-  -e SMOKE_ADDR=127.0.0.1:8082 -e SMOKE_MODE=healthy -e 'SMOKE_PEERS={}' \
-  --entrypoint /probe "$standalone_image" -test.timeout=30s -test.v | tee "$scratch/probe.log"
-grep -q '^--- PASS: TestSmoke (' "$scratch/probe.log"
-if grep -q -- '--- SKIP:' "$scratch/probe.log"; then exit 1; fi
+run_probe TestSmoke "$standalone_image" "$app" \
+  -e SMOKE_ADDR=127.0.0.1:8082 -e SMOKE_MODE=healthy -e 'SMOKE_PEERS={}'
 stop_clean "$app"
 logs=$(docker logs "$app" 2>&1)
 [[ "$logs" != *smoke-sensitive-probe* ]]
@@ -80,130 +86,29 @@ docker build --iidfile "$scratch/quotes.id" -f build/Dockerfile \
 quotes_image=$(<"$scratch/quotes.id")
 check_image "$quotes_image"
 
-cat >"$scratch/rpc_probe.go" <<'EOF'
-package main
-
-import (
-	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
-	"os"
-	"strings"
-	"time"
-)
-
-func must(cond bool, msg string) {
-	if !cond {
-		fmt.Fprintln(os.Stderr, msg)
-		os.Exit(1)
-	}
+probe_quotes() {
+  run_probe TestQuotes "$quotes_image" "$quotes" \
+    -e SMOKE_ADDR=127.0.0.1:8080 -e "SMOKE_MODE=$1" \
+    -e 'SMOKE_PEERS={"rates":"127.0.0.1:8081"}' -e SMOKE_OUTAGE=rates
 }
-
-func get(c *http.Client, url string) (int, []byte) {
-	resp, err := c.Get(url)
-	if err != nil {
-		return 0, nil
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	return resp.StatusCode, body
-}
-
-func post(c *http.Client, url, payload string) (int, string, []byte) {
-	resp, err := c.Post(url, "application/json", strings.NewReader(payload))
-	must(err == nil, fmt.Sprintf("post %s: %v", url, err))
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	must(err == nil, fmt.Sprintf("read %s: %v", url, err))
-	return resp.StatusCode, resp.Header.Get("Content-Type"), body
-}
-
-func waitReady(c *http.Client, url string, want int) {
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if st, _ := get(c, url); st == want {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	fmt.Fprintf(os.Stderr, "timed out waiting for %s status %d\n", url, want)
-	os.Exit(1)
-}
-
-func checkProblem(status int, ct string, body []byte, wantStatus int, wantCode string) {
-	must(status == wantStatus, fmt.Sprintf("want status %d, got %d (%s)", wantStatus, status, body))
-	must(strings.HasPrefix(ct, "application/problem+json"), fmt.Sprintf("unexpected media type %q", ct))
-	var p struct {
-		Code   string `json:"code"`
-		Status int    `json:"status"`
-	}
-	must(json.Unmarshal(body, &p) == nil && p.Code == wantCode && p.Status == wantStatus,
-		fmt.Sprintf("want problem %q/%d, got %s", wantCode, wantStatus, body))
-}
-
-func main() {
-	base := "http://127.0.0.1:8080"
-	client := &http.Client{Timeout: 3 * time.Second}
-	switch os.Getenv("RPC_MODE") {
-	case "peer-down":
-		waitReady(client, base+"/readyz", http.StatusServiceUnavailable)
-		st, _ := get(client, base+"/livez")
-		must(st == http.StatusOK, fmt.Sprintf("want /livez 200, got %d", st))
-		st, ct, body := post(client, base+"/v1/quotes", `{"source":"remote","tier":"priority","amount_cents":12345}`)
-		checkProblem(st, ct, body, http.StatusServiceUnavailable, "unavailable")
-		st, _, body = post(client, base+"/v1/quotes", `{"source":"local","tier":"free","amount_cents":12345}`)
-		must(st == http.StatusOK, fmt.Sprintf("local free quote status %d: %s", st, body))
-	case "healthy":
-		waitReady(client, base+"/readyz", http.StatusOK)
-		st, _ := get(client, base+"/livez")
-		must(st == http.StatusOK, fmt.Sprintf("want /livez 200, got %d", st))
-		st, ct, remoteBody := post(client, base+"/v1/quotes", `{"source":"remote","tier":"priority","amount_cents":12345}`)
-		must(st == http.StatusOK && strings.HasPrefix(ct, "application/json"), fmt.Sprintf("remote quote %d %q %s", st, ct, remoteBody))
-		var resp struct {
-			Source      string `json:"source"`
-			Tier        string `json:"tier"`
-			AmountCents int64  `json:"amount_cents"`
-			RateBPS     int64  `json:"rate_bps"`
-			FeeCents    int64  `json:"fee_cents"`
-		}
-		must(json.Unmarshal(remoteBody, &resp) == nil, fmt.Sprintf("decode quote: %s", remoteBody))
-		must(resp.Source == "remote" && resp.Tier == "priority" && resp.AmountCents == 12345 && resp.RateBPS == 250 && resp.FeeCents == 308,
-			fmt.Sprintf("unexpected quote response: %+v", resp))
-		st, ct, body := post(client, base+"/v1/quotes", `{"source":"remote","tier":"unknown","amount_cents":12345}`)
-		checkProblem(st, ct, body, http.StatusBadRequest, "invalid_request")
-		fmt.Printf("RPC SMOKE PASS: %s\n", strings.TrimSpace(string(remoteBody)))
-	default:
-		must(false, "expected RPC_MODE=healthy or peer-down")
-	}
-}
-EOF
-GOWORK=off GOENV=off GOFLAGS="" GOTOOLCHAIN=local GOOS=linux GOARCH="$arch" CGO_ENABLED=0 \
-  go build -o "$scratch/rpc-probe" "$scratch/rpc_probe.go"
 
 quotes=$(docker run -d "${options[@]}" --network none \
   --mount "type=bind,src=$PWD/examples/rpc/quotes/etc/quotes.yaml,dst=/config/quotes.yaml,readonly" \
   "$quotes_image" -f /config/quotes.yaml)
 containers+=("$quotes")
 
-docker run --rm "${options[@]}" --network "container:$quotes" \
-  --mount "type=bind,src=$scratch/rpc-probe,dst=/probe,readonly" \
-  -e RPC_MODE=peer-down --entrypoint /probe "$quotes_image"
+probe_quotes outage
 
 rates=$(docker run -d "${options[@]}" --network "container:$quotes" \
   --mount "type=bind,src=$PWD/examples/rpc/rates/etc/rates.yaml,dst=/config/rates.yaml,readonly" \
   "$rates_image" -f /config/rates.yaml)
 containers+=("$rates")
 
-docker run --rm "${options[@]}" --network "container:$quotes" \
-  --mount "type=bind,src=$scratch/rpc-probe,dst=/probe,readonly" \
-  -e RPC_MODE=healthy --entrypoint /probe "$quotes_image"
+probe_quotes healthy
 
 stop_clean "$rates"
 
-docker run --rm "${options[@]}" --network "container:$quotes" \
-  --mount "type=bind,src=$scratch/rpc-probe,dst=/probe,readonly" \
-  -e RPC_MODE=peer-down --entrypoint /probe "$quotes_image"
+probe_quotes outage
 
 stop_clean "$quotes"
 printf 'SMOKE IMAGES: standalone=%s migrate=%s rates=%s quotes=%s\n' \

@@ -143,24 +143,42 @@ if test -f "$svc/rpc/buf.gen.yaml"; then
 fi
 ```
 
-Run the following block after each HTTP contract edit. Use the physical staging path so Go and goctl agree on the workspace even when a temporary directory resolves through a symlink, and keep `HOME` and `TMPDIR` separate from the staged module directory so Go does not ignore `go.mod` in a temp root. Write only the module and Go directives into the staged module. Keep goctl's scaffolding, backups and workspace changes outside the product. In a product module, you can place services under `services/<name>` (recommended) or `examples/<name>` and set `svc` accordingly.
+#### Regenerate HTTP routes and types
+
+Run this Bash block from the product module root after each HTTP contract edit with goctl v1.11.0 on PATH. The copy steps above set `name` and `svc`. For a new product, set them to the contract name and service directory, for example `name=appointments` and `svc=services/appointments`. Use `svc=.` for a single contract at the module root.
+
+The temporary workspace keeps goctl scaffolding and backups outside the product. Its physical path lets Go and goctl agree on the module through symlinks. Separate home and temp directories keep Go from ignoring the staged `go.mod`.
 
 ```bash
-stage=$(mktemp -d)
-stage=$(cd "$stage" && pwd -P)
-mkdir -p "$stage/mod/$svc" "$stage/home" "$stage/tmp"
-cp "$svc/$name.api" "$stage/mod/$svc/"
-awk '/^(module|go) /' go.mod > "$stage/mod/go.mod"
 (
-  cd "$stage/mod"
-  GOWORK=off go work init .
-  HOME="$stage/home" TMPDIR="$stage/tmp" GOWORK="$stage/mod/go.work" GOENV=off \
-    goctl api go --api "$svc/$name.api" --dir "$svc"
+  set -eu
+  : "${name:?set the contract name}" "${svc:?set the service directory}"
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/goctl.XXXXXXXX") || exit 1
+  [[ -n "$scratch" ]] || exit 1
+  trap 'rm -r -- "$scratch"' EXIT
+  stage=$(cd -- "$scratch" && pwd -P) || exit 1
+  mkdir -p "$stage/mod/$svc" "$stage/home" "$stage/tmp"
+  cp "$svc/$name.api" "$stage/mod/$svc/"
+  awk '/^(module|go) /' go.mod > "$stage/mod/go.mod"
+  (
+    cd "$stage/mod" || exit 1
+    GOWORK=off go work init . || exit 1
+    HOME="$stage/home" TMPDIR="$stage/tmp" GOWORK="$stage/mod/go.work" GOENV=off \
+      goctl api go --api "$svc/$name.api" --dir "$svc"
+  ) || exit 1
+  generated="$stage/mod/$svc/internal"
+  for file in "$generated/handler/routes.go" "$generated/types/types.go"; do
+    [[ -f "$file" && -s "$file" ]] || exit 1
+  done
+  mkdir -p "$svc/internal"/{handler,types}
+  cp "$generated/handler/routes.go" "$svc/internal/handler/"
+  cp "$generated/types/types.go" "$svc/internal/types/"
 )
-mkdir -p "$svc/internal"/{handler,types}
-cp "$stage/mod/$svc/internal/handler/routes.go" "$svc/internal/handler/"
-cp "$stage/mod/$svc/internal/types/types.go" "$svc/internal/types/"
-rm -rf "$stage"
+```
+
+After generation succeeds, review both files and verify the product.
+
+```bash
 go mod tidy
 go mod verify
 go test -mod=readonly -count=1 ./...
