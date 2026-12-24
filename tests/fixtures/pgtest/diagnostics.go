@@ -25,7 +25,9 @@ func DiagnosticReader(t *testing.T, admin *pgx.Conn, files ...string) *pgx.Conn 
 	root := filepath.Dir(run(t, "", "go", "env", "GOMOD"))
 	check(t, pgx.BeginFunc(ctx, admin, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "CREATE ROLE "+reader+" LOGIN PASSWORD '"+cfg.Password+"'; GRANT CONNECT ON DATABASE "+db+" TO "+reader+
-			"; CREATE SCHEMA diagnostics AUTHORIZATION "+owner+"; SET LOCAL ROLE "+owner+"; SET LOCAL search_path = pg_catalog"); err != nil {
+			"; CREATE SCHEMA diagnostics; GRANT USAGE ON SCHEMA diagnostics TO "+reader+
+			"; GRANT USAGE, CREATE ON SCHEMA diagnostics TO "+owner+
+			"; SET LOCAL ROLE "+owner+"; SET LOCAL search_path = pg_catalog"); err != nil {
 			return err
 		}
 		for _, name := range files {
@@ -37,7 +39,8 @@ func DiagnosticReader(t *testing.T, admin *pgx.Conn, files ...string) *pgx.Conn 
 				return err
 			}
 		}
-		_, err := tx.Exec(ctx, "GRANT USAGE ON SCHEMA diagnostics TO "+reader+"; GRANT SELECT ON ALL TABLES IN SCHEMA diagnostics TO "+reader)
+		_, err := tx.Exec(ctx, "GRANT SELECT ON ALL TABLES IN SCHEMA diagnostics TO "+reader+
+			"; RESET ROLE; REVOKE USAGE, CREATE ON SCHEMA diagnostics FROM "+owner)
 		return err
 	}))
 	conn, err := pgx.ConnectConfig(ctx, cfg)
