@@ -20,6 +20,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -178,22 +179,11 @@ func TestParseHTTPSBaseURLAndNewClientValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, cfg := range map[string]providerhttp.ClientConfig{
-		"zero_timeout":      {},
-		"negative_timeout":  {Timeout: -time.Second},
-		"negative_dial":     {Timeout: time.Second, DialTimeout: -time.Millisecond},
-		"negative_tls":      {Timeout: time.Second, TLSHandshakeTimeout: -time.Millisecond},
-		"negative_hdr":      {Timeout: time.Second, ResponseHeaderTimeout: -time.Millisecond},
-		"dial_over_timeout": {Timeout: time.Second, DialTimeout: 2 * time.Second},
-		"tls_over_timeout":  {Timeout: time.Second, TLSHandshakeTimeout: 2 * time.Second},
-		"hdr_over_timeout":  {Timeout: time.Second, ResponseHeaderTimeout: 2 * time.Second},
-		"negative_idle":     {Timeout: time.Second, MaxIdleConns: -1},
-		"negative_per_host": {Timeout: time.Second, MaxIdleConnsPerHost: -1},
-		"per_host_over_max": {Timeout: time.Second, MaxIdleConns: 2, MaxIdleConnsPerHost: 4},
-		"negative_idle_dur": {Timeout: time.Second, IdleConnTimeout: -time.Second},
-		"negative_keep":     {Timeout: time.Second, KeepAlive: -time.Second},
-		"missing_ca":        {Timeout: time.Second, CAFile: filepath.Join(t.TempDir(), "missing.crt")},
-		"dir_ca":            {Timeout: time.Second, CAFile: t.TempDir()},
-		"invalid_pem_ca":    {Timeout: time.Second, CAFile: badCA},
+		"zero_timeout":     {},
+		"negative_timeout": {Timeout: -time.Second},
+		"missing_ca":       {Timeout: time.Second, CAFile: filepath.Join(t.TempDir(), "missing.crt")},
+		"dir_ca":           {Timeout: time.Second, CAFile: t.TempDir()},
+		"invalid_pem_ca":   {Timeout: time.Second, CAFile: badCA},
 	} {
 		t.Run("reject_cfg_"+name, func(t *testing.T) {
 			t.Parallel()
@@ -507,31 +497,18 @@ func TestPreSendVsUnconfirmedNetworkMatrix(t *testing.T) {
 				}(conn)
 			}
 		}()
-		tlsTimeoutCl, err := providerhttp.NewClient(providerhttp.ClientConfig{
-			CAFile:              writeUnrelatedCA(t),
-			Timeout:             2 * time.Second,
-			TLSHandshakeTimeout: 120 * time.Millisecond,
-		})
+		stallCl, err := providerhttp.NewClient(providerhttp.ClientConfig{Timeout: 2 * time.Second})
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer tlsTimeoutCl.CloseIdleConnections()
-		if _, err := postTo(t, t.Context(), tlsTimeoutCl, "https://"+stallLn.Addr().String()+"/send"); !errors.Is(err, providerhttp.ErrPreSend) {
+		defer stallCl.CloseIdleConnections()
+		if _, err := postTo(t, t.Context(), stallCl, "https://"+stallLn.Addr().String()+"/send"); !errors.Is(err, providerhttp.ErrPreSend) {
 			t.Fatalf("TLSHandshakeTimeout = %v, want ErrPreSend", err)
 		}
 
-		cancelDuringTLSCl, err := providerhttp.NewClient(providerhttp.ClientConfig{
-			CAFile:              writeUnrelatedCA(t),
-			Timeout:             2 * time.Second,
-			TLSHandshakeTimeout: time.Second,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer cancelDuringTLSCl.CloseIdleConnections()
 		for i := range 10 {
 			cancelCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
-			_, err := postTo(t, cancelCtx, cancelDuringTLSCl, "https://"+stallLn.Addr().String()+"/send")
+			_, err := postTo(t, cancelCtx, stallCl, "https://"+stallLn.Addr().String()+"/send")
 			cancel()
 			if !errors.Is(err, providerhttp.ErrUnconfirmed) {
 				t.Fatalf("iteration %d cancel during TLS handshake = %v, want deterministic ErrUnconfirmed", i, err)
@@ -699,8 +676,21 @@ func TestPreSendVsUnconfirmedNetworkMatrix(t *testing.T) {
 
 func TestProxyIsolationRedirectsReadLimitAndCloseIdle(t *testing.T) {
 	t.Run("ignores_proxy_env_using_local_servers", func(t *testing.T) {
+		if os.Getenv("TEST_PROVIDERHTTP_PROXY") != "1" {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
+			cmd.Env = append(os.Environ(), "TEST_PROVIDERHTTP_PROXY=1")
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("proxy test in fresh process: %v\n%s", err, output)
+			}
+			return
+		}
+
+		const host = "provider.example.com"
 		var proxyHits, originHits atomic.Int32
-		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodConnect || r.Host != host+":443" {
+				t.Errorf("unexpected proxy request: %s %s", r.Method, r.Host)
+			}
 			proxyHits.Add(1)
 			w.WriteHeader(http.StatusForbidden)
 		}))
@@ -712,7 +702,10 @@ func TestProxyIsolationRedirectsReadLimitAndCloseIdle(t *testing.T) {
 		t.Setenv("NO_PROXY", "")
 		t.Setenv("no_proxy", "")
 
-		originSrv := newLocalTLSServer(t, false, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		originSrv := newLocalTLSServer(t, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.Host != host || r.URL.Path != "/send" {
+				t.Errorf("unexpected origin request: %s %s%s", r.Method, r.Host, r.URL.Path)
+			}
 			originHits.Add(1)
 			_, _ = w.Write([]byte(`direct`))
 		}))
@@ -722,12 +715,34 @@ func TestProxyIsolationRedirectsReadLimitAndCloseIdle(t *testing.T) {
 		}
 		defer cl.CloseIdleConnections()
 
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, originSrv.URL+"/send", http.NoBody)
+		tr, ok := cl.Transport.(*http.Transport)
+		if !ok {
+			t.Fatalf("transport type = %T, want *http.Transport", cl.Transport)
+		}
+		dial := tr.DialContext
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			switch addr {
+			case host + ":443":
+				return dial(ctx, network, originSrv.Listener.Addr().String())
+			case proxySrv.Listener.Addr().String():
+				return dial(ctx, network, addr)
+			default:
+				return nil, errors.New("unexpected dial address: " + addr)
+			}
+		}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+host+"/send", http.NoBody)
 		if err != nil {
 			t.Fatal(err)
 		}
+		controlTransport := tr.Clone()
+		controlTransport.Proxy = http.ProxyFromEnvironment
+		control := &http.Client{Transport: controlTransport, Timeout: cl.Timeout}
+		defer control.CloseIdleConnections()
+		if _, err := providerhttp.DoNonEmpty(control, req, []byte(`{"x":1}`), 64); err == nil || proxyHits.Load() != 1 || originHits.Load() != 0 {
+			t.Fatalf("control: err=%v proxyHits=%d originHits=%d", err, proxyHits.Load(), originHits.Load())
+		}
 		resp, err := providerhttp.DoNonEmpty(cl, req, []byte(`{"x":1}`), 64)
-		if err != nil || string(resp.Body) != "direct" || proxyHits.Load() != 0 || originHits.Load() != 1 {
+		if err != nil || string(resp.Body) != "direct" || proxyHits.Load() != 1 || originHits.Load() != 1 {
 			t.Fatalf("proxy test = (%+v, %v) proxyHits=%d originHits=%d", resp, err, proxyHits.Load(), originHits.Load())
 		}
 	})

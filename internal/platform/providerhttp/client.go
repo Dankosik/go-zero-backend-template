@@ -2,7 +2,6 @@ package providerhttp
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -23,14 +22,6 @@ import (
 	"example.com/backend/internal/platform/tlsroots"
 )
 
-const (
-	defaultDialTimeout         = time.Second
-	defaultTLSHandshakeTimeout = time.Second
-	defaultMaxIdleConns        = 16
-	defaultIdleConnTimeout     = 30 * time.Second
-	defaultKeepAlive           = 30 * time.Second
-)
-
 var (
 	ErrConfig           = errors.New("provider HTTP configuration invalid")
 	ErrInvalidRequest   = errors.New("provider HTTP request invalid")
@@ -41,15 +32,8 @@ var (
 )
 
 type ClientConfig struct {
-	CAFile                string
-	Timeout               time.Duration
-	DialTimeout           time.Duration
-	TLSHandshakeTimeout   time.Duration
-	ResponseHeaderTimeout time.Duration
-	MaxIdleConns          int
-	MaxIdleConnsPerHost   int
-	IdleConnTimeout       time.Duration
-	KeepAlive             time.Duration
+	CAFile  string
+	Timeout time.Duration
 }
 
 type Response struct {
@@ -58,57 +42,12 @@ type Response struct {
 	Body       []byte
 }
 
-type resolvedConfig struct {
-	timeout               time.Duration
-	dialTimeout           time.Duration
-	tlsHandshakeTimeout   time.Duration
-	responseHeaderTimeout time.Duration
-	maxIdleConns          int
-	maxIdleConnsPerHost   int
-	idleConnTimeout       time.Duration
-	keepAlive             time.Duration
-}
-
-func resolveClientConfig(cfg ClientConfig) (resolvedConfig, error) {
-	if cfg.Timeout <= 0 ||
-		cfg.DialTimeout < 0 || cfg.DialTimeout > cfg.Timeout ||
-		cfg.TLSHandshakeTimeout < 0 || cfg.TLSHandshakeTimeout > cfg.Timeout ||
-		cfg.ResponseHeaderTimeout < 0 || cfg.ResponseHeaderTimeout > cfg.Timeout ||
-		cfg.MaxIdleConns < 0 || cfg.MaxIdleConnsPerHost < 0 ||
-		cfg.IdleConnTimeout < 0 || cfg.KeepAlive < 0 {
-		return resolvedConfig{}, ErrConfig
-	}
-	maxIdle := cfg.MaxIdleConns
-	maxIdlePerHost := cfg.MaxIdleConnsPerHost
-	switch {
-	case maxIdle == 0 && maxIdlePerHost == 0:
-		maxIdle = defaultMaxIdleConns
-		maxIdlePerHost = defaultMaxIdleConns
-	case maxIdle == 0:
-		maxIdle = maxIdlePerHost
-	case maxIdlePerHost == 0:
-		maxIdlePerHost = maxIdle
-	case maxIdlePerHost > maxIdle:
-		return resolvedConfig{}, ErrConfig
-	}
-	return resolvedConfig{
-		timeout:               cfg.Timeout,
-		dialTimeout:           cmp.Or(cfg.DialTimeout, min(defaultDialTimeout, cfg.Timeout)),
-		tlsHandshakeTimeout:   cmp.Or(cfg.TLSHandshakeTimeout, min(defaultTLSHandshakeTimeout, cfg.Timeout)),
-		responseHeaderTimeout: cmp.Or(cfg.ResponseHeaderTimeout, cfg.Timeout),
-		maxIdleConns:          maxIdle,
-		maxIdleConnsPerHost:   maxIdlePerHost,
-		idleConnTimeout:       cmp.Or(cfg.IdleConnTimeout, defaultIdleConnTimeout),
-		keepAlive:             cmp.Or(cfg.KeepAlive, defaultKeepAlive),
-	}, nil
-}
-
 func NewClient(cfg ClientConfig) (*http.Client, error) {
-	resolved, err := resolveClientConfig(cfg)
-	if err != nil {
-		return nil, err
+	if cfg.Timeout <= 0 {
+		return nil, ErrConfig
 	}
 	var roots *x509.CertPool
+	var err error
 	if cfg.CAFile == "" {
 		roots, err = x509.SystemCertPool()
 	} else {
@@ -117,26 +56,28 @@ func NewClient(cfg ClientConfig) (*http.Client, error) {
 	if err != nil {
 		return nil, ErrConfig
 	}
+	const maxIdleConns = 16
+	connectTimeout := min(time.Second, cfg.Timeout)
 	transport := &http.Transport{
 		Proxy: nil,
 		DialContext: (&net.Dialer{
-			Timeout:   resolved.dialTimeout,
-			KeepAlive: resolved.keepAlive,
+			Timeout:   connectTimeout,
+			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			RootCAs:    roots,
 		},
-		TLSHandshakeTimeout:   resolved.tlsHandshakeTimeout,
-		ResponseHeaderTimeout: resolved.responseHeaderTimeout,
+		TLSHandshakeTimeout:   connectTimeout,
+		ResponseHeaderTimeout: cfg.Timeout,
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          resolved.maxIdleConns,
-		MaxIdleConnsPerHost:   resolved.maxIdleConnsPerHost,
-		IdleConnTimeout:       resolved.idleConnTimeout,
+		MaxIdleConns:          maxIdleConns,
+		MaxIdleConnsPerHost:   maxIdleConns,
+		IdleConnTimeout:       30 * time.Second,
 	}
 	return &http.Client{
 		Transport: transport,
-		Timeout:   resolved.timeout,
+		Timeout:   cfg.Timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
