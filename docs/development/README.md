@@ -145,7 +145,7 @@ fi
 
 #### Regenerate HTTP routes and types
 
-Run this Bash block from the product module root after each HTTP contract edit with goctl v1.11.0 on PATH. The copy steps above set `name` and `svc`. For a new product, set them to the contract name and service directory, for example `name=appointments` and `svc=services/appointments`. Use `svc=.` for a single contract at the module root.
+Run this Bash block from the product module root after each HTTP contract edit with goctl v1.11.0 on PATH. The copy steps above set `name` and `svc`. For a new product, set them to the contract basename and module-relative service directory, for example `name=appointments` and `svc=services/appointments`. Use `svc=.` for a single contract at the module root.
 
 The temporary workspace keeps goctl scaffolding and backups outside the product. Its physical path lets Go and goctl agree on the module through symlinks. Separate home and temp directories keep Go from ignoring the staged `go.mod`.
 
@@ -153,6 +153,7 @@ The temporary workspace keeps goctl scaffolding and backups outside the product.
 (
   set -eu
   : "${name:?set the contract name}" "${svc:?set the service directory}"
+  [[ "$svc" != /* && "/$svc/" != */../* && "$name" != */* ]] || exit 1
   scratch=$(mktemp -d "${TMPDIR:-/tmp}/goctl.XXXXXXXX") || exit 1
   [[ -n "$scratch" ]] || exit 1
   trap 'rm -r -- "$scratch"' EXIT
