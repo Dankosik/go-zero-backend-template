@@ -232,7 +232,7 @@ See [Payments guide](../../examples/payments/README.md) and [Inventory guide](..
 
 ## Least-privilege read-only SQL access
 
-Install only the selected views in each service database. The schema owner evaluates access to the underlying relations. The diagnostic login receives no membership, no access to the `app` or `migrations` schemas and no grants on underlying tables. Direct grants can expose private fields and invalidate the migration checks. Keep the existing application and worker roles unchanged.
+Install only the selected views in each service database. PostgreSQL checks the view owner's access to the underlying relations. The diagnostic login receives no membership, no access to the `app` or `migrations` schemas and no grants on underlying tables. Direct grants can expose private fields and invalidate the migration checks. Keep the existing application and worker roles unchanged.
 
 For example, after deploying Invitations with local mail, run this once as the database administrator in the **invitations** database. Start psql in the repository root. Supply authentication to the new login through the environment's secret management. The schema is reserved for these reviewed views.
 
@@ -241,14 +241,17 @@ For example, after deploying Invitations with local mail, run this once as the d
 BEGIN;
 CREATE ROLE invitations_diag_ro LOGIN;
 GRANT CONNECT ON DATABASE invitations TO invitations_diag_ro;
-CREATE SCHEMA diagnostics AUTHORIZATION invitations_migrator;
+CREATE SCHEMA diagnostics;
+GRANT USAGE ON SCHEMA diagnostics TO invitations_diag_ro;
+GRANT USAGE, CREATE ON SCHEMA diagnostics TO invitations_migrator;
 SET LOCAL ROLE invitations_migrator;
 SET LOCAL search_path = pg_catalog;
 \i docs/operations/sql/request_receipt_by_op_ref.sql
 \i docs/operations/sql/river_backlog.sql
 \i docs/operations/sql/mail_backlog.sql
-GRANT USAGE ON SCHEMA diagnostics TO invitations_diag_ro;
 GRANT SELECT ON ALL TABLES IN SCHEMA diagnostics TO invitations_diag_ro;
+RESET ROLE;
+REVOKE USAGE, CREATE ON SCHEMA diagnostics FROM invitations_migrator;
 COMMIT;
 ```
 
@@ -262,4 +265,6 @@ SELECT * FROM diagnostics.mail_backlog;
 COMMIT;
 ```
 
-For another database, choose its own migrator and diagnostic login, and load only the files for installed tables. Use one publisher definition per database. To update compatible views, rerun the selected definitions as the owning migrator in a transaction with the same search path. Review and grant access to new views explicitly. Before a table change that breaks a view, coordinate its removal and replacement with the migration. Keep existing mail, jobs and receipts intact. Check a fresh read-only session after the change, verify that direct table access fails, and repeat migration verification before resuming service.
+For another database, use its migrator and diagnostic login. Load only definitions for installed tables, with one publisher definition per database. Keep schema ownership with the database administrator. The migrator owns the views and needs schema creation rights only inside the installation transaction. Permanent ownership or creation rights outside `app` and `migrations` cause `postgres_target` on its next connection.
+
+To update compatible views, repeat the temporary grant, role switch, definitions, grants on approved views, role reset and revocation in one transaction. Before changing a table in a way that breaks a view, coordinate removal and replacement of the view with the migration. Preserve mail, jobs and receipts. Check a fresh reader connection, verify that direct table access fails, and repeat migration verification before resuming service.
