@@ -33,6 +33,7 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 		"outbox/record",
 		"outbox/repair",
 		"postgres",
+		"providerhttp",
 		"recovery",
 		"runtime/correlation",
 		"runtime/otelcache",
@@ -104,7 +105,7 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 		{
 			name:   "orders-repair",
 			pkg:    "./examples/messaging/orders/cmd/orders-repair",
-			forbid: []string{"github.com/zeromicro/go-zero/core/proc", "example.org/acme/internal/platform/jobs/migrate", "github.com/pressly/goose/v3"},
+			forbid: []string{"github.com/zeromicro/go-zero/core/proc", "example.org/acme/internal/platform/jobs/migrate", "example.org/acme/internal/platform/providerhttp", "github.com/pressly/goose/v3"},
 		},
 		{
 			name:   "mail-recover",

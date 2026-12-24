@@ -29,12 +29,14 @@ import (
 	"example.com/backend/examples/invitations/jobs/producer"
 	platform "example.com/backend/internal/platform/jobs"
 	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
+	jobsmigrate "example.com/backend/internal/platform/jobs/migrate"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
 	mailrecover "example.com/backend/internal/platform/mail/recover"
 	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/mail/resendworker"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/postgres/migrate"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/pgtest"
@@ -313,7 +315,13 @@ func TestInvitationDispatch(t *testing.T) {
 	exhaustedDelivery := createInvitation(exhaustedID, "exhausted@example.test")
 
 	exec("REVOKE UPDATE (provider_message_id) ON app.mail_deliveries FROM invitations_worker")
-	assert("SELECT NOT (" + string(verify) + ")")
+	if _, err := migrate.Run(ctx, migrate.Options{
+		Owner: "invitations", Roles: []string{"app", "worker"}, River: jobsmigrate.River{},
+		Dir: "../migrations", VerifyFile: "../verify.sql", Extension: "../jobs",
+		Config: cluster.Config("invitations_migrator"),
+	}); !errors.Is(err, migrate.ErrPostconditions) {
+		t.Fatalf("migrator verification without delivery update grant: %v", err)
+	}
 	if err := mailWorker.Run(ctx, pool, client, 1, time.Second); !errors.Is(err, platform.ErrAccess) {
 		t.Fatalf("missing delivery update grant: %v", err)
 	}

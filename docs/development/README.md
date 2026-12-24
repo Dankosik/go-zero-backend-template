@@ -61,7 +61,7 @@ Take the [River mail example](../../examples/invitations/jobs/) to record a dura
 ```bash
 role=$svc/jobs
 cp -R "$role" "$dst/"
-cp -R "$p"/{jobs,mail,recovery} "$product/$p/"
+cp -R "$p"/{jobs,mail,providerhttp,recovery} "$product/$p/"
 ```
 
 Continue with [the selected extension](#use-the-selected-extension).
@@ -88,7 +88,7 @@ cp -R "$role/cmd"/{worker,mail-source,publication-repair} "$dst/events/cmd/"
 cp -R "$role"/{worker,mail,repair} "$dst/events/"
 cp -R "$svc/rpc"/{api,mailserver,buf.gen.yaml} "$dst/rpc/"
 cp -R "$svc/jobs/prepare" "$dst/jobs/"
-cp -R "$p"/{peer,jetstream,mail,recovery} "$product/$p/"
+cp -R "$p"/{peer,jetstream,mail,providerhttp,recovery} "$product/$p/"
 cp -R "$p/jobs/." "$product/$p/jobs/"
 cp -R "$p/inbox"/{consume,runner,reconcile,redrive} "$product/$p/inbox/"
 cp -R "$p/outbox"/{relay,repair} "$product/$p/outbox/"
@@ -143,23 +143,24 @@ if test -f "$svc/rpc/buf.gen.yaml"; then
 fi
 ```
 
-Run the following block after each HTTP contract edit. Use the physical staging path so Go and goctl agree on the workspace even when a temporary directory resolves through a symlink. Write only the module and Go directives into the staged module. Keep goctl's scaffolding, backups and workspace changes outside the product.
+Run the following block after each HTTP contract edit. Use the physical staging path so Go and goctl agree on the workspace even when a temporary directory resolves through a symlink, and keep `HOME` and `TMPDIR` separate from the staged module directory so Go does not ignore `go.mod` in a temp root. Write only the module and Go directives into the staged module. Keep goctl's scaffolding, backups and workspace changes outside the product. In a product module, you can place services under `services/<name>` (recommended) or `examples/<name>` and set `svc` accordingly.
 
 ```bash
 stage=$(mktemp -d)
 stage=$(cd "$stage" && pwd -P)
-mkdir -p "$stage/$svc"
-cp "$svc/$name.api" "$stage/$svc/"
-awk '/^(module|go) /' go.mod > "$stage/go.mod"
+mkdir -p "$stage/mod/$svc" "$stage/home" "$stage/tmp"
+cp "$svc/$name.api" "$stage/mod/$svc/"
+awk '/^(module|go) /' go.mod > "$stage/mod/go.mod"
 (
-  cd "$stage"
-  go work init .
-  HOME="$stage" TMPDIR="$stage" GOWORK="$stage/go.work" \
+  cd "$stage/mod"
+  GOWORK=off go work init .
+  HOME="$stage/home" TMPDIR="$stage/tmp" GOWORK="$stage/mod/go.work" GOENV=off \
     goctl api go --api "$svc/$name.api" --dir "$svc"
 )
 mkdir -p "$svc/internal"/{handler,types}
-cp "$stage/$svc/internal/handler/routes.go" "$svc/internal/handler/"
-cp "$stage/$svc/internal/types/types.go" "$svc/internal/types/"
+cp "$stage/mod/$svc/internal/handler/routes.go" "$svc/internal/handler/"
+cp "$stage/mod/$svc/internal/types/types.go" "$svc/internal/types/"
+rm -rf "$stage"
 go mod tidy
 go mod verify
 go test -mod=readonly -count=1 ./...
@@ -193,6 +194,7 @@ fi
 2. Fill in [invitations.yaml](../../examples/invitations/cmd/api/invitations.yaml) with the HTTPS key pair, issuer and CA, client ID, audience, team UUID and serving connection. Supply account mapping in `app.invitation_accounts` and current permissions in `app.team_members`. From the product root run `"$bin/api" -f "$svc/cmd/api/invitations.yaml"`.
 3. Exercise the [client contract](../contracts/invitations.md). Expect 401 without a credential, 403 without permission and 201 for an authorized write. Restart, read the returned ID and retry with the original key. Check one invitation, a replayed 201, a 422 for a different permitted address and denial after revocation. Verify any selected obligation separately from its eventual effect.
 4. Change the [recipient rule](../../examples/invitations/internal/svc/email.go), add positive and negative operation tests and regenerate. For example, restrict addresses with a plus sign to the `+invite` suffix and add an optional source field to the request. The template's [independent adoption test](../../tests/adoption/invitations_adoption_test.go) demonstrates the three builds. Keep its credentials, fault injection and [test fixtures](../../tests/fixtures/) outside the product.
+5. When packaging containers for handoff, copy [`build/Dockerfile`](../../build/Dockerfile) and [`.dockerignore`](../../.dockerignore) into the product root and follow the [container build and launch recipes](../../build/README.md) (each command passes its own arguments explicitly; migrators mount `migrations/` and `verify.sql` at `-w /work` with no `-f` flag).
 
 ### Port a fix
 
