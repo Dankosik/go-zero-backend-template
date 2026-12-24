@@ -382,6 +382,36 @@ func TestBearerTrustFailuresAndRecovery(t *testing.T) {
 	api.request(t, 200, "GET", "/readyz", "", nil)
 }
 
+func TestBearerReadinessDuringSlowRefresh(t *testing.T) {
+	issuer := newBearerIssuer(t)
+	issuer.cfg.Timeout = time.Second
+	issuer.cfg.MaxAge = time.Hour
+	trust := issuer.trust(t)
+	api := mountBearer(t, trust, "a")
+	api.request(t, 200, "GET", "/readyz", "", nil)
+
+	release := make(chan struct{})
+	issuer.handle(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case <-r.Context().Done():
+			t.Error("JWKS refresh ended before the probe returned")
+		}
+	})
+	issuer.clock.Add(61)
+	api.request(t, 503, "GET", "/readyz", "", nil)
+	close(release)
+	if err := trust.Ready(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	api.request(t, 200, "GET", "/readyz", "", nil)
+	api.post(t, 200, issuer.sign(t, issuer.token("a")))
+	if got := issuer.requests.Load(); got != 2 {
+		t.Fatalf("JWKS requests = %d, want warmup and one failed refresh", got)
+	}
+}
+
 func TestBearerTelemetry(t *testing.T) {
 	issuer := newBearerIssuer(t)
 	api := mountBearer(t, issuer.trust(t), "a")

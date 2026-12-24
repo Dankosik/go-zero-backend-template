@@ -104,7 +104,7 @@ func TestInvitationCheckedInYAMLConfigs(t *testing.T) {
 
 func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	cluster := pgtest.Start(t)
-	provisionDelivery(t, cluster, "../jobs")
+	cluster.Prepare(t, "invitations", "app,worker")
 
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	t.Cleanup(cancel)
@@ -112,6 +112,13 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	admin, err := pgx.Connect(ctx, cluster.AdminDSN("invitations"))
 	check(t, err)
 	t.Cleanup(func() { _ = admin.Close(context.Background()) })
+	_, err = admin.Exec(ctx, "REVOKE CONNECT ON DATABASE invitations FROM invitations_app, invitations_worker")
+	check(t, err)
+	if out, err := cluster.MigrationFrom(t, "../jobs", "..", "invitations").CombinedOutput(); err != nil {
+		t.Fatalf("migrate Invitations Jobs: %v\n%s", err, out)
+	}
+	_, err = admin.Exec(ctx, "GRANT CONNECT ON DATABASE invitations TO invitations_app, invitations_worker")
+	check(t, err)
 
 	dir := t.TempDir()
 	check(t, mtls.Write(dir, "other"))
@@ -129,12 +136,6 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 
 	const teamID = "10000000-0000-4000-8000-000000000001"
 	const accountID = "20000000-0000-4000-8000-000000000001"
-	_, err = admin.Exec(ctx, `INSERT INTO app.invitation_accounts (issuer, subject, account_id) VALUES ($1, 'employee', $2)`,
-		issuerURL, accountID)
-	check(t, err)
-	_, err = admin.Exec(ctx, `INSERT INTO app.team_members (team_id, account_id, active, can_invite, can_read_invitations)
-		VALUES ($1, $2, true, true, true)`, teamID, accountID)
-	check(t, err)
 
 	mailSrv := mailtest.Start(t)
 
@@ -203,6 +204,7 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 			mailSrv.APIKey,
 			mailSrv.OperatorAPIKey,
 			"wrong-password-canary-881",
+			"provider-error-canary",
 			"PRIVATE KEY",
 			"@example.test",
 		}
@@ -252,6 +254,11 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 				wantCause: "trust_unavailable",
 			},
 			{
+				name:      "cold_jwks_outage",
+				mutate:    func(*app.Config) { provider.Down(true) },
+				wantCause: "trust_unavailable",
+			},
+			{
 				name:      "wrong_postgres_ca",
 				mutate:    func(c *app.Config) { c.Postgres.CAFile = filepath.Join(wrongDir, "ca.pem") },
 				wantCause: "postgres_unavailable",
@@ -264,6 +271,7 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 		} {
 			t.Run("api/"+tc.name, func(t *testing.T) {
 				cfg := validAPICfg
+				t.Cleanup(func() { provider.Down(false) })
 				tc.mutate(&cfg)
 				cfgPath := writeJSON(t, "invitations.yaml", cfg)
 				runCtx, stop := context.WithTimeout(ctx, 5*time.Second)
@@ -410,6 +418,27 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	readOnlyTok := provider.SignAccess(t, map[string]any{"iss": issuerURL, "scope": "invitations.get"})
 	validTok := provider.SignAccess(t, map[string]any{"iss": issuerURL})
 
+	checkWrites := func(want int) {
+		t.Helper()
+		for _, table := range []string{"app.invitations", "app.request_receipt", "app.mail_deliveries", "app.river_job"} {
+			if got := countRows(t, table); got != want {
+				t.Fatalf("%s rows = %d, want %d", table, got, want)
+			}
+		}
+	}
+	key := uuid.NewString()
+	code, _, body := postInvitation(t, validTok, key, "alice@example.test")
+	if code != http.StatusForbidden {
+		t.Fatalf("unlinked account: got %d (%s), want 403", code, body)
+	}
+	checkWrites(0)
+	_, err = admin.Exec(ctx, `WITH linked AS (
+		INSERT INTO app.invitation_accounts (issuer, subject, account_id) VALUES ($1, 'employee', $2)
+		RETURNING account_id
+	) INSERT INTO app.team_members (team_id, account_id, active, can_invite, can_read_invitations)
+		SELECT $3, account_id, true, true, true FROM linked`, issuerURL, accountID, teamID)
+	check(t, err)
+
 	for _, tc := range []struct {
 		name       string
 		token      string
@@ -428,11 +457,9 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 			t.Fatalf("%s: WWW-Authenticate = %q, want %q", tc.name, hdr.Get("WWW-Authenticate"), tc.wantAuth)
 		}
 	}
-	if countRows(t, "app.invitations") != 0 || countRows(t, "app.mail_deliveries") != 0 {
-		t.Fatal("rejected bearer requests persisted rows")
-	}
+	checkWrites(0)
 
-	code, _, body := postInvitation(t, validTok, uuid.NewString(), "alice@example.test")
+	code, _, body = postInvitation(t, validTok, key, "alice@example.test")
 	if code != http.StatusCreated {
 		t.Fatalf("authorized create: got %d (%s), want 201", code, body)
 	}
@@ -441,10 +468,10 @@ func TestInvitationTrustConfigAndLifecycle(t *testing.T) {
 	}
 	check(t, json.Unmarshal(body, &created))
 	var delivery1 string
-	check(t, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", created.ID).Scan(&delivery1))
-	if countRows(t, "app.invitations") != 1 || countRows(t, "app.request_receipt") != 1 || countRows(t, "app.river_job") != 1 {
-		t.Fatal("authorized create did not persist invitation, receipt and river job")
-	}
+	checkWrites(1)
+	check(t, admin.QueryRow(ctx, `SELECT d.delivery_id::text FROM app.mail_deliveries d
+		JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+		WHERE d.source_id=$1 AND d.status='pending' AND j.kind='mail_send_v1' AND j.queue='mail'`, created.ID).Scan(&delivery1))
 
 	runRecover := func(tb *testing.T, cfg resendcmd.Config, approval mailrecover.Approval) mailrecover.Report {
 		tb.Helper()

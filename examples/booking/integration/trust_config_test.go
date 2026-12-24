@@ -76,7 +76,7 @@ func TestBookingTrustConfigAndDelegation(t *testing.T) {
 	t.Cleanup(func() { _ = admin.Close(context.Background()) })
 
 	dir := t.TempDir()
-	check(t, mtls.Write(dir, "portal.test", "unlisted.test"))
+	check(t, mtls.Write(dir, "portal.test", "probe.test", "unlisted.test"))
 	wrongDir := t.TempDir()
 	check(t, mtls.Write(wrongDir, "portal.test"))
 
@@ -162,6 +162,9 @@ func TestBookingTrustConfigAndDelegation(t *testing.T) {
 
 	serverCfg := badSysCfg
 	serverCfg.TLS.CAFile = filepath.Join(dir, "ca.pem")
+	serverCfg.Peers["probe.test"] = delegation.PeerPolicy{
+		Methods: map[string]delegation.Grant{health.Health_Check_FullMethodName: delegation.ServiceOnly},
+	}
 	serverCfg.Peers["portal.test"] = delegation.PeerPolicy{
 		ClientID: "booking-portal",
 		Methods: map[string]delegation.Grant{
@@ -291,33 +294,54 @@ func TestBookingTrustConfigAndDelegation(t *testing.T) {
 		t.Fatalf("rejected delegated calls persisted %d rows", countReservations(t))
 	}
 
+	probeConn := dial(t, dir, "probe.test", "server.test")
+	if !rpcclient.Ready(ctx, probeConn) {
+		t.Fatal("service-only peer without ClientID could not check health")
+	}
 	validWriteCreds := exchangeCreds(t, "booking-rpc", "booking.read", "booking.write")
+	if _, err := bookingv1.NewBookingServiceClient(probeConn).CreateReservation(ctx, req, grpc.PerRPCCredentials(validWriteCreds)); status.Code(err) != codes.PermissionDenied || countReservations(t) != 0 {
+		t.Fatalf("service-only peer attempted delegated create: %v, reservations=%d", err, countReservations(t))
+	}
 	created, err := bookingv1.NewBookingServiceClient(goodConn).CreateReservation(ctx, req, grpc.PerRPCCredentials(validWriteCreds))
 	check(t, err)
 	if created.GetId() == "" || countReservations(t) != 1 {
 		t.Fatalf("authorized delegated create failed: resp=%+v count=%d", created, countReservations(t))
 	}
 
-	wrongCertPEM, err := os.ReadFile(filepath.Join(wrongDir, "portal.test.pem"))
-	check(t, err)
-	wrongKeyPEM, err := os.ReadFile(filepath.Join(wrongDir, "portal.test.key"))
-	check(t, err)
-	check(t, os.WriteFile(filepath.Join(dir, "portal.test.pem"), wrongCertPEM, 0o600))
-	check(t, os.WriteFile(filepath.Join(dir, "portal.test.key"), wrongKeyPEM, 0o600))
+	beforeRotation := dial(t, dir, "portal.test", "server.test")
+	files := []string{"portal.test.pem", "portal.test.key"}
+	for _, file := range files {
+		path := filepath.Join(dir, file)
+		check(t, os.Rename(path, path+".saved"))
+		wrong, err := os.ReadFile(filepath.Join(wrongDir, file))
+		check(t, err)
+		check(t, os.WriteFile(path, wrong, 0o600))
+	}
 
 	validReadCreds := exchangeCreds(t, "booking-rpc", "booking.read")
-	got, err := bookingv1.NewBookingServiceClient(goodConn).GetReservation(ctx, &bookingv1.GetReservationRequest{Id: new(created.GetId())}, grpc.PerRPCCredentials(validReadCreds))
-	check(t, err)
-	if got.GetId() != created.GetId() || got.GetRoom() != "R1" {
-		t.Fatalf("existing mTLS connection did not keep startup cert: got=%+v", got)
+	read := &bookingv1.GetReservationRequest{Id: new(created.GetId())}
+	checkRead := func(conn *grpc.ClientConn) {
+		t.Helper()
+		got, err := bookingv1.NewBookingServiceClient(conn).GetReservation(ctx, read, grpc.PerRPCCredentials(validReadCreds))
+		check(t, err)
+		if got.GetId() != created.GetId() || got.GetRoom() != "R1" {
+			t.Fatalf("unexpected reservation after certificate change: %+v", got)
+		}
 	}
+	checkRead(goodConn)
+	checkRead(beforeRotation)
 
 	restartedConn := dial(t, dir, "portal.test", "server.test")
 	callCtx, stop := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer stop()
-	if _, err := bookingv1.NewBookingServiceClient(restartedConn).GetReservation(callCtx, &bookingv1.GetReservationRequest{Id: new(created.GetId())}, grpc.PerRPCCredentials(validReadCreds)); status.Code(err) != codes.Unavailable {
+	if _, err := bookingv1.NewBookingServiceClient(restartedConn).GetReservation(callCtx, read, grpc.PerRPCCredentials(validReadCreds)); status.Code(err) != codes.Unavailable {
 		t.Fatalf("new client reading rotated untrusted cert unexpectedly succeeded: %v", err)
 	}
+	for _, file := range files {
+		path := filepath.Join(dir, file)
+		check(t, os.Rename(path+".saved", path))
+	}
+	checkRead(dial(t, dir, "portal.test", "server.test"))
 }
 
 func oidcSrvURL(r *http.Request) string {
