@@ -59,7 +59,8 @@ SELECT EXISTS (
 		WHERE con.contype = 'p' AND con.convalidated AND NOT con.condeferrable
 			AND pg_get_constraintdef(con.oid) = 'PRIMARY KEY (tenant_id, principal_id, operation, idempotency_key)'
 	)
-	AND (SELECT count(*) FROM tbl JOIN pg_catalog.pg_index i ON i.indrelid = tbl.oid WHERE i.indisunique) = 1
+	AND (SELECT count(*) FROM tbl JOIN pg_catalog.pg_index i ON i.indrelid = tbl.oid
+		WHERE i.indisunique OR i.indisexclusion) = 1
 	AND (
 		SELECT count(*) = 10 AND bool_and(
 			a.attnotnull

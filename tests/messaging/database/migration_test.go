@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -69,9 +70,10 @@ func write(t *testing.T, path, body string) {
 
 func hash(data []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(data)) }
 
-func bundle(t *testing.T, c *pgtest.Cluster, root string) func() *exec.Cmd {
+func ordersRelease(t *testing.T, c *pgtest.Cluster, root, rev string) func() *exec.Cmd {
 	t.Helper()
-	cmd := c.MigrationFrom(t, fixture+"/orders", root, "orders")
+	const owner = "orders"
+	cmd := c.MigrationFrom(t, fixture+"/orders", root, owner)
 	plan := exec.CommandContext(t.Context(), cmd.Path, "--plan")
 	plan.Dir = root
 	raw, err := plan.Output()
@@ -79,22 +81,29 @@ func bundle(t *testing.T, c *pgtest.Cluster, root string) func() *exec.Cmd {
 	var m map[string]any
 	check(t, json.Unmarshal(raw, &m))
 
-	entries, err := os.ReadDir(root + "/migrations")
+	entries, err := os.ReadDir(filepath.Join(root, "migrations"))
 	check(t, err)
 	var files []map[string]any
-	for i, entry := range entries {
-		files = append(files, map[string]any{"name": entry.Name(), "version": i + 1, "sha256": hash(read(t, root+"/migrations/"+entry.Name()))})
+	for _, entry := range entries {
+		verText, _, _ := strings.Cut(entry.Name(), "_")
+		ver, err := strconv.Atoi(verText)
+		check(t, err)
+		files = append(files, map[string]any{
+			"name":    entry.Name(),
+			"version": ver,
+			"sha256":  hash(read(t, filepath.Join(root, "migrations", entry.Name()))),
+		})
 	}
-	revision, image := strings.Repeat("a", 40), hash([]byte("image"))
-	m["owner"], m["target"], m["revision"], m["image"] = "orders", "orders/orders", revision, image
-	m["binary"], m["check"], m["files"] = hash(read(t, cmd.Path)), hash(read(t, root+"/verify.sql")), files
+	image := hash([]byte("orders-image-" + rev))
+	m["owner"], m["target"], m["revision"], m["image"] = owner, owner+"/"+owner, rev, image
+	m["binary"], m["check"], m["files"] = hash(read(t, cmd.Path)), hash(read(t, filepath.Join(root, "verify.sql"))), files
 	data, err := json.Marshal(m)
 	check(t, err)
-	write(t, root+"/manifest.json", string(data))
+	write(t, filepath.Join(root, "manifest.json"), string(data))
 	return func() *exec.Cmd {
-		cmd := c.MigrationFrom(t, fixture+"/orders", root, "orders")
-		cmd.Args = append(cmd.Args, "--release", revision, image, hash(data))
-		return cmd
+		runCmd := c.MigrationFrom(t, fixture+"/orders", root, owner)
+		runCmd.Args = append(runCmd.Args, "--release", rev, image, hash(data))
+		return runCmd
 	}
 }
 
@@ -106,7 +115,7 @@ func TestRiverMigration(t *testing.T) {
 	write(t, root+"/migrations/00002_river.sql", string(read(t, fixture+"/orders/migrations/00002_river.sql")))
 	write(t, root+"/verify.sql", "SELECT has_table_privilege('orders_app','app.initial','SELECT');")
 	c.Prepare(t, "orders", "app,worker")
-	run := bundle(t, c, root)
+	run := ordersRelease(t, c, root, strings.Repeat("a", 40))
 	admin := connect(t, c.AdminDSN("orders"))
 	sql(t, admin, observeDDL)
 	for _, step := range []struct {

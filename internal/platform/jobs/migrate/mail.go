@@ -81,19 +81,19 @@ SELECT (
 			SELECT FROM pg_catalog.pg_constraint con
 			WHERE con.conrelid = c.oid AND con.contype = 'n' AND NOT con.convalidated
 		)
-		AND (SELECT count(*) FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid AND i.indisunique) = 2
+		AND (SELECT count(*) FROM pg_catalog.pg_index i
+			WHERE i.indrelid = c.oid AND (i.indisunique OR i.indisexclusion)) = 2
 		AND EXISTS (
 			SELECT FROM pg_catalog.pg_constraint con
 			WHERE con.conrelid = c.oid AND con.contype = 'p' AND con.convalidated AND NOT con.condeferrable
 				AND pg_get_constraintdef(con.oid) = e.pk_def
 		)
 		AND (
-			SELECT array_agg(
+			SELECT count(*) = cardinality(e.cols) AND array_agg(
 				a.attname || ' ' || pg_catalog.format_type(a.atttypid, a.atttypmod)
 				|| CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END
 				|| COALESCE(' DEFAULT ' || pg_get_expr(d.adbin, d.adrelid), '')
-				ORDER BY a.attnum
-			) = e.cols
+			) @> e.cols
 			AND bool_and(a.attgenerated = '' AND a.attidentity = '')
 			FROM pg_catalog.pg_attribute a
 			LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -31,7 +30,7 @@ func TestReceiptReplay(t *testing.T) {
 	defer observer.Close(ctx)
 	schema, err := os.ReadFile("../../internal/platform/idempotency/schema.sql")
 	check(t, err)
-	execSQL(t, observer, strings.ReplaceAll(string(schema), "__OWNER__", "calc"))
+	execSQL(t, observer, string(schema))
 	execSQL(t, observer, `CREATE TABLE app.effects (quantity integer NOT NULL);
 		GRANT INSERT ON app.effects TO calc_app`)
 	gate := pg.Gate(t, "calc_app")
