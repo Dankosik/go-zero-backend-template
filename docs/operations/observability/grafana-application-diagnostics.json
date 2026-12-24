@@ -735,7 +735,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, db_phase, db_outcome, db_cause) (rate(db_operations_total{job=~\"$job\", db_phase!=\"acquire\", db_outcome=~\"unavailable|timeout|failed\"}[$__rate_interval]))",
+          "expr": "sum by (job, db_phase, db_outcome, db_cause) (rate(db_operations_total{job=~\"$job\", db_phase!=\"acquire\", db_outcome=~\"unavailable|timeout|failed|aborted\"}[$__rate_interval]))",
           "legendFormat": "{{job}} {{db_phase}} {{db_outcome}} ({{db_cause}})",
           "refId": "A"
         }

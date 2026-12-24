@@ -223,9 +223,9 @@ groups:
 
       - alert: BackendDBOperationErrors
         expr: >-
-          (sum by (job, db_phase, db_outcome, db_cause) (increase(db_operations_total{db_phase!="acquire", db_outcome=~"unavailable|timeout|failed"}[5m])) > 0)
+          (sum by (job, db_phase, db_outcome, db_cause) (increase(db_operations_total{db_phase!="acquire", db_outcome=~"unavailable|timeout|failed|aborted"}[5m])) > 0)
           or
-          (sum by (job, db_phase, db_outcome, db_cause) (db_operations_total{db_phase!="acquire", db_outcome=~"unavailable|timeout|failed"} unless max_over_time(db_operations_total{db_phase!="acquire", db_outcome=~"unavailable|timeout|failed"}[1h] offset 5m)) > 0)
+          (sum by (job, db_phase, db_outcome, db_cause) (db_operations_total{db_phase!="acquire", db_outcome=~"unavailable|timeout|failed|aborted"} unless max_over_time(db_operations_total{db_phase!="acquire", db_outcome=~"unavailable|timeout|failed|aborted"}[1h] offset 5m)) > 0)
         for: 1m
         labels:
           signal_class: availability

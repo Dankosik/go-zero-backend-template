@@ -26,7 +26,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
 	"github.com/zeromicro/go-zero/rest"
 	"go.opentelemetry.io/otel"
@@ -615,6 +617,9 @@ func TestPrometheusLiveDashboardAndRules(t *testing.T) {
 	}
 
 	readyFlag.Store(false)
+	db := postgres.Observer{Pool: appPool, Message: "invitations postgres"}
+	aborted := errors.Join(postgres.ErrCommitAborted, &pgconn.PgError{Code: pgerrcode.SerializationFailure})
+	_ = db.Report(t.Context(), "commit", time.Now(), aborted)
 	_ = callHTTP(router2, http.MethodGet, "/readyz", "")
 	_ = callHTTP(router2, http.MethodPost, "/v1/invitations", "source_unavailable")
 	_ = callHTTP(router2, http.MethodPost, "/v1/invitations", "degraded")
@@ -651,6 +656,7 @@ func TestPrometheusLiveDashboardAndRules(t *testing.T) {
 	_ = callHTTP(router2, http.MethodPost, "/v1/invitations", "db_acquire_timeout")
 	time.Sleep(250 * time.Millisecond)
 	heldConn.Release()
+	_ = db.Report(t.Context(), "commit", time.Now(), aborted)
 	_ = callHTTP(router2, http.MethodPost, "/v1/invitations", "db_stmt_timeout")
 
 	readyFlag.Store(true)
@@ -811,9 +817,21 @@ func TestPrometheusLiveDashboardAndRules(t *testing.T) {
 	if len(misses.Data.Result) != 1 || misses.Data.Result[0].Value[1] != "2" {
 		t.Fatalf("missing normal PostgreSQL lookup outcomes: %v", misses.Data.Result)
 	}
-	dbErrors := panels["14/A"].Data.Result
-	if len(dbErrors) != 1 || dbErrors[0].Metric["db_phase"] != "write" || dbErrors[0].Metric["db_outcome"] != "timeout" {
-		t.Errorf("expected only the statement timeout on the PostgreSQL errors panel, got %v", dbErrors)
+	wantErrors := map[[3]string]bool{
+		{"write", "timeout", pgerrcode.QueryCanceled}:         true,
+		{"commit", "aborted", pgerrcode.SerializationFailure}: true,
+	}
+	for _, sample := range panels["14/A"].Data.Result {
+		key := [3]string{sample.Metric["db_phase"], sample.Metric["db_outcome"], sample.Metric["db_cause"]}
+		rawRate, _ := sample.Value[1].(string)
+		rate, err := strconv.ParseFloat(rawRate, 64)
+		if !wantErrors[key] || err != nil || !(rate > 0) {
+			t.Errorf("unexpected PostgreSQL error series or rate: %v", sample)
+		}
+		delete(wantErrors, key)
+	}
+	if len(wantErrors) != 0 {
+		t.Errorf("PostgreSQL errors panel is missing %v", wantErrors)
 	}
 
 	acquiredNow := prom.query(t, `max(db_pool_connections{job="invitations", db_pool_role="app", state="acquired"})`)
