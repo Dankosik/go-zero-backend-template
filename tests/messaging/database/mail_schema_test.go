@@ -655,6 +655,19 @@ func TestEventMailPendingUpgrade(t *testing.T) {
 		assert(t, admin, `SELECT NOT convalidated FROM pg_catalog.pg_constraint
 			WHERE conrelid = 'app.mail_deliveries'::regclass AND conname = 'mail_pending_invariant'`)
 
+		v8VerifyPath := filepath.Join(t.TempDir(), "verify.sql")
+		write(t, v8VerifyPath, "SELECT true;\n")
+		if _, err := migrate.Run(ctx, migrate.Options{
+			Owner:      "mail",
+			Roles:      []string{"worker"},
+			River:      jobsmigrate.River{},
+			Dir:        v8Dir,
+			VerifyFile: v8VerifyPath,
+			Config:     c.Config("mail_migrator"),
+		}); !errors.Is(err, migrate.ErrPostconditions) {
+			t.Fatalf("migrator passed while mail_pending_invariant was NOT VALID at v8: got %v, want ErrPostconditions", err)
+		}
+
 		concurrentTx, err := workerConn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 		check(t, err)
 		defer func() { _ = concurrentTx.Rollback(context.Background()) }()
@@ -672,6 +685,14 @@ func TestEventMailPendingUpgrade(t *testing.T) {
 
 		verifySQL := string(read(t, filepath.Join(eventMailRoot, "verify.sql")))
 		assert(t, admin, verifySQL)
+		verifyOpts := migrate.Options{
+			Owner:      "mail",
+			Roles:      []string{"worker"},
+			River:      jobsmigrate.River{},
+			Dir:        filepath.Join(eventMailRoot, "migrations"),
+			VerifyFile: filepath.Join(eventMailRoot, "verify.sql"),
+			Config:     c.Config("mail_migrator"),
+		}
 		for _, mutate := range [][]string{
 			{"ALTER TABLE app.mail_deliveries DROP CONSTRAINT mail_pending_invariant"},
 			{
@@ -685,17 +706,23 @@ func TestEventMailPendingUpgrade(t *testing.T) {
 					CHECK (status <> 'pending' OR attempt_count = 0)`,
 			},
 		} {
-			tx, err := admin.Begin(ctx)
-			check(t, err)
 			for _, stmt := range mutate {
-				_, err = tx.Exec(ctx, stmt)
+				_, err = admin.Exec(ctx, stmt)
 				check(t, err)
 			}
-			var ok bool
-			check(t, tx.QueryRow(ctx, verifySQL).Scan(&ok))
-			check(t, tx.Rollback(ctx))
-			if ok {
-				t.Fatalf("verify.sql passed after mutation: %v", mutate)
+			_, err = migrate.Run(ctx, verifyOpts)
+			if !errors.Is(err, migrate.ErrPostconditions) {
+				t.Fatalf("migrator verification passed after mutation %v: got err=%v, want ErrPostconditions", mutate, err)
+			}
+			_, err = admin.Exec(ctx, `ALTER TABLE app.mail_deliveries DROP CONSTRAINT IF EXISTS mail_pending_invariant`)
+			check(t, err)
+			_, err = admin.Exec(ctx, `ALTER TABLE app.mail_deliveries ADD CONSTRAINT mail_pending_invariant
+				CHECK (status <> 'pending' OR (attempt_count = 0 AND uncertain_since IS NULL))`)
+			check(t, err)
+			reapplied, err := migrate.Run(ctx, verifyOpts)
+			check(t, err)
+			if reapplied != 0 {
+				t.Fatalf("expected idempotent rerun after restore, got applied=%d", reapplied)
 			}
 		}
 
@@ -819,13 +846,6 @@ func TestEventMailPendingUpgrade(t *testing.T) {
 					AND conname = 'mail_pending_invariant'
 					AND NOT convalidated)`, totalMigrations)
 
-		verifySQL := string(read(t, filepath.Join(eventMailRoot, "verify.sql")))
-		var verifyBefore bool
-		check(t, admin.QueryRow(ctx, verifySQL).Scan(&verifyBefore))
-		if verifyBefore {
-			t.Fatal("verify.sql passed while mail_pending_invariant was NOT VALID")
-		}
-
 		migrator := connect(t, c.DSN("mail_migrator"))
 		_, err = migrator.Exec(ctx, `ALTER TABLE app.mail_deliveries VALIDATE CONSTRAINT mail_pending_invariant`)
 		requirePendingConstraintViolation(t, ctx, migrator, "validate_existing_rows", false, err)
@@ -918,7 +938,7 @@ func TestEventMailPendingUpgrade(t *testing.T) {
 
 		migration(t, runRelease(), "applied="+strconv.Itoa(totalMigrations-8))
 		migration(t, runRelease(), "applied=0")
-		assert(t, admin, verifySQL)
+		assert(t, admin, string(read(t, filepath.Join(eventMailRoot, "verify.sql"))))
 		if remaining := scanContradictoryPending(t, ctx, workerConn); len(remaining) != 0 {
 			t.Fatalf("found contradictions before restart: %+v", remaining)
 		}

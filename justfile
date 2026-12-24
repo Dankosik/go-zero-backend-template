@@ -16,7 +16,7 @@ generate surface="":
     python3 -IB dev/generate.py generate ${1:+"$1"}
 
 fmt:
-    golangci-lint fmt ./... ./examples/notes/integration/testdata/notes ./tests/fixtures/probe/testdata/standalone ./tests/integration/testdata/probe
+    golangci-lint fmt ./... ./examples/notes/integration/testdata/notes ./tests/fixtures/probe/testdata/images ./tests/integration/testdata/probe
     ruff format dev tests
     taplo fmt
     git ls-files --cached --others --exclude-standard -z '*.sh' | xargs -0 shfmt -w -i 2 -ci --
@@ -50,8 +50,8 @@ lint-static: lint-docs
 
 lint-go:
     golangci-lint config verify
-    @diff=$(golangci-lint fmt --diff ./... ./examples/notes/integration/testdata/notes ./tests/fixtures/probe/testdata/standalone ./tests/integration/testdata/probe); if [[ -n "$diff" ]]; then printf 'Run just fmt to format\n%s\n' "$diff" >&2; exit 1; fi
-    golangci-lint run --allow-parallel-runners --timeout=6m --build-tags=integration,keycloak ./... ./tests/fixtures/probe/testdata/standalone ./tests/integration/testdata/probe
+    @diff=$(golangci-lint fmt --diff ./... ./examples/notes/integration/testdata/notes ./tests/fixtures/probe/testdata/images ./tests/integration/testdata/probe); if [[ -n "$diff" ]]; then printf 'Run just fmt to format\n%s\n' "$diff" >&2; exit 1; fi
+    golangci-lint run --allow-parallel-runners --timeout=6m --build-tags=integration,keycloak ./... ./tests/fixtures/probe/testdata/images ./tests/integration/testdata/probe
 
 lint: lint-static lint-go
 

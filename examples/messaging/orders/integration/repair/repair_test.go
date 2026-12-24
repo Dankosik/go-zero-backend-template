@@ -192,12 +192,24 @@ func TestExhaustedPublicationRepair(t *testing.T) {
 	check(t, err)
 	invoke(before, "accepted_sequence=0")
 	invoke(accepted, "accepted_sequence=1")
+	diag := pgtest.DiagnosticReader(t, db, "outbox_orders.sql")
+	var visible bool
+	check(t, diag.QueryRow(ctx, `SELECT job_state='discarded' AND attempt=1 FROM diagnostics.outbox_orders
+		WHERE job_id=$1 AND event_id=$2`, accepted.JobID, accepted.EventID).Scan(&visible))
+	if !visible {
+		t.Fatal("expected discarded Orders publication after inspect")
+	}
 	accepted.ID, accepted.Action, accepted.DependentOutcome = uuid.NewString(), "retry", "subscriber pending"
 	invoke(accepted, "")
 	accepted.ID, accepted.Action, accepted.DependentOutcome = uuid.NewString(), "dispose", "subscriber recovery owns sequence 1"
 	invoke(accepted, "accepted_sequence=1")
 	cancelled.Action, cancelled.DependentOutcome = "dispose", "owner accepted missing delivery"
 	invoke(cancelled, "accepted_sequence=0")
+	check(t, diag.QueryRow(ctx, `SELECT count(*)=1 AND bool_and(job_id=$1 AND event_id=$2)
+		FROM diagnostics.outbox_orders`, before.JobID, before.EventID).Scan(&visible))
+	if !visible {
+		t.Fatal("expected only the undisposed order in the backlog")
+	}
 	cancelled.ID, cancelled.Action = uuid.NewString(), "retry"
 	invoke(cancelled, "")
 	before.Action, before.DependentOutcome = "retry", "subscriber pending and duplicate safe"
@@ -219,6 +231,10 @@ func TestExhaustedPublicationRepair(t *testing.T) {
 	waitFor(t, db, `SELECT j.state='completed' AND j.attempt=2 AND j.args->>'event_id'=$2
 		AND j.metadata->'publication'->>'stream'='ORDERS' AND j.metadata->'publication'->>'sequence'='2'
 		FROM app.river_job j WHERE j.id=$1`, before.JobID, before.EventID)
+	check(t, diag.QueryRow(ctx, "SELECT EXISTS (SELECT FROM diagnostics.outbox_orders)").Scan(&visible))
+	if visible {
+		t.Fatal("completed or disposed order still in the backlog")
+	}
 	before.ID = uuid.NewString()
 	invoke(before, "")
 	waitFor(t, db, `SELECT count(*)=5 AND count(*) FILTER (WHERE action='retry')=1

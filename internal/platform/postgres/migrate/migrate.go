@@ -53,6 +53,7 @@ type RiverHook interface {
 	Plan() (*RiverRelease, error)
 	Apply(context.Context, *pgxpool.Pool, *RiverRelease) error
 	Verify(context.Context, *sql.Tx, Profile, bool) error
+	VerifyPostconditions(context.Context, *sql.Tx, Profile) error
 }
 
 func (o Options) Main() {

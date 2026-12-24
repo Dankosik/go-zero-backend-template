@@ -1,0 +1,971 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Application diagnostics for Go services exporting OTLP/HTTP metrics with Prometheus UnderscoreEscapingWithSuffixes. Load prometheus-rules.yaml in the selected Prometheus server for the alert panels. A first occurrence may leave the traffic rate at zero. Verify stalled work and uncertain outcomes in PostgreSQL and with the provider before acting.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "id": 100,
+      "panels": [],
+      "title": "Service Health and Operational Anomalies",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "A value of 1 marks a pending or firing GET /readyz 503 alert for this replica. Check whether it is draining. The series ends when the alert clears.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 0,
+        "y": 1
+      },
+      "id": 1,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "ALERTS{job=~\"$job\", alertname=\"BackendReadinessFailing\"}",
+          "legendFormat": "{{job}} {{instance}} {{alertstate}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Readiness Alerts (/readyz 503)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "A value of 1 marks a firing alert for a lost COMMIT reply or an HTTP 500 outcome_unknown, including the first occurrence. The series ends when the alert clears. Use op_ref to check the read-only receipt view where available. A missing receipt leaves the outcome unknown.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 6,
+        "y": 1
+      },
+      "id": 2,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "ALERTS{job=~\"$job\", alertname=\"BackendCommitOutcomeUnknown\", alertstate=\"firing\"}",
+          "legendFormat": "db commit unknown ({{job}})",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "ALERTS{job=~\"$job\", alertname=\"BackendHTTPOutcomeUnknown\", alertstate=\"firing\"}",
+          "legendFormat": "http unknown ({{job}} {{http_route}})",
+          "refId": "B"
+        }
+      ],
+      "title": "Unknown Commit and HTTP Outcome Alerts",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "A value of 1 marks a firing River alert by queue and job kind, including the first exhausted attempt or panic. The series ends when the alert clears. Check durable work even when no alert is active.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 12,
+        "y": 1
+      },
+      "id": 3,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "ALERTS{job=~\"$job\", alertname=\"BackendRiverJobExhausted\", alertstate=\"firing\"}",
+          "legendFormat": "exhausted {{job}} {{job_queue}}/{{job_kind}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "ALERTS{job=~\"$job\", alertname=\"BackendRiverJobPanic\", alertstate=\"firing\"}",
+          "legendFormat": "panic {{job}} {{job_queue}}/{{job_kind}}",
+          "refId": "B"
+        }
+      ],
+      "title": "River Alerts for Exhausted Attempts and Panics",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Partial HTTP replies served while an optional dependency was unavailable.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 18,
+        "y": 1
+      },
+      "id": 4,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (job, http_route, degraded) (increase(http_degraded_responses_total{job=~\"$job\"}[$__rate_interval]))",
+          "legendFormat": "{{job}} {{http_route}} ({{degraded}})",
+          "refId": "A"
+        }
+      ],
+      "title": "Degraded HTTP Responses",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 7
+      },
+      "id": 200,
+      "panels": [],
+      "title": "HTTP: Access Refusal vs Overload vs Dependency Failure",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Separates caller access refusals (401/403), local admission saturation or drain (503 unavailable), dependency failures (503 dependency_unavailable, 504 timeout, 502 invalid_reply), outcome_unknown (500), and unexpected 500 internal errors.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "id": 5,
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (job, http_route) (rate(http_server_requests_total{job=~\"$job\", http_route!~\"/livez|/readyz\", http_response_status_code=~\"401|403\"}[$__rate_interval]))",
+          "legendFormat": "access_refusal {{job}} {{http_route}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (job, http_route) (rate(http_server_requests_total{job=~\"$job\", http_route!~\"/livez|/readyz\", http_response_status_code=\"503\", error_type=\"unavailable\"}[$__rate_interval]))",
+          "legendFormat": "overload_or_drain {{job}} {{http_route}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (job, http_route, error_type) (rate(http_server_requests_total{job=~\"$job\", http_route!~\"/livez|/readyz\", error_type=~\"dependency_unavailable|timeout|invalid_reply\"}[$__rate_interval]))",
+          "legendFormat": "dependency_failure {{job}} {{http_route}} ({{error_type}})",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (job, http_route) (rate(http_server_requests_total{job=~\"$job\", http_route!~\"/livez|/readyz\", error_type=\"outcome_unknown\"}[$__rate_interval]))",
+          "legendFormat": "outcome_unknown {{job}} {{http_route}}",
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (job, http_route) (rate(http_server_requests_total{job=~\"$job\", http_route!~\"/livez|/readyz\", http_response_status_code=\"500\", error_type=\"internal\"}[$__rate_interval]))",
+          "legendFormat": "internal_500 {{job}} {{http_route}}",
+          "refId": "E"
+        }
+      ],
+      "title": "HTTP Failure Classification by Route",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Non-allowed access outcomes split by caller_kind and access_reason. Separates *_denied and missing_caller from source_unavailable and source_timeout.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "id": 6,
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (job, caller_kind, access_reason) (rate(access_decisions_total{job=~\"$job\", access_reason!=\"allowed\"}[$__rate_interval]))",
+          "legendFormat": "{{job}} {{caller_kind}} {{access_reason}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Access Refusals vs Permission Source Outages",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Idempotent write outcomes by HTTP route (created, replayed, replayed_race, mismatch, denied, unknown, unavailable, timeout).",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 15
+      },
+      "id": 7,
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (job, http_route, op_outcome) (rate(idempotency_outcomes_total{job=~\"$job\", http_route!=\"\"}[$__rate_interval]))",
+          "legendFormat": "{{job}} {{http_route}} {{op_outcome}}",
+          "refId": "A"
+        }
+      ],
+      "title": "HTTP Idempotency Outcomes",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "p95 HTTP request duration on non-probe routes.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 15
+      },
+      "id": 8,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (job, http_route, le) (rate(http_server_duration_seconds_bucket{job=~\"$job\", http_route!~\"/livez|/readyz\"}[$__rate_interval])))",
+          "legendFormat": "p95 {{job}} {{http_route}}",
+          "refId": "A"
+        }
+      ],
+      "title": "HTTP p95 Latency by Route",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 22
+      },
+      "id": 300,
+      "panels": [],
+      "title": "RPC: Access Refusal vs Overload vs Dependency Failure",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Unary gRPC server non-OK calls. Separates PermissionDenied/Unauthenticated (access refusal), ResourceExhausted (admission overload, uncommitted), and Unavailable/DeadlineExceeded/Internal (drain, source outage, or dependency failure).",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 23
+      },
+      "id": 9,
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (job, rpc_service, rpc_method, rpc_grpc_status_code, access_reason) (rate(rpc_server_calls_total{job=~\"$job\", rpc_grpc_status_code!=\"OK\"}[$__rate_interval]))",
+          "legendFormat": "{{job}} {{rpc_method}} {{rpc_grpc_status_code}} {{access_reason}}",
+          "refId": "A"
+        }
+      ],
+      "title": "RPC Server Non-OK Calls",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Outbound unary RPC failures by peer and outcome: denied (access), overloaded (ResourceExhausted), unavailable, timeout, budget_exhausted (caller reserve spent before dial), canceled, failed.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 23
+      },
+      "id": 10,
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (job, rpc_peer, rpc_method, rpc_outcome) (rate(rpc_client_calls_total{job=~\"$job\", rpc_outcome!=\"ok\"}[$__rate_interval]))",
+          "legendFormat": "{{job}} -> {{rpc_peer}}/{{rpc_method}} ({{rpc_outcome}})",
+          "refId": "A"
+        }
+      ],
+      "title": "RPC Client Failures by Peer and Outcome",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "p95 server and client RPC call duration.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 23
+      },
+      "id": 11,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (job, rpc_method, le) (rate(rpc_server_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "legendFormat": "server p95 {{job}} {{rpc_method}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (job, rpc_peer, rpc_method, le) (rate(rpc_client_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "legendFormat": "client p95 {{job}} -> {{rpc_peer}}/{{rpc_method}}",
+          "refId": "B"
+        }
+      ],
+      "title": "RPC Server and Client p95 Latency",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 30
+      },
+      "id": 400,
+      "panels": [],
+      "title": "PostgreSQL: Pool Wait vs Operation Error",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "pgxpool slot states per replica and role (acquired, idle, constructing, max). Acquired or constructing equal to max with rising empty_wait indicates pool saturation.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 31
+      },
+      "id": 12,
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "db_pool_connections{job=~\"$job\"}",
+          "legendFormat": "{{job}} {{instance}} {{db_pool_role}} {{state}}",
+          "refId": "A"
+        }
+      ],
+      "title": "PostgreSQL Pool Connections by Replica and State",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Pool wait signals only: empty-pool wait seconds/sec, canceled acquires/sec, and local ErrAcquireTimeout (db_phase=acquire, db_cause=deadline).",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 31
+      },
+      "id": 13,
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (job, instance, db_pool_role) (rate(db_pool_empty_wait_seconds_total{job=~\"$job\"}[$__rate_interval]))",
+          "legendFormat": "empty_wait s/s {{job}} {{instance}} {{db_pool_role}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (job, instance, db_pool_role) (rate(db_pool_acquire_canceled_total{job=~\"$job\"}[$__rate_interval]))",
+          "legendFormat": "acquire_canceled/s {{job}} {{instance}} {{db_pool_role}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (job) (rate(db_operations_total{job=~\"$job\", db_phase=\"acquire\", db_outcome=\"unavailable\", db_cause=\"deadline\"}[$__rate_interval]))",
+          "legendFormat": "acquire_timeout/s {{job}}",
+          "refId": "C"
+        }
+      ],
+      "title": "PostgreSQL Pool Wait and Acquire Saturation",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "PostgreSQL operation failures by phase, outcome and cause or SQLSTATE. Check pool waits and unknown COMMIT outcomes separately. Normal lookup misses are excluded.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 38
+      },
+      "id": 14,
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (job, db_phase, db_outcome, db_cause) (rate(db_operations_total{job=~\"$job\", db_phase!=\"acquire\", db_outcome=~\"unavailable|timeout|failed|aborted\"}[$__rate_interval]))",
+          "legendFormat": "{{job}} {{db_phase}} {{db_outcome}} ({{db_cause}})",
+          "refId": "A"
+        }
+      ],
+      "title": "PostgreSQL Operation Errors (Excluding Acquire Wait)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "p95 PostgreSQL phase duration comparing acquire wait against lookup, replay, write, commit, and rollback.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 38
+      },
+      "id": 15,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (job, db_phase, le) (rate(db_operation_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "legendFormat": "p95 {{job}} {{db_phase}}",
+          "refId": "A"
+        }
+      ],
+      "title": "PostgreSQL p95 Duration by Phase",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 45
+      },
+      "id": 500,
+      "panels": [],
+      "title": "River Workers (Mail, Payments, Outbox Relay) and Authoritative Checks",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Completed River attempt outcomes across mail (mail_send_v1), payments (payment_settle_v1), publish Outbox (publish_event_v1), and local queues. Inspect river attempt logs for exact bounded reason and overdue_ms.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 46
+      },
+      "id": 16,
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (job, job_queue, job_kind, job_outcome, job_exhausted) (rate(jobs_attempts_total{job=~\"$job\"}[$__rate_interval]))",
+          "legendFormat": "{{job}} {{job_queue}}/{{job_kind}} {{job_outcome}} exhausted={{job_exhausted}}",
+          "refId": "A"
+        }
+      ],
+      "title": "River Job Attempts by Queue, Kind and Outcome",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "p95 River attempt execution duration by queue and job kind.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 46
+      },
+      "id": 17,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (job, job_queue, job_kind, le) (rate(jobs_attempt_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "legendFormat": "p95 {{job}} {{job_queue}}/{{job_kind}}",
+          "refId": "A"
+        }
+      ],
+      "title": "River Attempt p95 Duration",
+      "type": "timeseries"
+    },
+    {
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 46
+      },
+      "id": 18,
+      "options": {
+        "code": {
+          "language": "markdown",
+          "showLineNumbers": false
+        },
+        "content": "### Verify durable work before recovery\n\nA zero rate or a cleared alert leaves the outcome open. Follow the read-only queries in `docs/operations/diagnostics.md`.\n\n- Check River and mail for stalled jobs, stranded sends and expired mandatory notices.\n- Use the producer's Outbox view from `outbox_orders.sql`, `outbox_invitations.sql` or `outbox_payments.sql`. Check JetStream and the receiving Inbox separately.\n- For a held reservation, match Payments and Inventory by tenant, reservation and order. Follow the Payments event ID to the Inbox. Missing evidence leaves the result unknown.\n\n**An alert alone never authorizes another send, a charge or a stock release.**",
+        "mode": "markdown"
+      },
+      "title": "Mandatory DB, Log and Provider Checks",
+      "type": "text"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": [
+    "backend",
+    "otlp",
+    "operations"
+  ],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "hide": 0,
+        "includeAll": false,
+        "label": "Prometheus",
+        "multi": false,
+        "name": "datasource",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "regex": "",
+        "skipUrlSync": false,
+        "type": "datasource"
+      },
+      {
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values({__name__=~\"http_server_requests_total|rpc_server_calls_total|rpc_client_calls_total|db_pool_connections|jobs_attempts_total\"}, job)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Service (job)",
+        "multi": true,
+        "name": "job",
+        "options": [],
+        "query": {
+          "qryType": 1,
+          "query": "label_values({__name__=~\"http_server_requests_total|rpc_server_calls_total|rpc_client_calls_total|db_pool_connections|jobs_attempts_total\"}, job)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "utc",
+  "title": "Backend Application Diagnostics (OTLP)",
+  "uid": "backend-app-diagnostics",
+  "version": 1
+}

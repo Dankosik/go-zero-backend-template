@@ -172,7 +172,8 @@ func TestBookingAdoption(t *testing.T) {
 		t.Fatal("adding Jobs removed the product's module exclusion")
 	}
 
-	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./internal/platform/jobs/...", "./internal/platform/mail/...", "./" + bookingProductApp + "/jobs/..."},
+	adoptiontest.RunGoTest(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./internal/platform/jobs/...", "./internal/platform/mail/...", "./internal/platform/providerhttp/...", "./" + bookingProductApp + "/jobs/..."},
+		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/providerhttp", Test: "TestParseHTTPSBaseURLAndNewClientValidation"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/" + bookingProductApp + "/jobs/prepare", Test: "TestBookingConfirmationTemplateV1"},
 	)
 
@@ -184,7 +185,7 @@ func TestBookingAdoption(t *testing.T) {
 	run(t, dir, "go", "build", "-mod=readonly", "-o", jobsWorker, "./"+bookingProductApp+"/jobs/cmd/worker")
 
 	jobsAPIDeps := run(t, dir, "go", "list", "-deps", "./"+bookingProductApp+"/jobs/cmd/api")
-	for _, forbidden := range []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "internal/platform/mail/resend", "internal/platform/mail/worker", "internal/platform/mail/template", "example.com/backend"} {
+	for _, forbidden := range []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "internal/platform/mail/resend", "internal/platform/mail/worker", "internal/platform/mail/template", "internal/platform/providerhttp", "example.com/backend"} {
 		if strings.Contains(jobsAPIDeps, forbidden) {
 			t.Fatalf("booking jobs API pulled forbidden dependency %q", forbidden)
 		}
@@ -354,7 +355,7 @@ func copyBookingBase(t *testing.T, root, dir string) {
 
 func copyBookingJobs(t *testing.T, root, dir string) {
 	t.Helper()
-	for _, pkg := range []string{"jobs", "mail", "recovery"} {
+	for _, pkg := range []string{"jobs", "mail", "providerhttp", "recovery"} {
 		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 	}
 	check(t, os.CopyFS(filepath.Join(dir, bookingProductApp, "jobs"), os.DirFS(filepath.Join(root, "examples", "booking", "jobs"))))

@@ -10,9 +10,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -137,7 +139,12 @@ func TestTrustRejectsIncompleteSettings(t *testing.T) {
 	s := newKeySource(t)
 	for _, issuer := range []string{
 		"", "http://host/realms/test", "https://host", "https://host/realms/", "https://host/realms/test/",
-		"https://host:99999/realms/test", "https://host/realms/../test", "https://host/realms/test?override",
+		"https://host:99999/realms/test", "https://host:09443/realms/test", "https://127.0.0.1:09443/realms/test",
+		"https://0.0.0.0:9443/realms/test", "https://[::]:9443/realms/test",
+		"https://[::ffff:127.0.0.1]:9443/realms/test", "https://224.0.0.1:9443/realms/test",
+		"https://[0:0::1]:9443/realms/test", "https://HOST.test/realms/test",
+		"https://a,b/realms/test", "https://bad_host/realms/test", "https://-bad/realms/test",
+		"https://host/realms/../test", "https://host/realms/test?override",
 		"https://host/realms/test#fragment", "https://user@host/realms/test", "https://host/realms/test%2Fadmin",
 		"https://*/realms/test", "https://host/realms/*",
 	} {
@@ -149,6 +156,20 @@ func TestTrustRejectsIncompleteSettings(t *testing.T) {
 			}
 			t.Errorf("issuer %q: got (%v, %v), want nil and ErrConfig", issuer, trust, err)
 		}
+	}
+	for _, issuer := range []string{
+		"https://127.0.0.1:9443/realms/test",
+		"https://[::1]:9443/realms/test",
+		"https://auth.example.com/realms/prod",
+	} {
+		cfg := s.cfg
+		cfg.Issuer = issuer
+		trust, err := identity.NewTrust(cfg)
+		if err != nil {
+			t.Errorf("valid issuer %q rejected: %v", issuer, err)
+			continue
+		}
+		trust.Close()
 	}
 	for _, change := range []func(*identity.Config){
 		func(c *identity.Config) { c.Roots = nil },
@@ -586,10 +607,12 @@ func TestOpenTrustDistinguishesConfigFromProviderOutage(t *testing.T) {
 	}
 
 	for name, src := range map[string]identity.TrustSource{
-		"empty_issuer": {Issuer: "", CAFile: caFile},
-		"http_issuer":  {Issuer: "http://127.0.0.1:9443/realms/test", CAFile: caFile},
-		"empty_ca":     {Issuer: s.cfg.Issuer, CAFile: ""},
-		"system_ca":    {Issuer: s.cfg.Issuer, CAFile: "system"},
+		"empty_issuer":     {Issuer: "", CAFile: caFile},
+		"http_issuer":      {Issuer: "http://127.0.0.1:9443/realms/test", CAFile: caFile},
+		"empty_ca":         {Issuer: s.cfg.Issuer, CAFile: ""},
+		"blank_ca":         {Issuer: s.cfg.Issuer, CAFile: "   "},
+		"system_ca":        {Issuer: s.cfg.Issuer, CAFile: "system"},
+		"padded_system_ca": {Issuer: s.cfg.Issuer, CAFile: " system "},
 	} {
 		t.Run("validate_"+name, func(t *testing.T) {
 			err := src.Validate()
@@ -680,4 +703,63 @@ func TestOpenTrustDistinguishesConfigFromProviderOutage(t *testing.T) {
 			t.Fatalf("closed trust Ready = %v, want ErrUnavailable", err)
 		}
 	})
+}
+
+func TestTrustIgnoresAmbientProxy(t *testing.T) {
+	if os.Getenv("TEST_IDENTITY_NO_PROXY") == "" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestTrustIgnoresAmbientProxy$")
+		cmd.Env = append(os.Environ(), "TEST_IDENTITY_NO_PROXY=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("proxy subprocess: %v\n%s", err, out)
+		}
+		return
+	}
+
+	const issuerHost = "issuer.example.com:9443"
+	var proxyHits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.Host != issuerHost {
+			t.Errorf("unexpected proxy request: %s %s", r.Method, r.Host)
+		}
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(proxy.Close)
+	t.Setenv("HTTPS_PROXY", proxy.URL)
+	t.Setenv("https_proxy", proxy.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	issuer := newBearerIssuer(t)
+	origin := strings.TrimSuffix(strings.TrimPrefix(issuer.cfg.Issuer, "https://"), "/realms/test")
+	issuer.cfg.Issuer = "https://" + issuerHost + "/realms/test"
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		switch addr {
+		case issuerHost:
+			addr = origin
+		case proxy.Listener.Addr().String():
+		default:
+			return nil, errors.New("unexpected dial target")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+
+	control := &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, DialContext: dial}}
+	defer control.CloseIdleConnections()
+	if resp, err := control.Get(issuer.cfg.Issuer + "/protocol/openid-connect/certs"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("control client bypassed the proxy")
+	}
+	if proxyHits.Load() != 1 || issuer.requests.Load() != 0 {
+		t.Fatal("control client did not reach only the proxy")
+	}
+
+	trust := issuer.trust(t)
+	trust.SetDialContextForTest(dial)
+	if err := trust.Ready(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if proxyHits.Load() != 1 || issuer.requests.Load() != 1 {
+		t.Fatalf("expected direct JWKS fetch: proxy=%d issuer=%d", proxyHits.Load(), issuer.requests.Load())
+	}
 }

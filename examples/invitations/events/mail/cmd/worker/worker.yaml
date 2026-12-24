@@ -1,3 +1,5 @@
+# Split mail worker configuration using mTLS RPC to Invitations mail-source (see docs/development/trust.md).
+# All mounted files are read once at startup; rotate cert/CA/password/API-key files via restart.
 Postgres:
   Address: postgres.test:5432
   Database: mail
@@ -5,14 +7,17 @@ Postgres:
   PasswordFile: /config/password
   CAFile: /config/ca.crt
   MaxConns: 8
+# Target is the dial host:port; ServerName is the exact DNS SAN verified on the server certificate.
 Source:
   Target: invitations-mail.backend.svc:8443
   ServerName: invitations-mail.backend.internal
   TimeoutMillis: 1500
+# Workload mTLS client identity; client certificate DNS SAN must appear in mail-source AllowedPeers.
 WorkloadTLS:
   CAFile: /config/rpc_ca.crt
   CertFile: /config/mail_worker.crt
   KeyFile: /config/mail_worker.key
+# Outbound Resend provider configuration (sending_access key only; omit CAFile for https://api.resend.com).
 Mail:
   BaseURL: https://127.0.0.1:9444
   AccountID: invitations-mail

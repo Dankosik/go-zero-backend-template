@@ -54,6 +54,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		"internal/platform/idempotency",
 		"internal/platform/jobs",
 		"internal/platform/postgres",
+		"internal/platform/providerhttp",
 		"internal/platform/recovery",
 		"internal/platform/runtime",
 		"internal/platform/secretfile",
@@ -100,6 +101,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/jobs/migrate", Test: "TestRiverRequiresWorker"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/postgres", Test: "TestCommitOutcome"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/postgres/migrate", Test: "TestMigrationRoles"},
+		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/providerhttp", Test: "TestParseHTTPSBaseURLAndNewClientValidation"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/recovery", Test: "TestLoadOneConfiguration"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/runtime", Test: "TestServerConfig"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/runtime/correlation", Test: "TestParseTraceparentMatchesOTelExtractor"},
@@ -137,6 +139,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		exact     []string
 	}{
 		{"payments-api", "./services/payments/cmd/api", []string{
+			"example.com/acme-payments/internal/platform/providerhttp",
 			"example.com/acme-payments/services/payments/httpprovider",
 			"example.com/acme-payments/services/payments/worker",
 			"example.com/acme-payments/services/payments/recover",
@@ -154,6 +157,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 			"example.com/acme-payments/services/payments/events",
 		}, nil},
 		{"payments-migrate", "./services/payments/cmd/migrate", []string{
+			"example.com/acme-payments/internal/platform/providerhttp",
 			"example.com/acme-payments/services/payments/httpprovider",
 			"example.com/acme-payments/services/payments/events",
 			"github.com/zeromicro/go-zero/rest",

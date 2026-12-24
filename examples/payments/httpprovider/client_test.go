@@ -71,6 +71,22 @@ func TestClientConfigAndDedupeScopeExcludesSecret(t *testing.T) {
 		t.Fatalf("non-https URL got %v, want ErrConfig", err)
 	}
 	if _, err := httpprovider.New(httpprovider.Config{
+		BaseURL:    srv.URL + "/v1|bad",
+		AccountID:  "merchant-01",
+		APIKeyFile: keyPath,
+		CAFile:     caPath,
+	}); !errors.Is(err, jobs.ErrConfig) {
+		t.Fatalf("pipe in URL path got %v, want ErrConfig", err)
+	}
+	if _, err := httpprovider.New(httpprovider.Config{
+		BaseURL:    "https://api.example.test/" + strings.Repeat("a", 340),
+		AccountID:  "merchant-01",
+		APIKeyFile: keyPath,
+		CAFile:     caPath,
+	}); !errors.Is(err, jobs.ErrConfig) {
+		t.Fatalf("oversized base URL got %v, want ErrConfig", err)
+	}
+	if _, err := httpprovider.New(httpprovider.Config{
 		ProviderName: strings.Repeat("p", 128),
 		BaseURL:      "https://api.example.test/" + strings.Repeat("a", 300),
 		AccountID:    strings.Repeat("m", 128),

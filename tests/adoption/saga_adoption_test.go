@@ -34,7 +34,7 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 	}
 	platformDirs := []string{
 		"endpoint", "event", "idempotency", "inbox/consume", "inbox/runner", "inbox/reconcile", "inbox/redrive",
-		"jetstream", "jobs", "outbox/record", "outbox/relay", "postgres", "recovery",
+		"jetstream", "jobs", "outbox/record", "outbox/relay", "postgres", "providerhttp", "recovery",
 		"runtime", "secretfile", "telemetry", "tlsroots", "web",
 	}
 	for _, rel := range platformDirs {
@@ -83,7 +83,7 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 			name:     "payments-api",
 			pkg:      "./services/payments/cmd/api",
 			required: []string{"github.com/riverqueue/river"},
-			forbid:   []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/inventory"},
+			forbid:   []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/providerhttp", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/inventory"},
 		},
 		{
 			name:     "payments-worker",
@@ -95,7 +95,7 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 			name:     "payments-relay",
 			pkg:      "./services/payments/events/cmd/relay",
 			required: []string{"github.com/riverqueue/river", "github.com/nats-io/nats.go"},
-			forbid:   []string{"github.com/pressly/goose/v3", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/recover", "example.org/acme/services/inventory"},
+			forbid:   []string{"github.com/pressly/goose/v3", "example.org/acme/internal/platform/providerhttp", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/recover", "example.org/acme/services/inventory"},
 		},
 		{
 			name:     "payment-recover",
@@ -107,31 +107,31 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 			name:     "payments-migrate",
 			pkg:      "./services/payments/events/cmd/migrate",
 			required: []string{"github.com/pressly/goose/v3", "github.com/riverqueue/river"},
-			forbid:   []string{"github.com/nats-io/", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/inventory"},
+			forbid:   []string{"github.com/nats-io/", "example.org/acme/internal/platform/providerhttp", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/inventory"},
 		},
 		{
 			name:     "inventory-migrate",
 			pkg:      "./services/inventory/events/cmd/migrate",
 			required: []string{"github.com/pressly/goose/v3"},
-			forbid:   []string{"github.com/riverqueue/", "github.com/nats-io/", "example.org/acme/services/payments"},
+			forbid:   []string{"github.com/riverqueue/", "github.com/nats-io/", "example.org/acme/internal/platform/providerhttp", "example.org/acme/services/payments"},
 		},
 		{
 			name:     "inventory-subscriber",
 			pkg:      "./services/inventory/events/cmd/subscriber",
 			required: []string{"github.com/nats-io/nats.go"},
-			forbid:   []string{"github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/recovery", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
+			forbid:   []string{"github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/providerhttp", "example.org/acme/internal/platform/recovery", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
 		},
 		{
 			name:     "inventory-inbox-redrive",
 			pkg:      "./services/inventory/events/cmd/inbox-redrive",
 			required: []string{"github.com/jackc/pgx/v5"},
-			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/inbox/runner", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
+			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/providerhttp", "example.org/acme/internal/platform/inbox/runner", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
 		},
 		{
 			name:     "inventory-inbox-reconcile",
 			pkg:      "./services/inventory/events/cmd/inbox-reconcile",
 			required: []string{"github.com/nats-io/nats.go"},
-			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/inbox/runner", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
+			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/riverqueue/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/providerhttp", "example.org/acme/internal/platform/inbox/runner", "example.org/acme/services/payments/httpprovider", "example.org/acme/services/payments/worker", "example.org/acme/services/payments/recover", "example.org/acme/services/payments/enqueue"},
 		},
 	}
 

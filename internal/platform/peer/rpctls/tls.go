@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"io"
 	"os"
 	"slices"
 	"time"
@@ -90,26 +91,32 @@ func (f TLS) Credentials(allowed []string, usage x509.ExtKeyUsage) (credentials.
 	if usage == x509.ExtKeyUsageClientAuth && len(peers) != 1 {
 		return nil, errors.New("RPC client requires one explicit server DNS name")
 	}
-	for _, path := range []string{f.CAFile, f.CertFile, f.KeyFile} {
-		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
-			return nil, errors.New("RPC requires mounted TLS files")
-		}
+	if f.CAFile == "system" {
+		return nil, errors.New("RPC requires an explicit CA file")
 	}
-	ca, err := os.ReadFile(f.CAFile)
+	ca, err := readRegularFile(f.CAFile)
 	if err != nil {
-		return nil, errors.New("cannot read RPC trust bundle")
+		return nil, err
 	}
 	now := time.Now()
 	roots := trustBundle(ca, now)
 	if roots == nil {
 		return nil, errors.New("invalid RPC trust bundle")
 	}
-	pair, err := tls.LoadX509KeyPair(f.CertFile, f.KeyFile)
+	certPEM, err := readRegularFile(f.CertFile)
 	if err != nil {
+		return nil, err
+	}
+	keyPEM, err := readRegularFile(f.KeyFile)
+	if err != nil {
+		return nil, err
+	}
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil || pair.Leaf == nil {
 		return nil, errors.New("invalid RPC key pair")
 	}
 	leaf := pair.Leaf
-	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) || len(leaf.DNSNames) == 0 ||
+	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) || !slices.ContainsFunc(leaf.DNSNames, endpoint.DNSName) ||
 		len(leaf.ExtKeyUsage) > 0 && !slices.Contains(leaf.ExtKeyUsage, usage) && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageAny) {
 		return nil, errors.New("unusable RPC identity")
 	}
@@ -131,4 +138,28 @@ func (f TLS) Credentials(allowed []string, usage x509.ExtKeyUsage) (credentials.
 		cfg.RootCAs = roots
 	}
 	return credentials.NewTLS(cfg), nil
+}
+
+func readRegularFile(path string) ([]byte, error) {
+	if path == "" {
+		return nil, errors.New("RPC requires mounted TLS files")
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, errors.New("RPC requires mounted TLS files")
+	}
+	file, err := os.Open(path) //nolint:gosec // G304: operator-configured RPC TLS file path
+	if err != nil {
+		return nil, errors.New("RPC requires mounted TLS files")
+	}
+	defer func() { _ = file.Close() }()
+	info, err = file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, errors.New("RPC requires mounted TLS files")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, info.Size()+1))
+	if err != nil || int64(len(data)) != info.Size() {
+		return nil, errors.New("cannot read RPC TLS file")
+	}
+	return data, nil
 }

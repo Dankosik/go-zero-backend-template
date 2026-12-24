@@ -2,7 +2,9 @@ package telemetry
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"math"
 	"net"
@@ -62,6 +64,7 @@ func (c Config) Validate() error {
 
 type Runtime struct {
 	tracerProvider *sdktrace.TracerProvider
+	traceExporter  sdktrace.SpanExporter
 	meterProvider  *sdkmetric.MeterProvider
 	transport      *http.Transport
 }
@@ -110,7 +113,10 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 	if cfg.ExportIntervalMs > 0 {
 		interval = time.Duration(cfg.ExportIntervalMs) * time.Millisecond
 	}
-	res := resource.NewSchemaless(attribute.String("service.name", serviceName))
+	res := resource.NewSchemaless(
+		attribute.String("service.name", serviceName),
+		attribute.String("service.instance.id", newInstanceID()),
+	)
 	traceExp, err := otlptracehttp.New(ctx,
 		otlptracehttp.WithEndpoint(cfg.Endpoint),
 		otlptracehttp.WithHTTPClient(client),
@@ -156,7 +162,7 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 	)
 	otel.SetTracerProvider(tp)
 	otel.SetMeterProvider(mp)
-	return &Runtime{tracerProvider: tp, meterProvider: mp, transport: transport}, nil
+	return &Runtime{tracerProvider: tp, traceExporter: traceExp, meterProvider: mp, transport: transport}, nil
 }
 
 func (r *Runtime) Shutdown(timeout time.Duration) error {
@@ -168,12 +174,20 @@ func (r *Runtime) Shutdown(timeout time.Duration) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	var err error
+	var metricsDone chan error
 	if r.meterProvider != nil {
-		err = errors.Join(err, r.meterProvider.Shutdown(ctx))
+		metricsDone = make(chan error, 1)
+		go func() { metricsDone <- r.meterProvider.Shutdown(ctx) }()
 	}
+	var err error
 	if r.tracerProvider != nil {
-		err = errors.Join(err, r.tracerProvider.Shutdown(ctx))
+		err = r.tracerProvider.Shutdown(ctx)
+		if err != nil && r.traceExporter != nil {
+			err = errors.Join(err, r.traceExporter.Shutdown(ctx))
+		}
+	}
+	if metricsDone != nil {
+		err = errors.Join(<-metricsDone, err)
 	}
 	if r.transport != nil {
 		r.transport.CloseIdleConnections()
@@ -192,4 +206,10 @@ func ValidServiceName(name string) bool {
 		}
 	}
 	return true
+}
+
+func newInstanceID() string {
+	var raw [16]byte
+	_, _ = rand.Read(raw[:])
+	return hex.EncodeToString(raw[:])
 }

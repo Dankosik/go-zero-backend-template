@@ -8,6 +8,7 @@ import (
 
 	"example.com/backend/internal/platform/jobs/enqueue"
 	mailenqueue "example.com/backend/internal/platform/mail/enqueue"
+	"example.com/backend/internal/platform/postgres"
 )
 
 const (
@@ -24,7 +25,7 @@ func New() (func(context.Context, pgx.Tx, string) error, error) {
 		return nil, err
 	}
 	return func(ctx context.Context, tx pgx.Tx, reservationID string) error {
-		_, _, err := mailenqueue.RecordTx(ctx, tx, client, mailenqueue.Spec{
+		_, created, err := mailenqueue.RecordTx(ctx, tx, client, mailenqueue.Spec{
 			DeliveryKey:     "booking_confirmation:" + reservationID,
 			SourceKind:      SourceKind,
 			SourceID:        reservationID,
@@ -32,6 +33,9 @@ func New() (func(context.Context, pgx.Tx, string) error, error) {
 			TemplateVersion: TemplateV1,
 			SendBy:          time.Now().UTC().Add(SendWindow),
 		})
+		if err == nil && !created {
+			return postgres.ErrTarget
+		}
 		return err
 	}, nil
 }

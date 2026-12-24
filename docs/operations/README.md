@@ -49,7 +49,7 @@ Protected routing errors follow the same admission and authentication rules. An 
 
 On TERM or INT withdraw new work, including requests on open connections. While reachable, liveness stays 200 and readiness and new operations return 503. After listener closure a transport failure is expected. Join handlers before closing dependencies. Reconcile an unknown commit under the original authorized scope, intent and key on the primary. Never infer rollback from a lost reply.
 
-**Correlate retries and lost replies across replicas.** Every idempotent create operation computes a deterministic 16-hex `op_ref` from `(tenant_id, principal_id, operation, idempotency_key)` without storing or logging the raw key or recipient. Search sanitized stdout by `op_ref` to see the original attempt (`op_outcome=unknown` or `created`), PostgreSQL phases (`acquire`, `membership`, `write`, `replay`, `commit`), retries on another replica (`op_outcome=replayed`, `replayed_race`, `mismatch`, or `denied`) and River follow-up attempts (`river attempt` with `job_id`, `op_ref` and `exhausted`). When logs or spans are missing, query `app.request_receipt` on the primary and match `left(encode(sha256(convert_to('v1|' || tenant_id || '|' || principal_id || '|' || operation || '|' || idempotency_key, 'UTF8')), 'hex'), 16)`.
+**Correlate retries and lost replies across replicas.** The 16-hex `op_ref` derives from the tenant, principal, operation and idempotency key. Search sanitized stdout by this reference to follow the original attempt, its PostgreSQL phases, retries on other replicas and River jobs. When logs or spans are missing, use the [read-only receipt lookup](diagnostics.md#least-privilege-read-only-sql-access) on the primary. Confirm the full request identity with the service before acting.
 
 **Rotate by replacement.** Establish overlapping roots where needed. Mount the new pair, expected names and role-specific credentials on a candidate. Verify an independent handshake and fresh database session under each login, plus an actual operation. For the optional unary pair, check both approved workload DNS SANs and a typed call. Withdraw the old instance before revoking old access. Established sessions can outlive a credential. Keep the prior digest on failure only while its current trust, business policy and persisted state remain compatible: if a newer version admitted records rejected by the older policy (for example a newly permitted recipient pattern), rolling back leaves existing reads intact while replays for those records fail closed with 403 until a compatible newer version restores replay without manual receipt edits. For incompatible receipt formats, pause affected writes and [repair forward](release.md#rollback-and-repair). Infrastructure owns DNS, issuance, mounts, probes, monitoring, rollout, rollback approval and external grace periods.
 
@@ -66,24 +66,32 @@ See the [real process checks](../../tests/data.md#process-failures) for the scop
 
 ## Signals and dashboards
 
+Start with [application diagnostics and safe recovery](diagnostics.md) for the exact OTLP-to-Prometheus metric map, known telemetry gaps, LogsQL/TraceQL queries, least-privilege read-only SQL checks (`docs/operations/sql/`), and recovery command transitions.
+
+Portable application artifacts shipped beside these instructions:
+
+* [Application diagnostics Grafana dashboard](observability/grafana-application-diagnostics.json) (importable JSON using `${datasource}` and `$job`, covering readiness, unknown outcomes, HTTP, RPC, PostgreSQL pools/operations, and River workers)
+* [Prometheus alerting rules](observability/prometheus-rules.yaml) and [`promtool` verification suite](observability/prometheus-rules-test.yaml)
+* [Install read-only diagnostic views](diagnostics.md#least-privilege-read-only-sql-access) for [receipts](sql/request_receipt_by_op_ref.sql), [River](sql/river_backlog.sql), [mail](sql/mail_backlog.sql), [Inbox](sql/inbox_diagnostics.sql), [payments](sql/payments_saga.sql) or [inventory](sql/inventory_saga.sql). Install only the matching Outbox definition for the publisher.
+
 For PostgreSQL inspect the [role and migration procedure](../../internal/platform/postgres/README.md). Startup, pool pressure, query outcomes and migration errors use bounded diagnostic categories. Stop rollout on target refusal or incomplete history. Keep administrative investigation outside public logs. Restore the last compatible application only after checking current data and grants.
 
-The proposed monitoring profile uses Collector, Prometheus, VictoriaLogs, Tempo and Grafana. Collect Go application metrics and traces via OTLP/HTTP. Use local OTLP logs or tail sanitized production stdout once. In the [production reference](../technology.md#observability), Prometheus evaluates rules and Alertmanager delivers notifications. Exercise the [operator walkthrough](../technology.md#operator-walkthrough) and check for duplicate ingestion.
+The monitoring profile uses Collector, Prometheus, VictoriaLogs, Tempo and Grafana. Collect Go application metrics and traces via OTLP/HTTP (`service.name` maps to `job` and opaque per-process `service.instance.id` maps to `instance` under Prometheus `UnderscoreEscapingWithSuffixes`). Use local OTLP logs or tail sanitized production stdout once. In the [production reference](../technology.md#observability), Prometheus evaluates rules and Alertmanager delivers notifications. Exercise the [operator walkthrough](../technology.md#operator-walkthrough) and check for duplicate ingestion.
 
-| Dashboard | Questions it must answer |
-| --- | --- |
-| Services overview | Which build is serving, which replicas are ready and what is failing? |
-| HTTP | How do request rate, latency, failures, overload and cancellations change by route? |
-| RPC | Which peer and operation consume the budget or return errors? Are [retries delaying recovery](../patterns/research/retry-with-backoff.md#detecting-delayed-recovery)? |
-| PostgreSQL | Are pool waits, saturation, query time or transaction age growing? |
-| Valkey or Redis | Are misses, errors, fallback load and latency changing independently? |
-| JetStream | Which consumer is behind, redelivering or approaching retention limits? |
-| Outbox | How old is the oldest unsent event? Which jobs have exhausted attempts? |
-| Inbox | Are duplicates, rejected payloads or transaction failures rising? |
-| Jobs | Which queues are delayed, retrying, discarded or running too long? |
-| Go runtime | Are memory, goroutines or garbage collection costs growing? |
+| Area | Questions it must answer | Primary available source |
+| --- | --- | --- |
+| Services overview | Which replicas are ready, what is failing, and are unknown commits or exhausted jobs occurring? | Application OTLP metrics (`/readyz`, `db_commit_outcomes_total`, `jobs_attempts_total`), deployment image metadata |
+| HTTP | How do request rate, latency, access refusals, overload, dependency failures and cancellations change by route? | Application OTLP metrics (`http_server_*`, `access_decisions_total`, `idempotency_outcomes_total`, `http_degraded_responses_total`), LogsQL, Tempo |
+| RPC | Which peer and operation consume the budget, hit overload or return access or dependency errors? Are [retries delaying recovery](../patterns/research/retry-with-backoff.md#detecting-delayed-recovery)? | Application OTLP metrics (`rpc_server_*`, `rpc_client_*`), LogsQL, Tempo |
+| PostgreSQL | Are pool waits, saturation, query time, SQL errors or unknown commits growing? | Application OTLP metrics (`db_pool_*`, `db_operations_total`, `db_operation_duration_seconds`, `db_commit_outcomes_total`), LogsQL, infrastructure `postgres_exporter` |
+| Valkey or Redis | Are misses, errors, fallback load and latency changing independently? | Display cache LogsQL (`cache_*` outcomes), origin DB/RPC panels, infrastructure Valkey/Redis exporter |
+| JetStream | Which consumer is behind, redelivering or approaching retention limits? | Infrastructure NATS/JetStream exporter and `nats` CLI (never rely on `AckFloor` or `num_pending=0` alone) |
+| Outbox | Which retained jobs lack a publish confirmation or require a decision? | OTLP attempts, LogsQL and publisher views for [Orders](sql/outbox_orders.sql), [Invitations](sql/outbox_invitations.sql) and [Payments](sql/outbox_payments.sql) |
+| Inbox | Are duplicates, rejected payloads, quarantine cases, reconciliation gaps or transaction failures rising? | Inbox LogsQL (`inbox_*`), `inbox.receive` spans, [inbox_diagnostics.sql](sql/inbox_diagnostics.sql), `inbox-reconcile`, `inbox-redrive` |
+| Jobs and mail | Which queues are delayed, retrying, discarded, stranded in `dispatching` or expired on mandatory notices? | Application OTLP metrics (`jobs_attempts_total`, `jobs_attempt_duration_seconds`), LogsQL (`river attempt`), [river_backlog.sql](sql/river_backlog.sql), [mail_backlog.sql](sql/mail_backlog.sql), `mail-recover` |
+| Go runtime | Are memory, goroutines or garbage collection costs growing? | Infrastructure container/host metrics (not emitted by `internal/platform/telemetry` today) |
 
-Queue depth alone cannot tell an operator whether an old message is stuck. Define service-specific age objectives, remaining capacity and escalation ownership. Never put event IDs, order IDs, user IDs or raw errors into metric labels.
+Queue depth and metric absence alone cannot tell an operator whether an old message is stuck, a worker crashed before recording uncertainty, or a mandatory notice expired. Define service-specific age objectives, remaining capacity and escalation ownership. Never put event IDs, order IDs, payment IDs, delivery IDs, user IDs or raw errors into metric labels, and never treat an aggregate alert as authorization to retry an external side effect or release reserved stock.
 
 ## Lifecycle
 

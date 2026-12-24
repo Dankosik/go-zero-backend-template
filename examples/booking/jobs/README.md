@@ -23,9 +23,9 @@ set -e
 export GOENV=off GOWORK=off GOTOOLCHAIN=local
 platform=internal/platform
 cp -R examples/booking/jobs "$product/$app/"
-cp -R "$platform/jobs" "$platform/mail" "$platform/recovery" "$product/$platform/"
+cp -R "$platform/jobs" "$platform/mail" "$platform/providerhttp" "$platform/recovery" "$product/$platform/"
 cd "$product"
-find "$app/jobs" "$platform/jobs" "$platform/mail" "$platform/recovery" -name '*.go' -exec perl -pi -e \
+find "$app/jobs" "$platform/jobs" "$platform/mail" "$platform/providerhttp" "$platform/recovery" -name '*.go' -exec perl -pi -e \
   's!example\.com/backend/examples/booking!example.org/booking/services/booking!g; s!example\.com/backend/!example.org/booking/!g' {} +
 perl -pi -e 's!examples/booking/jobs/cmd/worker/worker\.yaml!services/booking/jobs/cmd/worker/worker.yaml!g' \
   "$app/jobs/cmd/worker/main.go"
@@ -43,7 +43,7 @@ go list -deps "./$app/jobs/cmd/worker"
 go version -m "$bin/api" "$bin/migrate" "$bin/worker"
 ```
 
-Verify that `jobs/cmd/api` excludes `nats`, `goose`, `mail/resend`, `mail/resendworker`, `mail/worker` and `mail/template`, and that `worker` excludes `nats`, `goose` and `go-zero/rest`.
+Verify that `jobs/cmd/api` excludes `nats`, `goose`, `mail/resend`, `mail/resendworker`, `mail/worker`, `mail/template` and `providerhttp`, and that `worker` excludes `nats`, `goose` and `go-zero/rest`.
 
 1. Provision `booking_worker` (either upfront via `deploy/postgres.sql -v owner=booking -v roles=app,worker`, or incrementally on an existing base database with `CREATE ROLE booking_worker LOGIN`, `GRANT USAGE ON SCHEMA app TO booking_worker`, and `ALTER ROLE booking_worker IN DATABASE booking SET search_path = app, pg_temp`).
 2. Run `$bin/migrate` from `$app` with `DATA_ADDRESS`, `DATA_CA_FILE` and `DATA_PASSWORD_FILE` for `booking_migrator`. On a fresh database it reports `applied=3` (`00001_booking.sql`, `00002_grants.sql`, `00003_river.sql`); on an already migrated base database it reports `applied=1` after applying native River versions and verifies both `verify.sql` files.

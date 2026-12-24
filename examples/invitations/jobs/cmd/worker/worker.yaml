@@ -1,3 +1,6 @@
+# Local mail worker configuration for Invitations (see docs/development/trust.md).
+# All mounted files are read once at startup; rotate CA, password or API key files via restart.
+# PostgreSQL TLS verify-full connection for the dedicated worker role (needs no OIDC or RPC config).
 Postgres:
   Address: postgres.test:5432
   Database: invitations
@@ -5,6 +8,12 @@ Postgres:
   PasswordFile: /config/password
   CAFile: /config/ca.crt
   MaxConns: 8
+# Outbound Resend provider configuration.
+# For live Resend set BaseURL to https://api.resend.com, omit CAFile to use OS system roots,
+# and set From to a verified sender domain. Keep AccountID stable per environment so dedupe_scope
+# (resend|<normalized_base_url>|<account_id>) survives API key rotation.
+# APIKeyFile holds a sending_access key only; never mount an operator read/full-access key here.
+# Optional ReplyTo and top-level Telemetry blocks may be added when needed.
 Mail:
   BaseURL: https://127.0.0.1:9444
   AccountID: invitations-local

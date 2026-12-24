@@ -1,6 +1,6 @@
 # Application sign-in and API authentication
 
-[Catalog](../README.md) · [Delegation](../delegation/README.md) · [Authentication tests](../../../tests/authentication/) · [Browser confirmation](../../../examples/browser-confirm/README.md) · [Copy into Booking](../../../examples/booking/README.md)
+[Catalog](../README.md) · [Trust setup](../../../docs/development/trust.md) · [Delegation](../delegation/README.md) · [Authentication tests](../../../tests/authentication/) · [Browser confirmation](../../../examples/browser-confirm/README.md) · [Copy into Booking](../../../examples/booking/README.md)
 
 Choose one credential per server. A browser signs in through Keycloak and sends a session cookie to its own application. An independent API takes a Bearer access token for that resource. [Booking](../../../examples/booking/booking.go) mounts the same operation on separate servers to demonstrate both.
 
@@ -44,11 +44,13 @@ After an uncertain write, check the operation's recovery contract. The [browser 
 
 Copy [bearer](bearer/) and [tlsroots](../tlsroots/) for the `identity` package and its tests. Include [browser](browser/) only for browser sessions. The [OIDC test issuer](../../../tests/fixtures/oidc/) and [PostgreSQL authentication tests](../../../tests/authentication/) stay in the test suite.
 
-For operator-configured services, embed [`identity.TrustSource`](bearer/trust.go) (`Issuer`, `CAFile`) alongside the application's [`identity.Profile`](bearer/profile.go) (`ClientID`, `Audience`) and open one `*identity.Trust` per issuer per process via [`identity.OpenTrust`](bearer/trust.go). `TrustSource.Validate` checks canonical HTTPS `/realms/<realm>` issuer syntax and rejects empty or `"system"` CA paths without touching the filesystem; `OpenTrust` loads explicit PEM roots through [`tlsroots.LoadFile`](../tlsroots/roots.go) and applies bounded defaults (`1s` timeout, `64 KiB` JWKS cap, `1m` refresh interval, `1h` max trusted key age). Use [`identity.NewTrust`](bearer/trust.go) directly when supplying an in-memory `*x509.CertPool`, custom clock or custom limits.
+For operator-configured services, embed [`identity.TrustSource`](bearer/trust.go) (`Issuer`, `CAFile`) alongside the application's [`identity.Profile`](bearer/profile.go) (`ClientID`, `Audience`) and open one `*identity.Trust` per issuer per process via [`identity.OpenTrust`](bearer/trust.go). `TrustSource.Validate` checks canonical lowercase HTTPS `/realms/<realm>` issuer syntax (rejecting leading-zero ports and wildcard, multicast or 4-in-6 IP literals) and rejects blank or `"system"` CA paths without touching the filesystem; `OpenTrust` loads explicit PEM roots through [`tlsroots.LoadFile`](../tlsroots/roots.go) and applies bounded defaults (`1s` timeout, `64 KiB` JWKS cap, `1m` refresh interval, `1h` max trusted key age). Use [`identity.NewTrust`](bearer/trust.go) directly when supplying an in-memory `*x509.CertPool`, custom clock or custom limits.
 
-Configuration errors (`Issuer`, `CAFile`, `Profile`, `Bearer` scope or `NewTrust` limits) wrap `identity.ErrConfig` without contacting the provider or leaking file paths. Provider outages, untrusted TLS certificates and unusable JWKS payloads report `identity.ErrUnavailable` on `trust.Ready(ctx)` (mapped to `web.ErrTrust` by `web.NewProtected`). The process owner defers `trust.Close()` so partial-startup failures and graceful shutdown cancel in-flight refreshes and close idle issuer connections cleanly. Both [Booking](../../../examples/booking/internal/app/server.go) and [Invitations](../../../examples/invitations/internal/app/server.go) follow this path while keeping their own issuer, audience, required scope, resource authorization and cleanup order.
+Configuration errors (`Issuer`, `CAFile`, `Profile`, `Bearer` scope or `NewTrust` limits) wrap `identity.ErrConfig` without contacting the provider or leaking file paths. [`web.NewProtected`](../web/server.go) checks trust before serving. A cold JWKS outage, an untrusted issuer certificate or unusable keys prevent startup. No probes are available on that instance. After recovery, start the API again.
 
-The package derives the `auth`, `token`, `certs`, `revoke` and `logout` endpoints under the issuer's `/protocol/openid-connect/` without runtime discovery. Verify those paths against the deployed realm. The outbound HTTP client requires TLS 1.3 and refuses redirects.
+The process owner defers `trust.Close()` to cancel in-flight refreshes and close idle issuer connections on partial startup and shutdown. [Booking](../../../examples/booking/internal/app/server.go) and [Invitations](../../../examples/invitations/internal/app/server.go) own the profile, resource checks and cleanup order.
+
+The package derives the `auth`, `token`, `certs`, `revoke` and `logout` endpoints under the issuer's `/protocol/openid-connect/` without runtime discovery. Verify those paths against the deployed realm. The outbound HTTP client requires TLS 1.3, ignores ambient `HTTP_PROXY`/`HTTPS_PROXY` variables and refuses redirects.
 
 | Server | Wiring and readiness |
 | --- | --- |
@@ -85,9 +87,13 @@ Apply [attempts](browser/attempts.sql) and [sessions](browser/schema.sql) in the
 
 ### Rotate keys
 
-**Signing keys.** Verification and `trust.Ready` share one JWKS fetch per refresh interval on demand. A successful fetch replaces the whole set. Missing keys then give Bearer callers `401`. A failed fetch never extends trust. Known keys remain usable until `MaxAge`. A miss after failure, a cold outage or expired trust gives `503`. The [trust source](bearer/trust.go) reports `ErrRefreshLimited` when the retry interval blocks another fetch after failure.
+**Signing keys.** Verification and `trust.Ready` share an on-demand JWKS fetch. The next attempt is eligible `RefreshInterval` after the previous one finishes. A successful fetch replaces all keys. An unknown `kid` then gives `401` until another fetch confirms it.
 
-Publish old and new public keys with distinct IDs. Check propagation on every replica before switching signers. Allow outstanding tokens to expire, including a margin for clock differences. After removal, verify rejection of old signatures and acceptance of new ones on every replica.
+A [pending refresh](bearer/trust.go) can outlast the 250 ms `/readyz` deadline even with cached keys. The probe returns `503` and the fetch continues under its own timeout. After a failed fetch, a later probe can return `200` while cached keys are still valid. Known signatures can then verify, but an unknown key gives `503`. Failed refreshes never extend `MaxAge`. Once the cached keys expire, readiness and verification requiring those keys return `503` until a successful fetch. [Mounted HTTP tests](bearer/bearer_test.go) cover the slow probe, expiration and recovery. A retry during the failure cooldown can report `ErrRefreshLimited`.
+
+Publish old and new public keys with distinct IDs. Wait at least `RefreshInterval` (`1m`) and check propagation on every replica before switching signers. Allow outstanding tokens to expire, including a margin for clock differences. After removal, verify rejection of old signatures and acceptance of new ones on every replica.
+
+**Mounted CA bundles, server certificates and client secrets.** Unlike JWKS signing keys, `Identity.CAFile`, HTTPS server certificates and OAuth client secrets are loaded once at process startup and require a process restart to rotate (see [Trust setup](../../../docs/development/trust.md#key-certificate-and-secret-refresh)).
 
 **Session keys.** Supply `Keys` as version IDs mapped to independent random 32-byte keys outside the database. Distribute the new version to every reader before selecting it as `ActiveKey`. New sessions and successful refreshes use the active key. Keep old versions until their rows refresh or expire and are pruned. Check counts grouped by `key_id`. An unreadable version gives `503` on session lookup.
 

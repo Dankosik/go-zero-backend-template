@@ -35,7 +35,7 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	platform := []string{
 		"endpoint", "runtime", "secretfile", "tlsroots", "telemetry", "web", "postgres", "idempotency",
 		"identity/bearer", "event", "outbox/record", "outbox/relay", "outbox/repair",
-		"inbox/consume", "inbox/runner", "inbox/reconcile", "inbox/redrive", "jetstream", "jobs", "mail", "recovery", "peer",
+		"inbox/consume", "inbox/runner", "inbox/reconcile", "inbox/redrive", "jetstream", "jobs", "mail", "providerhttp", "recovery", "peer",
 	}
 	product := []string{
 		"cmd", "internal", "migrations",
@@ -91,31 +91,31 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 			name:     "invitations-migrate",
 			pkg:      "./" + productService + "/events/cmd/migrate",
 			required: []string{"github.com/pressly/goose/v3", "github.com/riverqueue/river"},
-			forbid:   []string{"github.com/nats-io/", "example.org/acme/internal/platform/mail/", "example.org/acme/internal/platform/inbox/", "example.org/acme/internal/platform/peer"},
+			forbid:   []string{"github.com/nats-io/", "example.org/acme/internal/platform/mail/", "example.org/acme/internal/platform/providerhttp", "example.org/acme/internal/platform/inbox/", "example.org/acme/internal/platform/peer"},
 		},
 		{
 			name:     "invitations-api",
 			pkg:      "./" + productService + "/events/cmd/api",
 			required: []string{"github.com/riverqueue/river"},
-			forbid:   []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/mail/", "example.org/acme/internal/platform/peer", "example.org/acme/internal/platform/delegation"},
+			forbid:   []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/mail/", "example.org/acme/internal/platform/providerhttp", "example.org/acme/internal/platform/peer", "example.org/acme/internal/platform/delegation"},
 		},
 		{
 			name:     "mail-source",
 			pkg:      "./" + productService + "/events/cmd/mail-source",
 			required: []string{"google.golang.org/grpc", "github.com/jackc/pgx/v5"},
-			forbid:   []string{"github.com/pressly/goose/v3", "github.com/nats-io/", "github.com/riverqueue/", "example.org/acme/internal/platform/mail/"},
+			forbid:   []string{"github.com/pressly/goose/v3", "github.com/nats-io/", "github.com/riverqueue/", "example.org/acme/internal/platform/mail/", "example.org/acme/internal/platform/providerhttp"},
 		},
 		{
 			name:     "invitations-relay",
 			pkg:      "./" + productService + "/events/cmd/worker",
 			required: []string{"github.com/riverqueue/river", "github.com/nats-io/nats.go"},
-			forbid:   []string{"github.com/pressly/goose/v3", "example.org/acme/internal/platform/mail/", "example.org/acme/internal/platform/peer"},
+			forbid:   []string{"github.com/pressly/goose/v3", "example.org/acme/internal/platform/mail/", "example.org/acme/internal/platform/providerhttp", "example.org/acme/internal/platform/peer"},
 		},
 		{
 			name:     "publication-repair",
 			pkg:      "./" + productService + "/events/cmd/publication-repair",
 			required: []string{"github.com/riverqueue/river", "github.com/nats-io/nats.go"},
-			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/mail/", "example.org/acme/internal/platform/inbox/", "example.org/acme/internal/platform/peer"},
+			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/pressly/goose/v3", "example.org/acme/internal/platform/mail/", "example.org/acme/internal/platform/providerhttp", "example.org/acme/internal/platform/inbox/", "example.org/acme/internal/platform/peer"},
 		},
 		{
 			name:     "mail-migrate",
@@ -127,19 +127,19 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 			name:     "mail-subscriber",
 			pkg:      "./" + productService + "/events/mail/cmd/subscriber",
 			required: []string{"github.com/nats-io/nats.go", "github.com/riverqueue/river"},
-			forbid:   []string{"github.com/pressly/goose/v3", "example.org/acme/internal/platform/recovery", "example.org/acme/internal/platform/mail/worker", "example.org/acme/internal/platform/mail/resend", "example.org/acme/internal/platform/mail/template", "example.org/acme/internal/platform/peer", "example.org/acme/internal/platform/delegation"},
+			forbid:   []string{"github.com/pressly/goose/v3", "example.org/acme/internal/platform/recovery", "example.org/acme/internal/platform/mail/worker", "example.org/acme/internal/platform/mail/resend", "example.org/acme/internal/platform/mail/template", "example.org/acme/internal/platform/providerhttp", "example.org/acme/internal/platform/peer", "example.org/acme/internal/platform/delegation"},
 		},
 		{
 			name:     "inbox-reconcile",
 			pkg:      "./" + productService + "/events/mail/cmd/inbox-reconcile",
 			required: []string{"github.com/nats-io/nats.go", "github.com/jackc/pgx/v5"},
-			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/pressly/goose/v3", "github.com/riverqueue/", "example.org/acme/internal/platform/inbox/runner", "example.org/acme/internal/platform/mail/", "example.org/acme/internal/platform/peer", "example.org/acme/internal/platform/delegation"},
+			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "github.com/pressly/goose/v3", "github.com/riverqueue/", "example.org/acme/internal/platform/inbox/runner", "example.org/acme/internal/platform/mail/", "example.org/acme/internal/platform/providerhttp", "example.org/acme/internal/platform/peer", "example.org/acme/internal/platform/delegation"},
 		},
 		{
 			name:     "inbox-redrive",
 			pkg:      "./" + productService + "/events/mail/cmd/inbox-redrive",
 			required: []string{"github.com/riverqueue/river"},
-			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "example.org/acme/internal/platform/inbox/runner", "example.org/acme/internal/platform/mail/resend", "example.org/acme/internal/platform/mail/worker"},
+			forbid:   []string{"github.com/zeromicro/go-zero/core/proc", "example.org/acme/internal/platform/inbox/runner", "example.org/acme/internal/platform/mail/resend", "example.org/acme/internal/platform/mail/worker", "example.org/acme/internal/platform/providerhttp"},
 		},
 		{
 			name:     "mail-recover",
