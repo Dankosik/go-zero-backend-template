@@ -2,14 +2,14 @@
 -- Usage in psql:
 --   BEGIN TRANSACTION READ ONLY;
 --   SET LOCAL app.op_ref = '0123456789abcdef';
---   \i docs/operations/sql/request_receipt_by_op_ref.sql
+--   SELECT * FROM diagnostics.request_receipt_by_op_ref;
 --   COMMIT;
 --
--- Minimum privileges:
---   SELECT (tenant_id, principal_id, operation, idempotency_key,
---           comparison_version, response_version, http_status, accepted_at)
---   ON app.request_receipt.
+-- View owner needs SELECT on these app columns:
+--   request_receipt(tenant_id, principal_id, operation, idempotency_key,
+--     comparison_version, response_version, http_status, accepted_at)
 -- Does not export intent, saved response body, or raw idempotency_key.
+CREATE OR REPLACE VIEW diagnostics.request_receipt_by_op_ref WITH (security_barrier = true) AS
 SELECT
     r.operation,
     r.comparison_version,

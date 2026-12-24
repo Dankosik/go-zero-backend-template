@@ -123,77 +123,70 @@ Never treat a pool acquire wait as a broken SQL query, and never raise `MaxConns
 
 ## River and mail: stalled work, exhausted attempts and uncertain delivery
 
-### Step 1: Check active worker metrics and logs
+### Find the job and its delivery
 
-- Check `BackendRiverJobExhausted` and `BackendRiverJobPanic`, and the River row of [grafana-application-diagnostics.json](observability/grafana-application-diagnostics.json).
-- Query VictoriaLogs for the exact bounded `reason`, `job_id`, `overdue_ms`, and `op_ref`:
+Start with `BackendRiverJobExhausted`, `BackendRiverJobPanic` and the River row of the [dashboard](observability/grafana-application-diagnostics.json). Look up the worker's bounded `reason`, `job_id`, `attempt` and `overdue_ms` in VictoriaLogs.
 
 ```text
 content:"river attempt" AND queue:"mail" AND (outcome:in("failed", "cancelled", "panic") OR exhausted:true)
 ```
 
-Remember: `jobs_attempts_total` records only finished attempts. If the mail worker died, lost its River leader, crashed after provider acceptance before committing `Tx 2`, or completed a job by cancelling an expired mandatory notice, metrics will show zero errors.
+`jobs_attempts_total` counts finished attempts. A stopped worker can leave no errors. An expired notice can count as a successful job even when the recipient never received mail.
 
-### Step 2: Run least-privilege read-only backlog SQL
-
-Run [sql/river_backlog.sql](sql/river_backlog.sql) first to verify `leader_present = true` and inspect `oldest_due`, `longest_running`, and non-completed jobs without exposing `river_job.args`.
-
-Then run [sql/mail_backlog.sql](sql/mail_backlog.sql) in a read-only transaction. For products with mandatory notices (such as `appointment_cancellation` in the Appointments adoption product), set `app.mandatory_mail_source_kinds` so expired required notices stay visible even though River marked the job `completed`:
+On the primary, use the [River](sql/river_backlog.sql) and [mail](sql/mail_backlog.sql) views with the diagnostic login. Set the optional comma-separated source kinds to the product's mandatory notices to include cancellations due to expiry.
 
 ```sql
-BEGIN TRANSACTION READ ONLY;
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SELECT * FROM diagnostics.river_leader;
+SELECT * FROM diagnostics.river_backlog;
 SET LOCAL app.mandatory_mail_source_kinds = 'appointment_cancellation';
-\i docs/operations/sql/mail_backlog.sql
+SELECT * FROM diagnostics.mail_backlog;
 COMMIT;
 ```
 
-### Step 3: Classify dangerous mail states and hand off to `mail-recover`
+Check the leader lease, the oldest due job and the longest running attempt. A valid lease alone says nothing about a particular queue's consumers. Match `mail_backlog.matched_job_id` to `diagnostics.river_jobs.job_id` for current non-completed jobs. A retained `discarded` job can outlive a resolved delivery. An absent job can be a pruned completion. Confirm the delivery outcome separately.
 
-Always run `mail-recover -f <recover.yaml>` with `action: "inspect"` first to obtain a single-snapshot report with sanitized `last_error_code`, `had_uncertain`, `within_send_window`, `within_dedupe_window`, `scope_matches`, `hash_matches`, `eligible`, `job_state`, and `job_attempt`. Copy those exact observed values into `expected_*` on any mutating approval (`0400` or `0600` regular file, unique `decision_id`).
+### Decide what can happen next
 
-| Observed backlog / `inspect` state | What it proves | Why the next step is safe | Next command (`mail-recover`) |
-| --- | --- | --- | --- |
-| `status = 'dispatching'`, **`uncertain_since IS NULL`**, `had_uncertain = true` | Worker recorded `Tx 1` before calling the provider, then crashed or failed `Tx 2` after the provider may have accepted the message. `effective_uncertain` falls back to `last_attempted_at` / `first_attempted_at`. | If `job_state = 'running'`, mutating actions fail closed (`ErrRunning`). Wait for River `JobRescuer` + `DispatchSettleWait` (15s). Plain `retry` is refused; only provider-verified confirmation or an eligible within-window `retry_idempotent` is permitted. | Check provider under `dedupe_scope` and `delivery_id` tag. If accepted, run `confirm_accepted` with `require_provider_check: true` (read-only `OperatorMail` key verifies `GET /emails/{id}` tag match, zero extra POSTs). Otherwise use `retry_idempotent` only if `within_send_window`, `within_dedupe_window`, `scope_matches`, `hash_matches`, and `eligible` are all true. |
-| `status = 'cancelled'`, `cancel_reason = 'expired'` on a mandatory notice (`job_state = 'completed'`) | Worker passed `send_by` before any uncertain send (`had_uncertain = false`) and completed the River job with zero provider calls. Metrics showed `job_outcome="success"`. | `had_uncertain = false` proves no provider request is in flight or unconfirmed. Checking `replacement_delivery_id` avoids duplicate replacements; `reissue` freezes the old row and inserts one new delivery atomically. | Confirm `eligible = true` and current recipient in product records, then approve one `reissue` with `expected_status: "cancelled"`, `expected_job_state: "completed"`, and a future `reissue_send_by`. Track the returned `replacement_delivery_id` to `accepted`. |
-| `status IN ('pending', 'retryable')`, `had_uncertain = false`, `job_state = 'discarded'` | Confirmed pre-send refusal (`401`/`403`/`429`/pre-send dial or TLS failure) exhausted River attempts with zero provider acceptance. | `had_uncertain = false` establishes zero uncertain provider acceptance. Fix the root cause (API key, domain, rate limit, or contact) before re-enabling the job. | Before `send_by`: approve `retry` (`JobRetryTx` with `max_attempts + 1`). Past `send_by`: approve `dispose` or `reissue`. |
-| `status = 'needs_reconciliation'` or `uncertain` outside replay window | Automatic dispatch stopped because replay could duplicate an accepted email. | `retry` and `retry_idempotent` are refused. Reconcile in the original `dedupe_scope` first. | `confirm_accepted` (`require_provider_check: true`), `dispose` (with `dependent_outcome` and `evidence_ref`), or `reissue` with `risk_acknowledged: true` only when the product owner accepts duplicate risk. |
-| `status = 'accepted'` (or closed by `dispose`/`reissue` with accepted replacement) | Terminal settled delivery. | Zero rows returned by `mail_backlog.sql` — no operator action required. | None. |
+Run `mail-recover -f <recover.yaml>` with `action: "inspect"` for the exact `delivery_id`. Check the sanitized `last_error_code` and compare the reported River job with the backlog. Keep the report private. Local preparation can report eligibility, and transport configuration enables replay checks. The event-driven Mail service checks its remote source when acting. Treat missing checks as unknown.
 
-See [mail recovery](../../internal/platform/mail/recover/README.md) for the full decision matrix and `mail_recovery_outcome_unknown` idempotent replay rules.
+| Delivery and job evidence | Safe next action |
+| --- | --- |
+| Any job still `running` | Allow the worker to finish or River to rescue the claim. Wait for the dispatch settle interval and inspect again before intervening. |
+| `pending` or `retryable`, `had_uncertain=false`, job `discarded` | Fix the confirmed cause, such as `mail_rate_limited` after 429. If eligible before `send_by`, approve a bounded `retry` of that job. After expiry, consider `dispose` or an authorized `reissue`. |
+| `dispatching` (even with null `uncertain_since`) or `uncertain` | The provider may have accepted the send. Check the original deduplication scope and delivery tag. For confirmed acceptance use `confirm_accepted` with `require_provider_check: true` and the separate read-only `OperatorMail` key. Otherwise consider `retry_idempotent` only for a retryable job within both windows with matching scope, request hash, eligibility and remaining budget. Never approve plain `retry`. |
+| `needs_reconciliation`, expired replay window or changed scope or hash | Stop retries and reconcile provider evidence. Confirm verified acceptance, record a disposition with the dependent outcome, or require the owner's explicit duplicate-risk acknowledgement for an uncertain reissue. |
+| Mandatory `cancelled` notice with `cancel_reason='expired'` | Verify the current need, recipient and absence of a prior disposition or replacement. If authorized, `reissue` with a future `reissue_send_by`. Track the new `replacement_delivery_id` to provider acceptance. |
+| `accepted` or already disposed or replaced | Leave the old job alone. Check any replacement separately. Zero backlog rows alone cannot establish acceptance. |
+
+Use a private approval file (`0400` or `0600`) with a fresh `decision_id` per decision. Match the observed `status`, `attempt_count`, `job_state` and `job_attempt` in the corresponding `expected_*` fields. On `mail_recovery_outcome_unknown`, inspect or replay the exact same decision. See the [mail recovery matrix](../../internal/platform/mail/recover/README.md) and [mail scenarios](../../examples/invitations/integration/mail_signals_test.go).
 
 ## Outbox and Inbox: locate where event delivery broke
 
-When a producer committed a business write but the downstream consumer has no effect, isolate the exact hop before taking any recovery action:
+### Check the producer
 
-1. **Hop 1 — Producer Outbox (`app.outbox_publication` + `app.river_job` queue `publish`):**
-   - Check `jobs_attempts_total{job_queue="publish", job_kind="publish_event_v1"}` and LogsQL:
+Start with `jobs_attempts_total{job_queue="publish", job_kind="publish_event_v1"}` and the `river attempt` logs for `queue:"publish"`. Use the view for the producer database. Filter by the event or publication job when known.
 
-     ```text
-     content:"river attempt" AND queue:"publish" AND (outcome:in("failed", "cancelled", "panic") OR exhausted:true)
-     ```
+| Producer | Query | Recovery for a discarded or cancelled job |
+| --- | --- | --- |
+| [Orders](sql/outbox_orders.sql) | `SELECT * FROM diagnostics.outbox_orders` | [orders-repair](../../examples/messaging/orders/cmd/orders-repair/main.go) reads the binding in `draft_request`. Its report gives `first`, `last` and `accepted_sequence`. A zero sequence leaves possible acceptance outside retained history. Verify history, generation and downstream outcomes independently before considering a retry. |
+| [Invitations Events](sql/outbox_invitations.sql) | `SELECT * FROM diagnostics.outbox_invitations` | [publication-repair](../../examples/invitations/events/README.md) checks `outbox_publication` and decision history. Consider a retry only when `inspect` reports `eligible_for_retry=true`. Escalate incomplete history. |
+| [Payments Events](sql/outbox_payments.sql) | `SELECT * FROM diagnostics.outbox_payments` | This producer has no publication repair journal or matching repair command. Follow the [Saga checks](#saga-uncertain-payment-and-held-reservation) and escalate unresolved publication to the Payments owner. |
 
-   - Run [sql/outbox_backlog.sql](sql/outbox_backlog.sql) on the producer database.
+Orders and Invitations use `-f <repair.yaml>` with a private approval for `action: "inspect"` matching `job_id`, `event_id`, `state` and `attempt`. Even inspection records a decision. Use the recovery credentials separately from the diagnostic login. For confirmed acceptance, reconcile consumers and record the approved `dispose`. For an approved `retry` or `dispose`, supply a fresh approval ID and the dependent outcome. Never reset River state manually.
 
-   - If a row appears in `discarded` or `cancelled` state (for example after `publication_unavailable` or `publication_unconfirmed`), do **not** manually reset `app.river_job.state`. Run the producer's `outbox/repair` command (`orders-repair` or `invitations-repair`) with `action: "inspect"` to scan the retained JetStream stream before deciding between `retry` (only when `history_complete = true` and `accepted_seq = 0`) and `dispose` (when already published or explicitly closed).
+The [Orders](../../examples/messaging/orders/integration/repair/repair_test.go) and [Invitations](../../examples/invitations/integration/publication_repair_test.go) views exclude disposed jobs even when River retains the terminal row. All three views cover retained jobs only. Empty results cannot distinguish a confirmed publication from an absent obligation or pruned history. Obtain the exact event ID and positive publication evidence from the owner, retained broker message or archive. Escalate unknown outcomes before retrying.
 
-   - If `outbox_backlog.sql` returns zero rows, verify the completed job's `metadata -> 'publication'` (`stream`, `sequence`) or producer event ID and move to Hop 2.
-2. **Hop 2 — JetStream stream and durable consumer:**
-   - Check the infrastructure NATS/JetStream exporter or `nats stream info` / `nats consumer info` for stream retention (`first_seq`, `last_seq`), `num_pending`, `num_ack_pending`, `num_redelivered`, and `JS_ADVISORIES`.
-   - **Critical caveat:** `num_pending = 0` and an advanced `AckFloor` do **not** prove the consumer applied every event. A handler killed on `MaxDeliver` with a lost advisory leaves zero pending messages in JetStream while the Limits stream still retains the original message.
-3. **Hop 3 — Consumer Inbox (`app.inbox`, `app.inbox_quarantine`, `app.inbox_subscription`, `app.inbox_reconcile_gaps`):**
-   - Search consumer stdout logs in VictoriaLogs:
+### Check the stream and consumer
 
-     ```text
-     content:in("inbox_quarantined", "inbox_uncertain", "inbox_ack_uncertain", "inbox_retry", "inbox_redelivery")
-     ```
+Use the JetStream exporter or `nats stream info` and `nats consumer info` for stream bounds, retention, deliveries and pending acknowledgments. Check the source generation and `JS_ADVISORIES`. After a lost final delivery and missing advisory, pending counts and the ACK floor can look healthy.
 
-   - Run [sql/inbox_diagnostics.sql](sql/inbox_diagnostics.sql) on the consumer database (never selects `original_headers` or `original_payload`).
+Search VictoriaLogs for `inbox_quarantined`, `inbox_uncertain`, `inbox_ack_uncertain`, `inbox_retry` or `inbox_redelivery`. On the consumer primary, use the [Inbox views](sql/inbox_diagnostics.sql).
 
-   - **If the event is in `app.inbox_quarantine`:** inspect with `inbox-redrive` (`audit-redrive` or `inventory/events/cmd/inbox-redrive`, `Action: inspect`), fix the root cause (or reconcile an active `redrive_requested`/`outcome_unknown` attempt with `Action: reconcile`), then run `Action: redrive` under the **exact** stored `logical_consumer` or record `Action: discard` with `Dependents`. Never republish to the public stream (broker deduplication can suppress it or wake unrelated subscribers).
-
-   - **If the event is absent from both `app.inbox` and `app.inbox_quarantine`:** run `inbox-reconcile` (`audit-reconcile` or `inventory/events/cmd/inbox-reconcile`) against the retained stream. It captures missing deliveries past the processing window into `app.inbox_quarantine` (`failure_code = 'missed_delivery'`) without mutating business state, and records any expired unverified range in `app.inbox_reconcile_gaps`. Then recover the captured case through `inbox-redrive`.
-
-See [messaging recovery](../architecture/messaging/recovery.md) and [inbox reconciliation](../../internal/platform/inbox/reconcile/README.md) for generation changes and divergent-restore fencing.
+1. Query `diagnostics.inbox_receipts` by `logical_consumer` and `event_id`. Verify the local effect or continuation. An Inbox receipt for a queued email proves the handoff. Check the mail delivery separately.
+2. Check `diagnostics.inbox_quarantine` for open cases and active decisions. For malformed events use the consumer, stream, generation and sequence. Inspect with `audit-redrive` or the service's `inbox-redrive`. Reconcile an active attempt with `Action: reconcile`. After fixing the cause, authorize bounded `redrive` for the stored consumer, or `discard` with the affected dependents. Never republish publicly.
+3. When evidence is missing, check `diagnostics.inbox_subscription` for the matching generation, coverage, pending count and deadline. Run `audit-reconcile` or the service's `inbox-reconcile` with the registered identity. The scan captures retained unresolved messages past the processing window with `failure_code='missing'`. It leaves business state unchanged. A late commit remains possible. Inspect again before redrive.
+4. Escalate open ranges from `diagnostics.inbox_reconcile_gaps` to the owner. Preserve unverified ranges and fence divergent restores. See [messaging recovery](../architecture/messaging/recovery.md) and [Inbox reconciliation](../../internal/platform/inbox/reconcile/README.md).
 
 ## Saga: uncertain payment and held reservation
 

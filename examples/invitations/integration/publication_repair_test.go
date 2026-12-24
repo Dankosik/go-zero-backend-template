@@ -302,6 +302,20 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		repAcceptedInspect.NextAction != eventsrepair.NextDisposeAndReconcile {
 		t.Fatalf("unexpected lost-puback inspect report: %+v", repAcceptedInspect)
 	}
+	diag := pgtest.DiagnosticReader(t, invAdmin, "outbox_invitations.sql")
+	for _, query := range []string{
+		"SELECT reason FROM app.publication_repair",
+		"SELECT dependent_outcome FROM app.publication_repair",
+		"SELECT errors FROM app.river_job",
+		"SELECT args FROM app.river_job",
+	} {
+		_, err := diag.Exec(ctx, query)
+		if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != "42501" {
+			t.Fatalf("diagnostic access to %q = %v, want 42501", query, err)
+		}
+	}
+	expect(t, diag, `SELECT job_state='discarded' AND attempt=1 FROM diagnostics.outbox_invitations
+		WHERE job_id=$1 AND event_id=$2`, acceptedOb.jobID, acceptedOb.eventID)
 	invokeRepair(t, cfgPath, eventsrepair.Approval{
 		ID: uuid.Must(uuid.NewV7()).String(), JobID: acceptedOb.jobID, EventID: acceptedOb.eventID,
 		State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionRetry,
@@ -315,6 +329,8 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 	if repAcceptedDispose.NextAction != eventsrepair.NextDisposed || repAcceptedDispose.AcceptedSeq != 1 {
 		t.Fatalf("unexpected dispose report: %+v", repAcceptedDispose)
 	}
+	expect(t, diag, `SELECT count(*)=1 AND bool_and(job_id=$1 AND event_id=$2)
+		FROM diagnostics.outbox_invitations`, missingOb.jobID, missingOb.eventID)
 	invokeRepair(t, cfgPath, eventsrepair.Approval{
 		ID: uuid.Must(uuid.NewV7()).String(), JobID: acceptedOb.jobID, EventID: acceptedOb.eventID,
 		State: "discarded", Attempt: 1, Actor: "ops-invitations", Action: eventsrepair.ActionDispose,
@@ -372,6 +388,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		FROM app.river_job WHERE id=$1`, missingOb.jobID)
 	stopRelay()
 	check(t, <-relayDone)
+	expect(t, diag, "SELECT NOT EXISTS (SELECT FROM diagnostics.outbox_invitations)")
 
 	mailRunner := runner.Subscriber{
 		Owner:       "mail",
@@ -395,6 +412,13 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 	awaitSQL(t, ctx, mailAdmin, `SELECT count(*)=2 FROM app.mail_deliveries WHERE source_id IN ($1,$2)`, acceptedOb.invID, missingOb.invID)
 	stopSub()
 	check(t, <-subDone)
+	mailDiag := pgtest.DiagnosticReader(t, mailAdmin, "inbox_diagnostics.sql", "mail_backlog.sql")
+	expect(t, mailDiag, `SELECT count(*)=2 FROM diagnostics.inbox_receipts
+		WHERE logical_consumer=$1 AND stream_generation='g1' AND stream='INVITATIONS'
+		AND ((event_id=$2 AND stream_sequence=1) OR (event_id=$3 AND stream_sequence=2))`,
+		mailsub.LogicalConsumer, acceptedOb.eventID, missingOb.eventID)
+	expect(t, mailDiag, `SELECT count(*)=2 FROM diagnostics.mail_backlog
+		WHERE source_id IN ($1,$2) AND status='pending'`, acceptedOb.invID, missingOb.invID)
 
 	mailCtx, stopMail := context.WithCancel(ctx)
 	mailDone := make(chan error, 1)
@@ -405,6 +429,7 @@ func TestInvitationsPublicationRepair(t *testing.T) {
 		acceptedOb.invID, missingOb.invID)
 	stopMail()
 	check(t, <-mailDone)
+	expect(t, mailDiag, "SELECT NOT EXISTS (SELECT FROM diagnostics.mail_backlog)")
 	if mailSrv.Calls() != 2 {
 		t.Fatalf("expected exactly 2 delivered emails (1 accepted + 1 repaired), got %d", mailSrv.Calls())
 	}
