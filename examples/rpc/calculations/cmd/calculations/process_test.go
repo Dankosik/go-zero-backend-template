@@ -80,7 +80,13 @@ type rates struct {
 }
 
 func (s *rates) GetRate(ctx context.Context, req *ratesv1.GetRateRequest) (*ratesv1.GetRateResponse, error) {
-	if req.GetTier() != "priority" {
+	var rate int64
+	switch req.GetTier() {
+	case "priority":
+		rate = 250
+	case "standard":
+		rate = 100
+	default:
 		return nil, fmt.Errorf("unexpected tier %q", req.GetTier())
 	}
 	if err := s.begin(ctx); err != nil {
@@ -89,7 +95,7 @@ func (s *rates) GetRate(ctx context.Context, req *ratesv1.GetRateRequest) (*rate
 	if reply := s.reply.Load(); reply != nil {
 		return reply, nil
 	}
-	return &ratesv1.GetRateResponse{Tier: new("priority"), RateBps: new(int64(250))}, nil
+	return &ratesv1.GetRateResponse{Tier: new(req.GetTier()), RateBps: new(rate)}, nil
 }
 
 type catalog struct {
@@ -320,9 +326,11 @@ func TestCalculations(t *testing.T) {
 	}
 	ready(t, base, 503)
 	postBody(t.Context(), base, "/final", "{}").check(t, 400, "invalid_request")
+	postBody(t.Context(), base, "/final", `{"tier":"priority","product_id":""}`).check(t, 400, "invalid_request")
 	both(t, 503, "dependency_unavailable")
 	ratesServer, catalogServer := startRates(), startCatalog()
 	recovered(t)
+	postBody(t.Context(), base, "/final", `{"tier":"standard","product_id":"`+product+`"}`).check(t, 200, `{"amount_minor":12345,"rate_bps":100,"fee_minor":123}`)
 
 	if !t.Run("startupAndRecovery", func(t *testing.T) {
 		catalogServer.Stop()
@@ -384,10 +392,13 @@ func TestCalculations(t *testing.T) {
 			{codes.PermissionDenied, 403, "forbidden"},
 			{codes.FailedPrecondition, 409, "conflict"},
 			{codes.NotFound, 404, "not_found"},
+			{codes.Internal, 502, "invalid_reply"},
 		} {
 			c.hold().release <- status.Error(refusal.code, "rejected")
 			post(t.Context(), base, "/preview").check(t, refusal.status, refusal.problem)
 		}
+		r.hold().release <- status.Error(codes.Internal, "internal")
+		post(t.Context(), base, "/final").check(t, 502, "invalid_reply")
 		both(t, 200, complete)
 	})
 

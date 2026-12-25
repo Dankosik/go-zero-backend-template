@@ -17,6 +17,10 @@ type args struct{}
 
 func (args) Kind() string { return "test_work_v1" }
 
+type otherArgs struct{}
+
+func (otherArgs) Kind() string { return "test_other_work_v1" }
+
 type argsWithAlias struct{}
 
 func (argsWithAlias) Kind() string          { return "test_alias_v2" }
@@ -43,7 +47,22 @@ type nilReceiverWorker struct {
 
 func (*nilReceiverWorker) Work(context.Context, *river.Job[args]) error { return nil }
 
+func assertRegistryPassedToStartup(t *testing.T, err error) {
+	t.Helper()
+	if err == nil || errors.Is(err, jobs.ErrRegistry) || errors.Is(err, jobs.ErrUnknownKind) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		jobs.StartupReason(err) != "job_startup_failed" {
+		t.Fatalf("Run got %v (reason=%q), want startup failure after registry validation", err, jobs.StartupReason(err))
+	}
+}
+
 func TestWorkerRefusesEmptyRegistryAndEarlyStop(t *testing.T) {
+	pool, err := pgxpool.New(t.Context(), "postgres://127.0.0.1:1/orders?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.Close()
+
 	registry := jobs.NewRegistry()
 	if err := jobs.Run(t.Context(), nil, registry); !errors.Is(err, jobs.ErrRegistry) {
 		t.Fatalf("empty registry returned %v", err)
@@ -57,15 +76,32 @@ func TestWorkerRefusesEmptyRegistryAndEarlyStop(t *testing.T) {
 		t.Error("work admitted during stop")
 		return nil
 	}))
-	invalid := jobs.NewRegistry()
-	jobs.Register(invalid, "default", 1, river.WorkFunc(func(context.Context, *river.Job[args]) error { return nil }))
-	invalid.SetStopBudget(3*time.Second, 3*time.Second)
-	if err := jobs.Run(t.Context(), nil, invalid); !errors.Is(err, jobs.ErrRegistry) {
-		t.Fatalf("invalid stop budget returned %v", err)
-	}
-	invalid.SetStopBudget(-time.Second, 2*time.Second)
-	if err := jobs.Run(t.Context(), nil, invalid); !errors.Is(err, jobs.ErrRegistry) {
-		t.Fatalf("negative stop budget returned %v", err)
+	for _, tc := range []struct {
+		name            string
+		softStop, drain time.Duration
+		valid           bool
+	}{
+		{"equal_budget", 3 * time.Second, 3 * time.Second, false},
+		{"drain_less_than_soft_stop", 3 * time.Second, 2 * time.Second, false},
+		{"negative_soft_stop", -time.Second, 2 * time.Second, false},
+		{"zero_soft_stop_with_drain", 0, time.Second, false},
+		{"soft_stop_with_zero_drain", time.Second, 0, false},
+		{"custom_valid_budget", 100 * time.Millisecond, 300 * time.Millisecond, true},
+		{"zero_resets_to_defaults", 0, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := jobs.NewRegistry()
+			jobs.Register(r, "default", 1, river.WorkFunc(func(context.Context, *river.Job[args]) error { return nil }))
+			r.SetStopBudget(tc.softStop, tc.drain)
+			err := jobs.Run(t.Context(), pool, r)
+			if tc.valid {
+				assertRegistryPassedToStartup(t, err)
+				return
+			}
+			if !errors.Is(err, jobs.ErrRegistry) {
+				t.Fatalf("SetStopBudget(%v, %v) returned %v, want ErrRegistry", tc.softStop, tc.drain, err)
+			}
+		})
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -135,11 +171,7 @@ func TestRegistryZeroValueValidationAndReuse(t *testing.T) {
 		var r jobs.Registry
 		jobs.Register(&r, "default", 1, river.WorkFunc(func(context.Context, *river.Job[args]) error { return nil }))
 		for range 2 {
-			ctx, cancel := context.WithCancel(t.Context())
-			cancel()
-			if err := jobs.Run(ctx, pool, &r); !errors.Is(err, context.Canceled) {
-				t.Fatalf("reused registry returned %v, want context.Canceled", err)
-			}
+			assertRegistryPassedToStartup(t, jobs.Run(t.Context(), pool, &r))
 		}
 	})
 
@@ -181,10 +213,15 @@ func TestRegistryZeroValueValidationAndReuse(t *testing.T) {
 	})
 
 	t.Run("conflicting_queue_max_workers_rejected", func(t *testing.T) {
-		r := jobs.NewRegistry()
-		jobs.Register(r, "default", 1, river.WorkFunc(func(context.Context, *river.Job[args]) error { return nil }))
-		jobs.Register(r, "default", 2, river.WorkFunc(func(context.Context, *river.Job[argsWithHooks]) error { return nil }))
-		if err := jobs.Run(t.Context(), pool, r); !errors.Is(err, jobs.ErrRegistry) {
+		matching := jobs.NewRegistry()
+		jobs.Register(matching, "default", 2, river.WorkFunc(func(context.Context, *river.Job[args]) error { return nil }))
+		jobs.Register(matching, "default", 2, river.WorkFunc(func(context.Context, *river.Job[otherArgs]) error { return nil }))
+		assertRegistryPassedToStartup(t, jobs.Run(t.Context(), pool, matching))
+
+		conflicting := jobs.NewRegistry()
+		jobs.Register(conflicting, "default", 1, river.WorkFunc(func(context.Context, *river.Job[args]) error { return nil }))
+		jobs.Register(conflicting, "default", 2, river.WorkFunc(func(context.Context, *river.Job[otherArgs]) error { return nil }))
+		if err := jobs.Run(t.Context(), pool, conflicting); !errors.Is(err, jobs.ErrRegistry) {
 			t.Fatalf("conflicting queue maxWorkers Run got %v, want ErrRegistry", err)
 		}
 	})

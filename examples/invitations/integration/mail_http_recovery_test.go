@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -293,4 +295,63 @@ func TestInvitationMailProcessCrashAndNetworkRecovery(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("sigterm_during_inflight_post_drains_and_confirms", func(t *testing.T) {
+		_, err := admin.Exec(ctx, "DELETE FROM app.river_leader")
+		check(t, err)
+		const email = "sigterm-inflight@example.test"
+		invID, delID := createInvitation(t, email)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unlock := func() { releaseOnce.Do(func() { close(release) }) }
+		defer unlock()
+		prov.QueueFor(delID, mailtest.Action{Started: started, Block: release})
+
+		proc := startWorkerProc(t, cfgPath)
+		select {
+		case <-started:
+		case <-proc.done:
+			t.Fatalf("worker exited before reaching POST /emails: %v stderr=%q", proc.waitErr, proc.stderr.String())
+		case <-time.After(15 * time.Second):
+			_ = proc.cmd.Process.Kill()
+			<-proc.done
+			t.Fatalf("worker did not reach POST /emails; stderr=%q", proc.stderr.String())
+		}
+
+		expect(t, admin, `SELECT d.status='dispatching' AND d.attempt_count=1 AND d.provider_message_id IS NULL
+			AND j.state='running'
+			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+			WHERE d.delivery_id=$1`, delID)
+
+		check(t, proc.cmd.Process.Signal(syscall.SIGTERM))
+		select {
+		case <-proc.done:
+			t.Fatalf("worker exited while POST /emails was still blocked: %v stderr=%q", proc.waitErr, proc.stderr.String())
+		case <-time.After(200 * time.Millisecond):
+		}
+		unlock()
+
+		select {
+		case <-proc.done:
+		case <-time.After(15 * time.Second):
+			_ = proc.cmd.Process.Kill()
+			<-proc.done
+			t.Fatalf("worker did not drain after releasing POST /emails; stderr=%q", proc.stderr.String())
+		}
+		if proc.waitErr != nil {
+			t.Fatalf("worker SIGTERM drain during inflight POST failed: %v stderr=%q", proc.waitErr, proc.stderr.String())
+		}
+
+		stored, ok := prov.ByKey(delID)
+		if !ok || prov.CallsFor(delID) != 1 || len(stored.To) != 1 || stored.To[0] != email || !strings.Contains(stored.Text, invID) {
+			t.Fatalf("unexpected provider record after SIGTERM drain: ok=%v calls=%d rec=%+v", ok, prov.CallsFor(delID), stored)
+		}
+		expect(t, admin, `SELECT d.status='accepted' AND d.provider_name='resend'
+			AND d.provider_message_id=$2 AND d.attempt_count=1 AND j.state='completed'
+			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+			WHERE d.delivery_id=$1`, delID, stored.ID)
+		expect(t, admin, `SELECT NOT EXISTS (SELECT FROM app.mail_deliveries WHERE status='dispatching')
+			AND NOT EXISTS (SELECT FROM app.river_leader)`)
+	})
 }

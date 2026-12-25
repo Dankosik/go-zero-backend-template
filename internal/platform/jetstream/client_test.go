@@ -113,12 +113,27 @@ func TestEffectivePullBudget(t *testing.T) {
 
 func TestPublishRequiresStableIdentity(t *testing.T) {
 	var c Client
-	if _, err := c.Publish(t.Context(), "", nil); !errors.Is(err, ErrConfig) {
+	validMsg := nats.NewMsg("sample.created.v1")
+	validMsg.Header.Set("ce-id", "a")
+	validMsg.Header.Set(js.MsgIDHeader, "a")
+	if _, err := c.Publish(t.Context(), "", validMsg); !errors.Is(err, ErrConfig) {
 		t.Fatal("accepted an empty stream")
+	}
+	if _, err := c.Publish(t.Context(), "SAMPLE", nil); !errors.Is(err, ErrConfig) {
+		t.Fatal("accepted a nil message")
 	}
 	msg := nats.NewMsg("sample.created.v1")
 	if _, err := c.Publish(t.Context(), "SAMPLE", msg); !errors.Is(err, ErrConfig) {
 		t.Fatal("accepted missing IDs")
+	}
+	msg.Header.Set("ce-id", "a")
+	if _, err := c.Publish(t.Context(), "SAMPLE", msg); !errors.Is(err, ErrConfig) {
+		t.Fatal("accepted missing Nats-Msg-Id")
+	}
+	msg.Header.Del("ce-id")
+	msg.Header.Set(js.MsgIDHeader, "a")
+	if _, err := c.Publish(t.Context(), "SAMPLE", msg); !errors.Is(err, ErrConfig) {
+		t.Fatal("accepted missing ce-id")
 	}
 	msg.Header.Set("ce-id", "a")
 	msg.Header.Set(js.MsgIDHeader, "b")
@@ -133,19 +148,204 @@ func TestPublishRequiresStableIdentity(t *testing.T) {
 	if _, err := nilClient.Publish(t.Context(), "SAMPLE", msg); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("nil client Publish got %v, want ErrUnavailable", err)
 	}
-	if _, err := c.Bind(t.Context(), ConsumerSpec{
+	spec := ConsumerSpec{
 		Stream:        "SAMPLE",
 		Durable:       "DURABLE",
 		Subject:       "sample.created.v1",
 		HandlerBudget: time.Second,
-	}); !errors.Is(err, ErrUnavailable) {
+	}
+	if _, err := c.Bind(t.Context(), spec); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("zero client Bind got %v, want ErrUnavailable", err)
+	}
+	if _, err := nilClient.Bind(t.Context(), spec); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("nil client Bind got %v, want ErrUnavailable", err)
 	}
 	if err := c.Drain(t.Context()); !errors.Is(err, ErrDrain) {
 		t.Fatalf("zero client Drain got %v, want ErrDrain", err)
 	}
 	if err := nilClient.Drain(t.Context()); !errors.Is(err, ErrDrain) {
 		t.Fatalf("nil client Drain got %v, want ErrDrain", err)
+	}
+}
+
+type stubJS struct {
+	js.JetStream
+	publishFn  func(context.Context, *nats.Msg, ...js.PublishOpt) (*js.PubAck, error)
+	consumerFn func(context.Context, string, string) (js.Consumer, error)
+}
+
+func (s *stubJS) PublishMsg(ctx context.Context, msg *nats.Msg, opts ...js.PublishOpt) (*js.PubAck, error) {
+	return s.publishFn(ctx, msg, opts...)
+}
+
+func (s *stubJS) Consumer(ctx context.Context, stream, consumer string) (js.Consumer, error) {
+	return s.consumerFn(ctx, stream, consumer)
+}
+
+type stubConsumer struct {
+	js.Consumer
+	cfg js.ConsumerConfig
+}
+
+func (s *stubConsumer) CachedInfo() *js.ConsumerInfo {
+	return &js.ConsumerInfo{Config: s.cfg}
+}
+
+func TestPublishOutcomes(t *testing.T) {
+	validMsg := func() *nats.Msg {
+		msg := nats.NewMsg("sample.created.v1")
+		msg.Header.Set("ce-id", "evt-1")
+		msg.Header.Set(js.MsgIDHeader, "evt-1")
+		return msg
+	}
+
+	t.Run("valid_ack", func(t *testing.T) {
+		want := &js.PubAck{Stream: "SAMPLE", Sequence: 7}
+		c := &Client{JS: &stubJS{publishFn: func(context.Context, *nats.Msg, ...js.PublishOpt) (*js.PubAck, error) {
+			return want, nil
+		}}}
+		got, err := c.Publish(t.Context(), "SAMPLE", validMsg())
+		if err != nil || got != want {
+			t.Fatalf("Publish = (%v, %v), want (%v, nil)", got, err, want)
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		cancelCtx bool
+		ack       *js.PubAck
+		pubErr    error
+		wantErr   error
+	}{
+		{"no_stream_response", false, nil, js.ErrNoStreamResponse, ErrUnavailable},
+		{"reconnect_buf_exceeded", false, nil, nats.ErrReconnectBufExceeded, ErrUnavailable},
+		{"api_4xx_with_error_code", false, nil, &js.APIError{Code: 400, ErrorCode: 10060}, ErrRejected},
+		{"api_4xx_zero_error_code", false, nil, &js.APIError{Code: 400, ErrorCode: 0}, ErrUnconfirmed},
+		{"api_5xx_error", false, nil, &js.APIError{Code: 500, ErrorCode: 10077}, ErrUnconfirmed},
+		{"api_3xx_error", false, nil, &js.APIError{Code: 399, ErrorCode: 10060}, ErrUnconfirmed},
+		{"canceled_context", true, nil, errors.New("aborted"), context.Canceled},
+		{"unknown_publish_error", false, nil, errors.New("transport reset"), ErrUnconfirmed},
+		{"nil_ack", false, nil, nil, ErrUnconfirmed},
+		{"wrong_ack_stream", false, &js.PubAck{Stream: "OTHER", Sequence: 1}, nil, ErrUnconfirmed},
+		{"zero_ack_sequence", false, &js.PubAck{Stream: "SAMPLE", Sequence: 0}, nil, ErrUnconfirmed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancelCtx {
+				cancel()
+			}
+			c := &Client{JS: &stubJS{publishFn: func(context.Context, *nats.Msg, ...js.PublishOpt) (*js.PubAck, error) {
+				return tc.ack, tc.pubErr
+			}}}
+			if _, err := c.Publish(ctx, "SAMPLE", validMsg()); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Publish(%s) = %v, want %v", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestBindValidation(t *testing.T) {
+	baseSpec := func() ConsumerSpec {
+		return ConsumerSpec{
+			Stream:        "ORDERS",
+			Durable:       "AUDIT_ORDER_DRAFTED",
+			Subject:       "orders.drafted.v1",
+			HandlerBudget: time.Second,
+		}
+	}
+	baseCfg := func() js.ConsumerConfig {
+		return js.ConsumerConfig{
+			Durable:            "AUDIT_ORDER_DRAFTED",
+			FilterSubject:      "orders.drafted.v1",
+			AckPolicy:          js.AckExplicitPolicy,
+			DeliverPolicy:      js.DeliverAllPolicy,
+			AckWait:            time.Second,
+			BackOff:            []time.Duration{time.Second, 2 * time.Second},
+			MaxDeliver:         3,
+			MaxRequestBatch:    1,
+			MaxRequestMaxBytes: maxRequestBytes,
+			MaxRequestExpires:  5 * time.Second,
+			MaxAckPending:      maxAckPending,
+		}
+	}
+
+	t.Run("consumer_lookup_error", func(t *testing.T) {
+		c := &Client{JS: &stubJS{consumerFn: func(context.Context, string, string) (js.Consumer, error) {
+			return nil, js.ErrConsumerNotFound
+		}}}
+		if _, err := c.Bind(t.Context(), baseSpec()); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("Bind lookup error = %v, want ErrUnavailable", err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		modify func(*ConsumerSpec, *js.ConsumerConfig)
+	}{
+		{"valid_with_backoff", func(*ConsumerSpec, *js.ConsumerConfig) {}},
+		{"valid_without_backoff", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.BackOff = nil }},
+		{"valid_backoff_len_equals_max_deliver", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.MaxDeliver = 2 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := baseSpec()
+			cfg := baseCfg()
+			tc.modify(&spec, &cfg)
+			want := &stubConsumer{cfg: cfg}
+			c := &Client{JS: &stubJS{consumerFn: func(context.Context, string, string) (js.Consumer, error) {
+				return want, nil
+			}}}
+			got, err := c.Bind(t.Context(), spec)
+			if err != nil || got != want {
+				t.Fatalf("Bind(%s) = (%v, %v), want (%v, nil)", tc.name, got, err, want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		modify func(*ConsumerSpec, *js.ConsumerConfig)
+	}{
+		{"durable_mismatch", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.Durable = "OTHER" }},
+		{"memory_storage", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.MemoryStorage = true }},
+		{"empty_spec_subject", func(spec *ConsumerSpec, cfg *js.ConsumerConfig) { spec.Subject = ""; cfg.FilterSubject = "" }},
+		{"filter_subject_mismatch", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.FilterSubject = "orders.other.v1" }},
+		{"filter_subjects_non_empty", func(spec *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.FilterSubjects = []string{spec.Subject} }},
+		{"ack_policy_none", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.AckPolicy = js.AckNonePolicy }},
+		{"ack_policy_all", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.AckPolicy = js.AckAllPolicy }},
+		{"deliver_policy_new", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.DeliverPolicy = js.DeliverNewPolicy }},
+		{"headers_only", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.HeadersOnly = true }},
+		{"inactive_threshold_set", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.InactiveThreshold = time.Minute }},
+		{"zero_handler_budget", func(spec *ConsumerSpec, _ *js.ConsumerConfig) { spec.HandlerBudget = 0 }},
+		{"negative_handler_budget", func(spec *ConsumerSpec, _ *js.ConsumerConfig) { spec.HandlerBudget = -time.Second }},
+		{"max_deliver_zero", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.MaxDeliver = 0; cfg.BackOff = nil }},
+		{"backoff_exceeds_max_deliver", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.MaxDeliver = 1 }},
+		{"max_request_batch_zero", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.MaxRequestBatch = 0 }},
+		{"max_request_bytes_too_small", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.MaxRequestMaxBytes = maxRequestBytes - 1 }},
+		{"max_request_bytes_too_large", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.MaxRequestMaxBytes = maxRequestBytes + 1 }},
+		{"max_request_expires_zero", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.MaxRequestExpires = 0 }},
+		{"max_ack_pending_zero", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.MaxAckPending = 0 }},
+		{"max_ack_pending_over_limit", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.MaxAckPending = maxAckPending + 1 }},
+		{"ack_wait_differs_from_first_backoff", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) { cfg.AckWait = 2 * time.Second }},
+		{"backoff_entry_below_budget", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) {
+			cfg.BackOff = []time.Duration{time.Second, time.Second - time.Millisecond}
+		}},
+		{"ack_wait_below_budget_without_backoff", func(_ *ConsumerSpec, cfg *js.ConsumerConfig) {
+			cfg.BackOff = nil
+			cfg.AckWait = time.Second - time.Millisecond
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := baseSpec()
+			cfg := baseCfg()
+			tc.modify(&spec, &cfg)
+			c := &Client{JS: &stubJS{consumerFn: func(context.Context, string, string) (js.Consumer, error) {
+				return &stubConsumer{cfg: cfg}, nil
+			}}}
+			if _, err := c.Bind(t.Context(), spec); !errors.Is(err, ErrConsumer) {
+				t.Fatalf("Bind(%s) = %v, want ErrConsumer", tc.name, err)
+			}
+		})
 	}
 }
 
@@ -159,6 +359,7 @@ const (
 	fakePermErrOnFlush
 	fakeDropDuringFlush
 	fakeSlowReconnect
+	fakeErrOnDrainUnsub
 )
 
 type fakeNATSServer struct {
@@ -437,7 +638,7 @@ func (s *fakeNATSServer) handle(raw net.Conn, attempt int32) {
 		s.waitEOFOrRelease(tc)
 		_, _ = io.WriteString(tc, "PONG\r\n")
 		return
-	case fakeHealthy, fakeSlowReconnect:
+	case fakeHealthy, fakeSlowReconnect, fakeErrOnDrainUnsub:
 		if _, err := io.WriteString(tc, "PONG\r\n"); err != nil {
 			return
 		}
@@ -459,6 +660,7 @@ func (s *fakeNATSServer) servePingPong(r *bufio.Reader, tc net.Conn, dropOnSigna
 			}
 		}()
 	}
+	unsubs := 0
 	for {
 		next, err := r.ReadString('\n')
 		if err != nil {
@@ -466,7 +668,27 @@ func (s *fakeNATSServer) servePingPong(r *bufio.Reader, tc net.Conn, dropOnSigna
 		}
 		switch {
 		case strings.HasPrefix(next, "UNSUB "):
+			unsubs++
 			s.sawUnsub.Store(true)
+			if s.mode == fakeErrOnDrainUnsub && unsubs > 1 {
+				if _, err := io.WriteString(tc, "-ERR 'Maximum Subscriptions Exceeded'\r\n"); err != nil {
+					return
+				}
+			}
+		case strings.HasPrefix(next, "PUB forbidden.perm "):
+			if _, err := r.ReadString('\n'); err != nil {
+				return
+			}
+			if _, err := io.WriteString(tc, "-ERR 'Permissions Violation for Publish to \"forbidden.perm\"'\r\n"); err != nil {
+				return
+			}
+		case strings.HasPrefix(next, "PUB transient.maxsubs "):
+			if _, err := r.ReadString('\n'); err != nil {
+				return
+			}
+			if _, err := io.WriteString(tc, "-ERR 'Maximum Subscriptions Exceeded'\r\n"); err != nil {
+				return
+			}
 		case next == "PING\r\n":
 			if _, err := io.WriteString(tc, "PONG\r\n"); err != nil {
 				return
@@ -792,4 +1014,88 @@ func TestOpenInternalTimeoutWithLiveParent(t *testing.T) {
 		t.Fatalf("internal timeout elapsed = %v, want ~3s", elapsed)
 	}
 	srv.waitClientClosed(t)
+}
+
+func TestDrainErrorPaths(t *testing.T) {
+	pki := newTestPKI(t)
+
+	t.Run("permission_violation_before_drain", func(t *testing.T) {
+		srv := startFakeNATS(t, pki, fakeHealthy)
+		c, err := Open(t.Context(), srv.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Conn.Close()
+		if err := c.Conn.Publish("forbidden.perm", nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Conn.FlushTimeout(time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if !errors.Is(c.Conn.LastError(), nats.ErrPermissionViolation) {
+			t.Fatalf("LastError = %v, want ErrPermissionViolation", c.Conn.LastError())
+		}
+		drainCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := c.Drain(drainCtx); !errors.Is(err, ErrDrain) {
+			t.Fatalf("Drain after permission violation = %v, want ErrDrain", err)
+		}
+	})
+
+	t.Run("non_permission_error_before_drain_keeps_drain_healthy", func(t *testing.T) {
+		srv := startFakeNATS(t, pki, fakeHealthy)
+		c, err := Open(t.Context(), srv.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Conn.Close()
+		if err := c.Conn.Publish("transient.maxsubs", nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Conn.FlushTimeout(time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if !errors.Is(c.Conn.LastError(), nats.ErrMaxSubscriptionsExceeded) {
+			t.Fatalf("LastError = %v, want ErrMaxSubscriptionsExceeded", c.Conn.LastError())
+		}
+		drainCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := c.Drain(drainCtx); err != nil {
+			t.Fatalf("Drain after non-permission pre-drain error = %v, want nil", err)
+		}
+	})
+
+	t.Run("non_permission_error_during_drain", func(t *testing.T) {
+		srv := startFakeNATS(t, pki, fakeErrOnDrainUnsub)
+		c, err := Open(t.Context(), srv.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Conn.Close()
+		if _, err := c.Conn.Subscribe(c.Conn.NewInbox(), func(*nats.Msg) {}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Conn.FlushTimeout(time.Second); err != nil {
+			t.Fatal(err)
+		}
+		drainCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := c.Drain(drainCtx); !errors.Is(err, ErrDrain) {
+			t.Fatalf("Drain with error during drain = %v, want ErrDrain", err)
+		}
+	})
+
+	t.Run("already_closed_connection", func(t *testing.T) {
+		srv := startFakeNATS(t, pki, fakeHealthy)
+		c, err := Open(t.Context(), srv.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Conn.Close()
+		drainCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := c.Drain(drainCtx); !errors.Is(err, ErrDrain) {
+			t.Fatalf("Drain on closed connection = %v, want ErrDrain", err)
+		}
+	})
 }

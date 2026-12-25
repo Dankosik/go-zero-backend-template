@@ -262,32 +262,81 @@ func TestConsumerDrift(t *testing.T) {
 	s := broker.Start(t)
 	ctx := t.Context()
 	sub := open(t, s, broker.Subscriber)
-	consumer, err := sub.Bind(ctx, jetstream.ConsumerSpec{Stream: stream, Durable: durable, Subject: subject, HandlerBudget: time.Second})
+	spec := jetstream.ConsumerSpec{Stream: stream, Durable: durable, Subject: subject, HandlerBudget: time.Second}
+	consumer, err := sub.Bind(ctx, spec)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg := consumer.CachedInfo().Config
 	admin := open(t, s, broker.Provisioner)
-	for _, change := range []func(*js.ConsumerConfig){
-		func(c *js.ConsumerConfig) { c.MaxDeliver = -1; c.BackOff = nil },
-		func(c *js.ConsumerConfig) {
+	for _, tc := range []struct {
+		name   string
+		change func(*js.ConsumerConfig)
+	}{
+		{"unlimited_deliver", func(c *js.ConsumerConfig) { c.MaxDeliver = -1; c.BackOff = nil }},
+		{"short_ack_wait", func(c *js.ConsumerConfig) {
 			c.AckWait = 10 * time.Millisecond
 			c.BackOff = []time.Duration{c.AckWait, time.Second}
-		},
-		func(c *js.ConsumerConfig) { c.MaxAckPending = 3 },
-		func(c *js.ConsumerConfig) { c.MaxRequestBatch = 0 },
-		func(c *js.ConsumerConfig) { c.MaxRequestMaxBytes = 0 },
+		}},
+		{"short_later_backoff", func(c *js.ConsumerConfig) {
+			c.AckWait = time.Second
+			c.BackOff = []time.Duration{time.Second, 10 * time.Millisecond}
+		}},
+		{"max_ack_pending", func(c *js.ConsumerConfig) { c.MaxAckPending = 3 }},
+		{"max_request_batch", func(c *js.ConsumerConfig) { c.MaxRequestBatch = 0 }},
+		{"max_request_bytes", func(c *js.ConsumerConfig) { c.MaxRequestMaxBytes = 0 }},
+		{"max_request_expires", func(c *js.ConsumerConfig) { c.MaxRequestExpires = 0 }},
 	} {
 		drift := cfg
-		change(&drift)
+		tc.change(&drift)
 		if _, err := admin.JS.UpdateConsumer(ctx, stream, drift); err != nil {
-			t.Fatal("unable to inject drift", err)
+			t.Fatalf("unable to inject %s drift: %v", tc.name, err)
 		}
-		if _, err := sub.Bind(ctx, jetstream.ConsumerSpec{Stream: stream, Durable: durable, Subject: subject, HandlerBudget: time.Second}); !errors.Is(err, jetstream.ErrConsumer) {
-			t.Fatal("accepted incompatible consumer", err)
+		if _, err := sub.Bind(ctx, spec); !errors.Is(err, jetstream.ErrConsumer) {
+			t.Fatalf("accepted incompatible consumer (%s): %v", tc.name, err)
 		}
 	}
-	if _, err := admin.JS.UpdateConsumer(ctx, stream, cfg); err != nil {
+	for _, tc := range []struct {
+		name   string
+		spec   jetstream.ConsumerSpec
+		change func(*js.ConsumerConfig)
+	}{
+		{"memory_storage", spec, func(c *js.ConsumerConfig) { c.MemoryStorage = true }},
+		{"headers_only", spec, func(c *js.ConsumerConfig) { c.HeadersOnly = true }},
+		{"ack_policy_all", spec, func(c *js.ConsumerConfig) { c.AckPolicy = js.AckAllPolicy }},
+		{"deliver_policy_new", spec, func(c *js.ConsumerConfig) { c.DeliverPolicy = js.DeliverNewPolicy }},
+		{"inactive_threshold", spec, func(c *js.ConsumerConfig) { c.InactiveThreshold = time.Minute }},
+		{"empty_filter_subject", spec, func(c *js.ConsumerConfig) { c.FilterSubject = "" }},
+		{"empty_spec_subject", jetstream.ConsumerSpec{Stream: stream, Durable: durable, HandlerBudget: time.Second}, func(c *js.ConsumerConfig) { c.FilterSubject = "" }},
+		{"wrong_filter_subject", spec, func(c *js.ConsumerConfig) { c.FilterSubject = "orders.other.v1" }},
+		{"multiple_filter_subjects", spec, func(c *js.ConsumerConfig) {
+			c.FilterSubject = ""
+			c.FilterSubjects = []string{subject, "orders.other.v1"}
+		}},
+	} {
+		if err := admin.JS.DeleteConsumer(ctx, stream, durable); err != nil {
+			t.Fatalf("delete consumer for %s: %v", tc.name, err)
+		}
+		if _, err := sub.Bind(ctx, spec); !errors.Is(err, jetstream.ErrUnavailable) {
+			t.Fatalf("missing consumer Bind (%s) = %v, want ErrUnavailable", tc.name, err)
+		}
+		drift := cfg
+		tc.change(&drift)
+		if _, err := admin.JS.CreateConsumer(ctx, stream, drift); err != nil {
+			t.Fatalf("create consumer for %s: %v", tc.name, err)
+		}
+		if _, err := sub.Bind(ctx, tc.spec); !errors.Is(err, jetstream.ErrConsumer) {
+			t.Fatalf("accepted incompatible recreated consumer (%s): %v", tc.name, err)
+		}
+	}
+	if err := admin.JS.DeleteConsumer(ctx, stream, durable); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.JS.CreateConsumer(ctx, stream, cfg); err != nil {
+		t.Fatal(err)
+	}
+	consumer, err = sub.Bind(ctx, spec)
+	if err != nil {
 		t.Fatal(err)
 	}
 	pub := open(t, s, broker.Publisher)
@@ -333,6 +382,12 @@ func TestConsumerDrift(t *testing.T) {
 	}
 	if err != nil || json.Unmarshal(alert.Data, &event) != nil || event.Stream != stream || event.Consumer != durable || event.Sequence != 1 {
 		t.Fatal("advisory not retained", event, err)
+	}
+	if err := admin.JS.DeleteStream(ctx, stream); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pub.Publish(ctx, stream, message("no-stream")); !errors.Is(err, jetstream.ErrUnavailable) {
+		t.Fatalf("publish with deleted stream = %v, want ErrUnavailable", err)
 	}
 }
 
@@ -405,6 +460,24 @@ func TestDrain(t *testing.T) {
 		if !pub.Conn.IsClosed() {
 			t.Fatal("Drain returned before close")
 		}
+	}
+	pub := open(t, s, broker.Publisher)
+	if err := pub.Conn.Publish("orders.cancelled.v1", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := pub.Conn.FlushTimeout(time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(pub.Conn.LastError(), nats.ErrPermissionViolation) {
+		t.Fatalf("LastError = %v, want ErrPermissionViolation", pub.Conn.LastError())
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := pub.Drain(ctx); !errors.Is(err, jetstream.ErrDrain) {
+		t.Fatalf("Drain after permission violation = %v, want ErrDrain", err)
+	}
+	if !pub.Conn.IsClosed() {
+		t.Fatal("Drain returned before close after permission violation")
 	}
 }
 

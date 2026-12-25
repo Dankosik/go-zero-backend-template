@@ -580,3 +580,153 @@ func TestReconcileUnverifiedHistory(t *testing.T) {
 	h.assertSQL(t, "unverified ranges included a proven capture or lost an earlier pending position",
 		"SELECT count(*)=2 FROM app.inbox_reconcile_gaps WHERE stream_generation='g2' AND from_sequence=to_sequence AND from_sequence IN (6,8)")
 }
+
+func TestReconcileUnavailableAdvisories(t *testing.T) {
+	h := newHistory(t)
+	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 1, time.Minute))
+	h.publish(t, h.sub.Filter, 1)
+	requireHistory(t, h.admin.JS.DeleteStream(h.ctx, "JS_ADVISORIES"))
+
+	report, err := h.sub.Scan(h.ctx, h.pool, h.recovery.JS, 0)
+	requireHistory(t, err)
+	if report.AdvisoriesAvailable || report.Advisories != 0 || report.Captured != 1 || report.Pending != 0 ||
+		report.ThroughSequence != 1 || report.OpenRanges != 0 {
+		t.Fatalf("unavailable advisories report: %+v", report)
+	}
+	h.assertSQL(t, "unavailable advisories prevented capture or coverage update", `SELECT
+		(SELECT pass_count=1 AND through_sequence=1 FROM app.inbox_subscription)
+		AND (SELECT count(*)=1 AND bool_and(stream_sequence=1 AND failure_code='missing') FROM app.inbox_quarantine)`)
+}
+
+func TestReconcilePurgedAdvisorySequence(t *testing.T) {
+	h := newHistory(t)
+	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 1, time.Minute))
+	h.publish(t, "orders.amended.v1", 1)
+	h.publish(t, h.sub.Filter, 2)
+	h.publish(t, "orders.amended.v1", 3)
+
+	c, err := h.subscriber.JS.Consumer(h.ctx, h.sub.Stream, h.sub.Durable)
+	requireHistory(t, err)
+	limit := uint64(c.CachedInfo().Config.MaxDeliver)
+	for attempt := uint64(1); attempt <= limit; attempt++ {
+		msg := fetchDelivery(t, c, 2, attempt)
+		if attempt < limit {
+			requireHistory(t, msg.Nak())
+		}
+	}
+	alerts, err := h.admin.JS.Stream(h.ctx, "JS_ADVISORIES")
+	requireHistory(t, err)
+	pendingAdvisory := errors.New("waiting for advisory")
+	_, err = backoff.Retry(h.ctx, func() (struct{}, error) {
+		info, err := alerts.Info(h.ctx)
+		if err != nil {
+			return struct{}{}, backoff.Permanent(err)
+		}
+		if info.State.Msgs == 1 {
+			return struct{}{}, nil
+		}
+		return struct{}{}, pendingAdvisory
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(20*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	requireHistory(t, err)
+
+	stream, err := h.admin.JS.Stream(h.ctx, h.sub.Stream)
+	requireHistory(t, err)
+	requireHistory(t, stream.Purge(h.ctx, js.WithPurgeSubject(h.sub.Filter)))
+	recoveryStream, err := h.recovery.JS.Stream(h.ctx, h.sub.Stream)
+	requireHistory(t, err)
+	if _, err := recoveryStream.GetMsg(h.ctx, 2); !errors.Is(err, js.ErrMsgNotFound) {
+		t.Fatalf("expected purged sequence 2 to be missing, got %v", err)
+	}
+
+	report, err := h.sub.Scan(h.ctx, h.pool, h.recovery.JS, time.Minute)
+	requireHistory(t, err)
+	if !report.AdvisoriesAvailable || report.Advisories != 0 || report.UnverifiedAdvisories != 0 ||
+		report.Captured != 0 || report.Pending != 0 || report.ThroughSequence != 3 || report.OpenRanges != 1 {
+		t.Fatalf("purged advisory scan: %+v", report)
+	}
+	h.assertSQL(t, "purged advisory sequence did not record open gap at sequence 2",
+		"SELECT count(*)=1 FROM app.inbox_reconcile_gaps WHERE state='open' AND from_sequence=2 AND to_sequence=2")
+
+	report, err = h.sub.Scan(h.ctx, h.pool, h.recovery.JS, time.Minute)
+	requireHistory(t, err)
+	if !report.AdvisoriesAvailable || report.Advisories != 0 || report.OpenRanges != 1 || report.ThroughSequence != 3 {
+		t.Fatalf("repeat scan with purged advisory: %+v", report)
+	}
+	h.assertSQL(t, "repeat scan did not advance pass_count",
+		"SELECT pass_count=2 AND through_sequence=3 FROM app.inbox_subscription")
+}
+
+func TestReconcileRetentionWindowBounds(t *testing.T) {
+	h := newHistory(t)
+	stream, err := h.admin.JS.Stream(h.ctx, h.sub.Stream)
+	requireHistory(t, err)
+	cfg := stream.CachedInfo().Config
+	maxAge := cfg.MaxAge
+
+	for _, window := range []time.Duration{-time.Second, maxAge, maxAge + time.Second} {
+		if err := h.sub.Register(h.ctx, h.pool, h.recovery.JS, 1, window); !errors.Is(err, reconcile.ErrSubscription) {
+			t.Fatalf("Register(window=%v, maxAge=%v) = %v, want ErrSubscription", window, maxAge, err)
+		}
+	}
+	h.assertSQL(t, "rejected retention windows created a subscription",
+		"SELECT count(*)=0 FROM app.inbox_subscription")
+
+	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 1, time.Minute))
+	h.publish(t, h.sub.Filter, 1)
+
+	for _, window := range []time.Duration{-time.Second, maxAge, maxAge + time.Second} {
+		if _, err := h.sub.Scan(h.ctx, h.pool, h.recovery.JS, window); !errors.Is(err, reconcile.ErrSubscription) {
+			t.Fatalf("Scan(window=%v, maxAge=%v) = %v, want ErrSubscription", window, maxAge, err)
+		}
+	}
+
+	shrunkAge := maxAge / 2
+	shrunk := false
+	reader, err := js.New(h.recovery.Conn, js.WithClientTrace(&js.ClientTrace{
+		RequestSent: func(subject string, request []byte) {
+			if subject != "$JS.API.STREAM.INFO.ORDERS" || !bytes.Contains(request, []byte("deleted_details")) || shrunk {
+				return
+			}
+			shrunk = true
+			updated := cfg
+			updated.MaxAge = shrunkAge
+			_, err := h.admin.JS.UpdateStream(h.ctx, updated)
+			requireHistory(t, err)
+		},
+	}))
+	requireHistory(t, err)
+	if _, err := h.sub.Scan(h.ctx, h.pool, reader, shrunkAge); !shrunk || !errors.Is(err, reconcile.ErrSubscription) {
+		t.Fatalf("mid-scan MaxAge shrink: shrunk=%v, err=%v, want ErrSubscription", shrunk, err)
+	}
+	h.assertSQL(t, "rejected retention window advanced coverage",
+		"SELECT pass_count=0 AND through_sequence=0 FROM app.inbox_subscription")
+}
+
+func TestReconcileConcurrentPassConflict(t *testing.T) {
+	h := newHistory(t)
+	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 1, time.Minute))
+	h.publish(t, h.sub.Filter, 1)
+
+	interleaved := false
+	reader, err := js.New(h.recovery.Conn, js.WithClientTrace(&js.ClientTrace{
+		RequestSent: func(subject string, request []byte) {
+			if subject != "$JS.API.STREAM.INFO.ORDERS" || !bytes.Contains(request, []byte("deleted_details")) || interleaved {
+				return
+			}
+			interleaved = true
+			h.publish(t, h.sub.Filter, 2)
+			concurrent, err := h.sub.Scan(h.ctx, h.pool, h.recovery.JS, time.Minute)
+			requireHistory(t, err)
+			if concurrent.ThroughSequence != 2 || concurrent.Pending != 2 {
+				t.Fatalf("concurrent pass report: %+v", concurrent)
+			}
+		},
+	}))
+	requireHistory(t, err)
+
+	if _, err := h.sub.Scan(h.ctx, h.pool, reader, time.Minute); !interleaved || !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("stale pass after concurrent completion: interleaved=%v, err=%v, want pgx.ErrNoRows", interleaved, err)
+	}
+	h.assertSQL(t, "stale pass regressed coverage or incremented pass_count",
+		"SELECT pass_count=1 AND through_sequence=2 AND pending_sequences=ARRAY[1,2]::bigint[] FROM app.inbox_subscription")
+}

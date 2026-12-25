@@ -28,7 +28,9 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v7"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
@@ -294,6 +296,94 @@ func TestRiverStartupInterruptionAndCleanup(t *testing.T) {
 		pool.Close()
 		awaitWorkerSessionsClosed(t, db)
 	})
+
+	t.Run("check_worker_access", func(t *testing.T) {
+		workerPool := warmedRuntimeWorkerPool(t, c.Config("orders_worker"))
+		appCtx, appCancel := context.WithTimeout(t.Context(), 5*time.Second)
+		appPool, err := postgres.NewPool(appCtx, "orders", c.Config("orders_app"))
+		appCancel()
+		check(t, err)
+		defer appPool.Close()
+
+		check(t, jobs.CheckWorkerAccess(t.Context(), workerPool))
+		if err := jobs.CheckWorkerAccess(t.Context(), appPool); !errors.Is(err, jobs.ErrAccess) {
+			t.Fatalf("CheckWorkerAccess(orders_app) = %v, want jobs.ErrAccess", err)
+		}
+
+		for _, tc := range []struct {
+			name     string
+			revoke   string
+			restore  string
+			wantCode string
+		}{
+			{
+				name:    "river_job_select",
+				revoke:  "REVOKE SELECT ON app.river_job FROM orders_worker",
+				restore: "GRANT SELECT ON app.river_job TO orders_worker",
+			},
+			{
+				name:    "river_job_update_state",
+				revoke:  "REVOKE UPDATE (state) ON app.river_job FROM orders_worker",
+				restore: "GRANT UPDATE (state) ON app.river_job TO orders_worker",
+			},
+			{
+				name:    "river_queue_insert",
+				revoke:  "REVOKE INSERT ON app.river_queue FROM orders_worker",
+				restore: "GRANT INSERT ON app.river_queue TO orders_worker",
+			},
+			{
+				name:    "river_queue_update_updated_at",
+				revoke:  "REVOKE UPDATE (updated_at) ON app.river_queue FROM orders_worker",
+				restore: "GRANT UPDATE (updated_at) ON app.river_queue TO orders_worker",
+			},
+			{
+				name:    "river_leader_insert_leader_id",
+				revoke:  "REVOKE INSERT (leader_id) ON app.river_leader FROM orders_worker",
+				restore: "GRANT INSERT (leader_id) ON app.river_leader TO orders_worker",
+			},
+			{
+				name:    "river_leader_delete",
+				revoke:  "REVOKE DELETE ON app.river_leader FROM orders_worker",
+				restore: "GRANT DELETE ON app.river_leader TO orders_worker",
+			},
+			{
+				name:    "river_bitmask_execute",
+				revoke:  "REVOKE EXECUTE ON FUNCTION app.river_job_state_in_bitmask(bit, app.river_job_state) FROM orders_worker",
+				restore: "GRANT EXECUTE ON FUNCTION app.river_job_state_in_bitmask(bit, app.river_job_state) TO orders_worker",
+			},
+			{
+				name:     "schema_app_usage",
+				revoke:   "REVOKE USAGE ON SCHEMA app FROM orders_worker",
+				restore:  "GRANT USAGE ON SCHEMA app TO orders_worker",
+				wantCode: pgerrcode.InsufficientPrivilege,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := db.Exec(t.Context(), tc.revoke)
+				check(t, err)
+				defer func() {
+					_, restoreErr := db.Exec(context.Background(), tc.restore)
+					if restoreErr != nil {
+						t.Errorf("restore %s: %v", tc.name, restoreErr)
+					}
+				}()
+				checkErr := jobs.CheckWorkerAccess(t.Context(), workerPool)
+				if tc.wantCode != "" {
+					if pgErr, ok := errors.AsType[*pgconn.PgError](checkErr); !ok || pgErr.Code != tc.wantCode {
+						t.Fatalf("CheckWorkerAccess(%s) = %v, want SQLSTATE %s", tc.name, checkErr, tc.wantCode)
+					}
+					return
+				}
+				if !errors.Is(checkErr, jobs.ErrAccess) {
+					t.Fatalf("CheckWorkerAccess(%s) = %v, want jobs.ErrAccess", tc.name, checkErr)
+				}
+			})
+		}
+
+		check(t, jobs.CheckWorkerAccess(t.Context(), workerPool))
+		workerPool.Close()
+		awaitWorkerSessionsClosed(t, db)
+	})
 }
 
 type telemetryJobArgs struct {
@@ -524,6 +614,27 @@ func TestJobsWorkerTelemetrySubprocess(t *testing.T) {
 				_, _ = fmt.Fprintln(os.Stdout, "WARMED")
 				_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
 				return runRegistry(ctx, pool)
+			},
+		)
+	case "main_with_drain_timeout":
+		jobs.MainWith("orders", cfgPath, 4*time.Second,
+			func(c *workerTelemetryConfig) postgres.Config { return c.Postgres },
+			func(c *workerTelemetryConfig) *telemetry.Config { return c.Telemetry },
+			func(ctx context.Context, pool *pgxpool.Pool, _ workerTelemetryConfig) error {
+				r := jobs.NewRegistry()
+				r.SetStopBudget(150*time.Millisecond, 400*time.Millisecond)
+				jobs.Register(r, testQueue, 1, river.WorkFunc(func(jobCtx context.Context, _ *river.Job[telemetryJobArgs]) error {
+					conn, err := pool.Acquire(jobCtx)
+					if err != nil {
+						return err
+					}
+					defer conn.Release()
+					_, _ = fmt.Fprintln(os.Stdout, "HELD_CONN")
+					<-jobCtx.Done()
+					_, _ = fmt.Fprintln(os.Stdout, "JOB_CTX_DONE")
+					select {}
+				}))
+				return jobs.Run(ctx, pool, r)
 			},
 		)
 	}
@@ -1196,5 +1307,81 @@ func TestRiverWorkerTelemetryLifecycle(t *testing.T) {
 		}
 		awaitWorkerSessionsClosed(t, db)
 		assertNoLeader(t, db)
+	})
+
+	t.Run("drain_timeout_with_stop_budget_and_held_pool_conn", func(t *testing.T) {
+		_, err := db.Exec(t.Context(), "TRUNCATE app.river_job, app.river_leader, app.river_queue")
+		check(t, err)
+		jobID := insertJob(t, telemetryJobArgs{Case: "block_drain"}, testQueue, 1, "", "")
+		endpoint, caFile, _ := startBlackholeOTLPCollector(t)
+		cfgPath := writeWorkerTelemetryYAML(t, c.Config("orders_worker"), &telemetry.Config{
+			Enabled:          true,
+			Endpoint:         endpoint,
+			CAFile:           caFile,
+			SampleRatio:      1,
+			ExportIntervalMs: 60000,
+		}, "drain-timeout")
+
+		procCtx, procCancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer procCancel()
+		cmd := exec.CommandContext(procCtx, os.Args[0], "-test.run=^TestJobsWorkerTelemetrySubprocess$")
+		cmd.Env = append(cleanPGEnv(os.Environ()), "JOBS_TELEMETRY_SUBPROCESS=main_with_drain_timeout", "JOBS_TELEMETRY_CONFIG="+cfgPath)
+		stdout, err := cmd.StdoutPipe()
+		check(t, err)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		check(t, cmd.Start())
+
+		heldCh := make(chan struct{})
+		jobCanceledCh := make(chan struct{})
+		scanDone := make(chan struct{})
+		go func() {
+			defer close(scanDone)
+			scanner := bufio.NewScanner(stdout)
+			var heldOnce, canceledOnce sync.Once
+			for scanner.Scan() {
+				switch strings.TrimSpace(scanner.Text()) {
+				case "HELD_CONN":
+					heldOnce.Do(func() { close(heldCh) })
+				case "JOB_CTX_DONE":
+					canceledOnce.Do(func() { close(jobCanceledCh) })
+				}
+			}
+		}()
+
+		select {
+		case <-heldCh:
+		case <-scanDone:
+			_ = cmd.Wait()
+			t.Fatalf("worker exited before holding pool conn (stderr=%q)", stderr.String())
+		case <-time.After(10 * time.Second):
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("timed out waiting for worker to hold pool conn (stderr=%q)", stderr.String())
+		}
+		pgtest.AwaitSQL(t, db, 5*time.Second, 20*time.Millisecond,
+			`SELECT state='running' AND attempt=1 FROM app.river_job WHERE id=$1`, jobID)
+
+		stopAt := time.Now()
+		check(t, cmd.Process.Signal(syscall.SIGTERM))
+		waitErr := cmd.Wait()
+		elapsed := time.Since(stopAt)
+		<-scanDone
+
+		if waitErr == nil || cmd.ProcessState.ExitCode() != 1 {
+			t.Fatalf("drain timeout exited err=%v code=%d stderr=%q, want exit 1", waitErr, cmd.ProcessState.ExitCode(), stderr.String())
+		}
+		if stderr.String() != "orders jobs failed job_drain_timeout\n" {
+			t.Fatalf("drain timeout stderr = %q, want %q", stderr.String(), "orders jobs failed job_drain_timeout\n")
+		}
+		select {
+		case <-jobCanceledCh:
+		default:
+			t.Fatal("attempt context was not canceled by custom softStop before drain timeout")
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("drain timeout did not respect custom SetStopBudget or blocked on cleanup: %v", elapsed)
+		}
+		awaitWorkerSessionsClosed(t, db)
 	})
 }

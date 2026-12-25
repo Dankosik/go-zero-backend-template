@@ -625,6 +625,96 @@ func TestExecuteRedactsStderrAndRejectsInvalidFlagsOrNilHooks(t *testing.T) {
 	}
 }
 
+func TestExecuteDrainTimeoutSkipsCleanupAndWritesReason(t *testing.T) {
+	pgFn := func(c *Config) postgres.Config { return c.Postgres }
+	telFn := func(c *Config) *telemetry.Config { return c.Telemetry }
+
+	t.Run("skips_pool_close_and_metrics_unregister", func(t *testing.T) {
+		isolateWorkerTelemetry(t)
+		addr, caPath, passPath := writeTestPGFixture(t)
+		cfgFile := writeWorkerYAML(t, "orders", addr, caPath, passPath, "")
+
+		reader := sdkmetric.NewManualReader()
+		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+		t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+
+		var unregistered atomic.Bool
+		otel.SetMeterProvider(&spyMeterProvider{
+			MeterProvider: mp,
+			onUnregister:  func() { unregistered.Store(true) },
+		})
+
+		var poolRef *pgxpool.Pool
+		var stderr bytes.Buffer
+		code := execute(t.Context(), []string{"-f", cfgFile}, &stderr, "orders", cfgFile, pgFn, telFn,
+			func(_ context.Context, pool *pgxpool.Pool, _ Config) error {
+				poolRef = pool
+				return fmt.Errorf("worker drain: %w", ErrDrainTimeout)
+			},
+		)
+		if poolRef != nil {
+			t.Cleanup(poolRef.Close)
+		}
+		if code != 1 {
+			t.Fatalf("execute returned %d, want 1", code)
+		}
+		if stderr.String() != "orders jobs failed job_drain_timeout\n" {
+			t.Fatalf("stderr = %q, want %q", stderr.String(), "orders jobs failed job_drain_timeout\n")
+		}
+		if poolRef == nil || isClosedPool(poolRef) {
+			t.Fatal("pool must remain open on ErrDrainTimeout")
+		}
+		if unregistered.Load() {
+			t.Fatal("pool metric registration was unregistered on ErrDrainTimeout")
+		}
+		if after := collectPoolMetricNames(t, reader); !after["db_pool_connections"] {
+			t.Fatalf("expected pool metrics to remain active on ErrDrainTimeout, got %v", after)
+		}
+	})
+
+	t.Run("skips_telemetry_shutdown_flush", func(t *testing.T) {
+		isolateWorkerTelemetry(t)
+		addr, caPath, passPath := writeTestPGFixture(t)
+
+		var sawExport atomic.Bool
+		endpoint, collectorCA := startWorkerCollector(t, func(w http.ResponseWriter, r *http.Request) {
+			sawExport.Store(true)
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+		})
+		telYAML := fmt.Sprintf("Telemetry:\n  Enabled: true\n  Endpoint: %s\n  CAFile: %s\n  SampleRatio: 1\n  ExportIntervalMs: 60000\n", endpoint, collectorCA)
+		cfgFile := writeWorkerYAML(t, "orders", addr, caPath, passPath, telYAML)
+
+		var poolRef *pgxpool.Pool
+		var stderr bytes.Buffer
+		code := execute(t.Context(), []string{"-f", cfgFile}, &stderr, "orders", cfgFile, pgFn, telFn,
+			func(ctx context.Context, pool *pgxpool.Pool, _ Config) error {
+				poolRef = pool
+				spanCtx, span := otel.Tracer(jobScopeName).Start(ctx, "worker.drain.timeout.probe")
+				span.SetStatus(otelcodes.Error, ErrDrainTimeout.Error())
+				span.End()
+				jobInstruments().attempts.Add(spanCtx, 1)
+				return ErrDrainTimeout
+			},
+		)
+		if poolRef != nil {
+			t.Cleanup(poolRef.Close)
+		}
+		if code != 1 {
+			t.Fatalf("execute returned %d, want 1", code)
+		}
+		if stderr.String() != "orders jobs failed job_drain_timeout\n" {
+			t.Fatalf("stderr = %q, want %q", stderr.String(), "orders jobs failed job_drain_timeout\n")
+		}
+		if poolRef == nil || isClosedPool(poolRef) {
+			t.Fatal("pool must remain open on ErrDrainTimeout")
+		}
+		if sawExport.Load() {
+			t.Fatal("telemetry shutdown flushed on ErrDrainTimeout")
+		}
+	})
+}
+
 func TestMainSubprocessGuards(t *testing.T) {
 	if mode := os.Getenv("JOBS_CMD_TEST_MODE"); mode != "" {
 		origArgs := os.Args
@@ -640,6 +730,13 @@ func TestMainSubprocessGuards(t *testing.T) {
 				func(c *Config) postgres.Config { return c.Postgres },
 				func(c *Config) *telemetry.Config { return c.Telemetry },
 				func(context.Context, *pgxpool.Pool, Config) error { return nil },
+			)
+		case "main_with_drain_timeout":
+			os.Args = []string{"worker", "-f", cfgPath}
+			MainWith("orders", cfgPath, time.Second,
+				func(c *Config) postgres.Config { return c.Postgres },
+				func(c *Config) *telemetry.Config { return c.Telemetry },
+				func(context.Context, *pgxpool.Pool, Config) error { return ErrDrainTimeout },
 			)
 		}
 		return
@@ -660,6 +757,7 @@ func TestMainSubprocessGuards(t *testing.T) {
 	}{
 		{"main_nil_run", "main_nil_run", "orders jobs failed job_registry_invalid\n"},
 		{"main_with_unknown_flag", "main_with_unknown_flag", "orders jobs failed worker_config_invalid\n"},
+		{"main_with_drain_timeout", "main_with_drain_timeout", "orders jobs failed job_drain_timeout\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestMainSubprocessGuards$")

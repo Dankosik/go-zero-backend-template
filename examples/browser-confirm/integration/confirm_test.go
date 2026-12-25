@@ -80,6 +80,7 @@ func TestAppRoleCanConfirmButCannotRegisterEmployees(t *testing.T) {
 	for _, revoke := range []struct {
 		priv, table string
 	}{
+		{"SELECT", "employees"},
 		{"INSERT", "confirmations"},
 		{"DELETE", "identity_sessions"},
 		{"UPDATE", "identity_attempts"},
@@ -244,24 +245,60 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 		api, _, pool := setupServer(t, nil, nil)
 		w := httptest.NewRecorder()
 		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+"/readyz", http.NoBody))
-		if w.Code != http.StatusOK {
-			t.Fatalf("readyz returned %d, want 200", w.Code)
+		if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("readyz returned %d cache-control=%q, want 200 no-store", w.Code, w.Header().Get("Cache-Control"))
 		}
 		if _, err := pool.Exec(t.Context(), "ALTER TABLE confirmations RENAME TO confirmations_offline"); err != nil {
 			t.Fatal(err)
 		}
 		w = httptest.NewRecorder()
 		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+"/readyz", http.NoBody))
-		if w.Code != http.StatusServiceUnavailable {
-			t.Fatalf("readyz without confirmations returned %d, want 503", w.Code)
+		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("readyz without confirmations returned %d cache-control=%q, want 503 no-store", w.Code, w.Header().Get("Cache-Control"))
 		}
 		if _, err := pool.Exec(t.Context(), "ALTER TABLE confirmations_offline RENAME TO confirmations"); err != nil {
 			t.Fatal(err)
 		}
 		w = httptest.NewRecorder()
 		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+"/readyz", http.NoBody))
-		if w.Code != http.StatusOK {
-			t.Fatalf("readyz after restore returned %d, want 200", w.Code)
+		if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("readyz after restore returned %d cache-control=%q, want 200 no-store", w.Code, w.Header().Get("Cache-Control"))
+		}
+		w = httptest.NewRecorder()
+		unauth := httptest.NewRequest(http.MethodPost, origin+"/v1/confirm", strings.NewReader(`{"value":5}`))
+		unauth.Header.Set("Content-Type", "application/json")
+		api.ServeHTTP(w, unauth)
+		if w.Code != http.StatusUnauthorized || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("unauthenticated confirm returned %d cache-control=%q, want 401 no-store", w.Code, w.Header().Get("Cache-Control"))
+		}
+	})
+
+	t.Run("db-error-unavailable", func(t *testing.T) {
+		api, idp, pool := setupServer(t, nil, nil)
+		if _, err := pool.Exec(t.Context(), "INSERT INTO employees(account_id, issuer, subject) VALUES ($1, $2, 'employee')", uuid.New(), idp.Issuer); err != nil {
+			t.Fatal(err)
+		}
+		sess, csrf := login(t, api, idp)
+		if _, err := pool.Exec(t.Context(), "ALTER TABLE confirmations RENAME TO confirmations_offline"); err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(http.MethodPost, origin+"/v1/confirm", strings.NewReader(`{"value":5}`))
+		r.Header.Set("Origin", origin)
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Csrf-Token", csrf)
+		r.AddCookie(sess)
+		w := httptest.NewRecorder()
+		api.ServeHTTP(w, r)
+		var problem struct {
+			Status int    `json:"status"`
+			Code   string `json:"code"`
+		}
+		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Cache-Control") != "no-store" ||
+			json.Unmarshal(w.Body.Bytes(), &problem) != nil ||
+			problem.Status != http.StatusServiceUnavailable || problem.Code != "dependency_unavailable" {
+			t.Fatalf("non-FK DB error returned status=%d cache-control=%q body=%q, want 503 dependency_unavailable no-store",
+				w.Code, w.Header().Get("Cache-Control"), w.Body.String())
 		}
 	})
 

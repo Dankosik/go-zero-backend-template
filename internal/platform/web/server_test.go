@@ -1235,3 +1235,159 @@ func TestNewProtectedTrustAndHealthProbeBoundaries(t *testing.T) {
 		}
 	}
 }
+
+type flushErrWriter struct {
+	http.ResponseWriter
+	err error
+}
+
+func (w *flushErrWriter) FlushError() error { return w.err }
+
+func TestResponseControllerFlush(t *testing.T) {
+	recorder := recordSpans(t)
+	logs := logtest.NewCollector(t)
+
+	api, err := web.NewNoStore("flush-test", config(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var flushErr atomic.Pointer[error]
+	storeErr := func(err error) {
+		flushErr.Store(&err)
+	}
+	releaseStream := make(chan struct{})
+	flushedChunk := make(chan struct{})
+	serve := mountRoutes(t, api,
+		rest.Route{Method: http.MethodGet, Path: "/implicit", Handler: func(w http.ResponseWriter, _ *http.Request) {
+			storeErr(http.NewResponseController(w).Flush())
+		}},
+		rest.Route{Method: http.MethodGet, Path: "/accepted", Handler: func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, "chunk")
+			storeErr(http.NewResponseController(w).Flush())
+		}},
+		rest.Route{Method: http.MethodGet, Path: "/unsupported", Handler: func(w http.ResponseWriter, _ *http.Request) {
+			err := http.NewResponseController(w).Flush()
+			storeErr(err)
+			w.WriteHeader(http.StatusCreated)
+		}},
+	)
+
+	t.Run("implicit_ok_sets_final_headers", func(t *testing.T) {
+		recorder.Reset()
+		logs.Reset()
+		w := httptest.NewRecorder()
+		serve(w, httptest.NewRequest(http.MethodGet, "/implicit", http.NoBody))
+		if got := *flushErr.Load(); got != nil {
+			t.Fatalf("Flush() = %v, want nil", got)
+		}
+		if !w.Flushed || w.Code != http.StatusOK {
+			t.Fatalf("Flushed=%v Code=%d, want true and 200", w.Flushed, w.Code)
+		}
+		if got := w.Header().Get("Traceparent"); got == "" {
+			t.Fatal("Flush() before WriteHeader dropped Traceparent")
+		}
+		if got := w.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", got)
+		}
+		checkCompletion(t, logs.Bytes(), http.MethodGet, "/implicit", http.StatusOK, "", false)
+	})
+
+	t.Run("preserves_explicit_status", func(t *testing.T) {
+		logs.Reset()
+		w := httptest.NewRecorder()
+		serve(w, httptest.NewRequest(http.MethodGet, "/accepted", http.NoBody))
+		if got := *flushErr.Load(); got != nil {
+			t.Fatalf("Flush() = %v, want nil", got)
+		}
+		if !w.Flushed || w.Code != http.StatusAccepted || w.Body.String() != "chunk" {
+			t.Fatalf("Flushed=%v Code=%d Body=%q", w.Flushed, w.Code, w.Body.String())
+		}
+		if w.Header().Get("Traceparent") == "" || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("missing final headers: %v", w.Header())
+		}
+		checkCompletion(t, logs.Bytes(), http.MethodGet, "/accepted", http.StatusAccepted, "", false)
+	})
+
+	t.Run("propagates_flush_error_and_marks_write_failed", func(t *testing.T) {
+		logs.Reset()
+		boom := errors.New("flush broken pipe")
+		rec := httptest.NewRecorder()
+		serve(&flushErrWriter{ResponseWriter: rec, err: boom}, httptest.NewRequest(http.MethodGet, "/implicit", http.NoBody))
+		if got := *flushErr.Load(); !errors.Is(got, boom) {
+			t.Fatalf("Flush() = %v, want %v", got, boom)
+		}
+		checkCompletion(t, logs.Bytes(), http.MethodGet, "/implicit", http.StatusOK, "", true)
+	})
+
+	t.Run("unsupported_writer_does_not_commit", func(t *testing.T) {
+		logs.Reset()
+		rec := httptest.NewRecorder()
+		serve(struct{ http.ResponseWriter }{rec}, httptest.NewRequest(http.MethodGet, "/unsupported", http.NoBody))
+		if got := *flushErr.Load(); !errors.Is(got, http.ErrNotSupported) {
+			t.Fatalf("Flush() = %v, want ErrNotSupported", got)
+		}
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("Code = %d, want 201 after unsupported flush", rec.Code)
+		}
+		checkCompletion(t, logs.Bytes(), http.MethodGet, "/unsupported", http.StatusCreated, "", false)
+	})
+
+	t.Run("streams_flushed_chunk_over_tcp", func(t *testing.T) {
+		c := config()
+		c.TimeoutMillis = 2000
+		streamAPI, err := web.NewNoStore("stream-test", c, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		streamServe := mountRoutes(t, streamAPI, rest.Route{Method: http.MethodGet, Path: "/stream", Handler: func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "first\n")
+			storeErr(http.NewResponseController(w).Flush())
+			close(flushedChunk)
+			select {
+			case <-releaseStream:
+			case <-r.Context().Done():
+			}
+		}})
+		server := httptest.NewUnstartedServer(streamServe)
+		web.ConfigureServerForTest(server.Config, c.Server())
+		server.Start()
+		t.Cleanup(func() {
+			select {
+			case <-releaseStream:
+			default:
+				close(releaseStream)
+			}
+			server.Close()
+		})
+
+		reqCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, server.URL+"/stream", http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+
+		select {
+		case <-flushedChunk:
+		case <-time.After(time.Second):
+			t.Fatal("handler did not flush chunk")
+		}
+		if got := *flushErr.Load(); got != nil {
+			t.Fatalf("TCP Flush() = %v, want nil", got)
+		}
+		line, err := bufio.NewReader(resp.Body).ReadString('\n')
+		if err != nil || line != "first\n" {
+			t.Fatalf("streamed chunk = %q (%v), want %q", line, err, "first\n")
+		}
+		if resp.Header.Get("Traceparent") == "" || resp.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("streamed response headers = %v", resp.Header)
+		}
+		close(releaseStream)
+	})
+}
