@@ -156,7 +156,6 @@ jobs:
           key: ${{ steps.race-cache.outputs.cache-primary-key }}
           restore-keys: |
             go-build-race-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
-            go-build-race-v3-${{ runner.os }}-${{ runner.arch }}-
       - name: Warm race Go build cache
         if: steps.race-cache.outputs.cache-hit != 'true'
         run: go test -race -tags=integration -exec=true ./...
@@ -207,7 +206,6 @@ jobs:
           key: ${{ steps.static-cache.outputs.cache-primary-key }}
           restore-keys: |
             go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
-            go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-
       - name: Warm static Go build cache
         if: steps.static-cache.outputs.cache-hit != 'true'
         run: |-
@@ -271,7 +269,6 @@ jobs:
           key: ${{ steps.lint-go-cache.outputs.cache-primary-key }}
           restore-keys: |
             go-build-lint-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
-            go-build-lint-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Restore previous golangci-lint cache
         if: steps.lint-go-cache.outputs.cache-hit != 'true' || steps.lint-cache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -280,7 +277,6 @@ jobs:
           key: ${{ steps.lint-cache.outputs.cache-primary-key }}
           restore-keys: |
             golangci-lint-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', '.golangci.yml', 'go.sum') }}-
-            golangci-lint-v3-${{ runner.os }}-${{ runner.arch }}-
       - name: Warm golangci-lint and Go lint caches
         if: steps.lint-go-cache.outputs.cache-hit != 'true' || steps.lint-cache.outputs.cache-hit != 'true'
         env:
@@ -332,7 +328,7 @@ jobs:
           version: 2026.12.9
           sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
           cache: false
-          install_args: --locked go just buf github:nats-io/nats-server
+          install_args: ${{ startsWith(matrix.shard, 'adoption-') && '--locked go just buf github:nats-io/nats-server' || '--locked go just github:nats-io/nats-server' }}
       - name: Restore Go module cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -359,12 +355,13 @@ jobs:
             go-build-race-v3-${{ runner.os }}-${{ runner.arch }}-
       - name: Restore pinned project tool binaries
         id: tools-cache
+        if: startsWith(matrix.shard, 'adoption-')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .tools/bin
           key: tools-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'dev/tools/go.mod', 'dev/tools/go.sum') }}
       - name: Install project tools on cache miss
-        if: steps.tools-cache.outputs.cache-hit != 'true'
+        if: startsWith(matrix.shard, 'adoption-') && steps.tools-cache.outputs.cache-hit != 'true'
         run: just tools
       - name: Run integration shard
         env:

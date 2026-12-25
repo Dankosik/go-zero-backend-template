@@ -304,3 +304,13 @@ func TestRequiredPackagesForArgs(t *testing.T) {
 		t.Fatalf("keycloak required = %v", kc)
 	}
 }
+
+func TestBalanceTestShards(t *testing.T) {
+	tests := []string{"TestHeavyA", "TestHeavyB", "TestLight1", "TestLight2", "TestLight3"}
+	weights := map[string]int{"TestHeavyA": 4, "TestHeavyB": 4}
+	buckets := balanceTestShards(tests, weights, 2)
+	if !slices.Equal(buckets[0], []string{"TestHeavyA", "TestLight1", "TestLight3"}) ||
+		!slices.Equal(buckets[1], []string{"TestHeavyB", "TestLight2"}) {
+		t.Fatalf("unexpected balanced buckets: %v", buckets)
+	}
+}

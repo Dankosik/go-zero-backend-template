@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -330,17 +331,64 @@ func parseIndexedShard(shard, prefix string) (indexedShard, bool, error) {
 	return indexedShard{index: idx, total: total}, true, nil
 }
 
+var testWeights = map[string]map[string]int{
+	"tests/adoption": {
+		"TestInvitationObligations":          4,
+		"TestStandaloneLibraryAdoptionModes": 4,
+		"TestBookingAdoption":                3,
+		"TestData":                           3,
+		"TestInvitationsRollout":             3,
+		"TestCache":                          2,
+		"TestInvitationEventMailAdoption":    2,
+		"TestInvitations":                    2,
+		"TestInventoryPaymentsSagaAdoption":  2,
+	},
+	"examples/invitations/integration": {
+		"TestEventMailQuarantineRedrive":                 3,
+		"TestInvitationEventMailDelivery":                3,
+		"TestInvitationMailDiagnosticSignalsAndRecovery": 3,
+		"TestInvitationRelayRunnerLifecycle":             3,
+	},
+}
+
+func balanceTestShards(tests []string, weights map[string]int, total int) [][]string {
+	weight := func(name string) int {
+		if w := weights[name]; w > 0 {
+			return w
+		}
+		return 1
+	}
+	ordered := slices.Clone(tests)
+	slices.SortFunc(ordered, func(a, b string) int {
+		if c := cmp.Compare(weight(b), weight(a)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	buckets := make([][]string, total)
+	loads := make([]int, total)
+	for _, name := range ordered {
+		best := 0
+		for i := 1; i < total; i++ {
+			if loads[i] < loads[best] || (loads[i] == loads[best] && len(buckets[i]) < len(buckets[best])) {
+				best = i
+			}
+		}
+		buckets[best] = append(buckets[best], name)
+		loads[best] += weight(name)
+	}
+	for i := range buckets {
+		slices.Sort(buckets[i])
+	}
+	return buckets
+}
+
 func selectTestShard(shard, module, pkg string, s indexedShard, parallel int, listTests func(string) ([]string, error)) (shardPlan, error) {
 	tests, err := listTests(pkg)
 	if err != nil {
 		return shardPlan{}, err
 	}
-	var selected []string
-	for i, name := range tests {
-		if i%s.total == s.index {
-			selected = append(selected, name)
-		}
-	}
+	selected := balanceTestShards(tests, testWeights[pkg], s.total)[s.index]
 	if len(selected) == 0 {
 		return shardPlan{}, fmt.Errorf("shard %s matched no tests in %s", shard, pkg)
 	}

@@ -106,6 +106,7 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 		{Package: module + "/internal/platform/runtime", Test: "TestServerConfig"},
 		{Package: module + "/internal/platform/runtime", Test: "TestLoggerRedactsSecretsAndCorrelatesContext"},
 		{Package: module + "/internal/platform/runtime/correlation", Test: "TestParseTraceparentMatchesOTelExtractor"},
+		{Package: module + "/internal/platform/strictyaml", Test: "TestDecodeAcceptsStrictMappingAndRejectsInvalidInputs"},
 		{Package: module + "/internal/platform/web", Test: "TestDecodeRejectsUnsupportedRepresentation"},
 		{Package: module + "/internal/platform/web", Test: "TestLocalServer"},
 		{Package: module + "/" + standaloneProductApp + "/internal/handler", Test: "TestHTTPOperation"},

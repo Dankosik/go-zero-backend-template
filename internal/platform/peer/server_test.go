@@ -302,6 +302,8 @@ func TestRPCTracingPropagatesOnlyTraceparentAndDropsPeerIP(t *testing.T) {
 	if err := rawConn.Invoke(t.Context(), workRunFullMethod, &healthpb.HealthCheckRequest{Service: "fail"}, new(healthpb.HealthCheckResponse)); status.Code(err) != codes.Unavailable || strings.Contains(err.Error(), private) {
 		t.Fatalf("error call = %v, want sanitized Unavailable", err)
 	}
+	_ = rawConn.Close()
+	srv.Stop()
 
 	spans := recorder.Ended()
 	if len(spans) != 3 {
@@ -406,6 +408,8 @@ func TestServerOtelProvidersAndMeterIsolation(t *testing.T) {
 		if _, err := healthpb.NewHealthClient(rawConn).Check(t.Context(), &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true)); err != nil {
 			t.Fatal(err)
 		}
+		_ = rawConn.Close()
+		srv.Stop()
 		if len(sr.Ended()) != 1 {
 			t.Fatalf("explicit tracer recorded %d spans, want 1", len(sr.Ended()))
 		}
@@ -440,6 +444,8 @@ func TestServerOtelProvidersAndMeterIsolation(t *testing.T) {
 			if _, err := healthpb.NewHealthClient(rawConn).Check(t.Context(), &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true)); err != nil {
 				t.Fatal(err)
 			}
+			_ = rawConn.Close()
+			srv.Stop()
 			var total uint64
 			for _, dp := range oteltest.HistogramPoints(t, oteltest.CollectMetrics(t, reader), "rpc.server.call.duration") {
 				total += dp.Count
