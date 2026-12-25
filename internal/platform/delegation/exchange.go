@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -104,7 +103,7 @@ func NewExchanger(trust *identity.Trust, cfg ExchangerConfig) (*Exchanger, error
 	if trust == nil || trust.Issuer() == "" {
 		return nil, fmt.Errorf("token exchange requires an initialized trust source: %w", identity.ErrConfig)
 	}
-	if !validName(cfg.ClientID) || strings.TrimSpace(cfg.ClientSecret) == "" {
+	if !identity.ValidStrictName(cfg.ClientID) || strings.TrimSpace(cfg.ClientSecret) == "" {
 		return nil, fmt.Errorf("token exchange requires client credentials: %w", identity.ErrConfig)
 	}
 	if cfg.Timeout <= 0 || cfg.MaxBytes <= 0 {
@@ -182,7 +181,7 @@ func (e *Exchanger) Exchange(ctx context.Context, targetName string, scopes ...s
 		recordExchange(ctx, "missing_caller")
 		return Credentials{}, ErrMissingSubject
 	}
-	if !validName(subj.Access.SID) {
+	if !identity.ValidStrictName(subj.Access.SID) {
 		recordExchange(ctx, "invalid_subject")
 		return Credentials{}, identity.ErrInvalid
 	}
@@ -328,12 +327,6 @@ func normalizeScopes(in []string) ([]string, bool) {
 		}
 	}
 	return scopes, true
-}
-
-func validName(s string) bool {
-	return s != "" && !strings.ContainsFunc(s, func(r rune) bool {
-		return unicode.IsControl(r) || unicode.IsSpace(r)
-	})
 }
 
 func consistentDelegation(subject, delegated identity.Access, requiredScopes []string) bool {

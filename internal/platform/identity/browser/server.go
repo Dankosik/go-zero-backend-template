@@ -18,7 +18,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"uuid"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -98,7 +97,7 @@ func New(cfg Config, trust *identity.Trust, pool *pgxpool.Pool, accounts Account
 	if trust == nil || trust.Issuer() == "" || pool == nil || accounts == nil {
 		return nil, fmt.Errorf("browser auth requires trust, pool, and account resolver: %w", identity.ErrConfig)
 	}
-	if !validName(cfg.ClientID) || !validOrigin(cfg.Origin) || strings.TrimSpace(cfg.ClientSecret) == "" {
+	if !identity.ValidStrictName(cfg.ClientID) || !validOrigin(cfg.Origin) || strings.TrimSpace(cfg.ClientSecret) == "" {
 		return nil, fmt.Errorf("browser auth requires valid client ID, canonical HTTPS origin, and client secret: %w", identity.ErrConfig)
 	}
 	if cfg.Audience != "" || cfg.Scope != "" {
@@ -251,12 +250,6 @@ func validOrigin(raw string) bool {
 		return err == nil && n > 0 && strconv.FormatUint(n, 10) == port
 	}
 	return true
-}
-
-func validName(s string) bool {
-	return s != "" && !strings.ContainsFunc(s, func(r rune) bool {
-		return unicode.IsControl(r) || unicode.IsSpace(r)
-	})
 }
 
 func record(ctx context.Context, action, outcome string) {
