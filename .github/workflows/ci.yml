@@ -74,8 +74,6 @@ jobs:
 
   static:
     name: static
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -83,13 +81,36 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
+      - name: Classify changed paths
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |-
+          set -euo pipefail
+          docs_only=false
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE" ]]; then
+            mapfile -t changed < <(git diff --no-renames --name-only "${BASE}..HEAD")
+            if (( ${#changed[@]} > 0 )); then
+              docs_only=true
+              for path in "${changed[@]}"; do
+                if [[ "$path" != *.md ]]; then
+                  docs_only=false
+                  break
+                fi
+              done
+            fi
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+      - if: steps.scope.outputs.docs_only != 'true'
+        uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
         with:
           version: 2026.12.9
           sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
           cache: false
           install_args: --locked go just protoc buf actionlint shellcheck shfmt zizmor gitleaks lychee ruff hadolint rumdl typos taplo editorconfig-checker promtool github:quarylabs/sqruff github:sbdchd/squawk
       - name: Restore Go module cache
+        if: steps.scope.outputs.docs_only != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go/pkg/mod
@@ -97,6 +118,7 @@ jobs:
           restore-keys: |
             go-mod-v3-${{ runner.os }}-${{ runner.arch }}-
       - name: Restore static Go build cache
+        if: steps.scope.outputs.docs_only != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
@@ -106,11 +128,13 @@ jobs:
             go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-
       - name: Restore pinned project tool binaries
         id: tools-cache
+        if: steps.scope.outputs.docs_only != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .tools/bin
           key: tools-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'dev/tools/go.mod', 'dev/tools/go.sum') }}
       - name: Scan changes for secrets
+        if: steps.scope.outputs.docs_only != 'true'
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           GITLEAKS_CONFIG_TOML: extend.useDefault=true
@@ -118,72 +142,52 @@ jobs:
           gitleaks git --redact --ignore-gitleaks-allow --gitleaks-ignore-path /dev/null
           --log-opts="${BASE:?}..HEAD --full-history -m" .
       - name: Install check tools on cache miss
-        if: steps.tools-cache.outputs.cache-hit != 'true'
+        if: steps.scope.outputs.docs_only != 'true' && steps.tools-cache.outputs.cache-hit != 'true'
         run: just tools
-      - run: just lint-static
-      - run: just check-gen
-      - run: just build-linux
+      - if: steps.scope.outputs.docs_only != 'true'
+        run: just lint-static
+      - if: steps.scope.outputs.docs_only != 'true'
+        run: just check-gen
 
-  lint:
-    name: lint
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+  build-linux:
+    name: build-linux
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
+      - name: Classify changed paths
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |-
+          set -euo pipefail
+          docs_only=false
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE" ]]; then
+            mapfile -t changed < <(git diff --no-renames --name-only "${BASE}..HEAD")
+            if (( ${#changed[@]} > 0 )); then
+              docs_only=true
+              for path in "${changed[@]}"; do
+                if [[ "$path" != *.md ]]; then
+                  docs_only=false
+                  break
+                fi
+              done
+            fi
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+      - if: steps.scope.outputs.docs_only != 'true'
+        uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
         with:
           version: 2026.12.9
           sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
           cache: false
-          install_args: --locked go just golangci-lint
+          install_args: --locked go just
       - name: Restore Go module cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/pkg/mod
-          key: go-mod-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'dev/tools/go.sum') }}
-          restore-keys: |
-            go-mod-v3-${{ runner.os }}-${{ runner.arch }}-
-      - name: Restore Go build cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/go-build
-          key: go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-restore
-          restore-keys: |
-            go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
-            go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-
-      - name: Restore golangci-lint cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/golangci-lint-cache
-          key: golangci-lint-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', '.golangci.yml', 'go.sum') }}-restore
-          restore-keys: |
-            golangci-lint-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', '.golangci.yml', 'go.sum') }}-
-            golangci-lint-v3-${{ runner.os }}-${{ runner.arch }}-
-      - env:
-          GOLANGCI_LINT_CACHE: ${{ runner.temp }}/golangci-lint-cache
-        run: just lint-go
-
-  audit:
-    name: audit
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
-        with:
-          version: 2026.12.9
-          sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
-          cache: false
-          install_args: --locked go just osv-scanner
-      - name: Restore Go module cache
+        if: steps.scope.outputs.docs_only != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go/pkg/mod
@@ -191,6 +195,7 @@ jobs:
           restore-keys: |
             go-mod-v3-${{ runner.os }}-${{ runner.arch }}-
       - name: Restore static Go build cache
+        if: steps.scope.outputs.docs_only != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
@@ -198,25 +203,182 @@ jobs:
           restore-keys: |
             go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
             go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-
-      - run: just audit
+      - if: steps.scope.outputs.docs_only != 'true'
+        run: just build-linux
 
-  test:
-    name: test
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+  lint:
+    name: lint
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
+      - name: Classify changed paths
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |-
+          set -euo pipefail
+          docs_only=false
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE" ]]; then
+            mapfile -t changed < <(git diff --no-renames --name-only "${BASE}..HEAD")
+            if (( ${#changed[@]} > 0 )); then
+              docs_only=true
+              for path in "${changed[@]}"; do
+                if [[ "$path" != *.md ]]; then
+                  docs_only=false
+                  break
+                fi
+              done
+            fi
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+      - if: steps.scope.outputs.docs_only != 'true'
+        uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
+        with:
+          version: 2026.12.9
+          sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
+          cache: false
+          install_args: --locked go just golangci-lint
+      - name: Restore Go module cache
+        if: steps.scope.outputs.docs_only != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'dev/tools/go.sum') }}
+          restore-keys: |
+            go-mod-v3-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore lint Go build cache
+        if: steps.scope.outputs.docs_only != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-lint-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-restore
+          restore-keys: |
+            go-build-lint-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
+            go-build-lint-v1-${{ runner.os }}-${{ runner.arch }}-
+            go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
+            go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore golangci-lint cache
+        if: steps.scope.outputs.docs_only != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/golangci-lint-cache
+          key: golangci-lint-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', '.golangci.yml', 'go.sum') }}-restore
+          restore-keys: |
+            golangci-lint-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', '.golangci.yml', 'go.sum') }}-
+            golangci-lint-v3-${{ runner.os }}-${{ runner.arch }}-
+      - if: steps.scope.outputs.docs_only != 'true'
+        env:
+          GOLANGCI_LINT_CACHE: ${{ runner.temp }}/golangci-lint-cache
+        run: just lint-go
+
+  audit:
+    name: audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify changed paths
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |-
+          set -euo pipefail
+          docs_only=false
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE" ]]; then
+            mapfile -t changed < <(git diff --no-renames --name-only "${BASE}..HEAD")
+            if (( ${#changed[@]} > 0 )); then
+              docs_only=true
+              for path in "${changed[@]}"; do
+                if [[ "$path" != *.md ]]; then
+                  docs_only=false
+                  break
+                fi
+              done
+            fi
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+      - if: steps.scope.outputs.docs_only != 'true'
+        uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
+        with:
+          version: 2026.12.9
+          sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
+          cache: false
+          install_args: --locked go just osv-scanner
+      - name: Restore Go module cache
+        if: steps.scope.outputs.docs_only != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'dev/tools/go.sum') }}
+          restore-keys: |
+            go-mod-v3-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore static Go build cache
+        if: steps.scope.outputs.docs_only != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-restore
+          restore-keys: |
+            go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
+            go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-
+      - if: steps.scope.outputs.docs_only != 'true'
+        run: just audit
+
+  test:
+    name: test (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - platform
+          - examples
+          - tests-and-dev
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify changed paths
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |-
+          set -euo pipefail
+          docs_only=false
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE" ]]; then
+            mapfile -t changed < <(git diff --no-renames --name-only "${BASE}..HEAD")
+            if (( ${#changed[@]} > 0 )); then
+              docs_only=true
+              for path in "${changed[@]}"; do
+                if [[ "$path" != *.md ]]; then
+                  docs_only=false
+                  break
+                fi
+              done
+            fi
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+      - if: steps.scope.outputs.docs_only != 'true'
+        uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
         with:
           version: 2026.12.9
           sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
           cache: false
           install_args: --locked go just
       - name: Restore Go module cache
+        if: steps.scope.outputs.docs_only != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go/pkg/mod
@@ -224,6 +386,7 @@ jobs:
           restore-keys: |
             go-mod-v3-${{ runner.os }}-${{ runner.arch }}-
       - name: Restore race Go build cache
+        if: steps.scope.outputs.docs_only != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
@@ -231,11 +394,44 @@ jobs:
           restore-keys: |
             go-build-race-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
             go-build-race-v3-${{ runner.os }}-${{ runner.arch }}-
-      - run: just test
+      - name: Run unit test shard
+        if: steps.scope.outputs.docs_only != 'true'
+        env:
+          SHARD: ${{ matrix.shard }}
+          GOFLAGS: -race
+        run: |-
+          set -euo pipefail
+          case "$SHARD" in
+            platform)
+              untested=$(go list -f '{{if not (or .TestGoFiles .XTestGoFiles)}}{{.ImportPath}}{{end}}' ./internal/platform/... | grep -Ev '(^$|test$)' || true)
+              if [[ -n "$untested" ]]; then
+                printf 'Platform packages missing tests:\n%s\n' "$untested" >&2
+                exit 1
+              fi
+              python3 -IB dev/check_no_skip.py -- go test -race -count=1 ./internal/...
+              ;;
+            examples)
+              [[ "$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}ok{{end}}' ./examples/invitations/internal/svc)" == "ok" ]]
+              python3 -IB dev/check_no_skip.py -- go test -race -count=1 ./examples/...
+              ;;
+            tests-and-dev)
+              missing=$(comm -23 <(go list ./... | sort) <(go list ./internal/... ./examples/... ./tests/... ./dev/... | sort))
+              if [[ -n "$missing" ]]; then
+                printf 'Uncovered packages outside unit test shards:\n%s\n' "$missing" >&2
+                exit 1
+              fi
+              [[ "$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}ok{{end}}' ./tests/contract)" == "ok" ]]
+              python3 -IB dev/check_no_skip.py -- go test -race -count=1 ./tests/... ./dev/...
+              ;;
+            *)
+              echo "Unknown unit shard: $SHARD" >&2
+              exit 1
+              ;;
+          esac
 
   verify:
     name: repository-required
-    needs: [changes, docs, static, lint, audit, test]
+    needs: [changes, docs, static, build-linux, lint, audit, test]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -246,6 +442,7 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           DOCS: ${{ needs.docs.result }}
           STATIC: ${{ needs.static.result }}
+          BUILD_LINUX: ${{ needs.build-linux.result }}
           LINT: ${{ needs.lint.result }}
           AUDIT: ${{ needs.audit.result }}
           TEST: ${{ needs.test.result }}
@@ -255,5 +452,5 @@ jobs:
           if [[ "$DOCS_ONLY" == "true" ]]; then
             [[ "$DOCS" == "success" ]]
           else
-            [[ "$STATIC" == "success" && "$LINT" == "success" && "$AUDIT" == "success" && "$TEST" == "success" ]]
+            [[ "$STATIC" == "success" && "$BUILD_LINUX" == "success" && "$LINT" == "success" && "$AUDIT" == "success" && "$TEST" == "success" ]]
           fi
