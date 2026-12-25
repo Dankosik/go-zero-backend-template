@@ -47,7 +47,10 @@ func ApplyTx(ctx context.Context, tx pgx.Tx, d Delivery, id event.Identity, effe
 	if inserted {
 		return effect(ctx, tx)
 	}
-	slog.InfoContext(ctx, "inbox_duplicate")
+	slog.InfoContext(ctx, "inbox_duplicate",
+		slog.String("logical_consumer", d.LogicalConsumer),
+		slog.String("stream", d.Stream),
+		slog.Uint64("sequence", d.Sequence))
 	return nil
 }
 

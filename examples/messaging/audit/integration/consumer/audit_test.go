@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -88,6 +90,10 @@ func TestAuditInbox(t *testing.T) {
 	_, pool, admin := database(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
+	var logs bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
 	winner := delivery(t, 1)
 	tx, err := pool.Begin(ctx)
 	check(t, err)
@@ -111,6 +117,18 @@ func TestAuditInbox(t *testing.T) {
 	other := winner
 	other.LogicalConsumer = "second.order_drafted"
 	check(t, inbox.Process(ctx, pool, other, consumer.Apply))
+	var duplicates [][]string
+	for line := range strings.SplitSeq(logs.String(), "\n") {
+		fields := strings.Fields(line)
+		if slices.Contains(fields, "msg=inbox_duplicate") {
+			duplicates = append(duplicates, fields)
+		}
+	}
+	if len(duplicates) != 1 || !slices.Contains(duplicates[0], "level=INFO") ||
+		!slices.Contains(duplicates[0], "logical_consumer=audit.order_drafted") ||
+		!slices.Contains(duplicates[0], "stream=ORDERS") || !slices.Contains(duplicates[0], "sequence=2") {
+		t.Fatalf("expected one duplicate event at delivery sequence 2, got %q", duplicates)
+	}
 
 	id, payload, err := drafted.Decode(winner.Message)
 	check(t, err)

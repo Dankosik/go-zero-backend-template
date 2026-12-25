@@ -29,6 +29,42 @@ func RedriveTx(ctx context.Context, tx pgx.Tx, quarantineID uuid.UUID, apply App
 	if tx == nil {
 		return ErrAccess
 	}
+	target, err := loadOpenQuarantineForUpdate(ctx, tx, quarantineID)
+	if err != nil {
+		return err
+	}
+	d, id := target.delivery, target.identity
+	applied, err := Match(ctx, tx, d.LogicalConsumer, id)
+	if err != nil {
+		return err
+	}
+	if !applied {
+		if err := apply(ctx, tx, d); err != nil {
+			return err
+		}
+		if _, err := recordReceiptTx(ctx, tx, d, id); err != nil {
+			return err
+		}
+	}
+	tag, err := tx.Exec(ctx, `UPDATE app.inbox_quarantine
+		SET resolution_state = 'resolved_redriven', last_seen_at = clock_timestamp()
+		WHERE quarantine_id = $1 AND resolution_state = $2`, quarantineID.String(), target.state)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrQuarantineClosed
+	}
+	return nil
+}
+
+type redriveTarget struct {
+	delivery Delivery
+	identity event.Identity
+	state    string
+}
+
+func loadOpenQuarantineForUpdate(ctx context.Context, tx pgx.Tx, quarantineID uuid.UUID) (redriveTarget, error) {
 	var (
 		d        Delivery
 		rawHdrs  []byte
@@ -45,43 +81,22 @@ func RedriveTx(ctx context.Context, tx pgx.Tx, quarantineID uuid.UUID, apply App
 		&storedID, &state,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrQuarantineNotFound
+		return redriveTarget{}, ErrQuarantineNotFound
 	}
 	if err != nil {
-		return err
+		return redriveTarget{}, err
 	}
 	if state == "resolved_redriven" || state == "resolved_discarded" {
-		return ErrQuarantineClosed
+		return redriveTarget{}, ErrQuarantineClosed
 	}
 	hdrs, err := event.UnmarshalHeader(rawHdrs)
 	if err != nil {
-		return ErrInvalid
+		return redriveTarget{}, ErrInvalid
 	}
 	d.Message.Header = hdrs
 	id, err := event.Parse(d.Message)
 	if err != nil || id.SHA256 != digest || (storedID != "" && id.ID != storedID) {
-		return ErrInvalid
+		return redriveTarget{}, ErrInvalid
 	}
-	applied, err := Match(ctx, tx, d.LogicalConsumer, id)
-	if err != nil {
-		return err
-	}
-	if !applied {
-		if err := apply(ctx, tx, d); err != nil {
-			return err
-		}
-		if _, err := recordReceiptTx(ctx, tx, d, id); err != nil {
-			return err
-		}
-	}
-	tag, err := tx.Exec(ctx, `UPDATE app.inbox_quarantine
-		SET resolution_state = 'resolved_redriven', last_seen_at = clock_timestamp()
-		WHERE quarantine_id = $1 AND resolution_state = $2`, quarantineID.String(), state)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() != 1 {
-		return ErrQuarantineClosed
-	}
-	return nil
+	return redriveTarget{delivery: d, identity: id, state: state}, nil
 }

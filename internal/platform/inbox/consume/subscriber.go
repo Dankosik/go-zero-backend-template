@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"example.com/backend/internal/platform/event"
+	"example.com/backend/internal/platform/jetstream"
 )
 
 const (
@@ -29,14 +30,14 @@ func ValidSubscriptionName(name string) bool {
 
 // ValidConsumer reports whether consumer carries cached JetStream configuration
 // meeting the inbox pull-loop bounds (MaxDeliver >= 1, positive MaxRequestMaxBytes,
-// and MaxRequestExpires >= 1s).
+// and MaxRequestExpires >= jetstream.PullExpiry).
 func ValidConsumer(consumer js.Consumer) bool {
 	if consumer == nil {
 		return false
 	}
 	info := consumer.CachedInfo()
 	return info != nil && info.Config.MaxDeliver >= 1 &&
-		info.Config.MaxRequestMaxBytes > 0 && info.Config.MaxRequestExpires >= time.Second
+		info.Config.MaxRequestMaxBytes > 0 && info.Config.MaxRequestExpires >= jetstream.PullExpiry
 }
 
 // Run consumes deliveries sequentially from consumer using native Consumer.Messages
@@ -55,7 +56,8 @@ func (s *Subscriber) Run(ctx context.Context, consumer js.Consumer, logicalConsu
 	}
 	iter, err := consumer.Messages(
 		js.PullMaxMessagesWithBytesLimit(1, info.Config.MaxRequestMaxBytes),
-		js.PullExpiry(time.Second),
+		js.PullExpiry(jetstream.PullExpiry),
+		// Let the iterator issue another pull after a missing heartbeat.
 		js.WithMessagesErrOnMissingHeartbeat(false),
 	)
 	if err != nil {

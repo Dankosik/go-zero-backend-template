@@ -45,14 +45,15 @@ func repairLoopWith(ctx context.Context, repair func(context.Context) (bool, err
 		progress, err := repair(work)
 		cancel()
 		if err != nil {
-			if shutdownRepairError(ctx, err) {
+			action, reason := decideRepairError(ctx, err)
+			switch action {
+			case stopRepair:
 				return nil
-			}
-			reason, ok := retryableRepairError(ctx, err)
-			if !ok {
+			case retryRepair:
+				slog.ErrorContext(ctx, "projection_repair_retry", slog.String("reason", reason))
+			case failRepair:
 				return err
 			}
-			slog.ErrorContext(ctx, "projection_repair_retry", slog.String("reason", reason))
 		}
 		if !progress {
 			select {
@@ -65,34 +66,41 @@ func repairLoopWith(ctx context.Context, repair func(context.Context) (bool, err
 	return nil
 }
 
-func shutdownRepairError(ctx context.Context, err error) bool {
-	if ctx.Err() == nil {
-		return false
-	}
-	if errors.Is(err, ctx.Err()) || errors.Is(err, inbox.ErrUncertain) {
-		return true
-	}
-	kind, cause := postgres.Classify(context.WithoutCancel(ctx), err)
-	return kind == postgres.Timeout || (kind == postgres.Unavailable && cause == "connection")
-}
+type repairAction uint8
 
-func retryableRepairError(ctx context.Context, err error) (string, bool) {
+const (
+	failRepair repairAction = iota
+	stopRepair
+	retryRepair
+)
+
+func decideRepairError(ctx context.Context, err error) (repairAction, string) {
+	interrupted := ctx.Err()
+	if interrupted != nil && errors.Is(err, interrupted) {
+		return stopRepair, ""
+	}
 	if errors.Is(err, inbox.ErrUncertain) {
-		return "uncertain", true
+		if interrupted != nil {
+			return stopRepair, ""
+		}
+		return retryRepair, "uncertain"
 	}
 	kind, cause := postgres.Classify(context.WithoutCancel(ctx), err)
+	if interrupted != nil && (kind == postgres.Timeout || kind == postgres.Unavailable && cause == "connection") {
+		return stopRepair, ""
+	}
 	switch kind {
 	case postgres.Timeout:
-		return cause, true
+		return retryRepair, cause
 	case postgres.Unavailable:
 		switch cause {
 		case pgerrcode.InsufficientPrivilege, pgerrcode.UndefinedTable, pgerrcode.UndefinedColumn,
 			pgerrcode.InvalidPassword, pgerrcode.InvalidAuthorizationSpecification, pgerrcode.InvalidCatalogName, "trust":
-			return "", false
+			return failRepair, ""
 		default:
-			return cause, true
+			return retryRepair, cause
 		}
 	default:
-		return "", false
+		return failRepair, ""
 	}
 }

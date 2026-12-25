@@ -14,6 +14,8 @@ const (
 	DefaultMaxRequestBytes = 128 << 10
 	// DefaultMaxAckPending is the default upper bound on MaxAckPending validated by Bind.
 	DefaultMaxAckPending = 2
+	// PullExpiry is the inbox pull request lifetime and minimum consumer limit.
+	PullExpiry = time.Second
 )
 
 var (
@@ -106,7 +108,7 @@ func validLimits(cfg js.ConsumerConfig, spec ConsumerSpec) bool {
 	}
 	if cfg.MaxDeliver < 1 || len(cfg.BackOff) > cfg.MaxDeliver ||
 		cfg.MaxRequestBatch < 1 || cfg.MaxRequestMaxBytes < 1 || cfg.MaxRequestMaxBytes > maxRequestBytes ||
-		cfg.MaxRequestExpires < time.Second || cfg.MaxAckPending < 1 || cfg.MaxAckPending > maxAckPending {
+		cfg.MaxRequestExpires < PullExpiry || cfg.MaxAckPending < 1 || cfg.MaxAckPending > maxAckPending {
 		return false
 	}
 	if len(cfg.BackOff) != 0 && cfg.AckWait != cfg.BackOff[0] {

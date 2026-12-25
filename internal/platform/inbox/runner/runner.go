@@ -105,6 +105,7 @@ func (s Subscriber) run(ctx context.Context, cfg Config, startupTimeout time.Dur
 	if apply == nil {
 		return ErrConfig
 	}
+	var subscriber *inbox.Subscriber
 	err = worker.Run(ctx, worker.Options{
 		Owner:          s.Owner,
 		ServiceName:    s.ServiceName,
@@ -112,12 +113,17 @@ func (s Subscriber) run(ctx context.Context, cfg Config, startupTimeout time.Dur
 		Telemetry:      cfg.Telemetry,
 		StartupTimeout: startupTimeout,
 		CheckAccess: func(startup context.Context, pool *pgxpool.Pool) error {
-			if err := inbox.CheckInboxAccess(startup, pool); err != nil {
+			ready, err := inbox.NewSubscriber(startup, pool)
+			if err != nil {
 				return err
 			}
-			return s.CheckAccess(startup, pool)
+			if err := s.CheckAccess(startup, pool); err != nil {
+				return err
+			}
+			subscriber = ready
+			return nil
 		},
-	}, func(runCtx context.Context, pool *pgxpool.Pool) (runErr error) {
+	}, func(runCtx context.Context, _ *pgxpool.Pool) (runErr error) {
 		startup, cancel := context.WithTimeout(runCtx, startupTimeout)
 		defer cancel()
 		client, err := jetstream.Open(startup, cfg.JetStream)
@@ -145,7 +151,7 @@ func (s Subscriber) run(ctx context.Context, cfg Config, startupTimeout time.Dur
 			return err
 		}
 		slog.InfoContext(runCtx, s.readyEvent())
-		return inbox.NewSubscriberFromPool(pool).Run(runCtx, consumer, cfg.LogicalConsumer, cfg.Generation, apply)
+		return subscriber.Run(runCtx, consumer, cfg.LogicalConsumer, cfg.Generation, apply)
 	})
 	if errors.Is(err, worker.ErrStartup) {
 		return errStartup

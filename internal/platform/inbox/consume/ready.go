@@ -67,9 +67,3 @@ func NewSubscriber(ctx context.Context, pool *pgxpool.Pool) (*Subscriber, error)
 	}
 	return &Subscriber{pool: pool}, nil
 }
-
-// NewSubscriberFromPool returns a Subscriber backed by pool without re-running
-// CheckInboxAccess. Callers must verify privileges with CheckInboxAccess during startup.
-func NewSubscriberFromPool(pool *pgxpool.Pool) *Subscriber {
-	return &Subscriber{pool: pool}
-}
