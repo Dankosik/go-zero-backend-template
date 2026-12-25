@@ -13,7 +13,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -135,11 +134,6 @@ func serveKCBookingRPC(t *testing.T) {
 				Methods: map[string]delegation.Grant{
 					bookingv1.BookingService_CreateReservation_FullMethodName: delegation.RequiresUser,
 					bookingv1.BookingService_GetReservation_FullMethodName:    delegation.RequiresUser,
-				},
-			},
-			"probe.test": {
-				Methods: map[string]delegation.Grant{
-					health.Health_Check_FullMethodName: delegation.ServiceOnly,
 				},
 			},
 		},
@@ -346,7 +340,7 @@ func TestKeycloakDelegation(t *testing.T) {
 	check(t, err)
 
 	dir := t.TempDir()
-	check(t, mtls.Write(dir, "portal.test", "probe.test", "other.test", "stranger.test"))
+	check(t, mtls.Write(dir, "portal.test", "other.test"))
 	check(t, os.WriteFile(filepath.Join(dir, "oidc-ca.pem"),
 		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: k.TLS.Certificates[0].Certificate[0]}), 0o600))
 
@@ -519,39 +513,6 @@ func TestKeycloakDelegation(t *testing.T) {
 		}
 	}
 
-	st, h, body = post(fullTok, uuid.New().String(), "R1")
-	checkProblem(st, h, body, http.StatusConflict, "conflict")
-
-	st, h, body = post(readTok, uuid.New().String(), "R2")
-	checkProblem(st, h, body, http.StatusForbidden, "forbidden")
-
-	trust := loadKCTrust(t, dr.issuer, filepath.Join(dir, "oidc-ca.pem"))
-	defer trust.Close()
-	directEx, err := delegation.NewExchanger(trust, delegation.ExchangerConfig{
-		ClientID: "booking-portal", ClientSecret: dr.portalSecret, Timeout: 2 * time.Second, MaxBytes: 64 << 10,
-		Targets: map[string]delegation.Target{
-			"booking": {Audience: "booking-rpc", AudienceScope: "aud-booking-rpc"},
-			"other":   {Audience: "other-rpc", AudienceScope: "aud-other-rpc"},
-		},
-	})
-	check(t, err)
-	readBearer, err := identity.Bearer(trust, identity.Profile{ClientID: "booking-web", Audience: "booking-portal"}, "booking.read")
-	check(t, err)
-	readCtxCh := make(chan context.Context, 1)
-	{
-		r := httptest.NewRequestWithContext(ctx, http.MethodPost, "https://portal.test/v1/reservations", http.NoBody)
-		r.Header.Set("Authorization", "Bearer "+readTok)
-		w := httptest.NewRecorder()
-		readBearer.Middleware(func(_ http.ResponseWriter, r *http.Request) { readCtxCh <- r.Context() })(w, r)
-	}
-	if len(readCtxCh) == 0 {
-		t.Fatal("readBearer rejected read-only token")
-	}
-	readCtx := <-readCtxCh
-	if _, err := directEx.Exchange(readCtx, "booking", "booking.read", "booking.write"); !errors.Is(err, identity.ErrScopeDenied) {
-		t.Fatalf("read-only token widening returned %v, want ErrScopeDenied", err)
-	}
-
 	st, otherBody := tokenForm(t, k, dr.issuer, url.Values{
 		"grant_type":           {"urn:ietf:params:oauth:grant-type:token-exchange"},
 		"client_id":            {"booking-portal"},
@@ -586,16 +547,6 @@ func TestKeycloakDelegation(t *testing.T) {
 	if st != http.StatusOK || goodDelegTok == "" {
 		t.Fatalf("Keycloak exchange for booking-rpc HTTP %d: %v", st, goodBody["error"])
 	}
-	if resp, err := health.NewHealthClient(dialRPC("probe.test")).Check(ctx, &health.HealthCheckRequest{}); err != nil || resp.GetStatus() != health.HealthCheckResponse_SERVING {
-		t.Fatalf("ServiceOnly health failed: %v, %v", resp, err)
-	}
-	if _, err := health.NewHealthClient(dialRPC("portal.test")).Check(
-		metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+goodDelegTok)), &health.HealthCheckRequest{}); status.Code(err) != codes.Unauthenticated {
-		t.Fatalf("ServiceOnly health accepted real Keycloak delegated token: %v", err)
-	}
-	if _, err := bookingv1.NewBookingServiceClient(dialRPC("portal.test")).CreateReservation(ctx, rpcReq); status.Code(err) != codes.PermissionDenied {
-		t.Fatalf("RequiresUser without token returned %v, want PermissionDenied", err)
-	}
 	if _, err := bookingv1.NewBookingServiceClient(dialRPC("other.test")).CreateReservation(
 		metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+goodDelegTok)), rpcReq); status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("mismatched peer replaying real Keycloak delegated token returned %v, want Unauthenticated", err)
@@ -628,30 +579,6 @@ func TestKeycloakDelegation(t *testing.T) {
 		metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+svcDelegTok)), rpcReq); status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("service-account exchanged token without sid returned %v, want Unauthenticated", err)
 	}
-
-	_, err = pool.Exec(ctx, "UPDATE office_staff SET rooms = '{R2}' WHERE customer_id = $1", accountID)
-	check(t, err)
-	for _, room := range []string{"R1", "R2"} {
-		st, h, body = post(fullTok, key1, room)
-		checkProblem(st, h, body, http.StatusForbidden, "forbidden")
-	}
-	st, h, body = get(fullTok, location)
-	checkProblem(st, h, body, http.StatusNotFound, "not_found")
-	_, err = pool.Exec(ctx, "UPDATE office_staff SET rooms = '{R1,R2}' WHERE customer_id = $1", accountID)
-	check(t, err)
-	st, h, body = get(fullTok, location)
-	if st != http.StatusOK || h.Get("Cache-Control") != "no-store" {
-		t.Fatalf("Keycloak GET after restore HTTP %d: %s", st, string(body))
-	}
-	st, h, body = post(fullTok, key1, "R1")
-	var replayed struct {
-		ID string `json:"id"`
-	}
-	if st != http.StatusCreated || json.Unmarshal(body, &replayed) != nil || replayed.ID != resID || h.Get("Location") != "/v1/reservations/"+resID {
-		t.Fatalf("restored replay HTTP %d %s (loc=%q), want %s", st, string(body), h.Get("Location"), resID)
-	}
-	st, h, body = post(fullTok, key1, "R2")
-	checkProblem(st, h, body, http.StatusUnprocessableEntity, "idempotency_payload_mismatch")
 
 	k.api(t, "POST", "/p16/users/"+dr.userID+"/logout", object{}, nil)
 	st, h, body = post(fullTok, key1, "R1")

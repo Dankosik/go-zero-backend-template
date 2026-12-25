@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/pgtest"
@@ -201,4 +202,55 @@ func TestSessions(t *testing.T) {
 		t.Fatal("repaired migration login failed")
 	}
 	assertSQL(t, admin, "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE usename='notes_migrator' AND pid=$1)", pid)
+	checkDNSLogin(t, ctx)
+}
+
+func checkDNSLogin(t *testing.T, ctx context.Context) {
+	t.Helper()
+	for _, tc := range []struct {
+		role, other string
+		open        func(context.Context, string, postgres.Config) (*pgxpool.Pool, error)
+	}{
+		{"notes_app", "notes_migrator", postgres.NewPool},
+		{"notes_migrator", "notes_app", postgres.NewMigrationPool},
+	} {
+		dial := func(cfg postgres.Config) error {
+			pool, err := tc.open(ctx, "notes", cfg)
+			if err != nil {
+				return err
+			}
+			defer pool.Close()
+			var ok bool
+			err = pool.QueryRow(ctx, `SELECT ssl AND current_database()='notes' AND session_user::text=$1 AND current_user::text=$1
+				FROM pg_stat_ssl WHERE pid=pg_backend_pid()`, tc.role).Scan(&ok)
+			if err == nil && !ok {
+				t.Fatalf("unexpected TLS session or database identity for %s", tc.role)
+			}
+			return err
+		}
+		cfg := database(tc.role)
+		cfg.Address = "postgres.test:5432"
+		if err := dial(cfg); err != nil {
+			t.Fatalf("%s DNS login failed: %T (%s)", tc.role, err, sqlState(err))
+		}
+		wrong := cfg
+		wrong.Address = "other.test:5432"
+		if err, ok := errors.AsType[x509.HostnameError](dial(wrong)); !ok || err.Host != "other.test" {
+			t.Fatal("expected a DNS SAN mismatch at the same IP")
+		}
+		wrong = cfg
+		wrong.PasswordFile = "/run/probe/" + tc.other
+		if code := sqlState(dial(wrong)); code != pgerrcode.InvalidPassword {
+			t.Fatalf("expected rejected credentials, got %s", code)
+		}
+		wrong = cfg
+		wrong.User = tc.other
+		if !errors.Is(dial(wrong), postgres.ErrConfig) {
+			t.Fatal("expected wrong role to fail before dialing")
+		}
+	}
+	t.Setenv("PGSSLMODE", "disable")
+	if !errors.Is(connect(ctx, database("notes_app")), postgres.ErrConfig) {
+		t.Fatal("expected ambient PG settings to fail before dialing")
+	}
 }

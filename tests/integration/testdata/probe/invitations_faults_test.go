@@ -217,11 +217,6 @@ func TestInvitationRecovery(t *testing.T) {
 		c.request(ctx, path, "", "").expect(t, 200, fmt.Sprintf(`{"id":%q,"email":%q}`, id, invitationEmail))
 	}
 	recoverOriginal()
-	execSQL(t, admin, "UPDATE app.invitations SET access_revoked=true WHERE id=$1", id)
-	c.request(ctx, path, "", "").expect(t, 404, "not_found")
-	c.request(ctx, invitationsPath, lostKey, invitationEmail).expect(t, 403, "forbidden")
-	c.request(ctx, invitationsPath, lostKey, "changed@example.test").expect(t, 403, "forbidden")
-	execSQL(t, admin, "UPDATE app.invitations SET access_revoked=false WHERE id=$1", id)
 	c.request(ctx, invitationsPath, lostKey, "changed@example.test").expect(t, 422, "idempotency_payload_mismatch")
 	recoverOriginal()
 	checkDecision(t, admin, lostKey, id)

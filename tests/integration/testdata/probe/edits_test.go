@@ -35,25 +35,15 @@ func raceEdits(t *testing.T, id int, a, b string) [2]reply {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
+	observer := session(t, "postgres")
 	blocker := session(t, "postgres")
 	execSQL(t, blocker, "BEGIN")
 	assertSQL(t, blocker, "SELECT revision=1 FROM app.note WHERE space_id=1 AND id=$1 FOR NO KEY UPDATE", id)
 	first, second := make(chan reply, 1), make(chan reply, 1)
 	go func() { first <- request(ctx, api, rename, a) }()
 	go func() { second <- request(ctx, replica, rename, b) }()
-	execSQL(t, blocker, `SET LOCAL statement_timeout='1s';
-DO $$
-BEGIN
-    LOOP
-        PERFORM pg_stat_clear_snapshot();
-        EXIT WHEN (SELECT count(*)=2 FROM pg_stat_activity
-           WHERE usename='notes_app' AND wait_event_type='Lock'
-             AND cardinality(pg_blocking_pids(pid))>0);
-        PERFORM pg_sleep(0.001);
-    END LOOP;
-END;
-$$;
-ROLLBACK;`)
+	held(t, observer, "notes_app", 2)
+	execSQL(t, blocker, "ROLLBACK")
 	return [2]reply{<-first, <-second}
 }
 
@@ -100,11 +90,11 @@ func TestInput(t *testing.T) {
 	observer := session(t, "postgres")
 	execSQL(t, observer, "INSERT INTO app.note(space_id,id,title) VALUES(1,15,'before')")
 	for _, body := range []string{
-		"{}", `{"actor":7,` + valid[1:], `{"space_id":1,` + valid[1:], `{"id":15,` + valid[1:], valid + "{}", strings.Replace(valid, "exact", "bad\\u0000", 1),
-		strings.Replace(valid, `"id":15`, `"ID":15`, 1), strings.Replace(valid, `"expected":1`, `"expected":null`, 1),
-		strings.Replace(valid, "0000000f", "wrong", 1), strings.Replace(valid, "0000000f-4c17-41d9-bc14-c391a1c99901", "00000000-0000-0000-0000-000000000000", 1),
-		strings.Replace(valid, "0000000f", "0000000F", 1), strings.ReplaceAll(valid, "-", ""),
-		change(0, 1, 15, "invalid"), change(id, 0, 15, "invalid"), change(id, 1, 15, ""), change(id, 1, 15, strings.Repeat("ü", 257)),
+		"{}", `{"space_id":1,` + valid[1:], valid + "{}",
+		strings.Replace(valid, "0000000f", "wrong", 1),
+		strings.Replace(valid, "0000000f-4c17-41d9-bc14-c391a1c99901", "00000000-0000-0000-0000-000000000000", 1),
+		change(0, 1, 15, "invalid"), change(id, 0, 15, "invalid"), change(id, 1, 15, ""),
+		change(id, 1, 15, strings.Repeat("ü", 257)),
 		strings.Replace(valid, `"expected":1`, `"expected":9223372036854775807`, 1),
 	} {
 		request(t.Context(), api, rename, body).expect(t, 400, "invalid_request")

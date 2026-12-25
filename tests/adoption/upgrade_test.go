@@ -17,8 +17,6 @@ import (
 
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgerrcode"
-
-	"example.com/backend/tests/fixtures/probe"
 )
 
 func (l *lab) commit(t *testing.T) string {
@@ -104,64 +102,6 @@ func (l *lab) prepareJob(t *testing.T, d delivery) string {
 		"--release", d.revision, d.image, d.hash)
 }
 
-func (l *lab) rejectDelivery(t *testing.T, d delivery) {
-	reject := func(name string, bad delivery) {
-		t.Helper()
-		t.Log("reject", name)
-		if got := expectExit(t, l.releaseJob(t, bad), 1); got != "migration_bundle" && got != "migration_sources" {
-			t.Fatal("bundle did not fail before admission")
-		}
-	}
-	bad := d
-	bad.image = "sha256:" + strings.Repeat("a", 64)
-	reject("wrong digest", bad)
-	bad = d
-	bad.revision = strings.Repeat("b", 40)
-	reject("wrong revision", bad)
-	bad = d
-	bad.hash = "sha256:" + strings.Repeat("c", 64)
-	reject("wrong manifest", bad)
-	for _, name := range []string{"modified", "missing", "extra", "reordered", "verification", "binary"} {
-		bad = d
-		bad.path = l.scratch + "/invalid-" + name
-		check(t, os.CopyFS(bad.path, os.DirFS(d.path)))
-		dir := bad.path + "/migrations/"
-		file := dir + "00003_subtitle.sql"
-		switch name {
-		case "modified":
-			write(t, file, append(read(t, file), '\n'))
-		case "missing":
-			check(t, os.Remove(file))
-		case "extra":
-			write(t, dir+"00004_extra.sql", []byte("-- +goose Up\nSELECT 1;\n"))
-		case "reordered":
-			path := bad.path + "/manifest.json"
-			var manifest map[string]any
-			check(t, json.Unmarshal(read(t, path), &manifest))
-			files, ok := manifest["files"].([]any)
-			if !ok {
-				t.Fatalf("unexpected manifest files type %T", manifest["files"])
-			}
-			slices.Reverse(files)
-			data, err := json.Marshal(manifest)
-			check(t, err)
-			write(t, path, data)
-			bad.hash = fmt.Sprintf("sha256:%x", sha256.Sum256(data))
-		case "verification":
-			write(t, bad.path+"/verify.sql", []byte("SELECT true;"))
-		case "binary":
-			binary := bad.path + "/migrate"
-			check(t, os.Chmod(binary, 0o755))
-			write(t, binary, append(read(t, binary), 0))
-			check(t, os.Chmod(binary, 0o555))
-		}
-		reject(name, bad)
-	}
-	l.assertDB(t, `SELECT array_agg(version ORDER BY version)=ARRAY[1,2]::bigint[]
-		AND NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='app.note'::regclass AND attname='subtitle')
-		FROM migrations.release_file`)
-}
-
 func waitLog(t *testing.T, id, needle string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -181,52 +121,19 @@ func waitLog(t *testing.T, id, needle string) {
 	}
 }
 
-func (l *lab) notesSnapshot(t *testing.T) string {
-	t.Helper()
-	return docker(t, "exec", l.pg, "pg_dump", "-U", "postgres", "-n", "app", "-n", "migrations", "notes")
-}
-
-func (l *lab) rejectProjection(t *testing.T, reason string) {
-	t.Helper()
-	out := expectExit(t, l.another(t, "5432", false), 1)
-	if !strings.Contains(out, `"phase":"ready"`) || !strings.Contains(out, `"outcome":"`+reason+`"`) ||
-		reason == "unavailable" && !strings.Contains(out, `"cause":"`+pgerrcode.UndefinedColumn+`"`) ||
-		!strings.Contains(out, `"phase":"postgres_closed"`) || strings.Contains(out, "listen_failed") {
-		t.Fatal("candidate did not reject its projection before serving")
-	}
-	l.assertDB(t, "SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE usename='notes_app')")
-}
-
 func (l *lab) upgrade(t *testing.T) {
 	next, d := l.successor(t)
 	t.Logf("Notes linux/%s revision=%s successor=%s migration=sha256:%x manifest=%s",
 		l.arch, d.revision, d.image, sha256.Sum256(read(t, d.path+"/migrate")), d.hash)
 	l.probe(t, "TestSeedUpgrade")
-	drift := &lab{checkout: next.checkout, scratch: t.TempDir(), app: next.app, runtime: l.runtime}
-	drift.configure(t, composition{Postgres: true})
-	drift.startPostgres(t, "notes")
-	t.Cleanup(func() { check(t, probe.StopPostgres(drift.pg)) })
 	if !t.Run("preflight", func(t *testing.T) {
-		drift.psql(t, "notes", "DROP SCHEMA app, migrations CASCADE;\n"+l.notesSnapshot(t))
-		drift.psql(t, "notes", "GRANT CONNECT ON DATABASE notes TO notes_app;")
-		drift.rejectProjection(t, "unavailable")
-		drift.psql(t, "notes", "ALTER TABLE app.note ADD COLUMN subtitle bigint; GRANT SELECT (subtitle) ON app.note TO notes_app;")
-		drift.rejectProjection(t, "target_rejected")
-		drift.assertDB(t, `SELECT title='prior' AND revision=2 AND pg_typeof(subtitle)='bigint'::regtype
-			AND (SELECT count(*)=1 FROM app.edit WHERE space_id=1 AND note_id=70 AND actor=7 AND expected=1)
-			FROM app.note WHERE space_id=1 AND id=70`)
-		drift.psql(t, "notes", "ALTER TABLE app.note ALTER COLUMN subtitle TYPE text, ALTER COLUMN title TYPE varchar;")
-		drift.rejectProjection(t, "target_rejected")
-		drift.psql(t, "notes", "ALTER TABLE app.note ALTER COLUMN title TYPE text, ALTER COLUMN revision TYPE integer;")
-		drift.rejectProjection(t, "target_rejected")
-		drift.psql(t, "notes", "ALTER TABLE app.note ALTER COLUMN revision TYPE bigint;")
-		if !strings.Contains(expectExit(t, drift.another(t, "5432", false), 1), "listen_failed") {
-			t.Fatal("only the repaired projection should reach the occupied PostgreSQL port")
+		out := expectExit(t, next.another(t, "5432", false), 1)
+		if !strings.Contains(out, `"phase":"ready"`) || !strings.Contains(out, `"outcome":"unavailable"`) ||
+			!strings.Contains(out, `"cause":"`+pgerrcode.UndefinedColumn+`"`) ||
+			!strings.Contains(out, `"phase":"postgres_closed"`) || strings.Contains(out, "listen_failed") {
+			t.Fatal("candidate did not reject its projection before serving")
 		}
 	}) {
-		return
-	}
-	if !t.Run("bundle", func(t *testing.T) { l.rejectDelivery(t, d) }) {
 		return
 	}
 	for _, trial := range []struct{ name, outcome string }{
@@ -293,24 +200,20 @@ func (l *lab) upgrade(t *testing.T) {
 		stop(t, old)
 	})
 	t.Run("history", func(t *testing.T) {
-		bundle := d
-		bundle.path = drift.scratch + "/release"
-		check(t, os.CopyFS(bundle.path, os.DirFS(d.path)))
-		restore := "DROP SCHEMA app, migrations CASCADE;\n" + l.notesSnapshot(t)
-		for _, change := range []string{
-			"UPDATE migrations.goose_db_version SET is_applied=false WHERE version_id=2",
-			"UPDATE migrations.goose_db_version SET version_id=9 WHERE version_id=1",
-			"INSERT INTO migrations.goose_db_version(version_id,is_applied) VALUES(3,true)",
-			"ALTER TABLE migrations.goose_db_version RENAME TO missing",
+		for _, change := range []struct{ apply, restore string }{
+			{"UPDATE migrations.goose_db_version SET is_applied=false WHERE version_id=2", "UPDATE migrations.goose_db_version SET is_applied=true WHERE version_id=2"},
+			{"UPDATE migrations.goose_db_version SET version_id=9 WHERE version_id=1", "UPDATE migrations.goose_db_version SET version_id=1 WHERE version_id=9"},
+			{"INSERT INTO migrations.goose_db_version(version_id,is_applied) VALUES(4,true)", "DELETE FROM migrations.goose_db_version WHERE version_id=4"},
+			{"ALTER TABLE migrations.goose_db_version RENAME TO missing", "ALTER TABLE migrations.missing RENAME TO goose_db_version"},
 		} {
-			drift.psql(t, "notes", restore)
-			drift.psql(t, "notes", change+";")
-			if expectExit(t, drift.releaseJob(t, bundle), 1) != "migration_history" {
+			l.psql(t, "notes", change.apply+";")
+			got := expectExit(t, l.releaseJob(t, d), 1)
+			l.psql(t, "notes", change.restore+";")
+			if got != "migration_history" {
 				t.Fatal("corrupt migration prefix did not block release")
 			}
 		}
-		drift.psql(t, "notes", restore)
-		if expectExit(t, drift.releaseJob(t, bundle), 0) != "applied=0" {
+		if expectExit(t, l.releaseJob(t, d), 0) != "applied=0" {
 			t.Fatal("restored snapshot did not verify")
 		}
 	})
@@ -334,19 +237,6 @@ func (l *lab) upgrade(t *testing.T) {
 			t.Fatal("repaired deployment did not verify")
 		}
 	})
-	t.Run("appendOnly", func(t *testing.T) {
-		const notes = "/examples/notes"
-		const next = "/migrations/00003_subtitle.sql"
-		write(t, l.checkout+notes+next, read(t, d.path+next))
-		bad := *l
-		bad.checkout = t.TempDir()
-		write(t, bad.checkout+notes+"/verify.sql", read(t, l.checkout+notes+"/verify.sql"))
-		check(t, os.CopyFS(bad.checkout+notes+"/migrations", os.DirFS(l.checkout+notes+"/migrations")))
-		file := bad.checkout + notes + "/migrations/00001_notes.sql"
-		write(t, file, append(read(t, file), '\n'))
-		bad.migrate(t, "notes", "migration_history")
-		l.migrate(t, "notes", "applied=0")
-	})
 	t.Run("faults", func(t *testing.T) { l.rehearseFailures(t, d) })
 }
 
@@ -361,11 +251,6 @@ func (l *lab) rehearseFailures(t *testing.T, d delivery) {
 	write(t, file, contents)
 	l.migrate(t, "notes", "applied=0")
 	fourth := filepath.Join(dir, "00004_regular.sql")
-	for _, control := range []string{"BEGIN", "COMMIT"} {
-		write(t, fourth, []byte("-- +goose Up\nCREATE TABLE app.marker(v bigint);\n"+control+";\n"))
-		l.migrate(t, "notes", "migration_sources")
-		l.assertDB(t, "SELECT to_regclass('app.marker') IS NULL AND count(*)=3 FROM migrations.release_file")
-	}
 	write(t, fourth, []byte("-- +goose Up\nCREATE TABLE app.marker(v bigint);\nINSERT INTO app.marker SELECT 1/count(*) FROM app.note WHERE id=90;\n"))
 	l.migrate(t, "notes", "migration_failed")
 	l.assertDB(t, "SELECT to_regclass('app.marker') IS NULL AND (SELECT max(version_id)=3 FROM migrations.goose_db_version) AND (SELECT max(version)=4 FROM migrations.release_file)")

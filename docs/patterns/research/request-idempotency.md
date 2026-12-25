@@ -6,7 +6,7 @@ Architectural study · 2026-12-16
 
 **Assign one idempotency key (`K`) per logical operation and reuse it on every attempt.** The effect owner binds `K` to authorized caller, terms, and outcome in a decision every replica can recover. On a lost draft-order reply, the request may be unreceived, rolled back, running, or committed: abandoning risks loss, a new key risks duplicates, and content matching merges independent day-pass purchases.
 
-Sequences below are hypothetical; stateless [quote/rate APIs](../../contracts/foundation.md) need no keys, while durable receipts live in [`internal/platform/idempotency`](../../../internal/platform/idempotency/README.md), [Invitations](../../../examples/invitations/README.md), [Orders](../../../examples/messaging/orders/README.md), [Payments](../../../examples/payments/README.md), and [`tests/e2e/receipt_test.go`](../../../tests/e2e/receipt_test.go).
+Sequences below are hypothetical; stateless [quote/rate APIs](../../contracts/foundation.md) need no keys, while durable receipts live in [`internal/platform/idempotency`](../../../internal/platform/idempotency/README.md), [Invitations](../../../examples/invitations/README.md), [Orders](../../../examples/messaging/orders/README.md), [Payments](../../../examples/payments/README.md), and [`tests/messaging/database/platform_boundary_test.go`](../../../tests/messaging/database/platform_boundary_test.go).
 
 ## Foundations and three promises
 
@@ -85,4 +85,4 @@ Post-erasure, old keys look fresh. Eviction alternatives retain a timestamp boun
 
 Hybrids compose: [Stripe PaymentIntent](https://docs.stripe.com/payments/payment-intents) ([API](https://docs.stripe.com/api/payment_intents)) uses a key to create once, caps one successful charge per PaymentIntent (distinct objects have distinct caps), and exposes progress via query. Unique-set additions (favorites) need no history.
 
-**Verified in repo:** [Orders](../../../examples/messaging/orders/README.md), [Invitations](../../../examples/invitations/README.md), [Payments](../../../examples/payments/README.md), and [`tests/e2e/receipt_test.go`](../../../tests/e2e/receipt_test.go) test lost commits, changed terms, revoked access, replica-B replay with Catalog down (one publication obligation), and distinct drafts under new keys.
+**Verified in repo:** [Orders](../../../examples/messaging/orders/README.md), [Invitations](../../../examples/invitations/README.md), [Payments](../../../examples/payments/README.md), and [`tests/messaging/database/platform_boundary_test.go`](../../../tests/messaging/database/platform_boundary_test.go) test lost commits, changed terms, revoked access, replica-B replay with Catalog down (one publication obligation), and distinct drafts under new keys.

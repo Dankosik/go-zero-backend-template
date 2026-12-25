@@ -38,6 +38,18 @@ func open(t *testing.T, s *broker.Server, role string) *jetstream.Client {
 	return c
 }
 
+func failedOpen(t *testing.T, ctx context.Context, cfg jetstream.Config) error {
+	t.Helper()
+	c, err := jetstream.Open(ctx, cfg)
+	if c != nil {
+		if c.Conn != nil {
+			t.Cleanup(c.Conn.Close)
+		}
+		t.Fatal("failed Open returned a non-nil client")
+	}
+	return err
+}
+
 func message(id string) *nats.Msg {
 	msg := nats.NewMsg(subject)
 	msg.Header.Set(js.MsgIDHeader, id)
@@ -393,5 +405,42 @@ func TestDrain(t *testing.T) {
 		if !pub.Conn.IsClosed() {
 			t.Fatal("Drain returned before close")
 		}
+	}
+}
+
+func TestOpenPausedBroker(t *testing.T) {
+	s := broker.Start(t)
+	cfg := s.Config(broker.Publisher)
+
+	t.Run("caller_canceled", func(t *testing.T) {
+		s.Pause(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		timer := time.AfterFunc(100*time.Millisecond, cancel)
+		defer timer.Stop()
+		start := time.Now()
+		err := failedOpen(t, ctx, cfg)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.Canceled) || errors.Is(err, jetstream.ErrUnavailable) {
+			t.Fatalf("paused cancel Open = %v (elapsed %v), want context.Canceled", err, elapsed)
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("paused cancel Open waited %v, expected prompt cancellation", elapsed)
+		}
+	})
+
+	c, err := jetstream.Open(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("Open after broker resume failed: %v", err)
+	}
+	defer c.Conn.Close()
+	ack, err := c.Publish(t.Context(), stream, message("after-resume"))
+	if err != nil || ack.Sequence == 0 {
+		t.Fatalf("publish after resume: ack=%v err=%v", ack, err)
+	}
+	drainCtx, drainCancel := context.WithTimeout(t.Context(), time.Second)
+	defer drainCancel()
+	if err := c.Drain(drainCtx); err != nil {
+		t.Fatalf("drain after resume failed: %v", err)
 	}
 }

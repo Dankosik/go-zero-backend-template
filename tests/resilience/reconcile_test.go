@@ -46,6 +46,45 @@ func requireHistory(t *testing.T, err error) {
 	}
 }
 
+func loadDrafted(t *testing.T) map[string]event.Message {
+	t.Helper()
+	var messages map[string]event.Message
+	raw, err := os.ReadFile("../compatibility/events/drafted.json")
+	requireHistory(t, err)
+	requireHistory(t, json.Unmarshal(raw, &messages))
+	return messages
+}
+
+func (h history) assertSQL(t *testing.T, msg, query string, args ...any) {
+	t.Helper()
+	var ok bool
+	requireHistory(t, h.pool.QueryRow(h.ctx, query, args...).Scan(&ok))
+	if !ok {
+		t.Fatal(msg)
+	}
+}
+
+func (h history) captureExhausted(t *testing.T, seq uint64, m event.Message) {
+	t.Helper()
+	d := inbox.Delivery{
+		LogicalConsumer: h.sub.LogicalConsumer, Stream: h.sub.Stream,
+		Generation: h.sub.Generation, Sequence: seq, Message: m,
+	}
+	requireHistory(t, inbox.Transact(h.ctx, h.pool, func(tx pgx.Tx) error {
+		return inbox.CaptureTx(h.ctx, tx, d, inbox.Exhausted)
+	}))
+}
+
+func (h history) recreateStream(t *testing.T, cfg js.StreamConfig, count uint64) {
+	t.Helper()
+	requireHistory(t, h.admin.JS.DeleteStream(h.ctx, h.sub.Stream))
+	_, err := h.admin.JS.CreateStream(h.ctx, cfg)
+	requireHistory(t, err)
+	for seq := uint64(1); seq <= count; seq++ {
+		h.publish(t, h.sub.Filter, seq)
+	}
+}
+
 func newHistory(t *testing.T) history {
 	t.Helper()
 	owner := pgtest.Start(t)
@@ -150,10 +189,7 @@ func (h history) exhaust(t *testing.T, c js.Consumer, seq uint64) js.Stream {
 func TestReconcileLostFinalDelivery(t *testing.T) {
 	h := newHistory(t)
 	run := h.command(t)
-	var messages map[string]event.Message
-	raw, err := os.ReadFile("../compatibility/events/drafted.json")
-	requireHistory(t, err)
-	requireHistory(t, json.Unmarshal(raw, &messages))
+	messages := loadDrafted(t)
 	h.send(t, messages["legacy"], 1)
 	h.send(t, messages["current"], 2)
 	initial := run("-init", "-start", "1", "-window", "5m")
@@ -178,11 +214,8 @@ func TestReconcileLostFinalDelivery(t *testing.T) {
 	if report.Captured != 2 || report.Pending != 0 || report.Advisories != 0 || !report.AdvisoriesAvailable || report.OpenRanges != 0 {
 		t.Fatalf("missed final delivery: %+v", report)
 	}
-	var same bool
-	requireHistory(t, h.pool.QueryRow(h.ctx, "SELECT original_payload=$1 AND failure_code='missing' FROM app.inbox_quarantine WHERE stream_sequence=2", messages["current"].Data).Scan(&same))
-	if !same {
-		t.Fatal("original sequence 2 missing or misclassified")
-	}
+	h.assertSQL(t, "original sequence 2 missing or misclassified",
+		"SELECT original_payload=$1 AND failure_code='missing' FROM app.inbox_quarantine WHERE stream_sequence=2", messages["current"].Data)
 	requireHistory(t, late.Commit(h.ctx))
 	h.send(t, messages["duplicate"], 3)
 	d.Message = messages["duplicate"]
@@ -215,15 +248,12 @@ func TestReconcileLostFinalDelivery(t *testing.T) {
 	if _, err := redrive.Run(h.ctx, h.pool, approval, handler); !errors.Is(err, redrive.ErrDenied) {
 		t.Fatalf("second redrive: %v", err)
 	}
-	requireHistory(t, h.pool.QueryRow(h.ctx, `SELECT (SELECT count(*)=2 FROM app.audit_entry)
+	h.assertSQL(t, "recovered original did not produce one matching Audit entry", `SELECT (SELECT count(*)=2 FROM app.audit_entry)
 		AND q.resolution_state='resolved_redriven' AND r.result='applied' AND i.payload_sha256=q.payload_sha256
 		FROM app.inbox_quarantine q JOIN app.inbox_recovery r ON r.decision_id=q.redrive_id
 		JOIN app.inbox i USING (logical_consumer,event_id)
 		JOIN app.audit_entry a USING (logical_consumer,event_id)
-		WHERE q.quarantine_id=$1 AND q.event_id=$2`, caseID, event.ExtractID(messages["current"])).Scan(&same))
-	if !same {
-		t.Fatal("recovered original did not produce one matching Audit entry")
-	}
+		WHERE q.quarantine_id=$1 AND q.event_id=$2`, caseID, event.ExtractID(messages["current"]))
 	again, err := jetstream.Open(h.ctx, h.server.Config(broker.Subscriber))
 	requireHistory(t, err)
 	defer again.Conn.Close()
@@ -241,18 +271,11 @@ func TestReconcileLostFinalDelivery(t *testing.T) {
 	if report.Captured != 1 || report.Pending != 0 {
 		t.Fatalf("unresolved conflict: %+v", report)
 	}
-	requireHistory(t, h.pool.QueryRow(h.ctx, "SELECT failure_code='conflict' FROM app.inbox_quarantine WHERE stream_sequence=5").Scan(&same))
-	if !same {
-		t.Fatal("conflicting duplicate was counted as applied")
-	}
+	h.assertSQL(t, "conflicting duplicate was counted as applied",
+		"SELECT failure_code='conflict' FROM app.inbox_quarantine WHERE stream_sequence=5")
 	stream, err := h.admin.JS.Stream(h.ctx, h.sub.Stream)
 	requireHistory(t, err)
-	requireHistory(t, h.admin.JS.DeleteStream(h.ctx, h.sub.Stream))
-	_, err = h.admin.JS.CreateStream(h.ctx, stream.CachedInfo().Config)
-	requireHistory(t, err)
-	for seq := uint64(1); seq <= 4; seq++ {
-		h.publish(t, h.sub.Filter, seq)
-	}
+	h.recreateStream(t, stream.CachedInfo().Config, 4)
 	h.sub.Generation = "replacement"
 	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 4, time.Minute))
 	report, err = h.sub.Scan(h.ctx, h.pool, h.recovery.JS, time.Minute)
@@ -346,11 +369,7 @@ func TestReconcileSourceChecks(t *testing.T) {
 			}
 			if fetched && !replaced && subject == "$JS.API.STREAM.INFO.ORDERS" {
 				replaced = true
-				requireHistory(t, h.admin.JS.DeleteStream(h.ctx, h.sub.Stream))
-				_, err := h.admin.JS.CreateStream(h.ctx, cfg)
-				requireHistory(t, err)
-				h.publish(t, h.sub.Filter, 1)
-				h.publish(t, h.sub.Filter, 2)
+				h.recreateStream(t, cfg, 2)
 			}
 		},
 	}))
@@ -358,21 +377,14 @@ func TestReconcileSourceChecks(t *testing.T) {
 	if _, err := h.sub.Scan(h.ctx, h.pool, reader, 0); !replaced || !errors.Is(err, reconcile.ErrGeneration) {
 		t.Fatalf("replacement during capture: replaced=%v, err=%v", replaced, err)
 	}
-	var unchanged bool
-	requireHistory(t, h.pool.QueryRow(h.ctx, `SELECT pass_count=1 AND pending_sequences=ARRAY[1,2]::bigint[]
-		AND NOT EXISTS (SELECT FROM app.inbox_quarantine) FROM app.inbox_subscription`).Scan(&unchanged))
-	if !unchanged {
-		t.Fatal("source replacement changed custody or progress")
-	}
+	h.assertSQL(t, "source replacement changed custody or progress", `SELECT pass_count=1 AND pending_sequences=ARRAY[1,2]::bigint[]
+		AND NOT EXISTS (SELECT FROM app.inbox_quarantine) FROM app.inbox_subscription`)
 }
 
 func TestReconcileLateEvidence(t *testing.T) {
 	h := newHistory(t)
 	requireHistory(t, h.sub.Register(h.ctx, h.pool, h.recovery.JS, 1, 0))
-	var messages map[string]event.Message
-	raw, err := os.ReadFile("../compatibility/events/drafted.json")
-	requireHistory(t, err)
-	requireHistory(t, json.Unmarshal(raw, &messages))
+	messages := loadDrafted(t)
 	originals := []event.Message{messages["legacy"], messages["current"]}
 	for i, m := range originals {
 		h.send(t, m, uint64(i+1))
@@ -408,12 +420,8 @@ func TestReconcileLateEvidence(t *testing.T) {
 	if committed != 2 || report.Captured != 0 || report.Pending != 0 || report.ThroughSequence != 2 {
 		t.Fatalf("concurrent custody lost: committed=%d, report=%+v", committed, report)
 	}
-	var intact bool
-	requireHistory(t, h.pool.QueryRow(h.ctx, `SELECT (SELECT count(*)=1 FROM app.audit_entry)
-		AND (SELECT count(*)=1 AND bool_and(stream_sequence=2 AND attempt_count=1) FROM app.inbox_quarantine)`).Scan(&intact))
-	if !intact {
-		t.Fatal("late receipt or quarantine was captured again")
-	}
+	h.assertSQL(t, "late receipt or quarantine was captured again", `SELECT (SELECT count(*)=1 FROM app.audit_entry)
+		AND (SELECT count(*)=1 AND bool_and(stream_sequence=2 AND attempt_count=1) FROM app.inbox_quarantine)`)
 }
 
 func TestReconcileDeletionDuringPass(t *testing.T) {
@@ -431,15 +439,7 @@ func TestReconcileDeletionDuringPass(t *testing.T) {
 	if initial.Pending != 3 || initial.EarliestDeadline == nil {
 		t.Fatalf("initial processing window: %+v", initial)
 	}
-	d := inbox.Delivery{
-		LogicalConsumer: h.sub.LogicalConsumer, Stream: h.sub.Stream,
-		Generation: h.sub.Generation, Sequence: 3, Message: middle,
-	}
-	tx, err := h.pool.Begin(h.ctx)
-	requireHistory(t, err)
-	defer func() { _ = tx.Rollback(h.ctx) }()
-	requireHistory(t, inbox.CaptureTx(h.ctx, tx, d, inbox.Exhausted))
-	requireHistory(t, tx.Commit(h.ctx))
+	h.captureExhausted(t, 3, middle)
 	reader, err := js.New(h.recovery.Conn, js.WithClientTrace(&js.ClientTrace{
 		RequestSent: func(subject string, request []byte) {
 			if subject == "$JS.API.STREAM.INFO.ORDERS" && bytes.Contains(request, []byte("deleted_details")) {
@@ -453,12 +453,8 @@ func TestReconcileDeletionDuringPass(t *testing.T) {
 	if report.Pending != 0 || report.EarliestDeadline != nil || report.OpenRanges != 2 {
 		t.Fatalf("deleted pending deliveries: %+v", report)
 	}
-	var missing int
-	requireHistory(t, h.pool.QueryRow(h.ctx, `SELECT count(*) FROM app.inbox_reconcile_gaps
-		WHERE from_sequence=to_sequence AND from_sequence IN (2,4)`).Scan(&missing))
-	if missing != 2 {
-		t.Fatal("expected only the two unverified positions surrounding the capture")
-	}
+	h.assertSQL(t, "expected only the two unverified positions surrounding the capture", `SELECT count(*)=2 FROM app.inbox_reconcile_gaps
+		WHERE from_sequence=to_sequence AND from_sequence IN (2,4)`)
 }
 
 func TestReconcileUnverifiedHistory(t *testing.T) {
@@ -537,12 +533,7 @@ func TestReconcileUnverifiedHistory(t *testing.T) {
 	if tag.RowsAffected() != 1 {
 		t.Fatal("expected one disposition")
 	}
-	requireHistory(t, h.admin.JS.DeleteStream(h.ctx, h.sub.Stream))
-	_, err = h.admin.JS.CreateStream(h.ctx, cfg)
-	requireHistory(t, err)
-	for seq := uint64(1); seq <= 5; seq++ {
-		h.publish(t, h.sub.Filter, seq)
-	}
+	h.recreateStream(t, cfg, 5)
 	if _, err := h.sub.Scan(h.ctx, h.pool, h.recovery.JS, time.Microsecond); !errors.Is(err, reconcile.ErrGeneration) {
 		t.Fatalf("reused source generation: %v", err)
 	}
@@ -553,11 +544,8 @@ func TestReconcileUnverifiedHistory(t *testing.T) {
 	if report.Captured != 1 || report.OpenRanges != 0 {
 		t.Fatalf("new source: %+v", report)
 	}
-	var copies int
-	requireHistory(t, h.pool.QueryRow(h.ctx, "SELECT count(DISTINCT stream_generation) FROM app.inbox_quarantine WHERE stream_sequence=5").Scan(&copies))
-	if copies != 2 {
-		t.Fatal("one generation overwrote another")
-	}
+	h.assertSQL(t, "one generation overwrote another",
+		"SELECT count(DISTINCT stream_generation)=2 FROM app.inbox_quarantine WHERE stream_sequence=5")
 	h.publish(t, h.sub.Filter, 6)
 	middle := h.publish(t, h.sub.Filter, 7)
 	h.publish(t, h.sub.Filter, 8)
@@ -566,15 +554,7 @@ func TestReconcileUnverifiedHistory(t *testing.T) {
 	if report.Pending != 3 || report.ThroughSequence != 8 {
 		t.Fatalf("normal processing window: %+v", report)
 	}
-	d := inbox.Delivery{
-		LogicalConsumer: h.sub.LogicalConsumer, Stream: h.sub.Stream, Generation: h.sub.Generation,
-		Sequence: 7, Message: middle,
-	}
-	tx, err := h.pool.Begin(h.ctx)
-	requireHistory(t, err)
-	defer func() { _ = tx.Rollback(h.ctx) }()
-	requireHistory(t, inbox.CaptureTx(h.ctx, tx, d, inbox.Exhausted))
-	requireHistory(t, tx.Commit(h.ctx))
+	h.captureExhausted(t, 7, middle)
 	requireHistory(t, stream.Purge(h.ctx))
 	h.publish(t, h.sub.Filter, 9)
 	ctx, cancel := context.WithCancel(h.ctx)
@@ -590,18 +570,13 @@ func TestReconcileUnverifiedHistory(t *testing.T) {
 	if _, err := h.sub.Scan(ctx, h.pool, reader, time.Minute); err == nil {
 		t.Fatal("inaccessible source reported as a successful scan")
 	}
-	var retained bool
-	requireHistory(t, h.pool.QueryRow(h.ctx, "SELECT through_sequence=8 AND pending_sequences=ARRAY[6,7,8]::bigint[] AND pass_count=2 FROM app.inbox_subscription WHERE stream_generation='g2'").Scan(&retained))
-	if !retained {
-		t.Fatal("interrupted scan advanced coverage")
-	}
+	h.assertSQL(t, "interrupted scan advanced coverage",
+		"SELECT through_sequence=8 AND pending_sequences=ARRAY[6,7,8]::bigint[] AND pass_count=2 FROM app.inbox_subscription WHERE stream_generation='g2'")
 	report, err = h.sub.Scan(h.ctx, h.pool, h.recovery.JS, time.Minute)
 	requireHistory(t, err)
 	if report.OpenRanges != 2 || report.Pending != 1 || report.ThroughSequence != 9 {
 		t.Fatalf("previously pending positions: %+v", report)
 	}
-	requireHistory(t, h.pool.QueryRow(h.ctx, "SELECT count(*) FROM app.inbox_reconcile_gaps WHERE stream_generation='g2' AND from_sequence=to_sequence AND from_sequence IN (6,8)").Scan(&copies))
-	if copies != 2 {
-		t.Fatal("unverified ranges included a proven capture or lost an earlier pending position")
-	}
+	h.assertSQL(t, "unverified ranges included a proven capture or lost an earlier pending position",
+		"SELECT count(*)=2 FROM app.inbox_reconcile_gaps WHERE stream_generation='g2' AND from_sequence=to_sequence AND from_sequence IN (6,8)")
 }

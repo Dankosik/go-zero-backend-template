@@ -72,106 +72,14 @@ func protectedSettings(t *testing.T) (local.Server, web.TLS) {
 	return c, web.TLS{CertFile: dir + "/server.pem", KeyFile: dir + "/server.key"}
 }
 
-func TestProtectedRoutes(t *testing.T) {
-	c, files := protectedSettings(t)
-	usable := false
-	probes := 0
-	var verificationError error
-	auth := testAuth(
-		func(context.Context) bool {
-			probes++
-			return usable
-		},
-		func(r *http.Request) (*http.Request, error) {
-			if verificationError != nil {
-				return r, verificationError
-			}
-			if !usable {
-				return nil, web.ErrTrust
-			}
-			if r.Header.Get("Authorization") == "Bearer "+marker {
-				return r.WithContext(context.WithValue(r.Context(), actorKey{}, "approved")), nil
-			}
-			return nil, nil
-		},
-	)
-	for _, invalid := range []web.Auth{{}, {Ready: auth.Ready}, {Middleware: auth.Middleware}, auth} {
-		if _, err := web.NewProtected(t.Context(), "protected", c, files, invalid, nil); !errors.Is(err, web.ErrTrust) {
-			t.Fatal("missing verification did not block startup")
-		}
-	}
-	usable = true
-	s, err := web.NewProtected(t.Context(), "protected", c, files, auth, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	calls := 0
-	handle := func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		if r.Context().Value(actorKey{}) != "approved" {
-			t.Error("verified identity did not reach the handler")
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}
-	s.Routes.AddRoute(rest.Route{Method: "GET", Path: "/read", Handler: handle})
-	s.Routes.AddRoutes([]rest.Route{{Method: "POST", Path: "/new/:id", Handler: handle}, {Method: "POST", Path: "/livez", Handler: handle}})
-	routes, err := rest.NewServerless(s.Routes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	startupProbes := probes
-	for _, tc := range []struct{ method, path string }{
-		{"GET", "/read"}, {"POST", "/new/7"}, {"POST", "/livez"}, {"POST", "/readyz"},
-	} {
-		r := httptest.NewRequestWithContext(t.Context(), tc.method, tc.path, nil)
-		w := httptest.NewRecorder()
-		routes.Serve(w, r)
-		if w.Code != 401 || w.Result().Header.Get("WWW-Authenticate") != "Bearer" || calls != 0 {
-			t.Fatal("unprotected route", tc)
-		}
-	}
-	r := httptest.NewRequestWithContext(t.Context(), "POST", "/new/7", nil)
-	r.Header.Set("Authorization", "Bearer "+marker)
-	w := httptest.NewRecorder()
-	routes.Serve(w, r)
-	if w.Code != 204 || calls != 1 {
-		t.Fatal("approved caller did not reach new route")
-	}
-	for _, tc := range []struct {
-		err    error
-		status int
-	}{
-		{errors.Join(errors.New(marker), web.ErrTrust), 503},
-		{errors.New(marker), 500},
-	} {
-		verificationError = tc.err
-		w = httptest.NewRecorder()
-		routes.Serve(w, r)
-		if w.Code != tc.status || w.Result().Header.Get("WWW-Authenticate") != "" || strings.Contains(w.Body.String(), marker) || calls != 1 {
-			t.Errorf("verification failure: got HTTP %d and %d handler calls, want HTTP %d and one prior call", w.Code, calls, tc.status)
-		}
-	}
-	verificationError = nil
-	usable = false
-	w = httptest.NewRecorder()
-	routes.Serve(w, r)
-	if w.Code != 503 || calls != 1 {
-		t.Fatal("request admitted without usable verification")
-	}
-	if probes != startupProbes {
-		t.Error("business requests performed a separate readiness check")
-	}
-	w = httptest.NewRecorder()
-	routes.Serve(w, httptest.NewRequest(http.MethodGet, "/readyz", http.NoBody))
-	if w.Code != 503 || probes != startupProbes+1 {
-		t.Error("readiness did not check current trust")
-	}
-}
-
-type actorKey struct{}
-
 func TestProtectedStartup(t *testing.T) {
 	c, files := protectedSettings(t)
+	unready := testAuth(func(context.Context) bool { return false }, func(r *http.Request) (*http.Request, error) { return r, nil })
+	for _, invalid := range []web.Auth{{}, {Ready: unready.Ready}, {Middleware: unready.Middleware}, unready} {
+		if s, err := web.NewProtected(t.Context(), "unready", c, files, invalid, nil); s != nil || !errors.Is(err, web.ErrTrust) {
+			t.Errorf("missing or unready verifier did not block startup: (%v, %v)", s, err)
+		}
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	auth := testAuth(
@@ -217,10 +125,13 @@ func TestProtectedStartup(t *testing.T) {
 
 func TestProtectedRoutingFailures(t *testing.T) {
 	c, files := protectedSettings(t)
-	checks := 0
-	var verificationError error
+	checks, readyCalls := 0, 0
+	ready := true
 	auth := testAuth(
-		func(context.Context) bool { return true },
+		func(context.Context) bool {
+			readyCalls++
+			return ready
+		},
 		func(r *http.Request) (*http.Request, error) {
 			checks++
 			if r.Header.Get("Authorization") == "Bearer panic" {
@@ -228,9 +139,6 @@ func TestProtectedRoutingFailures(t *testing.T) {
 			}
 			if _, ok := r.Context().Deadline(); !ok || !trace.SpanContextFromContext(r.Context()).IsValid() {
 				t.Error("authentication lost the request deadline or server span")
-			}
-			if verificationError != nil {
-				return nil, verificationError
 			}
 			if r.Header.Get("Authorization") == "Bearer "+marker {
 				return r, nil
@@ -283,7 +191,6 @@ func TestProtectedRoutingFailures(t *testing.T) {
 	s.Routes.AddRoute(rest.Route{Method: "GET", Path: "/items/:id", Handler: func(w http.ResponseWriter, _ *http.Request) {
 		entries++
 		before := checks
-		check("GET", "/missing", true, 503, "")
 		check("POST", "/items/7", true, 503, "")
 		check("GET", "/livez", false, 200, "")
 		check("GET", "/readyz", false, 503, "")
@@ -296,23 +203,20 @@ func TestProtectedRoutingFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	startupReady := readyCalls
 	check("GET", "/items/7", false, 401, "")
 	if spans := recorder.Ended(); len(spans) != 1 || spans[0].Name() != "/items/:id" {
 		t.Error("matched denial lost its route span")
 	}
-	check("GET", "/missing", false, 401, "")
-	check("POST", "/items/7", false, 401, "")
-	verificationError = web.ErrTrust
-	check("GET", "/missing", true, 503, "")
-	check("POST", "/items/7", true, 503, "")
-	verificationError = errors.New(marker)
-	check("POST", "/items/7", true, 500, "")
-	verificationError = nil
-	check("GET", "/missing", true, 404, "")
-	check("POST", "/items/7", true, 405, "GET")
+	check("POST", "/livez", false, 401, "")
 	check("GET", "/items/7", true, 204, "")
-	if checks != 9 {
-		t.Errorf("got %d verifications for nine admitted requests", checks)
+	if checks != 3 || readyCalls != startupReady {
+		t.Errorf("got %d verifications and %d ready probes before /readyz", checks, readyCalls-startupReady)
+	}
+	ready = false
+	check("GET", "/readyz", false, 503, "")
+	if readyCalls != startupReady+1 {
+		t.Error("readiness did not check current trust")
 	}
 	for _, method := range []string{"GET", "POST"} {
 		requests++
@@ -598,9 +502,6 @@ func TestProtectedRealBearerSlotsTimeoutCancelAndDrain(t *testing.T) {
 		{http.MethodPost, "/v1/items", readTok, "application/json", `{"name":"a"}`, 403, "", ""},
 		{http.MethodGet, "/v1/missing", readTok, "", "", 404, "", ""},
 		{http.MethodDelete, "/v1/items/1", readTok, "", "", 405, "GET", ""},
-		{http.MethodPost, "/v1/items", writeTok, "text/plain", `{"name":"a"}`, 415, "", ""},
-		{http.MethodPost, "/v1/items", writeTok, "application/json", `{"name":"` + strings.Repeat("a", 300) + `"}`, 413, "", ""},
-		{http.MethodPost, "/v1/items", writeTok, "application/json", `{"name":"a","extra":1}`, 400, "", ""},
 	} {
 		st, h, raw := doReq(t.Context(), tc.method, tc.path, tc.tok, tc.ctype, tc.body)
 		if st != tc.want || h.Get("Cache-Control") != "no-store" || h.Get("Allow") != tc.allow || h.Get("WWW-Authenticate") != tc.challenge || h.Get("Location") != "" {

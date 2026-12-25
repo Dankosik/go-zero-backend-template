@@ -92,6 +92,11 @@ func (s *respServer) start(t *testing.T, tlsCfg *tls.Config) {
 				return
 			}
 			s.mu.Lock()
+			if s.conns == nil {
+				s.mu.Unlock()
+				_ = conn.Close()
+				return
+			}
 			s.conns[conn] = struct{}{}
 			s.mu.Unlock()
 			s.wg.Go(func() { s.serveConn(conn) })
@@ -652,7 +657,9 @@ func TestLateSetAfterDeleteBoundsStaleness(t *testing.T) {
 	t.Run("past_bound_skips_set_and_rejects_stale_source", func(t *testing.T) {
 		rec := captureOutcomes(t)
 		srv := startRespServer(t, "127.0.0.1:0", nil)
-		cache, err := display.New(newTestClient(t, srv.addr, nil), fastPolicy(true), cardCodec())
+		policy := fastPolicy(true)
+		policy.GetBudget = 250 * time.Millisecond
+		cache, err := display.New(newTestClient(t, srv.addr, nil), policy, cardCodec())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -710,8 +717,10 @@ func TestOutageTimeoutAuthTLSAndRecovery(t *testing.T) {
 	authSrv.mu.Lock()
 	authSrv.authUser, authSrv.authPass = "svc_display", "secret"
 	authSrv.mu.Unlock()
+	authPolicy := fastPolicy(true)
+	authPolicy.GetBudget = 250 * time.Millisecond
 	for _, tc := range []struct{ name, user, pass string }{{"noauth", "", ""}, {"wrongpass", "svc_display", "wrong"}} {
-		authCache, err := display.New(newTestClientWithAuth(t, authSrv.addr, tc.user, tc.pass, nil), fastPolicy(true), cardCodec())
+		authCache, err := display.New(newTestClientWithAuth(t, authSrv.addr, tc.user, tc.pass, nil), authPolicy, cardCodec())
 		if err != nil {
 			t.Fatal(err)
 		}

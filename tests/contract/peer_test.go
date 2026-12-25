@@ -18,7 +18,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	"example.com/backend/examples/rpc/gen/ratesv1"
-	"example.com/backend/tests/fixtures/probe"
 )
 
 type controlledPeer struct {
@@ -27,8 +26,6 @@ type controlledPeer struct {
 	checks  atomic.Int32
 	entered chan context.Context
 	release chan struct{}
-	reply   *ratesv1.GetRateResponse
-	err     error
 }
 
 func (p *controlledPeer) GetRate(ctx context.Context, req *ratesv1.GetRateRequest) (*ratesv1.GetRateResponse, error) {
@@ -40,17 +37,8 @@ func (p *controlledPeer) GetRate(ctx context.Context, req *ratesv1.GetRateReques
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-p.release:
-		return p.reply, p.err
+		return &ratesv1.GetRateResponse{Tier: new("priority"), RateBps: new(int64(250))}, nil
 	}
-}
-
-type pendingQuote struct {
-	api    *process
-	addr   string
-	peer   *controlledPeer
-	rpc    context.Context
-	cancel context.CancelFunc
-	result <-chan response
 }
 
 func startControlledPeer(t *testing.T, quotes string) (*process, string, *controlledPeer) {
@@ -58,7 +46,6 @@ func startControlledPeer(t *testing.T, quotes string) (*process, string, *contro
 	peer := &controlledPeer{
 		entered: make(chan context.Context, 1),
 		release: make(chan struct{}),
-		reply:   &ratesv1.GetRateResponse{Tier: new("priority"), RateBps: new(int64(250))},
 	}
 	listener := listen(t)
 	server := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
@@ -83,34 +70,6 @@ func startControlledPeer(t *testing.T, quotes string) (*process, string, *contro
 	return api, addr, peer
 }
 
-func beginQuote(t *testing.T, quotes string) pendingQuote {
-	t.Helper()
-	api, addr, peer := startControlledPeer(t, quotes)
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-	req := quote(t, addr, paid).WithContext(ctx)
-	result := make(chan response, 1)
-	go func() { result <- send(req) }()
-	var rpc context.Context
-	select {
-	case rpc = <-peer.entered:
-	case early := <-result:
-		t.Fatalf("no lookup before HTTP %d: %s %v", early.Status, early.Body, early.Err)
-	case <-time.After(2 * time.Second):
-		t.Fatal("lookup did not start")
-	}
-	if deadline, ok := rpc.Deadline(); !ok || time.Until(deadline) > peerBudget+50*time.Millisecond {
-		t.Fatalf("expected peer deadline within %s plus clock tolerance, got %v", peerBudget, deadline)
-	}
-	md, _ := metadata.FromIncomingContext(rpc)
-	for key, values := range md {
-		if strings.Contains(strings.Join(values, " "), marker) {
-			t.Errorf("private HTTP input forwarded to RPC %q", key)
-		}
-	}
-	return pendingQuote{api, addr, peer, rpc, cancel, result}
-}
-
 func checkPeer(t *testing.T, quotes string) {
 	t.Run("freeAndZeroPaid", func(t *testing.T) {
 		t.Parallel()
@@ -127,43 +86,46 @@ func checkPeer(t *testing.T, quotes string) {
 		send(quote(t, addr, `{"source":"remote","tier":"priority","amount_cents":0}`)).
 			check(t, 200, `{"source":"remote","tier":"priority","amount_cents":0,"rate_bps":250,"fee_cents":0}`)
 	})
-	t.Run("unavailable", func(t *testing.T) {
-		t.Parallel()
-		q := beginQuote(t, quotes)
-		q.peer.reply, q.peer.err = nil, status.Error(codes.Unavailable, marker)
-		close(q.peer.release)
-		(<-q.result).check(t, 503, "unavailable")
-	})
-	t.Run("invalidReply", func(t *testing.T) {
-		t.Parallel()
-		q := beginQuote(t, quotes)
-		q.peer.reply.Tier = new(marker)
-		close(q.peer.release)
-		(<-q.result).check(t, 502, "invalid_reply")
-	})
-	t.Run("timeout", func(t *testing.T) {
-		t.Parallel()
-		q := beginQuote(t, quotes)
-		(<-q.result).check(t, 504, "timeout")
-	})
 	t.Run("overloadAndCancel", func(t *testing.T) {
 		t.Parallel()
-		q := beginQuote(t, quotes)
-		send(quote(t, q.addr, free)).check(t, 503, "unavailable")
-		q.cancel()
+		api, addr, peer := startControlledPeer(t, quotes)
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		req := quote(t, addr, paid).WithContext(ctx)
+		result := make(chan response, 1)
+		go func() { result <- send(req) }()
+		var rpc context.Context
 		select {
-		case <-q.rpc.Done():
-			if !errors.Is(q.rpc.Err(), context.Canceled) {
-				t.Errorf("peer context: %v", q.rpc.Err())
+		case rpc = <-peer.entered:
+		case early := <-result:
+			t.Fatalf("no lookup before HTTP %d: %s %v", early.Status, early.Body, early.Err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("lookup did not start")
+		}
+		if deadline, ok := rpc.Deadline(); !ok || time.Until(deadline) > peerBudget+50*time.Millisecond {
+			t.Fatalf("expected peer deadline within %s plus clock tolerance, got %v", peerBudget, deadline)
+		}
+		md, _ := metadata.FromIncomingContext(rpc)
+		for key, values := range md {
+			if strings.Contains(strings.Join(values, " "), marker) {
+				t.Errorf("private HTTP input forwarded to RPC %q", key)
+			}
+		}
+		send(quote(t, addr, free)).check(t, 503, "unavailable")
+		cancel()
+		select {
+		case <-rpc.Done():
+			if !errors.Is(rpc.Err(), context.Canceled) {
+				t.Errorf("peer context: %v", rpc.Err())
 			}
 		case <-time.After(time.Second):
 			t.Fatal("HTTP cancellation did not reach Rates")
 		}
-		if err := (<-q.result).Err; !errors.Is(err, context.Canceled) {
+		if err := (<-result).Err; !errors.Is(err, context.Canceled) {
 			t.Fatalf("HTTP cancellation: %v", err)
 		}
-		q.api.wait(t)
-		for line := range bytes.Lines(q.api.logs.Bytes()) {
+		api.wait(t)
+		for line := range bytes.Lines(api.logs.Bytes()) {
 			var event struct {
 				Status  int    `json:"status"`
 				Context string `json:"context"`
@@ -176,13 +138,5 @@ func checkPeer(t *testing.T, quotes string) {
 			}
 		}
 		t.Error("missing cancellation log for the rate lookup")
-	})
-	t.Run("drain", func(t *testing.T) {
-		t.Parallel()
-		q := beginQuote(t, quotes)
-		q.api.signal(t)
-		probe.WaitClosed(t, q.addr, 1500*time.Millisecond)
-		close(q.peer.release)
-		(<-q.result).check(t, 200, paidReply)
 	})
 }

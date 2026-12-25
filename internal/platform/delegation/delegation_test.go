@@ -214,6 +214,8 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 		}
 		return raw
 	}
+	var serverClock atomic.Int64
+	serverClock.Store(time.Now().Unix())
 	var certsMode atomic.Int32
 	releaseCerts := make(chan struct{})
 	oidcSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -236,7 +238,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			nowSec := time.Now().Unix()
+			nowSec := serverClock.Load()
 			_ = json.MarshalWrite(w, map[string]any{
 				"access_token": sign("k1", jwt.MapClaims{
 					"iss": issuerURL, "aud": r.PostForm.Get("audience"),
@@ -257,8 +259,6 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 
 	roots := x509.NewCertPool()
 	roots.AddCert(oidcSrv.Certificate())
-	var serverClock atomic.Int64
-	serverClock.Store(time.Now().Unix())
 	serverTrust, err := identity.NewTrust(identity.Config{
 		Issuer: issuerURL, Roots: roots,
 		RefreshInterval: 5 * time.Second, MaxAge: time.Hour, Timeout: 800 * time.Millisecond, MaxBytes: 16 << 10,
@@ -331,6 +331,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	portalTrust, err := identity.NewTrust(identity.Config{
 		Issuer: issuerURL, Roots: roots,
 		RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second, MaxBytes: 16 << 10,
+		Now: func() time.Time { return time.Unix(serverClock.Load(), 0) },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -355,7 +356,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nowSec := time.Now().Unix()
+	nowSec := serverClock.Load()
 	subjectTok := sign("k1", jwt.MapClaims{
 		"iss": issuerURL, "aud": "portal-api", "client_id": "web", "azp": "web",
 		"sub": "user-1", "sid": "sess-1", "jti": "jti-1",

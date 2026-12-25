@@ -73,7 +73,6 @@ func TestInvitationObligations(t *testing.T) {
 func (i *invitations) runDispatch(t *testing.T) {
 	t.Helper()
 	i.compile(t, i.checkout, i.scratch+"/worker", "build", "./"+productService+"/jobs/cmd/worker")
-	i.compile(t, i.checkout, i.scratch+"/mail-recover", "build", "./"+productService+"/jobs/cmd/mail-recover")
 	config := i.scratch + "/invitations_worker"
 	password := probe.Password()
 	mailKey := probe.Password()

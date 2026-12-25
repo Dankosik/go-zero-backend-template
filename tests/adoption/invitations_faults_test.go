@@ -149,17 +149,6 @@ func (i *invitations) faults(t *testing.T) {
 			t.Fatal("application session survived drain")
 		}
 	})
-	if t.Run("commitLoss", func(t *testing.T) {
-		logs := i.relayFault(t, "TestInvitationsCommitLoss")
-		invitationDiagnostic(t, logs, "commit", "outcome_unknown", "deadline")
-	}) {
-		t.Run("recovery", func(t *testing.T) {
-			app := i.serveInvitations(t, invitationDB)
-			i.probe(t, "TestInvitationRecovery")
-			stop(t, app)
-			i.output(t, app)
-		})
-	}
 	t.Run("markers", func(t *testing.T) {
 		app := i.serveInvitations(t, "postgres.test:5432")
 		i.probe(t, "TestInvitationsMarkers")

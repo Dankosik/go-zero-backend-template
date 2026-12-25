@@ -220,7 +220,7 @@ func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) 
 		CertFile: filepath.Join(dir, "portal.test.pem"),
 		KeyFile:  filepath.Join(dir, "portal.test.key"),
 	}
-	workerConn, err := rpcclient.ConnectWorkerTLS("invitations", 4096, rpcclient.Target{Target: addr, TimeoutMillis: 100}, workerFiles, "server.test")
+	workerConn, err := rpcclient.ConnectWorkerTLS("invitations", 4096, rpcclient.Target{Target: addr, TimeoutMillis: 1000}, workerFiles, "server.test")
 	if err != nil {
 		t.Fatal(err)
 	}

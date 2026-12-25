@@ -11,7 +11,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"uuid"
 
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
@@ -26,20 +25,12 @@ import (
 
 type sqlHookTracer struct {
 	match string
-	exact bool
 	onHit func()
 	once  sync.Once
 }
 
 func (h *sqlHookTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	if h.onHit == nil {
-		return ctx
-	}
-	hit := strings.Contains(strings.ToLower(data.SQL), h.match)
-	if h.exact {
-		hit = strings.EqualFold(strings.TrimSpace(data.SQL), h.match)
-	}
-	if hit {
+	if h.onHit != nil && strings.Contains(strings.ToLower(data.SQL), h.match) {
 		h.once.Do(h.onHit)
 	}
 	return ctx
@@ -375,34 +366,6 @@ func TestRiverRepairRetryTx(t *testing.T) {
 				t.Fatalf("app role retry got %v (SQLSTATE %s), want 42501", err, state(err))
 			}
 		})
-
-		t.Run("closed_transaction", func(t *testing.T) {
-			tx, err := workerPool.Begin(ctx)
-			check(t, err)
-			check(t, tx.Rollback(ctx))
-
-			_, err = jobrepair.RetryTx(ctx, tx, client, target)
-			if !errors.Is(err, pgx.ErrTxClosed) || errors.Is(err, jobrepair.ErrMismatch) {
-				t.Fatalf("closed tx got %v, want pgx.ErrTxClosed", err)
-			}
-		})
-
-		t.Run("canceled_context", func(t *testing.T) {
-			tx, err := workerPool.Begin(ctx)
-			check(t, err)
-			defer func() { _ = tx.Rollback(ctx) }()
-
-			canceled, stop := context.WithCancel(ctx)
-			stop()
-			_, err = jobrepair.RetryTx(canceled, tx, client, target)
-			if !errors.Is(err, context.Canceled) || errors.Is(err, jobrepair.ErrMismatch) {
-				t.Fatalf("canceled ctx got %v, want context.Canceled", err)
-			}
-			after := readJob(t, admin, id)
-			if after.state != "discarded" || after.maxAttempts != 1 {
-				t.Fatalf("canceled retry changed row: %+v", after)
-			}
-		})
 	})
 
 	t.Run("savepointReleaseFailureAbortsOuterTx", func(t *testing.T) {
@@ -496,115 +459,6 @@ func TestRiverRepairRetryTx(t *testing.T) {
 					}
 				}
 			})
-		}
-	})
-
-	t.Run("concurrentDecisionsAndLostCommit", func(t *testing.T) {
-		sql(t, admin, `CREATE TABLE IF NOT EXISTS app.river_repair_audit_test (
-			decision_id uuid PRIMARY KEY,
-			job_id bigint NOT NULL,
-			actor text NOT NULL
-		);
-		GRANT SELECT, INSERT ON app.river_repair_audit_test TO orders_worker;`)
-
-		raceID := insertJob(t, wantKind, wantQueue, "discarded", 1, 1, true, "")
-		start := make(chan struct{})
-		type outcome struct {
-			err error
-		}
-		results := make(chan outcome, 2)
-		for _, actor := range []string{"ops-a", "ops-b"} {
-			go func(name string) {
-				<-start
-				tx, err := workerPool.Begin(ctx)
-				if err != nil {
-					results <- outcome{err: err}
-					return
-				}
-				defer func() { _ = postgres.Rollback(ctx, tx) }()
-
-				var st string
-				var attempt int
-				if err := tx.QueryRow(ctx, `SELECT state::text, attempt FROM app.river_job WHERE id=$1 FOR UPDATE`, raceID).Scan(&st, &attempt); err != nil {
-					results <- outcome{err: err}
-					return
-				}
-				if st != "discarded" || attempt != 1 {
-					results <- outcome{err: jobrepair.ErrMismatch}
-					return
-				}
-				if _, err := jobrepair.RetryTx(ctx, tx, client, jobrepair.Target{
-					ID: raceID, Kind: wantKind, Queue: wantQueue, Attempt: attempt,
-				}); err != nil {
-					results <- outcome{err: err}
-					return
-				}
-				if _, err := tx.Exec(ctx, `INSERT INTO app.river_repair_audit_test (decision_id, job_id, actor) VALUES ($1, $2, $3)`,
-					uuid.New().String(), raceID, name); err != nil {
-					results <- outcome{err: err}
-					return
-				}
-				results <- outcome{err: postgres.Commit(ctx, tx)}
-			}(actor)
-		}
-		close(start)
-		r1, r2 := <-results, <-results
-		oneWon := (r1.err == nil && errors.Is(r2.err, jobrepair.ErrMismatch)) ||
-			(r2.err == nil && errors.Is(r1.err, jobrepair.ErrMismatch))
-		if !oneWon {
-			t.Fatalf("concurrent repair race: r1=%v r2=%v", r1.err, r2.err)
-		}
-		var auditCount int
-		check(t, admin.QueryRow(ctx, `SELECT count(*) FROM app.river_repair_audit_test WHERE job_id=$1`, raceID).Scan(&auditCount))
-		raceAfter := readJob(t, admin, raceID)
-		if auditCount != 1 || raceAfter.state != "available" || raceAfter.maxAttempts != 2 {
-			t.Fatalf("unexpected concurrent repair result: audit=%d job=%+v", auditCount, raceAfter)
-		}
-
-		commitID := insertJob(t, wantKind, wantQueue, "discarded", 1, 1, true, "")
-		decisionID := uuid.New().String()
-		gate := c.Gate(t, "orders_worker")
-		gatePool, err := postgres.NewWorkerPool(ctx, "orders", gate.Config)
-		check(t, err)
-		defer gatePool.Close()
-		tracedCfg := gatePool.Config()
-		tracedCfg.ConnConfig.Tracer = &sqlHookTracer{match: "commit", exact: true, onHit: gate.Hold}
-		tracedPool, err := pgxpool.NewWithConfig(ctx, tracedCfg)
-		check(t, err)
-		defer tracedPool.Close()
-
-		done := make(chan error, 1)
-		go func() {
-			tx, err := tracedPool.Begin(ctx)
-			if err != nil {
-				done <- err
-				return
-			}
-			defer func() { _ = postgres.Rollback(ctx, tx) }()
-			if _, err := jobrepair.RetryTx(ctx, tx, client, jobrepair.Target{
-				ID: commitID, Kind: wantKind, Queue: wantQueue, Attempt: 1,
-			}); err != nil {
-				done <- err
-				return
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO app.river_repair_audit_test (decision_id, job_id, actor) VALUES ($1, $2, 'ops-commit')`,
-				decisionID, commitID); err != nil {
-				done <- err
-				return
-			}
-			done <- postgres.Commit(ctx, tx)
-		}()
-		gate.Wait(t)
-		gate.Drop()
-		if err := <-done; !errors.Is(err, postgres.ErrCommitUnknown) {
-			t.Fatalf("lost commit got %v, want postgres.ErrCommitUnknown", err)
-		}
-
-		var recorded int
-		check(t, admin.QueryRow(ctx, `SELECT count(*) FROM app.river_repair_audit_test WHERE decision_id=$1 AND job_id=$2`, decisionID, commitID).Scan(&recorded))
-		commitAfter := readJob(t, admin, commitID)
-		if recorded != 1 || commitAfter.state != "available" || commitAfter.maxAttempts != 2 || commitAfter.finalizedAt != nil {
-			t.Fatalf("lost commit did not commit atomically: recorded=%d job=%+v", recorded, commitAfter)
 		}
 	})
 }

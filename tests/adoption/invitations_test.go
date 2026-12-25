@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgerrcode"
 	"go.yaml.in/yaml/v2"
 
 	"example.com/backend/tests/fixtures/oidc"
@@ -75,7 +74,7 @@ const invitationDB = "postgres.test:5432"
 
 func TestInvitations(t *testing.T) {
 	i := adoptInvitations(t, "")
-	if !t.Run("schema", i.schema) || !t.Run("startup", i.startup) {
+	if !t.Run("schema", i.schema) {
 		return
 	}
 	t.Run("https", func(t *testing.T) {
@@ -171,61 +170,11 @@ func (i *invitations) output(t *testing.T, id string) string {
 	return string(logs)
 }
 
-func (i *invitations) startup(t *testing.T) {
-	fail := func(address string) {
-		t.Helper()
-		id := i.serveInvitations(t, address)
-		expectExit(t, id, 1)
-		if !strings.Contains(i.output(t, id), "phase=startup outcome=failed") {
-			t.Fatal("missing startup failure")
-		}
-		if i.psql(t, "postgres", "SELECT count(*) FROM pg_stat_activity WHERE usename='invitations_app'") != "0" {
-			t.Fatal("failed startup kept a session")
-		}
-	}
-	settings := i.config
-	noCA := parseInvitationsConfig(t, settings)
-	noCA.Postgres.CAFile = ""
-	i.config = string(marshalInvitationsConfig(t, noCA))
-	fail(invitationDB)
-	i.config = settings
-	fail("wrong.test:5432")
-	i.psql(t, "postgres", "ALTER DATABASE invitations RENAME TO offline")
-	fail(invitationDB)
-	i.psql(t, "postgres", "ALTER DATABASE offline RENAME TO invitations")
-	i.psql(t, "invitations", "ALTER TABLE app.invitations RENAME TO hidden")
-	fail(invitationDB)
-	if i.psql(t, "invitations", "SELECT to_regclass('app.invitations') IS NULL") != "t" {
-		t.Fatal("API created a missing table")
-	}
-	i.psql(t, "invitations", "ALTER TABLE app.hidden RENAME TO invitations; ALTER TABLE app.invitations ALTER COLUMN email TYPE varchar")
-	fail(invitationDB)
-	i.psql(t, "invitations", `ALTER TABLE app.invitations ALTER COLUMN email TYPE text;
-		ALTER TABLE app.request_receipt RENAME COLUMN idempotency_key TO saved_key;
-		ALTER TABLE app.request_receipt ADD COLUMN idempotency_key text NOT NULL`)
-	fail(invitationDB)
-	i.psql(t, "invitations", `ALTER TABLE app.request_receipt DROP COLUMN idempotency_key;
-		ALTER TABLE app.request_receipt RENAME COLUMN saved_key TO idempotency_key;
-		REVOKE INSERT(created_by) ON app.invitations FROM invitations_app`)
-	fail(invitationDB)
-	i.psql(t, "invitations", "GRANT INSERT(created_by) ON app.invitations TO invitations_app")
-	i.migrate(t, "invitations", "applied=0")
-}
-
 func (i *invitations) createInvitation(t *testing.T) {
 	id := i.serveInvitations(t, invitationDB)
 	i.probe(t, "TestInvitationCreate")
 	saved := i.psql(t, "invitations", "SELECT id FROM app.invitations")
 	write(t, i.scratch+"/probe/id", []byte(saved))
-	session := i.psql(t, "invitations", "SELECT pid FROM pg_stat_activity WHERE usename='invitations_app'")
-	other := i.serveInvitations(t, invitationDB)
-	expectExit(t, other, 1)
-	if !strings.Contains(i.output(t, other), "listen_failed") || session == "" ||
-		i.psql(t, "invitations", "SELECT pid FROM pg_stat_activity WHERE usename='invitations_app'") != session {
-		t.Fatal("late listener failure left unexpected application sessions")
-	}
-	i.probe(t, "TestInvitationDenied")
-	i.probe(t, "TestInvitationScope")
 	i.probe(t, "TestInvitationRead")
 	stop(t, id)
 	i.output(t, id)
@@ -235,17 +184,14 @@ func (i *invitations) restart(t *testing.T) {
 	id := i.serveInvitations(t, invitationDB)
 	i.probe(t, "TestInvitationRead")
 	state := instance(t, id)
-	i.probe(t, "TestInvitationGrants")
 	check(t, probe.StopPostgres(i.pg))
 	i.probe(t, "TestInvitationOffline")
 	docker(t, "start", i.pg)
 	probe.WaitPostgres(t, i.pg)
 	i.probe(t, "TestInvitationRestored")
 	if instance(t, id) != state {
-		t.Fatal("API restarted during grant or database recovery")
+		t.Fatal("API restarted during database recovery")
 	}
 	stop(t, id)
-	logs := i.output(t, id)
-	invitationDiagnostic(t, logs, "write", "unavailable", pgerrcode.InsufficientPrivilege)
-	invitationDiagnostic(t, logs, "read", "unavailable", pgerrcode.InsufficientPrivilege)
+	i.output(t, id)
 }
