@@ -27,6 +27,14 @@ type displayNote struct {
 	Revision int64  `json:"revision"`
 }
 
+type cacheDisposition uint8
+
+const (
+	cacheBypass cacheDisposition = iota
+	cacheRefill
+	cacheHit
+)
+
 type Preview struct {
 	notes    Notes
 	cache    *redis.Client
@@ -52,6 +60,9 @@ func (p *Preview) isDraining() bool {
 	return p.draining != nil && p.draining()
 }
 
+// Wait joins shared loads and their cache writes, including work that continues
+// after Show returns on cancellation. Call Wait after stopping admission to
+// Show and draining its callers.
 func (p *Preview) Wait() {
 	if p != nil {
 		p.inFlight.Wait()
@@ -69,8 +80,8 @@ func (p *Preview) Show(ctx context.Context, id int64, allowed func() bool) (Note
 		return Note{}, err
 	}
 	key := displayKey(p.notes.SpaceID, id)
-	note, hit, fill := p.getCached(ctx, key, id)
-	if hit {
+	note, disposition := p.getCached(ctx, key, id)
+	if disposition == cacheHit {
 		if !allowed() {
 			return Note{}, ErrPermission
 		}
@@ -91,12 +102,8 @@ func (p *Preview) Show(ctx context.Context, id int64, allowed func() bool) (Note
 		if err != nil {
 			return Note{}, err
 		}
-		if fill && p.cache != nil && !p.isDraining() {
-			if raw, err := json.Marshal(displayNote{ID: id, Title: loaded.Title, Revision: loaded.Revision}); err == nil {
-				setCtx, setCancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
-				_ = p.cache.Set(setCtx, key, raw, displayTTL).Err()
-				setCancel()
-			}
+		if disposition == cacheRefill && !p.isDraining() {
+			p.setCached(ctx, key, id, loaded)
 		}
 		return loaded, nil
 	})
@@ -126,25 +133,35 @@ func (p *Preview) Show(ctx context.Context, id int64, allowed func() bool) (Note
 	}
 }
 
-func (p *Preview) getCached(ctx context.Context, key string, id int64) (note Note, hit, fill bool) {
+func (p *Preview) getCached(ctx context.Context, key string, id int64) (Note, cacheDisposition) {
 	if p.cache == nil {
-		return Note{}, false, false
+		return Note{}, cacheBypass
 	}
 	getCtx, cancel := context.WithTimeout(ctx, getTimeout)
 	defer cancel()
 	raw, err := p.cache.Get(getCtx, key).Bytes()
 	if errors.Is(err, redis.Nil) {
-		return Note{}, false, true
+		return Note{}, cacheRefill
 	}
 	if err != nil {
-		return Note{}, false, false
+		return Note{}, cacheBypass
 	}
 	var cached displayNote
 	if json.Unmarshal(raw, &cached, json.RejectUnknownMembers(true)) == nil &&
 		cached.ID == id && cached.Revision > 0 && validTitle(cached.Title) {
-		return Note{Title: cached.Title, Revision: cached.Revision}, true, false
+		return Note{Title: cached.Title, Revision: cached.Revision}, cacheHit
 	}
-	return Note{}, false, true
+	return Note{}, cacheRefill
+}
+
+func (p *Preview) setCached(ctx context.Context, key string, id int64, note Note) {
+	raw, err := json.Marshal(displayNote{ID: id, Title: note.Title, Revision: note.Revision})
+	if err != nil {
+		return
+	}
+	setCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
+	defer cancel()
+	_ = p.cache.Set(setCtx, key, raw, displayTTL).Err()
 }
 
 func (p *Preview) Invalidate(ctx context.Context, id int64, result EditResult) {

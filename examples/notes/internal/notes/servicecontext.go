@@ -83,6 +83,9 @@ func (s *ServiceContext) Ready(parent context.Context) bool {
 	return s.Notes.Check(ctx) == nil
 }
 
+// Close waits for shared preview work that continues after request cancellation,
+// then closes the cache and database. Stop request admission and drain handlers
+// before calling Close.
 func (s *ServiceContext) Close() error {
 	if s == nil {
 		return nil
