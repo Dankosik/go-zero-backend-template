@@ -6,7 +6,7 @@ These records capture lasting architectural choices, ownership boundaries, and r
 
 | Decision | Summary |
 | --- | --- |
-| [001 · Go stdlib foundation](001-stdlib-foundation.md) | Build deep standard platform bricks over Go stdlib, mature libraries, and official SDKs without an umbrella or custom framework. |
+| [001 · Go stdlib foundation](001-stdlib-foundation.md) | Combine independent standard bricks (Layer 1) with a thin assembly chassis (Layer 2) over Go stdlib, mature libraries, and official SDKs—no umbrella framework or custom engines. |
 | [003 · Source ownership](003-distribution.md) | Products copy the full platform library and own it directly with binary-level modularity—no central SDK, custom generator, or template compatibility contract. |
 | [004 · Contracts and identity](004-contracts.md) | Own OpenAPI (HTTP) and Protobuf (RPC/events) contracts with standard generators; separate user auth, browser sessions, service mTLS, delegation, and replay checks. |
 | [005 · Durable delivery](005-delivery-profile.md) | Use PostgreSQL, River, NATS JetStream, and Transactional Inbox for durable jobs and independent events (supersedes provisional ADR 002). |

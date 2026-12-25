@@ -9,11 +9,11 @@ Backends built from this repository copy the full platform source ([ADR 003](../
 | Layer | Owns | Delegates |
 | --- | --- | --- |
 | Business services | Use cases, data schema, transaction boundaries, permissions, OpenAPI/Protobuf contracts, freshness rules, event meaning | Transport plumbing, pool lifecycle, scheduling mechanics, signal redaction |
-| Reusable patterns | Cross-technology coordination (atomic enqueue, replay election, deduplication, thin SaaS adapters, recovery hooks) | Business rules, payload schemas, operator approvals |
-| Platform bricks | Hardened stdlib HTTP and gRPC serving, fail-closed auth wiring, strict exact-case config, standard OTel and redacted logging, specialist database/cache/broker clients | Product policy, deployment credentials |
+| Assembly chassis (Layer 2) | Opinionated process runners (API, worker, relay, subscriber, migrator) and cross-brick workflow orchestrators (atomic enqueue, receipt-based replay election, deduplication, transactional redrive, route policy guards) | Business rules, payload schemas, custom non-standard flows, operational remediation |
+| Standard bricks (Layer 1) | Independent fail-closed primitives over stdlib and mature libraries (HTTP and gRPC serving, auth trust, strict exact-case config, standard OTel and redacted logging, specialist database/cache/broker/SaaS clients) | Cross-brick assembly, product policy, deployment credentials |
 | Backend delivery | Contract generation, static/boundary checks, tests, container build inputs, portable observability definitions | Provisioning, hosting, secrets, backups, rollouts, paging |
 
-Not wiring a capability removes its startup requirements and credentials: a stateless HTTP service needs no database, cache, or broker, and a database-backed API with local jobs needs no message broker.
+**Dependency direction:** Layer 2 composes Layer 1; Layer 1 never imports Layer 2. Any service or route with non-standard semantics can bypass Layer 2 and call Layer 1 directly. Not wiring a capability removes its startup requirements and credentials: a stateless HTTP service needs no database, cache, or broker, and a database-backed API with local jobs needs no message broker.
 
 ## Conceptual service layout
 
