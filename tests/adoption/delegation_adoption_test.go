@@ -30,7 +30,7 @@ func TestDelegationAdoption(t *testing.T) {
 		"examples/invitations/rpc",
 		"examples/booking/internal/api",
 		"examples/booking/internal/svc",
-		"examples/booking/migrations",
+		"examples/booking/schema/migrations",
 		"examples/booking/rpc",
 	} {
 		check(t, os.CopyFS(dir+"/"+tree, os.DirFS(root+"/"+tree)))

@@ -24,6 +24,7 @@ import (
 
 	"example.com/backend/examples/booking"
 	bookingsvc "example.com/backend/examples/booking/internal/svc"
+	bookingschema "example.com/backend/examples/booking/schema"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
@@ -50,7 +51,7 @@ func newOffice(t *testing.T, dsn string) office {
 	t.Helper()
 	ctx := t.Context()
 	owner := identitytest.Pool(t, dsn)
-	identitytest.Apply(t, owner, "examples/booking/migrations/00001_booking.sql")
+	identitytest.Apply(t, owner, "examples/booking/schema/migrations/00001_booking.sql")
 	p, trust := issuer(t)
 	_, err := owner.Exec(ctx, `WITH people AS (
 		INSERT INTO customers (issuer, subject)
@@ -526,7 +527,7 @@ func TestBookingProtectedBoundary(t *testing.T) {
 	cluster.Prepare(t, "booking", "app")
 	applied, err := migrate.Run(t.Context(), migrate.Options{
 		Owner: "booking", Roles: []string{"app"},
-		Migrations: booking.MigrationsFS, VerifySQL: booking.VerifySQL,
+		Migrations: bookingschema.MigrationsFS, VerifySQL: bookingschema.VerifySQL,
 		Config: cluster.Config("booking_migrator"),
 	})
 	check(t, err)

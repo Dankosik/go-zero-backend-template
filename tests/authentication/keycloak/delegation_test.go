@@ -499,7 +499,7 @@ func TestKeycloakDelegation(t *testing.T) {
 	}
 	ctx := t.Context()
 	pool := identitytest.Pool(t, dsn)
-	identitytest.Apply(t, pool, "examples/booking/migrations/00001_booking.sql")
+	identitytest.Apply(t, pool, "examples/booking/schema/migrations/00001_booking.sql")
 	schema := pool.Config().ConnConfig.RuntimeParams["search_path"]
 
 	k := start(t, http.NotFoundHandler())

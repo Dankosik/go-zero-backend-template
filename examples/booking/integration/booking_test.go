@@ -55,7 +55,7 @@ func newBookingSiteEnv(t *testing.T, dsn string) *bookingSiteEnv {
 	t.Helper()
 	pool := identitytest.Pool(t, dsn)
 	const sqlDir = "internal/platform/identity/browser/"
-	identitytest.Apply(t, pool, sqlDir+"schema.sql", "examples/booking/migrations/00001_booking.sql")
+	identitytest.Apply(t, pool, sqlDir+"schema.sql", "examples/booking/schema/migrations/00001_booking.sql")
 	p, trust := issuer(t)
 	key := make([]byte, 32)
 	_, err := rand.Read(key)

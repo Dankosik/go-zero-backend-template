@@ -645,7 +645,7 @@ func TestOpenTrustDistinguishesConfigFromProviderOutageAndSupportsSystemCA(t *te
 		"empty_ca":         {Issuer: iss.URL, CAFile: ""},
 		"blank_ca":         {Issuer: iss.URL, CAFile: "   "},
 		"padded_system_ca": {Issuer: iss.URL, CAFile: " system "},
-		"bad_clock_skew":   {Issuer: iss.URL, CAFile: caFile, ClockSkew: 3 * time.Minute},
+		"bad_clock_skew":   {Issuer: iss.URL, CAFile: caFile, ClockSkewMillis: (3 * time.Minute).Milliseconds()},
 		"bad_allowed_alg":  {Issuer: iss.URL, CAFile: caFile, AllowedAlgs: []string{"HS256"}},
 	} {
 		t.Run("validate_"+name, func(t *testing.T) {
@@ -867,5 +867,45 @@ func TestTrustIgnoresAmbientProxy(t *testing.T) {
 	}
 	if proxyHits.Load() != 1 || issuerHits.Load() != 2 {
 		t.Fatalf("expected direct discovery+JWKS fetch: proxy=%d issuer=%d", proxyHits.Load(), issuerHits.Load())
+	}
+}
+
+func TestTrustSourceJSONRoundTrip(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		src  identity.TrustSource
+	}{
+		{
+			name: "zero_clock_skew",
+			src: identity.TrustSource{
+				Issuer: "https://auth.example.test",
+				CAFile: "system",
+			},
+		},
+		{
+			name: "explicit_clock_skew",
+			src: identity.TrustSource{
+				Issuer:          "https://auth.example.test",
+				CAFile:          "system",
+				ClockSkewMillis: 45_000,
+				AllowedAlgs:     []string{"ES256", "EdDSA"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw, err := json.Marshal(tc.src)
+			if err != nil {
+				t.Fatalf("json.Marshal(TrustSource): %v", err)
+			}
+			var got identity.TrustSource
+			if err := json.Unmarshal(raw, &got); err != nil {
+				t.Fatalf("json.Unmarshal(TrustSource): %v (raw=%s)", err, raw)
+			}
+			if got.Issuer != tc.src.Issuer || got.CAFile != tc.src.CAFile || got.ClockSkewMillis != tc.src.ClockSkewMillis {
+				t.Fatalf("round-trip mismatch: got=%+v want=%+v", got, tc.src)
+			}
+		})
 	}
 }

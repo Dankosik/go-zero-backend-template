@@ -212,7 +212,7 @@ func newBookingDelegationEnv(t *testing.T) *bookingDelegationEnv {
 	dsn := setupDatabase(t)
 	ctx := t.Context()
 	owner := identitytest.Pool(t, dsn)
-	identitytest.Apply(t, owner, "examples/booking/migrations/00001_booking.sql")
+	identitytest.Apply(t, owner, "examples/booking/schema/migrations/00001_booking.sql")
 
 	provider := identitytest.New(t, "booking-web", "booking-portal", "booking.read booking.write")
 	provider.EnableTokenExchange("booking-portal", bookingPortalSecret, 90*time.Second, "booking-rpc")

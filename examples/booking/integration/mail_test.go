@@ -35,6 +35,7 @@ import (
 	"example.com/backend/examples/booking/jobs/producer"
 	bookingrpc "example.com/backend/examples/booking/rpc"
 	"example.com/backend/examples/booking/rpc/gen/bookingv1"
+	bookingschema "example.com/backend/examples/booking/schema"
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/jobs"
@@ -184,8 +185,8 @@ func newBookingMailEnv(t *testing.T, rooms []string) *bookingMailEnv {
 	cluster.Prepare(t, "booking", "app,worker")
 	applied, err := migrate.Run(t.Context(), migrate.Options{
 		Owner: "booking", Roles: []string{"app", "worker"}, River: jobsmigrate.River{},
-		Migrations: booking.MigrationsFS, ExtraMigrations: []fs.FS{bookingjobs.MigrationsFS},
-		VerifySQL: booking.VerifySQL, ExtraVerifySQL: []string{bookingjobs.VerifySQL},
+		Migrations: bookingschema.MigrationsFS, ExtraMigrations: []fs.FS{bookingjobs.MigrationsFS},
+		VerifySQL: bookingschema.VerifySQL, ExtraVerifySQL: []string{bookingjobs.VerifySQL},
 		Config: cluster.Config("booking_migrator"),
 	})
 	check(t, err)

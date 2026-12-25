@@ -49,11 +49,11 @@ var (
 
 // TrustSource configures an OIDC/OAuth2 trust anchor from external service configuration.
 type TrustSource struct {
-	Issuer      string        `json:"Issuer" yaml:"Issuer"`
-	CAFile      string        `json:"CAFile" yaml:"CAFile"`
-	JWKSURL     string        `json:"JWKSURL,omitempty" yaml:"JWKSURL,omitempty"`
-	ClockSkew   time.Duration `json:"ClockSkew,omitempty" yaml:"ClockSkew,omitempty"`
-	AllowedAlgs []string      `json:"AllowedAlgs,omitempty" yaml:"AllowedAlgs,omitempty"`
+	Issuer          string   `json:"Issuer" yaml:"Issuer"`
+	CAFile          string   `json:"CAFile" yaml:"CAFile"`
+	JWKSURL         string   `json:"JWKSURL,omitempty" yaml:"JWKSURL,omitempty"`
+	ClockSkewMillis int64    `json:"ClockSkewMillis,omitempty" yaml:"ClockSkewMillis,omitempty"`
+	AllowedAlgs     []string `json:"AllowedAlgs,omitempty" yaml:"AllowedAlgs,omitempty"`
 }
 
 // LogValue redacts TrustSource to avoid disclosing CA paths or issuer internals in structured logs.
@@ -70,7 +70,7 @@ func (s TrustSource) Validate() error {
 	if s.JWKSURL != "" && !validHTTPSURL(s.JWKSURL) {
 		return fmt.Errorf("identity JWKS URL must be a canonical HTTPS URL: %w", ErrConfig)
 	}
-	if s.ClockSkew < 0 || s.ClockSkew > maxClockSkew {
+	if s.ClockSkewMillis < 0 || s.ClockSkewMillis > maxClockSkew.Milliseconds() {
 		return fmt.Errorf("identity clock skew must be between 0 and %s: %w", maxClockSkew, ErrConfig)
 	}
 	if _, err := parseAllowedAlgs(s.AllowedAlgs); err != nil {
@@ -93,7 +93,7 @@ func OpenTrust(src TrustSource) (*Trust, error) {
 		Issuer:          src.Issuer,
 		Roots:           roots,
 		JWKSURL:         src.JWKSURL,
-		ClockSkew:       src.ClockSkew,
+		ClockSkew:       time.Duration(src.ClockSkewMillis) * time.Millisecond,
 		AllowedAlgs:     src.AllowedAlgs,
 		Timeout:         defaultTrustTimeout,
 		MaxBytes:        defaultTrustMaxBytes,
