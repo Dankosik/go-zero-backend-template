@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
-	"encoding/base64"
 	"errors"
 	"net/http"
 	"net/url"
@@ -49,14 +48,13 @@ type Config struct {
 }
 
 type Server struct {
-	cfg        Config
-	trust      *identity.Trust
-	pool       *pgxpool.Pool
-	accounts   Accounts
-	oauth      oauth2.Config
-	aeads      map[string]cipher.AEAD
-	client     *http.Client
-	revokeAuth string
+	cfg      Config
+	trust    *identity.Trust
+	pool     *pgxpool.Pool
+	accounts Accounts
+	oauth    oauth2.Config
+	aeads    map[string]cipher.AEAD
+	client   *http.Client
 }
 
 func New(cfg Config, trust *identity.Trust, pool *pgxpool.Pool, accounts Accounts) (*Server, error) {
@@ -121,12 +119,10 @@ func New(cfg Config, trust *identity.Trust, pool *pgxpool.Pool, accounts Account
 	}
 	client := trust.Client()
 	client.Timeout = 0
-	creds := url.QueryEscape(cfg.ClientID) + ":" + url.QueryEscape(cfg.ClientSecret)
 	base := trust.Issuer() + "/protocol/openid-connect/"
 	return &Server{
 		cfg: cfg, trust: trust, pool: pool, accounts: accounts,
 		aeads: aeads, client: client,
-		revokeAuth: "Basic " + base64.StdEncoding.EncodeToString([]byte(creds)),
 		oauth: oauth2.Config{
 			ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret,
 			RedirectURL: cfg.Origin + callbackPath,

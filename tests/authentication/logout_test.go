@@ -514,10 +514,9 @@ func testBackchannelBodyTimeoutReturns408(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(router.Serve))
+	srv := httptest.NewTestServer(t, http.HandlerFunc(router.Serve))
 	srv.Config.ReadTimeout = time.Duration(c.TimeoutMillis) * time.Millisecond
 	srv.Start()
-	defer srv.Close()
 
 	conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
 	if err != nil {

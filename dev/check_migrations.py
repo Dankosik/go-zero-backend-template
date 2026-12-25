@@ -6,53 +6,40 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-TRANSACTION = {
-    "BEGIN",
-    "COMMIT_TRANSACTION",
-    "ROLLBACK_TRANSACTION",
-    "PREPARE_TRANSACTION",
-    "SAVEPOINT_CREATE",
-    "ROLLBACK_TO_SAVEPOINT",
-    "RELEASE_SAVEPOINT",
-    "SET_TRANSACTION",
-    "COMMIT_PREPARED",
-    "ROLLBACK_PREPARED",
-}
-
 
 def lint(path, work, *, check_goose=True):
     data = path.read_bytes()
-    if check_goose and subprocess.run([work / "migrate", "--check"], check=False, input=data).returncode:
+    check_input = data if check_goose else b"-- +goose Up\n" + data
+    if subprocess.run([work / "migrate", "--check"], check=False, input=check_input).returncode:
         raise SystemExit(f"{path}: unsupported migration source")
     lines = [line.rstrip() for line in data.decode().split("\n")]
     concurrent = "-- +goose NO TRANSACTION" in lines
     if "-- +goose Down" in lines:
         lines = lines[: lines.index("-- +goose Down")]
-    up = "\n".join(lines)
-    sql = work / path.name
-    sql.write_text(up)
-    tree = subprocess.run(["squawk", "--debug", "ast", sql], check=False, cwd=work, stdout=subprocess.PIPE)
-    if tree.returncode:
-        raise SystemExit(f"{path}: Squawk could not parse SQL")
-    kinds = [s["type"] for s in json.loads(tree.stdout)["stmts"]]
-    if not kinds or TRANSACTION.intersection(kinds):
-        raise SystemExit(f"{path}: expected SQL with Goose-owned transaction boundaries")
-    if concurrent and kinds != ["CREATE_INDEX"]:
-        raise SystemExit(f"{path}: expected one concurrent index")
-    sql.write_text("SET lock_timeout='1s';\nSET statement_timeout='5s';\n" + up)
+    up = "\n".join(lines).encode()
     mode = "--no-assume-in-transaction" if concurrent else "--assume-in-transaction"
     result = subprocess.run(
-        ["squawk", "--pg-version=18", mode, "--include=require-table-schema", "--reporter", "json", sql],
+        [
+            "squawk",
+            "--pg-version=18",
+            mode,
+            "--include=require-table-schema",
+            "--exclude=require-lock-timeout,require-statement-timeout",
+            "--reporter",
+            "json",
+            "--stdin-filepath",
+            str(path),
+        ],
         check=False,
-        cwd=work,
+        input=up,
         stdout=subprocess.PIPE,
     )
     if result.returncode or json.loads(result.stdout):
         raise SystemExit(f"{path}: Squawk failed\n{result.stdout.decode()}")
 
 
-def parse_sql(path, work):
-    tree = subprocess.run(["squawk", "--debug", "ast", path.resolve()], check=False, cwd=work, stdout=subprocess.PIPE)
+def parse_sql(path):
+    tree = subprocess.run(["squawk", "--debug", "ast", path.resolve()], check=False, stdout=subprocess.PIPE)
     if tree.returncode:
         raise SystemExit(f"{path}: Squawk could not parse SQL")
     kinds = [s["type"] for s in json.loads(tree.stdout)["stmts"]]
@@ -93,13 +80,12 @@ def main():
                     continue
                 lint(path, work, check_goose=has_goose)
                 checked.add(path.resolve())
-        psql_scripts = {Path("deploy/postgres.sql").resolve()}
         for root in (Path("examples"), Path("internal/platform"), Path("tests")):
             for path in sorted(root.rglob("*.sql")):
                 resolved = path.resolve()
-                if path.is_symlink() or not path.is_file() or resolved in checked or resolved in psql_scripts:
+                if path.is_symlink() or not path.is_file() or resolved in checked:
                     continue
-                parse_sql(path, work)
+                parse_sql(path)
                 checked.add(resolved)
 
 

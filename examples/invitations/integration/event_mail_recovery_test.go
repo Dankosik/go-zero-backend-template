@@ -287,10 +287,7 @@ func TestEventMailReconcileAndRedrive(t *testing.T) {
 	check(t, err)
 	sourceCfgPath := filepath.Join(certDir, "mail-source.yaml")
 	check(t, os.WriteFile(sourceCfgPath, sourceCfgRaw, 0o600))
-	rpcProc := &childProc{cmd: exec.Command(sourceBin, "-f", sourceCfgPath)}
-	rpcProc.cmd.Stdout, rpcProc.cmd.Stderr = &rpcProc.logs, &rpcProc.logs
-	check(t, rpcProc.cmd.Start())
-	t.Cleanup(func() { rpcProc.stop(t) })
+	_ = startChildProc(t, nil, sourceBin, "-f", sourceCfgPath)
 
 	workerConn, err := rpcclient.ConnectWorkerTLS("invitations", 64<<10,
 		rpcclient.Target{Target: rpcAddr, TimeoutMillis: 1500},

@@ -1,7 +1,6 @@
 package mailtemplate
 
 import (
-	"bytes"
 	"errors"
 	htmltmpl "html/template"
 	"io/fs"
@@ -111,7 +110,7 @@ func (s *Set) Render(name string, version int64, data any) (Rendered, error) {
 	if !ok {
 		return Rendered{}, ErrUnknown
 	}
-	var subjBuf, textBuf, htmlBuf bytes.Buffer
+	var subjBuf, textBuf, htmlBuf strings.Builder
 	if err := e.subject.Execute(&subjBuf, data); err != nil {
 		return Rendered{}, ErrInvalid
 	}

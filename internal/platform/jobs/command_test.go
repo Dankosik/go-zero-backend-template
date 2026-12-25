@@ -28,6 +28,8 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 
+	jobtelemetry "example.com/backend/internal/platform/jobs/internal/telemetry"
+	"example.com/backend/internal/platform/jobs/jobstest"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/postgrestest"
 	"example.com/backend/internal/platform/runtime/oteltest"
@@ -131,10 +133,9 @@ func collectPoolMetricNames(t *testing.T, reader *sdkmetric.ManualReader) map[st
 
 func startWorkerCollector(t *testing.T, handler http.HandlerFunc) (endpoint, caFile string) {
 	t.Helper()
-	srv := httptest.NewUnstartedServer(handler)
+	srv := httptest.NewTestServer(t, handler)
 	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
 	srv.StartTLS()
-	t.Cleanup(srv.Close)
 	caFile = filepath.Join(t.TempDir(), "collector-ca.pem")
 	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
 		t.Fatal(err)
@@ -430,9 +431,9 @@ func TestServeWithTelemetryFlushOrderAndBoundedOutageShutdown(t *testing.T) {
 			func(c *Config) *telemetry.Config { return c.Telemetry },
 			func(ctx context.Context, pool *pgxpool.Pool, _ Config) error {
 				poolRef.Store(pool)
-				_, span := otel.Tracer(jobScopeName).Start(ctx, "worker.shutdown.probe")
+				_, span := otel.Tracer(jobtelemetry.ScopeName).Start(ctx, "worker.shutdown.probe")
 				span.End()
-				jobInstruments().attempts.Add(ctx, 1)
+				jobstest.EmitAttemptMetrics(ctx)
 				return nil
 			},
 		)
@@ -493,10 +494,10 @@ func TestServeWithTelemetryFlushOrderAndBoundedOutageShutdown(t *testing.T) {
 			func(c *Config) *telemetry.Config { return c.Telemetry },
 			func(ctx context.Context, pool *pgxpool.Pool, _ Config) error {
 				poolRef = pool
-				spanCtx, span := otel.Tracer(jobScopeName).Start(ctx, "worker.outage.probe")
+				spanCtx, span := otel.Tracer(jobtelemetry.ScopeName).Start(ctx, "worker.outage.probe")
 				span.SetStatus(otelcodes.Error, ErrAccess.Error())
 				span.End()
-				jobInstruments().attempts.Add(spanCtx, 1)
+				jobstest.EmitAttemptMetrics(spanCtx)
 				return ErrAccess
 			},
 		)
@@ -629,10 +630,10 @@ func TestExecuteDrainTimeoutSkipsCleanupAndWritesReason(t *testing.T) {
 		code := execute(t.Context(), []string{"-f", cfgFile}, &stderr, "orders", cfgFile, pgFn, telFn,
 			func(ctx context.Context, pool *pgxpool.Pool, _ Config) error {
 				poolRef = pool
-				spanCtx, span := otel.Tracer(jobScopeName).Start(ctx, "worker.drain.timeout.probe")
+				spanCtx, span := otel.Tracer(jobtelemetry.ScopeName).Start(ctx, "worker.drain.timeout.probe")
 				span.SetStatus(otelcodes.Error, ErrDrainTimeout.Error())
 				span.End()
-				jobInstruments().attempts.Add(spanCtx, 1)
+				jobstest.EmitAttemptMetrics(spanCtx)
 				return ErrDrainTimeout
 			},
 		)

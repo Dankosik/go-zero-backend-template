@@ -36,16 +36,24 @@ func (c counted) GetOffer(ctx context.Context, req *catalogv1.GetOfferRequest) (
 			return nil, status.Error(codes.Unavailable, "counter unavailable")
 		}
 	}
-	for c.hold != "" {
-		if _, err := os.Stat(c.hold); errors.Is(err, fs.ErrNotExist) {
-			break
-		} else if err != nil {
+	if c.hold != "" {
+		if _, err := os.Stat(c.hold); err == nil {
+			ticker := time.NewTicker(5 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-ticker.C:
+				}
+				if _, err := os.Stat(c.hold); errors.Is(err, fs.ErrNotExist) {
+					break
+				} else if err != nil {
+					return nil, status.Error(codes.Unavailable, "hold unavailable")
+				}
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
 			return nil, status.Error(codes.Unavailable, "hold unavailable")
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(5 * time.Millisecond):
 		}
 	}
 	return c.Service.GetOffer(ctx, req)

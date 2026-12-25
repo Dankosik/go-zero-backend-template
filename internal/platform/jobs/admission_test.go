@@ -14,6 +14,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
+	"go.opentelemetry.io/otel"
 
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
@@ -936,4 +937,37 @@ func TestBoundedWorkerMiddlewareReconciliation(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestConfigIncludesTraceMetadataPlugin(t *testing.T) {
+	oteltest.RecordSpans(t)
+	cfg := config()
+	if len(cfg.Plugins) == 0 {
+		t.Fatal("jobs config() has no plugins; want trace metadata plugin")
+	}
+	var insertMW rivertype.JobInsertMiddleware
+	for _, p := range cfg.Plugins {
+		if mw, ok := p.(rivertype.JobInsertMiddleware); ok {
+			insertMW = mw
+			break
+		}
+	}
+	if insertMW == nil {
+		t.Fatalf("jobs config() plugins %T do not include a JobInsertMiddleware", cfg.Plugins)
+	}
+	ctx, span := otel.Tracer("test").Start(local.WithOperationRef(t.Context(), "0123456789abcdef"), "worker-reschedule")
+	defer span.End()
+	params := &rivertype.JobInsertParams{}
+	if _, err := insertMW.InsertMany(ctx, []*rivertype.JobInsertParams{params}, func(context.Context) ([]*rivertype.JobInsertResult, error) {
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]string
+	if err := json.Unmarshal(params.Metadata, &got); err != nil {
+		t.Fatalf("unmarshal metadata %q: %v", params.Metadata, err)
+	}
+	if got["traceparent"] != local.Traceparent(ctx) || got["op_ref"] != "0123456789abcdef" {
+		t.Fatalf("metadata = %v, want traceparent %q and op_ref", got, local.Traceparent(ctx))
+	}
 }

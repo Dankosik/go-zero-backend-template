@@ -2,14 +2,11 @@ package expiry
 
 import (
 	"context"
-	"encoding/json/v2"
 	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
-
-	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 type DraftExpiryCheck struct {
@@ -30,13 +27,6 @@ func Schedule(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], chec
 		return ErrSchedule
 	}
 	opts := &river.InsertOpts{ScheduledAt: deadline}
-	if parent := correlation.Traceparent(ctx); parent != "" {
-		metadata, err := json.Marshal(map[string]string{"traceparent": parent})
-		if err != nil {
-			return ErrSchedule
-		}
-		opts.Metadata = metadata
-	}
 	if _, err := client.InsertTx(ctx, tx, check, opts); err != nil {
 		if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
 			return context.Canceled

@@ -1173,11 +1173,11 @@ func TestInvitationMailRecovery(t *testing.T) {
 		}
 
 		workDir := t.TempDir()
-		failProvider := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		failProvider := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"name":"application_error","message":"` + providerMarker + `"}`))
 		}))
-		defer failProvider.Close()
+		failProvider.StartTLS()
 		failCAPath := filepath.Join(workDir, "fail_ca.crt")
 		check(t, os.WriteFile(failCAPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: failProvider.Certificate().Raw}), 0o600))
 		failKeyPath := filepath.Join(workDir, "fail_key")
@@ -1218,7 +1218,7 @@ func TestInvitationMailRecovery(t *testing.T) {
 
 		blockStarted := make(chan struct{})
 		blockRelease := make(chan struct{})
-		blockingProvider := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		blockingProvider := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			close(blockStarted)
 			select {
 			case <-blockRelease:
@@ -1226,7 +1226,7 @@ func TestInvitationMailRecovery(t *testing.T) {
 			}
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}))
-		defer blockingProvider.Close()
+		blockingProvider.StartTLS()
 		defer close(blockRelease)
 		blockCAPath := filepath.Join(workDir, "block_ca.crt")
 		check(t, os.WriteFile(blockCAPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: blockingProvider.Certificate().Raw}), 0o600))

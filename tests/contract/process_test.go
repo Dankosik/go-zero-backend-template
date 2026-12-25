@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -56,9 +57,20 @@ func address(t *testing.T) string {
 }
 
 type process struct {
-	cmd      *exec.Cmd
-	logs     bytes.Buffer
-	signaled bool
+	cmd    *exec.Cmd
+	cancel context.CancelFunc
+	logs   bytes.Buffer
+}
+
+func newProcess(t *testing.T, name string, args ...string) *process {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 5 * time.Second
+	p := &process{cmd: cmd, cancel: cancel}
+	p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
+	return p
 }
 
 func configYAML(profile, addr, peer string) []byte {
@@ -130,10 +142,9 @@ func start(t *testing.T, bin, addr, peer string) *process {
 	if err := os.WriteFile(path, configYAML("local", addr, peer), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	p := &process{cmd: exec.Command(bin, "-f", path)}
+	p := newProcess(t, bin, "-f", path)
 	p.cmd.Dir = dir
 	p.cmd.Env = []string{}
-	p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
 	if err := p.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -152,10 +163,7 @@ func start(t *testing.T, bin, addr, peer string) *process {
 
 func (p *process) signal(t *testing.T) {
 	t.Helper()
-	p.signaled = true
-	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Errorf("terminate %s: %v", p.cmd.Path, err)
-	}
+	p.cancel()
 }
 
 func (p *process) wait(t *testing.T) {
@@ -163,12 +171,8 @@ func (p *process) wait(t *testing.T) {
 	if p.cmd.ProcessState != nil {
 		return
 	}
-	if !p.signaled {
-		p.signal(t)
-	}
-	guard := time.AfterFunc(5*time.Second, func() { p.cmd.Process.Kill() })
-	defer guard.Stop()
-	if err := p.cmd.Wait(); err != nil {
+	p.cancel()
+	if err := p.cmd.Wait(); err != nil && (!errors.Is(err, context.Canceled) || p.cmd.ProcessState == nil || !p.cmd.ProcessState.Success()) {
 		t.Errorf("%s failed to exit cleanly within 5s: %v", p.cmd.Path, err)
 	}
 }

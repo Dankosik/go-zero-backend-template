@@ -97,7 +97,7 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		}
 		return raw
 	}
-	oidcSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	oidcSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/realms/test/protocol/openid-connect/certs":
 			_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{jwk.Marshal()}})
@@ -120,7 +120,7 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
-	defer oidcSrv.Close()
+	oidcSrv.StartTLS()
 	issuerURL = oidcSrv.URL + "/realms/test"
 
 	roots := x509.NewCertPool()

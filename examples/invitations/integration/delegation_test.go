@@ -53,8 +53,29 @@ import (
 const portalExchangeSecret = "portal-secret-canary"
 
 type childProc struct {
-	cmd  *exec.Cmd
-	logs bytes.Buffer
+	cmd    *exec.Cmd
+	cancel context.CancelFunc
+	logs   bytes.Buffer
+}
+
+func startChildProc(t *testing.T, env []string, name string, args ...string) *childProc {
+	t.Helper()
+	cmdCtx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+	cmd := exec.CommandContext(cmdCtx, name, args...)
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 6 * time.Second
+	p := &childProc{cmd: cmd, cancel: cancel}
+	p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
+	check(t, p.cmd.Start())
+	t.Cleanup(func() {
+		if p.cmd != nil {
+			p.stop(t)
+		}
+	})
+	return p
 }
 
 func (p *childProc) stop(t *testing.T) string {
@@ -62,17 +83,20 @@ func (p *childProc) stop(t *testing.T) string {
 	if p.cmd == nil || p.cmd.Process == nil {
 		return p.logs.String()
 	}
-	_ = p.cmd.Process.Signal(syscall.SIGTERM)
+	p.cancel()
 	return p.wait(t)
 }
 
 func (p *childProc) wait(t *testing.T) string {
 	t.Helper()
-	guard := time.AfterFunc(6*time.Second, func() { _ = p.cmd.Process.Kill() })
-	defer guard.Stop()
-	err := p.cmd.Wait()
+	cmd := p.cmd
+	if cmd == nil {
+		return p.logs.String()
+	}
 	p.cmd = nil
-	if err != nil {
+	defer p.cancel()
+	err := cmd.Wait()
+	if err != nil && (!errors.Is(err, context.Canceled) || cmd.ProcessState == nil || !cmd.ProcessState.Success()) {
 		t.Fatalf("child process exited with error: %v\n%s", err, p.logs.String())
 	}
 	return p.logs.String()
@@ -251,28 +275,20 @@ func TestInvitationsDelegation(t *testing.T) {
 	gate := site.Cluster.Gate(t, "invitations_app")
 	defer gate.Drop()
 	var holdGate atomic.Bool
-	armSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	armSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if holdGate.Load() {
 			gate.Hold()
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer armSrv.Close()
+	armSrv.Start()
 
 	db1 := writeDB("db1.json", gate.Config)
 	db2 := writeDB("db2.json", site.Cluster.Config("invitations_app"))
 
 	startChild := func(t *testing.T, env ...string) *childProc {
-		p := &childProc{cmd: exec.Command(os.Args[0], "-test.run=^TestInvitationsDelegation$")}
-		p.cmd.Env = append(os.Environ(), env...)
-		p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
-		check(t, p.cmd.Start())
-		t.Cleanup(func() {
-			if p.cmd != nil {
-				p.stop(t)
-			}
-		})
-		return p
+		t.Helper()
+		return startChildProc(t, env, os.Args[0], "-test.run=^TestInvitationsDelegation$")
 	}
 
 	rpc1Addr := freeAddress(t)
@@ -728,7 +744,7 @@ func TestInvitationsDelegation(t *testing.T) {
 			}
 		}
 
-		check(t, draining.cmd.Process.Signal(syscall.SIGTERM))
+		draining.cancel()
 		waitPortal(t, addr, http.StatusServiceUnavailable)
 		st, h, body := portalPost(addr, token, opKey, request)
 		checkProblem(t, st, h, body, http.StatusServiceUnavailable, "dependency_unavailable", id)

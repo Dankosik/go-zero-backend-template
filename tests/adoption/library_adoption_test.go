@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"io/fs"
 	"net/http"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -284,18 +286,19 @@ func verifyStandaloneProcess(t *testing.T, product *adoptedStandalone) {
 	write(t, filepath.Join(product.dir, cfgRel), marshalLocalYAML(t, addr))
 
 	logs := &probe.SyncBuffer{}
-	cmd := exec.CommandContext(t.Context(), product.bin, "-f", cfgRel)
+	cmdCtx, stop := context.WithCancel(t.Context())
+	cmd := exec.CommandContext(cmdCtx, product.bin, "-f", cfgRel)
 	cmd.Dir = product.dir
 	cmd.Env = strippedStandaloneEnv(t)
 	cmd.Stdout, cmd.Stderr = logs, logs
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 10 * time.Second
 	check(t, cmd.Start())
-	done := false
-	t.Cleanup(func() {
-		if !done {
-			_ = cmd.Process.Signal(syscall.SIGTERM)
-			_ = cmd.Wait()
-		}
+	waitCmd := sync.OnceValue(func() error {
+		stop()
+		return cmd.Wait()
 	})
+	t.Cleanup(func() { _ = waitCmd() })
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -314,10 +317,7 @@ func verifyStandaloneProcess(t *testing.T, product *adoptedStandalone) {
 		t.Fatalf("POST /v1/double = status=%d body=%s err=%v, want 200 result=10", res.Status, res.Body, res.Err)
 	}
 
-	check(t, cmd.Process.Signal(syscall.SIGTERM))
-	err = cmd.Wait()
-	done = true
-	if err != nil {
+	if err := waitCmd(); err != nil && (!errors.Is(err, context.Canceled) || cmd.ProcessState == nil || !cmd.ProcessState.Success()) {
 		t.Fatalf("%s-standalone did not drain cleanly: %v\n%s", product.name, err, logs.String())
 	}
 }

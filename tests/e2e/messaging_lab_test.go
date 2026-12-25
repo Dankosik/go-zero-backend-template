@@ -211,7 +211,7 @@ func (p *process) listening(t *testing.T, addr string) {
 	t.Helper()
 	await(t, addr, func() bool {
 		p.running(t)
-		conn, err := net.DialTimeout("tcp4", addr, 100*time.Millisecond)
+		conn, err := (&net.Dialer{Timeout: 100 * time.Millisecond}).DialContext(t.Context(), "tcp4", addr)
 		if err != nil {
 			return false
 		}

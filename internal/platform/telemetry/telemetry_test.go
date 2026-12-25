@@ -64,7 +64,7 @@ func writeCertPEM(t *testing.T, cert *x509.Certificate) string {
 func newTLSCollector(t *testing.T, status int) (*httptest.Server, string, *collectorCapture) {
 	t.Helper()
 	capture := &collectorCapture{}
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var reader io.Reader = r.Body
 		if r.Header.Get("Content-Encoding") == "gzip" {
 			gz, err := gzip.NewReader(r.Body)
@@ -81,7 +81,6 @@ func newTLSCollector(t *testing.T, status int) (*httptest.Server, string, *colle
 	}))
 	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
 	srv.StartTLS()
-	t.Cleanup(srv.Close)
 	caFile := writeCertPEM(t, srv.Certificate())
 	return srv, caFile, capture
 }
@@ -431,10 +430,9 @@ func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, msg string
 
 func newLoopbackTLSServer(t *testing.T, tlsCfg *tls.Config, handler http.HandlerFunc) *httptest.Server {
 	t.Helper()
-	srv := httptest.NewUnstartedServer(handler)
+	srv := httptest.NewTestServer(t, handler)
 	srv.TLS = tlsCfg
 	srv.StartTLS()
-	t.Cleanup(srv.Close)
 	return srv
 }
 
@@ -615,6 +613,7 @@ func TestOTLPCollectorRestartRecovery(t *testing.T) {
 		capture.add(r.URL.Path, body)
 		w.WriteHeader(http.StatusOK)
 	}))
+	_ = srv.Listener.Close()
 	srv.Listener = ln2
 	srv.TLS = &tls.Config{
 		MinVersion:   tls.VersionTLS13,

@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -80,9 +79,8 @@ func peerFiles(dir, role string) peer.TLS {
 
 func startProtectedRates(t *testing.T, addr, dir string) *process {
 	t.Helper()
-	p := &process{cmd: exec.Command(os.Args[0], "-test.run=^TestProtectedPeer$")}
+	p := newProcess(t, os.Args[0], "-test.run=^TestProtectedPeer$")
 	p.cmd.Env = append(os.Environ(), "TEST_RATES_ADDRESS="+addr, "TEST_RATES_DIR="+dir)
-	p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
 	if err := p.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

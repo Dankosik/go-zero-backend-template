@@ -89,8 +89,8 @@ func TestPriceRequests(t *testing.T) {
 			}
 		}},
 	)
-	s := httptest.NewServer(mounted(t, nil, routes...))
-	defer s.Close()
+	s := httptest.NewTestServer(t, mounted(t, nil, routes...))
+	client := s.Client()
 	const path = "/v1/prices/42?units=2"
 	const zero = `{"value":0}`
 	const jsonType = "application/json"
@@ -140,7 +140,7 @@ func TestPriceRequests(t *testing.T) {
 		if tc.media != "" {
 			r.Header.Set("Content-Type", tc.media)
 		}
-		res, err := s.Client().Do(r)
+		res, err := client.Do(r)
 		if err != nil {
 			t.Fatal(err)
 		}

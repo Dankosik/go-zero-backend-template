@@ -165,7 +165,7 @@ func connectionConfig(ctx context.Context, owner, user string, cfg Config) (*pgx
 		Host:     cfg.Address,
 		User:     url.User(user),
 		Path:     "/" + owner,
-		RawQuery: strings.ReplaceAll(params.Encode(), "+", "%20"),
+		RawQuery: params.Encode(),
 	}
 	pool, err := pgxpool.ParseConfig(dsn.String())
 	if err != nil {

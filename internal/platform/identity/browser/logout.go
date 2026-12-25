@@ -93,7 +93,7 @@ func (s *Server) revokeRefresh(ctx context.Context, refresh string) {
 		record(ctx, "revocation", "unavailable")
 		return
 	}
-	req.Header.Set("Authorization", s.revokeAuth)
+	req.SetBasicAuth(url.QueryEscape(s.cfg.ClientID), url.QueryEscape(s.cfg.ClientSecret))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := s.client.Do(req)
 	if err != nil {

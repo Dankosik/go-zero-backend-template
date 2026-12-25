@@ -145,10 +145,9 @@ func start(t *testing.T, app http.Handler) *realm {
 	k.pin = base64.StdEncoding.EncodeToString(digest[:])
 	mux := http.NewServeMux()
 	mux.Handle("host.docker.internal/", app)
-	k.Server = httptest.NewUnstartedServer(mux)
+	k.Server = httptest.NewTestServer(t, mux)
 	k.TLS = &tls.Config{Certificates: []tls.Certificate{leaf}}
 	k.StartTLS()
-	t.Cleanup(k.Close)
 	k.origin = strings.Replace(k.URL, "127.0.0.1", "host.docker.internal", 1)
 	adminPass := rand.Text()
 	cmd := exec.CommandContext(t.Context(), "docker", "run", "-d", "--rm", "-p", "127.0.0.1::8080",
