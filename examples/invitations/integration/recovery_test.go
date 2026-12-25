@@ -6,6 +6,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 
 	"example.com/backend/examples/invitations/internal/svc"
@@ -96,6 +99,36 @@ func (zeroWindowTransport) IdempotencyWindow() time.Duration { return 0 }
 
 func (z zeroWindowTransport) Prepare(req mailworker.ProviderRequest) (mailworker.Outbound, error) {
 	return z.inner.Prepare(req)
+}
+
+type dropCommitConn struct {
+	net.Conn
+	arm     *atomic.Bool
+	dropped *atomic.Bool
+}
+
+func (c *dropCommitConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if err == nil && n > 0 && c.arm.CompareAndSwap(true, false) {
+		c.dropped.Store(true)
+		_ = c.Close()
+		return 0, io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+type captureMailWorker struct {
+	*mailworker.Worker
+	errCh chan error
+}
+
+func (c captureMailWorker) Work(ctx context.Context, job *river.Job[mailenqueue.Args]) error {
+	err := c.Worker.Work(ctx, job)
+	select {
+	case c.errCh <- err:
+	default:
+	}
+	return err
 }
 
 func TestInvitationRequiresNewMail(t *testing.T) {
@@ -941,5 +974,117 @@ func TestInvitationDispatch(t *testing.T) {
 			t.Fatal("automatic retry under default scheduling did not record first uncertainty and replayed acceptance")
 		}
 		assertProviderCalls(t, autoDel, 2)
+	})
+
+	t.Run("renderFailedAfterUncertainNeedsReconciliation", func(t *testing.T) {
+		const uncRenderID = "8f5cd30f-cea4-4c33-9bbc-247cd68a0554"
+		uncRenderDel := createInvitationAt(t, ctx, uncRenderID, "unc-render@example.test")
+		holdRetryAt(t, 1, uncRenderDel)
+		mailSrv.QueueFor(uncRenderDel, mailtest.Action{DropAfterAccept: true})
+		runUntilAt(t, client, `SELECT status='uncertain' AND uncertain_since IS NOT NULL FROM app.mail_deliveries WHERE delivery_id=$1`, uncRenderDel)
+		assertProviderCalls(t, uncRenderDel, 1)
+
+		execAt(t, "UPDATE app.mail_deliveries SET template_version=99 WHERE delivery_id=$1", uncRenderDel)
+		releaseRetryAt(t, uncRenderDel)
+		runUntilAt(t, client, `SELECT state='cancelled' AND attempt=2 FROM app.river_job WHERE args->>'delivery_id'=$1`, uncRenderDel)
+
+		var ok bool
+		check(t, admin.QueryRow(ctx, `SELECT d.status='needs_reconciliation' AND d.last_error_code='mail_render_failed'
+			AND d.uncertain_since IS NOT NULL AND d.finalized_at IS NOT NULL AND d.attempt_count=1
+			AND j.state='cancelled' AND j.attempt=2 AND j.errors[2]->>'error'='JobCancelError: mail_render_failed'
+			FROM app.mail_deliveries d JOIN app.river_job j ON j.args->>'delivery_id'=d.delivery_id::text
+			WHERE d.delivery_id=$1`, uncRenderDel).Scan(&ok))
+		if !ok {
+			t.Fatal("render failure after uncertainty did not transition delivery to needs_reconciliation")
+		}
+		assertProviderCalls(t, uncRenderDel, 1)
+	})
+
+	t.Run("lostCommitInTx2ConfirmsAccepted", func(t *testing.T) {
+		const lostTx2ID = "9f5cd30f-cea4-4c33-9bbc-247cd68a0555"
+		lostTx2Del := createInvitationAt(t, ctx, lostTx2ID, "lost-tx2@example.test")
+		var jobID int64
+		check(t, admin.QueryRow(ctx, `SELECT id FROM app.river_job WHERE args->>'delivery_id'=$1`, lostTx2Del).Scan(&jobID))
+
+		var arm, dropped atomic.Bool
+		dropCfg := pool.Config().Copy()
+		baseDial := dropCfg.ConnConfig.DialFunc
+		if baseDial == nil {
+			baseDial = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+		}
+		dropCfg.ConnConfig.DialFunc = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := baseDial(dialCtx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &dropCommitConn{Conn: conn, arm: &arm, dropped: &dropped}, nil
+		}
+		dropPool, err := pgxpool.NewWithConfig(ctx, dropCfg)
+		check(t, err)
+		defer dropPool.Close()
+
+		execAt(t, `CREATE FUNCTION app.pause_tx2_accept() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF NEW.delivery_id = '`+lostTx2Del+`'::uuid AND NEW.status = 'accepted' THEN
+				PERFORM pg_advisory_xact_lock(781);
+			END IF;
+			RETURN NEW;
+		END;
+		$$;
+		CREATE CONSTRAINT TRIGGER pause_tx2_accept AFTER UPDATE ON app.mail_deliveries
+			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION app.pause_tx2_accept();`)
+		defer execAt(t, "DROP TRIGGER IF EXISTS pause_tx2_accept ON app.mail_deliveries; DROP FUNCTION IF EXISTS app.pause_tx2_accept()")
+
+		_, err = lockConn.Exec(ctx, "SELECT pg_advisory_lock(781)")
+		check(t, err)
+		unlock := sync.OnceFunc(func() {
+			cleanup, stop := context.WithTimeout(context.Background(), time.Second)
+			defer stop()
+			_, _ = lockConn.Exec(cleanup, "SELECT pg_advisory_unlock(781)")
+		})
+		defer unlock()
+
+		workErrCh := make(chan error, 1)
+		reg := platform.NewRegistry()
+		reg.SetStopBudget(mailworker.DefaultSoftStop, mailworker.DefaultDrain)
+		platform.Register(reg, mailenqueue.Queue, 1, captureMailWorker{
+			Worker: &mailworker.Worker{
+				Pool:        dropPool,
+				Transport:   client,
+				PrepareTx:   prepare.Prepare,
+				SendTimeout: 2 * time.Second,
+			},
+			errCh: workErrCh,
+		})
+		runCtx, stopRun := context.WithCancel(ctx)
+		runDone := make(chan error, 1)
+		go func() { runDone <- platform.Run(runCtx, pool, reg) }()
+		defer func() {
+			stopRun()
+			check(t, <-runDone)
+		}()
+
+		pgtest.AwaitSQL(t, admin, 5*time.Second, 5*time.Millisecond, `SELECT EXISTS (
+			SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted AND objsubid=1 AND objid=781::oid
+		)`)
+		arm.Store(true)
+		unlock()
+
+		if workErr := <-workErrCh; workErr != nil {
+			t.Fatalf("Work after lost Tx 2 COMMIT returned %v, want nil via confirmAccepted", workErr)
+		}
+		if !dropped.Load() {
+			t.Fatal("test did not drop PostgreSQL COMMIT reply in Tx 2")
+		}
+		var ok bool
+		check(t, admin.QueryRow(ctx, `SELECT d.status='accepted' AND d.provider_replayed=false
+			AND d.provider_message_id IS NOT NULL AND d.last_error_code IS NULL AND d.attempt_count=1
+			AND j.state='completed' AND j.attempt=1
+			FROM app.mail_deliveries d JOIN app.river_job j ON j.id=$2
+			WHERE d.delivery_id=$1`, lostTx2Del, jobID).Scan(&ok))
+		if !ok {
+			t.Fatal("lost Tx 2 COMMIT did not confirm accepted delivery and completed job")
+		}
+		assertProviderCalls(t, lostTx2Del, 1)
 	})
 }

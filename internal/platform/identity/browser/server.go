@@ -141,12 +141,13 @@ func New(cfg Config, trust *identity.Trust, pool *pgxpool.Pool, accounts Account
 func validOrigin(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
-		raw != "https://"+u.Host || strings.HasSuffix(raw, ":") || strings.ContainsAny(raw, "*%") {
+		raw != "https://"+u.Host || strings.ToLower(u.Host) != u.Host ||
+		strings.HasSuffix(raw, ":") || strings.ContainsAny(raw, "*%") {
 		return false
 	}
 	if port := u.Port(); port != "" {
 		n, err := strconv.ParseUint(port, 10, 16)
-		return err == nil && n > 0
+		return err == nil && n > 0 && strconv.FormatUint(n, 10) == port
 	}
 	return true
 }

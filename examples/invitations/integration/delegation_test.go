@@ -513,6 +513,19 @@ func TestInvitationsDelegation(t *testing.T) {
 			t.Fatal("portal syntax checks unexpectedly contacted token exchange")
 		}
 		site.exec(t, "UPDATE app.team_members SET active=true")
+		for _, badCreate := range []*invitationsv1.CreateInvitationRequest{
+			{IdempotencyKey: new("not-a-uuid"), Email: new(email)},
+			{IdempotencyKey: new(uuid.New().String()), Email: new("not-an-email")},
+			{IdempotencyKey: new(uuid.New().String()), Email: new("Alice <" + email + ">")},
+		} {
+			if _, err := directClient.CreateInvitation(delegCtx, badCreate); status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("active direct CreateInvitation(%q, %q) = %v, want InvalidArgument", badCreate.GetIdempotencyKey(), badCreate.GetEmail(), err)
+			}
+		}
+		if _, err := directClient.GetInvitation(delegCtx, &invitationsv1.GetInvitationRequest{Id: new("not-a-uuid")}); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("active direct GetInvitation(not-a-uuid) = %v, want InvalidArgument", err)
+		}
+		site.count(t, 1)
 		st, h, body = portalGet(portal1Addr, userToken, location)
 		if st != http.StatusOK || h.Get("Cache-Control") != "no-store" {
 			t.Fatalf("GET after restore returned HTTP %d: %s", st, string(body))

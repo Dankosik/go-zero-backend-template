@@ -77,16 +77,13 @@ func configureServer(server *http.Server, c local.Server) {
 	})
 }
 
-func (s *Server) Serve(startup context.Context) error {
+func (s *Server) httpServer() (*http.Server, error) {
 	if s == nil || s.Routes == nil {
-		return errors.New("HTTP server is not initialized")
-	}
-	if startup == nil {
-		return errors.New("HTTP server startup requires a context")
+		return nil, errors.New("HTTP server is not initialized")
 	}
 	routes, err := rest.NewServerless(s.Routes)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	server := &http.Server{
 		Handler:           http.HandlerFunc(routes.Serve),
@@ -100,6 +97,20 @@ func (s *Server) Serve(startup context.Context) error {
 			MinVersion:   tls.VersionTLS13,
 			Certificates: []tls.Certificate{*s.identity},
 		}
+	}
+	return server, nil
+}
+
+func (s *Server) Serve(startup context.Context) error {
+	if s == nil || s.Routes == nil {
+		return errors.New("HTTP server is not initialized")
+	}
+	if startup == nil {
+		return errors.New("HTTP server startup requires a context")
+	}
+	server, err := s.httpServer()
+	if err != nil {
+		return err
 	}
 	if err := startup.Err(); err != nil {
 		return err

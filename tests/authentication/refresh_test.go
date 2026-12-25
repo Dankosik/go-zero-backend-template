@@ -7,9 +7,12 @@ import (
 	"crypto/rand"
 	"encoding/json/v2"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -369,7 +372,7 @@ func testRefreshRejectsChangedGrants(t *testing.T) {
 	f := newSessionTest(t)
 	s := f.replica(t)
 	for _, name := range []string{
-		"subject", "sid", "broader-scope", "missing-scope", "id-subject", "id-sid", "missing-refresh", "same-refresh",
+		"subject", "sid", "broader-scope", "missing-scope", "id-subject", "id-sid", "missing-refresh", "same-refresh", "token-type",
 	} {
 		t.Run(name, func(t *testing.T) {
 			cookie := f.login(t, s, "device-a")
@@ -395,6 +398,8 @@ func testRefreshRejectsChangedGrants(t *testing.T) {
 				pair.Refresh = ""
 			case "same-refresh":
 				pair.Refresh = f.provider.Latest().Refresh
+			case "token-type":
+				pair.Type = "MAC"
 			}
 			before := p.Refreshes()
 			p.Refresh(func(w http.ResponseWriter, _ *http.Request) { _ = json.MarshalWrite(w, pair) })
@@ -444,4 +449,157 @@ func testRefreshLeaseCoversInBudgetExchangeAndFinish(t *testing.T) {
 	if lease <= 2*f.cfg.RefreshTimeout {
 		t.Fatalf("refresh lease %v did not leave headroom above 2*RefreshTimeout (%v)", lease, 2*f.cfg.RefreshTimeout)
 	}
+}
+
+type dropReadConn struct {
+	net.Conn
+	arm     *atomic.Bool
+	dropped *atomic.Bool
+}
+
+func (c *dropReadConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if err == nil && n > 0 && c.arm.CompareAndSwap(true, false) {
+		c.dropped.Store(true)
+		_ = c.Close()
+		return 0, io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+func testRefreshRecoversDroppedCommitResponse(t *testing.T) {
+	f := newSessionTest(t)
+	ctx := t.Context()
+	var arm, dropped atomic.Bool
+	poolCfg := f.pool.Config().Copy()
+	baseDial := poolCfg.ConnConfig.DialFunc
+	if baseDial == nil {
+		baseDial = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+	}
+	poolCfg.ConnConfig.DialFunc = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := baseDial(dialCtx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &dropReadConn{Conn: conn, arm: &arm, dropped: &dropped}, nil
+	}
+	a := f.withPool(t, poolCfg)
+	b := f.replica(t)
+	cookie := f.login(t, a, "device-a")
+	f.provider.Advance(6 * time.Minute)
+	rotated := rotatedPair(t, f.provider)
+	f.provider.Refresh(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.MarshalWrite(w, rotated)
+	})
+	if _, err := f.pool.Exec(ctx, `CREATE FUNCTION pause_refresh_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			PERFORM pg_advisory_xact_lock(hashtext(current_schema()), 77);
+			RETURN NEW;
+		END;
+		$$;
+		CREATE CONSTRAINT TRIGGER pause_refresh_commit AFTER UPDATE ON identity_sessions
+			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+			WHEN (NEW.version > OLD.version)
+			EXECUTE FUNCTION pause_refresh_commit();`); err != nil {
+		t.Fatal(err)
+	}
+	gate, err := f.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Release()
+	if _, err := gate.Exec(ctx, "SELECT pg_advisory_lock(hashtext(current_schema()), 77)"); err != nil {
+		t.Fatal(err)
+	}
+	unlock := sync.OnceFunc(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_, _ = gate.Exec(cleanup, "SELECT pg_advisory_unlock(hashtext(current_schema()), 77)")
+	})
+	defer unlock()
+
+	done := make(chan int, 1)
+	go func() {
+		done <- send(a, get("/account", cookie).WithContext(ctx)).Code
+	}()
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer waitCancel()
+	pending := errors.New("waiting for refresh commit trigger")
+	_, err = backoff.Retry(waitCtx, func() (struct{}, error) {
+		var blocked int
+		if err := f.pool.QueryRow(waitCtx, `SELECT count(*) FROM pg_locks
+			WHERE locktype='advisory' AND NOT granted AND objsubid=2
+			AND classid=(hashtext(current_schema())::bit(32)::bigint)::oid AND objid=77::oid`).Scan(&blocked); err != nil {
+			return struct{}{}, backoff.Permanent(err)
+		}
+		if blocked >= 1 {
+			return struct{}{}, nil
+		}
+		return struct{}{}, pending
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(5*time.Millisecond)), backoff.WithMaxElapsedTime(0))
+	if err != nil {
+		t.Fatalf("refresh update never reached commit trigger: %v", err)
+	}
+	arm.Store(true)
+	unlock()
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("dropped commit response during refresh returned %d, want 200", code)
+	}
+	if !dropped.Load() {
+		t.Fatal("test did not drop the PostgreSQL reply after UPDATE committed")
+	}
+	var version int
+	var cleared bool
+	if err := f.pool.QueryRow(ctx,
+		"SELECT version, refreshing_until IS NULL FROM identity_sessions WHERE cookie_hash=$1", cookieHash(cookie)).Scan(&version, &cleared); err != nil || version != 2 || !cleared {
+		t.Fatalf("session state after dropped commit = (version=%d cleared=%v err=%v), want version=2 cleared=true", version, cleared, err)
+	}
+	if f.provider.Refreshes() != 1 {
+		t.Fatalf("provider received %d refreshes, want 1", f.provider.Refreshes())
+	}
+	f.check(t, b, cookie, false, 200)
+	f.revoke(t, b, cookie, rotated.Refresh)
+}
+
+func testRefreshPreSendFallbackWhileAccessTokenValid(t *testing.T) {
+	f := newSessionTest(t)
+	s := f.replica(t)
+	b := f.replica(t)
+	cookie := f.login(t, s, "device-a")
+	f.provider.Advance(4 * time.Minute)
+	if err := s.trust.Ready(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.provider.FailNextHandshake(func() {})
+	logs := logtest.NewCollector(t)
+	f.check(t, s, cookie, true, http.StatusOK)
+	if f.provider.Refreshes() != 0 {
+		t.Fatalf("pre-send failure recorded %d provider refreshes, want 0", f.provider.Refreshes())
+	}
+	if !strings.Contains(logs.String(), `"action":"refresh"`) || !strings.Contains(logs.String(), `"outcome":"not_sent"`) {
+		t.Fatalf("missing refresh not_sent log: %s", logs.String())
+	}
+	var version int
+	var cleared bool
+	if err := f.pool.QueryRow(t.Context(),
+		"SELECT version, refreshing_until IS NULL FROM identity_sessions WHERE cookie_hash=$1", cookieHash(cookie)).Scan(&version, &cleared); err != nil || version != 1 || !cleared {
+		t.Fatalf("session after pre-send fallback = (version=%d cleared=%v err=%v), want version=1 cleared=true", version, cleared, err)
+	}
+	rotated := rotatedPair(t, f.provider)
+	f.provider.Refresh(func(w http.ResponseWriter, r *http.Request) {
+		if r.PostForm.Get("refresh_token") != f.provider.Latest().Refresh {
+			t.Error("pre-send fallback lost the refresh token")
+		}
+		_ = json.MarshalWrite(w, rotated)
+	})
+	f.check(t, b, cookie, true, http.StatusOK)
+	if f.provider.Refreshes() != 1 {
+		t.Fatalf("follow-up refresh count = %d, want 1", f.provider.Refreshes())
+	}
+	if err := f.pool.QueryRow(t.Context(),
+		"SELECT version FROM identity_sessions WHERE cookie_hash=$1", cookieHash(cookie)).Scan(&version); err != nil || version != 2 {
+		t.Fatalf("version after follow-up refresh = %d (%v), want 2", version, err)
+	}
+	f.revoke(t, b, cookie, rotated.Refresh)
 }

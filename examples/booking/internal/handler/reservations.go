@@ -114,6 +114,7 @@ func CreateReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 }
 
 func problem(w http.ResponseWriter, r *http.Request, err error) {
+	kind, _ := postgres.Classify(r.Context(), err)
 	switch {
 	case errors.Is(err, postgres.ErrCommitUnknown):
 		web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
@@ -130,7 +131,7 @@ func problem(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, idempotency.ErrMismatch):
 		web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
 		web.PayloadMismatch(w)
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded) || kind == postgres.Timeout:
 		web.Problem(w, http.StatusGatewayTimeout)
 	case errors.Is(err, context.Canceled):
 		if r.Context().Err() == nil {

@@ -243,6 +243,7 @@ func TestBookingAuthorization(t *testing.T) {
 		check(t, err)
 		first := o.reserve(t)
 		second := createdLocation(t, o.book(t, "manager", "R2", requestKey, 201))
+		refusal(t, o.book(t, "employee", "R2", uuid.New().String(), 409), second)
 		third := createdLocation(t, o.book(t, "visitor", "R1", requestKey, 201))
 		var ok bool
 		check(t, o.owner.QueryRow(t.Context(), `SELECT count(*) = 3 AND bool_and(
@@ -440,6 +441,22 @@ func TestBookingContention(t *testing.T) {
 		}
 		o.oneReservation(t, reservations+"/"+id)
 	})
+	t.Run("QueryTimeout", func(t *testing.T) {
+		o := newOffice(t)
+		ctx := t.Context()
+		_, err := o.owner.Exec(ctx, `CREATE FUNCTION fail_http_57014() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			RAISE EXCEPTION 'canceling statement due to statement timeout' USING ERRCODE = '57014';
+		END $$;
+		CREATE TRIGGER trg_fail_http_57014 BEFORE INSERT ON reservations
+		FOR EACH ROW EXECUTE FUNCTION fail_http_57014()`)
+		check(t, err)
+		r, _ := o.post(t, "employee", "R1", requestKey)
+		assertProblem(t, serveRec(o.serve, r), http.StatusGatewayTimeout, "timeout", "")
+		_, err = o.owner.Exec(ctx, `DROP TRIGGER trg_fail_http_57014 ON reservations; DROP FUNCTION fail_http_57014()`)
+		check(t, err)
+		o.noReservations(t)
+	})
 }
 
 func (o office) noReservations(t *testing.T) {
@@ -615,10 +632,35 @@ func TestBookingProtectedBoundary(t *testing.T) {
 	getWithBody.Header.Set("Authorization", "Bearer "+readTok("employee"))
 	getWithBody.Header.Set("Content-Type", "application/json")
 	assertProblem(t, serveRec(server.Serve, getWithBody), http.StatusBadRequest, "invalid_request", "")
+	assertProblem(t, serveRec(server.Serve, authGet("employee", reservations+"/not-a-uuid")), http.StatusBadRequest, "invalid_request", "")
+	assertProblem(t, serveRec(server.Serve, authGet("employee", location+"?office=east")), http.StatusBadRequest, "invalid_request", "")
+	getWithKey := authGet("employee", location)
+	getWithKey.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
+	assertProblem(t, serveRec(server.Serve, getWithKey), http.StatusBadRequest, "invalid_request", "")
 	assertProblem(t, serveRec(server.Serve, authGet("employee", operation+"?office=east")), http.StatusBadRequest, "invalid_request", "")
 	countWithKey := authGet("employee", operation)
 	countWithKey.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
 	assertProblem(t, serveRec(server.Serve, countWithKey), http.StatusBadRequest, "invalid_request", "")
+
+	_, err = appPool.Exec(ctx, "INSERT INTO app.customers (issuer, subject) VALUES ($1, 'self-registered')", p.Issuer)
+	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != pgerrcode.InsufficientPrivilege {
+		t.Fatalf("booking_app INSERT into customers = %v, want InsufficientPrivilege", err)
+	}
+	_, err = appPool.Exec(ctx, "UPDATE app.office_staff SET rooms = '{R1,R2,R3}'")
+	if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != pgerrcode.InsufficientPrivilege {
+		t.Fatalf("booking_app UPDATE office_staff.rooms = %v, want InsufficientPrivilege", err)
+	}
+	strangerPost := httptest.NewRequestWithContext(ctx, http.MethodPost, reservations, strings.NewReader(`{"room":"R1"}`))
+	strangerPost.Header.Set("Authorization", "Bearer "+p.SignAccess(t, map[string]any{"sub": "stranger", "scope": "booking.read booking.write"}))
+	strangerPost.Header.Set("Content-Type", "application/json")
+	strangerPost.Header.Set("Idempotency-Key", `"`+uuid.New().String()+`"`)
+	assertProblem(t, serveRec(server.Serve, strangerPost), http.StatusForbidden, "forbidden", "")
+	assertProblem(t, serveRec(server.Serve, authGet("stranger", operation)), http.StatusForbidden, "forbidden", "")
+	var strangerRows int
+	check(t, admin.QueryRow(ctx, "SELECT count(*) FROM app.customers WHERE subject = 'stranger'").Scan(&strangerRows))
+	if strangerRows != 0 {
+		t.Fatalf("unregistered caller created %d customer rows", strangerRows)
+	}
 
 	var rows int
 	check(t, admin.QueryRow(ctx, "SELECT count(*) FROM app.reservations").Scan(&rows))

@@ -72,6 +72,26 @@ func TestHandlersRejectUnauthorizedAndBadKeysBeforeBodyRead(t *testing.T) {
 		}
 	}
 
+	nilAuth := mount(t, nil)
+	invalidActor := mount(t, func(*http.Request) (stock.Actor, bool) {
+		return stock.Actor{TenantID: uuid.NewV7()}, true
+	})
+	for _, tc := range []struct {
+		name  string
+		serve http.HandlerFunc
+		path  string
+	}{
+		{"get_denied", deny, "/v1/reservations/" + id},
+		{"get_denied_before_path_validation", deny, "/v1/reservations/not-a-uuid?x=1"},
+		{"get_nil_authenticator", nilAuth, "/v1/reservations/" + id},
+		{"get_invalid_actor", invalidActor, "/v1/reservations/" + id},
+	} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, nil)
+		w := httptest.NewRecorder()
+		tc.serve(w, req)
+		expectProblem(t, w, http.StatusUnauthorized, "unauthorized")
+	}
+
 	actor := stock.Actor{TenantID: uuid.NewV7(), PrincipalID: uuid.NewV7()}
 	allow := mount(t, func(*http.Request) (stock.Actor, bool) { return actor, true })
 	for _, badKey := range []string{"", uuid.NewV7().String(), `"00000000-0000-0000-0000-000000000000"`} {

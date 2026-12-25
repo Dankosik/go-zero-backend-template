@@ -3,10 +3,17 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
+	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -315,6 +322,117 @@ func TestExecuteReleasesStopAndClassifiesReasons(t *testing.T) {
 		})
 		if code != 0 || !stopped || wrapped || stderr != "" {
 			t.Fatalf("already done got code=%d stopped=%v wrapped=%v stderr=%q", code, stopped, wrapped, stderr)
+		}
+	})
+}
+
+func stalledPGConfig(t *testing.T) Config {
+	t.Helper()
+	for _, entry := range os.Environ() {
+		if key, _, _ := strings.Cut(entry, "="); strings.HasPrefix(key, "PG") {
+			t.Setenv(key, "")
+			if err := os.Unsetenv(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IPAddresses:           []net.IP{net.IPv4(127, 0, 0, 1)},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	caPath := filepath.Join(dir, "ca.pem")
+	passPath := filepath.Join(dir, "password")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(passPath, []byte("secret-pass\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopAccept := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			wg.Go(func() {
+				<-stopAccept
+				_ = conn.Close()
+			})
+		}
+	})
+	t.Cleanup(func() {
+		close(stopAccept)
+		_ = ln.Close()
+		wg.Wait()
+	})
+	return Config{
+		Postgres: postgres.Config{
+			Address:      ln.Addr().String(),
+			Database:     "orders",
+			User:         "orders_worker",
+			PasswordFile: passPath,
+			CAFile:       caPath,
+			MaxConns:     1,
+		},
+		LogicalConsumer: "orders.created",
+		Durable:         "ORDERS_CREATED",
+		Generation:      "g1",
+	}
+}
+
+func TestRunDistinguishesInternalStartupTimeoutFromParentDeadline(t *testing.T) {
+	spec := validSpec()
+	cfg := stalledPGConfig(t)
+
+	origTimeout := startupTimeout
+	t.Cleanup(func() { startupTimeout = origTimeout })
+
+	t.Run("internal_startup_timeout_not_classified_as_startup_timeout", func(t *testing.T) {
+		startupTimeout = 50 * time.Millisecond
+		err := spec.Run(t.Context(), cfg)
+		if err == nil {
+			t.Fatal("Run unexpectedly succeeded against stalled postgres")
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			t.Fatalf("internal startup timeout leaked context error: %v", err)
+		}
+		if got := spec.reason(err); got != "orders_subscriber_failed" {
+			t.Fatalf("reason(internal startup timeout) = %q, want orders_subscriber_failed", got)
+		}
+		if got := spec.reason(errors.Join(err, jetstream.ErrDrain)); got != "orders_subscriber_failed" {
+			t.Fatalf("reason(internal startup timeout + drain) = %q, want orders_subscriber_failed", got)
+		}
+	})
+
+	t.Run("parent_deadline_classified_as_startup_timeout", func(t *testing.T) {
+		startupTimeout = 2 * time.Second
+		parent, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		err := spec.Run(parent, cfg)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("parent deadline Run = %v, want context.DeadlineExceeded", err)
+		}
+		if got := spec.reason(err); got != "startup_timeout" {
+			t.Fatalf("reason(parent deadline) = %q, want startup_timeout", got)
 		}
 	})
 }

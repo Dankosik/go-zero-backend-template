@@ -269,6 +269,86 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 		w.assertConservation(t, tenant, sku, 1, 1)
 	})
 
+	t.Run("lock_timeout_returns_503_before_client_deadline", func(t *testing.T) {
+		sku := "LOCK-TIMEOUT-1"
+		w.seed(t, tenant, sku, 1)
+		blocker, err := pgx.Connect(ctx, w.cluster.AdminDSN("inventory"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer blocker.Close(context.Background())
+		tx, err := blocker.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(context.Background()) }()
+		if _, err := tx.Exec(ctx, "SELECT FROM app.stock_item WHERE tenant_id = $1 AND sku = $2 FOR NO KEY UPDATE", tenant, sku); err != nil {
+			t.Fatal(err)
+		}
+
+		serve := mountStore(t, recoveryStore, actor)
+		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/v1/reservations",
+			strings.NewReader(`{"orderId":"`+uuid.NewV7().String()+`","sku":"`+sku+`","quantity":1}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", `"`+uuid.NewV7().String()+`"`)
+		rec := httptest.NewRecorder()
+		start := time.Now()
+		serve(rec, req)
+		elapsed := time.Since(start)
+		var problem struct {
+			Code string `json:"code"`
+		}
+		if rec.Code != http.StatusServiceUnavailable || elapsed < 550*time.Millisecond || reqCtx.Err() != nil ||
+			json.Unmarshal(rec.Body.Bytes(), &problem) != nil || problem.Code != "dependency_unavailable" ||
+			strings.Contains(rec.Body.String(), "outcome_unknown") {
+			t.Fatalf("lock_timeout HTTP reserve = %d in %v ctxErr=%v body=%s, want 503 dependency_unavailable from PG 650ms lock_timeout",
+				rec.Code, elapsed, reqCtx.Err(), rec.Body.String())
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		w.assertConservation(t, tenant, sku, 1, 1)
+
+		orderID := uuid.NewV7()
+		hold, _, err := recoveryStore.Reserve(ctx, actor, stock.ReserveRequest{
+			OrderID: orderID, SKU: sku, Quantity: 1, Key: uuid.NewV7(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		relTx, err := blocker.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = relTx.Rollback(context.Background()) }()
+		if _, err := relTx.Exec(ctx, "SELECT FROM app.stock_item WHERE tenant_id = $1 AND sku = $2 FOR NO KEY UPDATE", tenant, sku); err != nil {
+			t.Fatal(err)
+		}
+		relCtx, relCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer relCancel()
+		relReq := httptest.NewRequestWithContext(relCtx, http.MethodPost, "/v1/reservations/"+hold.ID.String()+"/release",
+			strings.NewReader(`{"orderId":"`+orderID.String()+`","reason":"payment_declined","evidenceRef":"lock-rel-1"}`))
+		relReq.Header.Set("Content-Type", "application/json")
+		relReq.Header.Set("Idempotency-Key", `"`+uuid.NewV7().String()+`"`)
+		relRec := httptest.NewRecorder()
+		relStart := time.Now()
+		serve(relRec, relReq)
+		relElapsed := time.Since(relStart)
+		problem.Code = ""
+		if relRec.Code != http.StatusServiceUnavailable || relElapsed < 550*time.Millisecond || relCtx.Err() != nil ||
+			json.Unmarshal(relRec.Body.Bytes(), &problem) != nil || problem.Code != "dependency_unavailable" ||
+			strings.Contains(relRec.Body.String(), "outcome_unknown") {
+			t.Fatalf("lock_timeout HTTP release = %d in %v ctxErr=%v body=%s, want 503 dependency_unavailable from PG 650ms lock_timeout",
+				relRec.Code, relElapsed, relCtx.Err(), relRec.Body.String())
+		}
+		if err := relTx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		w.assertConservation(t, tenant, sku, 1, 0)
+	})
+
 	t.Run("busy_single_slot_pool_returns_503_and_recovers", func(t *testing.T) {
 		poolCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()

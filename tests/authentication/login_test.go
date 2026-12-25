@@ -3,29 +3,39 @@
 package authentication_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json/v2"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 	"uuid"
 
+	"github.com/MicahParks/jwkset"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"github.com/zeromicro/go-zero/rest"
 
+	"example.com/backend/examples/browser-confirm"
+	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
+	"example.com/backend/tests/fixtures/oidc"
 )
 
 func testCallbackBindsOneAttemptToOneBrowser(t *testing.T) {
 	f := setup(t)
 	expect(t, f.api, get("/auth/login?return_to=https://outside.invalid"), 400)
-	for _, name := range []string{"state", "issuer", "duplicate-code", "host", "path", "binding", "expired", "nonce", "pkce", "subjects", "sids", "missing-scope", "unknown"} {
+	for _, name := range []string{"state", "issuer", "duplicate-code", "host", "scheme", "path", "binding", "expired", "nonce", "pkce", "subjects", "sids", "missing-scope", "unknown"} {
 		t.Run(name, func(t *testing.T) {
 			location, binding := begin(t, f.api)
 			subject := "employee"
@@ -48,6 +58,8 @@ func testCallbackBindsOneAttemptToOneBrowser(t *testing.T) {
 				callback += "&code=second"
 			case "host":
 				callback = strings.Replace(callback, origin, "https://outside.invalid", 1)
+			case "scheme":
+				callback = strings.Replace(callback, "https://", "http://", 1)
 			case "path":
 				callback = strings.Replace(callback, "/auth/callback", "/auth/../auth/callback", 1)
 			case "binding":
@@ -362,4 +374,130 @@ func testBrowserRouteReturnsWithout503OrUnavailableLogOnCanceledContext(t *testi
 	if strings.Contains(logs.String(), `"outcome":"unavailable"`) {
 		t.Fatalf("canceled request logged unavailable: %s", logs.String())
 	}
+}
+
+func testCallbackRejectsNonBearerTokenType(t *testing.T) {
+	pool := identitytest.Pool(t)
+	identitytest.Apply(t, pool,
+		"internal/platform/identity/browser/schema.sql",
+		"internal/platform/identity/browser/attempts.sql",
+		"examples/browser-confirm/migrations/00001_browser_confirm.sql")
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwk, err := jwkset.NewJWKFromKey(&priv.PublicKey, jwkset.JWKOptions{
+		Metadata: jwkset.JWKMetadataOptions{KID: "k1", USE: "sig", ALG: "RS256"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		issuerURL string
+		mu        sync.Mutex
+		nonces    = make(map[string]string)
+		tokenType = "MAC"
+	)
+	sign := func(typ string, claims jwt.MapClaims) string {
+		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+		tok.Header["typ"] = typ
+		tok.Header["kid"] = "k1"
+		raw, err := tok.SignedString(priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	oidcSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/realms/test/protocol/openid-connect/certs":
+			_ = json.MarshalWrite(w, jwkset.JWKSMarshal{Keys: []jwkset.JWKMarshal{jwk.Marshal()}})
+		case "/realms/test/protocol/openid-connect/token":
+			if err := r.ParseForm(); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			nonce := nonces[r.PostForm.Get("code")]
+			tt := tokenType
+			mu.Unlock()
+			now := time.Now()
+			_ = json.MarshalWrite(w, map[string]any{
+				"access_token": sign("at+jwt", jwt.MapClaims{
+					"iss": issuerURL, "aud": "invitations-api", "client_id": "invitations-web",
+					"sub": "employee", "sid": "device-a", "scope": "openid invitations.write",
+					"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(), "jti": rand.Text(),
+				}),
+				"id_token": sign("JWT", jwt.MapClaims{
+					"iss": issuerURL, "aud": "invitations-web", "sub": "employee", "sid": "device-a",
+					"nonce": nonce, "iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(), "jti": rand.Text(),
+				}),
+				"refresh_token": rand.Text(),
+				"token_type":    tt,
+				"expires_in":    300,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer oidcSrv.Close()
+	issuerURL = oidcSrv.URL + "/realms/test"
+	if _, err := pool.Exec(t.Context(), "INSERT INTO employees(account_id,issuer,subject) VALUES ($1,$2,'employee')", account, issuerURL); err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(oidcSrv.Certificate())
+	trust, err := identity.NewTrust(identity.Config{
+		Issuer: issuerURL, Roots: roots, MaxAge: time.Minute,
+		RefreshInterval: time.Second, Timeout: time.Second, MaxBytes: 65536,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer trust.Close()
+	cfg := browser.Config{
+		Origin: origin, ClientID: "invitations-web", Audience: "invitations-api",
+		Scope: "invitations.write", ClientSecret: identitytest.Secret,
+		Keys: map[string][]byte{"v1": bytes.Repeat([]byte{2}, 32)}, ActiveKey: "v1",
+		AttemptTTL: time.Minute, IdleTTL: 15 * time.Minute, AbsoluteTTL: time.Hour,
+		RefreshTimeout: time.Second, RefreshBefore: 10 * time.Second,
+	}
+	server, err := browserconfirm.New(local.Config{
+		Profile: "local", ListenOn: "127.0.0.1:8080",
+		TimeoutMillis: 2000, MaxBytes: 65536, MaxConcurrent: 8,
+	}, cfg, trust, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, err := rest.NewServerless(server.Routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := http.HandlerFunc(router.Serve)
+
+	callbackURL := func(location string) string {
+		q := parse(t, location).Query()
+		code := rand.Text()
+		mu.Lock()
+		nonces[code] = q.Get("nonce")
+		mu.Unlock()
+		return q.Get("redirect_uri") + "?" + url.Values{
+			"code": {code}, "state": {q.Get("state")}, "iss": {issuerURL},
+		}.Encode()
+	}
+
+	loc, binding := begin(t, api)
+	expect(t, api, get(callbackURL(loc), binding), http.StatusBadRequest)
+	var sessions int
+	if err := pool.QueryRow(t.Context(), "SELECT count(*) FROM identity_sessions").Scan(&sessions); err != nil || sessions != 0 {
+		t.Fatalf("non-Bearer token_type created %d sessions (%v), want 0", sessions, err)
+	}
+
+	mu.Lock()
+	tokenType = "Bearer"
+	mu.Unlock()
+	loc, binding = begin(t, api)
+	w := expect(t, api, get(callbackURL(loc), binding), http.StatusSeeOther)
+	csrf(t, api, cookie(t, w, http.SameSiteStrictMode))
 }

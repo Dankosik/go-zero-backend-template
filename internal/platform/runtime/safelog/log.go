@@ -80,7 +80,7 @@ func sanitizeMessage(v any) string {
 	if !ok || s == "" || len(s) > 80 {
 		return redactedLogMessage
 	}
-	if isSafeShutdownMessage(s) || safeToken(s, 80) {
+	if isSafeShutdownMessage(s) || safeMessageValue(s) {
 		return s
 	}
 	return redactedLogMessage
@@ -89,20 +89,112 @@ func sanitizeMessage(v any) string {
 func isSafeShutdownMessage(s string) bool {
 	if middle, ok := strings.CutPrefix(s, "Got signal "); ok {
 		if middle, ok = strings.CutSuffix(middle, ", shutting down..."); ok {
-			return middle != "" && safeTokenValue(middle)
+			return safeSignalValue(middle)
 		}
 	}
 	if middle, ok := strings.CutPrefix(s, "Still alive after "); ok {
 		if middle, ok = strings.CutSuffix(middle, ", going to force kill the process..."); ok {
-			return middle != "" && len(middle) <= 24 && safeDurationValue(middle)
+			return middle != "" && len(middle) <= 24 && safeShutdownDurationValue(middle)
 		}
 	}
 	return false
 }
 
-func safeDurationValue(s string) bool {
+func safeShutdownDurationValue(s string) bool {
 	d, err := time.ParseDuration(s)
 	return err == nil && d > 0 && d.String() == s
+}
+
+func safeDurationFieldValue(s string) bool {
+	if s == "" || len(s) > 32 || !isDigit(s[0]) {
+		return false
+	}
+	last := s[len(s)-1]
+	if last != 's' && last != 'm' && last != 'h' {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] == '.' && (i == 0 || i+1 >= len(s) || !isDigit(s[i-1]) || !isDigit(s[i+1])) {
+			return false
+		}
+	}
+	d, err := time.ParseDuration(s)
+	return err == nil && d >= 0
+}
+
+func safeCallerValue(s string) bool {
+	if s == "" || len(s) > 128 || strings.Contains(s, "..") {
+		return false
+	}
+	file, line, ok := strings.Cut(s, ":")
+	if !ok || !strings.HasSuffix(file, ".go") || !isPositiveDigits(line, 10) || !strings.ContainsRune(file, '/') {
+		return false
+	}
+	for seg := range strings.SplitSeq(file, "/") {
+		if seg == "" || seg[0] == '.' {
+			return false
+		}
+		for i := range len(seg) {
+			c := seg[i]
+			if !isAlphaNum(c) && c != '_' && c != '-' && c != '.' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func safeMessageValue(s string) bool {
+	if s == "" || len(s) > 80 {
+		return false
+	}
+	prevSep := true
+	for i := range len(s) {
+		c := s[i]
+		if c == ' ' || c == '_' {
+			if prevSep {
+				return false
+			}
+			prevSep = true
+			continue
+		}
+		if c < 'a' || c > 'z' {
+			return false
+		}
+		prevSep = false
+	}
+	return !prevSep
+}
+
+func safeSignalValue(s string) bool {
+	if s == "" || len(s) > 32 {
+		return false
+	}
+	if isPositiveDigits(s, 2) {
+		return true
+	}
+	if len(s) >= 2 && s[len(s)-2] == ' ' && (s[len(s)-1] == '1' || s[len(s)-1] == '2') {
+		s = s[:len(s)-2]
+	}
+	if s == "" {
+		return false
+	}
+	prevSpace := true
+	for i := range len(s) {
+		c := s[i]
+		if c == ' ' {
+			if prevSpace {
+				return false
+			}
+			prevSpace = true
+			continue
+		}
+		if c < 'a' || c > 'z' {
+			return false
+		}
+		prevSpace = false
+	}
+	return !prevSpace
 }
 
 func filterFields(fields []logx.LogField) []logx.LogField {
@@ -120,42 +212,6 @@ func filterFields(fields []logx.LogField) []logx.LogField {
 
 func sanitizeField(f logx.LogField) (logx.LogField, bool) {
 	switch f.Key {
-	case "caller", "duration":
-		if s, ok := f.Value.(string); ok && len(s) <= 128 && !strings.ContainsAny(s, "\r\n@?") {
-			return f, true
-		}
-		return logx.LogField{}, false
-	case "trace":
-		if s, ok := f.Value.(string); ok && isLowerHex(s, 32) {
-			return f, true
-		}
-		return logx.LogField{}, false
-	case "span", "op_ref":
-		if s, ok := f.Value.(string); ok && isLowerHex(s, 16) {
-			return f, true
-		}
-		return logx.LogField{}, false
-	case "context":
-		if s, ok := f.Value.(string); ok && (s == "context canceled" || s == "context deadline exceeded") {
-			return f, true
-		}
-		return logx.LogField{}, false
-	case "method", "rpc_method":
-		if s, ok := f.Value.(string); ok && safePathValue(s, false) {
-			return f, true
-		}
-		return logx.LogField{}, false
-	case "route":
-		if s, ok := f.Value.(string); ok && safePathValue(s, true) {
-			return f, true
-		}
-		return logx.LogField{}, false
-	case "code", "grpc_code", "caller_kind", "access_reason", "op_outcome", "degraded",
-		"peer", "phase", "outcome", "cause", "queue", "kind", "reason", "action":
-		if s, ok := f.Value.(string); ok && safeTokenValue(s) {
-			return f, true
-		}
-		return logx.LogField{}, false
 	case "status", "job_id", "attempt", "max_attempts", "overdue_ms",
 		"acquired", "idle", "constructing", "max", "canceled_acquires", "empty_wait_ms":
 		if isNumber(f.Value) {
@@ -168,7 +224,44 @@ func sanitizeField(f logx.LogField) (logx.LogField, bool) {
 		}
 		return logx.LogField{}, false
 	default:
+		if s, ok := f.Value.(string); ok && sanitizeStringField(f.Key, s) {
+			return f, true
+		}
 		return logx.LogField{}, false
+	}
+}
+
+func sanitizeStringField(key, s string) bool {
+	switch key {
+	case "caller":
+		return safeCallerValue(s)
+	case "duration":
+		return safeDurationFieldValue(s)
+	case "trace":
+		return isLowerHex(s, 32)
+	case "span", "op_ref":
+		return isLowerHex(s, 16)
+	case "context":
+		return s == "context canceled" || s == "context deadline exceeded"
+	case "method", "rpc_method":
+		return safePathValue(s, false)
+	case "route":
+		return safePathValue(s, true)
+	case "grpc_code":
+		return isGRPCCode(s)
+	case "code":
+		return isLowerSnake(s) || isGRPCCode(s)
+	case "cause":
+		return isLowerSnake(s) || isSQLState(s)
+	case "kind":
+		return safeVersionedSnake(s)
+	case "reason":
+		return isLowerSnake(s) || s == "context canceled" || s == "context deadline exceeded"
+	case "caller_kind", "access_reason", "op_outcome", "degraded",
+		"peer", "phase", "outcome", "queue", "action":
+		return isLowerSnake(s)
+	default:
+		return false
 	}
 }
 
@@ -185,21 +278,90 @@ func isLowerHex(s string, n int) bool {
 	return true
 }
 
-func safeTokenValue(s string) bool {
-	return safeToken(s, 64)
+func isDigit(c byte) bool {
+	return c >= '0' && c <= '9'
 }
 
-func safeToken(s string, maxLen int) bool {
-	if len(s) > maxLen {
+func isAlphaNum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || isDigit(c)
+}
+
+func isPositiveDigits(s string, maxLen int) bool {
+	if s == "" || len(s) > maxLen || s[0] < '1' || s[0] > '9' {
 		return false
 	}
-	for i := range len(s) {
-		c := s[i]
-		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' && c != '-' && c != ' ' {
+	for i := 1; i < len(s); i++ {
+		if !isDigit(s[i]) {
 			return false
 		}
 	}
 	return true
+}
+
+func isLowerSnake(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	prevUnderscore := true
+	for i := range len(s) {
+		c := s[i]
+		if c == '_' {
+			if prevUnderscore {
+				return false
+			}
+			prevUnderscore = true
+			continue
+		}
+		if c < 'a' || c > 'z' {
+			return false
+		}
+		prevUnderscore = false
+	}
+	return !prevUnderscore
+}
+
+func safeVersionedSnake(s string) bool {
+	if isLowerSnake(s) {
+		return true
+	}
+	if len(s) > 64 {
+		return false
+	}
+	idx := strings.LastIndex(s, "_v")
+	if idx <= 0 || idx+2 >= len(s) {
+		return false
+	}
+	return isLowerSnake(s[:idx]) && isPositiveDigits(s[idx+2:], 3)
+}
+
+func isGRPCCode(s string) bool {
+	switch s {
+	case "OK", "Canceled", "Unknown", "InvalidArgument", "DeadlineExceeded",
+		"NotFound", "AlreadyExists", "PermissionDenied", "ResourceExhausted",
+		"FailedPrecondition", "Aborted", "OutOfRange", "Unimplemented",
+		"Internal", "Unavailable", "DataLoss", "Unauthenticated":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSQLState(s string) bool {
+	if len(s) != 5 {
+		return false
+	}
+	digits := 0
+	for i := range len(s) {
+		c := s[i]
+		if isDigit(c) {
+			digits++
+			continue
+		}
+		if c < 'A' || c > 'Z' {
+			return false
+		}
+	}
+	return digits >= 2
 }
 
 func safePathValue(s string, allowColon bool) bool {
@@ -208,8 +370,7 @@ func safePathValue(s string, allowColon bool) bool {
 	}
 	for i := range len(s) {
 		c := s[i]
-		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') &&
-			c != '/' && c != '_' && c != '-' && c != '.' && (!allowColon || c != ':') {
+		if !isAlphaNum(c) && c != '/' && c != '_' && c != '-' && c != '.' && (!allowColon || c != ':') {
 			return false
 		}
 	}

@@ -1,6 +1,7 @@
 package delegation_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -17,12 +18,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/MicahParks/jwkset"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/zeromicro/go-zero/core/logx"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	health "google.golang.org/grpc/health/grpc_health_v1"
@@ -34,6 +37,7 @@ import (
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/safelog"
 )
 
 func TestNewServerAndExchangerValidation(t *testing.T) {
@@ -217,6 +221,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	var serverClock atomic.Int64
 	serverClock.Store(time.Now().Unix())
 	var certsMode atomic.Int32
+	var gotExchangeScope atomic.Value
 	releaseCerts := make(chan struct{})
 	oidcSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -238,13 +243,21 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
+			rawScope := r.PostForm.Get("scope")
+			gotExchangeScope.Store(rawScope)
+			grantedScopes := make([]string, 0, 2)
+			for s := range strings.SplitSeq(rawScope, " ") {
+				if s != "" && s != "aud-target-rpc" {
+					grantedScopes = append(grantedScopes, s)
+				}
+			}
 			nowSec := serverClock.Load()
 			_ = json.MarshalWrite(w, map[string]any{
 				"access_token": sign("k1", jwt.MapClaims{
 					"iss": issuerURL, "aud": r.PostForm.Get("audience"),
 					"client_id": "portal-api", "azp": "portal-api",
 					"sub": "user-1", "sid": "sess-1", "jti": "jti-2",
-					"scope": r.PostForm.Get("scope"), "iat": nowSec, "exp": nowSec + 30,
+					"scope": strings.Join(grantedScopes, " "), "iat": nowSec, "exp": nowSec + 30,
 				}),
 				"token_type":        "Bearer",
 				"issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
@@ -261,7 +274,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	roots.AddCert(oidcSrv.Certificate())
 	serverTrust, err := identity.NewTrust(identity.Config{
 		Issuer: issuerURL, Roots: roots,
-		RefreshInterval: 5 * time.Second, MaxAge: time.Hour, Timeout: 800 * time.Millisecond, MaxBytes: 16 << 10,
+		RefreshInterval: 5 * time.Second, MaxAge: time.Hour, Timeout: 2 * time.Second, MaxBytes: 16 << 10,
 		Now: func() time.Time { return time.Unix(serverClock.Load(), 0) },
 	})
 	if err != nil {
@@ -299,7 +312,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	_ = l.Close()
 
 	srv, err := peer.NewTLSServer("target", local.Server{
-		ListenOn: addr, TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4000,
+		ListenOn: addr, TimeoutMillis: 250, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4000,
 	}, peer.TLS{
 		CAFile:   filepath.Join(dir, "ca.pem"),
 		CertFile: filepath.Join(dir, "server.pem"),
@@ -319,6 +332,11 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var logMu sync.Mutex
+	var logBuf bytes.Buffer
+	prevWriter := logx.Reset()
+	t.Cleanup(func() { logx.SetWriter(prevWriter) })
+	logx.SetWriter(safelog.NewWriter(logx.NewWriter(lockedWriter{mu: &logMu, buf: &logBuf})))
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- srv.Serve(t.Context()) }()
 	t.Cleanup(func() {
@@ -340,7 +358,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 
 	ex, err := delegation.NewExchanger(portalTrust, delegation.ExchangerConfig{
 		ClientID: "portal-api", ClientSecret: "portal-secret", Timeout: time.Second, MaxBytes: 8192,
-		Targets: map[string]delegation.Target{"target": {Audience: "target-rpc"}},
+		Targets: map[string]delegation.Target{"target": {Audience: "target-rpc", AudienceScope: "aud-target-rpc"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -376,6 +394,9 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	creds, err := ex.Exchange(<-authedCtxCh, "target", "items.write")
 	if err != nil {
 		t.Fatalf("exchange failed: %v", err)
+	}
+	if got, _ := gotExchangeScope.Load().(string); got != "items.write aud-target-rpc" {
+		t.Fatalf("exchange scope = %q, want %q", got, "items.write aud-target-rpc")
 	}
 
 	dial := func(role string) *grpc.ClientConn {
@@ -431,12 +452,31 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 
 	serverClock.Add(5)
 	certsMode.Store(2)
-	timeoutCtx, cancel := context.WithTimeout(unknownCtx, 250*time.Millisecond)
-	defer cancel()
-	if _, err := portalClient.Check(timeoutCtx, &health.HealthCheckRequest{}); status.Code(err) != codes.DeadlineExceeded {
-		t.Fatalf("receiver JWKS timeout returned %v, want DeadlineExceeded", err)
+	logMu.Lock()
+	logOffset := logBuf.Len()
+	logMu.Unlock()
+	var timeoutTrailer metadata.MD
+	if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&timeoutTrailer)); status.Code(err) != codes.DeadlineExceeded || !delegation.Uncommitted(timeoutTrailer) {
+		t.Fatalf("receiver JWKS timeout returned %v trailer=%v, want DeadlineExceeded+uncommitted", err, timeoutTrailer)
+	}
+	logMu.Lock()
+	timeoutLogs := logBuf.String()[logOffset:]
+	logMu.Unlock()
+	if !strings.Contains(timeoutLogs, `"access_reason":"source_timeout"`) || !strings.Contains(timeoutLogs, `"caller_kind":"delegated"`) {
+		t.Fatalf("receiver JWKS timeout missing delegated source_timeout log: %s", timeoutLogs)
 	}
 	certsMode.Store(0)
+}
+
+type lockedWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
 }
 
 func TestWriteRPCProblems(t *testing.T) {
@@ -467,6 +507,7 @@ func TestWriteRPCProblems(t *testing.T) {
 		{"exchange_denied", identity.ErrExchangeDenied, 403, "forbidden"},
 		{"invalid_reply", identity.ErrInvalidReply, 502, "invalid_reply"},
 		{"timeout", context.DeadlineExceeded, 504, "timeout"},
+		{"canceled_live_parent", context.Canceled, 503, "dependency_unavailable"},
 		{"unavailable", identity.ErrUnavailable, 503, "dependency_unavailable"},
 	} {
 		t.Run("exchange/"+tc.name, func(t *testing.T) {
@@ -526,6 +567,20 @@ func TestWriteRPCProblems(t *testing.T) {
 			checkProblem(t, w, tc.wantHTTP, tc.wantCode)
 		})
 	}
+	t.Run("write/canceled_parent", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/op", nil)
+		delegation.WriteRPCWriteProblem(w, r, delegation.RPCFailure{
+			Err:   status.Error(codes.Canceled, "Canceled"),
+			Creds: liveCreds,
+			Now:   func() time.Time { return now },
+		})
+		if w.Body.Len() != 0 {
+			t.Fatalf("canceled parent wrote write problem: %s", w.Body.String())
+		}
+	})
 
 	for _, tc := range []struct {
 		name     string
@@ -558,4 +613,18 @@ func TestWriteRPCProblems(t *testing.T) {
 			checkProblem(t, w, tc.wantHTTP, tc.wantCode)
 		})
 	}
+	t.Run("read/canceled_parent", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/op/1", nil)
+		delegation.WriteRPCReadProblem(w, r, delegation.RPCFailure{
+			Err:   status.Error(codes.Canceled, "Canceled"),
+			Creds: liveCreds,
+			Now:   func() time.Time { return now },
+		})
+		if w.Body.Len() != 0 {
+			t.Fatalf("canceled parent wrote read problem: %s", w.Body.String())
+		}
+	})
 }

@@ -1361,4 +1361,60 @@ func TestInvitationMailRecovery(t *testing.T) {
 			t.Fatalf("failed remote recovery mutated state: decisions=%d jobState=%q", decisionCount, jobState)
 		}
 	})
+
+	t.Run("operatorAssertedConfirmAccepted", func(t *testing.T) {
+		_, delID := createInvitation(t, "operator-asserted@example.test")
+		mailSrv.QueueFor(delID, mailtest.Action{DropAfterAccept: true})
+		runUntil(t, `SELECT status='uncertain' FROM app.mail_deliveries WHERE delivery_id=$1`, delID)
+		_, err := admin.Exec(ctx, "UPDATE app.mail_deliveries SET uncertain_since=now()-interval '23 hours' WHERE delivery_id=$1", delID)
+		check(t, err)
+		_, err = admin.Exec(ctx, "UPDATE app.river_job SET state='available', scheduled_at=now() WHERE args @> jsonb_build_object('delivery_id', $1::text)", delID)
+		check(t, err)
+		runUntil(t, `SELECT d.status='needs_reconciliation' AND j.state='cancelled'
+			FROM app.mail_deliveries d JOIN app.river_job j ON j.args @> jsonb_build_object('delivery_id', d.delivery_id::text)
+			WHERE d.delivery_id=$1`, delID)
+
+		retrievesBefore := mailSrv.RetrieveCalls()
+		assertedHandler := handler
+		assertedHandler.Verify = nil
+
+		approval := mailrecover.Approval{
+			ID: uuid.New().String(), DeliveryID: delID, Action: mailrecover.ActionConfirmAccepted,
+			Actor: "ops-inv", Reason: "confirmed via external smtp receipt",
+			EvidenceRef:    "smtp-receipt-4242",
+			ExpectedStatus: "needs_reconciliation", ExpectedAttempt: 1,
+			ExpectedJobState: "cancelled", ExpectedJobAttempt: 2,
+			ProviderName: "postbox", ProviderMessageID: "pb-msg-4242",
+			RequireProviderCheck: false,
+		}
+		rep, err := mailrecover.Run(ctx, workerPool, approval, assertedHandler)
+		check(t, err)
+		if rep.AlreadyApplied || rep.Status != "accepted" || !rep.Closed || rep.UncertainSince == nil ||
+			rep.ProviderName != "postbox" || rep.ProviderMessageID != "pb-msg-4242" ||
+			len(rep.Decisions) != 1 || rep.Decisions[0].VerificationMode != mailrecover.VerificationOperatorAsserted ||
+			rep.Decisions[0].EvidenceRef != "smtp-receipt-4242" {
+			t.Fatalf("unexpected operator_asserted confirm_accepted report: %+v", rep)
+		}
+		if mailSrv.RetrieveCalls() != retrievesBefore {
+			t.Fatalf("operator_asserted confirmation contacted provider retrieve %d times", mailSrv.RetrieveCalls()-retrievesBefore)
+		}
+		expect(t, admin, `SELECT d.status='accepted' AND d.provider_name='postbox'
+			AND d.provider_message_id='pb-msg-4242' AND d.accepted_at IS NOT NULL
+			AND d.last_error_code IS NULL AND d.active_attempt_id IS NULL
+			AND r.verification_mode='operator_asserted' AND r.evidence_ref='smtp-receipt-4242'
+			FROM app.mail_deliveries d
+			JOIN app.mail_delivery_recovery r ON r.delivery_id=d.delivery_id
+			WHERE d.delivery_id=$1`, delID)
+
+		replayed, err := mailrecover.Run(ctx, workerPool, approval, assertedHandler)
+		check(t, err)
+		if !replayed.AlreadyApplied || replayed.Status != "accepted" || replayed.ProviderMessageID != "pb-msg-4242" {
+			t.Fatalf("operator_asserted replay failed: %+v", replayed)
+		}
+		flipped := approval
+		flipped.RequireProviderCheck = true
+		if _, err := mailrecover.Run(ctx, workerPool, flipped, handler); !errors.Is(err, mailrecover.ErrConflict) {
+			t.Fatalf("reused operator_asserted decision with RequireProviderCheck=true returned %v, want ErrConflict", err)
+		}
+	})
 }

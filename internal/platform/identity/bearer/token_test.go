@@ -77,6 +77,7 @@ func TestAccessDistinguishesExpiredFromInvalid(t *testing.T) {
 		"wrong_azp":     func(c jwt.MapClaims) { c["azp"] = "other" },
 		"invalid_sub":   func(c jwt.MapClaims) { c["sub"] = " " },
 		"blank_jti":     func(c jwt.MapClaims) { c["jti"] = " " },
+		"empty_sid":     func(c jwt.MapClaims) { c["sid"] = "" },
 		"blank_sid":     func(c jwt.MapClaims) { c["sid"] = " " },
 		"invalid_scope": func(c jwt.MapClaims) { c["scope"] = "read\twrite" },
 	} {
@@ -152,6 +153,7 @@ func TestDelegatedAccessEnforcesAZPSIDAndAudience(t *testing.T) {
 		"wrong_azp":       func(c jwt.MapClaims) { c["azp"] = "other-api" },
 		"wrong_client_id": func(c jwt.MapClaims) { c["client_id"] = "other-api" },
 		"missing_sid":     func(c jwt.MapClaims) { delete(c, "sid") },
+		"empty_sid":       func(c jwt.MapClaims) { c["sid"] = "" },
 		"blank_sid":       func(c jwt.MapClaims) { c["sid"] = " " },
 		"wrong_aud":       func(c jwt.MapClaims) { c["aud"] = "portal-api" },
 		"multi_aud":       func(c jwt.MapClaims) { c["aud"] = []string{"invitations-rpc", "booking-rpc"} },

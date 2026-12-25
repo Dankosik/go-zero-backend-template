@@ -99,6 +99,7 @@ func TestPrepareRemoteOutcomes(t *testing.T) {
 	}{
 		{"unavailable", nil, status.Error(codes.Unavailable, "unavailable")},
 		{"deadline", nil, status.Error(codes.DeadlineExceeded, "timeout")},
+		{"remote_canceled_while_live", nil, status.Error(codes.Canceled, "remote canceled")},
 		{"permission_denied", nil, status.Error(codes.PermissionDenied, "forbidden")},
 		{"mismatched_id", &invmailv1.GetInvitationMailDataResponse{
 			InvitationId:   new("019ff8c0-7248-795e-8260-53bec31e66a2"),
@@ -118,6 +119,16 @@ func TestPrepareRemoteOutcomes(t *testing.T) {
 			InvitationId:   new(invID),
 			Status:         invmailv1.InvitationMailStatus_INVITATION_MAIL_STATUS_ACTIVE.Enum(),
 			RecipientEmail: new("not-an-email"),
+		}, nil},
+		{"active_display_name_email", &invmailv1.GetInvitationMailDataResponse{
+			InvitationId:   new(invID),
+			Status:         invmailv1.InvitationMailStatus_INVITATION_MAIL_STATUS_ACTIVE.Enum(),
+			RecipientEmail: new("Alice <colleague@example.test>"),
+		}, nil},
+		{"active_padded_email", &invmailv1.GetInvitationMailDataResponse{
+			InvitationId:   new(invID),
+			Status:         invmailv1.InvitationMailStatus_INVITATION_MAIL_STATUS_ACTIVE.Enum(),
+			RecipientEmail: new(" colleague@example.test "),
 		}, nil},
 		{"unspecified_status", &invmailv1.GetInvitationMailDataResponse{
 			InvitationId:   new(invID),

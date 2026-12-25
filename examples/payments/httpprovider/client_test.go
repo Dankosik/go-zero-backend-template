@@ -583,6 +583,34 @@ func TestClientInquireClassificationsAndValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("not_found_noncanonical_body_is_invalid_reply", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{name: "wrong_code", body: `{"code":"route_missing","detail":"` + bodyCanary + `"}`},
+			{name: "empty_code", body: `{"code":"","detail":"` + bodyCanary + `"}`},
+			{name: "missing_code", body: `{"error":"` + bodyCanary + `"}`},
+			{name: "non_json_html", body: `<html><body>404 Not Found ` + bodyCanary + `</body></html>`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				setHandler(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, tc.body)
+				})
+				for _, chargeID := range []string{"", "chg-404"} {
+					res, err := cl.Inquire(t.Context(), req.PaymentID, chargeID)
+					if res.Found {
+						t.Fatalf("404 %s (chargeID=%q) returned Found=true", tc.name, chargeID)
+					}
+					assertProviderError(t, err, provider.OutcomeInvalidReply, payenqueue.ErrInvalidReply, apiKey, bodyCanary)
+				}
+				_, verifyErr := cl.VerifyCharge(t.Context(), req.PaymentID, "chg-404")
+				assertProviderError(t, verifyErr, provider.OutcomeInvalidReply, payenqueue.ErrInvalidReply, apiKey, bodyCanary)
+			})
+		}
+	})
+
 	t.Run("ambiguous_refusal", func(t *testing.T) {
 		out, err := cl.PrepareCharge(req)
 		if err != nil {

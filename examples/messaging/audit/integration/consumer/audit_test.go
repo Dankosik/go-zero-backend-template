@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nats-io/nats.go"
 	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/examples/messaging/audit/internal/consumer"
@@ -21,6 +22,8 @@ import (
 	v1 "example.com/backend/examples/messaging/internal/gen/events/orders/v1"
 	"example.com/backend/internal/platform/event"
 	"example.com/backend/internal/platform/inbox/consume"
+	"example.com/backend/internal/platform/jetstream"
+	"example.com/backend/tests/fixtures/broker"
 	"example.com/backend/tests/fixtures/pgtest"
 )
 
@@ -178,4 +181,54 @@ func quarantine(t *testing.T, pool *pgxpool.Pool, d inbox.Delivery) {
 	if err := inbox.Process(t.Context(), pool, d, consumer.Apply); !errors.Is(err, inbox.ErrQuarantined) {
 		t.Fatalf("want committed quarantine, got %v", err)
 	}
+}
+
+func TestHandlerCannotForgeQuarantine(t *testing.T) {
+	_, pool, admin := database(t)
+	b := broker.Start(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	forged := func(context.Context, pgx.Tx, inbox.Delivery) error {
+		return inbox.ErrQuarantined
+	}
+	if err := inbox.Process(ctx, pool, delivery(t, 100), forged); err == nil || errors.Is(err, inbox.ErrQuarantined) {
+		t.Fatalf("Process allowed handler to forge ErrQuarantined: %v", err)
+	}
+	expectSQL(t, admin, `SELECT NOT EXISTS(SELECT FROM app.inbox_quarantine) AND NOT EXISTS(SELECT FROM app.inbox)`)
+
+	pub, err := jetstream.Open(ctx, b.Config(broker.Publisher))
+	check(t, err)
+	defer pub.Conn.Close()
+	client, sub := subscriber(t, b)
+	runner, err := inbox.NewSubscriber(ctx, pool)
+	check(t, err)
+
+	msg := delivery(t, 0).Message
+	ack, err := pub.Publish(ctx, drafted.Destination, &nats.Msg{Subject: msg.Subject, Header: msg.Header, Data: msg.Data})
+	check(t, err)
+
+	firstCtx, stopFirst := context.WithTimeout(ctx, 5*time.Second)
+	defer stopFirst()
+	err = runner.Run(firstCtx, sub, logical, "g1", func(work context.Context, tx pgx.Tx, d inbox.Delivery) error {
+		stopFirst()
+		return forged(work, tx, d)
+	})
+	check(t, err)
+	expectSQL(t, admin, `SELECT NOT EXISTS(SELECT FROM app.inbox_quarantine) AND NOT EXISTS(SELECT FROM app.audit_entry)`)
+	info, err := sub.Info(ctx)
+	check(t, err)
+	if info.Delivered.Consumer != 1 || info.AckFloor.Stream != 0 {
+		t.Fatalf("forged ErrQuarantined terminated message without quarantine: delivered=%d ack_floor=%d", info.Delivered.Consumer, info.AckFloor.Stream)
+	}
+
+	check(t, once(ctx, sub, runner))
+	expectSQL(t, admin, `SELECT count(*)=1 FROM app.audit_entry`)
+	expectSQL(t, admin, `SELECT NOT EXISTS(SELECT FROM app.inbox_quarantine)`)
+	info, err = sub.Info(ctx)
+	check(t, err)
+	if info.Delivered.Consumer != 2 || info.AckFloor.Stream != ack.Sequence || info.NumAckPending != 0 {
+		t.Fatalf("redelivery after forged ErrQuarantined did not commit cleanly: %+v", info)
+	}
+	check(t, client.Drain(ctx))
 }

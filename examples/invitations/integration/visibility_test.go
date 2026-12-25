@@ -11,6 +11,8 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/zeromicro/go-zero/core/logx/logtest"
+
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/identity/bearer"
@@ -138,4 +140,38 @@ func TestInvitationVisibilityAfterAdmission(t *testing.T) {
 	read(id, 403, "forbidden")
 	exec("UPDATE app.invitation_accounts SET issuer=$1", provider.Issuer)
 	read(id, 200, "")
+
+	t.Run("missingCallerFailsClosed", func(t *testing.T) {
+		unwrapped, err := svc.NewServiceContext(4096, actor.TenantID, svc.Invitations{DB: db.App})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var authorizeCalls atomic.Int32
+		origAuthz := unwrapped.Authorize
+		unwrapped.Authorize = func(ctx context.Context, action svc.Action) (svc.Actor, error) {
+			authorizeCalls.Add(1)
+			return origAuthz(ctx, action)
+		}
+		var reads atomic.Int32
+		logs := logtest.NewCollector(t)
+		unprotected := mountInvitations(t, unwrapped, nil, &reads)
+		defer unprotected.Close()
+
+		getReq := request(t, unprotected, "GET", collection+"/"+id, "")
+		getReq.Header.Set("Authorization", "Bearer "+token)
+		send(t, unprotected, getReq, 500, "internal").hides(t, id)
+
+		postReq := post(t, unprotected, payload)
+		postReq.Header.Set("Authorization", "Bearer "+token)
+		send(t, unprotected, postReq, 500, "internal").hides(t, id)
+
+		unprotected.Close()
+		if authorizeCalls.Load() != 0 || reads.Load() != 0 {
+			t.Fatalf("requireCaller let request reach Authorize (%d) or read body (%d)", authorizeCalls.Load(), reads.Load())
+		}
+		checkAccessLog(t, logs.String(), []accessOutcome{
+			{500, "unknown", "missing_caller"},
+			{500, "unknown", "missing_caller"},
+		})
+	})
 }

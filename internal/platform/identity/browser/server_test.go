@@ -56,18 +56,55 @@ func TestClosedByDefault(t *testing.T) {
 		func(c *browser.Config) { c.ClientID = "" },
 		func(c *browser.Config) { c.Audience = "" },
 		func(c *browser.Config) { c.Scope = "offline_access" },
+		func(c *browser.Config) { c.Scope = "openid" },
 		func(c *browser.Config) { c.Origin = "https://accounts.example/callback" },
 		func(c *browser.Config) { c.Origin = "http://accounts.example" },
+		func(c *browser.Config) { c.Origin = "https://APP.EXAMPLE.TEST" },
+		func(c *browser.Config) { c.Origin = "https://app.example.test:0443" },
+		func(c *browser.Config) { c.Origin = "https://app.example.test:00443" },
+		func(c *browser.Config) { c.Origin = "https://[2001:DB8::1]:8443" },
+		func(c *browser.Config) { c.Origin = "https://app.example.test:0" },
+		func(c *browser.Config) { c.Origin = "https://app.example.test:70000" },
+		func(c *browser.Config) { c.Origin = "https://app.example.test:" },
 		func(c *browser.Config) { c.ActiveKey = "retired" },
 		func(c *browser.Config) { c.Keys = map[string][]byte{"k": {1}} },
+		func(c *browser.Config) { c.Keys = map[string][]byte{"": make([]byte, 32)}; c.ActiveKey = "" },
+		func(c *browser.Config) { c.IdleTTL = 0 },
 		func(c *browser.Config) { c.AbsoluteTTL = time.Second },
 		func(c *browser.Config) { c.AttemptTTL = 0 },
 		func(c *browser.Config) { c.RefreshTimeout = 0 },
+		func(c *browser.Config) { c.RefreshBefore = -time.Second },
 	} {
 		bad := cfg
 		invalid(&bad)
 		if _, err := browser.New(bad, trust, pool, accounts); err == nil {
-			t.Fatal("accepted incomplete configuration")
+			t.Errorf("accepted invalid configuration: %+v", bad)
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		trust    *identity.Trust
+		pool     *pgxpool.Pool
+		accounts browser.Accounts
+	}{
+		{"nil_trust", nil, pool, accounts},
+		{"zero_trust", &identity.Trust{}, pool, accounts},
+		{"nil_pool", trust, nil, accounts},
+		{"nil_accounts", trust, pool, nil},
+	} {
+		if _, err := browser.New(cfg, tc.trust, tc.pool, tc.accounts); err == nil {
+			t.Errorf("New(%s) unexpectedly succeeded", tc.name)
+		}
+	}
+	for _, validOrigin := range []string{
+		"https://app.example.test",
+		"https://app.example.test:8443",
+		"https://[::1]:8443",
+	} {
+		okCfg := cfg
+		okCfg.Origin = validOrigin
+		if _, err := browser.New(okCfg, trust, pool, accounts); err != nil {
+			t.Errorf("rejected valid origin %q: %v", validOrigin, err)
 		}
 	}
 	auth, err := browser.New(cfg, trust, pool, accounts)
@@ -80,6 +117,9 @@ func TestClosedByDefault(t *testing.T) {
 	}
 	auth.Register(server.Routes)
 	server.Routes.AddRoute(rest.Route{Method: "GET", Path: "/new", Handler: func(http.ResponseWriter, *http.Request) { t.Fatal("unprotected route") }})
+	server.Routes.AddRoute(rest.Route{Method: http.MethodPost, Path: "/mutate", Handler: func(http.ResponseWriter, *http.Request) {
+		t.Fatal("mutating route bypassed CSRF/origin check")
+	}})
 	h, err := rest.NewServerless(server.Routes)
 	if err != nil {
 		t.Fatal(err)
@@ -92,6 +132,109 @@ func TestClosedByDefault(t *testing.T) {
 		if w.Code != want || w.Header().Get("Location") != "" {
 			t.Errorf("%s returned %d, want %d", endpoint, w.Code, want)
 		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		method string
+		target string
+		edit   func(*http.Request)
+		want   int
+	}{
+		{
+			name:   "callback_wrong_host",
+			method: http.MethodGet,
+			target: "https://evil.example/auth/callback",
+			want:   http.StatusBadRequest,
+		},
+		{
+			name:   "signed_out_wrong_host",
+			method: http.MethodGet,
+			target: "https://evil.example/auth/signed-out",
+			want:   http.StatusBadRequest,
+		},
+		{
+			name:   "login_path_traversal",
+			method: http.MethodGet,
+			target: "https://accounts.example/a/../auth/login",
+			want:   http.StatusBadRequest,
+		},
+		{
+			name:   "login_percent_encoded_bypass",
+			method: http.MethodGet,
+			target: "https://accounts.example/%61uth/login",
+			want:   http.StatusBadRequest,
+		},
+		{
+			name:   "ambiguous_cookie_and_bearer",
+			method: http.MethodGet,
+			target: "https://accounts.example/new",
+			edit: func(r *http.Request) {
+				r.AddCookie(&http.Cookie{Name: identity.SessionCookie, Value: "sess-1"})
+				r.Header.Set("Authorization", "Bearer tok")
+			},
+			want: http.StatusUnauthorized,
+		},
+		{
+			name:   "duplicate_session_cookie",
+			method: http.MethodGet,
+			target: "https://accounts.example/new",
+			edit: func(r *http.Request) {
+				r.AddCookie(&http.Cookie{Name: identity.SessionCookie, Value: "sess-1"})
+				r.AddCookie(&http.Cookie{Name: identity.SessionCookie, Value: "sess-2"})
+			},
+			want: http.StatusUnauthorized,
+		},
+		{
+			name:   "post_cross_origin",
+			method: http.MethodPost,
+			target: "https://accounts.example/mutate",
+			edit: func(r *http.Request) {
+				r.AddCookie(&http.Cookie{Name: identity.SessionCookie, Value: "sess-1"})
+				r.Header.Set("Origin", "https://evil.example")
+			},
+			want: http.StatusForbidden,
+		},
+		{
+			name:   "post_cross_site_fetch_header",
+			method: http.MethodPost,
+			target: "https://accounts.example/mutate",
+			edit: func(r *http.Request) {
+				r.AddCookie(&http.Cookie{Name: identity.SessionCookie, Value: "sess-1"})
+				r.Header.Set("Origin", "https://accounts.example")
+				r.Header.Set("Sec-Fetch-Site", "cross-site")
+			},
+			want: http.StatusForbidden,
+		},
+		{
+			name:   "post_missing_csrf_token",
+			method: http.MethodPost,
+			target: "https://accounts.example/mutate",
+			edit: func(r *http.Request) {
+				r.AddCookie(&http.Cookie{Name: identity.SessionCookie, Value: "sess-1"})
+				r.Header.Set("Origin", "https://accounts.example")
+				r.Header.Set("Sec-Fetch-Site", "same-origin")
+			},
+			want: http.StatusForbidden,
+		},
+	} {
+		t.Run("routes/"+tc.name, func(t *testing.T) {
+			r := httptest.NewRequestWithContext(t.Context(), tc.method, tc.target, http.NoBody)
+			if tc.edit != nil {
+				tc.edit(r)
+			}
+			w := httptest.NewRecorder()
+			h.Serve(w, r)
+			if w.Code != tc.want {
+				t.Fatalf("%s got HTTP %d, want %d", tc.name, w.Code, tc.want)
+			}
+			if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Referrer-Policy") != "no-referrer" {
+				t.Fatalf("%s missing security headers: %v", tc.name, w.Header())
+			}
+		})
+	}
+	if id, ok := browser.AccountID(t.Context()); ok || id != uuid.Nil() {
+		t.Fatalf("empty context AccountID = (%v, %v), want (nil, false)", id, ok)
 	}
 }
 

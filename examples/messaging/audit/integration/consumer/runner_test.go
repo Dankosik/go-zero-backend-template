@@ -59,6 +59,16 @@ func TestSubscriberRunnerLifecycle(t *testing.T) {
 		msg := delivery(t, 0).Message
 		ack, err := pub.Publish(ctx, drafted.Destination, &nats.Msg{Subject: msg.Subject, Header: msg.Header, Data: msg.Data})
 		check(t, err)
+		for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			info, infoErr := obsCons.Info(ctx)
+			check(t, infoErr)
+			if info.NumPending >= before.NumPending+1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("published sequence %d did not appear pending on consumer: %+v", ack.Sequence, info)
+			}
+		}
 		return publication{id: msg.Header["ce-id"][0], sequence: ack.Sequence, deliveredBefore: before.Delivered.Consumer}
 	}
 	pgSessions := func(t *testing.T) (int, int64) {

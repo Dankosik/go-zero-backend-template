@@ -795,4 +795,22 @@ func TestResendRetrieveAbortIdentityAndInputValidation(t *testing.T) {
 			t.Fatalf("conflicting duplicate delivery_id tags = %v, want ErrConflict", err)
 		}
 	})
+
+	for name, body := range map[string]string{
+		"empty_tags":          `{"id":"email-empty","last_event":"delivered","tags":[]}`,
+		"missing_tags":        `{"id":"email-empty","last_event":"delivered"}`,
+		"unrelated_tags_only": `{"id":"email-empty","last_event":"delivered","tags":[{"name":"template","value":"invitation_v1"}]}`,
+	} {
+		t.Run(name+"_rejected", func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			t.Cleanup(srv.Close)
+
+			client := newTestResendClient(t, srv.URL, writeServerCA(t, srv), secretCanary, 1000)
+			if status, err := client.VerifyDelivery(t.Context(), "del-1", "email-empty"); !errors.Is(err, mailworker.ErrConflict) || status.ID != "" {
+				t.Fatalf("%s VerifyDelivery = (%+v, %v), want empty status and ErrConflict", name, status, err)
+			}
+		})
+	}
 }

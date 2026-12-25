@@ -56,7 +56,10 @@ func TestAuthentication(t *testing.T) {
 	t.Run("RefreshRejectsChangedGrants", testRefreshRejectsChangedGrants)
 	t.Run("RefreshBeforeSendReturnsInvalidWhenSessionRevoked", testRefreshBeforeSendReturnsInvalidWhenSessionRevoked)
 	t.Run("RefreshLeaseCoversInBudgetExchangeAndFinish", testRefreshLeaseCoversInBudgetExchangeAndFinish)
+	t.Run("RefreshRecoversDroppedCommitResponse", testRefreshRecoversDroppedCommitResponse)
+	t.Run("RefreshPreSendFallbackWhileAccessTokenValid", testRefreshPreSendFallbackWhileAccessTokenValid)
 	t.Run("CallbackBindsOneAttemptToOneBrowser", testCallbackBindsOneAttemptToOneBrowser)
+	t.Run("CallbackRejectsNonBearerTokenType", testCallbackRejectsNonBearerTokenType)
 	t.Run("NewLoginSupersedesOutstandingBrowserAttempt", testNewLoginSupersedesOutstandingBrowserAttempt)
 	t.Run("NewLoginSupersedesCallbackDuringAccountLookup", testNewLoginSupersedesCallbackDuringAccountLookup)
 	t.Run("ConcurrentCallbacksConsumeCodeOnceAcrossReplicas", testConcurrentCallbacksConsumeCodeOnceAcrossReplicas)
@@ -77,6 +80,9 @@ func TestAuthentication(t *testing.T) {
 	t.Run("LocalLogoutInvalidatesInFlightBrowserCallback", testLocalLogoutInvalidatesInFlightBrowserCallback)
 	t.Run("ConcurrentLogoutAndCallbackSerializeWithoutDeadlock", testConcurrentLogoutAndCallbackSerializeWithoutDeadlock)
 	t.Run("LocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel", testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel)
+	t.Run("RevokeAuthEscapesSpecialClientSecret", testRevokeAuthEscapesSpecialClientSecret)
+	t.Run("LogoutRejectsAmbiguousCredentials", testLogoutRejectsAmbiguousCredentials)
+	t.Run("BackchannelLogoutReturns503WhenJWKSUnavailable", testBackchannelLogoutReturns503WhenJWKSUnavailable)
 	t.Run("BackchannelBodyTimeoutReturns408", testBackchannelBodyTimeoutReturns408)
 }
 
