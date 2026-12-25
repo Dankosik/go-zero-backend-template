@@ -4,6 +4,9 @@ import json
 import re
 import subprocess
 import sys
+from pathlib import Path
+
+TEST_FUNC_PATTERN = re.compile(r"^func (Test(?:[^a-z]\w*)?)\s*\(\s*\w+\s+\*testing\.T\s*\)", re.MULTILINE)
 
 
 def list_packages(extra):
@@ -26,6 +29,19 @@ def list_packages(extra):
     return packages
 
 
+def list_package_tests(pkg):
+    out = subprocess.check_output(
+        ["go", "list", "-tags=integration", "-json=Dir,TestGoFiles,XTestGoFiles", pkg],
+        text=True,
+    )
+    info = json.loads(out)
+    root = Path(info["Dir"])
+    tests = []
+    for name in info.get("TestGoFiles", []) + info.get("XTestGoFiles", []):
+        tests.extend(TEST_FUNC_PATTERN.findall((root / name).read_text()))
+    return sorted(tests)
+
+
 def integration_packages(module):
     base = list_packages([])
     integ = list_packages(["-tags=integration"])
@@ -37,41 +53,77 @@ def integration_packages(module):
     )
 
 
+def select_test_shard(shard, pkg, parallel):
+    match = re.fullmatch(r"[^/]+-(\d+)/(\d+)", shard)
+    index, total = int(match[1]), int(match[2])
+    if total < 1 or index >= total:
+        sys.exit(f"Invalid test shard: {shard}")
+    tests = list_package_tests(f"./{pkg}")
+    selected = [name for i, name in enumerate(tests) if i % total == index]
+    if not selected:
+        sys.exit(f"Shard {shard} matched no tests in {pkg}")
+    pattern = "^(" + "|".join(re.escape(name) for name in selected) + ")$"
+    return [f"-parallel={parallel}", "-run", pattern, f"./{pkg}"], {pkg}, set(selected)
+
+
 def resolve_shard(shard, module):
-    if match := re.fullmatch(r"adoption-(\d+)/(\d+)", shard):
-        index, total = int(match[1]), int(match[2])
-        if total < 1 or index >= total:
-            sys.exit(f"Invalid adoption shard: {shard}")
-        listed = subprocess.check_output(
-            ["go", "test", "-tags=integration", "-list", "^Test", "./tests/adoption"],
-            text=True,
-        )
-        tests = sorted(line.strip() for line in listed.splitlines() if line.startswith("Test"))
-        selected = [name for i, name in enumerate(tests) if i % total == index]
-        if not selected:
-            sys.exit(f"Adoption shard {shard} matched no tests")
-        pattern = "^(" + "|".join(re.escape(name) for name in selected) + ")$"
-        return ["-parallel=1", "-run", pattern, "./tests/adoption"], {"tests/adoption"}, set(selected)
+    if re.fullmatch(r"adoption-(\d+)/(\d+)", shard):
+        return select_test_shard(shard, "tests/adoption", 1)
+    if re.fullmatch(r"examples-invitations-(\d+)/(\d+)", shard):
+        return select_test_shard(shard, "examples/invitations/integration", 2)
 
     packages = integration_packages(module)
 
+    def has_prefix(path, prefix):
+        return path == prefix or path.startswith(prefix + "/")
+
     def is_messaging(path):
-        return path == "examples/messaging" or path.startswith("examples/messaging/")
+        return has_prefix(path, "examples/messaging")
+
+    def is_messaging_audit(path):
+        return has_prefix(path, "examples/messaging/audit")
+
+    def is_messaging_core(path):
+        return path == "examples/messaging/integration" or has_prefix(path, "examples/messaging/projection")
 
     def is_invitations(path):
-        return path == "examples/invitations" or path.startswith("examples/invitations/")
+        return has_prefix(path, "examples/invitations")
+
+    def is_payments(path):
+        return has_prefix(path, "examples/payments") or has_prefix(path, "examples/browser-confirm")
+
+    def is_e2e_or_resilience(path):
+        return has_prefix(path, "tests/e2e") or has_prefix(path, "tests/resilience")
 
     if shard == "examples-messaging":
         chosen = [p for p in packages if is_messaging(p)]
+    elif shard == "examples-messaging-audit":
+        chosen = [p for p in packages if is_messaging_audit(p)]
+    elif shard == "examples-messaging-core":
+        chosen = [p for p in packages if is_messaging_core(p)]
+    elif shard == "examples-messaging-orders":
+        chosen = [p for p in packages if is_messaging(p) and not is_messaging_audit(p) and not is_messaging_core(p)]
     elif shard == "examples-invitations":
         chosen = [p for p in packages if is_invitations(p)]
+    elif shard == "examples-payments":
+        chosen = [p for p in packages if is_payments(p)]
     elif shard == "examples-other":
-        chosen = [p for p in packages if p.startswith("examples/") and not is_messaging(p) and not is_invitations(p)]
+        chosen = [
+            p
+            for p in packages
+            if p.startswith("examples/") and not is_messaging(p) and not is_invitations(p) and not is_payments(p)
+        ]
         if not chosen:
             sys.exit(f"Shard {shard} matched no packages")
         return ["-p=1", "-parallel=1", *(f"./{p}" for p in chosen)], set(chosen), set()
+    elif shard == "tests-e2e-and-resilience":
+        chosen = [p for p in packages if is_e2e_or_resilience(p)]
     elif shard == "tests-and-platform":
-        chosen = [p for p in packages if p != "tests/adoption" and not p.startswith("examples/")]
+        chosen = [
+            p
+            for p in packages
+            if p != "tests/adoption" and not p.startswith("examples/") and not is_e2e_or_resilience(p)
+        ]
     else:
         sys.exit(f"Unknown shard: {shard}")
     if not chosen:

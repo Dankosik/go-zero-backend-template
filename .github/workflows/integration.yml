@@ -16,24 +16,61 @@ env:
   GOENV: off
   GOTELEMETRY: off
 jobs:
-  cache:
-    name: cache
+  scope:
+    name: scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - if: github.event_name == 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify pushed changes
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |-
+          set -euo pipefail
+          docs_only=false
+          if [[ "$EVENT_NAME" == "push" && -n "$BEFORE" && "$BEFORE" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            mapfile -t changed < <(git diff --no-renames --name-only "${BEFORE}..${AFTER}")
+            if (( ${#changed[@]} > 0 )); then
+              docs_only=true
+              for path in "${changed[@]}"; do
+                if [[ "$path" != *.md ]]; then
+                  docs_only=false
+                  break
+                fi
+              done
+            fi
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+
+  cache-deps:
+    name: cache (deps)
     if: github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'schedule')
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
+    outputs:
+      go_hash: ${{ steps.hashes.outputs.go_hash }}
+      lint_hash: ${{ steps.hashes.outputs.lint_hash }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
-        with:
-          version: 2026.12.9
-          sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
-          cache: false
-          install_args: --locked go just golangci-lint
-      - name: Compute daily cache key
-        id: date
-        run: echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+      - name: Compute source cache hashes
+        id: hashes
+        run: |-
+          set -euo pipefail
+          go_hash=$(git ls-files -s -- '*.go' go.mod go.sum | sha256sum | cut -c1-16)
+          lint_hash=$(git ls-files -s -- '*.go' go.mod go.sum .golangci.yml mise.lock | sha256sum | cut -c1-16)
+          echo "go_hash=$go_hash" >> "$GITHUB_OUTPUT"
+          echo "lint_hash=$lint_hash" >> "$GITHUB_OUTPUT"
       - name: Restore Go module cache
         id: mod-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -42,6 +79,20 @@ jobs:
           key: go-mod-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'dev/tools/go.sum') }}
           restore-keys: |
             go-mod-v3-${{ runner.os }}-${{ runner.arch }}-
+      - name: Check pinned project tool binaries
+        id: tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/bin
+          key: tools-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'dev/tools/go.mod', 'dev/tools/go.sum') }}
+          lookup-only: true
+      - if: steps.mod-cache.outputs.cache-hit != 'true' || steps.tools-cache.outputs.cache-hit != 'true'
+        uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
+        with:
+          version: 2026.12.9
+          sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
+          cache: false
+          install_args: --locked go just
       - name: Download Go modules on cache miss
         if: steps.mod-cache.outputs.cache-hit != 'true'
         run: |-
@@ -55,12 +106,6 @@ jobs:
         with:
           path: ~/go/pkg/mod
           key: ${{ steps.mod-cache.outputs.cache-primary-key }}
-      - name: Restore pinned project tool binaries
-        id: tools-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .tools/bin
-          key: tools-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'dev/tools/go.mod', 'dev/tools/go.sum') }}
       - name: Build pinned project tool binaries on cache miss
         if: steps.tools-cache.outputs.cache-hit != 'true'
         run: just tools
@@ -70,37 +115,103 @@ jobs:
         with:
           path: .tools/bin
           key: ${{ steps.tools-cache.outputs.cache-primary-key }}
+
+  cache-race:
+    name: cache (race)
+    needs: cache-deps
+    if: github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'schedule')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Check race Go build cache
         id: race-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-race-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ steps.date.outputs.day }}
+          key: go-build-race-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ needs.cache-deps.outputs.go_hash }}
           lookup-only: true
+      - if: steps.race-cache.outputs.cache-hit != 'true'
+        uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
+        with:
+          version: 2026.12.9
+          sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
+          cache: false
+          install_args: --locked go
+      - name: Restore Go module cache
+        if: steps.race-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'dev/tools/go.sum') }}
+          restore-keys: |
+            go-mod-v3-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore previous race Go build cache
+        if: steps.race-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.race-cache.outputs.cache-primary-key }}
+          restore-keys: |
+            go-build-race-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
+            go-build-race-v3-${{ runner.os }}-${{ runner.arch }}-
       - name: Warm race Go build cache
         if: steps.race-cache.outputs.cache-hit != 'true'
-        run: |-
-          set -euo pipefail
-          rm -rf ~/.cache/go-build
-          go test -race -tags=integration -exec=true ./...
+        run: go test -race -tags=integration -exec=true ./...
       - name: Save race Go build cache
         if: steps.race-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
           key: ${{ steps.race-cache.outputs.cache-primary-key }}
+
+  cache-static:
+    name: cache (static)
+    needs: cache-deps
+    if: github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'schedule')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Check static Go build cache
         id: static-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ steps.date.outputs.day }}
+          key: go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ needs.cache-deps.outputs.go_hash }}
           lookup-only: true
+      - if: steps.static-cache.outputs.cache-hit != 'true'
+        uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
+        with:
+          version: 2026.12.9
+          sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
+          cache: false
+          install_args: --locked go
+      - name: Restore Go module cache
+        if: steps.static-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'dev/tools/go.sum') }}
+          restore-keys: |
+            go-mod-v3-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore previous static Go build cache
+        if: steps.static-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.static-cache.outputs.cache-primary-key }}
+          restore-keys: |
+            go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
+            go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-
       - name: Warm static Go build cache
         if: steps.static-cache.outputs.cache-hit != 'true'
         run: |-
           set -euo pipefail
-          rm -rf ~/.cache/go-build
           GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./...
           go build -o /dev/null ./examples/invitations/cmd/migrate
           go build -o /dev/null ./dev/check_boundaries.go
@@ -111,21 +222,75 @@ jobs:
         with:
           path: ~/.cache/go-build
           key: ${{ steps.static-cache.outputs.cache-primary-key }}
+
+  cache-lint:
+    name: cache (lint)
+    needs: cache-deps
+    if: github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'schedule')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check lint Go build cache
+        id: lint-go-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-lint-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ needs.cache-deps.outputs.go_hash }}
+          lookup-only: true
       - name: Check golangci-lint cache
         id: lint-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/golangci-lint-cache
-          key: golangci-lint-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', '.golangci.yml', 'go.sum') }}-${{ steps.date.outputs.day }}
+          key: golangci-lint-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', '.golangci.yml', 'go.sum') }}-${{ needs.cache-deps.outputs.lint_hash }}
           lookup-only: true
-      - name: Warm golangci-lint cache
-        if: steps.lint-cache.outputs.cache-hit != 'true'
+      - if: steps.lint-go-cache.outputs.cache-hit != 'true' || steps.lint-cache.outputs.cache-hit != 'true'
+        uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
+        with:
+          version: 2026.12.9
+          sha256: 36e459756b4bbd30597f8218d87accd675a1ce41fc3494d9e7bb751966cf0d03
+          cache: false
+          install_args: --locked go just golangci-lint
+      - name: Restore Go module cache
+        if: steps.lint-go-cache.outputs.cache-hit != 'true' || steps.lint-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'dev/tools/go.sum') }}
+          restore-keys: |
+            go-mod-v3-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore previous lint Go build cache
+        if: steps.lint-go-cache.outputs.cache-hit != 'true' || steps.lint-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.lint-go-cache.outputs.cache-primary-key }}
+          restore-keys: |
+            go-build-lint-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
+            go-build-lint-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore previous golangci-lint cache
+        if: steps.lint-go-cache.outputs.cache-hit != 'true' || steps.lint-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/golangci-lint-cache
+          key: ${{ steps.lint-cache.outputs.cache-primary-key }}
+          restore-keys: |
+            golangci-lint-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', '.golangci.yml', 'go.sum') }}-
+            golangci-lint-v3-${{ runner.os }}-${{ runner.arch }}-
+      - name: Warm golangci-lint and Go lint caches
+        if: steps.lint-go-cache.outputs.cache-hit != 'true' || steps.lint-cache.outputs.cache-hit != 'true'
         env:
           GOLANGCI_LINT_CACHE: ${{ runner.temp }}/golangci-lint-cache
-        run: |-
-          set -euo pipefail
-          rm -rf "$GOLANGCI_LINT_CACHE"
-          just lint-go
+        run: just lint-go
+      - name: Save lint Go build cache
+        if: steps.lint-go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.lint-go-cache.outputs.cache-primary-key }}
       - name: Save golangci-lint cache
         if: steps.lint-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -135,19 +300,27 @@ jobs:
 
   integration:
     name: integration (${{ matrix.shard }})
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         shard:
-          - adoption-0/4
-          - adoption-1/4
-          - adoption-2/4
-          - adoption-3/4
-          - examples-invitations
+          - adoption-0/5
+          - adoption-1/5
+          - adoption-2/5
+          - adoption-3/5
+          - adoption-4/5
+          - examples-invitations-0/2
+          - examples-invitations-1/2
+          - examples-messaging-audit
+          - examples-messaging-core
+          - examples-messaging-orders
+          - examples-payments
           - examples-other
-          - examples-messaging
+          - tests-e2e-and-resilience
           - tests-and-platform
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -166,6 +339,15 @@ jobs:
           key: go-mod-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'dev/tools/go.sum') }}
           restore-keys: |
             go-mod-v3-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore static Go build cache for adoption compilations
+        if: startsWith(matrix.shard, 'adoption-')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-restore
+          restore-keys: |
+            go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
+            go-build-static-v3-${{ runner.os }}-${{ runner.arch }}-
       - name: Restore race Go build cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -190,6 +372,8 @@ jobs:
 
   audit-and-smoke:
     name: audit-and-smoke
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
