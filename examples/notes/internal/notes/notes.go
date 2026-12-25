@@ -37,6 +37,9 @@ func (n Notes) db() postgres.Observer {
 }
 
 func (n Notes) Check(ctx context.Context) error {
+	if n.DB == nil {
+		return postgres.ErrTarget
+	}
 	start := time.Now()
 	var ready bool
 	err := n.DB.QueryRow(ctx, `SELECT NOT pg_is_in_recovery()

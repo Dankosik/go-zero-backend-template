@@ -22,40 +22,46 @@ type ServiceContext struct {
 }
 
 func New(config local.Config, remote local.Peer, db postgres.Config) (*ServiceContext, error) {
-	ctx, cancel := local.Startup(3 * time.Second)
-	defer cancel()
+	if err := remote.Validate(config); err != nil {
+		return nil, err
+	}
 	client, err := enqueue.NewInserter()
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := local.Startup(3 * time.Second)
+	defer cancel()
 	pool, err := postgres.NewPool(ctx, "orders", db)
 	if err != nil {
 		return nil, err
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			pool.Close()
+		}
+	}()
 	store := repository.Store{Pool: pool, Inserter: client}
 	if err := store.CheckReplay(ctx); err != nil {
-		pool.Close()
 		return nil, err
 	}
 	gate, err := pressure.Start(ctx, db, config.MaxConcurrent)
 	if err != nil {
-		pool.Close()
 		return nil, err
 	}
-	if err := remote.Validate(config); err != nil {
-		gate.Close()
-		pool.Close()
-		return nil, err
-	}
+	defer func() {
+		if !ok {
+			gate.Close()
+		}
+	}()
 	conn, err := rpcclient.ConnectLocal("catalog",
 		rpcclient.Caller{ListenOn: config.ListenOn, TimeoutMillis: config.TimeoutMillis, MaxBytes: config.MaxBytes},
 		rpcclient.Target{Target: remote.Target, TimeoutMillis: remote.TimeoutMillis},
 	)
 	if err != nil {
-		gate.Close()
-		pool.Close()
 		return nil, err
 	}
+	ok = true
 	return &ServiceContext{conn: conn, Drafts: &logic.Drafts{
 		Store: store,
 		Gate:  gate, Catalog: catalogv1.NewCatalogServiceClient(conn),

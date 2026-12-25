@@ -5,7 +5,12 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 	"uuid"
+
+	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"example.com/backend/examples/inventory/internal/stock"
 	"example.com/backend/internal/platform/idempotency"
@@ -139,4 +144,151 @@ func TestStoreFailsClosedOnZeroValueAndInvalidInputs(t *testing.T) {
 	if _, err := s.Get(ctx, actor, validRelease.ReservationID); !errors.Is(err, postgres.ErrTarget) {
 		t.Fatalf("Get with nil DB = %v, want ErrTarget", err)
 	}
+}
+
+type stubRow struct {
+	scan func(...any) error
+}
+
+func (r stubRow) Scan(dest ...any) error {
+	return r.scan(dest...)
+}
+
+type stubSavepoint struct {
+	pgx.Tx
+	queryRow func(context.Context, string, ...any) pgx.Row
+	exec     func(context.Context, string, ...any) (pgconn.CommandTag, error)
+	rollback func(context.Context) error
+	commit   func(context.Context) error
+}
+
+func (s *stubSavepoint) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return s.queryRow(ctx, sql, args...)
+}
+
+func (s *stubSavepoint) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	return s.exec(ctx, sql, args...)
+}
+
+func (s *stubSavepoint) Rollback(ctx context.Context) error {
+	return s.rollback(ctx)
+}
+
+func (s *stubSavepoint) Commit(ctx context.Context) error {
+	return s.commit(ctx)
+}
+
+type stubParentTx struct {
+	pgx.Tx
+	sp *stubSavepoint
+}
+
+func (t *stubParentTx) Begin(context.Context) (pgx.Tx, error) {
+	return t.sp, nil
+}
+
+func TestReserveTxSavepointRollbackAndExecUnavailable(t *testing.T) {
+	actor := stock.Actor{TenantID: uuid.NewV7(), PrincipalID: uuid.NewV7()}
+	req := stock.ReserveRequest{
+		OrderID:  uuid.NewV7(),
+		SKU:      "SKU-1",
+		Quantity: 1,
+		Key:      uuid.NewV7(),
+	}
+	rbBoom := errors.New("savepoint rollback canceled")
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name      string
+		insertErr error
+		execTag   pgconn.CommandTag
+	}{
+		{
+			name:      "conflict_rollback_failure_triggers_deferred_cleanup",
+			insertErr: pgx.ErrNoRows,
+		},
+		{
+			name:      "fk_violation_rollback_failure_triggers_deferred_cleanup",
+			insertErr: &pgconn.PgError{Code: pgerrcode.ForeignKeyViolation},
+		},
+		{
+			name:    "zero_rows_update_rollback_failure_triggers_deferred_cleanup",
+			execTag: pgconn.NewCommandTag("UPDATE 0"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			var rollbacks []bool
+			sp := &stubSavepoint{
+				queryRow: func(_ context.Context, _ string, _ ...any) pgx.Row {
+					return stubRow{scan: func(dest ...any) error {
+						if tc.insertErr != nil {
+							return tc.insertErr
+						}
+						ts, ok := dest[0].(*time.Time)
+						if !ok {
+							return errors.New("unexpected scan target")
+						}
+						*ts = now
+						return nil
+					}}
+				},
+				exec: func(_ context.Context, _ string, _ ...any) (pgconn.CommandTag, error) {
+					return tc.execTag, nil
+				},
+				rollback: func(rbCtx context.Context) error {
+					canceled := rbCtx.Err() != nil
+					rollbacks = append(rollbacks, canceled)
+					if canceled {
+						return rbBoom
+					}
+					return nil
+				},
+				commit: func(context.Context) error {
+					return nil
+				},
+			}
+			_, changed, err := stock.ReserveTx(ctx, &stubParentTx{sp: sp}, actor, req, allowAll)
+			if !errors.Is(err, rbBoom) || changed {
+				t.Fatalf("ReserveTx = (changed=%v, err=%v), want (false, %v)", changed, err, rbBoom)
+			}
+			if len(rollbacks) != 2 || !rollbacks[0] || rollbacks[1] {
+				t.Fatalf("rollback sequence (ctx canceled?) = %v, want [true false]", rollbacks)
+			}
+		})
+	}
+
+	t.Run("zero_rows_update_returns_unavailable_with_single_rollback", func(t *testing.T) {
+		var rollbacks int
+		sp := &stubSavepoint{
+			queryRow: func(_ context.Context, _ string, _ ...any) pgx.Row {
+				return stubRow{scan: func(dest ...any) error {
+					ts, ok := dest[0].(*time.Time)
+					if !ok {
+						return errors.New("unexpected scan target")
+					}
+					*ts = now
+					return nil
+				}}
+			},
+			exec: func(_ context.Context, _ string, _ ...any) (pgconn.CommandTag, error) {
+				return pgconn.NewCommandTag("UPDATE 0"), nil
+			},
+			rollback: func(context.Context) error {
+				rollbacks++
+				return nil
+			},
+			commit: func(context.Context) error {
+				return nil
+			},
+		}
+		_, changed, err := stock.ReserveTx(t.Context(), &stubParentTx{sp: sp}, actor, req, allowAll)
+		if !errors.Is(err, stock.ErrUnavailable) || changed {
+			t.Fatalf("ReserveTx = (changed=%v, err=%v), want (false, ErrUnavailable)", changed, err)
+		}
+		if rollbacks != 1 {
+			t.Fatalf("rollbacks = %d, want 1", rollbacks)
+		}
+	})
 }

@@ -44,9 +44,9 @@ func run(file string, spaceID, actor int64, allowed func() bool) (err error) {
 		err = errors.Join(err, ctx.Close())
 		logx.Infow("notes shutdown", logx.Field("phase", "logger_closing"))
 	}()
-	routes := []rest.Route{{Method: http.MethodPost, Path: "/v1/notes/get", Handler: ctx.read(false)}}
+	routes := []rest.Route{{Method: http.MethodPost, Path: "/v1/notes/get", Handler: ctx.get}}
 	if ctx.Preview != nil {
-		routes = append(routes, rest.Route{Method: http.MethodPost, Path: "/v1/notes/display", Handler: ctx.read(true)})
+		routes = append(routes, rest.Route{Method: http.MethodPost, Path: "/v1/notes/display", Handler: ctx.display})
 	}
 	if ctx.Notes.DB != nil {
 		routes = append(routes, rest.Route{Method: http.MethodPost, Path: "/v1/notes/rename", Handler: ctx.rename})

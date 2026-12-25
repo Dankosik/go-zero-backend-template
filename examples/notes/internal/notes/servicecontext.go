@@ -32,6 +32,9 @@ type ServiceContext struct {
 }
 
 func NewServiceContext(c Config, spaceID, actor int64, allowed func() bool) (*ServiceContext, error) {
+	if allowed == nil {
+		return nil, ErrPermission
+	}
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
@@ -74,6 +77,9 @@ func NewServiceContext(c Config, spaceID, actor int64, allowed func() bool) (*Se
 }
 
 func (s *ServiceContext) Ready(parent context.Context) bool {
+	if s == nil {
+		return false
+	}
 	if s.Config.ImmutableSource {
 		return true
 	}

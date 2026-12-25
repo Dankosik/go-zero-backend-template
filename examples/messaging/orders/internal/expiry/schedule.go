@@ -17,13 +17,22 @@ type DraftExpiryCheck struct {
 
 func (DraftExpiryCheck) Kind() string { return "order_draft_expiry_v1" }
 
-var (
-	ErrSchedule = errors.New("expiry_schedule_failed")
-	ErrChange   = errors.New("draft_change_failed")
+type reasonError string
+
+func (e reasonError) Error() string     { return string(e) }
+func (e reasonError) JobReason() string { return string(e) }
+
+const (
+	ErrSchedule reasonError = "expiry_schedule_failed"
+	ErrChange   reasonError = "draft_change_failed"
 )
 
+func validCheck(check DraftExpiryCheck, deadline time.Time) bool {
+	return check.TenantID != "" && check.DraftID != "" && check.Revision >= 1 && !deadline.IsZero()
+}
+
 func Schedule(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], check DraftExpiryCheck, deadline time.Time) error {
-	if check.TenantID == "" || check.DraftID == "" || check.Revision < 1 || deadline.IsZero() {
+	if tx == nil || client == nil || !validCheck(check, deadline) {
 		return ErrSchedule
 	}
 	opts := &river.InsertOpts{ScheduledAt: deadline}
@@ -37,6 +46,9 @@ func Schedule(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], chec
 }
 
 func Extend(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], check DraftExpiryCheck, deadline time.Time) error {
+	if tx == nil || client == nil || !validCheck(check, deadline) {
+		return ErrChange
+	}
 	err := tx.QueryRow(ctx, `UPDATE app.order_draft
 		SET revision = revision + 1, expires_at = $4
 		WHERE tenant_id = $1 AND draft_id = $2 AND revision = $3 AND status = 'draft'

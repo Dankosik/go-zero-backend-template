@@ -48,18 +48,34 @@ func TestReadHTTP(t *testing.T) {
 	}
 	s.Config.MaxBytes = 4096
 
-	for _, display := range []bool{false, true} {
-		w := postNote(t, s.read(display), `{"id":1}`)
-		if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"title":"local","revision":1}` {
-			t.Fatalf("display=%v id=1: got %d %s", display, w.Code, w.Body.String())
-		}
-		for _, bad := range []string{`{"id":0}`, `{"id":-1}`} {
-			assertProblem(t, postNote(t, s.read(display), bad), http.StatusBadRequest, "invalid_request")
-		}
-		assertProblem(t, postNote(t, s.read(display), `{"id":2}`), http.StatusNotFound, "not_found")
-		allow = false
-		assertProblem(t, postNote(t, s.read(display), `{"id":1}`), http.StatusForbidden, "forbidden")
-		allow = true
+	for _, tc := range []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{"get", s.get},
+		{"display", s.display},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := postNote(t, tc.handler, `{"id":1}`)
+			if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"title":"local","revision":1}` {
+				t.Fatalf("%s id=1: got %d %s", tc.name, w.Code, w.Body.String())
+			}
+			for _, bad := range []string{`{"id":0}`, `{"id":-1}`} {
+				assertProblem(t, postNote(t, tc.handler, bad), http.StatusBadRequest, "invalid_request")
+			}
+			assertProblem(t, postNote(t, tc.handler, `{"id":2}`), http.StatusNotFound, "not_found")
+			allow = false
+			assertProblem(t, postNote(t, tc.handler, `{"id":1}`), http.StatusForbidden, "forbidden")
+			allow = true
+		})
+	}
+
+	s.allowed = nil
+	assertProblem(t, postNote(t, s.get, `{"id":1}`), http.StatusForbidden, "forbidden")
+	assertProblem(t, postNote(t, s.display, `{"id":1}`), http.StatusForbidden, "forbidden")
+	assertProblem(t, postNote(t, s.rename, `{"id":1,"expected":1,"title":"Draft","op":"0c836250-c340-4b2a-9e48-ffde4cac1191"}`), http.StatusForbidden, "forbidden")
+	if s.Ready(t.Context()) || (*ServiceContext)(nil).Ready(t.Context()) {
+		t.Fatal("ServiceContext with nil DB or nil receiver reported Ready")
 	}
 
 	calls := 0
@@ -67,10 +83,10 @@ func TestReadHTTP(t *testing.T) {
 		calls++
 		return calls == 1
 	}
-	assertProblem(t, postNote(t, s.read(true), `{"id":1}`), http.StatusForbidden, "forbidden")
+	assertProblem(t, postNote(t, s.display, `{"id":1}`), http.StatusForbidden, "forbidden")
 	s.allowed = func() bool { return true }
 	s.Preview = nil
-	assertProblem(t, postNote(t, s.read(true), `{"id":1}`), http.StatusServiceUnavailable, "unavailable")
+	assertProblem(t, postNote(t, s.display, `{"id":1}`), http.StatusServiceUnavailable, "unavailable")
 
 	for _, tc := range []struct {
 		name   string
@@ -86,9 +102,11 @@ func TestReadHTTP(t *testing.T) {
 		{"canceled", context.Canceled, http.StatusInternalServerError, "internal"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := postNote(t, s.readWith(false, func(context.Context, int64) (Note, error) {
-				return Note{}, tc.err
-			}), `{"id":1}`)
+			w := postNote(t, func(w http.ResponseWriter, r *http.Request) {
+				s.serveRead(w, r, func(context.Context, int64) (Note, error) {
+					return Note{}, tc.err
+				}, writeNote)
+			}, `{"id":1}`)
 			if errors.Is(tc.err, context.Canceled) && w.Code == http.StatusServiceUnavailable {
 				t.Fatalf("canceled read returned 503")
 			}
@@ -128,10 +146,12 @@ func TestRenameHTTP(t *testing.T) {
 	}
 
 	var gotEdit Edit
-	w := postNote(t, s.renameWith(func(_ context.Context, edit Edit) (EditResult, error) {
-		gotEdit = edit
-		return EditResult{Revision: 2, Changed: true}, nil
-	}), validBody)
+	w := postNote(t, func(w http.ResponseWriter, r *http.Request) {
+		s.serveRename(w, r, func(_ context.Context, edit Edit) (EditResult, error) {
+			gotEdit = edit
+			return EditResult{Revision: 2, Changed: true}, nil
+		})
+	}, validBody)
 	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"revision":2}` ||
 		gotEdit != (Edit{Actor: 7, ID: 1, Expected: 1, Op: opID, Title: "Draft"}) {
 		t.Fatalf("rename success: got %d %s edit=%+v", w.Code, w.Body.String(), gotEdit)
@@ -151,9 +171,11 @@ func TestRenameHTTP(t *testing.T) {
 		{"canceled", context.Canceled, http.StatusInternalServerError, "internal"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := postNote(t, s.renameWith(func(context.Context, Edit) (EditResult, error) {
-				return EditResult{}, tc.err
-			}), validBody)
+			w := postNote(t, func(w http.ResponseWriter, r *http.Request) {
+				s.serveRename(w, r, func(context.Context, Edit) (EditResult, error) {
+					return EditResult{}, tc.err
+				})
+			}, validBody)
 			if errors.Is(tc.err, context.Canceled) && w.Code == http.StatusServiceUnavailable {
 				t.Fatalf("canceled rename returned 503")
 			}

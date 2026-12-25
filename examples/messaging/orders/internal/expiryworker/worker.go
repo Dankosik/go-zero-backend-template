@@ -14,6 +14,7 @@ import (
 
 	"example.com/backend/examples/messaging/orders/internal/expiry"
 	"example.com/backend/internal/platform/event"
+	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/postgres"
 )
 
@@ -22,12 +23,27 @@ type Worker struct {
 	Pool *pgxpool.Pool
 }
 
-var (
-	errFailure   = errors.New("expiry_failed")
-	errReconcile = errors.New("expiry_reconciliation_required")
+type reasonError string
+
+func (e reasonError) Error() string     { return string(e) }
+func (e reasonError) JobReason() string { return string(e) }
+
+const (
+	errFailure   reasonError = "expiry_failed"
+	errReconcile reasonError = "expiry_reconciliation_required"
 )
 
+func (w *Worker) ValidateWorker() error {
+	if w == nil || w.Pool == nil {
+		return jobs.ErrRegistry
+	}
+	return nil
+}
+
 func (w *Worker) CheckPermissions(ctx context.Context) error {
+	if w == nil || w.Pool == nil {
+		return jobs.ErrAccess
+	}
 	var ready bool
 	err := w.Pool.QueryRow(ctx, `SELECT has_column_privilege('app.order_draft', 'tenant_id', 'SELECT')
 		AND has_column_privilege('app.order_draft', 'draft_id', 'SELECT')
@@ -40,12 +56,18 @@ func (w *Worker) CheckPermissions(ctx context.Context) error {
 		return err
 	}
 	if !ready {
-		return errors.New("draft expiry permissions unavailable")
+		return jobs.ErrAccess
 	}
 	return nil
 }
 
 func (w *Worker) Work(ctx context.Context, job *river.Job[expiry.DraftExpiryCheck]) error {
+	if err := w.ValidateWorker(); err != nil {
+		return err
+	}
+	if job == nil {
+		return errFailure
+	}
 	var metadata struct {
 		Traceparent string `json:"traceparent"`
 	}
@@ -99,6 +121,9 @@ func preCommitError(ctx context.Context, err, fallback error) error {
 }
 
 func expire(ctx context.Context, tx pgx.Tx, check expiry.DraftExpiryCheck) error {
+	if tx == nil {
+		return errFailure
+	}
 	if check.Revision < 1 {
 		return errReconcile
 	}
@@ -125,7 +150,11 @@ func expire(ctx context.Context, tx pgx.Tx, check expiry.DraftExpiryCheck) error
 		return nil
 	case "draft":
 		if revision == check.Revision {
-			return expiry.Schedule(ctx, tx, river.ClientFromContext[pgx.Tx](ctx), check, deadline)
+			client, err := river.ClientFromContextSafely[pgx.Tx](ctx)
+			if err != nil {
+				return expiry.ErrSchedule
+			}
+			return expiry.Schedule(ctx, tx, client, check, deadline)
 		}
 		check.Revision = revision
 		var covered bool

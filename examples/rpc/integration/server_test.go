@@ -181,9 +181,8 @@ func checkLogs(t *testing.T, tc scenario, logs []byte) {
 	}
 }
 
-func TestRatesReadinessTracksRequiredKeys(t *testing.T) {
-	provider := identitytest.New(t, "gateway-api", "rates-rpc", "rates.read")
-	provider.Down(true)
+func newTestTrust(t *testing.T, provider *identitytest.Provider) *identity.Trust {
+	t.Helper()
 	trust, err := identity.NewTrust(identity.Config{
 		Issuer: provider.Issuer, Roots: provider.Roots, Now: provider.Now,
 		RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second, MaxBytes: 64 << 10,
@@ -192,6 +191,41 @@ func TestRatesReadinessTracksRequiredKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(trust.Close)
+	return trust
+}
+
+func TestNewServerRejectsNilServiceAndInvalidGrant(t *testing.T) {
+	dir := t.TempDir()
+	if err := mtls.Write(dir, "probe.test"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := local.Server{ListenOn: address(t), MaxConcurrent: 2, MaxBytes: 4096, TimeoutMillis: 1000, ShutdownWaitMillis: 4000}
+	tlsCfg := files(dir, "server")
+
+	t.Run("nil_rates", func(t *testing.T) {
+		if srv, err := rpc.NewServer(cfg, tlsCfg, rpc.Profile{ClientDNS: "probe.test", CheckHealth: true}, nil); err == nil || srv != nil {
+			t.Fatalf("NewServer(nil rates) = (%v, %v), want error", srv, err)
+		}
+	})
+
+	t.Run("invalid_grant", func(t *testing.T) {
+		if srv, err := rpc.NewServer(cfg, tlsCfg, rpc.Profile{ClientDNS: "probe.test", CheckHealth: true, GetRate: rpc.Grant(255)}, &rates{}); err == nil || srv != nil {
+			t.Fatalf("NewServer(invalid grant) = (%v, %v), want error", srv, err)
+		}
+	})
+
+	t.Run("valid_probe_profile", func(t *testing.T) {
+		srv, err := rpc.NewServer(cfg, tlsCfg, rpc.Profile{ClientDNS: "probe.test", CheckHealth: true}, &rates{})
+		if err != nil || srv == nil {
+			t.Fatalf("NewServer(valid probe) = (%v, %v), want server", srv, err)
+		}
+	})
+}
+
+func TestRatesReadinessTracksRequiredKeys(t *testing.T) {
+	provider := identitytest.New(t, "gateway-api", "rates-rpc", "rates.read")
+	provider.Down(true)
+	trust := newTestTrust(t, provider)
 	dir := t.TempDir()
 	if err := mtls.Write(dir, "gateway.test", "worker.test"); err != nil {
 		t.Fatal(err)
@@ -249,7 +283,7 @@ func TestServiceAccess(t *testing.T) {
 	for _, tc := range []scenario{
 		{
 			name:    "probe",
-			profile: rpc.Profile{ClientDNS: "probe.test", CheckHealth: true, GetRate: rpc.Grant(255)},
+			profile: rpc.Profile{ClientDNS: "probe.test", CheckHealth: true},
 			check:   allowed, claim: denied, lookup: denied,
 		},
 		{
@@ -271,15 +305,7 @@ func TestServiceAccess(t *testing.T) {
 			var provider *identitytest.Provider
 			if profile.GetRate == rpc.RequiresUser {
 				provider = identitytest.New(t, "gateway-api", "rates-rpc", "rates.read")
-				trust, err := identity.NewTrust(identity.Config{
-					Issuer: provider.Issuer, Roots: provider.Roots, Now: provider.Now,
-					RefreshInterval: time.Minute, MaxAge: time.Hour, Timeout: time.Second, MaxBytes: 64 << 10,
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(trust.Close)
-				profile.Trust = trust
+				profile.Trust = newTestTrust(t, provider)
 			}
 			recorder.Reset()
 			var logs probe.SyncBuffer
@@ -343,14 +369,17 @@ func TestServiceAccess(t *testing.T) {
 				if got, err := healthClient.Check(delegCtx, &health.HealthCheckRequest{}); got != nil || status.Code(err) != codes.Unauthenticated {
 					t.Fatalf("ServiceOnly health accepted valid delegated token: %v, %v", got, err)
 				}
-				for name, claims := range map[string]map[string]any{
-					"wrong_aud":   {"sub": "admin", "sid": "sess-1", "aud": "other-rpc", "client_id": "gateway-api", "azp": "gateway-api"},
-					"wrong_azp":   {"sub": "admin", "sid": "sess-1", "aud": "rates-rpc", "client_id": "gateway-api", "azp": "other-api"},
-					"missing_sid": {"sub": "admin", "sid": nil, "aud": "rates-rpc", "client_id": "gateway-api", "azp": "gateway-api"},
+				for _, bad := range []struct {
+					name   string
+					claims map[string]any
+				}{
+					{"wrong_aud", map[string]any{"sub": "admin", "sid": "sess-1", "aud": "other-rpc", "client_id": "gateway-api", "azp": "gateway-api"}},
+					{"wrong_azp", map[string]any{"sub": "admin", "sid": "sess-1", "aud": "rates-rpc", "client_id": "gateway-api", "azp": "other-api"}},
+					{"missing_sid", map[string]any{"sub": "admin", "sid": nil, "aud": "rates-rpc", "client_id": "gateway-api", "azp": "gateway-api"}},
 				} {
-					badCtx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+provider.SignAccess(t, claims)))
+					badCtx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+provider.SignAccess(t, bad.claims)))
 					if got, err := lookup.GetRate(badCtx, req); got != nil || status.Code(err) != codes.Unauthenticated {
-						t.Fatalf("%s unexpectedly passed: %v, %v", name, got, err)
+						t.Fatalf("%s unexpectedly passed: %v, %v", bad.name, got, err)
 					}
 				}
 				got, err := lookup.GetRate(delegCtx, req)

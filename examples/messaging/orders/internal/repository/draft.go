@@ -25,6 +25,7 @@ const (
 	draftAcquireTimeout       = 50 * time.Millisecond
 	draftSlowAcquireThreshold = 10 * time.Millisecond
 	draftReadTimeout          = 450 * time.Millisecond
+	draftCommitReserve        = 550 * time.Millisecond
 )
 
 var (
@@ -69,6 +70,9 @@ const lookupSQL = `SELECT comparison_version, intent, response_version, http_sta
         AND operation='create_draft' AND idempotency_key=$3`
 
 func (s Store) CheckReplay(ctx context.Context) error {
+	if s.Pool == nil {
+		return ErrUnavailable
+	}
 	if _, err := s.Pool.Exec(ctx, lookupSQL+" LIMIT 0", nil, nil, nil); err != nil {
 		return err
 	}
@@ -81,9 +85,18 @@ func (s Store) CheckReplay(ctx context.Context) error {
 
 func (s Store) draftDB() postgres.Observer {
 	return postgres.Observer{
-		Pool:    s.Pool,
-		Message: "orders draft postgres",
+		Pool:      s.Pool,
+		Message:   "orders draft postgres",
+		MapCommit: mapDraftCommit,
 	}
+}
+
+func mapDraftCommit(err error) postgres.Result {
+	_, cause := postgres.Classify(context.Background(), err)
+	if errors.Is(err, postgres.ErrCommitAborted) {
+		return postgres.Result{Outcome: "aborted", Cause: cause, Err: errors.Join(ErrUnavailable, err)}
+	}
+	return postgres.Result{Outcome: "outcome_unknown", Cause: cause, Err: errors.Join(ErrUnknown, err)}
 }
 
 func (s Store) Lookup(ctx context.Context, req Request) (Response, error) {
@@ -120,26 +133,30 @@ func lookup(ctx context.Context, db idempotency.RowQuerier, req Request) (Respon
 }
 
 func (s Store) Save(ctx context.Context, req Request, permit func() bool) (Response, error) {
-	conn, err := s.draftDB().Acquire(ctx, draftAcquireTimeout, draftSlowAcquireThreshold)
+	if s.Pool == nil || s.Inserter == nil || permit == nil {
+		return Response{}, ErrUnavailable
+	}
+	work, stop := postgres.WorkContext(ctx, draftCommitReserve)
+	defer stop()
+	db := s.draftDB()
+	conn, err := db.Acquire(work, draftAcquireTimeout, draftSlowAcquireThreshold)
 	if err != nil {
 		return Response{}, err
 	}
 	defer conn.Release()
-	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-	if err != nil {
-		return Response{}, err
-	}
-	defer func() { _ = postgres.Rollback(ctx, tx) }()
-	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout='650ms'; SET LOCAL statement_timeout='800ms'`); err != nil {
-		return Response{}, err
-	}
+	return postgres.Write(ctx, conn, draftCommitReserve, db, func(ctx context.Context, tx pgx.Tx) (Response, bool, error) {
+		return saveDraftTx(ctx, tx, s.Inserter, req, permit)
+	})
+}
+
+func saveDraftTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], req Request, permit func() bool) (Response, bool, error) {
 	if !permit() {
-		return Response{}, ErrUnavailable
+		return Response{}, false, ErrUnavailable
 	}
 	id := uuid.NewV7()
 	result := Response{Intent: req.Intent, DraftID: id.String(), Revision: 1, Status: "draft"}
 	var at time.Time
-	err = tx.QueryRow(ctx, `INSERT INTO app.order_draft
+	err := tx.QueryRow(ctx, `INSERT INTO app.order_draft
         (tenant_id, draft_id, principal_id, idempotency_key, product_id, quantity,
          amount_minor, currency, offer_revision, expires_at)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,now() + interval '30 minutes')
@@ -150,24 +167,18 @@ func (s Store) Save(ctx context.Context, req Request, permit func() bool) (Respo
 	if errors.Is(err, pgx.ErrNoRows) {
 		saved, err := lookup(ctx, tx, req)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return Response{}, ErrUnknown
+			return Response{}, false, ErrUnknown
 		}
-		return saved, err
+		return saved, false, err
 	}
 	if err != nil {
-		return Response{}, err
+		return Response{}, false, err
 	}
 	result.ExpiresAt = result.ExpiresAt.UTC()
-	if err := record(ctx, tx, s.Inserter, req, result, at); err != nil {
-		return Response{}, err
+	if err := record(ctx, tx, client, req, result, at); err != nil {
+		return Response{}, false, err
 	}
-	if err := postgres.Commit(ctx, tx); err != nil {
-		if errors.Is(err, postgres.ErrCommitUnknown) {
-			return Response{}, errors.Join(ErrUnknown, err)
-		}
-		return Response{}, errors.Join(ErrUnavailable, err)
-	}
-	return result, nil
+	return result, true, nil
 }
 
 func record(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], req Request, result Response, at time.Time) error {
