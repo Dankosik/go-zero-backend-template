@@ -7,10 +7,11 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/json/v2"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
@@ -140,10 +141,10 @@ func cookieHash(c *http.Cookie) []byte {
 func (f sessionTest) revoke(t *testing.T, s *sessionReplica, c *http.Cookie, want string) {
 	t.Helper()
 	before := f.provider.Revocations()
+	var revokedToken atomic.Pointer[string]
 	f.provider.Revoke(func(w http.ResponseWriter, r *http.Request) {
-		if r.PostFormValue("token") != want {
-			t.Error("replica revoked the wrong refresh token")
-		}
+		tok := r.PostFormValue("token")
+		revokedToken.Store(&tok)
 		w.WriteHeader(http.StatusOK)
 	})
 	logs := safelogtest.Capture(t)
@@ -156,16 +157,14 @@ func (f sessionTest) revoke(t *testing.T, s *sessionReplica, c *http.Cookie, wan
 	if f.provider.Revocations() != before {
 		t.Fatal("unexpected number of provider revocations")
 	}
-	for line := range strings.Lines(logs.String()) {
-		var entry struct {
-			Action  string `json:"action"`
-			Outcome string `json:"outcome"`
-		}
-		if json.Unmarshal([]byte(line), &entry) == nil && entry.Action == "revocation" && entry.Outcome == outcome {
-			return
+	if want != "" {
+		if got := revokedToken.Load(); got == nil || *got != want {
+			t.Error("replica revoked the wrong refresh token")
 		}
 	}
-	t.Fatalf("missing revocation outcome %q", outcome)
+	if !slices.Contains(authEvents(t, logs.String()), authEvent{Action: "revocation", Outcome: outcome}) {
+		t.Fatalf("missing revocation outcome %q", outcome)
+	}
 }
 
 func testSessionProtectionReplacementAndRevocation(t *testing.T) {
@@ -201,7 +200,11 @@ func testSessionTableRejectsUnrelatedRole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer func() {
+		cleanCtx, cancel := cleanupContext(t)
+		defer cancel()
+		_ = tx.Rollback(cleanCtx)
+	}()
 	role := "outsider_" + uuid.New().String()[:8]
 	schema := f.pool.Config().ConnConfig.RuntimeParams["search_path"]
 	if _, err := tx.Exec(ctx, "CREATE ROLE "+role+"; GRANT USAGE ON SCHEMA "+schema+" TO "+role+"; SET LOCAL ROLE "+role); err != nil {
@@ -255,7 +258,11 @@ func testPruneSkipsLockedRowsAndDeletesInBatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = hold.Rollback(ctx) }()
+	defer func() {
+		cleanCtx, cancel := cleanupContext(t)
+		defer cancel()
+		_ = hold.Rollback(cleanCtx)
+	}()
 	if _, err := hold.Exec(ctx, "SELECT 1 FROM identity_sessions WHERE cookie_hash=sha256('s1'::bytea) FOR UPDATE"); err != nil {
 		t.Fatal(err)
 	}
@@ -304,18 +311,23 @@ func testPruneSkipsLockedRowsAndDeletesInBatches(t *testing.T) {
 	if err := browser.PruneAttempts(ctx, tracedPool); err != nil {
 		t.Fatal(err)
 	}
-	if capture.sql == "" {
+	capturedSQL := capture.query()
+	if capturedSQL == "" {
 		t.Fatal("PruneAttempts did not execute a query")
 	}
 	planTx, err := f.pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = planTx.Rollback(ctx) }()
+	defer func() {
+		cleanCtx, cancel := cleanupContext(t)
+		defer cancel()
+		_ = planTx.Rollback(cleanCtx)
+	}()
 	if _, err := planTx.Exec(ctx, "SET LOCAL enable_seqscan = off"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := planTx.Exec(ctx, "PREPARE prune_attempts_plan(integer) AS "+capture.sql); err != nil {
+	if _, err := planTx.Exec(ctx, "PREPARE prune_attempts_plan(integer) AS "+capturedSQL); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := planTx.Query(ctx, "EXPLAIN EXECUTE prune_attempts_plan(1000)")
@@ -332,17 +344,25 @@ func testPruneSkipsLockedRowsAndDeletesInBatches(t *testing.T) {
 }
 
 type sqlCapture struct {
-	sql string
+	sql atomic.Pointer[string]
 }
 
 func (c *sqlCapture) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	if strings.Contains(data.SQL, "identity_attempts") {
-		c.sql = data.SQL
+		q := data.SQL
+		c.sql.Store(&q)
 	}
 	return ctx
 }
 
 func (*sqlCapture) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func (c *sqlCapture) query() string {
+	if q := c.sql.Load(); q != nil {
+		return *q
+	}
+	return ""
+}
 
 func testReadyRequiresEveryBrowserPrivilege(t *testing.T) {
 	f := newSessionTest(t)
@@ -355,9 +375,11 @@ func testReadyRequiresEveryBrowserPrivilege(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cleanCtx, cancel := cleanupContext(t)
 		defer cancel()
-		_, _ = f.pool.Exec(cleanup, "DROP OWNED BY "+role+"; DROP ROLE "+role)
+		if _, err := f.pool.Exec(cleanCtx, "DROP OWNED BY "+role+"; DROP ROLE "+role); err != nil {
+			t.Errorf("drop role %s: %v", role, err)
+		}
 	})
 	roleCfg := f.pool.Config().Copy()
 	roleCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
@@ -375,16 +397,29 @@ func testReadyRequiresEveryBrowserPrivilege(t *testing.T) {
 	for _, table := range []string{"identity_sessions", "identity_attempts"} {
 		for _, priv := range []string{"SELECT", "INSERT", "UPDATE", "DELETE"} {
 			t.Run(table+"/"+priv, func(t *testing.T) {
-				if _, err := f.pool.Exec(ctx, "REVOKE "+priv+" ON "+table+" FROM "+role); err != nil {
+				subCtx := t.Context()
+				if _, err := f.pool.Exec(subCtx, "REVOKE "+priv+" ON "+table+" FROM "+role); err != nil {
 					t.Fatal(err)
 				}
-				if browser.Ready(ctx, rolePool) {
+				restored := false
+				t.Cleanup(func() {
+					if restored {
+						return
+					}
+					cleanCtx, cancel := cleanupContext(t)
+					defer cancel()
+					if _, err := f.pool.Exec(cleanCtx, "GRANT "+priv+" ON "+table+" TO "+role); err != nil {
+						t.Errorf("restore %s on %s for %s: %v", priv, table, role, err)
+					}
+				})
+				if browser.Ready(subCtx, rolePool) {
 					t.Fatalf("Ready returned true after revoking %s on %s", priv, table)
 				}
-				if _, err := f.pool.Exec(ctx, "GRANT "+priv+" ON "+table+" TO "+role); err != nil {
+				if _, err := f.pool.Exec(subCtx, "GRANT "+priv+" ON "+table+" TO "+role); err != nil {
 					t.Fatal(err)
 				}
-				if !browser.Ready(ctx, rolePool) {
+				restored = true
+				if !browser.Ready(subCtx, rolePool) {
 					t.Fatalf("Ready returned false after restoring %s on %s", priv, table)
 				}
 			})

@@ -12,40 +12,15 @@ import (
 	"testing"
 	"time"
 
-	"go.opentelemetry.io/otel"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
-
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/oidc"
 )
 
 func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t *testing.T) {
 	f := setup(t)
-	spans := tracetest.NewSpanRecorder()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
-	defer func() {
-		if err := provider.Shutdown(t.Context()); err != nil {
-			t.Error(err)
-		}
-	}()
-	prevTP := otel.GetTracerProvider()
-	defer otel.SetTracerProvider(prevTP)
-	otel.SetTracerProvider(provider)
-
-	metricReader := sdkmetric.NewManualReader()
-	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
-	defer func() {
-		if err := meterProvider.Shutdown(t.Context()); err != nil {
-			t.Error(err)
-		}
-	}()
-	prevMP := otel.GetMeterProvider()
-	defer otel.SetMeterProvider(prevMP)
-	otel.SetMeterProvider(meterProvider)
-
+	spans := oteltest.RecordSpans(t)
+	metricReader := oteltest.RecordMetrics(t)
 	logs := safelogtest.CaptureRaw(t)
 
 	var observed strings.Builder
@@ -76,7 +51,7 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 	f.idp.Down(true)
 	expect(t, f.api, post(logout, c, "", ""), 204)
 	observed.WriteString(logs.String())
-	var logged, traced []string
+	var logged, traced []authEvent
 	for line := range strings.Lines(logs.String()) {
 		var entry struct {
 			Content string `json:"content"`
@@ -87,7 +62,7 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 			t.Fatal("invalid structured log entry")
 		}
 		if entry.Content == "browser authentication" {
-			logged = append(logged, entry.Action+" "+entry.Outcome)
+			logged = append(logged, authEvent{Action: entry.Action, Outcome: entry.Outcome})
 		}
 	}
 	for _, s := range spans.Ended() {
@@ -100,39 +75,25 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 			for _, attr := range e.Attributes {
 				fields[string(attr.Key)] = attr.Value.AsString()
 			}
-			traced = append(traced, fields["action"]+" "+fields["outcome"])
+			traced = append(traced, authEvent{Action: fields["action"], Outcome: fields["outcome"]})
 		}
 	}
-	var rm metricdata.ResourceMetrics
-	if err := metricReader.Collect(t.Context(), &rm); err != nil {
-		t.Fatal(err)
-	}
+	collected := oteltest.CollectMetrics(t, metricReader)
 	httpMetrics := map[string]int64{}
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != "http_server_requests_total" {
-				continue
-			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			if !ok {
-				continue
-			}
-			for _, dp := range sum.DataPoints {
-				var route, status, errType string
-				for _, attr := range dp.Attributes.ToSlice() {
-					fmt.Fprintf(&observed, "%s=%s ", attr.Key, attr.Value.String())
-					switch attr.Key {
-					case "http.route":
-						route = attr.Value.AsString()
-					case "http.response.status_code":
-						status = strconv.FormatInt(attr.Value.AsInt64(), 10)
-					case "error.type":
-						errType = attr.Value.AsString()
-					}
-				}
-				httpMetrics[route+"|"+status+"|"+errType] += dp.Value
+	for _, dp := range oteltest.IntSumPoints(t, collected, "http_server_requests_total") {
+		var route, status, errType string
+		for _, attr := range dp.Attributes.ToSlice() {
+			fmt.Fprintf(&observed, "%s=%s ", attr.Key, attr.Value.String())
+			switch attr.Key {
+			case "http.route":
+				route = attr.Value.AsString()
+			case "http.response.status_code":
+				status = strconv.FormatInt(attr.Value.AsInt64(), 10)
+			case "error.type":
+				errType = attr.Value.AsString()
 			}
 		}
+		httpMetrics[route+"|"+status+"|"+errType] += dp.Value
 	}
 	for _, wantMetric := range []string{
 		session + "|401|unauthorized",
@@ -156,10 +117,17 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 			t.Fatal("authentication material exposed in diagnostics, client errors or return URL")
 		}
 	}
-	want := []string{
-		"login started", "callback accepted", "session accepted", "session denied",
-		"csrf denied", "backchannel denied", "session unavailable", "session accepted",
-		"logout accepted", "revocation unavailable",
+	want := []authEvent{
+		{Action: "login", Outcome: "started"},
+		{Action: "callback", Outcome: "accepted"},
+		{Action: "session", Outcome: "accepted"},
+		{Action: "session", Outcome: "denied"},
+		{Action: "csrf", Outcome: "denied"},
+		{Action: "backchannel", Outcome: "denied"},
+		{Action: "session", Outcome: "unavailable"},
+		{Action: "session", Outcome: "accepted"},
+		{Action: "logout", Outcome: "accepted"},
+		{Action: "revocation", Outcome: "unavailable"},
 	}
 	if !slices.Equal(logged, want) || !slices.Equal(traced, want) {
 		t.Fatalf("missing authentication outcomes in logs or traces (got %d and %d, want %d)", len(logged), len(traced), len(want))

@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
-	"errors"
 	"io/fs"
 	"net/http"
 	"os"
@@ -14,8 +13,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -27,6 +24,11 @@ import (
 )
 
 const standaloneProductApp = "services/standalone"
+
+type pathRewrite struct {
+	old string
+	new string
+}
 
 type adoptedStandalone struct {
 	name   string
@@ -78,7 +80,10 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 		check(t, os.Remove(filepath.Join(serviceDir, generated)))
 	}
 
-	rewriteProductModule(t, dir, module, "example.com/backend/examples/standalone", module+"/"+standaloneProductApp)
+	rewriteProductModule(t, dir, module, pathRewrite{
+		old: "example.com/backend/examples/standalone",
+		new: module + "/" + standaloneProductApp,
+	})
 	regenerateStandaloneBindings(t, dir, module)
 	assertNoTemplateReferences(t, dir)
 
@@ -285,27 +290,14 @@ func verifyStandaloneProcess(t *testing.T, product *adoptedStandalone) {
 	cfgRel := filepath.Join(standaloneProductApp, "etc", "standalone.yaml")
 	write(t, filepath.Join(product.dir, cfgRel), marshalLocalYAML(t, addr))
 
-	logs := &probe.SyncBuffer{}
-	cmdCtx, stop := context.WithCancel(t.Context())
-	cmd := exec.CommandContext(cmdCtx, product.bin, "-f", cfgRel)
-	cmd.Dir = product.dir
-	cmd.Env = strippedStandaloneEnv(t)
-	cmd.Stdout, cmd.Stderr = logs, logs
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	cmd.WaitDelay = 10 * time.Second
-	check(t, cmd.Start())
-	waitCmd := sync.OnceValue(func() error {
-		stop()
-		return cmd.Wait()
-	})
-	t.Cleanup(func() { _ = waitCmd() })
+	proc := startHostProc(t, hostProcConfig{
+		dir:      product.dir,
+		env:      strippedStandaloneEnv(t),
+		readyURL: "http://" + addr,
+	}, product.bin, "-f", cfgRel)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	if ready := probe.WaitReady(ctx, "http://"+addr, http.StatusOK, 65536); ready.Err != nil || ready.Status != http.StatusOK {
-		t.Fatalf("standalone binary %s did not become ready: status=%d err=%v\n%s", product.bin, ready.Status, ready.Err, logs.String())
-	}
-
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/v1/double", strings.NewReader(`{"value":5}`))
 	check(t, err)
 	req.Header.Set("Content-Type", "application/json")
@@ -317,15 +309,18 @@ func verifyStandaloneProcess(t *testing.T, product *adoptedStandalone) {
 		t.Fatalf("POST /v1/double = status=%d body=%s err=%v, want 200 result=10", res.Status, res.Body, res.Err)
 	}
 
-	if err := waitCmd(); err != nil && (!errors.Is(err, context.Canceled) || cmd.ProcessState == nil || !cmd.ProcessState.Success()) {
-		t.Fatalf("%s-standalone did not drain cleanly: %v\n%s", product.name, err, logs.String())
-	}
+	stopHostProc(t, proc, product.name+"-standalone")
 }
 
-func rewriteProductModule(t *testing.T, dir, module string, moves ...string) {
+func rewriteProductModule(t *testing.T, dir, module string, moves ...pathRewrite) {
 	t.Helper()
 	run(t, dir, "go", "mod", "edit", "-module="+module)
-	paths := strings.NewReplacer(append(moves, "example.com/backend", module)...)
+	replacements := make([]string, 0, 2*len(moves)+2)
+	for _, move := range moves {
+		replacements = append(replacements, move.old, move.new)
+	}
+	replacements = append(replacements, "example.com/backend", module)
+	paths := strings.NewReplacer(replacements...)
 	check(t, filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() || entry.Name() == "go.mod" || entry.Name() == "go.sum" {
 			return err
@@ -340,34 +335,11 @@ func rewriteProductModule(t *testing.T, dir, module string, moves ...string) {
 
 func regenerateStandaloneBindings(t *testing.T, dir, module string) {
 	t.Helper()
-	stage, err := filepath.EvalSymlinks(t.TempDir())
-	check(t, err)
-	spec := read(t, filepath.Join(dir, standaloneProductApp, "standalone.api"))
-	write(t, filepath.Join(stage, standaloneProductApp, "standalone.api"), spec)
-
-	parsed, err := modfile.Parse("go.mod", read(t, filepath.Join(dir, "go.mod")), nil)
-	check(t, err)
-	stageMod := &modfile.File{}
-	check(t, stageMod.AddModuleStmt(parsed.Module.Mod.Path))
-	if parsed.Go != nil {
-		check(t, stageMod.AddGoStmt(parsed.Go.Version))
-	}
-	formatted, err := stageMod.Format()
-	check(t, err)
-	write(t, filepath.Join(stage, "go.mod"), formatted)
-	run(t, stage, "go", "work", "init", ".")
-	run(t, stage, "env", "HOME="+stage, "TMPDIR="+stage, "GOWORK="+stage+"/go.work",
-		"goctl", "api", "go", "--api", standaloneProductApp+"/standalone.api", "--dir", standaloneProductApp)
-
-	routesPath := filepath.Join(dir, standaloneProductApp, "internal", "handler", "routes.go")
-	typesPath := filepath.Join(dir, standaloneProductApp, "internal", "types", "types.go")
-	routes := read(t, filepath.Join(stage, standaloneProductApp, "internal", "handler", "routes.go"))
-	types := read(t, filepath.Join(stage, standaloneProductApp, "internal", "types", "types.go"))
+	regenerateAPIBindings(t, dir, standaloneProductApp, "standalone.api")
+	routes := read(t, filepath.Join(dir, standaloneProductApp, "internal", "handler", "routes.go"))
 	if !bytes.Contains(routes, []byte(module+"/"+standaloneProductApp+"/internal/svc")) {
 		t.Fatalf("regenerated routes.go missing product import %s:\n%s", module, routes)
 	}
-	write(t, routesPath, routes)
-	write(t, typesPath, types)
 }
 
 func assertNoTemplateReferences(t *testing.T, dir string) {

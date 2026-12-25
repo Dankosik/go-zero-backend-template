@@ -9,17 +9,20 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgerrcode"
-	"go.yaml.in/yaml/v2"
 
 	"example.com/backend/tests/fixtures/adoptiontest"
 	"example.com/backend/tests/fixtures/probe"
 )
 
 const valkeyImage = probe.ValkeyImage
+
+var displayLoadPattern = regexp.MustCompile(`display load many=(true|false) sent=\d+ ok=\d+ shed=\d+ sql=\d+ elapsed_ms=\d+ p95_ms=\d+ p99_ms=\d+`)
 
 func (l *lab) cachePasswords(t *testing.T) {
 	t.Helper()
@@ -51,14 +54,11 @@ func TestCache(t *testing.T) {
  CREATE EXTENSION pg_stat_statements;
  INSERT INTO app.note(space_id,id,title) SELECT 1,id,'item-'||id FROM generate_series(1,120) id;`)
 	t.Run("noCache", func(t *testing.T) {
-		var cfg map[string]any
-		check(t, yaml.UnmarshalStrict(read(t, l.config), &cfg))
-		delete(cfg, "Cache")
-		delete(cfg, "TrustedClock")
-		data, err := yaml.Marshal(cfg)
-		check(t, err)
+		cfg := readNotesConfig(t, l.configPath)
+		cfg.Cache = nil
+		cfg.TrustedClock = false
 		noCacheConfig := l.scratch + "/nocache.yaml"
-		write(t, noCacheConfig, data)
+		writeNotesConfig(t, noCacheConfig, cfg)
 		app := l.prepareService(t, noCacheConfig)
 		docker(t, "start", app)
 		l.probe(t, "TestNoCache")
@@ -69,27 +69,41 @@ func TestCache(t *testing.T) {
 	})
 	cache := l.startCache(t)
 	write(t, l.scratch+"/hosts", []byte("127.0.0.1 valkey.test other.test\n"))
-	if !t.Run("client", func(t *testing.T) { l.probe(t, "TestValkey") }) {
+	if !t.Run("client", func(t *testing.T) { l.probe(t, "TestValkey", withHosts()) }) {
 		return
 	}
 	t.Run("close", func(t *testing.T) {
-		bin := l.scratch + "/repository"
-		id := l.start(t, "65532:65532", "/case", []string{
-			"--mount", bind(bin, "/case"), "--mount", bind(l.scratch+"/notes_app", "/run/notes"),
-			"--mount", bind(l.config, "/config/service.yaml"),
-		}, l.runtime, "-test.v", "-test.timeout=15s", "-test.run=^TestCloseClients$")
-		result(t, id, "TestCloseClients")
+		l.probe(t, "TestCloseClients",
+			withRepoBinary(),
+			withoutProbeMount(),
+			withTimeout(15*time.Second),
+			withExtraMounts(
+				"--mount", bind(l.scratch+"/notes_app", "/run/notes"),
+				"--mount", bind(l.configPath, "/config/service.yaml"),
+			),
+		)
 	})
 	a, b := l.serve(t), l.another(t, "8083", false)
 	beforeA, beforeB := instance(t, a), instance(t, b)
 	t.Run("display", func(t *testing.T) { l.probe(t, "TestDisplay") })
-	t.Run("revoked", func(t *testing.T) { l.probe(t, "TestRevoked") })
+	t.Run("revoked", func(t *testing.T) { l.probe(t, "TestRevoked", withAccessGrant()) })
 	write(t, l.scratch+"/notes_app/access", []byte("allow"))
 	t.Run("pause", func(t *testing.T) { l.probe(t, "TestPause") })
 	t.Run("deniedWrites", func(t *testing.T) { l.probe(t, "TestCacheWriteFailure") })
-	t.Run("preview", func(t *testing.T) { l.probe(t, "TestPreview") })
+	t.Run("preview", func(t *testing.T) {
+		l.probe(t, "TestPreview", withRepoBinary(), withSubtests("late_set", "oversized_repair", "contention", "contention/valkey_unavailable", "contention/no_cache", "pools"))
+	})
 	stop(t, cache)
-	t.Run("outage", func(t *testing.T) { l.probe(t, "TestOffline") })
+	t.Run("outage", func(t *testing.T) {
+		logs := l.probe(t, "TestOffline")
+		reports := displayLoadPattern.FindAllString(logs, -1)
+		if len(reports) != 2 {
+			t.Fatal("missing display load results")
+		}
+		for _, report := range reports {
+			t.Log(report)
+		}
+	})
 	docker(t, "start", cache)
 	t.Run("recovery", func(t *testing.T) { l.probe(t, "TestCacheRecovery") })
 	l.psql(t, "notes", "INSERT INTO app.note(space_id,id,title) SELECT 1,id,'item-'||id FROM generate_series(201,210) id;")
@@ -178,16 +192,18 @@ func TestCacheAdoptionExcludesTestServer(t *testing.T) {
 		src := append([]string{root, "examples", "notes"}, sub...)
 		check(t, os.CopyFS(filepath.Join(dst...), os.DirFS(filepath.Join(src...))))
 	}
-	rewriteProduct(t, dir, "example.com/backend/examples/notes", "example.org/acme/services/notes")
+	rewriteProduct(t, dir, pathRewrite{old: "example.com/backend/examples/notes", new: "example.org/acme/services/notes"})
 
 	run(t, dir, "go", "mod", "tidy")
 	adoptiontest.Product(t, dir, "github.com/alicebob/miniredis/")
 	run(t, dir, "go", "mod", "verify")
-	withTestsBin := filepath.Join(binDir, "notes-with-tests")
-	run(t, dir, "go", "build", "-mod=readonly", "-o", withTestsBin, "./services/notes/cmd/notes")
-	adoptiontest.Binary(t, withTestsBin).Reject(t, "github.com/alicebob/miniredis/")
-	deps := adoptiontest.Paths(strings.Fields(run(t, dir, "go", "list", "-mod=readonly", "-deps", "./services/notes/cmd/notes")))
-	deps.Reject(t, "github.com/alicebob/miniredis/", "example.com/backend", "example.com/backend/")
+	verifyAdoptedCommands(t, dir, binDir, []adoptedCommandSpec{
+		{
+			name:       "notes-with-tests",
+			pkg:        "./services/notes/cmd/notes",
+			forbidMods: []string{"github.com/alicebob/miniredis/"},
+		},
+	})
 	adoptiontest.RunGoTestResult(t, dir, []string{"-mod=readonly", "-race", "-count=1", "./internal/platform/redis/..."},
 		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/redis", Test: "TestNewClientRejectsInvalidConfig"},
 		adoptiontest.RequiredTest{Package: "example.org/acme/internal/platform/redis/display", Test: "TestConfigValidationAndZeroValue"},

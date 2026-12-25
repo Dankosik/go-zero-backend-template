@@ -33,7 +33,10 @@ func TestInventoryAdoption(t *testing.T) {
 	for _, sub := range []string{"cmd", "internal", "migrations"} {
 		check(t, os.CopyFS(filepath.Join(dst, sub), os.DirFS(filepath.Join(src, sub))))
 	}
-	rewriteProduct(t, dir, "example.com/backend/examples/inventory", "example.org/acme/"+inventoryProductApp)
+	rewriteProduct(t, dir, pathRewrite{
+		old: "example.com/backend/examples/inventory",
+		new: "example.org/acme/" + inventoryProductApp,
+	})
 
 	run(t, dir, "go", "mod", "tidy")
 	adoptiontest.Product(t, dir, "github.com/riverqueue/", "github.com/nats-io/", "golang.org/x/oauth2")
@@ -46,25 +49,28 @@ func TestInventoryAdoption(t *testing.T) {
 		adoptiontest.RequiredTest{Package: "example.org/acme/" + inventoryProductApp + "/internal/handler", Test: "TestHandlersValidateStrictInputAndRejectTimeoutRelease"},
 	)
 
-	runtimeDeps := run(t, dir, "go", "list", "-deps", "./"+inventoryProductApp+"/internal/stock", "./"+inventoryProductApp+"/internal/handler")
-	for _, forbidden := range []string{"github.com/pressly/goose/v3", "github.com/riverqueue/", "github.com/nats-io/", "golang.org/x/oauth2", "example.com/backend"} {
-		if strings.Contains(runtimeDeps, forbidden) {
-			t.Fatalf("inventory runtime packages pulled forbidden dependency %q", forbidden)
-		}
-	}
+	runtimeDeps := adoptiontest.Paths(strings.Fields(run(t, dir, "go", "list", "-mod=readonly", "-deps",
+		"./"+inventoryProductApp+"/internal/stock", "./"+inventoryProductApp+"/internal/handler")))
+	runtimeDeps.Reject(t,
+		"github.com/pressly/goose/v3", "github.com/pressly/goose/v3/",
+		"github.com/riverqueue/",
+		"github.com/nats-io/",
+		"golang.org/x/oauth2", "golang.org/x/oauth2/",
+		"example.com/backend", "example.com/backend/",
+	)
 
+	verifyAdoptedCommands(t, dir, bin, []adoptedCommandSpec{
+		{
+			name:       "inventory-migrate",
+			pkg:        "./" + inventoryProductApp + "/cmd/migrate",
+			reqMods:    []string{"github.com/pressly/goose/v3"},
+			forbidMods: []string{"github.com/riverqueue/"},
+		},
+	})
 	migrateBin := filepath.Join(bin, "inventory-migrate")
-	run(t, dir, "go", "build", "-mod=readonly", "-o", migrateBin, "./"+inventoryProductApp+"/cmd/migrate")
-	migrateInfo := adoptiontest.Binary(t, migrateBin)
-	if !migrateInfo.Has("github.com/pressly/goose/v3") || migrateInfo.Has("github.com/riverqueue/") {
-		t.Fatalf("unexpected inventory migrator dependencies")
-	}
 
 	serviceDir := filepath.Join(dir, inventoryProductApp)
-	plan := run(t, serviceDir, migrateBin, "--plan")
-	if !strings.Contains(plan, "app") || strings.Contains(plan, "worker") {
-		t.Fatalf("unexpected inventory migration plan: %s", plan)
-	}
+	assertMigrationPlan(t, serviceDir, migrateBin, []string{"app"}, false)
 
 	cluster := pgtest.StartFrom(t, dir)
 	cluster.Prepare(t, "inventory", "app")

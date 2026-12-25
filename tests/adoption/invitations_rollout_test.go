@@ -48,59 +48,58 @@ func CanInviteEmail(email string) bool {
 
 	i.issueSecondToken(t)
 
-	configFor := func(listenOn, dbAddress, caFile, issuerCA, certFile, keyFile string, maxConns int32) []byte {
-		cfg := parseInvitationsConfig(t, i.config)
+	buildConfig := func(listenOn string, customize func(*invitationsYAMLConfig)) invitationsYAMLConfig {
+		cfg := i.baseConfig
 		cfg.ListenOn = listenOn
-		cfg.Postgres.MaxConns = maxConns
-		cfg.Postgres.Address = dbAddress
-		cfg.Postgres.CAFile = caFile
-		cfg.Identity.CAFile = issuerCA
-		cfg.TLS.CertFile = certFile
-		cfg.TLS.KeyFile = keyFile
-		return marshalInvitationsConfig(t, cfg)
+		cfg.Postgres.Address = invitationDB
+		cfg.Postgres.CAFile = "/config/ca.crt"
+		cfg.Postgres.MaxConns = 2
+		cfg.Identity.CAFile = "/config/issuer.crt"
+		cfg.TLS.CertFile = "/config/server.crt"
+		cfg.TLS.KeyFile = "/config/server.key"
+		if customize != nil {
+			customize(&cfg)
+		}
+		return cfg
 	}
 
-	serveBinary := func(binary, cfgName string, cfgBody []byte) string {
-		t.Helper()
-		write(t, i.scratch+"/invitations_app/"+cfgName, cfgBody)
-		return i.start(t, "65532:65532", "/app", []string{
-			"--pid", "container:" + i.network,
-			"--mount", bind(binary, "/app"),
-			"--mount", bind(i.scratch+"/hosts", "/etc/hosts"),
-			"--mount", bind(i.scratch+"/invitations_app", "/config"),
-		}, i.runtime, "-f", "/config/"+cfgName)
-	}
+	v1Cfg := buildConfig("127.0.0.1:8443", nil)
+	v2Cfg := buildConfig("127.0.0.1:8444", nil)
 
-	v1Cfg := configFor("127.0.0.1:8443", invitationDB, "/config/ca.crt", "/config/issuer.crt", "/config/server.crt", "/config/server.key", 2)
-	v2Cfg := configFor("127.0.0.1:8444", invitationDB, "/config/ca.crt", "/config/issuer.crt", "/config/server.crt", "/config/server.key", 2)
-
-	v1 := serveBinary(v1Bin, "v1.yaml", v1Cfg)
+	v1 := i.startApp(t, v1Bin, "v1.yaml", v1Cfg)
 	i.probe(t, "TestRolloutCreateA")
 
 	t.Run("invalidV2Trust", func(t *testing.T) {
 		writeExpiredCert(t, i.scratch+"/invitations_app/expired.crt", i.scratch+"/invitations_app/expired.key")
 		for _, tc := range []struct {
 			name  string
-			cfg   []byte
+			cfg   invitationsYAMLConfig
 			cause string
 		}{
 			{
-				"expiredCert",
-				configFor("127.0.0.1:8444", invitationDB, "/config/ca.crt", "/config/issuer.crt", "/config/expired.crt", "/config/expired.key", 2),
-				"trust_unavailable",
+				name: "expiredCert",
+				cfg: buildConfig("127.0.0.1:8444", func(c *invitationsYAMLConfig) {
+					c.TLS.CertFile = "/config/expired.crt"
+					c.TLS.KeyFile = "/config/expired.key"
+				}),
+				cause: "trust_unavailable",
 			},
 			{
-				"wrongIdentityCA",
-				configFor("127.0.0.1:8444", invitationDB, "/config/ca.crt", "/config/ca.crt", "/config/server.crt", "/config/server.key", 2),
-				"trust_unavailable",
+				name: "wrongIdentityCA",
+				cfg: buildConfig("127.0.0.1:8444", func(c *invitationsYAMLConfig) {
+					c.Identity.CAFile = "/config/ca.crt"
+				}),
+				cause: "trust_unavailable",
 			},
 			{
-				"wrongPostgresCA",
-				configFor("127.0.0.1:8444", invitationDB, "/config/issuer.crt", "/config/issuer.crt", "/config/server.crt", "/config/server.key", 2),
-				"postgres_unavailable",
+				name: "wrongPostgresCA",
+				cfg: buildConfig("127.0.0.1:8444", func(c *invitationsYAMLConfig) {
+					c.Postgres.CAFile = "/config/issuer.crt"
+				}),
+				cause: "postgres_unavailable",
 			},
 		} {
-			bad := serveBinary(v2Bin, "v2_bad.yaml", tc.cfg)
+			bad := i.startApp(t, v2Bin, "v2_bad.yaml", tc.cfg)
 			expectExit(t, bad, 1)
 			logs := i.output(t, bad)
 			if !strings.Contains(logs, "cause="+tc.cause) {
@@ -113,7 +112,7 @@ func CanInviteEmail(email string) bool {
 		}
 	})
 
-	v2 := serveBinary(v2Bin, "v2.yaml", v2Cfg)
+	v2 := i.startApp(t, v2Bin, "v2.yaml", v2Cfg)
 	t.Run("overlap", func(t *testing.T) {
 		i.probe(t, "TestRolloutOverlap")
 	})
@@ -135,10 +134,13 @@ func CanInviteEmail(email string) bool {
 	refD := refFor("30000000-0000-4000-8000-000000000014")
 
 	if !t.Run("commitLossDrain", func(t *testing.T) {
-		client := i.startProbe(t, "TestRolloutCommitLossDrain")
+		client := i.startProbe(t, "TestRolloutCommitLossDrain", withPID())
 		waitLog(t, client, "database endpoint ready")
-		v1RelayCfg := configFor("127.0.0.1:8443", "127.0.0.1:55432", "/config/ca.crt", "/config/issuer.crt", "/config/server.crt", "/config/server.key", 1)
-		v1Relay := serveBinary(v1Bin, "v1.yaml", v1RelayCfg)
+		v1RelayCfg := buildConfig("127.0.0.1:8443", func(c *invitationsYAMLConfig) {
+			c.Postgres.Address = "127.0.0.1:55432"
+			c.Postgres.MaxConns = 1
+		})
+		v1Relay := i.startApp(t, v1Bin, "v1.yaml", v1RelayCfg)
 		result(t, client, "TestRolloutCommitLossDrain")
 		expectExit(t, v1Relay, 0)
 		logs := i.output(t, v1Relay)
@@ -154,7 +156,7 @@ func CanInviteEmail(email string) bool {
 		return
 	}
 
-	v1Again := serveBinary(v1Bin, "v1.yaml", v1Cfg)
+	v1Again := i.startApp(t, v1Bin, "v1.yaml", v1Cfg)
 	t.Run("recoverPreCommit", func(t *testing.T) {
 		i.probe(t, "TestRolloutRecoverPreCommit")
 	})
@@ -182,7 +184,7 @@ func CanInviteEmail(email string) bool {
 			requireHTTPEvent(t, v1Logs, want)
 		}
 
-		v2Recovered := serveBinary(v2Bin, "v2.yaml", v2Cfg)
+		v2Recovered := i.startApp(t, v2Bin, "v2.yaml", v2Cfg)
 		i.probe(t, "TestRolloutPolicyForwardRecovery")
 		stop(t, v2Recovered)
 		v2RecoveredLogs := i.output(t, v2Recovered)
