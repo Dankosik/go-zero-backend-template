@@ -1,22 +1,21 @@
 package migrate
 
 import (
-	"bytes"
 	"cmp"
 	"crypto/sha256"
 	"fmt"
 	"io/fs"
-	"path"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 )
 
 var fileName = regexp.MustCompile(`^([0-9]{5})_[a-z][a-z0-9_]*\.sql$`)
 
 // Input pairs a migration filesystem with its optional postcondition query.
+// FS contains versioned SQL files at its root or inside a single migrations/
+// directory at its root. VerifySQL supplies the postcondition query separately.
 type Input struct {
 	FS        fs.FS
 	VerifySQL string
@@ -104,44 +103,3 @@ type source struct {
 	SHA256  string
 	Data    []byte
 }
-
-type sourceFS []source
-
-func (f sourceFS) Glob(pattern string) ([]string, error) {
-	var matches []string
-	for _, s := range f {
-		ok, err := path.Match(pattern, s.Name)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			matches = append(matches, s.Name)
-		}
-	}
-	return matches, nil
-}
-
-func (f sourceFS) Open(name string) (fs.File, error) {
-	if !fs.ValidPath(name) {
-		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
-	}
-	for _, s := range f {
-		if s.Name == name {
-			return &sourceFile{Reader: bytes.NewReader(s.Data), name: s.Name}, nil
-		}
-	}
-	return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
-}
-
-type sourceFile struct {
-	*bytes.Reader
-	name string
-}
-
-func (f *sourceFile) Stat() (fs.FileInfo, error) { return f, nil }
-func (*sourceFile) Close() error                 { return nil }
-func (f *sourceFile) Name() string               { return f.name }
-func (*sourceFile) Mode() fs.FileMode            { return 0o444 }
-func (*sourceFile) ModTime() time.Time           { return time.Time{} }
-func (*sourceFile) IsDir() bool                  { return false }
-func (*sourceFile) Sys() any                     { return nil }

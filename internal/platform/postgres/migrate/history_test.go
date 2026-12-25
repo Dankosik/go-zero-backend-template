@@ -19,11 +19,11 @@ func TestPlanChecksumBackfill(t *testing.T) {
 	})
 
 	t.Run("backfills_missing_checksums_in_ascending_order", func(t *testing.T) {
-		recorded := map[int64]checksumRow{1: {filename: s1.Name, sha256: s1.SHA256}}
-		applied := map[int64]bool{1: true, 2: true}
+		recorded := map[int64]checksumRow{2: {filename: s2.Name, sha256: s2.SHA256}}
+		applied := map[int64]bool{1: true, 2: true, 3: true}
 		got, err := planChecksumBackfill(all, recorded, applied)
-		if err != nil || len(got) != 1 || got[0].Version != 2 {
-			t.Fatalf("got (%+v, %v), want [v2]", got, err)
+		if err != nil || len(got) != 2 || got[0].Version != 1 || got[1].Version != 3 {
+			t.Fatalf("got (%+v, %v), want [v1, v3]", got, err)
 		}
 	})
 
@@ -39,6 +39,9 @@ func TestPlanChecksumBackfill(t *testing.T) {
 		},
 		"recorded_missing_from_goose": func() ([]source, error) {
 			return planChecksumBackfill(all, map[int64]checksumRow{1: {filename: s1.Name, sha256: s1.SHA256}}, map[int64]bool{})
+		},
+		"recorded_but_unapplied_in_goose": func() ([]source, error) {
+			return planChecksumBackfill(all, map[int64]checksumRow{1: {filename: s1.Name, sha256: s1.SHA256}}, map[int64]bool{1: false})
 		},
 		"gap_before_max_applied": func() ([]source, error) {
 			return planChecksumBackfill(all, nil, map[int64]bool{1: true, 3: true})

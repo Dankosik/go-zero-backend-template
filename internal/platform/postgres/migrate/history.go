@@ -26,7 +26,7 @@ func reconcileChecksums(ctx context.Context, db *sql.DB, sources []source, hasRi
 	var hasChecksums, hasGoose, hasRiverTable bool
 	if err := tx.QueryRowContext(ctx, `SELECT
 		to_regclass('migrations.applied_checksums') IS NOT NULL,
-		to_regclass('migrations.goose_db_version') IS NOT NULL,
+		to_regclass('`+journalTable+`') IS NOT NULL,
 		to_regclass('app.river_migration') IS NOT NULL`).Scan(&hasChecksums, &hasGoose, &hasRiverTable); err != nil {
 		return failure(ctx, ErrHistory)
 	}
@@ -59,6 +59,8 @@ func reconcileChecksums(ctx context.Context, db *sql.DB, sources []source, hasRi
 	if err != nil {
 		return failure(ctx, err)
 	}
+	// Backfill uses the current package's SQL bytes. Resume interrupted runs
+	// with the same package so the checksum describes the SQL that actually ran.
 	for _, src := range toInsert {
 		if err := recordChecksum(ctx, tx, src); err != nil {
 			return err
@@ -77,7 +79,7 @@ func planChecksumBackfill(sources []source, recorded map[int64]checksumRow, appl
 	}
 	for version, row := range recorded {
 		src, ok := byVersion[version]
-		if !ok || src.Name != row.filename || src.SHA256 != row.sha256 {
+		if !ok || src.Name != row.filename || src.SHA256 != row.sha256 || !applied[version] {
 			return nil, ErrHistory
 		}
 	}
@@ -90,17 +92,12 @@ func planChecksumBackfill(sources []source, recorded map[int64]checksumRow, appl
 			maxApplied = version
 		}
 	}
-	for version := range recorded {
-		if !applied[version] {
-			return nil, ErrHistory
-		}
-	}
 	var backfill []source
 	for _, src := range sources {
-		if src.Version < maxApplied && !applied[src.Version] {
-			return nil, ErrHistory
-		}
 		if !applied[src.Version] {
+			if src.Version < maxApplied {
+				return nil, ErrHistory
+			}
 			continue
 		}
 		if _, ok := recorded[src.Version]; ok {
@@ -133,7 +130,7 @@ func readAppliedChecksums(ctx context.Context, tx *sql.Tx) (map[int64]checksumRo
 }
 
 func readGooseVersions(ctx context.Context, tx *sql.Tx) (map[int64]bool, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT version_id, is_applied FROM migrations.goose_db_version ORDER BY id`)
+	rows, err := tx.QueryContext(ctx, `SELECT version_id, is_applied FROM `+journalTable+` ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}

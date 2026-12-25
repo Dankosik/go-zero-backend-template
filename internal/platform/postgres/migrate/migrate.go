@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"testing/fstest"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -28,13 +29,17 @@ var (
 
 // Options configures a PostgreSQL schema migration run or CLI entrypoint.
 //
-// Base and every entry in Extra require a migration filesystem. After migration,
-// verification queries run in Base, Extra, then SchemaVerifySQL order.
+// Base and every entry in Extra require a migration filesystem. The SQL files
+// run in version order and must have unique, positive five-digit versions
+// across all filesystems. After migration, verification queries run in Base,
+// Extra, then SchemaVerifySQL order.
 // Each non-empty check must be a single query returning exactly one row with boolean true.
 //
-// Roles must be one of the exact ordered slices ["app"], ["worker"], or ["app", "worker"].
-// When River is non-nil, Roles must include "worker" and the merged migration sources must
-// contain a *_river.sql file.
+// Roles declares the runtime roles for configuration validation and the plan.
+// It must be one of the exact ordered slices ["app"], ["worker"], or ["app", "worker"].
+// When River is non-nil, Roles must include "worker" and the merged sources
+// must contain a *_river.sql file. The hook creates River objects before the
+// service SQL runs, so that SQL can grant access to them.
 type Options struct {
 	Owner           string
 	Roles           []string
@@ -129,6 +134,10 @@ func errorCode(err error) string {
 	}
 }
 
+// Run applies migrations and verifies schema postconditions. Applied counts
+// new Goose migrations whose checksums were successfully recorded. River
+// migrations and checksum backfill are excluded from the count. An error can
+// follow durable changes, including a Goose migration whose checksum is missing.
 func Run(ctx context.Context, o Options) (applied int, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -183,15 +192,17 @@ func Run(ctx context.Context, o Options) (applied int, err error) {
 }
 
 func applyGoose(ctx context.Context, db *sql.DB, sources []source) (int, error) {
-	provider, err := goose.NewProvider(goose.DialectPostgres, db, sourceFS(sources),
+	files := make(fstest.MapFS, len(sources))
+	byVersion := make(map[int64]source, len(sources))
+	for _, s := range sources {
+		files[s.Name] = &fstest.MapFile{Data: s.Data, Mode: 0o444}
+		byVersion[s.Version] = s
+	}
+	provider, err := goose.NewProvider(goose.DialectPostgres, db, files,
 		goose.WithDisableGlobalRegistry(true),
 		goose.WithTableName(journalTable))
 	if err != nil {
 		return 0, ErrSources
-	}
-	byVersion := make(map[int64]source, len(sources))
-	for _, s := range sources {
-		byVersion[s.Version] = s
 	}
 	applied := 0
 	for {

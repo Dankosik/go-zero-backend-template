@@ -27,6 +27,8 @@ import (
 // Pool constructors require ctx to carry a deadline, reject ambient PG* environment
 // variables, and require CAFile to be an explicit PEM regular file path (never "system").
 // Zero timeout fields select platform defaults; out-of-range values fail with ErrConfig.
+// The write timeouts apply to Write when Observer.Pool supplied the connection.
+// Transact uses the pool's session timeouts.
 type Config struct {
 	Address                     string `json:"Address" yaml:"Address"`
 	Database                    string `json:"Database" yaml:"Database"`
@@ -240,6 +242,9 @@ func runtimePool(ctx context.Context, owner, login string, cfg Config) (*pgxpool
 	return pool, nil
 }
 
+// NewMigrationPool requires MaxConns to be 1 and validates the shared pool
+// configuration. It applies the connect, lock, and statement timeouts and
+// leaves write timeout registration to runtime pools.
 func NewMigrationPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool, error) {
 	if cfg.MaxConns != 1 {
 		return nil, ErrConfig

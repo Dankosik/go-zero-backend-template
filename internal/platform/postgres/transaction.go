@@ -44,12 +44,13 @@ type writeConn interface {
 // A nil or unregistered observer pool selects the default write timeouts.
 //
 // Write takes unconditional ownership of conn and always releases it before returning.
-// When save returns changed == true and err == nil, Write commits the transaction;
-// when save returns changed == false and err == nil (for example, an idempotent replay),
-// Write rolls back the transaction cleanly and returns value.
+// When save returns shouldCommit == true and err == nil, Write commits the transaction.
+// When save returns shouldCommit == false and err == nil, as on an idempotent
+// replay, Write attempts a bounded rollback and returns value. Rollback errors
+// are reported separately through the observer.
 func Write[T any](op context.Context, conn *pgxpool.Conn, commitReserve time.Duration,
 	obs Observer,
-	save func(ctx context.Context, tx pgx.Tx) (value T, changed bool, err error),
+	save func(ctx context.Context, tx pgx.Tx) (value T, shouldCommit bool, err error),
 ) (result T, err error) {
 	if conn == nil {
 		return result, ErrTarget
@@ -100,12 +101,12 @@ func write[T any](op context.Context, conn writeConn, commitReserve time.Duratio
 	if _, err = tx.Exec(work, setLocal); err != nil {
 		return result, err
 	}
-	value, changed, err := save(work, tx)
+	value, shouldCommit, err := save(work, tx)
 	if err != nil {
 		return result, err
 	}
 	_ = obs.report(work, phase, time.Since(start), nil)
-	if !changed {
+	if !shouldCommit {
 		return value, nil
 	}
 	phase, start = "before_commit", time.Now()
