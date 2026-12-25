@@ -12,17 +12,15 @@ import (
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"go.opentelemetry.io/otel"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"example.com/backend/examples/invitations/jobs/prepare"
 	"example.com/backend/examples/invitations/jobs/producer"
 	"example.com/backend/internal/platform/idempotency"
 	mailrecover "example.com/backend/internal/platform/mail/recover"
-	"example.com/backend/internal/platform/mail/resend"
 	"example.com/backend/internal/platform/mail/resendworker"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/pgtest"
 )
@@ -37,6 +35,13 @@ type mailBacklogRow struct {
 	UncertainSince     *time.Time
 	JobState           *string
 	MatchedJobID       *int64
+}
+
+type jobAttemptKey struct {
+	queue     string
+	kind      string
+	outcome   string
+	exhausted string
 }
 
 func queryMailBacklogRO(t *testing.T, ctx context.Context, roConn *pgx.Conn, mandatoryKinds string) []mailBacklogRow {
@@ -59,31 +64,23 @@ func queryMailBacklogRO(t *testing.T, ctx context.Context, roConn *pgx.Conn, man
 	return out
 }
 
-func collectJobAttempts(t *testing.T, ctx context.Context, reader *sdkmetric.ManualReader) map[string]int64 {
+func collectJobAttempts(t *testing.T, reader *sdkmetric.ManualReader) map[jobAttemptKey]int64 {
 	t.Helper()
-	var rm metricdata.ResourceMetrics
-	check(t, reader.Collect(ctx, &rm))
-	counts := map[string]int64{}
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != "jobs_attempts_total" {
-				continue
-			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			if !ok {
-				continue
-			}
-			for _, dp := range sum.DataPoints {
-				queue, _ := dp.Attributes.Value("job.queue")
-				kind, _ := dp.Attributes.Value("job.kind")
-				outcome, _ := dp.Attributes.Value("job.outcome")
-				var exhausted string
-				if v, ok := dp.Attributes.Value("job.exhausted"); ok {
-					exhausted = v.String()
-				}
-				counts[queue.AsString()+"|"+kind.AsString()+"|"+outcome.AsString()+"|"+exhausted] += dp.Value
-			}
+	counts := map[jobAttemptKey]int64{}
+	for _, dp := range oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "jobs_attempts_total") {
+		queue, _ := dp.Attributes.Value("job.queue")
+		kind, _ := dp.Attributes.Value("job.kind")
+		outcome, _ := dp.Attributes.Value("job.outcome")
+		var exhausted string
+		if v, ok := dp.Attributes.Value("job.exhausted"); ok {
+			exhausted = v.String()
 		}
+		counts[jobAttemptKey{
+			queue:     queue.AsString(),
+			kind:      kind.AsString(),
+			outcome:   outcome.AsString(),
+			exhausted: exhausted,
+		}] += dp.Value
 	}
 	return counts
 }
@@ -95,18 +92,8 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 
-	reader := sdkmetric.NewManualReader()
-	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	prevMP := otel.GetMeterProvider()
-	otel.SetMeterProvider(mp)
-	t.Cleanup(func() {
-		otel.SetMeterProvider(prevMP)
-		_ = mp.Shutdown(context.Background())
-	})
-
-	admin, err := pgx.Connect(ctx, cluster.AdminDSN("invitations"))
-	check(t, err)
-	defer admin.Close(t.Context())
+	reader := oteltest.RecordMetrics(t)
+	admin := connectConn(t, cluster.AdminDSN("invitations"))
 
 	roConn := pgtest.DiagnosticReader(t, admin, "mail_backlog.sql", "river_backlog.sql", "request_receipt_by_op_ref.sql")
 	for _, stmt := range []string{
@@ -130,18 +117,13 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 		}
 	}
 
-	appPool, err := postgres.NewPool(ctx, "invitations", cluster.Config("invitations_app"))
-	check(t, err)
-	defer appPool.Close()
-	workerPool, err := postgres.NewWorkerPool(ctx, "invitations", cluster.Config("invitations_worker"))
-	check(t, err)
-	defer workerPool.Close()
+	appPool := openPool(t, "invitations", cluster.Config("invitations_app"))
+	workerPool := openWorkerPool(t, "invitations", cluster.Config("invitations_worker"))
 
 	enqueueMail, err := producer.New()
 	check(t, err)
 	mailSrv := mailtest.Start(t)
-	workerClient, err := resend.New(mailSrv.Config("Invitations <no-reply@example.test>"))
-	check(t, err)
+	workerClient := newResendClient(t, mailSrv.Config("Invitations <no-reply@example.test>"))
 
 	mailWorker := resendworker.Local{
 		CheckAccess: prepare.CheckSourceAccess,
@@ -154,31 +136,19 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 		DispatchSettleWait: 100 * time.Millisecond,
 	}
 
-	createInvitation := func(tb *testing.T, email string) (string, string) {
+	createInvitation := func(tb *testing.T, recipient string) (string, string) {
 		tb.Helper()
 		invID := uuid.New().String()
-		check(tb, pgx.BeginFunc(ctx, appPool, func(tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, `INSERT INTO app.invitations (id, team_id, created_by, email)
-				VALUES ($1, gen_random_uuid(), gen_random_uuid(), $2)`, invID, email); err != nil {
-				return err
-			}
-			return enqueueMail(ctx, tx, invID)
-		}))
-		var deliveryID string
-		check(tb, admin.QueryRow(ctx, "SELECT delivery_id::text FROM app.mail_deliveries WHERE source_id=$1", invID).Scan(&deliveryID))
-		return invID, deliveryID
+		return invID, createInvitationWithMail(tb, ctx, appPool, admin, enqueueMail, invID, recipient)
 	}
 
 	runWorkerUntil := func(tb *testing.T, cond string, args ...any) {
 		tb.Helper()
-		runCtx, stop := context.WithCancel(ctx)
-		done := make(chan error, 1)
-		go func() { done <- mailWorker.Run(runCtx, workerPool, workerClient, 2, 2*time.Second) }()
-		defer func() {
-			stop()
-			check(tb, <-done)
-		}()
-		pgtest.AwaitSQL(tb, admin, 15*time.Second, 25*time.Millisecond, cond, args...)
+		done, errFn, stopRun := startBackground(tb, ctx, func(runCtx context.Context) error {
+			return mailWorker.Run(runCtx, workerPool, workerClient, 2, 2*time.Second)
+		})
+		awaitSQLOrDone(tb, ctx, admin, done, errFn, 15*time.Second, 25*time.Millisecond, cond, args...)
+		check(tb, stopRun())
 	}
 
 	t.Run("normal_completed_delivery_has_zero_backlog_and_op_ref_receipt", func(t *testing.T) {
@@ -208,7 +178,11 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 		expect(t, roConn, "SELECT NOT EXISTS (SELECT FROM diagnostics.request_receipt_by_op_ref)")
 		tx, err := roConn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 		check(t, err)
-		defer func() { _ = tx.Rollback(ctx) }()
+		defer func() {
+			cleanCtx, cleanCancel := cleanupCtx(t)
+			defer cleanCancel()
+			_ = postgres.Rollback(cleanCtx, tx)
+		}()
 		_, err = tx.Exec(ctx, "SELECT set_config('app.op_ref', $1, true)", scope.Ref())
 		check(t, err)
 		var operation string
@@ -223,10 +197,14 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 		var leaderPresent bool
 		var leaderExpires *time.Time
 		check(t, roConn.QueryRow(ctx, "SELECT * FROM diagnostics.river_leader").Scan(&leaderPresent, &leaderExpires))
+		if leaderPresent || leaderExpires != nil {
+			t.Fatalf("expected no active river leader after clean stop, got present=%t expires=%v", leaderPresent, leaderExpires)
+		}
 		expect(t, roConn, `SELECT NOT EXISTS (SELECT FROM diagnostics.river_backlog)
 			AND NOT EXISTS (SELECT FROM diagnostics.river_jobs)`)
-		counts := collectJobAttempts(t, ctx, reader)
-		if counts["mail|mail_send_v1|success|false"] < 1 {
+		counts := collectJobAttempts(t, reader)
+		wantKey := jobAttemptKey{queue: "mail", kind: "mail_send_v1", outcome: "success", exhausted: "false"}
+		if counts[wantKey] < 1 {
 			t.Fatalf("expected successful mail job attempt metric, got %v", counts)
 		}
 	})
@@ -344,8 +322,9 @@ func TestInvitationMailDiagnosticSignalsAndRecovery(t *testing.T) {
 			WHERE d.delivery_id = $1 AND j.state = 'discarded'
 		)`, delID)
 
-		counts := collectJobAttempts(t, ctx, reader)
-		if counts["mail|mail_send_v1|failed|true"] < 1 {
+		counts := collectJobAttempts(t, reader)
+		wantExhausted := jobAttemptKey{queue: "mail", kind: "mail_send_v1", outcome: "failed", exhausted: "true"}
+		if counts[wantExhausted] < 1 {
 			t.Fatalf("expected exhausted mail job metric, got %v", counts)
 		}
 		backlog := queryMailBacklogRO(t, ctx, roConn, "invitation")

@@ -48,6 +48,7 @@ func mountInvitations(t *testing.T, service *svc.ServiceContext, ready func(cont
 	cfg := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", MaxConcurrent: 2, MaxBytes: service.MaxBytes, TimeoutMillis: 2000}
 	server, err := web.NewNoStore("invitations", cfg, ready)
 	check(t, err)
+	t.Cleanup(server.Routes.Stop)
 	handler.RegisterHandlers(server.Routes, service)
 	router, err := rest.NewServerless(server.Routes)
 	check(t, err)

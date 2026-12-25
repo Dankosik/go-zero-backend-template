@@ -15,13 +15,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
-	"syscall"
 	"testing"
 	"time"
 	"uuid"
-
-	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/tests/fixtures/adoptiontest"
@@ -231,13 +227,8 @@ func verifyPaymentsStandaloneRuntime(t *testing.T, productDir, binDir, runtimeDi
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 
-	payAdmin, err := pgx.Connect(ctx, cluster.AdminDSN("payments"))
-	check(t, err)
-	defer payAdmin.Close(context.Background())
-
-	provAdmin, err := pgx.Connect(ctx, cluster.AdminDSN("provider"))
-	check(t, err)
-	defer provAdmin.Close(context.Background())
+	payAdmin := connectAdmin(t, ctx, cluster.AdminDSN("payments"))
+	provAdmin := connectAdmin(t, ctx, cluster.AdminDSN("provider"))
 	check(t, paymenttest.Provision(ctx, provAdmin))
 
 	migCfg := cluster.Config("payments_migrator")
@@ -288,24 +279,14 @@ Postgres:
   MaxConns: 4
 `, apiAddr, tenantID, principalID, appCfg.Address, appCfg.Database, appCfg.User, appCfg.PasswordFile, appCfg.CAFile)), 0o600))
 
-	apiLogs := &probe.SyncBuffer{}
-	apiCtx, stopAPI := context.WithCancel(t.Context())
-	t.Cleanup(stopAPI)
-	apiCmd := exec.CommandContext(apiCtx, apiBin, "-f", apiCfgFile)
-	apiCmd.Dir = productDir
-	apiCmd.Env = cleanPGEnv(os.Environ())
-	apiCmd.Stdout, apiCmd.Stderr = apiLogs, apiLogs
-	apiCmd.Cancel = func() error { return apiCmd.Process.Signal(syscall.SIGTERM) }
-	apiCmd.WaitDelay = 10 * time.Second
-	check(t, apiCmd.Start())
-	waitAPI := sync.OnceValue(func() error {
-		stopAPI()
-		return apiCmd.Wait()
-	})
-	t.Cleanup(func() { _ = waitAPI() })
+	apiProc := probe.StartProcess(t, probe.ProcessConfig{
+		Dir:       productDir,
+		Env:       cleanPGEnv(os.Environ()),
+		WaitDelay: 10 * time.Second,
+	}, apiBin, "-f", apiCfgFile)
 
 	baseURL := "http://" + apiAddr
-	waitReady(t, baseURL, apiLogs)
+	waitReadyProc(t, baseURL, apiProc)
 
 	badStatus, _, _ := postPayment(t, baseURL, uuid.NewV7().String(), map[string]any{
 		"reservation_id": uuid.NewV7().String(),
@@ -361,37 +342,27 @@ Provider:
 `, workerPG.Address, workerPG.Database, workerPG.User, workerPG.PasswordFile, workerPG.CAFile,
 		simCfg.ProviderName, simCfg.BaseURL, simCfg.AccountID, simCfg.APIKeyFile, simCfg.CAFile)), 0o600))
 
-	workerLogs := &probe.SyncBuffer{}
-	workerCtx, stopWorker := context.WithCancel(t.Context())
-	t.Cleanup(stopWorker)
-	workerCmd := exec.CommandContext(workerCtx, workerBin, "-f", workerCfgFile)
-	workerCmd.Dir = productDir
-	workerCmd.Env = cleanPGEnv(os.Environ())
-	workerCmd.Stdout, workerCmd.Stderr = workerLogs, workerLogs
-	workerCmd.Cancel = func() error { return workerCmd.Process.Signal(syscall.SIGTERM) }
-	workerCmd.WaitDelay = 10 * time.Second
-	check(t, workerCmd.Start())
-	waitWorker := sync.OnceValue(func() error {
-		stopWorker()
-		return workerCmd.Wait()
-	})
+	workerProc := probe.StartProcess(t, probe.ProcessConfig{
+		Dir:       productDir,
+		Env:       cleanPGEnv(os.Environ()),
+		WaitDelay: 10 * time.Second,
+	}, workerBin, "-f", workerCfgFile)
 	t.Cleanup(func() {
 		if t.Failed() {
-			t.Logf("worker logs:\n%s", workerLogs.String())
+			t.Logf("worker logs:\n%s", workerProc.Output())
 		}
-		_ = waitWorker()
 	})
 
-	pgtest.AwaitSQL(t, payAdmin, 20*time.Second, 50*time.Millisecond, `SELECT p.status = 'succeeded'
+	awaitSQLOrDone(t, ctx, payAdmin, workerProc.Done(), workerProc.Wait, 20*time.Second, 50*time.Millisecond, `SELECT p.status = 'succeeded'
 		AND EXISTS (SELECT 1 FROM app.payment_facts f WHERE f.payment_id = p.payment_id AND f.outcome = 'succeeded')
 		FROM app.payments p WHERE p.payment_id = $1`, accepted.PaymentID)
 
-	if workerErr := waitWorker(); !cleanCancelExit(workerCmd, workerErr) {
-		t.Fatalf("adopted payments-worker did not drain cleanly: %v\n%s", workerErr, workerLogs.String())
+	if workerErr := workerProc.Stop(); workerErr != nil {
+		t.Fatalf("adopted payments-worker did not drain cleanly: %v\n%s", workerErr, workerProc.Output())
 	}
 
-	if apiErr := waitAPI(); !cleanCancelExit(apiCmd, apiErr) {
-		t.Fatalf("adopted payments-api did not drain cleanly: %v\n%s", apiErr, apiLogs.String())
+	if apiErr := apiProc.Stop(); apiErr != nil {
+		t.Fatalf("adopted payments-api did not drain cleanly: %v\n%s", apiErr, apiProc.Output())
 	}
 
 	approvalFile := filepath.Join(runtimeDir, "approval.json")
