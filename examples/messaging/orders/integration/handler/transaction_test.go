@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -55,7 +56,11 @@ func TestOrdersCommitLoss(t *testing.T) {
 	defer stop()
 	observer, err := pgx.Connect(ctx, cluster.AdminDSN("orders"))
 	check(t, err)
-	defer observer.Close(ctx)
+	t.Cleanup(func() {
+		cleanCtx, stopClean := cleanupContext(t)
+		defer stopClean()
+		_ = observer.Close(cleanCtx)
+	})
 	client, err := enqueue.NewInserter()
 	check(t, err)
 	store := func(cfg postgres.Config, trace *draftTrace) repository.Store {
@@ -69,6 +74,7 @@ func TestOrdersCommitLoss(t *testing.T) {
 		pool, err := pgxpool.NewWithConfig(ctx, config)
 		check(t, err)
 		t.Cleanup(pool.Close)
+		check(t, pool.Ping(ctx))
 		return repository.Store{Pool: pool, Inserter: client}
 	}
 	req := repository.Request{
@@ -76,17 +82,23 @@ func TestOrdersCommitLoss(t *testing.T) {
 		Intent: repository.Intent{ProductID: product, Quantity: 1, AmountMinor: 100, Currency: "USD", OfferRevision: 7},
 	}
 	gate := cluster.Gate(t, "orders_app")
-	defer gate.Drop()
 	first := &draftTrace{holdCommit: gate.Hold}
 	writer := store(gate.Config, first)
+	writeCtx, cancelWrite := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		cancelWrite()
+		gate.Drop()
+		wg.Wait()
+	}()
 	done := make(chan error, 1)
 	var provisional repository.Response
 	permit := func() bool { return true }
-	go func() {
+	wg.Go(func() {
 		var failure error
-		provisional, failure = writer.Save(ctx, req, permit)
+		provisional, failure = writer.Save(writeCtx, req, permit)
 		done <- failure
-	}()
+	})
 	gate.Wait(t)
 	const query = `SELECT response, (SELECT count(*) FROM app.order_draft),
 		(SELECT count(*) FROM app.draft_request), (SELECT count(*) FROM app.river_job)

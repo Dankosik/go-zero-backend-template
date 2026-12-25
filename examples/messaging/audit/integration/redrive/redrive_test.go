@@ -4,6 +4,7 @@ package redrive_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"os"
@@ -34,6 +35,11 @@ func check(t *testing.T, err error) {
 	}
 }
 
+func cleanupContext(t *testing.T) (context.Context, context.CancelFunc) {
+	t.Helper()
+	return context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+}
+
 func provision(t *testing.T, owner string) (*pgtest.Cluster, *pgxpool.Pool) {
 	t.Helper()
 	cluster := pgtest.Start(t)
@@ -61,7 +67,7 @@ func capture(t *testing.T, pool *pgxpool.Pool, d inbox.Delivery, reason inbox.Re
 	check(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return inbox.CaptureTx(ctx, tx, d, reason) }))
 	a := redrive.Approval{
 		ID: uuid.New().String(), Consumer: d.LogicalConsumer, Actor: "oncall",
-		Reason: "decoder repaired", Action: "redrive", Budget: 2,
+		Reason: "decoder repaired", Action: redrive.ActionRedrive, Budget: 2,
 	}
 	check(t, pool.QueryRow(ctx, `SELECT quarantine_id::text FROM app.inbox_quarantine
 		WHERE logical_consumer=$1 AND stream_sequence=$2`, d.LogicalConsumer, d.Sequence).Scan(&a.CaseID))
@@ -77,6 +83,18 @@ func verify(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) {
 	}
 }
 
+func connectAdmin(t *testing.T, cluster *pgtest.Cluster, owner string) *pgx.Conn {
+	t.Helper()
+	admin, err := pgx.Connect(t.Context(), cluster.AdminDSN(owner))
+	check(t, err)
+	t.Cleanup(func() {
+		cleanCtx, cancel := cleanupContext(t)
+		defer cancel()
+		_ = admin.Close(cleanCtx)
+	})
+	return admin
+}
+
 func TestRedriveDisposition(t *testing.T) {
 	cluster, pool := provision(t, "audit")
 	ctx := t.Context()
@@ -88,7 +106,7 @@ func TestRedriveDisposition(t *testing.T) {
 			t.Fatalf("replayed unsafe case: %v", err)
 		}
 	}
-	a.ID, a.Action, a.Budget = uuid.New().String(), "inspect", 0
+	a.ID, a.Action, a.Budget = uuid.New().String(), redrive.ActionInspect, 0
 	wrong := a
 	wrong.Consumer = "unrelated"
 	if _, err := redrive.Run(ctx, pool, wrong, audit); !errors.Is(err, redrive.ErrDenied) {
@@ -104,13 +122,13 @@ func TestRedriveDisposition(t *testing.T) {
 	}
 	var report redrive.Report
 	check(t, json.Unmarshal(out, &report))
-	if report.Starts != 0 || report.State != "investigating" || report.EventID != "" {
+	if report.Starts != 0 || report.State != redrive.StateInvestigating || report.EventID != "" {
 		t.Fatalf("unexpected case: %+v", report)
 	}
-	a.ID, a.Action, a.Dependents, a.Reason = uuid.New().String(), "discard", "none pending", "producer confirmed rejection"
+	a.ID, a.Action, a.Dependents, a.Reason = uuid.New().String(), redrive.ActionDiscard, "none pending", "producer confirmed rejection"
 	report, err = redrive.Run(ctx, pool, a, audit)
 	check(t, err)
-	if report.State != "resolved_discarded" {
+	if report.State != redrive.StateResolvedDiscarded {
 		t.Fatal(report.State)
 	}
 	verify(t, pool, `SELECT actor='oncall' AND reason='producer confirmed rejection'
@@ -121,75 +139,87 @@ func TestRedriveDisposition(t *testing.T) {
 		AND (SELECT original_payload=$2 FROM app.inbox_quarantine WHERE quarantine_id=$1)
 		FROM app.inbox_recovery WHERE quarantine_id=$1 AND action='discard'`, a.CaseID, d.Message.Data)
 	t.Run("uncertain commit", func(t *testing.T) {
-		admin, err := pgx.Connect(ctx, cluster.AdminDSN("audit"))
-		check(t, err)
-		defer admin.Close(ctx)
-		_, err = admin.Exec(ctx, `CREATE FUNCTION app.interrupt_commit() RETURNS trigger LANGUAGE plpgsql
+		subCtx := t.Context()
+		admin := connectAdmin(t, cluster, "audit")
+		_, err := admin.Exec(subCtx, `CREATE FUNCTION app.interrupt_commit() RETURNS trigger LANGUAGE plpgsql
 			AS $$ BEGIN RAISE SQLSTATE '40003' USING MESSAGE='sensitive-probe'; END $$;
 			CREATE CONSTRAINT TRIGGER interrupt_commit AFTER INSERT ON app.audit_entry
 			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION app.interrupt_commit()`)
 		check(t, err)
+		t.Cleanup(func() {
+			cleanCtx, cancel := cleanupContext(t)
+			defer cancel()
+			_, _ = admin.Exec(cleanCtx, `DROP TRIGGER IF EXISTS interrupt_commit ON app.audit_entry; DROP FUNCTION IF EXISTS app.interrupt_commit()`)
+		})
 		approval := capture(t, pool, delivery(t, 4), inbox.Missing)
-		if _, err := redrive.Run(ctx, pool, approval, audit); !errors.Is(err, inbox.ErrUncertain) {
+		if _, err := redrive.Run(subCtx, pool, approval, audit); !errors.Is(err, inbox.ErrUncertain) {
 			t.Fatalf("commit error: %v", err)
 		}
 		verify(t, pool, `SELECT resolution_state='outcome_unknown' AND redrive_id=$1
 			AND (SELECT result='outcome_unknown' AND finished_at IS NULL FROM app.inbox_recovery WHERE decision_id=$1)
 			FROM app.inbox_quarantine WHERE quarantine_id=$2`, approval.ID, approval.CaseID)
-		_, err = admin.Exec(ctx, `DROP TRIGGER interrupt_commit ON app.audit_entry`)
+		_, err = admin.Exec(subCtx, `DROP TRIGGER interrupt_commit ON app.audit_entry; DROP FUNCTION app.interrupt_commit()`)
 		check(t, err)
 		report := reconcile(t, pool, approval)
-		if report.State != "investigating" || report.Starts != 1 {
+		if report.State != redrive.StateInvestigating || report.Starts != 1 {
 			t.Fatalf("unreconciled: %+v", report)
 		}
 		verify(t, pool, `SELECT result='absent' AND finished_at IS NOT NULL FROM app.inbox_recovery WHERE decision_id=$1`, approval.ID)
 	})
 	t.Run("case closure refused", func(t *testing.T) {
-		admin, err := pgx.Connect(ctx, cluster.AdminDSN("audit"))
-		check(t, err)
-		defer admin.Close(ctx)
-		_, err = admin.Exec(ctx, `CREATE FUNCTION app.skip_closure() RETURNS trigger LANGUAGE plpgsql
+		subCtx := t.Context()
+		admin := connectAdmin(t, cluster, "audit")
+		_, err := admin.Exec(subCtx, `CREATE FUNCTION app.skip_closure() RETURNS trigger LANGUAGE plpgsql
 			AS $$ BEGIN RETURN NULL; END $$;
 			CREATE TRIGGER skip_closure BEFORE UPDATE ON app.inbox_quarantine FOR EACH ROW
 			WHEN (NEW.resolution_state='resolved_redriven') EXECUTE FUNCTION app.skip_closure()`)
 		check(t, err)
+		t.Cleanup(func() {
+			cleanCtx, cancel := cleanupContext(t)
+			defer cancel()
+			_, _ = admin.Exec(cleanCtx, `DROP TRIGGER IF EXISTS skip_closure ON app.inbox_quarantine; DROP FUNCTION IF EXISTS app.skip_closure()`)
+		})
 		approval := capture(t, pool, delivery(t, 3), inbox.Missing)
-		if _, err := redrive.Run(ctx, pool, approval, audit); !errors.Is(err, redrive.ErrRolledBack) {
+		if _, err := redrive.Run(subCtx, pool, approval, audit); !errors.Is(err, redrive.ErrRolledBack) {
 			t.Fatalf("refused case closure: %v", err)
 		}
 		verify(t, pool, `SELECT resolution_state='investigating'
 			AND NOT EXISTS (SELECT FROM app.inbox) AND NOT EXISTS (SELECT FROM app.audit_entry)
 			AND (SELECT result='rolled_back' FROM app.inbox_recovery WHERE decision_id=$1)
 			FROM app.inbox_quarantine WHERE quarantine_id=$2`, approval.ID, approval.CaseID)
-		_, err = admin.Exec(ctx, `DROP TRIGGER skip_closure ON app.inbox_quarantine`)
+		_, err = admin.Exec(subCtx, `DROP TRIGGER skip_closure ON app.inbox_quarantine; DROP FUNCTION app.skip_closure()`)
 		check(t, err)
 	})
 	t.Run("mismatched audit outcome", func(t *testing.T) {
-		admin, err := pgx.Connect(ctx, cluster.AdminDSN("audit"))
-		check(t, err)
-		defer admin.Close(ctx)
+		subCtx := t.Context()
+		admin := connectAdmin(t, cluster, "audit")
 		d := delivery(t, 5)
-		check(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return audit.Apply(ctx, tx, d) }))
+		check(t, pgx.BeginFunc(subCtx, pool, func(tx pgx.Tx) error { return audit.Apply(subCtx, tx, d) }))
 		d.Sequence = 6
 		unknown := capture(t, pool, d, inbox.Missing)
-		_, err = admin.Exec(ctx, `CREATE FUNCTION app.interrupt_quarantine_commit() RETURNS trigger LANGUAGE plpgsql
+		_, err := admin.Exec(subCtx, `CREATE FUNCTION app.interrupt_quarantine_commit() RETURNS trigger LANGUAGE plpgsql
 			AS $$ BEGIN RAISE SQLSTATE '40003'; END $$;
 			CREATE CONSTRAINT TRIGGER interrupt_quarantine_commit AFTER UPDATE ON app.inbox_quarantine
 			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
 			WHEN (NEW.resolution_state='resolved_redriven') EXECUTE FUNCTION app.interrupt_quarantine_commit()`)
 		check(t, err)
-		if _, err := redrive.Run(ctx, pool, unknown, audit); !errors.Is(err, inbox.ErrUncertain) {
+		t.Cleanup(func() {
+			cleanCtx, cancel := cleanupContext(t)
+			defer cancel()
+			_, _ = admin.Exec(cleanCtx, `DROP TRIGGER IF EXISTS interrupt_quarantine_commit ON app.inbox_quarantine; DROP FUNCTION IF EXISTS app.interrupt_quarantine_commit()`)
+		})
+		if _, err := redrive.Run(subCtx, pool, unknown, audit); !errors.Is(err, inbox.ErrUncertain) {
 			t.Fatalf("commit error: %v", err)
 		}
-		_, err = admin.Exec(ctx, `DROP TRIGGER interrupt_quarantine_commit ON app.inbox_quarantine`)
+		_, err = admin.Exec(subCtx, `DROP TRIGGER interrupt_quarantine_commit ON app.inbox_quarantine; DROP FUNCTION app.interrupt_quarantine_commit()`)
 		check(t, err)
-		_, err = admin.Exec(ctx, `UPDATE app.audit_entry SET quantity=quantity+1, amount_minor=amount_minor+100
+		_, err = admin.Exec(subCtx, `UPDATE app.audit_entry SET quantity=quantity+1, amount_minor=amount_minor+100
 			WHERE logical_consumer=$1 AND event_id=$2`, d.LogicalConsumer, d.Message.Header["ce-id"][0])
 		check(t, err)
 
 		rec := unknown
-		rec.ID, rec.AttemptID, rec.Action, rec.Budget = uuid.New().String(), unknown.ID, "reconcile", 0
-		if _, err := redrive.Run(ctx, pool, rec, audit); !errors.Is(err, redrive.ErrDenied) {
+		rec.ID, rec.AttemptID, rec.Action, rec.Budget = uuid.New().String(), unknown.ID, redrive.ActionReconcile, 0
+		if _, err := redrive.Run(subCtx, pool, rec, audit); !errors.Is(err, redrive.ErrDenied) {
 			t.Fatalf("reconcile mismatched audit outcome: %v, want ErrDenied", err)
 		}
 		verify(t, pool, `SELECT resolution_state='investigating'
@@ -199,7 +229,7 @@ func TestRedriveDisposition(t *testing.T) {
 
 		retry := unknown
 		retry.ID = uuid.New().String()
-		if _, err := redrive.Run(ctx, pool, retry, audit); !errors.Is(err, redrive.ErrDenied) {
+		if _, err := redrive.Run(subCtx, pool, retry, audit); !errors.Is(err, redrive.ErrDenied) {
 			t.Fatalf("redrive mismatched audit outcome: %v, want ErrDenied", err)
 		}
 		verify(t, pool, `SELECT resolution_state='investigating'
@@ -207,10 +237,10 @@ func TestRedriveDisposition(t *testing.T) {
 			FROM app.inbox_quarantine WHERE quarantine_id=$2`, retry.ID, unknown.CaseID)
 
 		discard := unknown
-		discard.ID, discard.Action, discard.Budget, discard.Dependents, discard.Reason = uuid.New().String(), "discard", 0, "audit repaired", "mismatched audit entry confirmed"
-		report, err := redrive.Run(ctx, pool, discard, audit)
+		discard.ID, discard.Action, discard.Budget, discard.Dependents, discard.Reason = uuid.New().String(), redrive.ActionDiscard, 0, "audit repaired", "mismatched audit entry confirmed"
+		report, err := redrive.Run(subCtx, pool, discard, audit)
 		check(t, err)
-		if report.State != "resolved_discarded" {
+		if report.State != redrive.StateResolvedDiscarded {
 			t.Fatalf("discard after conflict: %+v", report)
 		}
 	})
@@ -219,9 +249,7 @@ func TestRedriveDisposition(t *testing.T) {
 func TestRedriveContinuation(t *testing.T) {
 	cluster, pool := provision(t, "projection")
 	ctx := t.Context()
-	admin, err := pgx.Connect(ctx, cluster.AdminDSN("projection"))
-	check(t, err)
-	defer admin.Close(ctx)
+	admin := connectAdmin(t, cluster, "projection")
 	store, err := projection.New(pool)
 	check(t, err)
 	h := redrive.Handler{Apply: store.Apply, Match: store.Match}
@@ -230,6 +258,11 @@ func TestRedriveContinuation(t *testing.T) {
 	a := capture(t, pool, d, inbox.Missing)
 	_, err = admin.Exec(ctx, "REVOKE USAGE ON SEQUENCE app.river_job_id_seq FROM projection_worker")
 	check(t, err)
+	t.Cleanup(func() {
+		cleanCtx, cancel := cleanupContext(t)
+		defer cancel()
+		_, _ = admin.Exec(cleanCtx, "GRANT USAGE ON SEQUENCE app.river_job_id_seq TO projection_worker")
+	})
 	if _, err := redrive.Run(ctx, pool, a, h); !errors.Is(err, redrive.ErrRolledBack) {
 		t.Fatal(err)
 	}
@@ -247,7 +280,7 @@ func TestRedriveContinuation(t *testing.T) {
 	a.ID = uuid.New().String()
 	report, err := redrive.Run(ctx, pool, a, h)
 	check(t, err)
-	if report.State != "resolved_redriven" || report.Starts != 2 {
+	if report.State != redrive.StateResolvedRedriven || report.Starts != 2 {
 		t.Fatalf("recovery: %+v", report)
 	}
 	d.Sequence++
@@ -268,12 +301,17 @@ func TestRedriveContinuation(t *testing.T) {
 		DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
 		WHEN (NEW.resolution_state='resolved_redriven') EXECUTE FUNCTION app.interrupt_commit()`)
 	check(t, err)
+	t.Cleanup(func() {
+		cleanCtx, cancel := cleanupContext(t)
+		defer cancel()
+		_, _ = admin.Exec(cleanCtx, `DROP TRIGGER IF EXISTS interrupt_commit ON app.inbox_quarantine; DROP FUNCTION IF EXISTS app.interrupt_commit()`)
+	})
 	if _, err := redrive.Run(ctx, pool, open, h); !errors.Is(err, inbox.ErrUncertain) {
 		t.Fatalf("commit error: %v", err)
 	}
 	_, err = admin.Exec(ctx, "DELETE FROM app.river_job")
 	check(t, err)
-	open.ID, open.AttemptID, open.Action, open.Budget = uuid.New().String(), open.ID, "reconcile", 0
+	open.ID, open.AttemptID, open.Action, open.Budget = uuid.New().String(), open.ID, redrive.ActionReconcile, 0
 	if _, err := redrive.Run(ctx, pool, open, h); !errors.Is(err, inbox.ErrUncertain) {
 		t.Fatalf("reconcile with a missing continuation: %v", err)
 	}
@@ -283,7 +321,7 @@ func TestRedriveContinuation(t *testing.T) {
 		AND (SELECT count(*)=1 FROM app.inbox)
 		AND NOT EXISTS (SELECT FROM app.river_job)
 		FROM app.inbox_quarantine WHERE quarantine_id=$2`, open.AttemptID, open.CaseID, open.ID)
-	a.ID, a.AttemptID, a.Action, a.Budget = uuid.New().String(), a.ID, "reconcile", 0
+	a.ID, a.AttemptID, a.Action, a.Budget = uuid.New().String(), a.ID, redrive.ActionReconcile, 0
 	if _, err := redrive.Run(ctx, pool, a, h); !errors.Is(err, inbox.ErrUncertain) {
 		t.Fatalf("reconcile a closed case with a missing continuation: %v", err)
 	}

@@ -43,7 +43,7 @@ CREATE CONSTRAINT TRIGGER inventory_commit_barrier
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cleanCtx, cancel := cleanupContext(t)
 		defer cancel()
 		_, _ = admin.Exec(cleanCtx, "SELECT pg_advisory_unlock_all()")
 		_, _ = admin.Exec(cleanCtx, "DROP TRIGGER IF EXISTS inventory_commit_barrier ON app."+table+"; DROP FUNCTION IF EXISTS app.inventory_commit_barrier()")
@@ -77,13 +77,13 @@ func mountStore(t *testing.T, store stock.Store, actor stock.Actor) http.Handler
 
 func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 	w := newWarehouse(t)
-	ctx := t.Context()
 	tenant := uuid.NewV7()
 	actor := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
 	buyer2 := stock.Actor{TenantID: tenant, PrincipalID: uuid.NewV7()}
 	recoveryStore := stock.Store{DB: w.app, Authorize: allowAuthorizer}
 
 	t.Run("reserve_commit_reply_lost", func(t *testing.T) {
+		ctx := t.Context()
 		sku := "LOSS-RES-1"
 		w.seed(t, tenant, sku, 1)
 		poolCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -94,13 +94,20 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer gatedPool.Close()
+		t.Cleanup(gatedPool.Close)
+		if err := gatedPool.Ping(poolCtx); err != nil {
+			t.Fatal(err)
+		}
 
 		operator, err := pgx.Connect(ctx, w.cluster.AdminDSN("inventory"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = operator.Close(context.Background()) })
+		t.Cleanup(func() {
+			cleanCtx, stop := cleanupContext(t)
+			defer stop()
+			_ = operator.Close(cleanCtx)
+		})
 		installCommitBarrier(t, operator, "stock_reservation", 9101)
 
 		serveGated := mountStore(t, stock.Store{DB: gatedPool, Authorize: allowAuthorizer}, actor)
@@ -108,9 +115,18 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 		key := uuid.NewV7()
 		body := `{"orderId":"` + orderID.String() + `","sku":"` + sku + `","quantity":1}`
 		rec := httptest.NewRecorder()
+		reqCtx, cancelReq := context.WithCancel(ctx)
 		var wg sync.WaitGroup
+		t.Cleanup(func() {
+			cancelReq()
+			gate.Drop()
+			cleanCtx, stop := cleanupContext(t)
+			defer stop()
+			_, _ = operator.Exec(cleanCtx, "SELECT pg_advisory_unlock_all()")
+			wg.Wait()
+		})
 		wg.Go(func() {
-			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/reservations", strings.NewReader(body))
+			req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/v1/reservations", strings.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Idempotency-Key", `"`+key.String()+`"`)
 			serveGated(rec, req)
@@ -156,6 +172,7 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 	})
 
 	t.Run("release_commit_reply_lost_and_recaptured", func(t *testing.T) {
+		ctx := t.Context()
 		sku := "LOSS-REL-1"
 		w.seed(t, tenant, sku, 1)
 		order1 := uuid.NewV7()
@@ -172,13 +189,20 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer gatedPool.Close()
+		t.Cleanup(gatedPool.Close)
+		if err := gatedPool.Ping(poolCtx); err != nil {
+			t.Fatal(err)
+		}
 
 		operator, err := pgx.Connect(ctx, w.cluster.AdminDSN("inventory"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = operator.Close(context.Background()) })
+		t.Cleanup(func() {
+			cleanCtx, stop := cleanupContext(t)
+			defer stop()
+			_ = operator.Close(cleanCtx)
+		})
 		installCommitBarrier(t, operator, "stock_reservation_decision", 9102)
 
 		serveGated := mountStore(t, stock.Store{DB: gatedPool, Authorize: allowAuthorizer}, actor)
@@ -186,9 +210,18 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 		path := "/v1/reservations/" + h1.ID.String() + "/release"
 		body := `{"orderId":"` + order1.String() + `","reason":"payment_declined","evidenceRef":"pay-loss-1"}`
 		rec := httptest.NewRecorder()
+		reqCtx, cancelReq := context.WithCancel(ctx)
 		var wg sync.WaitGroup
+		t.Cleanup(func() {
+			cancelReq()
+			gate.Drop()
+			cleanCtx, stop := cleanupContext(t)
+			defer stop()
+			_, _ = operator.Exec(cleanCtx, "SELECT pg_advisory_unlock_all()")
+			wg.Wait()
+		})
 		wg.Go(func() {
-			req := httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(body))
+			req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, path, strings.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Idempotency-Key", `"`+relKey.String()+`"`)
 			serveGated(rec, req)
@@ -234,18 +267,23 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 	})
 
 	t.Run("reserve_precommit_timeout_returns_504_and_leaves_no_rows", func(t *testing.T) {
+		ctx := t.Context()
 		sku := "TIMEOUT-1"
 		w.seed(t, tenant, sku, 1)
 		blocker, err := pgx.Connect(ctx, w.cluster.AdminDSN("inventory"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer blocker.Close(context.Background())
+		t.Cleanup(func() {
+			cleanCtx, stop := cleanupContext(t)
+			defer stop()
+			_ = blocker.Close(cleanCtx)
+		})
 		tx, err := blocker.Begin(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = tx.Rollback(context.Background()) }()
+		defer func() { _ = postgres.Rollback(ctx, tx) }()
 		if _, err := tx.Exec(ctx, "SELECT FROM app.stock_item WHERE tenant_id = $1 AND sku = $2 FOR NO KEY UPDATE", tenant, sku); err != nil {
 			t.Fatal(err)
 		}
@@ -269,18 +307,23 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 	})
 
 	t.Run("lock_timeout_returns_503_before_client_deadline", func(t *testing.T) {
+		ctx := t.Context()
 		sku := "LOCK-TIMEOUT-1"
 		w.seed(t, tenant, sku, 1)
 		blocker, err := pgx.Connect(ctx, w.cluster.AdminDSN("inventory"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer blocker.Close(context.Background())
+		t.Cleanup(func() {
+			cleanCtx, stop := cleanupContext(t)
+			defer stop()
+			_ = blocker.Close(cleanCtx)
+		})
 		tx, err := blocker.Begin(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = tx.Rollback(context.Background()) }()
+		defer func() { _ = postgres.Rollback(ctx, tx) }()
 		if _, err := tx.Exec(ctx, "SELECT FROM app.stock_item WHERE tenant_id = $1 AND sku = $2 FOR NO KEY UPDATE", tenant, sku); err != nil {
 			t.Fatal(err)
 		}
@@ -321,7 +364,7 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = relTx.Rollback(context.Background()) }()
+		defer func() { _ = postgres.Rollback(ctx, relTx) }()
 		if _, err := relTx.Exec(ctx, "SELECT FROM app.stock_item WHERE tenant_id = $1 AND sku = $2 FOR NO KEY UPDATE", tenant, sku); err != nil {
 			t.Fatal(err)
 		}
@@ -349,6 +392,7 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 	})
 
 	t.Run("busy_single_slot_pool_returns_503_and_recovers", func(t *testing.T) {
+		ctx := t.Context()
 		poolCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		cfg := w.cluster.Config("inventory_app")
@@ -357,7 +401,7 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer oneSlot.Close()
+		t.Cleanup(oneSlot.Close)
 
 		w.seed(t, tenant, "OWN-1", 1)
 		serve := mountStore(t, stock.Store{DB: oneSlot, Authorize: allowAuthorizer}, actor)
@@ -366,6 +410,8 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		releaseHeld := sync.OnceFunc(held.Release)
+		defer releaseHeld()
 		busyReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/reservations",
 			strings.NewReader(`{"orderId":"`+uuid.NewV7().String()+`","sku":"OWN-1","quantity":1}`))
 		busyReq.Header.Set("Content-Type", "application/json")
@@ -374,7 +420,7 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 		start := time.Now()
 		serve(busyRec, busyReq)
 		elapsed := time.Since(start)
-		held.Release()
+		releaseHeld()
 
 		var problem struct {
 			Code string `json:"code"`
@@ -420,6 +466,7 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 	})
 
 	t.Run("authorizer_panic_releases_single_slot_pool", func(t *testing.T) {
+		ctx := t.Context()
 		poolCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		cfg := w.cluster.Config("inventory_app")
@@ -428,7 +475,7 @@ func TestInventoryCommitOutcomeUnknown(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer oneSlot.Close()
+		t.Cleanup(oneSlot.Close)
 
 		w.seed(t, tenant, "PANIC-1", 1)
 		shouldPanic := true

@@ -104,7 +104,11 @@ func TestExhaustedPublicationRepair(t *testing.T) {
 	defer app.Close()
 	db, err := pgx.Connect(ctx, c.AdminDSN("orders"))
 	check(t, err)
-	defer db.Close(ctx)
+	t.Cleanup(func() {
+		cleanCtx, stop := cleanupContext(t)
+		defer stop()
+		_ = db.Close(cleanCtx)
+	})
 	save := func() repaircmd.Approval {
 		t.Helper()
 		key := uuid.New().String()
