@@ -23,7 +23,7 @@ func NewServiceContext(c config.Config) (*ServiceContext, error) {
 	}
 	conn, err := rpcclient.ConnectLocal("rates",
 		rpcclient.Caller{ListenOn: c.ListenOn, TimeoutMillis: c.TimeoutMillis, MaxBytes: c.MaxBytes},
-		rpcclient.Target{Target: c.Peers.Rates.Target, TimeoutMillis: c.Peers.Rates.TimeoutMillis},
+		c.Peers.Rates,
 	)
 	if err != nil {
 		return nil, err

@@ -429,7 +429,7 @@ func emitWebMetrics(t *testing.T) {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /items/{id}", func(w http.ResponseWriter, r *http.Request) {
-		identity.RecordAuthSourceError(r.Context(), "source_unavailable")
+		identity.RecordAuthSourceError(r.Context(), identity.AuthSourceUnavailable)
 		web.OutcomeUnknown(w)
 	})
 	srv, err := web.New(local.Server{
@@ -456,7 +456,7 @@ func emitRPCMetrics(t *testing.T) {
 	for callerAddr == peerAddr {
 		callerAddr = address(t)
 	}
-	srv, err := peer.NewServer("contract-rpc", local.Config{
+	srv, err := peer.NewServer(local.Config{
 		Profile:       "local",
 		ListenOn:      peerAddr,
 		TimeoutMillis: 1000,
@@ -464,7 +464,7 @@ func emitRPCMetrics(t *testing.T) {
 		MaxConcurrent: 4,
 	}, func(*grpc.Server) {}, peer.WithUnaryInterceptors(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
 		if check, ok := req.(*healthpb.HealthCheckRequest); ok && check.GetService() == "fail" {
-			identity.RecordAuthSourceError(ctx, "source_timeout")
+			identity.RecordAuthSourceError(ctx, identity.AuthSourceTimeout)
 			return nil, status.Error(codes.Unavailable, "unavailable")
 		}
 		return handle(ctx, req)

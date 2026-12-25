@@ -26,12 +26,11 @@ type Config struct {
 func NoTelemetry[C any](*C) *telemetry.Config { return nil }
 
 type Command[C any] struct {
-	Owner        string
-	ConfigFile   string
-	ShutdownWait time.Duration
-	Postgres     func(*C) postgres.Config
-	Telemetry    func(*C) *telemetry.Config
-	Run          func(context.Context, *pgxpool.Pool, C) error
+	Owner      string
+	ConfigFile string
+	Postgres   func(*C) postgres.Config
+	Telemetry  func(*C) *telemetry.Config
+	Run        func(context.Context, *pgxpool.Pool, C) error
 }
 
 func Main(owner, configFile string, run func(context.Context, *pgxpool.Pool) error) {
@@ -40,12 +39,11 @@ func Main(owner, configFile string, run func(context.Context, *pgxpool.Pool) err
 		runCfg = func(ctx context.Context, pool *pgxpool.Pool, _ Config) error { return run(ctx, pool) }
 	}
 	Command[Config]{
-		Owner:        owner,
-		ConfigFile:   configFile,
-		ShutdownWait: 4 * time.Second,
-		Postgres:     func(c *Config) postgres.Config { return c.Postgres },
-		Telemetry:    func(c *Config) *telemetry.Config { return c.Telemetry },
-		Run:          runCfg,
+		Owner:      owner,
+		ConfigFile: configFile,
+		Postgres:   func(c *Config) postgres.Config { return c.Postgres },
+		Telemetry:  func(c *Config) *telemetry.Config { return c.Telemetry },
+		Run:        runCfg,
 	}.Main()
 }
 

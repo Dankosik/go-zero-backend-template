@@ -28,7 +28,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/tap"
 
-	"example.com/backend/internal/platform/peer/internal/rpcmeta"
+	"example.com/backend/internal/platform/peer/internal/rpcstatus"
 	"example.com/backend/internal/platform/peer/rpctls"
 	"example.com/backend/internal/platform/runtime"
 )
@@ -116,14 +116,14 @@ type Server struct {
 	healthServer *health.Server
 }
 
-func NewServer(name string, c local.Config, register func(*grpc.Server), opts ...ServerOption) (*Server, error) {
+func NewServer(c local.Config, register func(*grpc.Server), opts ...ServerOption) (*Server, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	return newServer(c.Server(), name, nil, register, opts)
+	return newServer(c.Server(), nil, register, opts)
 }
 
-func NewTLSServer(name string, c local.Server, files TLS, allowedPeers []string, register func(*grpc.Server), opts ...ServerOption) (*Server, error) {
+func NewTLSServer(c local.Server, files TLS, allowedPeers []string, register func(*grpc.Server), opts ...ServerOption) (*Server, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
@@ -135,12 +135,12 @@ func NewTLSServer(name string, c local.Server, files TLS, allowedPeers []string,
 	if err != nil {
 		return nil, err
 	}
-	return newServer(c, name, peers, register, opts, grpc.Creds(creds))
+	return newServer(c, peers, register, opts, grpc.Creds(creds))
 }
 
-func newServer(c local.Server, name string, allowedPeers []string, register func(*grpc.Server), serverOpts []ServerOption, grpcOpts ...grpc.ServerOption) (*Server, error) {
-	if strings.TrimSpace(name) == "" || register == nil {
-		return nil, errors.New("RPC service requires a name and a registration function")
+func newServer(c local.Server, allowedPeers []string, register func(*grpc.Server), serverOpts []ServerOption, grpcOpts ...grpc.ServerOption) (*Server, error) {
+	if register == nil {
+		return nil, errors.New("RPC service requires a registration function")
 	}
 	var parsed serverOptions
 	for _, opt := range serverOpts {
@@ -469,7 +469,7 @@ func (h serverStatsHandler) HandleRPC(ctx context.Context, st stats.RPCStats) {
 		}
 		if s.Error != nil {
 			sanitized := *s
-			sanitized.Error = rpcmeta.PublicStatus(s.Error)
+			sanitized.Error = rpcstatus.Public(s.Error)
 			h.inner.HandleRPC(ctx, &sanitized)
 			return
 		}
@@ -653,7 +653,7 @@ func unaryServer(limit int, timeout time.Duration, isDraining func() bool, allow
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}
 		if err != nil {
-			return nil, rpcmeta.PublicStatus(err)
+			return nil, rpcstatus.Public(err)
 		}
 		return reply, nil
 	}
@@ -665,7 +665,7 @@ func authenticatePeer(ctx context.Context, allowedPeers []string) (context.Conte
 	}
 	id, ok := peerIdentity(ctx, allowedPeers)
 	if !ok {
-		return ctx, rpcmeta.PublicStatus(status.Error(codes.PermissionDenied, "forbidden"))
+		return ctx, rpcstatus.Public(status.Error(codes.PermissionDenied, "forbidden"))
 	}
 	return context.WithValue(ctx, identityKey{}, id), nil
 }

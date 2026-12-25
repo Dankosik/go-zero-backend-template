@@ -32,9 +32,10 @@ func TestNewProtectedRejectsFIFOWithoutBlocking(t *testing.T) {
 		MaxBytes:           4096,
 		MaxConcurrent:      2,
 	}
-	authOpt := web.WithAuth(t.Context(), func(next http.Handler) http.Handler { return next }, func(context.Context) bool { return true })
-	if _, err := web.New(httpsCfg, http.NewServeMux(), web.WithTLS(validFiles), authOpt); err != nil {
-		t.Fatalf("New(valid TLS) = %v", err)
+	authMW := func(next http.Handler) http.Handler { return next }
+	authReady := func(context.Context) bool { return true }
+	if _, err := web.NewWithAuth(t.Context(), httpsCfg, http.NewServeMux(), authMW, authReady, web.WithTLS(validFiles)); err != nil {
+		t.Fatalf("NewWithAuth(valid TLS) = %v", err)
 	}
 	for _, tc := range []struct {
 		name  string
@@ -46,7 +47,7 @@ func TestNewProtectedRejectsFIFOWithoutBlocking(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
-				_, err := web.New(httpsCfg, http.NewServeMux(), web.WithTLS(tc.files), authOpt)
+				_, err := web.NewWithAuth(t.Context(), httpsCfg, http.NewServeMux(), authMW, authReady, web.WithTLS(tc.files))
 				done <- err
 			}()
 			select {

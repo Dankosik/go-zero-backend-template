@@ -10,7 +10,6 @@ import (
 	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/internal/platform/idempotency"
-	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
@@ -68,17 +67,10 @@ func (m authorizedMux) HandleFunc(pattern string, next func(http.ResponseWriter,
 	m.Handle(pattern, h)
 }
 
-func (s *server) actor(ctx context.Context, action svc.Action) (svc.Actor, error) {
-	if actor, ok := ctx.Value(actorCtxKey{}).(svc.Actor); ok {
-		return actor, nil
-	}
-	return s.svc.Authorize(ctx, action)
-}
-
 func (s *server) CreateInvitation(w http.ResponseWriter, r *http.Request, _ api.CreateInvitationParams) {
-	actor, err := s.actor(r.Context(), svc.CreateInvitation)
-	if err != nil {
-		problem(r.Context(), w, err)
+	actor, ok := r.Context().Value(actorCtxKey{}).(svc.Actor)
+	if !ok {
+		web.Problem(w, http.StatusInternalServerError)
 		return
 	}
 	key, err := idempotency.Key(r.Header)
@@ -116,9 +108,9 @@ func (s *server) CreateInvitation(w http.ResponseWriter, r *http.Request, _ api.
 }
 
 func (s *server) GetInvitation(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
-	actor, err := s.actor(r.Context(), svc.GetInvitation)
-	if err != nil {
-		problem(r.Context(), w, err)
+	actor, ok := r.Context().Value(actorCtxKey{}).(svc.Actor)
+	if !ok {
+		web.Problem(w, http.StatusInternalServerError)
 		return
 	}
 	if !web.NoBody(w, r) {
@@ -151,21 +143,17 @@ func problem(ctx context.Context, w http.ResponseWriter, err error) {
 		web.InProgress(w)
 	case errors.Is(err, svc.ErrMissingCaller):
 		web.Problem(w, http.StatusInternalServerError)
-	case errors.Is(err, svc.ErrReplayDenied), errors.Is(err, svc.ErrForbidden):
+	case errors.Is(err, svc.ErrForbidden):
 		web.Problem(w, http.StatusForbidden)
 	case errors.Is(err, svc.ErrNotFound):
 		web.Problem(w, http.StatusNotFound)
 	case errors.Is(err, svc.ErrInvalidReply):
 		web.Problem(w, http.StatusBadGateway)
 	case errors.Is(err, svc.ErrDependencyUnavailable):
-		if errors.Is(err, svc.ErrSourceUnavailable) {
-			identity.RecordAuthSourceError(ctx, "source_unavailable")
-		}
+		svc.RecordSourceError(ctx, err)
 		web.DependencyUnavailable(w)
 	case errors.Is(err, svc.ErrDependencyTimeout):
-		if errors.Is(err, svc.ErrSourceTimeout) {
-			identity.RecordAuthSourceError(ctx, "source_timeout")
-		}
+		svc.RecordSourceError(ctx, err)
 		web.Problem(w, http.StatusGatewayTimeout)
 	default:
 		web.Problem(w, http.StatusInternalServerError)

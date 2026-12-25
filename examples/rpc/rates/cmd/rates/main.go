@@ -16,7 +16,6 @@ import (
 	"example.com/backend/examples/rpc/gen/ratesv1"
 	"example.com/backend/examples/rpc/rates/internal/config"
 	"example.com/backend/examples/rpc/rates/internal/server"
-	"example.com/backend/examples/rpc/rates/internal/svc"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/runtime"
 )
@@ -41,7 +40,7 @@ func main() {
 }
 
 func run(file string) error {
-	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var c config.Config
@@ -49,14 +48,12 @@ func run(file string) error {
 		return err
 	}
 
-	ctx := svc.NewServiceContext(c)
-
-	s, err := peer.NewServer("rates", c.Config, func(g *grpc.Server) {
-		ratesv1.RegisterRatesServiceServer(g, server.NewRatesServiceServer(ctx))
+	s, err := peer.NewServer(c.Config, func(g *grpc.Server) {
+		ratesv1.RegisterRatesServiceServer(g, server.NewRatesServiceServer())
 	})
 	if err != nil {
 		return err
 	}
 	defer s.Stop()
-	return s.Serve(runCtx)
+	return s.Serve(ctx)
 }

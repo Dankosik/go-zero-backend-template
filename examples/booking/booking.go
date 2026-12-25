@@ -82,11 +82,13 @@ func NewProtectedAPI(ctx context.Context, cfg ProtectedAPIConfig) (*web.Server, 
 	}
 	mux := http.NewServeMux()
 	handler.Mount(mux, newServiceContext(cfg.Pool, cfg.Server.MaxBytes, afterReserve))
-	return web.New(
+	return web.NewWithAuth(
+		ctx,
 		cfg.Server,
 		mux,
+		auth,
+		func(ctx context.Context) bool { return cfg.Trust.Ready(ctx) == nil },
 		web.WithTLS(cfg.TLS),
-		web.WithAuth(ctx, auth, func(ctx context.Context) bool { return cfg.Trust.Ready(ctx) == nil }),
 		web.WithReady(func(ctx context.Context) bool { return svc.CheckReservationAccess(ctx, cfg.Pool, accessSQL) == nil }),
 	)
 }

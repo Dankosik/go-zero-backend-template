@@ -486,8 +486,8 @@ func TestBearerTelemetry(t *testing.T) {
 }
 
 func TestRecordAuthSourceErrorIsolatesMeterProviders(t *testing.T) {
-	for _, wantReason := range []string{"source_unavailable", "source_timeout"} {
-		t.Run(wantReason, func(t *testing.T) {
+	for _, wantReason := range []identity.AuthSourceReason{identity.AuthSourceUnavailable, identity.AuthSourceTimeout} {
+		t.Run(string(wantReason), func(t *testing.T) {
 			reader := oteltest.RecordMetrics(t)
 			identity.RecordAuthSourceError(t.Context(), "invalid_reason")
 			identity.RecordAuthSourceError(t.Context(), wantReason)
@@ -495,7 +495,7 @@ func TestRecordAuthSourceErrorIsolatesMeterProviders(t *testing.T) {
 			if len(points) != 1 || points[0].Value != 1 {
 				t.Fatalf("points = %+v, want 1 point with value 1", points)
 			}
-			if got, ok := points[0].Attributes.Value("access.reason"); !ok || got.AsString() != wantReason {
+			if got, ok := points[0].Attributes.Value("access.reason"); !ok || got.AsString() != string(wantReason) {
 				t.Fatalf("access.reason = (%v, %v), want %s", got, ok, wantReason)
 			}
 		})

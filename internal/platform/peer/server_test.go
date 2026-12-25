@@ -99,22 +99,19 @@ func (c *captureStream) SetTrailer(md metadata.MD) error {
 
 func TestRuntimeRejectsInvalidSettingsBeforeStartup(t *testing.T) {
 	c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", MaxBytes: 256, MaxConcurrent: 1, TimeoutMillis: 1000}
-	if _, err := NewServer("rpc", local.Config{}, func(*grpc.Server) {}); err == nil {
+	if _, err := NewServer(local.Config{}, func(*grpc.Server) {}); err == nil {
 		t.Error("accepted missing configuration")
 	}
-	if _, err := NewServer("rpc", c, nil); err == nil {
+	if _, err := NewServer(c, nil); err == nil {
 		t.Error("accepted missing service registration")
 	}
-	if _, err := NewServer(" ", c, func(*grpc.Server) {}); err == nil {
-		t.Error("accepted blank service name")
-	}
-	if _, err := NewServer("rpc", c, func(*grpc.Server) {}, nil); err == nil {
+	if _, err := NewServer(c, func(*grpc.Server) {}, nil); err == nil {
 		t.Error("accepted nil server option")
 	}
-	if _, err := NewServer("rpc", c, func(*grpc.Server) {}, WithReadiness(nil)); err == nil {
+	if _, err := NewServer(c, func(*grpc.Server) {}, WithReadiness(nil)); err == nil {
 		t.Error("accepted nil readiness probe")
 	}
-	if _, err := NewServer("rpc", c, func(*grpc.Server) {}, WithUnaryInterceptors(nil)); err == nil {
+	if _, err := NewServer(c, func(*grpc.Server) {}, WithUnaryInterceptors(nil)); err == nil {
 		t.Error("accepted nil unary interceptor")
 	}
 }
@@ -255,7 +252,7 @@ func TestRPCTracingPropagatesOnlyTraceparentAndDropsPeerIP(t *testing.T) {
 	var serverAuth []string
 	lis := listenLocal(t)
 	addr := lis.Addr().String()
-	srv, err := NewServer("gateway", local.Config{
+	srv, err := NewServer(local.Config{
 		Profile: "local", ListenOn: addr,
 		TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 4,
 	}, func(g *grpc.Server) {
@@ -391,7 +388,7 @@ func TestServerOtelProvidersAndMeterIsolation(t *testing.T) {
 		t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
 
 		lis := listenLocal(t)
-		srv, err := NewServer("explicit", local.Config{
+		srv, err := NewServer(local.Config{
 			Profile: "local", ListenOn: lis.Addr().String(),
 			TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 2,
 		}, func(*grpc.Server) {}, WithMeterProvider(mp), WithTracerProvider(tp))
@@ -425,7 +422,7 @@ func TestServerOtelProvidersAndMeterIsolation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			reader := oteltest.RecordMetrics(t)
 			lis := listenLocal(t)
-			srv, err := NewServer("iso", local.Config{
+			srv, err := NewServer(local.Config{
 				Profile: "local", ListenOn: lis.Addr().String(),
 				TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 2,
 			}, func(*grpc.Server) {})
@@ -578,7 +575,7 @@ func startLocalWorkServer(t *testing.T, name string, maxConcurrent int, fn unary
 	t.Helper()
 	lis := listenLocal(t)
 	addr := lis.Addr().String()
-	srv, err := NewServer(name, local.Config{
+	srv, err := NewServer(local.Config{
 		Profile: "local", ListenOn: addr,
 		TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: maxConcurrent,
 	}, func(g *grpc.Server) {
@@ -665,7 +662,7 @@ func TestServerLifecycleAndErrors(t *testing.T) {
 	}
 
 	t.Run("nilStartupClosesListener", func(t *testing.T) {
-		s, err := NewServer("nilctx", local.Config{
+		s, err := NewServer(local.Config{
 			Profile: "local", ListenOn: "127.0.0.1:8081",
 			TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 2,
 		}, func(*grpc.Server) {})
@@ -682,7 +679,7 @@ func TestServerLifecycleAndErrors(t *testing.T) {
 		lis := listenLocal(t)
 		var s *Server
 		var err error
-		s, err = NewServer("predrain", local.Config{
+		s, err = NewServer(local.Config{
 			Profile: "local", ListenOn: lis.Addr().String(),
 			TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 2,
 		}, func(*grpc.Server) {
@@ -715,7 +712,7 @@ func TestServerLifecycleAndErrors(t *testing.T) {
 	t.Run("occupiedPort", func(t *testing.T) {
 		occupied := listenLocal(t)
 		defer occupied.Close()
-		s, err := NewServer("occupied", local.Config{
+		s, err := NewServer(local.Config{
 			Profile: "local", ListenOn: occupied.Addr().String(),
 			TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 2,
 		}, func(*grpc.Server) {})
@@ -729,7 +726,7 @@ func TestServerLifecycleAndErrors(t *testing.T) {
 	})
 
 	t.Run("serveErrorDoesNotDeadlock", func(t *testing.T) {
-		s, err := NewServer("failserve", local.Config{
+		s, err := NewServer(local.Config{
 			Profile: "local", ListenOn: "127.0.0.1:8081",
 			TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 2,
 		}, func(*grpc.Server) {})
@@ -756,7 +753,7 @@ func TestServerLifecycleAndErrors(t *testing.T) {
 	t.Run("startupInterrupted", func(t *testing.T) {
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
-		s1, err := NewServer("canceled", local.Config{
+		s1, err := NewServer(local.Config{
 			Profile: "local", ListenOn: "127.0.0.1:8081",
 			TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 2,
 		}, func(*grpc.Server) {})
@@ -769,7 +766,7 @@ func TestServerLifecycleAndErrors(t *testing.T) {
 
 		expiredCtx, expire := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 		defer expire()
-		s2, err := NewServer("expired", local.Config{
+		s2, err := NewServer(local.Config{
 			Profile: "local", ListenOn: "127.0.0.1:8081",
 			TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 2,
 		}, func(*grpc.Server) {})
@@ -782,7 +779,7 @@ func TestServerLifecycleAndErrors(t *testing.T) {
 
 		midCtx, cancelMid := context.WithCancel(t.Context())
 		lis := listenLocal(t)
-		s3, err := NewServer("midcancel", local.Config{
+		s3, err := NewServer(local.Config{
 			Profile: "local", ListenOn: lis.Addr().String(),
 			TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 2,
 		}, func(*grpc.Server) {
@@ -801,7 +798,7 @@ func TestServerLifecycleAndErrors(t *testing.T) {
 	})
 
 	t.Run("stopBeforeServeAndConcurrentStop", func(t *testing.T) {
-		pre, err := NewServer("prestop", local.Config{
+		pre, err := NewServer(local.Config{
 			Profile: "local", ListenOn: "127.0.0.1:8081",
 			TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 2,
 		}, func(*grpc.Server) {})
@@ -817,7 +814,7 @@ func TestServerLifecycleAndErrors(t *testing.T) {
 		}
 
 		addr := freeTestAddr(t)
-		srv, err := NewServer("concurrent", local.Config{
+		srv, err := NewServer(local.Config{
 			Profile: "local", ListenOn: addr,
 			TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 2,
 		}, func(*grpc.Server) {})
@@ -861,7 +858,7 @@ func TestServerDrainPreservesInFlightAndRefusesNew(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(release) })
 	var probeCalls atomic.Int32
 
-	srv, err := NewServer("drain", local.Config{
+	srv, err := NewServer(local.Config{
 		Profile: "local", ListenOn: addr,
 		TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 2,
 	}, func(g *grpc.Server) {
@@ -957,7 +954,7 @@ func TestServerBoundsIncompleteRequestRead(t *testing.T) {
 	discardLogs(t)
 	lis := listenLocal(t)
 	addr := lis.Addr().String()
-	srv, err := NewServer("slowread", local.Config{
+	srv, err := NewServer(local.Config{
 		Profile: "local", ListenOn: addr,
 		TimeoutMillis: 250, MaxBytes: 4096, MaxConcurrent: 2,
 	}, func(*grpc.Server) {})
@@ -1081,7 +1078,7 @@ func TestServerReadinessAndMethodContracts(t *testing.T) {
 	}
 	var drainDuringProbe atomic.Bool
 	var srv *Server
-	srv, err = NewTLSServer("contracts", local.Server{
+	srv, err = NewTLSServer(local.Server{
 		ListenOn: addr, TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4000,
 	}, peertest.TLSFiles(dir, "server"), []string{"quotes.test"}, func(g *grpc.Server) {
 		g.RegisterService(&workServiceDesc, unaryHandler[healthpb.HealthCheckRequest, healthpb.HealthCheckResponse](func(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
@@ -1189,7 +1186,7 @@ func TestServerReadinessAndMethodContracts(t *testing.T) {
 	t.Run("unprotectedListDisabled", func(t *testing.T) {
 		localLis := listenLocal(t)
 		localAddr := localLis.Addr().String()
-		localSrv, err := NewServer("localhealth", local.Config{
+		localSrv, err := NewServer(local.Config{
 			Profile: "local", ListenOn: localAddr,
 			TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 2,
 		}, func(*grpc.Server) {}, WithReadiness(func(context.Context) bool { return false }))
@@ -1359,7 +1356,7 @@ func TestServerEnforcesMaxRecvAndSendMsgSizeWithBareClient(t *testing.T) {
 	lis := listenLocal(t)
 	addr := lis.Addr().String()
 	var handlerCalls atomic.Int32
-	srv, err := NewServer("msgsize", local.Config{
+	srv, err := NewServer(local.Config{
 		Profile:       "local",
 		ListenOn:      addr,
 		TimeoutMillis: 1000,
@@ -1440,7 +1437,7 @@ func TestServerServeContextDrainAndIndependentInstances(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(unblock)
 
-	srvA, err := NewServer("peer-a", local.Config{
+	srvA, err := NewServer(local.Config{
 		Profile: "local", ListenOn: addrA,
 		TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 4,
 	}, func(g *grpc.Server) {
@@ -1459,7 +1456,7 @@ func TestServerServeContextDrainAndIndependentInstances(t *testing.T) {
 	}
 	srvA.wrapUp = 200 * time.Millisecond
 
-	srvB, err := NewServer("peer-b", local.Config{
+	srvB, err := NewServer(local.Config{
 		Profile: "local", ListenOn: addrB,
 		TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 4,
 	}, func(g *grpc.Server) {
@@ -1573,7 +1570,7 @@ func TestServerConcurrentCancelAndStop(t *testing.T) {
 	discardLogs(t)
 	lis := listenLocal(t)
 	addr := lis.Addr().String()
-	srv, err := NewServer("race-stop", local.Config{
+	srv, err := NewServer(local.Config{
 		Profile: "local", ListenOn: addr,
 		TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 2,
 	}, func(*grpc.Server) {})

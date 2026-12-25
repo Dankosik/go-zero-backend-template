@@ -75,7 +75,7 @@ func (m authorizedMux) authorize(pattern string, next http.Handler) http.Handler
 	}
 }
 
-func staffFromContext(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (svc.Staff, bool) {
+func requireStaff(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (svc.Staff, bool) {
 	if member, ok := r.Context().Value(staffKey{}).(svc.Staff); ok {
 		return member, true
 	}
@@ -105,28 +105,21 @@ func employee(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (sv
 }
 
 func GetReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
-	srv := &server{svc: s}
-	return func(w http.ResponseWriter, r *http.Request) {
-		member, ok := employee(w, r, s)
-		if !ok || !web.NoBody(w, r) {
-			return
-		}
-		id, valid := strict.ParseUUID(r.PathValue("id"))
-		if !valid {
-			web.Problem(w, http.StatusBadRequest)
-			return
-		}
-		srv.GetReservation(w, r.WithContext(context.WithValue(r.Context(), staffKey{}, member)), id)
-	}
+	return (&server{svc: s}).getReservation
 }
 
-func (s *server) GetReservation(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
-	member, ok := staffFromContext(w, r, s.svc)
+func (s *server) GetReservation(w http.ResponseWriter, r *http.Request, _ uuid.UUID) {
+	s.getReservation(w, r)
+}
+
+func (s *server) getReservation(w http.ResponseWriter, r *http.Request) {
+	member, ok := requireStaff(w, r, s.svc)
 	if !ok || !web.NoBody(w, r) {
 		return
 	}
 	rawID := r.PathValue("id")
-	if !strict.ValidUUID(rawID) || r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 {
+	id, valid := strict.ParseUUID(rawID)
+	if !valid || r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 {
 		web.Problem(w, http.StatusBadRequest)
 		return
 	}
@@ -143,7 +136,7 @@ func (s *server) GetReservation(w http.ResponseWriter, r *http.Request, id uuid.
 }
 
 func (s *server) CreateReservation(w http.ResponseWriter, r *http.Request, _ api.CreateReservationParams) {
-	member, ok := staffFromContext(w, r, s.svc)
+	member, ok := requireStaff(w, r, s.svc)
 	if !ok {
 		return
 	}

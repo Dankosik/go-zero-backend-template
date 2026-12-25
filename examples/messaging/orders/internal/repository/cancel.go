@@ -168,16 +168,24 @@ func (s Store) Cancel(parent context.Context, req CancelRequest) (CancelResponse
 	return got.resp, got.outcome, nil
 }
 
-func recordCancelOutcome(ctx context.Context, err error) {
+func cancelIdempotencyOutcome(err error) (idempotency.Outcome, bool) {
 	switch {
 	case errors.Is(err, ErrUnknown), errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		idempotency.RecordOutcome(ctx, CancelOperation, idempotency.OutcomeUnknown)
+		return idempotency.OutcomeUnknown, true
 	case errors.Is(err, idempotency.ErrMismatch):
-		idempotency.RecordOutcome(ctx, CancelOperation, idempotency.OutcomeMismatch)
+		return idempotency.OutcomeMismatch, true
 	case errors.Is(err, ErrForbidden):
-		idempotency.RecordOutcome(ctx, CancelOperation, idempotency.OutcomeDenied)
+		return idempotency.OutcomeDenied, true
 	case errors.Is(err, postgres.ErrCommitAborted):
-		idempotency.RecordOutcome(ctx, CancelOperation, idempotency.OutcomeAborted)
+		return idempotency.OutcomeAborted, true
+	default:
+		return "", false
+	}
+}
+
+func recordCancelOutcome(ctx context.Context, err error) {
+	if outcome, ok := cancelIdempotencyOutcome(err); ok {
+		idempotency.RecordOutcome(ctx, CancelOperation, outcome)
 	}
 }
 
@@ -334,15 +342,10 @@ func mapCancelError(ctx context.Context, err error) postgres.Result {
 }
 
 func CancelOperationOutcome(err error) string {
+	if outcome, ok := cancelIdempotencyOutcome(err); ok {
+		return string(outcome)
+	}
 	switch {
-	case errors.Is(err, ErrUnknown), errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		return string(idempotency.OutcomeUnknown)
-	case errors.Is(err, idempotency.ErrMismatch):
-		return string(idempotency.OutcomeMismatch)
-	case errors.Is(err, ErrForbidden):
-		return string(idempotency.OutcomeDenied)
-	case errors.Is(err, postgres.ErrCommitAborted):
-		return string(idempotency.OutcomeAborted)
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
 	case errors.Is(err, context.Canceled):

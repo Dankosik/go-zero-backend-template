@@ -47,14 +47,15 @@ func MountPortal(ctx context.Context, cfg PortalConfig, trust *identity.Trust, e
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/invitations", createPortalHandler(limit, cfg.TargetName, cfg.Now, exchanger, client))
 	mux.HandleFunc("GET /v1/invitations/{id}", getPortalHandler(cfg.TargetName, cfg.Now, exchanger, client))
-	opts := []web.Option{
+	return web.NewWithAuth(
+		ctx,
+		cfg.Server,
+		mux,
+		auth,
+		func(ctx context.Context) bool { return trust.Ready(ctx) == nil },
 		web.WithTLS(cfg.TLS),
-		web.WithAuth(ctx, auth, func(ctx context.Context) bool { return trust.Ready(ctx) == nil }),
-	}
-	if cfg.Ready != nil {
-		opts = append(opts, web.WithReady(cfg.Ready))
-	}
-	return web.New(cfg.Server, mux, opts...)
+		web.WithReady(cfg.Ready),
+	)
 }
 
 func createPortalHandler(limit int64, target string, now func() time.Time, exchanger *delegation.Exchanger, client invitationsv1.InvitationsServiceClient) http.HandlerFunc {

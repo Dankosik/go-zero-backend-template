@@ -27,7 +27,7 @@ func Main(file string, spaceID, actor int64, allowed func() bool) {
 }
 
 func run(file string, spaceID, actor int64, allowed func() bool) (err error) {
-	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var c Config
@@ -35,27 +35,25 @@ func run(file string, spaceID, actor int64, allowed func() bool) (err error) {
 		return err
 	}
 
-	ctx, err := newServiceContext(runCtx, c, spaceID, actor, allowed, func() bool { return runCtx.Err() != nil })
+	svcCtx, err := newServiceContext(ctx, c, spaceID, actor, allowed, func() bool { return ctx.Err() != nil })
 	if err != nil {
 		return err
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/notes/get", ctx.get)
-	if ctx.Preview != nil {
-		mux.HandleFunc("POST /v1/notes/display", ctx.display)
+	mux.HandleFunc("POST /v1/notes/get", svcCtx.get)
+	mux.HandleFunc("POST /v1/notes/display", svcCtx.display)
+	if svcCtx.Notes.DB != nil {
+		mux.HandleFunc("POST /v1/notes/rename", svcCtx.rename)
 	}
-	if ctx.Notes.DB != nil {
-		mux.HandleFunc("POST /v1/notes/rename", ctx.rename)
-	}
-	server, err := web.New(c.Server(), mux, web.WithNoStore(), web.WithReady(ctx.Ready))
+	server, err := web.New(c.Server(), mux, web.WithNoStore(), web.WithReady(svcCtx.Ready))
 	if err != nil {
-		return errors.Join(err, ctx.Close())
+		return errors.Join(err, svcCtx.Close())
 	}
 	defer func() {
-		err = errors.Join(err, ctx.Close())
+		err = errors.Join(err, svcCtx.Close())
 		slog.Info("notes shutdown", slog.String("phase", "logger_closing"))
 	}()
-	if err := server.Serve(runCtx); err != nil {
+	if err := server.Serve(ctx); err != nil {
 		return err
 	}
 	slog.Info("notes shutdown", slog.String("phase", "users_done"))

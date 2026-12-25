@@ -174,24 +174,22 @@ func TestProtectedTLSAndTransportLogBoundaries(t *testing.T) {
 	slog.SetDefault(local.NewLogger(logs))
 	t.Cleanup(func() { slog.SetDefault(prevLogger) })
 
-	srv, err := New(local.Server{
+	srv, err := NewWithAuth(t.Context(), local.Server{
 		ListenOn:           "127.0.0.1:8443",
 		TimeoutMillis:      1000,
 		ShutdownWaitMillis: 5000,
 		MaxBytes:           4096,
 		MaxConcurrent:      2,
 	}, http.NewServeMux(),
+		func(next http.Handler) http.Handler { return next },
+		func(context.Context) bool { return true },
 		WithTLS(files),
-		WithAuth(t.Context(), func(next http.Handler) http.Handler { return next }, func(context.Context) bool { return true }),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	httpSrv, err := srv.httpServer()
-	if err != nil {
-		t.Fatal(err)
-	}
+	httpSrv := srv.httpServer()
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

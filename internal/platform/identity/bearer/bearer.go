@@ -35,15 +35,22 @@ func Caller(ctx context.Context) (Access, bool) {
 	return caller, ok
 }
 
-func RecordAuthSourceError(ctx context.Context, reason string) {
-	if reason != "source_unavailable" && reason != "source_timeout" {
+type AuthSourceReason string
+
+const (
+	AuthSourceUnavailable AuthSourceReason = "source_unavailable"
+	AuthSourceTimeout     AuthSourceReason = "source_timeout"
+)
+
+func RecordAuthSourceError(ctx context.Context, reason AuthSourceReason) {
+	if reason != AuthSourceUnavailable && reason != AuthSourceTimeout {
 		return
 	}
 	counter, err := otel.GetMeterProvider().Meter(bearerScopeName).Int64Counter("auth_source_errors_total")
 	if err != nil {
 		return
 	}
-	counter.Add(ctx, 1, metric.WithAttributes(attribute.String("access.reason", reason)))
+	counter.Add(ctx, 1, metric.WithAttributes(attribute.String("access.reason", string(reason))))
 }
 
 func Bearer(trust *Trust, profile Profile, scope string) (func(http.Handler) http.Handler, error) {
@@ -78,7 +85,7 @@ func Bearer(trust *Trust, profile Profile, scope string) (func(http.Handler) htt
 			case http.StatusUnauthorized:
 				w.Header().Set("WWW-Authenticate", "Bearer")
 			case http.StatusServiceUnavailable:
-				RecordAuthSourceError(ctx, "source_unavailable")
+				RecordAuthSourceError(ctx, AuthSourceUnavailable)
 				web.CloseUnread(w, r)
 				web.DependencyUnavailable(w)
 				return

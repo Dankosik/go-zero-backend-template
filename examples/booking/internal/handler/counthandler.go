@@ -14,7 +14,7 @@ func CountHandler(s *svc.ServiceContext) http.HandlerFunc {
 }
 
 func (s *server) CountReservations(w http.ResponseWriter, r *http.Request) {
-	member, ok := staffFromContext(w, r, s.svc)
+	member, ok := requireStaff(w, r, s.svc)
 	if !ok || !web.NoBody(w, r) {
 		return
 	}

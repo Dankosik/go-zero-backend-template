@@ -39,7 +39,7 @@ func main() {
 }
 
 func run(file string) (err error) {
-	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var c config.Config
@@ -47,21 +47,21 @@ func run(file string) (err error) {
 		return err
 	}
 
-	ctx, err := svc.NewServiceContext(c)
+	svcCtx, err := svc.NewServiceContext(c)
 	if err != nil {
 		return err
 	}
 	mux := http.NewServeMux()
-	handler.Mount(mux, ctx)
-	s, err := web.New(c.Server(), mux, web.WithReady(ctx.Ready))
+	handler.Mount(mux, svcCtx)
+	s, err := web.New(c.Server(), mux, web.WithReady(svcCtx.Ready))
 	if err != nil {
-		return errors.Join(err, ctx.Close())
+		return errors.Join(err, svcCtx.Close())
 	}
 	defer func() {
-		err = errors.Join(err, ctx.Close())
+		err = errors.Join(err, svcCtx.Close())
 		slog.Info("quotes shutdown", slog.String("phase", "logger_closing"))
 	}()
-	if err := s.Serve(runCtx); err != nil {
+	if err := s.Serve(ctx); err != nil {
 		return err
 	}
 	slog.Info("quotes shutdown", slog.String("phase", "users_done"))

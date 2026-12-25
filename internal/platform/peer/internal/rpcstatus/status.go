@@ -1,11 +1,11 @@
-package rpcmeta
+package rpcstatus
 
 import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-func PublicStatus(err error) error {
+func Public(err error) error {
 	if err == nil {
 		return nil
 	}

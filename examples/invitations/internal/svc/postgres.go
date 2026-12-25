@@ -2,7 +2,6 @@ package svc
 
 import (
 	"context"
-	"errors"
 	"time"
 	"uuid"
 
@@ -148,17 +147,8 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 }
 
 func recordInvitationOutcome(ctx context.Context, err error) {
-	switch {
-	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		idempotency.RecordOutcome(ctx, string(CreateInvitation), idempotency.OutcomeUnknown)
-	case errors.Is(err, idempotency.ErrMismatch):
-		idempotency.RecordOutcome(ctx, string(CreateInvitation), idempotency.OutcomeMismatch)
-	case errors.Is(err, ErrInProgress):
-		idempotency.RecordOutcome(ctx, string(CreateInvitation), idempotency.OutcomeInProgress)
-	case errors.Is(err, ErrReplayDenied), errors.Is(err, ErrForbidden):
-		idempotency.RecordOutcome(ctx, string(CreateInvitation), idempotency.OutcomeDenied)
-	case errors.Is(err, postgres.ErrCommitAborted):
-		idempotency.RecordOutcome(ctx, string(CreateInvitation), idempotency.OutcomeAborted)
+	if outcome, ok := idempotencyOutcome(err); ok {
+		idempotency.RecordOutcome(ctx, string(CreateInvitation), outcome)
 	}
 }
 

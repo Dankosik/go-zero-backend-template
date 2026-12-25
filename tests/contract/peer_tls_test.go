@@ -109,7 +109,7 @@ func serveProtectedRates(t *testing.T, c local.Config, dir string) {
 	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	rates := &countedRates{draining: runCtx.Done()}
-	server, err := peer.NewTLSServer("rates", c.Server(), peerFiles(dir, "server"), []string{"quotes.test"}, func(g *grpc.Server) {
+	server, err := peer.NewTLSServer(c.Server(), peerFiles(dir, "server"), []string{"quotes.test"}, func(g *grpc.Server) {
 		ratesv1.RegisterRatesServiceServer(g, rates)
 	})
 	if err != nil {

@@ -19,25 +19,6 @@ import (
 
 const dbScopeName = "example.com/backend/internal/platform/postgres"
 
-type dbMetrics struct {
-	operations    metric.Int64Counter
-	duration      metric.Float64Histogram
-	commitOutcome metric.Int64Counter
-}
-
-func dbInstruments() dbMetrics {
-	meter := otel.GetMeterProvider().Meter(dbScopeName)
-	operations, _ := meter.Int64Counter("db_operations_total")
-	duration, _ := meter.Float64Histogram("db_operation_duration_seconds",
-		metric.WithExplicitBucketBoundaries(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5))
-	commitOutcome, _ := meter.Int64Counter("db_commit_outcomes_total")
-	return dbMetrics{
-		operations:    operations,
-		duration:      duration,
-		commitOutcome: commitOutcome,
-	}
-}
-
 type Kind uint8
 
 const (
@@ -229,16 +210,20 @@ func Observe(ctx context.Context, pool *pgxpool.Pool, obs Observation) {
 		return
 	}
 	stat := pool.Stat()
-	m := dbInstruments()
+	meter := otel.GetMeterProvider().Meter(dbScopeName)
+	operations, _ := meter.Int64Counter("db_operations_total")
+	duration, _ := meter.Float64Histogram("db_operation_duration_seconds",
+		metric.WithExplicitBucketBoundaries(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5))
 	attrs := []attribute.KeyValue{
 		attribute.String("db.phase", obs.Phase),
 		attribute.String("db.outcome", obs.Outcome),
 		attribute.String("db.cause", obs.Cause),
 	}
-	m.operations.Add(ctx, 1, metric.WithAttributes(attrs...))
-	m.duration.Record(ctx, obs.Elapsed.Seconds(), metric.WithAttributes(attrs...))
+	operations.Add(ctx, 1, metric.WithAttributes(attrs...))
+	duration.Record(ctx, obs.Elapsed.Seconds(), metric.WithAttributes(attrs...))
 	if obs.Phase == "commit" {
-		m.commitOutcome.Add(ctx, 1, metric.WithAttributes(attribute.String("db.outcome", obs.Outcome)))
+		commitOutcome, _ := meter.Int64Counter("db_commit_outcomes_total")
+		commitOutcome.Add(ctx, 1, metric.WithAttributes(attribute.String("db.outcome", obs.Outcome)))
 	}
 	slog.InfoContext(ctx, obs.Message,
 		slog.String("phase", obs.Phase),

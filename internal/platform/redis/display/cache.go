@@ -165,7 +165,7 @@ func (c *Cache[T]) Get(
 	if err := checkAccess(ctx, authorize); err != nil {
 		return zero, false, err
 	}
-	if !c.tryBorrow() {
+	if !c.tryAcquireSlot() {
 		c.event(ctx, start, "display_capacity")
 		return zero, false, ErrUnavailable
 	}
@@ -268,7 +268,7 @@ func (c *Cache[T]) Invalidate(ctx context.Context, key string) {
 		return
 	}
 	start := time.Now()
-	if !c.cacheAllowed(ctx, c.updateBudget) || !c.tryBorrow() {
+	if !c.cacheAllowed(ctx, c.updateBudget) || !c.tryAcquireSlot() {
 		c.event(ctx, start, "cache_del_skipped")
 		return
 	}
@@ -399,7 +399,7 @@ func hasBudget(ctx context.Context, cost time.Duration) bool {
 	return remaining >= local.CallerReserve && remaining-local.CallerReserve >= cost
 }
 
-func (c *Cache[T]) tryBorrow() bool {
+func (c *Cache[T]) tryAcquireSlot() bool {
 	select {
 	case c.slots <- struct{}{}:
 		return true

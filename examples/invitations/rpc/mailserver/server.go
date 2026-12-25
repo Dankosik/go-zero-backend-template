@@ -11,7 +11,6 @@ import (
 
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
-	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
@@ -56,7 +55,7 @@ func NewServer(ctx context.Context, cfg ServerConfig, inv svc.Invitations) (*pee
 	if err := inv.CheckStartup(ctx); err != nil {
 		return nil, err
 	}
-	return peer.NewTLSServer("invitations-mail-rpc", cfg.Server, cfg.TLS, cfg.AllowedPeers, func(g *grpc.Server) {
+	return peer.NewTLSServer(cfg.Server, cfg.TLS, cfg.AllowedPeers, func(g *grpc.Server) {
 		invitationsmailv1.RegisterInvitationsMailServiceServer(g, handler)
 	}, peer.WithUnaryInterceptors(serviceOnly), peer.WithReadiness(inv.Ready))
 }
@@ -93,15 +92,11 @@ func mapError(ctx context.Context, err error) error {
 	switch {
 	case errors.Is(err, svc.ErrNotFound):
 		return status.Error(codes.NotFound, "not_found")
-	case errors.Is(err, svc.ErrSourceTimeout), errors.Is(err, svc.ErrDependencyTimeout):
-		if errors.Is(err, svc.ErrSourceTimeout) {
-			identity.RecordAuthSourceError(ctx, "source_timeout")
-		}
+	case errors.Is(err, svc.ErrDependencyTimeout):
+		svc.RecordSourceError(ctx, err)
 		return status.Error(codes.DeadlineExceeded, "timeout")
-	case errors.Is(err, svc.ErrSourceUnavailable), errors.Is(err, svc.ErrDependencyUnavailable):
-		if errors.Is(err, svc.ErrSourceUnavailable) {
-			identity.RecordAuthSourceError(ctx, "source_unavailable")
-		}
+	case errors.Is(err, svc.ErrDependencyUnavailable):
+		svc.RecordSourceError(ctx, err)
 		return status.Error(codes.Unavailable, "dependency_unavailable")
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, "canceled")

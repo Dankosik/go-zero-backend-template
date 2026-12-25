@@ -56,11 +56,10 @@ func runWithConfig(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 
 func main() {
 	jobs.Command[Config]{
-		Owner:        "payments",
-		ConfigFile:   "examples/payments/cmd/worker/worker.yaml",
-		ShutdownWait: payworker.DefaultShutdown,
-		Postgres:     func(c *Config) postgres.Config { return c.Postgres },
-		Telemetry:    func(c *Config) *telemetry.Config { return c.Telemetry },
-		Run:          runWithConfig,
+		Owner:      "payments",
+		ConfigFile: "examples/payments/cmd/worker/worker.yaml",
+		Postgres:   func(c *Config) postgres.Config { return c.Postgres },
+		Telemetry:  func(c *Config) *telemetry.Config { return c.Telemetry },
+		Run:        runWithConfig,
 	}.Main()
 }

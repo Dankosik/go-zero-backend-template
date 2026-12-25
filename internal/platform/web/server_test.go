@@ -1321,8 +1321,8 @@ func TestNewProtectedTrustAndHealthProbeBoundaries(t *testing.T) {
 		{"dir_as_key", web.TLS{CertFile: validFiles.CertFile, KeyFile: dir}},
 	} {
 		t.Run("trust/"+tc.name, func(t *testing.T) {
-			if _, err := web.New(httpsCfg, http.NewServeMux(), web.WithTLS(tc.files), web.WithAuth(t.Context(), authMW, authReady)); !errors.Is(err, web.ErrTrust) {
-				t.Fatalf("New(%s) = %v, want ErrTrust", tc.name, err)
+			if _, err := web.NewWithAuth(t.Context(), httpsCfg, http.NewServeMux(), authMW, authReady, web.WithTLS(tc.files)); !errors.Is(err, web.ErrTrust) {
+				t.Fatalf("NewWithAuth(%s) = %v, want ErrTrust", tc.name, err)
 			}
 		})
 	}
@@ -1332,7 +1332,7 @@ func TestNewProtectedTrustAndHealthProbeBoundaries(t *testing.T) {
 		web.JSON(w, http.StatusOK, map[string]string{"id": r.PathValue("id")}, "")
 	})
 	logs := captureLogs(t)
-	srv, err := web.New(httpsCfg, mux, web.WithTLS(validFiles), web.WithAuth(t.Context(), authMW, authReady))
+	srv, err := web.NewWithAuth(t.Context(), httpsCfg, mux, authMW, authReady, web.WithTLS(validFiles))
 	if err != nil {
 		t.Fatalf("New(valid) = %v", err)
 	}

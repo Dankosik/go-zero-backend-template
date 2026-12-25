@@ -35,12 +35,11 @@ func (l Local) Main(owner, configFile string) {
 		run = l.RunWithConfig
 	}
 	jobs.Command[Config]{
-		Owner:        owner,
-		ConfigFile:   configFile,
-		ShutdownWait: mailworker.DefaultShutdown,
-		Postgres:     func(c *Config) postgres.Config { return c.Postgres },
-		Telemetry:    func(c *Config) *telemetry.Config { return c.Telemetry },
-		Run:          run,
+		Owner:      owner,
+		ConfigFile: configFile,
+		Postgres:   func(c *Config) postgres.Config { return c.Postgres },
+		Telemetry:  func(c *Config) *telemetry.Config { return c.Telemetry },
+		Run:        run,
 	}.Main()
 }
 

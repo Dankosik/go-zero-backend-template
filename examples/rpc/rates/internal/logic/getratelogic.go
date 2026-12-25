@@ -7,16 +7,9 @@ import (
 	"google.golang.org/grpc/status"
 
 	"example.com/backend/examples/rpc/gen/ratesv1"
-	"example.com/backend/examples/rpc/rates/internal/svc"
 )
 
-type GetRateLogic struct{}
-
-func NewGetRateLogic(_ *svc.ServiceContext) *GetRateLogic {
-	return &GetRateLogic{}
-}
-
-func (*GetRateLogic) GetRate(ctx context.Context, in *ratesv1.GetRateRequest) (*ratesv1.GetRateResponse, error) {
+func GetRate(ctx context.Context, in *ratesv1.GetRateRequest) (*ratesv1.GetRateResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}

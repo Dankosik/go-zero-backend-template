@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -44,6 +47,32 @@ func LoadConfig(args []string) (Config, error) {
 		return Config{}, ErrConfig
 	}
 	return c, nil
+}
+
+func Main(buildDelivery func() (*Delivery, error)) {
+	slog.SetDefault(local.NewLogger(os.Stdout))
+	if err := runMain(buildDelivery); err != nil {
+		phase, cause := Failure(err)
+		fmt.Fprintf(os.Stderr, "invitations phase=%s outcome=failed cause=%s\n", phase, cause)
+		os.Exit(1)
+	}
+}
+
+func runMain(buildDelivery func() (*Delivery, error)) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	c, err := LoadConfig(os.Args[1:])
+	if err != nil {
+		return err
+	}
+	var delivery *Delivery
+	if buildDelivery != nil {
+		delivery, err = buildDelivery()
+		if err != nil {
+			return err
+		}
+	}
+	return Run(ctx, c, delivery)
 }
 
 func Failure(err error) (phase, cause string) {
@@ -187,11 +216,13 @@ func Mount(startup context.Context, c Config, trust *identity.Trust, invitations
 	}
 	mux := http.NewServeMux()
 	handler.Mount(mux, service)
-	return web.New(
+	return web.NewWithAuth(
+		startup,
 		c.Server,
 		mux,
+		auth,
+		func(ctx context.Context) bool { return trust.Ready(ctx) == nil },
 		web.WithTLS(c.TLS),
-		web.WithAuth(startup, auth, func(ctx context.Context) bool { return trust.Ready(ctx) == nil }),
 		web.WithReady(invitations.Ready),
 	)
 }

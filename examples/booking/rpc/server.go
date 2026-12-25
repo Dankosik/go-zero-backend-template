@@ -76,7 +76,7 @@ func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, poo
 	if err := svc.CheckReservationAccess(ctx, pool, accessSQL); err != nil {
 		return nil, err
 	}
-	return peer.NewTLSServer("booking-rpc", cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
+	return peer.NewTLSServer(cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
 		bookingv1.RegisterBookingServiceServer(g, handler)
 	}, peer.WithUnaryInterceptors(guard.UnaryServerInterceptor()), peer.WithReadiness(func(ctx context.Context) bool {
 		return (trust == nil || trust.Ready(ctx) == nil) && svc.CheckReservationAccess(ctx, pool, accessSQL) == nil

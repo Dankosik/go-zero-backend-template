@@ -39,7 +39,7 @@ func main() {
 }
 
 func run(file string) error {
-	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var c config.Config
@@ -47,13 +47,13 @@ func run(file string) error {
 		return err
 	}
 
-	ctx := svc.NewServiceContext(c)
+	svcCtx := svc.NewServiceContext(c)
 
 	mux := http.NewServeMux()
-	handler.Mount(mux, ctx)
+	handler.Mount(mux, svcCtx)
 	s, err := web.New(c.Server(), mux)
 	if err != nil {
 		return err
 	}
-	return s.Serve(runCtx)
+	return s.Serve(ctx)
 }

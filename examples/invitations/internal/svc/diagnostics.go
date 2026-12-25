@@ -7,6 +7,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
 )
 
@@ -56,18 +57,37 @@ func mapError(ctx context.Context, err error) postgres.Result {
 	}
 }
 
-func OperationOutcome(err error) string {
+func RecordSourceError(ctx context.Context, err error) {
+	switch {
+	case errors.Is(err, ErrSourceTimeout):
+		identity.RecordAuthSourceError(ctx, identity.AuthSourceTimeout)
+	case errors.Is(err, ErrSourceUnavailable):
+		identity.RecordAuthSourceError(ctx, identity.AuthSourceUnavailable)
+	}
+}
+
+func idempotencyOutcome(err error) (idempotency.Outcome, bool) {
 	switch {
 	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		return string(idempotency.OutcomeUnknown)
+		return idempotency.OutcomeUnknown, true
 	case errors.Is(err, idempotency.ErrMismatch):
-		return string(idempotency.OutcomeMismatch)
+		return idempotency.OutcomeMismatch, true
 	case errors.Is(err, ErrInProgress):
-		return string(idempotency.OutcomeInProgress)
-	case errors.Is(err, ErrReplayDenied), errors.Is(err, ErrForbidden):
-		return string(idempotency.OutcomeDenied)
+		return idempotency.OutcomeInProgress, true
+	case errors.Is(err, ErrForbidden):
+		return idempotency.OutcomeDenied, true
 	case errors.Is(err, postgres.ErrCommitAborted):
-		return string(idempotency.OutcomeAborted)
+		return idempotency.OutcomeAborted, true
+	default:
+		return "", false
+	}
+}
+
+func OperationOutcome(err error) string {
+	if outcome, ok := idempotencyOutcome(err); ok {
+		return string(outcome)
+	}
+	switch {
 	case errors.Is(err, ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
 	case errors.Is(err, ErrDependencyUnavailable):

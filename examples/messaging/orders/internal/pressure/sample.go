@@ -54,9 +54,9 @@ func (g *Gate) watch(ctx context.Context, pool *pgxpool.Pool) {
 			state := g.observe(time.Now(), s, fault)
 			if previous != state.Reason {
 				if state.Limit == 0 && state.Reason != "stopped" {
-					slog.ErrorContext(ctx, "orders_pressure_"+state.Reason)
+					slog.ErrorContext(ctx, "orders_pressure", slog.String("reason", state.Reason))
 				} else {
-					slog.InfoContext(ctx, "orders_pressure_"+state.Reason)
+					slog.InfoContext(ctx, "orders_pressure", slog.String("reason", state.Reason))
 				}
 				previous = state.Reason
 			}

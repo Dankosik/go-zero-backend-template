@@ -54,14 +54,15 @@ func Mount(ctx context.Context, cfg Config, trust *identity.Trust, exchanger *de
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/reservations", createPortalHandler(limit, cfg.TargetName, cfg.Now, exchanger, client))
 	mux.HandleFunc("GET /v1/reservations/{id}", getPortalHandler(cfg.TargetName, cfg.Now, exchanger, client))
-	opts := []web.Option{
+	return web.NewWithAuth(
+		ctx,
+		cfg.Server,
+		mux,
+		auth,
+		func(ctx context.Context) bool { return trust.Ready(ctx) == nil },
 		web.WithTLS(cfg.TLS),
-		web.WithAuth(ctx, auth, func(ctx context.Context) bool { return trust.Ready(ctx) == nil }),
-	}
-	if cfg.Ready != nil {
-		opts = append(opts, web.WithReady(cfg.Ready))
-	}
-	return web.New(cfg.Server, mux, opts...)
+		web.WithReady(cfg.Ready),
+	)
 }
 
 func createPortalHandler(limit int64, target string, now func() time.Time, exchanger *delegation.Exchanger, client bookingv1.BookingServiceClient) http.HandlerFunc {

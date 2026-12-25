@@ -46,7 +46,7 @@ func run(file string) error {
 	if err := local.Load(file, &c); err != nil {
 		return err
 	}
-	server, err := peer.NewServer("catalog", c, func(g *grpc.Server) {
+	server, err := peer.NewServer(c, func(g *grpc.Server) {
 		catalogv1.RegisterCatalogServiceServer(g, catalog.Service{AmountMinor: 12345})
 	})
 	if err != nil {

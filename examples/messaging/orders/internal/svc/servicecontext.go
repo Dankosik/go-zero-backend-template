@@ -56,7 +56,7 @@ func New(parent context.Context, config local.Config, remote local.Peer, db post
 	}()
 	conn, err := rpcclient.ConnectLocal("catalog",
 		rpcclient.Caller{ListenOn: config.ListenOn, TimeoutMillis: config.TimeoutMillis, MaxBytes: config.MaxBytes},
-		rpcclient.Target{Target: remote.Target, TimeoutMillis: remote.TimeoutMillis},
+		remote,
 	)
 	if err != nil {
 		return nil, err

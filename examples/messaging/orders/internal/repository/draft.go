@@ -108,7 +108,15 @@ func (s Store) Lookup(ctx context.Context, req Request) (Response, error) {
 		return Response{}, err
 	}
 	defer conn.Release()
-	return lookup(readCtx, conn, req)
+	resp, err := lookup(readCtx, conn, req)
+	if err == nil {
+		idempotency.RecordOutcome(ctx, CreateOperation, idempotency.OutcomeReplayed)
+		return resp, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		recordCreateDraftOutcome(ctx, err)
+	}
+	return Response{}, err
 }
 
 func lookup(ctx context.Context, db idempotency.RowQuerier, req Request) (Response, error) {

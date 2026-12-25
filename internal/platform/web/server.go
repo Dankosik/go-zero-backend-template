@@ -34,7 +34,6 @@ type Server struct {
 	ready    []func(context.Context) bool
 	noStore  bool
 	wrapUp   time.Duration
-	draining atomic.Bool
 	serveCtx atomic.Pointer[context.Context]
 }
 
@@ -46,13 +45,7 @@ type TLS struct {
 var ErrTrust = errors.New("trust_unavailable")
 
 type options struct {
-	tls            TLS
-	hasTLS         bool
-	authMiddleware func(http.Handler) http.Handler
-	authReady      func(context.Context) bool
-	authCheck      func() error
-	authErr        func() error
-	hasAuth        bool
+	tls            *TLS
 	ready          []func(context.Context) bool
 	noStore        bool
 	meterProvider  metric.MeterProvider
@@ -63,40 +56,8 @@ type Option func(*options)
 
 func WithTLS(files TLS) Option {
 	return func(o *options) {
-		o.tls = files
-		o.hasTLS = true
+		o.tls = &files
 		o.noStore = true
-	}
-}
-
-func WithAuth(ctx context.Context, middleware func(http.Handler) http.Handler, ready func(context.Context) bool) Option {
-	return func(o *options) {
-		o.hasAuth = true
-		o.noStore = true
-		o.authMiddleware = middleware
-		o.authReady = ready
-		o.authCheck = func() error {
-			if ctx == nil || middleware == nil || ready == nil {
-				return ErrTrust
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			usable := ready(ctx)
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if !usable {
-				return ErrTrust
-			}
-			return nil
-		}
-		o.authErr = func() error {
-			if ctx == nil {
-				return nil
-			}
-			return ctx.Err()
-		}
 	}
 }
 
@@ -128,50 +89,112 @@ func WithTracerProvider(tp trace.TracerProvider) Option {
 	}
 }
 
-func New(cfg local.Server, handler http.Handler, opts ...Option) (*Server, error) {
+func parseOptions(opts []Option, noStore bool) options {
 	var o options
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&o)
 		}
 	}
-	if o.hasTLS {
+	if noStore {
+		o.noStore = true
+	}
+	return o
+}
+
+func validateBase(cfg local.Server, handler http.Handler, hasTLS bool) error {
+	if hasTLS {
 		if err := ValidateHTTPS(cfg); err != nil {
-			return nil, err
+			return err
 		}
 	} else if err := cfg.Validate(); err != nil {
-		return nil, err
+		return err
 	}
 	if handler == nil {
-		return nil, errors.New("HTTP server requires a handler")
+		return errors.New("HTTP server requires a handler")
 	}
-	if o.hasAuth {
-		if err := o.authCheck(); err != nil {
-			return nil, err
-		}
+	return nil
+}
+
+func checkAuthStartup(ctx context.Context, middleware func(http.Handler) http.Handler, ready func(context.Context) bool) error {
+	if ctx == nil || middleware == nil || ready == nil {
+		return ErrTrust
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	usable := ready(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !usable {
+		return ErrTrust
+	}
+	return nil
+}
+
+func New(cfg local.Server, handler http.Handler, opts ...Option) (*Server, error) {
+	o := parseOptions(opts, false)
+	if err := validateBase(cfg, handler, o.tls != nil); err != nil {
+		return nil, err
 	}
 	var identity *tls.Certificate
-	if o.hasTLS {
-		cert, err := loadServerCert(o.tls)
+	if o.tls != nil {
+		cert, err := loadServerCert(*o.tls)
 		if err != nil {
 			return nil, err
 		}
 		identity = cert
 	}
-	if o.hasAuth {
-		if err := o.authErr(); err != nil {
+	return finishServer(cfg, handler, identity, nil, nil, o), nil
+}
+
+func NewWithAuth(
+	ctx context.Context,
+	cfg local.Server,
+	handler http.Handler,
+	middleware func(http.Handler) http.Handler,
+	ready func(context.Context) bool,
+	opts ...Option,
+) (*Server, error) {
+	o := parseOptions(opts, true)
+	if err := validateBase(cfg, handler, o.tls != nil); err != nil {
+		return nil, err
+	}
+	if err := checkAuthStartup(ctx, middleware, ready); err != nil {
+		return nil, err
+	}
+	var identity *tls.Certificate
+	if o.tls != nil {
+		cert, err := loadServerCert(*o.tls)
+		if err != nil {
 			return nil, err
 		}
+		identity = cert
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return finishServer(cfg, handler, identity, middleware, ready, o), nil
+}
+
+func finishServer(
+	cfg local.Server,
+	handler http.Handler,
+	identity *tls.Certificate,
+	authMiddleware func(http.Handler) http.Handler,
+	authReady func(context.Context) bool,
+	o options,
+) *Server {
 	ready := make([]func(context.Context) bool, 0, len(o.ready)+1)
-	if o.authReady != nil {
-		ready = append(ready, o.authReady)
+	if authReady != nil {
+		ready = append(ready, authReady)
 	}
 	ready = append(ready, o.ready...)
 
 	appHandler := handler
-	if o.authMiddleware != nil {
-		appHandler = o.authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	if authMiddleware != nil {
+		appHandler = authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if captured, ok := r.Context().Value(routeCaptureKey{}).(*string); ok {
 				defer func() {
 					if r.Pattern != "" {
@@ -204,7 +227,7 @@ func New(cfg local.Server, handler http.Handler, opts ...Option) (*Server, error
 		otelOpts = append(otelOpts, otelhttp.WithTracerProvider(o.tracerProvider))
 	}
 	s.otel = otelhttp.NewHandler(otelhttp.RouteMiddleware(http.HandlerFunc(s.handle)), "", otelOpts...)
-	return s, nil
+	return s
 }
 
 func loadServerCert(files TLS) (*tls.Certificate, error) {
@@ -275,15 +298,7 @@ func (s *Server) handle(w http.ResponseWriter, obsReq *http.Request) {
 	defer func() {
 		panicked := recover() != nil
 		route := resolveRoute(probeRoute, capturedPattern, r.Pattern)
-		if route != "unmatched" {
-			obsReq.Pattern = route
-		} else {
-			labeler.Add(semconv.HTTPRoute(route))
-			span := trace.SpanFromContext(ctx)
-			span.SetAttributes(semconv.HTTPRoute(route))
-			span.SetName(spanMethodName(obsReq.Method) + " " + route)
-		}
-		if finishObservation(ctx, w, rw, logMethod(obsReq.Method), route, start, interrupted, panicked) {
+		if finishObservation(obsReq, rw, route, start, interrupted, panicked) {
 			panic(http.ErrAbortHandler)
 		}
 	}()
@@ -344,21 +359,20 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, interrupted *e
 		return
 	}
 	defer release()
+	req := r
 	timeout := time.Duration(s.config.TimeoutMillis) * time.Millisecond
 	if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) > timeout {
 		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
-		r = r.WithContext(ctx)
+		req = r.WithContext(ctx)
 	}
 	defer func() {
-		if r.Pattern != "" {
-			if captured, ok := r.Context().Value(routeCaptureKey{}).(*string); ok && *captured == "" {
-				*captured = r.Pattern
-			}
+		if r.Pattern == "" && req.Pattern != "" {
+			r.Pattern = req.Pattern
 		}
-		*interrupted = r.Context().Err()
+		*interrupted = req.Context().Err()
 	}()
-	s.handler.ServeHTTP(w, r)
+	s.handler.ServeHTTP(w, req)
 }
 
 func isExactProbe(r *http.Request, target string) bool {
@@ -375,13 +389,8 @@ func (s *Server) isDraining() bool {
 	if s == nil {
 		return false
 	}
-	if s.draining.Load() {
-		return true
-	}
-	if ctxPtr := s.serveCtx.Load(); ctxPtr != nil && (*ctxPtr).Err() != nil {
-		return true
-	}
-	return false
+	ctxPtr := s.serveCtx.Load()
+	return ctxPtr != nil && (*ctxPtr).Err() != nil
 }
 
 func standardHTTPMethod(method string) string {
@@ -549,11 +558,22 @@ func supportsFlush(w http.ResponseWriter) bool {
 	}
 }
 
-func finishObservation(ctx context.Context, w http.ResponseWriter, rw *response, method, route string, start time.Time, interrupted error, panicked bool) bool {
+func finishObservation(obsReq *http.Request, rw *response, route string, start time.Time, interrupted error, panicked bool) bool {
+	ctx := obsReq.Context()
+	span := trace.SpanFromContext(ctx)
+	if route != "unmatched" {
+		obsReq.Pattern = route
+	} else {
+		if rw.labeler != nil {
+			rw.labeler.Add(semconv.HTTPRoute(route))
+		}
+		span.SetAttributes(semconv.HTTPRoute(route))
+		span.SetName(spanMethodName(obsReq.Method) + " " + route)
+	}
 	abort := panicked && rw.status != 0
 	if rw.status == 0 {
 		if panicked || interrupted != nil {
-			clear(w.Header())
+			clear(rw.Header())
 			Problem(rw, http.StatusInternalServerError)
 		} else {
 			rw.WriteHeader(http.StatusOK)
@@ -562,7 +582,7 @@ func finishObservation(ctx context.Context, w http.ResponseWriter, rw *response,
 	elapsed := time.Since(start)
 	attrs := make([]slog.Attr, 0, 8)
 	attrs = append(attrs,
-		slog.String("method", method),
+		slog.String("method", logMethod(obsReq.Method)),
 		slog.String("route", route),
 		slog.Int("status", rw.status),
 		slog.Duration("duration", elapsed),
@@ -572,7 +592,6 @@ func finishObservation(ctx context.Context, w http.ResponseWriter, rw *response,
 	if interrupted != nil && rw.status != http.StatusRequestTimeout {
 		attrs = append(attrs, slog.String("context", interrupted.Error()))
 	}
-	span := trace.SpanFromContext(ctx)
 	if rw.code != "" {
 		attrs = append(attrs, slog.String("code", rw.code))
 		span.SetAttributes(semconv.ErrorTypeKey.String(rw.code))

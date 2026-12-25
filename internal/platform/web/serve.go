@@ -75,10 +75,7 @@ func configureServer(server *http.Server, c local.Server) {
 	})
 }
 
-func (s *Server) httpServer() (*http.Server, error) {
-	if s == nil || s.otel == nil {
-		return nil, errors.New("HTTP server is not initialized")
-	}
+func (s *Server) httpServer() *http.Server {
 	server := &http.Server{
 		Handler:           s,
 		ReadHeaderTimeout: min(time.Duration(s.config.TimeoutMillis)*time.Millisecond, headerLimit),
@@ -92,7 +89,7 @@ func (s *Server) httpServer() (*http.Server, error) {
 			Certificates: []tls.Certificate{*s.identity},
 		}
 	}
-	return server, nil
+	return server
 }
 
 func (s *Server) Serve(ctx context.Context) error {
@@ -102,10 +99,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("HTTP server requires a context")
 	}
-	server, err := s.httpServer()
-	if err != nil {
-		return err
-	}
+	server := s.httpServer()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -143,7 +137,6 @@ func (s *Server) serveBound(ctx context.Context, server *http.Server, listener n
 	if err := ctx.Err(); err != nil {
 		return errors.Join(err, listener.Close())
 	}
-	s.draining.Store(false)
 	serveCtx := ctx
 	s.serveCtx.Store(&serveCtx)
 
@@ -153,7 +146,6 @@ func (s *Server) serveBound(ctx context.Context, server *http.Server, listener n
 	watcher.Go(func() {
 		select {
 		case <-ctx.Done():
-			s.draining.Store(true)
 			if s.wrapUp > 0 {
 				timer := time.NewTimer(s.wrapUp)
 				select {

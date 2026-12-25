@@ -28,8 +28,7 @@ func (s *server) Double(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	l := logic.NewDoubleLogic(r.Context(), s.svcCtx)
-	resp, err := l.Double(&req)
+	resp, err := logic.Double(req)
 	if err != nil {
 		web.Error(w, err)
 		return

@@ -23,7 +23,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"example.com/backend/internal/platform/endpoint"
-	"example.com/backend/internal/platform/peer/internal/rpcmeta"
+	"example.com/backend/internal/platform/peer/internal/rpcstatus"
 	"example.com/backend/internal/platform/peer/rpctls"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
@@ -49,19 +49,17 @@ type clientOptions struct {
 	tracerProvider trace.TracerProvider
 }
 
-type Option func(*clientOptions) error
+type Option func(*clientOptions)
 
 func WithMeterProvider(mp metric.MeterProvider) Option {
-	return func(o *clientOptions) error {
+	return func(o *clientOptions) {
 		o.meterProvider = mp
-		return nil
 	}
 }
 
 func WithTracerProvider(tp trace.TracerProvider) Option {
-	return func(o *clientOptions) error {
+	return func(o *clientOptions) {
 		o.tracerProvider = tp
-		return nil
 	}
 }
 
@@ -71,17 +69,12 @@ func parseOptions(opts []Option) (clientOptions, error) {
 		if opt == nil {
 			return clientOptions{}, errors.New("RPC client option must not be nil")
 		}
-		if err := opt(&parsed); err != nil {
-			return clientOptions{}, err
-		}
+		opt(&parsed)
 	}
 	return parsed, nil
 }
 
-type Target struct {
-	Target        string
-	TimeoutMillis int64
-}
+type Target = local.Peer
 
 type Caller struct {
 	ListenOn      string
@@ -93,7 +86,7 @@ func ConnectLocal(peerName string, caller Caller, target Target, opts ...Option)
 	if err := validatePeerName(peerName); err != nil {
 		return nil, err
 	}
-	if err := (local.Peer{Target: target.Target, TimeoutMillis: target.TimeoutMillis}).Validate(local.Config{
+	if err := target.Validate(local.Config{
 		Profile:       "local",
 		ListenOn:      caller.ListenOn,
 		TimeoutMillis: caller.TimeoutMillis,
@@ -113,7 +106,7 @@ func ConnectTLS(peerName string, caller Caller, target Target, files rpctls.TLS,
 	if err := validatePeerName(peerName); err != nil {
 		return nil, err
 	}
-	if err := (local.Peer{Target: target.Target, TimeoutMillis: target.TimeoutMillis}).ValidateServer(local.Server{
+	if err := target.ValidateServer(local.Server{
 		ListenOn:           caller.ListenOn,
 		TimeoutMillis:      caller.TimeoutMillis,
 		MaxBytes:           caller.MaxBytes,
@@ -247,7 +240,7 @@ func (h clientStatsHandler) HandleRPC(ctx context.Context, st stats.RPCStats) {
 	case *stats.End:
 		if s.Error != nil {
 			sanitized := *s
-			sanitized.Error = rpcmeta.PublicStatus(s.Error)
+			sanitized.Error = rpcstatus.Public(s.Error)
 			h.inner.HandleRPC(ctx, &sanitized)
 			return
 		}
@@ -295,17 +288,17 @@ func callBudget(peerName string, timeout time.Duration, reserveCaller bool) grpc
 				budgetExhausted = caller.Err() == nil
 			}
 			code := status.Code(err)
-			logClientCall(parent, peerName, fullMethod, code, rpcOutcome(code, budgetExhausted), budgetExhausted, time.Since(start))
+			logClientCall(parent, peerName, fullMethod, code, budgetExhausted, time.Since(start))
 			return err
 		}
 		err := invoke(ctx, fullMethod, req, reply, conn, opts...)
 		if ctx.Err() != nil {
 			err = status.FromContextError(ctx.Err()).Err()
 		} else {
-			err = rpcmeta.PublicStatus(err)
+			err = rpcstatus.Public(err)
 		}
 		code := status.Code(err)
-		logClientCall(ctx, peerName, fullMethod, code, rpcOutcome(code, false), false, time.Since(start))
+		logClientCall(ctx, peerName, fullMethod, code, false, time.Since(start))
 		return err
 	}
 }
@@ -333,19 +326,19 @@ func rpcOutcome(code codes.Code, budgetExhausted bool) string {
 	}
 }
 
-func logClientCall(ctx context.Context, peerName, fullMethod string, code codes.Code, outcome string, warn bool, elapsed time.Duration) {
+func logClientCall(ctx context.Context, peerName, fullMethod string, code codes.Code, budgetExhausted bool, elapsed time.Duration) {
 	if code == codes.OK && fullMethod == health.Health_Check_FullMethodName {
 		return
 	}
 	level := slog.LevelInfo
-	if warn {
+	if budgetExhausted {
 		level = slog.LevelWarn
 	}
 	slog.LogAttrs(ctx, level, "rpc client",
 		slog.String("peer", peerName),
 		slog.String("rpc_method", fullMethod),
 		slog.String("grpc_code", code.String()),
-		slog.String("outcome", outcome),
+		slog.String("outcome", rpcOutcome(code, budgetExhausted)),
 		slog.Duration("duration", elapsed),
 	)
 }

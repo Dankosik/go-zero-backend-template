@@ -731,22 +731,20 @@ func TestMainSubprocessGuards(t *testing.T) {
 		case "main_with_unknown_flag":
 			os.Args = []string{"worker", "--" + os.Getenv("JOBS_CMD_TEST_MARKER") + "=leak"}
 			Command[Config]{
-				Owner:        "orders",
-				ConfigFile:   cfgPath,
-				ShutdownWait: time.Second,
-				Postgres:     func(c *Config) postgres.Config { return c.Postgres },
-				Telemetry:    func(c *Config) *telemetry.Config { return c.Telemetry },
-				Run:          func(context.Context, *pgxpool.Pool, Config) error { return nil },
+				Owner:      "orders",
+				ConfigFile: cfgPath,
+				Postgres:   func(c *Config) postgres.Config { return c.Postgres },
+				Telemetry:  func(c *Config) *telemetry.Config { return c.Telemetry },
+				Run:        func(context.Context, *pgxpool.Pool, Config) error { return nil },
 			}.Main()
 		case "main_with_drain_timeout":
 			os.Args = []string{"worker", "-f", cfgPath}
 			Command[Config]{
-				Owner:        "orders",
-				ConfigFile:   cfgPath,
-				ShutdownWait: time.Second,
-				Postgres:     func(c *Config) postgres.Config { return c.Postgres },
-				Telemetry:    func(c *Config) *telemetry.Config { return c.Telemetry },
-				Run:          func(context.Context, *pgxpool.Pool, Config) error { return ErrDrainTimeout },
+				Owner:      "orders",
+				ConfigFile: cfgPath,
+				Postgres:   func(c *Config) postgres.Config { return c.Postgres },
+				Telemetry:  func(c *Config) *telemetry.Config { return c.Telemetry },
+				Run:        func(context.Context, *pgxpool.Pool, Config) error { return ErrDrainTimeout },
 			}.Main()
 		}
 		return

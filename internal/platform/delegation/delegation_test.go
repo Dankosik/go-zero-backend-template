@@ -257,7 +257,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	addr := l.Addr().String()
 	_ = l.Close()
 
-	srv, err := peer.NewTLSServer("target", local.Server{
+	srv, err := peer.NewTLSServer(local.Server{
 		ListenOn: addr, TimeoutMillis: 250, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4000,
 	}, peertest.TLSFiles(dir, "server"), guard.AllowedPeers(), func(*grpc.Server) {}, peer.WithUnaryInterceptors(
 		guard.UnaryServerInterceptor(),

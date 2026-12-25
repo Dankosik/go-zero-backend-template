@@ -157,13 +157,13 @@ func (s *Server) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 			case ctx.Err() != nil && errors.Is(err, context.Canceled):
 				return nil, status.Error(codes.Canceled, "canceled")
 			case errors.Is(err, context.DeadlineExceeded):
-				identity.RecordAuthSourceError(ctx, "source_timeout")
-				slog.WarnContext(ctx, "delegated authentication", slog.String("outcome", "source_timeout"))
+				identity.RecordAuthSourceError(ctx, identity.AuthSourceTimeout)
+				slog.WarnContext(ctx, "delegated authentication", slog.String("outcome", string(identity.AuthSourceTimeout)))
 				peer.MarkUncommitted(ctx)
 				return nil, status.Error(codes.DeadlineExceeded, "deadline exceeded")
 			case errors.Is(err, identity.ErrUnavailable):
-				identity.RecordAuthSourceError(ctx, "source_unavailable")
-				slog.WarnContext(ctx, "delegated authentication", slog.String("outcome", "source_unavailable"))
+				identity.RecordAuthSourceError(ctx, identity.AuthSourceUnavailable)
+				slog.WarnContext(ctx, "delegated authentication", slog.String("outcome", string(identity.AuthSourceUnavailable)))
 				peer.MarkUncommitted(ctx)
 				return nil, status.Error(codes.Unavailable, "unavailable")
 			default:

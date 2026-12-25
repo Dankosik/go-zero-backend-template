@@ -102,7 +102,7 @@ func TestRPCErrorSourceAccessObservation(t *testing.T) {
 	}
 
 	stub := &errorInjectServer{}
-	srv, err := peer.NewServer("invitations-rpc-test", local.Config{
+	srv, err := peer.NewServer(local.Config{
 		Profile: "local", ListenOn: addr, TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 4,
 	}, func(g *grpc.Server) {
 		invitationsv1.RegisterInvitationsServiceServer(g, stub)

@@ -48,34 +48,26 @@ func AccountID(ctx context.Context) (uuid.UUID, bool) {
 }
 
 func (s *Server) Handler(protected http.Handler) http.Handler {
-	configured := s != nil && s.pool != nil
-	unavailable := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		reject(w, r, "server", http.StatusServiceUnavailable)
-	})
-	if !configured {
-		return unavailable
+	if s == nil || s.pool == nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			reject(w, r, "server", http.StatusServiceUnavailable)
+		})
 	}
 	if protected == nil {
 		protected = http.NotFoundHandler()
 	}
-	authMux := http.NewServeMux()
-	for _, spec := range authRoutes {
-		fn := spec.handle
-		authMux.HandleFunc(spec.method+" "+spec.path, func(w http.ResponseWriter, r *http.Request) {
-			fn(s, w, r)
-		})
-	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		if matched, valid := matchAuthRoute(r, authRoutes, s.cfg.Origin); matched {
+		if spec, matched, valid := matchAuthRoute(r, authRoutes, s.cfg.Origin); matched {
 			if !valid {
 				reject(w, r, "route", http.StatusBadRequest)
 				return
 			}
-			authMux.ServeHTTP(w, r)
+			r.Pattern = spec.method + " " + spec.path
+			spec.handle(s, w, r)
 			return
 		}
 		account, _, ok := s.authorize(w, r, true)
@@ -91,17 +83,17 @@ func (s *Server) Handler(protected http.Handler) http.Handler {
 	})
 }
 
-func matchAuthRoute(r *http.Request, specs []authRoute, origin string) (matched, valid bool) {
+func matchAuthRoute(r *http.Request, specs []authRoute, origin string) (spec authRoute, matched, valid bool) {
 	clean := path.Clean(r.URL.Path)
 	escaped := r.URL.EscapedPath()
 	for _, spec := range specs {
 		if r.Method == spec.method && clean == spec.path {
 			ok := escaped == spec.path &&
 				(!spec.returning || ("https://"+r.Host == origin && (r.URL.Scheme == "" || r.URL.Scheme == "https")))
-			return true, ok
+			return spec, true, ok
 		}
 	}
-	return false, false
+	return authRoute{}, false, false
 }
 
 func (s *Server) sessionView(w http.ResponseWriter, r *http.Request) {

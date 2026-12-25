@@ -97,7 +97,7 @@ func run(file string) error {
 		defer func() { _ = f.Close() }()
 		server.calls = f
 	}
-	s, err := peer.NewServer("catalog", c, func(g *grpc.Server) {
+	s, err := peer.NewServer(c, func(g *grpc.Server) {
 		catalogv1.RegisterCatalogServiceServer(g, &server)
 	})
 	if err != nil {

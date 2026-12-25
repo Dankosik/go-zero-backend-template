@@ -60,7 +60,7 @@ func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, inv
 	if err := inv.CheckStartup(ctx); err != nil {
 		return nil, err
 	}
-	return peer.NewTLSServer("invitations-rpc", cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
+	return peer.NewTLSServer(cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
 		invitationsv1.RegisterInvitationsServiceServer(g, handler)
 	}, peer.WithUnaryInterceptors(guard.UnaryServerInterceptor()), peer.WithReadiness(func(ctx context.Context) bool {
 		return (trust == nil || trust.Ready(ctx) == nil) && inv.Ready(ctx)
@@ -146,22 +146,18 @@ func rpcError(ctx context.Context, err error) error {
 		return status.Error(codes.Internal, "outcome_unknown")
 	case errors.Is(err, idempotency.ErrMismatch):
 		return status.Error(codes.FailedPrecondition, "idempotency_payload_mismatch")
-	case errors.Is(err, svc.ErrReplayDenied), errors.Is(err, svc.ErrForbidden):
+	case errors.Is(err, svc.ErrForbidden):
 		return status.Error(codes.PermissionDenied, "forbidden")
 	case errors.Is(err, svc.ErrNotFound):
 		return status.Error(codes.NotFound, "not_found")
 	case errors.Is(err, context.Canceled) && (ctx.Err() != nil || !aborted):
 		return status.Error(codes.Canceled, "canceled")
 	case errors.Is(err, svc.ErrDependencyTimeout), aborted && errors.Is(err, context.DeadlineExceeded):
-		if errors.Is(err, svc.ErrSourceTimeout) {
-			identity.RecordAuthSourceError(ctx, "source_timeout")
-		}
+		svc.RecordSourceError(ctx, err)
 		peer.MarkUncommitted(ctx)
 		return status.Error(codes.DeadlineExceeded, "timeout")
 	case errors.Is(err, svc.ErrDependencyUnavailable), aborted:
-		if errors.Is(err, svc.ErrSourceUnavailable) {
-			identity.RecordAuthSourceError(ctx, "source_unavailable")
-		}
+		svc.RecordSourceError(ctx, err)
 		peer.MarkUncommitted(ctx)
 		return status.Error(codes.Unavailable, "dependency_unavailable")
 	default:

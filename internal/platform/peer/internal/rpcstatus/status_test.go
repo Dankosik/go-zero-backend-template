@@ -1,4 +1,4 @@
-package rpcmeta_test
+package rpcstatus_test
 
 import (
 	"context"
@@ -9,12 +9,12 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"example.com/backend/internal/platform/peer/internal/rpcmeta"
+	"example.com/backend/internal/platform/peer/internal/rpcstatus"
 )
 
-func TestPublicStatus(t *testing.T) {
-	if got := rpcmeta.PublicStatus(nil); got != nil {
-		t.Fatalf("PublicStatus(nil) = %v, want nil", got)
+func TestPublic(t *testing.T) {
+	if got := rpcstatus.Public(nil); got != nil {
+		t.Fatalf("Public(nil) = %v, want nil", got)
 	}
 	for _, tc := range []struct {
 		name string
@@ -58,10 +58,10 @@ func TestPublicStatus(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := rpcmeta.PublicStatus(tc.err)
+			got := rpcstatus.Public(tc.err)
 			st, ok := status.FromError(got)
 			if !ok {
-				t.Fatalf("PublicStatus(%v) did not return a gRPC status: %v", tc.err, got)
+				t.Fatalf("Public(%v) did not return a gRPC status: %v", tc.err, got)
 			}
 			if st.Code() != tc.want {
 				t.Fatalf("code = %v, want %v", st.Code(), tc.want)
