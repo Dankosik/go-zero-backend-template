@@ -18,11 +18,11 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/tests/fixtures/oidc"
 )
 
 func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t *testing.T) {
-	f := setup(t)
 	spans := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
 	defer func() {
@@ -35,7 +35,7 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 	otel.SetTracerProvider(provider)
 
 	metricReader := sdkmetric.NewManualReader()
-	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
+	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader), sdkmetric.WithView(local.MetricViews()...))
 	defer func() {
 		if err := meterProvider.Shutdown(t.Context()); err != nil {
 			t.Error(err)
@@ -45,6 +45,7 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 	defer otel.SetMeterProvider(prevMP)
 	otel.SetMeterProvider(meterProvider)
 
+	f := setup(t)
 	logs := captureLogs(t)
 
 	var observed strings.Builder
@@ -106,17 +107,17 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 	if err := metricReader.Collect(t.Context(), &rm); err != nil {
 		t.Fatal(err)
 	}
-	httpMetrics := map[string]int64{}
+	httpMetrics := map[string]uint64{}
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {
-			if m.Name != "http_server_requests_total" {
+			if m.Name != "http.server.request.duration" {
 				continue
 			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
+			hist, ok := m.Data.(metricdata.Histogram[float64])
 			if !ok {
 				continue
 			}
-			for _, dp := range sum.DataPoints {
+			for _, dp := range hist.DataPoints {
 				var route, status, errType string
 				for _, attr := range dp.Attributes.ToSlice() {
 					fmt.Fprintf(&observed, "%s=%s ", attr.Key, attr.Value.String())
@@ -129,13 +130,13 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 						errType = attr.Value.AsString()
 					}
 				}
-				httpMetrics[route+"|"+status+"|"+errType] += dp.Value
+				httpMetrics[route+"|"+status+"|"+errType] += dp.Count
 			}
 		}
 	}
 	for _, wantMetric := range []string{
 		session + "|401|unauthorized",
-		confirm + "|403|forbidden",
+		"unmatched|403|forbidden",
 		"/auth/backchannel-logout|400|invalid_request",
 		session + "|503|dependency_unavailable",
 		session + "|200|",

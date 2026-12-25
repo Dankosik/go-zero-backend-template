@@ -9,8 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/zeromicro/go-zero/rest/httpx"
-
 	"example.com/backend/internal/platform/web"
 )
 
@@ -100,17 +98,7 @@ func (q *quantity) Validate() error {
 	return nil
 }
 
-type globalValidator int
-
-func (g *globalValidator) Validate(*http.Request, any) error {
-	*g++
-	return nil
-}
-
 func TestDecodeValidatesBeforePublishing(t *testing.T) {
-	var calls globalValidator
-	httpx.SetValidator(&calls)
-	defer httpx.SetValidator(nil)
 	for _, tc := range []struct {
 		body         string
 		ok           bool
@@ -124,8 +112,8 @@ func TestDecodeValidatesBeforePublishing(t *testing.T) {
 		validations = 0
 		dst := quantity{Value: 42}
 		w := httptest.NewRecorder()
-		if ok := web.Decode(w, request(tc.body), 256, &dst); ok != tc.ok || dst.Value != tc.value || validations != tc.count || calls != 0 {
-			t.Errorf("%s: ok=%v value=%d local=%d global=%d", tc.body, ok, dst.Value, validations, calls)
+		if ok := web.Decode(w, request(tc.body), 256, &dst); ok != tc.ok || dst.Value != tc.value || validations != tc.count {
+			t.Errorf("%s: ok=%v value=%d local=%d", tc.body, ok, dst.Value, validations)
 		}
 		if !tc.ok {
 			checkProblem(t, w, 400, "invalid_request")
@@ -137,6 +125,17 @@ func TestDecodeRequiresOneStrictObject(t *testing.T) {
 	w := httptest.NewRecorder()
 	if web.Decode(w, request("{}"), 0, &input{}) {
 		t.Fatal("accepted missing body limit")
+	}
+	checkProblem(t, w, 500, "internal")
+	w = httptest.NewRecorder()
+	if web.Decode[input](w, request("{}"), 256, nil) {
+		t.Fatal("accepted nil destination")
+	}
+	checkProblem(t, w, 500, "internal")
+	w = httptest.NewRecorder()
+	var n int
+	if web.Decode(w, request("{}"), 256, &n) {
+		t.Fatal("accepted non-struct destination")
 	}
 	checkProblem(t, w, 500, "internal")
 	for _, invalid := range []string{

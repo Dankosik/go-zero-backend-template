@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/browser-confirm"
 	"example.com/backend/internal/platform/identity/bearer"
@@ -144,11 +143,7 @@ func (f *fixture) replica(t *testing.T) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
-	router, err := rest.NewServerless(server.Routes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return http.HandlerFunc(router.Serve)
+	return server
 }
 
 func get(path string, cookies ...*http.Cookie) *http.Request {

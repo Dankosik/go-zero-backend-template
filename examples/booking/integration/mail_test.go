@@ -18,7 +18,6 @@ import (
 
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
-	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	health "google.golang.org/grpc/health/grpc_health_v1"
@@ -113,8 +112,6 @@ func TestBookingMailDelivery(t *testing.T) {
 		Delivery: &booking.Delivery{AccessSQL: producer.AccessSQL, Enqueue: enqueue},
 	})
 	check(t, err)
-	server, err := rest.NewServerless(api.Routes)
-	check(t, err)
 
 	postRoom := func(room, key string, wantStatus int) string {
 		t.Helper()
@@ -124,7 +121,7 @@ func TestBookingMailDelivery(t *testing.T) {
 		r.Header.Set("Authorization", "Bearer "+p.SignAccess(t, map[string]any{
 			"sub": "employee", "scope": "booking.read booking.write",
 		}))
-		w := expect(t, server.Serve, r, wantStatus)
+		w := expect(t, api.ServeHTTP, r, wantStatus)
 		if wantStatus != http.StatusCreated {
 			return ""
 		}
@@ -439,8 +436,6 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 		Delivery: delivery,
 	})
 	check(t, err)
-	httpServer, err := rest.NewServerless(api.Routes)
-	check(t, err)
 
 	dir := t.TempDir()
 	check(t, mtls.Write(dir, "portal.test"))
@@ -524,7 +519,7 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 		r.Header.Set("Authorization", "Bearer "+p.SignAccess(t, map[string]any{
 			"sub": "employee", "scope": "booking.read booking.write",
 		}))
-		w := expect(t, httpServer.Serve, r, wantStatus)
+		w := expect(t, api.ServeHTTP, r, wantStatus)
 		if wantStatus != http.StatusCreated {
 			return ""
 		}

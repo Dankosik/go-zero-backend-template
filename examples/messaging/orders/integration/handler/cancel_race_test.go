@@ -21,7 +21,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
-	"github.com/zeromicro/go-zero/rest"
 	"go.opentelemetry.io/otel"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -70,12 +69,11 @@ func mountWithConfig(t *testing.T, cfg postgres.Config, target string, authorize
 	service, err := svc.New(t.Context(), config, local.Peer{Target: target, TimeoutMillis: 400}, cfg)
 	check(t, err)
 	t.Cleanup(func() { check(t, service.Close()) })
-	server, err := web.New("orders", config, service.Ready)
+	mux := http.NewServeMux()
+	handler.Register(mux, service.Drafts, config.MaxBytes, authorize)
+	server, err := web.New(config.Server(), mux, web.WithReady(service.Ready))
 	check(t, err)
-	handler.Register(server.Routes, service.Drafts, config.MaxBytes, authorize)
-	router, err := rest.NewServerless(server.Routes)
-	check(t, err)
-	return service, router.Serve
+	return service, server.ServeHTTP
 }
 
 func awaitSQL(t *testing.T, db *pgx.Conn, sql string, args ...any) {
@@ -778,7 +776,7 @@ func TestDraftCancelTransition(t *testing.T) {
 		prevTP := otel.GetTracerProvider()
 		otel.SetTracerProvider(tp)
 		reader := sdkmetric.NewManualReader()
-		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader), sdkmetric.WithView(local.MetricViews()...))
 		prevMP := otel.GetMeterProvider()
 		otel.SetMeterProvider(mp)
 		t.Cleanup(func() {
@@ -912,6 +910,7 @@ func TestDraftCancelTransition(t *testing.T) {
 			}
 		}
 		var gotLogs []expectation
+		var accessLogs int
 		for line := range strings.Lines(rawLog) {
 			var event struct {
 				Msg       string `json:"msg"`
@@ -919,21 +918,30 @@ func TestDraftCancelTransition(t *testing.T) {
 				OpRef     string `json:"op_ref"`
 				OpOutcome string `json:"op_outcome"`
 			}
-			if json.Unmarshal([]byte(line), &event) == nil && event.Msg == "http request" && event.Route == "/v1/drafts/:draftId/cancel" {
+			if json.Unmarshal([]byte(line), &event) != nil {
+				continue
+			}
+			if event.Msg == "cancel draft" {
 				gotLogs = append(gotLogs, expectation{ref: event.OpRef, outcome: event.OpOutcome})
+			}
+			if event.Msg == "http request" && event.Route == "/v1/drafts/{draftId}/cancel" {
+				accessLogs++
 			}
 		}
 		if !slices.Equal(gotLogs, expected) {
 			t.Fatalf("log operation outcomes = %+v, want %+v", gotLogs, expected)
 		}
+		if accessLogs != len(expected) {
+			t.Fatalf("cancel access logs = %d, want %d", accessLogs, len(expected))
+		}
 
-		var gotSpans []expectation
+		var gotSpans int
 		for _, span := range recorder.Ended() {
 			attrs := make(map[string]string, len(span.Attributes()))
 			for _, kv := range span.Attributes() {
 				attrs[string(kv.Key)] = kv.Value.AsString()
 			}
-			if attrs["http.route"] != "/v1/drafts/:draftId/cancel" {
+			if attrs["http.route"] != "/v1/drafts/{draftId}/cancel" {
 				continue
 			}
 			for _, k := range rawKeys {
@@ -941,39 +949,51 @@ func TestDraftCancelTransition(t *testing.T) {
 					t.Fatalf("raw idempotency key %s leaked into span", k)
 				}
 			}
-			gotSpans = append(gotSpans, expectation{ref: attrs["operation.ref"], outcome: attrs["operation.outcome"]})
+			gotSpans++
 		}
-		if !slices.Equal(gotSpans, expected) {
-			t.Fatalf("span operation outcomes = %+v, want %+v", gotSpans, expected)
+		if gotSpans != len(expected) {
+			t.Fatalf("cancel spans = %d, want %d", gotSpans, len(expected))
 		}
 
 		var rm metricdata.ResourceMetrics
 		check(t, reader.Collect(t.Context(), &rm))
-		gotMetrics := map[string]int64{}
+		gotErrors := map[string]uint64{}
+		var totalCount uint64
 		for _, sm := range rm.ScopeMetrics {
 			for _, m := range sm.Metrics {
-				if m.Name != "idempotency_outcomes_total" {
+				if m.Name != "http.server.request.duration" {
 					continue
 				}
-				sum, ok := m.Data.(metricdata.Sum[int64])
+				hist, ok := m.Data.(metricdata.Histogram[float64])
 				if !ok {
 					continue
 				}
-				for _, dp := range sum.DataPoints {
+				for _, dp := range hist.DataPoints {
 					route, _ := dp.Attributes.Value("http.route")
-					outcome, _ := dp.Attributes.Value("op_outcome")
-					if route.AsString() == "/v1/drafts/:draftId/cancel" {
-						gotMetrics[outcome.AsString()] += dp.Value
+					if route.AsString() != "/v1/drafts/{draftId}/cancel" {
+						continue
+					}
+					totalCount += dp.Count
+					errType, _ := dp.Attributes.Value("error.type")
+					if errType.AsString() != "" {
+						gotErrors[errType.AsString()] += dp.Count
 					}
 				}
 			}
 		}
-		wantMetrics := map[string]int64{}
-		for _, e := range expected {
-			wantMetrics[e.outcome]++
+		wantErrors := map[string]uint64{
+			"not_found":                    1,
+			"version_conflict":             1,
+			"conflict":                     1,
+			"idempotency_payload_mismatch": 1,
+			"forbidden":                    1,
+			"outcome_unknown":              1,
+			"dependency_unavailable":       3,
+			"timeout":                      1,
 		}
-		if !maps.Equal(gotMetrics, wantMetrics) {
-			t.Fatalf("idempotency_outcomes_total = %v, want %v", gotMetrics, wantMetrics)
+		if totalCount != uint64(len(expected)) || !maps.Equal(gotErrors, wantErrors) {
+			t.Fatalf("http.server.request.duration count=%d errors=%v, want count=%d errors=%v",
+				totalCount, gotErrors, len(expected), wantErrors)
 		}
 	})
 

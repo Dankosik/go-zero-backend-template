@@ -161,9 +161,9 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		}, nil},
 		{"payments-migrate", "./services/payments/cmd/migrate", []string{
 			"example.com/acme-payments/internal/platform/providerhttp",
+			"example.com/acme-payments/internal/platform/web",
 			"example.com/acme-payments/services/payments/httpprovider",
 			"example.com/acme-payments/services/payments/events",
-			"github.com/zeromicro/go-zero/rest",
 		}, nil},
 	}
 	for _, b := range bins {

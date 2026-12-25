@@ -6,8 +6,6 @@ import (
 	"net/http"
 	"uuid"
 
-	"github.com/zeromicro/go-zero/rest"
-
 	"example.com/backend/examples/inventory/internal/stock"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
@@ -23,30 +21,17 @@ type reserveBody struct {
 	Quantity *int64 `json:"quantity"`
 }
 
-type decisionInput struct {
-	ID          string `path:"id"`
+type decisionBody struct {
 	OrderID     string `json:"orderId"`
 	Reason      string `json:"reason"`
 	EvidenceRef string `json:"evidenceRef"`
 }
 
-type getInput struct {
-	ID string `path:"id"`
-}
-
-func Register(server *rest.Server, store stock.Store, limit int64, authenticate Authenticate) {
-	server.AddRoutes(Routes(store, limit, authenticate))
-}
-
-func Routes(store stock.Store, limit int64, authenticate Authenticate) []rest.Route {
-	bindDecision := web.Bind[decisionInput]()
-	bindGet := web.Bind[getInput]()
-	return []rest.Route{
-		{Method: http.MethodPost, Path: "/v1/reservations", Handler: reserveHandler(store, limit, authenticate)},
-		{Method: http.MethodPost, Path: "/v1/reservations/:id/confirm", Handler: decisionHandler(store, limit, authenticate, bindDecision, stock.OutcomeConfirmed)},
-		{Method: http.MethodPost, Path: "/v1/reservations/:id/release", Handler: decisionHandler(store, limit, authenticate, bindDecision, stock.OutcomeReleased)},
-		{Method: http.MethodGet, Path: "/v1/reservations/:id", Handler: getHandler(store, authenticate, bindGet)},
-	}
+func Register(mux *http.ServeMux, store stock.Store, limit int64, authenticate Authenticate) {
+	mux.HandleFunc("POST /v1/reservations", reserveHandler(store, limit, authenticate))
+	mux.HandleFunc("POST /v1/reservations/{id}/confirm", decisionHandler(store, limit, authenticate, stock.OutcomeConfirmed))
+	mux.HandleFunc("POST /v1/reservations/{id}/release", decisionHandler(store, limit, authenticate, stock.OutcomeReleased))
+	mux.HandleFunc("GET /v1/reservations/{id}", getHandler(store, authenticate))
 }
 
 func reserveHandler(store stock.Store, limit int64, authenticate Authenticate) http.HandlerFunc {
@@ -91,7 +76,6 @@ func decisionHandler(
 	store stock.Store,
 	limit int64,
 	authenticate Authenticate,
-	bind func(http.ResponseWriter, *http.Request, int64, *decisionInput) bool,
 	outcome stock.Outcome,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -108,11 +92,11 @@ func decisionHandler(
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
-		var in decisionInput
-		if !bind(w, r, limit, &in) {
+		var in decisionBody
+		if !web.Decode(w, r, limit, &in) {
 			return
 		}
-		reservationID, okID := strict.ParseUUID(in.ID)
+		reservationID, okID := strict.ParseUUID(r.PathValue("id"))
 		orderID, okOrder := strict.ParseUUID(in.OrderID)
 		reason := stock.Reason(in.Reason)
 		if !okID || !okOrder || !stock.ValidReason(outcome, reason) || in.EvidenceRef == "" {
@@ -146,7 +130,6 @@ func decisionHandler(
 func getHandler(
 	store stock.Store,
 	authenticate Authenticate,
-	bind func(http.ResponseWriter, *http.Request, int64, *getInput) bool,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -154,11 +137,10 @@ func getHandler(
 		if !ok {
 			return
 		}
-		var in getInput
-		if !bind(w, r, 0, &in) {
+		if !web.NoBody(w, r) {
 			return
 		}
-		id, ok := strict.ParseUUID(in.ID)
+		id, ok := strict.ParseUUID(r.PathValue("id"))
 		if !ok || r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 {
 			web.Problem(w, http.StatusBadRequest)
 			return

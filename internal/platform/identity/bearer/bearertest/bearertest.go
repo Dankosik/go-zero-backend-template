@@ -175,7 +175,7 @@ func NewTrustServer(t testing.TB, handler http.HandlerFunc, overrides ...func(*i
 
 func AuthenticatedContext(t testing.TB, trust *identity.Trust, profile identity.Profile, scope, rawToken string) context.Context {
 	t.Helper()
-	auth, err := identity.Bearer(trust, profile, scope)
+	middleware, err := identity.Bearer(trust, profile, scope)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,10 +183,10 @@ func AuthenticatedContext(t testing.TB, trust *identity.Trust, profile identity.
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/authenticated", http.NoBody)
 	req.Header.Set("Authorization", "Bearer "+rawToken)
 	w := httptest.NewRecorder()
-	auth.Middleware(func(w http.ResponseWriter, r *http.Request) {
+	middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got = r.Context() //nolint:fatcontext // captures authenticated context once synchronously
 		w.WriteHeader(http.StatusOK)
-	})(w, req)
+	})).ServeHTTP(w, req)
 	if w.Code != http.StatusOK || got == nil {
 		t.Fatalf("bearer auth failed with HTTP %d", w.Code)
 	}

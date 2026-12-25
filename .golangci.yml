@@ -133,9 +133,6 @@ linters:
           msg: "use structured log/slog instead of stdout fmt.Print*"
         - pattern: '^print(ln)?$'
           msg: "use structured log/slog instead of built-in print/println"
-        - pattern: '^httpx\.(OkJson|WriteJson|Error)(Ctx)?$'
-          pkg: '^github\.com/zeromicro/go-zero/rest/httpx$'
-          msg: "use web.JSON, web.Problem, or web.Error for buffered encoding/json/v2 responses and RFC 9457 error handling"
         - pattern: '^os\.Is(Not)?Exist$|^os\.IsPermission$|^os\.IsTimeout$'
           pkg: '^os$'
           msg: "use errors.Is with fs.ErrNotExist, fs.ErrExist, fs.ErrPermission, or os.ErrDeadlineExceeded"
@@ -287,10 +284,6 @@ linters:
         path: _test\.go$
         text: Close|Stop|RemoveAll|Serve|Signal|Kill|Wait
       - linters:
-          - errcheck
-        path: internal/platform/web/server\.go$
-        text: limit\.Return
-      - linters:
           - gosec
         path: (_test\.go$|^tests/|/integration/)
       - linters:
@@ -309,10 +302,6 @@ linters:
           - forbidigo
         path: (_test\.go$|^tests/|^dev/)
         text: fmt\.Print
-      - linters:
-          - forbidigo
-        path: (_test\.go$|^tests/)
-        text: httpx\.(OkJson|WriteJson|Error)
       - linters:
           - forbidigo
         path: (_test\.go$|^tests/|/integration/)

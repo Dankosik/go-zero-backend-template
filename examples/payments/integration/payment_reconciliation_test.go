@@ -29,7 +29,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
-	"github.com/zeromicro/go-zero/rest"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -1318,9 +1317,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 				Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 16,
 			}, s, actor)
 			check(t, mountErr)
-			router, routerErr := rest.NewServerless(srv.Routes)
-			check(t, routerErr)
-			return router.Serve
+			return srv.ServeHTTP
 		}
 		gatedServe, liveServe := mountLocal(gatedSvc), mountLocal(paySvc)
 		commitBody, err := json.Marshal(svc.StartRequest{
@@ -1883,9 +1880,6 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 				MaxConcurrent: 16,
 			}, paySvc, actor)
 			check(t, err)
-			t.Cleanup(srv.Routes.Stop)
-			mounted, err := rest.NewServerless(srv.Routes)
-			check(t, err)
 
 			var beforeJobs int
 			check(t, payAdmin.QueryRow(ctx, `SELECT count(*) FROM app.river_job`).Scan(&beforeJobs))
@@ -1913,7 +1907,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Idempotency-Key", `"`+idemKey+`"`)
 			rec := httptest.NewRecorder()
-			mounted.Serve(rec, req)
+			srv.ServeHTTP(rec, req)
 			if rec.Code != http.StatusServiceUnavailable {
 				t.Fatalf("unrelated receipt lock status=%d body=%s, want 503", rec.Code, rec.Body.String())
 			}
@@ -1937,7 +1931,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			req2.Header.Set("Content-Type", "application/json")
 			req2.Header.Set("Idempotency-Key", `"`+idemKey+`"`)
 			rec2 := httptest.NewRecorder()
-			mounted.Serve(rec2, req2)
+			srv.ServeHTTP(rec2, req2)
 			if rec2.Code != http.StatusAccepted {
 				t.Fatalf("retry after lock release status=%d body=%s, want 202", rec2.Code, rec2.Body.String())
 			}
@@ -3009,8 +3003,6 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 16,
 		}, oneSvc, actor)
 		check(t, err)
-		router, err := rest.NewServerless(srv.Routes)
-		check(t, err)
 		postJSON := func(callCtx context.Context, key string, body svc.StartRequest) *httptest.ResponseRecorder {
 			raw, marshalErr := json.Marshal(body)
 			check(t, marshalErr)
@@ -3018,7 +3010,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Idempotency-Key", `"`+key+`"`)
 			w := httptest.NewRecorder()
-			router.Serve(w, req)
+			srv.ServeHTTP(w, req)
 			return w
 		}
 
@@ -3036,7 +3028,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 		stopTight()
 		getW := httptest.NewRecorder()
 		getStart := time.Now()
-		router.Serve(getW, httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/payments/"+uuid.New().String(), http.NoBody))
+		srv.ServeHTTP(getW, httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/payments/"+uuid.New().String(), http.NoBody))
 		getElapsed := time.Since(getStart)
 		held.Release()
 		if busyResp.Code != http.StatusServiceUnavailable || busyElapsed >= 500*time.Millisecond ||
@@ -3516,10 +3508,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 				Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 16,
 			}, paySvc, a)
 			check(t, err)
-			t.Cleanup(srv.Routes.Stop)
-			router, err := rest.NewServerless(srv.Routes)
-			check(t, err)
-			return router.Serve
+			return srv.ServeHTTP
 		}
 		otherPrincipal := svc.Actor{TenantID: tenantID, PrincipalID: uuid.New().String()}
 		otherTenant := svc.Actor{TenantID: uuid.New().String(), PrincipalID: principalID}
@@ -3600,9 +3589,6 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 			Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 16,
 		}, raceSvc, actor)
 		check(t, err)
-		defer srv.Routes.Stop()
-		router, err := rest.NewServerless(srv.Routes)
-		check(t, err)
 
 		var jobsBefore int
 		check(t, payAdmin.QueryRow(ctx, `SELECT count(*) FROM app.river_job WHERE kind=$1`, payenqueue.Kind).Scan(&jobsBefore))
@@ -3627,7 +3613,7 @@ func TestPaymentReconciliationSuite(suiteT *testing.T) {
 				req.Header.Set("Content-Type", "application/json")
 				req.Header.Set("Idempotency-Key", `"`+idemKey+`"`)
 				rec := httptest.NewRecorder()
-				router.Serve(rec, req)
+				srv.ServeHTTP(rec, req)
 				results <- httpResult{code: rec.Code, loc: rec.Header().Get("Location"), body: rec.Body.Bytes()}
 			}()
 		}

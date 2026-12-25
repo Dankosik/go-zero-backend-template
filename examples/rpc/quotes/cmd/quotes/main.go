@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -50,16 +51,16 @@ func run(file string) (err error) {
 	if err != nil {
 		return err
 	}
-	s, err := web.New("quotes", c.Config, ctx.Ready)
+	mux := http.NewServeMux()
+	handler.RegisterHandlers(mux, ctx)
+	s, err := web.New(c.Server(), mux, web.WithReady(ctx.Ready))
 	if err != nil {
 		return errors.Join(err, ctx.Close())
 	}
-	defer s.Routes.Stop()
 	defer func() {
 		err = errors.Join(err, ctx.Close())
 		slog.Info("quotes shutdown", slog.String("phase", "logger_closing"))
 	}()
-	handler.RegisterHandlers(s.Routes, ctx)
 	if err := s.Serve(runCtx); err != nil {
 		return err
 	}

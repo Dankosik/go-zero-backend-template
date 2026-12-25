@@ -10,8 +10,6 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/zeromicro/go-zero/rest"
-
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 )
@@ -41,23 +39,22 @@ func run(file string, spaceID, actor int64, allowed func() bool) (err error) {
 	if err != nil {
 		return err
 	}
-	server, err := web.NewNoStore("notes", c.Config, ctx.Ready)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/notes/get", ctx.get)
+	if ctx.Preview != nil {
+		mux.HandleFunc("POST /v1/notes/display", ctx.display)
+	}
+	if ctx.Notes.DB != nil {
+		mux.HandleFunc("POST /v1/notes/rename", ctx.rename)
+	}
+	server, err := web.New(c.Server(), mux, web.WithNoStore(), web.WithReady(ctx.Ready))
 	if err != nil {
 		return errors.Join(err, ctx.Close())
 	}
-	defer server.Routes.Stop()
 	defer func() {
 		err = errors.Join(err, ctx.Close())
 		slog.Info("notes shutdown", slog.String("phase", "logger_closing"))
 	}()
-	routes := []rest.Route{{Method: http.MethodPost, Path: "/v1/notes/get", Handler: ctx.get}}
-	if ctx.Preview != nil {
-		routes = append(routes, rest.Route{Method: http.MethodPost, Path: "/v1/notes/display", Handler: ctx.display})
-	}
-	if ctx.Notes.DB != nil {
-		routes = append(routes, rest.Route{Method: http.MethodPost, Path: "/v1/notes/rename", Handler: ctx.rename})
-	}
-	server.Routes.AddRoutes(routes)
 	if err := server.Serve(runCtx); err != nil {
 		return err
 	}

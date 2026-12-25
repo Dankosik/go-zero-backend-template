@@ -21,7 +21,6 @@ import (
 
 	"github.com/MicahParks/jwkset"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/browser-confirm"
 	"example.com/backend/internal/platform/identity/bearer"
@@ -123,12 +122,7 @@ func testNewLoginSupersedesCallbackDuringAccountLookup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := web.New("previous", local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 4, MaxBytes: 4096}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	older.Register(s.Routes)
-	router, err := rest.NewServerless(s.Routes)
+	s, err := web.New(local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 4, MaxBytes: 4096}.Server(), older.Handler(http.NotFoundHandler()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +130,7 @@ func testNewLoginSupersedesCallbackDuringAccountLookup(t *testing.T) {
 	stale := f.idp.Authorize(t, location, "other", "old-tab")
 	response := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		response <- send(http.HandlerFunc(router.Serve), get(stale, binding))
+		response <- send(s, get(stale, binding))
 		close(response)
 	}()
 	defer func() {
@@ -461,18 +455,13 @@ func testCallbackRejectsNonBearerTokenType(t *testing.T) {
 		AttemptTTL: time.Minute, IdleTTL: 15 * time.Minute, AbsoluteTTL: time.Hour,
 		RefreshTimeout: time.Second, RefreshBefore: 10 * time.Second,
 	}
-	server, err := browserconfirm.New(local.Config{
+	api, err := browserconfirm.New(local.Config{
 		Profile: "local", ListenOn: "127.0.0.1:8080",
 		TimeoutMillis: 2000, MaxBytes: 65536, MaxConcurrent: 8,
 	}, cfg, trust, pool)
 	if err != nil {
 		t.Fatal(err)
 	}
-	router, err := rest.NewServerless(server.Routes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	api := http.HandlerFunc(router.Serve)
 
 	callbackURL := func(location string) string {
 		q := parse(t, location).Query()

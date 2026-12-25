@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"time"
 
@@ -132,7 +133,6 @@ func Run(ctx context.Context, c Config, delivery *Delivery) error {
 		_ = tel.Shutdown(500 * time.Millisecond)
 		if server != nil {
 			fmt.Fprintln(os.Stderr, "invitations phase=logger_closing")
-			server.Routes.Stop()
 		}
 	}()
 	pool, err = postgres.NewPool(startup, "invitations", c.Postgres)
@@ -185,10 +185,13 @@ func Mount(startup context.Context, c Config, trust *identity.Trust, invitations
 	if err := invitations.CheckStartup(startup); err != nil {
 		return nil, err
 	}
-	server, err := web.NewProtected(startup, "invitations", c.Server, c.TLS, auth, invitations.Ready)
-	if err != nil {
-		return nil, err
-	}
-	handler.RegisterHandlers(server.Routes, service)
-	return server, nil
+	mux := http.NewServeMux()
+	handler.RegisterHandlers(mux, service)
+	return web.New(
+		c.Server,
+		mux,
+		web.WithTLS(c.TLS),
+		web.WithAuth(startup, auth, func(ctx context.Context) bool { return trust.Ready(ctx) == nil }),
+		web.WithReady(invitations.Ready),
+	)
 }

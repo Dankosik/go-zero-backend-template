@@ -17,8 +17,6 @@ import (
 	"testing"
 	"uuid"
 
-	"github.com/zeromicro/go-zero/rest"
-
 	"example.com/backend/examples/invitations/internal/handler"
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/internal/types"
@@ -55,22 +53,22 @@ const (
 
 type actorKey struct{}
 
-func authenticate(next http.HandlerFunc) http.HandlerFunc {
+func authenticate(next http.Handler) http.Handler {
 	actors := map[string]svc.Actor{
 		"Bearer admin":       {TenantID: "one", PrincipalID: "alex"},
 		"Bearer reader":      {TenantID: "one", PrincipalID: "reader"},
 		"Bearer writer":      {TenantID: "one", PrincipalID: "writer"},
 		"Bearer unavailable": {TenantID: "one", PrincipalID: "unavailable"},
 	}
-	return func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		who, ok := actors[r.Header.Get("Authorization")]
 		if !ok || len(r.Header.Values("Authorization")) != 1 {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			web.Problem(w, http.StatusUnauthorized)
 			return
 		}
-		next(w, r.WithContext(context.WithValue(r.Context(), actorKey{}, who)))
-	}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), actorKey{}, who)))
+	})
 }
 
 func authorize(ctx context.Context, action svc.Action) (svc.Actor, error) {
@@ -146,18 +144,15 @@ func startServerWithLimit(t *testing.T, maxBytes int64) (*httptest.Server, *stub
 		Get:       st.get,
 	}
 	cfg := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", MaxConcurrent: 2, MaxBytes: service.MaxBytes, TimeoutMillis: 2000}
-	server, err := web.NewNoStore("invitations", cfg, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler.RegisterHandlers(server.Routes, service)
-	router, err := rest.NewServerless(server.Routes)
+	mux := http.NewServeMux()
+	handler.RegisterHandlers(mux, service)
+	server, err := web.New(cfg.Server(), mux, web.WithNoStore())
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = observedBody{r.Body, &st.bodyReads}
-		router.Serve(w, r)
+		server.ServeHTTP(w, r)
 	}))
 	_ = s.Client()
 	return s, st
@@ -229,7 +224,7 @@ func send(t *testing.T, s *httptest.Server, r *http.Request, status int, code st
 	if status == http.StatusUnauthorized && h.Get("WWW-Authenticate") != "Bearer" {
 		t.Fatalf("challenge: %v", h)
 	}
-	if status == http.StatusMethodNotAllowed && !slices.Equal(h.Values("Allow"), []string{"GET"}) {
+	if status == http.StatusMethodNotAllowed && !slices.Equal(h.Values("Allow"), []string{"GET, HEAD"}) {
 		t.Fatalf("allow: %v", h)
 	}
 	var problem struct {
@@ -414,16 +409,16 @@ func TestReadInputAndRouting(t *testing.T) {
 		send(t, s, r, http.StatusBadRequest, "invalid_request")
 	}
 	send(t, s, request(t, s, http.MethodDelete, path, ""), http.StatusMethodNotAllowed, "method_not_allowed")
-	send(t, s, request(t, s, http.MethodHead, path, ""), http.StatusMethodNotAllowed, "")
 	send(t, s, request(t, s, http.MethodGet, path+"/extra", ""), http.StatusNotFound, "not_found")
 	st.expect(t, 0, 0)
 
+	send(t, s, request(t, s, http.MethodHead, path, ""), http.StatusNotFound, "")
 	send(t, s, request(t, s, http.MethodGet, path, ""), http.StatusNotFound, "not_found")
 	st.getFn = func(_ context.Context, _ svc.Actor, _ string) (types.Invitation, error) {
 		return types.Invitation{}, svc.ErrForbidden
 	}
 	send(t, s, request(t, s, http.MethodGet, path, ""), http.StatusNotFound, "not_found")
-	st.expect(t, 0, 2)
+	st.expect(t, 0, 3)
 }
 
 func TestOperationErrors(t *testing.T) {

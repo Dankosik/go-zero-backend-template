@@ -32,14 +32,9 @@ func TestNewProtectedRejectsFIFOWithoutBlocking(t *testing.T) {
 		MaxBytes:           4096,
 		MaxConcurrent:      2,
 	}
-	auth := web.Auth{
-		Ready: func(context.Context) bool { return true },
-		Middleware: func(next http.HandlerFunc) http.HandlerFunc {
-			return next
-		},
-	}
-	if _, err := web.NewProtected(t.Context(), "protected", httpsCfg, validFiles, auth, nil); err != nil {
-		t.Fatalf("NewProtected(valid) = %v", err)
+	authOpt := web.WithAuth(t.Context(), func(next http.Handler) http.Handler { return next }, func(context.Context) bool { return true })
+	if _, err := web.New(httpsCfg, http.NewServeMux(), web.WithTLS(validFiles), authOpt); err != nil {
+		t.Fatalf("New(valid TLS) = %v", err)
 	}
 	for _, tc := range []struct {
 		name  string
@@ -51,16 +46,16 @@ func TestNewProtectedRejectsFIFOWithoutBlocking(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
-				_, err := web.NewProtected(t.Context(), "protected", httpsCfg, tc.files, auth, nil)
+				_, err := web.New(httpsCfg, http.NewServeMux(), web.WithTLS(tc.files), authOpt)
 				done <- err
 			}()
 			select {
 			case err := <-done:
 				if !errors.Is(err, web.ErrTrust) {
-					t.Fatalf("NewProtected(%s) = %v, want ErrTrust", tc.name, err)
+					t.Fatalf("New(%s) = %v, want ErrTrust", tc.name, err)
 				}
 			case <-time.After(time.Second):
-				t.Fatalf("NewProtected(%s) blocked instead of refusing non-regular file", tc.name)
+				t.Fatalf("New(%s) blocked instead of refusing non-regular file", tc.name)
 			}
 		})
 	}

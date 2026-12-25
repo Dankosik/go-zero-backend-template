@@ -15,7 +15,6 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/inventory/internal/handler"
 	"example.com/backend/examples/inventory/internal/stock"
@@ -61,18 +60,11 @@ func waitCommitBlocked(t *testing.T, admin *pgx.Conn, blockerPID uint32) {
 
 func mountStore(t *testing.T, store stock.Store, actor stock.Actor) http.HandlerFunc {
 	t.Helper()
-	server, err := rest.NewServer(rest.RestConf{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler.Register(server, store, 4096, func(*http.Request) (stock.Actor, bool) {
+	mux := http.NewServeMux()
+	handler.Register(mux, store, 4096, func(*http.Request) (stock.Actor, bool) {
 		return actor, true
 	})
-	router, err := rest.NewServerless(server)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return router.Serve
+	return mux.ServeHTTP
 }
 
 func TestInventoryCommitOutcomeUnknown(t *testing.T) {

@@ -158,6 +158,7 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 	local.ConfigureTrace()
 	mp := sdkmetric.NewMeterProvider(
 		sdkmetric.WithResource(res),
+		sdkmetric.WithView(local.MetricViews()...),
 		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp,
 			sdkmetric.WithInterval(interval),
 			sdkmetric.WithTimeout(exportTimeout),

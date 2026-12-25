@@ -5,24 +5,18 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
-	"net/netip"
+	"net/url"
 	"os"
-	"path"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/service"
-	zerotrace "github.com/zeromicro/go-zero/core/trace"
-	"github.com/zeromicro/go-zero/rest"
-	"github.com/zeromicro/go-zero/rest/httpx"
-	"github.com/zeromicro/go-zero/rest/router"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
-	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	"go.opentelemetry.io/otel/trace"
@@ -31,70 +25,13 @@ import (
 	"example.com/backend/internal/platform/runtime/correlation"
 )
 
-type sanitizedTraceRouter struct {
-	httpx.Router
-	name       string
-	notAllowed http.Handler
-}
-
-type routeWriter struct {
-	http.ResponseWriter
-	notAllowed bool
-}
-
-func (w *routeWriter) WriteHeader(status int) {
-	if status == http.StatusMethodNotAllowed {
-		w.notAllowed = true
-		return
-	}
-	w.ResponseWriter.WriteHeader(status)
-}
-
-func (rt sanitizedTraceRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	rw := &routeWriter{ResponseWriter: w}
-	rt.Router.ServeHTTP(rw, r)
-	if rw.notAllowed {
-		rt.notAllowed.ServeHTTP(w, r)
-	}
-}
-
-func (rt sanitizedTraceRouter) Handle(method, route string, next http.Handler) error {
-	return rt.Router.Handle(method, route, rt.trace(method, route, next))
-}
-
-func (rt sanitizedTraceRouter) trace(method, route string, next http.Handler) http.Handler {
-	info := routeInfo{method: method, route: route}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if rw, ok := w.(*routeWriter); ok {
-			w = rw.ResponseWriter
-		}
-		parentCtx := r.Context()
-		if tp := r.Header.Get("Traceparent"); tp != "" {
-			parentCtx = (propagation.TraceContext{}).Extract(parentCtx, propagation.MapCarrier{"traceparent": tp})
-		}
-		proto := fmt.Sprintf("%d.%d", r.ProtoMajor, r.ProtoMinor)
-		spanCtx, span := otel.Tracer(webScopeName).Start(parentCtx, route,
-			trace.WithSpanKind(trace.SpanKindServer),
-			trace.WithAttributes(
-				semconv.ServiceName(rt.name),
-				semconv.HTTPRequestMethodKey.String(method),
-				semconv.HTTPRoute(route),
-				semconv.NetworkProtocolVersion(proto),
-			),
-		)
-		defer span.End()
-		if value := correlation.Traceparent(spanCtx); value != "" {
-			w.Header().Set("Traceparent", value)
-		}
-		ctx := context.WithValue(spanCtx, routeInfoKey{}, info)
-		next.ServeHTTP(w, r.WithContext(ctx))
-	})
-}
-
 type Server struct {
-	Routes   *rest.Server
 	config   local.Server
 	identity *tls.Certificate
+	handler  http.Handler
+	otel     http.Handler
+	slots    chan struct{}
+	ready    []func(context.Context) bool
 	noStore  bool
 	wrapUp   time.Duration
 	draining atomic.Bool
@@ -106,78 +43,171 @@ type TLS struct {
 	KeyFile  string `yaml:"KeyFile"`
 }
 
-type Auth struct {
-	Ready      func(context.Context) bool
-	Middleware rest.Middleware
+var ErrTrust = errors.New("trust_unavailable")
+
+type options struct {
+	tls            TLS
+	hasTLS         bool
+	authMiddleware func(http.Handler) http.Handler
+	authReady      func(context.Context) bool
+	authCheck      func() error
+	authErr        func() error
+	hasAuth        bool
+	ready          []func(context.Context) bool
+	noStore        bool
+	meterProvider  metric.MeterProvider
+	tracerProvider trace.TracerProvider
 }
 
-var (
-	ErrTrust                 = errors.New("trust_unavailable")
-	ErrInvalidDegradedReason = errors.New("invalid_degraded_reason")
-)
+type Option func(*options)
 
-type DegradedReason struct {
-	code string
-}
-
-func ParseDegradedReason(code string) (DegradedReason, error) {
-	if !local.ValidDegradedReason(code) {
-		return DegradedReason{}, ErrInvalidDegradedReason
-	}
-	return DegradedReason{code: code}, nil
-}
-
-func MustDegradedReason(code string) DegradedReason {
-	reason, err := ParseDegradedReason(code)
-	if err != nil {
-		panic(err)
-	}
-	return reason
-}
-
-func (r DegradedReason) String() string {
-	return r.code
-}
-
-func restServiceConf(name, mode string) service.ServiceConf {
-	return service.ServiceConf{
-		Name:      name,
-		Mode:      mode,
-		Telemetry: zerotrace.Config{Disabled: true},
+func WithTLS(files TLS) Option {
+	return func(o *options) {
+		o.tls = files
+		o.hasTLS = true
+		o.noStore = true
 	}
 }
 
-func New(name string, c local.Config, ready func(context.Context) bool) (*Server, error) {
-	if err := c.Validate(); err != nil {
+func WithAuth(ctx context.Context, middleware func(http.Handler) http.Handler, ready func(context.Context) bool) Option {
+	return func(o *options) {
+		o.hasAuth = true
+		o.noStore = true
+		o.authMiddleware = middleware
+		o.authReady = ready
+		o.authCheck = func() error {
+			if ctx == nil || middleware == nil || ready == nil {
+				return ErrTrust
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			usable := ready(ctx)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !usable {
+				return ErrTrust
+			}
+			return nil
+		}
+		o.authErr = func() error {
+			if ctx == nil {
+				return nil
+			}
+			return ctx.Err()
+		}
+	}
+}
+
+func WithReady(checks ...func(context.Context) bool) Option {
+	return func(o *options) {
+		for _, check := range checks {
+			if check != nil {
+				o.ready = append(o.ready, check)
+			}
+		}
+	}
+}
+
+func WithNoStore() Option {
+	return func(o *options) {
+		o.noStore = true
+	}
+}
+
+func WithMeterProvider(mp metric.MeterProvider) Option {
+	return func(o *options) {
+		o.meterProvider = mp
+	}
+}
+
+func WithTracerProvider(tp trace.TracerProvider) Option {
+	return func(o *options) {
+		o.tracerProvider = tp
+	}
+}
+
+func New(cfg local.Server, handler http.Handler, opts ...Option) (*Server, error) {
+	var o options
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	if o.hasTLS {
+		if err := ValidateHTTPS(cfg); err != nil {
+			return nil, err
+		}
+	} else if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	return newServer(rest.RestConf{ServiceConf: restServiceConf(name, service.DevMode)}, c.Server(), nil, false, nil, ready)
+	if handler == nil {
+		return nil, errors.New("HTTP server requires a handler")
+	}
+	if o.hasAuth {
+		if err := o.authCheck(); err != nil {
+			return nil, err
+		}
+	}
+	var identity *tls.Certificate
+	if o.hasTLS {
+		cert, err := loadServerCert(o.tls)
+		if err != nil {
+			return nil, err
+		}
+		identity = cert
+	}
+	if o.hasAuth {
+		if err := o.authErr(); err != nil {
+			return nil, err
+		}
+	}
+	ready := make([]func(context.Context) bool, 0, len(o.ready)+1)
+	if o.authReady != nil {
+		ready = append(ready, o.authReady)
+	}
+	ready = append(ready, o.ready...)
+
+	appHandler := handler
+	if o.authMiddleware != nil {
+		appHandler = o.authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if captured, ok := r.Context().Value(routeCaptureKey{}).(*string); ok {
+				defer func() {
+					if r.Pattern != "" {
+						*captured = r.Pattern
+					}
+				}()
+			}
+			handler.ServeHTTP(w, r)
+		}))
+	}
+
+	local.ConfigureTrace()
+	s := &Server{
+		config:   cfg,
+		identity: identity,
+		handler:  appHandler,
+		slots:    make(chan struct{}, max(cfg.MaxConcurrent, 1)),
+		ready:    ready,
+		noStore:  o.noStore,
+		wrapUp:   wrapUp,
+	}
+	otelOpts := []otelhttp.Option{
+		otelhttp.WithPropagators(propagation.TraceContext{}),
+		otelhttp.WithRouteTracking(),
+	}
+	if o.meterProvider != nil {
+		otelOpts = append(otelOpts, otelhttp.WithMeterProvider(o.meterProvider))
+	}
+	if o.tracerProvider != nil {
+		otelOpts = append(otelOpts, otelhttp.WithTracerProvider(o.tracerProvider))
+	}
+	s.otel = otelhttp.NewHandler(otelhttp.RouteMiddleware(http.HandlerFunc(s.handle)), "", otelOpts...)
+	return s, nil
 }
 
-func NewNoStore(name string, c local.Config, ready func(context.Context) bool) (*Server, error) {
-	if err := c.Validate(); err != nil {
-		return nil, err
-	}
-	return newServer(rest.RestConf{ServiceConf: restServiceConf(name, service.DevMode)}, c.Server(), nil, true, nil, ready)
-}
-
-func NewProtected(ctx context.Context, name string, c local.Server, files TLS, auth Auth, ready func(context.Context) bool) (*Server, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := ValidateHTTPS(c); err != nil {
-		return nil, err
-	}
-	if auth.Ready == nil || auth.Middleware == nil {
-		return nil, ErrTrust
-	}
-	usable := auth.Ready(ctx)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if !usable {
-		return nil, ErrTrust
-	}
+func loadServerCert(files TLS) (*tls.Certificate, error) {
 	for _, file := range []string{files.CertFile, files.KeyFile} {
 		if info, err := os.Stat(file); err != nil || !info.Mode().IsRegular() {
 			return nil, ErrTrust
@@ -188,77 +218,156 @@ func NewProtected(ctx context.Context, name string, c local.Server, files TLS, a
 		return nil, ErrTrust
 	}
 	leaf, now := cert.Leaf, time.Now()
-	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) ||
+	if leaf == nil || now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) ||
 		len(leaf.ExtKeyUsage) > 0 && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageAny) {
 		return nil, ErrTrust
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	conf := rest.RestConf{ServiceConf: restServiceConf(name, service.ProMode), CertFile: files.CertFile, KeyFile: files.KeyFile}
-	return newServer(conf, c, &cert, true, auth.Middleware, func(ctx context.Context) bool {
-		return auth.Ready(ctx) && (ready == nil || ready(ctx))
-	})
+	return &cert, nil
 }
 
-func newServer(sc rest.RestConf, c local.Server, identity *tls.Certificate, noStore bool, authenticate rest.Middleware, ready func(context.Context) bool) (*Server, error) {
-	address, err := netip.ParseAddrPort(c.ListenOn)
-	if err != nil {
-		return nil, err
+type (
+	requestKey      struct{}
+	routeCaptureKey struct{}
+)
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s == nil || s.otel == nil {
+		Problem(w, http.StatusInternalServerError)
+		return
 	}
-	s := &Server{config: c, identity: identity, noStore: noStore, wrapUp: wrapUp}
-	admission := s.admit(authenticate)
-	onMiss := s.observe
-	if authenticate != nil {
-		onMiss = admission
+	w.Header().Del("Tracestate")
+	obsReq := &http.Request{
+		Method:     standardHTTPMethod(r.Method),
+		Proto:      r.Proto,
+		ProtoMajor: r.ProtoMajor,
+		ProtoMinor: r.ProtoMinor,
+		TLS:        r.TLS,
+		URL:        &url.URL{},
+		Body:       http.NoBody,
+		Header:     make(http.Header, 1),
 	}
-	routes := sanitizedTraceRouter{Router: router.NewRouter(), name: sc.Name}
-	routes.notAllowed = routes.trace("OTHER", "method_not_allowed", onMiss(failure(http.StatusMethodNotAllowed)))
-	routes.SetNotFoundHandler(routes.trace("OTHER", "not_found", onMiss(failure(http.StatusNotFound))))
-	sc.Host = address.Addr().String()
-	sc.Port = int(address.Port())
-	sc.Middlewares = rest.MiddlewaresConf{}
-	server, err := rest.NewServer(sc, rest.WithRouter(routes))
-	if err != nil {
-		return nil, err
+	if tp := r.Header.Get("Traceparent"); tp != "" {
+		obsReq.Header.Set("Traceparent", tp)
 	}
-	local.ConfigureTrace()
-	server.Use(admission)
-	server.AddRoutes([]rest.Route{
-		{Method: http.MethodGet, Path: "/livez", Handler: func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		}},
-		{Method: http.MethodGet, Path: "/readyz", Handler: func(w http.ResponseWriter, r *http.Request) {
-			ctx, cancel := context.WithTimeout(r.Context(), 250*time.Millisecond)
-			defer cancel()
-			if ready != nil && !ready(ctx) || ctx.Err() != nil || s.isDraining() {
-				Problem(w, http.StatusServiceUnavailable)
-				return
+	ctx := context.WithValue(r.Context(), requestKey{}, r)
+	s.otel.ServeHTTP(w, obsReq.WithContext(ctx))
+}
+
+func (s *Server) handle(w http.ResponseWriter, obsReq *http.Request) {
+	start := time.Now()
+	ctx := obsReq.Context()
+	orig, _ := ctx.Value(requestKey{}).(*http.Request)
+	var capturedPattern string
+	ctx = context.WithValue(ctx, routeCaptureKey{}, &capturedPattern)
+	r := orig.WithContext(ctx)
+	labeler, _ := otelhttp.LabelerFromContext(ctx)
+	rw := &response{
+		ResponseWriter: w,
+		labeler:        labeler,
+		traceparent:    correlation.Traceparent(ctx),
+		noStore:        s.noStore,
+		unreadBody:     r.ProtoMajor == 1 && r.ContentLength != 0,
+	}
+	var (
+		probeRoute  string
+		interrupted error
+	)
+	defer func() {
+		panicked := recover() != nil
+		route := resolveRoute(probeRoute, capturedPattern, r.Pattern)
+		if route != "unmatched" {
+			obsReq.Pattern = route
+		} else {
+			labeler.Add(semconv.HTTPRoute(route))
+			span := trace.SpanFromContext(ctx)
+			span.SetAttributes(semconv.HTTPRoute(route))
+			span.SetName(spanMethodName(obsReq.Method) + " " + route)
+		}
+		if finishObservation(ctx, w, rw, logMethod(obsReq.Method), route, start, interrupted, panicked) {
+			panic(http.ErrAbortHandler)
+		}
+	}()
+
+	if isExactProbe(r, "/livez") {
+		probeRoute = "/livez"
+		rw.WriteHeader(http.StatusOK)
+		return
+	}
+	if isExactProbe(r, "/readyz") {
+		probeRoute = "/readyz"
+		s.serveReady(rw, r, &interrupted)
+		return
+	}
+	s.serveApp(rw, r, &interrupted)
+}
+
+func (s *Server) acquireSlot(w http.ResponseWriter) (func(), bool) {
+	if s.isDraining() {
+		Problem(w, http.StatusServiceUnavailable)
+		return nil, false
+	}
+	select {
+	case s.slots <- struct{}{}:
+		return func() { <-s.slots }, true
+	default:
+		Problem(w, http.StatusServiceUnavailable)
+		return nil, false
+	}
+}
+
+func (s *Server) serveReady(w http.ResponseWriter, r *http.Request, interrupted *error) {
+	release, ok := s.acquireSlot(w)
+	if !ok {
+		return
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(r.Context(), 250*time.Millisecond)
+	defer cancel()
+	for _, check := range s.ready {
+		if !check(ctx) || ctx.Err() != nil {
+			*interrupted = r.Context().Err()
+			Problem(w, http.StatusServiceUnavailable)
+			return
+		}
+	}
+	if ctx.Err() != nil || s.isDraining() {
+		*interrupted = r.Context().Err()
+		Problem(w, http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, interrupted *error) {
+	release, ok := s.acquireSlot(w)
+	if !ok {
+		return
+	}
+	defer release()
+	timeout := time.Duration(s.config.TimeoutMillis) * time.Millisecond
+	if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) > timeout {
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		defer cancel()
+		r = r.WithContext(ctx)
+	}
+	defer func() {
+		if r.Pattern != "" {
+			if captured, ok := r.Context().Value(routeCaptureKey{}).(*string); ok && *captured == "" {
+				*captured = r.Pattern
 			}
-			w.WriteHeader(http.StatusOK)
-		}},
-	})
-	s.Routes = server
-	return s, nil
+		}
+		*interrupted = r.Context().Err()
+	}()
+	s.handler.ServeHTTP(w, r)
 }
 
-func IsHealthProbe(r *http.Request) bool {
-	escaped := r.URL.EscapedPath()
-	return r.Method == http.MethodGet && (escaped == "/livez" || escaped == "/readyz")
+func isExactProbe(r *http.Request, target string) bool {
+	return r.Method == http.MethodGet && r.URL.EscapedPath() == target
 }
 
 func CloseUnread(w http.ResponseWriter, r *http.Request) {
 	if r.ProtoMajor == 1 && r.ContentLength != 0 {
 		w.Header().Set("Connection", "close")
-	}
-}
-
-func failure(status int) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if status != http.StatusMethodNotAllowed {
-			w.Header().Del("Allow")
-		}
-		Problem(w, status)
 	}
 }
 
@@ -275,64 +384,57 @@ func (s *Server) isDraining() bool {
 	return false
 }
 
-func (s *Server) admit(authenticate rest.Middleware) rest.Middleware {
-	slots := make(chan struct{}, max(s.config.MaxConcurrent, 1))
-	timeout := time.Duration(s.config.TimeoutMillis) * time.Millisecond
-	reject := s.observe(failure(http.StatusServiceUnavailable))
-	return func(next http.HandlerFunc) http.HandlerFunc {
-		probe := s.observe(next)
-		serve := probe
-		if authenticate != nil {
-			serve = s.observe(authenticate(next))
-		}
-		return func(w http.ResponseWriter, r *http.Request) {
-			var getPath string
-			if r.Method == http.MethodGet && (authenticate == nil || IsHealthProbe(r)) {
-				getPath = path.Clean(r.URL.Path)
-			}
-			if getPath == "/livez" {
-				probe(w, r)
-				return
-			}
-			if s.isDraining() {
-				reject(w, r)
-				return
-			}
-			select {
-			case slots <- struct{}{}:
-				defer func() { <-slots }()
-			default:
-				reject(w, r)
-				return
-			}
-			if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) > timeout {
-				ctx, cancel := context.WithTimeout(r.Context(), timeout)
-				defer cancel()
-				r = r.WithContext(ctx)
-			}
-			if getPath == "/readyz" {
-				probe(w, r)
-				return
-			}
-			serve(w, r)
+func standardHTTPMethod(method string) string {
+	switch method {
+	case http.MethodConnect, http.MethodDelete, http.MethodGet, http.MethodHead,
+		http.MethodOptions, http.MethodPatch, http.MethodPost, http.MethodPut, http.MethodTrace:
+		return method
+	default:
+		return ""
+	}
+}
+
+func logMethod(method string) string {
+	if method == "" {
+		return "_OTHER"
+	}
+	return method
+}
+
+func spanMethodName(method string) string {
+	if method == "" {
+		return "HTTP"
+	}
+	return method
+}
+
+func resolveRoute(probe, captured, direct string) string {
+	if probe != "" {
+		return probe
+	}
+	for _, candidate := range []string{captured, direct} {
+		if idx := strings.IndexByte(candidate, '/'); idx >= 0 {
+			return candidate[idx:]
 		}
 	}
+	return "unmatched"
 }
 
 type response struct {
 	http.ResponseWriter
+	labeler       *otelhttp.Labeler
 	status        int
 	code          string
 	traceparent   string
-	accessKind    string
-	accessReason  string
-	opRef         string
-	opOutcome     string
-	degraded      string
 	noStore       bool
 	unreadBody    bool
 	informational bool
 	writeFailed   bool
+	discardBody   bool
+}
+
+func (w *response) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func observedResponse(w http.ResponseWriter) *response {
@@ -348,45 +450,13 @@ func observedResponse(w http.ResponseWriter) *response {
 	}
 }
 
-func ObserveAccess(w http.ResponseWriter, callerKind local.CallerKind, reason local.AccessReason) {
-	if rw := observedResponse(w); rw != nil && rw.status == 0 {
-		kind, normalized, ok := local.NormalizeAccess(callerKind, reason)
-		if !ok {
-			rw.accessKind, rw.accessReason = "", ""
-			return
-		}
-		rw.accessKind, rw.accessReason = string(kind), string(normalized)
-	}
-}
-
-func ObserveOperation(w http.ResponseWriter, ref string, outcome local.OperationOutcome) {
-	rw := observedResponse(w)
-	if rw == nil || rw.status != 0 {
+func (w *response) setErrorCode(code string) {
+	if w.status != 0 || w.code != "" || code == "" {
 		return
 	}
-	if ref != "" {
-		if correlation.ValidOperationRef(ref) {
-			rw.opRef = ref
-		} else {
-			rw.opRef = ""
-		}
-	}
-	if outcome != "" {
-		if local.ValidOperationOutcome(outcome) {
-			rw.opOutcome = string(outcome)
-		} else {
-			rw.opOutcome = ""
-		}
-	}
-}
-
-func ObserveDegraded(w http.ResponseWriter, reason DegradedReason) {
-	if rw := observedResponse(w); rw != nil && rw.status == 0 {
-		if local.ValidDegradedReason(reason.code) {
-			rw.degraded = reason.code
-		} else {
-			rw.degraded = ""
-		}
+	w.code = code
+	if w.labeler != nil {
+		w.labeler.Add(semconv.ErrorTypeKey.String(code))
 	}
 }
 
@@ -411,6 +481,14 @@ func (w *response) WriteHeader(status int) {
 		w.informational = true
 		return
 	}
+	if (status == http.StatusNotFound || status == http.StatusMethodNotAllowed) &&
+		w.Header().Get("Content-Type") == "text/plain; charset=utf-8" &&
+		w.Header().Get("X-Content-Type-Options") == "nosniff" {
+		w.Header().Del("X-Content-Type-Options")
+		Problem(w, status)
+		w.discardBody = true
+		return
+	}
 	if status >= 400 && status != http.StatusMethodNotAllowed {
 		w.Header().Del("Allow")
 	}
@@ -423,7 +501,13 @@ func (w *response) WriteHeader(status int) {
 }
 
 func (w *response) Write(body []byte) (int, error) {
+	if w.discardBody {
+		return len(body), nil
+	}
 	if w.status == 0 {
+		if _, hasType := w.Header()["Content-Type"]; !hasType && len(body) > 0 {
+			w.Header().Set("Content-Type", http.DetectContentType(body))
+		}
 		if w.informational {
 			w.WriteHeader(http.StatusOK)
 		} else {
@@ -465,29 +549,8 @@ func supportsFlush(w http.ResponseWriter) bool {
 	}
 }
 
-func (s *Server) observe(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		w.Header().Del("Tracestate")
-		rw := &response{
-			ResponseWriter: w,
-			traceparent:    correlation.Traceparent(r.Context()),
-			noStore:        s.noStore,
-			unreadBody:     r.ProtoMajor == 1 && r.ContentLength != 0,
-		}
-		defer func(ctx context.Context) {
-			panicked := recover() != nil
-			if finishObservation(ctx, w, rw, start, panicked) {
-				panic(http.ErrAbortHandler)
-			}
-		}(r.Context())
-		next(rw, r)
-	}
-}
-
-func finishObservation(ctx context.Context, w http.ResponseWriter, rw *response, start time.Time, panicked bool) bool {
+func finishObservation(ctx context.Context, w http.ResponseWriter, rw *response, method, route string, start time.Time, interrupted error, panicked bool) bool {
 	abort := panicked && rw.status != 0
-	interrupted := ctx.Err()
 	if rw.status == 0 {
 		if panicked || interrupted != nil {
 			clear(w.Header())
@@ -497,27 +560,10 @@ func finishObservation(ctx context.Context, w http.ResponseWriter, rw *response,
 		}
 	}
 	elapsed := time.Since(start)
-	info, _ := ctx.Value(routeInfoKey{}).(routeInfo)
-	attrs, spanAttrs := buildObservationFields(ctx, info, rw, interrupted, elapsed, panicked)
-	span := trace.SpanFromContext(ctx)
-	span.SetAttributes(spanAttrs...)
-	if rw.status >= http.StatusInternalServerError {
-		desc := rw.code
-		if desc == "" {
-			desc = http.StatusText(rw.status)
-		}
-		span.SetStatus(otelcodes.Error, desc)
-	}
-	recordHTTPMetrics(ctx, info, rw, elapsed)
-	slog.LogAttrs(ctx, slog.LevelInfo, "http request", attrs...)
-	return abort
-}
-
-func buildObservationFields(ctx context.Context, info routeInfo, rw *response, interrupted error, elapsed time.Duration, panicked bool) ([]slog.Attr, []attribute.KeyValue) {
-	attrs := make([]slog.Attr, 0, 12)
+	attrs := make([]slog.Attr, 0, 8)
 	attrs = append(attrs,
-		slog.String("method", info.method),
-		slog.String("route", info.route),
+		slog.String("method", method),
+		slog.String("route", route),
 		slog.Int("status", rw.status),
 		slog.Duration("duration", elapsed),
 		slog.Bool("panic", panicked),
@@ -526,36 +572,14 @@ func buildObservationFields(ctx context.Context, info routeInfo, rw *response, i
 	if interrupted != nil && rw.status != http.StatusRequestTimeout {
 		attrs = append(attrs, slog.String("context", interrupted.Error()))
 	}
-	spanAttrs := []attribute.KeyValue{
-		semconv.HTTPResponseStatusCode(rw.status),
-	}
+	span := trace.SpanFromContext(ctx)
 	if rw.code != "" {
 		attrs = append(attrs, slog.String("code", rw.code))
-		spanAttrs = append(spanAttrs, semconv.ErrorTypeKey.String(rw.code))
+		span.SetAttributes(semconv.ErrorTypeKey.String(rw.code))
 	}
-	if rw.accessReason != "" {
-		attrs = append(attrs,
-			slog.String("caller_kind", rw.accessKind),
-			slog.String("access_reason", rw.accessReason),
-		)
-		spanAttrs = append(spanAttrs,
-			attribute.String("access.caller_kind", rw.accessKind),
-			attribute.String("access.reason", rw.accessReason),
-		)
+	if abort {
+		span.SetStatus(codes.Error, "panic")
 	}
-	if rw.opRef != "" {
-		if correlation.OperationRef(ctx) == "" {
-			attrs = append(attrs, slog.String("op_ref", rw.opRef))
-		}
-		spanAttrs = append(spanAttrs, attribute.String("operation.ref", rw.opRef))
-	}
-	if rw.opOutcome != "" {
-		attrs = append(attrs, slog.String("op_outcome", rw.opOutcome))
-		spanAttrs = append(spanAttrs, attribute.String("operation.outcome", rw.opOutcome))
-	}
-	if rw.degraded != "" {
-		attrs = append(attrs, slog.String("degraded", rw.degraded))
-		spanAttrs = append(spanAttrs, attribute.String("http.response.degraded", rw.degraded))
-	}
-	return attrs, spanAttrs
+	slog.LogAttrs(ctx, slog.LevelInfo, "http request", attrs...)
+	return abort
 }

@@ -21,10 +21,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zeromicro/go-zero/rest"
-	"github.com/zeromicro/go-zero/rest/pathvar"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/baggage"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -87,33 +88,32 @@ func config() local.Config {
 	}
 }
 
-func mounted(t *testing.T, ready func(context.Context) bool, routes ...rest.Route) http.HandlerFunc {
+func mounted(t *testing.T, ready func(context.Context) bool, register func(*http.ServeMux), opts ...web.Option) *web.Server {
 	t.Helper()
-	return mountConfig(t, config(), ready, routes...)
+	return mountConfig(t, config(), ready, register, opts...)
 }
 
-func mountConfig(t *testing.T, c local.Config, ready func(context.Context) bool, routes ...rest.Route) http.HandlerFunc {
+func mountConfig(t *testing.T, c local.Config, ready func(context.Context) bool, register func(*http.ServeMux), opts ...web.Option) *web.Server {
 	t.Helper()
-	server, err := web.New("test", c, ready)
+	mux := http.NewServeMux()
+	if register != nil {
+		register(mux)
+	}
+	allOpts := make([]web.Option, 0, len(opts)+1)
+	if ready != nil {
+		allOpts = append(allOpts, web.WithReady(ready))
+	}
+	allOpts = append(allOpts, opts...)
+	server, err := web.New(c.Server(), mux, allOpts...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return mountRoutes(t, server, routes...)
+	return server
 }
 
-func mountRoutes(t *testing.T, server *web.Server, routes ...rest.Route) http.HandlerFunc {
-	t.Helper()
-	server.Routes.AddRoutes(routes)
-	router, err := rest.NewServerless(server.Routes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return router.Serve
-}
-
-func get(serve http.HandlerFunc, path string) *httptest.ResponseRecorder {
+func get(h http.Handler, path string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
-	serve(w, httptest.NewRequest(http.MethodGet, path, http.NoBody))
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, http.NoBody))
 	return w
 }
 
@@ -125,15 +125,19 @@ func TestLocalServer(t *testing.T) {
 		checked = true
 		deadline, ok := ctx.Deadline()
 		return ok && time.Until(deadline) <= 250*time.Millisecond && ctx.Err() == nil
-	})
+	}, nil)
 	if get(serveReady, "/readyz").Code != 200 || !checked {
 		t.Fatal("readiness exceeded its separate 250 ms budget")
 	}
-	c.ListenOn = "0.0.0.0:8080"
-	if _, err := web.New("test", c, nil); err == nil {
-		t.Fatal("accepted a non-loopback listener")
+	if _, err := web.New(c.Server(), nil); err == nil {
+		t.Fatal("accepted nil handler")
 	}
-	if got := get(mounted(t, nil), "/readyz").Code; got != 200 {
+	bad := c
+	bad.ListenOn = "not-an-addr"
+	if _, err := web.New(bad.Server(), http.NewServeMux()); err == nil {
+		t.Fatal("accepted invalid listen address")
+	}
+	if got := get(mounted(t, nil, nil), "/readyz").Code; got != 200 {
 		t.Fatalf("local readiness returned %d", got)
 	}
 	peerReady := false
@@ -142,7 +146,7 @@ func TestLocalServer(t *testing.T) {
 			t.Fatal("unbounded readiness check")
 		}
 		return peerReady
-	})
+	}, nil)
 	checkProblem(t, get(serve, "/readyz"), 503, "unavailable")
 	if get(serve, "/livez").Code != 200 {
 		t.Fatal("peer failure affected liveness")
@@ -156,16 +160,16 @@ func TestLocalServer(t *testing.T) {
 func TestAdmissionHeldAcrossRoutesUntilHandlerReturns(t *testing.T) {
 	expired, release := make(chan struct{}), make(chan struct{})
 	done := make(chan *httptest.ResponseRecorder, 1)
-	serve := mounted(t, nil,
-		rest.Route{Method: "GET", Path: "/slow", Handler: func(w http.ResponseWriter, r *http.Request) {
+	serve := mounted(t, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("GET /slow", func(w http.ResponseWriter, r *http.Request) {
 			<-r.Context().Done()
 			close(expired)
 			<-release
-		}},
-		rest.Route{Method: "GET", Path: "/other", Handler: func(w http.ResponseWriter, r *http.Request) {
+		})
+		mux.HandleFunc("GET /other", func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
-		}},
-	)
+		})
+	})
 	go func() {
 		done <- get(serve, "/slow")
 	}()
@@ -176,25 +180,29 @@ func TestAdmissionHeldAcrossRoutesUntilHandlerReturns(t *testing.T) {
 		t.Fatal("handler did not receive a deadline")
 	}
 	w := get(serve, "/other")
+	ready := get(serve, "/readyz")
 	live := get(serve, "/livez")
 	close(release)
 	checkProblem(t, <-done, 500, "internal")
 	checkProblem(t, w, 503, "unavailable")
+	checkProblem(t, ready, 503, "unavailable")
 	if live.Code != 200 || get(serve, "/other").Code != 204 {
 		t.Fatal("liveness failed under load or admission did not recover")
 	}
 }
 
 func TestHandlerCanRejectBeforeBodyProcessing(t *testing.T) {
-	serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		web.Problem(w, 401)
-	}})
+	serve := mounted(t, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /{$}", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			web.Problem(w, 401)
+		})
+	})
 	body := strings.NewReader(strings.Repeat("x", 512))
 	r := httptest.NewRequest(http.MethodPost, "/", body)
 	r.Header.Set("Content-Encoding", "gzip")
 	w := httptest.NewRecorder()
-	serve(w, r)
+	serve.ServeHTTP(w, r)
 	checkProblem(t, w, 401, "unauthorized")
 	if body.Len() != 512 {
 		t.Fatal("body was read before authorization")
@@ -204,20 +212,22 @@ func TestHandlerCanRejectBeforeBodyProcessing(t *testing.T) {
 func TestCallerCancellationReachesHandler(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)
-	serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
-		if !web.Decode(w, r, config().MaxBytes, &input{}) {
-			t.Fatal("valid upload rejected")
-		}
-		w.Header().Set("Content-Length", "1")
-		w.Header().Set("X-Private", "secret")
-		cancel(errors.New("secret"))
-		if r.Context().Err() != context.Canceled {
-			t.Fatal("request lost its caller context")
-		}
-	}})
+	serve := mounted(t, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /{$}", func(w http.ResponseWriter, r *http.Request) {
+			if !web.Decode(w, r, config().MaxBytes, &input{}) {
+				t.Fatal("valid upload rejected")
+			}
+			w.Header().Set("Content-Length", "1")
+			w.Header().Set("X-Private", "secret")
+			cancel(errors.New("secret"))
+			if r.Context().Err() != context.Canceled {
+				t.Fatal("request lost its caller context")
+			}
+		})
+	})
 	logs := captureLogs(t)
 	w := httptest.NewRecorder()
-	serve(w, request("{}").WithContext(ctx))
+	serve.ServeHTTP(w, request("{}").WithContext(ctx))
 	checkProblem(t, w, 500, "internal")
 	if w.Header().Get("Content-Length") != "" || w.Header().Get("X-Private") != "" {
 		t.Fatal("cancellation published pending response headers")
@@ -291,28 +301,30 @@ func TestCancellationDuringBodyRead(t *testing.T) {
 }
 
 func TestDeadlinePreservesServiceResponse(t *testing.T) {
-	serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/:outcome", Handler: func(w http.ResponseWriter, r *http.Request) {
-		if !web.Decode(w, r, config().MaxBytes, &input{}) {
-			t.Fatal("valid upload rejected")
-		}
-		outcome := pathvar.Vars(r)["outcome"]
-		if outcome == "committed" {
-			w.WriteHeader(http.StatusAccepted)
-			_, _ = io.WriteString(w, "accepted")
-		}
-		<-r.Context().Done()
-		switch outcome {
-		case "success":
-			w.WriteHeader(http.StatusCreated)
-		case "unknown":
-			web.OutcomeUnknown(w)
-		}
-	}})
+	serve := mounted(t, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /{outcome}", func(w http.ResponseWriter, r *http.Request) {
+			if !web.Decode(w, r, config().MaxBytes, &input{}) {
+				t.Fatal("valid upload rejected")
+			}
+			outcome := r.PathValue("outcome")
+			if outcome == "committed" {
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = io.WriteString(w, "accepted")
+			}
+			<-r.Context().Done()
+			switch outcome {
+			case "success":
+				w.WriteHeader(http.StatusCreated)
+			case "unknown":
+				web.OutcomeUnknown(w)
+			}
+		})
+	})
 	upload := func(path string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		r := request("{}")
 		r.URL.Path = path
-		serve(w, r)
+		serve.ServeHTTP(w, r)
 		return w
 	}
 	if w := upload("/committed"); w.Code != http.StatusAccepted || w.Body.String() != "accepted" {
@@ -326,22 +338,26 @@ func TestDeadlinePreservesServiceResponse(t *testing.T) {
 }
 
 func TestEarlyHintsDoNotCommitFinalResponse(t *testing.T) {
-	server := httptest.NewTestServer(t, mounted(t, nil, rest.Route{Method: "GET", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusEarlyHints)
-		panic("private")
-	}}))
+	server := httptest.NewTestServer(t, mounted(t, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusEarlyHints)
+			panic("private")
+		})
+	}))
 	server.Start()
 	checkResponses(t, server, "GET / HTTP/1.1\r\nHost: local\r\n\r\n", wantReply{103, ""}, wantReply{500, "internal"})
 }
 
 func TestImplicitOKAfterEarlyHints(t *testing.T) {
 	recorder := recordSpans(t)
-	serve := mounted(t, nil, rest.Route{Method: "GET", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.RawQuery == "hints" {
-			w.WriteHeader(http.StatusEarlyHints)
-		}
-		_, _ = io.WriteString(w, "ready")
-	}})
+	serve := mounted(t, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.RawQuery == "hints" {
+				w.WriteHeader(http.StatusEarlyHints)
+			}
+			_, _ = io.WriteString(w, "ready")
+		})
+	})
 	if got := get(serve, "/").Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
 		t.Fatalf("ordinary implicit response lost content type: %q", got)
 	}
@@ -351,7 +367,7 @@ func TestImplicitOKAfterEarlyHints(t *testing.T) {
 	server.Start()
 	checkResponses(t, server, "GET /?hints HTTP/1.1\r\nHost: local\r\n\r\n", wantReply{103, ""}, wantReply{200, ""})
 	server.Close()
-	checkCompletion(t, logs.Bytes(), "GET", "/", 200, "", false)
+	checkCompletion(t, logs.Bytes(), "GET", "/{$}", 200, "", false)
 	spans := recorder.Ended()
 	if len(spans) != 1 {
 		t.Fatalf("got %d spans", len(spans))
@@ -367,14 +383,16 @@ func TestImplicitOKAfterEarlyHints(t *testing.T) {
 func TestPanicAfterCommitAbortsWithoutAppendingProblem(t *testing.T) {
 	for _, prefix := range []string{"", "partial"} {
 		t.Run("committed"+prefix, func(t *testing.T) {
-			serve := mounted(t, nil, rest.Route{Method: "GET", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
-				if prefix == "" {
-					w.WriteHeader(http.StatusOK)
-				} else {
-					_, _ = io.WriteString(w, prefix)
-				}
-				panic("private")
-			}})
+			serve := mounted(t, nil, func(mux *http.ServeMux) {
+				mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
+					if prefix == "" {
+						w.WriteHeader(http.StatusOK)
+					} else {
+						_, _ = io.WriteString(w, prefix)
+					}
+					panic("private")
+				})
+			})
 			w := httptest.NewRecorder()
 			defer func() {
 				got, ok := recover().(error)
@@ -382,7 +400,7 @@ func TestPanicAfterCommitAbortsWithoutAppendingProblem(t *testing.T) {
 					t.Fatal("committed response was not safely aborted")
 				}
 			}()
-			serve(w, httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+			serve.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", http.NoBody))
 		})
 	}
 }
@@ -412,59 +430,65 @@ type transparentWriter struct{ http.ResponseWriter }
 func (w transparentWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func TestTransparentWritersPreserveUploadAndProblemCode(t *testing.T) {
-	wrap := func(next http.HandlerFunc) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			next(transparentWriter{w}, r)
-		}
+	wrap := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(transparentWriter{w}, r)
+		})
 	}
-	routes := rest.WithMiddlewares([]rest.Middleware{wrap, wrap}, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.Handle("POST /{$}", wrap(wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if web.Decode(w, r, config().MaxBytes, &input{}) {
 			web.OutcomeUnknown(w)
 		}
-	}})
-	serve := mounted(t, nil, routes...)
+	}))))
+	serve, err := web.New(config().Server(), mux)
+	if err != nil {
+		t.Fatal(err)
+	}
 	logs := captureLogs(t)
 	w := httptest.NewRecorder()
-	serve(w, request("{}"))
+	serve.ServeHTTP(w, request("{}"))
 	checkProblem(t, w, 500, "outcome_unknown")
 	if w.Result().Header.Get("Connection") == "close" {
 		t.Error("closed connection after complete upload")
 	}
-	checkCompletion(t, logs.Bytes(), "POST", "/", 500, "outcome_unknown", false)
+	checkCompletion(t, logs.Bytes(), "POST", "/{$}", 500, "outcome_unknown", false)
 }
 
 func TestMountedRequestsLogOnlySafeFields(t *testing.T) {
-	serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/example/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
-		switch pathvar.Vars(r)["id"] {
-		case "unknown":
-			web.OutcomeUnknown(w)
-		case "unavailable":
-			web.Problem(w, 503)
-		case "dependency":
-			web.DependencyUnavailable(w)
-		case "broken":
-			w.Header().Set("Location", "/secret")
-			web.JSON(w, 201, brokenReply{}, "/secret")
-		default:
-			w.Header().Set("X-Private", "secret")
-			panic("secret")
-		}
-	}})
+	serve := mounted(t, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /example/{id}", func(w http.ResponseWriter, r *http.Request) {
+			switch r.PathValue("id") {
+			case "unknown":
+				web.OutcomeUnknown(w)
+			case "unavailable":
+				web.Problem(w, 503)
+			case "dependency":
+				web.DependencyUnavailable(w)
+			case "broken":
+				w.Header().Set("Location", "/secret")
+				web.JSON(w, 201, brokenReply{}, "/secret")
+			default:
+				w.Header().Set("X-Private", "secret")
+				panic("secret")
+			}
+		})
+	})
 	logs := captureLogs(t)
 	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
 	for _, tc := range []struct {
-		method, target, registered, route string
+		method, target, wantMethod, route string
 		status                            int
 		code                              string
 	}{
 		{"GET", "/livez?secret", "GET", "/livez", 200, ""},
-		{"GET", "/secret", "OTHER", "not_found", 404, "not_found"},
-		{"GET", "/example/secret", "OTHER", "method_not_allowed", 405, "method_not_allowed"},
-		{"POST", "/example/secret", "POST", "/example/:id", 500, "internal"},
-		{"POST", "/example/broken", "POST", "/example/:id", 500, "internal"},
-		{"POST", "/example/unknown", "POST", "/example/:id", 500, "outcome_unknown"},
-		{"POST", "/example/unavailable", "POST", "/example/:id", 503, "unavailable"},
-		{"POST", "/example/dependency", "POST", "/example/:id", 503, "dependency_unavailable"},
+		{"GET", "/secret?token=secret", "GET", "unmatched", 404, "not_found"},
+		{"GET", "/example/secret", "GET", "unmatched", 405, "method_not_allowed"},
+		{"POST", "/example/secret", "POST", "/example/{id}", 500, "internal"},
+		{"POST", "/example/broken", "POST", "/example/{id}", 500, "internal"},
+		{"POST", "/example/unknown", "POST", "/example/{id}", 500, "outcome_unknown"},
+		{"POST", "/example/unavailable", "POST", "/example/{id}", 503, "unavailable"},
+		{"POST", "/example/dependency", "POST", "/example/{id}", 503, "dependency_unavailable"},
 	} {
 		r := httptest.NewRequest(tc.method, tc.target, strings.NewReader("secret"))
 		r.Header.Set("Authorization", "secret")
@@ -472,8 +496,8 @@ func TestMountedRequestsLogOnlySafeFields(t *testing.T) {
 		r.Header.Set("Tracestate", "test=secret")
 		w := httptest.NewRecorder()
 		logs.Reset()
-		serve(w, r)
-		checkCompletion(t, logs.Bytes(), tc.registered, tc.route, tc.status, tc.code, false)
+		serve.ServeHTTP(w, r)
+		checkCompletion(t, logs.Bytes(), tc.wantMethod, tc.route, tc.status, tc.code, false)
 		if tc.status != http.StatusOK {
 			checkProblem(t, w, tc.status, tc.code)
 		} else if w.Code != tc.status {
@@ -501,7 +525,7 @@ func (unavailableExporter) Shutdown(context.Context) error { return nil }
 
 func recordSpans(t *testing.T, options ...sdktrace.TracerProviderOption) *tracetest.SpanRecorder {
 	t.Helper()
-	mounted(t, nil)
+	mounted(t, nil, nil)
 	return oteltest.RecordSpans(t, options...)
 }
 
@@ -510,14 +534,16 @@ func TestRecordedSpansExcludeUntrustedRequestData(t *testing.T) {
 	const marker = "private-marker"
 	logs := captureLogs(t)
 	var server http.Server
-	serve := mounted(t, nil, rest.Route{Method: "GET", Path: "/items/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("q") != marker || r.Header.Get("Authorization") != marker || r.Host != marker {
-			t.Error("observability changed the handler input")
-		}
-		overload := get(server.Handler.ServeHTTP, "/items/"+marker)
-		checkProblem(t, overload, 503, "unavailable")
-		web.JSON(w, 200, map[string]string{"email": marker}, "")
-	}})
+	serve := mounted(t, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("GET /items/{id}", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("q") != marker || r.Header.Get("Authorization") != marker || r.Host != marker {
+				t.Error("observability changed the handler input")
+			}
+			overload := get(server.Handler, "/items/"+marker)
+			checkProblem(t, overload, 503, "unavailable")
+			web.JSON(w, 200, map[string]string{"email": marker}, "")
+		})
+	})
 	server.Handler = serve
 	web.ConfigureServerForTest(&server, config().Server())
 	for _, tc := range []struct {
@@ -544,8 +570,8 @@ func TestRecordedSpansExcludeUntrustedRequestData(t *testing.T) {
 		}
 		if tc.status == 405 {
 			spans := recorder.Ended()[spanStart:]
-			if len(spans) != 1 || spans[0].Name() != "method_not_allowed" {
-				t.Fatal("expected one method_not_allowed span")
+			if len(spans) != 1 || spans[0].Name() != "HTTP unmatched" {
+				t.Fatalf("expected one unmatched span, got %v", spans)
 			}
 			entries := logs.String()[logStart:]
 			if strings.Count(entries, "http request") != 1 || !strings.Contains(entries, spans[0].SpanContext().SpanID().String()) {
@@ -562,8 +588,111 @@ func TestRecordedSpansExcludeUntrustedRequestData(t *testing.T) {
 	}
 	for _, span := range spans {
 		if strings.Contains(fmt.Sprint(span.Name(), span.Attributes(), span.Status(), span.Events()), marker) {
-			t.Error("found private marker in recorded span")
+			t.Errorf("found private marker in recorded span %q: %v", span.Name(), span.Attributes())
 		}
+	}
+}
+
+func TestOtelHTTPMetricsCardinalityAndErrorType(t *testing.T) {
+	discardLogs(t)
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(
+		sdkmetric.WithView(local.MetricViews()...),
+		sdkmetric.WithReader(reader),
+	)
+	t.Cleanup(func() { _ = mp.Shutdown(context.WithoutCancel(t.Context())) })
+
+	spanRecorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spanRecorder))
+	t.Cleanup(func() { _ = tp.Shutdown(context.WithoutCancel(t.Context())) })
+
+	c := config()
+	c.MaxConcurrent = 2
+	serve := mountConfig(t, c, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /items/{id}", func(w http.ResponseWriter, r *http.Request) {
+			switch r.PathValue("id") {
+			case "ok":
+				web.JSON(w, http.StatusCreated, map[string]string{"status": "ok"}, "/items/ok")
+			case "unknown":
+				web.OutcomeUnknown(w)
+			case "dep":
+				web.DependencyUnavailable(w)
+			case "mismatch":
+				web.PayloadMismatch(w)
+			}
+		})
+	}, web.WithMeterProvider(mp), web.WithTracerProvider(tp))
+
+	for _, tc := range []struct {
+		method, target string
+		wantStatus     int
+	}{
+		{http.MethodPost, "/items/ok?token=secret-value", http.StatusCreated},
+		{http.MethodPost, "/items/unknown", http.StatusInternalServerError},
+		{http.MethodPost, "/items/dep", http.StatusServiceUnavailable},
+		{http.MethodPost, "/items/mismatch", http.StatusUnprocessableEntity},
+		{http.MethodGet, "/secret-unmatched/123", http.StatusNotFound},
+		{http.MethodGet, "/livez", http.StatusOK},
+		{http.MethodGet, "/readyz", http.StatusOK},
+	} {
+		r := httptest.NewRequest(tc.method, tc.target, http.NoBody)
+		r.Host = "secret-host.example"
+		w := httptest.NewRecorder()
+		serve.ServeHTTP(w, r)
+		if w.Code != tc.wantStatus {
+			t.Fatalf("%s %s = %d, want %d", tc.method, tc.target, w.Code, tc.wantStatus)
+		}
+	}
+
+	byName := oteltest.CollectMetrics(t, reader)
+	durMetric, ok := byName["http.server.request.duration"]
+	if !ok {
+		t.Fatalf("missing http.server.request.duration metric (got %v)", byName)
+	}
+	hist, ok := durMetric.Data.(metricdata.Histogram[float64])
+	if !ok {
+		t.Fatalf("unexpected histogram data type %T", durMetric.Data)
+	}
+
+	allowedKeys := map[attribute.Key]bool{
+		"http.request.method":       true,
+		"http.route":                true,
+		"http.response.status_code": true,
+		"error.type":                true,
+	}
+	seen := map[string]uint64{}
+	for _, dp := range hist.DataPoints {
+		for _, kv := range dp.Attributes.ToSlice() {
+			if !allowedKeys[kv.Key] {
+				t.Errorf("view failed to strip attribute %q=%v", kv.Key, kv.Value)
+			}
+			if strings.Contains(kv.Value.String(), "secret") {
+				t.Errorf("secret leaked into metric attribute %q=%v", kv.Key, kv.Value)
+			}
+		}
+		method, _ := dp.Attributes.Value("http.request.method")
+		route, _ := dp.Attributes.Value("http.route")
+		status, _ := dp.Attributes.Value("http.response.status_code")
+		errType, _ := dp.Attributes.Value("error.type")
+		key := fmt.Sprintf("%s|%s|%d|%s", method.AsString(), route.AsString(), status.AsInt64(), errType.AsString())
+		seen[key] += dp.Count
+	}
+
+	for _, want := range []string{
+		"POST|/items/{id}|201|",
+		"POST|/items/{id}|500|outcome_unknown",
+		"POST|/items/{id}|503|dependency_unavailable",
+		"POST|/items/{id}|422|idempotency_payload_mismatch",
+		"GET|unmatched|404|not_found",
+		"GET|/livez|200|",
+		"GET|/readyz|200|",
+	} {
+		if seen[want] != 1 {
+			t.Errorf("metric point %q count = %d, want 1 (all: %v)", want, seen[want], seen)
+		}
+	}
+	if len(spanRecorder.Ended()) != 7 {
+		t.Fatalf("custom TracerProvider recorded %d spans, want 7", len(spanRecorder.Ended()))
 	}
 }
 
@@ -586,22 +715,24 @@ func TestResetDuringJSONResponse(t *testing.T) {
 	entered := make(chan struct{})
 	c := config()
 	c.TimeoutMillis = 2000
-	serve := mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/items/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
-		if !web.Decode(w, r, c.MaxBytes, &input{}) {
-			t.Error("valid upload rejected")
-			return
-		}
-		close(entered)
-		<-r.Context().Done()
-		if r.Context().Err() != context.Canceled {
-			t.Error("did not observe TCP disconnect")
-		}
-		web.JSON(w, 201, map[string]string{"email": "hidden@example.test", "payload": strings.Repeat("x", 64<<10)}, "/items/private-location")
-	}})
+	serve := mountConfig(t, c, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /items/{id}", func(w http.ResponseWriter, r *http.Request) {
+			if !web.Decode(w, r, c.MaxBytes, &input{}) {
+				t.Error("valid upload rejected")
+				return
+			}
+			close(entered)
+			<-r.Context().Done()
+			if r.Context().Err() != context.Canceled {
+				t.Error("did not observe TCP disconnect")
+			}
+			web.JSON(w, 201, map[string]string{"email": "hidden@example.test", "payload": strings.Repeat("x", 64<<10)}, "/items/private-location")
+		})
+	})
 	var probe writeProbe
 	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		probe.ResponseWriter = w
-		serve(&probe, r)
+		serve.ServeHTTP(&probe, r)
 	}))
 	web.ConfigureServerForTest(server.Config, c.Server())
 	server.Start()
@@ -629,16 +760,16 @@ func TestResetDuringJSONResponse(t *testing.T) {
 	if probe.calls != 1 || probe.err == nil {
 		t.Fatalf("got %d writes, expected a single failed write", probe.calls)
 	}
-	checkCompletion(t, logs.Bytes(), "POST", "/items/:id", 201, "", true)
+	checkCompletion(t, logs.Bytes(), "POST", "/items/{id}", 201, "", true)
 	spans := recorder.Ended()
-	if len(spans) != 1 || spans[0].Name() != "/items/:id" {
-		t.Fatal("missing span for interrupted request")
+	if len(spans) != 1 || spans[0].Name() != "POST /items/{id}" {
+		t.Fatalf("missing span for interrupted request: %v", spans)
 	}
 	span := spans[0]
 	observed := fmt.Sprint(logs.String(), span.Name(), span.Attributes(), span.Status(), span.Events())
 	for _, private := range []string{"private-", "hidden@example.test", "127.0.0.1", "write tcp", "broken pipe", "connection reset"} {
 		if strings.Contains(observed, private) {
-			t.Error("private data in telemetry after disconnect")
+			t.Errorf("private data %q in telemetry after disconnect: %s", private, observed)
 		}
 	}
 }
@@ -665,24 +796,26 @@ func TestUploadAfterAccessCheck(t *testing.T) {
 			entered, release := make(chan struct{}), make(chan struct{})
 			releaseOnce := sync.OnceFunc(func() { close(release) })
 			var operations atomic.Int32
-			server := httptest.NewTestServer(t, mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
-				close(entered)
-				select {
-				case <-release:
-				case <-r.Context().Done():
-					t.Error("context expired during access check")
-					return
-				}
-				deadline, ok := r.Context().Deadline()
-				if !ok || r.Context().Err() != nil {
-					t.Error("missing or expired deadline before reading")
-				}
-				t.Logf("remaining before read: %s", time.Until(deadline))
-				if web.Decode(w, r, c.MaxBytes, &input{}) {
-					operations.Add(1)
-					w.WriteHeader(http.StatusCreated)
-				}
-			}}))
+			server := httptest.NewTestServer(t, mountConfig(t, c, nil, func(mux *http.ServeMux) {
+				mux.HandleFunc("POST /{$}", func(w http.ResponseWriter, r *http.Request) {
+					close(entered)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						t.Error("context expired during access check")
+						return
+					}
+					deadline, ok := r.Context().Deadline()
+					if !ok || r.Context().Err() != nil {
+						t.Error("missing or expired deadline before reading")
+					}
+					t.Logf("remaining before read: %s", time.Until(deadline))
+					if web.Decode(w, r, c.MaxBytes, &input{}) {
+						operations.Add(1)
+						w.WriteHeader(http.StatusCreated)
+					}
+				})
+			}))
 			web.ConfigureServerForTest(server.Config, c.Server())
 			server.Start()
 			t.Cleanup(releaseOnce)
@@ -710,15 +843,14 @@ func TestUploadAfterAccessCheck(t *testing.T) {
 func TestParentReadDeadline(t *testing.T) {
 	c := config()
 	c.TimeoutMillis = 2000
-	api, err := web.NewNoStore("test", c, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewTestServer(t, mountRoutes(t, api, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
-		if web.Decode(w, r, c.MaxBytes, &input{}) {
-			t.Error("accepted incomplete upload")
-		}
-	}}))
+	api := mountConfig(t, c, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /{$}", func(w http.ResponseWriter, r *http.Request) {
+			if web.Decode(w, r, c.MaxBytes, &input{}) {
+				t.Error("accepted incomplete upload")
+			}
+		})
+	}, web.WithNoStore())
+	server := httptest.NewTestServer(t, api)
 	web.ConfigureServerForTest(server.Config, c.Server())
 	serve := server.Config.Handler
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -734,11 +866,13 @@ func TestParentReadDeadline(t *testing.T) {
 }
 
 func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
-	serve := mounted(t, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
-		if web.Decode(w, r, config().MaxBytes, &input{}) {
-			<-r.Context().Done()
-		}
-	}})
+	serve := mounted(t, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /{$}", func(w http.ResponseWriter, r *http.Request) {
+			if web.Decode(w, r, config().MaxBytes, &input{}) {
+				<-r.Context().Done()
+			}
+		})
+	})
 	server := httptest.NewTestServer(t, serve)
 	web.ConfigureServerForTest(server.Config, config().Server())
 	if server.Config.ReadHeaderTimeout <= 0 || server.Config.ReadTimeout <= 0 || server.Config.WriteTimeout <= server.Config.ReadTimeout ||
@@ -757,27 +891,22 @@ func TestSlowUploadStopsBeforeWriteDeadline(t *testing.T) {
 	checkResponses(t, server, request+"}", wantReply{500, "internal"})
 }
 
-func TestAllowUsesCleanedPathAndAllRegisteredMethods(t *testing.T) {
-	serve := mounted(t, nil,
-		rest.Route{Method: "POST", Path: "/input", Handler: http.NotFound},
-		rest.Route{Method: "PUT", Path: "/input/", Handler: http.NotFound},
-		rest.Route{Method: "GET", Path: "/items/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.WriteString(w, pathvar.Vars(r)["id"])
-		}},
-		rest.Route{Method: "PATCH", Path: "/items/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
+func TestAllowAndMethodNotAllowedContracts(t *testing.T) {
+	serve := mounted(t, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("GET /items/{id}", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, r.PathValue("id"))
+		})
+		mux.HandleFunc("PATCH /items/{id}", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Allow", "GET")
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			_, _ = io.WriteString(w, "handler rejection")
-		}},
-	)
-	w := get(serve, "/alias/../input/")
-	checkProblem(t, w, 405, "method_not_allowed")
-	checkAllow(t, w.Header(), "POST", "PUT")
+		})
+	})
 
 	rejected := httptest.NewRecorder()
-	serve(rejected, httptest.NewRequest(http.MethodDelete, "/items/42", http.NoBody))
+	serve.ServeHTTP(rejected, httptest.NewRequest(http.MethodDelete, "/items/42", http.NoBody))
 	checkProblem(t, rejected, 405, "method_not_allowed")
-	checkAllow(t, rejected.Header(), "GET", "PATCH")
+	checkAllow(t, rejected.Header(), "GET", "HEAD", "PATCH")
 	checkProblem(t, get(serve, "/items/42/extra"), 404, "not_found")
 	if w := get(serve, "/items/42"); w.Code != 200 || w.Body.String() != "42" {
 		t.Errorf("GET returned %d %q", w.Code, w.Body)
@@ -790,7 +919,7 @@ func TestAllowUsesCleanedPathAndAllRegisteredMethods(t *testing.T) {
 		method, body string
 		allow        []string
 	}{
-		{"DELETE", rejected.Body.String(), []string{"GET", "PATCH"}},
+		{"DELETE", rejected.Body.String(), []string{"GET", "HEAD", "PATCH"}},
 		{"PATCH", "handler rejection", []string{"GET"}},
 	} {
 		req, err := http.NewRequestWithContext(t.Context(), tc.method, server.URL+"/items/42", http.NoBody)
@@ -833,19 +962,21 @@ func TestRejectedUploadReleasesConnection(t *testing.T) {
 	c.TimeoutMillis = 2000
 	var watchAddr atomic.Pointer[string]
 	closed := make(chan struct{})
-	server := httptest.NewTestServer(t, mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/protected", Handler: func(w http.ResponseWriter, r *http.Request) {
-		switch r.Header.Get("Authorization") {
-		case "":
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			web.Problem(w, http.StatusUnauthorized)
-		case "Bearer denied":
-			web.Problem(w, http.StatusForbidden)
-		case "Bearer unavailable":
-			web.DependencyUnavailable(w)
-		default:
-			web.Problem(w, http.StatusBadRequest)
-		}
-	}}))
+	server := httptest.NewTestServer(t, mountConfig(t, c, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /protected", func(w http.ResponseWriter, r *http.Request) {
+			switch r.Header.Get("Authorization") {
+			case "":
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				web.Problem(w, http.StatusUnauthorized)
+			case "Bearer denied":
+				web.Problem(w, http.StatusForbidden)
+			case "Bearer unavailable":
+				web.DependencyUnavailable(w)
+			default:
+				web.Problem(w, http.StatusBadRequest)
+			}
+		})
+	}))
 	web.ConfigureServerForTest(server.Config, c.Server())
 	server.Config.ConnState = func(conn net.Conn, state http.ConnState) {
 		if state == http.StateClosed {
@@ -883,9 +1014,11 @@ func TestRejectedUploadReleasesConnection(t *testing.T) {
 func TestImplicitResponseBeforeUpload(t *testing.T) {
 	c := config()
 	c.TimeoutMillis = 2000
-	server := httptest.NewTestServer(t, mountConfig(t, c, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "ready")
-	}}))
+	server := httptest.NewTestServer(t, mountConfig(t, c, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /{$}", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "ready")
+		})
+	}))
 	web.ConfigureServerForTest(server.Config, c.Server())
 	server.Start()
 	conn := connect(t, server)
@@ -903,12 +1036,14 @@ func TestImplicitResponseBeforeUpload(t *testing.T) {
 }
 
 func TestRejectionAfterUploadKeepsConnection(t *testing.T) {
-	server := httptest.NewTestServer(t, mounted(t, nil, rest.Route{Method: "POST", Path: "/", Handler: func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusEarlyHints)
-		if web.Decode(w, r, config().MaxBytes, &input{}) {
-			web.Problem(w, http.StatusForbidden)
-		}
-	}}))
+	server := httptest.NewTestServer(t, mounted(t, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /{$}", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusEarlyHints)
+			if web.Decode(w, r, config().MaxBytes, &input{}) {
+				web.Problem(w, http.StatusForbidden)
+			}
+		})
+	}))
 	web.ConfigureServerForTest(server.Config, config().Server())
 	server.Start()
 	conn := connect(t, server)
@@ -997,11 +1132,13 @@ func TestHTTPTraceparentPropagationBoundaries(t *testing.T) {
 		gotSC      trace.SpanContext
 		gotBaggage string
 	)
-	serve := mounted(t, nil, rest.Route{Method: http.MethodGet, Path: "/trace", Handler: func(w http.ResponseWriter, r *http.Request) {
-		gotSC = trace.SpanContextFromContext(r.Context())
-		gotBaggage = baggage.FromContext(r.Context()).String()
-		w.WriteHeader(http.StatusNoContent)
-	}})
+	serve := mounted(t, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("GET /trace", func(w http.ResponseWriter, r *http.Request) {
+			gotSC = trace.SpanContextFromContext(r.Context())
+			gotBaggage = baggage.FromContext(r.Context()).String()
+			w.WriteHeader(http.StatusNoContent)
+		})
+	})
 	configured := http.Server{Handler: serve}
 	web.ConfigureServerForTest(&configured, config().Server())
 
@@ -1026,7 +1163,7 @@ func TestHTTPTraceparentPropagationBoundaries(t *testing.T) {
 
 	recorder.Reset()
 	w = httptest.NewRecorder()
-	serve(w, newReq())
+	serve.ServeHTTP(w, newReq())
 	if gotSC.TraceID().String() != incomingTrace || gotSC.TraceState().Len() != 0 || gotBaggage != "" ||
 		!strings.HasPrefix(w.Header().Get("Traceparent"), "00-"+incomingTrace+"-") || len(recorder.Ended()) != 1 {
 		t.Fatalf("mounted traceparent propagation: sc=%+v baggage=%q header=%q spans=%d", gotSC, gotBaggage, w.Header().Get("Traceparent"), len(recorder.Ended()))
@@ -1036,7 +1173,7 @@ func TestHTTPTraceparentPropagationBoundaries(t *testing.T) {
 	otel.SetTracerProvider(noop.NewTracerProvider())
 	t.Cleanup(func() { otel.SetTracerProvider(prev) })
 	w = httptest.NewRecorder()
-	serve(w, httptest.NewRequest(http.MethodGet, "/trace", http.NoBody))
+	serve.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/trace", http.NoBody))
 	if vals := w.Header().Values("Traceparent"); len(vals) != 0 {
 		t.Fatalf("emitted traceparent without valid span: %v", vals)
 	}
@@ -1047,32 +1184,32 @@ func TestErrorHeaderBoundaries(t *testing.T) {
 	discardLogs(t)
 	c := config()
 	c.TimeoutMillis = 200
-	serve := mountConfig(t, c, nil,
-		rest.Route{Method: http.MethodPost, Path: "/panic", Handler: func(w http.ResponseWriter, r *http.Request) {
+	serve := mountConfig(t, c, nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /panic", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("X-Private", "secret")
 			w.Header().Set("Location", "/secret")
 			w.Header().Set("Allow", "GET")
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			panic("secret")
-		}},
-		rest.Route{Method: http.MethodPost, Path: "/problem", Handler: func(w http.ResponseWriter, r *http.Request) {
+		})
+		mux.HandleFunc("POST /problem", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Location", "/secret")
 			w.Header().Set("Allow", "GET")
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			web.Problem(w, http.StatusForbidden)
-		}},
-		rest.Route{Method: http.MethodPost, Path: "/marshal", Handler: func(w http.ResponseWriter, r *http.Request) {
+		})
+		mux.HandleFunc("POST /marshal", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("X-Private", "secret")
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			web.JSON(w, http.StatusCreated, brokenReply{}, "/secret")
-		}},
-		rest.Route{Method: http.MethodPost, Path: "/timeout", Handler: func(w http.ResponseWriter, r *http.Request) {
+		})
+		mux.HandleFunc("POST /timeout", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Private", "secret")
 			w.Header().Set("Location", "/secret")
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			_ = web.Decode(w, r, c.MaxBytes, &input{})
-		}},
-	)
+		})
+	})
 
 	for _, tc := range []struct {
 		path   string
@@ -1085,7 +1222,7 @@ func TestErrorHeaderBoundaries(t *testing.T) {
 	} {
 		recorder.Reset()
 		w := httptest.NewRecorder()
-		serve(w, httptest.NewRequest(http.MethodPost, tc.path, http.NoBody))
+		serve.ServeHTTP(w, httptest.NewRequest(http.MethodPost, tc.path, http.NoBody))
 		checkProblem(t, w, tc.status, tc.code)
 		h := w.Result().Header
 		if h.Get("Traceparent") == "" {
@@ -1135,15 +1272,17 @@ func TestNewProtectedTrustAndHealthProbeBoundaries(t *testing.T) {
 		MaxConcurrent:      2,
 	}
 	var authCalls atomic.Int32
-	auth := web.Auth{
-		Ready: func(context.Context) bool { return true },
-		Middleware: func(next http.HandlerFunc) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				authCalls.Add(1)
-				web.Problem(w, http.StatusUnauthorized)
+	authMW := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authCalls.Add(1)
+			if r.Header.Get("Authorization") == "Bearer ok" {
+				next.ServeHTTP(w, r.WithContext(r.Context()))
+				return
 			}
-		},
+			web.Problem(w, http.StatusUnauthorized)
+		})
 	}
+	authReady := func(context.Context) bool { return true }
 
 	for _, tc := range []struct {
 		name  string
@@ -1156,19 +1295,20 @@ func TestNewProtectedTrustAndHealthProbeBoundaries(t *testing.T) {
 		{"dir_as_key", web.TLS{CertFile: validFiles.CertFile, KeyFile: dir}},
 	} {
 		t.Run("trust/"+tc.name, func(t *testing.T) {
-			if _, err := web.NewProtected(t.Context(), "protected", httpsCfg, tc.files, auth, nil); !errors.Is(err, web.ErrTrust) {
-				t.Fatalf("NewProtected(%s) = %v, want ErrTrust", tc.name, err)
+			if _, err := web.New(httpsCfg, http.NewServeMux(), web.WithTLS(tc.files), web.WithAuth(t.Context(), authMW, authReady)); !errors.Is(err, web.ErrTrust) {
+				t.Fatalf("New(%s) = %v, want ErrTrust", tc.name, err)
 			}
 		})
 	}
 
-	srv, err := web.NewProtected(t.Context(), "protected", httpsCfg, validFiles, auth, nil)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /items/{id}", func(w http.ResponseWriter, r *http.Request) {
+		web.JSON(w, http.StatusOK, map[string]string{"id": r.PathValue("id")}, "")
+	})
+	logs := captureLogs(t)
+	srv, err := web.New(httpsCfg, mux, web.WithTLS(validFiles), web.WithAuth(t.Context(), authMW, authReady))
 	if err != nil {
-		t.Fatalf("NewProtected(valid) = %v", err)
-	}
-	routes, err := rest.NewServerless(srv.Routes)
-	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("New(valid) = %v", err)
 	}
 
 	for _, tc := range []struct {
@@ -1187,12 +1327,9 @@ func TestNewProtectedTrustAndHealthProbeBoundaries(t *testing.T) {
 	} {
 		t.Run("probe_bypass/"+tc.method+"_"+tc.target, func(t *testing.T) {
 			req := httptest.NewRequest(tc.method, "https://example.test"+tc.target, http.NoBody)
-			if web.IsHealthProbe(req) {
-				t.Fatalf("IsHealthProbe(%s %s) = true, want false", tc.method, tc.target)
-			}
 			before := authCalls.Load()
 			w := httptest.NewRecorder()
-			routes.Serve(w, req)
+			srv.ServeHTTP(w, req)
 			if w.Code != http.StatusUnauthorized || authCalls.Load() != before+1 {
 				t.Fatalf("%s %s bypassed auth: status=%d authCalls=%d", tc.method, tc.target, w.Code, authCalls.Load()-before)
 			}
@@ -1201,16 +1338,23 @@ func TestNewProtectedTrustAndHealthProbeBoundaries(t *testing.T) {
 
 	for _, path := range []string{"/livez", "/readyz"} {
 		req := httptest.NewRequest(http.MethodGet, "https://example.test"+path, http.NoBody)
-		if !web.IsHealthProbe(req) {
-			t.Fatalf("IsHealthProbe(GET %s) = false, want true", path)
-		}
 		before := authCalls.Load()
 		w := httptest.NewRecorder()
-		routes.Serve(w, req)
+		srv.ServeHTTP(w, req)
 		if w.Code != http.StatusOK || authCalls.Load() != before {
 			t.Fatalf("GET %s failed health probe: status=%d authCalls=%d", path, w.Code, authCalls.Load()-before)
 		}
 	}
+
+	logs.Reset()
+	authed := httptest.NewRequest(http.MethodGet, "https://example.test/items/42", http.NoBody)
+	authed.Header.Set("Authorization", "Bearer ok")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, authed)
+	if w.Code != http.StatusOK {
+		t.Fatalf("authenticated GET /items/42 = %d, want 200", w.Code)
+	}
+	checkCompletion(t, logs.Bytes(), http.MethodGet, "/items/{id}", http.StatusOK, "", false)
 }
 
 type flushErrWriter struct {
@@ -1224,10 +1368,6 @@ func TestResponseControllerFlush(t *testing.T) {
 	_ = recordSpans(t)
 	logs := captureLogs(t)
 
-	api, err := web.NewNoStore("flush-test", config(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var flushErr atomic.Pointer[error]
 	storeErr := func(err error) {
 		flushErr.Store(&err)
@@ -1240,27 +1380,27 @@ func TestResponseControllerFlush(t *testing.T) {
 		}
 		return *ptr
 	}
-	serve := mountRoutes(t, api,
-		rest.Route{Method: http.MethodGet, Path: "/implicit", Handler: func(w http.ResponseWriter, _ *http.Request) {
+	serve := mountConfig(t, config(), nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("GET /implicit", func(w http.ResponseWriter, _ *http.Request) {
 			storeErr(http.NewResponseController(w).Flush())
-		}},
-		rest.Route{Method: http.MethodGet, Path: "/accepted", Handler: func(w http.ResponseWriter, _ *http.Request) {
+		})
+		mux.HandleFunc("GET /accepted", func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusAccepted)
 			_, _ = io.WriteString(w, "chunk")
 			storeErr(http.NewResponseController(w).Flush())
-		}},
-		rest.Route{Method: http.MethodGet, Path: "/unsupported", Handler: func(w http.ResponseWriter, _ *http.Request) {
+		})
+		mux.HandleFunc("GET /unsupported", func(w http.ResponseWriter, _ *http.Request) {
 			err := http.NewResponseController(w).Flush()
 			storeErr(err)
 			w.WriteHeader(http.StatusCreated)
-		}},
-	)
+		})
+	}, web.WithNoStore())
 
 	t.Run("implicit_ok_sets_final_headers", func(t *testing.T) {
 		flushErr.Store(nil)
 		logs.Reset()
 		w := httptest.NewRecorder()
-		serve(w, httptest.NewRequest(http.MethodGet, "/implicit", http.NoBody))
+		serve.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/implicit", http.NoBody))
 		if got := loadErr(t); got != nil {
 			t.Fatalf("Flush() = %v, want nil", got)
 		}
@@ -1280,7 +1420,7 @@ func TestResponseControllerFlush(t *testing.T) {
 		flushErr.Store(nil)
 		logs.Reset()
 		w := httptest.NewRecorder()
-		serve(w, httptest.NewRequest(http.MethodGet, "/accepted", http.NoBody))
+		serve.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/accepted", http.NoBody))
 		if got := loadErr(t); got != nil {
 			t.Fatalf("Flush() = %v, want nil", got)
 		}
@@ -1298,7 +1438,7 @@ func TestResponseControllerFlush(t *testing.T) {
 		logs.Reset()
 		boom := errors.New("flush broken pipe")
 		rec := httptest.NewRecorder()
-		serve(&flushErrWriter{ResponseWriter: rec, err: boom}, httptest.NewRequest(http.MethodGet, "/implicit", http.NoBody))
+		serve.ServeHTTP(&flushErrWriter{ResponseWriter: rec, err: boom}, httptest.NewRequest(http.MethodGet, "/implicit", http.NoBody))
 		if got := loadErr(t); !errors.Is(got, boom) {
 			t.Fatalf("Flush() = %v, want %v", got, boom)
 		}
@@ -1309,7 +1449,7 @@ func TestResponseControllerFlush(t *testing.T) {
 		flushErr.Store(nil)
 		logs.Reset()
 		rec := httptest.NewRecorder()
-		serve(struct{ http.ResponseWriter }{rec}, httptest.NewRequest(http.MethodGet, "/unsupported", http.NoBody))
+		serve.ServeHTTP(struct{ http.ResponseWriter }{rec}, httptest.NewRequest(http.MethodGet, "/unsupported", http.NoBody))
 		if got := loadErr(t); !errors.Is(got, http.ErrNotSupported) {
 			t.Fatalf("Flush() = %v, want ErrNotSupported", got)
 		}
@@ -1327,20 +1467,18 @@ func TestResponseControllerFlush(t *testing.T) {
 
 		c := config()
 		c.TimeoutMillis = 2000
-		streamAPI, err := web.NewNoStore("stream-test", c, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		streamServe := mountRoutes(t, streamAPI, rest.Route{Method: http.MethodGet, Path: "/stream", Handler: func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.WriteString(w, "first\n")
-			err := http.NewResponseController(w).Flush()
-			streamFlushErr.Store(&err)
-			close(flushedChunk)
-			select {
-			case <-releaseStream:
-			case <-r.Context().Done():
-			}
-		}})
+		streamServe := mountConfig(t, c, nil, func(mux *http.ServeMux) {
+			mux.HandleFunc("GET /stream", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, "first\n")
+				err := http.NewResponseController(w).Flush()
+				streamFlushErr.Store(&err)
+				close(flushedChunk)
+				select {
+				case <-releaseStream:
+				case <-r.Context().Done():
+				}
+			})
+		}, web.WithNoStore())
 		server := httptest.NewTestServer(t, streamServe)
 		web.ConfigureServerForTest(server.Config, c.Server())
 		server.Start()

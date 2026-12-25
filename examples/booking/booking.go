@@ -3,6 +3,7 @@ package booking
 import (
 	"context"
 	"errors"
+	"net/http"
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
@@ -51,15 +52,11 @@ func NewAPI(cfg APIConfig) (*web.Server, error) {
 		return nil, err
 	}
 	accessSQL, afterReserve := deliveryHooks(cfg.Delivery)
-	server, err := web.NewNoStore("booking-api", cfg.Config, func(ctx context.Context) bool {
-		return auth.Ready(ctx) && svc.CheckReservationAccess(ctx, cfg.Pool, accessSQL) == nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	server.Routes.Use(auth.Middleware)
-	handler.RegisterHandlers(server.Routes, newServiceContext(cfg.Pool, cfg.Config.MaxBytes, afterReserve))
-	return server, nil
+	mux := http.NewServeMux()
+	handler.RegisterHandlers(mux, newServiceContext(cfg.Pool, cfg.Config.MaxBytes, afterReserve))
+	return web.New(cfg.Config.Server(), auth(mux), web.WithNoStore(), web.WithReady(func(ctx context.Context) bool {
+		return cfg.Trust.Ready(ctx) == nil && svc.CheckReservationAccess(ctx, cfg.Pool, accessSQL) == nil
+	}))
 }
 
 func NewProtectedAPI(ctx context.Context, cfg ProtectedAPIConfig) (*web.Server, error) {
@@ -83,14 +80,15 @@ func NewProtectedAPI(ctx context.Context, cfg ProtectedAPIConfig) (*web.Server, 
 	if err := svc.CheckReservationAccess(ctx, cfg.Pool, accessSQL); err != nil {
 		return nil, err
 	}
-	server, err := web.NewProtected(ctx, "booking-api", cfg.Server, cfg.TLS, auth,
-		func(ctx context.Context) bool { return svc.CheckReservationAccess(ctx, cfg.Pool, accessSQL) == nil },
+	mux := http.NewServeMux()
+	handler.RegisterHandlers(mux, newServiceContext(cfg.Pool, cfg.Server.MaxBytes, afterReserve))
+	return web.New(
+		cfg.Server,
+		mux,
+		web.WithTLS(cfg.TLS),
+		web.WithAuth(ctx, auth, func(ctx context.Context) bool { return cfg.Trust.Ready(ctx) == nil }),
+		web.WithReady(func(ctx context.Context) bool { return svc.CheckReservationAccess(ctx, cfg.Pool, accessSQL) == nil }),
 	)
-	if err != nil {
-		return nil, err
-	}
-	handler.RegisterHandlers(server.Routes, newServiceContext(cfg.Pool, cfg.Server.MaxBytes, afterReserve))
-	return server, nil
 }
 
 func deliveryHooks(delivery *Delivery) (string, func(context.Context, pgx.Tx, string) error) {

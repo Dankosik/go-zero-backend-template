@@ -7,18 +7,14 @@ tests:
   - name: normal_traffic_and_caller_access_refusals_do_not_alert
     interval: 1m
     input_series:
-      - series: 'http_server_requests_total{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="201"}'
+      - series: 'http_server_request_duration_seconds_count{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="201"}'
         values: '0+10x10'
-      - series: 'http_server_requests_total{job="invitations", instance="a1", http_request_method="GET", http_route="/readyz", http_response_status_code="200"}'
+      - series: 'http_server_request_duration_seconds_count{job="invitations", instance="a1", http_request_method="GET", http_route="/readyz", http_response_status_code="200"}'
         values: '0+4x10'
-      - series: 'http_server_requests_total{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="401", error_type="unauthorized"}'
+      - series: 'http_server_request_duration_seconds_count{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="401", error_type="unauthorized"}'
         values: '0+2x10'
-      - series: 'http_server_requests_total{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="403", error_type="forbidden"}'
+      - series: 'http_server_request_duration_seconds_count{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="403", error_type="forbidden"}'
         values: '0+2x10'
-      - series: 'access_decisions_total{job="invitations", instance="a1", caller_kind="user", access_reason="action_denied"}'
-        values: '0+2x10'
-      - series: 'access_decisions_total{job="invitations", instance="a1", caller_kind="user", access_reason="allowed"}'
-        values: '0+10x10'
       - series: 'rpc_server_calls_total{job="invitations-rpc", instance="r1", rpc_service="invitations.v1.InvitationsService", rpc_method="Create", rpc_grpc_status_code="OK", access_reason="allowed"}'
         values: '0+5x10'
       - series: 'rpc_server_calls_total{job="invitations-rpc", instance="r1", rpc_service="invitations.v1.InvitationsService", rpc_method="Create", rpc_grpc_status_code="PermissionDenied", access_reason="action_denied"}'
@@ -78,7 +74,7 @@ tests:
     input_series:
       - series: 'db_commit_outcomes_total{job="invitations", instance="a1", db_outcome="outcome_unknown"}'
         values: '0 0 1 1 1 1 1 1 1 1 1 1'
-      - series: 'http_server_requests_total{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="500", error_type="outcome_unknown"}'
+      - series: 'http_server_request_duration_seconds_count{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="500", error_type="outcome_unknown"}'
         values: '0 0 1 1 1 1 1 1 1 1 1 1'
     alert_rule_test:
       - eval_time: 1m
@@ -161,13 +157,13 @@ tests:
   - name: http_overload_vs_dependency_vs_access_source_and_readiness
     interval: 1m
     input_series:
-      - series: 'http_server_requests_total{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="503", error_type="unavailable"}'
+      - series: 'http_server_request_duration_seconds_count{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="503", error_type="unavailable"}'
         values: '0 0 2 4 4 4 4 4 4 4 4 4 4'
-      - series: 'http_server_requests_total{job="invitations", instance="a2", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="503", error_type="dependency_unavailable"}'
+      - series: 'http_server_request_duration_seconds_count{job="invitations", instance="a2", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="503", error_type="dependency_unavailable"}'
         values: '0 0 3 6 6 6 6 6 6 6 6 6 6'
-      - series: 'http_server_requests_total{job="invitations", instance="a2", http_request_method="GET", http_route="/readyz", http_response_status_code="503", error_type="unavailable"}'
+      - series: 'http_server_request_duration_seconds_count{job="invitations", instance="a2", http_request_method="GET", http_route="/readyz", http_response_status_code="503", error_type="unavailable"}'
         values: '0 0 2 4 4 4 4 4 4 4 4 4 4'
-      - series: 'access_decisions_total{job="invitations", instance="a2", caller_kind="unknown", access_reason="source_unavailable"}'
+      - series: 'auth_source_errors_total{job="invitations", instance="a2", access_reason="source_unavailable"}'
         values: '0 0 3 6 6 6 6 6 6 6 6 6 6'
     alert_rule_test:
       - eval_time: 1m
@@ -342,9 +338,9 @@ tests:
         values: '_ _ 1 1 1 1 1 1 1 1 _ _ _ _ _ _ 1 1 1'
       - series: 'db_pool_acquire_canceled_total{job="invitations", instance="a1", db_pool_role="app"}'
         values: '_ _ 1 1 1 1 1 1 1 1 _ _ _ _ _ _ 1 1 1'
-      - series: 'http_server_requests_total{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="500", error_type="outcome_unknown"}'
+      - series: 'http_server_request_duration_seconds_count{job="invitations", instance="a1", http_request_method="POST", http_route="/v1/invitations", http_response_status_code="500", error_type="outcome_unknown"}'
         values: '_ _ 1 1 1 1 1 1 1 1 _ _ _ _ _ _ 1 1 1'
-      - series: 'http_server_requests_total{job="invitations", instance="a1", http_request_method="GET", http_route="/readyz", http_response_status_code="503", error_type="unavailable"}'
+      - series: 'http_server_request_duration_seconds_count{job="invitations", instance="a1", http_request_method="GET", http_route="/readyz", http_response_status_code="503", error_type="unavailable"}'
         values: '_ _ 1 1 1 1 1 1 1 1 _ _ _ _ _ _ 1 1 1'
       - series: 'jobs_attempts_total{job="invitations-jobs", instance="w1", job_queue="mail", job_kind="mail_send_v1", job_outcome="failed", job_exhausted="true"}'
         values: '_ _ 1 1 1 1 1 1 1 1 _ _ _ _ _ _ 1 1 1'

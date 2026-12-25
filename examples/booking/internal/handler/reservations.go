@@ -12,7 +12,6 @@ import (
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/web"
 )
@@ -20,7 +19,6 @@ import (
 func employee(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (svc.Staff, bool) {
 	id, err := s.Customer(r.Context())
 	if errors.Is(err, pgx.ErrNoRows) {
-		web.ObserveAccess(w, local.CallerUser, local.AccessActionDenied)
 		web.Problem(w, http.StatusForbidden)
 		return svc.Staff{}, false
 	}
@@ -30,7 +28,6 @@ func employee(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (sv
 	}
 	member, err := svc.OfficeStaff(r.Context(), s.Pool, id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		web.ObserveAccess(w, local.CallerUser, local.AccessActionDenied)
 		web.Problem(w, http.StatusForbidden)
 		return svc.Staff{}, false
 	}
@@ -42,21 +39,19 @@ func employee(w http.ResponseWriter, r *http.Request, s *svc.ServiceContext) (sv
 }
 
 func GetReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
-	bind := web.Bind[types.GetReservationRequest]()
 	return func(w http.ResponseWriter, r *http.Request) {
 		member, ok := employee(w, r, s)
-		var req types.GetReservationRequest
-		if !ok || !bind(w, r, 0, &req) {
+		if !ok || !web.NoBody(w, r) {
 			return
 		}
-		id, valid := strict.ParseUUID(req.ID)
+		rawID := r.PathValue("id")
+		id, valid := strict.ParseUUID(rawID)
 		if !valid || r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 {
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
 		room, err := svc.GetReservation(r.Context(), s.Pool, member, id)
 		if errors.Is(err, pgx.ErrNoRows) {
-			web.ObserveAccess(w, local.CallerUser, local.AccessResourceDenied)
 			web.Problem(w, http.StatusNotFound)
 			return
 		}
@@ -64,8 +59,7 @@ func GetReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 			problem(w, r, err)
 			return
 		}
-		web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
-		web.JSON(w, http.StatusOK, types.Reservation{ID: req.ID, Room: room}, "")
+		web.JSON(w, http.StatusOK, types.Reservation{ID: rawID, Room: room}, "")
 	}
 }
 
@@ -73,12 +67,10 @@ func CreateReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := identity.Caller(r.Context())
 		if !ok {
-			web.ObserveAccess(w, local.CallerUnknown, local.AccessMissingCaller)
 			web.Problem(w, http.StatusInternalServerError)
 			return
 		}
 		if !caller.HasScope("booking.read") || !caller.HasScope("booking.write") {
-			web.ObserveAccess(w, local.CallerUser, local.AccessActionDenied)
 			web.Problem(w, http.StatusForbidden)
 			return
 		}
@@ -108,7 +100,6 @@ func CreateReservationHandler(s *svc.ServiceContext) http.HandlerFunc {
 			problem(w, r, err)
 			return
 		}
-		web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
 		web.JSON(w, http.StatusCreated, types.Created{ID: id}, "/v1/reservations/"+id)
 	}
 }
@@ -117,19 +108,14 @@ func problem(w http.ResponseWriter, r *http.Request, err error) {
 	kind, _ := postgres.Classify(r.Context(), err)
 	switch {
 	case errors.Is(err, postgres.ErrCommitUnknown):
-		web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
 		web.OutcomeUnknown(w)
 	case errors.Is(err, identity.ErrInvalid):
-		web.ObserveAccess(w, local.CallerUnknown, local.AccessMissingCaller)
 		web.Problem(w, http.StatusUnauthorized)
 	case errors.Is(err, svc.ErrRoomDenied):
-		web.ObserveAccess(w, local.CallerUser, local.AccessActionDenied)
 		web.Problem(w, http.StatusForbidden)
 	case errors.Is(err, svc.ErrOccupied):
-		web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
 		web.Problem(w, http.StatusConflict)
 	case errors.Is(err, idempotency.ErrMismatch):
-		web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
 		web.PayloadMismatch(w)
 	case errors.Is(err, context.DeadlineExceeded) || kind == postgres.Timeout:
 		web.Problem(w, http.StatusGatewayTimeout)

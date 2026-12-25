@@ -1,42 +1,16 @@
-"""Reproduce the example bindings. Discard editable goctl scaffolds."""
+"""Reproduce generated example bindings."""
 
 import argparse
-import json
 import os
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 EXAMPLES = Path("examples")
-HTTP = ("internal/handler/routes.go", "internal/types/types.go")
-RPC = EXAMPLES / "rpc"
 
 
-def bindings(stage, http_only):
-    mod = json.loads(subprocess.check_output(["go", "mod", "edit", "-json"]))
-    module, version = mod["Module"]["Path"], mod["Go"]
-    (stage / "go.mod").write_text(f"module {module}\ngo {version}\n")
-    work = stage / "go.work"
-    work.write_text(f"go {version}\nuse .\n")
-    env = dict(os.environ, HOME=str(stage), TMPDIR=str(stage), GOWORK=str(work))
-
-    def goctl(source, *args):
-        (stage / source.parent).mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, stage / source)
-        subprocess.run(["goctl", *args], cwd=stage, env=env, check=True)
-
+def bindings(stage):
     files = {}
-    for api in sorted(EXAMPLES.rglob("*.api")):
-        if api.parent / HTTP[0] in files:
-            raise SystemExit(f"Multiple HTTP contracts in {api.parent}")
-        goctl(api, "api", "go", "--api", api, "--dir", api.parent)
-        for name in HTTP:
-            path = api.parent / name
-            files[path] = (stage / path).read_bytes()
-    if http_only:
-        return files
-
     for template in sorted(EXAMPLES.rglob("buf.gen.yaml")):
         root = template.parent
         out = stage / "buf" / root
@@ -49,49 +23,19 @@ def bindings(stage, http_only):
             if not path.is_relative_to("gen") and not path.is_relative_to("internal/gen"):
                 raise SystemExit(f"Unexpected binding {path} from {template}")
             files[root / path] = file.read_bytes()
-
-    proto = RPC / "api/proto"
-    rates = proto / "rates/v1/rates.proto"
-    if rates.exists() or (RPC / "rates").exists():
-        # goctl otherwise tries to install missing tools during a check.
-        for tool in ("protoc", "protoc-gen-go", "protoc-gen-go-grpc"):
-            if not shutil.which(tool):
-                raise SystemExit(f"Missing {tool} on PATH")
-        gen = RPC / "gen"
-        (stage / gen).mkdir(parents=True)
-        (stage / RPC / "rates").mkdir()
-        option = f"module={module}/{gen}"
-        goctl(
-            rates,
-            "rpc",
-            "protoc",
-            rates,
-            f"--proto_path={proto}",
-            f"--go_out={gen}",
-            f"--go_opt={option}",
-            f"--go-grpc_out={gen}",
-            f"--go-grpc_opt={option}",
-            f"--zrpc_out={RPC}/rates",
-            "--client=false",
-        )
-        dispatch = RPC / "rates/internal/server/ratesserviceserver.go"
-        files[dispatch] = (stage / dispatch).read_bytes()
     return files
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["generate", "check"])
-    parser.add_argument("surface", nargs="?", choices=["http"])
     args = parser.parse_args()
-    http_only = args.surface == "http"
     with tempfile.TemporaryDirectory() as temp:
-        files = bindings(Path(temp).resolve(), http_only)
+        files = bindings(Path(temp).resolve())
 
-    for pattern in HTTP if http_only else (*HTTP, "gen/**/*.go"):
-        for path in EXAMPLES.rglob(pattern):
-            if path not in files:
-                raise SystemExit(f"Review unexpected binding {path}")
+    for path in EXAMPLES.rglob("gen/**/*.go"):
+        if path not in files:
+            raise SystemExit(f"Review unexpected binding {path}")
     changes = {}
     for path, data in files.items():
         if path.resolve() != Path.cwd() / path:

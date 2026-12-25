@@ -125,7 +125,6 @@ func Run(ctx context.Context, c Config, delivery *booking.Delivery) error {
 		_ = tel.Shutdown(500 * time.Millisecond)
 		if server != nil {
 			fmt.Fprintln(os.Stderr, "booking phase=logger_closing")
-			server.Routes.Stop()
 		}
 	}()
 	trust, err = identity.OpenTrust(c.Identity.TrustSource)

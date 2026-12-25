@@ -82,7 +82,7 @@ func (l *lab) copyInvitations(t *testing.T, profile string) {
 	t.Helper()
 	platform := []string{"endpoint", "regfile", "runtime", "secretfile", "tlsroots", "telemetry", "web", "postgres", "idempotency", "identity/bearer"}
 	product := []string{"cmd", "internal", "migrations"}
-	files := []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql", productService + "/verify.sql", productService + "/invitations.api"}
+	files := []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql", productService + "/verify.sql"}
 	switch profile {
 	case "jobs":
 		product = append(product, "jobs")
@@ -116,30 +116,12 @@ func CanInviteEmail(email string) bool {
 		(!strings.Contains(local, "+") || strings.HasSuffix(local, "+invite"))
 }
 `))
-	api := service + "/invitations.api"
-	const request = "type CreateInvitationRequest {"
-	original := read(t, api)
+	typesFile := service + "/internal/types/types.go"
+	const request = "type CreateInvitationRequest struct {"
+	original := read(t, typesFile)
 	if bytes.Count(original, []byte(request)) != 1 {
-		t.Fatal("expected one creation request in the Invitations contract")
+		t.Fatal("expected one creation request in the Invitations types")
 	}
-	spec := bytes.Replace(original, []byte(request), []byte(request+"\n    Source *string `json:\"source,optional\"`"), 1)
-	write(t, api, spec)
-	stage, err := filepath.EvalSymlinks(t.TempDir())
-	check(t, err)
-	write(t, stage+"/invitations.api", spec)
-	parsed, err := modfile.Parse("go.mod", read(t, filepath.Join(service, "..", "..", "go.mod")), nil)
-	check(t, err)
-	stageMod := &modfile.File{}
-	check(t, stageMod.AddModuleStmt(parsed.Module.Mod.Path))
-	if parsed.Go != nil {
-		check(t, stageMod.AddGoStmt(parsed.Go.Version))
-	}
-	formatted, err := stageMod.Format()
-	check(t, err)
-	write(t, filepath.Join(stage, "go.mod"), formatted)
-	run(t, stage, "go", "work", "init", ".")
-	run(t, stage, "env", "HOME="+stage, "TMPDIR="+stage, "GOWORK="+stage+"/go.work", "goctl", "api", "go", "--api", "invitations.api", "--dir", productService)
-	for _, name := range []string{"handler/routes.go", "types/types.go"} {
-		write(t, service+"/internal/"+name, read(t, stage+"/"+productService+"/internal/"+name))
-	}
+	updated := bytes.Replace(original, []byte(request), []byte(request+"\n\tSource *string `json:\"source,omitempty\"`"), 1)
+	write(t, typesFile, updated)
 }

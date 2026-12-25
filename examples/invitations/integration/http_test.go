@@ -15,8 +15,6 @@ import (
 	"testing"
 	"uuid"
 
-	"github.com/zeromicro/go-zero/rest"
-
 	"example.com/backend/examples/invitations/internal/handler"
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/internal/types"
@@ -46,14 +44,17 @@ func (b observedBody) Read(p []byte) (int, error) {
 func mountInvitations(t *testing.T, service *svc.ServiceContext, ready func(context.Context) bool, reads *atomic.Int32) *httptest.Server {
 	t.Helper()
 	cfg := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", MaxConcurrent: 2, MaxBytes: service.MaxBytes, TimeoutMillis: 2000}
-	server, err := web.NewNoStore("invitations", cfg, ready)
-	check(t, err)
-	handler.RegisterHandlers(server.Routes, service)
-	router, err := rest.NewServerless(server.Routes)
+	mux := http.NewServeMux()
+	handler.RegisterHandlers(mux, service)
+	opts := []web.Option{web.WithNoStore()}
+	if ready != nil {
+		opts = append(opts, web.WithReady(ready))
+	}
+	server, err := web.New(cfg.Server(), mux, opts...)
 	check(t, err)
 	s := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = observedBody{r.Body, reads}
-		router.Serve(w, r)
+		server.ServeHTTP(w, r)
 	}))
 	s.Start()
 	return s

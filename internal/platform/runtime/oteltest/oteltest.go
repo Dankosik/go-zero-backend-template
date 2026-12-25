@@ -10,6 +10,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	"example.com/backend/internal/platform/runtime"
 )
 
 const shutdownTimeout = 5 * time.Second
@@ -49,7 +51,10 @@ func RecordSpans(t testing.TB, opts ...sdktrace.TracerProviderOption) *tracetest
 func RecordMetrics(t testing.TB) *sdkmetric.ManualReader {
 	t.Helper()
 	reader := sdkmetric.NewManualReader()
-	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	provider := sdkmetric.NewMeterProvider(
+		sdkmetric.WithView(local.MetricViews()...),
+		sdkmetric.WithReader(reader),
+	)
 	prev := otel.GetMeterProvider()
 	otel.SetMeterProvider(provider)
 	t.Cleanup(func() {

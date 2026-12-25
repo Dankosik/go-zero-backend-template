@@ -146,7 +146,7 @@ func CanInviteEmail(email string) bool {
 			t.Fatal("missing drained users_done phase in v1 logs")
 		}
 		requireHTTPEvent(t, logs, httpLogEvent{
-			Status: 500, Code: "outcome_unknown", CallerKind: "user", AccessReason: "allowed",
+			Status: 500, Code: "outcome_unknown",
 			OpRef: refB, OpOutcome: "unknown",
 		})
 		requirePostgresOpEvent(t, logs, refB, "commit", "outcome_unknown")
@@ -162,9 +162,9 @@ func CanInviteEmail(email string) bool {
 	stop(t, v2)
 	v2Logs := i.output(t, v2)
 	for _, want := range []httpLogEvent{
-		{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refB, OpOutcome: "replayed"},
-		{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refC, OpOutcome: "created"},
-		{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refD, OpOutcome: "created"},
+		{Status: 201, OpRef: refB, OpOutcome: "replayed"},
+		{Status: 201, OpRef: refC, OpOutcome: "created"},
+		{Status: 201, OpRef: refD, OpOutcome: "created"},
 	} {
 		requireHTTPEvent(t, v2Logs, want)
 	}
@@ -174,10 +174,10 @@ func CanInviteEmail(email string) bool {
 		stop(t, v1Again)
 		v1Logs := i.output(t, v1Again)
 		for _, want := range []httpLogEvent{
-			{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refA, OpOutcome: "replayed"},
-			{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refB, OpOutcome: "replayed"},
-			{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refC, OpOutcome: "replayed"},
-			{Status: 403, Code: "forbidden", CallerKind: "user", AccessReason: "resource_denied", OpRef: refD, OpOutcome: "denied"},
+			{Status: 201, OpRef: refA, OpOutcome: "replayed"},
+			{Status: 201, OpRef: refB, OpOutcome: "replayed"},
+			{Status: 201, OpRef: refC, OpOutcome: "replayed"},
+			{Status: 403, Code: "forbidden", OpRef: refD, OpOutcome: "denied"},
 		} {
 			requireHTTPEvent(t, v1Logs, want)
 		}
@@ -187,7 +187,7 @@ func CanInviteEmail(email string) bool {
 		stop(t, v2Recovered)
 		v2RecoveredLogs := i.output(t, v2Recovered)
 		requireHTTPEvent(t, v2RecoveredLogs, httpLogEvent{
-			Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: refD, OpOutcome: "replayed",
+			Status: 201, OpRef: refD, OpOutcome: "replayed",
 		})
 	})
 

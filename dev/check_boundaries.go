@@ -204,6 +204,7 @@ func isBannedModule(path string) bool {
 		"github.com/modern-go/concurrent",
 		"github.com/modern-go/reflect2",
 		"github.com/pkg/errors",
+		"github.com/zeromicro/go-zero",
 		"go.uber.org/zap",
 	)
 }
@@ -239,7 +240,7 @@ func checkGoComments(path string, data []byte) error {
 	var errs []error
 	for _, group := range f.Comments {
 		for _, comment := range group.List {
-			if allowedGoComment(comment.Text, comment.Pos() < f.Package) {
+			if allowedGoComment(comment.Text) {
 				continue
 			}
 			pos := fset.Position(comment.Pos())
@@ -249,11 +250,8 @@ func checkGoComments(path string, data []byte) error {
 	return errors.Join(errs...)
 }
 
-func allowedGoComment(text string, beforePackage bool) bool {
-	if strings.HasPrefix(text, "//go:") || strings.HasPrefix(text, "//nolint:") {
-		return true
-	}
-	return beforePackage && (strings.HasPrefix(text, "// Code scaffolded by goctl.") || strings.HasPrefix(text, "// goctl "))
+func allowedGoComment(text string) bool {
+	return strings.HasPrefix(text, "//go:") || strings.HasPrefix(text, "//nolint:")
 }
 
 func isServingCommand(from string) bool {

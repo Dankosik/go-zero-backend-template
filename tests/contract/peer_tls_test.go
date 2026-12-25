@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -163,15 +162,11 @@ func TestProtectedPeer(t *testing.T) {
 	}
 	files := peerFiles(dir, "quotes.test")
 	conn := dial(t, files, "server.test")
-	probes, err := web.New("caller", c, func(ctx context.Context) bool { return rpcclient.Ready(ctx, conn) })
+	probes, err := web.New(c.Server(), http.NotFoundHandler(), web.WithReady(func(ctx context.Context) bool { return rpcclient.Ready(ctx, conn) }))
 	if err != nil {
 		t.Fatal(err)
 	}
-	router, err := rest.NewServerless(probes.Routes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	api.Config.Handler = http.HandlerFunc(router.Serve)
+	api.Config.Handler = probes
 	api.Start()
 	t.Cleanup(api.Close)
 	client := ratesv1.NewRatesServiceClient(conn)

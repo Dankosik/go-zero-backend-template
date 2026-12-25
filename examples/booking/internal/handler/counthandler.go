@@ -5,7 +5,6 @@ import (
 
 	"example.com/backend/examples/booking/internal/svc"
 	"example.com/backend/examples/booking/internal/types"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -24,7 +23,6 @@ func CountHandler(service *svc.ServiceContext) http.HandlerFunc {
 			problem(w, r, err)
 			return
 		}
-		web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
 		web.JSON(w, http.StatusOK, types.ReservationCount{Count: count}, "")
 	}
 }

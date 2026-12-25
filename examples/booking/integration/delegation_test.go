@@ -205,7 +205,6 @@ func serveBookingPortalChild(t *testing.T) {
 		Ready:      func(ctx context.Context) bool { return rpcclient.Ready(ctx, conn) },
 	}, trust, ex, bookingv1.NewBookingServiceClient(conn))
 	check(t, err)
-	defer server.Routes.Stop()
 	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	check(t, server.Serve(runCtx))

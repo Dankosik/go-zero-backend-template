@@ -3,7 +3,6 @@
 package adoption_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -74,12 +73,8 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 
 	serviceDir := filepath.Join(dir, standaloneProductApp)
 	check(t, os.CopyFS(serviceDir, os.DirFS(filepath.Join(root, "examples", "standalone"))))
-	for _, generated := range []string{"internal/handler/routes.go", "internal/types/types.go"} {
-		check(t, os.Remove(filepath.Join(serviceDir, generated)))
-	}
 
 	rewriteProductModule(t, dir, module, "example.com/backend/examples/standalone", module+"/"+standaloneProductApp)
-	regenerateStandaloneBindings(t, dir, module)
 	assertNoTemplateReferences(t, dir)
 
 	run(t, dir, "go", "mod", "tidy")
@@ -224,6 +219,7 @@ func assertStandaloneCommandDependencies(t *testing.T, full, selected *adoptedSt
 	forbiddenModules := []string{
 		"example.com/backend",
 		"example.com/backend/",
+		"github.com/zeromicro/go-zero",
 		"github.com/jackc/pgx/v5",
 		"github.com/pressly/goose/v3",
 		"github.com/riverqueue/",
@@ -338,38 +334,6 @@ func rewriteProductModule(t *testing.T, dir, module string, moves ...string) {
 		}
 		return nil
 	}))
-}
-
-func regenerateStandaloneBindings(t *testing.T, dir, module string) {
-	t.Helper()
-	stage, err := filepath.EvalSymlinks(t.TempDir())
-	check(t, err)
-	spec := read(t, filepath.Join(dir, standaloneProductApp, "standalone.api"))
-	write(t, filepath.Join(stage, standaloneProductApp, "standalone.api"), spec)
-
-	parsed, err := modfile.Parse("go.mod", read(t, filepath.Join(dir, "go.mod")), nil)
-	check(t, err)
-	stageMod := &modfile.File{}
-	check(t, stageMod.AddModuleStmt(parsed.Module.Mod.Path))
-	if parsed.Go != nil {
-		check(t, stageMod.AddGoStmt(parsed.Go.Version))
-	}
-	formatted, err := stageMod.Format()
-	check(t, err)
-	write(t, filepath.Join(stage, "go.mod"), formatted)
-	run(t, stage, "go", "work", "init", ".")
-	run(t, stage, "env", "HOME="+stage, "TMPDIR="+stage, "GOWORK="+stage+"/go.work",
-		"goctl", "api", "go", "--api", standaloneProductApp+"/standalone.api", "--dir", standaloneProductApp)
-
-	routesPath := filepath.Join(dir, standaloneProductApp, "internal", "handler", "routes.go")
-	typesPath := filepath.Join(dir, standaloneProductApp, "internal", "types", "types.go")
-	routes := read(t, filepath.Join(stage, standaloneProductApp, "internal", "handler", "routes.go"))
-	types := read(t, filepath.Join(stage, standaloneProductApp, "internal", "types", "types.go"))
-	if !bytes.Contains(routes, []byte(module+"/"+standaloneProductApp+"/internal/svc")) {
-		t.Fatalf("regenerated routes.go missing product import %s:\n%s", module, routes)
-	}
-	write(t, routesPath, routes)
-	write(t, typesPath, types)
 }
 
 func assertNoTemplateReferences(t *testing.T, dir string) {

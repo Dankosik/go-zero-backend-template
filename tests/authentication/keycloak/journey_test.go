@@ -16,7 +16,6 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/browser-confirm"
 	"example.com/backend/internal/platform/identity/bearer"
@@ -55,9 +54,7 @@ func mount(t *testing.T, k *realm, db *pgxpool.Pool, key []byte) replica {
 	c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 32, MaxBytes: 4096}
 	server, err := browserconfirm.New(c, cfg, trust, pool)
 	check(t, err)
-	router, err := rest.NewServerless(server.Routes)
-	check(t, err)
-	return replica{http.HandlerFunc(router.Serve), trust, pool}
+	return replica{server, trust, pool}
 }
 
 func (app replica) session(cookie string) int {
@@ -75,7 +72,7 @@ func (app replica) bearer(t *testing.T, token string, want int) {
 	r := httptest.NewRequest(http.MethodGet, "/v1/read", http.NoBody)
 	r.Header.Set("Authorization", "Bearer "+token)
 	w := httptest.NewRecorder()
-	auth.Middleware(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })(w, r)
+	auth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })).ServeHTTP(w, r)
 	if w.Code != want {
 		t.Fatalf("Bearer HTTP %d, want %d", w.Code, want)
 	}

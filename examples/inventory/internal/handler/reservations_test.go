@@ -9,8 +9,6 @@ import (
 	"testing"
 	"uuid"
 
-	"github.com/zeromicro/go-zero/rest"
-
 	"example.com/backend/examples/inventory/internal/handler"
 	"example.com/backend/examples/inventory/internal/stock"
 	"example.com/backend/internal/platform/idempotency"
@@ -18,20 +16,13 @@ import (
 
 func mount(t *testing.T, auth handler.Authenticate) http.HandlerFunc {
 	t.Helper()
-	server, err := rest.NewServer(rest.RestConf{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler.Register(server, stock.Store{
+	mux := http.NewServeMux()
+	handler.Register(mux, stock.Store{
 		Authorize: func(context.Context, idempotency.RowQuerier, stock.Actor, stock.Action, stock.Reservation) error {
 			return nil
 		},
 	}, 4096, auth)
-	router, err := rest.NewServerless(server)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return router.Serve
+	return mux.ServeHTTP
 }
 
 func expectProblem(t *testing.T, w *httptest.ResponseRecorder, wantStatus int, wantCode string) {

@@ -16,20 +16,42 @@ import (
 )
 
 type httpLogEvent struct {
-	Msg          string `json:"msg"`
-	Status       int    `json:"status"`
-	Code         string `json:"code"`
-	CallerKind   string `json:"caller_kind"`
-	AccessReason string `json:"access_reason"`
-	OpRef        string `json:"op_ref"`
-	OpOutcome    string `json:"op_outcome"`
+	Msg       string `json:"msg"`
+	Status    int    `json:"status"`
+	Code      string `json:"code"`
+	TraceID   string `json:"trace_id"`
+	SpanID    string `json:"span_id"`
+	OpRef     string `json:"op_ref"`
+	OpOutcome string `json:"op_outcome"`
 }
 
 func requireHTTPEvent(t *testing.T, logs string, want httpLogEvent) {
 	t.Helper()
+	var events []httpLogEvent
 	for line := range strings.Lines(logs) {
 		var got httpLogEvent
-		if json.Unmarshal([]byte(line), &got) != nil || got.Msg != "http request" {
+		if json.Unmarshal([]byte(line), &got) == nil {
+			events = append(events, got)
+		}
+	}
+	needsOp := want.OpRef != "" || want.OpOutcome != ""
+	opSpans := map[string]bool{}
+	if needsOp {
+		for _, got := range events {
+			if got.Msg != "create invitation" {
+				continue
+			}
+			if want.OpRef != "" && got.OpRef != want.OpRef {
+				continue
+			}
+			if want.OpOutcome != "" && got.OpOutcome != want.OpOutcome {
+				continue
+			}
+			opSpans[got.TraceID+"|"+got.SpanID] = true
+		}
+	}
+	for _, got := range events {
+		if got.Msg != "http request" {
 			continue
 		}
 		if want.Status != 0 && got.Status != want.Status {
@@ -38,16 +60,7 @@ func requireHTTPEvent(t *testing.T, logs string, want httpLogEvent) {
 		if want.Code != "" && got.Code != want.Code {
 			continue
 		}
-		if want.CallerKind != "" && got.CallerKind != want.CallerKind {
-			continue
-		}
-		if want.AccessReason != "" && got.AccessReason != want.AccessReason {
-			continue
-		}
-		if want.OpRef != "" && got.OpRef != want.OpRef {
-			continue
-		}
-		if want.OpOutcome != "" && got.OpOutcome != want.OpOutcome {
+		if needsOp && !opSpans[got.TraceID+"|"+got.SpanID] {
 			continue
 		}
 		return
@@ -203,8 +216,8 @@ func (i *invitations) faults(t *testing.T) {
 			Operation:   "invitations.create",
 			Key:         "30000000-0000-4000-8000-000000000003",
 		}.Ref()
-		requireHTTPEvent(t, logs, httpLogEvent{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: ref, OpOutcome: "created"})
-		requireHTTPEvent(t, logs, httpLogEvent{Status: 201, CallerKind: "user", AccessReason: "allowed", OpRef: ref, OpOutcome: "replayed"})
+		requireHTTPEvent(t, logs, httpLogEvent{Status: 201, OpRef: ref, OpOutcome: "created"})
+		requireHTTPEvent(t, logs, httpLogEvent{Status: 201, OpRef: ref, OpOutcome: "replayed"})
 		requirePostgresOpEvent(t, logs, ref, "write", "ok")
 		requirePostgresOpEvent(t, logs, ref, "commit", "ok")
 		if i.psql(t, "invitations", "SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE usename='invitations_app')") != "t" {

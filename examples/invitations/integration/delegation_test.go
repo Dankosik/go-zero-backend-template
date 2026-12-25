@@ -246,7 +246,6 @@ func servePortalChild(t *testing.T) {
 		Ready:      func(ctx context.Context) bool { return rpcclient.Ready(ctx, conn) },
 	}, trust, ex, invitationsv1.NewInvitationsServiceClient(conn))
 	check(t, err)
-	defer server.Routes.Stop()
 	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	check(t, server.Serve(runCtx))

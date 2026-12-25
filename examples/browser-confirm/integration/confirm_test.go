@@ -18,7 +18,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/browser-confirm"
 	"example.com/backend/examples/browser-confirm/internal/handler"
@@ -174,13 +173,6 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			server, err = web.NewNoStore("browser-confirm", c, func(ctx context.Context) bool {
-				return svc.Ready(ctx, pool)
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			authSrv.Register(server.Routes)
 			handlerPool := pool
 			if handlerTracer != nil {
 				hCfg := pool.Config()
@@ -191,13 +183,19 @@ func TestInvitationsReadyAndConfirmBoundaries(t *testing.T) {
 				}
 				t.Cleanup(handlerPool.Close)
 			}
-			handler.RegisterHandlers(server.Routes, &svc.ServiceContext{Pool: handlerPool, MaxBytes: c.MaxBytes})
+			mux := http.NewServeMux()
+			handler.RegisterHandlers(mux, &svc.ServiceContext{Pool: handlerPool, MaxBytes: c.MaxBytes})
+			server, err = web.New(c.Server(), authSrv.Handler(mux),
+				web.WithNoStore(),
+				web.WithReady(func(ctx context.Context) bool {
+					return svc.Ready(ctx, pool)
+				}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
-		router, err := rest.NewServerless(server.Routes)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return http.HandlerFunc(router.Serve), idp, pool
+		return server, idp, pool
 	}
 	login := func(t *testing.T, api http.Handler, idp *identitytest.Provider) (*http.Cookie, string) {
 		t.Helper()

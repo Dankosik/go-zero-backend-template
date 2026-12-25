@@ -33,7 +33,6 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	files := []string{
 		"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql",
 		productService + "/verify.sql",
-		productService + "/invitations.api",
 		productService + "/events/buf.gen.yaml",
 		productService + "/events/verify.sql",
 		productService + "/rpc/buf.gen.yaml",

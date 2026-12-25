@@ -21,7 +21,6 @@ import (
 	"uuid"
 
 	"github.com/cenkalti/backoff/v7"
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/browser-confirm"
 	"example.com/backend/internal/platform/identity/browser"
@@ -251,12 +250,7 @@ func testLocalLogoutInvalidatesInFlightBrowserCallback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			s, err := web.New("paused", local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 4, MaxBytes: 4096}, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			paused.Register(s.Routes)
-			router, err := rest.NewServerless(s.Routes)
+			s, err := web.New(local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 4, MaxBytes: 4096}.Server(), paused.Handler(http.NotFoundHandler()))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -268,7 +262,7 @@ func testLocalLogoutInvalidatesInFlightBrowserCallback(t *testing.T) {
 			callback := f.idp.Authorize(t, location, "employee", "in-flight")
 			response := make(chan *httptest.ResponseRecorder, 1)
 			go func() {
-				response <- send(http.HandlerFunc(router.Serve), get(callback, append(loginCookies, binding)...))
+				response <- send(s, get(callback, append(loginCookies, binding)...))
 				close(response)
 			}()
 			defer func() {
@@ -509,11 +503,7 @@ func testBackchannelBodyTimeoutReturns408(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	router, err := rest.NewServerless(server.Routes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := httptest.NewTestServer(t, http.HandlerFunc(router.Serve))
+	srv := httptest.NewTestServer(t, server)
 	srv.Config.ReadTimeout = time.Duration(c.TimeoutMillis) * time.Millisecond
 	srv.Start()
 

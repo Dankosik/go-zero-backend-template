@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/runtime"
@@ -109,15 +108,10 @@ func mountBearer(t *testing.T, trust *identity.Trust, audience string) *bearerAP
 		Profile: "local", ListenOn: "127.0.0.1:8080",
 		TimeoutMillis: 2000, MaxBytes: 256, MaxConcurrent: 1,
 	}
-	auth, err := identity.Bearer(trust, identity.Profile{ClientID: "web", Audience: audience}, "create")
+	middleware, err := identity.Bearer(trust, identity.Profile{ClientID: "web", Audience: audience}, "create")
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := web.New(audience, cfg, auth.Ready)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server.Routes.Use(auth.Middleware)
 	api := &bearerAPI{audience: audience}
 	operation := func(w http.ResponseWriter, r *http.Request) {
 		api.calls.Add(1)
@@ -132,17 +126,18 @@ func mountBearer(t *testing.T, trust *identity.Trust, audience string) *bearerAP
 			_, _ = io.WriteString(w, audience+" "+input.Name)
 		}
 	}
-	server.Routes.AddRoutes([]rest.Route{
-		{Method: "POST", Path: "/items", Handler: operation},
-		{Method: "GET", Path: "/new", Handler: operation},
-		{Method: "GET", Path: "/readyz/details", Handler: operation},
-		{Method: "POST", Path: "/livez", Handler: operation},
-	})
-	router, err := rest.NewServerless(server.Routes)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /items", operation)
+	mux.HandleFunc("GET /new", operation)
+	mux.HandleFunc("GET /readyz/details", operation)
+	mux.HandleFunc("POST /livez", operation)
+	server, err := web.New(cfg.Server(), middleware(mux), web.WithReady(func(ctx context.Context) bool {
+		return trust.Ready(ctx) == nil
+	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	api.server = httptest.NewTestServer(t, http.HandlerFunc(router.Serve))
+	api.server = httptest.NewTestServer(t, server)
 	api.server.Start()
 	api.server.Client().CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return api
@@ -244,8 +239,10 @@ func TestBearerRejectsInvalidCredentialsBeforeOperation(t *testing.T) {
 		api.request(t, 401, "GET", path, "", nil)
 	}
 	api.request(t, 401, "POST", "/livez", "", nil)
-	api.request(t, 404, "GET", "/missing", "", nil)
-	api.request(t, 405, "GET", "/items", "", nil)
+	api.request(t, 401, "GET", "/missing", "", nil)
+	api.request(t, 401, "GET", "/items", "", nil)
+	api.request(t, 404, "GET", "/missing", "", http.Header{"Authorization": {valid}})
+	api.request(t, 405, "GET", "/items", "", http.Header{"Authorization": {valid}})
 	other := newBearerIssuer(t)
 	api.post(t, 401, other.sign(t, issuer.token("a")))
 }
@@ -268,8 +265,8 @@ func TestBearerRequiresConfiguration(t *testing.T) {
 		{trust, profile, ""},
 		{trust, profile, "read create"},
 	} {
-		if auth, err := identity.Bearer(tc.trust, tc.profile, tc.scope); auth.Middleware != nil || auth.Ready != nil || !errors.Is(err, identity.ErrConfig) {
-			t.Fatalf("incomplete bearer configuration = (%+v, %v), want zero auth and ErrConfig", auth, err)
+		if mw, err := identity.Bearer(tc.trust, tc.profile, tc.scope); mw != nil || !errors.Is(err, identity.ErrConfig) {
+			t.Fatalf("incomplete bearer configuration = (mw!=nil:%t, %v), want nil middleware and ErrConfig", mw != nil, err)
 		}
 	}
 }
@@ -397,6 +394,7 @@ func TestBearerReadinessDuringSlowRefresh(t *testing.T) {
 }
 
 func TestBearerTelemetry(t *testing.T) {
+	reader := oteltest.RecordMetrics(t)
 	issuer := newBearerIssuer(t)
 	trust := issuer.trust(t)
 	api := mountBearer(t, trust, "a")
@@ -446,16 +444,6 @@ func TestBearerTelemetry(t *testing.T) {
 		if len(spans) != 1 || len(spans[0].Events()) != 1 || !strings.Contains(logs.String(), `"outcome":"`+tc.outcome+`"`) {
 			t.Fatalf("missing authentication telemetry for %s", tc.outcome)
 		}
-		switch tc.outcome {
-		case "insufficient_scope":
-			if !strings.Contains(logs.String(), `"caller_kind":"user"`) || !strings.Contains(logs.String(), `"access_reason":"action_denied"`) {
-				t.Fatalf("missing access decision for %s: %s", tc.outcome, logs.String())
-			}
-		case "jwks_unavailable":
-			if !strings.Contains(logs.String(), `"caller_kind":"unknown"`) || !strings.Contains(logs.String(), `"access_reason":"source_unavailable"`) {
-				t.Fatalf("missing access decision for %s: %s", tc.outcome, logs.String())
-			}
-		}
 		span := spans[0]
 		event := span.Events()[0]
 		if event.Name != "bearer authentication" || len(event.Attributes) != 1 || event.Attributes[0].Value.AsString() != tc.outcome {
@@ -475,6 +463,14 @@ func TestBearerTelemetry(t *testing.T) {
 		}
 	}
 
+	points := oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "auth_source_errors_total")
+	if len(points) != 1 || points[0].Value != 1 {
+		t.Fatalf("auth_source_errors_total points = %+v, want 1 source_unavailable", points)
+	}
+	if reason, ok := points[0].Attributes.Value("access.reason"); !ok || reason.AsString() != "source_unavailable" {
+		t.Fatalf("auth_source_errors_total access.reason = (%v, %v), want source_unavailable", reason, ok)
+	}
+
 	logs.Reset()
 	recorder.Reset()
 	canceled, cancel := context.WithCancel(t.Context())
@@ -486,5 +482,22 @@ func TestBearerTelemetry(t *testing.T) {
 	api.server.Config.Handler.ServeHTTP(w, r)
 	if w.Code != http.StatusInternalServerError || strings.Contains(logs.String(), `"outcome":"jwks_unavailable"`) {
 		t.Fatalf("canceled request produced status %d and logs %s", w.Code, logs.String())
+	}
+}
+
+func TestRecordAuthSourceErrorIsolatesMeterProviders(t *testing.T) {
+	for _, wantReason := range []string{"source_unavailable", "source_timeout"} {
+		t.Run(wantReason, func(t *testing.T) {
+			reader := oteltest.RecordMetrics(t)
+			identity.RecordAuthSourceError(t.Context(), "invalid_reason")
+			identity.RecordAuthSourceError(t.Context(), wantReason)
+			points := oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "auth_source_errors_total")
+			if len(points) != 1 || points[0].Value != 1 {
+				t.Fatalf("points = %+v, want 1 point with value 1", points)
+			}
+			if got, ok := points[0].Attributes.Value("access.reason"); !ok || got.AsString() != wantReason {
+				t.Fatalf("access.reason = (%v, %v), want %s", got, ok, wantReason)
+			}
+		})
 	}
 }

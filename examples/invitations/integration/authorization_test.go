@@ -294,7 +294,7 @@ func newServiceContext(maxBytes int64, trust *identity.Trust, profile identity.P
 		return nil, err
 	}
 	require := service.Auth
-	service.Auth = func(next http.HandlerFunc) http.HandlerFunc { return auth.Middleware(require(next)) }
+	service.Auth = func(next http.Handler) http.Handler { return auth(require(next)) }
 	return service, nil
 }
 
@@ -390,8 +390,8 @@ func TestLostInvitationReply(t *testing.T) {
 			if !strings.Contains(logs.String(), `"op_ref":"`+wantOpRef+`"`) || !strings.Contains(logs.String(), `"op_outcome":"replayed"`) {
 				t.Fatalf("missing correlated recovery logs for op_ref %s", wantOpRef)
 			}
-			if phase == "Commit" && (!strings.Contains(logs.String(), `"op_outcome":"unknown"`) || !strings.Contains(logs.String(), `"access_reason":"allowed"`)) {
-				t.Fatalf("missing unknown outcome or allowed access on commit-unknown request")
+			if phase == "Commit" && !strings.Contains(logs.String(), `"op_outcome":"unknown"`) {
+				t.Fatalf("missing unknown outcome on commit-unknown request")
 			}
 		})
 	}

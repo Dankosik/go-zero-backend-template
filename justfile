@@ -12,10 +12,10 @@ export GOFLAGS := ""
 tools:
     mkdir -p "{{ tools_bin }}"
     [[ "$(go env GOVERSION)" == "go$(awk '$1 == "go" {print $2}' go.mod)" ]] || { echo "Use Go from go.mod" >&2; exit 1; }
-    GOBIN="{{ tools_bin }}" go -C dev/tools install -mod=readonly github.com/zeromicro/go-zero/tools/goctl google.golang.org/protobuf/cmd/protoc-gen-go google.golang.org/grpc/cmd/protoc-gen-go-grpc
+    GOBIN="{{ tools_bin }}" go -C dev/tools install -mod=readonly google.golang.org/protobuf/cmd/protoc-gen-go google.golang.org/grpc/cmd/protoc-gen-go-grpc
 
-generate surface="":
-    python3 -IB dev/generate.py generate ${1:+"$1"}
+generate:
+    python3 -IB dev/generate.py generate
 
 fmt:
     golangci-lint fmt ./... ./examples/notes/integration/testdata/notes ./tests/fixtures/probe/testdata/images ./tests/integration/testdata/probe

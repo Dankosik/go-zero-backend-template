@@ -59,7 +59,7 @@ func TestDelegationAdoption(t *testing.T) {
 
 	run(t, dir, "go", "build", "-mod=readonly", "./...")
 	clientDeps := run(t, dir, "go", "list", "-deps", "./internal/platform/peer/rpcclient")
-	for _, forbidden := range []string{"github.com/zeromicro/go-zero/zrpc", "k8s.io/", "go.etcd.io/etcd/"} {
+	for _, forbidden := range []string{"github.com/zeromicro/go-zero", "k8s.io/", "go.etcd.io/etcd/"} {
 		if strings.Contains(clientDeps, forbidden) {
 			t.Fatalf("peer/rpcclient pulled forbidden dependency %q", forbidden)
 		}
@@ -71,7 +71,7 @@ func TestDelegationAdoption(t *testing.T) {
 		}
 	}
 	deps := run(t, dir, "go", "list", "-deps", "./internal/platform/peer", "./internal/platform/delegation", "./examples/invitations/rpc", "./examples/booking/rpc", "./examples/booking/rpc/portal")
-	for _, forbidden := range []string{"github.com/zeromicro/go-zero/zrpc", "k8s.io/client-go", "k8s.io/api/", "k8s.io/apimachinery/", "go.etcd.io/etcd/", "identity/browser", "github.com/riverqueue/", "github.com/nats-io/", "github.com/pressly/goose/", "tests/fixtures"} {
+	for _, forbidden := range []string{"github.com/zeromicro/go-zero", "k8s.io/client-go", "k8s.io/api/", "k8s.io/apimachinery/", "go.etcd.io/etcd/", "identity/browser", "github.com/riverqueue/", "github.com/nats-io/", "github.com/pressly/goose/", "tests/fixtures"} {
 		if strings.Contains(deps, forbidden) {
 			t.Fatalf("delegated RPC package pulled forbidden dependency %q", forbidden)
 		}

@@ -24,13 +24,13 @@ import (
 	"github.com/yuin/goldmark"
 	mdast "github.com/yuin/goldmark/ast"
 	mdtext "github.com/yuin/goldmark/text"
-	"github.com/zeromicro/go-zero/rest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.yaml.in/yaml/v3"
 	"google.golang.org/grpc"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
+	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/jobs/jobstest"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/peer/rpcclient"
@@ -328,31 +328,40 @@ func emitPlatformMetricsSchema(t *testing.T) map[string]map[string]bool {
 		}
 	}
 
+	promName := func(m metricdata.Metrics) string {
+		name := strings.ReplaceAll(m.Name, ".", "_")
+		if m.Unit == "s" && !strings.HasSuffix(name, "_seconds") {
+			name += "_seconds"
+		}
+		return name
+	}
+
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {
+			base := promName(m)
 			switch data := m.Data.(type) {
 			case metricdata.Sum[int64]:
 				for _, dp := range data.DataPoints {
-					recordAttrSet(m.Name, dp.Attributes)
+					recordAttrSet(base, dp.Attributes)
 				}
 			case metricdata.Sum[float64]:
 				for _, dp := range data.DataPoints {
-					recordAttrSet(m.Name, dp.Attributes)
+					recordAttrSet(base, dp.Attributes)
 				}
 			case metricdata.Gauge[int64]:
 				for _, dp := range data.DataPoints {
-					recordAttrSet(m.Name, dp.Attributes)
+					recordAttrSet(base, dp.Attributes)
 				}
 			case metricdata.Gauge[float64]:
 				for _, dp := range data.DataPoints {
-					recordAttrSet(m.Name, dp.Attributes)
+					recordAttrSet(base, dp.Attributes)
 				}
 			case metricdata.Histogram[float64]:
 				for _, dp := range data.DataPoints {
-					recordAttrSet(m.Name+"_bucket", dp.Attributes)
-					addLabels(m.Name+"_bucket", "le")
-					recordAttrSet(m.Name+"_sum", dp.Attributes)
-					recordAttrSet(m.Name+"_count", dp.Attributes)
+					recordAttrSet(base+"_bucket", dp.Attributes)
+					addLabels(base+"_bucket", "le")
+					recordAttrSet(base+"_sum", dp.Attributes)
+					recordAttrSet(base+"_count", dp.Attributes)
 				}
 			default:
 				t.Fatalf("unexpected OTel metric data type %T for %s", m.Data, m.Name)
@@ -361,11 +370,10 @@ func emitPlatformMetricsSchema(t *testing.T) map[string]map[string]bool {
 	}
 
 	for _, required := range []string{
-		"http_server_requests_total",
-		"http_server_duration_seconds_bucket",
-		"access_decisions_total",
+		"http_server_request_duration_seconds_count",
+		"http_server_request_duration_seconds_bucket",
+		"auth_source_errors_total",
 		"idempotency_outcomes_total",
-		"http_degraded_responses_total",
 		"rpc_server_calls_total",
 		"rpc_server_duration_seconds_bucket",
 		"rpc_client_calls_total",
@@ -389,36 +397,23 @@ func emitPlatformMetricsSchema(t *testing.T) map[string]map[string]bool {
 
 func emitWebMetrics(t *testing.T) {
 	t.Helper()
-	degraded, err := web.ParseDegradedReason("cache_unavailable")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv, err := web.New("contract", local.Config{
-		Profile:       "local",
-		ListenOn:      "127.0.0.1:8080",
-		TimeoutMillis: 1000,
-		MaxBytes:      256,
-		MaxConcurrent: 4,
-	}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv.Routes.AddRoute(rest.Route{
-		Method: http.MethodPost,
-		Path:   "/items/:id",
-		Handler: func(w http.ResponseWriter, _ *http.Request) {
-			web.ObserveAccess(w, local.CallerUser, local.AccessSourceUnavailable)
-			web.ObserveOperation(w, "0123456789abcdef", local.OutcomeUnknown)
-			web.ObserveDegraded(w, degraded)
-			web.OutcomeUnknown(w)
-		},
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /items/{id}", func(w http.ResponseWriter, r *http.Request) {
+		identity.RecordAuthSourceError(r.Context(), "source_unavailable")
+		web.OutcomeUnknown(w)
 	})
-	router, err := rest.NewServerless(srv.Routes)
+	srv, err := web.New(local.Server{
+		ListenOn:           "127.0.0.1:8080",
+		TimeoutMillis:      1000,
+		ShutdownWaitMillis: 5000,
+		MaxBytes:           256,
+		MaxConcurrent:      4,
+	}, mux)
 	if err != nil {
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()
-	router.Serve(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/items/123", http.NoBody))
+	srv.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/items/123", http.NoBody))
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("web emission returned %d, want 500", w.Code)
 	}

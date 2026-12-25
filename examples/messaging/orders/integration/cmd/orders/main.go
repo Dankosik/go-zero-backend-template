@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -64,16 +65,16 @@ func run(file string) (err error) {
 	if err != nil {
 		return err
 	}
-	s, err := web.New("orders", c.Config, service.Ready)
+	mux := http.NewServeMux()
+	handler.Register(mux, service.Drafts, c.MaxBytes, buyer.Access(os.Getenv("ORDERS_ACCESS_FILE")))
+	s, err := web.New(c.Server(), mux, web.WithReady(service.Ready))
 	if err != nil {
 		return errors.Join(err, service.Close())
 	}
-	defer s.Routes.Stop()
 	defer func() {
 		err = errors.Join(err, service.Close())
 		slog.Info("orders shutdown", slog.String("phase", "logger_closing"))
 	}()
-	handler.Register(s.Routes, service.Drafts, c.MaxBytes, buyer.Access(os.Getenv("ORDERS_ACCESS_FILE")))
 	noticeDone := make(chan struct{})
 	stopNotice := context.AfterFunc(runCtx, func() {
 		defer close(noticeDone)

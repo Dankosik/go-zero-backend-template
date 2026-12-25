@@ -12,15 +12,11 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/zeromicro/go-zero/rest"
-
 	"example.com/backend/examples/rpc/calculations/internal/logic"
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 )
-
-var degradedCatalogMissing = web.MustDegradedReason("catalog_missing")
 
 func main() {
 	slog.SetDefault(local.NewLogger(os.Stdout))
@@ -49,17 +45,15 @@ func run(file string) (err error) {
 	if err := clients.connect(c); err != nil {
 		return err
 	}
-	server, err := web.New("calculations", c.Config, clients.ready)
+	calc := logic.Calculator{Rate: clients.rate, Amount: clients.amount}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /final", handler(c.MaxBytes, calc.Final))
+	mux.HandleFunc("POST /preview", handler(c.MaxBytes, calc.Preview))
+	server, err := web.New(c.Server(), mux, web.WithReady(clients.ready))
 	if err != nil {
 		return errors.Join(err, clients.close())
 	}
-	defer server.Routes.Stop()
 	defer func() { err = errors.Join(err, clients.close()) }()
-	calc := logic.Calculator{Rate: clients.rate, Amount: clients.amount}
-	server.Routes.AddRoutes([]rest.Route{
-		{Method: http.MethodPost, Path: "/final", Handler: handler(c.MaxBytes, calc.Final)},
-		{Method: http.MethodPost, Path: "/preview", Handler: handler(c.MaxBytes, calc.Preview)},
-	})
 	return server.Serve(runCtx)
 }
 
@@ -91,7 +85,7 @@ func handler(limit int64, calculate func(context.Context, string, string) (logic
 			web.Error(w, err)
 		default:
 			if result.Missing == "catalog" {
-				web.ObserveDegraded(w, degradedCatalogMissing)
+				slog.WarnContext(r.Context(), "degraded response", slog.String("degraded", "catalog_missing"))
 			}
 			web.JSON(w, http.StatusOK, result, "")
 		}

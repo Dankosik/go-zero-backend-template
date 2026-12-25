@@ -3,10 +3,9 @@ package handler
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"uuid"
-
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/messaging/orders/internal/logic"
 	"example.com/backend/examples/messaging/orders/internal/repository"
@@ -24,8 +23,7 @@ type input struct {
 	OfferRevision int64  `json:"offerRevision"`
 }
 
-type cancelInput struct {
-	DraftID          string `path:"draftId"`
+type cancelBody struct {
 	ExpectedRevision *int64 `json:"expectedRevision"`
 }
 
@@ -53,11 +51,9 @@ func authorizeBuyer(w http.ResponseWriter, r *http.Request, authorize func(*http
 	return buyer, key, true
 }
 
-func Register(server *rest.Server, drafts *logic.Drafts, limit int64, authorize func(*http.Request) Buyer) {
-	server.AddRoutes([]rest.Route{
-		{Method: http.MethodPost, Path: "/v1/drafts", Handler: createDraftHandler(drafts, limit, authorize)},
-		{Method: http.MethodPost, Path: "/v1/drafts/:draftId/cancel", Handler: cancelDraftHandler(drafts, limit, authorize)},
-	})
+func Register(mux *http.ServeMux, drafts *logic.Drafts, limit int64, authorize func(*http.Request) Buyer) {
+	mux.HandleFunc("POST /v1/drafts", createDraftHandler(drafts, limit, authorize))
+	mux.HandleFunc("POST /v1/drafts/{draftId}/cancel", cancelDraftHandler(drafts, limit, authorize))
 }
 
 func createDraftHandler(drafts *logic.Drafts, limit int64, authorize func(*http.Request) Buyer) http.HandlerFunc {
@@ -118,7 +114,6 @@ func createDraftHandler(drafts *logic.Drafts, limit int64, authorize func(*http.
 }
 
 func cancelDraftHandler(drafts *logic.Drafts, limit int64, authorize func(*http.Request) Buyer) http.HandlerFunc {
-	bindCancel := web.Bind[cancelInput]()
 	return func(w http.ResponseWriter, r *http.Request) {
 		buyer, key, ok := authorizeBuyer(w, r, authorize)
 		if !ok {
@@ -135,10 +130,9 @@ func cancelDraftHandler(drafts *logic.Drafts, limit int64, authorize func(*http.
 			CanOrder:    buyer.CanOrder,
 		}
 		opRef := req.Scope().Ref()
-		web.ObserveOperation(w, opRef, "")
 		ctx := local.WithOperationRef(r.Context(), opRef)
-		var body cancelInput
-		if !bindCancel(w, r, limit, &body) {
+		var body cancelBody
+		if !web.Decode(w, r, limit, &body) {
 			return
 		}
 		if body.ExpectedRevision == nil {
@@ -146,7 +140,7 @@ func cancelDraftHandler(drafts *logic.Drafts, limit int64, authorize func(*http.
 			return
 		}
 		req.Intent = repository.CancelIntent{
-			DraftID:          body.DraftID,
+			DraftID:          r.PathValue("draftId"),
 			ExpectedRevision: *body.ExpectedRevision,
 		}
 		if !req.Intent.Valid() {
@@ -155,11 +149,11 @@ func cancelDraftHandler(drafts *logic.Drafts, limit int64, authorize func(*http.
 		}
 		result, outcome, err := drafts.Store.Cancel(ctx, req)
 		if err == nil {
-			web.ObserveOperation(w, opRef, local.OperationOutcome(outcome))
+			slog.InfoContext(ctx, "cancel draft", slog.String("op_outcome", string(outcome)))
 			web.JSON(w, http.StatusOK, result, "")
 			return
 		}
-		web.ObserveOperation(w, opRef, repository.CancelOperationOutcome(err))
+		slog.InfoContext(ctx, "cancel draft", slog.String("op_outcome", string(repository.CancelOperationOutcome(err))))
 		switch {
 		case errors.Is(err, repository.ErrUnknown), errors.Is(err, idempotency.ErrUnresolved):
 			web.OutcomeUnknown(w)

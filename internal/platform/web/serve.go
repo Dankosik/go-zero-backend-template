@@ -11,8 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/zeromicro/go-zero/rest"
-
 	"example.com/backend/internal/platform/runtime"
 )
 
@@ -78,15 +76,11 @@ func configureServer(server *http.Server, c local.Server) {
 }
 
 func (s *Server) httpServer() (*http.Server, error) {
-	if s == nil || s.Routes == nil {
+	if s == nil || s.otel == nil {
 		return nil, errors.New("HTTP server is not initialized")
 	}
-	routes, err := rest.NewServerless(s.Routes)
-	if err != nil {
-		return nil, err
-	}
 	server := &http.Server{
-		Handler:           http.HandlerFunc(routes.Serve),
+		Handler:           s,
 		ReadHeaderTimeout: min(time.Duration(s.config.TimeoutMillis)*time.Millisecond, headerLimit),
 	}
 	configureServer(server, s.config)
@@ -102,7 +96,7 @@ func (s *Server) httpServer() (*http.Server, error) {
 }
 
 func (s *Server) Serve(ctx context.Context) error {
-	if s == nil || s.Routes == nil {
+	if s == nil || s.otel == nil {
 		return errors.New("HTTP server is not initialized")
 	}
 	if ctx == nil {

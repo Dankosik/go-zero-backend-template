@@ -47,9 +47,9 @@ groups:
 
       - alert: BackendHTTPOutcomeUnknown
         expr: >-
-          (sum by (job, http_route) (increase(http_server_requests_total{error_type="outcome_unknown"}[5m])) > 0)
+          (sum by (job, http_route) (increase(http_server_request_duration_seconds_count{error_type="outcome_unknown"}[5m])) > 0)
           or
-          (sum by (job, http_route) (http_server_requests_total{error_type="outcome_unknown"} unless max_over_time(http_server_requests_total{error_type="outcome_unknown"}[1h] offset 5m)) > 0)
+          (sum by (job, http_route) (http_server_request_duration_seconds_count{error_type="outcome_unknown"} unless max_over_time(http_server_request_duration_seconds_count{error_type="outcome_unknown"}[1h] offset 5m)) > 0)
         labels:
           signal_class: reconciliation
           tuning_required: "no"
@@ -95,9 +95,9 @@ groups:
 
       - alert: BackendAccessSourceUnavailable
         expr: >-
-          (sum by (job, access_reason) (increase(access_decisions_total{access_reason=~"source_unavailable|source_timeout"}[5m])) > 0)
+          (sum by (job, access_reason) (increase(auth_source_errors_total{access_reason=~"source_unavailable|source_timeout"}[5m])) > 0)
           or
-          (sum by (job, access_reason) (access_decisions_total{access_reason=~"source_unavailable|source_timeout"} unless max_over_time(access_decisions_total{access_reason=~"source_unavailable|source_timeout"}[1h] offset 5m)) > 0)
+          (sum by (job, access_reason) (auth_source_errors_total{access_reason=~"source_unavailable|source_timeout"} unless max_over_time(auth_source_errors_total{access_reason=~"source_unavailable|source_timeout"}[1h] offset 5m)) > 0)
           or
           (sum by (job, access_reason) (increase(rpc_server_calls_total{access_reason=~"source_unavailable|source_timeout"}[5m])) > 0)
           or
@@ -116,9 +116,9 @@ groups:
 
       - alert: BackendHTTPAdmissionRejected
         expr: >-
-          (sum by (job, http_route) (increase(http_server_requests_total{http_route!="/readyz", http_response_status_code="503", error_type="unavailable"}[5m])) > 0)
+          (sum by (job, http_route) (increase(http_server_request_duration_seconds_count{http_route!="/readyz", http_response_status_code="503", error_type="unavailable"}[5m])) > 0)
           or
-          (sum by (job, http_route) (http_server_requests_total{http_route!="/readyz", http_response_status_code="503", error_type="unavailable"} unless max_over_time(http_server_requests_total{http_route!="/readyz", http_response_status_code="503", error_type="unavailable"}[1h] offset 5m)) > 0)
+          (sum by (job, http_route) (http_server_request_duration_seconds_count{http_route!="/readyz", http_response_status_code="503", error_type="unavailable"} unless max_over_time(http_server_request_duration_seconds_count{http_route!="/readyz", http_response_status_code="503", error_type="unavailable"}[1h] offset 5m)) > 0)
         for: 1m
         labels:
           signal_class: capacity
@@ -134,9 +134,9 @@ groups:
 
       - alert: BackendHTTPDependencyFailure
         expr: >-
-          (sum by (job, http_route, error_type) (increase(http_server_requests_total{http_route!="/readyz", error_type=~"dependency_unavailable|timeout|invalid_reply"}[5m])) > 0)
+          (sum by (job, http_route, error_type) (increase(http_server_request_duration_seconds_count{http_route!="/readyz", error_type=~"dependency_unavailable|timeout|invalid_reply"}[5m])) > 0)
           or
-          (sum by (job, http_route, error_type) (http_server_requests_total{http_route!="/readyz", error_type=~"dependency_unavailable|timeout|invalid_reply"} unless max_over_time(http_server_requests_total{http_route!="/readyz", error_type=~"dependency_unavailable|timeout|invalid_reply"}[1h] offset 5m)) > 0)
+          (sum by (job, http_route, error_type) (http_server_request_duration_seconds_count{http_route!="/readyz", error_type=~"dependency_unavailable|timeout|invalid_reply"} unless max_over_time(http_server_request_duration_seconds_count{http_route!="/readyz", error_type=~"dependency_unavailable|timeout|invalid_reply"}[1h] offset 5m)) > 0)
         for: 1m
         labels:
           signal_class: availability
@@ -151,9 +151,9 @@ groups:
 
       - alert: BackendReadinessFailing
         expr: >-
-          (sum by (job, instance) (increase(http_server_requests_total{http_route="/readyz", http_response_status_code="503"}[5m])) > 0)
+          (sum by (job, instance) (increase(http_server_request_duration_seconds_count{http_route="/readyz", http_response_status_code="503"}[5m])) > 0)
           or
-          (sum by (job, instance) (http_server_requests_total{http_route="/readyz", http_response_status_code="503"} unless max_over_time(http_server_requests_total{http_route="/readyz", http_response_status_code="503"}[1h] offset 5m)) > 0)
+          (sum by (job, instance) (http_server_request_duration_seconds_count{http_route="/readyz", http_response_status_code="503"} unless max_over_time(http_server_request_duration_seconds_count{http_route="/readyz", http_response_status_code="503"}[1h] offset 5m)) > 0)
         for: 1m
         labels:
           signal_class: availability

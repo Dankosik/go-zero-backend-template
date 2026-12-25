@@ -22,8 +22,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zeromicro/go-zero/rest"
-
 	"example.com/backend/internal/platform/runtime"
 )
 
@@ -176,18 +174,16 @@ func TestProtectedTLSAndTransportLogBoundaries(t *testing.T) {
 	slog.SetDefault(local.NewLogger(logs))
 	t.Cleanup(func() { slog.SetDefault(prevLogger) })
 
-	srv, err := NewProtected(t.Context(), "protected", local.Server{
+	srv, err := New(local.Server{
 		ListenOn:           "127.0.0.1:8443",
 		TimeoutMillis:      1000,
 		ShutdownWaitMillis: 5000,
 		MaxBytes:           4096,
 		MaxConcurrent:      2,
-	}, files, Auth{
-		Ready: func(context.Context) bool { return true },
-		Middleware: func(next http.HandlerFunc) http.HandlerFunc {
-			return next
-		},
-	}, nil)
+	}, http.NewServeMux(),
+		WithTLS(files),
+		WithAuth(t.Context(), func(next http.Handler) http.Handler { return next }, func(context.Context) bool { return true }),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,10 +329,10 @@ func TestServePreCanceledDoesNotOpenPort(t *testing.T) {
 	}
 	defer occupied.Close()
 
-	srv, err := New("precanceled", local.Config{
+	srv, err := New(local.Config{
 		Profile: "local", ListenOn: occupied.Addr().String(),
 		TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 2,
-	}, nil)
+	}.Server(), http.NewServeMux())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,41 +356,35 @@ func TestServeGracefulDrainAndIndependentInstances(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(unblock)
 
-	srvA, err := New("svc-a", local.Config{
+	muxA := http.NewServeMux()
+	muxA.HandleFunc("GET /work", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("hold") == "1" {
+			close(entered)
+			<-release
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	srvA, err := New(local.Config{
 		Profile: "local", ListenOn: addrA,
 		TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 4,
-	}, nil)
+	}.Server(), muxA)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srvA.wrapUp = 200 * time.Millisecond
-	srvA.Routes.AddRoutes([]rest.Route{{
-		Method: http.MethodGet,
-		Path:   "/work",
-		Handler: func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Query().Get("hold") == "1" {
-				close(entered)
-				<-release
-			}
-			w.WriteHeader(http.StatusOK)
-		},
-	}})
 
-	srvB, err := New("svc-b", local.Config{
+	muxB := http.NewServeMux()
+	muxB.HandleFunc("GET /work", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	srvB, err := New(local.Config{
 		Profile: "local", ListenOn: addrB,
 		TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 4,
-	}, nil)
+	}.Server(), muxB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srvB.wrapUp = 0
-	srvB.Routes.AddRoutes([]rest.Route{{
-		Method: http.MethodGet,
-		Path:   "/work",
-		Handler: func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		},
-	}})
 
 	ctxA, cancelA := context.WithCancel(t.Context())
 	defer cancelA()

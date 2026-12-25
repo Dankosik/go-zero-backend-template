@@ -10,8 +10,6 @@ import (
 	"path"
 	"uuid"
 
-	"github.com/zeromicro/go-zero/rest"
-
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/web"
 )
@@ -49,52 +47,48 @@ func AccountID(ctx context.Context) (uuid.UUID, bool) {
 	return id, ok && id != uuid.Nil()
 }
 
-func (s *Server) Register(server *rest.Server) {
-	if server == nil {
-		return
-	}
+func (s *Server) Handler(protected http.Handler) http.Handler {
 	configured := s != nil && s.pool != nil
-	unavailable := func(w http.ResponseWriter, r *http.Request) {
+	unavailable := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		reject(w, r, "server", http.StatusServiceUnavailable)
+	})
+	if !configured {
+		return unavailable
 	}
-	routes := make([]rest.Route, len(authRoutes))
-	for i, spec := range authRoutes {
-		handler := unavailable
-		if configured {
-			fn := spec.handle
-			handler = func(w http.ResponseWriter, r *http.Request) { fn(s, w, r) }
+	if protected == nil {
+		protected = http.NotFoundHandler()
+	}
+	authMux := http.NewServeMux()
+	for _, spec := range authRoutes {
+		fn := spec.handle
+		authMux.HandleFunc(spec.method+" "+spec.path, func(w http.ResponseWriter, r *http.Request) {
+			fn(s, w, r)
+		})
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if matched, valid := matchAuthRoute(r, authRoutes, s.cfg.Origin); matched {
+			if !valid {
+				reject(w, r, "route", http.StatusBadRequest)
+				return
+			}
+			authMux.ServeHTTP(w, r)
+			return
 		}
-		routes[i] = rest.Route{Method: spec.method, Path: spec.path, Handler: handler}
-	}
-	server.Use(func(next http.HandlerFunc) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			if web.IsHealthProbe(r) {
-				next(w, r)
-				return
-			}
-			if !configured {
-				unavailable(w, r)
-				return
-			}
-			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("Referrer-Policy", "no-referrer")
-			if matched, valid := matchAuthRoute(r, authRoutes, s.cfg.Origin); matched {
-				if !valid {
-					reject(w, r, "route", http.StatusBadRequest)
-					return
+		account, _, ok := s.authorize(w, r, true)
+		if ok {
+			req := r.WithContext(context.WithValue(r.Context(), accountKey{}, account))
+			defer func() {
+				if r.Pattern == "" && req.Pattern != "" {
+					r.Pattern = req.Pattern
 				}
-				next(w, r)
-				return
-			}
-			account, _, ok := s.authorize(w, r, true)
-			if ok {
-				next(w, r.WithContext(context.WithValue(r.Context(), accountKey{}, account)))
-			}
+			}()
+			protected.ServeHTTP(w, req)
 		}
 	})
-	server.AddRoutes(routes)
 }
 
 func matchAuthRoute(r *http.Request, specs []authRoute, origin string) (matched, valid bool) {

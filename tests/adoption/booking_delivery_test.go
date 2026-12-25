@@ -50,7 +50,6 @@ func TestBookingAdoption(t *testing.T) {
 
 	copyBookingBase(t, root, dir)
 	rewriteProduct(t, dir, "example.com/backend/examples/booking", "example.org/acme/"+bookingProductApp)
-	regenerateBookingBindings(t, dir)
 
 	run(t, dir, "go", "mod", "tidy")
 	adoptiontest.Product(t, dir, "github.com/riverqueue/", "github.com/nats-io/", "golang.org/x/oauth2")
@@ -161,7 +160,7 @@ func TestBookingAdoption(t *testing.T) {
 		}
 	}
 	workerDeps := run(t, dir, "go", "list", "-deps", "./"+bookingProductApp+"/jobs/cmd/worker")
-	for _, forbidden := range []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "github.com/zeromicro/go-zero/rest", "example.com/backend"} {
+	for _, forbidden := range []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "github.com/zeromicro/go-zero", "internal/platform/web", "example.com/backend"} {
 		if strings.Contains(workerDeps, forbidden) {
 			t.Fatalf("booking worker pulled forbidden dependency %q", forbidden)
 		}
@@ -260,10 +259,10 @@ func copyBookingBase(t *testing.T, root, dir string) {
 	}
 	dst := filepath.Join(dir, bookingProductApp)
 	src := filepath.Join(root, "examples", "booking")
-	for _, file := range []string{"booking.go", "booking_unit_test.go", "booking.api", "verify.sql", "internal/handler/counthandler.go", "internal/handler/reservations.go"} {
+	for _, file := range []string{"booking.go", "booking_unit_test.go", "verify.sql"} {
 		write(t, filepath.Join(dst, file), read(t, filepath.Join(src, file)))
 	}
-	for _, sub := range []string{"cmd", "migrations", "internal/app", "internal/svc"} {
+	for _, sub := range []string{"cmd", "migrations", "internal/app", "internal/handler", "internal/svc", "internal/types"} {
 		check(t, os.CopyFS(filepath.Join(dst, sub), os.DirFS(filepath.Join(src, sub))))
 	}
 }
@@ -274,29 +273,6 @@ func copyBookingJobs(t *testing.T, root, dir string) {
 		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 	}
 	check(t, os.CopyFS(filepath.Join(dir, bookingProductApp, "jobs"), os.DirFS(filepath.Join(root, "examples", "booking", "jobs"))))
-}
-
-func regenerateBookingBindings(t *testing.T, dir string) {
-	t.Helper()
-	stage, err := filepath.EvalSymlinks(t.TempDir())
-	check(t, err)
-	spec := read(t, filepath.Join(dir, bookingProductApp, "booking.api"))
-	write(t, filepath.Join(stage, bookingProductApp, "booking.api"), spec)
-	parsed, err := modfile.Parse("go.mod", read(t, filepath.Join(dir, "go.mod")), nil)
-	check(t, err)
-	stageMod := &modfile.File{}
-	check(t, stageMod.AddModuleStmt(parsed.Module.Mod.Path))
-	if parsed.Go != nil {
-		check(t, stageMod.AddGoStmt(parsed.Go.Version))
-	}
-	formatted, err := stageMod.Format()
-	check(t, err)
-	write(t, filepath.Join(stage, "go.mod"), formatted)
-	run(t, stage, "go", "work", "init", ".")
-	run(t, stage, "env", "HOME="+stage, "TMPDIR="+stage, "GOWORK="+stage+"/go.work", "goctl", "api", "go", "--api", bookingProductApp+"/booking.api", "--dir", bookingProductApp)
-	for _, name := range []string{"internal/handler/routes.go", "internal/types/types.go"} {
-		write(t, filepath.Join(dir, bookingProductApp, name), read(t, filepath.Join(stage, bookingProductApp, name)))
-	}
 }
 
 func runAdoptedMigrate(t *testing.T, binary, workdir string, cfg postgres.Config, expect string) {

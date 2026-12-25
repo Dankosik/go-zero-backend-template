@@ -12,7 +12,6 @@ import (
 	"uuid"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -133,24 +132,16 @@ func TestBookingPortalValidation(t *testing.T) {
 	for _, timeout := range []int64{500, 650} {
 		short := cfg
 		short.Server.TimeoutMillis = timeout
-		if accepted, err := bookingportal.Mount(t.Context(), short, trust, ex, client); err == nil {
-			accepted.Routes.Stop()
+		if _, err := bookingportal.Mount(t.Context(), short, trust, ex, client); err == nil {
 			t.Errorf("portal accepted %d ms without time for a reservation write", timeout)
 		}
 	}
 	boundary := cfg
 	boundary.Server.TimeoutMillis = 651
-	minimal, err := bookingportal.Mount(t.Context(), boundary, trust, ex, client)
-	if err != nil {
+	if _, err := bookingportal.Mount(t.Context(), boundary, trust, ex, client); err != nil {
 		t.Fatalf("portal rejected a budget above the write reserve: %v", err)
 	}
-	minimal.Routes.Stop()
 	srv, err := bookingportal.Mount(t.Context(), cfg, trust, ex, client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Routes.Stop()
-	router, err := rest.NewServerless(srv.Routes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +167,7 @@ func TestBookingPortalValidation(t *testing.T) {
 			r.Header.Set("Idempotency-Key", key)
 		}
 		w := httptest.NewRecorder()
-		router.Serve(w, r)
+		srv.ServeHTTP(w, r)
 		return w
 	}
 
@@ -187,7 +178,7 @@ func TestBookingPortalValidation(t *testing.T) {
 	badReq.Header.Set("Content-Type", "application/json")
 	badReq.Header.Set("Idempotency-Key", "bad")
 	badW := httptest.NewRecorder()
-	router.Serve(badW, badReq)
+	srv.ServeHTTP(badW, badReq)
 	if badW.Code != http.StatusForbidden || badBody.Len() != 1 || badW.Header().Get("Connection") != "close" {
 		t.Fatalf("read-only scope with bad key/body: HTTP %d unread=%d conn=%q", badW.Code, badBody.Len(), badW.Header().Get("Connection"))
 	}
@@ -207,7 +198,7 @@ func TestBookingPortalValidation(t *testing.T) {
 		getReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, w.Header().Get("Location"), http.NoBody)
 		getReq.Header.Set("Authorization", "Bearer "+tok)
 		getW := httptest.NewRecorder()
-		router.Serve(getW, getReq)
+		srv.ServeHTTP(getW, getReq)
 		var got struct {
 			ID   string `json:"id"`
 			Room string `json:"room"`
@@ -246,7 +237,7 @@ func TestBookingPortalValidation(t *testing.T) {
 			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/reservations/"+createdID, http.NoBody)
 			r.Header.Set("Authorization", "Bearer "+readTok)
 			gw := httptest.NewRecorder()
-			router.Serve(gw, r)
+			srv.ServeHTTP(gw, r)
 			checkProblem(t, gw, tc.wantHTTP, tc.wantCode)
 		})
 	}
@@ -301,7 +292,7 @@ func TestBookingPortalValidation(t *testing.T) {
 			getReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/reservations/"+createdID, http.NoBody)
 			getReq.Header.Set("Authorization", "Bearer "+readTok)
 			gw := httptest.NewRecorder()
-			router.Serve(gw, getReq)
+			srv.ServeHTTP(gw, getReq)
 			checkProblem(t, gw, tc.wantHTTP, tc.wantCode)
 			if rpcCalls != beforeCalls {
 				t.Fatalf("failed token exchange still invoked RPC %d times", rpcCalls-beforeCalls)

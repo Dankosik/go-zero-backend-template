@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -48,11 +49,11 @@ func run(file string) error {
 
 	ctx := svc.NewServiceContext(c)
 
-	s, err := web.New("standalone", c.Config, nil)
+	mux := http.NewServeMux()
+	handler.RegisterHandlers(mux, ctx)
+	s, err := web.New(c.Server(), mux)
 	if err != nil {
 		return err
 	}
-	defer s.Routes.Stop()
-	handler.RegisterHandlers(s.Routes, ctx)
 	return s.Serve(runCtx)
 }
