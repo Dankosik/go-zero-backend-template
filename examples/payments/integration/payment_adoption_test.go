@@ -105,7 +105,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/web", Test: "TestDecodeRejectsUnsupportedRepresentation"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/worker", Test: "TestRunLifecycleAndDrainTimeoutLeakGuard"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/enqueue", Test: "TestSpecValidation"},
-		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/enqueue", Test: "TestReasonErrorsImplementJobReason"},
+		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/worker", Test: "TestReasonErrorsImplementJobReason"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/worker", Test: "TestWorkerValidation"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/internal/app", Test: "TestMountedPaymentValidationGuards"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/services/payments/internal/app", Test: "TestConfigRejectsTimeoutBelowWriteReserve"},

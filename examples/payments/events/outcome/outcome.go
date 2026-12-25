@@ -41,8 +41,7 @@ func Encode(o payworker.Outcome) (event.Message, error) {
 	var status v1.PaymentOutcomeStatus
 	switch o.Status {
 	case payworker.StatusSucceeded:
-		if !validProviderEvidence(o.EvidenceSource) || !payworker.ValidProviderName(o.ProviderName) ||
-			!strict.CleanBounded(o.ProviderChargeID, payworker.MaxProviderChargeIDBytes) || o.DeclineCode != "" {
+		if o.DeclineCode != "" {
 			return event.Message{}, ErrInvalid
 		}
 		status = v1.PaymentOutcomeStatus_PAYMENT_OUTCOME_STATUS_SUCCEEDED
@@ -50,19 +49,19 @@ func Encode(o payworker.Outcome) (event.Message, error) {
 		if !strict.CleanBounded(o.DeclineCode, payworker.MaxDeclineCodeBytes) {
 			return event.Message{}, ErrInvalid
 		}
-		switch {
-		case validProviderEvidence(o.EvidenceSource):
-			if !payworker.ValidProviderName(o.ProviderName) || !strict.CleanBounded(o.ProviderChargeID, payworker.MaxProviderChargeIDBytes) {
-				return event.Message{}, ErrInvalid
-			}
-		case o.EvidenceSource == payworker.EvidencePreSendRejected || o.EvidenceSource == payworker.EvidenceOperatorAsserted:
-			if o.ProviderName != "" || o.ProviderChargeID != "" {
-				return event.Message{}, ErrInvalid
-			}
-		default:
+		status = v1.PaymentOutcomeStatus_PAYMENT_OUTCOME_STATUS_DECLINED
+	default:
+		return event.Message{}, ErrInvalid
+	}
+	switch o.EvidenceSource {
+	case payworker.EvidenceProviderDirect, payworker.EvidenceProviderInquiry, payworker.EvidenceOperatorVerified:
+		if !payworker.ValidProviderName(o.ProviderName) || !strict.CleanBounded(o.ProviderChargeID, payworker.MaxProviderChargeIDBytes) {
 			return event.Message{}, ErrInvalid
 		}
-		status = v1.PaymentOutcomeStatus_PAYMENT_OUTCOME_STATUS_DECLINED
+	case payworker.EvidencePreSendRejected, payworker.EvidenceOperatorAsserted:
+		if o.Status != payworker.StatusDeclined || o.ProviderName != "" || o.ProviderChargeID != "" {
+			return event.Message{}, ErrInvalid
+		}
 	default:
 		return event.Message{}, ErrInvalid
 	}
@@ -103,10 +102,4 @@ func NewOnSettledTx() (payworker.OnSettledTx, error) {
 		_, err = outbox.Record(ctx, tx, inserter, contract.Stream, msg)
 		return err
 	}, nil
-}
-
-func validProviderEvidence(s string) bool {
-	return s == payworker.EvidenceProviderDirect ||
-		s == payworker.EvidenceProviderInquiry ||
-		s == payworker.EvidenceOperatorVerified
 }

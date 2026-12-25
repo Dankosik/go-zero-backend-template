@@ -28,19 +28,6 @@ const (
 			'amount_minor','currency','pay_by','status','decline_code','created_at','finalized_at']) AS col)`
 )
 
-type reasonError string
-
-func (e reasonError) Error() string     { return string(e) }
-func (e reasonError) JobReason() string { return string(e) }
-
-const (
-	ErrRejected     reasonError = "payment_rejected"
-	ErrUnconfirmed  reasonError = "payment_unconfirmed"
-	ErrInvalidReply reasonError = "payment_invalid_reply"
-	ErrProcessing   reasonError = "payment_processing"
-	ErrDeclined     reasonError = "payment_declined"
-)
-
 var (
 	ErrInvalid                  = errors.New("payment_spec_invalid")
 	ErrReservationPaymentExists = errors.New("payment_exists_for_reservation")

@@ -67,7 +67,7 @@ func TestWorkerValidation(t *testing.T) {
 	w := &payworker.Worker{Pool: pool, Gateway: payworker.DemoGateway{}, OnSettledTx: noopSettle}
 	err := w.Work(t.Context(), &river.Job[payenqueue.Args]{Args: payenqueue.Args{PaymentID: "not-a-uuid"}})
 	cancelErr, ok := errors.AsType[*river.JobCancelError](err)
-	if !ok || !errors.Is(cancelErr, payenqueue.ErrRejected) {
+	if !ok || !errors.Is(cancelErr, payworker.ErrRejected) {
 		t.Fatalf("Work(bad id) = %v, want JobCancel(ErrRejected)", err)
 	}
 	if err := payworker.CheckAccess(t.Context(), nil); !errors.Is(err, jobs.ErrAccess) {
@@ -75,5 +75,20 @@ func TestWorkerValidation(t *testing.T) {
 	}
 	if err := payworker.CheckFactAccess(t.Context(), nil); !errors.Is(err, jobs.ErrAccess) {
 		t.Fatalf("CheckFactAccess(nil) = %v, want jobs.ErrAccess", err)
+	}
+}
+
+func TestReasonErrorsImplementJobReason(t *testing.T) {
+	sentinels := []error{
+		payworker.ErrRejected,
+		payworker.ErrUnconfirmed,
+		payworker.ErrInvalidReply,
+		payworker.ErrProcessing,
+	}
+	for _, err := range sentinels {
+		re, ok := errors.AsType[jobs.ReasonError](err)
+		if !ok || re.JobReason() == "" || re.JobReason() != err.Error() {
+			t.Fatalf("sentinel %v does not satisfy jobs.ReasonError cleanly", err)
+		}
 	}
 }

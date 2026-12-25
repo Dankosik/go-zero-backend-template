@@ -21,12 +21,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"example.com/backend/examples/payments"
+	payenqueue "example.com/backend/examples/payments/enqueue"
 	"example.com/backend/examples/payments/events/jobregistry"
 	"example.com/backend/examples/payments/events/outcome"
 	"example.com/backend/examples/payments/internal/app"
 	"example.com/backend/examples/payments/internal/svc"
 	payworker "example.com/backend/examples/payments/worker"
 	"example.com/backend/internal/platform/jobs"
+	jobenqueue "example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/jobs/migrate"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/migrate"
@@ -232,6 +234,50 @@ func TestPaymentsInquiryBeforeRetryAndIdempotency(t *testing.T) {
 	charges2, statuses2 := gw.counts(p2.PaymentID)
 	if charges2 != 2 || statuses2 != 1 {
 		t.Fatalf("pre-provider failure called Charge=%d Status=%d, want 2/1", charges2, statuses2)
+	}
+
+	inserter, err := jobenqueue.NewInserter()
+	check(t, err)
+	for _, tc := range []struct {
+		name        string
+		payByOffset time.Duration
+		declineCode string
+	}{
+		{"expired_with_missing_token", -time.Hour, "expired_before_dispatch"},
+		{"missing_token_before_expiry", time.Hour, "payment_token_missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			paymentID := uuid.NewV7().String()
+			check(t, postgres.Transact(ctx, appPool, func(tx pgx.Tx) error {
+				_, err := payenqueue.StartTx(ctx, tx, inserter, payenqueue.Spec{
+					PaymentID:     paymentID,
+					TenantID:      actor.TenantID,
+					PrincipalID:   actor.PrincipalID,
+					ReservationID: uuid.NewV7().String(),
+					OrderID:       uuid.NewV7().String(),
+					AmountMinor:   1800,
+					Currency:      "USD",
+					PayBy:         time.Now().Add(tc.payByOffset),
+				})
+				return err
+			}))
+
+			awaitSQLOrDone(t, ctx, admin, done, runErr, 20*time.Second, 25*time.Millisecond,
+				`SELECT p.status='declined' AND p.evidence_source='pre_send_rejected' AND p.decline_code=$2
+					AND p.dispatch_count=0 AND p.inquiry_count=0
+					AND p.provider_name IS NULL AND p.provider_charge_id IS NULL
+					AND f.outcome='declined' AND f.evidence_source='pre_send_rejected' AND f.decline_code=$2
+					AND f.provider_name IS NULL AND f.provider_charge_id IS NULL
+					AND j.state='completed'
+				  FROM app.payments p
+				  JOIN app.payment_facts f ON f.event_id=p.outcome_event_id
+				  JOIN app.river_job j ON j.id=p.river_job_id
+				  WHERE p.payment_id=$1`, paymentID, tc.declineCode)
+			if charges, statuses := gw.counts(paymentID); charges != 0 || statuses != 0 {
+				t.Fatalf("pre-send decline called Charge=%d Status=%d, want 0/0", charges, statuses)
+			}
+		})
 	}
 
 	check(t, stopWorker())
