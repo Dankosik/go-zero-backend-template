@@ -4,31 +4,56 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"go/ast"
 	"go/build/constraint"
+	"go/parser"
+	"go/token"
 	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"strings"
+
+	"golang.org/x/mod/modfile"
 )
 
 const module = "example.com/backend/"
 
 func main() {
 	ctx := context.Background()
-	if err := checkTestBuildTags("."); err != nil {
+	if err := run(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func run(ctx context.Context) error {
+	root, err := os.OpenRoot(".")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+
+	if err := checkGoTree(root); err != nil {
+		return err
+	}
+	modData, err := root.ReadFile("go.mod")
+	if err != nil {
+		return err
+	}
+	if err := checkGoMod("go.mod", modData); err != nil {
+		return err
+	}
 	for _, target := range [][]string{nil, {"GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0"}} {
 		if err := check(ctx, target); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			return err
 		}
 	}
+	return nil
 }
 
 type listedPackage struct {
@@ -47,10 +72,10 @@ func check(ctx context.Context, target []string) error {
 	if err != nil {
 		return err
 	}
-	dec := json.NewDecoder(bytes.NewReader(out))
+	dec := jsontext.NewDecoder(bytes.NewReader(out))
 	for {
 		var pkg listedPackage
-		err := dec.Decode(&pkg)
+		err := json.UnmarshalDecode(dec, &pkg)
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
@@ -136,7 +161,7 @@ func checkRuntimeDeps(name string, deps []string) error {
 	hasRecovery := name == module+"internal/platform/recovery" || name == module+"internal/platform/runtime/safelog"
 	hasProc := false
 	for _, dep := range deps {
-		if strings.HasPrefix(dep, "github.com/alicebob/miniredis/") {
+		if isBannedModule(dep) {
 			return fmt.Errorf("%s links %s", name, dep)
 		}
 		if dep == module+"internal/platform/recovery" {
@@ -150,6 +175,84 @@ func checkRuntimeDeps(name string, deps []string) error {
 		return fmt.Errorf("%s links github.com/zeromicro/go-zero/core/proc", name)
 	}
 	return nil
+}
+
+func checkGoMod(path string, data []byte) error {
+	f, err := modfile.Parse(path, data, nil)
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	var errs []error
+	for _, req := range f.Require {
+		modPath := req.Mod.Path
+		if isBannedModule(modPath) {
+			errs = append(errs, fmt.Errorf("%s: forbidden module %s", path, modPath))
+		} else if !req.Indirect && isBannedDirectModule(modPath) {
+			errs = append(errs, fmt.Errorf("%s: forbidden direct module %s", path, modPath))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func isBannedModule(path string) bool {
+	return matchesModulePrefix(path,
+		"github.com/alicebob/miniredis",
+		"github.com/gogo/protobuf",
+		"github.com/golang/protobuf",
+		"github.com/json-iterator/go",
+		"github.com/modern-go/concurrent",
+		"github.com/modern-go/reflect2",
+		"github.com/pkg/errors",
+		"go.uber.org/zap",
+	)
+}
+
+func isBannedDirectModule(path string) bool {
+	return matchesModulePrefix(path,
+		"github.com/golang-jwt/jwt/v4",
+		"github.com/google/uuid",
+		"github.com/prometheus/client_golang",
+		"go.uber.org/atomic",
+		"go.uber.org/multierr",
+	)
+}
+
+func matchesModulePrefix(path string, prefixes ...string) bool {
+	for _, prefix := range prefixes {
+		if path == prefix || strings.HasPrefix(path, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func checkGoComments(path string, data []byte) error {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, path, data, parser.ParseComments)
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	if ast.IsGenerated(f) {
+		return nil
+	}
+	var errs []error
+	for _, group := range f.Comments {
+		for _, comment := range group.List {
+			if allowedGoComment(comment.Text, comment.Pos() < f.Package) {
+				continue
+			}
+			pos := fset.Position(comment.Pos())
+			errs = append(errs, fmt.Errorf("%s:%d: non-directive comment not allowed in handwritten Go", pos.Filename, pos.Line))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func allowedGoComment(text string, beforePackage bool) bool {
+	if strings.HasPrefix(text, "//go:") || strings.HasPrefix(text, "//nolint:") {
+		return true
+	}
+	return beforePackage && (strings.HasPrefix(text, "// Code scaffolded by goctl.") || strings.HasPrefix(text, "// goctl "))
 }
 
 func isServingCommand(from string) bool {
@@ -214,15 +317,11 @@ func forbidden(from, to string) bool {
 		!strings.HasPrefix(to, "examples/payments/events/gen/")
 }
 
-func checkTestBuildTags(root string) error {
-	dir, err := os.OpenRoot(root)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = dir.Close() }()
-	return fs.WalkDir(dir.FS(), ".", func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+func checkGoTree(dir *os.Root) error {
+	var errs []error
+	walkErr := fs.WalkDir(dir.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
 		if entry.IsDir() {
 			name := entry.Name()
@@ -231,20 +330,32 @@ func checkTestBuildTags(root string) error {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(entry.Name(), "_test.go") {
+		if !strings.HasSuffix(entry.Name(), ".go") {
 			return nil
 		}
-		return checkTestFileBuildTags(dir, path)
+		data, err := dir.ReadFile(path)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", path, err))
+			return nil
+		}
+		if err := checkGoComments(path, data); err != nil {
+			errs = append(errs, err)
+		}
+		if strings.HasSuffix(entry.Name(), "_test.go") {
+			if err := checkTestFileBuildTags(path, data); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return nil
 	})
+	if walkErr != nil {
+		errs = append(errs, walkErr)
+	}
+	return errors.Join(errs...)
 }
 
-func checkTestFileBuildTags(dir *os.Root, path string) error {
-	file, err := dir.Open(path)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = file.Close() }()
-	scanner := bufio.NewScanner(file)
+func checkTestFileBuildTags(path string, data []byte) error {
+	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
 	for lineNum := 1; scanner.Scan(); lineNum++ {
 		line := strings.TrimSpace(scanner.Text())

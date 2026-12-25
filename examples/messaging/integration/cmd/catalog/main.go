@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"time"
@@ -51,8 +52,13 @@ func (c counted) GetOffer(ctx context.Context, req *catalogv1.GetOfferRequest) (
 }
 
 func main() {
-	file := flag.String("f", "", "service configuration")
-	flag.Parse()
+	flags := flag.NewFlagSet("catalog", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	file := flags.String("f", "", "service configuration")
+	if err := flags.Parse(os.Args[1:]); err != nil || flags.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "catalog startup or shutdown failed")
+		os.Exit(1)
+	}
 	if err := run(*file); err != nil {
 		fmt.Fprintln(os.Stderr, "catalog startup or shutdown failed")
 		os.Exit(1)

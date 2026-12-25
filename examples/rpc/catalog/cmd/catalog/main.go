@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/zeromicro/go-zero/core/logx"
@@ -17,8 +18,13 @@ import (
 )
 
 func main() {
-	file := flag.String("f", "examples/rpc/catalog/etc/catalog.yaml", "service configuration")
-	flag.Parse()
+	flags := flag.NewFlagSet("catalog", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	file := flags.String("f", "examples/rpc/catalog/etc/catalog.yaml", "service configuration")
+	if err := flags.Parse(os.Args[1:]); err != nil || flags.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "catalog startup or shutdown failed")
+		os.Exit(1)
+	}
 	if err := run(*file); err != nil {
 		if errors.Is(err, peer.ErrListen) {
 			fmt.Fprintln(os.Stderr, "catalog listen_failed")

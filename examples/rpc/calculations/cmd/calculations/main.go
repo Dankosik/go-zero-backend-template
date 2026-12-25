@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 
@@ -19,8 +20,13 @@ import (
 var degradedCatalogMissing = web.MustDegradedReason("catalog_missing")
 
 func main() {
-	file := flag.String("f", "examples/rpc/calculations/etc/calculations.yaml", "service configuration")
-	flag.Parse()
+	flags := flag.NewFlagSet("calculations", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	file := flags.String("f", "examples/rpc/calculations/etc/calculations.yaml", "service configuration")
+	if err := flags.Parse(os.Args[1:]); err != nil || flags.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "calculations startup or shutdown failed")
+		os.Exit(1)
+	}
 	if err := run(*file); err != nil {
 		fmt.Fprintln(os.Stderr, "calculations startup or shutdown failed")
 		os.Exit(1)

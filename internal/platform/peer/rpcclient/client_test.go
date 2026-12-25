@@ -5,7 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
-	"encoding/json"
+	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"math"
@@ -75,9 +75,11 @@ func TestClientReservesTimeForCaller(t *testing.T) {
 				t.Errorf("parent %s: budget %s, error %v, parent error %v", tc.parent, budget, err, parent.Err())
 			}
 			var event struct {
-				Content, Peer, Outcome string
-				RPCMethod              string `json:"rpc_method"`
-				Code                   string `json:"grpc_code"`
+				Content   string `json:"content"`
+				Peer      string `json:"peer"`
+				Outcome   string `json:"outcome"`
+				RPCMethod string `json:"rpc_method"`
+				Code      string `json:"grpc_code"`
 			}
 			if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
 				t.Fatalf("missing client log: %v (%s)", err, logs.String())
@@ -153,7 +155,9 @@ func TestClientExpiredStageBeforeDispatch(t *testing.T) {
 					t.Fatal("sent a request after stage cancellation")
 					return nil
 				})
-			var event struct{ Outcome string }
+			var event struct {
+				Outcome string `json:"outcome"`
+			}
 			if status.Code(err) != want || json.Unmarshal(logs.Bytes(), &event) != nil || event.Outcome != outcome {
 				t.Fatalf("want %s/%s, got %v and %s", want, outcome, err, logs.String())
 			}

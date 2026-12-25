@@ -4,7 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"slices"
 	"strings"
@@ -94,7 +95,16 @@ func producerHeaders(h map[string][]string, id string) bool {
 func (pub PublishEventV1) Binding() [32]byte {
 	canonical := pub
 	canonical.ApprovedTraceparent = ""
-	data, _ := json.Marshal(canonical) //nolint:errchkjson // PublishEventV1 contains only JSON-serializable fields
+	data, _ := json.Marshal( //nolint:errchkjson // PublishEventV1 contains only JSON-serializable fields
+		canonical,
+		json.Deterministic(true),
+		json.FormatNilMapAsNull(true),
+		json.FormatNilSliceAsNull(true),
+		jsontext.EscapeForHTML(true),
+		jsontext.EscapeForJS(true),
+		jsontext.AllowInvalidUTF8(true),
+		jsontext.AllowDuplicateNames(true),
+	)
 	return sha256.Sum256(data)
 }
 

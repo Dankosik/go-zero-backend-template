@@ -7,7 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
-	"encoding/json"
+	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -183,8 +183,8 @@ func TestCallerCancellationReachesHandler(t *testing.T) {
 		t.Fatal("cancellation published pending response headers")
 	}
 	var event struct {
-		Status  int
-		Context string
+		Status  int    `json:"status"`
+		Context string `json:"context"`
 	}
 	if json.Unmarshal(logs.Bytes(), &event) != nil || event.Status != w.Code || event.Context != context.Canceled.Error() || strings.Contains(logs.String(), "secret") {
 		t.Errorf("expected a single safe cancellation event, got %s", logs.String())
@@ -354,9 +354,12 @@ func (brokenReply) MarshalJSON() ([]byte, error) { return nil, errors.New("secre
 func checkCompletion(t *testing.T, logs []byte, method, route string, status int, code string, failed bool) {
 	t.Helper()
 	var event struct {
-		Content, Method, Route, Code string
-		Status                       int
-		WriteFailed                  bool `json:"write_failed"`
+		Content     string `json:"content"`
+		Method      string `json:"method"`
+		Route       string `json:"route"`
+		Code        string `json:"code"`
+		Status      int    `json:"status"`
+		WriteFailed bool   `json:"write_failed"`
 	}
 	if json.Unmarshal(logs, &event) != nil || event.Content != "http request" || event.Method != method || event.Route != route ||
 		event.Status != status || event.Code != code || event.WriteFailed != failed {
@@ -954,8 +957,8 @@ func checkReply(t *testing.T, reader *bufio.Reader, status int) http.Header {
 	if status >= 400 {
 		codes := map[int]string{400: "invalid_request", 401: "unauthorized", 403: "forbidden", 408: "request_timeout", 500: "internal", 503: "dependency_unavailable"}
 		var problem struct {
-			Status int
-			Code   string
+			Status int    `json:"status"`
+			Code   string `json:"code"`
 		}
 		if resp.Header.Get("Content-Type") != "application/problem+json" || json.Unmarshal(body, &problem) != nil ||
 			problem.Status != status || problem.Code != codes[status] {

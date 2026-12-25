@@ -2,7 +2,7 @@ package reconcile
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
@@ -167,7 +167,11 @@ func Execute(ctx context.Context, args []string, stdout, stderr io.Writer, cmd C
 		}
 		return 1
 	}
-	if err := json.NewEncoder(stdout).Encode(report); err != nil {
+	encoded, err := json.Marshal(report)
+	if err != nil {
+		return 1
+	}
+	if _, err := stdout.Write(append(encoded, '\n')); err != nil {
 		return 1
 	}
 	return 0
