@@ -7,14 +7,13 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"example.com/backend/examples/booking/internal/api"
 	"example.com/backend/examples/booking/internal/svc"
-	"example.com/backend/examples/booking/internal/types"
 	"example.com/backend/examples/booking/rpc/gen/bookingv1"
 	"example.com/backend/internal/platform/delegation"
 	"example.com/backend/internal/platform/idempotency"
@@ -51,36 +50,29 @@ func Mount(ctx context.Context, cfg Config, trust *identity.Trust, exchanger *de
 	if err != nil {
 		return nil, err
 	}
-	server, err := web.NewProtected(ctx, "booking-portal", cfg.Server, cfg.TLS, auth, cfg.Ready)
-	if err != nil {
-		return nil, err
-	}
 	limit := min(cfg.Server.MaxBytes, maxPortalBytes)
-	server.Routes.AddRoutes([]rest.Route{
-		{
-			Method:  http.MethodPost,
-			Path:    "/v1/reservations",
-			Handler: createPortalHandler(limit, cfg.TargetName, cfg.Now, exchanger, client),
-		},
-		{
-			Method:  http.MethodGet,
-			Path:    "/v1/reservations/:id",
-			Handler: getPortalHandler(cfg.TargetName, cfg.Now, exchanger, client),
-		},
-	})
-	return server, nil
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/reservations", createPortalHandler(limit, cfg.TargetName, cfg.Now, exchanger, client))
+	mux.HandleFunc("GET /v1/reservations/{id}", getPortalHandler(cfg.TargetName, cfg.Now, exchanger, client))
+	return web.NewWithAuth(
+		ctx,
+		cfg.Server,
+		mux,
+		auth,
+		func(ctx context.Context) bool { return trust.Ready(ctx) == nil },
+		web.WithTLS(cfg.TLS),
+		web.WithReady(cfg.Ready),
+	)
 }
 
 func createPortalHandler(limit int64, target string, now func() time.Time, exchanger *delegation.Exchanger, client bookingv1.BookingServiceClient) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := identity.Caller(r.Context())
 		if !ok {
-			web.ObserveAccess(w, local.CallerUnknown, local.AccessMissingCaller)
 			web.Problem(w, http.StatusInternalServerError)
 			return
 		}
 		if !caller.HasScope("booking.read") || !caller.HasScope("booking.write") {
-			web.ObserveAccess(w, local.CallerUser, local.AccessActionDenied)
 			web.Problem(w, http.StatusForbidden)
 			return
 		}
@@ -93,7 +85,7 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
-		var req types.CreateReservationRequest
+		var req api.CreateReservationRequest
 		if !web.Decode(w, r, limit, &req) {
 			return
 		}
@@ -117,7 +109,6 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 		}, grpc.PerRPCCredentials(creds), grpc.Trailer(&trailer))
 		if err != nil {
 			if status.Code(err) == codes.AlreadyExists {
-				web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
 				web.Problem(w, http.StatusConflict)
 				return
 			}
@@ -133,30 +124,26 @@ func createPortalHandler(limit int64, target string, now func() time.Time, excha
 			web.Problem(w, http.StatusBadGateway)
 			return
 		}
-		web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
-		web.JSON(w, http.StatusCreated, types.Created{ID: reply.GetId()}, "/v1/reservations/"+reply.GetId())
+		web.JSON(w, http.StatusCreated, api.Created{ID: reply.GetId()}, "/v1/reservations/"+reply.GetId())
 	}
 }
 
 func getPortalHandler(target string, now func() time.Time, exchanger *delegation.Exchanger, client bookingv1.BookingServiceClient) http.HandlerFunc {
-	bind := web.Bind[types.GetReservationRequest]()
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := identity.Caller(r.Context())
 		if !ok {
-			web.ObserveAccess(w, local.CallerUnknown, local.AccessMissingCaller)
 			web.Problem(w, http.StatusInternalServerError)
 			return
 		}
 		if !caller.HasScope("booking.read") {
-			web.ObserveAccess(w, local.CallerUser, local.AccessActionDenied)
 			web.Problem(w, http.StatusForbidden)
 			return
 		}
-		var req types.GetReservationRequest
-		if !bind(w, r, 0, &req) {
+		if !web.NoBody(w, r) {
 			return
 		}
-		if !strict.ValidUUID(req.ID) || r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 {
+		id := r.PathValue("id")
+		if !strict.ValidUUID(id) || r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 {
 			web.Problem(w, http.StatusBadRequest)
 			return
 		}
@@ -171,7 +158,7 @@ func getPortalHandler(target string, now func() time.Time, exchanger *delegation
 		}
 		var trailer metadata.MD
 		reply, err := client.GetReservation(stageCtx, &bookingv1.GetReservationRequest{
-			Id: new(req.ID),
+			Id: new(id),
 		}, grpc.PerRPCCredentials(creds), grpc.Trailer(&trailer))
 		if err != nil {
 			delegation.WriteRPCReadProblem(w, r, delegation.RPCFailure{
@@ -182,11 +169,10 @@ func getPortalHandler(target string, now func() time.Time, exchanger *delegation
 			})
 			return
 		}
-		if reply.GetId() != req.ID || reply.GetRoom() == "" {
+		if reply.GetId() != id || reply.GetRoom() == "" {
 			web.Problem(w, http.StatusBadGateway)
 			return
 		}
-		web.ObserveAccess(w, local.CallerUser, local.AccessAllowed)
-		web.JSON(w, http.StatusOK, types.Reservation{ID: reply.GetId(), Room: reply.GetRoom()}, "")
+		web.JSON(w, http.StatusOK, api.Reservation{ID: reply.GetId(), Room: reply.GetRoom()}, "")
 	}
 }

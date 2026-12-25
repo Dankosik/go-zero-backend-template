@@ -23,7 +23,7 @@ func TestNewValidatesRemoteBeforePostgres(t *testing.T) {
 		t.Fatal("expected invalid peer configuration")
 	}
 
-	got, err := svc.New(cfg, remote, postgres.Config{})
+	got, err := svc.New(t.Context(), cfg, remote, postgres.Config{})
 	if got != nil {
 		_ = got.Close()
 		t.Fatal("expected nil ServiceContext on invalid remote")

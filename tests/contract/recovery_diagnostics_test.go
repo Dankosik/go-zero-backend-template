@@ -147,18 +147,6 @@ func TestRecoveryBinariesSafeDiagnosticsAndInterrupt(t *testing.T) {
 	for _, tc := range targets {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			depsCmd := exec.CommandContext(t.Context(), "go", "list", "-deps", tc.pkg)
-			depsCmd.Dir = "../.."
-			depsOut, err := depsCmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("list deps %s: %v\n%s", tc.pkg, err, depsOut)
-			}
-			for line := range bytes.Lines(depsOut) {
-				if bytes.Equal(bytes.TrimSpace(line), []byte("github.com/zeromicro/go-zero/core/proc")) {
-					t.Fatalf("%s unexpectedly links go-zero/core/proc", tc.pkg)
-				}
-			}
-
 			bin := filepath.Join(t.TempDir(), tc.name)
 			buildCmd := exec.CommandContext(t.Context(), "go", "build", "-o", bin, tc.pkg)
 			buildCmd.Dir = "../.."

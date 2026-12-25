@@ -6,8 +6,17 @@ func TestCheckYAML(t *testing.T) {
 	if err := checkYAML("ok.yaml", []byte("key: value\n")); err != nil {
 		t.Fatalf("valid YAML rejected: %v", err)
 	}
+	if err := checkYAML("empty.yaml", []byte("")); err == nil {
+		t.Fatal("empty YAML file accepted")
+	}
+	if err := checkYAML("null.yaml", []byte("null\n")); err == nil {
+		t.Fatal("null YAML document accepted")
+	}
 	if err := checkYAML("dup.yaml", []byte("a: 1\na: 2\n")); err == nil {
 		t.Fatal("duplicate YAML key accepted")
+	}
+	if err := checkYAML("nested-dup.yaml", []byte("outer:\n  a: 1\n  a: 2\n")); err == nil {
+		t.Fatal("nested duplicate YAML key accepted")
 	}
 	if err := checkYAML("tab.yaml", []byte("a:\n\tb: 1\n")); err == nil {
 		t.Fatal("tab in YAML accepted")

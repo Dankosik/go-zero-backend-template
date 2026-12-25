@@ -19,7 +19,6 @@ import (
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/browser-confirm"
 	"example.com/backend/internal/platform/identity/bearer"
@@ -151,11 +150,7 @@ func (f *fixture) replica(t *testing.T) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
-	router, err := rest.NewServerless(server.Routes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return http.HandlerFunc(router.Serve)
+	return server
 }
 
 func get(path string, cookies ...*http.Cookie) *http.Request {
@@ -322,14 +317,14 @@ func authEvents(t *testing.T, raw string) []authEvent {
 			continue
 		}
 		var entry struct {
-			Content string `json:"content"`
+			Msg     string `json:"msg"`
 			Action  string `json:"action"`
 			Outcome string `json:"outcome"`
 		}
 		if err := json.Unmarshal([]byte(trimmed), &entry); err != nil {
 			t.Fatalf("invalid structured log line %q: %v", trimmed, err)
 		}
-		if entry.Content == "browser authentication" {
+		if entry.Msg == "browser authentication" {
 			events = append(events, authEvent{Action: entry.Action, Outcome: entry.Outcome})
 		}
 	}
@@ -378,14 +373,9 @@ func pausedLookupHandler(t *testing.T, f *fixture, accountID uuid.UUID) (http.Ha
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := web.New("paused", local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 4, MaxBytes: 4096}, nil)
+	s, err := web.New(local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxConcurrent: 4, MaxBytes: 4096}.Server(), paused.Handler(http.NotFoundHandler()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	paused.Register(s.Routes)
-	router, err := rest.NewServerless(s.Routes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return http.HandlerFunc(router.Serve), started, unblock
+	return s, started, unblock
 }

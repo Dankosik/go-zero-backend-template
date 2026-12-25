@@ -3,7 +3,6 @@
 package adoption_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json/v2"
 	"io/fs"
@@ -16,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"go.yaml.in/yaml/v2"
+	"go.yaml.in/yaml/v3"
 	"golang.org/x/mod/modfile"
 
 	"example.com/backend/tests/fixtures/adoptiontest"
@@ -76,15 +75,11 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 
 	serviceDir := filepath.Join(dir, standaloneProductApp)
 	check(t, os.CopyFS(serviceDir, os.DirFS(filepath.Join(root, "examples", "standalone"))))
-	for _, generated := range []string{"internal/handler/routes.go", "internal/types/types.go"} {
-		check(t, os.Remove(filepath.Join(serviceDir, generated)))
-	}
 
 	rewriteProductModule(t, dir, module, pathRewrite{
 		old: "example.com/backend/examples/standalone",
 		new: module + "/" + standaloneProductApp,
 	})
-	regenerateStandaloneBindings(t, dir, module)
 	assertNoTemplateReferences(t, dir)
 
 	run(t, dir, "go", "mod", "tidy")
@@ -108,7 +103,7 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 	required := []adoptiontest.RequiredTest{
 		{Package: module + "/internal/platform/endpoint", Test: "TestTarget"},
 		{Package: module + "/internal/platform/runtime", Test: "TestServerConfig"},
-		{Package: module + "/internal/platform/runtime/safelog", Test: "TestWriterFiltersUnknownFieldsAndRawErrors"},
+		{Package: module + "/internal/platform/runtime", Test: "TestLoggerRedactsSecretsAndCorrelatesContext"},
 		{Package: module + "/internal/platform/runtime/correlation", Test: "TestParseTraceparentMatchesOTelExtractor"},
 		{Package: module + "/internal/platform/web", Test: "TestDecodeRejectsUnsupportedRepresentation"},
 		{Package: module + "/internal/platform/web", Test: "TestLocalServer"},
@@ -127,6 +122,7 @@ func prepareAdoptedStandalone(t *testing.T, root, name, module string, wholeLibr
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/postgres", Test: "TestCommitOutcome"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/providerhttp", Test: "TestParseHTTPSBaseURLAndNewClientValidation"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/recovery", Test: "TestLoadOneConfiguration"},
+			adoptiontest.RequiredTest{Package: module + "/internal/platform/regfile", Test: "TestReadAcceptsRegularFilesAndSymlinks"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/redis/display", Test: "TestConfigValidationAndZeroValue"},
 			adoptiontest.RequiredTest{Package: module + "/internal/platform/telemetry", Test: "TestConfigValidation"},
 		)
@@ -228,6 +224,7 @@ func assertStandaloneCommandDependencies(t *testing.T, full, selected *adoptedSt
 	forbiddenModules := []string{
 		"example.com/backend",
 		"example.com/backend/",
+		"github.com/zeromicro/go-zero",
 		"github.com/jackc/pgx/v5",
 		"github.com/pressly/goose/v3",
 		"github.com/riverqueue/",
@@ -251,6 +248,7 @@ func assertStandaloneCommandDependencies(t *testing.T, full, selected *adoptedSt
 		"internal/platform/providerhttp",
 		"internal/platform/recovery",
 		"internal/platform/redis",
+		"internal/platform/regfile",
 		"internal/platform/telemetry",
 	}
 
@@ -331,15 +329,6 @@ func rewriteProductModule(t *testing.T, dir, module string, moves ...pathRewrite
 		}
 		return nil
 	}))
-}
-
-func regenerateStandaloneBindings(t *testing.T, dir, module string) {
-	t.Helper()
-	regenerateAPIBindings(t, dir, standaloneProductApp, "standalone.api")
-	routes := read(t, filepath.Join(dir, standaloneProductApp, "internal", "handler", "routes.go"))
-	if !bytes.Contains(routes, []byte(module+"/"+standaloneProductApp+"/internal/svc")) {
-		t.Fatalf("regenerated routes.go missing product import %s:\n%s", module, routes)
-	}
 }
 
 func assertNoTemplateReferences(t *testing.T, dir string) {

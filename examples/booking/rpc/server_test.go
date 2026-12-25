@@ -13,7 +13,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
-	"example.com/backend/internal/platform/delegation"
+	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
 )
 
@@ -52,7 +52,7 @@ func TestRPCErrorCommitClassification(t *testing.T) {
 			ctx := grpc.NewContextWithServerTransportStream(t.Context(), stream)
 			err := rpcError(ctx, tc.err)
 			st := status.Convert(err)
-			if st.Code() != tc.code || st.Message() != tc.msg || delegation.Uncommitted(stream.trailer) != tc.uncommitted {
+			if st.Code() != tc.code || st.Message() != tc.msg || peer.Uncommitted(stream.trailer) != tc.uncommitted {
 				t.Fatalf("got (%s, %q) trailer=%v, want (%s, %q) uncommitted=%t", st.Code(), st.Message(), stream.trailer, tc.code, tc.msg, tc.uncommitted)
 			}
 		})
@@ -64,7 +64,7 @@ func TestRPCErrorCanceledCallerBeforeCommit(t *testing.T) {
 	ctx, cancel := context.WithCancel(grpc.NewContextWithServerTransportStream(t.Context(), stream))
 	cancel()
 	err := rpcError(ctx, errors.Join(postgres.ErrCommitAborted, context.Canceled))
-	if status.Code(err) != codes.Canceled || delegation.Uncommitted(stream.trailer) {
+	if status.Code(err) != codes.Canceled || peer.Uncommitted(stream.trailer) {
 		t.Fatalf("caller cancellation got %v trailer=%v, want Canceled without uncommitted trailer", err, stream.trailer)
 	}
 }

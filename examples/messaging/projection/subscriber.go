@@ -3,12 +3,12 @@ package projection
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 	js "github.com/nats-io/nats.go/jetstream"
-	"github.com/zeromicro/go-zero/core/logx"
 	"golang.org/x/sync/errgroup"
 
 	"example.com/backend/internal/platform/inbox/consume"
@@ -57,10 +57,11 @@ func repairLoopWith(ctx context.Context, repair func(context.Context) (bool, err
 			if shutdownRepairError(ctx, err) {
 				return nil
 			}
-			if !retryRepair(err) {
+			reason, ok := retryRepair(err)
+			if !ok {
 				return err
 			}
-			logx.WithContext(ctx).Error("projection_repair_retry")
+			slog.ErrorContext(ctx, "projection_repair_retry", slog.String("reason", reason))
 		}
 		if !progress {
 			select {
@@ -84,15 +85,20 @@ func shutdownRepairError(ctx context.Context, err error) bool {
 	return ok && pg.Code == pgerrcode.QueryCanceled
 }
 
-func retryRepair(err error) bool {
-	if errors.Is(err, inbox.ErrUncertain) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, pgconn.ErrConnClosed) {
-		return true
+func retryRepair(err error) (string, bool) {
+	switch {
+	case errors.Is(err, inbox.ErrUncertain):
+		return "uncertain", true
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout", true
+	case errors.Is(err, pgconn.ErrConnClosed):
+		return "conn_closed", true
 	}
 	if pg, ok := errors.AsType[*pgconn.PgError](err); ok {
 		switch pg.Code {
 		case pgerrcode.SerializationFailure, pgerrcode.DeadlockDetected, pgerrcode.LockNotAvailable, pgerrcode.QueryCanceled, pgerrcode.TooManyConnections:
-			return true
+			return pg.Code, true
 		}
 	}
-	return false
+	return "", false
 }

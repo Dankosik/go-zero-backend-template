@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/oidc"
 )
 
@@ -372,7 +371,7 @@ func testRefreshProviderFailures(t *testing.T) {
 					w.WriteHeader(http.StatusServiceUnavailable)
 				}
 			})
-			logs := safelogtest.Capture(t)
+			logs := captureLogs(t)
 			f.check(t, a, cookie, true, tc.immediate)
 			if tc.name == "unavailable" && !slices.Contains(authEvents(t, logs.String()), authEvent{Action: "refresh", Outcome: "unavailable"}) {
 				t.Fatalf("missing refresh unavailable event on expired access token: %s", logs.String())
@@ -601,7 +600,7 @@ func testRefreshPreSendFallbackWhileAccessTokenValid(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.provider.FailNextHandshake(nil)
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 	f.check(t, s, cookie, true, http.StatusOK)
 	if f.provider.Refreshes() != 0 {
 		t.Fatalf("pre-send failure recorded %d provider refreshes, want 0", f.provider.Refreshes())

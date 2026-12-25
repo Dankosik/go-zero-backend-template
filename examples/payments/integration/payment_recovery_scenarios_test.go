@@ -30,7 +30,6 @@ import (
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/paymenttest"
 	"example.com/backend/tests/fixtures/probe"
 )
@@ -110,7 +109,7 @@ func (s *paymentSuite) testLegacyChargeRequiresExactVerifiedReference(t *testing
 
 func (s *paymentSuite) testGuardsForScopeDriftExpiredWindowZeroCapabilityKeyRotationAndLostTx0Commit(t *testing.T) {
 	ctx := t.Context()
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 
 	resScope := uuid.New().String()
 	accScope := s.startPayment(t, resScope, uuid.New().String(), 1100, "tok_synth_ok")
@@ -1501,7 +1500,7 @@ func (s *paymentSuite) testGetPaymentPrincipalIsolation(t *testing.T) {
 
 func (s *paymentSuite) testConcurrentEqualIdempotencyKeyRaceReplaysSinglePayment(t *testing.T) {
 	ctx := t.Context()
-	raceLogs := safelogtest.Capture(t)
+	raceLogs := captureLogs(t)
 	raceCfg := s.cluster.Config("payments_app")
 	raceCfg.MaxConns = 4
 	baseRacePool := openPool(t, "payments", raceCfg)

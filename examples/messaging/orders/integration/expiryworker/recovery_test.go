@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"os/signal"
 	"slices"
 	"sync"
 	"syscall"
@@ -29,7 +30,6 @@ import (
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/tests/fixtures/pgtest"
 	"example.com/backend/tests/fixtures/probe"
@@ -66,7 +66,7 @@ func workerPool(t *testing.T, cfg postgres.Config) *pgxpool.Pool {
 
 func runChild(t *testing.T, cfg postgres.Config) {
 	t.Helper()
-	ctx, stop := local.WorkerContext(4 * time.Second)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	pool := workerPool(t, cfg)
 	r := jobs.NewRegistry()

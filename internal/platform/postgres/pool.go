@@ -44,6 +44,27 @@ func NewWorkerPool(ctx context.Context, owner string, cfg Config) (*pgxpool.Pool
 	return runtimePool(ctx, owner, owner+"_worker", cfg)
 }
 
+func ClosePool(ctx context.Context, pool *pgxpool.Pool) error {
+	if pool == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		pool.Close()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 type poolAcquireError struct {
 	err error
 }

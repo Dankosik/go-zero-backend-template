@@ -6,9 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"google.golang.org/grpc"
 
 	"example.com/backend/examples/rpc/catalog"
@@ -18,6 +20,7 @@ import (
 )
 
 func main() {
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	flags := flag.NewFlagSet("catalog", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	file := flags.String("f", "examples/rpc/catalog/etc/catalog.yaml", "service configuration")
@@ -35,18 +38,20 @@ func main() {
 	}
 }
 
-func run(file string) (err error) {
+func run(file string) error {
+	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	var c local.Config
 	if err := local.Load(file, &c); err != nil {
 		return err
 	}
-	server, err := peer.NewServer("catalog", c, func(g *grpc.Server) {
+	server, err := peer.NewServer(c, func(g *grpc.Server) {
 		catalogv1.RegisterCatalogServiceServer(g, catalog.Service{AmountMinor: 12345})
 	})
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, logx.Close()) }()
 	defer server.Stop()
-	return server.Serve(context.Background())
+	return server.Serve(runCtx)
 }

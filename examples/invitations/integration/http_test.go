@@ -15,11 +15,9 @@ import (
 	"testing"
 	"uuid"
 
-	"github.com/zeromicro/go-zero/rest"
-
+	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/examples/invitations/internal/handler"
 	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
@@ -46,15 +44,17 @@ func (b observedBody) Read(p []byte) (int, error) {
 func mountInvitations(t *testing.T, service *svc.ServiceContext, ready func(context.Context) bool, reads *atomic.Int32) *httptest.Server {
 	t.Helper()
 	cfg := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", MaxConcurrent: 2, MaxBytes: service.MaxBytes, TimeoutMillis: 2000}
-	server, err := web.NewNoStore("invitations", cfg, ready)
-	check(t, err)
-	t.Cleanup(server.Routes.Stop)
-	handler.RegisterHandlers(server.Routes, service)
-	router, err := rest.NewServerless(server.Routes)
+	mux := http.NewServeMux()
+	handler.Mount(mux, service)
+	opts := []web.Option{web.WithNoStore()}
+	if ready != nil {
+		opts = append(opts, web.WithReady(ready))
+	}
+	server, err := web.New(cfg.Server(), mux, opts...)
 	check(t, err)
 	s := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = observedBody{r.Body, reads}
-		router.Serve(w, r)
+		server.ServeHTTP(w, r)
 	}))
 	s.Start()
 	return s
@@ -157,7 +157,7 @@ func problemTitle(status int, code string) string {
 func create(t *testing.T, s *httptest.Server, r *http.Request) string {
 	t.Helper()
 	res := send(t, s, r, 201, "")
-	var created types.Created
+	var created api.Created
 	if err := json.Unmarshal(res.body, &created, json.RejectUnknownMembers(true)); err != nil {
 		t.Fatal(err)
 	}

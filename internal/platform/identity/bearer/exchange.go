@@ -7,13 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -36,6 +36,8 @@ type ExchangeConfig struct {
 	Timeout      time.Duration
 	MaxBytes     int64
 }
+
+func (ExchangeConfig) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 func (c ExchangeConfig) Validate() error {
 	if !validName(c.ClientID) || strings.TrimSpace(c.ClientSecret) == "" {
@@ -84,8 +86,9 @@ type DelegatedToken struct {
 	raw    string
 }
 
-func (DelegatedToken) String() string   { return "[redacted]" }
-func (DelegatedToken) GoString() string { return "identity.DelegatedToken{[redacted]}" }
+func (DelegatedToken) String() string       { return "[redacted]" }
+func (DelegatedToken) GoString() string     { return "identity.DelegatedToken{[redacted]}" }
+func (DelegatedToken) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 func (DelegatedToken) MarshalText() ([]byte, error) {
 	return nil, errors.New("delegated token cannot be marshaled")
 }
@@ -108,8 +111,9 @@ type Exchanger struct {
 	maxBytes   int64
 }
 
-func (Exchanger) String() string   { return "[redacted]" }
-func (Exchanger) GoString() string { return "identity.Exchanger{[redacted]}" }
+func (Exchanger) String() string        { return "[redacted]" }
+func (Exchanger) GoString() string      { return "identity.Exchanger{[redacted]}" }
+func (*Exchanger) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 func NewExchanger(trust *Trust, cfg ExchangeConfig) (*Exchanger, error) {
 	if trust == nil || trust.Issuer() == "" {
@@ -334,6 +338,6 @@ func classifyExchangeStatus(ctx context.Context, status int, body []byte) error 
 }
 
 func recordExchange(ctx context.Context, outcome string) {
-	logx.WithContext(ctx).Infow("delegation exchange", logx.Field("outcome", outcome))
+	slog.InfoContext(ctx, "delegation exchange", slog.String("outcome", outcome))
 	trace.SpanFromContext(ctx).AddEvent("delegation exchange", trace.WithAttributes(attribute.String("outcome", outcome)))
 }

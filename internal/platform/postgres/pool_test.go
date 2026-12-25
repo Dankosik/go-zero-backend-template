@@ -404,3 +404,20 @@ func TestNewPoolIgnoresAmbientHomeRootCert(t *testing.T) {
 		}
 	})
 }
+
+func TestClosePool(t *testing.T) {
+	ctx, cfg, _ := testConfig(t)
+	if err := postgres.ClosePool(ctx, nil); err != nil {
+		t.Fatalf("ClosePool(nil) = %v, want nil", err)
+	}
+	pool, err := postgres.NewPool(ctx, cfg.Database, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := postgres.ClosePool(ctx, pool); err != nil {
+		t.Fatalf("ClosePool(pool) = %v, want nil", err)
+	}
+	if !postgrestest.IsClosedPool(ctx, pool) {
+		t.Fatal("ClosePool returned nil without closing pool")
+	}
+}

@@ -32,8 +32,8 @@ import (
 	mailwkr "example.com/backend/examples/invitations/events/mail/worker"
 	"example.com/backend/examples/invitations/events/producer"
 	relayworker "example.com/backend/examples/invitations/events/worker"
+	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/examples/invitations/internal/types"
 	invmailv1 "example.com/backend/examples/invitations/rpc/gen/invitationsmailv1"
 	"example.com/backend/examples/invitations/rpc/mailserver"
 	"example.com/backend/internal/platform/event"
@@ -223,7 +223,7 @@ func (s *eventMailSuite) mailRunnerConfig() runner.Config {
 
 func (s *eventMailSuite) postInvitation(t *testing.T, idemKey, recipient string) string {
 	t.Helper()
-	body, err := json.Marshal(types.CreateInvitationRequest{Email: new(recipient)})
+	body, err := json.Marshal(api.CreateInvitationRequest{Email: new(recipient)})
 	check(t, err)
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, s.apiServer.URL+"/v1/invitations", bytes.NewReader(body))
 	check(t, err)

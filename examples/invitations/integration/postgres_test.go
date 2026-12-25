@@ -7,6 +7,8 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -18,7 +20,6 @@ import (
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/logx"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
@@ -26,9 +27,10 @@ import (
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 type invitationTrace struct {
@@ -123,12 +125,12 @@ func (c acquireNotifyContext) Done() <-chan struct{} {
 }
 
 type pgDiagnosticEvent struct {
-	Content     string `json:"content"`
+	Msg         string `json:"msg"`
 	Phase       string `json:"phase"`
 	Outcome     string `json:"outcome"`
 	Cause       string `json:"cause"`
 	OpRef       string `json:"op_ref"`
-	Duration    string `json:"duration"`
+	Duration    int64  `json:"duration"`
 	EmptyWaitMs int64  `json:"empty_wait_ms"`
 	Max         int    `json:"max"`
 	Acquired    int    `json:"acquired"`
@@ -136,7 +138,7 @@ type pgDiagnosticEvent struct {
 
 type invitationsDBSuite struct {
 	site  *invitationSite
-	logs  *safelogtest.Buffer
+	logs  *probe.SyncBuffer
 	base  *pgxpool.Pool
 	db    *pgxpool.Pool
 	trace *invitationTrace
@@ -147,7 +149,7 @@ type invitationsDBSuite struct {
 func newInvitationsDBSuite(t *testing.T) *invitationsDBSuite {
 	t.Helper()
 	site := newSite(t)
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 	base := site.App
 	cfg := base.Config()
 	cfg.MaxConns = 1
@@ -218,7 +220,8 @@ func (s *invitationsDBSuite) expectTimeout(t *testing.T, budget time.Duration) {
 	ctx := t.Context()
 	initial := s.site.countNow(t)
 	s.trace.reset()
-	create := handler.CreateInvitationHandler(&svc.ServiceContext{
+	create := http.NewServeMux()
+	handler.Mount(create, &svc.ServiceContext{
 		MaxBytes: 4096, Create: s.inv.Create,
 		Authorize: func(context.Context, svc.Action) (svc.Actor, error) { return s.actor, nil },
 	})
@@ -246,7 +249,7 @@ func parsePGDiagnosticEvents(raw, opRef string) []pgDiagnosticEvent {
 	var out []pgDiagnosticEvent
 	for line := range strings.Lines(raw) {
 		var ev pgDiagnosticEvent
-		if json.Unmarshal([]byte(line), &ev) == nil && ev.Content == "invitations postgres" && (opRef == "" || ev.OpRef == opRef) {
+		if json.Unmarshal([]byte(line), &ev) == nil && ev.Msg == "invitations postgres" && (opRef == "" || ev.OpRef == opRef) {
 			out = append(out, ev)
 		}
 	}
@@ -268,11 +271,7 @@ func findPGPhase(t *testing.T, events []pgDiagnosticEvent, phase, wantOutcome st
 	t.Helper()
 	for _, ev := range events {
 		if ev.Phase == phase && ev.Outcome == wantOutcome {
-			d, err := time.ParseDuration(ev.Duration)
-			if err != nil {
-				t.Fatalf("invalid duration %q for %+v: %v", ev.Duration, ev, err)
-			}
-			return ev, d
+			return ev, time.Duration(ev.Duration)
 		}
 	}
 	t.Fatalf("missing phase=%s outcome=%s in events %+v", phase, wantOutcome, events)
@@ -418,7 +417,7 @@ func (s *invitationsDBSuite) testPhaseDurations(t *testing.T) {
 		}
 		for _, ev := range events {
 			if ev.Phase == "acquire" {
-				if d, err := time.ParseDuration(ev.Duration); err != nil || d >= 50*time.Millisecond {
+				if time.Duration(ev.Duration) >= 50*time.Millisecond {
 					t.Fatalf("unexpected slow acquire during slow write: %+v", ev)
 				}
 			}
@@ -956,8 +955,9 @@ func (s *invitationsDBSuite) testAcquireDiagnosticPanicReleasesSlot(t *testing.T
 	observer := postgres.Observer{Pool: pool, Message: "invitations postgres"}
 	var caught any
 	func() {
-		defer logx.SetWriter(logx.Reset())
-		logx.SetWriter(logx.NewWriter(panickingLogWriter{}))
+		prev := slog.Default()
+		defer slog.SetDefault(prev)
+		slog.SetDefault(local.NewLogger(panickingLogWriter{}))
 		defer func() { caught = recover() }()
 		conn, err := observer.Acquire(ctx, time.Second, 0)
 		check(t, err)

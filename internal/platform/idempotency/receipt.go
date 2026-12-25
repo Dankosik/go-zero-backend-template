@@ -10,6 +10,14 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+)
+
+const (
+	scopeName       = "example.com/backend/internal/platform/idempotency"
+	maxOperationLen = 64
 )
 
 type Outcome string
@@ -24,6 +32,55 @@ const (
 	OutcomeInProgress   Outcome = "in_progress"
 	OutcomeAborted      Outcome = "aborted"
 )
+
+func RecordOutcome(ctx context.Context, operation string, outcome Outcome) {
+	if !validOperation(operation) || !validOutcome(outcome) {
+		return
+	}
+	counter, err := otel.GetMeterProvider().Meter(scopeName).Int64Counter("idempotency_outcomes_total")
+	if err != nil {
+		return
+	}
+	counter.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("operation", operation),
+		attribute.String("op_outcome", string(outcome)),
+	))
+}
+
+func validOutcome(outcome Outcome) bool {
+	switch outcome {
+	case OutcomeCreated, OutcomeReplayed, OutcomeReplayedRace, OutcomeMismatch,
+		OutcomeDenied, OutcomeUnknown, OutcomeInProgress, OutcomeAborted:
+		return true
+	default:
+		return false
+	}
+}
+
+func validOperation(op string) bool {
+	if op == "" || len(op) > maxOperationLen {
+		return false
+	}
+	if op[0] < 'a' || op[0] > 'z' {
+		return false
+	}
+	prevSep := false
+	for i := 1; i < len(op); i++ {
+		c := op[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'):
+			prevSep = false
+		case c == '.' || c == '_' || c == '-':
+			if prevSep {
+				return false
+			}
+			prevSep = true
+		default:
+			return false
+		}
+	}
+	return !prevSep
+}
 
 var (
 	ErrMismatch   = errors.New("operation key reused for different intent")

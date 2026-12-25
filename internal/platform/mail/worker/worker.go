@@ -37,7 +37,6 @@ const (
 	maxDedupeScopeBytes   = 512
 	DefaultSoftStop       = 6 * time.Second
 	DefaultDrain          = 8 * time.Second
-	DefaultShutdown       = 10 * time.Second
 )
 
 type ProviderRequest struct {

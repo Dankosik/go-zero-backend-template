@@ -9,12 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,15 +33,60 @@ import (
 	"example.com/backend/internal/platform/jobs/jobstest"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/postgres/postgrestest"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/telemetry"
 )
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return bytes.Clone(b.buf.Bytes())
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncLogBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
+func captureLogs(t testing.TB) *syncLogBuffer {
+	t.Helper()
+	buf := &syncLogBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
+
+func discardLogs(t testing.TB) {
+	t.Helper()
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(io.Discard))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+}
 
 func isolateWorkerTelemetry(t *testing.T) {
 	t.Helper()
 	oteltest.IsolateGlobals(t)
-	safelogtest.Discard(t)
+	discardLogs(t)
 	otel.SetMeterProvider(noop.NewMeterProvider())
 }
 
@@ -133,8 +180,8 @@ func startBlackholeCollector(t *testing.T) (endpoint, caFile string) {
 
 func TestServeRejectsInvalidConfigAndNilHooks(t *testing.T) {
 	type custom struct {
-		Postgres postgres.Config
-		Extra    string
+		Postgres postgres.Config `yaml:"Postgres"`
+		Extra    string          `yaml:"Extra"`
 	}
 	pgFn := func(c *custom) postgres.Config { return c.Postgres }
 	runFn := func(context.Context, *pgxpool.Pool, custom) error { return nil }
@@ -198,8 +245,8 @@ func TestServeTelemetrySelectionAndValidation(t *testing.T) {
 
 	t.Run("invalid_enabled_telemetry_rejected_before_run", func(t *testing.T) {
 		type workerCfg struct {
-			Postgres  postgres.Config
-			Telemetry *telemetry.Config
+			Postgres  postgres.Config   `yaml:"Postgres"`
+			Telemetry *telemetry.Config `yaml:"Telemetry"`
 		}
 		cfgFile := writeWorkerYAML(t, "orders", addr, caPath, passPath, "Telemetry:\n  Enabled: true\n  Endpoint: https://bad.example.test:4318\n  SampleRatio: 1\n")
 		entered := false
@@ -222,8 +269,8 @@ func TestServeTelemetrySelectionAndValidation(t *testing.T) {
 
 	t.Run("absent_or_disabled_telemetry_runs_without_collector", func(t *testing.T) {
 		type workerCfg struct {
-			Postgres  postgres.Config
-			Telemetry *telemetry.Config
+			Postgres  postgres.Config   `yaml:"Postgres"`
+			Telemetry *telemetry.Config `yaml:"Telemetry"`
 		}
 		for _, tc := range []struct {
 			name  string
@@ -259,7 +306,7 @@ func TestServeTelemetrySelectionAndValidation(t *testing.T) {
 
 	t.Run("explicit_no_telemetry_runs_without_collector", func(t *testing.T) {
 		type workerCfg struct {
-			Postgres postgres.Config
+			Postgres postgres.Config `yaml:"Postgres"`
 		}
 		cfgFile := writeWorkerYAML(t, "orders", addr, caPath, passPath, "")
 		entered := false
@@ -429,7 +476,7 @@ func TestServeTelemetryFlushOrderAndBoundedOutageShutdown(t *testing.T) {
 
 	t.Run("partial_init_postgres_error_bounds_blackhole_shutdown_and_preserves_error", func(t *testing.T) {
 		isolateWorkerTelemetry(t)
-		logs := safelogtest.Capture(t)
+		logs := captureLogs(t)
 
 		addr, caPath, _ := writeTestPGFixture(t)
 		endpoint, collectorCA := startBlackholeCollector(t)
@@ -461,7 +508,7 @@ func TestServeTelemetryFlushOrderAndBoundedOutageShutdown(t *testing.T) {
 
 	t.Run("partial_init_run_error_bounds_blackhole_shutdown_and_preserves_error", func(t *testing.T) {
 		isolateWorkerTelemetry(t)
-		logs := safelogtest.Capture(t)
+		logs := captureLogs(t)
 
 		addr, caPath, passPath := writeTestPGFixture(t)
 		endpoint, collectorCA := startBlackholeCollector(t)
@@ -684,22 +731,20 @@ func TestMainSubprocessGuards(t *testing.T) {
 		case "main_with_unknown_flag":
 			os.Args = []string{"worker", "--" + os.Getenv("JOBS_CMD_TEST_MARKER") + "=leak"}
 			Command[Config]{
-				Owner:        "orders",
-				ConfigFile:   cfgPath,
-				ShutdownWait: time.Second,
-				Postgres:     func(c *Config) postgres.Config { return c.Postgres },
-				Telemetry:    func(c *Config) *telemetry.Config { return c.Telemetry },
-				Run:          func(context.Context, *pgxpool.Pool, Config) error { return nil },
+				Owner:      "orders",
+				ConfigFile: cfgPath,
+				Postgres:   func(c *Config) postgres.Config { return c.Postgres },
+				Telemetry:  func(c *Config) *telemetry.Config { return c.Telemetry },
+				Run:        func(context.Context, *pgxpool.Pool, Config) error { return nil },
 			}.Main()
 		case "main_with_drain_timeout":
 			os.Args = []string{"worker", "-f", cfgPath}
 			Command[Config]{
-				Owner:        "orders",
-				ConfigFile:   cfgPath,
-				ShutdownWait: time.Second,
-				Postgres:     func(c *Config) postgres.Config { return c.Postgres },
-				Telemetry:    func(c *Config) *telemetry.Config { return c.Telemetry },
-				Run:          func(context.Context, *pgxpool.Pool, Config) error { return ErrDrainTimeout },
+				Owner:      "orders",
+				ConfigFile: cfgPath,
+				Postgres:   func(c *Config) postgres.Config { return c.Postgres },
+				Telemetry:  func(c *Config) *telemetry.Config { return c.Telemetry },
+				Run:        func(context.Context, *pgxpool.Pool, Config) error { return ErrDrainTimeout },
 			}.Main()
 		}
 		return

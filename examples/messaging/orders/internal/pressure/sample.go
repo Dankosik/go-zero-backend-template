@@ -3,13 +3,13 @@ package pressure
 import (
 	"context"
 	"encoding/json/v2"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/google/renameio/v2"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/logx"
 )
 
 type storage struct {
@@ -54,15 +54,15 @@ func (g *Gate) watch(ctx context.Context, pool *pgxpool.Pool) {
 			state := g.observe(time.Now(), s, fault)
 			if previous != state.Reason {
 				if state.Limit == 0 && state.Reason != "stopped" {
-					logx.Error("orders_pressure_", state.Reason)
+					slog.ErrorContext(ctx, "orders_pressure", slog.String("reason", state.Reason))
 				} else {
-					logx.Info("orders_pressure_", state.Reason)
+					slog.InfoContext(ctx, "orders_pressure", slog.String("reason", state.Reason))
 				}
 				previous = state.Reason
 			}
 			failed := p.StatusFile != "" && !writeStatus(p.StatusFile, state)
 			if failed && !outputFailed {
-				logx.Error("pressure_status_unavailable")
+				slog.ErrorContext(ctx, "pressure_status_unavailable")
 			}
 			outputFailed = failed
 			timer.Reset(interval)

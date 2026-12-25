@@ -7,8 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/zeromicro/go-zero/rest"
-
 	"example.com/backend/examples/browser-confirm/internal/handler"
 	"example.com/backend/examples/browser-confirm/internal/svc"
 	"example.com/backend/internal/platform/runtime"
@@ -17,12 +15,9 @@ import (
 
 func TestConfirmFailsClosedWithoutSessionMiddleware(t *testing.T) {
 	c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", MaxConcurrent: 1, MaxBytes: 256, TimeoutMillis: 1000}
-	server, err := web.New("browser-confirm", c, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler.RegisterHandlers(server.Routes, &svc.ServiceContext{MaxBytes: c.MaxBytes})
-	router, err := rest.NewServerless(server.Routes)
+	mux := http.NewServeMux()
+	handler.Mount(mux, &svc.ServiceContext{MaxBytes: c.MaxBytes})
+	server, err := web.New(c.Server(), mux)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +27,7 @@ func TestConfirmFailsClosedWithoutSessionMiddleware(t *testing.T) {
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("X-Account-Id", "217485ff-fde7-47a5-b473-b9a91a1eb971")
 	w := httptest.NewRecorder()
-	router.Serve(w, r)
+	server.ServeHTTP(w, r)
 	var problem struct {
 		Status int    `json:"status"`
 		Code   string `json:"code"`

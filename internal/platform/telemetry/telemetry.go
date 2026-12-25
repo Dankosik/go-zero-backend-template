@@ -22,7 +22,6 @@ import (
 
 	"example.com/backend/internal/platform/endpoint"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog"
 	"example.com/backend/internal/platform/tlsroots"
 )
 
@@ -38,11 +37,11 @@ const (
 var ErrConfig = errors.New("telemetry_config")
 
 type Config struct {
-	Enabled          bool
-	Endpoint         string
-	CAFile           string
-	SampleRatio      float64
-	ExportIntervalMs int64
+	Enabled          bool    `yaml:"Enabled"`
+	Endpoint         string  `yaml:"Endpoint"`
+	CAFile           string  `yaml:"CAFile"`
+	SampleRatio      float64 `yaml:"SampleRatio"`
+	ExportIntervalMs int64   `yaml:"ExportIntervalMs"`
 }
 
 func (c Config) Validate() error {
@@ -83,7 +82,6 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 	}
 	if !cfg.Enabled {
 		tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.NeverSample()))
-		safelog.Install()
 		otel.SetTracerProvider(tp)
 		local.ConfigureTrace()
 		return &Runtime{tracerProvider: tp}, nil
@@ -156,11 +154,11 @@ func Start(ctx context.Context, serviceName string, cfg Config) (*Runtime, error
 			sdktrace.WithExportTimeout(exportTimeout),
 		),
 	)
-	safelog.Install()
 	otel.SetTracerProvider(tp)
 	local.ConfigureTrace()
 	mp := sdkmetric.NewMeterProvider(
 		sdkmetric.WithResource(res),
+		sdkmetric.WithView(local.MetricViews()...),
 		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp,
 			sdkmetric.WithInterval(interval),
 			sdkmetric.WithTimeout(exportTimeout),

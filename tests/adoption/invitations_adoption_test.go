@@ -26,7 +26,7 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 
 	dir := l.checkout
 	service := filepath.Join(dir, productService)
-	invitationBindings(t, dir, productService)
+	invitationBindings(t, l.root, dir, productService)
 	if profile == "events" {
 		run(t, filepath.Join(service, "events"), "buf", "generate", "api/events")
 	}
@@ -80,9 +80,9 @@ func adoptInvitations(t *testing.T, profile string) *invitations {
 
 func (l *lab) copyInvitations(t *testing.T, profile string) {
 	t.Helper()
-	platform := []string{"endpoint", "runtime", "secretfile", "tlsroots", "telemetry", "web", "postgres", "idempotency", "identity/bearer"}
-	product := []string{"cmd", "internal", "migrations"}
-	files := []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql", productService + "/verify.sql", productService + "/invitations.api"}
+	platform := []string{"endpoint", "regfile", "runtime", "secretfile", "tlsroots", "telemetry", "web", "postgres", "idempotency", "identity/bearer"}
+	product := []string{"api", "cmd", "internal", "migrations"}
+	files := []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql", productService + "/verify.sql"}
 	switch profile {
 	case "jobs":
 		product = append(product, "jobs")
@@ -104,7 +104,7 @@ func (l *lab) copyInvitations(t *testing.T, profile string) {
 	rewriteProduct(t, l.checkout)
 }
 
-func invitationBindings(t *testing.T, productDir, serviceRel string) {
+func invitationBindings(t *testing.T, root, productDir, serviceRel string) {
 	t.Helper()
 	service := filepath.Join(productDir, serviceRel)
 	write(t, filepath.Join(service, "internal", "svc", "email.go"), []byte(`package svc
@@ -117,13 +117,21 @@ func CanInviteEmail(email string) bool {
 		(!strings.Contains(local, "+") || strings.HasSuffix(local, "+invite"))
 }
 `))
-	api := filepath.Join(service, "invitations.api")
-	const request = "type CreateInvitationRequest {"
-	original := read(t, api)
-	if bytes.Count(original, []byte(request)) != 1 {
-		t.Fatal("expected one creation request in the Invitations contract")
+	specFile := filepath.Join(service, "api", "openapi.yaml")
+	const emailField = "        email:\n          type: string\n          format: email\n          x-go-type: '*string'"
+	original := read(t, specFile)
+	if bytes.Count(original, []byte(emailField)) != 1 {
+		t.Fatal("expected one email field in the Invitations OpenAPI request")
 	}
-	spec := bytes.Replace(original, []byte(request), []byte(request+"\n    Source *string `json:\"source,optional\"`"), 1)
-	write(t, api, spec)
-	regenerateAPIBindings(t, productDir, serviceRel, "invitations.api")
+	updated := bytes.Replace(original, []byte(emailField), []byte(emailField+"\n        source:\n          type: string"), 1)
+	write(t, specFile, updated)
+	run(t, filepath.Join(service, "api"), oapiCodegenBin(root), "-config", "oapi-codegen.yaml", "openapi.yaml")
+}
+
+func oapiCodegenBin(root string) string {
+	pinned := filepath.Join(root, ".tools", "bin", "oapi-codegen")
+	if info, err := os.Stat(pinned); err == nil && !info.IsDir() {
+		return pinned
+	}
+	return "oapi-codegen"
 }

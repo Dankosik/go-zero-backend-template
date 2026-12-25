@@ -4,17 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
-
-	"github.com/zeromicro/go-zero/core/logx"
-	"github.com/zeromicro/go-zero/rest"
+	"os/signal"
+	"syscall"
 
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 )
 
 func Main(file string, spaceID, actor int64, allowed func() bool) {
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	if err := run(file, spaceID, actor, allowed); err != nil {
 		if errors.Is(err, web.ErrListen) {
 			fmt.Fprintln(os.Stderr, "notes listen_failed")
@@ -26,35 +27,35 @@ func Main(file string, spaceID, actor int64, allowed func() bool) {
 }
 
 func run(file string, spaceID, actor int64, allowed func() bool) (err error) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	var c Config
-	if err := local.LoadWithOptional(file, &c); err != nil {
+	if err := local.Load(file, &c); err != nil {
 		return err
 	}
 
-	ctx, err := NewServiceContext(c, spaceID, actor, allowed)
+	svcCtx, err := newServiceContext(ctx, c, spaceID, actor, allowed, func() bool { return ctx.Err() != nil })
 	if err != nil {
 		return err
 	}
-	server, err := web.NewNoStore("notes", c.Config, ctx.Ready)
-	if err != nil {
-		return errors.Join(err, ctx.Close())
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/notes/get", svcCtx.get)
+	mux.HandleFunc("POST /v1/notes/display", svcCtx.display)
+	if svcCtx.Notes.DB != nil {
+		mux.HandleFunc("POST /v1/notes/rename", svcCtx.rename)
 	}
-	defer server.Routes.Stop()
+	server, err := web.New(c.Server(), mux, web.WithNoStore(), web.WithReady(svcCtx.Ready))
+	if err != nil {
+		return errors.Join(err, svcCtx.Close())
+	}
 	defer func() {
-		err = errors.Join(err, ctx.Close())
-		logx.Infow("notes shutdown", logx.Field("phase", "logger_closing"))
+		err = errors.Join(err, svcCtx.Close())
+		slog.Info("notes shutdown", slog.String("phase", "logger_closing"))
 	}()
-	routes := []rest.Route{{Method: http.MethodPost, Path: "/v1/notes/get", Handler: ctx.get}}
-	if ctx.Preview != nil {
-		routes = append(routes, rest.Route{Method: http.MethodPost, Path: "/v1/notes/display", Handler: ctx.display})
-	}
-	if ctx.Notes.DB != nil {
-		routes = append(routes, rest.Route{Method: http.MethodPost, Path: "/v1/notes/rename", Handler: ctx.rename})
-	}
-	server.Routes.AddRoutes(routes)
-	if err := server.Serve(context.Background()); err != nil {
+	if err := server.Serve(ctx); err != nil {
 		return err
 	}
-	logx.Infow("notes shutdown", logx.Field("phase", "users_done"))
+	slog.Info("notes shutdown", slog.String("phase", "users_done"))
 	return nil
 }

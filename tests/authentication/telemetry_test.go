@@ -13,15 +13,14 @@ import (
 	"time"
 
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/oidc"
 )
 
 func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t *testing.T) {
-	f := setup(t)
 	spans := oteltest.RecordSpans(t)
 	metricReader := oteltest.RecordMetrics(t)
-	logs := safelogtest.CaptureRaw(t)
+	f := setup(t)
+	logs := captureLogs(t)
 
 	var observed strings.Builder
 	checkError := func(r *http.Request, status int) {
@@ -54,14 +53,14 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 	var logged, traced []authEvent
 	for line := range strings.Lines(logs.String()) {
 		var entry struct {
-			Content string `json:"content"`
+			Msg     string `json:"msg"`
 			Action  string `json:"action"`
 			Outcome string `json:"outcome"`
 		}
 		if json.Unmarshal([]byte(line), &entry) != nil {
 			t.Fatal("invalid structured log entry")
 		}
-		if entry.Content == "browser authentication" {
+		if entry.Msg == "browser authentication" {
 			logged = append(logged, authEvent{Action: entry.Action, Outcome: entry.Outcome})
 		}
 	}
@@ -79,8 +78,8 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 		}
 	}
 	collected := oteltest.CollectMetrics(t, metricReader)
-	httpMetrics := map[string]int64{}
-	for _, dp := range oteltest.IntSumPoints(t, collected, "http_server_requests_total") {
+	httpMetrics := map[string]uint64{}
+	for _, dp := range oteltest.HistogramPoints(t, collected, "http.server.request.duration") {
 		var route, status, errType string
 		for _, attr := range dp.Attributes.ToSlice() {
 			fmt.Fprintf(&observed, "%s=%s ", attr.Key, attr.Value.String())
@@ -93,11 +92,11 @@ func testBrowserTelemetryDistinguishesDenialOutageRecoveryAndFailedRevocation(t 
 				errType = attr.Value.AsString()
 			}
 		}
-		httpMetrics[route+"|"+status+"|"+errType] += dp.Value
+		httpMetrics[route+"|"+status+"|"+errType] += dp.Count
 	}
 	for _, wantMetric := range []string{
 		session + "|401|unauthorized",
-		confirm + "|403|forbidden",
+		"unmatched|403|forbidden",
 		"/auth/backchannel-logout|400|invalid_request",
 		session + "|503|dependency_unavailable",
 		session + "|200|",

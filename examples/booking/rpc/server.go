@@ -76,7 +76,7 @@ func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, poo
 	if err := svc.CheckReservationAccess(ctx, pool, accessSQL); err != nil {
 		return nil, err
 	}
-	return peer.NewTLSServer("booking-rpc", cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
+	return peer.NewTLSServer(cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
 		bookingv1.RegisterBookingServiceServer(g, handler)
 	}, peer.WithUnaryInterceptors(guard.UnaryServerInterceptor()), peer.WithReadiness(func(ctx context.Context) bool {
 		return (trust == nil || trust.Ready(ctx) == nil) && svc.CheckReservationAccess(ctx, pool, accessSQL) == nil
@@ -85,16 +85,14 @@ func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, poo
 
 func (h *Handler) authorizeStaff(ctx context.Context, required string, extra ...string) (svc.Staff, error) {
 	if h == nil || h.pool == nil {
-		delegation.MarkUncommitted(ctx)
+		peer.MarkUncommitted(ctx)
 		return svc.Staff{}, status.Error(codes.Unavailable, "unavailable")
 	}
 	d, ok := delegation.Caller(ctx)
 	if !ok {
-		peer.ObserveAccess(ctx, local.CallerUnknown, local.AccessMissingCaller)
 		return svc.Staff{}, status.Error(codes.Internal, "internal")
 	}
 	deny := func() (svc.Staff, error) {
-		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessActionDenied)
 		return svc.Staff{}, status.Error(codes.PermissionDenied, "forbidden")
 	}
 	if !d.Access.HasScope(required) {
@@ -136,7 +134,6 @@ func (h *Handler) CreateReservation(ctx context.Context, req *bookingv1.CreateRe
 	if err != nil {
 		return nil, rpcError(ctx, err)
 	}
-	peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessAllowed)
 	return &bookingv1.CreateReservationResponse{Id: new(id)}, nil
 }
 
@@ -152,13 +149,11 @@ func (h *Handler) GetReservation(ctx context.Context, req *bookingv1.GetReservat
 	}
 	room, err := svc.GetReservation(ctx, h.pool, member, id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessResourceDenied)
 		return nil, status.Error(codes.NotFound, "not_found")
 	}
 	if err != nil {
 		return nil, rpcError(ctx, err)
 	}
-	peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessAllowed)
 	return &bookingv1.GetReservationResponse{Id: new(rawID), Room: new(room)}, nil
 }
 
@@ -169,23 +164,18 @@ func rpcError(ctx context.Context, err error) error {
 	case errors.Is(err, postgres.ErrCommitUnknown):
 		return status.Error(codes.Internal, "outcome_unknown")
 	case errors.Is(err, svc.ErrRoomDenied):
-		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessResourceDenied)
 		return status.Error(codes.PermissionDenied, "forbidden")
 	case errors.Is(err, svc.ErrOccupied):
-		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessAllowed)
 		return status.Error(codes.AlreadyExists, "conflict")
 	case errors.Is(err, idempotency.ErrMismatch):
-		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessAllowed)
 		return status.Error(codes.FailedPrecondition, "idempotency_payload_mismatch")
 	case (errors.Is(err, context.Canceled) || kind == postgres.Canceled) && (ctx.Err() != nil || !aborted):
 		return status.Error(codes.Canceled, "canceled")
 	case errors.Is(err, context.DeadlineExceeded) || kind == postgres.Timeout:
-		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceTimeout)
-		delegation.MarkUncommitted(ctx)
+		peer.MarkUncommitted(ctx)
 		return status.Error(codes.DeadlineExceeded, "timeout")
 	case kind == postgres.Unavailable || kind == postgres.Target || aborted:
-		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceUnavailable)
-		delegation.MarkUncommitted(ctx)
+		peer.MarkUncommitted(ctx)
 		return status.Error(codes.Unavailable, "dependency_unavailable")
 	default:
 		return status.Error(codes.Internal, "internal")

@@ -6,7 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
+	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"example.com/backend/examples/standalone/internal/config"
 	"example.com/backend/examples/standalone/internal/handler"
@@ -16,6 +20,7 @@ import (
 )
 
 func main() {
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	flags := flag.NewFlagSet("standalone", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	file := flags.String("f", "examples/standalone/etc/standalone.yaml", "service configuration")
@@ -34,18 +39,21 @@ func main() {
 }
 
 func run(file string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	var c config.Config
 	if err := local.Load(file, &c); err != nil {
 		return err
 	}
 
-	ctx := svc.NewServiceContext(c)
+	svcCtx := svc.NewServiceContext(c)
 
-	s, err := web.New("standalone", c.Config, nil)
+	mux := http.NewServeMux()
+	handler.Mount(mux, svcCtx)
+	s, err := web.New(c.Server(), mux)
 	if err != nil {
 		return err
 	}
-	defer s.Routes.Stop()
-	handler.RegisterHandlers(s.Routes, ctx)
-	return s.Serve(context.Background())
+	return s.Serve(ctx)
 }

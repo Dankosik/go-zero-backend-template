@@ -10,7 +10,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/logx"
 
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
@@ -269,6 +268,5 @@ func withOperationRef(parent context.Context, actor Actor, action Action, key uu
 	if !correlation.ValidOperationRef(ref) {
 		return parent
 	}
-	ctx := correlation.WithOperationRef(parent, ref)
-	return logx.ContextWithFields(ctx, logx.Field("op_ref", ref))
+	return correlation.WithOperationRef(parent, ref)
 }

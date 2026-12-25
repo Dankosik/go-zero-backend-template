@@ -1,0 +1,81 @@
+openapi: 3.0.3
+info:
+  title: Standalone API
+  version: 1.0.0
+paths:
+  /v1/double:
+    post:
+      operationId: double
+      summary: Double an int32 value
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DoubleRequest'
+      responses:
+        '200':
+          description: Doubled value
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DoubleResponse'
+        '400':
+          $ref: '#/components/responses/Problem'
+        '405':
+          $ref: '#/components/responses/Problem'
+        '408':
+          $ref: '#/components/responses/Problem'
+        '413':
+          $ref: '#/components/responses/Problem'
+        '415':
+          $ref: '#/components/responses/Problem'
+        '500':
+          $ref: '#/components/responses/Problem'
+        '503':
+          $ref: '#/components/responses/Problem'
+        default:
+          $ref: '#/components/responses/Problem'
+components:
+  responses:
+    Problem:
+      description: RFC 9457 problem details
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+  schemas:
+    DoubleRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - value
+      properties:
+        value:
+          type: integer
+          format: int32
+          x-go-type: '*int32'
+    DoubleResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - result
+      properties:
+        result:
+          type: integer
+          format: int64
+    Problem:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - code
+        - title
+      properties:
+        status:
+          type: integer
+          format: int32
+        code:
+          type: string
+        title:
+          type: string

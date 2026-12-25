@@ -20,7 +20,6 @@ import (
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	health "google.golang.org/grpc/health/grpc_health_v1"
@@ -121,8 +120,6 @@ func newBookingMailEnv(t *testing.T, rooms []string) *bookingMailEnv {
 		Delivery: delivery,
 	})
 	check(t, err)
-	server, err := rest.NewServerless(api.Routes)
-	check(t, err)
 
 	mailSrv := mailtest.Start(t)
 	client, err := resend.New(mailSrv.Config("Booking <no-reply@example.test>"))
@@ -136,7 +133,7 @@ func newBookingMailEnv(t *testing.T, rooms []string) *bookingMailEnv {
 		provider:   p,
 		trust:      trust,
 		delivery:   delivery,
-		httpServe:  server.Serve,
+		httpServe:  api.ServeHTTP,
 		mailSrv:    mailSrv,
 		client:     client,
 		mailWorker: resendworker.Local{
@@ -206,7 +203,7 @@ func (e *bookingMailEnv) runWorkerUntil(t *testing.T, maxWorkers int, cond strin
 
 func TestBookingMailDelivery(t *testing.T) {
 	var checkedInWorker resendworker.Config
-	check(t, local.LoadWithOptional("../jobs/cmd/worker/worker.yaml", &checkedInWorker))
+	check(t, local.Load("../jobs/cmd/worker/worker.yaml", &checkedInWorker))
 	if checkedInWorker.Postgres.Database != "booking" || checkedInWorker.Postgres.User != "booking_worker" ||
 		checkedInWorker.Mail.AccountID != "booking-local" || checkedInWorker.Mail.BaseURL != "https://127.0.0.1:9444" {
 		t.Fatalf("unexpected booking worker.yaml config: %+v", checkedInWorker)
@@ -567,7 +564,6 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 		})
 		return metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+delegTok))
 	}
-
 	t.Run("ShortDeadlineIsUncommitted", func(t *testing.T) {
 		short, stopShort := context.WithTimeout(rpcCtx(t), 500*time.Millisecond)
 		defer stopShort()
@@ -576,7 +572,7 @@ func TestBookingHTTPAndRPCMailDelivery(t *testing.T) {
 			RequestKey: new(uuid.New().String()),
 			Room:       new("R3"),
 		}, grpc.Trailer(&trailer))
-		if status.Code(shortErr) != codes.DeadlineExceeded || !delegation.Uncommitted(trailer) {
+		if status.Code(shortErr) != codes.DeadlineExceeded || !peer.Uncommitted(trailer) {
 			t.Fatalf("short caller deadline returned %v, want uncommitted DeadlineExceeded", shortErr)
 		}
 	})

@@ -3,6 +3,7 @@ package delegation
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -28,13 +29,16 @@ type ExchangerConfig struct {
 	Targets      map[string]Target
 }
 
+func (ExchangerConfig) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
 type Exchanger struct {
 	inner   *identity.Exchanger
 	targets map[string]Target
 }
 
-func (Exchanger) String() string   { return "[redacted]" }
-func (Exchanger) GoString() string { return "delegation.Exchanger{[redacted]}" }
+func (Exchanger) String() string        { return "[redacted]" }
+func (Exchanger) GoString() string      { return "delegation.Exchanger{[redacted]}" }
+func (*Exchanger) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 func NewExchanger(trust *identity.Trust, cfg ExchangerConfig) (*Exchanger, error) {
 	if len(cfg.Targets) == 0 {

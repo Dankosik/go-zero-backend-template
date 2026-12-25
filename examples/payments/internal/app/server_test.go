@@ -12,7 +12,6 @@ import (
 
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/payments/internal/app"
 	"example.com/backend/examples/payments/internal/svc"
@@ -33,11 +32,6 @@ func TestMountedPaymentValidationGuards(t *testing.T) {
 		TenantID:    "10000000-0000-4000-8000-0000000000aa",
 		PrincipalID: "20000000-0000-4000-8000-0000000000bb",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(srv.Routes.Stop)
-	mounted, err := rest.NewServerless(srv.Routes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +148,7 @@ func TestMountedPaymentValidationGuards(t *testing.T) {
 				req.Header.Set(k, v)
 			}
 			rec := httptest.NewRecorder()
-			mounted.Serve(rec, req)
+			srv.ServeHTTP(rec, req)
 			if rec.Code != tc.wantStatus {
 				t.Fatalf("status=%d body=%s, want %d", rec.Code, rec.Body.String(), tc.wantStatus)
 			}
@@ -187,6 +181,16 @@ func TestConfigRejectsTimeoutBelowWriteReserve(t *testing.T) {
 	cfg.TimeoutMillis = 2000
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("valid config failed: %v", err)
+	}
+}
+
+func TestLoadConfigLoadsCheckedInYAML(t *testing.T) {
+	c, err := app.LoadConfig([]string{"-f", "../../cmd/api/api.yaml"})
+	if err != nil {
+		t.Fatalf("LoadConfig(api.yaml) failed: %v", err)
+	}
+	if c.ListenOn != "127.0.0.1:18090" || c.Postgres.Database != "payments" || c.TenantID == "" || c.PrincipalID == "" {
+		t.Fatalf("unexpected api.yaml values: %+v", c)
 	}
 }
 

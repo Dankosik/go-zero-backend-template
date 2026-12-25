@@ -18,7 +18,6 @@ import (
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/booking"
 	bookingsite "example.com/backend/examples/booking/site"
@@ -71,13 +70,11 @@ func newBookingSiteEnv(t *testing.T) *bookingSiteEnv {
 		Profile: "local", ListenOn: "127.0.0.1:8080", MaxConcurrent: 8,
 		TimeoutMillis: 2000, MaxBytes: 4096,
 	}
-	app, err := bookingsite.New(c, cfg, trust, pool)
-	check(t, err)
-	site, err := rest.NewServerless(app.Routes)
+	site, err := bookingsite.New(c, cfg, trust, pool)
 	check(t, err)
 	apiCfg := c
 	apiCfg.ListenOn = "127.0.0.1:8081"
-	resource, err := booking.NewAPI(booking.APIConfig{
+	api, err := booking.NewAPI(booking.APIConfig{
 		Config:  apiCfg,
 		Profile: identity.Profile{ClientID: cfg.ClientID, Audience: cfg.Audience},
 		Scope:   cfg.Scope,
@@ -85,16 +82,14 @@ func newBookingSiteEnv(t *testing.T) *bookingSiteEnv {
 		Pool:    pool,
 	})
 	check(t, err)
-	api, err := rest.NewServerless(resource.Routes)
-	check(t, err)
 	return &bookingSiteEnv{
 		pool:      pool,
 		provider:  p,
 		trust:     trust,
 		browser:   cfg,
 		serverCfg: c,
-		site:      site.Serve,
-		api:       api.Serve,
+		site:      site.ServeHTTP,
+		api:       api.ServeHTTP,
 	}
 }
 
@@ -157,10 +152,10 @@ func TestBooking(t *testing.T) {
 
 	t.Run("MethodAndAuthBoundaries", func(t *testing.T) {
 		e := newBookingSiteEnv(t)
-		assertProblem(t, serveRec(e.site, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, operation, http.NoBody)), http.StatusMethodNotAllowed, "method_not_allowed", http.MethodGet)
-		assertProblem(t, serveRec(e.site, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, reservations, http.NoBody)), http.StatusNotFound, "not_found", "")
-		assertProblem(t, serveRec(e.site, e.postSite(t, nil, "")), http.StatusNotFound, "not_found", "")
-		if w := expect(t, e.api, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, reservations, http.NoBody), http.StatusMethodNotAllowed); w.Result().Header.Get("Cache-Control") != "no-store" {
+		assertProblem(t, serveRec(e.site, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, operation, http.NoBody)), http.StatusUnauthorized, "unauthorized", "")
+		assertProblem(t, serveRec(e.site, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, reservations, http.NoBody)), http.StatusUnauthorized, "unauthorized", "")
+		assertProblem(t, serveRec(e.site, e.postSite(t, nil, "")), http.StatusUnauthorized, "unauthorized", "")
+		if w := expect(t, e.api, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, reservations, http.NoBody), http.StatusUnauthorized); w.Result().Header.Get("Cache-Control") != "no-store" {
 			t.Error("method rejection allowed caching")
 		}
 		assertProblem(t, serveRec(e.site, get(t, operation, nil)), http.StatusUnauthorized, "unauthorized", "")
@@ -234,7 +229,10 @@ func TestBooking(t *testing.T) {
 		}
 		delByID := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, reservations+"/"+rows.ownID, http.NoBody)
 		delByID.AddCookie(first)
-		assertProblem(t, serveRec(e.site, delByID), http.StatusMethodNotAllowed, "method_not_allowed", http.MethodGet)
+		assertProblem(t, serveRec(e.site, delByID), http.StatusForbidden, "forbidden", "")
+		delByID.Header.Set("Origin", origin)
+		delByID.Header.Set("X-Csrf-Token", sess.CSRF)
+		assertProblem(t, serveRec(e.site, delByID), http.StatusMethodNotAllowed, "method_not_allowed", "GET, HEAD")
 
 		_, err := e.pool.Exec(t.Context(), "UPDATE office_staff SET rooms = '{}', manages = '{}' WHERE customer_id = $1", id)
 		check(t, err)
@@ -329,11 +327,9 @@ func TestBooking(t *testing.T) {
 		rolePool, err := pgxpool.NewWithConfig(t.Context(), roleCfg)
 		check(t, err)
 		t.Cleanup(rolePool.Close)
-		roleApp, err := bookingsite.New(e.serverCfg, e.browser, e.trust, rolePool)
+		roleSite, err := bookingsite.New(e.serverCfg, e.browser, e.trust, rolePool)
 		check(t, err)
-		roleSite, err := rest.NewServerless(roleApp.Routes)
-		check(t, err)
-		expect(t, roleSite.Serve, get(t, "/readyz", nil), http.StatusOK)
+		expect(t, roleSite.ServeHTTP, get(t, "/readyz", nil), http.StatusOK)
 		for _, revoke := range []struct {
 			priv, table string
 		}{
@@ -344,10 +340,10 @@ func TestBooking(t *testing.T) {
 		} {
 			_, err = e.pool.Exec(t.Context(), "REVOKE "+revoke.priv+" ON "+revoke.table+" FROM "+role)
 			check(t, err)
-			expect(t, roleSite.Serve, get(t, "/readyz", nil), http.StatusServiceUnavailable)
+			expect(t, roleSite.ServeHTTP, get(t, "/readyz", nil), http.StatusServiceUnavailable)
 			_, err = e.pool.Exec(t.Context(), "GRANT "+revoke.priv+" ON "+revoke.table+" TO "+role)
 			check(t, err)
-			expect(t, roleSite.Serve, get(t, "/readyz", nil), http.StatusOK)
+			expect(t, roleSite.ServeHTTP, get(t, "/readyz", nil), http.StatusOK)
 		}
 	})
 }

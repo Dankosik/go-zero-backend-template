@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -16,19 +19,18 @@ import (
 )
 
 type Config struct {
-	Postgres  postgres.Config
-	Telemetry *telemetry.Config
+	Postgres  postgres.Config   `yaml:"Postgres"`
+	Telemetry *telemetry.Config `yaml:"Telemetry"`
 }
 
 func NoTelemetry[C any](*C) *telemetry.Config { return nil }
 
 type Command[C any] struct {
-	Owner        string
-	ConfigFile   string
-	ShutdownWait time.Duration
-	Postgres     func(*C) postgres.Config
-	Telemetry    func(*C) *telemetry.Config
-	Run          func(context.Context, *pgxpool.Pool, C) error
+	Owner      string
+	ConfigFile string
+	Postgres   func(*C) postgres.Config
+	Telemetry  func(*C) *telemetry.Config
+	Run        func(context.Context, *pgxpool.Pool, C) error
 }
 
 func Main(owner, configFile string, run func(context.Context, *pgxpool.Pool) error) {
@@ -37,21 +39,17 @@ func Main(owner, configFile string, run func(context.Context, *pgxpool.Pool) err
 		runCfg = func(ctx context.Context, pool *pgxpool.Pool, _ Config) error { return run(ctx, pool) }
 	}
 	Command[Config]{
-		Owner:        owner,
-		ConfigFile:   configFile,
-		ShutdownWait: 4 * time.Second,
-		Postgres:     func(c *Config) postgres.Config { return c.Postgres },
-		Telemetry:    func(c *Config) *telemetry.Config { return c.Telemetry },
-		Run:          runCfg,
+		Owner:      owner,
+		ConfigFile: configFile,
+		Postgres:   func(c *Config) postgres.Config { return c.Postgres },
+		Telemetry:  func(c *Config) *telemetry.Config { return c.Telemetry },
+		Run:        runCfg,
 	}.Main()
 }
 
 func (c Command[C]) Main() {
-	shutdownWait := c.ShutdownWait
-	if shutdownWait <= 0 {
-		shutdownWait = 4 * time.Second
-	}
-	ctx, stop := local.WorkerContext(shutdownWait)
+	slog.SetDefault(local.NewLogger(os.Stdout))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	var args []string
 	if len(os.Args) > 1 {
 		args = os.Args[1:]
@@ -94,7 +92,7 @@ func (c Command[C]) serve(ctx context.Context, file string) (err error) {
 		return err
 	}
 	var cfg C
-	if err := local.LoadWithOptional(file, &cfg); err != nil {
+	if err := local.Load(file, &cfg); err != nil {
 		return ErrConfig
 	}
 	if err := ctx.Err(); err != nil {
@@ -124,7 +122,9 @@ func (c Command[C]) serve(ctx context.Context, file string) (err error) {
 	}
 	defer func() {
 		if !errors.Is(err, ErrDrainTimeout) {
-			pool.Close()
+			closeCtx, done := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			defer done()
+			_ = postgres.ClosePool(closeCtx, pool)
 		}
 	}()
 	stopPoolMetrics := postgres.ObservePool(pool, "worker")

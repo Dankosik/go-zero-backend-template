@@ -6,9 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
+	"net/http"
 	"os"
-
-	"github.com/zeromicro/go-zero/core/logx"
+	"os/signal"
+	"syscall"
 
 	"example.com/backend/examples/rpc/quotes/internal/config"
 	"example.com/backend/examples/rpc/quotes/internal/handler"
@@ -18,6 +20,7 @@ import (
 )
 
 func main() {
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	flags := flag.NewFlagSet("quotes", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	file := flags.String("f", "examples/rpc/quotes/etc/quotes.yaml", "service configuration")
@@ -36,29 +39,32 @@ func main() {
 }
 
 func run(file string) (err error) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	var c config.Config
 	if err := local.Load(file, &c); err != nil {
 		return err
 	}
 
-	ctx, err := svc.NewServiceContext(c)
+	svcCtx, err := svc.NewServiceContext(c)
 	if err != nil {
 		return err
 	}
-	s, err := web.New("quotes", c.Config, ctx.Ready)
+	mux := http.NewServeMux()
+	handler.Mount(mux, svcCtx)
+	s, err := web.New(c.Server(), mux, web.WithReady(svcCtx.Ready))
 	if err != nil {
-		return errors.Join(err, ctx.Close())
+		return errors.Join(err, svcCtx.Close())
 	}
-	defer s.Routes.Stop()
 	defer func() {
-		err = errors.Join(err, ctx.Close())
-		logx.Infow("quotes shutdown", logx.Field("phase", "logger_closing"))
+		err = errors.Join(err, svcCtx.Close())
+		slog.Info("quotes shutdown", slog.String("phase", "logger_closing"))
 	}()
-	handler.RegisterHandlers(s.Routes, ctx)
-	if err := s.Serve(context.Background()); err != nil {
+	if err := s.Serve(ctx); err != nil {
 		return err
 	}
-	logx.Infow("quotes shutdown", logx.Field("phase", "users_done"))
+	slog.Info("quotes shutdown", slog.String("phase", "users_done"))
 
 	return nil
 }

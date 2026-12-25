@@ -20,7 +20,6 @@ import (
 
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/browser-confirm"
 	"example.com/backend/internal/platform/identity/bearer"
@@ -64,7 +63,7 @@ func (app *replica) bearerCode(t *testing.T, token string) int {
 	r := httptest.NewRequest(http.MethodGet, "/v1/read", http.NoBody)
 	r.Header.Set("Authorization", "Bearer "+token)
 	w := httptest.NewRecorder()
-	auth.Middleware(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })(w, r)
+	auth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })).ServeHTTP(w, r)
 	return w.Code
 }
 
@@ -107,13 +106,7 @@ func (c *replicaCluster) mount(t *testing.T, k *realm, db *pgxpool.Pool, key []b
 		pool.Close()
 		check(t, err)
 	}
-	router, err := rest.NewServerless(server.Routes)
-	if err != nil {
-		trust.Close()
-		pool.Close()
-		check(t, err)
-	}
-	r := &replica{Handler: http.HandlerFunc(router.Serve), trust: trust, pool: pool}
+	r := &replica{Handler: server, trust: trust, pool: pool}
 	c.mu.Lock()
 	c.owned = append(c.owned, r)
 	c.mu.Unlock()

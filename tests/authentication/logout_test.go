@@ -22,11 +22,8 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/zeromicro/go-zero/rest"
-
 	"example.com/backend/examples/browser-confirm"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
 
 func testSSOReturnIsBoundAndSingleUseAfterImmediateLocalLogout(t *testing.T) {
@@ -377,7 +374,7 @@ func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing
 			case <-release:
 			}
 		})
-		logs := safelogtest.Capture(t)
+		logs := captureLogs(t)
 		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
 		defer cancel()
 		expect(t, f.api, post(logout, c, "", "").WithContext(ctx), 204)
@@ -399,7 +396,7 @@ func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing
 			case <-release:
 			}
 		})
-		logs := safelogtest.Capture(t)
+		logs := captureLogs(t)
 		ctx, cancel := context.WithCancel(t.Context())
 		var wg sync.WaitGroup
 		wg.Go(func() {
@@ -425,7 +422,7 @@ func testLocalLogoutRevocationTelemetryDistinguishesTimeoutFromCancel(t *testing
 
 func testBackchannelBodyTimeoutReturns408(t *testing.T) {
 	f := setup(t)
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 	c := local.Config{
 		Profile: "local", ListenOn: "127.0.0.1:8080",
 		TimeoutMillis: 150, MaxBytes: 65536, MaxConcurrent: 8,
@@ -434,11 +431,7 @@ func testBackchannelBodyTimeoutReturns408(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	router, err := rest.NewServerless(server.Routes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := httptest.NewTestServer(t, http.HandlerFunc(router.Serve))
+	srv := httptest.NewTestServer(t, server)
 	srv.Config.ReadTimeout = time.Duration(c.TimeoutMillis) * time.Millisecond
 	srv.Start()
 
@@ -509,7 +502,7 @@ func testRevokeAuthEscapesSpecialClientSecret(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 	expect(t, replica, post(logout, c, "", ""), http.StatusNoContent)
 	if !sawRevoke.Load() {
 		t.Fatal("logout did not call provider revocation endpoint")

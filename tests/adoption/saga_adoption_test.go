@@ -24,7 +24,7 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 	platformDirs := []string{
 		"endpoint", "event", "idempotency", "inbox/consume", "inbox/runner", "inbox/reconcile", "inbox/redrive",
 		"jetstream", "jobs", "outbox/record", "outbox/relay", "postgres", "providerhttp", "recovery",
-		"runtime", "secretfile", "telemetry", "tlsroots", "web",
+		"regfile", "runtime", "secretfile", "telemetry", "tlsroots", "web",
 	}
 	for _, rel := range platformDirs {
 		adoptiontest.CopyTreeSkipTests(t, filepath.Join(root, "internal", "platform", rel), filepath.Join(dir, "internal", "platform", rel), nil)
@@ -95,7 +95,6 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 			reqMods:    []string{"github.com/riverqueue/river"},
 			forbidMods: []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
 			forbidPkgs: []string{
-				"github.com/zeromicro/go-zero/core/proc",
 				"example.org/acme/services/inventory",
 			},
 		},
@@ -140,7 +139,6 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 			reqMods:    []string{"github.com/jackc/pgx/v5"},
 			forbidMods: []string{"github.com/riverqueue/", "github.com/pressly/goose/v3"},
 			forbidPkgs: []string{
-				"github.com/zeromicro/go-zero/core/proc",
 				"example.org/acme/internal/platform/providerhttp",
 				"example.org/acme/internal/platform/inbox/runner",
 				"example.org/acme/services/payments/httpprovider",
@@ -155,7 +153,6 @@ func TestInventoryPaymentsSagaAdoption(t *testing.T) {
 			reqMods:    []string{"github.com/nats-io/nats.go"},
 			forbidMods: []string{"github.com/riverqueue/", "github.com/pressly/goose/v3"},
 			forbidPkgs: []string{
-				"github.com/zeromicro/go-zero/core/proc",
 				"example.org/acme/internal/platform/providerhttp",
 				"example.org/acme/internal/platform/inbox/runner",
 				"example.org/acme/services/payments/httpprovider",

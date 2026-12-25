@@ -11,7 +11,6 @@ import (
 	"github.com/riverqueue/river/rivertype"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
 )
 
@@ -22,7 +21,7 @@ func TestTraceMetadataInjectsAndPreservesExistingFields(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	ctx, span := tp.Tracer("test").Start(local.WithOperationRef(t.Context(), "0123456789abcdef"), "enqueue")
+	ctx, span := tp.Tracer("test").Start(correlation.WithOperationRef(t.Context(), "0123456789abcdef"), "enqueue")
 	defer span.End()
 	wantTP := correlation.Traceparent(ctx)
 

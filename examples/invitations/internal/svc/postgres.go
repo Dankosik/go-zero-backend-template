@@ -8,10 +8,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"example.com/backend/examples/invitations/internal/types"
+	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
 )
 
@@ -21,7 +20,7 @@ const (
 	readTimeout          = 450 * time.Millisecond
 	writeTimeout         = 1350 * time.Millisecond
 	commitReserve        = 550 * time.Millisecond
-	WriteReserve         = commitReserve + local.CallerReserve
+	WriteReserve         = commitReserve + correlation.CallerReserve
 )
 
 type Invitations struct {
@@ -104,17 +103,17 @@ func (inv Invitations) checkAccess(ctx context.Context) error {
 }
 
 type createResult struct {
-	created types.Created
+	created api.Created
 	outcome idempotency.Outcome
 }
 
-func (inv Invitations) Create(parent context.Context, actor Actor, key, email string) (types.Created, idempotency.Outcome, error) {
+func (inv Invitations) Create(parent context.Context, actor Actor, key, email string) (api.Created, idempotency.Outcome, error) {
 	if !actor.valid() {
-		return types.Created{}, "", ErrForbidden
+		return api.Created{}, "", ErrForbidden
 	}
 	scope := idempotency.Scope{TenantID: actor.TenantID, PrincipalID: actor.PrincipalID, Operation: string(CreateInvitation), Key: key}
 	if correlation.OperationRef(parent) == "" {
-		parent = local.WithOperationRef(parent, scope.Ref())
+		parent = correlation.WithOperationRef(parent, scope.Ref())
 	}
 	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
@@ -124,30 +123,40 @@ func (inv Invitations) Create(parent context.Context, actor Actor, key, email st
 	db := inv.db()
 	conn, err := db.Acquire(work, acquireTimeout, slowAcquireThreshold)
 	if err != nil {
-		return types.Created{}, "", err
+		return api.Created{}, "", err
 	}
 	defer conn.Release()
 
 	if saved, found, err := inv.lookup(work, db, conn, actor, scope, email); err != nil || found {
 		if err != nil {
-			return types.Created{}, "", err
+			recordInvitationOutcome(parent, err)
+			return api.Created{}, "", err
 		}
+		idempotency.RecordOutcome(parent, string(CreateInvitation), idempotency.OutcomeReplayed)
 		return saved, idempotency.OutcomeReplayed, nil
 	}
 	result, err := postgres.Write(op, conn, commitReserve, db, func(ctx context.Context, tx pgx.Tx) (createResult, bool, error) {
 		return inv.save(ctx, db, tx, actor, scope, email)
 	})
 	if err != nil {
-		return types.Created{}, "", err
+		recordInvitationOutcome(parent, err)
+		return api.Created{}, "", err
 	}
+	idempotency.RecordOutcome(parent, string(CreateInvitation), result.outcome)
 	return result.created, result.outcome, nil
+}
+
+func recordInvitationOutcome(ctx context.Context, err error) {
+	if outcome, ok := idempotencyOutcome(err); ok {
+		idempotency.RecordOutcome(ctx, string(CreateInvitation), outcome)
+	}
 }
 
 func (inv Invitations) save(ctx context.Context, db postgres.Observer, tx pgx.Tx, actor Actor, scope idempotency.Scope, email string) (createResult, bool, error) {
 	if err := RecheckCreateTx(ctx, tx, actor); err != nil {
 		return createResult{}, false, err
 	}
-	created := types.Created{ID: uuid.New().String()}
+	created := api.Created{ID: uuid.New().String()}
 	candidate, err := receipt(created, email)
 	if err != nil {
 		return createResult{}, false, err

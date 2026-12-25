@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -19,14 +20,26 @@ import (
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel/attribute"
 
+	invapi "example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/identity/bearer"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
+	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/oteltest"
 	"example.com/backend/tests/fixtures/oidc"
+	"example.com/backend/tests/fixtures/probe"
 )
+
+func captureLogs(t testing.TB) *probe.SyncBuffer {
+	t.Helper()
+	buf := &probe.SyncBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
 
 const changed = `{"email":"second@example.test"}`
 
@@ -89,7 +102,7 @@ func (site *invitationSite) mount(t *testing.T, pool *pgxpool.Pool, team string)
 		t.Fatal(err)
 	}
 	create := service.Create
-	service.Create = func(ctx context.Context, actor svc.Actor, key, email string) (types.Created, idempotency.Outcome, error) {
+	service.Create = func(ctx context.Context, actor svc.Actor, key, email string) (invapi.Created, idempotency.Outcome, error) {
 		api.attempts.Add(1)
 		result, outcome, err := create(ctx, actor, key, email)
 		if err == nil && api.afterCommit != nil {
@@ -139,9 +152,10 @@ func (site *invitationSite) count(t *testing.T, n int) {
 }
 
 func TestProtectedInvitation(t *testing.T) {
+	reader := oteltest.RecordMetrics(t)
 	site := newSite(t)
 	api := site.mount(t, site.App, site.team)
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 	defer api.Close()
 	bad := site.post(t, api, "{")
 	bad.Header.Del("Idempotency-Key")
@@ -175,7 +189,7 @@ func TestProtectedInvitation(t *testing.T) {
 	checkRead := func(r *http.Request) {
 		t.Helper()
 		res := send(t, api.Server, r, 200, "")
-		var current types.Invitation
+		var current invapi.Invitation
 		if json.Unmarshal(res.body, &current) != nil || current.ID != id || current.Email != email {
 			t.Fatal("authorized read lost the invitation")
 		}
@@ -218,26 +232,37 @@ func TestProtectedInvitation(t *testing.T) {
 		}
 	}
 	checkAccessLog(t, signals, []accessOutcome{
-		{401, "", ""},
-		{403, "user", "action_denied"},
-		{403, "user", "action_denied"},
-		{403, "user", "action_denied"},
-		{403, "user", "resource_denied"},
-		{201, "user", "allowed"},
-		{200, "user", "allowed"},
-		{403, "user", "action_denied"},
-		{403, "user", "action_denied"},
-		{403, "user", "action_denied"},
-		{200, "user", "allowed"},
-		{404, "user", "resource_denied"},
-		{403, "user", "replay_denied"},
-		{403, "user", "replay_denied"},
-		{201, "user", "allowed"},
-		{422, "user", "allowed"},
-		{503, "user", "source_unavailable"},
-		{503, "user", "source_unavailable"},
-		{403, "user", "action_denied"},
+		{401, "unauthorized"},
+		{403, "forbidden"},
+		{403, "forbidden"},
+		{403, "forbidden"},
+		{403, "forbidden"},
+		{201, ""},
+		{200, ""},
+		{403, "forbidden"},
+		{403, "forbidden"},
+		{403, "forbidden"},
+		{200, ""},
+		{404, "not_found"},
+		{403, "forbidden"},
+		{403, "forbidden"},
+		{201, ""},
+		{422, "idempotency_payload_mismatch"},
+		{503, "dependency_unavailable"},
+		{503, "dependency_unavailable"},
+		{403, "forbidden"},
 	})
+	var sourceUnavailable, otherAuthErrors int64
+	for _, dp := range oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "auth_source_errors_total") {
+		if reason, ok := dp.Attributes.Value(attribute.Key("access.reason")); ok && reason.AsString() == "source_unavailable" {
+			sourceUnavailable += dp.Value
+		} else {
+			otherAuthErrors += dp.Value
+		}
+	}
+	if sourceUnavailable != 2 || otherAuthErrors != 0 {
+		t.Fatalf("auth_source_errors_total source_unavailable=%d other=%d, want 2 and 0", sourceUnavailable, otherAuthErrors)
+	}
 	site.count(t, 1)
 	var dbOpRef string
 	if err := site.Admin.QueryRow(t.Context(), `SELECT left(encode(sha256(convert_to(
@@ -256,8 +281,7 @@ func TestProtectedInvitation(t *testing.T) {
 
 type accessOutcome struct {
 	Status int    `json:"status"`
-	Kind   string `json:"caller_kind"`
-	Reason string `json:"access_reason"`
+	Code   string `json:"code"`
 }
 
 func checkAccessLog(t *testing.T, signals string, want []accessOutcome) {
@@ -265,13 +289,13 @@ func checkAccessLog(t *testing.T, signals string, want []accessOutcome) {
 	var got []accessOutcome
 	for line := range strings.Lines(signals) {
 		var event struct {
-			Content string `json:"content"`
+			Msg string `json:"msg"`
 			accessOutcome
 		}
 		if json.Unmarshal([]byte(line), &event) != nil {
 			t.Fatal("invalid log record")
 		}
-		if event.Content == "http request" {
+		if event.Msg == "http request" {
 			got = append(got, event.accessOutcome)
 		}
 	}
@@ -290,7 +314,7 @@ func newServiceContext(maxBytes int64, trust *identity.Trust, profile identity.P
 		return nil, err
 	}
 	require := service.Auth
-	service.Auth = func(next http.HandlerFunc) http.HandlerFunc { return auth.Middleware(require(next)) }
+	service.Auth = func(next http.Handler) http.Handler { return auth(require(next)) }
 	return service, nil
 }
 
@@ -332,7 +356,7 @@ func TestLostInvitationReply(t *testing.T) {
 			first := site.mount(t, writer, site.team)
 			second := site.mount(t, site.App, site.team)
 			second.beforeCommit = func() error { return svc.ErrDependencyUnavailable }
-			logs := safelogtest.Capture(t)
+			logs := captureLogs(t)
 			defer gate.Drop()
 			r := site.post(t, first, payload)
 			if phase == "Commit" {
@@ -382,8 +406,8 @@ func TestLostInvitationReply(t *testing.T) {
 			if !strings.Contains(logs.String(), `"op_ref":"`+wantOpRef+`"`) || !strings.Contains(logs.String(), `"op_outcome":"replayed"`) {
 				t.Fatalf("missing correlated recovery logs for op_ref %s", wantOpRef)
 			}
-			if phase == "Commit" && (!strings.Contains(logs.String(), `"op_outcome":"unknown"`) || !strings.Contains(logs.String(), `"access_reason":"allowed"`)) {
-				t.Fatalf("missing unknown outcome or allowed access on commit-unknown request")
+			if phase == "Commit" && !strings.Contains(logs.String(), `"op_outcome":"unknown"`) {
+				t.Fatalf("missing unknown outcome on commit-unknown request")
 			}
 		})
 	}
@@ -519,7 +543,7 @@ func TestInvitationWinner(t *testing.T) {
 			check(t, err)
 			t.Cleanup(pool.Close)
 			other := site.mount(t, pool, site.team)
-			logs := safelogtest.Capture(t)
+			logs := captureLogs(t)
 			k := `"` + uuid.New().String() + `"`
 			attempt := func(api *replica, body string) *http.Request {
 				r := site.post(t, api, body)
@@ -548,7 +572,7 @@ func TestInvitationWinner(t *testing.T) {
 				unequal(403, "forbidden").hides(t, id)
 			} else {
 				res := equal(201, "")
-				var got types.Created
+				var got invapi.Created
 				if json.Unmarshal(res.body, &got) != nil || got.ID != id || res.header.Get("Location") != collection+"/"+id {
 					t.Fatal("contender did not recover the winner")
 				}

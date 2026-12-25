@@ -13,7 +13,8 @@ import (
 func TestHTTPOperation(t *testing.T) {
 	s := &svc.ServiceContext{}
 	s.Config.MaxBytes = 4096
-	serve := DoubleHandler(s)
+	mux := http.NewServeMux()
+	Mount(mux, s)
 
 	for _, tc := range []struct {
 		name string
@@ -21,13 +22,14 @@ func TestHTTPOperation(t *testing.T) {
 		want string
 	}{
 		{"five", `{"value":5}`, `{"result":10}`},
+		{"zero", `{"value":0}`, `{"result":0}`},
 		{"max_int32", `{"value":2147483647}`, `{"result":4294967294}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/double", strings.NewReader(tc.body))
 			req.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
-			serve(w, req)
+			mux.ServeHTTP(w, req)
 			if got := strings.TrimSpace(w.Body.String()); w.Code != http.StatusOK || got != tc.want {
 				t.Fatalf("POST /v1/double %s: got %d %s, want 200 %s", tc.body, w.Code, got, tc.want)
 			}
@@ -47,7 +49,7 @@ func TestHTTPOperation(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/double", strings.NewReader(tc.body))
 			req.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
-			serve(w, req)
+			mux.ServeHTTP(w, req)
 			var problem struct {
 				Status int    `json:"status"`
 				Code   string `json:"code"`

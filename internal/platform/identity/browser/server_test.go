@@ -1,10 +1,12 @@
 package browser_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,7 +17,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/bearer/bearertest"
@@ -119,16 +120,26 @@ func TestClosedByDefault(t *testing.T) {
 	if formatted != wantFormatted {
 		t.Fatalf("Server formatting = %q, want %q", formatted, wantFormatted)
 	}
-	server, err := web.New("account", local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 1000, MaxConcurrent: 4, MaxBytes: 4096}, nil)
-	if err != nil {
-		t.Fatal(err)
+	var logBuf bytes.Buffer
+	var nilServer *browser.Server
+	local.NewLogger(&logBuf).Info("browser_redaction",
+		slog.Any("server", auth),
+		slog.Any("nil_server", nilServer),
+		slog.Any("config", cfg),
+	)
+	if !strings.Contains(logBuf.String(), `"server":"[redacted]"`) ||
+		!strings.Contains(logBuf.String(), `"nil_server":"[redacted]"`) ||
+		!strings.Contains(logBuf.String(), `"config":"[redacted]"`) ||
+		strings.Contains(logBuf.String(), cfg.ClientSecret) ||
+		strings.Contains(logBuf.String(), wantBasic) {
+		t.Fatalf("browser slog redaction failed: %s", logBuf.String())
 	}
-	auth.Register(server.Routes)
-	server.Routes.AddRoute(rest.Route{Method: "GET", Path: "/new", Handler: func(http.ResponseWriter, *http.Request) { t.Fatal("unprotected route") }})
-	server.Routes.AddRoute(rest.Route{Method: http.MethodPost, Path: "/mutate", Handler: func(http.ResponseWriter, *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /new", func(http.ResponseWriter, *http.Request) { t.Fatal("unprotected route") })
+	mux.HandleFunc("POST /mutate", func(http.ResponseWriter, *http.Request) {
 		t.Fatal("mutating route bypassed CSRF/origin check")
-	}})
-	h, err := rest.NewServerless(server.Routes)
+	})
+	h, err := web.New(local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 1000, MaxConcurrent: 4, MaxBytes: 4096}.Server(), auth.Handler(mux))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +147,7 @@ func TestClosedByDefault(t *testing.T) {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, endpoint, http.NoBody)
 		r.Header.Set("X-User", "admin")
-		h.Serve(w, r)
+		h.ServeHTTP(w, r)
 		if w.Code != want || w.Header().Get("Location") != "" {
 			t.Errorf("%s returned %d, want %d", endpoint, w.Code, want)
 		}
@@ -232,7 +243,7 @@ func TestClosedByDefault(t *testing.T) {
 				tc.edit(r)
 			}
 			w := httptest.NewRecorder()
-			h.Serve(w, r)
+			h.ServeHTTP(w, r)
 			if w.Code != tc.want {
 				t.Fatalf("%s got HTTP %d, want %d", tc.name, w.Code, tc.want)
 			}
@@ -290,14 +301,9 @@ func TestZeroBrowserServerFailsClosed(t *testing.T) {
 		{"nil", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tc.auth.Register(nil)
-			server, err := web.New("account", local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 1000, MaxConcurrent: 4, MaxBytes: 4096}, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			tc.auth.Register(server.Routes)
-			server.Routes.AddRoute(rest.Route{Method: "GET", Path: "/new", Handler: func(http.ResponseWriter, *http.Request) { t.Fatal("unprotected route") }})
-			h, err := rest.NewServerless(server.Routes)
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /new", func(http.ResponseWriter, *http.Request) { t.Fatal("unprotected route") })
+			h, err := web.New(local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 1000, MaxConcurrent: 4, MaxBytes: 4096}.Server(), tc.auth.Handler(mux))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -316,7 +322,7 @@ func TestZeroBrowserServerFailsClosed(t *testing.T) {
 			} {
 				w := httptest.NewRecorder()
 				r := httptest.NewRequestWithContext(t.Context(), req.method, req.path, http.NoBody)
-				h.Serve(w, r)
+				h.ServeHTTP(w, r)
 				if w.Code != req.want {
 					t.Errorf("%s %s returned %d, want %d", req.method, req.path, w.Code, req.want)
 				}

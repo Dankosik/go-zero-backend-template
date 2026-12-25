@@ -9,11 +9,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/conf"
-	"github.com/zeromicro/go-zero/core/logx"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -60,6 +61,7 @@ func (c counted) GetOffer(ctx context.Context, req *catalogv1.GetOfferRequest) (
 }
 
 func main() {
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	flags := flag.NewFlagSet("catalog", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	file := flags.String("f", "", "service configuration")
@@ -73,10 +75,13 @@ func main() {
 	}
 }
 
-func run(file string) (err error) {
+func run(file string) error {
+	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	c := local.Config{Profile: "local", ListenOn: "127.0.0.1:8090", TimeoutMillis: 500, MaxConcurrent: 32, MaxBytes: 4096}
 	if file != "" {
-		if err := conf.Load(file, &c); err != nil {
+		if err := local.Load(file, &c); err != nil {
 			return err
 		}
 	}
@@ -92,13 +97,12 @@ func run(file string) (err error) {
 		defer func() { _ = f.Close() }()
 		server.calls = f
 	}
-	s, err := peer.NewServer("catalog", c, func(g *grpc.Server) {
+	s, err := peer.NewServer(c, func(g *grpc.Server) {
 		catalogv1.RegisterCatalogServiceServer(g, &server)
 	})
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, logx.Close()) }()
 	defer s.Stop()
-	return s.Serve(context.Background())
+	return s.Serve(runCtx)
 }

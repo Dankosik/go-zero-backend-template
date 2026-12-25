@@ -2,10 +2,12 @@ package secretfile
 
 import (
 	"errors"
-	"io"
-	"os"
 	"strings"
+
+	"example.com/backend/internal/platform/regfile"
 )
+
+const maxSecretBytes int64 = 1 << 20
 
 var (
 	ErrNotRegular = errors.New("secret file must be a regular file")
@@ -14,27 +16,11 @@ var (
 )
 
 func Read(path string) (string, error) {
-	info, err := os.Stat(path)
+	data, err := regfile.Read(path, maxSecretBytes)
 	if err != nil {
-		return "", ErrRead
-	}
-	if !info.Mode().IsRegular() {
-		return "", ErrNotRegular
-	}
-	f, err := os.Open(path) //nolint:gosec // G304: operator-configured secret file path
-	if err != nil {
-		return "", ErrRead
-	}
-	defer func() { _ = f.Close() }()
-	info, err = f.Stat()
-	if err != nil {
-		return "", ErrRead
-	}
-	if !info.Mode().IsRegular() {
-		return "", ErrNotRegular
-	}
-	data, err := io.ReadAll(io.LimitReader(f, info.Size()+1))
-	if err != nil || int64(len(data)) != info.Size() {
+		if errors.Is(err, regfile.ErrNotRegular) {
+			return "", ErrNotRegular
+		}
 		return "", ErrRead
 	}
 	secret := string(data)

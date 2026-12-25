@@ -19,7 +19,6 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -159,17 +158,14 @@ func TestOrdersReplayProductAccess(t *testing.T) {
 	other := uuid.New()
 	changed := strings.Replace(body, product, other.String(), 1)
 	var revoked atomic.Bool
-	server, err := rest.NewServer(rest.RestConf{})
-	check(t, err)
-	handler.Register(server, service.Drafts, 4096, func(r *http.Request) handler.Buyer {
+	mux := http.NewServeMux()
+	handler.Register(mux, service.Drafts, 4096, func(r *http.Request) handler.Buyer {
 		b := buyer.Access("")(r)
 		b.CanOrder = func(id uuid.UUID) bool {
 			return id == other || id.String() == product && !revoked.Load()
 		}
 		return b
 	})
-	router, err := rest.NewServerless(server)
-	check(t, err)
 	for _, path := range []string{"initial", "catalog failure", "conflicting insert"} {
 		t.Run(path, func(t *testing.T) {
 			k := `"` + uuid.New().String() + `"`
@@ -204,7 +200,7 @@ func TestOrdersReplayProductAccess(t *testing.T) {
 						return nil
 					}
 				}
-				wg.Go(func() { retry <- post(reqCtx, router.Serve, changed, k) })
+				wg.Go(func() { retry <- post(reqCtx, mux.ServeHTTP, changed, k) })
 				select {
 				case <-entered:
 				case early := <-retry:
@@ -214,7 +210,7 @@ func TestOrdersReplayProductAccess(t *testing.T) {
 			winner := post(ctx, original, body, k)
 			releaseOnce()
 			if path == "initial" {
-				retry <- post(ctx, router.Serve, changed, k)
+				retry <- post(ctx, mux.ServeHTTP, changed, k)
 			}
 			denied := <-retry
 			if winner.Code != http.StatusCreated {
@@ -222,7 +218,7 @@ func TestOrdersReplayProductAccess(t *testing.T) {
 			}
 			problem(t, denied, 403, "forbidden")
 			revoked.Store(false)
-			problem(t, post(ctx, router.Serve, changed, k), 422, "idempotency_payload_mismatch")
+			problem(t, post(ctx, mux.ServeHTTP, changed, k), 422, "idempotency_payload_mismatch")
 			want := int32(2)
 			if path == "initial" {
 				want = 1
@@ -521,18 +517,15 @@ func TestOrdersReplay(t *testing.T) {
 		if other.DraftID == draft.DraftID {
 			t.Fatal("receipt leaked across buyer scopes")
 		}
-		server, err := rest.NewServer(rest.RestConf{})
-		check(t, err)
-		handler.Register(server, service.Drafts, 4096, func(*http.Request) handler.Buyer {
+		mux := http.NewServeMux()
+		handler.Register(mux, service.Drafts, 4096, func(*http.Request) handler.Buyer {
 			return handler.Buyer{
 				TenantID:    uuid.MustParse(scope.TenantID),
 				PrincipalID: uuid.MustParse(scope.PrincipalID),
 				CanOrder:    func(id uuid.UUID) bool { return id.String() == product },
 			}
 		})
-		router, err := rest.NewServerless(server)
-		check(t, err)
-		replayed := post(ctx, router.Serve, body, key)
+		replayed := post(ctx, mux.ServeHTTP, body, key)
 		var got repository.Response
 		if replayed.Code != http.StatusCreated || json.Unmarshal(replayed.Body.Bytes(), &got) != nil || got.DraftID != other.DraftID {
 			t.Fatal("handler did not replay the authorized buyer's receipt with Catalog offline")

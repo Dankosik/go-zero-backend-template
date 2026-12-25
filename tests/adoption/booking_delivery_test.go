@@ -25,7 +25,7 @@ import (
 
 	"github.com/cenkalti/backoff/v7"
 	"github.com/jackc/pgx/v5"
-	"go.yaml.in/yaml/v2"
+	"go.yaml.in/yaml/v3"
 	"golang.org/x/mod/modfile"
 
 	"example.com/backend/internal/platform/mail/resend"
@@ -49,7 +49,6 @@ func TestBookingAdoption(t *testing.T) {
 	copyBookingBase(t, root, dir)
 	bookingMove := pathRewrite{old: "example.com/backend/examples/booking", new: "example.org/acme/" + bookingProductApp}
 	rewriteProduct(t, dir, bookingMove)
-	regenerateAPIBindings(t, dir, bookingProductApp, "booking.api")
 
 	run(t, dir, "go", "mod", "tidy")
 	adoptiontest.Product(t, dir, "github.com/riverqueue/", "github.com/nats-io/", "golang.org/x/oauth2")
@@ -188,8 +187,8 @@ func TestBookingAdoption(t *testing.T) {
 		{
 			name:       "booking-worker",
 			pkg:        "./" + bookingProductApp + "/jobs/cmd/worker",
-			forbidMods: []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
-			forbidPkgs: []string{"github.com/zeromicro/go-zero/rest"},
+			forbidMods: []string{"github.com/nats-io/", "github.com/pressly/goose/v3", "github.com/zeromicro/go-zero"},
+			forbidPkgs: []string{"example.org/acme/internal/platform/web"},
 		},
 	})
 	jobsAPI := filepath.Join(bin, "booking-api-jobs")
@@ -299,15 +298,15 @@ func copyBookingBase(t *testing.T, root, dir string) {
 	for _, file := range []string{"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql"} {
 		write(t, filepath.Join(dir, file), read(t, filepath.Join(root, file)))
 	}
-	for _, pkg := range []string{"endpoint", "idempotency", "runtime", "secretfile", "tlsroots", "postgres", "telemetry", "web", "identity/bearer"} {
+	for _, pkg := range []string{"endpoint", "idempotency", "regfile", "runtime", "secretfile", "tlsroots", "postgres", "telemetry", "web", "identity/bearer"} {
 		check(t, os.CopyFS(filepath.Join(dir, "internal", "platform", pkg), os.DirFS(filepath.Join(root, "internal", "platform", pkg))))
 	}
 	dst := filepath.Join(dir, bookingProductApp)
 	src := filepath.Join(root, "examples", "booking")
-	for _, file := range []string{"booking.go", "booking_unit_test.go", "booking.api", "verify.sql", "internal/handler/counthandler.go", "internal/handler/reservations.go"} {
+	for _, file := range []string{"booking.go", "booking_unit_test.go", "verify.sql"} {
 		write(t, filepath.Join(dst, file), read(t, filepath.Join(src, file)))
 	}
-	for _, sub := range []string{"cmd", "migrations", "internal/app", "internal/svc"} {
+	for _, sub := range []string{"api", "cmd", "migrations", "internal/api", "internal/app", "internal/handler", "internal/svc"} {
 		check(t, os.CopyFS(filepath.Join(dst, sub), os.DirFS(filepath.Join(src, sub))))
 	}
 }

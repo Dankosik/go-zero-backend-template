@@ -47,9 +47,9 @@ groups:
 
       - alert: BackendHTTPOutcomeUnknown
         expr: >-
-          (sum by (job, http_route) (increase(http_server_requests_total{error_type="outcome_unknown"}[5m])) > 0)
+          (sum by (job, http_route) (increase(http_server_request_duration_seconds_count{error_type="outcome_unknown"}[5m])) > 0)
           or
-          (sum by (job, http_route) (http_server_requests_total{error_type="outcome_unknown"} unless max_over_time(http_server_requests_total{error_type="outcome_unknown"}[1h] offset 5m)) > 0)
+          (sum by (job, http_route) (http_server_request_duration_seconds_count{error_type="outcome_unknown"} unless max_over_time(http_server_request_duration_seconds_count{error_type="outcome_unknown"}[1h] offset 5m)) > 0)
         labels:
           signal_class: reconciliation
           tuning_required: "no"
@@ -95,13 +95,9 @@ groups:
 
       - alert: BackendAccessSourceUnavailable
         expr: >-
-          (sum by (job, access_reason) (increase(access_decisions_total{access_reason=~"source_unavailable|source_timeout"}[5m])) > 0)
+          (sum by (job, access_reason) (increase(auth_source_errors_total{access_reason=~"source_unavailable|source_timeout"}[5m])) > 0)
           or
-          (sum by (job, access_reason) (access_decisions_total{access_reason=~"source_unavailable|source_timeout"} unless max_over_time(access_decisions_total{access_reason=~"source_unavailable|source_timeout"}[1h] offset 5m)) > 0)
-          or
-          (sum by (job, access_reason) (increase(rpc_server_calls_total{access_reason=~"source_unavailable|source_timeout"}[5m])) > 0)
-          or
-          (sum by (job, access_reason) (rpc_server_calls_total{access_reason=~"source_unavailable|source_timeout"} unless max_over_time(rpc_server_calls_total{access_reason=~"source_unavailable|source_timeout"}[1h] offset 5m)) > 0)
+          (sum by (job, access_reason) (auth_source_errors_total{access_reason=~"source_unavailable|source_timeout"} unless max_over_time(auth_source_errors_total{access_reason=~"source_unavailable|source_timeout"}[1h] offset 5m)) > 0)
         for: 1m
         labels:
           signal_class: availability
@@ -116,9 +112,9 @@ groups:
 
       - alert: BackendHTTPAdmissionRejected
         expr: >-
-          (sum by (job, http_route) (increase(http_server_requests_total{http_route!="/readyz", http_response_status_code="503", error_type="unavailable"}[5m])) > 0)
+          (sum by (job, http_route) (increase(http_server_request_duration_seconds_count{http_route!="/readyz", http_response_status_code="503", error_type="unavailable"}[5m])) > 0)
           or
-          (sum by (job, http_route) (http_server_requests_total{http_route!="/readyz", http_response_status_code="503", error_type="unavailable"} unless max_over_time(http_server_requests_total{http_route!="/readyz", http_response_status_code="503", error_type="unavailable"}[1h] offset 5m)) > 0)
+          (sum by (job, http_route) (http_server_request_duration_seconds_count{http_route!="/readyz", http_response_status_code="503", error_type="unavailable"} unless max_over_time(http_server_request_duration_seconds_count{http_route!="/readyz", http_response_status_code="503", error_type="unavailable"}[1h] offset 5m)) > 0)
         for: 1m
         labels:
           signal_class: capacity
@@ -134,9 +130,9 @@ groups:
 
       - alert: BackendHTTPDependencyFailure
         expr: >-
-          (sum by (job, http_route, error_type) (increase(http_server_requests_total{http_route!="/readyz", error_type=~"dependency_unavailable|timeout|invalid_reply"}[5m])) > 0)
+          (sum by (job, http_route, error_type) (increase(http_server_request_duration_seconds_count{http_route!="/readyz", error_type=~"dependency_unavailable|timeout|invalid_reply"}[5m])) > 0)
           or
-          (sum by (job, http_route, error_type) (http_server_requests_total{http_route!="/readyz", error_type=~"dependency_unavailable|timeout|invalid_reply"} unless max_over_time(http_server_requests_total{http_route!="/readyz", error_type=~"dependency_unavailable|timeout|invalid_reply"}[1h] offset 5m)) > 0)
+          (sum by (job, http_route, error_type) (http_server_request_duration_seconds_count{http_route!="/readyz", error_type=~"dependency_unavailable|timeout|invalid_reply"} unless max_over_time(http_server_request_duration_seconds_count{http_route!="/readyz", error_type=~"dependency_unavailable|timeout|invalid_reply"}[1h] offset 5m)) > 0)
         for: 1m
         labels:
           signal_class: availability
@@ -151,9 +147,9 @@ groups:
 
       - alert: BackendReadinessFailing
         expr: >-
-          (sum by (job, instance) (increase(http_server_requests_total{http_route="/readyz", http_response_status_code="503"}[5m])) > 0)
+          (sum by (job, instance) (increase(http_server_request_duration_seconds_count{http_route="/readyz", http_response_status_code="503"}[5m])) > 0)
           or
-          (sum by (job, instance) (http_server_requests_total{http_route="/readyz", http_response_status_code="503"} unless max_over_time(http_server_requests_total{http_route="/readyz", http_response_status_code="503"}[1h] offset 5m)) > 0)
+          (sum by (job, instance) (http_server_request_duration_seconds_count{http_route="/readyz", http_response_status_code="503"} unless max_over_time(http_server_request_duration_seconds_count{http_route="/readyz", http_response_status_code="503"}[1h] offset 5m)) > 0)
         for: 1m
         labels:
           signal_class: availability
@@ -168,37 +164,38 @@ groups:
 
       - alert: BackendRPCOverload
         expr: >-
-          (sum by (job, rpc_service, rpc_method) (increase(rpc_server_calls_total{rpc_grpc_status_code="ResourceExhausted"}[5m])) > 0)
+          (sum by (job, rpc_method) (increase(rpc_server_call_duration_seconds_count{rpc_status_code="RESOURCE_EXHAUSTED"}[5m])) > 0)
           or
-          (sum by (job, rpc_service, rpc_method) (rpc_server_calls_total{rpc_grpc_status_code="ResourceExhausted"} unless max_over_time(rpc_server_calls_total{rpc_grpc_status_code="ResourceExhausted"}[1h] offset 5m)) > 0)
+          (sum by (job, rpc_method) (rpc_server_call_duration_seconds_count{rpc_status_code="RESOURCE_EXHAUSTED"} unless max_over_time(rpc_server_call_duration_seconds_count{rpc_status_code="RESOURCE_EXHAUSTED"}[1h] offset 5m)) > 0)
         for: 1m
         labels:
           signal_class: capacity
           tuning_required: product
         annotations:
-          summary: "RPC admission overload in {{ $labels.job }} {{ $labels.rpc_service }}/{{ $labels.rpc_method }}"
+          summary: "RPC admission overload in {{ $labels.job }} {{ $labels.rpc_method }}"
           description: >-
-            {{ $labels.job }} rejected unary RPC calls with ResourceExhausted (concurrency limit
-            reached before handler entry, write-outcome=uncommitted), distinct from PermissionDenied
-            and Unavailable. Tune threshold and for-duration to your product traffic.
+            {{ $labels.job }} rejected unary RPC calls on {{ $labels.rpc_method }} with
+            RESOURCE_EXHAUSTED (concurrency limit reached before handler entry,
+            write-outcome=uncommitted), distinct from PERMISSION_DENIED and UNAVAILABLE.
+            Tune threshold and for-duration to your product traffic.
           runbook_section: "docs/operations/README.md#http-and-rpc-failures"
 
       - alert: BackendRPCClientDependencyFailure
         expr: >-
-          (sum by (job, rpc_peer, rpc_outcome) (increase(rpc_client_calls_total{rpc_outcome=~"unavailable|timeout|budget_exhausted|overloaded"}[5m])) > 0)
+          (sum by (job, rpc_peer, rpc_status_code) (increase(rpc_client_call_duration_seconds_count{rpc_status_code=~"UNAVAILABLE|DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED"}[5m])) > 0)
           or
-          (sum by (job, rpc_peer, rpc_outcome) (rpc_client_calls_total{rpc_outcome=~"unavailable|timeout|budget_exhausted|overloaded"} unless max_over_time(rpc_client_calls_total{rpc_outcome=~"unavailable|timeout|budget_exhausted|overloaded"}[1h] offset 5m)) > 0)
+          (sum by (job, rpc_peer, rpc_status_code) (rpc_client_call_duration_seconds_count{rpc_status_code=~"UNAVAILABLE|DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED"} unless max_over_time(rpc_client_call_duration_seconds_count{rpc_status_code=~"UNAVAILABLE|DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED"}[1h] offset 5m)) > 0)
         for: 1m
         labels:
           signal_class: availability
           tuning_required: product
         annotations:
-          summary: "Outbound RPC failure from {{ $labels.job }} to {{ $labels.rpc_peer }} ({{ $labels.rpc_outcome }})"
+          summary: "Outbound RPC failure from {{ $labels.job }} to {{ $labels.rpc_peer }} ({{ $labels.rpc_status_code }})"
           description: >-
             Outbound RPC calls from {{ $labels.job }} to peer {{ $labels.rpc_peer }} reported
-            {{ $labels.rpc_outcome }}. Distinguish budget_exhausted (caller had no reserve left
-            before dialing) from timeout/unavailable/overloaded at the peer. Tune threshold and
-            for-duration to your product traffic.
+            {{ $labels.rpc_status_code }}. Inspect sanitized rpc client logs to distinguish
+            caller budget_exhausted warnings from peer UNAVAILABLE, DEADLINE_EXCEEDED, or
+            RESOURCE_EXHAUSTED responses. Tune threshold and for-duration to your product traffic.
           runbook_section: "docs/operations/README.md#http-and-rpc-failures"
 
       - alert: BackendDBPoolAcquireRejected

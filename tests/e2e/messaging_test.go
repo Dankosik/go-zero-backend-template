@@ -237,11 +237,11 @@ func firstDeliveryTrace(t *testing.T, audit *process, request, published string)
 	}
 	for line := range strings.Lines(audit.output(t)) {
 		var entry struct {
-			Content string `json:"content"`
-			Trace   string `json:"trace"`
-			Span    string `json:"span"`
+			Msg   string `json:"msg"`
+			Trace string `json:"trace_id"`
+			Span  string `json:"span_id"`
 		}
-		if json.Unmarshal([]byte(line), &entry) == nil && entry.Content == "inbox_received" && entry.Trace == send[1] &&
+		if json.Unmarshal([]byte(line), &entry) == nil && entry.Msg == "inbox_received" && entry.Trace == send[1] &&
 			len(entry.Span) == 16 && entry.Span != send[2] && entry.Span != parent[2] {
 			return
 		}

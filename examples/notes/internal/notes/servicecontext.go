@@ -3,10 +3,10 @@ package notes
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
-	"github.com/zeromicro/go-zero/core/logx"
 
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/redis"
@@ -15,11 +15,11 @@ import (
 )
 
 type Config struct {
-	local.Config
-	Postgres        *postgres.Config
-	Cache           *redis.Config
-	TrustedClock    bool
-	ImmutableSource bool
+	local.Config    `yaml:",inline"`
+	Postgres        *postgres.Config `yaml:"Postgres"`
+	Cache           *redis.Config    `yaml:"Cache"`
+	TrustedClock    bool             `yaml:"TrustedClock"`
+	ImmutableSource bool             `yaml:"ImmutableSource"`
 }
 
 type ServiceContext struct {
@@ -32,6 +32,10 @@ type ServiceContext struct {
 }
 
 func NewServiceContext(c Config, spaceID, actor int64, allowed func() bool) (*ServiceContext, error) {
+	return newServiceContext(context.Background(), c, spaceID, actor, allowed, nil)
+}
+
+func newServiceContext(parent context.Context, c Config, spaceID, actor int64, allowed func() bool, draining func() bool) (*ServiceContext, error) {
 	if allowed == nil {
 		return nil, ErrPermission
 	}
@@ -50,7 +54,7 @@ func NewServiceContext(c Config, spaceID, actor int64, allowed func() bool) (*Se
 	}
 	s := &ServiceContext{Config: c, Actor: actor, Notes: Notes{SpaceID: spaceID}, allowed: allowed}
 	if c.Postgres != nil {
-		ctx, cancel := local.Startup(2 * time.Second)
+		ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 		defer cancel()
 		pool, err := postgres.NewPool(ctx, "notes", *c.Postgres)
 		if err != nil {
@@ -68,7 +72,7 @@ func NewServiceContext(c Config, spaceID, actor int64, allowed func() bool) (*Se
 		}
 		s.cache = cache
 	}
-	preview, err := NewPreview(s.Notes, s.cache, c.TrustedClock)
+	preview, err := newPreviewWithDraining(s.Notes, s.cache, c.TrustedClock, draining)
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
@@ -92,14 +96,14 @@ func (s *ServiceContext) Close() error {
 	var err error
 	if s.cache != nil {
 		if err = s.cache.Close(); err != nil {
-			logx.Errorw("notes shutdown", logx.Field("phase", "cache_close_failed"))
+			slog.Error("notes shutdown", slog.String("phase", "cache_close_failed"))
 		} else {
-			logx.Infow("notes shutdown", logx.Field("phase", "cache_closed"))
+			slog.Info("notes shutdown", slog.String("phase", "cache_closed"))
 		}
 	}
 	if s.Notes.DB != nil {
 		s.Notes.DB.Close()
-		logx.Infow("notes shutdown", logx.Field("phase", "postgres_closed"))
+		slog.Info("notes shutdown", slog.String("phase", "postgres_closed"))
 	}
 	return err
 }

@@ -18,11 +18,11 @@ import (
 )
 
 type config struct {
-	local.Config
-	Peers struct {
-		Rates   local.Peer
-		Catalog local.Peer
-	}
+	local.Config `yaml:",inline"`
+	Peers        struct {
+		Rates   local.Peer `yaml:"Rates"`
+		Catalog local.Peer `yaml:"Catalog"`
+	} `yaml:"Peers"`
 }
 
 func (c config) Validate() error {
@@ -41,13 +41,11 @@ type serviceContext struct {
 func (s *serviceContext) connect(c config) error {
 	caller := rpcclient.Caller{ListenOn: c.ListenOn, TimeoutMillis: c.TimeoutMillis, MaxBytes: c.MaxBytes}
 	var err error
-	s.rates, err = rpcclient.ConnectLocal("rates", caller,
-		rpcclient.Target{Target: c.Peers.Rates.Target, TimeoutMillis: c.Peers.Rates.TimeoutMillis})
+	s.rates, err = rpcclient.ConnectLocal("rates", caller, c.Peers.Rates)
 	if err != nil {
 		return err
 	}
-	s.catalog, err = rpcclient.ConnectLocal("catalog", caller,
-		rpcclient.Target{Target: c.Peers.Catalog.Target, TimeoutMillis: c.Peers.Catalog.TimeoutMillis})
+	s.catalog, err = rpcclient.ConnectLocal("catalog", caller, c.Peers.Catalog)
 	if err != nil {
 		return errors.Join(err, s.rates.Close())
 	}

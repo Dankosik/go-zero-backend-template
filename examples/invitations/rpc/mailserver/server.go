@@ -18,14 +18,14 @@ import (
 )
 
 type Config struct {
-	Postgres postgres.Config
-	RPC      ServerConfig
+	Postgres postgres.Config `yaml:"Postgres"`
+	RPC      ServerConfig    `yaml:"RPC"`
 }
 
 type ServerConfig struct {
-	Server       local.Server
-	TLS          peer.TLS
-	AllowedPeers []string
+	Server       local.Server `yaml:"Server"`
+	TLS          peer.TLS     `yaml:"TLS"`
+	AllowedPeers []string     `yaml:"AllowedPeers"`
 }
 
 type Handler struct {
@@ -55,7 +55,7 @@ func NewServer(ctx context.Context, cfg ServerConfig, inv svc.Invitations) (*pee
 	if err := inv.CheckStartup(ctx); err != nil {
 		return nil, err
 	}
-	return peer.NewTLSServer("invitations-mail-rpc", cfg.Server, cfg.TLS, cfg.AllowedPeers, func(g *grpc.Server) {
+	return peer.NewTLSServer(cfg.Server, cfg.TLS, cfg.AllowedPeers, func(g *grpc.Server) {
 		invitationsmailv1.RegisterInvitationsMailServiceServer(g, handler)
 	}, peer.WithUnaryInterceptors(serviceOnly), peer.WithReadiness(inv.Ready))
 }
@@ -65,7 +65,6 @@ func (h *Handler) GetInvitationMailData(ctx context.Context, req *invitationsmai
 		return nil, status.Error(codes.Unavailable, "unavailable")
 	}
 	if _, ok := peer.Identity(ctx); !ok {
-		peer.ObserveAccess(ctx, local.CallerService, local.AccessPeerDenied)
 		return nil, status.Error(codes.PermissionDenied, "forbidden")
 	}
 	id := req.GetInvitationId()
@@ -93,11 +92,11 @@ func mapError(ctx context.Context, err error) error {
 	switch {
 	case errors.Is(err, svc.ErrNotFound):
 		return status.Error(codes.NotFound, "not_found")
-	case errors.Is(err, svc.ErrSourceTimeout), errors.Is(err, svc.ErrDependencyTimeout):
-		peer.ObserveAccess(ctx, local.CallerService, local.AccessSourceTimeout)
+	case errors.Is(err, svc.ErrDependencyTimeout):
+		svc.RecordSourceError(ctx, err)
 		return status.Error(codes.DeadlineExceeded, "timeout")
-	case errors.Is(err, svc.ErrSourceUnavailable), errors.Is(err, svc.ErrDependencyUnavailable):
-		peer.ObserveAccess(ctx, local.CallerService, local.AccessSourceUnavailable)
+	case errors.Is(err, svc.ErrDependencyUnavailable):
+		svc.RecordSourceError(ctx, err)
 		return status.Error(codes.Unavailable, "dependency_unavailable")
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, "canceled")

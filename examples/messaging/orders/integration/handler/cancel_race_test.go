@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -20,7 +21,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/messaging/orders/integration/buyer"
 	"example.com/backend/examples/messaging/orders/internal/expiry"
@@ -34,10 +34,19 @@ import (
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
+
+func captureLogs(t testing.TB) *probe.SyncBuffer {
+	t.Helper()
+	buf := &probe.SyncBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
 
 func cleanupContext(t *testing.T) (context.Context, context.CancelFunc) {
 	t.Helper()
@@ -58,16 +67,15 @@ func cancelDraft(ctx context.Context, serve http.HandlerFunc, draftID string, ex
 func mountWithConfig(t *testing.T, cfg postgres.Config, target string, authorize func(*http.Request) handler.Buyer) (*svc.ServiceContext, http.HandlerFunc) {
 	t.Helper()
 	config := local.Config{ListenOn: "127.0.0.1:8080", Profile: "local", MaxConcurrent: 32, MaxBytes: 4096, TimeoutMillis: 1800}
-	service, err := svc.New(config, local.Peer{Target: target, TimeoutMillis: 400}, cfg)
+	service, err := svc.New(t.Context(), config, local.Peer{Target: target, TimeoutMillis: 400}, cfg)
 	check(t, err)
 	t.Cleanup(func() { check(t, service.Close()) })
 	check(t, service.Drafts.Store.Pool.Ping(t.Context()))
-	server, err := web.New("orders", config, service.Ready)
+	mux := http.NewServeMux()
+	handler.Register(mux, service.Drafts, config.MaxBytes, authorize)
+	server, err := web.New(config.Server(), mux, web.WithReady(service.Ready))
 	check(t, err)
-	handler.Register(server.Routes, service.Drafts, config.MaxBytes, authorize)
-	router, err := rest.NewServerless(server.Routes)
-	check(t, err)
-	return service, router.Serve
+	return service, server.ServeHTTP
 }
 
 func awaitSQL(t *testing.T, db *pgx.Conn, sql string, args ...any) {
@@ -839,7 +847,7 @@ func (e *cancelEnv) observabilityLogsSpansAndMetrics(t *testing.T) {
 	_, err := e.observer.Exec(t.Context(), `UPDATE app.order_draft SET expires_at=now()-interval '1 minute' WHERE draft_id=$1`, draftExpired.DraftID)
 	check(t, err)
 
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 	recorder.Reset()
 
 	type expectation struct {
@@ -946,28 +954,38 @@ func (e *cancelEnv) observabilityLogsSpansAndMetrics(t *testing.T) {
 		}
 	}
 	var gotLogs []expectation
+	var accessLogs int
 	for line := range strings.Lines(rawLog) {
 		var event struct {
-			Content   string `json:"content"`
+			Msg       string `json:"msg"`
 			Route     string `json:"route"`
 			OpRef     string `json:"op_ref"`
 			OpOutcome string `json:"op_outcome"`
 		}
-		if json.Unmarshal([]byte(line), &event) == nil && event.Content == "http request" && event.Route == "/v1/drafts/:draftId/cancel" {
+		if json.Unmarshal([]byte(line), &event) != nil {
+			continue
+		}
+		if event.Msg == "cancel draft" {
 			gotLogs = append(gotLogs, expectation{ref: event.OpRef, outcome: event.OpOutcome})
+		}
+		if event.Msg == "http request" && event.Route == "/v1/drafts/{draftId}/cancel" {
+			accessLogs++
 		}
 	}
 	if !slices.Equal(gotLogs, expected) {
 		t.Fatalf("log operation outcomes = %+v, want %+v", gotLogs, expected)
 	}
+	if accessLogs != len(expected) {
+		t.Fatalf("cancel access logs = %d, want %d", accessLogs, len(expected))
+	}
 
-	var gotSpans []expectation
+	var gotSpans int
 	for _, span := range recorder.Ended() {
 		attrs := make(map[string]string, len(span.Attributes()))
 		for _, kv := range span.Attributes() {
 			attrs[string(kv.Key)] = kv.Value.AsString()
 		}
-		if attrs["http.route"] != "/v1/drafts/:draftId/cancel" {
+		if attrs["http.route"] != "/v1/drafts/{draftId}/cancel" {
 			continue
 		}
 		for _, k := range rawKeys {
@@ -975,27 +993,39 @@ func (e *cancelEnv) observabilityLogsSpansAndMetrics(t *testing.T) {
 				t.Fatalf("raw idempotency key %s leaked into span", k)
 			}
 		}
-		gotSpans = append(gotSpans, expectation{ref: attrs["operation.ref"], outcome: attrs["operation.outcome"]})
+		gotSpans++
 	}
-	if !slices.Equal(gotSpans, expected) {
-		t.Fatalf("span operation outcomes = %+v, want %+v", gotSpans, expected)
+	if gotSpans != len(expected) {
+		t.Fatalf("cancel spans = %d, want %d", gotSpans, len(expected))
 	}
 
 	metrics := oteltest.CollectMetrics(t, reader)
-	gotMetrics := map[string]int64{}
-	for _, dp := range oteltest.IntSumPoints(t, metrics, "idempotency_outcomes_total") {
+	gotErrors := map[string]uint64{}
+	var totalCount uint64
+	for _, dp := range oteltest.HistogramPoints(t, metrics, "http.server.request.duration") {
 		route, _ := dp.Attributes.Value("http.route")
-		outcome, _ := dp.Attributes.Value("op_outcome")
-		if route.AsString() == "/v1/drafts/:draftId/cancel" {
-			gotMetrics[outcome.AsString()] += dp.Value
+		if route.AsString() != "/v1/drafts/{draftId}/cancel" {
+			continue
+		}
+		totalCount += dp.Count
+		errType, _ := dp.Attributes.Value("error.type")
+		if errType.AsString() != "" {
+			gotErrors[errType.AsString()] += dp.Count
 		}
 	}
-	wantMetrics := map[string]int64{}
-	for _, exp := range expected {
-		wantMetrics[exp.outcome]++
+	wantErrors := map[string]uint64{
+		"not_found":                    1,
+		"version_conflict":             1,
+		"conflict":                     1,
+		"idempotency_payload_mismatch": 1,
+		"forbidden":                    1,
+		"outcome_unknown":              1,
+		"dependency_unavailable":       3,
+		"timeout":                      1,
 	}
-	if !maps.Equal(gotMetrics, wantMetrics) {
-		t.Fatalf("idempotency_outcomes_total = %v, want %v", gotMetrics, wantMetrics)
+	if totalCount != uint64(len(expected)) || !maps.Equal(gotErrors, wantErrors) {
+		t.Fatalf("http.server.request.duration count=%d errors=%v, want count=%d errors=%v",
+			totalCount, gotErrors, len(expected), wantErrors)
 	}
 }
 

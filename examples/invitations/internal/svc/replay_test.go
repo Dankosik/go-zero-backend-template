@@ -9,7 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"example.com/backend/examples/invitations/internal/types"
+	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/internal/platform/idempotency"
 )
 
@@ -65,7 +65,7 @@ func TestReplayRejectsCorruptReceipts(t *testing.T) {
 	authorizedRow := scanInvitationRow(invID, email, teamID, actorID, false)
 	revokedRow := scanInvitationRow(invID, email, teamID, actorID, true)
 
-	valid, err := receipt(types.Created{ID: invID}, email)
+	valid, err := receipt(api.Created{ID: invID}, email)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestReplayRejectsCorruptReceipts(t *testing.T) {
 			tc.mutate(&r)
 			db := &stubQuerier{row: authorizedRow}
 			got, err := replay(t.Context(), db, actor, r, email)
-			if !errors.Is(err, idempotency.ErrUnresolved) || got != (types.Created{}) || db.calls != 0 {
+			if !errors.Is(err, idempotency.ErrUnresolved) || got != (api.Created{}) || db.calls != 0 {
 				t.Fatalf("%s: got (%+v, %v) dbCalls=%d, want ErrUnresolved before DB lookup", tc.name, got, err, db.calls)
 			}
 		})
@@ -113,7 +113,7 @@ func TestReplayRejectsCorruptReceipts(t *testing.T) {
 			tc.mutate(&r)
 			db := &stubQuerier{row: authorizedRow}
 			got, err := replay(t.Context(), db, actor, r, email)
-			if !errors.Is(err, idempotency.ErrUnresolved) || got != (types.Created{}) || db.calls != 1 {
+			if !errors.Is(err, idempotency.ErrUnresolved) || got != (api.Created{}) || db.calls != 1 {
 				t.Fatalf("%s: got (%+v, %v) dbCalls=%d, want ErrUnresolved after auth check", tc.name, got, err, db.calls)
 			}
 			revokedDB := &stubQuerier{row: revokedRow}

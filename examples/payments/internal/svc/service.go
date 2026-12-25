@@ -18,7 +18,6 @@ import (
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/jobs/enqueue"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 )
@@ -32,7 +31,7 @@ const (
 	readTimeout           = 450 * time.Millisecond
 	writeTimeout          = 2 * time.Second
 	commitReserve         = 550 * time.Millisecond
-	WriteReserve          = commitReserve + local.CallerReserve
+	WriteReserve          = commitReserve + correlation.CallerReserve
 )
 
 var (
@@ -159,7 +158,7 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 		Key:         key,
 	}
 	if correlation.OperationRef(parent) == "" {
-		parent = local.WithOperationRef(parent, scope.Ref())
+		parent = correlation.WithOperationRef(parent, scope.Ref())
 	}
 	op, cancel := correlation.OperationContext(parent, writeTimeout)
 	defer cancel()
@@ -178,8 +177,10 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 		replayed, err := s.replay(work, conn, actor, saved, req)
 		conn.Release()
 		if err := db.Observe(work, "replay", lookupStart, err); err != nil {
+			recordPaymentOutcome(parent, err)
 			return AcceptedPayment{}, "", err
 		}
+		idempotency.RecordOutcome(parent, OperationStartPayment, idempotency.OutcomeReplayed)
 		return replayed, idempotency.OutcomeReplayed, nil
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		conn.Release()
@@ -193,9 +194,24 @@ func (s *Service) StartPayment(parent context.Context, actor Actor, key string, 
 		return s.startPaymentTx(ctx, db, tx, actor, scope, req)
 	})
 	if err != nil {
+		recordPaymentOutcome(parent, err)
 		return AcceptedPayment{}, "", err
 	}
+	idempotency.RecordOutcome(parent, OperationStartPayment, res.outcome)
 	return res.accepted, res.outcome, nil
+}
+
+func recordPaymentOutcome(ctx context.Context, err error) {
+	switch {
+	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
+		idempotency.RecordOutcome(ctx, OperationStartPayment, idempotency.OutcomeUnknown)
+	case errors.Is(err, idempotency.ErrMismatch):
+		idempotency.RecordOutcome(ctx, OperationStartPayment, idempotency.OutcomeMismatch)
+	case errors.Is(err, ErrForbidden):
+		idempotency.RecordOutcome(ctx, OperationStartPayment, idempotency.OutcomeDenied)
+	case errors.Is(err, postgres.ErrCommitAborted):
+		idempotency.RecordOutcome(ctx, OperationStartPayment, idempotency.OutcomeAborted)
+	}
 }
 
 func (s *Service) startPaymentTx(ctx context.Context, db postgres.Observer, tx pgx.Tx, actor Actor, scope idempotency.Scope, req StartRequest) (startResult, bool, error) {

@@ -1,9 +1,11 @@
 package contract_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -23,20 +25,22 @@ import (
 	"github.com/yuin/goldmark"
 	mdast "github.com/yuin/goldmark/ast"
 	mdtext "github.com/yuin/goldmark/text"
-	"github.com/zeromicro/go-zero/rest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
-	"go.yaml.in/yaml/v2"
+	"go.yaml.in/yaml/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
 
+	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/jobs/jobstest"
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 )
 
@@ -102,8 +106,13 @@ func readPrometheusRules(t *testing.T, root string) prometheusRulesDoc {
 		t.Fatal(err)
 	}
 	var doc prometheusRulesDoc
-	if err := yaml.UnmarshalStrict(raw, &doc); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&doc); err != nil {
 		t.Fatal(err)
+	}
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		t.Fatalf("unexpected trailing YAML document: %v", err)
 	}
 	return doc
 }
@@ -310,11 +319,12 @@ func parsePromQLExpr(t *testing.T, expr string) promExprUsage {
 
 func emitPlatformMetricsSchema(t *testing.T) map[string]map[string]bool {
 	t.Helper()
-	safelogtest.Discard(t)
+	discardLogs(t)
 	reader := oteltest.RecordMetrics(t)
 
 	emitWebMetrics(t)
 	emitRPCMetrics(t)
+	idempotency.RecordOutcome(t.Context(), "invitations.create", idempotency.OutcomeCreated)
 	jobstest.EmitAttemptMetrics(t.Context())
 	stopPool := emitPostgresMetrics(t)
 	defer stopPool()
@@ -340,31 +350,40 @@ func emitPlatformMetricsSchema(t *testing.T) map[string]map[string]bool {
 		}
 	}
 
+	promName := func(m metricdata.Metrics) string {
+		name := strings.ReplaceAll(m.Name, ".", "_")
+		if m.Unit == "s" && !strings.HasSuffix(name, "_seconds") {
+			name += "_seconds"
+		}
+		return name
+	}
+
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {
+			base := promName(m)
 			switch data := m.Data.(type) {
 			case metricdata.Sum[int64]:
 				for _, dp := range data.DataPoints {
-					recordAttrSet(m.Name, dp.Attributes)
+					recordAttrSet(base, dp.Attributes)
 				}
 			case metricdata.Sum[float64]:
 				for _, dp := range data.DataPoints {
-					recordAttrSet(m.Name, dp.Attributes)
+					recordAttrSet(base, dp.Attributes)
 				}
 			case metricdata.Gauge[int64]:
 				for _, dp := range data.DataPoints {
-					recordAttrSet(m.Name, dp.Attributes)
+					recordAttrSet(base, dp.Attributes)
 				}
 			case metricdata.Gauge[float64]:
 				for _, dp := range data.DataPoints {
-					recordAttrSet(m.Name, dp.Attributes)
+					recordAttrSet(base, dp.Attributes)
 				}
 			case metricdata.Histogram[float64]:
 				for _, dp := range data.DataPoints {
-					recordAttrSet(m.Name+"_bucket", dp.Attributes)
-					addLabels(m.Name+"_bucket", "le")
-					recordAttrSet(m.Name+"_sum", dp.Attributes)
-					recordAttrSet(m.Name+"_count", dp.Attributes)
+					recordAttrSet(base+"_bucket", dp.Attributes)
+					addLabels(base+"_bucket", "le")
+					recordAttrSet(base+"_sum", dp.Attributes)
+					recordAttrSet(base+"_count", dp.Attributes)
 				}
 			default:
 				t.Fatalf("unexpected OTel metric data type %T for %s", m.Data, m.Name)
@@ -373,15 +392,14 @@ func emitPlatformMetricsSchema(t *testing.T) map[string]map[string]bool {
 	}
 
 	for _, required := range []string{
-		"http_server_requests_total",
-		"http_server_duration_seconds_bucket",
-		"access_decisions_total",
+		"http_server_request_duration_seconds_count",
+		"http_server_request_duration_seconds_bucket",
+		"auth_source_errors_total",
 		"idempotency_outcomes_total",
-		"http_degraded_responses_total",
-		"rpc_server_calls_total",
-		"rpc_server_duration_seconds_bucket",
-		"rpc_client_calls_total",
-		"rpc_client_duration_seconds_bucket",
+		"rpc_server_call_duration_seconds_count",
+		"rpc_server_call_duration_seconds_bucket",
+		"rpc_client_call_duration_seconds_count",
+		"rpc_client_call_duration_seconds_bucket",
 		"db_operations_total",
 		"db_operation_duration_seconds_bucket",
 		"db_commit_outcomes_total",
@@ -396,41 +414,36 @@ func emitPlatformMetricsSchema(t *testing.T) map[string]map[string]bool {
 		}
 	}
 
+	for metricName, labels := range schema {
+		for _, forbidden := range []string{"server_address", "server_port", "network_peer_address", "network_peer_port", "client_address", "client_port"} {
+			if labels[forbidden] {
+				t.Fatalf("live metric %s leaked high-cardinality label %s", metricName, forbidden)
+			}
+		}
+	}
+
 	return schema
 }
 
 func emitWebMetrics(t *testing.T) {
 	t.Helper()
-	degraded, err := web.ParseDegradedReason("cache_unavailable")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv, err := web.New("contract", local.Config{
-		Profile:       "local",
-		ListenOn:      "127.0.0.1:8080",
-		TimeoutMillis: 1000,
-		MaxBytes:      256,
-		MaxConcurrent: 4,
-	}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv.Routes.AddRoute(rest.Route{
-		Method: http.MethodPost,
-		Path:   "/items/:id",
-		Handler: func(w http.ResponseWriter, _ *http.Request) {
-			web.ObserveAccess(w, local.CallerUser, local.AccessSourceUnavailable)
-			web.ObserveOperation(w, "0123456789abcdef", local.OutcomeUnknown)
-			web.ObserveDegraded(w, degraded)
-			web.OutcomeUnknown(w)
-		},
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /items/{id}", func(w http.ResponseWriter, r *http.Request) {
+		identity.RecordAuthSourceError(r.Context(), identity.AuthSourceUnavailable)
+		web.OutcomeUnknown(w)
 	})
-	router, err := rest.NewServerless(srv.Routes)
+	srv, err := web.New(local.Server{
+		ListenOn:           "127.0.0.1:8080",
+		TimeoutMillis:      1000,
+		ShutdownWaitMillis: 5000,
+		MaxBytes:           256,
+		MaxConcurrent:      4,
+	}, mux)
 	if err != nil {
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()
-	router.Serve(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/items/123", http.NoBody))
+	srv.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/items/123", http.NoBody))
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("web emission returned %d, want 500", w.Code)
 	}
@@ -443,15 +456,17 @@ func emitRPCMetrics(t *testing.T) {
 	for callerAddr == peerAddr {
 		callerAddr = address(t)
 	}
-	srv, err := peer.NewServer("contract-rpc", local.Config{
+	srv, err := peer.NewServer(local.Config{
 		Profile:       "local",
 		ListenOn:      peerAddr,
 		TimeoutMillis: 1000,
 		MaxBytes:      4096,
 		MaxConcurrent: 4,
 	}, func(*grpc.Server) {}, peer.WithUnaryInterceptors(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
-		peer.ObserveAccess(ctx, local.CallerService, local.AccessSourceUnavailable)
-		peer.ObserveOperation(ctx, "0123456789abcdef", local.OutcomeUnknown)
+		if check, ok := req.(*healthpb.HealthCheckRequest); ok && check.GetService() == "fail" {
+			identity.RecordAuthSourceError(ctx, identity.AuthSourceTimeout)
+			return nil, status.Error(codes.Unavailable, "unavailable")
+		}
 		return handle(ctx, req)
 	}))
 	if err != nil {
@@ -481,10 +496,15 @@ func emitRPCMetrics(t *testing.T) {
 	}
 	defer conn.Close()
 
-	resp, checkErr := healthpb.NewHealthClient(conn).Check(checkCtx, &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true))
+	client := healthpb.NewHealthClient(conn)
+	resp, checkErr := client.Check(checkCtx, &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true))
+	_, failErr := client.Check(checkCtx, &healthpb.HealthCheckRequest{Service: "fail"})
 	stopServer()
 	if checkErr != nil || resp.GetStatus() != healthpb.HealthCheckResponse_SERVING {
 		t.Fatalf("rpc health check failed: resp=%v err=%v", resp, checkErr)
+	}
+	if status.Code(failErr) != codes.Unavailable {
+		t.Fatalf("rpc failing health check = %v, want Unavailable", failErr)
 	}
 }
 

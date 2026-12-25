@@ -1,23 +1,28 @@
 package telemetry_test
 
 import (
+	"bytes"
 	"encoding/json/v2"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/riverqueue/river/rivertype"
-	"github.com/zeromicro/go-zero/core/logx/logtest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	jobtelemetry "example.com/backend/internal/platform/jobs/internal/telemetry"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/oteltest"
 )
 
 func TestRecordAttemptMetricsAndLogs(t *testing.T) {
 	reader := oteltest.RecordMetrics(t)
-	logs := logtest.NewCollector(t)
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(correlation.NewLogger(&logs))
+	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	scheduled := time.Date(2026, 4, 10, 12, 0, 0, 0, time.UTC)
 	jobtelemetry.RecordAttempt(t.Context(), &rivertype.JobRow{
@@ -133,10 +138,39 @@ func TestRecordAttemptMetricsAndLogs(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
 		t.Fatal(err)
 	}
-	if first["content"] != "river attempt" || first["overdue_ms"] != float64(250) || first["reason"] != "timeout" {
+	if first["msg"] != "river attempt" || first["overdue_ms"] != float64(250) || first["reason"] != "timeout" {
 		t.Fatalf("unexpected first log entry: %v", first)
 	}
 	if second["overdue_ms"] != float64(0) || second["exhausted"] != true || second["outcome"] != "discarded" {
 		t.Fatalf("unexpected second log entry: %v", second)
+	}
+}
+
+func TestRecordAttemptIsolatesConsecutiveMeterProviders(t *testing.T) {
+	prev := slog.Default()
+	slog.SetDefault(correlation.NewLogger(nil))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	scheduled := time.Date(2026, 4, 10, 12, 0, 0, 0, time.UTC)
+	for _, outcome := range []string{"success", "retryable"} {
+		t.Run(outcome, func(t *testing.T) {
+			reader := oteltest.RecordMetrics(t)
+			jobtelemetry.RecordAttempt(t.Context(), &rivertype.JobRow{
+				ID:          1,
+				Queue:       "mail",
+				Kind:        "send_v1",
+				Attempt:     1,
+				MaxAttempts: 3,
+				ScheduledAt: scheduled,
+			}, scheduled, 15*time.Millisecond, outcome, "none", false)
+			points := oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "jobs_attempts_total")
+			if len(points) != 1 || points[0].Value != 1 {
+				t.Fatalf("jobs_attempts_total = %+v, want single point", points)
+			}
+			got, _ := points[0].Attributes.Value("job.outcome")
+			if got.AsString() != outcome {
+				t.Fatalf("job.outcome = %q, want %q", got.AsString(), outcome)
+			}
+		})
 	}
 }

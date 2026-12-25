@@ -11,12 +11,15 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"uuid"
@@ -71,6 +74,7 @@ func loadKCTrust(t *testing.T, issuerURL, caFile string) *identity.Trust {
 
 func serveKCBookingRPC(t *testing.T) {
 	t.Helper()
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	dir := os.Getenv("TEST_KC_DIR")
 	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_KC_DSN"))
 	check(t, err)
@@ -117,11 +121,14 @@ func serveKCBookingRPC(t *testing.T) {
 	}, trust, pool)
 	check(t, err)
 	defer server.Stop()
-	check(t, server.Serve(t.Context()))
+	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	check(t, server.Serve(runCtx))
 }
 
 func serveKCPortal(t *testing.T) {
 	t.Helper()
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	dir := os.Getenv("TEST_KC_DIR")
 	trust := loadKCTrust(t, os.Getenv("TEST_KC_ISSUER"), filepath.Join(dir, "oidc-ca.pem"))
 	defer trust.Close()
@@ -160,8 +167,9 @@ func serveKCPortal(t *testing.T) {
 		Ready:      func(ctx context.Context) bool { return rpcclient.Ready(ctx, conn) },
 	}, trust, ex, bookingv1.NewBookingServiceClient(conn))
 	check(t, err)
-	defer server.Routes.Stop()
-	check(t, server.Serve(t.Context()))
+	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	check(t, server.Serve(runCtx))
 }
 
 type delegationRealm struct {

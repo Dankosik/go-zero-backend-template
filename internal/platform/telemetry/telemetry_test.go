@@ -11,6 +11,8 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"log"
+	"log/slog"
 	"math"
 	"math/big"
 	"net"
@@ -26,7 +28,6 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/baggage"
@@ -41,16 +42,43 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/internal/platform/runtime/safelog"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/telemetry"
 )
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func captureLogs(t testing.TB) *syncLogBuffer {
+	t.Helper()
+	buf := &syncLogBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
 
 func saveGlobals(t *testing.T) {
 	t.Helper()
 	oteltest.IsolateGlobals(t)
-	safelogtest.Discard(t)
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(io.Discard))
+	t.Cleanup(func() { slog.SetDefault(prev) })
 }
 
 func writeCertPEM(t *testing.T, cert *x509.Certificate) string {
@@ -158,15 +186,17 @@ func TestConfigValidation(t *testing.T) {
 	if err := os.WriteFile(yamlFile, []byte("Telemetry:\n  Enabled: true\n  Endpoint: "+endpoint+"\n  CAFile: "+caFile+"\n  SampleRatio: 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var loaded struct{ Telemetry *telemetry.Config }
-	if err := local.LoadWithOptional(yamlFile, &loaded); err != nil || loaded.Telemetry == nil || !loaded.Telemetry.Enabled || loaded.Telemetry.ExportIntervalMs != 0 {
+	var loaded struct {
+		Telemetry *telemetry.Config `yaml:"Telemetry"`
+	}
+	if err := local.Load(yamlFile, &loaded); err != nil || loaded.Telemetry == nil || !loaded.Telemetry.Enabled || loaded.Telemetry.ExportIntervalMs != 0 {
 		t.Fatalf("failed loading YAML telemetry config: %+v (%v)", loaded.Telemetry, err)
 	}
 }
 
 func TestOTLPExportMarkerGate(t *testing.T) {
 	saveGlobals(t)
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 
 	srv, caFile, captured := newTLSCollector(t, http.StatusOK)
 	endpoint := strings.TrimPrefix(srv.URL, "https://")
@@ -211,13 +241,13 @@ func TestOTLPExportMarkerGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	counter.Add(spanCtx, 1)
-	logCtx := local.WithOperationRef(spanCtx, opRef)
-	logx.WithContext(logCtx).Infow("telemetry_check",
-		logx.Field("phase", "write"),
-		logx.Field("email", emailMarker),
-		logx.Field("token", tokenMarker),
+	logCtx := correlation.WithOperationRef(spanCtx, opRef)
+	slog.InfoContext(logCtx, "telemetry_check",
+		slog.String("phase", "write"),
+		slog.String("authorization", "Bearer "+emailMarker),
+		slog.String("token", tokenMarker),
 	)
-	logx.WithContext(logCtx).Error("raw failure: " + errorMarker)
+	otel.Handle(errors.New("raw failure: " + errorMarker))
 	span.End()
 
 	if err := rt.Shutdown(2 * time.Second); err != nil {
@@ -260,7 +290,7 @@ func TestOTLPExportMarkerGate(t *testing.T) {
 	if !metricNames["telemetry_test_ops_total"] {
 		t.Fatalf("missing exported metric telemetry_test_ops_total (got %v)", metricNames)
 	}
-	if !strings.Contains(logOut, `"phase":"write"`) || !strings.Contains(logOut, `"op_ref":"`+opRef+`"`) {
+	if !strings.Contains(logOut, `"phase":"write"`) || !strings.Contains(logOut, `"op_ref":"`+opRef+`"`) || !strings.Contains(logOut, `"trace_id":"`+traceID+`"`) || !strings.Contains(logOut, `"telemetry delivery failed"`) {
 		t.Fatalf("expected safe structured fields in logs: %s", logOut)
 	}
 	all := combined.String()
@@ -273,7 +303,7 @@ func TestOTLPExportMarkerGate(t *testing.T) {
 
 func TestOTLPExportAssignsDistinctOpaqueInstanceIDs(t *testing.T) {
 	saveGlobals(t)
-	_ = safelogtest.Capture(t)
+	_ = captureLogs(t)
 
 	srv, caFile, captured := newTLSCollector(t, http.StatusOK)
 	endpoint := strings.TrimPrefix(srv.URL, "https://")
@@ -420,6 +450,7 @@ func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, msg string
 func newLoopbackTLSServer(t *testing.T, tlsCfg *tls.Config, handler http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewTestServer(t, handler)
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
 	srv.TLS = tlsCfg
 	srv.StartTLS()
 	return srv
@@ -452,7 +483,7 @@ func decodeOTLPNames(t *testing.T, capture *collectorCapture) (spans map[string]
 
 func TestCollectorOutageNeverBlocksRequestsOrShutdown(t *testing.T) {
 	saveGlobals(t)
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 
 	_, caFile, _ := newTLSCollector(t, http.StatusServiceUnavailable)
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -530,7 +561,7 @@ func TestCollectorOutageNeverBlocksRequestsOrShutdown(t *testing.T) {
 
 func TestOTLPCollectorRestartRecovery(t *testing.T) {
 	saveGlobals(t)
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 
 	cert, caFile := newLoopbackCert(t)
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -608,7 +639,7 @@ func TestOTLPCollectorRestartRecovery(t *testing.T) {
 
 func TestOTLPRejectsTLS12Collector(t *testing.T) {
 	saveGlobals(t)
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 
 	cert, caFile := newLoopbackCert(t)
 	var hits atomic.Int32
@@ -660,7 +691,7 @@ func TestOTLPRejectsTLS12Collector(t *testing.T) {
 
 func TestOTLPDoesNotFollowRedirects(t *testing.T) {
 	saveGlobals(t)
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 
 	cert, caFile := newLoopbackCert(t)
 	var targetHits atomic.Int32
@@ -725,7 +756,7 @@ func TestOTLPBoundsCollectorResponseSize(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			saveGlobals(t)
-			logs := safelogtest.Capture(t)
+			logs := captureLogs(t)
 
 			cert, caFile := newLoopbackCert(t)
 			var traceHits, metricHits atomic.Int32
@@ -778,7 +809,7 @@ func TestOTLPBoundsCollectorResponseSize(t *testing.T) {
 
 func TestOTLPPostTLSHangRespectsExportTimeoutAndShutdown(t *testing.T) {
 	saveGlobals(t)
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 
 	cert, caFile := newLoopbackCert(t)
 	entered := make(chan struct{}, 16)
@@ -854,7 +885,7 @@ func TestOTLPPostTLSHangRespectsExportTimeoutAndShutdown(t *testing.T) {
 
 func TestStartFailureLeavesGlobalsUntouched(t *testing.T) {
 	saveGlobals(t)
-	_ = safelogtest.Capture(t)
+	_ = captureLogs(t)
 	srv, caFile, _ := newTLSCollector(t, http.StatusOK)
 	endpoint := strings.TrimPrefix(srv.URL, "https://")
 
@@ -917,38 +948,4 @@ func TestStartFailureLeavesGlobalsUntouched(t *testing.T) {
 			t.Fatal("valid Start did not install global OTel providers")
 		}
 	})
-}
-
-func TestStartInstallsSafeLogger(t *testing.T) {
-	saveGlobals(t)
-	srv, caFile, _ := newTLSCollector(t, http.StatusOK)
-	endpoint := strings.TrimPrefix(srv.URL, "https://")
-	const canary = "raw-telemetry-secret-canary"
-
-	for _, tc := range []struct {
-		name string
-		cfg  telemetry.Config
-	}{
-		{"disabled", telemetry.Config{}},
-		{"enabled", telemetry.Config{Enabled: true, Endpoint: endpoint, CAFile: caFile, SampleRatio: 1, ExportIntervalMs: 100}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var safe safelogtest.Buffer
-			t.Cleanup(safelog.InstallWriter(&safe))
-			var raw safelogtest.Buffer
-			logx.SetWriter(logx.NewWriter(&raw))
-			rt, err := telemetry.Start(t.Context(), "invitations", tc.cfg)
-			if err != nil {
-				t.Fatalf("Start(%s) = %v", tc.name, err)
-			}
-			t.Cleanup(func() { _ = rt.Shutdown(2 * time.Second) })
-			logx.Error(canary)
-			if raw.String() != "" {
-				t.Fatalf("Start(%s) did not replace raw writer: %q", tc.name, raw.String())
-			}
-			if !strings.Contains(safe.String(), "redacted_log_message") || strings.Contains(safe.String(), canary) {
-				t.Fatalf("safe writer output = %q", safe.String())
-			}
-		})
-	}
 }

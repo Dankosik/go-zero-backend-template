@@ -9,8 +9,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/examples/invitations/internal/types"
 )
 
 type trace struct {
@@ -48,7 +48,7 @@ func TestCreateRequiresCommitAndResponseTimeBeforeAcquire(t *testing.T) {
 	short, cancel := context.WithTimeout(t.Context(), 590*time.Millisecond)
 	defer cancel()
 	got, _, err := invitations.Create(short, actor, "30000000-0000-4000-8000-000000000001", "alex@example.test")
-	if !errors.Is(err, context.DeadlineExceeded) || got != (types.Created{}) || tr.attempts != 0 || tr.queries != 0 {
+	if !errors.Is(err, context.DeadlineExceeded) || got != (api.Created{}) || tr.attempts != 0 || tr.queries != 0 {
 		t.Fatalf("short write returned %+v, %v with %d acquisition attempts and %d queries", got, err, tr.attempts, tr.queries)
 	}
 	canceled, stop := context.WithCancel(t.Context())
@@ -62,10 +62,10 @@ func TestMissingScopeRefusesBothOperations(t *testing.T) {
 	var invitations svc.Invitations
 	const id = "30000000-0000-4000-8000-000000000001"
 	for _, actor := range []svc.Actor{{TenantID: "one"}, {PrincipalID: "alex"}} {
-		if got, _, err := invitations.Create(t.Context(), actor, id, "alex@example.test"); !errors.Is(err, svc.ErrForbidden) || got != (types.Created{}) {
+		if got, _, err := invitations.Create(t.Context(), actor, id, "alex@example.test"); !errors.Is(err, svc.ErrForbidden) || got != (api.Created{}) {
 			t.Fatalf("create returned %+v, %v with missing scope", got, err)
 		}
-		if got, err := invitations.Get(t.Context(), actor, id); !errors.Is(err, svc.ErrForbidden) || got != (types.Invitation{}) {
+		if got, err := invitations.Get(t.Context(), actor, id); !errors.Is(err, svc.ErrForbidden) || got != (api.Invitation{}) {
 			t.Fatalf("get returned %+v, %v with missing scope", got, err)
 		}
 	}

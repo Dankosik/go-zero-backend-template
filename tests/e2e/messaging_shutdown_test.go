@@ -99,7 +99,7 @@ func TestOrdersShutdown(t *testing.T) {
 					t.Fatal("failed to establish keep-alive")
 				}
 				check(t, api.cmd.Process.Signal(signal))
-				api.await(t, "Got signal")
+				api.await(t, `"phase":"stopping"`)
 				reused := false
 				ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{GotConn: func(conn httptrace.GotConnInfo) { reused = conn.Reused }})
 				rejected := uuid.New().String()
@@ -233,18 +233,10 @@ func (l *lab) overlap(t *testing.T, addr string, sub jetstream.Consumer) {
 	log := first.output(t)
 	gate.Drop()
 	drained := exit == nil && strings.Contains(log, "audit_drained")
-	exitErr, hasExitErr := errors.AsType[*exec.ExitError](exit)
-	var ws syscall.WaitStatus
-	var wsOK bool
-	if hasExitErr {
-		ws, wsOK = exitErr.Sys().(syscall.WaitStatus)
-	}
-	forced := hasExitErr && wsOK && ws.Signal() == syscall.SIGTERM &&
-		strings.Contains(log, "going to force kill the process")
-	if strings.Count(log, "inbox_received") != 1 || !strings.Contains(log, "inbox_uncertain") || (!drained && !forced) {
+	if strings.Count(log, "inbox_received") != 1 || !strings.Contains(log, "inbox_uncertain") || !drained {
 		t.Fatalf("subscriber failed to bound shutdown with one admitted delivery: %v\n%s", exit, log)
 	}
-	t.Logf("Audit with COMMIT reply withheld: drained=%t forced=%t", drained, forced)
+	t.Logf("Audit with COMMIT reply withheld: drained=%t", drained)
 	replacement.await(t, "inbox_redelivery")
 	acknowledged(t, sub, 2)
 	replacement.stop(t)
@@ -528,7 +520,7 @@ func TestRelayDrainTimeoutSubprocess(t *testing.T) {
 		r.Main(cfgPath)
 	case "run":
 		var cfg relay.Config
-		if err := local.LoadWithOptional(cfgPath, &cfg); err != nil {
+		if err := local.Load(cfgPath, &cfg); err != nil {
 			t.Fatal(err)
 		}
 		runCtx, stopRun := context.WithCancel(t.Context())

@@ -38,7 +38,6 @@ const (
 	defaultMaxDispatch        = int64(2)
 	DefaultSoftStop           = 6 * time.Second
 	DefaultDrain              = 8 * time.Second
-	DefaultShutdown           = 10 * time.Second
 	maxDurationMillis         = math.MaxInt64 / int64(time.Millisecond)
 )
 

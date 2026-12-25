@@ -1,8 +1,10 @@
 package projection
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +15,7 @@ import (
 	js "github.com/nats-io/nats.go/jetstream"
 
 	"example.com/backend/internal/platform/inbox/consume"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
+	"example.com/backend/internal/platform/runtime/correlation"
 )
 
 type stubConsumer struct {
@@ -81,7 +83,10 @@ func TestRepairLoopShutdownSuppression(t *testing.T) {
 		{"work_deadline_exceeded", context.DeadlineExceeded},
 	} {
 		t.Run("suppresses_"+tc.name+"_during_shutdown", func(t *testing.T) {
-			logs := safelogtest.Capture(t)
+			var logs bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(correlation.NewLogger(&logs))
+			t.Cleanup(func() { slog.SetDefault(prev) })
 			ctx, cancel := context.WithCancel(t.Context())
 			calls := 0
 			err := repairLoopWith(ctx, func(context.Context) (bool, error) {
@@ -102,7 +107,10 @@ func TestRepairLoopShutdownSuppression(t *testing.T) {
 	}
 
 	t.Run("logs_and_retries_57014_when_running", func(t *testing.T) {
-		logs := safelogtest.Capture(t)
+		var logs bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(correlation.NewLogger(&logs))
+		t.Cleanup(func() { slog.SetDefault(prev) })
 		ctx, cancel := context.WithCancel(t.Context())
 		calls := 0
 		err := repairLoopWith(ctx, func(context.Context) (bool, error) {

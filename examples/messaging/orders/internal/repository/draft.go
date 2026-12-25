@@ -22,6 +22,7 @@ import (
 )
 
 const (
+	CreateOperation           = "create_draft"
 	draftAcquireTimeout       = 50 * time.Millisecond
 	draftSlowAcquireThreshold = 10 * time.Millisecond
 	draftReadTimeout          = 450 * time.Millisecond
@@ -107,7 +108,15 @@ func (s Store) Lookup(ctx context.Context, req Request) (Response, error) {
 		return Response{}, err
 	}
 	defer conn.Release()
-	return lookup(readCtx, conn, req)
+	resp, err := lookup(readCtx, conn, req)
+	if err == nil {
+		idempotency.RecordOutcome(ctx, CreateOperation, idempotency.OutcomeReplayed)
+		return resp, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		recordCreateDraftOutcome(ctx, err)
+	}
+	return Response{}, err
 }
 
 func lookup(ctx context.Context, db idempotency.RowQuerier, req Request) (Response, error) {
@@ -132,6 +141,11 @@ func lookup(ctx context.Context, db idempotency.RowQuerier, req Request) (Respon
 	return result, nil
 }
 
+type draftWriteOutcome struct {
+	resp    Response
+	outcome idempotency.Outcome
+}
+
 func (s Store) Save(ctx context.Context, req Request, permit func() bool) (Response, error) {
 	if s.Pool == nil || s.Inserter == nil || permit == nil {
 		return Response{}, ErrUnavailable
@@ -144,14 +158,33 @@ func (s Store) Save(ctx context.Context, req Request, permit func() bool) (Respo
 		return Response{}, err
 	}
 	defer conn.Release()
-	return postgres.Write(ctx, conn, draftCommitReserve, db, func(ctx context.Context, tx pgx.Tx) (Response, bool, error) {
+	got, err := postgres.Write(ctx, conn, draftCommitReserve, db, func(ctx context.Context, tx pgx.Tx) (draftWriteOutcome, bool, error) {
 		return saveDraftTx(ctx, tx, s.Inserter, req, permit)
 	})
+	if err != nil {
+		recordCreateDraftOutcome(ctx, err)
+		return Response{}, err
+	}
+	idempotency.RecordOutcome(ctx, CreateOperation, got.outcome)
+	return got.resp, nil
 }
 
-func saveDraftTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], req Request, permit func() bool) (Response, bool, error) {
+func recordCreateDraftOutcome(ctx context.Context, err error) {
+	switch {
+	case errors.Is(err, ErrUnknown), errors.Is(err, postgres.ErrCommitUnknown):
+		idempotency.RecordOutcome(ctx, CreateOperation, idempotency.OutcomeUnknown)
+	case errors.Is(err, postgres.ErrCommitAborted):
+		idempotency.RecordOutcome(ctx, CreateOperation, idempotency.OutcomeAborted)
+	default:
+		if _, ok := errors.AsType[*MismatchError](err); ok {
+			idempotency.RecordOutcome(ctx, CreateOperation, idempotency.OutcomeMismatch)
+		}
+	}
+}
+
+func saveDraftTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], req Request, permit func() bool) (draftWriteOutcome, bool, error) {
 	if !permit() {
-		return Response{}, false, ErrUnavailable
+		return draftWriteOutcome{}, false, ErrUnavailable
 	}
 	id := uuid.NewV7()
 	result := Response{Intent: req.Intent, DraftID: id.String(), Revision: 1, Status: "draft"}
@@ -167,18 +200,21 @@ func saveDraftTx(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], r
 	if errors.Is(err, pgx.ErrNoRows) {
 		saved, err := lookup(ctx, tx, req)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return Response{}, false, ErrUnknown
+			return draftWriteOutcome{}, false, ErrUnknown
 		}
-		return saved, false, err
+		if err != nil {
+			return draftWriteOutcome{}, false, err
+		}
+		return draftWriteOutcome{resp: saved, outcome: idempotency.OutcomeReplayedRace}, false, nil
 	}
 	if err != nil {
-		return Response{}, false, err
+		return draftWriteOutcome{}, false, err
 	}
 	result.ExpiresAt = result.ExpiresAt.UTC()
 	if err := record(ctx, tx, client, req, result, at); err != nil {
-		return Response{}, false, err
+		return draftWriteOutcome{}, false, err
 	}
-	return result, true, nil
+	return draftWriteOutcome{resp: result, outcome: idempotency.OutcomeCreated}, true, nil
 }
 
 func record(ctx context.Context, tx pgx.Tx, client *river.Client[pgx.Tx], req Request, result Response, at time.Time) error {

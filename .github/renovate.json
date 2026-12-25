@@ -14,10 +14,6 @@
       "groupName": "Go compiler and builder"
     },
     {
-      "matchPackageNames": ["github.com/zeromicro/go-zero", "github.com/zeromicro/go-zero/tools/goctl"],
-      "groupName": "go-zero runtime and generation"
-    },
-    {
       "matchManagers": ["gomod"],
       "matchFileNames": ["dev/tools/go.mod"],
       "matchPackageNames": ["golang.org/x/net", "go.opentelemetry.io/otel", "go.opentelemetry.io/otel/sdk"],

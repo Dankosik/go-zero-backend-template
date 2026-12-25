@@ -19,7 +19,6 @@ import (
 	"example.com/backend/internal/platform/peer/peertest"
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 )
 
 func TestNewTLSServerValidatesConfigAndTLS(t *testing.T) {
@@ -28,23 +27,23 @@ func TestNewTLSServerValidatesConfigAndTLS(t *testing.T) {
 	trust := peertest.TLSFiles(dir, "server")
 	bad := c
 	bad.MaxConcurrent = 0
-	if server, err := NewTLSServer("rates", bad, trust, []string{"quotes.test"}, func(*grpc.Server) {}); err == nil || server != nil {
+	if server, err := NewTLSServer(bad, trust, []string{"quotes.test"}, func(*grpc.Server) {}); err == nil || server != nil {
 		t.Fatal("invalid TLS server config accepted")
 	}
 	for _, peers := range [][]string{nil, {}, {"quotes.test", "quotes.test"}, {"quotes.test", "*.test"}} {
-		if server, err := NewTLSServer("rates", c, trust, peers, func(*grpc.Server) {}); err == nil || server != nil {
+		if server, err := NewTLSServer(c, trust, peers, func(*grpc.Server) {}); err == nil || server != nil {
 			t.Errorf("accepted invalid peer list %v", peers)
 		}
 	}
 	missingCA := trust
 	missingCA.CAFile = filepath.Join(dir, "missing.pem")
-	if server, err := NewTLSServer("rates", c, missingCA, []string{"quotes.test"}, func(*grpc.Server) {}); err == nil || server != nil || strings.Contains(err.Error(), dir) {
+	if server, err := NewTLSServer(c, missingCA, []string{"quotes.test"}, func(*grpc.Server) {}); err == nil || server != nil || strings.Contains(err.Error(), dir) {
 		t.Fatalf("expected safe refusal for missing CA, got (%v, %v)", server, err)
 	}
 }
 
 func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) {
-	safelogtest.Discard(t)
+	discardLogs(t)
 	if id, ok := Identity(t.Context()); ok || id != "" {
 		t.Fatalf("empty context returned identity %q, %t", id, ok)
 	}
@@ -61,7 +60,7 @@ func TestMultiPeerTLSIdentifiesEachAllowedPeerAndRejectsAmbiguity(t *testing.T) 
 	allowed := []string{"portal.test", "probe.test"}
 	var mu sync.Mutex
 	var seen []string
-	server, err := NewTLSServer("multi", local.Server{
+	server, err := NewTLSServer(local.Server{
 		ListenOn: addr, TimeoutMillis: 1500, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4000,
 	}, peertest.TLSFiles(dir, "server"), allowed, func(*grpc.Server) {}, WithUnaryInterceptors(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
 		id, ok := Identity(ctx)

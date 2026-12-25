@@ -20,7 +20,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/inventory/internal/handler"
 	"example.com/backend/examples/inventory/internal/stock"
@@ -958,21 +957,14 @@ func (w *warehouse) testInventoryHTTPWorkflow(t *testing.T) {
 	}
 
 	store := stock.Store{DB: w.rrApp, Authorize: auth}
-	server, err := rest.NewServer(rest.RestConf{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	mux := http.NewServeMux()
 	actors := map[string]stock.Actor{
 		"owner": owner, "peer": peer, "unpriv": unprivileged, "noread": readDenied, "outsider": outsider,
 	}
-	handler.Register(server, store, 4096, func(r *http.Request) (stock.Actor, bool) {
+	handler.Register(mux, store, 4096, func(r *http.Request) (stock.Actor, bool) {
 		a, ok := actors[r.Header.Get("X-Test-Actor")]
 		return a, ok
 	})
-	router, err := rest.NewServerless(server)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	call := func(method, path, who, key, body string) *httptest.ResponseRecorder {
 		t.Helper()
@@ -987,7 +979,7 @@ func (w *warehouse) testInventoryHTTPWorkflow(t *testing.T) {
 			req.Header.Set("Idempotency-Key", `"`+key+`"`)
 		}
 		rec := httptest.NewRecorder()
-		router.Serve(rec, req)
+		mux.ServeHTTP(rec, req)
 		if rec.Header().Get("Cache-Control") != "no-store" {
 			t.Fatalf("%s %s missing Cache-Control: no-store", method, path)
 		}

@@ -32,10 +32,10 @@ import (
 	"example.com/backend/internal/platform/mail/resendworker"
 	mailworker "example.com/backend/internal/platform/mail/worker"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/tests/fixtures/mailtest"
 	"example.com/backend/tests/fixtures/pgtest"
+	"example.com/backend/tests/fixtures/probe"
 )
 
 type stopAfterCompletion struct{ stop context.CancelFunc }
@@ -179,7 +179,7 @@ type dispatchSuite struct {
 	mailSrv    *mailtest.Server
 	client     *resend.Client
 	mailWorker resendworker.Local
-	logs       *safelogtest.Buffer
+	logs       *probe.SyncBuffer
 }
 
 func newDispatchSuite(t *testing.T) *dispatchSuite {
@@ -196,7 +196,7 @@ func newDispatchSuite(t *testing.T) *dispatchSuite {
 
 	mailSrv := mailtest.Start(t)
 	client := newResendClient(t, mailSrv.Config("Invitations <no-reply@example.test>"))
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 
 	s := &dispatchSuite{
 		cluster:  cluster,
@@ -422,7 +422,7 @@ func (s *dispatchSuite) testCoreDispatchOutcomesAndRetries(t *testing.T) {
 		zeroWinID      = "2e5cd30f-cea4-4c33-9bbc-247cd68a0532"
 	)
 
-	activeDelivery := s.createInvitationWithCtx(t, local.WithOperationRef(ctx, opRef), active, "active@example.test")
+	activeDelivery := s.createInvitationWithCtx(t, correlation.WithOperationRef(ctx, opRef), active, "active@example.test")
 	s.assertSQL(t, `SELECT metadata->>'op_ref'=$1 FROM app.river_job WHERE args->>'delivery_id'=$2`, opRef, activeDelivery)
 	inserter, err := jobenqueue.NewInserter()
 	check(t, err)

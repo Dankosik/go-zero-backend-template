@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/proc"
 
 	"example.com/backend/examples/invitations/internal/handler"
 	"example.com/backend/examples/invitations/internal/svc"
@@ -21,15 +24,15 @@ import (
 )
 
 type Config struct {
-	local.Server
-	TLS       web.TLS
-	Postgres  postgres.Config
-	Telemetry *telemetry.Config
-	TeamID    string
-	Identity  struct {
-		identity.TrustSource
-		identity.Profile
-	}
+	local.Server `yaml:",inline"`
+	TLS          web.TLS           `yaml:"TLS"`
+	Postgres     postgres.Config   `yaml:"Postgres"`
+	Telemetry    *telemetry.Config `yaml:"Telemetry"`
+	TeamID       string            `yaml:"TeamID"`
+	Identity     struct {
+		identity.TrustSource `yaml:",inline"`
+		identity.Profile     `yaml:",inline"`
+	} `yaml:"Identity"`
 }
 
 var ErrConfig = errors.New("configuration_invalid")
@@ -40,10 +43,36 @@ func LoadConfig(args []string) (Config, error) {
 		return Config{}, ErrConfig
 	}
 	var c Config
-	if local.LoadWithOptional(file, &c) != nil {
+	if local.Load(file, &c) != nil {
 		return Config{}, ErrConfig
 	}
 	return c, nil
+}
+
+func Main(buildDelivery func() (*Delivery, error)) {
+	slog.SetDefault(local.NewLogger(os.Stdout))
+	if err := runMain(buildDelivery); err != nil {
+		phase, cause := Failure(err)
+		fmt.Fprintf(os.Stderr, "invitations phase=%s outcome=failed cause=%s\n", phase, cause)
+		os.Exit(1)
+	}
+}
+
+func runMain(buildDelivery func() (*Delivery, error)) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	c, err := LoadConfig(os.Args[1:])
+	if err != nil {
+		return err
+	}
+	var delivery *Delivery
+	if buildDelivery != nil {
+		delivery, err = buildDelivery()
+		if err != nil {
+			return err
+		}
+	}
+	return Run(ctx, c, delivery)
 }
 
 func Failure(err error) (phase, cause string) {
@@ -95,13 +124,15 @@ type Delivery struct {
 	Enqueue   func(context.Context, pgx.Tx, string) error
 }
 
-func Run(startup context.Context, c Config, delivery *Delivery) error {
+func Run(ctx context.Context, c Config, delivery *Delivery) error {
 	if err := c.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrConfig, err)
 	}
 	if delivery != nil && (delivery.Enqueue == nil || delivery.AccessSQL == "") {
 		return ErrConfig
 	}
+	startup, cancelStartup := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelStartup()
 	var telCfg telemetry.Config
 	if c.Telemetry != nil {
 		telCfg = *c.Telemetry
@@ -131,7 +162,6 @@ func Run(startup context.Context, c Config, delivery *Delivery) error {
 		_ = tel.Shutdown(500 * time.Millisecond)
 		if server != nil {
 			fmt.Fprintln(os.Stderr, "invitations phase=logger_closing")
-			server.Routes.Stop()
 		}
 	}()
 	pool, err = postgres.NewPool(startup, "invitations", c.Postgres)
@@ -152,9 +182,21 @@ func Run(startup context.Context, c Config, delivery *Delivery) error {
 	if err != nil {
 		return err
 	}
-	proc.AddWrapUpListener(func() { fmt.Fprintln(os.Stderr, "invitations phase=stopping") })
-	if err := server.Serve(startup); err != nil {
+	if err := startup.Err(); err != nil {
 		return err
+	}
+	cancelStartup()
+	noticeDone := make(chan struct{})
+	stopNotice := context.AfterFunc(ctx, func() {
+		defer close(noticeDone)
+		fmt.Fprintln(os.Stderr, "invitations phase=stopping")
+	})
+	serveErr := server.Serve(ctx)
+	if !stopNotice() {
+		<-noticeDone
+	}
+	if serveErr != nil {
+		return serveErr
 	}
 	fmt.Fprintf(os.Stderr, "invitations phase=users_done acquired=%d\n", pool.Stat().AcquiredConns())
 	return nil
@@ -172,10 +214,15 @@ func Mount(startup context.Context, c Config, trust *identity.Trust, invitations
 	if err := invitations.CheckStartup(startup); err != nil {
 		return nil, err
 	}
-	server, err := web.NewProtected(startup, "invitations", c.Server, c.TLS, auth, invitations.Ready)
-	if err != nil {
-		return nil, err
-	}
-	handler.RegisterHandlers(server.Routes, service)
-	return server, nil
+	mux := http.NewServeMux()
+	handler.Mount(mux, service)
+	return web.NewWithAuth(
+		startup,
+		c.Server,
+		mux,
+		auth,
+		func(ctx context.Context) bool { return trust.Ready(ctx) == nil },
+		web.WithTLS(c.TLS),
+		web.WithReady(invitations.Ready),
+	)
 }

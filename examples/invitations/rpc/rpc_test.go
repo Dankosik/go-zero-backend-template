@@ -18,7 +18,6 @@ import (
 
 	"github.com/MicahParks/jwkset"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -215,11 +214,6 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srv.Routes.Stop()
-	router, err := rest.NewServerless(srv.Routes)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	nowSec := time.Now().Unix()
 	fullTok := sign(jwt.MapClaims{
@@ -242,7 +236,7 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 			r.Header.Set("Idempotency-Key", key)
 		}
 		w := httptest.NewRecorder()
-		router.Serve(w, r)
+		srv.ServeHTTP(w, r)
 		return w
 	}
 	assertProblem := func(t *testing.T, w *httptest.ResponseRecorder, wantHTTP int, wantCode string) {
@@ -266,7 +260,7 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		badReq.Header.Set("Content-Type", "application/json")
 		badReq.Header.Set("Idempotency-Key", "bad")
 		badW := httptest.NewRecorder()
-		router.Serve(badW, badReq)
+		srv.ServeHTTP(badW, badReq)
 		if badW.Code != http.StatusForbidden || badBody.Len() != 1 || badW.Header().Get("Connection") != "close" {
 			t.Fatalf("read-only scope with bad key/body: HTTP %d unread=%d conn=%q", badW.Code, badBody.Len(), badW.Header().Get("Connection"))
 		}
@@ -289,7 +283,7 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, http.NoBody)
 			r.Header.Set("Authorization", "Bearer "+readTok)
 			gw := httptest.NewRecorder()
-			router.Serve(gw, r)
+			srv.ServeHTTP(gw, r)
 			if gw.Code != http.StatusBadRequest {
 				t.Fatalf("GET %s HTTP %d, want 400", name, gw.Code)
 			}
@@ -307,7 +301,7 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 			getReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, w.Header().Get("Location"), http.NoBody)
 			getReq.Header.Set("Authorization", "Bearer "+tok)
 			getW := httptest.NewRecorder()
-			router.Serve(getW, getReq)
+			srv.ServeHTTP(getW, getReq)
 			var got struct {
 				ID    string `json:"id"`
 				Email string `json:"email"`
@@ -324,14 +318,14 @@ func TestHandlerAndPortalValidation(t *testing.T) {
 		badGetReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/invitations/"+createdID, http.NoBody)
 		badGetReq.Header.Set("Authorization", "Bearer "+readTok)
 		badGetW := httptest.NewRecorder()
-		router.Serve(badGetW, badGetReq)
+		srv.ServeHTTP(badGetW, badGetReq)
 		assertProblem(t, badGetW, http.StatusBadGateway, "invalid_reply")
 
 		getReply, getErr, rpcTrailer = nil, status.Error(codes.NotFound, "NotFound"), nil
 		notFoundReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/invitations/"+createdID, http.NoBody)
 		notFoundReq.Header.Set("Authorization", "Bearer "+readTok)
 		notFoundW := httptest.NewRecorder()
-		router.Serve(notFoundW, notFoundReq)
+		srv.ServeHTTP(notFoundW, notFoundReq)
 		assertProblem(t, notFoundW, http.StatusNotFound, "not_found")
 
 		rpcReply, rpcErr, rpcTrailer = &invitationsv1.CreateInvitationResponse{Id: new("not-a-uuid")}, nil, nil

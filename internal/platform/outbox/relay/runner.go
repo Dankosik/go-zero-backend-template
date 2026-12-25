@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgerrcode"
@@ -26,7 +29,6 @@ import (
 
 const (
 	startupTimeout           = 5 * time.Second
-	shutdownWait             = 5 * time.Second
 	drainTimeout             = time.Second
 	telemetryShutdownTimeout = 500 * time.Millisecond
 )
@@ -34,9 +36,9 @@ const (
 var errStartup = errors.New("job_startup_failed")
 
 type Config struct {
-	Postgres  postgres.Config
-	JetStream broker.Config
-	Telemetry *telemetry.Config
+	Postgres  postgres.Config   `yaml:"Postgres"`
+	JetStream broker.Config     `yaml:"JetStream"`
+	Telemetry *telemetry.Config `yaml:"Telemetry"`
 }
 
 type Runner struct {
@@ -60,7 +62,8 @@ func SingleQueue(maxWorkers int) func(*Worker) *jobs.Registry {
 }
 
 func (r Runner) Main(defaultConfig string) {
-	ctx, stop := local.WorkerContext(shutdownWait)
+	slog.SetDefault(local.NewLogger(os.Stdout))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	var args []string
 	if len(os.Args) > 1 {
 		args = os.Args[1:]
@@ -117,7 +120,11 @@ func (r Runner) runProcess(ctx context.Context, cfg Config) (err error) {
 		}
 		return err
 	}
-	defer ifDrained(pool.Close)
+	defer ifDrained(func() {
+		closeCtx, done := context.WithTimeout(context.WithoutCancel(ctx), drainTimeout)
+		defer done()
+		_ = postgres.ClosePool(closeCtx, pool)
+	})
 	stopPoolMetrics := postgres.ObservePool(pool, "worker")
 	defer ifDrained(stopPoolMetrics)
 
@@ -197,7 +204,7 @@ func (r Runner) execute(
 		return r.report(stderr, err)
 	}
 	var cfg Config
-	if local.LoadWithOptional(file, &cfg) != nil {
+	if local.Load(file, &cfg) != nil {
 		return r.report(stderr, jobs.ErrConfig)
 	}
 	return r.report(stderr, process.runProcess(ctx, cfg))

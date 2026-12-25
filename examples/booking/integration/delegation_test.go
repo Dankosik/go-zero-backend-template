@@ -9,11 +9,14 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"uuid"
@@ -110,6 +113,7 @@ func waitBookingReady(t *testing.T, client *http.Client, addr string) {
 
 func serveBookingRPCChild(t *testing.T) {
 	t.Helper()
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	dir := os.Getenv("TEST_BKG_DIR")
 	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_BKG_DSN"))
 	check(t, err)
@@ -155,11 +159,14 @@ func serveBookingRPCChild(t *testing.T) {
 	}, trust, pool)
 	check(t, err)
 	defer server.Stop()
-	check(t, server.Serve(t.Context()))
+	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	check(t, server.Serve(runCtx))
 }
 
 func serveBookingPortalChild(t *testing.T) {
 	t.Helper()
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	dir := os.Getenv("TEST_BKG_DIR")
 	trust := loadBookingTrust(t, os.Getenv("TEST_BKG_ISSUER"), filepath.Join(dir, "oidc-ca.pem"))
 	defer trust.Close()
@@ -195,8 +202,9 @@ func serveBookingPortalChild(t *testing.T) {
 		Ready:      func(ctx context.Context) bool { return rpcclient.Ready(ctx, conn) },
 	}, trust, ex, bookingv1.NewBookingServiceClient(conn))
 	check(t, err)
-	defer server.Routes.Stop()
-	check(t, server.Serve(t.Context()))
+	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	check(t, server.Serve(runCtx))
 }
 
 func newBookingDelegationEnv(t *testing.T) *bookingDelegationEnv {
@@ -535,7 +543,7 @@ func (e *bookingDelegationEnv) testErrorTranslationAndCommitUnknown(t *testing.T
 		RequestKey: new(uuid.New().String()),
 		Room:       new("R2"),
 	}, grpc.Trailer(&unclassifiedTrailer))
-	if status.Code(unclassifiedErr) != codes.Internal || delegation.Uncommitted(unclassifiedTrailer) {
+	if status.Code(unclassifiedErr) != codes.Internal || peer.Uncommitted(unclassifiedTrailer) {
 		t.Fatalf("unclassified RPC error = %v trailer=%v, want Internal without uncommitted", unclassifiedErr, unclassifiedTrailer)
 	}
 	st, h, body = e.post(t, e.empToken, uuid.New().String(), "R2")
@@ -562,7 +570,7 @@ func (e *bookingDelegationEnv) testErrorTranslationAndCommitUnknown(t *testing.T
 		RequestKey: new(uuid.New().String()),
 		Room:       new("R2"),
 	}, grpc.Trailer(&commitTrailer))
-	if status.Code(commitErr) != codes.Internal || delegation.Uncommitted(commitTrailer) {
+	if status.Code(commitErr) != codes.Internal || peer.Uncommitted(commitTrailer) {
 		t.Fatalf("commit-unknown RPC = %v trailer=%v, want Internal without uncommitted", commitErr, commitTrailer)
 	}
 	st, h, body = e.post(t, e.empToken, uuid.New().String(), "R2")
@@ -604,8 +612,8 @@ func (e *bookingDelegationEnv) testReadinessAndShutdownLogs(t *testing.T) {
 			t.Fatalf("logs exposed private marker %q", secret)
 		}
 	}
-	if !strings.Contains(rpcLogs, `"caller_kind":"delegated"`) || !strings.Contains(rpcLogs, `"access_reason":"resource_denied"`) {
-		t.Fatalf("missing expected access reasons in booking RPC logs:\n%s", rpcLogs)
+	if !strings.Contains(rpcLogs, `"msg":"rpc"`) || !strings.Contains(rpcLogs, `"code":"PermissionDenied"`) {
+		t.Fatalf("missing expected RPC denial logs in booking RPC logs:\n%s", rpcLogs)
 	}
 }
 

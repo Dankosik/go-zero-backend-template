@@ -37,7 +37,7 @@ import (
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	metricspb "go.opentelemetry.io/proto/otlp/metrics/v1"
-	"go.yaml.in/yaml/v2"
+	"go.yaml.in/yaml/v3"
 	"google.golang.org/protobuf/proto"
 
 	"example.com/backend/internal/platform/jobs"
@@ -415,9 +415,9 @@ type orderDraftExpiryArgs struct {
 func (orderDraftExpiryArgs) Kind() string { return "order_draft_expiry_v1" }
 
 type workerTelemetryConfig struct {
-	Postgres  postgres.Config
-	Telemetry *telemetry.Config
-	Extra     string
+	Postgres  postgres.Config   `yaml:"Postgres"`
+	Telemetry *telemetry.Config `yaml:"Telemetry"`
+	Extra     string            `yaml:"Extra"`
 }
 
 type otlpCollector struct {
@@ -756,22 +756,20 @@ func TestJobsWorkerTelemetrySubprocess(t *testing.T) {
 	switch mode {
 	case "main_with":
 		jobs.Command[workerTelemetryConfig]{
-			Owner:        "orders",
-			ConfigFile:   cfgPath,
-			ShutdownWait: 4 * time.Second,
-			Postgres:     func(c *workerTelemetryConfig) postgres.Config { return c.Postgres },
-			Telemetry:    func(c *workerTelemetryConfig) *telemetry.Config { return c.Telemetry },
+			Owner:      "orders",
+			ConfigFile: cfgPath,
+			Postgres:   func(c *workerTelemetryConfig) postgres.Config { return c.Postgres },
+			Telemetry:  func(c *workerTelemetryConfig) *telemetry.Config { return c.Telemetry },
 			Run: func(ctx context.Context, pool *pgxpool.Pool, _ workerTelemetryConfig) error {
 				return runRegistry(ctx, pool)
 			},
 		}.Main()
 	case "main_with_block_startup":
 		jobs.Command[workerTelemetryConfig]{
-			Owner:        "orders",
-			ConfigFile:   cfgPath,
-			ShutdownWait: 4 * time.Second,
-			Postgres:     func(c *workerTelemetryConfig) postgres.Config { return c.Postgres },
-			Telemetry:    func(c *workerTelemetryConfig) *telemetry.Config { return c.Telemetry },
+			Owner:      "orders",
+			ConfigFile: cfgPath,
+			Postgres:   func(c *workerTelemetryConfig) postgres.Config { return c.Postgres },
+			Telemetry:  func(c *workerTelemetryConfig) *telemetry.Config { return c.Telemetry },
 			Run: func(ctx context.Context, pool *pgxpool.Pool, _ workerTelemetryConfig) error {
 				conns := make([]*pgxpool.Conn, 0, 4)
 				for range 4 {
@@ -801,11 +799,10 @@ func TestJobsWorkerTelemetrySubprocess(t *testing.T) {
 		}.Main()
 	case "main_with_drain_timeout":
 		jobs.Command[workerTelemetryConfig]{
-			Owner:        "orders",
-			ConfigFile:   cfgPath,
-			ShutdownWait: 4 * time.Second,
-			Postgres:     func(c *workerTelemetryConfig) postgres.Config { return c.Postgres },
-			Telemetry:    func(c *workerTelemetryConfig) *telemetry.Config { return c.Telemetry },
+			Owner:      "orders",
+			ConfigFile: cfgPath,
+			Postgres:   func(c *workerTelemetryConfig) postgres.Config { return c.Postgres },
+			Telemetry:  func(c *workerTelemetryConfig) *telemetry.Config { return c.Telemetry },
 			Run: func(ctx context.Context, pool *pgxpool.Pool, _ workerTelemetryConfig) error {
 				r := jobs.NewRegistry()
 				r.SetStopBudget(150*time.Millisecond, 400*time.Millisecond)

@@ -17,12 +17,12 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	dir := t.TempDir()
 	binDir := t.TempDir()
 	platform := []string{
-		"endpoint", "runtime", "secretfile", "tlsroots", "telemetry", "web", "postgres", "idempotency",
+		"endpoint", "regfile", "runtime", "secretfile", "tlsroots", "telemetry", "web", "postgres", "idempotency",
 		"identity/bearer", "event", "outbox/record", "outbox/relay", "outbox/repair",
 		"inbox/consume", "inbox/runner", "inbox/reconcile", "inbox/redrive", "jetstream", "jobs", "mail", "providerhttp", "recovery", "peer",
 	}
 	product := []string{
-		"cmd", "internal", "migrations",
+		"api", "cmd", "internal", "migrations",
 		"events/cmd", "events/api", "events/contract", "events/producer", "events/repair",
 		"events/worker", "events/migrations", "events/mail", "jobs/prepare",
 		"rpc/api", "rpc/mailserver",
@@ -30,7 +30,6 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	files := []string{
 		"LICENSE", "go.mod", "go.sum", "deploy/postgres.sql",
 		productService + "/verify.sql",
-		productService + "/invitations.api",
 		productService + "/events/buf.gen.yaml",
 		productService + "/events/verify.sql",
 		productService + "/rpc/buf.gen.yaml",
@@ -47,7 +46,7 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 	rewriteProduct(t, dir)
 
 	service := filepath.Join(dir, productService)
-	invitationBindings(t, dir, productService)
+	invitationBindings(t, root, dir, productService)
 	run(t, filepath.Join(service, "events"), "buf", "generate", "api/events")
 	run(t, filepath.Join(service, "rpc"), "buf", "generate", "api/proto")
 	run(t, dir, "go", "mod", "tidy")
@@ -112,7 +111,6 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 			reqMods:    []string{"github.com/riverqueue/river", "github.com/nats-io/nats.go"},
 			forbidMods: []string{"github.com/pressly/goose/v3"},
 			forbidPkgs: []string{
-				"github.com/zeromicro/go-zero/core/proc",
 				"example.org/acme/internal/platform/mail/",
 				"example.org/acme/internal/platform/providerhttp",
 				"example.org/acme/internal/platform/inbox/",
@@ -146,7 +144,6 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 			reqMods:    []string{"github.com/nats-io/nats.go", "github.com/jackc/pgx/v5"},
 			forbidMods: []string{"github.com/pressly/goose/v3", "github.com/riverqueue/"},
 			forbidPkgs: []string{
-				"github.com/zeromicro/go-zero/core/proc",
 				"example.org/acme/internal/platform/inbox/runner",
 				"example.org/acme/internal/platform/mail/",
 				"example.org/acme/internal/platform/providerhttp",
@@ -159,7 +156,6 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 			pkg:     "./" + productService + "/events/mail/cmd/inbox-redrive",
 			reqMods: []string{"github.com/riverqueue/river"},
 			forbidPkgs: []string{
-				"github.com/zeromicro/go-zero/core/proc",
 				"example.org/acme/internal/platform/inbox/runner",
 				"example.org/acme/internal/platform/mail/resend",
 				"example.org/acme/internal/platform/mail/worker",
@@ -171,7 +167,6 @@ func TestInvitationEventMailAdoption(t *testing.T) {
 			pkg:        "./" + productService + "/events/mail/cmd/mail-recover",
 			reqMods:    []string{"google.golang.org/grpc", "github.com/riverqueue/river"},
 			forbidMods: []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
-			forbidPkgs: []string{"github.com/zeromicro/go-zero/core/proc"},
 		},
 		{
 			name:       "mail-worker",

@@ -11,9 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -32,8 +34,8 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/examples/invitations/internal/types"
 	invitationsrpc "example.com/backend/examples/invitations/rpc"
 	"example.com/backend/examples/invitations/rpc/gen/invitationsv1"
 	"example.com/backend/internal/platform/delegation"
@@ -85,6 +87,7 @@ func loadTrustFromFile(t *testing.T, issuerURL, caFile string) *identity.Trust {
 
 func serveInvitationsRPCChild(t *testing.T) {
 	t.Helper()
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	dir := os.Getenv("TEST_DELEG_DIR")
 	dbJSON, err := os.ReadFile(os.Getenv("TEST_DELEG_DB"))
 	check(t, err)
@@ -159,11 +162,14 @@ func serveInvitationsRPCChild(t *testing.T) {
 	}, trust, inv)
 	check(t, err)
 	defer server.Stop()
-	check(t, server.Serve(t.Context()))
+	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	check(t, server.Serve(runCtx))
 }
 
 func servePortalChild(t *testing.T) {
 	t.Helper()
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	dir := os.Getenv("TEST_DELEG_DIR")
 	trust := loadTrustFromFile(t, os.Getenv("TEST_DELEG_ISSUER"), filepath.Join(dir, "oidc-ca.pem"))
 	defer trust.Close()
@@ -199,8 +205,9 @@ func servePortalChild(t *testing.T) {
 		Ready:      func(ctx context.Context) bool { return rpcclient.Ready(ctx, conn) },
 	}, trust, ex, invitationsv1.NewInvitationsServiceClient(conn))
 	check(t, err)
-	defer server.Routes.Stop()
-	check(t, server.Serve(t.Context()))
+	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	check(t, server.Serve(runCtx))
 }
 
 func newDelegationSuite(t *testing.T) *delegationSuite {
@@ -484,7 +491,7 @@ func (s *delegationSuite) testS03aAllowedDelegatedCreateAndReadLocation(t *testi
 	if st != http.StatusCreated || h.Get("Cache-Control") != "no-store" {
 		t.Fatalf("S03a HTTP %d: %s", st, string(body))
 	}
-	var created types.Created
+	var created api.Created
 	check(t, json.Unmarshal(body, &created))
 	location := h.Get("Location")
 	if created.ID == "" || location != collection+"/"+created.ID {
@@ -495,7 +502,7 @@ func (s *delegationSuite) testS03aAllowedDelegatedCreateAndReadLocation(t *testi
 
 	for _, tok := range []string{s.userToken, readOnlyToken} {
 		st, h, body = s.portalGet(t, s.portal1Addr, tok, location)
-		var got types.Invitation
+		var got api.Invitation
 		if st != http.StatusOK || h.Get("Cache-Control") != "no-store" ||
 			json.Unmarshal(body, &got) != nil || got.ID != firstID || got.Email != email {
 			t.Fatalf("GET Location HTTP %d %s", st, string(body))
@@ -647,12 +654,12 @@ func (s *delegationSuite) testS03dLostCommitReplyAndReplicaReplayAfterRevocation
 		checkDelegationProblem(t, st, h, body, http.StatusForbidden, "forbidden", committedID, email)
 	}
 	st, h, body = s.portalPost(t, portal2Addr, renewedToken, k2, payload)
-	var recovered types.Created
+	var recovered api.Created
 	if st != http.StatusCreated || json.Unmarshal(body, &recovered) != nil || recovered.ID != committedID || h.Get("Location") != collection+"/"+committedID {
 		t.Fatalf("replica recovery returned HTTP %d %s (loc=%q), want %s", st, string(body), h.Get("Location"), committedID)
 	}
 	st, _, body = s.portalGet(t, portal2Addr, renewedToken, h.Get("Location"))
-	var gotRecovered types.Invitation
+	var gotRecovered api.Invitation
 	if st != http.StatusOK || json.Unmarshal(body, &gotRecovered) != nil || gotRecovered.ID != committedID || gotRecovered.Email != email {
 		t.Fatalf("replica GET Location HTTP %d %s", st, string(body))
 	}
@@ -687,8 +694,9 @@ func (s *delegationSuite) testS03dLostCommitReplyAndReplicaReplayAfterRevocation
 			t.Fatalf("replica logs exposed private marker %q", private)
 		}
 	}
-	if !strings.Contains(inv2Logs, `"caller_kind":"delegated"`) || !strings.Contains(inv2Logs, `"access_reason":"replay_denied"`) || !strings.Contains(inv2Logs, `"access_reason":"action_denied"`) || !strings.Contains(inv2Logs, `"access_reason":"resource_denied"`) {
-		t.Fatalf("missing expected access reasons in inv2 logs:\n%s", inv2Logs)
+	requireRPCOutcome(t, inv2Logs, ref, "denied")
+	if !strings.Contains(inv2Logs, `"msg":"rpc"`) || !strings.Contains(inv2Logs, `"code":"PermissionDenied"`) || !strings.Contains(inv2Logs, `"code":"FailedPrecondition"`) || !strings.Contains(inv2Logs, `"code":"Unavailable"`) {
+		t.Fatalf("missing expected RPC outcomes in inv2 logs:\n%s", inv2Logs)
 	}
 }
 
@@ -783,11 +791,11 @@ func requireRPCOutcome(t *testing.T, logs, ref, outcome string) {
 	t.Helper()
 	for line := range strings.Lines(logs) {
 		var event struct {
-			Content string `json:"content"`
+			Msg     string `json:"msg"`
 			Ref     string `json:"op_ref"`
 			Outcome string `json:"op_outcome"`
 		}
-		if json.Unmarshal([]byte(line), &event) == nil && event.Content == "rpc" && ref != "" && event.Ref == ref && event.Outcome == outcome {
+		if json.Unmarshal([]byte(line), &event) == nil && event.Msg == "create invitation" && ref != "" && event.Ref == ref && event.Outcome == outcome {
 			return
 		}
 	}

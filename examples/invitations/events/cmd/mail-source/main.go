@@ -6,11 +6,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
-
-	"github.com/zeromicro/go-zero/core/logx"
 
 	"example.com/backend/examples/invitations/internal/svc"
 	"example.com/backend/examples/invitations/rpc/mailserver"
@@ -47,6 +48,7 @@ func parseConfigFlag(args []string) (string, error) {
 }
 
 func main() {
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	file, err := parseConfigFlag(os.Args[1:])
 	if err == nil {
 		err = run(file)
@@ -79,32 +81,37 @@ func failureCause(err error) string {
 }
 
 func run(file string) error {
-	ctx, cancel := local.Startup(5 * time.Second)
-	defer cancel()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	return runWithContext(ctx, file)
 }
 
-func runWithContext(ctx context.Context, file string) (err error) {
+func runWithContext(ctx context.Context, file string) error {
 	var c mailserver.Config
 	if err := local.Load(file, &c); err != nil {
 		return errConfig
 	}
-	defer func() { err = errors.Join(err, logx.Close()) }()
-	pool, err := postgres.NewPool(ctx, "invitations", c.Postgres)
+	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	pool, err := postgres.NewPool(startup, "invitations", c.Postgres)
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := startup.Err(); ctxErr != nil {
 			return errors.Join(errPostgres, ctxErr)
 		}
 		return errPostgres
 	}
 	defer pool.Close()
-	server, err := mailserver.NewServer(ctx, c.RPC, svc.Invitations{DB: pool})
+	server, err := mailserver.NewServer(startup, c.RPC, svc.Invitations{DB: pool})
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := startup.Err(); ctxErr != nil {
 			return errors.Join(errStartup, ctxErr)
 		}
 		return errStartup
 	}
+	if err := startup.Err(); err != nil {
+		return errors.Join(errStartup, err)
+	}
+	cancel()
 	defer server.Stop()
 	return server.Serve(ctx)
 }

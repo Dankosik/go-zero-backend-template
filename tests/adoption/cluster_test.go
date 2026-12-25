@@ -206,35 +206,6 @@ func stopHostProc(t *testing.T, p *probe.Process, name string, forbidden ...stri
 	return logs
 }
 
-func regenerateAPIBindings(t *testing.T, productDir, serviceRel, apiFile string) {
-	t.Helper()
-	stage, err := filepath.EvalSymlinks(t.TempDir())
-	check(t, err)
-	spec := read(t, filepath.Join(productDir, serviceRel, apiFile))
-	write(t, filepath.Join(stage, serviceRel, apiFile), spec)
-
-	parsed, err := modfile.Parse("go.mod", read(t, filepath.Join(productDir, "go.mod")), nil)
-	check(t, err)
-	stageMod := &modfile.File{}
-	check(t, stageMod.AddModuleStmt(parsed.Module.Mod.Path))
-	if parsed.Go != nil {
-		check(t, stageMod.AddGoStmt(parsed.Go.Version))
-	}
-	formatted, err := stageMod.Format()
-	check(t, err)
-	write(t, filepath.Join(stage, "go.mod"), formatted)
-	run(t, stage, "go", "work", "init", ".")
-	runEnv(t, stage, []string{
-		"HOME=" + stage,
-		"TMPDIR=" + stage,
-		"GOWORK=" + filepath.Join(stage, "go.work"),
-	}, "goctl", "api", "go", "--api", filepath.Join(serviceRel, apiFile), "--dir", serviceRel)
-
-	for _, rel := range []string{"internal/handler/routes.go", "internal/types/types.go"} {
-		write(t, filepath.Join(productDir, serviceRel, rel), read(t, filepath.Join(stage, serviceRel, rel)))
-	}
-}
-
 type adoptedCommandSpec struct {
 	name            string
 	pkg             string

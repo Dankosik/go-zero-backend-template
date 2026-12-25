@@ -3,11 +3,24 @@
 package adoption_test
 
 import (
+	"bytes"
+	"errors"
+	"io"
 	"os"
 	"testing"
 
-	"go.yaml.in/yaml/v2"
+	"go.yaml.in/yaml/v3"
 )
+
+func unmarshalStrictYAML(t *testing.T, data []byte, target any) {
+	t.Helper()
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	check(t, dec.Decode(target))
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		t.Fatalf("unexpected trailing YAML document: %v", err)
+	}
+}
 
 type servicePostgresYAML struct {
 	Address      string `yaml:"Address"`
@@ -41,7 +54,7 @@ type notesYAMLConfig struct {
 func readNotesConfig(t *testing.T, path string) notesYAMLConfig {
 	t.Helper()
 	var cfg notesYAMLConfig
-	check(t, yaml.UnmarshalStrict(read(t, path), &cfg))
+	unmarshalStrictYAML(t, read(t, path), &cfg)
 	return cfg
 }
 

@@ -3,24 +3,29 @@ package rpcclient
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"math"
 	"net/netip"
+	"regexp"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx"
-	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel/attribute"
-	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	health "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 
 	"example.com/backend/internal/platform/endpoint"
-	"example.com/backend/internal/platform/peer/internal/rpcmeta"
+	"example.com/backend/internal/platform/peer/internal/rpcstatus"
 	"example.com/backend/internal/platform/peer/rpctls"
+	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/correlation"
 )
 
@@ -29,23 +34,47 @@ const (
 	maxHeaderBytes         = 8 << 10
 	minMaxBytes            = 256
 	maxMaxBytes            = 1 << 20
-	minCallerTimeoutMillis = 100
-	maxLocalTimeoutMillis  = 2000
-	minPeerTimeoutMillis   = 25
 	minWorkerTimeoutMillis = 100
 	maxWorkerTimeoutMillis = 10000
 	maxDurationMillis      = math.MaxInt64 / int64(time.Millisecond)
 )
 
 var (
-	localAddress     = netip.AddrFrom4([4]byte{127, 0, 0, 1})
 	errCallerReserve = errors.New("caller reserve exhausted")
+	peerNamePattern  = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 )
 
-type Target struct {
-	Target        string
-	TimeoutMillis int64
+type clientOptions struct {
+	meterProvider  metric.MeterProvider
+	tracerProvider trace.TracerProvider
 }
+
+type Option func(*clientOptions)
+
+func WithMeterProvider(mp metric.MeterProvider) Option {
+	return func(o *clientOptions) {
+		o.meterProvider = mp
+	}
+}
+
+func WithTracerProvider(tp trace.TracerProvider) Option {
+	return func(o *clientOptions) {
+		o.tracerProvider = tp
+	}
+}
+
+func parseOptions(opts []Option) (clientOptions, error) {
+	var parsed clientOptions
+	for _, opt := range opts {
+		if opt == nil {
+			return clientOptions{}, errors.New("RPC client option must not be nil")
+		}
+		opt(&parsed)
+	}
+	return parsed, nil
+}
+
+type Target = local.Peer
 
 type Caller struct {
 	ListenOn      string
@@ -53,27 +82,47 @@ type Caller struct {
 	MaxBytes      int64
 }
 
-func ConnectLocal(peerName string, caller Caller, target Target) (*grpc.ClientConn, error) {
+func ConnectLocal(peerName string, caller Caller, target Target, opts ...Option) (*grpc.ClientConn, error) {
 	if err := validatePeerName(peerName); err != nil {
 		return nil, err
 	}
-	if err := validateLocalCaller(caller, target); err != nil {
+	if err := target.Validate(local.Config{
+		Profile:       "local",
+		ListenOn:      caller.ListenOn,
+		TimeoutMillis: caller.TimeoutMillis,
+		MaxBytes:      caller.MaxBytes,
+		MaxConcurrent: 1,
+	}); err != nil {
 		return nil, err
 	}
-	return connect(peerName, caller.MaxBytes, target, true, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	parsed, err := parseOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	return connect(peerName, caller.MaxBytes, target, true, parsed, grpc.WithTransportCredentials(insecure.NewCredentials()))
 }
 
-func ConnectTLS(peerName string, caller Caller, target Target, files rpctls.TLS, serverName string) (*grpc.ClientConn, error) {
+func ConnectTLS(peerName string, caller Caller, target Target, files rpctls.TLS, serverName string, opts ...Option) (*grpc.ClientConn, error) {
 	if err := validatePeerName(peerName); err != nil {
 		return nil, err
 	}
-	if err := validateTLSCaller(caller, target); err != nil {
+	if err := target.ValidateServer(local.Server{
+		ListenOn:           caller.ListenOn,
+		TimeoutMillis:      caller.TimeoutMillis,
+		MaxBytes:           caller.MaxBytes,
+		MaxConcurrent:      1,
+		ShutdownWaitMillis: maxDurationMillis,
+	}); err != nil {
 		return nil, err
 	}
-	return connectTLS(peerName, caller.MaxBytes, target, files, serverName, true)
+	parsed, err := parseOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	return connectTLS(peerName, caller.MaxBytes, target, files, serverName, true, parsed)
 }
 
-func ConnectWorkerTLS(peerName string, maxBytes int64, target Target, files rpctls.TLS, serverName string) (*grpc.ClientConn, error) {
+func ConnectWorkerTLS(peerName string, maxBytes int64, target Target, files rpctls.TLS, serverName string, opts ...Option) (*grpc.ClientConn, error) {
 	if err := validatePeerName(peerName); err != nil {
 		return nil, err
 	}
@@ -86,11 +135,15 @@ func ConnectWorkerTLS(peerName string, maxBytes int64, target Target, files rpct
 	if target.TimeoutMillis < minWorkerTimeoutMillis || target.TimeoutMillis > maxWorkerTimeoutMillis {
 		return nil, errors.New("RPC client timeout must be 100..10000ms")
 	}
-	return connectTLS(peerName, maxBytes, target, files, serverName, false)
+	parsed, err := parseOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	return connectTLS(peerName, maxBytes, target, files, serverName, false, parsed)
 }
 
 func validatePeerName(peerName string) error {
-	if !validPeerName(peerName) {
+	if !peerNamePattern.MatchString(peerName) {
 		return errors.New("RPC peer name must be a lowercase identifier")
 	}
 	return nil
@@ -103,64 +156,30 @@ func validateMaxBytes(maxBytes int64) error {
 	return nil
 }
 
-func connectTLS(peerName string, maxBytes int64, target Target, files rpctls.TLS, serverName string, reserveCaller bool) (*grpc.ClientConn, error) {
+func connectTLS(peerName string, maxBytes int64, target Target, files rpctls.TLS, serverName string, reserveCaller bool, parsed clientOptions) (*grpc.ClientConn, error) {
 	creds, err := files.ClientCredentials(serverName)
 	if err != nil {
 		return nil, err
 	}
-	return connect(peerName, maxBytes, target, reserveCaller,
+	return connect(peerName, maxBytes, target, reserveCaller, parsed,
 		grpc.WithTransportCredentials(creds),
 		grpc.WithAuthority(serverName),
 	)
 }
 
-func validateLocalCaller(caller Caller, target Target) error {
-	listen, err := endpoint.Listener(caller.ListenOn)
-	if err != nil || listen.Addr() != localAddress {
-		return errors.New("caller must use a 127.0.0.1:port listener")
+func connect(peerName string, maxBytes int64, target Target, reserveCaller bool, parsed clientOptions, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
+	peerAttr := attribute.String("rpc.peer", peerName)
+	otelOpts := []otelgrpc.Option{
+		otelgrpc.WithPropagators(propagation.TraceContext{}),
+		otelgrpc.WithSpanAttributes(peerAttr),
+		otelgrpc.WithMetricAttributes(peerAttr),
 	}
-	if caller.TimeoutMillis < minCallerTimeoutMillis || caller.TimeoutMillis > maxLocalTimeoutMillis {
-		return errors.New("caller TimeoutMillis must be 100..2000")
+	if parsed.meterProvider != nil {
+		otelOpts = append(otelOpts, otelgrpc.WithMeterProvider(parsed.meterProvider))
 	}
-	if err := validateMaxBytes(caller.MaxBytes); err != nil {
-		return err
+	if parsed.tracerProvider != nil {
+		otelOpts = append(otelOpts, otelgrpc.WithTracerProvider(parsed.tracerProvider))
 	}
-	dst, err := endpoint.Listener(target.Target)
-	if err != nil || dst.Addr() != localAddress || target.Target == caller.ListenOn {
-		return errors.New("peer must use a distinct 127.0.0.1:port")
-	}
-	return validatePeerTimeout(target.TimeoutMillis, caller.TimeoutMillis)
-}
-
-func validateTLSCaller(caller Caller, target Target) error {
-	listen, err := endpoint.Listener(caller.ListenOn)
-	if err != nil {
-		return err
-	}
-	if caller.TimeoutMillis < minCallerTimeoutMillis || caller.TimeoutMillis > maxDurationMillis {
-		return errors.New("caller TimeoutMillis must be >= 100")
-	}
-	if err := validateMaxBytes(caller.MaxBytes); err != nil {
-		return err
-	}
-	host, port, err := endpoint.Target(target.Target)
-	if err != nil {
-		return err
-	}
-	if endpoint.SameTarget(listen, host, port) {
-		return errors.New("peer must use a distinct address")
-	}
-	return validatePeerTimeout(target.TimeoutMillis, caller.TimeoutMillis)
-}
-
-func validatePeerTimeout(peerMillis, callerMillis int64) error {
-	if peerMillis < minPeerTimeoutMillis || peerMillis > callerMillis-CallerReserve.Milliseconds() {
-		return errors.New("peer requires at least 25ms and a 50ms caller reserve")
-	}
-	return nil
-}
-
-func connect(peerName string, maxBytes int64, target Target, reserveCaller bool, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
 	opts = append(opts,
 		grpc.WithNoProxy(),
 		grpc.WithDisableRetry(),
@@ -170,6 +189,7 @@ func connect(peerName string, maxBytes int64, target Target, reserveCaller bool,
 			grpc.MaxCallSendMsgSize(int(maxBytes)),
 			grpc.MaxCallRecvMsgSize(int(maxBytes)),
 		),
+		grpc.WithStatsHandler(clientStatsHandler{inner: otelgrpc.NewClientHandler(otelOpts...)}),
 		grpc.WithUnaryInterceptor(callBudget(peerName, time.Duration(target.TimeoutMillis)*time.Millisecond, reserveCaller)),
 	)
 	dialTarget := "dns:///" + target.Target
@@ -181,6 +201,59 @@ func connect(peerName string, maxBytes int64, target Target, reserveCaller bool,
 		return nil, errors.New("RPC client initialization failed")
 	}
 	return conn, nil
+}
+
+type clientStatsHandler struct {
+	inner stats.Handler
+}
+
+func (h clientStatsHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
+	if out, ok := metadata.FromOutgoingContext(ctx); ok {
+		cleaned := out.Copy()
+		cleaned.Delete("traceparent")
+		cleaned.Delete("tracestate")
+		cleaned.Delete("baggage")
+		ctx = metadata.NewOutgoingContext(ctx, cleaned)
+	}
+	ctx = h.inner.TagRPC(ctx, info)
+	if out, ok := metadata.FromOutgoingContext(ctx); ok {
+		if len(out.Get("tracestate")) > 0 || len(out.Get("baggage")) > 0 {
+			cleaned := out.Copy()
+			cleaned.Delete("tracestate")
+			cleaned.Delete("baggage")
+			ctx = metadata.NewOutgoingContext(ctx, cleaned)
+		}
+	}
+	return ctx
+}
+
+func (h clientStatsHandler) HandleRPC(ctx context.Context, st stats.RPCStats) {
+	switch s := st.(type) {
+	case *stats.OutHeader:
+		if s.RemoteAddr != nil || s.LocalAddr != nil {
+			stripped := *s
+			stripped.RemoteAddr = nil
+			stripped.LocalAddr = nil
+			h.inner.HandleRPC(ctx, &stripped)
+			return
+		}
+	case *stats.End:
+		if s.Error != nil {
+			sanitized := *s
+			sanitized.Error = rpcstatus.Public(s.Error)
+			h.inner.HandleRPC(ctx, &sanitized)
+			return
+		}
+	}
+	h.inner.HandleRPC(ctx, st)
+}
+
+func (h clientStatsHandler) TagConn(ctx context.Context, info *stats.ConnTagInfo) context.Context {
+	return h.inner.TagConn(ctx, info)
+}
+
+func (h clientStatsHandler) HandleConn(ctx context.Context, st stats.ConnStats) {
+	h.inner.HandleConn(ctx, st)
 }
 
 type reserveKey struct{}
@@ -199,7 +272,6 @@ func WithReserve(ctx context.Context, reserve time.Duration) (context.Context, c
 func callBudget(peerName string, timeout time.Duration, reserveCaller bool) grpc.UnaryClientInterceptor {
 	return func(parent context.Context, fullMethod string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		start := time.Now()
-		method := rpcmeta.ParseFullMethod(fullMethod)
 		var ctx context.Context
 		var cancel context.CancelFunc
 		caller, reserved := parent.Value(reserveKey{}).(context.Context)
@@ -216,61 +288,58 @@ func callBudget(peerName string, timeout time.Duration, reserveCaller bool) grpc
 				budgetExhausted = caller.Err() == nil
 			}
 			code := status.Code(err)
-			observeClientCall(parent, clientObservation{
-				peer:    peerName,
-				method:  method,
-				code:    code,
-				outcome: rpcOutcome(code, budgetExhausted),
-				elapsed: time.Since(start),
-			})
+			logClientCall(parent, peerName, fullMethod, code, budgetExhausted, time.Since(start))
 			return err
 		}
-		spanCtx, span := otel.Tracer(rpcmeta.ScopeName).Start(ctx, method.Full,
-			trace.WithSpanKind(trace.SpanKindClient),
-			trace.WithAttributes(
-				attribute.String("rpc.system", "grpc"),
-				attribute.String("rpc.peer", peerName),
-				attribute.String("rpc.service", method.Service),
-				attribute.String("rpc.method", method.Name),
-			),
-		)
-		defer span.End()
-		err := invoke(injectTraceContext(spanCtx), method.Full, req, reply, conn, opts...)
+		err := invoke(ctx, fullMethod, req, reply, conn, opts...)
 		if ctx.Err() != nil {
 			err = status.FromContextError(ctx.Err()).Err()
 		} else {
-			err = rpcmeta.PublicStatus(err)
+			err = rpcstatus.Public(err)
 		}
 		code := status.Code(err)
-		obs := clientObservation{
-			peer:    peerName,
-			method:  method,
-			code:    code,
-			outcome: rpcOutcome(code, false),
-			elapsed: time.Since(start),
-		}
-		span.SetAttributes(
-			attribute.Int("rpc.grpc.status_code", int(obs.code)),
-			attribute.String("rpc.outcome", obs.outcome),
-		)
-		if obs.code != codes.OK {
-			span.SetStatus(otelcodes.Error, obs.code.String())
-		}
-		observeClientCall(spanCtx, obs)
+		logClientCall(ctx, peerName, fullMethod, code, false, time.Since(start))
 		return err
 	}
 }
 
-func observeClientCall(ctx context.Context, obs clientObservation) {
-	recordClientMetrics(ctx, obs)
-	if obs.code == codes.OK && obs.method.Full == health.Health_Check_FullMethodName {
+func rpcOutcome(code codes.Code, budgetExhausted bool) string {
+	if code == codes.OK {
+		return "ok"
+	}
+	if budgetExhausted {
+		return "budget_exhausted"
+	}
+	switch code {
+	case codes.DeadlineExceeded:
+		return "timeout"
+	case codes.Unavailable:
+		return "unavailable"
+	case codes.PermissionDenied, codes.Unauthenticated:
+		return "denied"
+	case codes.Canceled:
+		return "canceled"
+	case codes.ResourceExhausted:
+		return "overloaded"
+	default:
+		return "failed"
+	}
+}
+
+func logClientCall(ctx context.Context, peerName, fullMethod string, code codes.Code, budgetExhausted bool, elapsed time.Duration) {
+	if code == codes.OK && fullMethod == health.Health_Check_FullMethodName {
 		return
 	}
-	logx.WithContext(ctx).WithDuration(obs.elapsed).Infow("rpc client",
-		logx.Field("peer", obs.peer),
-		logx.Field("rpc_method", obs.method.Full),
-		logx.Field("grpc_code", obs.code.String()),
-		logx.Field("outcome", obs.outcome),
+	level := slog.LevelInfo
+	if budgetExhausted {
+		level = slog.LevelWarn
+	}
+	slog.LogAttrs(ctx, level, "rpc client",
+		slog.String("peer", peerName),
+		slog.String("rpc_method", fullMethod),
+		slog.String("grpc_code", code.String()),
+		slog.String("outcome", rpcOutcome(code, budgetExhausted)),
+		slog.Duration("duration", elapsed),
 	)
 }
 

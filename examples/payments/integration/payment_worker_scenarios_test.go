@@ -32,7 +32,6 @@ import (
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/jobs"
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/paymenttest"
 	"example.com/backend/tests/fixtures/probe"
 )
@@ -950,7 +949,7 @@ func (s *paymentSuite) testPreSendPrecisionLostInquiryBoundariesAndTelemetryReda
 			keyCanary   = "test-otel-marker"
 			bodyCanary  = "raw-body-otel-marker"
 		)
-		logs := safelogtest.Capture(t)
+		logs := captureLogs(t)
 		rec := oteltest.RecordSpans(t)
 
 		resID := uuid.New().String()

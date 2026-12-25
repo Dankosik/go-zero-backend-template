@@ -54,6 +54,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		"internal/platform/postgres",
 		"internal/platform/providerhttp",
 		"internal/platform/recovery",
+		"internal/platform/regfile",
 		"internal/platform/runtime",
 		"internal/platform/secretfile",
 		"internal/platform/telemetry",
@@ -101,6 +102,7 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/postgres/migrate", Test: "TestMigrationRoles"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/providerhttp", Test: "TestParseHTTPSBaseURLAndNewClientValidation"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/recovery", Test: "TestLoadOneConfiguration"},
+		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/regfile", Test: "TestReadAcceptsRegularFilesAndSymlinks"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/runtime", Test: "TestServerConfig"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/runtime/correlation", Test: "TestParseTraceparentMatchesOTelExtractor"},
 		adoptiontest.RequiredTest{Package: "example.com/acme-payments/internal/platform/telemetry", Test: "TestConfigValidation"},
@@ -151,14 +153,13 @@ func TestPaymentsStandaloneAdoption(t *testing.T) {
 			"example.com/acme-payments/services/payments/events",
 		}, nil},
 		{"payment-recover", "./services/payments/cmd/payment-recover", []string{
-			"github.com/zeromicro/go-zero/core/proc",
 			"example.com/acme-payments/services/payments/events",
 		}, nil},
 		{"payments-migrate", "./services/payments/cmd/migrate", []string{
 			"example.com/acme-payments/internal/platform/providerhttp",
+			"example.com/acme-payments/internal/platform/web",
 			"example.com/acme-payments/services/payments/httpprovider",
 			"example.com/acme-payments/services/payments/events",
-			"github.com/zeromicro/go-zero/rest",
 		}, nil},
 	}
 	for _, b := range bins {

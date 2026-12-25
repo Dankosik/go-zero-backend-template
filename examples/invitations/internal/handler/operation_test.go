@@ -1,30 +1,47 @@
 package handler_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"uuid"
 
-	"github.com/zeromicro/go-zero/rest"
-
+	"example.com/backend/examples/invitations/internal/api"
 	"example.com/backend/examples/invitations/internal/handler"
 	"example.com/backend/examples/invitations/internal/svc"
-	"example.com/backend/examples/invitations/internal/types"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 )
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 const (
 	collection = "/v1/invitations"
@@ -36,22 +53,22 @@ const (
 
 type actorKey struct{}
 
-func authenticate(next http.HandlerFunc) http.HandlerFunc {
+func authenticate(next http.Handler) http.Handler {
 	actors := map[string]svc.Actor{
 		"Bearer admin":       {TenantID: "one", PrincipalID: "alex"},
 		"Bearer reader":      {TenantID: "one", PrincipalID: "reader"},
 		"Bearer writer":      {TenantID: "one", PrincipalID: "writer"},
 		"Bearer unavailable": {TenantID: "one", PrincipalID: "unavailable"},
 	}
-	return func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		who, ok := actors[r.Header.Get("Authorization")]
 		if !ok || len(r.Header.Values("Authorization")) != 1 {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			web.Problem(w, http.StatusUnauthorized)
 			return
 		}
-		next(w, r.WithContext(context.WithValue(r.Context(), actorKey{}, who)))
-	}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), actorKey{}, who)))
+	})
 }
 
 func authorize(ctx context.Context, action svc.Action) (svc.Actor, error) {
@@ -70,19 +87,19 @@ func authorize(ctx context.Context, action svc.Action) (svc.Actor, error) {
 }
 
 type stub struct {
-	createFn  func(context.Context, svc.Actor, string, string) (types.Created, idempotency.Outcome, error)
-	getFn     func(context.Context, svc.Actor, string) (types.Invitation, error)
+	createFn  func(context.Context, svc.Actor, string, string) (api.Created, idempotency.Outcome, error)
+	getFn     func(context.Context, svc.Actor, string) (api.Invitation, error)
 	creates   atomic.Int32
 	gets      atomic.Int32
 	bodyReads atomic.Int32
 }
 
-func (s *stub) create(ctx context.Context, who svc.Actor, k, addr string) (types.Created, idempotency.Outcome, error) {
+func (s *stub) create(ctx context.Context, who svc.Actor, k, addr string) (api.Created, idempotency.Outcome, error) {
 	s.creates.Add(1)
 	return s.createFn(ctx, who, k, addr)
 }
 
-func (s *stub) get(ctx context.Context, who svc.Actor, id string) (types.Invitation, error) {
+func (s *stub) get(ctx context.Context, who svc.Actor, id string) (api.Invitation, error) {
 	s.gets.Add(1)
 	return s.getFn(ctx, who, id)
 }
@@ -112,11 +129,11 @@ func startServer(t *testing.T) (*httptest.Server, *stub) {
 func startServerWithLimit(t *testing.T, maxBytes int64) (*httptest.Server, *stub) {
 	t.Helper()
 	st := &stub{
-		createFn: func(_ context.Context, _ svc.Actor, _, _ string) (types.Created, idempotency.Outcome, error) {
-			return types.Created{ID: uuid.New().String()}, idempotency.OutcomeCreated, nil
+		createFn: func(_ context.Context, _ svc.Actor, _, _ string) (api.Created, idempotency.Outcome, error) {
+			return api.Created{ID: uuid.New().String()}, idempotency.OutcomeCreated, nil
 		},
-		getFn: func(_ context.Context, _ svc.Actor, _ string) (types.Invitation, error) {
-			return types.Invitation{}, svc.ErrNotFound
+		getFn: func(_ context.Context, _ svc.Actor, _ string) (api.Invitation, error) {
+			return api.Invitation{}, svc.ErrNotFound
 		},
 	}
 	service := &svc.ServiceContext{
@@ -127,18 +144,15 @@ func startServerWithLimit(t *testing.T, maxBytes int64) (*httptest.Server, *stub
 		Get:       st.get,
 	}
 	cfg := local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", MaxConcurrent: 2, MaxBytes: service.MaxBytes, TimeoutMillis: 2000}
-	server, err := web.NewNoStore("invitations", cfg, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler.RegisterHandlers(server.Routes, service)
-	router, err := rest.NewServerless(server.Routes)
+	mux := http.NewServeMux()
+	handler.Mount(mux, service)
+	server, err := web.New(cfg.Server(), mux, web.WithNoStore())
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = observedBody{r.Body, &st.bodyReads}
-		router.Serve(w, r)
+		server.ServeHTTP(w, r)
 	}))
 	_ = s.Client()
 	return s, st
@@ -210,7 +224,7 @@ func send(t *testing.T, s *httptest.Server, r *http.Request, status int, code st
 	if status == http.StatusUnauthorized && h.Get("WWW-Authenticate") != "Bearer" {
 		t.Fatalf("challenge: %v", h)
 	}
-	if status == http.StatusMethodNotAllowed && !slices.Equal(h.Values("Allow"), []string{"GET"}) {
+	if status == http.StatusMethodNotAllowed && !slices.Equal(h.Values("Allow"), []string{"GET, HEAD"}) {
 		t.Fatalf("allow: %v", h)
 	}
 	var problem struct {
@@ -246,7 +260,7 @@ func problemTitle(status int, code string) string {
 func create(t *testing.T, s *httptest.Server, r *http.Request) string {
 	t.Helper()
 	res := send(t, s, r, http.StatusCreated, "")
-	var created types.Created
+	var created api.Created
 	if err := json.Unmarshal(res.body, &created, json.RejectUnknownMembers(true)); err != nil {
 		t.Fatal(err)
 	}
@@ -260,14 +274,14 @@ func create(t *testing.T, s *httptest.Server, r *http.Request) string {
 func TestInvitations(t *testing.T) {
 	s, st := startServer(t)
 	createdID := uuid.New().String()
-	st.createFn = func(_ context.Context, _ svc.Actor, _, _ string) (types.Created, idempotency.Outcome, error) {
-		return types.Created{ID: createdID}, idempotency.OutcomeCreated, nil
+	st.createFn = func(_ context.Context, _ svc.Actor, _, _ string) (api.Created, idempotency.Outcome, error) {
+		return api.Created{ID: createdID}, idempotency.OutcomeCreated, nil
 	}
-	st.getFn = func(_ context.Context, _ svc.Actor, id string) (types.Invitation, error) {
+	st.getFn = func(_ context.Context, _ svc.Actor, id string) (api.Invitation, error) {
 		if id != createdID {
-			return types.Invitation{}, svc.ErrNotFound
+			return api.Invitation{}, svc.ErrNotFound
 		}
-		return types.Invitation{ID: id, Email: email}, nil
+		return api.Invitation{ID: id, Email: email}, nil
 	}
 	for _, path := range []string{"/livez", "/readyz"} {
 		r := request(t, s, http.MethodGet, path, "")
@@ -276,8 +290,8 @@ func TestInvitations(t *testing.T) {
 	}
 	id := create(t, s, post(t, s, payload))
 	res := send(t, s, request(t, s, http.MethodGet, collection+"/"+id, ""), http.StatusOK, "")
-	var got types.Invitation
-	if json.Unmarshal(res.body, &got, json.RejectUnknownMembers(true)) != nil || got != (types.Invitation{ID: id, Email: email}) {
+	var got api.Invitation
+	if json.Unmarshal(res.body, &got, json.RejectUnknownMembers(true)) != nil || got != (api.Invitation{ID: id, Email: email}) {
 		t.Fatalf("GET: %s", res.body)
 	}
 	st.expect(t, 1, 1)
@@ -395,21 +409,24 @@ func TestReadInputAndRouting(t *testing.T) {
 		send(t, s, r, http.StatusBadRequest, "invalid_request")
 	}
 	send(t, s, request(t, s, http.MethodDelete, path, ""), http.StatusMethodNotAllowed, "method_not_allowed")
-	send(t, s, request(t, s, http.MethodHead, path, ""), http.StatusMethodNotAllowed, "")
 	send(t, s, request(t, s, http.MethodGet, path+"/extra", ""), http.StatusNotFound, "not_found")
 	st.expect(t, 0, 0)
 
+	send(t, s, request(t, s, http.MethodHead, path, ""), http.StatusNotFound, "")
 	send(t, s, request(t, s, http.MethodGet, path, ""), http.StatusNotFound, "not_found")
-	st.getFn = func(_ context.Context, _ svc.Actor, _ string) (types.Invitation, error) {
-		return types.Invitation{}, svc.ErrForbidden
+	st.getFn = func(_ context.Context, _ svc.Actor, _ string) (api.Invitation, error) {
+		return api.Invitation{}, svc.ErrForbidden
 	}
 	send(t, s, request(t, s, http.MethodGet, path, ""), http.StatusNotFound, "not_found")
-	st.expect(t, 0, 2)
+	st.expect(t, 0, 3)
 }
 
 func TestOperationErrors(t *testing.T) {
 	s, st := startServer(t)
-	logs := safelogtest.Capture(t)
+	var logs syncLogBuffer
+	prevLog := slog.Default()
+	slog.SetDefault(local.NewLogger(&logs))
+	t.Cleanup(func() { slog.SetDefault(prevLog) })
 	defer s.Close()
 	for i, tc := range []struct {
 		err    error
@@ -430,8 +447,8 @@ func TestOperationErrors(t *testing.T) {
 		{svc.ErrReplayDenied, http.StatusForbidden, "forbidden"},
 		{svc.ErrMissingCaller, http.StatusInternalServerError, "internal"},
 	} {
-		st.createFn = func(_ context.Context, _ svc.Actor, _, _ string) (types.Created, idempotency.Outcome, error) {
-			return types.Created{}, "", tc.err
+		st.createFn = func(_ context.Context, _ svc.Actor, _, _ string) (api.Created, idempotency.Outcome, error) {
+			return api.Created{}, "", tc.err
 		}
 		send(t, s, post(t, s, payload), tc.status, tc.code)
 		st.expect(t, int32(i+1), 0)
@@ -440,4 +457,50 @@ func TestOperationErrors(t *testing.T) {
 	if strings.Contains(logs.String(), "source_") {
 		t.Fatal("dependency problems without source sentinel must remain distinct from unavailable permissions")
 	}
+}
+
+func TestParameterBindingErrorReturnsProblemJSON(t *testing.T) {
+	s, st := startServer(t)
+	createdID := uuid.New().String()
+	st.createFn = func(_ context.Context, _ svc.Actor, _, _ string) (api.Created, idempotency.Outcome, error) {
+		return api.Created{ID: createdID}, idempotency.OutcomeCreated, nil
+	}
+	st.getFn = func(_ context.Context, _ svc.Actor, id string) (api.Invitation, error) {
+		return api.Invitation{ID: id, Email: email}, nil
+	}
+
+	checkProblem := func(t *testing.T, r *http.Request) {
+		t.Helper()
+		res := send(t, s, r, http.StatusBadRequest, "invalid_request")
+		if ct := res.header.Get("Content-Type"); ct != "application/problem+json" || strings.HasPrefix(ct, "text/plain") {
+			t.Fatalf("binding error content-type = %q, want application/problem+json", ct)
+		}
+		for _, leaked := range []string{"Invalid format", "Header parameter", "Expected one value", "parameter"} {
+			if strings.Contains(string(res.body), leaked) {
+				t.Fatalf("binding error leaked internal parser detail %q in %s", leaked, res.body)
+			}
+		}
+	}
+
+	t.Run("invalid_path_uuid", func(t *testing.T) {
+		checkProblem(t, request(t, s, http.MethodGet, collection+"/not-a-uuid", ""))
+	})
+	t.Run("missing_idempotency_key", func(t *testing.T) {
+		r := post(t, s, payload)
+		r.Header.Del("Idempotency-Key")
+		checkProblem(t, r)
+	})
+	t.Run("duplicate_idempotency_key", func(t *testing.T) {
+		r := post(t, s, payload)
+		r.Header["Idempotency-Key"] = []string{key, key}
+		checkProblem(t, r)
+	})
+	st.expect(t, 0, 0)
+	if st.bodyReads.Load() != 0 {
+		t.Fatal("read request body after parameter binding error")
+	}
+
+	id := create(t, s, post(t, s, payload))
+	send(t, s, request(t, s, http.MethodGet, collection+"/"+id, ""), http.StatusOK, "")
+	st.expect(t, 1, 1)
 }

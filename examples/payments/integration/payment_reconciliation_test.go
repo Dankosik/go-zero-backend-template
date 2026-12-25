@@ -14,7 +14,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/payments/httpprovider"
 	payapp "example.com/backend/examples/payments/internal/app"
@@ -128,10 +127,7 @@ func (*paymentSuite) mountLocal(t *testing.T, service *svc.Service, actor svc.Ac
 		Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxBytes: 4096, MaxConcurrent: 16,
 	}, service, actor)
 	check(t, err)
-	t.Cleanup(srv.Routes.Stop)
-	router, err := rest.NewServerless(srv.Routes)
-	check(t, err)
-	return router.Serve
+	return srv.ServeHTTP
 }
 
 func (s *paymentSuite) execOne(t *testing.T, sql string, args ...any) {

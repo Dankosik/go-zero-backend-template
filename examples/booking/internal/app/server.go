@@ -9,8 +9,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/proc"
-
 	"example.com/backend/examples/booking"
 	"example.com/backend/examples/booking/internal/svc"
 	"example.com/backend/internal/platform/identity/bearer"
@@ -21,14 +19,14 @@ import (
 )
 
 type Config struct {
-	local.Server
-	TLS       web.TLS
-	Postgres  postgres.Config
-	Telemetry *telemetry.Config
-	Identity  struct {
-		identity.TrustSource
-		identity.Profile
-	}
+	local.Server `yaml:",inline"`
+	TLS          web.TLS           `yaml:"TLS"`
+	Postgres     postgres.Config   `yaml:"Postgres"`
+	Telemetry    *telemetry.Config `yaml:"Telemetry"`
+	Identity     struct {
+		identity.TrustSource `yaml:",inline"`
+		identity.Profile     `yaml:",inline"`
+	} `yaml:"Identity"`
 }
 
 var ErrConfig = errors.New("configuration_invalid")
@@ -38,7 +36,7 @@ func LoadConfig(args []string) (Config, error) {
 	flags.SetOutput(io.Discard)
 	file := flags.String("f", "", "service configuration")
 	var c Config
-	if flags.Parse(args) != nil || flags.NArg() != 0 || local.LoadWithOptional(*file, &c) != nil {
+	if flags.Parse(args) != nil || flags.NArg() != 0 || local.Load(*file, &c) != nil {
 		return Config{}, ErrConfig
 	}
 	return c, nil
@@ -91,13 +89,15 @@ func (c Config) Validate() error {
 	return nil
 }
 
-func Run(startup context.Context, c Config, delivery *booking.Delivery) error {
+func Run(ctx context.Context, c Config, delivery *booking.Delivery) error {
 	if err := c.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrConfig, err)
 	}
 	if err := delivery.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrConfig, err)
 	}
+	startup, cancelStartup := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelStartup()
 	var telCfg telemetry.Config
 	if c.Telemetry != nil {
 		telCfg = *c.Telemetry
@@ -125,7 +125,6 @@ func Run(startup context.Context, c Config, delivery *booking.Delivery) error {
 		_ = tel.Shutdown(500 * time.Millisecond)
 		if server != nil {
 			fmt.Fprintln(os.Stderr, "booking phase=logger_closing")
-			server.Routes.Stop()
 		}
 	}()
 	trust, err = identity.OpenTrust(c.Identity.TrustSource)
@@ -144,9 +143,21 @@ func Run(startup context.Context, c Config, delivery *booking.Delivery) error {
 	if err != nil {
 		return err
 	}
-	proc.AddWrapUpListener(func() { fmt.Fprintln(os.Stderr, "booking phase=stopping") })
-	if err := server.Serve(startup); err != nil {
+	if err := startup.Err(); err != nil {
 		return err
+	}
+	cancelStartup()
+	noticeDone := make(chan struct{})
+	stopNotice := context.AfterFunc(ctx, func() {
+		defer close(noticeDone)
+		fmt.Fprintln(os.Stderr, "booking phase=stopping")
+	})
+	serveErr := server.Serve(ctx)
+	if !stopNotice() {
+		<-noticeDone
+	}
+	if serveErr != nil {
+		return serveErr
 	}
 	fmt.Fprintf(os.Stderr, "booking phase=users_done acquired=%d\n", pool.Stat().AcquiredConns())
 	return nil

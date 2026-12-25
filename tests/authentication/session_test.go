@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -20,15 +21,23 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/identity/browser"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/oidc"
+	"example.com/backend/tests/fixtures/probe"
 )
+
+func captureLogs(t testing.TB) *probe.SyncBuffer {
+	t.Helper()
+	buf := &probe.SyncBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
 
 type sessionTest struct {
 	provider *identitytest.Provider
@@ -86,23 +95,19 @@ func (f sessionTest) withPool(t *testing.T, cfg *pgxpool.Config) *sessionReplica
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := web.New("account", local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxBytes: 65536, MaxConcurrent: 8}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.Register(server.Routes)
-	server.Routes.AddRoute(rest.Route{Method: http.MethodGet, Path: "/account", Handler: func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /account", func(w http.ResponseWriter, r *http.Request) {
 		id, ok := browser.AccountID(r.Context())
 		if !ok || id != f.account {
 			t.Error("protected request changed the local account")
 		}
 		w.WriteHeader(http.StatusOK)
-	}})
-	router, err := rest.NewServerless(server.Routes)
+	})
+	server, err := web.New(local.Config{Profile: "local", ListenOn: "127.0.0.1:8080", TimeoutMillis: 2000, MaxBytes: 65536, MaxConcurrent: 8}.Server(), s.Handler(mux))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &sessionReplica{Handler: http.HandlerFunc(router.Serve), pool: pool, trust: trust}
+	return &sessionReplica{Handler: server, pool: pool, trust: trust}
 }
 
 type sessionReplica struct {
@@ -147,7 +152,7 @@ func (f sessionTest) revoke(t *testing.T, s *sessionReplica, c *http.Cookie, wan
 		revokedToken.Store(&tok)
 		w.WriteHeader(http.StatusOK)
 	})
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 	expect(t, s, post(logout, c, "", ""), 204)
 	outcome := "unavailable"
 	if want != "" {

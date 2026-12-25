@@ -2,6 +2,7 @@ package browserconfirm
 
 import (
 	"context"
+	"net/http"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -14,17 +15,19 @@ import (
 )
 
 func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpool.Pool) (*web.Server, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
 	auth, err := browser.New(cfg, trust, pool, svc.Employees(pool))
 	if err != nil {
 		return nil, err
 	}
-	server, err := web.NewNoStore("browser-confirm", c, func(ctx context.Context) bool {
-		return svc.Ready(ctx, pool)
-	})
-	if err != nil {
-		return nil, err
-	}
-	auth.Register(server.Routes)
-	handler.RegisterHandlers(server.Routes, &svc.ServiceContext{Pool: pool, MaxBytes: c.MaxBytes})
-	return server, nil
+	mux := http.NewServeMux()
+	handler.Mount(mux, &svc.ServiceContext{Pool: pool, MaxBytes: c.MaxBytes})
+	return web.New(c.Server(), auth.Handler(mux),
+		web.WithNoStore(),
+		web.WithReady(func(ctx context.Context) bool {
+			return svc.Ready(ctx, pool)
+		}),
+	)
 }

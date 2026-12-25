@@ -4,19 +4,20 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/proc"
-	"github.com/zeromicro/go-zero/rest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -38,7 +39,8 @@ import (
 
 type countedRates struct {
 	ratesv1.UnimplementedRatesServiceServer
-	calls atomic.Int32
+	calls    atomic.Int32
+	draining <-chan struct{}
 }
 
 type pausableClient struct {
@@ -61,7 +63,7 @@ func (s *countedRates) GetRate(ctx context.Context, req *ratesv1.GetRateRequest)
 			return nil, err
 		}
 		select {
-		case <-proc.Done():
+		case <-s.draining:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -100,18 +102,21 @@ func startProtectedRates(t *testing.T, addr, dir string) *process {
 
 func serveProtectedRates(t *testing.T, c local.Config, dir string) {
 	t.Helper()
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	rates := new(countedRates)
-	server, err := peer.NewTLSServer("rates", c.Server(), peerFiles(dir, "server"), []string{"quotes.test"}, func(g *grpc.Server) {
+	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	rates := &countedRates{draining: runCtx.Done()}
+	server, err := peer.NewTLSServer(c.Server(), peerFiles(dir, "server"), []string{"quotes.test"}, func(g *grpc.Server) {
 		ratesv1.RegisterRatesServiceServer(g, rates)
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer server.Stop()
-	if err := server.Serve(t.Context()); err != nil {
+	if err := server.Serve(runCtx); err != nil {
 		t.Fatal(err)
 	}
 	if n := rates.calls.Load(); n != 1 {
@@ -158,15 +163,11 @@ func TestProtectedPeer(t *testing.T) {
 	}
 	files := peerFiles(dir, "quotes.test")
 	conn := dial(t, files, "server.test")
-	probes, err := web.New("caller", c, func(ctx context.Context) bool { return rpcclient.Ready(ctx, conn) })
+	probes, err := web.New(c.Server(), http.NotFoundHandler(), web.WithReady(func(ctx context.Context) bool { return rpcclient.Ready(ctx, conn) }))
 	if err != nil {
 		t.Fatal(err)
 	}
-	router, err := rest.NewServerless(probes.Routes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	api.Config.Handler = http.HandlerFunc(router.Serve)
+	api.Config.Handler = probes
 	api.Start()
 	t.Cleanup(api.Close)
 	client := ratesv1.NewRatesServiceClient(conn)

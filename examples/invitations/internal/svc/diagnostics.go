@@ -7,8 +7,8 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"example.com/backend/internal/platform/idempotency"
+	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/postgres"
-	"example.com/backend/internal/platform/runtime"
 )
 
 var errQuery = errors.New("invitation query failed")
@@ -57,25 +57,44 @@ func mapError(ctx context.Context, err error) postgres.Result {
 	}
 }
 
-func OperationOutcome(err error) local.OperationOutcome {
+func RecordSourceError(ctx context.Context, err error) {
+	switch {
+	case errors.Is(err, ErrSourceTimeout):
+		identity.RecordAuthSourceError(ctx, identity.AuthSourceTimeout)
+	case errors.Is(err, ErrSourceUnavailable):
+		identity.RecordAuthSourceError(ctx, identity.AuthSourceUnavailable)
+	}
+}
+
+func idempotencyOutcome(err error) (idempotency.Outcome, bool) {
 	switch {
 	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		return local.OutcomeUnknown
+		return idempotency.OutcomeUnknown, true
 	case errors.Is(err, idempotency.ErrMismatch):
-		return local.OutcomeMismatch
+		return idempotency.OutcomeMismatch, true
 	case errors.Is(err, ErrInProgress):
-		return local.OutcomeInProgress
-	case errors.Is(err, ErrReplayDenied), errors.Is(err, ErrForbidden):
-		return local.OutcomeDenied
+		return idempotency.OutcomeInProgress, true
+	case errors.Is(err, ErrForbidden):
+		return idempotency.OutcomeDenied, true
 	case errors.Is(err, postgres.ErrCommitAborted):
-		return local.OutcomeAborted
-	case errors.Is(err, ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):
-		return local.OutcomeTimeout
-	case errors.Is(err, ErrDependencyUnavailable):
-		return local.OutcomeUnavailable
-	case errors.Is(err, context.Canceled):
-		return local.OutcomeCanceled
+		return idempotency.OutcomeAborted, true
 	default:
-		return local.OutcomeFailed
+		return "", false
+	}
+}
+
+func OperationOutcome(err error) string {
+	if outcome, ok := idempotencyOutcome(err); ok {
+		return string(outcome)
+	}
+	switch {
+	case errors.Is(err, ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, ErrDependencyUnavailable):
+		return "unavailable"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "failed"
 	}
 }

@@ -19,7 +19,6 @@ import (
 	"uuid"
 
 	"example.com/backend/internal/platform/identity/browser"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/tests/fixtures/oidc"
 )
 
@@ -431,7 +430,7 @@ func testBrowser503ClosesUnreadRequestBodyOverTCP(t *testing.T) {
 func testBrowserRouteReturnsWithout503OrUnavailableLogOnCanceledContext(t *testing.T) {
 	f := setup(t)
 	c := f.login(t, "device-a")
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	r := get(session, c).WithContext(ctx)

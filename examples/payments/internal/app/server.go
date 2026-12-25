@@ -6,26 +6,26 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"time"
-
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/payments/internal/svc"
 	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 	"example.com/backend/internal/platform/telemetry"
 	"example.com/backend/internal/platform/web"
 )
 
 type Config struct {
-	local.Config
-	Postgres    postgres.Config
-	Telemetry   *telemetry.Config
-	TenantID    string
-	PrincipalID string
+	local.Config `yaml:",inline"`
+	Postgres     postgres.Config   `yaml:"Postgres"`
+	Telemetry    *telemetry.Config `yaml:"Telemetry"`
+	TenantID     string            `yaml:"TenantID"`
+	PrincipalID  string            `yaml:"PrincipalID"`
 }
 
 var ErrConfig = errors.New("configuration_invalid")
@@ -59,7 +59,7 @@ func LoadConfig(args []string) (Config, error) {
 	flags.SetOutput(io.Discard)
 	file := flags.String("f", "", "payments api configuration")
 	var c Config
-	if flags.Parse(args) != nil || flags.NArg() != 0 || local.LoadWithOptional(*file, &c) != nil {
+	if flags.Parse(args) != nil || flags.NArg() != 0 || local.Load(*file, &c) != nil {
 		return Config{}, ErrConfig
 	}
 	return c, nil
@@ -87,87 +87,64 @@ func Mount(c local.Config, service *svc.Service, actor svc.Actor) (*web.Server, 
 	if service == nil {
 		return nil, ErrConfig
 	}
-	server, err := web.NewNoStore("payments-api", c, service.Ready)
-	if err != nil {
-		return nil, err
-	}
-	getBind := web.Bind[struct {
-		ID string `path:"id"`
-	}]()
-	server.Routes.AddRoutes([]rest.Route{
-		{
-			Method: http.MethodPost,
-			Path:   "/v1/payments",
-			Handler: func(w http.ResponseWriter, r *http.Request) {
-				key, err := idempotency.Key(r.Header)
-				if err != nil {
-					web.Problem(w, http.StatusBadRequest)
-					return
-				}
-				opRef := idempotency.Scope{
-					TenantID:    actor.TenantID,
-					PrincipalID: actor.PrincipalID,
-					Operation:   svc.OperationStartPayment,
-					Key:         key,
-				}.Ref()
-				web.ObserveOperation(w, opRef, "")
-				var req svc.StartRequest
-				if !web.Decode(w, r, c.MaxBytes, &req) {
-					return
-				}
-				accepted, outcome, err := service.StartPayment(r.Context(), actor, key, req)
-				if err != nil {
-					web.ObserveOperation(w, opRef, errorOutcome(err))
-					writeError(w, r, err)
-					return
-				}
-				web.ObserveOperation(w, opRef, local.OperationOutcome(outcome))
-				web.JSON(w, http.StatusAccepted, accepted, "/v1/payments/"+accepted.PaymentID)
-			},
-		},
-		{
-			Method: http.MethodGet,
-			Path:   "/v1/payments/:id",
-			Handler: func(w http.ResponseWriter, r *http.Request) {
-				var req struct {
-					ID string `path:"id"`
-				}
-				if !getBind(w, r, 0, &req) {
-					return
-				}
-				if r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 || !strict.ValidUUID(req.ID) {
-					web.Problem(w, http.StatusBadRequest)
-					return
-				}
-				view, err := service.GetPayment(r.Context(), actor, req.ID)
-				if err != nil {
-					writeError(w, r, err)
-					return
-				}
-				if view.Status == "pending" || view.Status == "processing" {
-					w.Header().Set("Retry-After", "1")
-				}
-				web.JSON(w, http.StatusOK, view, "")
-			},
-		},
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/payments", func(w http.ResponseWriter, r *http.Request) {
+		key, err := idempotency.Key(r.Header)
+		if err != nil {
+			web.Problem(w, http.StatusBadRequest)
+			return
+		}
+		opRef := idempotency.Scope{
+			TenantID:    actor.TenantID,
+			PrincipalID: actor.PrincipalID,
+			Operation:   svc.OperationStartPayment,
+			Key:         key,
+		}.Ref()
+		ctx := correlation.WithOperationRef(r.Context(), opRef)
+		var req svc.StartRequest
+		if !web.Decode(w, r, c.MaxBytes, &req) {
+			return
+		}
+		accepted, outcome, err := service.StartPayment(ctx, actor, key, req)
+		if err != nil {
+			writeError(w, r, err)
+			return
+		}
+		slog.InfoContext(ctx, "payment start", slog.String("op_outcome", string(outcome)))
+		web.JSON(w, http.StatusAccepted, accepted, "/v1/payments/"+accepted.PaymentID)
 	})
-	return server, nil
+	mux.HandleFunc("GET /v1/payments/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !web.NoBody(w, r) {
+			return
+		}
+		id := r.PathValue("id")
+		if r.URL.RawQuery != "" || len(r.Header.Values("Idempotency-Key")) != 0 || !strict.ValidUUID(id) {
+			web.Problem(w, http.StatusBadRequest)
+			return
+		}
+		view, err := service.GetPayment(r.Context(), actor, id)
+		if err != nil {
+			writeError(w, r, err)
+			return
+		}
+		if view.Status == "pending" || view.Status == "processing" {
+			w.Header().Set("Retry-After", "1")
+		}
+		web.JSON(w, http.StatusOK, view, "")
+	})
+	return web.New(c.Server(), mux, web.WithNoStore(), web.WithReady(service.Ready))
 }
 
-func Run(startup context.Context, c Config) error {
+func Run(ctx context.Context, c Config) error {
 	if err := c.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrConfig, err)
 	}
+	startup, cancelStartup := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelStartup()
 	var telCfg telemetry.Config
 	if c.Telemetry != nil {
 		telCfg = *c.Telemetry
 	}
-	var server *web.Server
-	defer func() {
-		if server != nil {
-			server.Routes.Stop()
-		}
-	}()
 	tel, err := telemetry.Start(startup, "payments-api", telCfg)
 	if err != nil {
 		return err
@@ -189,11 +166,15 @@ func Run(startup context.Context, c Config) error {
 	if err := service.CheckAccess(startup); err != nil {
 		return err
 	}
-	server, err = Mount(c.Config, service, svc.Actor{TenantID: c.TenantID, PrincipalID: c.PrincipalID})
+	server, err := Mount(c.Config, service, svc.Actor{TenantID: c.TenantID, PrincipalID: c.PrincipalID})
 	if err != nil {
 		return err
 	}
-	return server.Serve(startup)
+	if err := startup.Err(); err != nil {
+		return err
+	}
+	cancelStartup()
+	return server.Serve(ctx)
 }
 
 func writeError(w http.ResponseWriter, r *http.Request, err error) {
@@ -218,24 +199,5 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		}
 	default:
 		web.DependencyUnavailable(w)
-	}
-}
-
-func errorOutcome(err error) local.OperationOutcome {
-	switch {
-	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
-		return local.OutcomeUnknown
-	case errors.Is(err, idempotency.ErrMismatch):
-		return local.OutcomeMismatch
-	case errors.Is(err, svc.ErrForbidden):
-		return local.OutcomeDenied
-	case errors.Is(err, svc.ErrDependencyTimeout), errors.Is(err, context.DeadlineExceeded):
-		return local.OutcomeTimeout
-	case errors.Is(err, context.Canceled):
-		return local.OutcomeCanceled
-	case errors.Is(err, svc.ErrDependencyUnavailable), errors.Is(err, postgres.ErrTarget):
-		return local.OutcomeUnavailable
-	default:
-		return local.OutcomeAborted
 	}
 }

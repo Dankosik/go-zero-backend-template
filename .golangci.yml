@@ -94,7 +94,7 @@ linters:
             - pkg: github.com/prometheus/client_golang
               desc: "use OpenTelemetry metrics; importing client_golang/api also pulls banned json-iterator/go via !go1.27 build tags"
             - pkg: go.uber.org/zap
-              desc: "use structured logx"
+              desc: "use structured log/slog"
             - pkg: go.uber.org/multierr
               desc: "use errors.Join"
             - pkg: go.uber.org/atomic
@@ -127,24 +127,12 @@ linters:
           msg: "use an explicit *http.Client or *http.Server with bounded timeouts, explicit mux, and verified TLS"
         - pattern: '^log\.(Print|Printf|Println|Fatal|Fatalf|Fatalln|Panic|Panicf|Panicln|Output|SetOutput|SetFlags|SetPrefix)$'
           pkg: '^log$'
-          msg: "use structured logx instead of standard log"
-        - pattern: '^slog\.(Debug|Info|Warn|Error|Log)(Context|Attrs)?$'
-          pkg: '^log/slog$'
-          msg: "use structured logx instead of log/slog"
+          msg: "use structured log/slog instead of standard log"
         - pattern: '^fmt\.Print(f|ln)?$'
           pkg: '^fmt$'
-          msg: "use structured logx instead of stdout fmt.Print*"
+          msg: "use structured log/slog instead of stdout fmt.Print*"
         - pattern: '^print(ln)?$'
-          msg: "use structured logx instead of built-in print/println"
-        - pattern: '^(logx\.)?(Debug|Info|Error|Slow|Stat)f$'
-          pkg: '^github\.com/zeromicro/go-zero/core/logx$'
-          msg: "use structured logx messages with logx.Field instead of format strings"
-        - pattern: '^httpx\.(OkJson|WriteJson|Error)(Ctx)?$'
-          pkg: '^github\.com/zeromicro/go-zero/rest/httpx$'
-          msg: "use web.JSON, web.Problem, or web.Error for buffered encoding/json/v2 responses and RFC 9457 error handling"
-        - pattern: '^logx\.(NewWriter|SetWriter|Reset)$'
-          pkg: '^github\.com/zeromicro/go-zero/core/logx$'
-          msg: "use safelog.Install or safelog.InstallStderr instead of bypassing safelog"
+          msg: "use structured log/slog instead of built-in print/println"
         - pattern: '^os\.Is(Not)?Exist$|^os\.IsPermission$|^os\.IsTimeout$'
           pkg: '^os$'
           msg: "use errors.Is with fs.ErrNotExist, fs.ErrExist, fs.ErrPermission, or os.ErrDeadlineExceeded"
@@ -292,16 +280,9 @@ linters:
     generated: strict
     rules:
       - linters:
-          - staticcheck
-        text: 'SA5008: invalid appearance of unknown `optional` tag option'
-      - linters:
           - errcheck
         path: _test\.go$
         text: Close|Stop|RemoveAll|Serve|Signal|Kill|Wait
-      - linters:
-          - errcheck
-        path: internal/platform/web/server\.go$
-        text: limit\.Return
       - linters:
           - gosec
         path: (_test\.go$|^tests/|/integration/)
@@ -323,16 +304,8 @@ linters:
         text: fmt\.Print
       - linters:
           - forbidigo
-        path: (_test\.go$|^tests/)
-        text: (httpx\.(OkJson|WriteJson|Error)|logx\.(NewWriter|SetWriter|Reset))
-      - linters:
-          - forbidigo
         path: (_test\.go$|^tests/|/integration/)
         text: (uuid\.Must|netip\.MustParse)
-      - linters:
-          - forbidigo
-        path: ^internal/platform/runtime/safelog/
-        text: logx\.(NewWriter|SetWriter|Reset)
       - linters:
           - forbidigo
         path: (_test\.go$|^tests/|/integration/|^internal/platform/postgres/pool\.go$)
@@ -353,6 +326,9 @@ linters:
           - revive
         path: (_test\.go$|^tests/)
         text: (argument-limit|function-result-limit|confusing-results|unexported-return)
+      - linters:
+          - contextcheck
+        text: 'ParseTraceparent` should pass the context parameter'
 formatters:
   enable:
     - gci

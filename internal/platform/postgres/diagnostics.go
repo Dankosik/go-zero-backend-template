@@ -5,43 +5,19 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"time"
 
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/logx"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
-
-	"example.com/backend/internal/platform/runtime/otelcache"
 )
 
 const dbScopeName = "example.com/backend/internal/platform/postgres"
-
-type dbMetrics struct {
-	operations    metric.Int64Counter
-	duration      metric.Float64Histogram
-	commitOutcome metric.Int64Counter
-}
-
-var cachedDBMetrics otelcache.Cache[dbMetrics]
-
-func dbInstruments() dbMetrics {
-	return cachedDBMetrics.Get(dbScopeName, func(meter metric.Meter) dbMetrics {
-		operations, _ := meter.Int64Counter("db_operations_total")
-		duration, _ := meter.Float64Histogram("db_operation_duration_seconds",
-			metric.WithExplicitBucketBoundaries(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5))
-		commitOutcome, _ := meter.Int64Counter("db_commit_outcomes_total")
-		return dbMetrics{
-			operations:    operations,
-			duration:      duration,
-			commitOutcome: commitOutcome,
-		}
-	})
-}
 
 type Kind uint8
 
@@ -234,23 +210,33 @@ func Observe(ctx context.Context, pool *pgxpool.Pool, obs Observation) {
 		return
 	}
 	stat := pool.Stat()
-	m := dbInstruments()
+	meter := otel.GetMeterProvider().Meter(dbScopeName)
+	operations, _ := meter.Int64Counter("db_operations_total")
+	duration, _ := meter.Float64Histogram("db_operation_duration_seconds",
+		metric.WithExplicitBucketBoundaries(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5))
 	attrs := []attribute.KeyValue{
 		attribute.String("db.phase", obs.Phase),
 		attribute.String("db.outcome", obs.Outcome),
 		attribute.String("db.cause", obs.Cause),
 	}
-	m.operations.Add(ctx, 1, metric.WithAttributes(attrs...))
-	m.duration.Record(ctx, obs.Elapsed.Seconds(), metric.WithAttributes(attrs...))
+	operations.Add(ctx, 1, metric.WithAttributes(attrs...))
+	duration.Record(ctx, obs.Elapsed.Seconds(), metric.WithAttributes(attrs...))
 	if obs.Phase == "commit" {
-		m.commitOutcome.Add(ctx, 1, metric.WithAttributes(attribute.String("db.outcome", obs.Outcome)))
+		commitOutcome, _ := meter.Int64Counter("db_commit_outcomes_total")
+		commitOutcome.Add(ctx, 1, metric.WithAttributes(attribute.String("db.outcome", obs.Outcome)))
 	}
-	logx.WithContext(ctx).WithDuration(obs.Elapsed).Infow(obs.Message,
-		logx.Field("phase", obs.Phase), logx.Field("outcome", obs.Outcome), logx.Field("cause", obs.Cause),
-		logx.Field("acquired", stat.AcquiredConns()), logx.Field("idle", stat.IdleConns()),
-		logx.Field("constructing", stat.ConstructingConns()), logx.Field("max", stat.MaxConns()),
-		logx.Field("canceled_acquires", stat.CanceledAcquireCount()),
-		logx.Field("empty_wait_ms", stat.EmptyAcquireWaitTime().Milliseconds()))
+	slog.InfoContext(ctx, obs.Message,
+		slog.String("phase", obs.Phase),
+		slog.String("outcome", obs.Outcome),
+		slog.String("cause", obs.Cause),
+		slog.Duration("duration", obs.Elapsed),
+		slog.Int("acquired", int(stat.AcquiredConns())),
+		slog.Int("idle", int(stat.IdleConns())),
+		slog.Int("constructing", int(stat.ConstructingConns())),
+		slog.Int("max", int(stat.MaxConns())),
+		slog.Int64("canceled_acquires", stat.CanceledAcquireCount()),
+		slog.Int64("empty_wait_ms", stat.EmptyAcquireWaitTime().Milliseconds()),
+	)
 }
 
 func ObservePool(pool *pgxpool.Pool, role string) func() {

@@ -16,7 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
-	"go.yaml.in/yaml/v2"
+	"go.yaml.in/yaml/v3"
 
 	orders "example.com/backend/examples/messaging/orders/integration"
 	"example.com/backend/internal/platform/jetstream"

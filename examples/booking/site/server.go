@@ -8,7 +8,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/rest"
 
 	"example.com/backend/examples/booking/internal/handler"
 	"example.com/backend/examples/booking/internal/svc"
@@ -40,7 +39,17 @@ func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpoo
 	if err != nil {
 		return nil, err
 	}
-	server, err := web.NewNoStore("booking", c, func(ctx context.Context) bool {
+	service := &svc.ServiceContext{Pool: pool, Customer: func(ctx context.Context) (uuid.UUID, error) {
+		id, ok := browser.AccountID(ctx)
+		if !ok {
+			return uuid.Nil(), identity.ErrInvalid
+		}
+		return id, nil
+	}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/reservations/{id}", handler.GetReservationHandler(service))
+	mux.HandleFunc("GET /v1/reservations/count", handler.CountHandler(service))
+	return web.New(c.Server(), auth.Handler(mux), web.WithNoStore(), web.WithReady(func(ctx context.Context) bool {
 		if !browser.Ready(ctx, pool) {
 			return false
 		}
@@ -50,29 +59,5 @@ func New(c local.Config, cfg browser.Config, trust *identity.Trust, pool *pgxpoo
 		}
 		_, err := pool.Exec(ctx, svc.ReservationProjection)
 		return err == nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	auth.Register(server.Routes)
-	service := &svc.ServiceContext{Pool: pool, Customer: func(ctx context.Context) (uuid.UUID, error) {
-		id, ok := browser.AccountID(ctx)
-		if !ok {
-			return uuid.Nil(), identity.ErrInvalid
-		}
-		return id, nil
-	}}
-	server.Routes.AddRoutes([]rest.Route{
-		{
-			Method:  http.MethodGet,
-			Path:    "/v1/reservations/:id",
-			Handler: handler.GetReservationHandler(service),
-		},
-		{
-			Method:  http.MethodGet,
-			Path:    "/v1/reservations/count",
-			Handler: handler.CountHandler(service),
-		},
-	})
-	return server, nil
+	}))
 }

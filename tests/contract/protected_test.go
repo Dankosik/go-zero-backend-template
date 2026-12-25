@@ -1,6 +1,7 @@
 package contract_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -8,10 +9,12 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -22,42 +25,82 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v7"
-	"github.com/zeromicro/go-zero/core/proc"
-	"github.com/zeromicro/go-zero/rest"
-	"github.com/zeromicro/go-zero/rest/pathvar"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
 	"example.com/backend/internal/platform/identity/bearer"
 	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/runtime/oteltest"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
 	"example.com/backend/internal/platform/web"
 	"example.com/backend/tests/fixtures/mtls"
 	"example.com/backend/tests/fixtures/oidc"
 	"example.com/backend/tests/fixtures/probe"
 )
 
-func testAuth(ready func(context.Context) bool, authenticate func(*http.Request) (*http.Request, error)) web.Auth {
-	var mw rest.Middleware
-	if authenticate != nil {
-		mw = func(next http.HandlerFunc) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				authenticated, err := authenticate(r)
-				switch {
-				case errors.Is(err, web.ErrTrust):
-					web.Problem(w, http.StatusServiceUnavailable)
-				case err != nil:
-					web.Problem(w, http.StatusInternalServerError)
-				case authenticated == nil:
-					w.Header().Set("WWW-Authenticate", "Bearer")
-					web.Problem(w, http.StatusUnauthorized)
-				default:
-					next(w, authenticated)
-				}
-			}
-		}
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return bytes.Clone(b.buf.Bytes())
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func captureLogs(t testing.TB) *syncLogBuffer {
+	t.Helper()
+	buf := &syncLogBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
+
+func discardLogs(t testing.TB) {
+	t.Helper()
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(io.Discard))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+}
+
+func testAuthMiddleware(authenticate func(*http.Request) (*http.Request, error)) func(http.Handler) http.Handler {
+	if authenticate == nil {
+		return nil
 	}
-	return web.Auth{Ready: ready, Middleware: mw}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authenticated, err := authenticate(r)
+			switch {
+			case errors.Is(err, web.ErrTrust):
+				web.Problem(w, http.StatusServiceUnavailable)
+			case err != nil:
+				web.Problem(w, http.StatusInternalServerError)
+			case authenticated == nil:
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				web.Problem(w, http.StatusUnauthorized)
+			default:
+				defer func() {
+					if r.Pattern == "" && authenticated.Pattern != "" {
+						r.Pattern = authenticated.Pattern
+					}
+				}()
+				next.ServeHTTP(w, authenticated)
+			}
+		})
+	}
 }
 
 func protectedSettings(t *testing.T) (local.Server, web.TLS) {
@@ -72,41 +115,48 @@ func protectedSettings(t *testing.T) (local.Server, web.TLS) {
 
 func TestProtectedStartup(t *testing.T) {
 	c, files := protectedSettings(t)
-	unready := testAuth(func(context.Context) bool { return false }, func(r *http.Request) (*http.Request, error) { return r, nil })
-	for _, invalid := range []web.Auth{{}, {Ready: unready.Ready}, {Middleware: unready.Middleware}, unready} {
-		if s, err := web.NewProtected(t.Context(), "unready", c, files, invalid, nil); s != nil || !errors.Is(err, web.ErrTrust) {
+	unreadyMW := testAuthMiddleware(func(r *http.Request) (*http.Request, error) { return r, nil })
+	unreadyCheck := func(context.Context) bool { return false }
+	for _, invalid := range []struct {
+		mw    func(http.Handler) http.Handler
+		ready func(context.Context) bool
+	}{
+		{},
+		{ready: unreadyCheck},
+		{mw: unreadyMW},
+		{mw: unreadyMW, ready: unreadyCheck},
+	} {
+		if s, err := web.NewWithAuth(t.Context(), c, http.NotFoundHandler(), invalid.mw, invalid.ready, web.WithTLS(files)); s != nil || !errors.Is(err, web.ErrTrust) {
 			t.Errorf("missing or unready verifier did not block startup: (%v, %v)", s, err)
 		}
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	auth := testAuth(
-		func(got context.Context) bool {
-			cancel()
-			if got.Err() != context.Canceled {
-				t.Error("verifier did not receive startup cancellation")
-			}
-			return false
-		},
-		func(r *http.Request) (*http.Request, error) { return r, nil },
-	)
-	if s, err := web.NewProtected(ctx, "canceled", c, files, auth, nil); s != nil || !errors.Is(err, context.Canceled) {
+	mw := testAuthMiddleware(func(r *http.Request) (*http.Request, error) { return r, nil })
+	cancelReady := func(got context.Context) bool {
+		cancel()
+		if got.Err() != context.Canceled {
+			t.Error("verifier did not receive startup cancellation")
+		}
+		return false
+	}
+	if s, err := web.NewWithAuth(ctx, c, http.NotFoundHandler(), mw, cancelReady, web.WithTLS(files)); s != nil || !errors.Is(err, context.Canceled) {
 		t.Errorf("cancellation during verification returned %v", err)
 	}
-	auth.Ready = func(context.Context) bool { t.Error("called verifier after startup deadline"); return true }
+	neverReady := func(context.Context) bool { t.Error("called verifier after startup deadline"); return true }
 	expired, stop := context.WithTimeout(t.Context(), 0)
 	defer stop()
-	if s, err := web.NewProtected(expired, "expired", c, files, auth, nil); s != nil || !errors.Is(err, context.DeadlineExceeded) {
+	if s, err := web.NewWithAuth(expired, c, http.NotFoundHandler(), mw, neverReady, web.WithTLS(files)); s != nil || !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("expired startup returned %v", err)
 	}
-	auth.Ready = func(context.Context) bool { return true }
+	alwaysReady := func(context.Context) bool { return true }
 	for _, offset := range []time.Duration{-2 * time.Hour, 2 * time.Hour} {
 		dir := t.TempDir()
 		if err := mtls.WriteServer(dir, "server.test", time.Now().Add(offset)); err != nil {
 			t.Fatal(err)
 		}
 		invalid := web.TLS{CertFile: dir + "/server.pem", KeyFile: dir + "/server.key"}
-		if s, err := web.NewProtected(t.Context(), "invalid", c, invalid, auth, nil); s != nil || !errors.Is(err, web.ErrTrust) {
+		if s, err := web.NewWithAuth(t.Context(), c, http.NotFoundHandler(), mw, alwaysReady, web.WithTLS(invalid)); s != nil || !errors.Is(err, web.ErrTrust) {
 			t.Errorf("accepted server identity with time offset %v", offset)
 		}
 	}
@@ -115,7 +165,7 @@ func TestProtectedStartup(t *testing.T) {
 		{ListenOn: c.ListenOn, TimeoutMillis: 5000, MaxBytes: 4096, MaxConcurrent: 1, ShutdownWaitMillis: 7049},
 		{ListenOn: "127.0.0.1:0", TimeoutMillis: 1000, MaxBytes: 4096, MaxConcurrent: 1, ShutdownWaitMillis: 5000},
 	} {
-		if s, err := web.NewProtected(t.Context(), "invalid", invalid, files, auth, nil); s != nil || err == nil {
+		if s, err := web.NewWithAuth(t.Context(), invalid, http.NotFoundHandler(), mw, alwaysReady, web.WithTLS(files)); s != nil || err == nil {
 			t.Errorf("invalid HTTPS settings accepted: %+v", invalid)
 		}
 	}
@@ -125,33 +175,27 @@ func TestProtectedRoutingFailures(t *testing.T) {
 	c, files := protectedSettings(t)
 	checks, readyCalls := 0, 0
 	ready := true
-	auth := testAuth(
-		func(context.Context) bool {
-			readyCalls++
-			return ready
-		},
-		func(r *http.Request) (*http.Request, error) {
-			checks++
-			if r.Header.Get("Authorization") == "Bearer panic" {
-				panic(marker)
-			}
-			if _, ok := r.Context().Deadline(); !ok || !trace.SpanContextFromContext(r.Context()).IsValid() {
-				t.Error("authentication lost the request deadline or server span")
-			}
-			if r.Header.Get("Authorization") == "Bearer "+marker {
-				return r, nil
-			}
-			return nil, nil
-		},
-	)
-	s, err := web.NewProtected(t.Context(), "protected", c, files, auth, nil)
-	if err != nil {
-		t.Fatal(err)
+	mw := testAuthMiddleware(func(r *http.Request) (*http.Request, error) {
+		checks++
+		if r.Header.Get("Authorization") == "Bearer panic" {
+			panic(marker)
+		}
+		if _, ok := r.Context().Deadline(); !ok || !trace.SpanContextFromContext(r.Context()).IsValid() {
+			t.Error("authentication lost the request deadline or server span")
+		}
+		if r.Header.Get("Authorization") == "Bearer "+marker {
+			return r, nil
+		}
+		return nil, nil
+	})
+	readyCheck := func(context.Context) bool {
+		readyCalls++
+		return ready
 	}
-	logs := safelogtest.CaptureRaw(t)
+	logs := captureLogs(t)
 	recorder := oteltest.RecordSpans(t)
 
-	var routes *rest.Serverless
+	var s *web.Server
 	requests := 0
 	check := func(method, path string, authorized bool, status int, allow string) {
 		t.Helper()
@@ -161,7 +205,7 @@ func TestProtectedRoutingFailures(t *testing.T) {
 			r.Header.Set("Authorization", "Bearer "+marker)
 		}
 		w := httptest.NewRecorder()
-		routes.Serve(w, r)
+		s.ServeHTTP(w, r)
 		challenge := ""
 		if status == http.StatusUnauthorized {
 			challenge = "Bearer"
@@ -176,7 +220,8 @@ func TestProtectedRoutingFailures(t *testing.T) {
 		}
 	}
 	entries := 0
-	s.Routes.AddRoute(rest.Route{Method: "GET", Path: "/items/:id", Handler: func(w http.ResponseWriter, _ *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /items/{id}", func(w http.ResponseWriter, _ *http.Request) {
 		entries++
 		before := checks
 		check("POST", "/items/7", true, 503, "")
@@ -186,18 +231,32 @@ func TestProtectedRoutingFailures(t *testing.T) {
 			t.Error("saturated requests or liveness reached the verifier")
 		}
 		w.WriteHeader(http.StatusNoContent)
-	}})
-	routes, err = rest.NewServerless(s.Routes)
+	})
+	var err error
+	s, err = web.NewWithAuth(t.Context(), c, mux, mw, readyCheck, web.WithTLS(files))
 	if err != nil {
 		t.Fatal(err)
 	}
 	startupReady := readyCalls
 	check("GET", "/items/7", false, 401, "")
-	if spans := recorder.Ended(); len(spans) != 1 || spans[0].Name() != "/items/:id" {
-		t.Error("matched denial lost its route span")
+	if spans := recorder.Ended(); len(spans) != 1 || spans[0].Name() != "GET unmatched" {
+		t.Errorf("unauthenticated denial span = %v, want single GET unmatched span", spans)
 	}
 	check("POST", "/livez", false, 401, "")
+	beforeMatchSpan := len(recorder.Ended())
 	check("GET", "/items/7", true, 204, "")
+	matchedSpans := recorder.Ended()[beforeMatchSpan:]
+	sawItemRoute := false
+	for _, sp := range matchedSpans {
+		for _, a := range sp.Attributes() {
+			if a.Key == attribute.Key("http.route") && a.Value.AsString() == "/items/{id}" {
+				sawItemRoute = true
+			}
+		}
+	}
+	if !sawItemRoute {
+		t.Error("authorized route did not record http.route=/items/{id}")
+	}
 	if checks != 3 || readyCalls != startupReady {
 		t.Errorf("got %d verifications and %d ready probes before /readyz", checks, readyCalls-startupReady)
 	}
@@ -212,7 +271,7 @@ func TestProtectedRoutingFailures(t *testing.T) {
 		panicRequest := httptest.NewRequestWithContext(t.Context(), method, "/items/7", nil)
 		panicRequest.Header.Set("Authorization", "Bearer panic")
 		reply := httptest.NewRecorder()
-		routes.Serve(reply, panicRequest)
+		s.ServeHTTP(reply, panicRequest)
 		if entries != 1 || reply.Code != 500 || reply.Result().Header.Get("Allow") != "" || reply.Result().Header.Get("Traceparent") == "" ||
 			!strings.Contains(reply.Body.String(), `"code":"internal"`) ||
 			strings.Contains(reply.Body.String(), marker) || strings.Contains(logs.String(), marker) {
@@ -221,7 +280,7 @@ func TestProtectedRoutingFailures(t *testing.T) {
 		var event struct {
 			Status int    `json:"status"`
 			Code   string `json:"code"`
-			Span   string `json:"span"`
+			Span   string `json:"span_id"`
 			Panic  bool   `json:"panic"`
 		}
 		spans := recorder.Ended()[spanStart:]
@@ -255,28 +314,21 @@ func TestTermBeforeServing(t *testing.T) {
 		return
 	}
 	c, files := protectedSettings(t)
-	ctx, cancel := local.Startup(3 * time.Second)
+	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	startup, cancel := context.WithTimeout(runCtx, 3*time.Second)
 	defer cancel()
-	auth := testAuth(func(context.Context) bool { return true }, func(r *http.Request) (*http.Request, error) { return r, nil })
-	s, err := web.NewProtected(ctx, "stopping", c, files, auth, nil)
+	mw := testAuthMiddleware(func(r *http.Request) (*http.Request, error) { return r, nil })
+	s, err := web.NewWithAuth(startup, c, http.NotFoundHandler(), mw, func(context.Context) bool { return true }, web.WithTLS(files))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Routes.Stop()
-	stopped := make(chan struct{})
-	proc.AddShutdownListener(func() { close(stopped) })
-	interrupted := false
-	s.Routes.Use(func(next http.HandlerFunc) http.HandlerFunc {
-		if !interrupted {
-			interrupted = true
-			if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
-				t.Fatal(err)
-			}
-			<-stopped
-		}
-		return next
-	})
-	if err := s.Serve(ctx); !errors.Is(err, context.Canceled) || !interrupted {
+	cancel()
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	<-runCtx.Done()
+	if err := s.Serve(runCtx); !errors.Is(err, context.Canceled) {
 		t.Fatal("listener started after shutdown", err)
 	}
 }
@@ -286,6 +338,7 @@ func runProtectedDrainChild(t *testing.T) {
 	dir := os.Getenv("TEST_PROTECTED_DIR")
 	listenOn := os.Getenv("TEST_PROTECTED_LISTEN")
 	issuerURL := os.Getenv("TEST_PROTECTED_ISSUER")
+	slog.SetDefault(local.NewLogger(os.Stdout))
 	caPEM, err := os.ReadFile(filepath.Join(dir, "oidc-ca.pem"))
 	if err != nil {
 		t.Fatal(err)
@@ -311,70 +364,71 @@ func runProtectedDrainChild(t *testing.T) {
 		ListenOn: listenOn, TimeoutMillis: 3000, ShutdownWaitMillis: 6000, MaxConcurrent: 1, MaxBytes: 256,
 	}
 	files := web.TLS{CertFile: filepath.Join(dir, "server.pem"), KeyFile: filepath.Join(dir, "server.key")}
-	startup, cancel := local.Startup(3 * time.Second)
+	runCtx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	startup, cancel := context.WithTimeout(runCtx, 3*time.Second)
 	defer cancel()
-	s, err := web.NewProtected(startup, "protected-drain", srvCfg, files, auth, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Routes.Stop()
 
 	releaseFile := filepath.Join(dir, "release")
 	canceledFile := filepath.Join(dir, "canceled")
 	var writes atomic.Int32
-	s.Routes.AddRoutes([]rest.Route{
-		{Method: http.MethodGet, Path: "/v1/items/:id", Handler: func(w http.ResponseWriter, r *http.Request) {
-			caller, ok := identity.Caller(r.Context())
-			if !ok {
-				web.Problem(w, http.StatusInternalServerError)
-				return
-			}
-			web.JSON(w, http.StatusOK, map[string]string{"id": pathvar.Vars(r)["id"], "sub": caller.Subject}, "")
-		}},
-		{Method: http.MethodPost, Path: "/v1/items", Handler: func(w http.ResponseWriter, r *http.Request) {
-			caller, ok := identity.Caller(r.Context())
-			if !ok || !caller.HasScope("items.write") {
-				web.Problem(w, http.StatusForbidden)
-				return
-			}
-			var body struct {
-				Name string `json:"name"`
-			}
-			if !web.Decode(w, r, srvCfg.MaxBytes, &body) {
-				return
-			}
-			if body.Name == "" {
-				web.Problem(w, http.StatusBadRequest)
-				return
-			}
-			switch body.Name {
-			case "cancel":
-				_ = os.WriteFile(filepath.Join(dir, "entered-cancel"), []byte("cancel"), 0o600)
-				<-r.Context().Done()
-				if errors.Is(r.Context().Err(), context.Canceled) {
-					_ = os.WriteFile(canceledFile, []byte("1"), 0o600)
-				}
-				return
-			case "hold":
-				_ = os.WriteFile(filepath.Join(dir, "entered-hold"), []byte("hold"), 0o600)
-				waiting := errors.New("waiting for release")
-				if _, err := backoff.Retry(r.Context(), func() (struct{}, error) {
-					if _, err := os.Stat(releaseFile); err == nil {
-						return struct{}{}, nil
-					}
-					return struct{}{}, waiting
-				}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
-					return
-				}
-			case "timeout":
-				<-r.Context().Done()
-				return
-			}
-			n := writes.Add(1)
-			web.JSON(w, http.StatusCreated, map[string]any{"name": body.Name, "writes": n}, "/v1/items/"+body.Name)
-		}},
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/items/{id}", func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := identity.Caller(r.Context())
+		if !ok {
+			web.Problem(w, http.StatusInternalServerError)
+			return
+		}
+		web.JSON(w, http.StatusOK, map[string]string{"id": r.PathValue("id"), "sub": caller.Subject}, "")
 	})
-	if err := s.Serve(startup); err != nil {
+	mux.HandleFunc("POST /v1/items", func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := identity.Caller(r.Context())
+		if !ok || !caller.HasScope("items.write") {
+			web.Problem(w, http.StatusForbidden)
+			return
+		}
+		var body struct {
+			Name string `json:"name"`
+		}
+		if !web.Decode(w, r, srvCfg.MaxBytes, &body) {
+			return
+		}
+		if body.Name == "" {
+			web.Problem(w, http.StatusBadRequest)
+			return
+		}
+		switch body.Name {
+		case "cancel":
+			_ = os.WriteFile(filepath.Join(dir, "entered-cancel"), []byte("cancel"), 0o600)
+			<-r.Context().Done()
+			if errors.Is(r.Context().Err(), context.Canceled) {
+				_ = os.WriteFile(canceledFile, []byte("1"), 0o600)
+			}
+			return
+		case "hold":
+			_ = os.WriteFile(filepath.Join(dir, "entered-hold"), []byte("hold"), 0o600)
+			waiting := errors.New("waiting for release")
+			if _, err := backoff.Retry(r.Context(), func() (struct{}, error) {
+				if _, err := os.Stat(releaseFile); err == nil {
+					return struct{}{}, nil
+				}
+				return struct{}{}, waiting
+			}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(0)); err != nil {
+				return
+			}
+		case "timeout":
+			<-r.Context().Done()
+			return
+		}
+		n := writes.Add(1)
+		web.JSON(w, http.StatusCreated, map[string]any{"name": body.Name, "writes": n}, "/v1/items/"+body.Name)
+	})
+	s, err := web.NewWithAuth(startup, srvCfg, mux, auth, func(ctx context.Context) bool { return trust.Ready(ctx) == nil }, web.WithTLS(files))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if err := s.Serve(runCtx); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -530,7 +584,7 @@ func (e *protectedDrainEnv) verifyAuthAndStatusMatrix(t *testing.T) {
 		{http.MethodDelete, "/v1/items/1", "", "", "", 401, "", "Bearer"},
 		{http.MethodPost, "/v1/items", e.readTok, "application/json", `{"name":"a"}`, 403, "", ""},
 		{http.MethodGet, "/v1/missing", e.readTok, "", "", 404, "", ""},
-		{http.MethodDelete, "/v1/items/1", e.readTok, "", "", 405, "GET", ""},
+		{http.MethodDelete, "/v1/items/1", e.readTok, "", "", 405, "GET, HEAD", ""},
 	} {
 		st, h, raw := e.doReq(t, t.Context(), tc.method, tc.path, tc.tok, tc.ctype, tc.body)
 		if st != tc.want || h.Get("Cache-Control") != "no-store" || h.Get("Allow") != tc.allow || h.Get("WWW-Authenticate") != tc.challenge || h.Get("Location") != "" {

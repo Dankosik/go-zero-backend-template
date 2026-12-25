@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json/v2"
 	"errors"
+	"log/slog"
 	"math"
 	"math/rand/v2"
 	"net"
@@ -13,9 +14,6 @@ import (
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
-	"github.com/zeromicro/go-zero/core/logx"
-	"github.com/zeromicro/go-zero/core/proc"
-	"github.com/zeromicro/go-zero/core/syncx"
 	"golang.org/x/time/rate"
 
 	local "example.com/backend/internal/platform/runtime"
@@ -46,6 +44,7 @@ type Policy struct {
 	MaxInFlight  int
 	SourceRate   rate.Limit
 	SourceBurst  int
+	Draining     func() bool
 }
 
 type Codec[T any] struct {
@@ -64,7 +63,7 @@ type Cache[T any] struct {
 	getBudget    time.Duration
 	sourceBudget time.Duration
 	updateBudget time.Duration
-	slots        syncx.Limit
+	slots        chan struct{}
 	starts       *rate.Limiter
 	format       int
 	validate     func(key string, value T) bool
@@ -91,6 +90,10 @@ func New[T any](client *goredis.Client, policy Policy, codec Codec[T]) (*Cache[T
 	if limitMS < 1 {
 		return nil, ErrConfig
 	}
+	draining := policy.Draining
+	if draining == nil {
+		draining = func() bool { return false }
+	}
 	return &Cache[T]{
 		initialized:  true,
 		client:       client,
@@ -102,11 +105,11 @@ func New[T any](client *goredis.Client, policy Policy, codec Codec[T]) (*Cache[T
 		getBudget:    policy.GetBudget,
 		sourceBudget: policy.SourceBudget,
 		updateBudget: policy.UpdateBudget,
-		slots:        syncx.NewLimit(policy.MaxInFlight),
+		slots:        make(chan struct{}, policy.MaxInFlight),
 		starts:       rate.NewLimiter(policy.SourceRate, policy.SourceBurst),
 		format:       codec.Format,
 		validate:     codec.Validate,
-		draining:     processDraining,
+		draining:     draining,
 	}, nil
 }
 
@@ -162,11 +165,11 @@ func (c *Cache[T]) Get(
 	if err := checkAccess(ctx, authorize); err != nil {
 		return zero, false, err
 	}
-	if !c.slots.TryBorrow() {
+	if !c.tryAcquireSlot() {
 		c.event(ctx, start, "display_capacity")
 		return zero, false, ErrUnavailable
 	}
-	defer func() { _ = c.slots.Return() }()
+	defer c.releaseSlot()
 
 	attempt, err := c.tryCache(ctx, start, key, authorize)
 	if err != nil || attempt.hit {
@@ -265,11 +268,11 @@ func (c *Cache[T]) Invalidate(ctx context.Context, key string) {
 		return
 	}
 	start := time.Now()
-	if !c.cacheAllowed(ctx, c.updateBudget) || !c.slots.TryBorrow() {
+	if !c.cacheAllowed(ctx, c.updateBudget) || !c.tryAcquireSlot() {
 		c.event(ctx, start, "cache_del_skipped")
 		return
 	}
-	defer func() { _ = c.slots.Return() }()
+	defer c.releaseSlot()
 	del, cancel := context.WithTimeout(ctx, c.updateBudget)
 	defer cancel()
 	if c.client.Del(del, key).Err() != nil || del.Err() != nil {
@@ -377,7 +380,10 @@ func (c *Cache[T]) cacheAllowed(ctx context.Context, cost time.Duration) bool {
 }
 
 func (c *Cache[T]) event(ctx context.Context, start time.Time, outcome string) {
-	logx.WithContext(ctx).WithDuration(time.Since(start)).Infow(c.operation, logx.Field("outcome", outcome))
+	slog.InfoContext(ctx, c.operation,
+		slog.String("outcome", outcome),
+		slog.Duration("duration", time.Since(start)),
+	)
 }
 
 func fresh(sampleMS, nowMS, limitMS int64) bool {
@@ -393,13 +399,17 @@ func hasBudget(ctx context.Context, cost time.Duration) bool {
 	return remaining >= local.CallerReserve && remaining-local.CallerReserve >= cost
 }
 
-func processDraining() bool {
+func (c *Cache[T]) tryAcquireSlot() bool {
 	select {
-	case <-proc.Done():
+	case c.slots <- struct{}{}:
 		return true
 	default:
 		return false
 	}
+}
+
+func (c *Cache[T]) releaseSlot() {
+	<-c.slots
 }
 
 func isBufferTooSmall(err error) bool {

@@ -3,9 +3,11 @@ package tlsroots
 import (
 	"crypto/x509"
 	"errors"
-	"io"
-	"os"
+
+	"example.com/backend/internal/platform/regfile"
 )
+
+const maxBundleBytes int64 = 4 << 20
 
 var (
 	ErrNotRegular = errors.New("CA file must be a regular file")
@@ -17,27 +19,11 @@ func LoadFile(path string) (*x509.CertPool, error) {
 	if path == "" {
 		return nil, ErrInvalid
 	}
-	info, err := os.Stat(path)
+	pemBytes, err := regfile.Read(path, maxBundleBytes)
 	if err != nil {
-		return nil, ErrRead
-	}
-	if !info.Mode().IsRegular() {
-		return nil, ErrNotRegular
-	}
-	f, err := os.Open(path) //nolint:gosec // G304: operator-configured CA bundle path
-	if err != nil {
-		return nil, ErrRead
-	}
-	defer func() { _ = f.Close() }()
-	info, err = f.Stat()
-	if err != nil {
-		return nil, ErrRead
-	}
-	if !info.Mode().IsRegular() {
-		return nil, ErrNotRegular
-	}
-	pemBytes, err := io.ReadAll(io.LimitReader(f, info.Size()+1))
-	if err != nil || int64(len(pemBytes)) != info.Size() {
+		if errors.Is(err, regfile.ErrNotRegular) {
+			return nil, ErrNotRegular
+		}
 		return nil, ErrRead
 	}
 	roots := x509.NewCertPool()

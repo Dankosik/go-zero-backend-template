@@ -53,7 +53,7 @@ func NewServer(c local.Server, tls peer.TLS, profile Profile, rates ratesv1.Rate
 	if err != nil {
 		return nil, err
 	}
-	return peer.NewTLSServer("rates", c, tls, guard.AllowedPeers(), func(g *grpc.Server) {
+	return peer.NewTLSServer(c, tls, guard.AllowedPeers(), func(g *grpc.Server) {
 		ratesv1.RegisterRatesServiceServer(g, rates)
 	}, peer.WithUnaryInterceptors(guard.UnaryServerInterceptor()), peer.WithReadiness(func(ctx context.Context) bool {
 		return profile.GetRate != RequiresUser || profile.Trust.Ready(ctx) == nil

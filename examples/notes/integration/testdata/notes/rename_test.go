@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"log/slog"
 	"os"
 	"slices"
 	"strings"
@@ -17,7 +18,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/zeromicro/go-zero/core/logx"
 
 	"example.com/backend/internal/platform/postgres"
 )
@@ -269,8 +269,9 @@ func (e *rollbackEnv) verifyAcquireTimeoutAndCommitReserve(t *testing.T, ctx con
 		call, stop := context.WithCancel(ctx)
 		defer stop()
 		logs := phaseLog{cancelAfter: "acquire", cancel: stop}
-		defer logx.SetWriter(logx.Reset())
-		logx.SetWriter(logx.NewWriter(&logs))
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+		defer slog.SetDefault(prev)
 		note, err := e.notes.Get(call, 1)
 		events := logs.snapshot()
 		if !errors.Is(err, context.Canceled) || note != (Note{}) || e.pool.Stat().AcquiredConns() != 0 ||
@@ -298,8 +299,9 @@ func (e *rollbackEnv) verifyScopedReceipts(t *testing.T, ctx context.Context) {
 		call, stop := context.WithCancel(ctx)
 		defer stop()
 		logs := phaseLog{cancelAfter: "write", cancel: stop}
-		defer logx.SetWriter(logx.Reset())
-		logx.SetWriter(logx.NewWriter(&logs))
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+		defer slog.SetDefault(prev)
 		got, err := e.notes.Rename(call, Edit{ID: 60, Actor: 7, Expected: 1, Op: [16]byte{62}, Title: "pending"})
 		events := logs.snapshot()
 		if !errors.Is(err, context.Canceled) || got != (EditResult{}) || !e.trace.snapshot().rolledBack ||

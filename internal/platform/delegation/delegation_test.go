@@ -1,19 +1,23 @@
 package delegation_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	health "google.golang.org/grpc/health/grpc_health_v1"
@@ -27,8 +31,40 @@ import (
 	"example.com/backend/internal/platform/peer/peertest"
 	"example.com/backend/internal/platform/peer/rpcclient"
 	"example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog/safelogtest"
+	"example.com/backend/internal/platform/runtime/oteltest"
 )
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncLogBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
+func captureLogs(t testing.TB) *syncLogBuffer {
+	t.Helper()
+	buf := &syncLogBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(buf))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
 
 func TestNewServerAndExchangerValidation(t *testing.T) {
 	trust := bearertest.NewTrustServer(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -126,6 +162,22 @@ func TestNewServerAndExchangerValidation(t *testing.T) {
 	if strings.Contains(fmt.Sprintf("%v %+v %#v", ex, ex, ex), exchangerSecret) {
 		t.Fatal("Exchanger leaked secret in formatting")
 	}
+	var logBuf bytes.Buffer
+	var nilEx *delegation.Exchanger
+	local.NewLogger(&logBuf).Info("delegation_redaction",
+		slog.Any("ex", ex),
+		slog.Any("nil_ex", nilEx),
+		slog.Any("cfg", delegation.ExchangerConfig{
+			ClientID: "portal-api", ClientSecret: exchangerSecret, Timeout: time.Second, MaxBytes: 4096,
+			Targets: map[string]delegation.Target{"inv": {Audience: "invitations-rpc"}},
+		}),
+	)
+	if !strings.Contains(logBuf.String(), `"ex":"[redacted]"`) ||
+		!strings.Contains(logBuf.String(), `"nil_ex":"[redacted]"`) ||
+		!strings.Contains(logBuf.String(), `"cfg":"[redacted]"`) ||
+		strings.Contains(logBuf.String(), exchangerSecret) {
+		t.Fatalf("delegation slog redaction failed: %s", logBuf.String())
+	}
 	if !ex.HasTarget("inv") || ex.HasTarget("missing") {
 		t.Fatal("HasTarget did not match configured targets")
 	}
@@ -205,7 +257,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	addr := l.Addr().String()
 	_ = l.Close()
 
-	srv, err := peer.NewTLSServer("target", local.Server{
+	srv, err := peer.NewTLSServer(local.Server{
 		ListenOn: addr, TimeoutMillis: 250, MaxBytes: 4096, MaxConcurrent: 4, ShutdownWaitMillis: 4000,
 	}, peertest.TLSFiles(dir, "server"), guard.AllowedPeers(), func(*grpc.Server) {}, peer.WithUnaryInterceptors(
 		guard.UnaryServerInterceptor(),
@@ -222,7 +274,7 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	logs := safelogtest.Capture(t)
+	logs := captureLogs(t)
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- srv.Serve(t.Context()) }()
 	t.Cleanup(func() {
@@ -311,18 +363,34 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 	unknownCtx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+unknownKeyRaw))
 
 	t.Run("receiver_jwks_outage", func(t *testing.T) {
+		reader := oteltest.RecordMetrics(t)
 		t.Cleanup(func() { iss.SetCertsHandler(nil) })
 		iss.Clock.Add(5)
 		iss.SetCertsHandler(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		})
+		logs.Reset()
 		var trailer metadata.MD
-		if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&trailer)); status.Code(err) != codes.Unavailable || !delegation.Uncommitted(trailer) {
+		if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&trailer)); status.Code(err) != codes.Unavailable || !peer.Uncommitted(trailer) {
 			t.Fatalf("receiver JWKS outage returned %v trailer=%v, want Unavailable+uncommitted", err, trailer)
+		}
+		var unavailableCount int64
+		for _, dp := range oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "auth_source_errors_total") {
+			if reason, ok := dp.Attributes.Value(attribute.Key("access.reason")); ok && reason.AsString() == "source_unavailable" {
+				unavailableCount += dp.Value
+			}
+		}
+		if unavailableCount != 1 {
+			t.Fatalf("auth_source_errors_total{access.reason=source_unavailable} = %d, want 1", unavailableCount)
+		}
+		outageLogs := logs.String()
+		if !strings.Contains(outageLogs, `"msg":"delegated authentication"`) || !strings.Contains(outageLogs, `"outcome":"source_unavailable"`) {
+			t.Fatalf("receiver JWKS outage missing delegated source_unavailable log: %s", outageLogs)
 		}
 	})
 
 	t.Run("receiver_jwks_timeout", func(t *testing.T) {
+		reader := oteltest.RecordMetrics(t)
 		t.Cleanup(func() { iss.SetCertsHandler(nil) })
 		iss.Clock.Add(5)
 		iss.SetCertsHandler(func(_ http.ResponseWriter, r *http.Request) {
@@ -333,11 +401,20 @@ func TestDelegationEndToEndOverMTLS(t *testing.T) {
 		})
 		logs.Reset()
 		var timeoutTrailer metadata.MD
-		if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&timeoutTrailer)); status.Code(err) != codes.DeadlineExceeded || !delegation.Uncommitted(timeoutTrailer) {
+		if _, err := portalClient.Check(unknownCtx, &health.HealthCheckRequest{}, grpc.Trailer(&timeoutTrailer)); status.Code(err) != codes.DeadlineExceeded || !peer.Uncommitted(timeoutTrailer) {
 			t.Fatalf("receiver JWKS timeout returned %v trailer=%v, want DeadlineExceeded+uncommitted", err, timeoutTrailer)
 		}
+		var timeoutCount int64
+		for _, dp := range oteltest.IntSumPoints(t, oteltest.CollectMetrics(t, reader), "auth_source_errors_total") {
+			if reason, ok := dp.Attributes.Value(attribute.Key("access.reason")); ok && reason.AsString() == "source_timeout" {
+				timeoutCount += dp.Value
+			}
+		}
+		if timeoutCount != 1 {
+			t.Fatalf("auth_source_errors_total{access.reason=source_timeout} = %d, want 1", timeoutCount)
+		}
 		timeoutLogs := logs.String()
-		if !strings.Contains(timeoutLogs, `"access_reason":"source_timeout"`) || !strings.Contains(timeoutLogs, `"caller_kind":"delegated"`) {
+		if !strings.Contains(timeoutLogs, `"msg":"delegated authentication"`) || !strings.Contains(timeoutLogs, `"outcome":"source_timeout"`) {
 			t.Fatalf("receiver JWKS timeout missing delegated source_timeout log: %s", timeoutLogs)
 		}
 	})

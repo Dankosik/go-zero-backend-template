@@ -3,6 +3,7 @@ package invitationsrpc
 import (
 	"context"
 	"errors"
+	"log/slog"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -16,6 +17,7 @@ import (
 	"example.com/backend/internal/platform/peer"
 	"example.com/backend/internal/platform/postgres"
 	"example.com/backend/internal/platform/runtime"
+	"example.com/backend/internal/platform/runtime/correlation"
 	"example.com/backend/internal/platform/runtime/strict"
 )
 
@@ -58,7 +60,7 @@ func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, inv
 	if err := inv.CheckStartup(ctx); err != nil {
 		return nil, err
 	}
-	return peer.NewTLSServer("invitations-rpc", cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
+	return peer.NewTLSServer(cfg.Server, cfg.TLS, guard.AllowedPeers(), func(g *grpc.Server) {
 		invitationsv1.RegisterInvitationsServiceServer(g, handler)
 	}, peer.WithUnaryInterceptors(guard.UnaryServerInterceptor()), peer.WithReadiness(func(ctx context.Context) bool {
 		return (trust == nil || trust.Ready(ctx) == nil) && inv.Ready(ctx)
@@ -67,12 +69,11 @@ func NewServer(ctx context.Context, cfg ServerConfig, trust *identity.Trust, inv
 
 func (h *Handler) authorize(ctx context.Context, action svc.Action) (svc.Actor, error) {
 	if h == nil || !strict.ValidUUID(h.teamID) || h.inv.DB == nil {
-		delegation.MarkUncommitted(ctx)
+		peer.MarkUncommitted(ctx)
 		return svc.Actor{}, status.Error(codes.Unavailable, "unavailable")
 	}
 	d, ok := delegation.Caller(ctx)
 	if !ok {
-		peer.ObserveAccess(ctx, local.CallerUnknown, local.AccessMissingCaller)
 		return svc.Actor{}, status.Error(codes.Internal, "internal")
 	}
 	caller := svc.Caller{
@@ -105,20 +106,17 @@ func (h *Handler) CreateInvitation(ctx context.Context, req *invitationsv1.Creat
 		TenantID: actor.TenantID, PrincipalID: actor.PrincipalID,
 		Operation: string(svc.CreateInvitation), Key: key,
 	}.Ref()
-	peer.ObserveOperation(ctx, opRef, "")
-	ctx = local.WithOperationRef(ctx, opRef)
+	ctx = correlation.WithOperationRef(ctx, opRef)
 	if !svc.CanInviteEmail(email) {
-		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessResourceDenied)
-		peer.ObserveOperation(ctx, opRef, local.OutcomeDenied)
+		slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(idempotency.OutcomeDenied)))
 		return nil, status.Error(codes.PermissionDenied, "forbidden")
 	}
 	created, outcome, err := h.inv.Create(ctx, actor, key, email)
 	if err != nil {
-		peer.ObserveOperation(ctx, opRef, svc.OperationOutcome(err))
+		slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", svc.OperationOutcome(err)))
 		return nil, rpcError(ctx, err)
 	}
-	peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessAllowed)
-	peer.ObserveOperation(ctx, opRef, local.OperationOutcome(outcome))
+	slog.InfoContext(ctx, "create invitation", slog.String("op_outcome", string(outcome)))
 	return &invitationsv1.CreateInvitationResponse{Id: new(created.ID)}, nil
 }
 
@@ -138,7 +136,6 @@ func (h *Handler) GetInvitation(ctx context.Context, req *invitationsv1.GetInvit
 	if err != nil {
 		return nil, rpcError(ctx, err)
 	}
-	peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessAllowed)
 	return &invitationsv1.GetInvitationResponse{Id: new(invitation.ID), Email: new(invitation.Email)}, nil
 }
 
@@ -148,30 +145,20 @@ func rpcError(ctx context.Context, err error) error {
 	case errors.Is(err, postgres.ErrCommitUnknown), errors.Is(err, idempotency.ErrUnresolved):
 		return status.Error(codes.Internal, "outcome_unknown")
 	case errors.Is(err, idempotency.ErrMismatch):
-		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessAllowed)
 		return status.Error(codes.FailedPrecondition, "idempotency_payload_mismatch")
-	case errors.Is(err, svc.ErrReplayDenied):
-		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessReplayDenied)
-		return status.Error(codes.PermissionDenied, "forbidden")
 	case errors.Is(err, svc.ErrForbidden):
-		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessActionDenied)
 		return status.Error(codes.PermissionDenied, "forbidden")
 	case errors.Is(err, svc.ErrNotFound):
-		peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessResourceDenied)
 		return status.Error(codes.NotFound, "not_found")
 	case errors.Is(err, context.Canceled) && (ctx.Err() != nil || !aborted):
 		return status.Error(codes.Canceled, "canceled")
 	case errors.Is(err, svc.ErrDependencyTimeout), aborted && errors.Is(err, context.DeadlineExceeded):
-		if errors.Is(err, svc.ErrSourceTimeout) {
-			peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceTimeout)
-		}
-		delegation.MarkUncommitted(ctx)
+		svc.RecordSourceError(ctx, err)
+		peer.MarkUncommitted(ctx)
 		return status.Error(codes.DeadlineExceeded, "timeout")
 	case errors.Is(err, svc.ErrDependencyUnavailable), aborted:
-		if errors.Is(err, svc.ErrSourceUnavailable) {
-			peer.ObserveAccess(ctx, local.CallerDelegated, local.AccessSourceUnavailable)
-		}
-		delegation.MarkUncommitted(ctx)
+		svc.RecordSourceError(ctx, err)
+		peer.MarkUncommitted(ctx)
 		return status.Error(codes.Unavailable, "dependency_unavailable")
 	default:
 		return status.Error(codes.Internal, "internal")

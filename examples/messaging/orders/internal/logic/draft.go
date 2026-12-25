@@ -13,6 +13,7 @@ import (
 	"example.com/backend/examples/messaging/orders/internal/pressure"
 	"example.com/backend/examples/messaging/orders/internal/repository"
 	"example.com/backend/examples/rpc/gen/catalogv1"
+	"example.com/backend/internal/platform/idempotency"
 	"example.com/backend/internal/platform/peer/rpcclient"
 )
 
@@ -34,6 +35,7 @@ func (d *Drafts) Create(ctx context.Context, req repository.Request) (repository
 		return saved, err
 	}
 	if _, present := d.active.LoadOrStore(req, struct{}{}); present {
+		idempotency.RecordOutcome(ctx, repository.CreateOperation, idempotency.OutcomeInProgress)
 		return repository.Response{}, ErrInProgress
 	}
 	defer d.active.Delete(req)

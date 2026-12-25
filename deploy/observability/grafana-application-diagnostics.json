@@ -49,7 +49,7 @@
       },
       "gridPos": {
         "h": 6,
-        "w": 6,
+        "w": 8,
         "x": 0,
         "y": 1
       },
@@ -91,8 +91,8 @@
       },
       "gridPos": {
         "h": 6,
-        "w": 6,
-        "x": 6,
+        "w": 8,
+        "x": 8,
         "y": 1
       },
       "id": 2,
@@ -142,8 +142,8 @@
       },
       "gridPos": {
         "h": 6,
-        "w": 6,
-        "x": 12,
+        "w": 8,
+        "x": 16,
         "y": 1
       },
       "id": 3,
@@ -177,48 +177,6 @@
         }
       ],
       "title": "River Alerts for Exhausted Attempts and Panics",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "description": "Partial HTTP replies served while an optional dependency was unavailable.",
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 6,
-        "w": 6,
-        "x": 18,
-        "y": 1
-      },
-      "id": 4,
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum by (job, http_route, degraded) (increase(http_degraded_responses_total{job=~\"$job\"}[$__rate_interval]))",
-          "legendFormat": "{{job}} {{http_route}} ({{degraded}})",
-          "refId": "A"
-        }
-      ],
-      "title": "Degraded HTTP Responses",
       "type": "timeseries"
     },
     {
@@ -268,7 +226,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, http_route) (rate(http_server_requests_total{job=~\"$job\", http_route!~\"/livez|/readyz\", http_response_status_code=~\"401|403\"}[$__rate_interval]))",
+          "expr": "sum by (job, http_route) (rate(http_server_request_duration_seconds_count{job=~\"$job\", http_route!~\"/livez|/readyz\", http_response_status_code=~\"401|403\"}[$__rate_interval]))",
           "legendFormat": "access_refusal {{job}} {{http_route}}",
           "refId": "A"
         },
@@ -277,7 +235,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, http_route) (rate(http_server_requests_total{job=~\"$job\", http_route!~\"/livez|/readyz\", http_response_status_code=\"503\", error_type=\"unavailable\"}[$__rate_interval]))",
+          "expr": "sum by (job, http_route) (rate(http_server_request_duration_seconds_count{job=~\"$job\", http_route!~\"/livez|/readyz\", http_response_status_code=\"503\", error_type=\"unavailable\"}[$__rate_interval]))",
           "legendFormat": "overload_or_drain {{job}} {{http_route}}",
           "refId": "B"
         },
@@ -286,7 +244,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, http_route, error_type) (rate(http_server_requests_total{job=~\"$job\", http_route!~\"/livez|/readyz\", error_type=~\"dependency_unavailable|timeout|invalid_reply\"}[$__rate_interval]))",
+          "expr": "sum by (job, http_route, error_type) (rate(http_server_request_duration_seconds_count{job=~\"$job\", http_route!~\"/livez|/readyz\", error_type=~\"dependency_unavailable|timeout|invalid_reply\"}[$__rate_interval]))",
           "legendFormat": "dependency_failure {{job}} {{http_route}} ({{error_type}})",
           "refId": "C"
         },
@@ -295,7 +253,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, http_route) (rate(http_server_requests_total{job=~\"$job\", http_route!~\"/livez|/readyz\", error_type=\"outcome_unknown\"}[$__rate_interval]))",
+          "expr": "sum by (job, http_route) (rate(http_server_request_duration_seconds_count{job=~\"$job\", http_route!~\"/livez|/readyz\", error_type=\"outcome_unknown\"}[$__rate_interval]))",
           "legendFormat": "outcome_unknown {{job}} {{http_route}}",
           "refId": "D"
         },
@@ -304,7 +262,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, http_route) (rate(http_server_requests_total{job=~\"$job\", http_route!~\"/livez|/readyz\", http_response_status_code=\"500\", error_type=\"internal\"}[$__rate_interval]))",
+          "expr": "sum by (job, http_route) (rate(http_server_request_duration_seconds_count{job=~\"$job\", http_route!~\"/livez|/readyz\", http_response_status_code=\"500\", error_type=\"internal\"}[$__rate_interval]))",
           "legendFormat": "internal_500 {{job}} {{http_route}}",
           "refId": "E"
         }
@@ -317,7 +275,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Non-allowed access outcomes split by caller_kind and access_reason. Separates *_denied and missing_caller from source_unavailable and source_timeout.",
+      "description": "Trust and permission source outages split by access_reason (source_unavailable and source_timeout).",
       "fieldConfig": {
         "defaults": {
           "unit": "ops"
@@ -346,12 +304,12 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, caller_kind, access_reason) (rate(access_decisions_total{job=~\"$job\", access_reason!=\"allowed\"}[$__rate_interval]))",
-          "legendFormat": "{{job}} {{caller_kind}} {{access_reason}}",
+          "expr": "sum by (job, access_reason) (rate(auth_source_errors_total{job=~\"$job\"}[$__rate_interval]))",
+          "legendFormat": "{{job}} {{access_reason}}",
           "refId": "A"
         }
       ],
-      "title": "Access Refusals vs Permission Source Outages",
+      "title": "Auth and Permission Source Outages",
       "type": "timeseries"
     },
     {
@@ -359,7 +317,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Idempotent write outcomes by HTTP route (created, replayed, replayed_race, mismatch, denied, unknown, unavailable, timeout).",
+      "description": "Idempotent write outcomes by service, operation, and outcome (created, replayed, replayed_race, mismatch, denied, unknown, in_progress, aborted).",
       "fieldConfig": {
         "defaults": {
           "unit": "ops"
@@ -388,12 +346,12 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, http_route, op_outcome) (rate(idempotency_outcomes_total{job=~\"$job\", http_route!=\"\"}[$__rate_interval]))",
-          "legendFormat": "{{job}} {{http_route}} {{op_outcome}}",
+          "expr": "sum by (job, operation, op_outcome) (rate(idempotency_outcomes_total{job=~\"$job\"}[$__rate_interval]))",
+          "legendFormat": "{{job}} {{operation}} {{op_outcome}}",
           "refId": "A"
         }
       ],
-      "title": "HTTP Idempotency Outcomes",
+      "title": "Idempotency Outcomes",
       "type": "timeseries"
     },
     {
@@ -430,7 +388,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (job, http_route, le) (rate(http_server_duration_seconds_bucket{job=~\"$job\", http_route!~\"/livez|/readyz\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (job, http_route, le) (rate(http_server_request_duration_seconds_bucket{job=~\"$job\", http_route!~\"/livez|/readyz\"}[$__rate_interval])))",
           "legendFormat": "p95 {{job}} {{http_route}}",
           "refId": "A"
         }
@@ -456,7 +414,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Unary gRPC server non-OK calls. Separates PermissionDenied/Unauthenticated (access refusal), ResourceExhausted (admission overload, uncommitted), and Unavailable/DeadlineExceeded/Internal (drain, source outage, or dependency failure).",
+      "description": "Unary gRPC server non-OK calls. Separates PERMISSION_DENIED/UNAUTHENTICATED (access refusal), RESOURCE_EXHAUSTED (admission overload, uncommitted), and UNAVAILABLE/DEADLINE_EXCEEDED/INTERNAL (drain, source outage, or dependency failure).",
       "fieldConfig": {
         "defaults": {
           "unit": "ops"
@@ -485,8 +443,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, rpc_service, rpc_method, rpc_grpc_status_code, access_reason) (rate(rpc_server_calls_total{job=~\"$job\", rpc_grpc_status_code!=\"OK\"}[$__rate_interval]))",
-          "legendFormat": "{{job}} {{rpc_method}} {{rpc_grpc_status_code}} {{access_reason}}",
+          "expr": "sum by (job, rpc_method, rpc_status_code) (rate(rpc_server_call_duration_seconds_count{job=~\"$job\", rpc_status_code!=\"OK\"}[$__rate_interval]))",
+          "legendFormat": "{{job}} {{rpc_method}} {{rpc_status_code}}",
           "refId": "A"
         }
       ],
@@ -498,7 +456,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Outbound unary RPC failures by peer and outcome: denied (access), overloaded (ResourceExhausted), unavailable, timeout, budget_exhausted (caller reserve spent before dial), canceled, failed.",
+      "description": "Outbound unary RPC failures by peer, method, and gRPC status code (UNAVAILABLE, DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED, PERMISSION_DENIED, CANCELLED). Inspect sanitized rpc client WARN logs for pre-dial budget_exhausted rejections.",
       "fieldConfig": {
         "defaults": {
           "unit": "ops"
@@ -527,12 +485,12 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, rpc_peer, rpc_method, rpc_outcome) (rate(rpc_client_calls_total{job=~\"$job\", rpc_outcome!=\"ok\"}[$__rate_interval]))",
-          "legendFormat": "{{job}} -> {{rpc_peer}}/{{rpc_method}} ({{rpc_outcome}})",
+          "expr": "sum by (job, rpc_peer, rpc_method, rpc_status_code) (rate(rpc_client_call_duration_seconds_count{job=~\"$job\", rpc_status_code!=\"OK\"}[$__rate_interval]))",
+          "legendFormat": "{{job}} -> {{rpc_peer}}/{{rpc_method}} ({{rpc_status_code}})",
           "refId": "A"
         }
       ],
-      "title": "RPC Client Failures by Peer and Outcome",
+      "title": "RPC Client Failures by Peer and Status",
       "type": "timeseries"
     },
     {
@@ -569,7 +527,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (job, rpc_method, le) (rate(rpc_server_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (job, rpc_method, le) (rate(rpc_server_call_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
           "legendFormat": "server p95 {{job}} {{rpc_method}}",
           "refId": "A"
         },
@@ -578,7 +536,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (job, rpc_peer, rpc_method, le) (rate(rpc_client_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (job, rpc_peer, rpc_method, le) (rate(rpc_client_call_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
           "legendFormat": "client p95 {{job}} -> {{rpc_peer}}/{{rpc_method}}",
           "refId": "B"
         }
@@ -939,7 +897,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values({__name__=~\"http_server_requests_total|rpc_server_calls_total|rpc_client_calls_total|db_pool_connections|jobs_attempts_total\"}, job)",
+        "definition": "label_values({__name__=~\"http_server_request_duration_seconds_count|rpc_server_call_duration_seconds_count|rpc_client_call_duration_seconds_count|db_pool_connections|jobs_attempts_total\"}, job)",
         "hide": 0,
         "includeAll": true,
         "label": "Service (job)",
@@ -948,7 +906,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values({__name__=~\"http_server_requests_total|rpc_server_calls_total|rpc_client_calls_total|db_pool_connections|jobs_attempts_total\"}, job)",
+          "query": "label_values({__name__=~\"http_server_request_duration_seconds_count|rpc_server_call_duration_seconds_count|rpc_client_call_duration_seconds_count|db_pool_connections|jobs_attempts_total\"}, job)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 2,

@@ -19,9 +19,9 @@ import (
 const startupAccessTimeout = 5 * time.Second
 
 type Config struct {
-	Postgres  postgres.Config
-	Mail      resend.Config
-	Telemetry *telemetry.Config
+	Postgres  postgres.Config   `yaml:"Postgres"`
+	Mail      resend.Config     `yaml:"Mail"`
+	Telemetry *telemetry.Config `yaml:"Telemetry"`
 }
 
 type Local struct {
@@ -35,12 +35,11 @@ func (l Local) Main(owner, configFile string) {
 		run = l.RunWithConfig
 	}
 	jobs.Command[Config]{
-		Owner:        owner,
-		ConfigFile:   configFile,
-		ShutdownWait: mailworker.DefaultShutdown,
-		Postgres:     func(c *Config) postgres.Config { return c.Postgres },
-		Telemetry:    func(c *Config) *telemetry.Config { return c.Telemetry },
-		Run:          run,
+		Owner:      owner,
+		ConfigFile: configFile,
+		Postgres:   func(c *Config) postgres.Config { return c.Postgres },
+		Telemetry:  func(c *Config) *telemetry.Config { return c.Telemetry },
+		Run:        run,
 	}.Main()
 }
 

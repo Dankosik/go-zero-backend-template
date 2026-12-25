@@ -34,9 +34,8 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 		"postgres",
 		"providerhttp",
 		"recovery",
+		"regfile",
 		"runtime/correlation",
-		"runtime/otelcache",
-		"runtime/safelog",
 		"runtime/strict",
 		"secretfile",
 		"tlsroots",
@@ -99,7 +98,7 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 			pkg:             "./examples/messaging/orders/cmd/orders-repair",
 			reqMods:         []string{"github.com/riverqueue/river"},
 			forbidMods:      []string{"github.com/pressly/goose/v3"},
-			forbidPkgs:      []string{"github.com/zeromicro/go-zero/core/proc", "example.org/acme/internal/platform/jobs/migrate", "example.org/acme/internal/platform/providerhttp"},
+			forbidPkgs:      []string{"example.org/acme/internal/platform/jobs/migrate", "example.org/acme/internal/platform/providerhttp"},
 			forbidExactPkgs: commonExact,
 		},
 		{
@@ -107,7 +106,6 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 			pkg:             "./examples/invitations/jobs/cmd/mail-recover",
 			reqMods:         []string{"github.com/riverqueue/river"},
 			forbidMods:      []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
-			forbidPkgs:      []string{"github.com/zeromicro/go-zero/core/proc"},
 			forbidExactPkgs: commonExact,
 		},
 		{
@@ -115,7 +113,6 @@ func TestRiverRepairOneShotAdoption(t *testing.T) {
 			pkg:             "./examples/payments/cmd/payment-recover",
 			reqMods:         []string{"github.com/riverqueue/river"},
 			forbidMods:      []string{"github.com/nats-io/", "github.com/pressly/goose/v3"},
-			forbidPkgs:      []string{"github.com/zeromicro/go-zero/core/proc"},
 			forbidExactPkgs: commonExact,
 		},
 	})

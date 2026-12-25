@@ -10,23 +10,14 @@ import (
 	"testing"
 	"uuid"
 
-	"github.com/zeromicro/go-zero/rest"
-
 	"example.com/backend/examples/messaging/orders/internal/handler"
 )
 
 func mountBuyer(t *testing.T, buyer handler.Buyer) http.HandlerFunc {
 	t.Helper()
-	server, err := rest.NewServer(rest.RestConf{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler.Register(server, nil, 4096, func(*http.Request) handler.Buyer { return buyer })
-	router, err := rest.NewServerless(server)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return router.Serve
+	mux := http.NewServeMux()
+	handler.Register(mux, nil, 4096, func(*http.Request) handler.Buyer { return buyer })
+	return mux.ServeHTTP
 }
 
 func checkProblem(t *testing.T, w *httptest.ResponseRecorder, wantStatus int, wantCode string) {

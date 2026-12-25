@@ -4,22 +4,29 @@ import (
 	"errors"
 	"io"
 	"os"
+	"reflect"
 	"strings"
 
-	"go.yaml.in/yaml/v2"
+	"example.com/backend/internal/platform/strictyaml"
 )
 
 var ErrConfig = errors.New("recovery_config_invalid")
 
 func Load(path string, target any) error {
+	rv := reflect.ValueOf(target)
+	if !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() || rv.Elem().Kind() != reflect.Struct {
+		return ErrConfig
+	}
 	f, err := openRegularFile(path, false, ErrConfig)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = f.Close() }()
-	d := yaml.NewDecoder(f)
-	d.SetStrict(true)
-	if d.Decode(target) != nil || !errors.Is(d.Decode(new(any)), io.EOF) {
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return ErrConfig
+	}
+	if strictyaml.Decode(data, target) != nil {
 		return ErrConfig
 	}
 	return nil

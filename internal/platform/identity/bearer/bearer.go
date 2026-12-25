@@ -4,18 +4,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 
-	"github.com/zeromicro/go-zero/core/logx"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
-	"example.com/backend/internal/platform/runtime"
 	"example.com/backend/internal/platform/web"
 )
 
-const SessionCookie = "__Host-session"
+const (
+	SessionCookie   = "__Host-session"
+	bearerScopeName = "example.com/backend/internal/platform/identity/bearer"
+)
 
 type callerKey struct{}
 
@@ -31,48 +35,63 @@ func Caller(ctx context.Context) (Access, bool) {
 	return caller, ok
 }
 
-func Bearer(trust *Trust, profile Profile, scope string) (web.Auth, error) {
+type AuthSourceReason string
+
+const (
+	AuthSourceUnavailable AuthSourceReason = "source_unavailable"
+	AuthSourceTimeout     AuthSourceReason = "source_timeout"
+)
+
+func RecordAuthSourceError(ctx context.Context, reason AuthSourceReason) {
+	if reason != AuthSourceUnavailable && reason != AuthSourceTimeout {
+		return
+	}
+	counter, err := otel.GetMeterProvider().Meter(bearerScopeName).Int64Counter("auth_source_errors_total")
+	if err != nil {
+		return
+	}
+	counter.Add(ctx, 1, metric.WithAttributes(attribute.String("access.reason", string(reason))))
+}
+
+func Bearer(trust *Trust, profile Profile, scope string) (func(http.Handler) http.Handler, error) {
 	if trust == nil || trust.Issuer() == "" || !ValidScope(scope) {
-		return web.Auth{}, fmt.Errorf("bearer requires a trust source and one scope: %w", ErrConfig)
+		return nil, fmt.Errorf("bearer requires a trust source and one scope: %w", ErrConfig)
 	}
 	if err := profile.Validate(); err != nil {
-		return web.Auth{}, err
+		return nil, err
 	}
-	return web.Auth{
-		Ready: func(ctx context.Context) bool { return trust.Ready(ctx) == nil },
-		Middleware: func(next http.HandlerFunc) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				if web.IsHealthProbe(r) {
-					next(w, r)
-					return
-				}
-				auth, ok := authenticateBearer(r, trust, profile, scope)
-				if !ok {
-					return
-				}
-				ctx := r.Context()
-				logx.WithContext(ctx).Infow("bearer authentication", logx.Field("outcome", auth.outcome))
-				trace.SpanFromContext(ctx).AddEvent("bearer authentication", trace.WithAttributes(attribute.String("outcome", auth.outcome)))
-				w.Header().Set("Cache-Control", "no-store")
-				switch auth.status {
-				case http.StatusOK:
-					ctx = context.WithValue(ctx, callerKey{}, auth.caller)
-					ctx = context.WithValue(ctx, subjectKey{}, subjectToken{raw: auth.raw, access: auth.caller})
-					next(w, r.WithContext(ctx))
-					return
-				case http.StatusUnauthorized:
-					w.Header().Set("WWW-Authenticate", "Bearer")
-				case http.StatusForbidden:
-					web.ObserveAccess(w, local.CallerUser, local.AccessActionDenied)
-				case http.StatusServiceUnavailable:
-					web.ObserveAccess(w, local.CallerUnknown, local.AccessSourceUnavailable)
-					web.CloseUnread(w, r)
-					web.DependencyUnavailable(w)
-					return
-				}
-				web.Problem(w, auth.status)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			auth, ok := authenticateBearer(r, trust, profile, scope)
+			if !ok {
+				return
 			}
-		},
+			ctx := r.Context()
+			slog.InfoContext(ctx, "bearer authentication", slog.String("outcome", auth.outcome))
+			trace.SpanFromContext(ctx).AddEvent("bearer authentication", trace.WithAttributes(attribute.String("outcome", auth.outcome)))
+			w.Header().Set("Cache-Control", "no-store")
+			switch auth.status {
+			case http.StatusOK:
+				ctx = context.WithValue(ctx, callerKey{}, auth.caller)
+				ctx = context.WithValue(ctx, subjectKey{}, subjectToken{raw: auth.raw, access: auth.caller})
+				req := r.WithContext(ctx)
+				defer func() {
+					if r.Pattern == "" && req.Pattern != "" {
+						r.Pattern = req.Pattern
+					}
+				}()
+				next.ServeHTTP(w, req)
+				return
+			case http.StatusUnauthorized:
+				w.Header().Set("WWW-Authenticate", "Bearer")
+			case http.StatusServiceUnavailable:
+				RecordAuthSourceError(ctx, AuthSourceUnavailable)
+				web.CloseUnread(w, r)
+				web.DependencyUnavailable(w)
+				return
+			}
+			web.Problem(w, auth.status)
+		})
 	}, nil
 }
 

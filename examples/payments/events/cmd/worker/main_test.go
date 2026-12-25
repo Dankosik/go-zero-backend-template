@@ -10,7 +10,19 @@ import (
 
 	"example.com/backend/examples/payments/httpprovider"
 	"example.com/backend/internal/platform/jobs"
+	"example.com/backend/internal/platform/runtime"
 )
+
+func TestLoadsCheckedInConfig(t *testing.T) {
+	t.Parallel()
+	var c Config
+	if err := local.Load("worker.yaml", &c); err != nil {
+		t.Fatalf("load worker.yaml: %v", err)
+	}
+	if c.Postgres.Database != "payments" || c.Provider.ProviderName != "simpay" || c.Provider.MaxWorkers != 2 {
+		t.Fatalf("unexpected worker.yaml values: %+v", c)
+	}
+}
 
 func validProviderConfig(t *testing.T) httpprovider.Config {
 	t.Helper()

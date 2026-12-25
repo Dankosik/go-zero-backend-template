@@ -1,22 +1,21 @@
 package local
 
 import (
-	"context"
 	"errors"
 	"flag"
 	"io"
+	"log/slog"
 	"math"
 	"net/netip"
 	"strings"
 	"time"
 
-	"github.com/zeromicro/go-zero/core/logx"
-	"github.com/zeromicro/go-zero/core/proc"
-	"github.com/zeromicro/go-zero/core/service"
-	"github.com/zeromicro/go-zero/core/trace"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 
 	"example.com/backend/internal/platform/endpoint"
 	"example.com/backend/internal/platform/runtime/correlation"
@@ -49,37 +48,6 @@ func ParseConfigFlag(name, defaultFile string, args []string) (string, error) {
 	return file, nil
 }
 
-func WorkerContext(wait time.Duration) (context.Context, context.CancelFunc) {
-	proc.Setup(proc.ShutdownConf{WaitTime: wait})
-	return cancelOnStop(context.WithCancel(context.Background()))
-}
-
-func Startup(timeout time.Duration) (context.Context, context.CancelFunc) {
-	return cancelOnStop(context.WithTimeout(context.Background(), timeout))
-}
-
-func cancelOnStop(ctx context.Context, cancel context.CancelFunc) (context.Context, context.CancelFunc) {
-	select {
-	case <-proc.Done():
-		cancel()
-		return ctx, cancel
-	default:
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		select {
-		case <-proc.Done():
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
-	return ctx, func() {
-		cancel()
-		<-done
-	}
-}
-
 func ConfigureTrace() {
 	if _, ok := otel.GetTracerProvider().(*sdktrace.TracerProvider); !ok {
 		otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.NeverSample())))
@@ -90,24 +58,73 @@ func ConfigureTrace() {
 
 func redactTraceErrors() {
 	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {
-		logx.Error("telemetry delivery failed")
+		slog.Error("telemetry delivery failed")
 	}))
 }
 
+func MetricViews() []sdkmetric.View {
+	buckets := []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
+	return []sdkmetric.View{
+		sdkmetric.NewView(
+			sdkmetric.Instrument{Name: "http.server.request.duration"},
+			sdkmetric.Stream{
+				AttributeFilter: attribute.NewAllowKeysFilter(
+					semconv.HTTPRequestMethodKey,
+					semconv.HTTPRouteKey,
+					semconv.HTTPResponseStatusCodeKey,
+					semconv.ErrorTypeKey,
+				),
+				Aggregation: sdkmetric.AggregationExplicitBucketHistogram{
+					Boundaries: buckets,
+				},
+			},
+		),
+		sdkmetric.NewView(
+			sdkmetric.Instrument{Name: "rpc.server.call.duration"},
+			sdkmetric.Stream{
+				AttributeFilter: attribute.NewAllowKeysFilter(
+					semconv.RPCSystemNameKey,
+					semconv.RPCMethodKey,
+					semconv.RPCStatusCodeKey,
+					semconv.ErrorTypeKey,
+				),
+				Aggregation: sdkmetric.AggregationExplicitBucketHistogram{
+					Boundaries: buckets,
+				},
+			},
+		),
+		sdkmetric.NewView(
+			sdkmetric.Instrument{Name: "rpc.client.call.duration"},
+			sdkmetric.Stream{
+				AttributeFilter: attribute.NewAllowKeysFilter(
+					semconv.RPCSystemNameKey,
+					semconv.RPCMethodKey,
+					semconv.RPCStatusCodeKey,
+					semconv.ErrorTypeKey,
+					attribute.Key("rpc.peer"),
+				),
+				Aggregation: sdkmetric.AggregationExplicitBucketHistogram{
+					Boundaries: buckets,
+				},
+			},
+		),
+	}
+}
+
 type Config struct {
-	Profile       string
-	ListenOn      string
-	TimeoutMillis int64
-	MaxBytes      int64
-	MaxConcurrent int
+	Profile       string `yaml:"Profile"`
+	ListenOn      string `yaml:"ListenOn"`
+	TimeoutMillis int64  `yaml:"TimeoutMillis"`
+	MaxBytes      int64  `yaml:"MaxBytes"`
+	MaxConcurrent int    `yaml:"MaxConcurrent"`
 }
 
 type Server struct {
-	ListenOn           string
-	TimeoutMillis      int64
-	MaxBytes           int64
-	MaxConcurrent      int
-	ShutdownWaitMillis int64
+	ListenOn           string `yaml:"ListenOn"`
+	TimeoutMillis      int64  `yaml:"TimeoutMillis"`
+	MaxBytes           int64  `yaml:"MaxBytes"`
+	MaxConcurrent      int    `yaml:"MaxConcurrent"`
+	ShutdownWaitMillis int64  `yaml:"ShutdownWaitMillis"`
 }
 
 func (c Config) Server() Server {
@@ -119,8 +136,8 @@ func (c Config) Server() Server {
 }
 
 type Peer struct {
-	Target        string
-	TimeoutMillis int64
+	Target        string `yaml:"Target"`
+	TimeoutMillis int64  `yaml:"TimeoutMillis"`
 }
 
 var localAddress = netip.AddrFrom4([4]byte{127, 0, 0, 1})
@@ -193,20 +210,4 @@ func (p Peer) validateTimeout(callerMillis int64) error {
 		return errors.New("peer requires at least 25ms and a 50ms caller reserve")
 	}
 	return nil
-}
-
-func (c Config) Service(name string) service.ServiceConf {
-	conf := c.Server().Service(name)
-	conf.Mode = service.DevMode
-	return conf
-}
-
-func (c Server) Service(name string) service.ServiceConf {
-	return service.ServiceConf{
-		Name:      name,
-		Mode:      service.ProMode,
-		Log:       logx.LogConf{Mode: "console", Encoding: "json", Level: "info"},
-		Shutdown:  proc.ShutdownConf{WaitTime: time.Duration(c.ShutdownWaitMillis) * time.Millisecond},
-		Telemetry: trace.Config{Disabled: true},
-	}
 }

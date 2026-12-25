@@ -67,7 +67,7 @@ func TestMessagingProcesses(t *testing.T) {
 		return calls.Size() > before.Size()
 	})
 	check(t, api.cmd.Process.Signal(syscall.SIGTERM))
-	api.await(t, "Got signal")
+	api.await(t, `"phase":"stopping"`)
 	check(t, os.Remove(hold))
 	accepted(third, <-result)
 	check(t, api.wait(t))

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"math/big"
 	"net"
@@ -31,7 +32,6 @@ import (
 
 	"example.com/backend/internal/platform/redis/display"
 	local "example.com/backend/internal/platform/runtime"
-	"example.com/backend/internal/platform/runtime/safelog"
 )
 
 type card struct {
@@ -465,7 +465,9 @@ func (r *outcomeRecorder) reset() {
 func captureOutcomes(t *testing.T) *outcomeRecorder {
 	t.Helper()
 	rec := &outcomeRecorder{}
-	t.Cleanup(safelog.InstallWriter(rec))
+	prev := slog.Default()
+	slog.SetDefault(local.NewLogger(rec))
+	t.Cleanup(func() { slog.SetDefault(prev) })
 	return rec
 }
 
